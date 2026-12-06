@@ -1,0 +1,40 @@
+# Sourced from ~/.zshenv in every zsh, including non-interactive `zsh -c`.
+# Functions (not aliases) so they also work where aliases are not expanded.
+
+# update: single entry point for machine maintenance (`mactrl update`).
+# Bare `update` or flags (`--dry-run`, `--only`, ...) run `mactrl sync`;
+# `update <name> ...` runs one built-in or plugin command. Interactive shells
+# quietly re-source ~/.zshrc after mutating commands (without re-running fastfetch).
+update() {
+    local exit_code first="${1:-}"
+    command mactrl update "$@"
+    exit_code=$?
+    if [[ $exit_code -eq 0 ]] && [[ -o interactive ]]; then
+        case "$first" in
+            --dry-run|-n|--help|-h|list|status|doctor|phases|check|plan|plugin) ;;
+            *)
+                MACTRL_RELOADING=1 source ~/.zshrc
+                ;;
+        esac
+    fi
+    return $exit_code
+}
+
+# brew: intercept ONLY the 4 mutating leaf verbs so explicit leaves stay recorded in
+# homebrew.toml; all read-only and other Homebrew commands run `command brew` directly.
+brew() {
+    case "${1:-}" in
+        install|uninstall|tap|untap)
+            command mactrl "$@"
+            ;;
+        *)
+            command brew "$@"
+            ;;
+    esac
+}
+
+_mactrl_shell_dir="${MACTRL_SHELL:-${MACOS_PLATFORM_SHELL:-}}"
+if [[ -n "$_mactrl_shell_dir" && -f "$_mactrl_shell_dir/functions.zsh" ]]; then
+    source "$_mactrl_shell_dir/functions.zsh"
+fi
+unset _mactrl_shell_dir

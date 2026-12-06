@@ -1,0 +1,140 @@
+"""Zsh startup-file rendering and plugin sync tests against a temp HOME (real zsh, no network)."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import shutil
+import subprocess
+
+import pytest
+
+from machine_fakes import FakeRunner, make_profile, result
+from mpcli import shell
+
+SHELL_TOML = '''fastfetch = false
+[[plugins]]
+repo = "zsh-users/zsh-completions"
+name = "zsh-completions"
+[[plugins]]
+repo = "zsh-users/zsh-syntax-highlighting"
+name = "zsh-syntax-highlighting"
+[aliases]
+vi = "vim"
+say = "echo 'it''s'"
+'''
+
+
+@pytest.fixture()
+def env(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    shell_dir = tmp_path / "shell"
+    shell_dir.mkdir()
+    (shell_dir / "shell.toml").write_text(SHELL_TOML)
+    (shell_dir / "functions.zsh").write_text("mp_personal() { echo personal; }\n")
+    profile_file = tmp_path / "machine.yaml"
+    profile_file.write_text("state_dir: x\n")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("MACTRL_PROFILE", str(profile_file))
+    monkeypatch.delenv("MACCTL_PROFILE", raising=False)
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    monkeypatch.setattr("mpcli.brew.find_brew", lambda: None)
+    monkeypatch.setattr("mpcli.brew.default_brew_prefix", lambda: Path("/opt/prefix"))
+    return {"home": home, "profile": make_profile(tmp_path, shell_dir=shell_dir), "profile_file": profile_file,
+            "tmp": tmp_path}
+
+
+def test_zsh_phase_writes_stubs_and_assets(env):
+    outcome = shell.run_zsh_phase(env["profile"], dry_run=False, runner=FakeRunner(strict=True))
+    assert outcome.status == "changed"
+    zshrc = (env["home"] / ".zshrc").read_text()
+    zshenv = (env["home"] / ".zshenv").read_text()
+    root = env["tmp"] / "state" / "machine" / "shell"
+    assert f"export MACTRL_SHELL={root}" in zshrc and "loader.zsh" in zshrc
+    assert f"export MACTRL_PROFILE={env['profile_file']}" in zshenv
+    assert 'path=("$HOME/.local/bin" /opt/prefix/bin /opt/prefix/sbin' in zshenv
+    assert 'export LANG="${LANG:-en_US.UTF-8}"' in zshenv
+    for name in ("env.zsh", "loader.zsh", "terminal-autoquit.zsh", "settings.zsh", "aliases.zsh", "functions.zsh",
+                 "completions/_mactrl", "completions/_update"):
+        assert (root / name).is_file(), name
+    assert "mp_zsh_plugins=(zsh-completions zsh-syntax-highlighting)" in (root / "settings.zsh").read_text()
+    assert shell.run_zsh_phase(env["profile"], dry_run=False, runner=FakeRunner(strict=True)).status == "ok"
+
+
+@pytest.mark.skipif(shutil.which("zsh") is None, reason="zsh is required")
+def test_non_interactive_zsh_gets_local_bin_first_and_the_update_function(env):
+    shell.run_zsh_phase(env["profile"], dry_run=False, runner=FakeRunner())
+    root = env["tmp"] / "state" / "machine" / "shell"
+    for name in ("env.zsh", "loader.zsh", "settings.zsh", "aliases.zsh"):
+        assert subprocess.run(["zsh", "-n", str(root / name)]).returncode == 0
+    script = 'print -r -- $path[1]; whence -w update brew mp_personal; print -r -- $MACTRL_PROFILE'
+    probe = subprocess.run(["/bin/zsh", "-c", script], env={"HOME": str(env["home"]), "PATH": "/usr/bin:/bin"},
+                           capture_output=True, text=True, timeout=30)
+    lines = probe.stdout.splitlines()
+    assert lines[0] == f"{env['home']}/.local/bin"
+    assert lines[1:4] == ["update: function", "brew: function", "mp_personal: function"]
+    assert lines[4] == str(env["profile_file"])
+
+
+def test_aliases_are_quoted_for_zsh(env):
+    rendered = shell.render_aliases({"vi": "vim", "say": "echo 'x'"})
+    assert "alias vi=vim" in rendered and "alias say='echo '\"'\"'x'\"'\"''" in rendered
+
+
+def test_zsh_phase_requires_a_profile_path(env, monkeypatch):
+    monkeypatch.delenv("MACTRL_PROFILE", raising=False)
+    monkeypatch.delenv("MACCTL_PROFILE", raising=False)
+    outcome = shell.run_zsh_phase(env["profile"], dry_run=False, runner=FakeRunner(strict=True))
+    assert outcome.status == "failed" and not (env["home"] / ".zshenv").exists()
+
+
+def test_dry_run_writes_nothing(env):
+    outcome = shell.run_zsh_phase(env["profile"], dry_run=True, runner=FakeRunner(strict=True))
+    assert outcome.status == "changed" and not (env["home"] / ".zshrc").exists()
+
+
+def test_tool_completions_are_generated_and_stale_ones_removed(env, monkeypatch):
+    bin_dir = env["tmp"] / "bin"
+    bin_dir.mkdir()
+    docker = bin_dir / "docker"
+    docker.write_text("#!/bin/sh\n")
+    docker.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:/usr/bin:/bin")
+    fake = FakeRunner(strict=True).on(str(docker), "completion", "zsh", reply="#compdef docker\n_docker() {}\n")
+    shell.run_zsh_phase(env["profile"], dry_run=False, runner=fake)
+    completions = env["tmp"] / "state" / "machine" / "shell" / "completions"
+    assert (completions / "_docker").read_text().startswith("#compdef docker")
+    docker.unlink()
+    outcome = shell.run_zsh_phase(env["profile"], dry_run=False, runner=FakeRunner(strict=True))
+    assert not (completions / "_docker").exists() and any("stale" in action for action in outcome.actions)
+
+
+def test_plugins_clone_pull_and_prune_only_undeclared_dirs(env):
+    base = env["tmp"] / "state" / "machine" / "zsh-plugins"
+    (base / "zsh-completions").mkdir(parents=True)
+    (base / "retired").mkdir()
+    (base / ".cache").mkdir()
+    fake = FakeRunner().on("git")
+    outcome = shell.run_plugins_phase(env["profile"], dry_run=False, runner=fake)
+    assert fake.argvs() == [
+        ["git", "-C", str(base / "zsh-completions"), "pull", "--quiet"],
+        ["git", "clone", "--depth", "1", "https://github.com/zsh-users/zsh-syntax-highlighting",
+         str(base / "zsh-syntax-highlighting"), "--quiet"],
+    ]
+    assert not (base / "retired").exists() and (base / ".cache").exists() and (base / "zsh-completions").exists()
+    assert outcome.status == "changed"
+    assert shell.plugin_inventory(shell.machine_context(env["profile"])) == (
+        {"zsh-completions", "zsh-syntax-highlighting"}, {"zsh-completions"})
+
+
+def test_plugin_failures_are_reported(env):
+    fake = FakeRunner().on("git", reply=result([], returncode=128, stderr="fatal: network"))
+    outcome = shell.run_plugins_phase(env["profile"], dry_run=False, runner=fake)
+    assert outcome.status == "failed" and "network" in outcome.message
+
+
+def test_invalid_plugin_declarations_are_rejected(env):
+    (env["tmp"] / "shell" / "shell.toml").write_text('[[plugins]]\nrepo = "../evil"\nname = "x"\n')
+    outcome = shell.run_plugins_phase(env["profile"], dry_run=False, runner=FakeRunner(strict=True))
+    assert outcome.status == "failed"

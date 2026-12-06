@@ -1,0 +1,224 @@
+"""Python, Node, and Rust toolchain phase tests with fake uv/fnm/rustup and a temp HOME."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+import pytest
+
+from machine_fakes import FakeRunner, make_profile, result
+from mpcli.toolchains import node, python, rust
+
+UV, FNM, RUSTUP = "/fake/uv", "/fake/fnm", "/fake/rustup"
+LIST = "cpython-3.15.2-macos-aarch64-none <download available>\ncpython-3.16.0a1-macos-aarch64-none\n" \
+       "cpython-3.14.9-macos-aarch64-none\ncpython-3.15.2+freethreaded-macos-aarch64-none\n"
+
+
+@pytest.fixture()
+def home(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    monkeypatch.setattr("mpcli.brew.find_brew", lambda: None)
+    tools = {"uv": UV, "fnm": FNM, "rustup": RUSTUP}
+    monkeypatch.setattr("mpcli.toolchains.find_tool", lambda ctx, name, *extra: tools.get(name))
+    monkeypatch.setattr("mpcli.toolchains.python.find_tool", lambda ctx, name, *extra: tools.get(name))
+    monkeypatch.setattr("mpcli.toolchains.rust.find_tool", lambda ctx, name, *extra: tools.get(name))
+    return home
+
+
+def _packages(tmp_path, checks="import json\n# comment\nimport sys; x = '#kept'\n"):
+    packages = tmp_path / "packages"
+    packages.mkdir()
+    (packages / "python-requirements.txt").write_text("textual\ncairosvg>=2\n")
+    (packages / "python-overrides.txt").write_text("pydantic>=2\n")
+    (packages / "python-import-checks.txt").write_text(checks)
+    return packages
+
+
+def _interpreter(home: Path, version: str) -> Path:
+    bin_dir = home / ".local" / "share" / "uv" / "python" / f"cpython-{version}-macos-aarch64-none" / "bin"
+    bin_dir.mkdir(parents=True)
+    exe = bin_dir / "python3.15"
+    exe.write_text("#!/bin/sh\n")
+    exe.chmod(0o755)
+    return exe
+
+
+def _uv(home, target, *, check_fails=False):
+    def find(argv, _):
+        return result(argv, stdout=str(target) + "\n")
+
+    def check(argv, _):
+        return result(argv, returncode=1, stderr="ModuleNotFoundError: textual") if check_fails else result(argv)
+
+    return (FakeRunner().on(UV, "python", "list", reply=LIST).on(UV, "python", "find", reply=find)
+            .on(str(target), reply=check).on(UV))
+
+
+def test_python_rolls_syncs_checks_links_then_prunes(tmp_path, home):
+    _interpreter(home, "3.14.9")
+    target = _interpreter(home, "3.15.2")
+    (target.parent / "textual").write_text("#!/bin/sh\n")
+    (target.parent / "textual").chmod(0o755)
+    fake = _uv(home, target)
+    profile = make_profile(tmp_path, packages_dir=_packages(tmp_path))
+    outcome = python.run_phase(profile, dry_run=False, runner=fake)
+    assert outcome.status == "changed", outcome.message
+    order = [argv[1:3] for argv in fake.argvs() if argv[0] == UV]
+    assert order == [["python", "list"], ["python", "install"], ["python", "find"], ["pip", "compile"],
+                     ["pip", "sync"], ["cache", "clean"], ["python", "uninstall"]]
+    assert fake.argvs()[-1] == [UV, "python", "uninstall", "3.14.9"]
+    compile_argv = next(argv for argv in fake.argvs() if argv[1:3] == ["pip", "compile"])
+    assert "--overrides" in compile_argv
+    assert compile_argv[compile_argv.index("--python") + 1] == str(target)
+    assert os.readlink(home / ".local" / "bin" / "python3") == str(target)
+    assert os.readlink(home / ".local" / "bin" / "textual") == str(target.parent / "textual")
+    checks = [argv[2] for argv in fake.argvs() if argv[0] == str(target)]
+    assert checks == ["import json", "import sys; x = '#kept'"]
+
+
+def test_python_refuses_to_downgrade(tmp_path, home):
+    _interpreter(home, "3.17.0")
+    fake = FakeRunner().on(UV, "python", "list", reply=LIST)
+    outcome = python.run_phase(make_profile(tmp_path, packages_dir=_packages(tmp_path)), dry_run=False, runner=fake)
+    assert outcome.status == "failed" and "Downgrade refused" in outcome.message
+    assert not fake.ran(UV, "python", "install")
+
+
+def test_python_import_check_failure_fails_and_keeps_old_versions(tmp_path, home):
+    _interpreter(home, "3.14.9")
+    target = _interpreter(home, "3.15.2")
+    fake = _uv(home, target, check_fails=True)
+    outcome = python.run_phase(make_profile(tmp_path, packages_dir=_packages(tmp_path)), dry_run=False, runner=fake)
+    assert outcome.status == "failed" and "Import checks failed" in outcome.message
+    assert not fake.ran(UV, "python", "uninstall")
+
+
+def test_python_missing_overrides_fails_loudly(tmp_path, home):
+    packages = _packages(tmp_path)
+    (packages / "python-overrides.txt").unlink()
+    fake = FakeRunner(strict=True)
+    outcome = python.run_phase(make_profile(tmp_path, packages_dir=packages), dry_run=False, runner=fake)
+    assert outcome.status == "failed" and "python-overrides.txt" in outcome.message and fake.calls == []
+
+
+def test_console_script_links_respect_shadowing_and_ownership(tmp_path):
+    root = tmp_path / "uv"
+    managed = root / "cpython-3.15.2" / "bin"
+    managed.mkdir(parents=True)
+    for name in ("own", "shadowed", "foreign"):
+        (managed / name).write_text("#!/bin/sh\n")
+        (managed / name).chmod(0o755)
+    user_bin = tmp_path / "bin"
+    user_bin.mkdir()
+    (user_bin / "foreign").write_text("user file")
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "shadowed").write_text("x")
+    stale = user_bin / "stale"
+    stale.symlink_to(root / "cpython-3.14" / "bin" / "stale")
+    manifest = tmp_path / "manifest.txt"
+    manifest.write_text("stale\nforeign\n")
+    linked, removed = python.link_console_scripts(managed, user_bin, manifest, uv_root=root, search_dirs=[other])
+    assert linked == ["own"] and removed == ["stale"]
+    assert (user_bin / "foreign").read_text() == "user file" and not stale.is_symlink()
+    assert manifest.read_text() == "own\n"
+
+
+def test_stable_cpython_parsing_skips_prereleases_and_variants():
+    assert [str(v) for v in python.downloadable_stable_versions(LIST)] == ["3.14.9", "3.15.2"]
+
+
+def test_fnm_and_npm_outputs_parse():
+    lts, versions = node.parse_fnm_list("* v22.11.0 default\n* v24.2.0 lts-latest\n* system\n")
+    assert lts == "v24.2.0" and versions == ["v22.11.0", "v24.2.0"]
+    rows = node.parse_npm_outdated("/p/lib/node_modules/@a/b:@a/b@2.0.0:@a/b@1.0.0:@a/b@2.0.0:global\n"
+                                   "/p/x:x@1:x@1:x@1:global\n")
+    assert rows == [("@a/b", "1.0.0", "2.0.0"), ("x", "1", "1")]
+
+
+def _npm_prefix(home: Path, *names: str) -> Path:
+    modules = home / ".local" / "share" / "node" / "npm-global" / "lib" / "node_modules"
+    for name in names:
+        (modules / name).mkdir(parents=True)
+        (modules / name / "package.json").write_text(json.dumps({"name": name}))
+    return modules
+
+
+def test_npm_sync_installs_prunes_and_upgrades_declared_only(tmp_path, home):
+    _npm_prefix(home, "extra", "pake-cli")
+    npm = str(home / ".local" / "bin" / "npm")
+    outdated = "/p/pake-cli:pake-cli@3:pake-cli@2:pake-cli@3:global\n/p/extra:extra@2:extra@1:extra@2:global\n"
+    fake = FakeRunner().on(npm, "--prefix", str(home / ".local/share/node/npm-global"), "outdated",
+                           reply=result([], returncode=1, stdout=outdated)).on(npm)
+    ctx = node.machine_context(make_profile(tmp_path), runner=fake)
+    actions, warnings = [], []
+    node.sync_npm_globals(ctx, ["pake-cli", "new-tool"], actions, warnings)
+    verbs = [argv[3:] for argv in fake.argvs()]
+    assert verbs == [["install", "-g", "new-tool"], ["uninstall", "-g", "extra"], ["outdated", "-g", "--parseable"],
+                     ["install", "-g", "pake-cli@latest"]]
+
+
+def test_npm_sync_never_prunes_with_an_empty_declaration(tmp_path, home):
+    _npm_prefix(home, "pake-cli")
+    fake = FakeRunner()
+    ctx = node.machine_context(make_profile(tmp_path), runner=fake)
+    actions, warnings = [], []
+    node.sync_npm_globals(ctx, [], actions, warnings)
+    assert not any("uninstall" in argv for argv in fake.argvs()) and warnings
+
+
+def test_node_phase_links_lts_binaries_and_prunes_other_versions(tmp_path, home):
+    install = home / ".local" / "share" / "node" / "node-versions" / "v24.2.0" / "installation" / "bin"
+    install.mkdir(parents=True)
+    for name in ("node", "npm", "npx"):
+        (install / name).write_text("#!/bin/sh\n")
+        (install / name).chmod(0o755)
+    fake = FakeRunner().on(FNM, "list", reply="* v22.1.0\n* v24.2.0 lts-latest\n").on(FNM)
+    profile = make_profile(tmp_path, packages={"npm": []})
+    outcome = node.run_phase(profile, dry_run=False, runner=fake)
+    assert outcome.status == "changed", outcome.message
+    assert os.readlink(home / ".local" / "bin" / "npm") == str(install / "npm")
+    assert [FNM, "uninstall", "v22.1.0"] in fake.argvs()
+    assert fake.calls[0].env["FNM_DIR"] == str(home / ".local" / "share" / "node")
+
+
+def test_rust_phase_updates_stable_and_syncs_crates_under_the_managed_root(tmp_path, home, monkeypatch):
+    shims = tmp_path / "rustup-bin"
+    shims.mkdir()
+    for name in rust.SHIMS:
+        (shims / name).write_text("#!/bin/sh\n")
+        (shims / name).chmod(0o755)
+    monkeypatch.setattr(rust, "_rustup_bin_dir", lambda ctx: shims)
+    cargo = home / ".local" / "bin" / "cargo"
+    cargo_root = home / ".local" / "share" / "rust" / "cargo"
+    cargo_root.mkdir(parents=True)
+    listing = "old-tool v1.0.0:\n    old-tool\n"
+    fake = FakeRunner().on(str(cargo), "install", "--root", str(cargo_root), "--list", reply=listing).on(RUSTUP)
+    profile = make_profile(tmp_path, packages={"cargo": ["ripgrep"]})
+    outcome = rust.run_phase(profile, dry_run=False, runner=fake)
+    assert outcome.status == "changed", outcome.message
+    assert os.readlink(cargo) == str(shims / "cargo")
+    assert [RUSTUP, "update", "stable"] in fake.argvs()
+    assert [str(cargo), "install", "--root", str(cargo_root), "ripgrep"] in fake.argvs()
+    assert [str(cargo), "uninstall", "--root", str(cargo_root), "old-tool"] in fake.argvs()
+    env = fake.calls[0].env
+    assert env["CARGO_HOME"] == str(cargo_root) and env["RUSTUP_HOME"].endswith(".local/share/rust/rustup")
+
+
+def test_python_inventory_uses_overrides_without_downloading(tmp_path, home):
+    packages = _packages(tmp_path)
+
+    def compile_lock(argv, info):
+        assert info["env"] == {"UV_PYTHON_DOWNLOADS": "never"} and "--overrides" in argv
+        Path(argv[argv.index("-o") + 1]).write_text("textual==1.0\n    # via -r req\nrich==13 ; python_version>'3'\n")
+        return result(argv)
+
+    fake = FakeRunner().on(UV, "pip", "compile", reply=compile_lock).on("/usr/bin/python3", reply="[]")
+    ctx = python.machine_context(make_profile(tmp_path, packages_dir=packages), runner=fake)
+    selected, installed, keep = python.python_inventory(ctx)
+    assert selected == {"textual", "cairosvg"} and keep == {"textual", "rich"}

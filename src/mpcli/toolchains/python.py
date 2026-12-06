@@ -1,0 +1,398 @@
+"""Managed CPython rolling via uv, exact package sync, import checks, and console-script links."""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Sequence
+import json
+import os
+from pathlib import Path
+import re
+import tempfile
+from typing import Any
+
+from packaging.requirements import InvalidRequirement, Requirement
+from packaging.utils import canonicalize_name
+from packaging.version import InvalidVersion, Version
+
+from mpcore.fs import write_file_locked
+from mpcli.machine import MachineConfigError, MachineContext, machine_context, read_text_list
+from mpcli.phases import PhaseResult
+from mpcli.runner import Runner, describe_failure, succeeded
+from mpcli.toolchains import ToolchainError, ensure_formula, find_tool, replace_symlink
+
+REQUIREMENTS_FILE = "python-requirements.txt"
+OVERRIDES_FILE = "python-overrides.txt"
+CHECKS_FILE = "python-import-checks.txt"
+CONSOLE_MANIFEST = "python-console-scripts.txt"
+_PRERELEASE = re.compile(r"(?:[ab]|rc)\d|dev")
+_STANDARD_DIRS = ("/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin",
+                  "/usr/bin", "/bin", "/usr/sbin", "/sbin")
+_DIST_SCRIPT = (
+    "import importlib.metadata as m, json; "
+    "print(json.dumps([{'name': (d.metadata.get('Name') or '').strip(), "
+    "'requires': list(d.requires or ())} for d in m.distributions() if (d.metadata.get('Name') or '').strip()]))"
+)
+
+
+def parse_stable_cpython(name: str) -> Version | None:
+    """Extract the Version from a `cpython-<ver>-...` tag; skip prereleases and `+` variants."""
+    if not name.startswith("cpython-") or "+" in name:
+        return None
+    parts = name.split("-")
+    if len(parts) < 2 or _PRERELEASE.search(parts[1]):
+        return None
+    try:
+        version = Version(parts[1])
+    except InvalidVersion:
+        return None
+    return None if version.is_prerelease or version.is_devrelease else version
+
+
+def downloadable_stable_versions(text: str) -> list[Version]:
+    """Stable CPython versions from `uv python list --only-downloads --all-versions`."""
+    versions = set()
+    for line in text.splitlines():
+        token = line.split(None, 1)[0] if line.strip() else ""
+        parsed = parse_stable_cpython(token)
+        if parsed is not None:
+            versions.add(parsed)
+    return sorted(versions)
+
+
+def installed_stable_versions(uv_python_dir: Path) -> list[Version]:
+    """Stable CPython versions installed under uv's python directory."""
+    if not uv_python_dir.is_dir():
+        return []
+    versions = set()
+    for entry in uv_python_dir.iterdir():
+        if entry.is_dir():
+            parsed = parse_stable_cpython(entry.name)
+            if parsed is not None:
+                versions.add(parsed)
+    return sorted(versions)
+
+
+def _uv_python_dir(ctx: MachineContext) -> Path:
+    return ctx.local_share / "uv" / "python"
+
+
+def _is_under(target: str, root: Path) -> bool:
+    try:
+        Path(target).relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
+def link_console_scripts(
+    managed_bin: Path, user_bin: Path, manifest: Path, *, uv_root: Path | None = None,
+    search_dirs: Sequence[Path] | None = None, dry_run: bool = False,
+) -> tuple[list[str], list[str]]:
+    """Symlink console scripts not shadowed elsewhere on PATH into user_bin; prune stale links."""
+    root = uv_root if uv_root is not None else managed_bin.parent.parent
+    # Include standard system and Homebrew dirs so short launchd PATHs do not miss shadowing.
+    dirs = ([Path(p) for p in os.environ.get("PATH", "").split(os.pathsep) if p]
+            + [Path(p) for p in _STANDARD_DIRS]) if search_dirs is None else list(search_dirs)
+    previous = set(read_text_list(manifest, required=False))
+    linked: list[str] = []
+    removed: list[str] = []
+    if managed_bin.is_dir():
+        for entry in sorted(managed_bin.iterdir()):
+            if not entry.is_file() or not os.access(entry, os.X_OK):
+                continue
+            name = entry.name
+            dest = user_bin / name
+            if dest.exists() or dest.is_symlink():
+                # Any link into the uv root is ours to re-point (also links recorded by an older
+                # manifest that was not carried over); a user's own file or foreign link is left alone.
+                if not dest.is_symlink() or not _is_under(os.readlink(dest), root):
+                    continue
+            shadowed = any((d / name).exists() for d in dirs if d != user_bin and not _is_under(str(d), root))
+            if shadowed:
+                continue
+            if not dry_run:
+                replace_symlink(entry, dest)
+            linked.append(name)
+    for name in sorted(previous - set(linked)):
+        dest = user_bin / name
+        if dest.is_symlink() and _is_under(os.readlink(dest), root):
+            if not dry_run:
+                dest.unlink(missing_ok=True)
+            removed.append(name)
+    if not dry_run:
+        write_file_locked(manifest, ("\n".join(linked) + ("\n" if linked else "")).encode("utf-8"))
+    return linked, removed
+
+
+def _resolve_python_files(
+    ctx: MachineContext,
+    plugin_reqs: Sequence[str],
+) -> tuple[Path | None, Path | None, Path | None]:
+    """Locate python-*.txt files; preserve strict overrides/checks guard whenever python-requirements.txt exists."""
+    if ctx.packages_dir is None:
+        return None, None, None
+    req_file = ctx.package_file(REQUIREMENTS_FILE)
+    overrides_file = ctx.package_file(OVERRIDES_FILE)
+    checks_file = ctx.package_file(CHECKS_FILE)
+    if req_file.is_file():
+        for path in (overrides_file, checks_file):
+            if not path.is_file():
+                # Never fall back to an empty overrides or checks file next to python-requirements.txt.
+                raise MachineConfigError(f"Required Python declaration file is missing: {path}")
+        return req_file, overrides_file, checks_file
+    if not plugin_reqs:
+        return None, None, None
+    return (
+        None,
+        overrides_file if overrides_file.is_file() else None,
+        checks_file if checks_file.is_file() else None,
+    )
+
+
+def _direct_url_packages(lines: Sequence[str]) -> list[str]:
+    """Canonical names of PEP 508 requirements using a direct URL (file://, git+, http(s)://)."""
+    names: list[str] = []
+    seen: set[str] = set()
+    for raw in lines:
+        cleaned = raw.strip()
+        if not cleaned or cleaned.startswith("-"):
+            continue
+        try:
+            req = Requirement(cleaned)
+        except InvalidRequirement:
+            continue
+        if req.url:
+            canon = canonicalize_name(req.name)
+            if canon not in seen:
+                seen.add(canon)
+                names.append(canon)
+    return names
+
+
+def _run_checked(ctx: MachineContext, argv: Sequence[str], *, capture: bool = False,
+                 env: dict[str, str] | None = None) -> bytes:
+    result = ctx.runner(list(argv), env=env, capture=capture, timeout=None if not capture else 600)
+    if not succeeded(result):
+        raise ToolchainError(describe_failure(result))
+    return result.stdout
+
+
+def import_checks(checks_file: Path) -> list[str]:
+    """Check statements: every non-blank line not starting with `#` (inline `#` is kept)."""
+    from mpcore.fs import ensure_local
+
+    ensure_local(checks_file)
+    lines = checks_file.read_text(encoding="utf-8").splitlines()
+    return [line for line in lines if line.strip() and not line.startswith("#")]
+
+
+def _check_imports(ctx: MachineContext, python: Path, checks: Sequence[str]) -> list[str]:
+    failures: list[str] = []
+    for line in checks:
+        result = ctx.runner([str(python), "-c", line], capture=True, timeout=60)
+        if not succeeded(result):
+            tail = result.stderr.decode("utf-8", errors="replace").strip().splitlines()[-3:]
+            detail = " | ".join(tail)
+            failures.append(f"{line} ({detail})" if detail else line)
+    return failures
+
+
+def _plugin_python_requires(profile: Any) -> tuple[list[str], list[str], list[str]]:
+    if profile is None:
+        return [], [], []
+    from mpcli.plugins import resolve_profile_plugins
+
+    req = resolve_profile_plugins(profile).requires
+    return list(req.python), list(req.python_overrides), list(req.python_checks)
+
+
+def run_phase(profile: Any, *, dry_run: bool, runner: Runner | None = None) -> PhaseResult:
+    """Roll CPython (downgrade-guarded), compile with overrides (user + plugins), exact-sync, verify, link, prune."""
+    from mpcli.plugins import merge_python_checks, merge_python_overrides, merge_python_requirements
+
+    ctx = machine_context(profile, runner=runner, dry_run=dry_run)
+    actions: list[str] = []
+    try:
+        plugin_reqs, plugin_overrides, plugin_checks = _plugin_python_requires(profile)
+        req_file, overrides_file, checks_file = _resolve_python_files(ctx, plugin_reqs)
+        if req_file is None and not plugin_reqs:
+            return PhaseResult(name="python", status="skipped", message="No Python requirements declared.")
+        user_reqs = read_text_list(req_file, required=True) if req_file is not None else []
+        user_overrides = read_text_list(overrides_file, required=True) if overrides_file is not None else []
+        user_checks = import_checks(checks_file) if checks_file is not None else []
+        effective_checks = merge_python_checks(user_checks, plugin_checks)
+        effective_reqs = merge_python_requirements(user_reqs, plugin_reqs) if (plugin_reqs or req_file is None) else user_reqs
+        merged_reqs = effective_reqs if (plugin_reqs or req_file is None) else None
+        merged_overrides = (
+            merge_python_overrides(user_overrides, plugin_overrides)
+            if (plugin_overrides or overrides_file is None)
+            else None
+        )
+        direct_pkgs = _direct_url_packages(effective_reqs)
+        uv = ensure_formula(profile, ctx, "uv", "uv")
+        raw_list = _run_checked(ctx, [uv, "python", "list", "--only-downloads", "--all-versions"], capture=True)
+        downloadable = downloadable_stable_versions(raw_list.decode("utf-8", errors="replace"))
+        if not downloadable:
+            raise ToolchainError("uv returned no downloadable stable CPython versions.")
+        latest = downloadable[-1]
+        installed = installed_stable_versions(_uv_python_dir(ctx))
+        if installed and installed[-1] > latest:
+            raise ToolchainError(
+                f"Downgrade refused: uv's latest downloadable CPython is {latest}, "
+                f"but {installed[-1]} is already installed.")
+        version = str(latest)
+        req_label = req_file.name if req_file is not None else "plugins"
+        ov_label = overrides_file.name if overrides_file is not None else "plugin-overrides"
+        plugin_note = f" + {len(plugin_reqs)} plugin req(s)" if (req_file is not None and plugin_reqs) else ""
+        actions += [f"uv python install {version} --default", f"link ~/.local/bin/python{{,3}} to {version}",
+                    f"uv pip compile {req_label}{plugin_note} with {ov_label} and exact-sync",
+                    f"run {len(effective_checks)} import check(s)"]
+        old_versions = [str(v) for v in installed if v < latest]
+        actions += [f"uv python uninstall {v}" for v in old_versions]
+        if dry_run:
+            return PhaseResult(name="python", status="changed", actions=tuple(actions))
+        _run_checked(ctx, [uv, "python", "install", version, "--default", "--preview-features", "python-install-default"])
+        found = _run_checked(ctx, [uv, "python", "find", version], capture=True).decode("utf-8", errors="replace").strip()
+        target = Path(found.splitlines()[-1]) if found else Path("")
+        if not found:
+            raise ToolchainError(f"uv python find {version} returned an empty path.")
+        replace_symlink(target, ctx.local_bin / "python")
+        replace_symlink(target, ctx.local_bin / "python3")
+        ctx.cache_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=ctx.cache_dir) as staging:
+            staging_dir = Path(staging)
+            compile_req = req_file
+            if merged_reqs is not None or compile_req is None:
+                compile_req = staging_dir / "effective-requirements.txt"
+                write_file_locked(compile_req, ("\n".join(merged_reqs or ()) + "\n").encode("utf-8"))
+            compile_overrides = overrides_file
+            if merged_overrides is not None or compile_overrides is None:
+                compile_overrides = staging_dir / "effective-overrides.txt"
+                content = "\n".join(merged_overrides or ()) + ("\n" if merged_overrides else "")
+                write_file_locked(compile_overrides, content.encode("utf-8"))
+            lock = staging_dir / "lock.txt"
+            compile_argv = [
+                uv, "pip", "compile", str(compile_req), "--python", str(target),
+                "--overrides", str(compile_overrides), "-o", str(lock), "--quiet",
+            ]
+            for pkg in direct_pkgs:
+                compile_argv.extend(["--refresh-package", pkg])
+            _run_checked(ctx, compile_argv)
+            sync_argv = [uv, "pip", "sync", "--python", str(target), "--break-system-packages"]
+            for pkg in direct_pkgs:
+                sync_argv.extend(["--reinstall-package", pkg])
+            sync_argv.append(str(lock))
+            _run_checked(ctx, sync_argv)
+        _run_checked(ctx, [uv, "cache", "clean", "--quiet"], capture=True)
+        failed_checks = _check_imports(ctx, target, effective_checks)
+        if failed_checks:
+            raise ToolchainError(
+                "Import checks failed after sync (a package may have been silently downgraded): "
+                + "; ".join(failed_checks))
+        linked, removed = link_console_scripts(target.parent, ctx.local_bin, ctx.state_dir / CONSOLE_MANIFEST,
+                                               uv_root=_uv_python_dir(ctx))
+        actions.append(f"linked {len(linked)} console script(s)" + (f", removed {len(removed)}" if removed else ""))
+        # Prune old CPythons last, after the new environment passed checks and links moved.
+        for old in old_versions:
+            _run_checked(ctx, [uv, "python", "uninstall", old])
+    except (MachineConfigError, ToolchainError, OSError, ValueError) as exc:
+        return PhaseResult(name="python", status="failed", message=str(exc), actions=tuple(actions), exit_code=1)
+    return PhaseResult(name="python", status="changed", actions=tuple(actions), message=f"Python {version} synced.")
+
+
+def _requirement_name(line: str) -> str | None:
+    if line.startswith("-"):
+        return None
+    try:
+        return canonicalize_name(Requirement(line).name)
+    except InvalidRequirement:
+        head = re.split(r"[\s\[<>=!~;]", line, maxsplit=1)[0]
+        return canonicalize_name(head) if head else None
+
+
+def _names_from_requirements(lines: Iterable[str]) -> set[str]:
+    names = set()
+    for line in lines:
+        name = _requirement_name(line)
+        if name:
+            names.add(name)
+    return names
+
+
+def _installed_distributions(ctx: MachineContext) -> list[dict[str, Any]]:
+    user_python = ctx.local_bin / "python3"
+    python = str(user_python) if os.access(user_python, os.X_OK) else find_tool(ctx, "python3")
+    if python is None:
+        return []
+    result = ctx.runner([python, "-c", _DIST_SCRIPT], capture=True, timeout=60)
+    if not succeeded(result):
+        return []
+    try:
+        data = json.loads(result.stdout)
+    except ValueError:
+        return []
+    return data if isinstance(data, list) else []
+
+
+def _metadata_closure(selected: set[str], distributions: list[dict[str, Any]]) -> set[str]:
+    by_name = {canonicalize_name(item["name"]): item for item in distributions if item.get("name")}
+    visited: set[str] = set()
+    stack = list(selected)
+    while stack:
+        current = stack.pop()
+        if current in visited or current not in by_name:
+            continue
+        visited.add(current)
+        for raw in by_name[current].get("requires") or ():
+            try:
+                req = Requirement(raw)
+                if req.marker is not None and not req.marker.evaluate():
+                    continue
+                dep = canonicalize_name(req.name)
+            except InvalidRequirement:
+                dep = _requirement_name(raw)
+            if dep and dep not in visited:
+                stack.append(dep)
+    return visited
+
+
+def python_inventory(ctx: MachineContext, *, profile: Any = None) -> tuple[set[str], set[str], set[str]]:
+    """Return `(selected, installed, keep_closure)` normalized to PEP 503 names (read-only)."""
+    from mpcli.plugins import merge_python_overrides, merge_python_requirements
+
+    req_file = ctx.package_file(REQUIREMENTS_FILE) if ctx.packages_dir else None
+    overrides = ctx.package_file(OVERRIDES_FILE) if ctx.packages_dir else None
+    user_req_lines = read_text_list(req_file, required=False) if req_file else []
+    user_ov_lines = read_text_list(overrides, required=False) if overrides else []
+    plugin_reqs, plugin_overrides, _ = _plugin_python_requires(profile)
+    effective_req_lines = merge_python_requirements(user_req_lines, plugin_reqs) if plugin_reqs else user_req_lines
+    effective_ov_lines = merge_python_overrides(user_ov_lines, plugin_overrides) if plugin_overrides else user_ov_lines
+    selected = _names_from_requirements(effective_req_lines)
+    distributions = _installed_distributions(ctx)
+    installed = {canonicalize_name(item["name"]) for item in distributions if item.get("name")}
+    uv = find_tool(ctx, "uv")
+    user_python = ctx.local_bin / "python3"
+    python_bin = str(user_python) if os.access(user_python, os.X_OK) else find_tool(ctx, "python3")
+    can_compile = bool(uv and ((req_file and req_file.is_file()) or plugin_reqs) and ((overrides and overrides.is_file()) or plugin_overrides))
+    if can_compile and uv:
+        with tempfile.TemporaryDirectory() as staging:
+            staging_dir = Path(staging)
+            compile_req = req_file
+            if plugin_reqs or compile_req is None or not compile_req.is_file():
+                compile_req = staging_dir / "effective-requirements.txt"
+                compile_req.write_text("\n".join(effective_req_lines) + "\n", encoding="utf-8")
+            compile_ov = overrides
+            if plugin_overrides or compile_ov is None or not compile_ov.is_file():
+                compile_ov = staging_dir / "effective-overrides.txt"
+                compile_ov.write_text("\n".join(effective_ov_lines) + "\n", encoding="utf-8")
+            lock = staging_dir / "lock.txt"
+            compile_argv = [uv, "pip", "compile", str(compile_req), "--overrides", str(compile_ov), "-o", str(lock),
+                            "--quiet"]
+            if python_bin:
+                compile_argv.extend(["--python", python_bin])
+            # Read-only inventory must never download a CPython interpreter.
+            compiled = ctx.runner(compile_argv, env={"UV_PYTHON_DOWNLOADS": "never"}, capture=True, timeout=180)
+            if succeeded(compiled) and lock.is_file():
+                closure = _names_from_requirements(read_text_list(lock, required=False))
+                return selected, installed, closure
+    return selected, installed, _metadata_closure(selected, distributions)

@@ -1,0 +1,74 @@
+#compdef update
+# Completion for the `update` shell function. Built-in and loaded plugin/external command
+# names first; then brew formulae/casks for install/uninstall, taps for tap/untap,
+# external `completion_argv` candidates for subcommands and 3rd-arg targets (e.g. stacks),
+# and mactrl's own completion for built-in commands.
+_update() {
+    local -a names ext_subs
+    if (( CURRENT == 2 )); then
+        names=(${(f)"$(command mactrl completion-data legacy-names 2>/dev/null)"})
+        (( ${#names} )) && _describe -t mactrl 'update command' names
+        _update_brew_commands
+        return
+    fi
+    case "$words[2]" in
+        install) _update_install_targets ;;
+        uninstall) _update_uninstall_targets ;;
+        tap|untap) _update_tap_targets ;;
+        *)
+            if (( CURRENT == 3 )); then
+                ext_subs=(${(f)"$(command mactrl completion-data "$words[2]" 2>/dev/null)"})
+                if (( ${#ext_subs} )); then
+                    _describe -t external "$words[2] subcommand" ext_subs
+                    return
+                fi
+            elif (( CURRENT >= 4 )); then
+                ext_subs=(${(f)"$(command mactrl completion-data "${words[2]}:${words[3]}" 2>/dev/null)"})
+                if (( ${#ext_subs} )); then
+                    _describe -t external "$words[2] $words[3] target" ext_subs
+                    return
+                fi
+            fi
+            names=(${(f)"$(command mactrl completion-data legacy-names 2>/dev/null)"})
+            if (( ${names[(Ie)$words[2]]} )); then
+                words=(mactrl "${(@)words[2,-1]}")
+                (( CURRENT-- ))
+                (( $+functions[_mactrl] )) && _mactrl
+            elif (( $+functions[_brew] )); then
+                words=(brew "${(@)words[2,-1]}")
+                (( CURRENT-- ))
+                _brew
+            fi
+            ;;
+    esac
+}
+
+_update_brew_commands() {
+    local -a subs
+    (( $+commands[brew] )) || return 0
+    subs=(${(f)"$(command brew commands --quiet 2>/dev/null)"})
+    (( ${#subs} )) && _describe -t brew 'brew command' subs
+}
+
+_update_install_targets() {
+    local -a formulae casks
+    formulae=(${(f)"$(command brew formulae 2>/dev/null)"})
+    casks=(${(f)"$(command brew casks 2>/dev/null)"})
+    _alternative "formulae:formula:compadd -a formulae" "casks:cask:compadd -a casks"
+}
+
+_update_uninstall_targets() {
+    local -a installed_formulae installed_casks
+    installed_formulae=(${(f)"$(command brew list --formula 2>/dev/null)"})
+    installed_casks=(${(f)"$(command brew list --cask 2>/dev/null)"})
+    _alternative "formulae:installed formula:compadd -a installed_formulae" \
+        "casks:installed cask:compadd -a installed_casks"
+}
+
+_update_tap_targets() {
+    local -a taps
+    taps=(${(f)"$(command brew tap 2>/dev/null)"})
+    compadd -a taps
+}
+
+_update "$@"

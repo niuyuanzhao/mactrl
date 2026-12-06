@@ -1,0 +1,34 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Node / Web builds
+node_modules/
+dist/
+build/
+.vite/
+
+# Go / Swift / C
+*.o
+*.dylib
+.build/
+.swiftpm/
+
+# macOS / editors / local state
+.DS_Store
+*.swp
+.env
+.env.*
+!.env.example
+*.db
+*.db-wal
+*.db-shm
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.log

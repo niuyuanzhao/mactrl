@@ -1,0 +1,3 @@
+#compdef mactrl
+# Typer's completion protocol: mactrl computes the candidates for the current words.
+eval $(env _TYPER_COMPLETE_ARGS="${words[1,$CURRENT]}" _MACTRL_COMPLETE=complete_zsh mactrl)

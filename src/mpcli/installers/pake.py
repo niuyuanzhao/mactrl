@@ -19,7 +19,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from mpcore.fs import write_file_locked
 from mpcore.process import ProcessResult
 
-from .app_installer import bundle_id, find_app
+from .app_installer import InstallError, bundle_id, find_app, swap_in
 
 MANAGED_BY = "pake-sync"
 PAKE_BUNDLE_PREFIX = "com.pake."
@@ -135,7 +135,10 @@ class PakeBuilder:
         work = self.work_root / app.name
         work.mkdir(parents=True, exist_ok=True)
         for leftover in [*work.glob("*.app"), *work.glob("*.dmg"), *work.glob("*/*.app"), *work.glob("*/*.dmg")]:
-            shutil.rmtree(leftover) if leftover.is_dir() else leftover.unlink()
+            if leftover.is_symlink() or not leftover.is_dir():
+                leftover.unlink(missing_ok=True)
+            else:
+                shutil.rmtree(leftover)
         icon_arg, warning = materialize_icon(app.icon, work)
         # `--targets app` avoids the DMG step, whose Finder scripting hangs without a GUI session;
         # user flags come last so an explicit --targets wins.
@@ -151,11 +154,9 @@ class PakeBuilder:
         target = self.apps_dir / f"{app.name}.app"
         # Drop the record before replacing so a half-finished swap never looks current.
         _record_path(self.state_dir, app.name).unlink(missing_ok=True)
-        if target.exists():
-            shutil.rmtree(target)
-        self.apps_dir.mkdir(parents=True, exist_ok=True)
-        copy = self._runner(["/usr/bin/ditto", str(built), str(target)], capture=True)
-        if copy.timed_out or copy.returncode != 0:
+        try:
+            swap_in(built, target, runner=lambda cmd: self._runner(list(cmd), capture=True))
+        except InstallError:
             return PakeOutcome(app.name, "failed", f"could not copy the app into {self.apps_dir}")
         record = PakeRecord(managed_by=MANAGED_BY, sig=sig, name=app.name, url=app.url)
         write_file_locked(_record_path(self.state_dir, app.name), record.model_dump_json().encode("utf-8"))

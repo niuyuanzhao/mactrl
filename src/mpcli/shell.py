@@ -30,8 +30,14 @@ _PLUGIN = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
 _ALIAS = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
 ZSHRC_BEGIN, ZSHRC_END = "# >>> mactrl loader >>>", "# <<< mactrl loader <<<"
 ZSHENV_BEGIN, ZSHENV_END = "# >>> mactrl env >>>", "# <<< mactrl env <<<"
-_LEGACY_ZSHRC_FENCES = (("# >>> macos-platform loader >>>", "# <<< macos-platform loader <<<"),)
-_LEGACY_ZSHENV_FENCES = (("# >>> macos-platform env >>>", "# <<< macos-platform env <<<"),)
+_LEGACY_ZSHRC_FENCES = (
+    ("# >>> macos-platform loader >>>", "# <<< macos-platform loader <<<"),
+    ("# >>> MacOSConfigs Loader >>>", "# <<< MacOSConfigs Loader <<<"),
+)
+_LEGACY_ZSHENV_FENCES = (
+    ("# >>> macos-platform env >>>", "# <<< macos-platform env <<<"),
+    ("# >>> MacOSConfigs env >>>", "# <<< MacOSConfigs env <<<"),
+)
 
 
 class ZshPlugin(BaseModel):
@@ -137,6 +143,13 @@ def render_zshenv(profile_path: Path, root: Path, brew_prefix: Path) -> str:
     ])
 
 
+def _fence_pattern(start_marker: str, end_marker: str) -> re.Pattern[str]:
+    return re.compile(
+        rf"(?m)^{re.escape(start_marker)}\n.*?^{re.escape(end_marker)}[ \t]*\n?",
+        re.DOTALL,
+    )
+
+
 def merge_fenced_block(
     existing: str,
     block: str,
@@ -146,13 +159,18 @@ def merge_fenced_block(
     legacy_fences: tuple[tuple[str, str], ...] = (),
 ) -> str:
     """Replace an existing managed block (or legacy fence) in place, preserving unrelated lines."""
-    for start_marker, end_marker in ((begin, end), *legacy_fences):
-        pattern = re.compile(
-            rf"(?m)^{re.escape(start_marker)}\n.*?^{re.escape(end_marker)}[ \t]*\n?",
-            re.DOTALL,
-        )
+    current_pattern = _fence_pattern(begin, end)
+    legacy_patterns = [_fence_pattern(start_marker, end_marker) for start_marker, end_marker in legacy_fences]
+    if current_pattern.search(existing):
+        replaced = current_pattern.sub(lambda _: block, existing, count=1)
+        for pattern in legacy_patterns:
+            replaced = pattern.sub("", replaced)
+        return replaced if replaced.endswith("\n") else replaced + "\n"
+    for index, pattern in enumerate(legacy_patterns):
         if pattern.search(existing):
-            replaced = pattern.sub(block, existing, count=1)
+            replaced = pattern.sub(lambda _: block, existing, count=1)
+            for other in legacy_patterns:
+                replaced = other.sub("", replaced)
             return replaced if replaced.endswith("\n") else replaced + "\n"
     if not existing.strip():
         return block
@@ -283,7 +301,11 @@ def run_zsh_phase(profile: Any, *, dry_run: bool, runner: Runner | None = None,
 def _installed_plugins(directory: Path) -> set[str]:
     if not directory.is_dir():
         return set()
-    return {entry.name for entry in directory.iterdir() if entry.is_dir() and not entry.name.startswith(".")}
+    return {
+        entry.name
+        for entry in directory.iterdir()
+        if not entry.is_symlink() and entry.is_dir() and not entry.name.startswith(".")
+    }
 
 
 def run_plugins_phase(profile: Any, *, dry_run: bool, runner: Runner | None = None) -> PhaseResult:
@@ -300,7 +322,7 @@ def run_plugins_phase(profile: Any, *, dry_run: bool, runner: Runner | None = No
         base.mkdir(parents=True, exist_ok=True)
     for plugin in declaration.plugins:
         target = base / plugin.name
-        if target.is_dir():
+        if not target.is_symlink() and target.is_dir():
             argv = ["git", "-C", str(target), "pull", "--quiet"]
             actions.append(f"update {plugin.name}")
         else:
@@ -315,7 +337,11 @@ def run_plugins_phase(profile: Any, *, dry_run: bool, runner: Runner | None = No
     for name in sorted(_installed_plugins(base) - declared):
         actions.append(f"remove undeclared plugin {name}")
         if not dry_run:
-            shutil.rmtree(base / name)
+            target = base / name
+            if target.is_symlink():
+                target.unlink(missing_ok=True)
+            else:
+                shutil.rmtree(target)
     if failures:
         return PhaseResult(name="zsh-plugins", status="failed", message="; ".join(failures),
                            actions=tuple(actions), exit_code=1)

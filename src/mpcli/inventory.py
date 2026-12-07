@@ -128,7 +128,16 @@ def _brew_groups(
     on_request = dependency = casks = taps = deps_raw = set()
     if brew is not None:
         on_request = _lines(ctx, [brew, "list", "--formula", "--installed-on-request", "-1"])
-        dependency = _lines(ctx, [brew, "list", "--formula", "--installed-as-dependency", "-1"])
+        dep_result = ctx.runner([brew, "list", "--formula", "--no-installed-on-request", "-1"],
+                                capture=True, timeout=300)
+        if succeeded(dep_result):
+            dependency = {
+                line.strip()
+                for line in dep_result.stdout.decode("utf-8", errors="replace").splitlines()
+                if line.strip()
+            }
+        else:
+            dependency = _lines(ctx, [brew, "list", "--formula", "--installed-as-dependency", "-1"])
         casks = _lines(ctx, [brew, "list", "--cask", "-1"])
         taps = _lines(ctx, [brew, "tap"])
         roots = sorted(raw_formulae | raw_casks)

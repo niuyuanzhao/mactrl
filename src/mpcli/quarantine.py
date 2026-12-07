@@ -57,11 +57,11 @@ def cask_quarantine_targets(caskroom: Path) -> list[Path]:
     """Return each `<cask>/<version>/` directory plus the first-level symlink targets inside it."""
     targets: list[Path] = []
     for cask in _entries(caskroom):
-        if cask.name.startswith(".") or not cask.is_dir():
+        if cask.name.startswith(".") or cask.is_symlink() or not cask.is_dir():
             continue
         for version in _entries(cask):
             # Hidden entries such as `.metadata` are Homebrew bookkeeping, not payloads.
-            if version.name.startswith(".") or not version.is_dir():
+            if version.name.startswith(".") or version.is_symlink() or not version.is_dir():
                 continue
             targets.append(version)
             for entry in _entries(version):

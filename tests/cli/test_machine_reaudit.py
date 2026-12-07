@@ -22,23 +22,26 @@ def _profile_file(tmp_path, **fields):
     return path
 
 
-def test_console_scripts_linked_by_legacy_are_repointed_without_a_manifest(tmp_path):
+def test_console_scripts_repoint_only_manifest_owned_links_and_leave_unlisted_uv_links_alone(tmp_path):
     root = tmp_path / "uv" / "python"
     old_bin, new_bin = root / "cpython-3.14.9" / "bin", root / "cpython-3.15.2" / "bin"
     for directory in (old_bin, new_bin):
         directory.mkdir(parents=True)
-        (directory / "jupyter").write_text("#!/bin/sh\n")
-        (directory / "jupyter").chmod(0o755)
+        for name in ("jupyter", "custom-uv"):
+            (directory / name).write_text("#!/bin/sh\n")
+            (directory / name).chmod(0o755)
     user_bin = tmp_path / "bin"
     user_bin.mkdir()
     (user_bin / "jupyter").symlink_to(old_bin / "jupyter")
-    manifest = tmp_path / "state" / "python-console-scripts.txt"  # empty: legacy manifest not imported
-    linked, _ = python.link_console_scripts(new_bin, user_bin, manifest, uv_root=root, search_dirs=[])
-    assert linked == ["jupyter"] and os.readlink(user_bin / "jupyter") == str(new_bin / "jupyter")
-    # Roll on: the old CPython goes away and nothing dangles.
-    for item in old_bin.iterdir():
-        item.unlink()
-    assert (user_bin / "jupyter").exists()
+    (user_bin / "custom-uv").symlink_to(old_bin / "custom-uv")
+    manifest = tmp_path / "state" / "python-console-scripts.txt"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text("jupyter\n")
+    linked, removed = python.link_console_scripts(new_bin, user_bin, manifest, uv_root=root, search_dirs=[])
+    assert linked == ["jupyter"] and removed == []
+    assert os.readlink(user_bin / "jupyter") == str(new_bin / "jupyter")
+    # Pre-existing symlink under uv_root not listed in the manifest is preserved untouched.
+    assert os.readlink(user_bin / "custom-uv") == str(old_bin / "custom-uv")
 
 
 def test_legacy_console_manifest_is_merged_not_replaced(tmp_path, monkeypatch):

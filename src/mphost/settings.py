@@ -132,6 +132,7 @@ class StaleRestartSettings(BaseModel):
 
     manual_commands: list[str] = Field(default_factory=lambda: ["tmux"])
     report_patterns: list[str] = Field(default_factory=list)
+    scan_prefixes: list[str] = Field(default_factory=lambda: ["org.macos-platform."])
     wait_seconds: float = Field(default=40.0, gt=0, le=600)
 
 

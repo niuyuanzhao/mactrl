@@ -10,7 +10,13 @@ import typer
 
 from mpcore.fs import file_lock, stat_passive
 from mpcore.launchd import (
-    ServiceSpec, privileged_install_steps, privileged_uninstall_steps, render_runbook, stage_system_plist,
+    DEFAULT_DAEMON_DIR,
+    ServiceSpec,
+    privileged_install_steps,
+    privileged_uninstall_steps,
+    render_runbook,
+    retire_legacy_services,
+    stage_system_plist,
 )
 from mpcore.reconcile import Reconciler
 from mpcore.resource import ManifestError
@@ -51,26 +57,72 @@ def _observe(
     return {"has_changes": changes, "plans": results}
 
 
+def _retired_labels_for(profile: Any, desired: list[Any]) -> list[str]:
+    mapping = getattr(profile, "service_retired_labels", None) or {}
+    if not mapping:
+        return []
+    labels: list[str] = []
+    seen: set[str] = set()
+    for item in desired:
+        for retired in mapping.get(item.id, ()):
+            if retired not in seen:
+                seen.add(retired)
+                labels.append(retired)
+    return labels
+
+
+def _present_system_retired_labels(adapter: Any, labels: list[str]) -> tuple[Path, list[str]]:
+    plist_dir = Path(getattr(adapter, "_plist_dir", DEFAULT_DAEMON_DIR))
+    present: list[str] = []
+    for label in labels:
+        plist_path = plist_dir / f"{label}.plist"
+        if plist_path.is_symlink() or plist_path.exists():
+            present.append(label)
+    return plist_dir, present
+
+
 def _apply_pairs(profile: Any, pairs: list[Any], reconciler: Reconciler, allow_prune: bool) -> _Result:
     results: list[_Result] = []
     for adapter, desired in pairs:
-        if getattr(adapter, "domain", None) == "system":
+        raw_domain = str(getattr(adapter, "domain", ""))
+        if raw_domain == "system":
             # System daemons are check-only: changes go to the operator's privileged runbook.
-            results.append(_system_runbook(profile, reconciler.plan(adapter, desired, allow_prune=allow_prune),
-                                           desired))
+            results.append(_system_runbook(
+                profile,
+                reconciler.plan(adapter, desired, allow_prune=allow_prune),
+                desired,
+                adapter=adapter,
+            ))
             continue
+        retired_applied: list[dict[str, str]] = []
+        if raw_domain.startswith("gui"):
+            retired_labels = _retired_labels_for(profile, desired)
+            if retired_labels:
+                acted = retire_legacy_services(adapter, retired_labels, dry_run=False)
+                retired_applied = [{"id": label, "op": "retire"} for label in acted]
         report = reconciler.apply(adapter, desired, allow_prune=allow_prune)
-        results.append({"adapter_name": report.adapter_name, "verified": report.verified,
-                        "errors": report.errors,
-                        "applied": [{"id": action.id, "op": action.op} for action in report.applied]})
+        results.append({
+            "adapter_name": report.adapter_name,
+            "verified": report.verified,
+            "errors": report.errors,
+            "applied": [*retired_applied, *({"id": action.id, "op": action.op} for action in report.applied)],
+        })
         if not report.verified:
             break
     return {"ok": all(result["verified"] for result in results), "dry_run": False, "reports": results}
 
 
-def _system_runbook(profile: Any, plan: Any, desired: list[Any]) -> _Result:
+def _system_runbook(profile: Any, plan: Any, desired: list[Any], *, adapter: Any = None) -> _Result:
     specs = {item.id: item.desired_state for item in desired}
     steps = []
+    retired_labels = _retired_labels_for(profile, desired)
+    if retired_labels:
+        daemon_dir, present_retired = _present_system_retired_labels(adapter, retired_labels)
+        for label in present_retired:
+            steps += privileged_uninstall_steps(
+                ServiceSpec(label=label, program_arguments=["/usr/bin/true"], domain="system"),
+                daemon_dir=str(daemon_dir),
+            )
     for action in plan.actions:
         if action.op in ("add", "update") and action.id in specs:
             staged = stage_system_plist(specs[action.id], expand(profile.host.staging_dir))
@@ -137,21 +189,35 @@ def run_services_phase(profile: Any, *, dry_run: bool, runner: Any = None) -> An
     for adapter, desired in pairs:
         raw_domain = str(getattr(adapter, "domain", "gui"))
         domain = "system" if raw_domain == "system" else "gui"
+        retired_labels = _retired_labels_for(profile, desired)
         plan = reconciler.plan(adapter, desired, allow_prune=False)
         if dry_run:
+            if domain == "gui" and retired_labels:
+                for label in retire_legacy_services(adapter, retired_labels, dry_run=True):
+                    actions.append(f"retire {domain} service {label}")
+            elif domain == "system" and retired_labels:
+                _, present_retired = _present_system_retired_labels(adapter, retired_labels)
+                for label in present_retired:
+                    actions.append(f"retire {domain} service {label}")
             for act in plan.actions:
                 if act.op != "noop":
                     actions.append(f"{act.op} {domain} service {act.id}")
             continue
         if domain == "system":
-            if plan.has_changes:
-                rb = _system_runbook(profile, plan, desired)
+            _, present_retired = _present_system_retired_labels(adapter, retired_labels) if retired_labels else (Path(DEFAULT_DAEMON_DIR), [])
+            if plan.has_changes or present_retired:
+                rb = _system_runbook(profile, plan, desired, adapter=adapter)
                 if rb.get("privileged_runbook"):
                     runbooks.append(str(rb["privileged_runbook"]))
                     warnings.append(
                         f"System LaunchDaemon changes require sudo (runbook staged under {profile.host.staging_dir})."
                     )
             continue
+        if retired_labels:
+            acted_retired = retire_legacy_services(adapter, retired_labels, dry_run=False)
+            for label in acted_retired:
+                actions.append(f"retire {domain} service {label}")
+                changed = True
         if not plan.has_changes:
             continue
         report = reconciler.apply(adapter, desired, allow_prune=False)

@@ -120,6 +120,7 @@ class PlatformProfile(BaseModel):
     services: list[ServiceSpec] = Field(default_factory=list)
     packages: dict[str, list[str]] = Field(default_factory=dict)
     service_modules: dict[str, str] = Field(default_factory=dict)
+    service_retired_labels: dict[str, list[str]] = Field(default_factory=dict)
     package_modules: dict[str, str] = Field(default_factory=dict)
     machine: MachineSettings = Field(default_factory=MachineSettings)
     host: HostSettings = Field(default_factory=HostSettings)
@@ -162,6 +163,22 @@ class PlatformProfile(BaseModel):
         undeclared = {key for key in self.package_modules.keys() - package_keys if not key.startswith("brew:")}
         if self.service_modules.keys() - labels or undeclared:
             raise ValueError("Module gates must reference declared services or packages.")
+        if self.service_retired_labels.keys() - labels:
+            raise ValueError("service_retired_labels must reference declared services.")
+        for active_label, retired_list in self.service_retired_labels.items():
+            seen_retired: set[str] = set()
+            for retired in retired_list:
+                if (
+                    not isinstance(retired, str)
+                    or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", retired)
+                    or ".." in retired
+                ):
+                    raise ValueError(f"Invalid retired launchd label {retired!r}.")
+                if retired == active_label:
+                    raise ValueError(f"Retired label {retired!r} must be distinct from active service label.")
+                if retired in seen_retired:
+                    raise ValueError(f"Duplicate retired label {retired!r} for service {active_label!r}.")
+                seen_retired.add(retired)
         modules = [
             *self.enabled_modules,
             *self.service_modules.values(),

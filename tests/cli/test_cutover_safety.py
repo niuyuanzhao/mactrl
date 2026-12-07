@@ -1,0 +1,534 @@
+"""Focused regression tests for P0/P1/P2 cutover safety fixes across mpcli."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import plistlib
+import stat
+import tomllib
+
+import pytest
+
+from mpcore.launchd import ServiceSpec, render_plist_bytes
+from mpcore.process import ProcessResult
+from machine_fakes import FakeRunner, make_profile, result
+from mpcli import brew, inventory, quarantine, shell
+from mpcli.installers import app_installer, hammerspoon, pake
+from mpcli.main import run_apply, run_services_phase
+from mpcli.manifest import PlatformProfile, load_profile
+from mpcli.plugins import PluginLoadSpec, PluginRequiresSpec
+from mpcli.toolchains import python as py_toolchain
+
+
+def _proc_result(argv, *, code=0, stdout=b"", stderr=b""):
+    return ProcessResult(
+        argv=list(argv),
+        returncode=code,
+        stdout=stdout,
+        stderr=stderr,
+        timed_out=False,
+        duration_ms=0,
+    )
+
+
+def _make_app(path: Path, bundle_id: str = "org.example.app", marker: str = "v1") -> Path:
+    (path / "Contents").mkdir(parents=True, exist_ok=True)
+    (path / "Contents" / "Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": bundle_id}))
+    (path / "Contents" / "marker").write_text(marker)
+    return path
+
+
+# 1. detect_self_homebrew_pin under short PATH when sys.executable resolves to Cellar/python@3.13/...
+def test_detect_self_homebrew_pin_uses_sys_prefix_and_file_under_short_path(tmp_path: Path, monkeypatch) -> None:
+    cellar_mactrl = tmp_path / "opt" / "homebrew" / "Cellar" / "mactrl" / "0.1.1"
+    venv = cellar_mactrl / "libexec"
+    (venv / "bin").mkdir(parents=True)
+    (cellar_mactrl / "INSTALL_RECEIPT.json").write_text(json.dumps({"source": {"tap": "example/tap"}}))
+
+    cellar_py = tmp_path / "opt" / "homebrew" / "Cellar" / "python@3.13" / "3.13.2" / "bin" / "python3.13"
+    cellar_py.parent.mkdir(parents=True)
+    cellar_py.write_text("#!/bin/sh\n")
+    venv_py = venv / "bin" / "python"
+    venv_py.symlink_to(cellar_py)
+
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    monkeypatch.setattr(brew.shutil, "which", lambda name, path=None: None)
+    monkeypatch.setattr(brew.sys, "executable", str(venv_py))
+    monkeypatch.setattr(brew.sys, "prefix", str(venv))
+    monkeypatch.setattr(brew, "__file__", str(tmp_path / "outside" / "brew.py"))
+
+    assert brew.detect_self_homebrew_pin() == ("example/tap", "example/tap/mactrl")
+
+    # Also succeeds via __file__ alone if sys.prefix is outside Cellar.
+    mod_file = venv / "lib" / "python3.13" / "site-packages" / "mpcli" / "brew.py"
+    mod_file.parent.mkdir(parents=True)
+    mod_file.write_text("# stub\n")
+    monkeypatch.setattr(brew.sys, "prefix", str(tmp_path / "other"))
+    monkeypatch.setattr(brew, "__file__", str(mod_file))
+    assert brew.detect_self_homebrew_pin() == ("example/tap", "example/tap/mactrl")
+
+
+# 2. externally_restarted preservation in _apply_leaf_mutation and sync_declaration
+def test_uninstall_preserves_plugin_owned_externally_restarted(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(brew, "find_brew", lambda: "/fake/brew")
+    packages = tmp_path / "packages"
+    packages.mkdir()
+    (packages / "homebrew.toml").write_text(
+        'formulae = ["btop", "jq"]\n'
+        'externally_restarted = ["cliproxyapi", "btop"]\n'
+    )
+    plugin_dir = tmp_path / "gateway-plugin"
+    plugin_dir.mkdir()
+    (plugin_dir / "mactrl-plugin.yaml").write_text(
+        "schema_version: 1\n"
+        "name: gateway\n"
+        "requires:\n"
+        "  brew_formulae: [cliproxyapi]\n"
+        "  brew_restart_service: [cliproxyapi]\n"
+    )
+    profile = make_profile(
+        tmp_path,
+        packages_dir=packages,
+        enabled_modules=["gateway"],
+        plugins=[PluginLoadSpec(source=f"path:{plugin_dir}", module="gateway")],
+    )
+    fake = FakeRunner().on("/fake/brew")
+    assert brew.register(profile, "uninstall", ["btop"], runner=fake) == 0
+    stored = tomllib.loads((packages / "homebrew.toml").read_text())
+    assert stored["formulae"] == ["jq"]
+    assert stored["externally_restarted"] == ["cliproxyapi"]
+
+    # sync_declaration also preserves plugin-owned externally_restarted entries.
+    sync_fake = (
+        FakeRunner()
+        .on("/fake/brew", "tap", reply="")
+        .on("/fake/brew", "leaves", reply="jq\ncliproxyapi\n")
+        .on("/fake/brew", "list", "--cask", "--full-name", "-1", reply="")
+    )
+    ctx = brew.machine_context(profile, runner=sync_fake)
+    brew.sync_declaration(
+        ctx,
+        "/fake/brew",
+        plugin_requires=PluginRequiresSpec(brew_formulae=["cliproxyapi"]),
+    )
+    stored_after_sync = tomllib.loads((packages / "homebrew.toml").read_text())
+    assert stored_after_sync["formulae"] == ["jq"]
+    assert stored_after_sync["externally_restarted"] == ["cliproxyapi"]
+
+
+# 3. uncached-plugin guard in brew-upgrade and python phases
+def test_brew_upgrade_and_python_refuse_uncached_active_plugins(tmp_path: Path, monkeypatch) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(brew, "find_brew", lambda: "/fake/brew")
+
+    packages = tmp_path / "packages"
+    packages.mkdir()
+    (packages / "homebrew.toml").write_text('formulae = ["jq"]\n')
+    (packages / "python-requirements.txt").write_text("httpx\n")
+    (packages / "python-overrides.txt").write_text("")
+    (packages / "python-import-checks.txt").write_text("import json\n")
+
+    profile = make_profile(
+        tmp_path,
+        packages_dir=packages,
+        enabled_modules=["core"],
+        plugins=[PluginLoadSpec(source="github:example/uncached-plugin@main", module="core")],
+    )
+
+    brew_fake = FakeRunner(strict=True)
+    brew_outcome = brew.run_upgrade_phase(profile, dry_run=False, runner=brew_fake)
+    assert brew_outcome.status == "failed"
+    assert "uncached-plugin" in brew_outcome.message
+    assert "plugins-fetch" in brew_outcome.message
+    assert brew_fake.calls == []
+
+    py_fake = FakeRunner(strict=True)
+    py_outcome = py_toolchain.run_phase(profile, dry_run=False, runner=py_fake)
+    assert py_outcome.status == "failed"
+    assert "uncached-plugin" in py_outcome.message
+    assert "plugins-fetch" in py_outcome.message
+    assert py_fake.calls == []
+
+
+# 4. link_console_scripts interpreter protection & unlisted uv link preservation
+def test_link_console_scripts_never_links_or_removes_interpreters_and_keeps_unlisted_uv_links(tmp_path: Path) -> None:
+    uv_root = tmp_path / "uv" / "python"
+    old_bin = uv_root / "cpython-3.14.9" / "bin"
+    new_bin = uv_root / "cpython-3.15.2" / "bin"
+    for directory in (old_bin, new_bin):
+        directory.mkdir(parents=True)
+        for name in ("python", "python3", "python3.15", "python3-config", "ruff", "unlisted-tool"):
+            script = directory / name
+            script.write_text("#!/bin/sh\n")
+            script.chmod(0o755)
+
+    user_bin = tmp_path / "bin"
+    user_bin.mkdir()
+    # Pre-existing interpreter symlinks (even if mistakenly listed in previous manifest!)
+    for interp in ("python", "python3", "python3.15", "python3-config"):
+        (user_bin / interp).symlink_to(old_bin / interp)
+    # Pre-existing symlink under uv_root NOT in previous manifest
+    (user_bin / "unlisted-tool").symlink_to(old_bin / "unlisted-tool")
+
+    manifest = tmp_path / "state" / "python-console-scripts.txt"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text("python\npython3\npython3.15\npython3-config\n")
+
+    linked, removed = py_toolchain.link_console_scripts(
+        new_bin, user_bin, manifest, uv_root=uv_root, search_dirs=[]
+    )
+    assert linked == ["ruff"]
+    assert removed == []
+    assert manifest.read_text() == "ruff\n"
+    for interp in ("python", "python3", "python3.15", "python3-config"):
+        assert (user_bin / interp).is_symlink()
+        assert os.readlink(user_bin / interp) == str(old_bin / interp)
+    assert os.readlink(user_bin / "unlisted-tool") == str(old_bin / "unlisted-tool")
+    assert os.readlink(user_bin / "ruff") == str(new_bin / "ruff")
+
+
+# 5. shell.py legacy MacOSConfigs fences + deduplication + symlink-safe plugin pruning
+def test_shell_replaces_legacy_macosconfigs_fences_and_deduplicates_coexisting_blocks(tmp_path: Path, monkeypatch) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    shell_dir = tmp_path / "shell"
+    shell_dir.mkdir()
+    (shell_dir / "shell.toml").write_text("fastfetch = false\n")
+    profile_file = tmp_path / "profile.yaml"
+    profile_file.write_text("state_dir: /tmp/s\n")
+
+    (home / ".zshrc").write_text(
+        "# user zshrc\n"
+        "# >>> MacOSConfigs Loader >>>\n"
+        "source /legacy/loader.zsh\n"
+        "# <<< MacOSConfigs Loader <<<\n"
+    )
+    (home / ".zshenv").write_text(
+        "# user zshenv\n"
+        "# >>> MacOSConfigs env >>>\n"
+        "export LEGACY=1\n"
+        "# <<< MacOSConfigs env <<<\n"
+    )
+
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    monkeypatch.setenv("MACTRL_PROFILE", str(profile_file))
+    monkeypatch.setattr("mpcli.brew.find_brew", lambda: None)
+    monkeypatch.setattr("mpcli.brew.default_brew_prefix", lambda: Path("/opt/fake-prefix"))
+
+    profile = make_profile(tmp_path, shell_dir=shell_dir)
+    outcome = shell.run_zsh_phase(profile, dry_run=False, runner=FakeRunner(strict=True))
+    assert outcome.status == "changed"
+    zshrc_text = (home / ".zshrc").read_text()
+    zshenv_text = (home / ".zshenv").read_text()
+    assert "# user zshrc" in zshrc_text
+    assert "MacOSConfigs Loader" not in zshrc_text
+    assert zshrc_text.count(shell.ZSHRC_BEGIN) == 1
+    assert "# user zshenv" in zshenv_text
+    assert "MacOSConfigs env" not in zshenv_text
+    assert zshenv_text.count(shell.ZSHENV_BEGIN) == 1
+
+    # When both current and legacy fences coexist, legacy fences are stripped cleanly.
+    coexisting = (
+        "# top\n"
+        f"{shell.ZSHRC_BEGIN}\nold-current\n{shell.ZSHRC_END}\n"
+        "# middle\n"
+        "# >>> MacOSConfigs Loader >>>\nold-legacy\n# <<< MacOSConfigs Loader <<<\n"
+        "# >>> macos-platform loader >>>\nold-platform\n# <<< macos-platform loader <<<\n"
+        "# bottom\n"
+    )
+    merged = shell.merge_fenced_block(
+        coexisting,
+        f"{shell.ZSHRC_BEGIN}\nfresh\n{shell.ZSHRC_END}\n",
+        begin=shell.ZSHRC_BEGIN,
+        end=shell.ZSHRC_END,
+        legacy_fences=shell._LEGACY_ZSHRC_FENCES,
+    )
+    assert merged.count(shell.ZSHRC_BEGIN) == 1
+    assert "fresh" in merged
+    assert "MacOSConfigs Loader" not in merged
+    assert "macos-platform loader" not in merged
+    assert "# top" in merged and "# middle" in merged and "# bottom" in merged
+
+
+def test_shell_plugins_phase_ignores_symlink_entries_without_deleting_target(tmp_path: Path, monkeypatch) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    shell_dir = tmp_path / "shell"
+    shell_dir.mkdir()
+    (shell_dir / "shell.toml").write_text("fastfetch = false\n")
+    monkeypatch.setenv("HOME", str(home))
+    profile = make_profile(tmp_path, shell_dir=shell_dir)
+    base = shell.plugin_root(shell.machine_context(profile))
+    base.mkdir(parents=True)
+    outside = tmp_path / "outside-plugin"
+    outside.mkdir()
+    (outside / "keep.txt").write_text("safe")
+    (base / "linked").symlink_to(outside, target_is_directory=True)
+
+    outcome = shell.run_plugins_phase(profile, dry_run=False, runner=FakeRunner(strict=True))
+    assert outcome.status == "ok"
+    assert (outside / "keep.txt").read_text() == "safe"
+
+
+# 6. Hammerspoon legacy MacOSConfigs Loader replacement
+def test_hammerspoon_replaces_legacy_macosconfigs_loader_stub(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    loader = home / ".hammerspoon" / "init.lua"
+    loader.parent.mkdir(parents=True)
+    legacy_stub = (
+        "-- user preamble\n"
+        "hs.hotkey.bind({'cmd', 'alt'}, 'R', hs.reload)\n\n"
+        "-- MacOSConfigs Loader\n"
+        'local cloud_init = os.getenv("HOME") .. "/Documents/MacOSConfigs/hammerspoon/init.lua"\n'
+        "if hs.fs.attributes(cloud_init) then\n"
+        "    dofile(cloud_init)\n"
+        "end\n"
+    )
+    loader.write_text(legacy_stub, encoding="utf-8")
+    init_path = tmp_path / "state" / "hammerspoon" / "init.lua"
+    assert hammerspoon.install_loader(home, init_path, dry_run=False) is True
+    updated = loader.read_text(encoding="utf-8")
+    assert "MacOSConfigs Loader" not in updated
+    assert "cloud_init" not in updated
+    assert "-- user preamble" in updated
+    assert "hs.hotkey.bind({'cmd', 'alt'}, 'R', hs.reload)" in updated
+    assert "-- >>> mactrl hammerspoon >>>" in updated
+    assert hammerspoon.install_loader(home, init_path, dry_run=False) is False
+
+    # Strictly legacy stub file with no user lines is replaced cleanly.
+    pure_legacy = (
+        "-- MacOSConfigs Loader\n"
+        'local cloud_init = "/legacy/init.lua"\n'
+        "if hs.fs.attributes(cloud_init) then\n"
+        "    dofile(cloud_init)\n"
+        "end\n"
+    )
+    loader.write_text(pure_legacy, encoding="utf-8")
+    assert hammerspoon.install_loader(home, init_path, dry_run=False) is True
+    assert loader.read_text(encoding="utf-8") == hammerspoon.render_loader(init_path)
+
+
+# 7. inventory.py Homebrew 7 --no-installed-on-request + fallback
+def test_inventory_falls_back_to_installed_as_dependency_when_no_installed_on_request_fails(
+    tmp_path: Path, monkeypatch
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    packages = tmp_path / "packages"
+    packages.mkdir()
+    (packages / "homebrew.toml").write_text('formulae = ["jq"]\n')
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr("mpcli.brew.find_brew", lambda: "/b/brew")
+    monkeypatch.setattr("mpcli.brew.detect_self_homebrew_pin", lambda executable=None: (None, None))
+    monkeypatch.setattr(inventory.shutil, "which", lambda name, path=None: None)
+    fake = (
+        FakeRunner()
+        .on("/b/brew", "list", "--formula", "--installed-on-request", reply="jq\n")
+        .on("/b/brew", "list", "--formula", "--no-installed-on-request", reply=result([], returncode=1, stderr="invalid option"))
+        .on("/b/brew", "list", "--formula", "--installed-as-dependency", reply="oniguruma\norphan\n")
+        .on("/b/brew", "list", "--cask", reply="")
+        .on("/b/brew", "tap", reply="")
+        .on("/b/brew", "deps", reply="oniguruma\n")
+    )
+    report = inventory.collect_inventory(make_profile(tmp_path, packages_dir=packages), runner=fake)
+    assert report.dependencies["brew/formula"] == {"oniguruma"}
+    assert report.pending["brew/formula"] == {"orphan"}
+    assert fake.ran("/b/brew", "list", "--formula", "--no-installed-on-request")
+    assert fake.ran("/b/brew", "list", "--formula", "--installed-as-dependency")
+
+
+# 8. retired legacy LaunchAgent & LaunchDaemon cutover support
+def test_service_retired_labels_validation() -> None:
+    base = {
+        "state_dir": "/tmp/state",
+        "cache_dir": "/tmp/cache",
+        "services": [{"label": "org.example.new", "program_arguments": ["/usr/bin/true"]}],
+    }
+    valid = PlatformProfile.model_validate({**base, "service_retired_labels": {"org.example.new": ["com.legacy.old"]}})
+    assert valid.service_retired_labels == {"org.example.new": ["com.legacy.old"]}
+
+    with pytest.raises(ValueError, match="declared services"):
+        PlatformProfile.model_validate({**base, "service_retired_labels": {"org.example.missing": ["com.legacy.old"]}})
+    with pytest.raises(ValueError, match="distinct"):
+        PlatformProfile.model_validate({**base, "service_retired_labels": {"org.example.new": ["org.example.new"]}})
+    with pytest.raises(ValueError, match="Invalid retired"):
+        PlatformProfile.model_validate({**base, "service_retired_labels": {"org.example.new": ["../bad"]}})
+
+
+def test_services_phase_and_apply_retire_legacy_gui_and_system_services(tmp_path: Path) -> None:
+    gui_dir = tmp_path / "agents"
+    gui_dir.mkdir()
+    sys_dir = tmp_path / "daemons"
+    sys_dir.mkdir()
+    staging_dir = tmp_path / "staging"
+
+    old_gui_plist = gui_dir / "com.legacy.worker.plist"
+    old_gui_plist.write_bytes(render_plist_bytes(ServiceSpec(label="com.legacy.worker", program_arguments=["/usr/bin/true"])))
+    old_sys_plist = sys_dir / "com.legacy.daemon.plist"
+    old_sys_plist.write_bytes(
+        render_plist_bytes(ServiceSpec(label="com.legacy.daemon", program_arguments=["/usr/bin/true"], domain="system"))
+    )
+
+    profile_path = tmp_path / "profile.json"
+    profile_path.write_text(json.dumps({
+        "state_dir": str(tmp_path / "state"),
+        "cache_dir": str(tmp_path / "cache"),
+        "host": {"staging_dir": str(staging_dir)},
+        "services": [
+            {
+                "label": "org.example.worker",
+                "program_arguments": ["/usr/bin/true"],
+                "plist_dir": str(gui_dir),
+            },
+            {
+                "label": "org.example.daemon",
+                "program_arguments": ["/usr/bin/true"],
+                "domain": "system",
+                "plist_dir": str(sys_dir),
+            },
+        ],
+        "service_retired_labels": {
+            "org.example.worker": ["com.legacy.worker"],
+            "org.example.daemon": ["com.legacy.daemon"],
+        },
+    }))
+    profile = load_profile(profile_path)
+
+    loaded = {"com.legacy.worker": True, "org.example.worker": False, "org.example.daemon": False}
+    events: list[tuple[str, str]] = []
+
+    def launchctl_runner(argv, **_kwargs):
+        cmd = argv[1]
+        target = argv[-1]
+        label = target.rsplit("/", 1)[-1].removesuffix(".plist")
+        events.append((cmd, label))
+        if cmd == "print":
+            if loaded.get(label):
+                return _proc_result(argv, stdout=b"state = running\npid = 42\n")
+            return _proc_result(argv, code=3, stderr=b"Could not find service")
+        if cmd == "bootout":
+            loaded[label] = False
+            return _proc_result(argv)
+        if cmd == "bootstrap":
+            loaded[label] = True
+            return _proc_result(argv)
+        return _proc_result(argv)
+
+    # Dry-run reports both gui and system retire actions without mutating disk or booting out.
+    dry = run_services_phase(profile, dry_run=True, runner=launchctl_runner)
+    assert dry.status == "changed"
+    assert "retire gui service com.legacy.worker" in dry.actions
+    assert "retire system service com.legacy.daemon" in dry.actions
+    assert old_gui_plist.exists() and old_sys_plist.exists()
+    assert not any(cmd == "bootout" for cmd, _ in events)
+
+    # Live run retires gui service BEFORE bootstrapping new gui service, and prepends system uninstall BEFORE install.
+    events.clear()
+    live = run_services_phase(profile, dry_run=False, runner=launchctl_runner)
+    assert live.status == "changed"
+    assert "retire gui service com.legacy.worker" in live.actions
+    assert "add gui service org.example.worker" in live.actions
+    assert not old_gui_plist.exists()
+    assert (gui_dir / "org.example.worker.plist").is_file()
+    bootout_idx = events.index(("bootout", "com.legacy.worker"))
+    bootstrap_idx = events.index(("bootstrap", "org.example.worker"))
+    assert bootout_idx < bootstrap_idx
+
+    runbook = live.details.get("privileged_runbook", "")
+    assert "system/com.legacy.daemon" in runbook
+    assert "system/org.example.daemon" in runbook
+    assert runbook.index("system/com.legacy.daemon") < runbook.index("org.example.daemon.plist")
+
+    # Also verify run_apply retires legacy gui labels when run directly.
+    old_gui_plist.write_bytes(render_plist_bytes(ServiceSpec(label="com.legacy.worker", program_arguments=["/usr/bin/true"])))
+    loaded["com.legacy.worker"] = True
+    apply_res = run_apply(profile_path, dry_run=False, runner=lambda argv: launchctl_runner(argv))
+    assert not old_gui_plist.exists()
+    gui_report = next(r for r in apply_res["reports"] if r["applied"])
+    assert {"id": "com.legacy.worker", "op": "retire"} in gui_report["applied"]
+
+
+# 10. P2 symlink safety hardening tests
+def test_pake_unlinks_symlink_leftovers_and_uses_atomic_swap(tmp_path: Path) -> None:
+    apps_dir = tmp_path / "Applications"
+    work_root = tmp_path / "work"
+    outside = tmp_path / "outside-target"
+    outside.mkdir()
+    (outside / "important.txt").write_text("keep")
+
+    app_work = work_root / "Docs"
+    app_work.mkdir(parents=True)
+    (app_work / "stale.app").symlink_to(outside, target_is_directory=True)
+    _make_app(apps_dir / "Docs.app", "com.pake.docs", marker="v1")
+
+    def failing_ditto_runner(argv, cwd=None, env=None, capture=True, timeout=None):
+        if argv[0] == "/fake/pake":
+            _make_app(Path(cwd) / "out" / "Docs.app", "com.pake.docs", marker="v2")
+            return _proc_result(argv)
+        if argv[0] == "/usr/bin/ditto":
+            return _proc_result(argv, code=1, stderr=b"copy failed")
+        return _proc_result(argv)
+
+    builder = pake.PakeBuilder(
+        apps_dir=apps_dir,
+        state_dir=tmp_path / "state",
+        work_root=work_root,
+        pake="/fake/pake",
+        runner=failing_ditto_runner,
+    )
+    outcome = builder.build(pake.PakeApp("Docs", "http://127.0.0.1/"), "sig2")
+    assert outcome.status == "failed"
+    # Symlink leftover was unlinked, NOT followed with rmtree.
+    assert (outside / "important.txt").read_text() == "keep"
+    assert not (app_work / "stale.app").is_symlink()
+    # Atomic swap_in kept the existing v1 app intact when ditto failed!
+    assert (apps_dir / "Docs.app" / "Contents" / "marker").read_text() == "v1"
+
+
+def test_app_installer_handles_unreadable_subdir_and_symlink_prune(tmp_path: Path) -> None:
+    receipts = tmp_path / "receipts"
+    receipts.mkdir()
+    outside = tmp_path / "outside-real-app"
+    _make_app(outside, "org.example.real")
+    symlink_app = tmp_path / "Applications" / "Linked.app"
+    symlink_app.parent.mkdir(parents=True)
+    symlink_app.symlink_to(outside, target_is_directory=True)
+    (receipts / "linked.json").write_text(
+        json.dumps({"path": str(symlink_app), "version": "1", "bundle_id": "org.example.real"})
+    )
+
+    installer = app_installer.AppBundleInstaller(receipts, runner=lambda argv: _proc_result(argv))
+    removed, warnings = installer.prune([])
+    assert removed == [str(symlink_app)]
+    assert not symlink_app.is_symlink()
+    assert (outside / "Contents" / "Info.plist").is_file()
+    assert any("symlink" in w for w in warnings)
+
+    # _removable_without_sudo returns False when a subdirectory cannot be listed by os.walk.
+    locked_app = _make_app(tmp_path / "Applications" / "Locked.app", "org.example.locked")
+    secret_dir = locked_app / "Contents" / "Secret"
+    secret_dir.mkdir()
+    secret_dir.chmod(0)
+    try:
+        assert installer._removable_without_sudo(locked_app) is False
+    finally:
+        secret_dir.chmod(stat.S_IRWXU)
+
+
+def test_quarantine_targets_skip_symlink_cask_and_version_dirs(tmp_path: Path) -> None:
+    caskroom = tmp_path / "Caskroom"
+    outside = tmp_path / "outside-cask"
+    (outside / "1.0").mkdir(parents=True)
+    real_ver = caskroom / "real-cask" / "2.0"
+    real_ver.mkdir(parents=True)
+    (caskroom / "linked-cask").symlink_to(outside, target_is_directory=True)
+    (caskroom / "real-cask" / "linked-ver").symlink_to(outside / "1.0", target_is_directory=True)
+
+    targets = quarantine.cask_quarantine_targets(caskroom)
+    assert targets == [real_ver]

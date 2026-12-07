@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mactrl"
-version = "0.1.1"
+version = "0.1.2"
 description = "MaCtrl: declarative macOS workstation CLI and host TCC-anchor lifecycle manager (mpcli + mphost)."
 readme = "README.md"
 license = { text = "MIT" }
@@ -12,7 +12,7 @@ requires-python = ">=3.11"
 dependencies = [
     "httpx>=0.27",
     "lxml>=5.0",
-    "mactrl-core>=0.1.0",
+    "mactrl-core>=0.1.1",
     "packaging>=23",
     "pydantic>=2.0",
     "PyYAML>=6.0",

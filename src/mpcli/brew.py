@@ -154,7 +154,16 @@ def detect_self_homebrew_pin(
     if executable is not None:
         candidates.append(Path(executable))
     else:
-        found = shutil.which("mactrl")
+        if sys.prefix:
+            candidates.append(Path(sys.prefix))
+        candidates.append(Path(__file__))
+        search_path = os.pathsep.join(
+            part for part in (os.environ.get("PATH", ""), "/opt/homebrew/bin", "/usr/local/bin") if part
+        )
+        try:
+            found = shutil.which("mactrl", path=search_path)
+        except TypeError:
+            found = shutil.which("mactrl")
         if found:
             candidates.append(Path(found))
         if sys.executable:
@@ -550,7 +559,14 @@ def sync_declaration(
         declared = {*captured.taps, *captured.formulae, *captured.casks}
         trusted = [name for name in dict.fromkeys(previous.trusted) if name in declared]
         restart = [name for name in captured.formulae if name in set(previous.restart_service)]
-        ext_restart = [name for name in captured.formulae if name in set(previous.externally_restarted)]
+        plugin_formulae = {
+            normalize_brew_formula(name) for name in (plugin_requires.brew_formulae if plugin_requires else ())
+        }
+        known_formulae = {normalize_brew_formula(name) for name in captured.formulae} | plugin_formulae
+        ext_restart = [
+            name for name in dict.fromkeys(previous.externally_restarted)
+            if normalize_brew_formula(name) in known_formulae
+        ]
         captured = captured.model_copy(update={
             "trusted": trusted,
             "restart_service": restart,
@@ -689,7 +705,15 @@ def run_upgrade_phase(profile: Any, *, dry_run: bool, runner: Runner | None = No
     actions: list[str] = []
     warnings: list[str] = []
     try:
-        plugin_requires = resolve_profile_plugins(profile).requires
+        resolved_plugins = resolve_profile_plugins(profile)
+        uncached = [item.name for item in resolved_plugins.plugins if item.status == "uncached"]
+        if uncached:
+            raise BrewError(
+                f"Active plugin(s) are not cached yet ({', '.join(uncached)}); "
+                "run `mactrl sync --only plugins-fetch` (or `mactrl plugin update`) first so "
+                "Homebrew cleanup cannot strip plugin-owned packages."
+            )
+        plugin_requires = resolved_plugins.requires
         brew = ensure_brew(ctx, actions)
         if brew is None:
             return _result("brew-upgrade", actions, changed=True, message="Homebrew is not installed.")
@@ -994,7 +1018,11 @@ def _apply_leaf_mutation(
         formula_set = set(formulae)
         trusted = [item for item in trusted if item in declared]
         restart_service = [item for item in restart_service if item in formula_set]
-        externally_restarted = [item for item in externally_restarted if item in formula_set]
+        if mode in ("auto", "formula"):
+            externally_restarted = [
+                item for item in externally_restarted
+                if not any(_matches_target(item, raw, normalizer=normalize_brew_formula) for raw in targets)
+            ]
 
     try:
         return HomebrewDeclaration(

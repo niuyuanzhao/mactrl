@@ -126,7 +126,8 @@ def test_upgrade_restarts_changed_services_except_externally_restarted_ones(tmp_
 
 
 
-def test_empty_declaration_never_reaches_bundle_cleanup(tmp_path):
+def test_empty_declaration_never_reaches_bundle_cleanup(tmp_path, monkeypatch):
+    monkeypatch.setattr(brew, "detect_self_homebrew_pin", lambda executable=None: (None, None))
     packages = _packages(tmp_path)
     (packages / "homebrew.toml").write_text("formulae = []\n")
     fake = FakeRunner().on(BREW)

@@ -160,6 +160,7 @@ def test_inventory_computes_dependencies_pending_missing_and_external_providers(
     (packages / "homebrew.toml").write_text(
         'taps = ["acme/tools"]\nformulae = ["jq", "acme/tools/widget", "absent"]\ncasks = ["viewer"]\n')
     monkeypatch.setattr("mpcli.brew.find_brew", lambda: "/b/brew")
+    monkeypatch.setattr("mpcli.brew.detect_self_homebrew_pin", lambda executable=None: (None, None))
     monkeypatch.setattr(inventory.shutil, "which", lambda name, path=None: None)
     ext_bin = tmp_path / "ext-inv"
     ext_bin.write_text("#!/bin/sh\n")
@@ -172,7 +173,7 @@ def test_inventory_computes_dependencies_pending_missing_and_external_providers(
     })
     fake = (FakeRunner()
             .on("/b/brew", "list", "--formula", "--installed-on-request", reply="jq\nwidget\nstray\n")
-            .on("/b/brew", "list", "--formula", "--installed-as-dependency", reply="oniguruma\norphan\n")
+            .on("/b/brew", "list", "--formula", "--no-installed-on-request", reply="oniguruma\norphan\n")
             .on("/b/brew", "list", "--cask", reply="viewer\nextra-cask\n")
             .on("/b/brew", "tap", reply="acme/tools\nold/tap\n")
             .on("/b/brew", "deps", reply="oniguruma\nother/tap/libx\n:macOS >= 14\n:Acme/tools/req-cask\n")

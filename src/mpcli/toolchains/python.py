@@ -87,6 +87,9 @@ def _is_under(target: str, root: Path) -> bool:
         return False
 
 
+_INTERPRETER_LINK = re.compile(r"^python(?:\d+(?:\.\d+)*)?(?:-config)?$")
+
+
 def link_console_scripts(
     managed_bin: Path, user_bin: Path, manifest: Path, *, uv_root: Path | None = None,
     search_dirs: Sequence[Path] | None = None, dry_run: bool = False,
@@ -104,11 +107,14 @@ def link_console_scripts(
             if not entry.is_file() or not os.access(entry, os.X_OK):
                 continue
             name = entry.name
+            # Never hijack interpreter symlinks (python, python3, python3.15, python3-config).
+            if _INTERPRETER_LINK.fullmatch(name):
+                continue
             dest = user_bin / name
             if dest.exists() or dest.is_symlink():
-                # Any link into the uv root is ours to re-point (also links recorded by an older
-                # manifest that was not carried over); a user's own file or foreign link is left alone.
-                if not dest.is_symlink() or not _is_under(os.readlink(dest), root):
+                # Only re-point links that we created (recorded in manifest) and that still
+                # point under uv_root; leave user files, interpreter links, and foreign symlinks alone.
+                if name not in previous or not dest.is_symlink() or not _is_under(os.readlink(dest), root):
                     continue
             shadowed = any((d / name).exists() for d in dirs if d != user_bin and not _is_under(str(d), root))
             if shadowed:
@@ -117,6 +123,8 @@ def link_console_scripts(
                 replace_symlink(entry, dest)
             linked.append(name)
     for name in sorted(previous - set(linked)):
+        if _INTERPRETER_LINK.fullmatch(name):
+            continue
         dest = user_bin / name
         if dest.is_symlink() and _is_under(os.readlink(dest), root):
             if not dry_run:
@@ -200,12 +208,21 @@ def _check_imports(ctx: MachineContext, python: Path, checks: Sequence[str]) -> 
     return failures
 
 
-def _plugin_python_requires(profile: Any) -> tuple[list[str], list[str], list[str]]:
+def _plugin_python_requires(profile: Any, *, require_cached: bool = False) -> tuple[list[str], list[str], list[str]]:
     if profile is None:
         return [], [], []
     from mpcli.plugins import resolve_profile_plugins
 
-    req = resolve_profile_plugins(profile).requires
+    resolved = resolve_profile_plugins(profile)
+    if require_cached:
+        uncached = [item.name for item in resolved.plugins if item.status == "uncached"]
+        if uncached:
+            raise ToolchainError(
+                f"Active plugin(s) are not cached yet ({', '.join(uncached)}); "
+                "run `mactrl sync --only plugins-fetch` (or `mactrl plugin update`) first so "
+                "Python exact-sync cannot strip plugin-owned packages."
+            )
+    req = resolved.requires
     return list(req.python), list(req.python_overrides), list(req.python_checks)
 
 
@@ -216,7 +233,7 @@ def run_phase(profile: Any, *, dry_run: bool, runner: Runner | None = None) -> P
     ctx = machine_context(profile, runner=runner, dry_run=dry_run)
     actions: list[str] = []
     try:
-        plugin_reqs, plugin_overrides, plugin_checks = _plugin_python_requires(profile)
+        plugin_reqs, plugin_overrides, plugin_checks = _plugin_python_requires(profile, require_cached=True)
         req_file, overrides_file, checks_file = _resolve_python_files(ctx, plugin_reqs)
         if req_file is None and not plugin_reqs:
             return PhaseResult(name="python", status="skipped", message="No Python requirements declared.")

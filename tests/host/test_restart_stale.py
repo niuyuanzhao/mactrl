@@ -181,3 +181,62 @@ def test_stale_phase_runs_report_patterns_once_across_groups_and_passes_runner(t
     assert report.notes.count("1 processes matching 'claude-session-supervisor' run replaced files") == 1
     assert len(launchctl_calls) == 3
 
+
+def test_stale_phase_discovers_and_restarts_plugin_managed_launchagents(tmp_path: Path, monkeypatch) -> None:
+    home = tmp_path / "home"
+    agents_dir = home / "Library" / "LaunchAgents"
+    agents_dir.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+
+    plugin_spec = _spec("org.macos-platform.rime-rerank", "/old/python3", "-m", "rime_rerank")
+    disabled_spec = _spec("org.macos-platform.disabled-svc", "/old/python3", "-m", "disabled")
+    other_spec = _spec("com.unrelated.agent", "/old/python3", "-m", "other")
+    for spec in (plugin_spec, disabled_spec, other_spec):
+        (agents_dir / f"{spec.label}.plist").write_bytes(render_plist_bytes(spec))
+    # Symlinked plist should be skipped.
+    outside_plist = tmp_path / "outside.plist"
+    outside_plist.write_bytes(render_plist_bytes(_spec("org.macos-platform.symlinked", "/old/python3")))
+    (agents_dir / "org.macos-platform.symlinked.plist").symlink_to(outside_plist)
+
+    class Profile:
+        state_dir = str(tmp_path / "state")
+        enabled_modules: list[str] = []
+        services = [disabled_spec]
+        service_modules = {disabled_spec.label: "disabled-mod"}
+        host = HostSettings(
+            anchor=AnchorAppSettings(app_path="/Applications/Example Host.app", executable_name="example-host"),
+        ).model_copy(update={"stale": HostSettings().stale.model_copy(update={"wait_seconds": 2})})
+
+    fake = FakeLaunchctl()
+    fake.jobs["gui/501/org.macos-platform.rime-rerank"] = 700
+    fake.jobs["gui/501/org.macos-platform.disabled-svc"] = 701
+    fake.jobs["gui/501/com.unrelated.agent"] = 702
+    fake.on_start = lambda target: fake.jobs.__setitem__(target, 705)
+
+    def runner(argv):
+        if argv[0] == "/bin/launchctl":
+            return fake(argv)
+        if argv[0] == "/usr/bin/pgrep":
+            return result(argv, stdout=b"")
+        if argv[0] == "/bin/ps":
+            return result(argv, stdout=b"/old/python3 -m rime_rerank\n")
+        if argv[0] == "/usr/sbin/lsof":
+            pid = int(argv[3])
+            return result(argv, stdout=f"p{pid}\ni1\nn/gone/{pid}\n".encode() if pid == 700 else b"")
+        raise AssertionError(argv)
+
+    report = run_stale_phase(
+        Profile(),
+        dry_run=False,
+        adapter_for=lambda spec: LaunchdAdapter(
+            Path(spec.plist_dir or agents_dir), runner=fake, uid=501, sleep=lambda s: None
+        ),
+        runner=runner,
+    )
+    assert report.ok and report.changed
+    assert "restarted org.macos-platform.rime-rerank: pid 700 -> 705" in report.notes
+    assert not any("disabled-svc" in " ".join(call) for call in fake.calls)
+    assert not any("unrelated" in " ".join(call) for call in fake.calls)
+    assert not any("symlinked" in " ".join(call) for call in fake.calls)
+
+

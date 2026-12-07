@@ -19,6 +19,10 @@ APP_PATH = Path("/Applications/Hammerspoon.app")
 _BEGIN_MARKER = "-- >>> mactrl hammerspoon >>>"
 _END_MARKER = "-- <<< mactrl hammerspoon <<<"
 _LEGACY_HEADER = "-- Managed by macos-platform: loads the packaged Terminal hotkeys."
+_LEGACY_LOADER_RE = re.compile(
+    r"(?m)^--[ \t]*MacOSConfigs Loader[ \t]*\n(?:(?!^--[ \t]*>>>).)*?^end[ \t]*\n?",
+    re.DOTALL,
+)
 
 
 def _lua_string(text: str) -> str:
@@ -51,7 +55,12 @@ def _merge_lua_loader(existing: str, block: str) -> str:
         re.DOTALL,
     )
     if pattern.search(existing):
-        replaced = pattern.sub(block, existing, count=1)
+        replaced = pattern.sub(lambda _: block, existing, count=1)
+        replaced = _LEGACY_LOADER_RE.sub("", replaced)
+        return replaced if replaced.endswith("\n") else replaced + "\n"
+    if _LEGACY_LOADER_RE.search(existing):
+        replaced = _LEGACY_LOADER_RE.sub(lambda _: block, existing, count=1)
+        replaced = _LEGACY_LOADER_RE.sub("", replaced)
         return replaced if replaced.endswith("\n") else replaced + "\n"
     sep = "\n" if existing.endswith("\n") else "\n\n"
     return f"{existing}{sep}{block}"

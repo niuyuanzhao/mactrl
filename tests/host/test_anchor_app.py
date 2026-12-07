@@ -141,3 +141,17 @@ def test_probe_reports_errors_instead_of_a_verdict(tmp_path: Path) -> None:
 def test_info_plist_is_background_only() -> None:
     info = plistlib.loads(render_info_plist(AnchorAppSettings()))
     assert info["LSUIElement"] is True and info["CFBundlePackageType"] == "APPL"
+
+
+def test_install_anchor_app_unlinks_symlink_instead_of_rmtree(tmp_path: Path) -> None:
+    outside = tmp_path / "outside-bundle"
+    outside.mkdir()
+    (outside / "keep.txt").write_text("safe")
+    settings = _settings(tmp_path, _payload(tmp_path))
+    settings.app.parent.mkdir(parents=True, exist_ok=True)
+    settings.app.symlink_to(outside, target_is_directory=True)
+    outcome = install_anchor_app(settings, rebuild=True, runner=FakeCodesign())
+    assert outcome.changed
+    assert not settings.app.is_symlink() and settings.app.is_dir()
+    assert (outside / "keep.txt").read_text() == "safe"
+

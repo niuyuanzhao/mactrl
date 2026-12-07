@@ -9,7 +9,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from mpcore.fs import write_file_locked
+from mpcore.fs import read_plist_dict, write_file_locked
 from mpcore.launchd import DEFAULT_DAEMON_DIR, LaunchdAdapter, ServiceSpec
 from mpcore.process import ProcessResult, run_argv
 
@@ -127,6 +127,59 @@ def run_phase(
     return HostPhaseResult(name="host", ok=not failures, changed=changed, notes=notes, failures=failures)
 
 
+def _discovered_prefix_agents(
+    profile: Any,
+    prefixes: Sequence[str],
+    existing_labels: set[str],
+) -> list[ServiceSpec]:
+    """Scan ~/Library/LaunchAgents for extra plugin-managed LaunchAgents matching scan_prefixes."""
+    clean_prefixes = tuple(prefix for prefix in prefixes if prefix)
+    if not clean_prefixes:
+        return []
+    agents_dir = Path.home() / "Library" / "LaunchAgents"
+    if not agents_dir.is_dir():
+        return []
+    declared_labels = {spec.label for spec in getattr(profile, "services", []) or []}
+    disabled_labels = declared_labels - existing_labels
+    discovered: list[ServiceSpec] = []
+    seen = set(existing_labels) | disabled_labels
+    for plist_path in sorted(agents_dir.glob("*.plist")):
+        if plist_path.is_symlink() or not plist_path.is_file():
+            continue
+        data = read_plist_dict(plist_path)
+        if not isinstance(data, dict):
+            continue
+        label = data.get("Label")
+        if not isinstance(label, str) or label in seen:
+            continue
+        if not label.startswith(clean_prefixes):
+            continue
+        raw_args = data.get("ProgramArguments")
+        if isinstance(raw_args, list) and raw_args and all(isinstance(arg, str) and arg for arg in raw_args):
+            program_args = list(raw_args)
+        else:
+            raw_program = data.get("Program")
+            if not isinstance(raw_program, str) or not raw_program:
+                continue
+            program_args = [raw_program]
+        program = data.get("Program")
+        try:
+            spec = ServiceSpec(
+                label=label,
+                program_arguments=program_args,
+                program=program if isinstance(program, str) and program else None,
+                domain="gui",
+                run_at_load=bool(data.get("RunAtLoad", False)),
+                keep_alive=data.get("KeepAlive", False),
+                plist_dir=str(agents_dir),
+            )
+        except ValueError:
+            continue
+        seen.add(label)
+        discovered.append(spec)
+    return discovered
+
+
 def run_stale_phase(
     profile: Any,
     *,
@@ -139,7 +192,11 @@ def run_stale_phase(
     """Restart (or with dry_run only list) services of enabled modules running replaced executables."""
     host = _settings_from(profile, settings)
     runner = runner or run_argv
-    specs = list(services) if services is not None else enabled_services(profile)
+    if services is not None:
+        specs = list(services)
+    else:
+        specs = enabled_services(profile)
+        specs.extend(_discovered_prefix_agents(profile, host.stale.scan_prefixes, {spec.label for spec in specs}))
     anchors = {str(host.anchor.executable)}
     if adapter_for is None:
         def adapter_for(spec: ServiceSpec) -> LaunchdAdapter:

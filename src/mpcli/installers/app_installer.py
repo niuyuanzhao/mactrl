@@ -293,12 +293,25 @@ class AppBundleInstaller:
     def _removable_without_sudo(self, app: Path) -> bool:
         if not os.access(app.parent, os.W_OK):
             return False
+        if app.is_symlink():
+            return True
         uid = os.getuid()
-        for directory, _, _ in os.walk(app):
-            info = os.lstat(directory)
+        unreadable = False
+
+        def _on_walk_error(_exc: OSError) -> None:
+            nonlocal unreadable
+            unreadable = True
+
+        for directory, _, _ in os.walk(app, onerror=_on_walk_error):
+            if unreadable:
+                return False
+            try:
+                info = os.lstat(directory)
+            except OSError:
+                return False
             if info.st_uid != uid or not os.access(directory, os.W_OK):
                 return False
-        return True
+        return not unreadable
 
     def prune(self, declared_paths: Iterable[Path]) -> tuple[list[str], list[str]]:
         """Remove receipt-owned apps no longer declared; keep anything whose bundle id changed."""
@@ -312,6 +325,16 @@ class AppBundleInstaller:
             if receipt is None or Path(receipt.path) in declared:
                 continue
             app = Path(receipt.path)
+            if app.is_symlink():
+                warnings.append(f"{app}: path is a symlink rather than an app bundle; unlinked without deleting target.")
+                try:
+                    app.unlink()
+                except OSError as exc:
+                    warnings.append(f"{app} symlink could not be unlinked ({exc.strerror}); receipt kept.")
+                    continue
+                removed.append(str(app))
+                receipt_file.unlink()
+                continue
             if app.exists():
                 current = bundle_id(app)
                 if not receipt.bundle_id or current != receipt.bundle_id:

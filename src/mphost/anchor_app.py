@@ -128,7 +128,9 @@ def install_anchor_app(
         verify = runner(["/usr/bin/codesign", "--verify", "--strict", str(bundle)])
         if verify.timed_out or verify.returncode != 0:
             raise RuntimeError("codesign verification of the new anchor bundle failed")
-        if app.exists():
+        if app.is_symlink():
+            app.unlink()
+        elif app.exists():
             shutil.rmtree(app)
         os.replace(bundle, app)
     finally:

@@ -35,7 +35,7 @@ _DIST_SCRIPT = (
 
 
 def parse_stable_cpython(name: str) -> Version | None:
-    """Extract the Version from a `cpython-<ver>-...` tag; skip prereleases and `+` variants."""
+    """Extract a concrete major.minor.micro Version from `cpython-<ver>-...`; skip aliases, prereleases, `+` variants."""
     if not name.startswith("cpython-") or "+" in name:
         return None
     parts = name.split("-")
@@ -45,7 +45,9 @@ def parse_stable_cpython(name: str) -> Version | None:
         version = Version(parts[1])
     except InvalidVersion:
         return None
-    return None if version.is_prerelease or version.is_devrelease else version
+    if version.is_prerelease or version.is_devrelease or len(version.release) < 3:
+        return None
+    return version
 
 
 def downloadable_stable_versions(text: str) -> list[Version]:
@@ -60,15 +62,16 @@ def downloadable_stable_versions(text: str) -> list[Version]:
 
 
 def installed_stable_versions(uv_python_dir: Path) -> list[Version]:
-    """Stable CPython versions installed under uv's python directory."""
+    """Concrete stable CPython installations under uv's python directory (ignoring minor-series symlinks)."""
     if not uv_python_dir.is_dir():
         return []
     versions = set()
     for entry in uv_python_dir.iterdir():
-        if entry.is_dir():
-            parsed = parse_stable_cpython(entry.name)
-            if parsed is not None:
-                versions.add(parsed)
+        if entry.is_symlink() or not entry.is_dir():
+            continue
+        parsed = parse_stable_cpython(entry.name)
+        if parsed is not None:
+            versions.add(parsed)
     return sorted(versions)
 
 

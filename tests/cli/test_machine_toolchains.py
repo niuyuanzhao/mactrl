@@ -62,6 +62,12 @@ def _uv(home, target, *, check_fails=False):
 def test_python_rolls_syncs_checks_links_then_prunes(tmp_path, home):
     _interpreter(home, "3.14.9")
     target = _interpreter(home, "3.15.2")
+    # Real uv also creates minor-series symlinks (e.g. cpython-3.15-macos-aarch64-none -> 3.15.2);
+    # installed_stable_versions must ignore symlinks and 2-part aliases so `uv python uninstall 3.15`
+    # never deletes the just-installed 3.15.2 interpreter.
+    uv_py_dir = home / ".local" / "share" / "uv" / "python"
+    (uv_py_dir / "cpython-3.15-macos-aarch64-none").symlink_to(target.parent.parent)
+    (uv_py_dir / "cpython-3.14-macos-aarch64-none").symlink_to(uv_py_dir / "cpython-3.14.9-macos-aarch64-none")
     (target.parent / "textual").write_text("#!/bin/sh\n")
     (target.parent / "textual").chmod(0o755)
     fake = _uv(home, target)
@@ -72,6 +78,7 @@ def test_python_rolls_syncs_checks_links_then_prunes(tmp_path, home):
     assert order == [["python", "list"], ["python", "install"], ["python", "find"], ["pip", "compile"],
                      ["pip", "sync"], ["cache", "clean"], ["python", "uninstall"]]
     assert fake.argvs()[-1] == [UV, "python", "uninstall", "3.14.9"]
+    assert not any(argv[:3] == [UV, "python", "uninstall"] and argv[3] == "3.15" for argv in fake.argvs())
     compile_argv = next(argv for argv in fake.argvs() if argv[1:3] == ["pip", "compile"])
     assert "--overrides" in compile_argv
     assert compile_argv[compile_argv.index("--python") + 1] == str(target)
@@ -131,6 +138,7 @@ def test_console_script_links_respect_shadowing_and_ownership(tmp_path):
 
 def test_stable_cpython_parsing_skips_prereleases_and_variants():
     assert [str(v) for v in python.downloadable_stable_versions(LIST)] == ["3.14.9", "3.15.2"]
+    assert python.parse_stable_cpython("cpython-3.15-macos-aarch64-none") is None
 
 
 def test_fnm_and_npm_outputs_parse():

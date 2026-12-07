@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mactrl"
-version = "0.1.2"
+version = "0.1.3"
 description = "MaCtrl: declarative macOS workstation CLI and host TCC-anchor lifecycle manager (mpcli + mphost)."
 readme = "README.md"
 license = { text = "MIT" }

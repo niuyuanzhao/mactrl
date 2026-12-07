@@ -87,18 +87,114 @@ def _is_under(target: str, root: Path) -> bool:
         return False
 
 
+def _resolved_symlink_target(dest: Path) -> Path:
+    raw = os.readlink(dest)
+    path = Path(raw)
+    if not path.is_absolute():
+        path = dest.parent / path
+    return Path(os.path.normpath(str(path)))
+
+
+def _normalize_retired_roots(retired_roots: Sequence[Path | str] | None) -> list[Path]:
+    if not retired_roots:
+        return []
+    return [Path(os.path.normpath(str(Path(root).expanduser()))) for root in retired_roots]
+
+
+def _is_retired_link(dest: Path, retired_roots: Sequence[Path]) -> bool:
+    if not retired_roots or not dest.is_symlink():
+        return False
+    target = _resolved_symlink_target(dest)
+    return any(_is_under(str(target), root) for root in retired_roots)
+
+
+def _profile_retired_roots(profile: Any) -> list[Path]:
+    raw_roots = getattr(profile, "console_script_retired_roots", None) or ()
+    if not raw_roots:
+        return []
+    from mpcli.plugins import expand_placeholders
+
+    return [
+        Path(os.path.normpath(str(Path(expand_placeholders(str(root), profile)).expanduser())))
+        for root in raw_roots
+    ]
+
+
 _INTERPRETER_LINK = re.compile(r"^python(?:\d+(?:\.\d+)*)?(?:-config)?$")
+
+
+def _search_dirs_for(search_dirs: Sequence[Path] | None) -> list[Path]:
+    if search_dirs is not None:
+        return list(search_dirs)
+    # Include standard system and Homebrew dirs so short launchd PATHs do not miss shadowing.
+    return [Path(p) for p in os.environ.get("PATH", "").split(os.pathsep) if p] + [Path(p) for p in _STANDARD_DIRS]
+
+
+def _is_shadowed(name: str, dirs: Sequence[Path], *, user_bin: Path, uv_root: Path,
+                 retired_roots: Sequence[Path] = ()) -> bool:
+    """True when another PATH dir provides `name`; dirs inside retired legacy roots never count."""
+    for d in dirs:
+        if d == user_bin or _is_under(str(d), uv_root):
+            continue
+        if any(_is_under(str(d), root) for root in retired_roots):
+            continue
+        if (d / name).exists():
+            return True
+    return False
+
+
+def _plan_retired_takeovers(
+    managed_bin: Path,
+    user_bin: Path,
+    *,
+    uv_root: Path,
+    retired_roots: Sequence[Path],
+    search_dirs: Sequence[Path] | None = None,
+) -> list[str]:
+    if not retired_roots or not managed_bin.is_dir():
+        return []
+    dirs = _search_dirs_for(search_dirs)
+    takeovers: list[str] = []
+    for entry in sorted(managed_bin.iterdir()):
+        if not entry.is_file() or not os.access(entry, os.X_OK):
+            continue
+        name = entry.name
+        if _INTERPRETER_LINK.fullmatch(name):
+            continue
+        dest = user_bin / name
+        if not _is_retired_link(dest, retired_roots):
+            continue
+        if _is_shadowed(name, dirs, user_bin=user_bin, uv_root=uv_root, retired_roots=retired_roots):
+            continue
+        takeovers.append(name)
+    return takeovers
+
+
+def _latest_installed_bin(uv_python_dir: Path) -> Path | None:
+    if not uv_python_dir.is_dir():
+        return None
+    best: tuple[Version, Path] | None = None
+    for entry in uv_python_dir.iterdir():
+        if entry.is_symlink() or not entry.is_dir():
+            continue
+        parsed = parse_stable_cpython(entry.name)
+        if parsed is None:
+            continue
+        candidate = entry / "bin"
+        if candidate.is_dir() and (best is None or parsed > best[0]):
+            best = (parsed, candidate)
+    return best[1] if best is not None else None
 
 
 def link_console_scripts(
     managed_bin: Path, user_bin: Path, manifest: Path, *, uv_root: Path | None = None,
     search_dirs: Sequence[Path] | None = None, dry_run: bool = False,
+    retired_roots: Sequence[Path | str] | None = None,
 ) -> tuple[list[str], list[str]]:
     """Symlink console scripts not shadowed elsewhere on PATH into user_bin; prune stale links."""
     root = uv_root if uv_root is not None else managed_bin.parent.parent
-    # Include standard system and Homebrew dirs so short launchd PATHs do not miss shadowing.
-    dirs = ([Path(p) for p in os.environ.get("PATH", "").split(os.pathsep) if p]
-            + [Path(p) for p in _STANDARD_DIRS]) if search_dirs is None else list(search_dirs)
+    dirs = _search_dirs_for(search_dirs)
+    normalized_retired = _normalize_retired_roots(retired_roots)
     previous = set(read_text_list(manifest, required=False))
     linked: list[str] = []
     removed: list[str] = []
@@ -112,12 +208,13 @@ def link_console_scripts(
                 continue
             dest = user_bin / name
             if dest.exists() or dest.is_symlink():
-                # Only re-point links that we created (recorded in manifest) and that still
-                # point under uv_root; leave user files, interpreter links, and foreign symlinks alone.
-                if name not in previous or not dest.is_symlink() or not _is_under(os.readlink(dest), root):
+                # Re-point links we own under uv_root, or symlinks under declared retired roots;
+                # leave regular files, interpreter links, and other foreign symlinks alone.
+                owned_link = name in previous and dest.is_symlink() and _is_under(os.readlink(dest), root)
+                retired_link = _is_retired_link(dest, normalized_retired)
+                if not (owned_link or retired_link):
                     continue
-            shadowed = any((d / name).exists() for d in dirs if d != user_bin and not _is_under(str(d), root))
-            if shadowed:
+            if _is_shadowed(name, dirs, user_bin=user_bin, uv_root=root, retired_roots=normalized_retired):
                 continue
             if not dry_run:
                 replace_symlink(entry, dest)
@@ -269,7 +366,18 @@ def run_phase(profile: Any, *, dry_run: bool, runner: Runner | None = None) -> P
                     f"run {len(effective_checks)} import check(s)"]
         old_versions = [str(v) for v in installed if v < latest]
         actions += [f"uv python uninstall {v}" for v in old_versions]
+        retired_roots = _profile_retired_roots(profile)
+        uv_python_dir = _uv_python_dir(ctx)
         if dry_run:
+            existing_bin = _latest_installed_bin(uv_python_dir)
+            if existing_bin is not None and retired_roots:
+                planned_takeovers = _plan_retired_takeovers(
+                    existing_bin,
+                    ctx.local_bin,
+                    uv_root=uv_python_dir,
+                    retired_roots=retired_roots,
+                )
+                actions += [f"relink {name} (retired legacy link)" for name in planned_takeovers]
             return PhaseResult(name="python", status="changed", actions=tuple(actions))
         _run_checked(ctx, [uv, "python", "install", version, "--default", "--preview-features", "python-install-default"])
         found = _run_checked(ctx, [uv, "python", "find", version], capture=True).decode("utf-8", errors="replace").strip()
@@ -309,8 +417,20 @@ def run_phase(profile: Any, *, dry_run: bool, runner: Runner | None = None) -> P
             raise ToolchainError(
                 "Import checks failed after sync (a package may have been silently downgraded): "
                 + "; ".join(failed_checks))
-        linked, removed = link_console_scripts(target.parent, ctx.local_bin, ctx.state_dir / CONSOLE_MANIFEST,
-                                               uv_root=_uv_python_dir(ctx))
+        takeovers = _plan_retired_takeovers(
+            target.parent,
+            ctx.local_bin,
+            uv_root=uv_python_dir,
+            retired_roots=retired_roots,
+        )
+        linked, removed = link_console_scripts(
+            target.parent,
+            ctx.local_bin,
+            ctx.state_dir / CONSOLE_MANIFEST,
+            uv_root=uv_python_dir,
+            retired_roots=retired_roots,
+        )
+        actions += [f"relink {name} (retired legacy link)" for name in takeovers]
         actions.append(f"linked {len(linked)} console script(s)" + (f", removed {len(removed)}" if removed else ""))
         # Prune old CPythons last, after the new environment passed checks and links moved.
         for old in old_versions:

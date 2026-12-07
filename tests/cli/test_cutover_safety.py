@@ -532,3 +532,228 @@ def test_quarantine_targets_skip_symlink_cask_and_version_dirs(tmp_path: Path) -
 
     targets = quarantine.cask_quarantine_targets(caskroom)
     assert targets == [real_ver]
+
+
+# 11. Declarative retired console-script symlink takeover
+def test_console_script_retired_roots_validation_and_expansion(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+
+    profile_path = tmp_path / "profile.json"
+    profile_path.write_text(json.dumps({
+        "state_dir": str(tmp_path / "state"),
+        "cache_dir": str(tmp_path / "cache"),
+        "console_script_retired_roots": [
+            "~/Documents/LegacyA",
+            "{home}/Documents/LegacyB",
+            "/opt/legacy/root",
+        ],
+    }))
+    loaded = load_profile(profile_path)
+    assert loaded.console_script_retired_roots == [
+        str(home / "Documents" / "LegacyA"),
+        str(home / "Documents" / "LegacyB"),
+        "/opt/legacy/root",
+    ]
+
+    base = {"state_dir": "/tmp/state", "cache_dir": "/tmp/cache"}
+    with pytest.raises(ValueError, match="Retired console-script root"):
+        PlatformProfile.model_validate({**base, "console_script_retired_roots": ["relative/path"]})
+    with pytest.raises(ValueError, match="Retired console-script root"):
+        PlatformProfile.model_validate({**base, "console_script_retired_roots": [""]})
+    with pytest.raises(ValueError, match="Retired console-script root"):
+        PlatformProfile.model_validate({**base, "console_script_retired_roots": ["/tmp/bad\0root"]})
+
+
+def test_link_console_scripts_takes_over_retired_root_symlinks_only(tmp_path: Path) -> None:
+    uv_root = tmp_path / "uv" / "python"
+    managed_bin = uv_root / "cpython-3.15.2" / "bin"
+    managed_bin.mkdir(parents=True)
+    names = ("canvas-api", "canvas-mcp", "regular-tool", "foreign-link", "shadowed-tool", "python3", "python3.15")
+    for name in names:
+        script = managed_bin / name
+        script.write_text("#!/bin/sh\n")
+        script.chmod(0o755)
+
+    legacy_root = tmp_path / "legacy" / "MacOSConfigs"
+    (legacy_root / "canvas").mkdir(parents=True)
+    (legacy_root / "bin").mkdir(parents=True)
+    outside_root = tmp_path / "thirdparty"
+    outside_root.mkdir(parents=True)
+    shadow_dir = tmp_path / "shadow"
+    shadow_dir.mkdir(parents=True)
+    (shadow_dir / "shadowed-tool").write_text("#!/bin/sh\n")
+    (shadow_dir / "shadowed-tool").chmod(0o755)
+
+    user_bin = tmp_path / "home" / ".local" / "bin"
+    user_bin.mkdir(parents=True)
+
+    # Absolute symlink under retired root (target does not even need to exist)
+    legacy_canvas = legacy_root / "canvas" / "canvas-api"
+    (user_bin / "canvas-api").symlink_to(legacy_canvas)
+    # Relative symlink resolving under retired root
+    rel_target = os.path.relpath(legacy_root / "bin" / "canvas-mcp", user_bin)
+    (user_bin / "canvas-mcp").symlink_to(rel_target)
+    # Regular file under the same name -> never touched
+    (user_bin / "regular-tool").write_text("#!/bin/sh\necho user\n")
+    # Symlink outside retired roots -> never touched
+    foreign_target = outside_root / "foreign-link"
+    (user_bin / "foreign-link").symlink_to(foreign_target)
+    # Symlink under retired root, but shadowed elsewhere on PATH -> never touched
+    shadowed_legacy = legacy_root / "bin" / "shadowed-tool"
+    (user_bin / "shadowed-tool").symlink_to(shadowed_legacy)
+    # Interpreter symlinks pointing under retired root -> never touched
+    legacy_py3 = legacy_root / "bin" / "python3"
+    legacy_py315 = legacy_root / "bin" / "python3.15"
+    (user_bin / "python3").symlink_to(legacy_py3)
+    (user_bin / "python3.15").symlink_to(legacy_py315)
+
+    manifest = tmp_path / "state" / "python-console-scripts.txt"
+    manifest.parent.mkdir(parents=True)
+
+    # Dry-run reports takeovers in linked, writes nothing to user_bin or manifest.
+    dry_linked, dry_removed = py_toolchain.link_console_scripts(
+        managed_bin,
+        user_bin,
+        manifest,
+        uv_root=uv_root,
+        search_dirs=[shadow_dir],
+        dry_run=True,
+        retired_roots=[legacy_root],
+    )
+    assert dry_linked == ["canvas-api", "canvas-mcp"]
+    assert dry_removed == []
+    assert os.readlink(user_bin / "canvas-api") == str(legacy_canvas)
+    assert os.readlink(user_bin / "canvas-mcp") == rel_target
+    assert not manifest.exists()
+
+    # Live run takes over retired symlinks, records them in manifest, preserves everything else.
+    linked, removed = py_toolchain.link_console_scripts(
+        managed_bin,
+        user_bin,
+        manifest,
+        uv_root=uv_root,
+        search_dirs=[shadow_dir],
+        dry_run=False,
+        retired_roots=[legacy_root],
+    )
+    assert linked == ["canvas-api", "canvas-mcp"]
+    assert removed == []
+    assert os.readlink(user_bin / "canvas-api") == str(managed_bin / "canvas-api")
+    assert os.readlink(user_bin / "canvas-mcp") == str(managed_bin / "canvas-mcp")
+    assert manifest.read_text() == "canvas-api\ncanvas-mcp\n"
+    assert not (user_bin / "regular-tool").is_symlink()
+    assert (user_bin / "regular-tool").read_text() == "#!/bin/sh\necho user\n"
+    assert os.readlink(user_bin / "foreign-link") == str(foreign_target)
+    assert os.readlink(user_bin / "shadowed-tool") == str(shadowed_legacy)
+    assert os.readlink(user_bin / "python3") == str(legacy_py3)
+    assert os.readlink(user_bin / "python3.15") == str(legacy_py315)
+
+
+def test_python_phase_dry_run_and_live_report_retired_console_script_takeovers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    monkeypatch.setattr("mpcli.brew.find_brew", lambda: None)
+    monkeypatch.setattr("mpcli.toolchains.find_tool", lambda ctx, name, *extra: "/fake/uv" if name == "uv" else None)
+    monkeypatch.setattr("mpcli.toolchains.python.find_tool", lambda ctx, name, *extra: "/fake/uv" if name == "uv" else None)
+
+    packages = tmp_path / "packages"
+    packages.mkdir()
+    (packages / "python-requirements.txt").write_text("canvas-cli\n")
+    (packages / "python-overrides.txt").write_text("pydantic>=2\n")
+    (packages / "python-import-checks.txt").write_text("import json\n")
+
+    uv_py_dir = home / ".local" / "share" / "uv" / "python"
+    managed_bin = uv_py_dir / "cpython-3.15.2-macos-aarch64-none" / "bin"
+    managed_bin.mkdir(parents=True)
+    target = managed_bin / "python3.15"
+    for name in ("python3.15", "canvas-api", "kb-mcp-server"):
+        exe = managed_bin / name
+        exe.write_text("#!/bin/sh\n")
+        exe.chmod(0o755)
+
+    legacy_root = home / "Documents" / "MacOSConfigs"
+    user_bin = home / ".local" / "bin"
+    user_bin.mkdir(parents=True)
+    (user_bin / "canvas-api").symlink_to(legacy_root / "canvas" / "canvas-api")
+    (user_bin / "kb-mcp-server").symlink_to(legacy_root / "kb" / "kb-mcp-server")
+    # Regular file must stay untouched and must not be reported as a takeover.
+    (managed_bin / "custom-user").write_text("#!/bin/sh\n")
+    (managed_bin / "custom-user").chmod(0o755)
+    (user_bin / "custom-user").write_text("#!/bin/sh\n")
+
+    profile = make_profile(
+        tmp_path,
+        packages_dir=packages,
+        console_script_retired_roots=["{home}/Documents/MacOSConfigs"],
+    )
+    uv_list = "cpython-3.15.2-macos-aarch64-none <download available>\n"
+    fake = (
+        FakeRunner()
+        .on("/fake/uv", "python", "list", reply=uv_list)
+        .on("/fake/uv", "python", "find", reply=f"{target}\n")
+        .on(str(target), reply=0)
+        .on("/fake/uv", reply=0)
+    )
+
+    dry = py_toolchain.run_phase(profile, dry_run=True, runner=fake)
+    assert dry.status == "changed"
+    assert "relink canvas-api (retired legacy link)" in dry.actions
+    assert "relink kb-mcp-server (retired legacy link)" in dry.actions
+    assert not any("custom-user" in action for action in dry.actions)
+    assert os.readlink(user_bin / "canvas-api") == str(legacy_root / "canvas" / "canvas-api")
+    assert os.readlink(user_bin / "kb-mcp-server") == str(legacy_root / "kb" / "kb-mcp-server")
+
+    live = py_toolchain.run_phase(profile, dry_run=False, runner=fake)
+    assert live.status == "changed", live.message
+    assert "relink canvas-api (retired legacy link)" in live.actions
+    assert "relink kb-mcp-server (retired legacy link)" in live.actions
+    assert os.readlink(user_bin / "canvas-api") == str(managed_bin / "canvas-api")
+    assert os.readlink(user_bin / "kb-mcp-server") == str(managed_bin / "kb-mcp-server")
+    assert not (user_bin / "custom-user").is_symlink()
+    manifest = tmp_path / "state" / "machine" / py_toolchain.CONSOLE_MANIFEST
+    assert manifest.read_text().splitlines() == ["canvas-api", "kb-mcp-server"]
+
+
+
+def test_legacy_bin_dir_on_path_under_retired_root_never_shadows_owned_links(tmp_path: Path) -> None:
+    # A cutover run from a legacy shell has the retired checkout's bin/ first on PATH. Owned links such
+    # as claude-select must neither be skipped as "shadowed" nor pruned, or the command vanishes once the
+    # new ~/.zshenv drops the legacy bin/ from PATH.
+    uv_root = tmp_path / "uv" / "python"
+    managed_bin = uv_root / "cpython-3.15.2" / "bin"
+    managed_bin.mkdir(parents=True)
+    for name in ("claude-select", "gemini"):
+        (managed_bin / name).write_text("#!/bin/sh\n")
+        (managed_bin / name).chmod(0o755)
+    legacy_bin = tmp_path / "legacy" / "MacOSConfigs" / "bin"
+    legacy_bin.mkdir(parents=True)
+    (legacy_bin / "claude-select").write_text("#!/bin/sh\n")
+    (legacy_bin / "claude-select").chmod(0o755)
+    other_bin = tmp_path / "other"
+    other_bin.mkdir()
+    (other_bin / "gemini").write_text("#!/bin/sh\n")
+    (other_bin / "gemini").chmod(0o755)
+    user_bin = tmp_path / "home" / ".local" / "bin"
+    user_bin.mkdir(parents=True)
+    for name in ("claude-select", "gemini"):
+        (user_bin / name).symlink_to(managed_bin / name)
+    manifest = tmp_path / "state" / py_toolchain.CONSOLE_MANIFEST
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text("claude-select\ngemini\n")
+
+    linked, removed = py_toolchain.link_console_scripts(
+        managed_bin, user_bin, manifest, uv_root=uv_root,
+        search_dirs=[legacy_bin, other_bin], retired_roots=[tmp_path / "legacy" / "MacOSConfigs"],
+    )
+
+    assert "claude-select" in linked and "claude-select" not in removed
+    assert os.readlink(user_bin / "claude-select") == str(managed_bin / "claude-select")
+    # A dir outside retired roots still shadows exactly as before (gemini is genuinely provided elsewhere).
+    assert "gemini" not in linked and "gemini" in removed
+    assert manifest.read_text().splitlines() == ["claude-select"]

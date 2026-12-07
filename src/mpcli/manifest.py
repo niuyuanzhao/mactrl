@@ -109,6 +109,16 @@ def _expand_service_templates(services: Sequence[ServiceSpec], profile: Platform
     return expanded
 
 
+def _expand_retired_roots(roots: Sequence[str], profile: PlatformProfile) -> list[str]:
+    from mpcli.plugins import expand_placeholders
+
+    expanded: list[str] = []
+    for raw in roots:
+        substituted = expand_placeholders(raw, profile)
+        expanded.append(str(Path(substituted).expanduser()))
+    return expanded
+
+
 class PlatformProfile(BaseModel):
     """Machine declaration; module maps gate service labels, managers, or manager:name items."""
 
@@ -121,6 +131,7 @@ class PlatformProfile(BaseModel):
     packages: dict[str, list[str]] = Field(default_factory=dict)
     service_modules: dict[str, str] = Field(default_factory=dict)
     service_retired_labels: dict[str, list[str]] = Field(default_factory=dict)
+    console_script_retired_roots: list[str] = Field(default_factory=list)
     package_modules: dict[str, str] = Field(default_factory=dict)
     machine: MachineSettings = Field(default_factory=MachineSettings)
     host: HostSettings = Field(default_factory=HostSettings)
@@ -138,6 +149,18 @@ class PlatformProfile(BaseModel):
         if not (value.startswith("/") or value.startswith("~/")):
             raise ValueError("Directory path must be absolute or start with '~/'.")
         return value
+
+    @field_validator("console_script_retired_roots")
+    @classmethod
+    def _retired_roots(cls, value: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        for raw in value:
+            if not isinstance(raw, str) or not raw.strip() or "\0" in raw:
+                raise ValueError("Retired console-script root must be nonempty and contain no NUL bytes.")
+            if not (raw.startswith("/") or raw.startswith("~/") or raw == "~" or raw.startswith("{home}")):
+                raise ValueError("Retired console-script root must be absolute or start with '~/' or '{home}'.")
+            cleaned.append(raw)
+        return cleaned
 
     @field_validator("external_commands")
     @classmethod
@@ -222,6 +245,10 @@ def load_profile(path: Path) -> PlatformProfile:
     })
     if profile.services:
         profile = profile.model_copy(update={"services": _expand_service_templates(profile.services, profile)})
+    if profile.console_script_retired_roots:
+        profile = profile.model_copy(
+            update={"console_script_retired_roots": _expand_retired_roots(profile.console_script_retired_roots, profile)}
+        )
     if profile.plugins:
         try:
             _validate_resolved_plugins(profile)

@@ -40,6 +40,7 @@ __all__ = [
 
 _CCU_INITIAL_DELAY_S = 15.0
 _CCU_TIMEOUT_S = 120.0
+_DEFAULT_LIVE_CACHE_TTL_S = 3.0
 
 
 @dataclass
@@ -57,9 +58,12 @@ class ControlPanelService:
     gcp_interval_s: float = 600.0
     gcp_initial_delay_s: float = 45.0
     gcp_timeout_s: float = 1800.0
+    _http_clients: tuple[AdminClient, ...] = field(default=(), repr=False)
 
     def close(self) -> None:
-        """Release owned resources (the Colab CCU database and GCP reconciler worker)."""
+        """Release owned resources (HTTP client pools, Colab CCU database and GCP reconciler worker)."""
+        for client in self._http_clients:
+            client.close()
         self.colab.close()
         if self.gcp is not None and hasattr(self.gcp, "close"):
             self.gcp.close()
@@ -121,15 +125,18 @@ def build_control_panel_service(
     cfg = settings if settings is not None else settings_from_config(config)
     ov = overrides or ControlPanelOverrides()
     admin = AdminClient(cfg.gateway.admin_url, client_factory=ov.client_factory)
+    bifrost = AdminClient(_bifrost_url(cfg), client_factory=ov.client_factory)
     routes_file = RoutesFile(cfg.policies.routes_file, ov.routes_validator)
     status_url = cfg.policies.searxng_rag_status_url
+    status_client = AdminClient(status_url, client_factory=ov.client_factory) if status_url else None
+    http_clients = tuple(c for c in (admin, bifrost, status_client) if c is not None)
     ucp = UcpPanel(
-        admin, routes_file, bifrost=AdminClient(_bifrost_url(cfg), client_factory=ov.client_factory),
+        admin, routes_file, bifrost=bifrost,
         bifrost_token=_bifrost_token(cfg), restart_targets=cfg.restart_targets(), broker=ov.broker, **ov.ucp,
     )
     policies = PolicyPanel(
         cfg.policies, admin, routes_file, validators=ov.validators or PolicyValidators.real(),
-        status_client=AdminClient(status_url, client_factory=ov.client_factory) if status_url else None,
+        status_client=status_client,
     )
     claude = ClaudePanel(cfg.claude, routes_file, **ov.claude)
     colab = ov.colab if ov.colab is not None else _build_colab(cfg, config.state_dir)
@@ -138,8 +145,9 @@ def build_control_panel_service(
         update={"hosts_file": config.state_dir / "hosts.yaml"})
     if hosts_settings.legacy_hosts_file is not None and hosts_settings.hosts_file is not None:
         migrate_legacy_hosts_file(hosts_settings.legacy_hosts_file, hosts_settings.hosts_file)
+    hosts_kwargs: dict[str, Any] = {"stats_ttl_s": _DEFAULT_LIVE_CACHE_TTL_S, **ov.hosts}
     hosts = HostsService(hosts_settings, mux_dir=mux_dir,
-                         colab_rows=colab.host_rows if colab.configured else None, **ov.hosts)
+                         colab_rows=colab.host_rows if colab.configured else None, **hosts_kwargs)
 
     async def colab_sampler(row: dict[str, Any]) -> dict[str, Any]:
         if not row.get("session"):
@@ -150,7 +158,8 @@ def build_control_panel_service(
         return await hosts.sample_argv(argv)
 
     hosts.set_colab_sampler(colab_sampler)
-    vpn = VpnService(cfg.vpn, **ov.vpn)
+    vpn_kwargs: dict[str, Any] = {"status_ttl_s": _DEFAULT_LIVE_CACHE_TTL_S, **ov.vpn}
+    vpn = VpnService(cfg.vpn, **vpn_kwargs)
     gcp = ov.gcp
     if gcp is None:
         relay_root = cfg.gcp_credits.relay_root
@@ -164,7 +173,8 @@ def build_control_panel_service(
                                ccu_interval_s=cfg.colab.ccu_sample_interval_s, gcp=gcp,
                                gcp_interval_s=cfg.gcp_credits.interval_s,
                                gcp_initial_delay_s=cfg.gcp_credits.initial_delay_s,
-                               gcp_timeout_s=cfg.gcp_credits.timeout_s)
+                               gcp_timeout_s=cfg.gcp_credits.timeout_s,
+                               _http_clients=http_clients)
 
 
 class ControlPanelBundle:

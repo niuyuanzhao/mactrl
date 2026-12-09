@@ -193,7 +193,8 @@ def create_workspace_app(
             workspace_files=file_service if file_service is not None else _file_service(config, bundles),
             workspace_tmux_ops=resolved_tmux_ops,
             workspace_code_owner=resolved_code_owner,
-            workspace_pool=WorkPool(),
+            workspace_pool=WorkPool(max_workers=8, queue_capacity=64),
+            workspace_bg_pool=WorkPool(max_workers=2, queue_capacity=32),
             workspace_sockets={},
             workspace_bundles=mounted_bundles,
             workspace_static=static_reader,
@@ -215,7 +216,14 @@ def close_workspace_app(app: web.Application) -> None:
         except BaseException as exc:  # pragma: no cover - defensive teardown aggregation
             if first_error is None:
                 first_error = exc
-    for key in ("workspace_terminal", "workspace_reading", "workspace_files", "workspace_static", "workspace_pool"):
+    for key in (
+        "workspace_terminal",
+        "workspace_reading",
+        "workspace_files",
+        "workspace_static",
+        "workspace_pool",
+        "workspace_bg_pool",
+    ):
         resource = app.settings.get(key)
         if resource is not None:
             closer = getattr(resource, "close", None) or getattr(resource, "shutdown", None)

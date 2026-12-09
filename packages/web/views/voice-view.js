@@ -3,6 +3,7 @@
 // /static/voice/voice.css once; no socket, microphone, AudioContext, WakeLock, timer or global
 // listener exists until open(), and close() releases every one of them.
 import { createVoiceController } from '../voice/controller.js';
+import { resolveStaticAssetUrl } from '../shared/render.js';
 
 const STYLESHEET_HREF = '/static/voice/voice.css';
 
@@ -41,7 +42,7 @@ export function mountVoice({
   if (doc.head && !doc.querySelector?.('link[data-voice-css]')) {
     const link = doc.createElement('link');
     link.setAttribute('rel', 'stylesheet');
-    link.setAttribute('href', STYLESHEET_HREF);
+    link.setAttribute('href', resolveStaticAssetUrl(STYLESHEET_HREF, win));
     link.setAttribute('data-voice-css', '');
     doc.head.appendChild(link);
   }

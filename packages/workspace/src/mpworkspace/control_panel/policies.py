@@ -146,10 +146,40 @@ class PolicyPanel:
         self._status_client = status_client
         self._now_iso = now_iso
         self._write_lock = asyncio.Lock()
+        self._routes_inflight: asyncio.Task[dict[str, Any] | None] | None = None
+        self._routes_inflight_loop: asyncio.AbstractEventLoop | None = None
 
-    async def _routes_doc(self, timeout: float) -> dict[str, Any] | None:
+    async def _fetch_routes_doc(self, timeout: float) -> dict[str, Any] | None:
         code, doc = await self._admin.json_request("/__routes", timeout=timeout)
         return doc if code == 200 else None
+
+    async def _routes_doc(self, timeout: float, *, coalesce: bool = True) -> dict[str, Any] | None:
+        """Fetch `/__routes`, coalescing concurrent read-only calls into one in-flight upstream request."""
+        if not coalesce:
+            return await self._fetch_routes_doc(timeout)
+        loop = asyncio.get_running_loop()
+        task = self._routes_inflight
+        if task is None or task.done() or self._routes_inflight_loop is not loop:
+            task = asyncio.create_task(self._fetch_routes_doc(timeout))
+            self._routes_inflight = task
+            self._routes_inflight_loop = loop
+
+            def _clear(done: asyncio.Task[dict[str, Any] | None]) -> None:
+                if self._routes_inflight is done:
+                    self._routes_inflight = None
+                    self._routes_inflight_loop = None
+                if not done.cancelled():
+                    done.exception()
+
+            task.add_done_callback(_clear)
+        try:
+            return await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
+        except TimeoutError:
+            return None
+
+    def _invalidate_routes_inflight(self) -> None:
+        self._routes_inflight = None
+        self._routes_inflight_loop = None
 
     async def _read(self, path: Path | None, validate: Validator, card: _Card,
                     failure: Callable[[BaseException], str]) -> tuple[bytes, Any, Any] | PanelReply:
@@ -169,8 +199,10 @@ class PolicyPanel:
             return _unavailable(f"{card.label} is not configured", 503)
         async with self._write_lock:
             try:
-                return await asyncio.to_thread(rewrite_json_inplace, path, transform, validate,
-                                               readback_key=card.readback_key)
+                result = await asyncio.to_thread(rewrite_json_inplace, path, transform, validate,
+                                                 readback_key=card.readback_key)
+                self._invalidate_routes_inflight()
+                return result
             except PolicyUnavailable as exc:
                 return _unavailable(MSG.message("policy.module_unreadable", module=card.module, kind=exc.kind))
             except StaleDocument as exc:
@@ -194,12 +226,18 @@ class PolicyPanel:
 
     async def compaction_get(self, _query: Mapping[str, Any]) -> PanelReply:
         """Return the validated compaction config, its on-disk sha256 and the gateway's live compaction state."""
-        got = await self._read(self._settings.compaction_file, self._validators.compaction, _COMPACTION,
-                               lambda exc: MSG.message("compaction.unreadable", kind=_failure_kind(exc)))
+        path = self._settings.compaction_file
+        if path is None:
+            return _unavailable(f"{_COMPACTION.label} is not configured", 503)
+        got, doc = await asyncio.gather(
+            self._read(path, self._validators.compaction, _COMPACTION,
+                       lambda exc: MSG.message("compaction.unreadable", kind=_failure_kind(exc))),
+            self._routes_doc(5),
+        )
         if isinstance(got, PanelReply):
             return got
         raw, _doc, cfg = got
-        live = (await self._routes_doc(5) or {}).get("compaction")
+        live = (doc or {}).get("compaction")
         live = live if isinstance(live, dict) else {}
         return ok({"ok": True, "config": cfg, "sha256": _sha(raw), "available": live.get("available") is True,
                    "file": live.get("file"), "ledger": live.get("ledger"),
@@ -242,7 +280,7 @@ class PolicyPanel:
         for name, text, limit in (("note", note, 2000), ("source", source, 200)):
             if text is not None and (not isinstance(text, str) or len(text) > limit):
                 return bad_request(MSG.message("context.bad_text", name=name, limit=limit))
-        doc = await self._routes_doc(15)
+        doc = await self._routes_doc(15, coalesce=False)
         if doc is None:
             return _unavailable(MSG.message("context.gateway_unreachable"), 503)
         candidates = (doc.get("context") or {}).get("candidates") or {}
@@ -281,14 +319,35 @@ class PolicyPanel:
 
     # ── Decision, subagent, sentinel and search RAG ──────────────────────
 
-    async def decision_get(self, _query: Mapping[str, Any]) -> PanelReply:
-        """Return the normalized decision policy with the gateway's live decision status."""
-        got = await self._read(self._settings.decision_policy_file, self._validators.decision, _DECISION,
-                               lambda exc: MSG.message("policy.read_failed", file=_DECISION.label, exc=exc))
+    async def _policy_get(
+        self,
+        path: Path | None,
+        validator: Callable[[dict[str, Any]], dict[str, Any]],
+        spec: _PolicySpec,
+        live_key: str,
+        *,
+        include_routes: bool = False,
+    ) -> PanelReply:
+        if path is None:
+            return _unavailable(f"{spec.label} is not configured", 503)
+        got, doc = await asyncio.gather(
+            self._read(path, validator, spec, lambda exc: MSG.message("policy.read_failed", file=spec.label, exc=exc)),
+            self._routes_doc(5),
+        )
         if isinstance(got, PanelReply):
             return got
-        live = (await self._routes_doc(5) or {}).get("decision_policy")
-        return ok({"ok": True, "policy": got[2], "sha256": _sha(got[0]), "live_status": live})
+        doc = doc or {}
+        body: dict[str, Any] = {"ok": True, "policy": got[2], "sha256": _sha(got[0]), "live_status": doc.get(live_key)}
+        if include_routes:
+            routes = doc.get("routes")
+            body["available_routes"] = sorted(routes) if isinstance(routes, dict) else []
+        return ok(body)
+
+    async def decision_get(self, _query: Mapping[str, Any]) -> PanelReply:
+        """Return the normalized decision policy with the gateway's live decision status."""
+        return await self._policy_get(
+            self._settings.decision_policy_file, self._validators.decision, _DECISION, "decision_policy"
+        )
 
     async def decision_post(self, payload: dict[str, Any]) -> PanelReply:
         """Deep-merge a partial decision policy, rewrite it in place and return the normalized policy."""
@@ -297,14 +356,10 @@ class PolicyPanel:
 
     async def subagent_get(self, _query: Mapping[str, Any]) -> PanelReply:
         """Return the normalized subagent policy, the gateway's live status and the live route names."""
-        got = await self._read(self._settings.subagent_policy_file, self._validators.subagent, _SUBAGENT,
-                               lambda exc: MSG.message("policy.read_failed", file=_SUBAGENT.label, exc=exc))
-        if isinstance(got, PanelReply):
-            return got
-        doc = await self._routes_doc(5) or {}
-        routes = doc.get("routes")
-        return ok({"ok": True, "policy": got[2], "sha256": _sha(got[0]), "live_status": doc.get("subagent_policy"),
-                   "available_routes": sorted(routes) if isinstance(routes, dict) else []})
+        return await self._policy_get(
+            self._settings.subagent_policy_file, self._validators.subagent, _SUBAGENT, "subagent_policy",
+            include_routes=True,
+        )
 
     async def subagent_post(self, payload: dict[str, Any]) -> PanelReply:
         """Replace the policy when the full mapping is posted, otherwise deep-merge; `_comment` is kept."""
@@ -316,21 +371,34 @@ class PolicyPanel:
         path = self._settings.agy_safety_policy_file
         if path is None:
             return _unavailable(MSG.message("agy_safety.not_configured"), 503)
-        got = await self._read(path, self._validators.agy_safety, _AGY_SAFETY,
-                               lambda exc: MSG.message("policy.read_failed", file=_AGY_SAFETY.label, exc=exc))
+
+        async def _load_channel() -> str | None:
+            try:
+                return await asyncio.to_thread(self._validators.agy_safety_channel)
+            except PolicyUnavailable:
+                return None
+
+        async def _load_metadata() -> tuple[dict[str, Any], list[str]] | PanelReply:
+            try:
+                return await asyncio.to_thread(self._validators.agy_safety_metadata)
+            except PolicyUnavailable as exc:
+                return _unavailable(MSG.message("policy.read_failed", file=_AGY_SAFETY.label, exc=exc))
+
+        got, meta, doc, channel = await asyncio.gather(
+            self._read(path, self._validators.agy_safety, _AGY_SAFETY,
+                       lambda exc: MSG.message("policy.read_failed", file=_AGY_SAFETY.label, exc=exc)),
+            _load_metadata(),
+            self._routes_doc(5),
+            _load_channel(),
+        )
         if isinstance(got, PanelReply):
             return got
-        try:
-            defaults, allowed = await asyncio.to_thread(self._validators.agy_safety_metadata)
-        except PolicyUnavailable as exc:
-            return _unavailable(MSG.message("policy.read_failed", file=_AGY_SAFETY.label, exc=exc))
-        doc = await self._routes_doc(5) or {}
+        if isinstance(meta, PanelReply):
+            return meta
+        defaults, allowed = meta
+        doc = doc or {}
         live = doc.get("agy_safety_sentinel")
         # The guarded channel comes from the sentinel module; the live view is only a fallback.
-        try:
-            channel = await asyncio.to_thread(self._validators.agy_safety_channel)
-        except PolicyUnavailable:
-            channel = None
         if not channel and isinstance(live, dict) and isinstance(live.get("channel"), str):
             channel = live["channel"] or None
         return ok({"ok": True, "sha256": _sha(got[0]), "policy": got[2], "defaults": defaults,
@@ -347,7 +415,8 @@ class PolicyPanel:
         reply = await self._merge_post(payload, path, self._validators.agy_safety, _AGY_SAFETY, replace_when=None)
         if reply.status != 200:
             return reply
-        live = (await self._routes_doc(3) or {}).get("agy_safety_sentinel")
+        self._invalidate_routes_inflight()
+        live = (await self._routes_doc(3, coalesce=False) or {}).get("agy_safety_sentinel")
         if isinstance(live, dict):
             reply.body["live"] = live
             file = live.get("file")

@@ -7,11 +7,7 @@
 import { createPanelKit } from '../control-panel/panel.js';
 import { SERVICE_TABS, createServiceFrames } from '../control-panel/services.js';
 import { createCodeLayer } from '../control-panel/code-layer.js';
-import { createModelsPage } from '../control-panel/models.js';
-import { createPerfPage } from '../control-panel/perf.js';
-import { createPoliciesPage } from '../control-panel/policies.js';
-import { createHostsPage } from '../control-panel/hosts.js';
-import { createClaudePage } from '../control-panel/claude-settings.js';
+import { resolveStaticAssetUrl } from '../shared/render.js';
 
 const STYLESHEET_HREF = '/static/control-panel/control-panel.css';
 const NOTICE_MS = 4000;
@@ -31,14 +27,15 @@ export const CONTROL_PANEL_STRINGS = Object.freeze({
   close: '关闭',
 });
 
-// Self-drawn pages in tab order after the embedded service tabs.
+// Self-drawn pages in tab order after the embedded service tabs; loaded dynamically on first visit.
 const PAGE_TABS = Object.freeze([
-  Object.freeze({ id: 'models', create: createModelsPage }),
-  Object.freeze({ id: 'perf', create: createPerfPage }),
-  Object.freeze({ id: 'policy', create: createPoliciesPage }),
-  Object.freeze({ id: 'hosts', create: createHostsPage }),
-  Object.freeze({ id: 'claude', create: createClaudePage }),
+  Object.freeze({ id: 'models', load: () => import('../control-panel/models.js').then((m) => m.createModelsPage) }),
+  Object.freeze({ id: 'perf', load: () => import('../control-panel/perf.js').then((m) => m.createPerfPage) }),
+  Object.freeze({ id: 'policy', load: () => import('../control-panel/policies.js').then((m) => m.createPoliciesPage) }),
+  Object.freeze({ id: 'hosts', load: () => import('../control-panel/hosts.js').then((m) => m.createHostsPage) }),
+  Object.freeze({ id: 'claude', load: () => import('../control-panel/claude-settings.js').then((m) => m.createClaudePage) }),
 ]);
+const PAGE_SPECS = new Map(PAGE_TABS.map((spec) => [spec.id, spec]));
 
 /**
  * Mount the control panel into `container`. Returns {activate, deactivate, dispose}: activate()
@@ -68,6 +65,7 @@ export function mountControlPanel({
   onResumeUnderlying = null,
   standalone = false,
   codeStandalone = false,
+  pageLoaders = null,
 } = {}) {
   if (!container || !doc || typeof doc.createElement !== 'function') {
     throw new TypeError('Expected a DOM container and document.');
@@ -76,7 +74,7 @@ export function mountControlPanel({
   if (doc.head && !doc.querySelector?.('link[data-control-panel-css]')) {
     const link = doc.createElement('link');
     link.setAttribute('rel', 'stylesheet');
-    link.setAttribute('href', STYLESHEET_HREF);
+    link.setAttribute('href', resolveStaticAssetUrl(STYLESHEET_HREF, win));
     link.setAttribute('data-control-panel-css', '');
     doc.head.appendChild(link);
   }
@@ -113,11 +111,30 @@ export function mountControlPanel({
     standalone: codeStandalone,
   });
   const pages = new Map();
-  for (const spec of PAGE_TABS) {
-    const page = spec.create(kit);
-    page.root.hidden = true;
-    body.appendChild(page.root);
-    pages.set(spec.id, page);
+  const pageLoads = new Map();
+
+  function loadPage(id) {
+    const existing = pages.get(id);
+    if (existing) return Promise.resolve(existing);
+    if (pageLoads.has(id)) return pageLoads.get(id);
+    const spec = PAGE_SPECS.get(id);
+    if (!spec) return Promise.resolve(null);
+    const loader = typeof pageLoaders?.[id] === 'function' ? pageLoaders[id] : spec.load;
+    const pending = Promise.resolve()
+      .then(() => loader())
+      .then((factory) => {
+        if (disposed || typeof factory !== 'function') return null;
+        const page = factory(kit);
+        page.root.hidden = true;
+        body.appendChild(page.root);
+        pages.set(id, page);
+        return page;
+      })
+      .finally(() => {
+        pageLoads.delete(id);
+      });
+    pageLoads.set(id, pending);
+    return pending;
   }
 
   const tabButtons = new Map();
@@ -186,11 +203,21 @@ export function mountControlPanel({
     tabButtons.get(id)?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
     stopPages();
     for (const page of pages.values()) page.root.hidden = true;
-    const page = pages.get(id);
-    if (page) {
+    if (PAGE_SPECS.has(id)) {
       frames.hide();
-      page.root.hidden = false;
-      page.open();
+      const loaded = pages.get(id);
+      if (loaded) {
+        loaded.root.hidden = false;
+        loaded.open();
+        return;
+      }
+      void loadPage(id).then((page) => {
+        if (!page || disposed || !active || view !== id) return;
+        page.root.hidden = false;
+        page.open();
+      }).catch((err) => {
+        if (!disposed && active && view === id) showNotice(String(err?.message ?? err));
+      });
       return;
     }
     frames.show(id);
@@ -200,6 +227,7 @@ export function mountControlPanel({
     if (!active) return;
     const page = pages.get(view);
     if (page) page.refresh();
+    else if (PAGE_SPECS.has(view)) show(view);
     else frames.reload();
   }
 
@@ -237,6 +265,7 @@ export function mountControlPanel({
     disposed = true;
     for (const page of pages.values()) page.dispose();
     pages.clear();
+    pageLoads.clear();
     frames.dispose();
     code.dispose();
     kit.dispose();

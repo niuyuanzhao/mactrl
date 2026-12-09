@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
+from collections.abc import Mapping
+import errno
 import hashlib
 import json
 import mimetypes
 import os
 from pathlib import Path
 import re
+import stat
 import sys
 import threading
 import time
@@ -16,7 +20,7 @@ from typing import Any
 from tornado import web
 
 from mpcore.fs import file_lock, read_tail_lines, write_file_locked
-from mpcore.scoped_fs import open_scoped_root, read_scoped_asset
+from mpcore.scoped_fs import open_scoped_directory, open_scoped_regular, open_scoped_root, relative_parts
 from mpworkspace.files import parse_byte_range
 from mpworkspace.handler_base import BaseHandler
 
@@ -39,7 +43,28 @@ STATIC_CONTENT_TYPES: dict[str, str] = {
     ".txt": "text/plain; charset=UTF-8",
 }
 # Lazily loaded assets the page looks up by basename in window.__ASSET_URLS (legacy contract).
-LAZY_ASSET_NAMES = ("mermaid.min.js", "pdf.mjs", "pdf.worker.mjs", "pdf_viewer.mjs", "addon-webgl.js")
+LAZY_ASSET_NAMES = (
+    "mermaid.min.js",
+    "pdf.mjs",
+    "pdf.worker.mjs",
+    "pdf_viewer.mjs",
+    "addon-webgl.js",
+    "xterm.js",
+    "addon-fit.js",
+    "addon-unicode11.js",
+    "addon-web-links.js",
+    "markdown-it.min.js",
+    "katex.min.js",
+    "katex.min.css",
+    "mathsplit.js",
+    "mathsplit.min.js",
+    "pdf_viewer.css",
+    "unified-latex.min.js",
+    "control-panel.css",
+    "translate.css",
+    "explainer.css",
+    "voice.css",
+)
 # Fetched by the OS or the service-worker registrar without credentials; brand assets only.
 PUBLIC_STATIC_ASSETS = frozenset({
     "apple-touch-icon.png", "icon-192.png", "icon-512.png", "manifest.webmanifest", "sw.js",
@@ -48,28 +73,100 @@ PUBLIC_STATIC_ASSETS = frozenset({
 SERVICE_WORKER_ASSETS = frozenset({"sw.js", "entries/worker-entry.js"})
 _LONG_CACHE_SUFFIXES = (".woff2", ".woff", ".ttf", ".png", ".ico")
 _STAMP_RE = re.compile(r'((?:src|href)=")(/static/([^"?#]+))(")')
+_BODY_TAG_RE = re.compile(r"<body(\s[^>]*)?>", re.IGNORECASE)
 _VERSION_TTL_SECONDS = 0.5
+_STATIC_CACHE_MAX_FILE_BYTES = 4 * 1024 * 1024
+_STATIC_CACHE_MAX_ENTRIES = 256
+_STATIC_CACHE_MAX_TOTAL_BYTES = 32 * 1024 * 1024
+_PAGE_BODY_CLASSES: dict[str, str] = {
+    "svc": "win ws-service-window",
+    "code": "win win-code ws-code-window",
+    "explain": "win win-explain ws-explainer-window",
+    "pop": "pop",
+}
+_PAGE_STRIP_STYLES: dict[str, tuple[str, ...]] = {
+    "svc": ("vendor/dist/xterm.css", "preview/preview.css"),
+    "code": ("vendor/dist/xterm.css", "preview/preview.css"),
+    "explain": ("vendor/dist/xterm.css",),
+    "pop": ("vendor/dist/xterm.css",),
+}
+_PAGE_DEDICATED_ENTRIES: dict[str, str] = {
+    "svc": "entries/detached-panel-entry.js",
+    "code": "entries/detached-panel-entry.js",
+    "explain": "entries/detached-explainer-entry.js",
+}
 _EXIT_KEEP = 500
 _EXIT_NUMBERS = ("start", "last", "beats", "elements", "pages", "pages_total", "svgs", "units", "heap_mb",
                  "w", "h", "dpr", "gap")
 _EXIT_STRINGS = {"kind": 12, "vis": 10, "file": 300, "view": 20, "pane": 16, "ua": 160}
 
 
+def _content_type_for(rel_path: str) -> str:
+    return STATIC_CONTENT_TYPES.get(Path(rel_path).suffix.lower()) or (
+        mimetypes.guess_type(rel_path)[0] or "application/octet-stream"
+    )
+
+
+def _compute_etag(data: bytes) -> str:
+    return '"' + hashlib.sha256(data).hexdigest()[:24] + '"'
+
+
+def _stat_and_read_scoped(
+    root_fd: int,
+    rel_path: str,
+    cached: tuple[int, int, str, bytes, str] | None,
+) -> tuple[bool, int, int, bytes | None]:
+    """Safely walk and stat a contained regular file under ``root_fd``.
+
+    Returns ``(cache_hit, mtime_ns, size, data)``. When ``cached`` matches the opened
+    regular file's ``(mtime_ns, size)``, skips reading file bytes and returns
+    ``(True, mtime_ns, size, None)``.
+    """
+    *parents, leaf = relative_parts(rel_path)
+    try:
+        parent = open_scoped_directory(tuple(parents), dir_fd=root_fd)
+        try:
+            fd = open_scoped_regular(leaf, dir_fd=parent)
+        finally:
+            os.close(parent)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.EISDIR):
+            raise ValueError("Asset path must contain only real directories and a regular file") from exc
+        raise
+    with os.fdopen(fd, "rb") as handle:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("Expected a regular file")
+        if cached is not None and cached[0] == info.st_mtime_ns and cached[1] == info.st_size:
+            return True, info.st_mtime_ns, info.st_size, None
+        return False, info.st_mtime_ns, info.st_size, handle.read()
+
+
 class StaticAssets:
-    """Contained static asset reader plus a cached content version over every asset's stat."""
+    """Contained static asset reader plus a bounded in-memory ETag/bytes cache and version digest."""
 
     def __init__(self, static_dir: Path) -> None:
         self._root = static_dir.resolve()
         self._fd: int | None = open_scoped_root(self._root)
+        self._fd_gen = 0
         self._lock = threading.Lock()
         self._cached_at = 0.0
         self._version = ""
         self._stamps: dict[str, int] = {}
+        # rel_path -> (mtime_ns, size, etag, data, content_type)
+        self._file_cache: OrderedDict[str, tuple[int, int, str, bytes, str]] = OrderedDict()
+        self._file_cache_bytes = 0
 
-    def _reopen_if_replaced_locked(self) -> bool:
+    def _clear_file_cache_locked(self) -> None:
+        self._file_cache.clear()
+        self._file_cache_bytes = 0
+
+    def _reopen_if_replaced_locked(self, expected_gen: int | None = None) -> bool:
         """Reopen `self._fd` when `self._root` was replaced in place (e.g. `uv pip sync` reinstall)."""
         if self._fd is None:
             return False
+        if expected_gen is not None and self._fd_gen != expected_gen:
+            return True
         try:
             cur = os.fstat(self._fd)
             disk = os.stat(self._root)
@@ -83,23 +180,74 @@ class StaticAssets:
             return False
         old_fd = self._fd
         self._fd = new_fd
+        self._fd_gen += 1
         self._cached_at = 0.0
+        self._clear_file_cache_locked()
         os.close(old_fd)
         return True
 
-    def read(self, rel_path: str) -> tuple[bytes, str]:
-        """Return (bytes, content type) for a contained regular file (any extension, as legacy served)."""
-        content_type = STATIC_CONTENT_TYPES.get(Path(rel_path).suffix.lower()) or (
-            mimetypes.guess_type(rel_path)[0] or "application/octet-stream")
+    def _acquire_read_snapshot(self, rel_path: str) -> tuple[int, int, tuple[int, int, str, bytes, str] | None]:
         with self._lock:
             if self._fd is None:
                 raise ValueError("Static asset reader is closed.")
+            dup_fd = os.dup(self._fd)
+            gen = self._fd_gen
+            cached = self._file_cache.get(rel_path)
+            if cached is not None:
+                self._file_cache.move_to_end(rel_path)
+            return dup_fd, gen, cached
+
+    def _store_cache_entry(self, rel_path: str, gen: int, entry: tuple[int, int, str, bytes, str]) -> None:
+        size = entry[1]
+        if size > _STATIC_CACHE_MAX_FILE_BYTES:
+            return
+        with self._lock:
+            if self._fd is None or self._fd_gen != gen:
+                return
+            previous = self._file_cache.pop(rel_path, None)
+            if previous is not None:
+                self._file_cache_bytes -= previous[1]
+            self._file_cache[rel_path] = entry
+            self._file_cache_bytes += size
+            while (
+                len(self._file_cache) > _STATIC_CACHE_MAX_ENTRIES
+                or self._file_cache_bytes > _STATIC_CACHE_MAX_TOTAL_BYTES
+            ):
+                _, evicted = self._file_cache.popitem(last=False)
+                self._file_cache_bytes -= evicted[1]
+
+    def read_cached(self, rel_path: str) -> tuple[bytes, str, str]:
+        """Return ``(bytes, content_type, etag)`` with lock-free disk I/O and SHA-256 caching."""
+        content_type = _content_type_for(rel_path)
+        for attempt in range(2):
+            dup_fd, gen, cached = self._acquire_read_snapshot(rel_path)
             try:
-                return read_scoped_asset(self._fd, rel_path), content_type
+                hit, mtime_ns, size, data = _stat_and_read_scoped(dup_fd, rel_path, cached)
             except FileNotFoundError:
-                if not self._reopen_if_replaced_locked():
-                    raise
-                return read_scoped_asset(self._fd, rel_path), content_type
+                if attempt == 0:
+                    with self._lock:
+                        reopened = self._reopen_if_replaced_locked(expected_gen=gen)
+                    if reopened:
+                        continue
+                with self._lock:
+                    stale = self._file_cache.pop(rel_path, None)
+                    if stale is not None:
+                        self._file_cache_bytes -= stale[1]
+                raise
+            finally:
+                os.close(dup_fd)
+            if hit and cached is not None:
+                return cached[3], cached[4], cached[2]
+            assert data is not None
+            etag = _compute_etag(data)
+            self._store_cache_entry(rel_path, gen, (mtime_ns, size, etag, data, content_type))
+            return data, content_type, etag
+        raise FileNotFoundError(rel_path)
+
+    def read(self, rel_path: str) -> tuple[bytes, str]:
+        """Return (bytes, content type) for a contained regular file (any extension, as legacy served)."""
+        data, content_type, _ = self.read_cached(rel_path)
+        return data, content_type
 
     def version(self) -> tuple[str, dict[str, int]]:
         """Return (digest over relpath/mtime/size of all assets, per-asset mtime stamps), TTL-cached."""
@@ -127,13 +275,52 @@ class StaticAssets:
 
     def close(self) -> None:
         with self._lock:
+            self._clear_file_cache_locked()
             if self._fd is not None:
                 os.close(self._fd)
                 self._fd = None
 
 
-def stamp_index_html(html: str, version: str, stamps: dict[str, int]) -> str:
-    """Append ?v=<mtime> to /static references; expose window.__ASSET_V and window.__ASSET_URLS (lazy assets)."""
+def _inject_body_class(html: str, class_name: str) -> str:
+    def _replace_body(match: re.Match[str]) -> str:
+        attrs = match.group(1) or ""
+        class_re = re.compile(r'(\bclass=")([^"]*)(")', re.IGNORECASE)
+        if class_re.search(attrs):
+            updated = class_re.sub(
+                lambda m: f"{m.group(1)}{m.group(2)} {class_name}{m.group(3)}"
+                if m.group(2).strip()
+                else f"{m.group(1)}{class_name}{m.group(3)}",
+                attrs,
+                count=1,
+            )
+            return f"<body{updated}>"
+        return f'<body class="{class_name}"{attrs}>'
+
+    return _BODY_TAG_RE.sub(_replace_body, html, count=1)
+
+
+def _strip_stylesheet_links(html: str, rel_paths: tuple[str, ...]) -> str:
+    result = html
+    for rel in rel_paths:
+        pattern = re.compile(
+            r'[ \t]*<link\b[^>]*\bhref="/static/'
+            + re.escape(rel)
+            + r'(?:\?[^"]*)?"[^>]*>\r?\n?',
+            re.IGNORECASE,
+        )
+        result = pattern.sub("", result)
+    return result
+
+
+def stamp_index_html(
+    html: str,
+    version: str,
+    stamps: dict[str, int],
+    *,
+    capabilities: Mapping[str, Any] | None = None,
+    page_mode: str = "",
+) -> str:
+    """Append ?v=<mtime> to /static references, emit versioned importmap, expose globals, and specialize subpages."""
     def _stamp(match: re.Match[str]) -> str:
         stamp = stamps.get(match.group(3))
         if stamp is None:
@@ -141,13 +328,52 @@ def stamp_index_html(html: str, version: str, stamps: dict[str, int]) -> str:
         return f"{match.group(1)}{match.group(2)}?v={stamp}{match.group(4)}"
 
     stamped = _STAMP_RE.sub(_stamp, html)
+
+    if page_mode in _PAGE_BODY_CLASSES:
+        stamped = _inject_body_class(stamped, _PAGE_BODY_CLASSES[page_mode])
+    if page_mode in _PAGE_STRIP_STYLES:
+        stamped = _strip_stylesheet_links(stamped, _PAGE_STRIP_STYLES[page_mode])
+    dedicated_entry = _PAGE_DEDICATED_ENTRIES.get(page_mode)
+    if dedicated_entry is not None and dedicated_entry in stamps:
+        entry_stamp = stamps[dedicated_entry]
+        stamped = re.sub(
+            r'(<script\b[^>]*\btype="module"[^>]*\bsrc=")/static/entries/main-entry\.js(?:\?[^"]*)?(")',
+            rf"\1/static/{dedicated_entry}?v={entry_stamp}\2",
+            stamped,
+            count=1,
+            flags=re.IGNORECASE,
+        )
+
+    imports: dict[str, str] = {}
     lazy: dict[str, str] = {}
     for rel, stamp in sorted(stamps.items()):
+        if rel not in SERVICE_WORKER_ASSETS and (rel.endswith(".js") or rel.endswith(".mjs")):
+            imports[f"/static/{rel}"] = f"/static/{rel}?v={stamp}"
         name = rel.rsplit("/", 1)[-1]
         if name in LAZY_ASSET_NAMES and name not in lazy:
             lazy[name] = f"/static/{rel}?v={stamp}"
-    script = f'<script>window.__ASSET_V={json.dumps(version)};window.__ASSET_URLS={json.dumps(lazy)};</script>'
-    return stamped.replace("</head>", script + "</head>", 1) if "</head>" in stamped else script + stamped
+
+    head_parts: list[str] = []
+    if imports:
+        importmap_json = json.dumps({"imports": imports}, separators=(",", ":")).replace("</", "<\\/")
+        head_parts.append(f'<script type="importmap">{importmap_json}</script>')
+    inline_js = f"window.__ASSET_V={json.dumps(version)};window.__ASSET_URLS={json.dumps(lazy)};"
+    if capabilities is not None:
+        caps_json = json.dumps(dict(capabilities)).replace("</", "<\\/")
+        inline_js += f"window.__CAPABILITIES__={caps_json};"
+    head_parts.append(f"<script>{inline_js}</script>")
+    injected = "".join(head_parts)
+    return stamped.replace("</head>", injected + "</head>", 1) if "</head>" in stamped else injected + stamped
+
+
+def _resolve_page_mode(handler: BaseHandler) -> str:
+    win = handler.get_query_argument("win", "").strip()
+    if win in ("svc", "code", "explain"):
+        return win
+    pop = handler.get_query_argument("pop", "").strip()
+    if pop in ("1", "true"):
+        return "pop"
+    return ""
 
 
 class LandingHandler(BaseHandler):
@@ -162,7 +388,20 @@ class LandingHandler(BaseHandler):
             return
         data, _ = await self._run(assets.read, "index.html")
         version, stamps = await self._run(assets.version)
-        self.write(stamp_index_html(data.decode("utf-8"), version, stamps))
+        capabilities = {
+            "bundles": sorted(self.settings.get("workspace_bundles", {})),
+            "version": self.settings.get("workspace_version", ""),
+        }
+        page_mode = _resolve_page_mode(self)
+        self.write(
+            stamp_index_html(
+                data.decode("utf-8"),
+                version,
+                stamps,
+                capabilities=capabilities,
+                page_mode=page_mode,
+            )
+        )
 
 
 class StaticHandler(BaseHandler):
@@ -177,9 +416,8 @@ class StaticHandler(BaseHandler):
         assets: StaticAssets | None = self.settings.get("workspace_static")
         if assets is None:
             raise web.HTTPError(404)
-        data, content_type = await self._run(assets.read, rel_path)
+        data, content_type, etag = await self._run(assets.read_cached, rel_path)
         self.set_header("Content-Type", content_type)
-        etag = '"' + hashlib.sha256(data).hexdigest()[:24] + '"'
         if rel_path in SERVICE_WORKER_ASSETS:
             self.set_header("Service-Worker-Allowed", "/")
             self.set_header("Cache-Control", "no-cache")

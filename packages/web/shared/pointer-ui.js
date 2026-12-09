@@ -28,11 +28,61 @@ export function createHorizontalBarWheel({ selector, getComputedStyle: computed 
   };
 }
 
-/** Delegate the horizontal-bar wheel to current and future matching bars. */
+/** Attach the horizontal-bar wheel handler directly to matching bars (present and future) so document-level scroll stays passive. */
 export function attachHorizontalBarWheel(doc, selector) {
-  const handler = createHorizontalBarWheel({ selector, getComputedStyle: doc?.defaultView?.getComputedStyle?.bind(doc.defaultView) });
-  doc?.addEventListener?.('wheel', handler, { passive: false });
-  return () => doc?.removeEventListener?.('wheel', handler);
+  if (!doc || !selector) return () => {};
+  const win = doc.defaultView;
+  const handler = createHorizontalBarWheel({ selector, getComputedStyle: win?.getComputedStyle?.bind(win) });
+  if (typeof doc.querySelectorAll !== 'function') {
+    doc.addEventListener?.('wheel', handler, { passive: false });
+    return () => doc.removeEventListener?.('wheel', handler);
+  }
+  const bound = new Set();
+  const bind = (node) => {
+    if (!node || bound.has(node) || typeof node.addEventListener !== 'function') return;
+    node.addEventListener('wheel', handler, { passive: false });
+    bound.add(node);
+  };
+  const scan = (root) => {
+    if (!root) return;
+    if (typeof root.matches === 'function' && root.matches(selector)) bind(root);
+    if (typeof root.querySelectorAll === 'function') {
+      for (const el of root.querySelectorAll(selector)) bind(el);
+    }
+  };
+  scan(doc);
+  let observer = null;
+  const ObserverCtor = win?.MutationObserver ?? globalThis.MutationObserver;
+  if (typeof ObserverCtor === 'function' && (doc.body || doc.documentElement)) {
+    observer = new ObserverCtor((records) => {
+      for (const rec of records) {
+        for (const node of rec.addedNodes ?? []) {
+          if (node?.nodeType === 1) scan(node);
+        }
+        for (const node of rec.removedNodes ?? []) {
+          if (node?.nodeType !== 1) continue;
+          if (bound.has(node)) {
+            node.removeEventListener?.('wheel', handler);
+            bound.delete(node);
+          }
+          if (typeof node.querySelectorAll === 'function') {
+            for (const child of node.querySelectorAll(selector)) {
+              if (bound.has(child)) {
+                child.removeEventListener?.('wheel', handler);
+                bound.delete(child);
+              }
+            }
+          }
+        }
+      }
+    });
+    observer.observe(doc.body || doc.documentElement, { childList: true, subtree: true });
+  }
+  return () => {
+    observer?.disconnect?.();
+    for (const el of bound) el.removeEventListener?.('wheel', handler);
+    bound.clear();
+  };
 }
 
 /**

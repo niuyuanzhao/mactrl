@@ -118,13 +118,14 @@ class VpnService:
         clock: Callable[[], float] = time.time,
         tunnel_loader: TunnelLoader = _default_tunnel_loader,
         ctrl_dial: CtrlDialer = _default_ctrl_dial,
+        status_ttl_s: float = 0.0,
     ) -> None:
         self._s = settings
         self._docker_runner = docker
         self._clock = clock
         self._ctrl_dial = ctrl_dial
         self._tunnels = _load_tunnels(settings, tunnel_loader)
-        self._status = ObservedSource(lambda _key: self._probe_all())
+        self._status = ObservedSource(lambda _key: self._probe_all(), ttl_seconds=status_ttl_s)
         self._expiry_cache: dict[str, dict[str, Any]] = {}
         self._poked: dict[str, float] = {}
         self._locks: dict[str, asyncio.Lock] = {}
@@ -232,9 +233,13 @@ class VpnService:
         tunnels = list(await asyncio.gather(*(one(n, t) for n, t in items))) if items else []
         return {"tunnels": tunnels, "t": now}
 
-    async def status(self, _query: Mapping[str, Any]) -> PanelReply:
+    async def status(self, query: Mapping[str, Any]) -> PanelReply:
         """Probe every profile tunnel; concurrent callers share one in-flight probe."""
-        return ok((await self._status.get()).value)
+        raw = query.get("fresh") or query.get("force")
+        if isinstance(raw, (list, tuple)):
+            raw = raw[0] if raw else ""
+        fresh = str(raw or "").strip().lower() in ("1", "true", "yes")
+        return ok((await self._status.get(force=fresh)).value)
 
     async def relogin(self, payload: dict[str, Any]) -> PanelReply:
         """Request a dial: `dial <name>` on the control port, else stop a live container and poke its address."""

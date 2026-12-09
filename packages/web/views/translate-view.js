@@ -24,6 +24,7 @@ import { createTexUnitSource } from '../translate/tex-units.js';
 import { createTexBuildController } from '../translate/tex-build.js';
 import { createDocUnitSource } from '../translate/doc-units.js';
 import { exportZip as runExportZip } from '../translate/export.js';
+import { resolveStaticAssetUrl } from '../shared/render.js';
 
 const STYLESHEET_HREF = '/static/translate/translate.css';
 const STAGE1_IMAGE_WIDTH = 1600;
@@ -84,7 +85,7 @@ export function mountTranslateView({
   if (doc.head && !doc.querySelector?.('link[data-translate-css]')) {
     const link = doc.createElement('link');
     link.setAttribute('rel', 'stylesheet');
-    link.setAttribute('href', STYLESHEET_HREF);
+    link.setAttribute('href', resolveStaticAssetUrl(STYLESHEET_HREF, win));
     link.setAttribute('data-translate-css', '');
     doc.head.appendChild(link);
   }

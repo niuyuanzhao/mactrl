@@ -12,17 +12,18 @@ import { createComposer } from '../explainer/composer.js';
 import { createStreamView } from '../explainer/stream.js';
 import { mountKbBrowser } from '../explainer/kb-browser.js';
 import { formatTokens } from '../explainer/wire.js';
+import { resolveStaticAssetUrl } from '../shared/render.js';
 
 const STYLESHEET_HREF = '/static/explainer/explainer.css';
 const NOTICE_MS = 4000;
 
-export function ensureExplainerStyles(doc) {
+export function ensureExplainerStyles(doc, win = doc?.defaultView ?? globalThis.window ?? null) {
   if (!doc?.head || typeof doc.createElement !== 'function') return null;
   const existing = doc.querySelector?.('link[data-explainer-css]');
   if (existing) return existing;
   const link = doc.createElement('link');
   link.setAttribute('rel', 'stylesheet');
-  link.setAttribute('href', STYLESHEET_HREF);
+  link.setAttribute('href', resolveStaticAssetUrl(STYLESHEET_HREF, win));
   link.setAttribute('data-explainer-css', '');
   doc.head.appendChild(link);
   return link;
@@ -57,7 +58,7 @@ export function mountExplainerView({
     throw new TypeError('Expected an Explainer controller.');
   }
   const client = api ?? controller.api;
-  ensureExplainerStyles(doc);
+  ensureExplainerStyles(doc, win);
   const kit = createDomKit(doc);
   const disposers = [];
   let disposed = false;

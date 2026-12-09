@@ -83,6 +83,27 @@ export function resolveStaticAssetUrl(fallbackUrl, win = globalThis.window) {
   return safeFallback;
 }
 
+/** Build a 16x16 stroke-only SVG icon node from path data strings. */
+export function createSvgIcon(doc, paths) {
+  const mk = (tag) => (typeof doc.createElementNS === 'function' ? doc.createElementNS(SVG_NS, tag) : doc.createElement(tag));
+  const svg = mk('svg');
+  svg.setAttribute('viewBox', '0 0 16 16');
+  svg.setAttribute('width', '16');
+  svg.setAttribute('height', '16');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '1.5');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+  for (const d of paths) {
+    const p = mk('path');
+    p.setAttribute('d', d);
+    svg.appendChild(p);
+  }
+  return svg;
+}
+
 export function loadClassicScript(url, {
   document: doc = globalThis.document ?? null,
   globalName = null,

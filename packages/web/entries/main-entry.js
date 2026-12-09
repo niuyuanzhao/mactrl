@@ -9,7 +9,10 @@ import { createTerminalControls } from '../terminal/controls.js';
 import { createTmuxPoller } from '../terminal/tmux-poller.js';
 import { attachTerminalLinks, openExternal, openTerminalLink } from '../terminal/links.js';
 import { createMathExtractor, createMathPreview, readTerminalSnapshot } from '../terminal/math-preview.js';
-import { createUpdateChecker, showUpdateBar, startExitReporter, snapshotExitLayout } from './app-lifecycle.js';
+import {
+  createExplainRequestDeduper, createShellBanners, createUpdateChecker, sendExitReport, showUpdateBar,
+  snapshotExitLayout, startExitReporter,
+} from './app-lifecycle.js';
 import { attachHorizontalBarWheel, attachQuickTooltips } from '../shared/pointer-ui.js';
 import { createAskPopover, previewRefForRel } from '../shared/ask-pop.js';
 import { createFileBrowser } from '../files/browser.js';
@@ -27,98 +30,136 @@ import { mountFilesPreviewView } from '../views/files-preview-view.js';
 
 const SYS_HIDDEN_OUTPUT_LIMIT = 256 * 1024;
 
-const optionalVendorStyles = Object.freeze([
+const terminalVendorStyles = Object.freeze([
   '/static/vendor/dist/xterm.css',
+]);
+
+const documentVendorStyles = Object.freeze([
   '/static/vendor/dist/katex.min.css',
   '/static/vendor/dist/pdf_viewer.css',
 ]);
 
-const optionalVendorScripts = Object.freeze([
+const terminalVendorScripts = Object.freeze([
   ['/static/vendor/dist/xterm.js', 'Terminal'],
   ['/static/vendor/dist/addon-fit.js', 'FitAddon.FitAddon'],
   ['/static/vendor/dist/addon-unicode11.js', 'Unicode11Addon.Unicode11Addon'],
   ['/static/vendor/dist/addon-web-links.js', 'WebLinksAddon.WebLinksAddon'],
   ['/static/vendor/dist/addon-webgl.js', 'WebglAddon.WebglAddon'],
+]);
+
+const documentVendorScripts = Object.freeze([
   ['/static/vendor/dist/markdown-it.min.js', 'markdownit'],
   ['/static/vendor/dist/katex.min.js', 'katex'],
   ['/static/vendor/dist/mathsplit.min.js', 'MathSplit'],
 ]);
 
-function injectOptionalStylesheets(doc) {
+function injectOptionalStylesheets(doc, win, styles, resolveUrl) {
   if (!doc?.head || typeof doc.createElement !== 'function' || typeof doc.head.appendChild !== 'function') return;
-  for (const href of optionalVendorStyles) {
+  for (const href of styles) {
     const existing = typeof doc.querySelector === 'function'
       ? doc.querySelector(`link[rel="stylesheet"][href="${href}"], link[rel="stylesheet"][href^="${href}?"]`)
       : null;
     if (existing) continue;
     try {
       const link = doc.createElement('link');
+      const resolved = typeof resolveUrl === 'function' ? resolveUrl(href, win) : href;
       link.rel = 'stylesheet';
-      link.href = href;
+      link.href = resolved;
+      link.setAttribute?.('rel', 'stylesheet');
+      link.setAttribute?.('href', resolved);
       link.onerror = () => {};
       doc.head.appendChild(link);
     } catch {}
   }
 }
 
-async function loadOptionalRenderers(explicitRenderers, win, doc) {
+function buildXtermMounter(mod, win) {
+  const TerminalCtor = win?.Terminal ?? globalThis.Terminal ?? null;
+  const FitAddonCtor = win?.FitAddon?.FitAddon ?? win?.FitAddon ?? globalThis.FitAddon?.FitAddon ?? null;
+  const Unicode11AddonCtor = win?.Unicode11Addon?.Unicode11Addon ?? win?.Unicode11Addon ?? globalThis.Unicode11Addon?.Unicode11Addon ?? null;
+  const WebLinksAddonCtor = win?.WebLinksAddon?.WebLinksAddon ?? win?.WebLinksAddon ?? globalThis.WebLinksAddon?.WebLinksAddon ?? null;
+  const disableWebgl = typeof win?.location?.search === 'string' && new URLSearchParams(win.location.search).get('webgl') === '0';
+  const WebglAddonCtor = disableWebgl
+    ? null
+    : (win?.WebglAddon?.WebglAddon ?? win?.WebglAddon ?? globalThis.WebglAddon?.WebglAddon ?? null);
+  return typeof mod?.mountXtermTerminal === 'function' && typeof TerminalCtor === 'function'
+    ? (opts) => mod.mountXtermTerminal({
+        TerminalCtor,
+        FitAddonCtor,
+        Unicode11AddonCtor,
+        WebLinksAddonCtor,
+        WebglAddonCtor,
+        ...opts,
+      })
+    : null;
+}
+
+function buildDocumentRenderer(mod, win) {
+  const markdownItFactory = win?.markdownit ?? globalThis.markdownit ?? null;
+  const md = typeof markdownItFactory === 'function' ? markdownItFactory({ html: false }) : null;
+  const katex = win?.katex ?? globalThis.katex ?? null;
+  const mathSplit = win?.MathSplit ?? globalThis.MathSplit ?? null;
+  const mermaid = win?.mermaid ?? globalThis.mermaid ?? null;
+  const pdfjs = win?.pdfjsLib ?? globalThis.pdfjsLib ?? null;
+  return typeof mod?.createDocumentRenderer === 'function' && (md || katex || mermaid || pdfjs)
+    ? mod.createDocumentRenderer({
+        markdownIt: md,
+        katex,
+        mathSplit,
+        mermaid,
+        pdfjs,
+      })
+    : null;
+}
+
+async function loadOptionalRenderers(explicitRenderers, win, doc, { loadTerminal = true, loadDocuments = true, deferDocuments = false } = {}) {
   if (explicitRenderers) return explicitRenderers;
   try {
     const mod = await import('../shared/render.js');
+    const resolveUrl = typeof mod?.resolveStaticAssetUrl === 'function' ? mod.resolveStaticAssetUrl : (u) => u;
     const isHttpBrowser = Boolean(
       doc?.head
       && typeof doc.createElement === 'function'
       && typeof win?.location?.protocol === 'string'
       && win.location.protocol.startsWith('http'),
     );
-    if (isHttpBrowser) {
-      injectOptionalStylesheets(doc);
-      if (typeof mod?.loadClassicScript === 'function') {
-        await Promise.allSettled(
-          optionalVendorScripts.map(([url, globalName]) => mod.loadClassicScript(mod.resolveStaticAssetUrl ? mod.resolveStaticAssetUrl(url, win) : url, { document: doc, globalName })),
-        );
+    const loadScripts = (list) => (typeof mod?.loadClassicScript === 'function'
+      ? Promise.allSettled(list.map(([url, globalName]) => mod.loadClassicScript(resolveUrl(url, win), { document: doc, globalName })))
+      : Promise.resolve());
+
+    const result = {
+      sanitizeHtmlMarkup: typeof mod?.sanitizeHtmlMarkup === 'function' ? mod.sanitizeHtmlMarkup : null,
+      mountXtermTerminal: null,
+      createDocumentRenderer: typeof mod?.createDocumentRenderer === 'function' ? mod.createDocumentRenderer : null,
+      documentRenderer: null,
+      documentsReady: Promise.resolve(),
+    };
+
+    const loadDocAssets = async () => {
+      if (isHttpBrowser) {
+        injectOptionalStylesheets(doc, win, documentVendorStyles, resolveUrl);
+        await loadScripts(documentVendorScripts);
+      }
+      result.documentRenderer = buildDocumentRenderer(mod, win);
+    };
+
+    if (loadTerminal) {
+      if (isHttpBrowser) {
+        injectOptionalStylesheets(doc, win, terminalVendorStyles, resolveUrl);
+        await loadScripts(terminalVendorScripts);
+      }
+      result.mountXtermTerminal = buildXtermMounter(mod, win);
+    }
+
+    if (loadDocuments) {
+      if (deferDocuments) {
+        result.documentsReady = loadDocAssets().catch(() => {});
+      } else {
+        await loadDocAssets();
       }
     }
 
-    const TerminalCtor = win?.Terminal ?? globalThis.Terminal ?? null;
-    const FitAddonCtor = win?.FitAddon?.FitAddon ?? win?.FitAddon ?? globalThis.FitAddon?.FitAddon ?? null;
-    const Unicode11AddonCtor = win?.Unicode11Addon?.Unicode11Addon ?? win?.Unicode11Addon ?? globalThis.Unicode11Addon?.Unicode11Addon ?? null;
-    const WebLinksAddonCtor = win?.WebLinksAddon?.WebLinksAddon ?? win?.WebLinksAddon ?? globalThis.WebLinksAddon?.WebLinksAddon ?? null;
-    const disableWebgl = typeof win?.location?.search === 'string' && new URLSearchParams(win.location.search).get('webgl') === '0';
-    const WebglAddonCtor = disableWebgl
-      ? null
-      : (win?.WebglAddon?.WebglAddon ?? win?.WebglAddon ?? globalThis.WebglAddon?.WebglAddon ?? null);
-    const mountXterm = typeof mod?.mountXtermTerminal === 'function' && typeof TerminalCtor === 'function'
-      ? (opts) => mod.mountXtermTerminal({
-          TerminalCtor,
-          FitAddonCtor,
-          Unicode11AddonCtor,
-          WebLinksAddonCtor,
-          WebglAddonCtor,
-          ...opts,
-        })
-      : null;
-    const markdownItFactory = win?.markdownit ?? globalThis.markdownit ?? null;
-    const md = typeof markdownItFactory === 'function' ? markdownItFactory({ html: false }) : null;
-    const katex = win?.katex ?? globalThis.katex ?? null;
-    const mathSplit = win?.MathSplit ?? globalThis.MathSplit ?? null;
-    const mermaid = win?.mermaid ?? globalThis.mermaid ?? null;
-    const pdfjs = win?.pdfjsLib ?? globalThis.pdfjsLib ?? null;
-    const docRenderer = typeof mod?.createDocumentRenderer === 'function' && (md || katex || mermaid || pdfjs)
-      ? mod.createDocumentRenderer({
-          markdownIt: md,
-          katex,
-          mathSplit,
-          mermaid,
-          pdfjs,
-        })
-      : null;
-    return {
-      sanitizeHtmlMarkup: typeof mod?.sanitizeHtmlMarkup === 'function' ? mod.sanitizeHtmlMarkup : null,
-      mountXtermTerminal: mountXterm,
-      createDocumentRenderer: typeof mod?.createDocumentRenderer === 'function' ? mod.createDocumentRenderer : null,
-      documentRenderer: docRenderer,
-    };
+    return result;
   } catch {
     return null;
   }
@@ -400,12 +441,22 @@ export async function createWorkspaceShell({
     }
   }
 
+  function isFilesPaneVisible() {
+    if (disposed || !isVisible()) return false;
+    const filesPane = query('files-pane');
+    if (filesPane?.hidden) return false;
+    if (isPreviewWindow) return pref.popFiles;
+    if (narrow?.matches) return mobilePane === 'files';
+    return pref.files && !previewPopped;
+  }
+
   function setPopFilesOpen(open) {
     pref.popFiles = Boolean(open);
     saveLayoutPreference('pop:filesoff', pref.popFiles ? '0' : '1');
     syncPaneLayout();
     syncCrumbLeft();
     mountedViews.get('sessions')?.kick?.();
+    if (pref.popFiles) void filesPreviewView?.refreshDir?.();
   }
 
   function syncPaneLayout() {
@@ -457,6 +508,8 @@ export async function createWorkspaceShell({
   function selectPane(next) {
     mobilePane = next;
     syncPaneLayout();
+    mountedViews.get('sessions')?.kick?.();
+    if (next === 'files') void filesPreviewView?.refreshDir?.();
     if (next === 'preview') refreshVisiblePreview();
     if (next === 'term') (sysShellOpen ? sysTermView : mainTermView)?.fit?.({ resetGuard: true });
   }
@@ -469,6 +522,10 @@ export async function createWorkspaceShell({
     pref[name] = force || !pref[name];
     saveLayoutPreference({ files: 'filesoff', explain: 'exoff', preview: 'pvoff', popFiles: 'pop:filesoff' }[name], pref[name] ? '0' : '1');
     syncPaneLayout();
+    if (name === 'files') {
+      mountedViews.get('sessions')?.kick?.();
+      if (pref.files) void filesPreviewView?.refreshDir?.();
+    }
     if (name === 'preview') refreshVisiblePreview();
     mainTermView?.fit?.({ resetGuard: true });
     if (sysShellOpen) sysTermView?.fit?.({ resetGuard: true });
@@ -694,40 +751,16 @@ export async function createWorkspaceShell({
     el?.classList?.toggle?.(name, Boolean(enabled));
   }
 
-  let authBar = null;
-  function showAuthExpired() {
-    if (disposed || authBar || !doc?.body || !hasMountableDom(doc)) return;
-    const bar = doc.createElement('div');
-    bar.setAttribute('id', 'authbar');
-    bar.setAttribute('role', 'alert');
-    const message = doc.createElement('span');
-    message.textContent = '登录已过期，后续请求均会失败：';
-    const login = doc.createElement('a');
-    login.setAttribute('href', '/login');
-    login.textContent = '重新登录';
-    bar.append(message, login);
-    doc.body.appendChild(bar);
-    authBar = bar;
-  }
+  const banners = createShellBanners({
+    document: doc,
+    scheduleTimer,
+    cancelTimer: (id) => { clearTimeout(id); timers.delete(id); },
+    isDisposed: () => disposed || !hasMountableDom(doc),
+  });
+  const { showAuthExpired, showToast } = banners;
   const unsubscribeAuth = api.subscribeAuthRequired?.(showAuthExpired);
   if (unsubscribeAuth) cleanups.push(unsubscribeAuth);
-  cleanups.push(() => authBar?.remove());
-
-  let toastTimer = null;
-  function showToast(message) {
-    const el = query('ws-toast');
-    if (!el || typeof message !== 'string' || !message) return;
-    el.textContent = message;
-    el.hidden = false;
-    if (toastTimer !== null) {
-      clearTimeout(toastTimer);
-      timers.delete(toastTimer);
-    }
-    toastTimer = scheduleTimer(() => {
-      toastTimer = null;
-      el.hidden = true;
-    }, 4000);
-  }
+  cleanups.push(() => banners.dispose());
 
   function makeTrackedSocketFactory(channel) {
     const baseFactory = socketFactory ?? ((url) => new WebSocket(url));
@@ -1196,9 +1229,24 @@ export async function createWorkspaceShell({
   }
 
   function createPreviewMarkdownDom() {
-    const markdownIt = win?.markdownit ?? globalThis.markdownit ?? null;
-    if (typeof markdownIt !== 'function') return null;
-    return createMarkdownDom({ markdownIt, katex: win?.katex ?? globalThis.katex ?? null, document: doc });
+    let cached = null;
+    const ensure = () => {
+      if (cached) return cached;
+      const markdownIt = win?.markdownit ?? globalThis.markdownit ?? null;
+      if (typeof markdownIt !== 'function') return null;
+      cached = createMarkdownDom({ markdownIt, katex: win?.katex ?? globalThis.katex ?? null, document: doc });
+      return cached;
+    };
+    const immediate = ensure();
+    if (immediate) return immediate;
+    if (activeRenderers?.documentsReady) {
+      return {
+        toNodes: (...args) => ensure()?.toNodes?.(...args) ?? doc?.createDocumentFragment?.(),
+        renderLatex: (...args) => ensure()?.renderLatex?.(...args),
+        renderMermaid: (...args) => ensure()?.renderMermaid?.(...args),
+      };
+    }
+    return null;
   }
 
   const mainOutput = query('terminal-main-output');
@@ -1431,6 +1479,7 @@ export async function createWorkspaceShell({
   const readingSync = createReadingSync({
     api,
     watchFactory,
+    watch: !isServiceWindow && !isCodeWindow && !isExplainerWindow,
     openFiles,
     storage: win?.localStorage ?? null,
     notify: (message) => showToast(message),
@@ -1553,10 +1602,38 @@ export async function createWorkspaceShell({
     }
   }
 
+  let osc52Clipboard = null;
+  function ensureSysTermMounted() {
+    if (sysTermView || disposed || isDetachedSurface) return sysTermView;
+    const sysViewport = query('terminal-sys-viewport');
+    if (!canMountInto(sysViewport, doc)) return null;
+    sysTermView = mountTerminalView({
+      container: sysViewport,
+      session: sysTerminal,
+      inputGuard: focusGuard,
+      xtermFactory: activeRenderers?.mountXtermTerminal ?? null,
+      onSendInput: (data) => sendTerminalFrame('sys', encodeStdin(data)),
+      onSendResize: ({ rows, cols }) => sendTerminalFrame('sys', encodeResize(rows, cols)),
+      keyHandler: terminalControls.keyHandlerFor('sys'),
+      osc52Clipboard,
+      onOsc52Copy: (text) => { lastTerminalCopy = { text, at: Date.now() }; },
+      linkAttacher: isDetachedSurface ? null : makeLinkAttacher(),
+      wheelHandler: terminalControls.wheelHandlerFor('sys'),
+      transformInput: terminalControls.transformInput,
+      showToolbar: false,
+      title: '独立 Shell',
+      document: doc,
+    });
+    mountedViews.set('terminal-sys', sysTermView);
+    refreshGuardTextareas();
+    sysTermView?.setReadMode?.(readModeActive);
+    terminalControls.attachViewport('sys', sysViewport, query('sys-shell-drawer') ?? sysViewport);
+    return sysTermView;
+  }
+
   function mountCoreViews() {
     const mainViewport = !isDetachedSurface ? query('terminal-main-viewport') : null;
-    const sysViewport = !isDetachedSurface ? query('terminal-sys-viewport') : null;
-    const osc52Clipboard = createOsc52Clipboard({ document: doc, window: win });
+    osc52Clipboard = createOsc52Clipboard({ document: doc, window: win });
     cleanups.push(() => osc52Clipboard.dispose());
     if (canMountInto(mainViewport, doc)) {
       mainTermView = mountTerminalView({
@@ -1579,31 +1656,11 @@ export async function createWorkspaceShell({
       mountedViews.set('terminal-main', mainTermView);
     }
 
-    if (canMountInto(sysViewport, doc)) {
-      sysTermView = mountTerminalView({
-        container: sysViewport,
-        session: sysTerminal,
-        inputGuard: focusGuard,
-        xtermFactory: activeRenderers?.mountXtermTerminal ?? null,
-        onSendInput: (data) => sendTerminalFrame('sys', encodeStdin(data)),
-        onSendResize: ({ rows, cols }) => sendTerminalFrame('sys', encodeResize(rows, cols)),
-        keyHandler: terminalControls.keyHandlerFor('sys'),
-        osc52Clipboard,
-        onOsc52Copy: (text) => { lastTerminalCopy = { text, at: Date.now() }; },
-        linkAttacher: isDetachedSurface ? null : makeLinkAttacher(),
-        wheelHandler: terminalControls.wheelHandlerFor('sys'),
-        transformInput: terminalControls.transformInput,
-        showToolbar: false,
-        title: '独立 Shell',
-        document: doc,
-      });
-      mountedViews.set('terminal-sys', sysTermView);
-    }
+    // sysTermView mounts lazily on first setSysShellOpen(true) to avoid a 2nd xterm + WebGL context at boot.
 
     refreshGuardTextareas();
     if (!isDetachedSurface) {
       terminalControls.attachViewport('main', mainViewport);
-      terminalControls.attachViewport('sys', sysViewport, query('sys-shell-drawer') ?? sysViewport);
       const keybarHost = query('keybar-host');
       if (canMountInto(keybarHost, doc)) terminalControls.mountKeys(keybarHost);
     }
@@ -1647,7 +1704,7 @@ export async function createWorkspaceShell({
             mainTermView?.focus?.();
           }
         },
-        isWanted: () => !disposed && isVisible(),
+        isWanted: () => isFilesPaneVisible(),
         setRepeat: trackedRepeat,
         clearRepeat: (id) => clearInterval(id),
       });
@@ -1864,6 +1921,7 @@ export async function createWorkspaceShell({
     toggleBtn?.setAttribute?.('aria-expanded', String(sysShellOpen));
     setClass(toggleBtn, 'is-active', sysShellOpen);
     if (sysShellOpen && !isDetachedSurface) {
+      ensureSysTermMounted();
       const connectOpts = explicitGesture === true
         ? { passive: false, explicitGesture: true }
         : { passive: !isVisible(), explicitGesture: isVisible() };
@@ -2300,17 +2358,7 @@ export async function createWorkspaceShell({
     return true;
   }
 
-  function freshBusExplainRequest(m) {
-    if (!m || typeof m.request_id !== 'string' || !m.request_id) return false;
-    if (!Number.isFinite(m.expires_at) || m.expires_at <= Date.now()) return false;
-    if (seenExplainBusIds.has(m.request_id)) return false;
-    seenExplainBusIds.add(m.request_id);
-    if (seenExplainBusIds.size > 256) {
-      const oldest = seenExplainBusIds.values().next().value;
-      if (oldest !== undefined) seenExplainBusIds.delete(oldest);
-    }
-    return true;
-  }
+  const freshBusExplainRequest = createExplainRequestDeduper();
 
   function openDetachedBus() {
     if (panelBus || isPreviewWindow || (isDetachedSurface && !windowKind)) return;
@@ -2740,16 +2788,7 @@ export async function createWorkspaceShell({
       snapshot: () => snapshotExitLayout({ document: doc, window: win, preview: filesPreviewView,
         translate: translateView, file: readingSync.state.rel || readingSync.state.docKey || '',
         pane: isExplainerWindow ? 'explain' : narrow?.matches ? mobilePane : 'wide' }),
-      report: (body) => {
-        if (!fetchFn) return;
-        fetchFn('/api/diag/exit', {
-          method: 'POST',
-          credentials: 'include',
-          keepalive: true,
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(body),
-        }).catch(() => {});
-      },
+      report: (body) => sendExitReport(fetchFn, body),
       setRepeat: trackedRepeat,
       clearRepeat: (id) => clearInterval(id),
     });
@@ -2820,8 +2859,8 @@ export async function createWorkspaceShell({
     // Open detached-window BroadcastChannel and bind #exback/#expop before async boot work so
     // any live detached window replies 'here' before the first syncPaneLayout() paints.
     openDetachedBus();
-    // Capabilities first: core views depend on which bundles exist (e.g. vector PDF pages).
-    let resolvedCapabilities = capabilities;
+    // Capabilities first: prefer SSR-inlined window.__CAPABILITIES__ to avoid a blocking round-trip.
+    let resolvedCapabilities = capabilities ?? (win?.__CAPABILITIES__ && typeof win.__CAPABILITIES__ === 'object' ? win.__CAPABILITIES__ : null);
     if (!resolvedCapabilities) {
       const capRes = await api.getJson('/api/capabilities', { cache: 'no-store' });
       resolvedCapabilities = capRes.ok && capRes.data && typeof capRes.data === 'object' ? capRes.data : { bundles: [] };
@@ -2829,7 +2868,13 @@ export async function createWorkspaceShell({
     documentsBundleEnabled = Array.isArray(resolvedCapabilities?.bundles) && resolvedCapabilities.bundles.includes('documents');
     wireShellLayout();
     if (hasMountableDom(doc) && !isServiceWindow && !isCodeWindow) {
-      activeRenderers = await loadOptionalRenderers(renderers, win, doc);
+      const needTerminal = !isPreviewWindow && !isExplainerWindow;
+      const deferDocuments = needTerminal;
+      activeRenderers = await loadOptionalRenderers(renderers, win, doc, {
+        loadTerminal: needTerminal,
+        loadDocuments: true,
+        deferDocuments,
+      });
       if (!disposed && !isExplainerWindow) {
         mountCoreViews();
         if (filesPreviewView && !isPreviewWindow) {
@@ -2841,46 +2886,8 @@ export async function createWorkspaceShell({
     if (windowKind) enabledSpecs = enabledSpecs.filter(({ name }) => name === (isExplainerWindow ? 'explainer' : 'control-panel'));
     if (isPreviewWindow) enabledSpecs = enabledSpecs.filter(({ name }) => name === 'translate');
 
-    for (const spec of enabledSpecs) {
-      if (disposed) break;
-      const mod = await moduleLoader(spec.name, spec.specifier);
-      if (disposed) {
-        try { mod?.dispose?.(); } catch {}
-        try { mod?.close?.(); } catch {}
-        break;
-      }
-      loadedModules.set(spec.name, mod);
-      await mountOptionalView(spec.name, mod);
-      const btn = query(`toggle-${spec.name}`);
-      if (btn) {
-        btn.hidden = false;
-        listen(btn, 'click', () => {
-          if (spec.name === 'control-panel' && pullWindow('svc')) return;
-          setActiveOptionalPanel(spec.name);
-        });
-      }
-      if (spec.name === 'control-panel') {
-        const codeBtn = query('codebtn');
-        if (codeBtn) {
-          codeBtn.hidden = false;
-          listen(codeBtn, 'click', () => {
-            if (pullWindow('code')) return;
-            openCodeLayer();
-          });
-        }
-      }
-    }
-
-    syncPaneLayout();
-    void readingSurface?.restoreLast();
-    wireDetachedWindows();
-
-    if (!disposed && hasMountableDom(doc) && win?.location?.protocol?.startsWith?.('http')) {
-      startPageLifecycle(resolvedCapabilities);
-      wireSelectionHandOff();
-    }
-
-    if (!disposed && !isDetachedSurface) {
+    const startCoreConnections = () => {
+      if (disposed || isDetachedSurface) return;
       if (win?.navigator?.serviceWorker && typeof win.navigator.serviceWorker.addEventListener === 'function') {
         listen(win.navigator.serviceWorker, 'message', (event) => {
           if (event?.data?.type === 'notification_click') {
@@ -2909,7 +2916,66 @@ export async function createWorkspaceShell({
         listen(win, 'online', () => tmuxPoller?.kick());
         listen(win, 'focus', () => tmuxPoller?.focusKick());
       }
+    };
+
+    // In browser DOM with a mounted terminal viewport, connect /ws and kick tmux immediately
+    // before optional panels finish importing. In headless non-DOM unit harnesses, connect after
+    // optional module loading succeeds so boot-failure cleanup tests observe zero sockets.
+    const connectEarly = Boolean(mainTermView) && !isDetachedSurface;
+    if (connectEarly) startCoreConnections();
+
+    if (isPreviewWindow) {
+      void readingSurface?.restoreLast();
     }
+
+    const loadOptionalSpec = async (spec) => {
+      if (disposed) return;
+      const mod = await moduleLoader(spec.name, spec.specifier);
+      if (disposed) {
+        try { mod?.dispose?.(); } catch {}
+        try { mod?.close?.(); } catch {}
+        return;
+      }
+      loadedModules.set(spec.name, mod);
+      await mountOptionalView(spec.name, mod);
+      if (disposed) return;
+      const btn = query(`toggle-${spec.name}`);
+      if (btn) {
+        btn.hidden = false;
+        listen(btn, 'click', () => {
+          if (spec.name === 'control-panel' && pullWindow('svc')) return;
+          setActiveOptionalPanel(spec.name);
+        });
+      }
+      if (spec.name === 'control-panel') {
+        const codeBtn = query('codebtn');
+        if (codeBtn) {
+          codeBtn.hidden = false;
+          listen(codeBtn, 'click', () => {
+            if (pullWindow('code')) return;
+            openCodeLayer();
+          });
+        }
+      }
+    };
+
+    // Load optional modules in parallel; if any fails, dispose cleanly after settling peers.
+    const optionalResults = await Promise.allSettled(enabledSpecs.map(loadOptionalSpec));
+    const firstFailure = optionalResults.find((r) => r.status === 'rejected');
+    if (firstFailure) throw firstFailure.reason;
+
+    syncPaneLayout();
+    if (!isPreviewWindow) {
+      void readingSurface?.restoreLast();
+    }
+    wireDetachedWindows();
+
+    if (!disposed && hasMountableDom(doc) && win?.location?.protocol?.startsWith?.('http')) {
+      startPageLifecycle(resolvedCapabilities);
+      wireSelectionHandOff();
+    }
+
+    if (!connectEarly) startCoreConnections();
   } catch (err) {
     dispose();
     throw err;

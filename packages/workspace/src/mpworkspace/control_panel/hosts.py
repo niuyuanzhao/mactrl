@@ -358,6 +358,7 @@ class HostsService:
         colab_rows: ColabRows | None = None,
         colab_sampler: ColabSampler | None = None,
         clock: Callable[[], float] = time.time,
+        stats_ttl_s: float = 0.0,
     ) -> None:
         self._s = settings
         self._mux_dir = settings.mux_dir or mux_dir
@@ -367,7 +368,7 @@ class HostsService:
         self._colab_rows = colab_rows
         self._colab_sampler = colab_sampler
         self._clock = clock
-        self._stats = ObservedSource(lambda _key: self._sample_all())
+        self._stats = ObservedSource(lambda _key: self._sample_all(), ttl_seconds=stats_ttl_s)
         self._boot_time: int | None = None
 
     def set_colab_sampler(self, sampler: ColabSampler | None) -> None:
@@ -563,32 +564,52 @@ class HostsService:
     async def _sample_remote(self, alias: str) -> dict[str, Any]:
         return await self.sample_argv(self.ssh_argv(alias))
 
-    async def _sample_all(self) -> dict[str, Any]:
-        hosts: list[dict[str, Any]] = list(await asyncio.to_thread(self.load_hosts))
-        colab = await self._colab_rows() if self._colab_rows is not None else []
-        rows = hosts + colab
-        tasks = []
-        for host in rows:
-            if host.get("colab") and self._colab_sampler is not None:
-                tasks.append(self._colab_sampler(host))
-            elif host["alias"] == LOCAL_ALIAS:
-                tasks.append(self.sample_local())
-            else:
-                tasks.append(self._sample_remote(host["alias"]))
-        results = await asyncio.gather(*tasks, return_exceptions=True)
-        out = []
-        for host, data in zip(rows, results, strict=True):
-            if isinstance(data, BaseException):
-                _LOG.warning("sampling host %s raised: %s", host["alias"], data)
-                data = {"state": "failed", "detail": str(data)[:200]}
-            item: dict[str, Any] = {"alias": host["alias"], "label": host["label"]}
-            if host.get("colab"):
-                item.update({"dynamic": "colab", "slot": host["slot"], "session": host["session"],
-                             "endpoint": host["endpoint"]})
-            item.update(data)
-            out.append(item)
-        return {"t": self._clock(), "hosts": out}
+    def _format_sample_row(self, host: Mapping[str, Any], data: Any) -> dict[str, Any]:
+        if isinstance(data, BaseException):
+            _LOG.warning("sampling host %s raised: %s", host["alias"], data)
+            data = {"state": "failed", "detail": str(data)[:200]}
+        item: dict[str, Any] = {"alias": host["alias"], "label": host["label"]}
+        if host.get("colab"):
+            item.update({"dynamic": "colab", "slot": host["slot"], "session": host["session"],
+                         "endpoint": host["endpoint"]})
+        item.update(data)
+        return item
 
-    async def stats(self, _query: Mapping[str, Any]) -> PanelReply:
+    def _sample_row(self, host: Mapping[str, Any]) -> Awaitable[dict[str, Any]]:
+        if host.get("colab") and self._colab_sampler is not None:
+            return self._colab_sampler(dict(host))
+        if host["alias"] == LOCAL_ALIAS:
+            return self.sample_local()
+        return self._sample_remote(host["alias"])
+
+    async def _sample_static_hosts(self) -> list[dict[str, Any]]:
+        hosts: list[dict[str, Any]] = list(await asyncio.to_thread(self.load_hosts))
+        if not hosts:
+            return []
+        results = await asyncio.gather(*(self._sample_row(host) for host in hosts), return_exceptions=True)
+        return [self._format_sample_row(host, data) for host, data in zip(hosts, results, strict=True)]
+
+    async def _sample_colab_hosts(self) -> list[dict[str, Any]]:
+        if self._colab_rows is None:
+            return []
+        colab = await self._colab_rows()
+        if not colab:
+            return []
+        results = await asyncio.gather(*(self._sample_row(host) for host in colab), return_exceptions=True)
+        return [self._format_sample_row(host, data) for host, data in zip(colab, results, strict=True)]
+
+    async def _sample_all(self) -> dict[str, Any]:
+        static_out, colab_out = await asyncio.gather(self._sample_static_hosts(), self._sample_colab_hosts())
+        return {"t": self._clock(), "hosts": static_out + colab_out}
+
+    async def stats(self, query: Mapping[str, Any]) -> PanelReply:
         """Sample every host in parallel; concurrent callers share one in-flight sampling run."""
-        return ok((await self._stats.get()).value)
+        fresh = _query_flag(query, "fresh") or _query_flag(query, "force")
+        return ok((await self._stats.get(force=fresh)).value)
+
+
+def _query_flag(query: Mapping[str, Any], name: str) -> bool:
+    raw = query.get(name)
+    if isinstance(raw, (list, tuple)):
+        raw = raw[0] if raw else ""
+    return str(raw or "").strip().lower() in ("1", "true", "yes")

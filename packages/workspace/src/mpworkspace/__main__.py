@@ -348,7 +348,8 @@ async def run_server(
             extra_servers.extend(started.servers)
             announcements.extend(started.announcements)
         if background or port > 0:
-            loops = BackgroundLoops(app.settings["workspace_pool"])
+            bg_pool = app.settings.get("workspace_bg_pool") or app.settings["workspace_pool"]
+            loops = BackgroundLoops(bg_pool)
             if background:
                 loops.extend(core_background_jobs(
                     config=config, bundles=bundles, reading=app.settings["workspace_reading"],

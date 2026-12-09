@@ -2,7 +2,7 @@ import { pvShortDir } from '../preview/open-files.js';
 import { createPreviewPane, previewModes } from '../preview/pane.js';
 import { fileDownloadUrl } from '../files/actions.js';
 import { formatRelativeTime } from '../files/sessions.js';
-import { sanitizeHtmlMarkup } from '../shared/render.js';
+import { createSvgIcon, sanitizeHtmlMarkup } from '../shared/render.js';
 
 const PREVIEW_STAT_INTERVAL_MS = 4000;
 const DIRECTORY_INTERVAL_MS = 5000;
@@ -71,23 +71,7 @@ const ICONS = Object.freeze({
 });
 
 function makeSvgIcon(doc, paths) {
-  const mk = (tag) => (typeof doc.createElementNS === 'function' ? doc.createElementNS(SVG_NS, tag) : doc.createElement(tag));
-  const svg = mk('svg');
-  svg.setAttribute('viewBox', '0 0 16 16');
-  svg.setAttribute('width', '16');
-  svg.setAttribute('height', '16');
-  svg.setAttribute('fill', 'none');
-  svg.setAttribute('stroke', 'currentColor');
-  svg.setAttribute('stroke-width', '1.5');
-  svg.setAttribute('stroke-linecap', 'round');
-  svg.setAttribute('stroke-linejoin', 'round');
-  svg.setAttribute('aria-hidden', 'true');
-  for (const d of paths) {
-    const p = mk('path');
-    p.setAttribute('d', d);
-    svg.appendChild(p);
-  }
-  return svg;
+  return createSvgIcon(doc, paths);
 }
 
 function clearNode(node) {
@@ -526,10 +510,25 @@ export function mountFilesPreviewView({
     }
   }
 
+  function filesPaneVisible() {
+    if (disposed || filesContainer.hidden || doc.visibilityState === 'hidden') return false;
+    const bodyClasses = doc.body?.classList;
+    if (bodyClasses?.contains?.('pop-files-off') || bodyClasses?.contains?.('files-off') || bodyClasses?.contains?.('pv-popped')) {
+      return false;
+    }
+    if (typeof win?.getComputedStyle === 'function') {
+      try {
+        const cs = win.getComputedStyle(filesContainer);
+        if (cs && (cs.display === 'none' || cs.visibility === 'hidden')) return false;
+      } catch { /* Non-DOM test double. */ }
+    }
+    return true;
+  }
+
   function refreshDir() {
+    if (!filesPaneVisible()) return null;
     tickTimes();
-    if (!disposed && !filesContainer.hidden && doc.visibilityState !== 'hidden') return browser.refreshDir?.();
-    return null;
+    return browser.refreshDir?.();
   }
 
   function renderReloadState() {
@@ -1202,6 +1201,7 @@ export function mountFilesPreviewView({
     openAndReloadDocument,
     closeDocument,
     closeOpenItem,
+    refreshDir,
     /** Route opens elsewhere (e.g. the popout window); the interceptor returns true when it handled one. */
     setOpenInterceptor(fn) { openInterceptor = typeof fn === 'function' ? fn : null; },
     reloadPreview,

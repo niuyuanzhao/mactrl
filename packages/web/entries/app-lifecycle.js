@@ -192,3 +192,162 @@ export function startExitReporter({
     win?.removeEventListener?.('pageshow', onShow);
   };
 }
+
+/** Fire-and-forget POST to /api/diag/exit with keepalive enabled. */
+export function sendExitReport(fetchFn, body) {
+  if (typeof fetchFn !== 'function') return;
+  fetchFn('/api/diag/exit', {
+    method: 'POST',
+    credentials: 'include',
+    keepalive: true,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  }).catch(() => {});
+}
+
+/** Keep --vtop / --vvh / --kb CSS variables aligned with visualViewport in detached windows. */
+export function attachVisualViewportVars({ window: win, document: doc } = {}) {
+  const vv = win?.visualViewport;
+  const rootStyle = doc?.documentElement?.style;
+  if (!vv || !rootStyle || typeof rootStyle.setProperty !== 'function') return () => {};
+  const sync = () => {
+    rootStyle.setProperty('--vtop', `${Math.max(0, Math.round(vv.offsetTop || 0))}px`);
+    rootStyle.setProperty('--vvh', `${Math.max(0, Math.round(vv.height || 0))}px`);
+    const kb = Math.max(0, Math.round((win.innerHeight || 0) - (vv.height || 0) - (vv.offsetTop || 0)));
+    rootStyle.setProperty('--kb', `${kb}px`);
+  };
+  sync();
+  vv.addEventListener?.('resize', sync);
+  vv.addEventListener?.('scroll', sync);
+  return () => {
+    vv.removeEventListener?.('resize', sync);
+    vv.removeEventListener?.('scroll', sync);
+  };
+}
+
+/** Shared #authbar and #ws-toast controller across main and detached workspace shells. */
+export function createShellBanners({
+  document: doc,
+  scheduleTimer,
+  cancelTimer = (id) => clearTimeout(id),
+  isDisposed = () => false,
+} = {}) {
+  let authBar = null;
+  let toastTimer = null;
+
+  function showAuthExpired() {
+    if (isDisposed() || authBar || !doc?.body || typeof doc.createElement !== 'function') return;
+    const bar = doc.createElement('div');
+    bar.setAttribute('id', 'authbar');
+    bar.setAttribute('role', 'alert');
+    const message = doc.createElement('span');
+    message.textContent = '登录已过期，后续请求均会失败：';
+    const login = doc.createElement('a');
+    login.setAttribute('href', '/login');
+    login.textContent = '重新登录';
+    bar.append(message, login);
+    doc.body.appendChild(bar);
+    authBar = bar;
+  }
+
+  function showToast(message) {
+    const el = doc && typeof doc.getElementById === 'function' ? doc.getElementById('ws-toast') : null;
+    if (!el || typeof message !== 'string' || !message) return;
+    el.textContent = message;
+    el.hidden = false;
+    if (toastTimer !== null) {
+      cancelTimer(toastTimer);
+    }
+    toastTimer = scheduleTimer(() => {
+      toastTimer = null;
+      el.hidden = true;
+    }, 4000);
+  }
+
+  function dispose() {
+    if (toastTimer !== null) {
+      cancelTimer(toastTimer);
+      toastTimer = null;
+    }
+    authBar?.remove?.();
+    authBar = null;
+  }
+
+  return { showAuthExpired, showToast, dispose };
+}
+
+/** Bounded deduper for cross-window explainer ask requests over BroadcastChannel. */
+export function createExplainRequestDeduper(limit = 256) {
+  const seen = new Set();
+  return function isFresh(message) {
+    if (!message || typeof message.request_id !== 'string' || !message.request_id) return false;
+    if (!Number.isFinite(message.expires_at) || message.expires_at <= Date.now()) return false;
+    if (seen.has(message.request_id)) return false;
+    seen.add(message.request_id);
+    if (seen.size > limit) {
+      const oldest = seen.values().next().value;
+      if (oldest !== undefined) seen.delete(oldest);
+    }
+    return true;
+  };
+}
+
+/** Idempotent cleanup/timer tracker shared by detached workspace entry shells. */
+export function createCleanupBag() {
+  const cleanups = [];
+  const timers = new Set();
+  let disposed = false;
+
+  function add(fn) {
+    if (typeof fn === 'function') cleanups.push(fn);
+  }
+
+  function listen(target, type, handler, options) {
+    if (!target || typeof target.addEventListener !== 'function') return;
+    target.addEventListener(type, handler, options);
+    cleanups.push(() => target.removeEventListener(type, handler, options));
+  }
+
+  function scheduleTimer(callback, delayMs) {
+    if (disposed) return null;
+    const id = setTimeout(() => {
+      timers.delete(id);
+      if (!disposed) callback();
+    }, delayMs);
+    timers.add(id);
+    return id;
+  }
+
+  function cancelTimer(id) {
+    clearTimeout(id);
+    timers.delete(id);
+  }
+
+  function trackedRepeat(fn, ms) {
+    const id = setInterval(fn, ms);
+    id?.unref?.();
+    cleanups.push(() => clearInterval(id));
+    return id;
+  }
+
+  function dispose(onAfter) {
+    if (disposed) return;
+    disposed = true;
+    for (const id of timers) clearTimeout(id);
+    timers.clear();
+    for (const remove of cleanups.splice(0)) {
+      try { remove(); } catch {}
+    }
+    try { onAfter?.(); } catch {}
+  }
+
+  return {
+    get disposed() { return disposed; },
+    add,
+    listen,
+    scheduleTimer,
+    cancelTimer,
+    trackedRepeat,
+    dispose,
+  };
+}

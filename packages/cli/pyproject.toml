@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mactrl"
+version = "0.2.0"
+description = "Declarative macOS platform CLI (mactrl): reconcile, sync, and maintain a host profile."
+license = { text = "MIT" }
+requires-python = ">=3.12"
+dependencies = [
+    "httpx>=0.27",
+    "lxml>=5.0",
+    "mactrl-core[yaml-roundtrip]>=0.2.0,<0.3.0",
+    "mactrl-host>=0.2.0,<0.3.0",
+    "packaging>=23",
+    "pydantic>=2.0",
+    "PyYAML>=6.0",
+    "typer>=0.12",
+]
+
+[project.scripts]
+mactrl = "mpcli.main:app"
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+mpcli = ["assets/zsh/*.zsh", "assets/zsh/completions/*", "assets/mactex/*.swift", "installers/hammerspoon/*.lua"]

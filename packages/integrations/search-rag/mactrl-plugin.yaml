@@ -1,0 +1,30 @@
+schema_version: 2
+name: searxng-rag
+package: mpsearchrag
+description: SearXNG-protocol bridge for grounded search, RAG chunking/embeddings, and listwise rerank.
+requires:
+  mactrl: ">=0.2.0,<0.3.0"
+  core: ">=0.2.0,<0.3.0"
+  plugins: []
+  brew_casks:
+    - orbstack
+  python:
+    - "searxng-rag>=0.2.0,<0.3.0"
+vars: {}
+services: []
+phases: []
+commands:
+  searchrag:
+    argv: [searxng-rag]
+    when_installed: searxng-rag
+    description: SearXNG RAG and rerank bridge
+cli:
+  binary: searxng-rag
+  module: mpsearchrag
+  commands:
+    - name: searchrag
+      entrypoint: mpsearchrag.__main__:main
+inventory: []
+mcp_servers: {}
+claude_settings_fragment: {}
+uninstall: []

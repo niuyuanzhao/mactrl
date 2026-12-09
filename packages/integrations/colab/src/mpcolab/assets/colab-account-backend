@@ -1,0 +1,4 @@
+#!/bin/sh
+# Internal COLAB_BIN for one upstream MCP worker: runs the account-bound adapter in bridge mode.
+# Never registered as an MCP server; the parent worker plan sets COLAB_ACCOUNT_PYTHON and PYTHONPATH.
+exec "${COLAB_ACCOUNT_PYTHON:?managed Python required}" -B -P -m mpcolab.account_exec --mcp-bridge "$@"

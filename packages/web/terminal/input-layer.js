@@ -1,0 +1,562 @@
+// Terminal input layer: key remaps, sticky key-bar modifiers, wheel/touch scrolling as SGR mouse
+// wheel reports, and the touch key bar. Everything sends through injected callbacks so read mode
+// (keyboard suppressed) still lets the key bar, touch scrolling and paste reach the PTY.
+
+export const UNDO_SEQ = '\x1f';
+export const NEWLINE_SEQ = '\x0a';
+
+export const KEY_SEQUENCES = Object.freeze({
+  esc: '\x1b',
+  tab: '\t',
+  up: '\x1b[A',
+  down: '\x1b[B',
+  left: '\x1b[D',
+  right: '\x1b[C',
+  home: '\x1b[H',
+  end: '\x1b[F',
+  enter: '\r',
+  redraw: '\x0c',
+});
+
+const STRINGS = Object.freeze({
+  ctrl: 'Ctrl',
+  shift: 'Shift',
+  alt: 'Alt',
+  esc: 'Esc',
+  tab: 'Tab',
+  enter: '⏎',
+  enterTitle: '提交（Shift 锁定时为换行）',
+  up: '↑',
+  down: '↓',
+  left: '←',
+  right: '→',
+  home: 'Home',
+  end: 'End',
+  redraw: '^L',
+  redrawTitle: '让应用重绘整个屏幕（Ctrl+L）',
+  readMode: '👁',
+  readModeTitle: '阅读模式：收起键盘，腾出屏幕空间（关闭后恢复输入）',
+  pasteText: '📋',
+  pasteTextTitle: '粘贴剪贴板内容（文本输入终端，图片发送给 Claude）',
+  pasteImage: '📎',
+  pasteImageTitle: '向 Claude 发送图片（相册/拍照）',
+  toolbarLabel: '辅助按键条',
+});
+
+const MODIFIERS = Object.freeze(['ctrl', 'shift', 'alt']);
+const KEY_ORDER = Object.freeze(['esc', 'tab', 'enter', 'up', 'down', 'left', 'right', 'home', 'end', 'redraw']);
+const REPEATABLE = new Set(['up', 'down', 'left', 'right']);
+const HOLD_MS = 450;
+const REPEAT_MS = 80;
+const TAP_SLOP_PX = 10;
+const TAP_MS = 400;
+const SCROLL_SENSITIVITY = 0.2;
+const SCROLL_MAX_STEP = 30;
+const SCROLL_FLUSH_MS = 50;
+
+/** Three-state sticky modifiers (off -> one-shot -> locked -> off) used by the key bar. */
+export function createModifierState({ onChange } = {}) {
+  const level = { ctrl: 0, shift: 0, alt: 0 };
+  const changed = () => onChange?.({ ...level });
+
+  function bump(name) {
+    if (!MODIFIERS.includes(name)) return;
+    level[name] = (level[name] + 1) % 3;
+    changed();
+  }
+
+  function consume() {
+    let did = false;
+    for (const name of MODIFIERS) {
+      if (level[name] === 1) {
+        level[name] = 0;
+        did = true;
+      }
+    }
+    if (did) changed();
+  }
+
+  function any() {
+    return MODIFIERS.some((name) => level[name] > 0);
+  }
+
+  // Shift first (glyph), then Ctrl (control code), then Alt (ESC prefix).
+  function applyToChar(ch) {
+    let out = String(ch);
+    if (level.shift > 0 && out.length === 1) out = out.toUpperCase();
+    if (level.ctrl > 0 && out.length === 1) {
+      const lower = out.toLowerCase();
+      if (lower >= 'a' && lower <= 'z') out = String.fromCharCode(lower.charCodeAt(0) - 96);
+      else if (out === '[') out = '\x1b';
+      else if (out === ' ') out = '\x00';
+      else if (out === '\\') out = '\x1c';
+    }
+    if (level.alt > 0) out = `\x1b${out}`;
+    return out;
+  }
+
+  // CSI modifier parameter: 1 + shift(1) + alt(2) + ctrl(4).
+  function applyToSeq(seq) {
+    if (!any()) return seq;
+    if (seq === '\r') {
+      const out = level.shift > 0 ? NEWLINE_SEQ : '\r';
+      return level.alt > 0 ? `\x1b${out}` : out;
+    }
+    if (seq === '\t') {
+      const out = level.shift > 0 ? '\x1b[Z' : '\t';
+      return level.alt > 0 ? `\x1b${out}` : out;
+    }
+    const m = 1 + (level.shift > 0 ? 1 : 0) + (level.alt > 0 ? 2 : 0) + (level.ctrl > 0 ? 4 : 0);
+    return seq
+      .replace(/^\x1b\[([A-H])$/, `\x1b[1;${m}$1`)
+      .replace(/^\x1b\[(\d+)~$/, `\x1b[$1;${m}~`);
+  }
+
+  // Typed single characters pick up armed modifiers and consume one-shot ones.
+  function transformInput(data) {
+    if (!any() || typeof data !== 'string' || data.length !== 1) return data;
+    const out = applyToChar(data);
+    consume();
+    return out;
+  }
+
+  return {
+    get state() { return { ...level }; },
+    bump,
+    consume,
+    any,
+    applyToChar,
+    applyToSeq,
+    transformInput,
+  };
+}
+
+export function isApplePlatform(nav = globalThis.navigator) {
+  return /^(Mac|iPhone|iPad|iPod)/.test(nav?.platform || '');
+}
+
+/**
+ * xterm custom key handler: Cmd+Z or Ctrl+Z -> undo byte, Shift+Enter -> newline byte, and on
+ * non-Apple platforms Ctrl+V falls through to the browser paste path. Returns false when handled.
+ */
+export function createTerminalKeyHandler({ sendStdin, isApple = isApplePlatform() } = {}) {
+  return (event) => {
+    if (!event || event.type !== 'keydown') return true;
+    if (event.keyCode === 90 || event.code === 'KeyZ') {
+      if (event.shiftKey || event.altKey) return true;
+      if (Boolean(event.ctrlKey) === Boolean(event.metaKey)) return true;
+      event.preventDefault?.();
+      sendStdin(UNDO_SEQ);
+      return false;
+    }
+    if (event.keyCode === 13 || event.code === 'Enter') {
+      if (!event.shiftKey || event.ctrlKey || event.altKey || event.metaKey) return true;
+      event.preventDefault?.();
+      sendStdin(NEWLINE_SEQ);
+      return false;
+    }
+    if (event.keyCode === 86 || event.code === 'KeyV') {
+      if (!event.ctrlKey || event.altKey || event.metaKey || event.shiftKey || isApple) return true;
+      return false;
+    }
+    return true;
+  };
+}
+
+/**
+ * SysTerm xterm custom key handler: preserves all native shell keys (Ctrl+Z job control,
+ * Shift+Enter, etc.), only letting bare Ctrl+V fall through to browser paste on non-Apple platforms.
+ */
+export function createSysTerminalKeyHandler({ isApple = isApplePlatform() } = {}) {
+  return (event) => {
+    if (!event || event.type !== 'keydown') return true;
+    if (event.keyCode === 86 || event.code === 'KeyV') {
+      if (!event.ctrlKey || event.altKey || event.metaKey || event.shiftKey || isApple) return true;
+      return false;
+    }
+    return true;
+  };
+}
+
+/**
+ * Pixel-accumulating scroller that emits SGR wheel reports (CSI < 64/65 ; col ; row M), coalesced
+ * per flush window and capped per window, so trackpads and touch drags scroll at a sane rate.
+ */
+export function createWheelScroller({
+  send,
+  cellAt = () => null,
+  getSize = () => ({ cols: 80, rows: 24 }),
+  setTimer = (fn, ms) => setTimeout(fn, ms),
+  clearTimer = (id) => clearTimeout(id),
+} = {}) {
+  let acc = 0;
+  let pending = 0;
+  let point = null;
+  let timer = null;
+
+  function flush() {
+    const n = pending;
+    pending = 0;
+    if (n) {
+      const cell = point ? cellAt(point.x, point.y) : null;
+      point = null;
+      const size = getSize() ?? {};
+      const col = cell ? cell.col + 1 : Math.max(1, Math.ceil((size.cols || 80) / 2));
+      const row = cell ? cell.row + 1 : Math.max(1, Math.ceil((size.rows || 24) / 2));
+      send(`\x1b[<${n > 0 ? 64 : 65};${col};${row}M`.repeat(Math.min(Math.abs(n), SCROLL_MAX_STEP)));
+    }
+    timer = setTimer(() => {
+      timer = null;
+      if (pending) flush();
+    }, SCROLL_FLUSH_MS);
+  }
+
+  function scroll(dy, x, y) {
+    if (Number.isFinite(x) && Number.isFinite(y)) point = { x, y };
+    acc += dy * SCROLL_SENSITIVITY;
+    const n = Math.trunc(acc);
+    if (!n) return;
+    acc -= n;
+    pending += n;
+    if (timer === null) flush();
+  }
+
+  function wheel(event) {
+    let px = Number(event?.deltaY) || 0;
+    if (event?.deltaMode === 1) px *= 16;
+    else if (event?.deltaMode === 2) px *= 400;
+    scroll(-px, event?.clientX, event?.clientY);
+    return false;
+  }
+
+  function cancel() {
+    if (timer !== null) clearTimer(timer);
+    timer = null;
+    acc = 0;
+    pending = 0;
+    point = null;
+  }
+
+  return { scroll, wheel, cancel };
+}
+
+function midpointY(touches) {
+  return (touches[0].clientY + touches[1].clientY) / 2;
+}
+
+/**
+ * One-finger vertical drag and two-finger drag scroll the terminal through the wheel scroller;
+ * a 450 ms stationary press enters selection mode (when hooks are supplied) and drags the focus
+ * cell; a short stationary tap calls onTap (focus unless read mode). Returns a disposer.
+ */
+export function attachTouchScroll(el, scroller, {
+  onTap,
+  isSelecting = () => false,
+  onEnterSelect = null,
+  onExtendSelect = null,
+  onExitSelect = null,
+  longPressMs = HOLD_MS,
+  setTimer = (fn, ms) => setTimeout(fn, ms),
+  clearTimer = (id) => clearTimeout(id),
+  now = () => Date.now(),
+} = {}) {
+  if (!el || typeof el.addEventListener !== 'function') return () => {};
+  let start = null;
+  let lastY = null;
+  let scrolling = false;
+  let multi = false;
+  let lpTimer = null;
+  let lpDrag = false;
+  let consumed = false;
+  let cancelled = false;
+  const offs = [];
+  const on = (type, fn) => {
+    el.addEventListener(type, fn, { passive: false });
+    offs.push(() => el.removeEventListener(type, fn, { passive: false }));
+  };
+  const stopLongPress = () => {
+    if (lpTimer !== null) { clearTimer(lpTimer); lpTimer = null; }
+  };
+  const reset = () => {
+    stopLongPress();
+    start = null;
+    lastY = null;
+    scrolling = false;
+    multi = false;
+    lpDrag = false;
+    consumed = false;
+    cancelled = false;
+  };
+  on('touchstart', (e) => {
+    stopLongPress();
+    lpDrag = false;
+    consumed = false;
+    const touches = e.touches ?? [];
+    if (touches.length >= 2) {
+      scroller.cancel();
+      onExitSelect?.();
+      multi = true;
+      lastY = touches.length === 2 ? midpointY(touches) : null;
+      e.preventDefault?.();
+      return;
+    }
+    if (touches.length !== 1) return;
+    const t = touches[0];
+    lastY = null;
+    scrolling = false;
+    multi = false;
+    cancelled = false;
+    start = { id: t.identifier, x: t.clientX, y: t.clientY, at: now() };
+    if (isSelecting()) {
+      onExitSelect?.();
+      cancelled = true;
+      e.preventDefault?.();
+      return;
+    }
+    if (typeof onEnterSelect === 'function') {
+      lpTimer = setTimer(() => {
+        lpTimer = null;
+        scroller.cancel();
+        if (onEnterSelect(t.clientY) !== false && isSelecting()) {
+          lpDrag = true;
+          consumed = true;
+        }
+      }, longPressMs);
+    }
+  });
+  on('touchmove', (e) => {
+    const touches = e.touches ?? [];
+    if (isSelecting()) {
+      if (lpDrag && touches.length === 1 && touches[0].identifier === start?.id) {
+        e.preventDefault?.();
+        onExtendSelect?.(touches[0].clientX, touches[0].clientY);
+      }
+      return;
+    }
+    if (consumed) { e.preventDefault?.(); return; }
+    if (multi) {
+      if (touches.length !== 2) return;
+      e.preventDefault?.();
+      const y = midpointY(touches);
+      const x = (touches[0].clientX + touches[1].clientX) / 2;
+      if (lastY !== null) scroller.scroll(y - lastY, x, y);
+      lastY = y;
+      return;
+    }
+    if (cancelled || !start || touches.length !== 1 || touches[0].identifier !== start.id) return;
+    const t = touches[0];
+    if (!scrolling) {
+      const dx = Math.abs(t.clientX - start.x);
+      const dy = Math.abs(t.clientY - start.y);
+      if (Math.hypot(dx, dy) < TAP_SLOP_PX) return;
+      stopLongPress();
+      if (dx > dy) return;
+      scrolling = true;
+      lastY = start.y;
+    }
+    e.preventDefault?.();
+    scroller.scroll(t.clientY - lastY, t.clientX, t.clientY);
+    lastY = t.clientY;
+  });
+  on('touchend', (e) => {
+    stopLongPress();
+    if ((e.touches ?? []).length) {
+      lastY = null;
+      return;
+    }
+    const changed = e.changedTouches ?? [];
+    if (isSelecting() || cancelled || consumed) {
+      e.preventDefault?.();
+    } else if (!multi && !scrolling && start && changed.length === 1) {
+      const t = changed[0];
+      if (t.identifier === start.id && Math.hypot(t.clientX - start.x, t.clientY - start.y) < TAP_SLOP_PX
+          && now() - start.at < TAP_MS) onTap?.();
+    }
+    reset();
+  });
+  on('touchcancel', () => {
+    scroller.cancel();
+    reset();
+  });
+  return () => {
+    stopLongPress();
+    for (const off of offs.splice(0)) off();
+  };
+}
+
+function makeButton(doc, label, attrs = {}) {
+  const btn = doc.createElement('button');
+  btn.setAttribute('type', 'button');
+  btn.textContent = label;
+  for (const [name, value] of Object.entries(attrs)) {
+    if (value !== undefined && value !== null) btn.setAttribute(name, String(value));
+  }
+  return btn;
+}
+
+/**
+ * Touch key bar: sticky Ctrl/Shift/Alt, navigation keys with hold-to-repeat for arrows, read mode,
+ * clipboard paste and image picker. Keys fire on pointerup only when the finger did not travel
+ * (the bar scrolls horizontally); arrows repeat from HOLD_MS at REPEAT_MS.
+ */
+export function mountKeyBar({
+  container,
+  document: doc = container?.ownerDocument ?? globalThis.document,
+  modifiers,
+  sendStdin,
+  focusTerminal = () => {},
+  onToggleReadMode = null,
+  onPasteClipboard = null,
+  onPasteImageFile = null,
+  setTimer = (fn, ms) => setTimeout(fn, ms),
+  clearTimer = (id) => clearTimeout(id),
+  setRepeat = (fn, ms) => setInterval(fn, ms),
+  clearRepeat = (id) => clearInterval(id),
+} = {}) {
+  if (!container || !doc) throw new TypeError('Expected a key bar container.');
+  if (!modifiers || typeof sendStdin !== 'function') throw new TypeError('Expected modifiers and sendStdin.');
+  const root = doc.createElement('div');
+  root.className = 'ws-keybar';
+  root.setAttribute('role', 'toolbar');
+  root.setAttribute('aria-label', STRINGS.toolbarLabel);
+  const offs = [];
+  const on = (target, type, fn, opts) => {
+    target.addEventListener(type, fn, opts);
+    offs.push(() => target.removeEventListener(type, fn, opts));
+  };
+  const modButtons = new Map();
+
+  function paintModifiers() {
+    const state = modifiers.state;
+    for (const [name, btn] of modButtons) {
+      btn.classList.toggle('is-armed', state[name] === 1);
+      btn.classList.toggle('is-locked', state[name] === 2);
+      btn.setAttribute('aria-pressed', String(state[name] > 0));
+    }
+  }
+
+  function wireKey(btn, key, isModifier) {
+    let armed = false;
+    let ax = 0;
+    let ay = 0;
+    let holdTimer = null;
+    let repeatTimer = null;
+    let fired = false;
+    let heldSeq = '';
+    const stop = () => {
+      if (holdTimer !== null) { clearTimer(holdTimer); holdTimer = null; }
+      if (repeatTimer !== null) { clearRepeat(repeatTimer); repeatTimer = null; }
+    };
+    on(btn, 'mousedown', (e) => e.preventDefault?.());
+    on(btn, 'pointerdown', (e) => {
+      e.preventDefault?.();
+      armed = true;
+      fired = false;
+      ax = e.clientX ?? 0;
+      ay = e.clientY ?? 0;
+      if (!isModifier && REPEATABLE.has(key)) {
+        holdTimer = setTimer(() => {
+          holdTimer = null;
+          if (!armed) return;
+          heldSeq = modifiers.applyToSeq(KEY_SEQUENCES[key] ?? '');
+          sendStdin(heldSeq);
+          modifiers.consume();
+          fired = true;
+          repeatTimer = setRepeat(() => {
+            if (!armed) { stop(); return; }
+            sendStdin(heldSeq);
+          }, REPEAT_MS);
+        }, HOLD_MS);
+      }
+    });
+    on(btn, 'pointermove', (e) => {
+      if (armed && Math.hypot((e.clientX ?? 0) - ax, (e.clientY ?? 0) - ay) > TAP_SLOP_PX) armed = false;
+    });
+    on(btn, 'pointercancel', () => { armed = false; stop(); });
+    on(btn, 'pointerup', () => {
+      stop();
+      if (!armed) return;
+      armed = false;
+      if (fired) { focusTerminal(); return; }
+      if (isModifier) {
+        modifiers.bump(key);
+        paintModifiers();
+        focusTerminal();
+        return;
+      }
+      sendStdin(modifiers.applyToSeq(KEY_SEQUENCES[key] ?? ''));
+      modifiers.consume();
+      paintModifiers();
+      focusTerminal();
+    });
+  }
+
+  for (const name of MODIFIERS) {
+    const btn = makeButton(doc, STRINGS[name], { 'data-k': name, 'data-mod': '1', 'aria-pressed': 'false' });
+    modButtons.set(name, btn);
+    wireKey(btn, name, true);
+    root.appendChild(btn);
+  }
+  for (const key of KEY_ORDER) {
+    const title = key === 'enter' ? STRINGS.enterTitle : key === 'redraw' ? STRINGS.redrawTitle : undefined;
+    const btn = makeButton(doc, STRINGS[key], { 'data-k': key, title });
+    wireKey(btn, key, false);
+    root.appendChild(btn);
+  }
+
+  let readModeBtn = null;
+  if (typeof onToggleReadMode === 'function') {
+    readModeBtn = makeButton(doc, STRINGS.readMode, { 'data-action': 'read-mode', title: STRINGS.readModeTitle, 'aria-pressed': 'false' });
+    // Release focus one event earlier than click so leaving read mode re-focuses cleanly on iOS.
+    on(readModeBtn, 'pointerdown', () => {
+      const active = doc.activeElement;
+      if (active && active !== doc.body && typeof active.blur === 'function' && active.readOnly) active.blur();
+    });
+    on(readModeBtn, 'click', () => onToggleReadMode());
+    root.appendChild(readModeBtn);
+  }
+  if (typeof onPasteClipboard === 'function') {
+    const btn = makeButton(doc, STRINGS.pasteText, { 'data-action': 'paste-text', title: STRINGS.pasteTextTitle });
+    on(btn, 'mousedown', (e) => e.preventDefault?.());
+    on(btn, 'click', () => onPasteClipboard());
+    root.appendChild(btn);
+  }
+  if (typeof onPasteImageFile === 'function') {
+    // A native <label for=input> opens the picker without script-initiated clicks (iOS ignores those).
+    const inputId = `ws-paste-file-${Math.random().toString(36).slice(2, 10)}`;
+    const input = doc.createElement('input');
+    input.setAttribute('type', 'file');
+    input.setAttribute('accept', 'image/*');
+    input.setAttribute('id', inputId);
+    input.className = 'ws-visually-hidden';
+    const label = doc.createElement('label');
+    label.setAttribute('for', inputId);
+    label.setAttribute('title', STRINGS.pasteImageTitle);
+    label.setAttribute('data-action', 'paste-image');
+    label.className = 'ws-keybar-label';
+    label.textContent = STRINGS.pasteImage;
+    on(input, 'change', () => {
+      const file = input.files && input.files[0];
+      if (file) onPasteImageFile(file);
+      input.value = '';
+    });
+    root.appendChild(label);
+    root.appendChild(input);
+  }
+  container.appendChild(root);
+  paintModifiers();
+
+  return {
+    root,
+    paintModifiers,
+    setReadMode(active) {
+      if (!readModeBtn) return;
+      readModeBtn.classList.toggle('is-locked', Boolean(active));
+      readModeBtn.setAttribute('aria-pressed', String(Boolean(active)));
+    },
+    dispose() {
+      for (const off of offs.splice(0)) off();
+      root.remove?.();
+    },
+  };
+}

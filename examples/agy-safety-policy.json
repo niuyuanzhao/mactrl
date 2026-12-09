@@ -1,0 +1,15 @@
+{
+  "_comment": "Lock the channel until manual release when the CPA log reports successive VIOLATIVE safety signals.",
+  "version": 1,
+  "enabled": true,
+  "log_path": "/cpa-logs/main.log",
+  "poll_interval_s": 2.0,
+  "window_seconds": 600,
+  "trip_threshold": 30,
+  "breaker_ttl_s": 3600,
+  "latch_breaker": true,
+  "verdicts": [
+    "sybillVerdicts",
+    "embeddingVerdicts"
+  ]
+}

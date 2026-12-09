@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "claude-code-kit"
+version = "0.2.0"
+description = "Claude Code managed settings, hooks, MCP registry, tmux session selector TUI, and session supervisor."
+license = { text = "MIT" }
+requires-python = ">=3.12"
+dependencies = [
+    "httpx>=0.27",
+    "mactrl-core>=0.2.0,<0.3.0",
+    "mactrl-transcripts>=0.2.0,<0.3.0",
+    "pydantic>=2.0",
+    "PyYAML>=6.0",
+    "rich>=13.0",
+    "textual>=0.80",
+]
+
+[project.scripts]
+claude-select = "mpclaude.__main__:main"
+claude-session-supervisor = "mpclaude.session_supervisor:main"
+claude-status = "mpclaude.session_supervisor:status_main"
+mpclaude-setup = "mpclaude.claude_setup:main"
+mpclaude-mcp = "mpclaude.mcp:main"
+mpclaude-audit = "mpclaude.claude_audit:main"
+mpclaude-kill-guard = "mpclaude.kill_guard:main"
+mpclaude-explain-hook = "mpclaude.explain_hook:main"
+mpclaude-yolonot-approvals = "mpclaude.yolonot_approvals:main"
+mpclaude-tmux = "mpclaude.tmux_server:main"
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+mpclaude = ["assets/*"]

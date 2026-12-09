@@ -1,0 +1,858 @@
+"""Workspace tmux operations: window strip, sessions, systerm panel gate, paste, and native selection.
+
+All tmux and claude-select invocations are argv-only with bounded timeouts. Response shapes
+and status codes follow the legacy workspace server so the browser front end is unchanged.
+"""
+
+from __future__ import annotations
+
+from collections import OrderedDict
+from collections.abc import Callable, Mapping, Sequence
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shlex
+import shutil
+import threading
+import time
+from typing import Any
+
+from mpcore.fs import read_tail_lines, resolve_within_root, stat_passive, write_file_locked
+from mpcore.process import ProcessResult, run_argv
+from mpcore.tmux import RunnerFn, TmuxClient, TmuxTarget
+from mpworkspace.auth import LOCAL_IPS
+from mpworkspace.config import WorkspaceConfig
+from mpworkspace.selection import USER971_SEQ, USER972_SEQ, NativeSelectionBridge
+from mpworkspace.session_titles import effective_title
+from mpworkspace.term_links import resolve_file_uri, resolve_path_link, split_docs_root
+from mpworkspace.web_links import fetch_web_link
+from mpworkspace.terminal import TerminalService
+from mpworkspace.ui_text import ui_text
+
+_SESSION_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+_SESSION_FILE_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.jsonl$")
+# Must start with '/' or an alphanumeric (never '-'), so a client name cannot become a flag.
+_SAFE_CLIENT_NAME_RE = re.compile(r"^(?:/[A-Za-z0-9._/-]+|[A-Za-z0-9][A-Za-z0-9._/-]*)$")
+_MAX_CLIENT_NAME_LEN = 128
+_CREATE_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+# The tmux bell hook interpolates @proj into a double-quoted shell string.
+_TMUX_PROJ_UNSAFE = '"`$\\'
+# Loopback is not an endorsement by itself: proxy, serve and browser markers are refused outright.
+_PANEL_DENY_HEADERS = frozenset(name.lower() for name in (
+    "Tailscale-User-Login", "X-Forwarded-For", "X-Real-IP", "Origin", "Sec-Fetch-Site", "Forwarded", "Referer",
+    "Sec-Fetch-Mode", "Sec-Fetch-Dest", "Sec-Fetch-User", "X-Forwarded-Host", "X-Forwarded-Proto",
+))
+_LOOPBACK_HOST_RE = re.compile(r"^(?:127\.0\.0\.1|localhost|\[::1\])(?::([0-9]{1,5}))?$", re.IGNORECASE)
+_PANEL_ACTIONS = frozenset({"open", "close", "toggle"})
+_PANEL_SKEW_SECONDS = 60
+_PANEL_REPLAY_SECONDS = 120.0
+_PANEL_REPLAY_CAP = 4096
+_PANEL_MIN_KEY_BYTES = 32
+_PASTE_MAX_CHARS = 1 << 20
+_PASTE_BUFFER = "workspace-paste"
+_SESS_LIMIT = 40
+_SESS_SCAN = 80
+_SESS_FALLBACK = 5
+_SESS_HEAD_LINES = 500
+_SESS_HEAD_MAX_BYTES = 16 * 1024 * 1024
+_MATH_WINDOW_BYTES = 4_000_000
+_MATH_MAX_BLOCKS = 200
+_MATH_MAX_CHARS = 600_000
+
+__all__ = [
+    "USER971_SEQ", "USER972_SEQ", "NativeSelectionBridge", "PanelRejected", "TmuxWorkspaceOps",
+    "ensure_systerm_key", "is_loopback_host_header", "mangle_project_dir", "process_descendants",
+    "unmangle_project_dir", "unsafe_tmux_project", "verify_panel_envelope",
+]
+
+InputRunnerFn = Callable[[Sequence[str], bytes], ProcessResult]
+Reply = tuple[int, dict[str, Any]]
+
+
+class PanelRejected(Exception):
+    """A systerm panel request refused with a legacy status code and reason token."""
+
+    def __init__(self, status: int, why: str) -> None:
+        super().__init__(why)
+        self.status = status
+        self.why = why
+
+
+def _run_default(argv: Sequence[str]) -> ProcessResult:
+    return run_argv(argv, timeout=10.0)
+
+
+def _run_with_input(argv: Sequence[str], data: bytes) -> ProcessResult:
+    return run_argv(argv, timeout=8.0, input_bytes=data)
+
+
+def _text(result: ProcessResult) -> str:
+    return result.stdout.decode("utf-8", errors="replace")
+
+
+def _why(result: ProcessResult) -> str:
+    text = (result.stderr or result.stdout).decode("utf-8", errors="replace").strip()
+    return text or f"rc={result.returncode}"
+
+
+def _is_safe_client_name(name: str) -> bool:
+    return (
+        isinstance(name, str)
+        and 0 < len(name) <= _MAX_CLIENT_NAME_LEN
+        and ".." not in name
+        and _SAFE_CLIENT_NAME_RE.fullmatch(name) is not None
+    )
+
+
+def unsafe_tmux_project(path: str) -> bool:
+    """Report whether a path cannot be stored in a tmux window's @proj option safely."""
+    return not isinstance(path, str) or bool(_CREATE_CONTROL_RE.search(path)) or any(c in path for c in _TMUX_PROJ_UNSAFE)
+
+
+def _tmux_cli_literal(value: str) -> str:
+    # tmux still treats a trailing semicolon in argv as a command separator.
+    return value[:-1] + r"\;" if value.endswith(";") else value
+
+
+def mangle_project_dir(path: str) -> str:
+    """Encode an absolute path the way Claude Code names its projects directory entries."""
+    return re.sub(r"[^a-zA-Z0-9]", "-", path)
+
+
+def unmangle_project_dir(dirname: str, hint: str) -> str | None:
+    """Walk up from a recorded cwd until its encoding equals the projects directory name."""
+    current = hint
+    while True:
+        encoded = mangle_project_dir(current)
+        if encoded == dirname:
+            return current
+        if len(encoded) > 200 and len(dirname) > 200 and encoded[:200] == dirname[:200]:
+            return current
+        parent = os.path.dirname(current)
+        if parent == current:
+            return None
+        current = parent
+
+
+def process_descendants(root: int, runner: RunnerFn | None = None) -> set[int]:
+    """Return root plus every descendant PID from one bounded ``ps`` snapshot."""
+    kin = {int(root)}
+    res = (runner or _run_default)(["/bin/ps", "-Ao", "pid=,ppid="])
+    if res.timed_out or res.returncode != 0:
+        return kin
+    children: dict[int, list[int]] = {}
+    for line in _text(res).splitlines():
+        fields = line.split()
+        if len(fields) == 2 and fields[0].isdigit() and fields[1].isdigit():
+            children.setdefault(int(fields[1]), []).append(int(fields[0]))
+    stack = [int(root)]
+    while stack:
+        for child in children.get(stack.pop(), ()):
+            if child not in kin:
+                kin.add(child)
+                stack.append(child)
+    return kin
+
+
+def is_loopback_host_header(value: str | None) -> bool:
+    """Accept only 127.0.0.1, localhost or [::1] with an optional port in 1..65535."""
+    match = _LOOPBACK_HOST_RE.fullmatch((value or "").strip())
+    return match is not None and (match.group(1) is None or 1 <= int(match.group(1)) <= 65535)
+
+
+def ensure_systerm_key(path: Path) -> Path:
+    """Create the systerm panel HMAC key once (64 hex chars, 0600); never rotate an existing key."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if target.exists():
+        os.chmod(target, 0o600)
+        return target
+    try:
+        write_file_locked(target, (secrets.token_hex(32) + "\n").encode("ascii"), mode="create_exclusive",
+                          file_mode=0o600)
+    except FileExistsError:
+        os.chmod(target, 0o600)
+    return target
+
+
+def verify_panel_envelope(key: bytes, ts_header: str, sig_header: str, raw_body: bytes, *, now: float) -> bool:
+    """Check HMAC-SHA256(key, ts + "\\n" + body) as hex with a +-60 s freshness window."""
+    if not isinstance(ts_header, str) or not re.fullmatch(r"[0-9]{1,12}", ts_header):
+        return False
+    if not isinstance(sig_header, str) or not re.fullmatch(r"[0-9a-f]{64}", sig_header):
+        return False
+    if abs(now - int(ts_header)) > _PANEL_SKEW_SECONDS:
+        return False
+    expected = hmac.new(key, ts_header.encode("ascii") + b"\n" + raw_body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, sig_header)
+
+
+def _head_cwd(path: Path) -> str | None:
+    """Return the first recorded cwd in a transcript within a line and byte budget."""
+    consumed = 0
+    try:
+        with open(path, "rb") as handle:
+            for count, raw in enumerate(handle):
+                consumed += len(raw)
+                if count >= _SESS_HEAD_LINES or consumed > _SESS_HEAD_MAX_BYTES:
+                    return None
+                if b'"cwd"' not in raw:
+                    continue
+                try:
+                    record = json.loads(raw)
+                except ValueError:
+                    continue
+                cwd = record.get("cwd") if isinstance(record, dict) else None
+                if isinstance(cwd, str) and os.path.isabs(cwd):
+                    return cwd
+    except OSError:
+        return None
+    return None
+
+
+class TmuxWorkspaceOps:
+    """Window strip, sessions, systerm panel gate, paste and term helpers over one tmux socket."""
+
+    def __init__(
+        self,
+        config: WorkspaceConfig,
+        terminal: TerminalService,
+        *,
+        tmux_client: TmuxClient | None = None,
+        runner: RunnerFn | None = None,
+        input_runner: InputRunnerFn | None = None,
+        sessions_root: Path | None = None,
+        systerm_key_path: Path | None = None,
+        clock: Callable[[], float] = time.time,
+        egress_resolver: Callable[[str], Sequence[str]] | None = None,
+        code_session: str = "code",
+        shell_session: str = "shell",
+        tmux_bin: str = "tmux",
+        claude_select: str | None = None,
+        tmux_enabled: bool | None = None,
+        tmux_tmpdir: Path | None = None,
+    ) -> None:
+        self._config = config
+        self._tmux_enabled = config.use_tmux if tmux_enabled is None else bool(tmux_enabled)
+        self._tmux_tmpdir = tmux_tmpdir
+        self._terminal = terminal
+        self._runner: RunnerFn = runner if runner is not None else _run_default
+        self._input_runner: InputRunnerFn = input_runner if input_runner is not None else _run_with_input
+        self._tmux_bin = tmux_bin
+        self._socket = config.tmux_socket
+        self._code_session = code_session
+        self._shell_session = shell_session
+        self._tmux = tmux_client if tmux_client is not None else TmuxClient(
+            TmuxTarget(socket=self._socket, session=f"={code_session}"), runner=self._runner, tmux_bin=tmux_bin,
+        )
+        if sessions_root is not None:
+            self._sessions_root = Path(sessions_root)
+        elif config.sessions_root is not None:
+            self._sessions_root = Path(config.sessions_root)
+        else:
+            self._sessions_root = config.state_dir / "sessions"
+        self._jobs_root = self._sessions_root.parent / "jobs"
+        self._systerm_key_path = (
+            Path(systerm_key_path) if systerm_key_path is not None else config.resolved_systerm_key_path()
+        )
+        self._claude_select = claude_select if claude_select is not None else config.claude_select
+        self._clock = clock
+        self._egress_resolver = egress_resolver
+        self._panel_seen: OrderedDict[str, float] = OrderedDict()
+        self._panel_lock = threading.Lock()
+        self._sid_cache: dict[str, tuple[Path | None, float]] = {}
+        self._sid_lock = threading.Lock()
+
+    @property
+    def sessions_root(self) -> Path:
+        """Return the Claude Code projects directory scanned for session transcripts."""
+        return self._sessions_root
+
+    @property
+    def tmux_enabled(self) -> bool:
+        """Report whether this server may run tmux commands (``--use-tmux``)."""
+        return self._tmux_enabled
+
+    def _disabled_result(self, argv: Sequence[str]) -> ProcessResult:
+        return ProcessResult(argv=list(argv), returncode=1, stdout=b"", stderr=ui_text("term.tmux.disabled").encode("utf-8"),
+                             timed_out=False, duration_ms=0.0)
+
+    def _run_tmux(self, *args: str, socket_args: Sequence[str] | None = None) -> ProcessResult:
+        argv = [self._tmux_bin, *(socket_args if socket_args is not None else ("-L", self._socket)), *args]
+        if not self._tmux_enabled:
+            # A server without --use-tmux (bare-shell test instances) never touches any tmux server.
+            return self._disabled_result(argv)
+        return self._runner(argv)
+
+    def _claude_select_bin(self) -> str | None:
+        candidate = self._claude_select
+        if not candidate:
+            return None
+        resolved = candidate if os.path.isabs(candidate) else shutil.which(candidate)
+        if resolved and os.path.isfile(resolved) and os.access(resolved, os.X_OK):
+            return resolved
+        return None
+
+    def _session_pid(self, channel: str) -> int | None:
+        session_for = getattr(self._terminal, "session_for", None)
+        session = session_for(channel) if callable(session_for) else None
+        if session is None or session.eof_reached():
+            return None
+        return session.pid
+
+    def session_file(self, sid: str) -> Path | None:
+        """Return the unique transcript for a session UUID under the projects root, cached briefly."""
+        if not isinstance(sid, str) or not _SESSION_UUID_RE.fullmatch(sid):
+            return None
+        now = time.monotonic()
+        with self._sid_lock:
+            hit = self._sid_cache.get(sid)
+            if hit is not None:
+                path, expires = hit
+                if path is not None and path.is_file():
+                    return path
+                if path is None and now < expires:
+                    return None
+        try:
+            found = [self._sessions_root / name / f"{sid}.jsonl" for name in os.listdir(self._sessions_root)]
+        except OSError:
+            return None
+        found = [path for path in found if path.is_file() and not path.is_symlink()]
+        result = found[0] if len(found) == 1 else None
+        with self._sid_lock:
+            if len(self._sid_cache) >= 256:
+                self._sid_cache.pop(next(iter(self._sid_cache)))
+            self._sid_cache[sid] = (result, now + (60.0 if result else 10.0))
+        return result
+
+    # ── window strip ──────────────────────────────────────────────────────
+
+    def list_windows(self) -> Reply:
+        """List =code windows: 200 {ok, ws}; tmux absent 200 {ok:false, why}; timeout 504."""
+        fmt = "#{window_index}\t#{window_active}\t#{window_bell_flag}\t#{window_name}\t#{@sid}\t#{@launcher}"
+        res = self._run_tmux("list-windows", "-t", f"={self._code_session}", "-F", fmt)
+        if res.timed_out:
+            return 504, {"ok": False, "why": "timeout"}
+        if res.returncode != 0:
+            return 200, {"ok": False, "why": _why(res)}
+        windows: list[dict[str, Any]] = []
+        for line in _text(res).splitlines():
+            parts = line.split("\t")
+            if len(parts) < 4 or not parts[0].isdigit():
+                continue
+            idx, name = int(parts[0]), parts[3]
+            sid = parts[4].strip() if len(parts) >= 5 else ""
+            launcher = (len(parts) >= 6 and parts[5].strip() == "1") or (idx == 0 and name == "menu")
+            title = ""
+            if sid and not launcher:
+                path = self.session_file(sid)
+                title = effective_title(path, sid, self._jobs_root) if path is not None else ""
+            row: dict[str, Any] = {
+                "i": idx,
+                "active": parts[1] == "1",
+                "bell": parts[2] == "1",
+                "name": title if (title and not launcher) else name,
+                "title": title or name,
+            }
+            if launcher:
+                row["launcher"] = True
+            windows.append(row)
+        return 200, {"ok": True, "ws": windows}
+
+    def select_window(self, index: int) -> Reply:
+        """Select window ``index`` of =code: 200 {ok}; tmux failure 200 {ok:false, why}; timeout 504."""
+        if type(index) is not int or index < 0:
+            raise ValueError("Window index must be a non-negative integer.")
+        res = self._run_tmux("select-window", "-t", f"={self._code_session}:{index}")
+        if res.timed_out:
+            return 504, {"ok": False, "why": "timeout"}
+        if res.returncode != 0:
+            return 200, {"ok": False, "why": _why(res)}
+        return 200, {"ok": True}
+
+    def open_menu(self) -> Reply:
+        """Pop the claude-select menu on the web terminal's own tmux client via run-shell -b."""
+        cs_bin = self._claude_select_bin()
+        if cs_bin is None:
+            return 503, {"ok": False, "why": ui_text("term.tmux.claude_select_missing")}
+        res = self._run_tmux("list-clients", "-t", f"={self._code_session}", "-F",
+                             "#{client_name}\t#{client_pid}\t#{socket_path}")
+        if res.timed_out:
+            return 504, {"ok": False, "why": "timeout"}
+        if res.returncode != 0:
+            return 200, {"ok": False, "why": _why(res)}
+        clients: list[tuple[str, int, str]] = []
+        for line in _text(res).splitlines():
+            parts = line.split("\t")
+            if len(parts) >= 2 and parts[0].strip():
+                clients.append((parts[0].strip(), int(parts[1]) if parts[1].strip().isdigit() else 0,
+                                parts[2].strip() if len(parts) >= 3 else ""))
+        if not clients:
+            return 200, {"ok": False, "why": ui_text("term.tmux.no_client")}
+        chosen = clients[0]
+        pty_pid = self._session_pid("main")
+        if pty_pid is not None:
+            tree = process_descendants(pty_pid, self._runner)
+            chosen = next((item for item in clients if item[1] in tree), chosen)
+        name, _, sock_path = chosen
+        if not _is_safe_client_name(name):
+            return 200, {"ok": False, "why": "invalid tmux client name"}
+        command = f"{shlex.quote(cs_bin)} --popup {shlex.quote(name)}"
+        if sock_path:
+            command = f"CLAUDE_SELECT_SOCKET_PATH={shlex.quote(sock_path)} {command}"
+        step = self._run_tmux("run-shell", "-b", command)
+        if step.timed_out:
+            return 504, {"ok": False, "why": "timeout"}
+        if step.returncode != 0:
+            return 200, {"ok": False, "why": _why(step)}
+        return 200, {"ok": True, "client": name}
+
+    def refit_clients(self, before: Mapping[str, Any] | None = None, after: Mapping[str, Any] | None = None) -> Reply:
+        """Ask tmux to repaint every client (refresh-client -t each) and report honestly."""
+        if not self._tmux_enabled:
+            return 200, {"ok": True, "repainted": False, "why": ui_text("term.tmux.no_client")}
+        listed = self._run_tmux("list-clients", "-F", "#{client_name}")
+        names = [line.strip() for line in _text(listed).splitlines() if line.strip()] if not listed.timed_out else []
+        if listed.timed_out or listed.returncode != 0 or not names:
+            why = ui_text("term.tmux.no_client") if (not listed.timed_out and listed.returncode == 0) else (
+                ui_text("term.tmux.list_clients_failed", rc="timeout" if listed.timed_out else listed.returncode))
+            return 200, {"ok": True, "repainted": False, "why": why}
+        done = 0
+        for name in names:
+            if not _is_safe_client_name(name):
+                continue
+            step = self._run_tmux("refresh-client", "-t", name)
+            if step.returncode == 0 and not step.timed_out:
+                done += 1
+        return 200, {"ok": True, "repainted": done > 0, "clients": len(names),
+                     "why": "" if done else ui_text("term.tmux.refresh_failed")}
+
+    # ── sessions ──────────────────────────────────────────────────────────
+
+    def _open_windows(self) -> tuple[dict[str, int], dict[str, int]]:
+        res = self._run_tmux("list-windows", "-t", f"={self._code_session}", "-F",
+                             "#{window_index}\t#{@sid}\t#{@proj}")
+        by_sid: dict[str, int] = {}
+        by_proj: dict[str, int] = {}
+        if res.timed_out or res.returncode != 0:
+            return by_sid, by_proj
+        for line in _text(res).splitlines():
+            parts = line.split("\t")
+            if len(parts) < 3 or not parts[0].isdigit():
+                continue
+            idx, sid, proj = int(parts[0]), parts[1].strip(), parts[2].strip()
+            if sid:
+                by_sid.setdefault(sid, idx)
+            elif proj:
+                by_proj.setdefault(os.path.realpath(proj), idx)
+        return by_sid, by_proj
+
+    def list_sessions(self) -> dict[str, Any]:
+        """Recent Claude projects under docs_root: {projects:[{rel,name,title,mtime,sid,win?}]}."""
+        docs_real = os.path.realpath(self._config.docs_root)
+        root = self._sessions_root
+        try:
+            names = os.listdir(root)
+        except OSError:
+            return {"projects": []}
+        by_sid, by_proj = self._open_windows()
+        candidates: list[tuple[float, str, list[Path]]] = []
+        for name in names:
+            sub = root / name
+            files: list[tuple[float, Path]] = []
+            try:
+                with os.scandir(sub) as entries:
+                    for entry in entries:
+                        if _SESSION_FILE_RE.match(entry.name) and entry.is_file(follow_symlinks=False):
+                            try:
+                                files.append((entry.stat(follow_symlinks=False).st_mtime, Path(entry.path)))
+                            except OSError:
+                                continue
+            except OSError:
+                continue
+            if files:
+                files.sort(reverse=True)
+                candidates.append((files[0][0], name, [path for _, path in files]))
+        candidates.sort(reverse=True)
+        projects: list[dict[str, Any]] = []
+        for mtime, dirname, ranked in candidates[:_SESS_SCAN]:
+            title = effective_title(ranked[0], None, self._jobs_root)
+            cwd, chosen = None, ranked[0]
+            for candidate in ranked[:_SESS_FALLBACK]:
+                cwd = _head_cwd(candidate)
+                if cwd:
+                    chosen = candidate
+                    break
+            if not cwd:
+                continue
+            if not title and chosen != ranked[0]:
+                title = effective_title(chosen, None, self._jobs_root)
+            project = unmangle_project_dir(dirname, cwd)
+            if not project or not os.path.isdir(project):
+                continue
+            real = os.path.realpath(project)
+            if real != docs_real and not real.startswith(docs_real + os.sep):
+                continue
+            sid = chosen.name[:-len(".jsonl")]
+            item: dict[str, Any] = {
+                "rel": os.path.relpath(real, docs_real),
+                "name": os.path.basename(real),
+                "title": title or "",
+                "mtime": int(mtime),
+                "sid": sid,
+            }
+            window = by_sid.get(sid, by_proj.get(real))
+            if window is not None:
+                item["win"] = window
+            projects.append(item)
+            if len(projects) >= _SESS_LIMIT:
+                break
+        return {"projects": projects}
+
+    def project_dir(self, rel: Any) -> Path:
+        """Resolve a relative project directory inside docs_root (ValueError / PermissionError)."""
+        if not isinstance(rel, str) or os.path.isabs(rel) or "\x00" in rel or ".." in rel.split(os.sep):
+            raise ValueError("bad_project")
+        try:
+            target = resolve_within_root(self._config.docs_root, rel, allow_root_alias=True)
+        except ValueError:
+            raise PermissionError("outside_root") from None
+        if not target.is_dir():
+            raise ValueError("bad_project")
+        return Path(os.path.realpath(target))
+
+    def _list_code_windows(self) -> ProcessResult:
+        return self._run_tmux("list-windows", "-t", f"={self._code_session}", "-F",
+                              "#{window_index}\t#{@sid}\t#{@proj}\t#{window_name}")
+
+    def _open_session_window(self, project: Path, existing: set[str], sid: str | None = None) -> Reply:
+        cs_bin = self._claude_select_bin()
+        if cs_bin is None:
+            return 503, {"ok": False, "why": ui_text("term.tmux.claude_select_missing")}
+        proj = str(project)
+        if unsafe_tmux_project(proj):
+            return 400, {"ok": False, "why": "unsafe_project"}
+        base_slug = re.sub(r"[^A-Za-z0-9_-]", "_", project.name)[:30] or "session"
+        slug, seq = base_slug, 2
+        while slug in existing:
+            slug, seq = f"{base_slug}-{seq}", seq + 1
+        new = sid is None
+        command = shlex.join([cs_bin, "--enter", proj, "new"] if new else [cs_bin, "--enter", proj, "resume", sid])
+        fmt = "#{window_index}\t#{window_id}" if new else "#{window_index}"
+        target = f"={self._code_session}:" if new else f"={self._code_session}"
+        res = self._run_tmux("new-window", "-t", target, "-n", slug, "-c", _tmux_cli_literal(proj.replace("#", "##")),
+                             "-P", "-F", fmt, command)
+        if res.timed_out:
+            return 504, {"ok": False, "why": ui_text("term.tmux.window_timeout")}
+        if res.returncode != 0:
+            return 502, {"ok": False, "why": _why(res)}
+        receipt = _text(res).strip().split("\n", 1)[0].split("\t")
+        if not re.fullmatch(r"[0-9]+", receipt[0]) or (
+                new and (len(receipt) != 2 or not re.fullmatch(r"@[0-9]+", receipt[1]))):
+            return 502, {"ok": False, "why": ui_text("term.tmux.window_no_index")}
+        idx = int(receipt[0])
+        window_target = receipt[1] if new else f"={self._code_session}:{idx}"
+        self._run_tmux("set-option", "-w", "-t", window_target, "@proj", _tmux_cli_literal(proj))
+        if not new:
+            self._run_tmux("set-option", "-w", "-t", window_target, "@sid", sid)
+            run_argv([cs_bin, "--sync"], timeout=3.0, env={**os.environ, "CLAUDE_SELECT_TMUX_SOCK": self._socket})
+        launchers = self._run_tmux("list-windows", "-t", f"={self._code_session}", "-F", "#{window_id}\t#{@launcher}")
+        if launchers.returncode == 0 and not launchers.timed_out:
+            for line in _text(launchers).splitlines():
+                parts = line.split("\t")
+                if len(parts) >= 2 and parts[1].strip() == "1" and re.fullmatch(r"@[0-9]+", parts[0].strip()):
+                    self._run_tmux("kill-window", "-t", parts[0].strip())
+        return 200, {"ok": True, "mode": "started" if new else "resumed", "i": idx}
+
+    def start_session(self, rel: Any) -> Reply:
+        """Open a new claude-select window for a project directory inside docs_root."""
+        try:
+            project = self.project_dir(rel)
+        except PermissionError:
+            return 403, {"ok": False, "why": "outside_root"}
+        except (ValueError, OSError):
+            return 400, {"ok": False, "why": "bad_project"}
+        if unsafe_tmux_project(str(project)):
+            return 400, {"ok": False, "why": "unsafe_project"}
+        listed = self._list_code_windows()
+        if listed.timed_out:
+            return 504, {"ok": False, "why": ui_text("term.tmux.timeout")}
+        if listed.returncode != 0:
+            return 502, {"ok": False, "why": _why(listed)}
+        names = {parts[3] for line in _text(listed).splitlines() if len(parts := line.split("\t", 3)) == 4}
+        if not project.is_dir():
+            return 400, {"ok": False, "why": "bad_project"}
+        return self._open_session_window(project, names)
+
+    def _session_belongs(self, path: Path, project: Path) -> bool:
+        head = _head_cwd(path)
+        parent = path.parent.name
+        if head:
+            owner = unmangle_project_dir(parent, head)
+            return bool(owner) and os.path.realpath(owner) == str(project)
+        encoded = mangle_project_dir(str(project))
+        return parent == encoded or (len(encoded) > 200 and parent.startswith(encoded[:200] + "-"))
+
+    def reattach_session(self, rel: Any, sid: Any) -> Reply:
+        """Switch to the live window of a session (or its project) or resume it in a new window."""
+        if not isinstance(rel, str) or not isinstance(sid, str) or not _SESSION_UUID_RE.fullmatch(sid):
+            return 400, {"ok": False, "why": "bad_params"}
+        try:
+            project = self.project_dir(rel)
+        except PermissionError:
+            return 403, {"ok": False, "why": "outside_root"}
+        except (ValueError, OSError):
+            return 400, {"ok": False, "why": "bad_project"}
+        transcript = self.session_file(sid)
+        if transcript is None:
+            return 404, {"ok": False, "why": ui_text("term.sessions.transcript_missing")}
+        if not self._session_belongs(transcript, project):
+            return 400, {"ok": False, "why": "session_project_mismatch"}
+        listed = self._list_code_windows()
+        if listed.timed_out:
+            return 504, {"ok": False, "why": ui_text("term.tmux.timeout")}
+        if listed.returncode != 0:
+            return 200, {"ok": False, "why": _why(listed)}
+        existing: set[str] = set()
+        match_idx = proj_idx = None
+        for line in _text(listed).splitlines():
+            parts = line.split("\t", 3)
+            if len(parts) < 4 or not parts[0].isdigit():
+                continue
+            idx, w_sid, w_proj = int(parts[0]), parts[1].strip(), parts[2].strip()
+            existing.add(parts[3])
+            if w_sid == sid and match_idx is None:
+                match_idx = idx
+            elif not w_sid and w_proj and os.path.realpath(w_proj) == str(project) and proj_idx is None:
+                proj_idx = idx
+        target = match_idx if match_idx is not None else proj_idx
+        if target is not None:
+            step = self._run_tmux("select-window", "-t", f"={self._code_session}:{target}")
+            if step.timed_out or step.returncode != 0:
+                return 200, {"ok": False, "why": "timeout" if step.timed_out else _why(step)}
+            return 200, {"ok": True, "mode": "switched", "i": target}
+        if unsafe_tmux_project(str(project)):
+            return 400, {"ok": False, "why": "unsafe_project"}
+        _, reply = self._open_session_window(project, existing, sid)
+        return 200, reply
+
+    # ── systerm panel ────────────────────────────────────────────────────
+
+    def verify_systerm_panel_request(
+        self,
+        headers: Mapping[str, str],
+        raw_body: bytes,
+        *,
+        remote_ip: str,
+        serve_entrance: bool = False,
+        now_s: float | None = None,
+    ) -> tuple[str, int, float]:
+        """Verify a claude-select panel request; return (action, client_pid, now) or raise PanelRejected."""
+        present = {str(name).lower() for name in headers.keys()}
+        if (serve_entrance or remote_ip not in LOCAL_IPS or present & _PANEL_DENY_HEADERS
+                or not is_loopback_host_header(headers.get("Host"))):
+            raise PanelRejected(403, "host_gate_closed")
+        try:
+            key = self._systerm_key_path.read_text(encoding="ascii").strip().encode("ascii")
+        except (OSError, UnicodeError):
+            key = b""
+        now = self._clock() if now_s is None else float(now_s)
+        signature = headers.get("X-Systerm-Panel-Sig", "") or ""
+        if len(key) < _PANEL_MIN_KEY_BYTES or not verify_panel_envelope(
+                key, headers.get("X-Systerm-Panel-Ts", "") or "", signature, raw_body, now=now):
+            raise PanelRejected(403, "signature_invalid")
+        digest = hashlib.sha256(signature.encode("ascii")).hexdigest()
+        with self._panel_lock:
+            for seen_digest in [d for d, expires in self._panel_seen.items() if now >= expires]:
+                self._panel_seen.pop(seen_digest, None)
+            if digest in self._panel_seen:
+                raise PanelRejected(403, "replayed")
+            if len(self._panel_seen) >= _PANEL_REPLAY_CAP:
+                self._panel_seen.popitem(last=False)
+            self._panel_seen[digest] = now + _PANEL_REPLAY_SECONDS
+        try:
+            payload = json.loads(raw_body.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            payload = None
+        if (not isinstance(payload, dict) or set(payload) != {"action", "client_pid"}
+                or payload.get("action") not in _PANEL_ACTIONS
+                or type(payload.get("client_pid")) is not int or payload["client_pid"] <= 1):
+            raise PanelRejected(400, "bad_request")
+        return payload["action"], payload["client_pid"], now
+
+    def panel_owner(self, client_pid: int) -> str | None:
+        """Return 'main' or 'sys' when client_pid runs inside that web terminal's PTY tree."""
+        for channel in ("main", "sys"):
+            root = self._session_pid(channel)
+            if root is not None and client_pid in process_descendants(root, self._runner):
+                return channel
+        return None
+
+    def reset_systerm(self) -> dict[str, Any]:
+        """Reset the independent sys PTY, then kill =shell only (never =code)."""
+        reset_fn = getattr(self._terminal, "reset", None)
+        if callable(reset_fn):
+            reset_fn("sys")
+        if not self._tmux_enabled:
+            return {"ok": True}
+        res = self._run_tmux("kill-session", "-t", f"={self._shell_session}")
+        if res.timed_out:
+            return {"ok": False, "error": "tmux_timeout"}
+        if res.returncode not in (0, 1):
+            return {"ok": False, "error": _why(res)}
+        return {"ok": True}
+
+    # ── paste and pane context ───────────────────────────────────────────
+
+    def _socket_candidates(self) -> list[tuple[str, ...]]:
+        """The configured socket first, then every other socket in the user's tmux directory."""
+        candidates: list[tuple[str, ...]] = [("-L", self._socket)]
+        base = self._tmux_tmpdir or Path(os.environ.get("TMUX_TMPDIR") or "/tmp")
+        directory = base / f"tmux-{os.getuid()}"
+        try:
+            names = sorted(entry.name for entry in os.scandir(directory) if not entry.is_dir(follow_symlinks=False))
+        except OSError:
+            return candidates
+        candidates.extend(("-S", str(directory / name)) for name in names if name != self._socket)
+        return candidates
+
+    def client_target(self, pty_pid: int) -> tuple[tuple[str, ...], str] | None:
+        """Find (socket args, pane id) of the tmux client inside this PTY's process tree, by kinship."""
+        if not self._tmux_enabled:
+            return None
+        kin = process_descendants(pty_pid, self._runner)
+        for socket_args in self._socket_candidates():
+            res = self._run_tmux("list-clients", "-F", "#{client_pid}\t#{pane_id}", socket_args=socket_args)
+            if res.timed_out or res.returncode != 0:
+                continue
+            for line in _text(res).splitlines():
+                parts = line.split("\t")
+                if (len(parts) == 2 and parts[0].isdigit() and int(parts[0]) in kin
+                        and re.fullmatch(r"%[0-9]+", parts[1])):
+                    return socket_args, parts[1]
+        return None
+
+    def client_pane(self, pty_pid: int) -> str | None:
+        """Return the pane id currently shown by the tmux client inside this PTY's process tree."""
+        target = self.client_target(pty_pid)
+        return target[1] if target is not None else None
+
+    def tmux_paste(self, pty_pid: int, text: str) -> bool:
+        """Paste through tmux (load-buffer from stdin + paste-buffer -p) so tmux brackets it per pane."""
+        if not isinstance(text, str) or not text:
+            return False
+        target = self.client_target(pty_pid)
+        if target is None:
+            return False
+        socket_args, pane = target
+        loaded = self._input_runner([self._tmux_bin, *socket_args, "load-buffer", "-b", _PASTE_BUFFER, "-"],
+                                    text[:_PASTE_MAX_CHARS].encode("utf-8"))
+        if loaded.timed_out or loaded.returncode != 0:
+            return False
+        pasted = self._run_tmux("paste-buffer", "-p", "-d", "-b", _PASTE_BUFFER, "-t", pane, socket_args=socket_args)
+        return not pasted.timed_out and pasted.returncode == 0
+
+    def pane_fields(self, pty_pid: int | None, *formats: str) -> list[str]:
+        """Return tmux format values for the pane shown by the web terminal ("" when unavailable)."""
+        blank = [""] * len(formats)
+        target = self.client_target(pty_pid) if pty_pid is not None else None
+        if target is None:
+            return blank
+        socket_args, pane = target
+        res = self._run_tmux("display-message", "-p", "-t", pane, "\t".join(formats), socket_args=socket_args)
+        if res.timed_out or res.returncode != 0:
+            return blank
+        return (_text(res).rstrip("\n").split("\t") + blank)[:len(formats)]
+
+    # ── links and math ───────────────────────────────────────────────────
+
+    def session_cwds(self, sid: str, limit: int = 8) -> list[str]:
+        """Working directories recently recorded in a session transcript, newest first."""
+        path = self.session_file(sid)
+        if path is None:
+            return []
+        cwds: list[str] = []
+        for line in reversed(read_tail_lines(path, max_bytes=2_000_000, max_lines=20_000)):
+            if '"cwd"' not in line:
+                continue
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            cwd = record.get("cwd") if isinstance(record, dict) else None
+            if isinstance(cwd, str) and os.path.isabs(cwd) and cwd not in cwds:
+                cwds.append(cwd)
+                if len(cwds) >= limit:
+                    break
+        return cwds
+
+    def term_link_bases(self) -> list[str]:
+        """Bases for relative terminal links: session cwds, window @proj, pane directory."""
+        proj, current, sid = self.pane_fields(self._session_pid("main"), "#{@proj}", "#{pane_current_path}", "#{@sid}")
+        ordered: list[str] = []
+        for base in [*self.session_cwds(sid), proj, current]:
+            if base and os.path.isabs(base) and base not in ordered:
+                ordered.append(base)
+        return ordered
+
+    def resolve_term_link(self, payload: Mapping[str, Any]) -> Reply:
+        """Resolve a terminal path/URI link, or fetch an http(s) file link into the preview cache (legacy shape)."""
+        if not isinstance(payload, Mapping):
+            return 403, {"detail": ui_text("term.link.invalid")}
+        if payload.get("url") is not None:
+            try:
+                return 200, fetch_web_link(payload["url"], Path(self._config.cache_dir), resolver=self._egress_resolver)
+            except (ValueError, TypeError) as exc:
+                return 403, {"detail": str(exc) or ui_text("term.link.generic")}
+        try:
+            if "path" in payload:
+                found = resolve_path_link(payload["path"], self.term_link_bases(), "/")
+            else:
+                found = resolve_file_uri(payload.get("uri"), "/")
+        except (ValueError, TypeError) as exc:
+            return 403, {"detail": str(exc) or ui_text("term.link.generic")}
+        return 200, split_docs_root(found, str(self._config.docs_root))
+
+    def session_texts(self, transcript_path: Path) -> list[str]:
+        """Recent non-sidechain assistant text blocks, oldest first, bounded by count and characters."""
+        probe = stat_passive(transcript_path)
+        if probe.status != "ok" or probe.is_dir:
+            return []
+        texts: list[str] = []
+        for line in read_tail_lines(transcript_path, max_bytes=_MATH_WINDOW_BYTES, max_lines=200_000):
+            if '"assistant"' not in line or '"text"' not in line:
+                continue
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(record, dict) or record.get("type") != "assistant" or record.get("isSidechain"):
+                continue
+            message = record.get("message")
+            content = message.get("content") if isinstance(message, dict) else None
+            for block in content if isinstance(content, list) else []:
+                if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
+                    texts.append(block["text"])
+        texts = texts[-_MATH_MAX_BLOCKS:]
+        total, keep = 0, []
+        for text in reversed(texts):
+            total += len(text)
+            if total > _MATH_MAX_CHARS:
+                break
+            keep.append(text)
+        return keep[::-1]
+
+    def term_math_source(self, transcript_path: Path | None = None) -> dict[str, Any]:
+        """Assistant text sources for the session shown in the web terminal (or an explicit transcript)."""
+        if transcript_path is None:
+            (sid,) = self.pane_fields(self._session_pid("main"), "#{@sid}")
+            path = self.session_file(sid)
+        else:
+            if Path(transcript_path).suffix.lower() != ".jsonl":
+                raise ValueError("Transcript path must name a .jsonl file.")
+            path, sid = Path(transcript_path), Path(transcript_path).stem
+        return {"session": path is not None, "sid": sid, "messages": self.session_texts(path) if path else []}

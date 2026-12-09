@@ -1,0 +1,127 @@
+name: mactrl-bifrost
+
+services:
+  bifrost-postgres:
+    image: ${BIFROST_PG_IMAGE:-postgres:16-alpine}
+    restart: unless-stopped
+    # Official postgres entrypoint initializes PGDATA ownership/permissions and drops
+    # privileges via su-exec/gosu; retain only the minimal capabilities required under
+    # cap_drop: ALL and no-new-privileges:true.
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "127.0.0.1:${BIFROST_PG_PORT:-5432}:5432"
+    environment:
+      POSTGRES_USER: "${BIFROST_PG_USER:-bifrost}"
+      POSTGRES_DB: "${BIFROST_PG_DB:-bifrost}"
+      POSTGRES_PASSWORD_FILE: "/run/secrets/bifrost_pg_password"
+      TZ: "${HOST_TZ:-UTC}"
+    volumes:
+      - "${PLATFORM_DATA_ROOT:?Set PLATFORM_DATA_ROOT to your local container data root}/bifrost-pg:/var/lib/postgresql/data"
+      - "${BIFROST_PG_PASSWORD_FILE:?Set BIFROST_PG_PASSWORD_FILE to a 0600 password file}:/run/secrets/bifrost_pg_password:ro"
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - "pg_isready -U \"$${POSTGRES_USER:-bifrost}\" -d \"$${POSTGRES_DB:-bifrost}\""
+      interval: 5s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    networks:
+      bifrost-ingress: {}
+      bifrost-internal:
+        # Bifrost's persisted logs_store.host and the gateway's DSN both name the database `postgres`.
+        aliases:
+          - postgres
+
+  bifrost:
+    image: maximhq/bifrost:${BIFROST_TAG:-latest}
+    restart: unless-stopped
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "127.0.0.1:${BIFROST_PORT:-19000}:8080"
+    environment:
+      TZ: "${HOST_TZ:-UTC}"
+      BIFROST_LOG_LEVEL: "${BIFROST_LOG_LEVEL:-info}"
+      BIFROST_ENABLE_UI: "${BIFROST_ENABLE_UI:-true}"
+    # BIFROST_SETUP_TOKEN unlocks the management API without creating an admin account
+    # (which would also enforce inference auth). A missing file starts Bifrost locked.
+    env_file:
+      - path: "${BIFROST_ENV_FILE:?Set BIFROST_ENV_FILE to the Bifrost environment file path}"
+        required: false
+    volumes:
+      - "${PLATFORM_DATA_ROOT:?Set PLATFORM_DATA_ROOT to your local container data root}/bifrost:/app/data"
+    depends_on:
+      bifrost-postgres:
+        condition: service_healthy
+    networks:
+      - bifrost-ingress
+      - bifrost-internal
+      - bifrost-egress
+
+  bifrost-housekeeper:
+    image: ${BIFROST_HOUSEKEEPER_IMAGE:-mactrl/bifrost-housekeeper:local}
+    build:
+      context: ../images/bifrost-housekeeper
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:mode=1777
+    depends_on:
+      bifrost-postgres:
+        condition: service_healthy
+    environment:
+      TZ: "${HOST_TZ:-UTC}"
+      BIFROST_PG_HOST: "bifrost-postgres"
+      BIFROST_PG_USER: "${BIFROST_PG_USER:-bifrost}"
+      BIFROST_PG_DB: "${BIFROST_PG_DB:-bifrost}"
+      BIFROST_PG_PASSWORD_FILE: "/run/secrets/bifrost_pg_password"
+      BIFROST_CONTENT_RETENTION_DAYS: "${BIFROST_CONTENT_RETENTION_DAYS:-3}"
+      BIFROST_PRUNE_BATCH: "${BIFROST_PRUNE_BATCH:-2000}"
+      BIFROST_HOUSEKEEP_INTERVAL_S: "${BIFROST_HOUSEKEEP_INTERVAL_S:-21600}"
+      BIFROST_SNAPSHOT_KEEP: "${BIFROST_SNAPSHOT_KEEP:-7}"
+      BIFROST_SNAPSHOT_DIR: "/snapshots"
+      BIFROST_CONFIG_DB: "/gateway-data/config.db"
+    volumes:
+      - type: bind
+        source: "${DOCKER_DATA_ROOT:-${PLATFORM_DATA_ROOT:?Set PLATFORM_DATA_ROOT to your local container data root}}/projected/bifrost/bifrost-housekeeping.sh"
+        target: /housekeeping.sh
+        read_only: true
+      - "${BIFROST_SNAPSHOTS_DIR:-${PLATFORM_DATA_ROOT:?Set PLATFORM_DATA_ROOT to your local container data root}/bifrost-snapshots}:/snapshots"
+      - type: bind
+        source: "${PLATFORM_DATA_ROOT:?Set PLATFORM_DATA_ROOT to your local container data root}/bifrost"
+        target: /gateway-data
+        read_only: true
+      - "${BIFROST_PG_PASSWORD_FILE:?Set BIFROST_PG_PASSWORD_FILE to a 0600 password file}:/run/secrets/bifrost_pg_password:ro"
+    entrypoint:
+      - /bin/sh
+      - /housekeeping.sh
+    command:
+      - loop
+    networks:
+      - bifrost-internal
+
+networks:
+  bifrost-ingress:
+    driver: bridge
+  bifrost-internal:
+    driver: bridge
+    internal: true
+  bifrost-egress:
+    driver: bridge

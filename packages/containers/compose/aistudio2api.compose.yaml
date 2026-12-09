@@ -1,0 +1,30 @@
+name: mactrl-aistudio2api
+
+services:
+  aistudio2api:
+    # Rolling upstream image (pull policy). Pin a tag through AISTUDIO2API_TAG to roll back.
+    image: ghcr.io/mag1cfall/aistudio2api:${AISTUDIO2API_TAG:-latest}
+    restart: unless-stopped
+    init: true
+    # A browser login takes about 0.5-0.7 GB; each account backend about 100-150 MB.
+    mem_limit: 4g
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "127.0.0.1:${AISTUDIO2API_PORT:-2048}:2048"
+    volumes:
+      # Account session state and the generated .env live here.
+      - type: bind
+        source: ${PLATFORM_DATA_ROOT:?Set PLATFORM_DATA_ROOT to your local container data root}/aistudio2api
+        target: /data
+      # Directory mount from projected data root (never from rolling Python site-packages).
+      - type: bind
+        source: ${DOCKER_DATA_ROOT:-${PLATFORM_DATA_ROOT:?Set PLATFORM_DATA_ROOT to your local container data root}}/projected/aistudio2api
+        target: /opt/a2a-init
+        read_only: true
+    entrypoint: ["/bin/sh", "/opt/a2a-init/init-env.sh"]
+    command: ["aistudio2api", "-open-ui=false"]
+    environment:
+      # The account fingerprint takes its time zone from the container. It is fixed on purpose
+      # and does not follow the host time zone: changing it changes the fingerprint.
+      TZ: "${AISTUDIO2API_TZ:-America/New_York}"

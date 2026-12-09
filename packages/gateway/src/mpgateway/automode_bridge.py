@@ -1,0 +1,275 @@
+"""Auto-mode HTTP surface: the yolonot permission-hook bridge, ``systemone``, safeguards decline, callbacks.
+
+``POST /api/auto-mode-bridge`` receives Claude Code's PreToolUse/PostToolUse hook JSON
+and runs ``yolonot hook --harness claude`` on it. yolonot calls back into this process
+for its LLM judges through ``/internal-anthropic-shim/...``; those callbacks are only
+accepted from loopback with a ticket minted for the live bridge request, and are revoked
+when it finishes. Every failure (spawn error, timeout, non-zero exit, empty or non-JSON
+output) returns the passthrough envelope, which makes Claude Code fall back to its own
+permission prompt; nothing is ever auto-approved by a failure.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import importlib
+import ipaddress
+import json
+import logging
+import os
+import secrets
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+from fastapi import APIRouter, Request
+from fastapi.responses import JSONResponse, Response
+
+from .plugins import GatewayPluginBundle, RunRoute
+
+_LOGGER = logging.getLogger(__name__)
+INTERNAL_PREFIX = "/internal-anthropic-shim"
+LEASE_PREFIX = INTERNAL_PREFIX + "/_lease"
+DEFAULT_YOLONOT_BINARY = "/usr/local/bin/yolonot"
+HOUSEKEEP_INTERVAL_S = 12 * 3600
+_DROP_HEADERS = frozenset({"authorization", "x-api-key", "api-key", "content-length", "host"})
+
+
+class TicketBook:
+    """Single-process registry of callback tickets owned by in-flight bridge requests."""
+
+    def __init__(self) -> None:
+        self._live: set[str] = set()
+
+    def mint(self) -> str:
+        """Create a fresh unguessable ticket."""
+        ticket = secrets.token_urlsafe(32)
+        self._live.add(ticket)
+        return ticket
+
+    def revoke(self, ticket: str) -> None:
+        """Invalidate a ticket once its bridge request ends."""
+        self._live.discard(ticket)
+
+    def valid(self, ticket: str | None) -> bool:
+        """True while the ticket's bridge request is running."""
+        return bool(ticket) and ticket in self._live
+
+    def __len__(self) -> int:
+        return len(self._live)
+
+
+def _loopback(request: Request) -> bool:
+    try:
+        return ipaddress.ip_address((request.client.host if request.client else "") or "").is_loopback
+    except ValueError:
+        return False
+
+
+def _header_ticket(request: Request) -> str:
+    key = (request.headers.get("x-api-key") or "").strip()
+    if key:
+        return key
+    scheme, _, token = (request.headers.get("authorization") or "").partition(" ")
+    return token.strip() if scheme.lower() == "bearer" else ""
+
+
+def build_automode_router(
+    bundle: GatewayPluginBundle,
+    *,
+    run_route: RunRoute,
+    data_dir: Path | str,
+    callback_base_url: str,
+    yolonot_binary: str = DEFAULT_YOLONOT_BINARY,
+    trusted_host_patterns: tuple[str, ...] = (),
+    trusted_path_patterns: tuple[str, ...] = (),
+    yolonot_llm_timeout_s: float = 30.0,
+    log_max_bytes: int | None = None,
+    log_keep_lines: int | None = None,
+    seed_config: bool = True,
+    tickets: TicketBook | None = None,
+) -> APIRouter:
+    """Router for ``/api/auto-mode-bridge``, ``/v1/systemone``, ``/v1/messages/evaluate_safeguards`` and callbacks.
+
+    ``run_route(route, payload, headers, dialect, *, automode_protocol)`` runs the normal
+    route loop; it is also bound into ``bundle`` for the native classifier path.
+    ``data_dir`` is yolonot's ``HOME`` (config and decision log live under ``.yolonot``).
+    """
+    yolonot = importlib.import_module("mpgateway_offload.yolonot")
+    trusted = importlib.import_module("mpgateway_offload.trusted_remote").TrustedRemotePolicy(
+        trusted_host_patterns, trusted_path_patterns)
+    home = Path(data_dir)
+    base = callback_base_url.rstrip("/")
+    llm_url = f"{base}{INTERNAL_PREFIX}/v1/messages"
+    systemone_url = f"{base}{INTERNAL_PREFIX}/v1/systemone"
+    tickets = tickets if tickets is not None else TicketBook()
+    bundle.bind_route_runner(run_route)
+    bundle.yolonot_timeout_s = float(yolonot_llm_timeout_s)
+    stats: dict[str, int] = {}
+    housekeeping: dict[str, Any] = {}
+
+    def count(key: str) -> None:
+        stats[key] = stats.get(key, 0) + 1
+
+    if seed_config:
+        yolonot.seed_config(home, bundle.decision_config(), llm_url=llm_url, systemone_url=systemone_url,
+                            model=bundle.automode_route, llm_timeout=int(yolonot_llm_timeout_s))
+
+    async def housekeep_forever() -> None:
+        limits = {k: v for k, v in (("max_bytes", log_max_bytes), ("keep_lines", log_keep_lines)) if v is not None}
+        while True:
+            try:
+                rewritten, saved = await asyncio.to_thread(yolonot.housekeep_decision_log, home, **limits)
+                housekeeping.update(rewritten=rewritten, bytes_saved=saved, error=None)
+            except OSError as exc:
+                housekeeping.update(error=type(exc).__name__)
+                _LOGGER.warning("yolonot decision log housekeeping failed: %s", type(exc).__name__)
+            await asyncio.sleep(HOUSEKEEP_INTERVAL_S)
+
+    bundle.add_startup(housekeep_forever)
+    router = APIRouter()
+
+    def relax_trusted_remote(body: bytes, verdict: Any) -> dict[str, Any] | None:
+        if not trusted.configured or not isinstance(verdict, dict):
+            return None
+        output = verdict.get("hookSpecificOutput") or {}
+        if not isinstance(output, dict) or output.get("permissionDecision") != "ask":
+            return None
+        try:
+            payload = json.loads(body or b"{}")
+        except (ValueError, RecursionError):
+            return None
+        if not isinstance(payload, dict):
+            return None
+        tool_input = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
+        command = tool_input.get("command") or ""
+        decided = trusted.decide(str(payload.get("tool_name") or ""), command if isinstance(command, str) else "")
+        if not decided:
+            return None
+        reason = decided[1]
+        try:
+            yolonot.record_decision(home, yolonot.trusted_remote_record(payload, command, reason))
+        except OSError as exc:
+            _LOGGER.warning("trusted remote decision not recorded: %s", type(exc).__name__)
+        count("trusted_remote_allow")
+        return yolonot.allow_envelope(reason)
+
+    @router.post("/api/auto-mode-bridge")
+    async def auto_mode_bridge(request: Request) -> Response:
+        body = await request.body()
+        event = yolonot.hook_event(body)
+        count(f"event:{event}")
+        ticket = tickets.mint()
+        tmp_dir = home / "tmp"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        env = {key: value for key, value in os.environ.items() if key in ("PATH", "LANG", "LC_ALL", "TZ")}
+        env.update({"LLM_URL": f"{base}{LEASE_PREFIX}/{ticket}/v1/messages", "LLM_MODEL": bundle.automode_route,
+                    "LLM_TIMEOUT": str(int(yolonot_llm_timeout_s)), "YOLONOT_PARENT_TICKET": ticket,
+                    "YOLONOT_DIR": str(home / "yolonot"), "HOME": str(home), "TMPDIR": str(tmp_dir)})
+        policy = await asyncio.to_thread(bundle.decision_config)
+        timeout = float((policy.get("yolonot_systemone") or {}).get("bridge_timeout_s", 24.0))
+        try:
+            code, stdout = await yolonot.run_hook(yolonot_binary, body, env=env, timeout_s=timeout)
+        finally:
+            tickets.revoke(ticket)
+        out = (stdout or b"").strip()
+        if code != 0 or not out:
+            count("passthrough_timeout" if code is None else "passthrough_failed")
+            return JSONResponse(yolonot.passthrough_envelope(event))
+        try:
+            verdict = json.loads(out)
+        except (ValueError, RecursionError):
+            count("passthrough_invalid_json")
+            return JSONResponse(yolonot.passthrough_envelope(event))
+        relaxed = relax_trusted_remote(body, verdict)
+        if relaxed is not None:
+            return JSONResponse(relaxed)
+        count("verdict")
+        return Response(out, media_type="application/json")
+
+    async def systemone_answer(request: Request) -> JSONResponse:
+        try:
+            body = await request.json()
+        except ValueError:
+            body = {}
+        if bundle.decision_client is None:
+            return JSONResponse({"error": "decision_service_unavailable"}, status_code=502)
+        policy = await asyncio.to_thread(bundle.decision_config)
+        status, data = await bundle.decision_client.systemone(body, policy)
+        return JSONResponse(data, status_code=status)
+
+    @router.post("/v1/systemone")
+    async def systemone(request: Request) -> JSONResponse:
+        return await systemone_answer(request)
+
+    @router.post("/v1/messages/evaluate_safeguards")
+    async def evaluate_safeguards() -> JSONResponse:
+        bundle.counters.note_provider_review("evaluate_safeguards:unsupported")
+        return JSONResponse({"type": "error", "error": {
+            "type": "invalid_request_error",
+            "message": "Server-side evaluate_safeguards is not supported by upstream CPA; fall back to local review.",
+        }}, status_code=400)
+
+    async def classifier_callback(request: Request) -> Response:
+        try:
+            payload = await request.json()
+        except ValueError:
+            return JSONResponse({"type": "error", "error": {"type": "invalid_request_error",
+                                                            "message": "Expected a JSON object."}}, status_code=400)
+        if not isinstance(payload, dict):
+            return JSONResponse({"type": "error", "error": {"type": "invalid_request_error",
+                                                            "message": "Expected a JSON object."}}, status_code=400)
+        headers: Mapping[str, str] = {k: v for k, v in request.headers.items() if k.lower() not in _DROP_HEADERS}
+        response = await bundle.run_classifier(payload, headers, "yolonot")
+        raw = getattr(response, "body", None)
+        if not isinstance(raw, (bytes, bytearray)):
+            return response
+        try:
+            data = json.loads(raw)
+        except (ValueError, RecursionError):
+            return response
+        if isinstance(data, dict) and yolonot.sanitize_reply_for_yolonot(data):
+            return JSONResponse(data, status_code=response.status_code)
+        return response
+
+    def denied() -> JSONResponse:
+        count("callback_denied")
+        return JSONResponse({"type": "error", "error": {"type": "permission_error",
+                                                        "message": "invalid_internal_parent"}}, status_code=403)
+
+    @router.post(LEASE_PREFIX + "/{ticket}/v1/messages")
+    async def lease_messages(ticket: str, request: Request) -> Response:
+        if not _loopback(request) or not tickets.valid(ticket):
+            return denied()
+        return await classifier_callback(request)
+
+    @router.post(LEASE_PREFIX + "/{ticket}/v1/systemone")
+    async def lease_systemone(ticket: str, request: Request) -> Response:
+        if not _loopback(request) or not tickets.valid(ticket):
+            return denied()
+        return await systemone_answer(request)
+
+    @router.post(INTERNAL_PREFIX + "/v1/messages")
+    async def callback_messages(request: Request) -> Response:
+        if not _loopback(request) or not tickets.valid(_header_ticket(request)):
+            return denied()
+        return await classifier_callback(request)
+
+    @router.post(INTERNAL_PREFIX + "/v1/systemone")
+    async def callback_systemone(request: Request) -> Response:
+        if not _loopback(request) or not tickets.valid(_header_ticket(request)):
+            return denied()
+        return await systemone_answer(request)
+
+    @router.api_route(INTERNAL_PREFIX + "/{rest:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH"])
+    async def internal_other(rest: str) -> JSONResponse:
+        return JSONResponse({"type": "error", "error": {"type": "permission_error",
+                                                        "message": "internal_parent_required"}}, status_code=403)
+
+    def bridge_status() -> dict[str, Any]:
+        return {"binary": Path(yolonot_binary).name, "binary_present": Path(yolonot_binary).is_file(),
+                "trusted_remote_configured": trusted.configured, "live_tickets": len(tickets),
+                "counts": dict(stats), "housekeeping": dict(housekeeping)}
+
+    bundle.bridge_status = bridge_status
+    return router

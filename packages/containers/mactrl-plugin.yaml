@@ -1,0 +1,114 @@
+schema_version: 2
+name: mactrl-docker
+package: mpcontainers
+description: Opt-in container stack reconciliation, build-input fingerprinting, and OrbStack lifecycle CLI.
+requires:
+  mactrl: ">=0.2.0,<0.3.0"
+  core: ">=0.2.0,<0.3.0"
+  plugins: []
+  brew_casks:
+    - orbstack
+  python:
+    - "mactrl-docker>=0.2.0,<0.3.0"
+vars:
+  docker_config: "{profile_dir}/../containers/stacks.yaml"
+services:
+  - label: org.macos-platform.frontdoor-autorecover
+    domain: gui
+    anchored: true
+    module: gateway-cutover
+    program_arguments:
+      - "{anchor}"
+      - "--"
+      - "{python}"
+      - "-I"
+      - "-B"
+      - "-m"
+      - "mpcontainers.frontdoor_recover"
+      - "--loop"
+      - "--profile"
+      - "{vars.docker_config}"
+      - "--update-lock"
+      - "{state_dir}/machine/update.lock"
+      - "--orbstack-log-dir"
+      - "{home}/.orbstack/log"
+    environment_variables:
+      HOME: "{home}"
+      PATH: "{local_bin}:{home}/.orbstack/bin:/Applications/OrbStack.app/Contents/MacOS/xbin:{brew_prefix}/bin:/usr/bin:/bin"
+    keep_alive: true
+    stdout_path: "{home}/Library/Logs/ucp-frontdoor-autorecover.log"
+    stderr_path: "{home}/Library/Logs/ucp-frontdoor-autorecover.log"
+    plist_dir: "{home}/Library/LaunchAgents"
+phases:
+  - name: docker
+    kind: step
+    title: Container runtime and stacks
+    argv:
+      - mactrl-docker
+      - --config
+      - "{vars.docker_config}"
+      - upgrade
+    when_installed: mactrl-docker
+    after:
+      - sourceforge-apps
+      - okular-launcher
+      - model-context
+    before:
+      - pake
+      - services
+    dry_run_args:
+      - --dry-run
+    json_args:
+      - --json
+    optional: true
+commands:
+  docker:
+    argv:
+      - mactrl-docker
+      - --config
+      - "{vars.docker_config}"
+    when_installed: mactrl-docker
+    completion_argv:
+      - mactrl-docker
+      - --config
+      - "{vars.docker_config}"
+      - completions
+    subcommand_completion_argv:
+      build: [mactrl-docker, --config, "{vars.docker_config}", completions, stacks]
+      pull: [mactrl-docker, --config, "{vars.docker_config}", completions, stacks]
+      up: [mactrl-docker, --config, "{vars.docker_config}", completions, stacks]
+      down: [mactrl-docker, --config, "{vars.docker_config}", completions, stacks]
+      logs: [mactrl-docker, --config, "{vars.docker_config}", completions, stacks]
+      unlock: [mactrl-docker, --config, "{vars.docker_config}", completions, stacks]
+      sync: [mactrl-docker, --config, "{vars.docker_config}", completions, stacks]
+      upgrade: [mactrl-docker, --config, "{vars.docker_config}", completions, stacks]
+    description: "Container runtime and Compose stack management (completions: subcommands, stacks)."
+cli:
+  binary: mactrl-docker
+  module: mpcontainers.cli
+  commands:
+    - name: docker
+      argv:
+        - mactrl-docker
+        - --config
+        - "{vars.docker_config}"
+      when_installed: mactrl-docker
+      completion_argv:
+        - mactrl-docker
+        - --config
+        - "{vars.docker_config}"
+        - completions
+      description: "Container runtime and Compose stack management (completions: subcommands, stacks)."
+inventory:
+  - name: docker
+    argv:
+      - mactrl-docker
+      - --config
+      - "{vars.docker_config}"
+      - inventory
+      - --json
+    when_installed: mactrl-docker
+mcp_servers: {}
+claude_settings_fragment: {}
+uninstall:
+  - [mactrl-docker, --config, "{vars.docker_config}", uninstall]

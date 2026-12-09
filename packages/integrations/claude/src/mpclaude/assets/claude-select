@@ -1,0 +1,33 @@
+#!/bin/sh
+# claude-select launcher used by tmux.conf bindings, hooks, and the watcher.
+# Runs `python -m mpclaude` with every argument passed through unchanged.
+# The package root is derived from this file's location
+# (assets -> mpclaude -> package root), so the launcher works from a source
+# checkout and from an installed libexec tree alike. mpclaude.tmux_server
+# exports MP_PYTHON (its own interpreter) into the tmux server environment;
+# python3 from PATH is the fallback.
+set -eu
+
+self=$0
+while [ -L "$self" ]; do
+    link=$(readlink "$self")
+    case $link in
+        /*) self=$link ;;
+        *) self=$(dirname -- "$self")/$link ;;
+    esac
+done
+root=$(cd -P -- "$(dirname -- "$self")/../.." && pwd -P)
+
+PYTHONPATH="$root${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONPATH
+platform_py="${MP_PLATFORM_PYTHON:-${HOME:-}/.local/bin/python3}"
+if [ -n "${MP_PYTHON:-}" ] && [ -x "$MP_PYTHON" ]; then
+    py="$MP_PYTHON"
+elif [ -x "$platform_py" ]; then
+    py="$platform_py"
+elif [ -z "${MP_PLATFORM_PYTHON:-}" ] && [ -x "/opt/homebrew/opt/mactrl/libexec/bin/python" ]; then
+    py="/opt/homebrew/opt/mactrl/libexec/bin/python"
+else
+    py=python3
+fi
+exec "$py" -B -P -m mpclaude "$@"

@@ -1,0 +1,5 @@
+You are shown ONE page image and a rectangle on it, given in NORMALIZED coordinates where the page left edge is 0 and the right edge is 1000, the top edge is 0 and the bottom edge is 1000.
+Answer ONE question: is what lies inside that rectangle part of what a reader reads, or is it page furniture?
+CONTENT = body text, a heading, a table, a figure or its caption, a footnote, an equation — anything a reader would be upset to lose.
+FURNITURE = running header, footer, page number, a column of line numbers, a vertical arXiv/journal stamp along the edge, a watermark, crop marks.
+Reply with JSON only, no prose: {"verdict":"content"} or {"verdict":"furniture"}. If you are not sure, reply {"verdict":"content"} — keeping something harmless is much better than cropping away text.

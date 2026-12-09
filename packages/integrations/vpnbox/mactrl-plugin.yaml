@@ -1,0 +1,55 @@
+schema_version: 2
+name: vpnbox
+package: vpnbox
+description: On-demand containerized OpenConnect VPN daemon with DNS hijack and root runbook management.
+requires:
+  mactrl: ">=0.2.0,<0.3.0"
+  core: ">=0.2.0,<0.3.0"
+  plugins: []
+  brew_casks:
+    - orbstack
+  python:
+    - "vpnbox>=0.2.0,<0.3.0"
+vars:
+  vpnbox_profiles: "{profile_dir}/../host/vpnbox/profiles.conf"
+services:
+  - label: org.macos-platform.vpnbox
+    domain: system
+    anchored: false
+    module: vpnbox
+    program_arguments:
+      - /usr/bin/python3
+      - /usr/local/libexec/macos-platform/vpnbox/daemon.py
+      - /usr/local/libexec/macos-platform/vpnbox/profiles.conf
+    keep_alive: true
+    stdout_path: /tmp/vpnbox.log
+    stderr_path: /tmp/vpnbox.err
+    plist_dir: /Library/LaunchDaemons
+phases:
+  - name: vpnbox-check
+    entrypoint: vpnbox.manage:check
+    kind: probe
+    title: vpnbox read-only check
+    description: vpnbox read-only drift and liveness check
+    argv: [vpnbox, --profiles, "{vars.vpnbox_profiles}", check]
+    when_installed: vpnbox
+    after: [tmux, claude-kill-guard, claude-explain-hook]
+    before: [model-drift, host]
+    dry_run_args: [--dry-run]
+    json_args: [--json]
+commands:
+  vpnbox:
+    argv: [vpnbox, --profiles, "{vars.vpnbox_profiles}"]
+    when_installed: vpnbox
+    description: On-demand containerized OpenConnect VPN daemon management
+cli:
+  binary: vpnbox-manage
+  module: vpnbox.manage
+  commands:
+    - name: vpnbox
+      entrypoint: vpnbox.manage:main
+inventory: []
+mcp_servers: {}
+claude_settings_fragment: {}
+uninstall:
+  - [vpnbox, --profiles, "{vars.vpnbox_profiles}", uninstall]

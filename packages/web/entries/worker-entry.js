@@ -1,0 +1,154 @@
+function parseHttpUrl(raw, base) {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  try {
+    const url = new URL(raw, base);
+    return (url.protocol === 'http:' || url.protocol === 'https:') && !url.username && !url.password ? url : null;
+  } catch {
+    return null;
+  }
+}
+
+function surface(url) {
+  if (/^\/login(?:\/|$)/.test(url.pathname)) return 'login';
+  return ['pop', 'win', 'popout'].some((key) => url.searchParams.has(key)) ? 'detached' : 'main';
+}
+
+export function pickNotificationClient(clients, { targetUrl } = {}) {
+  const target = parseHttpUrl(targetUrl, globalThis.location?.href);
+  let clientId = null;
+  let best = 0;
+  for (const client of clients) {
+    const url = parseHttpUrl(client?.url);
+    if (!target || !url || url.origin !== target.origin || typeof client.id !== 'string' || !client.id ||
+        (client.type !== undefined && client.type !== 'window')) continue;
+    const kind = surface(url);
+    if (kind !== 'login' && url.pathname !== target.pathname) continue;
+    const rank = { main: 8, detached: 4, login: 1 }[kind] + (client.visibilityState === 'visible' ? 2 : 0);
+    if (rank > best) {
+      clientId = client.id;
+      best = rank;
+    }
+  }
+  return { action: clientId === null ? 'open' : 'focus', clientId, passive: true };
+}
+
+function parsePushJson(rawEvent) {
+  let payload;
+  let error = '';
+  try {
+    payload = typeof rawEvent === 'string' ? JSON.parse(rawEvent) : rawEvent?.data?.json();
+  } catch (err) {
+    // An unreadable push still needs a visible notification.
+    error = String(err?.message ?? err).slice(0, 80);
+  }
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) payload = {};
+  return { payload, error };
+}
+
+export function buildPushPayload(rawEvent) {
+  const { payload } = parsePushJson(rawEvent);
+  const text = (value, fallback, length) => typeof value === 'string' && value.trim()
+    ? value.trim().slice(0, length) : fallback;
+  const data = payload.data && typeof payload.data === 'object' && !Array.isArray(payload.data) ? payload.data : {};
+  return {
+    title: text(payload.title, 'Workspace', 120),
+    body: text(payload.body, 'A task needs attention.', 500),
+    tag: text(payload.tag, 'workspace-bell', 120),
+    data,
+  };
+}
+
+const NOTIFICATION_ICON = '/static/icon-192.png';
+const ACK_TIMEOUT_MS = 5000;
+
+// Every push must end in a visible notification (iOS revokes subscriptions after repeated silent
+// pushes). The ack is the server's only evidence that the device really displayed it.
+async function postAck(scope, body) {
+  if (typeof scope.fetch !== 'function') return;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), ACK_TIMEOUT_MS);
+  try {
+    await scope.fetch('/api/push/ack', {
+      method: 'POST',
+      credentials: 'include',
+      signal: controller.signal,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+  } catch {
+    // The notification is already on screen; a lost ack is not fatal.
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export function installNotificationHandlers(scope) {
+  scope.addEventListener('push', (event) => {
+    const { title, ...options } = buildPushPayload(event);
+    const { payload, error: parseError } = parsePushJson(event);
+    const id = typeof payload.id === 'string' || typeof payload.id === 'number' ? String(payload.id).slice(0, 40) : '-';
+    event.waitUntil((async () => {
+      let shown = true;
+      let err = '';
+      try {
+        await scope.registration.showNotification(title, {
+          ...options, icon: NOTIFICATION_ICON, badge: NOTIFICATION_ICON, renotify: true,
+        });
+      } catch (first) {
+        err = String(first?.message ?? first).slice(0, 80);
+        try {
+          await scope.registration.showNotification(title, { body: options.body });
+        } catch {
+          shown = false;
+        }
+      }
+      await postAck(scope, { id, shown, err: err || parseError || undefined });
+    })());
+  });
+  scope.addEventListener('pushsubscriptionchange', (event) => {
+    event.waitUntil((async () => {
+      try {
+        const sub = event.newSubscription ?? await scope.registration.pushManager?.getSubscription?.();
+        if (!sub || typeof scope.fetch !== 'function') return;
+        await scope.fetch('/api/push/sub', {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ sub: sub.toJSON() }),
+        });
+      } catch {
+        // The page re-reports its subscription on every open.
+      }
+    })());
+  });
+  scope.addEventListener('install', () => { scope.skipWaiting?.(); });
+  scope.addEventListener('activate', (event) => {
+    if (typeof scope.clients?.claim === 'function') event.waitUntil(scope.clients.claim());
+  });
+  scope.addEventListener('notificationclick', (event) => {
+    event.notification.close();
+    event.waitUntil((async () => {
+      const home = new URL(scope.registration.scope);
+      const requested = parseHttpUrl(event.notification.data?.url, home);
+      const target = requested?.origin === home.origin && requested.pathname === home.pathname &&
+        surface(requested) === 'main' ? requested : home;
+      target.searchParams.set('passive', '1');
+      const clients = await scope.clients.matchAll({ type: 'window', includeUncontrolled: true });
+      const intent = pickNotificationClient(clients, { targetUrl: target.href });
+      const client = clients.find(({ id }) => id === intent.clientId);
+      if (client) {
+        try {
+          client.postMessage({ type: 'notification_click', passive: intent.passive });
+          return await client.focus();
+        } catch {
+          // A selected window can disappear before it receives the intent or focus.
+        }
+      }
+      return scope.clients.openWindow(target.href);
+    })());
+  });
+}
+
+if (typeof ServiceWorkerGlobalScope !== 'undefined' && globalThis instanceof ServiceWorkerGlobalScope) {
+  installNotificationHandlers(globalThis);
+}

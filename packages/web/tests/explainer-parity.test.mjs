@@ -1,0 +1,923 @@
+import assert from 'node:assert/strict';
+import { readFileSync, readdirSync } from 'node:fs';
+import { test } from 'node:test';
+import { createApiClient } from '../shared/api.js';
+import { createExplainerController, createExplainScroller } from '../explainer/panel.js';
+import { T } from '../explainer/strings.js';
+import {
+  buildAskBody, contextRefLabels, failedTurnKey, normalizeDirRef, resultDetail, sanitizeExplainContext, serializeContextRefs,
+  sessionUrl,
+} from '../explainer/wire.js';
+import { createDomKit } from '../explainer/dom.js';
+import { buildGraphModel, mountKbGraph, stepForceLayout } from '../explainer/kb-graph.js';
+import { buildFolderTree, mountKbBrowser } from '../explainer/kb-browser.js';
+import { createMarkdownRenderer } from '../explainer/markdown.js';
+import { ensureExplainerStyles, mountExplainer, mountExplainerView } from '../views/explainer-view.js';
+import { createFakeDocument, createFakeEventSource, findAll, jsonResponse, tick } from './helpers/fake-dom.mjs';
+
+const settle = async (n = 4) => { for (let i = 0; i < n; i++) await tick(); };
+
+function recordingApi(routes = {}) {
+  const requests = [];
+  const api = createApiClient({
+    fetchImpl: async (path, init) => {
+      const body = init?.body ? JSON.parse(init.body) : null;
+      const method = init?.method ?? 'GET';
+      requests.push({ path, method, body });
+      const route = String(path).split('?')[0];
+      const handler = routes[`${method} ${route}`] ?? routes[route];
+      if (typeof handler === 'function') return handler({ path, body, method });
+      if (handler) return jsonResponse(handler);
+      if (route === '/api/explain/session') return jsonResponse({ events: [], total: 0, offset: 0, has_more_before: false });
+      if (route === '/api/explain/job') return jsonResponse({ jobs: [] });
+      if (route === '/api/explain/config') return jsonResponse({ model_alias: 'opus', main_effort: 'high', peer_inquiry_enabled: false });
+      return jsonResponse({});
+    },
+  });
+  return { api, requests };
+}
+
+function watchRecorder() {
+  const sources = [];
+  return {
+    sources,
+    factory(url) {
+      const src = createFakeEventSource(url);
+      sources.push(src);
+      return src;
+    },
+  };
+}
+
+const frame = (payload) => ({ data: JSON.stringify(payload) });
+const job = (id, status, extra = {}) => ({ job_id: id, eid: 'main', kind: 'ask', status, stage: status, updated_at: extra.updated_at ?? 1, cancellable: status === 'running' || status === 'queued', ...extra });
+
+function allNodes(root) {
+  return findAll(root, () => true);
+}
+
+test('buildAskBody produces the exact legacy /api/explain/ask body with attachments and preview_ref', () => {
+  const ctx = {
+    selected_text: 'sel',
+    quoted_claim: 'claim',
+    source_label: '',
+    files: [{ name: 'a.md', text: 'alpha' }, { name: 'b.txt', text: 'beta' }],
+    images: [{ data: 'data:image/png;base64,AAA', media_type: 'image/png' }],
+    previewImages: [{ data: 'data:image/png;base64,BBB', media_type: 'image/png' }],
+    context_refs: [{ kind: 'session', sid: ' s1 ', title: ' T ' }, { kind: 'dir', rel_path: 'docs', label: 'docs' }, { kind: 'bogus' }],
+    preview_ref: { kind: 'workspace_file', rel_path: 'paper.pdf' },
+    previewLookup: { status: 'ready', sid: 'sid-9' },
+    source_sid: '', source_agent_id: '', turn_uuid: '',
+  };
+  const built = buildAskBody('  Why?  ', ctx, { eid: 'main' });
+  assert.equal(built.ok, true);
+  assert.deepEqual(built.body, {
+    question: 'Why?',
+    eid: 'main',
+    source_sid: '',
+    source_agent_id: '',
+    turn_uuid: '',
+    quoted_claim: 'claim',
+    selected_text: 'sel\n\n[附件 a.md]\nalpha\n\n[附件 b.txt]\nbeta',
+    source_label: 'a.md, b.txt',
+    images: [ctx.images[0], ctx.previewImages[0]],
+    context_refs: [{ kind: 'session', sid: 's1', title: 'T' }, { kind: 'dir', rel_path: 'docs', label: 'docs' }],
+    preview_ref: { kind: 'workspace_file', rel_path: 'paper.pdf' },
+    preview_candidate_sid: 'sid-9',
+    peer_quote: 'claim',
+    trigger_source: 'webui',
+    background: true,
+  });
+  // peer_quote is capped at 1000 code points and never includes the merged file text.
+  const long = buildAskBody('q', { selected_text: '𝑥'.repeat(1200) }).body;
+  assert.equal(Array.from(long.peer_quote).length, 1000);
+  // Empty input is refused client-side; context refs alone are not a question.
+  assert.deepEqual(buildAskBody('  ', { context_refs: [{ kind: 'dir', rel_path: 'x' }] }), { ok: false, hasContextRefs: true });
+  // compactOnly ignores the pending context entirely.
+  assert.deepEqual(buildAskBody('/compact', ctx, { compactOnly: true }).body.images, []);
+});
+
+test('wire helpers: session URL, dir refs, context labels, failed-turn keys and error detail', () => {
+  assert.equal(sessionUrl({ eid: 'main', limit: 30, offset: 0, q: 'x y', around: 'e1' }), '/api/explain/session?eid=main&limit=30&offset=0&q=x+y&around=e1');
+  assert.deepEqual(normalizeDirRef(' ./a//b/ '), { kind: 'dir', rel_path: 'a/b', label: 'b' });
+  assert.equal(normalizeDirRef('../etc'), null);
+  assert.equal(normalizeDirRef('/abs'), null);
+  assert.deepEqual(normalizeDirRef('.'), { kind: 'dir', rel_path: '.', label: '.' });
+  assert.equal(serializeContextRefs(Array.from({ length: 20 }, (_, i) => ({ kind: 'dir', rel_path: `d${i}` }))).length, 12);
+  assert.deepEqual(contextRefLabels([{ kind: 'session', sid: 'abcdefghij' }, { kind: 'dir', rel_path: 'docs' }]), ['会话 abcdefgh', '目录 docs']);
+  assert.equal(failedTurnKey({ role: 'user', job_state: 'failed', id: 'u1' }), 'u1');
+  assert.equal(failedTurnKey({ role: 'system_error', reply_to_event_id: 'u1', id: 'e' }), 'u1');
+  assert.equal(failedTurnKey({ role: 'assistant', id: 'a' }), '');
+  assert.equal(resultDetail({ ok: false, kind: 'http', data: { error: 'bad_request', detail: 'question required' } }, 'x'), 'question required');
+  assert.equal(resultDetail({ ok: false, kind: 'network', error: 'Request timed out.', data: null }, 'x'), 'Request timed out.');
+  assert.equal(resultDetail({ ok: false, kind: 'http', data: { error: 'boom' } }, 'Fallback'), 'Fallback');
+});
+
+test('sanitizeExplainContext keeps preview_ref only for valid files on pure preview surfaces', () => {
+  const ref = { kind: 'workspace_file', rel_path: 'docs/a.pdf', extra: 1 };
+  assert.deepEqual(sanitizeExplainContext({ selected_text: 'x', preview_ref: ref, iframe_path: '/x', autoSend: true }, { noAutoSend: true }), {
+    selected_text: 'x', preview_ref: { kind: 'workspace_file', rel_path: 'docs/a.pdf' },
+  });
+  for (const bad of ['../a', '/abs', '~/a', 'a\0b', '']) {
+    assert.equal('preview_ref' in sanitizeExplainContext({ preview_ref: { kind: 'workspace_file', rel_path: bad } }), false, bad);
+  }
+  assert.equal('preview_ref' in sanitizeExplainContext({ preview_ref: ref, source_sid: 's' }), false);
+  assert.equal('preview_ref' in sanitizeExplainContext({ preview_ref: ref, source_label: T.labelTerminalSelection }), false);
+  assert.equal('preview_ref' in sanitizeExplainContext({ preview_ref: ref, mixed_surface: true }), false);
+  assert.equal('preview_ref' in sanitizeExplainContext({ preview_ref: ref, surface: 'terminal' }), false);
+  const clean = sanitizeExplainContext({ selected_text: 7, images: [{ data: 'javascript:alert(1)' }, { data: 'data:image/png;base64,QQ' }], surface: 'preview', preview_ref: ref });
+  assert.equal('selected_text' in clean, false);
+  assert.equal('surface' in clean, false);
+  assert.deepEqual(clean.images, [{ data: 'data:image/png;base64,QQ', media_type: 'image/png' }]);
+  assert.ok(clean.preview_ref);
+});
+
+test('controller.submitAsk posts the exact body, clears the composer, and recovers the draft on failure', async () => {
+  let fail = true;
+  let accepted = false;
+  const { api, requests } = recordingApi({
+    'POST /api/explain/ask': () => {
+      if (fail) return jsonResponse({ error: 'bad_request', detail: 'question required' }, 400);
+      accepted = true;
+      return jsonResponse({ ok: true, job: job('job_1', 'running') });
+    },
+    '/api/explain/job': () => jsonResponse({ jobs: accepted ? [job('job_1', 'running')] : [] }),
+  });
+  const notices = [];
+  const ctrl = createExplainerController({ api, connectOnInit: false, onStateChange: (s) => { if (s.change.kind === 'notice') notices.push(s.notice.text); } });
+  ctrl.setDraft('What is spectral radius?');
+  ctrl.addTextFile({ name: 'n.md', text: 'body' });
+  const res = await ctrl.submitAsk('What is spectral radius?');
+  assert.equal(res.ok, false);
+  const ask = requests.find((r) => r.path === '/api/explain/ask');
+  assert.equal(ask.method, 'POST');
+  assert.equal(ask.body.question, 'What is spectral radius?');
+  assert.equal(ask.body.selected_text, '[附件 n.md]\nbody');
+  assert.equal(ask.body.trigger_source, 'webui');
+  assert.equal(ask.body.background, true);
+  // Failure restores the exact draft and attachments into the empty composer and surfaces the server detail.
+  assert.equal(ctrl.state.draft, 'What is spectral radius?');
+  assert.deepEqual(ctrl.state.pending.files, [{ name: 'n.md', text: 'body' }]);
+  assert.deepEqual(notices, ['question required']);
+
+  // A failure after the user typed something new keeps the new input and parks the old draft.
+  fail = true;
+  const pendingAsk = ctrl.submitAsk('old question');
+  ctrl.setDraft('new text typed meanwhile');
+  await pendingAsk;
+  assert.equal(ctrl.state.draft, 'new text typed meanwhile');
+  assert.equal(ctrl.state.recovered.length, 1);
+  assert.equal(ctrl.state.recovered[0].text, 'old question');
+  ctrl.setDraft('');
+  assert.equal(ctrl.restoreRecoveredDraft(ctrl.state.recovered[0].id).ok, true);
+  assert.equal(ctrl.state.draft, 'old question');
+
+  // Success with a live watch absent reloads the session once and tracks the job.
+  fail = false;
+  const ok = await ctrl.submitAsk('old question');
+  assert.equal(ok.ok, true);
+  assert.equal(ctrl.state.draft, '');
+  assert.equal(ctrl.state.activeJob.job_id, 'job_1');
+  assert.ok(requests.some((r) => r.path.startsWith('/api/explain/session?')));
+  ctrl.close();
+});
+
+test('controller recovers the submitted draft when the watched job fails or is canceled', async () => {
+  const watch = watchRecorder();
+  const { api } = recordingApi({ 'POST /api/explain/ask': { ok: true, job: job('job_7', 'running', { updated_at: 5 }) } });
+  const ctrl = createExplainerController({ api, watchFactory: watch.factory });
+  watch.sources[0].emit('open');
+  ctrl.setDraft('Explain monads');
+  await ctrl.submitAsk('Explain monads');
+  assert.equal(ctrl.state.draft, '');
+  watch.sources[0].emit('message', frame({ type: 'explain_job', ...job('job_7', 'failed', { updated_at: 6, error: 'upstream down' }) }));
+  assert.equal(ctrl.state.draft, 'Explain monads');
+  assert.equal(ctrl.state.notice.text, 'upstream down');
+  assert.equal(ctrl.state.activeJob, null);
+  ctrl.close();
+});
+
+test('watch deltas: new/updated/removed events, jobs, live blocks, named frames and watch_sync resync preserving the draft', async () => {
+  const watch = watchRecorder();
+  let sessionCalls = 0;
+  const { api, requests } = recordingApi({
+    '/api/explain/session': () => {
+      sessionCalls++;
+      return jsonResponse({ events: [{ id: 'u1', role: 'user', text: 'q1' }, { id: 'a1', role: 'assistant', text: 'a1', turn_id: 't1' }], total: 2, offset: 0 });
+    },
+  });
+  const ctrl = createExplainerController({ api, watchFactory: watch.factory });
+  await ctrl.refresh();
+  assert.equal(ctrl.state.events.length, 2);
+  ctrl.setDraft('unsent draft');
+  const src = watch.sources[0];
+  src.emit('open');
+  src.emit('message', frame({ type: 'explain_update', eid: 'main', new_event: { id: 'u2', role: 'user', text: 'q2' } }));
+  src.emit('message', frame({ type: 'explain_update', eid: 'main', new_event: { id: 'a2', role: 'assistant', text: 'a2', reply_to_event_id: 'u2' } }));
+  assert.deepEqual(ctrl.state.events.map((e) => e.id), ['u1', 'a1', 'u2', 'a2']);
+  assert.equal(ctrl.state.events[2].context_excludable, true);
+  assert.equal(ctrl.state.events[2].context_turn_id, 'a2');
+  // Duplicates are ignored; other streams are ignored.
+  src.emit('message', frame({ type: 'explain_update', eid: 'main', new_event: { id: 'u2', role: 'user', text: 'dup' } }));
+  src.emit('message', frame({ type: 'explain_update', eid: 'other', new_event: { id: 'x', role: 'user' } }));
+  assert.equal(ctrl.state.events.length, 4);
+  src.emit('message', frame({ type: 'explain_update', eid: 'main', updated_event: { id: 'a1', role: 'assistant', text: 'a1 edited' } }));
+  assert.equal(ctrl.state.events[1].text, 'a1 edited');
+  src.emit('message', frame({ type: 'explain_update', eid: 'main', removed_event_ids: ['u2', 'a2'] }));
+  assert.deepEqual(ctrl.state.events.map((e) => e.id), ['u1', 'a1']);
+  // Named SSE frames without `type` are normalized from the event name.
+  src.emit('explain_job', { data: JSON.stringify(job('job_2', 'running')) });
+  assert.equal(ctrl.state.activeJob.job_id, 'job_2');
+  src.emit('message', frame({ type: 'explain_live_delta', eid: 'main', turn_id: 't9', blocks: [{ type: 'text', text: 'partial' }] }));
+  assert.equal(ctrl.state.liveTurnId, 't9');
+  assert.equal(ctrl.state.liveBlocks.length, 1);
+  src.emit('message', frame({ type: 'explain_progress', eid: 'main', job_id: 'job_2', workers: [{ role: 'fact_check', status: 'running' }] }));
+  assert.equal(ctrl.state.workers.length, 1);
+  src.emit('message', frame({ type: 'explain_context_warning', eid: 'main', message: 'gap detected' }));
+  assert.equal(ctrl.state.contextWarning, 'gap detected');
+  src.emit('message', frame({ type: 'explain_stream_refresh', eid: 'main', reason: 'turn_started' }));
+  assert.equal(ctrl.state.contextWarning, '');
+  // watch_sync (legacy first frame) clears stale live blocks and reloads silently without a job poll.
+  const before = sessionCalls;
+  const jobCallsBefore = requests.filter((r) => r.path.startsWith('/api/explain/job?')).length;
+  src.emit('message', frame({ type: 'explain_stream_refresh', reason: 'watch_sync' }));
+  await settle();
+  assert.equal(sessionCalls, before + 1);
+  assert.equal(requests.filter((r) => r.path.startsWith('/api/explain/job?')).length, jobCallsBefore);
+  assert.deepEqual(ctrl.state.liveBlocks, []);
+  assert.equal(ctrl.state.draft, 'unsent draft');
+  assert.equal(ctrl.state.change.stick, undefined);
+  ctrl.close();
+  src.emit('message', frame({ type: 'explain_update', eid: 'main', new_event: { id: 'late', role: 'user' } }));
+  assert.equal(ctrl.state.events.some((e) => e.id === 'late'), false);
+});
+
+test('watch reconnects after a fatal close with capped backoff and polls jobs meanwhile', async () => {
+  const watch = watchRecorder();
+  const timers = [];
+  const fakeTimers = {
+    setTimeout(fn, ms) { timers.push({ fn, ms }); return timers.length; },
+    clearTimeout() {},
+  };
+  const { api } = recordingApi();
+  const ctrl = createExplainerController({ api, watchFactory: watch.factory, timers: fakeTimers });
+  watch.sources[0].emit('open');
+  assert.equal(ctrl.state.watchStatus, 'open');
+  watch.sources[0].readyState = 2;
+  watch.sources[0].emit('error');
+  assert.equal(ctrl.state.watchStatus, 'closed');
+  const reconnect = timers.find((t) => t.ms === 1000);
+  assert.ok(reconnect, 'reconnect scheduled with the initial 1s backoff');
+  reconnect.fn();
+  assert.equal(watch.sources.length, 2);
+  assert.equal(watch.sources[1].url, '/api/explain/watch');
+  assert.equal(ctrl.connectWatch(), false);
+  ctrl.close();
+});
+
+test('paging prepends older history without duplicates and the view keeps the reading anchor', async () => {
+  const pages = {
+    full: { events: [{ id: 'e31', role: 'user', text: 'q31' }, { id: 'e32', role: 'assistant', text: 'a32', turn_id: 't32' }], total: 32, offset: 30, has_more_before: true },
+    older: { events: [{ id: 'e1', role: 'user', text: 'q1' }, { id: 'e31', role: 'user', text: 'dup' }], total: 32, offset: 0, has_more_before: false },
+  };
+  const { api, requests } = recordingApi({
+    '/api/explain/session': ({ path }) => jsonResponse(path.includes('offset=0') ? pages.older : pages.full),
+  });
+  const doc = createFakeDocument();
+  const container = doc.createElement('div');
+  doc.body.appendChild(container);
+  let view;
+  const ctrl = createExplainerController({ api, connectOnInit: false, onStateChange: (s) => view?.render(s) });
+  view = mountExplainerView({ container, controller: ctrl, document: doc, window: null });
+  await ctrl.refresh();
+  const more = findAll(view.elements.stream, (n) => n.getAttribute?.('data-action') === 'load-older')[0];
+  assert.ok(more);
+  assert.equal(more.textContent, T.earlier(30));
+  more.click();
+  await settle();
+  assert.ok(requests.some((r) => r.path === '/api/explain/session?eid=main&limit=30&offset=0'));
+  assert.deepEqual(ctrl.state.events.map((e) => e.id), ['e1', 'e31', 'e32']);
+  assert.equal(ctrl.state.hasMoreBefore, false);
+  assert.equal(findAll(view.elements.stream, (n) => n.getAttribute?.('data-action') === 'load-older').length, 0);
+  view.dispose();
+  ctrl.close();
+});
+
+test('scroller: following vs reading, anchor-preserving prepend, beforeHide/afterShow restore', () => {
+  const vp = { scrollTop: 600, clientHeight: 400, scrollHeight: 1000 };
+  let anchors = [{ id: 'a', top: -50, bottom: 10 }, { id: 'b', top: 10, bottom: 200 }];
+  const frames = [];
+  const ui = [];
+  const scroller = createExplainScroller({
+    measureViewport: () => ({ ...vp }),
+    setScrollTop: (top) => { vp.scrollTop = top; },
+    measureAnchors: () => anchors,
+    onUiChange: (u) => ui.push(u),
+    requestFrame: (fn) => frames.push(fn),
+  });
+  vp.scrollHeight = 1300;
+  assert.equal(scroller.commitAfterRender(undefined), 900);
+  assert.equal(scroller.mode, 'following');
+  // An upward scroll beyond 24px enters reading; new content then never moves the reader.
+  vp.scrollTop = 500;
+  assert.equal(scroller.onUserScroll(), 'reading');
+  vp.scrollHeight = 1600;
+  assert.equal(scroller.commitAfterRender(undefined), null);
+  assert.equal(scroller.noteNewContent(), null);
+  assert.equal(vp.scrollTop, 500);
+  assert.equal(ui.at(-1).hasNew, true);
+  assert.equal(scroller.commitAfterRender('keep', 480), 480);
+  // Prepend: anchor "a" moves down by 300px; scrollTop compensates by the same amount.
+  vp.scrollTop = 500;
+  scroller.prependKeepingAnchor(() => {
+    vp.scrollHeight = 1900;
+    anchors = [{ id: 'x', top: -300, bottom: -250 }, { id: 'a', top: 250, bottom: 310 }];
+  });
+  assert.equal(vp.scrollTop, 800);
+  assert.equal(scroller.mode, 'reading');
+  // Hide/show keeps the reading position via the anchor.
+  anchors = [{ id: 'a', top: -50, bottom: 10 }];
+  const snap = scroller.beforeHide();
+  assert.deepEqual({ mode: snap.mode, anchorId: snap.anchorId, anchorOffset: snap.anchorOffset }, { mode: 'reading', anchorId: 'a', anchorOffset: -50 });
+  anchors = [{ id: 'a', top: 150, bottom: 210 }];
+  scroller.afterShow();
+  assert.equal(frames.length, 1);
+  frames.shift()();
+  frames.shift()();
+  assert.equal(vp.scrollTop, 1000);
+  // Scrolling back near the bottom returns to following; wheel up enters reading again.
+  vp.scrollTop = 1500;
+  vp.scrollHeight = 1900;
+  assert.equal(scroller.onUserScroll(), 'following');
+  assert.equal(scroller.onWheel(-10), 'reading');
+  assert.equal(scroller.scrollToBottom(), 1500);
+  assert.equal(scroller.mode, 'following');
+  assert.throws(() => createExplainScroller({ stickyThresholdPx: -1 }), TypeError);
+  assert.throws(() => scroller.prependKeepingAnchor(5), TypeError);
+});
+
+test('cancel, retry, attempt switch and stop-task send the exact legacy requests', async () => {
+  const { api, requests } = recordingApi({
+    'POST /api/explain/job/cancel': { ok: true, job: job('job_c', 'canceled', { updated_at: 9 }) },
+    'POST /api/explain/turn/retry': { ok: true, job: job('job_r', 'running', { updated_at: 10 }), context_warning: 'partial context' },
+    'POST /api/explain/turn/attempt': { ok: true },
+    'POST /api/explain/runtime/stop-task': { ok: true },
+  });
+  const watch = watchRecorder();
+  const ctrl = createExplainerController({ api, watchFactory: watch.factory });
+  watch.sources[0].emit('open');
+  watch.sources[0].emit('message', frame({ type: 'explain_job', ...job('job_c', 'running', { updated_at: 2 }) }));
+  await ctrl.cancelActiveJob('job_c');
+  assert.deepEqual(requests.find((r) => r.path === '/api/explain/job/cancel').body, { job_id: 'job_c' });
+  assert.equal(ctrl.state.activeJob, null);
+  await ctrl.saveConfig({ main_effort: 'high' });
+  await ctrl.retryTurn('t1', 'with_current_model');
+  assert.deepEqual(requests.find((r) => r.path === '/api/explain/turn/retry').body, {
+    eid: 'main', turn_id: 't1', mode: 'with_current_model', background: true, model_alias: 'opus', effort: 'high',
+  });
+  assert.equal(ctrl.state.contextWarning, 'partial context');
+  // A running job blocks another retry client-side.
+  assert.equal((await ctrl.retryTurn('t1')).reason, 'busy');
+  watch.sources[0].emit('message', frame({ type: 'explain_job', ...job('job_r', 'completed', { updated_at: 11 }) }));
+  await ctrl.switchAttempt('t1', 2);
+  assert.deepEqual(requests.find((r) => r.path === '/api/explain/turn/attempt').body, { eid: 'main', turn_id: 't1', version: 2 });
+  assert.equal((await ctrl.switchAttempt('t1', 0)).kind, 'validation');
+  await ctrl.interrupt();
+  assert.deepEqual(requests.find((r) => r.path === '/api/explain/runtime/stop-task').body, { eid: 'main', task_id: '__interrupt__' });
+  ctrl.close();
+});
+
+test('mountExplainer: activation loads legacy endpoints, the start button posts /api/explain/ask and a [data-turn-id] turn appears', async () => {
+  const doc = createFakeDocument();
+  const panel = doc.createElement('section');
+  panel.id = 'explainer-panel';
+  doc.body.appendChild(panel);
+  const watch = watchRecorder();
+  const { api, requests } = recordingApi({ 'POST /api/explain/ask': { ok: true, job: job('job_e2e', 'running') } });
+  const explainer = mountExplainer({ container: panel, api, watchFactory: watch.factory, document: doc, window: null });
+  assert.equal(findAll(doc.head, (n) => n.getAttribute?.('href') === '/static/explainer/explainer.css').length, 1);
+  assert.equal(watch.sources.length, 0, 'nothing connects before activation');
+  await explainer.activate();
+  await settle();
+  assert.equal(watch.sources.length, 1);
+  assert.ok(requests.some((r) => r.path === '/api/explain/config'));
+  assert.ok(requests.some((r) => r.path === '/api/explain/session?eid=main&limit=30'));
+  assert.ok(requests.some((r) => r.path === '/api/explain/job?eid=main'));
+  watch.sources[0].emit('open');
+  const draft = panel.querySelector('[data-role="explainer-draft"]');
+  const start = panel.querySelector('[data-action="explainer-start"]');
+  draft.value = 'What is spectral radius?';
+  draft.dispatch('input');
+  start.click();
+  await settle();
+  assert.equal(requests.find((r) => r.path === '/api/explain/ask').body.question, 'What is spectral radius?');
+  const turn = panel.querySelector('[data-turn-id]');
+  assert.ok(turn, 'pending turn is addressable once the job is acknowledged');
+  assert.equal(turn.getAttribute('data-turn-id'), 'job_e2e');
+  assert.equal(draft.value, '');
+  // The streamed answer replaces the pending marker with the assistant turn.
+  watch.sources[0].emit('message', frame({ type: 'explain_update', eid: 'main', new_event: { id: 'job_e2e:assistant', role: 'assistant', text: 'ρ(A) = max |λ|', turn_id: 'turn-1' } }));
+  watch.sources[0].emit('message', frame({ type: 'explain_job', ...job('job_e2e', 'completed', { updated_at: 2 }) }));
+  assert.equal(panel.querySelector('[data-turn-id="turn-1"]')?.tagName, 'SECTION');
+  assert.equal(findAll(panel, (n) => n.getAttribute?.('data-turn-id') === 'job_e2e').length, 0);
+  // Second mount reuses the stylesheet link.
+  ensureExplainerStyles(doc);
+  assert.equal(findAll(doc.head, (n) => n.getAttribute?.('data-explainer-css') !== null).length, 1);
+  explainer.dispose();
+  assert.equal(watch.sources[0].closed, true);
+});
+
+test('sendContext merges a preview selection, resolves candidate sessions and auto-sends terminal selections', async () => {
+  const { api, requests } = recordingApi({
+    'POST /api/explain/preview/resolve': { complete: true, candidates: [{ sid: 's1', title: 'Paper session', reason: 'file_evidence', online: true, can_inquire: true }], recommended_sid: 's1' },
+    'POST /api/explain/ask': { ok: true, job: job('job_s', 'running') },
+  });
+  const doc = createFakeDocument();
+  const container = doc.createElement('div');
+  doc.body.appendChild(container);
+  const explainer = mountExplainer({ container, api, watchFactory: watchRecorder().factory, document: doc, window: null });
+  explainer.controller.addImage({ data: 'data:image/png;base64,PASTED', media_type: 'image/png' });
+  const ok = explainer.sendContext({
+    selected_text: 'lemma 3', quoted_claim: 'lemma 3', source_label: 'paper.pdf',
+    preview_ref: { kind: 'workspace_file', rel_path: 'paper.pdf' }, images: [{ data: 'data:image/png;base64,BOX', media_type: 'image/png' }],
+    iframe_path: '/secret', autoSend: true,
+  }, { noAutoSend: true });
+  assert.equal(ok, true);
+  await settle();
+  const pending = explainer.controller.state.pending;
+  assert.deepEqual(pending.images.map((i) => i.data), ['data:image/png;base64,PASTED']);
+  assert.deepEqual(pending.previewImages.map((i) => i.data), ['data:image/png;base64,BOX']);
+  assert.equal(pending.iframe_path, undefined);
+  assert.deepEqual(requests.find((r) => r.path === '/api/explain/preview/resolve').body, { kind: 'workspace_file', rel_path: 'paper.pdf' });
+  assert.equal(pending.previewLookup.status, 'ready');
+  assert.equal(pending.previewLookup.sid, 's1');
+  assert.equal(requests.some((r) => r.path === '/api/explain/ask'), false, 'noAutoSend suppresses auto-send');
+  const select = findAll(container, (n) => n.tagName === 'SELECT')[0];
+  assert.ok(select);
+  explainer.controller.selectPreviewCandidate('');
+  await explainer.controller.submitAsk('Explain');
+  const body = requests.find((r) => r.path === '/api/explain/ask').body;
+  assert.equal(body.preview_candidate_sid, '');
+  assert.deepEqual(body.preview_ref, { kind: 'workspace_file', rel_path: 'paper.pdf' });
+  assert.equal(body.images.length, 2);
+  // A terminal selection drops preview_ref and auto-sends.
+  explainer.sendContext({ selected_text: 'ls -la', source_label: T.labelTerminalSelection, source_sid: 'sid-t', preview_ref: { kind: 'workspace_file', rel_path: 'x' }, autoSend: true });
+  await settle();
+  explainer.controller.state.jobs.forEach(() => {});
+  explainer.dispose();
+});
+
+test('note drafts: approve writes via /api/explain/note/approve and dismiss folds via /api/explain/note/dismiss', async () => {
+  const draft = { title: 'Spectral radius', rel_path: 'Math/Spectral.md', content: '# Spectral', versions: [{ v: 1 }, { v: 2 }], active_v: 2 };
+  const { api, requests } = recordingApi({
+    '/api/explain/session': { events: [{ id: 'np1', role: 'note_proposal', text: 'Draft ready', draft }], total: 1, offset: 0 },
+    'POST /api/explain/note/approve': { ok: true, note: { rel_path: 'Math/Spectral.md' }, updated_event: { id: 'np1', role: 'note_proposal', approved_rel: 'Math/Spectral.md', text: 'saved' } },
+    'POST /api/explain/note/dismiss': { ok: true, updated_event: { id: 'np1', role: 'note_proposal', dismissed: true, skipped_draft: draft } },
+    'POST /api/explain/note/version': { ok: true, updated_event: { id: 'np1', role: 'note_proposal', draft: { ...draft, active_v: 1 } } },
+    '/api/kb/notes': { notes: [{ rel_path: 'Math/Spectral.md', title: 'Spectral' }] },
+    '/api/kb/manual/note': { rel_path: 'Math/Spectral.md', title: 'Spectral', content: 'x', backlinks: [] },
+  });
+  const doc = createFakeDocument();
+  const container = doc.createElement('div');
+  doc.body.appendChild(container);
+  const explainer = mountExplainer({ container, api, watchFactory: watchRecorder().factory, document: doc, window: null });
+  await explainer.activate();
+  await settle();
+  const versionBtn = findAll(container, (n) => n.getAttribute?.('data-version') === '1')[0];
+  versionBtn.click();
+  await settle();
+  assert.deepEqual(requests.find((r) => r.path === '/api/explain/note/version').body, { eid: 'main', event_id: 'np1', version: 1 });
+  const dismiss = container.querySelector('[data-action="note-dismiss"]');
+  dismiss.click();
+  await settle();
+  assert.deepEqual(requests.find((r) => r.path === '/api/explain/note/dismiss').body, { eid: 'main', event_id: 'np1' });
+  assert.equal(explainer.controller.state.events[0].dismissed, true);
+  // The dismissed draft is folded; open it and approve with edited content.
+  const fold = findAll(container, (n) => n.tagName === 'DETAILS' && n.classList.contains('ex-fold'))[0];
+  fold.open = true;
+  fold.dispatch('toggle');
+  container.querySelector('[data-role="note-content"]').value = '# Edited';
+  container.querySelector('[data-action="note-approve"]').click();
+  await settle(6);
+  assert.deepEqual(requests.find((r) => r.path === '/api/explain/note/approve').body, { rel_path: 'Math/Spectral.md', content: '# Edited', eid: 'main', event_id: 'np1' });
+  assert.equal(explainer.view.tab, 'kb');
+  assert.ok(requests.some((r) => r.path === '/api/kb/manual/note?target=Math%2FSpectral.md'));
+  explainer.dispose();
+});
+
+test('event actions: failed-turn delete requires confirmation and context exclusion applies the server result', async () => {
+  const { api, requests } = recordingApi({
+    '/api/explain/session': {
+      events: [
+        { id: 'u1', role: 'user', text: 'broken', job_state: 'failed', turn_id: 'tf' },
+        { id: 'e1', role: 'system_error', text: 'upstream 500', reply_to_event_id: 'u1' },
+        { id: 'u2', role: 'user', text: 'fine', context_excludable: true, context_turn_id: 'a2' },
+        { id: 'a2', role: 'assistant', text: 'answer', context_excludable: true, context_turn_id: 'a2', turn_id: 't2' },
+      ], total: 4, offset: 0,
+    },
+    'POST /api/explain/event/delete': { ok: true, eid: 'main', event_ids: ['u1', 'e1'], turn_id: 'u1' },
+    'POST /api/explain/event/context': { ok: true, eid: 'main', event_ids: ['u2', 'a2'], context_turn_id: 'a2', excluded: true },
+  });
+  const doc = createFakeDocument();
+  const container = doc.createElement('div');
+  doc.body.appendChild(container);
+  const explainer = mountExplainer({ container, api, watchFactory: watchRecorder().factory, document: doc, window: null });
+  await explainer.activate();
+  await settle();
+  const failed = container.querySelector('[data-failed-turn-id="u1"]');
+  assert.equal(failed.getAttribute('data-turn-id'), 'tf');
+  failed.querySelector('[data-action="delete-failed"]').click();
+  await settle();
+  container.querySelector('[data-action="confirm-no"]').click();
+  await settle();
+  assert.equal(requests.some((r) => r.path === '/api/explain/event/delete'), false, 'declined confirmation sends nothing');
+  container.querySelector('[data-failed-turn-id="u1"] [data-action="delete-failed"]').click();
+  await settle();
+  container.querySelector('[data-action="confirm-yes"]').click();
+  await settle();
+  assert.deepEqual(requests.find((r) => r.path === '/api/explain/event/delete').body, { eid: 'main', event_id: 'tf' });
+  assert.deepEqual(explainer.controller.state.events.map((e) => e.id), ['u2', 'a2']);
+  container.querySelector('[data-action="context-exclude"]').click();
+  await settle();
+  assert.deepEqual(requests.find((r) => r.path === '/api/explain/event/context').body, { eid: 'main', event_id: 'a2', excluded: true });
+  assert.ok(container.querySelector('[data-context-turn-id="a2"]'));
+  explainer.dispose();
+});
+
+test('knowledge base: folder tree, reading view with properties and backlinks, and backlink navigation', async () => {
+  const notes = [
+    { rel_path: 'Math/Linear/Spectral.md', title: 'Spectral radius', tags: ['linalg'] },
+    { rel_path: 'Math/Norms.md', title: 'Norms' },
+    { rel_path: 'Inbox.md', title: 'Inbox' },
+  ];
+  const noteBodies = {
+    'Math/Linear/Spectral.md': {
+      rel_path: 'Math/Linear/Spectral.md', title: 'Spectral radius', tags: ['linalg'], category: 'Math', frontmatter: { created: '2026-01-01' },
+      content: '---\ntitle: x\n---\nSee [[Norms]] and <img src=x onerror=alert(1)>', backlinks: [{ src_rel: 'Math/Norms.md', title: 'Norms' }],
+    },
+    'Math/Norms.md': { rel_path: 'Math/Norms.md', title: 'Norms', content: 'norms', backlinks: [] },
+  };
+  const { api, requests } = recordingApi({
+    '/api/kb/notes': { notes, profile: null, profile_error: '' },
+    '/api/kb/manual/note': ({ path }) => {
+      const target = decodeURIComponent(path.split('target=')[1]);
+      const body = noteBodies[target] ?? Object.values(noteBodies).find((n) => n.title === target);
+      return body ? jsonResponse(body) : jsonResponse({ detail: 'missing' }, 404);
+    },
+  });
+  const tree = buildFolderTree(notes);
+  assert.deepEqual([...tree.dirs.keys()], ['Math']);
+  assert.deepEqual([...tree.dirs.get('Math').dirs.keys()], ['Linear']);
+  assert.equal(tree.files[0].rel_path, 'Inbox.md');
+  const doc = createFakeDocument();
+  const kit = createDomKit(doc);
+  const notices = [];
+  const md = createMarkdownRenderer({ kit, window: null });
+  const kb = mountKbBrowser({ api, kit, md, confirm: async () => true, notify: (t) => notices.push(t), ResizeObserver: null });
+  doc.body.appendChild(kb.element);
+  await kb.refreshNotes();
+  const dirRow = kb.element.querySelector('[data-dir="Math"]');
+  assert.ok(dirRow);
+  assert.ok(kb.element.querySelector('[data-dir="Math/Linear"]'));
+  dirRow.click();
+  assert.equal(dirRow.getAttribute('aria-expanded'), 'false');
+  kb.element.querySelector('[data-rel="Math/Linear/Spectral.md"]').click();
+  await settle();
+  const page = kb.element.querySelector('[data-note-rel="Math/Linear/Spectral.md"]');
+  assert.ok(page);
+  assert.equal(page.querySelector('.ob-title').textContent, 'Spectral radius');
+  assert.match(page.querySelector('.ob-props').textContent, /#linalg/);
+  assert.match(page.querySelector('.ob-props').textContent, /2026-01-01/);
+  const content = page.querySelector('.ob-content');
+  assert.doesNotMatch(content.textContent, /title: x/, 'frontmatter is stripped from the body');
+  assert.equal(findAll(content, (n) => n.tagName === 'IMG').length, 0, 'raw HTML in a note never becomes an element');
+  const wiki = content.querySelector('[data-wiki-target="Norms"]');
+  assert.ok(wiki, 'wikilinks become navigation buttons');
+  assert.match(page.querySelector('.ob-backlinks').textContent, /反向链接 1/);
+  page.querySelector('[data-backlink="Math/Norms.md"]').click();
+  await settle();
+  assert.ok(kb.element.querySelector('[data-note-rel="Math/Norms.md"]'));
+  assert.ok(requests.some((r) => r.path === '/api/kb/manual/note?target=Math%2FNorms.md'));
+  // Editing saves through /api/kb/note/update with the old and new paths.
+  kb.element.querySelector('[data-action="kb-edit"]').click();
+  kb.element.querySelector('[data-role="kb-edit-path"]').value = 'Math/Norms2.md';
+  kb.element.querySelector('[data-role="kb-edit-path"]').dispatch('input');
+  kb.element.querySelector('[data-action="kb-save"]').click();
+  await settle();
+  assert.deepEqual(requests.find((r) => r.path === '/api/kb/note/update').body, { old_rel_path: 'Math/Norms.md', rel_path: 'Math/Norms2.md', content: 'norms' });
+  assert.ok(notices.length >= 1);
+  assert.equal(allNodes(kb.element).every((n) => (n.innerHTMLWrites ?? 0) === 0), true);
+  kb.dispose();
+});
+
+test('knowledge graph renders SVG nodes and edges through createElementNS without innerHTML', async () => {
+  const data = {
+    nodes: [
+      { id: 'Math/A.md', title: '<b>A</b>', degree: 2 },
+      { id: 'Math/B.md', title: 'B', degree: 1 },
+      { id: 'concept:x', title: 'X', node_type: 'concept', degree: 1 },
+    ],
+    edges: [{ source: 'Math/A.md', target: 'Math/B.md' }, { source: 'Math/A.md', target: 'concept:x' }, { source: 'Math/A.md', target: 'missing' }],
+    graphiti_active: true, graphiti_queried: false,
+  };
+  const model = buildGraphModel(data);
+  assert.equal(model.edges.length, 2);
+  assert.equal(model.neighbors[0].size, 2);
+  const before = model.nodes.map((n) => [n.x, n.y]);
+  const alpha = stepForceLayout(model, 1, () => 0.5);
+  assert.ok(alpha < 1);
+  assert.notDeepEqual(model.nodes.map((n) => [n.x, n.y]), before);
+  const doc = createFakeDocument();
+  const kit = createDomKit(doc);
+  const box = doc.createElement('div');
+  const frames = [];
+  const opened = [];
+  let profileOpened = 0;
+  const graph = mountKbGraph({
+    container: box, data, kit, currentId: 'Math/A.md', onOpenNote: (id) => opened.push(id), onOpenProfile: () => profileOpened++,
+    requestFrame: (fn) => { frames.push(fn); return frames.length; }, cancelFrame: () => {}, ResizeObserver: null,
+  });
+  const svg = box.querySelector('svg');
+  assert.ok(svg);
+  assert.equal(findAll(svg, (n) => n.tagName === 'CIRCLE').length, 3);
+  assert.equal(findAll(svg, (n) => n.tagName === 'LINE').length, 2);
+  assert.equal(findAll(svg, (n) => n.tagName === 'TEXT')[0].textContent, '<b>A</b>');
+  assert.equal(findAll(svg, (n) => n.tagName === 'B').length, 0);
+  assert.match(box.querySelector('.ob-graph-note').textContent, /未查询/);
+  frames.shift()();
+  const nodeB = svg.querySelector('[data-node-id="Math/B.md"]');
+  svg.dispatch('pointerdown', { target: nodeB, clientX: 0, clientY: 0, pointerId: 1 });
+  svg.dispatch('pointerup', { target: nodeB });
+  assert.deepEqual(opened, ['Math/B.md']);
+  const concept = svg.querySelector('[data-node-id="concept:x"]');
+  svg.dispatch('pointerdown', { target: concept, clientX: 0, clientY: 0, pointerId: 1 });
+  svg.dispatch('pointerup', { target: concept });
+  assert.equal(profileOpened, 1);
+  assert.equal(allNodes(box).every((n) => (n.innerHTMLWrites ?? 0) === 0), true);
+  graph.stop();
+});
+
+test('XSS negative controls: stream text, quotes, tool output and source labels stay text', async () => {
+  const payload = '<img src=x onerror="window.__xss=1"><script>window.__xss=2</script>';
+  const { api } = recordingApi({
+    '/api/explain/session': {
+      events: [
+        { id: 'u1', role: 'user', text: payload, quoted: payload, source_label: payload, turn_id: 't1' },
+        { id: 'a1', role: 'assistant', turn_id: 't1', blocks: [{ type: 'text', text: payload }, { type: 'tool_use', name: payload, input: { command: payload }, result: { text: payload } }] },
+        { id: 's1', role: 'system_note', text: payload },
+      ], total: 3, offset: 0,
+    },
+  });
+  const doc = createFakeDocument();
+  const container = doc.createElement('div');
+  doc.body.appendChild(container);
+  const explainer = mountExplainer({ container, api, watchFactory: watchRecorder().factory, document: doc, window: null });
+  await explainer.activate();
+  await settle();
+  const stream = explainer.view.elements.stream;
+  assert.match(stream.textContent, /<img src=x onerror=/);
+  assert.equal(findAll(stream, (n) => n.tagName === 'IMG' || n.tagName === 'SCRIPT').length, 0);
+  assert.equal(allNodes(container).every((n) => (n.innerHTMLWrites ?? 0) === 0), true);
+  assert.equal(globalThis.__xss, undefined);
+  explainer.dispose();
+});
+
+test('markdown adapter: sanitized renderer output becomes DOM without innerHTML and falls back to text', () => {
+  const doc = createFakeDocument();
+  const kit = createDomKit(doc);
+  const calls = [];
+  const fake = { toNodes(src, opts) { calls.push(opts); const p = doc.createElement('p'); p.textContent = src; return p; } };
+  const md = createMarkdownRenderer({ kit, markdownDom: fake, window: null });
+  const box = doc.createElement('div');
+  assert.equal(md.render(box, 'hello [[Target|alias]]', { wiki: () => () => {} }), true);
+  assert.equal(calls[0].doc, true);
+  assert.equal(calls[0].latexDelims, true);
+  assert.equal(typeof calls[0].wiki, 'function');
+  const plain = createMarkdownRenderer({ kit, window: null });
+  const box2 = doc.createElement('div');
+  assert.equal(plain.render(box2, '<b>x</b>\n\n[[Note]]', { wiki: (t) => () => t }), false);
+  assert.equal(findAll(box2, (n) => n.tagName === 'B').length, 0);
+  assert.ok(box2.querySelector('[data-wiki-target="Note"]'));
+  assert.equal(allNodes(box2).every((n) => (n.innerHTMLWrites ?? 0) === 0), true);
+});
+
+test('composer: typing survives menu toggles and context picker refs reach the ask body', async () => {
+  const { api, requests } = recordingApi({
+    '/api/explain/context-picker': { ok: true, items: [{ sid: 'sess-1', title: 'Paper review', rel: 'papers', mtime: 0, live: true }] },
+    'POST /api/explain/ask': { ok: true, job: job('job_c', 'running') },
+  });
+  const doc = createFakeDocument();
+  const container = doc.createElement('div');
+  doc.body.appendChild(container);
+  const watch = watchRecorder();
+  const explainer = mountExplainer({ container, api, watchFactory: watch.factory, document: doc, window: null });
+  await explainer.activate();
+  await settle();
+  watch.sources[0].emit('open');
+  await settle();
+  const draft = container.querySelector('[data-role="explainer-draft"]');
+  draft.value = 'typed but not re-rendered';
+  draft.dispatch('input');
+  container.querySelector('[data-action="context-picker"]').click();
+  await settle();
+  assert.equal(draft.value, 'typed but not re-rendered', 'opening a menu never resets live input');
+  assert.ok(requests.some((r) => r.path === '/api/explain/context-picker'));
+  container.querySelector('[data-ctx-sid="sess-1"]').click();
+  const dirInput = container.querySelector('[data-role="context-dir"]');
+  dirInput.value = '../escape';
+  container.querySelector('[data-action="context-add-dir"]').click();
+  assert.equal(explainer.controller.state.notice.text, T.pickerInvalidPath);
+  dirInput.value = 'notes/week1';
+  container.querySelector('[data-action="context-add-dir"]').click();
+  assert.deepEqual(explainer.controller.state.pending.context_refs.map((r) => r.kind), ['session', 'dir']);
+  container.querySelector('[data-action="explainer-start"]').click();
+  await settle();
+  const ask = requests.find((r) => r.path === '/api/explain/ask').body;
+  assert.equal(ask.question, 'typed but not re-rendered');
+  assert.deepEqual(ask.context_refs, [
+    { kind: 'session', sid: 'sess-1', title: 'Paper review' },
+    { kind: 'dir', rel_path: 'notes/week1', label: 'week1' },
+  ]);
+  assert.equal(draft.value, '');
+  explainer.dispose();
+});
+
+test('native remediation_draft proposals render, fold/unfold, snapshot command before confirm, while retired flat fields stay inert', async () => {
+  const sessionEvents = [
+    {
+      id: 'native-proposals', role: 'assistant', text: 'Proposals payload answer',
+      proposals: [
+        {
+          kind: 'remediation_draft', proposal_id: 'p1', status: 'pending', version: 2,
+          payload: { target_sid: 'abcdef123456', summary: 'Fix race in worker', evidence: 'line 42', command: 'initial fix cmd' },
+        },
+        {
+          kind: 'remediation_draft', proposal_id: 'p2', skipped: true, status: 'pending',
+          payload: { target_sid: '999988887777', summary: 'Optional cleanup', command: 'cleanup cmd' },
+        },
+      ],
+    },
+    { id: 'user-held', role: 'user', text: 'Held question' },
+    { id: 'held', role: 'assistant', held: true, verdict_reason: 'legacy held verdict', context_excludable: true },
+    { id: 'user-excluded', role: 'user', text: 'Excluded held question', context_turn_id: 't1', context_excluded: true },
+    { id: 'held-excluded', role: 'assistant', held: true, verdict_reason: 'legacy excluded verdict', context_turn_id: 't1', context_excludable: true, context_excluded: true },
+  ];
+  const { api, requests } = recordingApi({
+    '/api/explain/session': () => jsonResponse({ events: sessionEvents, total: sessionEvents.length, offset: 0 }),
+    '/api/explain/remediate/fold': ({ body }) => jsonResponse({ ok: true, action: body.action }),
+    '/api/explain/remediate': () => jsonResponse({ ok: true, status: 'sent', result: { ok: true } }),
+  });
+  const doc = createFakeDocument();
+  const container = doc.createElement('div');
+  doc.body.appendChild(container);
+  const watch = watchRecorder();
+  const explainer = mountExplainer({ container, api, watchFactory: watch.factory, document: doc, window: null });
+  try {
+    await explainer.activate();
+    await settle();
+    watch.sources[0].emit('open');
+    await settle();
+    const legacyEvent = {
+      id: 'legacy-flat', role: 'assistant', text: 'Flat payload answer',
+      verdict: 'source_error_suspected', verdict_reason: 'legacy flat verdict',
+      remediation_draft: 'legacy flat command', remediation_active_v: 1,
+      remediation_versions: [{ v: 1, command: 'legacy flat command' }, { v: 2, command: 'legacy revised command' }],
+      inquiry: { status: 'draft', draft: 'legacy inquiry draft' },
+      preview_review: { remediation: { draft: 'legacy preview draft' } },
+    };
+    watch.sources[0].emit('message', frame({ type: 'explain_update', eid: 'main', new_event: legacyEvent }));
+    await settle();
+    const flow = explainer.view.elements.stream;
+    const flatTurn = flow.querySelector('[data-ev-id="legacy-flat"]');
+    assert.match(flatTurn.textContent, /Flat payload answer/);
+    assert.equal(findAll(flatTurn, (n) => n.tagName === 'TEXTAREA' || n.classList?.contains('ex-rem')
+      || n.classList?.contains('ex-ver-bar') || n.getAttribute?.('data-action')?.startsWith('remediation-')).length, 0);
+    assert.doesNotMatch(flatTurn.textContent, /legacy (?:flat|revised|inquiry|preview)|核查理由|整改草案/);
+
+    const held = flow.querySelector('[data-ev-id="held"]');
+    const excluded = flow.querySelector('[data-context-turn-id="t1"]');
+    assert.match(held.querySelector('summary').textContent, /已弃用：Held question/);
+    for (const turn of [held, excluded]) {
+      const fold = turn.querySelector('details');
+      fold.open = true;
+      fold.dispatch('toggle');
+    }
+    assert.match(held.querySelector('.cc-ptext').textContent, /Held question/);
+    assert.match(excluded.querySelector('.cc-excluded-content').textContent, /Excluded held question/);
+    assert.ok(held.querySelector('[data-action="context-exclude"]'));
+    assert.ok(excluded.querySelector('[data-action="context-restore"]'));
+    assert.doesNotMatch(held.textContent, /legacy held verdict/);
+    assert.doesNotMatch(excluded.textContent, /legacy excluded verdict/);
+
+    // Native remediation_draft cards: pending (p1) + skipped/collapsed (p2).
+    const propTurn = flow.querySelector('[data-ev-id="native-proposals"]');
+    const p1Card = propTurn.querySelector('[data-proposal-id="p1"]');
+    const p2Card = propTurn.querySelector('[data-proposal-id="p2"]');
+    assert.ok(p1Card && p2Card);
+    assert.match(p1Card.textContent, /整改草案 · 待你确认发送 · abcdef12/);
+    assert.match(p1Card.textContent, /Fix race in worker/);
+    assert.match(p1Card.textContent, /依据：line 42/);
+    const ta = p1Card.querySelector('textarea');
+    assert.equal(ta.value, 'initial fix cmd');
+
+    // Skipped card toggles open and unskips via POST /api/explain/remediate/fold.
+    const p2Head = p2Card.querySelector('[data-action="remediation-toggle"]');
+    const p2Body = p2Card.querySelector('.cc-fold-body');
+    assert.equal(p2Body.hidden, true);
+    p2Head.click();
+    assert.equal(p2Body.hidden, false);
+    p2Card.querySelector('[data-action="remediation-unskip"]').click();
+    await settle();
+    assert.deepEqual(
+      requests.filter((r) => r.path === '/api/explain/remediate/fold').map((r) => r.body),
+      [{ eid: 'main', event_id: 'p2', action: 'unskip' }],
+    );
+
+    // Skip p1 -> posts action:'skip' to /api/explain/remediate/fold.
+    p1Card.querySelector('[data-action="remediation-skip"]').click();
+    await settle();
+    assert.deepEqual(
+      requests.filter((r) => r.path === '/api/explain/remediate/fold').at(-1).body,
+      { eid: 'main', event_id: 'p1', action: 'skip' },
+    );
+
+    // Edit textarea, click send -> snapshots command before confirm; mutating textarea during confirm does not change posted command.
+    ta.value = 'confirmed command v2';
+    p1Card.querySelector('[data-action="remediation-send"]').click();
+    await settle();
+    assert.equal(requests.filter((r) => r.path === '/api/explain/remediate').length, 0, 'must wait for explicit confirmation');
+    ta.value = 'late unconfirmed edit';
+    const confirmYes = explainer.view.root.querySelector('[data-action="confirm-yes"]');
+    assert.ok(confirmYes);
+    confirmYes.click();
+    await settle();
+    const sentReqs = requests.filter((r) => r.path === '/api/explain/remediate');
+    assert.equal(sentReqs.length, 1);
+    assert.deepEqual(sentReqs[0].body, {
+      action: 'send',
+      eid: 'main',
+      event_id: 'p1',
+      target_sid: 'abcdef123456',
+      version: 2,
+      command: 'confirmed command v2',
+    });
+
+    assert.match(T.autoCompactTitle, /服务面板「策略」页/);
+    assert.match(T.autoCompactNote, /服务面板「策略」页/);
+  } finally {
+    explainer.dispose();
+  }
+});
+
+test('S-07: legacyEventSource receives all backend-emitted named SSE events and updates controller', async () => {
+  const sessionCalls = [];
+  const { api } = recordingApi({
+    '/api/explain/session': () => {
+      sessionCalls.push(1);
+      return jsonResponse({ events: [], total: 0, offset: 0 });
+    },
+  });
+  const watch = watchRecorder();
+  const ctrl = createExplainerController({
+    api,
+    watchFactory: watch.factory,
+    connectOnInit: false,
+  });
+  ctrl.connectWatch();
+  await ctrl.refresh();
+  await settle();
+  watch.sources[0].emit('open');
+  await settle();
+  const baseLoads = sessionCalls.length;
+
+  watch.sources[0].emit('explain_config', frame({ main_route: 'reasoning', main_effort: 'high' }));
+  assert.equal(ctrl.state.config?.main_route, 'reasoning');
+  assert.equal(ctrl.state.config?.main_effort, 'high');
+
+  watch.sources[0].emit('explain_note_draft', frame({ eid: 'main', event_id: 'n1', draft: { title: 'T' } }));
+  await settle();
+  assert.ok(sessionCalls.length > baseLoads, 'explain_note_draft triggers stream refresh');
+  const afterNote = sessionCalls.length;
+
+  watch.sources[0].emit('explain_remediation_draft', frame({ eid: 'main', proposal: { proposal_id: 'r1' } }));
+  await settle();
+  assert.ok(sessionCalls.length > afterNote, 'explain_remediation_draft triggers stream refresh');
+  const afterRem = sessionCalls.length;
+
+  watch.sources[0].emit('explain_event_deleted', frame({ eid: 'main', turn_id: 't1' }));
+  await settle();
+  assert.ok(sessionCalls.length > afterRem, 'explain_event_deleted triggers stream refresh');
+  ctrl.close();
+});
+
+test('explainer modules use only catalog strings that exist and never touch innerHTML', () => {
+  const dir = new URL('../explainer/', import.meta.url);
+  const files = readdirSync(dir).filter((f) => f.endsWith('.js')).map((f) => new URL(f, dir));
+  files.push(new URL('../views/explainer-view.js', import.meta.url));
+  for (const file of files) {
+    const src = readFileSync(file, 'utf8');
+    assert.doesNotMatch(src, /\.(innerHTML|outerHTML)\s*=|insertAdjacentHTML|location\.reload/, String(file));
+    for (const m of src.matchAll(/\bT\.([A-Za-z0-9_]+)/g)) assert.ok(m[1] in T, `${m[1]} missing (${file})`);
+  }
+  assert.ok(Object.isFrozen(T));
+});

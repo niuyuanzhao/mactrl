@@ -1,0 +1,14 @@
+fastapi>=0.115
+uvicorn[standard]>=0.32
+httpcore>=1.0.9
+httpx>=0.28
+python-dotenv>=1.0
+# pymupdf4llm 2.x is an empty shim (its code moved into pymupdf 2.x) and does not pull in pymupdf;
+# the bridge imports both, so pin the 1.x pair together.
+pymupdf4llm>=0.0.17,<2
+pymupdf>=1.24,<2
+readability-lxml>=0.8.1
+lxml>=5.3
+markdownify>=0.13
+langchain-text-splitters>=0.3
+numpy>=2.0

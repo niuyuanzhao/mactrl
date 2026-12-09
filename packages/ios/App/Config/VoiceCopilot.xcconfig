@@ -1,0 +1,17 @@
+// Target build settings for VoiceCopilot.
+//
+// Machine-specific values (signing team, bundle identifier, default workspace address) live in the
+// untracked Local.xcconfig next to this file. `build-ios-voice.sh configure` writes it from the
+// VOICE_DEVELOPMENT_TEAM, VOICE_BUNDLE_ID_PREFIX, VOICE_BUNDLE_ID and VOICE_DEFAULT_SERVER_URL
+// environment variables. Later assignments override earlier ones, so the include comes last.
+
+DEVELOPMENT_TEAM =
+VOICE_BUNDLE_ID_PREFIX = com.example
+VOICE_BUNDLE_ID = $(VOICE_BUNDLE_ID_PREFIX).voicecopilot
+PRODUCT_BUNDLE_IDENTIFIER = $(VOICE_BUNDLE_ID)
+// Prefilled workspace address on first launch; empty means the user enters it in settings.
+VOICE_DEFAULT_SERVER_URL =
+// UI language override (en or zh-Hans); empty follows the device language.
+VOICE_UI_LANGUAGE =
+
+#include? "Local.xcconfig"

@@ -1,0 +1,160 @@
+schema_version: 2
+name: claude-workspace
+package: mpworkspace
+description: Browser workspace server, control panel, reading/file/terminal surfaces, and native code-server.
+requires:
+  mactrl: ">=0.2.0,<0.3.0"
+  core: ">=0.2.0,<0.3.0"
+  plugins:
+    - claude-code-kit
+  brew_formulae:
+    - ffmpeg
+    - ghostscript
+    - imagemagick
+    - ocrmypdf
+    - poppler
+    - qpdf
+    - tesseract
+    - tmux
+  brew_casks:
+    - libreoffice
+  python:
+    - "claude-workspace>=0.2.0,<0.3.0"
+    - cryptography
+    - nbconvert
+    - nbformat
+    - pymupdf
+    - markdown
+  python_checks:
+    - "from cryptography.hazmat.primitives.asymmetric import ec"
+    - "from nbconvert.exporters import HTMLExporter"
+    - "import nbformat"
+vars:
+  codeserver_settings: "{profile_dir}/../host/codeserver/codeserver.yaml"
+  workspace_bundles: "{profile_dir}/../host/workspace-bundles.yaml"
+  workspace_host: "127.0.0.1"
+  workspace_port: "8850"
+  workspace_docs_root: "{home}/Documents"
+  codeserver_workspace: "{home}/Documents"
+services:
+  - label: org.macos-platform.workspace
+    domain: gui
+    anchored: true
+    module: workspace-cutover
+    program_arguments:
+      - "{anchor}"
+      - "--pre"
+      - "{python} -I -B -m mpclaude.tmux_server --ensure-only --socket=claude --anchor-label=org.macos-platform.tmux --create-session=code"
+      - "--"
+      - "{local_bin}/claude-workspace"
+      - "--host={vars.workspace_host}"
+      - "--port={vars.workspace_port}"
+      - "--docs-root={vars.workspace_docs_root}"
+      - "--state-dir={state_dir}/workspace"
+      - "--cache-dir={cache_dir}/workspace"
+      - "--password-file={home}/.workspace-password"
+      - "--cookie-secret-file={home}/.workspace-cookie-secret"
+      - "--systerm-key-file={state_dir}/workspace/systerm-panel.key"
+      - "--bundle-settings={vars.workspace_bundles}"
+      - "--enable=documents"
+      - "--enable=transcripts"
+      - "--enable=explainer"
+      - "--enable=knowledge"
+      - "--enable=voice"
+      - "--enable=notifications"
+      - "--enable=control-panel"
+      - "--enable-proxies"
+      - "--use-tmux"
+      - "--tmux-socket=claude"
+      - "--claude-select={local_bin}/claude-select"
+    environment_variables:
+      HOME: "{home}"
+      LANG: en_US.UTF-8
+      PATH: "{local_bin}:{brew_prefix}/bin:{brew_prefix}/sbin:/usr/bin:/bin:/usr/sbin:/sbin"
+      EXPLAIN_HOOK_KEY_FILE: "{state_dir}/explain-hook.key"
+      CLAUDE_SELECT_TOOLS_FILE: "{home}/.config/mpclaude/claude-select-tools.txt"
+      WORKSPACE_PROXY_LOG: "1"
+    keep_alive: true
+    throttle_interval: 30
+    stdout_path: /tmp/workspace.log
+    stderr_path: /tmp/workspace.err
+    plist_dir: "{home}/Library/LaunchAgents"
+  - label: org.macos-platform.codeserver
+    domain: gui
+    anchored: true
+    module: codeserver
+    program_arguments:
+      - "{anchor}"
+      - "--"
+      - "{python}"
+      - "-I"
+      - "-B"
+      - "-m"
+      - "mpworkspace.codeserver.codeserver_agent"
+      - "--root={state_dir}/code-server/current"
+      - "--config={home}/.config/code-server/config.yaml"
+      - "--workspace={vars.codeserver_workspace}"
+    environment_variables:
+      HOME: "{home}"
+      LANG: en_US.UTF-8
+      PATH: "{local_bin}:{brew_prefix}/bin:{brew_prefix}/sbin:/usr/bin:/bin:/usr/sbin:/sbin"
+      GIT_CONFIG_COUNT: "1"
+      GIT_CONFIG_KEY_0: core.trustctime
+      GIT_CONFIG_VALUE_0: "false"
+    keep_alive: true
+    throttle_interval: 30
+    stdout_path: /tmp/codeserver.log
+    stderr_path: /tmp/codeserver.err
+    plist_dir: "{home}/Library/LaunchAgents"
+phases:
+  - name: codeserver
+    entrypoint: mpworkspace.codeserver:run_codeserver_phase
+    kind: step
+    title: code-server rolling update
+    description: Native code-server rolling update and LaunchAgent reconciliation
+    argv: [workspace-ctl, codeserver, install, --profile, "{profile}", --settings, "{vars.codeserver_settings}"]
+    when_installed: workspace-ctl
+    after: [host, python, colab-keepalive]
+    before: [services, restart-stale]
+    dry_run_args: [--dry-run]
+    json_args: []
+commands:
+  workspace:
+    argv: [workspace-ctl, workspace, --profile, "{profile}"]
+    when_installed: workspace-ctl
+    description: Browser workspace server control
+  codeserver:
+    argv: [workspace-ctl, codeserver, --profile, "{profile}", --settings, "{vars.codeserver_settings}"]
+    when_installed: workspace-ctl
+    description: Native code-server rolling update and LaunchAgent
+  ios-voice:
+    argv: [workspace-ctl, ios-voice]
+    when_installed: workspace-ctl
+    description: Build, configure, and install the VoiceCopilot iOS app
+cli:
+  binary: workspace-ctl
+  module: mpworkspace.commands
+  commands:
+    - name: workspace
+      entrypoint: mpworkspace.commands:macctl_command
+    - name: codeserver
+      entrypoint: mpworkspace.commands:macctl_command
+    - name: ios-voice
+      entrypoint: mpworkspace.commands:macctl_command
+inventory: []
+mcp_servers:
+  ConceptKnowledge:
+    type: stdio
+    command: kb-mcp-server
+    args: []
+    env: {}
+    purpose: Personal knowledge base, read or written only when the user asks.
+  ConceptExplain:
+    type: stdio
+    command: explain-mcp-server
+    args: []
+    env: {}
+    purpose: Concept explanation handoff for the current turn, verified by the host.
+claude_settings_fragment: {}
+uninstall:
+  - [workspace-ctl, codeserver, uninstall, --profile, "{profile}"]

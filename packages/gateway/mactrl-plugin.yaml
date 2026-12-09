@@ -1,0 +1,270 @@
+schema_version: 2
+name: uniclaudeproxy
+package: mpgateway
+description: UniClaudeProxy LLM routing gateway, feature extractors, wire audit, and CPA management.
+requires:
+  mactrl: ">=0.2.0,<0.3.0"
+  core: ">=0.2.0,<0.3.0"
+  plugins: []
+  brew_formulae:
+    - cliproxyapi
+  brew_restart_service:
+    - cliproxyapi
+  python:
+    - "uniclaudeproxy[full]>=0.2.0,<0.3.0"
+vars:
+  cpa_settings: "{profile_dir}/../gateway/cpa.yaml"
+  gateway_settings_dir: "{state_dir}/gateway/settings"
+services:
+  - label: org.macos-platform.cpa-overrides
+    domain: gui
+    anchored: true
+    module: gateway-cutover
+    program_arguments:
+      - "{anchor}"
+      - "--once"
+      - "--"
+      - "{local_bin}/ucp-cpa-overrides"
+      - "--agent"
+    environment_variables:
+      HOME: "{home}"
+      LANG: en_US.UTF-8
+      PATH: "{local_bin}:{brew_prefix}/bin:{brew_prefix}/sbin:/usr/bin:/bin:/usr/sbin:/sbin"
+      MPGATEWAY_CPA_SETTINGS: "{vars.cpa_settings}"
+    watch_paths:
+      - "{home}/.cli-proxy-api"
+      - "{state_dir}/cpa/cpa-upstream-overrides.json"
+    require_paths:
+      - "{home}/.cli-proxy-api"
+      - "{state_dir}/cpa/cpa-upstream-overrides.json"
+    start_interval: 1800
+    throttle_interval: 10
+    stdout_path: /tmp/cpa-overrides.log
+    stderr_path: /tmp/cpa-overrides.err
+    plist_dir: "{home}/Library/LaunchAgents"
+stacks:
+  - name: gateway
+    compose_file: ../containers/compose/gateway.compose.yaml
+    env:
+      GATEWAY_SETTINGS_DIR: "{vars.gateway_settings_dir}"
+phases:
+  - name: claude-features
+    entrypoint: mpgateway.features:run_claude_features_phase
+    kind: step
+    title: Claude Code feature record
+    description: Extract Claude Code feature record
+    argv: [ucp-ctl, --profile, "{profile}", --settings-dir, "{vars.gateway_settings_dir}", claude-features, --skip-gate]
+    when_installed: ucp-ctl
+    after: [node]
+    before: [docker, services, restart-stale]
+    dry_run_args: [--check]
+    json_args: []
+    env:
+      MPGATEWAY_CPA_SETTINGS: "{vars.cpa_settings}"
+  - name: agy-features
+    entrypoint: mpgateway.features:run_agy_features_phase
+    kind: step
+    title: Antigravity feature record
+    description: Extract Antigravity feature record
+    argv: [ucp-ctl, --profile, "{profile}", --settings-dir, "{vars.gateway_settings_dir}", agy-features, --skip-gate]
+    when_installed: ucp-ctl
+    after: [claude-features]
+    before: [docker, services, restart-stale]
+    dry_run_args: [--check]
+    json_args: []
+    env:
+      MPGATEWAY_CPA_SETTINGS: "{vars.cpa_settings}"
+  - name: agy-gate
+    entrypoint: mpgateway.features:run_agy_gate_phase
+    kind: step
+    title: Antigravity wire audit
+    description: Two-sided Antigravity wire audit
+    argv: [ucp-ctl, --profile, "{profile}", --settings-dir, "{vars.gateway_settings_dir}", agy-gate, --quiet-ok]
+    when_installed: ucp-ctl
+    after: [agy-features]
+    before: [docker, services, restart-stale]
+    dry_run_args: []
+    json_args: [--json]
+    env:
+      MPGATEWAY_CPA_SETTINGS: "{vars.cpa_settings}"
+  - name: codex-features
+    entrypoint: mpgateway.features:run_codex_features_phase
+    kind: step
+    title: Codex feature record
+    description: Extract Codex feature record
+    argv: [ucp-ctl, --profile, "{profile}", --settings-dir, "{vars.gateway_settings_dir}", codex-features]
+    when_installed: ucp-ctl
+    after: [agy-gate]
+    before: [docker, services, restart-stale]
+    dry_run_args: [--check]
+    json_args: []
+    env:
+      MPGATEWAY_CPA_SETTINGS: "{vars.cpa_settings}"
+  - name: model-context
+    entrypoint: mpgateway.features:run_model_context_phase
+    kind: step
+    title: CPA model-context record
+    description: Extract CPA model-context record
+    argv: [ucp-ctl, --profile, "{profile}", --settings-dir, "{vars.gateway_settings_dir}", model-context]
+    when_installed: ucp-ctl
+    after: [codex-features]
+    before: [docker, services, restart-stale]
+    dry_run_args: [--check]
+    json_args: []
+    env:
+      MPGATEWAY_CPA_SETTINGS: "{vars.cpa_settings}"
+  - name: cpa-overrides-agent
+    entrypoint: mpgateway.cpa.phases:run_cpa_overrides_agent_phase
+    kind: step
+    title: CPA overrides LaunchAgent
+    description: CPA upstream overrides LaunchAgent
+    argv: [ucp-ctl, --profile, "{profile}", cpa-overrides, install]
+    when_installed: ucp-ctl
+    after: [services, model-context]
+    before: [restart-stale]
+    dry_run_args: [--check]
+    json_args: []
+    env:
+      MPGATEWAY_CPA_SETTINGS: "{vars.cpa_settings}"
+  - name: cpa-overrides
+    entrypoint: mpgateway.cpa.phases:run_cpa_overrides_phase
+    kind: step
+    title: CPA upstream overrides
+    description: CPA upstream overrides and credential policy sync
+    argv: [ucp-ctl, --profile, "{profile}", --settings-dir, "{vars.gateway_settings_dir}", cpa-overrides]
+    when_installed: ucp-ctl
+    after: [cpa-overrides-agent]
+    before: [restart-stale]
+    dry_run_args: [--dry-run]
+    json_args: [--json]
+    env:
+      MPGATEWAY_CPA_SETTINGS: "{vars.cpa_settings}"
+  - name: cpa-session
+    entrypoint: mpgateway.cpa.phases:run_cpa_session_phase
+    kind: step
+    title: CPA OpenCode session mapping
+    description: OpenCode session header mapping in CPA config
+    argv: [ucp-ctl, --profile, "{profile}", --settings-dir, "{vars.gateway_settings_dir}", cpa-session]
+    when_installed: ucp-ctl
+    after: [cpa-overrides]
+    before: [restart-stale]
+    dry_run_args: [--check]
+    json_args: []
+    env:
+      MPGATEWAY_CPA_SETTINGS: "{vars.cpa_settings}"
+  - name: cpa-fingerprint
+    entrypoint: mpgateway.cpa.phases:run_cpa_fingerprint_phase
+    kind: step
+    title: CPA Claude client fingerprint
+    description: Synchronize CPA Claude client fingerprint
+    argv: [ucp-ctl, --profile, "{profile}", --settings-dir, "{vars.gateway_settings_dir}", cpa, fingerprint]
+    when_installed: ucp-ctl
+    after: [cpa-session]
+    before: [restart-stale]
+    dry_run_args: [--dry-run]
+    json_args: []
+    env:
+      MPGATEWAY_CPA_SETTINGS: "{vars.cpa_settings}"
+  - name: cpa-sweep-leftovers
+    entrypoint: mpgateway.cpa.phases:run_sweep_leftovers_phase
+    kind: cleanup
+    title: CPA request-body leftover sweep
+    description: Sweep CPA request-body leftover folders
+    argv: [ucp-ctl, --profile, "{profile}", --settings-dir, "{vars.gateway_settings_dir}", cpa-sweep-leftovers]
+    when_installed: ucp-ctl
+    after: [cpa-fingerprint]
+    before: [restart-stale]
+    dry_run_args: [--check]
+    json_args: []
+    env:
+      MPGATEWAY_CPA_SETTINGS: "{vars.cpa_settings}"
+commands:
+  claude-features:
+    argv: [ucp-ctl, --profile, "{profile}", --settings-dir, "{vars.gateway_settings_dir}", claude-features]
+    when_installed: ucp-ctl
+    description: Extract Claude Code feature record
+    env:
+      MPGATEWAY_CPA_SETTINGS: "{vars.cpa_settings}"
+  agy-features:
+    argv: [ucp-ctl, --profile, "{profile}", --settings-dir, "{vars.gateway_settings_dir}", agy-features]
+    when_installed: ucp-ctl
+    description: Extract Antigravity feature record
+    env:
+      MPGATEWAY_CPA_SETTINGS: "{vars.cpa_settings}"
+  agy-gate:
+    argv: [ucp-ctl, --profile, "{profile}", --settings-dir, "{vars.gateway_settings_dir}", agy-gate]
+    when_installed: ucp-ctl
+    description: Two-sided Antigravity wire audit
+    env:
+      MPGATEWAY_CPA_SETTINGS: "{vars.cpa_settings}"
+  codex-features:
+    argv: [ucp-ctl, --profile, "{profile}", --settings-dir, "{vars.gateway_settings_dir}", codex-features]
+    when_installed: ucp-ctl
+    description: Extract Codex feature record
+    env:
+      MPGATEWAY_CPA_SETTINGS: "{vars.cpa_settings}"
+  model-context:
+    argv: [ucp-ctl, --profile, "{profile}", --settings-dir, "{vars.gateway_settings_dir}", model-context]
+    when_installed: ucp-ctl
+    description: Extract CPA model-context record
+    env:
+      MPGATEWAY_CPA_SETTINGS: "{vars.cpa_settings}"
+  cpa:
+    argv: [ucp-ctl, --profile, "{profile}", --settings-dir, "{vars.gateway_settings_dir}", cpa]
+    when_installed: ucp-ctl
+    description: Synchronize CPA Claude client fingerprint
+    env:
+      MPGATEWAY_CPA_SETTINGS: "{vars.cpa_settings}"
+  cpa-session:
+    argv: [ucp-ctl, --profile, "{profile}", --settings-dir, "{vars.gateway_settings_dir}", cpa-session]
+    when_installed: ucp-ctl
+    description: OpenCode session header mapping in CPA config
+    env:
+      MPGATEWAY_CPA_SETTINGS: "{vars.cpa_settings}"
+  cpa-overrides:
+    argv: [ucp-ctl, --profile, "{profile}", --settings-dir, "{vars.gateway_settings_dir}", cpa-overrides]
+    when_installed: ucp-ctl
+    description: CPA upstream overrides and credential policy sync
+    env:
+      MPGATEWAY_CPA_SETTINGS: "{vars.cpa_settings}"
+  cpa-sweep-leftovers:
+    argv: [ucp-ctl, --profile, "{profile}", --settings-dir, "{vars.gateway_settings_dir}", cpa-sweep-leftovers]
+    when_installed: ucp-ctl
+    description: Sweep CPA request-body leftover folders
+    env:
+      MPGATEWAY_CPA_SETTINGS: "{vars.cpa_settings}"
+  cpa-keys:
+    argv: [ucp-ctl, --profile, "{profile}", --settings-dir, "{vars.gateway_settings_dir}", cpa-keys]
+    when_installed: ucp-ctl
+    description: Manage CPA provider API keys and Vertex route wiring
+    env:
+      MPGATEWAY_CPA_SETTINGS: "{vars.cpa_settings}"
+cli:
+  binary: ucp-ctl
+  module: mpgateway.commands
+  commands:
+    - name: claude-features
+      entrypoint: mpgateway.commands:macctl_command
+    - name: agy-features
+      entrypoint: mpgateway.commands:macctl_command
+    - name: agy-gate
+      entrypoint: mpgateway.commands:macctl_command
+    - name: codex-features
+      entrypoint: mpgateway.commands:macctl_command
+    - name: model-context
+      entrypoint: mpgateway.commands:macctl_command
+    - name: cpa
+      entrypoint: mpgateway.commands:macctl_command
+    - name: cpa-session
+      entrypoint: mpgateway.commands:macctl_command
+    - name: cpa-overrides
+      entrypoint: mpgateway.commands:macctl_command
+    - name: cpa-sweep-leftovers
+      entrypoint: mpgateway.commands:macctl_command
+    - name: cpa-keys
+      entrypoint: mpgateway.commands:macctl_command
+inventory: []
+mcp_servers: {}
+claude_settings_fragment: {}
+uninstall:
+  - [ucp-ctl, --profile, "{profile}", cpa-overrides, uninstall]

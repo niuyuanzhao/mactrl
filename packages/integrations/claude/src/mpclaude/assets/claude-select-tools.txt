@@ -1,0 +1,23 @@
+# claude-select tools registry: one line per program shown in the "Tools" pane.
+# Adding a program means adding a line here; the menu code never names a tool.
+#
+# Format:  name | label | working directory | command
+#   name               Window identity: if a window for this tool is already open the
+#                      menu switches to it instead of opening a second one. Letters,
+#                      digits, and _ . - only; "menu" is reserved.
+#   label              Menu text (the menu adds the leading marker). Empty = name.
+#   working directory  The command runs after changing into this directory. "~" is the
+#                      home directory; empty = "~". A missing directory is reported
+#                      inside the tool window.
+#   command            Run by the tmux default-shell, with arguments, pipes, or ";".
+#                      It is the last column, so a "|" inside it is not a separator.
+#
+# For every tool the menu also removes COLUMNS and LINES from the environment (so a
+# TUI follows the real terminal size), keeps the window open after a non-zero exit
+# until Enter is pressed, and closes it after a clean exit.
+# A malformed line never disappears silently: the Tools pane shows a warning row with
+# the line number and the problem.
+#
+# Examples (remove the leading "# " to enable):
+# procmon | Process monitor   | ~ | top
+# syslog  | System log stream | ~ | log stream --style compact

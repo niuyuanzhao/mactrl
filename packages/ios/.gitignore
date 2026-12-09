@@ -1,0 +1,8 @@
+# Machine-specific signing team, bundle identifier and default address.
+App/Config/Local.xcconfig
+App/Config/.Local.xcconfig.*
+# Per-user Xcode state.
+xcuserdata/
+*.xcuserstate
+App/VoiceCopilot.xcodeproj/project.xcworkspace/
+DerivedData/

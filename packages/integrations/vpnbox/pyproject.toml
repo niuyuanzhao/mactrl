@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vpnbox"
+version = "0.2.0"
+description = "On-demand containerized OpenConnect VPN daemon with DNS hijack, System.keychain credential management, and root runbooks."
+license = { text = "MIT" }
+requires-python = ">=3.12"
+dependencies = [
+    "mactrl-core>=0.2.0,<0.3.0",
+]
+
+[project.scripts]
+vpnbox = "vpnbox.manage:main"
+vpnbox-manage = "vpnbox.manage:main"
+vpnbox-daemon = "vpnbox.daemon:main"
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+vpnbox = ["image/*"]

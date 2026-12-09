@@ -1,0 +1,3 @@
+recursive-include compose *
+recursive-include images *
+include mactrl-plugin.yaml

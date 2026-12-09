@@ -1,0 +1,78 @@
+schema_version: 2
+name: canvas-lms-mcp
+package: mpcanvas
+description: Canvas LMS managed API; the token stays in a private store; writes ask for approval.
+requires:
+  mactrl: ">=0.2.0,<0.3.0"
+  core: ">=0.2.0,<0.3.0"
+  plugins: []
+  python:
+    - "canvas-lms-mcp>=0.2.0,<0.3.0"
+vars:
+  canvas_site: "{profile_dir}/../claude/canvas/site.json"
+services: []
+phases:
+  - name: canvas
+    entrypoint: mpcanvas.phases:run_phase
+    kind: step
+    title: Canvas MCP and CLI
+    description: Canvas MCP and CLI
+    argv: [canvas-api, sync, --no-mcp, --site-config, "{vars.canvas_site}"]
+    when_installed: canvas-api
+    after: [python, claude-mcp, colab]
+    before: [node]
+    dry_run_args: [--dry-run]
+    json_args: [--json]
+commands:
+  canvas:
+    argv: [canvas-api]
+    when_installed: canvas-api
+    description: Managed Canvas LMS CLI, settings sync, and token store
+cli:
+  binary: canvas-api
+  module: mpcanvas.cli
+  commands:
+    - name: canvas
+      entrypoint: mpcanvas.commands:macctl_command
+inventory: []
+mcp_servers:
+  canvas:
+    type: stdio
+    command: canvas-mcp
+    args: []
+    env: {}
+    purpose: Canvas LMS managed API; the token stays in a private store; writes ask for approval.
+claude_settings_fragment:
+  owner: canvas
+  title: Canvas LMS managed API
+  hooks:
+    PreToolUse:
+      matcher: "Bash|Monitor"
+      command: canvas-guard-hook
+      args: []
+      timeout: 10.0
+  markers:
+    - canvas-guard-hook
+    - canvas_guard_hook.py
+  permissions:
+    allow:
+      - mcp__canvas__canvas_status
+      - mcp__canvas__canvas_get
+      - mcp__canvas__canvas_download_file
+    ask:
+      - mcp__canvas__canvas_write
+      - mcp__canvas__canvas_upload_file
+      - mcp__canvas__canvas_graphql
+    deny:
+      - "Read(~/.config/canvas-api/**)"
+      - "Edit(~/.config/canvas-api/**)"
+      - "Grep(~/.config/canvas-api/**)"
+  labels:
+    PreToolUse: Deny shell reads of the private token store
+  why:
+    PreToolUse: "Read tools are allowed, write tools always ask, and file tools and shell commands may not read the token directory."
+  risk_off:
+    PreToolUse: Shell commands could read the Canvas token.
+  confirm_off: true
+uninstall:
+  - [canvas-api, uninstall]

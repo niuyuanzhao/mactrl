@@ -1,0 +1,619 @@
+"""Wave 8 routing parity: candidates, cooldowns, too-long, compaction, headers, effort, streaming, search, vision."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from pathlib import Path
+
+import pytest
+
+from mpgateway.config import GatewayConfigLoader, resolve_effort
+from mpgateway.failures import from_http, local
+from mpgateway.health import HealthStore
+from wave8_gateway_support import (
+    BASE, ROUTES, FakeTransport, build, chat_sse, client, error_body, message_events, prompt, sse,
+)
+
+TOO_LONG = error_body("invalid_request_error", "prompt is too long: 300000 tokens > 200000 maximum")
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+def test_route_document_expands_routes_fallbacks_aliases_and_direct(tmp_path: Path) -> None:
+    path = tmp_path / "routes.yaml"
+    path.write_text(ROUTES)
+    table = GatewayConfigLoader(path, upstream_base_url=BASE, upstream_secret_ref_name="K").table()
+    assert [c for _, c in table.expand("main")] == [
+        "claude-api-alpha-1", "seer-beta-2", "codex-gamma-3", "claude-delta-4"]
+    assert [c for _, c in table.expand("old-main")] == ["claude-api-alpha-1", "seer-beta-2", "codex-gamma-3"]
+    assert table.expand("plain-direct") == [("plain-direct", "plain-direct")]
+    direct = table.candidate_spec("plain-direct", "plain-direct")
+    assert direct is not None and direct.direct and direct.channel == "opencode" and direct.wire_dialect == "openai_chat"
+    beta = table.candidate_spec("main", "seer-beta-2")
+    assert beta.provider == "gemini" and beta.efforts["low"] == 1024 and beta.supports_image
+    gamma = table.candidate_spec("main", "codex-gamma-3")
+    assert gamma.supports_image is False and table.candidate_spec("lookup", "codex-gamma-3").supports_image is False
+    assert table.search_route() == "lookup" and table.vision_candidate() == "seer-vision-lite-low"
+    assert table.visible_models()[:4] == ["claude-api-alpha-1", "seer-beta-2", "codex-gamma-3", "claude-delta-4"]
+    assert "plain-direct" in table.visible_models() and "old-main" in table.visible_models()
+    raw = table.candidate_spec("claude-api/zeta", "claude-api/zeta")
+    assert raw.native_claude and raw.model == "claude-api/zeta"
+    assert table.candidate_spec("unknown-name", "unknown-name") is None
+
+
+def test_effort_cells_are_looked_up_not_inferred() -> None:
+    member = {"upstream": "seer/beta-2", "efforts": {"low": 1024, "high": "xhigh", "max": "bogus"}}
+    assert resolve_effort("low", member) == ("1024", "table")
+    assert resolve_effort(None, member) == ("xhigh", "table")
+    assert resolve_effort("medium", member) == (None, "missing")
+    assert resolve_effort("max", member) == (None, "invalid")
+    assert resolve_effort("high", {"upstream": "seer/beta-2(low)"}) == ("low", "legacy_suffix")
+
+
+def test_streaming_too_long_is_http_400_json_so_the_client_compacts(tmp_path: Path) -> None:
+    transport = FakeTransport(*[(400, TOO_LONG)] * 4)
+    app = build(tmp_path, transport)
+
+    async def go():
+        async with client(app) as c:
+            return await c.post("/v1/messages", json=prompt(stream=True))
+
+    reply = run(go())
+    assert reply.status_code == 400 and reply.headers["content-type"].startswith("application/json")
+    assert reply.headers["x-ucp-route-error"] == "too_long"
+    assert reply.headers["x-ucp-too-long-tokens"] == "300000" and reply.headers["x-ucp-too-long-limit"] == "200000"
+    assert reply.json()["error"]["message"] == "prompt is too long: 300000 tokens > 200000 maximum"
+    assert len(transport.calls) == 4 and app.state.health.cooldowns() == {}
+
+
+def test_main_request_too_long_returns_immediately_and_mixed_failures_need_client_window(tmp_path: Path) -> None:
+    transport = FakeTransport((400, TOO_LONG))
+    app = build(tmp_path, transport)
+
+    async def go(headers=None, n=0):
+        async with client(app) as c:
+            return await c.post("/v1/messages", json=prompt(stream=True), headers=headers or {})
+
+    reply = run(go({"x-claude-code-request-class": "main", "x-claude-code-session-id": "s1"}))
+    assert reply.status_code == 400 and len(transport.calls) == 1
+    small = error_body("invalid_request_error", "prompt is too long: 150000 tokens > 120000 maximum")
+    transport.replies = [(400, small), (503, error_body("api_error", "down")), (503, error_body("api_error", "down")),
+                         (503, error_body("api_error", "down"))]
+    reply = run(go())
+    assert reply.status_code == 200 and reply.headers["x-ucp-route-error"] == "exhausted"
+    assert b"event: error" in reply.content
+
+
+def test_proactive_compaction_answers_before_any_upstream_call(tmp_path: Path) -> None:
+    (tmp_path / "compaction.json").write_text(json.dumps({"proactive": {"enabled": True, "trigger_tokens": 60000}}))
+    big = message_events({"type": "text", "text": "ok"}, usage={"input_tokens": 70000})
+    transport = FakeTransport((200, sse(big)))
+    app = build(tmp_path, transport, compaction_policy_path=tmp_path / "compaction.json")
+    headers = {"x-claude-code-request-class": "main", "x-claude-code-session-id": "session-a"}
+
+    async def go():
+        async with client(app) as c:
+            first = await c.post("/v1/messages", json=prompt(), headers=headers)
+            second = await c.post("/v1/messages", json=prompt(stream=True), headers=headers)
+            return first, second
+
+    first, second = run(go())
+    assert first.status_code == 200 and second.status_code == 400
+    assert second.json()["error"]["message"] == "prompt is too long: 70000 tokens > 60000 maximum"
+    assert len(transport.calls) == 1
+    ledger = json.loads((tmp_path / "data" / "compaction-ledger.json").read_text())
+    assert ledger["counts"]["asked"] == 1 and "session-a" not in json.dumps(ledger)
+
+
+def test_context_override_skips_candidates_that_provably_cannot_fit(tmp_path: Path) -> None:
+    overrides = {"overrides": {"claude-api/alpha-1": {"input_budget": 10}, "seer/beta-2": {"input_budget": 10},
+                               "codex/gamma-3": {"input_budget": 10}, "claude/delta-4": {"input_budget": 10}}}
+    (tmp_path / "ctx.json").write_text(json.dumps(overrides))
+    transport = FakeTransport((200, sse(message_events({"type": "text", "text": "fits"}))))
+    app = build(tmp_path, transport, context_overrides_path=tmp_path / "ctx.json")
+    counted_species: list[str] = []
+
+    async def too_many(species, payload):
+        counted_species.append(species)
+        return 999
+
+    async def few(species, payload):
+        return 5
+
+    async def go():
+        async with client(app) as c:
+            return await c.post("/v1/messages", json=prompt(stream=True))
+
+    app.state.runner.count_tokens = too_many
+    reply = run(go())
+    assert transport.calls == [] and reply.status_code == 400 and reply.headers["x-ucp-route-error"] == "too_long"
+    assert "claude-api/alpha-1" in counted_species
+    app.state.runner.count_tokens = few
+    reply = run(go())
+    assert reply.status_code == 200 and len(transport.calls) == 1
+    app.state.runner.count_tokens = None
+    transport.replies = [(200, sse(message_events({"type": "text", "text": "unknown passes"})))]
+    assert run(go()).status_code == 200 and len(transport.calls) == 2
+
+
+def test_beta_headers_forwarded_with_per_channel_scrub_and_effort_cell(tmp_path: Path) -> None:
+    ok = (200, sse(message_events({"type": "text", "text": "hi"})))
+    transport = FakeTransport(ok, ok)
+    app = build(tmp_path, transport)
+    headers = {"anthropic-beta": "context-1m-2025-08-07,interleaved-thinking-2025-05-14,claude-code-20250219",
+               "user-agent": "claude-cli/9.9.9 (external, cli)", "x-api-key": "client-secret",
+               "x-stainless-package-version": "0.200.0"}
+
+    async def go(model):
+        async with client(app) as c:
+            return await c.post("/v1/messages", json=prompt(model, output_config={"effort": "xhigh"}), headers=headers)
+
+    assert run(go("main")).status_code == 200
+    req = transport.calls[-1]
+    assert req.url == f"{BASE}/messages" and req.body["model"] == "claude-api/alpha-1(xhigh)"
+    assert req.body["output_config"] == {"effort": "xhigh"}
+    assert req.headers["anthropic-beta"] == "context-1m-2025-08-07,interleaved-thinking-2025-05-14"
+    assert req.headers["user-agent"] == "Anthropic/JS 0.200.0" and "x-api-key" not in req.headers
+    app.state.health.mark_failure("claude-api-alpha-1", local("idle_timeout"))
+    app.state.health.mark_failure("seer-beta-2", local("idle_timeout"))
+    app.state.health.mark_failure("codex-gamma-3", local("idle_timeout"))
+    assert run(go("main")).status_code == 200
+    req = transport.calls[-1]
+    assert req.body["model"] == "claude/delta-4(max)" and "claude-code-20250219" in req.headers["anthropic-beta"]
+    assert req.headers["user-agent"].startswith("claude-cli/")
+
+
+def test_non_native_candidates_get_effort_in_model_name_and_cache_key_only(tmp_path: Path) -> None:
+    transport = FakeTransport((200, chat_sse("hi")))
+    app = build(tmp_path, transport)
+    app.state.health.mark_failure("claude-api-alpha-1", local("idle_timeout"))
+
+    async def go():
+        async with client(app) as c:
+            return await c.post("/v1/messages", json=prompt(output_config={"effort": "low"}),
+                                headers={"anthropic-beta": "context-1m-2025-08-07", "x-claude-code-session-id": "s9"})
+
+    reply = run(go())
+    assert reply.status_code == 200 and reply.json()["content"][0]["text"] == "hi"
+    req = transport.calls[-1]
+    assert req.url == f"{BASE}/chat/completions" and req.body["model"] == "seer/beta-2(1024)"
+    assert "reasoning_effort" not in req.body and "tool_choice" not in req.body
+    assert req.body["prompt_cache_key"].startswith("tst_") and "anthropic-beta" not in req.headers
+    assert req.headers["X-Session-ID"] == req.body["prompt_cache_key"]
+
+
+def test_no_total_deadline_and_long_streams_are_relayed(tmp_path: Path) -> None:
+    async def slow(req):
+        for name, data in message_events({"type": "text", "text": "late"}):
+            await asyncio.sleep(0.01)
+            yield f"event: {name}\ndata: {json.dumps(data)}\n\n".encode()
+
+    transport = FakeTransport(slow)
+    app = build(tmp_path, transport)
+
+    async def go():
+        async with client(app) as c:
+            return await c.post("/v1/messages", json=prompt(stream=True))
+
+    reply = run(go())
+    assert reply.status_code == 200 and b"message_stop" in reply.content and transport.timeouts == [None]
+    from mpgateway.__main__ import _build_parser
+    args = _build_parser().parse_args(["--routes", "r.yaml"])
+    assert args.read_timeout == 660.0
+
+
+def test_thinking_commits_the_stream_so_later_failure_never_fails_over(tmp_path: Path) -> None:
+    events = message_events({"type": "thinking", "thinking": "deliberating"})[:3]
+
+    async def truncated(req):
+        yield sse(events)
+
+    transport = FakeTransport(truncated, (200, sse(message_events({"type": "text", "text": "never"}))))
+    app = build(tmp_path, transport)
+
+    async def go():
+        async with client(app) as c:
+            return await c.post("/v1/messages", json=prompt(stream=True))
+
+    reply = run(go())
+    assert reply.status_code == 200 and b"deliberating" in reply.content and b"event: error" in reply.content
+    assert len(transport.calls) == 1 and b"never" not in reply.content
+
+
+def test_precommit_error_event_fails_over_and_cools_the_candidate(tmp_path: Path) -> None:
+    error_event = sse([("message_start", message_events()[0][1]),
+                       ("error", {"type": "error", "error": {"type": "overloaded_error", "message": "busy"}})])
+    transport = FakeTransport((200, error_event), (200, sse(message_events({"type": "text", "text": "second"}))))
+    app = build(tmp_path, transport)
+    for cand in ("seer-beta-2", "codex-gamma-3"):
+        app.state.health.mark_failure(cand, local("idle_timeout"))
+
+    async def go():
+        async with client(app) as c:
+            return await c.post("/v1/messages", json=prompt(stream=True))
+
+    reply = run(go())
+    assert reply.status_code == 200 and b"second" in reply.content and len(transport.calls) == 2
+    assert "claude-api-alpha-1" in app.state.health.cooldowns()
+
+
+def test_unknown_model_is_a_fatal_400_and_fatal_upstream_errors_stop_routing(tmp_path: Path) -> None:
+    transport = FakeTransport((400, error_body("invalid_request_error", "bad field")))
+    app = build(tmp_path, transport)
+
+    async def go(model):
+        async with client(app) as c:
+            return await c.post("/v1/messages", json=prompt(model))
+
+    reply = run(go("unknown-model"))
+    assert reply.status_code == 400 and "not found in config models mapping" in reply.json()["error"]["message"]
+    assert reply.headers["x-ucp-route-error"] == "fatal" and transport.calls == []
+    reply = run(go("main"))
+    assert reply.status_code == 400 and reply.json()["error"]["message"] == "bad field"
+    assert len(transport.calls) == 1 and app.state.health.cooldowns() == {}
+
+
+def test_direct_model_passes_client_effort_within_vocabulary(tmp_path: Path) -> None:
+    ok = (200, chat_sse("d"))
+    transport = FakeTransport(ok, ok)
+    app = build(tmp_path, transport)
+
+    async def go(effort):
+        async with client(app) as c:
+            body = prompt("plain-direct", **({"output_config": {"effort": effort}} if effort else {}))
+            return await c.post("/v1/messages", json=body)
+
+    assert run(go("minimal")).status_code == 200
+    assert transport.calls[-1].body["model"] == "opencode/epsilon-5(minimal)"
+    assert run(go(None)).status_code == 200
+    assert transport.calls[-1].body["model"] == "opencode/epsilon-5(low)"
+    assert "x-opencode-session" in transport.calls[-1].headers
+
+
+def test_cooling_candidates_are_ordered_last_and_skipped_when_reached(tmp_path: Path) -> None:
+    transport = FakeTransport((200, sse(message_events({"type": "text", "text": "fourth"}))))
+    app = build(tmp_path, transport)
+    health = app.state.health
+    for cand in ("claude-api-alpha-1", "seer-beta-2", "codex-gamma-3"):
+        health.mark_failure(cand, from_http(429, b'{"error":{"type":"rate_limit_error","message":"slow"}}'))
+
+    async def go():
+        async with client(app) as c:
+            return await c.post("/v1/messages", json=prompt())
+
+    reply = run(go())
+    assert reply.status_code == 200 and reply.json()["_route"]["selected_model"] == "claude-delta-4"
+    health.mark_failure("claude-delta-4", local("idle_timeout"))
+    reply = run(go())
+    assert reply.status_code == 502 and reply.headers["x-ucp-route-error"] == "exhausted"
+    attempts = reply.json()["error"]["attempts"]
+    assert [a["model"] for a in attempts] == ["claude-api-alpha-1", "seer-beta-2", "codex-gamma-3", "claude-delta-4"]
+    assert all(a["skipped"].startswith("candidate_cooldown_until=") for a in attempts)
+    reopened = HealthStore(tmp_path / "data" / "route_health.json")
+    assert set(reopened.cooldowns()) == {"claude-api-alpha-1", "seer-beta-2", "codex-gamma-3", "claude-delta-4"}
+
+
+def test_soft_failure_is_retried_once_after_the_other_healthy_candidates(tmp_path: Path) -> None:
+    down = (503, error_body("api_error", "down"))
+    transport = FakeTransport(down, down, down, down, (200, sse(message_events({"type": "text", "text": "retry"}))))
+    app = build(tmp_path, transport)
+    app.state.runner.settings = type(app.state.runner.settings)(retry_backoff_s=0.0)
+
+    async def go():
+        async with client(app) as c:
+            return await c.post("/v1/messages", json=prompt())
+
+    reply = run(go())
+    urls = [c.body["model"] for c in transport.calls]
+    assert urls[:4] == ["claude-api/alpha-1(high)", "seer/beta-2(64000)", "codex/gamma-3", "claude/delta-4(max)"]
+    assert urls[4] == "claude-api/alpha-1(high)" and reply.status_code == 200
+    cooled = app.state.health.cooldowns()
+    assert "claude-api-alpha-1" not in cooled and {"seer-beta-2", "codex-gamma-3", "claude-delta-4"} <= set(cooled)
+
+
+def test_web_search_subdialog_uses_search_route_and_responses_takeover(tmp_path: Path) -> None:
+    transport = FakeTransport()
+    transport.json_replies = [(200, json.dumps({"id": "r1", "output": [
+        {"type": "web_search_call", "action": {"query": "weather", "sources": [{"url": "https://a.example", "title": "A"}]}},
+        {"type": "message", "content": [{"type": "output_text", "text": '[{"title":"A","url":"https://a.example","content":"sunny"}]'}]},
+    ], "usage": {"input_tokens": 5, "output_tokens": 3}}).encode())]
+    app = build(tmp_path, transport)
+    body = prompt(tools=[{"type": "web_search_20250305", "name": "web_search"}])
+
+    async def go():
+        async with client(app) as c:
+            return await c.post("/v1/messages", json=body)
+
+    reply = run(go())
+    assert reply.status_code == 200
+    req = transport.calls[0]
+    assert req.url == f"{BASE}/responses" and req.body["tools"] == [{"type": "web_search"}]
+    assert req.body["tool_choice"] == "required" and req.body["model"] == "codex/gamma-3"
+    content = reply.json()["content"]
+    assert [b["type"] for b in content] == ["server_tool_use", "web_search_tool_result", "text"]
+    assert content[0]["input"] == {"query": "weather"} and reply.json()["_route"]["search_takeover"] is True
+
+
+def test_native_search_candidate_passes_the_server_tool_through(tmp_path: Path) -> None:
+    transport = FakeTransport((200, sse(message_events({"type": "text", "text": "found"}))))
+    app = build(tmp_path, transport)
+    app.state.health.mark_failure("codex-gamma-3", local("idle_timeout"))
+    body = prompt(tools=[{"type": "web_search_20250305", "name": "web_search"}])
+
+    async def go():
+        async with client(app) as c:
+            return await c.post("/v1/messages", json=body)
+
+    reply = run(go())
+    assert reply.status_code == 200 and transport.calls[0].url == f"{BASE}/messages"
+    assert transport.calls[0].body["tools"][0]["type"] == "web_search_20250305"
+
+
+def test_images_reach_text_only_candidates_as_cached_vision_text(tmp_path: Path) -> None:
+    image = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "aGVsbG8="}}
+    body = {"model": "main", "max_tokens": 32, "messages": [{"role": "user", "content": [
+        {"type": "text", "text": "what is this"}, image]}]}
+    vision = (200, chat_sse("a red square"))
+    answer = (200, chat_sse("it is red"))
+    transport = FakeTransport(vision, answer, answer)
+    app = build(tmp_path, transport)
+    for cand in ("claude-api-alpha-1", "seer-beta-2"):
+        app.state.health.mark_failure(cand, local("idle_timeout"))
+
+    async def go():
+        async with client(app) as c:
+            return await c.post("/v1/messages", json=body)
+
+    reply = run(go())
+    assert reply.status_code == 200 and len(transport.calls) == 2
+    assert transport.calls[0].body["model"] == "seer/vision-lite(low)"
+    forwarded = json.dumps(transport.calls[1].body)
+    assert "a red square" in forwarded and "image_url" not in forwarded
+    assert list((tmp_path / "data" / "cache" / "vision_text").glob("*.json"))
+    run(go())
+    assert len(transport.calls) == 3 and "vision_cache: hit" in json.dumps(transport.calls[2].body)
+
+
+def test_tool_result_images_and_documents_survive_chat_translation() -> None:
+    from mpgateway.codecs import anthropic_to_openai_chat
+
+    payload = {"messages": [
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "Read", "input": {}}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "is_error": True, "content": [
+            {"type": "text", "text": "first:"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}},
+            {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBE"},
+             "title": "spec"},
+        ]}]},
+    ]}
+    out = anthropic_to_openai_chat(payload, model="m")
+    tool = [m for m in out["messages"] if m["role"] == "tool"][0]
+    assert [p["type"] for p in tool["content"]] == ["text", "image_url", "file"]
+    assert tool["content"][0]["text"] == "[tool error] first:"
+    assert tool["content"][2]["file"] == {"filename": "spec.pdf", "file_data": "data:application/pdf;base64,JVBE"}
+
+
+def test_chat_and_responses_clients_reach_anthropic_candidates(tmp_path: Path) -> None:
+    ok = (200, sse(message_events({"type": "text", "text": "pong"})))
+    transport = FakeTransport(ok, ok, ok)
+    app = build(tmp_path, transport)
+
+    async def go():
+        async with client(app) as c:
+            chat = await c.post("/v1/chat/completions", json={"model": "main", "messages": [
+                {"role": "system", "content": "be brief"}, {"role": "user", "content": "ping"}]})
+            resp = await c.post("/v1/responses", json={"model": "main", "input": "ping", "instructions": "x"})
+            streamed = await c.post("/v1/chat/completions", json={"model": "main", "stream": True,
+                                                                  "messages": [{"role": "user", "content": "ping"}]})
+            return chat, resp, streamed
+
+    chat, resp, streamed = run(go())
+    assert chat.json()["choices"][0]["message"]["content"] == "pong"
+    assert transport.calls[0].url == f"{BASE}/messages" and transport.calls[0].body["system"] == "be brief"
+    assert resp.json()["output_text"] == "pong" and resp.json()["status"] == "completed"
+    assert streamed.text.rstrip().endswith("data: [DONE]") and "pong" in streamed.text
+
+
+def test_client_gate_refuses_old_clients_only_on_native_claude_routes(tmp_path: Path) -> None:
+    (tmp_path / "baseline.json").write_text(json.dumps({"user_agent": "claude-cli/2.1.300 (external, cli)"}))
+    transport = FakeTransport((200, sse(message_events({"type": "text", "text": "ok"}))))
+    app = build(tmp_path, transport, client_baseline_path=tmp_path / "baseline.json")
+
+    async def go(ua, model="main"):
+        async with client(app) as c:
+            return await c.post("/v1/messages", json=prompt(model), headers={"user-agent": ua})
+
+    refused = run(go("claude-cli/2.1.299 (external, cli)"))
+    assert refused.status_code == 400 and "older than the gateway fingerprint baseline 2.1.300" in refused.text
+    assert transport.calls == []
+    assert run(go("claude-cli/2.1.300 (external, cli)")).status_code == 200
+
+
+def test_quota_and_tos_ladders_and_manual_clear(tmp_path: Path) -> None:
+    store = HealthStore(tmp_path / "rh.json", clock=lambda: 1000.0)
+    quota = from_http(429, b'{"error":{"type":"rate_limit_error","code":"usage_limit_reached","resets_in_seconds":99999}}',
+                      now=1000.0)
+    assert store.mark_failure("codex-gamma-3", quota) == 21600
+    tos = from_http(403, json.dumps({"error": {"code": 403, "status": "PERMISSION_DENIED", "message": "x", "details": [
+        {"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "TOS_VIOLATION"}]}}).encode())
+    store.mark_failure("antigravity-a", tos, channel="antigravity", channel_members=lambda: ["antigravity-b", "codex-x"])
+    assert store.channel_breaker("antigravity")["latched"] is True
+    assert {"antigravity-a", "antigravity-b"} <= set(store.cooldowns()) and "codex-x" not in store.cooldowns()
+    assert store.skip_reason("antigravity-c", channel="antigravity").startswith("channel_breaker_open:antigravity")
+    result = store.clear(["codex-gamma-3"])
+    assert result == {"cleared": ["codex-gamma-3"], "released_channels": []} and store.channel_breaker("antigravity")
+    store.clear(None)
+    assert store.channel_breaker("antigravity") is None and store.cooldowns() == {}
+    schema = json.loads((tmp_path / "rh.json").read_text())["__schema__"]
+    assert isinstance(schema, dict) and schema["version"] == 2
+
+
+def test_compose_worker_command_parses_and_settings_dir_discovers_legacy_files(tmp_path: Path) -> None:
+    import yaml
+
+    from mpgateway.__main__ import SETTINGS_FILES, _build_parser, resolve_settings_paths
+
+    compose = Path(__file__).resolve().parents[2] / "containers" / "compose" / "gateway.compose.yaml"
+    service = next(s for s in yaml.safe_load(compose.read_text())["services"].values()
+                   if "mpgateway" in str(s.get("command")))
+    argv = [part.replace("${CPA_API_BASE:-http://host.docker.internal:8317/v1}", "http://host.docker.internal:8317/v1")
+            .replace("${GATEWAY_WORKER_GENERATION:-auto}", "auto") for part in service["command"][3:]]
+    args = _build_parser().parse_args(argv)
+    assert args.port == 9223 and args.allow_private_upstreams and args.upstream_key_env == "CPA_API_KEY"
+    assert args.worker_generation == "auto" and str(args.data_dir) == "/data"
+    mounted = {Path(v["target"]).name for v in service["volumes"] if isinstance(v, dict)}
+    assert set(SETTINGS_FILES.values()) | {"routes.yaml"} <= mounted
+    (tmp_path / "compaction.json").write_text("{}")
+    paths = resolve_settings_paths(tmp_path, {"subagent_policy_path": tmp_path / "explicit.json"})
+    assert paths["compaction_policy_path"] == tmp_path / "compaction.json"
+    assert paths["subagent_policy_path"] == tmp_path / "explicit.json" and paths["decision_policy_path"] is None
+
+
+def test_runtime_creates_data_tmp_and_random_worker_generation(tmp_path: Path) -> None:
+    first = build(tmp_path / "a", FakeTransport(), worker_generation="auto") if (tmp_path / "a").mkdir() is None else None
+    second = build(tmp_path / "b", FakeTransport(), worker_generation="auto") if (tmp_path / "b").mkdir() is None else None
+    gen_a = first.state.barrier.snapshot().worker_generation
+    gen_b = second.state.barrier.snapshot().worker_generation
+    assert gen_a.startswith("worker-") and gen_a != gen_b and gen_a != "auto"
+    assert (tmp_path / "a" / "data" / "tmp").is_dir()
+
+
+def test_log_records_feed_the_bifrost_row_mapping(tmp_path: Path) -> None:
+    from mpgateway.bifrost_logs import BifrostLogRecord, bifrost_log_row
+
+    class Sink:
+        def __init__(self) -> None:
+            self.records: list[dict] = []
+
+        def submit(self, record: dict) -> bool:
+            self.records.append(dict(record))
+            return True
+
+    sink = Sink()
+    usage = {"input_tokens": 7, "cache_read_input_tokens": 3}
+    transport = FakeTransport((200, sse(message_events({"type": "text", "text": "logged"}, usage=usage))))
+    app = build(tmp_path, transport, log_sink=sink)
+
+    async def go():
+        async with client(app) as c:
+            ok = await c.post("/v1/messages", json=prompt(output_config={"effort": "low"}))
+            bad = await c.post("/v1/messages", json=prompt("unknown-model"))
+            return ok, bad
+
+    ok, bad = run(go())
+    assert ok.status_code == 200 and bad.status_code == 400 and len(sink.records) == 2
+    success = sink.records[0]
+    assert success["status"] == "success" and success["upstream_model_id"] == "claude-api/alpha-1"
+    assert success["prompt_tokens"] == 7 and success["cache_read_tokens"] == 3 and "cost" not in success
+    assert success["metadata_effort"]["upstream_effort"] == "low"
+    row = bifrost_log_row(BifrostLogRecord.from_legacy(success))
+    assert "logged" in json.dumps(row, default=str)
+    assert sink.records[1]["status"] == "error"
+    assert sink.records[1]["metadata"]["route_failure_classification"] == "fatal"
+
+
+def test_runtime_mounts_plugin_perf_release_and_bridge_routes(tmp_path: Path) -> None:
+    policy = {"version": 1, "enabled": True, "mode": "follow_main", "subagent_pool_routes": ["backup"],
+              "route_by_main": {"main": "backup"}, "fallback_when_main_unknown": "backup", "cap_explicit_model": True,
+              "tier_order": ["backup", "main"]}
+    (tmp_path / "subagent-policy.json").write_text(json.dumps(policy))
+    app = build(tmp_path, FakeTransport(), settings_dir=tmp_path)
+    assert app.state.plugins is not None and app.state.plugins.subagent_policy_loader is not None
+
+    async def go():
+        async with client(app) as c:
+            replies = {path: await c.get(path) for path in ("/__perf", "/__lifecycle/status", "/v1/models")}
+            replies["bridge"] = await c.post("/api/auto-mode-bridge", content=b"{}")
+            return (await c.get("/__routes")).json(), replies
+
+    view, replies = run(go())
+    assert "subagent_policy" in view and "automode" in view
+    assert all(reply.status_code != 404 for reply in replies.values()), {k: v.status_code for k, v in replies.items()}
+
+
+def test_compaction_request_too_long_is_split_and_reattached(tmp_path: Path) -> None:
+    from mpgateway.recovery import locate, safe_cuts
+
+    history = [
+        {"role": "user", "content": "start " + "x" * 400},
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "Read", "input": {}}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "y" * 400}]},
+        {"role": "assistant", "content": "noted"},
+        {"role": "user", "content": "more " + "z" * 400},
+        {"role": "assistant", "content": "ok"},
+    ]
+    assert safe_cuts(history) == [4], "never cut inside the t1 exchange"
+    directive = {"role": "user", "content": "Summarize the conversation."}
+    too_long = error_body("invalid_request_error", "prompt is too long: 2000 tokens > 1000 maximum")
+    transport = FakeTransport((400, too_long),
+                              (200, sse(message_events({"type": "text", "text": "SUMMARY"}))),
+                              (200, sse(message_events({"type": "text", "text": "FINAL"}))))
+    app = build(tmp_path, transport)
+    body = {"model": "main", "max_tokens": 64, "stream": True, "messages": [*history, directive]}
+    headers = {"x-claude-code-request-class": "compaction", "x-claude-code-session-id": "s-compact"}
+
+    async def go():
+        async with client(app) as c:
+            return await c.post("/v1/messages", json=body, headers=headers)
+
+    reply = run(go())
+    assert reply.status_code == 200 and b"FINAL" in reply.content and len(transport.calls) == 3
+    second, third = transport.calls[1].body["messages"], transport.calls[2].body["messages"]
+    assert len(second) == 5 and second[-1]["content"] == "Summarize the conversation."
+    assert third[0] == {"role": "user", "content": [{"type": "text", "text": "SUMMARY"}]}
+    assert len(third) == 4 and third[1]["content"].startswith("more ")
+    from mpgateway.failures import from_http as parse
+    assert locate(history, [2, 4], parse(400, too_long))[1] == "located"
+    assert app.state.health.cooldowns() == {}
+
+
+def test_cross_dialect_streams_are_translated_event_by_event(tmp_path: Path) -> None:
+    from mpgateway.routing import InboundRequest
+
+    events = message_events({"type": "text", "text": "Hel"}, {"type": "tool_use", "id": "toolu_1", "name": "run",
+                                                             "input": {"cmd": "ls"}}, stop="tool_use",
+                            usage={"input_tokens": 5, "cache_read_input_tokens": 2})
+    first_text = next(i for i, (name, _) in enumerate(events) if name == "content_block_delta")
+
+    async def go():
+        gate = asyncio.Event()
+
+        def staged(_req):
+            async def gen():
+                yield sse(events[:first_text + 1])
+                await asyncio.wait_for(gate.wait(), 5)
+                yield sse(events[first_text + 1:])
+            return gen()
+
+        transport = FakeTransport(staged, (200, sse(events)))
+        app = build(tmp_path, transport)
+        runner = app.state.runner
+
+        def inbound(dialect: str, path: str, payload: dict) -> InboundRequest:
+            from mpgateway.dialects import chat_request_to_anthropic, responses_request_to_anthropic
+            body = chat_request_to_anthropic(payload) if dialect == "openai" else responses_request_to_anthropic(payload)
+            return InboundRequest(path=path, payload=body, headers={}, body_bytes=10, client_model="main",
+                                  routing_model="main", stream=True, client_dialect=dialect, client_payload=payload)
+
+        outcome = await runner.run(inbound("openai", "/v1/chat/completions",
+                                           {"model": "main", "stream": True, "messages": [{"role": "user", "content": "hi"}]}))
+        seen = b""
+        async for chunk in outcome.stream:
+            seen += chunk
+            if b'"content":"Hel"' in seen and not gate.is_set():
+                assert b"[DONE]" not in seen, "the first token arrives before the upstream finishes"
+                gate.set()
+        responses = await runner.run(inbound("responses", "/v1/responses", {"model": "main", "stream": True, "input": "hi"}))
+        text = b"".join([chunk async for chunk in responses.stream]).decode()
+        return gate.is_set(), seen, text
+
+    released, chat, responses = run(go())
+    assert released and chat.rstrip().endswith(b"data: [DONE]")
+    assert b'"tool_calls":[{"index":0,"id":"toolu_1"' in chat and b'"finish_reason":"tool_calls"' in chat
+    assert b'"prompt_tokens":7' in chat and b'"cached_tokens":2' in chat
+    assert "response.output_text.delta" in responses and "response.function_call_arguments.done" in responses
+    assert "response.completed" in responses.rstrip().split("\n")[-1]

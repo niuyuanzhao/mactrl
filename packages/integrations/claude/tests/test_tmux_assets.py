@@ -1,0 +1,802 @@
+"""Isolated tests for the packaged main tmux.conf, battery status script, and claude-select launcher.
+
+Every tmux server here runs on a private `-L mp-test-<random>` socket inside a private
+TMUX_TMPDIR with a throwaway HOME. MP_PYTHON and pbcopy are recorders, bell pushes go to
+an ephemeral loopback stub, and nothing touches a live tmux server, the macOS clipboard,
+or workspace ports.
+"""
+
+from __future__ import annotations
+
+import base64
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field
+import fcntl
+import http.server
+import os
+from pathlib import Path
+import pty
+import re
+import secrets
+import shutil
+import struct
+import subprocess
+import tempfile
+import termios
+import threading
+import time
+from typing import Any
+import urllib.parse
+
+import pytest
+
+from mpclaude.tmux_server import DEFAULT_TMUX_BIN, main_config_path
+
+CONF = main_config_path()
+ASSETS = CONF.parent
+SHIM = ASSETS / "claude-select"
+BATTERY = ASSETS / "tmux-status-battery.sh"
+PACKAGE_ROOT = ASSETS.parent.parent
+TMUX = shutil.which("tmux") or DEFAULT_TMUX_BIN
+CFGCHECK_SUFFIX = "_mpcfgcheck"
+SHELLS = [shell for shell in ("/bin/sh", "/bin/zsh") if os.access(shell, os.X_OK)]
+US = "\x1f"
+BATTERY_JOB = '#[range=user|redraw]#("$MP_TMUX_DIR/tmux-status-battery.sh")#[norange,default]'
+# Never reached: every test server points bell pushes at a closed discard port
+# before any window exists, so the built-in workspace default is never contacted.
+SAFE_BELL_URL = "http://127.0.0.1:9/api/push/bell"
+
+needs_tmux = pytest.mark.skipif(not os.access(TMUX, os.X_OK), reason="tmux executable not available")
+
+_RECORDER = """#!/bin/sh
+f="$MP_TEST_RECORDS/$$.rec"
+{
+  printf 'argv'
+  for a in "$@"; do printf '\\037%s' "$a"; done
+  printf '\\n'
+  printf 'socket\\037%s\\n' "${CLAUDE_SELECT_SOCKET_PATH-<unset>}"
+  printf 'pythonpath\\037%s\\n' "${PYTHONPATH-<unset>}"
+} > "$f.tmp" && mv "$f.tmp" "$f"
+exit "${MP_TEST_EXIT:-0}"
+"""
+
+_PBCOPY = """#!/bin/sh
+cat > "$MP_TEST_CLIP.tmp" && mv "$MP_TEST_CLIP.tmp" "$MP_TEST_CLIP"
+"""
+
+
+def _wait_for(predicate: Callable[[], Any], *, what: str, timeout: float = 10.0) -> Any:
+    deadline = time.monotonic() + timeout
+    while True:
+        value = predicate()
+        if value:
+            return value
+        if time.monotonic() > deadline:
+            raise AssertionError(f"timed out waiting for {what}")
+        time.sleep(0.02)
+
+
+def _write_exec(path: Path, text: str) -> Path:
+    path.write_text(text, encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+@dataclass
+class Server:
+    box: Sandbox
+    name: str
+    env: dict[str, str]
+    pid: int | None = None
+
+    def tmux(self, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+        result = subprocess.run(
+            [TMUX, "-L", self.name, *args],
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if check and result.returncode != 0:
+            raise AssertionError(f"tmux {args!r} failed ({result.returncode}): {result.stderr}")
+        return result
+
+    def out(self, *args: str) -> str:
+        return self.tmux(*args).stdout.rstrip("\n")
+
+    def note_pid(self) -> None:
+        self.pid = int(self.out("display-message", "-p", "#{pid}"))
+
+    @property
+    def socket_path(self) -> str:
+        return self.out("display-message", "-p", "#{socket_path}")
+
+    def kill(self) -> None:
+        self.tmux("kill-server", check=False)
+        if self.pid is None:
+            return
+
+        def gone() -> bool:
+            try:
+                os.kill(self.pid, 0)
+            except ProcessLookupError:
+                return True
+            return False
+
+        _wait_for(gone, what=f"tmux server {self.pid} to exit", timeout=5.0)
+
+
+@dataclass
+class PtyClient:
+    proc: subprocess.Popen[bytes]
+    master: int
+    name: str = ""
+    _buf: bytearray = field(default_factory=bytearray)
+    _lock: threading.Lock = field(default_factory=threading.Lock)
+    _reader: threading.Thread | None = None
+    _last_click: float = float("-inf")
+
+    def start_reader(self) -> None:
+        self._reader = threading.Thread(target=self._drain, daemon=True)
+        self._reader.start()
+
+    def _drain(self) -> None:
+        while True:
+            try:
+                chunk = os.read(self.master, 65536)
+            except OSError:
+                return
+            if not chunk:
+                return
+            with self._lock:
+                self._buf.extend(chunk)
+
+    def output(self) -> bytes:
+        with self._lock:
+            return bytes(self._buf)
+
+    def write(self, data: bytes) -> None:
+        os.write(self.master, data)
+
+    def click(self, x: int, y: int) -> None:
+        # SGR mouse press + release of button 1 at 1-based column x, row y. tmux reports a
+        # press within its fixed 300 ms double-click window as SecondClick1 rather than
+        # MouseDown1, so consecutive clicks are spaced beyond it.
+        pause = self._last_click + 0.5 - time.monotonic()
+        if pause > 0:
+            time.sleep(pause)
+        self.write(f"\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m".encode("ascii"))
+        self._last_click = time.monotonic()
+
+    def close(self) -> None:
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(timeout=5)
+        if self._reader is not None:
+            self._reader.join(timeout=5)
+        os.close(self.master)
+
+
+class Sandbox:
+    """Short private root under /tmp: tmux socket paths must stay below the 104-byte sun_path limit."""
+
+    def __init__(self) -> None:
+        self.root = Path(tempfile.mkdtemp(prefix="mpt-", dir="/tmp")).resolve()
+        self.home = self.root / "home"
+        self.bin = self.root / "bin"
+        self.records_dir = self.root / "records"
+        for directory in (self.home, self.bin, self.records_dir):
+            directory.mkdir()
+        self.python = _write_exec(self.bin / "fake-python", _RECORDER)
+        _write_exec(self.bin / "pbcopy", _PBCOPY)
+        self.clip = self.root / "clip.txt"
+        self.servers: list[Server] = []
+        self.clients: list[PtyClient] = []
+        self.env = {
+            "HOME": str(self.home),
+            "PATH": f"{self.bin}:{Path(TMUX).parent}:/usr/bin:/bin:/usr/sbin:/sbin",
+            "LANG": "en_US.UTF-8",
+            "LC_CTYPE": "en_US.UTF-8",
+            "SHELL": "/bin/sh",
+            "TERM": "xterm-256color",
+            "TMPDIR": str(self.root),
+            "TMUX_TMPDIR": str(self.root),
+            "MP_PYTHON": str(self.python),
+            "MP_TEST_RECORDS": str(self.records_dir),
+            "MP_TEST_CLIP": str(self.clip),
+        }
+
+    def server(self, *, cfgcheck: bool, shell: str = "/bin/sh") -> Server:
+        name = f"mp-test-{secrets.token_hex(4)}{CFGCHECK_SUFFIX if cfgcheck else ''}"
+        server = Server(self, name, dict(self.env, SHELL=shell))
+        self.servers.append(server)
+        return server
+
+    def start(self, config: Path, *, cfgcheck: bool, shell: str = "/bin/sh") -> Server:
+        server = self.server(cfgcheck=cfgcheck, shell=shell)
+        started = server.tmux(
+            "-f", str(config),
+            "new-session", "-d", "-s", "code", "-n", "menu", "-x", "120", "-y", "30", "sleep 600",
+            check=False,
+        )
+        assert (started.returncode, started.stdout, started.stderr) == (0, "", "")
+        server.note_pid()
+        server.tmux("set-option", "-g", "@mp_bell_url", SAFE_BELL_URL)
+        return server
+
+    def attach(self, server: Server, session: str, *, rows: int = 30, cols: int = 120) -> PtyClient:
+        master, slave = pty.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+        try:
+            proc = subprocess.Popen(
+                [TMUX, "-L", server.name, "attach-session", "-t", f"={session}"],
+                stdin=slave,
+                stdout=slave,
+                stderr=slave,
+                env=server.env,
+                start_new_session=True,
+            )
+        finally:
+            os.close(slave)
+        client = PtyClient(proc, master)
+        self.clients.append(client)
+        client.start_reader()
+        client.name = _wait_for(
+            lambda: server.out("list-clients", "-F", "#{client_name}"),
+            what="the pty client to attach",
+        )
+        return client
+
+    def records(self) -> list[dict[str, Any]]:
+        found: list[dict[str, Any]] = []
+        for path in self.records_dir.glob("*.rec"):
+            fields: dict[str, Any] = {}
+            for line in path.read_text(encoding="utf-8").splitlines():
+                key, *rest = line.split(US)
+                fields[key] = rest if key == "argv" else US.join(rest)
+            found.append(fields)
+        return found
+
+    def take_records(self) -> list[dict[str, Any]]:
+        found = self.records()
+        for path in self.records_dir.glob("*.rec"):
+            path.unlink()
+        return found
+
+    def wait_record(self, predicate: Callable[[dict[str, Any]], bool], *, count: int = 1, what: str) -> list[dict[str, Any]]:
+        return _wait_for(
+            lambda: (hits := [r for r in self.records() if predicate(r)]) and len(hits) >= count and hits,
+            what=what,
+        )
+
+    def close(self) -> None:
+        try:
+            for client in self.clients:
+                client.close()
+            for server in self.servers:
+                server.kill()
+        finally:
+            shutil.rmtree(self.root, ignore_errors=True)
+
+
+@pytest.fixture
+def sandbox() -> Iterator[Sandbox]:
+    box = Sandbox()
+    try:
+        yield box
+    finally:
+        box.close()
+
+
+@dataclass
+class BellEndpoint:
+    port: int
+    requests: list[tuple[str, str, str, str]]
+
+
+@pytest.fixture
+def bell_endpoint() -> Iterator[BellEndpoint]:
+    requests: list[tuple[str, str, str, str]] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or 0)
+            body = self.rfile.read(length).decode("utf-8")
+            requests.append((self.command, self.path, self.headers.get("Content-Type", ""), body))
+            self.send_response(204)
+            self.end_headers()
+
+        def do_GET(self) -> None:
+            requests.append((self.command, self.path, "", ""))
+            self.send_response(405)
+            self.end_headers()
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = httpd.server_address[1]
+    assert not 8850 <= port <= 8860
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield BellEndpoint(port, requests)
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=5)
+
+
+def _hooks(text: str) -> dict[str, str]:
+    hooks: dict[str, str] = {}
+    for line in text.splitlines():
+        name, sep, value = line.partition(" ")
+        if sep:
+            hooks[name] = value
+    return hooks
+
+
+# --- claude-select launcher ---
+
+
+def test_launcher_passes_argv_through_and_prefixes_pythonpath(sandbox: Sandbox) -> None:
+    marker = sandbox.root / "injected"
+    args = ["--popup", "/dev/ttys001", "client name", "q\"'`", f"$(touch {marker})", "", "--watch", "123"]
+
+    result = subprocess.run(
+        [str(SHIM), *args],
+        env=dict(sandbox.env, PYTHONPATH="/opt/example/site"),
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    (record,) = sandbox.take_records()
+    assert record["argv"] == ["-B", "-P", "-m", "mpclaude", *args]
+    assert record["pythonpath"] == f"{PACKAGE_ROOT}:/opt/example/site"
+    assert not marker.exists()
+
+    # exec semantics: the interpreter's exit status is the launcher's exit status,
+    # and without an inherited PYTHONPATH the package root is the whole value.
+    failed = subprocess.run(
+        [str(SHIM), "--close-popup"],
+        env=dict(sandbox.env, MP_TEST_EXIT="7"),
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert failed.returncode == 7
+    (record,) = sandbox.take_records()
+    assert record["argv"] == ["-B", "-P", "-m", "mpclaude", "--close-popup"]
+    assert record["pythonpath"] == str(PACKAGE_ROOT)
+
+
+def test_launcher_resolves_package_root_in_installed_layout_and_through_symlinks(sandbox: Sandbox) -> None:
+    libexec = sandbox.root / "libexec"
+    assets = libexec / "mpclaude" / "assets"
+    assets.mkdir(parents=True)
+    installed = assets / "claude-select"
+    shutil.copy2(SHIM, installed)
+    links = sandbox.root / "links"
+    links.mkdir()
+    (links / "absolute").symlink_to(installed)
+    (links / "relative").symlink_to(os.path.relpath(installed, links))
+    (links / "chained").symlink_to("relative")
+
+    for entry in (installed, links / "absolute", links / "relative", links / "chained"):
+        result = subprocess.run([str(entry), "--sync"], env=sandbox.env, capture_output=True, text=True, timeout=10)
+        assert result.returncode == 0, result.stderr
+        (record,) = sandbox.take_records()
+        assert record["argv"] == ["-B", "-P", "-m", "mpclaude", "--sync"]
+        assert record["pythonpath"] == str(libexec)
+
+
+def test_launcher_falls_back_to_python3_on_path_without_mp_python(sandbox: Sandbox) -> None:
+    fallback = sandbox.root / "fallback"
+    fallback.mkdir()
+    shutil.copy2(sandbox.python, fallback / "python3")
+    env = {key: value for key, value in sandbox.env.items() if key != "MP_PYTHON"}
+    env["PATH"] = f"{fallback}:{env['PATH']}"
+    env["MP_PLATFORM_PYTHON"] = str(sandbox.root / "no-such-platform-python")
+
+    result = subprocess.run([str(SHIM), "--toggle-shell", "c1"], env=env, capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr
+    (record,) = sandbox.take_records()
+    assert record["argv"] == ["-B", "-P", "-m", "mpclaude", "--toggle-shell", "c1"]
+
+    # When the platform python exists and MP_PYTHON is unset, it wins over PATH python3.
+    platform_py = sandbox.root / "platform-python"
+    shutil.copy2(sandbox.python, platform_py)
+    env["MP_PLATFORM_PYTHON"] = str(platform_py)
+    env["PATH"] = "/usr/bin:/bin"
+    result = subprocess.run([str(SHIM), "--sync"], env=env, capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr
+    (record,) = sandbox.take_records()
+    assert record["argv"] == ["-B", "-P", "-m", "mpclaude", "--sync"]
+
+
+    # Stale MP_PYTHON (deleted after a CPython upgrade) falls back to platform_py instead of failing ENOENT.
+    env["MP_PYTHON"] = str(sandbox.root / "deleted-old-cpython")
+    result = subprocess.run([str(SHIM), "--sync"], env=env, capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr
+    (record,) = sandbox.take_records()
+    assert record["argv"] == ["-B", "-P", "-m", "mpclaude", "--sync"]
+
+
+def test_assets_are_executable_ascii_commented_and_free_of_personal_paths() -> None:
+    for script in (SHIM, BATTERY):
+        assert script.stat().st_mode & 0o777 == 0o755
+        text = script.read_text(encoding="utf-8")
+        assert text.startswith("#!/bin/sh\n")
+        assert text.isascii()
+    assert "/opt/homebrew/opt/macos-platform/" not in SHIM.read_text(encoding="utf-8")
+    for path in (CONF, SHIM, BATTERY):
+        text = path.read_text(encoding="utf-8")
+        assert "/Users/" not in text
+        assert "macosconfigs" not in text.lower()
+        for line in text.splitlines():
+            if line.lstrip().startswith("#"):
+                assert line.isascii(), line
+
+
+# --- battery status script ---
+
+_AC = "Now drawing from 'AC Power'\n"
+_BATT = "Now drawing from 'Battery Power'\n"
+
+
+def _cell(bg: str, sym: str, pct: int) -> str:
+    return f"#[bg={bg}]#[fg=colour231]#[bold] {sym} {pct:3d}% "
+
+
+def _line(rest: str) -> str:
+    return f" -InternalBattery-0 (id=4242)\t{rest} present: true\n"
+
+
+@pytest.mark.parametrize(
+    ("pmset", "expected"),
+    [
+        pytest.param(_AC + _line("57%; charging; 1:23 remaining"), _cell("colour28", "+", 57), id="charging"),
+        pytest.param(_AC + _line("99%; finishing charge; 0:05 remaining"), _cell("colour28", "+", 99), id="finishing-charge"),
+        pytest.param(_AC + _line("100%; charged; 0:00 remaining"), _cell("colour28", "=", 100), id="charged"),
+        pytest.param(_AC + _line("80%; Not Charging; (no estimate)"), _cell("colour28", "=", 80), id="not-charging"),
+        pytest.param(_AC + _line("78%; AC attached; not charging"), _cell("colour28", "=", 78), id="ac-attached-not-charging"),
+        pytest.param(_AC + _line("5%; charging; 3:00 remaining"), _cell("colour28", "+", 5), id="low-on-ac-stays-green"),
+        pytest.param(_BATT + _line("15%; discharging; 1:00 remaining"), _cell("colour130", "-", 15), id="discharging-15"),
+        pytest.param(_BATT + _line("5%; discharging; 0:10 remaining"), _cell("colour196", "-", 5), id="discharging-5"),
+        pytest.param(_BATT + _line("21%; discharging; 2:00 remaining"), _cell("colour28", "-", 21), id="discharging-21"),
+        pytest.param(_BATT + _line("20%; discharging; 1:50 remaining"), _cell("colour130", "-", 20), id="discharging-20"),
+        pytest.param(_BATT + _line("11%; discharging; 1:00 remaining"), _cell("colour130", "-", 11), id="discharging-11"),
+        pytest.param(_BATT + _line("10%; discharging; 0:50 remaining"), _cell("colour196", "-", 10), id="discharging-10"),
+        pytest.param(_AC, " " * 8, id="desktop-without-battery"),
+        pytest.param("", " " * 8, id="empty-pmset-output"),
+    ],
+)
+def test_battery_script_renders_exact_eight_column_cells(tmp_path: Path, pmset: str, expected: str) -> None:
+    fixture = tmp_path / "pmset.txt"
+    fixture.write_text(pmset, encoding="utf-8")
+    result = subprocess.run(
+        [str(BATTERY), str(fixture)],
+        env={"PATH": "/usr/bin:/bin", "LANG": "C"},
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert (result.returncode, result.stderr) == (0, "")
+    assert result.stdout == expected
+    assert len(re.sub(r"#\[[^\]]*\]", "", result.stdout)) == 8
+
+
+# --- tmux.conf on throwaway servers ---
+
+
+@needs_tmux
+def test_conf_sources_with_zero_output_and_is_idempotent(sandbox: Sandbox, tmp_path: Path) -> None:
+    server = sandbox.server(cfgcheck=True)
+    first = server.tmux(
+        "-f", "/dev/null", "new-session", "-d", "-s", "code", "sleep 600", ";", "source-file", str(CONF),
+        check=False,
+    )
+    assert (first.returncode, first.stdout, first.stderr) == (0, "", "")
+    server.note_pid()
+
+    def state() -> list[str]:
+        return [
+            server.out("show-options", "-g"),
+            server.out("show-options", "-gw"),
+            server.out("show-options", "-s"),
+            server.out("show-hooks", "-g"),
+            server.out("show-hooks", "-gw"),
+            server.out("list-keys"),
+        ]
+
+    snapshot = state()
+    again = server.tmux("source-file", str(CONF), check=False)
+    assert (again.returncode, again.stdout, again.stderr) == (0, "", "")
+    assert state() == snapshot
+
+    # Negative control: the same check reports a broken file.
+    broken = tmp_path / "broken.conf"
+    broken.write_text("set -g no-such-option on\n", encoding="utf-8")
+    bad = server.tmux("source-file", str(broken), check=False)
+    assert bad.returncode != 0 or bad.stdout or bad.stderr
+
+
+@needs_tmux
+def test_conf_options_hooks_and_bindings(sandbox: Sandbox) -> None:
+    server = sandbox.start(CONF, cfgcheck=True)
+    flags = {"g": "-gv", "s": "-sv", "w": "-gwv"}
+    expected = {
+        ("g", "mouse"): "on",
+        ("g", "history-limit"): "100000",
+        ("g", "window-size"): "latest",
+        ("s", "escape-time"): "10",
+        ("w", "mode-keys"): "vi",
+        ("s", "set-clipboard"): "on",
+        ("w", "monitor-bell"): "on",
+        ("g", "bell-action"): "any",
+        ("g", "visual-bell"): "both",
+        ("g", "status"): "2",
+        ("g", "status-position"): "bottom",
+        ("g", "status-justify"): "left",
+        ("w", "automatic-rename"): "off",
+        ("w", "window-status-style"): "bg=colour236,fg=colour250",
+        ("w", "window-status-current-style"): "bg=colour24,fg=colour231,bold",
+        ("w", "window-status-bell-style"): "bg=colour196,fg=colour231,bold",
+        ("w", "window-status-separator"): "",
+        ("g", "base-index"): "1",
+        ("g", "@mcfg_select"): str(SHIM),
+    }
+    for (scope, name), value in expected.items():
+        assert server.out("show-options", flags[scope], name) == value, name
+    assert server.out("show-environment", "-g", "MP_TMUX_DIR") == f"MP_TMUX_DIR={ASSETS}"
+    assert server.out("show-environment", "-g", "MENU_REFRESH").startswith("MENU_REFRESH=run -b -t =code: ")
+
+    inactive = server.out("show-options", "-gwv", "window-status-format")
+    active = server.out("show-options", "-gwv", "window-status-current-format")
+    assert "#{p2:window_index}:#{?#{@i0},#{@i0},#{p4:#{=4:window_name}}} " in inactive
+    assert "#{p2:window_index}:#{?#{@a0},#{@a0},#{p4:#{=4:window_name}}} " in active
+    assert inactive.startswith("#{?#{==:#{@launcher},1},#[bg=colour23]#[fg=colour231] ⌂ 菜单 #[default],")
+
+    row0 = server.out("show-options", "-gv", "status-format[0]")
+    assert row0.startswith("#[range=user|menu,bg=colour208,fg=colour16,bold] ⌂ 菜单 #[norange,default]")
+    assert row0.endswith("#[range=user|redraw,bg=colour28,fg=colour231,bold] ↻ 重绘 #[norange,default]")
+    assert "#{T:window-status-format}" in row0 and "#{T:window-status-current-format}" in row0
+    row1 = server.out("show-options", "-gv", "status-format[1]")
+    assert "#{?#{@i1},#{@i1},#{p4:}}" in row1 and "#{?#{@a1},#{@a1},#{p4:}}" in row1
+    assert "#{?window_bell_flag,🔔  ,    }" in row1
+    shell_row0 = server.out("show-options", "-gv", "@cs_shell_row0")
+    assert shell_row0.startswith("#[fill=colour235]#[range=user|back,bg=colour24,fg=colour231,bold] ▾ 收起 Shell ")
+    shell_row1 = server.out("show-options", "-gv", "@cs_shell_row1")
+    assert shell_row1.startswith("#[fill=colour235]#[range=user|back,bg=colour24,fg=colour153]   Ctrl-B s   ")
+    for value in (row1, shell_row1):
+        # Rules 1-4 of the battery cell: unstyled range, no % in #(), no #{pN:} padding,
+        # and a literal $MP_TMUX_DIR left for the job shell.
+        assert value.endswith(BATTERY_JOB)
+        assert "%" not in value
+        assert "#{p8:" not in value
+
+    hooks = _hooks(server.out("show-hooks", "-g")) | _hooks(server.out("show-hooks", "-gw"))
+    assert hooks["pane-set-clipboard[0]"] == 'run-shell -b "tmux -S #{q:socket_path} save-buffer - | pbcopy"'
+    for name in ("window-linked[0]", "window-unlinked[0]", "alert-bell[0]", "session-window-changed[0]"):
+        assert hooks[name].startswith('if-shell -F "#{==:#{hook_session_name},code}" "run -b -t =code: '), name
+        assert "trigger(f12)" in hooks[name] and "--max-time 1" in hooks[name]
+    assert "#{m/r:(^|;)#{hook_window};," in hooks["window-renamed[0]"] and "trigger(f12)" in hooks["window-renamed[0]"]
+    assert "#{q:@mcfg_select} --close-popup" in hooks["session-window-changed[1]"]
+    bell = hooks["alert-bell[1]"]
+    for fragment in (
+        "#{==:#{hook_session_name},code}",
+        "#{E:@mp_bell_url_ok}",
+        "curl -sS -m 12 -X POST --data-urlencode w=#{q:window_name} --data-urlencode p=#{q:@proj} --data-urlencode s=#{q:@sid} ",
+        "http://127.0.0.1:8850/api/push/bell",
+        "#{q:@mp_bell_url}",
+    ):
+        assert fragment in bell
+    assert " -G " not in bell
+    assert sorted(name for name in hooks if name.startswith(("alert-bell[", "session-window-changed["))) == [
+        "alert-bell[0]",
+        "alert-bell[1]",
+        "session-window-changed[0]",
+        "session-window-changed[1]",
+    ]
+
+    def key(table: str, name: str) -> str:
+        return server.out("list-keys", "-T", table, name)
+
+    launcher = "CLAUDE_SELECT_SOCKET_PATH=#{q:socket_path} #{q:@mcfg_select}"
+    status_click = key("root", "MouseDown1Status")
+    for fragment in (
+        "#{==:#{mouse_status_range},menu}",
+        f"{launcher} --popup #{{q:client_name}}",
+        "#{==:#{mouse_status_range},back}",
+        f"{launcher} --shell-back #{{q:client_name}}",
+        "#{==:#{mouse_status_range},redraw}",
+        "refresh-client",
+        "select-window -t =",
+    ):
+        assert fragment in status_click
+    assert "refresh-client" in key("prefix", "r") and "↻ print" in key("prefix", "r")
+    assert f"{launcher} --popup #{{q:client_name}}" in key("prefix", "p")
+    assert f"{launcher} --popup #{{q:client_name}}" in key("prefix", "0")
+    assert f"{launcher} --toggle-shell #{{q:client_name}}" in key("prefix", "s")
+
+
+@needs_tmux
+def test_bell_url_override_accepts_only_loopback_http_targets(sandbox: Sandbox) -> None:
+    server = sandbox.start(CONF, cfgcheck=True)
+    server.tmux("set-option", "-gu", "@mp_bell_url")
+    assert server.out("display-message", "-p", "#{E:@mp_bell_url_ok}") == "1"
+    cases = {
+        "http://127.0.0.1:9123/api/push/bell": "1",
+        "http://127.0.0.1:9123": "1",
+        "http://127.0.0.1:1@localhost:9123/api/push/bell": "0",
+        "http://localhost:9123/api/push/bell": "0",
+        "http://127.0.0.10:9123/api/push/bell": "0",
+        "http://192.168.1.2:9123/api/push/bell": "0",
+        "https://127.0.0.1:9123/api/push/bell": "0",
+        "http://127.0.0.1:/api/push/bell": "0",
+        "http://127.0.0.1:9123/a b": "0",
+        "http://127.0.0.1:9123/$(id)": "0",
+        "http://127.0.0.1:9123/x?y=1": "0",
+    }
+    for url, ok in cases.items():
+        server.tmux("set-option", "-g", "@mp_bell_url", url)
+        assert server.out("display-message", "-p", "#{E:@mp_bell_url_ok}") == ok, url
+
+
+@needs_tmux
+@pytest.mark.parametrize("shell", SHELLS)
+def test_bell_push_posts_escaped_window_data_only_from_code_to_loopback(
+    sandbox: Sandbox, bell_endpoint: BellEndpoint, shell: str
+) -> None:
+    server = sandbox.start(CONF, cfgcheck=True, shell=shell)
+    server.tmux("new-session", "-d", "-s", "shell", "-x", "120", "-y", "30", "sleep 600")
+    url = f"http://127.0.0.1:{bell_endpoint.port}/api/push/bell"
+
+    def ring(session: str, name: str, proj: str | None = None, sid: str | None = None) -> None:
+        target = server.out(
+            "new-window", "-d", "-P", "-F", "#{session_name}:#{window_index}",
+            "-t", f"{session}:", "-n", name, "read line; printf '\\a'; sleep 600",
+        )
+        if proj is not None:
+            server.tmux("set-option", "-w", "-t", target, "@proj", proj)
+        if sid is not None:
+            server.tmux("set-option", "-w", "-t", target, "@sid", sid)
+        server.tmux("send-keys", "-t", target, "Enter")
+        _wait_for(
+            lambda: server.out("display-message", "-p", "-t", target, "#{window_bell_flag}") == "1",
+            what=f"bell on {target}",
+        )
+
+    # A userinfo trick that a loose check would deliver to the stub is refused.
+    server.tmux("set-option", "-g", "@mp_bell_url", f"http://127.0.0.1:1@localhost:{bell_endpoint.port}/api/push/bell")
+    ring("code", "refused")
+    # A valid target, but the standalone shell session never pushes.
+    server.tmux("set-option", "-g", "@mp_bell_url", url)
+    ring("shell", "shell-bell")
+
+    root = sandbox.root
+    name = f"win \"q\" 's' $(touch {root}/m1) 中文"
+    proj = f"{root}/proj a $(touch {root}/m2)"
+    sid = f"sid;`touch {root}/m3`"
+    ring("code", name, proj, sid)
+
+    _wait_for(lambda: bell_endpoint.requests, what="the bell push")
+    time.sleep(0.5)  # anything the earlier bells had sent would have arrived by now
+    assert len(bell_endpoint.requests) == 1
+    method, path, content_type, body = bell_endpoint.requests[0]
+    assert (method, path) == ("POST", "/api/push/bell")
+    assert content_type == "application/x-www-form-urlencoded"
+    assert urllib.parse.parse_qs(body, keep_blank_values=True, strict_parsing=True) == {
+        "w": [name],
+        "p": [proj],
+        "s": [sid],
+    }
+    assert not any((root / marker).exists() for marker in ("m1", "m2", "m3"))
+
+
+@needs_tmux
+def test_pane_set_clipboard_hook_copies_through_the_running_socket(sandbox: Sandbox) -> None:
+    server = sandbox.start(CONF, cfgcheck=True)
+    payload = "line one\nline two 你好 $(x)"
+    encoded = base64.b64encode(payload.encode("utf-8")).decode("ascii")
+    server.tmux("new-window", "-d", "-t", "code:", "-n", "clip", f"printf '\\033]52;c;{encoded}\\007'; sleep 600")
+    _wait_for(sandbox.clip.exists, what="pbcopy to receive the OSC 52 buffer")
+    assert sandbox.clip.read_text(encoding="utf-8") == payload
+
+
+@needs_tmux
+@pytest.mark.parametrize("shell", SHELLS)
+def test_server_starts_one_watcher_and_cfgcheck_sockets_skip_it(sandbox: Sandbox, shell: str) -> None:
+    server = sandbox.start(CONF, cfgcheck=False, shell=shell)
+    socket_path = server.socket_path
+
+    def is_watch(record: dict[str, Any]) -> bool:
+        return record["argv"][4:5] == ["--watch"]
+
+    (watch,) = sandbox.wait_record(is_watch, what="the title watcher")
+    assert watch["argv"] == ["-B", "-P", "-m", "mpclaude", "--watch", str(server.pid)]
+    assert watch["socket"] == socket_path
+    assert watch["pythonpath"] == str(PACKAGE_ROOT)
+
+    check = sandbox.start(CONF, cfgcheck=True, shell=shell)
+    check_path = check.socket_path
+    # Positive control through the same launcher: a window switch in code closes the popup.
+    check.tmux("new-window", "-t", "code:", "sleep 600")
+    sandbox.wait_record(
+        lambda r: r["argv"][4:] == ["--close-popup"] and r["socket"] == check_path,
+        what="--close-popup from the cfgcheck server",
+    )
+    watchers = [r for r in sandbox.records() if is_watch(r)]
+    assert [r["socket"] for r in watchers] == [socket_path]
+
+
+@needs_tmux
+def test_resourcing_upgrades_an_existing_shell_session_in_place(sandbox: Sandbox) -> None:
+    server = sandbox.start(CONF, cfgcheck=True)
+    server.tmux("new-session", "-d", "-s", "shell", "sleep 600")
+    assert server.out("show-options", "-qv", "-t", "=shell:", "status") == ""
+    again = server.tmux("source-file", str(CONF), check=False)
+    assert (again.returncode, again.stdout, again.stderr) == (0, "", "")
+    assert server.out("show-options", "-qv", "-t", "=shell:", "status") == "2"
+    assert server.out("show-options", "-qv", "-t", "=shell:", "status-format[0]") == "#{E:@cs_shell_row0}"
+    assert server.out("show-options", "-qv", "-t", "=shell:", "status-format[1]") == "#{E:@cs_shell_row1}"
+    assert server.out("show-options", "-qv", "-t", "=code:", "status-format[0]") == ""
+
+
+@needs_tmux
+def test_attached_client_status_clicks_prefix_keys_and_battery_job(sandbox: Sandbox) -> None:
+    # A byte-identical copy of the conf and launcher next to a sentinel battery script
+    # proves the conf locates its siblings from its own path and that the #() job
+    # keeps a literal $MP_TMUX_DIR; job output with % is shown verbatim.
+    assets = sandbox.root / "pkg" / "mpclaude" / "assets"
+    assets.mkdir(parents=True)
+    conf = assets / "tmux.conf"
+    shutil.copy2(CONF, conf)
+    shutil.copy2(SHIM, assets / "claude-select")
+    _write_exec(assets / "tmux-status-battery.sh", "#!/bin/sh\nprintf '%s' '#[bg=colour28] mp%H7z '\n")
+
+    server = sandbox.start(conf, cfgcheck=True)
+    server.tmux("new-window", "-d", "-t", "code:", "-n", "two", "sleep 600")
+    server.tmux("new-session", "-d", "-s", "shell", "-x", "120", "-y", "30", "sleep 600")
+    assert server.tmux("source-file", str(conf)).stdout == ""
+    socket_path = server.socket_path
+    client = sandbox.attach(server, "code")
+    _wait_for(lambda: b"mp%H7z" in client.output(), what="the battery job on the status bar")
+    assert "⌂ 菜单".encode() in client.output()
+
+    def launched(*argv: str, count: int = 1) -> None:
+        sandbox.wait_record(
+            lambda r: r["argv"] == ["-B", "-P", "-m", "mpclaude", *argv] and r["socket"] == socket_path,
+            count=count,
+            what=" ".join(argv),
+        )
+
+    client.write(b"\x02p")
+    launched("--popup", client.name)
+    client.write(b"\x020")
+    launched("--popup", client.name, count=2)
+    client.write(b"\x02s")
+    launched("--toggle-shell", client.name)
+    mark = len(client.output())
+    client.write(b"\x02r")
+    _wait_for(lambda: "↻ print".encode() in client.output()[mark:], what="the redraw message")
+
+    # Row 0 column 3 is the Menu button; row 1 column 12 is the first tab's bottom half.
+    client.click(3, 29)
+    launched("--popup", client.name, count=3)
+    server.tmux("select-window", "-t", "code:2")
+    launched("--close-popup")
+    client.click(12, 30)
+    _wait_for(lambda: server.out("display-message", "-p", "-t", "code:", "#{window_index}") == "1", what="tab click")
+    launched("--close-popup", count=2)
+
+    # The shell session bar: its bottom-left hint cell is the Hide Shell button.
+    server.tmux("switch-client", "-c", client.name, "-t", "=shell")
+    _wait_for(lambda: b"Ctrl-B s" in client.output(), what="the shell session bar")
+    client.click(3, 30)
+    launched("--shell-back", client.name)

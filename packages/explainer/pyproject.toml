@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mactrl-explainer"
+version = "0.2.0"
+description = "Concept explainer stream, Lean verification sandbox, and ConceptExplain / ConceptKnowledge MCP servers."
+license = { text = "MIT" }
+requires-python = ">=3.12"
+dependencies = [
+    "claude-code-kit>=0.2.0,<0.3.0",
+    "httpx>=0.27",
+    "mactrl-core>=0.2.0,<0.3.0",
+    "mactrl-knowledge>=0.2.0,<0.3.0",
+    "mactrl-transcripts>=0.2.0,<0.3.0",
+    "mcp>=1.0",
+    "pydantic>=2.0",
+    "pymupdf>=1.24",
+    "tornado>=6.4",
+]
+
+[project.scripts]
+explain-mcp-server = "mpexplainer.mcp_server:explain_main"
+kb-mcp-server = "mpexplainer.mcp_server:knowledge_main"
+mpexplainer-mcp = "mpexplainer.mcp_server:main"
+mpexplainer-tools-mcp = "mpexplainer.tools_mcp:main"
+
+[project.optional-dependencies]
+workspace = ["claude-workspace>=0.2.0,<0.3.0"]
+dev = ["pytest>=8.0"]
+
+[tool.setuptools.packages.find]
+where = ["src"]

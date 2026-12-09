@@ -1,0 +1,131 @@
+// Service tabs that embed the real web UIs (Bifrost, CPA management, AIStudio2API) through the
+// workspace's authenticated sub-port proxies. The iframe is created on the first visit of such a
+// tab; at most one UI is loaded at a time and leaving the tab unloads it (Bifrost keeps a live
+// WebSocket). Addresses are computed from the page location at runtime, never a loopback literal.
+//
+// Reload keeps the in-frame address: the proxy-injected script reloads itself on 'ws-svc-reload'
+// and acknowledges with 'ws-svc-reloading'; without an acknowledgement (dead upstream page) a fresh
+// iframe opens the last address the page reported via {ws:'svc-href'}.
+import { SERVICE_PROXY_OFFSETS, proxyBase } from './panel.js';
+
+const RELOAD_ACK_MS = 350;
+
+export const SERVICE_STRINGS = Object.freeze({
+  frameTitle: (label) => `${label} WebUI`,
+  reopenedHome: '没有记录到这一页的地址，已重新打开首页',
+});
+
+/** Embedded service tabs in tab order; the CPA page is a single file loaded with a per-session nonce. */
+export const SERVICE_TABS = Object.freeze([
+  Object.freeze({ id: 'bifrost', label: 'Bifrost', offset: SERVICE_PROXY_OFFSETS.bifrost, path: '' }),
+  Object.freeze({ id: 'cpa', label: 'CPAMC', offset: SERVICE_PROXY_OFFSETS.cpa, path: 'management.html', nonce: true }),
+  Object.freeze({ id: 'a2a', label: 'AI Studio', offset: SERVICE_PROXY_OFFSETS.a2a, path: '' }),
+]);
+
+export function createServiceFrames(kit, { host }) {
+  const { win } = kit;
+  // A fresh URL per session: the upstream sends no Cache-Control, so a heuristic-fresh cached copy
+  // would skip the proxy's injected auto-login script.
+  const nonce = String(Date.now());
+  const tabs = new Map(SERVICE_TABS.map((t) => [t.id, t]));
+  const frameHref = Object.create(null);
+  let frame = null;
+  let frameView = null;
+  let current = null;
+  let reloadTimer = null;
+
+  function src(id) {
+    const t = tabs.get(id);
+    const base = proxyBase(win?.location, t.offset);
+    return t.nonce ? `${base}${t.path}?_=${nonce}` : `${base}${t.path}`;
+  }
+
+  const frameOrigin = (id) => new URL(src(id)).origin;
+
+  function makeFrame(id) {
+    const fr = kit.el('iframe', 'cp-frame');
+    fr.setAttribute('title', SERVICE_STRINGS.frameTitle(tabs.get(id).label));
+    return fr;
+  }
+
+  function cancelReload() {
+    kit.cancel(reloadTimer);
+    reloadTimer = null;
+  }
+
+  function show(id) {
+    if (!tabs.has(id)) return false;
+    current = id;
+    if (!frame) {
+      frame = makeFrame(id);
+      host.appendChild(frame);
+    }
+    frame.hidden = false;
+    // The same tab again keeps its deep link and filters; only a different tab changes the address.
+    if (frameView === id && frame.getAttribute('src')) return true;
+    cancelReload();
+    frameView = id;
+    frame.setAttribute('title', SERVICE_STRINGS.frameTitle(tabs.get(id).label));
+    frame.setAttribute('src', src(id));
+    return true;
+  }
+
+  function hide() {
+    cancelReload();
+    current = null;
+    if (!frame) return;
+    frame.hidden = true;
+    frame.removeAttribute('src');
+  }
+
+  function reload() {
+    const id = current;
+    if (!id || !frame || frame.hidden || !frame.contentWindow) return;
+    cancelReload();
+    try {
+      frame.contentWindow.postMessage('ws-svc-reload', frameOrigin(id));
+    } catch {
+      // Unreachable frame: the timeout below reopens it.
+    }
+    reloadTimer = kit.later(() => {
+      reloadTimer = null;
+      if (current !== id || !frame || frame.hidden) return;
+      const back = frameHref[id];
+      // A replacement element: when only the #fragment differs, setting src would not refetch.
+      const fresh = makeFrame(id);
+      fresh.setAttribute('src', back ? frameOrigin(id) + back : src(id));
+      frame.replaceWith(fresh);
+      frame = fresh;
+      if (!back) kit.notify(SERVICE_STRINGS.reopenedHome);
+    }, RELOAD_ACK_MS);
+  }
+
+  function onMessage(e) {
+    const id = current;
+    if (!id || !frame || frame.hidden || e.source !== frame.contentWindow) return;
+    if (e.origin !== frameOrigin(id)) return;
+    if (e.data === 'ws-svc-reloading') {
+      cancelReload();
+    } else if (e.data && e.data.ws === 'svc-href' && typeof e.data.href === 'string'
+      && e.data.href.charAt(0) === '/' && e.data.href.charAt(1) !== '/') {
+      frameHref[id] = e.data.href;
+    }
+  }
+
+  win?.addEventListener?.('message', onMessage);
+
+  return {
+    has: (id) => tabs.has(id),
+    show,
+    hide,
+    reload,
+    src,
+    get frame() { return frame; },
+    dispose() {
+      hide();
+      win?.removeEventListener?.('message', onMessage);
+      frame?.remove?.();
+      frame = null;
+    },
+  };
+}

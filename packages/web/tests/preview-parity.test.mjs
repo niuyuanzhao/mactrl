@@ -1,0 +1,844 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
+import {
+  createFakeDocument, createFakeTimers, createFakeWindow, findAll, jsonResponse, tick,
+} from './helpers/fake-dom.mjs';
+import { createApiClient } from '../shared/api.js';
+import { cjkRatio, createLazyMermaidRenderer, createMarkdownDom, mathClose } from '../shared/md-dom.js';
+import {
+  classifyPreviewPath, createDocumentSource, createPdfLibraryLoader, previewFileUrl,
+} from '../preview/source.js';
+import { PDF_ZOOM_STEPS, createPdfPageView, pageSvgUrl } from '../preview/pdf-pages.js';
+import { createCropState, furnitureUrl } from '../preview/pdf-crop.js';
+import { fitSpans, markFurniture } from '../preview/text-layer.js';
+import {
+  TEXT_ZOOM_STEPS, applyTextZoom, createMarkdownHooks, mdResolve, readMarkdownSourcePreference,
+  stepTextZoomIndex, writeMarkdownSourcePreference,
+} from '../preview/doc-view.js';
+import { createFileBrowser } from '../files/browser.js';
+import { createOpenFilesController } from '../preview/open-files.js';
+import { createPreviewReloadController } from '../preview/reload.js';
+import { mountFilesPreviewView } from '../views/files-preview-view.js';
+
+const VENDOR_DIST = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'vendor', 'dist');
+
+let markdownItFactory = null;
+function loadRealMarkdownIt() {
+  if (markdownItFactory) return markdownItFactory;
+  const ctx = vm.createContext({ console, setTimeout, clearTimeout, URL, TextDecoder, TextEncoder, atob, btoa });
+  ctx.globalThis = ctx;
+  ctx.window = ctx;
+  ctx.self = ctx;
+  vm.runInContext(fs.readFileSync(path.join(VENDOR_DIST, 'markdown-it.min.js'), 'utf8'), ctx);
+  markdownItFactory = ctx.markdownit;
+  return markdownItFactory;
+}
+
+function createFakeKatex() {
+  const katex = {
+    calls: [],
+    render(tex, el, opts) {
+      katex.calls.push({ tex, opts });
+      if (tex.includes('\\bad')) throw new Error('KaTeX parse error');
+      const span = el.ownerDocument.createElement('span');
+      span.className = 'katex';
+      span.textContent = tex;
+      el.appendChild(span);
+    },
+  };
+  return katex;
+}
+
+function inertEl(localName, attrs = {}, children = []) {
+  return {
+    nodeType: 1,
+    localName,
+    attributes: Object.entries(attrs).map(([name, value]) => ({ name, value })),
+    getAttribute: (k) => (Object.hasOwn(attrs, k) ? attrs[k] : null),
+    hasAttribute: (k) => Object.hasOwn(attrs, k),
+    childNodes: children,
+    textContent: children.map((c) => c.nodeValue ?? c.textContent ?? '').join(''),
+    get firstElementChild() { return children.find((c) => c.nodeType === 1) ?? null; },
+  };
+}
+const inertText = (value) => ({ nodeType: 3, nodeValue: value });
+
+function makeMd({ DOMParser = null, renderMermaid = null } = {}) {
+  const doc = createFakeDocument();
+  const katex = createFakeKatex();
+  const md = createMarkdownDom({
+    markdownIt: loadRealMarkdownIt(), katex, document: doc, DOMParser, IntersectionObserver: null,
+    renderMermaid,
+  });
+  const host = doc.createElement('div');
+  const render = (src, opts) => {
+    host.replaceChildren();
+    host.appendChild(md.toNodes(src, opts));
+    return host;
+  };
+  return { doc, katex, md, render };
+}
+
+const byTag = (root, tag) => findAll(root, (n) => n.tagName === tag.toUpperCase());
+const byClass = (root, cls) => findAll(root, (n) => n.classList?.contains?.(cls));
+
+function makeFakePdf({ numPages = 3, width = 600, height = 800, fingerprint = 'fp1' } = {}) {
+  const page = (n) => ({
+    pageNumber: n,
+    getViewport: ({ scale }) => ({ width: width * scale, height: height * scale }),
+  });
+  const pdfDoc = {
+    numPages,
+    fingerprints: [fingerprint],
+    destroyed: 0,
+    getPage: async (n) => page(n),
+    destroy() { pdfDoc.destroyed++; },
+  };
+  class GlobalWorkerOptions { static workerSrc = ''; }
+  const getDocumentCalls = [];
+  const mod = {
+    GlobalWorkerOptions,
+    getDocument(src) {
+      getDocumentCalls.push(src);
+      return { promise: Promise.resolve(pdfDoc), destroy: async () => { pdfDoc.destroyed++; } };
+    },
+  };
+  return { pdfDoc, mod, getDocumentCalls, geometry: Array.from({ length: numPages }, () => ({ width, height })) };
+}
+
+class FakeIntersectionObserver {
+  static last = null;
+  constructor(cb) {
+    this.cb = cb;
+    this.targets = new Set();
+    FakeIntersectionObserver.last = this;
+  }
+  observe(target) { this.targets.add(target); }
+  unobserve(target) { this.targets.delete(target); }
+  disconnect() { this.targets.clear(); }
+  fire(pairs) { this.cb(pairs.map(([target, isIntersecting]) => ({ target, isIntersecting }))); }
+}
+
+function bytesResponse(bytes, headers = {}) {
+  return new Response(bytes, { status: 200, headers: { 'Content-Type': 'application/pdf', ...headers } });
+}
+
+test('classifyPreviewPath and previewFileUrl follow the legacy extension tables and abs/path query', () => {
+  assert.equal(classifyPreviewPath('docs/a.PDF'), 'pdf');
+  assert.equal(classifyPreviewPath('docs/report.docx'), 'office');
+  assert.equal(classifyPreviewPath('/abs/report.docx'), 'download');
+  assert.equal(classifyPreviewPath('site/index.html'), 'isolated');
+  assert.equal(classifyPreviewPath('nb/run.ipynb'), 'isolated');
+  assert.equal(classifyPreviewPath('/tmp/page.html'), 'text');
+  assert.equal(classifyPreviewPath('img/x.webp'), 'image');
+  assert.equal(classifyPreviewPath('notes.md'), 'text');
+  assert.equal(classifyPreviewPath('book.epub'), 'text');
+  assert.equal(classifyPreviewPath('archive.zip'), 'download');
+  assert.equal(previewFileUrl('docs/a b.pdf'), '/api/file?path=docs%2Fa%20b.pdf');
+  assert.equal(previewFileUrl('/tmp/x/a.pdf'), '/api/file?abs=%2Ftmp%2Fx%2Fa.pdf');
+});
+
+test('createDocumentSource keeps PDF bytes as a parsed document (never empty text) and loads pdf.js lazily', async () => {
+  const fake = makeFakePdf({ numPages: 2 });
+  const imports = [];
+  const pdfLibrary = createPdfLibraryLoader({ importModule: async (url) => { imports.push(url); return fake.mod; } });
+  const pdfBytes = new TextEncoder().encode('%PDF-1.7 fake body');
+  const fetched = [];
+  const source = createDocumentSource({
+    api: createApiClient({ fetchImpl: async () => jsonResponse({}) }),
+    pdfLibrary,
+    fetch: async (url, init) => {
+      fetched.push({ url, init });
+      return bytesResponse(pdfBytes, { 'X-Doc-Ver': 'v1', 'X-Doc-Meta': 'm1' });
+    },
+  });
+  assert.deepEqual(imports, [], 'pdf.js must not load before a PDF opens');
+  const prepared = await source.load('docs/a.pdf', { transactional: true });
+  assert.equal(prepared.kind, 'pdf');
+  assert.equal(prepared.text, '');
+  assert.equal(prepared.doc, fake.pdfDoc);
+  assert.deepEqual(prepared.geometry, [{ width: 600, height: 800 }, { width: 600, height: 800 }]);
+  assert.equal(prepared.ver, 'v1');
+  assert.equal(prepared.meta, 'm1');
+  assert.deepEqual(imports, ['/static/vendor/dist/pdf.mjs']);
+  assert.equal(fake.mod.GlobalWorkerOptions.workerSrc, '/static/vendor/dist/pdf.worker.mjs');
+  assert.equal(fake.getDocumentCalls.length, 1);
+  assert.equal(fake.getDocumentCalls[0].isEvalSupported, false);
+  assert.ok(fake.getDocumentCalls[0].data instanceof Uint8Array);
+  assert.equal(new TextDecoder().decode(fake.getDocumentCalls[0].data), '%PDF-1.7 fake body');
+  assert.equal(fetched[0].url, '/api/file?path=docs%2Fa.pdf');
+  assert.equal(fetched[0].init.cache, 'no-store');
+
+  const office = await source.load('docs/slides.pptx', {});
+  assert.equal(office.kind, 'pdf');
+  assert.equal(office.geometry, null, 'non-transactional opens paint progressively');
+  assert.equal(fetched.at(-1).url, '/api/file?path=docs%2Fslides.pptx&as=pdf');
+
+  const viewer = await pdfLibrary.loadViewer();
+  assert.equal(viewer, fake.mod);
+  assert.deepEqual(imports, ['/static/vendor/dist/pdf.mjs', '/static/vendor/dist/pdf_viewer.mjs']);
+});
+
+test('createDocumentSource classifies isolated, text, image and download responses and surfaces failures', async () => {
+  const posts = [];
+  const api = createApiClient({
+    fetchImpl: async (url, init) => {
+      posts.push({ url, body: JSON.parse(init.body) });
+      return jsonResponse({ kind: 'html', url: '/api/raw/tok123/site/index.html', ver: 'v2', meta: 'm2' });
+    },
+  });
+  const responses = new Map([
+    ['/api/file?path=site%2Findex.html', () => new Response('<html>x</html>', { headers: { 'X-Doc-Meta': 'm2' } })],
+    ['/api/file?path=notes.md', () => new Response('# Title', { headers: { 'X-Doc-Ver': 'v3', 'X-Doc-Meta': 'm3' } })],
+    ['/api/file?path=gone.txt', () => new Response('nope', { status: 404 })],
+    ['/api/file?path=cloud.txt', () => new Response('iCloud download failed', { status: 502 })],
+    ['/api/file?path=img%2Fa.png', () => new Response(new Uint8Array([1, 2, 3]), { headers: { 'Content-Type': 'image/png' } })],
+  ]);
+  const source = createDocumentSource({ api, fetch: async (url) => responses.get(url)() });
+
+  const frame = await source.load('site/index.html');
+  assert.equal(frame.kind, 'frame');
+  assert.equal(frame.url, '/api/raw/tok123/site/index.html');
+  assert.equal(frame.text, '<html>x</html>');
+  assert.equal(frame.ver, 'v2');
+  assert.deepEqual(posts, [{ url: '/api/view', body: { path: 'site/index.html' } }]);
+
+  const md = await source.load('notes.md');
+  assert.deepEqual([md.kind, md.text, md.markdown, md.ver, md.meta], ['text', '# Title', true, 'v3', 'm3']);
+
+  const image = await source.load('img/a.png');
+  assert.equal(image.kind, 'image');
+  assert.match(image.url, /^blob:/);
+  image.dispose();
+
+  await assert.rejects(source.load('gone.txt'), /无法读取文件/);
+  await assert.rejects(source.load('cloud.txt'), /iCloud download failed/);
+  const download = await source.load('archive.zip');
+  assert.deepEqual([download.kind, download.url], ['download', '/api/file?path=archive.zip']);
+  await assert.rejects(source.load('archive.zip', { transactional: true }), /不支持预览/);
+
+  const ctl = new AbortController();
+  ctl.abort(new DOMException('stop', 'AbortError'));
+  await assert.rejects(source.load('notes.md', { signal: ctl.signal }), { name: 'AbortError' });
+});
+
+test('isolated view rejects a /api/view answer that is not a /api/raw token URL', async () => {
+  const api = createApiClient({ fetchImpl: async () => jsonResponse({ kind: 'html', url: 'https://evil.example/' }) });
+  const source = createDocumentSource({ api, fetch: async () => new Response('x') });
+  await assert.rejects(source.load('a.html'), /无法打开隔离原页/);
+  const failing = createDocumentSource({
+    api: createApiClient({ fetchImpl: async () => jsonResponse({ error: 'convert', detail: 'nbconvert failed' }, 502) }),
+    fetch: async () => new Response('x'),
+  });
+  await assert.rejects(failing.load('nb.ipynb'), /nbconvert failed/);
+});
+
+test('mathClose matches pandoc rules: currency rejected, $\\pm$ before digits accepted', () => {
+  const currency = 'cost $5 million to $10 million';
+  assert.equal(mathClose(currency, currency.indexOf('$')), -1);
+  const pm = '97.64$\\pm$0.08';
+  assert.equal(mathClose(pm, pm.indexOf('$')), pm.lastIndexOf('$'));
+  assert.equal(mathClose('$ x$', 0), -1);
+  assert.equal(mathClose('$E=mc^2$.', 0), 7);
+  assert.equal(cjkRatio('中文 text'), 2 / 6);
+});
+
+test('md-dom parity: escaped underscores, intraword underscores, inline math and KaTeX fallback', () => {
+  const { render, katex } = makeMd();
+  const host = render('Use cus\\_plain and C_0 and hm_n1.0 with $E=mc^2$ and $\\bad{x}$.');
+  const p = byTag(host, 'p')[0];
+  assert.equal(byTag(host, 'em').length, 0);
+  assert.match(p.textContent, /^Use cus_plain and C_0 and hm_n1\.0 with E=mc\^2 and \$\\bad\{x\}\$\.$/);
+  assert.equal(byClass(host, 'katex').length, 1);
+  assert.equal(byClass(host, 'tp-math-err').length, 1);
+  assert.deepEqual(katex.calls[0].opts.macros, { '\\textsc': '\\text{#1}', '\\mbox': '\\text{#1}' });
+  assert.equal(katex.calls[0].opts.throwOnError, true);
+});
+
+test('md-dom with the real vendored markdown-it and KaTeX builds .katex DOM, macros, display math and error fallback', () => {
+  const doc = createFakeDocument();
+  doc.compatMode = 'CSS1Compat';
+  const ctx = vm.createContext({ console, URL, atob, btoa, TextDecoder, TextEncoder, document: doc });
+  ctx.globalThis = ctx;
+  ctx.window = ctx;
+  ctx.self = ctx;
+  vm.runInContext(fs.readFileSync(path.join(VENDOR_DIST, 'markdown-it.min.js'), 'utf8'), ctx);
+  vm.runInContext(fs.readFileSync(path.join(VENDOR_DIST, 'katex.min.js'), 'utf8'), ctx);
+  const md = createMarkdownDom({ markdownIt: ctx.markdownit, katex: ctx.katex, document: doc, IntersectionObserver: null });
+  const host = doc.createElement('div');
+  host.appendChild(md.toNodes('Inline $E = mc^2$, $\\textsc{Proc}$ and $\\frac{1}{0$.\n\n$$\n\\sum_i x_i\n$$\n\n<iframe srcdoc="<script>x()</script>"></iframe>', { doc: true }));
+  assert.equal(byClass(host, 'katex').length, 3);
+  assert.equal(byClass(host, 'katex-display').length, 1);
+  assert.equal(byClass(host, 'tp-math-err').length, 1);
+  assert.match(byClass(host, 'tp-math-err')[0].textContent, /^\$\\frac\{1\}\{0\$$/);
+  assert.equal(byTag(host, 'iframe').length, 0);
+  for (const node of findAll(host, () => true)) assert.equal(node.innerHTMLWrites ?? 0, 0);
+});
+
+test('md-dom tables: math pipes stay in one cell, extra body column is kept, numeric columns align right', () => {
+  const { render } = makeMd();
+  const host = render([
+    '| early $\\|g\\|$ (bind) | late |',
+    '|---|---|',
+    '| 1 | 2 |',
+  ].join('\n'));
+  const ths = byTag(host, 'th');
+  assert.equal(ths.length, 2);
+  assert.equal(byClass(ths[0], 'katex')[0].textContent, '\\|g\\|');
+  assert.equal(byClass(host, 'tp-tablewrap').length, 1);
+
+  const wide = render([
+    '| Method | Up | Down |',
+    '|---|---|---|',
+    '| Bounded | A | 0.772 | 2 |',
+    '| | B | 1.340 | 4 |',
+    '| | C | 1.5 | 6 |',
+  ].join('\n'));
+  const heads = byTag(wide, 'th');
+  assert.equal(heads.length, 4);
+  assert.equal(heads[0].textContent, '');
+  assert.equal(heads[1].textContent, 'Method');
+  for (const tr of byTag(byTag(wide, 'tbody')[0], 'tr')) assert.equal(byTag(tr, 'td').length, 4);
+  const firstRow = byTag(byTag(wide, 'tbody')[0], 'tr')[0];
+  assert.equal(byTag(firstRow, 'td')[2].className, 'tp-num');
+  assert.equal(byTag(firstRow, 'td')[1].className, '');
+});
+
+test('md-dom [[FIGURE]] captions, CONT markers and algorithm fences', () => {
+  const { render } = makeMd();
+  const fig = render('[[FIGURE]]\nFigure 3: The **caption** text\n\nNext paragraph.');
+  const caps = byClass(fig, 'tp-figcap');
+  assert.equal(caps.length, 1);
+  assert.equal(caps[0].textContent, 'Figure 3: The caption text');
+  assert.equal(byTag(caps[0], 'strong').length, 1);
+  const translated = render('[[图]] 图 2：标题');
+  assert.equal(byClass(translated, 'tp-figcap')[0].textContent, '图 2：标题');
+  const cont = render('[[PAGE-CONT]] continued sentence');
+  assert.equal(byClass(cont, 'tp-figcap').length, 0);
+
+  const algo = render(['```algorithm', '1: Init $x$', '2:   for i do', '10:  step', '3: end', '```'].join('\n'));
+  const box = byClass(algo, 'tp-algo')[0];
+  const rows = byClass(box, 'tp-algo-l');
+  assert.equal(rows.length, 4);
+  assert.deepEqual(byClass(box, 'tp-algo-n').map((n) => n.textContent), ['1:', '2:', '10:', '3:']);
+  const bodies = byClass(box, 'tp-algo-c');
+  assert.equal(bodies[0].style.paddingLeft, undefined);
+  assert.equal(bodies[1].style.paddingLeft, '1em');
+  assert.equal(bodies[2].style.paddingLeft, '1em');
+  assert.equal(byClass(bodies[0], 'katex').length, 1);
+  assert.equal(byTag(algo, 'pre').length, 0);
+
+  const code = render('```sh\nif [ "$a" = "$b" ]; then echo $HOME; fi\n```');
+  const codeEl = byTag(code, 'code')[0];
+  assert.equal(codeEl.textContent, 'if [ "$a" = "$b" ]; then echo $HOME; fi');
+  assert.equal(codeEl.className, 'language-sh');
+  assert.equal(byClass(code, 'katex').length, 0);
+});
+
+test('md-dom XSS negative controls: raw HTML is inert text, javascript: links are not links', () => {
+  const { render } = makeMd();
+  const host = render('<script>window.x=1</script> <img src=x onerror=alert(1)>\n\n[bad](javascript:alert(1)) [ok](https://example.org/a)');
+  assert.equal(byTag(host, 'script').length, 0);
+  assert.equal(byTag(host, 'img').length, 0);
+  assert.match(host.textContent, /<script>window\.x=1<\/script>/);
+  const links = byTag(host, 'a');
+  assert.equal(links.length, 1);
+  assert.equal(links[0].getAttribute('href'), 'https://example.org/a');
+  assert.equal(links[0].getAttribute('rel'), 'noopener noreferrer');
+  assert.equal(links[0].getAttribute('target'), '_blank');
+  assert.match(host.textContent, /\[bad\]\(javascript:alert\(1\)\)/);
+  for (const node of findAll(host, () => true)) assert.equal(node.innerHTMLWrites ?? 0, 0);
+});
+
+test('md-dom document mode rebuilds allowlisted HTML only: drops script, strips events and unsafe hrefs', () => {
+  const parsed = [];
+  const html = '<p><a href="javascript:alert(1)" onclick="steal()">bad</a><script>evil()</script><b title="t">bold</b></p>';
+  class FakeParser {
+    parseFromString(markup, type) {
+      parsed.push([markup, type]);
+      const tree = inertEl('p', {}, [
+        inertEl('a', { href: 'javascript:alert(1)', onclick: 'steal()' }, [inertText('bad')]),
+        inertEl('script', {}, [inertText('evil()')]),
+        inertEl('b', { title: 't' }, [inertText('bold')]),
+      ]);
+      return { body: inertEl('body', {}, [tree]) };
+    }
+  }
+  const { render } = makeMd({ DOMParser: FakeParser });
+  const opened = [];
+  const host = render(`${html}\n\n[rel](sub/other.md) [ext](ftp://x/y)`, createMarkdownHooks('docs/readme.md', {
+    onOpen: (p, name) => opened.push([p, name]),
+  }));
+  assert.equal(byTag(host, 'script').length, 0);
+  assert.doesNotMatch(host.textContent, /evil/);
+  const anchors = byTag(host, 'a');
+  const bad = anchors.find((a) => a.textContent === 'bad');
+  assert.equal(bad.getAttribute('href'), null);
+  assert.equal(bad.getAttribute('onclick'), null);
+  assert.equal(byTag(host, 'b')[0].getAttribute('title'), 't');
+  assert.ok(parsed.some(([, type]) => type === 'text/html'));
+  const relLink = anchors.find((a) => a.textContent === 'rel');
+  assert.equal(relLink.className, 'mdlink');
+  relLink.dispatch('click');
+  assert.deepEqual(opened, [['docs/sub/other.md', 'other.md']]);
+  assert.equal(anchors.find((a) => a.textContent === 'ext').getAttribute('href'), null);
+});
+
+test('md-dom loads Mermaid lazily only when a mermaid fence is present and inserts sanitized SVG nodes', async () => {
+  const loads = [];
+  const svgInputs = [];
+  const fakeMermaid = {
+    initialized: null,
+    initialize(opts) { fakeMermaid.initialized = opts; },
+    async render() {
+      return { svg: '<svg viewBox="0 0 10 10"><script>alert(1)</script><rect width="1" height="1" onclick="x()"/></svg>' };
+    },
+  };
+  class FakeParser {
+    parseFromString(markup, type) {
+      svgInputs.push([markup, type]);
+      const root = inertEl('svg', { viewBox: '0 0 10 10' }, [inertEl('rect', { width: '1', onclick: 'x()' })]);
+      return { documentElement: root, querySelector: () => null };
+    }
+  }
+  const renderMermaid = createLazyMermaidRenderer({
+    document: null,
+    loadScript: async (url, opts) => { loads.push([url, opts.globalName]); return fakeMermaid; },
+  });
+  const { render, md } = makeMd({ DOMParser: FakeParser, renderMermaid });
+  render('# No diagrams here\n\n```js\nconst a = 1;\n```');
+  await tick();
+  assert.equal(loads.length, 0);
+
+  const host = render('```mermaid\ngraph TD; A-->B\n```');
+  const wrap = byClass(host, 'tp-mermaid')[0];
+  assert.equal(wrap.dataset.mermaid, 'graph TD; A-->B');
+  await md.renderDiagrams(host);
+  await tick();
+  assert.deepEqual(loads, [['/static/vendor/dist/mermaid.min.js', 'mermaid']]);
+  assert.equal(fakeMermaid.initialized.securityLevel, 'strict');
+  assert.equal(fakeMermaid.initialized.theme, 'dark');
+  assert.equal(wrap.dataset.mmdState, 'done');
+  assert.doesNotMatch(svgInputs[0][0], /<script|onclick/i);
+  const rect = byTag(wrap, 'rect')[0];
+  assert.equal(rect.getAttribute('onclick'), null);
+  assert.equal(byTag(wrap, 'summary')[0].textContent, '源码');
+});
+
+test('pdf page window mounts vector images only near visible pages and releases them when idle', async () => {
+  const timers = createFakeTimers().install();
+  try {
+    const doc = createFakeDocument();
+    const win = createFakeWindow({ document: doc });
+    win.IntersectionObserver = FakeIntersectionObserver;
+    const fake = makeFakePdf({ numPages: 10 });
+    const scrollBox = doc.createElement('div');
+    doc.body.appendChild(scrollBox);
+    const view = createPdfPageView({
+      document: doc, window: win, pdfLibrary: { loadViewer: async () => ({}) }, scrollBox,
+      rel: 'docs/a.pdf', pdfDoc: fake.pdfDoc, geometry: fake.geometry, ver: 'v1',
+    });
+    assert.equal(view.pageElements().length, 10, 'pages are built detached before mount');
+    assert.ok(view.container.parentNode === null);
+    view.mount(scrollBox);
+    const imgs = () => view.pageElements().map((pg) => pg.querySelector('.pdfpage'));
+    assert.equal(imgs()[0].dataset.src, pageSvgUrl('docs/a.pdf', 1, 'fp1', 'v1'));
+    assert.equal(imgs()[0].dataset.src, '/api/pagesvg?path=docs%2Fa.pdf&page=1&v=fp1&ver=v1');
+    assert.equal(pageSvgUrl('/abs/x.pdf', 2, 'fp', ''), '/api/pagesvg?abs=%2Fabs%2Fx.pdf&page=2&v=fp');
+    assert.equal(imgs().filter((i) => i.getAttribute('src')).length, 0);
+    assert.equal(view.pageElements()[0].style.width, '600px');
+
+    const io = FakeIntersectionObserver.last;
+    const pg = (n) => view.pageElement(n);
+    io.fire([[pg(5), true]]);
+    assert.deepEqual(imgs().map((i, k) => (i.getAttribute('src') ? k + 1 : null)).filter(Boolean), [4, 5, 6]);
+    io.fire([[pg(5), false], [pg(9), true]]);
+    assert.deepEqual(imgs().map((i, k) => (i.getAttribute('src') ? k + 1 : null)).filter(Boolean), [6, 8, 9, 10]);
+    io.fire([[pg(9), false]]);
+    timers.advance(19999);
+    assert.ok(imgs().some((i) => i.getAttribute('src')));
+    timers.advance(1);
+    assert.equal(imgs().filter((i) => i.getAttribute('src')).length, 0);
+
+    io.fire([[pg(2), true]]);
+    view.suspend();
+    assert.equal(imgs().filter((i) => i.getAttribute('src')).length, 0);
+    view.resume();
+    assert.deepEqual(imgs().map((i, k) => (i.getAttribute('src') ? k + 1 : null)).filter(Boolean), [1, 2, 3]);
+
+    view.dispose();
+    assert.equal(fake.pdfDoc.destroyed, 1);
+    assert.equal(doc.listenerCount(), 0);
+    assert.equal(io.targets.size, 0);
+  } finally {
+    timers.uninstall();
+  }
+});
+
+test('pdf stale page falls back after a 409 and marks the document stale once', async () => {
+  const doc = createFakeDocument();
+  const win = createFakeWindow({ document: doc });
+  win.IntersectionObserver = FakeIntersectionObserver;
+  win.URL = { createObjectURL: () => 'blob:page', revokeObjectURL() {} };
+  const fake = makeFakePdf({ numPages: 1 });
+  fake.pdfDoc.getPage = async () => ({
+    getViewport: ({ scale }) => ({ width: 600 * scale, height: 800 * scale }),
+    render: () => ({ promise: Promise.resolve() }),
+  });
+  const origCreate = doc.createElement.bind(doc);
+  doc.createElement = (tag) => {
+    const node = origCreate(tag);
+    if (tag === 'canvas') {
+      node.getContext = () => ({ fillRect() {} });
+      node.toBlob = (cb) => cb(new Blob(['png']));
+    }
+    return node;
+  };
+  let staleCalls = 0;
+  const scrollBox = doc.createElement('div');
+  const view = createPdfPageView({
+    document: doc, window: win, scrollBox, rel: 'a.pdf', pdfDoc: fake.pdfDoc, geometry: fake.geometry, ver: 'v1',
+    fetch: async () => new Response('{"error":"changed"}', { status: 409 }),
+    pdfLibrary: { loadViewer: async () => ({}) },
+    onStale: () => { staleCalls++; },
+  });
+  view.mount(scrollBox);
+  const img = view.pageElement(1).querySelector('.pdfpage');
+  FakeIntersectionObserver.last.fire([[view.pageElement(1), true]]);
+  img.dispatch('error');
+  for (let i = 0; i < 6; i++) await tick();
+  assert.equal(staleCalls, 1);
+  assert.equal(view.stale, true);
+  assert.equal(img.getAttribute('src'), 'blob:page');
+  view.dispose();
+});
+
+test('pdf crop requests /api/furniture once, applies the shared box, and reports unusable boxes', async () => {
+  assert.equal(furnitureUrl('docs/a b.pdf', 12), '/api/furniture?path=docs%2Fa%20b.pdf&pages=12');
+  const doc = createFakeDocument();
+  const win = createFakeWindow({ document: doc });
+  const fake = makeFakePdf({ numPages: 3 });
+  const requests = [];
+  const notes = [];
+  let box = [0.1, 0.05, 0.8, 0.9];
+  const scrollBox = doc.createElement('div');
+  const view = createPdfPageView({
+    document: doc, window: win, scrollBox, rel: 'docs/a.pdf', pdfDoc: fake.pdfDoc, geometry: fake.geometry,
+    pdfLibrary: { loadViewer: async () => ({}) },
+    fetch: async (url) => { requests.push(url); return jsonResponse({ box, why: 'ok' }); },
+    notify: (msg) => notes.push(msg),
+  });
+  view.mount(scrollBox);
+  assert.equal(await view.toggleCrop(), true);
+  assert.deepEqual(requests, ['/api/furniture?path=docs%2Fa.pdf&pages=3']);
+  assert.equal(view.cropActive, true);
+  const pg = view.pageElement(1);
+  const inn = pg.querySelector('.pdfin');
+  assert.equal(pg.style.width, '600px');
+  assert.equal(inn.style.width, '750px');
+  assert.equal(inn.style.left, '-75px');
+  assert.equal(parseFloat(inn.style.top), -0.05 * 750 * (800 / 600));
+  assert.equal(parseFloat(pg.style.height), 750 * (800 / 600) * 0.9);
+  assert.equal(await view.toggleCrop(), true);
+  assert.equal(view.cropActive, false);
+  assert.equal(inn.style.width, '600px');
+  assert.equal(await view.toggleCrop(), true);
+  assert.equal(view.cropActive, true);
+  assert.equal(requests.length, 1, 'the box is cached per document');
+  view.dispose();
+
+  const crop = createCropState();
+  box = null;
+  assert.equal(await crop.toggle({ fetch: async () => jsonResponse({ box: null, why: 'model_no_body' }), rel: 'x.pdf', pages: 2, notify: (m) => notes.push(m) }), false);
+  assert.equal(crop.crop, false);
+  assert.match(notes.at(-1), /未能识别本文的正文范围/);
+  const full = createCropState();
+  assert.equal(await full.toggle({ fetch: async () => jsonResponse({ box: [0, 0, 0.99, 0.99] }), rel: 'x.pdf', pages: 2, notify: (m) => notes.push(m) }), false);
+  assert.match(notes.at(-1), /没有可裁剪的空白边距/);
+  assert.deepEqual(full.cropBox(), [0, 0, 1, 1]);
+});
+
+test('pdf zoom follows the discrete ladder, clamps at both ends, and returns exactly to fit width', () => {
+  const doc = createFakeDocument();
+  const fake = makeFakePdf({ numPages: 2 });
+  const scrollBox = doc.createElement('div');
+  const zooms = [];
+  const view = createPdfPageView({
+    document: doc, window: createFakeWindow({ document: doc }), scrollBox, rel: 'a.pdf', pdfDoc: fake.pdfDoc,
+    geometry: fake.geometry, pdfLibrary: { loadViewer: async () => ({}) }, onZoomChange: (z) => zooms.push(z),
+  });
+  view.mount(scrollBox);
+  assert.equal(view.zoomStep(1), true);
+  assert.equal(view.pageElement(1).style.width, '750px');
+  assert.equal(view.container.classList.contains('nopan'), false);
+  view.zoomStep(-1);
+  assert.equal(view.pageElement(1).style.width, '600px');
+  assert.equal(view.container.classList.contains('nopan'), true);
+  for (let i = 0; i < 20; i++) view.zoomStep(1);
+  assert.equal(view.zoom, PDF_ZOOM_STEPS.at(-1));
+  for (let i = 0; i < 20; i++) view.zoomStep(-1);
+  assert.equal(view.zoom, PDF_ZOOM_STEPS[0]);
+  assert.equal(view.zoomStep(-1), false);
+  assert.deepEqual(zooms.slice(0, 2), [1.25, 1]);
+  view.dispose();
+});
+
+test('text zoom ladder, Markdown source preference and link resolution match the legacy helpers', () => {
+  assert.equal(stepTextZoomIndex(3, 1), 4);
+  assert.equal(stepTextZoomIndex(TEXT_ZOOM_STEPS.length - 1, 1), TEXT_ZOOM_STEPS.length - 1);
+  assert.equal(stepTextZoomIndex(0, -1), 0);
+  const doc = createFakeDocument();
+  const pre = doc.createElement('pre');
+  const md = doc.createElement('div');
+  applyTextZoom({ mdView: md, sourcePre: pre }, 1.15);
+  assert.equal(md.style['--tp-base'], '18.4px');
+  assert.equal(pre.style['--pv-pre-fs'], '13.8px');
+  applyTextZoom({ mdView: md, sourcePre: pre }, 1);
+  assert.equal(md.style['--tp-base'], undefined);
+  const storage = createFakeWindow().localStorage;
+  assert.equal(readMarkdownSourcePreference(storage), false);
+  writeMarkdownSourcePreference(storage, true);
+  assert.equal(storage.getItem('pv:mdsrc'), '1');
+  assert.equal(readMarkdownSourcePreference(storage), true);
+  assert.equal(mdResolve('docs/a/readme.md', '../img/x.png?raw=1'), 'docs/img/x.png');
+  assert.equal(mdResolve('readme.md', '../../etc/passwd'), null);
+  assert.equal(mdResolve('/abs/dir/readme.md', 'b.md'), '/abs/dir/b.md');
+  const hooks = createMarkdownHooks('docs/readme.md');
+  assert.equal(hooks.img('fig/a.png'), '/api/file?path=docs%2Ffig%2Fa.png');
+  assert.equal(hooks.img('http://plain.example/a.png'), null);
+  assert.equal(hooks.img('https://ok.example/a.png'), 'https://ok.example/a.png');
+  assert.equal(hooks.href('javascript:alert(1)'), null);
+});
+
+test('fitSpans resizes paired spans to PDF widths and markFurniture marks text outside the body box', () => {
+  const doc = createFakeDocument();
+  const layer = doc.createElement('div');
+  layer.className = 'textLayer';
+  const spans = ['Hello', 'world', 'x'].map((t, i) => {
+    const s = doc.createElement('span');
+    s.textContent = t;
+    s.style.fontSize = '10px';
+    s.style.left = `${[50, 50, 1][i]}%`;
+    s.style.top = `${[50, 60, 50][i]}%`;
+    s.getBoundingClientRect = () => ({ left: i * 10, top: 0, width: 100, height: 10, right: i * 10 + 100, bottom: 10 });
+    layer.appendChild(s);
+    return s;
+  });
+  const tc = { items: [{ str: 'Hello', width: 55 }, { str: 'world', width: 400 }, { str: 'x', width: 60 }] };
+  assert.equal(fitSpans(layer, tc, 2), 2);
+  assert.equal(spans[0].style.fontSize, '11.000px');
+  assert.equal(spans[1].style.fontSize, '10px', 'out-of-range factors are left untouched');
+  assert.equal(fitSpans(layer, { items: [{ str: 'Other' }, { str: 'world' }, { str: 'x' }] }, 2), 0);
+
+  layer.getBoundingClientRect = () => ({ left: 0, top: 0, width: 1000, height: 1000, right: 1000, bottom: 1000 });
+  spans[2].getBoundingClientRect = () => ({ left: 5, top: 495, width: 10, height: 10, right: 15, bottom: 505 });
+  assert.equal(markFurniture(layer, [0.1, 0.1, 0.8, 0.8]), 1);
+  assert.equal(spans[2].dataset.furn, '1');
+  assert.equal(spans[2].style.userSelect, 'none');
+  assert.equal(spans[0].dataset.furn, undefined);
+});
+
+function makeViewHarness({ loadFileSource, markdownDom = null, storage = null, notify = () => {} } = {}) {
+  const doc = createFakeDocument();
+  const win = createFakeWindow({ document: doc });
+  win.IntersectionObserver = FakeIntersectionObserver;
+  const api = createApiClient({
+    fetchImpl: async (url, init) => {
+      if (url === '/api/preview/open' && init?.method === 'POST') {
+        const body = JSON.parse(init.body);
+        return jsonResponse({ rev: 2, active_rev: 2, last_active_id: 'id-1', items: [{ id: 'id-1', rel: body.rel, name: body.name, rev: 1 }] });
+      }
+      return jsonResponse({ ok: true, states: {} });
+    },
+  });
+  const filesHost = doc.createElement('div');
+  const previewHost = doc.createElement('div');
+  const frame = doc.createElement('iframe');
+  frame.id = 'preview-frame';
+  frame.setAttribute('sandbox', 'allow-scripts');
+  previewHost.appendChild(frame);
+  doc.body.appendChild(filesHost);
+  doc.body.appendChild(previewHost);
+  let view;
+  const reloader = createPreviewReloadController({ onCommit: () => view?.renderPreviewContent() });
+  view = mountFilesPreviewView({
+    filesContainer: filesHost,
+    previewContainer: previewHost,
+    browser: createFileBrowser({ api }),
+    openFiles: createOpenFilesController({ api }),
+    reloader,
+    loadFileSource,
+    markdownDom,
+    pdfLibrary: { loadViewer: async () => ({}) },
+    notify,
+    storage,
+    document: doc,
+    window: win,
+    fetch: async () => jsonResponse({}),
+  });
+  return { doc, win, view, reloader, previewHost, frame };
+}
+
+function gatedLoader() {
+  const gates = new Map();
+  const calls = [];
+  const loader = (rel, opts) => new Promise((resolve, reject) => {
+    calls.push({ rel, ...opts });
+    gates.set(rel, { resolve, reject, opts });
+    opts?.signal?.addEventListener('abort', () => reject(opts.signal.reason), { once: true });
+  });
+  const waitFor = async (rel) => {
+    for (let i = 0; i < 50 && !gates.has(rel); i++) await tick();
+    const gate = gates.get(rel);
+    gates.delete(rel);
+    return gate;
+  };
+  return { loader, calls, waitFor };
+}
+
+test('preview transaction keeps the old document until the new one is prepared; aborted and superseded loads change nothing', async () => {
+  const { loader, waitFor } = gatedLoader();
+  const disposed = [];
+  const text = (rel, body) => ({ kind: 'text', text: body, markdown: false, ver: `v-${rel}`, meta: `m-${rel}`, dispose: () => disposed.push(rel) });
+  const { view, reloader } = makeViewHarness({ loadFileSource: loader });
+
+  const pA = view.openAndReloadDocument('a.txt', 'a.txt');
+  (await waitFor('a.txt')).resolve(text('a.txt', 'AAA'));
+  assert.equal((await pA).status, 'committed');
+  assert.equal(view.elements.sourcePre.textContent, 'AAA');
+  assert.equal(view.previewMode, 'source');
+
+  const pB = view.openAndReloadDocument('b.txt', 'b.txt');
+  const gateB = await waitFor('b.txt');
+  assert.equal(view.elements.sourcePre.textContent, 'AAA', 'old DOM stays while the new document prepares');
+  assert.equal(view.elements.previewTitle.textContent, 'a.txt');
+  reloader.cancel();
+  assert.equal((await pB).status, 'aborted');
+  assert.equal(gateB.opts.signal.aborted, true);
+  assert.equal(view.elements.sourcePre.textContent, 'AAA');
+  assert.equal(view.activeDocument.rel, 'a.txt');
+
+  const pC = view.openAndReloadDocument('c.txt', 'c.txt');
+  const gateC = await waitFor('c.txt');
+  const pD = view.openAndReloadDocument('d.txt', 'd.txt');
+  const gateD = await waitFor('d.txt');
+  assert.equal(gateC.opts.signal.aborted, true, 'a newer open aborts the pending load');
+  gateD.resolve(text('d.txt', 'DDD'));
+  assert.equal((await pC).status, 'superseded');
+  assert.equal((await pD).status, 'committed');
+  assert.equal(view.elements.sourcePre.textContent, 'DDD');
+  assert.deepEqual(disposed, ['a.txt'], 'the replaced committed document is released');
+  view.dispose();
+  assert.deepEqual(disposed, ['a.txt', 'd.txt']);
+});
+
+test('failed opens show a visible error; failed reloads keep the document and report the cause', async () => {
+  const { loader, waitFor, calls } = gatedLoader();
+  const notes = [];
+  const { view } = makeViewHarness({ loadFileSource: loader, notify: (m) => notes.push(m) });
+  const pE = view.openAndReloadDocument('e.txt');
+  (await waitFor('e.txt')).reject(new Error('Cannot read the file (it may have been deleted or moved).'));
+  assert.equal((await pE).status, 'failed');
+  const err = view.elements.renderedPane.querySelector('.pv-error');
+  assert.ok(err);
+  assert.equal(err.getAttribute('role'), 'alert');
+  assert.match(err.textContent, /deleted or moved/);
+  assert.equal(view.elements.renderedPane.hidden, false);
+  assert.equal(view.elements.previewTitle.textContent, 'e.txt');
+
+  const pF = view.openAndReloadDocument('f.txt');
+  (await waitFor('f.txt')).resolve({ kind: 'text', text: 'FFF', markdown: false, ver: 'v1', meta: 'm1' });
+  await pF;
+  view.elements.sourcePre.scrollTop = 120;
+  const pR = view.reloadPreview();
+  const gateR = await waitFor('f.txt');
+  assert.equal(gateR.opts.transactional, true);
+  gateR.reject(new Error('nope'));
+  assert.equal((await pR).status, 'failed');
+  assert.equal(view.elements.sourcePre.textContent, 'FFF');
+  assert.equal(notes.at(-1), '重新读取失败：nope');
+  assert.equal(view.elements.reloadBtn.classList.contains('is-alert'), true);
+
+  const pR2 = view.reloadPreview();
+  (await waitFor('f.txt')).resolve({ kind: 'text', text: 'FFF2', markdown: false, ver: 'v2', meta: 'm2' });
+  assert.equal((await pR2).status, 'committed');
+  assert.equal(view.elements.sourcePre.textContent, 'FFF2');
+  assert.equal(view.elements.sourcePre.scrollTop, 120);
+  assert.equal(notes.at(-1), '已重新读取原文');
+  assert.equal(view.elements.reloadBtn.classList.contains('is-alert'), false);
+  assert.deepEqual(calls.map((c) => c.transactional), [false, false, true, true]);
+  view.dispose();
+});
+
+test('isolated views reuse the single sandboxed #preview-frame; Markdown toggles persist; PDFs show pages, zoom and crop controls', async () => {
+  const fake = makeFakePdf({ numPages: 3 });
+  const storage = createFakeWindow().localStorage;
+  const mdCalls = [];
+  const markdownDom = {
+    toNodes(src, opts) {
+      mdCalls.push(opts);
+      const doc = this.doc;
+      const p = doc.createElement('p');
+      p.textContent = `md:${src}`;
+      return p;
+    },
+  };
+  const sources = {
+    'site/a.html': { kind: 'frame', url: '/api/raw/tok/site/a.html', docKind: 'html', text: '<p>x</p>', ver: 'v', meta: 'm' },
+    'notes.md': { kind: 'text', text: '# Hi', markdown: true, ver: 'v', meta: 'm' },
+    'docs/a.pdf': { kind: 'pdf', doc: fake.pdfDoc, geometry: fake.geometry, ver: 'v9', meta: 'm9' },
+  };
+  const { view, frame, previewHost, doc } = makeViewHarness({ loadFileSource: async (rel) => ({ ...sources[rel] }), markdownDom, storage });
+  markdownDom.doc = doc;
+
+  await view.openAndReloadDocument('site/a.html');
+  assert.equal(view.previewMode, 'frame');
+  assert.ok(view.elements.previewFrame === frame, 'the pre-existing #preview-frame is adopted');
+  assert.equal(frame.getAttribute('src'), '/api/raw/tok/site/a.html');
+  assert.equal(frame.getAttribute('sandbox'), 'allow-scripts');
+  assert.equal(frame.hidden, false);
+  assert.equal(findAll(previewHost, (n) => n.tagName === 'IFRAME').length, 1);
+  assert.equal(view.setPreviewMode('source'), false);
+
+  await view.openAndReloadDocument('notes.md');
+  assert.equal(frame.getAttribute('src'), 'about:blank');
+  assert.equal(frame.hidden, true);
+  assert.equal(view.previewMode, 'rendered');
+  assert.equal(view.elements.renderedPane.querySelector('.mdview').textContent, 'md:# Hi');
+  assert.equal(mdCalls[0].doc, true);
+  assert.equal(mdCalls[0].ids, true);
+  assert.equal(view.setPreviewMode('frame'), false);
+  assert.equal(view.setPreviewMode('source'), true);
+  assert.equal(storage.getItem('pv:mdsrc'), '1');
+  assert.equal(view.elements.sourcePre.textContent, '# Hi');
+  assert.equal(view.zoomStep(1), true);
+  assert.equal(view.elements.zoomLabel.textContent, '115%');
+  assert.equal(view.elements.sourcePre.style['--pv-pre-fs'], '13.8px');
+  view.setPreviewMode('rendered');
+  assert.equal(storage.getItem('pv:mdsrc'), '0');
+  assert.equal(view.elements.downloadLink.getAttribute('href'), '/api/file?path=notes.md&dl=1');
+
+  await view.openAndReloadDocument('docs/a.pdf');
+  assert.equal(view.textZoom, 1, 'text zoom resets for a new document');
+  assert.equal(view.previewMode, 'rendered');
+  const pages = view.elements.renderedPane.querySelector('.pv-pages');
+  assert.equal(pages.querySelectorAll('.pdfpg').length, 3);
+  assert.equal(view.elements.pageLabel.textContent, '3 页');
+  assert.equal(view.elements.pageLabel.hidden, false);
+  assert.equal(view.elements.cropBtn.hidden, false);
+  assert.equal(view.elements.zoomLabel.textContent, '100%');
+  view.zoomStep(1);
+  assert.equal(view.elements.zoomLabel.textContent, '125%');
+  assert.equal(view.pdfView.pageElements().length, 3);
+  assert.equal(view.pdfView.pageAtAnchor().page, 1);
+
+  await view.openAndReloadDocument('notes.md');
+  assert.equal(fake.pdfDoc.destroyed, 1, 'replacing a PDF destroys its pdf.js document');
+  assert.equal(view.elements.cropBtn.hidden, true);
+  assert.equal(view.elements.pageLabel.hidden, true);
+  view.dispose();
+});

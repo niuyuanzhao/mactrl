@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mactrl-gateway-harness"
+version = "0.2.0"
+description = "Opt-in gateway harness plugin: channel-local prompt shaping, tool schema projection, drift guard, commit-gated stream filter, and continuation fold."
+license = { text = "MIT" }
+requires-python = ">=3.12"
+dependencies = [
+    "mactrl-core>=0.2.0,<0.3.0",
+    "pydantic>=2.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[tool.setuptools.packages.find]
+where = ["src"]

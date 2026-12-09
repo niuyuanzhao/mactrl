@@ -1,0 +1,6 @@
+# The configuration directory is mounted read-only at runtime and is not part of the image.
+config/
+__pycache__/
+*.pyc
+*.pyo
+.DS_Store

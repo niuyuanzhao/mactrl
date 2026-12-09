@@ -1,0 +1,114 @@
+name: mactrl-search-rag
+
+# SearXNG stays private; the bridge owns host port 8888 and speaks the SearXNG protocol plus
+# RAG, embeddings and rerank. Secrets reach the bridge only as host-projected single-value files.
+services:
+  searxng:
+    image: ${SEARXNG_IMAGE:-searxng/searxng:latest}
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      # Single-file bind: rewrite the settings file in place so the inode is preserved.
+      - type: bind
+        source: ${SEARXNG_SETTINGS_FILE:?Set SEARXNG_SETTINGS_FILE to the SearXNG settings.yml}
+        target: /etc/searxng/settings.yml
+        read_only: true
+    # Generated once by the host projection at sync; keeps server.secret_key out of settings.yml and git.
+    env_file:
+      - path: ${PLATFORM_DATA_ROOT:?Set PLATFORM_DATA_ROOT to your local container data root}/search-rag/searxng-secret/searxng.env
+        required: false
+    environment:
+      SEARXNG_BASE_URL: "http://localhost:${SEARCH_RAG_PORT:-8888}/"
+      TZ: "${HOST_TZ:-UTC}"
+
+  searxng-bridge:
+    image: ${SEARCH_RAG_IMAGE:-mactrl/search-rag:local}
+    build:
+      context: ${SEARCH_RAG_BUILD_CONTEXT:-${MACTRL_SOURCE_DIR:-../../..}}
+      dockerfile: ${SEARCH_RAG_DOCKERFILE:-packages/integrations/search-rag/Dockerfile}
+    restart: unless-stopped
+    read_only: true
+    user: "65532:65532"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:mode=1777
+    ports:
+      - "127.0.0.1:${SEARCH_RAG_PORT:-8888}:8000"
+    depends_on:
+      - searxng
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - type: bind
+        source: ${PLATFORM_DATA_ROOT:?Set PLATFORM_DATA_ROOT to your local container data root}/search-rag/cache
+        target: /data/cache
+      # Single-file policy bind: update the JSON in place to preserve the inode.
+      - type: bind
+        source: ${SEARCH_RAG_POLICY_FILE:?Set SEARCH_RAG_POLICY_FILE to the bridge policy JSON}
+        target: /etc/searxng-rag/policy.json
+        read_only: true
+      # Directory binds keep atomic replacements visible: the AI Studio bridge env file,
+      # and the host projections that hold only the CPA client key and the Vertex virtual key.
+      - type: bind
+        source: ${PLATFORM_DATA_ROOT:?Set PLATFORM_DATA_ROOT to your local container data root}/aistudio2api
+        target: /run/aistudio2api
+        read_only: true
+      - type: bind
+        source: ${PLATFORM_DATA_ROOT:?Set PLATFORM_DATA_ROOT to your local container data root}/search-rag/cpa-key
+        target: /run/cpa-key
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${PLATFORM_DATA_ROOT:?Set PLATFORM_DATA_ROOT to your local container data root}/search-rag/vertex-vk
+        target: /run/vertex-vk
+        read_only: true
+        bind:
+          create_host_path: false
+    environment:
+      SEARXNG_UPSTREAM: "http://searxng:8080"
+      SEARXNG_RAG_POLICY_FILE: "/etc/searxng-rag/policy.json"
+      AISTUDIO_BASE: "http://host.docker.internal:${AISTUDIO2API_PORT:-2048}"
+      AISTUDIO_ENV_FILE: "/run/aistudio2api/.env"
+      CPA_API_BASE: "http://host.docker.internal:${CPA_PORT:-8317}/v1"
+      # Empty so that rotations of the projected file take effect.
+      CPA_API_KEY: ""
+      UCP_ENV_FILE: "/run/cpa-key/cpa.env"
+      BIFROST_BASE: "http://host.docker.internal:${BIFROST_PORT:-19000}"
+      VERTEX_VK_FILE: "/run/vertex-vk/vertex-api.virtual-key.json"
+      GCP_REQUIRE_VK: "1"
+      TOP_K: "6"
+      FETCH_TOP_N: "10"
+      CHUNK_SIZE: "800"
+      CHUNK_OVERLAP: "120"
+      MAX_CHUNKS_PER_DOC: "8"
+      MAX_TOTAL_CHUNKS: "60"
+      MAX_CHUNKS_PER_SOURCE: "2"
+      EMBED_CACHE_TTL_S: "1209600"
+      PDF_CACHE_TTL_S: "2592000"
+      HTML_CACHE_FILE_TTL_S: "172800"
+      CACHE_SWEEP_INTERVAL_S: "21600"
+      ONLINE_PROBE_TIMEOUT_S: "3"
+      EMBED_BATCH_SIZE: "32"
+      EMBED_TIMEOUT_S: "25"
+      FETCH_CONCURRENCY: "12"
+      FETCH_TIMEOUT_S: "8"
+      FETCH_HARD_DEADLINE_S: "12"
+      OCR_MAX_PAGES: "6"
+      PIPELINE_TIMEOUT_S: "45"
+      CACHE_DIR: "/data/cache"
+      TZ: "${HOST_TZ:-UTC}"
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2).read()"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s

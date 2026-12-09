@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+# Standalone installs require `uv pip compile/install --overrides` with `mcp>=2.0.0,<3`
+# because upstream `colab-cli-mcp` pins an older `mcp` range.
+[project]
+name = "colab-multi-mcp"
+version = "0.2.0"
+description = "Multi-account Google Colab MCP multiplexer, slot registry, keepalive agent, and CCU history tracker (mpcolab)."
+license = { text = "MIT" }
+requires-python = ">=3.12"
+dependencies = [
+    "colab-cli-mcp>=0.1.0",
+    "google-auth>=2.20",
+    "google-auth-oauthlib>=1.0",
+    "google-colab-cli>=0.8.0",
+    "mactrl-core>=0.2.0,<0.3.0",
+    "mcp>=2.0",
+    "nbformat>=5.9",
+    "PyYAML>=6.0",
+    "requests>=2.31",
+]
+
+[project.scripts]
+colab-multi-mcp = "mpcolab.mcp_server:main"
+colab-account = "mpcolab.account_cli:main"
+colab-keepalive = "mpcolab.keepalive_cli:main"
+colab-ccu-history = "mpcolab.ccu_history:main"
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+mpcolab = ["assets/*"]

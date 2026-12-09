@@ -1,37 +1,52 @@
-[build-system]
-requires = ["setuptools>=68"]
-build-backend = "setuptools.build_meta"
-
-[project]
-name = "mactrl"
-version = "0.1.3"
-description = "MaCtrl: declarative macOS workstation CLI and host TCC-anchor lifecycle manager (mpcli + mphost)."
-readme = "README.md"
-license = { text = "MIT" }
-requires-python = ">=3.11"
-dependencies = [
-    "httpx>=0.27",
-    "lxml>=5.0",
-    "mactrl-core>=0.1.1",
-    "packaging>=23",
-    "pydantic>=2.0",
-    "PyYAML>=6.0",
-    "typer>=0.12",
-]
-
-[project.scripts]
-mactrl = "mpcli.main:app"
-
-[project.optional-dependencies]
-dev = ["pytest>=8.0"]
-
-[tool.setuptools.packages.find]
-where = ["src"]
-
-[tool.setuptools.package-data]
-mpcli = ["assets/zsh/*.zsh", "assets/zsh/completions/*", "assets/mactex/*.swift", "installers/hammerspoon/*.lua"]
-
 [tool.pytest.ini_options]
-testpaths = ["tests"]
-pythonpath = ["src", "tests/cli", "tests/host"]
+testpaths = [
+    "packages/core/tests",
+    "packages/workspace/tests",
+    "packages/cli/tests",
+    "packages/containers/tests",
+    "packages/gateway/tests",
+    "packages/gateway-harness/tests",
+    "packages/gateway-offload/tests",
+    "packages/transcripts/tests",
+    "packages/knowledge/tests",
+    "packages/explainer/tests",
+    "packages/documents/tests",
+    "packages/voice/tests",
+    "packages/notifications/tests",
+    "packages/integrations/claude/tests",
+    "packages/integrations/canvas/tests",
+    "packages/integrations/colab/tests",
+    "packages/integrations/search-rag/tests",
+    "packages/integrations/vpnbox/tests",
+    "packages/integrations/tailscale-lanproxy/tests",
+    "packages/integrations/rime-rerank/tests",
+    "packages/integrations/macos-pdf-tools/tests",
+    "packages/host/tests",
+    "native/tcc-anchor",
+    "tests/isolated",
+]
+pythonpath = [
+    "packages/core/src",
+    "packages/workspace/src",
+    "packages/cli/src",
+    "packages/containers/src",
+    "packages/gateway/src",
+    "packages/gateway-harness/src",
+    "packages/gateway-offload/src",
+    "packages/transcripts/src",
+    "packages/knowledge/src",
+    "packages/explainer/src",
+    "packages/documents/src",
+    "packages/voice/src",
+    "packages/notifications/src",
+    "packages/integrations/claude/src",
+    "packages/integrations/canvas/src",
+    "packages/integrations/colab/src",
+    "packages/integrations/search-rag/src",
+    "packages/integrations/vpnbox/src",
+    "packages/integrations/tailscale-lanproxy/src",
+    "packages/integrations/rime-rerank/src",
+    "packages/integrations/macos-pdf-tools/src",
+    "packages/host/src",
+]
 addopts = "-q"

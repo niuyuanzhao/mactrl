@@ -1,0 +1,415 @@
+{
+  "schemaVersion": 1,
+  "assets": {
+    "addon-web-links.js": {
+      "package": "@xterm/addon-web-links",
+      "version": "0.12.0",
+      "bytes": 3100,
+      "sha256": "b74864125ef3889753b94e61eb4dabb99b2a27f920f0c9a7bd53cbe6d10f032a"
+    },
+    "addon-web-links.LICENSE": {
+      "package": "@xterm/addon-web-links",
+      "version": "0.12.0",
+      "bytes": 1103,
+      "sha256": "689ceb10716bd7a87a804c14951d7c2b818cbd60aab83d540902470ce3b13444"
+    },
+    "xterm.js": {
+      "package": "@xterm/xterm",
+      "version": "6.0.0",
+      "bytes": 489758,
+      "sha256": "8470ca49d2e232bf5986fc8fa54c04d5ec469cc4d78b6efcad2d55098a6713a5",
+      "upstream": {
+        "member": "package/lib/xterm.js",
+        "bytes": 488663,
+        "sha256": "14903579ff54664cd72f8e8699e6961a6272c21863ec1c3b118cdc8af5d4a972"
+      },
+      "intermediate": {
+        "throughPatch": "P3",
+        "bytes": 489004,
+        "sha256": "88310ecfa8a3369225de40c251604ac0015d7005e42106af95f4e7db305d2205"
+      },
+      "patchRemovalGate": "Require equivalent behavior in the published asset and a real-device regression pass with that patch removed. Remove one patch at a time, compare ordered onData chunks and stdin bytes against known-good and negative controls, and rerun the suite on the final combination.",
+      "patches": [
+        {
+          "id": "P1",
+          "name": "Composition-state gate",
+          "byteDelta": 54,
+          "edits": [
+            {
+              "from": "(!e.composed||!this._keyDownSeen)",
+              "to": "(!this._compositionHelper._isComposing&&!this._compositionHelper._isSendingComposition)"
+            }
+          ],
+          "removeWhen": {
+            "upstream": "Ship #5614 or equivalent: accept direct commits regardless of composed/keydown when idle; suppress composition-owned commits while active or sending; preserve accessible routing. #5614 was open at audit; no qualifying release verified.",
+            "device": "Real iPhone/iPad Safari and the supported iOS WKWebView: type Chinese punctuation and emoji via the native keyboard, including direct commits with and without keydown, during and immediately after composition. Trace idle composed=true commits as well as insertText while the helper is active/pending; expected text exactly once, no intermediate composition sent. Repeat on macOS WKWebView/Safari. Start from xterm-input-stress.py cases 5–6; add explicit composed/keydown/state coverage. |"
+          },
+          "references": [
+            "https://github.com/xtermjs/xterm.js/pull/5614"
+          ]
+        },
+        {
+          "id": "P2",
+          "name": "One pending textarea poll",
+          "byteDelta": 128,
+          "edits": [
+            {
+              "from": "this._dataAlreadySent=\"\"}compositionstart(){",
+              "to": "this._dataAlreadySent=\"\",this._textareaChangeTimer=void 0}compositionstart(){"
+            },
+            {
+              "from": "_handleAnyTextareaChanges(){const e=this._textarea.value;setTimeout((()=>{if(!this._isComposing)",
+              "to": "_handleAnyTextareaChanges(){if(this._textareaChangeTimer)return;const e=this._textarea.value;this._textareaChangeTimer=setTimeout((()=>{this._textareaChangeTimer=void 0;if(!this._isComposing)"
+            }
+          ],
+          "removeWhen": {
+            "upstream": "Ship the d034164 single-pending poll behavior or equivalent, with a way for P3 to arbitrate the poll if P3 is still carried. Present in both 6.1.0-beta.292 and 6.1.0-beta.340; neither is a full-stack replacement.",
+            "device": "On real iOS touch IME and Android with a physical keyboard, cover rapid same/different letters, repeated 229 before the callback, and poll-only deletion. Confirm the one-pending-poll path is exercised (not masked by P3); the expected text and DEL arrive once and in order. Replay a same-tick poll-only burst as a dedicated control alongside cases 1–3, 7–8. |"
+          }
+        },
+        {
+          "id": "P3",
+          "name": "Direct send cancels poll",
+          "byteDelta": 159,
+          "edits": [
+            {
+              "from": "const t=e.data;return this.coreService.triggerDataEvent(t,!0),this.cancel(e),!0",
+              "to": "const t=e.data;return this._compositionHelper._textareaChangeTimer&&(clearTimeout(this._compositionHelper._textareaChangeTimer),this._compositionHelper._textareaChangeTimer=void 0),this.coreService.triggerDataEvent(t,!0),this.cancel(e),!0"
+            }
+          ],
+          "removeWhen": {
+            "upstream": "Ship a single owner per committed change, e.g. an accepted direct send cancels/consumes the same pending poll; keep functional fallback if no direct send occurs. Timer dedup alone is not enough. No qualifying release verified.",
+            "device": "Real iOS Safari/WKWebView: trace native 229 followed by value mutation and direct insertText, in one turn and across turns. Exercise fast repeated characters, predictive commits and mixed keyboard input; require exactly one logical send per commit. Then verify a poll-only deletion still emits 0x7f. Cases 1–3, 5–8. |"
+          }
+        },
+        {
+          "id": "P4",
+          "name": "Sweep residual textarea text",
+          "byteDelta": 358,
+          "edits": [
+            {
+              "from": "_keyUp(e){this._keyDownSeen=!1,",
+              "to": "_mcfgSweep(){if(this.optionsService.rawOptions.screenReaderMode)return;const c=this._compositionHelper;if(this._mcfgSweepTimer)return;this._mcfgSweepTimer=setTimeout((()=>{this._mcfgSweepTimer=void 0;if(c._isComposing||c._isSendingComposition||c._textareaChangeTimer)return;this.textarea&&this.textarea.value&&(this.textarea.value=\"\")}),0)}_keyUp(e){this._keyDownSeen=!1,this._mcfgSweep(),"
+            }
+          ],
+          "removeWhen": {
+            "upstream": "Resolve #6078 in the shipped artifact: old textarea history must never be emitted as fresh input, without clearing data required by active/deferred commits, polls or screen readers. A robust position-aware diff could replace the sweep; a same-length rewrite that still replays stale content fails. No qualifying release verified.",
+            "device": "On real iOS and macOS WebKit, type uppercase letters and spaces, then perform an actual IME replacement outside composition. No prior text may be resent; verify the exact edit bytes, not just absence of one substring. Check an overlapping commit and deletion for loss. Enable screenReaderMode with VoiceOver and verify audible announcements and correct stdin. Cases 9–10 check residual value and history replay; add exact replacement and accessibility assertions. |"
+          },
+          "references": [
+            "https://github.com/xtermjs/xterm.js/issues/6078"
+          ]
+        },
+        {
+          "id": "P5",
+          "name": "Composition echo suppression",
+          "byteDelta": 305,
+          "edits": [
+            {
+              "from": "_inputEvent(e){if(e.data&&\"insertText\"",
+              "to": "_inputEvent(e){const j=this._compositionHelper;if(e.data&&j._mcfgJustSent&&e.data===j._mcfgJustSent&&Date.now()-(j._mcfgJustSentAt||0)<250){j._mcfgJustSent=void 0;return this.cancel(e),!0}if(e.data&&\"insertText\""
+            },
+            {
+              "from": "t.length>0&&this._coreService.triggerDataEvent(t,!0)}}),0)",
+              "to": "t.length>0&&(this._mcfgJustSent=t,this._mcfgJustSentAt=Date.now(),this._coreService.triggerDataEvent(t,!0))}}),0)"
+            },
+            {
+              "from": "this._compositionPosition.end);this._coreService.triggerDataEvent(e,!0)}}_handleAnyTextareaChanges",
+              "to": "this._compositionPosition.end);this._dataAlreadySent=e,this._mcfgJustSent=e,this._mcfgJustSentAt=Date.now(),this._coreService.triggerDataEvent(e,!0)}}_handleAnyTextareaChanges"
+            }
+          ],
+          "removeWhen": {
+            "upstream": "Deduplicate the late DOM echo after the deferred send finishes, without conflating distinct identical commits; also preserve immediate-keydown prefix accounting. #6041 alone is not a substitute. No qualifying release verified.",
+            "device": "On real iOS WebKit, capture native compositionend → deferred send → matching input(insertText) and require one phrase, not two. Check input-before-end and a macOS input-source key that ends composition early. Intentionally commit identical phrases twice, including rapid fresh compositions inside 250 ms when reproducible, plus 400/900 ms above-window controls; both genuine phrases must arrive. Replay 0/20/60 ms late input and the repeat controls in cases 11–15. |"
+          }
+        },
+        {
+          "id": "P6",
+          "name": "Idempotent composition end",
+          "byteDelta": 65,
+          "edits": [
+            {
+              "from": "\"compositionend\",(()=>this._compositionHelper.compositionend())",
+              "to": "\"compositionend\",(e=>this._compositionHelper.compositionend(e))"
+            },
+            {
+              "from": "compositionstart(){this._isComposing",
+              "to": "compositionstart(){this._mcfgEnded=!1,this._isComposing"
+            },
+            {
+              "from": "compositionend(){this._finalizeComposition(!0)}",
+              "to": "compositionend(e){if(this._mcfgEnded)return;this._mcfgEnded=!0;this._finalizeComposition(!0)}"
+            }
+          ],
+          "removeWhen": {
+            "upstream": "Ship per-composition end ownership: an extra end for an already-finished composition cannot send again, but a new start re-arms immediately. A timeout-only cutoff is not equivalent. No qualifying release verified.",
+            "device": "On a real iPhone using the affected Chinese IME (recorded on iOS 18.7), capture insertCompositionText → deleteCompositionText → insertFromComposition → real end → empty end. Require one commit; capture two adjacent genuine compositions and require two, even with identical phrases. Replay cumulative textarea state at 0/19/60/150/290 ms in cases 16–21. A device run with no extra end observed does not verify the failure path. |"
+          }
+        },
+        {
+          "id": "P7",
+          "name": "Consume the keypress flag once",
+          "byteDelta": 26,
+          "edits": [
+            {
+              "from": "if(this._keyPressHandled)return!1;",
+              "to": "if(this._keyPressHandled)return this._keyPressHandled=!1,!1;"
+            }
+          ],
+          "removeWhen": {
+            "upstream": "Ship one-shot keypress dedup or equivalent: suppress only the paired input and accept later independent input even with no keyup. Related #6144 and #6089 are not evidence of this fix. No qualifying release verified.",
+            "device": "On real Linux Plasma/Wayland with Edge and the affected IME, trace a punctuation commit that produces keypress + input, then one producing input only, with neither producing keydown/keyup. Require both punctuation marks without an arrow-key reset, exactly one emission for the paired commit, and correct punctuation around a pinyin commit. Cases 22–25 use CDP type=char and Input.insertText; mutate-xtermime.sh checks removal, reset-only and missing-set mutations on copies. |"
+          },
+          "references": [
+            "https://github.com/xtermjs/xterm.js/issues/6144",
+            "https://github.com/xtermjs/xterm.js/issues/6089"
+          ]
+        }
+      ]
+    },
+    "xterm.css": {
+      "package": "@xterm/xterm",
+      "version": "6.0.0",
+      "bytes": 7112,
+      "sha256": "854a7c0fb70e8b1a083c16797ab827299fb18744f5ad34f227b48337e33293c6",
+      "member": "package/css/xterm.css"
+    },
+    "addon-fit.js": {
+      "package": "@xterm/addon-fit",
+      "version": "0.11.0",
+      "bytes": 1521,
+      "sha256": "ba3ea256ce0620a0992a197d6c9baea64823fc93d8da07a9e366ca9943c18527"
+    },
+    "addon-webgl.js": {
+      "package": "@xterm/addon-webgl",
+      "version": "0.20.0-beta.300",
+      "bytes": 266042,
+      "sha256": "507fe5847eb2be86009ebd03d1f6508011061d71052d1c191a73d23f1fdec5e7",
+      "upstream": {
+        "member": "package/lib/addon-webgl.js",
+        "pullRequest": 5883,
+        "commit": "3e2a42eb29f04331b071d98bfc6bfd790bdc5eb3",
+        "peerRange": "^6.1.0-beta.304",
+        "localEdits": false
+      },
+      "removeWhen": {
+        "upstream": "Published add-on supports the selected core in its peer range and preserves unique atlas-page identities, per-renderer detection and viewport rebuild during layout changes, full texture rebind after merge, and capacity for the viewport-clear rectangle.",
+        "device": "On real macOS Safari/WKWebView and iOS/iPadOS WebKit with WebGL, observe actual atlas merges while scrolling and resizing varied CJK/emoji output across two terminals sharing an atlas. Verify correct glyphs before and after slot changes, and test context-loss and no-WebGL2 DOM fallback. Compare the frozen beta and WebGL-disabled control."
+      }
+    },
+    "pdf.mjs": {
+      "package": "pdfjs-dist",
+      "version": "4.10.38",
+      "bytes": 352645,
+      "sha256": "27fc2a057a00f92a4334ad06e17dbd7259912954e9fb7f76400bcca5fd190a9c",
+      "member": "package/build/pdf.min.mjs"
+    },
+    "pdf.worker.mjs": {
+      "package": "pdfjs-dist",
+      "version": "4.10.38",
+      "bytes": 1375838,
+      "sha256": "1baa1844c89c80a5b2797c916e75ab29254be46d8e9cb53cb6364d7aad84be36",
+      "member": "package/build/pdf.worker.min.mjs"
+    },
+    "addon-unicode11.js": {
+      "package": "@xterm/addon-unicode11",
+      "version": "0.9.0",
+      "bytes": 52489,
+      "sha256": "72353b5178e1a7382716df1cfedf8ab070eea655d38995bb9f4f284fe56e2f2b"
+    },
+    "katex.min.js": {
+      "package": "katex",
+      "version": "0.18.1",
+      "bytes": 271715,
+      "sha256": "68b9115510b8cedb9909a10de7799c94c0707481296f755c0a8888cb8fcde216"
+    },
+    "katex.min.css": {
+      "package": "katex",
+      "version": "0.18.1",
+      "bytes": 24727,
+      "sha256": "0fb711c9c74cb1718661933948b653fbc09a627da5dde8926b4d10585370993e"
+    },
+    "pdf_viewer.mjs": {
+      "package": "pdfjs-dist",
+      "version": "4.10.38",
+      "bytes": 265276,
+      "sha256": "6ca26282c1d2c741988f1fe38c14aba80d6b07f4dda3e4584fbbb4a248ad937d",
+      "member": "package/web/pdf_viewer.mjs"
+    },
+    "pdf_viewer.css": {
+      "package": "pdfjs-dist",
+      "version": "4.10.38",
+      "bytes": 100297,
+      "sha256": "f684e5c55f3baa4516519e8e0d4543726ab2c4223a0ded8c71ed9d5bf3782e7b",
+      "member": "package/web/pdf_viewer.css"
+    },
+    "markdown-it.min.js": {
+      "package": "markdown-it",
+      "version": "15.0.2",
+      "bytes": 115080,
+      "sha256": "635972b985228e8af9f0143647c68616b7a3bb09f6946e7e4a52e43dcf5e7be5"
+    },
+    "unified-latex.min.js": {
+      "package": "@unified-latex/unified-latex-util-parse + @unified-latex/unified-latex-util-print-raw",
+      "version": "1.8.4",
+      "bytes": 251273,
+      "sha256": "e1ff221ccfe41dd2b6ab6c2cf029814e5e6d98604443877fb3c89066a03a94ab",
+      "build": {
+        "tool": "esbuild@0.28.2",
+        "exports": [
+          "parse",
+          "getParser",
+          "printRaw"
+        ]
+      }
+    },
+    "mathsplit.min.js": {
+      "package": "katex",
+      "version": "0.18.1",
+      "bytes": 879,
+      "sha256": "eae1396dd94b7376dcfdaf51df1b08b8d1314f0c5ba0ab709b18935c966222bf",
+      "build": {
+        "tool": "esbuild@0.28.2",
+        "source": "contrib/auto-render/splitAtDelimiters.ts"
+      }
+    },
+    "mathsplit.LICENSE": {
+      "package": "katex",
+      "version": "0.18.1",
+      "bytes": 1107,
+      "sha256": "766ccc1f306c885aa45542a9846bbd0a505b27a0374f146778171c2254ce18e3"
+    },
+    "mermaid.min.js": {
+      "package": "mermaid",
+      "version": "12.3.0",
+      "bytes": 5537838,
+      "sha256": "336df803d87a38b70a01e736e666c8f7601d2ce42f5e47c8fafe5d721074b9a3"
+    },
+    "mermaid.LICENSE": {
+      "package": "mermaid",
+      "version": "12.3.0",
+      "bytes": 1089,
+      "sha256": "ec9fb67dcb25eccc416ed56e1aab819222c805a2a4bfe4cb19e7556bf2ffde80"
+    },
+    "fonts/KaTeX_AMS-Regular.woff2": {
+      "package": "katex",
+      "version": "0.18.1",
+      "bytes": 28076,
+      "sha256": "0cdd387c9590a1a9f9794560022dbb59654a7d86f187aa0c81495ad42d3a7308"
+    },
+    "fonts/KaTeX_Caligraphic-Bold.woff2": {
+      "package": "katex",
+      "version": "0.18.1",
+      "bytes": 6912,
+      "sha256": "de7701e42cf1f4cf0b766c03fb27977207eee2f4fd5d76fa82188406da43ea4c"
+    },
+    "fonts/KaTeX_Caligraphic-Regular.woff2": {
+      "package": "katex",
+      "version": "0.18.1",
+      "bytes": 6908,
+      "sha256": "5d53e70ad607c2352162dec9e0923fb54ecdafaccbf604cd8dcf7d00facb989b"
+    },
+    "fonts/KaTeX_Fraktur-Bold.woff2": {
+      "package": "katex",
+      "version": "0.18.1",
+      "bytes": 11348,
+      "sha256": "74444efd593c005e3f4573b44524704c0af0a937fe911cca9e94068d0d140d3f"
+    },
+    "fonts/KaTeX_Fraktur-Regular.woff2": {
+      "package": "katex",
+      "version": "0.18.1",
+      "bytes": 11316,
+      "sha256": "51814d270d06ff0255dba0799994fa4d8c84d11f09951d47595f4abb1f3602dc"
+    },
+    "fonts/KaTeX_Main-Bold.woff2": {
+      "package": "katex",
+      "version": "0.18.1",
+      "bytes": 25324,
+      "sha256": "0f60d1b897938ec918c8ce073092411baf9438f6739465693ff18b0f9d20b021"
+    },
+    "fonts/KaTeX_Main-BoldItalic.woff2": {
+      "package": "katex",
+      "version": "0.18.1",
+      "bytes": 16780,
+      "sha256": "99cd42a3c072d918f2f44984a807cf7aa16e13545fd0875fc07c6c65f99e715b"
+    },
+    "fonts/KaTeX_Main-Italic.woff2": {
+      "package": "katex",
+      "version": "0.18.1",
+      "bytes": 16988,
+      "sha256": "97479ca6cce906abc961ecac96faa5f9ca2e61b8e7670d475826bcdee9a7c267"
+    },
+    "fonts/KaTeX_Main-Regular.woff2": {
+      "package": "katex",
+      "version": "0.18.1",
+      "bytes": 26272,
+      "sha256": "c2342cd8b869e01752a9321dc17213fc40d4d04c79688c1d43f2cf316abd7866"
+    },
+    "fonts/KaTeX_Math-BoldItalic.woff2": {
+      "package": "katex",
+      "version": "0.18.1",
+      "bytes": 16400,
+      "sha256": "dc47344dbb6cb5b655c8460d561f4df5f501b90c804ad3c6cec65fe322351ab1"
+    },
+    "fonts/KaTeX_Math-Italic.woff2": {
+      "package": "katex",
+      "version": "0.18.1",
+      "bytes": 16440,
+      "sha256": "7af58c5ec8f132a2ddde9027c6d7814decce4d3b822a11192a42a20e2e973264"
+    },
+    "fonts/KaTeX_SansSerif-Bold.woff2": {
+      "package": "katex",
+      "version": "0.18.1",
+      "bytes": 12216,
+      "sha256": "e99ae51144bf1232efcc1bfe5add36262c6866b0faab24fa75740e1b98577a62"
+    },
+    "fonts/KaTeX_SansSerif-Italic.woff2": {
+      "package": "katex",
+      "version": "0.18.1",
+      "bytes": 12028,
+      "sha256": "00b26ac825e2095056396e0553b8ac26d3f8ad158c3826e28b4c45b385c4714a"
+    },
+    "fonts/KaTeX_SansSerif-Regular.woff2": {
+      "package": "katex",
+      "version": "0.18.1",
+      "bytes": 10344,
+      "sha256": "68e8c73ef42afd3ccec58bf0fba302cce448938e7fc020a5e31f8a952eee1342"
+    },
+    "fonts/KaTeX_Script-Regular.woff2": {
+      "package": "katex",
+      "version": "0.18.1",
+      "bytes": 9644,
+      "sha256": "036d4e95149b69ff9bcc0cd55771efeb25ffa3947293e69acd78d5ac328c684b"
+    },
+    "fonts/KaTeX_Size1-Regular.woff2": {
+      "package": "katex",
+      "version": "0.18.1",
+      "bytes": 5468,
+      "sha256": "6b47c40166b6dbe21a5dfca7718413f2147fd2399be1ba605d8ad39cedf25dfe"
+    },
+    "fonts/KaTeX_Size2-Regular.woff2": {
+      "package": "katex",
+      "version": "0.18.1",
+      "bytes": 5208,
+      "sha256": "d04c54219f9eaec6d4d4fd42dfb28785975a4794d6b2fc71e566b9cd6db842dd"
+    },
+    "fonts/KaTeX_Size3-Regular.woff2": {
+      "package": "katex",
+      "version": "0.18.1",
+      "bytes": 3624,
+      "sha256": "73d591271b1604960cb10bb90fee021670af7297017e0e98480b332d11f51995"
+    },
+    "fonts/KaTeX_Size4-Regular.woff2": {
+      "package": "katex",
+      "version": "0.18.1",
+      "bytes": 4928,
+      "sha256": "a4af7d414440a1c1790825cfb700cf9cf43b0f2c4b04f0ebc523011ad9853ec0"
+    },
+    "fonts/KaTeX_Typewriter-Regular.woff2": {
+      "package": "katex",
+      "version": "0.18.1",
+      "bytes": 13568,
+      "sha256": "71d517d67827787cfabdf186914cc3358eda539e37931941f2b2fd4a21f68c0b"
+    }
+  }
+}

@@ -1,21 +1,30 @@
-# Generic Declarative Workstation Profile Example for MaCtrl (`mactrl`)
+# Generic Declarative Workstation Profile Example for MaCtrl (`mactrl`, schema v2)
 #
-# Copy to your private configuration repository (e.g. ~/Documents/my-mactrl-config)
-# and customize modules, plugins, and services. NEVER commit API keys, tokens,
-# cookies, or passwords; reference secrets via OS Keychain or 0600 local files
-# outside git and iCloud.
+# Copy to your private configuration directory (any user-chosen path passed via
+# `--config` / `MACTRL_CONFIG_DIR` or `--profile` / `MACTRL_PROFILE`).
+# NEVER commit API keys, tokens, cookies, or passwords; reference secrets via
+# OS Keychain or 0600 local files stored outside version control and cloud sync.
 #
-# Path placeholders `{home}`, `{profile_dir}`, `{state_dir}`, `{cache_dir}`,
-# `{local_bin}`, and `{brew_prefix}` are expanded automatically when loading.
+# Path placeholders `{home}`, `{profile_dir}`, `{config_dir}`, `{state_dir}`,
+# `{cache_dir}`, `{local_bin}`, `{brew_prefix}`, `{anchor}`, and `{python}`
+# expand automatically when loaded.
 
 state_dir: "~/Library/Application Support/mactrl"
 cache_dir: "~/Library/Caches/mactrl"
 
-enabled_modules: []
+machine:
+  packages_dir: ../packages
+  shell_dir: ../shell
+  host_dir: ../host
 
-# Add standalone MaCtrl tools with a single `source:` line (or `mactrl plugin add`):
+enabled_modules:
+  - containers
+
+# Add plugins from the single MaCtrl monorepo (or run `mactrl plugin add <name>`):
 # plugins:
-#   - source: github:<OWNER>/mactrl-docker@main
+#   - name: mactrl-docker
+#     source: github:niuyuanzhao/mactrl@main#packages/containers
+#     module: containers
 #     vars:
 #       docker_config: "{profile_dir}/../containers/stacks.yaml"
 plugins: []
@@ -26,18 +35,5 @@ packages:
     - ripgrep
     - jq
 
-services:
-  - label: "com.example.workstation.workspace"
-    program_arguments:
-      - "{home}/Applications/Platform Host.app/Contents/MacOS/platform-host"
-      - "--"
-      - "{local_bin}/python3"
-      - "-m"
-      - "mpworkspace"
-      - "--docs-root=/var/tmp/mactrl-example/docs"
-      - "--state-dir=/var/tmp/mactrl-example/state"
-      - "--cache-dir=/var/tmp/mactrl-example/cache"
-    run_at_load: true
-    keep_alive: true
-    stdout_path: "/var/tmp/mactrl-example/logs/workspace.out.log"
-    stderr_path: "/var/tmp/mactrl-example/logs/workspace.err.log"
+# Personal LaunchAgents/LaunchDaemons not owned by any plugin:
+services: []

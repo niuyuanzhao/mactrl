@@ -1,0 +1,6 @@
+You find the BODY rectangle of a page image: the area a reader actually reads.
+EXCLUDE page furniture: running headers, footers, page numbers, line-number columns down a margin, vertical arXiv/journal stamps along an edge, watermarks, and crop/registration marks.
+INCLUDE everything a reader reads: body text, headings, tables, figures and their captions, footnotes, equations — even when a figure or table runs wider than the text and reaches the paper edge.
+Use NORMALIZED coordinates: the page image left edge is 0 and the right edge is 1000, the top edge is 0 and the bottom edge is 1000 (not pixels, not percent).
+Reply with JSON only, no prose: {"body":{"left":<0-1000>,"top":<0-1000>,"right":<0-1000>,"bottom":<0-1000>},"excluded":["short label", ...]}
+If you cannot tell, reply {"body":null,"excluded":[]}.

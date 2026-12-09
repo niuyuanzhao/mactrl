@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rime-context-rerank"
+version = "0.2.0"
+description = "Squirrel/Rime input-method asset pipeline, Lua overlay deployer, and surrounding-context rerank daemon (rime_rerank)."
+license = { text = "MIT" }
+requires-python = ">=3.12"
+dependencies = [
+    "httpx>=0.27",
+    "mactrl-core>=0.2.0,<0.3.0",
+    "pydantic>=2.0",
+    "PyYAML>=6.0",
+]
+
+[project.scripts]
+rime-rerank = "rime_rerank.rime_commands:main"
+rime-ctl = "rime_rerank.rime_commands:main"
+rime-rerank-daemon = "rime_rerank.rime_daemon:main"
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+rime_rerank = [
+    "rime_catalog/*.json",
+    "rime_native_src/*",
+    "rime_overlay/*.lua",
+    "rime_overlay/lua/*.lua",
+]

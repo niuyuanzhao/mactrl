@@ -1,0 +1,10 @@
+{
+  "locale": "zh-Hans",
+  "messages": {
+    "proxy.upstream_unreachable": "上游未启动或不可达（{error}）\n",
+    "proxy.a2a_no_session": "AI Studio 管理页:工作台拿不到登录会话。检查容器是否在跑、ADMIN_PASSWORD 是否和 {source} 一致。\n",
+    "proxy.forbidden": "forbidden\n",
+    "code.evicted_page": "<!doctype html><meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>代码</title><body style=\"margin:0;height:100vh;display:flex;flex-direction:column;\nalign-items:center;justify-content:center;gap:14px;background:#1e1e1e;color:#ccc;\nfont:15px -apple-system,sans-serif\">\n<div>代码已在另一处打开</div>\n<button onclick=\"location.replace('/')\" style=\"font:inherit;height:44px;padding:0 16px;border:1px solid #3c3c3c;border-radius:10px;background:#252526;color:#ddd;cursor:pointer\">在此处接管</button>\n</body>",
+    "code.closed_page": "<!doctype html><meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>代码</title><body style=\"margin:0;height:100vh;display:flex;flex-direction:column;\nalign-items:center;justify-content:center;gap:14px;background:#1e1e1e;color:#ccc;\nfont:15px -apple-system,sans-serif\">\n<div>代码层已关闭</div>\n<button onclick=\"location.replace('/')\" style=\"font:inherit;height:44px;padding:0 16px;border:1px solid #3c3c3c;border-radius:10px;background:#252526;color:#ddd;cursor:pointer\">重新打开</button>\n</body>"
+  }
+}

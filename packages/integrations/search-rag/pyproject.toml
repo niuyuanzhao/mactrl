@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "searxng-rag"
+version = "0.2.0"
+description = "SearXNG-protocol search, RAG document chunking/embeddings, OCR PDF extraction, and listwise rerank bridge (mpsearchrag)."
+license = { text = "MIT" }
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115",
+    "httpcore>=1.0.9",
+    "httpx>=0.28",
+    "langchain-text-splitters>=0.3",
+    "lxml>=5.3",
+    "mactrl-core>=0.2.0,<0.3.0",
+    "markdownify>=0.13",
+    "numpy>=2.0",
+    "pydantic>=2.0",
+    "pymupdf>=1.24,<2",
+    "pymupdf4llm>=0.0.17,<2",
+    "python-dotenv>=1.0",
+    "readability-lxml>=0.8.1",
+    "uvicorn[standard]>=0.32",
+]
+
+[project.scripts]
+searxng-rag = "mpsearchrag.__main__:main"
+mpsearchrag = "mpsearchrag.__main__:main"
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[tool.setuptools.packages.find]
+where = ["src"]

@@ -1,0 +1,450 @@
+schema_version: 2
+name: claude-code-kit
+package: mpclaude
+description: Claude Code managed settings, hooks, MCP registry, tmux selector, and session supervisor.
+requires:
+  mactrl: ">=0.2.0,<0.3.0"
+  core: ">=0.2.0,<0.3.0"
+  plugins: []
+  brew_formulae:
+    - fzf
+    - gh
+    - ripgrep
+    - tmux
+  brew_casks:
+    - claude-code@latest
+  python:
+    - "claude-code-kit>=0.2.0,<0.3.0"
+vars:
+  claude_settings: "{profile_dir}/../claude/integration.yaml"
+  claude_md_source: "{profile_dir}/../claude/global-CLAUDE.md"
+  legacy_block_name: macos-platform
+  host_settings: "{profile_dir}/../host/host.yaml"
+services:
+  - label: org.macos-platform.tmux
+    domain: gui
+    anchored: true
+    module: host-cutover
+    program_arguments:
+      - "{anchor}"
+      - "--"
+      - "{python}"
+      - "-I"
+      - "-B"
+      - "-m"
+      - "mpclaude.tmux_server"
+      - "--socket=claude"
+    environment_variables:
+      HOME: "{home}"
+      LANG: en_US.UTF-8
+      PATH: "{local_bin}:{brew_prefix}/bin:{brew_prefix}/sbin:/usr/bin:/bin:/usr/sbin:/sbin"
+      MACTRL_STATE_DIR: "{state_dir}"
+      MACTRL_CACHE_DIR: "{cache_dir}"
+      MPCLAUDE_TMUX_SOCKET: claude
+      MPCLAUDE_ANCHOR_LABELS: "org.macos-platform.tmux,org.macos-platform.workspace,com.local.workspace-tmux,com.local.workspace,com.local.macosconfigs-tmux"
+      EXPLAIN_HOOK_KEY_FILE: "{state_dir}/explain-hook.key"
+      CLAUDE_SELECT_TOOLS_FILE: "{home}/.config/mpclaude/claude-select-tools.txt"
+    keep_alive: true
+    throttle_interval: 10
+    stdout_path: /tmp/workspace-tmux.log
+    stderr_path: /tmp/workspace-tmux.log
+    plist_dir: "{home}/Library/LaunchAgents"
+  - label: org.macos-platform.tmux-keeper
+    domain: gui
+    anchored: true
+    module: host-cutover
+    program_arguments:
+      - "{anchor}"
+      - "--once"
+      - "--"
+      - "{brew_prefix}/opt/mactrl/libexec/bin/python"
+      - "-I"
+      - "-B"
+      - "-m"
+      - "mphost"
+      - "keeper"
+      - "--settings"
+      - "{vars.host_settings}"
+    start_interval: 60
+    stdout_path: "{home}/Library/Logs/mactrl-tmux-keeper.log"
+    stderr_path: "{home}/Library/Logs/mactrl-tmux-keeper.log"
+    plist_dir: "{home}/Library/LaunchAgents"
+  - label: org.macos-platform.yolonot-keep-approvals
+    domain: gui
+    anchored: true
+    module: yolonot-keep-approvals
+    program_arguments:
+      - "{anchor}"
+      - "--once"
+      - "--"
+      - "{local_bin}/mpclaude-yolonot-approvals"
+    environment_variables:
+      HOME: "{home}"
+      LANG: en_US.UTF-8
+      PATH: "{local_bin}:{brew_prefix}/bin:{brew_prefix}/sbin:/usr/bin:/bin:/usr/sbin:/sbin"
+      DOCKER_DATA_ROOT: "{state_dir}/containers"
+    watch_paths:
+      - "{state_dir}/containers/gateway/.yolonot/sessions"
+    require_paths:
+      - "{state_dir}/containers/gateway"
+    throttle_interval: 1
+    stdout_path: /tmp/yolonot-keep-approvals.log
+    stderr_path: /tmp/yolonot-keep-approvals.err
+    plist_dir: "{home}/Library/LaunchAgents"
+phases:
+  - name: claude-mcp
+    entrypoint: mpclaude.phases:run_mcp_phase
+    kind: step
+    title: User-scope MCP servers
+    description: Register user-scope MCP servers
+    argv: [mpclaude-mcp, sync]
+    when_installed: mpclaude-mcp
+    after: [python]
+    before: [node]
+    dry_run_args: [--dry-run]
+    json_args: [--json]
+    env:
+      MPCLAUDE_SETTINGS: "{vars.claude_settings}"
+      MACTRL_STATE_DIR: "{state_dir}"
+  - name: claude-md
+    entrypoint: mpclaude.phases:run_claude_md_phase
+    kind: step
+    title: Global CLAUDE.md import block
+    description: Global CLAUDE.md import block and claude-select tools
+    argv:
+      - mpclaude-setup
+      - claude-md
+      - --source
+      - "{vars.claude_md_source}"
+      - --legacy-block-name
+      - "{vars.legacy_block_name}"
+    when_installed: mpclaude-setup
+    after: [tmux]
+    before: [host]
+    dry_run_args: [--dry-run]
+    json_args: [--json]
+    env:
+      MPCLAUDE_SETTINGS: "{vars.claude_settings}"
+      MACTRL_STATE_DIR: "{state_dir}"
+  - name: claude-subagents
+    entrypoint: mpclaude.phases:run_subagents_phase
+    kind: step
+    title: Subagent routing settings
+    description: Subagent routing env and retired symlink cleanup
+    argv: [mpclaude-setup, apply, --only, subagent-routing]
+    when_installed: mpclaude-setup
+    after: [claude-md]
+    before: [host]
+    dry_run_args: [--dry-run]
+    json_args: [--json]
+    env:
+      MPCLAUDE_SETTINGS: "{vars.claude_settings}"
+      MACTRL_STATE_DIR: "{state_dir}"
+  - name: claude-artifact-optout
+    entrypoint: mpclaude.phases:run_artifact_optout_phase
+    kind: step
+    title: Artifact tool opt-out
+    description: Artifact tool opt-out
+    argv: [mpclaude-setup, apply, --only, artifact-optout]
+    when_installed: mpclaude-setup
+    after: [claude-subagents]
+    before: [host]
+    dry_run_args: [--dry-run]
+    json_args: [--json]
+    env:
+      MPCLAUDE_SETTINGS: "{vars.claude_settings}"
+      MACTRL_STATE_DIR: "{state_dir}"
+  - name: claude-knowledge
+    entrypoint: mpclaude.phases:run_knowledge_phase
+    kind: step
+    title: Knowledge vault location
+    description: Knowledge vault location and iCloud Keep Downloaded
+    argv: [mpclaude-setup, knowledge]
+    when_installed: mpclaude-setup
+    after: [claude-artifact-optout]
+    before: [host]
+    dry_run_args: [--dry-run]
+    json_args: [--json]
+    env:
+      MPCLAUDE_SETTINGS: "{vars.claude_settings}"
+      MACTRL_STATE_DIR: "{state_dir}"
+  - name: claude-kill-guard
+    entrypoint: mpclaude.phases:run_kill_guard_phase
+    kind: step
+    title: Process-kill guard hook
+    description: Process-kill guard hook and deny rules
+    argv: [mpclaude-setup, apply, --only, kill-guard]
+    when_installed: mpclaude-setup
+    after: [claude-knowledge]
+    before: [host]
+    dry_run_args: [--dry-run]
+    json_args: [--json]
+    env:
+      MPCLAUDE_SETTINGS: "{vars.claude_settings}"
+      MACTRL_STATE_DIR: "{state_dir}"
+  - name: claude-explain-hook
+    entrypoint: mpclaude.phases:run_explain_hook_phase
+    kind: step
+    title: Concept explanation handoff hook
+    description: Concept explanation handoff PreToolUse hook and host HMAC key
+    argv: [mpclaude-setup, apply, --only, concept-explain]
+    when_installed: mpclaude-setup
+    after: [claude-kill-guard]
+    before: [host]
+    dry_run_args: [--dry-run]
+    json_args: [--json]
+    env:
+      MPCLAUDE_SETTINGS: "{vars.claude_settings}"
+      MACTRL_STATE_DIR: "{state_dir}"
+  - name: claude-client
+    entrypoint: mpclaude.phases:run_client_phase
+    kind: client
+    title: Claude Code session handoff rollout
+    description: Claude Code session handoff rollout before CPA fingerprint tightens
+    argv: [claude-session-supervisor, respawn]
+    when_installed: claude-session-supervisor
+    after: [services, cpa-session]
+    before: [cpa-fingerprint, restart-stale]
+    dry_run_args: [--check]
+    json_args: []
+    env:
+      MPCLAUDE_SETTINGS: "{vars.claude_settings}"
+      MACTRL_STATE_DIR: "{state_dir}"
+  - name: claude-client-retry
+    entrypoint: mpclaude.phases:run_client_phase
+    kind: client
+    title: Claude Code session handoff retry
+    description: Retry Claude Code session handoff after CPA fingerprint if initial attempt failed
+    argv: [claude-session-supervisor, respawn, --retry-only]
+    when_installed: claude-session-supervisor
+    after: [claude-client, cpa-fingerprint]
+    before: [cpa-sweep-leftovers, restart-stale]
+    dry_run_args: [--check]
+    json_args: []
+    env:
+      MPCLAUDE_SETTINGS: "{vars.claude_settings}"
+      MACTRL_STATE_DIR: "{state_dir}"
+  - name: model-drift
+    entrypoint: mpclaude.phases:run_model_drift_check
+    kind: probe
+    title: Model and route drift audit
+    description: Read-only model/route drift audit
+    argv: [mpclaude-audit, model-drift]
+    when_installed: mpclaude-audit
+    after: [claude-explain-hook, vpnbox-check, ssh]
+    before: [host]
+    dry_run_args: [--dry-run]
+    json_args: [--json]
+    env:
+      MPCLAUDE_SETTINGS: "{vars.claude_settings}"
+      MACTRL_STATE_DIR: "{state_dir}"
+  - name: claude-keybindings
+    entrypoint: mpclaude.phases:run_keybindings_check
+    kind: probe
+    title: Claude keybindings audit
+    description: Read-only Claude keybindings audit
+    argv: [mpclaude-audit, keybindings]
+    when_installed: mpclaude-audit
+    after: [model-drift]
+    before: [host]
+    dry_run_args: []
+    json_args: [--json]
+    env:
+      MPCLAUDE_SETTINGS: "{vars.claude_settings}"
+      MACTRL_STATE_DIR: "{state_dir}"
+commands:
+  claude-mcp:
+    argv: [mpclaude-mcp]
+    when_installed: mpclaude-mcp
+    description: Register user-scope MCP servers
+    env:
+      MPCLAUDE_SETTINGS: "{vars.claude_settings}"
+      MACTRL_STATE_DIR: "{state_dir}"
+  claude-md:
+    argv:
+      - mpclaude-setup
+      - claude-md
+      - --source
+      - "{vars.claude_md_source}"
+      - --legacy-block-name
+      - "{vars.legacy_block_name}"
+    when_installed: mpclaude-setup
+    description: Global CLAUDE.md import block and claude-select tools
+    env:
+      MPCLAUDE_SETTINGS: "{vars.claude_settings}"
+      MACTRL_STATE_DIR: "{state_dir}"
+  claude-auto-mode:
+    argv: [mpclaude-setup, manage, auto-mode-bridge]
+    when_installed: mpclaude-setup
+    description: Auto-mode bridge hook settings
+    env:
+      MPCLAUDE_SETTINGS: "{vars.claude_settings}"
+      MACTRL_STATE_DIR: "{state_dir}"
+  claude-subagents:
+    argv: [mpclaude-setup, manage, subagent-routing]
+    when_installed: mpclaude-setup
+    description: Subagent routing env and retired symlink cleanup
+    env:
+      MPCLAUDE_SETTINGS: "{vars.claude_settings}"
+      MACTRL_STATE_DIR: "{state_dir}"
+  claude-knowledge:
+    argv: [mpclaude-setup, knowledge]
+    when_installed: mpclaude-setup
+    description: Knowledge vault location and iCloud Keep Downloaded
+    env:
+      MPCLAUDE_SETTINGS: "{vars.claude_settings}"
+      MACTRL_STATE_DIR: "{state_dir}"
+  claude-keybindings:
+    argv: [mpclaude-audit, keybindings]
+    when_installed: mpclaude-audit
+    description: Read-only Claude keybindings audit
+    env:
+      MPCLAUDE_SETTINGS: "{vars.claude_settings}"
+      MACTRL_STATE_DIR: "{state_dir}"
+  claude-bg-isolation:
+    argv: [mpclaude-setup, manage, bg-isolation]
+    when_installed: mpclaude-setup
+    description: Background session isolation opt-out
+    env:
+      MPCLAUDE_SETTINGS: "{vars.claude_settings}"
+      MACTRL_STATE_DIR: "{state_dir}"
+  claude-autoupdater:
+    argv: [mpclaude-setup, manage, autoupdater]
+    when_installed: mpclaude-setup
+    description: Auto-updater opt-out and native shadow cleanup
+    env:
+      MPCLAUDE_SETTINGS: "{vars.claude_settings}"
+      MACTRL_STATE_DIR: "{state_dir}"
+  claude-deeplink:
+    argv: [mpclaude-setup, manage, deeplink]
+    when_installed: mpclaude-setup
+    description: Deep-link URL handler opt-out
+    env:
+      MPCLAUDE_SETTINGS: "{vars.claude_settings}"
+      MACTRL_STATE_DIR: "{state_dir}"
+  claude-feedback-optout:
+    argv: [mpclaude-setup, manage, feedback-optout]
+    when_installed: mpclaude-setup
+    description: Feedback survey and telemetry opt-out
+    env:
+      MPCLAUDE_SETTINGS: "{vars.claude_settings}"
+      MACTRL_STATE_DIR: "{state_dir}"
+  claude-artifact-optout:
+    argv: [mpclaude-setup, manage, artifact-optout]
+    when_installed: mpclaude-setup
+    description: Artifact tool opt-out
+    env:
+      MPCLAUDE_SETTINGS: "{vars.claude_settings}"
+      MACTRL_STATE_DIR: "{state_dir}"
+  claude-status:
+    argv: [claude-session-supervisor, status]
+    when_installed: claude-session-supervisor
+    description: Claude Code supervised session status
+    env:
+      MPCLAUDE_SETTINGS: "{vars.claude_settings}"
+      MACTRL_STATE_DIR: "{state_dir}"
+  claude-request-timeout:
+    argv: [mpclaude-setup, manage, request-timeout]
+    when_installed: mpclaude-setup
+    description: Claude Code API request timeout settings
+    env:
+      MPCLAUDE_SETTINGS: "{vars.claude_settings}"
+      MACTRL_STATE_DIR: "{state_dir}"
+  claude-gateway-hints:
+    argv: [mpclaude-setup, manage, gateway-hints]
+    when_installed: mpclaude-setup
+    description: Gateway routing hint settings
+    env:
+      MPCLAUDE_SETTINGS: "{vars.claude_settings}"
+      MACTRL_STATE_DIR: "{state_dir}"
+  model-drift:
+    argv: [mpclaude-audit, model-drift]
+    when_installed: mpclaude-audit
+    description: Read-only model/route drift audit
+    env:
+      MPCLAUDE_SETTINGS: "{vars.claude_settings}"
+      MACTRL_STATE_DIR: "{state_dir}"
+  claude-notify:
+    argv: [mpclaude-setup, manage, notify]
+    when_installed: mpclaude-setup
+    description: Push notification hooks for Claude Code
+    env:
+      MPCLAUDE_SETTINGS: "{vars.claude_settings}"
+      MACTRL_STATE_DIR: "{state_dir}"
+  claude-explain-hook:
+    argv: [mpclaude-setup, manage, concept-explain]
+    when_installed: mpclaude-setup
+    description: Concept explanation handoff hook
+    env:
+      MPCLAUDE_SETTINGS: "{vars.claude_settings}"
+      MACTRL_STATE_DIR: "{state_dir}"
+  claude-icloud-hook:
+    argv: [mpclaude-setup, manage, icloud]
+    when_installed: mpclaude-setup
+    description: iCloud dataless read guard hook
+    env:
+      MPCLAUDE_SETTINGS: "{vars.claude_settings}"
+      MACTRL_STATE_DIR: "{state_dir}"
+  claude-voice-hook:
+    argv: [mpclaude-setup, manage, voice]
+    when_installed: mpclaude-setup
+    description: Voice input hook for Claude Code
+    env:
+      MPCLAUDE_SETTINGS: "{vars.claude_settings}"
+      MACTRL_STATE_DIR: "{state_dir}"
+  claude-kill-guard:
+    argv: [mpclaude-setup, manage, kill-guard]
+    when_installed: mpclaude-setup
+    description: Process-kill guard hook and deny rules
+    env:
+      MPCLAUDE_SETTINGS: "{vars.claude_settings}"
+      MACTRL_STATE_DIR: "{state_dir}"
+  claude-migrate-legacy:
+    argv: [mpclaude-setup, migrate-legacy]
+    when_installed: mpclaude-setup
+    description: Migrate legacy Claude Code state into platform state dir
+    env:
+      MPCLAUDE_SETTINGS: "{vars.claude_settings}"
+      MACTRL_STATE_DIR: "{state_dir}"
+  claude-respawn:
+    argv: [claude-session-supervisor, respawn]
+    when_installed: claude-session-supervisor
+    description: Supervised Claude Code session respawn and handoff
+    env:
+      MPCLAUDE_SETTINGS: "{vars.claude_settings}"
+      MACTRL_STATE_DIR: "{state_dir}"
+  yolonot:
+    argv: [mpclaude-setup, yolonot]
+    when_installed: mpclaude-setup
+    description: Manage yolonot-keep-approvals LaunchAgent or prune denied session markers
+    env:
+      MPCLAUDE_SETTINGS: "{vars.claude_settings}"
+      MACTRL_STATE_DIR: "{state_dir}"
+cli:
+  binary: mpclaude-setup
+  module: mpclaude.claude_setup
+  commands:
+    - name: claude-mcp
+      entrypoint: mpclaude.commands:macctl_command
+    - name: claude-md
+      entrypoint: mpclaude.commands:macctl_command
+    - name: claude-knowledge
+      entrypoint: mpclaude.commands:macctl_command
+    - name: claude-keybindings
+      entrypoint: mpclaude.commands:macctl_command
+    - name: model-drift
+      entrypoint: mpclaude.commands:macctl_command
+    - name: claude-status
+      entrypoint: mpclaude.commands:macctl_command
+    - name: claude-migrate-legacy
+      entrypoint: mpclaude.commands:macctl_command
+    - name: claude-respawn
+      entrypoint: mpclaude.commands:macctl_command
+    - name: yolonot
+      entrypoint: mpclaude.commands:macctl_command
+inventory: []
+mcp_servers: {}
+claude_settings_fragment: {}
+uninstall:
+  - [mpclaude-setup, claude-md, --uninstall]
+  - [mpclaude-setup, remove]

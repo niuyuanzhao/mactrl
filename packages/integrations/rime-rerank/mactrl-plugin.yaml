@@ -1,0 +1,96 @@
+schema_version: 2
+name: rime-context-rerank
+package: rime_rerank.rime
+description: Squirrel/Rime input-method asset pipeline, overlay deployer, and context-rerank helper daemon.
+requires:
+  mactrl: ">=0.2.0,<0.3.0"
+  core: ">=0.2.0,<0.3.0"
+  plugins: []
+  brew_formulae:
+    - librime
+    - opencc
+  brew_casks:
+    - squirrel-app
+  python:
+    - "rime-context-rerank>=0.2.0,<0.3.0"
+vars:
+  rime_config: "{profile_dir}/../rime/rime.yaml"
+  rime_input: "/private/tmp/rime_context_rerank.in"
+  rime_output: "/private/tmp/rime_context_rerank.out"
+  rime_backend: "gen:im-model"
+  rime_gateway_url: "http://127.0.0.1:9223"
+  rime_ax_probe: "{state_dir}/rime/bin/context-probe"
+  rime_helper_state: "{state_dir}/rime/helper"
+services:
+  - label: org.macos-platform.rime-rerank
+    domain: gui
+    anchored: true
+    module: rime
+    program_arguments:
+      - "{anchor}"
+      - "--"
+      - "{python}"
+      - "-m"
+      - "rime_rerank.rime_daemon"
+      - "--watch"
+      - "--input"
+      - "{vars.rime_input}"
+      - "--output"
+      - "{vars.rime_output}"
+      - "--backend"
+      - "{vars.rime_backend}"
+      - "--gateway-url"
+      - "{vars.rime_gateway_url}"
+      - "--ax-binary"
+      - "{vars.rime_ax_probe}"
+      - "--verbose"
+    environment_variables:
+      HOME: "{home}"
+      LANG: en_US.UTF-8
+      PATH: "{local_bin}:{brew_prefix}/bin:{brew_prefix}/sbin:/usr/bin:/bin:/usr/sbin:/sbin"
+      MACTRL_STATE_DIR: "{state_dir}"
+      MACTRL_CACHE_DIR: "{cache_dir}"
+    keep_alive: true
+    run_at_load: true
+    process_type: Interactive
+    throttle_interval: 10
+    stdout_path: "{vars.rime_helper_state}/helper.log"
+    stderr_path: "{vars.rime_helper_state}/helper.log"
+    plist_dir: "{home}/Library/LaunchAgents"
+phases:
+  - name: rime
+    entrypoint: rime_rerank.rime:run_phase
+    kind: step
+    title: Squirrel and Rime assets
+    description: Squirrel and Rime assets and rerank helper
+    argv: [rime-rerank, update, --config, "{vars.rime_config}"]
+    when_installed: rime-rerank
+    after: [host, python, codeserver]
+    before: [services, restart-stale]
+    dry_run_args: [--dry-run]
+    json_args: [--json]
+commands:
+  rime:
+    argv: [rime-rerank, --config, "{vars.rime_config}"]
+    when_installed: rime-rerank
+    description: Squirrel/Rime input-method asset pipeline and context-rerank helper
+  squirrel:
+    argv: [rime-rerank, --config, "{vars.rime_config}"]
+    when_installed: rime-rerank
+    description: Squirrel/Rime input-method asset pipeline and context-rerank helper
+  input-method:
+    argv: [rime-rerank, --config, "{vars.rime_config}"]
+    when_installed: rime-rerank
+    description: Squirrel/Rime input-method asset pipeline and context-rerank helper
+cli:
+  binary: rime-ctl
+  module: rime_rerank.rime_commands
+  commands:
+    - name: rime
+      aliases: [squirrel, input-method]
+      entrypoint: rime_rerank.rime_commands:main
+inventory: []
+mcp_servers: {}
+claude_settings_fragment: {}
+uninstall:
+  - [rime-rerank, uninstall-agent, --config, "{vars.rime_config}"]

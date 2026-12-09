@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tailscale-lanproxy"
+version = "0.2.0"
+description = "Userspace tailscaled SOCKS5 daemon, loopback subdomain HTTP/WebSocket LANProxy forwarder, and SSH client/sshd helpers."
+license = { text = "MIT" }
+requires-python = ">=3.12"
+dependencies = [
+    "mactrl-core>=0.2.0,<0.3.0",
+    "PyYAML>=6.0",
+]
+
+[project.scripts]
+tailscale-lanproxy = "tailscale_lanproxy.network_daemons:main"
+tailscale-lanproxy-forward = "tailscale_lanproxy.socks_forward:main"
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[tool.setuptools.packages.find]
+where = ["src"]

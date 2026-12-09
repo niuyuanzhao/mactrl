@@ -1,0 +1,90 @@
+schema_version: 2
+name: macos-pdf-tools
+package: macos_pdf_tools
+description: Okular macOS nightly updater, Objective-C PDF launcher builder, and Inkscape Fast-PDF cairosvg extension.
+requires:
+  mactrl: ">=0.2.0,<0.3.0"
+  core: ">=0.2.0,<0.3.0"
+  plugins: []
+  brew_formulae:
+    - cairo
+    - ghostscript
+  brew_casks:
+    - inkscape
+  python:
+    - "macos-pdf-tools>=0.2.0,<0.3.0"
+    - cairosvg
+    - lxml
+    - cssselect
+  python_checks:
+    - "import lxml, cssselect"
+vars:
+  okular_config: "{profile_dir}/../packages/okular.toml"
+  inkscape_extension_id: org.macos_platform.output.fast_pdf
+services: []
+phases:
+  - name: okular-update
+    entrypoint: macos_pdf_tools.okular:update_okular
+    kind: step
+    title: Okular nightly build
+    description: Okular macOS CI build updater
+    argv: [okular-launcher, update, --config, "{vars.okular_config}"]
+    when_installed: okular-launcher
+    after: [rust]
+    before: [github-apps]
+    dry_run_args: [--dry-run]
+    json_args: [--json]
+  - name: okular-launcher
+    entrypoint: macos_pdf_tools.okular:build_launcher
+    kind: step
+    title: Okular launcher app
+    description: OkularLauncher.app builder and print bridge
+    argv: [okular-launcher, launcher, --config, "{vars.okular_config}"]
+    when_installed: okular-launcher
+    after: [sourceforge-apps]
+    before: [docker, pake]
+    dry_run_args: [--dry-run]
+    json_args: [--json]
+  - name: inkscape
+    entrypoint: macos_pdf_tools.inkscape_install:sync_inkscape
+    kind: step
+    title: Inkscape Fast-PDF extension
+    description: Inkscape Fast-PDF extension and bundle health
+    argv: [inkscape-fast-pdf, sync, --extension-id, "{vars.inkscape_extension_id}"]
+    when_installed: inkscape-fast-pdf
+    after: [fonts]
+    before: [zsh-plugins]
+    dry_run_args: [--dry-run]
+    json_args: [--json]
+commands:
+  okular:
+    argv: [okular-launcher, --config, "{vars.okular_config}"]
+    when_installed: okular-launcher
+    description: Okular macOS nightly updater and PDF launcher builder
+  okular-update:
+    argv: [okular-launcher, update, --config, "{vars.okular_config}"]
+    when_installed: okular-launcher
+    description: Update Okular.app from the KDE CI nightly index
+  okular-launcher:
+    argv: [okular-launcher, launcher, --config, "{vars.okular_config}"]
+    when_installed: okular-launcher
+    description: Build and register OkularLauncher.app with the private lpr bridge
+  inkscape:
+    argv: [inkscape-fast-pdf, sync, --extension-id, "{vars.inkscape_extension_id}"]
+    when_installed: inkscape-fast-pdf
+    description: Install/verify Inkscape Fast-PDF extension
+cli:
+  binary: okular-launcher
+  module: macos_pdf_tools.okular
+  commands:
+    - name: okular-update
+      entrypoint: macos_pdf_tools.okular:main
+    - name: okular-launcher
+      entrypoint: macos_pdf_tools.okular:main
+    - name: inkscape
+      entrypoint: macos_pdf_tools.inkscape_install:main
+inventory: []
+mcp_servers: {}
+claude_settings_fragment: {}
+uninstall:
+  - [inkscape-fast-pdf, uninstall]

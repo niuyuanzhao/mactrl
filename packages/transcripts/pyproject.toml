@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mactrl-transcripts"
+version = "0.2.0"
+description = "Claude session transcript indexing, projection, and live stream bundle."
+license = { text = "MIT" }
+requires-python = ">=3.12"
+dependencies = [
+    "mactrl-core>=0.2.0,<0.3.0",
+    "pydantic>=2.0",
+    "tornado>=6.4",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[tool.setuptools.packages.find]
+where = ["src"]

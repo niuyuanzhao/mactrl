@@ -1,0 +1,2408 @@
+import { createApiClient } from '../shared/api.js';
+import { WaiterRegistry } from '../shared/events.js';
+import { attachVisualViewport } from '../terminal/fit-guard.js';
+import { createStripMenuController } from '../shared/ui.js';
+import { createTerminalSession } from '../terminal/session.js';
+import { createOsc52Clipboard, createReadModeFocusGuard } from '../terminal/input.js';
+import { encodeResize, encodeStdin } from '../terminal/wire.js';
+import { createTerminalControls } from '../terminal/controls.js';
+import { createTmuxPoller } from '../terminal/tmux-poller.js';
+import { attachTerminalLinks, openExternal, openTerminalLink } from '../terminal/links.js';
+import { createMathExtractor, createMathPreview, readTerminalSnapshot } from '../terminal/math-preview.js';
+import { createUpdateChecker, showUpdateBar, startExitReporter, snapshotExitLayout } from './app-lifecycle.js';
+import { attachHorizontalBarWheel, attachQuickTooltips } from '../shared/pointer-ui.js';
+import { createAskPopover, previewRefForRel } from '../shared/ask-pop.js';
+import { createFileBrowser } from '../files/browser.js';
+import { mountFileActions } from '../files/actions.js';
+import { mountSessionsList, reattachSession } from '../files/sessions.js';
+import { createOpenFilesController } from '../preview/open-files.js';
+import { createPreviewReloadController } from '../preview/reload.js';
+import { wireReadingSurface } from '../preview/reading-surface.js';
+import { isPopoutWindow } from '../preview/popout.js';
+import { createReadingSync } from '../preview/reading.js';
+import { createDocumentSource, createPdfLibraryLoader } from '../preview/source.js';
+import { createMarkdownDom } from '../shared/md-dom.js';
+import { mountTerminalView } from '../views/terminal-view.js';
+import { mountFilesPreviewView } from '../views/files-preview-view.js';
+
+const SYS_HIDDEN_OUTPUT_LIMIT = 256 * 1024;
+
+const optionalVendorStyles = Object.freeze([
+  '/static/vendor/dist/xterm.css',
+  '/static/vendor/dist/katex.min.css',
+  '/static/vendor/dist/pdf_viewer.css',
+]);
+
+const optionalVendorScripts = Object.freeze([
+  ['/static/vendor/dist/xterm.js', 'Terminal'],
+  ['/static/vendor/dist/addon-fit.js', 'FitAddon.FitAddon'],
+  ['/static/vendor/dist/addon-unicode11.js', 'Unicode11Addon.Unicode11Addon'],
+  ['/static/vendor/dist/addon-web-links.js', 'WebLinksAddon.WebLinksAddon'],
+  ['/static/vendor/dist/addon-webgl.js', 'WebglAddon.WebglAddon'],
+  ['/static/vendor/dist/markdown-it.min.js', 'markdownit'],
+  ['/static/vendor/dist/katex.min.js', 'katex'],
+  ['/static/vendor/dist/mathsplit.min.js', 'MathSplit'],
+]);
+
+function injectOptionalStylesheets(doc) {
+  if (!doc?.head || typeof doc.createElement !== 'function' || typeof doc.head.appendChild !== 'function') return;
+  for (const href of optionalVendorStyles) {
+    const existing = typeof doc.querySelector === 'function'
+      ? doc.querySelector(`link[rel="stylesheet"][href="${href}"]`)
+      : null;
+    if (existing) continue;
+    try {
+      const link = doc.createElement('link');
+      link.rel = 'stylesheet';
+      link.href = href;
+      link.onerror = () => {};
+      doc.head.appendChild(link);
+    } catch {}
+  }
+}
+
+async function loadOptionalRenderers(explicitRenderers, win, doc) {
+  if (explicitRenderers) return explicitRenderers;
+  try {
+    const mod = await import('../shared/render.js');
+    const isHttpBrowser = Boolean(
+      doc?.head
+      && typeof doc.createElement === 'function'
+      && typeof win?.location?.protocol === 'string'
+      && win.location.protocol.startsWith('http'),
+    );
+    if (isHttpBrowser) {
+      injectOptionalStylesheets(doc);
+      if (typeof mod?.loadClassicScript === 'function') {
+        await Promise.allSettled(
+          optionalVendorScripts.map(([url, globalName]) => mod.loadClassicScript(mod.resolveStaticAssetUrl ? mod.resolveStaticAssetUrl(url, win) : url, { document: doc, globalName })),
+        );
+      }
+    }
+
+    const TerminalCtor = win?.Terminal ?? globalThis.Terminal ?? null;
+    const FitAddonCtor = win?.FitAddon?.FitAddon ?? win?.FitAddon ?? globalThis.FitAddon?.FitAddon ?? null;
+    const Unicode11AddonCtor = win?.Unicode11Addon?.Unicode11Addon ?? win?.Unicode11Addon ?? globalThis.Unicode11Addon?.Unicode11Addon ?? null;
+    const WebLinksAddonCtor = win?.WebLinksAddon?.WebLinksAddon ?? win?.WebLinksAddon ?? globalThis.WebLinksAddon?.WebLinksAddon ?? null;
+    const WebglAddonCtor = win?.WebglAddon?.WebglAddon ?? win?.WebglAddon ?? globalThis.WebglAddon?.WebglAddon ?? null;
+    const mountXterm = typeof mod?.mountXtermTerminal === 'function' && typeof TerminalCtor === 'function'
+      ? (opts) => mod.mountXtermTerminal({
+          TerminalCtor,
+          FitAddonCtor,
+          Unicode11AddonCtor,
+          WebLinksAddonCtor,
+          WebglAddonCtor,
+          ...opts,
+        })
+      : null;
+    const markdownItFactory = win?.markdownit ?? globalThis.markdownit ?? null;
+    const md = typeof markdownItFactory === 'function' ? markdownItFactory({ html: false }) : null;
+    const katex = win?.katex ?? globalThis.katex ?? null;
+    const mathSplit = win?.MathSplit ?? globalThis.MathSplit ?? null;
+    const mermaid = win?.mermaid ?? globalThis.mermaid ?? null;
+    const pdfjs = win?.pdfjsLib ?? globalThis.pdfjsLib ?? null;
+    const docRenderer = typeof mod?.createDocumentRenderer === 'function' && (md || katex || mermaid || pdfjs)
+      ? mod.createDocumentRenderer({
+          markdownIt: md,
+          katex,
+          mathSplit,
+          mermaid,
+          pdfjs,
+        })
+      : null;
+    return {
+      sanitizeHtmlMarkup: typeof mod?.sanitizeHtmlMarkup === 'function' ? mod.sanitizeHtmlMarkup : null,
+      mountXtermTerminal: mountXterm,
+      createDocumentRenderer: typeof mod?.createDocumentRenderer === 'function' ? mod.createDocumentRenderer : null,
+      documentRenderer: docRenderer,
+    };
+  } catch {
+    return null;
+  }
+}
+
+const optionalModuleSpecifiers = Object.freeze(Object.assign(Object.create(null), {
+  translate: '../translate/pipeline.js',
+  explainer: '../explainer/panel.js',
+  'control-panel': '../control-panel/panel.js',
+  voice: '../voice/session.js',
+}));
+
+const optionalViewSpecifiers = Object.freeze(Object.assign(Object.create(null), {
+  translate: '../views/translate-view.js',
+  explainer: '../views/explainer-view.js',
+  'control-panel': '../views/control-panel-view.js',
+  voice: '../views/voice-view.js',
+}));
+
+const bundleAliasMap = Object.freeze(Object.assign(Object.create(null), {
+  translate: 'translate',
+  translation: 'translate',
+  documents: 'translate',
+  explainer: 'explainer',
+  'control-panel': 'control-panel',
+  control_panel: 'control-panel',
+  admin: 'control-panel',
+  voice: 'voice',
+}));
+
+function defaultModuleLoader(name) {
+  const specifier = typeof name === 'string' && Object.hasOwn(optionalModuleSpecifiers, name)
+    ? optionalModuleSpecifiers[name]
+    : null;
+  if (!specifier) throw new RangeError(`Unknown optional module: ${name}`);
+  return import(specifier);
+}
+
+function defaultViewLoader(name) {
+  const specifier = typeof name === 'string' && Object.hasOwn(optionalViewSpecifiers, name)
+    ? optionalViewSpecifiers[name]
+    : null;
+  if (!specifier) throw new RangeError(`Unknown optional view module: ${name}`);
+  return import(specifier);
+}
+
+function defaultWsUrl(win, path) {
+  const loc = win?.location;
+  if (!loc?.host) return path;
+  const proto = loc.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${proto}//${loc.host}${path}`;
+}
+
+function hasMountableDom(doc) {
+  return Boolean(doc && typeof doc.createElement === 'function');
+}
+
+function canMountInto(el, doc) {
+  return Boolean(hasMountableDom(doc) && el && typeof el.appendChild === 'function');
+}
+
+function clearElementChildren(el) {
+  if (!el) return;
+  if (typeof el.replaceChildren === 'function') {
+    el.replaceChildren();
+    return;
+  }
+  while (el.firstChild) el.removeChild(el.firstChild);
+}
+
+export function resolveOptionalModules(capabilities) {
+  if (!capabilities || typeof capabilities !== 'object') return [];
+  const rawNames = [];
+  if (Array.isArray(capabilities.bundles)) {
+    for (const entry of capabilities.bundles) {
+      if (typeof entry === 'string') rawNames.push(entry);
+    }
+  }
+  if (capabilities.modules && typeof capabilities.modules === 'object' && !Array.isArray(capabilities.modules)) {
+    for (const [key, enabled] of Object.entries(capabilities.modules)) {
+      if (enabled === true) rawNames.push(key);
+    }
+  }
+  const resolved = [];
+  const seen = new Set();
+  for (const raw of rawNames) {
+    const normalized = raw.trim().toLowerCase();
+    const canonical = Object.hasOwn(bundleAliasMap, normalized) ? bundleAliasMap[normalized] : null;
+    if (!canonical || seen.has(canonical)) continue;
+    seen.add(canonical);
+    resolved.push(Object.freeze({ name: canonical, specifier: optionalModuleSpecifiers[canonical] }));
+  }
+  return resolved;
+}
+
+export async function createWorkspaceShell({
+  document: doc = globalThis.document ?? null,
+  window: win = globalThis.window ?? null,
+  api = createApiClient({ fetchImpl: win?.fetch?.bind(win) }),
+  capabilities = null,
+  moduleLoader = defaultModuleLoader,
+  viewLoader = null,
+  renderers = null,
+  terminalFactory = createTerminalSession,
+  watchFactory = (url) => new EventSource(url),
+  socketFactory,
+  explainerSocketFactory = typeof win?.WebSocket === 'function' ? (url) => new win.WebSocket(url) : null,
+  isDetachedSurface = false,
+} = {}) {
+  const params = new URLSearchParams(win?.location?.search);
+  const windowKind = ['svc', 'code', 'explain'].find((kind) => params.get('win') === kind);
+  const isServiceWindow = windowKind === 'svc';
+  const isCodeWindow = windowKind === 'code';
+  const isExplainerWindow = windowKind === 'explain';
+  const isPreviewWindow = !windowKind && isPopoutWindow(win?.location);
+  isDetachedSurface ||= Boolean(windowKind) || isPreviewWindow;
+  const cleanups = [];
+  const winStripRenderDisposers = [];
+  const timers = new Set();
+  const loadedModules = new Map();
+  const mountedViews = new Map();
+  const activeSockets = new Map();
+  let disposed = false;
+  let sysShellOpen = false;
+  let sysHiddenOutput = '';
+  let sysResetting = false;
+  let sysLastPtyDead = false;
+  let sysLastEvicted = false;
+  let passiveLanding = params.getAll('passive').includes('1');
+  let readModeActive = false;
+  let activeOptionalPanel = null;
+  let mainTermView = null;
+  let sysTermView = null;
+  let filesPreviewView = null;
+  let readingSurface = null;
+  let documentsBundleEnabled = false;
+  let explainerActivated = false;
+  let tmuxRefreshSeq = 0;
+  let translateView = null;
+  const requestedPane = params.get('pane');
+  let mobilePane = isPreviewWindow
+    ? 'preview'
+    : (['term', 'files', 'preview', 'explain'].includes(requestedPane) ? requestedPane : 'term');
+  const narrow = win?.matchMedia?.('(max-width: 820px)');
+  const poppedWindows = new Map();
+  const boxReplies = new WaiterRegistry();
+  const explainBusReplies = new WaiterRegistry();
+  const seenExplainBusIds = new Set();
+  let previewPopped = false;
+  // User preferences, current mobile tab, and detached ownership are independent.
+  const pref = {
+    files: readLayoutPreference('filesoff') !== '1',
+    explain: readLayoutPreference('exoff') === '0',
+    preview: readLayoutPreference('pvoff') !== '1',
+    popFiles: readLayoutPreference('pop:filesoff') !== '1',
+  };
+
+  function readLayoutPreference(key) {
+    try { return win?.localStorage?.getItem(key); } catch { return null; }
+  }
+
+  function saveLayoutPreference(key, value) {
+    try { win?.localStorage?.setItem(key, String(value)); } catch { /* Storage may be disabled. */ }
+  }
+
+  function refreshVisiblePreview() {
+    if (previewPopped || (!isPreviewWindow && (!pref.preview && !narrow?.matches))
+        || (narrow?.matches && mobilePane !== 'preview')) return;
+    readingSync.reveal(true);
+    void filesPreviewView?.checkPreviewUpdate?.();
+  }
+
+  function syncPaneLayout() {
+    const isNarrow = Boolean(narrow?.matches);
+    const exPopped = !isDetachedSurface && poppedWindows.has('explain');
+    const exVisible = isExplainerWindow ? !retired
+      : !isDetachedSurface && !exPopped && (isNarrow ? mobilePane === 'explain' : pref.explain);
+    const main = query('ws-main');
+    const exPanel = query('explainer-panel');
+    const exView = mountedViews.get('explainer');
+    const hadExplainer = exPanel && !exPanel.hidden;
+    if (hadExplainer && !exVisible && explainerActivated) exView?.beforeHide?.();
+    if (exPanel) exPanel.hidden = !exVisible || !loadedModules.has('explainer');
+    setClass(doc?.body, 'files-off', !isPreviewWindow && !pref.files);
+    setClass(doc?.body, 'pv-off', !isPreviewWindow && !pref.preview);
+    setClass(doc?.body, 'ex-off', !isExplainerWindow && (!pref.explain || exPopped || !loadedModules.has('explainer')));
+    setClass(doc?.body, 'ex-popped', exPopped);
+    setClass(doc?.body, 'pv-popped', previewPopped);
+    setClass(doc?.body, 'pop-files-off', isPreviewWindow && !pref.popFiles);
+    main?.setAttribute?.('data-pane', mobilePane);
+    for (const [name, shown] of [['files', pref.files], ['preview', pref.preview], ['explainer', exVisible]]) {
+      const button = query(`toggle-${name}`);
+      button?.setAttribute?.('aria-pressed', String(shown));
+      setClass(button, 'is-active', shown);
+    }
+    const back = query('exback');
+    if (back) back.hidden = !exPopped;
+    const exToggle = query('toggle-explainer');
+    if (exToggle) exToggle.hidden = exPopped || !loadedModules.has('explainer');
+    const pvBack = query('pvback');
+    if (pvBack) pvBack.hidden = !previewPopped;
+    for (const tab of query('tabs')?.querySelectorAll?.('[data-pane]') ?? []) {
+      const name = tab.getAttribute('data-pane');
+      tab.setAttribute('aria-pressed', String(mobilePane === name));
+      if (name === 'explain') tab.hidden = !loadedModules.has('explainer') || exPopped;
+    }
+    query('pop-files-toggle')?.setAttribute?.('aria-pressed', String(isNarrow ? mobilePane === 'files' : pref.popFiles));
+    if (exVisible && exView && loadedModules.has('explainer')) {
+      if (!explainerActivated) { explainerActivated = true; void exView.activate?.(); }
+      else if (!hadExplainer) { exView.controller?.resume?.(); exView.afterShow?.(); }
+    }
+  }
+
+  function selectPane(next) {
+    mobilePane = next;
+    syncPaneLayout();
+    if (next === 'preview') refreshVisiblePreview();
+    if (next === 'term') (sysShellOpen ? sysTermView : mainTermView)?.fit?.({ resetGuard: true });
+  }
+
+  function togglePane(name, { force = false } = {}) {
+    if (narrow?.matches) {
+      selectPane(name === 'explain' ? 'explain' : name);
+      return;
+    }
+    pref[name] = force || !pref[name];
+    saveLayoutPreference({ files: 'filesoff', explain: 'exoff', preview: 'pvoff', popFiles: 'pop:filesoff' }[name], pref[name] ? '0' : '1');
+    syncPaneLayout();
+    if (name === 'preview') refreshVisiblePreview();
+  }
+
+  function wireSplitter(handle, { target, pane, prop, key, axis = 'X', direction = 1, min, max }) {
+    if (!handle || !target || !pane) return;
+    const ceiling = () => Math.max(min, max());
+    const apply = (size, commit = false) => {
+      const limit = ceiling();
+      const px = Math.round(Math.min(limit, Math.max(min, size)));
+      target.style.setProperty(prop, `${px}px`);
+      if (key && commit) saveLayoutPreference(key, px);
+      handle.setAttribute('aria-valuenow', String(px));
+      handle.setAttribute('aria-valuemax', String(limit));
+    };
+    handle.setAttribute('aria-valuemin', String(min));
+    const saved = Number(key ? readLayoutPreference(key) : NaN);
+    if (saved >= min) target.style.setProperty(prop, `${saved}px`);
+    const size = () => pane.getBoundingClientRect()[axis === 'X' ? 'width' : 'height'];
+    let drag;
+    listen(handle, 'pointerdown', (event) => {
+      if (event.button !== 0 || drag) return;
+      event.preventDefault();
+      handle.setPointerCapture(event.pointerId);
+      drag = { id: event.pointerId, start: event[`client${axis}`], size: size(), initial: target.style.getPropertyValue(prop) };
+      setClass(handle, 'is-dragging', true);
+    });
+    listen(handle, 'pointermove', (event) => {
+      if (event.pointerId === drag?.id) apply(drag.size + direction * (event[`client${axis}`] - drag.start));
+    });
+    for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) listen(handle, type, (event) => {
+      if (event.pointerId !== drag?.id) return;
+      if (type === 'pointerup' && event[`client${axis}`] !== drag.start) {
+        apply(drag.size + direction * (event[`client${axis}`] - drag.start), true);
+      } else if (drag.initial) target.style.setProperty(prop, drag.initial);
+      else target.style.removeProperty(prop);
+      drag = null;
+      setClass(handle, 'is-dragging', false);
+    });
+    listen(handle, 'keydown', (event) => {
+      const step = (axis === 'X' ? { ArrowLeft: -1, ArrowRight: 1 } : { ArrowUp: -1, ArrowDown: 1 })[event.key];
+      if (!step) return;
+      event.preventDefault();
+      apply(size() + direction * step * 16, true);
+    });
+  }
+
+  function wireShellLayout() {
+    for (const cls of [isPreviewWindow && 'pop', windowKind && 'win', isServiceWindow && 'ws-service-window',
+      isCodeWindow && 'win-code', isExplainerWindow && 'win-explain'].filter(Boolean)) setClass(doc?.body, cls, true);
+    const popHeader = query('pop-files-bar');
+    if (popHeader) popHeader.hidden = !isPreviewWindow;
+    const scroller = doc?.documentElement;
+    if (scroller?.clientWidth && win?.innerWidth) {
+      const probe = doc.createElement('div');
+      Object.assign(probe.style, { position: 'fixed', visibility: 'hidden', width: '50px', height: '50px', overflow: 'scroll' });
+      doc.body?.appendChild(probe);
+      setClass(scroller, 'sbar', probe.offsetWidth > probe.clientWidth);
+      probe.remove();
+    }
+    // Terminal controls install the same adapter with fit callbacks on attached surfaces.
+    if (isDetachedSurface) cleanups.push(attachVisualViewport({ document: doc, window: win }));
+    const main = query('ws-main');
+    const terminal = query('terminal-pane');
+    const fillPane = isPreviewWindow ? query('preview-pane') : terminal;
+    for (const [name, prop, min, direction] of [['files', '--c1', 140, 1], ['explain', '--c4', 220, -1], ['preview', '--c3', 180, -1]]) {
+      const pane = query(name === 'explain' ? 'explainer-panel' : `${name}-pane`);
+      wireSplitter(query(`gutter-${name}`), { target: main, pane, prop, min, direction,
+        max: () => pane.clientWidth + fillPane.clientWidth - (isPreviewWindow ? 360 : Math.min(320, win.innerWidth * .31)),
+        key: `ws:width:${isPreviewWindow ? 'pop:' : ''}${name}` });
+    }
+    const drawer = query('sys-shell-drawer');
+    wireSplitter(query('systermgrip'), { target: drawer, pane: drawer, prop: '--sys-height', axis: 'Y', direction: -1,
+      min: 125, max: () => terminal.clientHeight * .75 });
+    listen(query('systermmax'), 'click', (event) => {
+      const maximize = !terminal.classList.contains('sys-max');
+      setClass(terminal, 'sys-max', maximize);
+      event.currentTarget.setAttribute('aria-pressed', String(maximize));
+      sysTermView?.fit?.({ resetGuard: true });
+    });
+    for (const name of ['files', 'preview']) listen(query(`toggle-${name}`), 'click', () => togglePane(name));
+    listen(query('pop-files-toggle'), 'click', () => {
+      if (narrow?.matches) selectPane(mobilePane === 'files' ? 'preview' : 'files');
+      else togglePane('popFiles');
+    });
+    listen(query('pvback'), 'click', () => { void readingSurface?.pullBack(); });
+    listen(query('tabs'), 'click', (event) => {
+      const next = event.target?.closest?.('[data-pane]')?.getAttribute('data-pane');
+      if (!next) return;
+      selectPane(next);
+      if (next === 'term' && !isDetachedSurface) {
+        passiveLanding = false;
+        if (mainTerminal.state.status !== 'open' && mainTerminal.state.status !== 'connecting') {
+          mainTerminal.connect({ passive: false, explicitGesture: true });
+        }
+      }
+    });
+    listen(narrow, 'change', () => selectPane(mobilePane));
+    listen(win, 'resize', () => {
+      for (const [trigger, menu] of [['winstrip-trigger', 'winstrip-menu'], ['pvstrip-trigger', 'pvstrip-menu']]) positionStripMenu(query(trigger), query(menu));
+    });
+    listen(doc?.querySelector?.('.ws-topbar'), 'scroll', () => {
+      for (const [trigger, menu] of [['winstrip-trigger', 'winstrip-menu'], ['pvstrip-trigger', 'pvstrip-menu']]) positionStripMenu(query(trigger), query(menu));
+    });
+    wireLogoutButton();
+    syncPaneLayout();
+  }
+
+  function wireLogoutButton() {
+    const el = query('logout');
+    if (!el) return;
+    const rawHost = String(win?.location?.hostname ?? '');
+    const host = rawHost || String(win?.location?.host ?? '').replace(/:\d+$/, '');
+    const isLocal = host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+    if (isLocal) {
+      el.hidden = true;
+      if (el.style) el.style.display = 'none';
+      el.removeAttribute?.('href');
+      return;
+    }
+    el.hidden = false;
+    listen(el, 'click', (event) => {
+      event?.preventDefault?.();
+      const ok = typeof win?.confirm === 'function'
+        ? win.confirm('确定退出登录？再次访问需要输入密码。')
+        : true;
+      if (ok && win?.location) win.location.href = '/logout';
+    });
+  }
+
+  function positionStripMenu(trigger, menu) {
+    if (!menu || menu.hidden || !trigger?.getBoundingClientRect) return;
+    const rect = trigger.getBoundingClientRect();
+    menu.style.left = `${Math.max(8, Math.min(rect.left, win.innerWidth - menu.offsetWidth - 8))}px`;
+    menu.style.top = `${rect.bottom + 4}px`;
+  }
+
+
+  function listen(target, type, handler, options) {
+    if (!target || typeof target.addEventListener !== 'function') return;
+    target.addEventListener(type, handler, options);
+    cleanups.push(() => target.removeEventListener(type, handler, options));
+  }
+
+  function query(id) {
+    return doc && typeof doc.getElementById === 'function' ? doc.getElementById(id) : null;
+  }
+
+  function isVisible() {
+    if (!doc) return true;
+    return doc.visibilityState !== 'hidden';
+  }
+
+  function setClass(el, name, enabled) {
+    el?.classList?.toggle?.(name, Boolean(enabled));
+  }
+
+  let authBar = null;
+  function showAuthExpired() {
+    if (disposed || authBar || !doc?.body || !hasMountableDom(doc)) return;
+    const bar = doc.createElement('div');
+    bar.setAttribute('id', 'authbar');
+    bar.setAttribute('role', 'alert');
+    const message = doc.createElement('span');
+    message.textContent = '登录已过期，后续请求均会失败：';
+    const login = doc.createElement('a');
+    login.setAttribute('href', '/login');
+    login.textContent = '重新登录';
+    bar.append(message, login);
+    doc.body.appendChild(bar);
+    authBar = bar;
+  }
+  const unsubscribeAuth = api.subscribeAuthRequired?.(showAuthExpired);
+  if (unsubscribeAuth) cleanups.push(unsubscribeAuth);
+  cleanups.push(() => authBar?.remove());
+
+  let toastTimer = null;
+  function showToast(message) {
+    const el = query('ws-toast');
+    if (!el || typeof message !== 'string' || !message) return;
+    el.textContent = message;
+    el.hidden = false;
+    if (toastTimer !== null) {
+      clearTimeout(toastTimer);
+      timers.delete(toastTimer);
+    }
+    toastTimer = scheduleTimer(() => {
+      toastTimer = null;
+      el.hidden = true;
+    }, 4000);
+  }
+
+  function makeTrackedSocketFactory(channel) {
+    const baseFactory = socketFactory ?? ((url) => new WebSocket(url));
+    return (url) => {
+      const sock = baseFactory(url);
+      activeSockets.set(channel, sock);
+      return sock;
+    };
+  }
+
+  function sendTerminalFrame(channel, payload) {
+    const sock = activeSockets.get(channel);
+    if (!sock || typeof sock.send !== 'function') return false;
+    if (sock.readyState !== undefined && sock.readyState !== 1) return false;
+    sock.send(payload);
+    return true;
+  }
+
+  function renderStatusBadge() {
+    const el = query('ws-status');
+    if (el) {
+      const termState = mainTerminal.state;
+      const isAlert = termState.termEvicted || termState.authExpired || termState.ptyDead;
+      const isActive = termState.status === 'open' && !isAlert;
+      el.textContent = termState.authExpired
+        ? 'Auth Expired'
+        : termState.termEvicted
+          ? 'Evicted'
+          : termState.ptyDead
+            ? 'PTY Closed'
+            : termState.status === 'open'
+              ? 'Connected'
+              : 'Connecting';
+      setClass(el, 'is-active', isActive);
+      setClass(el, 'is-alert', isAlert);
+      const reclaimBtn = query('term-reclaim');
+      // Eviction and PTY exit both wait for a deliberate reconnect.
+      if (reclaimBtn) reclaimBtn.hidden = !(termState.termEvicted || termState.ptyDead);
+    }
+    mainTermView?.render?.(mainTerminal.state);
+  }
+
+  function flushWinStripDisposers() {
+    for (const off of winStripRenderDisposers.splice(0)) {
+      try { off(); } catch {}
+    }
+  }
+
+  function renderStripTrigger(triggerId, menuId, controller) {
+    const trigger = query(triggerId);
+    const menuEl = query(menuId);
+    const state = controller?.state ?? {};
+    const triggerState = typeof controller?.getTriggerState === 'function'
+      ? controller.getTriggerState()
+      : typeof controller?.menu?.getTriggerState === 'function'
+        ? controller.menu.getTriggerState()
+        : { active: false, alert: false, ariaExpanded: String(Boolean(state.open)), badgeLabel: '' };
+    if (trigger) {
+      trigger.setAttribute?.('aria-expanded', triggerState.ariaExpanded);
+      if (triggerState.badgeLabel) trigger.setAttribute?.('aria-label', triggerState.badgeLabel);
+      setClass(trigger, 'is-active', triggerState.active);
+      setClass(trigger, 'is-alert', triggerState.alert);
+    }
+    if (menuEl) {
+      menuEl.hidden = !state.open;
+      positionStripMenu(trigger, menuEl);
+    }
+  }
+
+  function renderTmuxWindowStrip(state = windowStrip.state) {
+    renderStripTrigger('winstrip-trigger', 'winstrip-menu', windowStrip);
+    const stripEl = query('winstrip');
+    const menuEl = query('winstrip-menu');
+    const canRenderStrip = canMountInto(stripEl, doc);
+    const canRenderMenu = canMountInto(menuEl, doc);
+    if (!canRenderStrip && !canRenderMenu) return;
+
+    flushWinStripDisposers();
+    if (canRenderStrip) clearElementChildren(stripEl);
+    if (canRenderMenu) clearElementChildren(menuEl);
+
+    const bindWinStripBtn = (btn, handler) => {
+      if (!btn || typeof btn.addEventListener !== 'function') return;
+      btn.addEventListener('click', handler);
+      winStripRenderDisposers.push(() => btn.removeEventListener('click', handler));
+    };
+
+    const items = Array.isArray(state?.items) ? state.items : [];
+    for (const item of items) {
+      const idx = item.index ?? item.id;
+      const label = typeof item.label === 'string' && item.label
+        ? item.label
+        : `${idx}: ${item.name ?? ''}`;
+      const onSelectWindow = () => {
+        if (disposed || !Number.isSafeInteger(idx) || idx < 0) return;
+        windowStrip.closeMenu();
+        void api.postJson('/api/tmux/select', { i: idx }).then(() => {
+          if (!disposed) void refreshTmuxWindows();
+        });
+      };
+
+      if (canRenderStrip) {
+        const btn = doc.createElement('button');
+        btn.className = 'ws-btn ctl-xs';
+        btn.textContent = label;
+        btn.setAttribute?.('type', 'button');
+        btn.setAttribute?.('data-win-index', String(idx));
+        btn.setAttribute?.('data-action', 'tmux-select');
+        setClass(btn, 'is-active', item.active === true);
+        setClass(btn, 'is-alert', item.alert === true);
+        bindWinStripBtn(btn, onSelectWindow);
+        stripEl.appendChild(btn);
+      }
+
+      if (canRenderMenu) {
+        const menuBtn = doc.createElement('button');
+        menuBtn.className = 'ws-menu-item';
+        menuBtn.textContent = label;
+        menuBtn.setAttribute?.('type', 'button');
+        menuBtn.setAttribute?.('role', 'menuitem');
+        menuBtn.setAttribute?.('data-win-index', String(idx));
+        menuBtn.setAttribute?.('data-action', 'tmux-select');
+        setClass(menuBtn, 'is-active', item.active === true);
+        setClass(menuBtn, 'is-alert', item.alert === true);
+        bindWinStripBtn(menuBtn, onSelectWindow);
+        menuEl.appendChild(menuBtn);
+      }
+    }
+
+    const onTmuxMenu = () => {
+      if (disposed) return;
+      windowStrip.closeMenu();
+      void api.postJson('/api/tmux/menu', {}).then(() => {
+        if (!disposed) void refreshTmuxWindows();
+      });
+    };
+
+    if (canRenderStrip && items.length > 0) {
+      const menuActionBtn = doc.createElement('button');
+      menuActionBtn.className = 'ws-btn ctl-xs';
+      menuActionBtn.textContent = '菜单';
+      menuActionBtn.setAttribute?.('type', 'button');
+      menuActionBtn.setAttribute?.('data-action', 'tmux-menu');
+      bindWinStripBtn(menuActionBtn, onTmuxMenu);
+      stripEl.appendChild(menuActionBtn);
+    }
+
+    if (canRenderMenu && items.length > 0) {
+      const menuEntryBtn = doc.createElement('button');
+      menuEntryBtn.className = 'ws-menu-item';
+      menuEntryBtn.textContent = '菜单';
+      menuEntryBtn.setAttribute?.('type', 'button');
+      menuEntryBtn.setAttribute?.('role', 'menuitem');
+      menuEntryBtn.setAttribute?.('data-action', 'tmux-menu');
+      bindWinStripBtn(menuEntryBtn, onTmuxMenu);
+      menuEl.appendChild(menuEntryBtn);
+    }
+  }
+
+  async function refreshTmuxWindows() {
+    if (disposed || isDetachedSurface) return null;
+    const stripEl = query('winstrip');
+    const menuEl = query('winstrip-menu');
+    if (!canMountInto(stripEl, doc) && !canMountInto(menuEl, doc)) return null;
+
+    const seq = ++tmuxRefreshSeq;
+    let res;
+    try {
+      res = await api.getJson('/api/tmux/windows', { cache: 'no-store' });
+    } catch {
+      return null;
+    }
+    if (disposed || seq !== tmuxRefreshSeq) return null;
+    if (!res?.ok || !res.data || typeof res.data !== 'object' || res.data.ok === false) {
+      return res ?? null;
+    }
+
+    const rawList = Array.isArray(res.data.ws)
+      ? res.data.ws
+      : Array.isArray(res.data.windows)
+        ? res.data.windows
+        : null;
+    if (!rawList) return res;
+    applyTmuxWindowList(rawList);
+    return res;
+  }
+
+  function applyTmuxWindowList(rawList) {
+    const seenIds = new Set();
+    const mapped = [];
+    for (const entry of rawList) {
+      const idx = entry?.i;
+      if (!Number.isSafeInteger(idx) || idx < 0 || seenIds.has(idx)) continue;
+      seenIds.add(idx);
+      const name = typeof entry.name === 'string' && entry.name.trim()
+        ? entry.name.trim()
+        : (typeof entry.title === 'string' && entry.title.trim() ? entry.title.trim() : `win-${idx}`);
+      mapped.push({
+        id: idx,
+        index: idx,
+        name,
+        label: `${idx}: ${name}`,
+        active: entry.active === true,
+        alert: entry.bell === true || entry.alert === true,
+      });
+    }
+    windowStrip.setItems(mapped);
+  }
+
+  let tmuxPoller = null;
+  let stripTouch = null;
+  let suppressStripClick = 0;
+  const winstrip = query('winstrip');
+  listen(winstrip, 'pointerdown', (e) => {
+    if (e.pointerType === 'touch') stripTouch = { id: e.pointerId, x: e.clientX, scroll: winstrip.scrollLeft };
+  });
+  for (const type of ['pointerup', 'pointercancel']) listen(winstrip, type, (e) => {
+    if (e.pointerId !== stripTouch?.id) return;
+    if (type === 'pointercancel' || Math.abs(e.clientX - stripTouch.x) > 8 || Math.abs(winstrip.scrollLeft - stripTouch.scroll) > 4) {
+      suppressStripClick = performance.now() + 500;
+    } else suppressStripClick = 0;
+    stripTouch = null;
+  });
+  listen(winstrip, 'click', (e) => {
+    if (e.detail && performance.now() < suppressStripClick) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+    }
+  }, true);
+
+  function verifyAuth() {
+    return api.getJson('/api/version', { cache: 'no-store' });
+  }
+
+  const pdfLibrary = createPdfLibraryLoader();
+  const fetchImpl = win?.fetch?.bind(win) ?? globalThis.fetch;
+  const previewFetch = typeof fetchImpl === 'function' ? async (path, init) => {
+    const response = await fetchImpl(path, init);
+    // Translation may also fetch external images; those do not authenticate the workspace.
+    const base = win?.location?.href;
+    if (!init?.signal?.aborted && base && new URL(path, base).origin === new URL(base).origin) api.guard?.(response);
+    return response;
+  } : null;
+  const documentSource = typeof previewFetch === 'function'
+    ? createDocumentSource({ fetch: previewFetch, api, pdfLibrary, window: win })
+    : null;
+
+  function loadFileSource(relPath, opts) {
+    if (!documentSource) return Promise.reject(new Error('Document loading is unavailable.'));
+    return documentSource.load(relPath, opts);
+  }
+
+  function createPreviewMarkdownDom() {
+    const markdownIt = win?.markdownit ?? globalThis.markdownit ?? null;
+    if (typeof markdownIt !== 'function') return null;
+    return createMarkdownDom({ markdownIt, katex: win?.katex ?? globalThis.katex ?? null, document: doc });
+  }
+
+  const mainOutput = query('terminal-main-output');
+  const sysOutput = query('terminal-sys-output');
+  const mainInput = query('terminal-main-input');
+  const sysInput = query('terminal-sys-input');
+
+  const liveTextareas = [];
+  if (mainInput) liveTextareas.push(mainInput);
+  if (sysInput) liveTextareas.push(sysInput);
+
+  function refreshGuardTextareas() {
+    const collected = new Set();
+    if (mainInput) collected.add(mainInput);
+    if (sysInput) collected.add(sysInput);
+    for (const ta of mainTermView?.getInputTextareas?.() ?? []) collected.add(ta);
+    for (const ta of sysTermView?.getInputTextareas?.() ?? []) collected.add(ta);
+    liveTextareas.splice(0, liveTextareas.length, ...collected);
+  }
+
+  function applySysPanel(action, ts) {
+    // Drop stale panel pushes queued while the browser was suspended.
+    if (typeof ts === 'number' && Date.now() / 1000 - ts > 5) return;
+    if (action === 'open') setSysShellOpen(true);
+    else if (action === 'close') setSysShellOpen(false);
+    else if (action === 'toggle') setSysShellOpen(!sysShellOpen);
+  }
+
+  function shouldConnectMainPassive() {
+    if (passiveLanding) return true;
+    return Boolean(narrow?.matches && mobilePane !== 'term');
+  }
+
+  function sysSetStat(text) {
+    const stat = query('systermstat');
+    if (stat) stat.textContent = String(text ?? '');
+  }
+
+  function setSysReconnectVisible(visible) {
+    const btn = query('systermreconn');
+    if (btn) btn.hidden = !visible;
+  }
+
+  function writeSysNotice(line) {
+    if (sysTermView) sysTermView.writeOutput(line);
+    else if (sysOutput) sysOutput.textContent += line;
+  }
+
+  const mainTerminal = terminalFactory({
+    channel: 'main',
+    wsUrl: defaultWsUrl(win, '/ws'),
+    socketFactory: makeTrackedSocketFactory('main'),
+    isDetachedSurface,
+    isVisible,
+    shouldConnectPassive: shouldConnectMainPassive,
+    verifyAuth,
+    onAuthExpired: showAuthExpired,
+    autoReconnect: true,
+    onOpen: ({ reconnected }) => {
+      mainTermView?.fit?.();
+      const dims = mainTermView?.size?.();
+      if (dims) sendTerminalFrame('main', encodeResize(dims.rows, dims.cols));
+      if (reconnected) tmuxPoller?.kick();
+    },
+    onPasteLocal: () => terminalControls?.paste.onPasteLocal('main'),
+    onPanel: applySysPanel,
+    onData: (chunk) => {
+      if (mainTermView) mainTermView.writeOutput(chunk);
+      else if (mainOutput && typeof chunk === 'string') mainOutput.textContent += chunk;
+    },
+    onStateChange: () => {
+      renderStatusBadge();
+    },
+  });
+
+  const sysTerminal = terminalFactory({
+    channel: 'sys',
+    wsUrl: defaultWsUrl(win, '/ws/sys'),
+    socketFactory: makeTrackedSocketFactory('sys'),
+    isDetachedSurface,
+    isVisible: () => isVisible() && sysShellOpen,
+    verifyAuth,
+    onAuthExpired: showAuthExpired,
+    autoReconnect: true,
+    onOpen: () => {
+      sysLastPtyDead = false;
+      sysLastEvicted = false;
+      sysSetStat('');
+      setSysReconnectVisible(false);
+      if (!sysShellOpen) return;
+      sysTermView?.fit?.();
+      const dims = sysTermView?.size?.();
+      if (dims) sendTerminalFrame('sys', encodeResize(dims.rows, dims.cols));
+    },
+    onPanel: applySysPanel,
+    onPasteLocal: () => terminalControls?.paste.onPasteLocal('sys'),
+    onSelectionError: (message) => {
+      if (typeof message === 'string' && message) sysSetStat(message);
+    },
+    onData: (chunk) => {
+      if (typeof chunk !== 'string') return;
+      if (!sysShellOpen) sysHiddenOutput = (sysHiddenOutput + chunk).slice(-SYS_HIDDEN_OUTPUT_LIMIT);
+      else if (sysTermView) sysTermView.writeOutput(chunk);
+      else if (sysOutput) sysOutput.textContent += chunk;
+    },
+    onStateChange: (next) => {
+      const state = next ?? sysTerminal.state;
+      sysTermView?.render?.(state);
+      if (sysResetting) return;
+      if (state.status === 'connecting') {
+        sysSetStat('连接中…');
+        setSysReconnectVisible(false);
+        return;
+      }
+      if (state.termEvicted) {
+        if (!sysLastEvicted) {
+          sysLastEvicted = true;
+          sysSetStat('已在别处打开');
+          setSysReconnectVisible(true);
+          writeSysNotice('\r\n\x1b[33m[独立 Shell 已在别处打开]\x1b[0m\r\n');
+        }
+        return;
+      }
+      if (state.ptyDead) {
+        if (sysLastPtyDead) return;
+        sysLastPtyDead = true;
+        if (state.ptyExitCode === 0) {
+          sysHiddenOutput = '';
+          sysSetStat('');
+          setSysReconnectVisible(false);
+          sysTermView?.reset?.();
+          if (sysOutput) sysOutput.textContent = '';
+          if (sysShellOpen) setSysShellOpen(false);
+        } else {
+          sysSetStat('已退出');
+          setSysReconnectVisible(true);
+          const code = state.ptyExitCode === null || state.ptyExitCode === undefined ? '' : ` (code ${state.ptyExitCode})`;
+          writeSysNotice(`\r\n\x1b[33m[独立 Shell 已退出${code}]\x1b[0m\r\n`);
+        }
+        return;
+      }
+      if (state.status === 'closed') {
+        sysSetStat('重连中…');
+      }
+    },
+  });
+
+  const sessionSenders = {
+    main: {
+      send: (payload) => sendTerminalFrame('main', payload),
+      resume: () => {
+        if (shouldConnectMainPassive()) {
+          if (isDetachedSurface || !isVisible() || mainTerminal.state.termEvicted || mainTerminal.state.authExpired || mainTerminal.state.ptyDead) {
+            return false;
+          }
+          if (mainTerminal.state.status === 'open' || mainTerminal.state.status === 'connecting') return false;
+          return mainTerminal.connect({ passive: true }).ok === true;
+        }
+        return mainTerminal.resume?.();
+      },
+    },
+    sys: { send: (payload) => sendTerminalFrame('sys', payload), resume: () => sysTerminal.resume?.() },
+  };
+  const terminalControls = createTerminalControls({
+    document: doc,
+    window: win,
+    api,
+    sessions: sessionSenders,
+    getView: (channel) => (channel === 'sys' ? sysTermView : mainTermView),
+    isSysOpen: () => sysShellOpen,
+    isReadMode: () => readModeActive,
+    onToggleReadMode: () => toggleReadMode(),
+    onOpenMath: () => openMathPreview(),
+    onAskSelection: () => askFromTerminalSelection(),
+    notify: (msg) => showToast(msg),
+    isDetachedSurface,
+  });
+
+  const focusGuard = createReadModeFocusGuard({
+    textareas: liveTextareas,
+    clearSelection: () => win?.getSelection?.()?.removeAllRanges?.(),
+  });
+
+  const windowStrip = createStripMenuController({
+    onStateChange: (state) => {
+      renderTmuxWindowStrip(state);
+    },
+    onSelect: (item) => {
+      const idx = item?.index ?? item?.id;
+      if (disposed || !Number.isSafeInteger(idx) || idx < 0) return;
+      void api.postJson('/api/tmux/select', { i: idx }).then(() => {
+        if (!disposed) void refreshTmuxWindows();
+      });
+    },
+  });
+
+  const fileBrowser = createFileBrowser({
+    api,
+    storage: win?.localStorage ?? null,
+    onStateChange: (state) => {
+      const pathEl = query('files-path');
+      if (pathEl) pathEl.textContent = state.relPath ? `/${state.relPath}` : '/';
+      filesPreviewView?.renderFiles?.(state);
+    },
+  });
+
+  const previewReload = createPreviewReloadController({
+    onCommit: (artifact) => {
+      const titleEl = query('preview-title');
+      if (titleEl && artifact?.name) titleEl.textContent = artifact.name;
+      filesPreviewView?.renderPreviewContent?.();
+    },
+  });
+
+  const openFiles = createOpenFilesController({
+    api,
+    onStateChange: (state) => {
+      renderStripTrigger('pvstrip-trigger', 'pvstrip-menu', {
+        state,
+        getTriggerState: () => openFiles.menu.getTriggerState(),
+      });
+      filesPreviewView?.renderOpenStrip?.(state);
+    },
+    onSelect: (item) => {
+      if (item) void filesPreviewView?.openAndReloadDocument?.(item.fullPath, item.name);
+    },
+  });
+
+  const readingSync = createReadingSync({
+    api,
+    watchFactory,
+    openFiles,
+    storage: win?.localStorage ?? null,
+    notify: (message) => showToast(message),
+    raf: typeof win?.requestAnimationFrame === 'function' ? (fn) => win.requestAnimationFrame(fn) : null,
+    onStateChange: (state) => filesPreviewView?.renderProgress?.(state),
+  });
+
+  let activeRenderers = renderers;
+
+  // A newer user gesture cancels a pending link resolution (it must not hijack the preview).
+  let linkGesture = 0;
+  listen(doc, 'pointerdown', () => { linkGesture += 1; }, true);
+  listen(doc, 'keydown', () => { linkGesture += 1; }, true);
+
+  function openPreviewTarget(target, name) {
+    if (narrow?.matches) selectPane('preview');
+    else if (!pref.preview && !previewPopped) togglePane('preview', { force: true });
+    return filesPreviewView?.openAndReloadDocument?.(target, name) ?? null;
+  }
+
+  function openExternalLink(uri) {
+    return openExternal(uri, { window: win, document: doc });
+  }
+
+  function makeLinkAttacher() {
+    const WebLinksAddonCtor = win?.WebLinksAddon?.WebLinksAddon ?? null;
+    return (term, element) => attachTerminalLinks({
+      term,
+      element,
+      selecting: () => Boolean(terminalControls.selection?.active),
+      WebLinksAddonCtor,
+      loadHttpAddon: false,
+      document: doc,
+      window: win,
+      open: (text) => {
+        const ticket = ++linkGesture;
+        void openTerminalLink(text, {
+          api,
+          notify: showToast,
+          isCurrent: () => ticket === linkGesture,
+          onOpenPreview: (target, name) => openPreviewTarget(target, name),
+          openWeb: (uri) => openExternalLink(uri),
+        });
+      },
+    });
+  }
+
+  const COPY_FRESH_MS = 10 * 60 * 1000;
+  let lastTerminalCopy = null;
+  let mathPreview = null;
+
+  async function askFromTerminalSelection() {
+    const explainer = mountedViews.get('explainer');
+    if (typeof explainer?.sendContext !== 'function') return false;
+    const term = mainTermView?.xterm;
+    let selected = term?.hasSelection?.() ? String(term.getSelection() || '') : '';
+    if (!selected && lastTerminalCopy && Date.now() - lastTerminalCopy.at <= COPY_FRESH_MS) {
+      selected = lastTerminalCopy.text;
+    }
+    selected = selected.trim();
+    terminalControls.selection?.exit?.('main');
+    if (!selected) return false;
+    let sid = '';
+    const res = await api.postJson('/api/term/math', {});
+    if (res.ok && typeof res.data?.sid === 'string') sid = res.data.sid;
+    return explainer.sendContext({
+      selected_text: selected, quoted_claim: selected, source_sid: sid, source_label: '终端选区',
+    }, { surface: 'terminal' }) === true;
+  }
+
+  function openMathPreview() {
+    const view = terminalControls.target === 'sys' ? sysTermView : mainTermView;
+    if (!mathPreview) {
+      const renderMath = activeRenderers?.documentRenderer?.renderMath;
+      const sanitize = activeRenderers?.sanitizeHtmlMarkup;
+      mathPreview = createMathPreview({
+        document: doc,
+        extractor: createMathExtractor({ markdownIt: win?.markdownit, mathSplit: win?.MathSplit }),
+        read: () => {
+          const fresh = lastTerminalCopy && Date.now() - lastTerminalCopy.at <= COPY_FRESH_MS ? lastTerminalCopy.text : null;
+          return readTerminalSnapshot((terminalControls.target === 'sys' ? sysTermView : mainTermView)?.xterm, fresh);
+        },
+        source: async () => {
+          const res = await api.postJson('/api/term/math', {});
+          return res.ok && res.data?.session && Array.isArray(res.data.messages) ? res.data.messages : null;
+        },
+        typeset: (tex, display, target) => {
+          if (typeof renderMath !== 'function' || typeof sanitize !== 'function') throw new Error('KaTeX is not loaded');
+          const clean = sanitize(renderMath(tex, { displayMode: display }), { document: doc });
+          if (typeof clean !== 'string') throw new Error('Sanitizer rejected the formula markup');
+          target.innerHTML = clean;
+        },
+        copy: async (text) => {
+          if (typeof win?.navigator?.clipboard?.writeText !== 'function') throw new Error('Clipboard unavailable');
+          await win.navigator.clipboard.writeText(text);
+        },
+        beforeOpen: () => view?.xterm?.textarea?.blur?.(),
+      });
+    }
+    mathPreview.open();
+  }
+
+  async function refitTerminal() {
+    const view = terminalControls.target === 'sys' ? sysTermView : mainTermView;
+    const channel = terminalControls.target;
+    const before = view?.size?.() ?? null;
+    view?.fit?.({ resetGuard: true });
+    const after = view?.size?.() ?? null;
+    if (after) sendTerminalFrame(channel, encodeResize(after.rows, after.cols));
+    const res = await api.postJson('/api/refit', {
+      before, after, ua: String(win?.navigator?.userAgent ?? '').slice(0, 80),
+    });
+    if (res.ok && res.data?.repainted) {
+      const changed = before && after && (before.cols !== after.cols || before.rows !== after.rows);
+      showToast(changed
+        ? `⤢ 已重绘 ${after.cols}×${after.rows}（原 ${before.cols}×${before.rows}）`
+        : `⤢ 已重绘 ${after?.cols ?? '?'}×${after?.rows ?? '?'}`);
+    } else {
+      showToast(`⤢ 重绘失败：${res.data?.why || res.error || '服务端未连接 tmux'}`);
+    }
+  }
+
+  function mountCoreViews() {
+    const mainViewport = !isDetachedSurface ? query('terminal-main-viewport') : null;
+    const sysViewport = !isDetachedSurface ? query('terminal-sys-viewport') : null;
+    const osc52Clipboard = createOsc52Clipboard({ document: doc, window: win });
+    cleanups.push(() => osc52Clipboard.dispose());
+    if (canMountInto(mainViewport, doc)) {
+      mainTermView = mountTerminalView({
+        container: mainViewport,
+        session: mainTerminal,
+        inputGuard: focusGuard,
+        xtermFactory: activeRenderers?.mountXtermTerminal ?? null,
+        onSendInput: (data) => sendTerminalFrame('main', encodeStdin(data)),
+        onSendResize: ({ rows, cols }) => sendTerminalFrame('main', encodeResize(rows, cols)),
+        keyHandler: terminalControls.keyHandlerFor('main'),
+        osc52Clipboard,
+        onOsc52Copy: (text) => { lastTerminalCopy = { text, at: Date.now() }; },
+        linkAttacher: isDetachedSurface ? null : makeLinkAttacher(),
+        wheelHandler: terminalControls.wheelHandlerFor('main'),
+        transformInput: terminalControls.transformInput,
+        showToolbar: false,
+        title: '终端',
+        document: doc,
+      });
+      mountedViews.set('terminal-main', mainTermView);
+    }
+
+    if (canMountInto(sysViewport, doc)) {
+      sysTermView = mountTerminalView({
+        container: sysViewport,
+        session: sysTerminal,
+        inputGuard: focusGuard,
+        xtermFactory: activeRenderers?.mountXtermTerminal ?? null,
+        onSendInput: (data) => sendTerminalFrame('sys', encodeStdin(data)),
+        onSendResize: ({ rows, cols }) => sendTerminalFrame('sys', encodeResize(rows, cols)),
+        keyHandler: terminalControls.keyHandlerFor('sys'),
+        osc52Clipboard,
+        onOsc52Copy: (text) => { lastTerminalCopy = { text, at: Date.now() }; },
+        linkAttacher: isDetachedSurface ? null : makeLinkAttacher(),
+        wheelHandler: terminalControls.wheelHandlerFor('sys'),
+        transformInput: terminalControls.transformInput,
+        showToolbar: false,
+        title: '独立 Shell',
+        document: doc,
+      });
+      mountedViews.set('terminal-sys', sysTermView);
+    }
+
+    refreshGuardTextareas();
+    if (!isDetachedSurface) {
+      terminalControls.attachViewport('main', mainViewport);
+      terminalControls.attachViewport('sys', sysViewport, query('sys-shell-drawer') ?? sysViewport);
+      const keybarHost = query('keybar-host');
+      if (canMountInto(keybarHost, doc)) terminalControls.mountKeys(keybarHost);
+    }
+
+    const filesPane = query('files-pane');
+    const previewPane = query('preview-pane');
+    for (const host of [filesPane, query('pvstrip'), query('pvstrip-menu')]) listen(host, 'click', (event) => {
+      const button = event.target?.closest?.('button[data-rel], [data-action="select-open-file"]');
+      if (!button || previewPopped) return;
+      if (host === filesPane && button.getAttribute('data-kind') === 'dir') return;
+      if (!narrow?.matches && !pref.preview) togglePane('preview', { force: true });
+    }, true);
+    const filesActionsHost = query('files-actions');
+    if (canMountInto(filesActionsHost, doc)) {
+      mountedViews.set('file-actions', mountFileActions({
+        container: filesActionsHost,
+        dropTarget: filesPane,
+        document: doc,
+        api,
+        getDir: () => fileBrowser.state.relPath ?? '',
+        reload: (rel) => fileBrowser.loadDir(rel, { sort: fileBrowser.state.sort }),
+        notify: showToast,
+        onSessionCreated: () => {
+          tmuxPoller?.kick();
+          mainTermView?.focus?.();
+        },
+      }));
+    }
+    const sessionsHost = query('sessions-host');
+    if (canMountInto(sessionsHost, doc)) {
+      const sessions = mountSessionsList({
+        container: sessionsHost,
+        document: doc,
+        api,
+        reattach: (project) => reattachSessionFromSurface(project),
+        notify: showToast,
+        onOpenProject: (rel) => { void fileBrowser.loadDir(rel ?? '', { sort: fileBrowser.state.sort }); },
+        onAttached: () => {
+          if (!isDetachedSurface) {
+            tmuxPoller?.kick();
+            mainTermView?.focus?.();
+          }
+        },
+        isWanted: () => !disposed && isVisible(),
+        setRepeat: trackedRepeat,
+        clearRepeat: (id) => clearInterval(id),
+      });
+      mountedViews.set('sessions', sessions);
+      sessions.kick();
+      listen(doc, 'visibilitychange', () => sessions.kick());
+      listen(win, 'online', () => sessions.kick());
+    }
+    if (canMountInto(filesPane, doc) && canMountInto(previewPane, doc)) {
+      filesPreviewView = mountFilesPreviewView({
+        filesContainer: filesPane,
+        previewContainer: previewPane,
+        openStripContainer: canMountInto(query('pvstrip'), doc) ? query('pvstrip') : null,
+        openMenuContainer: canMountInto(query('pvstrip-menu'), doc) ? query('pvstrip-menu') : null,
+        browser: fileBrowser,
+        openFiles,
+        reloader: previewReload,
+        readingSync,
+        loadFileSource,
+        markdownDom: createPreviewMarkdownDom(),
+        pdfLibrary,
+        // Vector pages come from the documents bundle's /api/pagesvg; otherwise pdf.js renders.
+        vectorPages: () => documentsBundleEnabled,
+        onPdfZoom: () => mountedViews.get('translate')?.relayout?.(),
+        onPdfPageReady: (n) => mountedViews.get('translate')?.pageReady?.(n),
+        notify: (message) => showToast(message),
+        window: win,
+        fetch: previewFetch,
+        storage: win?.localStorage ?? null,
+        onDocumentLoaded: (artifact) => {
+          if (artifact && narrow?.matches && mobilePane === 'files') selectPane('preview');
+          if (!filesPreviewView?.setTranslateController) translateView?.setDocument?.(artifact);
+        },
+        document: doc,
+      });
+      mountedViews.set('files-preview', filesPreviewView);
+      readingSurface = wireReadingSurface({
+        document: doc,
+        window: win,
+        view: filesPreviewView,
+        readingSync,
+        openFiles,
+        isDetachedSurface,
+        notify: (message) => showToast(message),
+        dir: {
+          get: () => fileBrowser.state.relPath ?? '',
+          set: (rel) => { void fileBrowser.loadDir(rel, { sort: fileBrowser.state.sort }); },
+        },
+        getTranslate: () => mountedViews.get('translate') ?? null,
+        isPaneVisible: () => !previewPopped && (narrow?.matches ? mobilePane === 'preview' : isPreviewWindow || pref.preview),
+        onPoppedChange: (popped) => {
+          previewPopped = popped;
+          if (popped) {
+            const stub = filesPreviewView.elements.previewBody.querySelector?.('[data-role="popout-stub"]');
+            if (stub) query('popout-stub')?.appendChild(stub);
+          }
+          if (mobilePane === 'files' || mobilePane === 'preview') selectPane(popped ? 'term' : 'preview');
+          else { syncPaneLayout(); if (!popped) refreshVisiblePreview(); }
+        },
+        onExplainAsk: (ctx, opts) => routeToExplainer(ctx, { silent: true, expiresAt: opts?.expiresAt }),
+        onReattach: (project) => reattachSessionInMain(project),
+        onSessionsRefresh: () => { mountedViews.get('sessions')?.kick?.(); },
+        onFrameSelection,
+      });
+      filesPreviewView.elements.previewHeader.querySelector?.('[data-action="preview-pop"]')?.setAttribute('id', 'pvpop');
+    }
+  }
+
+  async function prepareSessionTerminal() {
+    if (isDetachedSurface) return;
+    passiveLanding = false;
+    if (narrow?.matches) selectPane('term');
+    if (mainTerminal.state.status !== 'open') {
+      if (mainTerminal.state.status !== 'connecting') {
+        mainTerminal.connect({ passive: false, explicitGesture: true });
+      }
+      for (let i = 0; i < 25 && !disposed && mainTerminal.state.status !== 'open'; i++) {
+        await new Promise((resolve) => scheduleTimer(resolve, 100));
+      }
+    }
+  }
+
+  async function reattachSessionInMain(project) {
+    await prepareSessionTerminal();
+    const res = await reattachSession(api, project);
+    if (res.ok) {
+      try { win?.focus?.(); } catch {}
+      mainTermView?.focus?.();
+      tmuxPoller?.kick();
+      readingSurface?.popout?.notifySessionsChanged?.();
+      mountedViews.get('sessions')?.kick?.();
+    }
+    return res;
+  }
+
+  async function reattachSessionFromSurface(project) {
+    if (isPreviewWindow) {
+      const viaMain = await readingSurface?.popout?.reattach?.(project);
+      if (viaMain && typeof viaMain === 'object') {
+        if (viaMain.message) return viaMain;
+        const name = project.name || project.rel || '';
+        return {
+          ok: Boolean(viaMain.ok),
+          mode: viaMain.mode,
+          index: viaMain.index ?? viaMain.i ?? null,
+          message: viaMain.ok
+            ? (viaMain.mode === 'switched' ? `已切换到终端 #${viaMain.index ?? viaMain.i} · ${name}` : `已在终端中恢复 · ${name}`)
+            : `未能接入终端：${viaMain.why || 'tmux 未运行'}`,
+        };
+      }
+      return reattachSession(api, project);
+    }
+    return reattachSessionInMain(project);
+  }
+
+  listen(query('winstrip-trigger'), 'click', () => windowStrip.toggleMenu());
+  listen(query('pvstrip-trigger'), 'click', () => openFiles.menu.toggleMenu());
+  listen(query('term-reclaim'), 'click', () => {
+    passiveLanding = false;
+    if (!isDetachedSurface) mainTerminal.connect({ passive: false, explicitGesture: true });
+  });
+  function toggleReadMode() {
+    readModeActive = !readModeActive;
+    refreshGuardTextareas();
+    const btn = query('term-read-mode');
+    btn?.setAttribute?.('aria-pressed', String(readModeActive));
+    setClass(btn, 'is-active', readModeActive);
+    if (readModeActive) focusGuard.enterReadMode();
+    else focusGuard.leaveReadMode({ restoreWritable: true });
+    mainTermView?.setReadMode?.(readModeActive);
+    sysTermView?.setReadMode?.(readModeActive);
+    terminalControls.setReadMode(readModeActive);
+    if (!readModeActive) (terminalControls.target === 'sys' ? sysTermView : mainTermView)?.focus?.();
+  }
+  listen(query('term-read-mode'), 'click', () => toggleReadMode());
+  listen(query('term-math'), 'click', () => openMathPreview());
+  listen(query('term-refit'), 'click', () => { void refitTerminal(); });
+
+  function setSysShellOpen(nextOpen, { explicitGesture } = {}) {
+    const collapsing = sysShellOpen && !nextOpen;
+    sysShellOpen = Boolean(nextOpen);
+    terminalControls.setTarget(sysShellOpen ? 'sys' : 'main', { collapsing });
+    const drawer = query('sys-shell-drawer');
+    const toggleBtn = query('sys-shell-toggle');
+    if (drawer) drawer.hidden = !sysShellOpen;
+    setClass(query('terminal-pane'), 'sys-open', sysShellOpen);
+    if (!sysShellOpen) {
+      setClass(query('terminal-pane'), 'sys-max', false);
+      query('systermmax')?.setAttribute('aria-pressed', 'false');
+      mainTermView?.fit?.({ resetGuard: true });
+    }
+    toggleBtn?.setAttribute?.('aria-expanded', String(sysShellOpen));
+    setClass(toggleBtn, 'is-active', sysShellOpen);
+    if (sysShellOpen && !isDetachedSurface) {
+      const connectOpts = explicitGesture === true
+        ? { passive: false, explicitGesture: true }
+        : { passive: !isVisible(), explicitGesture: isVisible() };
+      sysTerminal.connect(connectOpts);
+      sysTermView?.fit?.();
+      if (sysHiddenOutput) {
+        if (sysTermView) sysTermView.writeOutput(sysHiddenOutput);
+        else if (sysOutput) sysOutput.textContent += sysHiddenOutput;
+        sysHiddenOutput = '';
+      }
+    }
+    // A collapsed drawer keeps its session; only reconnect if it was actually lost.
+  }
+
+  async function resetSysShell() {
+    if (sysResetting || isDetachedSurface) return;
+    sysResetting = true;
+    terminalControls.setTarget('sys');
+    sysSetStat('重启中…');
+    setSysReconnectVisible(false);
+    // Detach the old socket first so its disconnect(rc=0) does not auto-collapse the drawer.
+    sysTerminal.disconnect();
+    sysHiddenOutput = '';
+    sysTermView?.reset?.();
+    if (sysOutput) sysOutput.textContent = '';
+    try {
+      await api.postJson('/api/systerm/reset', {});
+    } catch {}
+    sysResetting = false;
+    sysLastPtyDead = false;
+    sysLastEvicted = false;
+    if (sysShellOpen && !disposed) {
+      sysTerminal.connect({ passive: false, explicitGesture: true });
+    } else {
+      sysSetStat('');
+    }
+  }
+
+  listen(query('sys-shell-toggle'), 'click', () => setSysShellOpen(!sysShellOpen, { explicitGesture: true }));
+  listen(query('sys-shell-close'), 'click', () => setSysShellOpen(false));
+  listen(query('systermreconn'), 'click', () => {
+    if (isDetachedSurface) return;
+    terminalControls.setTarget('sys');
+    sysTerminal.connect({ passive: false, explicitGesture: true });
+  });
+  listen(query('systermreset'), 'click', () => { void resetSysShell(); });
+
+  const optionalPanelIds = Object.assign(Object.create(null), {
+    translate: 'translate-panel',
+    explainer: 'explainer-panel',
+    'control-panel': 'control-panel-pane',
+    voice: 'voice-panel',
+  });
+
+  async function mountOptionalView(name, mod) {
+    const panelId = optionalPanelIds[name];
+    const panelEl = name === 'translate' ? filesPreviewView?.elements?.translateHost ?? query(panelId)
+      : name === 'explainer' ? query('explainer-mount') ?? query(panelId)
+        : panelId ? query(panelId) : null;
+    if (!canMountInto(panelEl, doc)) return null;
+    const resolveView = viewLoader ?? defaultViewLoader;
+    const viewMod = await resolveView(name, optionalViewSpecifiers[name]);
+    if (disposed || !viewMod) return null;
+
+    if (name === 'translate' && typeof viewMod.mountTranslateView === 'function') {
+      const view = translateView = viewMod.mountTranslateView({
+        container: panelEl,
+        api,
+        document: doc,
+        window: win,
+        markdownDom: createPreviewMarkdownDom(),
+        storage: win?.localStorage ?? null,
+        notify: showToast,
+        fetch: previewFetch,
+        pdfLibrary,
+        setTimer: (fn, ms) => setTimeout(fn, ms),
+        clearTimer: (id) => clearTimeout(id),
+      });
+      // Legacy #pvzip: export the translation (Markdown + cropped figures) as a ZIP.
+      const exportBtn = doc.createElement('button');
+      exportBtn.setAttribute('type', 'button');
+      exportBtn.setAttribute('id', 'pvzip');
+      exportBtn.setAttribute('title', '导出译文');
+      exportBtn.className = 'ws-btn ctl-xs';
+      exportBtn.textContent = '⇩';
+      listen(exportBtn, 'click', () => { void view.exportZip?.(); });
+      (filesPreviewView?.elements?.previewHeader ?? panelEl).appendChild(exportBtn);
+      filesPreviewView?.setTranslateController?.(translateView);
+      const unsubscribe = view.subscribeState?.(paintTranslateToggle);
+      if (unsubscribe) cleanups.push(unsubscribe);
+      const currentDoc = filesPreviewView?.activeDocument ?? previewReload.active ?? null;
+      if (currentDoc && !filesPreviewView?.setTranslateController) view.setDocument(currentDoc);
+      mountedViews.set(name, view);
+      return view;
+    }
+
+    if (name === 'explainer' && typeof viewMod.mountExplainer === 'function') {
+      const explainer = viewMod.mountExplainer({
+        container: panelEl,
+        api,
+        watchFactory,
+        socketFactory: explainerSocketFactory ? (path) => explainerSocketFactory(defaultWsUrl(win, path)) : null,
+        onAuthExpired: showAuthExpired,
+        markdownDom: createPreviewMarkdownDom(),
+        document: doc,
+        window: win,
+        onRequestVisible: () => {
+          if (!isExplainerWindow) togglePane('explain', { force: true });
+        },
+      });
+      mountedViews.set(name, explainer);
+      return explainer;
+    }
+
+    if (name === 'control-panel' && typeof viewMod.mountControlPanel === 'function') {
+      const wrapped = viewMod.mountControlPanel({
+        container: panelEl,
+        api,
+        document: doc,
+        window: win,
+        renderer: activeRenderers?.documentRenderer ?? null,
+        setTimer: (fn, ms) => setTimeout(fn, ms),
+        clearTimer: (id) => clearTimeout(id),
+        setRepeat: (fn, ms) => setInterval(fn, ms),
+        clearRepeat: (id) => clearInterval(id),
+        standalone: isServiceWindow || isCodeWindow,
+        codeStandalone: isCodeWindow,
+        onSuspendUnderlying: () => { filesPreviewView?.suspendPreview?.(); translateView?.suspend?.(); },
+        onResumeUnderlying: () => { filesPreviewView?.resumePreview?.(); translateView?.resume?.(); },
+        onClose: () => {
+          if (windowKind) void retireWindow();
+          else if (activeOptionalPanel === 'control-panel') setActiveOptionalPanel(null);
+        },
+        onPop: isDetachedSurface ? null : (view) => {
+          if (openWindow('svc', view)) setActiveOptionalPanel(null);
+        },
+        onCodePop: isDetachedSurface ? null : () => popCodeWindow(),
+        onCodeOpen: () => syncCodeOverlayVisibility(),
+        onCodeClose: () => syncCodeOverlayVisibility(),
+      });
+      if (isServiceWindow && params.has('v')) wrapped.show(params.get('v'));
+      mountedViews.set(name, wrapped);
+      return wrapped;
+    }
+
+    if (name === 'voice' && typeof viewMod.mountVoice === 'function') {
+      const voice = viewMod.mountVoice({
+        container: panelEl,
+        api,
+        document: doc,
+        window: win,
+        socketFactory: socketFactory ?? ((url) => new WebSocket(url)),
+        url: defaultWsUrl(win, '/ws/voice'),
+        notify: showToast,
+        onAuthExpired: showAuthExpired,
+        // The legacy overlay closes itself (close buttons, Escape, pagehide); keep the toggle in sync.
+        onClose: () => {
+          if (activeOptionalPanel === 'voice') setActiveOptionalPanel('voice');
+        },
+      });
+      mountedViews.set(name, voice);
+      return voice;
+    }
+    return null;
+  }
+
+  function paintTranslateToggle() {
+    const shown = Boolean(translateView?.isOn?.() && translateView?.showMode?.() !== 'src');
+    query('toggle-translate')?.setAttribute('aria-pressed', String(shown));
+    setClass(query('toggle-translate'), 'is-active', shown);
+  }
+
+  function setActiveOptionalPanel(panelName) {
+    if (panelName !== null && !loadedModules.has(panelName)) return false;
+    if (panelName === 'explainer') { togglePane('explain'); return true; }
+    if (panelName === 'translate') {
+      if (previewPopped) { void readingSurface?.pullBack(); return true; }
+      if (narrow?.matches) selectPane('preview');
+      else if (!isPreviewWindow && !pref.preview) togglePane('preview', { force: true });
+      if (filesPreviewView?.elements?.translateHost) {
+        translateView?.toggle?.();
+        paintTranslateToggle();
+        return true;
+      }
+    }
+    activeOptionalPanel = activeOptionalPanel === panelName ? null : panelName;
+    const host = query('optional-panels');
+    if (host) host.hidden = activeOptionalPanel === null;
+    for (const [name, panelId] of Object.entries(optionalPanelIds)) {
+      if (name === 'explainer' || (name === 'translate' && filesPreviewView?.elements?.translateHost)) continue;
+      const panelEl = query(panelId);
+      const btn = query(`toggle-${name}`);
+      const shown = activeOptionalPanel === name;
+      if (panelEl) panelEl.hidden = !shown;
+      btn?.setAttribute?.('aria-pressed', String(shown));
+      setClass(btn, 'is-active', shown);
+    }
+    const controlPanel = mountedViews.get('control-panel');
+    if (activeOptionalPanel === 'control-panel') {
+      setClass(query('control-panel-pane'), 'cp-code-only', false);
+      controlPanel?.activate?.();
+    } else {
+      controlPanel?.deactivate?.();
+    }
+    syncCodeOverlayVisibility();
+    const voice = mountedViews.get('voice');
+    if (activeOptionalPanel === 'voice') voice?.open?.();
+    else voice?.close?.();
+    if (!filesPreviewView?.elements?.translateHost) {
+      if (activeOptionalPanel === 'translate') translateView?.activate?.();
+      else translateView?.deactivate?.();
+    }
+    return true;
+  }
+
+  function syncCodeOverlayVisibility() {
+    if (isCodeWindow) return;
+    const panel = mountedViews.get('control-panel');
+    const codeOnly = Boolean(panel?.code?.isOpen) && activeOptionalPanel !== 'control-panel';
+    const pane = query('control-panel-pane');
+    const host = query('optional-panels');
+    setClass(pane, 'cp-code-only', codeOnly);
+    if (codeOnly) {
+      if (host) host.hidden = false;
+      if (pane) pane.hidden = false;
+    } else if (activeOptionalPanel !== 'control-panel') {
+      if (pane) pane.hidden = true;
+      if (host) host.hidden = activeOptionalPanel === null;
+    }
+  }
+
+  function openCodeLayer() {
+    const panel = mountedViews.get('control-panel');
+    if (!panel?.code) return;
+    if (activeOptionalPanel !== 'control-panel') {
+      const host = query('optional-panels');
+      const pane = query('control-panel-pane');
+      setClass(pane, 'cp-code-only', true);
+      if (host) host.hidden = false;
+      if (pane) pane.hidden = false;
+    }
+    panel.code.open?.();
+    syncCodeOverlayVisibility();
+  }
+
+  let panelBus = null;
+  let retired = false;
+  let retiring = false;
+  let localClaim = '';
+  let claimAt = 0;
+  let handoff = null;
+  let codePopPending = false;
+
+  function openWindow(kind, view, beforeNavigate) {
+    if (!win?.location?.href) return false;
+    const url = new URL('/', win.location.href);
+    url.searchParams.set('win', kind);
+    if (view) url.searchParams.set('v', view);
+    const popup = win.open?.(beforeNavigate ? '' : 'about:blank', '_blank', 'popup,width=1200,height=900');
+    if (!popup) { showToast('新窗口被浏览器拦截'); return false; }
+    const navigate = () => {
+      if (disposed || popup.closed) return false;
+      try { popup.location.replace(url.href); return true; }
+      catch { popup.close?.(); showToast('新窗口被浏览器拦截'); return false; }
+    };
+    if (!beforeNavigate) return navigate();
+    void beforeNavigate().then(navigate, () => { popup.close?.(); showToast('无法移交代码窗口'); });
+    return true;
+  }
+
+  function sendWindowState(type, extra = {}) {
+    panelBus?.postMessage({ type, kind: windowKind, claim: localClaim, at: claimAt,
+      view: windowKind === 'svc' ? mountedViews.get('control-panel')?.view : undefined, ...extra });
+  }
+
+  function claimWindow() {
+    if (retiring) return;
+    localClaim = win?.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
+    claimAt = Date.now();
+    retired = false;
+    query('window-retired')?.setAttribute('hidden', '');
+    setClass(doc?.body, 'window-retired', false);
+    if (isCodeWindow) {
+      for (const id of ['optional-panels', 'control-panel-pane']) if (query(id)) query(id).hidden = false;
+      mountedViews.get('control-panel')?.code?.open();
+    }
+    if (isServiceWindow && mountedViews.has('control-panel') && activeOptionalPanel !== 'control-panel') setActiveOptionalPanel('control-panel');
+    if (isExplainerWindow) syncPaneLayout();
+    sendWindowState('claim');
+  }
+
+  async function retireWindow() {
+    if (!windowKind || retired || retiring) return;
+    retiring = true;
+    const control = mountedViews.get('control-panel');
+    if (isCodeWindow) {
+      await control?.code?.handover?.();
+      control?.code?.close?.();
+      control?.code?.frame?.removeAttribute('src');
+    }
+    if (disposed) return;
+    if (isServiceWindow && activeOptionalPanel === 'control-panel') setActiveOptionalPanel(null);
+    if (isExplainerWindow) {
+      const explainer = mountedViews.get('explainer');
+      explainer?.beforeHide?.();
+      explainer?.controller?.suspend?.();
+      if (query('explainer-panel')) query('explainer-panel').hidden = true;
+    }
+    retiring = false;
+    retired = true;
+    sendWindowState('gone');
+    try { win?.close?.(); } catch { /* Desktop webviews may not support close. */ }
+    setClass(doc?.body, 'window-retired', true);
+    query('window-retired')?.removeAttribute('hidden');
+  }
+
+  function adoptWindow(kind, view) {
+    const panel = mountedViews.get('control-panel');
+    if (kind === 'explain') {
+      if (narrow?.matches) selectPane('explain');
+      else syncPaneLayout();
+    }
+    if (kind === 'svc') {
+      if (view) panel?.show?.(view);
+      if (activeOptionalPanel !== 'control-panel') setActiveOptionalPanel('control-panel');
+    }
+    if (kind === 'code') {
+      openCodeLayer();
+    }
+  }
+
+  function paintWindowClaim(kind) {
+    if (kind === 'explain') {
+      if (poppedWindows.has(kind) && mobilePane === 'explain') selectPane('term');
+      else syncPaneLayout();
+    }
+    const buttons = kind === 'svc' ? [query('toggle-control-panel')]
+      : kind === 'code' ? [
+        query('codebtn'),
+        mountedViews.get('control-panel')?.root?.querySelector('[data-view="code"], [data-v="code"], .cp-code-tab'),
+      ] : [];
+    for (const button of buttons) {
+      if (!button) continue;
+      if (button.dataset && button.dataset.title0 === undefined) {
+        button.dataset.title0 = button.getAttribute?.('title') ?? '';
+      }
+      setClass(button, 'winout', poppedWindows.has(kind));
+      if (poppedWindows.has(kind)) {
+        button.setAttribute('title', '在独立窗口中 · 点击拉回');
+      } else if (button.dataset?.title0) {
+        button.setAttribute('title', button.dataset.title0);
+      } else if (button.getAttribute('title') === '在独立窗口中 · 点击拉回') {
+        button.removeAttribute('title');
+      }
+    }
+  }
+
+  function pullWindow(kind) {
+    const peer = poppedWindows.get(kind);
+    if (!peer || !panelBus) return false;
+    if (handoff?.kind === kind) return true;
+    handoff = { kind, claim: peer.claim };
+    sendWindowState('pull', { kind, claim: peer.claim });
+    scheduleTimer(() => {
+      if (handoff?.claim !== peer.claim) return;
+      handoff = null;
+      poppedWindows.delete(kind);
+      paintWindowClaim(kind);
+      adoptWindow(kind, peer.view);
+    }, 4500);
+    return true;
+  }
+
+  function freshBusExplainRequest(m) {
+    if (!m || typeof m.request_id !== 'string' || !m.request_id) return false;
+    if (!Number.isFinite(m.expires_at) || m.expires_at <= Date.now()) return false;
+    if (seenExplainBusIds.has(m.request_id)) return false;
+    seenExplainBusIds.add(m.request_id);
+    if (seenExplainBusIds.size > 256) {
+      const oldest = seenExplainBusIds.values().next().value;
+      if (oldest !== undefined) seenExplainBusIds.delete(oldest);
+    }
+    return true;
+  }
+
+  function openDetachedBus() {
+    if (panelBus || isPreviewWindow || (isDetachedSurface && !windowKind)) return;
+    if (typeof win?.BroadcastChannel !== 'function') return;
+    panelBus = new win.BroadcastChannel('ws:detached-panels');
+    cleanups.push(() => panelBus.close());
+    listen(panelBus, 'message', ({ data: m }) => {
+      if (m && typeof m === 'object') {
+        while (explainBusReplies.resolve(m));
+      }
+      if (m?.type === 'who') { if (windowKind && !retired && !retiring) sendWindowState('here'); return; }
+      if (!['explain', 'svc', 'code'].includes(m?.kind) || typeof m.claim !== 'string' || !m.claim) return;
+      if (windowKind) {
+        if (m.kind !== windowKind || retired || retiring) return;
+        if (m.type === 'pull' && m.claim === localClaim) void retireWindow();
+        if (m.type === 'explain-ask' && windowKind === 'explain' && m.claim === localClaim && freshBusExplainRequest(m)) {
+          const accepted = mountedViews.get('explainer')?.sendContext?.(m.ctx, { surface: m.ctx?.preview_ref ? 'preview' : 'box' }) === true;
+          panelBus?.postMessage({ type: 'explain-ack', kind: 'explain', claim: localClaim, request_id: m.request_id, accepted });
+          return;
+        }
+        if ((m.type === 'claim' || m.type === 'here') && Number.isFinite(m.at)
+            && (m.at > claimAt || (m.at === claimAt && m.claim > localClaim))) void retireWindow();
+        return;
+      }
+      const existing = poppedWindows.get(m.kind);
+      if (m.type === 'gone' && existing?.claim === m.claim) {
+        poppedWindows.delete(m.kind);
+        paintWindowClaim(m.kind);
+        if (handoff?.claim === m.claim) { handoff = null; adoptWindow(m.kind, m.view); }
+      } else if ((m.type === 'claim' || m.type === 'here') && Number.isFinite(m.at)
+            && (!existing || m.at > existing.at || (m.at === existing.at && m.claim >= existing.claim))) {
+        poppedWindows.set(m.kind, { ...m, seen: Date.now() });
+        paintWindowClaim(m.kind);
+        if (m.kind === 'code') mountedViews.get('control-panel')?.code?.close?.();
+        if (m.kind === 'svc' && activeOptionalPanel === 'control-panel') setActiveOptionalPanel(null);
+      }
+    });
+    if (!windowKind) {
+      const exPop = query('expop');
+      if (exPop) exPop.hidden = !panelBus;
+      listen(exPop, 'click', () => { openWindow('explain'); });
+      listen(query('exback'), 'click', () => pullWindow('explain'));
+      sendWindowState('who');
+    }
+  }
+
+  function wireDetachedWindows() {
+    if (isPreviewWindow || (isDetachedSurface && !windowKind)) return;
+    openDetachedBus();
+    if (windowKind) {
+      claimWindow();
+      listen(win, 'pagehide', () => { if (!retired) sendWindowState('gone'); });
+      listen(win, 'pageshow', (event) => { if (event.persisted && !retired) claimWindow(); });
+      listen(query('window-continue'), 'click', claimWindow);
+      listen(query('exdock'), 'click', () => { void retireWindow(); });
+      if (isCodeWindow) {
+        const code = mountedViews.get('control-panel')?.code;
+        listen(win, 'message', (event) => {
+          const frame = code?.frame;
+          if (!frame?.src || event.source !== frame.contentWindow || event.origin !== new URL(frame.src).origin) return;
+          if (event.data?.ws === 'code-ready') {
+            frame.contentWindow.postMessage({ ws: 'code-host', win: true, bar: false }, event.origin);
+          } else if (event.data === 'ws-code-close') void retireWindow();
+        });
+        listen(code?.root, 'click', (event) => {
+          if (!event.target?.closest?.('.codex, .cp-codegone button:last-child')) return;
+          event.stopPropagation();
+          void retireWindow();
+        }, true);
+        listen(doc, 'keydown', (event) => {
+          if (event.key !== 'Escape' || retired) return;
+          event.stopImmediatePropagation();
+          void retireWindow();
+        }, true);
+      }
+      if (isExplainerWindow && query('exdock')) query('exdock').hidden = false;
+    } else {
+      if (panelBus) {
+        const probe = () => {
+          for (const [kind, peer] of poppedWindows) if (Date.now() - peer.seen > 7000) {
+            poppedWindows.delete(kind);
+            paintWindowClaim(kind);
+          }
+          sendWindowState('who');
+        };
+        probe();
+        trackedRepeat(probe, 2000);
+      }
+      const control = mountedViews.get('control-panel');
+      listen(control?.root, 'click', (event) => {
+        if (event.target?.closest?.('[data-view="code"], [data-v="code"], .cp-code-tab') && pullWindow('code')) {
+          event.preventDefault(); event.stopPropagation();
+        }
+      }, true);
+    }
+  }
+
+  function popCodeWindow() {
+    if (narrow?.matches || win?.matchMedia?.('(pointer: coarse)')?.matches) return false;
+    const control = mountedViews.get('control-panel');
+    if (!control?.code || codePopPending) return true;
+    codePopPending = openWindow('code', null, async () => {
+      try {
+        await control.code.handover?.();
+        control.code.close?.();
+      } finally {
+        codePopPending = false;
+      }
+    });
+    return true;
+  }
+
+  let boxSequence = 0;
+  let stopBox = null;
+  const intersects = (a, b) => Boolean(b && b.right > b.left && b.bottom > b.top
+    && a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top);
+
+  function canDeliverToExplainer() {
+    if (isPreviewWindow) return Boolean(readingSurface?.popout?.available);
+    if (poppedWindows.has('explain') && panelBus) return true;
+    return typeof mountedViews.get('explainer')?.sendContext === 'function';
+  }
+
+  function routeToExplainer(ctx, { surface = 'box', silent = false, expiresAt = Infinity } = {}) {
+    if (!ctx) return false;
+    if (isPreviewWindow) {
+      const pop = readingSurface?.popout;
+      if (!pop || !pop.available || pop.retired) {
+        if (!silent) showToast('未能发送到讲解栏，请重试');
+        return Promise.resolve(false);
+      }
+      return pop.askExplain(ctx).then((ok) => {
+        if (!silent) showToast(ok ? '已发送到讲解栏' : '未能发送到讲解栏，请重试');
+        return ok;
+      });
+    }
+    const waitMs = Math.max(0, Math.min(3000, expiresAt - Date.now()));
+    if (waitMs <= 0) return false;
+    const explainPeer = !windowKind ? poppedWindows.get('explain') : null;
+    if (explainPeer && panelBus) {
+      const requestId = `ex_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+      const deadline = Date.now() + waitMs;
+      const ack = explainBusReplies.wait(
+        (m) => m.type === 'explain-ack' && m.kind === 'explain' && m.claim === explainPeer.claim && m.request_id === requestId,
+        waitMs,
+      );
+      panelBus.postMessage({
+        type: 'explain-ask',
+        kind: 'explain',
+        claim: explainPeer.claim,
+        request_id: requestId,
+        expires_at: deadline,
+        ctx,
+      });
+      return ack.then((reply) => {
+        const ok = Boolean(reply && reply.accepted === true);
+        if (!silent) showToast(ok ? '已发送到独立讲解窗口' : '未能发送到独立讲解窗口，请重试');
+        return ok;
+      });
+    }
+    const ok = mountedViews.get('explainer')?.sendContext?.(ctx, { surface }) === true;
+    if (!silent) showToast(ok ? '已发送到讲解栏' : '未能发送到讲解栏，请重试');
+    return ok;
+  }
+
+  function sendPreviewContext(text, { rel = readingSync.state.rel || readingSync.state.docKey || '', mixed = false,
+    boxed = false, preview = true, images = [] } = {}) {
+    if (!text && !images.length) return false;
+    const ctx = { selected_text: text, quoted_claim: text,
+      source_label: !preview || mixed ? '屏幕框选' : boxed ? `${rel || '预览'} [框选]` : rel || '预览选区' };
+    if (images.length) ctx.images = images;
+    const ref = preview && !mixed ? previewRefForRel(rel) : null;
+    if (ref) ctx.preview_ref = ref;
+    return routeToExplainer(ctx, { surface: ref ? 'preview' : 'box' });
+  }
+
+  async function rasterizeSvgOntoCanvas(svgEl, hit, rect, ctx) {
+    const XMLSerializerCtor = win?.XMLSerializer ?? globalThis.XMLSerializer;
+    const ImageCtor = win?.Image ?? globalThis.Image;
+    const UrlApi = win?.URL ?? globalThis.URL;
+    if (typeof XMLSerializerCtor !== 'function' || typeof ImageCtor !== 'function' || typeof UrlApi?.createObjectURL !== 'function') {
+      return false;
+    }
+    const clone = svgEl.cloneNode(true);
+    if (!clone.getAttribute?.('xmlns')) clone.setAttribute?.('xmlns', 'http://www.w3.org/2000/svg');
+    const serialized = new XMLSerializerCtor().serializeToString(clone);
+    const blob = new Blob([serialized], { type: 'image/svg+xml;charset=utf-8' });
+    const url = UrlApi.createObjectURL(blob);
+    try {
+      const img = new ImageCtor();
+      await new Promise((resolve) => {
+        img.onload = resolve;
+        img.onerror = resolve;
+        img.src = url;
+      });
+      if (!(img.naturalWidth > 0 && img.naturalHeight > 0)) return false;
+      const ix0 = Math.max(rect.left, hit.left);
+      const iy0 = Math.max(rect.top, hit.top);
+      const ix1 = Math.min(rect.right, hit.right);
+      const iy1 = Math.min(rect.bottom, hit.bottom);
+      if (ix1 <= ix0 || iy1 <= iy0 || !hit.width || !hit.height) return false;
+      const sx = ((ix0 - hit.left) / hit.width) * img.naturalWidth;
+      const sy = ((iy0 - hit.top) / hit.height) * img.naturalHeight;
+      const sw = ((ix1 - ix0) / hit.width) * img.naturalWidth;
+      const sh = ((iy1 - iy0) / hit.height) * img.naturalHeight;
+      ctx.drawImage(img, sx, sy, sw, sh, ix0 - rect.left, iy0 - rect.top, ix1 - ix0, iy1 - iy0);
+      return true;
+    } finally {
+      try { UrlApi.revokeObjectURL?.(url); } catch {}
+    }
+  }
+
+  async function captureBox(rect) {
+    const ticket = ++boxSequence;
+    const artifact = filesPreviewView?.activeDocument;
+    const rel = readingSync.state.rel || readingSync.state.docKey || '';
+    const pdf = filesPreviewView?.pdfView;
+    const frame = filesPreviewView?.elements?.previewFrame;
+    const frameSrc = frame?.getAttribute('src');
+    const preview = filesPreviewView?.elements?.previewBody;
+    const hitPreview = intersects(rect, preview?.getBoundingClientRect());
+    const scopes = [preview, query('explainer-panel'), query('files-pane'), query('terminal-main-viewport'), query('terminal-sys-viewport')]
+      .filter((element) => intersects(rect, element?.getBoundingClientRect()));
+    const mixed = scopes.some((element) => element !== preview);
+    const range = doc.createRange();
+    const texts = [];
+    for (const scope of scopes) {
+      const walker = doc.createTreeWalker(scope, win.NodeFilter.SHOW_TEXT);
+      for (let node; (node = walker.nextNode());) {
+        const text = node.nodeValue.trim();
+        if (!text) continue;
+        range.selectNodeContents(node);
+        if ([...range.getClientRects()].some((hit) => intersects(rect, hit))) texts.push(text);
+      }
+    }
+    const canvas = doc.createElement('canvas');
+    const scale = Math.min(2, win.devicePixelRatio || 1, 2048 / Math.max(rect.width, rect.height));
+    canvas.width = Math.ceil(rect.width * scale);
+    canvas.height = Math.ceil(rect.height * scale);
+    const ctx = canvas.getContext('2d');
+    const images = [];
+    if (ctx) {
+      ctx.scale(scale, scale);
+      ctx.fillStyle = win.getComputedStyle(doc.body).backgroundColor;
+      ctx.fillRect(0, 0, rect.width, rect.height);
+      let drawn = false;
+      for (const scope of scopes) for (const media of scope.querySelectorAll('canvas, img, svg')) {
+        const hit = media.getBoundingClientRect();
+        if (!intersects(rect, hit) || (hit.width < 24 && hit.height < 24)) continue;
+        const tag = String(media.tagName || '').toLowerCase();
+        if (tag === 'svg') {
+          try {
+            if (await rasterizeSvgOntoCanvas(media, hit, rect, ctx)) drawn = true;
+          } catch { /* An unpaintable SVG does not discard the text. */ }
+          continue;
+        }
+        if (tag === 'img' && (!media.complete || !media.naturalWidth)) continue;
+        try { ctx.drawImage(media, hit.left - rect.left, hit.top - rect.top, hit.width, hit.height); drawn = true; }
+        catch { /* An unpaintable image does not discard the text. */ }
+      }
+      if (drawn) {
+        try { images.push({ data: canvas.toDataURL('image/png'), media_type: 'image/png' }); }
+        catch { /* Canvas may include an opaque-origin resource. */ }
+      }
+    }
+    const fr = frame?.getBoundingClientRect();
+    if (frame?.contentWindow && intersects(rect, fr)) {
+      const reply = boxReplies.wait((m) => m.id === ticket, 300);
+      frame.contentWindow.postMessage({ ws: 'fh', t: 'boxtext', id: ticket, rect: {
+        left: Math.max(0, rect.left - fr.left), top: Math.max(0, rect.top - fr.top),
+        right: Math.min(fr.width, rect.right - fr.left), bottom: Math.min(fr.height, rect.bottom - fr.top),
+      } }, '*');
+      const result = await reply;
+      if (result?.text) texts.push(result.text);
+    }
+    if (disposed || ticket !== boxSequence || (hitPreview && (artifact !== filesPreviewView?.activeDocument
+        || pdf !== filesPreviewView?.pdfView || frameSrc !== frame?.getAttribute('src')
+        || rel !== (readingSync.state.rel || readingSync.state.docKey || '')))) return;
+    sendPreviewContext(texts.join(' ').trim().slice(0, 3000), { rel, mixed, boxed: true, preview: hitPreview, images });
+  }
+
+  function startBox(x, y) {
+    if (!canDeliverToExplainer() || !doc?.body || !doc.createRange) return;
+    stopBox?.();
+    boxSequence++;
+    const overlay = doc.createElement('div');
+    const marker = doc.createElement('div');
+    overlay.className = 'box-sel-ov';
+    marker.className = 'box-sel-rect';
+    overlay.appendChild(marker);
+    doc.body.appendChild(overlay);
+    const rectAt = (event) => {
+      const left = Math.min(x, event.clientX), top = Math.min(y, event.clientY);
+      const width = Math.abs(x - event.clientX), height = Math.abs(y - event.clientY);
+      return { left, top, width, height, right: left + width, bottom: top + height };
+    };
+    const draw = (event) => {
+      const { left, top, width, height } = rectAt(event);
+      Object.assign(marker.style, { left: `${left}px`, top: `${top}px`, width: `${width}px`, height: `${height}px` });
+    };
+    const finish = (event) => {
+      const rect = rectAt(event);
+      stopBox?.();
+      if (rect.width >= 12 && rect.height >= 12) void captureBox(rect).catch(() => showToast('无法读取框选内容'));
+    };
+    const cancel = (event) => { if (event.type !== 'keydown' || event.key === 'Escape') stopBox?.(); };
+    const listeners = [[win, 'pointermove', draw], [win, 'pointerup', finish], [win, 'pointercancel', cancel],
+      [win, 'blur', cancel], [doc, 'keydown', cancel]];
+    for (const [target, type, handler] of listeners) target?.addEventListener(type, handler, true);
+    stopBox = () => {
+      for (const [target, type, handler] of listeners) target?.removeEventListener(type, handler, true);
+      overlay.remove();
+      stopBox = null;
+    };
+  }
+
+  function onFrameSelection(payload) {
+    if (payload?.t === 'boxtext_res') { boxReplies.resolve(payload); return; }
+    if (payload?.t === 'boxstart') {
+      const fr = filesPreviewView?.elements?.previewFrame?.getBoundingClientRect();
+      if (fr && payload.x >= 0 && payload.x <= fr.width && payload.y >= 0 && payload.y <= fr.height) startBox(fr.left + payload.x, fr.top + payload.y);
+      return;
+    }
+    if (payload?.t === 'sel' && typeof payload.text === 'string') sendPreviewContext(payload.text.trim());
+  }
+
+  // Terminal and preview selections hand off to the explainer through a small ask/copy bar.
+  function wireSelectionHandOff() {
+    if (!doc?.body) return;
+    if (isDetachedSurface && !isPreviewWindow) return;
+    if (!isPreviewWindow && !canDeliverToExplainer()) return;
+    listen(query('ws-main'), 'pointerdown', (event) => {
+      if (!event.altKey || event.button !== 0 || event.pointerType === 'touch' || event.target?.closest?.('.ws-gutter')) return;
+      event.preventDefault();
+      event.stopPropagation();
+      startBox(event.clientX, event.clientY);
+    }, true);
+    const pop = createAskPopover({ document: doc, window: win, notify: showToast });
+    cleanups.push(() => pop.dispose());
+    const finePointer = () => win?.matchMedia?.('(hover: hover) and (pointer: fine)')?.matches === true;
+    const copyText = async (text) => {
+      if (typeof win?.navigator?.clipboard?.writeText !== 'function') return false;
+      await win.navigator.clipboard.writeText(text);
+      return true;
+    };
+    const mainViewport = !isDetachedSurface ? query('terminal-main-viewport') : null;
+    listen(mainViewport, 'mouseup', (event) => {
+      const term = mainTermView?.xterm;
+      if (!finePointer() || !term?.hasSelection?.()) return;
+      const selected = String(term.getSelection() || '').trim();
+      if (selected.length < 2) return;
+      scheduleTimer(() => {
+        if (!term.hasSelection()) return;
+        pop.show(event.clientX, event.clientY, {
+          onAsk: async () => {
+            let sid = '';
+            const res = await api.postJson('/api/term/math', {});
+            if (res.ok && typeof res.data?.sid === 'string') sid = res.data.sid;
+            return routeToExplainer({
+              selected_text: selected, quoted_claim: selected, source_sid: sid, source_label: '终端选区',
+            }, { surface: 'terminal' });
+          },
+          onCopy: () => copyText(term.getSelection() || selected),
+        });
+      }, 10);
+    });
+    const previewPane = query('preview-pane');
+    listen(previewPane, 'mouseup', (event) => {
+      if (event.target?.closest?.('input, textarea, select, button')) return;
+      scheduleTimer(() => {
+        const selection = win?.getSelection?.();
+        const text = selection ? String(selection.toString() || '').trim() : '';
+        if (text.length < 2 || !selection.rangeCount) return;
+        const range = selection.getRangeAt(0);
+        if (!previewPane.contains(range.commonAncestorContainer)) return;
+        const mixed = !previewPane.contains(range.startContainer) || !previewPane.contains(range.endContainer);
+        const rect = range.getBoundingClientRect();
+        if (!rect || (!rect.width && !rect.height)) return;
+        const rel = readingSync.state.docKey || '';
+        pop.show(rect.left + rect.width / 2, rect.top, {
+          onAsk: () => {
+            if ((readingSync.state.docKey || '') !== rel) return false;
+            const ctx = { selected_text: text, quoted_claim: text, source_label: rel || '预览选区' };
+            const ref = mixed ? null : previewRefForRel(rel);
+            if (ref) ctx.preview_ref = ref;
+            return routeToExplainer(ctx, { surface: 'preview' });
+          },
+          onCopy: () => copyText(text),
+        });
+      }, 10);
+    });
+  }
+
+  function trackedRepeat(fn, ms) {
+    const id = setInterval(fn, ms);
+    id?.unref?.();
+    cleanups.push(() => clearInterval(id));
+    return id;
+  }
+
+  function startPageLifecycle(caps) {
+    cleanups.push(attachHorizontalBarWheel(doc, '.ws-strip, .ws-keybar, .ws-pane-header, .ws-topbar, .ws-breadcrumb, .ws-preview-bar, .cp-tabs, .cp-codebar'));
+    cleanups.push(attachQuickTooltips({ document: doc, window: win }));
+    const updates = createUpdateChecker({
+      api,
+      document: doc,
+      bootVersion: typeof win.__ASSET_V === 'string' ? win.__ASSET_V : null,
+      isBusy: () => isDetachedSurface
+        || mainTerminal.state.status === 'open'
+        || mainTerminal.state.termEvicted
+        || Boolean(readingSync.state.docKey)
+        || activeOptionalPanel !== null,
+      onStale: () => showUpdateBar({ document: doc, reload: () => win.location.reload() }),
+      reload: () => win.location.reload(),
+      setRepeat: trackedRepeat,
+      clearRepeat: (id) => clearInterval(id),
+    });
+    void updates.start();
+    listen(doc, 'visibilitychange', () => { void updates.check(); });
+    listen(win, 'focus', () => { void updates.onFocus(); });
+    const fetchFn = typeof win.fetch === 'function' ? win.fetch.bind(win) : null;
+    const stopExit = startExitReporter({
+      kind: windowKind || (isDetachedSurface ? 'pop' : 'main'),
+      storage: win.localStorage,
+      document: doc,
+      window: win,
+      snapshot: () => snapshotExitLayout({ document: doc, window: win, preview: filesPreviewView,
+        translate: translateView, file: readingSync.state.rel || readingSync.state.docKey || '',
+        pane: isExplainerWindow ? 'explain' : narrow?.matches ? mobilePane : 'wide' }),
+      report: (body) => {
+        if (!fetchFn) return;
+        fetchFn('/api/diag/exit', {
+          method: 'POST',
+          credentials: 'include',
+          keepalive: true,
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        }).catch(() => {});
+      },
+      setRepeat: trackedRepeat,
+      clearRepeat: (id) => clearInterval(id),
+    });
+    cleanups.push(stopExit);
+    const bundles = Array.isArray(caps?.bundles) ? caps.bundles : [];
+    const pushButton = query('push-toggle');
+    if (!isDetachedSurface && pushButton && bundles.includes('notifications')) {
+      void import('../notifications/push.js').then((mod) => {
+        if (disposed) return;
+        const push = mod.createPushController({ api, window: win, button: pushButton, notify: showToast });
+        listen(pushButton, 'click', () => { void push.toggle(); });
+        return push.init();
+      }).catch((err) => showToast(`通知不可用：${err?.message ?? err}`));
+    }
+  }
+
+  function scheduleTimer(callback, delayMs) {
+    if (disposed) return null;
+    const id = setTimeout(() => {
+      timers.delete(id);
+      if (!disposed) callback();
+    }, delayMs);
+    timers.add(id);
+    return id;
+  }
+
+  function dispose() {
+    if (disposed) return;
+    disposed = true;
+    stopBox?.();
+    boxReplies.clear();
+    explainBusReplies.clear();
+    readingSurface?.dispose();
+    readingSurface = null;
+    for (const id of timers) clearTimeout(id);
+    timers.clear();
+    flushWinStripDisposers();
+    tmuxPoller?.dispose();
+    terminalControls.dispose();
+    for (const remove of cleanups.splice(0)) {
+      try { remove(); } catch {}
+    }
+    for (const view of mountedViews.values()) {
+      try { view?.dispose?.(); } catch {}
+    }
+    mountedViews.clear();
+    mainTermView = null;
+    sysTermView = null;
+    filesPreviewView = null;
+    activeSockets.clear();
+    mainTerminal.disconnect();
+    sysTerminal.disconnect();
+    readingSync.close();
+    previewReload.cancel();
+    for (const mod of loadedModules.values()) {
+      try { mod?.dispose?.(); } catch {}
+      try { mod?.close?.(); } catch {}
+    }
+    loadedModules.clear();
+  }
+
+  let enabledSpecs = [];
+  try {
+    // Open detached-window BroadcastChannel and bind #exback/#expop before async boot work so
+    // any live detached window replies 'here' before the first syncPaneLayout() paints.
+    openDetachedBus();
+    // Capabilities first: core views depend on which bundles exist (e.g. vector PDF pages).
+    let resolvedCapabilities = capabilities;
+    if (!resolvedCapabilities) {
+      const capRes = await api.getJson('/api/capabilities', { cache: 'no-store' });
+      resolvedCapabilities = capRes.ok && capRes.data && typeof capRes.data === 'object' ? capRes.data : { bundles: [] };
+    }
+    documentsBundleEnabled = Array.isArray(resolvedCapabilities?.bundles) && resolvedCapabilities.bundles.includes('documents');
+    wireShellLayout();
+    if (hasMountableDom(doc) && !isServiceWindow && !isCodeWindow) {
+      activeRenderers = await loadOptionalRenderers(renderers, win, doc);
+      if (!disposed && !isExplainerWindow) {
+        mountCoreViews();
+        if (filesPreviewView && !isPreviewWindow) {
+          void fileBrowser.loadDir('');
+        }
+      }
+    }
+    enabledSpecs = resolveOptionalModules(resolvedCapabilities);
+    if (windowKind) enabledSpecs = enabledSpecs.filter(({ name }) => name === (isExplainerWindow ? 'explainer' : 'control-panel'));
+    if (isPreviewWindow) enabledSpecs = enabledSpecs.filter(({ name }) => name === 'translate');
+
+    for (const spec of enabledSpecs) {
+      if (disposed) break;
+      const mod = await moduleLoader(spec.name, spec.specifier);
+      if (disposed) {
+        try { mod?.dispose?.(); } catch {}
+        try { mod?.close?.(); } catch {}
+        break;
+      }
+      loadedModules.set(spec.name, mod);
+      await mountOptionalView(spec.name, mod);
+      const btn = query(`toggle-${spec.name}`);
+      if (btn) {
+        btn.hidden = false;
+        listen(btn, 'click', () => {
+          if (spec.name === 'control-panel' && pullWindow('svc')) return;
+          setActiveOptionalPanel(spec.name);
+        });
+      }
+      if (spec.name === 'control-panel') {
+        const codeBtn = query('codebtn');
+        if (codeBtn) {
+          codeBtn.hidden = false;
+          listen(codeBtn, 'click', () => {
+            if (pullWindow('code')) return;
+            openCodeLayer();
+          });
+        }
+      }
+    }
+
+    syncPaneLayout();
+    void readingSurface?.restoreLast();
+    wireDetachedWindows();
+
+    if (!disposed && hasMountableDom(doc) && win?.location?.protocol?.startsWith?.('http')) {
+      startPageLifecycle(resolvedCapabilities);
+      wireSelectionHandOff();
+    }
+
+    if (!disposed && !isDetachedSurface) {
+      if (win?.navigator?.serviceWorker && typeof win.navigator.serviceWorker.addEventListener === 'function') {
+        listen(win.navigator.serviceWorker, 'message', (event) => {
+          if (event?.data?.type === 'notification_click') {
+            passiveLanding = event.data.passive !== false;
+          }
+        });
+      }
+      // A page loaded while hidden (e.g. woken by a push), via ?passive=1, or on a narrow
+      // non-terminal pane must not evict an active desktop terminal lease.
+      if (isVisible()) mainTerminal.connect({ passive: shouldConnectMainPassive() });
+      renderStatusBadge();
+      const tmuxDisabled = resolvedCapabilities?.tmux === false || resolvedCapabilities?.modules?.tmux === false;
+      if (!tmuxDisabled && (canMountInto(query('winstrip'), doc) || canMountInto(query('winstrip-menu'), doc))) {
+        tmuxPoller = createTmuxPoller({
+          fetchWindows: () => api.getJson('/api/tmux/windows', { cache: 'no-store' }),
+          onList: (list) => applyTmuxWindowList(list),
+          isWanted: () => !disposed && isVisible(),
+          setRepeat: (fn, ms) => {
+            const id = setInterval(fn, ms);
+            id?.unref?.();
+            return id;
+          },
+        });
+        tmuxPoller.kick();
+        listen(doc, 'visibilitychange', () => tmuxPoller?.kick());
+        listen(win, 'online', () => tmuxPoller?.kick());
+        listen(win, 'focus', () => tmuxPoller?.focusKick());
+      }
+    }
+  } catch (err) {
+    dispose();
+    throw err;
+  }
+
+  return {
+    get disposed() { return disposed; },
+    get enabledModules() { return enabledSpecs.map((spec) => spec.name); },
+    get loadedModules() { return new Map(loadedModules); },
+    get mountedViews() { return new Map(mountedViews); },
+    api,
+    mainTerminal,
+    sysTerminal,
+    focusGuard,
+    windowStrip,
+    fileBrowser,
+    openFiles,
+    previewReload,
+    readingSync,
+    refreshTmuxWindows,
+    setSysShellOpen,
+    setActiveOptionalPanel,
+    scheduleTimer,
+    dispose,
+  };
+}
+
+const autoBootRoot = typeof globalThis.document !== 'undefined'
+  && typeof globalThis.document?.getElementById === 'function'
+  ? globalThis.document.getElementById('workspace-root')
+  : null;
+if (autoBootRoot && autoBootRoot.dataset?.wsBooted !== '1') {
+  if (autoBootRoot.dataset) autoBootRoot.dataset.wsBooted = '1';
+  void createWorkspaceShell({ isDetachedSurface: isPopoutWindow(globalThis.location) });
+}

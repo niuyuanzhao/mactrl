@@ -1,0 +1,13 @@
+{
+  "client": "claude-code",
+  "_human_decision": "The fast_path list is the only operator-authored policy in this file. These features have narrowly defined display or naming duties set by the client's own prompts. Once both the request-class header and an extracted feature match, they can use a lightweight route without classification: recap (40-word recap), narration (single-line terminal status), rename (kebab-case name), session_title (session title), tool_use_summary (single-line tool label), prompt_suggestion (input completion canceled on keypress), and agent_summary (3–5-word subagent status). monitor_event is deliberately excluded: it wakes the ordinary agent loop, whose next action is not constrained.",
+  "fast_path": [
+    "recap",
+    "narration",
+    "rename",
+    "session_title",
+    "tool_use_summary",
+    "prompt_suggestion",
+    "agent_summary"
+  ]
+}

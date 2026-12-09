@@ -1,0 +1,52 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "claude-workspace"
+version = "0.2.0"
+description = "Core browser workspace server: ingress security, passive file metadata, reading CAS/SSE, single-writer PTY leases, and bundled services."
+license = { text = "MIT" }
+requires-python = ">=3.12"
+dependencies = [
+    "argon2-cffi>=23.1",
+    "claude-code-kit>=0.2.0,<0.3.0",
+    "httpx>=0.27",
+    "mactrl-core[yaml-roundtrip]>=0.2.0,<0.3.0",
+    "mactrl-documents>=0.2.0,<0.3.0",
+    "mactrl-explainer>=0.2.0,<0.3.0",
+    "mactrl-knowledge>=0.2.0,<0.3.0",
+    "mactrl-notifications>=0.2.0,<0.3.0",
+    "mactrl-transcripts>=0.2.0,<0.3.0",
+    "mactrl-voice>=0.2.0,<0.3.0",
+    "nbconvert>=7.0",
+    "nbformat>=5.9",
+    "ptyprocess>=0.7",
+    "pydantic>=2.0",
+    "PyYAML>=6.0",
+    "ruamel.yaml>=0.18",
+    "terminado>=0.18",
+    "tornado>=6.4",
+    "websockets>=12.0",
+]
+
+[project.optional-dependencies]
+colab = ["colab-multi-mcp>=0.2.0,<0.3.0"]
+gateway = ["uniclaudeproxy>=0.2.0,<0.3.0"]
+search-rag = ["searxng-rag>=0.2.0,<0.3.0"]
+vpnbox = ["vpnbox>=0.2.0,<0.3.0"]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+claude-workspace = "mpworkspace.__main__:main"
+mpworkspace = "mpworkspace.__main__:main"
+workspace-ctl = "mpworkspace.commands:main"
+mpworkspace-codeserver-agent = "mpworkspace.codeserver.codeserver_agent:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+mpworkspace = ["messages.json"]
+"mpworkspace.control_panel" = ["messages.json"]
+"mpworkspace.proxy" = ["messages.json"]

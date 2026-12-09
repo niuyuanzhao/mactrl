@@ -1,0 +1,2136 @@
+{
+ "_comment": "Synthetic /ws/voice server-to-client frames for the iOS decoder tests. Regenerate with: python3 -I make_server_frames.py",
+ "records": [
+  {
+   "step": "connect",
+   "frame": {
+    "type": "status",
+    "state": "standby",
+    "detail": "Connected; standing by",
+    "mode": "standby",
+    "backend": "auto",
+    "realtime_active": false,
+    "realtime_budget": {
+     "hour_s": 0,
+     "day_s": 0,
+     "within_budget": true,
+     "in_cooldown": false,
+     "cooldown_until": 0.0,
+     "cooldown_remaining_s": 0.0,
+     "cooldown_reason": ""
+    },
+    "caffeinate": false
+   }
+  },
+  {
+   "step": "connect",
+   "frame": {
+    "type": "state",
+    "state": {
+     "active_clients": 1,
+     "focused_sid": "",
+     "sessions": [
+      {
+       "sid": "11111111-aaaa-4bbb-8ccc-00000000000a",
+       "name": "alpha",
+       "cwd": "/workspace/fixture/alpha",
+       "project": "alpha",
+       "pid": 40001,
+       "kind": "interactive",
+       "status": "busy",
+       "tempo": "active",
+       "state": "busy",
+       "pending_tool": "",
+       "pending_approvals": [],
+       "has_inbox": true,
+       "pane_id": "%1",
+       "window_name": "alpha",
+       "permission_mode": "default"
+      },
+      {
+       "sid": "22222222-aaaa-4bbb-8ccc-00000000000b",
+       "name": "beta",
+       "cwd": "/workspace/fixture/beta",
+       "project": "beta",
+       "pid": 40001,
+       "kind": "interactive",
+       "status": "idle",
+       "tempo": "",
+       "state": "idle",
+       "pending_tool": "",
+       "pending_approvals": [],
+       "has_inbox": true,
+       "pane_id": "",
+       "window_name": "beta",
+       "permission_mode": "default"
+      }
+     ],
+     "pending_approvals": [],
+     "active_draft": null,
+     "recent_events": []
+    }
+   }
+  },
+  {
+   "step": "client hello handsfree",
+   "frame": {
+    "type": "status",
+    "state": "standby",
+    "detail": "",
+    "mode": "handsfree",
+    "backend": "fallback",
+    "realtime_active": false,
+    "realtime_budget": {
+     "hour_s": 0,
+     "day_s": 0,
+     "within_budget": true,
+     "in_cooldown": false,
+     "cooldown_until": 0.0,
+     "cooldown_remaining_s": 0.0,
+     "cooldown_reason": ""
+    },
+    "caffeinate": false
+   }
+  },
+  {
+   "step": "client hello handsfree",
+   "frame": {
+    "type": "state",
+    "state": {
+     "active_clients": 1,
+     "focused_sid": "",
+     "sessions": [
+      {
+       "sid": "11111111-aaaa-4bbb-8ccc-00000000000a",
+       "name": "alpha",
+       "cwd": "/workspace/fixture/alpha",
+       "project": "alpha",
+       "pid": 40001,
+       "kind": "interactive",
+       "status": "busy",
+       "tempo": "active",
+       "state": "busy",
+       "pending_tool": "",
+       "pending_approvals": [],
+       "has_inbox": true,
+       "pane_id": "%1",
+       "window_name": "alpha",
+       "permission_mode": "default"
+      },
+      {
+       "sid": "22222222-aaaa-4bbb-8ccc-00000000000b",
+       "name": "beta",
+       "cwd": "/workspace/fixture/beta",
+       "project": "beta",
+       "pid": 40001,
+       "kind": "interactive",
+       "status": "idle",
+       "tempo": "",
+       "state": "idle",
+       "pending_tool": "",
+       "pending_approvals": [],
+       "has_inbox": true,
+       "pane_id": "",
+       "window_name": "beta",
+       "permission_mode": "default"
+      }
+     ],
+     "pending_approvals": [],
+     "active_draft": null,
+     "recent_events": []
+    }
+   }
+  },
+  {
+   "step": "client set_mode ptt",
+   "frame": {
+    "type": "status",
+    "state": "standby",
+    "detail": "",
+    "mode": "ptt",
+    "backend": "fallback",
+    "realtime_active": false,
+    "realtime_budget": {
+     "hour_s": 0,
+     "day_s": 0,
+     "within_budget": true,
+     "in_cooldown": false,
+     "cooldown_until": 0.0,
+     "cooldown_remaining_s": 0.0,
+     "cooldown_reason": ""
+    },
+    "caffeinate": false
+   }
+  },
+  {
+   "step": "client set_mode hands_free is ignored; mode stays ptt",
+   "frame": {
+    "type": "status",
+    "state": "standby",
+    "detail": "",
+    "mode": "ptt",
+    "backend": "fallback",
+    "realtime_active": false,
+    "realtime_budget": {
+     "hour_s": 0,
+     "day_s": 0,
+     "within_budget": true,
+     "in_cooldown": false,
+     "cooldown_until": 0.0,
+     "cooldown_remaining_s": 0.0,
+     "cooldown_reason": ""
+    },
+    "caffeinate": false
+   }
+  },
+  {
+   "step": "client set_mode handsfree",
+   "frame": {
+    "type": "status",
+    "state": "standby",
+    "detail": "",
+    "mode": "handsfree",
+    "backend": "fallback",
+    "realtime_active": false,
+    "realtime_budget": {
+     "hour_s": 0,
+     "day_s": 0,
+     "within_budget": true,
+     "in_cooldown": false,
+     "cooldown_until": 0.0,
+     "cooldown_remaining_s": 0.0,
+     "cooldown_reason": ""
+    },
+    "caffeinate": false
+   }
+  },
+  {
+   "step": "client ping -> pong",
+   "frame": {
+    "type": "pong",
+    "ts": 1800000001.5
+   }
+  },
+  {
+   "step": "server keepalive ping",
+   "frame": {
+    "type": "ping",
+    "ts": 1800000002.5
+   }
+  },
+  {
+   "step": "tier 2 permission request -> terminal-only event + announcement",
+   "frame": {
+    "type": "event",
+    "event": {
+     "event_id": "ev000002",
+     "priority": 2,
+     "kind": "permission_tier2",
+     "sid": "11111111-aaaa-4bbb-8ccc-00000000000a",
+     "session_name": "alpha",
+     "project": "alpha",
+     "headline": "High-risk request: alpha wants to run git push --force origin main. Voice cannot approve high-risk actions; confirm in the terminal.",
+     "detail": "High-risk or non-allowlisted Bash command; voice approval is disabled",
+     "approval_id": "",
+     "tier": 2,
+     "created_at": 1800000010.0,
+     "meta": {
+      "tool_name": "Bash",
+      "summary": "High-risk or non-allowlisted Bash command; voice approval is disabled"
+     }
+    }
+   }
+  },
+  {
+   "step": "tier 2 permission request -> terminal-only event + announcement",
+   "frame": {
+    "type": "status",
+    "state": "speaking",
+    "detail": "",
+    "mode": "handsfree",
+    "backend": "fallback",
+    "realtime_active": false,
+    "realtime_budget": {
+     "hour_s": 0,
+     "day_s": 0,
+     "within_budget": true,
+     "in_cooldown": false,
+     "cooldown_until": 0.0,
+     "cooldown_remaining_s": 0.0,
+     "cooldown_reason": ""
+    },
+    "caffeinate": false
+   }
+  },
+  {
+   "step": "tier 2 permission request -> terminal-only event + announcement",
+   "frame": {
+    "type": "transcript",
+    "role": "assistant",
+    "text": "High-risk request: alpha wants to run git push --force origin main. Voice cannot approve high-risk actions; confirm in the terminal.",
+    "final": true,
+    "purpose": "announce",
+    "event": {
+     "event_id": "ev000002",
+     "priority": 2,
+     "kind": "permission_tier2",
+     "sid": "11111111-aaaa-4bbb-8ccc-00000000000a",
+     "session_name": "alpha",
+     "project": "alpha",
+     "headline": "High-risk request: alpha wants to run git push --force origin main. Voice cannot approve high-risk actions; confirm in the terminal.",
+     "detail": "High-risk or non-allowlisted Bash command; voice approval is disabled",
+     "approval_id": "",
+     "tier": 2,
+     "created_at": 1800000010.0,
+     "meta": {
+      "tool_name": "Bash",
+      "summary": "High-risk or non-allowlisted Bash command; voice approval is disabled"
+     }
+    }
+   }
+  },
+  {
+   "step": "tier 2 permission request -> terminal-only event + announcement",
+   "frame": {
+    "type": "audio_start",
+    "sample_rate": 24000,
+    "channels": 1,
+    "format": "pcm16le",
+    "purpose": "announce"
+   }
+  },
+  {
+   "step": "tier 2 permission request -> terminal-only event + announcement",
+   "binary_len": 9600
+  },
+  {
+   "step": "tier 2 permission request -> terminal-only event + announcement",
+   "frame": {
+    "type": "audio_end",
+    "interrupted": false,
+    "open_followup_s": 10.0
+   }
+  },
+  {
+   "step": "tier 2 permission request -> terminal-only event + announcement",
+   "frame": {
+    "type": "status",
+    "state": "standby",
+    "detail": "",
+    "mode": "handsfree",
+    "backend": "fallback",
+    "realtime_active": false,
+    "realtime_budget": {
+     "hour_s": 0,
+     "day_s": 0,
+     "within_budget": true,
+     "in_cooldown": false,
+     "cooldown_until": 0.0,
+     "cooldown_remaining_s": 0.0,
+     "cooldown_reason": ""
+    },
+    "caffeinate": false
+   }
+  },
+  {
+   "step": "push bell -> tier 0 event + announcement",
+   "frame": {
+    "type": "event",
+    "event": {
+     "event_id": "ev000003",
+     "priority": 4,
+     "kind": "push_bell",
+     "sid": "22222222-aaaa-4bbb-8ccc-00000000000b",
+     "session_name": "beta",
+     "project": "beta",
+     "headline": "beta finished its task.",
+     "detail": "",
+     "approval_id": "",
+     "tier": 0,
+     "created_at": 1800000010.0,
+     "meta": {
+      "tool_name": "Bash",
+      "summary": ""
+     }
+    }
+   }
+  },
+  {
+   "step": "push bell -> tier 0 event + announcement",
+   "frame": {
+    "type": "status",
+    "state": "speaking",
+    "detail": "",
+    "mode": "handsfree",
+    "backend": "fallback",
+    "realtime_active": false,
+    "realtime_budget": {
+     "hour_s": 0,
+     "day_s": 0,
+     "within_budget": true,
+     "in_cooldown": false,
+     "cooldown_until": 0.0,
+     "cooldown_remaining_s": 0.0,
+     "cooldown_reason": ""
+    },
+    "caffeinate": false
+   }
+  },
+  {
+   "step": "push bell -> tier 0 event + announcement",
+   "frame": {
+    "type": "transcript",
+    "role": "assistant",
+    "text": "beta finished its task.",
+    "final": true,
+    "purpose": "announce",
+    "event": {
+     "event_id": "ev000003",
+     "priority": 4,
+     "kind": "push_bell",
+     "sid": "22222222-aaaa-4bbb-8ccc-00000000000b",
+     "session_name": "beta",
+     "project": "beta",
+     "headline": "beta finished its task.",
+     "detail": "",
+     "approval_id": "",
+     "tier": 0,
+     "created_at": 1800000010.0,
+     "meta": {
+      "tool_name": "Bash",
+      "summary": ""
+     }
+    }
+   }
+  },
+  {
+   "step": "push bell -> tier 0 event + announcement",
+   "frame": {
+    "type": "audio_start",
+    "sample_rate": 24000,
+    "channels": 1,
+    "format": "pcm16le",
+    "purpose": "announce"
+   }
+  },
+  {
+   "step": "push bell -> tier 0 event + announcement",
+   "binary_len": 9600
+  },
+  {
+   "step": "push bell -> tier 0 event + announcement",
+   "frame": {
+    "type": "audio_end",
+    "interrupted": false,
+    "open_followup_s": 8.0
+   }
+  },
+  {
+   "step": "push bell -> tier 0 event + announcement",
+   "frame": {
+    "type": "status",
+    "state": "standby",
+    "detail": "",
+    "mode": "handsfree",
+    "backend": "fallback",
+    "realtime_active": false,
+    "realtime_budget": {
+     "hour_s": 0,
+     "day_s": 0,
+     "within_budget": true,
+     "in_cooldown": false,
+     "cooldown_until": 0.0,
+     "cooldown_remaining_s": 0.0,
+     "cooldown_reason": ""
+    },
+    "caffeinate": false
+   }
+  },
+  {
+   "step": "tier 1 permission request -> event with approval_id + announcement",
+   "frame": {
+    "type": "event",
+    "event": {
+     "event_id": "ev000004",
+     "priority": 2,
+     "kind": "permission_tier1",
+     "sid": "11111111-aaaa-4bbb-8ccc-00000000000a",
+     "session_name": "alpha",
+     "project": "alpha",
+     "headline": "alpha asks to run git status. Approve?",
+     "detail": "Read-only command: git status",
+     "approval_id": "ap_000001",
+     "tier": 1,
+     "created_at": 1800000010.0,
+     "meta": {
+      "tool_name": "Bash",
+      "summary": "Read-only command: git status"
+     }
+    }
+   }
+  },
+  {
+   "step": "tier 1 permission request -> event with approval_id + announcement",
+   "frame": {
+    "type": "status",
+    "state": "speaking",
+    "detail": "",
+    "mode": "handsfree",
+    "backend": "fallback",
+    "realtime_active": false,
+    "realtime_budget": {
+     "hour_s": 0,
+     "day_s": 0,
+     "within_budget": true,
+     "in_cooldown": false,
+     "cooldown_until": 0.0,
+     "cooldown_remaining_s": 0.0,
+     "cooldown_reason": ""
+    },
+    "caffeinate": false
+   }
+  },
+  {
+   "step": "tier 1 permission request -> event with approval_id + announcement",
+   "frame": {
+    "type": "transcript",
+    "role": "assistant",
+    "text": "alpha asks to run git status. Approve?",
+    "final": true,
+    "purpose": "announce",
+    "event": {
+     "event_id": "ev000004",
+     "priority": 2,
+     "kind": "permission_tier1",
+     "sid": "11111111-aaaa-4bbb-8ccc-00000000000a",
+     "session_name": "alpha",
+     "project": "alpha",
+     "headline": "alpha asks to run git status. Approve?",
+     "detail": "Read-only command: git status",
+     "approval_id": "ap_000001",
+     "tier": 1,
+     "created_at": 1800000010.0,
+     "meta": {
+      "tool_name": "Bash",
+      "summary": "Read-only command: git status"
+     }
+    }
+   }
+  },
+  {
+   "step": "tier 1 permission request -> event with approval_id + announcement",
+   "frame": {
+    "type": "audio_start",
+    "sample_rate": 24000,
+    "channels": 1,
+    "format": "pcm16le",
+    "purpose": "announce"
+   }
+  },
+  {
+   "step": "tier 1 permission request -> event with approval_id + announcement",
+   "binary_len": 9600
+  },
+  {
+   "step": "tier 1 permission request -> event with approval_id + announcement",
+   "frame": {
+    "type": "audio_end",
+    "interrupted": false,
+    "open_followup_s": 10.0
+   }
+  },
+  {
+   "step": "tier 1 permission request -> event with approval_id + announcement",
+   "frame": {
+    "type": "status",
+    "state": "standby",
+    "detail": "",
+    "mode": "handsfree",
+    "backend": "fallback",
+    "realtime_active": false,
+    "realtime_budget": {
+     "hour_s": 0,
+     "day_s": 0,
+     "within_budget": true,
+     "in_cooldown": false,
+     "cooldown_until": 0.0,
+     "cooldown_remaining_s": 0.0,
+     "cooldown_reason": ""
+    },
+    "caffeinate": false
+   }
+  },
+  {
+   "step": "client request_state: alpha waits for approval",
+   "frame": {
+    "type": "state",
+    "state": {
+     "active_clients": 1,
+     "focused_sid": "11111111-aaaa-4bbb-8ccc-00000000000a",
+     "sessions": [
+      {
+       "sid": "11111111-aaaa-4bbb-8ccc-00000000000a",
+       "name": "alpha",
+       "cwd": "/workspace/fixture/alpha",
+       "project": "alpha",
+       "pid": 40001,
+       "kind": "interactive",
+       "status": "busy",
+       "tempo": "active",
+       "state": "waiting_approval",
+       "pending_tool": "",
+       "pending_approvals": [
+        {
+         "approval_id": "ap_000001",
+         "sid": "11111111-aaaa-4bbb-8ccc-00000000000a",
+         "session_name": "alpha",
+         "project": "alpha",
+         "tool_name": "Bash",
+         "tier": 1,
+         "kind": "readonly_bash",
+         "reason": "read-only git query (status)",
+         "summary": "Read-only command: git status",
+         "questions": null,
+         "created_at": 1800000030.0,
+         "expires_at": 1800000090.0,
+         "announced": true,
+         "resolved": false
+        }
+       ],
+       "has_inbox": true,
+       "pane_id": "%1",
+       "window_name": "alpha",
+       "permission_mode": "default"
+      },
+      {
+       "sid": "22222222-aaaa-4bbb-8ccc-00000000000b",
+       "name": "beta",
+       "cwd": "/workspace/fixture/beta",
+       "project": "beta",
+       "pid": 40001,
+       "kind": "interactive",
+       "status": "idle",
+       "tempo": "",
+       "state": "idle",
+       "pending_tool": "",
+       "pending_approvals": [],
+       "has_inbox": true,
+       "pane_id": "",
+       "window_name": "beta",
+       "permission_mode": "default"
+      }
+     ],
+     "pending_approvals": [
+      {
+       "approval_id": "ap_000001",
+       "sid": "11111111-aaaa-4bbb-8ccc-00000000000a",
+       "session_name": "alpha",
+       "project": "alpha",
+       "tool_name": "Bash",
+       "tier": 1,
+       "kind": "readonly_bash",
+       "reason": "read-only git query (status)",
+       "summary": "Read-only command: git status",
+       "questions": null,
+       "created_at": 1800000030.0,
+       "expires_at": 1800000090.0,
+       "announced": true,
+       "resolved": false
+      }
+     ],
+     "active_draft": null,
+     "recent_events": []
+    }
+   }
+  },
+  {
+   "step": "stage tier1 approval -> draft broadcast + per-client state",
+   "frame": {
+    "type": "draft",
+    "draft": {
+     "draft_id": "dr_000001",
+     "action_kind": "tier1_allow",
+     "sid": "11111111-aaaa-4bbb-8ccc-00000000000a",
+     "session_name": "alpha",
+     "readback_text": "Approve the routine permission for alpha: git status. Confirm?",
+     "approval_id": "ap_000001",
+     "created_at": 1800000040.0,
+     "expires_at": 1800000100.0,
+     "ttl_remaining_s": 59.9,
+     "status": "pending",
+     "error": ""
+    }
+   }
+  },
+  {
+   "step": "stage tier1 approval -> draft broadcast + per-client state",
+   "frame": {
+    "type": "state",
+    "state": {
+     "active_clients": 1,
+     "focused_sid": "11111111-aaaa-4bbb-8ccc-00000000000a",
+     "sessions": [
+      {
+       "sid": "11111111-aaaa-4bbb-8ccc-00000000000a",
+       "name": "alpha",
+       "cwd": "/workspace/fixture/alpha",
+       "project": "alpha",
+       "pid": 40001,
+       "kind": "interactive",
+       "status": "busy",
+       "tempo": "active",
+       "state": "waiting_approval",
+       "pending_tool": "",
+       "pending_approvals": [
+        {
+         "approval_id": "ap_000001",
+         "sid": "11111111-aaaa-4bbb-8ccc-00000000000a",
+         "session_name": "alpha",
+         "project": "alpha",
+         "tool_name": "Bash",
+         "tier": 1,
+         "kind": "readonly_bash",
+         "reason": "read-only git query (status)",
+         "summary": "Read-only command: git status",
+         "questions": null,
+         "created_at": 1800000030.0,
+         "expires_at": 1800000090.0,
+         "announced": true,
+         "resolved": false
+        }
+       ],
+       "has_inbox": true,
+       "pane_id": "%1",
+       "window_name": "alpha",
+       "permission_mode": "default"
+      },
+      {
+       "sid": "22222222-aaaa-4bbb-8ccc-00000000000b",
+       "name": "beta",
+       "cwd": "/workspace/fixture/beta",
+       "project": "beta",
+       "pid": 40001,
+       "kind": "interactive",
+       "status": "idle",
+       "tempo": "",
+       "state": "idle",
+       "pending_tool": "",
+       "pending_approvals": [],
+       "has_inbox": true,
+       "pane_id": "",
+       "window_name": "beta",
+       "permission_mode": "default"
+      }
+     ],
+     "pending_approvals": [
+      {
+       "approval_id": "ap_000001",
+       "sid": "11111111-aaaa-4bbb-8ccc-00000000000a",
+       "session_name": "alpha",
+       "project": "alpha",
+       "tool_name": "Bash",
+       "tier": 1,
+       "kind": "readonly_bash",
+       "reason": "read-only git query (status)",
+       "summary": "Read-only command: git status",
+       "questions": null,
+       "created_at": 1800000030.0,
+       "expires_at": 1800000090.0,
+       "announced": true,
+       "resolved": false
+      }
+     ],
+     "active_draft": {
+      "draft_id": "dr_000001",
+      "action_kind": "tier1_allow",
+      "sid": "11111111-aaaa-4bbb-8ccc-00000000000a",
+      "session_name": "alpha",
+      "readback_text": "Approve the routine permission for alpha: git status. Confirm?",
+      "approval_id": "ap_000001",
+      "created_at": 1800000040.0,
+      "expires_at": 1800000100.0,
+      "ttl_remaining_s": 59.9,
+      "status": "pending",
+      "error": ""
+     },
+     "recent_events": []
+    }
+   }
+  },
+  {
+   "step": "commit tier1 approval",
+   "frame": {
+    "type": "approval_dismissed",
+    "approval_ids": [
+     "ap_000001"
+    ],
+    "reason": "tier1_allow"
+   }
+  },
+  {
+   "step": "commit tier1 approval",
+   "frame": {
+    "type": "draft",
+    "draft": null,
+    "reason": "sent"
+   }
+  },
+  {
+   "step": "commit tier1 approval",
+   "frame": {
+    "type": "state",
+    "state": {
+     "active_clients": 1,
+     "focused_sid": "11111111-aaaa-4bbb-8ccc-00000000000a",
+     "sessions": [
+      {
+       "sid": "11111111-aaaa-4bbb-8ccc-00000000000a",
+       "name": "alpha",
+       "cwd": "/workspace/fixture/alpha",
+       "project": "alpha",
+       "pid": 40001,
+       "kind": "interactive",
+       "status": "busy",
+       "tempo": "active",
+       "state": "busy",
+       "pending_tool": "",
+       "pending_approvals": [],
+       "has_inbox": true,
+       "pane_id": "%1",
+       "window_name": "alpha",
+       "permission_mode": "default"
+      },
+      {
+       "sid": "22222222-aaaa-4bbb-8ccc-00000000000b",
+       "name": "beta",
+       "cwd": "/workspace/fixture/beta",
+       "project": "beta",
+       "pid": 40001,
+       "kind": "interactive",
+       "status": "idle",
+       "tempo": "",
+       "state": "idle",
+       "pending_tool": "",
+       "pending_approvals": [],
+       "has_inbox": true,
+       "pane_id": "",
+       "window_name": "beta",
+       "permission_mode": "default"
+      }
+     ],
+     "pending_approvals": [],
+     "active_draft": null,
+     "recent_events": []
+    }
+   }
+  },
+  {
+   "step": "commit tier1 approval",
+   "frame": {
+    "type": "action_result",
+    "result": {
+     "ok": true,
+     "action_kind": "tier1_allow",
+     "approval_id": "ap_000001",
+     "sid": "11111111-aaaa-4bbb-8ccc-00000000000a",
+     "session_name": "alpha",
+     "spoken_result": "Approved the routine permission for alpha."
+    }
+   }
+  },
+  {
+   "step": "commit tier1 approval",
+   "frame": {
+    "type": "status",
+    "state": "speaking",
+    "detail": "",
+    "mode": "handsfree",
+    "backend": "fallback",
+    "realtime_active": false,
+    "realtime_budget": {
+     "hour_s": 0,
+     "day_s": 0,
+     "within_budget": true,
+     "in_cooldown": false,
+     "cooldown_until": 0.0,
+     "cooldown_remaining_s": 0.0,
+     "cooldown_reason": ""
+    },
+    "caffeinate": false
+   }
+  },
+  {
+   "step": "commit tier1 approval",
+   "frame": {
+    "type": "transcript",
+    "role": "assistant",
+    "text": "Approved the routine permission for alpha.",
+    "final": true,
+    "purpose": "action_result"
+   }
+  },
+  {
+   "step": "commit tier1 approval",
+   "frame": {
+    "type": "audio_start",
+    "sample_rate": 24000,
+    "channels": 1,
+    "format": "pcm16le",
+    "purpose": "action_result"
+   }
+  },
+  {
+   "step": "commit tier1 approval",
+   "binary_len": 9600
+  },
+  {
+   "step": "commit tier1 approval",
+   "frame": {
+    "type": "audio_end",
+    "interrupted": false,
+    "open_followup_s": 0.0
+   }
+  },
+  {
+   "step": "commit tier1 approval",
+   "frame": {
+    "type": "status",
+    "state": "standby",
+    "detail": "",
+    "mode": "handsfree",
+    "backend": "fallback",
+    "realtime_active": false,
+    "realtime_budget": {
+     "hour_s": 0,
+     "day_s": 0,
+     "within_budget": true,
+     "in_cooldown": false,
+     "cooldown_until": 0.0,
+     "cooldown_remaining_s": 0.0,
+     "cooldown_reason": ""
+    },
+    "caffeinate": false
+   }
+  },
+  {
+   "step": "stage message",
+   "frame": {
+    "type": "draft",
+    "draft": {
+     "draft_id": "dr_000002",
+     "action_kind": "message",
+     "sid": "22222222-aaaa-4bbb-8ccc-00000000000b",
+     "session_name": "beta",
+     "readback_text": "Send to beta: rerun the failing test. Confirm?",
+     "approval_id": "",
+     "created_at": 1800000040.0,
+     "expires_at": 1800000100.0,
+     "ttl_remaining_s": 59.9,
+     "status": "pending",
+     "error": ""
+    }
+   }
+  },
+  {
+   "step": "stage message",
+   "frame": {
+    "type": "state",
+    "state": {
+     "active_clients": 1,
+     "focused_sid": "11111111-aaaa-4bbb-8ccc-00000000000a",
+     "sessions": [
+      {
+       "sid": "11111111-aaaa-4bbb-8ccc-00000000000a",
+       "name": "alpha",
+       "cwd": "/workspace/fixture/alpha",
+       "project": "alpha",
+       "pid": 40001,
+       "kind": "interactive",
+       "status": "busy",
+       "tempo": "active",
+       "state": "busy",
+       "pending_tool": "",
+       "pending_approvals": [],
+       "has_inbox": true,
+       "pane_id": "%1",
+       "window_name": "alpha",
+       "permission_mode": "default"
+      },
+      {
+       "sid": "22222222-aaaa-4bbb-8ccc-00000000000b",
+       "name": "beta",
+       "cwd": "/workspace/fixture/beta",
+       "project": "beta",
+       "pid": 40001,
+       "kind": "interactive",
+       "status": "idle",
+       "tempo": "",
+       "state": "idle",
+       "pending_tool": "",
+       "pending_approvals": [],
+       "has_inbox": true,
+       "pane_id": "",
+       "window_name": "beta",
+       "permission_mode": "default"
+      }
+     ],
+     "pending_approvals": [],
+     "active_draft": {
+      "draft_id": "dr_000002",
+      "action_kind": "message",
+      "sid": "22222222-aaaa-4bbb-8ccc-00000000000b",
+      "session_name": "beta",
+      "readback_text": "Send to beta: rerun the failing test. Confirm?",
+      "approval_id": "",
+      "created_at": 1800000040.0,
+      "expires_at": 1800000100.0,
+      "ttl_remaining_s": 59.9,
+      "status": "pending",
+      "error": ""
+     },
+     "recent_events": []
+    }
+   }
+  },
+  {
+   "step": "commit message",
+   "frame": {
+    "type": "draft",
+    "draft": null,
+    "reason": "sent"
+   }
+  },
+  {
+   "step": "commit message",
+   "frame": {
+    "type": "state",
+    "state": {
+     "active_clients": 1,
+     "focused_sid": "11111111-aaaa-4bbb-8ccc-00000000000a",
+     "sessions": [
+      {
+       "sid": "11111111-aaaa-4bbb-8ccc-00000000000a",
+       "name": "alpha",
+       "cwd": "/workspace/fixture/alpha",
+       "project": "alpha",
+       "pid": 40001,
+       "kind": "interactive",
+       "status": "busy",
+       "tempo": "active",
+       "state": "busy",
+       "pending_tool": "",
+       "pending_approvals": [],
+       "has_inbox": true,
+       "pane_id": "%1",
+       "window_name": "alpha",
+       "permission_mode": "default"
+      },
+      {
+       "sid": "22222222-aaaa-4bbb-8ccc-00000000000b",
+       "name": "beta",
+       "cwd": "/workspace/fixture/beta",
+       "project": "beta",
+       "pid": 40001,
+       "kind": "interactive",
+       "status": "idle",
+       "tempo": "",
+       "state": "idle",
+       "pending_tool": "",
+       "pending_approvals": [],
+       "has_inbox": true,
+       "pane_id": "",
+       "window_name": "beta",
+       "permission_mode": "default"
+      }
+     ],
+     "pending_approvals": [],
+     "active_draft": null,
+     "recent_events": []
+    }
+   }
+  },
+  {
+   "step": "commit message",
+   "frame": {
+    "type": "action_result",
+    "result": {
+     "ok": true,
+     "action_kind": "message",
+     "sid": "22222222-aaaa-4bbb-8ccc-00000000000b",
+     "session_name": "beta",
+     "msg_id": "msg-000001",
+     "spoken_result": "Sent to beta."
+    }
+   }
+  },
+  {
+   "step": "commit message",
+   "frame": {
+    "type": "status",
+    "state": "speaking",
+    "detail": "",
+    "mode": "handsfree",
+    "backend": "fallback",
+    "realtime_active": false,
+    "realtime_budget": {
+     "hour_s": 0,
+     "day_s": 0,
+     "within_budget": true,
+     "in_cooldown": false,
+     "cooldown_until": 0.0,
+     "cooldown_remaining_s": 0.0,
+     "cooldown_reason": ""
+    },
+    "caffeinate": false
+   }
+  },
+  {
+   "step": "commit message",
+   "frame": {
+    "type": "transcript",
+    "role": "assistant",
+    "text": "Sent to beta.",
+    "final": true,
+    "purpose": "action_result"
+   }
+  },
+  {
+   "step": "commit message",
+   "frame": {
+    "type": "audio_start",
+    "sample_rate": 24000,
+    "channels": 1,
+    "format": "pcm16le",
+    "purpose": "action_result"
+   }
+  },
+  {
+   "step": "commit message",
+   "binary_len": 9600
+  },
+  {
+   "step": "commit message",
+   "frame": {
+    "type": "audio_end",
+    "interrupted": false,
+    "open_followup_s": 0.0
+   }
+  },
+  {
+   "step": "commit message",
+   "frame": {
+    "type": "status",
+    "state": "standby",
+    "detail": "",
+    "mode": "handsfree",
+    "backend": "fallback",
+    "realtime_active": false,
+    "realtime_budget": {
+     "hour_s": 0,
+     "day_s": 0,
+     "within_budget": true,
+     "in_cooldown": false,
+     "cooldown_until": 0.0,
+     "cooldown_remaining_s": 0.0,
+     "cooldown_reason": ""
+    },
+    "caffeinate": false
+   }
+  },
+  {
+   "step": "stage message again",
+   "frame": {
+    "type": "draft",
+    "draft": {
+     "draft_id": "dr_000003",
+     "action_kind": "message",
+     "sid": "22222222-aaaa-4bbb-8ccc-00000000000b",
+     "session_name": "beta",
+     "readback_text": "Send to beta: pull the latest main. Confirm?",
+     "approval_id": "",
+     "created_at": 1800000040.0,
+     "expires_at": 1800000100.0,
+     "ttl_remaining_s": 59.9,
+     "status": "pending",
+     "error": ""
+    }
+   }
+  },
+  {
+   "step": "stage message again",
+   "frame": {
+    "type": "state",
+    "state": {
+     "active_clients": 1,
+     "focused_sid": "11111111-aaaa-4bbb-8ccc-00000000000a",
+     "sessions": [
+      {
+       "sid": "11111111-aaaa-4bbb-8ccc-00000000000a",
+       "name": "alpha",
+       "cwd": "/workspace/fixture/alpha",
+       "project": "alpha",
+       "pid": 40001,
+       "kind": "interactive",
+       "status": "busy",
+       "tempo": "active",
+       "state": "busy",
+       "pending_tool": "",
+       "pending_approvals": [],
+       "has_inbox": true,
+       "pane_id": "%1",
+       "window_name": "alpha",
+       "permission_mode": "default"
+      },
+      {
+       "sid": "22222222-aaaa-4bbb-8ccc-00000000000b",
+       "name": "beta",
+       "cwd": "/workspace/fixture/beta",
+       "project": "beta",
+       "pid": 40001,
+       "kind": "interactive",
+       "status": "idle",
+       "tempo": "",
+       "state": "idle",
+       "pending_tool": "",
+       "pending_approvals": [],
+       "has_inbox": true,
+       "pane_id": "",
+       "window_name": "beta",
+       "permission_mode": "default"
+      }
+     ],
+     "pending_approvals": [],
+     "active_draft": {
+      "draft_id": "dr_000003",
+      "action_kind": "message",
+      "sid": "22222222-aaaa-4bbb-8ccc-00000000000b",
+      "session_name": "beta",
+      "readback_text": "Send to beta: pull the latest main. Confirm?",
+      "approval_id": "",
+      "created_at": 1800000040.0,
+      "expires_at": 1800000100.0,
+      "ttl_remaining_s": 59.9,
+      "status": "pending",
+      "error": ""
+     },
+     "recent_events": []
+    }
+   }
+  },
+  {
+   "step": "cancel draft",
+   "frame": {
+    "type": "draft",
+    "draft": null,
+    "reason": "cancelled"
+   }
+  },
+  {
+   "step": "cancel draft",
+   "frame": {
+    "type": "state",
+    "state": {
+     "active_clients": 1,
+     "focused_sid": "11111111-aaaa-4bbb-8ccc-00000000000a",
+     "sessions": [
+      {
+       "sid": "11111111-aaaa-4bbb-8ccc-00000000000a",
+       "name": "alpha",
+       "cwd": "/workspace/fixture/alpha",
+       "project": "alpha",
+       "pid": 40001,
+       "kind": "interactive",
+       "status": "busy",
+       "tempo": "active",
+       "state": "busy",
+       "pending_tool": "",
+       "pending_approvals": [],
+       "has_inbox": true,
+       "pane_id": "%1",
+       "window_name": "alpha",
+       "permission_mode": "default"
+      },
+      {
+       "sid": "22222222-aaaa-4bbb-8ccc-00000000000b",
+       "name": "beta",
+       "cwd": "/workspace/fixture/beta",
+       "project": "beta",
+       "pid": 40001,
+       "kind": "interactive",
+       "status": "idle",
+       "tempo": "",
+       "state": "idle",
+       "pending_tool": "",
+       "pending_approvals": [],
+       "has_inbox": true,
+       "pane_id": "",
+       "window_name": "beta",
+       "permission_mode": "default"
+      }
+     ],
+     "pending_approvals": [],
+     "active_draft": null,
+     "recent_events": []
+    }
+   }
+  },
+  {
+   "step": "cancel draft",
+   "frame": {
+    "type": "action_result",
+    "result": {
+     "ok": true,
+     "cancelled": true,
+     "draft_id": "dr_000003"
+    }
+   }
+  },
+  {
+   "step": "cancel draft",
+   "frame": {
+    "type": "status",
+    "state": "speaking",
+    "detail": "",
+    "mode": "handsfree",
+    "backend": "fallback",
+    "realtime_active": false,
+    "realtime_budget": {
+     "hour_s": 0,
+     "day_s": 0,
+     "within_budget": true,
+     "in_cooldown": false,
+     "cooldown_until": 0.0,
+     "cooldown_remaining_s": 0.0,
+     "cooldown_reason": ""
+    },
+    "caffeinate": false
+   }
+  },
+  {
+   "step": "cancel draft",
+   "frame": {
+    "type": "transcript",
+    "role": "assistant",
+    "text": "Draft cancelled.",
+    "final": true,
+    "purpose": "action_result"
+   }
+  },
+  {
+   "step": "cancel draft",
+   "frame": {
+    "type": "audio_start",
+    "sample_rate": 24000,
+    "channels": 1,
+    "format": "pcm16le",
+    "purpose": "action_result"
+   }
+  },
+  {
+   "step": "cancel draft",
+   "binary_len": 9600
+  },
+  {
+   "step": "cancel draft",
+   "frame": {
+    "type": "audio_end",
+    "interrupted": false,
+    "open_followup_s": 0.0
+   }
+  },
+  {
+   "step": "cancel draft",
+   "frame": {
+    "type": "status",
+    "state": "standby",
+    "detail": "",
+    "mode": "handsfree",
+    "backend": "fallback",
+    "realtime_active": false,
+    "realtime_budget": {
+     "hour_s": 0,
+     "day_s": 0,
+     "within_budget": true,
+     "in_cooldown": false,
+     "cooldown_until": 0.0,
+     "cooldown_remaining_s": 0.0,
+     "cooldown_reason": ""
+    },
+    "caffeinate": false
+   }
+  },
+  {
+   "step": "cancel with no draft",
+   "frame": {
+    "type": "state",
+    "state": {
+     "active_clients": 1,
+     "focused_sid": "11111111-aaaa-4bbb-8ccc-00000000000a",
+     "sessions": [
+      {
+       "sid": "11111111-aaaa-4bbb-8ccc-00000000000a",
+       "name": "alpha",
+       "cwd": "/workspace/fixture/alpha",
+       "project": "alpha",
+       "pid": 40001,
+       "kind": "interactive",
+       "status": "busy",
+       "tempo": "active",
+       "state": "busy",
+       "pending_tool": "",
+       "pending_approvals": [],
+       "has_inbox": true,
+       "pane_id": "%1",
+       "window_name": "alpha",
+       "permission_mode": "default"
+      },
+      {
+       "sid": "22222222-aaaa-4bbb-8ccc-00000000000b",
+       "name": "beta",
+       "cwd": "/workspace/fixture/beta",
+       "project": "beta",
+       "pid": 40001,
+       "kind": "interactive",
+       "status": "idle",
+       "tempo": "",
+       "state": "idle",
+       "pending_tool": "",
+       "pending_approvals": [],
+       "has_inbox": true,
+       "pane_id": "",
+       "window_name": "beta",
+       "permission_mode": "default"
+      }
+     ],
+     "pending_approvals": [],
+     "active_draft": null,
+     "recent_events": []
+    }
+   }
+  },
+  {
+   "step": "cancel with no draft",
+   "frame": {
+    "type": "action_result",
+    "result": {
+     "ok": true,
+     "cancelled": false,
+     "detail": "There is no draft to confirm"
+    }
+   }
+  },
+  {
+   "step": "commit unknown draft",
+   "frame": {
+    "type": "state",
+    "state": {
+     "active_clients": 1,
+     "focused_sid": "11111111-aaaa-4bbb-8ccc-00000000000a",
+     "sessions": [
+      {
+       "sid": "11111111-aaaa-4bbb-8ccc-00000000000a",
+       "name": "alpha",
+       "cwd": "/workspace/fixture/alpha",
+       "project": "alpha",
+       "pid": 40001,
+       "kind": "interactive",
+       "status": "busy",
+       "tempo": "active",
+       "state": "busy",
+       "pending_tool": "",
+       "pending_approvals": [],
+       "has_inbox": true,
+       "pane_id": "%1",
+       "window_name": "alpha",
+       "permission_mode": "default"
+      },
+      {
+       "sid": "22222222-aaaa-4bbb-8ccc-00000000000b",
+       "name": "beta",
+       "cwd": "/workspace/fixture/beta",
+       "project": "beta",
+       "pid": 40001,
+       "kind": "interactive",
+       "status": "idle",
+       "tempo": "",
+       "state": "idle",
+       "pending_tool": "",
+       "pending_approvals": [],
+       "has_inbox": true,
+       "pane_id": "",
+       "window_name": "beta",
+       "permission_mode": "default"
+      }
+     ],
+     "pending_approvals": [],
+     "active_draft": null,
+     "recent_events": []
+    }
+   }
+  },
+  {
+   "step": "commit unknown draft",
+   "frame": {
+    "type": "action_result",
+    "result": {
+     "ok": false,
+     "error": "The draft does not exist, was replaced or expired"
+    }
+   }
+  },
+  {
+   "step": "commit unknown draft",
+   "frame": {
+    "type": "status",
+    "state": "speaking",
+    "detail": "",
+    "mode": "handsfree",
+    "backend": "fallback",
+    "realtime_active": false,
+    "realtime_budget": {
+     "hour_s": 0,
+     "day_s": 0,
+     "within_budget": true,
+     "in_cooldown": false,
+     "cooldown_until": 0.0,
+     "cooldown_remaining_s": 0.0,
+     "cooldown_reason": ""
+    },
+    "caffeinate": false
+   }
+  },
+  {
+   "step": "commit unknown draft",
+   "frame": {
+    "type": "transcript",
+    "role": "assistant",
+    "text": "The draft does not exist, was replaced or expired.",
+    "final": true,
+    "purpose": "action_result"
+   }
+  },
+  {
+   "step": "commit unknown draft",
+   "frame": {
+    "type": "audio_start",
+    "sample_rate": 24000,
+    "channels": 1,
+    "format": "pcm16le",
+    "purpose": "action_result"
+   }
+  },
+  {
+   "step": "commit unknown draft",
+   "binary_len": 9600
+  },
+  {
+   "step": "commit unknown draft",
+   "frame": {
+    "type": "audio_end",
+    "interrupted": false,
+    "open_followup_s": 0.0
+   }
+  },
+  {
+   "step": "commit unknown draft",
+   "frame": {
+    "type": "status",
+    "state": "standby",
+    "detail": "",
+    "mode": "handsfree",
+    "backend": "fallback",
+    "realtime_active": false,
+    "realtime_budget": {
+     "hour_s": 0,
+     "day_s": 0,
+     "within_budget": true,
+     "in_cooldown": false,
+     "cooldown_until": 0.0,
+     "cooldown_remaining_s": 0.0,
+     "cooldown_reason": ""
+    },
+    "caffeinate": false
+   }
+  },
+  {
+   "step": "draft expiry",
+   "frame": {
+    "type": "draft",
+    "draft": {
+     "draft_id": "dr_000004",
+     "action_kind": "message",
+     "sid": "22222222-aaaa-4bbb-8ccc-00000000000b",
+     "session_name": "beta",
+     "readback_text": "Send to beta: stop the build. Confirm?",
+     "approval_id": "",
+     "created_at": 1800000040.0,
+     "expires_at": 1800000100.0,
+     "ttl_remaining_s": 59.9,
+     "status": "pending",
+     "error": ""
+    }
+   }
+  },
+  {
+   "step": "draft expiry",
+   "frame": {
+    "type": "state",
+    "state": {
+     "active_clients": 1,
+     "focused_sid": "11111111-aaaa-4bbb-8ccc-00000000000a",
+     "sessions": [
+      {
+       "sid": "11111111-aaaa-4bbb-8ccc-00000000000a",
+       "name": "alpha",
+       "cwd": "/workspace/fixture/alpha",
+       "project": "alpha",
+       "pid": 40001,
+       "kind": "interactive",
+       "status": "busy",
+       "tempo": "active",
+       "state": "busy",
+       "pending_tool": "",
+       "pending_approvals": [],
+       "has_inbox": true,
+       "pane_id": "%1",
+       "window_name": "alpha",
+       "permission_mode": "default"
+      },
+      {
+       "sid": "22222222-aaaa-4bbb-8ccc-00000000000b",
+       "name": "beta",
+       "cwd": "/workspace/fixture/beta",
+       "project": "beta",
+       "pid": 40001,
+       "kind": "interactive",
+       "status": "idle",
+       "tempo": "",
+       "state": "idle",
+       "pending_tool": "",
+       "pending_approvals": [],
+       "has_inbox": true,
+       "pane_id": "",
+       "window_name": "beta",
+       "permission_mode": "default"
+      }
+     ],
+     "pending_approvals": [],
+     "active_draft": {
+      "draft_id": "dr_000004",
+      "action_kind": "message",
+      "sid": "22222222-aaaa-4bbb-8ccc-00000000000b",
+      "session_name": "beta",
+      "readback_text": "Send to beta: stop the build. Confirm?",
+      "approval_id": "",
+      "created_at": 1800000040.0,
+      "expires_at": 1800000100.0,
+      "ttl_remaining_s": 59.9,
+      "status": "pending",
+      "error": ""
+     },
+     "recent_events": []
+    }
+   }
+  },
+  {
+   "step": "draft expiry",
+   "frame": {
+    "type": "draft",
+    "draft": null,
+    "reason": "expired"
+   }
+  },
+  {
+   "step": "draft expiry",
+   "frame": {
+    "type": "state",
+    "state": {
+     "active_clients": 1,
+     "focused_sid": "11111111-aaaa-4bbb-8ccc-00000000000a",
+     "sessions": [
+      {
+       "sid": "11111111-aaaa-4bbb-8ccc-00000000000a",
+       "name": "alpha",
+       "cwd": "/workspace/fixture/alpha",
+       "project": "alpha",
+       "pid": 40001,
+       "kind": "interactive",
+       "status": "busy",
+       "tempo": "active",
+       "state": "busy",
+       "pending_tool": "",
+       "pending_approvals": [],
+       "has_inbox": true,
+       "pane_id": "%1",
+       "window_name": "alpha",
+       "permission_mode": "default"
+      },
+      {
+       "sid": "22222222-aaaa-4bbb-8ccc-00000000000b",
+       "name": "beta",
+       "cwd": "/workspace/fixture/beta",
+       "project": "beta",
+       "pid": 40001,
+       "kind": "interactive",
+       "status": "idle",
+       "tempo": "",
+       "state": "idle",
+       "pending_tool": "",
+       "pending_approvals": [],
+       "has_inbox": true,
+       "pane_id": "",
+       "window_name": "beta",
+       "permission_mode": "default"
+      }
+     ],
+     "pending_approvals": [],
+     "active_draft": null,
+     "recent_events": []
+    }
+   }
+  },
+  {
+   "step": "tier 1 request answered in terminal",
+   "frame": {
+    "type": "event",
+    "event": {
+     "event_id": "ev000005",
+     "priority": 2,
+     "kind": "permission_tier1",
+     "sid": "11111111-aaaa-4bbb-8ccc-00000000000a",
+     "session_name": "alpha",
+     "project": "alpha",
+     "headline": "alpha asks to run git log. Approve?",
+     "detail": "Read-only command: git log",
+     "approval_id": "ap_000002",
+     "tier": 1,
+     "created_at": 1800000010.0,
+     "meta": {
+      "tool_name": "Bash",
+      "summary": "Read-only command: git log"
+     }
+    }
+   }
+  },
+  {
+   "step": "tier 1 request answered in terminal",
+   "frame": {
+    "type": "status",
+    "state": "speaking",
+    "detail": "",
+    "mode": "handsfree",
+    "backend": "fallback",
+    "realtime_active": false,
+    "realtime_budget": {
+     "hour_s": 0,
+     "day_s": 0,
+     "within_budget": true,
+     "in_cooldown": false,
+     "cooldown_until": 0.0,
+     "cooldown_remaining_s": 0.0,
+     "cooldown_reason": ""
+    },
+    "caffeinate": false
+   }
+  },
+  {
+   "step": "tier 1 request answered in terminal",
+   "frame": {
+    "type": "transcript",
+    "role": "assistant",
+    "text": "alpha asks to run git log. Approve?",
+    "final": true,
+    "purpose": "announce",
+    "event": {
+     "event_id": "ev000005",
+     "priority": 2,
+     "kind": "permission_tier1",
+     "sid": "11111111-aaaa-4bbb-8ccc-00000000000a",
+     "session_name": "alpha",
+     "project": "alpha",
+     "headline": "alpha asks to run git log. Approve?",
+     "detail": "Read-only command: git log",
+     "approval_id": "ap_000002",
+     "tier": 1,
+     "created_at": 1800000010.0,
+     "meta": {
+      "tool_name": "Bash",
+      "summary": "Read-only command: git log"
+     }
+    }
+   }
+  },
+  {
+   "step": "tier 1 request answered in terminal",
+   "frame": {
+    "type": "audio_start",
+    "sample_rate": 24000,
+    "channels": 1,
+    "format": "pcm16le",
+    "purpose": "announce"
+   }
+  },
+  {
+   "step": "tier 1 request answered in terminal",
+   "binary_len": 9600
+  },
+  {
+   "step": "tier 1 request answered in terminal",
+   "frame": {
+    "type": "audio_end",
+    "interrupted": false,
+    "open_followup_s": 10.0
+   }
+  },
+  {
+   "step": "tier 1 request answered in terminal",
+   "frame": {
+    "type": "status",
+    "state": "standby",
+    "detail": "",
+    "mode": "handsfree",
+    "backend": "fallback",
+    "realtime_active": false,
+    "realtime_budget": {
+     "hour_s": 0,
+     "day_s": 0,
+     "within_budget": true,
+     "in_cooldown": false,
+     "cooldown_until": 0.0,
+     "cooldown_remaining_s": 0.0,
+     "cooldown_reason": ""
+    },
+    "caffeinate": false
+   }
+  },
+  {
+   "step": "tier 1 request answered in terminal",
+   "frame": {
+    "type": "approval_dismissed",
+    "approval_ids": [
+     "ap_000002"
+    ],
+    "reason": "answered_in_terminal"
+   }
+  },
+  {
+   "step": "client text -> user echo, thinking, spoken reply with follow-up",
+   "frame": {
+    "type": "clear_audio"
+   }
+  },
+  {
+   "step": "client text -> user echo, thinking, spoken reply with follow-up",
+   "frame": {
+    "type": "transcript",
+    "role": "user",
+    "text": "Which sessions are active?",
+    "final": true
+   }
+  },
+  {
+   "step": "client text -> user echo, thinking, spoken reply with follow-up",
+   "frame": {
+    "type": "status",
+    "state": "thinking",
+    "detail": "",
+    "mode": "handsfree",
+    "backend": "fallback",
+    "realtime_active": false,
+    "realtime_budget": {
+     "hour_s": 0,
+     "day_s": 0,
+     "within_budget": true,
+     "in_cooldown": false,
+     "cooldown_until": 0.0,
+     "cooldown_remaining_s": 0.0,
+     "cooldown_reason": ""
+    },
+    "caffeinate": false
+   }
+  },
+  {
+   "step": "client text -> user echo, thinking, spoken reply with follow-up",
+   "frame": {
+    "type": "status",
+    "state": "speaking",
+    "detail": "",
+    "mode": "handsfree",
+    "backend": "fallback",
+    "realtime_active": false,
+    "realtime_budget": {
+     "hour_s": 0,
+     "day_s": 0,
+     "within_budget": true,
+     "in_cooldown": false,
+     "cooldown_until": 0.0,
+     "cooldown_remaining_s": 0.0,
+     "cooldown_reason": ""
+    },
+    "caffeinate": false
+   }
+  },
+  {
+   "step": "client text -> user echo, thinking, spoken reply with follow-up",
+   "frame": {
+    "type": "transcript",
+    "role": "assistant",
+    "text": "Two sessions \u2014 alpha is busy and beta is idle.",
+    "final": true,
+    "purpose": "reply"
+   }
+  },
+  {
+   "step": "client text -> user echo, thinking, spoken reply with follow-up",
+   "frame": {
+    "type": "audio_start",
+    "sample_rate": 24000,
+    "channels": 1,
+    "format": "pcm16le",
+    "purpose": "reply"
+   }
+  },
+  {
+   "step": "client text -> user echo, thinking, spoken reply with follow-up",
+   "binary_len": 9600
+  },
+  {
+   "step": "client text -> user echo, thinking, spoken reply with follow-up",
+   "frame": {
+    "type": "audio_end",
+    "interrupted": false,
+    "open_followup_s": 10.0
+   }
+  },
+  {
+   "step": "client text -> user echo, thinking, spoken reply with follow-up",
+   "frame": {
+    "type": "status",
+    "state": "standby",
+    "detail": "",
+    "mode": "handsfree",
+    "backend": "fallback",
+    "realtime_active": false,
+    "realtime_budget": {
+     "hour_s": 0,
+     "day_s": 0,
+     "within_budget": true,
+     "in_cooldown": false,
+     "cooldown_until": 0.0,
+     "cooldown_remaining_s": 0.0,
+     "cooldown_reason": ""
+    },
+    "caffeinate": false
+   }
+  },
+  {
+   "step": "realtime turn: speech start, user transcription, deltas, final line",
+   "frame": {
+    "type": "clear_audio"
+   }
+  },
+  {
+   "step": "realtime turn: speech start, user transcription, deltas, final line",
+   "frame": {
+    "type": "status",
+    "state": "listening",
+    "detail": "",
+    "mode": "handsfree",
+    "backend": "fallback",
+    "realtime_active": false,
+    "realtime_budget": {
+     "hour_s": 0,
+     "day_s": 0,
+     "within_budget": true,
+     "in_cooldown": false,
+     "cooldown_until": 0.0,
+     "cooldown_remaining_s": 0.0,
+     "cooldown_reason": ""
+    },
+    "caffeinate": false
+   }
+  },
+  {
+   "step": "realtime turn: speech start, user transcription, deltas, final line",
+   "frame": {
+    "type": "transcript",
+    "role": "user",
+    "text": "What is alpha doing?",
+    "final": true
+   }
+  },
+  {
+   "step": "realtime turn: speech start, user transcription, deltas, final line",
+   "frame": {
+    "type": "status",
+    "state": "speaking",
+    "detail": "",
+    "mode": "handsfree",
+    "backend": "fallback",
+    "realtime_active": false,
+    "realtime_budget": {
+     "hour_s": 0,
+     "day_s": 0,
+     "within_budget": true,
+     "in_cooldown": false,
+     "cooldown_until": 0.0,
+     "cooldown_remaining_s": 0.0,
+     "cooldown_reason": ""
+    },
+    "caffeinate": false
+   }
+  },
+  {
+   "step": "realtime turn: speech start, user transcription, deltas, final line",
+   "frame": {
+    "type": "audio_start",
+    "sample_rate": 24000,
+    "channels": 1,
+    "format": "pcm16le",
+    "purpose": "reply"
+   }
+  },
+  {
+   "step": "realtime turn: speech start, user transcription, deltas, final line",
+   "binary_len": 9600
+  },
+  {
+   "step": "realtime turn: speech start, user transcription, deltas, final line",
+   "frame": {
+    "type": "transcript",
+    "role": "assistant",
+    "delta": "alpha is ",
+    "final": false
+   }
+  },
+  {
+   "step": "realtime turn: speech start, user transcription, deltas, final line",
+   "frame": {
+    "type": "transcript",
+    "role": "assistant",
+    "delta": "running tests.",
+    "final": false
+   }
+  },
+  {
+   "step": "realtime turn: speech start, user transcription, deltas, final line",
+   "frame": {
+    "type": "audio_end",
+    "interrupted": false,
+    "open_followup_s": 10.0
+   }
+  },
+  {
+   "step": "realtime turn: speech start, user transcription, deltas, final line",
+   "frame": {
+    "type": "transcript",
+    "role": "assistant",
+    "text": "alpha is running tests.",
+    "final": true
+   }
+  },
+  {
+   "step": "realtime turn: speech start, user transcription, deltas, final line",
+   "frame": {
+    "type": "status",
+    "state": "standby",
+    "detail": "",
+    "mode": "handsfree",
+    "backend": "fallback",
+    "realtime_active": false,
+    "realtime_budget": {
+     "hour_s": 0,
+     "day_s": 0,
+     "within_budget": true,
+     "in_cooldown": false,
+     "cooldown_until": 0.0,
+     "cooldown_remaining_s": 0.0,
+     "cooldown_reason": ""
+    },
+    "caffeinate": false
+   }
+  },
+  {
+   "step": "realtime upstream error",
+   "frame": {
+    "type": "error",
+    "message": "Realtime error: fixture upstream error"
+   }
+  },
+  {
+   "step": "realtime upstream error",
+   "frame": {
+    "type": "status",
+    "state": "standby",
+    "detail": "",
+    "mode": "handsfree",
+    "backend": "fallback",
+    "realtime_active": false,
+    "realtime_budget": {
+     "hour_s": 0,
+     "day_s": 0,
+     "within_budget": true,
+     "in_cooldown": false,
+     "cooldown_until": 0.0,
+     "cooldown_remaining_s": 0.0,
+     "cooldown_reason": ""
+    },
+    "caffeinate": false
+   }
+  },
+  {
+   "step": "client mic_start and mic_stop without audio",
+   "frame": {
+    "type": "clear_audio"
+   }
+  },
+  {
+   "step": "client mic_start and mic_stop without audio",
+   "frame": {
+    "type": "status",
+    "state": "listening",
+    "detail": "",
+    "mode": "handsfree",
+    "backend": "fallback",
+    "realtime_active": false,
+    "realtime_budget": {
+     "hour_s": 0,
+     "day_s": 0,
+     "within_budget": true,
+     "in_cooldown": false,
+     "cooldown_until": 0.0,
+     "cooldown_remaining_s": 0.0,
+     "cooldown_reason": ""
+    },
+    "caffeinate": false
+   }
+  },
+  {
+   "step": "client mic_start and mic_stop without audio",
+   "frame": {
+    "type": "status",
+    "state": "standby",
+    "detail": "",
+    "mode": "handsfree",
+    "backend": "fallback",
+    "realtime_active": false,
+    "realtime_budget": {
+     "hour_s": 0,
+     "day_s": 0,
+     "within_budget": true,
+     "in_cooldown": false,
+     "cooldown_until": 0.0,
+     "cooldown_remaining_s": 0.0,
+     "cooldown_reason": ""
+    },
+    "caffeinate": false
+   }
+  },
+  {
+   "step": "client barge_in",
+   "frame": {
+    "type": "clear_audio"
+   }
+  }
+ ]
+}

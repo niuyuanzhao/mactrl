@@ -1,0 +1,53 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "uniclaudeproxy"
+version = "0.2.0"
+description = "Opt-in LLM routing gateway core: ASGI ingress, attempt executor, integrity guards, telemetry, and drain barrier."
+license = { text = "MIT" }
+requires-python = ">=3.12"
+dependencies = [
+    "anyio>=4.0",
+    "fastapi>=0.115",
+    "httpcore>=1.0.9",
+    "httpx>=0.27",
+    "mactrl-core>=0.2.0,<0.3.0",
+    "mactrl-gateway-harness>=0.2.0,<0.3.0",
+    "mactrl-gateway-offload>=0.2.0,<0.3.0",
+    "pydantic>=2.0",
+    "PyYAML>=6.0",
+    "starlette>=0.38",
+    "uvicorn>=0.30",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+postgres = ["psycopg[binary]>=3.2"]
+plugins = [
+    "mactrl-gateway-harness>=0.2.0,<0.3.0",
+    "mactrl-gateway-offload>=0.2.0,<0.3.0",
+]
+tokens = ["tiktoken>=0.7"]
+full = [
+    "psycopg[binary]>=3.2",
+    "tiktoken>=0.7",
+    "mactrl-gateway-harness>=0.2.0,<0.3.0",
+    "mactrl-gateway-offload>=0.2.0,<0.3.0",
+]
+
+[project.scripts]
+uniclaudeproxy = "mpgateway.__main__:main"
+ucp-ctl = "mpgateway.commands:main"
+ucp-release = "mpgateway.release:main"
+ucp-cpa-overrides = "mpgateway.cpa.cpa_sync:main"
+ucp-cpa-fingerprint = "mpgateway.cpa.cpa_fingerprint:main"
+ucp-cpa-chores = "mpgateway.cpa.cpa_chores:main"
+ucp-cpa-keys = "mpgateway.cpa.cpa_keys:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"mpgateway.features" = ["vendor/*"]

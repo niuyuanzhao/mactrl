@@ -1,0 +1,41 @@
+--- a/sources/SquirrelInputController.swift
++++ b/sources/SquirrelInputController.swift
+@@ -383,6 +383,8 @@
+   }
+ 
+   func processKey(_ rimeKeycode: UInt32, modifiers rimeModifiers: UInt32) -> Bool {
++    updateSurroundingTextProperties()
++
+     // TODO add special key event preprocessing here
+ 
+     // with linear candidate list, arrow keys may behave differently.
+@@ -424,6 +426,28 @@
+     }
+ 
+     return handled
++  }
++
++  func updateSurroundingTextProperties() {
++    guard session != 0, let client = client else { return }
++
++    let selectedRange = client.selectedRange()
++    guard selectedRange.location != NSNotFound else { return }
++
++    let maxContextChars = 96
++    let beforeLength = min(selectedRange.location, maxContextChars)
++    let beforeRange = NSRange(location: selectedRange.location - beforeLength, length: beforeLength)
++    let afterStart = selectedRange.location + selectedRange.length
++    let afterRange = NSRange(location: afterStart, length: maxContextChars)
++
++    let before = client.attributedSubstring(from: beforeRange)?.string ?? ""
++    let after = client.attributedSubstring(from: afterRange)?.string ?? ""
++
++    before.withCString { beforeCString in
++      rimeAPI.set_property(session, "surrounding_text_before", beforeCString)
++    }
++    after.withCString { afterCString in
++      rimeAPI.set_property(session, "surrounding_text_after", afterCString)
++    }
+   }
+ 
+   func rimeConsumeCommittedText() {

@@ -1,0 +1,206 @@
+name: mactrl-gateway
+
+# The frontdoor owns the public loopback port and is never recreated by a worker
+# release; the worker is reachable only on the private network. Route worker
+# updates through `ucp-release drain-update`, never a plain
+# `compose up` of the gateway service.
+services:
+  frontdoor:
+    image: ${FRONTDOOR_IMAGE:-mactrl/frontdoor:local}
+    build:
+      context: ${FRONTDOOR_BUILD_CONTEXT:-${MACTRL_SOURCE_DIR:-../../..}/native/frontdoor}
+      dockerfile: ${FRONTDOOR_DOCKERFILE:-Dockerfile}
+    container_name: ${GATEWAY_FRONTDOOR_CONTAINER:-mactrl-frontdoor}
+    restart: unless-stopped
+    read_only: true
+    user: "65532:65532"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /run/ucp-frontdoor:size=${UCP_FRONT_SPOOL_TMPFS_BYTES:-285212672},mode=0700,uid=65532,gid=65532
+    stop_grace_period: 60s
+    environment:
+      UCP_FRONT_LISTEN: ":9223"
+      UCP_FRONT_CONTROL_SOCKET: /run/ucp-frontdoor/control.sock
+      UCP_FRONT_TARGET: http://gateway:9223
+      # Empty starts holding: a restarted frontdoor never guesses the worker
+      # generation; release or recovery binds the verified worker.
+      UCP_FRONT_WORKER_BOOT: ""
+      UCP_FRONT_SPOOL_DIR: /run/ucp-frontdoor/queue
+      UCP_FRONT_MAX_QUEUE: "${UCP_FRONT_MAX_QUEUE:-32}"
+      UCP_FRONT_MAX_ACTIVE: "${UCP_FRONT_MAX_ACTIVE:-64}"
+      UCP_FRONT_MAX_BODY_BYTES: "${UCP_FRONT_MAX_BODY_BYTES:-67108864}"
+      UCP_FRONT_MAX_QUEUE_BYTES: "${UCP_FRONT_MAX_QUEUE_BYTES:-268435456}"
+      UCP_FRONT_QUEUE_WAIT_SECONDS: "${UCP_FRONT_QUEUE_WAIT_SECONDS:-300}"
+      UCP_FRONT_UPLOAD_SECONDS: "${UCP_FRONT_UPLOAD_SECONDS:-120}"
+      UCP_FRONT_CONNECT_SECONDS: "${UCP_FRONT_CONNECT_SECONDS:-30}"
+    ports:
+      - "127.0.0.1:${GATEWAY_PORT:-9223}:9223"
+    networks:
+      frontdoor-ingress: {}
+      gateway-internal:
+        aliases:
+          - frontdoor
+
+  gateway:
+    image: ${GATEWAY_IMAGE:-mactrl/gateway:local}
+    build:
+      context: ${GATEWAY_BUILD_CONTEXT:-${MACTRL_SOURCE_DIR:-../../..}}
+      dockerfile: ${GATEWAY_DOCKERFILE:-packages/gateway/Dockerfile}
+    container_name: ${GATEWAY_WORKER_CONTAINER:-mactrl-gateway}
+    restart: unless-stopped
+    read_only: true
+    user: "65532:65532"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 60s
+    expose:
+      - "9223"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    env_file:
+      - path: "${GATEWAY_ENV_FILE:?Set GATEWAY_ENV_FILE to the gateway environment file path}"
+        required: false
+      - path: "${GATEWAY_CPA_MANAGEMENT_ENV_FILE:?Set GATEWAY_CPA_MANAGEMENT_ENV_FILE to the CPA management environment file path}"
+        required: false
+      - path: "${GATEWAY_PG_ENV_FILE:?Set GATEWAY_PG_ENV_FILE to the PostgreSQL client environment file path}"
+        required: false
+    environment:
+      TZ: "${HOST_TZ:-UTC}"
+      HOME: /data
+      TMPDIR: /data/tmp
+      MPGATEWAY_PORT: "9223"
+      MPGATEWAY_PG_DSN: "host=postgres port=5432 dbname=bifrost user=bifrost"
+      MPGATEWAY_MALLOC_TRIM: "${MPGATEWAY_MALLOC_TRIM:-1}"
+      OFFLOAD_DECISION_AISTUDIO_KEY_FILE: /data/aistudio-decision.key
+      OFFLOAD_DECISION_VK_FILE: /data/decision-api.vk
+    command:
+      - python3
+      - -m
+      - mpgateway
+      - --routes
+      - /etc/mpgateway/routes.yaml
+      - --settings-dir
+      - /etc/mpgateway
+      - --data-dir
+      - /data
+      - --host
+      - "0.0.0.0"
+      - --port
+      - "9223"
+      - --allow-private-upstreams
+      - --upstream-base-url
+      - "${CPA_API_BASE:-http://host.docker.internal:8317/v1}"
+      - --upstream-key-env
+      - CPA_API_KEY
+      - --cpa-management-key-env
+      - CPA_MANAGEMENT_KEY
+      - --perf-pg-dsn-ref
+      - env:MPGATEWAY_PG_DSN
+      - --bifrost-pg-dsn-ref
+      - env:MPGATEWAY_PG_DSN
+      - --pricing-db
+      - /gateway-pricing/config.db
+      - --worker-generation
+      - "${GATEWAY_WORKER_GENERATION:-auto}"
+      - --skip-log-upstream-prefix
+      - vertex-api/
+      - --skip-log-upstream-prefix
+      - vertex-api-
+      - --pricing-aliases
+      - /etc/mpgateway/pricing-aliases.json
+      - --trusted-remote
+      - /etc/mpgateway/trusted-remote.json
+      - --enable-harness
+      - --enable-offload
+    volumes:
+      - "${PLATFORM_DATA_ROOT:?Set PLATFORM_DATA_ROOT to your local container data root}/gateway:/data"
+      - type: bind
+        source: "${GATEWAY_HOST_TMP_DIR:-/private/tmp}"
+        target: /tmp
+        read_only: true
+      - type: bind
+        source: "${PLATFORM_DATA_ROOT:?Set PLATFORM_DATA_ROOT to your local container data root}/bifrost"
+        target: /gateway-pricing
+        read_only: true
+      - &settings-file
+        type: bind
+        source: "${GATEWAY_SETTINGS_DIR:?Set GATEWAY_SETTINGS_DIR to the gateway settings directory}/routes.yaml"
+        target: /etc/mpgateway/routes.yaml
+        read_only: true
+        bind:
+          create_host_path: false
+      - <<: *settings-file
+        source: "${GATEWAY_SETTINGS_DIR:?Set GATEWAY_SETTINGS_DIR to the gateway settings directory}/claude-baseline.json"
+        target: /etc/mpgateway/claude-baseline.json
+      - <<: *settings-file
+        source: "${GATEWAY_SETTINGS_DIR:?Set GATEWAY_SETTINGS_DIR to the gateway settings directory}/claude-code-features.json"
+        target: /etc/mpgateway/claude-code-features.json
+      - <<: *settings-file
+        source: "${GATEWAY_SETTINGS_DIR:?Set GATEWAY_SETTINGS_DIR to the gateway settings directory}/agy-features.json"
+        target: /etc/mpgateway/agy-features.json
+      - <<: *settings-file
+        source: "${GATEWAY_SETTINGS_DIR:?Set GATEWAY_SETTINGS_DIR to the gateway settings directory}/agy-safety-policy.json"
+        target: /etc/mpgateway/agy-safety-policy.json
+      - type: bind
+        source: "${CPA_LOGS_DIR:-${HOME}/.cli-proxy-api/logs}"
+        target: /cpa-logs
+        read_only: true
+        bind:
+          create_host_path: false
+      - <<: *settings-file
+        source: "${GATEWAY_SETTINGS_DIR:?Set GATEWAY_SETTINGS_DIR to the gateway settings directory}/codex-features.json"
+        target: /etc/mpgateway/codex-features.json
+      - <<: *settings-file
+        source: "${GATEWAY_SETTINGS_DIR:?Set GATEWAY_SETTINGS_DIR to the gateway settings directory}/model-context.json"
+        target: /etc/mpgateway/model-context.json
+      - <<: *settings-file
+        source: "${GATEWAY_SETTINGS_DIR:?Set GATEWAY_SETTINGS_DIR to the gateway settings directory}/model-context-overrides.json"
+        target: /etc/mpgateway/model-context-overrides.json
+      - <<: *settings-file
+        source: "${GATEWAY_SETTINGS_DIR:?Set GATEWAY_SETTINGS_DIR to the gateway settings directory}/compaction.json"
+        target: /etc/mpgateway/compaction.json
+      - <<: *settings-file
+        source: "${GATEWAY_SETTINGS_DIR:?Set GATEWAY_SETTINGS_DIR to the gateway settings directory}/decision-policy.json"
+        target: /etc/mpgateway/decision-policy.json
+      - <<: *settings-file
+        source: "${GATEWAY_SETTINGS_DIR:?Set GATEWAY_SETTINGS_DIR to the gateway settings directory}/subagent-policy.json"
+        target: /etc/mpgateway/subagent-policy.json
+      - <<: *settings-file
+        source: "${GATEWAY_PRICING_ALIASES_FILE:-${GATEWAY_SETTINGS_DIR:?Set GATEWAY_SETTINGS_DIR to the gateway settings directory}/pricing-aliases.json}"
+        target: /etc/mpgateway/pricing-aliases.json
+      - <<: *settings-file
+        source: "${GATEWAY_TRUSTED_REMOTE_FILE:-${GATEWAY_SETTINGS_DIR:?Set GATEWAY_SETTINGS_DIR to the gateway settings directory}/trusted-remote.json}"
+        target: /etc/mpgateway/trusted-remote.json
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9223/health', timeout=2).read()"
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+    networks:
+      gateway-internal:
+        aliases:
+          - gateway
+      gateway-egress: {}
+      bifrost: {}
+
+networks:
+  frontdoor-ingress:
+    driver: bridge
+  gateway-internal:
+    driver: bridge
+    internal: true
+  gateway-egress:
+    driver: bridge
+  bifrost:
+    external: true
+    name: "${BIFROST_NETWORK:-mactrl-bifrost_bifrost-internal}"

@@ -1,0 +1,898 @@
+"""Wave 8 workspace parity: real server process, tmux/claude-select wiring, auth entrances, systerm panel,
+streamed uploads, Range/ETag, serve map, background loops, PWA static and bundle settings."""
+
+from __future__ import annotations
+
+import asyncio
+from contextlib import contextmanager
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import secrets
+import signal
+import stat
+import subprocess
+import sys
+import time
+import tracemalloc
+from urllib.parse import urlencode
+
+import pytest
+from tornado import web
+from tornado.httpclient import AsyncHTTPClient, HTTPRequest
+from tornado.httpserver import HTTPServer
+from tornado.netutil import bind_sockets
+from tornado.websocket import websocket_connect
+
+from mpcore.cache import ArtifactCache, WorkPool
+from mpcore.process import ProcessResult
+from mpworkspace import __main__ as main_mod
+from mpworkspace.app import close_workspace_app, create_workspace_app
+from mpworkspace.auth import (
+    SessionAuth,
+    encode_password_record,
+    load_or_create_cookie_secret,
+    read_password_file,
+    verify_password_record,
+)
+from mpworkspace.background import (
+    BackgroundJob,
+    BackgroundLoops,
+    assert_tmux_bell_url,
+    core_background_jobs,
+    sweep_derivative_caches,
+)
+from mpworkspace.config import WorkspaceConfig
+from mpworkspace.files import parse_byte_range
+from mpworkspace.handler_base import BaseHandler
+from mpworkspace.pty_bridge import PersistentPtySession
+from mpworkspace.proxy import default_subport_specs
+from mpworkspace.serve_map import apply_serve_map, compute_serve_map
+from mpworkspace.site_routes import sanitize_exit_report
+from mpworkspace.terminal import TerminalService
+from mpworkspace.tmux_ops import (
+    USER971_SEQ,
+    NativeSelectionBridge,
+    TmuxWorkspaceOps,
+    mangle_project_dir,
+    verify_panel_envelope,
+)
+
+_PLATFORM = Path(__file__).resolve().parents[3]
+_TIMEOUT = 10.0
+_FETCH = {"Sec-Fetch-Site": "same-origin"}
+_TMUX = "/opt/homebrew/bin/tmux" if Path("/opt/homebrew/bin/tmux").exists() else "tmux"
+_UUID = "12345678-1234-1234-1234-123456789abc"
+
+
+def _env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    env = dict(os.environ)
+    paths = [str(_PLATFORM / "packages" / "core" / "src"), str(_PLATFORM / "packages" / "workspace" / "src")]
+    env["PYTHONPATH"] = os.pathsep.join(paths + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else []))
+    env.pop("TMUX", None)
+    env.update(extra or {})
+    return env
+
+
+def _proc_ok(argv, stdout: bytes = b"", returncode: int = 0, stderr: bytes = b"") -> ProcessResult:
+    return ProcessResult(argv=list(argv), returncode=returncode, stdout=stdout, stderr=stderr,
+                         timed_out=False, duration_ms=0.0)
+
+
+def legacy_sign(key: bytes, action: str, pid: int, ts: str | None = None) -> tuple[bytes, dict[str, str]]:
+    """Sign exactly as legacy claude-select's web_panel does (sorted compact JSON, ts + LF + body)."""
+    body = json.dumps({"action": action, "client_pid": int(pid)}, sort_keys=True, separators=(",", ":")).encode()
+    stamp = ts if ts is not None else str(int(time.time()))
+    sig = hmac.new(key, stamp.encode("ascii") + b"\n" + body, hashlib.sha256).hexdigest()
+    return body, {"Content-Type": "application/json", "X-Systerm-Panel-Ts": stamp, "X-Systerm-Panel-Sig": sig}
+
+
+@contextmanager
+def _server(args: list[str], *, env: dict[str, str] | None = None):
+    proc = subprocess.Popen([sys.executable, "-m", "mpworkspace", *args], stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True, env=_env(env))
+    urls: dict[str, str] = {}
+    try:
+        assert proc.stdout is not None
+        while not {"listening", "serve-entrance"} <= urls.keys():
+            line = proc.stdout.readline()
+            if not line:
+                err = proc.stderr.read() if proc.stderr else ""
+                raise AssertionError(f"server exited early: {err}")
+            label, _, url = line.strip().partition(" ")
+            urls[label] = url
+        yield proc, urls
+    finally:
+        if proc.poll() is None:
+            proc.send_signal(signal.SIGTERM)
+            try:
+                proc.wait(timeout=_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=_TIMEOUT)
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                stream.close()
+
+
+def _base_args(tmp: Path, *extra: str) -> list[str]:
+    return ["--docs-root", str(tmp / "docs"), "--state-dir", str(tmp / "state"), "--cache-dir", str(tmp / "cache"),
+            "--port", "0", "--sessions-root", str(tmp / "projects"), *extra]
+
+
+async def _fetch(url: str, *, method: str = "GET", body: bytes | None = None, headers: dict | None = None,
+                 follow: bool = False):
+    client = AsyncHTTPClient(force_instance=True)
+    try:
+        return await client.fetch(HTTPRequest(url, method=method, body=body, headers=headers or {},
+                                              follow_redirects=follow, request_timeout=_TIMEOUT), raise_error=False)
+    finally:
+        client.close()
+
+
+async def _read_frames(sock, predicate, *, timeout: float = _TIMEOUT) -> list:
+    frames: list = []
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        msg = await asyncio.wait_for(sock.read_message(), max(0.05, deadline - time.monotonic()))
+        if msg is None:
+            break
+        frames.append(json.loads(msg))
+        if predicate(frames):
+            return frames
+    raise AssertionError(f"predicate never satisfied; frames={frames!r}")
+
+
+async def _close_ws(sock) -> None:
+    """Close a client WebSocket and wait for the close handshake so no socket is left to the GC."""
+    sock.close()
+    deadline = time.monotonic() + _TIMEOUT
+    while time.monotonic() < deadline:
+        if await asyncio.wait_for(sock.read_message(), _TIMEOUT) is None:
+            return
+
+
+def _tmux(socket: str, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run([_TMUX, "-L", socket, *args], capture_output=True, text=True, timeout=10)
+
+
+def _write_fake_claude_select(path: Path) -> Path:
+    path.write_text(
+        "#!/bin/sh\n"
+        "# Test double for the claude-select launcher: record env, then attach like the real one.\n"
+        'role="${1:-main}"\n'
+        'env | grep -E "^(CLAUDE_SELECT_|TMUX_CLIENT_FEATURES=|COLORTERM=|TERM=)" | sort > "$FAKE_LOG_DIR/env-$role"\n'
+        f'T="{_TMUX}"\n'
+        'if [ "$role" = "--shell" ]; then\n'
+        '  "$T" -L "$CLAUDE_SELECT_TMUX_SOCK" -f /dev/null has-session -t =shell 2>/dev/null || '
+        '"$T" -L "$CLAUDE_SELECT_TMUX_SOCK" -f /dev/null new-session -d -s shell /bin/sh\n'
+        '  exec "$T" -L "$CLAUDE_SELECT_TMUX_SOCK" attach-session -t =shell\n'
+        "fi\n"
+        'exec "$T" -L "$CLAUDE_SELECT_TMUX_SOCK" -f /dev/null new-session -A -D -s code /bin/sh\n',
+        encoding="utf-8",
+    )
+    path.chmod(0o755)
+    return path
+
+
+def _clients(socket: str) -> dict[str, int]:
+    out = _tmux(socket, "list-clients", "-F", "#{session_name} #{client_pid}").stdout
+    return {line.split()[0]: int(line.split()[1]) for line in out.splitlines() if len(line.split()) == 2}
+
+
+def test_real_process_attaches_claude_select_and_shell_and_delivers_signed_panel(tmp_path: Path) -> None:
+    """python -m mpworkspace --use-tmux: /ws runs claude-select (code), /ws/sys runs claude-select --shell."""
+    real = tmp_path.resolve()
+    socket = f"mp-test-{secrets.token_hex(4)}"
+    logs = real / "logs"
+    logs.mkdir()
+    fake = _write_fake_claude_select(real / "claude-select")
+    args = _base_args(real, "--use-tmux", "--tmux-socket", socket, "--claude-select", str(fake))
+    try:
+        with _server(args, env={"FAKE_LOG_DIR": str(logs)}) as (proc, urls):
+            base = urls["listening"]
+            port = int(base.rsplit(":", 1)[1])
+            ws_base = base.replace("http://", "ws://")
+            origin = {"Origin": base}
+
+            async def run() -> None:
+                main = await websocket_connect(HTTPRequest(ws_base + "/ws", headers=origin, connect_timeout=_TIMEOUT))
+                frames = await _read_frames(main, lambda f: bool(f))
+                assert frames[0] == ["setup", {}]
+                deadline = time.monotonic() + _TIMEOUT
+                while "code" not in _clients(socket) and time.monotonic() < deadline:
+                    await asyncio.sleep(0.05)
+                code_pid = _clients(socket)["code"]
+                await main.write_message(json.dumps(["stdin", "echo WS-MARKER-$((40+2))\r"]))
+                await _read_frames(main, lambda f: any(x[0] == "stdout" and "WS-MARKER-42" in x[1] for x in f))
+
+                sys_sock = await websocket_connect(HTTPRequest(ws_base + "/ws/sys", headers=origin,
+                                                               connect_timeout=_TIMEOUT))
+                assert (await _read_frames(sys_sock, lambda f: bool(f)))[0] == ["setup", {}]
+                deadline = time.monotonic() + _TIMEOUT
+                while "shell" not in _clients(socket) and time.monotonic() < deadline:
+                    await asyncio.sleep(0.05)
+                shell_pid = _clients(socket)["shell"]
+                assert shell_pid != code_pid
+
+                main_env = (logs / "env-main").read_text().splitlines()
+                key_path = real / "state" / "systerm-panel.key"
+                assert "CLAUDE_SELECT_CLIENT_ROLE=web-main" in main_env
+                assert f"CLAUDE_SELECT_WEB_URL=http://127.0.0.1:{port}" in main_env
+                assert f"CLAUDE_SELECT_WEB_KEY={key_path}" in main_env
+                assert f"CLAUDE_SELECT_TMUX_SOCK={socket}" in main_env
+                assert "TERM=xterm" in main_env
+                assert "TMUX_CLIENT_FEATURES=hyperlinks" in main_env
+                assert not any(line.startswith("CLAUDE_SELECT_NATIVE_SELECTION=") for line in main_env)
+                sys_env = (logs / "env---shell").read_text().splitlines()
+                assert "CLAUDE_SELECT_CLIENT_ROLE=web-split" in sys_env
+                assert "CLAUDE_SELECT_NATIVE_SELECTION=1" in sys_env
+                assert "TERM=xterm-256color" in sys_env
+                assert "COLORTERM=truecolor" in sys_env
+
+                # Systerm panel: signed exactly like legacy claude-select, key created 0600 by the server.
+                assert stat.S_IMODE(key_path.stat().st_mode) == 0o600
+                key = key_path.read_text(encoding="ascii").strip().encode("ascii")
+                assert len(key) == 64
+                body, headers = legacy_sign(key, "toggle", code_pid)
+                reply = await _fetch(base + "/api/systerm/panel", method="POST", body=body, headers=headers)
+                assert (reply.code, json.loads(reply.body)) == (200, {"ok": True, "delivered": 1})
+                panel = await _read_frames(main, lambda f: any(x[0] == "panel" for x in f))
+                assert [x for x in panel if x[0] == "panel"][0][:2] == ["panel", "toggle"]
+                replay = await _fetch(base + "/api/systerm/panel", method="POST", body=body, headers=headers)
+                assert (replay.code, json.loads(replay.body)["error"]) == (403, "replayed")
+                body, headers = legacy_sign(key, "open", shell_pid)
+                split = await _fetch(base + "/api/systerm/panel", method="POST", body=body, headers=headers)
+                assert (split.code, json.loads(split.body)["error"]) == (400, "split_can_only_close")
+                body, headers = legacy_sign(key, "close", shell_pid)
+                closed = await _fetch(base + "/api/systerm/panel", method="POST", body=body, headers=headers)
+                assert json.loads(closed.body) == {"ok": True, "delivered": 1}
+                body, headers = legacy_sign(key, "open", os.getpid())
+                stranger = await _fetch(base + "/api/systerm/panel", method="POST", body=body, headers=headers)
+                assert (stranger.code, json.loads(stranger.body)["error"]) == (404, "not_this_page")
+                body, headers = legacy_sign(b"x" * 64, "open", code_pid)
+                forged = await _fetch(base + "/api/systerm/panel", method="POST", body=body, headers=headers)
+                assert (forged.code, json.loads(forged.body)["error"]) == (403, "signature_invalid")
+                body, headers = legacy_sign(key, "open", code_pid, ts=str(int(time.time()) - 120))
+                stale = await _fetch(base + "/api/systerm/panel", method="POST", body=body, headers=headers)
+                assert json.loads(stale.body)["error"] == "signature_invalid"
+                body, headers = legacy_sign(key, "open", code_pid)
+                browser = await _fetch(base + "/api/systerm/panel", method="POST", body=body,
+                                       headers={**headers, "X-Forwarded-For": "100.64.0.9"})
+                assert (browser.code, json.loads(browser.body)["error"]) == (403, "host_gate_closed")
+                body, headers = legacy_sign(key, "open", code_pid)
+                via_serve = await _fetch(urls["serve-entrance"] + "/api/systerm/panel", method="POST", body=body,
+                                         headers={**headers, "Tailscale-User-Login": "user@example.invalid"})
+                assert (via_serve.code, json.loads(via_serve.body)["error"]) == (403, "host_gate_closed")
+
+                windows = await _fetch(base + "/api/tmux/windows")
+                assert json.loads(windows.body)["ok"] is True
+                assert json.loads(windows.body)["ws"][0]["i"] == 0
+                deadline = time.monotonic() + _TIMEOUT
+                bell = ""
+                while time.monotonic() < deadline:
+                    bell = _tmux(socket, "show-options", "-gqv", "@mp_bell_url").stdout.strip()
+                    if bell:
+                        break
+                    await asyncio.sleep(0.1)
+                assert bell == f"http://127.0.0.1:{port}/api/push/bell"
+                await _close_ws(main)
+                await _close_ws(sys_sock)
+
+            asyncio.run(run())
+            proc.send_signal(signal.SIGTERM)
+            assert proc.wait(timeout=_TIMEOUT) == 0
+        # A restart closes only the PTY clients; tmux sessions survive for the next server.
+        assert _tmux(socket, "has-session", "-t", "=code").returncode == 0
+        assert _tmux(socket, "has-session", "-t", "=shell").returncode == 0
+    finally:
+        _tmux(socket, "kill-server")
+
+
+def test_auth_password_loopback_serve_identity_and_persistent_cookie_secret(tmp_path: Path) -> None:
+    real = tmp_path.resolve()
+    (real / "state").mkdir(parents=True)
+    pw_file = real / "state" / "password"
+    done = subprocess.run([sys.executable, "-m", "mpworkspace", "passwd", "--password-file", str(pw_file),
+                           "--password-stdin"], input="hunter2-correct\n", capture_output=True, text=True,
+                          env=_env(), timeout=_TIMEOUT)
+    assert done.returncode == 0, done.stderr
+    assert "hunter2" not in done.stdout + done.stderr
+    assert stat.S_IMODE(pw_file.stat().st_mode) == 0o600
+    assert read_password_file(pw_file).startswith("scrypt:")
+
+    missing = subprocess.run([sys.executable, "-m", "mpworkspace", *_base_args(real, "--no-pty", "--password-file",
+                              str(real / "absent"))], capture_output=True, text=True, env=_env(), timeout=_TIMEOUT)
+    assert missing.returncode == 1 and "refusing to start" in missing.stderr
+
+    strict = _base_args(real, "--no-pty", "--no-background", "--password-file", str(pw_file), "--require-password")
+    with _server(strict) as (_, urls):
+        base, serve = urls["listening"], urls["serve-entrance"]
+
+        async def strict_checks() -> str:
+            anon = await _fetch(base + "/api/version")
+            assert anon.code == 401 and anon.headers["WWW-Authenticate"] == 'Basic realm="Workspace"'
+            nav = await _fetch(base + "/", headers={"Sec-Fetch-Mode": "navigate", "Sec-Fetch-Site": "none"})
+            assert nav.code == 302 and nav.headers["Location"] == "/login?next=%2F"
+            form = {"Content-Type": "application/x-www-form-urlencoded", **_FETCH}
+            started = time.monotonic()
+            wrong = await _fetch(base + "/login", method="POST", headers=form,
+                                 body=urlencode({"password": "nope", "next": "/x"}).encode())
+            assert wrong.code == 401 and time.monotonic() - started >= 0.9
+            good = await _fetch(base + "/login", method="POST", headers=form,
+                                body=urlencode({"password": "hunter2-correct", "next": "/x"}).encode())
+            assert good.code == 302 and good.headers["Location"] == "/x"
+            cookie = good.headers["Set-Cookie"].split(";", 1)[0]
+            assert cookie.startswith("workspace_user=")
+            assert (await _fetch(base + "/api/version", headers={"Cookie": cookie})).code == 200
+            basic = {"Authorization": "Basic " + __import__("base64").b64encode(b"workspace:hunter2-correct").decode()}
+            via_basic = await _fetch(base + "/api/version", headers=basic)
+            assert via_basic.code == 200 and "workspace_user=" in via_basic.headers.get("Set-Cookie", "")
+            # Serve entrance: only the tailscale stamp counts; a missing stamp never falls back to loopback.
+            assert (await _fetch(serve + "/api/version")).code == 401
+            stamped = await _fetch(serve + "/api/version", headers={"Tailscale-User-Login": "user@example.invalid"})
+            assert stamped.code == 200
+            out = await _fetch(serve + "/api/version", headers={"Tailscale-User-Login": "user@example.invalid",
+                                                                  "Cookie": "workspace_signedout=1"})
+            assert out.code == 401
+            # The forged stamp on the main listener grants nothing.
+            forged = await _fetch(base + "/api/version", headers={"Tailscale-User-Login": "user@example.invalid"})
+            assert forged.code == 401
+            return cookie
+
+        cookie = asyncio.run(strict_checks())
+    secret_file = real / "state" / "cookie-secret"
+    assert stat.S_IMODE(secret_file.stat().st_mode) == 0o600
+    with _server(strict) as (_, urls):
+        restarted = asyncio.run(_fetch(urls["listening"] + "/api/version", headers={"Cookie": cookie}))
+        assert restarted.code == 200, "cookie secret must survive a restart"
+
+    relaxed = _base_args(real, "--no-pty", "--no-background", "--password-file", str(pw_file))
+    with _server(relaxed) as (_, urls):
+        async def relaxed_checks() -> None:
+            assert (await _fetch(urls["listening"] + "/api/version")).code == 200
+            signed_out = await _fetch(urls["listening"] + "/api/version", headers={"Cookie": "workspace_signedout=1"})
+            assert signed_out.code == 401
+            assert (await _fetch(urls["serve-entrance"] + "/api/version")).code == 401
+            logout = await _fetch(urls["listening"] + "/logout", headers=_FETCH)
+            assert logout.code == 302 and "workspace_signedout=1" in logout.headers.get_list("Set-Cookie")[-1]
+
+        asyncio.run(relaxed_checks())
+
+
+def test_password_records_and_cookie_secret_store(tmp_path: Path) -> None:
+    record = encode_password_record("s3cret")
+    assert verify_password_record(record, "s3cret") and not verify_password_record(record, "S3cret")
+    argon2 = pytest.importorskip("argon2")
+    legacy = "argon2:" + argon2.PasswordHasher(time_cost=1, memory_cost=1024).hash("legacy-pass")
+    assert verify_password_record(legacy, "legacy-pass") and not verify_password_record(legacy, "other")
+    # Pre-existing legacy non-world-writable password files load cleanly and tighten to 0600.
+    legacy_mode = tmp_path / "legacy_mode"
+    legacy_mode.write_text(record + "\n")
+    legacy_mode.chmod(0o644)
+    assert read_password_file(legacy_mode) == record
+    assert (legacy_mode.stat().st_mode & 0o777) == 0o600
+    # World-writable credential files still fail closed.
+    world_writable = tmp_path / "world_writable"
+    world_writable.write_text(record + "\n")
+    world_writable.chmod(0o666)
+    with pytest.raises(PermissionError):
+        read_password_file(world_writable)
+    first = load_or_create_cookie_secret(tmp_path / "secret")
+    assert len(first) >= 32 and load_or_create_cookie_secret(tmp_path / "secret") == first
+    config = WorkspaceConfig(docs_root=tmp_path, state_dir=tmp_path, cache_dir=tmp_path, cookie_secret=first)
+    value = SessionAuth(config).issue_cookie_value()
+    assert SessionAuth(config).verify_cookie_value(value)
+    other = config.model_copy(update={"cookie_secret": "y" * 64})
+    assert not SessionAuth(other).verify_cookie_value(value)
+
+
+def _make_config(tmp_path: Path, **kwargs) -> WorkspaceConfig:
+    docs = tmp_path / "docs"
+    docs.mkdir(exist_ok=True)
+    return WorkspaceConfig(docs_root=docs, state_dir=tmp_path / "state", cache_dir=tmp_path / "cache",
+                           allowed_origins={"http://127.0.0.1:1"}, tmux_socket=f"mp-test-{tmp_path.name[:8]}",
+                           **kwargs)
+
+
+class _Serve:
+    def __init__(self, app: web.Application) -> None:
+        self.app = app
+
+    async def __aenter__(self):
+        self.sockets = bind_sockets(0, address="127.0.0.1")
+        self.server = HTTPServer(self.app, max_body_size=2 * 1024**3 + 1024**2, max_buffer_size=64 * 1024**2)
+        self.server.add_sockets(self.sockets)
+        return f"http://127.0.0.1:{self.sockets[0].getsockname()[1]}"
+
+    async def __aexit__(self, *exc) -> None:
+        self.server.stop()
+        await asyncio.wait_for(self.server.close_all_connections(), _TIMEOUT)
+        close_workspace_app(self.app)
+
+
+class _BufferingUpload(BaseHandler):
+    """Negative control: buffers the whole body in memory (the defect the streaming route avoids)."""
+
+    _body_limit = 200 * 1024**2
+
+    async def post(self) -> None:
+        self.write({"bytes": len(bytes(self._body))})
+
+
+async def _curl_upload(url: str, source: Path) -> dict:
+    proc = await asyncio.create_subprocess_exec(
+        "/usr/bin/curl", "-sS", "--noproxy", "*", "-X", "POST", "-H", "Sec-Fetch-Site: same-origin",
+        "-H", "Content-Type: application/octet-stream", "--data-binary", f"@{source}", url,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    out, err = await asyncio.wait_for(proc.communicate(), 120)
+    assert proc.returncode == 0, err
+    return json.loads(out)
+
+
+def test_100mb_upload_streams_to_disk_and_range_etag_autorename(tmp_path: Path) -> None:
+    config = _make_config(tmp_path)
+    source = tmp_path / "payload.bin"
+    block = os.urandom(1024 * 1024)
+    with open(source, "wb") as handle:
+        for _ in range(100):
+            handle.write(block)
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    app = create_workspace_app(config)
+    app.add_handlers(r".*", [(r"/test/buffered", _BufferingUpload)])
+
+    async def run() -> None:
+        async with _Serve(app) as base:
+            tracemalloc.start()
+            try:
+                tracemalloc.reset_peak()
+                receipt = await _curl_upload(base + "/api/upload?" + urlencode({"path": "", "name": "big.bin"}), source)
+                streamed_peak = tracemalloc.get_traced_memory()[1]
+                tracemalloc.reset_peak()
+                buffered = await _curl_upload(base + "/test/buffered", source)
+                buffered_peak = tracemalloc.get_traced_memory()[1]
+            finally:
+                tracemalloc.stop()
+            assert receipt == {"ok": True, "name": "big.bin", "rel": "big.bin", "bytes": 100 * 1024**2,
+                               "renamed": False}
+            assert buffered["bytes"] == 100 * 1024**2
+            assert streamed_peak < 32 * 1024**2, streamed_peak
+            assert buffered_peak > 100 * 1024**2, "negative control: the instrument must see buffering"
+            on_disk = config.docs_root / "big.bin"
+            assert hashlib.sha256(on_disk.read_bytes()).hexdigest() == digest
+            assert not [p for p in config.docs_root.iterdir() if ".part-" in p.name]
+
+            small = tmp_path / "small.pdf"
+            small.write_bytes(b"0123456789abcdefghij")
+            second = await _curl_upload(base + "/api/upload?" + urlencode({"path": "", "name": "big.bin"}), small)
+            assert second["name"] == "big (2).bin" and second["renamed"] is True
+            third = await _curl_upload(base + "/api/upload?" + urlencode({"path": "", "name": "big.bin"}), small)
+            assert third["name"] == "big (3).bin"
+            assert hashlib.sha256(on_disk.read_bytes()).hexdigest() == digest, "never overwrite"
+
+            await _curl_upload(base + "/api/upload?" + urlencode({"path": "", "name": "doc.pdf"}), small)
+            url = base + "/api/file?path=doc.pdf"
+            full = await _fetch(url)
+            info = (config.docs_root / "doc.pdf").stat()
+            etag = f'"{info.st_mtime_ns}-{info.st_size}"'
+            assert full.code == 200 and full.headers["ETag"] == etag
+            assert full.headers["Content-Type"] == "application/pdf"
+            assert full.headers["Content-Disposition"] == "inline"
+            assert full.headers["Accept-Ranges"] == "bytes"
+            assert full.headers["X-Doc-Ver"] == f"{info.st_mtime_ns}-{info.st_size}"
+            for header, expected, content_range in (("bytes=0-9", b"0123456789", "bytes 0-9/20"),
+                                                    ("bytes=10-", b"abcdefghij", "bytes 10-19/20"),
+                                                    ("bytes=-5", b"fghij", "bytes 15-19/20")):
+                part = await _fetch(url, headers={"Range": header})
+                assert (part.code, part.body, part.headers["Content-Range"]) == (206, expected, content_range)
+            bad = await _fetch(url, headers={"Range": "bytes=50-60"})
+            assert bad.code == 416 and bad.headers["Content-Range"] == "bytes */20"
+            multi = await _fetch(url, headers={"Range": "bytes=0-1,4-5"})
+            assert multi.code == 200 and multi.body == small.read_bytes()
+            assert (await _fetch(url, headers={"If-None-Match": etag})).code == 304
+            assert (await _fetch(url, headers={"If-None-Match": "W/" + etag})).code == 304
+            (config.docs_root / "naïve résumé.bin").write_bytes(b"\x00\x01")
+            dl = await _fetch(base + "/api/file?" + urlencode({"path": "naïve résumé.bin", "dl": "1"}))
+            assert dl.headers["Content-Disposition"] == (
+                "attachment; filename=\"na_ve r_sum_.bin\"; filename*=UTF-8''na%C3%AFve%20r%C3%A9sum%C3%A9.bin")
+            (config.docs_root / "pic.svg").write_text("<svg xmlns='http://www.w3.org/2000/svg'/>")
+            svg = await _fetch(base + "/api/file?path=pic.svg")
+            assert svg.headers["Content-Security-Policy"].startswith("sandbox; default-src 'none'")
+            stat_reply = json.loads((await _fetch(base + "/api/file?path=doc.pdf&stat=1")).body)
+            assert stat_reply["ver"] == f"{info.st_mtime_ns}-{info.st_size}"
+
+    asyncio.run(run())
+
+
+def test_byte_range_parser_negative_controls() -> None:
+    assert parse_byte_range("bytes=0-0", 1) == (0, 0)
+    assert parse_byte_range("bytes=5-1", 10) == "invalid"
+    assert parse_byte_range("bytes=10-", 10) == "invalid"
+    assert parse_byte_range("bytes=-0", 10) == "invalid"
+    assert parse_byte_range("bytes=0-999", 10) == (0, 9)
+    assert parse_byte_range("items=0-1", 10) is None
+
+
+def test_list_folders_and_unauthenticated_upload(tmp_path: Path) -> None:
+    config = _make_config(tmp_path)
+    docs = config.docs_root
+    (docs / "b.txt").write_text("bb")
+    (docs / ".hidden").write_text("x")
+    (docs / "sub").mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (docs / "escape").symlink_to(outside, target_is_directory=True)
+
+    async def run() -> None:
+        async with _Serve(create_workspace_app(config)) as base:
+            listing = json.loads((await _fetch(base + "/api/list?sort=name")).body)
+            assert listing["path"] == "" and [e["name"] for e in listing["entries"]] == ["escape", "sub", "b.txt"]
+            assert (await _fetch(base + "/api/list?path=../")).code == 403
+            assert json.loads((await _fetch(base + "/api/list?path=b.txt")).body) == {"error": "forbidden"}
+            post = {"Content-Type": "application/json", **_FETCH}
+            created = await _fetch(base + "/api/folders", method="POST", headers=post,
+                                   body=json.dumps({"rel": "sub", "name": "new"}).encode())
+            assert (created.code, json.loads(created.body)) == (201, {"ok": True, "rel": "sub/new"})
+            for body, status, why in (({"rel": "sub", "name": "new"}, 409, "exists"),
+                                      ({"rel": "", "name": "a$b"}, 400, "bad_name"),
+                                      ({"rel": "../x", "name": "n"}, 400, "bad_parent"),
+                                      ({"rel": "escape", "name": "n"}, 403, "outside_root"),
+                                      ({"rel": "", "name": "n", "x": 1}, 400, "bad_params")):
+                reply = await _fetch(base + "/api/folders", method="POST", headers=post, body=json.dumps(body).encode())
+                assert (reply.code, json.loads(reply.body)) == (status, {"ok": False, "why": why}), body
+            cross = await _fetch(base + "/api/folders", method="POST", body=b"{}",
+                                 headers={"Content-Type": "application/json", "Sec-Fetch-Site": "cross-site"})
+            assert cross.code == 403
+            assert not (outside / "n").exists()
+
+        strict = config.model_copy(update={"require_password": True, "cookie_secret": "s" * 64})
+        async with _Serve(create_workspace_app(strict)) as base:
+            denied = await _fetch(base + "/api/upload?path=&name=evil.txt", method="POST", body=b"x" * 4096,
+                                  headers=_FETCH)
+            assert denied.code == 401
+            assert not (docs / "evil.txt").exists()
+            assert not [p for p in docs.iterdir() if ".part-" in p.name]
+
+    asyncio.run(run())
+
+
+def test_serve_map_compute_apply_and_cli(tmp_path: Path) -> None:
+    mappings = compute_serve_map(8850, default_subport_specs())
+    assert [(m.name, m.public_port, m.local_port) for m in mappings] == [
+        ("workspace", 8850, 8853), ("bifrost", 8851, 8854), ("cpa", 8852, 8855), ("code", 8856, 8859),
+        ("a2a", 8857, 8860)]
+    calls: list[list[str]] = []
+    results = apply_serve_map(mappings, "/fake/tailscale", runner=lambda argv: (calls.append(list(argv)),
+                                                                                _proc_ok(argv))[1])
+    assert all(ok for _, ok, _ in results)
+    assert calls[0] == ["/fake/tailscale", "serve", "--bg", "--https=8850", "http://127.0.0.1:8853"]
+    fake = tmp_path / "tailscale"
+    log = tmp_path / "ts.log"
+    fake.write_text(f'#!/bin/sh\necho "$@" >> "{log}"\n')
+    fake.chmod(0o755)
+    done = subprocess.run([sys.executable, "-m", "mpworkspace", "serve-map", "--port", "8850", "--apply",
+                           "--tailscale-bin", str(fake)], capture_output=True, text=True, env=_env(), timeout=_TIMEOUT)
+    assert done.returncode == 0, done.stderr
+    assert log.read_text().splitlines()[-1] == "serve --bg --https=8857 http://127.0.0.1:8860"
+    with pytest.raises(ValueError):
+        compute_serve_map(8850, default_subport_specs(), serve_offset=1)  # collides with the bifrost port
+
+
+def test_background_jobs_caps_isolation_and_bell_url(tmp_path: Path) -> None:
+    cache = tmp_path / "cache"
+    conversions = ArtifactCache(cache, "conversions")
+    for index in range(3):
+        conversions.publish(f"k{index}", b"x" * 1024)
+        time.sleep(0.01)
+    evicted = sweep_derivative_caches(cache, artifact_caps=(("conversions", 2048), ("figures", 1)))
+    assert evicted == {"conversions": 1}, "absent namespaces are skipped, never created"
+    assert conversions.lookup("k0") is None and conversions.lookup("k2") is not None
+    assert not (cache / "figures").exists()
+
+    class _JobBundle:
+        name = "documents"
+
+        def __init__(self) -> None:
+            self.seen = None
+
+        def background_jobs(self, config):
+            self.seen = config
+            return [BackgroundJob("documents-maintenance", lambda: None, interval_s=60.0)]
+
+    provider = _JobBundle()
+    cfg = WorkspaceConfig(docs_root=tmp_path, state_dir=tmp_path, cache_dir=cache)
+    jobs = core_background_jobs(config=cfg, bundles=[provider], tmux_socket="mp-test-x",
+                                bell_url="http://127.0.0.1:1/api/push/bell")
+    assert [job.name for job in jobs] == ["cache-sweeper", "tmux-bell-url", "documents-maintenance"]
+    assert provider.seen is cfg
+
+    async def run() -> dict:
+        pool = WorkPool()
+        logged: list[str] = []
+        loops = BackgroundLoops(pool, log=logged.append)
+        ran: list[str] = []
+        loops.add(BackgroundJob("broken", lambda: 1 / 0))
+        loops.add(BackgroundJob("healthy", lambda: ran.append("ok"), interval_s=0.05))
+        with pytest.raises(ValueError):
+            loops.add(BackgroundJob("healthy", lambda: None))
+        loops.start()
+        await asyncio.sleep(0.3)
+        await loops.stop()
+        pool.shutdown()
+        assert any("broken failed: ZeroDivisionError" in line for line in logged)
+        assert len(ran) >= 2
+        return loops.status()
+
+    status = asyncio.run(run())
+    assert status["broken"]["failures"] == 1 and status["broken"]["last_error"].startswith("ZeroDivisionError")
+
+    socket = f"mp-test-{secrets.token_hex(4)}"
+    with pytest.raises(RuntimeError):
+        assert_tmux_bell_url(socket, "http://127.0.0.1:9/api/push/bell", tmux_bin=_TMUX)  # no server yet
+    subprocess.run([_TMUX, "-L", socket, "-f", "/dev/null", "new-session", "-d", "-s", "code", "/bin/sh"],
+                   check=True, timeout=10, env=_env())
+    try:
+        url = "http://127.0.0.1:18850/api/push/bell"
+        assert assert_tmux_bell_url(socket, url, tmux_bin=_TMUX) is True
+        assert assert_tmux_bell_url(socket, url, tmux_bin=_TMUX) is False
+        assert _tmux(socket, "show-options", "-gqv", "@mp_bell_url").stdout.strip() == url
+        with pytest.raises(ValueError):
+            assert_tmux_bell_url(socket, "http://evil.example.invalid/x", tmux_bin=_TMUX)
+    finally:
+        _tmux(socket, "kill-server")
+
+
+class _FakeBundle:
+    """Captures the settings a bundle factory receives through WorkspaceConfig.bundle_settings."""
+
+    name = "documents"
+    seen: dict = {}
+
+    @classmethod
+    def from_workspace_config(cls, config):
+        cls.seen = dict(getattr(config, "bundle_settings", {}).get("documents", {}))
+        return cls()
+
+    def routes(self, context):
+        return []
+
+    def close(self) -> None:
+        return None
+
+
+def test_bundle_settings_reach_factories_and_bad_files_refuse_start(tmp_path: Path, monkeypatch) -> None:
+    yaml_file = tmp_path / "bundles.yaml"
+    yaml_file.write_text("documents:\n  translate_model: translate\n  limits: {pages: 3}\n", encoding="utf-8")
+    args = main_mod.build_arg_parser().parse_args(_base_args(tmp_path, "--no-pty", "--bundle-settings",
+                                                             str(yaml_file)))
+    config = main_mod.build_config(args)
+    assert config.bundle_settings == {"documents": {"translate_model": "translate", "limits": {"pages": 3}}}
+    monkeypatch.setitem(main_mod._BUNDLE_FACTORIES, "documents", (__name__, "_FakeBundle"))
+    loaded = main_mod.load_optional_bundles(["documents"], config)
+    assert _FakeBundle.seen == {"translate_model": "translate", "limits": {"pages": 3}}
+    assert [bundle.name for bundle in loaded] == ["documents"]
+    toml_file = tmp_path / "bundles.toml"
+    toml_file.write_text('[voice]\nmodel = "x"\n', encoding="utf-8")
+    assert main_mod.load_bundle_settings(toml_file) == {"voice": {"model": "x"}}
+    bad = tmp_path / "bad.json"
+    bad.write_text(json.dumps({"no-such-bundle": {}}), encoding="utf-8")
+    refused = subprocess.run([sys.executable, "-m", "mpworkspace", *_base_args(tmp_path, "--no-pty",
+                              "--bundle-settings", str(bad))], capture_output=True, text=True, env=_env(),
+                             timeout=_TIMEOUT)
+    assert refused.returncode == 1 and "unknown bundle" in refused.stderr
+
+
+def _sessions_fixture(tmp_path: Path, docs: Path) -> Path:
+    projects = tmp_path / "projects"
+    project = docs / "My Project"
+    project.mkdir(parents=True)
+    store = projects / mangle_project_dir(str(project.resolve()))
+    store.mkdir(parents=True)
+    (store / f"{_UUID}.jsonl").write_text(
+        json.dumps({"type": "user", "cwd": str(project.resolve())}) + "\n"
+        + json.dumps({"type": "custom-title", "customTitle": "Fix the parser"}) + "\n",
+        encoding="utf-8")
+    return projects
+
+
+def test_tmux_ops_legacy_shapes_sessions_and_reattach_without_duplicates(tmp_path: Path) -> None:
+    config = _make_config(tmp_path, claude_select=sys.executable, use_tmux=True)
+    projects = _sessions_fixture(tmp_path, config.docs_root)
+    project = str((config.docs_root / "My Project").resolve())
+    calls: list[list[str]] = []
+    windows = {"value": b""}
+
+    def runner(argv):
+        cmd = list(argv)
+        calls.append(cmd)
+        if "list-windows" in cmd:
+            fmt = cmd[-1]
+            if fmt.endswith("#{@launcher}") and "#{window_active}" in fmt:
+                return _proc_ok(cmd, b"0\t1\t0\tmenu\t\t1\n1\t0\t1\tclaude\t" + _UUID.encode() + b"\t\n")
+            return _proc_ok(cmd, windows["value"])
+        if "new-window" in cmd:
+            return _proc_ok(cmd, b"2\t@7\n" if cmd[cmd.index("-F") + 1].endswith("window_id}") else b"2\n")
+        return _proc_ok(cmd)
+
+    ops = TmuxWorkspaceOps(config, TerminalService(config), runner=runner, sessions_root=projects)
+    status, listing = ops.list_windows()
+    assert status == 200 and listing == {"ok": True, "ws": [
+        {"i": 0, "active": True, "bell": False, "name": "menu", "title": "menu", "launcher": True},
+        {"i": 1, "active": False, "bell": True, "name": "Fix the parser", "title": "Fix the parser"}]}
+    assert ops.select_window(1) == (200, {"ok": True})
+    with pytest.raises(ValueError):
+        ops.select_window(-1)
+    sessions = ops.list_sessions()["projects"]
+    assert sessions == [{"rel": "My Project", "name": "My Project", "title": "Fix the parser",
+                         "mtime": sessions[0]["mtime"], "sid": _UUID}]
+
+    windows["value"] = f"3\t{_UUID}\t{project}\tclaude\n".encode()
+    assert ops.reattach_session("My Project", _UUID) == (200, {"ok": True, "mode": "switched", "i": 3})
+    assert not any("new-window" in c for c in calls), "a live session must be switched to, never duplicated"
+    windows["value"] = f"4\t\t{project}\tMy_Project\n".encode()
+    assert ops.reattach_session("My Project", _UUID)[1]["i"] == 4
+    windows["value"] = b"0\t\t\tmenu\n"
+    status, resumed = ops.reattach_session("My Project", _UUID)
+    assert (status, resumed) == (200, {"ok": True, "mode": "resumed", "i": 2})
+    new_window = next(c for c in calls if "new-window" in c)
+    assert new_window[-1].endswith(f"--enter '{project}' resume {_UUID}")
+    assert ops.reattach_session("../etc", _UUID)[0] in (400, 403)
+    assert ops.reattach_session("My Project", "--resume")[1]["why"] == "bad_params"
+    other = config.docs_root / "Other"
+    other.mkdir()
+    assert ops.reattach_session("Other", _UUID) == (400, {"ok": False, "why": "session_project_mismatch"})
+    calls.clear()
+    status, started = ops.start_session("My Project")
+    assert (status, started) == (200, {"ok": True, "mode": "started", "i": 2})
+    assert any(c[-2:] == ["@proj", project] for c in calls if "set-option" in c)
+    (config.docs_root / 'bad"name').mkdir()
+    assert ops.start_session('bad"name') == (400, {"ok": False, "why": "unsafe_project"})
+
+
+def test_native_selection_bridge_legacy_protocol() -> None:
+    calls: list[list[str]] = []
+    rows = {"value": b""}
+
+    def runner(argv):
+        calls.append(list(argv))
+        if "list-clients" in argv:
+            return _proc_ok(argv, rows["value"])
+        return _proc_ok(argv)
+
+    bridge = NativeSelectionBridge(socket_name="mp-test-x", runner=runner)
+    drag = "\x1b[<32;5;5M"
+    assert bridge.observe_input(drag + "a") == drag + "a", "inactive until the tmux client registers"
+    rows["value"] = b"/dev/ttys009 4242\t/dev/ttys009 4242\t2\n"
+    assert bridge.find_client(4242) is True
+    assert bridge.observe_input(drag) == drag and bridge.phase == "drag"
+    assert bridge.observe_input("x") == USER971_SEQ + "x" and bridge.phase is None
+    bridge.observe_input(drag)
+    assert bridge.needs_ack()
+    written: list[str] = []
+    assert bridge.ack_release(written.append) is True
+    assert written == ["\x1b[777;972~"]
+    assert calls[-1][-2:] == ["wait-for", "cs-web-selection-4242"]
+    rows["value"] = b"/dev/ttys009 4242\t/dev/ttys001 1\t2\n"
+    assert bridge.find_client(4242) is False, "another client's registration must not activate the bridge"
+
+
+def test_replay_restores_evicted_modes_in_last_change_order(tmp_path: Path) -> None:
+    script = ("import sys,time\n"
+              "sys.stdout.write('\\x1b[?1000h\\x1b[?1002h\\x1b[?2026h\\x1b[?1003l' + 'x' * 400 + 'TAIL');"
+              "sys.stdout.flush(); time.sleep(5)\n")
+    session = PersistentPtySession([sys.executable, "-c", script], cwd=tmp_path, replay_chars=64)
+    try:
+        deadline = time.monotonic() + _TIMEOUT
+        while "TAIL" not in session.replay_snapshot() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        snapshot = session.replay_snapshot()
+        assert snapshot.startswith("\x1b[?1000h\x1b[?1002h\x1b[?1003l")
+        assert "2026" not in snapshot.split("x", 1)[0]
+    finally:
+        session.close()
+
+
+def test_pwa_static_version_and_exit_reports(tmp_path: Path) -> None:
+    static = tmp_path / "static"
+    (static / "entries").mkdir(parents=True)
+    (static / "index.html").write_text('<html><head><script src="/static/entries/main-entry.js"></script></head></html>')
+    (static / "entries" / "main-entry.js").write_text("export {};")
+    (static / "icon-192.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+    (static / "manifest.webmanifest").write_text('{"name":"Workspace"}')
+    (static / "sw.js").write_text("self.addEventListener('push', () => {});")
+    config = _make_config(tmp_path, static_dir=static, require_password=True, cookie_secret="c" * 64)
+    cookie = "workspace_user=" + SessionAuth(config).issue_cookie_value()
+
+    async def run() -> None:
+        async with _Serve(create_workspace_app(config)) as base:
+            icon = await _fetch(base + "/static/icon-192.png")
+            assert icon.code == 200 and icon.headers["Content-Type"] == "image/png"
+            manifest = await _fetch(base + "/static/manifest.webmanifest")
+            assert manifest.headers["Content-Type"].startswith("application/manifest+json")
+            worker = await _fetch(base + "/static/sw.js")
+            assert worker.headers["Service-Worker-Allowed"] == "/" and worker.headers["Cache-Control"] == "no-cache"
+            assert (await _fetch(base + "/static/entries/main-entry.js")).code == 401
+            landing = await _fetch(base + "/", headers={"Cookie": cookie})
+            assert b"window.__ASSET_V=" in landing.body and b"/static/entries/main-entry.js?v=" in landing.body
+            first = json.loads((await _fetch(base + "/api/version", headers={"Cookie": cookie})).body)["v"]
+            assert landing.body.decode().count(first) == 1
+            time.sleep(0.01)
+            (static / "entries" / "main-entry.js").write_text("export const changed = 1;")
+            await asyncio.sleep(0.6)
+            second = json.loads((await _fetch(base + "/api/version", headers={"Cookie": cookie})).body)["v"]
+            assert second != first
+            post = {"Cookie": cookie, "Content-Type": "application/json", **_FETCH}
+            for index in range(605):
+                reply = await _fetch(base + "/api/diag/exit", method="POST", headers=post,
+                                     body=json.dumps({"kind": "crash", "beats": index, "secret": "drop"}).encode())
+                assert json.loads(reply.body) == {"ok": True}
+            lines = (config.state_dir / "exits.jsonl").read_text().splitlines()
+            # Legacy trimming: past keep+100 (600) lines the log is cut to the newest 500.
+            assert len(lines) == 504 and json.loads(lines[-1])["beats"] == 604
+            assert "secret" not in lines[-1]
+
+    asyncio.run(run())
+    record = sanitize_exit_report({"file": "x" * 400, "heap_mb": 12.345, "w": True})
+    assert len(record["file"]) == 300 and record["heap_mb"] == 12.3 and "w" not in record
+
+
+def test_panel_envelope_matches_legacy_signer() -> None:
+    key = b"k" * 64
+    body, headers = legacy_sign(key, "open", 4242, ts="1700000000")
+    assert verify_panel_envelope(key, headers["X-Systerm-Panel-Ts"], headers["X-Systerm-Panel-Sig"], body,
+                                 now=1700000030)
+    assert not verify_panel_envelope(key, headers["X-Systerm-Panel-Ts"], headers["X-Systerm-Panel-Sig"], body,
+                                     now=1700000061)
+    dotted = hmac.new(key, b"1700000000." + body, hashlib.sha256).hexdigest()
+    assert not verify_panel_envelope(key, "1700000000", dotted, body, now=1700000000), "'.' separator is not legacy"
+
+
+def test_term_file_route_resolves_pane_relative_links_in_legacy_shape(tmp_path: Path) -> None:
+    config = _make_config(tmp_path, claude_select=sys.executable)
+    project = config.docs_root / "proj"
+    (project / "src").mkdir(parents=True)
+    (project / "src" / "a.py").write_text("x = 1\n")
+    secret_dir = tmp_path / "outside" / ".ssh"
+    secret_dir.mkdir(parents=True)
+    (secret_dir / "id_rsa").write_text("k")
+    terminal = TerminalService(config)
+    ops = TmuxWorkspaceOps(config, terminal, runner=lambda argv: _proc_ok(argv))
+    ops.term_link_bases = lambda: [str(project.resolve())]  # pane bases come from tmux in production
+    status, found = ops.resolve_term_link({"path": "src/a.py:12"})
+    assert (status, found) == (200, {"rel": "proj/src/a.py", "name": "a.py", "line": 12})
+    # Out-of-root file:// targets are allowed by the terminal link resolver contract.
+    status, found = ops.resolve_term_link({"uri": f"file://{(secret_dir / 'id_rsa').resolve()}"})
+    assert status == 200 and found == {"abs": str((secret_dir / "id_rsa").resolve()), "name": "id_rsa"}
+    status, found = ops.resolve_term_link({"path": "nope.py"})
+    assert status == 403 and found["detail"]
+    status, found = ops.resolve_term_link({"url": "ftp://example.invalid/a.pdf"})
+    assert status == 403 and found["detail"]
+
+
+def test_legacy_read_protocol_is_wired_on_api_read(tmp_path: Path) -> None:
+    config = _make_config(tmp_path)
+    (config.docs_root / "paper.md").write_text("# Paper\n", encoding="utf-8")
+    (config.docs_root / "copy.md").write_text("# Paper\n", encoding="utf-8")
+
+    async def run() -> None:
+        async with _Serve(create_workspace_app(config)) as base:
+            post = {"Content-Type": "application/json", **_FETCH}
+
+            async def read(body: dict) -> tuple[int, dict]:
+                reply = await _fetch(base + "/api/read", method="POST", headers=post, body=json.dumps(body).encode())
+                return reply.code, json.loads(reply.body)
+
+            status, opened = await read({"open": {"rel": "paper.md", "name": "Paper"}})
+            assert status == 200 and opened["t"] == 0 and opened["doc"]
+            status, saved = await read({"save": {"rel": "paper.md", "pos": {"y": 40}, "base": 0}})
+            assert status == 200 and saved["ok"] is True
+            status, stale = await read({"save": {"rel": "copy.md", "pos": {"y": 1}, "base": 0}})
+            assert stale["stale"] is True and stale["pos"] == {"y": 40}, "byte-identical copies share one position"
+            assert (await read({"last": True}))[1]["rel"] == "paper.md"
+            assert (await read({"close": True}))[1] == {"ok": True}
+            assert (await read({"last": True}))[1] == {"rel": None}
+            assert (await read({"save": {"rel": "paper.md"}}))[0] == 400
+
+    asyncio.run(run())

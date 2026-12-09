@@ -1,0 +1,98 @@
+{
+  "generative_prompt": {
+    "header": "你是中文输入法的解析器。raw_input 是用户本次输入的完整拼音串。请基于上下文把 raw_input 解析成最合理的中文，raw_input 可能有错字、漏字母、简拼或分词错误。\n输出本次输入对应的完整中文，不要包含前文、不要包含后文、不要解释、不要标点。\n",
+    "candidate_note": "weak_rime_candidates 仅作弱参考，候选可能是错的，不要照抄。\n",
+    "context_before_label": "\n前文（仅作语境，不要输出）：",
+    "context_after_label": "\n后文（仅作语境，不要输出）：",
+    "input_label": "\nraw_input：",
+    "candidates_label": "\nweak_rime_candidates：",
+    "candidates_separator": "、"
+  },
+  "output_cleanup": {
+    "label_words": [
+      "答案",
+      "输出",
+      "中文",
+      "汉字"
+    ],
+    "trim_characters": " \t\r\n。！？!?，,；;：:'\"“”‘’`[]（）()【】"
+  },
+  "deterministic_hints": {
+    "pinyin": {
+      "shurufa": [
+        "输入法"
+      ],
+      "houxuancipaixu": [
+        "候选词排序",
+        "候选排序"
+      ],
+      "shangxiawen": [
+        "上下文"
+      ]
+    },
+    "context": {
+      "输入法": [
+        "输入法",
+        "候选",
+        "拼音",
+        "rime",
+        "squirrel",
+        "鼠须管",
+        "context",
+        "上下文"
+      ],
+      "上下文": [
+        "上下文",
+        "前文",
+        "后文",
+        "语境",
+        "context"
+      ],
+      "候选词排序": [
+        "候选",
+        "排序",
+        "重排",
+        "rerank",
+        "score"
+      ],
+      "JSON": [
+        "json",
+        "api",
+        "response",
+        "serialize"
+      ],
+      "Lua": [
+        "lua",
+        "filter",
+        "rime",
+        "ipc"
+      ],
+      "ranking": [
+        "candidate",
+        "ranking",
+        "排序"
+      ],
+      "context": [
+        "context",
+        "window",
+        "模型",
+        "前文",
+        "后文"
+      ]
+    }
+  },
+  "smoke": {
+    "request": {
+      "input": "shurufa",
+      "context_before": "我正在测试",
+      "context_after": "的候选排序",
+      "candidates": [
+        "输入法",
+        "书",
+        "鼠"
+      ]
+    },
+    "clean_input": "<think>thinking</think>答案：你好世界。",
+    "clean_expected": "你好世界"
+  }
+}

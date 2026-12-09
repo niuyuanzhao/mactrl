@@ -1,0 +1,54 @@
+name: mactrl-graphiti
+
+# One container runs FalkorDB, FalkorDB Browser and the Graphiti MCP server (see
+# ../images/graphiti/Dockerfile). FalkorDB data stays in the data root so the existing graph
+# carries over unchanged.
+services:
+  graphiti:
+    image: ${GRAPHITI_IMAGE:-mactrl/graphiti:local}
+    build:
+      context: ../images/graphiti
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "127.0.0.1:${GRAPHITI_PORT:-8120}:8000"
+      - "127.0.0.1:${GRAPHITI_BROWSER_PORT:-13000}:3000"
+    volumes:
+      - type: bind
+        source: ${PLATFORM_DATA_ROOT:?Set PLATFORM_DATA_ROOT to your local container data root}/graphiti/data
+        target: /var/lib/falkordb/data
+      - type: bind
+        source: ${PLATFORM_DATA_ROOT:?Set PLATFORM_DATA_ROOT to your local container data root}/graphiti/logs
+        target: /var/log/graphiti
+      # Directory mount from projected data root (never from rolling Python site-packages).
+      - type: bind
+        source: ${DOCKER_DATA_ROOT:-${PLATFORM_DATA_ROOT:?Set PLATFORM_DATA_ROOT to your local container data root}}/projected/graphiti/config
+        target: /app/mcp/config
+        read_only: true
+    environment:
+      TZ: "${HOST_TZ:-UTC}"
+      BROWSER: "1"
+      FALKORDB_URI: "redis://localhost:6379"
+      FALKORDB_DATABASE: "${GRAPHITI_DATABASE:-knowledge_vault}"
+      GRAPHITI_GROUP_ID: "${GRAPHITI_GROUP_ID:-main}"
+      SEMAPHORE_LIMIT: "3"
+      CONFIG_PATH: "/app/mcp/config/config.yaml"
+      GRAPHITI_TELEMETRY_ENABLED: "false"
+      LLM__PROVIDER: "anthropic"
+      EMBEDDER__DIMENSIONS: "${GRAPHITI_EMBEDDER_DIMENSIONS:-3072}"
+      ANTHROPIC_BASE_URL: "http://host.docker.internal:${GATEWAY_PORT:-9223}"
+      ANTHROPIC_API_KEY: "local-graphiti"
+      MODEL_NAME: "${GRAPHITI_LLM_MODEL:-general-fast}"
+      OPENAI_API_KEY: "local-graphiti"
+      OPENAI_API_URL: "http://host.docker.internal:${BIFROST_PORT:-19000}/v1"
+      EMBEDDER_MODEL: "${GRAPHITI_EMBEDDER_MODEL:-gemini/gemini-embedding-2}"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD", "redis-cli", "-p", "6379", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s

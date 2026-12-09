@@ -1,0 +1,47 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mactrl-docker"
+version = "0.2.0"
+description = "Opt-in container stack reconciliation, build-input fingerprinting, and OrbStack lifecycle adapter."
+license = { text = "MIT" }
+requires-python = ">=3.12"
+dependencies = [
+    "httpx>=0.27",
+    "mactrl-core>=0.2.0,<0.3.0",
+    "pydantic>=2.0",
+    "PyYAML>=6.0",
+]
+
+[project.scripts]
+mactrl-docker = "mpcontainers.cli:main"
+docktend = "mpcontainers.cli:main"
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[tool.setuptools]
+packages = [
+    "mpcontainers",
+    "mpcontainers.assets.compose",
+    "mpcontainers.assets.images",
+    "mpcontainers.assets.images.aistudio2api",
+    "mpcontainers.assets.images.bifrost-housekeeper",
+    "mpcontainers.assets.images.graphiti",
+    "mpcontainers.assets.images.graphiti.config",
+]
+
+[tool.setuptools.package-dir]
+mpcontainers = "src/mpcontainers"
+"mpcontainers.assets.compose" = "compose"
+"mpcontainers.assets.images" = "images"
+
+[tool.setuptools.package-data]
+"mpcontainers.assets.compose" = ["*"]
+"mpcontainers.assets.images" = ["*"]
+"mpcontainers.assets.images.aistudio2api" = ["*"]
+"mpcontainers.assets.images.bifrost-housekeeper" = ["*"]
+"mpcontainers.assets.images.graphiti" = ["*", ".dockerignore"]
+"mpcontainers.assets.images.graphiti.config" = ["*"]

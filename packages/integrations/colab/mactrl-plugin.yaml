@@ -1,0 +1,100 @@
+schema_version: 2
+name: colab-multi-mcp
+package: mpcolab
+description: Google Colab remote GPU/TPU runtimes and code execution.
+requires:
+  mactrl: ">=0.2.0,<0.3.0"
+  core: ">=0.2.0,<0.3.0"
+  plugins: []
+  python:
+    - "colab-multi-mcp>=0.2.0,<0.3.0"
+    - "colab-cli-mcp>=0.1.0"
+    - "google-colab-cli>=0.8.0"
+  python_overrides:
+    - "mcp>=2.0.0,<3"
+  python_checks:
+    - "from colab_cli.client import Client"
+    - "from mpcolab.upstream import upstream_server; upstream_server()"
+vars: {}
+services:
+  - label: org.macos-platform.colab-keepalive
+    domain: gui
+    anchored: true
+    module: integrations
+    program_arguments:
+      - "{anchor}"
+      - "--once"
+      - "--"
+      - "{local_bin}/colab-keepalive"
+      - "run"
+    environment_variables:
+      HOME: "{home}"
+      LANG: en_US.UTF-8
+      PATH: "{local_bin}:{brew_prefix}/bin:{brew_prefix}/sbin:/usr/bin:/bin:/usr/sbin:/sbin"
+    start_interval: 240
+    throttle_interval: 30
+    run_at_load: true
+    plist_dir: "{home}/Library/LaunchAgents"
+phases:
+  - name: colab
+    entrypoint: mpcolab.phases:run_sync_phase
+    kind: step
+    title: Colab links and permissions
+    description: Colab links and permissions
+    argv: [colab-account, sync, --no-mcp]
+    when_installed: colab-account
+    after: [python, claude-mcp]
+    before: [node]
+    dry_run_args: [--dry-run]
+    json_args: [--json]
+  - name: colab-keepalive
+    entrypoint: mpcolab.phases:run_keepalive_phase
+    kind: step
+    title: Colab keepalive agent
+    description: Colab keepalive agent
+    argv: [colab-keepalive, sync, --profile, "{profile}"]
+    when_installed: colab-keepalive
+    after: [host, colab]
+    before: [services, restart-stale]
+    dry_run_args: [--dry-run]
+    json_args: [--json]
+commands:
+  colab:
+    argv: [colab-account]
+    when_installed: colab-account
+    description: Google Colab multi-account runtime and MCP management
+  colab-account:
+    argv: [colab-account]
+    when_installed: colab-account
+    description: Manage Google Colab account registry and SSH runtimes
+  colab-keepalive:
+    argv: [colab-keepalive]
+    when_installed: colab-keepalive
+    description: Manage Google Colab runtime keepalive LaunchAgent
+cli:
+  binary: colab-account
+  module: mpcolab.account_cli
+  commands:
+    - name: colab
+      entrypoint: mpcolab.commands:macctl_command
+    - name: colab-account
+      entrypoint: mpcolab.commands:macctl_command
+    - name: colab-keepalive
+      entrypoint: mpcolab.commands:macctl_command
+inventory: []
+mcp_servers:
+  colab:
+    type: stdio
+    command: colab-multi-mcp
+    args: []
+    env: {}
+    purpose: Google Colab remote GPU/TPU runtimes and code execution.
+claude_settings_fragment:
+  owner: colab
+  title: Google Colab managed MCP
+  permissions:
+    allow:
+      - "mcp__colab__*"
+uninstall:
+  - [colab-account, uninstall]
+  - [colab-keepalive, uninstall]

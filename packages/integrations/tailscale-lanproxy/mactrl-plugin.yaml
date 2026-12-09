@@ -1,0 +1,111 @@
+schema_version: 2
+name: tailscale-lanproxy
+package: tailscale_lanproxy.network_daemons
+description: Userspace tailscaled SOCKS5 daemon, loopback LANProxy forwarder, and SSH client/sshd helpers.
+requires:
+  mactrl: ">=0.2.0,<0.3.0"
+  core: ">=0.2.0,<0.3.0"
+  plugins: []
+  brew_formulae:
+    - tailscale
+  python:
+    - "tailscale-lanproxy>=0.2.0,<0.3.0"
+vars:
+  port: "8899"
+  socks_host: "127.0.0.1"
+  socks_port: "1055"
+  aliases_file: "{profile_dir}/../host/lanproxy-aliases.json"
+services:
+  - label: org.macos-platform.lanproxy
+    domain: gui
+    anchored: true
+    module: lanproxy
+    program_arguments:
+      - "{anchor}"
+      - "--"
+      - "{python}"
+      - "-I"
+      - "-B"
+      - "-m"
+      - "tailscale_lanproxy.socks_forward"
+      - "--port={vars.port}"
+      - "--socks-host={vars.socks_host}"
+      - "--socks-port={vars.socks_port}"
+      - "--aliases-file={vars.aliases_file}"
+    keep_alive: true
+    stdout_path: /tmp/socks-webforward.log
+    stderr_path: /tmp/socks-webforward.err
+    plist_dir: "{home}/Library/LaunchAgents"
+phases:
+  - name: tailscale
+    entrypoint: tailscale_lanproxy.network_daemons:tailscale_command
+    kind: probe
+    title: Userspace tailscaled SOCKS5 daemon
+    description: Userspace tailscaled SOCKS5 daemon and SSH Include
+    argv: [tailscale-lanproxy, --config, "{profile}", tailscale, --check]
+    when_installed: tailscale-lanproxy
+    after: [tmux, vpnbox-check]
+    before: [model-drift, host]
+    dry_run_args: [--dry-run]
+    json_args: [--json]
+  - name: lanproxy
+    entrypoint: tailscale_lanproxy.network_daemons:lanproxy_command
+    kind: step
+    title: Loopback LANProxy SOCKS5 forwarder
+    description: Loopback subdomain HTTP/WebSocket SOCKS5 forwarder agent
+    argv: [tailscale-lanproxy, --config, "{profile}", lanproxy]
+    when_installed: tailscale-lanproxy
+    after: [host, tmux, tailscale, rime]
+    before: [services, restart-stale]
+    dry_run_args: [--dry-run]
+    json_args: [--json]
+  - name: ssh
+    entrypoint: tailscale_lanproxy.network_daemons:ssh_command
+    kind: step
+    title: SSH client Include
+    description: Managed ~/.ssh/config Include block; retired blocks are replaced
+    argv: [tailscale-lanproxy, --config, "{profile}", ssh, --client-only]
+    when_installed: tailscale-lanproxy
+    after: [tmux, tailscale]
+    before: [model-drift, host, ssh-sshd]
+    dry_run_args: [--dry-run]
+    json_args: [--json]
+  - name: ssh-sshd
+    entrypoint: tailscale_lanproxy.network_daemons:ssh_command
+    kind: probe
+    title: Socket-activated sshd check
+    description: sshd root install or reload runbook; read-only and never runs sudo
+    argv: [tailscale-lanproxy, --config, "{profile}", ssh, --check]
+    when_installed: tailscale-lanproxy
+    after: [ssh]
+    before: [model-drift, host]
+    dry_run_args: [--dry-run]
+    json_args: [--json]
+commands:
+  ssh:
+    argv: [tailscale-lanproxy, --config, "{profile}", ssh]
+    when_installed: tailscale-lanproxy
+    description: SSH client Include block and socket-activated sshd
+  tailscale:
+    argv: [tailscale-lanproxy, --config, "{profile}", tailscale]
+    when_installed: tailscale-lanproxy
+    description: Userspace tailscaled SOCKS5 daemon and SSH Include
+  lanproxy:
+    argv: [tailscale-lanproxy, --config, "{profile}", lanproxy]
+    when_installed: tailscale-lanproxy
+    description: Loopback subdomain HTTP/WebSocket SOCKS5 forwarder agent
+cli:
+  binary: tailscale-lanproxy
+  module: tailscale_lanproxy.network_daemons
+  commands:
+    - name: tailscale
+      entrypoint: tailscale_lanproxy.network_daemons:main
+    - name: lanproxy
+      entrypoint: tailscale_lanproxy.network_daemons:main
+    - name: ssh
+      entrypoint: tailscale_lanproxy.network_daemons:main
+inventory: []
+mcp_servers: {}
+claude_settings_fragment: {}
+uninstall:
+  - [tailscale-lanproxy, --config, "{profile}", lanproxy, uninstall]

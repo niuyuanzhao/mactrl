@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<inkscape-extension xmlns="http://www.inkscape.org/namespace/inkscape/extension">
+    <name>Fast PDF (cairosvg)</name>
+    <id>org.macos-platform.output.fast_pdf</id>
+    <param name="tab" type="notebook">
+        <page name="options" gui-text="Options">
+            <param name="fold" type="bool"
+                   gui-text="Fold repeated shapes before export (smaller file)"
+                   gui-description="Turns repeated paths into &lt;use&gt; references, merges identical clip paths, and removes clips that cut nothing. Pixel-identical output; it reduces file size, not render time.">false</param>
+        </page>
+        <page name="help" gui-text="About">
+            <label xml:space="preserve">Writes the PDF with cairosvg instead of Inkscape's own PDF writer.
+
+Inkscape writes every translucent element as its own Form XObject, so dense
+plots produce tens of thousands of XObjects and render very slowly. cairosvg
+writes the same drawing into the page content stream; output stays vector and
+text stays selectable.
+
+Unsupported (silently dropped by cairosvg; you are warned on export):
+    - filters (blur and similar)
+    - masks
+    - mix-blend-mode
+Use Inkscape's own PDF export for drawings that need them.</label>
+        </page>
+    </param>
+    <output>
+        <extension>.pdf</extension>
+        <mimetype>application/pdf</mimetype>
+        <filetypename>Fast PDF via cairosvg (*.pdf)</filetypename>
+        <filetypetooltip>Export PDF with cairosvg to avoid Inkscape's XObject bloat</filetypetooltip>
+    </output>
+    <script>
+        <command location="inx" interpreter="python">fast_pdf_export.py</command>
+    </script>
+</inkscape-extension>

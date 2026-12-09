@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "canvas-lms-mcp"
+version = "0.2.0"
+description = "Managed Canvas LMS API CLI, MCP server, and secret-store PreToolUse guard hook (mpcanvas)."
+license = { text = "MIT" }
+requires-python = ">=3.12"
+dependencies = [
+    "httpx>=0.27",
+    "mactrl-core>=0.2.0,<0.3.0",
+    "mcp>=1.0",
+    "pydantic>=2.0",
+]
+
+[project.scripts]
+canvas-api = "mpcanvas.cli:main"
+canvas-mcp = "mpcanvas.mcp_server:main"
+canvas-guard-hook = "mpcanvas.guard_hook:main"
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[tool.setuptools.packages.find]
+where = ["src"]

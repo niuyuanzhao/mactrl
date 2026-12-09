@@ -896,3 +896,35 @@ def test_legacy_read_protocol_is_wired_on_api_read(tmp_path: Path) -> None:
             assert (await read({"save": {"rel": "paper.md"}}))[0] == 400
 
     asyncio.run(run())
+
+
+def test_static_assets_reopens_root_fd_after_in_place_directory_replacement(tmp_path: Path) -> None:
+    """Reinstalling claude-workspace replaces site-packages/mpworkspace/web in place; live server must not 404."""
+    import shutil
+    from mpworkspace.site_routes import StaticAssets
+
+    web = tmp_path / "web"
+    web.mkdir()
+    (web / "index.html").write_text("<h1>v1</h1>", encoding="utf-8")
+    outside = tmp_path / "secret.txt"
+    outside.write_text("nope", encoding="utf-8")
+
+    assets = StaticAssets(web)
+    try:
+        body, ct = assets.read("index.html")
+        assert body == b"<h1>v1</h1>" and "text/html" in ct
+
+        # Simulate `uv pip sync` uninstalling and reinstalling the package directory (new inode).
+        shutil.rmtree(web)
+        web.mkdir()
+        (web / "index.html").write_text("<h1>v2</h1>", encoding="utf-8")
+        (web / "escape.txt").symlink_to(outside)
+
+        body2, _ = assets.read("index.html")
+        assert body2 == b"<h1>v2</h1>"
+        with pytest.raises(FileNotFoundError):
+            assets.read("missing.js")
+        with pytest.raises((PermissionError, ValueError, OSError)):
+            assets.read("escape.txt")
+    finally:
+        assets.close()

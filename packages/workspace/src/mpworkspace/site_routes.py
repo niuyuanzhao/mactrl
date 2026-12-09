@@ -66,19 +66,47 @@ class StaticAssets:
         self._version = ""
         self._stamps: dict[str, int] = {}
 
+    def _reopen_if_replaced_locked(self) -> bool:
+        """Reopen `self._fd` when `self._root` was replaced in place (e.g. `uv pip sync` reinstall)."""
+        if self._fd is None:
+            return False
+        try:
+            cur = os.fstat(self._fd)
+            disk = os.stat(self._root)
+        except OSError:
+            return False
+        if (cur.st_dev, cur.st_ino) == (disk.st_dev, disk.st_ino):
+            return False
+        try:
+            new_fd = open_scoped_root(self._root)
+        except OSError:
+            return False
+        old_fd = self._fd
+        self._fd = new_fd
+        self._cached_at = 0.0
+        os.close(old_fd)
+        return True
+
     def read(self, rel_path: str) -> tuple[bytes, str]:
         """Return (bytes, content type) for a contained regular file (any extension, as legacy served)."""
-        if self._fd is None:
-            raise ValueError("Static asset reader is closed.")
         content_type = STATIC_CONTENT_TYPES.get(Path(rel_path).suffix.lower()) or (
             mimetypes.guess_type(rel_path)[0] or "application/octet-stream")
-        return read_scoped_asset(self._fd, rel_path), content_type
+        with self._lock:
+            if self._fd is None:
+                raise ValueError("Static asset reader is closed.")
+            try:
+                return read_scoped_asset(self._fd, rel_path), content_type
+            except FileNotFoundError:
+                if not self._reopen_if_replaced_locked():
+                    raise
+                return read_scoped_asset(self._fd, rel_path), content_type
 
     def version(self) -> tuple[str, dict[str, int]]:
         """Return (digest over relpath/mtime/size of all assets, per-asset mtime stamps), TTL-cached."""
         with self._lock:
             if self._version and time.monotonic() - self._cached_at < _VERSION_TTL_SECONDS:
                 return self._version, self._stamps
+            self._reopen_if_replaced_locked()
         digest = hashlib.sha256()
         stamps: dict[str, int] = {}
         for dirpath, dirnames, filenames in os.walk(self._root, followlinks=False):
@@ -98,9 +126,10 @@ class StaticAssets:
         return version, stamps
 
     def close(self) -> None:
-        if self._fd is not None:
-            os.close(self._fd)
-            self._fd = None
+        with self._lock:
+            if self._fd is not None:
+                os.close(self._fd)
+                self._fd = None
 
 
 def stamp_index_html(html: str, version: str, stamps: dict[str, int]) -> str:

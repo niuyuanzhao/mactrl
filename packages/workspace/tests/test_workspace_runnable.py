@@ -159,7 +159,8 @@ def test_persistent_pty_session_split_utf8_bounds_and_clean_reap(tmp_path: Path)
         assert prefix in snap
         assert snap.startswith(prefix)
         assert len(snap) - len(prefix) <= 64
-        assert session.resize(0, 9999) == (1, 500)
+        assert session.resize(98, 640) == (98, 640)
+        assert session.resize(0, 9999) == (1, 4096)
         assert session.is_alive() is True
     finally:
         session.close()

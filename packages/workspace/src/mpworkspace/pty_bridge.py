@@ -25,7 +25,7 @@ from mpworkspace.terminal import TerminalChannel, TerminalService
 
 _DEFAULT_REPLAY_CHARS = 262_144
 _MIN_DIM = 1
-_MAX_DIM = 500
+_MAX_DIM = 4096
 _READ_CHUNK_BYTES = 4096
 _READ_POLL_SECONDS = 0.05
 _TERM_GRACE_SECONDS = 0.5

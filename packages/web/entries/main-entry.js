@@ -1961,9 +1961,13 @@ export async function createWorkspaceShell({
       pvExportBtn = exportBtn;
       listen(exportBtn, 'click', () => { void view.exportZip?.(); });
       const headerHost = filesPreviewView?.elements?.previewHeader ?? panelEl;
+      const reloadBtn = headerHost?.querySelector?.('#pvreload') ?? null;
       const hideBtn = filesPreviewView?.elements?.hidePreviewBtn;
-      if (hideBtn && hideBtn.parentNode === headerHost && typeof headerHost.insertBefore === 'function') {
-        headerHost.insertBefore(exportBtn, hideBtn);
+      const beforeNode = (reloadBtn && reloadBtn.parentNode === headerHost)
+        ? reloadBtn
+        : ((hideBtn && hideBtn.parentNode === headerHost) ? hideBtn : null);
+      if (beforeNode && typeof headerHost.insertBefore === 'function') {
+        headerHost.insertBefore(exportBtn, beforeNode);
       } else {
         headerHost.appendChild(exportBtn);
       }
@@ -2708,7 +2712,7 @@ export async function createWorkspaceShell({
   }
 
   function startPageLifecycle(caps) {
-    cleanups.push(attachHorizontalBarWheel(doc, '.ws-strip, .ws-keybar, .ws-pane-header, .ws-files-bar, .ws-term-bar, .ws-breadcrumb, .ws-preview-bar, .ex-bar, .cp-tabs, .cp-codebar'));
+    cleanups.push(attachHorizontalBarWheel(doc, '.ws-strip, .ws-keybar, .ws-pane-header, .ws-files-bar, .ws-term-bar, .ws-breadcrumb, .ws-preview-bar, .ex-bar, .cp-tabstrip, .cp-codebar'));
     cleanups.push(attachQuickTooltips({ document: doc, window: win }));
     const updates = createUpdateChecker({
       api,

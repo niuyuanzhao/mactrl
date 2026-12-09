@@ -936,7 +936,14 @@ test('mountControlPanel: overlay close buttons and Escape call onClose; Escape c
   const h = cpShellHarness({ onClose: () => { closed++; } });
   assert.ok(h.panel.root.classList.contains('cp-overlay'));
   h.panel.activate();
-  const tabs = findAll(h.container, (n) => n.getAttribute?.('role') === 'tab').map((n) => n.textContent);
+  const bar = cpByClass(h.container, 'cp-tabs')[0];
+  const strip = cpByClass(h.container, 'cp-tabstrip')[0];
+  assert.ok(bar && strip && strip.parentNode === bar, 'middle tab strip sits inside pinned cp-tabs bar');
+  assert.equal(bar.children[0].classList.contains('svcx'), true, 'left close button pinned first');
+  assert.equal(bar.children[1], strip, 'scrollable tab strip fills the middle');
+  assert.equal(bar.children[bar.children.length - 2].classList.contains('cp-reload'), true, 'reload button pinned on right');
+  assert.equal(bar.children[bar.children.length - 1].classList.contains('svcx'), true, 'right close button pinned last');
+  const tabs = findAll(strip, (n) => n.getAttribute?.('role') === 'tab').map((n) => n.textContent);
   assert.deepEqual(tabs, ['Bifrost', 'CPAMC', 'AI Studio', '模型', 'UCP 性能', '策略', '主机', 'Claude']);
   h.panel.code.open();
   assert.equal(h.panel.code.isOpen, true);

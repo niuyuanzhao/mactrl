@@ -61,7 +61,7 @@
   --img-r: 2px;
   --phh: 36px;
   --tabh: 44px;
-  --sat: max(0px, calc(env(safe-area-inset-top, 0px) - 10px));
+  --sat: max(0px, calc(env(safe-area-inset-top, 0px) - 12px));
   --vtop: 0px;
   --vvh: 100dvh;
   --kb: 0px;

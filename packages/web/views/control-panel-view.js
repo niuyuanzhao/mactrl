@@ -92,8 +92,9 @@ export function mountControlPanel({
   const closable = typeof onClose === 'function';
   const root = el('div', closable ? 'cp-root cp-overlay' : 'cp-root');
   const bar = el('header', 'ph cp-tabs');
-  bar.setAttribute('role', 'tablist');
-  bar.setAttribute('aria-label', S.tabsLabel);
+  const tabStrip = el('div', 'cp-tabstrip');
+  tabStrip.setAttribute('role', 'tablist');
+  tabStrip.setAttribute('aria-label', S.tabsLabel);
   const notice = el('div', 'cp-notice');
   notice.setAttribute('role', 'status');
   notice.hidden = true;
@@ -124,11 +125,11 @@ export function mountControlPanel({
     const b = button(label, '', title, onClick);
     b.dataset.v = id;
     b.setAttribute('role', 'tab');
-    bar.appendChild(b);
+    tabStrip.appendChild(b);
     tabButtons.set(id, b);
     return b;
   }
-  // Close buttons on both ends: one-handed phones cannot reach the far corner.
+  // Close buttons on both ends and reload stay pinned while the middle tab strip scrolls.
   const closeButton = () => {
     const b = button('✕', 'svcx', S.close, () => onClose());
     b.setAttribute('aria-label', S.close);
@@ -138,7 +139,7 @@ export function mountControlPanel({
   const [bifrost, cpa, a2a] = SERVICE_TABS;
   for (const t of [bifrost, cpa, a2a]) addTab(t.id, t.label, '', () => show(t.id));
   for (const spec of PAGE_TABS) addTab(spec.id, S[spec.id], '', () => show(spec.id));
-  bar.appendChild(el('span', 'grow'));
+  bar.appendChild(tabStrip);
   if (!standalone && typeof onPop === 'function') {
     const pop = button('⧉', 'cp-pop', S.pop, () => { if (active) onPop(view); });
     pop.setAttribute('id', 'svcpop');
@@ -182,6 +183,7 @@ export function mountControlPanel({
       b.classList.toggle('on', tabId === id);
       b.setAttribute('aria-selected', String(tabId === id));
     }
+    tabButtons.get(id)?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
     stopPages();
     for (const page of pages.values()) page.root.hidden = true;
     const page = pages.get(id);

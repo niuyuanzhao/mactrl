@@ -187,7 +187,13 @@ export function mountTranslateView({
   findButton.textContent = '⌕';
   findButton.hidden = true;
   findButton.addEventListener('click', () => { if (on && active && fullShow !== 'src') find.open(); });
-  (findHost ?? stream.root).appendChild(findButton);
+  const findTarget = findHost ?? stream.root;
+  const cropBtn = findHost?.querySelector?.('#pvcrop') ?? null;
+  if (cropBtn && cropBtn.parentNode === findTarget && typeof findTarget.insertBefore === 'function') {
+    findTarget.insertBefore(findButton, cropBtn);
+  } else {
+    findTarget.appendChild(findButton);
+  }
   if (fontSize) stream.flow.style?.setProperty?.('--tp-base', `${fontSize}px`);
 
   function cacheClient() {

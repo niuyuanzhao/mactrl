@@ -100,9 +100,12 @@ def compose_workbench(browse_dir: str) -> ComposeResult:
                             yield Static(ui("pane.dirs_title"), id="dirs-title", classes="pane-title")
                             yield Static(Text(short_path(browse_dir)), id="dirs-path")
                         with Horizontal(id="dir-actions"):
+                            yield Button(ui("button.dir_mkdir"), id="btn-mkdir")
                             yield Button(ui("button.dir_new"), id="btn-new")
                             yield Button(ui("button.dir_history"), id="btn-history")
-                            yield Button(ui("button.dir_mkdir"), id="btn-mkdir")
+                            yield Button(ui("button.dir_direct"), id="btn-direct")
+                            yield Button(ui("button.dir_home"), id="btn-home")
+                            yield Button(ui("button.dir_root"), id="btn-root")
                         yield ActionListView(id="dir-list")
 
                 with Vertical(id="sessions-view"):
@@ -110,6 +113,7 @@ def compose_workbench(browse_dir: str) -> ComposeResult:
                         with Horizontal(id="sessions-header"):
                             yield Button(ui("button.back"), id="btn-back")
                             yield Static(ui("pane.sessions_title"), id="sessions-title")
+                            yield Button(ui("button.sessions_direct"), id="btn-sess-direct")
                             yield Button(ui("button.sessions_new"), id="btn-sess-new")
                         yield ActionListView(id="sessions-list")
 

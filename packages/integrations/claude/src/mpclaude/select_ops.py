@@ -11,6 +11,7 @@ import sys
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
+from .direct_agents import DIRECT_AGENTS, is_direct_agent, run_direct_agent
 from .select_model import (
     SOCKET_PATH_ENV, SelectContext, WindowInfo, has_control_chars, valid_client, valid_window_id, valid_window_index,
 )
@@ -28,7 +29,8 @@ SYNC_FIELDS = ("#{window_index}", "#{@sid}", "#{window_name}", "#{@proj}", "#{@a
                "#{@i1}", "#{@tmt}")
 POPUP_ENV_KEYS = (SOCKET_PATH_ENV, "CLAUDE_SELECT_TMUX_SOCK", "CLAUDE_SELECT_UI", "CLAUDE_SELECT_SELF",
                   "CLAUDE_SELECT_TOOLS_FILE", "CLAUDE_SELECT_REPO", "CLAUDE_SELECT_TMUX_CONF", "CLAUDE_CONFIG_DIR",
-                  "CLAUDE_SELECT_PYTHON", "CLAUDE_SELECT_TEST_SHELL", "MP_PYTHON", "HOME")
+                  "CLAUDE_SELECT_PYTHON", "CLAUDE_SELECT_TEST_SHELL", "MPCLAUDE_STATE_DIR", "MACTRL_STATE_DIR",
+                  "MP_PYTHON", "HOME")
 CLAIM_CANDIDATES = 3
 _SAFE_SID_RE = re.compile(r"[0-9A-Za-z][0-9A-Za-z._-]{0,127}\Z")
 _TOOL_SCRIPT = (
@@ -222,6 +224,26 @@ def open_tool(ctx: SelectContext, name: str) -> bool:
     return True
 
 
+def open_direct(ctx: SelectContext, agent: str, directory: str, sid: str = "") -> bool:
+    """Open a work window running a direct-subscription CLI (claude, codex, agy) bypassing UCP."""
+    if not is_direct_agent(agent) or not os.path.isdir(directory) or has_control_chars(directory):
+        return False
+    spec = DIRECT_AGENTS[agent]
+    if sid and (not spec.supports_claude_resume or not _SAFE_SID_RE.fullmatch(sid)):
+        return False
+    wname = _unique_window_name(ctx, f"{spec.window_prefix}-{_slug_of(directory)}")
+    argv = ctx.self_command("--enter-direct", agent, directory, *([sid] if sid else []))
+    idx = _new_work_window(ctx, wname, argv, cwd=directory)
+    if not idx:
+        return False
+    ctx.tmux.ok("set-option", "-w", "-t", f"={ctx.session}:{idx}", "--", "@proj", directory)
+    ctx.tmux.ok("set-option", "-w", "-t", f"={ctx.session}:{idx}", "--", "@tool", f"direct-{agent}")
+    if sid:
+        ctx.tmux.ok("set-option", "-w", "-t", f"={ctx.session}:{idx}", "--", "@sid", sid)
+    _close_launcher_if_present(ctx)
+    return True
+
+
 def kill_window(ctx: SelectContext, target: str) -> bool:
     """Close one work window by index, refusing launcher and legacy menu windows."""
     if not valid_window_index(target):
@@ -238,16 +260,15 @@ def kill_window(ctx: SelectContext, target: str) -> bool:
 
 
 def popup_geometry(window_width: int, window_height: int) -> tuple[str, str, str, str]:
-    """Return (width, height, x, y): full screen below 96 columns, else centered <=158x44."""
+    """Return (width, height, x, y): full screen below 96 columns, else centered full-height <=200 cols."""
     if window_width < 96:
         return "100%", "100%", "0", "0"
     maxw, maxh = window_width - 4, window_height - 4
     if maxw < 96:
         maxw = window_width
-    maxw = min(maxw, 158)
+    maxw = min(maxw, 200)
     if maxh < 20:
         maxh = window_height
-    maxh = min(maxh, 44)
     return str(maxw), str(maxh), str(max(0, (window_width - maxw) // 2)), str(max(0, (window_height - maxh) // 2))
 
 
@@ -321,6 +342,10 @@ def run_action(ctx: SelectContext, args: Sequence[str], *, env: Mapping[str, str
         return switch_client_to_code_if_shell(ctx, client, pane=pane) if open_resume(ctx, first, second) else 1
     if verb == "tool":
         return switch_client_to_code_if_shell(ctx, client, pane=pane) if first and open_tool(ctx, first) else 1
+    if verb == "direct":
+        second = args[2] if len(args) > 2 else str(ctx.home)
+        third = args[3] if len(args) > 3 else ""
+        return switch_client_to_code_if_shell(ctx, client, pane=pane) if open_direct(ctx, first, second, third) else 1
     if verb == "shell":
         return open_shell(ctx, client, env=source)
     if verb == "killwin":
@@ -351,6 +376,18 @@ def _supervisor_argv(env: Mapping[str, str]) -> list[str]:
     return host.entry_argv(env)
 
 
+def _finish_window_exit(ctx: SelectContext, source: Mapping[str, str], rc: int, read_line: Callable[[], str]) -> int:
+    if rc:
+        print(ui("banner.enter_failed", rc=rc), flush=True)
+        read_line()
+    pane = source.get("TMUX_PANE", "")
+    my_window = (ctx.tmux.out("display-message", "-p", "-t", pane, "#{window_id}") or "").strip() if pane else ""
+    if valid_window_id(my_window):
+        _ensure_launcher_before_empty(ctx, my_window)
+    ctx.tmux.ok("select-window", "-t", f"={ctx.session}:menu")
+    return 0
+
+
 def enter_session(
     ctx: SelectContext, path: str, mode: str, sid: str = "", *, env: Mapping[str, str] | None = None,
     run: Callable[[Sequence[str], Mapping[str, str], str], int] | None = None,
@@ -367,15 +404,19 @@ def enter_session(
     else:
         argv = [*prefix, "enter", "--cwd", cwd, "--mode", mode, *(["--session-id", sid] if sid else [])]
         rc = (run or _run_foreground)(argv, child_env, cwd)
-    if rc:
-        print(ui("banner.enter_failed", rc=rc), flush=True)
-        read_line()
-    pane = source.get("TMUX_PANE", "")
-    my_window = (ctx.tmux.out("display-message", "-p", "-t", pane, "#{window_id}") or "").strip() if pane else ""
-    if valid_window_id(my_window):
-        _ensure_launcher_before_empty(ctx, my_window)
-    ctx.tmux.ok("select-window", "-t", f"={ctx.session}:menu")
-    return 0
+    return _finish_window_exit(ctx, source, rc, read_line)
+
+
+def enter_direct(
+    ctx: SelectContext, agent: str, path: str, sid: str = "", *, env: Mapping[str, str] | None = None,
+    run: Callable[[Sequence[str], Mapping[str, str], str], int] | None = None,
+    read_line: Callable[[], str] = sys.stdin.readline,
+) -> int:
+    """Window command: launch a direct-subscription CLI (claude/codex/agy) without gateway routing."""
+    source = dict(os.environ if env is None else env)
+    cwd = path if os.path.isdir(path) else str(ctx.home)
+    rc = run_direct_agent(agent, cwd, claude_dir=ctx.claude_dir, env=source, sid=sid, run=run)
+    return _finish_window_exit(ctx, source, rc, read_line)
 
 
 def _run_foreground(argv: Sequence[str], env: Mapping[str, str], cwd: str) -> int:

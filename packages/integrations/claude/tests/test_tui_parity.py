@@ -29,10 +29,11 @@ from textual.widgets._footer import FooterKey
 
 from mpclaude import tui, tui_refresh
 from mpclaude.select import DirEntryInfo, ProjectInfo, SessionInfo, ToolInfo, WindowInfo, short_path
+from mpclaude.select_rows import scan_directories
 from mpclaude.tui import HOT_RELOAD_EXIT_CODE, ClaudeSelectApp, run_tui
 from mpclaude.tui_refresh import RefreshSocketServer
 from mpclaude.tui_rows import SelectableRow
-from mpclaude.tui_widgets import ActionListView, ConfirmModal, MkdirModal
+from mpclaude.tui_widgets import ActionListView, ConfirmModal, DirectModal, MkdirModal
 from mpcore.process import ManagedProcess
 
 PKG_DIR = Path(tui.__file__).resolve().parent
@@ -60,6 +61,7 @@ class FakeBackend:
         self.tools = list(tools)
         self.sessions = dict(sessions or {})
         self.calls: list[tuple] = []
+        self.saved_dirs: list[str] = []
         self.fail: dict[str, str] = {}
         self.list_windows_calls = 0
         self.stall: threading.Event | None = None  # while set, list_windows blocks
@@ -83,15 +85,11 @@ class FakeBackend:
     def list_sessions(self, dir_path):
         return list(self.sessions.get(dir_path, []))
 
-    def list_dirs(self, bdir):
-        target = os.path.normpath(bdir)
-        entries = [] if target == "/" else [DirEntryInfo(path=os.path.dirname(target), name="..", is_parent=True)]
-        subdirs = sorted(
-            (DirEntryInfo(path=de.path, name=de.name) for de in os.scandir(target)
-             if not de.name.startswith(".") and de.is_dir()),
-            key=lambda e: (e.name.lower(), e.name),
-        )
-        return target, entries + subdirs, ""
+    def list_dirs(self, bdir, *, expanded=()):
+        return scan_directories(bdir, home=os.path.normpath(bdir), expanded=expanded)
+
+    def save_browse_dir(self, dir_path):
+        self.saved_dirs.append(dir_path)
 
     def _act(self, *call):
         self.calls.append(call)
@@ -109,6 +107,9 @@ class FakeBackend:
 
     def open_tool(self, tool_name):
         return self._act("tool", tool_name)
+
+    def open_direct(self, agent, dir_path, sid=""):
+        return self._act("direct", agent, dir_path, sid)
 
     def open_shell(self):
         return self._act("shell")
@@ -263,6 +264,7 @@ LEGACY_APP_BINDINGS = [
     ("shift+tab", "cycle_pane_back", "", False, True),
     ("n", "new_session", "新开", True, False),
     ("m", "mkdir", "建目录", True, False),
+    ("d", "open_direct", "直连", True, False),
     ("s", "open_shell", "独立 Shell", True, False),
     ("r", "refresh_all", "刷新", True, False),
     ("ctrl+r", "refresh_all", "", False, False),
@@ -270,6 +272,13 @@ LEGACY_APP_BINDINGS = [
     ("2", "jump_section('recent')", "", False, False),
     ("3", "jump_section('dirs')", "", False, False),
     ("4", "jump_section('tools')", "", False, False),
+    ("right", "expand_dir", "", False, False),
+    ("l", "expand_dir", "", False, False),
+    ("left", "collapse_or_parent", "", False, False),
+    ("h", "collapse_or_parent", "", False, False),
+    ("space", "toggle_expand_dir", "", False, False),
+    ("backspace", "go_parent", "", False, False),
+    ("~", "go_home", "", False, False),
     ("x", "close_or_remove", "", False, False),
     ("ctrl+x", "close_or_remove", "", False, False),
     ("escape", "unwind", "", False, False),
@@ -280,11 +289,12 @@ def test_bindings_match_legacy_keymap():
     got = [(b.key, b.action, b.description, b.show, b.priority) for b in ClaudeSelectApp.BINDINGS]
     assert got == LEGACY_APP_BINDINGS
     displays = {b.key: b.key_display for b in ClaudeSelectApp.BINDINGS if b.show}
-    assert displays == {"/": "/", "tab": "Tab", "n": "n", "m": "m", "s": "s", "r": "r"}
+    assert displays == {"/": "/", "tab": "Tab", "n": "n", "m": "m", "d": "d", "s": "s", "r": "r"}
     assert [(b.key, b.action) for b in ActionListView.BINDINGS] == [("j", "cursor_down"), ("k", "cursor_up")]
     assert [(b.key, b.action) for b in ConfirmModal.BINDINGS] == [("escape", "cancel"), ("n", "cancel"),
                                                                    ("y", "confirm")]
     assert [(b.key, b.action) for b in MkdirModal.BINDINGS] == [("escape", "cancel")]
+    assert ("escape", "cancel") in [(b.key, b.action) for b in DirectModal.BINDINGS]
     assert ClaudeSelectApp.ENABLE_COMMAND_PALETTE is False
     assert (tui.NARROW_BREAKPOINT, HOT_RELOAD_EXIT_CODE, tui.REFRESH_DEBOUNCE_S) == (96, 75, 0.08)
 
@@ -302,10 +312,14 @@ def test_compose_labels_and_header_counts_match_legacy_copy(bench):
             assert [str(base.query_one(f"#tab-{t}", Button).label) for t in ("recent", "dirs", "tools")] == [
                 "2 最近", "3 文件夹", "4 工具"]
             assert [_text(app, f"#{p}-hint") for p in ("running", "tools", "recent")] == [
-                "Enter 切换 · x 关窗", "Enter 打开/切换 · x 关窗", "Enter 选会话 · n 新开"]
+                "Enter 切换 · x 关窗", "Enter 打开/切换 · x 关窗", "Enter 选会话 · n 新开 · d 直连"]
+            dir_btns = [child.id for child in base.query_one("#dir-actions").children if isinstance(child, Button)]
+            assert dir_btns == ["btn-mkdir", "btn-new", "btn-history", "btn-direct", "btn-home", "btn-root"]
             assert [str(base.query_one(f"#{b}", Button).label) for b in (
-                "btn-new", "btn-history", "btn-mkdir", "btn-back", "btn-sess-new")] == [
-                "+ 新开", "↻ 历史", "+ 目录", "← 返回", "+ 在此新开"]
+                "btn-mkdir", "btn-new", "btn-history", "btn-direct", "btn-home", "btn-root",
+                "btn-back", "btn-sess-direct", "btn-sess-new")] == [
+                "+ 目录", "+ 新开", "↻ 历史", "⚡ 直连", "~", "/", "← 返回", "⚡ 直连", "+ 在此新开"]
+            assert "max-height: 44" not in tui.WORKBENCH_CSS
             assert _text(app, "#tools-title") == "工具"
             assert _text(app, "#dirs-title") == "文件夹"
             # Header and titles follow the snapshot: two windows, one ringing.
@@ -1031,6 +1045,134 @@ def test_once_mode_action_exits_zero_and_persists_browse_dir(bench):
     assert app.return_code == 0
     assert bench.backend.calls == [("win", "1")]
     assert Path(dir_file).read_text(encoding="utf-8") == bench.sub_a + "\n"
+    assert bench.sub_a in bench.backend.saved_dirs
+
+
+def test_inline_folder_tree_expand_collapse_and_top_level_nav(bench):
+    nested = os.path.join(bench.sub_a, "nested")
+    deep = os.path.join(nested, "deep")
+    os.mkdir(deep)
+    app = bench.make_app()
+
+    async def exercise():
+        async with app.run_test(size=(160, 60)) as pilot:
+            await pilot.pause()
+            # Tall viewport: #frame expands vertically beyond the old 44-row cap.
+            frame = app.screen_stack[0].query_one("#frame")
+            assert frame.size.height > 44
+
+            await pilot.press("3")
+            await pilot.pause()
+            lv = app.query_one("#dir-list", ActionListView)
+            keys = _row_keys(app, "#dir-list")
+            assert f"dir:{nested}" not in keys
+            lv.index = keys.index(f"dir:{bench.sub_a}")
+            assert "▸ 📁 alpha/" in _row_texts(app, "#dir-list")
+
+            # Right expands alpha inline without leaving bench.root.
+            await pilot.press("right")
+            await _settle(app, pilot)
+            assert app.bdir == bench.root
+            assert "▾ 📁 alpha/" in _row_texts(app, "#dir-list")
+            keys = _row_keys(app, "#dir-list")
+            assert f"dir:{nested}" in keys
+            assert lv.selected_key() == f"dir:{bench.sub_a}"
+
+            # Pressing right again steps into the first child (nested), and space expands nested too.
+            await pilot.press("right")
+            await pilot.pause()
+            assert lv.selected_key() == f"dir:{nested}"
+            await pilot.press("space")
+            await _settle(app, pilot)
+            keys = _row_keys(app, "#dir-list")
+            assert f"dir:{deep}" in keys
+
+            # Pressing n on a highlighted nested folder targets that nested folder directly.
+            await pilot.press("n")
+            await _settle(app, pilot)
+            assert bench.backend.calls[-1] == ("new", nested)
+
+            # Left collapses nested, then second Left jumps focus to parent alpha, then third Left collapses alpha.
+            await pilot.press("left")
+            await _settle(app, pilot)
+            assert f"dir:{deep}" not in _row_keys(app, "#dir-list")
+            assert lv.selected_key() == f"dir:{nested}"
+            await pilot.press("left")
+            await pilot.pause()
+            assert lv.selected_key() == f"dir:{bench.sub_a}"
+            await pilot.press("left")
+            await _settle(app, pilot)
+            assert f"dir:{nested}" not in _row_keys(app, "#dir-list")
+
+            # Enter enters alpha and persists browse dir; Backspace returns to bench.root; / jumps to root.
+            await pilot.press("enter")
+            await _settle(app, pilot)
+            assert app.bdir == bench.sub_a
+            assert bench.backend.saved_dirs[-1] == bench.sub_a
+            await pilot.press("backspace")
+            await _settle(app, pilot)
+            assert app.bdir == bench.root
+            await pilot.click("#btn-root")
+            await _settle(app, pilot)
+            assert app.bdir == "/"
+
+    _run(exercise())
+
+
+def test_direct_subscription_modal_sessions_resume_and_tools_entries(bench):
+    bench.backend.tools.extend([
+        ToolInfo(name="direct-claude", label="Claude Code（直连订阅）", direct_agent="claude"),
+        ToolInfo(name="direct-codex", label="Codex（直连订阅）", direct_agent="codex"),
+        ToolInfo(name="direct-agy", label="AGY（直连订阅）", direct_agent="agy"),
+    ])
+    app = bench.make_app()
+
+    async def exercise():
+        async with app.run_test(size=(150, 50)) as pilot:
+            await pilot.pause()
+            # Pressing d on Running window #1 passes its proj + sid so Claude direct can resume it.
+            await pilot.press("1")
+            await pilot.pause()
+            await pilot.press("d")
+            await pilot.pause()
+            assert isinstance(app.screen, DirectModal)
+            assert "恢复此会话" in str(app.screen.query_one("#btn-direct-claude", Button).label)
+            await pilot.press("enter")
+            await _settle(app, pilot)
+            assert bench.backend.calls[-1] == ("direct", "claude", bench.sub_a, "sid-1")
+
+            # In sessions subview, highlighting historical sid-old and clicking #btn-sess-direct resumes directly.
+            await pilot.press("2")
+            await pilot.pause()
+            await pilot.press("enter")
+            await _settle(app, pilot)
+            slv = app.query_one("#sessions-list", ActionListView)
+            slv.index = 1
+            await pilot.click("#btn-sess-direct")
+            await pilot.pause()
+            assert isinstance(app.screen, DirectModal)
+            await pilot.press("1")
+            await _settle(app, pilot)
+            assert bench.backend.calls[-1] == ("direct", "claude", bench.sub_a, "sid-old")
+
+            # Clicking #btn-direct in dirs pane and picking 2 launches Codex in current bdir with empty sid.
+            await pilot.click("#btn-direct")
+            await pilot.pause()
+            assert isinstance(app.screen, DirectModal)
+            await pilot.press("2")
+            await _settle(app, pilot)
+            assert bench.backend.calls[-1] == ("direct", "codex", bench.root, "")
+
+            # Activating direct-agy from the left Tools pane launches AGY directly in current bdir.
+            await pilot.press("4")
+            await pilot.pause()
+            tlv = app.query_one("#tools-list", ActionListView)
+            tlv.index = _row_keys(app, "#tools-list").index("tool:direct-agy")
+            await pilot.press("enter")
+            await _settle(app, pilot)
+            assert bench.backend.calls[-1] == ("direct", "agy", bench.root, "")
+
+    _run(exercise())
 
 
 # ── Refresh socket and debounce ──────────────────────────────────────────────

@@ -17,7 +17,7 @@ from mpcore.tmux import TmuxTarget
 
 from .select import tmux_context_is_live
 from .select_model import DEFAULT_SOCKET, SelectContext, SelectTmux
-from .select_ops import ExecFn, enter_session, open_popup, open_session_windows, run_action, window_table
+from .select_ops import ExecFn, enter_direct, enter_session, open_popup, open_session_windows, run_action, window_table
 from .select_picker import picker_rows, prompt_mkdir, prompt_remove, run_menu_entry
 from .select_rows import (
     excluded_project_cwds, list_projects, list_sessions, read_tool_registry, render_dirs, render_project_data,
@@ -36,9 +36,10 @@ from .web_shell import (
 USAGE = """usage: claude-select [--tmux]
        claude-select --menu | --switch [--dir <dir>] | --launcher
        claude-select --enter <dir> <new|resume> [<session-id>]
+       claude-select --enter-direct <claude|codex|agy> <dir> [<session-id>]
        claude-select --list [<dir>] | --sessions <dir> | --picker-rows [full|running|dir]
        claude-select --data <recent|tools|running>
-       claude-select --action <win|new|resume|tool|shell|killwin|detach> [args...]
+       claude-select --action <win|new|resume|tool|direct|shell|killwin|detach> [args...]
        claude-select --popup [<client>] | --close-popup | --toggle-shell [<client>] | --shell-back [<client>]
        claude-select --shell | --shell-exited | --sync | --watch [<server-pid>]
        claude-select --mkdir <dir> | --xrm <ACTION> <KEY>
@@ -328,8 +329,13 @@ def _cmd_enter(inv: Invocation) -> int:
     return enter_session(inv.ctx, inv.arg(0), inv.arg(1), inv.arg(2), env=inv.env)
 
 
+def _cmd_enter_direct(inv: Invocation) -> int:
+    return enter_direct(inv.ctx, inv.arg(0), inv.arg(1), inv.arg(2), env=inv.env)
+
+
 TMUX_COMMANDS: dict[str, Callable[[Invocation], int]] = {
     "--launcher": _cmd_launcher, "--menu": _cmd_menu, "--switch": _cmd_switch, "--enter": _cmd_enter,
+    "--enter-direct": _cmd_enter_direct,
 }
 
 

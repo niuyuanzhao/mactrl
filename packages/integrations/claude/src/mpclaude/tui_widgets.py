@@ -19,7 +19,7 @@ from textual.widgets import Button, Input, ListItem, ListView, Static
 from .select import short_path, validate_dirname
 from .tui_rows import SelectableRow
 from .tui_strings import ui
-from .tui_styles import CONFIRM_MODAL_CSS, MKDIR_MODAL_CSS
+from .tui_styles import CONFIRM_MODAL_CSS, DIRECT_MODAL_CSS, MKDIR_MODAL_CSS
 
 DOUBLE_CLICK_WINDOW_S: Final = 0.5
 
@@ -280,3 +280,75 @@ class MkdirModal(ModalScreen[str | None]):
     @on(Button.Pressed, "#btn-mkdir-ok")
     def _on_ok(self) -> None:
         self._try_submit()
+
+
+class DirectModal(ModalScreen[tuple[str, str] | None]):
+    """In-app chooser for launching a direct-subscription CLI bypassing the UCP gateway."""
+
+    BINDINGS = [
+        Binding("escape", "cancel", "", show=False),
+        Binding("1", "pick('claude')", "", show=False),
+        Binding("2", "pick('codex')", "", show=False),
+        Binding("3", "pick('agy')", "", show=False),
+        Binding("j", "focus_next", "", show=False),
+        Binding("down", "focus_next", "", show=False),
+        Binding("k", "focus_previous", "", show=False),
+        Binding("up", "focus_previous", "", show=False),
+    ]
+
+    DEFAULT_CSS = DIRECT_MODAL_CSS
+
+    def __init__(self, target_dir: str, *, resume_sid: str = "") -> None:
+        super().__init__()
+        self._target_dir = target_dir
+        self._resume_sid = resume_sid
+
+    def compose(self) -> ComposeResult:
+        """Build the target directory header, direct-agent buttons, and Cancel button."""
+        claude_label = ui("direct.claude_resume") if self._resume_sid else ui("direct.claude_new")
+        with Vertical(id="direct-dialog"):
+            yield Static(Text(ui("direct.title")), id="direct-title")
+            yield Static(Text(ui("direct.location", path=short_path(self._target_dir))), id="direct-location")
+            yield Static(Text(ui("direct.hint")), id="direct-hint")
+            with Vertical(id="direct-choices"):
+                yield Button(f"1  {claude_label}", id="btn-direct-claude")
+                yield Button(f"2  ⚡ {ui('direct.codex_tool')}", id="btn-direct-codex")
+                yield Button(f"3  ⚡ {ui('direct.agy_tool')}", id="btn-direct-agy")
+            with Horizontal(id="direct-actions"):
+                yield Button(ui("button.cancel"), id="btn-direct-cancel", variant="default")
+
+    def on_mount(self) -> None:
+        """Focus Claude Code direct launch so Enter launches immediately."""
+        self.query_one("#btn-direct-claude", Button).focus()
+
+    def action_cancel(self) -> None:
+        """Dismiss with None (Escape)."""
+        self.dismiss(None)
+
+    def action_pick(self, agent: str) -> None:
+        """Dismiss with (agent, resume_sid_if_claude)."""
+        self.dismiss((agent, self._resume_sid if agent == "claude" else ""))
+
+    def action_focus_next(self) -> None:
+        """Move focus to the next button in the modal."""
+        self.focus_next()
+
+    def action_focus_previous(self) -> None:
+        """Move focus to the previous button in the modal."""
+        self.focus_previous()
+
+    @on(Button.Pressed, "#btn-direct-claude")
+    def _on_claude(self) -> None:
+        self.action_pick("claude")
+
+    @on(Button.Pressed, "#btn-direct-codex")
+    def _on_codex(self) -> None:
+        self.action_pick("codex")
+
+    @on(Button.Pressed, "#btn-direct-agy")
+    def _on_agy(self) -> None:
+        self.action_pick("agy")
+
+    @on(Button.Pressed, "#btn-direct-cancel")
+    def _on_cancel(self) -> None:
+        self.dismiss(None)

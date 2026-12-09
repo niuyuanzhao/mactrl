@@ -150,6 +150,80 @@ MkdirModal:ansi {
 }
 """
 
+DIRECT_MODAL_CSS: Final[str] = """
+DirectModal {
+    align: center middle;
+    background: #0d1016 72%;
+}
+DirectModal:ansi {
+    background: transparent;
+}
+#direct-dialog {
+    width: 62;
+    max-width: 92%;
+    height: auto;
+    padding: 1 2;
+    background: #1b1e25;
+    border: round #d29922;
+}
+#direct-title {
+    text-style: bold;
+    color: #f0b754;
+    margin-bottom: 1;
+}
+#direct-location {
+    color: #e6edf3;
+    margin-bottom: 1;
+}
+#direct-hint {
+    color: #8b949e;
+    margin-bottom: 1;
+}
+#direct-choices {
+    height: auto;
+    margin-bottom: 1;
+}
+#direct-choices Button {
+    width: 1fr;
+    height: 3;
+    margin-bottom: 1;
+    background: #242b38;
+    color: #e6edf3;
+    border: tall #364152;
+    text-style: none;
+}
+#direct-choices Button:hover {
+    background: #362814;
+    color: #ffd88a;
+    border: tall #d29922;
+}
+#direct-choices Button:focus {
+    background: #4e391b;
+    color: #ffffff;
+    border: tall #f0b754;
+    text-style: bold;
+}
+#direct-actions {
+    height: auto;
+    align-horizontal: right;
+}
+#direct-actions Button {
+    min-width: 10;
+    height: 3;
+    background: #242b38;
+    color: #e6edf3;
+    border: tall #364152;
+    text-style: none;
+}
+#direct-actions Button:hover,
+#direct-actions Button:focus {
+    background: #264166;
+    color: #ffffff;
+    border: tall #58a6ff;
+    text-style: bold;
+}
+"""
+
 WORKBENCH_CSS: Final[str] = """
 Screen {
     background: ansi_default;
@@ -157,12 +231,11 @@ Screen {
     align: center middle;
 }
 
-/* ── Workbench Card (wide: centered floating card, terminal-native background on all four sides) ── */
+/* ── Workbench Card (wide: centered floating card using full vertical height and moderate width) ── */
 #frame {
     width: 1fr;
-    max-width: 158;
+    max-width: 200;
     height: 1fr;
-    max-height: 44;
     margin: 1 2;
     background: #11151c;
     border: round #30394a;
@@ -319,13 +392,13 @@ Screen {
 }
 #tools-pane {
     height: auto;
-    max-height: 10;
+    max-height: 14;
     min-height: 4;
     border-top: solid #262e3d;
 }
 #tools-list {
     height: auto;
-    max-height: 8;
+    max-height: 12;
 }
 #recent-pane {
     height: 46%;
@@ -372,7 +445,7 @@ Screen {
 }
 #dir-actions Button {
     height: 1;
-    min-width: 8;
+    min-width: 7;
     border: none;
     padding: 0 1;
     margin-right: 1;
@@ -383,13 +456,41 @@ Screen {
     background: #273142;
     color: #f0f6fc;
 }
+#dir-actions #btn-mkdir {
+    background: #1f4730;
+    color: #aff5b4;
+    text-style: bold;
+}
+#dir-actions #btn-mkdir:hover,
+#dir-actions #btn-mkdir:focus {
+    background: #2d6a45;
+    color: #ffffff;
+}
 #dir-actions #btn-new {
-    background: #182d22;
-    color: #7ee787;
+    background: #1b2c3d;
+    color: #79c0ff;
 }
 #dir-actions #btn-new:hover {
-    background: #224030;
-    color: #aff5b4;
+    background: #243c54;
+    color: #a5d6ff;
+}
+#dir-actions #btn-direct,
+#sessions-header #btn-sess-direct {
+    background: #362814;
+    color: #f0b754;
+    margin-right: 1;
+}
+#dir-actions #btn-direct:hover,
+#dir-actions #btn-direct:focus,
+#sessions-header #btn-sess-direct:hover,
+#sessions-header #btn-sess-direct:focus {
+    background: #4e391b;
+    color: #ffd88a;
+}
+#dir-actions #btn-home,
+#dir-actions #btn-root {
+    min-width: 3;
+    padding: 0 1;
 }
 
 #sessions-header {

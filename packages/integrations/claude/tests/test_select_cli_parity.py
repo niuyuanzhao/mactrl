@@ -44,7 +44,8 @@ from mpclaude.select_picker import (
     PickResult, prompt_mkdir, prompt_remove, reload_if_changed, run_menu_entry, run_picker,
 )
 from mpclaude.select_rows import (
-    list_projects, list_sessions, read_tool_registry, render_dirs, render_running, render_sessions, render_static,
+    direct_tool_entries, list_projects, list_sessions, load_last_browse_dir, read_tool_registry, render_dirs,
+    render_running, render_sessions, render_static, save_last_browse_dir, scan_directories,
 )
 from mpclaude.select_watch import run_watch
 from mpclaude.titles import (
@@ -330,7 +331,7 @@ def test_menu_row_renderers_keep_action_key_display_contract(tmp_path):
     (tmp_path / "a").mkdir()
     (tmp_path / ".hidden").mkdir()
     dirs = render_dirs(str(tmp_path), home=str(tmp_path))
-    assert [r.split("\t")[0] for r in dirs] == ["HEAD", "HEAD", "NEW", "RHERE", "MKDIR", "DIR", "DIR", "DIR"]
+    assert [r.split("\t")[0] for r in dirs] == ["HEAD", "HEAD", "MKDIR", "NEW", "RHERE", "DIR", "DIR", "DIR"]
     assert dirs[5] == f"DIR\t{tmp_path.parent}\t.. (上级)" and dirs[6].endswith("📁 a/")
     assert not any(row.endswith(".. (上级)") for row in render_dirs("/", home="/"))
 
@@ -567,8 +568,81 @@ def test_note_web_client_registers_role_identity_and_workspace_location(tmp_path
 def test_popup_geometry_matches_desktop_and_phone_rules():
     assert popup_geometry(63, 30) == ("100%", "100%", "0", "0")
     assert popup_geometry(140, 38) == ("136", "34", "2", "2")
-    assert popup_geometry(300, 90) == ("158", "44", "71", "23")
+    assert popup_geometry(300, 90) == ("200", "86", "50", "2")
     assert popup_geometry(98, 18) == ("98", "18", "0", "0")
+
+
+def test_last_browse_dir_persists_and_falls_back_to_existing_ancestor(tmp_path):
+    home = tmp_path / "home"
+    deep = home / "work" / "proj" / "sub"
+    deep.mkdir(parents=True)
+    env = {"MPCLAUDE_STATE_DIR": str(tmp_path / "state")}
+    assert load_last_browse_dir(str(home), env=env) == str(home)
+    save_last_browse_dir(str(deep), env=env)
+    assert load_last_browse_dir(str(home), env=env) == str(deep)
+    # Deleting the saved leaf falls back to its nearest surviving ancestor.
+    deep.rmdir()
+    assert load_last_browse_dir(str(home), env=env) == str(deep.parent)
+    # Deleting the whole subtree falls back to home.
+    shutil.rmtree(home / "work")
+    assert load_last_browse_dir(str(home), env=env) == str(home)
+
+
+def test_scan_directories_expands_nested_tree_and_guards_symlink_cycles(tmp_path):
+    a = tmp_path / "alpha"
+    nested = a / "nested"
+    leaf = nested / "leaf"
+    leaf.mkdir(parents=True)
+    b = tmp_path / "beta"
+    b.mkdir()
+    os.symlink(str(a), str(nested / "loop"))
+
+    resolved, collapsed, err = scan_directories(str(tmp_path), home=str(tmp_path))
+    assert err == "" and resolved == str(tmp_path)
+    by_name = {e.name: e for e in collapsed}
+    assert by_name["alpha"].has_children is True and by_name["alpha"].expanded is False
+    assert by_name["beta"].has_children is False and by_name["beta"].depth == 0
+    assert "nested" not in by_name
+
+    _, expanded_once, _ = scan_directories(str(tmp_path), home=str(tmp_path), expanded={str(a)})
+    names = [(e.name, e.depth, e.expanded, e.has_children) for e in expanded_once if not e.is_parent]
+    assert names == [
+        ("alpha", 0, True, True),
+        ("nested", 1, False, True),
+        ("beta", 0, False, False),
+    ]
+
+    _, expanded_twice, _ = scan_directories(str(tmp_path), home=str(tmp_path), expanded={str(a), str(nested)})
+    names2 = [(e.name, e.depth) for e in expanded_twice if not e.is_parent]
+    assert ("leaf", 2) in names2 and ("loop", 2) in names2
+    # Expanding the symlink cycle back to alpha must not recurse infinitely.
+    _, cyclic, _ = scan_directories(
+        str(tmp_path), home=str(tmp_path), expanded={str(a), str(nested), str(nested / "loop")},
+    )
+    assert len(cyclic) < 20
+
+
+def test_direct_action_and_static_rows_expose_bypass_launchers(tmp_path):
+    work = tmp_path / "work"
+    work.mkdir()
+    runner = FakeTmux({"list-windows": "", "new-window": "7\n"})
+    ctx = _ctx(tmp_path, runner)
+    assert select_ops.run_action(ctx, ["direct", "claude", str(work), "sid-123"]) == 0
+    cmds = runner.commands()
+    new_win = next(c for c in cmds if c and c[0] == "new-window")
+    assert "--enter-direct" in new_win and "claude" in new_win and str(work) in new_win and "sid-123" in new_win
+    assert ["set-option", "-w", "-t", "=code:7", "--", "@tool", "direct-claude"] in cmds
+    assert ["set-option", "-w", "-t", "=code:7", "--", "@sid", "sid-123"] in cmds
+    # Codex rejects a Claude session id.
+    assert select_ops.run_action(ctx, ["direct", "codex", str(work), "sid-123"]) == 1
+    assert select_ops.run_action(ctx, ["direct", "codex", str(work)]) == 0
+    assert select_ops.run_action(ctx, ["direct", "agy", str(work)]) == 0
+    # Built-in direct entries appear in render_static and direct_tool_entries.
+    assert [t.direct_agent for t in direct_tool_entries()] == ["claude", "codex", "agy"]
+    static = render_static([], [], tmp_path / "tools.txt")
+    assert [r.split("\t")[:2] for r in static if r.startswith("DIRECT\t")] == [
+        ["DIRECT", "claude"], ["DIRECT", "codex"], ["DIRECT", "agy"],
+    ]
 
 
 def test_watch_is_single_instance_reclaims_stale_locks_and_exits_with_server(tmp_path):

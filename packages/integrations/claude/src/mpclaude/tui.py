@@ -39,10 +39,10 @@ from .select import (
 from .select_picker import HOT_RELOAD_EXIT_CODE, _stdin_is_live_tty
 from .tui_layout import WorkbenchScreen, compose_workbench
 from .tui_refresh import RefreshSocketServer
-from .tui_rows import dir_rows, recent_rows, render_empty_row, running_rows, session_rows, tool_rows
+from .tui_rows import SelectableRow, dir_rows, recent_rows, render_empty_row, running_rows, session_rows, tool_rows
 from .tui_strings import ui
 from .tui_styles import WORKBENCH_CSS
-from .tui_widgets import ActionListView, ConfirmModal, MkdirModal
+from .tui_widgets import ActionListView, ConfirmModal, DirectModal, MkdirModal
 
 if TYPE_CHECKING:
     from .select import DirEntryInfo, ProjectInfo, SessionInfo, ToolInfo, WindowInfo
@@ -110,6 +110,7 @@ class ClaudeSelectApp(App[None]):
         Binding("shift+tab", "cycle_pane_back", "", show=False, priority=True),
         Binding("n", "new_session", ui("binding.new_session"), key_display="n"),
         Binding("m", "mkdir", ui("binding.mkdir"), key_display="m"),
+        Binding("d", "open_direct", ui("binding.direct"), key_display="d"),
         Binding("s", "open_shell", ui("binding.open_shell"), key_display="s"),
         Binding("r", "refresh_all", ui("binding.refresh"), key_display="r"),
         Binding("ctrl+r", "refresh_all", "", show=False),
@@ -117,6 +118,13 @@ class ClaudeSelectApp(App[None]):
         Binding("2", "jump_section('recent')", "", show=False),
         Binding("3", "jump_section('dirs')", "", show=False),
         Binding("4", "jump_section('tools')", "", show=False),
+        Binding("right", "expand_dir", "", show=False),
+        Binding("l", "expand_dir", "", show=False),
+        Binding("left", "collapse_or_parent", "", show=False),
+        Binding("h", "collapse_or_parent", "", show=False),
+        Binding("space", "toggle_expand_dir", "", show=False),
+        Binding("backspace", "go_parent", "", show=False),
+        Binding("~", "go_home", "", show=False),
         Binding("x", "close_or_remove", "", show=False),
         Binding("ctrl+x", "close_or_remove", "", show=False),
         Binding("escape", "unwind", "", show=False),
@@ -170,6 +178,7 @@ class ClaudeSelectApp(App[None]):
         self._tools: list[ToolInfo] = []
         self._dir_entries: list[DirEntryInfo] = []
         self._dir_err = ""
+        self._expanded_dirs: set[str] = set()
         self._sessions_dir: str | None = None
         self._sessions: list[SessionInfo] = []
         self._sessions_return_section = "recent"
@@ -216,6 +225,17 @@ class ClaudeSelectApp(App[None]):
             self.persist_error = None
         except OSError as exc:
             self.persist_error = f"{self.dir_file}: {exc.strerror or exc}"
+
+    def _persist_browse_dir(self) -> None:
+        self._persist_dir_file()
+        saver = getattr(self.backend, "save_browse_dir", None)
+        if callable(saver):
+            saver(self.bdir)
+
+    def _is_dir_list_focused(self) -> bool:
+        if self._is_modal_open() or self._is_filter_focused() or self._sessions_dir is not None:
+            return False
+        return isinstance(self.focused, ActionListView) and self.focused.id == "dir-list"
 
     def _base_screen(self) -> Screen:
         return self.screen_stack[0]
@@ -437,8 +457,15 @@ class ClaudeSelectApp(App[None]):
             await self._maybe_hot_reload()
 
     def _load_dirs_sync(self) -> None:
-        resolved, entries, err = self.backend.list_dirs(self.bdir)
+        try:
+            resolved, entries, err = self.backend.list_dirs(self.bdir, expanded=self._expanded_dirs)
+        except TypeError:
+            resolved, entries, err = self.backend.list_dirs(self.bdir)
         self.bdir = resolved
+        prefix = "/" if resolved == "/" else resolved + os.sep
+        self._expanded_dirs = {
+            p for p in self._expanded_dirs if p.startswith(prefix) and os.path.isdir(p)
+        }
         self._dir_entries = entries
         self._dir_err = err
 
@@ -693,6 +720,18 @@ class ClaudeSelectApp(App[None]):
     def _on_btn_mkdir(self) -> None:
         self.action_mkdir()
 
+    @on(Button.Pressed, "#btn-direct")
+    def _on_btn_direct(self) -> None:
+        self._open_direct_modal(self.bdir)
+
+    @on(Button.Pressed, "#btn-home")
+    def _on_btn_home(self) -> None:
+        self._spawn(self._enter_directory(os.path.expanduser("~")))
+
+    @on(Button.Pressed, "#btn-root")
+    def _on_btn_root(self) -> None:
+        self._spawn(self._enter_directory("/"))
+
     @on(Button.Pressed, "#btn-shell")
     def _on_btn_shell(self) -> None:
         self.action_open_shell()
@@ -700,6 +739,11 @@ class ClaudeSelectApp(App[None]):
     @on(Button.Pressed, "#btn-back")
     def _on_btn_back(self) -> None:
         self._close_sessions_view()
+
+    @on(Button.Pressed, "#btn-sess-direct")
+    def _on_btn_sess_direct(self) -> None:
+        target, sid = self._resolve_sessions_direct_target()
+        self._open_direct_modal(target, resume_sid=sid)
 
     @on(Button.Pressed, "#btn-sess-new")
     def _on_btn_sess_new(self) -> None:
@@ -716,8 +760,17 @@ class ClaudeSelectApp(App[None]):
             idx = payload.index
             self._run_action(lambda: self.backend.switch_window(idx), "error.switch_window")
         elif row.row_kind == "TOOL":
-            name = payload.name
-            self._run_action(lambda: self.backend.open_tool(name), "error.open_tool", close_sessions=False)
+            direct_agent = getattr(payload, "direct_agent", "")
+            if direct_agent:
+                target = self._sessions_dir or self.bdir
+                self._run_action(
+                    lambda: self.backend.open_direct(direct_agent, target),
+                    "error.open_direct",
+                    close_sessions=False,
+                )
+            else:
+                name = payload.name
+                self._run_action(lambda: self.backend.open_tool(name), "error.open_tool", close_sessions=False)
         elif row.row_kind == "PROJECT":
             self._spawn(self._open_sessions_view(payload.cwd, return_section="recent"))
         elif row.row_kind == "DIR":
@@ -730,11 +783,13 @@ class ClaudeSelectApp(App[None]):
                 sid, sdir = payload.sid, payload.dir
                 self._run_action(lambda: self.backend.resume_session(sid, sdir), "error.resume_session")
 
-    async def _enter_directory(self, path: str) -> None:
+    async def _enter_directory(self, path: str, *, preserve_key: str = "") -> None:
         if not path or not os.path.isdir(path):
             self.notify(ui("notify.dir_unreachable", path=path), severity="warning", markup=False)
             return
         self.bdir = os.path.normpath(path)
+        self._expanded_dirs.clear()
+        self._persist_browse_dir()
         self._load_dirs_sync()
         # Changing directory clears the filter so the new contents are visible at once.
         if self._filter_query:
@@ -742,7 +797,7 @@ class ClaudeSelectApp(App[None]):
             self._filter_input().value = ""
             await self._render_all()
         else:
-            await self._render_dirs(preserve_key="")
+            await self._render_dirs(preserve_key=preserve_key)
         self._list("#dir-list").focus()
 
     # ── Key actions ──────────────────────────────────────────────────────────
@@ -816,7 +871,125 @@ class ClaudeSelectApp(App[None]):
                     return row.payload.cwd
                 if row.row_kind == "WIN" and row.payload.proj and os.path.isdir(row.payload.proj):
                     return row.payload.proj
+                if row.row_kind == "DIR" and not row.payload.is_parent and os.path.isdir(row.payload.path):
+                    return row.payload.path
         return self.bdir
+
+    def _resolve_sessions_direct_target(self) -> tuple[str, str]:
+        target = self._sessions_dir or self.bdir
+        row = self._list("#sessions-list").highlighted_row()
+        sid = row.payload.sid if row is not None and row.selectable and row.row_kind == "SESSION" else ""
+        return target, sid
+
+    def _resolve_direct_target(self) -> tuple[str, str]:
+        if self._sessions_dir is not None:
+            return self._resolve_sessions_direct_target()
+        focused = self.focused
+        if isinstance(focused, ActionListView):
+            row = focused.highlighted_row()
+            if row is not None and row.selectable:
+                if row.row_kind == "WIN":
+                    proj = row.payload.proj if row.payload.proj and os.path.isdir(row.payload.proj) else self.bdir
+                    return proj, row.payload.sid or ""
+                if row.row_kind == "PROJECT" and os.path.isdir(row.payload.cwd):
+                    return row.payload.cwd, ""
+                if row.row_kind == "DIR" and not row.payload.is_parent and os.path.isdir(row.payload.path):
+                    return row.payload.path, ""
+        return self.bdir, ""
+
+    def _open_direct_modal(self, target_dir: str, *, resume_sid: str = "") -> None:
+        if not target_dir or not os.path.isdir(target_dir):
+            self.notify(ui("notify.dir_missing", path=target_dir), severity="warning", markup=False)
+            return
+
+        async def _launch(choice: tuple[str, str]) -> None:
+            agent, sid = choice
+            await self._execute_action(
+                lambda: self.backend.open_direct(agent, target_dir, sid),
+                exit_in_once=True,
+                close_sessions=True,
+                err_prefix=ui("error.open_direct"),
+            )
+
+        self._ask(DirectModal(target_dir, resume_sid=resume_sid), _launch)
+
+    def action_open_direct(self) -> None:
+        """d: choose a direct-subscription CLI (Claude Code / Codex / AGY) bypassing UCP."""
+        if self._is_modal_open() or self._is_filter_focused():
+            return
+        target_dir, resume_sid = self._resolve_direct_target()
+        self._open_direct_modal(target_dir, resume_sid=resume_sid)
+
+    async def _set_dir_expanded(self, path: str, expand: bool) -> None:
+        norm = os.path.normpath(path)
+        if expand:
+            self._expanded_dirs.add(norm)
+        else:
+            prefix = norm + os.sep
+            self._expanded_dirs = {p for p in self._expanded_dirs if p != norm and not p.startswith(prefix)}
+        self._load_dirs_sync()
+        await self._render_dirs(preserve_key=f"dir:{norm}")
+
+    def action_expand_dir(self) -> None:
+        """Right / l: expand a folder inline in #dir-list (or step into its first child)."""
+        if not self._is_dir_list_focused():
+            return
+        lv = self._list("#dir-list")
+        row = lv.highlighted_row()
+        if row is None or not row.selectable or row.row_kind != "DIR":
+            return
+        entry = row.payload
+        if entry.is_parent or not entry.has_children:
+            return
+        if entry.expanded:
+            lv.move_selection(1)
+            return
+        self._spawn(self._set_dir_expanded(entry.path, True))
+
+    def action_toggle_expand_dir(self) -> None:
+        """Space: toggle inline expansion of the highlighted folder in #dir-list."""
+        if not self._is_dir_list_focused():
+            return
+        row = self._list("#dir-list").highlighted_row()
+        if row is None or not row.selectable or row.row_kind != "DIR":
+            return
+        entry = row.payload
+        if entry.is_parent or not entry.has_children:
+            return
+        self._spawn(self._set_dir_expanded(entry.path, not entry.expanded))
+
+    def action_collapse_or_parent(self) -> None:
+        """Left / h: collapse an expanded folder, jump to its parent node, or navigate to parent dir."""
+        if not self._is_dir_list_focused():
+            return
+        lv = self._list("#dir-list")
+        row = lv.highlighted_row()
+        if row is not None and row.selectable and row.row_kind == "DIR":
+            entry = row.payload
+            if not entry.is_parent and entry.expanded:
+                self._spawn(self._set_dir_expanded(entry.path, False))
+                return
+            if not entry.is_parent and entry.depth > 0:
+                parent_key = f"dir:{os.path.dirname(entry.path)}"
+                for idx, node in enumerate(lv._nodes):
+                    if isinstance(node, SelectableRow) and node.row_key == parent_key:
+                        lv.index = idx
+                        return
+        self.action_go_parent()
+
+    def action_go_parent(self) -> None:
+        """Backspace: navigate the folder browser up to the parent directory."""
+        if not self._is_dir_list_focused() or self.bdir == "/":
+            return
+        previous = self.bdir
+        parent = os.path.dirname(self.bdir)
+        self._spawn(self._enter_directory(parent, preserve_key=f"dir:{previous}"))
+
+    def action_go_home(self) -> None:
+        """~: jump the folder browser back to the user's home directory."""
+        if not self._is_dir_list_focused():
+            return
+        self._spawn(self._enter_directory(os.path.expanduser("~")))
 
     def action_mkdir(self) -> None:
         """m: open the directory creation modal for the current folder."""

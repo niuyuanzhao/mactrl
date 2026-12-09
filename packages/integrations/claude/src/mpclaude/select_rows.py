@@ -8,10 +8,12 @@ import time
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 
-from mpcore.fs import stat_passive
+from mpcore.fs import stat_passive, write_file_locked
 from mpcore.paths import plugin_cache_dir
 from mpcore.process import run_argv
 
+from .direct_agents import DIRECT_AGENT_IDS
+from .paths import state_dir
 from .select_model import UNIT_SEP, DirEntryInfo, ProjectInfo, SessionInfo, ToolInfo
 from .titles import TitleResolver, head_cwd, mangle_project_path, sanitize_title
 from .tui_strings import ui
@@ -177,32 +179,128 @@ def validate_dirname(name: str) -> str | None:
     return None
 
 
-def scan_directories(bdir: str, *, home: str | None = None) -> tuple[str, list[DirEntryInfo], str]:
-    """List visible subdirectories of bdir (falling back to home) as (dir, entries, error)."""
-    home_dir = home or os.path.expanduser("~")
-    target = bdir or home_dir
-    if not os.path.isdir(target):
-        target = home_dir if os.path.isdir(home_dir) else "/"
-    target = os.path.normpath(target) or "/"
-    entries: list[DirEntryInfo] = []
-    if target != "/":
-        entries.append(DirEntryInfo(path=os.path.dirname(target) or "/", name="..", is_parent=True))
-    error = ""
-    subdirs: list[DirEntryInfo] = []
+def last_browse_dir_path(env: Mapping[str, str] | None = None, *, home: Path | str | None = None) -> Path:
+    """Return the persistent path that remembers the menu's last browsed folder."""
+    return state_dir(env, home=home) / "claude-select-last-dir"
+
+
+def _nearest_existing_dir(candidate: str, home: str) -> str:
+    target = os.path.normpath(candidate) if candidate else ""
+    while target and not os.path.isdir(target):
+        parent = os.path.dirname(target)
+        if parent == target:
+            target = ""
+            break
+        target = parent
+    if target and os.path.isdir(target):
+        return target
+    return os.path.normpath(home) if home and os.path.isdir(home) else "/"
+
+
+def load_last_browse_dir(home: str, *, env: Mapping[str, str] | None = None, path: Path | None = None) -> str:
+    """Load the last browsed folder, walking up ancestors when deleted and falling back to home."""
+    target_file = path or last_browse_dir_path(env, home=home)
     try:
-        with os.scandir(target) as scan:
+        raw = target_file.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError):
+        return _nearest_existing_dir(home, home)
+    saved = raw[0].strip() if raw else ""
+    if not saved or not os.path.isabs(saved):
+        return _nearest_existing_dir(home, home)
+    return _nearest_existing_dir(saved, home)
+
+
+def save_last_browse_dir(
+    directory: str, *, home: Path | str | None = None, env: Mapping[str, str] | None = None, path: Path | None = None,
+) -> None:
+    """Persist the last browsed folder atomically (best-effort when the directory exists)."""
+    if not directory or not os.path.isdir(directory):
+        return
+    target_file = path or last_browse_dir_path(env, home=home)
+    try:
+        target_file.parent.mkdir(parents=True, exist_ok=True)
+        write_file_locked(target_file, (os.path.normpath(directory) + "\n").encode("utf-8"))
+    except OSError:
+        pass
+
+
+def direct_tool_entries() -> list[ToolInfo]:
+    """Return built-in direct-subscription launchers (Claude Code, Codex, AGY) for the Tools pane."""
+    return [
+        ToolInfo(name=f"direct-{aid}", label=ui(f"direct.{aid}_tool"), direct_agent=aid)
+        for aid in DIRECT_AGENT_IDS
+    ]
+
+
+def _list_visible_subdirs(path: str) -> tuple[list[tuple[str, str]], str]:
+    subdirs: list[tuple[str, str]] = []
+    try:
+        with os.scandir(path) as scan:
             for entry in scan:
                 if entry.name.startswith("."):
                     continue
                 try:
                     if entry.is_dir(follow_symlinks=True):
-                        subdirs.append(DirEntryInfo(path=entry.path, name=entry.name))
+                        subdirs.append((entry.path, entry.name))
                 except OSError:
                     continue
     except OSError as exc:
-        error = exc.strerror or str(exc)
-    subdirs.sort(key=lambda item: (item.name.lower(), item.name))
-    return target, entries + subdirs, error
+        return [], exc.strerror or str(exc)
+    subdirs.sort(key=lambda item: (item[1].lower(), item[1]))
+    return subdirs, ""
+
+
+def _dir_has_subdirs(path: str) -> bool:
+    try:
+        with os.scandir(path) as scan:
+            for entry in scan:
+                if entry.name.startswith("."):
+                    continue
+                try:
+                    if entry.is_dir(follow_symlinks=True):
+                        return True
+                except OSError:
+                    continue
+    except OSError:
+        return False
+    return False
+
+
+def scan_directories(
+    bdir: str, *, home: str | None = None, expanded: Iterable[str] = (), max_depth: int = 4,
+) -> tuple[str, list[DirEntryInfo], str]:
+    """List visible subdirectories of bdir (with optional inline expanded subtrees) as (dir, entries, error)."""
+    home_dir = home or os.path.expanduser("~")
+    target = _nearest_existing_dir(bdir or home_dir, home_dir)
+    entries: list[DirEntryInfo] = []
+    if target != "/":
+        entries.append(DirEntryInfo(path=os.path.dirname(target) or "/", name="..", is_parent=True))
+    expanded_set = {os.path.normpath(p) for p in expanded if p}
+    root_children, error = _list_visible_subdirs(target)
+
+    def _append(children: Sequence[tuple[str, str]], depth: int, seen_real: frozenset[str]) -> None:
+        for child_path, child_name in children:
+            norm = os.path.normpath(child_path)
+            can_expand = depth < max_depth and _dir_has_subdirs(child_path)
+            is_expanded = can_expand and norm in expanded_set
+            entries.append(DirEntryInfo(
+                path=child_path, name=child_name, depth=depth, expanded=is_expanded, has_children=can_expand,
+            ))
+            if is_expanded:
+                try:
+                    rp = os.path.realpath(child_path)
+                except OSError:
+                    continue
+                if rp not in seen_real:
+                    nested, _ = _list_visible_subdirs(child_path)
+                    _append(nested, depth + 1, seen_real | {rp})
+
+    try:
+        root_real = frozenset({os.path.realpath(target)})
+    except OSError:
+        root_real = frozenset()
+    _append(root_children, 0, root_real)
+    return target, entries, error
 
 
 def _row(action: str, key: str, display: str) -> str:
@@ -223,16 +321,21 @@ def render_running(windows: Sequence[Sequence[str]]) -> list[str]:
 
 
 def render_static(tools: Sequence[ToolInfo], projects: Sequence[ProjectInfo], tools_file: Path) -> list[str]:
-    """Render the tools section (shell row plus registry) and all recent projects."""
+    """Render the tools section (shell row, registered tools, direct launchers) and recent projects."""
     rows = [_row("HEAD", "", " "), _row("HEAD", "", f"{DIM}{ui('menu.tools_head')}{RESET}"),
             _row("SHELL", "", f"{ui('menu.shell_row')}  {DIM}{ui('menu.shell_hint')}{RESET}")]
     for tool in tools:
         if tool.is_warning:
             rows.append(_row("HEAD", "", f"{WARN}{ui('menu.tools_warning', reason=tool.label)}{RESET}"))
+        elif tool.direct_agent:
+            rows.append(_row("DIRECT", tool.direct_agent, f"⚡ {tool.label}"))
         else:
             rows.append(_row("TOOL", tool.name, f"◇ {tool.label}"))
     if not tools:
         rows.append(_row("HEAD", "", f"{DIM}{ui('menu.tools_empty', path=tools_file)}{RESET}"))
+    for entry in direct_tool_entries():
+        if not any(t.direct_agent == entry.direct_agent for t in tools):
+            rows.append(_row("DIRECT", entry.direct_agent, f"⚡ {entry.label}"))
     rows += [_row("HEAD", "", " "), _row("HEAD", "", f"{DIM}{ui('menu.recent_head')}{RESET}")]
     for project in projects:
         rows.append(_row("RHERE", project.cwd, f"★ {os.path.basename(project.cwd)}  {DIM}{project.meta}{RESET}"))
@@ -242,11 +345,12 @@ def render_static(tools: Sequence[ToolInfo], projects: Sequence[ProjectInfo], to
 
 
 def render_dirs(bdir: str, *, home: str) -> list[str]:
-    """Render the folder browser rows for bdir (falling back to home)."""
-    target = bdir if bdir and os.path.isdir(bdir) else home
+    """Render the folder browser rows for bdir (falling back to home), with MKDIR first."""
+    target = _nearest_existing_dir(bdir or home, home)
     rows = [_row("HEAD", "", " "), _row("HEAD", "", f"{DIM}{ui('menu.dirs_head', dir=target)}{RESET}"),
-            _row("NEW", target, ui("menu.new_here")), _row("RHERE", target, ui("menu.resume_here")),
-            _row("MKDIR", target, ui("menu.mkdir_row"))]
+            _row("MKDIR", target, ui("menu.mkdir_row")),
+            _row("NEW", target, ui("menu.new_here")),
+            _row("RHERE", target, ui("menu.resume_here"))]
     _, entries, _ = scan_directories(target, home=home)
     for entry in entries:
         if entry.is_parent:

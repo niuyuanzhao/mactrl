@@ -67,15 +67,21 @@ def _row(kind: str, key: str, payload: Any, content: Text, *, classes: str, aux:
 
 
 def render_window_row(w: WindowInfo) -> SelectableRow:
-    """Render one running tmux window: bell, tool, or Claude session styling."""
+    """Render one running tmux window: bell, direct-subscription, tool, or Claude session styling."""
     title_style = "bold #f0f6fc" if w.active or w.bell else "#e6edf3"
+    is_direct = w.tool.startswith("direct-")
     if w.bell:
         marker = [("🔔 ", "bold #f85149"), (f"#{w.index} ", "bold #f0883e")]
+    elif is_direct:
+        marker = [("⚡ ", "bold #f0b754"), (f"#{w.index} ", "bold #d29922")]
     elif w.tool:
         marker = [("◇ ", "bold #79c0ff"), (f"#{w.index} ", "bold #58a6ff")]
     else:
         marker = [("● ", "bold #3fb950" if w.active else "#3fb950"), (f"#{w.index} ", "bold #58a6ff")]
-    if w.tool:
+    if is_direct:
+        base = _basename(w.proj) or w.name
+        aux = [(base, "#8b949e"), (f" · {ui('row.direct_tool_aux')}", "#f0b754")]
+    elif w.tool:
         aux = [(ui("row.tool_window_aux"), "#79c0ff")]
     else:
         aux = [(_basename(w.proj) or w.name, "#8b949e")]
@@ -89,10 +95,18 @@ def render_window_row(w: WindowInfo) -> SelectableRow:
 
 
 def render_tool_row(t: ToolInfo) -> SelectableRow:
-    """Render one registered tool, or a non-selectable warning for a bad registry line."""
+    """Render one registered tool, built-in direct launcher, or non-selectable warning."""
     if t.is_warning:
         content = Text.assemble(("⚠ ", "bold #d29922"), (t.label, "#e3b341"))
         return _row("WARN", f"warn:{t.label}", t, content, classes="tool-row warning-row", selectable=False)
+    if t.direct_agent:
+        content = Text.assemble(("⚡ ", "bold #f0b754"), (t.label, "bold #ffd88a" if t.open_win else "#f0e6d2"))
+        aux = (
+            Text(f"● #{t.open_win}", style="bold #3fb950")
+            if t.open_win
+            else Text(ui("row.direct_tool_aux"), style="#c99a49")
+        )
+        return _row("TOOL", f"tool:{t.name}", t, content, classes="tool-row direct-tool-row", aux=aux)
     content = Text.assemble(("◇ ", "bold #79c0ff"), (t.label, "bold #f0f6fc" if t.open_win else "#e6edf3"))
     aux = Text(f"● #{t.open_win}", style="bold #3fb950") if t.open_win else None
     return _row("TOOL", f"tool:{t.name}", t, content, classes="tool-row", aux=aux)
@@ -112,12 +126,26 @@ def render_project_row(p: ProjectInfo, dup_names: set[str]) -> SelectableRow:
 
 
 def render_dir_row(entry: DirEntryInfo) -> SelectableRow:
-    """Render one subdirectory, or the parent-directory entry."""
+    """Render one directory row (with inline tree disclosure/indentation) or the parent entry."""
     if entry.is_parent:
         content = Text.assemble(("↰ ", "#8b949e"), (ui("row.parent_dir"), "bold #c9d1d9"))
         return _row("DIR", "dir:..", entry, content, classes="dir-row parent-row")
-    content = Text.assemble(("📁 ", "#79c0ff"), (f"{entry.name}/", "#e6edf3"))
-    return _row("DIR", f"dir:{entry.path}", entry, content, classes="dir-row")
+    parts: list[tuple[str, str]] = []
+    if entry.depth > 0:
+        parts.append(("  " * entry.depth, ""))
+    if entry.has_children:
+        chevron = "▾ " if entry.expanded else "▸ "
+        parts.append((chevron, "bold #79c0ff" if entry.expanded else "#8b949e"))
+    elif entry.depth > 0:
+        parts.append(("  ", ""))
+    parts.append(("📁 ", "#79c0ff"))
+    parts.append((f"{entry.name}/", "bold #f0f6fc" if entry.expanded else "#e6edf3"))
+    classes = "dir-row"
+    if entry.has_children:
+        classes += " expandable-dir"
+    if entry.expanded:
+        classes += " expanded-dir"
+    return _row("DIR", f"dir:{entry.path}", entry, Text.assemble(*parts), classes=classes)
 
 
 def render_session_row(s: SessionInfo) -> SelectableRow:

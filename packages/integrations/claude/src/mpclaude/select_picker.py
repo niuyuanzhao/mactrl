@@ -22,8 +22,8 @@ from mpcore.fs import write_file_locked
 from .select_model import SelectContext, valid_window_index
 from .select_ops import kill_window, open_session_windows, run_action, sync_names, window_table
 from .select_rows import (
-    excluded_project_cwds, list_projects, list_sessions, read_tool_registry, render_dirs, render_running,
-    render_sessions, render_static, validate_dirname,
+    excluded_project_cwds, list_projects, list_sessions, load_last_browse_dir, read_tool_registry, render_dirs,
+    render_running, render_sessions, render_static, save_last_browse_dir, validate_dirname,
 )
 from .select_watch import package_fingerprint, package_syntax_ok, runtime_dir
 from .titles import TitleResolver
@@ -238,7 +238,8 @@ def run_picker(
     env: Mapping[str, str] | None = None,
 ) -> int:
     """Run fzf once, or stay resident and detach on Esc while the terminal is available."""
-    bdir, sdir = str(ctx.home), ""
+    source = os.environ if env is None else env
+    bdir, sdir = load_last_browse_dir(str(ctx.home), env=source), ""
     started = fingerprint()
     pending = bool(args) and args[0] == "--pending"
     current = PickResult("", "", bdir)
@@ -255,12 +256,15 @@ def run_picker(
             current = pick(ctx, bdir, sdir, mode)
             if current.bdir:
                 bdir = current.bdir
+                save_last_browse_dir(bdir, home=ctx.home, env=source)
             reload_if_changed(ctx, mode, started, PickResult(current.action, current.key, bdir), exec_fn=exec_fn,
                               fingerprint=fingerprint)
         action, key = current.action, current.key
         pending = False
         if action == "DIR":
-            bdir = key if os.path.isdir(key) else bdir
+            if os.path.isdir(key):
+                bdir = key
+                save_last_browse_dir(bdir, home=ctx.home, env=source)
         elif action == "RHERE":
             sdir = key if os.path.isdir(key) else sdir
         elif action == "BACK":
@@ -269,10 +273,10 @@ def run_picker(
             prompt_mkdir(key)
         elif action == "HEAD":
             continue
-        elif action in ("WIN", "NEW", "RESUMEID", "TOOL", "SHELL"):
+        elif action in ("WIN", "NEW", "RESUMEID", "TOOL", "DIRECT", "SHELL"):
             if action in ("WIN", "NEW", "RESUMEID"):
                 sdir = ""
-            _dispatch_pick(ctx, action, key, env)
+            _dispatch_pick(ctx, action, key, env, bdir=bdir)
             if mode == "once":
                 return 0
         elif action in ("", "__QUIT__"):
@@ -282,10 +286,12 @@ def run_picker(
                 return 0
 
 
-def _dispatch_pick(ctx: SelectContext, action: str, key: str, env: Mapping[str, str] | None) -> None:
+def _dispatch_pick(
+    ctx: SelectContext, action: str, key: str, env: Mapping[str, str] | None, *, bdir: str = "",
+) -> None:
     sid, _, directory = key.partition("\x1f")
     verbs = {"WIN": ["win", key], "NEW": ["new", key], "RESUMEID": ["resume", sid, directory], "TOOL": ["tool", key],
-             "SHELL": ["shell"]}
+             "DIRECT": ["direct", key, bdir or str(ctx.home)], "SHELL": ["shell"]}
     run_action(ctx, verbs[action], env=env)
 
 
@@ -350,16 +356,17 @@ def run_menu_entry(
         return 0
     if (args and args[0] == "--pending") or source.get("CLAUDE_SELECT_UI", "tui") == "fzf":
         return picker(ctx, mode, args, env=source)
-    bdir = str(ctx.home)
+    bdir = load_last_browse_dir(str(ctx.home), env=source)
     if len(args) > 1 and args[0] == "--dir" and os.path.isdir(args[1]):
         bdir = args[1]
     run_tui = tui or (lambda c, m, d: try_run_tui(c, m, d, env=source))
     while True:
         rc, last = run_tui(ctx, mode, bdir)
-        if rc >= 128 or (mode == "loop" and not loop_is_live()):
-            return rc
         if last and os.path.isdir(last):
             bdir = last
+            save_last_browse_dir(bdir, home=ctx.home, env=source)
+        if rc >= 128 or (mode == "loop" and not loop_is_live()):
+            return rc
         if rc == 0:
             if mode == "once":
                 return 0

@@ -59,6 +59,7 @@ class ToolInfo:
     cmd: str = ""
     is_warning: bool = False
     open_win: str = ""
+    direct_agent: str = ""
 
 
 @dataclass(frozen=True)
@@ -77,6 +78,9 @@ class DirEntryInfo:
     path: str
     name: str
     is_parent: bool = False
+    depth: int = 0
+    expanded: bool = False
+    has_children: bool = False
 
 
 @dataclass(frozen=True)

@@ -5,7 +5,7 @@ from __future__ import annotations
 import errno
 import os
 import re
-from collections.abc import Callable, MutableMapping, Sequence
+from collections.abc import Callable, Iterable, MutableMapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -18,7 +18,8 @@ from .select_model import (
 )
 from .select_ops import kill_window, list_windows, open_session_windows, run_action
 from .select_rows import (
-    excluded_project_cwds, list_projects, list_sessions, read_tool_registry, scan_directories, validate_dirname,
+    direct_tool_entries, excluded_project_cwds, list_projects, list_sessions, read_tool_registry, save_last_browse_dir,
+    scan_directories, validate_dirname,
 )
 from .select_watch import package_syntax_ok
 from .titles import TitleResolver
@@ -227,16 +228,20 @@ class Backend:
         return list_projects(self.ctx.claude_dir, excluded=excluded_project_cwds())
 
     def list_tools(self) -> list[ToolInfo]:
-        """Return registered tools, with malformed registry lines as warning entries."""
-        return read_tool_registry(self.ctx.tools_file, home=self.ctx.home)
+        """Return registered tools plus built-in direct-subscription launchers."""
+        return [*read_tool_registry(self.ctx.tools_file, home=self.ctx.home), *direct_tool_entries()]
 
     def list_sessions(self, dir_path: str) -> list[SessionInfo]:
         """Return a directory's sessions; ones open in a window are WIN entries."""
         return list_sessions(self.title_resolver, dir_path, open_session_windows(self.ctx))
 
-    def list_dirs(self, bdir: str) -> tuple[str, list[DirEntryInfo], str]:
-        """Return (resolved dir, entries, error) for the folder browser."""
-        return scan_directories(bdir, home=str(self.ctx.home))
+    def list_dirs(self, bdir: str, *, expanded: Iterable[str] = ()) -> tuple[str, list[DirEntryInfo], str]:
+        """Return (resolved dir, entries, error) for the folder browser (with optional expanded tree)."""
+        return scan_directories(bdir, home=str(self.ctx.home), expanded=expanded)
+
+    def save_browse_dir(self, dir_path: str) -> None:
+        """Persist the user's current folder browser path for future menu launches."""
+        save_last_browse_dir(dir_path, home=self.ctx.home)
 
     def switch_window(self, idx: str) -> tuple[bool, str]:
         """Select a code window and return a client parked on shell to code."""
@@ -253,6 +258,10 @@ class Backend:
     def open_tool(self, tool_name: str) -> tuple[bool, str]:
         """Open or switch to a registered tool window."""
         return self._action("tool", tool_name)
+
+    def open_direct(self, agent: str, dir_path: str, sid: str = "") -> tuple[bool, str]:
+        """Open a direct-subscription CLI window (claude, codex, agy) bypassing gateway routing."""
+        return self._action("direct", agent, dir_path, *([sid] if sid else []))
 
     def open_shell(self) -> tuple[bool, str]:
         """Open the standalone shell (or ask the WebUI page to open its split)."""

@@ -157,15 +157,22 @@ def detect_self_homebrew_pin(
         if sys.prefix:
             candidates.append(Path(sys.prefix))
         candidates.append(Path(__file__))
+        for env_key in ("MACTRL_HOMEBREW_SRC", "MACTRL_TCC_ANCHOR_BIN"):
+            raw_hint = (os.environ.get(env_key) or "").strip()
+            if raw_hint:
+                candidates.append(Path(raw_hint).expanduser())
         search_path = os.pathsep.join(
             part for part in (os.environ.get("PATH", ""), "/opt/homebrew/bin", "/usr/local/bin") if part
         )
-        try:
-            found = shutil.which("mactrl", path=search_path)
-        except TypeError:
-            found = shutil.which("mactrl")
-        if found:
-            candidates.append(Path(found))
+        for path_arg in (search_path, "/opt/homebrew/bin:/usr/local/bin"):
+            try:
+                found = shutil.which("mactrl", path=path_arg)
+            except TypeError:
+                found = shutil.which("mactrl")
+            if found:
+                candidate = Path(found)
+                if candidate not in candidates:
+                    candidates.append(candidate)
         if sys.executable:
             candidates.append(Path(sys.executable))
     for candidate in candidates:

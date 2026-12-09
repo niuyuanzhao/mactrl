@@ -142,22 +142,60 @@ def _running(row: dict[str, Any] | None) -> bool:
     return row is not None and (row.get("State") or {}).get("Running") is True
 
 
+def _ns_duration(ns: int) -> str:
+    """Format a positive nanosecond duration into a Compose duration string."""
+    if ns % 1_000_000_000 == 0:
+        return f"{ns // 1_000_000_000}s"
+    if ns % 1_000_000 == 0:
+        return f"{ns // 1_000_000}ms"
+    if ns % 1_000 == 0:
+        return f"{ns // 1_000}us"
+    return f"{ns}ns"
+
+
 def rollback_compose(old: dict[str, Any], project: str, service: str, container_name: str) -> dict[str, Any]:
-    """Snapshot a running container as a single-service compose project (its image, env, mounts, networks)."""
+    """Snapshot a running container as a single-service compose project (its image, env, mounts, healthcheck, networks)."""
     config = old.get("Config") or {}
     host = old.get("HostConfig") or {}
     if host.get("PortBindings"):
         raise ReleaseError("published_worker_requires_bootstrap")
+    stop_timeout = config.get("StopTimeout")
+    stop_grace = f"{stop_timeout}s" if type(stop_timeout) is int and stop_timeout > 0 else "60s"
     spec: dict[str, Any] = {"image": old["Image"], "container_name": container_name,
-                            "environment": list(config.get("Env") or []), "stop_grace_period": "60s"}
+                            "environment": list(config.get("Env") or []), "stop_grace_period": stop_grace}
     for old_key, new_key in (("Entrypoint", "entrypoint"), ("Cmd", "command"), ("WorkingDir", "working_dir"),
                              ("User", "user"), ("StopSignal", "stop_signal"), ("Hostname", "hostname")):
         if config.get(old_key):
             spec[new_key] = config[old_key]
-    if (restart := (host.get("RestartPolicy") or {}).get("Name")):
+    restart_policy = host.get("RestartPolicy") or {}
+    if (restart := restart_policy.get("Name")):
+        if restart == "on-failure" and restart_policy.get("MaximumRetryCount"):
+            restart = f"{restart}:{restart_policy['MaximumRetryCount']}"
         spec["restart"] = restart
     if (labels := {k: v for k, v in (config.get("Labels") or {}).items() if not k.startswith("com.docker.compose.")}):
         spec["labels"] = labels
+    if isinstance(hc := config.get("Healthcheck"), dict):
+        test = hc.get("Test")
+        if test == ["NONE"]:
+            spec["healthcheck"] = {"disable": True}
+        else:
+            hc_spec: dict[str, Any] = {}
+            if isinstance(test, list) and test:
+                hc_spec["test"] = list(test)
+            for old_key, new_key in (
+                ("Interval", "interval"),
+                ("Timeout", "timeout"),
+                ("StartPeriod", "start_period"),
+                ("StartInterval", "start_interval"),
+            ):
+                val = hc.get(old_key)
+                if type(val) is int and val > 0:
+                    hc_spec[new_key] = _ns_duration(val)
+            retries = hc.get("Retries")
+            if type(retries) is int and retries > 0:
+                hc_spec["retries"] = retries
+            if hc_spec:
+                spec["healthcheck"] = hc_spec
     for old_key, new_key in (("Init", "init"), ("ReadonlyRootfs", "read_only"), ("Privileged", "privileged"),
                              ("CapAdd", "cap_add"), ("CapDrop", "cap_drop"), ("SecurityOpt", "security_opt"),
                              ("ExtraHosts", "extra_hosts"), ("ShmSize", "shm_size")):
@@ -313,8 +351,12 @@ class DockerControl:
             raise ReleaseError("compose_project_missing")
         return cfg
 
-    def config_hashes(self, service: str) -> list[str]:
-        return self.run(["compose", *self._config.compose_args, "config", "--hash", service]).split()
+    def config_hashes(self, service: str, *, project: str | None = None, file: Path | None = None) -> list[str]:
+        if file is not None:
+            args = ["compose", *(["-p", project] if project else []), "-f", str(file), "config", "--hash", service]
+        else:
+            args = ["compose", *self._config.compose_args, "config", "--hash", service]
+        return self.run(args).split()
 
     def image_id(self, ref: str) -> str:
         images = self.json(["image", "inspect", ref])
@@ -322,9 +364,14 @@ class DockerControl:
             raise ReleaseError("prepared_image_required")
         return images[0]["Id"]
 
-    def compose_up(self, project: str, file: Path, service: str, *, recreate: bool = True) -> None:
+    def compose_up(self, project: str, file: Path, service: str, *, recreate: bool = True,
+                   force_recreate: bool = False) -> None:
+        if force_recreate and not recreate:
+            raise ValueError("force_recreate and recreate=False are mutually exclusive")
         args = ["compose", "-p", project, "-f", str(file), "up", "-d", "--no-build", "--pull", "never", "--no-deps"]
-        if not recreate:
+        if force_recreate:
+            args.append("--force-recreate")
+        elif not recreate:
             args.append("--no-recreate")
         self.run([*args, service], timeout=self._config.compose_timeout_s)
 
@@ -509,10 +556,22 @@ class ReleaseCoordinator:
             return False
         docker_context = self._resolve_context()
         actual = ((old or {}).get("Config", {}).get("Labels") or {}).get("com.docker.compose.config-hash")
-        if target_image == old_id["image"] and actual and actual in self.docker.config_hashes(self.config.worker_service):
-            self._write(self.receipt_path, {"container": old_id["id"], "image": target_image, "config": config_hash})
-            self._emit("deployment_unchanged")
-            return False
+        has_container_receipt = isinstance(receipt, dict) and receipt.get("container") == old_id["id"]
+        if not has_container_receipt and target_image == old_id["image"] and actual:
+            expected_hashes = set(self.docker.config_hashes(self.config.worker_service))
+            if actual not in expected_hashes:
+                probe = self.root / ".config-hash-probe.json"
+                try:
+                    self._write(probe, target)
+                    expected_hashes.update(
+                        self.docker.config_hashes(self.config.worker_service, project=project, file=probe)
+                    )
+                finally:
+                    probe.unlink(missing_ok=True)
+            if actual in expected_hashes:
+                self._write(self.receipt_path, {"container": old_id["id"], "image": target_image, "config": config_hash})
+                self._emit("deployment_unchanged")
+                return False
         assert old is not None
         rollback = rollback_compose(old, project, self.config.worker_service, self.config.worker_container)
         self._write(self.root / "target.json", target)
@@ -702,7 +761,8 @@ class ReleaseCoordinator:
 
     def _replace(self) -> None:
         try:
-            self.docker.compose_up(self._state["project"], self.root / "target.json", self.config.worker_service)
+            self.docker.compose_up(self._state["project"], self.root / "target.json", self.config.worker_service,
+                                   force_recreate=True)
         except ReleaseError:
             self._phase("rolling_back")
             self._rollback()
@@ -833,7 +893,8 @@ class ReleaseCoordinator:
             if self._state.get("phase") != "rollback_activating":
                 self._front_expected(self._current(old_worker=False))
                 if self._state.get("phase") != "rollback_starting":
-                    self.docker.compose_up(self._state["project"], self.root / "rollback.json", self.config.worker_service)
+                    self.docker.compose_up(self._state["project"], self.root / "rollback.json",
+                                           self.config.worker_service, force_recreate=True)
                     self._phase("rollback_starting")
                 found, worker = self._wait_worker(self._state["old_image"])
                 self._phase("rollback_activating", rollback_container=found["id"], rollback_boot=worker["boot_id"])
@@ -971,6 +1032,7 @@ class ReleaseCoordinator:
                 raise ReleaseError("worker_must_be_private")
             if self.config.frontdoor_service not in services:
                 raise ReleaseError("frontdoor_service_missing")
+            config_hash = _digest(cfg)
             stack = pin_services(cfg, [self.config.frontdoor_service, self.config.worker_service], self.docker)
             self._write(self.bootstrap_dir / "stack.json", stack)
             record = {
@@ -981,6 +1043,7 @@ class ReleaseCoordinator:
                 "restart": restart,
                 "worker_image": stack["services"][self.config.worker_service]["image"],
                 "front_image": stack["services"][self.config.frontdoor_service]["image"],
+                "config_hash": config_hash,
                 "project": cfg["name"], "docker_context": self._resolve_context(),
             }
             self.machine = self._bootstrap_machine(record)
@@ -1065,6 +1128,12 @@ class ReleaseCoordinator:
         if (front.get("state") != "serving" or front.get("owner") not in (None, "")
                 or front.get("worker_boot") != self._state["new_boot"] or front.get("target") != self.config.worker_target):
             raise ReleaseError("activation_not_confirmed")
+        if self._state.get("config_hash"):
+            self._write(self.receipt_path, {
+                "container": self._state["new_id"],
+                "image": self._state["worker_image"],
+                "config": self._state["config_hash"],
+            })
         self._phase("completed")
         self._emit("bootstrap_verified", worker_private=True, generation_matched=True)
         return "completed"

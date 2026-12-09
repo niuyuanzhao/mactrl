@@ -155,3 +155,53 @@ def test_install_anchor_app_unlinks_symlink_instead_of_rmtree(tmp_path: Path) ->
     assert not settings.app.is_symlink() and settings.app.is_dir()
     assert (outside / "keep.txt").read_text() == "safe"
 
+
+def test_tcc_anchor_payload_locates_binary_via_env_when_running_from_user_uv_python(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Running mactrl from ~/.local/bin/python3 locates Homebrew's tcc-anchor via MACTRL_TCC_ANCHOR_BIN."""
+    import sys
+    from mphost.anchor_app import resolve_anchor_payload
+    from mphost.settings import default_tcc_anchor_payload
+
+    fake_uv_py = tmp_path / "home" / ".local" / "bin" / "python3"
+    fake_uv_py.parent.mkdir(parents=True)
+    fake_uv_py.write_text("#!/bin/sh\n", encoding="utf-8")
+    monkeypatch.setattr(sys, "executable", str(fake_uv_py))
+
+    anchor_bin = tmp_path / "custom-brew" / "opt" / "mactrl" / "libexec" / "tcc-anchor" / "tcc-anchor"
+    anchor_bin.parent.mkdir(parents=True)
+    anchor_bin.write_bytes(b"#!/bin/sh\nexit 0\n")
+    anchor_bin.chmod(0o755)
+    monkeypatch.setenv("MACTRL_TCC_ANCHOR_BIN", str(anchor_bin))
+
+    # 1. Default AnchorAppSettings() picks up MACTRL_TCC_ANCHOR_BIN automatically.
+    assert default_tcc_anchor_payload() == str(anchor_bin)
+    default_settings = AnchorAppSettings(
+        app_path=str(tmp_path / "Applications" / "UV Host.app"),
+        executable_name="uv-host",
+        bundle_id="org.example.uvhost",
+        display_name="UV Host",
+    )
+    assert default_settings.payload == str(anchor_bin)
+    outcome = install_anchor_app(default_settings, runner=FakeCodesign())
+    assert outcome.changed and default_settings.executable.read_bytes() == b"#!/bin/sh\nexit 0\n"
+    assert inspect_anchor_app(default_settings, runner=FakeCodesign()).payload_matches is True
+
+    # 2. A host.yaml pointing at a missing default Homebrew formula path falls back to MACTRL_TCC_ANCHOR_BIN.
+    formula_default_settings = AnchorAppSettings(
+        app_path=str(tmp_path / "Applications" / "Fallback Host.app"),
+        executable_name="fallback-host",
+        bundle_id="org.example.fbhost",
+        display_name="Fallback Host",
+        payload=str(tmp_path / "absent-brew" / "opt" / "mactrl" / "libexec" / "tcc-anchor" / "tcc-anchor"),
+    )
+    assert resolve_anchor_payload(formula_default_settings) == anchor_bin
+    fb_outcome = install_anchor_app(formula_default_settings, runner=FakeCodesign())
+    assert fb_outcome.changed and formula_default_settings.executable.read_bytes() == b"#!/bin/sh\nexit 0\n"
+
+    # 3. Explicit nonexistent custom payload path STILL fails loudly with FileNotFoundError.
+    with pytest.raises(FileNotFoundError):
+        install_anchor_app(_settings(tmp_path, tmp_path / "explicit-absent"), runner=FakeCodesign())
+
+

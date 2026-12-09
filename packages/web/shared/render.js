@@ -311,6 +311,44 @@ export function mountXtermTerminal({
       term.loadAddon?.(candidate);
       webglAddon = candidate;
       webglActive = true;
+      // Guard against Chromium device-emulation / headless ResizeObserver bug where
+      // devicePixelContentBoxSize reports 1× CSS pixels at devicePixelRatio > 1, causing
+      // @xterm/addon-webgl to shrink canvas.{width,height} to 1× while gl.viewport stays dpr×.
+      const hostWin = container?.ownerDocument?.defaultView ?? globalThis.window ?? null;
+      const RepairRO = hostWin?.ResizeObserver ?? globalThis.ResizeObserver ?? null;
+      const getWebglCanvas = () => container?.querySelector?.('.xterm-screen canvas:not(.xterm-link-layer)') ?? null;
+      const repairWebglCanvasDpr = () => {
+        if (disposed || !webglActive) return;
+        const dpr = Number(hostWin?.devicePixelRatio);
+        if (!Number.isFinite(dpr) || dpr <= 1.01) return;
+        const glCanvas = getWebglCanvas();
+        if (!glCanvas) return;
+        const cssW = parseFloat(glCanvas.style?.width) || glCanvas.clientWidth || 0;
+        const cssH = parseFloat(glCanvas.style?.height) || glCanvas.clientHeight || 0;
+        if (!(cssW > 0 && cssH > 0)) return;
+        const minW = Math.round(cssW * dpr * 0.85);
+        const minH = Math.round(cssH * dpr * 0.85);
+        if (glCanvas.width >= minW && glCanvas.height >= minH) return;
+        const linkCanvas = container?.querySelector?.('.xterm-screen canvas.xterm-link-layer') ?? null;
+        const targetW = linkCanvas && linkCanvas.width >= minW ? linkCanvas.width : Math.round(cssW * dpr);
+        const targetH = linkCanvas && linkCanvas.height >= minH ? linkCanvas.height : Math.round(cssH * dpr);
+        if (glCanvas.width === targetW && glCanvas.height === targetH) return;
+        glCanvas.width = targetW;
+        glCanvas.height = targetH;
+        if (typeof term.refresh === 'function' && Number.isSafeInteger(term.rows) && term.rows > 0) {
+          term.refresh(0, term.rows - 1);
+        }
+      };
+      const initialGlCanvas = getWebglCanvas();
+      if (typeof RepairRO === 'function' && initialGlCanvas) {
+        try {
+          const dprObserver = new RepairRO(() => repairWebglCanvasDpr());
+          try { dprObserver.observe(initialGlCanvas, { box: 'device-pixel-content-box' }); }
+          catch { dprObserver.observe(initialGlCanvas); }
+          trackDisposable({ dispose: () => dprObserver.disconnect() });
+        } catch {}
+      }
+      repairWebglCanvasDpr();
       if (typeof candidate.onContextLoss === 'function') {
         const ctxLossDisp = candidate.onContextLoss(() => {
           if (disposed || !webglAddon) return;

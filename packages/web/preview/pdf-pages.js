@@ -130,7 +130,7 @@ export function createPdfPageView({
     if (img.dataset.fb) { img.setAttribute('src', img.dataset.fb); return; }
     fallbackBusy.add(img);
     try {
-      if (!stale && img.dataset.src?.startsWith('/api/pagesvg')) {
+      if (!stale && vectorPages && img.dataset.src?.startsWith('/api/pagesvg')) {
         const r = await fetchImpl(img.dataset.src, { method: 'GET', cache: 'no-store', credentials: 'same-origin' })
           .catch(() => null);
         if (!isCurrent(my)) return;
@@ -156,7 +156,7 @@ export function createPdfPageView({
       const url = (win?.URL ?? globalThis.URL).createObjectURL(blob);
       pageBlobs.push(url);
       img.dataset.fb = url;
-      if (img.getAttribute('src') || stale) img.setAttribute('src', url);
+      if (!suspended && (img.getAttribute('src') || pg.dataset.want === '1' || stale)) img.setAttribute('src', url);
     } catch (error) {
       onWarning('[pdf] page fallback failed:', error);
     } finally {
@@ -166,13 +166,20 @@ export function createPdfPageView({
 
   function pageImgOn(pg) {
     const img = pg.querySelector('.pdfpage');
-    if (!img || img.getAttribute('src')) return;
+    if (!img) return;
+    pg.dataset.want = '1';
+    if (img.getAttribute('src')) return;
     // Without the documents bundle there is no /api/pagesvg: render with pdf.js directly.
-    if ((stale || !vectorPages) && !img.dataset.fb) { void pageFallback(pg); return; }
+    if (stale || !vectorPages) {
+      if (img.dataset.fb) img.setAttribute('src', img.dataset.fb);
+      else void pageFallback(pg);
+      return;
+    }
     if (img.dataset.src) img.setAttribute('src', img.dataset.src);
   }
 
   function pageImgOff(pg) {
+    delete pg.dataset.want;
     const img = pg.querySelector('.pdfpage');
     if (img?.getAttribute('src')) img.removeAttribute('src');
     textLayers.remove(pg);

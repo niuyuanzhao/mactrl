@@ -1281,3 +1281,68 @@ test('createWorkspaceShell mounts the legacy control panel lazily: zero requests
   assert.equal(doc.getElementById('control-panel-pane').hidden, true);
   shell.dispose();
 });
+
+test('preview file trigger stays quiet when empty (no verbose Chinese placeholder) and clicking an unloaded active open-file restores content', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const html = await readFile(new URL('../index.html', import.meta.url), 'utf8');
+  assert.doesNotMatch(html, /class="[^"]*\bws-topbar\b/, 'no extra global topbar in index.html');
+  assert.doesNotMatch(html, /<h2[^>]*>\s*终端\s*<\/h2>/, 'no banned 终端 pane title');
+
+  const doc = createFakeDocument();
+  const filesHost = doc.createElement('div');
+  const previewHost = doc.createElement('div');
+  const menuHost = doc.createElement('div');
+  const loadedRels = [];
+  const api = createApiClient({
+    fetchImpl: async (path, init = {}) => {
+      if (path === '/api/preview/open' && init.method === 'POST') {
+        const body = JSON.parse(init.body);
+        return jsonResponse({ item: { id: 'o1', rel: body.rel, name: body.name || 'notes.md', rev: 2 }, rev: 2, active_rev: 2 });
+      }
+      return jsonResponse({ items: [] });
+    },
+  });
+  const browser = createFileBrowser({ api });
+  const openFiles = createOpenFilesController({ api });
+  const reloader = createPreviewReloadController();
+  const view = mountFilesPreviewView({
+    filesContainer: filesHost,
+    previewContainer: previewHost,
+    openMenuContainer: menuHost,
+    browser,
+    openFiles,
+    reloader,
+    document: doc,
+    loadFileSource: async (rel) => {
+      loadedRels.push(rel);
+      return { kind: 'text', rel, name: 'notes.md', text: 'Restored preview body' };
+    },
+  });
+
+  // 0 files open -> quiet empty gray pill with ZERO "打开的文件" / "请选择文件" text
+  const trigger = view.elements.fileTriggerBtn;
+  assert.equal(trigger.classList.contains('pv-empty'), true);
+  assert.equal(view.elements.previewTitle.textContent, '');
+  assert.doesNotMatch(trigger.textContent, /打开的文件|请选择文件/);
+
+  // Server snapshot marks o1 active while currentDoc is still unloaded -> clicking menu row MUST open & render it
+  openFiles.applyWatchSnapshot({
+    rev: 1,
+    active_rev: 1,
+    last_active_id: 'o1',
+    items: [{ id: 'o1', rel: 'notes.md', name: 'notes.md', rev: 1 }],
+  });
+  view.renderOpenStrip();
+  const rowBtn = findAll(menuHost, (n) => n.getAttribute('data-action') === 'select-open-file')[0];
+  assert.ok(rowBtn, 'open-file menu row rendered');
+  rowBtn.dispatch('click');
+  await tick();
+  await tick();
+  await tick();
+  assert.deepEqual(loadedRels, ['notes.md']);
+  assert.equal(view.elements.previewTitle.textContent, 'notes.md');
+  assert.equal(trigger.classList.contains('pv-empty'), false);
+  assert.equal(trigger.classList.contains('is-active'), true);
+  assert.equal(view.elements.sourcePre.textContent, 'Restored preview body');
+  view.dispose();
+});

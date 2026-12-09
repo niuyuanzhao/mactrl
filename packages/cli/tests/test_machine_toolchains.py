@@ -311,3 +311,139 @@ def test_python_offline_uses_installed_cpython_without_remote_list_or_cache_clea
     sync_argv = next(argv for argv in fake.argvs() if argv[1:3] == ["pip", "sync"])
     assert "--offline" in compile_argv and "--offline" in sync_argv
 
+
+def _make_mactrl_source_tree(root: Path, *, with_plugin: bool = False) -> Path:
+    for subdir, dist_name, extra_block in (
+        ("core", "mactrl-core", '[project.optional-dependencies]\nyaml-roundtrip = ["ruamel.yaml>=0.18"]\n'),
+        ("host", "mactrl-host", ""),
+        ("cli", "mactrl", ""),
+    ):
+        pkg = root / "packages" / subdir
+        pkg.mkdir(parents=True, exist_ok=True)
+        (pkg / "pyproject.toml").write_text(
+            f'[project]\nname = "{dist_name}"\nversion = "0.2.0"\n{extra_block}',
+            encoding="utf-8",
+        )
+    if with_plugin:
+        plug = root / "packages" / "demo"
+        plug.mkdir(parents=True, exist_ok=True)
+        (plug / "pyproject.toml").write_text(
+            '[project]\nname = "mactrl-demo"\nversion = "0.2.0"\ndependencies = ["mactrl-core>=0.2.0,<0.3.0"]\n',
+            encoding="utf-8",
+        )
+        (plug / "mactrl-plugin.yaml").write_text(
+            "schema_version: 2\nname: mactrl-demo\nrequires:\n  python: ['mactrl-demo>=0.2.0']\n",
+            encoding="utf-8",
+        )
+    return root
+
+
+def test_sync_python_preserves_mactrl_core_host_cli_from_cached_monorepo_without_url_conflict(
+    tmp_path: Path, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """sync-python always injects mactrl-core[yaml-roundtrip], mactrl-host, and mactrl into the single uv Python."""
+    from mpcli.plugins import PluginLoadSpec
+
+    monkeypatch.delenv("MACTRL_SOURCE_DIR", raising=False)
+    monkeypatch.delenv("MACTRL_HOMEBREW_SRC", raising=False)
+    target = _interpreter(home, "3.15.2")
+    packages = _packages(tmp_path)
+    cache_dir = tmp_path / "cache"
+    monorepo = _make_mactrl_source_tree(cache_dir / "plugins" / "niuyuanzhao__mactrl", with_plugin=True)
+
+    captured_reqs: list[str] = []
+
+    def capture_compile(argv, _):
+        captured_reqs.append(Path(argv[3]).read_text(encoding="utf-8"))
+        Path(argv[argv.index("-o") + 1]).write_text("mactrl==0.2.0\n", encoding="utf-8")
+        return result(argv)
+
+    fake = (
+        FakeRunner()
+        .on(UV, "python", "list", reply=LIST)
+        .on(UV, "python", "find", reply=str(target) + "\n")
+        .on(UV, "pip", "compile", reply=capture_compile)
+        .on(str(target), reply=0)
+        .on(UV)
+    )
+    profile = make_profile(
+        tmp_path,
+        packages_dir=packages,
+        enabled_modules=["core"],
+        plugins=[PluginLoadSpec(name="mactrl-demo", source="github:niuyuanzhao/mactrl@main#packages/demo", module="core")],
+    )
+    outcome = python.run_phase(profile, dry_run=False, runner=fake)
+    assert outcome.status == "changed", outcome.message
+    assert len(captured_reqs) == 1
+    req_lines = captured_reqs[0].splitlines()
+    assert f"mactrl-core[yaml-roundtrip] @ file://{(monorepo / 'packages' / 'core').resolve()}" in req_lines
+    assert f"mactrl-host @ file://{(monorepo / 'packages' / 'host').resolve()}" in req_lines
+    assert f"mactrl @ file://{(monorepo / 'packages' / 'cli').resolve()}" in req_lines
+    assert f"mactrl-demo @ file://{(monorepo / 'packages' / 'demo').resolve()}" in req_lines
+    # Exact-sync deduplicates mactrl-core cleanly (plugin's bare mactrl-core + yaml-roundtrip extra merged into one line).
+    assert sum(1 for line in req_lines if line.startswith("mactrl-core")) == 1
+
+    compile_argv = next(argv for argv in fake.argvs() if argv[1:3] == ["pip", "compile"])
+    sync_argv = next(argv for argv in fake.argvs() if argv[1:3] == ["pip", "sync"])
+    for pkg in ("mactrl-core", "mactrl-host", "mactrl"):
+        assert ["--refresh-package", pkg] in [compile_argv[i:i + 2] for i in range(len(compile_argv) - 1)]
+        assert ["--reinstall-package", pkg] in [sync_argv[i:i + 2] for i in range(len(sync_argv) - 1)]
+
+
+def test_sync_python_and_inventory_fall_back_to_homebrew_src_when_no_monorepo_cached(
+    tmp_path: Path, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without a cached monorepo checkout, sync-python & python_inventory resolve mactrl packages from MACTRL_HOMEBREW_SRC."""
+    monkeypatch.delenv("MACTRL_SOURCE_DIR", raising=False)
+    hb_src = _make_mactrl_source_tree(tmp_path / "opt" / "mactrl" / "libexec" / "src")
+    monkeypatch.setenv("MACTRL_HOMEBREW_SRC", str(hb_src))
+    target = _interpreter(home, "3.15.2")
+    packages = _packages(tmp_path)
+
+    captured_reqs: list[str] = []
+
+    def capture_compile(argv, _):
+        captured_reqs.append(Path(argv[3]).read_text(encoding="utf-8"))
+        Path(argv[argv.index("-o") + 1]).write_text(
+            "textual==1.0\ncairosvg==2.7\nmactrl-core==0.2.0\nmactrl-host==0.2.0\nmactrl==0.2.0\nruamel-yaml==0.19.1\n",
+            encoding="utf-8",
+        )
+        return result(argv)
+
+    fake = (
+        FakeRunner()
+        .on(UV, "python", "list", reply=LIST)
+        .on(UV, "python", "find", reply=str(target) + "\n")
+        .on(UV, "pip", "compile", reply=capture_compile)
+        .on(str(target), reply=0)
+        .on(UV)
+    )
+    profile = make_profile(tmp_path, packages_dir=packages)
+    outcome = python.run_phase(profile, dry_run=False, runner=fake)
+    assert outcome.status == "changed", outcome.message
+    req_lines = captured_reqs[0].splitlines()
+    assert f"mactrl-core[yaml-roundtrip] @ file://{(hb_src / 'packages' / 'core').resolve()}" in req_lines
+    assert f"mactrl-host @ file://{(hb_src / 'packages' / 'host').resolve()}" in req_lines
+    assert f"mactrl @ file://{(hb_src / 'packages' / 'cli').resolve()}" in req_lines
+
+    inv_fake = (
+        FakeRunner()
+        .on(UV, "pip", "compile", reply=capture_compile)
+        .on(
+            str(home / ".local" / "bin" / "python3"),
+            reply=json.dumps([
+                {"name": "textual", "requires": []},
+                {"name": "mactrl", "requires": ["mactrl-core[yaml-roundtrip]", "mactrl-host"]},
+                {"name": "mactrl-host", "requires": ["mactrl-core"]},
+                {"name": "mactrl-core", "requires": ["ruamel.yaml"]},
+                {"name": "ruamel.yaml", "requires": []},
+            ]),
+        )
+    )
+    ctx = python.machine_context(profile, runner=inv_fake)
+    selected, installed, keep = python.python_inventory(ctx, profile=profile)
+    assert selected == {"textual", "cairosvg"}
+    assert {"mactrl", "mactrl-host", "mactrl-core", "ruamel-yaml"} <= keep
+    assert not (installed - keep)
+
+

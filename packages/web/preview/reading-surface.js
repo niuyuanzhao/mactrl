@@ -43,6 +43,7 @@ export function wireReadingSurface({
   view,
   readingSync,
   openFiles,
+  followHost = null,
   isDetachedSurface = isPopoutWindow(win?.location),
   notify = null,
   timers = globalThis,
@@ -259,17 +260,19 @@ export function wireReadingSurface({
     return popout.openInPopout(rel, name, { cloud: Boolean(opts?.cloud) });
   });
 
-  function addControl(label, title, action, onClick) {
-    if (!previewHeader) return null;
+  function addControl(label, title, action, onClick, { host = previewHeader, prepend = false, id = '', className = 'ws-btn ctl-xs' } = {}) {
+    if (!host) return null;
     const button = doc.createElement('button');
-    button.className = 'ws-btn ctl-xs';
+    button.className = className;
+    if (id && !doc.getElementById?.(id)) button.setAttribute('id', id);
     button.setAttribute('type', 'button');
     button.setAttribute('data-action', action);
     button.setAttribute('title', title);
     button.setAttribute('aria-label', title);
     button.textContent = label;
     button.addEventListener('click', onClick);
-    previewHeader.appendChild(button);
+    if (prepend && host.firstChild && typeof host.insertBefore === 'function') host.insertBefore(button, host.firstChild);
+    else host.appendChild(button);
     controls.push(() => {
       button.removeEventListener('click', onClick);
       button.remove?.();
@@ -277,18 +280,29 @@ export function wireReadingSurface({
     return button;
   }
 
+  const pvFollowHost = doc.getElementById?.('pvstrip-follow-host') ?? null;
+  const pvMenu = doc.getElementById?.('pvmenu') ?? null;
+  const pvMenuFiles = doc.getElementById?.('pvmenufiles') ?? null;
+  const resolvedFollowHost = followHost ?? pvFollowHost ?? (pvMenu && pvMenuFiles ? pvMenu : previewHeader);
+  const followInMenu = resolvedFollowHost !== previewHeader;
   const followBtn = addControl('', copy.followTitle, 'preview-follow', () => {
     readingSync.setFollowEnabled(!readingSync.followEnabled);
     paintFollow();
+  }, {
+    host: resolvedFollowHost,
+    prepend: followInMenu,
+    id: 'pvfollow',
+    className: followInMenu ? 'ws-btn ctl-sm pv-follow-btn' : 'ws-btn ctl-xs pv-follow-btn',
   });
   function paintFollow() {
     if (!followBtn) return;
     followBtn.textContent = readingSync.followEnabled ? copy.followOn : copy.followOff;
     followBtn.setAttribute('aria-pressed', String(readingSync.followEnabled));
+    followBtn.classList?.toggle?.('is-active', Boolean(readingSync.followEnabled));
   }
   paintFollow();
-  if (popout.isPopout) addControl(copy.dock, copy.dockTitle, 'preview-dock', () => { void popout.retire(); });
-  else if (popout.available) addControl(copy.popOut, copy.popOutTitle, 'preview-pop', () => { void popout.popOut(); });
+  if (popout.isPopout) addControl(copy.dock, copy.dockTitle, 'preview-dock', () => { void popout.retire(); }, { id: 'pvdock' });
+  else if (popout.available) addControl(copy.popOut, copy.popOutTitle, 'preview-pop', () => { void popout.popOut(); }, { id: 'pvpop' });
 
   let booted = null;
   function restoreLast() {

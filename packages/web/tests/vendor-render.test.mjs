@@ -1113,3 +1113,64 @@ test('resolveStaticAssetUrl uses valid ?v= stamped URLs from window.__ASSET_URLS
   assert.equal(resolveStaticAssetUrl('/static/vendor/dist/addon-webgl.js', win), '/static/vendor/dist/addon-webgl.js');
   assert.equal(resolveStaticAssetUrl('/static/vendor/dist/pdf.worker.mjs', win), '/static/vendor/dist/pdf.worker.mjs');
 });
+
+test('mountXtermTerminal enforces legacy fontSize 11 defaults and repairs WebGL canvas DPR shrinkage under emulated ResizeObserver', async () => {
+  const { mountXtermTerminal, DEFAULT_XTERM_OPTIONS } = await import('../shared/render.js');
+  assert.equal(DEFAULT_XTERM_OPTIONS.fontSize, 11);
+  assert.equal(DEFAULT_XTERM_OPTIONS.fontFamily, 'ui-monospace, SFMono-Regular, Menlo, monospace');
+  assert.equal(DEFAULT_XTERM_OPTIONS.scrollback, 0);
+  assert.equal(DEFAULT_XTERM_OPTIONS.cursorBlink, true);
+  assert.equal(DEFAULT_XTERM_OPTIONS.allowProposedApi, true);
+
+  let roCallback = null;
+  let roDisconnected = false;
+  class FakeRO {
+    constructor(cb) { roCallback = cb; }
+    observe() {}
+    disconnect() { roDisconnected = true; }
+  }
+  const glCanvas = { width: 384, height: 689, style: { width: '384px', height: '689px' }, clientWidth: 384, clientHeight: 689 };
+  const linkCanvas = { width: 767, height: 1378 };
+  const container = {
+    ownerDocument: { defaultView: { devicePixelRatio: 2, ResizeObserver: FakeRO } },
+    querySelector(sel) {
+      if (sel.includes(':not(.xterm-link-layer)')) return glCanvas;
+      if (sel.includes('.xterm-link-layer')) return linkCanvas;
+      return null;
+    },
+  };
+  const refreshes = [];
+  let seenOptions = null;
+  class FakeTerminal {
+    constructor(opts) { seenOptions = opts; this.rows = 53; this.cols = 64; }
+    open() {}
+    loadAddon() {}
+    refresh(start, end) { refreshes.push([start, end]); }
+    dispose() {}
+  }
+  class FakeWebglAddon {
+    onContextLoss() { return { dispose() {} }; }
+    dispose() {}
+  }
+
+  const mounted = mountXtermTerminal({
+    container,
+    TerminalCtor: FakeTerminal,
+    WebglAddonCtor: FakeWebglAddon,
+  });
+  assert.equal(seenOptions.fontSize, 11);
+  assert.equal(glCanvas.width, 767);
+  assert.equal(glCanvas.height, 1378);
+  assert.deepEqual(refreshes, [[0, 52]]);
+
+  // Simulate addon-webgl's ResizeObserver shrinking glCanvas back to 1x on a subsequent resize.
+  glCanvas.width = 384;
+  glCanvas.height = 689;
+  roCallback?.();
+  assert.equal(glCanvas.width, 767);
+  assert.equal(glCanvas.height, 1378);
+  assert.equal(refreshes.length, 2);
+
+  mounted.dispose();
+  assert.equal(roDisconnected, true);
+});

@@ -3,7 +3,7 @@
 // current folder, and download links. The server picks a free name when a file already exists.
 
 const STRINGS = Object.freeze({
-  uploadButton: '上传',
+  uploadButton: '＋',
   uploadTitle: '上传到当前文件夹',
   folderButton: '新建文件夹',
   folderPlaceholder: '文件夹名称',
@@ -126,14 +126,11 @@ export function mountFileActions({
     if (text !== undefined) node.textContent = text;
     return node;
   };
-  const root = el('div', 'ws-file-actions');
-  const uploadBtn = el('button', 'ws-btn ctl-sm ws-upload-btn', STRINGS.uploadButton);
-  uploadBtn.setAttribute('type', 'button');
-  uploadBtn.setAttribute('title', STRINGS.uploadTitle);
-  uploadBtn.setAttribute('data-action', 'upload');
-  const fileInput = el('input', 'ws-visually-hidden');
-  fileInput.setAttribute('type', 'file');
-  fileInput.setAttribute('multiple', '');
+  const root = el('div', 'ws-file-actions-wrap');
+  const bar = el('div', 'ws-file-actions');
+  bar.setAttribute('id', 'fileactions');
+  bar.setAttribute('role', 'group');
+  bar.setAttribute('aria-label', '当前文件夹的快捷操作');
   const folderBtn = el('button', 'ws-btn ctl-sm', STRINGS.folderButton);
   folderBtn.setAttribute('type', 'button');
   folderBtn.setAttribute('data-action', 'new-folder');
@@ -142,6 +139,19 @@ export function mountFileActions({
   sessionBtn.setAttribute('type', 'button');
   sessionBtn.setAttribute('title', STRINGS.sessionTitle);
   sessionBtn.setAttribute('data-action', 'new-session');
+  const tools = el('div', 'ws-file-tools');
+  tools.setAttribute('id', 'filetools');
+  const uploadBtn = el('button', 'ws-btn ctl-sm ws-icon-btn ws-upload-btn', STRINGS.uploadButton);
+  uploadBtn.setAttribute('type', 'button');
+  uploadBtn.setAttribute('id', 'upbtn');
+  uploadBtn.setAttribute('title', STRINGS.uploadTitle);
+  uploadBtn.setAttribute('aria-label', STRINGS.uploadTitle);
+  uploadBtn.setAttribute('data-action', 'upload');
+  const fileInput = el('input', 'ws-visually-hidden');
+  fileInput.setAttribute('type', 'file');
+  fileInput.setAttribute('multiple', '');
+  tools.appendChild(uploadBtn);
+  bar.append(folderBtn, sessionBtn, tools, fileInput);
   const form = el('form', 'ws-folder-form');
   form.hidden = true;
   const nameInput = el('input', 'ws-input ctl-sm');
@@ -152,7 +162,7 @@ export function mountFileActions({
   const cancelBtn = el('button', 'ws-btn ctl-sm', STRINGS.folderCancel);
   cancelBtn.setAttribute('type', 'button');
   form.append(nameInput, submitBtn, cancelBtn);
-  root.append(uploadBtn, fileInput, folderBtn, sessionBtn, form);
+  root.append(bar, form);
   container.appendChild(root);
 
   let uploading = false;
@@ -265,6 +275,9 @@ export function mountFileActions({
 
   return {
     root,
+    bar,
+    tools,
+    uploadBtn,
     runUpload,
     dispose() {
       for (const off of offs.splice(0)) off();

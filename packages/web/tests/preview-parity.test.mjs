@@ -842,3 +842,49 @@ test('isolated views reuse the single sandboxed #preview-frame; Markdown toggles
   assert.equal(view.elements.pageLabel.hidden, true);
   view.dispose();
 });
+
+test('pdf canvas fallback renders pages when vectorPages is false and preview.css never overrides .textLayer', async () => {
+  const doc = createFakeDocument();
+  const win = createFakeWindow({ document: doc });
+  win.IntersectionObserver = FakeIntersectionObserver;
+  let blobSeq = 0;
+  win.URL = { createObjectURL: () => `blob:canvas-${++blobSeq}`, revokeObjectURL() {} };
+  const fake = makeFakePdf({ numPages: 1 });
+  fake.pdfDoc.getPage = async () => ({
+    getViewport: ({ scale }) => ({ width: 600 * scale, height: 800 * scale }),
+    render: () => ({ promise: Promise.resolve() }),
+  });
+  const origCreate = doc.createElement.bind(doc);
+  doc.createElement = (tag) => {
+    const node = origCreate(tag);
+    if (tag === 'canvas') {
+      node.getContext = () => ({ fillRect() {} });
+      node.toBlob = (cb) => cb(new Blob(['png']));
+    }
+    return node;
+  };
+  let fetchCalled = 0;
+  const scrollBox = doc.createElement('div');
+  const view = createPdfPageView({
+    vectorPages: false,
+    document: doc,
+    window: win,
+    scrollBox,
+    rel: 'paper.pdf',
+    pdfDoc: fake.pdfDoc,
+    geometry: fake.geometry,
+    fetch: async () => { fetchCalled++; return new Response('', { status: 404 }); },
+    pdfLibrary: { loadViewer: async () => ({}) },
+  });
+  view.mount(scrollBox);
+  const pg = view.pageElement(1);
+  const img = pg.querySelector('.pdfpage');
+  FakeIntersectionObserver.last.fire([[pg, true]]);
+  for (let i = 0; i < 6; i++) await tick();
+  assert.equal(img.getAttribute('src'), 'blob:canvas-1', 'canvas fallback paints img.src when vectorPages is false');
+  assert.equal(fetchCalled, 0, 'vectorPages=false renders via pdf.js directly without hitting /api/pagesvg');
+  view.dispose();
+
+  const previewCss = fs.readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../preview/preview.css'), 'utf8');
+  assert.doesNotMatch(previewCss, /\.textLayer\b/, 'preview.css must never override vendored pdf_viewer.css .textLayer');
+});

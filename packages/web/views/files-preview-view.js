@@ -11,9 +11,11 @@ const SPLIT_KEY = 'tp:split';
 
 const copy = Object.freeze({
   breadcrumb: '目录路径',
+  rootLabel: '~/Documents',
+  up: '上一级',
   sort: '切换排序',
   parent: '上级目录',
-  translate: '译',
+  translate: '双语对照',
   translateTitle: '切换原文与译文',
   translateRefresh: '清空本文件译文缓存并重新翻译',
   translateLayout: '译文布局',
@@ -23,9 +25,14 @@ const copy = Object.freeze({
   loading: '正在加载…',
   items: (n) => `${n} 项`,
   entries: '文件列表',
-  download: '下载',
+  download: '⤓',
+  downloadTitle: '下载',
   downloadName: (name) => `下载 ${name}`,
-  noDocument: '请选择文件',
+  noDocument: '',
+  openFilesLabel: '打开的文件与跟读',
+  closeFileTitle: '关闭此文件',
+  hidePreviewTitle: '收起预览栏',
+  mdSourceTitle: '显示 Markdown 源码',
   previewMode: '预览模式',
   modeLabels: Object.freeze({ source: '源码', rendered: '渲染', frame: '原页' }),
   frameTitle: '预览原页',
@@ -44,12 +51,42 @@ const copy = Object.freeze({
   closeName: (name) => `关闭 ${name}`,
   closeStale: '打开列表已更新，请重试',
   closeFailed: '未能关闭文件，请重试',
-  progressNone: '进度：--',
+  progressNone: '',
   progressPage: (n) => `第 ${n} 页`,
   progressBlock: (n) => `第 ${n} 块`,
   syncing: '同步中…',
   synced: '已同步',
 });
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+const ICONS = Object.freeze({
+  mdSource: Object.freeze(['M5 4.5L1.5 8 5 11.5M11 4.5l3.5 3.5-3.5 3.5M9.5 2.5l-3 11']),
+  translate: Object.freeze([
+    'M2.5 4h7A1.5 1.5 0 0 1 11 5.5v4A1.5 1.5 0 0 1 9.5 11h-2L4.5 13v-2h-2A1.5 1.5 0 0 1 1 9.5v-4A1.5 1.5 0 0 1 2.5 4z',
+    'M5.5 2h7A1.5 1.5 0 0 1 14 3.5v5',
+  ]),
+  crop: Object.freeze(['M4 1.5v9A1.5 1.5 0 0 0 5.5 12h9M1.5 4h9A1.5 1.5 0 0 1 12 5.5v9']),
+});
+
+function makeSvgIcon(doc, paths) {
+  const mk = (tag) => (typeof doc.createElementNS === 'function' ? doc.createElementNS(SVG_NS, tag) : doc.createElement(tag));
+  const svg = mk('svg');
+  svg.setAttribute('viewBox', '0 0 16 16');
+  svg.setAttribute('width', '16');
+  svg.setAttribute('height', '16');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '1.5');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+  for (const d of paths) {
+    const p = mk('path');
+    p.setAttribute('d', d);
+    svg.appendChild(p);
+  }
+  return svg;
+}
 
 function clearNode(node) {
   if (!node) return;
@@ -125,9 +162,13 @@ export function applyPressedModeButtons(modeButtons, activeMode) {
 
 export function mountFilesPreviewView({
   filesContainer,
+  filesHeaderContainer = null,
+  filesTreeContainer = null,
   previewContainer,
   openStripContainer = null,
   openMenuContainer = null,
+  onHidePreview = null,
+  rootLabel = copy.rootLabel,
   browser,
   openFiles,
   reloader,
@@ -199,13 +240,21 @@ export function mountFilesPreviewView({
 
   // --- Files Browser DOM ---
   const filesRoot = makeNode(doc, 'div', 'ws-files-view');
-  const filesToolbar = makeNode(doc, 'div', 'ws-files-toolbar');
+  const filesBar = makeNode(doc, 'header', 'ws-pane-header ws-files-bar');
+  filesBar.setAttribute('id', 'filesbar');
+  const upBtn = makeButton(doc, '↑', 'files-up', 'ws-btn ctl-sm ws-icon-btn');
+  upBtn.setAttribute('id', 'files-up');
+  upBtn.setAttribute('title', copy.up);
+  upBtn.setAttribute('aria-label', copy.up);
+  upBtn.disabled = true;
   const breadcrumbNav = makeNode(doc, 'nav', 'ws-breadcrumb');
+  breadcrumbNav.setAttribute('id', 'crumbs');
   breadcrumbNav.setAttribute('aria-label', copy.breadcrumb);
   const sortOrder = copy.sortOptions.map(([val]) => val);
   const sortLabelFor = (val) => (copy.sortOptions.find(([key]) => key === val) || copy.sortOptions[0])[1];
   let currentSort = sortOrder.includes(browser.state?.sort) ? browser.state.sort : 'mtime';
-  const sortSelect = makeButton(doc, sortLabelFor(currentSort), 'files-sort');
+  const sortSelect = makeButton(doc, sortLabelFor(currentSort), 'files-sort', 'ws-btn ctl-sm ws-sort-btn');
+  sortSelect.setAttribute('id', 'files-sort-btn');
   sortSelect.setAttribute('aria-label', copy.sort);
   sortSelect.setAttribute('title', copy.sort);
   sortSelect.setAttribute('data-role', 'files-sort');
@@ -219,24 +268,56 @@ export function mountFilesPreviewView({
   }
   syncSortButton(currentSort);
   const refreshBtn = makeButton(doc, copy.refresh, 'files-refresh');
-  const filesStatus = makeNode(doc, 'div', 'ws-pane-meta');
+  const filesStatus = makeNode(doc, 'div', 'ws-pane-meta ws-files-status');
   filesStatus.setAttribute('role', 'status');
   filesStatus.setAttribute('aria-live', 'polite');
+  filesStatus.hidden = true;
   const filesList = makeNode(doc, 'ul', 'ws-list');
+  filesList.setAttribute('id', 'tree');
   filesList.setAttribute('role', 'listbox');
   filesList.setAttribute('aria-label', copy.entries);
-  for (const node of [sortSelect, refreshBtn]) filesToolbar.appendChild(node);
-  for (const node of [breadcrumbNav, filesToolbar, filesStatus, filesList]) filesRoot.appendChild(node);
-  filesContainer.appendChild(filesRoot);
+  filesBar.append(upBtn, sortSelect, breadcrumbNav);
+  if (filesHeaderContainer) {
+    filesHeaderContainer.appendChild(filesBar);
+  } else {
+    filesRoot.appendChild(filesBar);
+  }
+  filesRoot.append(filesStatus, filesList);
+  (filesTreeContainer ?? filesContainer).appendChild(filesRoot);
 
   // --- Preview Stage DOM ---
   const previewRoot = makeNode(doc, 'div', 'ws-preview-view');
-  const previewHeader = makeNode(doc, 'div', 'ws-preview-bar');
-  const previewTitle = makeNode(doc, 'span', 'ws-pane-meta', copy.noDocument);
+  const previewHeader = makeNode(doc, 'header', 'ws-pane-header ws-preview-bar');
+  previewHeader.setAttribute('id', 'pvbar');
+  const fileTriggerBtn = makeButton(doc, undefined, 'preview-files', 'ws-btn ctl-sm pv-files-btn pv-empty');
+  if (!doc.getElementById?.('pvstrip-trigger')) fileTriggerBtn.setAttribute('id', 'pvstrip-trigger');
+  fileTriggerBtn.setAttribute('aria-expanded', 'false');
+  fileTriggerBtn.setAttribute('aria-controls', 'pvstrip-menu');
+  fileTriggerBtn.setAttribute('aria-label', copy.openFilesLabel);
+  fileTriggerBtn.setAttribute('title', copy.openFilesLabel);
+  const previewTitle = makeNode(doc, 'span', 'pv-name', copy.noDocument);
   previewTitle.setAttribute('data-role', 'preview-title');
+  const openCountBadge = makeNode(doc, 'span', 'pv-count', '');
+  openCountBadge.setAttribute('data-role', 'preview-count');
+  openCountBadge.hidden = true;
+  const openCaret = makeNode(doc, 'span', 'pv-caret', '▾');
+  openCaret.setAttribute('aria-hidden', 'true');
+  openCaret.hidden = true;
+  fileTriggerBtn.append(previewTitle, openCountBadge, openCaret);
+  const closeFileBtn = makeButton(doc, copy.close, 'preview-close-file', 'ws-btn ctl-sm ws-icon-btn pv-close-cur');
+  closeFileBtn.setAttribute('id', 'pvx');
+  closeFileBtn.setAttribute('title', copy.closeFileTitle);
+  closeFileBtn.setAttribute('aria-label', copy.closeFileTitle);
+  closeFileBtn.hidden = true;
+  const headerSpacer = makeNode(doc, 'span', 'grow');
+  const translateProg = makeNode(doc, 'span', 'pg pv-prog', '');
+  translateProg.setAttribute('id', 'pvprog');
+  translateProg.setAttribute('data-role', 'translate-progress');
+  translateProg.hidden = true;
   const modeGroup = makeNode(doc, 'div', 'ws-mode-switch');
   modeGroup.setAttribute('role', 'group');
   modeGroup.setAttribute('aria-label', copy.previewMode);
+  modeGroup.hidden = true;
   const modeButtons = new Map();
   for (const candidate of previewModes) {
     const btn = makeButton(doc, copy.modeLabels[candidate]);
@@ -246,21 +327,38 @@ export function mountFilesPreviewView({
     modeButtons.set(candidate, btn);
     modeGroup.appendChild(btn);
   }
-  const pageLabel = makeNode(doc, 'span', 'ws-pane-meta pv-pages-label');
+  const mdSourceBtn = makeButton(doc, undefined, 'preview-md-source', 'ws-btn ctl-sm ws-icon-btn');
+  mdSourceBtn.setAttribute('id', 'pvsrc');
+  mdSourceBtn.setAttribute('title', copy.mdSourceTitle);
+  mdSourceBtn.setAttribute('aria-label', copy.mdSourceTitle);
+  mdSourceBtn.setAttribute('aria-pressed', 'false');
+  mdSourceBtn.appendChild(makeSvgIcon(doc, ICONS.mdSource));
+  mdSourceBtn.hidden = true;
+  on(mdSourceBtn, 'click', () => {
+    setPreviewMode(pane.mode === 'source' ? 'rendered' : 'source');
+  });
+  const pageLabel = makeNode(doc, 'span', 'pg pv-pages-label');
+  pageLabel.setAttribute('id', 'pvpage');
   pageLabel.setAttribute('data-role', 'preview-pages');
-  const zoomOutBtn = makeButton(doc, copy.zoomOut, 'preview-zoom-out');
-  const zoomLabel = makeNode(doc, 'span', 'ws-pane-meta pv-zoom-label', '100%');
+  pageLabel.hidden = true;
+  const zoomOutBtn = makeButton(doc, copy.zoomOut, 'preview-zoom-out', 'ws-btn ctl-sm ws-icon-btn');
+  const zoomLabel = makeNode(doc, 'span', 'pg pv-zoom-label', '100%');
   zoomLabel.setAttribute('data-role', 'preview-zoom');
-  const zoomInBtn = makeButton(doc, copy.zoomIn, 'preview-zoom-in');
-  const cropBtn = makeButton(doc, copy.crop, 'preview-crop');
+  const zoomInBtn = makeButton(doc, copy.zoomIn, 'preview-zoom-in', 'ws-btn ctl-sm ws-icon-btn');
+  const cropBtn = makeButton(doc, undefined, 'preview-crop', 'ws-btn ctl-sm ws-icon-btn');
+  cropBtn.setAttribute('id', 'pvcrop');
   cropBtn.setAttribute('title', copy.cropTitle);
   cropBtn.setAttribute('aria-label', copy.cropTitle);
-  const reloadBtn = makeButton(doc, copy.reload, 'preview-reload');
+  cropBtn.appendChild(makeSvgIcon(doc, ICONS.crop));
+  const reloadBtn = makeButton(doc, copy.reload, 'preview-reload', 'ws-btn ctl-sm ws-icon-btn');
+  reloadBtn.setAttribute('id', 'pvreload');
   reloadBtn.setAttribute('title', copy.reloadTitle);
-  const translateBtn = makeButton(doc, copy.translate, 'preview-translate');
+  const translateBtn = makeButton(doc, undefined, 'preview-translate', 'ws-btn ctl-sm ws-icon-btn pv-tr-btn');
   translateBtn.setAttribute('id', 'pvtr');
   translateBtn.setAttribute('title', copy.translateTitle);
-  const refreshTranslateBtn = makeButton(doc, '↻', 'preview-translate-refresh');
+  translateBtn.setAttribute('aria-label', copy.translate);
+  translateBtn.appendChild(makeSvgIcon(doc, ICONS.translate));
+  const refreshTranslateBtn = makeButton(doc, '↻', 'preview-translate-refresh', 'ws-btn ctl-sm ws-icon-btn');
   refreshTranslateBtn.setAttribute('id', 'pvfresh');
   refreshTranslateBtn.setAttribute('title', copy.translateRefresh);
   refreshTranslateBtn.setAttribute('aria-label', copy.translateRefresh);
@@ -270,19 +368,39 @@ export function mountFilesPreviewView({
   translateLayout.setAttribute('aria-label', copy.translateLayout);
   const layoutButtons = new Map();
   for (const [mode, label] of Object.entries(copy.translateLayouts)) {
-    const button = makeButton(doc, label);
+    const button = makeButton(doc, label, undefined, 'ws-btn ctl-sm');
     button.setAttribute('data-v', mode);
     on(button, 'click', () => changeTranslateLayout(mode));
     layoutButtons.set(mode, button);
     translateLayout.appendChild(button);
   }
-  const downloadLink = makeNode(doc, 'a', 'ws-btn ctl-xs pv-download', copy.download);
+  const downloadLink = makeNode(doc, 'a', 'ws-btn ctl-sm ws-icon-btn pv-download', copy.download);
+  downloadLink.setAttribute('id', 'pvdl');
   downloadLink.setAttribute('data-role', 'preview-download');
+  downloadLink.setAttribute('title', copy.downloadTitle);
+  downloadLink.setAttribute('aria-label', copy.downloadTitle);
   downloadLink.setAttribute('download', '');
-  const progressBadge = makeNode(doc, 'span', 'ws-status ctl-xs', copy.progressNone);
+  downloadLink.hidden = true;
+  const progressBadge = makeNode(doc, 'span', 'ws-status ctl-xs pv-sync-badge', copy.progressNone);
   progressBadge.setAttribute('data-role', 'reading-progress');
-  for (const node of [previewTitle, modeGroup, pageLabel, zoomOutBtn, zoomLabel, zoomInBtn, cropBtn, reloadBtn,
-    translateBtn, translateLayout, refreshTranslateBtn, downloadLink, progressBadge]) previewHeader.appendChild(node);
+  progressBadge.hidden = true;
+  const hidePreviewBtn = typeof onHidePreview === 'function'
+    ? makeButton(doc, copy.close, 'preview-hide', 'ws-btn ctl-sm ws-icon-btn ws-desktop-only pv-hide-btn')
+    : null;
+  if (hidePreviewBtn) {
+    hidePreviewBtn.setAttribute('id', 'pvhide');
+    hidePreviewBtn.setAttribute('title', copy.hidePreviewTitle);
+    hidePreviewBtn.setAttribute('aria-label', copy.hidePreviewTitle);
+    on(hidePreviewBtn, 'click', () => onHidePreview());
+  }
+  for (const node of [
+    fileTriggerBtn, closeFileBtn, headerSpacer,
+    translateProg, pageLabel, progressBadge,
+    modeGroup, mdSourceBtn, translateBtn, translateLayout,
+    cropBtn, zoomOutBtn, zoomLabel, zoomInBtn,
+    reloadBtn, refreshTranslateBtn, downloadLink,
+    ...(hidePreviewBtn ? [hidePreviewBtn] : []),
+  ]) previewHeader.appendChild(node);
 
   const previewBody = makeNode(doc, 'div', 'ws-preview-body pv-body');
   previewBody.setAttribute('id', 'pvbody');
@@ -346,20 +464,22 @@ export function mountFilesPreviewView({
 
   function renderBreadcrumb(relPath) {
     clearNode(breadcrumbNav);
-    const rootBtn = makeButton(doc, '/');
+    const normalized = typeof relPath === 'string' ? relPath.replace(/^\/+|\/+$/g, '') : '';
+    const segments = normalized ? normalized.split('/').filter(Boolean) : [];
+    const rootBtn = makeButton(doc, rootLabel, undefined, segments.length ? 'ws-crumb' : 'ws-crumb is-cur');
     rootBtn.setAttribute('data-crumb', '');
     on(rootBtn, 'click', () => { void browser.loadDir(''); }, undefined, filesRenderDisposers);
     breadcrumbNav.appendChild(rootBtn);
-    const normalized = typeof relPath === 'string' ? relPath.replace(/^\/+|\/+$/g, '') : '';
-    if (!normalized) return;
     let prefix = '';
-    for (const seg of normalized.split('/').filter(Boolean)) {
+    for (let i = 0; i < segments.length; i++) {
+      const seg = segments[i];
       prefix = prefix ? `${prefix}/${seg}` : seg;
       const targetPath = prefix;
-      const segBtn = makeButton(doc, seg);
+      const isLast = i === segments.length - 1;
+      const segBtn = makeButton(doc, seg, undefined, isLast ? 'ws-crumb is-cur' : 'ws-crumb');
       segBtn.setAttribute('data-crumb', targetPath);
       on(segBtn, 'click', () => { void browser.loadDir(targetPath); }, undefined, filesRenderDisposers);
-      breadcrumbNav.appendChild(makeNode(doc, 'span', 'ws-crumb-sep', '/'));
+      breadcrumbNav.appendChild(makeNode(doc, 'span', 'ws-crumb-sep', '›'));
       breadcrumbNav.appendChild(segBtn);
     }
   }
@@ -596,6 +716,8 @@ export function mountFilesPreviewView({
     filesStatus.textContent = current.loading ? copy.loading
       : current.error ? String(current.error) : copy.items((current.items ?? []).length);
     filesStatus.classList?.toggle?.('is-alert', Boolean(current.error));
+    filesStatus.hidden = !current.error;
+    upBtn.disabled = !rel;
     if (!changedDirectory && renderedItems === current.items) return;
     renderedItems = current.items;
     flushBucket(filesRenderDisposers);
@@ -618,7 +740,7 @@ export function mountFilesPreviewView({
       rowBtn.setAttribute('type', 'button');
       rowBtn.setAttribute('data-rel', itemRel);
       rowBtn.setAttribute('data-kind', isDir ? 'dir' : 'file');
-      const nameSpan = makeNode(doc, 'span', 'ws-file-name', isDir && !parent ? `${item.name}/` : item.name);
+      const nameSpan = makeNode(doc, 'span', 'ws-file-name', item.name);
       nameSpan.setAttribute('title', item.name);
       if (parent) rowBtn.setAttribute('aria-label', copy.parent);
       const metaLabel = !isDir && Number.isFinite(item.size) ? `${item.size} B` : '';
@@ -693,8 +815,9 @@ export function mountFilesPreviewView({
         if (isActive) selectBtn.setAttribute('aria-current', 'true');
         on(selectBtn, 'click', () => {
           openFiles.menu?.closeMenu?.();
-          if (isActive && !item.remoteClosed) return;
-          void openAndReloadDocument(item.fullPath || item.rel || item.id, item.name);
+          const targetRel = item.fullPath || item.rel || item.id;
+          if (isActive && !item.remoteClosed && sameOpenDocument(targetRel)) return;
+          void openAndReloadDocument(targetRel, item.name);
         }, undefined, openStripRenderDisposers);
         const closeBtn = makeButton(doc, copy.close, 'close-open-file');
         closeBtn.setAttribute('aria-label', copy.closeName(item.label || item.name));
@@ -705,7 +828,31 @@ export function mountFilesPreviewView({
         target.appendChild(row);
       }
     }
+    syncFileTrigger(current);
     renderReloadState();
+  }
+
+  function syncFileTrigger(openState = openFiles.state) {
+    const active = shownArtifact();
+    const list = openState?.items ?? [];
+    const openCount = list.length;
+    const anyStale = Boolean(
+      (openState?.staleIds && openState.staleIds.size > 0)
+      || list.some((item) => item.alert === true),
+    );
+    const activeName = active?.name ? String(active.name) : '';
+    const empty = !activeName && openCount === 0;
+    previewTitle.textContent = activeName;
+    openCountBadge.textContent = openCount > 0 ? String(openCount) : '';
+    openCountBadge.hidden = openCount === 0;
+    openCaret.hidden = empty;
+    fileTriggerBtn.classList?.toggle?.('pv-empty', empty);
+    fileTriggerBtn.classList?.toggle?.('is-active', Boolean(activeName));
+    fileTriggerBtn.classList?.toggle?.('is-alert', anyStale);
+    const titleParts = [active?.rel || activeName || copy.openFilesLabel, anyStale ? copy.reloadStale : ''].filter(Boolean);
+    fileTriggerBtn.setAttribute('title', titleParts.join(' · '));
+    fileTriggerBtn.setAttribute('aria-label', `${titleParts[0]}（${openCount} 个文件）`);
+    closeFileBtn.hidden = !active;
   }
 
   function translationShown() {
@@ -732,7 +879,16 @@ export function mountFilesPreviewView({
       btn.classList.toggle('is-active', selected);
       btn.setAttribute('aria-pressed', String(selected));
     }
-    modeGroup.hidden = zh;
+    modeGroup.hidden = true;
+    const allowed = pane.allowedModes();
+    const canToggleMdSource = !zh && allowed.includes('source') && allowed.includes('rendered');
+    mdSourceBtn.hidden = !canToggleMdSource;
+    mdSourceBtn.classList?.toggle?.('is-active', canToggleMdSource && pane.mode === 'source');
+    mdSourceBtn.setAttribute('aria-pressed', String(canToggleMdSource && pane.mode === 'source'));
+    const prog = translate?.progress?.();
+    const progText = translate?.on && prog?.total ? `译 ${prog.done}/${prog.total}` : '';
+    translateProg.textContent = progText;
+    translateProg.hidden = !progText;
     const artifact = shownArtifact();
     const originalZoom = pane.pdfView || (artifact?.kind === 'text' && pane.mode !== 'frame');
     zoomOutBtn.hidden = zoomInBtn.hidden = zoomLabel.hidden = !shown && !originalZoom;
@@ -888,6 +1044,10 @@ export function mountFilesPreviewView({
     const allowed = pane.allowedModes();
     applyPressedModeButtons(modeButtons, pane.mode);
     for (const [key, btn] of modeButtons.entries()) btn.disabled = !allowed.includes(key);
+    const canToggleMdSource = !translationShown() && allowed.includes('source') && allowed.includes('rendered');
+    mdSourceBtn.hidden = !canToggleMdSource;
+    mdSourceBtn.classList?.toggle?.('is-active', canToggleMdSource && pane.mode === 'source');
+    mdSourceBtn.setAttribute('aria-pressed', String(canToggleMdSource && pane.mode === 'source'));
   }
 
   function setPreviewMode(nextMode) {
@@ -899,7 +1059,7 @@ export function mountFilesPreviewView({
   function renderPreviewContent() {
     if (disposed) return;
     const active = shownArtifact();
-    previewTitle.textContent = active?.name ? String(active.name) : copy.noDocument;
+    syncFileTrigger();
     pane.show(active && typeof active.kind === 'string' ? active : null);
     renderModeButtons();
     renderReloadState();
@@ -911,21 +1071,36 @@ export function mountFilesPreviewView({
     const state = readingState ?? readingSync?.state ?? null;
     const pos = state?.serverPosition?.pos ?? null;
     const at = pos?.at ?? null;
+    const hasError = Boolean(state?.watchError || state?.error);
     if (!state?.docKey) {
       progressBadge.textContent = copy.progressNone;
       progressBadge.classList?.toggle?.('is-active', false);
+      progressBadge.classList?.toggle?.('is-alert', false);
+      progressBadge.hidden = true;
       return;
     }
     if (at && Number.isFinite(at.page)) progressBadge.textContent = copy.progressPage(at.page);
     else if (at && Number.isSafeInteger(at.b)) progressBadge.textContent = copy.progressBlock(at.b + 1);
     else progressBadge.textContent = state.loading ? copy.syncing : copy.synced;
     progressBadge.classList?.toggle?.('is-active', state.watchStatus === 'open');
-    progressBadge.classList?.toggle?.('is-alert', Boolean(state.watchError || state.error));
+    progressBadge.classList?.toggle?.('is-alert', hasError);
+    progressBadge.hidden = !hasError;
   }
 
   const reloadDir = (nextSort = currentSort) => {
     void browser.loadDir(browser.state?.relPath ?? '', { sort: nextSort || 'mtime' });
   };
+  on(upBtn, 'click', () => {
+    const rel = browser.state?.relPath ?? '';
+    if (!rel) return;
+    const parentRel = rel.split('/').slice(0, -1).join('/');
+    void browser.loadDir(parentRel, { sort: currentSort || 'mtime' });
+  });
+  on(closeFileBtn, 'click', () => {
+    const cur = (openFiles.state?.items ?? []).find((item) => item.id === currentItemId);
+    if (cur) void closeOpenItem(cur);
+    else closeDocument();
+  });
   on(sortSelect, 'click', () => {
     const idx = sortOrder.indexOf(currentSort);
     const nextSort = sortOrder[(idx + 1) % sortOrder.length];
@@ -976,6 +1151,7 @@ export function mountFilesPreviewView({
       previewContainer.appendChild(adoptedFrame);
       adoptedFrame.hidden = false;
     }
+    filesBar.remove?.();
     filesRoot.remove?.();
     previewRoot.remove?.();
     if (openStripContainer) clearNode(openStripContainer);
@@ -994,9 +1170,11 @@ export function mountFilesPreviewView({
     get translateController() { return translate; },
     get splitDriver() { return splitDriver; },
     elements: {
-      filesRoot, breadcrumbNav, sortSelect, refreshBtn, filesStatus, filesList,
-      previewRoot, previewHeader, previewBody, previewTitle, modeGroup, pageLabel, zoomOutBtn, zoomLabel, zoomInBtn,
-      cropBtn, reloadBtn, downloadLink, progressBadge, previewStatus, sourcePre, renderedPane, previewFrame,
+      filesRoot, filesBar, upBtn, breadcrumbNav, sortSelect, refreshBtn, filesStatus, filesList,
+      previewRoot, previewHeader, fileTriggerBtn, closeFileBtn, previewBody, previewTitle,
+      modeGroup, mdSourceBtn, translateProg, pageLabel, zoomOutBtn, zoomLabel, zoomInBtn,
+      cropBtn, reloadBtn, downloadLink, progressBadge, hidePreviewBtn,
+      previewStatus, sourcePre, renderedPane, previewFrame,
       previewOriginal, translateHost, translateSplit, translateBtn, translateLayout, refreshTranslateBtn,
     },
     render,

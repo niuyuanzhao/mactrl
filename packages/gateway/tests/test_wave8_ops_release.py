@@ -375,7 +375,7 @@ def test_drain_update_holds_drains_replaces_and_activates_the_new_generation(tmp
     assert stat.S_IMODE(state_dir.stat().st_mode) == 0o700
     assert docker.compose_files == ["target.json"]
     up = next(call for call in docker.calls if call[0] == "compose" and "up" in call)
-    assert up[-7:] == ["up", "-d", "--no-build", "--pull", "never", "--no-deps", "gateway"]
+    assert up[-8:] == ["up", "-d", "--no-build", "--pull", "never", "--no-deps", "--force-recreate", "gateway"]
     # A second run with the receipt in place is a no-op that never holds the frontdoor.
     calls = len(docker.calls)
     assert _coordinator(tmp_path, docker).drain_update() == "unchanged"
@@ -881,5 +881,193 @@ def test_release_pins_docker_context_hashes_full_compose_and_probes_incumbent_on
 
     # P1-25: CLI parser prog name is ucp-release (not stale macos-platform-gateway-release).
     assert release_mod._parser().prog == "ucp-release"
+
+
+def test_bootstrap_writes_receipt_and_immediate_drain_update_is_noop(tmp_path: Path) -> None:
+    """bootstrap (--fresh and --incumbent) records receipt.json so immediate drain-update is unchanged with zero holds."""
+    # 1. --fresh bootstrap -> immediate drain-update is unchanged.
+    docker = FakeDocker(front_boot="")
+    docker.containers.pop(FRONT)
+    docker.containers.pop(WORKER)
+    docker.workers.clear()
+    assert _coordinator(tmp_path / "fresh", docker).bootstrap(fresh=True) == "completed"
+    receipt_path = tmp_path / "fresh" / "state" / "receipt.json"
+    assert receipt_path.is_file()
+    assert stat.S_IMODE(receipt_path.stat().st_mode) == 0o600
+    receipt = json.loads(receipt_path.read_text())
+    assert receipt["container"] == docker.containers[WORKER]["Id"]
+    assert receipt["image"] == docker.containers[WORKER]["Image"] == "sha256:new"
+    assert receipt["config"] == release_mod._digest(docker.config())
+
+    calls_before = len(docker.calls)
+    assert _coordinator(tmp_path / "fresh", docker).drain_update() == "unchanged"
+    after = docker.calls[calls_before:]
+    assert not any(call[0] == "exec" and "hold" in call for call in after)
+    assert not any(call[0] == "compose" and "up" in call for call in after)
+
+    # 2. --incumbent bootstrap -> immediate drain-update is unchanged.
+    inc_docker = FakeDocker(front_boot="")
+    inc_docker.containers.pop(FRONT)
+    inc_docker.containers.pop(WORKER)
+    inc_docker.workers.clear()
+    inc_docker.containers["legacy"] = inc_docker._row("legacy", "sha256:legacy", PortBindings=PUBLIC)
+    assert _coordinator(tmp_path / "inc", inc_docker).bootstrap("legacy") == "completed"
+    assert (tmp_path / "inc" / "state" / "receipt.json").is_file()
+    inc_calls = len(inc_docker.calls)
+    assert _coordinator(tmp_path / "inc", inc_docker).drain_update() == "unchanged"
+    assert not any(call[0] == "exec" and "hold" in call for call in inc_docker.calls[inc_calls:])
+
+    # 3. Failed bootstrap does NOT write receipt.json.
+    failing = FakeDocker(front_boot="")
+    failing.containers.pop(FRONT)
+    failing.containers.pop(WORKER)
+    failing.workers.clear()
+    failing.probe_ok = False
+    with pytest.raises(ReleaseError):
+        _coordinator(tmp_path / "fail", failing).bootstrap(fresh=True)
+    assert not (tmp_path / "fail" / "state" / "receipt.json").exists()
+
+
+def test_pinned_hash_fallback_adopts_receiptless_container_and_respects_existing_receipt(tmp_path: Path) -> None:
+    """When receipt.json is absent, _snapshot compares pinned target config hash (matching bootstrap/stack.json)."""
+    docker = FakeDocker(front_boot="boot-old")
+    docker.add_worker("sha256:new", "boot-old")
+    docker.containers[WORKER]["Config"]["Labels"]["com.docker.compose.config-hash"] = "h-pinned"
+
+    def hash_aware_runner(argv: Sequence[str], timeout: float) -> ProcessResult:
+        args = list(argv)
+        if "compose" in args and "config" in args and "--hash" in args:
+            file_arg = args[args.index("-f") + 1]
+            # Unpinned stack.yaml returns h-unpinned; pinned target probe JSON returns h-pinned.
+            token = "h-pinned" if file_arg.endswith(".config-hash-probe.json") else "h-unpinned"
+            return docker._ok(f"gateway {token}\n")
+        return docker(argv, timeout)
+
+    state_dir = tmp_path / "state"
+    cfg = ReleaseConfig(
+        state_dir=state_dir, compose_args=("-p", "proj", "-f", "stack.yaml"),
+        frontdoor_container=FRONT, worker_container=WORKER, worker_target=TARGET, poll_s=0.0, readiness_timeout_s=2.0,
+    )
+    coord = ReleaseCoordinator(cfg, docker=DockerControl(cfg, runner=hash_aware_runner), sleep=lambda _: None)
+    assert coord.drain_update() == "unchanged"
+    assert not (state_dir / ".config-hash-probe.json").exists()
+    assert not any(call[0] == "exec" and "hold" in call for call in docker.calls)
+    first_receipt = json.loads((state_dir / "receipt.json").read_text())
+    assert first_receipt["container"] == docker.containers[WORKER]["Id"]
+
+    # Once a receipt exists for this container, a top-level compose change (e.g. networks) MUST NOT be skipped
+    # even though the service-only compose config hash still equals h-pinned.
+    orig_config = docker.config
+    docker.config = lambda: {**orig_config(), "networks": {"gw": {"labels": {"rev": "v2"}}}}  # type: ignore[method-assign]
+    coord2 = ReleaseCoordinator(cfg, docker=DockerControl(cfg, runner=hash_aware_runner), sleep=lambda _: None)
+    assert coord2.drain_update() == "completed"
+    second_receipt = json.loads((state_dir / "receipt.json").read_text())
+    assert second_receipt["config"] != first_receipt["config"]
+    assert second_receipt["container"] != first_receipt["container"]
+
+
+def test_same_image_replacement_and_rollback_require_force_recreate(tmp_path: Path) -> None:
+    """Real Docker Compose skips recreation when service hash matches unless --force-recreate is passed."""
+    docker = FakeDocker(front_boot="boot-old")
+    docker.add_worker("sha256:new", "boot-old")
+    docker.containers[WORKER]["Config"]["Labels"]["com.docker.compose.config-hash"] = "h-same"
+
+    def realistic_compose_runner(argv: Sequence[str], timeout: float) -> ProcessResult:
+        args = list(argv)
+        if "compose" in args and "up" in args and args[-1] == "gateway":
+            # Without --force-recreate, Compose leaves the existing sealed container untouched when hash matches.
+            if "--force-recreate" not in args:
+                return docker._ok("")
+        return docker(argv, timeout)
+
+    cfg = ReleaseConfig(
+        state_dir=tmp_path / "ok-state", compose_args=("-p", "proj", "-f", "stack.yaml"),
+        frontdoor_container=FRONT, worker_container=WORKER, worker_target=TARGET, poll_s=0.0, readiness_timeout_s=0.2,
+    )
+    assert ReleaseCoordinator(cfg, docker=DockerControl(cfg, runner=realistic_compose_runner),
+                              sleep=lambda _: None).drain_update() == "completed"
+    assert docker.front.state == "serving" and docker.front.boot != "boot-old"
+    up_calls = [c for c in docker.calls if c[0] == "compose" and "up" in c]
+    assert up_calls and "--force-recreate" in up_calls[0]
+
+    # Rollback also passes --force-recreate so an unchanged rollback spec still recreates a sealed/broken worker.
+    rb_docker = FakeDocker()
+    rb_docker.reuse_boot = True
+    with pytest.raises(ReleaseError, match="new_worker_unready_rolled_back"):
+        _coordinator(tmp_path / "rb-state", rb_docker).drain_update()
+    rb_ups = [c for c in rb_docker.calls if c[0] == "compose" and "up" in c]
+    assert len(rb_ups) == 2
+    assert all("--force-recreate" in call for call in rb_ups)
+
+
+def test_rollback_compose_preserves_healthcheck_and_disable_and_stop_timeout() -> None:
+    """rollback_compose preserves Config.Healthcheck (durations, retries, NONE->disable) so rolled-back containers keep Health."""
+    docker = FakeDocker()
+    old = docker.containers[WORKER]
+    old["Config"]["StopTimeout"] = 45
+    old["Config"]["Healthcheck"] = {
+        "Test": ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9223/health')"],
+        "Interval": 10_000_000_000,
+        "Timeout": 3_000_000_000,
+        "StartPeriod": 500_000_000,
+        "StartInterval": 250_000,
+        "Retries": 3,
+    }
+    old["HostConfig"]["RestartPolicy"] = {"Name": "on-failure", "MaximumRetryCount": 5}
+
+    snapshot = release_mod.rollback_compose(old, "proj", "gateway", WORKER)
+    spec = snapshot["services"]["gateway"]
+    assert spec["stop_grace_period"] == "45s"
+    assert spec["restart"] == "on-failure:5"
+    assert spec["healthcheck"] == {
+        "test": ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9223/health')"],
+        "interval": "10s",
+        "timeout": "3s",
+        "start_period": "500ms",
+        "start_interval": "250us",
+        "retries": 3,
+    }
+
+    disabled = json.loads(json.dumps(old))
+    disabled["Config"]["Healthcheck"] = {"Test": ["NONE"]}
+    assert release_mod.rollback_compose(disabled, "proj", "gateway", WORKER)["services"]["gateway"]["healthcheck"] == {
+        "disable": True
+    }
+    assert release_mod._ns_duration(123) == "123ns"
+
+
+def test_rolled_back_terminal_transaction_does_not_wedge_subsequent_sync(tmp_path: Path) -> None:
+    """A rolled_back terminal transaction.json allows subsequent recover() and drain_update() to heal cleanly."""
+    docker = FakeDocker()
+    docker.new_worker_idle = False
+    # Force an initial failure + automatic rollback leaving transaction.json in phase="rolled_back".
+    now = [0.0]
+
+    def tick(_s: float) -> None:
+        now[0] += 1.0
+
+    state_dir = tmp_path / "state"
+    cfg = ReleaseConfig(
+        state_dir=state_dir, compose_args=("-p", "proj", "-f", "stack.yaml"),
+        frontdoor_container=FRONT, worker_container=WORKER, worker_target=TARGET, poll_s=0.0, readiness_timeout_s=2.0,
+    )
+    with pytest.raises(ReleaseError, match="new_worker_unready_rolled_back"):
+        ReleaseCoordinator(cfg, docker=DockerControl(cfg, runner=docker), sleep=tick, clock=lambda: now[0]).drain_update()
+    assert json.loads((state_dir / "transaction.json").read_text())["phase"] == "rolled_back"
+    assert not (state_dir / "receipt.json").exists()
+    assert not (state_dir / "target.json").exists() and not (state_dir / "rollback.json").exists()
+
+    # Next sync: recover() sees already_serving and is NOT blocked by rolled_back transaction.json.
+    assert ReleaseCoordinator(cfg, docker=DockerControl(cfg, runner=docker), sleep=lambda _: None).recover() == "already_serving"
+
+    # Once the target image becomes healthy, drain_update() proceeds cleanly from rolled_back -> completed,
+    # writes receipt.json, and a third sync is an immediate no-op ("unchanged").
+    docker.new_worker_idle = True
+    assert ReleaseCoordinator(cfg, docker=DockerControl(cfg, runner=docker), sleep=lambda _: None).drain_update() == "completed"
+    assert json.loads((state_dir / "transaction.json").read_text())["phase"] == "completed"
+    assert (state_dir / "receipt.json").is_file()
+    calls_before = len(docker.calls)
+    assert ReleaseCoordinator(cfg, docker=DockerControl(cfg, runner=docker), sleep=lambda _: None).drain_update() == "unchanged"
+    assert not any(call[0] == "exec" and "hold" in call for call in docker.calls[calls_before:])
 
 

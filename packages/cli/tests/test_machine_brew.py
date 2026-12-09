@@ -424,3 +424,47 @@ def test_package_modules_gates_brew_casks_and_taps_symmetrically(tmp_path):
     assert merged_typed.formulae == ["jq", "gated-formula"]
 
 
+def test_single_uv_python_runtime_not_flagged_as_cellar_but_still_self_pins_mactrl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Running mactrl from ~/.local/bin/python3 never falsely flags python@3.13/mactrl Cellar while still self-pinning Homebrew mactrl."""
+    uv_py_root = tmp_path / "home" / ".local" / "share" / "uv" / "python" / "cpython-3.15.2-macos-aarch64-none"
+    uv_py = uv_py_root / "bin" / "python3.15"
+    uv_mod = uv_py_root / "lib" / "python3.15" / "site-packages" / "mpcli" / "brew.py"
+    uv_py.parent.mkdir(parents=True)
+    uv_mod.parent.mkdir(parents=True)
+    uv_py.write_text("#!/bin/sh\n", encoding="utf-8")
+    uv_mod.write_text("# stub\n", encoding="utf-8")
+
+    cellar_mactrl = tmp_path / "opt" / "homebrew" / "Cellar" / "mactrl" / "0.2.0"
+    (cellar_mactrl / "libexec" / "src").mkdir(parents=True)
+    (cellar_mactrl / "INSTALL_RECEIPT.json").write_text(json.dumps({"source": {"tap": "example/mactrl"}}))
+    opt_mactrl = tmp_path / "opt" / "homebrew" / "opt" / "mactrl"
+    opt_mactrl.parent.mkdir(parents=True, exist_ok=True)
+    opt_mactrl.symlink_to(cellar_mactrl)
+
+    monkeypatch.setattr(brew.sys, "prefix", str(uv_py_root))
+    monkeypatch.setattr(brew.sys, "executable", str(uv_py))
+    monkeypatch.setattr(brew, "__file__", str(uv_mod))
+    monkeypatch.setenv("MACTRL_HOMEBREW_SRC", str(opt_mactrl / "libexec" / "src"))
+    monkeypatch.delenv("MACTRL_TCC_ANCHOR_BIN", raising=False)
+    monkeypatch.setattr(brew.shutil, "which", lambda name, path=None: str(tmp_path / "home" / ".local" / "bin" / "mactrl") if name == "mactrl" else None)
+
+    assert brew.detect_running_cellar_formulae() == ()
+    assert brew.detect_self_homebrew_pin() == ("example/mactrl", "example/mactrl/mactrl")
+
+    packages = _packages(tmp_path, formulae=["jq"])
+    fake = FakeRunner(strict=True).on(BREW)
+    upgrade = brew.run_upgrade_phase(make_profile(tmp_path, packages_dir=packages), dry_run=False, runner=fake)
+    assert upgrade.status == "changed"
+    assert [BREW, "upgrade"] in fake.argvs()
+    assert not any("deferred self-upgrade" in w for w in upgrade.warnings)
+
+    clean_fake = FakeRunner(strict=True).on(BREW)
+    cleanup = brew.run_cleanup_phase(make_profile(tmp_path, packages_dir=packages), dry_run=False, runner=clean_fake)
+    assert cleanup.status == "changed"
+    assert [BREW, "cleanup", "-s", "--prune=all"] in clean_fake.argvs()
+    assert not any("deferred" in w for w in cleanup.warnings)
+
+
+

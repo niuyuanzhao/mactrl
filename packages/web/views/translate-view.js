@@ -78,6 +78,7 @@ export function mountTranslateView({
   DOMParser: ParserCtor = win?.DOMParser ?? globalThis.DOMParser ?? null,
   IntersectionObserver: ObserverCtor = win?.IntersectionObserver ?? globalThis.IntersectionObserver ?? null,
   download = null,
+  findHost = null,
 } = {}) {
   if (!container || !doc || typeof doc.createElement !== 'function') throw new TypeError('Expected a DOM container and document.');
   if (doc.head && !doc.querySelector?.('link[data-translate-css]')) {
@@ -182,11 +183,11 @@ export function mountTranslateView({
   findButton.setAttribute('id', 'pvfind');
   findButton.setAttribute('title', '在本文中搜索');
   findButton.setAttribute('aria-label', '在本文中搜索');
-  findButton.className = 'ws-btn ctl-xs';
+  findButton.className = 'ws-btn ctl-sm ws-icon-btn';
   findButton.textContent = '⌕';
   findButton.hidden = true;
   findButton.addEventListener('click', () => { if (on && active && fullShow !== 'src') find.open(); });
-  stream.root.appendChild(findButton);
+  (findHost ?? stream.root).appendChild(findButton);
   if (fontSize) stream.flow.style?.setProperty?.('--tp-base', `${fontSize}px`);
 
   function cacheClient() {

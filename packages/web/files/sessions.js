@@ -61,9 +61,16 @@ export function mountSessionsList({
   if (!container || !doc || !api) throw new TypeError('Expected container, document and api.');
   const root = doc.createElement('section');
   root.className = 'ws-sessions';
-  const heading = doc.createElement('h3');
-  heading.className = 'ws-pane-title';
-  heading.textContent = STRINGS.title;
+  const heading = doc.createElement('div');
+  heading.className = 'ws-sessions-hd';
+  const clock = doc.createElement('span');
+  clock.className = 'ws-sessions-ic';
+  clock.setAttribute('aria-hidden', 'true');
+  clock.textContent = '◷';
+  const headingText = doc.createElement('span');
+  headingText.className = 'ws-sessions-hd-title';
+  headingText.textContent = STRINGS.title;
+  heading.append(clock, headingText);
   const list = doc.createElement('ul');
   list.className = 'ws-sessions-list';
   list.setAttribute('data-role', 'sessions-list');
@@ -115,7 +122,7 @@ export function mountSessionsList({
         const live = project.win !== null && project.win !== undefined;
         const go = doc.createElement('button');
         go.setAttribute('type', 'button');
-        go.className = `ws-btn ctl-xs${live ? ' is-active' : ''}`;
+        go.className = `ws-btn ctl-xs ws-session-go${live ? ' is-live' : ''}`;
         go.setAttribute('data-action', 'session-attach');
         go.textContent = live ? `#${project.win}` : STRINGS.resume;
         go.setAttribute('title', live ? STRINGS.switchTitle(project.win) : STRINGS.resumeTitle(String(project.sid).slice(0, 8)));

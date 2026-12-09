@@ -1131,3 +1131,26 @@ def test_offline_prepare_images_skips_remote_pull(tmp_path, monkeypatch):
     assert not offline_fake.matching(lambda argv: is_compose(argv, "pull"))
 
 
+def test_replace_reports_ok_for_unchanged_deploy_hook_and_changed_for_completed(tmp_path):
+    """Deploy hooks reporting deployment_result phase=unchanged produce status='ok'; completed produces 'changed'."""
+    responses = iter([
+        b'{"event": "deployment_unchanged"}\n{"event": "deployment_result", "phase": "unchanged"}\n',
+        b'{"event": "deployment_phase", "phase": "completed"}\n{"event": "deployment_result", "phase": "completed"}\n',
+    ])
+
+    def respond(argv):
+        if argv[:2] == [HOOK, "drain-update"]:
+            return next(responses)
+        return base(argv)
+
+    manager, fake = make_manager(tmp_path, None, GATEWAY)
+    base = responder(manager.resolved.data_root)
+    fake.respond = respond
+    stack = manager.resolved.stack("gateway")
+    with manager:
+        unchanged = manager.replace(stack)
+        completed = manager.replace(stack)
+    assert unchanged.name == "replace:gateway" and unchanged.status == "ok"
+    assert completed.name == "replace:gateway" and completed.status == "changed"
+
+

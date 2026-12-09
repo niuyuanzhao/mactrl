@@ -2,98 +2,66 @@
 <html lang="zh">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
   <title>工作台</title>
   <meta name="theme-color" content="#333333">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-title" content="工作台">
-  <link rel="icon" href="data:,">
-  <link rel="manifest" href="/static/manifest.webmanifest">
   <link rel="apple-touch-icon" href="/static/apple-touch-icon.png">
+  <link rel="icon" type="image/png" sizes="192x192" href="/static/icon-192.png">
+  <link rel="manifest" href="/static/manifest.webmanifest">
   <link rel="stylesheet" href="/static/shared/tokens.css">
+  <link rel="stylesheet" href="/static/vendor/dist/xterm.css">
   <link rel="stylesheet" href="/static/app.css">
   <link rel="stylesheet" href="/static/preview/preview.css">
 </head>
 <body>
   <div id="workspace-root" class="ws-shell">
-    <header class="ws-topbar" role="banner">
-      <div class="ws-strip-group">
-        <button id="winstrip-trigger" class="ws-btn ctl-sm" type="button" aria-expanded="false" aria-controls="winstrip-menu">
-          窗口列表
-        </button>
-        <nav id="winstrip" class="ws-strip" aria-label="窗口列表"></nav>
-      </div>
-
-      <div class="ws-strip-group">
-        <button id="pvstrip-trigger" class="ws-btn ctl-sm" type="button" aria-expanded="false" aria-controls="pvstrip-menu">
-          打开的文件
-        </button>
-        <nav id="pvstrip" class="ws-strip" aria-label="打开的预览文件"></nav>
-      </div>
-
-      <div class="ws-topbar-actions">
-        <span id="ws-status" class="ws-status ctl-xs" role="status" aria-live="polite">Connecting</span>
-        <button id="push-toggle" class="ws-btn ctl-sm" type="button" hidden aria-pressed="false" title="开启通知">🔕</button>
-        <div id="ws-feature-actions" class="ws-feature-actions">
-          <button id="toggle-files" class="ws-btn ctl-sm ws-desktop-toggle" type="button" aria-controls="files-pane" aria-pressed="true">文件</button>
-          <button id="toggle-preview" class="ws-btn ctl-sm ws-desktop-toggle" type="button" aria-controls="preview-pane" aria-pressed="true">预览</button>
-          <button id="pvback" class="ws-btn ctl-sm" type="button" hidden>拉回预览</button>
-          <button id="exback" class="ws-btn ctl-sm" type="button" hidden>拉回讲解</button>
-          <button id="toggle-translate" class="ws-btn ctl-sm" type="button" data-optional-feature="translate" hidden aria-pressed="false">
-            双语对照
-          </button>
-          <button id="toggle-explainer" class="ws-btn ctl-sm" type="button" data-optional-feature="explainer" hidden aria-pressed="false">
-            讲解
-          </button>
-          <button id="toggle-control-panel" class="ws-btn ctl-sm" type="button" data-optional-feature="control-panel" hidden aria-pressed="false">
-            服务面板
-          </button>
-          <button id="codebtn" class="ws-btn ctl-sm" type="button" data-optional-feature="control-panel" hidden title="代码（VS Code）">
-            ‹›
-          </button>
-          <button id="toggle-voice" class="ws-btn ctl-sm" type="button" data-optional-feature="voice" hidden aria-pressed="false">
-            语音副驾
-          </button>
-          <a id="logout" class="ws-btn ctl-sm" href="/logout" title="退出登录">⏻</a>
-        </div>
-      </div>
+    <header id="pop-files-bar" class="ws-pane-header" hidden>
+      <button id="pop-files-toggle" class="ws-btn ctl-sm ws-icon-btn" type="button" aria-controls="files-pane" title="展开文件栏" aria-label="展开文件栏">▤</button>
     </header>
 
-    <div id="winstrip-menu" class="ws-menu" hidden role="menu" aria-labelledby="winstrip-trigger"></div>
-    <div id="pvstrip-menu" class="ws-menu" hidden role="menu" aria-labelledby="pvstrip-trigger"></div>
-    <header id="pop-files-bar" hidden><button id="pop-files-toggle" class="ws-btn ctl-md" type="button" aria-controls="files-pane">文件</button></header>
     <main id="ws-main" class="ws-main" data-pane="term">
       <aside id="files-pane" class="ws-pane ws-files" aria-label="文件">
-        <div id="files-actions" class="ws-files-actions-host"></div>
+        <div id="files-header-host" class="ws-files-header-host"></div>
         <div id="sessions-host" class="ws-sessions-host"></div>
+        <div id="files-tree-host" class="ws-files-tree-host"></div>
+        <div id="files-actions" class="ws-files-actions-host"></div>
       </aside>
 
       <div id="gutter-files" class="ws-gutter" data-gutter="files" role="separator" aria-orientation="vertical" aria-controls="files-pane" tabindex="0"></div>
 
       <section id="terminal-pane" class="ws-pane ws-terminal" aria-label="终端">
-        <div class="ws-pane-header">
-          <h2 class="ws-pane-title">终端</h2>
-          <div class="ws-pane-controls">
-            <button id="term-reclaim" class="ws-btn ctl-xs" type="button" hidden>⟳ 重连</button>
-            <button id="term-read-mode" class="ws-btn ctl-xs" type="button" aria-pressed="false">阅读模式</button>
-            <button id="term-math" class="ws-btn ctl-xs" type="button" title="公式预览（有选区时预览选区，否则预览当前屏幕）">公式预览</button>
-            <button id="term-refit" class="ws-btn ctl-xs" type="button" title="重新适配尺寸（画面错位时使用）">⤢</button>
-            <button id="sys-shell-toggle" class="ws-btn ctl-xs" type="button" aria-expanded="false" aria-controls="sys-shell-drawer">
-              独立 Shell
-            </button>
-          </div>
-        </div>
+        <header class="ws-pane-header ws-term-bar">
+          <button id="winstrip-trigger" class="ws-btn ctl-sm ws-win-trigger" type="button" hidden aria-expanded="false" aria-controls="winstrip-menu" aria-label="窗口列表"></button>
+          <nav id="winstrip" class="ws-strip" aria-label="窗口列表"></nav>
+          <span class="grow"></span>
+          <button id="term-reclaim" class="ws-btn ctl-sm ws-reclaim-btn" type="button" hidden title="重连（接管会话）">⟳ 重连</button>
+          <button id="term-refit" class="ws-btn ctl-sm ws-icon-btn" type="button" title="重新适配尺寸（画面错位时使用）" aria-label="重新适配尺寸">⤢</button>
+          <button id="term-math" class="ws-btn ctl-sm ws-icon-btn" type="button" title="公式预览（有选区时预览选区，否则预览当前屏幕）" aria-label="公式预览">∑</button>
+          <button id="toggle-explainer" class="ws-btn ctl-sm ws-icon-btn ws-desktop-only" type="button" data-optional-feature="explainer" hidden aria-pressed="false" title="展开讲解与知识库" aria-label="展开讲解与知识库"><svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 3h11A1.5 1.5 0 0 1 15 4.5v6a1.5 1.5 0 0 1-1.5 1.5H6.5L3 14.5v-2.5h-.5A1.5 1.5 0 0 1 1 10.5v-6A1.5 1.5 0 0 1 2.5 3z"/><path d="M6 7.5h4M8 5.5v4"/></svg></button>
+          <button id="exback" class="ws-btn ctl-sm ws-icon-btn is-active" type="button" hidden title="讲解已在独立窗口中打开 · 移回主窗口" aria-label="移回讲解窗口">⧉</button>
+          <button id="toggle-preview" class="ws-btn ctl-sm ws-icon-btn ws-desktop-only" type="button" aria-controls="preview-pane" aria-pressed="true" hidden title="展开预览" aria-label="展开预览">▤</button>
+          <button id="pvback" class="ws-btn ctl-sm ws-icon-btn is-active" type="button" hidden title="预览已在独立窗口中打开 · 移回主窗口" aria-label="移回预览窗口">⧉</button>
+          <button id="sys-shell-toggle" class="ws-btn ctl-sm ws-icon-btn" type="button" aria-expanded="false" aria-controls="sys-shell-drawer" title="独立 Shell" aria-label="独立 Shell"><svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4.5L7 8l-4 3.5M8.5 11.5h4.5"/></svg></button>
+          <button id="toggle-control-panel" class="ws-btn ctl-sm ws-icon-btn" type="button" data-optional-feature="control-panel" hidden aria-pressed="false" title="服务面板" aria-label="服务面板">☷</button>
+          <button id="toggle-voice" class="ws-btn ctl-sm ws-icon-btn" type="button" data-optional-feature="voice" hidden aria-pressed="false" title="语音副驾" aria-label="语音副驾"><svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5.5" y="1.8" width="5" height="7.6" rx="2.5"/><path d="M3.2 7.5a4.8 4.8 0 0 0 9.6 0M8 12.3v2.2M5.5 14.5h5"/></svg></button>
+          <button id="codebtn" class="ws-btn ctl-sm ws-icon-btn" type="button" data-optional-feature="control-panel" hidden title="代码（VS Code）" aria-label="代码（VS Code）">‹›</button>
+          <button id="push-toggle" class="ws-btn ctl-sm ws-icon-btn" type="button" hidden aria-pressed="false" title="开启通知" aria-label="通知">🔕</button>
+          <a id="logout" class="ws-btn ctl-sm ws-icon-btn" href="/logout" title="退出登录" aria-label="退出登录">⏻</a>
+        </header>
         <div id="terminal-main-viewport" class="ws-terminal-viewport" data-channel="main"></div>
         <section id="sys-shell-drawer" class="ws-sys-shell" hidden aria-label="独立 Shell">
           <div id="systermgrip" role="separator" aria-orientation="horizontal" aria-controls="terminal-sys-viewport" tabindex="0"></div>
-          <div class="ws-pane-header">
-            <h3 class="ws-pane-title">独立 Shell</h3>
+          <div class="ws-pane-header ws-sys-bar">
+            <span id="systermtitle" class="ws-sys-title">独立 Shell</span>
             <span id="systermstat" class="ws-pane-meta" role="status" aria-live="polite"></span>
-            <button id="systermreconn" class="ws-btn ctl-xs" type="button" hidden title="重新连接独立 Shell">重连</button>
-            <button id="systermreset" class="ws-btn ctl-xs" type="button" title="重启独立 Shell（新开 zsh）">↻</button>
-            <button id="systermmax" class="ws-btn ctl-xs" type="button" aria-pressed="false" title="最大化独立 Shell">⤢</button>
-            <button id="sys-shell-close" class="ws-btn ctl-xs" type="button">收起 Shell</button>
+            <span class="grow"></span>
+            <button id="systermreconn" class="ws-btn ctl-xs ws-reclaim-btn" type="button" hidden title="重新连接独立 Shell">重连</button>
+            <button id="systermreset" class="ws-btn ctl-xs ws-icon-btn" type="button" title="重启独立 Shell（新开 zsh）" aria-label="重启独立 Shell">↻</button>
+            <button id="systermmax" class="ws-btn ctl-xs ws-icon-btn" type="button" aria-pressed="false" title="切换全高 / 分屏" aria-label="切换全高">⤢</button>
+            <button id="sys-shell-close" class="ws-btn ctl-xs ws-icon-btn" type="button" title="收起独立 Shell" aria-label="收起独立 Shell">×</button>
           </div>
           <div id="terminal-sys-viewport" class="ws-terminal-viewport" data-channel="sys"></div>
         </section>
@@ -101,15 +69,15 @@
       </section>
 
       <div id="gutter-explain" class="ws-gutter" data-gutter="explain" role="separator" aria-orientation="vertical" aria-controls="explainer-panel" tabindex="0"></div>
+
       <section id="explainer-panel" class="ws-pane" data-optional-panel="explainer" hidden aria-label="讲解">
-        <div id="explainer-window-controls" class="ws-pane-header">
-          <button id="expop" class="ws-btn ctl-xs" type="button" title="独立讲解窗口" hidden>⧉</button>
-          <button id="exdock" class="ws-btn ctl-xs" type="button" hidden>收回讲解</button>
-        </div>
         <div id="explainer-mount"></div>
       </section>
+
       <div id="gutter-preview" class="ws-gutter" data-gutter="preview" role="separator" aria-orientation="vertical" aria-controls="preview-pane" tabindex="0"></div>
+
       <section id="preview-pane" class="ws-pane ws-preview" aria-label="预览">
+        <nav id="pvstrip" class="ws-strip pv-strip" aria-label="打开的预览文件" hidden></nav>
         <iframe
           id="preview-frame"
           class="ws-preview-frame"
@@ -126,12 +94,20 @@
       </aside>
       <div id="popout-stub"></div>
     </main>
+
+    <div id="winstrip-menu" class="ws-menu ws-win-menu" hidden role="menu" aria-labelledby="winstrip-trigger"></div>
+    <div id="pvstrip-menu" class="ws-menu pv-menu" hidden role="group" aria-label="预览文件与跟读">
+      <div id="pvstrip-follow-host" class="pv-follow-host"></div>
+      <div id="pvstrip-menu-files" class="pv-menu-files"></div>
+    </div>
+
     <nav id="tabs" aria-label="工作台面板">
-      <button class="ws-btn ctl-lg" type="button" data-pane="files" aria-controls="files-pane">文件</button>
-      <button class="ws-btn ctl-lg" type="button" data-pane="term" aria-controls="terminal-pane">终端</button>
-      <button class="ws-btn ctl-lg" type="button" data-pane="explain" aria-controls="explainer-panel" hidden>讲解</button>
-      <button class="ws-btn ctl-lg" type="button" data-pane="preview" aria-controls="preview-pane">预览</button>
+      <button class="ws-tab" type="button" data-pane="files" aria-controls="files-pane">文件</button>
+      <button class="ws-tab" type="button" data-pane="term" aria-controls="terminal-pane">终端</button>
+      <button class="ws-tab" type="button" data-pane="explain" aria-controls="explainer-panel" hidden>讲解</button>
+      <button class="ws-tab" type="button" data-pane="preview" aria-controls="preview-pane">预览</button>
     </nav>
+
     <div id="window-retired" hidden role="status"><span>此面板已移到其他窗口 · 可按 ⌘W 关闭</span><button id="window-continue" class="ws-btn ctl-md" type="button">在此继续</button></div>
     <div id="ws-toast" class="ws-toast" role="status" aria-live="polite" hidden></div>
   </div>

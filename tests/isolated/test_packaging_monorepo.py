@@ -20,7 +20,6 @@ _TAP_ROOT = _REWRITE_ROOT / "homebrew-tap"
 _FORMULA_PATH = _TAP_ROOT / "Formula" / "mactrl.rb"
 _STAMP_SCRIPT = _TAP_ROOT / "scripts" / "stamp-tap.py"
 _PRIVACY_SCAN = _PLATFORM_ROOT / "scripts" / "privacy_scan.py"
-_LOCKFILE = _PACKAGES_ROOT / "cli" / "requirements.lock"
 
 EXPECTED_DIST_NAMES: dict[str, str] = {
     "core": "mactrl-core",
@@ -170,46 +169,57 @@ def test_p12_p19_p20_p23_p24_p27_p33_retired_generators_and_stale_paths_removed(
     claude_select = (_PACKAGES_ROOT / "integrations" / "claude" / "src" / "mpclaude" / "assets" / "claude-select").read_text(encoding="utf-8")
     assert "/opt/homebrew/opt/macos-platform" not in claude_select
     assert "${HOME:-}/.local/bin/python3" in claude_select
-    assert "/opt/homebrew/opt/mactrl/libexec/bin/python" in claude_select
 
 
 def test_p30_p31_single_monorepo_homebrew_tap_and_stamp_script(tmp_path: Path) -> None:
-    """P-30, P-31, P-10, P-21: Single Formula/mactrl.rb with pinned offline PyPI resources; --fetch-only stamp-tap.py."""
+    """P-30, P-31, P-10, P-21: Zero-venv single-rolling-uv-Python Formula/mactrl.rb and --fetch-only stamp-tap.py."""
     formula_dir = _TAP_ROOT / "Formula"
     assert [p.name for p in sorted(formula_dir.glob("*.rb"))] == ["mactrl.rb"]
     formula_text = _FORMULA_PATH.read_text(encoding="utf-8")
     readme_text = (_TAP_ROOT / "README.md").read_text(encoding="utf-8")
 
     assert "<OWNER>" not in formula_text and "<OWNER>" not in readme_text
-    assert 'resource "mactrl-core"' not in formula_text
+    assert 'resource "' not in formula_text
     assert 'url "https://github.com/niuyuanzhao/mactrl/archive/refs/tags/v0.2.0.tar.gz"' in formula_text
-    assert 'depends_on "python@3.13"' in formula_text
+    assert 'depends_on :macos' in formula_text
+    assert 'depends_on arch: :arm64' in formula_text
     assert 'depends_on "uv"' in formula_text
-    assert "--no-index" in formula_text and "--find-links" in formula_text
-    assert "./packages/core[yaml-roundtrip]" in formula_text
-    assert 'resource "ruamel-yaml"' in formula_text
-    assert 'resource "setuptools"' in formula_text
+    assert 'depends_on "python' not in formula_text
+    assert "python@3.13" not in formula_text and "python@3.13" not in readme_text
+    assert '"venv"' not in formula_text
+    assert "libexec/bin/python" not in formula_text
     assert "MACTRL_WHEELHOUSE" not in formula_text
-    assert _LOCKFILE.is_file()
 
-    # Every pinned PyPI resource stanza must carry a valid 64-hex SHA-256 and pythonhosted URL.
-    resource_shas = re.findall(r'resource "[^"]+" do\s+url "(https://files\.pythonhosted\.org/[^"]+)"\s+sha256 "([0-9a-f]{64})"', formula_text)
-    assert len(resource_shas) >= 25
+    # Builds native tcc-anchor and stages minimal core/host/cli sources into libexec/src.
+    assert 'make", "-C", "native/tcc-anchor"' in formula_text
+    assert 'libexec/"tcc-anchor"' in formula_text
+    assert "%w[core host cli].each" in formula_text
+    assert 'libexec/"src/packages/#{pkg}"' in formula_text
+    assert "packages/core[yaml-roundtrip]" in formula_text
+    assert "packages/host" in formula_text
+    assert "packages/cli" in formula_text
+    assert "--break-system-packages" in formula_text
+    assert "MACTRL_TCC_ANCHOR_BIN" in formula_text
+    assert "MACTRL_HOMEBREW_SRC" in formula_text
+    assert 'exec "${PY}" -I -B -m mpcli "$@"' in formula_text
 
     if shutil.which("ruby"):
         proc = subprocess.run(["ruby", "-c", str(_FORMULA_PATH)], capture_output=True, text=True)
         assert proc.returncode == 0, proc.stderr
 
-    # stamp-tap.py rejects --repos-root (P-31) and stamps via HTTPS fetcher cleanly.
+    # stamp-tap.py rejects --repos-root (P-31) and --refresh-resources, and stamps via HTTPS fetcher cleanly.
     stamp = _load_module("mactrl_stamp_tap_test", _STAMP_SCRIPT)
     stamp_src = _STAMP_SCRIPT.read_text(encoding="utf-8")
-    assert "git archive" not in stamp_src and "--repos-root" not in stamp_src
+    assert "git archive" not in stamp_src and "--repos-root" not in stamp_src and "--refresh-resources" not in stamp_src
 
     formula_copy = tmp_path / "mactrl.rb"
     formula_copy.write_text(formula_text, encoding="utf-8")
-    with pytest.raises(SystemExit) as exc:
-        stamp.main(["--owner", "niuyuanzhao", "--version", "0.2.0", "--repos-root", str(tmp_path), "--formula", str(formula_copy)])
-    assert exc.value.code == 2
+    for forbidden_flag in ("--repos-root", "--refresh-resources"):
+        with pytest.raises(SystemExit) as exc:
+            stamp.main(
+                ["--owner", "niuyuanzhao", "--version", "0.2.0", "--fetch", forbidden_flag, str(tmp_path), "--formula", str(formula_copy)]
+            )
+        assert exc.value.code == 2
 
     fake_sha = "b" * 64
     fetched_urls: list[str] = []
@@ -227,9 +237,6 @@ def test_p30_p31_single_monorepo_homebrew_tap_and_stamp_script(tmp_path: Path) -
     updated = formula_copy.read_text(encoding="utf-8")
     assert 'homepage "https://github.com/example-org/mactrl"' in updated
     assert f'sha256 "{fake_sha}"' in updated
-
-    # --refresh-resources is idempotent against checked-in Formula/mactrl.rb
-    assert stamp.refresh_formula_resources(formula_copy, _LOCKFILE, dry_run=True) is False
 
 
 def test_p33_privacy_scanner_catches_pii_secrets_placeholders_and_unexpected_cjk(tmp_path: Path) -> None:

@@ -8,22 +8,22 @@
   --vc-head: var(--surface-header, #333333);
   --vc-line: var(--border, #3c3c3c);
   --vc-fg: var(--text, #dddddd);
-  --vc-dim: var(--text-muted, #a6a6a6);
-  --vc-accent: var(--status-active-accent, #69c78a);
-  --vc-on-accent: var(--vc-bg);
-  --vc-ok-bg: var(--status-active-bg, #244031);
-  --vc-ok-fg: var(--status-active-fg, #9bdfb1);
-  --vc-warn: var(--status-warn-fg, #ffcc77);
-  --vc-warn-bg: var(--status-warn-bg, #46351a);
-  --vc-warn-line: color-mix(in srgb, var(--vc-warn) 56%, var(--vc-bg));
-  --vc-danger: var(--status-alert-fg, #ffb2b2);
-  --vc-danger-bg: var(--status-alert-bg, #47292b);
-  --vc-danger-line: color-mix(in srgb, var(--vc-danger) 56%, var(--vc-bg));
-  --vc-info: var(--status-info-fg, #92c5ff);
-  --vc-info-bg: var(--status-info-bg, #203752);
-  --vc-info-line: color-mix(in srgb, var(--vc-info) 56%, var(--vc-bg));
-  --vc-btn-bg: var(--vc-head);
-  --vc-btn-hover: color-mix(in srgb, var(--vc-line) 78%, var(--vc-fg));
+  --vc-dim: var(--text-muted, #999999);
+  --vc-accent: var(--accent, var(--status-active-accent, #22dd66));
+  --vc-on-accent: var(--accent-fg, #0b120d);
+  --vc-ok-bg: #22352a;
+  --vc-ok-fg: #9bf0b7;
+  --vc-warn: #ffbb44;
+  --vc-warn-bg: #46351a;
+  --vc-warn-line: #8a6424;
+  --vc-danger: #ff7b7b;
+  --vc-danger-bg: #521d20;
+  --vc-danger-line: #b5454a;
+  --vc-info: #68b5ff;
+  --vc-info-bg: #1e344b;
+  --vc-info-line: #3e6b99;
+  --vc-btn-bg: var(--btn-subtle, #3a3a3c);
+  --vc-btn-hover: var(--btn-bg-hover, #4a4a4e);
   --vc-box-r: var(--box-r, 8px);
   position: fixed; box-sizing: border-box;
   top: var(--vtop, 0px); height: var(--vvh, 100dvh); left: 0; right: 0;
@@ -43,17 +43,18 @@
 .vc-root *, .vc-root *::before, .vc-root *::after { box-sizing: inherit; }
 .vc-root[hidden], .vc-root [hidden] { display: none !important; }
 
-/* Header */
+/* Header: aligns flush with --phh (36px desktop / 44px mobile) */
 .vc-root .vc-head {
-  --ctl-h: var(--ctl-md-h, 32px);
-  --ctl-r: var(--ctl-md-r, 7px);
-  display: flex; align-items: center; gap: 8px; min-height: 40px; padding: 4px 10px; flex: 0 0 auto;
+  --ctl-h: var(--ctl-sm-h, 26px);
+  --ctl-r: var(--ctl-sm-r, 6px);
+  display: flex; align-items: center; gap: 6px;
+  height: var(--phh, 36px); min-height: var(--phh, 36px); padding: 0 8px; flex: 0 0 var(--phh, 36px);
   background: var(--vc-head); border-bottom: 1px solid var(--vc-line);
   overflow-x: auto; overflow-y: hidden; scrollbar-width: none;
 }
 .vc-root .vc-head::-webkit-scrollbar { display: none; }
 .vc-root .vc-head-close, .vc-root .vc-head-btn {
-  min-width: 36px; height: var(--ctl-h); border-radius: var(--ctl-r); border: 0; background: var(--vc-btn-bg);
+  min-width: 28px; height: var(--ctl-h); border-radius: var(--ctl-r); border: 0; background: var(--vc-btn-bg);
   line-height: 1; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto;
 }
 .vc-root .vc-head-close { color: var(--vc-dim); font-size: 15px; }
@@ -274,10 +275,15 @@
 }
 .vc-root .vc-text-send:disabled { opacity: 0.45; cursor: default; }
 
-/* Phones and coarse pointers: 44 px controls, no sideways scroll, no iOS input zoom */
+/* Phones and coarse pointers: flush 44px bar, 44px controls, no sideways scroll, no iOS input zoom */
 @media (max-width: 820px), (pointer: coarse) {
-  .vc-root .vc-head { --ctl-h: var(--ctl-lg-h, 44px); --ctl-r: var(--ctl-lg-r, 10px); min-height: 52px; }
-  .vc-root .vc-head-close, .vc-root .vc-head-btn { min-width: 44px; }
+  .vc-root .vc-head {
+    --ctl-h: min(36px, calc(var(--phh, 44px) - 8px));
+    --ctl-r: 8px;
+    height: var(--phh, 44px); min-height: var(--phh, 44px); flex: 0 0 var(--phh, 44px);
+    padding: 0 6px; gap: 6px;
+  }
+  .vc-root .vc-head-close, .vc-root .vc-head-btn { min-width: var(--ctl-h); }
   .vc-root .vc-bar { padding: 8px 10px; gap: 8px; }
   .vc-root .vc-seg-group { width: 100%; justify-content: space-between; }
   .vc-root .vc-seg { --ctl-h: var(--ctl-lg-h, 44px); --ctl-r: var(--ctl-lg-r, 10px); flex: 1 1 auto; }

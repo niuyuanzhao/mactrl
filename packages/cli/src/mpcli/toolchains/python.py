@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
+import importlib.metadata as importlib_metadata
 import json
 import os
 from pathlib import Path
+import platform
 import re
+import shutil
 import tempfile
 from typing import Any
+from urllib.parse import unquote, urlparse
 
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.utils import canonicalize_name
@@ -24,6 +28,13 @@ REQUIREMENTS_FILE = "python-requirements.txt"
 OVERRIDES_FILE = "python-overrides.txt"
 CHECKS_FILE = "python-import-checks.txt"
 CONSOLE_MANIFEST = "python-console-scripts.txt"
+HOMEBREW_SRC_ENV = "MACTRL_HOMEBREW_SRC"
+_SELF_MACTRL_PACKAGES: tuple[tuple[str, str, str], ...] = (
+    ("mactrl-core", "yaml-roundtrip", "core"),
+    ("mactrl-host", "", "host"),
+    ("mactrl", "", "cli"),
+)
+_SELF_MACTRL_NAMES = frozenset(name for name, _, _ in _SELF_MACTRL_PACKAGES)
 _PRERELEASE = re.compile(r"(?:[ab]|rc)\d|dev")
 _STANDARD_DIRS = ("/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin",
                   "/usr/bin", "/bin", "/usr/sbin", "/sbin")
@@ -323,6 +334,168 @@ def _plugin_python_requires(profile: Any, *, require_cached: bool = False) -> tu
     return list(req.python), list(req.python_overrides), list(req.python_checks)
 
 
+def _has_mactrl_core_packages(root: Path) -> bool:
+    return all(
+        (root / "packages" / subdir / "pyproject.toml").is_file()
+        for _, _, subdir in _SELF_MACTRL_PACKAGES
+    )
+
+
+def _file_url_to_path(url: str) -> Path | None:
+    if not url.startswith("file://"):
+        return None
+    parsed = urlparse(url)
+    raw_path = unquote(parsed.path)
+    return Path(raw_path) if raw_path else None
+
+
+def _default_brew_prefix(env: Mapping[str, str]) -> Path:
+    explicit = (env.get("MACTRL_BREW_PREFIX") or env.get("MACOS_PLATFORM_BREW_PREFIX") or "").strip()
+    if explicit:
+        return Path(explicit).expanduser()
+    return Path("/opt/homebrew" if platform.machine() == "arm64" else "/usr/local")
+
+
+def _root_from_direct_url_metadata() -> Path | None:
+    for dist_name, _, subdir in reversed(_SELF_MACTRL_PACKAGES):
+        try:
+            raw = importlib_metadata.distribution(dist_name).read_text("direct_url.json")
+        except (importlib_metadata.PackageNotFoundError, OSError):
+            continue
+        if not raw:
+            continue
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            continue
+        url = str(data.get("url") or "").strip() if isinstance(data, dict) else ""
+        pkg_path = _file_url_to_path(url)
+        if pkg_path is None:
+            continue
+        try:
+            resolved = pkg_path.resolve()
+        except OSError:
+            continue
+        if resolved.name == subdir and resolved.parent.name == "packages":
+            candidate = resolved.parent.parent
+            if _has_mactrl_core_packages(candidate):
+                return candidate
+    return None
+
+
+def resolve_self_mactrl_root(
+    profile: Any = None,
+    *,
+    existing_reqs: Sequence[str] = (),
+    env: Mapping[str, str] | None = None,
+) -> Path | None:
+    """Resolve the monorepo or Homebrew-staged source root containing `packages/{core,host,cli}`.
+
+    Ensures `sync-python` exact-sync always keeps `mactrl`, `mactrl-host`, and
+    `mactrl-core[yaml-roundtrip]` installed and upgraded inside the single rolling `uv` Python
+    (zero venvs).
+    """
+    from mpcli.plugins import resolve_source_dir
+
+    source_env = os.environ if env is None else env
+
+    # 1. Reuse any monorepo root already referenced by plugin/user direct file:// URLs to avoid conflicts.
+    for raw in existing_reqs:
+        cleaned = raw.strip()
+        if not cleaned or cleaned.startswith("-"):
+            continue
+        try:
+            req = Requirement(cleaned)
+        except InvalidRequirement:
+            continue
+        if canonicalize_name(req.name) not in _SELF_MACTRL_NAMES or not req.url:
+            continue
+        pkg_path = _file_url_to_path(req.url)
+        if pkg_path is None:
+            continue
+        try:
+            resolved = pkg_path.resolve()
+        except OSError:
+            continue
+        if resolved.parent.name == "packages":
+            candidate = resolved.parent.parent
+            if _has_mactrl_core_packages(candidate):
+                return candidate
+
+    # 2. Cached/configured single-monorepo checkout (e.g. `<cache_dir>/plugins/niuyuanzhao__mactrl`).
+    src_dir = resolve_source_dir(profile, env=source_env)
+    if src_dir is not None and _has_mactrl_core_packages(src_dir):
+        return src_dir.resolve()
+
+    # 3. Staged source tree exported by Homebrew's `/opt/homebrew/bin/mactrl` launcher.
+    raw_hb_src = (source_env.get(HOMEBREW_SRC_ENV) or "").strip()
+    if raw_hb_src:
+        hb_candidate = Path(raw_hb_src).expanduser()
+        if _has_mactrl_core_packages(hb_candidate):
+            return hb_candidate.resolve()
+
+    # 4. Default Homebrew formula staged source tree (`<brew_prefix>/opt/mactrl/libexec/src`).
+    hb_candidates: list[Path] = [_default_brew_prefix(source_env) / "opt" / "mactrl" / "libexec" / "src"]
+    for fallback_prefix in ("/opt/homebrew", "/usr/local"):
+        path = Path(fallback_prefix) / "opt" / "mactrl" / "libexec" / "src"
+        if path not in hb_candidates:
+            hb_candidates.append(path)
+    for candidate in hb_candidates:
+        if _has_mactrl_core_packages(candidate):
+            return candidate.resolve()
+
+    # 5. Installed direct_url.json metadata when running from site-packages without env hints.
+    meta_root = _root_from_direct_url_metadata()
+    if meta_root is not None:
+        return meta_root
+
+    # 6. Running directly from a local monorepo checkout.
+    try:
+        dev_root = Path(__file__).resolve().parents[4]
+        if _has_mactrl_core_packages(dev_root):
+            return dev_root
+    except IndexError:
+        pass
+    return None
+
+
+def self_mactrl_requirements(
+    profile: Any = None,
+    *,
+    existing_reqs: Sequence[str] = (),
+    env: Mapping[str, str] | None = None,
+) -> list[str]:
+    """Return PEP 508 requirements keeping `mactrl-core[yaml-roundtrip]`, `mactrl-host`, and `mactrl` synced."""
+    existing_urls: dict[str, str] = {}
+    for raw in existing_reqs:
+        cleaned = raw.strip()
+        if not cleaned or cleaned.startswith("-"):
+            continue
+        try:
+            req = Requirement(cleaned)
+        except InvalidRequirement:
+            continue
+        if req.url:
+            existing_urls[canonicalize_name(req.name)] = req.url
+
+    root = resolve_self_mactrl_root(profile, existing_reqs=existing_reqs, env=env)
+    if root is None:
+        return []
+
+    reqs: list[str] = []
+    for dist_name, extra, subdir in _SELF_MACTRL_PACKAGES:
+        pkg_dir = (root / "packages" / subdir).resolve()
+        target_url = f"file://{pkg_dir}"
+        extra_part = f"[{extra}]" if extra else ""
+        prior_url = existing_urls.get(dist_name)
+        if prior_url is not None and prior_url != target_url:
+            if extra_part:
+                reqs.append(f"{dist_name}{extra_part}")
+            continue
+        reqs.append(f"{dist_name}{extra_part} @ {target_url}")
+    return reqs
+
+
 def _active_python_version(local_bin: Path, uv_python_dir: Path) -> Version | None:
     """Version of CPython currently targeted by `~/.local/bin/python3` inside uv's python dir, or None."""
     link = local_bin / "python3"
@@ -409,6 +582,50 @@ def _has_pending_python_prune(profile: Any) -> bool:
     return False
 
 
+def _stage_readonly_file_reqs(reqs: Sequence[str], staging_dir: Path) -> list[str]:
+    """Copy read-only local `file://` package dirs into `staging_dir` so setuptools egg_info never hits EACCES."""
+    staged: list[str] = []
+    copied: dict[Path, Path] = {}
+    for raw in reqs:
+        cleaned = raw.strip()
+        if not cleaned or cleaned.startswith("-"):
+            staged.append(raw)
+            continue
+        try:
+            req = Requirement(cleaned)
+        except InvalidRequirement:
+            staged.append(raw)
+            continue
+        if not req.url or not req.url.startswith("file://"):
+            staged.append(raw)
+            continue
+        pkg_path = _file_url_to_path(req.url)
+        if pkg_path is None or not pkg_path.is_dir():
+            staged.append(raw)
+            continue
+        src_dir = pkg_path / "src"
+        is_readonly = (not os.access(pkg_path, os.W_OK)) or (src_dir.is_dir() and not os.access(src_dir, os.W_OK))
+        if not is_readonly:
+            staged.append(raw)
+            continue
+        resolved = pkg_path.resolve()
+        dest = copied.get(resolved)
+        if dest is None:
+            dest = staging_dir / "_ro_src" / f"{len(copied)}_{resolved.name}"
+            shutil.copytree(resolved, dest)
+            for root_dir, dirnames, filenames in os.walk(dest):
+                os.chmod(root_dir, os.stat(root_dir).st_mode | 0o700)
+                for fn in filenames:
+                    fp = os.path.join(root_dir, fn)
+                    if not os.path.islink(fp):
+                        os.chmod(fp, os.stat(fp).st_mode | 0o600)
+            copied[resolved] = dest
+        extras_part = f"[{','.join(sorted(req.extras))}]" if req.extras else ""
+        marker_part = f" ; {req.marker}" if req.marker is not None else ""
+        staged.append(f"{canonicalize_name(req.name)}{extras_part} @ file://{dest}{marker_part}")
+    return staged
+
+
 def run_phase(
     profile: Any,
     *,
@@ -440,8 +657,10 @@ def run_phase(
         user_overrides = read_text_list(overrides_file, required=True) if overrides_file is not None else []
         user_checks = import_checks(checks_file) if checks_file is not None else []
         effective_checks = merge_python_checks(user_checks, plugin_checks)
-        effective_reqs = merge_python_requirements(user_reqs, plugin_reqs) if (plugin_reqs or req_file is None) else user_reqs
-        merged_reqs = effective_reqs if (plugin_reqs or req_file is None) else None
+        self_reqs = self_mactrl_requirements(profile, existing_reqs=(*user_reqs, *plugin_reqs))
+        extra_reqs = [*plugin_reqs, *self_reqs]
+        effective_reqs = merge_python_requirements(user_reqs, extra_reqs) if (extra_reqs or req_file is None) else user_reqs
+        merged_reqs = effective_reqs if (extra_reqs or req_file is None) else None
         merged_overrides = (
             merge_python_overrides(user_overrides, plugin_overrides)
             if (plugin_overrides or overrides_file is None)
@@ -510,8 +729,9 @@ def run_phase(
             staging_dir = Path(staging)
             compile_req = req_file
             if merged_reqs is not None or compile_req is None:
+                staged_reqs = _stage_readonly_file_reqs(merged_reqs or (), staging_dir)
                 compile_req = staging_dir / "effective-requirements.txt"
-                write_file_locked(compile_req, ("\n".join(merged_reqs or ()) + "\n").encode("utf-8"))
+                write_file_locked(compile_req, ("\n".join(staged_reqs) + "\n").encode("utf-8"))
             compile_overrides = overrides_file
             if merged_overrides is not None or compile_overrides is None:
                 compile_overrides = staging_dir / "effective-overrides.txt"
@@ -657,23 +877,34 @@ def python_inventory(ctx: MachineContext, *, profile: Any = None) -> tuple[set[s
     effective_req_lines = merge_python_requirements(user_req_lines, plugin_reqs) if plugin_reqs else user_req_lines
     effective_ov_lines = merge_python_overrides(user_ov_lines, plugin_overrides) if plugin_overrides else user_ov_lines
     selected = _names_from_requirements(effective_req_lines)
+    self_reqs = (
+        self_mactrl_requirements(profile, existing_reqs=effective_req_lines)
+        if (profile is not None and (user_req_lines or plugin_reqs))
+        else []
+    )
+    compile_req_lines = merge_python_requirements(effective_req_lines, self_reqs) if self_reqs else effective_req_lines
     distributions = _installed_distributions(ctx)
     installed = {canonicalize_name(item["name"]) for item in distributions if item.get("name")}
     uv = find_tool(ctx, "uv")
     user_python = ctx.local_bin / "python3"
     python_bin = str(user_python) if os.access(user_python, os.X_OK) else find_tool(ctx, "python3")
-    can_compile = bool(uv and ((req_file and req_file.is_file()) or plugin_reqs) and ((overrides and overrides.is_file()) or plugin_overrides))
+    can_compile = bool(
+        uv
+        and ((req_file and req_file.is_file()) or plugin_reqs)
+        and ((overrides and overrides.is_file()) or plugin_overrides or bool(self_reqs))
+    )
     if can_compile and uv:
         with tempfile.TemporaryDirectory() as staging:
             staging_dir = Path(staging)
             compile_req = req_file
-            if plugin_reqs or compile_req is None or not compile_req.is_file():
+            if plugin_reqs or self_reqs or compile_req is None or not compile_req.is_file():
+                staged_inv_reqs = _stage_readonly_file_reqs(compile_req_lines, staging_dir)
                 compile_req = staging_dir / "effective-requirements.txt"
-                compile_req.write_text("\n".join(effective_req_lines) + "\n", encoding="utf-8")
+                compile_req.write_text("\n".join(staged_inv_reqs) + "\n", encoding="utf-8")
             compile_ov = overrides
             if plugin_overrides or compile_ov is None or not compile_ov.is_file():
                 compile_ov = staging_dir / "effective-overrides.txt"
-                compile_ov.write_text("\n".join(effective_ov_lines) + "\n", encoding="utf-8")
+                compile_ov.write_text("\n".join(effective_ov_lines) + ("\n" if effective_ov_lines else ""), encoding="utf-8")
             lock = staging_dir / "lock.txt"
             compile_argv = [uv, "pip", "compile", str(compile_req), "--overrides", str(compile_ov), "-o", str(lock),
                             "--quiet"]
@@ -684,4 +915,4 @@ def python_inventory(ctx: MachineContext, *, profile: Any = None) -> tuple[set[s
             if succeeded(compiled) and lock.is_file():
                 closure = _names_from_requirements(read_text_list(lock, required=False))
                 return selected, installed, closure
-    return selected, installed, _metadata_closure(selected, distributions)
+    return selected, installed, _metadata_closure(selected | _names_from_requirements(self_reqs), distributions)

@@ -108,6 +108,26 @@ def _tail(data: bytes, limit: int = 1500) -> str:
     return text[-limit:]
 
 
+def _hook_unchanged(stdout: bytes) -> bool:
+    """Return True when a deploy hook explicitly reported a no-op unchanged outcome."""
+    saw_unchanged = False
+    for raw_line in stdout.decode("utf-8", "replace").splitlines():
+        line = raw_line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            payload = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(payload, dict):
+            continue
+        if payload.get("event") == "deployment_result":
+            return payload.get("phase") == "unchanged"
+        if payload.get("event") == "deployment_unchanged":
+            saw_unchanged = True
+    return saw_unchanged
+
+
 class ContainerManager:
     """One run of container management for a resolved profile; use as a context manager."""
 
@@ -684,7 +704,8 @@ class ContainerManager:
         if stack.deploy_hook:
             self.reserve(stack)
             result = self.run_hook(stack, "drain-update")
-            return self._step(f"replace:{stack.name}", "changed", _tail(result.stdout, 400))
+            status: StepStatus = "ok" if _hook_unchanged(result.stdout) else "changed"
+            return self._step(f"replace:{stack.name}", status, _tail(result.stdout, 400))
         self._compose_run(stack, ["up", "-d"], "up")
         return self._step(f"replace:{stack.name}", "changed", "up -d")
 

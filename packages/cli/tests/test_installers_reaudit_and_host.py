@@ -267,6 +267,9 @@ def test_profile_templates_validate_and_base_formula_has_no_heavy_dependencies(t
         for declaration in declarations
         for quoted, symbol in re.findall(r'''["']([\w@.+/-]+)["']|:([\w@.+-]+)''', declaration)
     }
-    banned = {"docker", "orbstack", "go", "tesseract", "libreoffice", "mactex", "poppler", "qpdf", "graphiti", "rime", "xcode"}
-    assert "python@3.13" in dependencies and "uv" in dependencies
+    banned = {"docker", "orbstack", "go", "tesseract", "libreoffice", "mactex", "poppler", "qpdf", "graphiti", "rime", "xcode", "python"}
+    assert "uv" in dependencies
+    assert "python@3.13" not in dependencies
+    assert 'resource "' not in formula
+    assert '"venv"' not in formula
     assert not {dependency.casefold().split("@", 1)[0] for dependency in dependencies} & banned

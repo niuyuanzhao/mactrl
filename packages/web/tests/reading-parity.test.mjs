@@ -1811,3 +1811,38 @@ test('surface boot: reopens this window choice, else the newest shared item or t
   await drain();
   assert.deepEqual(popped.opened, [], 'opens are routed to the popout while popped');
 });
+
+test('wireReadingSurface mounts follow toggle into followHost when provided and keeps previewHeader clean', async (t) => {
+  const clock = createFakeTimers().install();
+  t.after(() => clock.uninstall());
+  const doc = createFakeDocument();
+  const win = createFakeWindow({ document: doc });
+  const followHost = doc.register('pvstrip-follow-host');
+  const existing = doc.createElement('div');
+  followHost.appendChild(existing);
+  const calls = [];
+  const api = surfaceApi(calls, { list: [] });
+  const openFiles = createOpenFilesController({ api });
+  const readingSync = createReadingSync({ api, watch: false, openFiles, timers: clock, now: () => clock.now });
+  const { view } = bootView(doc);
+  const bus = createBus();
+  const surface = wireReadingSurface({
+    document: doc, window: win, view, readingSync, openFiles, followHost,
+    isDetachedSurface: false, timers: clock, now: () => clock.now, channelFactory: bus.factory,
+  });
+  t.after(() => { surface.dispose(); readingSync.close(); });
+
+  const inHeader = findAll(view.elements.previewHeader, (n) => n.getAttribute?.('data-action') === 'preview-follow');
+  const inMenu = findAll(followHost, (n) => n.getAttribute?.('data-action') === 'preview-follow');
+  assert.equal(inHeader.length, 0, 'follow button must not clutter previewHeader when followHost is provided');
+  assert.equal(inMenu.length, 1);
+  assert.equal(followHost.firstChild, inMenu[0], 'follow button prepends at top of followHost');
+  assert.equal(inMenu[0].id, 'pvfollow');
+  assert.equal(inMenu[0].textContent, '跟读：开');
+  assert.equal(inMenu[0].classList.contains('is-active'), true);
+  inMenu[0].click();
+  assert.equal(inMenu[0].textContent, '跟读：关');
+  assert.equal(inMenu[0].classList.contains('is-active'), false);
+  surface.dispose();
+  assert.equal(findAll(followHost, (n) => n.getAttribute?.('data-action') === 'preview-follow').length, 0);
+});

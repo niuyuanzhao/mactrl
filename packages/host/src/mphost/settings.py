@@ -21,6 +21,29 @@ _PLACEHOLDER_RE = re.compile(r"\{([a-z0-9_]+)\}")
 _CODECS = {".yaml": "yaml", ".yml": "yaml", ".json": "json", ".toml": "toml"}
 
 FULL_DISK_ACCESS_SETTINGS_URL = "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_AllFiles"
+TCC_ANCHOR_BIN_ENV = "MACTRL_TCC_ANCHOR_BIN"
+HOMEBREW_SRC_ENV = "MACTRL_HOMEBREW_SRC"
+
+
+def _default_brew_prefix(env: Mapping[str, str] | None = None) -> str:
+    source_env = os.environ if env is None else env
+    return source_env.get("MACTRL_BREW_PREFIX") or source_env.get("MACOS_PLATFORM_BREW_PREFIX") or (
+        "/opt/homebrew" if platform.machine() == "arm64" else "/usr/local"
+    )
+
+
+def default_tcc_anchor_payload(env: Mapping[str, str] | None = None) -> str:
+    """Default path to Homebrew's compiled `tcc-anchor` helper, honoring `MACTRL_TCC_ANCHOR_BIN`."""
+    source_env = os.environ if env is None else env
+    explicit = (source_env.get(TCC_ANCHOR_BIN_ENV) or "").strip()
+    if explicit and "\x00" not in explicit and (explicit.startswith("/") or explicit.startswith("~/")):
+        return explicit
+    hb_src = (source_env.get(HOMEBREW_SRC_ENV) or "").strip()
+    if hb_src and "\x00" not in hb_src:
+        sibling = Path(hb_src).expanduser().parent / "tcc-anchor" / "tcc-anchor"
+        if sibling.is_file():
+            return str(sibling)
+    return f"{_default_brew_prefix(source_env)}/opt/mactrl/libexec/tcc-anchor/tcc-anchor"
 
 
 def expand(path: str) -> Path:
@@ -48,7 +71,7 @@ class AnchorAppSettings(BaseModel):
     executable_name: str = "platform-host"
     bundle_id: str = "org.macos-platform.host"
     display_name: str = "Platform Host"
-    payload: str = "/opt/homebrew/opt/mactrl/libexec/tcc-anchor/tcc-anchor"
+    payload: str = Field(default_factory=default_tcc_anchor_payload)
     fda_probe_path: str = "~/Library/Application Support/com.apple.TCC"
     probe_timeout: float = Field(default=8.0, gt=0, le=120)
 
@@ -189,12 +212,6 @@ LEGACY_HOST_DIR_ENV = "MACOS_PLATFORM_HOST_DIR"
 HOST_SETTINGS_FILE = "host.yaml"
 
 
-def _default_brew_prefix() -> str:
-    return os.environ.get("MACTRL_BREW_PREFIX") or os.environ.get("MACOS_PLATFORM_BREW_PREFIX") or (
-        "/opt/homebrew" if platform.machine() == "arm64" else "/usr/local"
-    )
-
-
 def _expand_templates(value: Any, variables: Mapping[str, str]) -> Any:
     from mpcore.plugin_manifest import expand_templates
 
@@ -202,12 +219,13 @@ def _expand_templates(value: Any, variables: Mapping[str, str]) -> Any:
 
 
 def host_template_vars(target: Path, profile: object | None = None) -> dict[str, str]:
-    """Build standard `{home}`, `{host_dir}`, `{profile_dir}`, `{state_dir}`, `{cache_dir}`, `{local_bin}`, `{brew_prefix}`."""
+    """Build standard `{home}`, `{host_dir}`, `{profile_dir}`, `{state_dir}`, `{cache_dir}`, `{local_bin}`, `{brew_prefix}`, `{tcc_anchor_bin}`."""
     home = Path.home()
     variables: dict[str, str] = {
         "home": str(home),
         "local_bin": str(home / ".local" / "bin"),
         "brew_prefix": _default_brew_prefix(),
+        "tcc_anchor_bin": default_tcc_anchor_payload(),
         "host_dir": str(target.expanduser().resolve().parent),
     }
     if profile is not None:

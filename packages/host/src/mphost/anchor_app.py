@@ -9,7 +9,7 @@ upgrades only replace the unsigned payload under the Homebrew prefix.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -21,7 +21,13 @@ from typing import Literal
 from mpcore.launchd import LaunchdAdapter, ServiceSpec
 from mpcore.process import ProcessResult, run_argv
 
-from mphost.settings import FULL_DISK_ACCESS_SETTINGS_URL, AnchorAppSettings, expand
+from mphost.settings import (
+    FULL_DISK_ACCESS_SETTINGS_URL,
+    HOMEBREW_SRC_ENV,
+    TCC_ANCHOR_BIN_ENV,
+    AnchorAppSettings,
+    expand,
+)
 
 RunnerFn = Callable[[Sequence[str]], ProcessResult]
 ProbeVerdict = Literal["granted", "denied", "error"]
@@ -76,6 +82,40 @@ def _codesign_details(app: Path, runner: RunnerFn) -> tuple[str | None, str | No
     return identifier, cdhash
 
 
+_DEFAULT_FORMULA_PAYLOAD_SUFFIX = "/opt/mactrl/libexec/tcc-anchor/tcc-anchor"
+
+
+def resolve_anchor_payload(
+    settings: AnchorAppSettings,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> Path:
+    """Resolve the compiled `tcc-anchor` payload binary, honoring `MACTRL_TCC_ANCHOR_BIN` fallback.
+
+    When `settings.payload` already points to an executable file, it is returned directly.
+    When `settings.payload` names the standard Homebrew formula path (`.../opt/mactrl/libexec/tcc-anchor/tcc-anchor`)
+    and that path is absent (e.g. non-default Homebrew prefix), fall back to `MACTRL_TCC_ANCHOR_BIN`
+    or `<MACTRL_HOMEBREW_SRC>/../tcc-anchor/tcc-anchor` if executable. Explicit custom paths that do not
+    exist stay untouched so callers still fail loudly with `FileNotFoundError`.
+    """
+    configured = expand(settings.payload)
+    if configured.is_file() and os.access(configured, os.X_OK):
+        return configured
+    if settings.payload.endswith(_DEFAULT_FORMULA_PAYLOAD_SUFFIX):
+        source_env = os.environ if env is None else env
+        candidates: list[Path] = []
+        explicit = (source_env.get(TCC_ANCHOR_BIN_ENV) or "").strip()
+        if explicit and "\x00" not in explicit:
+            candidates.append(Path(explicit).expanduser())
+        hb_src = (source_env.get(HOMEBREW_SRC_ENV) or "").strip()
+        if hb_src and "\x00" not in hb_src:
+            candidates.append(Path(hb_src).expanduser().parent / "tcc-anchor" / "tcc-anchor")
+        for candidate in candidates:
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return candidate
+    return configured
+
+
 def inspect_anchor_app(settings: AnchorAppSettings, *, runner: RunnerFn = run_argv) -> AnchorAppStatus:
     """Check existence, signature and identity without modifying anything."""
     app, executable = settings.app, settings.executable
@@ -83,7 +123,7 @@ def inspect_anchor_app(settings: AnchorAppSettings, *, runner: RunnerFn = run_ar
         return AnchorAppStatus(False, False, None, None, None)
     verify = runner(["/usr/bin/codesign", "--verify", "--strict", str(app)])
     identifier, cdhash = _codesign_details(app, runner)
-    payload = expand(settings.payload)
+    payload = resolve_anchor_payload(settings)
     matches = None
     if payload.is_file():
         matches = payload.read_bytes() == executable.read_bytes()
@@ -108,7 +148,7 @@ def install_anchor_app(
     app = settings.app
     if settings.executable.exists() and not rebuild:
         return InstallOutcome(False, f"{app} is present; it is never rebuilt or re-signed")
-    payload = expand(settings.payload)
+    payload = resolve_anchor_payload(settings)
     if not payload.is_file() or not os.access(payload, os.X_OK):
         raise FileNotFoundError(f"anchor payload is missing or not executable: {payload}")
     app.parent.mkdir(parents=True, exist_ok=True)

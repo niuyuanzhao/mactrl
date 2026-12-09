@@ -10,6 +10,8 @@ __pycache__/
 # Node / Web builds
 node_modules/
 dist/
+!packages/web/vendor/dist/
+!packages/web/vendor/dist/**
 build/
 .vite/
 

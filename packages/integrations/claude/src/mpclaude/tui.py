@@ -762,9 +762,10 @@ class ClaudeSelectApp(App[None]):
         elif row.row_kind == "TOOL":
             direct_agent = getattr(payload, "direct_agent", "")
             if direct_agent:
+                direct_sid = getattr(payload, "direct_sid", "")
                 target = self._sessions_dir or self.bdir
                 self._run_action(
-                    lambda: self.backend.open_direct(direct_agent, target),
+                    lambda: self.backend.open_direct(direct_agent, target, direct_sid),
                     "error.open_direct",
                     close_sessions=False,
                 )
@@ -776,9 +777,13 @@ class ClaudeSelectApp(App[None]):
         elif row.row_kind == "DIR":
             self._spawn(self._enter_directory(payload.path))
         elif row.row_kind == "SESSION":
+            provider = getattr(payload, "provider", "claude")
             if payload.is_open and payload.win_index:
                 idx = payload.win_index
                 self._run_action(lambda: self.backend.switch_window(idx), "error.switch_window")
+            elif provider in ("agy", "codex") and payload.sid:
+                sid, sdir = payload.sid, payload.dir
+                self._run_action(lambda: self.backend.open_direct(provider, sdir, sid), "error.open_direct")
             elif payload.sid:
                 sid, sdir = payload.sid, payload.dir
                 self._run_action(lambda: self.backend.resume_session(sid, sdir), "error.resume_session")
@@ -878,8 +883,10 @@ class ClaudeSelectApp(App[None]):
     def _resolve_sessions_direct_target(self) -> tuple[str, str]:
         target = self._sessions_dir or self.bdir
         row = self._list("#sessions-list").highlighted_row()
-        sid = row.payload.sid if row is not None and row.selectable and row.row_kind == "SESSION" else ""
-        return target, sid
+        if row is not None and row.selectable and row.row_kind == "SESSION":
+            if getattr(row.payload, "provider", "claude") == "claude":
+                return target, row.payload.sid
+        return target, ""
 
     def _resolve_direct_target(self) -> tuple[str, str]:
         if self._sessions_dir is not None:
@@ -901,6 +908,8 @@ class ClaudeSelectApp(App[None]):
         if not target_dir or not os.path.isdir(target_dir):
             self.notify(ui("notify.dir_missing", path=target_dir), severity="warning", markup=False)
             return
+        lister = getattr(self.backend, "list_direct_sessions", None)
+        sessions = lister(target_dir) if callable(lister) else ()
 
         async def _launch(choice: tuple[str, str]) -> None:
             agent, sid = choice
@@ -911,7 +920,7 @@ class ClaudeSelectApp(App[None]):
                 err_prefix=ui("error.open_direct"),
             )
 
-        self._ask(DirectModal(target_dir, resume_sid=resume_sid), _launch)
+        self._ask(DirectModal(target_dir, resume_sid=resume_sid, sessions=sessions), _launch)
 
     def action_open_direct(self) -> None:
         """d: choose a direct-subscription CLI (Claude Code / Codex / AGY) bypassing UCP."""

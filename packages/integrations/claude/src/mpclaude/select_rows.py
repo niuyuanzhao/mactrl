@@ -12,7 +12,7 @@ from mpcore.fs import stat_passive, write_file_locked
 from mpcore.paths import plugin_cache_dir
 from mpcore.process import run_argv
 
-from .direct_agents import DIRECT_AGENT_IDS
+from .direct_agents import CONTINUE_LAST, DIRECT_AGENT_IDS, RESUME_PICKER, list_direct_sessions
 from .paths import state_dir
 from .select_model import UNIT_SEP, DirEntryInfo, ProjectInfo, SessionInfo, ToolInfo
 from .titles import TitleResolver, head_cwd, mangle_project_path, sanitize_title
@@ -90,6 +90,7 @@ def list_projects(claude_dir: Path, *, excluded: Iterable[str] = (), now: float 
 
 def list_sessions(
     resolver: TitleResolver, directory: str, open_windows: Mapping[str, str], *, now: float | None = None,
+    include_direct: bool = False, home: Path | None = None,
 ) -> list[SessionInfo]:
     """List a directory's UUID transcripts newest first; open ones become WIN entries."""
     mangled = mangle_project_path(directory)
@@ -117,6 +118,19 @@ def list_sessions(
         else:
             items.append(SessionInfo(action="RESUMEID", sid=sid, dir=directory, win_index="", title=title,
                                      meta=ui("menu.session_meta", age=age, kib=size >> 10)))
+    if include_direct:
+        for direct in list_direct_sessions(directory, home=home, limit=12, now=current):
+            if direct.is_cwd_match:
+                items.append(SessionInfo(
+                    action="DIRECT",
+                    sid=direct.sid,
+                    dir=directory,
+                    win_index="",
+                    title=direct.title,
+                    meta=direct.meta,
+                    is_open=False,
+                    provider=direct.agent,
+                ))
     return items
 
 
@@ -227,8 +241,13 @@ def save_last_browse_dir(
 def direct_tool_entries() -> list[ToolInfo]:
     """Return built-in direct-subscription launchers (Claude Code, Codex, AGY) for the Tools pane."""
     return [
-        ToolInfo(name=f"direct-{aid}", label=ui(f"direct.{aid}_tool"), direct_agent=aid)
-        for aid in DIRECT_AGENT_IDS
+        ToolInfo(name="direct-claude", label=ui("direct.claude_tool"), direct_agent="claude"),
+        ToolInfo(name="direct-codex", label=ui("direct.codex_tool"), direct_agent="codex"),
+        ToolInfo(name="direct-codex-resume", label=ui("direct.codex_resume_tool"), direct_agent="codex",
+                 direct_sid=RESUME_PICKER),
+        ToolInfo(name="direct-agy", label=ui("direct.agy_tool"), direct_agent="agy"),
+        ToolInfo(name="direct-agy-continue", label=ui("direct.agy_continue_tool"), direct_agent="agy",
+                 direct_sid=CONTINUE_LAST),
     ]
 
 
@@ -328,14 +347,17 @@ def render_static(tools: Sequence[ToolInfo], projects: Sequence[ProjectInfo], to
         if tool.is_warning:
             rows.append(_row("HEAD", "", f"{WARN}{ui('menu.tools_warning', reason=tool.label)}{RESET}"))
         elif tool.direct_agent:
-            rows.append(_row("DIRECT", tool.direct_agent, f"⚡ {tool.label}"))
+            dkey = f"{tool.direct_agent}{UNIT_SEP}{tool.direct_sid}" if tool.direct_sid else tool.direct_agent
+            rows.append(_row("DIRECT", dkey, f"⚡ {tool.label}"))
         else:
             rows.append(_row("TOOL", tool.name, f"◇ {tool.label}"))
     if not tools:
         rows.append(_row("HEAD", "", f"{DIM}{ui('menu.tools_empty', path=tools_file)}{RESET}"))
+    existing_direct = {(t.direct_agent, t.direct_sid) for t in tools if t.direct_agent}
     for entry in direct_tool_entries():
-        if not any(t.direct_agent == entry.direct_agent for t in tools):
-            rows.append(_row("DIRECT", entry.direct_agent, f"⚡ {entry.label}"))
+        if (entry.direct_agent, entry.direct_sid) not in existing_direct:
+            dkey = f"{entry.direct_agent}{UNIT_SEP}{entry.direct_sid}" if entry.direct_sid else entry.direct_agent
+            rows.append(_row("DIRECT", dkey, f"⚡ {entry.label}"))
     rows += [_row("HEAD", "", " "), _row("HEAD", "", f"{DIM}{ui('menu.recent_head')}{RESET}")]
     for project in projects:
         rows.append(_row("RHERE", project.cwd, f"★ {os.path.basename(project.cwd)}  {DIM}{project.meta}{RESET}"))
@@ -367,6 +389,12 @@ def render_sessions(directory: str, sessions: Sequence[SessionInfo]) -> list[str
     for item in sessions:
         if item.action == "WIN":
             rows.append(_row("WIN", item.win_index, f"● {item.title}  {DIM}{item.meta}{RESET}"))
+        elif item.action == "DIRECT":
+            tag = item.provider.upper()
+            rows.append(_row(
+                "DIRECT", f"{item.provider}{UNIT_SEP}{item.sid}",
+                f"⚡ [{tag}] {item.title}  {DIM}{item.meta}{RESET}",
+            ))
         else:
             rows.append(_row("RESUMEID", f"{item.sid}{UNIT_SEP}{item.dir}", f"{item.title}  {DIM}{item.meta}{RESET}"))
     if not sessions:

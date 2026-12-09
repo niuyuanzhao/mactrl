@@ -28,6 +28,7 @@ from textual.widgets import Button, Input, Static
 from textual.widgets._footer import FooterKey
 
 from mpclaude import tui, tui_refresh
+from mpclaude.direct_agents import CONTINUE_LAST, RESUME_PICKER, DirectSessionInfo
 from mpclaude.select import DirEntryInfo, ProjectInfo, SessionInfo, ToolInfo, WindowInfo, short_path
 from mpclaude.select_rows import scan_directories
 from mpclaude.tui import HOT_RELOAD_EXIT_CODE, ClaudeSelectApp, run_tui
@@ -60,6 +61,7 @@ class FakeBackend:
         self.projects = list(projects)
         self.tools = list(tools)
         self.sessions = dict(sessions or {})
+        self.direct_sessions: list[DirectSessionInfo] = []
         self.calls: list[tuple] = []
         self.saved_dirs: list[str] = []
         self.fail: dict[str, str] = {}
@@ -84,6 +86,9 @@ class FakeBackend:
 
     def list_sessions(self, dir_path):
         return list(self.sessions.get(dir_path, []))
+
+    def list_direct_sessions(self, dir_path):
+        return list(self.direct_sessions)
 
     def list_dirs(self, bdir, *, expanded=()):
         return scan_directories(bdir, home=os.path.normpath(bdir), expanded=expanded)
@@ -1122,9 +1127,27 @@ def test_inline_folder_tree_expand_collapse_and_top_level_nav(bench):
 def test_direct_subscription_modal_sessions_resume_and_tools_entries(bench):
     bench.backend.tools.extend([
         ToolInfo(name="direct-claude", label="Claude Code（直连订阅）", direct_agent="claude"),
-        ToolInfo(name="direct-codex", label="Codex（直连订阅）", direct_agent="codex"),
-        ToolInfo(name="direct-agy", label="AGY（直连订阅）", direct_agent="agy"),
+        ToolInfo(name="direct-codex", label="Codex（直连新对话）", direct_agent="codex"),
+        ToolInfo(name="direct-codex-resume", label="Codex（直连选历史 --all）", direct_agent="codex", direct_sid=RESUME_PICKER),
+        ToolInfo(name="direct-agy", label="AGY（直连新对话）", direct_agent="agy"),
+        ToolInfo(name="direct-agy-continue", label="AGY（直连续上次 -c）", direct_agent="agy", direct_sid=CONTINUE_LAST),
     ])
+    bench.backend.direct_sessions = [
+        DirectSessionInfo(
+            agent="agy", sid="agy-conv-1", title="AGY Existing Work", cwd=bench.root,
+            updated_at=200.0, meta="1h ago · 42 步", is_cwd_match=True,
+        ),
+        DirectSessionInfo(
+            agent="codex", sid="codex-old-1", title="Old Folder Codex", cwd="/old/repo",
+            updated_at=100.0, meta="2d ago · repo", is_cwd_match=False,
+        ),
+    ]
+    bench.backend.sessions[bench.sub_a].append(
+        SessionInfo(
+            action="DIRECT", sid="agy-in-suba", dir=bench.sub_a, win_index="",
+            title="AGY In SubA", meta="30m ago · 10 步", is_open=False, provider="agy",
+        )
+    )
     app = bench.make_app()
 
     async def exercise():
@@ -1155,22 +1178,48 @@ def test_direct_subscription_modal_sessions_resume_and_tools_entries(bench):
             await _settle(app, pilot)
             assert bench.backend.calls[-1] == ("direct", "claude", bench.sub_a, "sid-old")
 
-            # Clicking #btn-direct in dirs pane and picking 2 launches Codex in current bdir with empty sid.
+            # Activating an AGY direct session row inside Sessions subview resumes it via open_direct.
+            await pilot.press("2")
+            await pilot.pause()
+            await pilot.press("enter")
+            await _settle(app, pilot)
+            slv = app.query_one("#sessions-list", ActionListView)
+            slv.index = 2
+            await pilot.press("enter")
+            await _settle(app, pilot)
+            assert bench.backend.calls[-1] == ("direct", "agy", bench.sub_a, "agy-in-suba")
+
+            # Clicking #btn-direct in dirs pane: 4 continues AGY, 5 opens Codex --all, and history list picks exact sid.
             await pilot.click("#btn-direct")
             await pilot.pause()
             assert isinstance(app.screen, DirectModal)
-            await pilot.press("2")
+            await pilot.press("4")
             await _settle(app, pilot)
-            assert bench.backend.calls[-1] == ("direct", "codex", bench.root, "")
+            assert bench.backend.calls[-1] == ("direct", "agy", bench.root, CONTINUE_LAST)
 
-            # Activating direct-agy from the left Tools pane launches AGY directly in current bdir.
+            await pilot.click("#btn-direct")
+            await pilot.pause()
+            await pilot.press("5")
+            await _settle(app, pilot)
+            assert bench.backend.calls[-1] == ("direct", "codex", bench.root, RESUME_PICKER)
+
+            await pilot.click("#btn-direct")
+            await pilot.pause()
+            dlv = app.screen.query_one("#direct-sessions-list", ActionListView)
+            dlv.focus()
+            dlv.index = 1
+            await pilot.press("enter")
+            await _settle(app, pilot)
+            assert bench.backend.calls[-1] == ("direct", "codex", bench.root, "codex-old-1")
+
+            # Activating direct-agy-continue from the left Tools pane launches AGY --continue in current bdir.
             await pilot.press("4")
             await pilot.pause()
             tlv = app.query_one("#tools-list", ActionListView)
-            tlv.index = _row_keys(app, "#tools-list").index("tool:direct-agy")
+            tlv.index = _row_keys(app, "#tools-list").index("tool:direct-agy-continue")
             await pilot.press("enter")
             await _settle(app, pilot)
-            assert bench.backend.calls[-1] == ("direct", "agy", bench.root, "")
+            assert bench.backend.calls[-1] == ("direct", "agy", bench.root, CONTINUE_LAST)
 
     _run(exercise())
 

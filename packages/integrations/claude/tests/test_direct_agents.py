@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import stat
 from pathlib import Path
 from typing import Any
@@ -409,6 +410,90 @@ def test_build_direct_launch_codex_and_agy(tmp_path: Path) -> None:
     )
     assert agy_argv == ["/custom/bin/agy"]
     assert agy_env == {"PATH": "/custom/bin", "HOME": str(tmp_path)}
+
+    # Resume modes: explicit id, continue last (@last), and interactive picker (@pick).
+    assert direct_agents.build_direct_launch(
+        "agy", str(tmp_path), claude_dir=tmp_path, env=env, sid="eca9eb27-1758-4927-b523-3d892b3953c1", which=fake_which,
+    )[0] == ["/custom/bin/agy", "--resume", "eca9eb27-1758-4927-b523-3d892b3953c1"]
+    assert direct_agents.build_direct_launch(
+        "agy", str(tmp_path), claude_dir=tmp_path, env=env, sid=direct_agents.CONTINUE_LAST, which=fake_which,
+    )[0] == ["/custom/bin/agy", "--continue"]
+    assert direct_agents.build_direct_launch(
+        "codex", str(tmp_path), claude_dir=tmp_path, env=env, sid="01a10d08-4c2d-77d0-adeb-c393584516c2", which=fake_which,
+    )[0] == ["/custom/bin/codex", "resume", "-C", str(tmp_path), "01a10d08-4c2d-77d0-adeb-c393584516c2"]
+    assert direct_agents.build_direct_launch(
+        "codex", str(tmp_path), claude_dir=tmp_path, env=env, sid=direct_agents.CONTINUE_LAST, which=fake_which,
+    )[0] == ["/custom/bin/codex", "resume", "-C", str(tmp_path), "--last"]
+    assert direct_agents.build_direct_launch(
+        "codex", str(tmp_path), claude_dir=tmp_path, env=env, sid=direct_agents.RESUME_PICKER, which=fake_which,
+    )[0] == ["/custom/bin/codex", "resume", "-C", str(tmp_path), "--all"]
+    assert direct_agents.build_direct_launch(
+        "claude", str(tmp_path), claude_dir=tmp_path, env=env, sid=direct_agents.CONTINUE_LAST, which=fake_which,
+    )[0][-1] == "--continue"
+    assert direct_agents.build_direct_launch(
+        "claude", str(tmp_path), claude_dir=tmp_path, env=env, sid=direct_agents.RESUME_PICKER, which=fake_which,
+    )[0][-1] == "--resume"
+
+
+def test_list_direct_sessions_reads_agy_and_codex_prioritizing_cwd(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    proj_cur = home / "workspace-cur"
+    proj_old = home / "workspace-old"
+    proj_cur.mkdir(parents=True)
+    proj_old.mkdir(parents=True)
+
+    # Seed synthetic AGY conversation_summaries.db + last_conversations.json.
+    agy_root = home / ".gemini" / "antigravity-cli"
+    (agy_root / "cache").mkdir(parents=True)
+    agy_db = agy_root / "conversation_summaries.db"
+    conn = sqlite3.connect(str(agy_db))
+    conn.execute(
+        "CREATE TABLE conversation_summaries ("
+        "conversation_id text PRIMARY KEY, title text, step_count integer, "
+        "last_modified_time text, workspace_uris text, parent_conversation_id text, app_data_dir text)"
+    )
+    conn.executemany(
+        "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [
+            ("agy-cur-1", "Current AGY Task", 120, "2026-12-09T09:00:00+00:00",
+             json.dumps([f"file://{proj_cur}"]), "", "antigravity-cli"),
+            ("agy-sub-1", "Subagent Ignored", 10, "2026-12-09T09:05:00+00:00",
+             json.dumps([f"file://{proj_cur}"]), "agy-cur-1", "antigravity-cli"),
+            ("agy-old-1", "Old Folder AGY", 30, "2026-12-08T09:00:00+00:00",
+             json.dumps([f"file://{proj_old}"]), "", "antigravity-cli"),
+        ],
+    )
+    conn.commit()
+    conn.close()
+    _write_json(agy_root / "cache" / "last_conversations.json", {str(proj_cur): "agy-cur-1"})
+
+    # Seed synthetic Codex state_5.sqlite.
+    codex_root = home / ".codex"
+    codex_root.mkdir(parents=True)
+    c_conn = sqlite3.connect(str(codex_root / "state_5.sqlite"))
+    c_conn.execute(
+        "CREATE TABLE threads (id text PRIMARY KEY, cwd text, name text, title text, preview text, updated_at integer, archived integer)"
+    )
+    c_conn.executemany(
+        "INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [
+            ("codex-old-1", str(proj_old), "", "Old Repo Codex Thread", "", 1_796_000_000, 0),
+            ("codex-arch", str(proj_cur), "", "Archived Thread", "", 1_796_900_000, 1),
+            ("codex-cur-1", str(proj_cur), "Pinned Codex", "Raw Title", "", 1_796_500_000, 0),
+        ],
+    )
+    c_conn.commit()
+    c_conn.close()
+
+    items = direct_agents.list_direct_sessions(str(proj_cur), home=home, now=1_796_990_000)
+    # Matching cwd sessions come first, subagent and archived threads are excluded.
+    assert [i.sid for i in items[:2]] == ["agy-cur-1", "codex-cur-1"]
+    assert all(i.is_cwd_match for i in items[:2])
+    assert {i.sid for i in items[2:]} == {"agy-old-1", "codex-old-1"}
+    assert all(not i.is_cwd_match for i in items[2:])
+    old_codex = next(i for i in items if i.sid == "codex-old-1")
+    assert "workspace-old" in old_codex.meta
+    assert next(i for i in items if i.sid == "codex-cur-1").title == "Pinned Codex"
 
 
 def test_build_direct_launch_homebrew_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -159,8 +159,9 @@ DirectModal:ansi {
     background: transparent;
 }
 #direct-dialog {
-    width: 62;
-    max-width: 92%;
+    width: 78;
+    max-width: 94%;
+    max-height: 88%;
     height: auto;
     padding: 1 2;
     background: #1b1e25;
@@ -169,11 +170,9 @@ DirectModal:ansi {
 #direct-title {
     text-style: bold;
     color: #f0b754;
-    margin-bottom: 1;
 }
 #direct-location {
     color: #e6edf3;
-    margin-bottom: 1;
 }
 #direct-hint {
     color: #8b949e;
@@ -185,23 +184,39 @@ DirectModal:ansi {
 }
 #direct-choices Button {
     width: 1fr;
-    height: 3;
-    margin-bottom: 1;
+    height: 1;
+    min-width: 20;
+    border: none;
+    padding: 0 1;
+    margin-bottom: 0;
     background: #242b38;
     color: #e6edf3;
-    border: tall #364152;
     text-style: none;
 }
 #direct-choices Button:hover {
     background: #362814;
     color: #ffd88a;
-    border: tall #d29922;
 }
 #direct-choices Button:focus {
     background: #4e391b;
     color: #ffffff;
-    border: tall #f0b754;
     text-style: bold;
+}
+#direct-history-title {
+    color: #d29922;
+    text-style: bold;
+    margin-top: 1;
+}
+#direct-sessions-list {
+    height: auto;
+    max-height: 12;
+    min-height: 2;
+    background: #141820;
+    border: round #2d3340;
+    margin-bottom: 1;
+}
+#direct-sessions-list:focus {
+    border: round #f0b754;
 }
 #direct-actions {
     height: auto;
@@ -209,10 +224,11 @@ DirectModal:ansi {
 }
 #direct-actions Button {
     min-width: 10;
-    height: 3;
+    height: 1;
+    border: none;
+    padding: 0 2;
     background: #242b38;
     color: #e6edf3;
-    border: tall #364152;
     text-style: none;
 }
 #direct-actions Button:hover,

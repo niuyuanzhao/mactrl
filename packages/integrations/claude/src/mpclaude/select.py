@@ -12,6 +12,7 @@ from typing import Any
 
 from mpcore.tmux import RunnerFn, TmuxClient, TmuxTarget
 
+from .direct_agents import DirectSessionInfo, list_direct_sessions
 from .select_model import (
     SOCKET_PATH_ENV, DirEntryInfo, ProjectInfo, SelectContext, SelectTmux, SessionInfo, Snapshot, ToolInfo, WindowInfo,
     self_argv_from,
@@ -232,8 +233,15 @@ class Backend:
         return [*read_tool_registry(self.ctx.tools_file, home=self.ctx.home), *direct_tool_entries()]
 
     def list_sessions(self, dir_path: str) -> list[SessionInfo]:
-        """Return a directory's sessions; ones open in a window are WIN entries."""
-        return list_sessions(self.title_resolver, dir_path, open_session_windows(self.ctx))
+        """Return a directory's sessions (Claude plus matching AGY/Codex history)."""
+        return list_sessions(
+            self.title_resolver, dir_path, open_session_windows(self.ctx),
+            include_direct=True, home=self.ctx.home,
+        )
+
+    def list_direct_sessions(self, dir_path: str) -> list[DirectSessionInfo]:
+        """Return recent AGY and Codex conversations (matching dir_path first) for DirectModal."""
+        return list_direct_sessions(dir_path, home=self.ctx.home)
 
     def list_dirs(self, bdir: str, *, expanded: Iterable[str] = ()) -> tuple[str, list[DirEntryInfo], str]:
         """Return (resolved dir, entries, error) for the folder browser (with optional expanded tree)."""

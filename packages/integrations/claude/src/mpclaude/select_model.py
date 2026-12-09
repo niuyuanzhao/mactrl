@@ -60,6 +60,7 @@ class ToolInfo:
     is_warning: bool = False
     open_win: str = ""
     direct_agent: str = ""
+    direct_sid: str = ""
 
 
 @dataclass(frozen=True)
@@ -71,6 +72,7 @@ class SessionInfo:
     title: str
     meta: str
     is_open: bool = False
+    provider: str = "claude"
 
 
 @dataclass(frozen=True)

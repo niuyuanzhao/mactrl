@@ -289,9 +289,10 @@ def run_picker(
 def _dispatch_pick(
     ctx: SelectContext, action: str, key: str, env: Mapping[str, str] | None, *, bdir: str = "",
 ) -> None:
-    sid, _, directory = key.partition("\x1f")
-    verbs = {"WIN": ["win", key], "NEW": ["new", key], "RESUMEID": ["resume", sid, directory], "TOOL": ["tool", key],
-             "DIRECT": ["direct", key, bdir or str(ctx.home)], "SHELL": ["shell"]}
+    first, _, second = key.partition("\x1f")
+    direct_args = ["direct", first, bdir or str(ctx.home), *([second] if second else [])]
+    verbs = {"WIN": ["win", key], "NEW": ["new", key], "RESUMEID": ["resume", first, second], "TOOL": ["tool", key],
+             "DIRECT": direct_args, "SHELL": ["shell"]}
     run_action(ctx, verbs[action], env=env)
 
 

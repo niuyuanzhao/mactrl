@@ -16,8 +16,9 @@ from textual.message import Message
 from textual.screen import ModalScreen
 from textual.widgets import Button, Input, ListItem, ListView, Static
 
+from .direct_agents import CONTINUE_LAST, RESUME_PICKER, DirectSessionInfo
 from .select import short_path, validate_dirname
-from .tui_rows import SelectableRow
+from .tui_rows import SelectableRow, render_direct_session_row
 from .tui_strings import ui
 from .tui_styles import CONFIRM_MODAL_CSS, DIRECT_MODAL_CSS, MKDIR_MODAL_CSS
 
@@ -283,13 +284,15 @@ class MkdirModal(ModalScreen[str | None]):
 
 
 class DirectModal(ModalScreen[tuple[str, str] | None]):
-    """In-app chooser for launching a direct-subscription CLI bypassing the UCP gateway."""
+    """In-app chooser for launching or resuming a direct-subscription CLI bypassing UCP."""
 
     BINDINGS = [
         Binding("escape", "cancel", "", show=False),
         Binding("1", "pick('claude')", "", show=False),
         Binding("2", "pick('codex')", "", show=False),
         Binding("3", "pick('agy')", "", show=False),
+        Binding("4", "pick_agy_continue", "", show=False),
+        Binding("5", "pick_codex_resume", "", show=False),
         Binding("j", "focus_next", "", show=False),
         Binding("down", "focus_next", "", show=False),
         Binding("k", "focus_previous", "", show=False),
@@ -298,13 +301,20 @@ class DirectModal(ModalScreen[tuple[str, str] | None]):
 
     DEFAULT_CSS = DIRECT_MODAL_CSS
 
-    def __init__(self, target_dir: str, *, resume_sid: str = "") -> None:
+    def __init__(
+        self,
+        target_dir: str,
+        *,
+        resume_sid: str = "",
+        sessions: Sequence[DirectSessionInfo] = (),
+    ) -> None:
         super().__init__()
         self._target_dir = target_dir
         self._resume_sid = resume_sid
+        self._sessions = tuple(sessions)
 
     def compose(self) -> ComposeResult:
-        """Build the target directory header, direct-agent buttons, and Cancel button."""
+        """Build the target directory header, direct-agent actions, optional AGY/Codex history list, and Cancel."""
         claude_label = ui("direct.claude_resume") if self._resume_sid else ui("direct.claude_new")
         with Vertical(id="direct-dialog"):
             yield Static(Text(ui("direct.title")), id="direct-title")
@@ -314,11 +324,19 @@ class DirectModal(ModalScreen[tuple[str, str] | None]):
                 yield Button(f"1  {claude_label}", id="btn-direct-claude")
                 yield Button(f"2  ⚡ {ui('direct.codex_tool')}", id="btn-direct-codex")
                 yield Button(f"3  ⚡ {ui('direct.agy_tool')}", id="btn-direct-agy")
+                yield Button(f"4  ↻ {ui('direct.agy_continue_tool')}", id="btn-direct-agy-continue")
+                yield Button(f"5  ↻ {ui('direct.codex_resume_tool')}", id="btn-direct-codex-resume")
+            if self._sessions:
+                yield Static(Text(ui("direct.history_heading")), id="direct-history-title")
+                yield ActionListView(*(render_direct_session_row(item) for item in self._sessions),
+                                     id="direct-sessions-list")
             with Horizontal(id="direct-actions"):
                 yield Button(ui("button.cancel"), id="btn-direct-cancel", variant="default")
 
     def on_mount(self) -> None:
-        """Focus Claude Code direct launch so Enter launches immediately."""
+        """Focus Claude Code direct launch so Enter launches immediately; pre-highlight first history row."""
+        if self._sessions:
+            self.query_one("#direct-sessions-list", ActionListView).index = 0
         self.query_one("#btn-direct-claude", Button).focus()
 
     def action_cancel(self) -> None:
@@ -329,12 +347,20 @@ class DirectModal(ModalScreen[tuple[str, str] | None]):
         """Dismiss with (agent, resume_sid_if_claude)."""
         self.dismiss((agent, self._resume_sid if agent == "claude" else ""))
 
+    def action_pick_agy_continue(self) -> None:
+        """Dismiss with ('agy', '@last') to continue the last AGY conversation."""
+        self.dismiss(("agy", CONTINUE_LAST))
+
+    def action_pick_codex_resume(self) -> None:
+        """Dismiss with ('codex', '@pick') to open Codex's all-sessions resume picker."""
+        self.dismiss(("codex", RESUME_PICKER))
+
     def action_focus_next(self) -> None:
-        """Move focus to the next button in the modal."""
+        """Move focus to the next control in the modal."""
         self.focus_next()
 
     def action_focus_previous(self) -> None:
-        """Move focus to the previous button in the modal."""
+        """Move focus to the previous control in the modal."""
         self.focus_previous()
 
     @on(Button.Pressed, "#btn-direct-claude")
@@ -348,6 +374,20 @@ class DirectModal(ModalScreen[tuple[str, str] | None]):
     @on(Button.Pressed, "#btn-direct-agy")
     def _on_agy(self) -> None:
         self.action_pick("agy")
+
+    @on(Button.Pressed, "#btn-direct-agy-continue")
+    def _on_agy_continue(self) -> None:
+        self.action_pick_agy_continue()
+
+    @on(Button.Pressed, "#btn-direct-codex-resume")
+    def _on_codex_resume(self) -> None:
+        self.action_pick_codex_resume()
+
+    @on(ActionListView.Activated, "#direct-sessions-list")
+    def _on_history_activated(self, event: ActionListView.Activated) -> None:
+        item = event.item.payload
+        if isinstance(item, DirectSessionInfo):
+            self.dismiss((item.agent, item.sid))
 
     @on(Button.Pressed, "#btn-direct-cancel")
     def _on_cancel(self) -> None:

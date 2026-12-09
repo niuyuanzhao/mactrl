@@ -633,15 +633,24 @@ def test_direct_action_and_static_rows_expose_bypass_launchers(tmp_path):
     assert "--enter-direct" in new_win and "claude" in new_win and str(work) in new_win and "sid-123" in new_win
     assert ["set-option", "-w", "-t", "=code:7", "--", "@tool", "direct-claude"] in cmds
     assert ["set-option", "-w", "-t", "=code:7", "--", "@sid", "sid-123"] in cmds
-    # Codex rejects a Claude session id.
-    assert select_ops.run_action(ctx, ["direct", "codex", str(work), "sid-123"]) == 1
-    assert select_ops.run_action(ctx, ["direct", "codex", str(work)]) == 0
+    # Codex and AGY now support direct resume (explicit id, @last, @pick); unsafe ids are still rejected.
+    assert select_ops.run_action(ctx, ["direct", "codex", str(work), "sid-123"]) == 0
+    assert select_ops.run_action(ctx, ["direct", "codex", str(work), "@pick"]) == 0
+    assert select_ops.run_action(ctx, ["direct", "codex", str(work), "../bad"]) == 1
     assert select_ops.run_action(ctx, ["direct", "agy", str(work)]) == 0
+    assert select_ops.run_action(ctx, ["direct", "agy", str(work), "@last"]) == 0
+    assert select_ops.run_action(ctx, ["direct", "agy", str(work), "agy-sid-1"]) == 0
     # Built-in direct entries appear in render_static and direct_tool_entries.
-    assert [t.direct_agent for t in direct_tool_entries()] == ["claude", "codex", "agy"]
+    assert [(t.direct_agent, t.direct_sid) for t in direct_tool_entries()] == [
+        ("claude", ""), ("codex", ""), ("codex", "@pick"), ("agy", ""), ("agy", "@last"),
+    ]
     static = render_static([], [], tmp_path / "tools.txt")
     assert [r.split("\t")[:2] for r in static if r.startswith("DIRECT\t")] == [
-        ["DIRECT", "claude"], ["DIRECT", "codex"], ["DIRECT", "agy"],
+        ["DIRECT", "claude"],
+        ["DIRECT", "codex"],
+        ["DIRECT", "codex\x1f@pick"],
+        ["DIRECT", "agy"],
+        ["DIRECT", "agy\x1f@last"],
     ]
 
 

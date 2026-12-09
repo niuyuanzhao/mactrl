@@ -21,6 +21,7 @@ from .select import matches_query
 from .tui_strings import ui
 
 if TYPE_CHECKING:
+    from .direct_agents import DirectSessionInfo
     from .select import DirEntryInfo, ProjectInfo, SessionInfo, ToolInfo, WindowInfo
 
 
@@ -149,18 +150,41 @@ def render_dir_row(entry: DirEntryInfo) -> SelectableRow:
 
 
 def render_session_row(s: SessionInfo) -> SelectableRow:
-    """Render one session of the sessions subview: an open window or a resumable transcript."""
+    """Render one session of the sessions subview: open window, Claude transcript, or AGY/Codex direct session."""
     if s.is_open:
         content = Text.assemble(("● ", "bold #3fb950"), (f"#{s.win_index} ", "bold #3fb950"), (s.title, "bold #f0f6fc"))
         aux = [(ui("row.session_open"), "bold #3fb950")]
         if s.meta:
             aux.append((ui("row.session_meta_suffix", meta=s.meta), "#8b949e"))
         key, classes = f"sess:win:{s.win_index}", "sess-row open-sess"
+    elif s.provider in ("agy", "codex"):
+        tag = "AGY" if s.provider == "agy" else "Codex"
+        content = Text.assemble(("⚡ ", "bold #f0b754"), (f"[{tag}] ", "bold #d29922"), (s.title, "#f0e6d2"))
+        aux = [(s.meta or ui("row.direct_tool_aux"), "#c99a49")]
+        key, classes = f"sess:{s.provider}:{s.sid}", "sess-row direct-sess"
     else:
         content = Text.assemble(("○ ", "#6e7681"), (s.title, "#e6edf3"))
         aux = [(s.meta or ui("row.session_history"), "#8b949e")]
         key, classes = f"sess:id:{s.sid}", "sess-row"
     return _row("SESSION", key, s, content, classes=classes, aux=Text.assemble(*aux))
+
+
+def render_direct_session_row(item: DirectSessionInfo) -> SelectableRow:
+    """Render one resumable AGY or Codex conversation row inside DirectModal."""
+    tag = "AGY" if item.agent == "agy" else "Codex"
+    title_style = "bold #f0f6fc" if item.is_cwd_match else "#e6edf3"
+    content = Text.assemble(("⚡ ", "bold #f0b754"), (f"[{tag}] ", "bold #d29922"), (item.title, title_style))
+    aux_parts = [(item.meta, "#8b949e")]
+    if item.is_cwd_match:
+        aux_parts.append((f" · {ui('direct.cwd_badge')}", "bold #3fb950"))
+    return _row(
+        "DIRECT_SESS",
+        f"direct:{item.agent}:{item.sid}",
+        item,
+        content,
+        classes="sess-row direct-sess",
+        aux=Text.assemble(*aux_parts),
+    )
 
 
 def render_empty_row(message: str, key: str) -> SelectableRow:

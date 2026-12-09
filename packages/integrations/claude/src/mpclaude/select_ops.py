@@ -11,7 +11,9 @@ import sys
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
-from .direct_agents import DIRECT_AGENTS, is_direct_agent, run_direct_agent
+from .direct_agents import (
+    CONTINUE_LAST, DIRECT_AGENTS, RESUME_PICKER, is_direct_agent, is_valid_direct_sid, run_direct_agent,
+)
 from .select_model import (
     SOCKET_PATH_ENV, SelectContext, WindowInfo, has_control_chars, valid_client, valid_window_id, valid_window_index,
 )
@@ -229,7 +231,7 @@ def open_direct(ctx: SelectContext, agent: str, directory: str, sid: str = "") -
     if not is_direct_agent(agent) or not os.path.isdir(directory) or has_control_chars(directory):
         return False
     spec = DIRECT_AGENTS[agent]
-    if sid and (not spec.supports_claude_resume or not _SAFE_SID_RE.fullmatch(sid)):
+    if not is_valid_direct_sid(sid):
         return False
     wname = _unique_window_name(ctx, f"{spec.window_prefix}-{_slug_of(directory)}")
     argv = ctx.self_command("--enter-direct", agent, directory, *([sid] if sid else []))
@@ -238,7 +240,7 @@ def open_direct(ctx: SelectContext, agent: str, directory: str, sid: str = "") -
         return False
     ctx.tmux.ok("set-option", "-w", "-t", f"={ctx.session}:{idx}", "--", "@proj", directory)
     ctx.tmux.ok("set-option", "-w", "-t", f"={ctx.session}:{idx}", "--", "@tool", f"direct-{agent}")
-    if sid:
+    if spec.supports_claude_resume and sid and sid not in (CONTINUE_LAST, RESUME_PICKER):
         ctx.tmux.ok("set-option", "-w", "-t", f"={ctx.session}:{idx}", "--", "@sid", sid)
     _close_launcher_if_present(ctx)
     return True

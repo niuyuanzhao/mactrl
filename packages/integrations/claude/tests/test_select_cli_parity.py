@@ -1229,6 +1229,77 @@ def test_web_split_only_collapses_its_panel_and_never_switches(tm, panel_key):
 
 
 @requires_tmux
+def test_web_split_never_mirrors_code_when_client_env_is_omitted(tm, panel_key):
+    mock = PanelMock(KEY.encode())
+    supervisor = tm.root / "supervisor"
+    supervisor.write_text("#!/bin/sh\nsleep 30\n")
+    supervisor.chmod(0o700)
+    project = tm.root / "proj"
+    project.mkdir()
+    tm.run("set-environment", "-g", "CLAUDE_SELECT_SUPERVISOR", str(supervisor))
+    try:
+        main_env = dict(tm.env, CLAUDE_SELECT_CLIENT_ROLE="web-main", CLAUDE_SELECT_WEB_URL=mock.url,
+                        CLAUDE_SELECT_WEB_KEY=str(panel_key))
+        split_env = dict(tm.env, CLAUDE_SELECT_CLIENT_ROLE="web-split", CLAUDE_SELECT_WEB_URL=mock.url,
+                         CLAUDE_SELECT_WEB_KEY=str(panel_key))
+        with pty_client([sys.executable, "-m", "mpclaude", "--tmux"], main_env) as main_pid:
+            main_name = client_name(tm, main_pid)
+            with pty_client([sys.executable, "-m", "mpclaude", "--shell"], split_env, cols=100, rows=14) as split_pid:
+                split_name = client_name(tm, split_pid)
+                shell_pane = tm.run("list-panes", "-t", "=shell", "-F", "#{pane_id}").splitlines()[0].strip()
+                # Make web-split the most recently active client on the server.
+                tm.run("refresh-client", "-t", split_name)
+                assert tm.run("display-message", "-p", "#{client_name}").strip() == split_name
+                # Direct CLI `--action resume` inside the split shell (TMUX_PANE set, CLAUDE_SELECT_CLIENT unset):
+                # must open the window in =code while leaving web-split open and attached to =shell.
+                assert tm.cli("--action", "resume", U(9), str(project),
+                              extra={"TMUX_PANE": shell_pane, "CLAUDE_SELECT_SUPERVISOR": str(supervisor)}).returncode == 0
+                assert session_of(tm, split_name) == "shell" and session_of(tm, main_name) == "code"
+                assert mock.calls == []
+                # Headless/external `--action` (neither CLAUDE_SELECT_CLIENT nor TMUX_PANE) while web-split is active:
+                assert tm.cli("--action", "new", str(project),
+                              extra={"CLAUDE_SELECT_SUPERVISOR": str(supervisor)}).returncode == 0
+                assert tm.cli("--action", "win", "1").returncode == 0
+                assert session_of(tm, split_name) == "shell" and mock.calls == []
+                # Explicit popup menu pick from web-split still collapses the panel and never switches sessions.
+                assert tm.cli("--action", "win", "1",
+                              extra={"CLAUDE_SELECT_CLIENT": split_name, "TMUX_PANE": shell_pane}).returncode == 0
+                assert session_of(tm, split_name) == "shell"
+                assert [c[1] for c in mock.calls] == [{"action": "close", "client_pid": split_pid}]
+                # `--shell-back`, `--toggle-shell`, and `--action shell` with omitted client respect web-split.
+                assert tm.cli("--shell-back", extra={"TMUX_PANE": shell_pane}).returncode == 0
+                assert tm.cli("--toggle-shell", extra={"TMUX_PANE": shell_pane}).returncode == 0
+                assert tm.cli("--action", "shell", extra={"TMUX_PANE": shell_pane}).returncode == 0
+                assert session_of(tm, split_name) == "shell"
+                assert [c[1] for c in mock.calls] == [{"action": "close", "client_pid": split_pid}] * 3
+    finally:
+        mock.close()
+
+
+@requires_tmux
+def test_omitted_client_switches_plain_client_and_notifies_web_main(tm, panel_key):
+    win_idx = tm.windows("#{window_index}")[0]
+    with pty_client([TMUX, "-L", tm.sock, "attach-session", "-t", "code"], tm.env) as plain_pid:
+        plain_name = client_name(tm, plain_pid)
+        assert tm.cli("--toggle-shell", plain_name).returncode == 0
+        assert session_of(tm, plain_name) == "shell"
+        shell_pane = tm.run("list-panes", "-t", "=shell", "-F", "#{pane_id}").splitlines()[0].strip()
+        assert tm.cli("--action", "win", win_idx, extra={"TMUX_PANE": shell_pane}).returncode == 0
+        assert session_of(tm, plain_name) == "code"
+    mock = PanelMock(KEY.encode())
+    try:
+        main_env = dict(tm.env, CLAUDE_SELECT_CLIENT_ROLE="web-main", CLAUDE_SELECT_WEB_URL=mock.url,
+                        CLAUDE_SELECT_WEB_KEY=str(panel_key))
+        with pty_client([sys.executable, "-m", "mpclaude", "--tmux"], main_env) as main_pid:
+            main_name = client_name(tm, main_pid)
+            assert tm.cli("--action", "shell").returncode == 0
+            assert mock.calls[-1][1] == {"action": "open", "client_pid": main_pid}
+            assert session_of(tm, main_name) == "code"
+    finally:
+        mock.close()
+
+
+@requires_tmux
 def test_popup_toggles_per_client_session_and_close_popup(tm):
     tm.env["CLAUDE_SELECT_SELF"] = str(_sleeper_self(tm.root))
 

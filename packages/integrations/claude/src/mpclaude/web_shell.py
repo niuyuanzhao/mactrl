@@ -191,18 +191,28 @@ def ensure_shell_session(ctx: SelectContext, env: Mapping[str, str] | None = Non
     return True
 
 
-def _client_args(client: str) -> list[str]:
-    return ["-c", client] if client else []
+def _resolve_client(ctx: SelectContext, client: str) -> str:
+    """Return a validated explicit client name, or tmux's active client when omitted."""
+    if client:
+        return client if valid_client(client) else ""
+    current = (ctx.tmux.out("display-message", "-p", "#{client_name}") or "").strip()
+    return current if valid_client(current) else ""
 
 
 def switch_client_to_code_if_shell(ctx: SelectContext, client: str, *, pane: str = "") -> int:
     """After a menu pick made on the shell session, return that client to `code`."""
-    if ctx.client_session(client, pane) != ctx.shell_session:
+    if not client and not pane:
         return 0
-    if client and client_web_role(ctx, client) == "web-split":
-        web_split_close(ctx, client)
+    if not client and ctx.client_session("", pane) != ctx.shell_session:
         return 0
-    ctx.tmux.ok("switch-client", *_client_args(client), "-t", f"={ctx.session}")
+    target = _resolve_client(ctx, client)
+    if not target or ctx.client_session(target) != ctx.shell_session:
+        return 0
+    if client_web_role(ctx, target) == "web-split":
+        if client:
+            web_split_close(ctx, target)
+        return 0
+    ctx.tmux.ok("switch-client", "-c", target, "-t", f"={ctx.session}")
     return 0
 
 
@@ -210,23 +220,26 @@ def toggle_shell(ctx: SelectContext, client: str, *, pane: str = "", env: Mappin
     """Ctrl-B s: split collapses its panel; web main asks its page; others switch code <-> shell."""
     if client and not valid_client(client):
         return 1
-    current = ctx.client_session(client, pane)
-    role = client_web_role(ctx, client)
+    target = _resolve_client(ctx, client)
+    if not target:
+        return 1
+    current = ctx.client_session(target, pane)
+    role = client_web_role(ctx, target)
     if role == "web-split":
-        web_split_close(ctx, client)
+        web_split_close(ctx, target)
         return 0
     if current == ctx.shell_session:
         ctx.close_menu_panes(ctx.shell_session)
-        ctx.tmux.ok("switch-client", *_client_args(client), "-t", f"={ctx.session}")
+        ctx.tmux.ok("switch-client", "-c", target, "-t", f"={ctx.session}")
         return 0
-    if role == "web-main" and web_panel(ctx, "toggle", client):
+    if role == "web-main" and web_panel(ctx, "toggle", target):
         return 0
     ctx.close_menu_panes(ctx.session)
     if not ensure_shell_session(ctx, env):
         return 1
-    if not ctx.tmux.ok("switch-client", *_client_args(client), "-t", f"={ctx.shell_session}"):
+    if not ctx.tmux.ok("switch-client", "-c", target, "-t", f"={ctx.shell_session}"):
         return 1
-    ctx.tmux.ok("display-message", *_client_args(client), "--", ui("shell.entered"))
+    ctx.tmux.ok("display-message", "-c", target, "--", ui("shell.entered"))
     return 0
 
 
@@ -234,13 +247,16 @@ def shell_back(ctx: SelectContext, client: str, *, pane: str = "") -> int:
     """Hide-shell button: only ever moves back to `code`, so a double click cannot bounce."""
     if client and not valid_client(client):
         return 1
-    if client_web_role(ctx, client) == "web-split":
-        web_split_close(ctx, client)
+    target = _resolve_client(ctx, client)
+    if not target:
         return 0
-    if ctx.client_session(client, pane) != ctx.shell_session:
+    if client_web_role(ctx, target) == "web-split":
+        web_split_close(ctx, target)
+        return 0
+    if ctx.client_session(target, pane) != ctx.shell_session:
         return 0
     ctx.close_menu_panes(ctx.shell_session)
-    ctx.tmux.ok("switch-client", *_client_args(client), "-t", f"={ctx.session}")
+    ctx.tmux.ok("switch-client", "-c", target, "-t", f"={ctx.session}")
     return 0
 
 
@@ -266,16 +282,19 @@ def open_shell(ctx: SelectContext, client: str, *, env: Mapping[str, str] | None
     """Menu `>_ Shell`: web main asks its page, web split stays put, others switch to shell."""
     if client and not valid_client(client):
         return 1
-    role = client_web_role(ctx, client) if client else ""
+    target = _resolve_client(ctx, client)
+    role = client_web_role(ctx, target) if target else ""
     if role == "web-split":
         return 0
-    if role == "web-main" and ctx.client_session(client) != ctx.shell_session and web_panel(ctx, "open", client):
+    if role == "web-main" and ctx.client_session(target) != ctx.shell_session and web_panel(ctx, "open", target):
         return 0
     if not ensure_shell_session(ctx, env):
         return 1
-    if not ctx.tmux.ok("switch-client", *_client_args(client), "-t", f"={ctx.shell_session}"):
+    if not target:
         return 1
-    ctx.tmux.ok("display-message", *_client_args(client), "--", ui("shell.entered"))
+    if not ctx.tmux.ok("switch-client", "-c", target, "-t", f"={ctx.shell_session}"):
+        return 1
+    ctx.tmux.ok("display-message", "-c", target, "--", ui("shell.entered"))
     return 0
 
 

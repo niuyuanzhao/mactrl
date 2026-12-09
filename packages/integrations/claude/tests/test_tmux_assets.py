@@ -800,3 +800,22 @@ def test_attached_client_status_clicks_prefix_keys_and_battery_job(sandbox: Sand
     _wait_for(lambda: b"Ctrl-B s" in client.output(), what="the shell session bar")
     client.click(3, 30)
     launched("--shell-back", client.name)
+
+
+@needs_tmux
+def test_conf_hot_reload_updates_paths_from_current_file(sandbox: Sandbox) -> None:
+    old_dir = sandbox.root / "legacy dir"
+    new_dir = sandbox.root / "new assets"
+    old_dir.mkdir()
+    new_dir.mkdir()
+    old_conf = old_dir / "tmux.conf"
+    old_conf.write_text("set -g @mcfg_select /old/claude-select\nset-environment -g MP_TMUX_DIR /old\n")
+    new_conf = new_dir / "tmux.conf"
+    shutil.copy2(CONF, new_conf)
+    shutil.copy2(SHIM, new_dir / "claude-select")
+
+    server = sandbox.start(old_conf, cfgcheck=True)
+    assert server.out("show-options", "-gv", "@mcfg_select") == "/old/claude-select"
+    assert server.tmux("source-file", str(new_conf)).stdout == ""
+    assert server.out("show-options", "-gv", "@mcfg_select") == str(new_dir / "claude-select")
+    assert server.out("show-environment", "-g", "MP_TMUX_DIR") == f"MP_TMUX_DIR={new_dir}"

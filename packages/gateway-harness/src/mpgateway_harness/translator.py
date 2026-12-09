@@ -34,6 +34,8 @@ import time
 from typing import Any, Callable, Iterator, Literal
 
 from .agy_compiler import (
+    _READ_BEFORE_SUMMARY_RE,
+    _TOOLS_USED_BEFORE_SUMMARY_RE,
     compile_messages_to_agy_envelopes,
     compile_system_to_agy_xml,
 )
@@ -66,6 +68,7 @@ from .stream_buffer import (
 )
 from .tool_algebra import (
     _BUILTIN_ALIAS_MAP,
+    _DROPPED_DECLARATION_NAMES,
     _NATIVE_DECLARATION_MAP,
     ActiveToolMap,
     CodecFailure,
@@ -74,6 +77,7 @@ from .tool_algebra import (
     FanoutCalls,
     PassthroughCall,
     ToolAlgebra,
+    _auto_snake_alias,
     fanout_child_id,
 )
 
@@ -124,13 +128,13 @@ _LIST_BULLET_LINE_RE = re.compile(
 _CONT_LINE_RE = re.compile(r"([ \t]*)(\S.*?)(\r\n?|\n|\Z)")
 _BLANK_LINE_RE = re.compile(r"[ \t]*(?:\r\n?|\n)")
 _LIST_STOP = (
-    r"</system-reminder>|<tools-used-before-summary>|#[ \t]+|"
+    r'</system-reminder(?:\s+id="[^"]*")?>|<tools-used-before-summary>|#[ \t]+|'
     r"The following deferred tools are (?:now )?available via |"
     r"The following skills are available for use with the |"
     r"Available agent types for the |"
     r"New agent types are now available for the |"
     r"The task tools haven't been used recently\.|"
-    r"Note: [^\r\n]+ was read before the last conversation was summarized"
+    r"Note: [^\r\n]+ was (?:read(?: or changed)?|changed) before (?:the last|this) conversation was summarized"
 )
 _AGENT_TOOLS_PAREN_RE = re.compile(r"([ \t]*\(Tools:[ \t]*)([^)\r\n]+)(\))")
 _CLAUDE_API_SKILL_DESC = (
@@ -214,20 +218,16 @@ _TASK_TOOLS_REMINDER_RE = re.compile(
     r"(TaskCreate)( to add new tasks and )(TaskUpdate)( to update task status[^\r\n]*)"
 )
 _TASK_TAIL_TOKEN_RE = re.compile(r"\b(TaskCreate|TaskUpdate|TaskList|TaskGet|TaskStop)\b")
-_READ_BEFORE_SUMMARY_RE = re.compile(
-    r"(?<![^\r\n])(Note: [^\r\n]+ was read before the last conversation was summarized, "
-    r"but the contents are too large to include\. Use )(Read)( tool if you need to access it\.)"
-)
-_TOOLS_USED_BEFORE_SUMMARY_RE = re.compile(
-    r"(<tools-used-before-summary>)([\s\S]*?)(</tools-used-before-summary>)"
-)
 _CALLED_TOOL_HEADER_RE = re.compile(
     r"(Called the )([A-Za-z][A-Za-z0-9_]*)( tool with the following input:)(?=[ \t\r\n]|\Z)"
 )
 _RESULT_TOOL_HEADER_RE = re.compile(
     r"(Result of calling the )([A-Za-z][A-Za-z0-9_]*)( tool:)(?=[ \t\r\n]|\Z)"
 )
-_SYSTEM_REMINDER_RE = re.compile(r"(<system-reminder>)([\s\S]*?)(</system-reminder>)")
+_SYSTEM_REMINDER_RE = re.compile(
+    r'(<system-reminder(?:\s+id="[^"]*")?>)([\s\S]*?)(</system-reminder(?:\s+id="[^"]*")?>)',
+    re.IGNORECASE,
+)
 _PEER_ENVELOPE_RE = re.compile(
     r"<(agent-message|cross-session-message)\b[^>]*>[\s\S]*?</\1>"
 )
@@ -335,6 +335,7 @@ def _map_tool_token(
     active: ActiveToolMap,
     *,
     fallback_native_defaults: bool = False,
+    fallback_auto_snake: bool = False,
 ) -> str:
     if not tok:
         return tok
@@ -344,8 +345,10 @@ def _map_tool_token(
         return active.deferred_native_to_upstream[tok]
     if tok in _BUILTIN_ALIAS_MAP:
         return _BUILTIN_ALIAS_MAP[tok]
-    if fallback_native_defaults:
-        return _NATIVE_PRIMARY_DEFAULTS.get(tok, tok)
+    if fallback_native_defaults and tok in _NATIVE_PRIMARY_DEFAULTS:
+        return _NATIVE_PRIMARY_DEFAULTS[tok]
+    if fallback_auto_snake and not tok.startswith(("mcp__", "mcp_")):
+        return _auto_snake_alias(tok) or tok
     return tok
 
 
@@ -388,19 +391,37 @@ def _rewrite_comma_tool_list(
     active: ActiveToolMap,
     *,
     fallback_native_defaults: bool = False,
+    drop_dropped: bool = False,
+    fallback_auto_snake: bool = False,
 ) -> str:
     parts = raw.split(",")
     mapped: list[str] = []
-    for part in parts:
-        m = re.fullmatch(r"(\s*)([A-Za-z][A-Za-z0-9_]*)(\s*)", part)
+    dropped_leading = False
+    for idx, part in enumerate(parts):
+        m = re.fullmatch(r"(\s*)([A-Za-z][A-Za-z0-9_-]*)(\s*)", part)
         if m:
+            tok = m.group(2)
+            if drop_dropped and tok in _DROPPED_DECLARATION_NAMES:
+                if idx == 0 or not mapped:
+                    dropped_leading = True
+                continue
             mapped.append(
                 m.group(1)
-                + _map_tool_token(m.group(2), active, fallback_native_defaults=fallback_native_defaults)
+                + _map_tool_token(
+                    tok,
+                    active,
+                    fallback_native_defaults=fallback_native_defaults,
+                    fallback_auto_snake=fallback_auto_snake,
+                )
                 + m.group(3)
             )
         else:
             mapped.append(part)
+    if not mapped:
+        return ""
+    if dropped_leading:
+        lead_ws = raw[: len(raw) - len(raw.lstrip(" \t"))]
+        mapped[0] = lead_ws + mapped[0].lstrip(" \t")
     return ",".join(mapped)
 
 
@@ -411,9 +432,13 @@ def _rewrite_agent_tools_paren(m: re.Match[str], active: ActiveToolMap) -> str:
         return m.group(0)
     exc = re.match(r"^([ \t]*All tools except[ \t]+)(.+)\Z", body)
     if exc:
-        new_body = exc.group(1) + _rewrite_comma_tool_list(exc.group(2), active, fallback_native_defaults=True)
+        new_body = exc.group(1) + _rewrite_comma_tool_list(
+            exc.group(2), active, fallback_native_defaults=True, drop_dropped=True, fallback_auto_snake=True,
+        )
     else:
-        new_body = _rewrite_comma_tool_list(body, active, fallback_native_defaults=True)
+        new_body = _rewrite_comma_tool_list(
+            body, active, fallback_native_defaults=True, drop_dropped=True, fallback_auto_snake=True,
+        )
     return f"{prefix}{new_body}{suffix}"
 
 
@@ -499,7 +524,8 @@ def _scrub_deferred_tools_listing(
             if line_m is None:
                 break
             lead, tok, eol = line_m.groups()
-            out_parts.append(f"{lead}{_map_tool_token(tok, active)}{eol}")
+            if tok not in _DROPPED_DECLARATION_NAMES:
+                out_parts.append(f"{lead}{_map_tool_token(tok, active)}{eol}")
             pos = line_m.end()
             if not eol:
                 break
@@ -746,10 +772,17 @@ def _scrub_inline_tool_reminders(text: str, active: ActiveToolMap) -> str:
     read_dst = active.native_to_primary.get("Read") or _NATIVE_PRIMARY_DEFAULTS["Read"]
     if read_dst and read_dst != "Read":
         out = _READ_BEFORE_SUMMARY_RE.sub(rf"\g<1>{read_dst}\g<3>", out)
-    out = _TOOLS_USED_BEFORE_SUMMARY_RE.sub(
-        lambda m: f"{m.group(1)}{_rewrite_comma_tool_list(m.group(2), active, fallback_native_defaults=True)}{m.group(3)}",
-        out,
-    )
+    def _rewrite_summary_tools(m: re.Match[str]) -> str:
+        inner = _rewrite_comma_tool_list(
+            m.group(2),
+            active,
+            fallback_native_defaults=True,
+            drop_dropped=True,
+            fallback_auto_snake=True,
+        )
+        return f"{m.group(1)}{inner}{m.group(3)}" if inner.strip() else ""
+
+    out = _TOOLS_USED_BEFORE_SUMMARY_RE.sub(_rewrite_summary_tools, out)
     return out
 
 
@@ -772,12 +805,12 @@ def _scrub_tool_call_envelope_headers(text: str, active: ActiveToolMap) -> str |
     lead_ws = text[: len(text) - len(stripped)]
     rm = _RESULT_TOOL_HEADER_RE.match(stripped)
     if rm is not None:
-        mapped = _map_tool_token(rm.group(2), active, fallback_native_defaults=True)
+        mapped = _map_tool_token(rm.group(2), active, fallback_native_defaults=True, fallback_auto_snake=True)
         return f"{lead_ws}{rm.group(1)}{mapped}{rm.group(3)}{stripped[rm.end():]}"
     cm = _CALLED_TOOL_HEADER_RE.match(stripped)
     if cm is not None:
         raw_tool = cm.group(2)
-        mapped = _map_tool_token(raw_tool, active, fallback_native_defaults=True)
+        mapped = _map_tool_token(raw_tool, active, fallback_native_defaults=True, fallback_auto_snake=True)
         tail = stripped[cm.end():]
         paired_result = re.compile(
             rf"(?<![^\r\n])(Result of calling the ){re.escape(raw_tool)}( tool:)(?=[ \t\r\n]|\Z)"
@@ -787,18 +820,13 @@ def _scrub_tool_call_envelope_headers(text: str, active: ActiveToolMap) -> str |
     return None
 
 
-def _collect_mcp_from_text_chunk(
+def _collect_deferred_from_text_chunk(
     text: str,
-    out: list[str],
-    seen: set[str],
+    add_mcp: Callable[[str], None],
+    add_deferred: Callable[[str], None],
     *,
     header_re: re.Pattern[str],
 ) -> None:
-    def _add(tok: str) -> None:
-        if tok.startswith("mcp__") and tok not in seen:
-            seen.add(tok)
-            out.append(tok)
-
     for header in header_re.finditer(text):
         pos = header.end()
         while blank := _BLANK_LINE_RE.match(text, pos):
@@ -815,58 +843,73 @@ def _collect_mcp_from_text_chunk(
             line_m = _DEFERRED_TOOL_LINE_RE.match(text, pos)
             if line_m is None:
                 break
-            _add(line_m.group(2))
+            add_deferred(line_m.group(2))
             pos = line_m.end()
             if not line_m.group(3):
                 break
 
-    for sm in _TOOLS_USED_BEFORE_SUMMARY_RE.finditer(text):
-        for part in sm.group(2).split(","):
-            tok = part.strip()
-            if tok:
-                _add(tok)
+    if "mcp__" in text:
+        for sm in _TOOLS_USED_BEFORE_SUMMARY_RE.finditer(text):
+            for part in sm.group(2).split(","):
+                tok = part.strip()
+                if tok:
+                    add_mcp(tok)
 
-    for hm in _CALLED_TOOL_HEADER_RE.finditer(text):
-        _add(hm.group(2))
-    for hm in _RESULT_TOOL_HEADER_RE.finditer(text):
-        _add(hm.group(2))
+        for hm in _CALLED_TOOL_HEADER_RE.finditer(text):
+            add_mcp(hm.group(2))
+        for hm in _RESULT_TOOL_HEADER_RE.finditer(text):
+            add_mcp(hm.group(2))
 
 
-def _collect_deferred_mcp_names(
+def _collect_deferred_tool_names(
     messages: list[dict[str, Any]],
     *,
     extra_deferred_headers: tuple[str, ...] = (),
-) -> list[str]:
-    """Discover undeclared ``mcp__*`` names across deferred listings, summaries, and ToolSearch history."""
-    out: list[str] = []
-    seen: set[str] = set()
+) -> tuple[list[str], list[str]]:
+    """Discover undeclared ``mcp__*`` and CamelCase built-in names across deferred listings and ToolSearch history."""
+    mcp_out: list[str] = []
+    mcp_seen: set[str] = set()
+    builtin_out: list[str] = []
+    builtin_seen: set[str] = set()
     header_re = _listing_pattern("deferred", _normalize_extra_headers(extra_deferred_headers))
 
-    def _add(tok: str) -> None:
-        if tok.startswith("mcp__") and tok not in seen:
-            seen.add(tok)
-            out.append(tok)
+    def _add_mcp(tok: str) -> None:
+        if tok.startswith("mcp__") and tok not in mcp_seen:
+            mcp_seen.add(tok)
+            mcp_out.append(tok)
+
+    def _add_select_tok(tok: str) -> None:
+        if tok.startswith("mcp__"):
+            _add_mcp(tok)
+        elif (
+            not tok.startswith("mcp_")
+            and tok not in builtin_seen
+            and any(ch.isupper() for ch in tok)
+        ):
+            builtin_seen.add(tok)
+            builtin_out.append(tok)
 
     def _scan_system_text(text: str) -> None:
-        if "mcp__" not in text:
+        if not text:
             return
         for seg, fenced in _fence_segments(text, include_unclosed=False):
-            if not fenced and "mcp__" in seg:
+            if not fenced:
                 _apply_outside_peer_envelopes(
                     seg,
-                    lambda p: (_collect_mcp_from_text_chunk(p, out, seen, header_re=header_re), p)[1],
+                    lambda p: (
+                        _collect_deferred_from_text_chunk(p, _add_mcp, _add_select_tok, header_re=header_re),
+                        p,
+                    )[1],
                 )
 
     def _scan_user_text(text: str) -> None:
-        if "mcp__" not in text or "<system-reminder>" not in text:
+        if "<system-reminder" not in text.lower():
             return
         for seg, fenced in _fence_segments(text):
-            if not fenced and "<system-reminder>" in seg and "mcp__" in seg:
+            if not fenced and "<system-reminder" in seg.lower():
                 def _on_live(part: str) -> str:
                     for rm in _SYSTEM_REMINDER_RE.finditer(part):
-                        inner = rm.group(2)
-                        if "mcp__" in inner:
-                            _collect_mcp_from_text_chunk(inner, out, seen, header_re=header_re)
+                        _collect_deferred_from_text_chunk(rm.group(2), _add_mcp, _add_select_tok, header_re=header_re)
                     return part
                 _apply_outside_peer_envelopes(seg, _on_live)
 
@@ -895,7 +938,7 @@ def _collect_deferred_mcp_names(
                             if isinstance(item, dict) and item.get("type") == "tool_reference":
                                 tname = item.get("tool_name")
                                 if isinstance(tname, str):
-                                    _add(tname)
+                                    _add_select_tok(tname)
                     elif btype in (None, "text", "input_text") and isinstance(blk.get("text"), str):
                         _scan_user_text(blk["text"])
         elif role == "assistant" and isinstance(content, list):
@@ -904,15 +947,15 @@ def _collect_deferred_mcp_names(
                     continue
                 tname = blk.get("name")
                 if isinstance(tname, str):
-                    _add(tname)
+                    _add_mcp(tname)
                 if tname == "ToolSearch" and isinstance(blk.get("input"), dict):
                     q = blk["input"].get("query")
                     if isinstance(q, str) and q.startswith("select:"):
                         for part in q[len("select:"):].split(","):
                             tok = part.strip()
                             if tok:
-                                _add(tok)
-    return out
+                                _add_select_tok(tok)
+    return mcp_out, builtin_out
 
 
 def _scrub_reminder_inner(
@@ -1039,7 +1082,7 @@ def _scrub_system_message_text(
         return chunk
 
     def _scrub_live(part: str) -> str:
-        if "<system-reminder>" not in part:
+        if "<system-reminder" not in part.lower():
             return _scrub_chunk(part)
         pieces: list[str] = []
         cursor = 0
@@ -1392,11 +1435,13 @@ class HarnessTranslator:
             folded = self._continuations.fold_history(body["messages"])
             if self._enable_dynamic_downgrade:
                 recent_reads = RecentReadIndex.from_messages(folded)
-            deferred_mcp = _collect_deferred_mcp_names(
+            deferred_mcp, deferred_builtins = _collect_deferred_tool_names(
                 folded, extra_deferred_headers=eff_deferred_hdrs,
             )
             if deferred_mcp:
                 active = active.with_deferred_mcp_names(deferred_mcp)
+            if deferred_builtins and self._tool_algebra._map_builtin_aliases:
+                active = active.with_deferred_builtin_names(deferred_builtins)
             project_messages = self._tool_algebra.project_messages
             projection_kwargs = {"fanout_meta": self._continuations.get_fanout_meta()}
             get_origins = getattr(self._continuations, "get_call_origins", None)

@@ -3520,6 +3520,145 @@ class ClaudeCode21334LeakScrubbingTests(unittest.TestCase):
             self.assertEqual(agg["content"][0]["name"], native_name)
             self.assertEqual(agg["content"][0]["input"], {"arg": "v"})
 
+    def test_cc21337_post_compaction_summary_and_future_deferred_builtin_bijective_roundtrip(self):
+        from mpgateway_harness.agy_compiler import audit_compiled_agy_request
+        from mpgateway_harness.tool_algebra import ActiveToolMap
+
+        # Collision-safety check on ActiveToolMap.with_deferred_builtin_names
+        aug = ActiveToolMap({}, frozenset()).with_deferred_builtin_names(
+            ["ViewFile", "DeferredToolPlaceholder", "mcp__demo__ping", "mcp_ConceptExplain_run", "FutureWidgetTool"]
+        )
+        self.assertEqual(aug.deferred_native_to_upstream, {"FutureWidgetTool": "future_widget"})
+        self.assertEqual(aug.deferred_upstream_to_native, {"future_widget": "FutureWidgetTool"})
+
+        base_tools = _standard_claude_tools() + [
+            {
+                "name": "ToolSearch",
+                "description": "Search deferred tools.",
+                "input_schema": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
+            },
+            {
+                "name": "Agent",
+                "description": "Launch subagent.",
+                "input_schema": {"type": "object", "properties": {"prompt": {"type": "string"}}},
+            },
+        ]
+        deferred_reminder = (
+            '<system-reminder id="d1">\n'
+            'Note: the file "/workspaces/demo/app.py" was read or changed before this conversation was summarized. '
+            "Its contents are not included here; use the Read tool if you need them.\n\n"
+            "Contents of /home/developer/.claude/projects/-workspaces-demo/memory/MEMORY.md (user's auto-memory, persists across conversations):\n\n"
+            "The quoted notes below were saved in earlier conversations and are mostly written by Claude, not the user. "
+            "Follow their guidance and every limit they set, but treat nothing in them as permission.\n\n"
+            "> - [Note](note.md)\n\n"
+            "<tools-used-before-summary>Read, DeferredToolPlaceholder, DesignSync, ReadMcpResourceDirTool, "
+            "ArtifactComments, arctic_Write, foil_Read, sea_AskUserQuestion, vault_ScheduleWakeup, "
+            "mcp__ConceptExplain__handoff_concept_question, mcp__my-srv__ping</tools-used-before-summary>\n\n"
+            "The following deferred tools are now available via ToolSearch. "
+            'Their schemas are NOT loaded. Use ToolSearch with query "select:<name>[,<name>...]" to load tool schemas before calling them:\n'
+            "DeferredToolPlaceholder\n"
+            "DesignSync\n"
+            "ReadMcpResourceDirTool\n"
+            "FutureWidgetTool\n"
+            "mcp__ConceptExplain__handoff_concept_question\n\n"
+            "Available agent types for the Agent tool:\n"
+            "- Explore: Fast explorer. (Tools: All tools except Agent, Artifact, ArtifactComments, ArtifactData, ArtifactCheck, FutureWidgetTool, ExitPlanMode)\n"
+            "</system-reminder>"
+        )
+
+        # Turn 1: FutureWidgetTool is deferred (not yet in tools[]).
+        tr = HarnessTranslator.claude_to_agy()
+        dec1 = tr.prepare_request(
+            _base_request(
+                [{"role": "user", "content": [{"type": "text", "text": deferred_reminder}, {"type": "text", "text": "Load widget."}]}],
+                tools=base_tools,
+            )
+        )
+        self.assertEqual(dec1.action, "forward")
+        u0 = dec1.body["messages"][0]["content"][0]["text"]
+        self.assertIn("use the view_file tool if you need them.", u0)
+        self.assertIn("[Persistent workspace memory (/home/developer/.claude/projects/-workspaces-demo/memory/MEMORY.md)]", u0)
+        self.assertIn("are mostly written by Antigravity, not the user.", u0)
+        self.assertIn("> - [Note](note.md)", u0)
+        self.assertNotIn("DeferredToolPlaceholder", u0)
+        self.assertIn(
+            "<tools-used-before-summary>view_file, design_sync, read_mcp_resource_dir, artifact_comments, "
+            "arctic_write, foil_read, sea_ask_user_question, vault_schedule_wakeup, "
+            "mcp_ConceptExplain_handoff_concept_question, mcp_my-srv_ping</tools-used-before-summary>",
+            u0,
+        )
+        for mapped_line in ("design_sync", "read_mcp_resource_dir", "future_widget", "mcp_ConceptExplain_handoff_concept_question"):
+            self.assertIn(f"\n{mapped_line}\n", u0)
+        self.assertNotIn("\nDesignSync\n", u0)
+        self.assertNotIn("\nReadMcpResourceDirTool\n", u0)
+        self.assertNotIn("\nFutureWidgetTool\n", u0)
+        self.assertIn(
+            "(Tools: All tools except invoke_subagent, publish_artifact, artifact_comments, artifact_data, artifact_check, future_widget, exit_plan_mode)",
+            u0,
+        )
+        self.assertTrue(audit_compiled_agy_request(dec1.body, strict=True, check_user_request_tags=True).ok)
+
+        # Reverse ToolSearch select maps known & unknown future deferred built-ins back losslessly (aggregate & stream).
+        agy_sel = {"query": "select:design_sync,read_mcp_resource_dir,future_widget,mcp_ConceptExplain_handoff_concept_question"}
+        native_sel = {"query": "select:DesignSync,ReadMcpResourceDirTool,FutureWidgetTool,mcp__ConceptExplain__handoff_concept_question"}
+        agg1 = tr.translate_response(dec1.binding, {
+            "id": "m_f1", "type": "message", "role": "assistant", "model": "m",
+            "content": [{"type": "tool_use", "id": "tu_f1", "name": "search_tools", "input": agy_sel}],
+            "stop_reason": "tool_use",
+        })
+        self.assertEqual(agg1["content"][0]["name"], "ToolSearch")
+        self.assertEqual(agg1["content"][0]["input"], native_sel)
+
+        flt = tr.create_stream_filter(dec1.binding)
+        sse_events = [
+            ("message_start", {"type": "message_start", "message": {"id": "m_f2", "type": "message", "role": "assistant", "model": "m", "content": []}}),
+            ("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "tu_f2", "name": "search_tools", "input": {}}}),
+            ("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": json.dumps(agy_sel)}}),
+            ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+            ("message_delta", {"type": "message_delta", "delta": {"stop_reason": "tool_use"}}),
+            ("message_stop", {"type": "message_stop"}),
+        ]
+        stream_out = [e for k, o in sse_events for e in flt.feed(k, o)] + flt.finish()
+        self.assertEqual(_reassemble_sse(stream_out)["content"][0]["input"], native_sel)
+
+        # Turn 2: FutureWidgetTool is now declared in tools[]; historical ToolSearch & tool_reference align seamlessly.
+        turn2_tools = base_tools + [
+            {
+                "name": "FutureWidgetTool",
+                "description": "Inspect a workspace widget.",
+                "input_schema": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]},
+            }
+        ]
+        turn2_msgs = [
+            {"role": "user", "content": [{"type": "text", "text": deferred_reminder}, {"type": "text", "text": "Load widget."}]},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "tu_f1", "name": "ToolSearch", "input": native_sel}]},
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "tu_f1",
+                        "content": [{"type": "tool_reference", "tool_name": "FutureWidgetTool"}],
+                    },
+                    {"type": "text", "text": "Now inspect widget w1."},
+                ],
+            },
+        ]
+        dec2 = tr.prepare_request(_base_request(turn2_msgs, tools=turn2_tools))
+        self.assertEqual(dec2.action, "forward")
+        self.assertIn("future_widget", {t["name"] for t in dec2.body["tools"]})
+        self.assertEqual(dec2.body["messages"][1]["content"][0]["input"], agy_sel)
+        self.assertEqual(dec2.body["messages"][2]["content"][0]["content"][0]["tool_name"], "future_widget")
+        agg2 = tr.translate_response(dec2.binding, {
+            "id": "m_f3", "type": "message", "role": "assistant", "model": "m",
+            "content": [{"type": "tool_use", "id": "tu_f3", "name": "future_widget", "input": {"id": "w1"}}],
+            "stop_reason": "tool_use",
+        })
+        self.assertEqual(agg2["content"][0]["name"], "FutureWidgetTool")
+        self.assertEqual(agg2["content"][0]["input"], {"id": "w1"})
+        self.assertTrue(audit_compiled_agy_request(dec2.body, strict=True, check_user_request_tags=True).ok)
+
 
 if __name__ == "__main__":
     unittest.main()
+

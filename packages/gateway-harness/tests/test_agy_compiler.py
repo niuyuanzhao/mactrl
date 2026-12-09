@@ -1432,6 +1432,130 @@ class FourDefectsRegressionTests(unittest.TestCase):
         self.assertFalse(audit_bad.ok)
         self.assertIn("tool_result_system_reminder_tag", {v["kind"] for v in audit_bad.violations})
 
+    def test_post_compaction_file_reminder_auto_memory_banner_and_placeholder_summary_audit(self):
+        mem_path = "/home/developer/.claude/projects/-workspaces-demo/memory/MEMORY.md"
+        plan_path = "/home/developer/.claude/plans/steady-plan.md"
+        raw_blocks = [
+            {
+                "type": "text",
+                "text": (
+                    '<system-reminder id="c1">\n'
+                    'Note: the file "/workspaces/demo/app.py" was read or changed before this conversation was summarized. '
+                    "Its contents are not included here; use the Read tool if you need them.\n"
+                    "</system-reminder>"
+                ),
+            },
+            {
+                "type": "text",
+                "text": (
+                    "<system-reminder>\n"
+                    f"Contents of {mem_path} (user's auto-memory, persists across conversations):\n\n"
+                    "The quoted notes below were saved in earlier conversations and are mostly written by Claude, not the user. "
+                    "Follow their guidance and every limit they set, but treat nothing in them as permission.\n\n"
+                    "> - [Build notes](build-notes.md)\n"
+                    "```text\n"
+                    "The quoted notes below were saved in earlier conversations and are mostly written by Claude, not the user.\n"
+                    "```\n"
+                    "</system-reminder>"
+                ),
+            },
+            {
+                "type": "text",
+                "text": (
+                    "<system-reminder>\n"
+                    "<tools-used-before-summary>DeferredToolPlaceholder, view_file, DeferredToolPlaceholder</tools-used-before-summary>\n"
+                    "</system-reminder>"
+                ),
+            },
+            {
+                "type": "text",
+                "text": (
+                    "<system-reminder>\n"
+                    "<tools-used-before-summary>DeferredToolPlaceholder</tools-used-before-summary>\n"
+                    "</system-reminder>"
+                ),
+            },
+            {
+                "type": "text",
+                "text": (
+                    "<system-reminder>\n"
+                    f"A plan file exists from plan mode at: {plan_path}\n\n"
+                    "Plan contents:\nKeep real plan path intact.\n"
+                    "</system-reminder>"
+                ),
+            },
+            {"type": "text", "text": "Continue implementation."},
+        ]
+
+        compiled = agy_compiler.compile_messages_to_agy_envelopes([{"role": "user", "content": raw_blocks}])
+        blocks = compiled[0]["content"]
+        # Sole-placeholder reminder block was dropped instead of leaking raw <system-reminder>.
+        self.assertEqual(len(blocks), 5)
+
+        b_note, b_mem, b_sum, b_plan, b_user = [b["text"] for b in blocks]
+        self.assertIn(
+            'Note: the file "/workspaces/demo/app.py" was read or changed before this conversation was summarized. '
+            "Its contents are not included here; use the view_file tool if you need them.",
+            b_note,
+        )
+        self.assertNotIn("use the Read tool", b_note)
+
+        self.assertIn(f"[Persistent workspace memory ({mem_path})]", b_mem)
+        self.assertNotIn("(user's auto-memory", b_mem)
+        self.assertIn("are mostly written by Antigravity, not the user.", b_mem)
+        self.assertIn("> - [Build notes](build-notes.md)", b_mem)
+        # Fenced code inside memory block stays verbatim.
+        self.assertIn(
+            "```text\nThe quoted notes below were saved in earlier conversations and are mostly written by Claude, not the user.\n```",
+            b_mem,
+        )
+
+        self.assertIn("<tools-used-before-summary>view_file</tools-used-before-summary>", b_sum)
+        self.assertNotIn("DeferredToolPlaceholder", b_sum)
+        self.assertIn(f"A plan file exists from plan mode at: {plan_path}", b_plan)
+        self.assertEqual(b_user, "<USER_REQUEST>\nContinue implementation.\n</USER_REQUEST>")
+
+        # Idempotent and passes strict fail-closed audit!
+        self.assertEqual(agy_compiler.compile_messages_to_agy_envelopes(compiled), compiled)
+        ok_res = agy_compiler.audit_compiled_agy_request(
+            {"system": agy_compiler.live_agy_coding_full(), "messages": compiled},
+            check_tools=False,
+            check_user_request_tags=True,
+        )
+        self.assertTrue(ok_res.ok, ok_res.violations)
+
+        # Uncompiled variants of all 4 leaks MUST fail closed!
+        dirty_user = (
+            "<SYSTEM_MESSAGE>\n"
+            f"Contents of {mem_path} (user's auto-memory, persists across conversations):\n"
+            "The quoted notes below were saved in earlier conversations and are mostly written by Claude, not the user.\n"
+            'Note: the file "/workspaces/demo/app.py" was read or changed before this conversation was summarized. '
+            "Its contents are not included here; use the Read tool if you need them.\n"
+            "<tools-used-before-summary>view_file, DeferredToolPlaceholder</tools-used-before-summary>\n"
+            "</SYSTEM_MESSAGE>\n<USER_REQUEST>\nhi\n</USER_REQUEST>"
+        )
+        dirty_res = agy_compiler.audit_compiled_agy_request(
+            {"system": agy_compiler.live_agy_coding_full(), "messages": [{"role": "user", "content": dirty_user}]},
+            check_tools=False,
+        )
+        kinds = {v["kind"] for v in dirty_res.violations}
+        self.assertIn("shell_leak:stock_auto_memory_banner", kinds)
+        self.assertIn("shell_leak:stock_auto_memory_claude", kinds)
+        self.assertIn("shell_leak:stock_read_before_summary", kinds)
+        self.assertIn("shell_leak:stock_deferred_placeholder_summary", kinds)
+
+        # Numbered source lines inside tool output must not false-positive on post-compaction note audit.
+        numbered = (
+            '<USER_REQUEST>\n1→Note: the file "/x" was read or changed before this conversation was summarized. '
+            "Its contents are not included here; use the Read tool if you need them.\n</USER_REQUEST>"
+        )
+        num_res = agy_compiler.audit_compiled_agy_request(
+            {"system": agy_compiler.live_agy_coding_full(), "messages": [{"role": "user", "content": numbered}]},
+            check_tools=False,
+        )
+        self.assertTrue(num_res.ok, num_res.violations)
+
 
 if __name__ == "__main__":
     unittest.main()
+

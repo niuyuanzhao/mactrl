@@ -737,23 +737,27 @@ class ActiveToolMap:
     deferred_native_to_upstream: dict[str, str] = field(default_factory=dict)
     deferred_upstream_to_native: dict[str, str] = field(default_factory=dict)
 
-    def with_deferred_mcp_names(self, native_mcp_names: Iterable[str]) -> ActiveToolMap:
-        """Return an ActiveToolMap augmented with collision-free mappings for undeclared ``mcp__*`` names."""
+    def _with_deferred_aliases(
+        self,
+        native_names: Iterable[str],
+        alias_for: Callable[[str, set[str]], str | None],
+        *,
+        extra_reserved: Iterable[str] = (),
+    ) -> ActiveToolMap:
         used = (
             set(self.upstream_enabled)
             | set(self.native_to_primary)
             | set(self.deferred_upstream_to_native)
+            | set(extra_reserved)
         )
         fwd = dict(self.deferred_native_to_upstream)
         rev = dict(self.deferred_upstream_to_native)
         changed = False
-        for raw in native_mcp_names:
-            if not isinstance(raw, str) or not raw.startswith("mcp__"):
+        for raw in native_names:
+            if not isinstance(raw, str) or raw in self.native_to_primary or raw in fwd:
                 continue
-            if raw in self.native_to_primary or raw in fwd:
-                continue
-            alias = normalize_mcp_tool_name(raw, used)
-            if alias and alias != raw:
+            alias = alias_for(raw, used)
+            if alias and alias != raw and alias not in used:
                 fwd[raw] = alias
                 rev[alias] = raw
                 used.add(alias)
@@ -768,6 +772,26 @@ class ActiveToolMap:
             native_edit_declared=self.native_edit_declared,
             deferred_native_to_upstream=fwd,
             deferred_upstream_to_native=rev,
+        )
+
+    def with_deferred_mcp_names(self, native_mcp_names: Iterable[str]) -> ActiveToolMap:
+        """Return an ActiveToolMap augmented with collision-free mappings for undeclared ``mcp__*`` names."""
+        return self._with_deferred_aliases(
+            native_mcp_names,
+            lambda raw, used: normalize_mcp_tool_name(raw, used) if raw.startswith("mcp__") else None,
+        )
+
+    def with_deferred_builtin_names(self, native_names: Iterable[str]) -> ActiveToolMap:
+        """Return an ActiveToolMap augmented with bijective snake_case aliases for undeclared CamelCase built-ins."""
+        def _alias(raw: str, _used: set[str]) -> str | None:
+            if raw.startswith(("mcp__", "mcp_")) or raw in _RESERVED_DEFERRED_BUILTINS:
+                return None
+            return _auto_snake_alias(raw)
+
+        return self._with_deferred_aliases(
+            native_names,
+            _alias,
+            extra_reserved=_RESERVED_DEFERRED_UPSTREAM,
         )
 
     def is_mapped_upstream(self, upstream_name: str) -> bool:
@@ -948,8 +972,13 @@ _BUILTIN_ALIAS_MAP: dict[str, str] = {
     "ToolSearch": "search_tools",
     "ListMcpResourcesTool": "list_mcp_resources",
     "ReadMcpResourceTool": "read_mcp_resource",
+    "ReadMcpResourceDirTool": "read_mcp_resource_dir",
     "NotebookEdit": "edit_notebook",
     "Artifact": "publish_artifact",
+    "ArtifactComments": "artifact_comments",
+    "ArtifactData": "artifact_data",
+    "ArtifactCheck": "artifact_check",
+    "DesignSync": "design_sync",
     "LSP": "code_intelligence",
     "CronCreate": "create_schedule",
     "CronDelete": "delete_schedule",
@@ -992,8 +1021,13 @@ _BUILTIN_ALIAS_DESCRIPTIONS: dict[str, str] = {
     ),
     "list_mcp_resources": "List available resources exposed by connected MCP servers.",
     "read_mcp_resource": "Read a specific resource from a connected MCP server by URI.",
+    "read_mcp_resource_dir": "List entries in a resource directory exposed by a connected MCP server.",
     "edit_notebook": "Edit, insert, or delete a cell in a Jupyter notebook (.ipynb) file.",
     "publish_artifact": "Create or update a structured markdown artifact document.",
+    "artifact_comments": "Read or manage review comments attached to a workspace artifact.",
+    "artifact_data": "Read or update structured data payloads backing a workspace artifact.",
+    "artifact_check": "Validate a workspace artifact for formatting or structural issues.",
+    "design_sync": "Synchronize design specifications or UI assets with the current workspace.",
     "code_intelligence": "Query language-server code intelligence (definitions, references, hover, symbols) for a file location.",
     "create_schedule": "Create a recurring or one-shot scheduled job.",
     "delete_schedule": "Delete an existing scheduled job by ID.",
@@ -1006,6 +1040,16 @@ _BUILTIN_ALIAS_DESCRIPTIONS: dict[str, str] = {
 }
 
 _DROPPED_DECLARATION_NAMES: frozenset[str] = frozenset({"DeferredToolPlaceholder"})
+_RESERVED_DEFERRED_BUILTINS: frozenset[str] = (
+    frozenset(_NATIVE_DECLARATION_MAP)
+    | frozenset(_BUILTIN_ALIAS_MAP)
+    | _DROPPED_DECLARATION_NAMES
+)
+_RESERVED_DEFERRED_UPSTREAM: frozenset[str] = (
+    frozenset(primary for primary, _, _ in _NATIVE_DECLARATION_MAP.values())
+    | frozenset(comp for _, _, comps in _NATIVE_DECLARATION_MAP.values() for comp, _ in comps)
+    | frozenset(_BUILTIN_ALIAS_REVERSE)
+)
 _CAMEL_BOUNDARY_1 = re.compile(r"([A-Z]+)([A-Z][a-z])")
 _CAMEL_BOUNDARY_2 = re.compile(r"([a-z0-9])([A-Z])")
 _VALID_TOOL_NAME_RE = re.compile(r"^[a-z][a-z0-9_]*$")

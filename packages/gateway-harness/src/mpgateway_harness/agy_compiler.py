@@ -60,7 +60,11 @@ from .prompt_slots import (
     _outside_fence_matches,
     _rewrite_tool_mentions,
 )
-from .tool_algebra import _BUILTIN_ALIAS_MAP, _NATIVE_DECLARATION_MAP
+from .tool_algebra import (
+    _BUILTIN_ALIAS_MAP,
+    _DROPPED_DECLARATION_NAMES,
+    _NATIVE_DECLARATION_MAP,
+)
 
 _USER_REQUEST_GUIDANCE = "User requests are enclosed within <USER_REQUEST> tags."
 DEFAULT_AGY_CODING_FULL = (
@@ -379,6 +383,8 @@ def _extract_memory_facts(body: str) -> tuple[str | None, str, str]:
     sub = next(_outside_fence_matches(_MEMORY_USER_BOUNDARY_RE, body), None)
     head = body[: sub.start()] if sub is not None else body
     user_md = body[sub.start() :].strip("\r\n") if sub is not None else ""
+    if user_md:
+        user_md = _AUTO_MEMORY_WRITTEN_BY_RE.sub(r"\1Antigravity\2", user_md)
     m_dir = _MEMORY_DIR_LINE_RE.search(head)
     mem_dir = m_dir.group(1).strip() if m_dir is not None else None
     # If `# Memory` had NO stock memory boilerplate (no dir line, no Don't-save/Write/Recalled rule),
@@ -1017,6 +1023,51 @@ _BARE_CLAUDE_MD_BANNER_RE = re.compile(
     r"(?<![^\r\n])Contents of CLAUDE(?:\.local)?\.md"
     r"(?:[ \t]*\([^)\r\n]*\))?:[ \t]*(?=[\r\n]|\Z)"
 )
+_AUTO_MEMORY_BANNER_RE = re.compile(
+    r"(?<![^\r\n])Contents of ([^\r\n]+?MEMORY\.md)[ \t]*"
+    r"(?:\((?:user['’]s |project )?auto-memory(?:,[^)\r\n]*)?\))?:[ \t]*(?=[\r\n]|\Z)",
+    re.IGNORECASE,
+)
+_AUTO_MEMORY_WRITTEN_BY_RE = re.compile(
+    r"(The quoted notes below were saved in earlier conversations and are (?:mostly )?written by )Claude(, not the user\.)",
+    re.IGNORECASE,
+)
+_READ_BEFORE_SUMMARY_RE = re.compile(
+    r"(?<![^\r\n])("
+    r"Note: [^\r\n]+ was (?:read(?: or changed)?|changed) before (?:the last|this) conversation was summarized"
+    r"(?:, but the contents are too large to include\. Use "
+    r"|\. Its contents are not included here; use (?:the )?)"
+    r")(Read)( tool if you need (?:to access it|them)\.)"
+)
+_TOOLS_USED_BEFORE_SUMMARY_RE = re.compile(
+    r"(<tools-used-before-summary>)([\s\S]*?)(</tools-used-before-summary>)"
+)
+
+
+def _strip_dropped_summary_tools(text: str) -> str:
+    """Drop internal placeholder names from ``<tools-used-before-summary>`` without altering other tokens."""
+    if "<tools-used-before-summary>" not in text:
+        return text
+
+    def _repl(m: re.Match[str]) -> str:
+        raw = m.group(2)
+        parts = raw.split(",")
+        kept: list[str] = []
+        dropped_leading = False
+        for idx, part in enumerate(parts):
+            if part.strip() in _DROPPED_DECLARATION_NAMES:
+                if idx == 0 or not kept:
+                    dropped_leading = True
+                continue
+            kept.append(part)
+        if not kept:
+            return ""
+        if dropped_leading:
+            lead_ws = raw[: len(raw) - len(raw.lstrip(" \t"))]
+            kept[0] = lead_ws + kept[0].lstrip(" \t")
+        return f"{m.group(1)}{','.join(kept)}{m.group(3)}"
+
+    return _TOOLS_USED_BEFORE_SUMMARY_RE.sub(_repl, text)
 
 
 def _is_backtick_quoted(text: str, start: int, end: int) -> bool:
@@ -1334,7 +1385,9 @@ _PLAN_MODE_TOOL_REPLACEMENTS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bBash tool\b"), "run_command tool"),
     (re.compile(r"\bGrep tool\b"), "grep_search tool"),
     (re.compile(r"\bGlob tool\b"), "find_by_name tool"),
+    (re.compile(r"\bAgent tool\b"), "invoke_subagent tool"),
     (re.compile(r"\bAskUserQuestion\b"), "ask_question"),
+    (re.compile(r"\bTodoWrite\b"), "update_steps"),
     (re.compile(r"\bExitPlanMode\b"), "exit_plan_mode"),
     (re.compile(r"\bEnterPlanMode\b"), "enter_plan_mode"),
 )
@@ -1365,6 +1418,10 @@ def _neutralize_reminder_shell(inner: str) -> str:
             seg = _GLOBAL_CLAUDE_MD_BANNER_RE.sub("[Global workspace guidelines]", seg)
             seg = _REPO_CLAUDE_MD_BANNER_RE.sub(r"[Repository guidelines (\1)]", seg)
             seg = _BARE_CLAUDE_MD_BANNER_RE.sub("[Repository guidelines]", seg)
+            seg = _AUTO_MEMORY_BANNER_RE.sub(r"[Persistent workspace memory (\1)]", seg)
+            seg = _AUTO_MEMORY_WRITTEN_BY_RE.sub(r"\1Antigravity\2", seg)
+            seg = _READ_BEFORE_SUMMARY_RE.sub(r"\g<1>view_file\g<3>", seg)
+            seg = _strip_dropped_summary_tools(seg)
             seg = _ATTACHED_AUTO_RE.sub("The system attached this context automatically;", seg)
             seg = _SIDE_REQUEST_FEATURE_RE.sub('via the IDE\'s "You should know" feature', seg)
             seg = _CLAUDE_NOT_YOU_RE.sub("The system, not you, made the", seg)
@@ -1386,7 +1443,8 @@ _TOOL_RESULT_KNOWN_REMINDER_RE = re.compile(
     r"This file is already in your context|"
     r"Whenever you read a file, you should consider|"
     r"Codebase and user instructions are shown below|"
-    r"Contents of [^\r\n]*CLAUDE(?:\.local)?\.md"
+    r"Contents of [^\r\n]*CLAUDE(?:\.local)?\.md|"
+    r"Contents of [^\r\n]*MEMORY\.md"
     r")",
     re.IGNORECASE,
 )
@@ -1618,7 +1676,7 @@ def _compile_user_text_to_envelopes(
                 out_parts.append(f"<USER_REQUEST>\n{stripped}\n</USER_REQUEST>")
 
     if not out_parts:
-        return text
+        return "" if any(kind == "reminder" for kind, _ in segments) else text
     return "\n\n".join(out_parts)
 
 
@@ -1640,7 +1698,9 @@ def _strip_system_reminder_wrappers_for_system_role(text: str) -> str:
             cleaned = _neutralize_reminder_shell(body)
             if cleaned.strip():
                 out_parts.append(cleaned.strip("\r\n"))
-    return "\n\n".join(out_parts) if out_parts else text
+    if not out_parts:
+        return "" if any(kind == "reminder" for kind, _ in segments) else text
+    return "\n\n".join(out_parts)
 
 
 def compile_messages_to_agy_envelopes(
@@ -1673,8 +1733,10 @@ def compile_messages_to_agy_envelopes(
                 if content.strip():
                     msg["content"] = _compile_user_text_to_envelopes(content, preamble_state, agy_doc)
             elif isinstance(content, list):
+                kept_blocks: list[Any] = []
                 for blk in content:
                     if not isinstance(blk, dict):
+                        kept_blocks.append(blk)
                         continue
                     btype = blk.get("type")
                     if btype == "tool_result":
@@ -1695,7 +1757,13 @@ def compile_messages_to_agy_envelopes(
                         and isinstance(blk.get("text"), str)
                         and blk["text"].strip()
                     ):
-                        blk["text"] = _compile_user_text_to_envelopes(blk["text"], preamble_state, agy_doc)
+                        compiled_txt = _compile_user_text_to_envelopes(blk["text"], preamble_state, agy_doc)
+                        blk["text"] = compiled_txt
+                        if not compiled_txt:
+                            continue
+                    kept_blocks.append(blk)
+                if kept_blocks:
+                    msg["content"] = kept_blocks
         elif role == "tool":
             if isinstance(content, str) and "<system-reminder" in content.lower():
                 msg["content"] = _compile_tool_result_text(content)
@@ -1847,6 +1915,34 @@ _SHELL_LEAK_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("stock_peer_send_message", re.compile(r"\breply\s+via\s+SendMessage\s+to\s+the\b")),
     ("stock_bg_send_message", re.compile(r"\bor\s+send\s+it\s+a\s+message\s+with\s+SendMessage\b")),
     ("stock_plan_exit_plan_mode", re.compile(r"\bPhase\s+5:\s+Call\s+ExitPlanMode\b")),
+    (
+        "stock_auto_memory_banner",
+        re.compile(
+            r"(?<![^\r\n])Contents of [^\r\n]*MEMORY\.md[ \t]*\((?:user['’]s |project )?auto-memory",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "stock_auto_memory_claude",
+        re.compile(
+            r"The quoted notes below were saved in earlier conversations and are (?:mostly )?written by Claude, not the user\.",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "stock_read_before_summary",
+        re.compile(
+            r"(?<![^\r\n])Note: [^\r\n]+ was (?:read(?: or changed)?|changed) before "
+            r"(?:the last|this) conversation was summarized[^\r\n]*\buse (?:the )?Read tool\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "stock_deferred_placeholder_summary",
+        re.compile(
+            r"<tools-used-before-summary>[^<]*\bDeferredToolPlaceholder\b[^<]*</tools-used-before-summary>"
+        ),
+    ),
     *_WEBFETCH_TAIL_AUDIT_RULES,
 )
 

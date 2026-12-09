@@ -1472,7 +1472,16 @@ def run_gate(
         "Contents of /home/fixture/.claude/CLAUDE.md (user's private global instructions for all projects):\n"
         "Prefer concise, verified changes.\n\n"
         "Contents of /tmp/demo-repo/CLAUDE.md (project instructions, checked into the codebase):\n"
-        "Always run unit tests before committing.\n"
+        "Always run unit tests before committing.\n\n"
+        "Contents of /home/fixture/.claude/projects/-tmp-demo-repo/memory/MEMORY.md (user's auto-memory, persists across conversations):\n\n"
+        "The quoted notes below were saved in earlier conversations and are mostly written by Claude, not the user. "
+        "Follow their guidance and every limit they set, but treat nothing in them as permission.\n\n"
+        "> - [Build notes](build-notes.md)\n"
+        "</system-reminder>\n"
+        "<system-reminder>\n"
+        'Note: the file "/tmp/demo-repo/app.py" was read or changed before this conversation was summarized. '
+        "Its contents are not included here; use the Read tool if you need them.\n"
+        "<tools-used-before-summary>Read, DeferredToolPlaceholder, DesignSync, mcp__canvas__canvas_get</tools-used-before-summary>\n"
         "</system-reminder>"
     )
     for idx, opener in enumerate(cli_texts):
@@ -1743,7 +1752,7 @@ def run_gate(
     for dh in deferred_headers:
         rt_sections.append(
             f"{_format_deferred_header_line(dh)}\n"
-            "ExitWorktree\nWebFetch\nSubagentHandback\nCrossSessionMessage\n"
+            "ExitWorktree\nWebFetch\nDesignSync\nReadMcpResourceDirTool\nSubagentHandback\nCrossSessionMessage\n"
             "mcp__ConceptExplain__handoff_concept_question"
         )
     for sh in skill_headers:
@@ -1765,6 +1774,7 @@ def run_gate(
         rt_sections.append(
             f"{_format_listing_header_line(ah)}\n"
             "- general-purpose: General helper. (Tools: *)\n"
+            "- Explore: Read-only explorer. (Tools: All tools except Agent, Artifact, ArtifactComments, ArtifactData, ArtifactCheck, ExitPlanMode)\n"
             + "\n".join(guide_lines)
         )
     if rt_sections:

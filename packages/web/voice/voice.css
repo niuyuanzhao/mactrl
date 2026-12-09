@@ -62,7 +62,7 @@
 .vc-root .vc-head-close:hover, .vc-root .vc-head-close:active,
 .vc-root .vc-head-btn:hover, .vc-root .vc-head-btn:active { background: var(--vc-btn-hover); color: var(--vc-fg); }
 .vc-root .vc-head-btn.on { background: var(--vc-warn-bg); color: var(--vc-warn); }
-.vc-root .vc-title-wrap { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 0 1 auto; }
+.vc-root .vc-title-wrap { display: flex; align-items: center; gap: 8px; flex: 0 0 auto; }
 .vc-root .vc-title { font-size: 13px; font-weight: 600; white-space: nowrap; user-select: none; -webkit-user-select: none; }
 .vc-root .vc-conn, .vc-root .vc-badge {
   display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 999px;
@@ -98,7 +98,8 @@
   height: var(--ctl-h); padding: 0 10px; border: 0; border-right: 1px solid var(--vc-line); border-radius: 0;
   background: transparent; color: var(--vc-dim); font-size: 12px; cursor: pointer; white-space: nowrap; flex: 0 0 auto;
 }
-.vc-root .vc-seg button:last-child { border-right: 0; }
+.vc-root .vc-seg button:first-child { border-radius: var(--ctl-r) 0 0 var(--ctl-r); }
+.vc-root .vc-seg button:last-child { border-right: 0; border-radius: 0 var(--ctl-r) var(--ctl-r) 0; }
 .vc-root .vc-seg button:hover { color: var(--vc-fg); background: var(--vc-panel); }
 .vc-root .vc-seg button.on { background: var(--vc-accent); color: var(--vc-on-accent); font-weight: 600; }
 
@@ -275,15 +276,22 @@
 }
 .vc-root .vc-text-send:disabled { opacity: 0.45; cursor: default; }
 
-/* Phones and coarse pointers: flush 44px bar, 44px controls, no sideways scroll, no iOS input zoom */
+/* Phones and coarse pointers: flush 44px scrollable header, --ctl-lg (44/10) buttons, no iOS input zoom */
 @media (max-width: 820px), (pointer: coarse) {
   .vc-root .vc-head {
-    --ctl-h: min(36px, calc(var(--phh, 44px) - 8px));
-    --ctl-r: 8px;
+    --ctl-h: var(--ctl-lg-h, 44px);
+    --ctl-r: var(--ctl-lg-r, 10px);
     height: var(--phh, 44px); min-height: var(--phh, 44px); flex: 0 0 var(--phh, 44px);
-    padding: 0 6px; gap: 6px;
+    padding: 0 8px; gap: 6px;
+    overflow-x: auto; overflow-y: hidden; touch-action: pan-x;
   }
-  .vc-root .vc-head-close, .vc-root .vc-head-btn { min-width: var(--ctl-h); }
+  .vc-root .vc-head-close, .vc-root .vc-head-btn {
+    --ctl-h: var(--ctl-lg-h, 44px);
+    --ctl-r: var(--ctl-lg-r, 10px);
+    min-width: var(--ctl-lg-h, 44px);
+    height: var(--ctl-lg-h, 44px);
+    border-radius: var(--ctl-lg-r, 10px);
+  }
   .vc-root .vc-bar { padding: 8px 10px; gap: 8px; }
   .vc-root .vc-seg-group { width: 100%; justify-content: space-between; }
   .vc-root .vc-seg { --ctl-h: var(--ctl-lg-h, 44px); --ctl-r: var(--ctl-lg-r, 10px); flex: 1 1 auto; }

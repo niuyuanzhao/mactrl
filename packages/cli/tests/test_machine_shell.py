@@ -66,7 +66,8 @@ def test_zsh_phase_writes_stubs_and_assets(env):
 def test_non_interactive_zsh_gets_local_bin_first_and_the_update_function(env):
     shell.run_zsh_phase(env["profile"], dry_run=False, runner=FakeRunner())
     root = env["tmp"] / "state" / "machine" / "shell"
-    for name in ("env.zsh", "loader.zsh", "settings.zsh", "aliases.zsh"):
+    for name in ("env.zsh", "loader.zsh", "settings.zsh", "aliases.zsh",
+                 "completions/_mactrl", "completions/_update"):
         assert subprocess.run(["zsh", "-n", str(root / name)]).returncode == 0
     script = 'print -r -- $path[1]; whence -w update brew mp_personal; print -r -- $MACTRL_PROFILE'
     probe = subprocess.run(["/bin/zsh", "-c", script], env={"HOME": str(env["home"]), "PATH": "/usr/bin:/bin"},
@@ -154,4 +155,66 @@ def test_zshenv_exports_profile_dir_vars_and_calls_ensure_local_on_functions(env
     assert f"export MACTRL_STATE_DIR={env['tmp'] / 'state'}" in zshenv
     assert f"export MACTRL_CACHE_DIR={env['tmp'] / 'cache'}" in zshenv
     assert f"export MACTRL_CONFIG_DIR={env['profile_file'].parent}" in zshenv
+
+
+def test_python_module_entrypoint_uses_mactrl_prog_name_and_zsh_completion() -> None:
+    import sys
+
+    src_roots = [
+        str(Path(__file__).resolve().parents[1] / "src"),
+        str(Path(__file__).resolve().parents[2] / "core" / "src"),
+        str(Path(__file__).resolve().parents[2] / "host" / "src"),
+    ]
+    base_env = {**os.environ, "PYTHONPATH": os.pathsep.join(src_roots)}
+    help_run = subprocess.run(
+        [sys.executable, "-m", "mpcli", "--help"],
+        env=base_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert help_run.returncode == 0, help_run.stderr
+    assert "Usage: mactrl" in help_run.stdout
+    assert "Usage: python -m mpcli" not in help_run.stdout
+
+    comp_run = subprocess.run(
+        [sys.executable, "-m", "mpcli"],
+        env={
+            **base_env,
+            "_TYPER_COMPLETE_ARGS": "mactrl brew-pr",
+            "_MACTRL_COMPLETE": "complete_zsh",
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert comp_run.returncode == 0, comp_run.stderr
+    assert comp_run.stdout.startswith("_arguments ")
+    assert "brew-prune-leaves" in comp_run.stdout
+    assert "Usage:" not in comp_run.stdout
+
+
+@pytest.mark.skipif(shutil.which("zsh") is None, reason="zsh is required")
+def test_mactrl_completion_guards_eval_against_non_completion_output(tmp_path: Path) -> None:
+    comp_file = Path(__file__).resolve().parents[1] / "src" / "mpcli" / "assets" / "zsh" / "completions" / "_mactrl"
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_mactrl = fake_bin / "mactrl"
+    fake_mactrl.write_text("#!/bin/sh\necho 'Usage: broken else brew.'\n")
+    fake_mactrl.chmod(0o755)
+    probe = subprocess.run(
+        [
+            "/bin/zsh",
+            "-c",
+            f'path=({fake_bin} /usr/bin /bin); words=(mactrl brew-pr); CURRENT=2; '
+            f'_arguments() {{ print -r -- "BAD:$*"; }}; source "{comp_file}"',
+        ],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert probe.returncode == 0, probe.stderr
+    assert probe.stderr == ""
+    assert probe.stdout == ""
+
 

@@ -31,12 +31,10 @@ _update() {
             fi
             names=(${(f)"$(command mactrl completion-data legacy-names 2>/dev/null)"})
             if (( ${names[(Ie)$words[2]]} )); then
-                words=(mactrl "${(@)words[2,-1]}")
-                (( CURRENT-- ))
+                words[1]=mactrl
                 (( $+functions[_mactrl] )) && _mactrl
             elif (( $+functions[_brew] )); then
-                words=(brew "${(@)words[2,-1]}")
-                (( CURRENT-- ))
+                words[1]=brew
                 _brew
             fi
             ;;

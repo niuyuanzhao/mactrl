@@ -8,11 +8,11 @@ from .main import app
 
 
 def main(argv: Sequence[str] | None = None) -> None:
-    """Invoke the macctl Typer CLI application."""
+    """Invoke the mactrl Typer CLI application."""
     if argv is None:
-        app()
+        app(prog_name="mactrl")
     else:
-        app(args=list(argv))
+        app(args=list(argv), prog_name="mactrl")
 
 
 if __name__ == "__main__":

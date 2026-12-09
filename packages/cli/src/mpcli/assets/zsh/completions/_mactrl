@@ -1,3 +1,11 @@
 #compdef mactrl
 # Typer's completion protocol: mactrl computes the candidates for the current words.
-eval $(env _TYPER_COMPLETE_ARGS="${words[1,$CURRENT]}" _MACTRL_COMPLETE=complete_zsh mactrl)
+_mactrl() {
+    local _out
+    _out="$(env _TYPER_COMPLETE_ARGS="${words[1,$CURRENT]}" _MACTRL_COMPLETE=complete_zsh mactrl 2>/dev/null)" || return 0
+    if [[ "$_out" == "_files" || "$_out" == _arguments\ * ]]; then
+        eval "$_out"
+    fi
+}
+
+_mactrl "$@"

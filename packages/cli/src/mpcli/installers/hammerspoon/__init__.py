@@ -137,7 +137,7 @@ def run_hammerspoon_phase(profile: Any, *, dry_run: bool, runner: Any = None) ->
 
 
 def register_commands(app: typer.Typer) -> None:
-    """Add the `hammerspoon` command."""
+    """Register hidden legacy flat alias `hammerspoon` (canonical command: `mactrl shell hammerspoon`)."""
     register_phase_command(
-        app, "hammerspoon", run_hammerspoon_phase, help_text="Install the Hammerspoon loader stub."
+        app, "hammerspoon", run_hammerspoon_phase, help_text="Install the Hammerspoon loader stub.", hidden=True
     )

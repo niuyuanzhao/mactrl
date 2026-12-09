@@ -176,22 +176,44 @@ def test_python_module_entrypoint_uses_mactrl_prog_name_and_zsh_completion() -> 
     assert help_run.returncode == 0, help_run.stderr
     assert "Usage: mactrl" in help_run.stdout
     assert "Usage: python -m mpcli" not in help_run.stdout
+    # Top-level help keeps `update` and clean domain groups (`brew`, `plugin`, `shell`, `host`)
+    # without legacy migration commands or flat internal cleanup steps.
+    for visible in ("update", "sync", "brew", "plugin", "shell", "host"):
+        assert visible in help_run.stdout
+    for hidden_or_removed in ("migrate-legacy-state", "unquarantine", "prune-cask-installers", "brew-prune-leaves"):
+        assert hidden_or_removed not in help_run.stdout
 
-    comp_run = subprocess.run(
+    comp_top = subprocess.run(
         [sys.executable, "-m", "mpcli"],
         env={
             **base_env,
-            "_TYPER_COMPLETE_ARGS": "mactrl brew-pr",
+            "_TYPER_COMPLETE_ARGS": "mactrl up",
             "_MACTRL_COMPLETE": "complete_zsh",
         },
         capture_output=True,
         text=True,
         timeout=30,
     )
-    assert comp_run.returncode == 0, comp_run.stderr
-    assert comp_run.stdout.startswith("_arguments ")
-    assert "brew-prune-leaves" in comp_run.stdout
-    assert "Usage:" not in comp_run.stdout
+    assert comp_top.returncode == 0, comp_top.stderr
+    assert comp_top.stdout.startswith("_arguments ")
+    assert "update" in comp_top.stdout
+    assert "Usage:" not in comp_top.stdout
+
+    comp_brew = subprocess.run(
+        [sys.executable, "-m", "mpcli"],
+        env={
+            **base_env,
+            "_TYPER_COMPLETE_ARGS": "mactrl brew pr",
+            "_MACTRL_COMPLETE": "complete_zsh",
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert comp_brew.returncode == 0, comp_brew.stderr
+    assert comp_brew.stdout.startswith("_arguments ")
+    assert "prune-leaves" in comp_brew.stdout
+    assert "Usage:" not in comp_brew.stdout
 
 
 @pytest.mark.skipif(shutil.which("zsh") is None, reason="zsh is required")

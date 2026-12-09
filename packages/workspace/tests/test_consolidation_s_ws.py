@@ -48,7 +48,6 @@ from mpworkspace.proxy.code_owner import CodeOwnerService
 from mpworkspace.proxy.gate import _check_embed_only, _check_subport_fetch_metadata
 from mpworkspace.proxy.settings import SubPortProxySpec
 from mpworkspace.reading import ReadingService
-from mpworkspace.reading_migrate import migrate_legacy_reading
 
 
 def _ok_proc(argv: Any, payload: bytes) -> ProcessResult:
@@ -305,94 +304,6 @@ def test_s15_migrate_legacy_hosts_file_and_seeding(tmp_path: Path) -> None:
     assert HostsService(HostsSettings(hosts_file=target), mux_dir=tmp_path / "mux").load_hosts() == [
         {"alias": "custom-only", "label": "Mine"}
     ]
-
-
-# --- S-19: reading_migrate read_ptr -> preview_open seeding and sha256 doc_key ---
-
-
-_LEGACY_DDL = (
-    "CREATE TABLE read_pos (rel TEXT PRIMARY KEY, v TEXT, t INTEGER, h TEXT)",
-    "CREATE TABLE read_ptr (k TEXT PRIMARY KEY, v TEXT, t INTEGER)",
-    "CREATE TABLE preview_open (id TEXT PRIMARY KEY, rel TEXT UNIQUE NOT NULL, name TEXT NOT NULL, "
-    "abs INTEGER NOT NULL DEFAULT 0, ord INTEGER NOT NULL, rev INTEGER NOT NULL DEFAULT 1, "
-    "closed INTEGER NOT NULL DEFAULT 0, opened_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)",
-    "CREATE TABLE preview_open_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)",
-)
-
-
-def test_s19_reading_migrate_seeds_preview_open_from_read_ptr_and_links_sha256_doc_key(tmp_path: Path) -> None:
-    """S-19: (a) read_ptr-only DB seeds preview_open; (b) hashed read_pos links tab doc_key so read_pos joins."""
-    # Case (a): read_ptr only, no preview_open rows, no migrated_ptr marker.
-    cfg_a = _config(tmp_path / "case_a")
-    paper_a = cfg_a.docs_root / "paper.pdf"
-    paper_a.write_bytes(b"%PDF-1.7 paper-a")
-    digest_a = hashlib.sha256(paper_a.read_bytes()).hexdigest()
-    legacy_a = tmp_path / "case_a" / "tr.db"
-    conn = sqlite3.connect(legacy_a)
-    try:
-        for stmt in _LEGACY_DDL:
-            conn.execute(stmt)
-        with conn:
-            conn.execute("INSERT INTO read_pos VALUES (?, ?, ?, ?)", ("paper.pdf", '{"page": 4}', 2000, digest_a))
-            conn.execute(
-                "INSERT INTO read_ptr VALUES ('last', ?, 2500)",
-                (json.dumps({"rel": "paper.pdf", "name": "Paper A"}),),
-            )
-    finally:
-        conn.close()
-
-    res_a = migrate_legacy_reading(legacy_a, cfg_a)
-    assert res_a["preview_open"]["imported"] == 1
-
-    async def check_a() -> None:
-        svc = ReadingService(cfg_a)
-        try:
-            listed = await svc.list_open()
-            assert len(listed["items"]) == 1
-            item = listed["items"][0]
-            assert item["rel"] == "paper.pdf"
-            assert item["name"] == "Paper A"
-            assert item["doc_key"] == f"sha256:{digest_a}"
-            assert item["read_pos"] == {"pos": {"page": 4}, "t": 2000, "ver": None}
-        finally:
-            svc.close()
-
-    asyncio.run(check_a())
-
-    # Case (b): preview_open populated + hashed read_pos -> tab doc_key resolves to sha256:<hex>.
-    cfg_b = _config(tmp_path / "case_b")
-    paper_b = cfg_b.docs_root / "notes.pdf"
-    paper_b.write_bytes(b"%PDF-1.7 notes-b")
-    digest_b = hashlib.sha256(paper_b.read_bytes()).hexdigest()
-    legacy_b = tmp_path / "case_b" / "tr.db"
-    conn = sqlite3.connect(legacy_b)
-    try:
-        for stmt in _LEGACY_DDL:
-            conn.execute(stmt)
-        with conn:
-            conn.execute("INSERT INTO read_pos VALUES (?, ?, ?, ?)", ("notes.pdf", '{"page": 9}', 3000, digest_b))
-            conn.execute(
-                "INSERT INTO preview_open VALUES (?, ?, ?, 0, 1, 2, 0, 1000, 1500)",
-                (hashlib.sha256(b"notes.pdf").hexdigest()[:16], "notes.pdf", "Notes B"),
-            )
-            conn.execute("INSERT INTO preview_open_meta VALUES ('migrated_ptr', '1')")
-    finally:
-        conn.close()
-
-    migrate_legacy_reading(legacy_b, cfg_b)
-
-    async def check_b() -> None:
-        svc = ReadingService(cfg_b)
-        try:
-            listed = await svc.list_open()
-            assert len(listed["items"]) == 1
-            item = listed["items"][0]
-            assert item["doc_key"] == f"sha256:{digest_b}"
-            assert item["read_pos"] == {"pos": {"page": 9}, "t": 3000, "ver": None}
-        finally:
-            svc.close()
-
-    asyncio.run(check_b())
 
 
 # --- S-20: gcp_credits default discovery & dedicated hydrating thread (no SF_DATALESS refusal) ---

@@ -10,7 +10,7 @@ import pytest
 from typer.testing import CliRunner
 
 from machine_fakes import FakeRunner, make_profile, result
-from mpcli import brew, migrate, shell
+from mpcli import brew, shell
 from mpcli.main import app, run_doctor, run_plan
 from mpcli.manifest import PackageListAdapter, active_packages, build_adapters, load_profile
 from mpcli.toolchains import node, python
@@ -42,24 +42,6 @@ def test_console_scripts_repoint_only_manifest_owned_links_and_leave_unlisted_uv
     assert os.readlink(user_bin / "jupyter") == str(new_bin / "jupyter")
     # Pre-existing symlink under uv_root not listed in the manifest is preserved untouched.
     assert os.readlink(user_bin / "custom-uv") == str(old_bin / "custom-uv")
-
-
-def test_legacy_console_manifest_is_merged_not_replaced(tmp_path, monkeypatch):
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    legacy = tmp_path / "home" / ".local" / "share" / "macosconfigs"
-    legacy.mkdir(parents=True)
-    (legacy / "python-console-scripts.txt").write_text("jupyter\nhf\n")
-    state = tmp_path / "state" / "machine"
-    state.mkdir(parents=True)
-    (state / "python-console-scripts.txt").write_text("hf\nipython\n")
-    profile = make_profile(tmp_path)
-    dry = migrate.migrate_legacy_state(profile, dry_run=True)
-    assert dry.actions == ("console-script manifest: add jupyter",)
-    assert (state / "python-console-scripts.txt").read_text() == "hf\nipython\n"
-    migrate.migrate_legacy_state(profile, dry_run=False)
-    assert (state / "python-console-scripts.txt").read_text() == "hf\nipython\njupyter\n"
-    assert (legacy / "python-console-scripts.txt").read_text() == "jupyter\nhf\n"
-    assert migrate.migrate_legacy_state(profile, dry_run=False).actions[:1] == ()
 
 
 @pytest.mark.parametrize("argv", [["doctor"], ["outdated", "--json"]])

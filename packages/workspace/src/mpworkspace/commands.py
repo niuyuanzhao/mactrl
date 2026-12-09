@@ -770,19 +770,6 @@ def run_regression_suites(
     return 1 if failures else 0
 
 
-def _migrate_reading(spec: ServiceSpec, argv: Sequence[str], out: TextIO) -> int:
-    """Import legacy reading state into the declared service's state dir (idempotent, read-only source)."""
-    from mpworkspace.reading_migrate import main as migrate_main
-
-    roots = {flag: service_flag(spec, flag) for flag in ("docs-root", "state-dir", "cache-dir")}
-    missing = [flag for flag, value in roots.items() if not value]
-    if missing:
-        out.write(f"The workspace service declares no {', '.join('--' + m for m in missing)}.\n")
-        return 1
-    flags = [f"--{flag}={os.path.expanduser(value)}" for flag, value in roots.items()]
-    return migrate_main([*flags, *argv])
-
-
 def _extract_profile_flag(argv: Sequence[str]) -> tuple[str | None, list[str]]:
     """Strip ``--profile PATH`` / ``--profile=PATH`` from argv and return (profile_path, remaining_args)."""
     profile_path: str | None = None
@@ -834,14 +821,13 @@ _HELP_FLAGS = frozenset({"-h", "--help"})
 _VERB_USAGE: dict[str, str] = {
     "": (
         "Usage: workspace-ctl workspace [--profile PATH] "
-        "[passwd | status | restart | serve | vendor | migrate-reading | uninstall | lean | test | codeserver | ios-voice]\n"
+        "[passwd | status | restart | serve | vendor | uninstall | lean | test | codeserver | ios-voice]\n"
     ),
     "status": "Usage: workspace-ctl workspace [--profile PATH] status\n",
     "restart": "Usage: workspace-ctl workspace [--profile PATH] restart\n",
     "uninstall": "Usage: workspace-ctl workspace [--profile PATH] uninstall\n",
     "serve": "Usage: workspace-ctl workspace [--profile PATH] serve [TAILSCALE_BIN]\n",
     "vendor": "Usage: workspace-ctl workspace vendor <path/to/sync-web-vendor.mjs> [args...]\n",
-    "migrate-reading": "Usage: workspace-ctl workspace [--profile PATH] migrate-reading --legacy-db PATH [--dry-run]\n",
     "passwd": "Usage: workspace-ctl workspace [--profile PATH] passwd [--password-stdin]\n",
     "lean": "Usage: workspace-ctl workspace [--profile PATH] lean [TAG]\n",
     "test": "Usage: workspace-ctl workspace test --source <platform checkout directory> [--python <interpreter>]\n",
@@ -1067,11 +1053,6 @@ def macctl_command(
         return _serve(spec, rest, runner, stream)
     if verb == "vendor":
         return _vendor(rest, runner, stream)
-    if verb == "migrate-reading":
-        try:
-            return _migrate_reading(spec, rest, stream)
-        except SystemExit as exc:
-            return int(exc.code) if isinstance(exc.code, int) else 2
     if verb == "uninstall":
         return _uninstall(spec, runner, stream)
     password = service_flag(spec, "password-file")

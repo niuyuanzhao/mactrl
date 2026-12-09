@@ -399,13 +399,6 @@ commands:
     env:
       MPCLAUDE_SETTINGS: "{vars.claude_settings}"
       MACTRL_STATE_DIR: "{state_dir}"
-  claude-migrate-legacy:
-    argv: [mpclaude-setup, migrate-legacy]
-    when_installed: mpclaude-setup
-    description: Migrate legacy Claude Code state into platform state dir
-    env:
-      MPCLAUDE_SETTINGS: "{vars.claude_settings}"
-      MACTRL_STATE_DIR: "{state_dir}"
   claude-respawn:
     argv: [claude-session-supervisor, respawn]
     when_installed: claude-session-supervisor
@@ -435,8 +428,6 @@ cli:
     - name: model-drift
       entrypoint: mpclaude.commands:macctl_command
     - name: claude-status
-      entrypoint: mpclaude.commands:macctl_command
-    - name: claude-migrate-legacy
       entrypoint: mpclaude.commands:macctl_command
     - name: claude-respawn
       entrypoint: mpclaude.commands:macctl_command

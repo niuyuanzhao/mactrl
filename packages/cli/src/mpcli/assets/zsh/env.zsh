@@ -25,7 +25,7 @@ update() {
 brew() {
     case "${1:-}" in
         install|uninstall|tap|untap)
-            command mactrl "$@"
+            command mactrl brew "$@"
             ;;
         *)
             command brew "$@"

@@ -281,32 +281,6 @@ def test_unmanaged_pake_audit_finds_unrecorded_and_system_copies(tmp_path):
     ]
 
 
-def test_legacy_receipts_and_pake_signatures_import_without_rebuilds(tmp_path, monkeypatch):
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    legacy = tmp_path / "legacy"
-    app = pake.PakeApp("Docs", "http://127.0.0.1:1/", "data:image/png;base64,AAAA", "--width 1280")
-    legacy_sig = subprocess.run(["/bin/sh", "-c", 'printf "%s\\n" "$@" | shasum -a 256 | cut -d" " -f1', "sh",
-                                 app.name, app.url, app.icon, app.flags, "rustc 1", "pake 3"],
-                                capture_output=True, text=True, check=True).stdout.strip()
-    assert legacy_sig == pake.signature(app, "rustc 1", "pake 3")
-    (legacy / "pake-apps").mkdir(parents=True)
-    (legacy / "pake-apps" / "Docs.sig").write_text(f"managed-by=pake-sync\nsig={legacy_sig}\nname=Docs\nurl={app.url}\n")
-    (legacy / "github-apps").mkdir()
-    (legacy / "github-apps" / "texstudio.state").write_text("path=/Applications/texstudio.app\nversion=4.9\nbundle_id=org.x\n")
-    profile = PlatformProfile(state_dir=str(tmp_path / "state"), cache_dir=str(tmp_path / "cache"))
-    actions = apps.import_legacy_state(profile, legacy)
-    assert len(actions) == 2 and (legacy / "pake-apps" / "Docs.sig").exists()
-    state = tmp_path / "state" / "machine"
-    receipt = json.loads((state / "github-apps" / "texstudio.json").read_text())
-    assert receipt == {"path": "/Applications/texstudio.app", "version": "4.9", "bundle_id": "org.x"}
-    apps_dir = tmp_path / "home" / "Applications"
-    (apps_dir / "Docs.app").mkdir(parents=True)
-    builder = pake.PakeBuilder(apps_dir=apps_dir, state_dir=state / "pake-apps", work_root=tmp_path / "w",
-                               pake="/fake/pake", runner=lambda *a, **k: pytest.fail("no rebuild"))
-    assert not builder.needs_build(app, legacy_sig)
-    assert apps.import_legacy_state(profile, legacy) == []
-
-
 class FakeFonts:
     def __init__(self, registered, unreadable=()):
         self.registry = set(registered)

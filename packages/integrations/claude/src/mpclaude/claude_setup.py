@@ -26,7 +26,7 @@ from pathlib import Path
 from mpcore.fs import _lock_path_for, file_lock, read_plist_dict, write_file_locked
 from mpcore.process import run_argv
 
-from . import explain_hook, migrate_legacy as legacy_migration
+from . import explain_hook
 from .claude_profile import (
     DEFAULT_GATEWAY_URL,
     DEFAULT_WORKSPACE_URL,
@@ -760,31 +760,6 @@ def _cmd_yolonot(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_migrate_legacy(args: argparse.Namespace) -> int:
-    report = legacy_migration.migrate_legacy(
-        home=Path(args.home) if args.home else None,
-        legacy_root=Path(args.legacy_root) if args.legacy_root else None,
-        target_state_dir=Path(args.state_dir) if args.state_dir else None,
-        dry_run=args.dry_run,
-    )
-    if args.json:
-        print(json.dumps({
-            "dry_run": report.dry_run,
-            "copied": list(report.copied),
-            "skipped_existing": list(report.skipped_existing),
-            "missing_sources": list(report.missing_sources),
-        }, ensure_ascii=False, indent=2))
-        return 0
-    verb = "Would copy" if report.dry_run else "Copied"
-    for item in report.copied:
-        print(f"{verb}: {item}")
-    for item in report.skipped_existing:
-        print(f"Kept existing: {item}")
-    if not report.copied:
-        print("Legacy cutover migration: nothing to copy.")
-    return 0
-
-
 def _add_settings_flags(cmd: argparse.ArgumentParser, *, include_filter: bool = True) -> None:
     cmd.add_argument("--settings", help="settings.json path (default: $CLAUDE_CONFIG_DIR or ~/.claude)")
     cmd.add_argument("--integration-settings", help="path to integration.yaml (default: $MPCLAUDE_SETTINGS)")
@@ -855,13 +830,6 @@ def _build_parser() -> argparse.ArgumentParser:
     tools.add_argument("--dest", help="destination path (default ~/.config/mpclaude/claude-select-tools.txt)")
     tools.add_argument("--integration-settings", help="path to integration.yaml (default: $MPCLAUDE_SETTINGS)")
     tools.add_argument("--check", action="store_true")
-
-    mig = sub.add_parser("migrate-legacy")
-    mig.add_argument("--legacy-root", help="optional path to the frozen legacy repository")
-    mig.add_argument("--home", help="home directory override (tests)")
-    mig.add_argument("--state-dir", help="mpclaude state dir override (tests)")
-    mig.add_argument("--dry-run", action="store_true", help="report what would be copied without writing")
-    mig.add_argument("--json", action="store_true")
     return parser
 
 
@@ -884,8 +852,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_manage(args)
         if args.command == "yolonot":
             return _cmd_yolonot(args)
-        if args.command == "migrate-legacy":
-            return _cmd_migrate_legacy(args)
         if args.command == "status":
             return _cmd_status(args)
         return _cmd_apply(args, uninstall=args.command == "remove")

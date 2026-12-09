@@ -9,8 +9,7 @@ Supports:
   - ``mactrl-docker --config <stacks.yaml> <subcommand> [args...]`` for all container commands
     (``up``, ``down``, ``upgrade``, ``cleanup``, ``build``, ``pull``, ``ps``, ``logs``,
     ``doctor``, ``list``, ``locks``, ``unlock``, ``config``, ``install``, ``up-service``,
-    ``sync-secrets``, ``frontdoor-recover``, ``bootstrap``, ``deploy-*``, ``legacy-shutdown``,
-    ``migrate-legacy-data``).
+    ``sync-secrets``, ``frontdoor-recover``, ``bootstrap``, ``deploy-*``).
 """
 
 from __future__ import annotations

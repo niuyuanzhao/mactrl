@@ -118,7 +118,9 @@ def sync_command(ctx: typer.Context, profile: Path, *, dry_run: bool = False, on
 
 
 def _all_names(app: typer.Typer) -> list[str]:
-    return sorted(info.name for info in app.registered_commands if info.name)
+    names = [info.name for info in app.registered_commands if info.name]
+    names.extend(info.name for info in app.registered_groups if info.name)
+    return sorted(set(names))
 
 
 def _forward(app: typer.Typer, ctx: typer.Context, argv: list[str]) -> int:
@@ -201,87 +203,170 @@ def _phase_availability(spec: PhaseSpec | ExternalPhaseSpec, profile: PlatformPr
     return available, " ".join(argv)
 
 
-def _register_brew(app: typer.Typer) -> None:
-    for action in ("install", "uninstall", "tap", "untap"):
-        def make(action: str):
-            def callback(
-                ctx: typer.Context,
-                profile: OptionalProfilePath = None,
-                config_dir: ConfigDirOption = None,
-            ) -> None:
-                target = resolve_profile_arg(profile, config_dir)
-                loaded = load_or_exit(target)
-                typer.echo(f"brew {action} {' '.join(ctx.args)}".rstrip())
-                try:
-                    code = brew.register(loaded, action, list(ctx.args), runner=runner_from(ctx))
-                except (brew.BrewError, ManifestError, MachineConfigError) as exc:
-                    fail(str(exc), code=1)
-                if code == 0:
-                    typer.echo("Done and updated leaf entries in the Homebrew declaration.")
-                raise typer.Exit(code)
-            callback.__doc__ = f"brew {action}, then update only explicit leaf entries in homebrew.toml."
-            return callback
-        app.command(action, context_settings=PASSTHROUGH)(make(action))
+class _BrewGroup(typer.core.TyperGroup):
+    """Homebrew group: leaf-mutating subcommands plus transparent passthrough for all other brew verbs."""
 
-    @app.command("brew-prune-leaves")
-    def _brew_prune_leaves(
-        ctx: typer.Context,
-        profile: OptionalProfilePath = None,
-        config_dir: ConfigDirOption = None,
-        apply_changes: Annotated[bool, typer.Option("--apply", help="Rewrite homebrew.toml after pruning.")] = False,
-        drop_plugin_duplicates: Annotated[
-            bool,
-            typer.Option("--drop-plugin-duplicates", help="Also drop items already provided by active plugins."),
-        ] = False,
-        json_output: JsonFlag = False,
-    ) -> None:
-        """Audit (or with --apply, prune) transitive formulae from a legacy homebrew.toml."""
-        target = resolve_profile_arg(profile, config_dir, json_output=json_output)
-        loaded = load_or_exit(target, json_output=json_output)
-        try:
-            report = brew.audit_leaf_declaration(
-                loaded,
-                apply=apply_changes,
-                drop_plugin_duplicates=drop_plugin_duplicates,
-                runner=runner_from(ctx),
-            )
-        except (brew.BrewError, ManifestError, MachineConfigError, ValueError) as exc:
-            fail(str(exc), json_output=json_output, code=1)
-        if json_output:
-            typer.echo(json.dumps(report))
-            return
-        typer.echo(
-            f"Homebrew leaves audit ({report['declaration']}): "
-            f"{report['before_formulae']} -> {report['after_formulae']} formulae "
-            f"({len(report['transitive_formulae'])} transitive)."
+    def resolve_command(self, ctx: Any, args: list[str]) -> tuple[str | None, Any, list[str]]:
+        cmd_name = args[0] if args else None
+        if cmd_name is not None and cmd_name in self.commands:
+            return super().resolve_command(ctx, args)
+        if cmd_name is not None and cmd_name not in ("--help", "-h"):
+            return "_passthrough", self.commands["_passthrough"], args
+        return super().resolve_command(ctx, args)
+
+
+def _format_brew_item_with_owners(name: str, required_by: dict[str, list[str]]) -> str:
+    owners = required_by.get(name) or []
+    return f"{name} (required by {', '.join(owners)})" if owners else name
+
+
+def _run_prune_leaves_cli(
+    ctx: typer.Context,
+    *,
+    profile: Path | None,
+    config_dir: Path | None,
+    apply_changes: bool,
+    strict_leaves: bool,
+    drop_plugin_duplicates: bool,
+    json_output: bool,
+) -> None:
+    target = resolve_profile_arg(profile, config_dir, json_output=json_output)
+    loaded = load_or_exit(target, json_output=json_output)
+    try:
+        report = brew.audit_leaf_declaration(
+            loaded,
+            apply=apply_changes,
+            drop_plugin_duplicates=drop_plugin_duplicates,
+            strict_leaves=strict_leaves,
+            runner=runner_from(ctx),
         )
-        if report["transitive_formulae"]:
-            typer.echo("  transitive formulae: " + ", ".join(report["transitive_formulae"]))
-        dups = report["duplicated_by_plugins"]
-        for label in ("taps", "formulae", "casks"):
-            if dups[label]:
-                typer.echo(f"  overlapping active plugins ({label}): " + ", ".join(dups[label]))
-        if report["applied"]:
-            typer.echo("Applied pruned leaf declaration.")
-        elif report["changed"]:
-            typer.echo("Dry run only; pass --apply to write homebrew.toml.")
+    except (brew.BrewError, ManifestError, MachineConfigError, ValueError) as exc:
+        fail(str(exc), json_output=json_output, code=1)
+    if json_output:
+        typer.echo(json.dumps(report))
+        return
+    required_by: dict[str, list[str]] = report.get("required_by") or {}
+    typer.echo(
+        f"Homebrew leaves audit ({report['declaration']}): "
+        f"{report['before_formulae']} -> {report['after_formulae']} formulae "
+        f"({len(report['transitive_formulae'])} transitive)."
+    )
+    if report["transitive_formulae"]:
+        typer.echo(
+            "  transitive formulae: "
+            + ", ".join(_format_brew_item_with_owners(n, required_by) for n in report["transitive_formulae"])
+        )
+    covered = report.get("covered_by_dependents") or []
+    if covered:
+        note = "pruned via --strict-leaves" if strict_leaves else "kept, installed on request; pass --strict-leaves to prune"
+        typer.echo(
+            f"  requested formulae covered by dependents ({note}): "
+            + ", ".join(_format_brew_item_with_owners(n, required_by) for n in covered)
+        )
+    dups = report["duplicated_by_plugins"]
+    for label in ("taps", "formulae", "casks"):
+        if dups[label]:
+            typer.echo(f"  overlapping active plugins ({label}): " + ", ".join(dups[label]))
+    if report["applied"]:
+        typer.echo("Applied pruned leaf declaration.")
+    elif report["changed"]:
+        typer.echo("Dry run only; pass --apply to write homebrew.toml.")
 
-    @app.command("sync-vscode")
-    def _sync_vscode(
-        ctx: typer.Context,
-        profile: OptionalProfilePath = None,
-        config_dir: ConfigDirOption = None,
-    ) -> None:
-        """Record installed VS Code extensions into the Homebrew declaration."""
-        target = resolve_profile_arg(profile, config_dir)
-        loaded = load_or_exit(target)
-        try:
-            count = brew.sync_vscode(loaded, runner=runner_from(ctx))
-        except (brew.BrewError, ManifestError, MachineConfigError) as exc:
-            fail(str(exc), code=1)
-        typer.echo(f"VS Code extensions recorded: {count}.")
 
-    # Optional cleanups always exit 0 (legacy contract); what could not be done is printed.
+def _register_brew(app: typer.Typer) -> None:
+    brew_app = typer.Typer(
+        name="brew",
+        cls=_BrewGroup,
+        no_args_is_help=True,
+        context_settings={**PASSTHROUGH, "allow_interspersed_args": False},
+        help="Manage Homebrew leaf declarations (install/uninstall/tap/untap/prune-leaves/sync-vscode); other verbs pass through.",
+    )
+
+    def _make_leaf_mutator(action: str):
+        def callback(
+            ctx: typer.Context,
+            profile: OptionalProfilePath = None,
+            config_dir: ConfigDirOption = None,
+        ) -> None:
+            target = resolve_profile_arg(profile, config_dir)
+            loaded = load_or_exit(target)
+            typer.echo(f"brew {action} {' '.join(ctx.args)}".rstrip())
+            try:
+                code = brew.register(loaded, action, list(ctx.args), runner=runner_from(ctx))
+            except (brew.BrewError, ManifestError, MachineConfigError) as exc:
+                fail(str(exc), code=1)
+            if code == 0:
+                typer.echo("Done and updated leaf entries in the Homebrew declaration.")
+            raise typer.Exit(code)
+        callback.__doc__ = f"Run `brew {action}` and update explicit leaf entries in homebrew.toml."
+        return callback
+
+    for action in ("install", "uninstall", "tap", "untap"):
+        brew_app.command(action, context_settings=PASSTHROUGH)(_make_leaf_mutator(action))
+        # Hidden top-level compatibility alias for `update <action>` and legacy scripts.
+        app.command(action, context_settings=PASSTHROUGH, hidden=True)(_make_leaf_mutator(action))
+
+    def _make_prune_leaves():
+        def callback(
+            ctx: typer.Context,
+            profile: OptionalProfilePath = None,
+            config_dir: ConfigDirOption = None,
+            apply_changes: Annotated[bool, typer.Option("--apply", help="Rewrite homebrew.toml after pruning.")] = False,
+            strict_leaves: Annotated[
+                bool,
+                typer.Option(
+                    "--strict-leaves",
+                    help="Also prune explicitly requested formulae that are currently depended on by another installed package.",
+                ),
+            ] = False,
+            drop_plugin_duplicates: Annotated[
+                bool,
+                typer.Option("--drop-plugin-duplicates", help="Also drop items already provided by active plugins."),
+            ] = False,
+            json_output: JsonFlag = False,
+        ) -> None:
+            """Audit (or with --apply, prune) transitive formulae from homebrew.toml."""
+            _run_prune_leaves_cli(
+                ctx,
+                profile=profile,
+                config_dir=config_dir,
+                apply_changes=apply_changes,
+                strict_leaves=strict_leaves,
+                drop_plugin_duplicates=drop_plugin_duplicates,
+                json_output=json_output,
+            )
+        return callback
+
+    brew_app.command("prune-leaves")(_make_prune_leaves())
+    app.command("brew-prune-leaves", hidden=True)(_make_prune_leaves())
+
+    def _make_sync_vscode():
+        def callback(
+            ctx: typer.Context,
+            profile: OptionalProfilePath = None,
+            config_dir: ConfigDirOption = None,
+        ) -> None:
+            """Record installed VS Code extensions into homebrew.toml."""
+            target = resolve_profile_arg(profile, config_dir)
+            loaded = load_or_exit(target)
+            try:
+                count = brew.sync_vscode(loaded, runner=runner_from(ctx))
+            except (brew.BrewError, ManifestError, MachineConfigError) as exc:
+                fail(str(exc), code=1)
+            typer.echo(f"VS Code extensions recorded: {count}.")
+        return callback
+
+    brew_app.command("sync-vscode")(_make_sync_vscode())
+    app.command("sync-vscode", hidden=True)(_make_sync_vscode())
+
+    @brew_app.command("_passthrough", hidden=True, context_settings={**PASSTHROUGH, "help_option_names": []})
+    def _brew_passthrough_cmd(ctx: typer.Context) -> None:
+        """Pass any non-mutating brew subcommand straight through to Homebrew."""
+        raise typer.Exit(_brew_passthrough(ctx, list(ctx.args)))
+
+    app.add_typer(brew_app, name="brew")
+
+    # Internal cleanup phases remain callable via `update <name>` or `mactrl sync --only <name>`, hidden from top-level help.
     for name in ("unquarantine", "prune-cask-installers", "prune-stale-dbus-agent"):
         def make_cleanup(name: str):
             def callback(
@@ -298,12 +383,7 @@ def _register_brew(app: typer.Typer) -> None:
                             json_output=json_output, dry_run=dry_run)
             callback.__doc__ = next(spec.title for spec in PHASES if spec.name == name) + " (always exits 0)."
             return callback
-        app.command(name)(make_cleanup(name))
-
-    @app.command("brew", context_settings={**PASSTHROUGH, "help_option_names": []})
-    def _brew(ctx: typer.Context) -> None:
-        """Run any brew subcommand unchanged (no declaration update)."""
-        raise typer.Exit(_brew_passthrough(ctx, list(ctx.args)))
+        app.command(name, hidden=True)(make_cleanup(name))
 
 
 def _register_plugin_group(app: typer.Typer) -> None:
@@ -551,7 +631,7 @@ def _scaffold_config(
             "plugins: []\n"
         ),
         packages_dir / "homebrew.toml": (
-            "# Leaf-only Homebrew declarations managed by `mactrl install|uninstall|tap|untap`.\n"
+            "# Leaf-only Homebrew declarations managed by `mactrl brew install|uninstall|tap|untap`.\n"
             "taps = []\n"
             "formulae = []\n"
             "casks = []\n"
@@ -732,7 +812,7 @@ def register_commands(app: typer.Typer) -> None:
     @app.command("update", context_settings={**PASSTHROUGH, "allow_interspersed_args": False,
                                              "help_option_names": []})
     def _update(ctx: typer.Context) -> None:
-        """Entry point: bare or sync flags run `sync`; built-in or plugin/external commands dispatch there; else brew."""
+        """Run full ordered machine sync (default), dispatch a built-in/plugin command, or fall back to brew."""
         argv = list(ctx.args)
         if not argv or argv[0].startswith("-"):
             if argv and argv[0] in ("-h", "--help"):
@@ -780,4 +860,4 @@ def register_commands(app: typer.Typer) -> None:
     for spec in LEGACY_COMMANDS:
         if spec.target is not None and spec.name not in native:
             settings = {**PASSTHROUGH, "help_option_names": []} if spec.forward_help else PASSTHROUGH
-            app.command(spec.name, context_settings=settings)(_builtin_target_callback(spec))
+            app.command(spec.name, context_settings=settings, hidden=True)(_builtin_target_callback(spec))

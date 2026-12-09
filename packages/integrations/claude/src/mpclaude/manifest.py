@@ -46,11 +46,6 @@ _CLI_COMMANDS: tuple[dict[str, Any], ...] = (
         "usage": "claude-status",
     },
     {
-        "name": "claude-migrate-legacy",
-        "entrypoint": "mpclaude.commands:macctl_command",
-        "usage": "claude-migrate-legacy [--dry-run] [--json]",
-    },
-    {
         "name": "claude-respawn",
         "entrypoint": "mpclaude.commands:macctl_command",
         "usage": "claude-respawn [--check] [--session ID] [--reanchor]",
@@ -349,12 +344,6 @@ _WRAPPER_COMMANDS: dict[str, dict[str, Any]] = {
         "argv": ["mpclaude-setup", "manage", "kill-guard"],
         "when_installed": "mpclaude-setup",
         "description": "Process-kill guard hook and deny rules",
-        "env": dict(_CLAUDE_ENV),
-    },
-    "claude-migrate-legacy": {
-        "argv": ["mpclaude-setup", "migrate-legacy"],
-        "when_installed": "mpclaude-setup",
-        "description": "Migrate legacy Claude Code state into platform state dir",
         "env": dict(_CLAUDE_ENV),
     },
     "claude-respawn": {

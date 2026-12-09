@@ -17,8 +17,7 @@ from .settings import module_enabled, profile_view, resolve_profile
 PLUGIN_NAME = "docker"
 COMMANDS = ("list", "doctor", "sync", "config", "install", "build", "pull", "up", "down", "logs", "ps", "locks",
             "unlock", "cleanup", "upgrade", "up-service", "sync-secrets", "frontdoor-recover", "bootstrap",
-            "deploy-status", "deploy-continue", "deploy-cancel", "deploy-rollback", "legacy-shutdown",
-            "migrate-legacy-data")
+            "deploy-status", "deploy-continue", "deploy-cancel", "deploy-rollback")
 ExecFn = Callable[[str, list[str], dict[str, str]], object]
 
 
@@ -60,13 +59,6 @@ def _parser(name: str, *, prog_prefix: str = "macctl docker") -> argparse.Argume
         )
     elif name == "cleanup":
         parser.add_argument("--light", action="store_true")
-    elif name == "migrate-legacy-data":
-        parser.add_argument("--plan", "--dry-run", dest="plan", action="store_true")
-        parser.add_argument(
-            "--clone",
-            action="store_true",
-            help="Non-destructive APFS CoW clone (retains legacy source directories for instant rollback).",
-        )
     elif name == "upgrade":
         parser.add_argument("--dry-run", action="store_true")
     return parser
@@ -149,15 +141,6 @@ def _dispatch(manager: ContainerManager, name: str, args: argparse.Namespace, ou
         argv, env, _ = manager.logs_command(args.stack, follow=not args.no_follow, tail=args.tail)
         exec_fn(argv[0], argv, env)
         return 0
-    if name == "migrate-legacy-data":
-        plan = (
-            manager.migration_plan(clone=args.clone)
-            if args.plan
-            else manager.migrate_legacy_data(clone=args.clone)
-        )
-        for step in plan.steps:
-            out.write(f"{step.action:<22} {step.source} -> {step.target} ({step.detail})\n")
-        return 0 if plan.ready else 1
     handlers: dict[str, Callable[[], list[StepResult] | StepResult]] = {
         "sync": manager.sync,
         "config": manager.sync_config,
@@ -172,7 +155,6 @@ def _dispatch(manager: ContainerManager, name: str, args: argparse.Namespace, ou
         "sync-secrets": lambda: manager.project_secrets(args.stack),
         "frontdoor-recover": manager.frontdoor_recover,
         "bootstrap": lambda: manager.bootstrap(args.stack, args.incumbent, fresh=args.fresh),
-        "legacy-shutdown": manager.shutdown_legacy_projects,
     }
     if name.startswith("deploy-"):
         outcome = manager.deploy_control(name.removeprefix("deploy-"), args.stack)  # type: ignore[arg-type]

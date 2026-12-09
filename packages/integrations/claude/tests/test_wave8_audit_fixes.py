@@ -15,7 +15,6 @@ import pytest
 from mpclaude import (
     claude_setup,
     explain_hook,
-    migrate_legacy,
     phases,
     services,
 )
@@ -187,86 +186,6 @@ def test_explain_hook_key_path_precedence(tmp_path: Path) -> None:
 # ── Gap 7: Colab registry validation is tested in packages/integrations/colab/tests/ ──
 
 
-# ── Gap 8: migrate-legacy + undeclared uninstall_service ──
-
-def test_migrate_legacy_is_idempotent_preserves_modes_and_never_deletes_sources(tmp_path: Path) -> None:
-    home = tmp_path / "home"
-    legacy_repo = tmp_path / "legacy-repo"
-    # Populate all legacy sources
-    (legacy_repo / "docker" / "settings").mkdir(parents=True)
-    for fn in ("cpa-upstream-overrides.json", "cpa-auth-policy.json", "cpa-management.env"):
-        (legacy_repo / "docker" / "settings" / fn).write_text(f"content:{fn}\n")
-    (legacy_repo / "claude").mkdir(parents=True)
-    (legacy_repo / "claude" / "model-baseline.json").write_text('{"models":["a"]}\n')
-    sup_src = home / ".local" / "share" / "macosconfigs" / "claude"
-    (sup_src / "inventory-attested").mkdir(parents=True)
-    (sup_src / "inventory-attested" / "2.1.334.json").write_text('{"version":"2.1.334"}\n')
-    (sup_src / "sessions").mkdir(parents=True)
-    (sup_src / "sessions" / "s1.json").write_text('{"id":"1"}\n')
-    ws_key = home / "Library" / "Application Support" / "workspace" / "explain-hook.key"
-    ws_key.parent.mkdir(parents=True)
-    ws_key.write_text("k" * 64 + "\n")
-
-    # Dry run writes nothing
-    clean_env = {"HOME": str(home)}
-    dry = migrate_legacy.migrate_legacy(home=home, legacy_root=legacy_repo, dry_run=True, env=clean_env)
-    assert len(dry.copied) == 7 and not (home / "Library" / "Application Support" / "mactrl").exists()
-
-    # Real run copies all 7 items with private modes under canonical ~/Library/Application Support/mactrl
-    real = migrate_legacy.migrate_legacy(home=home, legacy_root=legacy_repo, dry_run=False, env=clean_env)
-    assert len(real.copied) == 7 and real.skipped_existing == ()
-    mp_state = home / "Library" / "Application Support" / "mactrl"
-    assert stat.S_IMODE((mp_state / "cpa" / "cpa-management.env").stat().st_mode) == 0o600
-    assert stat.S_IMODE((mp_state / "supervisor" / "sessions").stat().st_mode) == 0o700
-    assert (mp_state / "model-baseline.json").read_text() == '{"models":["a"]}\n'
-    plat_key = mp_state / "explain-hook.key"
-    assert plat_key.read_text() == "k" * 64 + "\n" and stat.S_IMODE(plat_key.stat().st_mode) == 0o600
-    assert not (home / "Library" / "Application Support" / "mpclaude").exists()
-    # Legacy sources are untouched
-    assert ws_key.exists() and (sup_src / "sessions" / "s1.json").exists()
-
-    # Second run is a no-op and never overwrites newer target content
-    plat_key.write_text("updated-target-key\n")
-    again = migrate_legacy.migrate_legacy(home=home, legacy_root=legacy_repo, dry_run=False, env=clean_env)
-    assert again.copied == () and len(again.skipped_existing) == 7
-    assert plat_key.read_text() == "updated-target-key\n"
-
-    # CLI entry point works end-to-end
-    assert claude_setup.main(["migrate-legacy", "--home", str(home), "--legacy-root", str(legacy_repo), "--dry-run"]) == 0
-
-
-def test_migrate_legacy_consolidates_wrong_default_mpclaude_and_mpgateway_cpa_non_destructively(tmp_path: Path) -> None:
-    home = tmp_path / "home"
-    old_claude = home / "Library" / "Application Support" / "mpclaude"
-    (old_claude / "supervisor" / "sessions").mkdir(parents=True)
-    (old_claude / "supervisor" / "sessions" / "s1.json").write_text('{"ok":true}\n', encoding="utf-8")
-    (old_claude / "model-baseline.json").write_text('{"models":["m1"]}\n', encoding="utf-8")
-    (old_claude / "cpa").mkdir(parents=True)
-    (old_claude / "cpa" / "cpa-auth-policy.json").write_text('{"policy":1}\n', encoding="utf-8")
-
-    old_gw_cpa = home / "Library" / "Application Support" / "mpgateway" / "cpa"
-    old_gw_cpa.mkdir(parents=True)
-    (old_gw_cpa / "cliproxyapi-version.json").write_text('{"version":"1.0"}\n', encoding="utf-8")
-
-    clean_env = {"HOME": str(home)}
-    report = migrate_legacy.migrate_legacy(home=home, dry_run=False, env=clean_env)
-    canonical = home / "Library" / "Application Support" / "mactrl"
-    assert (canonical / "supervisor" / "sessions" / "s1.json").read_text(encoding="utf-8") == '{"ok":true}\n'
-    assert (canonical / "model-baseline.json").read_text(encoding="utf-8") == '{"models":["m1"]}\n'
-    assert (canonical / "cpa" / "cpa-auth-policy.json").read_text(encoding="utf-8") == '{"policy":1}\n'
-    assert (canonical / "cpa" / "cliproxyapi-version.json").read_text(encoding="utf-8") == '{"version":"1.0"}\n'
-    # Sources are never deleted
-    assert (old_claude / "model-baseline.json").is_file()
-    assert (old_gw_cpa / "cliproxyapi-version.json").is_file()
-    assert len(report.copied) == 4
-
-    # Re-run skips all existing targets without overwriting newer canonical data
-    (canonical / "cpa" / "cliproxyapi-version.json").write_text('{"version":"2.0"}\n', encoding="utf-8")
-    second = migrate_legacy.migrate_legacy(home=home, dry_run=False, env=clean_env)
-    assert second.copied == ()
-    assert (canonical / "cpa" / "cliproxyapi-version.json").read_text(encoding="utf-8") == '{"version":"2.0"}\n'
-
-
 def test_excluded_project_cwds_covers_mactrl_cache_and_legacy_workspace(tmp_path: Path) -> None:
     from mpclaude import select_rows
 
@@ -280,7 +199,7 @@ def test_excluded_project_cwds_covers_mactrl_cache_and_legacy_workspace(tmp_path
     assert os.path.realpath(home / "Library" / "Caches" / "mactrl" / "workspace" / "explain-cwd") in default_excluded
 
 
-def test_paths_and_migrate_legacy_honor_mactrl_state_dir(tmp_path: Path) -> None:
+def test_paths_honor_mactrl_state_dir(tmp_path: Path) -> None:
     from mpclaude import paths as mp_paths
 
     mactrl_state = tmp_path / "mactrl-state"
@@ -290,24 +209,6 @@ def test_paths_and_migrate_legacy_honor_mactrl_state_dir(tmp_path: Path) -> None
         "MACTRL_STATE_DIR": str(mactrl_state),
         "MPCLAUDE_STATE_DIR": str(explicit_state),
     }) == explicit_state
-
-    home = tmp_path / "home"
-    legacy_repo = tmp_path / "legacy"
-    (legacy_repo / "docker" / "settings").mkdir(parents=True)
-    (legacy_repo / "docker" / "settings" / "cpa-management.env").write_text("KEY=1\n", encoding="utf-8")
-    (legacy_repo / "claude").mkdir(parents=True)
-    (legacy_repo / "claude" / "model-baseline.json").write_text('{"models":["x"]}\n', encoding="utf-8")
-
-    report = migrate_legacy.migrate_legacy(
-        home=home,
-        legacy_root=legacy_repo,
-        dry_run=False,
-        env={"HOME": str(home), "MACTRL_STATE_DIR": str(mactrl_state)},
-    )
-    assert len(report.copied) == 2
-    assert (mactrl_state / "cpa" / "cpa-management.env").read_text(encoding="utf-8") == "KEY=1\n"
-    assert (mactrl_state / "model-baseline.json").read_text(encoding="utf-8") == '{"models":["x"]}\n'
-    assert not (home / "Library" / "Application Support" / "mpclaude").exists()
 
 
 def test_uninstall_service_works_even_when_removed_from_profile_services(tmp_path: Path) -> None:

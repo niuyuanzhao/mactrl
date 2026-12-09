@@ -290,51 +290,6 @@ def pake_inventory(ctx: MachineContext, *, system_applications: Path = SYSTEM_AP
             unmanaged_pake_apps([apps_dir, system_applications], apps_dir, state_dir))
 
 
-def _key_values(path: Path) -> dict[str, str]:
-    """Legacy `key=value` state files; the first occurrence of a key wins."""
-    values: dict[str, str] = {}
-    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-        key, sep, value = line.partition("=")
-        if sep and key not in values:
-            values[key] = value
-    return values
-
-
-def _write_new(target: Path, data: bytes, label: str, actions: list[str], dry_run: bool) -> None:
-    if target.exists():
-        return  # current state wins; the import never overwrites
-    actions.append(f"import {label} -> {target}")
-    if not dry_run:
-        write_file_locked(target, data)
-
-
-def import_legacy_state(profile: Any, legacy_root: Path, *, dry_run: bool = False) -> list[str]:
-    """Import legacy Pake signatures and GitHub/SourceForge receipts (never deletes)."""
-    from .app_installer import Receipt
-    from .pake import MANAGED_BY, PakeRecord
-
-    ctx = machine_context(profile, dry_run=dry_run)
-    actions: list[str] = []
-    for sig in sorted((legacy_root / "pake-apps").glob("*.sig")):
-        values = _key_values(sig)
-        if values.get("managed-by") != MANAGED_BY or not values.get("sig"):
-            continue
-        record = PakeRecord(managed_by=MANAGED_BY, sig=values["sig"], name=values.get("name") or sig.stem,
-                            url=values.get("url", ""))
-        _write_new(ctx.state_dir / "pake-apps" / f"{sig.stem}.json", record.model_dump_json().encode(),
-                   f"Pake signature {sig.stem}", actions, dry_run)
-    for kind in ("github-apps", "sourceforge-apps"):
-        for state in sorted((legacy_root / kind).glob("*.state")):
-            values = _key_values(state)
-            if not values.get("path"):
-                continue
-            receipt = Receipt(path=values["path"], version=values.get("version", ""),
-                              bundle_id=values.get("bundle_id", ""))
-            _write_new(ctx.state_dir / kind / f"{state.stem}.json", receipt.model_dump_json().encode(),
-                       f"{kind} receipt {state.stem}", actions, dry_run)
-    return actions
-
-
 def _emit(result: PhaseResult, json_output: bool, dry_run: bool) -> None:
     echo_result(result, json_output=json_output, dry_run=dry_run)
     exit_for(result)
@@ -344,9 +299,9 @@ _Only = Annotated[list[str] | None, typer.Argument(help="Limit to these app name
 
 
 def register_commands(app: typer.Typer) -> None:
-    """Add `sync-pake`, `sync-github-apps`, and `sync-sourceforge-apps`."""
+    """Register legacy flat app-sync aliases (`sync-pake`, `sync-github-apps`, `sync-sourceforge-apps`; hidden from top-level help)."""
 
-    @app.command("sync-pake")
+    @app.command("sync-pake", hidden=True)
     def _pake(
         ctx: typer.Context,
         profile: OptionalProfilePath = None,
@@ -381,4 +336,4 @@ def register_commands(app: typer.Typer) -> None:
             return callback
         cb = make_release_cmd(phase_fn)
         cb.__doc__ = doc
-        app.command(cmd_name)(cb)
+        app.command(cmd_name, hidden=True)(cb)

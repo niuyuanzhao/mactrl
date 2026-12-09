@@ -294,7 +294,7 @@ def sync_servers(names: Sequence[str], *, check: bool = False, uninstall: bool =
 
 
 _OWNERSHIP_FILENAME = CLAUDE_MCP_OWNERSHIP_FILENAME
-_UNMANAGED_HINT = " (run `mactrl migrate-legacy-state` to adopt legacy managed MCP entries)"
+_UNMANAGED_HINT = " (remove the existing entry from ~/.claude.json or let mactrl own it)"
 
 
 def default_ownership_path(

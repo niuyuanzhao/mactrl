@@ -388,18 +388,49 @@ def plugin_inventory(ctx: MachineContext) -> tuple[set[str], set[str]]:
 
 
 def register_commands(app: typer.Typer) -> None:
-    """Add the `zsh` and `zsh-plugins` commands."""
+    """Register the `shell` command group (`zsh`, `plugins`, `hammerspoon`) plus hidden legacy flat aliases."""
+    from mpcli.installers.hammerspoon import run_hammerspoon_phase
+
+    shell_app = typer.Typer(
+        name="shell",
+        no_args_is_help=True,
+        help="Manage zsh assets, zsh plugins, and the Hammerspoon loader.",
+    )
     register_phase_command(
-        app,
+        shell_app,
         "zsh",
         run_zsh_phase,
         help_text="Render shell assets and rewrite ~/.zshrc and ~/.zshenv.",
         pass_profile_path=True,
     )
     register_phase_command(
+        shell_app,
+        "plugins",
+        run_plugins_phase,
+        help_text="Clone, update, and prune zsh plugins.",
+    )
+    register_phase_command(
+        shell_app,
+        "hammerspoon",
+        run_hammerspoon_phase,
+        help_text="Install the Hammerspoon loader stub.",
+    )
+    app.add_typer(shell_app, name="shell")
+
+    # Hidden legacy top-level aliases.
+    register_phase_command(
+        app,
+        "zsh",
+        run_zsh_phase,
+        help_text="Render shell assets and rewrite ~/.zshrc and ~/.zshenv.",
+        pass_profile_path=True,
+        hidden=True,
+    )
+    register_phase_command(
         app,
         "zsh-plugins",
         run_plugins_phase,
         help_text="Clone, update, and prune zsh plugins.",
+        hidden=True,
     )
 

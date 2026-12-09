@@ -256,7 +256,7 @@ def test_env_zsh_brew_wrapper_only_intercepts_leaf_mutations_and_fences_preserve
     assert probe.stdout.splitlines() == [
         "REAL_BREW:list --cask",
         "REAL_BREW:--version",
-        "MACTRL:install jq",
+        "MACTRL:brew install jq",
         "MACTRL:update --dry-run",
     ]
 

@@ -188,72 +188,207 @@ def restart_stale_action(profile: Any | None, *, dry_run: bool = False, stale_pi
 _Action = Annotated[str, typer.Argument(help="ensure, install, check, probe, rebuild, or tmux-rebuild.")]
 
 
+def _run_anchor_cli(
+    ctx: typer.Context,
+    *,
+    action: str,
+    profile: Path | None,
+    config_dir: Path | None,
+    check_flag: bool,
+    dry_run: bool,
+    json_output: bool,
+    host_check_semantics: bool = False,
+) -> None:
+    target = resolve_profile_arg(profile, config_dir, json_output=json_output)
+    loaded = load_or_exit(target, json_output=json_output)
+    try:
+        if check_flag and host_check_semantics:
+            result = run_host_check(loaded, dry_run=dry_run, runner=runner_from(ctx))
+        else:
+            result = anchor_action(loaded, "check" if check_flag else action, runner=runner_from(ctx), dry_run=dry_run)
+    except (OSError, RuntimeError, ValueError) as exc:
+        fail(str(exc), json_output=json_output, code=1)
+    echo_result(result, json_output=json_output, dry_run=dry_run)
+    exit_for(result)
+
+
+def _run_tmux_migrate_cli(
+    ctx: typer.Context,
+    *,
+    profile: Path | None,
+    config_dir: Path | None,
+    dry_run: bool,
+    json_output: bool,
+) -> None:
+    target = resolve_profile_arg(profile, config_dir, json_output=json_output)
+    loaded = load_or_exit(target, json_output=json_output)
+    try:
+        result = tmux_migration(loaded, runner=runner_from(ctx), dry_run=dry_run)
+    except (OSError, RuntimeError, ValueError) as exc:
+        fail(str(exc), json_output=json_output, code=1)
+    echo_result(result, json_output=json_output, dry_run=dry_run)
+    exit_for(result)
+
+
+def _run_restart_stale_cli(
+    ctx: typer.Context,
+    *,
+    profile: Path | None,
+    config_dir: Path | None,
+    stale_pid: int | None,
+    dry_run: bool,
+    json_output: bool,
+) -> None:
+    loaded = None
+    if stale_pid is None:
+        target = resolve_profile_arg(profile, config_dir, json_output=json_output)
+        loaded = load_or_exit(target, json_output=json_output)
+    try:
+        result = restart_stale_action(loaded, dry_run=dry_run, stale_pid=stale_pid, runner=runner_from(ctx))
+    except (OSError, RuntimeError, ValueError) as exc:
+        fail(str(exc), json_output=json_output, code=1)
+    echo_result(result, json_output=json_output, dry_run=dry_run)
+    exit_for(result)
+
+
 def register_commands(app: typer.Typer) -> None:
-    """Add `host` and `anchor` (TCC anchor app), `tmux-migrate`, and `restart-stale`."""
-    for name, default in (("host", "ensure"), ("anchor", "check")):
-        def make(command_name: str, default: str):
+    """Register the `host` command group (`ensure`, `check`, `install`, `probe`, `rebuild`, `tmux`, `tmux-migrate`, `restart-stale`) plus hidden legacy aliases."""
+    from mpcli.cli_support import PASSTHROUGH
+    from mpcli.phases import TargetUnavailable, resolve_target
+
+    host_app = typer.Typer(
+        name="host",
+        help="Manage the TCC anchor app, tmux anchoring, and stale service restarts.",
+    )
+
+    @host_app.callback(invoke_without_command=True)
+    def _host_default(
+        ctx: typer.Context,
+        profile: OptionalProfilePath = None,
+        config_dir: ConfigDirOption = None,
+        check: Annotated[bool, typer.Option("--check", help="Full read-only host check (anchor, FDA, tmux).")] = False,
+        dry_run: DryRunFlag = False,
+        json_output: JsonFlag = False,
+    ) -> None:
+        if ctx.invoked_subcommand is not None:
+            return
+        _run_anchor_cli(
+            ctx,
+            action="ensure",
+            profile=profile,
+            config_dir=config_dir,
+            check_flag=check,
+            dry_run=dry_run,
+            json_output=json_output,
+            host_check_semantics=True,
+        )
+
+    for sub_name, doc, hidden in (
+        ("ensure", "Install the TCC anchor app if missing and run the host probe.", False),
+        ("install", "Install the TCC anchor app once without re-signing an existing bundle.", False),
+        ("check", "Inspect TCC anchor signature and Full Disk Access state (read-only).", False),
+        ("probe", "Probe Full Disk Access for the TCC anchor app.", False),
+        ("rebuild", "Deliberately re-sign the TCC anchor app (requires a new FDA grant).", False),
+        ("tmux-rebuild", "Legacy alias for `host tmux-migrate`.", True),
+    ):
+        def _make_anchor_sub(action_name: str, description: str):
             def callback(
                 ctx: typer.Context,
-                action: _Action = default,
                 profile: OptionalProfilePath = None,
                 config_dir: ConfigDirOption = None,
-                check: Annotated[bool, typer.Option("--check", help="Full read-only check (legacy flag).")] = False,
                 dry_run: DryRunFlag = False,
                 json_output: JsonFlag = False,
             ) -> None:
-                target = resolve_profile_arg(profile, config_dir, json_output=json_output)
-                loaded = load_or_exit(target, json_output=json_output)
-                try:
-                    if check and command_name == "host":
-                        result = run_host_check(loaded, dry_run=dry_run, runner=runner_from(ctx))
-                    else:
-                        result = anchor_action(loaded, "check" if check else action, runner=runner_from(ctx),
-                                               dry_run=dry_run)
-                except (OSError, RuntimeError, ValueError) as exc:
-                    fail(str(exc), json_output=json_output, code=1)
-                echo_result(result, json_output=json_output, dry_run=dry_run)
-                exit_for(result)
-            callback.__doc__ = "TCC anchor app: install once, check, probe Full Disk Access, rebuild, or tmux-rebuild."
+                _run_anchor_cli(
+                    ctx,
+                    action=action_name,
+                    profile=profile,
+                    config_dir=config_dir,
+                    check_flag=False,
+                    dry_run=dry_run,
+                    json_output=json_output,
+                )
+            callback.__doc__ = description
             return callback
-        app.command(name)(make(name, default))
 
-    @app.command("tmux-migrate")
-    def _tmux_migrate(
+        host_app.command(sub_name, hidden=hidden)(_make_anchor_sub(sub_name, doc))
+
+    @host_app.command("tmux", context_settings=PASSTHROUGH)
+    def _host_tmux(
         ctx: typer.Context,
         profile: OptionalProfilePath = None,
         config_dir: ConfigDirOption = None,
-        dry_run: DryRunFlag = False,
-        json_output: JsonFlag = False,
     ) -> None:
-        """Move the tmux server onto its anchor job (one-shot launchd job) and reopen its windows."""
-        target = resolve_profile_arg(profile, config_dir, json_output=json_output)
-        loaded = load_or_exit(target, json_output=json_output)
+        """Manage the anchored tmux server and configuration (`mphost`)."""
+        target = resolve_profile_arg(profile, config_dir)
+        loaded = load_or_exit(target)
         try:
-            result = tmux_migration(loaded, runner=runner_from(ctx), dry_run=dry_run)
-        except (OSError, RuntimeError, ValueError) as exc:
-            fail(str(exc), json_output=json_output, code=1)
-        echo_result(result, json_output=json_output, dry_run=dry_run)
-        exit_for(result)
+            function = resolve_target("mphost.commands:macctl_command")
+        except TargetUnavailable as exc:
+            fail(f"tmux: {exc}", code=3)
+        code = function(loaded, "tmux", list(ctx.args))
+        raise typer.Exit(code if isinstance(code, int) else 0)
 
-    @app.command("restart-stale")
-    def _restart_stale(
+    def _make_tmux_migrate():
+        def callback(
+            ctx: typer.Context,
+            profile: OptionalProfilePath = None,
+            config_dir: ConfigDirOption = None,
+            dry_run: DryRunFlag = False,
+            json_output: JsonFlag = False,
+        ) -> None:
+            """Move the tmux server onto its anchor job (one-shot launchd job) and reopen its windows."""
+            _run_tmux_migrate_cli(ctx, profile=profile, config_dir=config_dir, dry_run=dry_run, json_output=json_output)
+        return callback
+
+    host_app.command("tmux-migrate")(_make_tmux_migrate())
+    app.command("tmux-migrate", hidden=True)(_make_tmux_migrate())
+
+    def _make_restart_stale():
+        def callback(
+            ctx: typer.Context,
+            profile: OptionalProfilePath = None,
+            config_dir: ConfigDirOption = None,
+            stale_pid: Annotated[int | None, typer.Option(
+                "--stale-pid", help="Probe one PID: exit 0 if its executable was replaced, 1 otherwise.")] = None,
+            dry_run: DryRunFlag = False,
+            json_output: JsonFlag = False,
+        ) -> None:
+            """Restart declared services running replaced executables, or probe one PID with --stale-pid."""
+            _run_restart_stale_cli(
+                ctx,
+                profile=profile,
+                config_dir=config_dir,
+                stale_pid=stale_pid,
+                dry_run=dry_run,
+                json_output=json_output,
+            )
+        return callback
+
+    host_app.command("restart-stale")(_make_restart_stale())
+    app.command("restart-stale", hidden=True)(_make_restart_stale())
+
+    app.add_typer(host_app, name="host")
+
+    # Hidden legacy top-level alias (`mactrl anchor ...`).
+    @app.command("anchor", hidden=True)
+    def _anchor_legacy(
         ctx: typer.Context,
+        action: _Action = "check",
         profile: OptionalProfilePath = None,
         config_dir: ConfigDirOption = None,
-        stale_pid: Annotated[int | None, typer.Option(
-            "--stale-pid", help="Probe one PID: exit 0 if its executable was replaced, 1 otherwise.")] = None,
+        check: Annotated[bool, typer.Option("--check", help="Full read-only check (legacy flag).")] = False,
         dry_run: DryRunFlag = False,
         json_output: JsonFlag = False,
     ) -> None:
-        """Restart declared services running replaced executables, or probe one PID with --stale-pid."""
-        loaded = None
-        if stale_pid is None:
-            target = resolve_profile_arg(profile, config_dir, json_output=json_output)
-            loaded = load_or_exit(target, json_output=json_output)
-        try:
-            result = restart_stale_action(loaded, dry_run=dry_run, stale_pid=stale_pid, runner=runner_from(ctx))
-        except (OSError, RuntimeError, ValueError) as exc:
-            fail(str(exc), json_output=json_output, code=1)
-        echo_result(result, json_output=json_output, dry_run=dry_run)
-        exit_for(result)
+        """TCC anchor app: install once, check, probe Full Disk Access, rebuild, or tmux-rebuild."""
+        _run_anchor_cli(
+            ctx,
+            action=action,
+            profile=profile,
+            config_dir=config_dir,
+            check_flag=check,
+            dry_run=dry_run,
+            json_output=json_output,
+        )
 

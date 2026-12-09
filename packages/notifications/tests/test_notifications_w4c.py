@@ -26,12 +26,7 @@ from tornado.netutil import bind_sockets
 from mpcore.paths import plugin_state_dir
 from mpcore.process import ProcessResult
 from mpnotifications.bundle import FALLBACK_PUSH_SUBJECT, NotificationsBundle, resolve_push_subject
-from mpnotifications.cli import (
-    default_legacy_workspace_dir,
-    main as cli_main,
-    migrate_legacy_notifications,
-    migrate_legacy_vapid_key,
-)
+from mpnotifications.cli import main as cli_main
 from mpnotifications.router import subscription_client_id
 from mpnotifications.webpush import (
     WebPushSender,
@@ -270,60 +265,6 @@ def test_webpush_sender_rejects_invalid_callable_subject_result() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_s16_bundle_migrates_legacy_workspace_vapid_and_subs_on_canonical_home(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """When state_dir is the canonical workspace state dir, legacy ~/Library/Application Support/workspace/* migrates."""
-    fake_home = tmp_path / "home"
-    monkeypatch.setenv("HOME", str(fake_home))
-    monkeypatch.delenv("MACTRL_STATE_DIR", raising=False)
-    monkeypatch.delenv("WORKSPACE_CACHE_DIR", raising=False)
-
-    legacy_dir = default_legacy_workspace_dir(home=fake_home)
-    legacy_dir.mkdir(parents=True)
-    legacy_pem = legacy_dir / "vapid.pem"
-    expected_pub = generate_vapid_key_file(legacy_pem)
-    legacy_pem_before = (legacy_pem.read_bytes(), legacy_pem.stat().st_mtime_ns)
-
-    legacy_subs = legacy_dir / "push-subs.json"
-    endpoint = "https://web.push.example/legacy-ios"
-    legacy_subs.write_text(
-        json.dumps([{"endpoint": endpoint, "keys": {"p256dh": "BKeyLegacy1234", "auth": "AuthLegacy1234"}}]),
-        encoding="utf-8",
-    )
-    legacy_subs.chmod(0o600)
-    legacy_subs_before = (legacy_subs.read_bytes(), legacy_subs.stat().st_mtime_ns)
-
-    new_state = plugin_state_dir("workspace", home=fake_home)
-    target_pem = new_state / "vapid.pem"
-    config = _config(
-        tmp_path,
-        {
-            "vapid_key": {"name": "workspace-vapid", "source": "plain_file", "location": str(target_pem)},
-            "subject": "mailto:ops@example.com",
-            "summary": {"enabled": False},
-        },
-        state_dir=new_state,
-    )
-    bundle = NotificationsBundle.from_workspace_config(config, resolver=lambda _host: ("93.184.216.34",))
-
-    assert target_pem.is_file()
-    assert stat.S_IMODE(target_pem.stat().st_mode) == 0o600
-    assert bundle.public_key() == expected_pub
-    assert bundle.router.count("workspace-bell") == 1
-    # Legacy files were opened read-only and never modified.
-    assert (legacy_pem.read_bytes(), legacy_pem.stat().st_mtime_ns) == legacy_pem_before
-    assert (legacy_subs.read_bytes(), legacy_subs.stat().st_mtime_ns) == legacy_subs_before
-
-    async def check_http() -> None:
-        async with _serve(config, bundle) as (http, base):
-            resp = await http.fetch(base + "/api/push/key", headers=_FETCH, raise_error=False)
-            assert resp.code == 200
-            assert json.loads(resp.body) == {"key": expected_pub}
-
-    asyncio.run(check_http())
-
-
 def test_s16_greenfield_auto_generates_0600_vapid_and_never_overwrites_existing(tmp_path: Path) -> None:
     target_pem = tmp_path / "state" / "vapid.pem"
     config = _config(tmp_path, {
@@ -350,100 +291,6 @@ def test_s16_greenfield_auto_generates_0600_vapid_and_never_overwrites_existing(
             assert json.loads(resp.body) == {"key": pub_first}
 
     asyncio.run(check_http())
-
-
-def test_s16_cli_migrate_legacy_is_idempotent_non_destructive_and_rejects_symlinks(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str],
-) -> None:
-    legacy = tmp_path / "legacy-ws"
-    target = tmp_path / "new-ws"
-    legacy.mkdir()
-    pub = generate_vapid_key_file(legacy / "vapid.pem")
-    endpoint = "https://push.example.test/sub-cli"
-    (legacy / "push-subs.json").write_text(
-        json.dumps([{"endpoint": endpoint, "keys": {"p256dh": "BKeyCli00001", "auth": "AuthCli00001"}}]),
-        encoding="utf-8",
-    )
-
-    # Dry-run writes nothing.
-    dry = migrate_legacy_notifications(legacy, target, resolver=lambda _: ("93.184.216.34",), dry_run=True)
-    assert dry["vapid"]["status"] == "would_copy" and dry["vapid"]["public_key"] == pub
-    assert dry["subscriptions"]["status"] == "would_import" and dry["subscriptions"]["total"] == 1
-    assert not target.exists()
-
-    # Real migration copies vapid.pem (0600) and imports subscriptions.
-    applied = migrate_legacy_notifications(legacy, target, resolver=lambda _: ("93.184.216.34",))
-    assert applied["vapid"]["status"] == "copied"
-    assert stat.S_IMODE((target / "vapid.pem").stat().st_mode) == 0o600
-    assert applied["subscriptions"]["status"] == "imported" and applied["subscriptions"]["imported"] == 1
-    store = json.loads((target / "push-subscriptions.json").read_text(encoding="utf-8"))
-    assert subscription_client_id(endpoint) in store["workspace-bell"]
-
-    # Second run is a no-op (never overwrites).
-    again = migrate_legacy_notifications(legacy, target, resolver=lambda _: ("93.184.216.34",))
-    assert again["vapid"]["status"] == "exists"
-    assert again["subscriptions"]["status"] == "exists"
-
-    # CLI subcommand works in greenfield mode with --generate-if-missing.
-    green_legacy = tmp_path / "empty-legacy"
-    green_legacy.mkdir()
-    green_target = tmp_path / "green-target"
-    assert cli_main([
-        "migrate-legacy",
-        "--legacy-dir", str(green_legacy),
-        "--state-dir", str(green_target),
-        "--generate-if-missing",
-    ]) == 0
-    cli_out = json.loads(capsys.readouterr().out)
-    assert cli_out["vapid"]["status"] == "generated"
-    assert (green_target / "vapid.pem").is_file()
-
-    # Symlink legacy vapid.pem is rejected/ignored.
-    sym_legacy = tmp_path / "sym-vapid.pem"
-    sym_legacy.symlink_to(legacy / "vapid.pem")
-    assert migrate_legacy_vapid_key(sym_legacy, tmp_path / "sym-out.pem")["status"] == "missing"
-    assert not (tmp_path / "sym-out.pem").exists()
-
-
-def test_s16_offline_startup_imports_legacy_subs_without_live_dns_lookup(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """P1-16 (S-16): Startup legacy push-subs.json import must not call socket.getaddrinfo or drop subs offline."""
-    import socket
-
-    fake_home = tmp_path / "home"
-    monkeypatch.setenv("HOME", str(fake_home))
-    monkeypatch.delenv("MACTRL_STATE_DIR", raising=False)
-    monkeypatch.delenv("WORKSPACE_CACHE_DIR", raising=False)
-
-    legacy_dir = default_legacy_workspace_dir(home=fake_home)
-    legacy_dir.mkdir(parents=True)
-    ep1 = "https://fcm.googleapis.com/fcm/send/offline-token-1"
-    ep2 = "https://web.push.apple.com/offline-token-2"
-    bad_priv = "https://127.0.0.1/private-rejected"
-    bad_http = "http://insecure.example/rejected"
-    (legacy_dir / "push-subs.json").write_text(
-        json.dumps([
-            {"endpoint": ep1, "keys": {"p256dh": "BKey1", "auth": "Auth1"}},
-            {"endpoint": ep2, "keys": {"p256dh": "BKey2", "auth": "Auth2"}},
-            {"endpoint": bad_priv, "keys": {"p256dh": "BKey3", "auth": "Auth3"}},
-            {"endpoint": bad_http, "keys": {"p256dh": "BKey4", "auth": "Auth4"}},
-        ]),
-        encoding="utf-8",
-    )
-
-    # Simulate total offline / DNS outage during startup.
-    def fail_dns(*_args: Any, **_kwargs: Any) -> Any:
-        raise socket.gaierror("offline during boot")
-
-    monkeypatch.setattr(socket, "getaddrinfo", fail_dns)
-
-    new_state = plugin_state_dir("workspace", home=fake_home)
-    cfg = _config(tmp_path / "offline-boot", {"summary": {"enabled": False}}, state_dir=new_state)
-    bundle = NotificationsBundle.from_workspace_config(cfg)
-    assert bundle.router.count("workspace-bell") == 2
-    saved = json.loads((new_state / "push-subscriptions.json").read_text(encoding="utf-8"))
-    assert set(saved["workspace-bell"]) == {subscription_client_id(ep1), subscription_client_id(ep2)}
 
 
 # ---------------------------------------------------------------------------

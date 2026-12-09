@@ -23,7 +23,7 @@ import yaml
 
 from mpcore.launchd import ServiceSpec
 from mpcore.process import ProcessResult
-from mpcli import brew, host as cli_host, main as cli_main, migrate
+from mpcli import brew, host as cli_host, main as cli_main
 from mpcli.main import app
 from mpcli.manifest import PlatformProfile, load_profile
 from mpcli.plugins import (
@@ -313,21 +313,6 @@ def test_p1_08_apply_enforces_require_paths_and_creates_watch_path_dirs(tmp_path
     assert "org.example.watcher" in loaded_labels
 
 
-def test_p1_10_migrate_legacy_state_defaults_legacy_repo_when_present(tmp_path: Path, monkeypatch) -> None:
-    """P1-10 (S-15): migrate_legacy_state falls back to <home>/Documents/MacOSConfigs when --legacy-repo is omitted."""
-    home = tmp_path / "home"
-    default_repo = home / "Documents" / "MacOSConfigs"
-    (default_repo / "workspace").mkdir(parents=True)
-    (default_repo / "workspace" / "hosts.yaml").write_text("hosts:\n- alias: local\n", encoding="utf-8")
-    monkeypatch.setenv("HOME", str(home))
-
-    profile = PlatformProfile(state_dir=str(tmp_path / "state"), cache_dir=str(tmp_path / "cache"))
-    res = migrate.migrate_legacy_state(profile, dry_run=False)
-    assert res.status == "changed"
-    copied = tmp_path / "state" / "workspace" / "hosts.yaml"
-    assert copied.is_file() and "alias: local" in copied.read_text(encoding="utf-8")
-
-
 def test_p1_18_brew_upgrade_sets_no_install_cleanup_env(tmp_path: Path, monkeypatch) -> None:
     """P1-18 (D-07): brew upgrade --formula passes HOMEBREW_NO_INSTALL_CLEANUP=1."""
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
@@ -526,7 +511,8 @@ def test_p1_24_round3_subcommands_precedence_and_profiles_dir_layout(tmp_path: P
         ["fonts", "--dry-run", "--json"],
         ["hammerspoon", "--dry-run", "--json"],
         ["restart-stale", "--dry-run", "--json"],
-        ["migrate-legacy-state", "--dry-run", "--json"],
+        ["host", "restart-stale", "--dry-run", "--json"],
+        ["shell", "zsh", "--dry-run", "--json"],
     ):
         res = runner.invoke(app, argv)
         assert "Missing option '--profile'" not in res.output, f"{argv}: {res.output}"

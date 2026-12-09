@@ -109,8 +109,6 @@ def macctl_command(profile: Any, name: str, argv: Sequence[str]) -> int:
     if name == "claude-status":
         from . import session_supervisor
         return session_supervisor.status_main()
-    if name == "claude-migrate-legacy":
-        return claude_setup.main(["migrate-legacy", *args])
     if name == "claude-respawn":
         from . import session_supervisor
         return session_supervisor.respawn_sessions(argv=args)

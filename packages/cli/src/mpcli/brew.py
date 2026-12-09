@@ -660,17 +660,55 @@ def sync_declaration(
     return actions, warnings
 
 
+def _installed_reverse_deps(ctx: MachineContext, brew: str) -> dict[str, list[str]]:
+    """Map normalized formula name -> sorted installed dependents (`formula` or `cask:<name>`)."""
+    res = ctx.runner([brew, "info", "--installed", "--json=v2"], capture=True, timeout=120)
+    if not succeeded(res):
+        return {}
+    try:
+        payload = json.loads(res.stdout.decode("utf-8", errors="replace"))
+    except ValueError:
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    reverse: dict[str, set[str]] = {}
+    for formula in payload.get("formulae") or ():
+        if not isinstance(formula, dict):
+            continue
+        owner = normalize_brew_formula(str(formula.get("full_name") or formula.get("name") or ""))
+        if not owner:
+            continue
+        for dep in formula.get("dependencies") or ():
+            if isinstance(dep, str) and dep:
+                reverse.setdefault(normalize_brew_formula(dep), set()).add(owner)
+    for cask in payload.get("casks") or ():
+        if not isinstance(cask, dict):
+            continue
+        cask_name = normalize_brew_cask(str(cask.get("full_token") or cask.get("token") or ""))
+        if not cask_name:
+            continue
+        depends = cask.get("depends_on") if isinstance(cask.get("depends_on"), dict) else {}
+        for dep in (depends.get("formula") or ()):
+            if isinstance(dep, str) and dep:
+                reverse.setdefault(normalize_brew_formula(dep), set()).add(f"cask:{cask_name}")
+    return {k: sorted(v) for k, v in reverse.items()}
+
+
 def audit_leaf_declaration(
     profile: Any,
     *,
     apply: bool = False,
     drop_plugin_duplicates: bool = False,
+    strict_leaves: bool = False,
     runner: Runner | None = None,
 ) -> dict[str, Any]:
     """Audit (and optionally prune) transitive formulae and plugin duplicates in `homebrew.toml`.
 
-    Only *installed* formulae absent from `brew leaves` (and not pinned in `restart_service`)
-    are flagged as transitive dependencies; uninstalled declared leaves are always preserved.
+    Only installed formulae absent from `brew leaves` (and not pinned in `restart_service`)
+    that were NOT explicitly installed on request (`installed_on_request == false`) are flagged
+    as `transitive_formulae` by default. Explicitly requested formulae that are also depended on
+    by another installed formula or cask are reported under `covered_by_dependents` with their
+    reverse dependents and preserved unless `strict_leaves=True`.
     """
     ctx = machine_context(profile, runner=runner)
     brew = find_brew()
@@ -684,17 +722,37 @@ def audit_leaf_declaration(
     leaves_raw = _query_brew_lines(ctx, [brew, "leaves"])
     if installed_raw is None or leaves_raw is None:
         raise BrewError("Cannot query installed Homebrew formulae and leaves.")
+    on_request_raw = _query_brew_lines(
+        ctx, [brew, "list", "--formula", "--installed-on-request", "--full-name", "-1"]
+    ) or []
 
     installed_norm = {normalize_brew_formula(name) for name in installed_raw}
     leaves_norm = {normalize_brew_formula(name) for name in leaves_raw}
+    on_request_norm = {normalize_brew_formula(name) for name in on_request_raw}
     pinned = {normalize_brew_formula(name) for name in declaration.restart_service}
 
-    transitive_formulae = [
+    non_leaf_installed = [
         name for name in declaration.formulae
         if (norm := normalize_brew_formula(name)) in installed_norm
         and norm not in leaves_norm
         and norm not in pinned
     ]
+    transitive_formulae = [
+        name for name in non_leaf_installed
+        if normalize_brew_formula(name) not in on_request_norm
+    ]
+    covered_by_dependents = [
+        name for name in non_leaf_installed
+        if normalize_brew_formula(name) in on_request_norm
+    ]
+    required_by: dict[str, list[str]] = {}
+    if non_leaf_installed:
+        rev_map = _installed_reverse_deps(ctx, brew)
+        for name in non_leaf_installed:
+            norm = normalize_brew_formula(name)
+            owners = rev_map.get(norm) or rev_map.get(norm.rsplit("/", 1)[-1]) or []
+            if owners:
+                required_by[name] = owners
 
     plugin_req = resolve_profile_plugins(profile).requires
     plugin_formulae = {normalize_brew_formula(name) for name in plugin_req.brew_formulae}
@@ -706,6 +764,8 @@ def audit_leaf_declaration(
     dup_taps = [name for name in declaration.taps if normalize_brew_tap(name) in plugin_taps]
 
     remove_formulae = set(transitive_formulae)
+    if strict_leaves:
+        remove_formulae.update(covered_by_dependents)
     remove_casks: set[str] = set()
     remove_taps: set[str] = set()
     if drop_plugin_duplicates:
@@ -740,6 +800,8 @@ def audit_leaf_declaration(
         "before_formulae": len(declaration.formulae),
         "after_formulae": len(updated.formulae),
         "transitive_formulae": transitive_formulae,
+        "covered_by_dependents": covered_by_dependents,
+        "required_by": required_by,
         "duplicated_by_plugins": {
             "taps": dup_taps,
             "formulae": dup_formulae,

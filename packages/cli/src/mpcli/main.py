@@ -793,10 +793,10 @@ def _doctor(
 
 
 def _register_machine_commands() -> None:
-    from mpcli import commands, host, migrate, shell, toolchains
+    from mpcli import commands, host, shell, toolchains
     from mpcli.installers import apps, fonts, hammerspoon
 
-    for module in (commands, toolchains, shell, host, migrate, apps, fonts, hammerspoon):
+    for module in (commands, toolchains, shell, host, apps, fonts, hammerspoon):
         module.register_commands(app)
 
 

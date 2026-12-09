@@ -23,8 +23,6 @@ from tornado import httputil, web
 from mpcore.credentials import CredentialBroker, SecretRef
 from mpcore.fs import resolve_within_root
 from mpcore.http_guard import EgressPolicy, ResolverFn, check_fetch_metadata, is_loopback_host_header
-from mpcore.paths import plugin_state_dir
-from mpnotifications.cli import default_legacy_workspace_dir, import_legacy_subscriptions, migrate_legacy_vapid_key
 from mpnotifications.desktop import DEFAULT_NOTIFIER, DEFAULT_PS, DesktopNotifier, PresenceFn, Runner
 from mpnotifications.messages import NotificationMessages, load_notification_messages
 from mpnotifications.notice import BellNoticeComposer, gateway_summarizer
@@ -140,33 +138,6 @@ def resolve_push_subject(
         _LOG.warning("tailnet DNS name unavailable; VAPID subject falls back to %s.", FALLBACK_PUSH_SUBJECT)
         return FALLBACK_PUSH_SUBJECT
     return f"https://{identity.dns_name}"
-
-
-def _legacy_workspace_candidates(config: WorkspaceConfig, explicit_legacy_dir: Path | None) -> list[Path]:
-    """Return legacy workspace directories to inspect for cutover migration without leaking real HOME in tests."""
-    candidates: list[Path] = []
-    seen: set[Path] = set()
-
-    def _add(path: Path | None) -> None:
-        if path is None:
-            return
-        expanded = path.expanduser()
-        if expanded not in seen:
-            seen.add(expanded)
-            candidates.append(expanded)
-
-    _add(config.state_dir)
-    if explicit_legacy_dir is not None:
-        _add(explicit_legacy_dir)
-        return candidates
-    # Only probe the user's legacy ~/Library/Application Support/workspace when state_dir is the live platform root.
-    try:
-        canonical_ws = plugin_state_dir("workspace")
-        if config.state_dir.expanduser().resolve() == canonical_ws.expanduser().resolve():
-            _add(default_legacy_workspace_dir())
-    except OSError:
-        pass
-    return candidates
 
 
 def _default_sessions_root() -> Path:
@@ -532,27 +503,14 @@ class NotificationsBundle:
         settings = NotificationSettings.model_validate(dict(getattr(config, "bundle_settings", {}).get("notifications", {})))
         broker = credential_broker if credential_broker is not None else CredentialBroker()
         key_ref = vapid_ref if vapid_ref is not None else settings.vapid_key
-        legacy_candidates = _legacy_workspace_candidates(config, legacy_dir or settings.legacy_dir)
 
         if key_ref is not None and key_ref.source == "plain_file":
             vapid_target = Path(key_ref.location).expanduser()
-            if not vapid_target.exists() and not vapid_target.is_symlink():
-                migrated = False
-                for candidate_dir in legacy_candidates:
-                    candidate_pem = candidate_dir / "vapid.pem"
-                    try:
-                        outcome = migrate_legacy_vapid_key(candidate_pem, vapid_target)
-                    except (OSError, ValueError) as exc:
-                        _LOG.warning("Skipped legacy VAPID key migration from %s: %s", candidate_pem, exc)
-                        continue
-                    if outcome["status"] in ("copied", "exists"):
-                        migrated = True
-                        break
-                if not migrated and settings.auto_generate_vapid and not vapid_target.exists() and not vapid_target.is_symlink():
-                    try:
-                        generate_vapid_key_file(vapid_target)
-                    except (OSError, FileExistsError) as exc:
-                        _LOG.warning("Could not auto-generate VAPID key at %s: %s", vapid_target, exc)
+            if settings.auto_generate_vapid and not vapid_target.exists() and not vapid_target.is_symlink():
+                try:
+                    generate_vapid_key_file(vapid_target)
+                except (OSError, FileExistsError) as exc:
+                    _LOG.warning("Could not auto-generate VAPID key at %s: %s", vapid_target, exc)
 
         if sender is None and key_ref is not None:
             verify: Any = ssl.create_default_context(cafile=str(settings.ca_bundle)) if settings.ca_bundle else True
@@ -585,22 +543,6 @@ class NotificationsBundle:
             egress_policy=policy,
             max_parallel_sends=settings.max_parallel_sends,
         )
-        if subs_path is None and settings.subscriptions_path is None and not resolved_subs.exists():
-            for candidate_dir in legacy_candidates:
-                legacy_subs = candidate_dir / "push-subs.json"
-                if not legacy_subs.is_file() or legacy_subs.is_symlink():
-                    continue
-                try:
-                    if legacy_subs.resolve() == resolved_subs.resolve():
-                        continue
-                except OSError:
-                    pass
-                try:
-                    counts = import_legacy_subscriptions(legacy_subs, router, scope=settings.scope, resolve_dns=False)
-                    if counts["imported"] > 0 or counts["total"] == 0:
-                        break
-                except (OSError, ValueError) as exc:
-                    _LOG.warning("Skipped legacy push subscription import from %s: %s", legacy_subs, exc)
         roots = sessions_root or settings.sessions_root or getattr(config, "sessions_root", None) or _default_sessions_root()
         messages = load_notification_messages(settings.locale, settings.messages)
         summarize = (

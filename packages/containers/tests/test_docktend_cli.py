@@ -199,10 +199,7 @@ def test_help_on_every_command_returns_zero_with_zero_side_effects(tmp_path, mon
 
     # Help after positional arguments or flags must still print subcommand help with zero side effects.
     positional_help_cases = [
-        ["legacy-shutdown", "--help"],
-        ["--config", str(cfg), "legacy-shutdown", "--help"],
-        ["--config", str(cfg), "migrate-legacy-data", "--help"],
-        ["--config", str(cfg), "migrate-legacy-data", "--plan", "-h"],
+        ["down", "bifrost", "--help"],
         ["--config", str(cfg), "down", "bifrost", "--help"],
         ["--config", str(cfg), "unlock", "gateway", "-h"],
         ["--config", str(cfg), "bootstrap", "gateway", "--fresh", "--help"],

@@ -141,36 +141,6 @@ def test_import_legacy_flat_database(tmp_path: Path, store: TranslationCacheStor
     assert store.import_legacy(legacy) == 2
 
 
-def test_migrate_cli_non_destructive_and_idempotent(tmp_path: Path, capsys) -> None:
-    from mpdocuments.migrate import main as migrate_main
-
-    legacy = tmp_path / "tr.db"
-    target = tmp_path / "translation.sqlite3"
-    with closing(sqlite3.connect(legacy)) as conn:
-        conn.execute("CREATE TABLE tr (k TEXT PRIMARY KEY, v TEXT, t INTEGER, src TEXT)")
-        conn.executemany("INSERT INTO tr VALUES (?, ?, ?, ?)", [
-            ("tp:5:a", _env(6, "译"), 1, "papers/x.pdf"), ("tp:5:b", _env(6, "无源"), 1, ""),
-        ])
-        conn.commit()
-    before_bytes = legacy.read_bytes()
-    assert migrate_main(["--legacy-db", str(legacy), "--target", str(target), "--dry-run"]) == 0
-    dry = json.loads(capsys.readouterr().out)
-    assert dry["ok"] is True and dry["dry_run"] is True and dry["rows"] == 2
-    assert not target.exists()
-    assert migrate_main(["--legacy-db", str(legacy), "--target", str(target)]) == 0
-    real = json.loads(capsys.readouterr().out)
-    assert real["ok"] is True and real["dry_run"] is False and real["rows"] == 2
-    assert legacy.read_bytes() == before_bytes
-    assert migrate_main(["--legacy-db", str(tmp_path / "missing.db"), "--target", str(target)]) == 1
-    capsys.readouterr()
-    store = TranslationCacheStore(target)
-    try:
-        assert "tp:5:a" in store.get_many("papers/x.pdf", ["tp:5:a"])
-        assert "tp:5:b" in store.get_many("", ["tp:5:b"], fallback_any_scope=True)
-    finally:
-        store.close()
-
-
 def test_documents_bundle_auto_imports_migrated_tr_db_non_destructively(tmp_path: Path) -> None:
     from mpdocuments.bundle import DocumentsBundle
     from mpworkspace.config import WorkspaceConfig

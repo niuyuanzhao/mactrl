@@ -211,15 +211,6 @@ def test_terminal_presence_reports_live_main_socket_entrances() -> None:
     assert callable(getattr(NotificationsBundle, "set_terminal_presence", None))
 
 
-def test_migrate_reading_subcommand_is_dispatched(tmp_path: Path, capsys) -> None:
-    from mpworkspace.admin_cli import ADMIN_COMMANDS, run_admin
-
-    assert "migrate-reading" in ADMIN_COMMANDS
-    code = run_admin(["migrate-reading", "--legacy-db", str(tmp_path / "absent.db"), "--docs-root", str(tmp_path),
-                      "--state-dir", str(tmp_path / "s"), "--cache-dir", str(tmp_path / "c")])
-    assert code == 2 and "legacy database not found" in capsys.readouterr().err
-
-
 def test_cross_socket_pane_lookup_and_paste_find_client_on_other_socket(tmp_path: Path) -> None:
     """Item 11: paste and pane lookup scan the user's tmux socket dir by process kinship, not only -L."""
     sock_dir = tmp_path / f"tmux-{os.getuid()}"

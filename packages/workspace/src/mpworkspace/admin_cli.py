@@ -12,7 +12,7 @@ from mpworkspace.auth import encode_password_record, write_password_file
 from mpworkspace.proxy import default_subport_specs
 from mpworkspace.serve_map import DEFAULT_SERVE_OFFSET, apply_serve_map, compute_serve_map, resolve_tailscale_bin
 
-ADMIN_COMMANDS = frozenset({"passwd", "serve-map", "migrate-reading"})
+ADMIN_COMMANDS = frozenset({"passwd", "serve-map"})
 
 
 def _read_new_password(prompt: Callable[[str], str], stdin_line: str | None) -> str:
@@ -78,12 +78,8 @@ def run_serve_map(argv: Sequence[str]) -> int:
 
 
 def run_admin(argv: Sequence[str]) -> int:
-    """Dispatch ``passwd``, ``serve-map`` or ``migrate-reading`` (argv[0] names the subcommand)."""
+    """Dispatch ``passwd`` or ``serve-map`` (argv[0] names the subcommand)."""
     command, rest = argv[0], list(argv[1:])
     if command == "passwd":
         return run_passwd(rest)
-    if command == "migrate-reading":
-        from mpworkspace.reading_migrate import main as migrate_main
-
-        return migrate_main(rest)
     return run_serve_map(rest)

@@ -20,7 +20,7 @@ _CLI_COMMANDS: tuple[dict[str, Any], ...] = (
     {
         "name": "workspace",
         "entrypoint": "mpworkspace.commands:macctl_command",
-        "usage": "workspace [--profile PATH] [passwd | status | restart | serve | vendor | migrate-reading | uninstall | lean [TAG] | test | codeserver | ios-voice | --wrapper-manifest]",
+        "usage": "workspace [--profile PATH] [passwd | status | restart | serve | vendor | uninstall | lean [TAG] | test | codeserver | ios-voice | --wrapper-manifest]",
     },
     {
         "name": "codeserver",

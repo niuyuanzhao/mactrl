@@ -442,23 +442,6 @@ def test_test_requires_a_source_checkout_and_tools(tmp_path: Path) -> None:
                                           out=io.StringIO(), which=_which) == 2
 
 
-def test_migrate_reading_verb_passes_the_service_roots(tmp_path: Path, monkeypatch) -> None:
-    profile, _ = _profile(tmp_path, f"--docs-root={tmp_path / 'docs'}", f"--state-dir={tmp_path / 'state'}",
-                          f"--cache-dir={tmp_path / 'cache'}")
-    seen: list[list[str]] = []
-    import mpworkspace.reading_migrate as migrate
-
-    monkeypatch.setattr(migrate, "main", lambda argv: (seen.append(list(argv)), 0)[1])
-    code = commands.macctl_command(profile, "workspace", ["migrate-reading", "--legacy-db", "/x/tr.db", "--dry-run"],
-                                   runner=_Launchctl(), out=io.StringIO())
-    assert code == 0
-    assert seen == [[f"--docs-root={tmp_path / 'docs'}", f"--state-dir={tmp_path / 'state'}",
-                     f"--cache-dir={tmp_path / 'cache'}", "--legacy-db", "/x/tr.db", "--dry-run"]]
-    bare, _ = _profile(tmp_path / "bare") if (tmp_path / "bare").mkdir() is None else (None, None)
-    assert commands.macctl_command(bare, "workspace", ["migrate-reading"], runner=_Launchctl(),
-                                   out=io.StringIO()) == 1
-
-
 @pytest.mark.parametrize("argv", [
     ["workspace", "--help"],
     ["workspace", "-h"],
@@ -468,7 +451,6 @@ def test_migrate_reading_verb_passes_the_service_roots(tmp_path: Path, monkeypat
     ["workspace", "status", "--help"],
     ["workspace", "serve", "--help"],
     ["workspace", "vendor", "--help"],
-    ["workspace", "migrate-reading", "--help"],
     ["workspace", "passwd", "--help"],
     ["workspace", "lean", "--help"],
     ["workspace", "test", "--help"],

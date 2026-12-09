@@ -155,6 +155,7 @@ def register_phase_command(
     *,
     help_text: str,
     pass_profile_path: bool = False,
+    hidden: bool = False,
 ) -> None:
     """Register a standard `--profile`/`--config`/`--dry-run`/`--json` CLI command for a phase callable."""
     def callback(
@@ -174,4 +175,4 @@ def register_phase_command(
         exit_for(result)
 
     callback.__doc__ = help_text
-    app.command(name)(callback)
+    app.command(name, hidden=hidden)(callback)

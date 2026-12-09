@@ -156,8 +156,9 @@ def _profile_file(tmp_path, **fields):
 
 
 def test_every_builtin_wrapper_command_name_is_a_macctl_command(monkeypatch):
+    monkeypatch.delenv("MACTRL_PROFILE", raising=False)
     monkeypatch.delenv("MACCTL_PROFILE", raising=False)
-    names = {info.name for info in app.registered_commands}
+    names = {info.name for info in app.registered_commands} | {info.name for info in app.registered_groups}
     assert LEGACY_NAMES <= names
     res = CliRunner().invoke(app, ["completion-data", "legacy-names"])
     assert res.exit_code == 0 and LEGACY_NAMES == set(res.output.split())

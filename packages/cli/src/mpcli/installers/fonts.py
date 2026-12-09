@@ -41,8 +41,8 @@ def run_fonts_phase(profile: Any, *, dry_run: bool, runner: Runner | None = None
 
 
 def register_commands(app: typer.Typer) -> None:
-    """Add `fonts` (alias `mactex`)."""
+    """Register hidden legacy flat aliases `fonts` and `mactex` (run via `mactrl sync --only fonts`)."""
     for name in ("fonts", "mactex"):
         register_phase_command(
-            app, name, run_fonts_phase, help_text="Register TeX Live fonts in place through CoreText."
+            app, name, run_fonts_phase, help_text="Register TeX Live fonts in place through CoreText.", hidden=True
         )

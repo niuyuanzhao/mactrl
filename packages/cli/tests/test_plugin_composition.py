@@ -395,3 +395,66 @@ plugins:
     assert res_drop.exit_code == 0
     stored = tomllib.loads((packages / "homebrew.toml").read_text())
     assert stored["formulae"] == ["btop"] and stored["casks"] == ["user-cask"]
+
+
+def test_brew_prune_leaves_preserves_installed_on_request_and_reports_required_by(tmp_path, monkeypatch):
+    monkeypatch.setattr(brew, "find_brew", lambda: "/fake/brew")
+    packages = tmp_path / "packages"
+    packages.mkdir()
+    (packages / "homebrew.toml").write_text(
+        'formulae = ["btop", "libdep", "uv", "niuyuanzhao/locachy/locachy-macos-sender"]\n'
+        'casks = ["niuyuanzhao/locachy/locachy-virtual-hid"]\n',
+        encoding="utf-8",
+    )
+    profile_path = tmp_path / "profile.yaml"
+    profile_path.write_text(
+        f'state_dir: "{tmp_path / "state"}"\ncache_dir: "{tmp_path / "cache"}"\nmachine:\n  packages_dir: ./packages\n',
+        encoding="utf-8",
+    )
+    brew_info = json.dumps({
+        "formulae": [
+            {"name": "mactrl", "full_name": "niuyuanzhao/mactrl/mactrl", "dependencies": ["uv"]},
+            {"name": "btop", "full_name": "btop", "dependencies": ["libdep"]},
+        ],
+        "casks": [
+            {
+                "token": "locachy-virtual-hid",
+                "full_token": "niuyuanzhao/locachy/locachy-virtual-hid",
+                "depends_on": {"formula": ["niuyuanzhao/locachy/locachy-macos-sender"]},
+            }
+        ],
+    })
+    fake = (
+        FakeRunner()
+        .on(
+            "/fake/brew", "list", "--formula", "--full-name", "-1",
+            reply="btop\nlibdep\nuv\nniuyuanzhao/locachy/locachy-macos-sender\n",
+        )
+        .on(
+            "/fake/brew", "list", "--formula", "--installed-on-request", "--full-name", "-1",
+            reply="btop\nuv\nniuyuanzhao/locachy/locachy-macos-sender\n",
+        )
+        .on("/fake/brew", "leaves", reply="btop\n")
+        .on("/fake/brew", "info", "--installed", "--json=v2", reply=brew_info)
+    )
+    res_apply = CliRunner().invoke(
+        app, ["brew", "prune-leaves", "--profile", str(profile_path), "--apply", "--json"], obj=fake
+    )
+    assert res_apply.exit_code == 0, res_apply.output
+    data = json.loads(res_apply.output)
+    assert data["transitive_formulae"] == ["libdep"]
+    assert data["covered_by_dependents"] == ["uv", "niuyuanzhao/locachy/locachy-macos-sender"]
+    assert data["required_by"]["uv"] == ["niuyuanzhao/mactrl/mactrl"]
+    assert data["required_by"]["niuyuanzhao/locachy/locachy-macos-sender"] == [
+        "cask:niuyuanzhao/locachy/locachy-virtual-hid"
+    ]
+    assert tomllib.loads((packages / "homebrew.toml").read_text())["formulae"] == [
+        "btop", "uv", "niuyuanzhao/locachy/locachy-macos-sender"
+    ]
+
+    # Passing --strict-leaves prunes covered_by_dependents too.
+    res_strict = CliRunner().invoke(
+        app, ["brew", "prune-leaves", "--profile", str(profile_path), "--apply", "--strict-leaves", "--json"], obj=fake
+    )
+    assert res_strict.exit_code == 0, res_strict.output
+    assert tomllib.loads((packages / "homebrew.toml").read_text())["formulae"] == ["btop"]

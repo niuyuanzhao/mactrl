@@ -125,32 +125,13 @@ def test_deploy_commands_map_to_controller_actions_and_failures_return_one(tmp_p
     assert code == 1 and "not enabled" in err
 
 
-def test_pf07_migrate_legacy_data_accepts_dry_run_alias(tmp_path):
-    """PF-07: `mactrl-docker migrate-legacy-data --dry-run` is accepted as an alias for `--plan`."""
-    legacy_root = tmp_path / "legacy-data"
-    (legacy_root / "legacy-gw").mkdir(parents=True)
-    (legacy_root / "legacy-gw" / "state.txt").write_text("seed\n", encoding="utf-8")
-    prof = profile(tmp_path, GATEWAY)
-    prof["containers"]["legacy"] = {
-        "data_root": str(legacy_root),
-        "moves": [{"source": "legacy-gw", "target": "gateway"}],
-    }
-    fake = FakeDocker(responder(tmp_path / "state" / "containers"))
-    code_plan, out_plan, err_plan = run(tmp_path, prof, "migrate-legacy-data", ["--plan"], fake)
-    code_dry, out_dry, err_dry = run(tmp_path, prof, "migrate-legacy-data", ["--dry-run"], fake)
-    assert code_plan == 0 and code_dry == 0
-    assert out_plan == out_dry and "move" in out_dry
-    assert err_plan == "" and err_dry == ""
-    assert not (tmp_path / "state" / "containers" / "gateway" / "state.txt").exists()
-
-
 def test_macctl_docker_help_exits_zero_with_zero_side_effects(tmp_path):
     prof = profile(tmp_path, GATEWAY)
     fake = FakeDocker(responder(tmp_path / "state" / "containers"))
     out, err = io.StringIO(), io.StringIO()
     assert macctl_command(prof, "docker", ["--help"], out=out, err=err) == 0
     assert not err.getvalue() and "usage: macctl docker" in out.getvalue()
-    for cmd, extra in (("legacy-shutdown", ["--help"]), ("bootstrap", ["-h"]), ("down", ["gateway", "--help"])):
+    for cmd, extra in (("bootstrap", ["-h"]), ("down", ["gateway", "--help"])):
         code, out_text, err_text = run(tmp_path, prof, cmd, extra, fake)
         assert code == 0 and not err_text and f"usage: macctl docker {cmd}" in out_text
     assert fake.calls == []
@@ -213,30 +194,3 @@ def test_standalone_image_follows_the_build_policy_with_owner_and_inputs_labels(
         "image-vpnbox", BuildRecord(fingerprint=FP, image_ids=[IMAGE_ID], built_at=NOW - 15 * 86400))
     with ContainerManager(resolved, Ports(run=fake, environ={"PATH": "/usr/bin"}, clock=lambda: NOW)) as manager:
         assert manager.build_image_if_needed(image).status == "changed"  # Forced rebuild after 14 days.
-
-
-def test_sm06_cli_migrate_legacy_data_clone_plan_and_apply(tmp_path):
-    legacy = tmp_path / "legacy"
-    (legacy / "legacy-gw").mkdir(parents=True)
-    (legacy / "legacy-gw" / "state.json").write_text('{"ok": true}\n', encoding="utf-8")
-    prof = profile(tmp_path, GATEWAY)
-    prof["containers"]["legacy"] = {
-        "project_prefix": "legacy-",
-        "data_root": str(legacy),
-        "moves": [{"source": "legacy-gw", "target": "gateway"}],
-    }
-    fake = FakeDocker(responder(tmp_path / "state" / "containers"))
-
-    # --clone --plan and --clone --dry-run must both print "clone" and perform zero writes.
-    for flag in ("--plan", "--dry-run"):
-        code, out, err = run(tmp_path, prof, "migrate-legacy-data", ["--clone", flag], fake)
-        assert code == 0, err
-        assert out.startswith("clone ") and "source retained" in out
-        assert not (tmp_path / "state" / "containers" / "gateway").exists()
-
-    # Applying --clone copies atomically and retains legacy source in place.
-    code, out, err = run(tmp_path, prof, "migrate-legacy-data", ["--clone"], fake)
-    assert code == 0, err
-    assert out.startswith("done ")
-    assert (tmp_path / "state" / "containers" / "gateway" / "state.json").read_text(encoding="utf-8") == '{"ok": true}\n'
-    assert (legacy / "legacy-gw" / "state.json").read_text(encoding="utf-8") == '{"ok": true}\n'

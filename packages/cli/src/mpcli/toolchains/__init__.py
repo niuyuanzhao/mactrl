@@ -56,7 +56,7 @@ def ensure_formula(profile: Any, ctx: MachineContext, formula: str, executable: 
 
 
 def register_commands(app: typer.Typer) -> None:
-    """Add `sync-python`, `sync-node`, and `sync-rust`."""
+    """Register legacy flat toolchain aliases (`sync-python`, `sync-node`, `sync-rust`; hidden from top-level help)."""
     for command, phase, doc in (
         ("sync-python", "python", "Roll the managed CPython and exact-sync its packages."),
         ("sync-node", "node", "Roll Node to the latest LTS and sync npm globals."),
@@ -74,4 +74,4 @@ def register_commands(app: typer.Typer) -> None:
                 run_named_phase(ctx, target, phase, dry_run=dry_run, json_output=json_output)
             callback.__doc__ = doc
             return callback
-        app.command(command)(make(phase))
+        app.command(command, hidden=True)(make(phase))

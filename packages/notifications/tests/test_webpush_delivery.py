@@ -30,7 +30,7 @@ from tornado.netutil import bind_sockets
 
 from mpcore.credentials import CredentialBroker
 from mpnotifications.bundle import NotificationsBundle
-from mpnotifications.cli import import_legacy_subscriptions, main as cli_main
+from mpnotifications.cli import main as cli_main
 from mpnotifications.messages import NotificationMessages, load_notification_messages
 from mpnotifications.notice import BellNoticeComposer, compact_command, format_action, parse_summary
 from mpnotifications.router import NotificationRouter, subscription_client_id
@@ -336,67 +336,6 @@ def test_unreadable_or_non_pem_key_reference_fails_clearly(tmp_path: Path) -> No
         bundle = NotificationsBundle.from_workspace_config(config)
         with pytest.raises(LookupError, match=expected):
             bundle.public_key()
-
-
-def test_legacy_subscription_file_migrates_read_only_and_atomically(tmp_path: Path) -> None:
-    legacy = tmp_path / "legacy" / "push-subs.json"
-    legacy.parent.mkdir()
-    rows = [
-        {"endpoint": "https://web.push.example/a1", "expirationTime": None, "keys": {"p256dh": "BKey1", "auth": "Auth1"}},
-        {"endpoint": "https://fcm.example/send/b2", "keys": {"p256dh": "BKey2", "auth": "Auth2"}},
-        {"endpoint": "http://insecure.example/c3", "keys": {"p256dh": "BKey3", "auth": "Auth3"}},
-        {"endpoint": "https://web.push.example/d4"},
-        "not-an-object",
-    ]
-    legacy.write_text(json.dumps(rows), encoding="utf-8")
-    os.chmod(legacy, 0o600)
-    before = (legacy.read_bytes(), legacy.stat().st_mtime_ns)
-    store = tmp_path / "state" / "push-subscriptions.json"
-    router = NotificationRouter(store, CredentialBroker(env={}), resolver=lambda _host: ("93.184.216.34",))
-
-    assert import_legacy_subscriptions(legacy, router) == {"total": 5, "imported": 2, "skipped": 3}
-    assert (legacy.read_bytes(), legacy.stat().st_mtime_ns) == before
-    assert oct(store.stat().st_mode & 0o777) == "0o600"
-    registry = json.loads(store.read_text(encoding="utf-8"))
-    assert set(registry) == {"workspace-bell"}
-    assert set(registry["workspace-bell"]) == {
-        subscription_client_id("https://web.push.example/a1"), subscription_client_id("https://fcm.example/send/b2"),
-    }
-    assert registry["workspace-bell"][subscription_client_id("https://web.push.example/a1")]["p256dh"] == "BKey1"
-    # Re-running is idempotent and a later browser re-subscribe updates the imported row.
-    assert import_legacy_subscriptions(legacy, router)["imported"] == 2
-    router.subscribe(subscription_client_id("https://web.push.example/a1"), "https://web.push.example/a1",
-                     scope="workspace-bell", p256dh="BKeyNew", auth="AuthNew")
-    assert router.count("workspace-bell") == 2
-    # A malformed source is rejected without touching the store.
-    legacy.write_text("{}", encoding="utf-8")
-    with pytest.raises(ValueError, match="JSON list"):
-        import_legacy_subscriptions(legacy, router)
-    assert router.count("workspace-bell") == 2
-
-
-def test_notifications_bundle_auto_imports_legacy_push_subs_json(tmp_path: Path) -> None:
-    docs = tmp_path / "docs"
-    state = tmp_path / "state"
-    cache = tmp_path / "cache"
-    docs.mkdir()
-    state.mkdir()
-    cache.mkdir()
-    legacy = state / "push-subs.json"
-    legacy.write_text(
-        json.dumps([{"endpoint": "https://web.push.example/auto1", "keys": {"p256dh": "BKeyA", "auth": "AuthA"}}]),
-        encoding="utf-8",
-    )
-    os.chmod(legacy, 0o600)
-    before = legacy.read_bytes()
-
-    cfg = WorkspaceConfig(docs_root=docs, state_dir=state, cache_dir=cache)
-    bundle = NotificationsBundle.from_workspace_config(
-        cfg, resolver=lambda _host: ("93.184.216.34",),
-    )
-    assert (state / "push-subscriptions.json").is_file()
-    assert bundle._router.count("workspace-bell") == 1
-    assert legacy.read_bytes() == before
 
 
 def test_cli_generates_a_key_once(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

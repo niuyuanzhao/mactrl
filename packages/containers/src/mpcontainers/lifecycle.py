@@ -24,8 +24,7 @@ from . import prune
 from .buildpolicy import BuildRecord, BuildRecordStore, decide_build
 from .catalog import default_assets_dir
 from .compose import ComposeRunner, OrbStackAdapter, _compose_argv, _host_name, _succeeded as _ok
-from .datadirs import (MigrationPlan, apply_legacy_migration, data_root_bind_sources, plan_legacy_migration,
-                       prepare_data_dirs)
+from .datadirs import data_root_bind_sources, prepare_data_dirs
 from .fingerprint import BuildFingerprintPlanner, BuildFingerprintResult
 from .projection import project_file, project_secret
 from .resolvers import (BaseImageResolver, BuildAnchorResolver, EvidenceCache, build_arg_flags, default_http,
@@ -1061,61 +1060,3 @@ class ContainerManager:
             steps += self.cleanup("light")
         steps += self.verify_health()
         return steps
-
-    # ----- cutover only ---------------------------------------------------------------------------
-
-    def _legacy_projects(self) -> set[str]:
-        prefix = self.settings.legacy.project_prefix
-        if not prefix:
-            raise ContainersError("The profile declares no legacy project prefix.")
-        try:
-            return {p for p in prune.compose_projects(self._docker, self.context) if p.startswith(prefix)}
-        except RuntimeError as exc:
-            raise ContainersError(str(exc)) from None
-
-    def shutdown_legacy_projects(self) -> StepResult:
-        """Cutover only: stop every legacy-prefixed Compose project so new stacks can bind their ports."""
-        self.ensure_daemon()
-        projects = self._legacy_projects()
-        if self.dry_run:
-            return self._step("legacy-shutdown", "planned" if projects else "ok", ", ".join(sorted(projects)))
-        try:
-            removed = prune.down_projects(self._docker, self.context, projects, remove_volumes=False)
-        except RuntimeError as exc:
-            raise ContainersError(str(exc)) from None
-        return self._step("legacy-shutdown", "changed" if removed else "ok", ", ".join(removed))
-
-    def _legacy_root(self) -> Path:
-        if self.resolved.legacy_root is not None:
-            return self.resolved.legacy_root
-        root = self.settings.legacy.data_root
-        if not root:
-            raise ContainersError("The profile declares no legacy data root.")
-        return self.resolved.home / root[2:] if root.startswith("~/") else Path(root)
-
-    def migration_plan(self, *, clone: bool = False) -> MigrationPlan:
-        """Cutover only: classify each declared legacy move (or APFS CoW clone) using metadata."""
-        return plan_legacy_migration(
-            self._legacy_root(), self.resolved.data_root, self.settings.legacy.moves, clone=clone,
-        )
-
-    def migrate_legacy_data(self, *, clone: bool = False) -> MigrationPlan:
-        """Cutover only: move or APFS-clone legacy data directories after confirming no legacy container is running."""
-        def ensure_stopped() -> None:
-            running = [p for p in self._legacy_projects()
-                       if prune.project_containers(self._docker, self.context, p, running_only=True)]
-            if running:
-                raise ContainersError(f"Legacy projects are still running: {', '.join(sorted(running))}.")
-
-        if self.dry_run:
-            plan = self.migration_plan(clone=clone)
-            self._step("legacy-migration", "planned" if plan.pending else "ok",
-                       ", ".join(f"{s.source} -> {s.target}" for s in plan.pending))
-            return plan
-        plan = apply_legacy_migration(
-            self._legacy_root(), self.resolved.data_root, self.settings.legacy.moves,
-            ensure_stopped=ensure_stopped, clock=self.ports.clock, clone=clone,
-        )
-        noun = "clone(s)" if clone else "move(s)"
-        self._step("legacy-migration", "ok", f"{len(plan.steps)} declared {noun} settled")
-        return plan

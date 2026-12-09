@@ -57,7 +57,7 @@
   padding: 0 8px;
   background: var(--cp-head);
   border-bottom: 1px solid var(--cp-line);
-  font-size: 0.92rem;
+  font-size: 11px;
   color: var(--cp-dim);
   overflow-x: auto;
   overflow-y: hidden;
@@ -106,7 +106,13 @@
   border-bottom: 1px solid var(--cp-line);
 }
 .cp-body { flex: 1; min-height: 0; position: relative; }
-.cp-frame { width: 100%; height: 100%; border: 0; display: block; background: #fff; }
+/* `:root` sets `color-scheme: dark`, so `.cp-frame` inherits dark; per W3C CSS Color Adjustment
+   §2.1, when an iframe's color-scheme matches a dark upstream (e.g. Bifrost `html.dark`), its
+   canvas becomes transparent and exposes this background — `#fff` bleeds through Bifrost's
+   20%-alpha sidebar/header as light gray. Dark `#09090b` composites cleanly with dark upstreams,
+   while light upstreams mismatch `color-scheme: dark` and automatically receive an opaque white
+   UA canvas. */
+.cp-frame { width: 100%; height: 100%; border: 0; display: block; background: #09090b; }
 
 /* ── Code layer: full-screen overlay; the parent bar only exists on touch devices ── */
 .cp-code {
@@ -171,7 +177,7 @@
   border-bottom: 1px solid var(--cp-line);
 }
 .cp-pane .rt-nm {
-  font-size: 0.92rem;
+  font-size: 12px;
   font-weight: 600;
   color: var(--cp-fg);
   min-width: 0;
@@ -365,7 +371,7 @@
   cursor: pointer;
 }
 .cp-models .nm {
-  font-size: 0.9rem;
+  font-size: 11.5px;
   color: var(--cp-fg);
   min-width: 0;
   overflow: hidden;
@@ -400,7 +406,7 @@
   padding: 4px 0;
 }
 .cp-models .svc-eff .eh { border-bottom: 1px solid var(--cp-line); padding-bottom: 4px; }
-.cp-models .svc-eff .en { font-size: 0.85rem; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cp-models .svc-eff .en { font-size: 11px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cp-models .svc-eff .en[data-cap]::after { content: " · " attr(data-cap); font-size: 10.5px; color: var(--cp-dim); }
 .cp-models .svc-eff .eh-col { font-size: 11px; color: var(--cp-dim); text-align: center; }
 .cp-models .svc-eff .ec {
@@ -432,7 +438,7 @@
   font-size: 11px;
   cursor: pointer;
 }
-.cp-models .svc-eff .eff-t { font-size: 0.85rem; color: var(--cp-dim); }
+.cp-models .svc-eff .eff-t { font-size: 11px; color: var(--cp-dim); }
 .cp-models .svc-eff .eff-tip { font-size: 11px; color: var(--cp-dim); margin-top: 6px; line-height: 1.5; }
 .cp-models .svc-pick .pick-grp {
   flex: 1 0 100%;
@@ -448,8 +454,8 @@
 .cp-perf { grid-template-columns: minmax(0, 1fr); }
 .cp-perf .svc-hd { padding: 0; }
 .cp-perf h1, .cp-perf h2 { margin: 4px 0 8px; color: var(--cp-fg); }
-.cp-perf h1 { font-size: 1.15rem; }
-.cp-perf h2 { font-size: 1rem; }
+.cp-perf h1 { font-size: 14px; }
+.cp-perf h2 { font-size: 12px; }
 .cp-perf p { margin: 4px 0; line-height: 1.5; }
 .cp-perf .perf-scope, .cp-perf details, .cp-perf dd { overflow-wrap: anywhere; }
 .cp-perf .perf-form {
@@ -511,7 +517,7 @@
 
 /* ── Policies page ── */
 .cp-policy .rt-hd { gap: 8px; padding: 4px 0 8px; margin-bottom: 8px; }
-.cp-policy .rt-nm { font-size: 0.95rem; white-space: normal; }
+.cp-policy .rt-nm { font-size: 12px; white-space: normal; }
 .cp-policy .pol-sha { margin-left: auto; font-size: 11px; color: var(--cp-dim); font-variant-numeric: tabular-nums; }
 .cp-policy .pol-sha.ok { color: var(--cp-ok); }
 .cp-policy .pol-sha.warn { color: var(--cp-warn); }
@@ -651,7 +657,7 @@
 .cp-claude .chook .svc-ask { margin-top: 2px; }
 .cp-claude .cbody { min-width: 0; flex: 1; }
 .cp-claude .ctop { display: flex; align-items: center; gap: 6px; }
-.cp-claude .cnm { font-size: 0.95rem; font-weight: 600; color: var(--cp-fg); }
+.cp-claude .cnm { font-size: 12px; font-weight: 600; color: var(--cp-fg); }
 .cp-claude .ctop .cnm { flex: 1; min-width: 0; }
 .cp-claude .cwhy { color: var(--cp-dim); font-size: 11px; line-height: 1.5; margin-top: 2px; }
 .cp-claude .cwhy.clamp { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 1; overflow: hidden; }
@@ -689,11 +695,11 @@
   background: var(--cp-fg);
   transition: transform 0.12s;
 }
-.cp-claude .csw.on { background: var(--cp-ok); }
-.cp-claude .csw.on::after { background: var(--cp-bg); }
+.cp-claude .csw.on { background: var(--sage-bg, #3a6a52); }
 .cp-claude .csw.on::after { transform: translateX(20px); }
 .cp-claude .csw:disabled { opacity: 0.4; cursor: default; }
 .cp-claude .cenv { display: grid; grid-template-columns: 1fr auto; gap: 6px; align-items: center; padding: 5px 0; }
+.cp-claude .cenv > div:last-child { display: flex; align-items: center; gap: 4px; }
 .cp-claude .cenv + .cenv { border-top: 1px solid var(--cp-line); }
 .cp-claude .cek { font-size: 11px; color: var(--cp-dim); overflow-wrap: anywhere; }
 .cp-claude .cev { font-size: 12px; color: var(--cp-fg); overflow-wrap: anywhere; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
@@ -712,7 +718,7 @@
 }
 .cp-claude .cenv button:disabled { opacity: 0.35; cursor: default; }
 .cp-claude .hin { width: 100%; padding: 0 8px; }
-.cp-claude .cother { color: var(--cp-dim); font-size: 11px; line-height: 1.6; overflow-wrap: anywhere; }
+.cp-claude .cother { color: var(--cp-dim); font-size: 11px; line-height: 1.6; overflow-wrap: anywhere; margin: 4px 0 12px; }
 .cp-claude .svc-pick button.cur { background: var(--cp-ok-bg); color: var(--cp-ok-fg); }
 .cp-claude .cpickrow { display: grid; grid-template-columns: 54px 1fr; gap: 8px; align-items: start; }
 .cp-claude .cpicklb { color: var(--cp-dim); font-size: 11px; padding-top: 12px; }
@@ -742,7 +748,7 @@
 .cp-claude .cmore:hover { background: var(--cp-btn); color: var(--cp-fg); }
 .cp-claude .cico { width: 30px; padding: 0; font-size: 13px; line-height: 1; }
 .cp-claude .cdot { margin-left: 8px; font-size: 11px; }
-.cp-claude .cdot.ok { color: var(--cp-ok); }
+.cp-claude .cdot.ok { color: #6a8; }
 .cp-claude .cdot.bad { color: var(--cp-warn); }
 .cp-claude .cdot.wait { color: var(--cp-dim); }
 

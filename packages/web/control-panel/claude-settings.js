@@ -526,9 +526,9 @@ export function createClaudePage(kit) {
       g.rows.forEach((h) => c.appendChild(hookRow(h, dead)));
       cols.appendChild(c);
     });
-    cols.appendChild(envCard(dead));
     const mo = cst.models || {};
     if (mo.error || (mo.tiers || []).length) cols.appendChild(tierCard(mo, dead));
+    cols.appendChild(envCard(dead));
     cols.appendChild(mcpCard());
     root.appendChild(cols);
 

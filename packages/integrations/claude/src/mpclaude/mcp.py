@@ -43,10 +43,10 @@ MANAGED_SERVERS: dict[str, dict[str, Any]] = {
     "ConceptExplain": {"type": "stdio", "command": "explain-mcp-server", "args": [], "env": {}},
 }
 MANAGED_PURPOSE = {
-    "colab": "Google Colab remote GPU/TPU runtimes and code execution.",
-    "canvas": "Canvas LMS managed API; the token stays in a private store; writes ask for approval.",
-    "ConceptKnowledge": "Personal knowledge base, read or written only when the user asks.",
-    "ConceptExplain": "Concept explanation handoff for the current turn, verified by the host.",
+    "colab": "Google Colab 远程 GPU/TPU 算力与代码执行代理",
+    "canvas": "Canvas LMS 统一托管 API（密钥隔离在 ~/.config/canvas-api，读写分级审批）",
+    "ConceptKnowledge": "个人知识库：仅在用户明确要求时读取或写入当前任务相关内容",
+    "ConceptExplain": "概念讲解候选：提交当前轮的明确概念理解请求，由宿主验证后受理",
 }
 _ALLOWED_SPEC_FIELDS = frozenset({"type", "command", "args", "env", "headers", "url"})
 

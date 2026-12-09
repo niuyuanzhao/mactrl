@@ -140,16 +140,15 @@ def kill_guard_command(ctx: SetupContext) -> str:
 
 def kill_guard_declaration(ctx: SetupContext) -> SettingsDeclaration:
     return SettingsDeclaration(
-        owner="kill-guard", title="Process-kill guard",
+        owner="kill-guard", title="杀进程守卫",
         hooks={kill_guard.HOOK_EVENT: _hook(kill_guard.HOOK_MATCHER, kill_guard_command(ctx),
                                             kill_guard.HOOK_TIMEOUT)},
         markers=ctx.markers("kill-guard", kill_guard.HOOK_MARKER, *kill_guard.LEGACY_HOOK_MARKERS),
         permissions=PermissionRules(deny=kill_guard.DENY_RULES),
-        labels={"PreToolUse": "Deny dangerous kill selectors"},
-        why={"PreToolUse": "Blocks pkill -f, regex/short patterns, options after operands, killall -m, "
-                           "kill -1/0 and kill targets fed from broad lookups; native deny rules cover "
-                           "the glob-expressible subset when hooks are skipped."},
-        risk_off={"PreToolUse": "Broad kill commands run without a guard."},
+        labels={"PreToolUse": "拦截危险通配杀进程"},
+        why={"PreToolUse": "拦截 pkill -f、正则/过短模式、参数顺序颠倒、killall -m、kill -1/0 及宽泛检索喂给 "
+                           "kill 的命令；原生 deny 规则覆盖可用通配表达的子集以防跳过钩子。"},
+        risk_off={"PreToolUse": "带危险通配的杀进程命令不再受守卫拦截。"},
         confirm_off=True,
     )
 
@@ -157,14 +156,14 @@ def kill_guard_declaration(ctx: SetupContext) -> SettingsDeclaration:
 def concept_explain_declaration(ctx: SetupContext) -> SettingsDeclaration:
     attest = ctx.workspace_url.rstrip("/") + explain_hook.ATTEST_PATH
     return SettingsDeclaration(
-        owner="concept-explain", title="Concept explanation handoff (current turn binding)",
+        owner="concept-explain", title="概念讲解候选（当前轮绑定）",
         hooks={explain_hook.EVENT: _hook(explain_hook.MATCHER, ctx.command(EXPLAIN_HOOK_COMMAND, "--hook", attest),
                                          explain_hook.HOOK_TIMEOUT)},
         markers=ctx.markers("concept-explain", attest),
-        labels={"PreToolUse": "Mint a current-turn ticket for the handoff tool"},
-        why={"PreToolUse": "The hook proves to the host which human turn a handoff call belongs to; the host "
-                           "then mints a short-lived single-use ticket. Without it the tool does nothing."},
-        risk_off={"PreToolUse": "Concept handoffs are no longer accepted; the original window answers as usual."},
+        labels={"PreToolUse": "为讲解候选签发当前轮凭据"},
+        why={"PreToolUse": "讲解候选工具被调用时，钩子向宿主证明这一次调用属于哪一轮人类输入，宿主据此签发"
+                           "一张短期单次凭据；没有这张凭据，候选工具什么也不做。"},
+        risk_off={"PreToolUse": "概念讲解候选不再受理，原窗口照常回答；其它工具调用与权限流程不受影响。"},
     )
 
 
@@ -173,18 +172,20 @@ def notify_declaration(ctx: SetupContext) -> SettingsDeclaration:
     command = f"curl -sS -m 8 -X POST --data-binary @- {endpoint} >/dev/null 2>&1 || true"
     matchers = {"Notification": "permission_prompt", "PreCompact": ".*", "SessionStart": "compact"}
     return SettingsDeclaration(
-        owner="notify", title="Phone push for moments the terminal bell misses",
+        owner="notify", title="推送到手机（响铃覆盖不到的场景）",
         hooks={event: _hook(matcher, command, 12.0) for event, matcher in matchers.items()},
         markers=ctx.markers("notify", endpoint),
-        labels={"Notification": "Waiting for approval -> push", "PreCompact": "Compaction starting -> record",
-                "SessionStart": "Compaction finished -> push"},
-        why={"Notification": "Permission prompts fire hooks but write no BEL, and the idle bell is suppressed "
-                             "while a dialog is on screen, so approvals are otherwise silent.",
-             "PreCompact": "Only PreCompact's trigger distinguishes manual from automatic compaction.",
-             "SessionStart": "source=compact marks the moment compaction finished."},
-        risk_off={"Notification": "Approvals waiting on screen send no phone notification.",
-                  "PreCompact": "The server cannot tell manual from automatic compaction.",
-                  "SessionStart": "No push after compaction finishes."},
+        labels={"Notification": "等待批准 → 推送", "PreCompact": "即将压缩 → 记录",
+                "SessionStart": "压缩完成 → 推送"},
+        why={"Notification": "权限提示经由 gC() 发出，该出口只触发钩子、不写入 BEL；而常规空闲响铃的"
+                             "判断条件包含 !isDialogOnScreen()，权限提示框本身就是该 dialog。两条路径都不响铃。",
+             "PreCompact": "自动压缩不推送（Claude 会自行继续工作）；只有 PreCompact 的 trigger 能区分"
+                           "手动与自动压缩，因此需要两个钩子配合。",
+             "SessionStart": "source=compact 才对应「压缩完成」的时刻。实测 4 次压缩中，有 2 次"
+                             "在三分钟内没有任何推送。"},
+        risk_off={"Notification": "等待批准时手机不会收到任何通知，只能在屏幕上看到。",
+                  "PreCompact": "服务端无法区分手动与自动压缩，「压缩完成」通知也将不再推送。",
+                  "SessionStart": "压缩完成后不再推送（其他推送不受影响）。"},
     )
 
 
@@ -199,29 +200,40 @@ def voice_declaration(ctx: SetupContext) -> SettingsDeclaration:
         "PostToolUse": _hook(".*", _curl(endpoint, 3, discard_stdout=True), 5.0),
     }
     return SettingsDeclaration(
-        owner="voice", title="Voice copilot progress and routine approvals", hooks=events,
+        owner="voice", title="语音副驾动向与常规审批", hooks=events,
         markers=ctx.markers("voice", endpoint),
-        labels={"Stop": "Turn finished -> announce", "SubagentStop": "Subagent finished -> announce",
-                "StopFailure": "Abnormal stop -> announce", "PermissionRequest": "Routine permission -> voice approval",
-                "PostToolUse": "Tool finished -> dismiss card"},
-        why={"PermissionRequest": "Runs only after the auto-mode bridge answered ask. Without an online voice client "
-                                  "the server answers {} immediately and the terminal prompt stays; high-risk "
-                                  "requests are never voice-approvable; failures exit 0 with no output."},
-        risk_off={"PermissionRequest": "Every permission prompt stays in the local terminal."},
+        labels={"Stop": "主回合结束 → 语音播报", "SubagentStop": "子代理结束 → 语音播报",
+                "StopFailure": "异常停止 → 语音播报", "PermissionRequest": "常规权限请求 → 语音审批",
+                "PostToolUse": "工具执行完成 → 静默消卡"},
+        why={"Stop": "主会话回合结束时把停顿动向发给工作台 /api/voice/hook，由语音副驾播报结果或等待下一步指令。",
+             "SubagentStop": "后台或并行子代理结束时把结果摘要发给语音副驾，便于离开屏幕时及时得知阶段进展。",
+             "StopFailure": "会话因错误或中断异常停止时及时通知语音副驾，避免误以为仍在后台执行。",
+             "PermissionRequest": "与 auto-mode-bridge（yolonot）零冲突：只在 yolonot 判 ask 进入权限确认时接手常规审批。"
+                                  "无语音客户端在线时服务端在 <5ms 内返回 {} 保留终端弹窗；高危（Tier 2）请求在代码级禁止语音批准，"
+                                  "立即返回 {} 留回 Mac 终端；服务未启动或超时时静默退出 0 且无 stdout，绝不默认放行。",
+             "PostToolUse": "工具已在终端或语音端放行并执行完毕后，只做静默消卡（丢弃 stdout、不输出任何决策），"
+                            "收起过时的语音审批卡片，与 auto-mode-bridge 的 PostToolUse 批准回执零冲突。"},
+        risk_off={"Stop": "主会话回合结束时语音副驾不再收到动向播报，不影响 Claude Code 正常运行。",
+                  "SubagentStop": "子代理完成时语音副驾不再播报进展，不影响子代理结果回传主会话。",
+                  "StopFailure": "会话异常停止时语音副驾不再播报故障，需要回到终端查看。",
+                  "PermissionRequest": "所有需要确认的权限请求都只留在本地终端弹窗，无法通过语音副驾审批；安全性不会降低。",
+                  "PostToolUse": "在终端手动批准后，语音副驾上对应的待审批卡片不会自动收起，但不影响命令执行与 auto-mode-bridge 记账。"},
     )
 
 
 def icloud_declaration(ctx: SetupContext) -> SettingsDeclaration:
     endpoint = ctx.workspace_url.rstrip("/") + "/api/icloud/hook"
     return SettingsDeclaration(
-        owner="icloud", title="Materialize iCloud placeholders on demand",
+        owner="icloud", title="按需拉取 iCloud 占位符",
         hooks={"PreToolUse": _hook(r"^(Read|Grep|Edit|NotebookEdit)$", _curl(endpoint, 45, discard_stdout=False), 50.0)},
         markers=ctx.markers("icloud", endpoint),
-        labels={"PreToolUse": "Fetch iCloud placeholders before read/search"},
-        why={"PreToolUse": "Processes under a LaunchAgent have dataless materialization off, so reading an evicted "
-                           "file fails with EDEADLK; the workspace fetches only the targeted file. The hook never "
-                           "emits a permission decision."},
-        risk_off={"PreToolUse": "Reading evicted iCloud files fails with EDEADLK until opened manually."},
+        labels={"PreToolUse": "读/搜前自动拉取 iCloud 占位符"},
+        why={"PreToolUse": "tmux 与 Claude Code 跑在 LaunchAgent 进程树下，系统默认关闭 VFS 占位符自动下载，"
+                           "直接 Read/Grep 被 iCloud 逐出的文件会报 EDEADLK (os error 11)。"
+                           "钩子只通过工作台下载线程按需拉取本次目标文件（目录搜索有数量与体积上限），"
+                           "不开启进程级 ON，避免全盘扫描撑爆磁盘，也不参与权限放行决策。"},
+        risk_off={"PreToolUse": "Claude 读取或搜索 iCloud 云端占位符文件时会直接报 EDEADLK / os error 11，"
+                                "需先手动在访达或工作台文件树中点开下载；本地文件不受影响。"},
     )
 
 
@@ -231,14 +243,20 @@ def auto_mode_bridge_declaration(ctx: SetupContext) -> SettingsDeclaration:
            "|| printf '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\"}}'")
     post = f"curl -sS -m 8 -X POST {endpoint} -d @- >/dev/null 2>&1 || true"
     return SettingsDeclaration(
-        owner="auto-mode-bridge", title="Command auto-approval (classifier bridge)",
+        owner="auto-mode-bridge", title="命令自动批准（分类器）",
         hooks={"PreToolUse": _hook(".*", pre, 60.0), "PostToolUse": _hook(".*", post, 12.0)},
         markers=ctx.markers("auto-mode-bridge", endpoint),
         values=(ValueRule(("env", "CLAUDE_CODE_AUTO_MODE_SERVER"), "0"),),
-        labels={"PreToolUse": "Ask the classifier before each tool call", "PostToolUse": "Record approvals"},
-        why={"PreToolUse": "The gateway's classifier judges commands; failures fall back to the native flow.",
-             "PostToolUse": "Approval receipts keep the classifier from inferring denials."},
-        risk_off={"PreToolUse": "Every command needs manual approval."},
+        labels={"PreToolUse": "判定是否允许", "PostToolUse": "记录用户批准（批准回执）"},
+        why={"PreToolUse": "每次工具调用前先询问容器中的 yolonot；它判定输入中带 command 的工具"
+                           "（如 Bash、Monitor），其他工具直接返回空结果，由 Claude 原生权限处理。",
+             "PostToolUse": "命令执行完成后才发送，yolonot 用它记录「用户已批准」（hook.go:339-354 "
+                            "saveApproved）。它与「判定是否允许」覆盖同一批工具；缺少任何一个，"
+                            "该工具已批准过的命令在下次重试时会被视为用户曾拒绝。"},
+        risk_off={"PreToolUse": "恢复为 Claude 原生权限提示，每条命令都需要手动确认（安全性不会降低）。",
+                  "PostToolUse": "🔴 会重新引入硬拒绝缺陷：yolonot 收不到批准回执，hook.go:460 会把"
+                                 "「重试同一条命令」推断为用户曾拒绝，进而硬拒绝已批准过的命令。"
+                                 "实测 13 天：20 条 session_deny，19 条误记的 human/deny。"},
         confirm_off=True,
     )
 

@@ -42,8 +42,14 @@ _HEALTH_LINE = re.compile(r"^(?P<name>[A-Za-z0-9._-]+):\s+(?P<where>.*?)\s+-\s+(
 _HEALTH_TTL = 20.0
 
 
-def _default_cli_runner(argv: Sequence[str], env: Mapping[str, str], timeout: float) -> ProcessResult:
-    return run_argv(argv, env=env, timeout=timeout)
+def _default_cli_runner(
+    argv: Sequence[str],
+    env: Mapping[str, str],
+    timeout: float,
+    *,
+    cwd: Path | None = None,
+) -> ProcessResult:
+    return run_argv(argv, env=env, timeout=timeout, cwd=cwd)
 
 
 def _settings_module() -> Any:
@@ -419,7 +425,48 @@ class ClaudePanel:
         items, err = await asyncio.to_thread(self.mcp_list)
         return ok({"servers": items, "error": err, "repo_managed": sorted(self.mcp_wants())})
 
-    def _cli(self, argv: Sequence[str], timeout: float) -> ProcessResult:
+    def _trusted_cwd(self) -> Path | None:
+        """Pick an existing trusted directory from `.claude.json` so `claude mcp list` actually probes servers.
+
+        Under launchd the workspace inherits `cwd=/`, which Claude Code treats as untrusted and skips
+        every connectivity check (`Not checked (folder not trusted; run 'claude' here)`).
+        """
+        home_raw = self._env.get("HOME")
+        home = Path(home_raw).expanduser() if home_raw else Path.home()
+        try:
+            doc = json.loads((self.claude_json_dir() / ".claude.json").read_bytes())
+        except (OSError, ValueError):
+            doc = None
+        if isinstance(doc, dict) and isinstance(doc.get("projects"), dict):
+            candidates: list[tuple[bool, bool, bool, int, str, Path]] = []
+            for raw_path, entry in doc["projects"].items():
+                if not isinstance(raw_path, str) or not isinstance(entry, dict):
+                    continue
+                if not entry.get("hasTrustDialogAccepted"):
+                    continue
+                path = Path(raw_path)
+                try:
+                    if not path.is_dir():
+                        continue
+                    has_dot_mcp = (path / ".mcp.json").exists()
+                except OSError:
+                    continue
+                has_proj_mcp = bool(entry.get("mcpServers"))
+                not_under_home = path != home and home not in path.parents
+                candidates.append((has_proj_mcp, has_dot_mcp, not_under_home, len(path.parts), str(path), path))
+            if candidates:
+                candidates.sort()
+                return candidates[0][5]
+        try:
+            if home.is_dir():
+                return home
+        except OSError:
+            pass
+        return None
+
+    def _cli(self, argv: Sequence[str], timeout: float, *, cwd: Path | None = None) -> ProcessResult:
+        if self._runner is _default_cli_runner:
+            return _default_cli_runner(list(argv), self.cli_env(), timeout, cwd=cwd)
         return self._runner(list(argv), self.cli_env(), timeout)
 
     def _registry_op(self, name: str, spec: dict[str, Any], *, remove: bool) -> tuple[int | None, str]:
@@ -512,7 +559,7 @@ class ClaudePanel:
 
     async def _probe_health(self, _key: str) -> dict[str, Any]:
         try:
-            result = await asyncio.to_thread(self._cli, self._cfg.health_argv, 60.0)
+            result = await asyncio.to_thread(self._cli, self._cfg.health_argv, 60.0, cwd=self._trusted_cwd())
         except FileNotFoundError:
             raise _HealthProbeFailed({"health": {}, "error": MSG.message("mcp.cli_missing")}) from None
         if result.timed_out:

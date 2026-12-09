@@ -848,7 +848,9 @@ test('mountControlPanel forwards synchronous, idempotent touch suspend and resum
   });
   h.panel.activate();
   const code = h.panel.code;
-  cpButton(h.panel.root, '代码').click();
+  // Code (VS Code) is a peer overlay opened via #codebtn, NOT a tab inside #svc.
+  assert.equal(findAll(h.panel.root, (n) => n.tagName === 'BUTTON' && n.textContent === '代码').length, 0);
+  code.open();
   assert.deepEqual(order, ['suspend']);
   code.open();
   assert.deepEqual(order, ['suspend']);
@@ -934,7 +936,9 @@ test('mountControlPanel: overlay close buttons and Escape call onClose; Escape c
   const h = cpShellHarness({ onClose: () => { closed++; } });
   assert.ok(h.panel.root.classList.contains('cp-overlay'));
   h.panel.activate();
-  cpButton(h.container, '代码').click();
+  const tabs = findAll(h.container, (n) => n.getAttribute?.('role') === 'tab').map((n) => n.textContent);
+  assert.deepEqual(tabs, ['Bifrost', 'CPAMC', 'AI Studio', '模型', 'UCP 性能', '策略', '主机', 'Claude']);
+  h.panel.code.open();
   assert.equal(h.panel.code.isOpen, true);
   h.doc.dispatch('keydown', { key: 'Escape' });
   assert.equal(h.panel.code.isOpen, false);
@@ -1868,8 +1872,8 @@ test('claude page: open reads settings, then MCP, then health, and paints server
   assert.equal(api.calls[2].opts.timeoutMs, 120000, 'slow health probe gets a generous timeout');
   const root = page.root;
   assert.deepEqual(claudePerfTexts(root, 'rt-nm'), [
-    'Notifications', 'Guard', 'env（注入每个会话的环境变量）',
-    '档位 → UCP 路由（核对）', 'MCP 服务器',
+    'Notifications', 'Guard', '档位 → UCP 路由（核对）',
+    'env（注入每个会话的环境变量）', 'MCP 服务器',
   ]);
   assert.deepEqual(claudePerfTexts(root, 'cnm'), ['Stop alert', 'Idle alert', 'Pre guard']);
   assert.equal(root.querySelectorAll('.csw').filter((n) => n.classList.contains('on')).length, 2);

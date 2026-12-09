@@ -136,11 +136,7 @@ export function mountControlPanel({
   };
   if (closable) bar.appendChild(closeButton());
   const [bifrost, cpa, a2a] = SERVICE_TABS;
-  for (const t of [bifrost, cpa]) addTab(t.id, t.label, '', () => show(t.id));
-  addTab('code', S.code, S.codeTitle, () => {
-    if (active) code.open();
-  });
-  addTab(a2a.id, a2a.label, '', () => show(a2a.id));
+  for (const t of [bifrost, cpa, a2a]) addTab(t.id, t.label, '', () => show(t.id));
   for (const spec of PAGE_TABS) addTab(spec.id, S[spec.id], '', () => show(spec.id));
   bar.appendChild(el('span', 'grow'));
   if (!standalone && typeof onPop === 'function') {
@@ -175,7 +171,7 @@ export function mountControlPanel({
 
   // Hide everything, stop every page, then show exactly one: a table instead of per-page branches.
   function show(id) {
-    if (!tabButtons.has(id) || id === 'code') return;
+    if (!tabButtons.has(id)) return;
     if (disposed || !active) {
       view = id;
       return;

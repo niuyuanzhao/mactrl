@@ -783,6 +783,34 @@ def test_mcp_management_runs_claude_mcp_and_verifies_the_registry(tmp_path: Path
         service.close()
 
 
+def test_claude_mcp_health_picks_clean_trusted_cwd(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    docs = home / "Documents"
+    dirty = home / "dirty"
+    untrusted = home / "untrusted"
+    for d in (docs, dirty, untrusted):
+        d.mkdir(parents=True)
+    (dirty / ".mcp.json").write_text("{}")
+    (home / ".claude.json").write_text(json.dumps({
+        "projects": {
+            str(untrusted): {"hasTrustDialogAccepted": False},
+            str(tmp_path / "missing"): {"hasTrustDialogAccepted": True},
+            str(dirty): {"hasTrustDialogAccepted": True, "mcpServers": {"p": {"command": "x"}}},
+            str(docs): {"hasTrustDialogAccepted": True},
+        },
+    }))
+    config = _config(tmp_path, {"claude": {"claude_bin": "claude"}})
+    service = build_control_panel_service(config, overrides=ControlPanelOverrides(claude={
+        "env": {"HOME": str(home), "PATH": "/usr/bin"},
+    }))
+    try:
+        assert service.claude._trusted_cwd() == docs
+        (home / ".claude.json").unlink()
+        assert service.claude._trusted_cwd() == home
+    finally:
+        service.close()
+
+
 def test_disabled_bundle_routes_are_absent_and_enabled_routes_are_mounted(tmp_path: Path) -> None:
     async def run() -> None:
         config = _config(tmp_path)

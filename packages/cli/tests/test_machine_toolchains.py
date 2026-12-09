@@ -447,3 +447,74 @@ def test_sync_python_and_inventory_fall_back_to_homebrew_src_when_no_monorepo_ca
     assert not (installed - keep)
 
 
+def test_sync_python_direct_url_reinstall_is_idempotent_and_rebuilds_only_changed_packages(
+    tmp_path: Path, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only changed local file:// packages (or interpreter rolls) get --reinstall-package / --refresh-package."""
+    from mpcli.plugins import PluginLoadSpec
+
+    monkeypatch.delenv("MACTRL_SOURCE_DIR", raising=False)
+    monkeypatch.delenv("MACTRL_HOMEBREW_SRC", raising=False)
+    target = _interpreter(home, "3.15.2")
+    packages = _packages(tmp_path)
+    cache_dir = tmp_path / "cache"
+    monorepo = _make_mactrl_source_tree(cache_dir / "plugins" / "niuyuanzhao__mactrl", with_plugin=True)
+    profile = make_profile(
+        tmp_path,
+        packages_dir=packages,
+        enabled_modules=["core"],
+        plugins=[PluginLoadSpec(name="mactrl-demo", source="github:niuyuanzhao/mactrl@main#packages/demo", module="core")],
+    )
+
+    def _run_once(py_target: Path, list_reply: str, *, check_rc: int = 0):
+        fake = (
+            FakeRunner()
+            .on(UV, "python", "list", reply=list_reply)
+            .on(UV, "python", "find", reply=str(py_target) + "\n")
+            .on(str(py_target), reply=check_rc)
+            .on(UV)
+        )
+        outcome = python.run_phase(profile, dry_run=False, runner=fake)
+        compile_argv = next(argv for argv in fake.argvs() if argv[1:3] == ["pip", "compile"])
+        sync_argv = next(argv for argv in fake.argvs() if argv[1:3] == ["pip", "sync"])
+        reinstalled = [sync_argv[i + 1] for i in range(len(sync_argv) - 1) if sync_argv[i] == "--reinstall-package"]
+        refreshed = [compile_argv[i + 1] for i in range(len(compile_argv) - 1) if compile_argv[i] == "--refresh-package"]
+        return outcome, refreshed, reinstalled
+
+    # Run 1 (no state yet): all 4 local file:// packages are refreshed & reinstalled.
+    r1, ref1, rein1 = _run_once(target, LIST)
+    assert r1.status == "changed", r1.message
+    assert set(rein1) == {"mactrl-core", "mactrl-host", "mactrl", "mactrl-demo"}
+    assert set(ref1) == set(rein1)
+
+    # Run 2 (nothing changed): ZERO --refresh-package and ZERO --reinstall-package flags.
+    r2, ref2, rein2 = _run_once(target, LIST)
+    assert r2.status == "changed", r2.message
+    assert ref2 == [] and rein2 == []
+
+    # Run 3 (edit only packages/demo, but import checks fail): demo is rebuilt, state is NOT updated.
+    (monorepo / "packages" / "demo" / "extra.py").write_text("X = 1\n", encoding="utf-8")
+    r3_fail, ref3_fail, rein3_fail = _run_once(target, LIST, check_rc=1)
+    assert r3_fail.status == "failed"
+    assert ref3_fail == ["mactrl-demo"] and rein3_fail == ["mactrl-demo"]
+
+    # Run 3b (checks pass now): still rebuilds ONLY mactrl-demo and persists its new fingerprint.
+    r3_ok, ref3_ok, rein3_ok = _run_once(target, LIST, check_rc=0)
+    assert r3_ok.status == "changed", r3_ok.message
+    assert ref3_ok == ["mactrl-demo"] and rein3_ok == ["mactrl-demo"]
+
+    # Run 3c (unchanged again): back to ZERO rebuilds.
+    r3_clean, ref3_clean, rein3_clean = _run_once(target, LIST)
+    assert r3_clean.status == "changed", r3_clean.message
+    assert ref3_clean == [] and rein3_clean == []
+
+    # Run 4 (CPython rolls 3.15.2 -> 3.15.3): all 4 local packages reinstall into the new interpreter.
+    target_new = _interpreter(home, "3.15.3")
+    list_new = LIST + "cpython-3.15.3-macos-aarch64-none <download available>\n"
+    r4, ref4, rein4 = _run_once(target_new, list_new)
+    assert r4.status == "changed", r4.message
+    assert set(rein4) == {"mactrl-core", "mactrl-host", "mactrl", "mactrl-demo"}
+    assert set(ref4) == set(rein4)
+
+
+

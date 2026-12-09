@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
+import hashlib
 import importlib.metadata as importlib_metadata
 import json
 import os
@@ -28,7 +29,18 @@ REQUIREMENTS_FILE = "python-requirements.txt"
 OVERRIDES_FILE = "python-overrides.txt"
 CHECKS_FILE = "python-import-checks.txt"
 CONSOLE_MANIFEST = "python-console-scripts.txt"
+DIRECT_URL_STATE = "python-direct-urls.json"
 HOMEBREW_SRC_ENV = "MACTRL_HOMEBREW_SRC"
+_FINGERPRINT_SKIP_DIRS = frozenset({
+    "__pycache__",
+    ".git",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    "build",
+    "dist",
+    "node_modules",
+})
 _SELF_MACTRL_PACKAGES: tuple[tuple[str, str, str], ...] = (
     ("mactrl-core", "yaml-roundtrip", "core"),
     ("mactrl-host", "", "host"),
@@ -268,9 +280,9 @@ def _resolve_python_files(
     )
 
 
-def _direct_url_packages(lines: Sequence[str]) -> list[str]:
-    """Canonical names of PEP 508 requirements using a direct URL (file://, git+, http(s)://)."""
-    names: list[str] = []
+def _direct_url_specs(lines: Sequence[str]) -> list[tuple[str, str]]:
+    """Canonical `(name, url)` pairs of PEP 508 requirements using a direct URL (file://, git+, http(s)://)."""
+    specs: list[tuple[str, str]] = []
     seen: set[str] = set()
     for raw in lines:
         cleaned = raw.strip()
@@ -284,8 +296,96 @@ def _direct_url_packages(lines: Sequence[str]) -> list[str]:
             canon = canonicalize_name(req.name)
             if canon not in seen:
                 seen.add(canon)
-                names.append(canon)
-    return names
+                specs.append((canon, req.url))
+    return specs
+
+
+def _direct_url_packages(lines: Sequence[str]) -> list[str]:
+    """Canonical names of PEP 508 requirements using a direct URL (file://, git+, http(s)://)."""
+    return [name for name, _ in _direct_url_specs(lines)]
+
+
+def _fingerprint_direct_url(url: str) -> str | None:
+    """Content SHA-256 of a local `file://` package directory/archive, or None for remote/missing URLs."""
+    pkg_path = _file_url_to_path(url)
+    if pkg_path is None:
+        return None
+    try:
+        if pkg_path.is_file():
+            digest = hashlib.sha256()
+            digest.update(url.encode("utf-8", "surrogateescape") + b"\0file\0")
+            with pkg_path.open("rb") as fh:
+                while chunk := fh.read(65536):
+                    digest.update(chunk)
+            return digest.hexdigest()
+        if not pkg_path.is_dir():
+            return None
+        digest = hashlib.sha256()
+        digest.update(url.encode("utf-8", "surrogateescape") + b"\0dir\0")
+        for dirpath, dirnames, filenames in os.walk(pkg_path):
+            dirnames[:] = sorted(
+                d for d in dirnames
+                if d not in _FINGERPRINT_SKIP_DIRS and not d.endswith(".egg-info")
+            )
+            for fn in sorted(filenames):
+                if fn.endswith((".pyc", ".pyo")):
+                    continue
+                fp = os.path.join(dirpath, fn)
+                if os.path.islink(fp):
+                    continue
+                rel = os.path.relpath(fp, pkg_path)
+                digest.update(rel.encode("utf-8", "surrogateescape") + b"\0")
+                with open(fp, "rb") as fh:
+                    while chunk := fh.read(65536):
+                        digest.update(chunk)
+                digest.update(b"\0")
+        return digest.hexdigest()
+    except OSError:
+        return None
+
+
+def _load_direct_url_state(state_file: Path) -> tuple[str | None, dict[str, str]]:
+    try:
+        raw = json.loads(state_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None, {}
+    if not isinstance(raw, dict):
+        return None, {}
+    python_path = raw.get("python") if isinstance(raw.get("python"), str) else None
+    pkgs_raw = raw.get("packages")
+    if not isinstance(pkgs_raw, dict):
+        return python_path, {}
+    return python_path, {str(k): str(v) for k, v in pkgs_raw.items() if isinstance(k, str) and isinstance(v, str)}
+
+
+def _stale_direct_url_packages(
+    specs: Sequence[tuple[str, str]],
+    *,
+    target_python: Path,
+    state_file: Path,
+) -> tuple[list[str], dict[str, str]]:
+    """Return `(stale_names, current_fingerprints)` so unchanged local `file://` packages are not rebuilt."""
+    if not specs:
+        return [], {}
+    recorded_py, recorded_pkgs = _load_direct_url_state(state_file)
+    same_interpreter = recorded_py == str(target_python)
+    prev = recorded_pkgs if same_interpreter else {}
+    stale: list[str] = []
+    current: dict[str, str] = {}
+    for name, url in specs:
+        fp = _fingerprint_direct_url(url)
+        if fp is None:
+            stale.append(name)
+            continue
+        current[name] = fp
+        if prev.get(name) != fp:
+            stale.append(name)
+    return stale, current
+
+
+def _save_direct_url_state(state_file: Path, target_python: Path, fingerprints: Mapping[str, str]) -> None:
+    payload = {"python": str(target_python), "packages": dict(sorted(fingerprints.items()))}
+    write_file_locked(state_file, (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8"))
 
 
 def _run_checked(ctx: MachineContext, argv: Sequence[str], *, capture: bool = False,
@@ -666,7 +766,7 @@ def run_phase(
             if (plugin_overrides or overrides_file is None)
             else None
         )
-        direct_pkgs = _direct_url_packages(effective_reqs)
+        direct_specs = _direct_url_specs(effective_reqs)
         uv = ensure_formula(profile, ctx, "uv", "uv")
         uv_python_dir = _uv_python_dir(ctx)
         installed = installed_stable_versions(uv_python_dir)
@@ -719,11 +819,16 @@ def run_phase(
             return PhaseResult(name="python", status="changed", actions=tuple(actions), warnings=tuple(warnings))
         if not offline_mode:
             # Install the versioned interpreter without flipping ~/.local/bin/python{,3} before checks pass.
-            _run_checked(ctx, [uv, "python", "install", version])
+            install_argv = [uv, "python", "install", "--quiet", version] if latest in installed else [uv, "python", "install", version]
+            _run_checked(ctx, install_argv)
         found = _run_checked(ctx, [uv, "python", "find", version], capture=True).decode("utf-8", errors="replace").strip()
         target = Path(found.splitlines()[-1]) if found else Path("")
         if not found:
             raise ToolchainError(f"uv python find {version} returned an empty path.")
+        direct_state_file = ctx.state_dir / DIRECT_URL_STATE
+        stale_direct_pkgs, current_direct_fps = _stale_direct_url_packages(
+            direct_specs, target_python=target, state_file=direct_state_file
+        )
         ctx.cache_dir.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=ctx.cache_dir) as staging:
             staging_dir = Path(staging)
@@ -745,14 +850,14 @@ def run_phase(
             if offline_mode:
                 compile_argv.append("--offline")
             else:
-                for pkg in direct_pkgs:
+                for pkg in stale_direct_pkgs:
                     compile_argv.extend(["--refresh-package", pkg])
             _run_checked(ctx, compile_argv)
             sync_argv = [uv, "pip", "sync", "--python", str(target), "--break-system-packages"]
             if offline_mode:
                 sync_argv.append("--offline")
             else:
-                for pkg in direct_pkgs:
+                for pkg in stale_direct_pkgs:
                     sync_argv.extend(["--reinstall-package", pkg])
             sync_argv.append(str(lock))
             _run_checked(ctx, sync_argv)
@@ -763,6 +868,8 @@ def run_phase(
             raise ToolchainError(
                 "Import checks failed after sync (a package may have been silently downgraded): "
                 + "; ".join(failed_checks))
+        if current_direct_fps:
+            _save_direct_url_state(direct_state_file, target, current_direct_fps)
         # Atomically switch ~/.local/bin/python{,3} ONLY after compile, sync, and import checks all pass.
         replace_symlink(target, ctx.local_bin / "python")
         replace_symlink(target, ctx.local_bin / "python3")

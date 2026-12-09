@@ -996,7 +996,7 @@ test('popout: isPopoutWindow reads ?pop and popBackPos maps only side-by-side po
   assert.deepEqual(popBackPos(both, 'a.pdf', storage).tp, { on: true, mode: 'zh', mark });
 });
 
-test('popout: popOut opens about:blank synchronously, hands off the snapshot once and shows the main stub', async (t) => {
+test('popout: popOut opens about:blank synchronously, hands off the snapshot once and renders NO stub in the main window', async (t) => {
   const h = harness(t);
   const storage = createFakeStorage();
   storage.setItem('pop:h:stale', '{}');
@@ -1023,7 +1023,7 @@ test('popout: popOut opens about:blank synchronously, hands off the snapshot onc
   assert.deepEqual(main.reading.calls, [['flush'], ['close', true]]);
   assert.equal(main.popout.popped, true);
   assert.deepEqual(main.poppedLog, [true]);
-  assert.equal(stubOf(main.stubHost).textContent, '预览已在独立窗口中打开移回主窗口');
+  assert.equal(stubOf(main.stubHost), null, 'the main window must never show a popout stub banner');
   assert.equal(await main.popout.popOut(), true);
   assert.equal(main.win.opened.length, 1, 'a second click focuses instead of opening');
   assert.equal(child.focused, 1);
@@ -1806,7 +1806,8 @@ test('surface boot: reopens this window choice, else the newest shared item or t
   const popped = await boot({ remembered: 'b', peer: true });
   assert.deepEqual(popped.opened, [], 'a live popout keeps the preview there');
   assert.equal(popped.surface.popout.popped, true);
-  assert.ok(findAll(popped.view.elements.previewBody, (n) => n.getAttribute?.('data-role') === 'popout-stub')[0]);
+  assert.equal(findAll(popped.view.elements.previewBody, (n) => n.getAttribute?.('data-role') === 'popout-stub').length, 0,
+    'main window must never render a popout-stub banner when preview is popped out');
   await popped.view.openAndReloadDocument('docs/c.md', 'c.md');
   await drain();
   assert.deepEqual(popped.opened, [], 'opens are routed to the popout while popped');
@@ -1845,4 +1846,70 @@ test('wireReadingSurface mounts follow toggle into followHost when provided and 
   assert.equal(inMenu[0].classList.contains('is-active'), false);
   surface.dispose();
   assert.equal(findAll(followHost, (n) => n.getAttribute?.('data-action') === 'preview-follow').length, 0);
+});
+
+test('wireReadingSurface renders compact dock icon before #pvhide, guards #filesshow, and preview.css covers hoisted popout #pvbar', async (t) => {
+  const clock = createFakeTimers().install();
+  t.after(() => clock.uninstall());
+  const doc = createFakeDocument();
+  const win = popWindow({ search: '?pop=1&host=h1', storage: createFakeStorage() });
+  const { view } = bootView(doc);
+  const hideBtn = doc.createElement('button');
+  hideBtn.setAttribute('id', 'pvhide');
+  view.elements.hidePreviewBtn = hideBtn;
+  view.elements.previewHeader.appendChild(hideBtn);
+  const api = surfaceApi([], { list: [] });
+  const openFiles = createOpenFilesController({ api });
+  const readingSync = createReadingSync({ api, watch: false, openFiles, timers: clock, now: () => clock.now });
+  const bus = createBus();
+  let showedFiles = 0;
+  const surface = wireReadingSurface({
+    document: doc, window: win, view, readingSync, openFiles,
+    isDetachedSurface: true, timers: clock, now: () => clock.now, channelFactory: bus.factory,
+    onShowFiles: () => { showedFiles += 1; },
+  });
+  t.after(() => { surface.dispose(); readingSync.close(); });
+
+  const headerChildren = view.elements.previewHeader.children;
+  const filesShow = doc.getElementById('filesshow');
+  const dock = doc.getElementById('pvdock');
+  assert.equal(headerChildren[0], filesShow, '#filesshow prepends at far left of previewHeader');
+  assert.equal(filesShow.textContent, '▤');
+  assert.equal(filesShow.getAttribute('title'), '展开文件栏');
+  filesShow.click();
+  assert.equal(showedFiles, 1);
+
+  assert.ok(dock, '#pvdock mounts in popout mode');
+  assert.equal(dock.classList.contains('ctl-sm'), true);
+  assert.equal(dock.classList.contains('ws-icon-btn'), true);
+  assert.equal(dock.getAttribute('title'), '移回主窗口');
+  assert.ok(dock.children.some((n) => n.tagName === 'SVG'), '#pvdock renders the legacy dock SVG icon');
+  assert.ok(headerChildren.indexOf(dock) < headerChildren.indexOf(hideBtn), '#pvdock sits before #pvhide');
+  assert.equal(doc.getElementById('pvpop'), null);
+
+  // Guard: when #filesshow already exists (mounted by files-preview-view), never duplicate it.
+  const doc2 = createFakeDocument();
+  const win2 = popWindow({ search: '?pop=1&host=h2', storage: createFakeStorage() });
+  const { view: view2 } = bootView(doc2);
+  const existingShow = doc2.createElement('button');
+  existingShow.setAttribute('id', 'filesshow');
+  view2.elements.previewHeader.appendChild(existingShow);
+  const openFiles2 = createOpenFilesController({ api });
+  const readingSync2 = createReadingSync({ api, watch: false, openFiles: openFiles2, timers: clock, now: () => clock.now });
+  const surface2 = wireReadingSurface({
+    document: doc2, window: win2, view: view2, readingSync: readingSync2, openFiles: openFiles2,
+    isDetachedSurface: true, timers: clock, now: () => clock.now, channelFactory: bus.factory,
+    onShowFiles: () => {},
+  });
+  t.after(() => { surface2.dispose(); readingSync2.close(); });
+  assert.equal(findAll(view2.elements.previewHeader, (n) => n.id === 'filesshow').length, 1);
+
+  const previewCss = readFileSync(new URL('../preview/preview.css', import.meta.url), 'utf8');
+  assert.match(previewCss, /body\.pop\.pop-files-off[\s\S]*#filesshow\s*\{[^}]*display:\s*inline-flex/);
+  assert.match(previewCss, /body\.pop\s+#pvbar::before/);
+  assert.match(previewCss, /body\.pop\.pop-files-off\s+#pvbar::before\s*\{\s*display:\s*none;/);
+  assert.match(previewCss, /\.ws-preview-bar\.is-zh\s+:is\(#pvcrop/);
+  assert.match(previewCss, /body\.pop:has\(\[data-role="reading-hold"\]\)\s+#pvbar/);
+  assert.match(previewCss, /\.ws-preview-bar\s+#pvlay\s*>\s*button:first-child\s*\{\s*border-radius:\s*var\(--ctl-r\)\s+0\s+0\s+var\(--ctl-r\)/);
+  assert.match(previewCss, /\.ws-preview-bar\s+#pvlay\s*>\s*button:last-child\s*\{\s*border-radius:\s*0\s+var\(--ctl-r\)\s+var\(--ctl-r\)\s+0/);
 });

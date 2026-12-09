@@ -340,6 +340,72 @@ export async function createWorkspaceShell({
       if (upBtn.parentNode !== filesBar) filesBar.insertBefore(upBtn, crumbs);
       if (sortBtn.parentNode !== filesBar) filesBar.insertBefore(sortBtn, crumbs);
     }
+    syncCrumbLeft();
+  }
+
+  let crumbLeftVal = '';
+  function syncCrumbLeft() {
+    if (disposed) return;
+    const ph = filesPreviewView?.elements?.filesBar ?? query('filesbar');
+    const root = doc?.documentElement;
+    if (!ph || !root?.style?.setProperty || typeof ph.getBoundingClientRect !== 'function') return;
+    const btns = [...(ph.children ?? [])].filter((el) => el?.tagName === 'BUTTON' && el.offsetWidth > 0);
+    if (!btns.length) return;
+    const right = Math.max(...btns.map((b) => b.getBoundingClientRect().right));
+    const base = ph.getBoundingClientRect().left - (ph.scrollLeft || 0);
+    if (!Number.isFinite(right) || !Number.isFinite(base) || right <= base) return;
+    const next = `${Math.round(right - base + 8)}px`;
+    if (next === crumbLeftVal) return;
+    crumbLeftVal = next;
+    root.style.setProperty('--crumbl', next);
+  }
+
+  let crumbRightVal = '';
+  let crumbRightRaf = 0;
+  function doSyncCrumbRight() {
+    crumbRightRaf = 0;
+    if (disposed || isDetachedSurface) return;
+    const ph = doc?.querySelector?.('.ws-term-bar');
+    const root = doc?.documentElement;
+    if (!ph || !root?.style?.setProperty || typeof ph.getBoundingClientRect !== 'function') return;
+    const grow = ph.querySelector?.('.grow');
+    if (!grow) return;
+    const vis = [];
+    let after = false;
+    for (const ch of ph.children ?? []) {
+      if (ch === grow) { after = true; continue; }
+      if (!after || ch.hidden) continue;
+      const cs = typeof win?.getComputedStyle === 'function' ? win.getComputedStyle(ch) : null;
+      if (cs && cs.display === 'none') continue;
+      const rect = typeof ch.getBoundingClientRect === 'function' ? ch.getBoundingClientRect() : null;
+      if (rect && rect.width > 0) vis.push(rect.left);
+    }
+    const vw = win?.innerWidth || root.clientWidth || 0;
+    if (!vis.length || !vw) return;
+    const minL = Math.min(...vis);
+    if (!Number.isFinite(minL) || vw <= minL) return;
+    const next = `${Math.round(vw - minL + 8)}px`;
+    if (next === crumbRightVal) return;
+    crumbRightVal = next;
+    root.style.setProperty('--crumbr', next);
+  }
+
+  function syncCrumbRight() {
+    if (disposed || isDetachedSurface) return;
+    if (crumbRightRaf) return;
+    if (typeof win?.requestAnimationFrame === 'function') {
+      crumbRightRaf = win.requestAnimationFrame(doSyncCrumbRight);
+    } else {
+      doSyncCrumbRight();
+    }
+  }
+
+  function setPopFilesOpen(open) {
+    pref.popFiles = Boolean(open);
+    saveLayoutPreference('pop:filesoff', pref.popFiles ? '0' : '1');
+    syncPaneLayout();
+    syncCrumbLeft();
+    mountedViews.get('sessions')?.kick?.();
   }
 
   function syncPaneLayout() {
@@ -378,8 +444,10 @@ export async function createWorkspaceShell({
       tab.setAttribute('aria-pressed', String(mobilePane === name));
       if (name === 'explain') tab.hidden = !loadedModules.has('explainer') || exPopped;
     }
-    query('pop-files-toggle')?.setAttribute?.('aria-pressed', String(isNarrow ? mobilePane === 'files' : pref.popFiles));
     syncFilesControlsPlacement(isNarrow);
+    syncCrumbLeft();
+    syncCrumbRight();
+    syncWinStripLayout();
     if (exVisible && exView && loadedModules.has('explainer')) {
       if (!explainerActivated) { explainerActivated = true; void exView.activate?.(); }
       else if (!hadExplainer) { exView.controller?.resume?.(); exView.afterShow?.(); }
@@ -404,9 +472,11 @@ export async function createWorkspaceShell({
     if (name === 'preview') refreshVisiblePreview();
     mainTermView?.fit?.({ resetGuard: true });
     if (sysShellOpen) sysTermView?.fit?.({ resetGuard: true });
+    syncCrumbRight();
+    syncWinStripLayout();
   }
 
-  function wireSplitter(handle, { target, pane, prop, key, axis = 'X', direction = 1, min, max }) {
+  function wireSplitter(handle, { target, pane, prop, key, axis = 'X', direction = 1, min, max, onCommit } = {}) {
     if (!handle || !target || !pane) return;
     const ceiling = () => Math.max(min, max());
     const apply = (size, commit = false) => {
@@ -416,6 +486,7 @@ export async function createWorkspaceShell({
       if (key && commit) saveLayoutPreference(key, px);
       handle.setAttribute('aria-valuenow', String(px));
       handle.setAttribute('aria-valuemax', String(limit));
+      if (commit) onCommit?.();
     };
     handle.setAttribute('aria-valuemin', String(min));
     const saved = Number(key ? readLayoutPreference(key) : NaN);
@@ -441,6 +512,13 @@ export async function createWorkspaceShell({
       drag = null;
       setClass(handle, 'is-dragging', false);
     });
+    listen(handle, 'dblclick', () => {
+      target.style.removeProperty(prop);
+      if (key) {
+        try { win?.localStorage?.removeItem(key); } catch {}
+      }
+      onCommit?.();
+    });
     listen(handle, 'keydown', (event) => {
       const step = (axis === 'X' ? { ArrowLeft: -1, ArrowRight: 1 } : { ArrowUp: -1, ArrowDown: 1 })[event.key];
       if (!step) return;
@@ -452,8 +530,6 @@ export async function createWorkspaceShell({
   function wireShellLayout() {
     for (const cls of [isPreviewWindow && 'pop', windowKind && 'win', isServiceWindow && 'ws-service-window',
       isCodeWindow && 'win-code', isExplainerWindow && 'win-explain'].filter(Boolean)) setClass(doc?.body, cls, true);
-    const popHeader = query('pop-files-bar');
-    if (popHeader) popHeader.hidden = !isPreviewWindow;
     const scroller = doc?.documentElement;
     if (scroller?.clientWidth && win?.innerWidth) {
       const probe = doc.createElement('div');
@@ -467,26 +543,38 @@ export async function createWorkspaceShell({
     const main = query('ws-main');
     const terminal = query('terminal-pane');
     const fillPane = isPreviewWindow ? query('preview-pane') : terminal;
+    const onPaneResizeCommit = () => {
+      mainTermView?.fit?.({ resetGuard: true });
+      if (sysShellOpen) sysTermView?.fit?.({ resetGuard: true });
+      syncCrumbLeft();
+      syncCrumbRight();
+      syncWinStripLayout();
+    };
     for (const [name, prop, min, direction] of [['files', '--c1', 140, 1], ['explain', '--c4', 220, -1], ['preview', '--c3', 180, -1]]) {
       const pane = query(name === 'explain' ? 'explainer-panel' : `${name}-pane`);
       wireSplitter(query(`gutter-${name}`), { target: main, pane, prop, min, direction,
         max: () => pane.clientWidth + fillPane.clientWidth - (isPreviewWindow ? 360 : Math.min(320, win.innerWidth * .31)),
-        key: `ws:width:${isPreviewWindow ? 'pop:' : ''}${name}` });
+        key: `ws:width:${isPreviewWindow ? 'pop:' : ''}${name}`,
+        onCommit: onPaneResizeCommit });
     }
     const drawer = query('sys-shell-drawer');
     wireSplitter(query('systermgrip'), { target: drawer, pane: drawer, prop: '--sys-height', axis: 'Y', direction: -1,
-      min: 125, max: () => terminal.clientHeight * .75 });
+      min: 120, max: () => terminal.clientHeight * .75,
+      key: 'ws:height:sys',
+      onCommit: () => {
+        sysTermView?.fit?.({ resetGuard: true });
+        mainTermView?.fit?.({ resetGuard: true });
+      } });
     listen(query('systermmax'), 'click', (event) => {
       const maximize = !terminal.classList.contains('sys-max');
       setClass(terminal, 'sys-max', maximize);
+      setClass(event.currentTarget, 'is-active', maximize);
+      setClass(event.currentTarget, 'on', maximize);
       event.currentTarget.setAttribute('aria-pressed', String(maximize));
       sysTermView?.fit?.({ resetGuard: true });
+      if (!maximize) mainTermView?.fit?.({ resetGuard: true });
     });
     for (const name of ['files', 'preview']) listen(query(`toggle-${name}`), 'click', () => togglePane(name));
-    listen(query('pop-files-toggle'), 'click', () => {
-      if (narrow?.matches) selectPane(mobilePane === 'files' ? 'preview' : 'files');
-      else togglePane('popFiles');
-    });
     listen(query('pvback'), 'click', () => { void readingSurface?.pullBack(); });
     listen(query('tabs'), 'click', (event) => {
       const next = event.target?.closest?.('[data-pane]')?.getAttribute('data-pane');
@@ -502,7 +590,32 @@ export async function createWorkspaceShell({
     listen(narrow, 'change', () => selectPane(mobilePane));
     listen(win, 'resize', () => {
       for (const [trigger, menu] of [['winstrip-trigger', 'winstrip-menu'], ['pvstrip-trigger', 'pvstrip-menu']]) positionStripMenu(query(trigger), query(menu));
+      syncCrumbLeft();
+      syncCrumbRight();
+      syncWinStripLayout();
     });
+    const termBar = doc?.querySelector?.('.ws-term-bar');
+    if (termBar && typeof win?.ResizeObserver === 'function') {
+      const ro = new win.ResizeObserver(() => {
+        syncCrumbRight();
+        syncWinStripLayout();
+      });
+      ro.observe(termBar);
+      cleanups.push(() => ro.disconnect());
+    }
+    if (termBar && typeof win?.MutationObserver === 'function') {
+      const mo = new win.MutationObserver(() => {
+        syncCrumbRight();
+        syncWinStripLayout();
+      });
+      mo.observe(termBar, { attributes: true, subtree: true, attributeFilter: ['hidden', 'style', 'class'] });
+      cleanups.push(() => mo.disconnect());
+    }
+    doc?.fonts?.ready?.then?.(() => {
+      syncCrumbLeft();
+      syncCrumbRight();
+      syncWinStripLayout();
+    })?.catch?.(() => {});
     for (const sel of ['.ws-term-bar', '.ws-preview-bar']) {
       listen(doc?.querySelector?.(sel), 'scroll', () => {
         for (const [trigger, menu] of [['winstrip-trigger', 'winstrip-menu'], ['pvstrip-trigger', 'pvstrip-menu']]) positionStripMenu(query(trigger), query(menu));
@@ -697,35 +810,172 @@ export async function createWorkspaceShell({
     }
   }
 
+  let winCompact = false;
+  let winNeedW = 0;
+  let winNeedSig = '';
+  let winTrigWide = false;
+
+  function isWinMenuItem(item) {
+    return Boolean(item && (item.menu === true || item.launcher === true || (item.index === 0 && item.name === 'menu')));
+  }
+
+  function winDisplayItems(items) {
+    if (!Array.isArray(items) || !items.length) return [];
+    if (items.some(isWinMenuItem)) return items;
+    return [{ id: 'menu', index: -1, menu: true, name: 'menu', title: '窗口菜单', active: false, alert: false }, ...items];
+  }
+
+  function winLayoutSig(items) {
+    const key = items.map((it) => `${it.index ?? it.id}:${it.menu ? 'm' : ''}:${it.launcher ? 'l' : ''}:${it.name ?? ''}`).join('|');
+    const isNarrow = narrow?.matches ? 'n' : 'w';
+    const isPop = doc?.body?.classList?.contains?.('pv-popped') ? 'p' : '';
+    const isFOff = doc?.body?.classList?.contains?.('files-off') ? 'f' : '';
+    return `${key}|${isNarrow}|${isPop}|${isFOff}`;
+  }
+
+  function measureWinStripNeed(displayItems, termBar) {
+    if (!Array.isArray(displayItems) || displayItems.length < 2 || !termBar || !canMountInto(termBar, doc)) return 0;
+    let mains = 0;
+    let cutIdx = displayItems.length - 1;
+    for (let k = 0; k < displayItems.length; k++) {
+      if (!isWinMenuItem(displayItems[k])) {
+        mains += 1;
+        if (mains === 2) { cutIdx = k; break; }
+      }
+    }
+    const probe = doc.createElement('div');
+    probe.className = 'winstrip-probe';
+    probe.setAttribute?.('aria-hidden', 'true');
+    const chips = [];
+    for (let k = 0; k <= cutIdx; k++) {
+      const it = displayItems[k];
+      const isMenu = isWinMenuItem(it);
+      const btn = doc.createElement('button');
+      btn.className = isMenu ? 'ws-btn ctl-sm wmenu' : 'ws-btn ctl-sm';
+      btn.textContent = isMenu ? '⌂' : (typeof it.label === 'string' && it.label ? it.label : `${it.index ?? it.id}: ${it.name ?? ''}`);
+      probe.appendChild(btn);
+      chips.push(btn);
+    }
+    termBar.appendChild(probe);
+    const probeCs = typeof win?.getComputedStyle === 'function' ? win.getComputedStyle(probe) : null;
+    const gap = parseFloat(probeCs?.columnGap || probeCs?.gap) || 6;
+    let need = 0;
+    for (let k = 0; k < chips.length; k++) {
+      const w = chips[k].offsetWidth || chips[k].getBoundingClientRect?.().width || 0;
+      need += w;
+      if (k > 0) need += gap;
+    }
+    probe.remove?.();
+    return Math.ceil(need);
+  }
+
+  function paintWinTrigger(items = windowStrip.state?.items ?? [], isOpen = Boolean(windowStrip.state?.open)) {
+    const triggerEl = query('winstrip-trigger');
+    if (!triggerEl) return;
+    const active = items.find((it) => it.active === true) ?? items[0] ?? null;
+    const anyBell = items.some((it) => it.alert === true);
+    const bellN = items.filter((it) => it.alert === true).length;
+    triggerEl.hidden = items.length === 0;
+    if (!active) {
+      triggerEl.textContent = '';
+      setClass(triggerEl, 'is-menu', false);
+      setClass(triggerEl, 'open', false);
+      setClass(triggerEl, 'bell', false);
+      return;
+    }
+    const isMenu = isWinMenuItem(active);
+    const idx = active.index ?? active.id;
+    const label = isMenu ? '⌂' : (winTrigWide ? `${idx}:${active.name ?? ''}` : `#${idx}`);
+    const tipBase = isMenu ? '窗口菜单' : (active.title ? `${idx}: ${active.title}` : `${idx}:${active.name ?? ''}`);
+    const tip = `${tipBase}（共 ${items.length} 个窗口${bellN ? ` · ${bellN} 待处理` : ''}）`;
+    if (canMountInto(triggerEl, doc)) {
+      clearElementChildren(triggerEl);
+      const lbl = doc.createElement('span');
+      lbl.className = 'wt-lbl';
+      lbl.textContent = label;
+      const car = doc.createElement('span');
+      car.className = 'wt-car';
+      car.setAttribute?.('aria-hidden', 'true');
+      car.textContent = isOpen ? '▴' : '▾';
+      triggerEl.append(lbl, car);
+    } else {
+      triggerEl.textContent = `${label} ${isOpen ? '▴' : '▾'}`;
+    }
+    setClass(triggerEl, 'is-menu', isMenu);
+    setClass(triggerEl, 'open', isOpen);
+    setClass(triggerEl, 'bell', anyBell);
+    setClass(triggerEl, 'is-alert', anyBell);
+    setClass(triggerEl, 'is-active', !isMenu && !anyBell);
+    triggerEl.setAttribute?.('title', tip);
+    triggerEl.setAttribute?.('aria-label', tip);
+  }
+
+  function syncWinStripLayout(forceMeasure = false) {
+    if (disposed || isDetachedSurface) return;
+    const stripEl = query('winstrip');
+    const triggerEl = query('winstrip-trigger');
+    const termBar = doc?.querySelector?.('.ws-term-bar');
+    const items = Array.isArray(windowStrip?.state?.items) ? windowStrip.state.items : [];
+    if (!termBar || !stripEl) return;
+    if (!items.length) {
+      winCompact = false;
+      setClass(stripEl, 'compact', false);
+      setClass(termBar, 'ws-win-compact', false);
+      return;
+    }
+    const barW = termBar.clientWidth || 0;
+    if (barW <= 0 || typeof termBar.getBoundingClientRect !== 'function') return;
+    const isShown = Boolean(narrow?.matches || doc?.body?.classList?.contains?.('pv-popped') || doc?.body?.classList?.contains?.('files-off'));
+    if (!isShown) return;
+    const barCs = typeof win?.getComputedStyle === 'function' ? win.getComputedStyle(termBar) : null;
+    const padX = (parseFloat(barCs?.paddingLeft) || 0) + (parseFloat(barCs?.paddingRight) || 0);
+    const gap = parseFloat(barCs?.columnGap || barCs?.gap) || 6;
+    let rightW = 0;
+    let rightCount = 0;
+    for (const ch of termBar.children ?? []) {
+      if (ch === stripEl || ch === triggerEl || ch.classList?.contains?.('grow') || ch.hidden) continue;
+      const cs = typeof win?.getComputedStyle === 'function' ? win.getComputedStyle(ch) : null;
+      if (cs && cs.display === 'none') continue;
+      const rect = typeof ch.getBoundingClientRect === 'function' ? ch.getBoundingClientRect() : null;
+      if (rect && rect.width > 0) {
+        rightW += rect.width;
+        rightCount += 1;
+      }
+    }
+    const avail = Math.max(0, barW - padX - rightW - rightCount * gap);
+    const displayItems = winDisplayItems(items);
+    const sig = winLayoutSig(items);
+    if (forceMeasure || sig !== winNeedSig) {
+      winNeedW = measureWinStripNeed(displayItems, termBar);
+      winNeedSig = sig;
+    }
+    const wantCompact = displayItems.length >= 2 && winNeedW > 0 && avail < winNeedW;
+    const prevCompact = winCompact;
+    const nextTrigWide = !narrow?.matches && avail >= 130;
+    const trigChanged = nextTrigWide !== winTrigWide;
+    winCompact = wantCompact;
+    winTrigWide = nextTrigWide;
+    setClass(stripEl, 'compact', winCompact);
+    setClass(termBar, 'ws-win-compact', winCompact);
+    if (winCompact) {
+      if (prevCompact !== winCompact || trigChanged) paintWinTrigger(items, Boolean(windowStrip.state.open));
+      if (windowStrip.state.open) positionStripMenu(triggerEl, query('winstrip-menu'));
+    } else {
+      if (windowStrip.state.open) windowStrip.closeMenu();
+      if (prevCompact !== winCompact) {
+        const on = stripEl.querySelector?.('button.on, button.is-active');
+        on?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+      }
+    }
+  }
+
   function renderTmuxWindowStrip(state = windowStrip.state) {
     renderStripTrigger('winstrip-trigger', 'winstrip-menu', windowStrip);
-    const triggerEl = query('winstrip-trigger');
     const stripEl = query('winstrip');
     const menuEl = query('winstrip-menu');
     const items = Array.isArray(state?.items) ? state.items : [];
-    if (triggerEl) {
-      const active = items.find((it) => it.active === true) ?? items[0] ?? null;
-      triggerEl.hidden = items.length === 0;
-      if (active) {
-        const idx = active.index ?? active.id;
-        if (canMountInto(triggerEl, doc)) {
-          clearElementChildren(triggerEl);
-          const lbl = doc.createElement('span');
-          lbl.className = 'wt-lbl';
-          lbl.textContent = `#${idx}`;
-          const car = doc.createElement('span');
-          car.className = 'wt-car';
-          car.setAttribute?.('aria-hidden', 'true');
-          car.textContent = '▾';
-          triggerEl.append(lbl, car);
-        } else {
-          triggerEl.textContent = `#${idx} ▾`;
-        }
-        triggerEl.setAttribute?.('title', `当前窗口 #${idx} · ${active.name ?? ''}（点击切换）`);
-      } else {
-        triggerEl.textContent = '';
-      }
-    }
+    const displayItems = winDisplayItems(items);
+    paintWinTrigger(items, Boolean(state?.open));
     const canRenderStrip = canMountInto(stripEl, doc);
     const canRenderMenu = canMountInto(menuEl, doc);
     if (!canRenderStrip && !canRenderMenu) return;
@@ -736,18 +986,52 @@ export async function createWorkspaceShell({
 
     const bindWinStripBtn = (btn, handler) => {
       if (!btn || typeof btn.addEventListener !== 'function') return;
+      const keepFocus = (event) => event?.preventDefault?.();
+      btn.addEventListener('mousedown', keepFocus);
       btn.addEventListener('click', handler);
-      winStripRenderDisposers.push(() => btn.removeEventListener('click', handler));
+      winStripRenderDisposers.push(() => {
+        btn.removeEventListener('mousedown', keepFocus);
+        btn.removeEventListener('click', handler);
+      });
     };
 
-    for (const item of items) {
+    const onTmuxMenu = () => {
+      if (disposed) return;
+      windowStrip.closeMenu();
+      mainTermView?.focus?.();
+      void api.postJson('/api/tmux/menu', {}).then(() => {
+        if (!disposed) void refreshTmuxWindows();
+      });
+    };
+
+    for (const item of displayItems) {
+      const isMenu = isWinMenuItem(item);
+      const isSyntheticMenu = item.menu === true;
       const idx = item.index ?? item.id;
-      const label = typeof item.label === 'string' && item.label
-        ? item.label
-        : `${idx}: ${item.name ?? ''}`;
-      const onSelectWindow = () => {
-        if (disposed || !Number.isSafeInteger(idx) || idx < 0) return;
+      const label = isMenu
+        ? '⌂'
+        : (typeof item.label === 'string' && item.label ? item.label : `${idx}: ${item.name ?? ''}`);
+      const tip = isMenu
+        ? '窗口菜单'
+        : (item.title ? `${idx}: ${item.title}` : `${idx}: ${item.name ?? ''}`);
+
+      const onActivate = (btn) => {
+        if (disposed) return;
+        if (isSyntheticMenu) {
+          onTmuxMenu();
+          return;
+        }
+        if (!Number.isSafeInteger(idx) || idx < 0) return;
         windowStrip.closeMenu();
+        mainTermView?.focus?.();
+        if (canRenderStrip && btn) {
+          for (const sibling of stripEl.querySelectorAll?.('button') ?? []) {
+            setClass(sibling, 'is-active', sibling === btn);
+            setClass(sibling, 'on', sibling === btn);
+          }
+          setClass(btn, 'is-alert', false);
+          setClass(btn, 'bell', false);
+        }
         void api.postJson('/api/tmux/select', { i: idx }).then(() => {
           if (!disposed) void refreshTmuxWindows();
         });
@@ -755,71 +1039,63 @@ export async function createWorkspaceShell({
 
       if (canRenderStrip) {
         const btn = doc.createElement('button');
-        btn.className = 'ws-btn ctl-sm';
+        btn.className = isMenu ? 'ws-btn ctl-sm wmenu' : 'ws-btn ctl-sm';
         btn.textContent = label;
         btn.setAttribute?.('type', 'button');
-        btn.setAttribute?.('data-win-index', String(idx));
-        btn.setAttribute?.('data-action', 'tmux-select');
+        btn.setAttribute?.('title', tip);
+        if (isMenu) btn.setAttribute?.('aria-label', '窗口菜单');
+        if (isSyntheticMenu) {
+          btn.setAttribute?.('data-action', 'tmux-menu');
+        } else {
+          btn.setAttribute?.('data-win-index', String(idx));
+          btn.setAttribute?.('data-action', 'tmux-select');
+        }
         setClass(btn, 'is-active', item.active === true);
+        setClass(btn, 'on', item.active === true);
         setClass(btn, 'is-alert', item.alert === true);
-        bindWinStripBtn(btn, onSelectWindow);
+        setClass(btn, 'bell', item.alert === true);
+        bindWinStripBtn(btn, () => onActivate(btn));
         stripEl.appendChild(btn);
       }
 
       if (canRenderMenu) {
         const menuBtn = doc.createElement('button');
-        menuBtn.className = 'ws-menu-item ws-win-item';
+        menuBtn.className = isMenu ? 'ws-menu-item ws-win-item wm-menu' : 'ws-menu-item ws-win-item';
         const idxBadge = doc.createElement('span');
         idxBadge.className = 'wm-idx';
-        idxBadge.textContent = `#${idx}`;
+        idxBadge.textContent = isMenu ? '⌂' : `#${idx}`;
         const nameSpan = doc.createElement('span');
         nameSpan.className = 'wm-name';
-        nameSpan.textContent = item.name ?? '';
+        nameSpan.textContent = isMenu ? '菜单' : (item.title || item.name || '');
         menuBtn.append(idxBadge, nameSpan);
+        if (item.alert === true) {
+          const bellSpan = doc.createElement('span');
+          bellSpan.className = 'wm-bell';
+          bellSpan.textContent = '🔔';
+          menuBtn.appendChild(bellSpan);
+        }
         menuBtn.setAttribute?.('type', 'button');
         menuBtn.setAttribute?.('role', 'menuitem');
-        menuBtn.setAttribute?.('data-win-index', String(idx));
-        menuBtn.setAttribute?.('data-action', 'tmux-select');
+        menuBtn.setAttribute?.('title', tip);
+        if (isSyntheticMenu) {
+          menuBtn.setAttribute?.('data-action', 'tmux-menu');
+        } else {
+          menuBtn.setAttribute?.('data-win-index', String(idx));
+          menuBtn.setAttribute?.('data-action', 'tmux-select');
+        }
         setClass(menuBtn, 'is-active', item.active === true);
+        setClass(menuBtn, 'on', item.active === true);
         setClass(menuBtn, 'is-alert', item.alert === true);
-        bindWinStripBtn(menuBtn, onSelectWindow);
+        setClass(menuBtn, 'bell', item.alert === true);
+        bindWinStripBtn(menuBtn, () => onActivate(null));
         menuEl.appendChild(menuBtn);
       }
     }
 
-    const onTmuxMenu = () => {
-      if (disposed) return;
-      windowStrip.closeMenu();
-      void api.postJson('/api/tmux/menu', {}).then(() => {
-        if (!disposed) void refreshTmuxWindows();
-      });
-    };
-
-    if (canRenderStrip && items.length > 0) {
-      const menuActionBtn = doc.createElement('button');
-      menuActionBtn.className = 'ws-btn ctl-sm';
-      menuActionBtn.textContent = '菜单';
-      menuActionBtn.setAttribute?.('type', 'button');
-      menuActionBtn.setAttribute?.('data-action', 'tmux-menu');
-      bindWinStripBtn(menuActionBtn, onTmuxMenu);
-      stripEl.appendChild(menuActionBtn);
-    }
-
-    if (canRenderMenu && items.length > 0) {
-      const menuEntryBtn = doc.createElement('button');
-      menuEntryBtn.className = 'ws-menu-item ws-win-item wm-menu';
-      const idxBadge = doc.createElement('span');
-      idxBadge.className = 'wm-idx';
-      idxBadge.textContent = '⌂';
-      const nameSpan = doc.createElement('span');
-      nameSpan.className = 'wm-name';
-      nameSpan.textContent = '菜单';
-      menuEntryBtn.append(idxBadge, nameSpan);
-      menuEntryBtn.setAttribute?.('type', 'button');
-      menuEntryBtn.setAttribute?.('role', 'menuitem');
-      menuEntryBtn.setAttribute?.('data-action', 'tmux-menu');
-      bindWinStripBtn(menuEntryBtn, onTmuxMenu);
-      menuEl.appendChild(menuEntryBtn);
+    syncWinStripLayout(true);
+    if (!winCompact && canRenderStrip) {
+      const on = stripEl.querySelector?.('button.on, button.is-active');
+      on?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
     }
   }
 
@@ -861,13 +1137,16 @@ export async function createWorkspaceShell({
       const name = typeof entry.name === 'string' && entry.name.trim()
         ? entry.name.trim()
         : (typeof entry.title === 'string' && entry.title.trim() ? entry.title.trim() : `win-${idx}`);
+      const title = typeof entry.title === 'string' ? entry.title.trim() : '';
       mapped.push({
         id: idx,
         index: idx,
         name,
+        title,
+        launcher: entry.launcher === true || entry.launcher === 1,
         label: `${idx}: ${name}`,
-        active: entry.active === true,
-        alert: entry.bell === true || entry.alert === true,
+        active: entry.active === true || entry.active === 1,
+        alert: entry.bell === true || entry.bell === 1 || entry.alert === true,
       });
     }
     windowStrip.setItems(mapped);
@@ -1429,12 +1708,14 @@ export async function createWorkspaceShell({
         isPaneVisible: () => !previewPopped && (narrow?.matches ? mobilePane === 'preview' : isPreviewWindow || pref.preview),
         onPoppedChange: (popped) => {
           previewPopped = popped;
-          if (popped) {
-            const stub = filesPreviewView.elements.previewBody.querySelector?.('[data-role="popout-stub"]');
-            if (stub) query('popout-stub')?.appendChild(stub);
-          }
           if (mobilePane === 'files' || mobilePane === 'preview') selectPane(popped ? 'term' : 'preview');
           else { syncPaneLayout(); if (!popped) refreshVisiblePreview(); }
+          mainTermView?.fit?.({ resetGuard: true });
+          if (sysShellOpen) sysTermView?.fit?.({ resetGuard: true });
+          syncWinStripLayout(true);
+          syncCrumbRight();
+          tmuxPoller?.kick();
+          if (!popped) mountedViews.get('sessions')?.kick?.();
         },
         onExplainAsk: (ctx, opts) => routeToExplainer(ctx, { silent: true, expiresAt: opts?.expiresAt }),
         onReattach: (project) => reattachSessionInMain(project),
@@ -1446,7 +1727,34 @@ export async function createWorkspaceShell({
         pvPopBtn.setAttribute('id', 'pvpop');
         pvPopBtn.className = 'ws-btn ctl-sm ws-icon-btn';
       }
+      listen(filesPreviewView.elements.hideFilesBtn, 'click', () => setPopFilesOpen(false));
+      listen(filesPreviewView.elements.showFilesBtn, 'click', () => setPopFilesOpen(true));
+      listen(filesPreviewView.elements.previewHeader, 'scroll', () => {
+        positionStripMenu(query('pvstrip-trigger'), query('pvstrip-menu'));
+      });
+      if (isPreviewWindow) {
+        const mainEl = query('ws-main');
+        const { filesBar, previewHeader } = filesPreviewView.elements;
+        if (canMountInto(mainEl, doc) && filesBar && previewHeader) {
+          const popbar = doc.createElement('div');
+          popbar.setAttribute('id', 'popbar');
+          popbar.append(filesBar, previewHeader);
+          if (typeof mainEl.prepend === 'function') mainEl.prepend(popbar);
+          else if (mainEl.firstChild && typeof mainEl.insertBefore === 'function') mainEl.insertBefore(popbar, mainEl.firstChild);
+          else mainEl.appendChild(popbar);
+          listen(popbar, 'dragover', (event) => event.preventDefault());
+          listen(popbar, 'drop', (event) => event.preventDefault());
+          cleanups.push(() => popbar.remove?.());
+        }
+      }
+      if (filesPreviewView.elements.filesBar && typeof win?.ResizeObserver === 'function') {
+        const filesRo = new win.ResizeObserver(() => syncCrumbLeft());
+        filesRo.observe(filesPreviewView.elements.filesBar);
+        cleanups.push(() => filesRo.disconnect());
+      }
       syncFilesControlsPlacement(Boolean(narrow?.matches));
+      syncCrumbLeft();
+      syncCrumbRight();
     }
   }
 
@@ -1543,10 +1851,14 @@ export async function createWorkspaceShell({
     const drawer = query('sys-shell-drawer');
     const toggleBtn = query('sys-shell-toggle');
     if (drawer) drawer.hidden = !sysShellOpen;
+    setClass(drawer, 'sys-active', sysShellOpen);
     setClass(query('terminal-pane'), 'sys-open', sysShellOpen);
     if (!sysShellOpen) {
       setClass(query('terminal-pane'), 'sys-max', false);
-      query('systermmax')?.setAttribute('aria-pressed', 'false');
+      const maxBtn = query('systermmax');
+      maxBtn?.setAttribute('aria-pressed', 'false');
+      setClass(maxBtn, 'is-active', false);
+      setClass(maxBtn, 'on', false);
       mainTermView?.fit?.({ resetGuard: true });
     }
     toggleBtn?.setAttribute?.('aria-expanded', String(sysShellOpen));
@@ -1556,7 +1868,8 @@ export async function createWorkspaceShell({
         ? { passive: false, explicitGesture: true }
         : { passive: !isVisible(), explicitGesture: isVisible() };
       sysTerminal.connect(connectOpts);
-      sysTermView?.fit?.();
+      sysTermView?.fit?.({ resetGuard: true });
+      mainTermView?.fit?.({ resetGuard: true });
       if (sysHiddenOutput) {
         if (sysTermView) sysTermView.writeOutput(sysHiddenOutput);
         else if (sysOutput) sysOutput.textContent += sysHiddenOutput;
@@ -1564,6 +1877,11 @@ export async function createWorkspaceShell({
       }
     }
     // A collapsed drawer keeps its session; only reconnect if it was actually lost.
+  }
+
+  for (const type of ['pointerdown', 'focusin']) {
+    listen(query('terminal-main-viewport'), type, () => setClass(query('sys-shell-drawer'), 'sys-active', false));
+    listen(query('sys-shell-drawer'), type, () => setClass(query('sys-shell-drawer'), 'sys-active', sysShellOpen));
   }
 
   async function resetSysShell() {
@@ -1936,6 +2254,10 @@ export async function createWorkspaceShell({
     if (kind === 'explain') {
       if (poppedWindows.has(kind) && mobilePane === 'explain') selectPane('term');
       else syncPaneLayout();
+      mainTermView?.fit?.({ resetGuard: true });
+      if (sysShellOpen) sysTermView?.fit?.({ resetGuard: true });
+      syncCrumbRight();
+      syncWinStripLayout();
     }
     const buttons = kind === 'svc' ? [query('toggle-control-panel')]
       : kind === 'code' ? [
@@ -2453,6 +2775,10 @@ export async function createWorkspaceShell({
   function dispose() {
     if (disposed) return;
     disposed = true;
+    if (crumbRightRaf) {
+      win?.cancelAnimationFrame?.(crumbRightRaf);
+      crumbRightRaf = 0;
+    }
     stopBox?.();
     boxReplies.clear();
     explainBusReplies.clear();

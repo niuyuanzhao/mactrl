@@ -27,8 +27,6 @@ const timing = Object.freeze({
 const copy = Object.freeze({
   noChannel: '此浏览器无法打开独立窗口（不支持 BroadcastChannel）',
   blocked: '新窗口被浏览器拦截',
-  mainStub: '预览已在独立窗口中打开',
-  pullBack: '移回主窗口',
   popStub: '预览已移回主窗口 · 关闭此窗口：⌘W',
   continueHere: '在此窗口继续',
   movedTitle: '预览 · 已移回主窗口',
@@ -247,8 +245,9 @@ export function createPreviewPopout({
   }
 
   function renderStub(host, text, label, onClick) {
-    if (!host || !doc || stub) return;
+    if (!isPopout || !host || !doc || stub) return;
     const node = doc.createElement('div');
+    if (!doc.getElementById?.('popstub')) node.setAttribute('id', 'popstub');
     node.setAttribute('data-role', 'popout-stub');
     node.setAttribute('role', 'status');
     const message = doc.createElement('div');
@@ -276,7 +275,6 @@ export function createPreviewPopout({
     if (w) popWin = w;
     seenAt = now();
     if (reading.current()) reading.close(true);
-    renderStub(stubHost, copy.mainStub, copy.pullBack, () => { void pull(); });
     onPoppedChange?.(true);
     stopEvery(checkTimer);
     checkTimer = every(check, timing.check);

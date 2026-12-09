@@ -11,6 +11,8 @@ import { openExternal } from '../terminal/links.js';
 const ACTIVE_KEY = 'ws_pv_active';
 const FOCUS_PEEK_THROTTLE_MS = 3000;
 const NAV_KEYS = new Set(['PageUp', 'PageDown', 'Home', 'End', ' ', 'ArrowUp', 'ArrowDown']);
+const SVG_NS = 'http://www.w3.org/2000/svg';
+const DOCK_ICON_PATH = 'M9.5 2H3.5A1.5 1.5 0 0 0 2 3.5v9A1.5 1.5 0 0 0 3.5 14H12a1.5 1.5 0 0 0 1.5-1.5V8M14 2L7.5 8.5M7.5 4.5v4h4';
 const HOLD_STYLE = Object.freeze([
   ['position', 'absolute'], ['inset', '0'], ['z-index', '5'], ['display', 'flex'], ['flex-direction', 'column'],
   ['align-items', 'center'], ['justify-content', 'center'], ['gap', '8px'], ['background', 'var(--surface)'],
@@ -22,11 +24,31 @@ const copy = Object.freeze({
   followOn: '跟读：开',
   followOff: '跟读：关',
   followTitle: '打开的文件与跟读',
+  filesShow: '▤',
+  filesShowTitle: '展开文件栏',
   popOut: '⧉',
   popOutTitle: '在独立窗口中打开（可拖动到其他显示器）',
   dock: '移回主窗口',
   dockTitle: '移回主窗口',
 });
+
+function makeDockIcon(doc) {
+  const mk = (tag) => (typeof doc.createElementNS === 'function' ? doc.createElementNS(SVG_NS, tag) : doc.createElement(tag));
+  const svg = mk('svg');
+  svg.setAttribute('viewBox', '0 0 16 16');
+  svg.setAttribute('width', '16');
+  svg.setAttribute('height', '16');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '1.5');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+  const path = mk('path');
+  path.setAttribute('d', DOCK_ICON_PATH);
+  svg.appendChild(path);
+  return svg;
+}
 
 function readItem(storage, key) {
   try { return storage?.getItem(key) ?? null; } catch { return null; }
@@ -56,6 +78,7 @@ export function wireReadingSurface({
   onReattach = null,
   onSessionsRefresh = null,
   onFrameSelection = null,
+  onShowFiles = null,
 } = {}) {
   if (!doc || !win || !view?.elements || !readingSync || !openFiles) {
     throw new TypeError('Expected document, window, a mounted preview view, reading sync and open files.');
@@ -260,7 +283,9 @@ export function wireReadingSurface({
     return popout.openInPopout(rel, name, { cloud: Boolean(opts?.cloud) });
   });
 
-  function addControl(label, title, action, onClick, { host = previewHeader, prepend = false, id = '', className = 'ws-btn ctl-xs' } = {}) {
+  function addControl(label, title, action, onClick, {
+    host = previewHeader, prepend = false, before = null, icon = null, id = '', className = 'ws-btn ctl-xs',
+  } = {}) {
     if (!host) return null;
     const button = doc.createElement('button');
     button.className = className;
@@ -269,9 +294,11 @@ export function wireReadingSurface({
     button.setAttribute('data-action', action);
     button.setAttribute('title', title);
     button.setAttribute('aria-label', title);
-    button.textContent = label;
+    if (icon) button.appendChild(icon);
+    else if (label !== undefined && label !== null) button.textContent = label;
     button.addEventListener('click', onClick);
     if (prepend && host.firstChild && typeof host.insertBefore === 'function') host.insertBefore(button, host.firstChild);
+    else if (before && before.parentNode === host && typeof host.insertBefore === 'function') host.insertBefore(button, before);
     else host.appendChild(button);
     controls.push(() => {
       button.removeEventListener('click', onClick);
@@ -301,8 +328,28 @@ export function wireReadingSurface({
     followBtn.classList?.toggle?.('is-active', Boolean(readingSync.followEnabled));
   }
   paintFollow();
-  if (popout.isPopout) addControl(copy.dock, copy.dockTitle, 'preview-dock', () => { void popout.retire(); }, { id: 'pvdock' });
-  else if (popout.available) addControl(copy.popOut, copy.popOutTitle, 'preview-pop', () => { void popout.popOut(); }, { id: 'pvpop' });
+  if (popout.isPopout && typeof onShowFiles === 'function' && !doc.getElementById?.('filesshow')) {
+    addControl(copy.filesShow, copy.filesShowTitle, 'pop-files-show', () => onShowFiles(), {
+      prepend: true,
+      id: 'filesshow',
+      className: 'ws-btn ctl-sm ws-icon-btn',
+    });
+  }
+  const hideBtn = view.elements.hidePreviewBtn ?? doc.getElementById?.('pvhide') ?? null;
+  if (popout.isPopout) {
+    addControl('', copy.dockTitle, 'preview-dock', () => { void popout.retire(); }, {
+      id: 'pvdock',
+      before: hideBtn,
+      icon: makeDockIcon(doc),
+      className: 'ws-btn ctl-sm ws-icon-btn',
+    });
+  } else if (popout.available) {
+    addControl(copy.popOut, copy.popOutTitle, 'preview-pop', () => { void popout.popOut(); }, {
+      id: 'pvpop',
+      before: hideBtn,
+      className: 'ws-btn ctl-sm ws-icon-btn',
+    });
+  }
 
   let booted = null;
   function restoreLast() {

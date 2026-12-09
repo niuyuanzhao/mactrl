@@ -101,6 +101,21 @@
   padding: 0 7px;
 }
 
+/* Popout explainer window (?win=explain): full-viewport pane, #exdock visible, #expop/#exhide hidden. */
+body.win.win-explain #explainer-panel {
+  display: flex !important;
+  width: 100%;
+  height: 100%;
+  border-right: 0;
+  grid-column: auto;
+}
+body.win.win-explain .ex-bar > :is(#exhide, #expop) {
+  display: none !important;
+}
+body.win.win-explain .ex-bar > #exdock {
+  display: inline-flex !important;
+}
+
 .ex-chat, .ex-kb { display: flex; flex-direction: column; flex: 1; min-height: 0; min-width: 0; }
 
 /* Search subbar */
@@ -393,6 +408,7 @@
 }
 .ex-status-bar {
   display: flex; align-items: center; gap: 8px; min-width: 0; min-height: 28px; padding: 4px 2px;
+  width: 100%; max-width: var(--ex-content-width); margin-inline: auto;
   color: #cfd4dc; --ctl-h: var(--ctl-xs-h, 20px); --ctl-r: var(--ctl-xs-r, 5px);
 }
 .ex-status-dock.idle .ex-status-bar { min-height: 24px; color: var(--ex-dim); }
@@ -423,7 +439,9 @@
   .ex-root :is(.ex-status-dock .ex-pulse, .ex-act-row .st, .cc-step.run) { animation: none; }
 }
 .ex-status-drawer {
-  display: none; flex-direction: column; gap: 4px; padding: 6px 8px 8px; margin-bottom: 6px;
+  display: none; flex-direction: column; gap: 4px; padding: 6px 8px 8px; margin: 0 auto 6px;
+  width: 100%; max-width: var(--ex-content-width); max-height: 200px;
+  overflow-y: auto; overscroll-behavior: contain;
   background: #181a1d; border: 1px solid #30343b; border-radius: var(--box-r, 8px);
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px;
 }
@@ -512,7 +530,10 @@
   border: 1px solid var(--ex-line); border-radius: var(--box-r, 8px);
   background: var(--surface-raised, #252526);
 }
-.ex-cfg-pop { border-radius: 0; border-inline: 0; border-top: 0; background: #222426; font-size: 12px; }
+.ex-cfg-pop {
+  border-radius: 0; border-inline: 0; border-top: 0; background: #222426; font-size: 12px;
+  max-height: min(60vh, 440px); overflow-y: auto; overscroll-behavior: contain;
+}
 .ex-route-opts { display: flex; flex-wrap: wrap; gap: 5px; }
 .ex-route-opts > button { max-width: 100%; height: auto; min-height: var(--ctl-h, 26px); white-space: normal; overflow-wrap: anywhere; }
 .ex-ctx-menu > * { flex: 0 0 auto; }
@@ -530,9 +551,17 @@
 .ex-ctx-meta { color: #9ec5ab; }
 .ex-ctx-add { display: flex; gap: 6px; align-items: center; }
 .ex-ctx-add input { flex: 1; min-width: 0; }
-.ex-cfg-row { display: flex; flex-wrap: wrap; gap: var(--ex-gap); align-items: center; }
+.ex-cfg-row {
+  --ctl-h: var(--ctl-sm-h, 26px); --ctl-r: var(--ctl-sm-r, 6px);
+  display: flex; flex-wrap: wrap; gap: var(--ex-gap); align-items: center;
+}
 .ex-cfg-row label { min-width: 100px; color: var(--ex-dim); }
-.ex-cfg-row input { flex: 1; min-width: 0; }
+.ex-cfg-row input {
+  flex: 1; min-width: 0; height: var(--ctl-h); padding: 0 8px;
+  border: 1px solid var(--ex-line); border-radius: var(--ctl-r);
+  background: var(--surface, #1e1e1e); color: var(--text, #dddddd); font-size: 12px;
+}
+.ex-cfg-row input:focus { outline: none; border-color: #5a5a5a; }
 .ex-cfg-note { color: var(--ex-dim); font-size: 11px; line-height: 1.45; }
 
 .ex-note-inline {
@@ -729,6 +758,7 @@
   .ex-status-bar { min-height: 28px; flex-wrap: nowrap; }
   .ex-status-bar .ws-btn { min-height: 24px; height: 24px; font-size: 11px; padding: 0 8px; }
   .ex-comp-wrap { padding: 8px; }
+  .ex-cfg-pop { max-height: min(46vh, 340px); }
   .ex-route-opts > button, .ex-hit.ws-btn, .ob .ob-row, .ob .ob-link-item { min-height: var(--ctl-lg-h, 44px); }
   .ob-page { padding: 18px 16px 48px; }
 }

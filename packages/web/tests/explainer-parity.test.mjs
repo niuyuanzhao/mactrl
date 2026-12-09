@@ -921,3 +921,11 @@ test('explainer modules use only catalog strings that exist and never touch inne
   }
   assert.ok(Object.isFrozen(T));
 });
+
+test('explainer.css styles body.win.win-explain popout controls and bounded popovers', () => {
+  const css = readFileSync(new URL('../explainer/explainer.css', import.meta.url), 'utf8');
+  assert.match(css, /body\.win\.win-explain\s+\.ex-bar\s*>\s*:is\(#exhide,\s*#expop\)\s*\{\s*display:\s*none\s*!important;/);
+  assert.match(css, /body\.win\.win-explain\s+\.ex-bar\s*>\s*#exdock\s*\{\s*display:\s*inline-flex\s*!important;/);
+  assert.match(css, /\.ex-cfg-pop\s*\{[^}]*overflow-y:\s*auto;/);
+  assert.match(css, /\.ex-status-drawer\s*\{[^}]*overflow-y:\s*auto;/);
+});

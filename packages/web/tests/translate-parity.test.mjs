@@ -839,3 +839,19 @@ test('reading position: getState marks the unit under the anchor and applyMark p
   timers.advance(5000);
   view.dispose();
 });
+
+test('translation stream exposes #tpwrap/#tpflow and translate.css keeps full-width flow and crisp #tpfindbar', async () => {
+  const { readFileSync } = await import('node:fs');
+  const server = fakeServer({ translate: (body) => jsonResponse({ results: body.texts.map(() => ({ ok: true, text: ZH })) }) });
+  const { doc, view } = mountView({ server });
+  view.setDocument({ kind: 'text', rel: 'a.txt', name: 'a.txt', text: english('One') });
+  view.activate();
+  await settle();
+  assert.equal(doc.getElementById('tpwrap')?.classList.contains('tp-wrap'), true);
+  assert.equal(doc.getElementById('tpflow')?.classList.contains('tp-flow'), true);
+  const css = readFileSync(new URL('../translate/translate.css', import.meta.url), 'utf8');
+  assert.doesNotMatch(css, /max-width\s*:\s*56em/i, 'translation flow must not impose an artificial 56em max-width cap');
+  assert.match(css, /\.tp-flow\s*\{[^}]*max-width:\s*none;/);
+  assert.match(css, /#tpfindbar\s*\{[^}]*flex-wrap:\s*nowrap;[^}]*right:\s*10px;/);
+  view.dispose();
+});

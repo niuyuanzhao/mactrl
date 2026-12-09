@@ -67,8 +67,10 @@ export function createTranslationStream({
     return node;
   };
   const root = el('div', 'tp-wrap');
+  if (!doc.getElementById?.('tpwrap')) root.setAttribute('id', 'tpwrap');
   root.dataset.show = 'zh';
   const flow = el('div', 'tp-flow');
+  if (!doc.getElementById?.('tpflow')) flow.setAttribute('id', 'tpflow');
   root.appendChild(flow);
   let bar = null;
 

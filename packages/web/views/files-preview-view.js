@@ -32,6 +32,8 @@ const copy = Object.freeze({
   openFilesLabel: '打开的文件与跟读',
   closeFileTitle: '关闭此文件',
   hidePreviewTitle: '收起预览栏',
+  hideFilesTitle: '收起文件栏',
+  showFilesTitle: '展开文件栏',
   mdSourceTitle: '显示 Markdown 源码',
   previewMode: '预览模式',
   modeLabels: Object.freeze({ source: '源码', rendered: '渲染', frame: '原页' }),
@@ -276,7 +278,11 @@ export function mountFilesPreviewView({
   filesList.setAttribute('id', 'tree');
   filesList.setAttribute('role', 'listbox');
   filesList.setAttribute('aria-label', copy.entries);
-  filesBar.append(upBtn, sortSelect, breadcrumbNav);
+  const hideFilesBtn = makeButton(doc, copy.close, 'pop-files-hide', 'ws-btn ctl-sm ws-icon-btn');
+  hideFilesBtn.setAttribute('id', 'fileshide');
+  hideFilesBtn.setAttribute('title', copy.hideFilesTitle);
+  hideFilesBtn.setAttribute('aria-label', copy.hideFilesTitle);
+  filesBar.append(upBtn, sortSelect, breadcrumbNav, hideFilesBtn);
   if (filesHeaderContainer) {
     filesHeaderContainer.appendChild(filesBar);
   } else {
@@ -289,6 +295,10 @@ export function mountFilesPreviewView({
   const previewRoot = makeNode(doc, 'div', 'ws-preview-view');
   const previewHeader = makeNode(doc, 'header', 'ws-pane-header ws-preview-bar');
   previewHeader.setAttribute('id', 'pvbar');
+  const showFilesBtn = makeButton(doc, '▤', 'pop-files-show', 'ws-btn ctl-sm ws-icon-btn');
+  showFilesBtn.setAttribute('id', 'filesshow');
+  showFilesBtn.setAttribute('title', copy.showFilesTitle);
+  showFilesBtn.setAttribute('aria-label', copy.showFilesTitle);
   const fileTriggerBtn = makeButton(doc, undefined, 'preview-files', 'ws-btn ctl-sm pv-files-btn pv-empty');
   if (!doc.getElementById?.('pvstrip-trigger')) fileTriggerBtn.setAttribute('id', 'pvstrip-trigger');
   fileTriggerBtn.setAttribute('aria-expanded', 'false');
@@ -394,7 +404,7 @@ export function mountFilesPreviewView({
     on(hidePreviewBtn, 'click', () => onHidePreview());
   }
   for (const node of [
-    fileTriggerBtn, closeFileBtn, headerSpacer,
+    showFilesBtn, fileTriggerBtn, closeFileBtn, headerSpacer,
     translateProg, pageLabel, progressBadge,
     modeGroup, mdSourceBtn, translateBtn, translateLayout,
     cropBtn, zoomOutBtn, zoomLabel, zoomInBtn,
@@ -481,6 +491,9 @@ export function mountFilesPreviewView({
       on(segBtn, 'click', () => { void browser.loadDir(targetPath); }, undefined, filesRenderDisposers);
       breadcrumbNav.appendChild(makeNode(doc, 'span', 'ws-crumb-sep', '›'));
       breadcrumbNav.appendChild(segBtn);
+    }
+    if (typeof breadcrumbNav.scrollWidth === 'number') {
+      breadcrumbNav.scrollLeft = breadcrumbNav.scrollWidth;
     }
   }
 
@@ -868,6 +881,8 @@ export function mountFilesPreviewView({
     previewOriginal.hidden = zh;
     previewRoot.classList.toggle('is-zh', zh);
     previewRoot.classList.toggle('is-both', both);
+    previewHeader.classList?.toggle?.('is-zh', zh);
+    previewHeader.classList?.toggle?.('is-both', both);
     translateBtn.hidden = !translate?.canTranslate() || (Boolean(translate.on) && bothAllowed);
     translateBtn.classList.toggle('is-active', Boolean(shown));
     translateBtn.setAttribute('aria-pressed', String(Boolean(shown)));
@@ -1152,6 +1167,7 @@ export function mountFilesPreviewView({
       adoptedFrame.hidden = false;
     }
     filesBar.remove?.();
+    previewHeader.remove?.();
     filesRoot.remove?.();
     previewRoot.remove?.();
     if (openStripContainer) clearNode(openStripContainer);
@@ -1170,8 +1186,8 @@ export function mountFilesPreviewView({
     get translateController() { return translate; },
     get splitDriver() { return splitDriver; },
     elements: {
-      filesRoot, filesBar, upBtn, breadcrumbNav, sortSelect, refreshBtn, filesStatus, filesList,
-      previewRoot, previewHeader, fileTriggerBtn, closeFileBtn, previewBody, previewTitle,
+      filesRoot, filesBar, upBtn, breadcrumbNav, sortSelect, refreshBtn, filesStatus, filesList, hideFilesBtn,
+      previewRoot, previewHeader, showFilesBtn, fileTriggerBtn, closeFileBtn, previewBody, previewTitle,
       modeGroup, mdSourceBtn, translateProg, pageLabel, zoomOutBtn, zoomLabel, zoomInBtn,
       cropBtn, reloadBtn, downloadLink, progressBadge, hidePreviewBtn,
       previewStatus, sourcePre, renderedPane, previewFrame,

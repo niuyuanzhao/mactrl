@@ -8,12 +8,18 @@
 .tp-wrap[data-show="both"] .tp-flow .tp-src,
 .ws-preview-view.is-both .tp-flow .tp-src { display: none; }
 
+/* Full-width translation stream (legacy app.css:1543: no 56em max-width cap). */
 .tp-flow {
-  --tp-base: 15.5px;
+  --tp-base: 16px;
   --tp-aux: .92em;
   --tp-cap-size: max(13.5px, .94em);
-  --tp-src: color-mix(in srgb, var(--text, #ddd) 76%, var(--surface, #1e1e1e));
-  flex: 1 1 auto; min-height: 0;
+  --tp-src: #b9b9b9;
+  --tp-cap: var(--text, #dddddd);
+  flex: 1 1 auto;
+  width: 100%;
+  max-width: none;
+  min-width: 0;
+  min-height: 0;
   overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; -webkit-overflow-scrolling: touch;
   overflow-wrap: anywhere;
   font-size: var(--tp-base);
@@ -72,30 +78,41 @@
 :is(#translate-panel, #tp-host, .tp-wrap) > #pvfind:hover,
 :is(#translate-panel, #tp-host) > #pvzip:hover { background: var(--btn-bg-hover, #505050); }
 #tpfindbar {
-  --ctl-h: var(--ctl-sm-h); --ctl-r: var(--ctl-sm-r);
-  display: flex; align-items: center; flex-wrap: wrap; gap: 4px;
-  position: absolute; top: 4px; right: calc(var(--ctl-h) + 14px);
+  --ctl-h: var(--ctl-sm-h, 26px); --ctl-r: var(--ctl-sm-r, 6px);
+  display: flex; align-items: center; flex-wrap: nowrap; gap: 4px;
+  position: absolute; top: 6px; right: 10px;
+  max-width: calc(100% - 20px);
+  z-index: 6; padding: 4px 6px; border: 1px solid var(--border, #3c3c3c);
+  background: var(--surface-raised, #252526);
+  border-radius: var(--box-r, 8px); box-shadow: 0 2px 10px var(--scrim, rgba(0, 0, 0, .45));
+  color-scheme: dark;
+}
+.tp-wrap:has(> #pvfind:not([hidden])) > #tpfindbar {
+  right: calc(var(--ctl-h) + 14px);
   max-width: calc(100% - var(--ctl-h) - 22px);
-  z-index: 6; padding: 4px 6px; border: 1px solid var(--border); background: var(--surface-raised);
-  border-radius: var(--box-r, var(--ctl-md-r)); box-shadow: 0 2px 10px var(--scrim);
 }
 #tpfindbar input {
-  flex: 1 1 64px; width: 150px; min-width: min(64px, 100%); max-width: 150px;
+  flex: 1 1 80px; width: 150px; min-width: 0; max-width: 150px;
   height: var(--ctl-h); padding-inline: 6px; font-size: 13px;
-  color: var(--text); background: var(--surface); border: 1px solid var(--border); border-radius: var(--ctl-r);
+  color: var(--text, #dddddd); background: var(--surface, #1e1e1e);
+  border: 1px solid var(--border, #3c3c3c); border-radius: var(--ctl-r);
+  outline: none;
 }
+#tpfindbar input:focus { border-color: #5a5a5a; }
 #tpfindn {
   flex: none; min-width: 34px; text-align: center;
-  color: var(--text-muted); font-size: 12px; font-variant-numeric: tabular-nums;
+  color: var(--text-muted, #999999); font-size: 12px; font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 #tpfindbar button {
   flex: none; min-width: var(--ctl-h); height: var(--ctl-h); padding-inline: 6px;
-  border: 0; border-radius: var(--ctl-r); background: transparent; color: var(--text);
+  border: 0; border-radius: var(--ctl-r); background: transparent; color: var(--text, #dddddd);
   font-size: 14px; line-height: 1; cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center;
 }
-#tpfindbar button:hover { background: var(--surface); }
+#tpfindbar button:hover { background: var(--surface-header, #333333); }
 #tpfindbar :is(input, button):focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
-::highlight(tpfind) { background: #875b05; color: #fff; }
+::highlight(tpfind) { background: #b8860b; color: #fff; }
 ::highlight(tpfind-cur) { background: var(--tp-find-current); color: #000; }
 .tp-find-current { outline: 2px solid var(--tp-find-current); }
 
@@ -232,7 +249,8 @@
   }
   :is(#translate-panel, #tp-host, .tp-wrap) > #pvfind,
   :is(#translate-panel, #tp-host) > #pvzip { min-width: var(--ctl-h); }
-  #tpfindbar input { font-size: 16px; max-width: min(190px, 44vw); }
+  #tpfindbar { right: 8px; max-width: calc(100% - 16px); }
+  #tpfindbar input { font-size: 16px; width: 42vw; max-width: min(176px, 42vw); }
   .tp-bar { height: 28px; }
   .tp-bar-btn { min-width: 28px; height: 22px; border-radius: 5px; font-size: 12px; }
   .tp-ask { bottom: 34px; }

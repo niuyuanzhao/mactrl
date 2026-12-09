@@ -24,7 +24,7 @@
   --btn-subtle: #3a3a3c;
 
   --accent: #22dd66;
-  --accent-fg: #0b120d;
+  --accent-fg: #000000;
   --status-active-bg: #2e3b32;
   --status-active-fg: #22dd66;
   --status-active-accent: #22dd66;
@@ -47,6 +47,13 @@
   --menu-item-hover: #3a3d45;
   --badge-menu-bg: #173438;
   --badge-menu-fg: #4ec9b0;
+  --badge-menu-hover: #1f474d;
+  --badge-menu-text: #c7f0ea;
+  --wm-idx-bg: rgb(121 192 255 / 14%);
+  --wm-idx-fg: #79c0ff;
+  --wm-menu-idx-bg: rgb(78 201 176 / 18%);
+  --wm-active-idx-bg: rgb(0 0 0 / 16%);
+  --wm-bell-idx-bg: rgb(0 0 0 / 28%);
   --scrim: rgb(0 0 0 / 55%);
 
   --box-r: 8px;

@@ -304,15 +304,16 @@ export function createModelsPage(kit) {
     const h = el('div', 'rt-hd');
     h.appendChild(el('span', 'rt-nm', g.route));
     // Both states speak: silence would be indistinguishable from "not rendered yet".
+    const models = Array.isArray(g.models) ? g.models : [];
     const c = el('span');
     if (g.cooling) {
       c.className = 'rt-cool';
-      c.textContent = S.routeCooling(g.cooling, g.models.length);
+      c.textContent = S.routeCooling(g.cooling, models.length);
     } else {
-      const blocked = g.models.filter((m) => m.channel_blocked)
+      const blocked = models.filter((m) => m.channel_blocked)
         .map((m) => breakerPresentation(m.channel, st.channelBreakers[m.channel]));
       c.className = 'rt-ok';
-      c.textContent = (blocked.find((state) => state.latched) || blocked[0])?.summary ?? S.routeOk(g.models.length);
+      c.textContent = (blocked.find((state) => state.latched) || blocked[0])?.summary ?? S.routeOk(models.length);
     }
     h.appendChild(c);
     if (isEditing) {
@@ -324,7 +325,7 @@ export function createModelsPage(kit) {
       h.appendChild(save);
     } else {
       const eb = button(S.edit, '', S.editTitle, () => startEdit(g.route, eb));
-      const cb = button(S.clearRoute, '', S.clearRouteTitle, () => clearMany(g.models.map((m) => m.model), g.route, cb));
+      const cb = button(S.clearRoute, '', S.clearRouteTitle, () => clearMany(models.map((m) => m.model), g.route, cb));
       h.append(eb, cb);
     }
     sec.appendChild(h);

@@ -1346,3 +1346,127 @@ test('preview file trigger stays quiet when empty (no verbose Chinese placeholde
   assert.equal(view.elements.sourcePre.textContent, 'Restored preview body');
   view.dispose();
 });
+
+test('popout shell hoists #filesbar and #pvbar into one #popbar row (no #pop-files-bar or main #popout-stub) and toggles pop-files-off via #fileshide/#filesshow', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const html = await readFile(new URL('../index.html', import.meta.url), 'utf8');
+  assert.doesNotMatch(html, /id="pop-files-bar"/, 'extra #pop-files-bar row must be removed');
+  assert.doesNotMatch(html, /id="pop-files-toggle"/, 'legacy #pop-files-toggle must be removed');
+  assert.doesNotMatch(html, /id="popout-stub"/, 'floating main-window #popout-stub must be removed');
+
+  const { doc, win } = createFullShellDom();
+  doc.body = doc.createElement('body');
+  doc.addEventListener = () => {};
+  doc.removeEventListener = () => {};
+  const main = doc.register('ws-main', 'main');
+  main.prepend = (...nodes) => {
+    for (const node of [...nodes].reverse()) {
+      node.parentNode?.removeChild?.(node);
+      node.parentNode = main;
+      main.children.unshift(node);
+    }
+  };
+  main.appendChild(doc.getElementById('files-pane'));
+  main.appendChild(doc.getElementById('preview-pane'));
+  win.location.search = '?pop=1';
+  win.location.href = 'http://127.0.0.1:8855/?pop=1';
+  const api = createApiClient({
+    fetchImpl: async (path) => {
+      if (path === '/api/preview/open') return jsonResponse({ rev: 1, last_active_id: null, items: [] });
+      if (path.startsWith('/api/files?')) return jsonResponse({ items: [] });
+      return jsonResponse({});
+    },
+  });
+
+  const shell = await createWorkspaceShell({
+    document: doc,
+    window: win,
+    api,
+    capabilities: { bundles: [] },
+    renderers: {},
+    socketFactory: (url) => ({ url, readyState: 1, send() {}, close() {} }),
+    watchFactory: (url) => createFakeEventSource(url),
+  });
+  try {
+    await tick();
+
+    const popbar = findAll(main, (n) => n.getAttribute?.('id') === 'popbar')[0];
+    assert.ok(popbar, '#popbar mounted in #ws-main');
+    assert.equal(main.children[0], popbar, '#popbar is first child of #ws-main');
+    const filesBar = findAll(popbar, (n) => n.getAttribute?.('id') === 'filesbar')[0];
+    const pvBar = findAll(popbar, (n) => n.getAttribute?.('id') === 'pvbar')[0];
+    assert.ok(filesBar, '#filesbar hoisted into #popbar');
+    assert.ok(pvBar, '#pvbar hoisted into #popbar');
+    const filesHide = findAll(filesBar, (n) => n.getAttribute?.('id') === 'fileshide')[0];
+    const filesShow = findAll(pvBar, (n) => n.getAttribute?.('id') === 'filesshow')[0];
+    assert.ok(filesHide, '#fileshide exists inside #filesbar');
+    assert.ok(filesShow, '#filesshow exists inline inside #pvbar');
+    assert.equal(pvBar.children[0], filesShow, '#filesshow is far-left inline child of #pvbar');
+    assert.equal(doc.body.classList.contains('pop'), true);
+    assert.equal(doc.body.classList.contains('pop-files-off'), false);
+
+    filesHide.click();
+    assert.equal(doc.body.classList.contains('pop-files-off'), true);
+    filesShow.click();
+    assert.equal(doc.body.classList.contains('pop-files-off'), false);
+  } finally {
+    shell.dispose();
+  }
+});
+
+test('#winstrip renders teal ⌂ menu button leftmost (no 菜单 text in strip), handles launcher window without duplicating menu, and adds .on/.bell classes', async () => {
+  const { doc, win } = createFullShellDom();
+  const api = createApiClient({
+    fetchImpl: async (path) => {
+      if (path === '/api/tmux/windows') {
+        return jsonResponse({
+          ok: true,
+          ws: [
+            { i: 0, active: false, bell: false, name: 'menu', launcher: true },
+            { i: 1, active: true, bell: false, name: 'fix-tmux' },
+            { i: 2, active: false, bell: true, name: 'paper-build' },
+          ],
+        });
+      }
+      if (path === '/api/preview/open') return jsonResponse({ rev: 1, last_active_id: null, items: [] });
+      if (path.startsWith('/api/files?')) return jsonResponse({ items: [] });
+      return jsonResponse({});
+    },
+  });
+
+  const shell = await createWorkspaceShell({
+    document: doc,
+    window: win,
+    api,
+    capabilities: { bundles: [] },
+    renderers: {},
+    socketFactory: (url) => ({ url, readyState: 1, send() {}, close() {} }),
+    watchFactory: (url) => createFakeEventSource(url),
+  });
+  try {
+    await tick();
+    await tick();
+
+    const stripEl = doc.getElementById('winstrip');
+    const menuEl = doc.getElementById('winstrip-menu');
+    const btns = findAll(stripEl, (n) => n.tagName === 'BUTTON');
+    assert.equal(btns.length, 3, 'launcher window is not duplicated by synthetic menu button');
+    assert.equal(btns[0].textContent, '⌂');
+    assert.equal(btns[0].classList.contains('wmenu'), true);
+    assert.equal(btns[0].getAttribute('title'), '窗口菜单');
+    assert.equal(btns.some((b) => b.textContent.includes('菜单')), false, 'no 菜单 text in #winstrip');
+    assert.equal(btns[1].classList.contains('on'), true);
+    assert.equal(btns[1].classList.contains('is-active'), true);
+    assert.equal(btns[2].classList.contains('bell'), true);
+    assert.equal(btns[2].classList.contains('is-alert'), true);
+
+    const menuRows = findAll(menuEl, (n) => n.tagName === 'BUTTON');
+    assert.equal(menuRows.length, 3);
+    assert.equal(menuRows[0].classList.contains('wm-menu'), true);
+    assert.equal(menuRows[0].children[0].textContent, '⌂');
+    assert.equal(menuRows[0].children[1].textContent, '菜单');
+    assert.equal(menuRows[2].children.some((c) => c.textContent === '🔔'), true);
+  } finally {
+    shell.dispose();
+  }
+});

@@ -12,12 +12,12 @@ from typing import Any
 
 from mpcore.tmux import RunnerFn, TmuxClient, TmuxTarget
 
-from .direct_agents import DirectSessionInfo, list_direct_sessions
+from .direct_agents import DirectSessionInfo, list_direct_sessions, order_client_modes
 from .select_model import (
-    SOCKET_PATH_ENV, DirEntryInfo, ProjectInfo, SelectContext, SelectTmux, SessionInfo, Snapshot, ToolInfo, WindowInfo,
-    self_argv_from,
+    SOCKET_PATH_ENV, DirEntryInfo, OpenWindowTag, ProjectInfo, SelectContext, SelectTmux, SessionInfo, Snapshot,
+    ToolInfo, WindowInfo, self_argv_from,
 )
-from .select_ops import kill_window, list_windows, open_session_windows, run_action
+from .select_ops import kill_window, list_windows, open_session_window_modes, run_action
 from .select_rows import (
     direct_tool_entries, excluded_project_cwds, list_projects, list_sessions, read_tool_registry, save_last_browse_dir,
     scan_directories, validate_dirname,
@@ -27,10 +27,10 @@ from .titles import TitleResolver
 from .tui_strings import ui
 
 __all__ = [
-    "SOCKET_PATH_ENV", "Backend", "ClaudeSelectBackend", "DirEntryInfo", "NewSession", "OpenShell", "PanelRow", "PanelSpec", "PanelView",
-    "ProjectInfo", "SessionInfo", "Snapshot", "TitleResolver", "ToolInfo", "WindowInfo", "attach_open_tool_windows",
-    "attach_open_windows", "matches_query", "scan_directories", "short_path", "tmux_context_is_live",
-    "validate_dirname",
+    "SOCKET_PATH_ENV", "Backend", "ClaudeSelectBackend", "DirEntryInfo", "NewSession", "OpenShell", "OpenWindowTag",
+    "PanelRow", "PanelSpec", "PanelView", "ProjectInfo", "SessionInfo", "Snapshot", "TitleResolver", "ToolInfo",
+    "WindowInfo", "attach_open_tool_windows", "attach_open_windows", "matches_query", "scan_directories", "short_path",
+    "tmux_context_is_live", "validate_dirname",
 ]
 
 
@@ -173,16 +173,36 @@ def _realpath(path: str) -> str:
 
 
 def attach_open_windows(projects: Sequence[ProjectInfo], windows: Sequence[WindowInfo]) -> list[ProjectInfo]:
-    """Mark projects open in a window, matching the newest session id first, then realpath @proj."""
-    by_sid: dict[str, str] = {}
-    by_proj: dict[str, str] = {}
+    """Mark projects open in windows (matching newest sid and realpath @proj) and merge live client modes."""
+    by_sid: dict[str, list[WindowInfo]] = {}
+    by_proj: dict[str, list[WindowInfo]] = {}
     for window in windows:
         if window.sid:
-            by_sid.setdefault(window.sid, window.index)
+            by_sid.setdefault(window.sid, []).append(window)
         if window.proj:
-            by_proj.setdefault(_realpath(window.proj), window.index)
-    return [replace(project, open_win=by_sid[project.newest_sid] if project.newest_sid in by_sid
-                    else by_proj.get(_realpath(project.cwd), "")) for project in projects]
+            by_proj.setdefault(_realpath(window.proj), []).append(window)
+    updated: list[ProjectInfo] = []
+    for project in projects:
+        matched: list[WindowInfo] = []
+        seen_idx: set[str] = set()
+        if project.newest_sid and project.newest_sid in by_sid:
+            for w in by_sid[project.newest_sid]:
+                if w.index not in seen_idx:
+                    seen_idx.add(w.index)
+                    matched.append(w)
+        for w in by_proj.get(_realpath(project.cwd), ()):
+            if w.index not in seen_idx:
+                seen_idx.add(w.index)
+                matched.append(w)
+        open_tags = tuple(OpenWindowTag(index=w.index, mode=w.client_mode) for w in matched)
+        clients = order_client_modes((*project.clients, *(w.client_mode for w in matched)))
+        updated.append(replace(
+            project,
+            open_win=open_tags[0].index if open_tags else "",
+            clients=clients,
+            open_windows=open_tags,
+        ))
+    return updated
 
 
 def attach_open_tool_windows(tools: Sequence[ToolInfo], windows: Sequence[WindowInfo]) -> list[ToolInfo]:
@@ -225,17 +245,19 @@ class Backend:
         return list_windows(self.ctx, self.title_resolver)
 
     def list_recent(self) -> list[ProjectInfo]:
-        """Return recent projects from transcript stores, newest first."""
-        return list_projects(self.ctx.claude_dir, excluded=excluded_project_cwds())
+        """Return recent projects across Claude, AGY, and Codex stores, newest first."""
+        return list_projects(
+            self.ctx.claude_dir, excluded=excluded_project_cwds(), include_direct=True, home=self.ctx.home,
+        )
 
     def list_tools(self) -> list[ToolInfo]:
         """Return registered tools plus built-in direct-subscription launchers."""
         return [*read_tool_registry(self.ctx.tools_file, home=self.ctx.home), *direct_tool_entries()]
 
     def list_sessions(self, dir_path: str) -> list[SessionInfo]:
-        """Return a directory's sessions (Claude plus matching AGY/Codex history)."""
+        """Return a directory's sessions (Claude plus matching AGY/Codex history with live modes)."""
         return list_sessions(
-            self.title_resolver, dir_path, open_session_windows(self.ctx),
+            self.title_resolver, dir_path, open_session_window_modes(self.ctx),
             include_direct=True, home=self.ctx.home,
         )
 

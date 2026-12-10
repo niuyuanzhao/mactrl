@@ -568,7 +568,12 @@ def test_conf_options_hooks_and_bindings(sandbox: Sandbox) -> None:
     assert "#{T:window-status-format}" in row0 and "#{T:window-status-current-format}" in row0
     row1 = server.out("show-options", "-gv", "status-format[1]")
     assert "#{?#{@i1},#{@i1},#{p4:}}" in row1 and "#{?#{@a1},#{@a1},#{p4:}}" in row1
-    assert "#{?window_bell_flag,🔔  ,    }" in row1
+    assert "#{E:@cs_tab_badge_i}" in row1 and "#{E:@cs_tab_badge_a}" in row1
+    badge_i = server.out("show-options", "-gv", "@cs_tab_badge_i")
+    badge_a = server.out("show-options", "-gv", "@cs_tab_badge_a")
+    assert badge_i.startswith("#{?window_bell_flag,🔔  ,")
+    assert "direct-claude" in badge_i and "direct-codex" in badge_i and "direct-agy" in badge_i
+    assert "direct-claude" in badge_a and "direct-codex" in badge_a and "direct-agy" in badge_a
     shell_row0 = server.out("show-options", "-gv", "@cs_shell_row0")
     assert shell_row0.startswith("#[fill=colour235]#[range=user|back,bg=colour24,fg=colour231,bold] ▾ 收起 Shell ")
     shell_row1 = server.out("show-options", "-gv", "@cs_shell_row1")
@@ -819,3 +824,86 @@ def test_conf_hot_reload_updates_paths_from_current_file(sandbox: Sandbox) -> No
     assert server.tmux("source-file", str(new_conf)).stdout == ""
     assert server.out("show-options", "-gv", "@mcfg_select") == str(new_dir / "claude-select")
     assert server.out("show-environment", "-g", "MP_TMUX_DIR") == f"MP_TMUX_DIR={new_dir}"
+
+
+@needs_tmux
+def test_status_bar_reflects_dual_claude_modes_and_clients_with_aligned_widths(sandbox: Sandbox) -> None:
+    from mpclaude.titles import display_width, split_halves
+
+    server = sandbox.start(CONF, cfgcheck=True)
+    # Seed windows for every mode: gateway Claude, direct Claude, Codex, AGY, registered tool, plain.
+    specs = [
+        ("gw-work", "/tmp/p", "sid-gw", "", "UCP "),
+        ("dc-work", "/tmp/p", "sid-dc", "direct-claude", "DIR "),
+        ("cdx-work", "/tmp/p", "", "direct-codex", "CDX "),
+        ("agy-work", "/tmp/p", "", "direct-agy", "AGY "),
+        ("gem-tool", "", "", "gemini", "APP "),
+        ("plain", "", "", "", "    "),
+    ]
+    targets: list[tuple[str, str, str]] = []
+    for name, proj, sid, tool, want_badge in specs:
+        target = server.out(
+            "new-window", "-d", "-P", "-F", "#{session_name}:#{window_index}",
+            "-t", "code:", "-n", name, "sleep 600",
+        )
+        if proj:
+            server.tmux("set-option", "-w", "-t", target, "@proj", proj)
+        if sid:
+            server.tmux("set-option", "-w", "-t", target, "@sid", sid)
+        if tool:
+            server.tmux("set-option", "-w", "-t", target, "@tool", tool)
+        a0, a1, i0, i1, _ = split_halves(name)
+        for opt, val in (("@a0", a0), ("@a1", a1), ("@i0", i0), ("@i1", i1)):
+            server.tmux("set-option", "-w", "-t", target, opt, val)
+        targets.append((target, tool, want_badge))
+
+    strip_style = lambda s: re.sub(r"#\[[^\]]*\]", "", s)
+    for target, tool, want_badge in targets:
+        # Inactive and active 4-col badges must match expected text and exact 4-column width.
+        bi = server.out("display-message", "-p", "-t", target, "#{E:@cs_tab_badge_i}")
+        ba = server.out("display-message", "-p", "-t", target, "#{E:@cs_tab_badge_a}")
+        assert strip_style(bi) == want_badge, (target, bi)
+        assert strip_style(ba) == want_badge, (target, ba)
+        assert display_width(strip_style(bi)) == 4
+        assert display_width(strip_style(ba)) == 4
+        # Row 0 cell width and Row 1 cell width must be strictly equal for both active and inactive tabs.
+        r0_i = strip_style(server.out("display-message", "-p", "-t", target, "#{T:window-status-format}"))
+        r1_i = strip_style(server.out("display-message", "-p", "-t", target, "#{E:@cs_tab_badge_i}#{?#{@i1},#{@i1},#{p4:}} "))
+        r0_a = strip_style(server.out("display-message", "-p", "-t", target, "#{T:window-status-current-format}"))
+        r1_a = strip_style(server.out("display-message", "-p", "-t", target, "#{E:@cs_tab_badge_a}#{?#{@a1},#{@a1},#{p4:}} "))
+        assert display_width(r0_i) == display_width(r1_i), (target, r0_i, r1_i)
+        assert display_width(r0_a) == display_width(r1_a), (target, r0_a, r1_a)
+        # Distinct tab styles between gateway Claude and direct Claude/Codex/AGY.
+        sa = server.out("display-message", "-p", "-t", target, "#{E:@cs_tab_style_a}")
+        si = server.out("display-message", "-p", "-t", target, "#{E:@cs_tab_style_i}")
+        if tool == "direct-claude":
+            assert "bg=colour130" in sa and "bg=colour58" in si
+        elif tool == "direct-codex":
+            assert "bg=colour61" in sa and "bg=colour53" in si
+        elif tool == "direct-agy":
+            assert "bg=colour30" in sa and "bg=colour23" in si
+        else:
+            assert "bg=colour24" in sa and "bg=colour236" in si
+
+    # Bell priority: a ringing direct-claude window switches to red bell style and bell glyph (4 cols).
+    ring_target = server.out(
+        "new-window", "-d", "-P", "-F", "#{session_name}:#{window_index}",
+        "-t", "code:", "-n", "ring-dc", "read line; printf '\\a'; sleep 600",
+    )
+    server.tmux("set-option", "-w", "-t", ring_target, "@tool", "direct-claude")
+    server.tmux("send-keys", "-t", ring_target, "Enter")
+    _wait_for(
+        lambda: server.out("display-message", "-p", "-t", ring_target, "#{window_bell_flag}") == "1",
+        what="bell on direct-claude window",
+    )
+    assert "bg=colour196" in server.out("display-message", "-p", "-t", ring_target, "#{E:@cs_tab_style_i}")
+    bell_badge = strip_style(server.out("display-message", "-p", "-t", ring_target, "#{E:@cs_tab_badge_i}"))
+    assert bell_badge == "🔔  " and display_width(bell_badge) == 4
+
+    # Live attached client renders every mode badge on the bottom bar.
+    client = sandbox.attach(server, "code", cols=160)
+    _wait_for(
+        lambda: all(token.encode() in client.output() for token in ("UCP", "DIR", "CDX", "AGY", "APP")),
+        what="all client/mode badges on the live status bar",
+    )
+

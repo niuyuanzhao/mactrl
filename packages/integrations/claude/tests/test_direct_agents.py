@@ -661,3 +661,56 @@ def test_run_direct_agent_claude_cleans_up_temp_settings_when_binary_missing(
     assert rc == 127
     assert len(created) == 1
     assert not created[0].exists()
+
+
+def test_window_client_mode_order_ledger_and_direct_session_title(tmp_path: Path) -> None:
+    import sqlite3
+
+    assert direct_agents.window_client_mode("direct-claude", "/p") == "claude-direct"
+    assert direct_agents.window_client_mode("direct-codex", "/p") == "codex"
+    assert direct_agents.window_client_mode("direct-agy", "/p") == "agy"
+    assert direct_agents.window_client_mode("gemini", "") == "tool"
+    assert direct_agents.window_client_mode("", "/p", "") == "claude-gw"
+    assert direct_agents.window_client_mode("", "", "sid-1") == "claude-gw"
+    assert direct_agents.window_client_mode("", "", "") == ""
+
+    assert direct_agents.order_client_modes(["agy", "claude-direct", "codex", "claude-gw", "bogus", "agy"]) == (
+        "claude-gw", "claude-direct", "codex", "agy",
+    )
+
+    home = tmp_path / "home"
+    proj = tmp_path / "repo"
+    home.mkdir()
+    proj.mkdir()
+    direct_agents.record_launch_mode("claude-gw", str(proj), "sid-gw", home=home)
+    direct_agents.record_launch_mode("claude-direct", str(proj), "sid-dc", home=home)
+    direct_agents.record_launch_mode("claude-direct", str(proj), "@last", home=home)  # sentinel ignored for sid
+    direct_agents.record_launch_mode("bogus", str(proj), "sid-x", home=home)
+    projs, sess = direct_agents.load_launch_modes(home=home)
+    assert projs[os.path.realpath(proj)] == {"claude-gw", "claude-direct"}
+    assert sess == {"sid-gw": "claude-gw", "sid-dc": "claude-direct"}
+    # Ledger stayed strictly inside the sandboxed home, never leaking to host state dir.
+    assert direct_agents.launch_modes_path(home=home).is_file()
+
+    # direct_session_title resolves AGY and Codex titles read-only.
+    agy_root = home / ".gemini" / "antigravity-cli"
+    agy_root.mkdir(parents=True)
+    conn = sqlite3.connect(str(agy_root / "conversation_summaries.db"))
+    conn.execute("CREATE TABLE conversation_summaries (conversation_id text, title text)")
+    conn.execute("INSERT INTO conversation_summaries VALUES ('agy-1', 'AGY Title\tOne')")
+    conn.commit()
+    conn.close()
+
+    codex_root = home / ".codex"
+    codex_root.mkdir(parents=True)
+    cc = sqlite3.connect(str(codex_root / "state_5.sqlite"))
+    cc.execute("CREATE TABLE threads (id text, name text, title text, preview text)")
+    cc.execute("INSERT INTO threads VALUES ('cdx-1', '', 'Codex Title', 'preview')")
+    cc.commit()
+    cc.close()
+
+    assert direct_agents.direct_session_title("agy", "agy-1", home=home) == "AGY Title One"
+    assert direct_agents.direct_session_title("codex", "cdx-1", home=home) == "Codex Title"
+    assert direct_agents.direct_session_title("agy", "@last", home=home) == ""
+    assert direct_agents.direct_session_title("codex", "../bad", home=home) == ""
+

@@ -14,6 +14,7 @@ from pathlib import Path
 from mpcore.process import ProcessResult, run_argv
 from mpcore.tmux import RunnerFn, _escape_tmux_arg
 
+from .direct_agents import window_client_mode
 from .settings import config_dir
 from .tmux_server import native_selection_config_path
 
@@ -32,6 +33,14 @@ _SOCKET_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 
 
 @dataclass(frozen=True)
+class OpenWindowTag:
+    """Reference to one open tmux window for a project, with its client/mode key."""
+
+    index: str
+    mode: str = ""
+
+
+@dataclass(frozen=True)
 class WindowInfo:
     index: str
     name: str
@@ -42,6 +51,11 @@ class WindowInfo:
     title: str
     tool: str = ""
 
+    @property
+    def client_mode(self) -> str:
+        """Canonical client/mode key: claude-gw, claude-direct, codex, agy, tool, or ''."""
+        return window_client_mode(self.tool, self.proj, self.sid)
+
 
 @dataclass(frozen=True)
 class ProjectInfo:
@@ -49,6 +63,8 @@ class ProjectInfo:
     meta: str
     newest_sid: str
     open_win: str = ""
+    clients: tuple[str, ...] = ()
+    open_windows: tuple[OpenWindowTag, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -73,6 +89,7 @@ class SessionInfo:
     meta: str
     is_open: bool = False
     provider: str = "claude"
+    mode: str = ""
 
 
 @dataclass(frozen=True)

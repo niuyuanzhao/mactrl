@@ -369,17 +369,17 @@ def test_rows_render_legacy_text_keys_and_classes(bench):
             assert [set(r.classes) - {"-highlight", "-hovered"} for r in rows] == [
                 {"win-row", "bell"}, {"win-row", "active-win"}, {"win-row"}]
             assert _row_texts(app, "#running-list") == [
-                "🔔 #1 Alpha Task | alpha · 待处理",
-                "● #2 Beta Work | beta · 当前",
+                "🔔 #1 [UCP] Alpha Task | alpha · 待处理",
+                "● #2 [UCP] Beta Work | beta · 当前",
                 "◇ #5 tool-one | 工具",
             ]
             assert _row_texts(app, "#tools-list") == ["◇ First Tool | ● #5", "⚠ 第 9 行:坏行示例"]
             tools = [c for c in base.query_one("#tools-list").children if isinstance(c, SelectableRow)]
             assert [(r.row_kind, r.selectable) for r in tools] == [("TOOL", True), ("WARN", False)]
-            # Duplicate basenames get the parent directory appended; open windows show their index.
+            # Duplicate basenames get the parent directory appended; open windows show client/mode + index.
             assert _row_texts(app, "#recent-list") == [
-                f"★ alpha ({os.path.basename(bench.root)})  ● #1 | 2m ago · 3 sess",
-                "★ beta  ● #2 | 1h ago · 2 sess",
+                f"★ alpha ({os.path.basename(bench.root)})  [●UCP #1] | 2m ago · 3 sess",
+                "★ beta  [●UCP #2] | 1h ago · 2 sess",
                 "★ alpha (other)",
             ]
             dir_texts = _row_texts(app, "#dir-list")
@@ -390,8 +390,8 @@ def test_rows_render_legacy_text_keys_and_classes(bench):
             await pilot.press("enter")
             await pilot.pause()
             assert _row_texts(app, "#sessions-list") == [
-                "● #1 Alpha Task | 已打开 · 2m ago · 已打开 #1",
-                "○ Old Session | 3h ago · 40K",
+                "● #1 [UCP] Alpha Task | 已打开 · 2m ago · 已打开 #1",
+                "○ [UCP] Old Session | 3h ago · 40K",
             ]
             assert _text(app, "#sessions-title") == "alpha · 选会话"
 
@@ -1220,6 +1220,94 @@ def test_direct_subscription_modal_sessions_resume_and_tools_entries(bench):
             await pilot.press("enter")
             await _settle(app, pilot)
             assert bench.backend.calls[-1] == ("direct", "agy", bench.root, CONTINUE_LAST)
+
+    _run(exercise())
+
+
+def test_client_and_dual_claude_modes_in_running_recent_and_sessions(bench):
+    codex_only = os.path.join(bench.root, "codex-only")
+    os.makedirs(codex_only)
+    bench.backend.windows = [
+        _win("1", "Gateway Work", proj=bench.sub_a, sid="sid-gw", active=True),
+        _win("3", "Direct Claude Work", proj=bench.sub_a, sid="sid-dc", tool="direct-claude"),
+        _win("4", "AGY Work", proj=bench.sub_a, tool="direct-agy"),
+        _win("5", "Codex Work", proj=bench.sub_b, tool="direct-codex"),
+        _win("6", "gemini", tool="gemini"),
+    ]
+    bench.backend.projects = [
+        ProjectInfo(cwd=bench.sub_a, meta="2m ago · 5 sess", newest_sid="sid-gw",
+                    clients=("claude-gw", "claude-direct", "agy")),
+        ProjectInfo(cwd=bench.sub_b, meta="1h ago · 3 sess", newest_sid="sid-2",
+                    clients=("claude-gw", "codex")),
+        ProjectInfo(cwd=codex_only, meta="2d ago · 1 sess", newest_sid="", clients=("codex",)),
+    ]
+    bench.backend.sessions[bench.sub_a] = [
+        SessionInfo(action="WIN", sid="sid-gw", dir=bench.sub_a, win_index="1", title="Gateway Work",
+                    meta="1m ago · 已打开 #1", is_open=True, provider="claude", mode="claude-gw"),
+        SessionInfo(action="WIN", sid="sid-dc", dir=bench.sub_a, win_index="3", title="Direct Claude Work",
+                    meta="2m ago · 已打开 #3", is_open=True, provider="claude", mode="claude-direct"),
+        SessionInfo(action="RESUMEID", sid="sid-dc-hist", dir=bench.sub_a, win_index="", title="Past Direct Claude",
+                    meta="1h ago · 20K", is_open=False, provider="claude", mode="claude-direct"),
+        SessionInfo(action="RESUMEID", sid="sid-gw-hist", dir=bench.sub_a, win_index="", title="Past Gateway Claude",
+                    meta="2h ago · 30K", is_open=False, provider="claude", mode="claude-gw"),
+        SessionInfo(action="DIRECT", sid="agy-1", dir=bench.sub_a, win_index="", title="AGY Hist",
+                    meta="3h ago · 10 步", is_open=False, provider="agy", mode="agy"),
+    ]
+    app = bench.make_app()
+
+    async def exercise():
+        async with app.run_test(size=(160, 50)) as pilot:
+            await pilot.pause()
+            # Running pane clearly distinguishes gateway Claude, direct Claude, AGY, Codex, and tools.
+            assert _row_texts(app, "#running-list") == [
+                "● #1 [UCP] Gateway Work | alpha · 当前",
+                "⚡ #3 [直连] Direct Claude Work | alpha",
+                "⚡ #4 [AGY] AGY Work | alpha",
+                "⚡ #5 [Codex] Codex Work | beta",
+                "◇ #6 gemini | 工具",
+            ]
+            # Recent projects show every client badge and per-mode open window index.
+            assert _row_texts(app, "#recent-list") == [
+                "★ alpha  [●UCP #1] [⚡直连 #3] [⚡AGY #4] | 2m ago · 5 sess",
+                "★ beta  [UCP] [⚡Codex #5] | 1h ago · 3 sess",
+                "★ codex-only  [Codex] | 2d ago · 1 sess",
+            ]
+            # Filtering by client/mode narrows both running windows and recent projects.
+            await pilot.press("/")
+            await pilot.press("直", "连")
+            await pilot.pause()
+            assert _row_keys(app, "#running-list") == ["win:3"]
+            assert _row_keys(app, "#recent-list") == [f"proj:{bench.sub_a}"]
+            await pilot.press("escape")
+            await pilot.pause()
+
+            # Sessions subview shows live/historical modes and resumes claude-direct via open_direct.
+            await pilot.press("2")
+            await pilot.pause()
+            await pilot.press("enter")
+            await _settle(app, pilot)
+            assert _row_texts(app, "#sessions-list") == [
+                "● #1 [UCP] Gateway Work | 已打开 · 1m ago · 已打开 #1",
+                "⚡ #3 [直连] Direct Claude Work | 已打开 · 2m ago · 已打开 #3",
+                "⚡ [直连] Past Direct Claude | 1h ago · 20K",
+                "○ [UCP] Past Gateway Claude | 2h ago · 30K",
+                "⚡ [AGY] AGY Hist | 3h ago · 10 步",
+            ]
+            slv = app.query_one("#sessions-list", ActionListView)
+            slv.index = 2  # Past Direct Claude -> resumes in direct mode
+            await pilot.press("enter")
+            await _settle(app, pilot)
+            assert bench.backend.calls[-1] == ("direct", "claude", bench.sub_a, "sid-dc-hist")
+
+            await pilot.press("2")
+            await pilot.pause()
+            await pilot.press("enter")
+            await _settle(app, pilot)
+            slv = app.query_one("#sessions-list", ActionListView)
+            slv.index = 3  # Past Gateway Claude -> resumes in gateway mode
+            await pilot.press("enter")
+            await _settle(app, pilot)
+            assert bench.backend.calls[-1] == ("resume", "sid-gw-hist", bench.sub_a)
 
     _run(exercise())
 

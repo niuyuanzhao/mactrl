@@ -20,7 +20,7 @@ from pathlib import Path
 from mpcore.fs import write_file_locked
 
 from .select_model import SelectContext, valid_window_index
-from .select_ops import kill_window, open_session_windows, run_action, sync_names, window_table
+from .select_ops import kill_window, open_session_window_modes, run_action, sync_names, window_table
 from .select_rows import (
     excluded_project_cwds, list_projects, list_sessions, load_last_browse_dir, read_tool_registry, render_dirs,
     render_running, render_sessions, render_static, save_last_browse_dir, validate_dirname,
@@ -79,17 +79,21 @@ def picker_rows(ctx: SelectContext, reason: str, *, state_dir: Path | None, sess
     """Build fzf rows; `dir` reloads reuse cached running/static sections from the private state dir."""
     resolver = TitleResolver(ctx.claude_dir)
     if sessions_dir:
-        sessions = list_sessions(resolver, sessions_dir, open_session_windows(ctx))
+        sessions = list_sessions(
+            resolver, sessions_dir, open_session_window_modes(ctx), include_direct=True, home=ctx.home,
+        )
         return "\n".join(render_sessions(sessions_dir, sessions)) + "\n"
 
     def running() -> str:
         rows = window_table(ctx, ("#{window_index}", "#{window_name}", "#{@proj}", "#{window_bell_flag}",
-                                  "#{@launcher}"))
+                                  "#{@launcher}", "#{@tool}"))
         return "\n".join(render_running(rows))
 
     def static() -> str:
         tools = read_tool_registry(ctx.tools_file, home=ctx.home)
-        projects = list_projects(ctx.claude_dir, excluded=excluded_project_cwds())
+        projects = list_projects(
+            ctx.claude_dir, excluded=excluded_project_cwds(), include_direct=True, home=ctx.home,
+        )
         return "\n".join(render_static(tools, projects, ctx.tools_file))
 
     if state_dir is None:
@@ -238,8 +242,7 @@ def run_picker(
     env: Mapping[str, str] | None = None,
 ) -> int:
     """Run fzf once, or stay resident and detach on Esc while the terminal is available."""
-    source = os.environ if env is None else env
-    bdir, sdir = load_last_browse_dir(str(ctx.home), env=source), ""
+    bdir, sdir = load_last_browse_dir(str(ctx.home), env=env), ""
     started = fingerprint()
     pending = bool(args) and args[0] == "--pending"
     current = PickResult("", "", bdir)
@@ -256,7 +259,7 @@ def run_picker(
             current = pick(ctx, bdir, sdir, mode)
             if current.bdir:
                 bdir = current.bdir
-                save_last_browse_dir(bdir, home=ctx.home, env=source)
+                save_last_browse_dir(bdir, home=ctx.home, env=env)
             reload_if_changed(ctx, mode, started, PickResult(current.action, current.key, bdir), exec_fn=exec_fn,
                               fingerprint=fingerprint)
         action, key = current.action, current.key
@@ -264,7 +267,7 @@ def run_picker(
         if action == "DIR":
             if os.path.isdir(key):
                 bdir = key
-                save_last_browse_dir(bdir, home=ctx.home, env=source)
+                save_last_browse_dir(bdir, home=ctx.home, env=env)
         elif action == "RHERE":
             sdir = key if os.path.isdir(key) else sdir
         elif action == "BACK":

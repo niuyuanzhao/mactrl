@@ -709,7 +709,7 @@ def test_tmux_ops_legacy_shapes_sessions_and_reattach_without_duplicates(tmp_pat
         calls.append(cmd)
         if "list-windows" in cmd:
             fmt = cmd[-1]
-            if fmt.endswith("#{@launcher}") and "#{window_active}" in fmt:
+            if fmt.endswith("#{@proj}") and "#{window_active}" in fmt:
                 return _proc_ok(cmd, b"0\t1\t0\tmenu\t\t1\n1\t0\t1\tclaude\t" + _UUID.encode() + b"\t\n")
             return _proc_ok(cmd, windows["value"])
         if "new-window" in cmd:
@@ -720,7 +720,8 @@ def test_tmux_ops_legacy_shapes_sessions_and_reattach_without_duplicates(tmp_pat
     status, listing = ops.list_windows()
     assert status == 200 and listing == {"ok": True, "ws": [
         {"i": 0, "active": True, "bell": False, "name": "menu", "title": "menu", "launcher": True},
-        {"i": 1, "active": False, "bell": True, "name": "Fix the parser", "title": "Fix the parser"}]}
+        {"i": 1, "active": False, "bell": True, "name": "Fix the parser", "title": "Fix the parser",
+         "mode": "claude-gw"}]}
     assert ops.select_window(1) == (200, {"ok": True})
     with pytest.raises(ValueError):
         ops.select_window(-1)
@@ -749,6 +750,46 @@ def test_tmux_ops_legacy_shapes_sessions_and_reattach_without_duplicates(tmp_pat
     assert any(c[-2:] == ["@proj", project] for c in calls if "set-option" in c)
     (config.docs_root / 'bad"name').mkdir()
     assert ops.start_session('bad"name') == (400, {"ok": False, "why": "unsafe_project"})
+
+
+def test_list_windows_derives_client_modes(tmp_path: Path) -> None:
+    config = _make_config(tmp_path, claude_select=sys.executable, use_tmux=True)
+    lines = "\n".join([
+        "0\t0\t0\tmenu\t\t1\tdirect-claude\t/tmp/ignored",
+        "1\t1\t0\tgw-proj\t\t\t\t/tmp/proj-a",
+        f"2\t0\t0\tgw-sid\t{_UUID}\t\t\t",
+        "3\t0\t0\tdirect\t\t\tdirect-claude\t/tmp/proj-b",
+        "4\t0\t1\tcodex-w\t\t\tdirect-codex\t/tmp/proj-c",
+        "5\t0\t0\tagy-w\t\t\tdirect-agy\t/tmp/proj-d",
+        "6\t0\t0\thtop\t\t\thtop\t",
+        "7\t0\t0\tplain\t\t\t\t",
+    ]).encode("utf-8")
+
+    seen_fmt: list[str] = []
+
+    def runner(argv):
+        cmd = list(argv)
+        if "list-windows" in cmd:
+            seen_fmt.append(cmd[-1])
+            return _proc_ok(cmd, lines)
+        return _proc_ok(cmd)
+
+    ops = TmuxWorkspaceOps(config, TerminalService(config), runner=runner)
+    status, listing = ops.list_windows()
+    assert status == 200
+    assert seen_fmt == [
+        "#{window_index}\t#{window_active}\t#{window_bell_flag}\t#{window_name}\t#{@sid}\t#{@launcher}\t#{@tool}\t#{@proj}"
+    ]
+    assert listing == {"ok": True, "ws": [
+        {"i": 0, "active": False, "bell": False, "name": "menu", "title": "menu", "launcher": True},
+        {"i": 1, "active": True, "bell": False, "name": "gw-proj", "title": "gw-proj", "mode": "claude-gw"},
+        {"i": 2, "active": False, "bell": False, "name": "gw-sid", "title": "gw-sid", "mode": "claude-gw"},
+        {"i": 3, "active": False, "bell": False, "name": "direct", "title": "direct", "mode": "claude-direct"},
+        {"i": 4, "active": False, "bell": True, "name": "codex-w", "title": "codex-w", "mode": "codex"},
+        {"i": 5, "active": False, "bell": False, "name": "agy-w", "title": "agy-w", "mode": "agy"},
+        {"i": 6, "active": False, "bell": False, "name": "htop", "title": "htop", "mode": "tool"},
+        {"i": 7, "active": False, "bell": False, "name": "plain", "title": "plain"},
+    ]}
 
 
 def test_native_selection_bridge_legacy_protocol() -> None:

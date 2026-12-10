@@ -992,6 +992,116 @@ def test_backend_lists_through_in_process_producers(tmp_path, monkeypatch):
     assert backend.check_reload_syntax(str(bad)) is False
 
 
+def test_list_projects_aggregates_claude_modes_agy_and_codex_with_isolation(tmp_path):
+    import sqlite3
+
+    home = tmp_path / "home"
+    claude = home / ".claude"
+    proj_both = tmp_path / "proj-both"
+    proj_direct_only = tmp_path / "proj-direct-only"
+    proj_codex_only = tmp_path / "proj-codex-only"
+    for d in (home, proj_both, proj_direct_only, proj_codex_only):
+        d.mkdir(parents=True, exist_ok=True)
+
+    # Seed Claude transcripts for proj_both (gateway + direct) and proj_direct_only (direct only).
+    _write(claude / "projects" / mangle_project_path(str(proj_both)) / f"{U(1)}.jsonl",
+           [json.dumps({"cwd": str(proj_both)}).encode(), AI("GW Session")])
+    _write(claude / "projects" / mangle_project_path(str(proj_direct_only)) / f"{U(2)}.jsonl",
+           [json.dumps({"cwd": str(proj_direct_only)}).encode(), AI("Direct Only Session")])
+    from mpclaude.direct_agents import record_launch_mode
+    record_launch_mode("claude-gw", str(proj_both), U(1), home=home)
+    record_launch_mode("claude-direct", str(proj_both), home=home)
+    record_launch_mode("claude-direct", str(proj_direct_only), U(2), home=home)
+
+    # Seed AGY DB for proj_both and Codex DB for proj_codex_only.
+    agy_root = home / ".gemini" / "antigravity-cli"
+    agy_root.mkdir(parents=True)
+    a_conn = sqlite3.connect(str(agy_root / "conversation_summaries.db"))
+    a_conn.execute(
+        "CREATE TABLE conversation_summaries "
+        "(conversation_id text, title text, step_count integer, last_modified_time text, "
+        "workspace_uris text, parent_conversation_id text, app_data_dir text)"
+    )
+    a_conn.execute(
+        "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?)",
+        ("agy-both-1", "AGY Dual Task", 25, "2026-12-09T12:00:00+00:00",
+         json.dumps([f"file://{proj_both}"]), "", "antigravity-cli"),
+    )
+    a_conn.commit()
+    a_conn.close()
+
+    codex_root = home / ".codex"
+    codex_root.mkdir(parents=True)
+    c_conn = sqlite3.connect(str(codex_root / "state_5.sqlite"))
+    c_conn.execute(
+        "CREATE TABLE threads (id text PRIMARY KEY, cwd text, name text, title text, preview text, updated_at integer, archived integer)"
+    )
+    c_conn.execute(
+        "INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?)",
+        ("codex-solo-1", str(proj_codex_only), "Codex Solo Thread", "", "", 1_796_900_000, 0),
+    )
+    c_conn.commit()
+    c_conn.close()
+
+    projects = list_projects(claude, include_direct=True, home=home, now=1_797_000_000)
+    by_cwd = {os.path.realpath(p.cwd): p for p in projects}
+    assert by_cwd[os.path.realpath(proj_both)].clients == ("claude-gw", "claude-direct", "agy")
+    assert by_cwd[os.path.realpath(proj_direct_only)].clients == ("claude-direct",)
+    assert by_cwd[os.path.realpath(proj_codex_only)].clients == ("codex",)
+
+    # list_sessions surfaces ledger claude-direct mode and detects open @direct_sid AGY windows.
+    sessions = list_sessions(
+        TitleResolver(claude), str(proj_both), {U(1): ("1", "claude-gw"), "agy-both-1": ("4", "agy")},
+        include_direct=True, home=home, now=1_797_000_000,
+    )
+    by_sid = {s.sid: s for s in sessions}
+    assert by_sid[U(1)].is_open and by_sid[U(1)].mode == "claude-gw"
+    assert by_sid["agy-both-1"].is_open and by_sid["agy-both-1"].action == "WIN" and by_sid["agy-both-1"].win_index == "4"
+    direct_only_sessions = list_sessions(TitleResolver(claude), str(proj_direct_only), {}, include_direct=True, home=home)
+    assert direct_only_sessions[0].mode == "claude-direct"
+
+    # attach_open_windows binds multiple open windows per project with distinct client modes.
+    wins = [
+        WindowInfo("1", "gw", str(proj_both), U(1), False, True, "GW"),
+        WindowInfo("2", "dc", str(proj_both), "", False, False, "DC", tool="direct-claude"),
+        WindowInfo("3", "ag", str(proj_both), "", False, False, "AG", tool="direct-agy"),
+    ]
+    attached = attach_open_windows([by_cwd[os.path.realpath(proj_both)]], wins)[0]
+    assert [(t.index, t.mode) for t in attached.open_windows] == [("1", "claude-gw"), ("2", "claude-direct"), ("3", "agy")]
+    assert attached.open_win == "1"
+
+
+def test_plan_name_updates_protects_non_claude_tools_and_deduplicates_claimed_sids(tmp_path):
+    claude = tmp_path / "claude"
+    proj = tmp_path / "work"
+    proj.mkdir()
+    sid1, sid2 = str(uuid.uuid4()), str(uuid.uuid4())
+    p1 = _write(claude / "projects" / mangle_project_path(str(proj)) / f"{sid1}.jsonl",
+                [json.dumps({"cwd": str(proj)}).encode(), AI("First Session")])
+    p2 = _write(claude / "projects" / mangle_project_path(str(proj)) / f"{sid2}.jsonl",
+                [json.dumps({"cwd": str(proj)}).encode(), AI("Second Session")])
+    os.utime(p1, (1_700_000_200, 1_700_000_200))
+    os.utime(p2, (1_700_000_100, 1_700_000_100))
+    resolver = TitleResolver(claude)
+    token1 = resolver.gate(sid1)[1]
+
+    rows = [
+        ["1", sid1, "First Session", str(proj), "Firs", "t Se", "Firs", "t Se", token1, ""],
+        ["2", "", "direct-work", str(proj), "", "", "", "", "", "direct-claude"],
+        ["3", "", "agy-work", str(proj), "", "", "", "", "", "direct-agy"],
+        ["4", "", "codex-work", str(proj), "", "", "", "", "", "direct-codex"],
+    ]
+    updates = plan_name_updates(rows, resolver)
+    # Window #2 (direct-claude) claims sid2 instead of stealing sid1 already owned by window #1.
+    assert ("setsid", "2", sid2) in updates
+    assert ("rename", "2", "Second Session") in updates
+    # Windows #3 (agy) and #4 (codex) are NEVER renamed to Claude titles or assigned @sid,
+    # while still receiving two-row tab halves for their own window names.
+    assert not any(u[0] in ("rename", "setsid") and u[1] in ("3", "4") for u in updates)
+    assert any(u[:3] == ("setopt", "3", "@a0") for u in updates)
+    assert any(u[:3] == ("setopt", "4", "@a0") for u in updates)
+
+
 # ── Real tmux on a private socket ────────────────────────────────────────────
 
 

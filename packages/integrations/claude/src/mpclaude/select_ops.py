@@ -12,7 +12,8 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 from .direct_agents import (
-    CONTINUE_LAST, DIRECT_AGENTS, RESUME_PICKER, is_direct_agent, is_valid_direct_sid, run_direct_agent,
+    CONTINUE_LAST, DIRECT_AGENTS, RESUME_PICKER, direct_session_title, is_direct_agent, is_valid_direct_sid,
+    record_launch_mode, run_direct_agent, window_client_mode,
 )
 from .select_model import (
     SOCKET_PATH_ENV, SelectContext, WindowInfo, has_control_chars, valid_client, valid_window_id, valid_window_index,
@@ -28,7 +29,7 @@ ExecFn = Callable[[str, Sequence[str]], object]
 WINDOW_FIELDS = ("#{window_index}", "#{window_name}", "#{@proj}", "#{@sid}", "#{window_bell_flag}",
                  "#{window_active}", "#{@launcher}", "#{@tool}")
 SYNC_FIELDS = ("#{window_index}", "#{@sid}", "#{window_name}", "#{@proj}", "#{@a0}", "#{@a1}", "#{@i0}",
-               "#{@i1}", "#{@tmt}")
+               "#{@i1}", "#{@tmt}", "#{@tool}")
 POPUP_ENV_KEYS = (SOCKET_PATH_ENV, "CLAUDE_SELECT_TMUX_SOCK", "CLAUDE_SELECT_UI", "CLAUDE_SELECT_SELF",
                   "CLAUDE_SELECT_TOOLS_FILE", "CLAUDE_SELECT_REPO", "CLAUDE_SELECT_TMUX_CONF", "CLAUDE_CONFIG_DIR",
                   "CLAUDE_SELECT_PYTHON", "CLAUDE_SELECT_TEST_SHELL", "MPCLAUDE_STATE_DIR", "MACTRL_STATE_DIR",
@@ -67,9 +68,28 @@ def open_session_windows(ctx: SelectContext) -> dict[str, str]:
     return {sid: idx for idx, sid in window_table(ctx, ("#{window_index}", "#{@sid}")) if sid}
 
 
-def _claim_title(resolver: TitleResolver, proj: str) -> tuple[str | None, str | None, str | None]:
+def open_session_window_modes(ctx: SelectContext) -> dict[str, tuple[str, str]]:
+    """Map open @sid and @direct_sid values to (window_index, client_mode)."""
+    found: dict[str, tuple[str, str]] = {}
+    rows = window_table(ctx, ("#{window_index}", "#{@sid}", "#{@direct_sid}", "#{@tool}", "#{@proj}"))
+    for idx, sid, direct_sid, tool, proj in rows:
+        idx, sid, direct_sid, tool, proj = idx.strip(), sid.strip(), direct_sid.strip(), tool.strip(), proj.strip()
+        mode = window_client_mode(tool, proj, sid)
+        if sid:
+            found.setdefault(sid, (idx, mode))
+        if direct_sid:
+            found.setdefault(direct_sid, (idx, mode))
+    return found
+
+
+def _claim_title(
+    resolver: TitleResolver, proj: str, *, taken_sids: set[str] | None = None,
+) -> tuple[str | None, str | None, str | None]:
+    skip = taken_sids or set()
     for transcript in resolver.project_transcripts(proj)[:CLAIM_CANDIDATES]:
         sid = os.path.basename(transcript)[:-6]
+        if sid in skip:
+            continue
         title, _ = resolver.session_title(transcript, sid)
         if title:
             observed = resolver.gate(sid)
@@ -81,12 +101,25 @@ def plan_name_updates(rows: Sequence[Sequence[str]], resolver: TitleResolver) ->
     """Plan window renames and @a0/@a1/@i0/@i1/@sid/@tmt option writes from SYNC_FIELDS rows.
 
     Windows with @sid are skipped unless the transcript or job-state mtime token changed;
-    windows without @sid claim the newest titled session of their @proj when the window
-    name still carries the project slug.
+    Claude windows without @sid claim the newest unclaimed titled session of their @proj
+    when the window name still carries the project slug. Non-Claude tool/direct windows
+    (codex, agy, registered tools) never claim Claude transcripts, but still get missing
+    two-row tab halves populated from their window name.
     """
+    taken_sids = {row[1] for row in rows if len(row) > 1 and row[1]}
     updates: list[tuple[str, ...]] = []
     for row in rows:
-        idx, sid, name, proj, a0_old, a1_old, i0_old, i1_old, tmt = (list(row) + [""] * 9)[:9]
+        idx, sid, name, proj, a0_old, a1_old, i0_old, i1_old, tmt, tool = (list(row) + [""] * 10)[:10]
+        if tool and tool != "direct-claude":
+            if name and not all((a0_old, a1_old, i0_old, i1_old)):
+                want = window_label(name)
+                if want:
+                    for key, value, old in zip(
+                        ("@a0", "@a1", "@i0", "@i1"), split_halves(want)[:4], (a0_old, a1_old, i0_old, i1_old)
+                    ):
+                        if value != old:
+                            updates.append(("setopt", idx, key, value))
+            continue
         title: str | None = None
         set_sid: str | None = None
         new_tmt: str | None = None
@@ -100,7 +133,7 @@ def plan_name_updates(rows: Sequence[Sequence[str]], resolver: TitleResolver) ->
             title, _ = resolver.session_title(transcript, sid)
         elif proj and os.path.isdir(proj):
             if _slug_of(proj) and _slug_of(proj) in name:
-                title, set_sid, new_tmt = _claim_title(resolver, proj)
+                title, set_sid, new_tmt = _claim_title(resolver, proj, taken_sids=taken_sids)
         if not title:
             continue
         want = window_label(title)
@@ -113,6 +146,7 @@ def plan_name_updates(rows: Sequence[Sequence[str]], resolver: TitleResolver) ->
             if value != old:
                 updates.append(("setopt", idx, key, value))
         if set_sid and set_sid != sid:
+            taken_sids.add(set_sid)
             updates.append(("setsid", idx, set_sid))
         if new_tmt and new_tmt != tmt:
             updates.append(("setopt", idx, "@tmt", new_tmt))
@@ -124,6 +158,7 @@ def sync_names(ctx: SelectContext, resolver: TitleResolver | None = None) -> int
     rows = window_table(ctx, SYNC_FIELDS)
     if not rows:
         return 0
+    row_meta = {row[0]: (row[3], row[9] if len(row) > 9 else "") for row in rows if len(row) > 3}
     applied = 0
     for update in plan_name_updates(rows, resolver or TitleResolver(ctx.claude_dir)):
         target = f"={ctx.session}:{update[1]}"
@@ -133,6 +168,10 @@ def sync_names(ctx: SelectContext, resolver: TitleResolver | None = None) -> int
             ok = ctx.tmux.ok("rename-window", "-t", target, "--", update[2])
         elif update[0] == "setsid":
             ok = ctx.tmux.ok("set-option", "-w", "-t", target, "--", "@sid", update[2])
+            if ok and update[1] in row_meta:
+                proj, tool = row_meta[update[1]]
+                mode = "claude-direct" if tool == "direct-claude" else "claude-gw"
+                record_launch_mode(mode, proj, update[2], home=ctx.home)
         else:
             ok = ctx.tmux.ok("set-option", "-w", "-t", target, "--", update[2], update[3])
         applied += int(ok)
@@ -189,6 +228,7 @@ def open_new(ctx: SelectContext, directory: str) -> bool:
     if not idx:
         return False
     ctx.tmux.ok("set-option", "-w", "-t", f"={ctx.session}:{idx}", "--", "@proj", directory)
+    record_launch_mode("claude-gw", directory, home=ctx.home)
     _close_launcher_if_present(ctx)
     return True
 
@@ -203,6 +243,7 @@ def open_resume(ctx: SelectContext, sid: str, directory: str) -> bool:
         return False
     ctx.tmux.ok("set-option", "-w", "-t", f"={ctx.session}:{idx}", "--", "@proj", directory)
     ctx.tmux.ok("set-option", "-w", "-t", f"={ctx.session}:{idx}", "--", "@sid", sid)
+    record_launch_mode("claude-gw", directory, sid, home=ctx.home)
     _close_launcher_if_present(ctx)
     return True
 
@@ -233,15 +274,31 @@ def open_direct(ctx: SelectContext, agent: str, directory: str, sid: str = "") -
     spec = DIRECT_AGENTS[agent]
     if not is_valid_direct_sid(sid):
         return False
-    wname = _unique_window_name(ctx, f"{spec.window_prefix}-{_slug_of(directory)}")
+    concrete_sid = sid if (sid and sid not in (CONTINUE_LAST, RESUME_PICKER)) else ""
+    base_name = f"{spec.window_prefix}-{_slug_of(directory)}"
+    if not spec.supports_claude_resume and concrete_sid:
+        resolved = direct_session_title(agent, concrete_sid, home=ctx.home)
+        if resolved:
+            base_name = window_label(resolved) or base_name
+    wname = _unique_window_name(ctx, base_name)
     argv = ctx.self_command("--enter-direct", agent, directory, *([sid] if sid else []))
     idx = _new_work_window(ctx, wname, argv, cwd=directory)
     if not idx:
         return False
-    ctx.tmux.ok("set-option", "-w", "-t", f"={ctx.session}:{idx}", "--", "@proj", directory)
-    ctx.tmux.ok("set-option", "-w", "-t", f"={ctx.session}:{idx}", "--", "@tool", f"direct-{agent}")
-    if spec.supports_claude_resume and sid and sid not in (CONTINUE_LAST, RESUME_PICKER):
-        ctx.tmux.ok("set-option", "-w", "-t", f"={ctx.session}:{idx}", "--", "@sid", sid)
+    target = f"={ctx.session}:{idx}"
+    ctx.tmux.ok("set-option", "-w", "-t", target, "--", "@proj", directory)
+    ctx.tmux.ok("set-option", "-w", "-t", target, "--", "@tool", f"direct-{agent}")
+    if spec.supports_claude_resume:
+        record_launch_mode("claude-direct", directory, concrete_sid, home=ctx.home)
+        if concrete_sid:
+            ctx.tmux.ok("set-option", "-w", "-t", target, "--", "@sid", concrete_sid)
+    else:
+        if concrete_sid:
+            ctx.tmux.ok("set-option", "-w", "-t", target, "--", "@direct_sid", concrete_sid)
+        want = window_label(wname)
+        if want:
+            for key, value in zip(("@a0", "@a1", "@i0", "@i1"), split_halves(want)[:4]):
+                ctx.tmux.ok("set-option", "-w", "-t", target, "--", key, value)
     _close_launcher_if_present(ctx)
     return True
 

@@ -18,12 +18,15 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
 
+from mpcore.fs import write_file_locked
+
+from .paths import state_dir
 from .settings import load_settings, render_settings
 from .titles import sanitize_title
 
@@ -31,6 +34,13 @@ from .titles import sanitize_title
 CONTINUE_LAST = "@last"
 RESUME_PICKER = "@pick"
 _DIRECT_RESUME_SENTINELS = frozenset({CONTINUE_LAST, RESUME_PICKER})
+
+
+CLIENT_MODE_ORDER: tuple[str, ...] = ("claude-gw", "claude-direct", "codex", "agy")
+CLIENT_MODES: frozenset[str] = frozenset({*CLIENT_MODE_ORDER, "tool"})
+_RECORDED_CLAUDE_MODES: frozenset[str] = frozenset({"claude-gw", "claude-direct"})
+_LEDGER_PROJECT_LIMIT = 200
+_LEDGER_SESSION_LIMIT = 500
 
 
 @dataclass(frozen=True)
@@ -170,6 +180,119 @@ def is_valid_direct_sid(sid: str) -> bool:
     if not sid or sid in _DIRECT_RESUME_SENTINELS:
         return True
     return _SAFE_SID_RE.fullmatch(sid) is not None
+
+
+def window_client_mode(tool: str, proj: str = "", sid: str = "") -> str:
+    """Classify a tmux window into its canonical client/mode key."""
+    tag = (tool or "").strip()
+    if tag == "direct-claude":
+        return "claude-direct"
+    if tag == "direct-codex":
+        return "codex"
+    if tag == "direct-agy":
+        return "agy"
+    if tag:
+        return "tool"
+    if (proj or "").strip() or (sid or "").strip():
+        return "claude-gw"
+    return ""
+
+
+def order_client_modes(modes: Iterable[str]) -> tuple[str, ...]:
+    """Return unique known client modes in canonical display order (claude-gw, claude-direct, codex, agy)."""
+    present = {m for m in modes if m in CLIENT_MODE_ORDER}
+    return tuple(m for m in CLIENT_MODE_ORDER if m in present)
+
+
+def launch_modes_path(env: Mapping[str, str] | None = None, *, home: Path | str | None = None) -> Path:
+    """Return the persistent JSON ledger recording Claude gateway vs direct launches."""
+    return state_dir(env, home=home) / "claude-select-modes.json"
+
+
+def _read_launch_ledger(path: Path) -> tuple[dict[str, list[str]], dict[str, str]]:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}, {}
+    if not isinstance(raw, Mapping):
+        return {}, {}
+    projects: dict[str, list[str]] = {}
+    raw_projects = raw.get("projects")
+    if isinstance(raw_projects, Mapping):
+        for cwd, modes in raw_projects.items():
+            if not isinstance(cwd, str) or not cwd or not isinstance(modes, list):
+                continue
+            valid = [m for m in modes if isinstance(m, str) and m in _RECORDED_CLAUDE_MODES]
+            if valid:
+                projects[cwd] = list(dict.fromkeys(valid))
+    sessions: dict[str, str] = {}
+    raw_sessions = raw.get("sessions")
+    if isinstance(raw_sessions, Mapping):
+        for sid, mode in raw_sessions.items():
+            if isinstance(sid, str) and sid and isinstance(mode, str) and mode in _RECORDED_CLAUDE_MODES:
+                sessions[sid] = mode
+    return projects, sessions
+
+
+def load_launch_modes(
+    *, home: Path | str | None = None, env: Mapping[str, str] | None = None, path: Path | None = None,
+) -> tuple[dict[str, set[str]], dict[str, str]]:
+    """Load recorded Claude launch modes as ({realpath_cwd: {modes...}}, {sid: mode})."""
+    target = path or launch_modes_path(env, home=home)
+    raw_projects, sessions = _read_launch_ledger(target)
+    projects: dict[str, set[str]] = {}
+    for cwd, modes in raw_projects.items():
+        projects.setdefault(_norm_realpath(cwd), set()).update(modes)
+    return projects, sessions
+
+
+def record_launch_mode(
+    mode: str,
+    cwd: str,
+    sid: str = "",
+    *,
+    home: Path | str | None = None,
+    env: Mapping[str, str] | None = None,
+    path: Path | None = None,
+) -> None:
+    """Record a Claude gateway/direct launch for ``cwd`` (and optional ``sid``), best-effort atomic."""
+    if mode not in _RECORDED_CLAUDE_MODES:
+        return
+    norm_cwd = _norm_realpath(cwd) if cwd else ""
+    clean_sid = sid if (sid and sid not in _DIRECT_RESUME_SENTINELS and _SAFE_SID_RE.fullmatch(sid)) else ""
+    if not norm_cwd and not clean_sid:
+        return
+    target = path or launch_modes_path(env, home=home)
+    projects, sessions = _read_launch_ledger(target)
+    changed = False
+    if norm_cwd:
+        cur = projects.get(norm_cwd, [])
+        if mode not in cur:
+            projects[norm_cwd] = [*cur, mode]
+            changed = True
+        else:
+            # Move touched project to the end so eviction keeps recently used projects.
+            projects.pop(norm_cwd, None)
+            projects[norm_cwd] = cur
+    if clean_sid:
+        if sessions.get(clean_sid) != mode:
+            sessions.pop(clean_sid, None)
+            sessions[clean_sid] = mode
+            changed = True
+    if not changed and target.is_file():
+        return
+    if len(projects) > _LEDGER_PROJECT_LIMIT:
+        for stale in list(projects.keys())[:-_LEDGER_PROJECT_LIMIT]:
+            projects.pop(stale, None)
+    if len(sessions) > _LEDGER_SESSION_LIMIT:
+        for stale in list(sessions.keys())[:-_LEDGER_SESSION_LIMIT]:
+            sessions.pop(stale, None)
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps({"projects": projects, "sessions": sessions}, ensure_ascii=False, indent=2) + "\n"
+        write_file_locked(target, payload.encode("utf-8"))
+    except OSError:
+        pass
 
 
 def _short_age(seconds: float) -> str:
@@ -386,6 +509,42 @@ def list_direct_sessions(
     ]
     items.sort(key=lambda item: (not item.is_cwd_match, -item.updated_at))
     return items[:limit]
+
+
+def direct_session_title(agent: str, sid: str, *, home: Path | None = None) -> str:
+    """Resolve the stored title for one concrete AGY or Codex session id, or '' when unavailable."""
+    if not sid or sid in _DIRECT_RESUME_SENTINELS or not _SAFE_SID_RE.fullmatch(sid):
+        return ""
+    user_home = home or Path.home()
+    if agent == "agy":
+        conn = _open_sqlite_ro(user_home / ".gemini" / "antigravity-cli" / "conversation_summaries.db")
+        if conn is None:
+            return ""
+        try:
+            row = conn.execute(
+                "SELECT title FROM conversation_summaries WHERE conversation_id = ? LIMIT 1", (sid,)
+            ).fetchone()
+        except sqlite3.Error:
+            return ""
+        finally:
+            conn.close()
+        return sanitize_title(str(row[0] or ""))[:80] if row and row[0] else ""
+    if agent == "codex":
+        db_path = _newest_codex_state_db(user_home / ".codex")
+        conn = _open_sqlite_ro(db_path) if db_path is not None else None
+        if conn is None:
+            return ""
+        try:
+            row = conn.execute(
+                "SELECT COALESCE(NULLIF(name,''), NULLIF(title,''), preview, '') FROM threads WHERE id = ? LIMIT 1",
+                (sid,),
+            ).fetchone()
+        except sqlite3.Error:
+            return ""
+        finally:
+            conn.close()
+        return sanitize_title(str(row[0] or ""))[:80] if row and row[0] else ""
+    return ""
 
 
 def _is_loopback_url(value: str) -> bool:

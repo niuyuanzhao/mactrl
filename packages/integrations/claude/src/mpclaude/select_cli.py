@@ -17,7 +17,9 @@ from mpcore.tmux import TmuxTarget
 
 from .select import tmux_context_is_live
 from .select_model import DEFAULT_SOCKET, SelectContext, SelectTmux
-from .select_ops import ExecFn, enter_direct, enter_session, open_popup, open_session_windows, run_action, window_table
+from .select_ops import (
+    ExecFn, enter_direct, enter_session, open_popup, open_session_window_modes, run_action, window_table,
+)
 from .select_picker import picker_rows, prompt_mkdir, prompt_remove, run_menu_entry
 from .select_rows import (
     excluded_project_cwds, list_projects, list_sessions, read_tool_registry, render_dirs, render_project_data,
@@ -71,13 +73,13 @@ def _emit(lines: Sequence[str] | str) -> None:
 
 def _running_rows(ctx: SelectContext) -> list[str]:
     return render_running(window_table(ctx, ("#{window_index}", "#{window_name}", "#{@proj}", "#{window_bell_flag}",
-                                             "#{@launcher}")))
+                                             "#{@launcher}", "#{@tool}")))
 
 
 def _cmd_list(inv: Invocation) -> int:
     ctx = inv.ctx
     tools = read_tool_registry(ctx.tools_file, home=ctx.home)
-    projects = list_projects(ctx.claude_dir, excluded=excluded_project_cwds(inv.env))
+    projects = list_projects(ctx.claude_dir, excluded=excluded_project_cwds(inv.env), include_direct=True, home=ctx.home)
     _emit(_running_rows(ctx) + render_static(tools, projects, ctx.tools_file)
           + render_dirs(inv.arg(0) or str(ctx.home), home=str(ctx.home)))
     return 0
@@ -92,7 +94,10 @@ def _cmd_picker_rows(inv: Invocation) -> int:
 
 def _cmd_sessions(inv: Invocation) -> int:
     directory = inv.arg(0)
-    sessions = list_sessions(TitleResolver(inv.ctx.claude_dir), directory, open_session_windows(inv.ctx))
+    sessions = list_sessions(
+        TitleResolver(inv.ctx.claude_dir), directory, open_session_window_modes(inv.ctx),
+        include_direct=True, home=inv.ctx.home,
+    )
     _emit(render_sessions(directory, sessions))
     return 0
 
@@ -100,7 +105,9 @@ def _cmd_sessions(inv: Invocation) -> int:
 def _cmd_data(inv: Invocation) -> int:
     ctx, kind = inv.ctx, inv.arg(0)
     if kind == "recent":
-        _emit(render_project_data(list_projects(ctx.claude_dir, excluded=excluded_project_cwds(inv.env))))
+        _emit(render_project_data(list_projects(
+            ctx.claude_dir, excluded=excluded_project_cwds(inv.env), include_direct=True, home=ctx.home,
+        )))
         return 0
     if kind == "tools":
         _emit(render_tool_data(read_tool_registry(ctx.tools_file, home=ctx.home)))

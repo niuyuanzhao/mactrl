@@ -75,6 +75,17 @@ UI_TEXT: Final[Mapping[str, str]] = MappingProxyType({
     "direct.agy_continue_tool": "AGY（直连续上次 -c）",
     "direct.history_heading": "直连历史会话（AGY / Codex · Tab 切列表 · Enter 恢复）",
     "direct.cwd_badge": "当前目录",
+    # Client and mode tags (shared across running windows, recent projects, and sessions).
+    "client.claude_gw": "UCP",
+    "client.claude_direct": "直连",
+    "client.codex": "Codex",
+    "client.agy": "AGY",
+    "client.tool": "工具",
+    "client.search_claude_gw": "cc claude ucp gateway 网关",
+    "client.search_claude_direct": "cc claude dir direct 直连",
+    "client.search_codex": "cdx codex",
+    "client.search_agy": "agy antigravity",
+    "client.search_tool": "app tool 工具",
     # Row decorations.
     "row.tool_window_aux": "工具",
     "row.direct_tool_aux": "直连",

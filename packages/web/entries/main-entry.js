@@ -30,6 +30,14 @@ import { mountFilesPreviewView } from '../views/files-preview-view.js';
 
 const SYS_HIDDEN_OUTPUT_LIMIT = 256 * 1024;
 
+const WIN_MODE_META = Object.freeze(Object.assign(Object.create(null), {
+  'claude-gw': Object.freeze({ strip: 'UCP', menu: 'UCP', tip: 'Claude · UCP' }),
+  'claude-direct': Object.freeze({ strip: '直连', menu: '直连', tip: 'Claude · 直连' }),
+  codex: Object.freeze({ strip: 'Codex', menu: 'Codex', tip: 'Codex · 直连' }),
+  agy: Object.freeze({ strip: 'AGY', menu: 'AGY', tip: 'AGY · 直连' }),
+  tool: Object.freeze({ strip: '工具', menu: '工具', tip: '工具' }),
+}));
+
 const terminalVendorStyles = Object.freeze([
   '/static/vendor/dist/xterm.css',
 ]);
@@ -859,7 +867,7 @@ export async function createWorkspaceShell({
   }
 
   function winLayoutSig(items) {
-    const key = items.map((it) => `${it.index ?? it.id}:${it.menu ? 'm' : ''}:${it.launcher ? 'l' : ''}:${it.name ?? ''}`).join('|');
+    const key = items.map((it) => `${it.index ?? it.id}:${it.menu ? 'm' : ''}:${it.launcher ? 'l' : ''}:${it.mode ?? ''}:${it.name ?? ''}`).join('|');
     const isNarrow = narrow?.matches ? 'n' : 'w';
     const isPop = doc?.body?.classList?.contains?.('pv-popped') ? 'p' : '';
     const isFOff = doc?.body?.classList?.contains?.('files-off') ? 'f' : '';
@@ -914,12 +922,24 @@ export async function createWorkspaceShell({
       setClass(triggerEl, 'is-menu', false);
       setClass(triggerEl, 'open', false);
       setClass(triggerEl, 'bell', false);
+      for (const m of Object.keys(WIN_MODE_META)) setClass(triggerEl, `mode-${m}`, false);
+      triggerEl.removeAttribute?.('data-mode');
       return;
     }
     const isMenu = isWinMenuItem(active);
     const idx = active.index ?? active.id;
-    const label = isMenu ? '⌂' : (winTrigWide ? `${idx}:${active.name ?? ''}` : `#${idx}`);
-    const tipBase = isMenu ? '窗口菜单' : (active.title ? `${idx}: ${active.title}` : `${idx}:${active.name ?? ''}`);
+    const mode = !isMenu && typeof active.mode === 'string' && Object.hasOwn(WIN_MODE_META, active.mode) ? active.mode : '';
+    const modeMeta = mode ? WIN_MODE_META[mode] : null;
+    const label = isMenu
+      ? '⌂'
+      : winTrigWide
+        ? (modeMeta ? `${idx}:[${modeMeta.strip}] ${active.name ?? ''}` : `${idx}:${active.name ?? ''}`)
+        : (modeMeta ? `#${idx} ${modeMeta.strip}` : `#${idx}`);
+    const tipBase = isMenu
+      ? '窗口菜单'
+      : modeMeta
+        ? `${idx}: [${modeMeta.tip}] ${active.title || active.name || ''}`
+        : (active.title ? `${idx}: ${active.title}` : `${idx}:${active.name ?? ''}`);
     const tip = `${tipBase}（共 ${items.length} 个窗口${bellN ? ` · ${bellN} 待处理` : ''}）`;
     if (canMountInto(triggerEl, doc)) {
       clearElementChildren(triggerEl);
@@ -939,6 +959,9 @@ export async function createWorkspaceShell({
     setClass(triggerEl, 'bell', anyBell);
     setClass(triggerEl, 'is-alert', anyBell);
     setClass(triggerEl, 'is-active', !isMenu && !anyBell);
+    for (const m of Object.keys(WIN_MODE_META)) setClass(triggerEl, `mode-${m}`, !isMenu && mode === m);
+    if (mode) triggerEl.setAttribute?.('data-mode', mode);
+    else triggerEl.removeAttribute?.('data-mode');
     triggerEl.setAttribute?.('title', tip);
     triggerEl.setAttribute?.('aria-label', tip);
   }
@@ -1041,12 +1064,16 @@ export async function createWorkspaceShell({
       const isMenu = isWinMenuItem(item);
       const isSyntheticMenu = item.menu === true;
       const idx = item.index ?? item.id;
+      const mode = !isMenu && typeof item.mode === 'string' && Object.hasOwn(WIN_MODE_META, item.mode) ? item.mode : '';
+      const modeMeta = mode ? WIN_MODE_META[mode] : null;
       const label = isMenu
         ? '⌂'
         : (typeof item.label === 'string' && item.label ? item.label : `${idx}: ${item.name ?? ''}`);
       const tip = isMenu
         ? '窗口菜单'
-        : (item.title ? `${idx}: ${item.title}` : `${idx}: ${item.name ?? ''}`);
+        : modeMeta
+          ? `${idx}: [${modeMeta.tip}] ${item.title || item.name || ''}`
+          : (item.title ? `${idx}: ${item.title}` : `${idx}: ${item.name ?? ''}`);
 
       const onActivate = (btn) => {
         if (disposed) return;
@@ -1077,6 +1104,10 @@ export async function createWorkspaceShell({
         btn.setAttribute?.('type', 'button');
         btn.setAttribute?.('title', tip);
         if (isMenu) btn.setAttribute?.('aria-label', '窗口菜单');
+        if (mode) {
+          btn.classList?.add?.(`mode-${mode}`);
+          btn.setAttribute?.('data-mode', mode);
+        }
         if (isSyntheticMenu) {
           btn.setAttribute?.('data-action', 'tmux-menu');
         } else {
@@ -1100,7 +1131,16 @@ export async function createWorkspaceShell({
         const nameSpan = doc.createElement('span');
         nameSpan.className = 'wm-name';
         nameSpan.textContent = isMenu ? '菜单' : (item.title || item.name || '');
-        menuBtn.append(idxBadge, nameSpan);
+        if (modeMeta) {
+          const modeBadge = doc.createElement('span');
+          modeBadge.className = `wm-mode mode-${mode}`;
+          modeBadge.textContent = modeMeta.menu;
+          menuBtn.append(idxBadge, modeBadge, nameSpan);
+          menuBtn.classList?.add?.(`mode-${mode}`);
+          menuBtn.setAttribute?.('data-mode', mode);
+        } else {
+          menuBtn.append(idxBadge, nameSpan);
+        }
         if (item.alert === true) {
           const bellSpan = doc.createElement('span');
           bellSpan.className = 'wm-bell';
@@ -1171,13 +1211,16 @@ export async function createWorkspaceShell({
         ? entry.name.trim()
         : (typeof entry.title === 'string' && entry.title.trim() ? entry.title.trim() : `win-${idx}`);
       const title = typeof entry.title === 'string' ? entry.title.trim() : '';
+      const mode = typeof entry.mode === 'string' && Object.hasOwn(WIN_MODE_META, entry.mode) ? entry.mode : '';
+      const modeMeta = mode ? WIN_MODE_META[mode] : null;
       mapped.push({
         id: idx,
         index: idx,
         name,
         title,
+        mode,
         launcher: entry.launcher === true || entry.launcher === 1,
-        label: `${idx}: ${name}`,
+        label: modeMeta ? `${idx}: [${modeMeta.strip}] ${name}` : `${idx}: ${name}`,
         active: entry.active === true || entry.active === 1,
         alert: entry.bell === true || entry.bell === 1 || entry.alert === true,
       });

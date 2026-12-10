@@ -18,11 +18,38 @@ from textual.containers import Horizontal
 from textual.widgets import ListItem, Static
 
 from .select import matches_query
+from .select_rows import client_mode_label
 from .tui_strings import ui
 
 if TYPE_CHECKING:
     from .direct_agents import DirectSessionInfo
     from .select import DirEntryInfo, ProjectInfo, SessionInfo, ToolInfo, WindowInfo
+
+
+# (icon, idle_badge_style, active_or_running_badge_style) per canonical client/mode key.
+_CLIENT_STYLES: dict[str, tuple[str, str, str]] = {
+    "claude-gw": ("●", "#58a6ff", "bold #58a6ff"),
+    "claude-direct": ("⚡", "#d29922", "bold #f0b754"),
+    "codex": ("⚡", "#a371f7", "bold #bc8cff"),
+    "agy": ("⚡", "#39c5cf", "bold #56d4dd"),
+    "tool": ("◇", "#79c0ff", "bold #79c0ff"),
+}
+
+
+_MODE_SEARCH_KEYS: dict[str, str] = {
+    "claude-gw": "client.search_claude_gw",
+    "claude-direct": "client.search_claude_direct",
+    "codex": "client.search_codex",
+    "agy": "client.search_agy",
+    "tool": "client.search_tool",
+}
+
+
+def _mode_search_terms(mode: str) -> str:
+    label = client_mode_label(mode)
+    alias_key = _MODE_SEARCH_KEYS.get(mode)
+    aliases = ui(alias_key) if alias_key else ""
+    return f"{mode} {label} {aliases}".strip()
 
 
 class SelectableRow(ListItem):
@@ -68,21 +95,24 @@ def _row(kind: str, key: str, payload: Any, content: Text, *, classes: str, aux:
 
 
 def render_window_row(w: WindowInfo) -> SelectableRow:
-    """Render one running tmux window: bell, direct-subscription, tool, or Claude session styling."""
+    """Render one running tmux window with client/mode badge (gateway Claude, direct Claude, Codex, AGY, tool)."""
     title_style = "bold #f0f6fc" if w.active or w.bell else "#e6edf3"
-    is_direct = w.tool.startswith("direct-")
+    mode = w.client_mode
+    tag = client_mode_label(mode)
+    icon, idle_style, strong_style = _CLIENT_STYLES.get(mode, ("●", "#3fb950", "bold #3fb950"))
     if w.bell:
-        marker = [("🔔 ", "bold #f85149"), (f"#{w.index} ", "bold #f0883e")]
-    elif is_direct:
-        marker = [("⚡ ", "bold #f0b754"), (f"#{w.index} ", "bold #d29922")]
-    elif w.tool:
+        marker: list[tuple[str, str]] = [("🔔 ", "bold #f85149"), (f"#{w.index} ", "bold #f0883e")]
+    elif mode == "claude-gw":
+        marker = [("● ", "bold #3fb950" if w.active else "#3fb950"), (f"#{w.index} ", "bold #58a6ff")]
+    elif mode in ("claude-direct", "codex", "agy"):
+        marker = [(f"{icon} ", strong_style), (f"#{w.index} ", strong_style)]
+    elif mode == "tool":
         marker = [("◇ ", "bold #79c0ff"), (f"#{w.index} ", "bold #58a6ff")]
     else:
         marker = [("● ", "bold #3fb950" if w.active else "#3fb950"), (f"#{w.index} ", "bold #58a6ff")]
-    if is_direct:
-        base = _basename(w.proj) or w.name
-        aux = [(base, "#8b949e"), (f" · {ui('row.direct_tool_aux')}", "#f0b754")]
-    elif w.tool:
+    if tag and mode != "tool":
+        marker.append((f"[{tag}] ", strong_style if (w.active or mode != "claude-gw") else idle_style))
+    if mode == "tool":
         aux = [(ui("row.tool_window_aux"), "#79c0ff")]
     else:
         aux = [(_basename(w.proj) or w.name, "#8b949e")]
@@ -114,13 +144,41 @@ def render_tool_row(t: ToolInfo) -> SelectableRow:
 
 
 def render_project_row(p: ProjectInfo, dup_names: set[str]) -> SelectableRow:
-    """Render one recent project; duplicated basenames get their parent directory appended."""
+    """Render one recent project with client badges and open window indicators per mode."""
     base = _basename(p.cwd) or p.cwd
-    parts = [("★ ", "#e3b341"), (base, "bold #e6edf3")]
+    parts: list[tuple[str, str]] = [("★ ", "#e3b341"), (base, "bold #e6edf3")]
     parent = os.path.basename(os.path.dirname(p.cwd.rstrip("/"))) if base in dup_names else ""
     if parent:
         parts.append((f" ({parent})", "#6e7681"))
-    if p.open_win:
+    open_by_mode: dict[str, list[str]] = {}
+    unmode_open: list[str] = []
+    for tag in p.open_windows:
+        if tag.mode:
+            open_by_mode.setdefault(tag.mode, []).append(f"#{tag.index}")
+        elif tag.index:
+            unmode_open.append(f"#{tag.index}")
+    if p.clients:
+        parts.append((" ", ""))
+        for mode in p.clients:
+            label = client_mode_label(mode)
+            if not label:
+                continue
+            icon, idle_style, strong_style = _CLIENT_STYLES.get(mode, ("●", "#8b949e", "bold #e6edf3"))
+            wins = open_by_mode.pop(mode, None)
+            if wins:
+                win_str = ",".join(wins)
+                run_icon = "●" if mode == "claude-gw" else icon
+                parts.append((f" [{run_icon}{label} {win_str}]", strong_style if mode != "claude-gw" else "bold #3fb950"))
+            else:
+                parts.append((f" [{label}]", idle_style))
+    for mode, wins in open_by_mode.items():
+        label = client_mode_label(mode) or mode
+        icon, _, strong_style = _CLIENT_STYLES.get(mode, ("●", "#8b949e", "bold #3fb950"))
+        run_icon = "●" if mode == "claude-gw" else icon
+        parts.append((f" [{run_icon}{label} {','.join(wins)}]", strong_style))
+    if unmode_open:
+        parts.append((f"  ● {','.join(unmode_open)}", "bold #3fb950"))
+    elif not p.open_windows and p.open_win:
         parts.append((f"  ● #{p.open_win}", "bold #3fb950"))
     aux = Text(p.meta, style="#7d8590") if p.meta else None
     return _row("PROJECT", f"proj:{p.cwd}", p, Text.assemble(*parts), classes="proj-row", aux=aux)
@@ -150,20 +208,34 @@ def render_dir_row(entry: DirEntryInfo) -> SelectableRow:
 
 
 def render_session_row(s: SessionInfo) -> SelectableRow:
-    """Render one session of the sessions subview: open window, Claude transcript, or AGY/Codex direct session."""
+    """Render one session of the sessions subview with explicit client and gateway/direct mode badge."""
+    mode = s.mode or (s.provider if s.provider in ("agy", "codex") else "claude-gw")
+    tag = client_mode_label(mode)
+    icon, idle_style, strong_style = _CLIENT_STYLES.get(mode, ("●", "#58a6ff", "bold #58a6ff"))
     if s.is_open:
-        content = Text.assemble(("● ", "bold #3fb950"), (f"#{s.win_index} ", "bold #3fb950"), (s.title, "bold #f0f6fc"))
+        is_direct_mode = mode in ("claude-direct", "codex", "agy")
+        lead_icon = ("⚡ ", strong_style) if is_direct_mode else ("● ", "bold #3fb950")
+        idx_style = strong_style if is_direct_mode else "bold #3fb950"
+        parts: list[tuple[str, str]] = [lead_icon, (f"#{s.win_index} ", idx_style)]
+        if tag:
+            parts.append((f"[{tag}] ", strong_style))
+        parts.append((s.title, "bold #f0f6fc"))
+        content = Text.assemble(*parts)
         aux = [(ui("row.session_open"), "bold #3fb950")]
         if s.meta:
             aux.append((ui("row.session_meta_suffix", meta=s.meta), "#8b949e"))
         key, classes = f"sess:win:{s.win_index}", "sess-row open-sess"
-    elif s.provider in ("agy", "codex"):
-        tag = "AGY" if s.provider == "agy" else "Codex"
-        content = Text.assemble(("⚡ ", "bold #f0b754"), (f"[{tag}] ", "bold #d29922"), (s.title, "#f0e6d2"))
-        aux = [(s.meta or ui("row.direct_tool_aux"), "#c99a49")]
-        key, classes = f"sess:{s.provider}:{s.sid}", "sess-row direct-sess"
+    elif mode in ("agy", "codex", "claude-direct"):
+        content = Text.assemble((f"{icon} ", strong_style), (f"[{tag}] ", strong_style), (s.title, "#f0e6d2"))
+        aux = [(s.meta or ui("row.direct_tool_aux"), idle_style)]
+        key = f"sess:{s.provider}:{s.sid}" if s.provider in ("agy", "codex") else f"sess:id:{s.sid}"
+        classes = "sess-row direct-sess"
     else:
-        content = Text.assemble(("○ ", "#6e7681"), (s.title, "#e6edf3"))
+        parts = [("○ ", "#6e7681")]
+        if tag:
+            parts.append((f"[{tag}] ", idle_style))
+        parts.append((s.title, "#e6edf3"))
+        content = Text.assemble(*parts)
         aux = [(s.meta or ui("row.session_history"), "#8b949e")]
         key, classes = f"sess:id:{s.sid}", "sess-row"
     return _row("SESSION", key, s, content, classes=classes, aux=Text.assemble(*aux))
@@ -171,9 +243,11 @@ def render_session_row(s: SessionInfo) -> SelectableRow:
 
 def render_direct_session_row(item: DirectSessionInfo) -> SelectableRow:
     """Render one resumable AGY or Codex conversation row inside DirectModal."""
-    tag = "AGY" if item.agent == "agy" else "Codex"
+    mode = item.agent if item.agent in _CLIENT_STYLES else "agy"
+    tag = client_mode_label(mode) or ("AGY" if item.agent == "agy" else "Codex")
+    _, _, strong_style = _CLIENT_STYLES.get(mode, ("⚡", "#d29922", "bold #f0b754"))
     title_style = "bold #f0f6fc" if item.is_cwd_match else "#e6edf3"
-    content = Text.assemble(("⚡ ", "bold #f0b754"), (f"[{tag}] ", "bold #d29922"), (item.title, title_style))
+    content = Text.assemble(("⚡ ", strong_style), (f"[{tag}] ", strong_style), (item.title, title_style))
     aux_parts = [(item.meta, "#8b949e")]
     if item.is_cwd_match:
         aux_parts.append((f" · {ui('direct.cwd_badge')}", "bold #3fb950"))
@@ -216,8 +290,13 @@ _EMPTY_KEYS = {"running": "running", "tools": "tools", "recent": "recent", "sess
 
 def running_rows(windows: Sequence[WindowInfo], query: str) -> list[SelectableRow]:
     """Build the running-pane rows for windows matching the filter query."""
-    return _filtered_rows(windows, query, lambda w: (w.title, w.name, w.proj, w.index, w.sid),
-                          render_window_row, "running")
+    return _filtered_rows(
+        windows,
+        query,
+        lambda w: (w.title, w.name, w.proj, w.index, w.sid, _mode_search_terms(w.client_mode)),
+        render_window_row,
+        "running",
+    )
 
 
 def tool_rows(tools: Sequence[ToolInfo], query: str) -> list[SelectableRow]:
@@ -234,7 +313,14 @@ def recent_rows(projects: Sequence[ProjectInfo], query: str) -> list[SelectableR
     return _filtered_rows(
         projects,
         query,
-        lambda p: (_basename(p.cwd), p.cwd, p.meta, f"#{p.open_win}" if p.open_win else ""),
+        lambda p: (
+            _basename(p.cwd),
+            p.cwd,
+            p.meta,
+            f"#{p.open_win}" if p.open_win else "",
+            " ".join(f"#{w.index} {_mode_search_terms(w.mode)}" for w in p.open_windows),
+            " ".join(_mode_search_terms(m) for m in p.clients),
+        ),
         lambda p: render_project_row(p, dup_names),
         "recent",
     )
@@ -255,5 +341,10 @@ def dir_rows(entries: Sequence[DirEntryInfo], error: str, query: str) -> list[Se
 
 def session_rows(sessions: Sequence[SessionInfo], query: str) -> list[SelectableRow]:
     """Build the sessions-subview rows for sessions matching the filter query."""
-    return _filtered_rows(sessions, query, lambda s: (s.title, s.meta, s.sid, s.win_index),
-                          render_session_row, "sessions")
+    return _filtered_rows(
+        sessions,
+        query,
+        lambda s: (s.title, s.meta, s.sid, s.win_index, _mode_search_terms(s.mode or s.provider)),
+        render_session_row,
+        "sessions",
+    )

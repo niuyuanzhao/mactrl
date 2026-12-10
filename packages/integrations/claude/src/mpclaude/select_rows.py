@@ -12,7 +12,10 @@ from mpcore.fs import stat_passive, write_file_locked
 from mpcore.paths import plugin_cache_dir
 from mpcore.process import run_argv
 
-from .direct_agents import CONTINUE_LAST, DIRECT_AGENT_IDS, RESUME_PICKER, list_direct_sessions
+from .direct_agents import (
+    CONTINUE_LAST, RESUME_PICKER, list_agy_sessions, list_codex_sessions, list_direct_sessions, load_launch_modes,
+    order_client_modes, window_client_mode,
+)
 from .paths import state_dir
 from .select_model import UNIT_SEP, DirEntryInfo, ProjectInfo, SessionInfo, ToolInfo
 from .titles import TitleResolver, head_cwd, mangle_project_path, sanitize_title
@@ -22,6 +25,20 @@ DIM, RESET, BELL, WARN = "\x1b[2m", "\x1b[0m", "\x1b[1;91m", "\x1b[33m"
 PROJECT_CWD_CANDIDATES = 5
 TOOL_NAME_RE = re.compile(r"[A-Za-z0-9_.-]+\Z")
 DATALESS_WAIT_S = 10
+
+_CLIENT_LABEL_KEYS: Mapping[str, str] = {
+    "claude-gw": "client.claude_gw",
+    "claude-direct": "client.claude_direct",
+    "codex": "client.codex",
+    "agy": "client.agy",
+    "tool": "client.tool",
+}
+
+
+def client_mode_label(mode: str) -> str:
+    """Return the localized menu badge text for a canonical client/mode key, or ''."""
+    key = _CLIENT_LABEL_KEYS.get(mode)
+    return ui(key) if key else ""
 
 
 def _format_age(seconds: float) -> str:
@@ -54,15 +71,40 @@ def excluded_project_cwds(env: Mapping[str, str] | None = None) -> set[str]:
     return {os.path.realpath(path) for path in candidates}
 
 
-def list_projects(claude_dir: Path, *, excluded: Iterable[str] = (), now: float | None = None) -> list[ProjectInfo]:
-    """Scan transcript stores into recent projects, newest first, without a count limit."""
+def _claude_store_modes(claude_dir: Path, sessions: Sequence[str], recorded: set[str]) -> set[str]:
+    modes = set(recorded)
+    jobs_dir = claude_dir / "jobs"
+    has_job = False
+    if jobs_dir.is_dir():
+        for path in sessions[:PROJECT_CWD_CANDIDATES]:
+            sid = os.path.basename(path)[:-6]
+            if len(sid) >= 8 and (jobs_dir / sid[:8] / "state.json").is_file():
+                has_job = True
+                break
+    if has_job or not modes:
+        modes.add("claude-gw")
+    return modes
+
+
+def list_projects(
+    claude_dir: Path,
+    *,
+    excluded: Iterable[str] = (),
+    now: float | None = None,
+    include_direct: bool = False,
+    home: Path | None = None,
+) -> list[ProjectInfo]:
+    """Scan transcript stores (and optionally AGY/Codex stores) into recent projects, newest first."""
     base = claude_dir / "projects"
     excluded_set = set(excluded)
-    rows: list[tuple[float, str, int, str]] = []
+    current = time.time() if now is None else now
+    project_modes: dict[str, set[str]] = load_launch_modes(home=home)[0] if (include_direct or home is not None) else {}
+
+    claude_rows: list[tuple[float, str, int, str, set[str]]] = []
     try:
         stores = [entry.path for entry in os.scandir(base) if entry.is_dir()]
     except OSError:
-        return []
+        stores = []
     for store in stores:
         try:
             sessions = [os.path.join(store, n) for n in os.listdir(store)
@@ -79,22 +121,95 @@ def list_projects(claude_dir: Path, *, excluded: Iterable[str] = (), now: float 
             if cwd:
                 newest = candidate
                 break
-        if not cwd or not os.path.isdir(cwd) or os.path.realpath(cwd) in excluded_set:
+        if not cwd or not os.path.isdir(cwd):
             continue
-        rows.append((mtime, cwd, len(sessions), os.path.basename(newest)[:-6]))
-    rows.sort(reverse=True)
-    current = time.time() if now is None else now
-    return [ProjectInfo(cwd=cwd, meta=ui("menu.project_meta", age=_format_age(current - mtime), count=count),
-                        newest_sid=sid) for mtime, cwd, count, sid in rows]
+        rp = os.path.realpath(cwd)
+        if rp in excluded_set:
+            continue
+        modes = _claude_store_modes(claude_dir, sessions, project_modes.get(rp, set()))
+        claude_rows.append((mtime, cwd, len(sessions), os.path.basename(newest)[:-6], modes))
+
+    if not include_direct:
+        claude_rows.sort(reverse=True)
+        return [
+            ProjectInfo(
+                cwd=cwd,
+                meta=ui("menu.project_meta", age=_format_age(current - mtime), count=count),
+                newest_sid=sid,
+                clients=order_client_modes(modes),
+            )
+            for mtime, cwd, count, sid, modes in claude_rows
+        ]
+
+    # Merge across Claude stores, AGY SQLite, Codex SQLite, and recorded Claude launch modes by realpath.
+    merged: dict[str, dict[str, object]] = {}
+
+    def _merge_entry(rp: str, cwd: str, mtime: float, count: int, sid: str, modes: Iterable[str]) -> None:
+        slot = merged.get(rp)
+        if slot is None:
+            merged[rp] = {
+                "cwd": cwd,
+                "mtime": mtime,
+                "count": count,
+                "sid": sid,
+                "modes": set(modes),
+            }
+            return
+        slot["count"] = int(slot["count"]) + count  # type: ignore[arg-type]
+        slot["modes"].update(modes)  # type: ignore[attr-defined]
+        if mtime > float(slot["mtime"]):  # type: ignore[arg-type]
+            slot["mtime"] = mtime
+            slot["cwd"] = cwd
+            if sid:
+                slot["sid"] = sid
+        elif not slot["sid"] and sid:
+            slot["sid"] = sid
+
+    for mtime, cwd, count, sid, modes in claude_rows:
+        _merge_entry(os.path.realpath(cwd), cwd, mtime, count, sid, modes)
+
+    for direct in (
+        *list_agy_sessions("", home=home, limit=100, now=current),
+        *list_codex_sessions("", home=home, limit=100, now=current),
+    ):
+        if not direct.cwd or not os.path.isdir(direct.cwd):
+            continue
+        rp = os.path.realpath(direct.cwd)
+        if rp in excluded_set:
+            continue
+        _merge_entry(rp, direct.cwd, direct.updated_at, 1, "", (direct.agent,))
+
+    ordered = sorted(merged.values(), key=lambda item: float(item["mtime"]), reverse=True)  # type: ignore[arg-type]
+    return [
+        ProjectInfo(
+            cwd=str(item["cwd"]),
+            meta=ui("menu.project_meta", age=_format_age(current - float(item["mtime"])), count=int(item["count"])),  # type: ignore[arg-type]
+            newest_sid=str(item["sid"]),
+            clients=order_client_modes(item["modes"]),  # type: ignore[arg-type]
+        )
+        for item in ordered
+    ]
+
+
+def _unpack_open_window(entry: str | tuple[str, str], default_mode: str) -> tuple[str, str]:
+    if isinstance(entry, tuple):
+        return entry[0], entry[1] or default_mode
+    return entry, default_mode
 
 
 def list_sessions(
-    resolver: TitleResolver, directory: str, open_windows: Mapping[str, str], *, now: float | None = None,
-    include_direct: bool = False, home: Path | None = None,
+    resolver: TitleResolver,
+    directory: str,
+    open_windows: Mapping[str, str | tuple[str, str]],
+    *,
+    now: float | None = None,
+    include_direct: bool = False,
+    home: Path | None = None,
 ) -> list[SessionInfo]:
-    """List a directory's UUID transcripts newest first; open ones become WIN entries."""
+    """List a directory's UUID transcripts newest first; open ones become WIN entries with mode."""
     mangled = mangle_project_path(directory)
     current = time.time() if now is None else now
+    session_modes = load_launch_modes(home=home)[1] if (include_direct or home is not None) else {}
     entries: list[tuple[float, int, str]] = []
     for path in resolver.project_transcripts(directory):
         try:
@@ -112,15 +227,33 @@ def list_sessions(
         title = sanitize_title(title or "") or ui("menu.untitled")
         age = _format_age(current - mtime)
         if sid in open_windows:
-            index = open_windows[sid]
+            index, mode = _unpack_open_window(open_windows[sid], "claude-gw")
             items.append(SessionInfo(action="WIN", sid=sid, dir=directory, win_index=index, title=title,
-                                     meta=ui("menu.session_open_meta", age=age, index=index), is_open=True))
+                                     meta=ui("menu.session_open_meta", age=age, index=index), is_open=True,
+                                     provider="claude", mode=mode))
         else:
+            mode = session_modes.get(sid, "claude-gw")
             items.append(SessionInfo(action="RESUMEID", sid=sid, dir=directory, win_index="", title=title,
-                                     meta=ui("menu.session_meta", age=age, kib=size >> 10)))
+                                     meta=ui("menu.session_meta", age=age, kib=size >> 10),
+                                     provider="claude", mode=mode))
     if include_direct:
         for direct in list_direct_sessions(directory, home=home, limit=12, now=current):
-            if direct.is_cwd_match:
+            if not direct.is_cwd_match:
+                continue
+            if direct.sid in open_windows:
+                index, mode = _unpack_open_window(open_windows[direct.sid], direct.agent)
+                items.append(SessionInfo(
+                    action="WIN",
+                    sid=direct.sid,
+                    dir=directory,
+                    win_index=index,
+                    title=direct.title,
+                    meta=ui("menu.session_open_meta", age=_format_age(current - direct.updated_at if direct.updated_at else 0.0), index=index),
+                    is_open=True,
+                    provider=direct.agent,
+                    mode=mode,
+                ))
+            else:
                 items.append(SessionInfo(
                     action="DIRECT",
                     sid=direct.sid,
@@ -130,6 +263,7 @@ def list_sessions(
                     meta=direct.meta,
                     is_open=False,
                     provider=direct.agent,
+                    mode=direct.agent,
                 ))
     return items
 
@@ -327,13 +461,30 @@ def _row(action: str, key: str, display: str) -> str:
 
 
 def render_running(windows: Sequence[Sequence[str]]) -> list[str]:
-    """Render running rows from (index, name, proj, bell, launcher) tuples."""
+    """Render running rows from (index, name, proj, bell, launcher[, tool]) tuples."""
     rows = [_row("HEAD", "", f"{DIM}{ui('menu.running_head')}{RESET}")]
-    for index, name, proj, bell, launcher in windows:
-        if launcher == "1" or (name == "menu" and not proj):
+    for entry in windows:
+        index, name, proj, bell, launcher, tool = (list(entry) + [""] * 6)[:6]
+        if launcher == "1" or (name == "menu" and not proj and not tool):
             continue
-        mark = f"{BELL}🔔{RESET}" if bell == "1" else "●"
-        rows.append(_row("WIN", index, f"{mark} {index}  {name}  {DIM}{os.path.basename(proj)}{RESET}"))
+        mode = window_client_mode(tool, proj)
+        tag = client_mode_label(mode)
+        if bell == "1":
+            mark = f"{BELL}🔔{RESET}"
+        elif tool.startswith("direct-"):
+            mark = "⚡"
+        elif tool:
+            mark = "◇"
+        else:
+            mark = "●"
+        base = os.path.basename(proj)
+        if base and tag:
+            detail = f"{base} · [{tag}]"
+        elif tag:
+            detail = f"[{tag}]"
+        else:
+            detail = base
+        rows.append(_row("WIN", index, f"{mark} {index}  {name}  {DIM}{detail}{RESET}"))
     if len(rows) == 1:
         rows.append(_row("HEAD", "", f"{DIM}{ui('menu.running_empty')}{RESET}"))
     return rows
@@ -360,7 +511,9 @@ def render_static(tools: Sequence[ToolInfo], projects: Sequence[ProjectInfo], to
             rows.append(_row("DIRECT", dkey, f"⚡ {entry.label}"))
     rows += [_row("HEAD", "", " "), _row("HEAD", "", f"{DIM}{ui('menu.recent_head')}{RESET}")]
     for project in projects:
-        rows.append(_row("RHERE", project.cwd, f"★ {os.path.basename(project.cwd)}  {DIM}{project.meta}{RESET}"))
+        badges = " ".join(f"[{client_mode_label(m)}]" for m in project.clients if client_mode_label(m))
+        tag_str = f"  {badges}" if badges else ""
+        rows.append(_row("RHERE", project.cwd, f"★ {os.path.basename(project.cwd)}{tag_str}  {DIM}{project.meta}{RESET}"))
     if not projects:
         rows.append(_row("HEAD", "", f"{DIM}{ui('menu.recent_empty')}{RESET}"))
     return rows
@@ -387,16 +540,20 @@ def render_sessions(directory: str, sessions: Sequence[SessionInfo]) -> list[str
     rows = [_row("HEAD", "", f"{DIM}{ui('menu.sessions_head', name=os.path.basename(directory))}{RESET}"),
             _row("NEW", directory, ui("menu.new_here")), _row("BACK", "", ui("menu.sessions_back"))]
     for item in sessions:
+        tag = client_mode_label(item.mode)
         if item.action == "WIN":
-            rows.append(_row("WIN", item.win_index, f"● {item.title}  {DIM}{item.meta}{RESET}"))
+            mark = "⚡" if item.mode in ("claude-direct", "codex", "agy") else "●"
+            detail = f"[{tag}] · {item.meta}" if tag else item.meta
+            rows.append(_row("WIN", item.win_index, f"{mark} {item.title}  {DIM}{detail}{RESET}"))
         elif item.action == "DIRECT":
-            tag = item.provider.upper()
+            label = tag or item.provider.upper()
             rows.append(_row(
                 "DIRECT", f"{item.provider}{UNIT_SEP}{item.sid}",
-                f"⚡ [{tag}] {item.title}  {DIM}{item.meta}{RESET}",
+                f"⚡ [{label}] {item.title}  {DIM}{item.meta}{RESET}",
             ))
         else:
-            rows.append(_row("RESUMEID", f"{item.sid}{UNIT_SEP}{item.dir}", f"{item.title}  {DIM}{item.meta}{RESET}"))
+            prefix = f"⚡ [{tag}] " if item.mode == "claude-direct" and tag else (f"[{tag}] " if tag else "")
+            rows.append(_row("RESUMEID", f"{item.sid}{UNIT_SEP}{item.dir}", f"{prefix}{item.title}  {DIM}{item.meta}{RESET}"))
     if not sessions:
         rows.append(_row("HEAD", "", f"{DIM}{ui('menu.sessions_empty')}{RESET}"))
     return rows

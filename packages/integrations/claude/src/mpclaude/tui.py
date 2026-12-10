@@ -778,12 +778,16 @@ class ClaudeSelectApp(App[None]):
             self._spawn(self._enter_directory(payload.path))
         elif row.row_kind == "SESSION":
             provider = getattr(payload, "provider", "claude")
+            mode = getattr(payload, "mode", "")
             if payload.is_open and payload.win_index:
                 idx = payload.win_index
                 self._run_action(lambda: self.backend.switch_window(idx), "error.switch_window")
             elif provider in ("agy", "codex") and payload.sid:
                 sid, sdir = payload.sid, payload.dir
                 self._run_action(lambda: self.backend.open_direct(provider, sdir, sid), "error.open_direct")
+            elif mode == "claude-direct" and payload.sid:
+                sid, sdir = payload.sid, payload.dir
+                self._run_action(lambda: self.backend.open_direct("claude", sdir, sid), "error.open_direct")
             elif payload.sid:
                 sid, sdir = payload.sid, payload.dir
                 self._run_action(lambda: self.backend.resume_session(sid, sdir), "error.resume_session")

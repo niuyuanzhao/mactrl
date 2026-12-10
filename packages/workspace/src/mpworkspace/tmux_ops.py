@@ -118,6 +118,21 @@ def _tmux_cli_literal(value: str) -> str:
     return value[:-1] + r"\;" if value.endswith(";") else value
 
 
+def _window_client_mode(tool: str, proj: str, sid: str) -> str:
+    """Derive the client/mode token for a non-launcher tmux window."""
+    if tool == "direct-claude":
+        return "claude-direct"
+    if tool == "direct-codex":
+        return "codex"
+    if tool == "direct-agy":
+        return "agy"
+    if tool:
+        return "tool"
+    if proj or sid:
+        return "claude-gw"
+    return ""
+
+
 def mangle_project_dir(path: str) -> str:
     """Encode an absolute path the way Claude Code names its projects directory entries."""
     return re.sub(r"[^a-zA-Z0-9]", "-", path)
@@ -333,7 +348,7 @@ class TmuxWorkspaceOps:
 
     def list_windows(self) -> Reply:
         """List =code windows: 200 {ok, ws}; tmux absent 200 {ok:false, why}; timeout 504."""
-        fmt = "#{window_index}\t#{window_active}\t#{window_bell_flag}\t#{window_name}\t#{@sid}\t#{@launcher}"
+        fmt = "#{window_index}\t#{window_active}\t#{window_bell_flag}\t#{window_name}\t#{@sid}\t#{@launcher}\t#{@tool}\t#{@proj}"
         res = self._run_tmux("list-windows", "-t", f"={self._code_session}", "-F", fmt)
         if res.timed_out:
             return 504, {"ok": False, "why": "timeout"}
@@ -347,6 +362,8 @@ class TmuxWorkspaceOps:
             idx, name = int(parts[0]), parts[3]
             sid = parts[4].strip() if len(parts) >= 5 else ""
             launcher = (len(parts) >= 6 and parts[5].strip() == "1") or (idx == 0 and name == "menu")
+            tool = parts[6].strip() if len(parts) >= 7 else ""
+            proj = parts[7].strip() if len(parts) >= 8 else ""
             title = ""
             if sid and not launcher:
                 path = self.session_file(sid)
@@ -360,6 +377,10 @@ class TmuxWorkspaceOps:
             }
             if launcher:
                 row["launcher"] = True
+            else:
+                mode = _window_client_mode(tool, proj, sid)
+                if mode:
+                    row["mode"] = mode
             windows.append(row)
         return 200, {"ok": True, "ws": windows}
 

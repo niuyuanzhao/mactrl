@@ -1470,3 +1470,100 @@ test('#winstrip renders teal ⌂ menu button leftmost (no 菜单 text in strip),
     shell.dispose();
   }
 });
+
+test('#winstrip and #winstrip-menu render client & dual-Claude-mode indicators, tooltips, classes, and data-mode with zero innerHTML writes', async () => {
+  const { doc, win } = createFullShellDom();
+  const api = createApiClient({
+    fetchImpl: async (path) => {
+      if (path === '/api/tmux/windows') {
+        return jsonResponse({
+          ok: true,
+          ws: [
+            { i: 0, active: false, bell: false, name: 'menu', launcher: true },
+            { i: 1, active: true, bell: false, name: 'alpha', title: 'Alpha session', mode: 'claude-gw' },
+            { i: 2, active: false, bell: false, name: 'beta', title: 'Beta direct', mode: 'claude-direct' },
+            { i: 3, active: false, bell: true, name: 'gamma', title: 'Gamma codex', mode: 'codex' },
+            { i: 4, active: false, bell: false, name: 'delta', title: 'Delta agy', mode: 'agy' },
+            { i: 5, active: false, bell: false, name: 'htop', title: 'htop', mode: 'tool' },
+            { i: 6, active: false, bell: false, name: 'plain', title: 'plain' },
+          ],
+        });
+      }
+      if (path === '/api/preview/open') return jsonResponse({ rev: 1, last_active_id: null, items: [] });
+      if (path.startsWith('/api/files?')) return jsonResponse({ items: [] });
+      return jsonResponse({});
+    },
+  });
+
+  const shell = await createWorkspaceShell({
+    document: doc,
+    window: win,
+    api,
+    capabilities: { bundles: [] },
+    renderers: {},
+    socketFactory: (url) => ({ url, readyState: 1, send() {}, close() {} }),
+    watchFactory: (url) => createFakeEventSource(url),
+  });
+  try {
+    await tick();
+    await tick();
+
+    const stripEl = doc.getElementById('winstrip');
+    const menuEl = doc.getElementById('winstrip-menu');
+    const stripBtns = findAll(stripEl, (n) => n.tagName === 'BUTTON');
+    const menuBtns = findAll(menuEl, (n) => n.tagName === 'BUTTON');
+    assert.equal(stripBtns.length, 7);
+    assert.equal(menuBtns.length, 7);
+
+    // Launcher window has no mode class or data-mode attribute.
+    assert.equal(stripBtns[0].getAttribute('data-mode'), null);
+    assert.equal(menuBtns[0].getAttribute('data-mode'), null);
+    assert.equal(findAll(menuBtns[0], (n) => n.classList.contains('wm-mode')).length, 0);
+
+    const expected = [
+      { idx: 1, mode: 'claude-gw', strip: '1: [UCP] alpha', menu: 'UCP', tip: '1: [Claude · UCP] Alpha session', name: 'Alpha session' },
+      { idx: 2, mode: 'claude-direct', strip: '2: [直连] beta', menu: '直连', tip: '2: [Claude · 直连] Beta direct', name: 'Beta direct' },
+      { idx: 3, mode: 'codex', strip: '3: [Codex] gamma', menu: 'Codex', tip: '3: [Codex · 直连] Gamma codex', name: 'Gamma codex' },
+      { idx: 4, mode: 'agy', strip: '4: [AGY] delta', menu: 'AGY', tip: '4: [AGY · 直连] Delta agy', name: 'Delta agy' },
+      { idx: 5, mode: 'tool', strip: '5: [工具] htop', menu: '工具', tip: '5: [工具] htop', name: 'htop' },
+    ];
+
+    for (const item of expected) {
+      const btn = stripBtns.find((b) => b.getAttribute('data-win-index') === String(item.idx));
+      assert.equal(btn.textContent, item.strip);
+      assert.equal(btn.getAttribute('title'), item.tip);
+      assert.equal(btn.getAttribute('data-mode'), item.mode);
+      assert.equal(btn.classList.contains(`mode-${item.mode}`), true);
+      assert.equal(btn.innerHTMLWrites, 0);
+
+      const mBtn = menuBtns.find((b) => b.getAttribute('data-win-index') === String(item.idx));
+      assert.equal(mBtn.getAttribute('title'), item.tip);
+      assert.equal(mBtn.getAttribute('data-mode'), item.mode);
+      assert.equal(mBtn.classList.contains(`mode-${item.mode}`), true);
+      assert.equal(mBtn.children[0].classList.contains('wm-idx'), true);
+      assert.equal(mBtn.children[1].classList.contains('wm-mode'), true);
+      assert.equal(mBtn.children[1].classList.contains(`mode-${item.mode}`), true);
+      assert.equal(mBtn.children[1].textContent, item.menu);
+      assert.equal(mBtn.children[1].innerHTMLWrites, 0);
+      assert.equal(mBtn.children[2].classList.contains('wm-name'), true);
+      assert.equal(mBtn.children[2].textContent, item.name);
+      assert.equal(mBtn.innerHTMLWrites, 0);
+    }
+
+    // Plain window without mode keeps clean label/tooltip and omits mode badge.
+    const plainBtn = stripBtns.find((b) => b.getAttribute('data-win-index') === '6');
+    const plainMenuBtn = menuBtns.find((b) => b.getAttribute('data-win-index') === '6');
+    assert.equal(plainBtn.textContent, '6: plain');
+    assert.equal(plainBtn.getAttribute('title'), '6: plain');
+    assert.equal(plainBtn.getAttribute('data-mode'), null);
+    assert.equal(plainMenuBtn.getAttribute('data-mode'), null);
+    assert.equal(findAll(plainMenuBtn, (n) => n.classList.contains('wm-mode')).length, 0);
+
+    // Zero innerHTML writes across all rendered nodes.
+    for (const node of [...findAll(stripEl, () => true), ...findAll(menuEl, () => true)]) {
+      assert.equal(node.innerHTMLWrites, 0);
+    }
+  } finally {
+    shell.dispose();
+  }
+});

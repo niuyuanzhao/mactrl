@@ -672,6 +672,67 @@ body {
   font-weight: 600;
 }
 
+.ws-btn.mode-claude-direct:not(.bell):not(.is-alert),
+#winstrip .ws-btn.mode-claude-direct:not(.bell):not(.is-alert) {
+  background-color: var(--status-warn-bg);
+  color: var(--status-warn-fg);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--status-warn-fg) 48%, transparent);
+}
+
+.ws-btn.mode-claude-direct:not(.bell):not(.is-alert):hover,
+#winstrip .ws-btn.mode-claude-direct:not(.bell):not(.is-alert):hover {
+  background-color: color-mix(in srgb, var(--status-warn-fg) 28%, var(--surface));
+}
+
+.ws-btn.mode-claude-direct:is(.on, .is-active):not(.bell):not(.is-alert),
+#winstrip .ws-btn.mode-claude-direct:is(.on, .is-active):not(.bell):not(.is-alert) {
+  background-color: color-mix(in srgb, var(--status-warn-fg) 88%, var(--status-warn-bg));
+  color: var(--accent-fg);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--status-warn-fg) 55%, var(--surface));
+  font-weight: 600;
+}
+
+.ws-btn.mode-codex:not(.bell):not(.is-alert),
+#winstrip .ws-btn.mode-codex:not(.bell):not(.is-alert) {
+  --mode-codex: color-mix(in srgb, var(--session-live-border) 64%, var(--status-alert-bg));
+  background-color: color-mix(in srgb, var(--mode-codex) 38%, var(--surface));
+  color: color-mix(in srgb, var(--mode-codex) 35%, var(--session-live-fg));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--mode-codex) 75%, var(--session-live-fg));
+}
+
+.ws-btn.mode-codex:not(.bell):not(.is-alert):hover,
+#winstrip .ws-btn.mode-codex:not(.bell):not(.is-alert):hover {
+  background-color: color-mix(in srgb, var(--mode-codex) 54%, var(--surface));
+}
+
+.ws-btn.mode-codex:is(.on, .is-active):not(.bell):not(.is-alert),
+#winstrip .ws-btn.mode-codex:is(.on, .is-active):not(.bell):not(.is-alert) {
+  background-color: var(--mode-codex);
+  color: var(--session-live-fg);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--mode-codex) 60%, var(--session-live-fg));
+  font-weight: 600;
+}
+
+.ws-btn.mode-agy:not(.bell):not(.is-alert),
+#winstrip .ws-btn.mode-agy:not(.bell):not(.is-alert) {
+  background-color: var(--badge-menu-bg);
+  color: var(--badge-menu-fg);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--badge-menu-fg) 45%, transparent);
+}
+
+.ws-btn.mode-agy:not(.bell):not(.is-alert):hover,
+#winstrip .ws-btn.mode-agy:not(.bell):not(.is-alert):hover {
+  background-color: var(--badge-menu-hover);
+}
+
+.ws-btn.mode-agy:is(.on, .is-active):not(.bell):not(.is-alert),
+#winstrip .ws-btn.mode-agy:is(.on, .is-active):not(.bell):not(.is-alert) {
+  background-color: color-mix(in srgb, var(--badge-menu-fg) 82%, var(--badge-menu-bg));
+  color: var(--accent-fg);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--badge-menu-fg) 65%, var(--surface));
+  font-weight: 600;
+}
+
 #winstrip button:is(.bell, .is-alert) {
   background-color: var(--status-alert-bg);
   color: var(--status-alert-fg);
@@ -829,6 +890,51 @@ body {
 }
 
 .ws-win-item.is-alert .wm-idx {
+  background-color: var(--wm-bell-idx-bg);
+  color: var(--status-alert-fg);
+}
+
+.wm-mode {
+  flex: 0 0 auto;
+  padding: 2px 6px;
+  border-radius: var(--pill-r);
+  font: 600 11px/1.2 -apple-system, BlinkMacSystemFont, 'SF Pro Text', system-ui, sans-serif;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+}
+
+.wm-mode.mode-claude-gw {
+  background-color: var(--wm-idx-bg);
+  color: var(--wm-idx-fg);
+}
+
+.wm-mode.mode-claude-direct {
+  background-color: var(--status-warn-bg);
+  color: var(--status-warn-fg);
+}
+
+.wm-mode.mode-codex {
+  --mode-codex: color-mix(in srgb, var(--session-live-border) 64%, var(--status-alert-bg));
+  background-color: color-mix(in srgb, var(--mode-codex) 38%, transparent);
+  color: color-mix(in srgb, var(--mode-codex) 35%, var(--session-live-fg));
+}
+
+.wm-mode.mode-agy {
+  background-color: var(--wm-menu-idx-bg);
+  color: var(--badge-menu-fg);
+}
+
+.wm-mode.mode-tool {
+  background-color: var(--btn-subtle);
+  color: var(--text-muted);
+}
+
+.ws-win-item.is-active .wm-mode {
+  background-color: var(--wm-active-idx-bg);
+  color: var(--accent-fg);
+}
+
+.ws-win-item.is-alert .wm-mode {
   background-color: var(--wm-bell-idx-bg);
   color: var(--status-alert-fg);
 }

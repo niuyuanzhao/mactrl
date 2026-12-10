@@ -212,7 +212,8 @@ def test_edge_winstrip_switches_real_windows_and_suppresses_touch_drag(edge_work
             root = page.locator("#winstrip-menu") if in_menu else strip
             return root.locator(f"[data-win-index='{index}']")
 
-        expect(window(first)).to_have_text(f"{first}: {names[0]}", timeout=12000)
+        expect(window(first).locator(".wt-idx")).to_have_text(str(first), timeout=12000)
+        expect(window(first).locator(".wt-title")).to_have_text(names[0], timeout=12000)
         with page.expect_response(lambda res: _path_is(res, "/api/tmux/select")) as selected:
             window(first).click()
         assert selected.value.request.post_data_json == {"i": first}
@@ -266,6 +267,116 @@ def test_edge_winstrip_switches_real_windows_and_suppresses_touch_drag(edge_work
         expect(menu).to_be_hidden()
         expect(trigger).to_have_attribute("aria-expanded", "false")
         expect(window(second)).to_have_class(re.compile(r"\bis-active\b"))
+
+
+def test_edge_winstrip_stacked_index_mode_and_two_line_title_fit_desktop_and_mobile(edge_workspace):
+    from playwright.sync_api import expect
+
+    with edge_workspace(use_tmux=True) as ws:
+        # 1. Desktop (1440x900, files hidden): open first so =code tmux session is live.
+        dpage = ws.open_page((1440, 900))
+        expect(dpage.locator("#terminal-main-viewport .xterm")).to_be_visible(timeout=10000)
+        dpage.evaluate("() => { document.body.classList.add('files-off'); window.dispatchEvent(new Event('resize')); }")
+        expect(dpage.locator("#winstrip [data-win-index]").first).to_be_visible(timeout=10000)
+
+        long_title = "locachy-shutdown-sequence"
+        win_idx = int(
+            ws.tmux(
+                "new-window", "-d", "-t", "=code:", "-n", long_title,
+                "-P", "-F", "#{window_index}", "/bin/sh",
+            ).stdout
+        )
+        ws.tmux("set-window-option", "-t", f"=code:{win_idx}", "@proj", str(ws.root))
+        ws.tmux("select-window", "-t", f"=code:{win_idx}")
+
+        measure_js = """sel => {
+            const btn = document.querySelector(sel);
+            if (!btn) return null;
+            const br = btn.getBoundingClientRect();
+            const lead = btn.querySelector('.wt-lead');
+            const idx = btn.querySelector('.wt-idx');
+            const mode = btn.querySelector('.wt-mode');
+            const title = btn.querySelector('.wt-title');
+            const lines = [...btn.querySelectorAll('.wt-line')];
+            if (!lead || !idx || !mode || !title || !lines.length) return null;
+            const lr = lead.getBoundingClientRect();
+            const ir = idx.getBoundingClientRect();
+            const mr = mode.getBoundingClientRect();
+            const tr = title.getBoundingClientRect();
+            const bcs = getComputedStyle(btn);
+            return {
+                btnH: Math.round(br.height * 10) / 10,
+                btnW: Math.round(br.width * 10) / 10,
+                radius: bcs.borderTopLeftRadius,
+                btnTop: Math.round(br.top * 10) / 10, btnBottom: Math.round(br.bottom * 10) / 10,
+                idxTop: Math.round(ir.top * 10) / 10, idxBottom: Math.round(ir.bottom * 10) / 10,
+                idxH: Math.round(ir.height * 10) / 10, idxText: idx.textContent,
+                modeTop: Math.round(mr.top * 10) / 10, modeBottom: Math.round(mr.bottom * 10) / 10,
+                modeH: Math.round(mr.height * 10) / 10, modeText: mode.textContent,
+                leadRight: Math.round(lr.right * 10) / 10,
+                titleLeft: Math.round(tr.left * 10) / 10, titleTop: Math.round(tr.top * 10) / 10, titleBottom: Math.round(tr.bottom * 10) / 10,
+                titleH: Math.round(tr.height * 10) / 10,
+                rightGap: Math.round((br.right - tr.right) * 10) / 10,
+                lineTexts: lines.map(l => l.textContent),
+                hitIsButton: document.elementFromPoint(br.left + br.width / 2, br.top + br.height / 2) === btn,
+            };
+        }"""
+
+        dtab = dpage.locator(f"#winstrip [data-win-index='{win_idx}']")
+        expect(dtab).to_be_visible(timeout=12000)
+        expect(dtab.locator(".wt-mode")).to_have_text("UCP", timeout=12000)
+        dm = dpage.evaluate(measure_js, f"#winstrip [data-win-index='{win_idx}']")
+        assert dm is not None
+        assert dm["btnH"] == 26.0 and dm["radius"] == "6px", dm
+        assert dm["idxText"] == str(win_idx) and dm["modeText"] == "UCP", dm
+        assert dm["lineTexts"] == ["locachy-shutdown-", "sequence"], dm
+        assert dm["btnTop"] - 0.5 <= dm["idxTop"] and dm["idxBottom"] <= dm["modeTop"] + 0.5, dm
+        assert dm["modeBottom"] <= dm["btnBottom"] + 0.5, dm
+        assert dm["modeH"] < dm["idxH"] - 1.5, dm
+        assert dm["leadRight"] <= dm["titleLeft"] + 0.5, dm
+        assert dm["btnTop"] - 0.5 <= dm["titleTop"] and dm["titleBottom"] <= dm["btnBottom"] + 0.5, dm
+        assert dm["rightGap"] <= 8.0, dm
+        assert dm["hitIsButton"] is True, dm
+
+        # 2. Mobile 390px with 1 project window: compact 2-row chip fits inside #winstrip at 44px height.
+        mpage = ws.open_mobile_page((390, 844))
+        mtab = mpage.locator(f"#winstrip [data-win-index='{win_idx}']")
+        expect(mtab).to_be_visible(timeout=12000)
+        expect(mtab.locator(".wt-mode")).to_have_text("UCP", timeout=12000)
+        ms = mpage.evaluate(measure_js, f"#winstrip [data-win-index='{win_idx}']")
+        assert ms is not None
+        assert ms["btnH"] == 44.0 and ms["radius"] == "10px", ms
+        assert ms["idxText"] == str(win_idx) and ms["modeText"] == "UCP", ms
+        assert len(ms["lineTexts"]) == 2, ms
+        assert ms["btnTop"] - 0.5 <= ms["idxTop"] and ms["idxBottom"] <= ms["modeTop"] + 0.5, ms
+        assert ms["modeBottom"] <= ms["btnBottom"] + 0.5, ms
+        assert ms["modeH"] < ms["idxH"] - 1.5, ms
+        assert ms["leadRight"] <= ms["titleLeft"] + 0.5, ms
+        assert ms["btnTop"] - 0.5 <= ms["titleTop"] and ms["titleBottom"] <= ms["btnBottom"] + 0.5, ms
+        assert ms["rightGap"] <= 9.0, ms
+        assert ms["hitIsButton"] is True, ms
+
+        # 3. Mobile 390px with 2+ project windows: folds to #winstrip-trigger at 44px with stacked idx/mode + 2-line title.
+        extra_idx = int(
+            ws.tmux(
+                "new-window", "-d", "-t", "=code:", "-n", "第二个长标题窗口用来触发手机端折叠按钮",
+                "-P", "-F", "#{window_index}", "/bin/sh",
+            ).stdout
+        )
+        ws.tmux("set-window-option", "-t", f"=code:{extra_idx}", "@tool", "direct-claude")
+        expect(mpage.locator("#winstrip-trigger")).to_be_visible(timeout=12000)
+        expect(mpage.locator("#winstrip-trigger .wt-mode")).to_have_text("UCP", timeout=12000)
+        mm = mpage.evaluate(measure_js, "#winstrip-trigger")
+        assert mm is not None
+        assert mm["btnH"] == 44.0 and mm["radius"] == "10px", mm
+        assert mm["idxText"] == str(win_idx) and mm["modeText"] == "UCP", mm
+        assert len(mm["lineTexts"]) == 2, mm
+        assert mm["btnTop"] - 0.5 <= mm["idxTop"] and mm["idxBottom"] <= mm["modeTop"] + 0.5, mm
+        assert mm["modeBottom"] <= mm["btnBottom"] + 0.5, mm
+        assert mm["modeH"] < mm["idxH"] - 1.5, mm
+        assert mm["leadRight"] <= mm["titleLeft"] + 0.5, mm
+        assert mm["btnTop"] - 0.5 <= mm["titleTop"] and mm["titleBottom"] <= mm["btnBottom"] + 0.5, mm
+        assert mm["hitIsButton"] is True, mm
 
 
 def _external_fixture(handler):

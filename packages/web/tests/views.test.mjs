@@ -1170,8 +1170,14 @@ test('createWorkspaceShell populates #winstrip from /api/tmux/windows, routes se
   assert.equal(win0Btn.classList.contains('is-alert'), false);
   assert.equal(win2Btn.classList.contains('is-active'), false);
   assert.equal(win2Btn.classList.contains('is-alert'), true);
-  assert.equal(win2Btn.textContent, `2: ${xssWinName}`);
+  assert.equal(win2Btn.children[0].classList.contains('wt-lead'), true);
+  assert.equal(win2Btn.children[0].children[0].classList.contains('wt-idx'), true);
+  assert.equal(win2Btn.children[0].children[0].textContent, '2');
+  assert.equal(win2Btn.children[1].classList.contains('wt-title'), true);
+  assert.deepEqual(win2Btn.children[1].children.map((c) => c.textContent), ['<img src=x', 'onerror=alert(1)>']);
   assert.equal(win2Btn.innerHTMLWrites, 0);
+  assert.equal(win2Btn.children[1].innerHTMLWrites, 0);
+  assert.equal(win2Btn.children[1].children.every((c) => c.innerHTMLWrites === 0), true);
   assert.equal(win0Btn.listenerCount('click'), 1);
   assert.equal(win2Btn.listenerCount('click'), 1);
   assert.equal(menuBtn.listenerCount('click'), 1);
@@ -1499,6 +1505,8 @@ test('#winstrip and #winstrip-menu render client & dual-Claude-mode indicators, 
             { i: 4, active: false, bell: false, name: 'delta', title: 'Delta agy', mode: 'agy' },
             { i: 5, active: false, bell: false, name: 'htop', title: 'htop', mode: 'tool' },
             { i: 6, active: false, bell: false, name: 'plain', title: 'plain' },
+            { i: 7, active: false, bell: false, name: 'locachy-shutdown-sequence', title: 'locachy-shutdown-sequence', mode: 'claude-gw' },
+            { i: 8, active: false, bell: false, name: 'alpha beta gamma delta epsilon zeta eta theta iota kappa', title: 'Long title', mode: 'claude-gw' },
           ],
         });
       }
@@ -1525,8 +1533,10 @@ test('#winstrip and #winstrip-menu render client & dual-Claude-mode indicators, 
     const menuEl = doc.getElementById('winstrip-menu');
     const stripBtns = findAll(stripEl, (n) => n.tagName === 'BUTTON');
     const menuBtns = findAll(menuEl, (n) => n.tagName === 'BUTTON');
-    assert.equal(stripBtns.length, 7);
-    assert.equal(menuBtns.length, 7);
+    assert.equal(stripBtns.length, 9);
+    assert.equal(menuBtns.length, 9);
+
+    const triggerEl = doc.getElementById('winstrip-trigger');
 
     // Launcher window has no mode class or data-mode attribute.
     assert.equal(stripBtns[0].getAttribute('data-mode'), null);
@@ -1534,16 +1544,25 @@ test('#winstrip and #winstrip-menu render client & dual-Claude-mode indicators, 
     assert.equal(findAll(menuBtns[0], (n) => n.classList.contains('wm-mode')).length, 0);
 
     const expected = [
-      { idx: 1, mode: 'claude-gw', strip: '1: [UCP] alpha', menu: 'UCP', tip: '1: [Claude · UCP] Alpha session', name: 'Alpha session' },
-      { idx: 2, mode: 'claude-direct', strip: '2: [直连] beta', menu: '直连', tip: '2: [Claude · 直连] Beta direct', name: 'Beta direct' },
-      { idx: 3, mode: 'codex', strip: '3: [Codex] gamma', menu: 'Codex', tip: '3: [Codex · 直连] Gamma codex', name: 'Gamma codex' },
-      { idx: 4, mode: 'agy', strip: '4: [AGY] delta', menu: 'AGY', tip: '4: [AGY · 直连] Delta agy', name: 'Delta agy' },
-      { idx: 5, mode: 'tool', strip: '5: [工具] htop', menu: '工具', tip: '5: [工具] htop', name: 'htop' },
+      { idx: 1, mode: 'claude-gw', badge: 'UCP', tip: '1: [Claude · UCP] Alpha session', stripTitle: 'alpha', name: 'Alpha session' },
+      { idx: 2, mode: 'claude-direct', badge: '直连', tip: '2: [Claude · 直连] Beta direct', stripTitle: 'beta', name: 'Beta direct' },
+      { idx: 3, mode: 'codex', badge: 'Codex', tip: '3: [Codex · 直连] Gamma codex', stripTitle: 'gamma', name: 'Gamma codex' },
+      { idx: 4, mode: 'agy', badge: 'AGY', tip: '4: [AGY · 直连] Delta agy', stripTitle: 'delta', name: 'Delta agy' },
+      { idx: 5, mode: 'tool', badge: '工具', tip: '5: [工具] htop', stripTitle: 'htop', name: 'htop' },
     ];
 
     for (const item of expected) {
       const btn = stripBtns.find((b) => b.getAttribute('data-win-index') === String(item.idx));
-      assert.equal(btn.textContent, item.strip);
+      assert.equal(btn.children.length, 2);
+      const lead = btn.children[0];
+      assert.equal(lead.classList.contains('wt-lead'), true);
+      assert.equal(lead.children.length, 2);
+      assert.equal(lead.children[0].classList.contains('wt-idx'), true);
+      assert.equal(lead.children[0].textContent, String(item.idx));
+      assert.equal(lead.children[1].classList.contains('wt-mode'), true);
+      assert.equal(lead.children[1].textContent, item.badge);
+      assert.equal(btn.children[1].classList.contains('wt-title'), true);
+      assert.deepEqual(btn.children[1].children.map((c) => c.textContent), [item.stripTitle]);
       assert.equal(btn.getAttribute('title'), item.tip);
       assert.equal(btn.getAttribute('data-mode'), item.mode);
       assert.equal(btn.classList.contains(`mode-${item.mode}`), true);
@@ -1556,24 +1575,44 @@ test('#winstrip and #winstrip-menu render client & dual-Claude-mode indicators, 
       assert.equal(mBtn.children[0].classList.contains('wm-idx'), true);
       assert.equal(mBtn.children[1].classList.contains('wm-mode'), true);
       assert.equal(mBtn.children[1].classList.contains(`mode-${item.mode}`), true);
-      assert.equal(mBtn.children[1].textContent, item.menu);
+      assert.equal(mBtn.children[1].textContent, item.badge);
       assert.equal(mBtn.children[1].innerHTMLWrites, 0);
       assert.equal(mBtn.children[2].classList.contains('wm-name'), true);
       assert.equal(mBtn.children[2].textContent, item.name);
       assert.equal(mBtn.innerHTMLWrites, 0);
     }
 
-    // Plain window without mode keeps clean label/tooltip and omits mode badge.
+    // Compact trigger mirrors stacked index/mode layout + caret cleanly.
+    assert.equal(triggerEl.getAttribute('data-mode'), 'claude-gw');
+    assert.equal(triggerEl.children[0].classList.contains('wt-lead'), true);
+    assert.equal(triggerEl.children[0].children[0].classList.contains('wt-idx'), true);
+    assert.equal(triggerEl.children[0].children[0].textContent, '1');
+    assert.equal(triggerEl.children[0].children[1].classList.contains('wt-mode'), true);
+    assert.equal(triggerEl.children[0].children[1].textContent, 'UCP');
+    assert.equal(triggerEl.children[triggerEl.children.length - 1].classList.contains('wt-car'), true);
+
+    // Plain window without mode keeps clean index+title and omits .wt-mode / .wm-mode.
     const plainBtn = stripBtns.find((b) => b.getAttribute('data-win-index') === '6');
     const plainMenuBtn = menuBtns.find((b) => b.getAttribute('data-win-index') === '6');
-    assert.equal(plainBtn.textContent, '6: plain');
+    assert.equal(plainBtn.children[0].classList.contains('wt-lead'), true);
+    assert.equal(plainBtn.children[0].children.length, 1);
+    assert.equal(plainBtn.children[0].children[0].textContent, '6');
+    assert.equal(plainBtn.children[1].classList.contains('wt-title'), true);
+    assert.deepEqual(plainBtn.children[1].children.map((c) => c.textContent), ['plain']);
     assert.equal(plainBtn.getAttribute('title'), '6: plain');
     assert.equal(plainBtn.getAttribute('data-mode'), null);
     assert.equal(plainMenuBtn.getAttribute('data-mode'), null);
+    assert.equal(findAll(plainBtn, (n) => n.classList.contains('wt-mode')).length, 0);
     assert.equal(findAll(plainMenuBtn, (n) => n.classList.contains('wm-mode')).length, 0);
 
+    // Medium and ultra-long titles split cleanly onto two balanced .wt-line rows without skipping middle tokens.
+    const splitBtn = stripBtns.find((b) => b.getAttribute('data-win-index') === '7');
+    assert.deepEqual(splitBtn.children[1].children.map((c) => c.textContent), ['locachy-shutdown-', 'sequence']);
+    const longBtn = stripBtns.find((b) => b.getAttribute('data-win-index') === '8');
+    assert.deepEqual(longBtn.children[1].children.map((c) => c.textContent), ['alpha beta gamma', 'delta epsilon zeta eta theta iota kappa']);
+
     // Zero innerHTML writes across all rendered nodes.
-    for (const node of [...findAll(stripEl, () => true), ...findAll(menuEl, () => true)]) {
+    for (const node of [...findAll(stripEl, () => true), ...findAll(menuEl, () => true), ...findAll(triggerEl, () => true)]) {
       assert.equal(node.innerHTMLWrites, 0);
     }
   } finally {

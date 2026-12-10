@@ -874,6 +874,148 @@ export async function createWorkspaceShell({
     return `${key}|${isNarrow}|${isPop}|${isFOff}`;
   }
 
+  function winCharCols(ch) {
+    const cp = ch.codePointAt(0);
+    if (cp === undefined) return 0;
+    if (
+      (cp >= 0x1100 && cp <= 0x115f)
+      || (cp >= 0x2e80 && cp <= 0xa4cf && cp !== 0x303f)
+      || (cp >= 0xac00 && cp <= 0xd7a3)
+      || (cp >= 0xf900 && cp <= 0xfaff)
+      || (cp >= 0xfe10 && cp <= 0xfe6f)
+      || (cp >= 0xff01 && cp <= 0xff60)
+      || (cp >= 0xffe0 && cp <= 0xffe6)
+      || cp >= 0x20000
+    ) return 2;
+    return 1;
+  }
+
+  function splitWinTitleLines(raw, maxLineCols = 18) {
+    const text = String(raw ?? '').trim().replace(/\s+/g, ' ');
+    if (!text) return [];
+    const chars = Array.from(text);
+    const cum = [0];
+    for (const ch of chars) cum.push(cum[cum.length - 1] + winCharCols(ch));
+    const total = cum[chars.length];
+    if (total <= 10) return [text];
+
+    // If the title exceeds two full lines, fill line 1 up to maxLineCols and let line 2 trail with ellipsis.
+    const capOverflow = total > maxLineCols * 2;
+    const target = capOverflow ? maxLineCols : total / 2;
+    const lo = capOverflow ? Math.max(8, maxLineCols - 6) : total * 0.28;
+    const hi = capOverflow ? maxLineCols : total * 0.72;
+
+    let bestIdx = -1;
+    let bestScore = Infinity;
+    let bestDropSpace = false;
+    for (let i = 1; i < chars.length; i++) {
+      const ch = chars[i];
+      const prev = chars[i - 1];
+      let leftCols = 0;
+      let rightCols = 0;
+      let drop = false;
+      if (ch === ' ') {
+        leftCols = cum[i];
+        rightCols = total - cum[i + 1];
+        drop = true;
+      } else if (prev === '-' || prev === '_' || prev === '/' || prev === ':' || prev === '·') {
+        leftCols = cum[i];
+        rightCols = total - cum[i];
+      } else {
+        continue;
+      }
+      if (leftCols < lo || leftCols > hi) continue;
+      const score = capOverflow
+        ? (maxLineCols - leftCols)
+        : Math.max(leftCols, rightCols) * 100 + Math.abs(leftCols - target) * 10 + (leftCols < rightCols ? 1 : 0);
+      if (score < bestScore) {
+        bestScore = score;
+        bestIdx = i;
+        bestDropSpace = drop;
+      }
+    }
+    if (bestIdx > 0) {
+      const a = chars.slice(0, bestIdx).join('').trim();
+      const b = chars.slice(bestDropSpace ? bestIdx + 1 : bestIdx).join('').trim();
+      if (a && b) return [a, b];
+    }
+
+    let cut = 1;
+    let minDiff = Infinity;
+    for (let i = 1; i < chars.length; i++) {
+      if (capOverflow && cum[i] > maxLineCols) break;
+      const diff = Math.abs(cum[i] - target);
+      if (diff < minDiff) {
+        minDiff = diff;
+        cut = i;
+      }
+    }
+    const a = chars.slice(0, cut).join('').trim();
+    const b = chars.slice(cut).join('').trim();
+    return a && b ? [a, b] : [text];
+  }
+
+  function populateWinChip(btn, item, { showTitle = true, caret = '' } = {}) {
+    const isMenu = isWinMenuItem(item);
+    const idx = item.index ?? item.id;
+    const mode = !isMenu && typeof item.mode === 'string' && Object.hasOwn(WIN_MODE_META, item.mode) ? item.mode : '';
+    const modeMeta = mode ? WIN_MODE_META[mode] : null;
+    const titleText = !isMenu && showTitle ? String(item.name ?? '') : '';
+    if (!canMountInto(btn, doc)) {
+      const plain = isMenu
+        ? '⌂'
+        : showTitle
+          ? (modeMeta ? `${idx}: [${modeMeta.strip}] ${titleText}` : `${idx}: ${titleText}`)
+          : (modeMeta ? `#${idx} ${modeMeta.strip}` : `#${idx}`);
+      btn.textContent = caret ? `${plain} ${caret}` : plain;
+      return;
+    }
+    clearElementChildren(btn);
+    if (isMenu) {
+      if (!caret) {
+        btn.textContent = '⌂';
+        return;
+      }
+      const lbl = doc.createElement('span');
+      lbl.className = 'wt-lbl';
+      lbl.textContent = '⌂';
+      btn.appendChild(lbl);
+    } else {
+      const lead = doc.createElement('span');
+      lead.className = 'wt-lead';
+      const idxSpan = doc.createElement('span');
+      idxSpan.className = 'wt-idx';
+      idxSpan.textContent = String(idx);
+      lead.appendChild(idxSpan);
+      if (modeMeta) {
+        const modeSpan = doc.createElement('span');
+        modeSpan.className = 'wt-mode';
+        modeSpan.textContent = modeMeta.strip;
+        lead.appendChild(modeSpan);
+      }
+      btn.appendChild(lead);
+      const lines = splitWinTitleLines(titleText, narrow?.matches ? 14 : 18);
+      if (lines.length) {
+        const titleSpan = doc.createElement('span');
+        titleSpan.className = 'wt-title';
+        for (const line of lines) {
+          const lineSpan = doc.createElement('span');
+          lineSpan.className = 'wt-line';
+          lineSpan.textContent = line;
+          titleSpan.appendChild(lineSpan);
+        }
+        btn.appendChild(titleSpan);
+      }
+    }
+    if (caret) {
+      const car = doc.createElement('span');
+      car.className = 'wt-car';
+      car.setAttribute?.('aria-hidden', 'true');
+      car.textContent = caret;
+      btn.appendChild(car);
+    }
+  }
+
   function measureWinStripNeed(displayItems, termBar) {
     if (!Array.isArray(displayItems) || displayItems.length < 2 || !termBar || !canMountInto(termBar, doc)) return 0;
     let mains = 0;
@@ -893,7 +1035,7 @@ export async function createWorkspaceShell({
       const isMenu = isWinMenuItem(it);
       const btn = doc.createElement('button');
       btn.className = isMenu ? 'ws-btn ctl-sm wmenu' : 'ws-btn ctl-sm';
-      btn.textContent = isMenu ? '⌂' : (typeof it.label === 'string' && it.label ? it.label : `${it.index ?? it.id}: ${it.name ?? ''}`);
+      populateWinChip(btn, it);
       probe.appendChild(btn);
       chips.push(btn);
     }
@@ -930,30 +1072,14 @@ export async function createWorkspaceShell({
     const idx = active.index ?? active.id;
     const mode = !isMenu && typeof active.mode === 'string' && Object.hasOwn(WIN_MODE_META, active.mode) ? active.mode : '';
     const modeMeta = mode ? WIN_MODE_META[mode] : null;
-    const label = isMenu
-      ? '⌂'
-      : winTrigWide
-        ? (modeMeta ? `${idx}:[${modeMeta.strip}] ${active.name ?? ''}` : `${idx}:${active.name ?? ''}`)
-        : (modeMeta ? `#${idx} ${modeMeta.strip}` : `#${idx}`);
     const tipBase = isMenu
       ? '窗口菜单'
       : modeMeta
         ? `${idx}: [${modeMeta.tip}] ${active.title || active.name || ''}`
         : (active.title ? `${idx}: ${active.title}` : `${idx}:${active.name ?? ''}`);
     const tip = `${tipBase}（共 ${items.length} 个窗口${bellN ? ` · ${bellN} 待处理` : ''}）`;
-    if (canMountInto(triggerEl, doc)) {
-      clearElementChildren(triggerEl);
-      const lbl = doc.createElement('span');
-      lbl.className = 'wt-lbl';
-      lbl.textContent = label;
-      const car = doc.createElement('span');
-      car.className = 'wt-car';
-      car.setAttribute?.('aria-hidden', 'true');
-      car.textContent = isOpen ? '▴' : '▾';
-      triggerEl.append(lbl, car);
-    } else {
-      triggerEl.textContent = `${label} ${isOpen ? '▴' : '▾'}`;
-    }
+    const showTitle = Boolean(narrow?.matches || winTrigWide);
+    populateWinChip(triggerEl, active, { showTitle, caret: isOpen ? '▴' : '▾' });
     setClass(triggerEl, 'is-menu', isMenu);
     setClass(triggerEl, 'open', isOpen);
     setClass(triggerEl, 'bell', anyBell);
@@ -1007,7 +1133,7 @@ export async function createWorkspaceShell({
     }
     const wantCompact = displayItems.length >= 2 && winNeedW > 0 && avail < winNeedW;
     const prevCompact = winCompact;
-    const nextTrigWide = !narrow?.matches && avail >= 130;
+    const nextTrigWide = Boolean(narrow?.matches || avail >= 96);
     const trigChanged = nextTrigWide !== winTrigWide;
     winCompact = wantCompact;
     winTrigWide = nextTrigWide;
@@ -1066,9 +1192,6 @@ export async function createWorkspaceShell({
       const idx = item.index ?? item.id;
       const mode = !isMenu && typeof item.mode === 'string' && Object.hasOwn(WIN_MODE_META, item.mode) ? item.mode : '';
       const modeMeta = mode ? WIN_MODE_META[mode] : null;
-      const label = isMenu
-        ? '⌂'
-        : (typeof item.label === 'string' && item.label ? item.label : `${idx}: ${item.name ?? ''}`);
       const tip = isMenu
         ? '窗口菜单'
         : modeMeta
@@ -1100,7 +1223,7 @@ export async function createWorkspaceShell({
       if (canRenderStrip) {
         const btn = doc.createElement('button');
         btn.className = isMenu ? 'ws-btn ctl-sm wmenu' : 'ws-btn ctl-sm';
-        btn.textContent = label;
+        populateWinChip(btn, item);
         btn.setAttribute?.('type', 'button');
         btn.setAttribute?.('title', tip);
         if (isMenu) btn.setAttribute?.('aria-label', '窗口菜单');

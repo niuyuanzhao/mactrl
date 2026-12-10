@@ -213,7 +213,7 @@ body {
   body:is(.files-off, .pv-popped) .ws-term-bar.ws-win-compact #winstrip { display: none; }
   body:is(.files-off, .pv-popped) .ws-term-bar.ws-win-compact #winstrip-trigger:not([hidden]) { display: inline-flex; }
   body:is(.files-off, .pv-popped) .ws-term-bar.ws-win-compact .grow { display: block; flex: 1 1 auto; }
-  body:is(.files-off, .pv-popped) :is(#winstrip, .winstrip-probe) button { max-width: 240px; }
+  body:is(.files-off, .pv-popped) :is(#winstrip, .winstrip-probe) button { max-width: 164px; }
   /* Wide desktop deep breadcrumbs span across the empty left half of the terminal header. */
   body:not(.pop):not(.pv-popped):not(.files-off):not(.win) #filesbar { z-index: 5; }
   body:not(.pop):not(.pv-popped):not(.files-off):not(.win) #crumbs {
@@ -626,21 +626,94 @@ body {
 }
 
 #winstrip button,
-.winstrip-probe button {
+.winstrip-probe button.ws-btn {
   flex: 0 0 auto;
   min-width: 34px;
-  max-width: 110px;
+  max-width: 152px;
   height: var(--ctl-h);
-  padding: 0 8px;
+  padding: 1px 6px;
   border: 0;
   border-radius: var(--ctl-r);
   overflow: hidden;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 5px;
+  text-align: left;
+  font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', system-ui, sans-serif;
+  font-weight: 500;
+  font-size: 12px;
+  line-height: 1.15;
+}
+
+#winstrip button.wmenu,
+.winstrip-probe button.wmenu {
+  justify-content: center;
+  padding: 0 8px;
+  font: 600 13px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+:is(#winstrip, .winstrip-probe) button > *,
+.ws-win-trigger > * {
+  pointer-events: none;
+}
+
+/* Base 12px + zoom bypasses browser minimum-font-size clamping (e.g. 12px in zh-CN Chromium/Safari)
+   while keeping identical rendered dimensions when minimum-font-size is 0. */
+.wt-lead {
+  flex: 0 0 auto;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  gap: 1px;
+  line-height: 1;
+}
+
+.wt-idx {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-weight: 700;
+  font-size: 12px;
+  line-height: 1;
+  zoom: 0.85;
+  font-variant-numeric: tabular-nums;
+}
+
+.wt-lead:not(:has(.wt-mode)) .wt-idx {
+  zoom: 0.94;
+}
+
+.wt-mode {
+  font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', system-ui, sans-serif;
+  font-weight: 700;
+  font-size: 12px;
+  line-height: 1;
+  zoom: 0.62;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+  opacity: 0.84;
+}
+
+.wt-title {
+  flex: 0 1 auto;
+  min-width: 0;
+  display: inline-flex;
+  flex-direction: column;
+  justify-content: center;
+  font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', system-ui, sans-serif;
+  font-weight: inherit;
+  font-size: 12px;
+  line-height: 1.15;
+  zoom: 0.78;
+}
+
+.wt-line {
+  display: block;
+  max-width: 145px;
+  overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  display: inline-block;
-  line-height: var(--ctl-h);
-  text-align: center;
-  font: 600 13px ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
 .winstrip-probe {
@@ -767,22 +840,25 @@ body {
   gap: 4px;
 }
 
-.ws-win-trigger {
+.ws-btn.ws-win-trigger {
   display: inline-flex;
   align-items: center;
-  justify-content: center;
-  gap: 4px;
+  justify-content: flex-start;
+  gap: 5px;
   flex: 0 1 auto;
   min-width: 44px;
-  max-width: 100%;
-  padding: 0 8px;
+  max-width: 164px;
+  padding: 1px 6px;
   background-color: var(--status-active-bg);
   color: var(--status-active-fg);
-  font-weight: 600;
+  text-align: left;
+  font-weight: 500;
   font-variant-numeric: tabular-nums;
 }
 
-.ws-win-trigger.is-menu {
+.ws-btn.ws-win-trigger.is-menu {
+  justify-content: center;
+  padding: 0 8px;
   background-color: var(--badge-menu-bg);
   color: var(--badge-menu-fg);
 }
@@ -794,7 +870,7 @@ body {
   min-width: 0;
 }
 
-.ws-win-trigger .wt-car { flex: 0 0 auto; font-size: 11px; opacity: 0.85; }
+.ws-win-trigger .wt-car { flex: 0 0 auto; font-size: 10px; line-height: 1; opacity: 0.8; }
 
 .ws-win-trigger:is(.open, [aria-expanded="true"]) {
   background-color: var(--accent);
@@ -1628,10 +1704,14 @@ body.win.window-retired #window-retired {
   }
 
   .ws-term-bar > #winstrip-trigger {
-    max-width: 110px;
-    padding: 0 8px;
+    max-width: 148px;
+    padding: 4px 7px;
     overflow: hidden;
-    font-size: 13px;
+  }
+
+  .ws-term-bar > #winstrip-trigger.is-menu {
+    padding: 0 8px;
+    font-size: 15px;
   }
 
   .ws-term-bar > .ws-icon-btn {
@@ -1639,13 +1719,50 @@ body.win.window-retired #window-retired {
     font-size: 17px;
   }
 
-  .ws-term-bar #winstrip button {
+  .ws-term-bar :is(#winstrip, .winstrip-probe) button {
     --ctl-h: var(--ctl-lg-h);
     --ctl-r: var(--ctl-lg-r);
     min-width: var(--ctl-lg-h);
+    max-width: 136px;
     height: var(--ctl-lg-h);
-    line-height: var(--ctl-lg-h);
+    padding: 4px 7px;
     border-radius: var(--ctl-lg-r);
+  }
+
+  .ws-term-bar :is(#winstrip, .winstrip-probe) button.wmenu {
+    padding: 0;
+    font-size: 16px;
+  }
+
+  .ws-term-bar :is(#winstrip, .winstrip-probe, #winstrip-trigger) .wt-lead {
+    min-width: 20px;
+    gap: 2px;
+  }
+
+  .ws-term-bar :is(#winstrip, .winstrip-probe, #winstrip-trigger) .wt-idx {
+    font-size: 12px;
+    line-height: 1.05;
+    zoom: 0.96;
+  }
+
+  .ws-term-bar :is(#winstrip, .winstrip-probe, #winstrip-trigger) .wt-lead:not(:has(.wt-mode)) .wt-idx {
+    zoom: 1.08;
+  }
+
+  .ws-term-bar :is(#winstrip, .winstrip-probe, #winstrip-trigger) .wt-mode {
+    font-size: 12px;
+    line-height: 1.05;
+    zoom: 0.70;
+  }
+
+  .ws-term-bar :is(#winstrip, .winstrip-probe, #winstrip-trigger) .wt-title {
+    font-size: 12px;
+    line-height: 1.24;
+    zoom: 0.88;
+  }
+
+  .ws-term-bar :is(#winstrip, .winstrip-probe, #winstrip-trigger) .wt-line {
+    max-width: 120px;
   }
 
   .ws-win-item {

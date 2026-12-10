@@ -198,7 +198,11 @@ body.win.win-explain .ex-bar > #exdock {
 .ex-jump-bottom .dot { display: none; width: 6px; height: 6px; border-radius: 50%; background: var(--ex-accent); margin-right: 4px; }
 .ex-jump-bottom.has-new .dot { display: inline-block; }
 
-.cc-turn { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.cc-turn {
+  display: flex; flex-direction: column; gap: 5px; min-width: 0;
+  content-visibility: auto; contain-intrinsic-size: auto 280px;
+}
+.cc-turn:is(.cc-live-turn, .cc-focus), .cc-turn:has(.ex-retry-menu) { content-visibility: visible; }
 .cc-turn.cc-focus { box-shadow: inset 2px 0 0 var(--ex-accent); padding-left: 8px; }
 .cc-prompt, .cc-body, .cc-tool, .cc-sub { display: flex; gap: 6px; align-items: flex-start; min-width: 0; }
 .cc-g, .cc-dot { flex: 0 0 1.2em; text-align: center; color: var(--ex-dim); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; user-select: none; }

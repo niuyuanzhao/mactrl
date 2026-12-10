@@ -238,6 +238,7 @@ class LeanSnippetVerifier:
         self._elan_home = elan_home
         self._lock = threading.Lock()
         self._cache = _StatusCache()
+        self._warming = False
 
     def _all_roots(self) -> list[str]:
         return [os.fspath(p) for p in self._roots] + [os.fspath(self._sandbox)]
@@ -252,10 +253,41 @@ class LeanSnippetVerifier:
                 sigs.append((lib, _path_sig(lib), _path_sig(os.path.join(lib, "Mathlib.olean"))))
         return tuple(sigs)
 
-    def status(self, *, force: bool = False) -> dict[str, Any]:
-        """Return toolchain availability, version, Mathlib presence and library paths (cached)."""
+    def _fast_status(self, binary: str | None, *, version: str = "") -> dict[str, Any]:
+        paths = discover_lean_paths(self._all_roots())
+        has_mathlib = any(
+            os.path.isfile(os.path.join(p, "Mathlib.olean")) and not _is_dataless(os.path.join(p, "Mathlib.olean"))
+            for p in paths
+        )
+        return {
+            "available": bool(binary),
+            "binary": binary or "",
+            "version": version,
+            "sandbox_dir": os.fspath(self._sandbox),
+            "has_mathlib": has_mathlib,
+            "lean_paths": paths,
+        }
+
+    def _probe_and_store(self, binary: str | None) -> dict[str, Any]:
+        version = ""
+        if binary:
+            try:
+                probe = self._runner([binary, "--version"], timeout=4.0, max_output_bytes=65536)
+            except OSError:
+                probe = None
+            if probe is not None and probe.returncode == 0 and not probe.timed_out:
+                lines = probe.stdout.decode("utf-8", "replace").strip().splitlines()
+                version = lines[0] if lines else ""
+        value = self._fast_status(binary, version=version)
         with self._lock:
-            binary = find_lean_executable(self._executable, elan_home=self._elan_home)
+            self._cache = _StatusCache(value, time.monotonic(), None)
+            self._cache.fingerprint = self._fingerprint(binary)
+        return {**value, "lean_paths": list(value["lean_paths"])}
+
+    def status(self, *, force: bool = False, non_blocking: bool = False) -> dict[str, Any]:
+        """Return toolchain availability, version, Mathlib presence and library paths (cached)."""
+        binary = find_lean_executable(self._executable, elan_home=self._elan_home)
+        with self._lock:
             fingerprint = self._fingerprint(binary)
             now = time.monotonic()
             cached = self._cache
@@ -264,31 +296,30 @@ class LeanSnippetVerifier:
                 and cached.fingerprint == fingerprint
             ):
                 return {**cached.value, "lean_paths": list(cached.value["lean_paths"])}
-            version = ""
-            if binary:
-                try:
-                    probe = self._runner([binary, "--version"], timeout=4.0, max_output_bytes=65536)
-                except OSError:
-                    probe = None
-                if probe is not None and probe.returncode == 0 and not probe.timed_out:
-                    lines = probe.stdout.decode("utf-8", "replace").strip().splitlines()
-                    version = lines[0] if lines else ""
-            paths = discover_lean_paths(self._all_roots())
-            has_mathlib = any(
-                os.path.isfile(os.path.join(p, "Mathlib.olean")) and not _is_dataless(os.path.join(p, "Mathlib.olean"))
-                for p in paths
-            )
-            value = {
-                "available": bool(binary),
-                "binary": binary or "",
-                "version": version,
-                "sandbox_dir": os.fspath(self._sandbox),
-                "has_mathlib": has_mathlib,
-                "lean_paths": paths,
-            }
-            self._cache = _StatusCache(value, time.monotonic(), None)
-            self._cache.fingerprint = self._fingerprint(binary)
-            return {**value, "lean_paths": list(paths)}
+            if non_blocking:
+                stale = (
+                    {**cached.value, "lean_paths": list(cached.value["lean_paths"])}
+                    if cached.value is not None and cached.value.get("binary") == (binary or "")
+                    else None
+                )
+                start_bg = not self._warming
+                if start_bg:
+                    self._warming = True
+            else:
+                stale = None
+                start_bg = False
+        if non_blocking:
+            if start_bg:
+                def _warm() -> None:
+                    try:
+                        self._probe_and_store(binary)
+                    finally:
+                        with self._lock:
+                            self._warming = False
+
+                threading.Thread(target=_warm, name="lean-status-warm", daemon=True).start()
+            return stale if stale is not None else self._fast_status(binary)
+        return self._probe_and_store(binary)
 
     @staticmethod
     def _lean_env(binary: str, status: dict[str, Any]) -> dict[str, str]:

@@ -821,6 +821,49 @@ def test_s38_lean_snippet_status_catches_oserror_on_version_probe(tmp_path: Path
     assert st["version"] == ""
 
 
+def test_lean_snippet_status_non_blocking_returns_immediately_and_warms_once(tmp_path: Path) -> None:
+    """status(non_blocking=True) never waits on `lean --version` and coalesces one background probe."""
+    import threading
+    import time
+    from mpcore.process import ProcessResult
+
+    binary = tmp_path / "lean"
+    binary.write_text("#!/bin/sh\n", encoding="utf-8")
+    binary.chmod(0o755)
+    started = threading.Event()
+    release = threading.Event()
+    calls = 0
+
+    def slow_runner(argv, **_kwargs):
+        nonlocal calls
+        calls += 1
+        started.set()
+        assert release.wait(timeout=3.0)
+        return ProcessResult(
+            argv=tuple(argv), returncode=0, stdout=b"Lean (version 4.99.0)\n", stderr=b"",
+            timed_out=False, duration_ms=1.0,
+        )
+
+    verifier = LeanSnippetVerifier(tmp_path / "sandbox", executable=str(binary), runner=slow_runner)
+    # Two concurrent non-blocking calls return immediately and coalesce into one background probe.
+    first = verifier.status(non_blocking=True)
+    second = verifier.status(non_blocking=True)
+    assert first["available"] is True and first["version"] == ""
+    assert second["available"] is True and second["version"] == ""
+    assert started.wait(timeout=2.0)
+    release.set()
+    # Wait for background warm to finish populating cache.
+    deadline = time.monotonic() + 2.0
+    warm = first
+    while time.monotonic() < deadline:
+        warm = verifier.status(non_blocking=True)
+        if warm["version"] == "Lean (version 4.99.0)":
+            break
+        time.sleep(0.01)
+    assert warm["version"] == "Lean (version 4.99.0)"
+    assert calls == 1
+
+
 # ── S-41 ────────────────────────────────────────────────────────────────────
 
 

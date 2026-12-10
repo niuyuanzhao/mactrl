@@ -933,4 +933,88 @@ test('explainer.css styles body.win.win-explain popout controls and bounded popo
   assert.match(mobile, /\.ex-comp-bar\s*>\s*\.ws-btn\s*\{[^}]*height:\s*var\(--ctl-md-h,\s*32px\)/);
   assert.match(mobile, /\.cc-link\.ws-btn,\s*\.cc-link\s*\{[^}]*height:\s*var\(--ctl-sm-h,\s*26px\)/);
   assert.match(mobile, /\.ex-retry-split\s*\{[^}]*height:\s*var\(--ctl-sm-h,\s*26px\)/);
+  assert.match(css, /\.cc-turn\s*\{[^}]*content-visibility:\s*auto;\s*contain-intrinsic-size:\s*auto\s+280px;/);
+  assert.match(css, /\.cc-turn:is\(\.cc-live-turn,\s*\.cc-focus\),\s*\.cc-turn:has\(\.ex-retry-menu\)\s*\{\s*content-visibility:\s*visible;/);
+});
+
+test('initial activation absorbs in-flight watch_sync without duplicate session/config/job requests, while later resync still reloads', async () => {
+  const watch = watchRecorder();
+  const calls = [];
+  let releaseSession;
+  let releaseConfig;
+  let releaseJobs;
+  const sessionGate = new Promise((r) => { releaseSession = r; });
+  const configGate = new Promise((r) => { releaseConfig = r; });
+  const jobsGate = new Promise((r) => { releaseJobs = r; });
+  let sessionCount = 0;
+
+  const { api } = recordingApi({
+    '/api/explain/session': async () => {
+      sessionCount++;
+      calls.push('session');
+      if (sessionCount === 1) await sessionGate;
+      return jsonResponse({ events: [{ id: `e${sessionCount}`, role: 'assistant', text: `ok-${sessionCount}` }], total: 1, offset: 0 });
+    },
+    '/api/explain/config': async () => {
+      calls.push('config');
+      if (calls.filter((c) => c === 'config').length === 1) await configGate;
+      return jsonResponse({ model_alias: 'opus', main_effort: 'high', peer_inquiry_enabled: false });
+    },
+    '/api/explain/job': async () => {
+      calls.push('job');
+      if (calls.filter((c) => c === 'job').length === 1) await jobsGate;
+      return jsonResponse({ jobs: [] });
+    },
+  });
+
+  const ctrl = createExplainerController({ api, watchFactory: watch.factory, connectOnInit: false });
+  ctrl.connectWatch();
+  const pending = ctrl.refresh();
+  // All three initial requests start in parallel before any of them settles.
+  assert.deepEqual(calls.slice().sort(), ['config', 'job', 'session']);
+
+  // Watch opens and sends initial watch_sync while refresh() is still in flight -> no duplicate fetch!
+  watch.sources[0].emit('open');
+  watch.sources[0].emit('message', frame({ type: 'explain_stream_refresh', reason: 'watch_sync', bus_epoch: 'ep-1' }));
+  await settle();
+  assert.equal(calls.filter((c) => c === 'session').length, 1);
+  assert.equal(calls.filter((c) => c === 'config').length, 1);
+  assert.equal(calls.filter((c) => c === 'job').length, 1);
+
+  releaseSession();
+  releaseConfig();
+  releaseJobs();
+  const initial = await pending;
+  assert.equal(initial.ok, true);
+  assert.equal(ctrl.state.events[0].text, 'ok-1');
+
+  // Negative control: a watch_sync arriving AFTER initial load settles still reloads authoritatively.
+  watch.sources[0].emit('message', frame({ type: 'explain_stream_refresh', reason: 'watch_sync', bus_epoch: 'ep-1' }));
+  await settle();
+  assert.equal(calls.filter((c) => c === 'session').length, 2);
+  assert.equal(ctrl.state.events[0].text, 'ok-2');
+  ctrl.close();
+
+  // With absorbInitialWatchSync (used by mountExplainer().activate()), even a handshake watch_sync
+  // arriving right after initial refresh() finishes is absorbed once; the next watch_sync reloads.
+  const watch2 = watchRecorder();
+  let s2 = 0;
+  const { api: api2 } = recordingApi({
+    '/api/explain/session': () => {
+      s2++;
+      return jsonResponse({ events: [{ id: `b${s2}`, role: 'assistant', text: `b-${s2}` }], total: 1, offset: 0 });
+    },
+  });
+  const ctrl2 = createExplainerController({ api: api2, watchFactory: watch2.factory, connectOnInit: false });
+  ctrl2.connectWatch();
+  await ctrl2.refresh({ absorbInitialWatchSync: true });
+  assert.equal(s2, 1);
+  watch2.sources[0].emit('open');
+  watch2.sources[0].emit('message', frame({ type: 'explain_stream_refresh', reason: 'watch_sync', bus_epoch: 'ep-2' }));
+  await settle();
+  assert.equal(s2, 1, 'first handshake watch_sync absorbed without redundant session reload');
+  watch2.sources[0].emit('message', frame({ type: 'explain_stream_refresh', reason: 'watch_sync', bus_epoch: 'ep-2' }));
+  await settle();
+  assert.equal(s2, 2, 'subsequent watch_sync still reloads authoritatively');
+  ctrl2.close();
 });

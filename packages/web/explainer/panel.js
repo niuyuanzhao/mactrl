@@ -57,6 +57,8 @@ export function createExplainerController({
   let peerSaving = false;
   let submitting = false;
   let loaded = false;
+  let initialLoadInFlight = false;
+  let skipNextWatchSync = false;
   let suspended = false;
   let closed = false;
   let streamNeedsSync = false;
@@ -203,6 +205,7 @@ export function createExplainerController({
     const reqSeq = isFull ? ++streamSeq : 0;
     const sSeq = isSearch ? ++searchSeq : 0;
     const stale = () => closed || (isFull && reqSeq !== streamSeq) || (isSearch && sSeq !== searchSeq);
+    const jobsPromise = opts.skipJobs ? null : refreshJobs();
     const result = await api.getJson(sessionUrl({ eid, limit: opts.limit || PAGE_SIZE, offset: opts.offset, q: opts.q, around: opts.around }),
       { cache: 'no-store' });
     if (stale()) return { ok: false, reason: 'superseded' };
@@ -214,8 +217,8 @@ export function createExplainerController({
       setNotice(resultDetail(result, T.loadStreamFailed), 'alert');
       return result;
     }
-    if (!opts.skipJobs) {
-      await refreshJobs();
+    if (jobsPromise) {
+      await jobsPromise;
       if (stale()) return { ok: false, reason: 'superseded' };
     }
     const data = result.data;
@@ -546,9 +549,14 @@ export function createExplainerController({
     liveBlocks = [];
   }
 
-  function handleResync() {
+  function handleResync({ force = false } = {}) {
     clearLive();
-    if (!loaded) {
+    if (!force && skipNextWatchSync) {
+      skipNextWatchSync = false;
+      notify({ kind: 'live' });
+      return;
+    }
+    if (!loaded || (!force && initialLoadInFlight)) {
       notify({ kind: 'live' });
       return;
     }
@@ -612,7 +620,7 @@ export function createExplainerController({
     if (closed || !msg || !msg.type || msg.type === 'ping') return;
     if (observeEpoch(msg)) {
       watch?.reconnectWithCursor(null);
-      handleResync();
+      handleResync({ force: true });
       return;
     }
     switch (msg.type) {
@@ -700,10 +708,12 @@ export function createExplainerController({
       jobPollTimer = clear(jobPollTimer);
       watchRetryTimer = clear(watchRetryTimer);
       watchRetryMs = WATCH_RETRY_START_MS;
-      if (loaded) void refreshJobs();
+      if (loaded && !initialLoadInFlight) void refreshJobs();
     } else if (status === 'reconnecting') {
+      skipNextWatchSync = false;
       scheduleJobPoll();
     } else if (status === 'closed' && watch) {
+      skipNextWatchSync = false;
       scheduleJobPoll();
       scheduleWatchReconnect();
     }
@@ -765,8 +775,8 @@ export function createExplainerController({
       onEvent: handleWatchEvent,
       onResync: (data) => {
         if (closed) return;
-        observeEpoch(data);
-        handleResync();
+        const epochChanged = observeEpoch(data);
+        handleResync({ force: epochChanged });
       },
       onStatus: onWatchStatus,
     });
@@ -776,20 +786,29 @@ export function createExplainerController({
   function disconnectWatch() {
     const current = watch;
     watch = null;
+    skipNextWatchSync = false;
     current?.close();
     watchRetryTimer = clear(watchRetryTimer);
   }
 
-  // First activation: config, the stream page and the job list (legacy ensureLoaded).
-  async function refresh() {
+  // First activation: config, the stream page and the job list in parallel (legacy ensureLoaded).
+  async function refresh({ absorbInitialWatchSync = false } = {}) {
     if (closed) return { ok: false, reason: 'closed' };
     if (loaded) return loadSession({ silentKeepScroll: true, isSync: true });
     loaded = true;
+    initialLoadInFlight = true;
+    if (absorbInitialWatchSync && watch) skipNextWatchSync = true;
     notify({ kind: 'stream' });
-    // A successful page load already refreshes jobs; a failed one still needs the job list.
-    const [, session] = await Promise.all([refreshConfig(), loadSession()]);
-    if (!session.ok && session.reason !== 'superseded') await refreshJobs();
-    return session;
+    try {
+      const [, session] = await Promise.all([
+        refreshConfig(),
+        loadSession({ skipJobs: true }),
+        refreshJobs(),
+      ]);
+      return session;
+    } finally {
+      initialLoadInFlight = false;
+    }
   }
 
   function suspend() {

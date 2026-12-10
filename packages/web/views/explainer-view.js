@@ -477,21 +477,36 @@ export function mountExplainerView({
   // KaTeX lays out ordinary inline math in the paragraph. Only an atom that cannot fit
   // gets its own scroller; wrapping every formula would change line breaks and baselines.
   let mathFrame = null;
+  function visibleMathScopes() {
+    if (tab === 'kb') return kbPane.hidden ? [] : [kbPane];
+    const flowRect = stream.flow.getBoundingClientRect?.();
+    if (!flowRect || flowRect.height <= 0) return [];
+    const top = flowRect.top - 400;
+    const bottom = flowRect.bottom + 400;
+    const scopes = [];
+    for (const turn of stream.inner.querySelectorAll('.cc-turn')) {
+      const rect = turn.getBoundingClientRect?.();
+      if (!rect || (rect.bottom >= top && rect.top <= bottom)) scopes.push(turn);
+    }
+    return scopes;
+  }
   function queueMathFit() {
     if (disposed || mathFrame !== null || typeof win?.requestAnimationFrame !== 'function') return;
     mathFrame = win.requestAnimationFrame(() => {
       mathFrame = null;
       const updates = [];
-      for (const math of root.querySelectorAll('.ex-md .tp-math:not(.tp-math-d)')) {
-        if (math.closest('.tp-tablewrap')) continue;
-        const line = math.parentElement?.closest('p, li, .tp-algo-c, .ex-md');
-        if (!line?.clientWidth) continue;
-        const wasWide = math.classList.contains('ex-math-wide');
-        const bounds = line.getBoundingClientRect();
-        const wide = wasWide
-          ? math.scrollWidth > math.clientWidth + 1
-          : Array.from(math.getClientRects()).some((rect) => rect.right > bounds.right + 1 || rect.left < bounds.left - 1);
-        if (wide !== wasWide) updates.push([math, wide]);
+      for (const scope of visibleMathScopes()) {
+        for (const math of scope.querySelectorAll('.ex-md .tp-math:not(.tp-math-d)')) {
+          if (math.closest('.tp-tablewrap')) continue;
+          const line = math.parentElement?.closest('p, li, .tp-algo-c, .ex-md');
+          if (!line?.clientWidth) continue;
+          const wasWide = math.classList.contains('ex-math-wide');
+          const bounds = line.getBoundingClientRect();
+          const wide = wasWide
+            ? math.scrollWidth > math.clientWidth + 1
+            : Array.from(math.getClientRects()).some((rect) => rect.right > bounds.right + 1 || rect.left < bounds.left - 1);
+          if (wide !== wasWide) updates.push([math, wide]);
+        }
       }
       for (const [math, wide] of updates) math.classList.toggle('ex-math-wide', wide);
     });
@@ -499,6 +514,7 @@ export function mountExplainerView({
   const mathObserver = typeof win?.MutationObserver === 'function' ? new win.MutationObserver(queueMathFit) : null;
   mathObserver?.observe(stream.inner, { childList: true, subtree: true });
   mathObserver?.observe(kbPane, { childList: true, subtree: true });
+  listen(stream.flow, 'scroll', queueMathFit, { passive: true });
   listen(doc.fonts, 'loadingdone', queueMathFit);
   const RO = win?.ResizeObserver ?? globalThis.ResizeObserver ?? null;
   const panelObserver = typeof RO === 'function' ? new RO(() => {
@@ -587,7 +603,7 @@ export function mountExplainer({
       controller.connectWatch();
       if (activated) return Promise.resolve({ ok: true, reason: 'already_active' });
       activated = true;
-      return controller.refresh();
+      return controller.refresh({ absorbInitialWatchSync: true });
     },
     sendContext: (ctx, opts) => view.sendContext(ctx, opts),
     beforeHide: () => view.beforeHide(),

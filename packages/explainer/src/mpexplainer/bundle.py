@@ -1216,7 +1216,7 @@ class ExplainerBundle(ExplainTurnsMixin):
                     )},
                     "vault_dir": kb.get("vault_dir", ""),
                     "embed_backend": kb.get("embed_backend", ""),
-                    "lean_status": bundle._snippet.status() if bundle._snippet is not None else {},
+                    "lean_status": bundle._snippet.status(non_blocking=True) if bundle._snippet is not None else {},
                     "runtime_running": bundle._runtime.is_running() if bundle._runtime is not None else False,
                     "runtime": bundle._runtime.status_snapshot() if bundle._runtime is not None else {},
                 })

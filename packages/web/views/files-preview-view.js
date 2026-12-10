@@ -58,6 +58,8 @@ const copy = Object.freeze({
   progressBlock: (n) => `第 ${n} 块`,
   syncing: '同步中…',
   synced: '已同步',
+  syncError: '同步异常',
+  syncReconnecting: '重连中…',
 });
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -1085,20 +1087,32 @@ export function mountFilesPreviewView({
     const state = readingState ?? readingSync?.state ?? null;
     const pos = state?.serverPosition?.pos ?? null;
     const at = pos?.at ?? null;
-    const hasError = Boolean(state?.watchError || state?.error);
+    const errorDetail = String(state?.error || state?.watchError || '').trim();
+    const alert = Boolean(errorDetail) || state?.watchStatus === 'closed';
+    const reconnecting = !alert && state?.watchStatus === 'reconnecting';
     if (!state?.docKey) {
       progressBadge.textContent = copy.progressNone;
+      progressBadge.removeAttribute?.('title');
       progressBadge.classList?.toggle?.('is-active', false);
       progressBadge.classList?.toggle?.('is-alert', false);
       progressBadge.hidden = true;
       return;
     }
-    if (at && Number.isFinite(at.page)) progressBadge.textContent = copy.progressPage(at.page);
-    else if (at && Number.isSafeInteger(at.b)) progressBadge.textContent = copy.progressBlock(at.b + 1);
-    else progressBadge.textContent = state.loading ? copy.syncing : copy.synced;
-    progressBadge.classList?.toggle?.('is-active', state.watchStatus === 'open');
-    progressBadge.classList?.toggle?.('is-alert', hasError);
-    progressBadge.hidden = !hasError;
+    if (alert) {
+      progressBadge.textContent = copy.syncError;
+      progressBadge.setAttribute('title', errorDetail ? `${copy.syncError}：${errorDetail}` : copy.syncError);
+    } else if (reconnecting) {
+      progressBadge.textContent = copy.syncReconnecting;
+      progressBadge.setAttribute('title', copy.syncReconnecting);
+    } else {
+      if (at && Number.isFinite(at.page)) progressBadge.textContent = copy.progressPage(at.page);
+      else if (at && Number.isSafeInteger(at.b)) progressBadge.textContent = copy.progressBlock(at.b + 1);
+      else progressBadge.textContent = state.loading ? copy.syncing : copy.synced;
+      progressBadge.removeAttribute?.('title');
+    }
+    progressBadge.classList?.toggle?.('is-active', state.watchStatus === 'open' && !alert);
+    progressBadge.classList?.toggle?.('is-alert', alert);
+    progressBadge.hidden = !alert && !reconnecting;
   }
 
   const reloadDir = (nextSort = currentSort) => {

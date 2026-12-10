@@ -599,6 +599,7 @@ export function createReadingSync({
     seenT = 0;
     baseKnown = false;
     lastServer = null;
+    lastError = null;
     setLoaded({ doc: null, ver: '', meta: '' });
     followPending = null;
     pending = null;

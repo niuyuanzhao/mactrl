@@ -493,8 +493,21 @@ test('mountFilesPreviewView renders directory sort/listing, open-files two-line 
   assert.equal(view.elements.previewFrame.hidden, true);
   assert.equal(view.elements.previewFrame.getAttribute('sandbox'), 'allow-scripts');
 
-  // Reading progress indicator updates cleanly
+  // Reading progress indicator updates cleanly and never labels an alert badge '已同步'
   assert.equal(view.elements.progressBadge.textContent, '第 3 页');
+  assert.equal(view.elements.progressBadge.hidden, true);
+  view.renderProgress({ docKey: 'notes/readme.md', loading: false, watchStatus: 'open', error: 'network failed', serverPosition: null });
+  assert.equal(view.elements.progressBadge.hidden, false);
+  assert.equal(view.elements.progressBadge.classList.contains('is-alert'), true);
+  assert.equal(view.elements.progressBadge.textContent, '同步异常');
+  assert.equal(view.elements.progressBadge.getAttribute('title'), '同步异常：network failed');
+  view.renderProgress({ docKey: 'notes/readme.md', loading: false, watchStatus: 'reconnecting', error: null, watchError: null, serverPosition: null });
+  assert.equal(view.elements.progressBadge.hidden, false);
+  assert.equal(view.elements.progressBadge.classList.contains('is-alert'), false);
+  assert.equal(view.elements.progressBadge.textContent, '重连中…');
+  view.renderProgress({ docKey: 'notes/readme.md', loading: false, watchStatus: 'open', error: null, watchError: null, serverPosition: null });
+  assert.equal(view.elements.progressBadge.hidden, true);
+  assert.equal(view.elements.progressBadge.textContent, '已同步');
 
   readingSync.close();
   view.dispose();

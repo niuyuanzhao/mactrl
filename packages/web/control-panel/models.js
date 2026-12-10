@@ -25,6 +25,7 @@ const CARD_GAP = 8;
 
 export const MODELS_STRINGS = Object.freeze({
   available: '可用',
+  ucpCooling: 'UCP 冷却',
   noUcpCooldown: 'UCP 无模型冷却',
   channelBlockedTitle: BREAKER_STRINGS.blockedRowTitle,
   cpaUnknownTitle: 'UCP 无模型冷却（CPA 返回该渠道的冷却状态未知）',
@@ -114,6 +115,7 @@ export function createModelsPage(kit) {
       s.textContent = onlyUcp ? S.noUcpCooldown : S.available;
       s.title = blocked ? S.channelBlockedTitle : cpaUnknown ? S.cpaUnknownTitle : S.okTitle;
     } else {
+      s.textContent = S.ucpCooling;
       s.title = S.coolTitle;
     }
     s.closest?.('li')?.classList.toggle('cool', !ok);
@@ -148,12 +150,13 @@ export function createModelsPage(kit) {
         c.row.cpaChips -= 1;
         if (c.row.cpaChips <= 0) {
           delete c.row.status.dataset.cpaReported;
-          if (!c.row.status.dataset.until) setState(c.row.status, true);
+          if (!c.row.ucpCooling) setState(c.row.status, true);
         }
         return false;
       }
-      setState(c.node, true);
-      c.node.removeAttribute('data-until');
+      c.node.remove();
+      c.row.ucpCooling = false;
+      setState(c.row.status, true);
       return false;
     });
     syncModelTimer();
@@ -178,12 +181,23 @@ export function createModelsPage(kit) {
     top.appendChild(status);
 
     const bot = el('div', 'r2');
-    bot.appendChild(cards.ctxChip(m, key));
+    const meta = el('div', 'r2-meta');
+    meta.appendChild(cards.ctxChip(m, key));
     const summary = effortSummary(m.efforts);
     if (summary) {
       const et = el('span', 'eff-ro', summary);
       et.title = Object.keys(m.efforts).map((k) => `${k} → ${m.efforts[k]}`).join('\n');
-      bot.appendChild(et);
+      meta.appendChild(et);
+    }
+    const ref = { li, status, cpaChips: 0, ucpCooling: false };
+    if (m.cooldown > 0) {
+      const chip = el('span', 'cooldown-chip ucp-cool', `${S.ucp} ${formatCountdown(m.cooldown)}`);
+      chip.title = S.coolTitle;
+      chip.dataset.until = String(Date.now() + m.cooldown * 1000);
+      chip.dataset.label = S.ucp;
+      countdowns.push({ node: chip, kind: 'ucp', row: ref });
+      ref.ucpCooling = true;
+      meta.appendChild(chip);
     }
     if (m.channel_blocked) {
       const breaker = st.channelBreakers[m.channel];
@@ -191,42 +205,34 @@ export function createModelsPage(kit) {
         ? st.routesObservedMs + breaker.remaining_seconds * 1000 : null;
       const left = until === null ? null : Math.ceil((until - Date.now()) / 1000);
       const view = breakerPresentation(m.channel, breaker, left !== null && left > 0 ? left : null);
-      const chip = el('span', 'st cooldown-chip channel-blocked', view.chip);
+      const chip = el('span', 'cooldown-chip channel-blocked', view.chip);
       chip.title = view.title;
       if (left > 0) {
         chip.dataset.until = String(until);
         countdowns.push({ node: chip, kind: 'channel', channel: m.channel, breaker });
       }
-      bot.appendChild(chip);
+      meta.appendChild(chip);
     }
-    // Every candidate gets a clear button, not only cooling ones.
-    const clr = button(S.clear, 'btn-clr', S.clearTitle, () => clear('model', m.model, clr));
-    bot.appendChild(clr);
-    const ref = { li, status, cpaChips: 0 };
-    appendCpaCooldownChips(m, bot, ref);
+    appendCpaCooldownChips(m, meta, ref);
     if (ref.cpaChips > 0) status.dataset.cpaReported = '1';
+    // Every candidate gets a clear button, pinned on the far right after all cooldown chips.
+    const clr = button(S.clear, 'btn-clr', S.clearTitle, () => clear('model', m.model, clr));
+    bot.append(meta, clr);
 
     li.append(top, bot);
-    if (m.cooldown > 0) {
-      setState(status, false);
-      status.textContent = `${S.ucp} ${formatCountdown(m.cooldown)}`;
-      status.dataset.until = String(Date.now() + m.cooldown * 1000);
-      countdowns.push({ node: status, kind: 'ucp', row: ref });
-    } else {
-      setState(status, true);
-    }
+    setState(status, !ref.ucpCooling);
     if (st.ctxOpen === key && m.ctx) li.appendChild(cards.ctxDetail(m));
     rowRefs.push({ li, nm, model: m.model, upstream: li.dataset.upstream });
     return li;
   }
 
-  function appendCpaCooldownChips(m, bot, ref) {
+  function appendCpaCooldownChips(m, host, ref) {
     for (const state of m.cpa || []) {
       const until = state.remaining_seconds == null ? null : st.routesObservedMs + state.remaining_seconds * 1000;
       const left = until === null ? null : Math.ceil((until - Date.now()) / 1000);
       if (left !== null && left <= 0) continue;
       const text = state.scope === 'credential' ? S.cpaCredentialCool : S.cpaCool;
-      const chip = el('span', 'st cooldown-chip cpa-cool', left === null ? text : `${text} ${formatCountdown(left)}`);
+      const chip = el('span', 'cooldown-chip cpa-cool', left === null ? text : `${text} ${formatCountdown(left)}`);
       chip.title = [state.label, state.model_key, state.reason].filter(Boolean).join(' · ');
       if (until !== null) {
         chip.dataset.until = String(until);
@@ -234,7 +240,7 @@ export function createModelsPage(kit) {
         countdowns.push({ node: chip, kind: 'cpa', row: ref });
       }
       ref.cpaChips += 1;
-      bot.appendChild(chip);
+      host.appendChild(chip);
     }
   }
 

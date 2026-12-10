@@ -185,16 +185,27 @@ test('models page: zero requests and timers before open, then live routes with s
   assert.deepEqual(cards.map((c) => c.dataset.route), ['general-fast', 'reasoning']);
   assert.equal(cpByClass(cards[0], 'nm')[0].textContent, 'chan-a-model-x-high');
   // UCP model cooldown, UCP channel pause and CPA credential cooldown are three distinct marks.
-  assert.match(cpStatus(cards[0], 'cool')[0].textContent, /^UCP 1:30$/);
+  // All cooldown chips sit inside .r2-meta on the left while .btn-clr stays pinned last on the right.
+  assert.equal(cpStatus(cards[0], 'cool')[0].textContent, 'UCP 冷却');
+  const ucpChip = cpByClass(cards[0], 'ucp-cool')[0];
+  assert.match(ucpChip.textContent, /^UCP 1:30$/);
   const chip = cpByClass(cards[0], 'channel-blocked')[0];
   assert.equal(chip.textContent, '渠道暂停 1:00');
   assert.equal(chip.title, 'chan-b · errors');
   assert.equal(cpByClass(cards[0], 'r1')[1].children[2].title, '模型本身未冷却，但所属渠道已被 UCP 暂停或锁定');
   assert.match(cpByClass(cards[0], 'cpa-cool')[0].textContent, /^CPA 整凭据冷却 0:30$/);
+  for (const r2 of cpByClass(cards[0], 'r2')) {
+    assert.equal(r2.children.length, 2);
+    assert.ok(r2.children[0].classList.contains('r2-meta'));
+    assert.ok(r2.children[1].classList.contains('btn-clr'));
+  }
+  assert.ok(cpByClass(cards[0], 'r2-meta')[0].children.includes(ucpChip));
+  assert.ok(cpByClass(cards[0], 'r2-meta')[1].children.includes(chip));
+  assert.ok(cpByClass(cards[0], 'r2-meta')[1].children.includes(cpByClass(cards[0], 'cpa-cool')[0]));
   // The countdown runs only while a cooldown is visible, and close() stops it.
   assert.equal(h.timers.pendingCount, 1);
   h.timers.advance(1000);
-  assert.match(cpStatus(cards[0], 'cool')[0].textContent, /^UCP 1:29$/);
+  assert.match(ucpChip.textContent, /^UCP 1:29$/);
   assert.equal(chip.textContent, '渠道暂停 0:59');
   h.doc.visibilityState = 'hidden';
   h.page.onVisibility(false);
@@ -222,8 +233,44 @@ test('models page: countdown stops by itself once every cooldown expired and cha
   assert.equal(chip.getAttribute('data-until'), null);
   const status = cpByClass(h.page.root, 'r1').map((r) => r.children[2]);
   assert.ok(status.every((s) => !s.classList.contains('cool')));
+  assert.equal(cpByClass(h.page.root, 'ucp-cool').length, 0);
   assert.equal(cpByClass(h.page.root, 'cpa-cool').length, 0);
   assert.equal(h.timers.pendingCount, 0);
+});
+
+test('models page: combined UCP and CPA cooldowns keep UCP chip left of CPA chip and clear button on the right through staggered expiry', async () => {
+  const doc = cpRoutesDoc();
+  doc.routes = [{
+    route: 'reasoning', cooling: 1, models: [{
+      model: 'dual-cool', order: 1, channel: 'chan-a', cooldown: 60, channel_blocked: false,
+      cpa: [{ scope: 'model', remaining_seconds: 20, label: 'acct-1' }],
+      ctx: { upstream: 'chan-a/dual', budget: 1000000, refs: {}, presets: [], stats: {} },
+    }],
+  }];
+  const h = cpModelsHarness({ 'GET /api/ucp/routes': { body: doc } });
+  h.page.open();
+  await cpSettle();
+  const r2 = cpByClass(h.page.root, 'r2')[0];
+  const meta = r2.children[0];
+  const clr = r2.children[1];
+  assert.ok(clr.classList.contains('btn-clr'));
+  const classes = meta.children.map((n) => n.className);
+  assert.ok(classes.indexOf('cooldown-chip ucp-cool') < classes.indexOf('cooldown-chip cpa-cool'));
+  const status = cpByClass(h.page.root, 'r1')[0].children[2];
+  assert.equal(status.textContent, 'UCP 冷却');
+  // CPA expires first at 20s: UCP cooldown remains active.
+  h.timers.advance(21000);
+  assert.equal(cpByClass(h.page.root, 'cpa-cool').length, 0);
+  assert.equal(cpByClass(h.page.root, 'ucp-cool').length, 1);
+  assert.equal(status.textContent, 'UCP 冷却');
+  assert.ok(status.classList.contains('cool'));
+  // UCP expires at 60s: chip disappears and row returns to 可用.
+  h.timers.advance(40000);
+  assert.equal(cpByClass(h.page.root, 'ucp-cool').length, 0);
+  assert.equal(status.textContent, '可用');
+  assert.ok(status.classList.contains('ok'));
+  assert.equal(h.timers.pendingCount, 0);
+  h.page.close();
 });
 
 test('models page: clears post the legacy scopes and bodies', async () => {

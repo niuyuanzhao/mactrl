@@ -544,7 +544,14 @@ def test_models_state_context_cpa_and_reload(configured_panel):
     expect(route.locator("[data-model] .nm")).to_have_text(["fixture-a", "fixture-b"])
     expect(route.locator(".channel-blocked")).to_have_text(re.compile("锁定"))
     expect(route.locator('[data-model="fixture-b"] .st')).to_contain_text("UCP")
-    expect(route.locator('.cooldown-chip').filter(has_text="CPA")).to_be_visible()
+    ucp_chip = route.locator('[data-model="fixture-b"] .r2 .cooldown-chip.ucp-cool')
+    expect(ucp_chip).to_contain_text("UCP")
+    cpa_chip = route.locator('[data-model="fixture-a"] .r2 .cooldown-chip').filter(has_text="CPA")
+    expect(cpa_chip).to_be_visible()
+    for row_sel, chip in (('[data-model="fixture-a"]', cpa_chip), ('[data-model="fixture-b"]', ucp_chip)):
+        chip_box = chip.bounding_box()
+        clr_box = route.locator(f"{row_sel} .r2 .btn-clr").bounding_box()
+        assert chip_box and clr_box and chip_box["x"] + chip_box["width"] <= clr_box["x"], (row_sel, chip_box, clr_box)
     expect(page.locator(".btn-channel-clear")).to_contain_text("antigravity")
     cpa = page.locator(".cpa-card")
     expect(cpa.locator(".cpa-override-status")).to_contain_text("CPA 已列出")
@@ -570,6 +577,22 @@ def test_models_state_context_cpa_and_reload(configured_panel):
     assert refreshed.value.ok and services.hits["GET", "/__routes"] > count
     expect(route).to_be_visible()
     expect(page.locator(".cp-frame[src]")).to_have_count(0)
+
+    # At 390px mobile width, passive cooldown chips stay compact on the left and Clear stays pinned flush right.
+    page.set_viewport_size({"width": 390, "height": 844})
+    clr_rights = []
+    for row_sel, chip_sel in (
+        ('[data-model="fixture-a"]', '.r2 .cooldown-chip.cpa-cool'),
+        ('[data-model="fixture-b"]', '.r2 .cooldown-chip.ucp-cool'),
+    ):
+        chip_box = route.locator(f"{row_sel} {chip_sel}").bounding_box()
+        clr_box = route.locator(f"{row_sel} .r2 .btn-clr").bounding_box()
+        assert chip_box and clr_box, (row_sel, chip_box, clr_box)
+        assert 24 <= chip_box["height"] <= 30, (row_sel, chip_box)
+        assert clr_box["height"] >= 44, (row_sel, clr_box)
+        assert chip_box["x"] + chip_box["width"] <= clr_box["x"], (row_sel, chip_box, clr_box)
+        clr_rights.append(clr_box["x"] + clr_box["width"])
+    assert abs(clr_rights[0] - clr_rights[1]) <= 1, clr_rights
 
 
 def test_route_editor_keeps_draft_on_conflict(configured_panel):

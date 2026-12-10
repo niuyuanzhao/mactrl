@@ -928,4 +928,9 @@ test('explainer.css styles body.win.win-explain popout controls and bounded popo
   assert.match(css, /body\.win\.win-explain\s+\.ex-bar\s*>\s*#exdock\s*\{\s*display:\s*inline-flex\s*!important;/);
   assert.match(css, /\.ex-cfg-pop\s*\{[^}]*overflow-y:\s*auto;/);
   assert.match(css, /\.ex-status-drawer\s*\{[^}]*overflow-y:\s*auto;/);
+  const mobile = css.slice(css.indexOf('@media (max-width: 820px), (pointer: coarse)'));
+  assert.match(mobile, /\.ex-comp-bar\s*\{[^}]*--ctl-h:\s*var\(--ctl-md-h,\s*32px\)/);
+  assert.match(mobile, /\.ex-comp-bar\s*>\s*\.ws-btn\s*\{[^}]*height:\s*var\(--ctl-md-h,\s*32px\)/);
+  assert.match(mobile, /\.cc-link\.ws-btn,\s*\.cc-link\s*\{[^}]*height:\s*var\(--ctl-sm-h,\s*26px\)/);
+  assert.match(mobile, /\.ex-retry-split\s*\{[^}]*height:\s*var\(--ctl-sm-h,\s*26px\)/);
 });

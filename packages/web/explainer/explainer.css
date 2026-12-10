@@ -729,23 +729,20 @@ body.win.win-explain .ex-bar > #exdock {
   }
   .ex-bar > button:is(#expop, #exhide) { display: none; }
 
-  .ex-subbar, .ex-comp-bar, .ex-cfg-row, .ex-note-acts, .ob-note-acts,
+  .ex-subbar, .ex-cfg-row, .ex-note-acts, .ob-note-acts,
   .ex-links-suggest, .ex-quote, .ex-more, .ex-route-menu, .ex-ctx-menu, .ex-ctx-add,
-  .ex-code-hd, .cc-meta, .cc-foot, .cc-sub, .cc-ctx, .ex-att-chip,
-  .ob-hd, .ob-side-hd, .ob-prof-list {
+  .ex-att-chip, .ob-hd, .ob-side-hd, .ob-prof-list {
     --ctl-h: var(--ctl-lg-h, 44px);
     --ctl-r: var(--ctl-lg-r, 10px);
   }
-  :is(.ex-subbar, .ex-comp-bar, .ex-cfg-row, .ex-note-acts, .ob-note-acts,
+  :is(.ex-subbar, .ex-cfg-row, .ex-note-acts, .ob-note-acts,
       .ex-links-suggest, .ex-quote, .ex-more, .ex-route-menu, .ex-ctx-menu, .ex-ctx-add,
-      .ex-code-hd, .cc-meta, .cc-foot, .cc-sub, .cc-ctx, .ex-att-chip,
-      .ob-hd, .ob-side-hd, .ob-prof-list) :is(button, input:not([type="file"]):not([type="checkbox"]):not([type="radio"]), select) {
+      .ex-att-chip, .ob-hd, .ob-side-hd, .ob-prof-list) :is(button, input:not([type="file"]):not([type="checkbox"]):not([type="radio"]), select) {
     --ctl-h: var(--ctl-lg-h, 44px);
     --ctl-r: var(--ctl-lg-r, 10px);
   }
   .ex-subbar { padding: 6px 8px; }
   .ex-subbar > .ws-btn,
-  .ex-comp-bar > .ws-btn,
   .ex-cfg-row > .ws-btn,
   .ex-ctx-add > .ws-btn,
   .ob-hd > .ws-btn {
@@ -761,38 +758,61 @@ body.win.win-explain .ex-bar > #exdock {
     border-radius: var(--ctl-lg-r, 10px);
     font-size: 16px;
   }
-  .ex-comp-bar { gap: 6px; row-gap: 6px; }
+  .ex-comp-bar {
+    --ctl-h: var(--ctl-md-h, 32px);
+    --ctl-r: var(--ctl-md-r, 7px);
+    gap: 5px;
+    row-gap: 5px;
+  }
+  .ex-comp-bar > .ws-btn {
+    --ctl-h: var(--ctl-md-h, 32px);
+    --ctl-r: var(--ctl-md-r, 7px);
+    min-width: var(--ctl-md-h, 32px);
+    height: var(--ctl-md-h, 32px);
+    border-radius: var(--ctl-md-r, 7px);
+    font-size: 12px;
+    padding: 0 8px;
+  }
+  .ex-comp-bar > [data-action="attach"].ws-btn { padding: 0 6px; }
   .ex-comp-bar > .ex-send-btn.ws-btn {
-    min-width: var(--ctl-lg-h, 44px);
-    padding: 0 12px;
-    font-size: 16px;
+    min-width: var(--ctl-md-h, 32px);
+    padding: 0 9px;
+    font-size: 14px;
   }
   .ex-root :is(input, textarea, select):not([type="file"]):not(.ex-rem-cmd) { font-size: 16px; }
   .ex-root summary { min-height: 44px; align-content: center; }
   .cc-flow-inner { padding: 12px 10px 16px; }
-  .cc-excluded-turn { --excluded-row: var(--ctl-lg-h, 44px); }
-  .cc-foot { padding-left: 0; gap: 6px 10px; }
-  .cc-link.ws-btn, .cc-link {
-    height: var(--ctl-lg-h, 44px);
-    min-height: var(--ctl-lg-h, 44px);
-    border-radius: var(--ctl-lg-r, 10px);
-    font-size: 13px;
-    padding: 0 10px;
+  .ex-code-hd, .cc-meta, .cc-foot, .cc-sub, .cc-ctx {
+    --ctl-h: var(--ctl-sm-h, 26px);
+    --ctl-r: var(--ctl-sm-r, 6px);
   }
-  .cc-sub > button.cc-link { height: auto; min-height: var(--ctl-lg-h, 44px); }
+  :is(.ex-code-hd, .cc-meta, .cc-foot, .cc-sub, .cc-ctx) :is(button, input:not([type="file"]):not([type="checkbox"]):not([type="radio"]), select) {
+    --ctl-h: var(--ctl-sm-h, 26px);
+    --ctl-r: var(--ctl-sm-r, 6px);
+  }
+  .cc-excluded-turn { --excluded-row: var(--ctl-sm-h, 26px); }
+  .cc-foot { padding-left: 0; gap: 4px 6px; }
+  .cc-link.ws-btn, .cc-link {
+    height: var(--ctl-sm-h, 26px);
+    min-height: var(--ctl-sm-h, 26px);
+    border-radius: var(--ctl-sm-r, 6px);
+    font-size: 12px;
+    padding: 0 7px;
+  }
+  .cc-sub > button.cc-link { height: auto; min-height: var(--ctl-sm-h, 26px); }
   .ex-retry-split {
-    height: var(--ctl-lg-h, 44px);
-    border-radius: var(--ctl-lg-r, 10px);
+    height: var(--ctl-sm-h, 26px);
+    border-radius: var(--ctl-sm-r, 6px);
   }
   .ex-retry-split .ws-btn {
     height: 100%;
-    min-height: var(--ctl-lg-h, 44px);
-    font-size: 13px;
-    padding: 0 10px;
+    min-height: var(--ctl-sm-h, 26px);
+    font-size: 12px;
+    padding: 0 7px;
     border-radius: 0;
   }
-  .ex-retry-split .ws-btn:first-child { border-radius: var(--ctl-lg-r, 10px) 0 0 var(--ctl-lg-r, 10px); }
-  .ex-retry-split .ws-btn:last-child { border-radius: 0 var(--ctl-lg-r, 10px) var(--ctl-lg-r, 10px) 0; min-width: 36px; }
+  .ex-retry-split .ws-btn:first-child { border-radius: var(--ctl-sm-r, 6px) 0 0 var(--ctl-sm-r, 6px); }
+  .ex-retry-split .ws-btn:last-child { border-radius: 0 var(--ctl-sm-r, 6px) var(--ctl-sm-r, 6px) 0; min-width: var(--ctl-sm-h, 26px); padding: 0 5px; }
   .ex-status-dock { padding: 0 8px; }
   .ex-status-bar {
     min-height: 36px;
@@ -809,7 +829,7 @@ body.win.win-explain .ex-bar > #exdock {
     font-size: 12px;
     padding: 0 10px;
   }
-  .ex-comp-wrap { padding: 8px; }
+  .ex-comp-wrap { padding: 6px 8px; }
   .ex-cfg-pop { max-height: min(46vh, 340px); }
   .ex-route-opts > button, .ex-hit.ws-btn, .ob .ob-row, .ob .ob-link-item { min-height: var(--ctl-lg-h, 44px); }
   .ob-page { padding: 18px 16px 48px; }

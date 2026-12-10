@@ -822,9 +822,13 @@ def test_explainer_390px_scroll_containment_touch_and_localized_settings(edge_wo
         expect(settings).to_contain_text("服务面板「策略」页")
         expect(settings).to_contain_text("DISABLE_AUTO_COMPACT=1")
         expect(settings).not_to_contain_text(re.compile(r"服务面板「模型」页|850|连续增长"))
-        for control in (settings_button, auto_compact, pane.locator(_SEND), answer.locator('[data-action="retry-turn"]')):
+        for control in (settings_button, auto_compact):
             box = control.bounding_box()
             assert box and min(box["width"], box["height"]) >= 44, (control, box)
+        send_box = pane.locator(_SEND).bounding_box()
+        assert send_box and 30 <= send_box["height"] <= 36 and send_box["width"] >= 30, send_box
+        retry_box = answer.locator('[data-action="retry-turn"]').bounding_box()
+        assert retry_box and 24 <= retry_box["height"] <= 30, retry_box
         for field in (pane.locator(_DRAFT), pane.locator('[data-role="explainer-search"]'), settings.locator('[data-role="vault-dir"]')):
             expect(field).to_have_css("font-size", "16px")
         for before, after in ((True, False), (False, True)):

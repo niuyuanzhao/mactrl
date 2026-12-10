@@ -800,3 +800,138 @@ routes:
     assert out_norm.status == 200 and transport.calls[2].body["model"] == "claude/fake-haiku"
 
 
+def test_per_route_member_input_budget_and_per_candidate_classifier_probe_retrim(
+    tmp_path: Path,
+) -> None:
+    """Each candidate in offload-classifier trims the probe to its OWN window (e.g. 500k Gemini vs 90k Haiku)."""
+    from mpgateway.offload_wiring import OffloadWiring
+    from mpgateway.context import validate_compaction
+    from mpgateway.routing import InboundRequest
+    from mpgateway_offload import offload_eval as E
+    from mpgateway_offload import offload_policy as P
+    from mpgateway_offload.decisions import DEFAULT_DECISION_POLICY
+
+    routes_yaml = """
+routes:
+  reasoning:
+    - {upstream: claude/fake-opus, provider: anthropic}
+  offload:
+    - {upstream: codex/fake-luna, provider: openai}
+  offload-classifier:
+    - {upstream: aistudio/fake-flash, provider: anthropic, input_budget: 20000}
+    - {upstream: claude/fake-haiku, provider: anthropic, input_budget: 4500}
+  general-fast:
+    - {upstream: claude/fake-haiku, provider: anthropic}
+premium_routes:
+  - reasoning
+"""
+    # Build a multi-turn conversation (~7000 tokens slimmed) where:
+    # - aistudio/fake-flash (20k window) gets the FULL unelided probe (0 messages elided) -> returns 429
+    # - claude/fake-haiku (4.5k route-member window) dynamically re-trims the probe to <=4.5k (eliding middle history)
+    #   and answers with a valid offload verdict citing only unelided message 0!
+    big_mid = "historical diagnostic line " * 180
+    req = {
+        "model": "reasoning",
+        "max_tokens": 1024,
+        "system": [{"type": "text", "text": "Never touch production."}],
+        "tools": [{"name": "Bash", "description": "Run cmd",
+                   "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}}}],
+        "messages": [
+            {"role": "user", "content": "Baseline recorded: 148 tests green, 56 mutants killed."},
+            {"role": "assistant", "content": "Middle note 1: " + big_mid},
+            {"role": "user", "content": "Middle note 2: " + big_mid},
+            {"role": "assistant", "content": "Middle note 3: " + big_mid},
+            {"role": "user", "content": "Middle note 4: " + big_mid},
+            {"role": "assistant", "content": "Recorded."},
+            {"role": "user", "content": "Report recorded status."},
+        ],
+    }
+    verdict = {
+        "decision": "offload",
+        "category": "known_information",
+        "needs": {k: False for k in P.NEEDS},
+        "current_task": {
+            "kind": "user_message",
+            "input_refs": ["/messages/6/content"],
+            "objective": "Report recorded facts",
+            "anchor": {"ref": "/messages/6/content", "quote": "Report recorded status."},
+            "must_do": ["Report recorded status"],
+            "not_required": [],
+            "known_state": [],
+        },
+        "evidence": ["/messages/6/content"],
+        "constraints": ["/system"],
+        "recited": [{"claim": "148 tests green", "ref": "/messages/0/content",
+                     "quote": "148 tests green, 56 mutants killed"}],
+        "new_decision_required": False,
+        "unresolved": [],
+        "reason": "Restatement only",
+    }
+    from wave8_gateway_support import chat_sse
+    transport = FakeTransport(
+        # 1) aistudio/fake-flash (20k window) gets full probe -> 429 rate limit
+        (429, {"type": "error", "error": {"type": "rate_limit_error", "message": "quota"}}),
+        # 2) claude/fake-haiku (4.5k window) gets dynamically re-trimmed probe -> returns valid verdict
+        (200, sse(message_events({"type": "text", "text": json.dumps(verdict)}))),
+        # 3) offload handoff to codex/fake-luna -> returns final answer
+        (200, chat_sse("All 148 tests green.")),
+    )
+    app = build(tmp_path, transport, routes=routes_yaml)
+    runner = app.state.runner
+    table = app.state.config_loader.table()
+    # Verify per-route-member input_budget only applies to offload-classifier, NOT general-fast!
+    assert table.candidate_spec("offload-classifier", "claude-fake-haiku").input_budget == 4500
+    assert table.candidate_spec("general-fast", "claude-fake-haiku").input_budget is None
+
+    def byte_tok(species: str, payload: dict[str, Any]) -> int:
+        return max(1, len(E.encoded(payload)) // 4)
+
+    wiring = OffloadWiring(
+        policy=lambda: {**DEFAULT_DECISION_POLICY, "enabled": False},
+        claude_features=lambda: None,
+        data_dir=tmp_path / "ow",
+        classifier_route="offload-classifier",
+        offload_route="offload",
+        ledger=None,
+        compaction=lambda: validate_compaction({}),
+        apply=True,
+        declaration=app.state.config_loader.table,
+        budget_for=runner.budget_for,
+        health=runner.health,
+        count_model=byte_tok,
+        human_guard=False,
+    )
+    (tmp_path / "ow").mkdir()
+
+    async def dispatch(route_name: str, sub_payload: dict[str, Any], sub_headers: Any, sub_dialect: str, **kw: Any) -> Any:
+        from mpgateway.app import outcome_response
+        sub_inbound = InboundRequest(
+            path="/v1/messages", payload=sub_payload, headers=sub_headers,
+            body_bytes=len(E.encoded(sub_payload)), client_model=str(sub_payload.get("model") or route_name),
+            routing_model=route_name, stream=bool(sub_payload.get("stream")),
+            request_class=kw.get("request_class") or "none",
+            internal_classifier=bool(kw.get("internal_classifier")),
+            offload_retrim=kw.get("retrim"),
+        )
+        outcome = await runner.run(sub_inbound)
+        resp, _ = outcome_response(outcome, sub_dialect, bool(sub_payload.get("stream")))
+        return resp
+
+    resp = run(wiring.handle(payload=req, headers={}, body_bytes=len(E.encoded(req)), run_route=dispatch))
+    assert resp is not None and resp.status_code == 200
+    assert [c.body["model"] for c in transport.calls] == [
+        "aistudio/fake-flash", "claude/fake-haiku", "codex/fake-luna"
+    ]
+    # Candidate 1 (20k flash) received UNELIDED full slimmed probe;
+    # Candidate 2 (4.5k haiku) received RE-TRIMMED probe with middle messages elided!
+    flash_outer = json.loads(transport.calls[0].body["messages"][0]["content"][0]["text"])
+    haiku_outer = json.loads(transport.calls[1].body["messages"][0]["content"][0]["text"])
+    assert "elided_message_indices" not in flash_outer
+    assert haiku_outer.get("elided_message_indices"), "Haiku 4.5k window must elide middle messages"
+    assert len(E.encoded(transport.calls[1].body)) < len(E.encoded(transport.calls[0].body))
+    run(wiring.stop())
+    rows = [json.loads(line) for line in (tmp_path / "ow" / "offload-decisions.jsonl").read_text().splitlines()]
+    assert rows[0]["action"] == "offload" and rows[0]["elided_messages"] == len(haiku_outer["elided_message_indices"])
+
+
+

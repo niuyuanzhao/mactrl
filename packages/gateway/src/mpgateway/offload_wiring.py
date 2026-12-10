@@ -49,8 +49,8 @@ VERSION = "offload-wiring-v2"
 _EXACT_TTL_S = 300.0
 _EXACT_CAP = 1024
 DEFAULT_FREE_CHANNELS: frozenset[str] = frozenset({"antigravity", "aistudio", "opencode"})
-DEFAULT_PROBE_BUDGET_TOKENS = 75_000
-DEFAULT_MAX_STAGE2_PROBE_BYTES = 450_000
+DEFAULT_PROBE_BUDGET_TOKENS: int | None = None
+DEFAULT_MAX_STAGE2_PROBE_BYTES: int | None = None
 DEFAULT_HOT_CACHE_MIN_TOKENS = 100_000
 
 RunRoute = Callable[..., Awaitable[fastapi.Response]]
@@ -780,6 +780,7 @@ class OffloadWiring:
             "journal": self._journal.persistence_status(),
             "stage2_breaker": self._stage2_breaker.view(),
             "probe_budget_tokens": self._probe_budget_tokens,
+            "per_candidate_probe_retrim": True,
             "free_channels": sorted(self._free_channels),
             "wiring": VERSION,
         }

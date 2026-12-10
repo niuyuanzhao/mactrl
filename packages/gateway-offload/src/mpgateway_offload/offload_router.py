@@ -330,6 +330,52 @@ def retrim_probe(request: dict[str, Any], config: Config, step: Mapping[str, Any
     return probe, meta
 
 
+def retrim_probe_for_budget(
+    request: dict[str, Any],
+    config: Config,
+    step: Mapping[str, Any],
+    *,
+    limit: int,
+    model: str | None = None,
+    base_probe: dict[str, Any] | None = None,
+    base_meta: Mapping[str, Any] | None = None,
+    reported_tokens: int | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """Fit the classifier probe to one candidate's own context/pricing-tier budget ``limit``.
+
+    Prefers ``config.measure_for_model(model)`` so each candidate family is measured with its own
+    counter. Returns ``(base_probe, base_meta)`` unchanged on the fast path when it already fits;
+    otherwise rebuilds and elides from ``request`` and returns ``None`` if even full middle elision
+    exceeds ``limit``.
+    """
+    if not isinstance(limit, int) or isinstance(limit, bool) or limit <= 0 or not config.classifier_route:
+        return None
+    measure = config.measure_for_model(model) if (model and callable(config.measure_for_model)) else None
+    if not callable(measure):
+        measure = getattr(config, "classifier_measure", None)
+    if not callable(measure):
+        measure = config.measure
+    if not callable(measure):
+        measure = lambda obj: max(1, len(encoded(obj)) // 3)
+    if base_probe is not None and reported_tokens is None:
+        if measure(base_probe) <= limit:
+            return base_probe, dict(base_meta or {})
+    meta: dict[str, Any] = {}
+    probe = classifier_body(
+        request, route=config.classifier_route, effort=config.classifier_effort,
+        injected_wrappers=config.injected_wrappers,
+        budget_tokens=step.get("budget_tokens"), measure=config.measure,
+        envelope_budget=limit, envelope_measure=measure,
+        reported_tokens=reported_tokens, keep_prefixes=config.keep_prefixes, out=meta,
+    )
+    actual = meta.get("envelope_tokens")
+    if not isinstance(actual, int):
+        actual = measure(probe)
+    if actual > limit:
+        return None
+    return probe, meta
+
+
 def resolve(request: dict[str, Any], *, config: Config, source: Mapping[str, Any] | None, response: Any,
             elided: Sequence[int] = (), budget_tokens: Any = UNSET) -> dict[str, Any]:
     """Turn a classifier reply into the final decision; anything invalid or unsafe keeps."""

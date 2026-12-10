@@ -130,6 +130,7 @@ class RouteSettings:
     automode_timeout_s: float = 90.0
     live_streaming: bool = True
     perf_enabled: bool = True
+    classifier_default_budget_tokens: int = 500_000
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> RouteSettings:
@@ -166,6 +167,9 @@ class RouteSettings:
                 env, ("MPGATEWAY_ROUTE_LIVE_STREAMING", "UNICLAUDE_ROUTE_LIVE_STREAMING"), True),
             perf_enabled=_env_bool(
                 env, ("MPGATEWAY_PERF_ENABLED", "UNICLAUDE_PERF_ENABLED"), True),
+            classifier_default_budget_tokens=max(0, _env_int(
+                env, ("MPGATEWAY_CLASSIFIER_DEFAULT_BUDGET_TOKENS", "OFFLOAD_CLASSIFIER_DEFAULT_BUDGET_TOKENS"),
+                500_000)),
         )
 
 
@@ -291,15 +295,22 @@ class RouteRunner:
         """Operator-written context budget for an upstream (``None`` = pass-through)."""
         return context_budget(self.overrides.get() if self.overrides is not None else None, upstream)
 
-    def _effective_budget_for(self, request: InboundRequest, upstream: str) -> int | None:
-        """Effective context budget for ``upstream``, capping internal classifiers to the low-price tier."""
+    def _effective_budget_for(self, request: InboundRequest, upstream: str,
+                              candidate: CandidateSpec | None = None) -> int | None:
+        """Effective per-candidate context budget combining route-member, model override, and low-price tier caps."""
         budget = self.budget_for(upstream)
-        if request.internal_classifier and self.pricing is not None:
-            fn = getattr(self.pricing, "low_tier_threshold", None)
-            threshold = fn(upstream) if callable(fn) else None
-            if isinstance(threshold, int) and not isinstance(threshold, bool) and threshold > 0:
-                tier_cap = max(1, int(threshold * 0.90))
-                return tier_cap if budget is None else min(budget, tier_cap)
+        member_budget = candidate.input_budget if candidate is not None else None
+        if isinstance(member_budget, int) and not isinstance(member_budget, bool) and member_budget > 0:
+            budget = member_budget if budget is None else min(budget, member_budget)
+        if request.internal_classifier:
+            if self.pricing is not None:
+                fn = getattr(self.pricing, "low_tier_threshold", None)
+                threshold = fn(upstream) if callable(fn) else None
+                if isinstance(threshold, int) and not isinstance(threshold, bool) and threshold > 0:
+                    tier_cap = max(1, int(threshold * 0.90))
+                    budget = tier_cap if budget is None else min(budget, tier_cap)
+            if budget is None and self.settings.classifier_default_budget_tokens > 0:
+                budget = self.settings.classifier_default_budget_tokens
         return budget
 
     # -- helpers -----------------------------------------------------------------------
@@ -578,7 +589,7 @@ class RouteRunner:
 
     async def _context_skip(self, state: _RunState, probe: ContextProbe, candidate: CandidateSpec) -> str | None:
         upstream = candidate.upstream or candidate.model
-        budget = self._effective_budget_for(state.request, upstream)
+        budget = self._effective_budget_for(state.request, upstream, candidate=candidate)
         too_long = state.too_long
         if budget is not None and not state.recovering:
             if too_long.rejected_budget is not None and budget <= too_long.rejected_budget:
@@ -593,7 +604,8 @@ class RouteRunner:
             # The probe receives raw client context; never send it to Antigravity.
             token_probe = ContextProbe(
                 probe.body, probe.raw_len, countable=False,
-                budget_for=lambda up: self._effective_budget_for(state.request, up), count=None)
+                budget_for=lambda up, c=candidate: self._effective_budget_for(state.request, up, candidate=c),
+                count=None)
             verdict, detail = await token_probe.verdict(candidate.id, upstream)
             probe.verdicts[candidate.id] = (verdict, detail)
             for species, counts in token_probe.stats.items():
@@ -1540,8 +1552,13 @@ class RouteRunner:
                 index = ids.index(carrier)
                 specs = [specs[index]] + specs[:index] + specs[index + 1:]
 
+        cand_by_upstream: dict[str, CandidateSpec] = {}
+
+        def effective_budget(up: str) -> int | None:
+            return self._effective_budget_for(request, up, candidate=cand_by_upstream.get(up))
+
         probe = ContextProbe(payload, request.body_bytes, countable=request.path == "/v1/messages",
-                             budget_for=lambda up: self._effective_budget_for(request, up), count=self.count_tokens)
+                             budget_for=effective_budget, count=self.count_tokens)
         review = has_server_review(payload, request.headers)
         original_has_image = request_has_image(payload)
         tool_choice = payload.get("tool_choice")
@@ -1566,6 +1583,8 @@ class RouteRunner:
                 state.other_failure = True
                 state.errors.append({"model": cand_key, "skipped": "unresolvable_candidate"})
                 continue
+            cand_upstream = candidate.upstream or candidate.model
+            cand_by_upstream[cand_upstream] = candidate
             retry_no = state.retry_counts.get(candidate.id, 0) if is_retry else 0
             if forced_tool and search_kind is None and candidate.provider == "gemini" and not candidate.native_claude:
                 state.other_failure = True
@@ -1591,8 +1610,12 @@ class RouteRunner:
                 state.errors.append({"model": candidate.id, "skipped": busy})
                 continue
             if request.offload_retrim is not None:
-                cand_budget = self.budget_for(candidate.upstream or candidate.model)
-                retrimmed, retrim_err, retrim_counted = await request.offload_retrim(cand_budget, payload)
+                cand_budget = self._effective_budget_for(request, cand_upstream, candidate=candidate)
+                try:
+                    retrimmed, retrim_err, retrim_counted = await request.offload_retrim(
+                        cand_budget, payload, cand_upstream)
+                except TypeError:
+                    retrimmed, retrim_err, retrim_counted = await request.offload_retrim(cand_budget, payload)
                 if retrim_err:
                     state.errors.append({"model": candidate.id, "skipped": retrim_err, "too_long": True})
                     continue
@@ -1600,7 +1623,7 @@ class RouteRunner:
                     payload = retrimmed
                     probe = ContextProbe(
                         payload, len(json.dumps(payload, ensure_ascii=False).encode("utf-8")),
-                        countable=request.path == "/v1/messages", budget_for=self.budget_for,
+                        countable=request.path == "/v1/messages", budget_for=effective_budget,
                         count=self.count_tokens)
                     state.flushed_probe_stats.clear()
                     state.image_body, state.image_error = None, None

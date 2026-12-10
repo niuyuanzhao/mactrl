@@ -124,6 +124,12 @@ def test_comment_heavy_routes_save_preserves_every_comment_and_edits_only_the_ta
         {"upstream": "openai/model-c", "provider": "openai", "image": False, "efforts": eff_c},
     ])
     assert same == _COMMENT_HEAVY_ROUTES
+    # Optional per-route-member input_budget survives round-trip candidate saves cleanly.
+    ok_b, detail_b = routes.set_candidates("fast", [
+        {"upstream": "openai/model-c", "provider": "openai", "image": False, "efforts": eff_c, "input_budget": 90000},
+    ])
+    assert ok_b and detail_b == ""
+    assert "input_budget: 90000" in path.read_text(encoding="utf-8")
     # Missing route returns the legacy Chinese refusal (not a silent rewrite).
     bad, detail = routes.set_candidates("no-such-route", [
         {"upstream": "openai/model-c", "provider": "openai", "image": False, "efforts": eff_a},

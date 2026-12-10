@@ -177,6 +177,7 @@ class CandidateSpec(BaseModel):
     direct: bool = False
     upstream: str | None = None
     image: bool | None = None
+    input_budget: int | None = Field(default=None, gt=0)
     secret_ref_name: str | None = None
     max_retries: int = Field(default=0, ge=0)
     is_fallback: bool = False
@@ -436,6 +437,12 @@ class RouteTable:
         channel = upstream.split("/", 1)[0].strip().lower() if "/" in upstream else "default"
         efforts = member.get("efforts") if isinstance(member, Mapping) else None
         image = member.get("image") if isinstance(member, Mapping) and "image" in member else None
+        raw_budget = member.get("input_budget") if isinstance(member, Mapping) else None
+        input_budget = (
+            raw_budget
+            if isinstance(raw_budget, int) and not isinstance(raw_budget, bool) and raw_budget > 0
+            else None
+        )
         return CandidateSpec(
             id=candidate if candidate in self.direct else (safe_name(species_of(upstream)) or candidate),
             provider=resolved.provider,  # type: ignore[arg-type]
@@ -447,6 +454,7 @@ class RouteTable:
             direct=resolved.direct,
             upstream=upstream,
             image=None if image is None else bool_setting(image, False),
+            input_budget=input_budget,
             secret_ref_name=self.secret_ref_name,
         )
 

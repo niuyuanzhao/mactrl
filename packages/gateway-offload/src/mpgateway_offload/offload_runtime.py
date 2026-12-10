@@ -434,11 +434,63 @@ def build_runner(
                             if isinstance(gate_meta, dict) and gate_meta.get("summary"):
                                 decision["decision_gate"] = gate_meta["summary"]
                     else:
+                        base_probe = step["probe"]
+                        base_probe_meta = {
+                            "elided": list(step.get("elided") or []),
+                            "images_hidden": step.get("images_hidden") or 0,
+                            "documents_hidden": step.get("documents_hidden") or 0,
+                            "attached": step.get("attached") or 0,
+                        }
+                        probe_cache: dict[tuple[int | None, str], tuple[dict[str, Any] | None, dict[str, Any], str | None, bool]] = {
+                            (None, ""): (base_probe, base_probe_meta, None, False),
+                        }
+
+                        def _apply_probe_meta(meta_obj: Mapping[str, Any]) -> None:
+                            nonlocal elided
+                            step["elided"] = list(meta_obj.get("elided") or [])
+                            elided = len(step["elided"])
+                            for key in ("images_hidden", "documents_hidden", "attached"):
+                                step[key] = meta_obj.get(key) or 0
+
+                        async def probe_retrim_cb(
+                            cand_budget: int | None,
+                            current_body: dict[str, Any],
+                            cand_model: str | None = None,
+                        ) -> tuple[dict[str, Any] | None, str | None, bool]:
+                            if cand_budget is None:
+                                step["probe"] = base_probe
+                                _apply_probe_meta(base_probe_meta)
+                                return base_probe, None, False
+                            model_key = str(cand_model or "").split("(", 1)[0].strip()
+                            cache_key = (cand_budget, model_key)
+                            if cache_key not in probe_cache:
+                                try:
+                                    fitted = await run_before(
+                                        lambda: R.retrim_probe_for_budget(
+                                            body, snapshot, step, limit=cand_budget,
+                                            model=model_key or None,
+                                            base_probe=base_probe, base_meta=base_probe_meta))
+                                except Invalid as exc:
+                                    probe_cache[cache_key] = (None, base_probe_meta, str(exc), True)
+                                except (pool_mod.WorkExpired, pool_mod.WorkBusy) as exc:
+                                    probe_cache[cache_key] = (None, base_probe_meta, type(exc).__name__, True)
+                                else:
+                                    if fitted is None:
+                                        probe_cache[cache_key] = (
+                                            None, base_probe_meta, "probe_exceeds_candidate_budget", True)
+                                    else:
+                                        probe_cache[cache_key] = (fitted[0], fitted[1], None, True)
+                            p_body, p_meta, p_err, p_counted = probe_cache[cache_key]
+                            if p_err is None and p_body is not None:
+                                step["probe"] = p_body
+                                _apply_probe_meta(p_meta)
+                            return p_body, p_err, p_counted
+
                         classify_started = time.monotonic()
                         try:
                             probe_resp = await asyncio.wait_for(
                                 call_route(str(snapshot.classifier_route), step["probe"], internal=True,
-                                           enforce_deadline=True),
+                                           retrim=probe_retrim_cb, enforce_deadline=True),
                                 timeout=remaining_s)
                             pool_mod.require_time(deadline)
                             status = getattr(probe_resp, "status_code", None)
@@ -452,10 +504,7 @@ def build_runner(
                                 if redo is not None:
                                     probe_new, meta_new = redo
                                     step["probe"] = probe_new
-                                    step["elided"] = list(meta_new.get("elided") or [])
-                                    elided = len(step["elided"])
-                                    for key in ("images_hidden", "documents_hidden", "attached"):
-                                        step[key] = meta_new.get(key) or 0
+                                    _apply_probe_meta(meta_new)
                                     remaining_s = deadline - time.monotonic()
                                     if remaining_s <= 0:
                                         raise pool_mod.WorkExpired()

@@ -129,7 +129,13 @@ def check_candidate(index: int, cand: Any) -> tuple[dict[str, Any] | None, str |
     missing = [tier for tier in EFFORT_TIERS if tier not in keys]
     if missing:
         return None, MSG.message("routes.missing_tiers", i=index, missing="/".join(missing))
-    return {"upstream": upstream, "provider": provider, "image": bool(cand.get("image")), "efforts": efforts}, None
+    cleaned: dict[str, Any] = {"upstream": upstream, "provider": provider, "image": bool(cand.get("image")), "efforts": efforts}
+    raw_budget = cand.get("input_budget")
+    if raw_budget is not None:
+        if not isinstance(raw_budget, int) or isinstance(raw_budget, bool) or raw_budget <= 0:
+            return None, f"models[{index}].input_budget must be a positive integer"
+        cleaned["input_budget"] = raw_budget
+    return cleaned, None
 
 
 class RoutesFile:
@@ -280,6 +286,8 @@ def _render_items(loader: Any, cands: Sequence[Mapping[str, Any]], dash_col: int
         item["provider"] = cand["provider"]
         item["image"] = bool(cand["image"])
         item["efforts"] = efforts
+        if "input_budget" in cand and cand["input_budget"] is not None:
+            item["input_budget"] = int(cand["input_budget"])
         seq.append(item)
     buf = io.StringIO()
     loader.dump(seq, buf)
@@ -355,9 +363,14 @@ def _outside_edit_drift(before: str, after: str, route: str, cands: Sequence[Map
     try:
         old = yaml.safe_load(before)
         new = yaml.safe_load(after)
-        expected = [{"upstream": c["upstream"], "provider": c["provider"], "image": bool(c["image"]),
-                     "efforts": (dict(c["efforts"]) if isinstance(c["efforts"], Mapping)
-                                 else yaml.safe_load(c["efforts"]))} for c in cands]
+        expected = [
+            {
+                "upstream": c["upstream"], "provider": c["provider"], "image": bool(c["image"]),
+                "efforts": (dict(c["efforts"]) if isinstance(c["efforts"], Mapping) else yaml.safe_load(c["efforts"])),
+                **({"input_budget": int(c["input_budget"])} if c.get("input_budget") is not None else {}),
+            }
+            for c in cands
+        ]
     except yaml.YAMLError as exc:
         return MSG.message("routes.render_unparsable", exc=exc)[:200]
     if not isinstance(old, dict) or not isinstance(old.get("routes"), dict):

@@ -328,8 +328,9 @@ def classifier_body(request: dict[str, Any], *, route: str, effort: str | None =
         else:
             trimmed = slimmed_for_cap
     body = assemble(trimmed, elided)
+    envelope_tokens: int | None = None
     if envelope_budget is not None and envelope_measure is not None:
-        cur = copy.deepcopy(trimmed)
+        cur = slim_probe_request(trimmed, keep_suffix_from=suffix_start)
         extra_all = sorted(set(elided))
         if isinstance(reported_tokens, int) and reported_tokens > envelope_budget:
             actual = reported_tokens
@@ -354,6 +355,7 @@ def classifier_body(request: dict[str, Any], *, route: str, effort: str | None =
                 body = assemble(cur, extra_all)
                 actual = envelope_measure(body)
             elided = extra_all
+        envelope_tokens = actual
     if out is not None:
         out["elided"] = list(elided)
         out["images_hidden"] = hidden["image"]
@@ -361,6 +363,8 @@ def classifier_body(request: dict[str, Any], *, route: str, effort: str | None =
         out["attached"] = sum(1 for b in body["messages"][0]["content"] if b.get("type") != "text")
         if "initial_tokens" in elide_meta:
             out["initial_tokens"] = elide_meta["initial_tokens"]
+        if envelope_tokens is not None:
+            out["envelope_tokens"] = envelope_tokens
     return body
 
 

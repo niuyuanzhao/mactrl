@@ -280,3 +280,137 @@ def test_disabled_when_classifier_route_empty(tmp_path: Path) -> None:
         await wiring.stop()
 
     asyncio.run(exercise())
+
+
+def test_cost_gate_skips_free_primary_exhausted_offload_and_inverted_same_channel(tmp_path: Path) -> None:
+    from mpgateway.health import HealthStore
+    from mpgateway.pricing import PricingRate, PricingTier
+
+    class _FakePricing:
+        def __init__(self) -> None:
+            self._rates = {
+                "claude/claude-opus-5-5": PricingRate(4e-6, 20e-6, 0.2e-6, 5e-6),
+                "claude/claude-haiku-5-5": PricingRate(
+                    0.1e-6, 0.5e-6, 0.01e-6, 0.125e-6,
+                    tiers=(PricingTier(100_000, 0.5e-6, 2.5e-6, 0.05e-6, 0.625e-6),),
+                ),
+            }
+
+        def effective_rate(self, model: str, context_tokens: int = 0) -> tuple[PricingRate | None, str | None]:
+            rate = self._rates.get(model)
+            if rate is None:
+                return None, None
+            for tier in sorted(rate.tiers, key=lambda t: t.threshold, reverse=True):
+                if context_tokens > tier.threshold:
+                    return PricingRate(
+                        tier.input if tier.input is not None else rate.input,
+                        tier.output if tier.output is not None else rate.output,
+                        tier.cache_read if tier.cache_read is not None else rate.cache_read,
+                        tier.cache_creation if tier.cache_creation is not None else rate.cache_creation,
+                        rate.tiers,
+                    ), model
+            return rate, model
+
+    async def exercise() -> None:
+        health = HealthStore()
+        decl = {
+            "routes": {
+                "reasoning": [
+                    {"upstream": "antigravity/gemini-4-neon-xhigh"},
+                    {"upstream": "claude/claude-opus-5-5"},
+                ],
+                "offload": [{"upstream": "codex/gpt-5.6-luna"}],
+                "offload-classifier": [{"upstream": "aistudio/gemini-3.5-flash-lite"}],
+            },
+            "premium_routes": ["reasoning"],
+        }
+        calls: list[str] = []
+
+        async def run_route(route: str, payload: dict[str, Any], headers: dict[str, str], dialect: str, **kw: Any) -> fastapi.Response:
+            calls.append(route)
+            if kw.get("internal_classifier"):
+                return _json_response({"type": "message", "role": "assistant", "stop_reason": "end_turn",
+                                       "content": [{"type": "text", "text": json.dumps(_verdict())}]})
+            return _json_response({"type": "message", "role": "assistant", "stop_reason": "end_turn",
+                                   "content": [{"type": "text", "text": "ok"}]})
+
+        w1_dir = tmp_path / "w1"
+        w2_dir = tmp_path / "w2"
+        w1_dir.mkdir()
+        w2_dir.mkdir()
+        wiring = OffloadWiring(
+            policy=lambda: DEFAULT_DECISION_POLICY,
+            claude_features=lambda: None,
+            data_dir=w1_dir,
+            classifier_route="offload-classifier",
+            offload_route="offload",
+            ledger=None,
+            compaction=lambda: validate_compaction({}),
+            apply=True,
+            declaration=lambda: decl,
+            health=health,
+            pricing=_FakePricing(),
+            human_guard=False,
+        )
+        req = _req()
+        raw_len = len(E.encoded(req))
+
+        # 1) Primary currently resolves to free antigravity channel -> skip classification immediately.
+        assert await wiring.handle(payload=req, headers={}, body_bytes=raw_len, run_route=run_route) is None
+        assert calls == []
+
+        # 2) Once antigravity cools down and claude/claude-opus-5-5 rises to top, classification engages.
+        from mpgateway.failures import UpstreamFailure
+        health.mark_failure("antigravity-gemini-4-neon-xhigh",
+                            UpstreamFailure(http_status=429, error_type="rate_limit_error", message="429"),
+                            channel="antigravity")
+        resp = await wiring.handle(payload=req, headers={}, body_bytes=raw_len, run_route=run_route)
+        assert resp is not None and calls == ["offload-classifier", "offload"]
+        calls.clear()
+
+        # 3) When offload pool is completely cooling down, skip classification immediately.
+        health.mark_failure("codex-gpt-5.6-luna",
+                            UpstreamFailure(http_status=429, error_type="rate_limit_error", message="429"),
+                            channel="codex")
+        assert await wiring.handle(payload=req, headers={}, body_bytes=raw_len, run_route=run_route) is None
+        assert calls == []
+
+        # 4) Same-channel economic inversion: >100k claude-haiku cold write ($0.625/M) >= claude-opus hot read ($0.20/M) -> skip.
+        decl_inv = {
+            "routes": {
+                "reasoning": [{"upstream": "claude/claude-opus-5-5"}],
+                "offload": [{"upstream": "claude/claude-haiku-5-5"}],
+                "offload-classifier": [{"upstream": "aistudio/gemini-3.5-flash-lite"}],
+            },
+            "premium_routes": ["reasoning"],
+        }
+        wiring_inv = OffloadWiring(
+            policy=lambda: DEFAULT_DECISION_POLICY,
+            claude_features=lambda: None,
+            data_dir=w2_dir,
+            classifier_route="offload-classifier",
+            offload_route="offload",
+            ledger=None,
+            compaction=lambda: validate_compaction({}),
+            apply=True,
+            declaration=lambda: decl_inv,
+            pricing=_FakePricing(),
+            human_guard=False,
+        )
+        # >100k token request (approx 450k chars of varied words) triggers 5x Haiku tier -> skipped.
+        big_req = _req()
+        big_req["messages"][0]["content"] = ("alpha beta gamma delta epsilon " * 20000)
+        assert await wiring_inv.handle(payload=big_req, headers={}, body_bytes=len(E.encoded(big_req)),
+                                       run_route=run_route) is None
+        assert calls == []
+        await wiring.stop()
+        await wiring_inv.stop()
+
+        rows1 = [json.loads(line) for line in (tmp_path / "w1" / "offload-decisions.jsonl").read_text().splitlines()]
+        assert rows1[0]["basis"] == "cost_gate:active_primary_free_channel"
+        assert rows1[2]["basis"] == "cost_gate:offload_pool_unavailable"
+        rows2 = [json.loads(line) for line in (tmp_path / "w2" / "offload-decisions.jsonl").read_text().splitlines()]
+        assert rows2[0]["basis"] == "cost_gate:offload_not_cheaper_than_primary"
+
+    asyncio.run(exercise())
+

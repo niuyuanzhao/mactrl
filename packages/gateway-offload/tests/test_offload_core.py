@@ -287,3 +287,53 @@ def test_route_alias_and_no_model_identity_in_prompt() -> None:
     # Template line inside PROMPT parses as valid JSON with exact FIELDS.
     line = next(l for l in P.PROMPT.splitlines() if l.startswith('{"current_task"'))
     assert set(json.loads(line)) == P.FIELDS
+
+
+def test_slim_probe_request_prefix_cache_order_and_probe_budget() -> None:
+    repeated_sys = "Repeated task reminder block: " + ("tasks list line\n" * 40)
+    big_schema = {"type": "object", "properties": {f"arg_{i}": {"type": "string", "description": "x" * 200} for i in range(25)}}
+    req = _request("Report the recorded progress.")
+    req["tools"] = [
+        {"name": "Bash", "description": "Run a shell command.\nExtra details that can be omitted.", "input_schema": big_schema},
+        {"name": "Read", "description": "Read a file.", "input_schema": big_schema},
+    ]
+    req["messages"] = [
+        {"role": "user", "content": "Baseline recorded: 148 tests green, 56 mutants killed."},
+        {"role": "system", "content": repeated_sys},
+        {"role": "assistant", "content": [
+            {"type": "thinking", "thinking": "Very long internal reasoning " * 100, "signature": "sig_123"},
+            {"type": "text", "text": "Recorded."},
+        ]},
+        {"role": "system", "content": repeated_sys},
+        {"role": "user", "content": "Report the recorded progress."},
+    ]
+    original = copy.deepcopy(req)
+    meta: dict = {}
+    probe = P.classifier_body(req, route="offload-classifier", probe_budget_tokens=2000, out=meta)
+    assert req == original, "classifier_body must never mutate original request"
+    assert isinstance(probe["system"], list) and probe["system"][0].get("cache_control") == {"type": "ephemeral"}
+
+    raw_blk0 = probe["messages"][0]["content"][0]["text"]
+    # Static fields precede messages for implicit prefix cache stability.
+    assert raw_blk0.index('"system":') < raw_blk0.index('"tools":') < raw_blk0.index('"messages":')
+    parsed = json.loads(raw_blk0)["request"]
+    # Tools preserve exact array length/indices while dropping bulky input_schema trees.
+    assert [t["name"] for t in parsed["tools"]] == ["Bash", "Read"]
+    assert parsed["tools"][0]["input_schema"] == {"type": "object"}
+    assert "Extra details" not in parsed["tools"][0]["description"]
+    # Historical thinking replaced in-place without shifting block index 1 (text).
+    assert parsed["messages"][2]["content"][0] == {"type": "thinking", "omitted": True}
+    assert parsed["messages"][2]["content"][1] == {"type": "text", "text": "Recorded."}
+    # Earlier duplicate system message stays verbatim (prefix-cache stable); later duplicate references /messages/1/content.
+    assert parsed["messages"][1]["content"] == repeated_sys
+    assert parsed["messages"][3]["content"].startswith("[duplicate of /messages/1/content")
+
+    # Consecutive turns share identical leading bytes through system + tools + earlier messages.
+    req_next = copy.deepcopy(req)
+    req_next["messages"].append({"role": "assistant", "content": "All green."})
+    req_next["messages"].append({"role": "user", "content": "Any failures?"})
+    probe_next = P.classifier_body(req_next, route="offload-classifier")
+    raw_next = probe_next["messages"][0]["content"][0]["text"]
+    shared_head = raw_blk0[:raw_blk0.index('"Report the recorded progress."')]
+    assert raw_next.startswith(shared_head)
+

@@ -10,7 +10,7 @@ from __future__ import annotations
 import copy
 import json
 import re
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import Any
 
 from .offload_eval import (Invalid, attachments, blocks, digest, encoded, hide_media_data, loads,
@@ -164,35 +164,143 @@ def one_json_object(text: Any) -> str:
     raise Invalid("verdict_object_unterminated")
 
 
+def _one_line_summary(text: Any, max_chars: int = 160) -> str:
+    if not isinstance(text, str):
+        return ""
+    first = " ".join(text.strip().splitlines()[:1]).strip()
+    if len(first) <= max_chars:
+        return first
+    return first[:max_chars - 1].rstrip() + "…"
+
+
+def slim_probe_request(request: dict[str, Any], *, keep_suffix_from: int | None = None) -> dict[str, Any]:
+    """Return a classifier-only slimmed copy that preserves all ``/messages/N`` and ``/tools/K`` indices.
+
+    1. Strips bulky tool JSON schemas, keeping ``name`` (and ``type`` if present) plus a one-line
+       description so ``/tools/K`` pointers and index-preserving harness adapters stay valid.
+    2. Replaces historical ``thinking`` / ``redacted_thinking`` block bodies in-place so
+       ``/messages/N/content/J`` indices never shift.
+    3. Deduplicates repeated identical ``system`` / ``developer`` messages (>200 chars), keeping
+       the earliest surviving occurrence verbatim (prefix-cache stable) and replacing later exact
+       duplicates with a pointer back to the earliest occurrence.
+    """
+    out = copy.deepcopy(request)
+    tools = out.get("tools")
+    if isinstance(tools, list):
+        slim_tools: list[Any] = []
+        for tool in tools:
+            if not isinstance(tool, dict):
+                slim_tools.append(tool)
+                continue
+            entry: dict[str, Any] = {}
+            if "type" in tool:
+                entry["type"] = tool["type"]
+            if "name" in tool:
+                entry["name"] = tool["name"]
+            desc = _one_line_summary(tool.get("description"))
+            if desc:
+                entry["description"] = desc
+            if isinstance(tool.get("input_schema"), dict):
+                entry["input_schema"] = {"type": "object"}
+            slim_tools.append(entry)
+        out["tools"] = slim_tools
+
+    messages = out.get("messages")
+    if isinstance(messages, list):
+        seen_sys: dict[str, int] = {}
+        for idx, msg in enumerate(messages):
+            if not isinstance(msg, dict):
+                continue
+            role = msg.get("role")
+            content = msg.get("content")
+            if isinstance(content, list) and (keep_suffix_from is None or idx < keep_suffix_from):
+                for j, blk in enumerate(content):
+                    if isinstance(blk, dict) and blk.get("type") in ("thinking", "redacted_thinking"):
+                        content[j] = {"type": blk["type"], "omitted": True}
+            if role in ("system", "developer"):
+                if isinstance(content, str) and (content.startswith("[elided ") or content.startswith("[duplicate of ")):
+                    continue
+                raw_bytes = encoded(content)
+                if len(raw_bytes) <= 200:
+                    continue
+                sig = digest(content)
+                first_idx = seen_sys.get(sig)
+                if first_idx is None:
+                    seen_sys[sig] = idx
+                else:
+                    msg["content"] = (
+                        f"[duplicate of /messages/{first_idx}/content — {len(raw_bytes)} chars omitted; "
+                        f"cite /messages/{first_idx}/content]"
+                    )
+    return out
+
+
+def encode_probe_payload(payload: Mapping[str, Any]) -> str:
+    """Serialize ``{"request": ..., "elided_message_indices": ...}`` in prefix-cache-friendly key order.
+
+    Places static fields (``system``, ``tools``, ``model``, ``max_tokens``) before ``messages``,
+    and places ``elided_message_indices`` after ``request`` so prefix caches share identical leading
+    bytes across consecutive turns.
+    """
+    ordered: dict[str, Any] = {}
+    req = payload.get("request")
+    if isinstance(req, Mapping):
+        req_ordered: dict[str, Any] = {}
+        for key in ("system", "tools", "model", "max_tokens"):
+            if key in req:
+                req_ordered[key] = req[key]
+        for key in sorted(req):
+            if key not in req_ordered and key != "messages":
+                req_ordered[key] = req[key]
+        if "messages" in req:
+            req_ordered["messages"] = req["messages"]
+        ordered["request"] = req_ordered
+    for key in sorted(payload):
+        if key != "request":
+            ordered[key] = payload[key]
+    return json.dumps(ordered, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
 def classifier_body(request: dict[str, Any], *, route: str, effort: str | None = None, max_tokens: int = 32000,
                     injected_wrappers: Sequence[tuple[str, str]] = (), budget_tokens: int | None = None,
                     measure: Callable[[Any], int] | None = None, out: dict[str, Any] | None = None,
                     keep_prefixes: Sequence[str] = (), envelope_budget: int | None = None,
                     envelope_measure: Callable[[Any], int] | None = None,
-                    reported_tokens: int | None = None) -> dict[str, Any]:
+                    reported_tokens: int | None = None,
+                    probe_budget_tokens: int | None = None,
+                    probe_measure: Callable[[Any], int] | None = None) -> dict[str, Any]:
     """Build the non-streaming classifier probe for ``request`` on ``route``.
 
     Media payloads are replaced by positional placeholders inside the JSON string and attached as
     real blocks afterwards (only for messages that survived elision). When ``budget_tokens`` and
     ``measure`` are supplied, the conversation is trimmed once to the executor's budget so the
-    classifier sees the same material the executor would receive. ``envelope_budget`` +
-    ``envelope_measure`` further elides the assembled envelope after a classifier ``too_long`` reply.
+    classifier sees the same material the executor would receive. ``probe_budget_tokens`` applies a
+    tighter classifier-only ceiling after slimming tool schemas, historical thinking and duplicate
+    mid-conversation system messages. ``envelope_budget`` + ``envelope_measure`` further elides the
+    assembled envelope after a classifier ``too_long`` reply.
     """
     request, hidden, originals = hide_media_data(request)
     validate_request(request)
     turn = locate_turn(request, injected_wrappers=injected_wrappers)
+    suffix_start: int | None = None
+    last_asst_ref = turn.get("last_assistant_ref")
+    if isinstance(last_asst_ref, str) and last_asst_ref.startswith("/messages/"):
+        tail_idx = last_asst_ref.split("/")[-1]
+        if tail_idx.isdigit():
+            suffix_start = int(tail_idx) + 1
 
     def assemble(trimmed: dict[str, Any], elided: list[int]) -> dict[str, Any]:
-        payload: dict[str, Any] = {"request": trimmed}
+        slimmed = slim_probe_request(trimmed, keep_suffix_from=suffix_start)
+        payload: dict[str, Any] = {"request": slimmed}
         if elided:
             payload["elided_message_indices"] = elided
         attached: list[dict[str, Any]] = []
-        for ptr, block in attachments(trimmed, originals):
+        for ptr, block in attachments(slimmed, originals):
             attached += [{"type": "text", "text": ATTACHMENT_PREFIX + ptr}, copy.deepcopy(block)]
         body: dict[str, Any] = {"model": route_alias(route), "max_tokens": max_tokens, "stream": False,
-                                "system": PROMPT,
+                                "system": [{"type": "text", "text": PROMPT, "cache_control": {"type": "ephemeral"}}],
                                 "messages": [{"role": "user", "content": [
-                                    {"type": "text", "text": encoded(payload).decode("utf-8")},
+                                    {"type": "text", "text": encode_probe_payload(payload)},
                                     {"type": "text", "text": encoded({"current_turn": turn}).decode("utf-8")},
                                     *attached,
                                     {"type": "text", "text": CLOSING}]}]}
@@ -204,14 +312,24 @@ def classifier_body(request: dict[str, Any], *, route: str, effort: str | None =
     trimmed: dict[str, Any] | None = None
     elide_meta: dict[str, Any] = {}
     if budget_tokens is None or measure is None:
-        body = assemble(copy.deepcopy(request), [])
+        trimmed = copy.deepcopy(request)
     else:
         trimmed, elided = elide_request(request, budget_tokens=budget_tokens, measure=measure,
                                         injected_wrappers=injected_wrappers, keep_prefixes=keep_prefixes,
                                         out=elide_meta)
-        body = assemble(trimmed, elided)
+    if isinstance(probe_budget_tokens, int) and not isinstance(probe_budget_tokens, bool) and probe_budget_tokens > 0:
+        slimmed_for_cap = slim_probe_request(trimmed, keep_suffix_from=suffix_start)
+        p_measure = probe_measure or (lambda obj: max(1, len(encoded(obj)) // 3))
+        if p_measure(slimmed_for_cap) > probe_budget_tokens:
+            trimmed, extra_elided = elide_request(
+                slimmed_for_cap, budget_tokens=probe_budget_tokens, measure=p_measure,
+                injected_wrappers=injected_wrappers, keep_prefixes=keep_prefixes)
+            elided = sorted(set(elided) | set(extra_elided))
+        else:
+            trimmed = slimmed_for_cap
+    body = assemble(trimmed, elided)
     if envelope_budget is not None and envelope_measure is not None:
-        cur = copy.deepcopy(trimmed) if trimmed is not None else copy.deepcopy(request)
+        cur = copy.deepcopy(trimmed)
         extra_all = sorted(set(elided))
         if isinstance(reported_tokens, int) and reported_tokens > envelope_budget:
             actual = reported_tokens

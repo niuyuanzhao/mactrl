@@ -24,11 +24,46 @@ _LOGGER = logging.getLogger(__name__)
 
 EFFORT_TIER_WORDS: tuple[str, ...] = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "auto")
 PRICING_TIER_WORDS: tuple[str, ...] = (*EFFORT_TIER_WORDS, "thinking", "agent")
-_SELECT = (
-    "SELECT model, input_cost_per_token, output_cost_per_token, "
-    "cache_read_input_token_cost, cache_creation_input_token_cost "
-    "FROM governance_model_pricing WHERE input_cost_per_token IS NOT NULL"
+_BASE_COLUMNS: tuple[str, ...] = (
+    "model",
+    "input_cost_per_token",
+    "output_cost_per_token",
+    "cache_read_input_token_cost",
+    "cache_creation_input_token_cost",
 )
+_TIER_THRESHOLDS: tuple[tuple[int, str], ...] = (
+    (100_000, "above_100k_tokens"),
+    (128_000, "above_128k_tokens"),
+    (200_000, "above_200k_tokens"),
+    (272_000, "above_272k_tokens"),
+)
+_TIER_PREFIXES: tuple[str, ...] = (
+    "input_cost_per_token",
+    "output_cost_per_token",
+    "cache_read_input_token_cost",
+    "cache_creation_input_token_cost",
+)
+_CANONICAL_PROVIDERS: frozenset[str] = frozenset({"anthropic", "openai", "gemini", "google"})
+_CLOUD_PROVIDERS: frozenset[str] = frozenset({"vertex", "bedrock", "azure"})
+
+
+def _provider_rank(provider: Any) -> int:
+    name = str(provider or "").strip().lower()
+    if name in _CANONICAL_PROVIDERS:
+        return 0
+    if name in _CLOUD_PROVIDERS:
+        return 1
+    return 2
+
+
+class PricingTier(NamedTuple):
+    """Per-token rate overrides applied when total input context exceeds ``threshold``."""
+
+    threshold: int
+    input: float | None = None
+    output: float | None = None
+    cache_read: float | None = None
+    cache_creation: float | None = None
 
 
 class PricingRate(NamedTuple):
@@ -38,6 +73,7 @@ class PricingRate(NamedTuple):
     output: float
     cache_read: float | None
     cache_creation: float | None
+    tiers: tuple[PricingTier, ...] = ()
 
 
 def pricing_candidates(
@@ -117,15 +153,57 @@ class PricingTable:
 
     def _read(self, uri: str) -> dict[str, PricingRate]:
         rows: dict[str, PricingRate] = {}
+        best_priority: dict[str, tuple[int, int]] = {}
         conn = sqlite3.connect(uri, uri=True, timeout=2.0)
         try:
-            for model, ci, co, cr, cc in conn.execute(_SELECT):
-                if not model or model in rows:
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(governance_model_pricing)")}
+            select_cols: list[str] = list(_BASE_COLUMNS)
+            provider_idx: int | None = None
+            if "provider" in cols:
+                provider_idx = len(select_cols)
+                select_cols.append("provider")
+            tier_specs: list[tuple[int, tuple[int | None, int | None, int | None, int | None]]] = []
+            for threshold, suffix in _TIER_THRESHOLDS:
+                indices: list[int | None] = []
+                for prefix in _TIER_PREFIXES:
+                    col = f"{prefix}_{suffix}"
+                    if col in cols:
+                        indices.append(len(select_cols))
+                        select_cols.append(col)
+                    else:
+                        indices.append(None)
+                if any(idx is not None for idx in indices):
+                    tier_specs.append((threshold, (indices[0], indices[1], indices[2], indices[3])))
+            query = (
+                f"SELECT {', '.join(select_cols)} "
+                "FROM governance_model_pricing WHERE input_cost_per_token IS NOT NULL"
+            )
+            for raw in conn.execute(query):
+                model, ci, co, cr, cc = raw[0], raw[1], raw[2], raw[3], raw[4]
+                if not model:
                     continue
-                rows[model] = PricingRate(
+                if provider_idx is None and model in rows:
+                    continue
+                tiers: list[PricingTier] = []
+                for threshold, (i_idx, o_idx, cr_idx, cc_idx) in tier_specs:
+                    ti = float(raw[i_idx]) if i_idx is not None and raw[i_idx] is not None else None
+                    to = float(raw[o_idx]) if o_idx is not None and raw[o_idx] is not None else None
+                    tcr = float(raw[cr_idx]) if cr_idx is not None and raw[cr_idx] is not None else None
+                    tcc = float(raw[cc_idx]) if cc_idx is not None and raw[cc_idx] is not None else None
+                    if ti is not None or to is not None or tcr is not None or tcc is not None:
+                        tiers.append(PricingTier(threshold, ti, to, tcr, tcc))
+                rate = PricingRate(
                     float(ci or 0.0), float(co or 0.0),
                     float(cr) if cr is not None else None, float(cc) if cc is not None else None,
+                    tuple(tiers),
                 )
+                if provider_idx is None:
+                    rows[model] = rate
+                else:
+                    priority = (_provider_rank(raw[provider_idx]), 0 if tiers else 1)
+                    if model not in rows or priority < best_priority[model]:
+                        rows[model] = rate
+                        best_priority[model] = priority
         finally:
             conn.close()
         return rows
@@ -167,12 +245,8 @@ class PricingTable:
     def candidates(self, model: str) -> list[str]:
         return pricing_candidates(model, aliases=self._aliases, tier_words=self._tier_words)
 
-    def compute_cost(self, usage: Mapping[str, int], model: str) -> tuple[float | None, str | None]:
-        """Return (cost_usd, priced_as) for ``usage.structured_usage`` buckets, or (None, None) when unpriced.
-
-        Cache rates fall back to the input rate when the table has no dedicated value.
-        ``priced_as`` is the price-table key that actually matched.
-        """
+    def effective_rate(self, model: str, context_tokens: int = 0) -> tuple[PricingRate | None, str | None]:
+        """Return (effective_rate, matched_key) for ``model`` at ``context_tokens``, or (None, None)."""
         table = self.rates()
         if not table:
             return None, None
@@ -180,16 +254,42 @@ class PricingTable:
             rate = table.get(key)
             if rate is None:
                 continue
-            cache_read_rate = rate.cache_read if rate.cache_read is not None else rate.input
-            cache_creation_rate = rate.cache_creation if rate.cache_creation is not None else rate.input
-            cost = (
-                usage.get("prompt", 0) * rate.input
-                + usage.get("cache_read", 0) * cache_read_rate
-                + usage.get("cache_creation", 0) * cache_creation_rate
-                + usage.get("completion", 0) * rate.output
-            )
-            return cost, key
+            applicable = [tier for tier in rate.tiers if context_tokens > tier.threshold]
+            if applicable:
+                tier = max(applicable, key=lambda item: item.threshold)
+                return PricingRate(
+                    tier.input if tier.input is not None else rate.input,
+                    tier.output if tier.output is not None else rate.output,
+                    tier.cache_read if tier.cache_read is not None else rate.cache_read,
+                    tier.cache_creation if tier.cache_creation is not None else rate.cache_creation,
+                    rate.tiers,
+                ), key
+            return rate, key
         return None, None
+
+    def compute_cost(self, usage: Mapping[str, int], model: str) -> tuple[float | None, str | None]:
+        """Return (cost_usd, priced_as) for ``usage.structured_usage`` buckets, or (None, None) when unpriced.
+
+        Cache rates fall back to the input rate when the table has no dedicated value.
+        ``priced_as`` is the price-table key that actually matched.
+        """
+        prompt = int(usage.get("prompt", 0))
+        cache_read = int(usage.get("cache_read", 0))
+        cache_creation = int(usage.get("cache_creation", 0))
+        completion = int(usage.get("completion", 0))
+        context_tokens = prompt + cache_read + cache_creation
+        eff, key = self.effective_rate(model, context_tokens)
+        if eff is None:
+            return None, None
+        cache_read_rate = eff.cache_read if eff.cache_read is not None else eff.input
+        cache_creation_rate = eff.cache_creation if eff.cache_creation is not None else eff.input
+        cost = (
+            prompt * eff.input
+            + cache_read * cache_read_rate
+            + cache_creation * cache_creation_rate
+            + completion * eff.output
+        )
+        return cost, key
 
     def status(self) -> dict[str, Any]:
         with self._lock:

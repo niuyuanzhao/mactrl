@@ -432,3 +432,130 @@ def test_runtime_compaction_bypasses_offload_and_tool_provenance() -> None:
         ]},
     )
     assert prov[0]["arg_in_history"] is True and prov[1]["arg_in_history"] is False
+
+
+def test_decision_gate_compacts_repeated_mid_system_and_large_plan_into_window() -> None:
+    # Reproduces real >1.5MB production probes with 15x identical 30KB role="system" task reminders,
+    # a 90KB plan system message, bulky tool schemas, and long thinking blocks.
+    repeated_sys = "Task reminder block: " + ("item line\n" * 3000)
+    plan_sys = "Plan file contents:\n" + ("detailed architecture note\n" * 3500)
+    big_schema = {"type": "object", "properties": {f"p{i}": {"type": "string", "description": "d" * 200} for i in range(40)}}
+    msgs: list[dict[str, Any]] = [
+        {"role": "user", "content": "Initial task specification: " + ("spec " * 2000)},
+        {"role": "system", "content": plan_sys},
+    ]
+    for step in range(15):
+        msgs.append({"role": "system", "content": repeated_sys})
+        msgs.append({"role": "assistant", "content": [
+            {"type": "thinking", "thinking": "Internal chain " * 400},
+            {"type": "text", "text": f"Completed step {step}: " + ("output " * 800)},
+        ]})
+        msgs.append({"role": "user", "content": f"Proceed after step {step}."})
+    msgs.append({"role": "assistant", "content": "All steps recorded."})
+    msgs.append({"role": "user", "content": "Summarize current progress."})
+    req = _req()
+    req["tools"] = [{"name": f"Tool{k}", "description": "Tool desc", "input_schema": big_schema} for k in range(10)]
+    req["messages"] = msgs
+
+    # Test with both a raw pre-slimmed probe (legacy shape) and a freshly built probe.
+    raw_probe = {
+        "model": "offload-classifier",
+        "system": P.PROMPT,
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": json.dumps({"request": req}, ensure_ascii=False)},
+            {"type": "text", "text": json.dumps({"current_turn": P.locate_turn(req)}, ensure_ascii=False)},
+            {"type": "text", "text": P.CLOSING},
+        ]}],
+    }
+    assert len(raw_probe["messages"][0]["content"][0]["text"]) > 800_000
+    extracted = DG.extract_decision_input(raw_probe, max_chars=200_000)
+    assert extracted is not None and len(extracted) <= 200_000
+    assert "Summarize current progress." in extracted
+
+    built_probe = P.classifier_body(req, route="offload-classifier")
+    extracted2 = DG.extract_decision_input(built_probe, max_chars=200_000)
+    assert extracted2 is not None and len(extracted2) <= 200_000
+
+
+def test_runtime_stage1_required_probe_size_guard_and_stage2_breaker(tmp_path: Path) -> None:
+    now = [100.0]
+
+    async def exercise() -> None:
+        pool = pool_mod.PreparationPool(workers=2, queued=4)
+        journal_path = tmp_path / "guards.jsonl"
+        journal = Journal(journal_path)
+        cfg = R.Config(_decl(), classifier_route="offload-classifier", offload_route="offload", human_guard=False)
+        calls: list[str] = []
+
+        async def run_keep_cls(route: str, payload: dict[str, Any], headers: dict[str, str], dialect: str, **kw: Any) -> Any:
+            calls.append(route)
+            keep_v = _verdict(decision="keep", category="reasoning", recited=[])
+            return _FakeResp(_reply(keep_v))
+
+        # 1) require_stage1_for_stage2=True skips Stage-2 when Stage-1 is enabled and returns None.
+        async def gate_none(_probe: Any, *, remaining: float = 5.0) -> None:
+            return None
+
+        h_req_s1 = RT.build_runner(
+            cfg, pool=pool, record=journal, decision_gate=gate_none,
+            policy_getter=lambda: {"enabled": True, "offload_gate": {"enabled": True}},
+            require_stage1_for_stage2=True, apply=True,
+        )
+        req = _req()
+        raw_len = len(E.encoded(req))
+        assert await h_req_s1(req, {}, raw_len, run_keep_cls, passthrough_when_kept=True) is None
+        assert calls == [], "Stage-2 must not run when Stage-1 returned None and require_stage1_for_stage2=True"
+
+        # 2) When Stage-1 policy is explicitly disabled, Stage-2 runs normally even with require_stage1_for_stage2=True.
+        h_s1_off = RT.build_runner(
+            cfg, pool=pool, record=journal, decision_gate=gate_none,
+            policy_getter=lambda: {"enabled": False, "offload_gate": {"enabled": True}},
+            require_stage1_for_stage2=True, apply=True,
+        )
+        assert await h_s1_off(req, {}, raw_len, run_keep_cls, passthrough_when_kept=True) is None
+        assert calls == ["offload-classifier"]
+        calls.clear()
+
+        # 3) max_stage2_probe_bytes skips oversized probes before calling upstream, and adopts Stage-1 fallback if eligible.
+        async def gate_pass(_probe: Any, *, remaining: float = 5.0) -> dict[str, Any]:
+            return {
+                "verdict": "pass_to_stage2", "reason": "stage1_eligible_known_information",
+                "summary": {"category": "known_information", "category_conf": 0.8, "safe_route": "offload",
+                            "safe_route_conf": 0.70, "new_judgment": 0.10, "context_ambiguous": 0.10,
+                            "parameters_fixed": 0.90},
+            }
+
+        h_size_guard = RT.build_runner(
+            cfg, pool=pool, record=journal, decision_gate=gate_pass,
+            policy_getter=lambda: {"enabled": True, "offload_gate": {"enabled": True, "stage2_fallback_enabled": False}},
+            max_stage2_probe_bytes=10, apply=True,
+        )
+        assert await h_size_guard(req, {}, raw_len, run_keep_cls, passthrough_when_kept=True) is None
+        assert calls == [], "Oversized probe must be skipped before upstream dispatch"
+
+        # 4) Stage2Breaker opens after low ROI window and recovers after cool_off_s.
+        breaker = RT.Stage2Breaker(window=3, min_hit_rate=0.2, max_consecutive_failures=5,
+                                   cool_off_s=60.0, clock=lambda: now[0])
+        h_roi = RT.build_runner(cfg, pool=pool, record=journal, stage2_breaker=breaker, apply=True)
+        for _ in range(3):
+            assert await h_roi(req, {}, raw_len, run_keep_cls, passthrough_when_kept=True) is None
+        assert len(calls) == 3 and breaker.is_open() is True and breaker.view()["reason"] == "low_roi"
+        # Fourth call skips Stage-2 while breaker is open.
+        assert await h_roi(req, {}, raw_len, run_keep_cls, passthrough_when_kept=True) is None
+        assert len(calls) == 3
+        # Advancing clock past cool_off_s closes breaker again.
+        now[0] += 61.0
+        assert breaker.is_open() is False
+        assert await h_roi(req, {}, raw_len, run_keep_cls, passthrough_when_kept=True) is None
+        assert len(calls) == 4
+
+        journal.flush(5.0)
+        journal.close(3.0)
+        pool.close()
+        rows = [json.loads(line) for line in journal_path.read_text(encoding="utf-8").splitlines()]
+        assert rows[0]["basis"] == "decision_gate:stage1_unavailable_skip_stage2"
+        assert rows[2]["basis"] == "classifier_skipped:probe_too_large"
+        assert rows[6]["basis"] == "classifier_skipped:stage2_breaker_open"
+
+    asyncio.run(exercise())
+

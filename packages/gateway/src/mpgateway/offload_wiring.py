@@ -45,9 +45,13 @@ from .shaping import REQUEST_CLASS_HEADER, header_value, session_key
 from .streams import estimate_tokens
 
 _LOGGER = logging.getLogger(__name__)
-VERSION = "offload-wiring-v1"
+VERSION = "offload-wiring-v2"
 _EXACT_TTL_S = 300.0
 _EXACT_CAP = 1024
+DEFAULT_FREE_CHANNELS: frozenset[str] = frozenset({"antigravity", "aistudio", "opencode"})
+DEFAULT_PROBE_BUDGET_TOKENS = 85_000
+DEFAULT_MAX_STAGE2_PROBE_BYTES = 450_000
+DEFAULT_HOT_CACHE_MIN_TOKENS = 100_000
 
 RunRoute = Callable[..., Awaitable[fastapi.Response]]
 CountModelFn = Callable[[str, Mapping[str, Any]], int | None]
@@ -159,6 +163,49 @@ def _declaration_from_table(table: Any) -> dict[str, Any] | None:
     return {"routes": routes, "premium_routes": list(getattr(table, "premium_routes", None) or [])}
 
 
+def _healthy_candidates_for_route(route: str | None, *, route_table: Any, health: Any,
+                                  declaration: Mapping[str, Any] | None) -> list[tuple[str, str]]:
+    """Return currently healthy ``(species, channel)`` pairs for ``route`` in dispatch order."""
+    if not route:
+        return []
+    seen: set[str] = set()
+    out: list[tuple[str, str]] = []
+
+    def add(upstream: Any, channel: str | None = None) -> None:
+        sp = _species_name(upstream)
+        if not sp or sp in seen:
+            return
+        ch = (channel or (sp.split("/", 1)[0] if "/" in sp else "")).strip().lower()
+        seen.add(sp)
+        out.append((sp, ch))
+
+    if route_table is not None and callable(getattr(route_table, "ordered", None)):
+        try:
+            is_cooling = (lambda cand: bool(health.is_cooling(cand))) if health is not None else (lambda _: False)
+            for rname, cand in route_table.ordered(route, is_cooling):
+                spec = route_table.candidate_spec(rname, cand)
+                upstream = (spec.upstream or spec.model) if spec is not None else cand
+                ch = (spec.channel if spec is not None else "") or ""
+                sp = _species_name(upstream)
+                sp_key = sp.replace("/", "-").strip("-") if sp else None
+                if health is not None and health.skip_reason(cand, channel=ch, species_key=sp_key):
+                    continue
+                add(upstream, ch)
+            return out
+        except Exception:  # noqa: BLE001
+            pass
+    for member in ((declaration or {}).get("routes") or {}).get(route) or []:
+        if isinstance(member, Mapping):
+            upstream = member.get("upstream")
+            sp = _species_name(upstream)
+            ch = sp.split("/", 1)[0].strip().lower() if "/" in sp else ""
+            cand_key = sp.replace("/", "-").strip("-")
+            if health is not None and cand_key and health.skip_reason(cand_key, channel=ch):
+                continue
+            add(upstream, ch)
+    return out
+
+
 def _active_models_for_route(route: str | None, *, route_table: Any, health: Any,
                              declaration: Mapping[str, Any] | None,
                              explicit_model: str | None = None) -> list[str]:
@@ -262,6 +309,14 @@ class OffloadWiring:
         clock: Callable[[], float] = time.monotonic,
         human_guard: bool = True,
         shadow: Callable[[dict[str, Any], bytes], None] | None = None,
+        pricing: Any = None,
+        last_primary_served: Callable[[str], tuple[float, str, str] | None] | None = None,
+        free_channels: Any = None,
+        probe_budget_tokens: int | None = DEFAULT_PROBE_BUDGET_TOKENS,
+        max_stage2_probe_bytes: int | None = DEFAULT_MAX_STAGE2_PROBE_BYTES,
+        require_stage1_for_stage2: bool = True,
+        hot_cache_min_tokens: int = DEFAULT_HOT_CACHE_MIN_TOKENS,
+        stage2_breaker: RT.Stage2Breaker | None = None,
     ) -> None:
         self._policy = policy
         self._claude_features = claude_features
@@ -292,6 +347,29 @@ class OffloadWiring:
         self._clock = clock
         self._human_guard = bool(human_guard)
         self._shadow = shadow
+        self._pricing = pricing
+        self._last_primary_served = last_primary_served
+        if free_channels is None:
+            raw_free = os.environ.get("OFFLOAD_FREE_CHANNELS", "").strip()
+            self._free_channels = (
+                frozenset(c.strip().lower() for c in raw_free.split(",") if c.strip())
+                if raw_free else DEFAULT_FREE_CHANNELS
+            )
+        else:
+            self._free_channels = frozenset(str(c).strip().lower() for c in free_channels if str(c).strip())
+        self._probe_budget_tokens = (
+            int(probe_budget_tokens)
+            if isinstance(probe_budget_tokens, int) and not isinstance(probe_budget_tokens, bool) and probe_budget_tokens > 0
+            else None
+        )
+        self._max_stage2_probe_bytes = (
+            int(max_stage2_probe_bytes)
+            if isinstance(max_stage2_probe_bytes, int) and not isinstance(max_stage2_probe_bytes, bool) and max_stage2_probe_bytes > 0
+            else None
+        )
+        self._require_stage1_for_stage2 = bool(require_stage1_for_stage2)
+        self._hot_cache_min_tokens = max(0, int(hot_cache_min_tokens))
+        self._stage2_breaker = stage2_breaker if stage2_breaker is not None else RT.Stage2Breaker(clock=clock)
 
         self._disabled = not bool(self._classifier_route)
         self._failures = 0
@@ -520,6 +598,71 @@ class OffloadWiring:
             _LOGGER.warning("offload %s failed (%d/%d: %s)", what, self._failures, self._fail_streak,
                             type(exc).__name__)
 
+    def _stage2_available(self) -> bool:
+        if not self._classifier_route:
+            return False
+        decl, table = self._resolve_declaration()
+        return bool(_healthy_candidates_for_route(
+            self._classifier_route, route_table=table, health=self._health, declaration=decl))
+
+    def _cost_gate(self, request: dict[str, Any], headers: Mapping[str, str] | None) -> str | None:
+        """Skip heavy classification when the live primary route is free or no cheaper offload target exists."""
+        decl, table = self._resolve_declaration()
+        primary_route = str(request.get("model") or "")
+        primary_healthy = _healthy_candidates_for_route(
+            primary_route, route_table=table, health=self._health, declaration=decl)
+        primary_species = ""
+        primary_channel = ""
+        if primary_healthy:
+            primary_species, primary_channel = primary_healthy[0]
+            if primary_channel in self._free_channels:
+                return "active_primary_free_channel"
+        offload_healthy = _healthy_candidates_for_route(
+            self._offload_route, route_table=table, health=self._health, declaration=decl)
+        if not offload_healthy:
+            return "offload_pool_unavailable"
+        if not primary_channel:
+            return None
+        est_tokens = max(1, estimate_tokens(request))
+        sess = session_key(headers or {}, request)
+        last_hit = self._last_primary_served(sess) if (sess and callable(self._last_primary_served)) else None
+        primary_hot = bool(last_hit and last_hit[2].strip().lower() == primary_channel)
+        eff_rate_fn = getattr(self._pricing, "effective_rate", None)
+        primary_rate = eff_rate_fn(primary_species, est_tokens)[0] if (callable(eff_rate_fn) and primary_species) else None
+        primary_hot_read = (
+            (primary_rate.cache_read if primary_rate.cache_read is not None else primary_rate.input)
+            if primary_rate is not None else None
+        )
+        for cand_species, cand_channel in offload_healthy:
+            if cand_channel != primary_channel:
+                return None
+            # Same quota channel: only worthwhile when offload cold-write is strictly cheaper than primary hot-read.
+            if callable(eff_rate_fn) and primary_hot_read is not None:
+                cand_rate = eff_rate_fn(cand_species, est_tokens)[0]
+                if cand_rate is not None:
+                    cand_cold_write = cand_rate.cache_creation if cand_rate.cache_creation is not None else cand_rate.input
+                    if cand_cold_write >= primary_hot_read:
+                        continue
+                    return None
+            if primary_hot and est_tokens >= self._hot_cache_min_tokens:
+                continue
+            return None
+        return "offload_not_cheaper_than_primary"
+
+    def _probe_budget_fn(self) -> Callable[[], int | None]:
+        offload_budget = self._budget_fn(self._offload_route)
+
+        def current() -> int | None:
+            b = offload_budget()
+            cap = self._probe_budget_tokens
+            if cap is None:
+                return b
+            if b is None:
+                return cap
+            return min(b, cap)
+
+        return current
+
     def _ensure_handler(self) -> Callable[..., Awaitable[Any]] | None:
         now = self._clock()
         if self._disabled:
@@ -553,6 +696,8 @@ class OffloadWiring:
                 accept_auxiliary_features=self._accept_auxiliary_features,
                 budget_tokens=self._budget_fn(self._offload_route),
                 fast_path_budget_tokens=self._budget_fn(fast_route) if fast_route else None,
+                probe_budget_tokens=self._probe_budget_fn(),
+                route_gate=self._cost_gate,
                 measure=self._token_measure(self._offload_route),
                 measure_for_model=self._token_measure,
                 carries_tool_result_images=self._carries_tool_result_images,
@@ -569,6 +714,10 @@ class OffloadWiring:
                 apply=self._apply,
                 shadow=self._shadow,
                 shadow_tasks=self._shadow_tasks,
+                require_stage1_for_stage2=self._require_stage1_for_stage2,
+                max_stage2_probe_bytes=self._max_stage2_probe_bytes,
+                stage2_breaker=self._stage2_breaker,
+                stage2_available=self._stage2_available,
             )
         except Exception as exc:  # noqa: BLE001
             self._failed("build", exc)
@@ -629,6 +778,9 @@ class OffloadWiring:
             "offload_route": self._offload_route,
             "classifier_route": self._classifier_route,
             "journal": self._journal.persistence_status(),
+            "stage2_breaker": self._stage2_breaker.view(),
+            "probe_budget_tokens": self._probe_budget_tokens,
+            "free_channels": sorted(self._free_channels),
             "wiring": VERSION,
         }
 

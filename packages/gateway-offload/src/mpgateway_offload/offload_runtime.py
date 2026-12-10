@@ -18,6 +18,7 @@ Streaming is routed by holding the prompt before the first upstream byte:
 from __future__ import annotations
 
 import asyncio
+import collections
 import copy
 import json
 import time
@@ -177,6 +178,72 @@ def _invoke_run_route(
         return run_route(route, payload, headers, "anthropic", **kwargs)
 
 
+class Stage2Breaker:
+    """Rolling ROI and failure circuit breaker for Stage-2 offload classification.
+
+    Pauses expensive Stage-2 calls when consecutive classifier failures accumulate or when a full
+    rolling window yields fewer than ``min_hit_rate`` offloads, while leaving Stage-1 and fast-path
+    routing active. Automatically re-closes after ``cool_off_s`` seconds.
+    """
+
+    def __init__(
+        self,
+        *,
+        window: int = 20,
+        min_hit_rate: float = 0.05,
+        max_consecutive_failures: int = 5,
+        cool_off_s: float = 300.0,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._window = max(1, int(window))
+        self._min_hit_rate = max(0.0, float(min_hit_rate))
+        self._max_failures = max(1, int(max_consecutive_failures))
+        self._cool_off_s = max(0.0, float(cool_off_s))
+        self._clock = clock
+        self._recent: collections.deque[bool] = collections.deque(maxlen=self._window)
+        self._failures = 0
+        self._cool_until = 0.0
+        self._last_reason: str | None = None
+
+    def is_open(self) -> bool:
+        now = self._clock()
+        if self._cool_until > now:
+            return True
+        if self._cool_until:
+            self._cool_until = 0.0
+            self._failures = 0
+            self._recent.clear()
+            self._last_reason = None
+        return False
+
+    def record(self, *, offloaded: bool, failed: bool = False) -> None:
+        self._recent.append(bool(offloaded))
+        if failed:
+            self._failures += 1
+        else:
+            self._failures = 0
+        if self._cool_off_s <= 0:
+            return
+        if self._failures >= self._max_failures:
+            self._cool_until = self._clock() + self._cool_off_s
+            self._last_reason = "consecutive_failures"
+        elif len(self._recent) >= self._window and (sum(self._recent) / len(self._recent)) < self._min_hit_rate:
+            self._cool_until = self._clock() + self._cool_off_s
+            self._last_reason = "low_roi"
+
+    def view(self) -> dict[str, Any]:
+        now = self._clock()
+        open_now = self._cool_until > now
+        return {
+            "state": "cooling_off" if open_now else "closed",
+            "off_for_s": max(0, round(self._cool_until - now)) if open_now else 0,
+            "reason": self._last_reason if open_now else None,
+            "consecutive_failures": self._failures,
+            "window_calls": len(self._recent),
+            "window_offloads": sum(self._recent),
+        }
+
+
 def build_runner(
     config: R.Config,
     *,
@@ -190,6 +257,11 @@ def build_runner(
     shadow: Callable[[dict[str, Any], bytes], None] | None = None,
     trace_metadata: Callable[[], Mapping[str, Any]] | None = None,
     shadow_tasks: set[asyncio.Task[Any]] | None = None,
+    require_stage1_for_stage2: bool = False,
+    max_stage2_probe_bytes: int | None = None,
+    min_stage2_remaining_s: float = 4.0,
+    stage2_breaker: Stage2Breaker | None = None,
+    stage2_available: Callable[[], bool] | None = None,
 ) -> Callable[..., Awaitable[Any]]:
     """Return an async ``handle(payload, headers, body_bytes, run_route, *, is_disconnected=None, passthrough_when_kept=False)``."""
     if not isinstance(hold_budget_s, (int, float)) or isinstance(hold_budget_s, bool) or hold_budget_s <= 0:
@@ -301,77 +373,115 @@ def build_runner(
                     finally:
                         timings["decision_gate"] = time.monotonic() - gate_started
                 pool_mod.require_time(deadline)
+                def gate_handoff(reason: str, summary: Any) -> dict[str, Any]:
+                    try:
+                        return R._handoff(
+                            body, snapshot, "decision_gate:" + reason,
+                            budget_tokens=step.get("budget_tokens", R.UNSET),
+                            source=step.get("source"), decision_gate=summary)
+                    except Invalid as h_exc:
+                        return R._keep(
+                            body, "handoff_unsafe:" + str(h_exc), source=step.get("source"),
+                            error=str(h_exc), decision_gate=summary)
+
                 if isinstance(gate_meta, dict) and gate_meta.get("verdict") == "keep":
                     decision = R._keep(
                         body, "decision_gate:" + str(gate_meta.get("reason") or "keep"),
                         source=step.get("source"),
                         decision_gate=gate_meta.get("summary") or {"reason": gate_meta.get("reason")})
                 elif isinstance(gate_meta, dict) and gate_meta.get("verdict") == "offload":
-                    def direct_handoff() -> dict[str, Any]:
-                        gate_summary = gate_meta.get("summary") or {"reason": gate_meta.get("reason")}
-                        try:
-                            return R._handoff(
-                                body, snapshot, "decision_gate:" + str(gate_meta.get("reason") or "offload"),
-                                budget_tokens=step.get("budget_tokens", R.UNSET),
-                                source=step.get("source"), decision_gate=gate_summary)
-                        except Invalid as h_exc:
-                            return R._keep(
-                                body, "handoff_unsafe:" + str(h_exc), source=step.get("source"),
-                                error=str(h_exc), decision_gate=gate_summary)
-
+                    gate_summary = gate_meta.get("summary") or {"reason": gate_meta.get("reason")}
                     resolve_started = time.monotonic()
                     try:
-                        decision = await run_before(direct_handoff)
+                        decision = await run_before(
+                            gate_handoff, str(gate_meta.get("reason") or "offload"), gate_summary)
                     finally:
                         timings["resolve"] = time.monotonic() - resolve_started
                 else:
+                    pol = policy_getter() if callable(policy_getter) else None
+                    og_cfg = (pol.get("offload_gate") or {}) if isinstance(pol, Mapping) else {}
+                    s1_enabled = (True if not isinstance(pol, Mapping)
+                                  else (bool(pol.get("enabled", True)) and bool(og_cfg.get("enabled", True))))
+                    req_s1 = bool(og_cfg.get("require_stage1_for_stage2", require_stage1_for_stage2))
+                    s1_passed = isinstance(gate_meta, dict) and gate_meta.get("verdict") == "pass_to_stage2"
                     remaining_s = deadline - time.monotonic()
-                    if remaining_s <= 0:
+                    skip_stage2_basis: str | None = None
+                    if callable(decision_gate) and s1_enabled and req_s1 and not s1_passed:
+                        skip_stage2_basis = "decision_gate:stage1_unavailable_skip_stage2"
+                    elif stage2_breaker is not None and stage2_breaker.is_open():
+                        skip_stage2_basis = "classifier_skipped:stage2_breaker_open"
+                    elif callable(stage2_available) and not stage2_available():
+                        skip_stage2_basis = "classifier_skipped:classifier_pool_unavailable"
+                    elif remaining_s <= 0:
                         raise pool_mod.WorkExpired()
-                    classify_started = time.monotonic()
-                    try:
-                        probe_resp = await asyncio.wait_for(
-                            call_route(str(snapshot.classifier_route), step["probe"], internal=True,
-                                       enforce_deadline=True),
-                            timeout=remaining_s)
-                        pool_mod.require_time(deadline)
-                        status = getattr(probe_resp, "status_code", None)
-                        if status == 400 and _route_error(probe_resp) == "too_long":
-                            limit, reported = _too_long_numbers(probe_resp)
-                            redo = None
-                            if limit is not None and time.monotonic() < deadline:
-                                redo = await run_before(
-                                    lambda: R.retrim_probe(body, snapshot, step, limit=limit,
-                                                           reported_tokens=reported))
-                            if redo is not None:
-                                probe_new, meta_new = redo
-                                step["probe"] = probe_new
-                                step["elided"] = list(meta_new.get("elided") or [])
-                                elided = len(step["elided"])
-                                for key in ("images_hidden", "documents_hidden", "attached"):
-                                    step[key] = meta_new.get(key) or 0
-                                remaining_s = deadline - time.monotonic()
-                                if remaining_s <= 0:
-                                    raise pool_mod.WorkExpired()
-                                probe_resp = await asyncio.wait_for(
-                                    call_route(str(snapshot.classifier_route), probe_new, internal=True,
-                                               enforce_deadline=True),
-                                    timeout=remaining_s)
-                                pool_mod.require_time(deadline)
-                                status = getattr(probe_resp, "status_code", None)
-                    finally:
-                        timings["classify"] = time.monotonic() - classify_started
-                    if status != 200:
-                        raise Invalid("classifier_http_" + str(status))
-                    answer_bytes = await _response_body_bytes(probe_resp)
-                    resolve_started = time.monotonic()
-                    try:
-                        decision = await run_before(finish, body, snapshot, step, answer_bytes)
-                    finally:
-                        timings["resolve"] = time.monotonic() - resolve_started
-                    if isinstance(gate_meta, dict) and gate_meta.get("summary"):
-                        decision["decision_gate"] = gate_meta["summary"]
+                    elif remaining_s < float(min_stage2_remaining_s):
+                        skip_stage2_basis = "classifier_skipped:low_hold_budget"
+                    elif (isinstance(max_stage2_probe_bytes, int) and max_stage2_probe_bytes > 0
+                          and len(encoded(step["probe"])) > max_stage2_probe_bytes):
+                        skip_stage2_basis = "classifier_skipped:probe_too_large"
+
+                    if skip_stage2_basis is not None:
+                        fb = (_DG.evaluate_stage2_fallback(gate_meta, policy=pol)
+                              if s1_passed and time.monotonic() < deadline else None)
+                        if fb is not None:
+                            resolve_started = time.monotonic()
+                            try:
+                                decision = await run_before(gate_handoff, fb["reason"], fb["summary"])
+                            finally:
+                                timings["resolve"] += time.monotonic() - resolve_started
+                        else:
+                            decision = R._keep(body, skip_stage2_basis, source=step.get("source"))
+                            if isinstance(gate_meta, dict) and gate_meta.get("summary"):
+                                decision["decision_gate"] = gate_meta["summary"]
+                    else:
+                        classify_started = time.monotonic()
+                        try:
+                            probe_resp = await asyncio.wait_for(
+                                call_route(str(snapshot.classifier_route), step["probe"], internal=True,
+                                           enforce_deadline=True),
+                                timeout=remaining_s)
+                            pool_mod.require_time(deadline)
+                            status = getattr(probe_resp, "status_code", None)
+                            if status == 400 and _route_error(probe_resp) == "too_long":
+                                limit, reported = _too_long_numbers(probe_resp)
+                                redo = None
+                                if limit is not None and time.monotonic() < deadline:
+                                    redo = await run_before(
+                                        lambda: R.retrim_probe(body, snapshot, step, limit=limit,
+                                                               reported_tokens=reported))
+                                if redo is not None:
+                                    probe_new, meta_new = redo
+                                    step["probe"] = probe_new
+                                    step["elided"] = list(meta_new.get("elided") or [])
+                                    elided = len(step["elided"])
+                                    for key in ("images_hidden", "documents_hidden", "attached"):
+                                        step[key] = meta_new.get(key) or 0
+                                    remaining_s = deadline - time.monotonic()
+                                    if remaining_s <= 0:
+                                        raise pool_mod.WorkExpired()
+                                    probe_resp = await asyncio.wait_for(
+                                        call_route(str(snapshot.classifier_route), probe_new, internal=True,
+                                                   enforce_deadline=True),
+                                        timeout=remaining_s)
+                                    pool_mod.require_time(deadline)
+                                    status = getattr(probe_resp, "status_code", None)
+                        finally:
+                            timings["classify"] = time.monotonic() - classify_started
+                        if status != 200:
+                            raise Invalid("classifier_http_" + str(status))
+                        answer_bytes = await _response_body_bytes(probe_resp)
+                        resolve_started = time.monotonic()
+                        try:
+                            decision = await run_before(finish, body, snapshot, step, answer_bytes)
+                        finally:
+                            timings["resolve"] = time.monotonic() - resolve_started
+                        if stage2_breaker is not None:
+                            stage2_breaker.record(offloaded=(decision.get("action") == "offload"), failed=False)
+                        if isinstance(gate_meta, dict) and gate_meta.get("summary"):
+                            decision["decision_gate"] = gate_meta["summary"]
             except TimeoutError:
+                if stage2_breaker is not None:
+                    stage2_breaker.record(offloaded=False, failed=True)
                 decision = R.classifier_failed(body, source=step["source"], error="hold_budget_exhausted")
                 if isinstance(gate_meta, dict) and gate_meta.get("summary"):
                     decision["decision_gate"] = gate_meta["summary"]
@@ -382,25 +492,16 @@ def build_runner(
             except ClientDisconnect:
                 raise
             except Exception as exc:  # noqa: BLE001
+                if stage2_breaker is not None:
+                    stage2_breaker.record(offloaded=False, failed=True)
                 err_code = str(exc) if isinstance(exc, Invalid) and str(exc) else type(exc).__name__
                 pol = policy_getter() if callable(policy_getter) else None
                 fb = (_DG.evaluate_stage2_fallback(gate_meta, policy=pol)
                       if time.monotonic() < deadline else None)
                 if fb is not None:
-                    def fallback_handoff() -> dict[str, Any]:
-                        try:
-                            return R._handoff(
-                                body, snapshot, "decision_gate:" + fb["reason"],
-                                budget_tokens=step.get("budget_tokens", R.UNSET),
-                                source=step.get("source"), decision_gate=fb["summary"])
-                        except Invalid as h_exc:
-                            return R._keep(
-                                body, "handoff_unsafe:" + str(h_exc), source=step.get("source"),
-                                error=str(h_exc), decision_gate=fb["summary"])
-
                     resolve_started = time.monotonic()
                     try:
-                        decision = await run_before(fallback_handoff)
+                        decision = await run_before(gate_handoff, fb["reason"], fb["summary"])
                     except pool_mod.WorkExpired:
                         decision = R.classifier_failed(body, source=step["source"], error="hold_budget_exhausted")
                         if isinstance(gate_meta, dict) and gate_meta.get("summary"):

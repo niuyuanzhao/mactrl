@@ -617,3 +617,124 @@ def test_cross_dialect_streams_are_translated_event_by_event(tmp_path: Path) -> 
     assert b'"prompt_tokens":7' in chat and b'"cached_tokens":2' in chat
     assert "response.output_text.delta" in responses and "response.function_call_arguments.done" in responses
     assert "response.completed" in responses.rstrip().split("\n")[-1]
+
+
+def test_in_flight_cancellation_logs_cancelled_row_emits_perf_and_releases_gate(tmp_path: Path) -> None:
+    from mpgateway.bifrost_logs import BifrostLogRecord, bifrost_log_row
+    from mpgateway.routing import InboundRequest
+
+    class LogSink:
+        def __init__(self) -> None:
+            self.records: list[dict] = []
+
+        def submit(self, record: dict) -> bool:
+            self.records.append(dict(record))
+            return True
+
+    class PerfSink:
+        def __init__(self) -> None:
+            self.events: list = []
+
+        def enqueue(self, event) -> None:
+            self.events.append(event)
+
+    aistudio_routes = """\
+routes:
+  classifier:
+    - upstream: aistudio/flash-lite
+      provider: gemini
+"""
+    entered = asyncio.Event()
+
+    async def stall(_req):
+        entered.set()
+        await asyncio.sleep(10)
+        yield b""
+
+    log_sink = LogSink()
+    perf_sink = PerfSink()
+    transport = FakeTransport(stall)
+    app = build(tmp_path, transport, routes=aistudio_routes, log_sink=log_sink)
+    runner = app.state.runner
+    runner.telemetry = perf_sink
+
+    async def go() -> None:
+        req = InboundRequest(
+            path="/v1/messages",
+            payload=prompt("classifier"),
+            headers={},
+            body_bytes=64,
+            client_model="classifier",
+            routing_model="classifier",
+            stream=False,
+            internal_classifier=True,
+        )
+        with pytest.raises((TimeoutError, asyncio.TimeoutError)):
+            await asyncio.wait_for(runner.run(req), timeout=0.05)
+
+    run(go())
+    assert entered.is_set()
+    assert runner.source_gate.status(0.0)["inflight"] == {}, "source_gate slot must be released on cancellation"
+
+    assert len(log_sink.records) == 1
+    rec = log_sink.records[0]
+    assert rec["status"] == "cancelled"
+    assert rec["error_details"] == "request_cancelled_in_flight"
+    assert rec["stream"] is False
+    assert rec["upstream_model"] == "aistudio-flash-lite"
+    assert rec["upstream_model_id"] == "aistudio/flash-lite"
+    assert rec["_log_upstream"] == "aistudio/flash-lite"
+    assert rec["_log_path"] == "/v1/messages"
+    assert rec.get("cost") is None
+    assert rec["metadata"]["cancelled_in_flight"] is True
+    assert isinstance(rec["metadata"]["estimated_input_tokens"], int) and rec["metadata"]["estimated_input_tokens"] > 0
+    assert isinstance(rec["metadata"]["elapsed_ms"], float) and rec["metadata"]["elapsed_ms"] >= 0.0
+    # Log row must serialize cleanly with cost left None (not fabricated).
+    parsed = BifrostLogRecord.from_legacy(rec)
+    assert parsed.cost is None and "cost" in parsed.model_fields_set
+    assert bifrost_log_row(parsed)[9] == "cancelled"
+
+    by_kind = {ev.kind: ev for ev in perf_sink.events}
+    assert set(by_kind) == {"attempt", "request"}
+    assert by_kind["attempt"].status == "cancelled" and by_kind["attempt"].http_status == 499
+    assert by_kind["request"].status == "cancelled" and by_kind["request"].http_status == 499
+
+
+def test_last_primary_served_tracks_main_sessions_without_ledger_and_expires(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mpgateway.shaping import session_key
+
+    ok = (200, sse(message_events({"type": "text", "text": "hi"})))
+    transport = FakeTransport(ok, ok)
+    app = build(tmp_path, transport)
+    runner = app.state.runner
+    runner.ledger = None
+
+    headers_main = {"x-claude-code-request-class": "main", "x-claude-code-session-id": "sess-main"}
+    headers_aux = {"x-claude-code-request-class": "auxiliary", "x-claude-code-session-id": "sess-aux"}
+    sid_main = session_key(headers_main, prompt())
+    sid_aux = session_key(headers_aux, prompt())
+    assert sid_main and sid_aux
+
+    async def go():
+        async with client(app) as c:
+            r1 = await c.post("/v1/messages", json=prompt(stream=True), headers=headers_main)
+            r2 = await c.post("/v1/messages", json=prompt(stream=False), headers=headers_aux)
+            return r1, r2
+
+    r1, r2 = run(go())
+    assert r1.status_code == 200 and r2.status_code == 200
+
+    hit = runner.last_primary_served(sid_main)
+    assert hit is not None
+    ts, species, channel = hit
+    assert isinstance(ts, float) and species == "claude-api/alpha-1" and channel == "claude-api"
+    assert runner.last_primary_served(sid_aux) is None, "non-main requests must not populate primary hit cache"
+    assert runner.last_primary_served("") is None
+
+    # Expiry check via monotonic clock advancement.
+    monkeypatch.setattr("mpgateway.routing.time.monotonic", lambda: ts + 301.0)
+    assert runner.last_primary_served(sid_main, ttl_s=300.0) is None
+    assert runner.last_primary_served(sid_main, ttl_s=400.0) == hit
+

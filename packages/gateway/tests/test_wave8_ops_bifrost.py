@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 from mpgateway import bifrost_logs
 from mpgateway.bifrost_logs import COLUMNS, BifrostLogRecord, BifrostLogSink, bifrost_log_row, priced
-from mpgateway.pricing import PricingTable, pricing_candidates
+from mpgateway.pricing import PricingRate, PricingTable, PricingTier, pricing_candidates
 from mpgateway.usage import structured_usage
 
 NOW = dt.datetime(2026, 12, 5, tzinfo=dt.timezone.utc)
@@ -87,6 +87,160 @@ def test_pricing_refresh_sees_wal_rows_honours_floor_and_keeps_last_good(tmp_pat
     clock[0] += 61
     assert table.refresh() is False and table.status()["last_error"] is not None
     assert set(table.rates()) == {"model-a", "model-b"}
+
+
+def _tiered_pricing_db(path: Path, rows: list[dict[str, Any]]) -> None:
+    cols = [
+        "model",
+        "provider",
+        "input_cost_per_token",
+        "output_cost_per_token",
+        "cache_read_input_token_cost",
+        "cache_creation_input_token_cost",
+        "input_cost_per_token_above_100k_tokens",
+        "output_cost_per_token_above_100k_tokens",
+        "cache_read_input_token_cost_above_100k_tokens",
+        "cache_creation_input_token_cost_above_100k_tokens",
+        "input_cost_per_token_above_200k_tokens",
+        "output_cost_per_token_above_200k_tokens",
+        "cache_read_input_token_cost_above_200k_tokens",
+        "cache_creation_input_token_cost_above_200k_tokens",
+        "input_cost_per_token_above_272k_tokens",
+        "output_cost_per_token_above_272k_tokens",
+        "cache_read_input_token_cost_above_272k_tokens",
+        "cache_creation_input_token_cost_above_272k_tokens",
+    ]
+    ddl = ", ".join(f"{c} TEXT" if c in ("model", "provider") else f"{c} REAL" for c in cols)
+    conn = sqlite3.connect(path)
+    conn.execute(f"CREATE TABLE governance_model_pricing ({ddl})")
+    placeholders = ", ".join(["?"] * len(cols))
+    conn.executemany(
+        f"INSERT INTO governance_model_pricing VALUES ({placeholders})",
+        [tuple(row.get(c) for c in cols) for row in rows],
+    )
+    conn.commit()
+    conn.close()
+
+
+def test_pricing_tiers_above_100k_and_272k_with_canonical_provider_preference(tmp_path: Path) -> None:
+    db = tmp_path / "tiered.db"
+    _tiered_pricing_db(db, [
+        # Non-canonical provider listed first with no tiers; canonical anthropic row listed second with 5x >100k tier.
+        {
+            "model": "claude-haiku-5-5", "provider": "opencode-zen",
+            "input_cost_per_token": 1e-6, "output_cost_per_token": 5e-6,
+            "cache_read_input_token_cost": 1e-7, "cache_creation_input_token_cost": 1.25e-6,
+        },
+        {
+            "model": "claude-haiku-5-5", "provider": "anthropic",
+            "input_cost_per_token": 1e-6, "output_cost_per_token": 5e-6,
+            "cache_read_input_token_cost": 1e-7, "cache_creation_input_token_cost": 1.25e-6,
+            "input_cost_per_token_above_100k_tokens": 5e-6,
+            "output_cost_per_token_above_100k_tokens": 25e-6,
+            "cache_read_input_token_cost_above_100k_tokens": 5e-7,
+            "cache_creation_input_token_cost_above_100k_tokens": 6.25e-6,
+        },
+        # Non-canonical provider listed first with no tiers; cloud azure row has 2x >272k tier.
+        {
+            "model": "gpt-5.6-luna", "provider": "aihubmix",
+            "input_cost_per_token": 2e-6, "output_cost_per_token": 8e-6,
+            "cache_read_input_token_cost": 2e-7, "cache_creation_input_token_cost": None,
+        },
+        {
+            "model": "gpt-5.6-luna", "provider": "azure",
+            "input_cost_per_token": 2e-6, "output_cost_per_token": 8e-6,
+            "cache_read_input_token_cost": 2e-7, "cache_creation_input_token_cost": None,
+            "input_cost_per_token_above_272k_tokens": 4e-6,
+            "output_cost_per_token_above_272k_tokens": 16e-6,
+            "cache_read_input_token_cost_above_272k_tokens": 4e-7,
+        },
+        # Multi-tier model: both >100k and >200k; highest matching threshold wins.
+        {
+            "model": "claude-multi", "provider": "anthropic",
+            "input_cost_per_token": 3e-6, "output_cost_per_token": 15e-6,
+            "cache_read_input_token_cost": 3e-7, "cache_creation_input_token_cost": 3.75e-6,
+            "input_cost_per_token_above_100k_tokens": 6e-6,
+            "output_cost_per_token_above_100k_tokens": 22.5e-6,
+            "input_cost_per_token_above_200k_tokens": 9e-6,
+            "output_cost_per_token_above_200k_tokens": 30e-6,
+            "cache_read_input_token_cost_above_200k_tokens": 9e-7,
+        },
+    ])
+    table = PricingTable(db)
+    assert table.refresh() is True
+
+    # 50k context stays on base rate; 150k context (sum of prompt + cache_read + cache_creation) steps up 5x.
+    base_eff, base_key = table.effective_rate("claude-api/claude-haiku-5-5", 50_000)
+    assert base_key == "claude-haiku-5-5" and isinstance(base_eff, PricingRate)
+    assert (base_eff.input, base_eff.output, base_eff.cache_read, base_eff.cache_creation) == (
+        1e-6, 5e-6, 1e-7, 1.25e-6)
+    assert base_eff.tiers == (PricingTier(100_000, 5e-6, 25e-6, 5e-7, 6.25e-6),)
+
+    high_eff, high_key = table.effective_rate("claude-api/claude-haiku-5-5", 150_000)
+    assert high_key == "claude-haiku-5-5" and high_eff is not None
+    assert (high_eff.input, high_eff.output, high_eff.cache_read, high_eff.cache_creation) == (
+        5e-6, 25e-6, 5e-7, 6.25e-6)
+    assert high_eff.tiers == base_eff.tiers
+
+    # Boundary: exactly 100,000 stays on base tier (strict > threshold).
+    at_boundary, _ = table.effective_rate("claude-haiku-5-5", 100_000)
+    assert at_boundary is not None and at_boundary.input == 1e-6
+
+    low_usage = {"prompt": 10_000, "cache_read": 35_000, "cache_creation": 5_000, "completion": 1_000}
+    low_cost, key = table.compute_cost(low_usage, "claude-haiku-5-5")
+    assert key == "claude-haiku-5-5"
+    assert low_cost == pytest.approx(10_000 * 1e-6 + 35_000 * 1e-7 + 5_000 * 1.25e-6 + 1_000 * 5e-6)
+
+    high_usage = {"prompt": 20_000, "cache_read": 120_000, "cache_creation": 10_000, "completion": 1_000}
+    high_cost, key = table.compute_cost(high_usage, "claude-haiku-5-5")
+    assert key == "claude-haiku-5-5"
+    assert high_cost == pytest.approx(20_000 * 5e-6 + 120_000 * 5e-7 + 10_000 * 6.25e-6 + 1_000 * 25e-6)
+
+    # 272k tier: azure (rank 1) beats aihubmix (rank 2); 200k uses base, 300k uses 2x tier with cache_creation -> eff.input.
+    luna_200, _ = table.compute_cost({"prompt": 50_000, "cache_read": 150_000, "cache_creation": 0, "completion": 500},
+                                     "codex/gpt-5.6-luna")
+    assert luna_200 == pytest.approx(50_000 * 2e-6 + 150_000 * 2e-7 + 500 * 8e-6)
+    luna_300, _ = table.compute_cost({"prompt": 50_000, "cache_read": 240_000, "cache_creation": 10_000, "completion": 500},
+                                     "codex/gpt-5.6-luna")
+    assert luna_300 == pytest.approx(50_000 * 4e-6 + 240_000 * 4e-7 + 10_000 * 4e-6 + 500 * 16e-6)
+
+    # Multi-tier: 150k picks >100k (inheriting base cache rates); 250k picks >200k (inheriting base cache_creation).
+    mid_eff, _ = table.effective_rate("claude-multi", 150_000)
+    assert mid_eff is not None and (mid_eff.input, mid_eff.output, mid_eff.cache_read, mid_eff.cache_creation) == (
+        6e-6, 22.5e-6, 3e-7, 3.75e-6)
+    top_eff, _ = table.effective_rate("claude-multi", 250_000)
+    assert top_eff is not None and (top_eff.input, top_eff.output, top_eff.cache_read, top_eff.cache_creation) == (
+        9e-6, 30e-6, 9e-7, 3.75e-6)
+    assert table.effective_rate("no-such-model", 500_000) == (None, None)
+
+
+def test_pricing_same_provider_rank_prefers_tiered_row_and_keeps_first_tie(tmp_path: Path) -> None:
+    db = tmp_path / "ties.db"
+    _tiered_pricing_db(db, [
+        # Same provider rank (both canonical), second has tiers -> second wins.
+        {
+            "model": "model-tiered", "provider": "openai",
+            "input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6,
+        },
+        {
+            "model": "model-tiered", "provider": "openai",
+            "input_cost_per_token": 1.5e-6, "output_cost_per_token": 3e-6,
+            "input_cost_per_token_above_100k_tokens": 3e-6,
+        },
+        # Equal rank and both untiered -> first row wins.
+        {
+            "model": "model-first", "provider": "openai",
+            "input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6,
+        },
+        {
+            "model": "model-first", "provider": "anthropic",
+            "input_cost_per_token": 9e-6, "output_cost_per_token": 9e-6,
+        },
+    ])
+    table = PricingTable(db)
+    assert table.refresh() is True
+    assert table.rates()["model-tiered"].input == 1.5e-6 and len(table.rates()["model-tiered"].tiers) == 1
+    assert table.rates()["model-first"].input == 1e-6
 
 
 def _legacy_record(**extra: Any) -> dict[str, Any]:

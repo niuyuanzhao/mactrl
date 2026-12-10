@@ -277,6 +277,7 @@ class RouteRunner:
         self._agy_blocked: dict[str, float] = {}
         self._agy_fail_closed_skips = 0
         self._last_agy_fail_closed: dict[str, Any] | None = None
+        self._last_primary_hit: dict[str, tuple[float, str, str]] = {}
 
     # -- configuration views -------------------------------------------------------------
     def compaction_config(self) -> dict[str, Any]:
@@ -998,9 +999,33 @@ class RouteRunner:
         record["metadata"]["route_failure_classification"] = classification
         self._dispatch_log(state, record)
 
+    def _record_primary_hit(self, session: str, candidate: CandidateSpec) -> None:
+        now = time.monotonic()
+        species = species_of(candidate.upstream or candidate.model) or candidate.model
+        self._last_primary_hit[session] = (now, species, candidate.channel)
+        if len(self._last_primary_hit) > 512:
+            cutoff = now - 300.0
+            expired = [key for key, (ts, _, _) in self._last_primary_hit.items() if ts < cutoff]
+            for key in expired:
+                self._last_primary_hit.pop(key, None)
+            while len(self._last_primary_hit) > 512:
+                oldest = min(self._last_primary_hit, key=lambda key: self._last_primary_hit[key][0])
+                self._last_primary_hit.pop(oldest, None)
+
+    def last_primary_served(self, session: str, *, ttl_s: float = 300.0) -> tuple[float, str, str] | None:
+        """Return ``(monotonic_ts, upstream_species, channel)`` for a recently served main-class session."""
+        if not session:
+            return None
+        hit = self._last_primary_hit.get(session)
+        if hit is None or time.monotonic() - hit[0] > ttl_s:
+            return None
+        return hit
+
     def _ledger_success(self, state: _RunState, usage: Mapping[str, Any], candidate: CandidateSpec,
                         session: str | None) -> None:
         request = state.request
+        if session and request.request_class == "main":
+            self._record_primary_hit(session, candidate)
         if self.ledger is None or not session:
             return
         if request.request_class == "compaction":
@@ -1382,6 +1407,34 @@ class RouteRunner:
                         last_content=t.get("last_content_at"), terminal_at=t.get("terminal_at"),
                         mode=mode, transport=transport_lbl, upstream_stream=upstream_stream)
 
+    def _finish_attempt_cancelled(self, state: _RunState, candidate: CandidateSpec, *,
+                                  shaped: Mapping[str, Any] | None = None,
+                                  started_leg: float | None = None, attempt_no: int | None = None,
+                                  mode: str = "aggregate", transport: str | None = None,
+                                  upstream_stream: bool = True) -> None:
+        leg_start = started_leg if started_leg is not None else state.started
+        transport_lbl = transport if transport is not None else self._transport_label(candidate)
+        self._emit_perf(state, kind="attempt", status="cancelled", candidate=candidate, http_status=499,
+                        started=leg_start, mode=mode, transport=transport_lbl,
+                        attempt_no=attempt_no or state.slots_used, upstream_stream=upstream_stream)
+        self._emit_perf(state, kind="request", status="cancelled", candidate=candidate, http_status=499,
+                        started=state.started, mode=mode, transport=transport_lbl,
+                        upstream_stream=upstream_stream)
+        upstream_id = candidate.upstream or candidate.model
+        record = self._log_record(state)
+        record.update(
+            status="cancelled", error_details="request_cancelled_in_flight", stream=state.request.stream,
+            upstream_model=candidate.id, upstream_model_id=upstream_id, _log_upstream=upstream_id,
+            _log_request=state.request.client_payload or state.request.payload, _log_path=state.request.path,
+            cost=None,
+        )
+        record["metadata"].update({
+            "cancelled_in_flight": True,
+            "estimated_input_tokens": estimate_tokens(shaped) if shaped is not None else None,
+            "elapsed_ms": round(max(0.0, (time.monotonic() - leg_start) * 1000.0), 1),
+        })
+        self._dispatch_log(state, record)
+
     # -- the loop ----------------------------------------------------------------------
     def _species_key_for(self, table: RouteTable, candidate: str) -> str | None:
         resolved = table.resolve(candidate)
@@ -1614,6 +1667,13 @@ class RouteRunner:
                     try:
                         message = await self._search_call(candidate, shaped, model=model, kind=search_kind or "web_search",
                                                           request=request, cache=cache, route_name=route_name)
+                    except asyncio.CancelledError:
+                        self._finish_attempt_cancelled(
+                            state, call_candidate, shaped=shaped, started_leg=attempt_started,
+                            attempt_no=attempt_no, mode="search_takeover", transport="native",
+                            upstream_stream=False,
+                        )
+                        raise
                     except CandidateFailure as exc:
                         if exc.failure.local_code in _LOCAL_CANDIDATE_SKIPS:
                             self._note_local_skip(state, candidate, exc.failure)
@@ -1647,12 +1707,19 @@ class RouteRunner:
                         stream = await self._open(call_candidate, shaped, headers, route_name=route_name,
                                                   binding=harness_binding, original=None if native_search else candidate_body,
                                                   content_deadline=content_deadline, force_stream=True)
-                        peek = await peek_until_commit(
-                            stream, peek_seconds=self.settings.live_peek_seconds,
-                            peek_bytes=self.settings.live_peek_bytes, content_deadline=content_deadline,
-                            detect_refusal=candidate.native_claude and not subscription_review,
-                            require_text=single_turn,
-                        )
+                        try:
+                            peek = await peek_until_commit(
+                                stream, peek_seconds=self.settings.live_peek_seconds,
+                                peek_bytes=self.settings.live_peek_bytes, content_deadline=content_deadline,
+                                detect_refusal=candidate.native_claude and not subscription_review,
+                                require_text=single_turn,
+                            )
+                        except asyncio.CancelledError:
+                            try:
+                                await stream.aclose()
+                            except Exception:
+                                pass
+                            raise
                         if peek.failure is not None:
                             await stream.aclose()
                             if peek.failure.local_code == REASONING_REFUSAL_CODE:
@@ -1709,6 +1776,13 @@ class RouteRunner:
                         )
                         if safeguard_updates is not None:
                             safeguard_updates.extend(agg_meta.get("safeguard_updates") or [])
+                except asyncio.CancelledError:
+                    self._finish_attempt_cancelled(
+                        state, call_candidate, shaped=shaped, started_leg=attempt_started,
+                        attempt_no=attempt_no, mode="live" if live else "aggregate",
+                        upstream_stream=force_stream,
+                    )
+                    raise
                 except CandidateFailure as exc:
                     failure = exc.failure
                     if failure.local_code in _LOCAL_CANDIDATE_SKIPS:
@@ -1721,12 +1795,19 @@ class RouteRunner:
                             if live:
                                 stream = await self._open(call_candidate, lifted, headers, route_name=route_name,
                                                           content_deadline=content_deadline, force_stream=True)
-                                peek = await peek_until_commit(
-                                    stream, peek_seconds=self.settings.live_peek_seconds,
-                                    peek_bytes=self.settings.live_peek_bytes, content_deadline=content_deadline,
-                                    detect_refusal=candidate.native_claude and not subscription_review,
-                                    require_text=single_turn,
-                                )
+                                try:
+                                    peek = await peek_until_commit(
+                                        stream, peek_seconds=self.settings.live_peek_seconds,
+                                        peek_bytes=self.settings.live_peek_bytes, content_deadline=content_deadline,
+                                        detect_refusal=candidate.native_claude and not subscription_review,
+                                        require_text=single_turn,
+                                    )
+                                except asyncio.CancelledError:
+                                    try:
+                                        await stream.aclose()
+                                    except Exception:
+                                        pass
+                                    raise
                                 if peek.failure is not None:
                                     await stream.aclose()
                                     if peek.failure.local_code == REASONING_REFUSAL_CODE:
@@ -1749,6 +1830,13 @@ class RouteRunner:
                             if safeguard_updates is not None:
                                 safeguard_updates.clear()
                                 safeguard_updates.extend(agg_meta.get("safeguard_updates") or [])
+                        except asyncio.CancelledError:
+                            self._finish_attempt_cancelled(
+                                state, call_candidate, shaped=lifted, started_leg=attempt_started,
+                                attempt_no=attempt_no, mode="live" if live else "aggregate",
+                                upstream_stream=force_stream,
+                            )
+                            raise
                         except CandidateFailure as retry_exc:
                             failure = retry_exc.failure
                         else:

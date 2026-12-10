@@ -45,6 +45,8 @@ class Config:
         human_guard: bool = True,
         classifier_measure: Callable[[Any], int] | None = None,
         measure_for_model: Callable[[str], Callable[[Any], int] | None] | None = None,
+        probe_budget_tokens: int | Callable[[], int | None] | None = None,
+        route_gate: Callable[[dict[str, Any], Mapping[str, str] | None], str | None] | None = None,
     ) -> None:
         targets = set((declaration or {}).get("routes") or {})
         self.offload_route = route_alias(offload_route) if offload_route else None
@@ -56,6 +58,8 @@ class Config:
         self.classifier_effort = classifier_effort
         self._budget_tokens = budget_tokens
         self._fast_path_budget_tokens = fast_path_budget_tokens
+        self._probe_budget_tokens = probe_budget_tokens
+        self.route_gate = route_gate
         self.measure = measure
         self.classifier_measure = classifier_measure
         self.measure_for_model = measure_for_model
@@ -94,6 +98,12 @@ class Config:
         return value() if callable(value) else value
 
     @property
+    def probe_budget_tokens(self) -> int | None:
+        """Independent classifier-probe token ceiling (keeps Stage-2 probes compact and fast)."""
+        value = self._probe_budget_tokens
+        return value() if callable(value) else value
+
+    @property
     def client_blocks(self) -> tuple[tuple[str, str], ...]:
         """Wrapper and notification tag pairs that mark client-generated outer text."""
         return tuple(self.injected_wrappers) + tuple(CC.NOTIFICATION_BLOCKS)
@@ -109,6 +119,7 @@ class Config:
                 "features_stale": (self.features or {}).get("stale"),
                 "injected_wrappers": len(self.injected_wrappers), "keep_prefixes": len(self.keep_prefixes),
                 "premium_routes": sorted(self.premium_routes), "budget_tokens": self.budget_tokens,
+                "probe_budget_tokens": self.probe_budget_tokens,
                 "measures_tokens": callable(self.measure),
                 "carries_tool_result_images": self.carries_tool_result_images}
 
@@ -264,6 +275,10 @@ def plan(request: Any, *, config: Config, headers: Mapping[str, str] | None = No
         return {"final": _keep(request, "source_recognition_refused", source=None, error="no_verified_signatures")}
     if not is_premium:
         return {"final": _keep(request, "route_not_premium", source=source)}
+    if callable(config.route_gate):
+        gate_reason = config.route_gate(request, headers)
+        if gate_reason:
+            return {"final": _keep(request, "cost_gate:" + str(gate_reason), source=source)}
     try:
         turn = locate_turn(request, injected_wrappers=config.injected_wrappers)
     except Invalid:
@@ -278,10 +293,12 @@ def plan(request: Any, *, config: Config, headers: Mapping[str, str] | None = No
         return {"final": _keep(request, "no_classifier_configured", source=source, human_input=human)}
     meta: dict[str, Any] = {}
     budget = config.budget_tokens
+    probe_budget = config.probe_budget_tokens
     try:
         probe = classifier_body(request, route=config.classifier_route, effort=config.classifier_effort,
                                 injected_wrappers=config.injected_wrappers, budget_tokens=budget,
-                                measure=config.measure, keep_prefixes=config.keep_prefixes, out=meta)
+                                measure=config.measure, keep_prefixes=config.keep_prefixes,
+                                probe_budget_tokens=probe_budget, out=meta)
     except Invalid as exc:
         extra: dict[str, Any] = {}
         if str(exc) == "unsupported_content_type":

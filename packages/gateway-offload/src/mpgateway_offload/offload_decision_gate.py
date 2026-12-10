@@ -21,7 +21,7 @@ from typing import Any
 import httpx
 
 from . import decisions as _DP
-from .offload_policy import ATTACHMENT_PREFIX
+from .offload_policy import ATTACHMENT_PREFIX, slim_probe_request
 
 MODEL_ID = _DP.DEFAULT_DECISION_POLICY["model"]
 MAX_DECISION_CHARS = _DP.DEFAULT_DECISION_POLICY["limits"]["max_decision_chars"]
@@ -218,24 +218,39 @@ def extract_decision_input(probe_body: Mapping[str, Any], *, max_chars: int | No
         if not isinstance(inner_req, dict) or not isinstance(msgs, list) or len(msgs) < 2:
             return None
         elided_idxs = list(outer.get("elided_message_indices") or [])
-        protected: set[int] = {len(msgs) - 1}
+        suffix_indices: set[int] = {len(msgs) - 1}
+        constraint_indices: set[int] = set()
         try:
             turn_doc2 = json.loads(turn_text)
             cur_t2 = turn_doc2.get("current_turn") if isinstance(turn_doc2, dict) else {}
             if isinstance(cur_t2, dict):
-                for ref_key in ("suffix_refs", "constraint_refs"):
-                    for ref in cur_t2.get(ref_key) or []:
-                        parts = str(ref).strip("/").split("/")
-                        if len(parts) >= 2 and parts[0] == "messages" and parts[1].isdigit():
-                            protected.add(int(parts[1]))
+                for ref in cur_t2.get("suffix_refs") or []:
+                    parts = str(ref).strip("/").split("/")
+                    if len(parts) >= 2 and parts[0] == "messages" and parts[1].isdigit():
+                        suffix_indices.add(int(parts[1]))
+                for ref in cur_t2.get("constraint_refs") or []:
+                    parts = str(ref).strip("/").split("/")
+                    if len(parts) >= 2 and parts[0] == "messages" and parts[1].isdigit():
+                        constraint_indices.add(int(parts[1]))
         except Exception:  # noqa: BLE001
             pass
+        # Pass 0: slim tool schemas, historical thinking and duplicate system messages first.
+        inner_req = slim_probe_request(inner_req, keep_suffix_from=min(suffix_indices))
+        msgs = inner_req.get("messages") or []
+        new_outer: dict[str, Any] = {"request": inner_req}
+        if elided_idxs:
+            new_outer["elided_message_indices"] = sorted(set(elided_idxs))
+        rebuilt0 = assemble(json.dumps(new_outer, ensure_ascii=False))
+        if len(rebuilt0) <= limit_chars:
+            return rebuilt0
+
+        protected = suffix_indices | constraint_indices
         if len(msgs) > 6:
             last_asst = max((i for i, m in enumerate(msgs) if isinstance(m, dict) and m.get("role") == "assistant"),
                             default=len(msgs) - 1)
             tail_keep_from = max(4, last_asst - 10)
             budget_chars = limit_chars - (len(sys_text) + len(turn_text) + len(closing_text) + 8192)
-            cur_chars = len(req_text)
+            cur_chars = len(rebuilt0) - (len(sys_text) + len(turn_text) + len(closing_text))
             for i in range(4, tail_keep_from):
                 if cur_chars <= budget_chars:
                     break
@@ -245,7 +260,7 @@ def extract_decision_input(probe_body: Mapping[str, Any], *, max_chars: int | No
                 if not isinstance(msg, dict):
                     continue
                 content_val = msg.get("content")
-                if isinstance(content_val, str) and content_val.startswith("[elided "):
+                if isinstance(content_val, str) and (content_val.startswith("[elided ") or content_val.startswith("[duplicate of ")):
                     continue
                 old_len = len(json.dumps(content_val, ensure_ascii=False))
                 if old_len <= 120:
@@ -254,19 +269,33 @@ def extract_decision_input(probe_body: Mapping[str, Any], *, max_chars: int | No
                 msgs[i] = {"role": msg.get("role", "user"), "content": marker}
                 cur_chars -= old_len - len(marker)
                 elided_idxs.append(i)
-        new_outer: dict[str, Any] = {"request": inner_req}
         if elided_idxs:
             new_outer["elided_message_indices"] = sorted(set(elided_idxs))
         rebuilt = assemble(json.dumps(new_outer, ensure_ascii=False))
         if len(rebuilt) <= limit_chars:
             return rebuilt
+        # Pass 1b: shrink oversized historical mid-conversation system/developer messages (e.g. long plan dumps)
+        # and oversized top-level system prompt while keeping current-turn suffix messages intact.
+        for keep_h, keep_t in ((2400, 2400), (800, 800)):
+            if inner_req.get("system") is not None:
+                inner_req["system"] = _shrink_obj(inner_req["system"], keep_h * 2, keep_t * 2)
+            for i in sorted(constraint_indices - suffix_indices):
+                if 0 <= i < len(msgs) and isinstance(msgs[i], dict):
+                    cval = msgs[i].get("content")
+                    if isinstance(cval, str) and (cval.startswith("[elided ") or cval.startswith("[duplicate of ")):
+                        continue
+                    msgs[i]["content"] = _shrink_obj(cval, keep_h, keep_t)
+            rebuilt_sys = assemble(json.dumps(new_outer, ensure_ascii=False))
+            if len(rebuilt_sys) <= limit_chars:
+                return rebuilt_sys
         for keep_h, keep_t in ((1200, 1200), (400, 400)):
             for i, msg in enumerate(msgs):
-                if i in protected or not isinstance(msg, dict):
+                if i in suffix_indices or not isinstance(msg, dict):
                     continue
-                if isinstance(msg.get("content"), str) and msg["content"].startswith("[elided "):
+                cval = msg.get("content")
+                if isinstance(cval, str) and (cval.startswith("[elided ") or cval.startswith("[duplicate of ")):
                     continue
-                msg["content"] = _shrink_obj(msg.get("content"), keep_h, keep_t)
+                msg["content"] = _shrink_obj(cval, keep_h, keep_t)
             rebuilt2 = assemble(json.dumps(new_outer, ensure_ascii=False))
             if len(rebuilt2) <= limit_chars:
                 return rebuilt2

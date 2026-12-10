@@ -85,8 +85,10 @@ export function createModelsPage(kit) {
     swapIdx: null,
     index: createCatalogIndex(null),
     ctxOpen: null,
+    ctxScope: {},
     ctxFiles: null,
     ctxSaved: null,
+    ctxRouteSaved: null,
     cpa: null,
     cpaOpen: null,
     cpaSaved: null,
@@ -182,7 +184,7 @@ export function createModelsPage(kit) {
 
     const bot = el('div', 'r2');
     const meta = el('div', 'r2-meta');
-    meta.appendChild(cards.ctxChip(m, key));
+    meta.appendChild(cards.ctxChip(m, key, route));
     const summary = effortSummary(m.efforts);
     if (summary) {
       const et = el('span', 'eff-ro', summary);
@@ -221,7 +223,7 @@ export function createModelsPage(kit) {
 
     li.append(top, bot);
     setState(status, !ref.ucpCooling);
-    if (st.ctxOpen === key && m.ctx) li.appendChild(cards.ctxDetail(m));
+    if (st.ctxOpen === key && m.ctx) li.appendChild(cards.ctxDetail(m, key, route));
     rowRefs.push({ li, nm, model: m.model, upstream: li.dataset.upstream });
     return li;
   }
@@ -518,13 +520,15 @@ export function createModelsPage(kit) {
     st.draft = raw.map((c) => {
       const base = splitCandidate(c.upstream).base;
       const cm = st.index.model(base);
-      return {
+      const item = {
         upstream: c.upstream,
         provider: c.provider,
         image: c.image === null || c.image === undefined ? ((cm || {}).image || false) : Boolean(c.image),
         // The draft is the only source of the save; key order is kept for a byte-stable round trip.
         efforts: c.efforts && typeof c.efforts === 'object' ? { ...c.efforts } : null,
       };
+      if (Number.isInteger(c.input_budget) && c.input_budget > 0) item.input_budget = c.input_budget;
+      return item;
     });
     st.editing = route;
     paint();

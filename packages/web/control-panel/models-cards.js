@@ -15,9 +15,28 @@ export const CARD_STRINGS = Object.freeze({
   ctxUnknown: '?',
   ctxUnknownTitle: '服务端未返回此候选的窗口信息（工作台后端或 UCP 为旧版），无法确定是否已设置',
   ctxSetTitle: (n) => `上下文窗口 ${n} token（已设置，生效中）\n查看参考值、修改或清除`,
+  ctxRouteTitle: (route, n, why) => `路由 ${route} 生效窗口 ${n} token（${why}）\n点击查看详情、设置仅本路由窗口或全局模型窗口`,
   ctxPass: '透传',
   ctxPassTitle: '未设置上下文窗口：不限制，任何大小的请求都会发送给此候选\n查看参考值或设置',
   ctxNow: (n, at, source) => `生效：${n} token${at}${source}`,
+  ctxNowRoute: (route, n, why) => `本路由 (${route}) 生效：${n} token（${why}）`,
+  ctxNowGlobal: (n, at, source) => `全局模型窗口：${n} token${at}${source}`,
+  ctxNowGlobalPass: '全局模型窗口：透传（未设置，不限制）',
+  ctxTierHint: (th, cap) => `价表阶梯跳档线：${th} token${cap ? ` · 分类器自动封顶 ${cap} token（90%）` : ''}`,
+  ctxSourceLabels: Object.freeze({
+    route: '本路由独立窗口',
+    low_tier_cap: '自动低价阶梯上限',
+    classifier_default: '分类器默认上限',
+    override: '全局模型窗口',
+    passthrough: '透传',
+  }),
+  scopeGlobal: '全局模型',
+  scopeRoute: (route) => `仅本路由 (${route})`,
+  scopeRouteHint: (route) => `写入 routes.yaml 中 ${route} 的 input_budget，不影响同模型在其他路由的窗口`,
+  clearRouteToDefault: '清除本路由独立窗口 → 恢复默认',
+  clearRouteAsk: (route) => `清除 ${route} 中此候选的独立窗口？将回退到全局窗口或自动阶梯上限`,
+  routeSavedLive: '已保存本路由窗口，UCP 已加载生效',
+  routeSavedPending: '已写入 routes.yaml，等待 UCP 热加载（可稍后刷新查看）',
   ctxNowPass: '生效：透传（未设置，不限制）',
   notePlaceholder: '备注（可选）：此数值的依据',
   refCpa: (channel, n, low) => `CPA ${channel} ${n}${low ? ' ·最小' : ''}`,
@@ -86,29 +105,45 @@ export function createModelCards(kit, st, { repaint, load, isShown }) {
   const line = (cls, text) => el('div', cls, text);
   let cpaPoll = null;
 
-  async function saveCtx(upstream, value, source, note, btn) {
-    const data = await kit.postAction('/api/ucp/context/override', {
-      upstream, value, source: source || undefined, note: (note || '').trim() || undefined,
-    }, btn);
+  async function saveCtx(upstream, value, source, note, btn, route = null) {
+    const body = route
+      ? { route, upstream, value }
+      : { upstream, value, source: source || undefined, note: (note || '').trim() || undefined };
+    const data = await kit.postAction('/api/ucp/context/override', body, btn);
     if (!data) return;
-    st.ctxSaved = data.sha256 || null;
+    if (route) {
+      st.ctxRouteSaved = { route, upstream, value: value === 'clear' ? null : value };
+      st.ctxSaved = null;
+    } else {
+      st.ctxSaved = data.sha256 || null;
+      st.ctxRouteSaved = null;
+    }
     void load();
   }
 
-  function ctxChip(m, key) {
+  function ctxChip(m, key, route = '') {
     const b = button('', 'cw');
     const ctx = m.ctx || null;
     if (!ctx) {
       // Missing window info is not "unset": an older backend cannot answer, so say "unknown".
       b.textContent = CARD_STRINGS.ctxUnknown;
       b.title = CARD_STRINGS.ctxUnknownTitle;
-    } else if (ctx.budget) {
-      b.textContent = `${fmt(ctx.budget)} ✎`;
-      b.classList.add('set');
-      b.title = CARD_STRINGS.ctxSetTitle(num(ctx.budget));
     } else {
-      b.textContent = CARD_STRINGS.ctxPass;
-      b.title = CARD_STRINGS.ctxPassTitle;
+      const eff = ctx.effective_budget ?? ctx.budget;
+      const src = ctx.effective_source || (ctx.budget ? 'override' : 'passthrough');
+      if (eff) {
+        b.textContent = `${fmt(eff)} ✎`;
+        b.classList.add(src === 'low_tier_cap' || src === 'classifier_default' ? 'auto' : 'set');
+        if (src === 'override' || !route) {
+          b.title = CARD_STRINGS.ctxSetTitle(num(eff));
+        } else {
+          const why = CARD_STRINGS.ctxSourceLabels[src] || src;
+          b.title = CARD_STRINGS.ctxRouteTitle(route, num(eff), why);
+        }
+      } else {
+        b.textContent = CARD_STRINGS.ctxPass;
+        b.title = CARD_STRINGS.ctxPassTitle;
+      }
     }
     b.disabled = !ctx;
     b.addEventListener('click', () => {
@@ -118,23 +153,62 @@ export function createModelCards(kit, st, { repaint, load, isShown }) {
     return b;
   }
 
-  function ctxDetail(m) {
+  function ctxDetail(m, key = '', route = '') {
     const ctx = m.ctx;
     const wrap = el('div', 'cwd');
     const ov = ctx.override;
-    if (ov) {
+    const eff = ctx.effective_budget ?? ctx.budget;
+    const src = ctx.effective_source || (ctx.budget ? 'override' : 'passthrough');
+    const routeBudget = ctx.route_budget ?? null;
+    const hasRouteDiff = Boolean(route && (src === 'route' || src === 'low_tier_cap' || src === 'classifier_default'));
+
+    if (hasRouteDiff && eff) {
+      const why = CARD_STRINGS.ctxSourceLabels[src] || src;
+      wrap.appendChild(line('cw-now', CARD_STRINGS.ctxNowRoute(route, num(eff), why)));
+      if (ov) {
+        wrap.appendChild(line('cw-ref', CARD_STRINGS.ctxNowGlobal(num(ov.input_budget),
+          ov.at ? ` · ${String(ov.at).slice(0, 10)}` : '', ov.source ? ` · ${ov.source}` : '')));
+      } else {
+        wrap.appendChild(line('cw-ref', CARD_STRINGS.ctxNowGlobalPass));
+      }
+    } else if (ov) {
       wrap.appendChild(line('cw-now', CARD_STRINGS.ctxNow(num(ov.input_budget),
         ov.at ? ` · ${String(ov.at).slice(0, 10)}` : '', ov.source ? ` · ${ov.source}` : '')));
       if (ov.note) wrap.appendChild(line('cw-note', ov.note));
     } else {
       wrap.appendChild(line('cw-now', CARD_STRINGS.ctxNowPass));
     }
-    // The note sits above every write button so it is filled before a value is written.
+    if (ctx.low_tier_threshold) {
+      wrap.appendChild(line('cw-ref', CARD_STRINGS.ctxTierHint(
+        num(ctx.low_tier_threshold), ctx.low_tier_cap ? num(ctx.low_tier_cap) : null)));
+    }
+
+    const scopes = st.ctxScope || (st.ctxScope = {});
+    const scope = route ? (scopes[key] || (routeBudget ? 'route' : 'global')) : 'global';
+    const isRouteScope = Boolean(route && scope === 'route');
+
+    if (route) {
+      const scopeRow = el('div', 'svc-pick cw-scope');
+      const bg = button(CARD_STRINGS.scopeGlobal, scope === 'global' ? 'cur' : '', '', () => {
+        scopes[key] = 'global';
+        repaint();
+      });
+      const br = button(CARD_STRINGS.scopeRoute(route), scope === 'route' ? 'cur' : '', '', () => {
+        scopes[key] = 'route';
+        repaint();
+      });
+      scopeRow.append(bg, br);
+      wrap.appendChild(scopeRow);
+      if (isRouteScope) wrap.appendChild(line('cw-ref', CARD_STRINGS.scopeRouteHint(route)));
+    }
+
+    // The note sits above every write button (global overrides only) so it is filled before a value is written.
     const note = el('input', 'cw-in cw-note-in');
     note.placeholder = CARD_STRINGS.notePlaceholder;
     note.value = '';
-    wrap.appendChild(note);
-    const send = (value, source, btn) => saveCtx(ctx.upstream, value, source, note.value, btn);
+    if (!isRouteScope) wrap.appendChild(note);
+    const send = (value, source, btn) => saveCtx(
+      ctx.upstream, value, source, isRouteScope ? '' : note.value, btn, isRouteScope ? route : null);
 
     const refs = ctx.refs || {};
     const pick = el('div', 'svc-pick cw-refs');
@@ -166,9 +240,17 @@ export function createModelCards(kit, st, { repaint, load, isShown }) {
     wrap.appendChild(pick);
 
     const quick = el('div', 'svc-pick cw-quick');
-    (Array.isArray(ctx.presets) ? ctx.presets : DEFAULT_WINDOW_PRESETS).forEach((n) => {
+    const basePresets = Array.isArray(ctx.presets) ? ctx.presets : DEFAULT_WINDOW_PRESETS;
+    const extraPresets = [];
+    if (ctx.low_tier_cap && !basePresets.includes(ctx.low_tier_cap)) extraPresets.push(ctx.low_tier_cap);
+    if (ctx.classifier_default && !basePresets.includes(ctx.classifier_default) && !extraPresets.includes(ctx.classifier_default)) {
+      extraPresets.push(ctx.classifier_default);
+    }
+    const allPresets = [...extraPresets, ...basePresets].sort((a, b) => a - b);
+    const activeVal = isRouteScope ? routeBudget : (ov ? ov.input_budget : null);
+    allPresets.forEach((n) => {
       const b = button(fmt(n));
-      if (ov && ov.input_budget === n) b.classList.add('cur');
+      if (activeVal === n) b.classList.add('cur');
       b.addEventListener('click', () => send(n, CARD_STRINGS.manual, b));
       quick.appendChild(b);
     });
@@ -187,10 +269,16 @@ export function createModelCards(kit, st, { repaint, load, isShown }) {
     quick.append(input, put);
     wrap.appendChild(quick);
 
-    if (ov) {
+    if (isRouteScope && routeBudget) {
+      const clr = button(CARD_STRINGS.clearRouteToDefault, 'cw-clear', '', async () => {
+        if (!await kit.askInline(clr, CARD_STRINGS.clearRouteAsk(route))) return;
+        saveCtx(ctx.upstream, 'clear', null, '', clr, route);
+      });
+      wrap.appendChild(clr);
+    } else if (!isRouteScope && ov) {
       const clr = button(CARD_STRINGS.clearToPass, 'cw-clear', '', async () => {
         if (!await kit.askInline(clr, CARD_STRINGS.clearAsk)) return;
-        saveCtx(ctx.upstream, 'clear', null, '', clr);
+        saveCtx(ctx.upstream, 'clear', null, '', clr, null);
       });
       wrap.appendChild(clr);
     }
@@ -199,7 +287,11 @@ export function createModelCards(kit, st, { repaint, load, isShown }) {
     const parts = Object.keys(CARD_STRINGS.statNames).filter((k) => stats[k])
       .map((k) => `${CARD_STRINGS.statNames[k]} ${stats[k]}`);
     wrap.appendChild(line('cw-ref', parts.length ? CARD_STRINGS.statsSince(parts.join(' · ')) : CARD_STRINGS.statsNone));
-    if (st.ctxSaved) {
+    if (st.ctxRouteSaved && st.ctxRouteSaved.route === route && st.ctxRouteSaved.upstream === ctx.upstream) {
+      const live = (ctx.route_budget ?? null) === st.ctxRouteSaved.value;
+      wrap.appendChild(line(`cw-ref${live ? '' : ' warn'}`,
+        live ? CARD_STRINGS.routeSavedLive : CARD_STRINGS.routeSavedPending));
+    } else if (st.ctxSaved) {
       const live = st.ctxFiles && st.ctxFiles.overrides && st.ctxFiles.overrides.sha256 === st.ctxSaved;
       wrap.appendChild(line(`cw-ref${live ? '' : ' warn'}`, live ? CARD_STRINGS.savedLive : CARD_STRINGS.savedPending));
     }

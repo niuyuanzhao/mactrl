@@ -137,6 +137,33 @@ def test_comment_heavy_routes_save_preserves_every_comment_and_edits_only_the_ta
     assert not bad and detail == "route 'no-such-route' 不在 routes.yaml 中"
 
 
+def test_per_route_context_override_writes_and_clears_input_budget_in_place(tmp_path: Path) -> None:
+    routes_path = tmp_path / "routes.yaml"
+    routes_path.write_text(_COMMENT_HEAVY_ROUTES, encoding="utf-8")
+    before_inode = os.stat(routes_path).st_ino
+
+    svc = build_control_panel_service(_config(tmp_path, {
+        "policies": {"routes_file": str(routes_path)},
+    }))
+    try:
+        r_set = asyncio.run(svc.policies.context_override({
+            "route": "fast", "upstream": "openai/model-c", "value": 90000,
+        }))
+        assert r_set.status == 200 and r_set.body["ok"] is True and r_set.body["value"] == 90000
+        assert os.stat(routes_path).st_ino == before_inode
+        assert "input_budget: 90000" in routes_path.read_text(encoding="utf-8")
+
+        r_clr = asyncio.run(svc.policies.context_override({
+            "route": "fast", "upstream": "openai/model-c", "value": "clear",
+        }))
+        assert r_clr.status == 200 and r_clr.body["ok"] is True and r_clr.body["value"] is None
+        assert os.stat(routes_path).st_ino == before_inode
+        assert "input_budget:" not in routes_path.read_text(encoding="utf-8")
+    finally:
+        svc.close()
+
+
+
 def test_ucp_restart_unconfigured_503_default_macctl_argv_and_deployment_result_line(tmp_path: Path) -> None:
     # Default target comes from gateway.macctl; profile flag included when configured.
     settings = ControlPanelSettings.model_validate({

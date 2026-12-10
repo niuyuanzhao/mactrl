@@ -269,14 +269,71 @@ class PolicyPanel:
 
     # ── context-window overrides ──────────────────────────────────────────
 
+    async def _route_context_override(self, route: str, upstream: str, value: Any) -> PanelReply:
+        """Write or clear one candidate's per-route ``input_budget`` inside ``routes.yaml``."""
+        if self._routes_file.path is None:
+            return _unavailable("routes file is not configured", 503)
+
+        def _format_efforts(raw: Any) -> str:
+            if isinstance(raw, dict):
+                return "{" + ", ".join(f"{k}: {v}" for k, v in raw.items()) + "}"
+            return str(raw or "")
+
+        def _bare_species(up: str) -> str:
+            return up.split("(", 1)[0].strip()
+
+        async with self._write_lock:
+            routes_map = await asyncio.to_thread(self._routes_file.routes_block)
+            raw_list = routes_map.get(route) if isinstance(routes_map, dict) else None
+            if not isinstance(raw_list, list) or not raw_list:
+                return bad_request(MSG.message("routes.unknown_route", route=route))
+            updated: list[dict[str, Any]] = []
+            matched = False
+            for cand in raw_list:
+                if not isinstance(cand, dict) or not cand.get("upstream"):
+                    continue
+                entry: dict[str, Any] = {
+                    "upstream": str(cand["upstream"]),
+                    "provider": str(cand.get("provider") or ""),
+                    "image": bool(cand.get("image")),
+                    "efforts": _format_efforts(cand.get("efforts")),
+                }
+                existing_b = cand.get("input_budget")
+                if isinstance(existing_b, int) and not isinstance(existing_b, bool) and existing_b > 0:
+                    entry["input_budget"] = existing_b
+                if not matched and (_bare_species(entry["upstream"]) == upstream or entry["upstream"] == upstream):
+                    matched = True
+                    if value == "clear":
+                        entry.pop("input_budget", None)
+                    else:
+                        entry["input_budget"] = value
+                updated.append(entry)
+            if not matched:
+                return bad_request(MSG.message("context.not_candidate", upstream=upstream))
+            try:
+                good, detail = await asyncio.to_thread(self._routes_file.set_candidates, route, updated)
+            except (OSError, PolicyUnavailable, ValueError) as exc:
+                return fail(500, "write_failed", str(exc)[:200])
+            if not good:
+                return fail(400 if detail.startswith("route ") else 500, "write_failed", detail)
+            sha = _sha(await asyncio.to_thread(read_locked, self._routes_file.path))
+        self._invalidate_routes_inflight()
+        return ok({"ok": True, "route": route, "upstream": upstream,
+                   "value": None if value == "clear" else value, "sha256": sha})
+
     async def context_override(self, payload: dict[str, Any]) -> PanelReply:
-        """Write or clear one candidate's input budget after checking it against the gateway's live candidates."""
+        """Write or clear one candidate's input budget (global ``model-context-overrides.json`` or per-route ``routes.yaml``)."""
+        route = payload.get("route")
         upstream, value = payload.get("upstream"), payload.get("value")
         note, source = payload.get("note"), payload.get("source")
         if not isinstance(upstream, str) or not _OVERRIDE_KEY.match(upstream):
             return bad_request(MSG.message("context.bad_upstream"))
         if value != "clear" and (type(value) is not int or not 0 < value <= _MAX_BUDGET):
             return bad_request(MSG.message("context.bad_value", limit=_MAX_BUDGET))
+        if route is not None:
+            if not isinstance(route, str) or not route.strip():
+                return bad_request("route must be a non-empty string")
+            return await self._route_context_override(route.strip(), upstream, value)
         for name, text, limit in (("note", note, 2000), ("source", source, 200)):
             if text is not None and (not isinstance(text, str) or len(text) > limit):
                 return bad_request(MSG.message("context.bad_text", name=name, limit=limit))

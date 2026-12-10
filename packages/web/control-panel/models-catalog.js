@@ -46,12 +46,13 @@ export function parseEffortTable(s) {
   return out;
 }
 
-/** True when the gateway's raw route equals what this page just saved (order, upstream, provider, efforts). */
+/** True when the gateway's raw route equals what this page just saved (order, upstream, provider, efforts, input_budget). */
 export function sameSavedRoute(raw, models) {
   if (!Array.isArray(raw) || !Array.isArray(models) || raw.length !== models.length) return false;
   return raw.every((c, i) => c.upstream === models[i].upstream
     && c.provider === models[i].provider
-    && formatEffortTable(c.efforts) === models[i].efforts);
+    && formatEffortTable(c.efforts) === models[i].efforts
+    && (c.input_budget ?? null) === (models[i].input_budget ?? null));
 }
 
 /** Countdown text "m:ss". */

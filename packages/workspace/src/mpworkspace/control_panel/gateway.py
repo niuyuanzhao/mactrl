@@ -252,6 +252,7 @@ class UcpPanel:
         routes = doc.get("routes") or {}
         context = doc.get("context") or {}
         ctx = context.get("candidates") or {}
+        ctx_by_route = context.get("by_route") or {}
         now = self._clock()
         channel_breakers = _breakers(doc.get("channel_breakers"), now)
         by_candidate = cpa.get("by_candidate")
@@ -265,6 +266,7 @@ class UcpPanel:
         out = []
         for rname, cands in routes.items():
             raw_list = raw_effs.get(rname) if isinstance(raw_effs, dict) else None
+            route_ctx_map = ctx_by_route.get(rname) if isinstance(ctx_by_route, dict) else None
             items = []
             for idx, cand in enumerate(cands or []):
                 if not isinstance(cand, dict):
@@ -273,11 +275,33 @@ class UcpPanel:
                 if not model:
                     continue
                 eff_tbl = None
+                raw_budget = None
                 if isinstance(raw_list, list) and idx < len(raw_list) and isinstance(raw_list[idx], dict):
                     raw_e = raw_list[idx].get("efforts")
                     if isinstance(raw_e, dict) and raw_e:
                         eff_tbl = raw_e
+                    rb = raw_list[idx].get("input_budget")
+                    if isinstance(rb, int) and not isinstance(rb, bool) and rb > 0:
+                        raw_budget = rb
                 channel = cand.get("channel")
+                base_ctx = ctx.get(model)
+                row_ctx = dict(base_ctx) if isinstance(base_ctx, dict) else None
+                rc = route_ctx_map.get(model) if isinstance(route_ctx_map, dict) else None
+                if row_ctx is not None:
+                    route_budget = rc.get("route_input_budget") if isinstance(rc, dict) else None
+                    if route_budget is None and raw_budget is not None:
+                        route_budget = raw_budget
+                    row_ctx["route_budget"] = route_budget
+                    if isinstance(rc, dict) and "effective_budget" in rc:
+                        row_ctx["effective_budget"] = rc.get("effective_budget")
+                        row_ctx["effective_source"] = rc.get("effective_source")
+                        row_ctx["low_tier_threshold"] = rc.get("low_tier_threshold")
+                        row_ctx["low_tier_cap"] = rc.get("low_tier_cap")
+                        row_ctx["classifier_default"] = rc.get("classifier_default")
+                    elif route_budget is not None:
+                        gb = row_ctx.get("budget")
+                        row_ctx["effective_budget"] = route_budget if gb is None else min(gb, route_budget)
+                        row_ctx["effective_source"] = "route" if (gb is None or route_budget <= gb) else "override"
                 item = {
                     "model": model,
                     "order": cand.get("order"),
@@ -287,7 +311,7 @@ class UcpPanel:
                     "cpa": _cpa_status(by_candidate.get(model)),
                     "cpa_unknown": isinstance(channel, str) and channel.casefold() in unknown,
                     "cooldown": max(0, int((cooldowns.get(model) or 0) - now)),
-                    "ctx": ctx.get(model),
+                    "ctx": row_ctx,
                 }
                 if eff_tbl is not None:
                     item["efforts"] = eff_tbl

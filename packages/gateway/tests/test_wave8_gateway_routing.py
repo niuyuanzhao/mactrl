@@ -933,5 +933,20 @@ premium_routes:
     rows = [json.loads(line) for line in (tmp_path / "ow" / "offload-decisions.jsonl").read_text().splitlines()]
     assert rows[0]["action"] == "offload" and rows[0]["elided_messages"] == len(haiku_outer["elided_message_indices"])
 
+    # Verify /__routes exposes per-route effective_budget & effective_source for WebUI display.
+    async def check_routes_view():
+        async with client(app) as c:
+            return (await c.get("/__routes")).json()
+
+    rv = run(check_routes_view())
+    cls_entries = rv["context"]["by_route"]["offload-classifier"]
+    gf_entries = rv["context"]["by_route"]["general-fast"]
+    assert cls_entries["claude-fake-haiku"]["route_input_budget"] == 4500
+    assert cls_entries["claude-fake-haiku"]["effective_budget"] == 4500
+    assert cls_entries["claude-fake-haiku"]["effective_source"] == "route"
+    assert gf_entries["claude-fake-haiku"]["route_input_budget"] is None
+    assert gf_entries["claude-fake-haiku"]["effective_budget"] is None
+    assert gf_entries["claude-fake-haiku"]["effective_source"] == "passthrough"
+
 
 

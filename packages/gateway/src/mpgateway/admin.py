@@ -123,11 +123,12 @@ def build_admin_router(
         resolved = config_loader.table().resolve(candidate)
         return resolved.upstream if resolved is not None else ""
 
-    def context_view() -> dict[str, Any]:
+    def context_view(classifier_route: str = "") -> dict[str, Any]:
+        table = config_loader.table()
         overrides = runner.overrides.get() if runner.overrides is not None else None
         record = record_document.get() if record_document is not None else None
         out: dict[str, Any] = {}
-        for members in config_loader.table().members.values():
+        for members in table.members.values():
             for member in members:
                 upstream = str(member["upstream"])
                 name = species_of(upstream).replace("/", "-").replace("(", "-").replace(")", "").strip("-")
@@ -138,9 +139,42 @@ def build_admin_router(
                 out[name] = {"upstream": key, "budget": spec.get("input_budget") if isinstance(spec, Mapping) else None,
                              "override": spec if isinstance(spec, Mapping) else None,
                              "refs": context_references(record, key), "stats": dict(runner.context_stats.get(key) or {})}
+        by_route: dict[str, dict[str, dict[str, Any]]] = {}
+        for rname in table.route_order:
+            is_cls_route = bool(classifier_route and rname == classifier_route)
+            rmap: dict[str, dict[str, Any]] = {}
+            for member in table.members.get(rname, []):
+                key = species_of(str(member["upstream"])).replace("/", "-").replace("(", "-").replace(")", "").strip("-")
+                spec = table.candidate_spec(rname, key)
+                up = (spec.upstream or spec.model) if spec is not None else upstream_of(key)
+                binfo = runner.describe_effective_budget(up, candidate=spec, internal_classifier=is_cls_route)
+                rmap[key] = {
+                    "route_input_budget": binfo["route_budget"],
+                    "effective_budget": binfo["effective_budget"],
+                    "effective_source": binfo["effective_source"],
+                    "low_tier_threshold": binfo["low_tier_threshold"],
+                    "low_tier_cap": binfo["low_tier_cap"],
+                    "classifier_default": binfo["classifier_default"],
+                }
+            for spec in table.explicit.get(rname, []):
+                up = spec.upstream or spec.model
+                binfo = runner.describe_effective_budget(up, candidate=spec, internal_classifier=is_cls_route)
+                rmap[spec.id] = {
+                    "route_input_budget": binfo["route_budget"],
+                    "effective_budget": binfo["effective_budget"],
+                    "effective_source": binfo["effective_source"],
+                    "low_tier_threshold": binfo["low_tier_threshold"],
+                    "low_tier_cap": binfo["low_tier_cap"],
+                    "classifier_default": binfo["classifier_default"],
+                }
+            if rmap:
+                by_route[rname] = rmap
+        for alias, target in table.aliases.items():
+            if alias not in by_route and target in by_route:
+                by_route[alias] = dict(by_route[target])
         files = {"overrides": runner.overrides.status() if runner.overrides is not None else {"configured": False},
                  "record": record_document.status() if record_document is not None else {"configured": False}}
-        return {"files": files, "candidates": out}
+        return {"files": files, "candidates": out, "by_route": by_route}
 
     def compaction_view() -> dict[str, Any]:
         config = runner.compaction_config()
@@ -152,6 +186,8 @@ def build_admin_router(
 
     def routes_view() -> dict[str, Any]:
         table = config_loader.table()
+        extra = dict(extra_views()) if extra_views is not None else {}
+        classifier_route = str((extra.get("offload") or {}).get("classifier_route") or "").strip()
         routes: dict[str, list[dict[str, Any]]] = {}
         for name in table.route_order:
             entries = []
@@ -178,7 +214,7 @@ def build_admin_router(
             "fabricated_turn_markers": len(MARKERS), "effort_routing": runner.settings.effort_routing,
             "effort_tiers": list(CLIENT_EFFORT_TIERS), "health_schema_version": SCHEMA_VERSION,
             "registry_models": len(table.index), "registry_covers_efforts": True, "registry_missing": [],
-            "context": context_view(), "compaction": compaction_view(),
+            "context": context_view(classifier_route), "compaction": compaction_view(),
             "fallback_markers": runner.markers.status(), "thinking_origin": runner.thinking.status(),
             "mid_system": dict(runner.mid_system), "health_persistence": health.persistence_status(),
             "agy_fail_closed": runner.settings.agy_fail_closed,
@@ -190,8 +226,8 @@ def build_admin_router(
         plugin_views = getattr(plugins, "routes_views", None)
         if callable(plugin_views):
             view.update(plugin_views())
-        if extra_views is not None:
-            view.update(extra_views())
+        if extra:
+            view.update(extra)
         harness = dict(view.get("harness_translator") or {"enabled": False, "state": "disabled"})
         harness.update(runner.agy_audit_status(), agy_features=view["agy_features"])
         harness["stats"] = {**harness.get("stats", {}), "fail_closed_skips": harness["fail_closed_skips"]}
@@ -377,9 +413,16 @@ def build_admin_router(
         raw_routes: dict[str, list[dict[str, Any]]] = {}
         source_members = getattr(table, "raw_members", None) or table.members
         for name, members in source_members.items():
-            raw_routes[name] = [{"upstream": str(m["upstream"]), "provider": str(m.get("provider") or ""),
-                                 "image": m.get("image"), "efforts": m.get("efforts")}
-                                for m in members if isinstance(m, Mapping) and m.get("upstream")]
+            raw_routes[name] = [
+                {
+                    "upstream": str(m["upstream"]), "provider": str(m.get("provider") or ""),
+                    "image": m.get("image"), "efforts": m.get("efforts"),
+                    **({"input_budget": m["input_budget"]}
+                       if isinstance(m.get("input_budget"), int) and not isinstance(m.get("input_budget"), bool)
+                       and m["input_budget"] > 0 else {}),
+                }
+                for m in members if isinstance(m, Mapping) and m.get("upstream")
+            ]
         return JSONResponse({"models": models, "efforts": list(EFFORT_LEVELS), "tiers": list(CLIENT_EFFORT_TIERS),
                              "providers": ["gemini", "openai", "anthropic"], "raw_routes": raw_routes})
 

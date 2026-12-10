@@ -3,6 +3,7 @@
 // pickers. Every choice cycles through buttons (no <select>: native pickers fail to open inside
 // user-select:none ancestors on iOS). Edits only touch the local draft; saving is the page's job.
 import { splitCandidate, swapCandidate } from './models-catalog.js';
+import { formatCompactTokens } from './panel.js';
 
 export const EDIT_STRINGS = Object.freeze({
   missingTitle: (up) => `${up}：CPA 的模型列表中没有此模型，调用将返回 502`,
@@ -141,6 +142,11 @@ export function createRouteEditor(kit, st, repaint) {
       });
     }
     top.append(up, dn, rm);
+    if (Number.isInteger(c.input_budget) && c.input_budget > 0) {
+      const bt = el('span', 'edit-ctx-tag', `窗口 ${formatCompactTokens(c.input_budget)}`);
+      bt.title = `本路由独立窗口：${c.input_budget} token（保存路由时将原样保留；退出编辑后点击窗口芯片可修改或清除）`;
+      bot.appendChild(bt);
+    }
     bot.appendChild(eb);
     if (!(caps && caps.thinking === false)) {
       ix.tiers().forEach((tier) => bot.appendChild(effCell(c, sp.base, tier, true)));

@@ -295,23 +295,62 @@ class RouteRunner:
         """Operator-written context budget for an upstream (``None`` = pass-through)."""
         return context_budget(self.overrides.get() if self.overrides is not None else None, upstream)
 
+    def describe_effective_budget(
+        self,
+        upstream: str,
+        candidate: CandidateSpec | None = None,
+        *,
+        internal_classifier: bool = False,
+    ) -> dict[str, Any]:
+        """Single source of truth for per-candidate effective context budget and its winning source."""
+        global_budget = self.budget_for(upstream)
+        raw_member = candidate.input_budget if candidate is not None else None
+        route_budget = (
+            raw_member
+            if isinstance(raw_member, int) and not isinstance(raw_member, bool) and raw_member > 0
+            else None
+        )
+        low_tier_threshold: int | None = None
+        if self.pricing is not None:
+            fn = getattr(self.pricing, "low_tier_threshold", None)
+            th = fn(upstream) if callable(fn) else None
+            if isinstance(th, int) and not isinstance(th, bool) and th > 0:
+                low_tier_threshold = th
+        low_tier_cap = (
+            max(1, int(low_tier_threshold * 0.90))
+            if (internal_classifier and low_tier_threshold is not None) else None
+        )
+        classifier_default = (
+            self.settings.classifier_default_budget_tokens
+            if (internal_classifier and self.settings.classifier_default_budget_tokens > 0) else None
+        )
+
+        effective: int | None = None
+        source = "passthrough"
+        # Precedence on ties: route > low_tier_cap > override.
+        for label, val in (("route", route_budget), ("low_tier_cap", low_tier_cap), ("override", global_budget)):
+            if val is not None and (effective is None or val < effective):
+                effective = val
+                source = label
+        if effective is None and classifier_default is not None:
+            effective = classifier_default
+            source = "classifier_default"
+        return {
+            "global_budget": global_budget,
+            "route_budget": route_budget,
+            "low_tier_threshold": low_tier_threshold,
+            "low_tier_cap": low_tier_cap,
+            "classifier_default": classifier_default,
+            "effective_budget": effective,
+            "effective_source": source,
+        }
+
     def _effective_budget_for(self, request: InboundRequest, upstream: str,
                               candidate: CandidateSpec | None = None) -> int | None:
         """Effective per-candidate context budget combining route-member, model override, and low-price tier caps."""
-        budget = self.budget_for(upstream)
-        member_budget = candidate.input_budget if candidate is not None else None
-        if isinstance(member_budget, int) and not isinstance(member_budget, bool) and member_budget > 0:
-            budget = member_budget if budget is None else min(budget, member_budget)
-        if request.internal_classifier:
-            if self.pricing is not None:
-                fn = getattr(self.pricing, "low_tier_threshold", None)
-                threshold = fn(upstream) if callable(fn) else None
-                if isinstance(threshold, int) and not isinstance(threshold, bool) and threshold > 0:
-                    tier_cap = max(1, int(threshold * 0.90))
-                    budget = tier_cap if budget is None else min(budget, tier_cap)
-            if budget is None and self.settings.classifier_default_budget_tokens > 0:
-                budget = self.settings.classifier_default_budget_tokens
-        return budget
+        return self.describe_effective_budget(
+            upstream, candidate=candidate, internal_classifier=request.internal_classifier,
+        )["effective_budget"]
 
     # -- helpers -----------------------------------------------------------------------
     def _channel_members(self, channel: str = "") -> list[str]:

@@ -380,7 +380,10 @@
 .cp-models .ord { font-size: 11px; color: var(--cp-dim); text-align: right; font-variant-numeric: tabular-nums; }
 .cp-models .r2 button.cw { min-width: 34px; background: transparent; color: var(--cp-dim); font-size: 10.5px; padding: 0 4px; }
 .cp-models .r2 button.cw.set { color: var(--cp-warn); background: var(--cp-warn-bg); }
+.cp-models .r2 button.cw.auto { color: var(--cp-info); background: color-mix(in srgb, var(--cp-info) 14%, var(--cp-bg)); }
+.cp-models .r1e .edit-ctx-tag { font-size: 10.5px; color: var(--cp-warn); background: var(--cp-warn-bg); border-radius: var(--ctl-r); padding: 0 6px; height: var(--ctl-h); display: inline-flex; align-items: center; font-variant-numeric: tabular-nums; }
 .cp-models .cwd { margin: 6px 0 2px 26px; }
+.cp-models .cwd .cw-scope { margin-top: 4px; }
 .cp-models .cwd .cw-clear {
   margin-top: 6px;
   height: var(--ctl-h);

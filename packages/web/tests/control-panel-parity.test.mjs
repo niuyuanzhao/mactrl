@@ -410,6 +410,85 @@ test('models page: context window override posts the legacy body and omits an em
   assert.equal(h.page.state.ctxSaved, 'sha-2');
 });
 
+test('models page: per-route effective window chip, route-scoped override save, and edit round-trip', async () => {
+  const routesBody = {
+    routes: [
+      {
+        route: 'offload-classifier',
+        cooling: 0,
+        models: [
+          {
+            model: 'claude-haiku-5-5',
+            order: 1,
+            provider: 'anthropic',
+            channel: 'claude',
+            cooldown: 0,
+            efforts: { low: 'low', medium: 'low', high: 'low', xhigh: 'low', max: 'low' },
+            ctx: {
+              upstream: 'claude/claude-haiku-5-5',
+              budget: 1000000,
+              override: { input_budget: 1000000, at: '2026-11-22', source: 'CPA' },
+              route_budget: null,
+              effective_budget: 90000,
+              effective_source: 'low_tier_cap',
+              low_tier_threshold: 100000,
+              low_tier_cap: 90000,
+              classifier_default: 500000,
+              refs: {},
+              stats: {},
+            },
+          },
+        ],
+      },
+    ],
+    total: 1,
+    channel_breakers: {},
+    cpa_available: true,
+  };
+  const catalogBody = {
+    models: [{ id: 'claude/claude-haiku-5-5', provider: 'anthropic', image: true, caps: { thinking: true, levels: ['low', 'high'] } }],
+    efforts: [{ id: 'low' }, { id: 'high' }],
+    tiers: ['low', 'medium', 'high', 'xhigh', 'max'],
+    raw_routes: {
+      'offload-classifier': [
+        {
+          upstream: 'claude/claude-haiku-5-5',
+          provider: 'anthropic',
+          image: true,
+          efforts: { low: 'low', medium: 'low', high: 'low', xhigh: 'low', max: 'low' },
+          input_budget: 88000,
+        },
+      ],
+    },
+  };
+  const h = cpModelsHarness({
+    'GET /api/ucp/routes': { body: routesBody },
+    'GET /api/ucp/catalog': { body: catalogBody },
+    'POST /api/ucp/context/override': { body: { ok: true, route: 'offload-classifier', upstream: 'claude/claude-haiku-5-5', value: 90000, sha256: 'r-sha' } },
+    'POST /api/ucp/routes/save': { body: { ok: true, route: 'offload-classifier', count: 1 } },
+  });
+  h.page.open();
+  await cpSettle();
+  const chip = cpByClass(h.page.root, 'cw')[0];
+  assert.equal(chip.textContent, '90K ✎');
+  assert.ok(chip.classList.contains('auto'), 'auto low-tier cap chip uses .auto styling');
+  chip.click();
+  // Switch scope to per-route and click the auto-added 90K preset.
+  cpButton(h.page.root, '仅本路由 (offload-classifier)').click();
+  cpButton(h.page.root, '90K').click();
+  await cpSettle();
+  const ctxCall = h.calls.find((c) => c.url === '/api/ucp/context/override');
+  assert.deepEqual(ctxCall.body, { route: 'offload-classifier', upstream: 'claude/claude-haiku-5-5', value: 90000 });
+  // Route editor preserves existing input_budget when saving candidate edits.
+  cpButton(h.page.root, '编辑').click();
+  await cpSettle();
+  assert.equal(cpByClass(h.page.root, 'edit-ctx-tag')[0].textContent, '窗口 88K');
+  cpButton(h.page.root, '保存').click();
+  await cpSettle();
+  const saveCall = h.calls.find((c) => c.url === '/api/ucp/routes/save');
+  assert.equal(saveCall.body.models[0].input_budget, 88000);
+});
+
 test('models page: CPA override card toggles and deletes through POST /api/cpa/overrides', async () => {
   const overrides = {
     declaration: { overrides: { 'chan-a/reserve': { enabled: true, upstream_model: 'up-1', channel: 'chan-a', accounts: { plan_type: ['pro'] }, headers: {}, note: '', source: 'workspace' } } },

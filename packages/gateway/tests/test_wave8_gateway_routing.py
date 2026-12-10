@@ -738,3 +738,65 @@ def test_last_primary_served_tracks_main_sessions_without_ledger_and_expires(
     assert runner.last_primary_served(sid_main, ttl_s=300.0) is None
     assert runner.last_primary_served(sid_main, ttl_s=400.0) == hit
 
+
+def test_internal_classifier_enforces_low_price_tier_ceiling_without_capping_normal_requests(
+    tmp_path: Path,
+) -> None:
+    from mpgateway.routing import InboundRequest
+
+    class _TierPricing:
+        def low_tier_threshold(self, model: str) -> int | None:
+            return 100_000 if "haiku" in model else None
+
+    routes_yaml = """
+routes:
+  offload-classifier:
+    - {upstream: claude/fake-haiku, provider: anthropic}
+    - {upstream: aistudio/fake-flash, provider: anthropic}
+  general-fast:
+    - {upstream: claude/fake-haiku, provider: anthropic}
+"""
+    ok_flash = (200, sse(message_events({"type": "text", "text": "flash-ok"})))
+    ok_haiku = (200, sse(message_events({"type": "text", "text": "haiku-ok"})))
+    transport = FakeTransport(ok_flash, ok_haiku, ok_haiku)
+    app = build(tmp_path, transport, routes=routes_yaml)
+    runner = app.state.runner
+    runner.pricing = _TierPricing()
+
+    # Exact counter returning 95,000 tokens (above 90k low-tier safety cap, below 1M full window).
+    async def fake_count(upstream: str, payload: dict[str, Any]) -> int:
+        return 95_000
+
+    runner.count_tokens = fake_count
+    body = prompt("classify this", stream=False)
+
+    # 1) internal_classifier at 95k tokens skips claude/fake-haiku (90k cap) and falls to aistudio/fake-flash.
+    out_hi = run(runner.run(InboundRequest(
+        path="/v1/messages", payload=body, headers={}, body_bytes=350_000,
+        client_model="offload-classifier", routing_model="offload-classifier",
+        stream=False, request_class="internal_classifier", internal_classifier=True,
+    )))
+    assert out_hi.status == 200 and transport.calls[0].body["model"] == "aistudio/fake-flash"
+
+    # 2) internal_classifier at 60k tokens fits within 90k low-price cap -> uses claude/fake-haiku!
+    async def fake_count_small(upstream: str, payload: dict[str, Any]) -> int:
+        return 60_000
+
+    runner.count_tokens = fake_count_small
+    out_lo = run(runner.run(InboundRequest(
+        path="/v1/messages", payload=body, headers={}, body_bytes=200_000,
+        client_model="offload-classifier", routing_model="offload-classifier",
+        stream=False, request_class="internal_classifier", internal_classifier=True,
+    )))
+    assert out_lo.status == 200 and transport.calls[1].body["model"] == "claude/fake-haiku"
+
+    # 3) Normal (non-classifier) request at 95k tokens is NOT capped by the 90k classifier low-tier limit.
+    runner.count_tokens = fake_count
+    out_norm = run(runner.run(InboundRequest(
+        path="/v1/messages", payload=body, headers={}, body_bytes=350_000,
+        client_model="general-fast", routing_model="general-fast",
+        stream=False, request_class="main", internal_classifier=False,
+    )))
+    assert out_norm.status == 200 and transport.calls[2].body["model"] == "claude/fake-haiku"
+
+

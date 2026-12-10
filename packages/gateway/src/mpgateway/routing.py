@@ -253,6 +253,7 @@ class RouteRunner:
         client_gate: ClientBaseline | None = None, plugins: Any = None, settings: RouteSettings | None = None,
         data_dir: Path | None = None, telemetry: Any = None, log_sink: Any = None,
         count_tokens: Callable[..., Any] | None = None,
+        pricing: Any = None,
     ) -> None:
         self.config_loader = config_loader
         self.executor = executor
@@ -270,6 +271,7 @@ class RouteRunner:
         self.telemetry = telemetry
         self.log_sink = log_sink
         self.count_tokens = count_tokens
+        self.pricing = pricing
         self.source_gate = SourceGate({"aistudio": self.settings.aistudio_max_inflight})
         self.request_classes: dict[str, int] = {}
         self.context_stats: dict[str, dict[str, int]] = {}
@@ -288,6 +290,17 @@ class RouteRunner:
     def budget_for(self, upstream: str) -> int | None:
         """Operator-written context budget for an upstream (``None`` = pass-through)."""
         return context_budget(self.overrides.get() if self.overrides is not None else None, upstream)
+
+    def _effective_budget_for(self, request: InboundRequest, upstream: str) -> int | None:
+        """Effective context budget for ``upstream``, capping internal classifiers to the low-price tier."""
+        budget = self.budget_for(upstream)
+        if request.internal_classifier and self.pricing is not None:
+            fn = getattr(self.pricing, "low_tier_threshold", None)
+            threshold = fn(upstream) if callable(fn) else None
+            if isinstance(threshold, int) and not isinstance(threshold, bool) and threshold > 0:
+                tier_cap = max(1, int(threshold * 0.90))
+                return tier_cap if budget is None else min(budget, tier_cap)
+        return budget
 
     # -- helpers -----------------------------------------------------------------------
     def _channel_members(self, channel: str = "") -> list[str]:
@@ -565,7 +578,7 @@ class RouteRunner:
 
     async def _context_skip(self, state: _RunState, probe: ContextProbe, candidate: CandidateSpec) -> str | None:
         upstream = candidate.upstream or candidate.model
-        budget = self.budget_for(upstream)
+        budget = self._effective_budget_for(state.request, upstream)
         too_long = state.too_long
         if budget is not None and not state.recovering:
             if too_long.rejected_budget is not None and budget <= too_long.rejected_budget:
@@ -578,7 +591,9 @@ class RouteRunner:
                 return f"context_too_long: budget={budget} <= family_rejected={rejected}"
         if self._is_agy(candidate) and probe.countable and candidate.id not in probe.verdicts:
             # The probe receives raw client context; never send it to Antigravity.
-            token_probe = ContextProbe(probe.body, probe.raw_len, countable=False, budget_for=self.budget_for, count=None)
+            token_probe = ContextProbe(
+                probe.body, probe.raw_len, countable=False,
+                budget_for=lambda up: self._effective_budget_for(state.request, up), count=None)
             verdict, detail = await token_probe.verdict(candidate.id, upstream)
             probe.verdicts[candidate.id] = (verdict, detail)
             for species, counts in token_probe.stats.items():
@@ -1526,7 +1541,7 @@ class RouteRunner:
                 specs = [specs[index]] + specs[:index] + specs[index + 1:]
 
         probe = ContextProbe(payload, request.body_bytes, countable=request.path == "/v1/messages",
-                             budget_for=self.budget_for, count=self.count_tokens)
+                             budget_for=lambda up: self._effective_budget_for(request, up), count=self.count_tokens)
         review = has_server_review(payload, request.headers)
         original_has_image = request_has_image(payload)
         tool_choice = payload.get("tool_choice")

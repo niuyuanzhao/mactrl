@@ -241,6 +241,9 @@ def test_pricing_same_provider_rank_prefers_tiered_row_and_keeps_first_tie(tmp_p
     assert table.refresh() is True
     assert table.rates()["model-tiered"].input == 1.5e-6 and len(table.rates()["model-tiered"].tiers) == 1
     assert table.rates()["model-first"].input == 1e-6
+    assert table.low_tier_threshold("claude/model-tiered") == 100_000
+    assert table.low_tier_threshold("model-first") is None
+    assert table.low_tier_threshold("unknown-model") is None
 
 
 def _legacy_record(**extra: Any) -> dict[str, Any]:

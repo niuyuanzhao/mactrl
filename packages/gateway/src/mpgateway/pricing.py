@@ -267,6 +267,27 @@ class PricingTable:
             return rate, key
         return None, None
 
+    def low_tier_threshold(self, model: str) -> int | None:
+        """Return the lowest context-token threshold at which per-token pricing steps up, or ``None``."""
+        table = self.rates()
+        if not table:
+            return None
+        for key in self.candidates(model):
+            rate = table.get(key)
+            if rate is None:
+                continue
+            base_cr = rate.cache_read if rate.cache_read is not None else rate.input
+            base_cc = rate.cache_creation if rate.cache_creation is not None else rate.input
+            step_ups = [
+                tier.threshold for tier in rate.tiers
+                if (tier.input is not None and tier.input > rate.input)
+                or (tier.output is not None and tier.output > rate.output)
+                or (tier.cache_read is not None and tier.cache_read > base_cr)
+                or (tier.cache_creation is not None and tier.cache_creation > base_cc)
+            ]
+            return min(step_ups) if step_ups else None
+        return None
+
     def compute_cost(self, usage: Mapping[str, int], model: str) -> tuple[float | None, str | None]:
         """Return (cost_usd, priced_as) for ``usage.structured_usage`` buckets, or (None, None) when unpriced.
 

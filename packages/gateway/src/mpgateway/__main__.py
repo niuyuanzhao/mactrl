@@ -542,7 +542,8 @@ def build_runtime_app(
         config_loader=config_loader, executor=executor, transport=transport, health=health, thinking=thinking,
         markers=markers, ledger=ledger, compaction=compaction_doc,
         overrides=overrides, client_gate=client_gate, plugins=active_plugins,
-        settings=effective_route_settings, data_dir=state_dir, telemetry=telemetry, log_sink=log_sink, count_tokens=count,
+        settings=effective_route_settings, data_dir=state_dir, telemetry=telemetry, log_sink=log_sink,
+        count_tokens=count, pricing=pricing,
     )
 
     def management_key() -> SecretValue | None:
@@ -581,7 +582,7 @@ def build_runtime_app(
             cool_off_s=_env_float("OFFLOAD_COOL_OFF_S", default=600.0, low=0.0),
             pricing=pricing,
             last_primary_served=runner.last_primary_served,
-            probe_budget_tokens=_env_int("OFFLOAD_PROBE_BUDGET_TOKENS", default=85_000, low=0) or None,
+            probe_budget_tokens=_env_int("OFFLOAD_PROBE_BUDGET_TOKENS", default=75_000, low=0) or None,
             max_stage2_probe_bytes=_env_int("OFFLOAD_MAX_STAGE2_PROBE_BYTES", default=450_000, low=0) or None,
             require_stage1_for_stage2=_env_bool("OFFLOAD_REQUIRE_STAGE1_FOR_STAGE2", default=True),
         )

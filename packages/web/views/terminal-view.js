@@ -1,6 +1,6 @@
 import { createOsc52Clipboard, dumpScreen, parseOsc52 } from '../terminal/input.js';
 import { createSizeFlipGuard, healSplitBase } from '../terminal/fit-guard.js';
-import { DEFAULT_XTERM_OPTIONS } from '../shared/render.js';
+import { DEFAULT_XTERM_OPTIONS, resolveXtermFontSize } from '../shared/render.js';
 
 const osc52SequencePattern = /\x1b\]52;([^\x07\x1b]*)(?:\x07|\x1b\\)/g;
 const osc52Intro = '\x1b]52;';
@@ -163,6 +163,7 @@ export function mountTerminalView({
     }
   }
 
+  const win = doc?.defaultView ?? globalThis.window ?? null;
   if (typeof xtermFactory === 'function') {
     try {
       const mounted = xtermFactory({
@@ -181,7 +182,11 @@ export function mountTerminalView({
         customKeyEventHandler: typeof keyHandler === 'function' ? keyHandler : undefined,
         customWheelEventHandler: typeof wheelHandler === 'function' ? wheelHandler : undefined,
         oscHandlers: { 52: (data) => { handleOsc52(data); return true; } },
-        options: { ...DEFAULT_XTERM_OPTIONS, theme: { ...DEFAULT_XTERM_OPTIONS.theme } },
+        options: {
+          ...DEFAULT_XTERM_OPTIONS,
+          fontSize: resolveXtermFontSize(win, DEFAULT_XTERM_OPTIONS.fontSize),
+          theme: { ...DEFAULT_XTERM_OPTIONS.theme },
+        },
       });
       if (mounted && typeof mounted.write === 'function') {
         xtermHandle = mounted;
@@ -194,7 +199,6 @@ export function mountTerminalView({
             lastLinkError = err instanceof Error ? err.message : String(err);
           }
         }
-        const win = doc?.defaultView ?? globalThis.window ?? null;
         const ResizeObserverCtor = win?.ResizeObserver ?? globalThis.ResizeObserver ?? null;
         if (typeof ResizeObserverCtor === 'function') {
           try {

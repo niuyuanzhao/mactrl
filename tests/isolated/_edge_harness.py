@@ -453,7 +453,8 @@ class EdgeWorkspaceHarness:
                                  f"still present after SIGKILL: {sorted(remaining)}")
 
     def _edge_context(self, viewport: tuple[int, int], *, mobile: bool = False,
-                      has_touch: bool = False, profile: Path | None = None) -> BrowserContext:
+                      has_touch: bool = False, profile: Path | None = None,
+                      device_scale_factor: float | None = None) -> BrowserContext:
         if self._pw is None:
             from playwright.sync_api import sync_playwright
 
@@ -483,6 +484,9 @@ for arg in "$@"; do
 done
 ''' + f'exec {shlex.quote(str(_EDGE))} "--disable-features=$features" "${{args[@]}}"\n', encoding="utf-8")
         launcher.chmod(0o700)
+        extra_ctx: dict[str, object] = {}
+        if device_scale_factor is not None:
+            extra_ctx["device_scale_factor"] = device_scale_factor
         ctx = self._pw.chromium.launch_persistent_context(
             str(profile), executable_path=str(launcher), headless=True, timeout=15000,
             viewport={"width": viewport[0], "height": viewport[1]}, is_mobile=mobile, has_touch=has_touch,
@@ -491,6 +495,7 @@ done
                   "--disable-crash-reporter", "--no-proxy-server",
                   "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1"],
             service_workers="block",
+            **extra_ctx,
         )
         self._resources.callback(self._cleanup, ctx.close)
         ctx.set_default_timeout(6000)
@@ -559,9 +564,10 @@ done
         """Open a distinct persistent mobile device profile."""
         return self._page(self._edge_context(viewport, mobile=True, has_touch=has_touch).pages[0], path)
 
-    def open_second_device(self, viewport: tuple[int, int] = (1440, 900), *, path: str | None = "/") -> Page:
+    def open_second_device(self, viewport: tuple[int, int] = (1440, 900), *, path: str | None = "/",
+                           device_scale_factor: float | None = None) -> Page:
         """Open a desktop profile with independent cookies and local storage."""
-        return self._page(self._edge_context(viewport).pages[0], path)
+        return self._page(self._edge_context(viewport, device_scale_factor=device_scale_factor).pages[0], path)
 
     @staticmethod
     def frames(page: Page) -> list[dict[str, str]]:

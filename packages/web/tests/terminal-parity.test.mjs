@@ -220,8 +220,11 @@ test('S-21 & S-22: SysTerm key handler preserves Ctrl+Z/Shift+Enter, selection_e
   const host = doc.createElement('div');
   const mounted = mountXtermTerminal({ container: host, TerminalCtor: FakeTerminal });
   assert.equal(capturedOpts[0].fontSize, 11);
-  assert.equal(capturedOpts[0].fontFamily, 'ui-monospace, SFMono-Regular, Menlo, monospace');
+  assert.equal(capturedOpts[0].fontFamily, DEFAULT_XTERM_OPTIONS.fontFamily);
+  assert.match(capturedOpts[0].fontFamily, /^'Sarasa Term SC', /);
   assert.equal(capturedOpts[0].cursorBlink, true);
+  assert.equal(capturedOpts[0].customGlyphs, true);
+  assert.equal(capturedOpts[0].rescaleOverlappingGlyphs, true);
   assert.equal(capturedOpts[0].scrollback, 0);
   assert.equal(capturedOpts[0].allowProposedApi, true);
   assert.deepEqual(capturedOpts[0].theme, { background: '#1e1e1e', foreground: '#ddd' });
@@ -240,6 +243,25 @@ test('S-21 & S-22: SysTerm key handler preserves Ctrl+Z/Shift+Enter, selection_e
   });
   assert.deepEqual(factoryArgs[0].options, DEFAULT_XTERM_OPTIONS);
   tv.dispose();
+
+  // Low-DPI window (dpr = 1) bumps mountTerminalView fontSize to 12.
+  const lowDpiDoc = createFakeDocument();
+  lowDpiDoc.defaultView = { devicePixelRatio: 1 };
+  const lowTvHost = lowDpiDoc.createElement('div');
+  const lowFactoryArgs = [];
+  const lowTv = mountTerminalView({
+    container: lowTvHost,
+    session,
+    document: lowDpiDoc,
+    xtermFactory: (opts) => {
+      lowFactoryArgs.push(opts);
+      return { write() {}, dispose() {}, term: { cols: 80, rows: 24, reset() {} } };
+    },
+  });
+  assert.equal(lowFactoryArgs[0].options.fontSize, 12);
+  assert.equal(lowFactoryArgs[0].options.rescaleOverlappingGlyphs, true);
+  assert.equal(lowFactoryArgs[0].options.customGlyphs, true);
+  lowTv.dispose();
   session.disconnect();
 });
 

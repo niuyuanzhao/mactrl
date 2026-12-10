@@ -183,6 +183,7 @@ def test_stamp_index_html_importmap_lazy_assets_capabilities_and_subpage_modes()
         "<!doctype html><html><head>"
         '<link rel="stylesheet" href="/static/shared/tokens.css">\n'
         '<link rel="stylesheet" href="/static/vendor/dist/xterm.css">\n'
+        '<link rel="stylesheet" href="/static/vendor/dist/terminal-fonts.css">\n'
         '<link rel="stylesheet" href="/static/app.css">\n'
         '<link rel="stylesheet" href="/static/preview/preview.css">\n'
         "</head><body>"
@@ -193,6 +194,7 @@ def test_stamp_index_html_importmap_lazy_assets_capabilities_and_subpage_modes()
         "index.html": 100,
         "shared/tokens.css": 101,
         "vendor/dist/xterm.css": 102,
+        "vendor/dist/terminal-fonts.css": 127,
         "app.css": 103,
         "preview/preview.css": 104,
         "entries/main-entry.js": 105,
@@ -257,6 +259,7 @@ def test_stamp_index_html_importmap_lazy_assets_capabilities_and_subpage_modes()
     assert "window.__CAPABILITIES__=" not in default_out
     assert "<body>" in default_out
     assert "/static/vendor/dist/xterm.css?v=102" in default_out
+    assert "/static/vendor/dist/terminal-fonts.css?v=127" in default_out
     assert "/static/preview/preview.css?v=104" in default_out
     assert 'src="/static/entries/main-entry.js?v=105"' in default_out
 
@@ -276,6 +279,7 @@ def test_stamp_index_html_importmap_lazy_assets_capabilities_and_subpage_modes()
     assert 'window.__CAPABILITIES__={"bundles": ["control-panel", "explainer"], "version": "1.2.3"};' in svc_out
     assert '<body class="win ws-service-window">' in svc_out
     assert "xterm.css" not in svc_out
+    assert "terminal-fonts.css" not in svc_out
     assert "preview.css" not in svc_out
     assert "/static/app.css?v=103" in svc_out
     assert 'src="/static/entries/detached-panel-entry.js?v=106"' in svc_out
@@ -284,6 +288,7 @@ def test_stamp_index_html_importmap_lazy_assets_capabilities_and_subpage_modes()
     code_out = stamp_index_html(sample_html, "ver123", stamps, capabilities=caps, page_mode="code")
     assert '<body class="win win-code ws-code-window">' in code_out
     assert "xterm.css" not in code_out
+    assert "terminal-fonts.css" not in code_out
     assert "preview.css" not in code_out
     assert 'src="/static/entries/detached-panel-entry.js?v=106"' in code_out
 
@@ -291,6 +296,7 @@ def test_stamp_index_html_importmap_lazy_assets_capabilities_and_subpage_modes()
     explain_out = stamp_index_html(sample_html, "ver123", stamps, capabilities=caps, page_mode="explain")
     assert '<body class="win win-explain ws-explainer-window">' in explain_out
     assert "xterm.css" not in explain_out
+    assert "terminal-fonts.css" not in explain_out
     assert "/static/preview/preview.css?v=104" in explain_out
     assert 'src="/static/entries/detached-explainer-entry.js?v=107"' in explain_out
 
@@ -298,6 +304,7 @@ def test_stamp_index_html_importmap_lazy_assets_capabilities_and_subpage_modes()
     pop_out = stamp_index_html(sample_html, "ver123", stamps, capabilities=caps, page_mode="pop")
     assert '<body class="pop">' in pop_out
     assert "xterm.css" not in pop_out
+    assert "terminal-fonts.css" not in pop_out
     assert "/static/preview/preview.css?v=104" in pop_out
     assert 'src="/static/entries/main-entry.js?v=105"' in pop_out
 
@@ -328,6 +335,7 @@ def test_landing_handler_subpage_modes_and_capabilities(tmp_path: Path) -> None:
         "<!doctype html><html><head>"
         '<link rel="stylesheet" href="/static/shared/tokens.css">\n'
         '<link rel="stylesheet" href="/static/vendor/dist/xterm.css">\n'
+        '<link rel="stylesheet" href="/static/vendor/dist/terminal-fonts.css">\n'
         '<link rel="stylesheet" href="/static/app.css">\n'
         '<link rel="stylesheet" href="/static/preview/preview.css">\n'
         "</head><body>"
@@ -337,6 +345,7 @@ def test_landing_handler_subpage_modes_and_capabilities(tmp_path: Path) -> None:
     )
     (static / "shared" / "tokens.css").write_text(":root{}", encoding="utf-8")
     (static / "vendor" / "dist" / "xterm.css").write_text(".xterm{}", encoding="utf-8")
+    (static / "vendor" / "dist" / "terminal-fonts.css").write_text("@font-face{}", encoding="utf-8")
     (static / "app.css").write_text("body{}", encoding="utf-8")
     (static / "preview" / "preview.css").write_text(".pv{}", encoding="utf-8")
     (static / "entries" / "main-entry.js").write_text("export {};", encoding="utf-8")
@@ -352,6 +361,7 @@ def test_landing_handler_subpage_modes_and_capabilities(tmp_path: Path) -> None:
             home = (await client.fetch(base + "/")).body.decode()
             assert "<body>" in home
             assert "/static/vendor/dist/xterm.css?v=" in home
+            assert "/static/vendor/dist/terminal-fonts.css?v=" in home
             assert "/static/preview/preview.css?v=" in home
             assert "/static/entries/main-entry.js?v=" in home
             assert '<script type="importmap">' in home
@@ -364,22 +374,22 @@ def test_landing_handler_subpage_modes_and_capabilities(tmp_path: Path) -> None:
 
             svc = (await client.fetch(base + "/?win=svc")).body.decode()
             assert '<body class="win ws-service-window">' in svc
-            assert "xterm.css" not in svc and "preview.css" not in svc
+            assert "xterm.css" not in svc and "terminal-fonts.css" not in svc and "preview.css" not in svc
             assert "/static/entries/detached-panel-entry.js?v=" in svc
 
             code = (await client.fetch(base + "/?win=code")).body.decode()
             assert '<body class="win win-code ws-code-window">' in code
-            assert "xterm.css" not in code and "preview.css" not in code
+            assert "xterm.css" not in code and "terminal-fonts.css" not in code and "preview.css" not in code
             assert "/static/entries/detached-panel-entry.js?v=" in code
 
             explain = (await client.fetch(base + "/?win=explain")).body.decode()
             assert '<body class="win win-explain ws-explainer-window">' in explain
-            assert "xterm.css" not in explain and "/static/preview/preview.css?v=" in explain
+            assert "xterm.css" not in explain and "terminal-fonts.css" not in explain and "/static/preview/preview.css?v=" in explain
             assert "/static/entries/detached-explainer-entry.js?v=" in explain
 
             pop = (await client.fetch(base + "/?pop=1")).body.decode()
             assert '<body class="pop">' in pop
-            assert "xterm.css" not in pop and "/static/preview/preview.css?v=" in pop
+            assert "xterm.css" not in pop and "terminal-fonts.css" not in pop and "/static/preview/preview.css?v=" in pop
             assert "/static/entries/main-entry.js?v=" in pop
 
     asyncio.run(run())

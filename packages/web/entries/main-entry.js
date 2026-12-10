@@ -40,6 +40,7 @@ const WIN_MODE_META = Object.freeze(Object.assign(Object.create(null), {
 
 const terminalVendorStyles = Object.freeze([
   '/static/vendor/dist/xterm.css',
+  '/static/vendor/dist/terminal-fonts.css',
 ]);
 
 const documentVendorStyles = Object.freeze([

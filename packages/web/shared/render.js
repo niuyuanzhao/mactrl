@@ -229,11 +229,48 @@ function unwrapAddonCtor(ctorOrNamespace, expectedKey, paramName) {
   throw new TypeError(`Expected ${paramName} to be a constructor function or UMD namespace exposing ${expectedKey}.`);
 }
 
+export const TERMINAL_FONT_FAMILY = "'Sarasa Term SC', ui-monospace, SFMono-Regular, Menlo, 'Noto Sans Mono CJK SC', monospace";
+export const LOW_DPI_XTERM_FONT_SIZE = 12;
+export const LOW_DPI_DPR_THRESHOLD = 1.25;
+
+const GENERIC_FONT_FAMILIES = new Set([
+  'serif', 'sans-serif', 'monospace', 'ui-monospace', 'cursive', 'fantasy', 'system-ui',
+]);
+
+function normalizeFontFamilyName(raw) {
+  if (typeof raw !== 'string') return '';
+  let name = raw.trim();
+  if ((name.startsWith("'") && name.endsWith("'")) || (name.startsWith('"') && name.endsWith('"'))) {
+    name = name.slice(1, -1).trim();
+  }
+  return name;
+}
+
+export function extractPrimaryFontFamily(fontFamily) {
+  if (typeof fontFamily !== 'string') return null;
+  for (const part of fontFamily.split(',')) {
+    const name = normalizeFontFamilyName(part);
+    if (!name) continue;
+    return GENERIC_FONT_FAMILIES.has(name.toLowerCase()) ? null : name;
+  }
+  return null;
+}
+
+export function resolveXtermFontSize(hostWin, baseFontSize = DEFAULT_XTERM_OPTIONS.fontSize) {
+  const dpr = Number(hostWin?.devicePixelRatio);
+  if (Number.isFinite(dpr) && dpr > 0 && dpr <= LOW_DPI_DPR_THRESHOLD) {
+    return Math.max(baseFontSize, LOW_DPI_XTERM_FONT_SIZE);
+  }
+  return baseFontSize;
+}
+
 export const DEFAULT_XTERM_OPTIONS = Object.freeze({
   fontSize: 11,
-  fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+  fontFamily: TERMINAL_FONT_FAMILY,
   scrollback: 0,
   cursorBlink: true,
+  customGlyphs: true,
+  rescaleOverlappingGlyphs: true,
   theme: Object.freeze({ background: '#1e1e1e', foreground: '#ddd' }),
   allowProposedApi: true,
 });
@@ -265,9 +302,14 @@ export function mountXtermTerminal({
   const ResolvedWebLinksAddon = unwrapAddonCtor(WebLinksAddonCtor, 'WebLinksAddon', 'WebLinksAddonCtor');
   const ResolvedWebglAddon = unwrapAddonCtor(WebglAddonCtor, 'WebglAddon', 'WebglAddonCtor');
 
+  const hostWin = container?.ownerDocument?.defaultView ?? globalThis.window ?? null;
+  const resolvedFontSize = options?.fontSize === undefined
+    ? resolveXtermFontSize(hostWin, DEFAULT_XTERM_OPTIONS.fontSize)
+    : options.fontSize;
   const termOptions = {
     ...DEFAULT_XTERM_OPTIONS,
     ...options,
+    fontSize: resolvedFontSize,
     theme: { ...DEFAULT_XTERM_OPTIONS.theme, ...(options?.theme && typeof options.theme === 'object' ? options.theme : {}) },
   };
   if (typeof onLinkActivate === 'function' && termOptions.linkHandler === undefined) {
@@ -288,6 +330,7 @@ export function mountXtermTerminal({
   let webglAddon = null;
   let webglActive = false;
   let disposed = false;
+  let repairWebglCanvasDpr = () => {};
 
   const trackDisposable = (entry) => {
     if (entry && typeof entry.dispose === 'function' && !trackedDisposables.has(entry)) {
@@ -335,10 +378,9 @@ export function mountXtermTerminal({
       // Guard against Chromium device-emulation / headless ResizeObserver bug where
       // devicePixelContentBoxSize reports 1× CSS pixels at devicePixelRatio > 1, causing
       // @xterm/addon-webgl to shrink canvas.{width,height} to 1× while gl.viewport stays dpr×.
-      const hostWin = container?.ownerDocument?.defaultView ?? globalThis.window ?? null;
       const RepairRO = hostWin?.ResizeObserver ?? globalThis.ResizeObserver ?? null;
       const getWebglCanvas = () => container?.querySelector?.('.xterm-screen canvas:not(.xterm-link-layer)') ?? null;
-      const repairWebglCanvasDpr = () => {
+      repairWebglCanvasDpr = () => {
         if (disposed || !webglActive) return;
         const dpr = Number(hostWin?.devicePixelRatio);
         if (!Number.isFinite(dpr) || dpr <= 1.01) return;
@@ -419,6 +461,76 @@ export function mountXtermTerminal({
   function fit() {
     if (disposed || !fitAddon || typeof fitAddon.fit !== 'function') return null;
     return fitAddon.fit();
+  }
+
+  // Re-measure xterm CharSizeService and rebuild the WebGL glyph atlas whenever the
+  // self-hosted terminal webfont (initial or lazy unicode-range slice) finishes loading.
+  const primaryFontFamily = extractPrimaryFontFamily(termOptions.fontFamily);
+  const fontSet = container?.ownerDocument?.fonts ?? null;
+  if (fontSet && primaryFontFamily) {
+    const primaryLower = primaryFontFamily.toLowerCase();
+    let fontRefreshQueued = false;
+    const refreshForLoadedFonts = () => {
+      fontRefreshQueued = false;
+      if (disposed) return;
+      try { term._core?._charSizeService?.measure?.(); } catch { /* Best-effort re-measure. */ }
+      try { term.clearTextureAtlas?.(); } catch { /* Best-effort atlas reset. */ }
+      try { fit(); } catch { /* Best-effort fit after metric change. */ }
+      repairWebglCanvasDpr();
+      if (typeof term.refresh === 'function' && Number.isSafeInteger(term.rows) && term.rows > 0) {
+        try { term.refresh(0, term.rows - 1); } catch { /* Best-effort redraw. */ }
+      }
+    };
+    const scheduleFontRefresh = () => {
+      if (disposed || fontRefreshQueued) return;
+      fontRefreshQueued = true;
+      queueMicrotask(refreshForLoadedFonts);
+    };
+    const onFontsLoadingDone = (event) => {
+      if (disposed) return;
+      const faces = event?.fontfaces;
+      if (Array.isArray(faces) && faces.length > 0) {
+        const matched = faces.some((face) => normalizeFontFamilyName(face?.family).toLowerCase() === primaryLower);
+        if (!matched) return;
+      }
+      scheduleFontRefresh();
+    };
+    if (typeof fontSet.addEventListener === 'function') {
+      fontSet.addEventListener('loadingdone', onFontsLoadingDone);
+      trackDisposable({
+        dispose: () => {
+          try { fontSet.removeEventListener?.('loadingdone', onFontsLoadingDone); } catch {}
+        },
+      });
+    }
+    const fontPx = Number.isFinite(Number(termOptions.fontSize)) && Number(termOptions.fontSize) > 0
+      ? Number(termOptions.fontSize)
+      : DEFAULT_XTERM_OPTIONS.fontSize;
+    const coreFontSpecs = [
+      [`400 ${fontPx}px "${primaryFontFamily}"`, 'W'],
+      [`400 ${fontPx}px "${primaryFontFamily}"`, '中'],
+      [`700 ${fontPx}px "${primaryFontFamily}"`, 'W'],
+      [`700 ${fontPx}px "${primaryFontFamily}"`, '中'],
+    ];
+    const alreadyReady = typeof fontSet.check === 'function' && coreFontSpecs.every(([spec, sample]) => {
+      try { return Boolean(fontSet.check(spec, sample)); } catch { return false; }
+    });
+    if (!alreadyReady) {
+      if (typeof fontSet.load === 'function') {
+        Promise.allSettled(coreFontSpecs.map(([spec, sample]) => fontSet.load(spec, sample)))
+          .then((results) => {
+            if (disposed) return;
+            const anyLoaded = results.some((r) => r.status === 'fulfilled' && Array.isArray(r.value) && r.value.length > 0);
+            if (anyLoaded) scheduleFontRefresh();
+          })
+          .catch(() => {});
+      }
+      if (fontSet.ready && typeof fontSet.ready.then === 'function') {
+        fontSet.ready.then(() => {
+          if (!disposed) scheduleFontRefresh();
+        }).catch(() => {});
+      }
+    }
   }
 
   function proposeDimensions() {

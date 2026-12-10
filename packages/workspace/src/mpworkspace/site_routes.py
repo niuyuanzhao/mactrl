@@ -85,10 +85,10 @@ _PAGE_BODY_CLASSES: dict[str, str] = {
     "pop": "pop",
 }
 _PAGE_STRIP_STYLES: dict[str, tuple[str, ...]] = {
-    "svc": ("vendor/dist/xterm.css", "preview/preview.css"),
-    "code": ("vendor/dist/xterm.css", "preview/preview.css"),
-    "explain": ("vendor/dist/xterm.css",),
-    "pop": ("vendor/dist/xterm.css",),
+    "svc": ("vendor/dist/xterm.css", "vendor/dist/terminal-fonts.css", "preview/preview.css"),
+    "code": ("vendor/dist/xterm.css", "vendor/dist/terminal-fonts.css", "preview/preview.css"),
+    "explain": ("vendor/dist/xterm.css", "vendor/dist/terminal-fonts.css"),
+    "pop": ("vendor/dist/xterm.css", "vendor/dist/terminal-fonts.css"),
 }
 _PAGE_DEDICATED_ENTRIES: dict[str, str] = {
     "svc": "entries/detached-panel-entry.js",

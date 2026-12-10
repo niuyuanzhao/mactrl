@@ -1114,13 +1114,31 @@ test('resolveStaticAssetUrl uses valid ?v= stamped URLs from window.__ASSET_URLS
   assert.equal(resolveStaticAssetUrl('/static/vendor/dist/pdf.worker.mjs', win), '/static/vendor/dist/pdf.worker.mjs');
 });
 
-test('mountXtermTerminal enforces legacy fontSize 11 defaults and repairs WebGL canvas DPR shrinkage under emulated ResizeObserver', async () => {
-  const { mountXtermTerminal, DEFAULT_XTERM_OPTIONS } = await import('../shared/render.js');
+test('mountXtermTerminal enforces self-hosted CJK 1:2 font defaults, low-DPI sizing, font-load atlas rebuild, and WebGL DPR repair', async () => {
+  const {
+    mountXtermTerminal,
+    DEFAULT_XTERM_OPTIONS,
+    TERMINAL_FONT_FAMILY,
+    LOW_DPI_XTERM_FONT_SIZE,
+    resolveXtermFontSize,
+    extractPrimaryFontFamily,
+  } = await import('../shared/render.js');
   assert.equal(DEFAULT_XTERM_OPTIONS.fontSize, 11);
-  assert.equal(DEFAULT_XTERM_OPTIONS.fontFamily, 'ui-monospace, SFMono-Regular, Menlo, monospace');
+  assert.equal(DEFAULT_XTERM_OPTIONS.fontFamily, TERMINAL_FONT_FAMILY);
+  assert.match(TERMINAL_FONT_FAMILY, /^'Sarasa Term SC', /);
   assert.equal(DEFAULT_XTERM_OPTIONS.scrollback, 0);
   assert.equal(DEFAULT_XTERM_OPTIONS.cursorBlink, true);
+  assert.equal(DEFAULT_XTERM_OPTIONS.customGlyphs, true);
+  assert.equal(DEFAULT_XTERM_OPTIONS.rescaleOverlappingGlyphs, true);
   assert.equal(DEFAULT_XTERM_OPTIONS.allowProposedApi, true);
+  assert.equal(LOW_DPI_XTERM_FONT_SIZE, 12);
+  assert.equal(extractPrimaryFontFamily(TERMINAL_FONT_FAMILY), 'Sarasa Term SC');
+  assert.equal(extractPrimaryFontFamily('monospace'), null);
+  assert.equal(resolveXtermFontSize({ devicePixelRatio: 1 }), 12);
+  assert.equal(resolveXtermFontSize({ devicePixelRatio: 1.25 }), 12);
+  assert.equal(resolveXtermFontSize({ devicePixelRatio: 1.5 }), 11);
+  assert.equal(resolveXtermFontSize({ devicePixelRatio: 2 }), 11);
+  assert.equal(resolveXtermFontSize(null), 11);
 
   let roCallback = null;
   let roDisconnected = false;
@@ -1159,6 +1177,8 @@ test('mountXtermTerminal enforces legacy fontSize 11 defaults and repairs WebGL 
     WebglAddonCtor: FakeWebglAddon,
   });
   assert.equal(seenOptions.fontSize, 11);
+  assert.equal(seenOptions.customGlyphs, true);
+  assert.equal(seenOptions.rescaleOverlappingGlyphs, true);
   assert.equal(glCanvas.width, 767);
   assert.equal(glCanvas.height, 1378);
   assert.deepEqual(refreshes, [[0, 52]]);
@@ -1173,4 +1193,84 @@ test('mountXtermTerminal enforces legacy fontSize 11 defaults and repairs WebGL 
 
   mounted.dispose();
   assert.equal(roDisconnected, true);
+
+  // Low-DPI (dpr = 1) bumps default fontSize to 12, proactively loads Sarasa Term SC slices,
+  // re-measures CharSizeService, clears WebGL texture atlas, refits, and handles lazy loadingdone.
+  const loadCalls = [];
+  const fontListeners = new Map();
+  let resolveCoreLoad;
+  const coreLoadPromise = new Promise((res) => { resolveCoreLoad = res; });
+  const fakeFontSet = {
+    check() { return false; },
+    load(spec, sample) {
+      loadCalls.push([spec, sample]);
+      return coreLoadPromise;
+    },
+    ready: Promise.resolve(),
+    addEventListener(type, fn) { fontListeners.set(type, fn); },
+    removeEventListener(type, fn) { if (fontListeners.get(type) === fn) fontListeners.delete(type); },
+  };
+  const lowDpiEvents = [];
+  let lowDpiSeenOpts = null;
+  class LowDpiTerminal {
+    constructor(opts) {
+      lowDpiSeenOpts = opts;
+      this.rows = 30;
+      this.cols = 100;
+      this._core = { _charSizeService: { measure() { lowDpiEvents.push('measure'); } } };
+    }
+    open() {}
+    loadAddon() {}
+    clearTextureAtlas() { lowDpiEvents.push('clearAtlas'); }
+    refresh(s, e) { lowDpiEvents.push(`refresh:${s}-${e}`); }
+    dispose() {}
+  }
+  class LowDpiFitAddon {
+    fit() { lowDpiEvents.push('fit'); }
+    dispose() {}
+  }
+  const lowDpiContainer = {
+    ownerDocument: { defaultView: { devicePixelRatio: 1 }, fonts: fakeFontSet },
+    querySelector() { return null; },
+  };
+  const lowMounted = mountXtermTerminal({
+    container: lowDpiContainer,
+    TerminalCtor: LowDpiTerminal,
+    FitAddonCtor: LowDpiFitAddon,
+  });
+  assert.equal(lowDpiSeenOpts.fontSize, 12);
+  assert.deepEqual(loadCalls, [
+    ['400 12px "Sarasa Term SC"', 'W'],
+    ['400 12px "Sarasa Term SC"', '中'],
+    ['700 12px "Sarasa Term SC"', 'W'],
+    ['700 12px "Sarasa Term SC"', '中'],
+  ]);
+  resolveCoreLoad([{ family: "'Sarasa Term SC'" }]);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(lowDpiEvents.slice(0, 4), ['measure', 'clearAtlas', 'fit', 'refresh:0-29']);
+
+  // Unrelated font family loadingdone must NOT rebuild terminal atlas.
+  const countBeforeOther = lowDpiEvents.length;
+  fontListeners.get('loadingdone')?.({ fontfaces: [{ family: 'KaTeX_Main' }] });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(lowDpiEvents.length, countBeforeOther);
+
+  // Lazy cjk-ext slice loadingdone for Sarasa Term SC MUST re-measure & clear atlas.
+  fontListeners.get('loadingdone')?.({ fontfaces: [{ family: '"Sarasa Term SC"' }] });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(lowDpiEvents.length, countBeforeOther + 4);
+
+  // Explicit options.fontSize must override low-DPI default.
+  let explicitOpts = null;
+  const explicitMounted = mountXtermTerminal({
+    container: lowDpiContainer,
+    TerminalCtor: class { constructor(o) { explicitOpts = o; } open() {} dispose() {} },
+    options: { fontSize: 14 },
+  });
+  assert.equal(explicitOpts.fontSize, 14);
+  explicitMounted.dispose();
+
+  // Disposing unregisters loadingdone listener cleanly and suppresses further refreshes.
+  lowMounted.dispose();
+  assert.equal(fontListeners.has('loadingdone'), false);
 });

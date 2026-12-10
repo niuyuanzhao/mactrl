@@ -356,7 +356,7 @@ test('push fallback stays visible and click dispatch carries passive intent on b
 test('vendor manifest records every audited digest, replayable IME patch, and WebGL removal gate', () => {
   const { schemaVersion, assets } = JSON.parse(readFileSync(new URL('../vendor/manifest.json', import.meta.url), 'utf8'));
   assert.equal(schemaVersion, 1);
-  assert.equal(Object.keys(assets).length, 39);
+  assert.equal(Object.keys(assets).length, 47);
   for (const asset of Object.values(assets)) {
     assert.match(asset.sha256, /^[0-9a-f]{64}$/);
     assert.ok(Number.isSafeInteger(asset.bytes) && asset.bytes > 0);
@@ -379,4 +379,18 @@ test('vendor manifest records every audited digest, replayable IME patch, and We
   assert.match(webgl.removeWhen.device, /actual atlas merges/);
   assert.deepEqual(['pdf.mjs', 'markdown-it.min.js', 'katex.min.js', 'mermaid.min.js', 'unified-latex.min.js', 'mathsplit.min.js']
     .map((name) => assets[name].version), ['4.10.38', '15.0.2', '0.18.1', '12.3.0', '1.8.4', '0.18.1']);
+  for (const key of [
+    'terminal-fonts.css',
+    'fonts/SarasaTermSC.LICENSE',
+    'fonts/SarasaTermSC-Regular-latin.woff2',
+    'fonts/SarasaTermSC-Regular-cjk-common.woff2',
+    'fonts/SarasaTermSC-Regular-cjk-ext.woff2',
+    'fonts/SarasaTermSC-Bold-latin.woff2',
+    'fonts/SarasaTermSC-Bold-cjk-common.woff2',
+    'fonts/SarasaTermSC-Bold-cjk-ext.woff2',
+  ]) {
+    assert.equal(assets[key]?.package, 'sarasa-gothic');
+    assert.equal(assets[key]?.version, '1.0.44');
+    assert.equal(assets[key]?.license, 'OFL-1.1');
+  }
 });

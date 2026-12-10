@@ -291,7 +291,8 @@ class UcpPanel:
                     route_budget = rc.get("route_input_budget") if isinstance(rc, dict) else None
                     if route_budget is None and raw_budget is not None:
                         route_budget = raw_budget
-                    row_ctx["route_budget"] = route_budget
+                    if route_budget is not None or isinstance(rc, dict):
+                        row_ctx["route_budget"] = route_budget
                     if isinstance(rc, dict) and "effective_budget" in rc:
                         row_ctx["effective_budget"] = rc.get("effective_budget")
                         row_ctx["effective_source"] = rc.get("effective_source")

@@ -42,7 +42,7 @@
           ],
           "removeWhen": {
             "upstream": "Ship #5614 or equivalent: accept direct commits regardless of composed/keydown when idle; suppress composition-owned commits while active or sending; preserve accessible routing. #5614 was open at audit; no qualifying release verified.",
-            "device": "Real iPhone/iPad Safari and the supported iOS WKWebView: type Chinese punctuation and emoji via the native keyboard, including direct commits with and without keydown, during and immediately after composition. Trace idle composed=true commits as well as insertText while the helper is active/pending; expected text exactly once, no intermediate composition sent. Repeat on macOS WKWebView/Safari. Start from xterm-input-stress.py cases 5–6; add explicit composed/keydown/state coverage. |"
+            "device": "Real iPhone/iPad Safari and the supported iOS WKWebView: type Chinese punctuation and emoji via the native keyboard, including direct commits with and without keydown, during and immediately after composition. Trace idle composed=true commits as well as insertText while the helper is active/pending; expected text exactly once, no intermediate composition sent. Repeat on macOS WKWebView/Safari. Start from xterm-input-stress.py cases 5\u20136; add explicit composed/keydown/state coverage. |"
           },
           "references": [
             "https://github.com/xtermjs/xterm.js/pull/5614"
@@ -64,7 +64,7 @@
           ],
           "removeWhen": {
             "upstream": "Ship the d034164 single-pending poll behavior or equivalent, with a way for P3 to arbitrate the poll if P3 is still carried. Present in both 6.1.0-beta.292 and 6.1.0-beta.340; neither is a full-stack replacement.",
-            "device": "On real iOS touch IME and Android with a physical keyboard, cover rapid same/different letters, repeated 229 before the callback, and poll-only deletion. Confirm the one-pending-poll path is exercised (not masked by P3); the expected text and DEL arrive once and in order. Replay a same-tick poll-only burst as a dedicated control alongside cases 1–3, 7–8. |"
+            "device": "On real iOS touch IME and Android with a physical keyboard, cover rapid same/different letters, repeated 229 before the callback, and poll-only deletion. Confirm the one-pending-poll path is exercised (not masked by P3); the expected text and DEL arrive once and in order. Replay a same-tick poll-only burst as a dedicated control alongside cases 1\u20133, 7\u20138. |"
           }
         },
         {
@@ -79,7 +79,7 @@
           ],
           "removeWhen": {
             "upstream": "Ship a single owner per committed change, e.g. an accepted direct send cancels/consumes the same pending poll; keep functional fallback if no direct send occurs. Timer dedup alone is not enough. No qualifying release verified.",
-            "device": "Real iOS Safari/WKWebView: trace native 229 followed by value mutation and direct insertText, in one turn and across turns. Exercise fast repeated characters, predictive commits and mixed keyboard input; require exactly one logical send per commit. Then verify a poll-only deletion still emits 0x7f. Cases 1–3, 5–8. |"
+            "device": "Real iOS Safari/WKWebView: trace native 229 followed by value mutation and direct insertText, in one turn and across turns. Exercise fast repeated characters, predictive commits and mixed keyboard input; require exactly one logical send per commit. Then verify a poll-only deletion still emits 0x7f. Cases 1\u20133, 5\u20138. |"
           }
         },
         {
@@ -94,7 +94,7 @@
           ],
           "removeWhen": {
             "upstream": "Resolve #6078 in the shipped artifact: old textarea history must never be emitted as fresh input, without clearing data required by active/deferred commits, polls or screen readers. A robust position-aware diff could replace the sweep; a same-length rewrite that still replays stale content fails. No qualifying release verified.",
-            "device": "On real iOS and macOS WebKit, type uppercase letters and spaces, then perform an actual IME replacement outside composition. No prior text may be resent; verify the exact edit bytes, not just absence of one substring. Check an overlapping commit and deletion for loss. Enable screenReaderMode with VoiceOver and verify audible announcements and correct stdin. Cases 9–10 check residual value and history replay; add exact replacement and accessibility assertions. |"
+            "device": "On real iOS and macOS WebKit, type uppercase letters and spaces, then perform an actual IME replacement outside composition. No prior text may be resent; verify the exact edit bytes, not just absence of one substring. Check an overlapping commit and deletion for loss. Enable screenReaderMode with VoiceOver and verify audible announcements and correct stdin. Cases 9\u201310 check residual value and history replay; add exact replacement and accessibility assertions. |"
           },
           "references": [
             "https://github.com/xtermjs/xterm.js/issues/6078"
@@ -120,7 +120,7 @@
           ],
           "removeWhen": {
             "upstream": "Deduplicate the late DOM echo after the deferred send finishes, without conflating distinct identical commits; also preserve immediate-keydown prefix accounting. #6041 alone is not a substitute. No qualifying release verified.",
-            "device": "On real iOS WebKit, capture native compositionend → deferred send → matching input(insertText) and require one phrase, not two. Check input-before-end and a macOS input-source key that ends composition early. Intentionally commit identical phrases twice, including rapid fresh compositions inside 250 ms when reproducible, plus 400/900 ms above-window controls; both genuine phrases must arrive. Replay 0/20/60 ms late input and the repeat controls in cases 11–15. |"
+            "device": "On real iOS WebKit, capture native compositionend \u2192 deferred send \u2192 matching input(insertText) and require one phrase, not two. Check input-before-end and a macOS input-source key that ends composition early. Intentionally commit identical phrases twice, including rapid fresh compositions inside 250 ms when reproducible, plus 400/900 ms above-window controls; both genuine phrases must arrive. Replay 0/20/60 ms late input and the repeat controls in cases 11\u201315. |"
           }
         },
         {
@@ -143,7 +143,7 @@
           ],
           "removeWhen": {
             "upstream": "Ship per-composition end ownership: an extra end for an already-finished composition cannot send again, but a new start re-arms immediately. A timeout-only cutoff is not equivalent. No qualifying release verified.",
-            "device": "On a real iPhone using the affected Chinese IME (recorded on iOS 18.7), capture insertCompositionText → deleteCompositionText → insertFromComposition → real end → empty end. Require one commit; capture two adjacent genuine compositions and require two, even with identical phrases. Replay cumulative textarea state at 0/19/60/150/290 ms in cases 16–21. A device run with no extra end observed does not verify the failure path. |"
+            "device": "On a real iPhone using the affected Chinese IME (recorded on iOS 18.7), capture insertCompositionText \u2192 deleteCompositionText \u2192 insertFromComposition \u2192 real end \u2192 empty end. Require one commit; capture two adjacent genuine compositions and require two, even with identical phrases. Replay cumulative textarea state at 0/19/60/150/290 ms in cases 16\u201321. A device run with no extra end observed does not verify the failure path. |"
           }
         },
         {
@@ -158,7 +158,7 @@
           ],
           "removeWhen": {
             "upstream": "Ship one-shot keypress dedup or equivalent: suppress only the paired input and accept later independent input even with no keyup. Related #6144 and #6089 are not evidence of this fix. No qualifying release verified.",
-            "device": "On real Linux Plasma/Wayland with Edge and the affected IME, trace a punctuation commit that produces keypress + input, then one producing input only, with neither producing keydown/keyup. Require both punctuation marks without an arrow-key reset, exactly one emission for the paired commit, and correct punctuation around a pinyin commit. Cases 22–25 use CDP type=char and Input.insertText; mutate-xtermime.sh checks removal, reset-only and missing-set mutations on copies. |"
+            "device": "On real Linux Plasma/Wayland with Edge and the affected IME, trace a punctuation commit that produces keypress + input, then one producing input only, with neither producing keydown/keyup. Require both punctuation marks without an arrow-key reset, exactly one emission for the paired commit, and correct punctuation around a pinyin commit. Cases 22\u201325 use CDP type=char and Input.insertText; mutate-xtermime.sh checks removal, reset-only and missing-set mutations on copies. |"
           },
           "references": [
             "https://github.com/xtermjs/xterm.js/issues/6144",
@@ -410,6 +410,86 @@
       "version": "0.18.1",
       "bytes": 13568,
       "sha256": "71d517d67827787cfabdf186914cc3358eda539e37931941f2b2fd4a21f68c0b"
+    },
+    "terminal-fonts.css": {
+      "package": "sarasa-gothic",
+      "version": "1.0.44",
+      "license": "OFL-1.1",
+      "bytes": 136514,
+      "sha256": "bb5de44d884de8941270f6e78f5763bbc08e01bfc635133ac5a3aedbec800ab2",
+      "source": "https://github.com/be5invis/Sarasa-Gothic/releases/download/v1.0.44/SarasaTermSC-TTF-1.0.44.7z",
+      "archiveSha256": "6dd68512cd2d3db5be36e708976ff870578d7a7298a5b8011d86176606f8570c",
+      "note": "Generated @font-face unicode-range stylesheet for Sarasa Term SC slices"
+    },
+    "fonts/SarasaTermSC.LICENSE": {
+      "package": "sarasa-gothic",
+      "version": "1.0.44",
+      "license": "OFL-1.1",
+      "bytes": 4702,
+      "sha256": "32c932e0dbae4f6e6386964bbc2d04178707665a05ca65cf636241af13d50a53",
+      "source": "https://github.com/be5invis/Sarasa-Gothic/releases/download/v1.0.44/SarasaTermSC-TTF-1.0.44.7z",
+      "archiveSha256": "6dd68512cd2d3db5be36e708976ff870578d7a7298a5b8011d86176606f8570c",
+      "note": "SIL Open Font License 1.1 from be5invis/Sarasa-Gothic v1.0.44"
+    },
+    "fonts/SarasaTermSC-Regular-latin.woff2": {
+      "package": "sarasa-gothic",
+      "version": "1.0.44",
+      "license": "OFL-1.1",
+      "bytes": 174744,
+      "sha256": "e80f3d5d22de4ee879674c66800f461321f1e05606fb1dbf43c030e99501a8b1",
+      "source": "https://github.com/be5invis/Sarasa-Gothic/releases/download/v1.0.44/SarasaTermSC-TTF-1.0.44.7z",
+      "archiveSha256": "6dd68512cd2d3db5be36e708976ff870578d7a7298a5b8011d86176606f8570c",
+      "note": "SarasaTermSC-Regular.ttf hinted WOFF2 slice: Latin/Greek/Cyrillic/Symbols/Box/Braille/Powerline"
+    },
+    "fonts/SarasaTermSC-Regular-cjk-common.woff2": {
+      "package": "sarasa-gothic",
+      "version": "1.0.44",
+      "license": "OFL-1.1",
+      "bytes": 1501256,
+      "sha256": "69939caef02588d9a09f60996a9dc662b05db1043b38856dc1114541eabd740a",
+      "source": "https://github.com/be5invis/Sarasa-Gothic/releases/download/v1.0.44/SarasaTermSC-TTF-1.0.44.7z",
+      "archiveSha256": "6dd68512cd2d3db5be36e708976ff870578d7a7298a5b8011d86176606f8570c",
+      "note": "SarasaTermSC-Regular.ttf hinted WOFF2 slice: CJK Punctuation/Kana/Fullwidth + GB2312 ideographs"
+    },
+    "fonts/SarasaTermSC-Regular-cjk-ext.woff2": {
+      "package": "sarasa-gothic",
+      "version": "1.0.44",
+      "license": "OFL-1.1",
+      "bytes": 3447100,
+      "sha256": "336b53d289e253c921b179f56cb31590223e31e3c385c86ce339bf84a9b4da71",
+      "source": "https://github.com/be5invis/Sarasa-Gothic/releases/download/v1.0.44/SarasaTermSC-TTF-1.0.44.7z",
+      "archiveSha256": "6dd68512cd2d3db5be36e708976ff870578d7a7298a5b8011d86176606f8570c",
+      "note": "SarasaTermSC-Regular.ttf hinted WOFF2 slice: remaining BMP CJK Unified Ideographs (U+4E00-U+9FFF)"
+    },
+    "fonts/SarasaTermSC-Bold-latin.woff2": {
+      "package": "sarasa-gothic",
+      "version": "1.0.44",
+      "license": "OFL-1.1",
+      "bytes": 176312,
+      "sha256": "bcf8329678b880e906d57a2b1ed7f268dc775aed55d2936885dd1ae9de7560b9",
+      "source": "https://github.com/be5invis/Sarasa-Gothic/releases/download/v1.0.44/SarasaTermSC-TTF-1.0.44.7z",
+      "archiveSha256": "6dd68512cd2d3db5be36e708976ff870578d7a7298a5b8011d86176606f8570c",
+      "note": "SarasaTermSC-Bold.ttf hinted WOFF2 slice: Latin/Greek/Cyrillic/Symbols/Box/Braille/Powerline"
+    },
+    "fonts/SarasaTermSC-Bold-cjk-common.woff2": {
+      "package": "sarasa-gothic",
+      "version": "1.0.44",
+      "license": "OFL-1.1",
+      "bytes": 1532760,
+      "sha256": "452337168e56d9828e9ed2479cd83ff18003fb0db945672237ee95003c235ae6",
+      "source": "https://github.com/be5invis/Sarasa-Gothic/releases/download/v1.0.44/SarasaTermSC-TTF-1.0.44.7z",
+      "archiveSha256": "6dd68512cd2d3db5be36e708976ff870578d7a7298a5b8011d86176606f8570c",
+      "note": "SarasaTermSC-Bold.ttf hinted WOFF2 slice: CJK Punctuation/Kana/Fullwidth + GB2312 ideographs"
+    },
+    "fonts/SarasaTermSC-Bold-cjk-ext.woff2": {
+      "package": "sarasa-gothic",
+      "version": "1.0.44",
+      "license": "OFL-1.1",
+      "bytes": 3565064,
+      "sha256": "e74effe4563128fa35ea767be2126905b6af498626420a1a5788c02b835fbd19",
+      "source": "https://github.com/be5invis/Sarasa-Gothic/releases/download/v1.0.44/SarasaTermSC-TTF-1.0.44.7z",
+      "archiveSha256": "6dd68512cd2d3db5be36e708976ff870578d7a7298a5b8011d86176606f8570c",
+      "note": "SarasaTermSC-Bold.ttf hinted WOFF2 slice: remaining BMP CJK Unified Ideographs (U+4E00-U+9FFF)"
     }
   }
 }

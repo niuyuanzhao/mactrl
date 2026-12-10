@@ -1100,7 +1100,7 @@ body {
   background-color: var(--surface-raised);
   border: 1px solid var(--border);
   border-radius: var(--ctl-sm-r);
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, monospace;
+  font-family: 'Sarasa Term SC', ui-monospace, SFMono-Regular, Menlo, 'Noto Sans Mono CJK SC', monospace;
   font-size: 12px;
   white-space: pre-wrap;
   word-break: break-word;
@@ -1114,7 +1114,7 @@ body {
   border-radius: var(--ctl-md-r);
   background-color: var(--surface);
   color: var(--text);
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, monospace;
+  font-family: 'Sarasa Term SC', ui-monospace, SFMono-Regular, Menlo, 'Noto Sans Mono CJK SC', monospace;
   font-size: 12px;
   resize: none;
 }

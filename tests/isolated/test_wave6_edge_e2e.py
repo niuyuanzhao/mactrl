@@ -472,3 +472,139 @@ def test_desktop_code_popup_claims_without_terminal_and_pulls_back(edge_workspac
         # Chromium can run the shared Playwright clipboard init script twice
         # while navigating the reserved popup. No clipboard path is used here.
         ws.page_errors[:] = [error for error in ws.page_errors if error != "Cannot redefine property: clipboard"]
+
+
+def test_self_hosted_terminal_font_low_dpi_and_retina(edge_workspace):
+    from urllib.parse import urlsplit
+    from playwright.sync_api import expect
+
+    with edge_workspace() as ws:
+        # 1. Low-DPI (dpr=1, Linux 1080p simulation): Sarasa Term SC loads lazily by unicode-range,
+        # bumps terminal fontSize to 12px (exact integer 6px ASCII / 12px CJK), enables
+        # rescaleOverlappingGlyphs + customGlyphs, and avoids downloading cjk-ext prematurely.
+        low_page = ws.open_second_device((1280, 720), path=None, device_scale_factor=1)
+        woff_responses: list[tuple[str, int, str, str]] = []
+
+        def record_woff(resp):
+            p = urlsplit(resp.url).path
+            if p.endswith(".woff2"):
+                woff_responses.append((
+                    p,
+                    resp.status,
+                    resp.headers.get("content-type", ""),
+                    resp.headers.get("cache-control", ""),
+                ))
+
+        low_page.on("response", record_woff)
+        low_page.add_init_script("""(() => {
+          const origDefine = Object.defineProperty;
+          window.__capturedTerminals = [];
+          Object.defineProperty(window, 'Terminal', {
+            configurable: true,
+            set(ctor) {
+              if (typeof ctor === 'function') {
+                const Wrapped = class extends ctor {
+                  constructor(opts) {
+                    super(opts);
+                    window.__capturedTerminals.push({ opts, term: this });
+                  }
+                };
+                origDefine(window, 'Terminal', { configurable: true, writable: true, value: Wrapped });
+              }
+            },
+          });
+        })();""")
+        low_page.goto(ws.url + "/", wait_until="domcontentloaded", timeout=15000)
+        expect(low_page.locator("#terminal-main-viewport .xterm")).to_be_visible(timeout=10000)
+
+        low_info = low_page.evaluate("""async () => {
+          await document.fonts.ready;
+          const cap = window.__capturedTerminals?.[0];
+          const g = document.createElement('canvas').getContext('2d');
+          const px = cap?.term?.options?.fontSize ?? 0;
+          g.font = `${px}px ${cap?.term?.options?.fontFamily ?? ''}`;
+          return {
+            dpr: window.devicePixelRatio,
+            fontSize: px,
+            fontFamily: cap?.term?.options?.fontFamily ?? '',
+            customGlyphs: cap?.term?.options?.customGlyphs ?? null,
+            rescaleOverlappingGlyphs: cap?.term?.options?.rescaleOverlappingGlyphs ?? null,
+            loadedRegLatin: document.fonts.check(`400 ${px}px "Sarasa Term SC"`, 'W'),
+            loadedRegCjkCommon: document.fonts.check(`400 ${px}px "Sarasa Term SC"`, '中'),
+            asciiWidth: g.measureText('W').width,
+            cjkWidth: g.measureText('中').width,
+            dotWidth: g.measureText('●').width,
+            brailleWidth: g.measureText('⠋').width,
+          };
+        }""")
+        assert low_info["dpr"] == 1
+        assert low_info["fontSize"] == 12
+        assert low_info["fontFamily"].startswith("'Sarasa Term SC',")
+        assert low_info["customGlyphs"] is True
+        assert low_info["rescaleOverlappingGlyphs"] is True
+        assert low_info["loadedRegLatin"] is True
+        assert low_info["loadedRegCjkCommon"] is True
+        assert low_info["asciiWidth"] == 6.0
+        assert low_info["cjkWidth"] == 12.0
+        assert low_info["dotWidth"] == 6.0
+        assert low_info["brailleWidth"] == 6.0
+
+        fetched_paths = {p for p, _st, _ct, _cc in woff_responses}
+        assert "/static/vendor/dist/fonts/SarasaTermSC-Regular-latin.woff2" in fetched_paths
+        assert "/static/vendor/dist/fonts/SarasaTermSC-Regular-cjk-common.woff2" in fetched_paths
+        assert "/static/vendor/dist/fonts/SarasaTermSC-Regular-cjk-ext.woff2" not in fetched_paths
+        assert "/static/vendor/dist/fonts/SarasaTermSC-Bold-cjk-ext.woff2" not in fetched_paths
+        for p, status, ctype, cache_ctrl in woff_responses:
+            assert status == 200, (p, status)
+            assert ctype == "font/woff2", (p, ctype)
+            assert "max-age=604800" in cache_ctrl, (p, cache_ctrl)
+
+        # Rendering a Traditional Chinese character triggers lazy cjk-ext fetch on demand.
+        low_page.evaluate("""async () => {
+          await document.fonts.load('400 12px "Sarasa Term SC"', '繁體');
+        }""")
+        fetched_after_tc = {p for p, _st, _ct, _cc in woff_responses}
+        assert "/static/vendor/dist/fonts/SarasaTermSC-Regular-cjk-ext.woff2" in fetched_after_tc
+
+        # 2. Retina (dpr=2): keeps compact fontSize=11 while still using Sarasa Term SC + rescaleOverlappingGlyphs.
+        hi_page = ws.open_second_device((1280, 720), path=None, device_scale_factor=2)
+        hi_page.add_init_script("""(() => {
+          const origDefine = Object.defineProperty;
+          window.__capturedTerminals = [];
+          Object.defineProperty(window, 'Terminal', {
+            configurable: true,
+            set(ctor) {
+              if (typeof ctor === 'function') {
+                const Wrapped = class extends ctor {
+                  constructor(opts) {
+                    super(opts);
+                    window.__capturedTerminals.push({ opts, term: this });
+                  }
+                };
+                origDefine(window, 'Terminal', { configurable: true, writable: true, value: Wrapped });
+              }
+            },
+          });
+        })();""")
+        hi_page.goto(ws.url + "/", wait_until="domcontentloaded", timeout=15000)
+        expect(hi_page.locator("#terminal-main-viewport .xterm")).to_be_visible(timeout=10000)
+        hi_info = hi_page.evaluate("""() => {
+          const cap = window.__capturedTerminals?.[0];
+          return {
+            dpr: window.devicePixelRatio,
+            fontSize: cap?.term?.options?.fontSize ?? 0,
+            rescaleOverlappingGlyphs: cap?.term?.options?.rescaleOverlappingGlyphs ?? null,
+          };
+        }""")
+        assert hi_info["dpr"] == 2
+        assert hi_info["fontSize"] == 11
+        assert hi_info["rescaleOverlappingGlyphs"] is True
+
+        # 3. Detached non-terminal page (?win=svc) strips terminal-fonts.css and fetches zero terminal woff2 files.
+        svc_page = ws.open_second_device((1000, 700), path=None, device_scale_factor=1)
+        svc_woffs: list[str] = []
+        svc_page.on("response", lambda r: svc_woffs.append(urlsplit(r.url).path) if "SarasaTermSC" in r.url else None)
+        svc_page.goto(ws.url + "/?win=svc", wait_until="load", timeout=15000)
+        assert svc_page.locator('link[href*="terminal-fonts.css"]').count() == 0
+        assert svc_woffs == []
+

@@ -304,10 +304,16 @@ def test_edge_winstrip_stacked_index_mode_and_two_line_title_fit_desktop_and_mob
             const mr = mode.getBoundingClientRect();
             const tr = title.getBoundingClientRect();
             const bcs = getComputedStyle(btn);
+            const lcs = getComputedStyle(lead);
+            const mcs = getComputedStyle(mode);
             return {
                 btnH: Math.round(br.height * 10) / 10,
                 btnW: Math.round(br.width * 10) / 10,
                 radius: bcs.borderTopLeftRadius,
+                btnBg: bcs.backgroundColor,
+                leadBorderRightWidth: lcs.borderRightWidth,
+                pillBg: mcs.backgroundColor,
+                pillFg: mcs.color,
                 btnTop: Math.round(br.top * 10) / 10, btnBottom: Math.round(br.bottom * 10) / 10,
                 idxTop: Math.round(ir.top * 10) / 10, idxBottom: Math.round(ir.bottom * 10) / 10,
                 idxH: Math.round(ir.height * 10) / 10, idxText: idx.textContent,
@@ -328,6 +334,8 @@ def test_edge_winstrip_stacked_index_mode_and_two_line_title_fit_desktop_and_mob
         dm = dpage.evaluate(measure_js, f"#winstrip [data-win-index='{win_idx}']")
         assert dm is not None
         assert dm["btnH"] == 26.0 and dm["radius"] == "6px", dm
+        assert dm["leadBorderRightWidth"] == "1px", dm
+        assert dm["pillBg"] not in ("", "rgba(0, 0, 0, 0)", "transparent") and dm["pillBg"] != dm["btnBg"], dm
         assert dm["idxText"] == str(win_idx) and dm["modeText"] == "UCP", dm
         assert dm["lineTexts"] == ["locachy-shutdown-", "sequence"], dm
         assert dm["btnTop"] - 0.5 <= dm["idxTop"] and dm["idxBottom"] <= dm["modeTop"] + 0.5, dm
@@ -377,6 +385,16 @@ def test_edge_winstrip_stacked_index_mode_and_two_line_title_fit_desktop_and_mob
         assert mm["leadRight"] <= mm["titleLeft"] + 0.5, mm
         assert mm["btnTop"] - 0.5 <= mm["titleTop"] and mm["titleBottom"] <= mm["btnBottom"] + 0.5, mm
         assert mm["hitIsButton"] is True, mm
+
+        # 4. Outer chips stay uniform by state (active green, inactive neutral, no mode stroke) while inner .wt-mode pills use per-mode colors.
+        dextra = dpage.locator(f"#winstrip [data-win-index='{extra_idx}']")
+        expect(dextra).to_be_visible(timeout=12000)
+        expect(dextra.locator(".wt-mode")).to_have_text("直连", timeout=12000)
+        de = dpage.evaluate(measure_js, f"#winstrip [data-win-index='{extra_idx}']")
+        assert de is not None
+        assert dm["btnBg"] == "rgb(34, 221, 102)", dm
+        assert de["btnBg"] == "rgb(68, 68, 68)", de
+        assert de["pillFg"] != dm["pillFg"] and de["pillBg"] != dm["pillBg"], (dm, de)
 
 
 def _external_fixture(handler):

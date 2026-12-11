@@ -329,6 +329,8 @@ export function mountXtermTerminal({
   let fitAddon = null;
   let webglAddon = null;
   let webglActive = false;
+  let glRenderer = null;
+  let softwareRenderer = false;
   let disposed = false;
   let repairWebglCanvasDpr = () => {};
 
@@ -403,6 +405,17 @@ export function mountXtermTerminal({
         }
       };
       const initialGlCanvas = getWebglCanvas();
+      try {
+        const gl = initialGlCanvas?.getContext?.('webgl2') ?? null;
+        if (gl && typeof gl.getParameter === 'function') {
+          const dbg = typeof gl.getExtension === 'function' ? gl.getExtension('WEBGL_debug_renderer_info') : null;
+          const raw = (dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : null) ?? gl.getParameter(gl.RENDERER);
+          if (typeof raw === 'string' && raw) {
+            glRenderer = raw;
+            softwareRenderer = /swiftshader|llvmpipe|softpipe|software|mesa offscreen|basic render/i.test(raw);
+          }
+        }
+      } catch {}
       if (typeof RepairRO === 'function' && initialGlCanvas) {
         try {
           const dprObserver = new RepairRO(() => repairWebglCanvasDpr());
@@ -416,6 +429,8 @@ export function mountXtermTerminal({
         const ctxLossDisp = candidate.onContextLoss(() => {
           if (disposed || !webglAddon) return;
           webglActive = false;
+          glRenderer = null;
+          softwareRenderer = false;
           const active = webglAddon;
           webglAddon = null;
           let fallbackErr = null;
@@ -433,6 +448,8 @@ export function mountXtermTerminal({
     } catch (err) {
       webglAddon = null;
       webglActive = false;
+      glRenderer = null;
+      softwareRenderer = false;
       onWebglFallback?.(err);
     }
   }
@@ -599,9 +616,25 @@ export function mountXtermTerminal({
     try { term.dispose?.(); } catch { /* Ignore teardown error. */ }
   }
 
+  function getRendererInfo() {
+    const dpr = Number(hostWin?.devicePixelRatio);
+    return {
+      renderer: webglActive ? 'webgl2' : 'dom',
+      glRenderer,
+      softwareRenderer,
+      fontFamily: termOptions.fontFamily,
+      fontSize: termOptions.fontSize,
+      dpr: Number.isFinite(dpr) && dpr > 0 ? dpr : 1,
+      customGlyphs: Boolean(termOptions.customGlyphs),
+      rescaleOverlappingGlyphs: Boolean(termOptions.rescaleOverlappingGlyphs),
+      synchronizedOutputMode: Boolean(term.modes?.synchronizedOutputMode),
+    };
+  }
+
   return {
     term,
     get webglActive() { return webglActive; },
+    getRendererInfo,
     fit,
     proposeDimensions,
     write,

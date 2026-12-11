@@ -711,6 +711,9 @@ def build_direct_launch(
     exe = _resolve_binary(spec.binary, child_env.get("PATH"), which)
 
     if spec.id == "claude":
+        if "TMUX" in child_env:
+            child_env.setdefault("COLORTERM", "truecolor")
+            child_env["CLAUDE_CODE_TMUX_TRUECOLOR"] = env.get("CLAUDE_CODE_TMUX_TRUECOLOR", "1")
         argv = [exe, "--setting-sources", "project,local"]
         if settings_file is not None:
             argv.extend(["--settings", str(settings_file)])

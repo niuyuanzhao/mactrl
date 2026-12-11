@@ -109,7 +109,11 @@ def attach_loop(controller: Any, cli: ClaudeCLI, short: str, sid: str,
         started = time.monotonic()
         # A child, never execve: an official worker replacement must stay
         # distinguishable from a dead pane. It owns the pane's terminal.
-        proc = subprocess.Popen([client, "attach", short], env=cli.env, cwd=cli.cwd)
+        attach_env = dict(cli.env)
+        if "TMUX" in attach_env:
+            attach_env.setdefault("COLORTERM", "truecolor")
+            attach_env.setdefault("CLAUDE_CODE_TMUX_TRUECOLOR", "1")
+        proc = subprocess.Popen([client, "attach", short], env=attach_env, cwd=cli.cwd)
         swapped = left = False
         while True:
             try:

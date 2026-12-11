@@ -773,3 +773,112 @@ test('S-23: scheduleReconnect and resume re-evaluate dynamic shouldConnectPassiv
   assert.equal(sockets[3].url, '/ws?passive=1');
 });
 
+test('mountTerminalView coalesces same-turn writes, skips healSplitBase during DEC 2026 sync, and exposes rendererInfo', async () => {
+  const doc = createFakeDocument();
+  const rafQueue = [];
+  let nextRafId = 1;
+  doc.defaultView = {
+    devicePixelRatio: 1,
+    requestAnimationFrame(fn) {
+      const id = nextRafId++;
+      rafQueue.push({ id, fn });
+      return id;
+    },
+    cancelAnimationFrame(id) {
+      const idx = rafQueue.findIndex((item) => item.id === id);
+      if (idx >= 0) rafQueue.splice(idx, 1);
+    },
+  };
+  const host = doc.createElement('div');
+  const session = { state: { status: 'open' }, connect() {} };
+  const writes = [];
+  const callbacks = [];
+  let writeParsedCb = null;
+  let scrollCalls = 0;
+  const fakeTerm = {
+    cols: 80,
+    rows: 24,
+    modes: { synchronizedOutputMode: true },
+    buffer: { active: { viewportY: 0, baseY: 2 } },
+    parser: { registerOscHandler() { return { dispose() {} }; } },
+    onWriteParsed(fn) { writeParsedCb = fn; return { dispose() { writeParsedCb = null; } }; },
+    scrollToBottom() { scrollCalls += 1; this.buffer.active.viewportY = this.buffer.active.baseY; },
+    reset() {},
+  };
+  const view = mountTerminalView({
+    container: host,
+    session,
+    document: doc,
+    xtermFactory: () => ({
+      term: fakeTerm,
+      write(data, cb) { writes.push(data); callbacks.push(cb); },
+      dumpText() { return writes.join(''); },
+      getRendererInfo() { return { renderer: 'webgl2', glRenderer: 'Apple M2', softwareRenderer: false, fontSize: 12 }; },
+      dispose() {},
+    }),
+  });
+
+  // Burst writes in one turn coalesce into a single xtermHandle.write with no per-chunk callback.
+  view.writeOutput('\x1b[?2026hpart1-');
+  view.writeOutput('part2-');
+  view.writeOutput('part3\x1b[?2026l');
+  assert.equal(writes.length, 0, 'queued until microtask flush');
+  await new Promise((r) => queueMicrotask(r));
+  assert.deepEqual(writes, ['\x1b[?2026hpart1-part2-part3\x1b[?2026l']);
+  assert.deepEqual(callbacks, [undefined]);
+
+  // While synchronizedOutputMode is active, onWriteParsed must NOT run healSplitBase.
+  writeParsedCb?.();
+  assert.equal(rafQueue.length, 0);
+  assert.equal(scrollCalls, 0);
+
+  // Once synchronizedOutputMode closes, multiple onWriteParsed ticks coalesce into ONE rAF heal.
+  fakeTerm.modes.synchronizedOutputMode = false;
+  writeParsedCb?.();
+  writeParsedCb?.();
+  assert.equal(rafQueue.length, 1);
+  rafQueue.shift().fn();
+  assert.equal(scrollCalls, 1);
+
+  // dumpText synchronously flushes any pending microtask chunk first.
+  view.writeOutput('tail');
+  assert.equal(view.dumpText(), '\x1b[?2026hpart1-part2-part3\x1b[?2026ltail');
+  assert.deepEqual(view.rendererInfo(), { renderer: 'webgl2', glRenderer: 'Apple M2', softwareRenderer: false, fontSize: 12 });
+
+  view.dispose();
+  assert.equal(writeParsedCb, null);
+
+  // Verify mountXtermTerminal getRendererInfo detects software WebGL (SwiftShader) and DOM fallback.
+  let ctxLossCb = null;
+  const softCanvas = {
+    width: 400,
+    height: 300,
+    style: { width: '400px', height: '300px' },
+    clientWidth: 400,
+    clientHeight: 300,
+    getContext() {
+      return {
+        RENDERER: 0x1F01,
+        getExtension() { return { UNMASKED_RENDERER_WEBGL: 0x9246 }; },
+        getParameter(k) { return k === 0x9246 ? 'Google SwiftShader' : 'WebKit WebGL'; },
+      };
+    },
+  };
+  const softHost = {
+    ownerDocument: { defaultView: { devicePixelRatio: 1 } },
+    querySelector(sel) { return sel.includes(':not(.xterm-link-layer)') ? softCanvas : null; },
+  };
+  const mounted = mountXtermTerminal({
+    container: softHost,
+    TerminalCtor: class { constructor(o) { this.options = o; this.modes = { synchronizedOutputMode: false }; } open() {} loadAddon() {} dispose() {} },
+    WebglAddonCtor: class { onContextLoss(cb) { ctxLossCb = cb; return { dispose() {} }; } dispose() {} },
+  });
+  assert.equal(mounted.getRendererInfo().renderer, 'webgl2');
+  assert.equal(mounted.getRendererInfo().glRenderer, 'Google SwiftShader');
+  assert.equal(mounted.getRendererInfo().softwareRenderer, true);
+  ctxLossCb?.();
+  assert.equal(mounted.getRendererInfo().renderer, 'dom');
+  assert.equal(mounted.getRendererInfo().softwareRenderer, false);
+  mounted.dispose();
+});
+

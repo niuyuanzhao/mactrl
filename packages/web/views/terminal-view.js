@@ -87,6 +87,11 @@ export function mountTerminalView({
   const flipGuard = createSizeFlipGuard();
   let linkHandle = null;
   let lastLinkError = null;
+  let pendingWriteChunks = [];
+  let writeFlushScheduled = false;
+  let writeParsedDisposable = null;
+  let healQueued = false;
+  let healRafId = null;
 
   function listen(target, type, handler, options) {
     if (!target || typeof target.addEventListener !== 'function') return;
@@ -192,6 +197,13 @@ export function mountTerminalView({
         xtermHandle = mounted;
         composerForm.hidden = true;
         fitTerminal();
+        if (typeof mounted.term?.onWriteParsed === 'function') {
+          try {
+            writeParsedDisposable = mounted.term.onWriteParsed(() => scheduleHealSplitBase());
+          } catch {
+            writeParsedDisposable = null;
+          }
+        }
         if (typeof linkAttacher === 'function' && mounted.term) {
           try {
             linkHandle = linkAttacher(mounted.term, stage);
@@ -235,14 +247,53 @@ export function mountTerminalView({
     return parsed;
   }
 
+  function scheduleHealSplitBase() {
+    if (disposed || !xtermHandle?.term || healQueued) return;
+    if (xtermHandle.term.modes?.synchronizedOutputMode === true) return;
+    healQueued = true;
+    const run = () => {
+      healQueued = false;
+      healRafId = null;
+      if (disposed || !xtermHandle?.term) return;
+      if (xtermHandle.term.modes?.synchronizedOutputMode === true) return;
+      healSplitBase(
+        xtermHandle.term,
+        (rows, cols) => resizeViaSession(session, { rows, cols }, onSendResize),
+      );
+    };
+    if (typeof win?.requestAnimationFrame === 'function') {
+      healRafId = win.requestAnimationFrame(run);
+    } else {
+      queueMicrotask(run);
+    }
+  }
+
+  function flushPendingWrites() {
+    writeFlushScheduled = false;
+    if (disposed || !xtermHandle || pendingWriteChunks.length === 0) {
+      pendingWriteChunks = [];
+      return;
+    }
+    const merged = pendingWriteChunks.length === 1 ? pendingWriteChunks[0] : pendingWriteChunks.join('');
+    pendingWriteChunks = [];
+    if (writeParsedDisposable) {
+      xtermHandle.write(merged);
+    } else {
+      xtermHandle.write(merged, scheduleHealSplitBase);
+    }
+  }
+
   function writeOutput(chunk) {
     if (disposed || typeof chunk !== 'string') return;
     if (xtermHandle && typeof xtermHandle.term?.parser?.registerOscHandler === 'function') {
+      if (!chunk) return;
       // xterm's own parser handles OSC 52 (registered above), including sequences split across frames.
-      xtermHandle.write(chunk, () => healSplitBase(
-        xtermHandle?.term,
-        (rows, cols) => resizeViaSession(session, { rows, cols }, onSendResize),
-      ));
+      // Coalesce burst frames arriving in the same turn so WriteBuffer parses them as one atomic batch.
+      pendingWriteChunks.push(chunk);
+      if (!writeFlushScheduled) {
+        writeFlushScheduled = true;
+        queueMicrotask(flushPendingWrites);
+      }
       return;
     }
     const joined = osc52Carry + chunk;
@@ -273,6 +324,8 @@ export function mountTerminalView({
 
   function reset() {
     if (disposed) return;
+    pendingWriteChunks = [];
+    writeFlushScheduled = false;
     osc52Carry = '';
     fallbackBuffer = '';
     preOutput.textContent = '';
@@ -336,6 +389,7 @@ export function mountTerminalView({
   }
 
   function dumpText() {
+    flushPendingWrites();
     if (xtermHandle) {
       if (typeof xtermHandle.dumpText === 'function') return xtermHandle.dumpText();
       if (xtermHandle.term) return dumpScreen(xtermHandle.term);
@@ -383,6 +437,15 @@ export function mountTerminalView({
   function dispose() {
     if (disposed) return;
     disposed = true;
+    pendingWriteChunks = [];
+    writeFlushScheduled = false;
+    healQueued = false;
+    if (healRafId !== null && typeof win?.cancelAnimationFrame === 'function') {
+      try { win.cancelAnimationFrame(healRafId); } catch {}
+      healRafId = null;
+    }
+    try { writeParsedDisposable?.dispose?.(); } catch {}
+    writeParsedDisposable = null;
     if (!osc52Clipboard) clipboard.dispose();
     if (resizeObserver) {
       try { resizeObserver.disconnect(); } catch {}
@@ -425,6 +488,7 @@ export function mountTerminalView({
     focus,
     reset,
     size,
+    rendererInfo: () => xtermHandle?.getRendererInfo?.() ?? null,
     get xterm() { return xtermHandle?.term ?? null; },
     setReadMode,
     dumpText,

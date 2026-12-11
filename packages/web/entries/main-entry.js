@@ -1821,6 +1821,13 @@ export async function createWorkspaceShell({
         document: doc,
       });
       mountedViews.set('terminal-main', mainTermView);
+      if (win && typeof win === 'object') {
+        win.__wsTerminalDiag = () => ({
+          main: mainTermView?.rendererInfo?.() ?? null,
+          sys: sysTermView?.rendererInfo?.() ?? null,
+        });
+        cleanups.push(() => { try { delete win.__wsTerminalDiag; } catch {} });
+      }
     }
 
     // sysTermView mounts lazily on first setSysShellOpen(true) to avoid a 2nd xterm + WebGL context at boot.

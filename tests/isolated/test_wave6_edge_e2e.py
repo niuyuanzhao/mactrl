@@ -549,6 +549,13 @@ def test_self_hosted_terminal_font_low_dpi_and_retina(edge_workspace):
         assert low_info["dotWidth"] == 6.0
         assert low_info["brailleWidth"] == 6.0
 
+        diag = low_page.evaluate("() => window.__wsTerminalDiag?.()")
+        assert isinstance(diag, dict) and isinstance(diag.get("main"), dict)
+        assert diag["main"]["renderer"] in ("webgl2", "dom")
+        assert diag["main"]["fontSize"] == 12
+        assert diag["main"]["customGlyphs"] is True
+        assert diag["main"]["rescaleOverlappingGlyphs"] is True
+
         fetched_paths = {p for p, _st, _ct, _cc in woff_responses}
         assert "/static/vendor/dist/fonts/SarasaTermSC-Regular-latin.woff2" in fetched_paths
         assert "/static/vendor/dist/fonts/SarasaTermSC-Regular-cjk-common.woff2" in fetched_paths

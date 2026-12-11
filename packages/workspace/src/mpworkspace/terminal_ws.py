@@ -1,6 +1,6 @@
 """Terminal WebSocket handler speaking the terminado JSON-array wire protocol.
 
-Server → client: ``["setup", {}]``, ``["stdout", text]`` (coalesced per 16 ms frame),
+Server → client: ``["setup", {}]``, ``["stdout", text]`` (DEC 2026 sync-frame aware coalescing),
 ``["disconnect", 1, rc]`` when the PTY exits, ``["panel", action, ts]`` for systerm panel
 requests, ``["paste_local"]`` when tmux cannot paste, ``["selection_error", message]``.
 Client → server: ``["stdin", text]``, ``["set_size", rows, cols, ...]``, ``["paste", text]``,
@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from typing import Any
 from uuid import uuid4
 
@@ -24,8 +25,46 @@ from mpworkspace.handler_base import WORK_TIMEOUT, BaseHandler
 from mpworkspace.pty_bridge import PtyTerminalService
 from mpworkspace.ui_text import ui_text
 
-COALESCE_SECONDS = 0.016
+COALESCE_SECONDS = 0.004
+SYNC_MAX_WAIT_SECONDS = 0.032
+_IMMEDIATE_FLUSH_CHARS = 65_536
+_MAX_SYNC_PENDING_CHARS = 262_144
+_SYNC_TAIL_MAX_CHARS = 24
 _EXIT_WAIT_STEPS = 25
+_SYNC_MODE_RE = re.compile(r"\x1b\[\?([0-9;]*)([hl])")
+
+
+def scan_sync_output_state(
+    chunk: str,
+    *,
+    in_sync: bool = False,
+    tail: str = "",
+) -> tuple[bool, bool, str]:
+    """Track DEC private mode 2026 (synchronized output) across chunk boundaries.
+
+    Returns ``(in_sync, saw_sync_end, next_tail)`` where ``saw_sync_end`` is True when
+    at least one ``CSI ? 2026 l`` closed a synchronized frame during ``chunk``.
+    """
+    window = tail + chunk
+    saw_end = False
+    last_end = 0
+    if "\x1b[?" in window:
+        for match in _SYNC_MODE_RE.finditer(window):
+            last_end = match.end()
+            params = match.group(1).split(";")
+            if "2026" in params:
+                if match.group(2) == "h":
+                    in_sync = True
+                else:
+                    in_sync = False
+                    saw_end = True
+    remainder = window[last_end:]
+    esc_idx = remainder.rfind("\x1b")
+    if esc_idx >= 0 and len(remainder) - esc_idx <= _SYNC_TAIL_MAX_CHARS:
+        next_tail = remainder[esc_idx:]
+    else:
+        next_tail = ""
+    return in_sync, saw_end, next_tail
 
 
 class TerminalSocketHandler(websocket.WebSocketHandler, BaseHandler):
@@ -34,6 +73,7 @@ class TerminalSocketHandler(websocket.WebSocketHandler, BaseHandler):
     _grant: LeaseGrant | None = None
     _loop: asyncio.AbstractEventLoop | None = None
     _flush_handle: asyncio.TimerHandle | None = None
+    _flush_is_sync_wait = False
     _restarting = False
 
     def initialize(self, channel) -> None:
@@ -42,7 +82,14 @@ class TerminalSocketHandler(websocket.WebSocketHandler, BaseHandler):
         self._terminal = self.settings["workspace_terminal"]
         self._sockets = self.settings["workspace_sockets"]
         self._pending: list[str] = []
+        self._pending_chars = 0
+        self._in_sync_frame = False
+        self._sync_tail = ""
         self._paste_lock = asyncio.Lock()
+
+    def get_compression_options(self) -> dict[str, Any]:
+        """Enable fast RFC 7692 permessage-deflate when negotiated by the browser."""
+        return {"compression_level": 1, "mem_level": 5}
 
     @property
     def channel(self) -> str:
@@ -76,7 +123,7 @@ class TerminalSocketHandler(websocket.WebSocketHandler, BaseHandler):
         if self.ws_connection is None or self.ws_connection.is_closing():
             return False
         try:
-            self.write_message(json.dumps(frame), binary=False)
+            self.write_message(json.dumps(frame, ensure_ascii=False), binary=False)
         except websocket.WebSocketClosedError:
             return False
         return True
@@ -92,24 +139,49 @@ class TerminalSocketHandler(websocket.WebSocketHandler, BaseHandler):
 
     def _flush(self) -> None:
         self._flush_handle = None
+        self._flush_is_sync_wait = False
         if not self._pending:
             return
         text = "".join(self._pending)
         self._pending = []
+        self._pending_chars = 0
         if self._owner():
             self._send(["stdout", text])
+
+    def _arm_flush(self, delay: float, *, sync_wait: bool) -> None:
+        if self._loop is None:
+            return
+        self._cancel_flush()
+        self._flush_is_sync_wait = sync_wait
+        self._flush_handle = self._loop.call_later(delay, self._flush)
 
     def _queue_output(self, chunk: str) -> None:
         if not chunk or self._grant is None or self._restarting:
             return
         self._pending.append(chunk)
-        if self._flush_handle is None and self._loop is not None:
-            self._flush_handle = self._loop.call_later(COALESCE_SECONDS, self._flush)
+        self._pending_chars += len(chunk)
+        self._in_sync_frame, saw_sync_end, self._sync_tail = scan_sync_output_state(
+            chunk, in_sync=self._in_sync_frame, tail=self._sync_tail,
+        )
+        if self._in_sync_frame:
+            if self._pending_chars >= _MAX_SYNC_PENDING_CHARS:
+                self._cancel_flush()
+                self._flush()
+            elif self._flush_handle is None or not self._flush_is_sync_wait:
+                self._arm_flush(SYNC_MAX_WAIT_SECONDS, sync_wait=True)
+            return
+        if saw_sync_end or self._pending_chars >= _IMMEDIATE_FLUSH_CHARS:
+            self._cancel_flush()
+            self._flush()
+            return
+        if self._flush_handle is None:
+            self._arm_flush(COALESCE_SECONDS, sync_wait=False)
 
     def _cancel_flush(self) -> None:
         if self._flush_handle is not None:
             self._flush_handle.cancel()
             self._flush_handle = None
+        self._flush_is_sync_wait = False
 
     async def _push_disconnect(self) -> None:
         if self._grant is None or self._restarting or not self._owner():
@@ -162,6 +234,10 @@ class TerminalSocketHandler(websocket.WebSocketHandler, BaseHandler):
         self._sockets[self._client_id] = self
         self._loop = asyncio.get_running_loop()
         try:
+            self.set_nodelay(True)
+        except Exception:
+            pass
+        try:
             self._terminal.attach(self._channel, self._client_id, self._grant.generation)
             self._send(["setup", {}])
             if isinstance(self._terminal, PtyTerminalService):
@@ -171,6 +247,7 @@ class TerminalSocketHandler(websocket.WebSocketHandler, BaseHandler):
                 )
                 if replay:
                     self._pending.append(replay)
+                    self._pending_chars += len(replay)
                     self._flush()
         except BaseException:
             self._release()

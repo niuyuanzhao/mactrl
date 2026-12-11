@@ -456,6 +456,9 @@ def enter_session(
     source = dict(os.environ if env is None else env)
     cwd = path if os.path.isdir(path) else str(ctx.home)
     child_env = dict(source, **_proxy_env(ctx.claude_dir, source))
+    if "TMUX" in child_env:
+        child_env.setdefault("COLORTERM", "truecolor")
+        child_env.setdefault("CLAUDE_CODE_TMUX_TRUECOLOR", "1")
     prefix = _supervisor_argv(source)
     if mode not in ("new", "resume") or (sid and not _SAFE_SID_RE.fullmatch(sid)):
         rc = 2

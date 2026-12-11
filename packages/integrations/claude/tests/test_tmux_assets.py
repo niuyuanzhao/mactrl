@@ -553,6 +553,10 @@ def test_conf_options_hooks_and_bindings(sandbox: Sandbox) -> None:
     }
     for (scope, name), value in expected.items():
         assert server.out("show-options", flags[scope], name) == value, name
+    assert server.out("show-options", "-sv", "default-terminal") == "tmux-256color"
+    assert "*:RGB" in server.out("show-options", "-s", "terminal-features")
+    assert server.out("show-environment", "-g", "COLORTERM") == "COLORTERM=truecolor"
+    assert server.out("show-environment", "-g", "CLAUDE_CODE_TMUX_TRUECOLOR") == "CLAUDE_CODE_TMUX_TRUECOLOR=1"
     assert server.out("show-environment", "-g", "MP_TMUX_DIR") == f"MP_TMUX_DIR={ASSETS}"
     assert server.out("show-environment", "-g", "MENU_REFRESH").startswith("MENU_REFRESH=run -b -t =code: ")
 

@@ -26,7 +26,8 @@ from mpworkspace.terminal import TerminalChannel, TerminalService
 _DEFAULT_REPLAY_CHARS = 262_144
 _MIN_DIM = 1
 _MAX_DIM = 4096
-_READ_CHUNK_BYTES = 4096
+_READ_CHUNK_BYTES = 65_536
+_MAX_DRAIN_BYTES = 262_144
 _READ_POLL_SECONDS = 0.05
 _TERM_GRACE_SECONDS = 0.5
 _TERM_REAP_SECONDS = 1.0
@@ -86,7 +87,8 @@ def build_web_terminal_commands(
 
     The environment tells claude-select which WebUI terminal it serves, where the loopback
     workspace listens, and where the systerm panel HMAC key lives, mirroring the legacy
-    shell entrypoints. TMUX_CLIENT_FEATURES advertises OSC 8 hyperlinks for this client only.
+    shell entrypoints. TMUX_CLIENT_FEATURES advertises OSC 8 hyperlinks and DEC 2026
+    synchronized output for this client only.
     """
     for field_name, value in (("server_url", server_url), ("claude_select", claude_select)):
         if not isinstance(value, str) or not value or "\x00" in value:
@@ -96,7 +98,7 @@ def build_web_terminal_commands(
         "CLAUDE_SELECT_WEB_URL": server_url,
         "CLAUDE_SELECT_WEB_KEY": key_path,
         "CLAUDE_SELECT_TMUX_SOCK": config.tmux_socket,
-        "TMUX_CLIENT_FEATURES": "hyperlinks",
+        "TMUX_CLIENT_FEATURES": "hyperlinks,sync,RGB",
         "TMUX": None,
         "TMUX_PANE": None,
     }
@@ -504,7 +506,31 @@ class PersistentPtySession:
                     break
                 if not chunk:
                     break
-                self._emit_text(self._decoder.decode(chunk, final=False))
+                buf = bytearray(chunk)
+                eof_hit = False
+                while len(buf) < _MAX_DRAIN_BYTES and not self._stop_event.is_set():
+                    try:
+                        more_ready, _, _ = select.select([fd], [], [], 0)
+                    except (OSError, ValueError):
+                        break
+                    if not more_ready:
+                        break
+                    try:
+                        more = os.read(fd, min(_READ_CHUNK_BYTES, _MAX_DRAIN_BYTES - len(buf)))
+                    except OSError as exc:
+                        if exc.errno == errno.EINTR:
+                            continue
+                        if exc.errno == errno.EAGAIN:
+                            break
+                        eof_hit = True
+                        break
+                    if not more:
+                        eof_hit = True
+                        break
+                    buf.extend(more)
+                self._emit_text(self._decoder.decode(bytes(buf), final=False))
+                if eof_hit:
+                    break
             flushed = self._decoder.decode(b"", final=True)
             if flushed:
                 self._emit_text(flushed)

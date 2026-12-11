@@ -224,7 +224,7 @@ def test_real_process_attaches_claude_select_and_shell_and_delivers_signed_panel
                 assert f"CLAUDE_SELECT_WEB_KEY={key_path}" in main_env
                 assert f"CLAUDE_SELECT_TMUX_SOCK={socket}" in main_env
                 assert "TERM=xterm" in main_env
-                assert "TMUX_CLIENT_FEATURES=hyperlinks" in main_env
+                assert "TMUX_CLIENT_FEATURES=hyperlinks,sync,RGB" in main_env
                 assert not any(line.startswith("CLAUDE_SELECT_NATIVE_SELECTION=") for line in main_env)
                 sys_env = (logs / "env---shell").read_text().splitlines()
                 assert "CLAUDE_SELECT_CLIENT_ROLE=web-split" in sys_env
@@ -910,6 +910,109 @@ def test_term_file_route_resolves_pane_relative_links_in_legacy_shape(tmp_path: 
     assert status == 403 and found["detail"]
     status, found = ops.resolve_term_link({"url": "ftp://example.invalid/a.pdf"})
     assert status == 403 and found["detail"]
+
+
+def test_sync_output_scanner_and_ws_frame_coalescing(tmp_path: Path) -> None:
+    from mpworkspace.terminal_ws import (
+        COALESCE_SECONDS,
+        SYNC_MAX_WAIT_SECONDS,
+        TerminalSocketHandler,
+        scan_sync_output_state,
+    )
+
+    assert COALESCE_SECONDS <= 0.006 and SYNC_MAX_WAIT_SECONDS >= 0.02
+
+    # 1. Single complete sync frame closes immediately with saw_end=True.
+    in_sync, saw_end, tail = scan_sync_output_state("\x1b[?2026hhello\x1b[?2026l")
+    assert (in_sync, saw_end, tail) == (False, True, "")
+
+    # 2. Split BSU across chunks keeps frame open until ESU arrives.
+    in_sync, saw_end, tail = scan_sync_output_state("pre\x1b[?2026")
+    assert (in_sync, saw_end, tail) == (False, False, "\x1b[?2026")
+    in_sync, saw_end, tail = scan_sync_output_state("hbody", in_sync=in_sync, tail=tail)
+    assert (in_sync, saw_end, tail) == (True, False, "")
+    in_sync, saw_end, tail = scan_sync_output_state("tail\x1b[?2026l", in_sync=in_sync, tail=tail)
+    assert (in_sync, saw_end, tail) == (False, True, "")
+
+    # 3. Back-to-back sync frames where the second stays open must keep in_sync=True.
+    in_sync, saw_end, tail = scan_sync_output_state("\x1b[?2026hA\x1b[?2026l\x1b[?2026hB")
+    assert in_sync is True and saw_end is True and tail == ""
+
+    # 4. Multi-param DEC private mode (e.g. ?25;2026h ... ?2026;25l).
+    in_sync, saw_end, _ = scan_sync_output_state("\x1b[?25;2026hX")
+    assert in_sync is True and saw_end is False
+    in_sync, saw_end, _ = scan_sync_output_state("Y\x1b[?2026;25l", in_sync=in_sync)
+    assert in_sync is False and saw_end is True
+
+    # 5. Live TerminalSocketHandler: sync frame split by 10ms (> 4ms coalesce) ships as ONE atomic
+    #    frame immediately upon ESU, uses raw UTF-8 (no \uXXXX bloat), and enables level-1 deflate.
+    cjk_head = "中文-head-"
+    cjk_tail = "中文-tail"
+
+    async def run() -> None:
+        raw_frames: list[str] = []
+        handler = TerminalSocketHandler.__new__(TerminalSocketHandler)
+        handler._channel = "main"
+        handler._client_id = "c1"
+        handler._pending = []
+        handler._pending_chars = 0
+        handler._in_sync_frame = False
+        handler._sync_tail = ""
+        handler._flush_handle = None
+        handler._flush_is_sync_wait = False
+        handler._restarting = False
+        handler._loop = asyncio.get_running_loop()
+        handler._grant = type("G", (), {"generation": 1})()
+        handler._terminal = type("T", (), {"verify_owner": lambda self, ch, cid, gen: True})()
+        handler.ws_connection = type("W", (), {"is_closing": lambda self: False})()
+        handler.write_message = lambda msg, binary=False: raw_frames.append(msg)
+
+        opts = handler.get_compression_options()
+        assert opts.get("compression_level") == 1
+
+        # Chunk 1 opens DEC 2026 frame; waiting 12ms (> 4ms COALESCE_SECONDS) must NOT split it.
+        handler._queue_output(f"\x1b[?2026h{cjk_head}")
+        await asyncio.sleep(0.012)
+        assert raw_frames == [], "must hold open DEC 2026 frame instead of slicing at 4ms"
+
+        # Chunk 2 closes DEC 2026 frame -> flushes immediately (0ms) as one atomic UTF-8 JSON message.
+        handler._queue_output(f"{cjk_tail}\x1b[?2026l")
+        assert len(raw_frames) == 1
+        assert (cjk_head + cjk_tail) in raw_frames[0], "UTF-8 CJK must not be ASCII-escaped"
+        assert "\\u4e2d" not in raw_frames[0]
+        assert json.loads(raw_frames[0]) == ["stdout", f"\x1b[?2026h{cjk_head}{cjk_tail}\x1b[?2026l"]
+
+        # Unclosed DEC 2026 frame must still flush at SYNC_MAX_WAIT_SECONDS safety ceiling.
+        raw_frames.clear()
+        handler._queue_output("\x1b[?2026hnever-closes")
+        assert raw_frames == []
+        await asyncio.sleep(SYNC_MAX_WAIT_SECONDS + 0.015)
+        assert len(raw_frames) == 1
+        assert json.loads(raw_frames[0]) == ["stdout", "\x1b[?2026hnever-closes"]
+        handler._cancel_flush()
+
+    asyncio.run(run())
+
+
+def test_pty_session_drains_large_burst_cleanly(tmp_path: Path) -> None:
+    payload = "中" * 20_000 + "END-BURST\n"
+    script = (
+        "import sys, time\n"
+        "sys.stdout.write('\\u4e2d' * 20000 + 'END-BURST\\n')\n"
+        "sys.stdout.flush()\n"
+        "time.sleep(0.2)\n"
+    )
+    session = PersistentPtySession([sys.executable, "-c", script], cwd=tmp_path, replay_chars=128_000)
+    try:
+        chunks: list[str] = []
+        snap = session.attach_output_and_snapshot(chunks.append)
+        deadline = time.monotonic() + _TIMEOUT
+        while "END-BURST" not in (snap + "".join(chunks)) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        combined = (snap + "".join(chunks)).replace("\r\n", "\n")
+        assert payload in combined
+    finally:
+        session.close()
 
 
 def test_legacy_read_protocol_is_wired_on_api_read(tmp_path: Path) -> None:

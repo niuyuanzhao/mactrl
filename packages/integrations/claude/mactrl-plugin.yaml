@@ -57,7 +57,7 @@ services:
       - "{anchor}"
       - "--once"
       - "--"
-      - "{brew_prefix}/opt/mactrl/libexec/bin/python"
+      - "{python}"
       - "-I"
       - "-B"
       - "-m"

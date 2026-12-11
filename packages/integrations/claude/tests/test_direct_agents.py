@@ -714,3 +714,29 @@ def test_window_client_mode_order_ledger_and_direct_session_title(tmp_path: Path
     assert direct_agents.direct_session_title("agy", "@last", home=home) == ""
     assert direct_agents.direct_session_title("codex", "../bad", home=home) == ""
 
+
+def test_direct_claude_enables_tmux_truecolor_only_inside_tmux_and_respects_override(tmp_path: Path) -> None:
+    fake_bin = tmp_path / "claude"
+    fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_bin.chmod(0o755)
+    which = lambda name, path=None: str(fake_bin) if name == "claude" else None
+
+    _, env_in_tmux = direct_agents.build_direct_launch(
+        "claude", str(tmp_path), claude_dir=tmp_path,
+        env={"PATH": str(tmp_path), "TMUX": "/tmp/sock,1,0"}, which=which,
+    )
+    assert env_in_tmux["CLAUDE_CODE_TMUX_TRUECOLOR"] == "1"
+    assert env_in_tmux["COLORTERM"] == "truecolor"
+
+    _, env_override = direct_agents.build_direct_launch(
+        "claude", str(tmp_path), claude_dir=tmp_path,
+        env={"PATH": str(tmp_path), "TMUX": "/tmp/sock,1,0", "CLAUDE_CODE_TMUX_TRUECOLOR": "0"}, which=which,
+    )
+    assert env_override["CLAUDE_CODE_TMUX_TRUECOLOR"] == "0"
+
+    _, env_no_tmux = direct_agents.build_direct_launch(
+        "claude", str(tmp_path), claude_dir=tmp_path,
+        env={"PATH": str(tmp_path)}, which=which,
+    )
+    assert "CLAUDE_CODE_TMUX_TRUECOLOR" not in env_no_tmux
+

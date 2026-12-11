@@ -51,6 +51,7 @@ class WorkspaceConfig(BaseModel):
     sessions_root: Path | None = None
     claude_select: str | None = None
     systerm_key_path: Path | None = None
+    ui_prefs_file: Path | None = None
     stat_ttl_seconds: float = Field(default=1.5, ge=0, allow_inf_nan=False)
     modules: OptionalModules = Field(default_factory=OptionalModules)
     bundle_settings: Mapping[str, Mapping[str, Any]] = Field(default_factory=dict)
@@ -63,6 +64,16 @@ class WorkspaceConfig(BaseModel):
         text = str(value)
         if not text or "\x00" in text or ".." in value.parts:
             raise ValueError("static_dir must be a clean directory path without NUL or '..'.")
+        return value
+
+    @field_validator("ui_prefs_file")
+    @classmethod
+    def _validate_ui_prefs_file(cls, value: Path | None) -> Path | None:
+        if value is None:
+            return None
+        text = str(value)
+        if not text or "\x00" in text or ".." in value.parts:
+            raise ValueError("ui_prefs_file must be a clean file path without NUL or '..'.")
         return value
 
     @field_validator("tmux_socket")
@@ -87,6 +98,10 @@ class WorkspaceConfig(BaseModel):
     def resolved_systerm_key_path(self) -> Path:
         """Return the systerm panel HMAC key path shared with claude-select."""
         return self.systerm_key_path if self.systerm_key_path is not None else self.state_dir / "systerm-panel.key"
+
+    def resolved_ui_prefs_path(self) -> Path:
+        """Return the YAML file storing user workspace UI layout preferences."""
+        return self.ui_prefs_file if self.ui_prefs_file is not None else self.state_dir / "workspace-ui.yaml"
 
 
 def hash_password(password: str, salt: bytes | None = None) -> tuple[bytes, bytes]:

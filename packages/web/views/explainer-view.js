@@ -119,6 +119,7 @@ export function mountExplainerView({
   kbTab.setAttribute('aria-pressed', 'false');
   const cfgBtn = kit.iconButton(explainerIcons.gear, 'ctl-sm', T.settings, () => {
     cfgOpen = !cfgOpen;
+    if (cfgOpen) composer.closeMenus();
     paintConfig();
     if (cfgOpen) void controller.refreshConfig();
   });
@@ -188,6 +189,39 @@ export function mountExplainerView({
   root.append(header, cfgSlot, chatPane, kbPane, toast);
   container.appendChild(root);
 
+  const mobileMedia = win?.matchMedia?.('(max-width: 820px), (pointer: coarse)') ?? null;
+  function syncMobileHeaderControls() {
+    const toTop = Boolean(mobileMedia?.matches);
+    root.classList?.toggle?.('ex-mobile-top-controls', toTop);
+    const { routePill, peerToggle, routeSlot, bar } = composer;
+    if (!routePill || !peerToggle || !routeSlot || !bar) return;
+    if (toTop) {
+      if (typeof header.insertBefore === 'function') {
+        if (routePill.parentNode !== header) header.insertBefore(routePill, cfgBtn);
+        if (peerToggle.parentNode !== header) header.insertBefore(peerToggle, cfgBtn);
+      }
+      if (typeof root.insertBefore === 'function' && routeSlot.parentNode !== root) {
+        root.insertBefore(routeSlot, chatPane);
+      }
+      const hideInKb = tab !== 'chat';
+      routePill.hidden = hideInKb;
+      peerToggle.hidden = hideInKb;
+    } else {
+      routePill.hidden = false;
+      peerToggle.hidden = false;
+      if (typeof bar.insertBefore === 'function') {
+        const anchor = bar.firstChild;
+        if (routePill.parentNode !== bar) bar.insertBefore(routePill, anchor);
+        if (peerToggle.parentNode !== bar) bar.insertBefore(peerToggle, routePill.nextSibling ?? anchor);
+      }
+      if (typeof composer.element.insertBefore === 'function' && routeSlot.parentNode !== composer.element) {
+        composer.element.insertBefore(routeSlot, composer.element.firstChild);
+      }
+    }
+  }
+  syncMobileHeaderControls();
+  listen(mobileMedia, 'change', syncMobileHeaderControls);
+
   const detachScroller = typeof activeScroller.attach === 'function'
     ? activeScroller.attach({
       flow: stream.flow,
@@ -207,7 +241,10 @@ export function mountExplainerView({
       if (target === 'kb') void kb?.refreshNotes();
       return;
     }
-    if (tab === 'chat') savedSnapshot = activeScroller.beforeHide?.() ?? null;
+    if (tab === 'chat') {
+      savedSnapshot = activeScroller.beforeHide?.() ?? null;
+      composer.closeMenus();
+    }
     tab = target;
     chatPane.hidden = tab !== 'chat';
     kbPane.hidden = tab !== 'kb';
@@ -215,6 +252,7 @@ export function mountExplainerView({
     kbTab.classList.toggle('is-active', tab === 'kb');
     chatTab.setAttribute('aria-pressed', String(tab === 'chat'));
     kbTab.setAttribute('aria-pressed', String(tab === 'kb'));
+    syncMobileHeaderControls();
     if (tab === 'kb') {
       if (!kb) {
         kb = mountKbBrowser({

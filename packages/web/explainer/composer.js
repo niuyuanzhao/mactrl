@@ -335,5 +335,5 @@ export function createComposer({ controller, kit, picker, window: win = globalTh
     render(controller.state);
   }
 
-  return { element: wrap, textarea, sendBtn, render, ingestFiles, closeMenus };
+  return { element: wrap, bar, textarea, sendBtn, routePill, peerToggle, routeSlot, render, ingestFiles, closeMenus };
 }

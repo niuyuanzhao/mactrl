@@ -976,6 +976,13 @@ export function mountFilesPreviewView({
     }
   }
 
+  let bothReversed = false;
+  function setBothReversed(reversed) {
+    bothReversed = Boolean(reversed);
+    previewRoot.classList?.toggle?.('both-reversed', bothReversed);
+    previewBody.setAttribute?.('data-both-order', bothReversed ? 'translation-first' : 'original-first');
+  }
+
   on(translateSplit, 'pointerdown', (event) => {
     if (event.button !== 0 || translateSplit.hidden) return;
     event.preventDefault();
@@ -986,7 +993,9 @@ export function mountFilesPreviewView({
   on(translateSplit, 'pointermove', (event) => {
     if (splitDrag === null || splitDrag !== event.pointerId) return;
     const rect = previewBody.getBoundingClientRect();
-    if (rect.width) setSplit(100 * (event.clientX - rect.left) / rect.width);
+    if (!rect.width) return;
+    const offset = bothReversed ? (rect.right - event.clientX) : (event.clientX - rect.left);
+    setSplit(100 * offset / rect.width);
   });
   for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
     on(translateSplit, type, (event) => {
@@ -1000,7 +1009,8 @@ export function mountFilesPreviewView({
   on(translateSplit, 'keydown', (event) => {
     if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
     event.preventDefault();
-    setSplit(({ Home: 25, End: 75 })[event.key] ?? splitValue + (event.key === 'ArrowLeft' ? -3 : 3), true);
+    const step = (event.key === 'ArrowLeft' ? -3 : 3) * (bothReversed ? -1 : 1);
+    setSplit(({ Home: 25, End: 75 })[event.key] ?? splitValue + step, true);
   });
 
   const flowDisposers = [];
@@ -1222,6 +1232,7 @@ export function mountFilesPreviewView({
     checkPreviewUpdate,
     setTranslateController,
     setSplitDriver,
+    setBothReversed,
     onDirectoryChange(fn) { directoryListeners.add(fn); return () => directoryListeners.delete(fn); },
     zoomStep: zoomPreview,
     toggleCrop: () => pane.toggleCrop(),

@@ -367,9 +367,13 @@ def test_landing_handler_subpage_modes_and_capabilities(tmp_path: Path) -> None:
             assert '<script type="importmap">' in home
             caps_match = re.search(r"window\.__CAPABILITIES__=(\{.*?\});", home)
             assert caps_match is not None
+            from mpworkspace.ui_prefs import DEFAULT_UI_PREFS
+
             assert json.loads(caps_match.group(1)) == {
                 "bundles": ["explainer"],
                 "version": app.settings["workspace_version"],
+                "ui_prefs": DEFAULT_UI_PREFS,
+                "ui_prefs_rev": "default",
             }
 
             svc = (await client.fetch(base + "/?win=svc")).body.decode()

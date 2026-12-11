@@ -491,12 +491,14 @@ body.win.win-explain .ex-bar > #exdock {
 .ex-route-pill svg { flex: none; }
 .ex-route-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ex-comp-bar > .ex-peer-toggle[aria-pressed="true"],
-.ex-comp-bar > .ex-ctx-btn.is-active {
+.ex-comp-bar > .ex-ctx-btn.is-active,
+.ex-bar > .ex-peer-toggle[aria-pressed="true"] {
   background: var(--sage-bg, #3a6a52);
   color: var(--sage-fg, #d9f5e6);
 }
 .ex-comp-bar > .ex-peer-toggle[aria-pressed="true"]:hover,
-.ex-comp-bar > .ex-ctx-btn.is-active:hover {
+.ex-comp-bar > .ex-ctx-btn.is-active:hover,
+.ex-bar > .ex-peer-toggle[aria-pressed="true"]:hover {
   background: #447a5f;
 }
 .ex-comp-bar > .ex-send-btn.ws-btn {
@@ -528,6 +530,11 @@ body.win.win-explain .ex-bar > #exdock {
   max-width: var(--ex-content-width); max-height: min(320px, 45dvh, max(64px, calc(var(--vvh, 100dvh) - 260px)));
   z-index: 60; overflow: auto; overscroll-behavior: contain;
   box-shadow: 0 8px 28px var(--scrim, rgba(0, 0, 0, 0.55));
+}
+.ex-root.ex-mobile-top-controls > .ex-slot > .ex-route-menu {
+  top: calc(var(--phh, 44px) + 4px);
+  bottom: auto;
+  inset-inline: 8px;
 }
 .ex-route-menu, .ex-ctx-menu, .ex-cfg-pop {
   display: flex; flex-direction: column; gap: 8px; padding: 10px;
@@ -716,20 +723,41 @@ body.win.win-explain .ex-bar > #exdock {
     flex: 0 0 var(--phh, 44px);
     --ctl-h: var(--ctl-lg-h, 44px);
     --ctl-r: var(--ctl-lg-r, 10px);
-    padding: 0 8px;
-    gap: 6px;
+    padding: 0 6px;
+    gap: 4px;
     overflow-x: auto;
     overflow-y: hidden;
     touch-action: pan-x;
   }
+  .ex-bar > .grow { min-width: 0; }
   .ex-bar > button {
     --ctl-h: var(--ctl-lg-h, 44px);
     --ctl-r: var(--ctl-lg-r, 10px);
     min-width: var(--ctl-lg-h, 44px);
     height: var(--ctl-lg-h, 44px);
     border-radius: var(--ctl-lg-r, 10px);
-    font-size: 14px;
-    padding: 0 12px;
+    font-size: 13px;
+    padding: 0 8px;
+  }
+  .ex-bar > .ex-route-pill {
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 140px;
+    gap: 4px;
+    padding: 0 7px;
+    font-size: 11.5px;
+  }
+  .ex-bar > .ex-peer-toggle {
+    flex: 0 0 auto;
+    min-width: 0;
+    padding: 0 7px;
+    font-size: 11.5px;
+    white-space: nowrap;
+  }
+  .ex-bar > button[data-action="explainer-settings"] {
+    width: var(--ctl-lg-h, 44px);
+    min-width: var(--ctl-lg-h, 44px);
+    padding: 0;
   }
   .ex-bar > button:is(#expop, #exhide) { display: none; }
 
@@ -783,7 +811,8 @@ body.win.win-explain .ex-bar > #exdock {
     padding: 0 9px;
     font-size: 14px;
   }
-  .ex-root :is(input, textarea, select):not([type="file"]):not(.ex-rem-cmd) { font-size: 16px; }
+  .ex-root :is(input, textarea, select):not([type="file"]):not(.ex-rem-cmd):not(.ex-input) { font-size: 16px; }
+  .ex-root .ex-input { font-size: 13px; line-height: 1.5; }
   .ex-root summary { min-height: 44px; align-content: center; }
   .cc-flow-inner { padding: 12px 10px 16px; }
   .ex-code-hd, .cc-meta, .cc-foot, .cc-sub, .cc-ctx {

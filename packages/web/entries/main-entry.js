@@ -27,6 +27,16 @@ import { createDocumentSource, createPdfLibraryLoader } from '../preview/source.
 import { createMarkdownDom } from '../shared/md-dom.js';
 import { mountTerminalView } from '../views/terminal-view.js';
 import { mountFilesPreviewView } from '../views/files-preview-view.js';
+import {
+  DEFAULT_UI_PREFS,
+  SYS_SHELL_DOCKS,
+  computeBothPlan,
+  computeMainGridPlan,
+  computePopGridPlan,
+  normalizeUiPrefs,
+  resolveMobileTabOrder,
+} from '../shared/layout-prefs.js';
+import { createLayoutStudio } from '../views/layout-studio.js';
 
 const SYS_HIDDEN_OUTPUT_LIMIT = 256 * 1024;
 
@@ -357,6 +367,17 @@ export async function createWorkspaceShell({
     preview: readLayoutPreference('pvoff') !== '1',
     popFiles: readLayoutPreference('pop:filesoff') !== '1',
   };
+  let savedUiPrefs = DEFAULT_UI_PREFS;
+  let savedUiPrefsRev = 'default';
+  let savedUiPrefsFile = 'workspace-ui.yaml';
+  let activeUiPrefs = DEFAULT_UI_PREFS;
+  let activeMainPlan = computeMainGridPlan(DEFAULT_UI_PREFS.layout.main_order);
+  let activePopPlan = computePopGridPlan(DEFAULT_UI_PREFS.layout.pop_order);
+  let activeBothPlan = computeBothPlan(DEFAULT_UI_PREFS.layout.both_order);
+  let sysShellDock = DEFAULT_UI_PREFS.layout.sys_shell_dock;
+  let layoutStudio = null;
+  let studioSnapshot = null;
+  let uiPrefsBus = null;
 
   function readLayoutPreference(key) {
     try { return win?.localStorage?.getItem(key); } catch { return null; }
@@ -364,6 +385,73 @@ export async function createWorkspaceShell({
 
   function saveLayoutPreference(key, value) {
     try { win?.localStorage?.setItem(key, String(value)); } catch { /* Storage may be disabled. */ }
+  }
+
+  function hydrateUiPrefs(rawPrefs, rawRev, rawFile) {
+    savedUiPrefs = normalizeUiPrefs(rawPrefs);
+    savedUiPrefsRev = typeof rawRev === 'string' && rawRev ? rawRev : 'default';
+    if (typeof rawFile === 'string' && rawFile.trim()) savedUiPrefsFile = rawFile.trim();
+    activeUiPrefs = savedUiPrefs;
+    const readBoolPref = (lsKey, fallback) => {
+      const raw = readLayoutPreference(lsKey);
+      if (raw === '1') return false;
+      if (raw === '0') return true;
+      return Boolean(fallback);
+    };
+    const defOpen = savedUiPrefs.layout.default_open;
+    pref.files = readBoolPref('filesoff', defOpen.files);
+    pref.explain = readBoolPref('exoff', defOpen.explain);
+    pref.preview = readBoolPref('pvoff', defOpen.preview);
+    pref.popFiles = readBoolPref('pop:filesoff', defOpen.pop_files);
+    sysShellDock = savedUiPrefs.layout.sys_shell_dock;
+  }
+
+  function setSysShellDock(nextDock, { refit = true } = {}) {
+    const dock = SYS_SHELL_DOCKS.includes(nextDock) ? nextDock : 'bottom';
+    sysShellDock = dock;
+    const termPane = query('terminal-pane');
+    if (termPane) {
+      setClass(termPane, 'sys-dock-bottom', dock === 'bottom');
+      setClass(termPane, 'sys-dock-right', dock === 'right');
+      setClass(termPane, 'sys-dock-left', dock === 'left');
+      if (termPane.classList?.contains?.('sys-max')) {
+        setClass(termPane, 'sys-max', false);
+        const maxBtn = query('systermmax');
+        maxBtn?.setAttribute?.('aria-pressed', 'false');
+        setClass(maxBtn, 'is-active', false);
+        setClass(maxBtn, 'on', false);
+      }
+    }
+    const grip = query('systermgrip');
+    grip?.setAttribute?.('aria-orientation', dock === 'bottom' ? 'horizontal' : 'vertical');
+    const drawer = query('sys-shell-drawer');
+    if (drawer?.style) {
+      const savedH = Number(readLayoutPreference('ws:height:sys'));
+      if (savedH >= 120) drawer.style.setProperty('--sys-height', `${savedH}px`);
+      const savedW = Number(readLayoutPreference('ws:width:sys'));
+      if (savedW >= 180) drawer.style.setProperty('--sys-width', `${savedW}px`);
+    }
+    const group = query('systermdock-group');
+    for (const btn of group?.querySelectorAll?.('[data-sys-dock]') ?? []) {
+      const target = btn.getAttribute?.('data-sys-dock');
+      btn.setAttribute?.('aria-pressed', String(target === dock));
+    }
+    const pinBtn = query('systermdock-pin');
+    if (pinBtn) {
+      const isDefault = savedUiPrefs.layout.sys_shell_dock === dock;
+      const names = { bottom: '底部', right: '右侧', left: '左侧' };
+      pinBtn.setAttribute?.('aria-pressed', String(isDefault));
+      pinBtn.setAttribute?.(
+        'title',
+        isDefault
+          ? `当前「${names[dock]}」已是默认停靠位置（${savedUiPrefsFile}）`
+          : `将「${names[dock]}」设为默认停靠位置（写入 ${savedUiPrefsFile}）`,
+      );
+    }
+    if (refit && sysShellOpen) {
+      sysTermView?.fit?.({ resetGuard: true });
+      mainTermView?.fit?.({ resetGuard: true });
+    }
   }
 
   function refreshVisiblePreview() {
@@ -394,6 +482,19 @@ export async function createWorkspaceShell({
   }
 
   let crumbLeftVal = '';
+  let crumbXNum = null;
+  let crumbRightEdgeNum = null;
+  function updateCrumbBoxVars() {
+    const root = doc?.documentElement;
+    if (!root?.style?.setProperty) return;
+    if (Number.isFinite(crumbXNum)) {
+      root.style.setProperty('--crumb-x', `${crumbXNum}px`);
+      if (Number.isFinite(crumbRightEdgeNum)) {
+        root.style.setProperty('--crumb-w', `${Math.max(0, Math.round(crumbRightEdgeNum - crumbXNum - 8))}px`);
+      }
+    }
+  }
+
   function syncCrumbLeft() {
     if (disposed) return;
     const ph = filesPreviewView?.elements?.filesBar ?? query('filesbar');
@@ -404,10 +505,13 @@ export async function createWorkspaceShell({
     const right = Math.max(...btns.map((b) => b.getBoundingClientRect().right));
     const base = ph.getBoundingClientRect().left - (ph.scrollLeft || 0);
     if (!Number.isFinite(right) || !Number.isFinite(base) || right <= base) return;
+    crumbXNum = Math.round(right + 8);
     const next = `${Math.round(right - base + 8)}px`;
-    if (next === crumbLeftVal) return;
-    crumbLeftVal = next;
-    root.style.setProperty('--crumbl', next);
+    if (next !== crumbLeftVal) {
+      crumbLeftVal = next;
+      root.style.setProperty('--crumbl', next);
+    }
+    updateCrumbBoxVars();
   }
 
   let crumbRightVal = '';
@@ -434,10 +538,13 @@ export async function createWorkspaceShell({
     if (!vis.length || !vw) return;
     const minL = Math.min(...vis);
     if (!Number.isFinite(minL) || vw <= minL) return;
+    crumbRightEdgeNum = minL;
     const next = `${Math.round(vw - minL + 8)}px`;
-    if (next === crumbRightVal) return;
-    crumbRightVal = next;
-    root.style.setProperty('--crumbr', next);
+    if (next !== crumbRightVal) {
+      crumbRightVal = next;
+      root.style.setProperty('--crumbr', next);
+    }
+    updateCrumbBoxVars();
   }
 
   function syncCrumbRight() {
@@ -468,6 +575,64 @@ export async function createWorkspaceShell({
     if (pref.popFiles) void filesPreviewView?.refreshDir?.();
   }
 
+  function applyLayoutGridVars(main, exVisible) {
+    const visibleMap = {
+      files: pref.files && !previewPopped,
+      term: true,
+      explain: exVisible,
+      preview: pref.preview && !previewPopped,
+    };
+    activeMainPlan = computeMainGridPlan(activeUiPrefs.layout.main_order, visibleMap);
+    activePopPlan = computePopGridPlan(activeUiPrefs.layout.pop_order);
+    activeBothPlan = computeBothPlan(activeUiPrefs.layout.both_order);
+    if (main?.style?.setProperty) {
+      main.style.setProperty('--ws-main-cols', activeMainPlan.gridTemplateColumns);
+      main.style.setProperty('--col-files', String(activeMainPlan.columns.files));
+      main.style.setProperty('--col-gutter-files', String(activeMainPlan.gutters.files.col));
+      main.style.setProperty('--col-term', String(activeMainPlan.columns.term));
+      main.style.setProperty('--col-gutter-explain', String(activeMainPlan.gutters.explain.col));
+      main.style.setProperty('--col-explain', String(activeMainPlan.columns.explain));
+      main.style.setProperty('--col-gutter-preview', String(activeMainPlan.gutters.preview.col));
+      main.style.setProperty('--col-preview', String(activeMainPlan.columns.preview));
+      main.style.setProperty('--ws-pop-cols', activePopPlan.gridTemplateColumns);
+      main.style.setProperty('--pop-col-files', String(activePopPlan.filesCol));
+      main.style.setProperty('--pop-col-gutter', String(activePopPlan.gutterCol));
+      main.style.setProperty('--pop-col-preview', String(activePopPlan.previewCol));
+    }
+    setClass(doc?.body, 'files-left-of-term', !isPreviewWindow && !isDetachedSurface && activeMainPlan.filesLeftOfTerm);
+    setClass(doc?.body, 'pop-files-right', isPreviewWindow && activePopPlan.barReversed);
+    filesPreviewView?.setBothReversed?.(activeBothPlan.reversed);
+    const tabOrder = resolveMobileTabOrder(activeUiPrefs);
+    for (const tab of query('tabs')?.querySelectorAll?.('[data-pane]') ?? []) {
+      const idx = tabOrder.indexOf(tab.getAttribute('data-pane'));
+      if (idx >= 0 && tab.style) tab.style.order = String(idx);
+    }
+  }
+
+  function applyUiLayout(nextPrefs, { applyVisibility = false, applySysDock = false, refit = false } = {}) {
+    activeUiPrefs = normalizeUiPrefs(nextPrefs);
+    if (applyVisibility) {
+      const defOpen = activeUiPrefs.layout.default_open;
+      pref.files = defOpen.files;
+      pref.explain = defOpen.explain;
+      pref.preview = defOpen.preview;
+      pref.popFiles = defOpen.pop_files;
+    }
+    if (applySysDock) {
+      setSysShellDock(activeUiPrefs.layout.sys_shell_dock, { refit: false });
+    }
+    syncPaneLayout();
+    if (refit) {
+      mainTermView?.fit?.({ resetGuard: true });
+      if (sysShellOpen) sysTermView?.fit?.({ resetGuard: true });
+      filesPreviewView?.pdfView?.relayout?.(true);
+      mountedViews.get('translate')?.relayout?.();
+      syncCrumbLeft();
+      syncCrumbRight();
+      syncWinStripLayout();
+    }
+  }
+
   function syncPaneLayout() {
     const isNarrow = Boolean(narrow?.matches);
     const exPopped = !isDetachedSurface && poppedWindows.has('explain');
@@ -486,11 +651,14 @@ export async function createWorkspaceShell({
     setClass(doc?.body, 'pv-popped', previewPopped);
     setClass(doc?.body, 'pop-files-off', isPreviewWindow && !pref.popFiles);
     main?.setAttribute?.('data-pane', mobilePane);
+    applyLayoutGridVars(main, exVisible && loadedModules.has('explainer'));
     for (const [name, shown] of [['files', pref.files], ['preview', pref.preview], ['explainer', exVisible]]) {
       const button = query(`toggle-${name}`);
       button?.setAttribute?.('aria-pressed', String(shown));
       setClass(button, 'is-active', shown);
     }
+    const filesToggle = query('toggle-files');
+    if (filesToggle) filesToggle.hidden = previewPopped || isPreviewWindow;
     const pvToggle = query('toggle-preview');
     if (pvToggle) pvToggle.hidden = previewPopped || isPreviewWindow;
     const back = query('exback');
@@ -544,53 +712,148 @@ export async function createWorkspaceShell({
 
   function wireSplitter(handle, { target, pane, prop, key, axis = 'X', direction = 1, min, max, onCommit } = {}) {
     if (!handle || !target || !pane) return;
-    const ceiling = () => Math.max(min, max());
+    const read = (v) => (typeof v === 'function' ? v() : v);
+    const ceiling = () => Math.max(read(min), read(max));
     const apply = (size, commit = false) => {
+      const curMin = read(min);
+      const curProp = read(prop);
+      const curKey = read(key);
       const limit = ceiling();
-      const px = Math.round(Math.min(limit, Math.max(min, size)));
-      target.style.setProperty(prop, `${px}px`);
-      if (key && commit) saveLayoutPreference(key, px);
+      const px = Math.round(Math.min(limit, Math.max(curMin, size)));
+      target.style.setProperty(curProp, `${px}px`);
+      if (curKey && commit) saveLayoutPreference(curKey, px);
+      handle.setAttribute('aria-valuemin', String(curMin));
       handle.setAttribute('aria-valuenow', String(px));
       handle.setAttribute('aria-valuemax', String(limit));
       if (commit) onCommit?.();
     };
-    handle.setAttribute('aria-valuemin', String(min));
-    const saved = Number(key ? readLayoutPreference(key) : NaN);
-    if (saved >= min) target.style.setProperty(prop, `${saved}px`);
-    const size = () => pane.getBoundingClientRect()[axis === 'X' ? 'width' : 'height'];
+    handle.setAttribute('aria-valuemin', String(read(min)));
+    const initKey = read(key);
+    const saved = Number(initKey ? readLayoutPreference(initKey) : NaN);
+    if (saved >= read(min)) target.style.setProperty(read(prop), `${saved}px`);
+    const size = () => pane.getBoundingClientRect()[read(axis) === 'X' ? 'width' : 'height'];
     let drag;
     listen(handle, 'pointerdown', (event) => {
       if (event.button !== 0 || drag) return;
       event.preventDefault();
       handle.setPointerCapture(event.pointerId);
-      drag = { id: event.pointerId, start: event[`client${axis}`], size: size(), initial: target.style.getPropertyValue(prop) };
+      const curAxis = read(axis);
+      const curProp = read(prop);
+      drag = {
+        id: event.pointerId,
+        axis: curAxis,
+        prop: curProp,
+        dir: read(direction),
+        start: event[`client${curAxis}`],
+        size: size(),
+        initial: target.style.getPropertyValue(curProp),
+      };
       setClass(handle, 'is-dragging', true);
     });
     listen(handle, 'pointermove', (event) => {
-      if (event.pointerId === drag?.id) apply(drag.size + direction * (event[`client${axis}`] - drag.start));
+      if (event.pointerId === drag?.id) apply(drag.size + drag.dir * (event[`client${drag.axis}`] - drag.start));
     });
     for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) listen(handle, type, (event) => {
       if (event.pointerId !== drag?.id) return;
-      if (type === 'pointerup' && event[`client${axis}`] !== drag.start) {
-        apply(drag.size + direction * (event[`client${axis}`] - drag.start), true);
-      } else if (drag.initial) target.style.setProperty(prop, drag.initial);
-      else target.style.removeProperty(prop);
+      if (type === 'pointerup' && event[`client${drag.axis}`] !== drag.start) {
+        apply(drag.size + drag.dir * (event[`client${drag.axis}`] - drag.start), true);
+      } else if (drag.initial) target.style.setProperty(drag.prop, drag.initial);
+      else target.style.removeProperty(drag.prop);
       drag = null;
       setClass(handle, 'is-dragging', false);
     });
     listen(handle, 'dblclick', () => {
-      target.style.removeProperty(prop);
-      if (key) {
-        try { win?.localStorage?.removeItem(key); } catch {}
+      const curProp = read(prop);
+      const curKey = read(key);
+      target.style.removeProperty(curProp);
+      if (curKey) {
+        try { win?.localStorage?.removeItem(curKey); } catch {}
       }
       onCommit?.();
     });
     listen(handle, 'keydown', (event) => {
-      const step = (axis === 'X' ? { ArrowLeft: -1, ArrowRight: 1 } : { ArrowUp: -1, ArrowDown: 1 })[event.key];
+      const curAxis = read(axis);
+      const step = (curAxis === 'X' ? { ArrowLeft: -1, ArrowRight: 1 } : { ArrowUp: -1, ArrowDown: 1 })[event.key];
       if (!step) return;
       event.preventDefault();
-      apply(size() + direction * step * 16, true);
+      apply(size() + read(direction) * step * 16, true);
     });
+  }
+
+  function ensureLayoutStudio() {
+    if (layoutStudio || disposed || !doc?.body) return layoutStudio;
+    layoutStudio = createLayoutStudio({
+      document: doc,
+      window: win,
+      getSaved: () => ({ prefs: savedUiPrefs, rev: savedUiPrefsRev, fileLabel: savedUiPrefsFile }),
+      getWidths: () => ({
+        files: query('files-pane')?.getBoundingClientRect?.().width || 224,
+        term: query('terminal-pane')?.getBoundingClientRect?.().width || 560,
+        explain: query('explainer-panel')?.getBoundingClientRect?.().width || 380,
+        preview: query('preview-pane')?.getBoundingClientRect?.().width || 340,
+      }),
+      onPreviewApply: (draftPrefs) => {
+        if (!studioSnapshot) {
+          studioSnapshot = {
+            prefs: activeUiPrefs,
+            pref: { ...pref },
+            sysShellDock,
+          };
+        }
+        applyUiLayout(draftPrefs, { applyVisibility: true, applySysDock: true, refit: true });
+      },
+      onPreviewRevert: () => {
+        if (studioSnapshot) {
+          Object.assign(pref, studioSnapshot.pref);
+          const prevDock = studioSnapshot.sysShellDock;
+          const prevPrefs = studioSnapshot.prefs;
+          studioSnapshot = null;
+          setSysShellDock(prevDock, { refit: false });
+          applyUiLayout(prevPrefs, { applyVisibility: false, applySysDock: false, refit: true });
+        } else {
+          applyUiLayout(savedUiPrefs, { applyVisibility: false, applySysDock: true, refit: true });
+        }
+      },
+      onSave: async (draftPrefs, expectedRev) => persistUiPrefs(draftPrefs, expectedRev, { syncVisibility: true }),
+      notify: (msg) => showToast(msg),
+    });
+    return layoutStudio;
+  }
+
+  async function persistUiPrefs(draftPrefs, expectedRev, { syncVisibility = false } = {}) {
+    const res = await api.postJson('/api/ui/prefs', {
+      prefs: draftPrefs,
+      expected_rev: expectedRev ?? savedUiPrefsRev,
+    });
+    if (!res.ok) {
+      if (res.status === 409 && res.data?.prefs) {
+        savedUiPrefs = normalizeUiPrefs(res.data.prefs);
+        if (typeof res.data.rev === 'string') savedUiPrefsRev = res.data.rev;
+      }
+      return {
+        ok: false,
+        status: res.status,
+        error: res.data?.error || res.error || '保存配置失败，请重试',
+      };
+    }
+    const nextPrefs = normalizeUiPrefs(res.data?.prefs ?? draftPrefs);
+    const nextRev = typeof res.data?.rev === 'string' && res.data.rev ? res.data.rev : savedUiPrefsRev;
+    if (typeof res.data?.file === 'string' && res.data.file) savedUiPrefsFile = res.data.file;
+    savedUiPrefs = nextPrefs;
+    savedUiPrefsRev = nextRev;
+    studioSnapshot = null;
+    if (syncVisibility) {
+      const defOpen = nextPrefs.layout.default_open;
+      saveLayoutPreference('filesoff', defOpen.files ? '0' : '1');
+      saveLayoutPreference('exoff', defOpen.explain ? '0' : '1');
+      saveLayoutPreference('pvoff', defOpen.preview ? '0' : '1');
+      saveLayoutPreference('pop:filesoff', defOpen.pop_files ? '0' : '1');
+    }
+    applyUiLayout(nextPrefs, { applyVisibility: syncVisibility, applySysDock: true, refit: true });
+    try {
+      uiPrefsBus?.postMessage?.({ type: 'ui-prefs-updated', prefs: nextPrefs, rev: nextRev, file: savedUiPrefsFile });
+    } catch {}
+    return { ok: true, prefs: nextPrefs, rev: nextRev, fileLabel: savedUiPrefsFile };
   }
 
   function wireShellLayout() {
@@ -616,21 +879,83 @@ export async function createWorkspaceShell({
       syncCrumbRight();
       syncWinStripLayout();
     };
-    for (const [name, prop, min, direction] of [['files', '--c1', 140, 1], ['explain', '--c4', 220, -1], ['preview', '--c3', 180, -1]]) {
+    const paneDir = (name) => () => {
+      if (isPreviewWindow && name === 'files') return activePopPlan.filesDirection;
+      return activeMainPlan.gutters[name]?.direction ?? (name === 'files' ? 1 : -1);
+    };
+    for (const [name, prop, min] of [['files', '--c1', 140], ['explain', '--c4', 220], ['preview', '--c3', 180]]) {
       const pane = query(name === 'explain' ? 'explainer-panel' : `${name}-pane`);
-      wireSplitter(query(`gutter-${name}`), { target: main, pane, prop, min, direction,
+      wireSplitter(query(`gutter-${name}`), { target: main, pane, prop, min, direction: paneDir(name),
         max: () => pane.clientWidth + fillPane.clientWidth - (isPreviewWindow ? 360 : Math.min(320, win.innerWidth * .31)),
         key: `ws:width:${isPreviewWindow ? 'pop:' : ''}${name}`,
         onCommit: onPaneResizeCommit });
     }
     const drawer = query('sys-shell-drawer');
-    wireSplitter(query('systermgrip'), { target: drawer, pane: drawer, prop: '--sys-height', axis: 'Y', direction: -1,
-      min: 120, max: () => terminal.clientHeight * .75,
-      key: 'ws:height:sys',
+    wireSplitter(query('systermgrip'), {
+      target: drawer,
+      pane: drawer,
+      prop: () => (sysShellDock === 'bottom' ? '--sys-height' : '--sys-width'),
+      axis: () => (sysShellDock === 'bottom' ? 'Y' : 'X'),
+      direction: () => (sysShellDock === 'left' ? 1 : -1),
+      min: () => (sysShellDock === 'bottom' ? 120 : 180),
+      max: () => (sysShellDock === 'bottom' ? terminal.clientHeight * .75 : terminal.clientWidth * .75),
+      key: () => (sysShellDock === 'bottom' ? 'ws:height:sys' : 'ws:width:sys'),
       onCommit: () => {
         sysTermView?.fit?.({ resetGuard: true });
         mainTermView?.fit?.({ resetGuard: true });
-      } });
+      },
+    });
+    setSysShellDock(sysShellDock, { refit: false });
+    listen(query('systermdock-group'), 'click', (event) => {
+      const pinBtn = event.target?.closest?.('#systermdock-pin');
+      if (pinBtn) {
+        const nextPrefs = normalizeUiPrefs({
+          ...savedUiPrefs,
+          layout: {
+            ...savedUiPrefs.layout,
+            sys_shell_dock: sysShellDock,
+            ...(sysShellDock === 'left' || sysShellDock === 'right' ? { sys_shell_side: sysShellDock } : {}),
+          },
+        });
+        void persistUiPrefs(nextPrefs, savedUiPrefsRev, { syncVisibility: false }).then((res) => {
+          const names = { bottom: '底部', right: '右侧', left: '左侧' };
+          showToast(res.ok ? `独立 Shell 默认停靠已保存：${names[sysShellDock]}` : (res.error || '保存失败'));
+        });
+        return;
+      }
+      const btn = event.target?.closest?.('[data-sys-dock]');
+      const target = btn?.getAttribute?.('data-sys-dock');
+      if (!target) return;
+      if (target === 'bottom' && sysShellDock === 'bottom') {
+        setSysShellDock(activeUiPrefs.layout.sys_shell_side || 'right');
+      } else {
+        setSysShellDock(target);
+      }
+    });
+    listen(query('layout-studio-btn'), 'click', () => {
+      const studio = ensureLayoutStudio();
+      if (!studio) return;
+      if (studio.isOpen() && !studio.isPreviewing()) studio.close({ revert: true });
+      else studio.open();
+    });
+    const ChannelCtor = win?.BroadcastChannel ?? globalThis.BroadcastChannel;
+    if (typeof ChannelCtor === 'function') {
+      try {
+        uiPrefsBus = new ChannelCtor('ws-ui-prefs');
+        uiPrefsBus.addEventListener?.('message', (event) => {
+          const msg = event?.data;
+          if (!msg || msg.type !== 'ui-prefs-updated' || disposed) return;
+          savedUiPrefs = normalizeUiPrefs(msg.prefs);
+          if (typeof msg.rev === 'string' && msg.rev) savedUiPrefsRev = msg.rev;
+          if (typeof msg.file === 'string' && msg.file) savedUiPrefsFile = msg.file;
+          if (!layoutStudio?.isPreviewing?.()) {
+            applyUiLayout(savedUiPrefs, { applyVisibility: false, applySysDock: true, refit: true });
+          }
+        });
+      } catch {
+        uiPrefsBus = null;
+      }
+    }
     listen(query('systermmax'), 'click', (event) => {
       const maximize = !terminal.classList.contains('sys-max');
       setClass(terminal, 'sys-max', maximize);
@@ -1983,6 +2308,7 @@ export async function createWorkspaceShell({
         filesRo.observe(filesPreviewView.elements.filesBar);
         cleanups.push(() => filesRo.disconnect());
       }
+      filesPreviewView.setBothReversed?.(activeBothPlan.reversed);
       syncFilesControlsPlacement(Boolean(narrow?.matches));
       syncCrumbLeft();
       syncCrumbRight();
@@ -3021,6 +3347,10 @@ export async function createWorkspaceShell({
     sysTerminal.disconnect();
     readingSync.close();
     previewReload.cancel();
+    try { layoutStudio?.dispose?.(); } catch {}
+    layoutStudio = null;
+    try { uiPrefsBus?.close?.(); } catch {}
+    uiPrefsBus = null;
     for (const mod of loadedModules.values()) {
       try { mod?.dispose?.(); } catch {}
       try { mod?.close?.(); } catch {}
@@ -3039,6 +3369,7 @@ export async function createWorkspaceShell({
       const capRes = await api.getJson('/api/capabilities', { cache: 'no-store' });
       resolvedCapabilities = capRes.ok && capRes.data && typeof capRes.data === 'object' ? capRes.data : { bundles: [] };
     }
+    hydrateUiPrefs(resolvedCapabilities?.ui_prefs, resolvedCapabilities?.ui_prefs_rev, resolvedCapabilities?.ui_prefs_file);
     documentsBundleEnabled = Array.isArray(resolvedCapabilities?.bundles) && resolvedCapabilities.bundles.includes('documents');
     wireShellLayout();
     if (hasMountableDom(doc) && !isServiceWindow && !isCodeWindow) {

@@ -17,6 +17,7 @@ RESERVED_CORE_PATHS: frozenset[str] = frozenset({
     "/logout",
     "/api/version",
     "/api/capabilities",
+    "/api/ui/prefs",
     "/static",
     "/api/files",
     "/api/list",

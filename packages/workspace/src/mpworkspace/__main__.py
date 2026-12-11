@@ -443,6 +443,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--enable", action="append", default=[], help="Enable optional bundle by name (repeatable).")
     parser.add_argument("--bundle-settings", type=Path, default=None,
                         help="Per-bundle settings file (YAML, TOML or JSON) keyed by bundle name.")
+    parser.add_argument(
+        "--ui-prefs-file",
+        type=Path,
+        default=None,
+        help=(
+            "User workspace UI preferences YAML file "
+            "(default: sibling workspace-ui.yaml next to --bundle-settings, else <state-dir>/workspace-ui.yaml)."
+        ),
+    )
     parser.add_argument("--enable-proxies", action="store_true", help="Enable sub-port reverse proxy listeners.")
     parser.add_argument(
         "--subport-upstream",
@@ -516,6 +525,13 @@ def build_config(args: argparse.Namespace) -> WorkspaceConfig:
     ensure_systerm_key(key_file)
     claude_select = resolve_claude_select(args.claude_select) if args.use_tmux and not args.no_pty else None
     static_dir = args.static_dir.resolve() if args.static_dir is not None else packaged_static_dir()
+    raw_ui_prefs = getattr(args, "ui_prefs_file", None)
+    if raw_ui_prefs is not None:
+        ui_prefs_file = raw_ui_prefs.expanduser().resolve()
+    elif args.bundle_settings is not None:
+        ui_prefs_file = args.bundle_settings.expanduser().resolve().parent / "workspace-ui.yaml"
+    else:
+        ui_prefs_file = state_dir / "workspace-ui.yaml"
     return WorkspaceConfig(
         docs_root=args.docs_root,
         state_dir=state_dir,
@@ -529,6 +545,7 @@ def build_config(args: argparse.Namespace) -> WorkspaceConfig:
         sessions_root=args.sessions_root.expanduser(),
         claude_select=claude_select,
         systerm_key_path=key_file,
+        ui_prefs_file=ui_prefs_file,
         bundle_settings=(
             load_bundle_settings(args.bundle_settings, state_dir=state_dir)
             if args.bundle_settings is not None

@@ -829,8 +829,35 @@ def test_explainer_390px_scroll_containment_touch_and_localized_settings(edge_wo
         assert send_box and 30 <= send_box["height"] <= 36 and send_box["width"] >= 30, send_box
         retry_box = answer.locator('[data-action="retry-turn"]').bounding_box()
         assert retry_box and 24 <= retry_box["height"] <= 30, retry_box
-        for field in (pane.locator(_DRAFT), pane.locator('[data-role="explainer-search"]'), settings.locator('[data-role="vault-dir"]')):
+        expect(pane.locator(_DRAFT)).to_have_css("font-size", "13px")
+        for field in (pane.locator('[data-role="explainer-search"]'), settings.locator('[data-role="vault-dir"]')):
             expect(field).to_have_css("font-size", "16px")
+        # Mobile hoists route-menu and peer-inquiry into the right side of top .ex-bar so .ex-comp-bar fits on 1 single row.
+        mob_geo = pane.evaluate("""() => {
+            const bar = document.querySelector('#explainer-panel .ex-bar');
+            const compBar = document.querySelector('#explainer-panel .ex-comp-bar');
+            const route = bar?.querySelector('[data-action="route-menu"]');
+            const peer = bar?.querySelector('[data-action="peer-inquiry"]');
+            const compButtons = [...(compBar?.querySelectorAll('button') ?? [])].filter(b => b.offsetWidth > 0);
+            const tops = compButtons.map(b => Math.round(b.getBoundingClientRect().top));
+            const barRect = bar?.getBoundingClientRect();
+            const peerRect = peer?.getBoundingClientRect();
+            const routeRect = route?.getBoundingClientRect();
+            return {
+                routeInTopBar: Boolean(route),
+                peerInTopBar: Boolean(peer),
+                singleRowCompBar: tops.length >= 4 && (Math.max(...tops) - Math.min(...tops)) <= 2,
+                topBarFits: Boolean(barRect && bar.scrollWidth <= bar.clientWidth + 2),
+                routeRightOfTabs: Boolean(routeRect && peerRect && routeRect.left < peerRect.left),
+            };
+        }""")
+        assert mob_geo == {
+            "routeInTopBar": True,
+            "peerInTopBar": True,
+            "singleRowCompBar": True,
+            "topBarFits": True,
+            "routeRightOfTabs": True,
+        }, mob_geo
         for before, after in ((True, False), (False, True)):
             expect(auto_compact).to_have_attribute("aria-pressed", str(before).lower())
             result, sent = _post(page, "/api/explain/config", auto_compact.tap)

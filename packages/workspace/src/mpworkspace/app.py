@@ -24,6 +24,7 @@ from mpworkspace.terminal import TerminalService
 from mpworkspace.terminal_routes import terminal_routes
 from mpworkspace.terminal_ws import TerminalSocketHandler
 from mpworkspace.tmux_ops import TmuxWorkspaceOps
+from mpworkspace.ui_prefs import UiPrefsConflictError, UiPrefsStore
 from mpworkspace.ui_text import ui_text
 
 __all__ = ["BaseHandler", "TerminalSocketHandler", "close_workspace_app", "create_workspace_app"]
@@ -85,9 +86,76 @@ class _LogoutHandler(BaseHandler):
 
 
 class _CapabilitiesHandler(BaseHandler):
-    def get(self) -> None:
+    async def get(self) -> None:
         bundles = sorted(self.settings["workspace_bundles"].keys())
-        self.write({"bundles": bundles, "version": self.settings["workspace_version"]})
+        store: UiPrefsStore = self.settings["workspace_ui_prefs"]
+        ui_prefs, ui_prefs_rev = await self._run(store.load)
+        self.write({
+            "bundles": bundles,
+            "version": self.settings["workspace_version"],
+            "ui_prefs": ui_prefs,
+            "ui_prefs_rev": ui_prefs_rev,
+        })
+
+
+class _UiPrefsHandler(BaseHandler):
+    """Read and atomically update persisted workspace UI layout preferences."""
+
+    _body_limit = 64 * 1024
+
+    async def get(self) -> None:
+        store: UiPrefsStore = self.settings["workspace_ui_prefs"]
+        prefs, rev = await self._run(store.load)
+        self.set_header("Cache-Control", "no-store")
+        self.write({"prefs": prefs, "rev": rev, "file": store.file_label})
+
+    async def post(self) -> None:
+        store: UiPrefsStore = self.settings["workspace_ui_prefs"]
+        try:
+            payload = self._json()
+        except web.HTTPError:
+            self.set_status(400)
+            self.write({"error": "Request body must be valid JSON."})
+            return
+        if not isinstance(payload, dict):
+            self.set_status(400)
+            self.write({"error": "Request body must be a JSON object."})
+            return
+        if "prefs" not in payload:
+            self.set_status(400)
+            self.write({"error": "Missing required 'prefs' field."})
+            return
+        expected_rev = payload.get("expected_rev")
+        if expected_rev is not None and not isinstance(expected_rev, str):
+            self.set_status(400)
+            self.write({"error": "expected_rev must be a string or null."})
+            return
+
+        raw_prefs = payload["prefs"]
+
+        def _save() -> tuple[dict | None, str | None, str | None]:
+            try:
+                saved, new_rev = store.save(raw_prefs, expected_rev=expected_rev)
+            except ValueError as exc:
+                return None, None, str(exc)
+            return saved, new_rev, None
+
+        try:
+            prefs, rev, err = await self._run(_save)
+        except UiPrefsConflictError as exc:
+            self.set_status(409)
+            self.write({
+                "error": "UI preferences changed concurrently.",
+                "prefs": exc.prefs,
+                "rev": exc.rev,
+                "file": store.file_label,
+            })
+            return
+        if err is not None:
+            self.set_status(400)
+            self.write({"error": err})
+            return
+        self.write({"ok": True, "prefs": prefs, "rev": rev, "file": store.file_label})
 
 
 class _CodeOwnerHandler(BaseHandler):
@@ -153,10 +221,12 @@ def create_workspace_app(
     resolved_terminal = terminal_service if terminal_service is not None else TerminalService(config)
     resolved_tmux_ops = tmux_ops if tmux_ops is not None else TmuxWorkspaceOps(config, resolved_terminal)
     resolved_code_owner = code_owner if code_owner is not None else CodeOwnerService.for_config(config)
+    ui_prefs_store = UiPrefsStore(config.resolved_ui_prefs_path())
     routes: list[tuple] = [
         (r"/login/?", _LoginHandler),
         (r"/logout/?", _LogoutHandler),
         (r"/api/capabilities/?", _CapabilitiesHandler),
+        (r"/api/ui/prefs/?", _UiPrefsHandler),
         *site_routes(static_reader is not None),
         *file_routes(),
         *reading_http_routes(),
@@ -198,6 +268,7 @@ def create_workspace_app(
             workspace_sockets={},
             workspace_bundles=mounted_bundles,
             workspace_static=static_reader,
+            workspace_ui_prefs=ui_prefs_store,
             workspace_version=release,
             workspace_routes=list(routes),
         )

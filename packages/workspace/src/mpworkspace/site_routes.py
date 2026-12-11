@@ -388,10 +388,15 @@ class LandingHandler(BaseHandler):
             return
         data, _ = await self._run(assets.read, "index.html")
         version, stamps = await self._run(assets.version)
-        capabilities = {
+        capabilities: dict[str, Any] = {
             "bundles": sorted(self.settings.get("workspace_bundles", {})),
             "version": self.settings.get("workspace_version", ""),
         }
+        ui_prefs_store = self.settings.get("workspace_ui_prefs")
+        if ui_prefs_store is not None:
+            ui_prefs, ui_prefs_rev = await self._run(ui_prefs_store.load)
+            capabilities["ui_prefs"] = ui_prefs
+            capabilities["ui_prefs_rev"] = ui_prefs_rev
         page_mode = _resolve_page_mode(self)
         self.write(
             stamp_index_html(

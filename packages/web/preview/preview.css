@@ -219,6 +219,16 @@ body.pop #pvbar::before {
 body.pop.pop-files-off #pvbar::before {
   display: none;
 }
+body.pop.pop-files-right #pvbar::before {
+  display: none;
+}
+body.pop.pop-files-right:not(.pop-files-off) #filesbar::before {
+  content: '';
+  flex: 0 0 1px;
+  align-self: stretch;
+  margin: 9px 2px 9px -8px;
+  background: var(--border, #3c3c3c);
+}
 body.pop .ws-preview-bar :is(#pvhide, #pvpop, [data-action="preview-hide"], [data-action="preview-pop"]) {
   display: none !important;
 }
@@ -311,6 +321,7 @@ body.pop .ws-preview-bar > .grow {
 }
 .ws-preview-view.is-zh #pvbody > .ws-preview-original { display: none; }
 .ws-preview-view.is-both #pvbody { flex-direction: row; }
+.ws-preview-view.is-both.both-reversed #pvbody { flex-direction: row-reverse; }
 .ws-preview-view.is-both #pvbody > .ws-preview-original { flex: 0 0 var(--tp-split, 50%); }
 #pvbody > #tpsplit { display: none; background: var(--border); }
 .ws-preview-view.is-both #pvbody > #tpsplit:not([hidden]) {

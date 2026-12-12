@@ -17,6 +17,7 @@ import {
   swapCandidate,
 } from '../control-panel/models-catalog.js';
 import { createModelsPage } from '../control-panel/models.js';
+import { dropIndex } from '../control-panel/models-edit.js';
 import { createPoliciesPage } from '../control-panel/policies.js';
 import { createServiceFrames } from '../control-panel/services.js';
 import { createCodeLayer } from '../control-panel/code-layer.js';
@@ -937,6 +938,66 @@ test('service frames: reload keeps the address on acknowledgement and falls back
   assert.notEqual(frames.frame.contentWindow, child);
   assert.equal(frames.frame.getAttribute('src'), `${origin}/logs?period=30d`);
   assert.equal(h.notices.length, 0);
+});
+
+test('service frames: the refresh hook status lives with its page and only the frame may report it', () => {
+  const h = cpHarness({}, { origin: 'http://host.example:18850' });
+  const host = h.kit.el('div');
+  const seen = [];
+  const frames = createServiceFrames(h.kit, { host, onRefreshState: (id, state) => seen.push([id, state]) });
+  frames.show('bifrost');
+  const child = { postMessage() {} };
+  frames.frame.contentWindow = child;
+  const origin = 'http://host.example:18851';
+  const say = (data, extra = {}) => h.win.dispatch('message', { source: child, origin, data, ...extra });
+  assert.equal(frames.refreshState('bifrost'), null);
+  say({ ws: 'svc-refresh', state: 'ready' });
+  assert.equal(frames.refreshState('bifrost'), 'ready');
+  // Negative controls: another window, another origin, an unknown state.
+  say({ ws: 'svc-refresh', state: 'unsupported' }, { source: {} });
+  say({ ws: 'svc-refresh', state: 'unsupported' }, { origin: 'http://evil.example' });
+  say({ ws: 'svc-refresh', state: 'bogus' });
+  assert.equal(frames.refreshState('bifrost'), 'ready');
+  say({ ws: 'svc-refresh', state: 'unsupported' });
+  assert.equal(frames.refreshState('bifrost'), 'unsupported');
+  // A fallback reload opens a new page: the old report is gone until the new page speaks.
+  frames.reload();
+  h.timers.advance(350);
+  assert.equal(frames.refreshState('bifrost'), null);
+  frames.frame.contentWindow = child;
+  say({ ws: 'svc-refresh', state: 'ready' });
+  frames.show('cpa');
+  assert.equal(frames.refreshState('bifrost'), null, 'switching tabs unloads the Bifrost page');
+  frames.show('bifrost');
+  frames.frame.contentWindow = child;
+  say({ ws: 'svc-refresh', state: 'ready' });
+  frames.hide();
+  assert.equal(frames.refreshState('bifrost'), null);
+  assert.deepEqual(seen, [['bifrost', 'ready'], ['bifrost', 'unsupported'], ['bifrost', null], ['bifrost', 'ready'],
+    ['bifrost', null], ['bifrost', 'ready'], ['bifrost', null]]);
+  frames.dispose();
+});
+
+test('mountControlPanel: the reload button shows the Bifrost auto-refresh status and warns when it is broken', () => {
+  const h = cpShellHarness();
+  h.panel.activate();
+  const reload = cpByClass(h.container, 'cp-reload')[0];
+  const child = { postMessage() {} };
+  h.panel.frames.frame.contentWindow = child;
+  const say = (state) => h.win.dispatch('message', { source: child, origin: 'https://host.example:8854',
+    data: { ws: 'svc-refresh', state } });
+  assert.equal(reload.title, '重新载入当前页');
+  say('ready');
+  assert.match(reload.title, /每 30 秒自动刷新/);
+  assert.equal(reload.getAttribute('aria-label'), reload.title);
+  assert.equal(reload.classList.contains('warn'), false);
+  say('unsupported');
+  assert.match(reload.title, /自动刷新未生效/);
+  assert.equal(reload.classList.contains('warn'), true);
+  cpButton(h.container, '模型').click();
+  assert.equal(reload.title, '重新载入当前页', 'other tabs show the plain title');
+  assert.equal(reload.classList.contains('warn'), false);
+  h.panel.dispose();
 });
 
 test('code layer: takeover follows the legacy {owner: bool} reply (owner === false reclaims)', async () => {
@@ -2753,4 +2814,130 @@ test('perf page: wire bytes through the real API client', async () => {
   await claudePerfFlush(20);
   assert.deepEqual(seen, [{ url: '/api/ucp/perf?window=1h&kind=request&limit=40', method: 'GET', cache: 'no-store' }]);
   assert.ok(perfStatusNode(page).textContent.startsWith('查询窗：'));
+});
+
+test('route editor: dropIndex counts the midpoints a dragged centre has passed', () => {
+  assert.equal(dropIndex([60, 100], 10), 0);
+  assert.equal(dropIndex([60, 100], 61), 1);
+  assert.equal(dropIndex([60, 100], 60), 0, 'exactly on a midpoint does not pass it');
+  assert.equal(dropIndex([60, 100], 140), 2);
+  assert.equal(dropIndex([], 5), 0);
+});
+
+test('route editor: grip drag, grip arrow keys and the ↑/↓ buttons share one move', async () => {
+  const h = cpModelsHarness();
+  h.page.open();
+  await cpSettle();
+  cpButton(h.page.root, '编辑').click();
+  await cpSettle();
+  const names = () => h.page.state.draft.map((c) => c.upstream);
+  const rows = () => cpByClass(h.page.root, 'r1e');
+  const grip = (k) => cpByClass(rows()[k], 'grip')[0];
+  const layout = () => rows().forEach((r, k) => {
+    r.getBoundingClientRect = () => ({ top: k * 40, bottom: k * 40 + 40, height: 40, left: 0, right: 300, width: 300, x: 0, y: k * 40 });
+  });
+  assert.deepEqual(names(), ['chan-a/model-x(high)', 'chan-b/model-y']);
+  assert.equal(grip(0).textContent, '1');
+  assert.equal(grip(0).tabIndex, 0);
+
+  // Drag row 1 down past row 2's midpoint: the passed row slides into the vacated slot, one move on release.
+  layout();
+  const g0 = grip(0);
+  const r0 = rows()[0];
+  const r1 = rows()[1];
+  g0.dispatch('pointerdown', { clientY: 20, pointerId: 7, button: 0 });
+  g0.dispatch('pointermove', { clientY: 23 });
+  assert.equal(r0.classList.contains('dragging'), false, 'under the start threshold a tap never drags');
+  g0.dispatch('pointermove', { clientY: 65 });
+  assert.equal(r0.classList.contains('dragging'), true);
+  assert.equal(r0.style.transform, 'translateY(45px)');
+  assert.equal(r1.style.transform, 'translateY(-40px)');
+  assert.deepEqual(names(), ['chan-a/model-x(high)', 'chan-b/model-y'], 'the draft only changes on release');
+  g0.dispatch('pointerup', { clientY: 65 });
+  assert.deepEqual(names(), ['chan-b/model-y', 'chan-a/model-x(high)']);
+  assert.equal(r0.style.transform, '');
+  assert.equal(r1.style.transform, '');
+
+  // A cancelled drag restores everything and leaves the order alone.
+  layout();
+  const g1 = grip(1);
+  const c0 = rows()[0];
+  g1.dispatch('pointerdown', { clientY: 60, pointerId: 8, button: 0 });
+  g1.dispatch('pointermove', { clientY: 5 });
+  assert.equal(c0.style.transform, 'translateY(40px)');
+  g1.dispatch('pointercancel', {});
+  assert.equal(c0.style.transform, '');
+  assert.deepEqual(names(), ['chan-b/model-y', 'chan-a/model-x(high)']);
+  // A secondary button never starts a drag.
+  grip(0).dispatch('pointerdown', { clientY: 20, pointerId: 9, button: 2 });
+  assert.equal(grip(0).listenerCount('pointermove'), 0);
+
+  // Keyboard: ↑ on the focused grip moves the row and the moved row's grip keeps the focus.
+  const k = grip(1).dispatch('keydown', { key: 'ArrowUp' });
+  assert.equal(k.defaultPrevented, true);
+  await cpSettle();
+  assert.deepEqual(names(), ['chan-a/model-x(high)', 'chan-b/model-y']);
+  assert.ok(h.doc.activeElement === grip(0), 'the moved row keeps the focus');
+  grip(0).dispatch('keydown', { key: 'ArrowUp' });
+  assert.deepEqual(names(), ['chan-a/model-x(high)', 'chan-b/model-y'], 'the top row cannot move up');
+  grip(0).dispatch('keydown', { key: 'Enter' });
+  assert.deepEqual(names(), ['chan-a/model-x(high)', 'chan-b/model-y']);
+
+  // The ↑/↓ buttons stay as the second mode.
+  cpButton(rows()[0], '↓').click();
+  assert.deepEqual(names(), ['chan-b/model-y', 'chan-a/model-x(high)']);
+  cpButton(rows()[1], '↑').click();
+  assert.deepEqual(names(), ['chan-a/model-x(high)', 'chan-b/model-y']);
+});
+
+test('route editor: effort cells are dropdowns of the model values with clamp and unset states', async () => {
+  const h = cpModelsHarness();
+  h.page.open();
+  await cpSettle();
+  cpButton(h.page.root, '编辑').click();
+  await cpSettle();
+  const rows = () => cpByClass(h.page.root, 'r1e');
+  const cell = (r, tier) => cpByClass(rows()[r], 'ec-in').find((n) => cpByClass(n, 'ec-t')[0].textContent === tier);
+  const select = (node) => findAll(node, (n) => n.tagName === 'SELECT')[0];
+  const options = (sel) => findAll(sel, (n) => n.tagName === 'OPTION').map((o) => [o.value, o.textContent, Boolean(o.disabled)]);
+
+  assert.equal(cpByClass(rows()[0], 'ec-in').length, 5, 'one dropdown per tier');
+  const low = select(cell(0, 'low'));
+  assert.equal(low.value, 'low');
+  assert.deepEqual(options(low).map((o) => o[0]), ['none', 'low', 'medium', 'high']);
+  assert.match(cell(0, 'low').title, /^low 档 → 发送 low/);
+  low.value = 'medium';
+  low.dispatch('change');
+  assert.equal(h.page.state.draft[0].efforts.low, 'medium');
+  assert.equal(select(cell(0, 'low')).value, 'medium', 'the repaint shows the chosen value');
+
+  // A value outside the model's levels is listed first with its clamp; an unset tier must be chosen.
+  h.page.state.draft[0].efforts.max = 'xhigh';
+  h.page.state.draft[1].efforts.low = '';
+  select(cell(0, 'medium')).dispatch('change');
+  select(cell(0, 'high')).value = 'low';
+  select(cell(0, 'high')).dispatch('change');
+  const max = cell(0, 'max');
+  assert.ok(max.classList.contains('clamp'));
+  assert.deepEqual(options(select(max))[0], ['xhigh', 'xhigh→high', false]);
+  assert.equal(select(max).value, 'xhigh');
+  const unset = cell(1, 'low');
+  assert.ok(unset.classList.contains('unset'));
+  assert.deepEqual(options(select(unset))[0], ['', '—', true]);
+  assert.deepEqual(options(select(unset)).slice(1).map((o) => o[0]), ['1024', '8192', '24576', '32768']);
+  select(unset).value = '8192';
+  select(unset).dispatch('change');
+  assert.equal(h.page.state.draft[1].efforts.low, '8192');
+
+  // The matrix uses the same dropdowns (with labelled values) and stays open after a change.
+  cpButtonStarting(rows()[0], '强度').click();
+  const matrix = cpByClass(h.page.root, 'svc-eff')[0];
+  const cells = findAll(matrix, (n) => n.tagName === 'SELECT' && n.classList.contains('ec'));
+  assert.equal(cells.length, 10);
+  assert.equal(cells[0].getAttribute('aria-label'), 'low 档强度');
+  assert.ok(options(cells[1]).some(([v, t]) => v === 'medium' && t.startsWith('medium')));
+  cells[1].value = 'high';
+  cells[1].dispatch('change');
+  assert.equal(h.page.state.draft[0].efforts.medium, 'high');
+  assert.equal(cpByClass(h.page.root, 'svc-eff').length, 1);
 });

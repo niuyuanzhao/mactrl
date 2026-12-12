@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
 from dataclasses import dataclass
 import functools
-import hashlib
 import json
 import logging
 import re
@@ -15,7 +13,6 @@ from mpworkspace.proxy import assets
 
 _LOG = logging.getLogger(__name__)
 _CODE_WORKBENCH_TAG = re.compile(assets.CODE_WORKBENCH_TAG_PATTERN)
-_JS_MIMES = frozenset({"application/javascript", "text/javascript"})
 _CONDITIONAL_HEADERS = ("If-None-Match", "If-Modified-Since", "Range", "If-Range")
 _HTML_SCRIPT_ESCAPES = {ord("<"): "\\u003c", ord(">"): "\\u003e", ord("&"): "\\u0026",
                         0x2028: "\\u2028", 0x2029: "\\u2029"}
@@ -80,43 +77,9 @@ def inject_svc_reload(body: bytes) -> bytes:
     return _insert_before(body, b"</head>", assets.SVC_RELOAD_JS + b"\n", assets.SVC_RELOAD_TOKEN)
 
 
-def svc_reload_pinned_shell(body: bytes, csp_headers: Iterable[str] = ()) -> bool:
-    """Return True for the pinned Bifrost shell bytes served with a framing-only upstream CSP."""
-    if hashlib.sha256(body).hexdigest() != assets.BIFROST_DASHBOARD_HTML_SHA256:
-        return False
-    policies = [p.strip() for p in csp_headers if isinstance(p, str) and p.strip()]
-    return all(p.lower() == "frame-ancestors 'none'" for p in policies)
-
-
-def inject_bifrost_dashboard_boot(body: bytes, csp_headers: Iterable[str] = ()) -> bytes:
-    """Map the pinned dashboard chunk to its patched URL via an import map; no-op on other builds."""
-    if not svc_reload_pinned_shell(body, csp_headers):
-        return body
-    if body.count(assets.BIFROST_ENTRY_TAG) != 1 or assets.BIFROST_DASHBOARD_PATCH_URL.encode() in body:
-        return body
-    if b"importmap" in body:
-        return body
-    return body.replace(assets.BIFROST_ENTRY_TAG, assets.BIFROST_DASHBOARD_IMPORTMAP + assets.BIFROST_ENTRY_TAG, 1)
-
-
-def patch_bifrost_dashboard_js(body: bytes) -> bytes:
-    """Splice the auto-refresh hook into the pinned dashboard chunk; no-op unless every anchor matches."""
-    if hashlib.sha256(body).hexdigest() != assets.BIFROST_DASHBOARD_SHA256:
-        return body
-    splices = list(assets.BIFROST_DASHBOARD_SPLICES)
-    splices.append(assets.BIFROST_DASHBOARD_PROPS_SPLICE)
-    # PDF export can activate several panels; poll only the selected tab.
-    for tab in assets.BIFROST_DASHBOARD_TABS:
-        anchor = b"active:Ie===`" + tab + b"`"
-        splices.append((anchor, b"wsRefresh:ne===null&&Ie===`" + tab + b"`," + anchor))
-    props_anchor = assets.BIFROST_DASHBOARD_PROPS_SPLICE[0]
-    for anchor, _ in splices:
-        expected = assets.BIFROST_DASHBOARD_PROPS_COUNT if anchor == props_anchor else 1
-        if body.count(anchor) != expected:
-            return body
-    for anchor, replacement in splices:
-        body = body.replace(anchor, replacement)
-    return body + b"\n" + assets.BIFROST_DASHBOARD_REFRESH_JS
+def inject_bifrost_refresh(body: bytes) -> bytes:
+    """Insert the Bifrost dashboard auto-refresh hook before </head> (idempotent, any upstream build)."""
+    return _insert_before(body, b"</head>", assets.BIFROST_REFRESH_JS + b"\n", assets.BIFROST_REFRESH_TOKEN)
 
 
 def seed_cpa_login(body: bytes, key: str) -> bytes:
@@ -138,21 +101,8 @@ class RewriteRequest:
     uri: str
     cpa_seed_key: str | None = None
 
-    @property
-    def bifrost_shell(self) -> bool:
-        """True for a GET of a pinned Bifrost SPA shell route."""
-        return (self.name == "bifrost" and self.method == "GET"
-                and self.path.rstrip("/") in assets.BIFROST_DASHBOARD_SHELLS)
-
-    @property
-    def bifrost_dashboard_js(self) -> bool:
-        """True for a GET of the dedicated patched dashboard chunk URL."""
-        return self.name == "bifrost" and self.method == "GET" and self.uri == assets.BIFROST_DASHBOARD_PATCH_URL
-
     def conditional_headers_to_drop(self, accept: str, dest: str) -> tuple[str, ...]:
         """Return request headers to drop so the upstream answers with a full, rewritable body."""
-        if self.bifrost_shell or self.bifrost_dashboard_js:
-            return _CONDITIONAL_HEADERS
         page = "text/html" in accept.lower() or dest.strip().lower() in ("iframe", "document")
         if self.name in assets.SVC_RELOAD_NAMES and self.method == "GET" and page:
             return _CONDITIONAL_HEADERS
@@ -169,14 +119,12 @@ class RewriteRequest:
             return "text/html" in content_type.lower()
         if status != 200:
             return False
-        if self.name == "bifrost":
-            return mime == "text/html" or (self.bifrost_dashboard_js and mime in _JS_MIMES)
         return self.name in assets.SVC_RELOAD_NAMES and mime == "text/html"
 
     @property
     def always_no_store(self) -> bool:
         """True when every response of this request must drop validators and send no-store."""
-        return bool(self.cpa_seed_key) or self.bifrost_dashboard_js
+        return bool(self.cpa_seed_key)
 
 
 @dataclass(frozen=True)
@@ -197,37 +145,29 @@ def rewrite_body(
     status: int,
     content_type: str,
     content_encoding: str | None,
-    csp_headers: Iterable[str],
     body: bytes,
 ) -> RewriteResult:
-    """Apply every rewrite selected by proxy name to a fully buffered upstream body."""
-    csp = list(csp_headers)
+    """Apply every rewrite selected by proxy name to a fully buffered upstream body.
+
+    Every injection anchors on markup all builds share (``</head>``, ``<head>``), never on hashes
+    or minified bytes, so an upstream release can only make an injection redundant, not absent.
+    """
+    original = body
     mime = _mime(content_type)
     no_store = req.always_no_store
-    bifrost_rewriting = req.bifrost_dashboard_js
     plain_ok = bool(body) and not content_encoding
-    svc_reload = False
-    if status == 200 and plain_ok and mime == "text/html":
+    if status == 200 and plain_ok and mime == "text/html" and req.name in assets.SVC_RELOAD_NAMES:
+        scripted = body
         if req.name == "bifrost":
-            svc_reload = svc_reload_pinned_shell(body, csp)
-        elif req.name in assets.SVC_RELOAD_NAMES:
-            svc_reload = True
-    if req.name == "bifrost" and status == 200 and plain_ok:
-        if mime == "text/html":
-            if req.bifrost_shell:
-                patched = inject_bifrost_dashboard_boot(body, csp)
-                bifrost_rewriting = bifrost_rewriting or patched != body
-                body = patched
             body = inject_narrow_css(body)
-        elif req.bifrost_dashboard_js and mime in _JS_MIMES:
-            body = patch_bifrost_dashboard_js(body)
-    if svc_reload:
-        patched = inject_svc_reload(body)
-        if patched != body:
-            body = patched
-            no_store = True
+            scripted = body
+            body = inject_bifrost_refresh(body)
+        body = inject_svc_reload(body)
+        # A cached copy would keep serving yesterday's injected scripts after a workspace update.
+        no_store = no_store or body != scripted
     if req.name == "cpa" and req.cpa_seed_key and status == 200 and plain_ok and mime == "text/html":
         body = seed_cpa_login(body, req.cpa_seed_key)
     if req.name == "code" and plain_ok and "text/html" in content_type.lower():
         body = inject_code(body)
-    return RewriteResult(body=body, no_store=no_store or bifrost_rewriting, drop_integrity=bifrost_rewriting)
+    # Digests and byte ranges describe the upstream bytes; a rewritten body must not carry them.
+    return RewriteResult(body=body, no_store=no_store, drop_integrity=body != original)

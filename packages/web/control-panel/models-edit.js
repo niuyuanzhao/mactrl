@@ -1,7 +1,9 @@
-// Route editor of the UCP models page: two-line candidate rows (order, model, move/remove, caps
-// badge, inline per-tier effort cells), the per-route effort matrix, and the grouped add/swap
-// pickers. Every choice cycles through buttons (no <select>: native pickers fail to open inside
-// user-select:none ancestors on iOS). Edits only touch the local draft; saving is the page's job.
+// Route editor of the UCP models page: two-line candidate rows (drag grip with the order number,
+// model, move/remove, caps badge, inline per-tier effort dropdowns), the per-route effort matrix,
+// and the grouped add/swap pickers. Order changes three ways that share one move: drag the grip,
+// focus it and press ↑/↓, or the ↑/↓ buttons. Effort cells are native <select>s like the policy
+// page's (no user-select:none ancestor here, so phone pickers open). Edits only touch the local
+// draft; saving is the page's job.
 import { splitCandidate, swapCandidate } from './models-catalog.js';
 import { formatCompactTokens } from './panel.js';
 
@@ -26,8 +28,12 @@ export const EDIT_STRINGS = Object.freeze({
   back: '← 返回',
   matrixTitle: (route) => `${route} 的强度表`,
   matrixCorner: '候选 / 能力',
-  matrixTip: '单元格的取值按顺序循环切换。有离散档位的模型显示档名，'
-    + '仅支持预算的模型显示数字，均以该模型的能力为准。',
+  matrixTip: '每格从下拉菜单选取值。有离散档位的模型列出档名，'
+    + '仅支持预算的模型列出数字，均以该模型的能力为准。',
+  cellAria: (tier) => `${tier} 档强度`,
+  cellUnsetOption: '—',
+  dragTitle: '拖动调整顺序（order 即尝试顺序）；选中后也可按 ↑/↓ 键',
+  dragLabel: (n) => `第 ${n} 位：拖动或按上下方向键调整顺序`,
   noCatalog: '无法获取 CPA 模型列表',
   currentModel: '当前正在使用此模型\n',
   pickTitle: (id, text, title, provider, image) => `${id} (${text})\n${title}\nprovider=${provider} image=${image}`,
@@ -37,35 +43,128 @@ export const EDIT_STRINGS = Object.freeze({
   offTagTitle: '本路由已停用此候选（保存路由时原样保留；退出编辑后点「启用」恢复）',
 });
 
+// A drag only starts after this much vertical travel, so a tap on the grip never reorders.
+const DRAG_START_PX = 4;
+
+/** Final index of a dragged row: how many of the other rows' midpoints its centre has passed. */
+export function dropIndex(otherMids, centerY) {
+  return otherMids.reduce((n, mid) => n + (centerY > mid ? 1 : 0), 0);
+}
+
 export function createRouteEditor(kit, st, repaint) {
   const { el, button } = kit;
 
+  // One dropdown per tier: the model's own values, the current value first when it is outside them
+  // (a clamped or legacy level), and a disabled "—" while unset so a choice is always explicit.
   function effCell(c, base, tier, inline) {
     const ix = st.index;
-    const b = button('', inline ? 'ec ec-in' : 'ec');
     const val = c.efforts ? String(c.efforts[tier] || '') : '';
     const hit = ix.clampedTo(base, val);
-    b.textContent = inline
-      ? `${tier}:${hit ? `${val}→${hit}` : (val || '—')}`
-      : (hit ? `${val} → ${hit}` : (val ? ix.effortLabel(val) : '—'));
-    if (hit) b.classList.add('clamp');
     const caps = ix.capsOf(base);
-    if (caps && caps.thinking === false) {
-      b.disabled = true;
-      b.title = EDIT_STRINGS.cellNoThinkingTitle;
-      return b;
-    }
-    b.title = EDIT_STRINGS.cellTitle(tier, val ? ix.effortLabel(val) : EDIT_STRINGS.cellUnset)
-      + (hit ? EDIT_STRINGS.cellClampTitle(hit) : '');
-    b.addEventListener('click', () => {
-      const list = ix.cellValues(base);
-      if (!list.length) return;
+    const noThinking = Boolean(caps && caps.thinking === false);
+    const shown = (id) => (inline ? id : ix.effortLabel(id));
+    const clampText = hit ? (inline ? `${val}→${hit}` : `${val} → ${hit}`) : '';
+    const sel = el('select', inline ? '' : 'ec');
+    sel.setAttribute('aria-label', EDIT_STRINGS.cellAria(tier));
+    const add = (value, text, disabled = false) => {
+      const o = el('option', '', text);
+      o.value = value;
+      if (disabled) o.disabled = true;
+      sel.appendChild(o);
+    };
+    const ids = (noThinking ? [] : ix.cellValues(base)).map((x) => String(x.id));
+    if (!val) add('', EDIT_STRINGS.cellUnsetOption, true);
+    else if (!ids.includes(val)) add(val, clampText || shown(val));
+    ids.forEach((id) => add(id, id === val && clampText ? clampText : shown(id)));
+    sel.value = val;
+    const title = noThinking
+      ? EDIT_STRINGS.cellNoThinkingTitle
+      : EDIT_STRINGS.cellTitle(tier, val ? ix.effortLabel(val) : EDIT_STRINGS.cellUnset)
+        + (hit ? EDIT_STRINGS.cellClampTitle(hit) : '');
+    sel.disabled = noThinking;
+    sel.addEventListener('change', () => {
+      if (!sel.value || sel.value === val) return;
       if (!c.efforts) c.efforts = {};
-      const at = list.findIndex((x) => String(x.id) === val);
-      c.efforts[tier] = list[(at + 1) % list.length].id;
+      c.efforts[tier] = sel.value;
       repaint();
     });
-    return b;
+    if (!inline) {
+      sel.title = title;
+      if (hit) sel.classList.add('clamp');
+      return sel;
+    }
+    const cell = el('label', `ec-in${hit ? ' clamp' : ''}${val ? '' : ' unset'}`);
+    cell.title = title;
+    cell.append(el('span', 'ec-t', tier), sel);
+    return cell;
+  }
+
+  // The single reorder used by the grip (drag or arrow keys) and the ↑/↓ buttons.
+  function move(from, to, refocus = false) {
+    const draft = st.draft;
+    if (from === to || to < 0 || to >= draft.length) return;
+    draft.splice(to, 0, draft.splice(from, 1)[0]);
+    if (refocus) st.focusOrd = to;
+    repaint();
+  }
+
+  // Pointer drag on the grip (mouse, pen and touch alike): the row follows the pointer, the rows it
+  // passes slide into the vacated slot, and the draft changes once on release. Cancel restores.
+  function beginDrag(e, li, grip, from) {
+    if ((e.button ?? 0) !== 0 || st.draft.length < 2 || !li.parentNode) return;
+    const rows = [...li.parentNode.children].filter((n) => n.classList?.contains('r1e'));
+    const others = rows.filter((r) => r !== li);
+    const own = li.getBoundingClientRect();
+    const mids = others.map((r) => {
+      const b = r.getBoundingClientRect();
+      return b.top + b.height / 2;
+    });
+    const neighbour = rows[from + 1] || rows[from - 1];
+    const step = neighbour ? Math.abs(neighbour.getBoundingClientRect().top - own.top) || own.height : own.height;
+    const y0 = e.clientY;
+    const mid0 = own.top + own.height / 2;
+    let to = from;
+    let active = false;
+    try { grip.setPointerCapture?.(e.pointerId); } catch { /* synthetic or already released pointer */ }
+    e.preventDefault?.();
+    const shift = () => others.forEach((r, k) => {
+      const was = k < from ? k : k + 1;
+      const now = k < to ? k : k + 1;
+      r.style.transform = now === was ? '' : `translateY(${(now - was) * step}px)`;
+    });
+    const onMove = (ev) => {
+      const dy = ev.clientY - y0;
+      if (!active && Math.abs(dy) < DRAG_START_PX) return;
+      if (!active) {
+        active = true;
+        li.classList.add('dragging');
+        others.forEach((r) => r.classList.add('shifting'));
+      }
+      li.style.transform = `translateY(${dy}px)`;
+      const next = dropIndex(mids, mid0 + dy);
+      if (next !== to) {
+        to = next;
+        shift();
+      }
+    };
+    const finish = (commit) => {
+      grip.removeEventListener('pointermove', onMove);
+      grip.removeEventListener('pointerup', onUp);
+      grip.removeEventListener('pointercancel', onCancel);
+      try { grip.releasePointerCapture?.(e.pointerId); } catch { /* already released */ }
+      li.classList.remove('dragging');
+      li.style.transform = '';
+      others.forEach((r) => {
+        r.classList.remove('shifting');
+        r.style.transform = '';
+      });
+      if (commit && active) move(from, to);
+    };
+    const onUp = () => finish(true);
+    const onCancel = () => finish(false);
+    grip.addEventListener('pointermove', onMove);
+    grip.addEventListener('pointerup', onUp);
+    grip.addEventListener('pointercancel', onCancel);
   }
 
   function editRow(c, i) {
@@ -73,7 +172,24 @@ export function createRouteEditor(kit, st, repaint) {
     const draft = st.draft;
     const li = el('li', 'r1e');
     const top = el('div', 'r1');
-    top.appendChild(el('span', 'ord', String(i + 1)));
+    const grip = el('span', 'ord grip', String(i + 1));
+    grip.title = EDIT_STRINGS.dragTitle;
+    grip.tabIndex = 0;
+    grip.setAttribute('role', 'button');
+    grip.setAttribute('aria-label', EDIT_STRINGS.dragLabel(i + 1));
+    grip.addEventListener('keydown', (e) => {
+      const to = e.key === 'ArrowUp' ? i - 1 : e.key === 'ArrowDown' ? i + 1 : null;
+      if (to === null) return;
+      e.preventDefault?.();
+      move(i, to, true);
+    });
+    grip.addEventListener('pointerdown', (e) => beginDrag(e, li, grip, i));
+    if (st.focusOrd === i) {
+      // Keyboard moves rebuild the list; the grip of the moved row keeps the focus.
+      st.focusOrd = null;
+      queueMicrotask(() => { if (grip.isConnected) grip.focus(); });
+    }
+    top.appendChild(grip);
 
     const sp = splitCandidate(c.upstream);
     const nm = el('span', 'nm', sp.base);
@@ -92,15 +208,9 @@ export function createRouteEditor(kit, st, repaint) {
     });
     top.appendChild(nm);
 
-    const up = button('↑', '', EDIT_STRINGS.moveUp, () => {
-      draft.splice(i - 1, 0, draft.splice(i, 1)[0]);
-      repaint();
-    });
+    const up = button('↑', '', EDIT_STRINGS.moveUp, () => move(i, i - 1));
     up.disabled = i === 0;
-    const dn = button('↓', '', EDIT_STRINGS.moveDown, () => {
-      draft.splice(i + 1, 0, draft.splice(i, 1)[0]);
-      repaint();
-    });
+    const dn = button('↓', '', EDIT_STRINGS.moveDown, () => move(i, i + 1));
     dn.disabled = i === draft.length - 1;
     // A route without candidates would vanish (and the server rejects it).
     const rm = button('×', '', EDIT_STRINGS.remove, () => {

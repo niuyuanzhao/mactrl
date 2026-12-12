@@ -86,43 +86,49 @@ class _Services:
                                       "route": "reasoning", **(attempt if kind == "attempt" else {})}]})
         elif url.path == "/api/logs/histogram":
             _send(request, {"requests": 7 * self.hits[request.command, request.path]})
-        elif url.path == "/fixture-dashboard.js":
-            from mpworkspace.proxy.assets import BIFROST_DASHBOARD_REFRESH_JS
-
-            # Borrow the production hook verbatim; substitute only the two
-            # upstream React/RTK imports (the pinned binary is not a fixture).
-            hook = b"\n".join(line for line in BIFROST_DASHBOARD_REFRESH_JS.splitlines()
-                               if not line.startswith(b"import "))
-            _send(request, hook + b"""
-let cleanup;
-const J = {useLayoutEffect(effect) { cleanup?.(); cleanup = effect(); }};
-const store = {getState: () => ({}), dispatch: request => request};
-const wsUseStore = () => store;
-const histogram = {
-  select: () => () => ({isLoading:false, isUninitialized:false}),
-  initiate({filters}, options) {
-    if (!options.forceRefetch || options.subscribe) throw Error('invalid refresh options');
-    return draw(filters);
+        elif url.path == "/fixture-react-redux.js":
+            # Stand-ins for React 19's DevTools handshake and an RTK Query store shaped like the
+            # live Bifrost bundle (reducerPath `api`, provided.keys, subscriptions). The page holds
+            # no refresh code: only the proxy-injected hook can refetch it.
+            _send(request, b"""
+const params = new URLSearchParams(location.search);
+const filters = params.has('fixed') ? {start_time: '1000', end_time: '4600', provider: 'fixture'}
+  : {period: '1h', provider: 'fixture'};
+const key = `getLogsHistogram(${JSON.stringify({filters})})`;
+let state = {api: {config: {reducerPath: 'api'},
+  queries: {[key]: {status: 'uninitialized', endpointName: 'getLogsHistogram', originalArgs: {filters}}},
+  subscriptions: {[key]: {r1: {}}},
+  provided: {tags: {Logs: {__internal_without_id: [key]}}, keys: {[key]: [{type: 'Logs'}]}}}};
+window.__actions = [];
+const store = {
+  getState: () => state,
+  subscribe: () => () => {},
+  dispatch(action) {
+    window.__actions.push(action);
+    if (action.type === 'api/invalidateTags' && action.payload.some((t) => t.type === 'Logs')) load();
+    return action;
   },
 };
-const wsBifrostApi = {endpoints: {histogram}};
-function draw(filters) {
-  const controller = new AbortController();
-  const request = fetch('/api/logs/histogram?' + new URLSearchParams(filters), {signal: controller.signal})
-    .then(r => r.json()).then(data => document.querySelector('path').setAttribute('d', `M0 0 L20 ${data.requests}`));
-  request.abort = () => controller.abort();
-  return request;
+const patch = (q) => { state = {api: {...state.api, queries: {[key]: {...state.api.queries[key], ...q}}}}; };
+async function load() {
+  patch({status: 'pending'});
+  const data = await (await fetch('/api/logs/histogram?' + new URLSearchParams(filters))).json();
+  document.querySelector('path').setAttribute('d', `M0 0 L20 ${data.requests}`);
+  patch({status: 'fulfilled'});
 }
-const filters = {period: '1h', provider: 'fixture'};
-draw(filters).then(() => wsDashboardRefresh(true, [['histogram', {filters}]]));
-document.querySelector('button').onclick = () => {
-  const fixed = {start_time: '1000', end_time: '4600', provider: 'fixture'};
-  draw(fixed).then(() => wsDashboardRefresh(true, [['histogram', {filters: fixed}]]));
-};
+const hook = window.__REACT_DEVTOOLS_GLOBAL_HOOK__;
+const renderer = hook.inject({rendererPackageName: 'react-dom'});
+const provider = params.has('nostore') ? {children: null} : {store, children: null};
+const root = {current: {memoizedProps: null, sibling: null,
+  child: {memoizedProps: {children: null}, sibling: null, child: {memoizedProps: provider, child: null, sibling: null}}}};
+await load();
+hook.onCommitFiberRoot(renderer, root, undefined, false);
+document.body.dataset.fixture = params.toString();
 """, content_type="text/javascript")
-        elif url.path == "/workspace/dashboard" and "clock-fixture" in parse_qs(url.query):
-            _send(request, b'<!doctype html><button>Pin</button><svg><path></path></svg>'
-                  b'<script type="module" src="/fixture-dashboard.js"></script>', content_type="text/html")
+        elif url.path == "/workspace/dashboard" and "refresh-fixture" in parse_qs(url.query):
+            _send(request, b'<!doctype html><html><head><title>Bifrost fixture</title>'
+                  b'<script type="module" src="/fixture-react-redux.js"></script></head>'
+                  b'<body><svg><path></path></svg></body></html>', content_type="text/html")
         elif url.path == "/api/logs/dashboard":
             query = parse_qs(url.query)
             start, end = query["start_time"][0], query["end_time"][0]
@@ -448,7 +454,7 @@ def test_desktop_code_popup_has_no_terminal_lease_and_pulls_back(edge_workspace,
         main = ws.open_page(path=None)
         _proxy_routes(ws, main)
         main.goto(ws.url)
-        expect(main.locator("#ws-status")).to_have_text("Connected")
+        _edge_harness.expect_terminal_connected(main)
         _open_panel(main)
         tab = _tab(main, "code")
         tab.click()
@@ -467,7 +473,7 @@ def test_desktop_code_popup_has_no_terminal_lease_and_pulls_back(edge_workspace,
         tab.click()
         expect(_editor(main)).to_be_visible()
         expect(tab).not_to_have_class(re.compile(r"\bwinout\b"))
-        expect(main.locator("#ws-status")).to_have_text("Connected")
+        _edge_harness.expect_terminal_connected(main)
         assert child.is_closed(), "pull-back must retire the detached editor"
 
 
@@ -694,6 +700,94 @@ def test_route_editor_keeps_draft_on_conflict(configured_panel):
     assert routes_file.read_bytes() == before
 
 
+def test_route_editor_drag_keys_buttons_and_effort_dropdowns(configured_panel, monkeypatch):
+    """Order changes by dragging the grip, by ↑/↓ on the focused grip, or by the ↑/↓ buttons; effort is a dropdown."""
+    from playwright.sync_api import expect
+
+    ws, page, services = configured_panel
+    original = _Services.__call__
+
+    def patched(self, request):
+        if urlsplit(request.path).path == "/__catalog":
+            self.hits[request.command, request.path] += 1
+            rows = yaml.safe_load(self.files["routes_file"].read_text())["routes"]
+            return _send(request, {
+                "raw_routes": rows, "tiers": ["low", "medium", "high", "xhigh", "max"],
+                "efforts": [{"id": "none", "budget": 0}, {"id": "low", "budget": 1024},
+                            {"id": "medium", "budget": 8192}, {"id": "high", "budget": 24576},
+                            {"id": "xhigh", "budget": 32768}, {"id": "max", "budget": 65536}],
+                "models": [
+                    {"id": "antigravity/model-a", "prefix": "antigravity", "provider": "anthropic", "image": False,
+                     "caps": {"thinking": True, "levels": ["low", "medium", "high", "xhigh", "max"]}},
+                    {"id": "aistudio/model-b", "prefix": "aistudio", "provider": "gemini", "image": True,
+                     "caps": {"thinking": True, "levels": None, "min": 1024, "max": 32768}},
+                ]})
+        return original(self, request)
+
+    monkeypatch.setattr(_Services, "__call__", patched)
+    page.goto(ws.url)
+    _open_panel(page)
+    _tab(page, "models").press("Enter")
+    route = page.locator('[data-route="reasoning"]')
+    route.get_by_role("button", name="编辑", exact=True).press("Enter")
+    order = route.locator(".r1e .nm")
+    grips = route.locator(".r1e .grip")
+    expect(order).to_have_text(["antigravity/model-a", "aistudio/model-b"])
+    expect(grips).to_have_text(["1", "2"])
+
+    # Mouse drag: grab the second grip and drop it above the first row.
+    rows = route.locator(".r1e")
+    g = grips.nth(1).bounding_box()
+    top = rows.first.bounding_box()
+    page.mouse.move(g["x"] + g["width"] / 2, g["y"] + g["height"] / 2)
+    page.mouse.down()
+    page.mouse.move(g["x"] + g["width"] / 2, top["y"] + 2, steps=10)
+    expect(rows.nth(1)).to_have_class(re.compile(r"\bdragging\b"))
+    page.mouse.up()
+    expect(order).to_have_text(["aistudio/model-b", "antigravity/model-a"])
+    expect(route.locator(".r1e.dragging")).to_have_count(0)
+
+    # Keyboard: the focused grip moves its row and keeps the focus on the moved row.
+    grips.first.focus()
+    page.keyboard.press("ArrowDown")
+    expect(order).to_have_text(["antigravity/model-a", "aistudio/model-b"])
+    expect(grips.nth(1)).to_be_focused()
+
+    # The ↑/↓ buttons are still there.
+    route.get_by_role("button", name="↑", exact=True).nth(1).press("Enter")
+    expect(order).to_have_text(["aistudio/model-b", "antigravity/model-a"])
+
+    # Effort: a native dropdown per tier lists the model's own values.
+    low_b = rows.first.locator("label.ec-in").filter(has_text="low").locator("select")
+    expect(low_b).to_have_value("1024")
+    assert low_b.locator("option").all_text_contents() == ["1024", "8192", "24576", "32768"]
+    low_b.select_option("8192")
+    expect(rows.first.locator("label.ec-in").filter(has_text="low").locator("select")).to_have_value("8192")
+    max_a = rows.nth(1).locator("label.ec-in").filter(has_text="max").locator("select")
+    assert "max" in max_a.locator("option").all_text_contents()
+
+    posted = []
+
+    def capture(r):
+        posted.append(r.request.post_data_json)
+        r.fulfill(status=409, json={"error": "conflict", "detail": "Fixture revision changed"})
+
+    page.route("**/api/ucp/routes/save", capture, times=1)
+    with page.expect_response("**/api/ucp/routes/save"):
+        route.get_by_role("button", name="保存", exact=True).press("Enter")
+    body = posted[0]
+    assert [m["upstream"] for m in body["models"]] == ["aistudio/model-b", "antigravity/model-a"]
+    assert "low: 8192" in body["models"][0]["efforts"]
+
+    # Phone width: the grip is a real touch target and the editing row still fits its card.
+    page.set_viewport_size({"width": 390, "height": 844})
+    box = grips.first.bounding_box()
+    assert box["width"] >= 36 and box["height"] >= 40, box
+    fits = page.evaluate("""() => [...document.querySelectorAll('.cp-models .r1e .r1')]
+      .every((r) => r.scrollWidth <= r.clientWidth + 1)""")
+    assert fits
+
+
 def test_route_editor_success_writes_yaml_and_observes_gateway_reload(configured_panel):
     from playwright.sync_api import expect
 
@@ -914,32 +1008,57 @@ def test_perf_filter_drilldown_and_bifrost_pin_end_time(configured_panel):
     assert sum(n for (method, path), n in services.hits.items() if method == "GET" and path.startswith("/api/logs/dashboard?")) == before + 1
 
 
-def test_bifrost_refresh_hook_updates_chart_then_stops_for_pinned_window(configured_panel):
+def test_bifrost_refresh_hook_is_injected_on_any_build_and_reports_to_the_panel(configured_panel):
+    """The proxy injects the hook into an arbitrary Bifrost page; it refetches 1h pages, skips fixed windows, reports."""
     from playwright.sync_api import expect
 
     ws, page, services = configured_panel
     page.clock.install()
-    # Keep the native hook and its network queries, but the tiny dashboard
-    # shell is an upstream fixture rather than the pinned Bifrost release.
-    page.goto(ws.stub_url + "/workspace/dashboard?clock-fixture=1")
-    chart = page.locator("svg path")
+    page.goto(ws.url)
+    _open_panel(page)
+    _tab(page, "bifrost").press("Enter")
+    frame = page.frame_locator(".cp-frame")
+    body = frame.locator("body")
+    expect(frame.get_by_role("heading", name="Isolated service")).to_be_visible()
+
+    def open_fixture(query):
+        # Wait for this page's own marker: the previous page's chart would satisfy a chart check.
+        body.evaluate("(el, q) => el.ownerDocument.defaultView.location.assign("
+                      "'/workspace/dashboard?refresh-fixture=1' + q)", query)
+        expect(frame.locator(f'body[data-fixture="refresh-fixture=1{query}"]')).to_be_attached()
+
+    open_fixture("")
+    chart = frame.locator("svg path")
     expect(chart).to_have_attribute("d", "M0 0 L20 7")
-    origin = page.evaluate("performance.timeOrigin")
-    initial = services.hits["GET", "/api/logs/histogram?period=1h&provider=fixture"]
-    assert initial == 1
+    assert frame.locator("#ws-dashboard-refresh").count() == 1
+    reload = page.locator(".cp-reload")
+    expect(reload).to_have_attribute("title", re.compile("每 30 秒自动刷新"))
+    expect(reload).not_to_have_class(re.compile(r"\bwarn\b"))
+    relative = "/api/logs/histogram?period=1h&provider=fixture"
+    assert services.hits["GET", relative] == 1
+    origin = body.evaluate("el => el.ownerDocument.defaultView.performance.timeOrigin")
     page.clock.fast_forward(30_000)
     expect(chart).to_have_attribute("d", "M0 0 L20 14")
-    assert page.evaluate("performance.timeOrigin") == origin
-    assert services.hits["GET", "/api/logs/histogram?period=1h&provider=fixture"] == initial + 1
-    page.get_by_role("button", name="Pin").click()
+    assert services.hits["GET", relative] == 2
+    assert body.evaluate("el => el.ownerDocument.defaultView.performance.timeOrigin") == origin, "no page reload"
+    assert body.evaluate("el => el.ownerDocument.defaultView.__actions") == [
+        {"type": "api/invalidateTags", "payload": [{"type": "Logs"}]}]
+
+    # An absolute window is left alone.
+    open_fixture("&fixed=1")
     fixed = "/api/logs/histogram?start_time=1000&end_time=4600&provider=fixture"
-    expect(chart).to_have_attribute("d", "M0 0 L20 7")
     page.clock.run_for(65_000)
     assert services.hits["GET", fixed] == 1
-    assert services.hits["GET", "/api/logs/histogram?period=1h&provider=fixture"] == initial + 1
+    assert body.evaluate("el => el.ownerDocument.defaultView.__actions") == []
+
+    # A page whose store cannot be found says so, and the panel shows it.
+    open_fixture("&nostore=1")
+    page.clock.run_for(16_000)
+    expect(reload).to_have_class(re.compile(r"\bwarn\b"))
+    expect(reload).to_have_attribute("title", re.compile("自动刷新未生效"))
 
 
-@pytest.mark.parametrize("tab, target", [("bifrost", "/"), ("cpa", "/management.html#/usage")])
+@pytest.mark.parametrize("tab, target", [("bifrost", "/workspace/dashboard"), ("cpa", "/management.html#/usage")])
 def test_embedded_service_refresh(configured_panel, tab, target):
     from playwright.sync_api import expect
 
@@ -949,13 +1068,9 @@ def test_embedded_service_refresh(configured_panel, tab, target):
     _tab(page, tab).click()
     frame = page.frame_locator(".cp-frame").locator("body")
     expect(frame.get_by_role("heading", name="Isolated service")).to_be_visible()
-    if tab == "cpa":
-        assert frame.evaluate("el => !!el.ownerDocument.querySelector('#ws-svc-reload')")
-        frame.evaluate("(el, path) => el.ownerDocument.defaultView.history.pushState({}, '', path)", target)
-    else:
-        # Arbitrary Bifrost HTML is deliberately not patched; verify fallback
-        # independently of the pinned binary Dashboard's auto-refresh hook.
-        assert not frame.evaluate("el => !!el.ownerDocument.querySelector('#ws-svc-reload')")
+    # Every build carries the reload bridge, so the in-frame route survives a reload.
+    assert frame.evaluate("el => !!el.ownerDocument.querySelector('#ws-svc-reload')")
+    frame.evaluate("(el, path) => el.ownerDocument.defaultView.history.pushState({}, '', path)", target)
     previous = frame.evaluate("el => el.ownerDocument.defaultView.performance.timeOrigin")
     path = target.split("#")[0]
     before = services.hits["GET", path]

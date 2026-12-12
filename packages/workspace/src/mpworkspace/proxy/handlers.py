@@ -385,8 +385,6 @@ class _HttpProxyHandler(_SubPortBaseHandler):
             strip_forwarded=spec.name == "cpa", keep_cookie=spec.name != "a2a",
         )
         drop_headers(headers, rewrite.conditional_headers_to_drop(accept, request.headers.get("Sec-Fetch-Dest") or ""))
-        if rewrite.bifrost_dashboard_js:
-            uri = path
         target = _proxy_target_url(spec.upstream_url, uri)
         token = ""
         if spec.name == "a2a":
@@ -493,10 +491,9 @@ class _HttpProxyHandler(_SubPortBaseHandler):
         if not complete and not buffered and rewrite.wants_body(status, content_type, content_encoding):
             buffered, complete = await _read_bounded(chunks, REWRITE_BODY_LIMIT)
         no_store = rewrite.always_no_store
-        drop_integrity = rewrite.bifrost_dashboard_js
+        drop_integrity = False
         if complete:
-            result = rewrite_body(rewrite, status, content_type, content_encoding,
-                                  resp.headers.get_list("content-security-policy"), buffered)
+            result = rewrite_body(rewrite, status, content_type, content_encoding, buffered)
             buffered, no_store, drop_integrity = result.body, result.no_store, result.drop_integrity
         sse = "text/event-stream" in content_type.lower()
         self._emit_head(resp, no_store=no_store, drop_integrity=drop_integrity, events=a2a_events)

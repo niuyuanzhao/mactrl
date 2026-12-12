@@ -642,107 +642,113 @@ SVC_RELOAD_JS = b"""<script id="ws-svc-reload">
 </script>"""
 SVC_RELOAD_TOKEN = b'id="ws-svc-reload"'
 
-# --- Bifrost dashboard auto-refresh (pinned upstream build only) ---------------------------
-# The shell routes below serve one SPA shell. The shell bytes, the entry tag, and the
-# dashboard chunk are pinned by SHA-256; any other upstream build is relayed unchanged.
-BIFROST_DASHBOARD_SHELLS = frozenset({"", "/login", "/workspace", "/workspace/dashboard"})
-BIFROST_DASHBOARD_HTML_SHA256 = "8f54ac0db7e1779eb310cdc3642cda425a3bf230460a1ba53b7137aef6ec4fe0"
-BIFROST_ENTRY_CHUNK = "/assets/index-C99PhBy1.js"
-BIFROST_ENTRY_TAG = b'<script type="module" crossorigin src="' + BIFROST_ENTRY_CHUNK.encode() + b'"></script>'
-BIFROST_DASHBOARD_CHUNK = "/assets/layout-Rx6RWnab.js"
-BIFROST_DASHBOARD_PATCH_URL = BIFROST_DASHBOARD_CHUNK + "?ws-dashboard-refresh=1"
-BIFROST_DASHBOARD_SHA256 = "c37059536e0217f69dc0fe20f9c792c928ae532fd525b7d38703b4973fc3f83a"
-BIFROST_DASHBOARD_IMPORTMAP = (
-    b'<script type="importmap">'
-    + json.dumps({"imports": {BIFROST_DASHBOARD_CHUNK: BIFROST_DASHBOARD_PATCH_URL}}).encode()
-    + b"</script>\n\t\t"
-)
-BIFROST_DASHBOARD_SPLICES = (
-    # The useQuery arguments of each native dashboard query group (not PDF-export lazy queries).
-    (b"Me(c,(0,J.useMemo)(()=>({skip:!t}),[t])),[f]=ie()",
-     b"Me(c,(0,J.useMemo)(()=>({skip:!t}),[t]));wsDashboardRefresh(wsRefresh&&t,"
-     b'[["getDimensionRankings",c]]);let [f]=ie()'),
-    (b"fe(l,u),[_]=Se()",
-     b'fe(l,u);wsDashboardRefresh(wsRefresh&&t,[["getMCPHistogram",l],["getMCPCostHistogram",l],'
-     b'["getMCPTopTools",l]]);let [_]=Se()'),
-    (b"Le(o,l),[m]=ue()",
-     b'Le(o,l);wsDashboardRefresh(wsRefresh&&t,[["getModelRankings",s],["getLogsModelHistogram",o]]);let [m]=ue()'),
-    (b"Te(C,w),[fe]=be()",
-     b'Te(C,w);wsDashboardRefresh(wsRefresh&&t,[["getLogsHistogram",C],["getLogsTokenHistogram",C],'
-     b'["getLogsCostHistogram",C],["getLogsModelHistogram",C],["getLogsLatencyHistogram",C],'
-     b'["getLogsThroughputHistogram",C],["getLogsStats",C]]);let [fe]=be()'),
-    (b"we(x,S),[re]=ge()",
-     b'we(x,S);wsDashboardRefresh(wsRefresh&&t,[["getLogsProviderCostHistogram",x],["getLogsProviderTokenHistogram",x],'
-     b'["getLogsProviderLatencyHistogram",x],["getLogsProviderThroughputHistogram",x]]);let [re]=ge()'),
-)
-BIFROST_DASHBOARD_PROPS_SPLICE = (b"{filters:e,active:t,", b"{filters:e,active:t,wsRefresh,")
-BIFROST_DASHBOARD_PROPS_COUNT = 5
-BIFROST_DASHBOARD_TABS = (b"overview", b"provider-usage", b"rankings", b"mcp", b"team-rankings",
-                          b"customer-rankings", b"bu-rankings", b"project-rankings",
-                          b"user-rankings", b"virtual-key-rankings", b"app-rankings")
-
-# Refreshes the active dashboard subscriptions every 30s through the store's public
-# RTK Query API, reusing the original arguments and cache keys (filters, charts, and scroll
-# state are unchanged). Runs only for the 1h period on a visible dashboard route.
-BIFROST_DASHBOARD_REFRESH_JS = rb'''
-import {l as wsUseStore} from "./react-redux-DzaoOZyh.js";
-import {t as wsBifrostApi} from "./baseApi-_k4QwxSu.js";
-function wsDashboardRefresh(active, queries) {
-    const store = wsUseStore();
-    // RTK serializes these arguments by value too. Do not restart the timer on every render.
-    const key = active && queries.every(([, arg]) => arg.filters?.period === "1h" &&
-        !("start_time" in arg.filters) && !("end_time" in arg.filters)) ? JSON.stringify(queries) : "";
-    (0, J.useLayoutEffect)(() => {
-        if (!key) return;
-        const specs = JSON.parse(key);
-        let timer, paused = false, disposed = false;
-        const owned = new Set();
-        const visible = () => !document.hidden && !paused && !disposed &&
-            /^\/workspace\/dashboard\/?$/.test(location.pathname);
-        function stop() {
-            clearTimeout(timer);
-            // Never abort native requests; only cancel the ones started through initiate().
-            for (const req of owned) req.abort();
-        }
-        function schedule() {
-            clearTimeout(timer);
-            if (visible() && !owned.size) timer = setTimeout(tick, 30000);
-        }
-        async function tick() {
-            if (!visible() || owned.size) return;
-            try {
-                const entries = specs.map(([name, arg]) => [wsBifrostApi.endpoints[name], arg]);
-                const state = store.getState();
-                const ready = entries.map(([api, arg]) => api.select(arg)(state));
-                // Skip while a query is loading, switching filters, or refreshing natively.
-                if (ready.some(q => q.isLoading || q.isUninitialized)) return;
-                for (const [api, arg] of entries) {
-                    const req = store.dispatch(api.initiate(arg, {subscribe: false, forceRefetch: true}));
-                    owned.add(req);
-                }
-            } finally {
-                await Promise.allSettled(owned);
-                owned.clear();
-                schedule();
-            }
-        }
-        function visibility() { if (visible()) schedule(); else stop(); }
-        function leave() { paused = true; stop(); }
-        function resume() { paused = false; schedule(); }
-        document.addEventListener("visibilitychange", visibility);
-        window.addEventListener("pagehide", leave);
-        window.addEventListener("pageshow", resume);
-        schedule();
-        return () => {
-            disposed = true;
-            stop();
-            document.removeEventListener("visibilitychange", visibility);
-            window.removeEventListener("pagehide", leave);
-            window.removeEventListener("pageshow", resume);
-        };
-    }, [store, key]);
-}
-'''
+# --- Bifrost dashboard auto-refresh ---------------------------------------------------------
+# Injected into every Bifrost page like the stylesheet above. It reads no upstream bytes, so an
+# upstream release cannot quietly switch it off. The classic script runs before the app's
+# deferred module scripts and takes React DevTools' documented global hook; an installed DevTools
+# extension keeps working because its handler stays chained. The first committed root holding a
+# react-redux Provider yields the Redux store. Every 30s, on a visible dashboard route whose live
+# filtered queries all use the relative 1h period and none is loading, the tags those queries
+# provide are invalidated through RTK Query's `<reducerPath>/invalidateTags` action: the refetch
+# a mutation triggers, so filters, charts and scroll stay put. The page tells the parent whether
+# it attached ('ready') or found no store or RTK Query state ('unsupported'), so a future
+# upstream change shows up in the panel instead of failing silently.
+BIFROST_REFRESH_JS = b"""<script id="ws-dashboard-refresh">
+(function () {
+  var EVERY_MS = 30000, GIVE_UP_MS = 15000, MAX_FIBERS = 20000;
+  var KEY = '__REACT_DEVTOOLS_GLOBAL_HOOK__';
+  var store = null, timer = 0, said = '';
+  function tell(state) {
+    if (state === said) return;
+    said = state;
+    try {
+      if (window.parent !== window) window.parent.postMessage({ ws: 'svc-refresh', state: state }, '*');
+    } catch (e) {}
+  }
+  function isStore(s) {
+    return !!s && typeof s.getState === 'function' && typeof s.dispatch === 'function'
+      && typeof s.subscribe === 'function';
+  }
+  function findStore(root) {
+    var stack = [root && root.current], seen = 0;
+    while (stack.length && seen++ < MAX_FIBERS) {
+      var f = stack.pop();
+      if (!f) continue;
+      if (f.memoizedProps && isStore(f.memoizedProps.store)) return f.memoizedProps.store;
+      stack.push(f.sibling, f.child);
+    }
+    return null;
+  }
+  function rtk() {
+    var s = store.getState();
+    for (var k in s) {
+      var a = s[k];
+      if (a && a.config && a.config.reducerPath === k && a.queries && a.provided && a.provided.keys) return a;
+    }
+    return null;
+  }
+  // Tags provided by the live filtered queries, or null when this tick must not refresh.
+  function due(api) {
+    var subs = api.subscriptions || {}, tags = [], seen = {};
+    for (var key in subs) {
+      var q = api.queries[key], f = q && q.originalArgs && q.originalArgs.filters;
+      if (!f || !subs[key] || !Object.keys(subs[key]).length) continue;
+      if (q.status === 'pending' || f.period !== '1h' || 'start_time' in f || 'end_time' in f) return null;
+      var provided = api.provided.keys[key] || [];
+      for (var i = 0; i < provided.length; i++) {
+        var id = JSON.stringify(provided[i]);
+        if (!seen[id]) { seen[id] = 1; tags.push(provided[i]); }
+      }
+    }
+    return tags.length ? tags : null;
+  }
+  function onDashboard() { return /\\/workspace\\/dashboard\\/?$/.test(location.pathname); }
+  function schedule() {
+    clearTimeout(timer);
+    timer = document.hidden ? 0 : setTimeout(tick, EVERY_MS);
+  }
+  function tick() {
+    timer = 0;
+    if (onDashboard()) {
+      var api = rtk();
+      if (!api) { tell('unsupported'); return; }
+      var tags = due(api);
+      if (tags) store.dispatch({ type: api.config.reducerPath + '/invalidateTags', payload: tags });
+    }
+    schedule();
+  }
+  function attach(found) {
+    store = found;
+    if (!rtk()) { tell('unsupported'); return; }
+    tell('ready');
+    document.addEventListener('visibilitychange', schedule);
+    window.addEventListener('pageshow', schedule);
+    window.addEventListener('pagehide', function () { clearTimeout(timer); timer = 0; });
+    schedule();
+  }
+  var hook = window[KEY];
+  if (!hook) {
+    var renderers = new Map(), next = 0;
+    hook = window[KEY] = {
+      renderers: renderers, supportsFiber: true, isDisabled: false,
+      inject: function (r) { renderers.set(++next, r); return next; },
+      checkDCE: function () {}, onScheduleFiberRoot: function () {}, onCommitFiberRoot: function () {},
+      onCommitFiberUnmount: function () {}, onPostCommitFiberRoot: function () {}, setStrictMode: function () {}
+    };
+  }
+  var chained = hook.onCommitFiberRoot;
+  hook.onCommitFiberRoot = function (id, root) {
+    if (!store) {
+      var found = null;
+      try { found = findStore(root); } catch (e) {}
+      if (found) attach(found);
+    }
+    if (typeof chained === 'function') return chained.apply(this, arguments);
+  };
+  setTimeout(function () { if (!store) tell('unsupported'); }, GIVE_UP_MS);
+})();
+</script>"""
+BIFROST_REFRESH_TOKEN = b'id="ws-dashboard-refresh"'
 
 # --- CPA management auto-login ---------------------------------------------------------------
 # The CPA management SPA only trusts its own client-side login state (stored with a key

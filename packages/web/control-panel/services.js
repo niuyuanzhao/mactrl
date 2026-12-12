@@ -6,9 +6,13 @@
 // Reload keeps the in-frame address: the proxy-injected script reloads itself on 'ws-svc-reload'
 // and acknowledges with 'ws-svc-reloading'; without an acknowledgement (dead upstream page) a fresh
 // iframe opens the last address the page reported via {ws:'svc-href'}.
+//
+// Bifrost pages also carry the proxy's dashboard auto-refresh hook, which reports
+// {ws:'svc-refresh', state:'ready'|'unsupported'}; the state lives only as long as that page.
 import { SERVICE_PROXY_OFFSETS, proxyBase } from './panel.js';
 
 const RELOAD_ACK_MS = 350;
+const REFRESH_STATES = Object.freeze(['ready', 'unsupported']);
 
 export const SERVICE_STRINGS = Object.freeze({
   frameTitle: (label) => `${label} WebUI`,
@@ -22,13 +26,14 @@ export const SERVICE_TABS = Object.freeze([
   Object.freeze({ id: 'a2a', label: 'AI Studio', offset: SERVICE_PROXY_OFFSETS.a2a, path: '' }),
 ]);
 
-export function createServiceFrames(kit, { host }) {
+export function createServiceFrames(kit, { host, onRefreshState = null }) {
   const { win } = kit;
   // A fresh URL per session: the upstream sends no Cache-Control, so a heuristic-fresh cached copy
   // would skip the proxy's injected auto-login script.
   const nonce = String(Date.now());
   const tabs = new Map(SERVICE_TABS.map((t) => [t.id, t]));
   const frameHref = Object.create(null);
+  const refresh = Object.create(null);
   let frame = null;
   let frameView = null;
   let current = null;
@@ -53,6 +58,14 @@ export function createServiceFrames(kit, { host }) {
     reloadTimer = null;
   }
 
+  // A new page load (or none) forgets what the previous page reported.
+  function setRefresh(id, state) {
+    if ((refresh[id] ?? null) === state) return;
+    if (state) refresh[id] = state;
+    else delete refresh[id];
+    if (typeof onRefreshState === 'function') onRefreshState(id, state);
+  }
+
   function show(id) {
     if (!tabs.has(id)) return false;
     current = id;
@@ -64,14 +77,17 @@ export function createServiceFrames(kit, { host }) {
     // The same tab again keeps its deep link and filters; only a different tab changes the address.
     if (frameView === id && frame.getAttribute('src')) return true;
     cancelReload();
+    if (frameView) setRefresh(frameView, null);
     frameView = id;
     frame.setAttribute('title', SERVICE_STRINGS.frameTitle(tabs.get(id).label));
     frame.setAttribute('src', src(id));
+    setRefresh(id, null);
     return true;
   }
 
   function hide() {
     cancelReload();
+    if (current) setRefresh(current, null);
     current = null;
     if (!frame) return;
     frame.hidden = true;
@@ -96,6 +112,7 @@ export function createServiceFrames(kit, { host }) {
       fresh.setAttribute('src', back ? frameOrigin(id) + back : src(id));
       frame.replaceWith(fresh);
       frame = fresh;
+      setRefresh(id, null);
       if (!back) kit.notify(SERVICE_STRINGS.reopenedHome);
     }, RELOAD_ACK_MS);
   }
@@ -109,6 +126,8 @@ export function createServiceFrames(kit, { host }) {
     } else if (e.data && e.data.ws === 'svc-href' && typeof e.data.href === 'string'
       && e.data.href.charAt(0) === '/' && e.data.href.charAt(1) !== '/') {
       frameHref[id] = e.data.href;
+    } else if (e.data && e.data.ws === 'svc-refresh' && REFRESH_STATES.includes(e.data.state)) {
+      setRefresh(id, e.data.state);
     }
   }
 
@@ -120,6 +139,7 @@ export function createServiceFrames(kit, { host }) {
     hide,
     reload,
     src,
+    refreshState: (id) => refresh[id] ?? null,
     get frame() { return frame; },
     dispose() {
       hide();

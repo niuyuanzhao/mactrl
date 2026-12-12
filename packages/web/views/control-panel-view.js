@@ -22,6 +22,8 @@ export const CONTROL_PANEL_STRINGS = Object.freeze({
   hosts: '主机',
   claude: 'Claude',
   reload: '重新载入当前页',
+  reloadAutoRefresh: '重新载入当前页（Bifrost 仪表盘在 1h 窗口下每 30 秒自动刷新）',
+  reloadRefreshBroken: '重新载入当前页 · Bifrost 仪表盘自动刷新未生效：页面里找不到可用的数据仓库，可能是 Bifrost 升级改了结构',
   pop: '在独立窗口中打开',
   windowTitle: '服务 · ',
   close: '关闭',
@@ -100,7 +102,7 @@ export function mountControlPanel({
   root.append(bar, notice, body);
   container.appendChild(root);
 
-  const frames = createServiceFrames(kit, { host: body });
+  const frames = createServiceFrames(kit, { host: body, onRefreshState: () => paintReload() });
   const code = createCodeLayer(kit, {
     host: root,
     onSuspendUnderlying,
@@ -166,6 +168,15 @@ export function mountControlPanel({
   const reloadBtn = button('↺', 'cp-reload', S.reload, () => reloadCurrent());
   reloadBtn.setAttribute('aria-label', S.reload);
   bar.appendChild(reloadBtn);
+
+  // The reload button carries the embedded page's auto-refresh status: a broken hook is visible.
+  function paintReload() {
+    const state = frames.refreshState(view);
+    const title = state === 'ready' ? S.reloadAutoRefresh : state === 'unsupported' ? S.reloadRefreshBroken : S.reload;
+    reloadBtn.title = title;
+    reloadBtn.setAttribute('aria-label', title);
+    reloadBtn.classList.toggle('warn', state === 'unsupported');
+  }
   if (closable) bar.appendChild(closeButton());
 
   let view = bifrost.id;
@@ -205,6 +216,7 @@ export function mountControlPanel({
     for (const page of pages.values()) page.root.hidden = true;
     if (PAGE_SPECS.has(id)) {
       frames.hide();
+      paintReload();
       const loaded = pages.get(id);
       if (loaded) {
         loaded.root.hidden = false;
@@ -221,6 +233,7 @@ export function mountControlPanel({
       return;
     }
     frames.show(id);
+    paintReload();
   }
 
   function reloadCurrent() {

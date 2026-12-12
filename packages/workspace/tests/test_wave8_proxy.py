@@ -6,7 +6,6 @@ import asyncio
 import base64
 from contextlib import asynccontextmanager
 import gzip
-import hashlib
 import json
 import logging
 import os
@@ -296,10 +295,10 @@ def test_cpa_management_key_xff_strip_conditional_and_auto_login(tmp_path: Path)
             assert (await _get(client, base + "/app.js", cookie)).body == _JS
             # The rewrite layer itself refuses non-200 or compressed HTML, independent of buffering.
             req = inject.RewriteRequest(name="cpa", method="GET", path="/x.html", uri="/x.html", cpa_seed_key=_CPA_KEY)
-            assert _CPA_KEY.encode() not in inject.rewrite_body(req, 404, "text/html", None, [], _HTML).body
-            assert _CPA_KEY.encode() not in inject.rewrite_body(req, 200, "text/html", "gzip", [], _HTML).body
-            assert _CPA_KEY.encode() not in inject.rewrite_body(req, 200, "application/json", None, [], _HTML).body
-            assert _CPA_KEY.encode() in inject.rewrite_body(req, 200, "text/html; charset=utf-8", None, [], _HTML).body
+            assert _CPA_KEY.encode() not in inject.rewrite_body(req, 404, "text/html", None, _HTML).body
+            assert _CPA_KEY.encode() not in inject.rewrite_body(req, 200, "text/html", "gzip", _HTML).body
+            assert _CPA_KEY.encode() not in inject.rewrite_body(req, 200, "application/json", None, _HTML).body
+            assert _CPA_KEY.encode() in inject.rewrite_body(req, 200, "text/html; charset=utf-8", None, _HTML).body
 
             # embed_only: a top-level navigation never reaches the upstream.
             before = len(up.requests)
@@ -379,8 +378,11 @@ def test_bifrost_setup_token_scope_drop_and_ws_injection(tmp_path: Path) -> None
             assert up.last("/assets/x.js")["headers"]["if-none-match"] == '"v1"'
 
             page = await _get(client, base + "/", cookie, headers={"Sec-Fetch-Site": "same-origin"})
+            # Every Bifrost build gets the stylesheet, the refresh hook and the reload bridge.
             assert page.body.count(b'<style id="ws-narrow-fix">') == 1
-            assert b"ws-svc-reload" not in page.body  # unknown build: no reload bridge
+            assert page.body.count(assets.BIFROST_REFRESH_TOKEN) == 1
+            assert page.body.count(assets.SVC_RELOAD_TOKEN) == 1
+            assert page.headers.get("Cache-Control") == "no-store" and "ETag" not in page.headers
             assert b"ws-code-close" not in page.body and b"var K=" not in page.body
 
             sock = await websocket_connect(HTTPRequest(
@@ -405,29 +407,34 @@ def test_bifrost_setup_token_scope_drop_and_ws_injection(tmp_path: Path) -> None
     asyncio.run(run())
 
 
-def test_bifrost_pinned_dashboard_boot_patch_and_unknown_build_noop(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Hash pins gate the import map, reload bridge, and chunk splice; unknown builds pass unchanged."""
-    shell = b"<html><head><title>b</title></head><body>" + assets.BIFROST_ENTRY_TAG + b"</body></html>"
-    assert inject.inject_bifrost_dashboard_boot(shell, ["frame-ancestors 'none'"]) == shell
-    assert not inject.svc_reload_pinned_shell(shell)
-    monkeypatch.setattr(assets, "BIFROST_DASHBOARD_HTML_SHA256", hashlib.sha256(shell).hexdigest())
-    booted = inject.inject_bifrost_dashboard_boot(shell, ["frame-ancestors 'none'"])
-    assert booted.count(b'<script type="importmap">') == 1 and assets.BIFROST_DASHBOARD_PATCH_URL.encode() in booted
-    assert inject.inject_bifrost_dashboard_boot(shell, ["default-src 'self'"]) == shell
+def test_bifrost_injection_needs_no_build_pin_and_only_touches_bifrost_html() -> None:
+    """Any Bifrost HTML build gets the stylesheet, refresh hook and reload bridge once; nothing else is rewritten."""
     req = inject.RewriteRequest(name="bifrost", method="GET", path="/workspace/dashboard", uri="/workspace/dashboard")
-    result = inject.rewrite_body(req, 200, "text/html", None, ["frame-ancestors 'none'"], shell)
-    assert result.no_store and result.drop_integrity
-    assert b"importmap" in result.body and b"ws-svc-reload" in result.body and b"ws-narrow-fix" in result.body
-
-    anchors = [a for a, _ in assets.BIFROST_DASHBOARD_SPLICES]
-    anchors += [assets.BIFROST_DASHBOARD_PROPS_SPLICE[0]] * assets.BIFROST_DASHBOARD_PROPS_COUNT
-    anchors += [b"active:Ie===`" + tab + b"`" for tab in assets.BIFROST_DASHBOARD_TABS]
-    chunk = b";".join(anchors)
-    assert inject.patch_bifrost_dashboard_js(chunk) == chunk
-    monkeypatch.setattr(assets, "BIFROST_DASHBOARD_SHA256", hashlib.sha256(chunk).hexdigest())
-    patched = inject.patch_bifrost_dashboard_js(chunk)
-    assert patched.endswith(assets.BIFROST_DASHBOARD_REFRESH_JS) and patched.count(b"wsDashboardRefresh(wsRefresh&&t,") == 5
-    assert inject.patch_bifrost_dashboard_js(chunk + anchors[0]) == chunk + anchors[0]
+    for build in (b"index-C99PhBy1", b"index-yRd5oBod", b"some-future-build"):
+        shell = (b'<!doctype html><html><head><script type="module" crossorigin src="/assets/' + build
+                 + b'.js"></script></head><body><div id="root"></div></body></html>')
+        result = inject.rewrite_body(req, 200, "text/html; charset=utf-8", None, shell)
+        head = result.body.split(b"</head>", 1)[0]
+        assert head.count(assets.BIFROST_REFRESH_TOKEN) == 1 and head.count(assets.SVC_RELOAD_TOKEN) == 1
+        assert head.count(b'id="ws-narrow-fix"') == 1
+        # A classic inline script: it runs before the app's deferred module scripts execute.
+        assert b'<script id="ws-dashboard-refresh">' in head
+        assert result.no_store and result.drop_integrity
+        assert inject.rewrite_body(req, 200, "text/html", None, result.body).body == result.body
+    # Fixed bytes only: the injected hook is identical whatever the request path or query.
+    odd = inject.RewriteRequest(name="bifrost", method="GET", path="/x", uri="/x?q=%3Cscript%3E")
+    assert inject.rewrite_body(odd, 200, "text/html", None, shell).body == result.body
+    js = b'console.log("x")'
+    untouched = inject.rewrite_body(req, 200, "text/javascript", None, js)
+    assert untouched.body == js and not untouched.drop_integrity and not untouched.no_store
+    page = b"<html><head></head><body></body></html>"
+    for status, ctype, encoding in ((404, "text/html", None), (200, "text/html", "gzip"), (200, "application/json", None)):
+        assert assets.BIFROST_REFRESH_TOKEN not in inject.rewrite_body(req, status, ctype, encoding, page).body
+    for name in ("cpa", "a2a", "code"):
+        other = inject.RewriteRequest(name=name, method="GET", path="/", uri="/")
+        body = inject.rewrite_body(other, 200, "text/html", None, page).body
+        assert assets.BIFROST_REFRESH_TOKEN not in body and b"ws-narrow-fix" not in body
+    assert not req.always_no_store and req.wants_body(200, "text/html", None) and not req.wants_body(200, "text/javascript", None)
 
 
 # --- code-server -----------------------------------------------------------------------------------

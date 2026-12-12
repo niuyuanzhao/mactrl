@@ -8,6 +8,8 @@ import shlex
 import time
 from urllib.parse import parse_qs, urlsplit
 
+from _edge_harness import expect_terminal_connected
+
 
 _FILES = "#files-pane"
 _LIST = f"{_FILES} [role=listbox]"
@@ -20,7 +22,7 @@ _TITLE = "[data-role='preview-title']"
 _SOURCE = "[data-role='preview-source']"
 _RELOAD = "[data-action='preview-reload']"
 _ALERT = re.compile(r"\bis-alert\b")
-_RED = "rgb(74, 25, 32)"
+_RED = "rgb(204, 0, 0)"  # --status-alert-bg since the 1:1 UI restore (cc08dbf).
 
 
 def _path(response, path):
@@ -184,7 +186,7 @@ def _open_session_page(ws, launcher):
     from playwright.sync_api import expect
 
     page = ws.open_page()
-    expect(page.locator("#ws-status")).to_have_text("Connected")
+    expect_terminal_connected(page)
     expect(page.locator("#winstrip [data-win-index]").first).to_be_visible(timeout=10000)
     ws.tmux("set-environment", "-g", "CLAUDE_SELECT_SUPERVISOR", shlex.quote(str(launcher)))
     # Keep a second shell window: the real launch path removes the initial menu window.

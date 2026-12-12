@@ -5,6 +5,8 @@ from urllib.parse import urlsplit
 
 import pytest
 
+from _edge_harness import expect_terminal_connected
+
 
 _ALIVE = "ws:alive:main"
 _TIP = "#ws-quick-tip"  # The rewrite's DOM name for legacy #qtip.
@@ -130,6 +132,28 @@ def _terminal_url(url):
     return urlsplit(url).path == "/ws"
 
 
+# The 1:1 UI restore removed the #ws-status badge; these assert the session states it rendered.
+def _expect_terminal_evicted(page):
+    """"Evicted": the server closed the lease with 4409 and the shell offers its reclaim button."""
+    from playwright.sync_api import expect
+
+    expect(page.locator("#term-reclaim")).to_be_visible()
+    codes = page.evaluate("() => __edgeCloses.filter(c => new URL(c.url).pathname === '/ws').map(c => c.code)")
+    assert codes and codes[-1] == 4409, codes
+    assert page.evaluate("() => __edgeSockets.every(s => new URL(s.url).pathname !== '/ws'"
+                         " || s.readyState === WebSocket.CLOSED)")
+
+
+def _expect_terminal_connecting(page):
+    """"Connecting": no open /ws socket (closed or still handshaking), not evicted, PTY-dead or auth-expired."""
+    from playwright.sync_api import expect
+
+    page.wait_for_function("""() => __edgeSockets.filter(s => new URL(s.url).pathname === '/ws')
+        .every(s => s.readyState === WebSocket.CONNECTING || s.readyState === WebSocket.CLOSED)""")
+    expect(page.locator("#term-reclaim")).to_be_hidden()
+    expect(page.locator("#authbar")).to_have_count(0)
+
+
 def _set_visibility(page, state):
     page.evaluate(
         """state => {
@@ -152,7 +176,7 @@ def test_hidden_boot_does_not_take_active_terminal_until_visible(edge_workspace)
 
     with edge_workspace() as ws:
         owner = ws.open_page()
-        expect(owner.locator("#ws-status")).to_have_text("Connected")
+        expect_terminal_connected(owner)
         hidden = ws.open_page(path=None)
         hidden.add_init_script(_HIDDEN_ON_LOAD)
         attempts = []
@@ -163,11 +187,11 @@ def test_hidden_boot_does_not_take_active_terminal_until_visible(edge_workspace)
         # Give asynchronous startup an opportunity to create the socket, not just render HTML.
         hidden.wait_for_timeout(750)
         assert not attempts, attempts
-        expect(owner.locator("#ws-status")).to_have_text("Connected")
+        expect_terminal_connected(owner)
         with hidden.expect_websocket(lambda socket: _terminal_url(socket.url)):
             _set_visibility(hidden, "visible")
-        expect(hidden.locator("#ws-status")).to_have_text("Connected")
-        expect(owner.locator("#ws-status")).to_have_text("Evicted")
+        expect_terminal_connected(hidden)
+        _expect_terminal_evicted(owner)
 
 
 def test_background_terminal_defers_transport_reconnect_until_visible(edge_workspace):
@@ -175,7 +199,6 @@ def test_background_terminal_defers_transport_reconnect_until_visible(edge_works
 
     with edge_workspace() as ws:
         page = ws.open_page(path=None)
-        status = page.locator("#ws-status")
         cdp = page.context.new_cdp_session(page)
         attempts, closes = {}, []
         cdp.on("Network.webSocketCreated", lambda event: attempts.update({event["requestId"]: event["url"]})
@@ -184,7 +207,7 @@ def test_background_terminal_defers_transport_reconnect_until_visible(edge_works
         cdp.send("Network.enable")
         try:
             page.goto(ws.url + "/")
-            expect(status).to_have_text("Connected")
+            expect_terminal_connected(page)
             [initial] = attempts
             _set_visibility(page, "hidden")
             # Close the real established browser socket, not an eviction (4409), which never
@@ -198,14 +221,14 @@ def test_background_terminal_defers_transport_reconnect_until_visible(edge_works
                 }""",
             )
             assert count == 1, count
-            expect(status).to_have_text("Connecting")
+            _expect_terminal_connecting(page)
             assert initial in closes, (initial, closes)
             # Exceeds the first retry (250 ms); retries can only back off after a new attempt.
             page.wait_for_timeout(1200)
             assert list(attempts) == [initial], attempts
             with page.expect_websocket(lambda socket: _terminal_url(socket.url)):
                 _set_visibility(page, "visible")
-            expect(status).to_have_text("Connected")
+            expect_terminal_connected(page)
             assert len(attempts) == 2, attempts
         finally:
             cdp.detach()
@@ -259,7 +282,7 @@ def test_version_response_does_not_reload_page_hidden_mid_check(edge_workspace):
         page.route("**/api/version", stale_after_hiding)
         page.goto(ws.url + "/")
         page.wait_for_function("key => JSON.parse(localStorage.getItem(key))?.vis === 'hidden'", arg=_ALIVE)
-        expect(page.locator("#ws-status")).to_have_text("Connecting")
+        _expect_terminal_connecting(page)
         # A focus check needs a visible document but does not itself resume the terminal. Hold
         # the response until hidden again, so it reaches the idle reload decision, not the early gate.
         with page.expect_response(lambda res: urlsplit(res.url).path == "/api/version") as checked:
@@ -345,7 +368,7 @@ def test_exitreport_records_stale_unclean_renderer_once(edge_workspace, visibili
         # A real navigation delivers pagehide. Return only after the clean record is stale, so the
         # fresh-peer rule cannot accidentally hide a missing clean marker.
         reopened.goto(ws.url + "/?after-clean-exit", wait_until="domcontentloaded", timeout=8000)
-        expect(reopened.locator("#ws-status")).to_have_text("Connected")
+        expect_terminal_connected(reopened)
         previous = json.loads(reopened.evaluate("window.__previousHeartbeat"))
         assert previous["start"] == fresh["start"] and previous["clean"] is True, previous
         assert reopened.evaluate("Date.now()") - previous["last"] >= 12_000, previous
@@ -427,7 +450,7 @@ def test_qtip_button_restores_title_without_overwriting_new_value(edge_workspace
 
     with edge_workspace() as ws:
         page = ws.open_page()
-        expect(page.locator("#ws-status")).to_have_text("Connected")
+        expect_terminal_connected(page)
         button = page.locator("#term-refit")
         title = button.get_attribute("title")
         assert title
@@ -441,7 +464,7 @@ def test_qtip_leaves_touch_and_iframe_native_titles_alone(edge_workspace, surfac
 
     with edge_workspace() as ws:
         page = ws.open_mobile_page() if surface == "touch" else ws.open_page()
-        expect(page.locator("#ws-status")).to_have_text("Connected")
+        expect_terminal_connected(page)
         if surface == "touch":
             target = page.locator("#term-math")
             pointer = target.evaluate_handle(
@@ -528,7 +551,7 @@ def test_hwheel_vertical_wheel_scrolls_overflowing_shell_bar(edge_workspace, sel
         for name in names:
             ws.write_document(name)
         page = ws.open_page()
-        expect(page.locator("#ws-status")).to_have_text("Connected")
+        expect_terminal_connected(page)
         bar = page.locator(selector)
         _observe_wheel(page)
         if is_strip:
@@ -595,7 +618,7 @@ def test_btnradius_computed_tiers_and_shell_rows(edge_workspace, mobile):
 
     with edge_workspace() as ws:
         page = ws.open_mobile_page() if mobile else ws.open_page()
-        expect(page.locator("#ws-status")).to_have_text("Connected")
+        expect_terminal_connected(page)
         tiers = {"xs": (20, 5), "sm": (26, 6), "md": (32, 7), "lg": (44, 10)}
         actual = page.evaluate(
             """tiers => {

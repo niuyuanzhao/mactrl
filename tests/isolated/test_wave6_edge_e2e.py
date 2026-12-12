@@ -15,6 +15,8 @@ import sys
 
 import pytest
 
+from _edge_harness import SOCKET_PROBE, expect_terminal_connected
+
 _PLATFORM_ROOT = Path(__file__).resolve().parents[2]
 _WEB_DIR = _PLATFORM_ROOT / "packages" / "web"
 _VENDOR_DIST = _WEB_DIR / "vendor" / "dist"
@@ -176,6 +178,7 @@ def test_workspace_edge_disabled_means_zero_and_real_xterm_markdown_katex_xss(tm
             )
             try:
                 page = ctx.new_page()
+                page.add_init_script(SOCKET_PROBE)
                 console_errors: list[str] = []
                 page_errors: list[str] = []
                 http_errors: list[tuple[int, str]] = []
@@ -192,16 +195,23 @@ def test_workspace_edge_disabled_means_zero_and_real_xterm_markdown_katex_xss(tm
                 page.wait_for_selector('#pvstrip [data-file-id]', timeout=10000)
                 page.wait_for_selector('#preview-pane .katex', timeout=10000)
 
+                # The 1:1 UI restore removed the #ws-status badge; read "Connected" from the terminal socket.
+                expect_terminal_connected(page)
                 page.keyboard.press("Tab")
                 result = page.evaluate("""() => {
-                    const statusEl = document.querySelector('#ws-status');
-                    const statusStyle = statusEl ? getComputedStyle(statusEl) : null;
                     const root = getComputedStyle(document.documentElement);
                     const sheet = [...document.styleSheets].find(s => s.href?.includes('/shared/tokens.css'));
                     const banned = [...sheet.cssRules].some(rule => /amber|yellow|neon|badge-dot|status-dot/i.test(rule.cssText));
+                    // With no status badge left to sample, probe the shared status classes directly.
+                    const active = document.createElement('button');
+                    active.className = 'ctl-xs is-active';
+                    document.body.append(active);
+                    const activeStyle = getComputedStyle(active);
+                    const [activeBg, activeFg] = [activeStyle.backgroundColor, activeStyle.color];
+                    active.remove();
                     const probe = document.createElement('button');
                     probe.className = 'ctl-xs is-active is-alert';
-                    statusEl.after(probe);
+                    document.body.append(probe);
                     const alertStyle = getComputedStyle(probe);
                     const [alertBg, alertFg, activeOutline, outlineOffset] = [alertStyle.backgroundColor,
                         alertStyle.color, alertStyle.outlineColor, alertStyle.outlineOffset];
@@ -226,10 +236,7 @@ def test_workspace_edge_disabled_means_zero_and_real_xterm_markdown_katex_xss(tm
                         xssIframe: window.__xss_iframe ?? null,
                         dark: root.colorScheme, banned,
                         tiers: ['xs', 'sm', 'md', 'lg'].map(tier => ['h', 'r'].map(kind => root.getPropertyValue(`--ctl-${tier}-${kind}`).trim())),
-                        alertBg, alertFg, activeOutline, outlineOffset, focus,
-                        statusText: statusEl?.textContent ?? '',
-                        statusBg: statusStyle?.backgroundColor ?? '',
-                        statusFg: statusStyle?.color ?? '',
+                        activeBg, activeFg, alertBg, alertFg, activeOutline, outlineOffset, focus,
                         progressText: document.querySelector('#preview-pane [data-role="reading-progress"]')?.textContent ?? '',
                     };
                 }""")
@@ -248,14 +255,14 @@ def test_workspace_edge_disabled_means_zero_and_real_xterm_markdown_katex_xss(tm
                 assert result["renderedHasIframe"] is False
                 assert result["xssFile"] is None
                 assert result["xssIframe"] is None
-                assert result["statusText"] == "Connected"
                 assert result["dark"] == "dark" and not result["banned"]
                 assert result["tiers"] == [["20px", "5px"], ["26px", "6px"], ["32px", "7px"], ["44px", "10px"]]
-                assert result["statusBg"] == "rgb(22, 58, 39)", result
-                assert result["statusFg"] == "rgb(167, 243, 200)", result
-                assert result["alertBg"] == "rgb(74, 25, 32)", result
-                assert result["alertFg"] == "rgb(255, 184, 191)", result
-                assert result["activeOutline"] == "rgb(63, 185, 112)" and result["outlineOffset"] == "-2px"
+                # Status tokens of the 1:1 UI restore (cc08dbf, shared/tokens.css).
+                assert result["activeBg"] == "rgb(46, 59, 50)", result
+                assert result["activeFg"] == "rgb(34, 221, 102)", result
+                assert result["alertBg"] == "rgb(204, 0, 0)", result
+                assert result["alertFg"] == "rgb(255, 245, 245)", result
+                assert result["activeOutline"] == "rgb(34, 221, 102)" and result["outlineOffset"] == "-2px"
                 assert "rgb(90, 156, 248)" in result["focus"], result
 
                 def luminance(css_rgb):
@@ -263,7 +270,7 @@ def test_workspace_edge_disabled_means_zero_and_real_xterm_markdown_katex_xss(tm
                     return sum(weight * (c / 12.92 if c <= .04045 else ((c + .055) / 1.055) ** 2.4)
                                for weight, c in zip((.2126, .7152, .0722), channels))
 
-                for key in ("status", "alert"):
+                for key in ("active", "alert"):
                     assert (luminance(result[key + "Fg"]) + .05) / (luminance(result[key + "Bg"]) + .05) >= 4.5
                 assert result["progressText"] != "Syncing…", result
 
@@ -289,7 +296,7 @@ def test_shell_layout_resizes_at_the_bottom_and_switches_one_mobile_pane(edge_wo
 
     with edge_workspace() as ws:
         page = ws.open_page()
-        expect(page.locator("#ws-status")).to_have_text("Connected")
+        expect_terminal_connected(page)
         heading = page.locator("#ws-main")
         files = page.locator("#files-pane")
         terminal = page.locator("#terminal-pane")
@@ -305,7 +312,7 @@ def test_shell_layout_resizes_at_the_bottom_and_switches_one_mobile_pane(edge_wo
         assert abs(resized - width - 45) <= 1
         assert page.evaluate("localStorage.getItem('ws:width:files')") == str(round(resized))
         page.reload()
-        expect(page.locator("#ws-status")).to_have_text("Connected")
+        expect_terminal_connected(page)
         assert abs(files.bounding_box()["width"] - resized) <= 1
         page.set_viewport_size({"width": 393, "height": 800})
         expect(page.locator("#tabs")).to_be_visible()
@@ -330,7 +337,7 @@ def test_preview_popout_never_mounts_terminal_and_pull_preserves_prefs(edge_work
     with edge_workspace() as ws:
         ws.write_document("detached.md", "Preview window handoff")
         page = ws.open_page()
-        expect(page.locator("#ws-status")).to_have_text("Connected")
+        expect_terminal_connected(page)
         page.locator('button[data-rel="detached.md"]').click()
         expect(page.locator('[data-role="preview-title"]')).to_have_text("detached.md")
         before = page.evaluate("[localStorage.filesoff, localStorage.pvoff]")
@@ -344,7 +351,7 @@ def test_preview_popout_never_mounts_terminal_and_pull_preserves_prefs(edge_work
         expect(page.locator("#files-pane")).to_be_hidden()
         expect(page.locator("#preview-pane")).to_be_hidden()
         expect(page.locator("#popout-stub")).to_be_visible()
-        expect(page.locator("#ws-status")).to_have_text("Connected")
+        expect_terminal_connected(page)
         page.locator("#pvback").click()
         expect(page.locator('[data-role="preview-title"]')).to_have_text("detached.md")
         expect(page.locator("#files-pane")).to_be_visible()
@@ -356,7 +363,7 @@ def test_detached_explainer_claim_survives_reload_and_retires_in_webview(edge_wo
 
     with edge_workspace(enable=("explainer",)) as ws:
         page = ws.open_page()
-        expect(page.locator("#ws-status")).to_have_text("Connected")
+        expect_terminal_connected(page)
         page.locator("#toggle-explainer").click()
         expect(page.locator("#explainer-panel")).to_be_visible()
         with page.expect_popup() as popup:
@@ -375,7 +382,7 @@ def test_detached_explainer_claim_survives_reload_and_retires_in_webview(edge_wo
         expect(child.locator("#window-retired")).to_be_visible()
         expect(child.locator("#explainer-panel")).to_be_hidden()
         expect(page.locator("#explainer-panel")).to_be_visible()
-        expect(page.locator("#ws-status")).to_have_text("Connected")
+        expect_terminal_connected(page)
         child.locator("#window-continue").click()
         expect(child.locator("#explainer-panel")).to_be_visible()
         expect(page.locator("#exback")).to_be_visible()
@@ -444,7 +451,7 @@ def test_desktop_code_popup_claims_without_terminal_and_pulls_back(edge_workspac
         page.context.route(f"http://127.0.0.1:{port}/", lambda route: route.fulfill(
             status=200, content_type="text/html", body=html,
         ))
-        expect(page.locator("#ws-status")).to_have_text("Connected")
+        expect_terminal_connected(page)
         page.locator("#toggle-control-panel").click()
         tab = page.locator('.cp-tabs [data-v="code"]')
         tab.click()
@@ -468,7 +475,7 @@ def test_desktop_code_popup_claims_without_terminal_and_pulls_back(edge_workspac
         tab.click()
         expect(child.locator("#window-retired")).to_be_visible()
         expect(editor).to_be_visible()
-        expect(page.locator("#ws-status")).to_have_text("Connected")
+        expect_terminal_connected(page)
         # Chromium can run the shared Playwright clipboard init script twice
         # while navigating the reserved popup. No clipboard path is used here.
         ws.page_errors[:] = [error for error in ws.page_errors if error != "Cannot redefine property: clipboard"]

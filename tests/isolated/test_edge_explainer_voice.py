@@ -14,6 +14,8 @@ from urllib.parse import parse_qs, urljoin, urlsplit
 
 import pytest
 
+from _edge_harness import expect_terminal_connected
+
 
 _WS_EXPLAIN = re.compile(r"/ws/explain(?:\?|$)")
 _EXPLAIN_ROOT = '[data-role="explainer-root"]'
@@ -82,7 +84,7 @@ def test_explainer_collapse_popup_broadcast_claim_and_pake_retirement(edge_works
         parent = ws.open_page(path=None)
         parent.context.add_init_script(_OBSERVE_CLAIMS)
         parent.goto(ws.url)
-        expect(parent.locator("#ws-status")).to_have_text("Connected")
+        expect_terminal_connected(parent)
         pane = _open_explainer(parent)
         toggle = parent.locator("#toggle-explainer")
         toggle.click()
@@ -116,7 +118,7 @@ def test_explainer_collapse_popup_broadcast_claim_and_pake_retirement(edge_works
         expect(child.locator(".ws-terminal-viewport .xterm")).to_have_count(0)
         expect_claimed(parent)
         parent.wait_for_function("detachedMessages.some(m => ['claim', 'here'].includes(m.type))", timeout=6000)
-        expect(parent.locator("#ws-status")).to_have_text("Connected")
+        expect_terminal_connected(parent)
 
         parent.reload()
         expect_claimed(parent)
@@ -166,7 +168,7 @@ def test_explainer_collapse_popup_broadcast_claim_and_pake_retirement(edge_works
         parent.wait_for_function("detachedMessages.filter(m => m.type === 'gone').length === 2", timeout=6000)
         # The independent desktop tab becomes the active terminal owner. The
         # detached child itself must never have opened either terminal socket.
-        expect(peer.locator("#ws-status")).to_have_text("Connected")
+        expect_terminal_connected(peer)
         assert not child.evaluate("__edgeSockets.some(s => ['/ws', '/ws/sys'].includes(new URL(s.url).pathname))")
         assert not rebound, f"Parent pane flashed on reload (first here, first collapsed, reopen samples): {flash}"
 
@@ -917,7 +919,7 @@ def test_real_alt_drag_only_pure_preview_has_document_provenance(edge_workspace,
         marker = "Preview words for selection"
         ws.write_document(name, marker)
         page = ws.open_page()
-        expect(page.locator("#ws-status")).to_have_text("Connected")
+        expect_terminal_connected(page)
         page.locator(f'button[data-rel="{name}"]').click()
         frame = page.locator("#preview-frame")
         if suffix == "html":

@@ -13,6 +13,8 @@ from urllib.parse import urlsplit
 
 import pytest
 
+from _edge_harness import expect_terminal_connected
+
 
 _TITLE = '#preview-pane [data-role="preview-title"]'
 _SOURCE = '#preview-pane pre[data-role="preview-source"]'
@@ -251,7 +253,7 @@ def test_html_framehelper_reads_real_scroll_and_dispatches_trusted_links(edge_wo
         expect(frame).not_to_have_attribute('src', original_src)
         assert page.evaluate("frameReports.some(e => e.t === 'open' && e.rel === 'next.html' && e.origin === 'null')")
         _assert_isolated_frame(page)
-        expect(page.locator('#ws-status')).to_have_text('Connected')
+        expect_terminal_connected(page)
         assert page.url == ws.url + '/'
 
 

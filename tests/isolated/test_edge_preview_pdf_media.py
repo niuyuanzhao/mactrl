@@ -10,7 +10,7 @@ from zipfile import ZipFile
 
 import pytest
 
-from _edge_harness import _pdf
+from _edge_harness import _pdf, expect_terminal_connected
 
 
 _TITLE = '[data-role="preview-title"]'
@@ -182,7 +182,8 @@ def test_pvzoom_scales_real_page_and_crop_calls_furniture(edge_workspace):
         expect(crop).to_have_class(_ACTIVE)
         expect(crop).to_have_attribute("aria-pressed", "true")
         page.mouse.move(0, 0)  # Read the resting active color, not the hover color.
-        expect(crop).to_have_css("background-color", "rgb(22, 58, 39)")
+        # Active preview tools use the accent fill since the 1:1 UI restore (cc08dbf, preview.css).
+        expect(crop).to_have_css("background-color", "rgb(34, 221, 102)")
         assert image.bounding_box()["width"] == pytest.approx(fit / width, abs=2)
         crop.click()
         expect(crop).not_to_have_class(_ACTIVE)
@@ -198,7 +199,7 @@ def test_pvcollapse_reclaims_grid_and_reflows_terminal_across_reload(edge_worksp
         page = ws.open_page((1920, 900))
         main, term = page.locator("#ws-main"), page.locator("#terminal-pane")
         body, screen = page.locator("body"), term.locator("#terminal-main-viewport .xterm-screen")
-        expect(page.locator("#ws-status")).to_have_text("Connected")
+        expect_terminal_connected(page)
         expect(screen).to_be_visible()
         page.locator("#toggle-explainer").click()
         expect(page.locator("#explainer-panel")).to_be_visible()
@@ -236,7 +237,7 @@ def test_pvcollapse_reclaims_grid_and_reflows_terminal_across_reload(edge_worksp
 
         assert term.bounding_box()["width"] == pytest.approx(main.bounding_box()["width"], abs=1)
         page.reload()
-        expect(page.locator("#ws-status")).to_have_text("Connected")
+        expect_terminal_connected(page)
         expect(page.locator("#toggle-explainer")).to_be_visible()
         for _, flag, pane_id, gutter_id, key in controls:
             expect(body).to_have_class(re.compile(rf"\b{flag}-off\b"))

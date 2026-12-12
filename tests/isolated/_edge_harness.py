@@ -38,9 +38,12 @@ _PORTS_NOT_FOR_TESTS = frozenset(range(8850, 8861)) | {9223}
 _LISTENER = re.compile(r"^(\S+) (http://127\.0\.0\.1:(\d+))$", re.MULTILINE)
 _UPSTREAM_BUNDLES = {"control-panel", "documents", "explainer", "notifications", "voice"}
 
-_INIT = r"""(() => {
+# Record every page WebSocket, its text frames and close codes without intercepting traffic.
+# Part of every harness context; tests that launch Edge themselves can add it directly.
+SOCKET_PROBE = r"""(() => {
     const frames = window.__edgeFrames = [];
     const sockets = window.__edgeSockets = [];
+    const closes = window.__edgeCloses = [];
     const Native = window.WebSocket;
     const send = Native.prototype.send;
     Native.prototype.send = function (data) {
@@ -55,9 +58,16 @@ _INIT = r"""(() => {
             ws.addEventListener('message', event => {
                 frames.push({direction: 'received', url: ws.url, data: String(event.data)});
             });
+            ws.addEventListener('close', event => {
+                closes.push({url: ws.url, code: event.code, reason: event.reason});
+            });
             return ws;
         },
     });
+})();
+"""
+
+_INIT = SOCKET_PROBE + r"""(() => {
     if (!window.__edgeClipboard) {
         const clipboard = window.__edgeClipboard = {text: '', writes: []};
         Object.defineProperty(navigator, 'clipboard', {
@@ -100,6 +110,30 @@ def edge_unavailable(*, use_tmux: bool = False) -> str | None:
     except ImportError:
         return "Playwright is not installed"
     return None
+
+
+# The main terminal's live state, read from the browser socket and its output frames.
+_TERMINAL_LIVE = r"""() => {
+    const main = url => new URL(url).pathname === '/ws';
+    const output = f => { try { return JSON.parse(f.data)[0] === 'stdout'; } catch { return false; } };
+    return window.__edgeSockets.some(s => main(s.url) && s.readyState === WebSocket.OPEN)
+        && window.__edgeFrames.some(f => f.direction === 'received' && main(f.url) && output(f));
+}"""
+
+
+def expect_terminal_connected(page: Page, *, timeout: float = 12_000) -> None:
+    """Wait for the state the removed ``#ws-status`` badge showed as "Connected".
+
+    The 1:1 UI restore dropped the badge. "Connected" meant: the main ``/ws`` socket is open and
+    the session is neither evicted nor PTY-dead. Require the rendered xterm, an open ``/ws``
+    socket that has delivered terminal output, and a hidden ``#term-reclaim`` (the shell shows
+    it only after an eviction or a PTY exit). The page must carry ``SOCKET_PROBE``.
+    """
+    from playwright.sync_api import expect
+
+    page.locator("#terminal-main-viewport .xterm-screen").wait_for(state="visible", timeout=timeout)
+    page.wait_for_function(_TERMINAL_LIVE, timeout=timeout)
+    expect(page.locator("#term-reclaim")).to_be_hidden()
 
 
 def _processes() -> dict[int, tuple[int, int, str, str, str]]:

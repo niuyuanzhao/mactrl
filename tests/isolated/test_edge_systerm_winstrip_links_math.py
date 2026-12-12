@@ -565,6 +565,11 @@ def test_edge_term_math_inplace_display_blocks_cover_every_row(edge_workspace):
         _screen_has(page, "Jensen–Shannon divergence")
         page.wait_for_function("() => document.querySelectorAll('.ws-math-layer .is-display').length === 2"
                                " && !document.querySelector('.ws-math-layer .ws-math-mark')", timeout=8000)
+        # The first fit is measured in a fallback face; once KaTeX's fonts are in, the overlay measures
+        # again and each formula settles at least half its rendered width from its cover's left edge.
+        page.wait_for_function("""() => document.fonts.status === 'loaded'
+            && [...document.querySelectorAll('.ws-math-layer .is-display .ws-math-inplace-body')]
+                .every((b) => parseFloat(b.style.left) >= b.getBoundingClientRect().width / 2 - 1)""", timeout=8000)
         state = page.evaluate(_OVERLAY_BOXES)
         cols = page.evaluate("window.__suiteTerms.main.cols")
         covers = sorted((b for b in state["boxes"] if " is-display" in b["cls"]), key=lambda b: b["top"])

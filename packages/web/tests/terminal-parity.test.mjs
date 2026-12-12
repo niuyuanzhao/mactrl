@@ -1123,50 +1123,64 @@ test('terminal math overlay: a display block covers every row it spans, out to t
   assert.equal(rig.nodes('ws-math-mark').length, 0);
   // Rows 2-6, the closing bracket and the blank row inside included; columns 2-39.
   assert.deepEqual(covers.map((c) => [c.style.left, c.style.top, c.style.width, c.style.height]), [['12px', '26px', '228px', '65px']]);
-  // Centred under the text around it, not the whole width: the prose ends at column 33, so the
-  // centre is half of columns 2-33 (96 px into the cover), not 114 px.
-  assert.equal(rig.nodes('ws-math-inplace-body')[0].style.left, '96px');
+  // Centred on the centre of mass of the text around it, not the cover's middle (114 px): the two
+  // prose rows hold 26 cells centred on column 15 and 32 cells centred on column 18, equally far, so
+  // the centre is 966/58 = 16.66 columns, 99.9 px, 87.9 px into the cover.
+  const bodyLeft = (r, top) => parseFloat(r.nodes('is-display').find((c) => top === undefined || c.style.top === top)
+    .childNodes.find((n) => n.classList?.contains('ws-math-inplace-body')).style.left);
+  const about = (actual, expected) => assert.ok(Math.abs(actual - expected) < 0.01, `${actual} vs ${expected}`);
+  about(bodyLeft(rig), (966 / 58) * 6 - 12);
   // Five rows of room: it grows to twice the terminal font (capped), not just to fit.
   assert.equal(rig.nodes('ws-math-inplace-body')[0].style.transform, 'translate(-50%, -50%) scale(2)');
-  // The text below grows to the right edge while the block's own rows stay: the next pass moves it.
+  // The text below grows to the right edge (38 cells centred on 21) while the block's own rows stay:
+  // the next pass moves it to 1188/64 = 18.56 columns.
   rig.buffer.setText(`${screen.replace('完全相同。', '完全相同。只改一')}\n`);
   rig.write();
   await rig.settle();
-  assert.equal(rig.nodes('ws-math-inplace-body')[0].style.left, '114px');
+  about(bodyLeft(rig), (1188 / 64) * 6 - 12);
   rig.overlay.dispose();
 
-  // Text running to the right edge centres it in the whole width; a formula wider than the text
-  // shifts only as far as it needs to (200 px wide: its centre at 100 px, its left edge on the column).
-  const wideText = 'The paragraph above runs right to edge and continues here.\n\n$$x+y$$\n\nThe paragraph below is short.';
-  const wideScreen = ['  The paragraph above runs right to edge', '  and continues here.', '', '  $$x+y$$', '', '  The paragraph below is short.'];
-  const across = overlayRig(ctx, { screen: `${wideScreen.join('\n')}\n`, messages: [wideText] });
-  await across.settle();
-  assert.equal(across.nodes('ws-math-inplace-body')[0].style.left, '114px');
+  const centred = async (rows, md, typeset) => {
+    const r = overlayRig(ctx, { screen: `${rows.join('\n')}\n`, messages: [md], typeset });
+    await r.settle();
+    return r;
+  };
+  // Both edges count. The same right edge with a deeper left edge (an indented block) pulls the formula
+  // right: columns 2-21 centre it on column 12 (60 px), columns 12-21 on column 17 (90 px).
+  const flush = await centred(['  ABCDEFGHIJKLMNOPQRST', '', '  $$x+y$$', '', '  ABCDEFGHIJKLMNOPQRST'],
+    'ABCDEFGHIJKLMNOPQRST\n\n$$x+y$$\n\nABCDEFGHIJKLMNOPQRST');
+  assert.equal(bodyLeft(flush), 60);
+  flush.overlay.dispose();
+  const indented = await centred(['            ABCDEFGHIJ', '', '  $$x+y$$', '', '            ABCDEFGHIJ'],
+    'ABCDEFGHIJ\n\n$$x+y$$\n\nABCDEFGHIJ');
+  assert.equal(bodyLeft(indented), 90);
+  indented.overlay.dispose();
+  // Full lines on both sides centre it on the text column (column 21: 114 px, the cover's middle); a
+  // formula wider than the room the text gives shifts only as far as it must (200 px: centre at 100 px,
+  // left edge on its own column).
+  const full = '上下两段都写满整行的文字一直到终端右边';
+  const across = await centred([`  ${full}`, '', '  $$x+y$$', '', `  ${full}`], `${full}\n\n$$x+y$$\n\n${full}`);
+  assert.equal(bodyLeft(across), 114);
   across.overlay.dispose();
-  const broad = overlayRig(ctx, {
-    screen: `${['  Short line above it.', '', '  $$x+y$$', '', '  Short line below it.'].join('\n')}\n`,
-    messages: ['Short line above it.\n\n$$x+y$$\n\nShort line below it.'],
-    typeset: (tex, display, target) => { target.getBoundingClientRect = () => ({ width: display ? 200 : 40, height: 13 }); },
-  });
-  await broad.settle();
-  assert.equal(broad.nodes('ws-math-inplace-body')[0].style.left, '100px');
+  const broad = await centred(['  Short line above it.', '', '  $$x+y$$', '', '  Short line below it.'],
+    'Short line above it.\n\n$$x+y$$\n\nShort line below it.',
+    (tex, display, target) => { target.getBoundingClientRect = () => ({ width: display ? 200 : 40, height: 13 }); });
+  assert.equal(bodyLeft(broad), 100);
   broad.overlay.dispose();
-  // Only the nearest four text rows on each side count; another display block's raw TeX and a rule
-  // with a title (the input box frame) do not: the centre follows 'Four short lines.' (columns 2-18).
-  const nearRows = [
-    '  This far line runs right up to the edge', '  one.', '  two.', '  three.', '  Four short lines.', '',
-    '  $$x+y$$', '', '  $$\\alpha+\\beta+\\gamma+\\delta+z$$', '', `  ${'─'.repeat(30)} title ─`,
+  // Every row within reach counts, weighted by exp(-d^2 / 2*8^2) of its distance d from the block: the
+  // short row right above (d = 1) and the full row eleven blank rows higher (d = 12) both pull. Rows
+  // another display block covers hold raw TeX and do not; the input box frame ends the reach, so the
+  // full row under it does not either.
+  const reachRows = [
+    `  ${'X'.repeat(38)}`, ...Array(10).fill(''), '  ABCDEFGHIJ', '  $$x+y$$', '', '  $$\\alpha+\\beta+\\gamma+\\delta+z$$', '',
+    `  ${'─'.repeat(30)} title ─`, `  ${'Y'.repeat(38)}`,
   ];
-  const near = overlayRig(ctx, {
-    screen: `${nearRows.join('\n')}\n`,
-    messages: ['This far line runs right up to the edge one. two. three. Four short lines.\n\n$$x+y$$\n\n$$\\alpha+\\beta+\\gamma+\\delta+z$$'],
-  });
-  await near.settle();
-  const first = near.nodes('is-display').find((c) => c.style.top === '78px');
-  assert.ok(first, 'the first block is typeset');
-  assert.equal(first.querySelector('.ws-math-inplace-body')?.style.left
-    ?? findAll(first, (n) => n.classList?.contains('ws-math-inplace-body'))[0].style.left, '51px');
-  near.overlay.dispose();
+  const reach = await centred(reachRows, 'ABCDEFGHIJ\n\n$$x+y$$\n\n$$\\alpha+\\beta+\\gamma+\\delta+z$$');
+  const weight = (d) => Math.exp(-(d * d) / 128);
+  const expected = ((weight(1) * 10 * 7 + weight(12) * 38 * 21) / (weight(1) * 10 + weight(12) * 38)) * 6 - 12;
+  assert.equal(reach.nodes('is-display').length, 2, 'both blocks are typeset');
+  about(bodyLeft(reach, `${12 * 13}px`), expected);
+  reach.overlay.dispose();
 
   // A one-row display formula taller than its row takes the blank row above and below.
   const tall = '先写出比值的定义如下所示：\n\n$$\\frac{a}{b}$$\n\n其中分母不为零的情况成立。';

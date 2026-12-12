@@ -13,8 +13,8 @@
 // left-aligned in its cells at scale >= 0.75, a wrapped one in its widest row piece with the other
 // pieces blanked; a display formula covers every row from its first to its last one (blank rows
 // Markdown put in between included), out to the right edge and into the blank row above and below
-// when it is taller, grows up to 2x to fill its rows, at scale >= 0.8, and is centred under the text
-// around it rather than the whole width. Covers take the cell's own colours, so diff and highlight
+// when it is taller, grows up to 2x to fill its rows, at scale >= 0.8, and is centred on the
+// horizontal centre of mass of the text around it rather than the whole width. Covers take the cell's own colours, so diff and highlight
 // backgrounds stay intact. With a fine pointer, hovering a located formula opens a card with the full
 // rendering and a copy button.
 import { screenIndex, locateFormulas } from './math-locate.js';
@@ -43,8 +43,8 @@ const DISPLAY_MIN_SCALE = 0.8;
 // KaTeX size (scriptscript, 0.5 em, as in an underbrace label's subscript) is as large as the text.
 const DISPLAY_MAX_SCALE = 2;
 const CARD_FONT_PX = 18;
-const MASS_ROWS = 4; // text rows on each side of a display block that set where it is centred
-const MASS_SCAN = 12; // rows looked at on each side to find them
+const MASS_SIGMA = 8; // rows: how fast the pull of text falls off with its distance from a display block
+const MASS_REACH = 24; // rows looked at on each side (three sigma)
 const CACHE_MAX = 300;
 const ANSI_KEYS = Object.freeze([
   'black', 'red', 'green', 'yellow', 'blue', 'magenta', 'cyan', 'white',
@@ -280,55 +280,70 @@ export function createMathOverlay({
     return row >= 0 && row < (term.rows ?? 0) && !rowText(row).trim();
   }
 
-  // Last printed column of a row (a wide character's second cell included), or -1 when the row is
-  // blank or mostly drawing glyphs (a rule, a table border, the input box frame and its title).
-  function textEnd(row) {
+  // The ink of one row: the sum of its printed cells' centre columns and how many cells that is (a
+  // wide character weighs two; drawing glyphs weigh nothing). Null when the row has no text (blank, a
+  // table border); { frame: true } for a horizontal rule across at least half the width (the input
+  // box frame, a Markdown rule), past which the text no longer belongs with the block.
+  function rowInk(row) {
     const buffer = term.buffer?.active;
     const line = buffer?.getLine?.((buffer.viewportY ?? 0) + row);
-    if (!line) return -1;
-    let end = -1;
-    let text = 0;
+    if (!line) return null;
+    let sum = 0;
+    let ink = 0;
     let drawing = 0;
+    let rule = 0;
     for (let c = 0; c < term.cols; c++) {
       const cell = line.getCell?.(c);
       const ch = cell?.getChars?.() ?? '';
       if (!ch || /\s/.test(ch[0])) continue;
       if (isScreenFiller(ch[0])) {
         drawing += 1;
+        if (ch[0] === '\u2500') rule += 1;
         continue;
       }
-      text += 1;
-      end = c + Math.max(1, cell.getWidth?.() ?? 1) - 1;
+      const width = Math.max(1, cell.getWidth?.() ?? 1);
+      sum += (c + width / 2) * width;
+      ink += width;
     }
-    return text > drawing ? end : -1;
+    if (rule > 0 && rule === drawing && rule * 2 >= term.cols) return { frame: true };
+    return ink ? { sum, ink } : null;
   }
 
-  // Where the text around a display block ends on the right: the widest of the nearest text rows
-  // above and below it, skipping rows that display formulas cover. A short paragraph on a wide screen
-  // keeps the formula under the paragraph instead of in the middle of the empty right side.
-  function massEnd(top, bottom, covered) {
-    let end = -1;
+  // The horizontal centre of mass of the text around a display block, in columns: every printed cell
+  // of the rows up to MASS_REACH above and below it, each row weighted by a Gaussian of its distance
+  // from the block, skipping rows display formulas cover and stopping at a frame. Both edges of every
+  // line count: full lines centre the formula on the text column, a short paragraph on a wide screen
+  // keeps it under the paragraph, an indented list pulls it right. Null when there is no text around.
+  function massCentre(top, bottom, covered, inks) {
+    let sum = 0;
+    let weight = 0;
     for (const [from, step] of [[top - 1, -1], [bottom + 1, 1]]) {
-      let seen = 0;
-      for (let r = from, n = 0; r >= 0 && r < (term.rows ?? 0) && seen < MASS_ROWS && n < MASS_SCAN; r += step, n += 1) {
+      for (let d = 1; d <= MASS_REACH; d++) {
+        const r = from + step * (d - 1);
+        if (r < 0 || r >= (term.rows ?? 0)) break;
         if (covered.has(r)) continue;
-        const e = textEnd(r);
-        if (e < 0) continue;
-        end = Math.max(end, e);
-        seen += 1;
+        if (!inks.has(r)) inks.set(r, rowInk(r));
+        const ink = inks.get(r);
+        if (ink?.frame) break;
+        if (!ink) continue;
+        const w = Math.exp(-(d * d) / (2 * MASS_SIGMA * MASS_SIGMA));
+        sum += w * ink.sum;
+        weight += w * ink.ink;
       }
     }
-    return end;
+    return weight > 0 ? sum / weight : null;
   }
 
   // The rows a display formula may cover: every row from its first to its last one (Markdown puts
   // blank rows inside a block, after a line it took for a heading underline), plus the blank row
-  // above and below, used only when the formula is taller than its own rows; and where the text
-  // around it ends, which sets its centre.
-  function displayArea(match, covered) {
+  // above and below, used only when the formula is taller than its own rows; and the centre of mass
+  // of the text around it, where it is centred.
+  function displayArea(match, covered, inks) {
     const top = match.segments[0].row;
     const bottom = match.segments[match.segments.length - 1].row;
-    return { top, bottom, above: rowBlank(top - 1), below: rowBlank(bottom + 1), end: massEnd(top, bottom, covered) };
+    return {
+      top, bottom, above: rowBlank(top - 1), below: rowBlank(bottom + 1), centre: massCentre(top, bottom, covered, inks),
+    };
   }
 
   function rowRange(top, bottom) {
@@ -340,9 +355,8 @@ export function createMathOverlay({
   // Typeset into covering boxes and keep them only when the formula parses and fits at the minimum
   // scale. An inline formula sits left-aligned in its row piece (a wrapped one in its widest piece,
   // the other pieces blanked); a display formula covers its area, whose rows are its own, out to the
-  // right edge, and is centred under the text around it (the span from its column to where that
-  // text ends), moved only as far as it needs to stay inside. Returns the nodes, the rows they cover
-  // and the box.
+  // right edge, and is centred on the text's centre of mass, moved only as far as it needs to stay
+  // inside (never left of its own column). Returns the nodes, the rows they cover and the box.
   function rendered(match, plan, cw, ch, fontPx, theme, area) {
     const segs = match.segments;
     const display = plan === 'render-display';
@@ -397,8 +411,8 @@ export function createMathOverlay({
     }
     if (display) {
       const half = (size.w * scale) / 2;
-      const mass = area.end >= col0 ? (area.end + 1 - col0) * cw : w;
-      body.style.left = `${Math.min(Math.max(mass / 2, half), w - half)}px`;
+      const centre = area.centre === null ? w / 2 : area.centre * cw - x;
+      body.style.left = `${Math.min(Math.max(centre, half), w - half)}px`;
       body.style.transform = `translate(-50%, -50%) scale(${scale})`;
     } else {
       body.style.left = '0';
@@ -445,14 +459,15 @@ export function createMathOverlay({
     const next = new Map();
     // Rows display formulas cover hold raw TeX, not text that sets where a neighbour is centred.
     const covered = new Set();
+    const inks = new Map();
     for (const match of matches) {
       if (planMatch(match) !== 'render-display') continue;
       for (let r = match.segments[0].row; r <= match.segments[match.segments.length - 1].row; r++) covered.add(r);
     }
     for (const match of matches) {
       const plan = planMatch(match);
-      const area = plan === 'render-display' ? displayArea(match, covered) : null;
-      const room = area ? `|${area.above ? 1 : 0}${area.below ? 1 : 0}|${area.end}` : '';
+      const area = plan === 'render-display' ? displayArea(match, covered, inks) : null;
+      const room = area ? `|${area.above ? 1 : 0}${area.below ? 1 : 0}|${area.centre?.toFixed(2) ?? '-'}` : '';
       const sig = `${plan}|${match.segments.map((s) => `${s.row}:${s.col0}-${s.col1}`).join(',')}${room}`;
       const old = drawn.get(match.id);
       if (old && old.sig === sig) {

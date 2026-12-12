@@ -1431,6 +1431,54 @@ body.files-left-of-term #gutter-files:is(:hover, .is-dragging),
 .ws-math-inlines:not([open]) > .ws-math-inline-list { display: none; }
 .ws-math-source pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 
+/* In-place formulas over the terminal grid: a layer inside .xterm-screen that never takes the
+   pointer; boxes are positioned in cells by math-overlay.js and re-anchored on every settled frame. */
+.ws-math-layer { position: absolute; inset: 0; pointer-events: none; z-index: 8; overflow: hidden; }
+.ws-math-layer.is-held { visibility: hidden; }
+.ws-math-mark {
+  position: absolute;
+  box-sizing: border-box;
+  border-bottom: 1px dotted var(--status-info-fg);
+}
+.ws-math-inplace { position: absolute; overflow: hidden; }
+.ws-math-inplace-body {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform-origin: center;
+  white-space: nowrap;
+  line-height: 1;
+}
+.ws-math-inplace .katex { font-size: 1em; }
+.ws-math-inplace .katex-display { margin: 0; }
+.ws-math-pop {
+  position: fixed;
+  z-index: 95;
+  max-width: min(80vw, 640px);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  align-items: flex-start;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--ctl-md-r);
+  box-shadow: 0 2px 10px var(--scrim);
+}
+.ws-math-pop-render { overflow-x: auto; max-width: 100%; }
+.ws-math-pop-copy {
+  min-height: var(--ctl-sm-h, 26px);
+  padding: 2px 8px;
+  border: 0;
+  border-radius: var(--ctl-sm-r, 6px);
+  background: var(--btn-bg);
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
 :is(.ws-math-toolbar, .ws-math-card, .ws-math-inline, .ws-link-bar) > :is(a, button) {
   min-height: var(--ctl-md-h);
   padding: 4px 8px;

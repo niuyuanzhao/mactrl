@@ -15,6 +15,7 @@ from mpworkspace.ui_text import ui_text
 from mpworkspace.web_links import WEB_LINK_DEADLINE_SECONDS
 
 _SAME_PAGE_SITES = (None, "same-origin", "none")
+_MATH_SINCE_MAX = 128  # /api/term/math "since" stamps are "<size>-<mtime_ns>"; anything longer is not ours
 
 
 class _OpsHandler(BaseHandler):
@@ -176,13 +177,18 @@ class TermMathHandler(_OpsHandler):
             self.write({"detail": ui_text("term.same_page_only")})
             return
         payload = self._payload()
+        since = payload.get("since")
+        if since is None:
+            since = ""
+        elif not isinstance(since, str) or len(since) > _MATH_SINCE_MAX:
+            raise web.HTTPError(400)
         target: Path | None = None
         transcript = payload.get("transcript_path")
         if transcript is not None:
             if not isinstance(transcript, str):
                 raise web.HTTPError(400)
             target = await self._run(resolve_within_root, self.ops.sessions_root, transcript)
-        self.write(await self._run(self.ops.term_math_source, target))
+        self.write(await self._run(self.ops.term_math_source, target, since))
 
 
 def terminal_routes() -> list[tuple]:

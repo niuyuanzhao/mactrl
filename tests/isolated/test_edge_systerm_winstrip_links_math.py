@@ -65,13 +65,19 @@ _TERMINAL_PROBE = r"""(() => {
 
 
 def _open(ws):
-    from playwright.sync_api import expect
-
     page = ws.open_page(path=None)
     page.add_init_script(_TERMINAL_PROBE)
     page.goto(ws.url + "/", wait_until="domcontentloaded")
-    expect(page.locator("#ws-status")).to_have_text("Connected")
+    _connected(page)
     return page
+
+
+def _connected(page):
+    # The shell has no status badge since the 1:1 UI restore; wait for the live terminal socket instead.
+    page.locator(f"{_MAIN} .xterm-screen").wait_for(state="visible", timeout=12_000)
+    page.wait_for_function("""() => window.__edgeSockets.some(s => new URL(s.url).pathname === '/ws' && s.readyState === 1)
+        && window.__edgeFrames.some(f => f.direction === 'received' && new URL(f.url).pathname === '/ws'
+            && JSON.parse(f.data)[0] === 'stdout')""", timeout=12_000)
 
 
 def _path_is(response, path):
@@ -173,7 +179,7 @@ def test_edge_independent_shell_mobile_takes_over_terminal_pane(edge_workspace):
 
     with edge_workspace() as ws:
         page = ws.open_mobile_page()
-        expect(page.locator("#ws-status")).to_have_text("Connected")
+        _connected(page)
         drawer, main = page.locator(_DRAWER), page.locator(_MAIN)
         original = main.bounding_box()
         assert original and original["height"] > 400
@@ -200,7 +206,7 @@ def test_edge_winstrip_switches_real_windows_and_suppresses_touch_drag(edge_work
     with edge_workspace(use_tmux=True) as ws:
         # A wide touch device exposes the horizontal strip rather than the narrow-screen menu alone.
         page = ws.open_mobile_page((980, 850))
-        expect(page.locator("#ws-status")).to_have_text("Connected")
+        _connected(page)
         strip = page.locator("#winstrip")
         expect(strip.locator("[data-win-index]").first).to_be_visible(timeout=10000)
         names = [f"fixture-window-{i:02d}" for i in range(12)]
@@ -504,3 +510,160 @@ def test_edge_term_math_renders_screen_and_selection_copies_and_unbinds_escape(e
         page.keyboard.press("Escape")
         expect(modal).to_have_count(0)
         assert page.evaluate("window.__suiteCaptureKeys.size") == baseline
+
+
+# The answer as Claude Code shows it (emphasis ate the stars) and as the transcript stores it.
+_OVERLAY_SCREEN = (
+    "The quantity $a_1 + b_1$ is the first pair and $\\frac{a}{b}$ is a fraction.\n"
+    "\n"
+    "  $$E=mc^2$$\n"
+    "\n"
+    "Stars got eaten here: $abc + d + e + f$ in this line.\n"
+    "Too tall for one row: $\\dfrac{\\dfrac{a}{b}}{\\dfrac{c}{d}}$ stays marked.\n"
+    "\n"
+    "14 +  $a_1 + b_1$ , copied into a diff\n"
+)
+_OVERLAY_SOURCE = (
+    "The quantity $a_1 + b_1$ is the first pair and $\\frac{a}{b}$ is a fraction.\n\n"
+    "$$E=mc^2$$\n\n"
+    "Stars got eaten here: $a*b*c + d + e + f$ in this line.\n"
+    "Too tall for one row: $\\dfrac{\\dfrac{a}{b}}{\\dfrac{c}{d}}$ stays marked."
+)
+
+_OVERLAY_BOXES = r"""() => {
+    const term = window.__suiteTerms.main;
+    const screen = term.element.querySelector('.xterm-screen');
+    const r = screen.getBoundingClientRect();
+    const cw = r.width / term.cols, ch = r.height / term.rows;
+    const buffer = term.buffer.active;
+    const lines = Array.from({length: term.rows}, (_, i) => buffer.getLine(buffer.viewportY + i)?.translateToString(true) ?? '');
+    const layer = screen.querySelector('.ws-math-layer');
+    const boxes = [...(layer?.querySelectorAll('.ws-math-inplace, .ws-math-mark') ?? [])].map((el) => ({
+        cls: el.className, left: parseFloat(el.style.left), top: parseFloat(el.style.top),
+        width: parseFloat(el.style.width), height: parseFloat(el.style.height),
+        katex: !!el.querySelector('.katex'), error: !!el.querySelector('.katex-error'),
+        transform: el.querySelector('.ws-math-inplace-body')?.style.transform ?? '',
+    }));
+    return {cw, ch, lines, boxes, held: layer?.classList.contains('is-held') ?? null,
+            pointer: layer ? getComputedStyle(layer).pointerEvents : null};
+}"""
+
+
+def _expected_box(state, text):
+    row = next(i for i, line in enumerate(state["lines"]) if text in line)
+    col = state["lines"][row].index(text)
+    return col * state["cw"], row * state["ch"], len(text) * state["cw"]
+
+
+def test_edge_term_math_inplace_overlay_renders_from_session_source(edge_workspace):
+    from playwright.sync_api import expect
+
+    with edge_workspace() as ws:
+        page = _open(ws)
+        asked = []
+
+        def term_math(route):
+            since = (route.request.post_data_json or {}).get("since", "")
+            asked.append(since)
+            body = ({"session": True, "sid": "fixture", "stamp": "st-1", "unchanged": True, "messages": []}
+                    if since == "st-1" else
+                    {"session": True, "sid": "fixture", "stamp": "st-1", "unchanged": False,
+                     "messages": [_OVERLAY_SOURCE]})
+            route.fulfill(status=200, content_type="application/json", body=json.dumps(body))
+
+        page.route("**/api/term/math", term_math)
+        fixture = ws.root / "overlay-math.txt"
+        fixture.write_text(_OVERLAY_SCREEN, encoding="utf-8")
+        _shell_command(page, _MAIN, f"/bin/cat {shlex.quote(str(fixture))}")
+        _screen_has(page, "Stars got eaten here")
+        page.wait_for_function("() => document.querySelectorAll('.ws-math-layer .ws-math-inplace').length === 4"
+                               " && document.querySelectorAll('.ws-math-layer .ws-math-mark').length === 1",
+                               timeout=8000)
+        state = page.evaluate(_OVERLAY_BOXES)
+        assert state["pointer"] == "none" and state["held"] is False
+        rendered = [b for b in state["boxes"] if "ws-math-inplace" in b["cls"]]
+        marked = [b for b in state["boxes"] if "ws-math-mark" in b["cls"]]
+        assert all(b["katex"] and not b["error"] for b in rendered)
+        assert all("scale(" in b["transform"] for b in rendered)
+        # Each box covers exactly the cells of its screen form; emphasis ate the stars of `a*b*c`
+        # on screen, and the source still finds it.
+        for text in ("$a_1 + b_1$", "$\\frac{a}{b}$", "$abc + d + e + f$"):
+            left, top, width = _expected_box(state, text)
+            assert any(abs(b["left"] - left) < 0.5 and abs(b["top"] - top) < 0.5 and abs(b["width"] - width) < 0.5
+                       and abs(b["height"] - state["ch"]) < 0.5 for b in rendered), (text, rendered)
+        # Nested display-style fractions need about three rows: too small at one, so only marked.
+        left, top, width = _expected_box(state, "$\\dfrac{\\dfrac{a}{b}}{\\dfrac{c}{d}}$")
+        assert [(round(b["left"], 1), round(b["top"], 1), round(b["width"], 1)) for b in marked] == [
+            (round(left, 1), round(top, 1), round(width, 1))]
+        # The display formula owns its row: its box starts at its first cell.
+        left, top, width = _expected_box(state, "$$E=mc^2$$")
+        assert any(" is-display" in b["cls"] and abs(b["top"] - top) < 0.5 and abs(b["left"] - left) < 0.5
+                   for b in rendered)
+        assert asked == [""], "the first check carries no stamp"
+
+        # Hovering a formula opens the card right under it; moving the mouse down to its copy button
+        # (through other cells) keeps it, and the button copies the TeX source.
+        page.mouse.move(*_cell(page, "$a_1 + b_1$"))
+        card = page.locator(".ws-math-pop")
+        expect(card).to_be_visible()
+        expect(card.locator(".katex")).to_have_count(1)
+        copy_box = card.get_by_role("button", name="复制 LaTeX").bounding_box()
+        page.mouse.move(copy_box["x"] + copy_box["width"] / 2, copy_box["y"] + copy_box["height"] / 2, steps=12)
+        expect(card).to_be_visible()
+        card.get_by_role("button", name="复制 LaTeX").click()
+        expect(card.get_by_role("button", name="已复制")).to_be_visible()
+        assert page.evaluate("window.__edgeClipboard.writes")[-1] == "$a_1 + b_1$"
+
+        # The layer never takes the pointer: a drag still selects the terminal text underneath. The
+        # layer hides while the button is down and stays away from the selection until a plain click.
+        start, end = _cell(page, "$a_1 + b_1$"), _cell(page, "$a_1 + b_1$", end=True)
+        page.mouse.move(*start)
+        page.mouse.down()
+        page.mouse.move(*end, steps=6)
+        assert page.evaluate("document.querySelector('.ws-math-layer').classList.contains('is-held')")
+        page.mouse.up()
+        page.wait_for_function("text => window.__suiteTerms.main.getSelection() === text", arg="$a_1 + b_1$")
+        page.wait_for_timeout(500)
+        assert page.evaluate("document.querySelector('.ws-math-layer').classList.contains('is-held')")
+        page.mouse.click(*_cell(page, "Stars got eaten"))
+        page.wait_for_function("() => !window.__suiteTerms.main.hasSelection()")
+        page.wait_for_function("() => !document.querySelector('.ws-math-layer').classList.contains('is-held')")
+
+        # A resize hides the layer, then the boxes come back on the new cell grid.
+        page.set_viewport_size({"width": 1000, "height": 760})
+        page.wait_for_function("() => document.querySelector('.ws-math-layer').classList.contains('is-held')")
+        page.wait_for_function("() => !document.querySelector('.ws-math-layer').classList.contains('is-held')",
+                               timeout=8000)
+        state = page.evaluate(_OVERLAY_BOXES)
+        left, top, width = _expected_box(state, "$a_1 + b_1$")
+        assert any(abs(b["left"] - left) < 0.5 and abs(b["top"] - top) < 0.5 for b in state["boxes"]), state
+        # Redrawn from the cached typesetting: still real KaTeX, still no parse errors.
+        rendered = [b for b in state["boxes"] if "ws-math-inplace" in b["cls"]]
+        assert len(rendered) == 4 and all(b["katex"] and not b["error"] for b in rendered), rendered
+        # A later check (at most one per 1.5 s) sends the stamp; "unchanged" keeps the cached messages.
+        page.wait_for_timeout(1600)
+        _shell_command(page, _MAIN, "true")
+        deadline = time.monotonic() + 8
+        while "st-1" not in asked:
+            assert time.monotonic() < deadline, asked
+            page.wait_for_timeout(50)
+        page.wait_for_timeout(300)
+        assert page.evaluate("document.querySelectorAll('.ws-math-layer .ws-math-inplace').length") == 4
+
+        # The ∑ preview toolbar cycles the mode: render -> mark -> off -> render, remembered.
+        page.locator("#term-math").click()
+        modal = page.get_by_role("dialog", name="公式预览")
+        mode = modal.locator(".ws-math-inplace-mode")
+        expect(mode).to_have_text("原地：渲染")
+        mode.click()
+        expect(mode).to_have_text("原地：标记")
+        page.wait_for_function("() => document.querySelectorAll('.ws-math-layer .ws-math-mark').length === 5"
+                               " && !document.querySelector('.ws-math-layer .ws-math-inplace')")
+        mode.click()
+        expect(mode).to_have_text("原地：关")
+        page.wait_for_function("() => !document.querySelector('.ws-math-layer .ws-math-mark, .ws-math-layer .ws-math-inplace')")
+        assert page.evaluate("localStorage.getItem('ws.mathInplace')") == "off"
+        mode.click()
+        expect(mode).to_have_text("原地：渲染")
+        page.keyboard.press("Escape")
+        page.wait_for_function("() => document.querySelectorAll('.ws-math-layer .ws-math-inplace').length === 4")

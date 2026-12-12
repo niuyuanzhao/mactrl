@@ -867,8 +867,12 @@ class TmuxWorkspaceOps:
             keep.append(text)
         return keep[::-1]
 
-    def term_math_source(self, transcript_path: Path | None = None) -> dict[str, Any]:
-        """Assistant text sources for the session shown in the web terminal (or an explicit transcript)."""
+    def term_math_source(self, transcript_path: Path | None = None, since: str = "") -> dict[str, Any]:
+        """Assistant text sources for the session shown in the web terminal (or an explicit transcript).
+
+        ``stamp`` is ``"<size>-<mtime_ns>"`` of a readable transcript (``""`` when there is none); a
+        non-empty ``since`` equal to it answers ``unchanged`` from one metadata probe, without reading.
+        """
         if transcript_path is None:
             (sid,) = self.pane_fields(self._session_pid("main"), "#{@sid}")
             path = self.session_file(sid)
@@ -876,4 +880,10 @@ class TmuxWorkspaceOps:
             if Path(transcript_path).suffix.lower() != ".jsonl":
                 raise ValueError("Transcript path must name a .jsonl file.")
             path, sid = Path(transcript_path), Path(transcript_path).stem
-        return {"session": path is not None, "sid": sid, "messages": self.session_texts(path) if path else []}
+        # Same gate as session_texts; stamped before the read, so an append racing it only costs one more read.
+        probe = stat_passive(path) if path is not None else None
+        stamp = f"{probe.size}-{probe.mtime_ns}" if probe and probe.status == "ok" and not probe.is_dir else ""
+        if since and since == stamp:
+            return {"session": True, "sid": sid, "stamp": stamp, "unchanged": True, "messages": []}
+        return {"session": path is not None, "sid": sid, "stamp": stamp, "unchanged": False,
+                "messages": self.session_texts(path) if path else []}

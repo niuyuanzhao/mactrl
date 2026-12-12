@@ -1900,7 +1900,7 @@ export function createDocumentRenderer({
   let mermaidInitialized = false;
   let mermaidSeq = 0;
 
-  function renderMath(tex, { displayMode = false } = {}) {
+  function renderMath(tex, { displayMode = false, macros = null } = {}) {
     if (typeof tex !== 'string') {
       throw new TypeError('Expected TeX source string.');
     }
@@ -1914,6 +1914,7 @@ export function createDocumentRenderer({
       trust: false,
       maxSize: 20,
       maxExpand: 500,
+      ...(macros && typeof macros === 'object' ? { macros: { ...macros } } : {}),
     });
   }
 

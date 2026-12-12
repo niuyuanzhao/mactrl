@@ -1,0 +1,699 @@
+// In-place formula overlay for the web terminal. Formulas come from the session transcript (the
+// only place their TeX survives) and are located on the visible grid by math-locate.js; this module
+// draws them in a layer inside `.xterm-screen` that never takes the pointer, so tmux and Claude Code
+// mouse selection keep working. Everything is re-anchored from screen content after every settled
+// frame: xterm decorations are hidden in the alternate buffer, and tmux/Claude scrolling is a
+// redraw, not a buffer scroll. Under continuous output (spinners, streaming) it still re-anchors at
+// least every MAX_WAIT_MS, and a drawn formula whose rows are repainted with different text is hidden
+// at once, so nothing is left over stale cells. After a resize the layer stays hidden until tmux has
+// redrawn; while a selection may be on screen (a drag, a double click, a touch long press, or an
+// xterm selection) it stays hidden until the next plain click or key.
+//
+// Modes: 'render' typesets a formula in place when it fits (an inline formula left-aligned in its
+// cells at scale >= 0.75, a wrapped one in its widest row piece with the other pieces blanked, a
+// display formula centred in the rows it owns at scale >= 0.8) and marks it otherwise; covers take
+// the cell's own colours, so diff and highlight backgrounds stay intact. 'mark' only underlines
+// located formulas; 'off' draws nothing. With a fine pointer, hovering a located formula opens a
+// card with the full rendering and a copy button.
+import { screenIndex, locateFormulas } from './math-locate.js';
+
+export const MATH_INPLACE_MODES = Object.freeze(['render', 'mark', 'off']);
+
+const STRINGS = Object.freeze({
+  copy: '复制 LaTeX',
+  copied: '已复制',
+  copyFailed: '复制失败',
+});
+
+const SETTLE_MS = 80; // quiet time after the last parsed write before re-anchoring
+const MAX_WAIT_MS = 300; // longest re-anchoring delay while output keeps coming
+const TRAIL_MS = 1500; // one more pass after activity stops: the transcript lands at message end
+const SOURCE_MIN_MS = 1500; // at most one transcript check per interval (the trailing pass may force one)
+const RETRY_MAX_MS = 30000; // failed transcript checks retry with capped doubling
+const RESIZE_HOLD_MS = 700; // tmux's redraw can trail a resize by ~0.6 s
+const RELEASE_MS = 150; // after a pointer release, before the layer comes back
+const DRAG_PX = 4; // pointer travel that turns a click into a selection drag
+const LONG_PRESS_MS = 400; // a touch press this long starts a selection
+const HOVER_MS = 250;
+const CARD_HIDE_MS = 250; // grace for crossing from the formula to its card
+const INLINE_MIN_SCALE = 0.75;
+const DISPLAY_MIN_SCALE = 0.8;
+const CARD_FONT_PX = 18;
+const CACHE_MAX = 300;
+const ANSI_KEYS = Object.freeze([
+  'black', 'red', 'green', 'yellow', 'blue', 'magenta', 'cyan', 'white',
+  'brightBlack', 'brightRed', 'brightGreen', 'brightYellow', 'brightBlue', 'brightMagenta', 'brightCyan', 'brightWhite',
+]);
+// xterm.js defaults for the 16 ANSI colours when the theme leaves one out.
+const ANSI_DEFAULTS = Object.freeze([
+  '#2e3436', '#cc0000', '#4e9a06', '#c4a000', '#3465a4', '#75507b', '#06989a', '#d3d7cf',
+  '#555753', '#ef2929', '#8ae234', '#fce94f', '#729fcf', '#ad7fa8', '#34e2e2', '#eeeeec',
+]);
+
+/** Fit a rendered size into a box: the scale (capped at 1) or 0 when either side is empty. */
+export function fitScale(boxW, boxH, w, h) {
+  if (!(w > 0) || !(h > 0) || !(boxW > 0) || !(boxH > 0)) return 0;
+  return Math.min(1, boxW / w, boxH / h);
+}
+
+/**
+ * How one located formula is drawn: 'render-inline' (single row), 'render-wrapped' (an inline
+ * formula wrapped over rows), 'render-display' (rows it owns), or 'mark' (a display formula sharing
+ * a row with prose).
+ */
+export function planMatch(match) {
+  if (!match.item.display) return match.segments.length === 1 ? 'render-inline' : 'render-wrapped';
+  if (match.ownsRows) return 'render-display';
+  return 'mark';
+}
+
+/** CSS colour of xterm palette entry `index` (0-255) under `theme`; null when out of range. */
+export function paletteColor(index, theme = {}) {
+  if (!Number.isInteger(index) || index < 0 || index > 255) return null;
+  if (index < 16) return theme?.[ANSI_KEYS[index]] || ANSI_DEFAULTS[index];
+  if (index >= 232) {
+    const v = 8 + (index - 232) * 10;
+    return `rgb(${v}, ${v}, ${v})`;
+  }
+  const levels = [0, 95, 135, 175, 215, 255];
+  const n = index - 16;
+  return `rgb(${levels[Math.floor(n / 36)]}, ${levels[Math.floor(n / 6) % 6]}, ${levels[n % 6]})`;
+}
+
+export function createMathOverlay({
+  term,
+  document: doc,
+  window: win,
+  getExtractor,
+  fetchSources,
+  typeset,
+  copy,
+  mode = 'render',
+  now = () => Date.now(),
+  setTimer = (fn, ms) => win.setTimeout(fn, ms),
+  clearTimer = (id) => win.clearTimeout(id),
+}) {
+  let current = MATH_INPLACE_MODES.includes(mode) ? mode : 'render';
+  let disposed = false;
+  let layer = null;
+  let screenEl = null;
+  let settleTimer = null;
+  let trailTimer = null;
+  let retryTimer = null;
+  let failures = 0;
+  let heldUntil = 0;
+  let pendingSince = 0; // first activity not yet followed by a re-anchor
+  let waitingVisible = false; // activity arrived while the page was hidden
+  let press = null; // { at, x, y, touch, moved } while the primary button is down
+  let selecting = false;
+  let running = false;
+  let rerun = false;
+  let forceFetch = false;
+  let lastFetch = -Infinity;
+  let source = { stamp: '', messages: [] };
+  let drawn = new Map(); // id -> { match, sig, nodes, rects, rows, stale }
+  let geometryKey = '';
+  const sizes = new Map(); // natural size per (display, font, tex); null when it does not parse
+  const templates = new Map(); // typeset body per (display, font, tex), cloned instead of re-typesetting
+  let card = null;
+  let hoverTimer = null;
+  let hideTimer = null;
+  let hoverId = null;
+  const disposers = [];
+
+  // Any fine pointer: an iPad with a trackpad hovers even though its primary pointer is touch.
+  const fine = () => Boolean(win?.matchMedia?.('(any-pointer: fine)')?.matches);
+  const hidden = () => doc?.visibilityState === 'hidden';
+
+  function node(tag, cls) {
+    const el = doc.createElement(tag);
+    if (cls) el.className = cls;
+    return el;
+  }
+
+  function ensureLayer() {
+    const screen = term?.element?.querySelector?.('.xterm-screen') ?? null;
+    if (!screen) return null;
+    if (layer && screenEl === screen && layer.parentNode === screen) return layer;
+    layer?.remove?.();
+    screenEl = screen;
+    layer = node('div', 'ws-math-layer');
+    layer.setAttribute('aria-hidden', 'true');
+    screen.appendChild(layer);
+    drawn = new Map();
+    return layer;
+  }
+
+  function clearDrawn() {
+    for (const entry of drawn.values()) for (const n of entry.nodes) n.remove();
+    drawn = new Map();
+  }
+
+  function setHeld(held) {
+    layer?.classList?.toggle?.('is-held', held);
+  }
+
+  function remember(cache, key, value) {
+    if (cache.size >= CACHE_MAX) cache.delete(cache.keys().next().value);
+    cache.set(key, value);
+  }
+
+  // --- scheduling -------------------------------------------------------------------------------
+  function schedule(ms) {
+    if (disposed) return;
+    clearTimer(settleTimer);
+    settleTimer = setTimer(() => { settleTimer = null; void run(); }, ms);
+  }
+
+  function onActivity() {
+    if (disposed) return;
+    const t = now();
+    if (!pendingSince) pendingSince = t;
+    schedule(Math.max(0, Math.min(SETTLE_MS, pendingSince + MAX_WAIT_MS - t)));
+    clearTimer(trailTimer);
+    // The trailing pass always asks the transcript: the answer lands at message end, often just
+    // after the settled pass already used up the 1.5 s allowance.
+    trailTimer = setTimer(() => { trailTimer = null; forceFetch = true; void run(); }, TRAIL_MS);
+  }
+
+  function onResize() {
+    if (disposed) return;
+    heldUntil = now() + RESIZE_HOLD_MS;
+    setHeld(true);
+    hideCard();
+    schedule(RESIZE_HOLD_MS);
+  }
+
+  // --- sources ----------------------------------------------------------------------------------
+  function retryLater() {
+    if (retryTimer || disposed) return;
+    const delay = Math.min(RETRY_MAX_MS, SOURCE_MIN_MS * 2 ** failures);
+    failures += 1;
+    retryTimer = setTimer(() => { retryTimer = null; forceFetch = true; void run(); }, delay);
+  }
+
+  async function refreshSource() {
+    if (!forceFetch && now() - lastFetch < SOURCE_MIN_MS) return;
+    forceFetch = false;
+    lastFetch = now();
+    let reply = null;
+    try {
+      reply = await fetchSources(source.stamp);
+    } catch {
+      reply = null;
+    }
+    if (!reply || typeof reply !== 'object') {
+      retryLater();
+      return;
+    }
+    failures = 0;
+    if (reply.session === false) {
+      source = { stamp: '', messages: [] };
+    } else if (!reply.unchanged && Array.isArray(reply.messages)) {
+      source = { stamp: typeof reply.stamp === 'string' ? reply.stamp : '', messages: reply.messages };
+    }
+  }
+
+  // --- painting ---------------------------------------------------------------------------------
+  function themeColors() {
+    const theme = term?.options?.theme ?? {};
+    return { bg: theme.background || '#1e1e1e', fg: theme.foreground || '#ddd' };
+  }
+
+  function cellColor(cell, kind, fallback) {
+    if (cell[`is${kind}Default`]?.()) return fallback;
+    const value = cell[`get${kind}Color`]?.();
+    if (cell[`is${kind}RGB`]?.()) return `#${((value >>> 0) & 0xffffff).toString(16).padStart(6, '0')}`;
+    if (cell[`is${kind}Palette`]?.()) return paletteColor(value, term?.options?.theme) ?? fallback;
+    return fallback;
+  }
+
+  // The colours of the cell a cover sits on, so a diff line or a highlight keeps its background.
+  function colorsAt(row, col, theme) {
+    const buffer = term.buffer?.active;
+    const cell = buffer?.getLine?.((buffer.viewportY ?? 0) + row)?.getCell?.(col);
+    if (!cell) return theme;
+    let bg = cellColor(cell, 'Bg', theme.bg);
+    let fg = cellColor(cell, 'Fg', theme.fg);
+    if (cell.isInverse?.()) [bg, fg] = [fg, bg];
+    return { bg, fg };
+  }
+
+  function box(cls, x, y, w, h) {
+    const el = node('div', cls);
+    el.style.left = `${x}px`;
+    el.style.top = `${y}px`;
+    el.style.width = `${w}px`;
+    el.style.height = `${h}px`;
+    return el;
+  }
+
+  function marks(match, cw, ch) {
+    return match.segments.map((s) => box('ws-math-mark', s.col0 * cw, s.row * ch, (s.col1 - s.col0 + 1) * cw, ch));
+  }
+
+  // The typeset body for one formula: a clone of an earlier rendering, or a fresh one. Null when it
+  // does not parse (remembered) or the typesetter is not ready yet (tried again next time).
+  function typesetBody(key, tex, display, fontPx) {
+    const template = templates.get(key);
+    if (template && typeof template.cloneNode === 'function') return template.cloneNode(true);
+    const body = node('div', 'ws-math-inplace-body');
+    body.style.fontSize = `${fontPx}px`;
+    try {
+      typeset(tex, display, body);
+    } catch {
+      return null;
+    }
+    if (body.querySelector?.('.katex-error')) {
+      remember(sizes, key, null);
+      return null;
+    }
+    if (typeof body.cloneNode === 'function') remember(templates, key, body.cloneNode(true));
+    return body;
+  }
+
+  // Typeset into covering boxes and keep them only when the formula parses and fits at the minimum
+  // scale. An inline formula sits left-aligned in its row piece (a wrapped one in its widest piece,
+  // the other pieces blanked); a display formula is centred in the rows it owns.
+  function rendered(match, plan, cw, ch, fontPx, theme) {
+    const segs = match.segments;
+    const display = plan === 'render-display';
+    let x;
+    let y;
+    let w;
+    let h;
+    let host = segs[0];
+    if (display) {
+      const col0 = Math.min(...segs.map((s) => s.col0));
+      const col1 = Math.max(...segs.map((s) => s.col1));
+      [x, y, w, h] = [col0 * cw, segs[0].row * ch, (col1 - col0 + 1) * cw, segs.length * ch];
+    } else {
+      host = segs.reduce((a, b) => (b.col1 - b.col0 > a.col1 - a.col0 ? b : a));
+      [x, y, w, h] = [host.col0 * cw, host.row * ch, (host.col1 - host.col0 + 1) * cw, ch];
+    }
+    const key = `${display ? 'D' : 'I'}|${fontPx}|${match.item.tex}`;
+    let size = sizes.get(key);
+    if (size === null) return null;
+    const body = typesetBody(key, match.item.tex, display, fontPx);
+    if (!body) return null;
+    const colors = colorsAt(host.row, host.col0, theme);
+    const cover = box(display ? 'ws-math-inplace is-display' : 'ws-math-inplace', x, y, w, h);
+    cover.style.background = colors.bg;
+    cover.style.color = colors.fg;
+    cover.appendChild(body);
+    if (!size) {
+      // Measure once per formula (a forced layout), not on every re-anchor while output scrolls.
+      // Measure the shrink-to-fit body, not `.katex-html`: that inline span only reports one line
+      // box, while the body's height includes KaTeX's struts (fractions, sub/superscripts, matrices).
+      cover.style.visibility = 'hidden';
+      layer.appendChild(cover);
+      const r = body.getBoundingClientRect();
+      size = { w: r.width, h: r.height };
+      if (size.w > 0 && size.h > 0) remember(sizes, key, size);
+    }
+    const scale = fitScale(w, h, size.w, size.h);
+    if (scale < (display ? DISPLAY_MIN_SCALE : INLINE_MIN_SCALE)) {
+      cover.remove();
+      return null;
+    }
+    if (display) {
+      body.style.transform = `translate(-50%, -50%) scale(${scale})`;
+    } else {
+      body.style.left = '0';
+      body.style.transformOrigin = 'left center';
+      body.style.transform = `translateY(-50%) scale(${scale})`;
+    }
+    cover.style.visibility = '';
+    if (cover.parentNode !== layer) layer.appendChild(cover);
+    const nodes = [cover];
+    for (const s of segs) {
+      if (display || s === host) continue;
+      const blank = box('ws-math-inplace is-blank', s.col0 * cw, s.row * ch, (s.col1 - s.col0 + 1) * cw, ch);
+      const c = colorsAt(s.row, s.col0, theme);
+      blank.style.background = c.bg;
+      layer.appendChild(blank);
+      nodes.push(blank);
+    }
+    return nodes;
+  }
+
+  function rowText(row) {
+    const buffer = term.buffer?.active;
+    return buffer?.getLine?.((buffer.viewportY ?? 0) + row)?.translateToString?.(true) ?? '';
+  }
+
+  function rowsOf(match) {
+    return new Map(match.segments.map((s) => [s.row, rowText(s.row)]));
+  }
+
+  function paint(matches) {
+    const rect = screenEl.getBoundingClientRect();
+    const cw = rect.width / term.cols;
+    const ch = rect.height / term.rows;
+    if (!(cw > 0) || !(ch > 0)) return;
+    const fontPx = Number(term?.options?.fontSize) || 12;
+    const geo = `${current}|${cw}|${ch}|${fontPx}|${term.cols}x${term.rows}`;
+    if (geo !== geometryKey) {
+      clearDrawn();
+      geometryKey = geo;
+    }
+    const theme = themeColors();
+    const next = new Map();
+    for (const match of matches) {
+      const plan = current === 'render' ? planMatch(match) : 'mark';
+      const sig = `${plan}|${match.segments.map((s) => `${s.row}:${s.col0}-${s.col1}`).join(',')}`;
+      const old = drawn.get(match.id);
+      if (old && old.sig === sig) {
+        // Same formula, same cells, same plan: show it again if a repaint had hidden it.
+        if (old.stale) for (const n of old.nodes) n.style.visibility = '';
+        next.set(match.id, { ...old, rows: rowsOf(match), stale: false });
+        continue;
+      }
+      if (old) for (const n of old.nodes) n.remove();
+      let nodes = null;
+      if (plan !== 'mark') nodes = rendered(match, plan, cw, ch, fontPx, theme);
+      if (!nodes) {
+        nodes = marks(match, cw, ch);
+        for (const n of nodes) layer.appendChild(n);
+      }
+      const rects = match.segments.map((s) => ({
+        x0: s.col0 * cw, y0: s.row * ch, x1: (s.col1 + 1) * cw, y1: (s.row + 1) * ch,
+      }));
+      next.set(match.id, { match, sig, nodes, rects, rows: rowsOf(match), stale: false });
+    }
+    for (const [id, entry] of drawn) {
+      if (!next.has(id)) for (const n of entry.nodes) n.remove();
+    }
+    drawn = next;
+    if (hoverId && !drawn.has(hoverId)) hideCard();
+  }
+
+  // Something on screen still owns the cells: a press, a selection, a resize redraw in flight.
+  function blocked() {
+    return Boolean(press) || selecting || heldUntil > now();
+  }
+
+  async function run() {
+    if (disposed) return;
+    if (running) {
+      rerun = true;
+      return;
+    }
+    if (current === 'off') {
+      clearDrawn();
+      hideCard();
+      return;
+    }
+    if (hidden()) {
+      waitingVisible = true; // a background tab neither polls the transcript nor paints
+      return;
+    }
+    const wait = heldUntil - now();
+    if (wait > 0) {
+      schedule(wait);
+      return;
+    }
+    if (blocked() || term?.modes?.synchronizedOutputMode === true) return;
+    const extractor = getExtractor?.();
+    if (!extractor || !ensureLayer()) return;
+    pendingSince = 0;
+    running = true;
+    try {
+      await refreshSource();
+      if (disposed || current === 'off') return;
+      // A press, selection or resize may have started while the transcript was being fetched.
+      if (blocked()) {
+        if (!press && !selecting) schedule(Math.max(0, heldUntil - now()));
+        return;
+      }
+      const buffer = term.buffer?.active;
+      const index = screenIndex(buffer, term.rows, term.cols);
+      paint(locateFormulas(index, source.messages, extractor));
+      setHeld(false);
+    } finally {
+      running = false;
+      if (rerun) {
+        rerun = false;
+        schedule(SETTLE_MS);
+      }
+    }
+  }
+
+  // A repaint that changes the text under a drawn formula hides it until the next re-anchor; cursor
+  // blinks and selection repaints leave the text alone and keep it.
+  function onRender(range) {
+    if (disposed || !drawn.size) return;
+    const start = Number.isInteger(range?.start) ? range.start : 0;
+    const end = Number.isInteger(range?.end) ? range.end : (term.rows ?? 0) - 1;
+    let changed = false;
+    for (const [id, entry] of drawn) {
+      if (entry.stale) continue;
+      for (const [row, text] of entry.rows) {
+        if (row >= start && row <= end && rowText(row) !== text) {
+          entry.stale = true;
+          break;
+        }
+      }
+      if (!entry.stale) continue;
+      for (const n of entry.nodes) n.style.visibility = 'hidden';
+      if (hoverId === id) hideCard();
+      changed = true;
+    }
+    if (changed) onActivity();
+  }
+
+  // --- hover card -------------------------------------------------------------------------------
+  function keepCard() {
+    clearTimer(hideTimer);
+    hideTimer = null;
+  }
+
+  function hideCardSoon() {
+    if (hideTimer) return;
+    hideTimer = setTimer(() => { hideTimer = null; hideCard(); }, CARD_HIDE_MS);
+  }
+
+  function hideCard() {
+    clearTimer(hoverTimer);
+    hoverTimer = null;
+    keepCard();
+    hoverId = null;
+    card?.remove?.();
+    card = null;
+  }
+
+  function hitTest(clientX, clientY) {
+    if (!screenEl || !layer || layer.classList?.contains?.('is-held')) return null;
+    const r = screenEl.getBoundingClientRect();
+    const x = clientX - r.left;
+    const y = clientY - r.top;
+    for (const [id, entry] of drawn) {
+      if (entry.stale) continue;
+      if (entry.rects.some((b) => x >= b.x0 && x < b.x1 && y >= b.y0 && y < b.y1)) return { id, entry };
+    }
+    return null;
+  }
+
+  function showCard(id, entry) {
+    hideCard();
+    hoverId = id;
+    const { item } = entry.match;
+    card = node('div', 'ws-math-pop');
+    card.setAttribute('role', 'tooltip');
+    const view = node('div', 'ws-math-pop-render');
+    view.style.fontSize = `${CARD_FONT_PX}px`;
+    try {
+      typeset(item.tex, item.display, view);
+    } catch {
+      view.textContent = item.source;
+    }
+    const copyBtn = node('button', 'ws-math-pop-copy');
+    copyBtn.setAttribute('type', 'button');
+    copyBtn.textContent = STRINGS.copy;
+    // Keep keyboard focus in the terminal: the button acts on click without taking focus.
+    copyBtn.addEventListener('mousedown', (e) => e.preventDefault());
+    copyBtn.addEventListener('click', async () => {
+      try {
+        await copy(item.source);
+        copyBtn.textContent = STRINGS.copied;
+      } catch {
+        copyBtn.textContent = STRINGS.copyFailed;
+      }
+    });
+    card.append(view, copyBtn);
+    card.addEventListener('mouseenter', keepCard);
+    card.addEventListener('mouseleave', (e) => {
+      if (term?.element?.contains?.(e.relatedTarget)) hideCardSoon();
+      else hideCard();
+    });
+    doc.body.appendChild(card);
+    // Touch the formula's rows (no gap to cross) and stay inside the viewport.
+    const r = screenEl.getBoundingClientRect();
+    const last = entry.rects[entry.rects.length - 1];
+    const first = entry.rects[0];
+    const viewW = win?.innerWidth ?? 0;
+    const viewH = win?.innerHeight ?? 0;
+    const size = card.getBoundingClientRect();
+    const below = r.top + last.y1;
+    const top = below + size.height <= viewH ? below : Math.max(4, r.top + first.y0 - size.height);
+    const left = Math.max(4, Math.min(r.left + first.x0, viewW - size.width - 4));
+    card.style.left = `${left}px`;
+    card.style.top = `${top}px`;
+  }
+
+  function onMouseMove(e) {
+    if (current === 'off' || !fine()) return;
+    const hit = hitTest(e.clientX, e.clientY);
+    if (!hit) {
+      clearTimer(hoverTimer);
+      hoverTimer = null;
+      if (card && !card.contains(e.target)) hideCardSoon();
+      return;
+    }
+    keepCard();
+    if (hit.id === hoverId) return;
+    clearTimer(hoverTimer);
+    hoverTimer = setTimer(() => {
+      hoverTimer = null;
+      const again = drawn.get(hit.id);
+      if (again && !again.stale) showCard(hit.id, again);
+    }, HOVER_MS);
+  }
+
+  function onMouseLeave(e) {
+    if (card && card.contains(e.relatedTarget)) return;
+    hideCard();
+  }
+
+  // --- presses and selections -------------------------------------------------------------------
+  // A primary press may start a tmux, Claude or xterm selection: get out of the way at once.
+  function onPointerDown(e) {
+    if (Number.isInteger(e?.button) && e.button !== 0) return; // a right click opens a menu
+    press = { at: now(), x: e?.clientX ?? 0, y: e?.clientY ?? 0, touch: e?.pointerType === 'touch', moved: false };
+    selecting = false;
+    setHeld(true);
+    hideCard();
+  }
+
+  function onPointerMove(e) {
+    if (!press || press.moved) return;
+    if (Math.abs((e?.clientX ?? 0) - press.x) > DRAG_PX || Math.abs((e?.clientY ?? 0) - press.y) > DRAG_PX) press.moved = true;
+  }
+
+  // A mouse drag or double click, or a touch long press, leaves a selection on screen; a touch
+  // swipe only scrolls. The layer stays away from a selection until the next plain click or key.
+  function onPointerUp(e) {
+    if (!press) return;
+    const p = press;
+    press = null;
+    selecting = p.touch
+      ? !p.moved && now() - p.at >= LONG_PRESS_MS
+      : p.moved || (e?.detail ?? 0) >= 2;
+    if (!selecting) schedule(RELEASE_MS);
+  }
+
+  // The button went up where we cannot see it (blur, a context menu, a hidden page).
+  function releasePress() {
+    if (!press) return;
+    press = null;
+    schedule(RELEASE_MS);
+  }
+
+  function endSelection() {
+    if (!selecting) return;
+    selecting = false;
+    schedule(RELEASE_MS);
+  }
+
+  function onSelectionChange() {
+    if (term?.hasSelection?.()) {
+      selecting = true;
+      setHeld(true);
+      hideCard();
+    } else {
+      endSelection();
+    }
+  }
+
+  function onVisibility() {
+    if (hidden()) {
+      releasePress();
+      hideCard();
+      return;
+    }
+    if (waitingVisible) {
+      waitingVisible = false;
+      onActivity();
+    }
+  }
+
+  function listen(target, type, fn, opts) {
+    if (!target?.addEventListener) return;
+    target.addEventListener(type, fn, opts);
+    disposers.push(() => target.removeEventListener(type, fn, opts));
+  }
+
+  function subscribe(event, fn) {
+    if (typeof event !== 'function') return;
+    try {
+      const sub = event.call(term, fn);
+      if (sub?.dispose) disposers.push(() => sub.dispose());
+    } catch {}
+  }
+
+  subscribe(term?.onWriteParsed, onActivity);
+  subscribe(term?.onScroll, onActivity);
+  subscribe(term?.onResize, onResize);
+  subscribe(term?.onRender, onRender);
+  subscribe(term?.onSelectionChange, onSelectionChange);
+  subscribe(term?.onKey, endSelection);
+  listen(term?.element, 'mousemove', onMouseMove, { passive: true });
+  listen(term?.element, 'mouseleave', onMouseLeave, { passive: true });
+  listen(term?.element, 'pointerdown', onPointerDown, { passive: true, capture: true });
+  listen(term?.element, 'contextmenu', releasePress, { passive: true });
+  listen(doc, 'pointermove', onPointerMove, { passive: true, capture: true });
+  listen(doc, 'pointerup', onPointerUp, { passive: true, capture: true });
+  listen(doc, 'pointercancel', releasePress, { passive: true, capture: true });
+  listen(doc, 'visibilitychange', onVisibility);
+  listen(win, 'blur', releasePress);
+  // KaTeX fonts load on first use, so the first fit is measured in a fallback face: measure again.
+  listen(doc?.fonts, 'loadingdone', () => {
+    sizes.clear();
+    geometryKey = '';
+    schedule(SETTLE_MS);
+  });
+  onActivity();
+
+  return {
+    get mode() { return current; },
+    setMode(next) {
+      if (!MATH_INPLACE_MODES.includes(next) || next === current) return;
+      current = next;
+      geometryKey = '';
+      clearDrawn();
+      hideCard();
+      schedule(0);
+    },
+    /** Ask the transcript again and redraw everything (e.g. once the typesetter has loaded). */
+    refresh() {
+      forceFetch = true;
+      geometryKey = '';
+      schedule(0);
+    },
+    get matches() { return [...drawn.values()].map((e) => e.match); },
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      clearTimer(settleTimer);
+      clearTimer(trailTimer);
+      clearTimer(retryTimer);
+      hideCard();
+      for (const off of disposers.splice(0)) {
+        try { off(); } catch {}
+      }
+      layer?.remove?.();
+      layer = null;
+      drawn = new Map();
+    },
+  };
+}

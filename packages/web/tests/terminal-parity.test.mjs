@@ -11,7 +11,7 @@ import { createTmuxPoller } from '../terminal/tmux-poller.js';
 import { createOsc52Clipboard } from '../terminal/input.js';
 import { DEFAULT_XTERM_OPTIONS, mountXtermTerminal } from '../shared/render.js';
 import { mountTerminalView } from '../views/terminal-view.js';
-import { createFakeDocument, createFakeTimers, createFakeWebSocket, createFakeWindow, tick } from './helpers/fake-dom.mjs';
+import { createFakeDocument, createFakeTimers, createFakeWebSocket, createFakeWindow, findAll, tick } from './helpers/fake-dom.mjs';
 
 test('wire codec speaks terminado framing and tolerates unframed output', () => {
   assert.equal(encodeStdin('ls\r'), '["stdin","ls\\r"]');
@@ -579,6 +579,678 @@ test('terminal snapshot prefers selection, then a fresh copy, then the screen wi
   assert.deepEqual(readTerminalSnapshot(term, null), { text: 'abcdef\nghi\n', selected: false, truncated: false });
   assert.deepEqual(readTerminalSnapshot(term, 'copied'), { text: 'copied', selected: true, truncated: false });
   assert.deepEqual(readTerminalSnapshot({ ...term, hasSelection: () => true, getSelection: () => 'sel' }, 'x'), { text: 'sel', selected: true, truncated: false });
+});
+
+import { acceptKey, locateFormulas, screenIndex } from '../terminal/math-locate.js';
+import { createMathOverlay, fitScale, paletteColor, planMatch } from '../terminal/math-overlay.js';
+
+// Real Claude Code 2.1.337 fullscreen screens (80/120 columns) of one crafted answer, plus its
+// transcript text: the P0 probe capture, with the machine path in the banner scrubbed.
+const TERMMATH_FIXTURES = new URL('./fixtures/termmath/', import.meta.url);
+const termmathSource = () => fs.readFileSync(new URL('claude-2.1.337-source.md', TERMMATH_FIXTURES), 'utf8');
+const termmathScreen = (cols) => fs.readFileSync(new URL(`claude-2.1.337-fullscreen-${cols}.txt`, TERMMATH_FIXTURES), 'utf8');
+
+// A buffer shaped like xterm's IBuffer: wide (CJK) characters take two cells, the second empty.
+function fakeBuffer(text, { viewportY = 0 } = {}) {
+  const wide = (ch) => /[ᄀ-ᅟ⺀-꓏가-힣豈-﫿︰-﹏＀-｠￠-￦]/.test(ch);
+  const parse = (value) => value.replace(/\n$/, '').split('\n').map((line) => {
+    const cells = [];
+    for (const ch of line) {
+      if (wide(ch)) cells.push({ ch, w: 2 }, { ch: '', w: 0 });
+      else cells.push({ ch, w: 1 });
+    }
+    return cells;
+  });
+  let lines = parse(text);
+  return {
+    viewportY,
+    rowsOf: lines.length,
+    setText(value) { lines = parse(value); },
+    getLine: (y) => lines[y] && {
+      getCell: (x) => {
+        const c = lines[y][x] ?? { ch: '', w: 1 };
+        return { getChars: () => c.ch, getWidth: () => c.w };
+      },
+      translateToString: (trim) => {
+        const out = lines[y].map((c) => c.ch).join('');
+        return trim ? out.replace(/\s+$/, '') : out;
+      },
+    },
+  };
+}
+
+test('terminal math: the preview drops screen-only formulas the session source explains', (t) => {
+  const ctx = loadVendoredMath();
+  if (!ctx) { t.skip('vendor/dist not synced'); return; }
+  for (const cols of [80, 120]) {
+    const ex = createMathExtractor({ markdownIt: ctx.markdownit, mathSplit: ctx.MathSplit });
+    const screen = termmathScreen(cols);
+    const withSource = ex.collect({ text: screen, selected: false, sources: [termmathSource()] });
+    // 27 of 28 source formulas are on screen (the long one wrapped inside a table cell is not);
+    // emphasis-eaten, table-bordered and code-span screen forms are not typeset as extras.
+    assert.equal(withSource.fromSource, 27, `${cols} cols`);
+    assert.equal(withSource.items.length, 27, `${cols} cols: no screen-only extras`);
+    assert.ok(withSource.items.some((it) => it.source === '$a*b*c$'), 'found through the emphasis-free key');
+    assert.ok(!withSource.items.some((it) => it.source === '$abc$' || it.source === '$x$'));
+    // Without a session the screen is all there is: its formulas still show.
+    assert.equal(ex.collect({ text: screen, selected: false, sources: null }).items.length, 28);
+  }
+});
+
+test('terminal math locator: real screens map every accepted source formula to its exact cells', (t) => {
+  const ctx = loadVendoredMath();
+  if (!ctx) { t.skip('vendor/dist not synced'); return; }
+  const ex = createMathExtractor({ markdownIt: ctx.markdownit, mathSplit: ctx.MathSplit });
+  const screen = termmathScreen(80);
+  const buffer = fakeBuffer(screen);
+  const index = screenIndex(buffer, buffer.rowsOf, 80);
+  const matches = locateFormulas(index, [termmathSource()], ex);
+  assert.equal(matches.length, 27);
+  const at = (source) => matches.find((m) => m.item.source === source);
+  // Same cells the P0 capture recorded (rows/cols 0-based).
+  assert.deepEqual(at('$a_1 + b_1$').segments, [{ row: 16, col0: 31, col1: 41 }]);
+  assert.equal(at('$a_1 + b_1$').ownsRows, false);
+  assert.deepEqual(at('\\(x^2\\)').segments, [{ row: 25, col0: 31, col1: 35 }], 'paren form without backslashes');
+  // Emphasis ate the stars on screen: the loose key still finds the visible `$abc$`.
+  const stars = at('$a*b*c$');
+  assert.equal(stars.segments.length, 1);
+  assert.equal(screen.split('\n')[stars.segments[0].row].slice(stars.segments[0].col0, stars.segments[0].col1 + 1), '$abc$');
+  // Display blocks own their rows; an aligned block spans four.
+  assert.equal(at('$$E=mc^2$$').ownsRows, true);
+  assert.equal(at('\\[ \\sum_{i=1}^n i \\]').ownsRows, true);
+  assert.equal(matches.find((m) => m.item.tex.includes('aligned')).segments.length, 4);
+  // A wrapped inline formula spans two rows; the blockquote bar between them is skipped.
+  assert.ok(matches.some((m) => !m.item.display && m.segments.length === 2));
+  assert.ok(matches.every((m) => m.segments.every((seg) => seg.col1 < 80)));
+  // The same answer at 120 columns: all found again, at the new places.
+  const wideBuffer = fakeBuffer(termmathScreen(120));
+  const wideIndex = screenIndex(wideBuffer, wideBuffer.rowsOf, 120);
+  const wideMatches = locateFormulas(wideIndex, [termmathSource()], ex);
+  assert.equal(wideMatches.length, 27);
+  assert.deepEqual(wideMatches.find((m) => m.item.source === '$a_1 + b_1$').segments, [{ row: 15, col0: 31, col1: 41 }]);
+  // Nothing is located for a message that is not on screen.
+  assert.deepEqual(locateFormulas(index, ['A different answer about $\\alpha+\\beta=\\gamma$ only.'], ex), []);
+});
+
+test('terminal math locator: wide characters, drawing glyphs, viewport offset and short keys', (t) => {
+  const ctx = loadVendoredMath();
+  if (!ctx) { t.skip('vendor/dist not synced'); return; }
+  const ex = createMathExtractor({ markdownIt: ctx.markdownit, mathSplit: ctx.MathSplit });
+  const text = 'older line\n公式 $x_i^2+1$ 在这里\n│ $\\beta$ │ (i) │\n';
+  const buffer = fakeBuffer(text, { viewportY: 1 });
+  const index = screenIndex(buffer, 2, 40);
+  assert.equal(index.text, '公式$x_i^2+1$在这里$\\beta$(i)');
+  const source = ['这一句里的公式 $x_i^2+1$ 在这里，还有表格。'];
+  const [match] = locateFormulas(index, source, ex);
+  // Two wide characters and a space put `$` at cell 5; the 9-char key ends at cell 13.
+  assert.deepEqual(match.segments, [{ row: 0, col0: 5, col1: 13 }]);
+  // A key under 8 chars cannot prove its message is on screen by itself.
+  assert.deepEqual(locateFormulas(index, ['别处 $\\beta$ 的一句完全不同的话'], ex), []);
+  assert.equal(acceptKey('$x$'), false);
+  assert.equal(acceptKey('(i)'), false);
+  assert.equal(acceptKey('$abc$'), true);
+  assert.equal(acceptKey('(x^2)'), true);
+  assert.equal(acceptKey('abcdef'), true);
+});
+
+test('terminal math overlay: fit and plan rules', () => {
+  assert.equal(fitScale(60, 13, 30, 13), 1);
+  assert.equal(fitScale(60, 13, 30, 26), 0.5);
+  assert.equal(fitScale(0, 13, 30, 13), 0);
+  const inline = { item: { display: false }, segments: [{ row: 1, col0: 0, col1: 4 }], ownsRows: false };
+  assert.equal(planMatch(inline), 'render-inline');
+  assert.equal(planMatch({ ...inline, segments: [inline.segments[0], { row: 2, col0: 0, col1: 3 }] }), 'render-wrapped');
+  assert.equal(planMatch({ item: { display: true }, segments: inline.segments, ownsRows: true }), 'render-display');
+  assert.equal(planMatch({ item: { display: true }, segments: inline.segments, ownsRows: false }), 'mark');
+});
+
+test('terminal math overlay: settles, marks cells, asks the transcript with its stamp, holds through a resize', async (t) => {
+  const ctx = loadVendoredMath();
+  if (!ctx) { t.skip('vendor/dist not synced'); return; }
+  const doc = createFakeDocument();
+  const timers = createFakeTimers();
+  const ex = createMathExtractor({ markdownIt: ctx.markdownit, mathSplit: ctx.MathSplit });
+  const buffer = fakeBuffer(termmathScreen(80));
+  const element = doc.createElement('div');
+  const screenEl = doc.createElement('div');
+  screenEl.className = 'xterm-screen';
+  screenEl.getBoundingClientRect = () => ({ left: 0, top: 0, width: 80 * 6, height: buffer.rowsOf * 13, right: 480, bottom: buffer.rowsOf * 13 });
+  element.appendChild(screenEl);
+  doc.body.appendChild(element);
+  const listeners = { write: [], resize: [] };
+  const term = {
+    element,
+    cols: 80,
+    rows: buffer.rowsOf,
+    options: { fontSize: 11, theme: { background: '#000', foreground: '#fff' } },
+    modes: { synchronizedOutputMode: false },
+    buffer: { active: buffer },
+    onWriteParsed: (fn) => { listeners.write.push(fn); return { dispose() {} }; },
+    onResize: (fn) => { listeners.resize.push(fn); return { dispose() {} }; },
+  };
+  const asked = [];
+  const overlay = createMathOverlay({
+    term,
+    document: doc,
+    window: { matchMedia: () => ({ matches: false }), innerHeight: 900 },
+    getExtractor: () => ex,
+    fetchSources: async (since) => {
+      asked.push(since);
+      return since === 'stamp-1'
+        ? { session: true, stamp: 'stamp-1', unchanged: true, messages: [] }
+        : { session: true, stamp: 'stamp-1', unchanged: false, messages: [termmathSource()] };
+    },
+    typeset: () => { throw new Error('mark mode never typesets'); },
+    copy: async () => {},
+    mode: 'mark',
+    now: () => timers.now,
+    setTimer: timers.setTimeout,
+    clearTimer: timers.clearTimeout,
+  });
+  timers.advance(80);
+  await tick(); await tick(); await tick();
+  const layer = doc.querySelector('.ws-math-layer');
+  assert.ok(layer && layer.parentNode === screenEl, 'the layer lives inside .xterm-screen');
+  assert.equal(overlay.matches.length, 27);
+  assert.deepEqual(asked, ['']);
+  const marks = findAll(layer, (n) => n.classList?.contains('ws-math-mark'));
+  // $a_1 + b_1$ at row 16, cols 31-41: 6 px cells, 13 px rows.
+  assert.ok(marks.some((m) => m.style.left === '186px' && m.style.top === '208px' && m.style.width === '66px' && m.style.height === '13px'));
+  // A second frame within 1.5 s re-anchors without asking again; after it, the stamp is sent.
+  listeners.write.forEach((fn) => fn());
+  timers.advance(80);
+  await tick(); await tick();
+  assert.deepEqual(asked, ['']);
+  timers.advance(1500);
+  await tick(); await tick();
+  assert.deepEqual(asked, ['', 'stamp-1']);
+  assert.equal(overlay.matches.length, 27, 'unchanged keeps the cached messages');
+  // A resize hides the layer until tmux has had time to redraw.
+  listeners.resize.forEach((fn) => fn());
+  assert.equal(layer.classList.contains('is-held'), true);
+  timers.advance(400);
+  await tick();
+  assert.equal(layer.classList.contains('is-held'), true);
+  timers.advance(400);
+  await tick(); await tick(); await tick();
+  assert.equal(layer.classList.contains('is-held'), false);
+  overlay.setMode('off');
+  timers.advance(1);
+  await tick();
+  assert.equal(findAll(layer, (n) => n.classList?.contains('ws-math-mark')).length, 0);
+  overlay.dispose();
+  assert.equal(doc.querySelector('.ws-math-layer'), null);
+});
+
+test('terminal math overlay: renders in place, falls back to a mark, measures again once fonts load', async (t) => {
+  const ctx = loadVendoredMath();
+  if (!ctx) { t.skip('vendor/dist not synced'); return; }
+  const doc = createFakeDocument();
+  const fontListeners = [];
+  doc.fonts = {
+    addEventListener: (type, fn) => { if (type === 'loadingdone') fontListeners.push(fn); },
+    removeEventListener: (type, fn) => { const i = fontListeners.indexOf(fn); if (i >= 0) fontListeners.splice(i, 1); },
+  };
+  const timers = createFakeTimers();
+  const ex = createMathExtractor({ markdownIt: ctx.markdownit, mathSplit: ctx.MathSplit });
+  const buffer = fakeBuffer('The pair $a_1 + b_1$ sits here.\n');
+  const element = doc.createElement('div');
+  const screenEl = doc.createElement('div');
+  screenEl.className = 'xterm-screen';
+  screenEl.getBoundingClientRect = () => ({ left: 0, top: 0, width: 40 * 6, height: buffer.rowsOf * 13 });
+  element.appendChild(screenEl);
+  doc.body.appendChild(element);
+  const term = {
+    element, cols: 40, rows: buffer.rowsOf,
+    options: { fontSize: 11, theme: { background: '#000', foreground: '#fff' } },
+    modes: { synchronizedOutputMode: false },
+    buffer: { active: buffer },
+    onWriteParsed: () => ({ dispose() {} }),
+  };
+  // The fallback face measures 90 px wide (scale 0.73 in the 66 px box), the loaded face 60 px.
+  let measured = 90;
+  const typeset = [];
+  const overlay = createMathOverlay({
+    term,
+    document: doc,
+    window: { matchMedia: () => ({ matches: false }), innerHeight: 900 },
+    getExtractor: () => ex,
+    fetchSources: async () => ({ session: true, stamp: 's', unchanged: false, messages: ['The pair $a_1 + b_1$ sits here.'] }),
+    typeset: (tex, display, target) => {
+      typeset.push(tex);
+      const width = measured;
+      target.getBoundingClientRect = () => ({ width, height: 12 });
+    },
+    copy: async () => {},
+    mode: 'render',
+    now: () => timers.now,
+    setTimer: timers.setTimeout,
+    clearTimer: timers.clearTimeout,
+  });
+  timers.advance(80);
+  await tick(); await tick(); await tick();
+  const layer = doc.querySelector('.ws-math-layer');
+  const kinds = () => findAll(layer, (n) => n.classList?.contains('ws-math-mark') || n.classList?.contains('ws-math-inplace'))
+    .map((n) => `${n.className}@${n.style.left},${n.style.width}`);
+  assert.deepEqual(kinds(), ['ws-math-mark@54px,66px'], 'too narrow at 0.73: marked on its cells');
+  assert.deepEqual(typeset, ['a_1 + b_1']);
+  measured = 60;
+  fontListeners.forEach((fn) => fn());
+  timers.advance(80);
+  await tick(); await tick(); await tick();
+  assert.deepEqual(kinds(), ['ws-math-inplace@54px,66px'], 'measured again in the loaded face: rendered');
+  assert.equal(findAll(layer, (n) => n.classList?.contains('ws-math-inplace-body'))[0].style.transform, 'translateY(-50%) scale(1)');
+  overlay.dispose();
+  assert.equal(fontListeners.length, 0, 'dispose drops the font listener');
+});
+
+test('terminal math overlay: re-anchors under continuous output, hides formulas whose text is repainted, measures each formula once', async (t) => {
+  const ctx = loadVendoredMath();
+  if (!ctx) { t.skip('vendor/dist not synced'); return; }
+  const doc = createFakeDocument();
+  const timers = createFakeTimers();
+  const ex = createMathExtractor({ markdownIt: ctx.markdownit, mathSplit: ctx.MathSplit });
+  const message = 'Line one has $a_1 + b_1$ here.';
+  const buffer = fakeBuffer(`${message}\nsecond line\nthird line\n`);
+  const element = doc.createElement('div');
+  const screenEl = doc.createElement('div');
+  screenEl.className = 'xterm-screen';
+  screenEl.getBoundingClientRect = () => ({ left: 0, top: 0, width: 40 * 6, height: 3 * 13 });
+  element.appendChild(screenEl);
+  doc.body.appendChild(element);
+  const listeners = { write: [], render: [] };
+  const term = {
+    element, cols: 40, rows: 3,
+    options: { fontSize: 11, theme: { background: '#000', foreground: '#fff' } },
+    modes: { synchronizedOutputMode: false },
+    buffer: { active: buffer },
+    onWriteParsed: (fn) => { listeners.write.push(fn); return { dispose() {} }; },
+    onRender: (fn) => { listeners.render.push(fn); return { dispose() {} }; },
+  };
+  let runs = 0;
+  let measured = 0;
+  const typeset = [];
+  const overlay = createMathOverlay({
+    term,
+    document: doc,
+    window: { matchMedia: () => ({ matches: false }), innerHeight: 900 },
+    getExtractor: () => { runs++; return ex; },
+    fetchSources: async () => ({ session: true, stamp: 's', unchanged: false, messages: [message] }),
+    typeset: (tex, display, target) => {
+      typeset.push(tex);
+      target.getBoundingClientRect = () => { measured++; return { width: 40, height: 12 }; };
+    },
+    copy: async () => {},
+    mode: 'render',
+    now: () => timers.now,
+    setTimer: timers.setTimeout,
+    clearTimer: timers.clearTimeout,
+  });
+  const settle = async (ms = 80) => { timers.advance(ms); await tick(); await tick(); await tick(); };
+  const write = () => listeners.write.forEach((fn) => fn());
+  const render = (start, end) => listeners.render.forEach((fn) => fn({ start, end }));
+  await settle();
+  const layer = doc.querySelector('.ws-math-layer');
+  const covers = () => findAll(layer, (n) => n.classList?.contains('ws-math-inplace'));
+  assert.deepEqual(covers().map((c) => c.style.top), ['0px']);
+  assert.equal(measured, 1);
+  // Output every 50 ms never goes quiet for 80 ms; it still re-anchors about every 300 ms.
+  const before = runs;
+  for (let i = 0; i < 20; i++) {
+    write();
+    timers.advance(50);
+    await tick(); await tick();
+  }
+  assert.ok(runs - before >= 3, `re-anchored ${runs - before} times in 1 s of continuous output`);
+  // The formula moves down a row: typeset again in its new cells, but its size is not measured again.
+  buffer.setText(`\n${message}\nthird line\n`);
+  write();
+  await settle();
+  assert.deepEqual(covers().map((c) => c.style.top), ['13px']);
+  assert.deepEqual(typeset, ['a_1 + b_1', 'a_1 + b_1']);
+  assert.equal(measured, 1);
+  // A cursor blink repaints the rows without changing them; another row changes: the formula stays.
+  render(0, 2);
+  buffer.setText(`\n${message}\nfourth line\n`);
+  render(2, 2);
+  assert.equal(covers()[0].style.visibility, '');
+  // Its row changes after it: hidden at once; the next re-anchor finds it in the same cells again.
+  buffer.setText(`\n${message} Then more text.\nfourth line\n`);
+  render(1, 1);
+  assert.equal(covers()[0].style.visibility, 'hidden');
+  await settle();
+  assert.equal(covers().length, 1);
+  assert.equal(covers()[0].style.visibility, '');
+  // Its own row is repainted with other text: hidden at once, then dropped by the next re-anchor.
+  buffer.setText('\nLine one has nothing at all.\nfourth line\n');
+  render(1, 1);
+  assert.equal(covers()[0].style.visibility, 'hidden');
+  await settle();
+  assert.equal(covers().length, 0);
+  overlay.dispose();
+});
+
+test('terminal math locator: TeX in a diff, an old message or the input line is not a formula on screen', (t) => {
+  const ctx = loadVendoredMath();
+  if (!ctx) { t.skip('vendor/dist not synced'); return; }
+  const ex = createMathExtractor({ markdownIt: ctx.markdownit, mathSplit: ctx.MathSplit });
+  const message = 'Throughout this appendix we write $P_k := P_{bk}$ for the block projection, and the inner product is fixed.';
+  // An older message whose formula has the same neighbours as the diff line: only the missing prose
+  // tells them apart.
+  const old = 'Let $\\phi_j$ be the Fourier column we use throughout this proof sketch.';
+  const screen = [
+    '14 +Fix an arbitrary block $b$. Throughout this appendix we write',
+    '15 + $P_k := P_{bk}$ , $Q_k := Q_{bk}$ , and',
+    '56 +construction of the coefficient map. Let $\\phi_j$ be column $j$',
+    '',
+    'Throughout this appendix we write $P_k := P_{bk}$ for the block',
+    'projection, and the inner product is fixed.',
+    '',
+    '> explain $P_k := P_{bk}$ again',
+  ].join('\n');
+  const buffer = fakeBuffer(`${screen}\n`);
+  const index = screenIndex(buffer, buffer.rowsOf, 80);
+  // Only the answer's own occurrence: the diff copy and the typed question have other neighbours,
+  // and the old message's prose is not on screen although its `$\phi_j$` is (inside the diff).
+  assert.deepEqual(locateFormulas(index, [old, message], ex).map((m) => [m.item.source, m.segments[0].row]),
+    [['$P_k := P_{bk}$', 4]]);
+  // A TeX sample inside the message's own code is not anchored either.
+  const withCode = 'Write `$x^2 + y^2$` to get the circle $x^2 + y^2$ on the plane, as usual for this.';
+  const codeScreen = fakeBuffer('Write $x^2 + y^2$ to get the circle $x^2 + y^2$ on the plane,\nas usual for this.\n');
+  const codeMatches = locateFormulas(screenIndex(codeScreen, codeScreen.rowsOf, 80), [withCode], ex);
+  assert.deepEqual(codeMatches.map((m) => m.segments[0].col0), [36]);
+});
+
+test('terminal math locator: single-letter formulas are placed only where their neighbours match', (t) => {
+  const ctx = loadVendoredMath();
+  if (!ctx) { t.skip('vendor/dist not synced'); return; }
+  const ex = createMathExtractor({ markdownIt: ctx.markdownit, mathSplit: ctx.MathSplit });
+  const message = '开头只交代按单个块 $b$ 证明、省略块下标 $b$，证完后再拼回全网，并说明第 $j$ 列的含义。';
+  const screen = [
+    '14 +lock index $b$. The inner product',
+    '开头只交代按单个块 $b$ 证明、省略块下标 $b$，证完后再拼回全网，',
+    '并说明第 $j$ 列的含义。',
+    '> 那 $b$ 呢',
+  ].join('\n');
+  const buffer = fakeBuffer(`${screen}\n`);
+  const found = locateFormulas(screenIndex(buffer, buffer.rowsOf, 80), [message], ex);
+  // Both `$b$` of the answer and its `$j$`; not the diff's `$b$` nor the question's.
+  assert.deepEqual(found.map((m) => [m.item.source, m.segments[0].row]), [['$b$', 1], ['$b$', 1], ['$j$', 2]]);
+  assert.equal(acceptKey('$b$'), false, 'short keys still need a matching neighbour');
+  // A copy at the top of the screen, of a formula that ends its message: neither side can be
+  // checked there, which is enough for a long key but not for a short one.
+  const ending = '开头只交代按单个块的证明方式，最后再把它记作 $b$';
+  const top = fakeBuffer('$b$ in a diff line\n开头只交代按单个块的证明方式，最后再把它记作 $b$\n');
+  assert.deepEqual(locateFormulas(screenIndex(top, top.rowsOf, 80), [ending], ex).map((m) => m.segments[0].row), [1]);
+});
+
+// A small overlay rig over a fake terminal: 40 columns of 6x13 px cells.
+function overlayRig(ctx, { screen, messages, typeset, fetchSources, mode = 'render', document: doc = createFakeDocument(),
+  window: win = { matchMedia: () => ({ matches: false }), innerWidth: 1000, innerHeight: 900 }, theme = {} }) {
+  const timers = createFakeTimers();
+  const ex = createMathExtractor({ markdownIt: ctx.markdownit, mathSplit: ctx.MathSplit });
+  const buffer = fakeBuffer(screen);
+  const element = doc.createElement('div');
+  const screenEl = doc.createElement('div');
+  screenEl.className = 'xterm-screen';
+  const rows = Math.max(buffer.rowsOf, 4);
+  screenEl.getBoundingClientRect = () => ({ left: 0, top: 0, width: 40 * 6, height: rows * 13 });
+  element.appendChild(screenEl);
+  doc.body.appendChild(element);
+  const listeners = { write: [], selection: [], key: [] };
+  let selected = false;
+  const term = {
+    element, cols: 40, rows,
+    options: { fontSize: 11, theme: { background: '#000', foreground: '#fff', ...theme } },
+    modes: { synchronizedOutputMode: false },
+    buffer: { active: buffer },
+    hasSelection: () => selected,
+    onWriteParsed: (fn) => { listeners.write.push(fn); return { dispose() {} }; },
+    onSelectionChange: (fn) => { listeners.selection.push(fn); return { dispose() {} }; },
+    onKey: (fn) => { listeners.key.push(fn); return { dispose() {} }; },
+  };
+  const calls = [];
+  const overlay = createMathOverlay({
+    term, document: doc, window: win,
+    getExtractor: () => ex,
+    fetchSources: fetchSources ?? (async (since) => { calls.push([timers.now, since]); return { session: true, stamp: 's', unchanged: false, messages }; }),
+    typeset: typeset ?? ((tex, display, target) => { target.getBoundingClientRect = () => ({ width: 40, height: 12 }); }),
+    copy: async () => {},
+    mode,
+    now: () => timers.now,
+    setTimer: timers.setTimeout,
+    clearTimer: timers.clearTimeout,
+  });
+  const settle = async (ms = 80) => { timers.advance(ms); for (let i = 0; i < 4; i++) await tick(); };
+  const layer = () => doc.querySelector('.ws-math-layer');
+  const held = () => layer()?.classList.contains('is-held') ?? null;
+  const nodes = (cls) => findAll(layer(), (n) => n.classList?.contains(cls));
+  const select = (on) => { selected = on; listeners.selection.forEach((fn) => fn()); };
+  const write = () => listeners.write.forEach((fn) => fn());
+  return { overlay, timers, buffer, element, doc, calls, settle, layer, held, nodes, select, write, key: () => listeners.key.forEach((fn) => fn()) };
+}
+
+test('terminal math overlay: inline formulas sit left in their cells, wrapped ones in their widest piece, on the cell colours', async (t) => {
+  const ctx = loadVendoredMath();
+  if (!ctx) { t.skip('vendor/dist not synced'); return; }
+  const message = 'See the pair $a_1 + b_1$ here, long $x_1 + x_2 + x_3$ done.';
+  const rig = overlayRig(ctx, {
+    screen: 'See the pair $a_1 + b_1$ here, long $x_1\n + x_2 + x_3$ done.\n',
+    messages: [message],
+    theme: { green: '#00ff00' },
+  });
+  // Row 1 is a diff-style line on palette green.
+  const getLine = rig.buffer.getLine;
+  rig.buffer.getLine = (y) => {
+    const line = getLine(y);
+    if (!line || y !== 1) return line;
+    return { ...line, getCell: (x) => ({ ...line.getCell(x), isBgDefault: () => false, isBgPalette: () => true, isBgRGB: () => false, getBgColor: () => 2 }) };
+  };
+  await rig.settle();
+  const covers = rig.nodes('ws-math-inplace').filter((n) => !n.classList.contains('is-blank'));
+  const blanks = rig.nodes('is-blank');
+  assert.deepEqual(covers.map((c) => [c.style.left, c.style.top, c.style.width, c.style.background]),
+    [['78px', '0px', '66px', '#000'], ['6px', '13px', '72px', '#00ff00']]);
+  // The wrapped formula's short first piece (row 0, cols 36-39) is blanked on its own colours.
+  assert.deepEqual(blanks.map((b) => [b.style.left, b.style.top, b.style.width, b.style.background]), [['216px', '0px', '24px', '#000']]);
+  const bodies = rig.nodes('ws-math-inplace-body');
+  assert.deepEqual(bodies.map((b) => [b.style.left, b.style.transform]), [['0', 'translateY(-50%) scale(1)'], ['0', 'translateY(-50%) scale(1)']]);
+  assert.equal(paletteColor(2, { green: '#00ff00' }), '#00ff00');
+  assert.equal(paletteColor(9, {}), '#ef2929');
+  assert.equal(paletteColor(16), 'rgb(0, 0, 0)');
+  assert.equal(paletteColor(196), 'rgb(255, 0, 0)');
+  assert.equal(paletteColor(244), 'rgb(128, 128, 128)');
+  assert.equal(paletteColor(256), null);
+  rig.overlay.dispose();
+});
+
+test('terminal math overlay: stays off a selection until the next plain click or key, ignores right clicks, and redraws when the plan changes', async (t) => {
+  const ctx = loadVendoredMath();
+  if (!ctx) { t.skip('vendor/dist not synced'); return; }
+  const winListeners = {};
+  const message = 'The energy relation is shown below for reference.\n\n$$E=mc^2$$\n\nThat closes it.';
+  const rig = overlayRig(ctx, {
+    screen: 'The energy relation is shown below for\nreference.\n\n$$E=mc^2$$\n\nThat closes it.\n',
+    messages: [message],
+    window: {
+      matchMedia: () => ({ matches: false }), innerWidth: 1000, innerHeight: 900,
+      addEventListener: (type, fn) => { winListeners[type] = fn; }, removeEventListener() {},
+    },
+  });
+  await rig.settle();
+  assert.equal(rig.held(), false);
+  assert.equal(rig.nodes('is-display').length, 1);
+  // A right click opens a menu: the layer stays.
+  rig.element.dispatch('pointerdown', { button: 2, clientX: 10, clientY: 10, pointerType: 'mouse' });
+  assert.equal(rig.held(), false);
+  // A drag leaves a selection: hidden past the release, back after a key.
+  rig.element.dispatch('pointerdown', { button: 0, clientX: 10, clientY: 10, pointerType: 'mouse' });
+  assert.equal(rig.held(), true);
+  rig.doc.dispatch('pointermove', { clientX: 40, clientY: 12 });
+  rig.doc.dispatch('pointerup', { clientX: 40, clientY: 12, detail: 1 });
+  await rig.settle(400);
+  assert.equal(rig.held(), true);
+  rig.key();
+  await rig.settle(160);
+  assert.equal(rig.held(), false);
+  // A double click selects a word: hidden until a plain click.
+  rig.element.dispatch('pointerdown', { button: 0, clientX: 10, clientY: 10, pointerType: 'mouse' });
+  rig.doc.dispatch('pointerup', { clientX: 10, clientY: 10, detail: 2 });
+  await rig.settle(400);
+  assert.equal(rig.held(), true);
+  rig.element.dispatch('pointerdown', { button: 0, clientX: 10, clientY: 10, pointerType: 'mouse' });
+  rig.doc.dispatch('pointerup', { clientX: 10, clientY: 10, detail: 1 });
+  await rig.settle(160);
+  assert.equal(rig.held(), false);
+  // A touch swipe only scrolls; a touch long press selects.
+  rig.element.dispatch('pointerdown', { button: 0, clientX: 10, clientY: 10, pointerType: 'touch' });
+  rig.doc.dispatch('pointermove', { clientX: 10, clientY: 80 });
+  rig.doc.dispatch('pointerup', { clientX: 10, clientY: 80 });
+  await rig.settle(160);
+  assert.equal(rig.held(), false);
+  rig.element.dispatch('pointerdown', { button: 0, clientX: 10, clientY: 10, pointerType: 'touch' });
+  rig.timers.advance(450);
+  rig.doc.dispatch('pointerup', { clientX: 10, clientY: 10 });
+  await rig.settle(400);
+  assert.equal(rig.held(), true);
+  rig.key();
+  await rig.settle(160);
+  // An xterm selection holds the layer until it is cleared.
+  rig.select(true);
+  assert.equal(rig.held(), true);
+  rig.select(false);
+  await rig.settle(160);
+  assert.equal(rig.held(), false);
+  // A press whose release is lost (window blur) does not hide the layer for good.
+  rig.element.dispatch('pointerdown', { button: 0, clientX: 10, clientY: 10, pointerType: 'mouse' });
+  winListeners.blur();
+  await rig.settle(160);
+  assert.equal(rig.held(), false);
+  // Text now shares the display formula's row: same cells, but it no longer owns the row.
+  rig.buffer.setText('The energy relation is shown below for\nreference.\n\n$$E=mc^2$$ (1)\n\nThat closes it.\n');
+  rig.write();
+  await rig.settle();
+  assert.equal(rig.nodes('is-display').length, 0);
+  assert.equal(rig.nodes('ws-math-mark').length, 1);
+  rig.overlay.dispose();
+});
+
+test('terminal math overlay: the trailing pass always asks the transcript, failures back off, a hidden page waits', async (t) => {
+  const ctx = loadVendoredMath();
+  if (!ctx) { t.skip('vendor/dist not synced'); return; }
+  const message = 'The quantity $a_1 + b_1$ is the first pair here.';
+  const screen = 'The quantity $a_1 + b_1$ is the first pair here.\n';
+  // The settled pass fetches at 80 ms; the trailing pass 1.42 s later is inside the 1.5 s allowance
+  // and still fetches (the answer lands at message end, often right after the settled pass).
+  const rig = overlayRig(ctx, { screen, messages: [message] });
+  await rig.settle();
+  const start = rig.calls[0][0];
+  await rig.settle(1500 - 80);
+  assert.deepEqual(rig.calls.map(([at]) => at - start), [0, 1420]);
+  // Ordinary passes stay throttled.
+  rig.write();
+  await rig.settle();
+  assert.equal(rig.calls.length, 2);
+  rig.overlay.dispose();
+  // A failed check retries after 1.5 s, then 3 s, then 6 s (the trailing pass at 1.42 s is one more
+  // try); once it succeeds the formula is drawn.
+  let fail = 4;
+  const times = [];
+  const timersRig = overlayRig(ctx, {
+    screen, messages: [message],
+    fetchSources: async () => {
+      times.push(timersRig?.timers.now);
+      if (fail-- > 0) throw new Error('offline');
+      return { session: true, stamp: 's', unchanged: false, messages: [message] };
+    },
+  });
+  for (let i = 0; i < 240; i++) await timersRig.settle(50);
+  // Each retry is timed from when the failure is seen (here up to one 50 ms step after the call).
+  assert.equal(times.length, 5);
+  assert.equal(times[1] - times[0], 1420, 'trailing pass');
+  assert.ok(times[2] - times[0] >= 1500 && times[2] - times[0] < 1550, `first retry after ${times[2] - times[0]} ms`);
+  assert.equal(times[3] - times[2], 3000);
+  assert.equal(times[4] - times[3], 6000);
+  assert.equal(timersRig.nodes('ws-math-inplace').length, 1);
+  timersRig.overlay.dispose();
+  // A hidden page neither fetches nor paints; it catches up when shown.
+  const doc = createFakeDocument({ visibilityState: 'hidden' });
+  const hiddenRig = overlayRig(ctx, { screen, messages: [message], document: doc });
+  await hiddenRig.settle(5000);
+  assert.equal(hiddenRig.calls.length, 0);
+  doc.visibilityState = 'visible';
+  doc.dispatch('visibilitychange');
+  await hiddenRig.settle();
+  assert.equal(hiddenRig.calls.length, 1);
+  assert.equal(hiddenRig.nodes('ws-math-inplace').length, 1);
+  hiddenRig.overlay.dispose();
+});
+
+test('terminal math overlay: a typesetter that is still loading is retried, and a press during a fetch keeps the layer away', async (t) => {
+  const ctx = loadVendoredMath();
+  if (!ctx) { t.skip('vendor/dist not synced'); return; }
+  const message = 'The quantity $a_1 + b_1$ is the first pair here.';
+  let ready = false;
+  let release = null;
+  const rig = overlayRig(ctx, {
+    screen: 'The quantity $a_1 + b_1$ is the first pair here.\n',
+    messages: [message],
+    typeset: (tex, display, target) => {
+      if (!ready) throw new Error('KaTeX is not loaded');
+      target.getBoundingClientRect = () => ({ width: 40, height: 12 });
+    },
+    fetchSources: (since) => new Promise((resolve) => {
+      release = () => resolve({ session: true, stamp: 's', unchanged: false, messages: [message] });
+      if (since === '') release();
+    }),
+  });
+  await rig.settle();
+  assert.equal(rig.nodes('ws-math-mark').length, 1, 'not loaded yet: marked, not remembered as broken');
+  ready = true;
+  rig.overlay.refresh();
+  await rig.settle(0);
+  // The refresh is waiting on the transcript; a press starts meanwhile.
+  rig.element.dispatch('pointerdown', { button: 0, clientX: 10, clientY: 10, pointerType: 'mouse' });
+  release();
+  await rig.settle(0);
+  assert.equal(rig.held(), true, 'the fetch finishing does not show the layer under a held button');
+  rig.doc.dispatch('pointerup', { clientX: 10, clientY: 10, detail: 1 });
+  await rig.settle(160);
+  assert.equal(rig.held(), false);
+  assert.equal(rig.nodes('ws-math-inplace').length, 1);
+  rig.overlay.dispose();
+});
+
+test('terminal math overlay: the hover card touches its formula, survives crossing to it, keeps focus and stays on screen', async (t) => {
+  const ctx = loadVendoredMath();
+  if (!ctx) { t.skip('vendor/dist not synced'); return; }
+  const message = 'The quantity $a_1 + b_1$ is the first pair here.';
+  const rig = overlayRig(ctx, {
+    screen: 'The quantity $a_1 + b_1$ is the first pair here.\n\n\n',
+    messages: [message],
+    window: { matchMedia: (q) => ({ matches: q === '(any-pointer: fine)' }), innerWidth: 650, innerHeight: 900 },
+  });
+  await rig.settle();
+  rig.element.dispatch('mousemove', { clientX: 80, clientY: 6 });
+  rig.timers.advance(260);
+  const card = rig.doc.querySelector('.ws-math-pop');
+  assert.ok(card);
+  assert.equal(card.style.top, '13px', 'starts right under the formula row');
+  // The fake card is 600 px wide: in a 650 px viewport it moves left from x=78 to 650-600-4.
+  assert.equal(card.style.left, '46px', 'clamped inside the viewport');
+  // Crossing other cells towards the card does not drop it at once; entering it keeps it.
+  rig.element.dispatch('mousemove', { clientX: 10, clientY: 20 });
+  rig.timers.advance(100);
+  card.dispatch('mouseenter');
+  rig.timers.advance(400);
+  assert.ok(rig.doc.querySelector('.ws-math-pop'));
+  const copyButton = card.querySelector('.ws-math-pop-copy');
+  assert.equal(copyButton.dispatch('mousedown').defaultPrevented, true, 'the copy button does not take focus');
+  // Leaving to a plain cell drops it after the grace time.
+  card.dispatch('mouseleave', { relatedTarget: rig.element });
+  rig.timers.advance(300);
+  assert.equal(rig.doc.querySelector('.ws-math-pop'), null);
+  rig.overlay.dispose();
 });
 
 import { createSizeFlipGuard, healSplitBase } from '../terminal/fit-guard.js';

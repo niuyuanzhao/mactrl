@@ -27,8 +27,10 @@ from tornado.netutil import bind_sockets
 from tornado.websocket import websocket_connect
 
 from mpcore.cache import ArtifactCache, WorkPool
+from mpcore.fs import PassiveStat
 from mpcore.process import ProcessResult
 from mpworkspace import __main__ as main_mod
+from mpworkspace import tmux_ops as tmux_ops_mod
 from mpworkspace.app import close_workspace_app, create_workspace_app
 from mpworkspace.auth import (
     SessionAuth,
@@ -910,6 +912,113 @@ def test_term_file_route_resolves_pane_relative_links_in_legacy_shape(tmp_path: 
     assert status == 403 and found["detail"]
     status, found = ops.resolve_term_link({"url": "ftp://example.invalid/a.pdf"})
     assert status == 403 and found["detail"]
+
+
+def _assistant_line(text: str, *, sidechain: bool = False) -> str:
+    return json.dumps({"type": "assistant", "isSidechain": sidechain,
+                       "message": {"content": [{"type": "text", "text": text}]}}) + "\n"
+
+
+def _math_reply(stamp: str, messages: list[str], *, session: bool = True, sid: str = _UUID,
+                unchanged: bool = False) -> dict:
+    return {"session": session, "sid": sid, "stamp": stamp, "unchanged": unchanged, "messages": messages}
+
+
+def _file_stamp(path: Path) -> str:
+    st = path.stat()
+    return f"{st.st_size}-{st.st_mtime_ns}"
+
+
+def _refuse_read(*_args, **_kwargs):
+    raise AssertionError("an unchanged transcript must not be read")
+
+
+def test_term_math_stamp_answers_unchanged_without_reading(tmp_path: Path, monkeypatch) -> None:
+    config = _make_config(tmp_path, claude_select=sys.executable)
+    projects = _sessions_fixture(tmp_path, config.docs_root)
+    transcript = next(projects.glob(f"*/{_UUID}.jsonl"))
+    with transcript.open("a", encoding="utf-8") as handle:
+        handle.write(_assistant_line("first $x$") + _assistant_line("aside", sidechain=True))
+    ops = TmuxWorkspaceOps(config, TerminalService(config), runner=lambda argv: _proc_ok(argv), sessions_root=projects)
+    pane_sid = {"value": _UUID}
+    ops.pane_fields = lambda pid, *formats: [pane_sid["value"]]  # the pane's @sid comes from tmux in production
+
+    # No `since`: today's reply plus the stamp; the stamp is stable while the file is unchanged.
+    first = ops.term_math_source()
+    assert first == _math_reply(_file_stamp(transcript), ["first $x$"])
+    assert ops.term_math_source() == first
+    assert ops.term_math_source(transcript) == first
+
+    real_read = tmux_ops_mod.read_tail_lines
+    monkeypatch.setattr(tmux_ops_mod, "read_tail_lines", _refuse_read)
+    with pytest.raises(AssertionError):
+        ops.term_math_source(since="0-0")  # control: a stale stamp really reaches the refused read
+    unchanged = _math_reply(first["stamp"], [], unchanged=True)
+    assert ops.term_math_source(since=first["stamp"]) == unchanged
+    assert ops.term_math_source(transcript, since=first["stamp"]) == unchanged
+    monkeypatch.setattr(tmux_ops_mod, "read_tail_lines", real_read)
+
+    # An append changes the stamp; the old stamp gets the full messages and the new stamp.
+    with transcript.open("a", encoding="utf-8") as handle:
+        handle.write(_assistant_line("second $$y$$"))
+    fresh = _math_reply(_file_stamp(transcript), ["first $x$", "second $$y$$"])
+    assert fresh["stamp"] != first["stamp"]
+    assert ops.term_math_source(since=first["stamp"]) == fresh
+    assert ops.term_math_source(transcript, since=first["stamp"]) == fresh
+
+    # No session, a missing file or an iCloud-dataless file: stamp "" and never "unchanged".
+    pane_sid["value"] = ""
+    assert ops.term_math_source() == _math_reply("", [], session=False, sid="")
+    assert ops.term_math_source(since="") == _math_reply("", [], session=False, sid="")
+    assert ops.term_math_source(since=fresh["stamp"]) == _math_reply("", [], session=False, sid="")
+    missing = transcript.with_name("00000000-0000-0000-0000-000000000000.jsonl")
+    assert ops.term_math_source(missing, since="") == _math_reply("", [], sid=missing.stem)
+    st = transcript.stat()
+    dataless = PassiveStat(status="dataless", size=st.st_size, mtime_ns=st.st_mtime_ns, ino=st.st_ino,
+                           is_dir=False, flags=0)
+    monkeypatch.setattr(tmux_ops_mod, "stat_passive", lambda _path: dataless)
+    monkeypatch.setattr(tmux_ops_mod, "read_tail_lines", _refuse_read)
+    assert ops.term_math_source(transcript, since=fresh["stamp"]) == _math_reply("", [])
+
+
+def test_term_math_route_validates_since_and_returns_stamp(tmp_path: Path, monkeypatch) -> None:
+    config = _make_config(tmp_path, claude_select=sys.executable)
+    projects = _sessions_fixture(tmp_path, config.docs_root)
+    transcript = next(projects.glob(f"*/{_UUID}.jsonl"))
+    transcript.write_text(_assistant_line("$a$"), encoding="utf-8")
+    rel = str(transcript.relative_to(projects))
+    ops = TmuxWorkspaceOps(config, TerminalService(config), runner=lambda argv: _proc_ok(argv), sessions_root=projects)
+    ops.pane_fields = lambda pid, *formats: [_UUID]
+    stamp = _file_stamp(transcript)
+
+    async def run() -> None:
+        async with _Serve(create_workspace_app(config, tmux_ops=ops)) as base:
+            post = {"Content-Type": "application/json", **_FETCH}
+
+            async def math(body: bytes) -> tuple[int, object]:
+                reply = await _fetch(base + "/api/term/math", method="POST", headers=post, body=body)
+                return reply.code, json.loads(reply.body) if reply.code == 200 else None
+
+            full = _math_reply(stamp, ["$a$"])
+            assert await math(b"") == (200, full)  # the existing preview sends no body
+            assert await math(json.dumps({"since": None}).encode()) == (200, full)
+            assert await math(json.dumps({"since": "0-0"}).encode()) == (200, full)
+            assert await math(json.dumps({"since": "x" * 128}).encode()) == (200, full)
+            assert await math(json.dumps({"transcript_path": rel}).encode()) == (200, full)
+            for bad in (5, True, ["x"], {"s": 1}, "x" * 129):
+                assert (await math(json.dumps({"since": bad}).encode()))[0] == 400, bad
+
+            monkeypatch.setattr(tmux_ops_mod, "read_tail_lines", _refuse_read)
+            assert await math(json.dumps({"since": "0-0"}).encode()) == (500, None)  # control: the guard bites
+            unchanged = _math_reply(stamp, [], unchanged=True)
+            assert await math(json.dumps({"since": stamp}).encode()) == (200, unchanged)
+            assert await math(json.dumps({"since": stamp, "transcript_path": rel}).encode()) == (200, unchanged)
+
+            ops.pane_fields = lambda pid, *formats: [""]
+            assert await math(json.dumps({"since": stamp}).encode()) == (200, _math_reply("", [], session=False,
+                                                                                           sid=""))
+
+    asyncio.run(run())
 
 
 def test_sync_output_scanner_and_ws_frame_coalescing(tmp_path: Path) -> None:

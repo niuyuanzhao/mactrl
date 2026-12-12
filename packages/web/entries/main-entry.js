@@ -9,7 +9,8 @@ import { encodeResize, encodeStdin } from '../terminal/wire.js';
 import { createTerminalControls } from '../terminal/controls.js';
 import { createTmuxPoller } from '../terminal/tmux-poller.js';
 import { attachTerminalLinks, openExternal, openTerminalLink } from '../terminal/links.js';
-import { createMathExtractor, createMathPreview, readTerminalSnapshot } from '../terminal/math-preview.js';
+import { TERM_MATH_MACROS, createMathExtractor, createMathPreview, readTerminalSnapshot } from '../terminal/math-preview.js';
+import { MATH_INPLACE_MODES, createMathOverlay } from '../terminal/math-overlay.js';
 import {
   createExplainRequestDeduper, createShellBanners, createUpdateChecker, sendExitReport, showUpdateBar,
   snapshotExitLayout, startExitReporter,
@@ -2016,8 +2017,64 @@ export async function createWorkspaceShell({
   }
 
   const COPY_FRESH_MS = 10 * 60 * 1000;
+  const MATH_INPLACE_KEY = 'ws.mathInplace';
   let lastTerminalCopy = null;
   let mathPreview = null;
+  let mathOverlay = null;
+  let sharedMathExtractor = null;
+
+  // One extractor (and source cache) for the preview and the overlay, once the parsers are loaded.
+  function mathExtractor() {
+    if (sharedMathExtractor) return sharedMathExtractor;
+    if (typeof win?.markdownit !== 'function' || !win?.MathSplit) return null;
+    sharedMathExtractor = createMathExtractor({ markdownIt: win.markdownit, mathSplit: win.MathSplit });
+    return sharedMathExtractor;
+  }
+
+  function typesetMath(tex, display, target) {
+    const renderMath = activeRenderers?.documentRenderer?.renderMath;
+    const sanitize = activeRenderers?.sanitizeHtmlMarkup;
+    if (typeof renderMath !== 'function' || typeof sanitize !== 'function') throw new Error('KaTeX is not loaded');
+    const clean = sanitize(renderMath(tex, { displayMode: display, macros: TERM_MATH_MACROS }), { document: doc });
+    if (typeof clean !== 'string') throw new Error('Sanitizer rejected the formula markup');
+    target.innerHTML = clean;
+  }
+
+  async function copyText(text) {
+    if (typeof win?.navigator?.clipboard?.writeText !== 'function') throw new Error('Clipboard unavailable');
+    await win.navigator.clipboard.writeText(text);
+  }
+
+  function mathInplaceMode() {
+    const saved = readLayoutPreference(MATH_INPLACE_KEY);
+    return MATH_INPLACE_MODES.includes(saved) ? saved : 'render';
+  }
+
+  function setMathInplaceMode(mode) {
+    if (!MATH_INPLACE_MODES.includes(mode)) return;
+    saveLayoutPreference(MATH_INPLACE_KEY, mode);
+    mathOverlay?.setMode(mode);
+  }
+
+  function mountMathOverlay(term) {
+    if (!term || mathOverlay) return;
+    mathOverlay = createMathOverlay({
+      term,
+      document: doc,
+      window: win,
+      getExtractor: mathExtractor,
+      fetchSources: async (since) => {
+        const res = await api.postJson('/api/term/math', since ? { since } : {});
+        return res.ok ? res.data : null;
+      },
+      typeset: typesetMath,
+      copy: copyText,
+      mode: mathInplaceMode(),
+    });
+    cleanups.push(() => { mathOverlay?.dispose(); mathOverlay = null; });
+    // The parsers and KaTeX load after the terminal: draw again once they are in.
+    Promise.resolve(activeRenderers?.documentsReady).then(() => mathOverlay?.refresh());
+  }
 
   async function askFromTerminalSelection() {
     const explainer = mountedViews.get('explainer');
@@ -2041,11 +2098,9 @@ export async function createWorkspaceShell({
   function openMathPreview() {
     const view = terminalControls.target === 'sys' ? sysTermView : mainTermView;
     if (!mathPreview) {
-      const renderMath = activeRenderers?.documentRenderer?.renderMath;
-      const sanitize = activeRenderers?.sanitizeHtmlMarkup;
       mathPreview = createMathPreview({
         document: doc,
-        extractor: createMathExtractor({ markdownIt: win?.markdownit, mathSplit: win?.MathSplit }),
+        extractor: mathExtractor() ?? createMathExtractor({ markdownIt: win?.markdownit, mathSplit: win?.MathSplit }),
         read: () => {
           const fresh = lastTerminalCopy && Date.now() - lastTerminalCopy.at <= COPY_FRESH_MS ? lastTerminalCopy.text : null;
           return readTerminalSnapshot((terminalControls.target === 'sys' ? sysTermView : mainTermView)?.xterm, fresh);
@@ -2054,17 +2109,10 @@ export async function createWorkspaceShell({
           const res = await api.postJson('/api/term/math', {});
           return res.ok && res.data?.session && Array.isArray(res.data.messages) ? res.data.messages : null;
         },
-        typeset: (tex, display, target) => {
-          if (typeof renderMath !== 'function' || typeof sanitize !== 'function') throw new Error('KaTeX is not loaded');
-          const clean = sanitize(renderMath(tex, { displayMode: display }), { document: doc });
-          if (typeof clean !== 'string') throw new Error('Sanitizer rejected the formula markup');
-          target.innerHTML = clean;
-        },
-        copy: async (text) => {
-          if (typeof win?.navigator?.clipboard?.writeText !== 'function') throw new Error('Clipboard unavailable');
-          await win.navigator.clipboard.writeText(text);
-        },
+        typeset: typesetMath,
+        copy: copyText,
         beforeOpen: () => view?.xterm?.textarea?.blur?.(),
+        inplace: { get: () => mathOverlay?.mode ?? mathInplaceMode(), set: setMathInplaceMode },
       });
     }
     mathPreview.open();
@@ -2142,6 +2190,7 @@ export async function createWorkspaceShell({
         document: doc,
       });
       mountedViews.set('terminal-main', mainTermView);
+      if (!isDetachedSurface) mountMathOverlay(mainTermView.xterm);
       if (win && typeof win === 'object') {
         win.__wsTerminalDiag = () => ({
           main: mainTermView?.rendererInfo?.() ?? null,

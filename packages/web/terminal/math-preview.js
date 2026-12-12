@@ -24,8 +24,24 @@ const DELIMS = [
   { left: '$', right: '$', display: false },
 ];
 
+// Custom macros Claude answers use without defining them (P0 corpus: most KaTeX parse failures).
+export const TERM_MATH_MACROS = Object.freeze({
+  '\\tr': '\\operatorname{tr}',
+  '\\rank': '\\operatorname{rank}',
+  '\\adj': '\\operatorname{adj}',
+  '\\Real': '\\mathbb{R}',
+  '\\T': '\\mathsf{T}',
+  '\\calI': '\\mathcal{I}',
+  '\\bmat': '\\begin{bmatrix}#1\\end{bmatrix}',
+});
+
+const INPLACE_LABELS = Object.freeze({ render: '渲染', mark: '标记', off: '关' });
+const INPLACE_ORDER = Object.freeze(['render', 'mark', 'off']);
+
 const STRINGS = Object.freeze({
   dialog: '公式预览',
+  inplace: (mode) => `原地：${INPLACE_LABELS[mode] ?? INPLACE_LABELS.render}`,
+  inplaceTitle: '终端里原地显示公式：渲染 → 标记 → 关',
   smaller: '缩小公式字号',
   larger: '放大公式字号',
   reread: '重新读取终端',
@@ -55,7 +71,41 @@ export function renderedForm(src) {
   return String(src).replace(/\\([!-/:-@[-`{-~])/g, '$1');
 }
 
-const squash = (s) => String(s).replace(/\s+/g, '');
+// Claude Code draws box-drawing and block glyphs (table borders, the blockquote bar) into wrapped
+// formula rows; they are never TeX, so the matching form drops them together with whitespace.
+const DECOR_RE = /[\u2500-\u259f]/g;
+const DECOR_TEST = /[\u2500-\u259f]/;
+
+/** Matching form of screen or source text: no whitespace, no box-drawing or block glyphs. */
+export function squash(s) {
+  return String(s).replace(/\s+/g, '').replace(DECOR_RE, '');
+}
+
+/** True for a character the screen index skips (whitespace or a drawing glyph). */
+export function isScreenFiller(ch) {
+  return /\s/.test(ch) || DECOR_TEST.test(ch);
+}
+
+/** Markdown emphasis can eat `*` and `_` around formula pieces; this form compares without them. */
+export function emphasisFree(s) {
+  return String(s).replace(/[*_]/g, '');
+}
+
+/**
+ * Neighbourhood form of source text, used to tell a formula from copies of it elsewhere on screen
+ * (code, diffs, the input line): matching form without emphasis, code ticks or table pipes.
+ */
+export function contextForm(s) {
+  return emphasisFree(squash(renderedForm(s))).replace(/[`|]/g, '');
+}
+
+const CONTEXT_CHARS = 3; // displayed characters compared on each side of a formula
+const CHUNK_CHARS = 10; // a prose piece this long proves its message is on screen
+const CHUNK_LETTERS = 5;
+const LINE_MARK_RE = /^\s*(?:(?:[-*+]|\d+[.)]|#{1,6}|>)\s+)+/;
+const FENCE_MARK_RE = /^\s*(?:`{3,}|~{3,})/;
+const LETTER_RE = /\p{L}/gu;
+const INLINE_CODE_RE = /(`+)[^\n]*?\1/g;
 
 /** Formula extraction over a pluggable markdown-it factory and KaTeX splitter. */
 export function createMathExtractor({ markdownIt, mathSplit }) {
@@ -171,8 +221,11 @@ export function createMathExtractor({ markdownIt, mathSplit }) {
       sourceCache.set(md, entry);
       return entry;
     }
-    const keyed = extract(md, false).items.map((it) => ({ it, key: squash(renderedForm(it.source)) }));
-    entry = { keyed, prose: null };
+    const keyed = extract(md, false).items.map((it) => {
+      const key = squash(renderedForm(it.source));
+      return { it, key, loose: emphasisFree(key) };
+    });
+    entry = { keyed, prose: null, code: null, layout: null };
     if (sourceCache.size >= SOURCE_CACHE_MAX) sourceCache.delete(sourceCache.keys().next().value);
     sourceCache.set(md, entry);
     return entry;
@@ -182,23 +235,154 @@ export function createMathExtractor({ markdownIt, mathSplit }) {
     .replace(/^\s*(?:[-*+]|\d+[.)]|#{1,6}|>)\s+/, '').replace(/\*\*|__|`/g, ''))))
     .filter((k) => k.length >= 16);
 
+  // Inline code and fenced blocks reach the screen verbatim (markers removed): TeX shown there is
+  // code, not a formula, and must not be typeset from the screen.
+  function codeText(md) {
+    const parts = [];
+    const walk = (tokens) => {
+      for (const token of tokens) {
+        if (token.type === 'code_inline' || token.type === 'fence' || token.type === 'code_block') parts.push(token.content);
+        if (token.children) walk(token.children);
+      }
+    };
+    try {
+      walk(engine().parse(String(md).slice(0, MAX_TEXT), {}));
+    } catch {
+      return '';
+    }
+    return squash(parts.join('\n'));
+  }
+
+  // Where each formula sits in its message, and which prose proves the message is on screen. Code
+  // (fences and inline code) is masked first, so a TeX sample in code never anchors a formula.
+  function sourceLayout(md, keyed) {
+    const src = String(md).slice(0, MAX_TEXT).replace(/\r\n?/g, '\n');
+    const skip = new Uint8Array(src.length); // 1 = code, 2 = formula
+    try {
+      const starts = [0];
+      for (let i = 0; i < src.length; i++) if (src[i] === '\n') starts.push(i + 1);
+      for (const block of engine().parse(src, {})) {
+        if (block.type !== 'fence' || !block.map) continue;
+        skip.fill(1, starts[block.map[0]], starts[block.map[1]] ?? src.length);
+      }
+    } catch {}
+    for (const m of src.matchAll(INLINE_CODE_RE)) {
+      if (!skip[m.index]) skip.fill(1, m.index, m.index + m[0].length);
+    }
+    let masked = '';
+    for (let i = 0; i < src.length; i++) masked += skip[i] && src[i] !== '\n' ? ' ' : src[i];
+    let cursor = 0;
+    const contexts = keyed.map((k) => {
+      const at = masked.indexOf(k.it.source, cursor);
+      if (at < 0) return null;
+      cursor = at + k.it.source.length;
+      skip.fill(2, at, cursor);
+      return { before: contextBefore(src, at), after: contextAfter(src, cursor) };
+    });
+    // Prose pieces never span code or a formula: on screen those sit between them.
+    const chunks = [];
+    let piece = '';
+    const flush = () => {
+      const c = contextForm(piece.replace(LINE_MARK_RE, ''));
+      for (let i = 0; i + CHUNK_CHARS <= c.length; i += CHUNK_CHARS) {
+        const chunk = c.slice(i, i + CHUNK_CHARS);
+        if ((chunk.match(LETTER_RE) || []).length >= CHUNK_LETTERS) chunks.push(chunk);
+      }
+      piece = '';
+    };
+    for (let i = 0; i < src.length; i++) {
+      if (skip[i] || src[i] === '\n') flush();
+      else piece += src[i];
+    }
+    flush();
+    return { contexts, chunks };
+  }
+
+  function contextBefore(src, pos) {
+    let lineStart = pos > 0 ? src.lastIndexOf('\n', pos - 1) + 1 : 0;
+    let text = src.slice(lineStart, pos).replace(LINE_MARK_RE, '');
+    for (let hops = 0; hops <= 3; hops++) {
+      const c = contextForm(text);
+      if (c) return c.slice(-CONTEXT_CHARS);
+      if (lineStart === 0) return '';
+      const prevEnd = lineStart - 1;
+      lineStart = prevEnd > 0 ? src.lastIndexOf('\n', prevEnd - 1) + 1 : 0;
+      const line = src.slice(lineStart, prevEnd);
+      text = FENCE_MARK_RE.test(line) ? '' : line.replace(LINE_MARK_RE, '');
+    }
+    return '';
+  }
+
+  function contextAfter(src, pos) {
+    let lineEnd = src.indexOf('\n', pos);
+    if (lineEnd < 0) lineEnd = src.length;
+    let text = src.slice(pos, lineEnd);
+    for (let hops = 0; hops <= 3; hops++) {
+      const c = contextForm(text);
+      if (c) return c.slice(0, CONTEXT_CHARS);
+      if (lineEnd >= src.length) return '';
+      const nextStart = lineEnd + 1;
+      lineEnd = src.indexOf('\n', nextStart);
+      if (lineEnd < 0) lineEnd = src.length;
+      const line = src.slice(nextStart, lineEnd);
+      text = FENCE_MARK_RE.test(line) ? '' : line.replace(LINE_MARK_RE, '');
+    }
+    return '';
+  }
+
+  /**
+   * Cached formula keys of one assistant message: {keyed:[{it,key,loose}], prose(), code(),
+   * contexts() (per keyed formula: {before, after} displayed neighbours, or null), chunks() (prose
+   * pieces outside code and formulas)}.
+   */
+  function sourceEntry(md) {
+    const entry = cachedSourceExtract(md);
+    const layout = () => (entry.layout ??= sourceLayout(md, entry.keyed));
+    return {
+      keyed: entry.keyed,
+      prose: () => (entry.prose ??= proseKeys(md)),
+      code: () => (entry.code ??= codeText(md)),
+      contexts: () => layout().contexts,
+      chunks: () => layout().chunks,
+    };
+  }
+
+  /** True when the message is visibly on the screen: one long formula key or one prose line matches. */
+  function messageShown(entry, hay) {
+    if (entry.keyed.some((k) => k.key.length >= 8 && hay.includes(k.key))) return true;
+    return entry.prose().some((k) => hay.includes(k));
+  }
+
+  /**
+   * Stricter proof for drawing over the screen: a piece of the message's own prose is visible
+   * (`looseHay` is the screen without emphasis marks, ticks, pipes or bullets). A formula key alone
+   * is not enough, since the same TeX shows up in diffs, files and the input line. Messages without
+   * prose fall back to messageShown.
+   */
+  function messageOnScreen(entry, hay, looseHay) {
+    const chunks = entry.chunks();
+    if (!chunks.length) return messageShown(entry, hay);
+    return chunks.some((c) => looseHay.includes(c));
+  }
+
   function fromSource(messages, text, selected) {
     const hay = squash(text);
     const found = new Map();
     if (!hay || !Array.isArray(messages)) return [];
+    let looseHay = null;
     for (const md of messages) {
       if (typeof md !== 'string' || !md || !MATH_CAND_RE.test(md)) continue;
-      const entry = cachedSourceExtract(md);
+      const entry = sourceEntry(md);
       if (!entry.keyed.length) continue;
-      let shown = selected || entry.keyed.some((k) => k.key.length >= 8 && hay.includes(k.key));
-      if (!shown) {
-        if (!entry.prose) entry.prose = proseKeys(md);
-        shown = entry.prose.some((k) => hay.includes(k));
-      }
-      if (!shown) continue;
+      if (!selected && !messageShown(entry, hay)) continue;
       for (const k of entry.keyed) {
         if (!k.key || (selected && k.key.length < 4 && k.key !== hay)) continue;
-        const idx = hay.indexOf(k.key);
+        let idx = hay.indexOf(k.key);
+        // Markdown emphasis may have eaten `*`/`_`: compare both sides without them.
+        if (idx < 0 && k.loose !== k.key && k.loose.length >= 4) {
+          looseHay ??= emphasisFree(hay);
+          idx = looseHay.indexOf(k.loose);
+        }
         const id = (k.it.display ? 'D' : 'I') + k.it.source;
         if (idx >= 0 && !found.has(id)) found.set(id, { ...k.it, key: k.key, at: idx });
       }
@@ -206,18 +390,34 @@ export function createMathExtractor({ markdownIt, mathSplit }) {
     return [...found.values()].sort((a, b) => a.at - b.at);
   }
 
+  // A screen-only formula is dropped when the session source explains it: it is a source formula
+  // whose `*`/`_` Markdown emphasis ate, it carries drawing glyphs from a wrapped table or quote,
+  // or it sits inside a message's inline code or code fence.
+  function screenExtras(screenItems, sources, srcItems) {
+    const keys = srcItems.map((x) => x.key);
+    const entries = Array.isArray(sources)
+      ? sources.filter((md) => typeof md === 'string' && md).map((md) => sourceEntry(md))
+      : [];
+    const loose = entries.flatMap((e) => e.keyed.map((k) => k.loose)).filter((k) => k.length >= 4);
+    return screenItems.filter((it) => {
+      const k = squash(it.source);
+      if (keys.some((key) => key.includes(k))) return false;
+      if (!entries.length) return true;
+      if (DECOR_TEST.test(it.source)) return false;
+      const lk = emphasisFree(k);
+      if (loose.some((key) => key === lk || (lk.length >= 4 && key.includes(lk)))) return false;
+      return !entries.some((e) => e.code().includes(k));
+    });
+  }
+
   function collect(snap) {
     const src = snap.sources ? fromSource(snap.sources, snap.text, snap.selected) : [];
     const screen = extract(snap.text, snap.selected && !src.length);
-    const keys = src.map((x) => x.key);
-    const extra = screen.items.filter((it) => {
-      const k = squash(it.source);
-      return !keys.some((key) => key.includes(k));
-    });
+    const extra = screenExtras(screen.items, snap.sources, src);
     return { items: [...src, ...extra], fromSource: src.length, limited: screen.limited, error: screen.error };
   }
 
-  return { extract, fromSource, collect };
+  return { extract, fromSource, collect, sourceEntry, messageShown, messageOnScreen };
 }
 
 /** Snapshot the selection, a fresh OSC 52 copy, or the visible screen (joining wrapped lines). */
@@ -261,6 +461,7 @@ export function createMathPreview({
   typeset,
   copy,
   beforeOpen = null,
+  inplace = null,
   setTimer = (fn, ms) => setTimeout(fn, ms),
 }) {
   let root = null;
@@ -394,7 +595,22 @@ export function createMathPreview({
       size = Math.max(16, Math.min(36, size + d));
       body.style.fontSize = `${size}px`;
     };
-    top.append(label,
+    const extras = [];
+    if (inplace && typeof inplace.get === 'function' && typeof inplace.set === 'function') {
+      // Cycle the terminal's in-place mode: render -> mark -> off.
+      // The accessible name carries the current mode as well as what the button does.
+      const label = () => `${STRINGS.inplace(inplace.get())}（${STRINGS.inplaceTitle}）`;
+      const modeBtn = button(STRINGS.inplace(inplace.get()), STRINGS.inplaceTitle, () => {
+        const next = INPLACE_ORDER[(INPLACE_ORDER.indexOf(inplace.get()) + 1) % INPLACE_ORDER.length];
+        inplace.set(next);
+        modeBtn.textContent = STRINGS.inplace(inplace.get());
+        modeBtn.setAttribute('aria-label', label());
+      });
+      modeBtn.setAttribute('aria-label', label());
+      modeBtn.classList.add('ws-math-inplace-mode');
+      extras.push(modeBtn);
+    }
+    top.append(label, ...extras,
       button('−', STRINGS.smaller, () => resize(-2)),
       button('＋', STRINGS.larger, () => resize(2)),
       button('↻', STRINGS.reread, () => { snapshot = read(); loadSources(snapshot); paint(); }),

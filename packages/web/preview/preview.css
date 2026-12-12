@@ -457,6 +457,7 @@ body.pop:has([data-role="reading-hold"]) .ws-preview-bar {
 :is(#pvstrip, #pvstrip-menu, #pvmenu) .ws-open-row {
   --pv-open-h: var(--ctl-sm-h); --pv-open-r: var(--ctl-sm-r);
   min-width: 0;
+  align-items: stretch;
   background: #2f3136;
   border-radius: var(--pv-open-r);
 }
@@ -479,6 +480,8 @@ body.pop:has([data-role="reading-hold"]) .ws-preview-bar {
   min-height: var(--pv-open-h); border-radius: var(--pv-open-r); border: 0;
   background: transparent; color: inherit;
 }
+/* The name and the close button are two rounded blocks of the full row height, a wide one and a
+   narrow one; each lights up on its own when hovered. */
 :is(#pvstrip, #pvstrip-menu, #pvmenu) .ws-open-row button:hover {
   background: color-mix(in srgb, currentColor 10%, transparent);
 }
@@ -498,7 +501,7 @@ body.pop:has([data-role="reading-hold"]) .ws-preview-bar {
 #pvstrip .ws-menu-sub:not(.pv-tag) { display: none; }
 :is(#pvstrip-menu, #pvmenu) .ws-menu-sub:not(.pv-tag) { grid-column: 1 / -1; }
 :is(#pvstrip, #pvstrip-menu, #pvmenu) [data-action="close-open-file"] {
-  flex: none; min-width: var(--pv-open-h); height: var(--pv-open-h); border-color: transparent;
+  flex: none; min-width: var(--pv-open-h); height: auto; border-color: transparent;
 }
 
 /* File names yield space to metadata and the separate download target. */

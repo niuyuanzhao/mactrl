@@ -127,13 +127,14 @@ def test_edge_layout_studio_drag_preview_revert_save_and_ssr_reload(edge_workspa
         assert reverted_geo["filesX"] < reverted_geo["termX"] < reverted_geo["previewX"], reverted_geo
         assert reverted_geo["filesLeftOfTerm"] is True, reverted_geo
 
-        # Reopen Studio, move preview next to files + both swap + sys_shell_side=left, and SAVE to workspace-ui.yaml!
+        # Reopen Studio, move preview next to files + both swap + default dock left, and SAVE to workspace-ui.yaml!
         page.locator("#layout-studio-btn").click()
         expect(studio).to_be_visible(timeout=5000)
         move_preview_left.click()
         move_preview_left.click()
         studio.locator("[data-swap='both']").click()
-        studio.locator("[data-sys-side='left']").click()
+        expect(studio.locator("[data-sys-side]")).to_have_count(0)
+        studio.locator("[data-sys-default-dock='left']").click()
         studio.locator("[data-action='save']").click()
         expect(studio).to_be_hidden(timeout=5000)
 
@@ -142,7 +143,8 @@ def test_edge_layout_studio_drag_preview_revert_save_and_ssr_reload(edge_workspa
         saved_yaml = yaml.safe_load(prefs_path.read_text(encoding="utf-8"))
         assert saved_yaml["layout"]["main_order"] == ["files", "preview", "term", "explain"]
         assert saved_yaml["layout"]["both_order"] == ["translation", "original"]
-        assert saved_yaml["layout"]["sys_shell_side"] == "left"
+        assert saved_yaml["layout"]["sys_shell_dock"] == "left"
+        assert "sys_shell_side" not in saved_yaml["layout"]
 
         # Full page reload boots directly into saved SSR layout (zero FOUC / persistent across reloads)!
         page.reload()
@@ -191,8 +193,13 @@ def test_edge_independent_shell_one_click_dock_bottom_right_left_and_config(edge
         assert abs(b_bottom["sLeft"] - b_bottom["mLeft"]) <= 2, b_bottom
         assert b_bottom["orient"] == "horizontal" and b_bottom["cursor"] == "row-resize", b_bottom
 
-        # Clicking the already-active bottom button throws straight to default side (right)!
+        # Clicking the already-active bottom button keeps it at the bottom; each side has its own button.
         page.locator("#systermdock-group [data-sys-dock='bottom']").click()
+        b_still = boxes()
+        assert b_still["sTop"] > b_still["mTop"] + 50, b_still
+        assert abs(b_still["sLeft"] - b_still["mLeft"]) <= 2, b_still
+
+        page.locator("#systermdock-group [data-sys-dock='right']").click()
         b_right = boxes()
         assert b_right["sLeft"] > b_right["mLeft"] + 50, b_right
         assert abs(b_right["sTop"] - b_right["mTop"]) <= 2, b_right

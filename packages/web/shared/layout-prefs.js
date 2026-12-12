@@ -13,7 +13,6 @@ export const MAIN_PANES = Object.freeze(['files', 'term', 'explain', 'preview'])
 export const POP_PANES = Object.freeze(['files', 'preview']);
 export const BOTH_PANES = Object.freeze(['original', 'translation']);
 export const SYS_SHELL_DOCKS = Object.freeze(['bottom', 'right', 'left']);
-export const SYS_SHELL_SIDES = Object.freeze(['right', 'left']);
 
 export const PANE_META = deepFreeze({
   files: { id: 'files', label: '文件', short: '文件树与会话', resizable: true, toggleable: true },
@@ -32,7 +31,6 @@ export const DEFAULT_UI_PREFS = deepFreeze({
     both_order: ['original', 'translation'],
     mobile_tab_order: 'follow',
     sys_shell_dock: 'bottom',
-    sys_shell_side: 'right',
     default_open: {
       files: true,
       explain: false,
@@ -113,9 +111,6 @@ export function normalizeUiPrefs(raw) {
   const sysShellDock = typeof layout.sys_shell_dock === 'string' && SYS_SHELL_DOCKS.includes(layout.sys_shell_dock)
     ? layout.sys_shell_dock
     : 'bottom';
-  const sysShellSide = typeof layout.sys_shell_side === 'string' && SYS_SHELL_SIDES.includes(layout.sys_shell_side)
-    ? layout.sys_shell_side
-    : 'right';
 
   return {
     schema_version: 1,
@@ -125,7 +120,6 @@ export function normalizeUiPrefs(raw) {
       both_order: normalizeOrder(layout.both_order, BOTH_PANES),
       mobile_tab_order: mobileTabOrder,
       sys_shell_dock: sysShellDock,
-      sys_shell_side: sysShellSide,
       default_open: {
         files: typeof rawOpen.files === 'boolean' ? rawOpen.files : defaultOpen.files,
         explain: typeof rawOpen.explain === 'boolean' ? rawOpen.explain : defaultOpen.explain,
@@ -148,7 +142,6 @@ export function uiPrefsEqual(a, b) {
   if (!arraysEqual(na.layout.pop_order, nb.layout.pop_order)) return false;
   if (!arraysEqual(na.layout.both_order, nb.layout.both_order)) return false;
   if (na.layout.sys_shell_dock !== nb.layout.sys_shell_dock) return false;
-  if (na.layout.sys_shell_side !== nb.layout.sys_shell_side) return false;
   const ma = na.layout.mobile_tab_order;
   const mb = nb.layout.mobile_tab_order;
   if (ma === 'follow' || mb === 'follow') {
@@ -308,10 +301,7 @@ export function describeLayoutNotes(prefs) {
   );
 
   const dockNames = { bottom: '底部', right: '右侧', left: '左侧' };
-  const sideNames = { right: '右侧', left: '左侧' };
-  notes.push(
-    `独立 Shell：默认停靠${dockNames[normalized.layout.sys_shell_dock]}，一键切侧边优先落${sideNames[normalized.layout.sys_shell_side]}`,
-  );
+  notes.push(`独立 Shell：默认停靠${dockNames[normalized.layout.sys_shell_dock]}`);
 
   return notes;
 }

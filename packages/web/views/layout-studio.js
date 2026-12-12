@@ -337,28 +337,6 @@ export function createLayoutStudio(options = {}) {
   sysDockWrap.appendChild(sysDockBtns);
   sysGrid.appendChild(sysDockWrap);
 
-  const sysSideWrap = makeEl(doc, 'div', 'ls-sys-group');
-  sysSideWrap.appendChild(makeEl(doc, 'span', 'ls-subtitle', '一键侧边落位'));
-  const sysSideBtns = makeEl(doc, 'div', 'ls-seg');
-  const sysSideBtnMap = new Map();
-  for (const [val, tip] of [['left', '侧边优先左侧'], ['right', '侧边优先右侧']]) {
-    const b = makeButton(doc, '', 'ls-seg-btn ls-seg-icon', {
-      'data-sys-side': val,
-      title: tip,
-      'aria-label': tip,
-    });
-    b.appendChild(makeDockIcon(val));
-    listen(b, 'click', () => {
-      draft.layout.sys_shell_side = val;
-      setStatus('');
-      renderAll();
-    });
-    sysSideBtnMap.set(val, b);
-    sysSideBtns.appendChild(b);
-  }
-  sysSideWrap.appendChild(sysSideBtns);
-  sysGrid.appendChild(sysSideWrap);
-
   sysSection.appendChild(sysGrid);
   body.appendChild(sysSection);
 
@@ -707,11 +685,6 @@ export function createLayoutStudio(options = {}) {
   function renderSysShellPrefs() {
     for (const [val, btn] of sysDockBtnMap) {
       const on = draft.layout.sys_shell_dock === val;
-      btn.classList.toggle('is-active', on);
-      btn.setAttribute('aria-pressed', String(on));
-    }
-    for (const [val, btn] of sysSideBtnMap) {
-      const on = draft.layout.sys_shell_side === val;
       btn.classList.toggle('is-active', on);
       btn.setAttribute('aria-pressed', String(on));
     }

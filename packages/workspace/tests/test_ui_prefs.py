@@ -156,7 +156,7 @@ def test_normalize_ui_prefs_tolerant_recovers_partial_and_malformed() -> None:
             "both_order": ["translation", "original"],  # valid
             "mobile_tab_order": "invalid-mode",  # invalid -> "follow"
             "sys_shell_dock": "top",  # invalid -> "bottom"
-            "sys_shell_side": "left",  # valid
+            "sys_shell_side": "left",  # retired key -> dropped
             "default_open": {
                 "files": False,  # valid
                 "explain": "not-a-bool",  # invalid -> False
@@ -176,7 +176,6 @@ def test_normalize_ui_prefs_tolerant_recovers_partial_and_malformed() -> None:
             "both_order": ["translation", "original"],
             "mobile_tab_order": "follow",
             "sys_shell_dock": "bottom",
-            "sys_shell_side": "left",
             "default_open": {
                 "files": False,
                 "explain": False,
@@ -188,7 +187,7 @@ def test_normalize_ui_prefs_tolerant_recovers_partial_and_malformed() -> None:
     with pytest.raises(ValueError):
         normalize_ui_prefs({"layout": {"sys_shell_dock": "top"}}, strict=True)
     with pytest.raises(ValueError):
-        normalize_ui_prefs({"layout": {"sys_shell_side": "bottom"}}, strict=True)
+        normalize_ui_prefs({"layout": {"sys_shell_side": "left"}}, strict=True)
     assert tuple(DEFAULT_UI_PREFS["layout"]["main_order"]) == MAIN_PANES
     assert tuple(DEFAULT_UI_PREFS["layout"]["both_order"]) == BOTH_PANES
 

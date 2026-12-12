@@ -16,7 +16,6 @@ MAIN_PANES: tuple[str, ...] = ("files", "term", "explain", "preview")
 POP_PANES: tuple[str, ...] = ("files", "preview")
 BOTH_PANES: tuple[str, ...] = ("original", "translation")
 SYS_SHELL_DOCKS: tuple[str, ...] = ("bottom", "right", "left")
-SYS_SHELL_SIDES: tuple[str, ...] = ("right", "left")
 
 _TOP_LEVEL_KEYS = frozenset({"schema_version", "layout"})
 _LAYOUT_KEYS = frozenset({
@@ -25,7 +24,6 @@ _LAYOUT_KEYS = frozenset({
     "both_order",
     "mobile_tab_order",
     "sys_shell_dock",
-    "sys_shell_side",
     "default_open",
 })
 _DEFAULT_OPEN_KEYS = ("files", "explain", "preview", "pop_files")
@@ -41,7 +39,6 @@ DEFAULT_UI_PREFS: dict[str, Any] = {
         "both_order": ["original", "translation"],
         "mobile_tab_order": "follow",
         "sys_shell_dock": "bottom",
-        "sys_shell_side": "right",
         "default_open": {
             "files": True,
             "explain": False,
@@ -187,13 +184,6 @@ def normalize_ui_prefs(raw: Any, *, strict: bool = False) -> dict[str, Any]:
             sys_shell_dock = dock_val
         elif strict:
             raise ValueError(f"sys_shell_dock must be one of {list(SYS_SHELL_DOCKS)}.")
-    sys_shell_side = "right"
-    if "sys_shell_side" in raw_layout:
-        side_val = raw_layout["sys_shell_side"]
-        if isinstance(side_val, str) and side_val in SYS_SHELL_SIDES:
-            sys_shell_side = side_val
-        elif strict:
-            raise ValueError(f"sys_shell_side must be one of {list(SYS_SHELL_SIDES)}.")
     default_open = (
         _normalize_default_open(raw_layout["default_open"], strict=strict)
         if "default_open" in raw_layout
@@ -208,7 +198,6 @@ def normalize_ui_prefs(raw: Any, *, strict: bool = False) -> dict[str, Any]:
             "both_order": both_order,
             "mobile_tab_order": mobile_tab_order,
             "sys_shell_dock": sys_shell_dock,
-            "sys_shell_side": sys_shell_side,
             "default_open": default_open,
         },
     }

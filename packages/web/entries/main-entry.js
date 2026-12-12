@@ -915,7 +915,6 @@ export async function createWorkspaceShell({
           layout: {
             ...savedUiPrefs.layout,
             sys_shell_dock: sysShellDock,
-            ...(sysShellDock === 'left' || sysShellDock === 'right' ? { sys_shell_side: sysShellDock } : {}),
           },
         });
         void persistUiPrefs(nextPrefs, savedUiPrefsRev, { syncVisibility: false }).then((res) => {
@@ -927,11 +926,7 @@ export async function createWorkspaceShell({
       const btn = event.target?.closest?.('[data-sys-dock]');
       const target = btn?.getAttribute?.('data-sys-dock');
       if (!target) return;
-      if (target === 'bottom' && sysShellDock === 'bottom') {
-        setSysShellDock(activeUiPrefs.layout.sys_shell_side || 'right');
-      } else {
-        setSysShellDock(target);
-      }
+      setSysShellDock(target);
     });
     listen(query('layout-studio-btn'), 'click', () => {
       const studio = ensureLayoutStudio();

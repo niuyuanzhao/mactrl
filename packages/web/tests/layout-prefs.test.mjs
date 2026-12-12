@@ -206,7 +206,7 @@ test('normalizeUiPrefs recovers from malformed inputs and uiPrefsEqual checks de
       both_order: ['translation', 'extra'],
       mobile_tab_order: ['files', 'term'], // invalid (not full permutation) -> falls back to 'follow'
       sys_shell_dock: 'top', // invalid -> 'bottom'
-      sys_shell_side: 'left', // valid
+      sys_shell_side: 'left', // retired key -> dropped
       default_open: {
         files: 'yes', // non-boolean -> default true
         explain: true,
@@ -224,7 +224,6 @@ test('normalizeUiPrefs recovers from malformed inputs and uiPrefsEqual checks de
       both_order: ['translation', 'original'],
       mobile_tab_order: 'follow',
       sys_shell_dock: 'bottom',
-      sys_shell_side: 'left',
       default_open: {
         files: true,
         explain: true,
@@ -238,9 +237,9 @@ test('normalizeUiPrefs recovers from malformed inputs and uiPrefsEqual checks de
   const mutated = cloneUiPrefs(recovered);
   mutated.layout.default_open.explain = false;
   assert.equal(uiPrefsEqual(recovered, mutated), false);
-  const sideMutated = cloneUiPrefs(recovered);
-  sideMutated.layout.sys_shell_side = 'right';
-  assert.equal(uiPrefsEqual(recovered, sideMutated), false);
+  const dockMutated = cloneUiPrefs(recovered);
+  dockMutated.layout.sys_shell_dock = 'left';
+  assert.equal(uiPrefsEqual(recovered, dockMutated), false);
 
   // Notes reflect real layout properties
   const defaultNotes = describeLayoutNotes(DEFAULT_UI_PREFS);
@@ -249,7 +248,7 @@ test('normalizeUiPrefs recovers from malformed inputs and uiPrefsEqual checks de
   assert.ok(defaultNotes.some((n) => n.includes('延伸至终端顶栏')));
   assert.ok(defaultNotes.some((n) => n.includes('文件栏在左')));
   assert.ok(defaultNotes.some((n) => n.includes('原文在左')));
-  assert.ok(defaultNotes.some((n) => n.includes('默认停靠底部') && n.includes('优先落右侧')));
+  assert.ok(defaultNotes.some((n) => n === '独立 Shell：默认停靠底部'));
 
   const customNotes = describeLayoutNotes({
     layout: {
@@ -257,7 +256,6 @@ test('normalizeUiPrefs recovers from malformed inputs and uiPrefsEqual checks de
       pop_order: ['preview', 'files'],
       both_order: ['translation', 'original'],
       sys_shell_dock: 'right',
-      sys_shell_side: 'left',
       default_open: { files: true, preview: true, explain: false, pop_files: true },
     },
   });
@@ -265,7 +263,7 @@ test('normalizeUiPrefs recovers from malformed inputs and uiPrefsEqual checks de
   assert.ok(customNotes.some((n) => n.includes('保留在文件栏顶栏内')));
   assert.ok(customNotes.some((n) => n.includes('预览栏在左')));
   assert.ok(customNotes.some((n) => n.includes('译文在左')));
-  assert.ok(customNotes.some((n) => n.includes('默认停靠右侧') && n.includes('优先落左侧')));
+  assert.ok(customNotes.some((n) => n === '独立 Shell：默认停靠右侧'));
 });
 
 test('createLayoutStudio end-to-end state machine, isolated drag, preview, save, error handling, and dispose', async () => {

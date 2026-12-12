@@ -9,8 +9,8 @@ import { encodeResize, encodeStdin } from '../terminal/wire.js';
 import { createTerminalControls } from '../terminal/controls.js';
 import { createTmuxPoller } from '../terminal/tmux-poller.js';
 import { attachTerminalLinks, openExternal, openTerminalLink } from '../terminal/links.js';
-import { TERM_MATH_MACROS, createMathExtractor, createMathPreview, readTerminalSnapshot } from '../terminal/math-preview.js';
-import { MATH_INPLACE_MODES, createMathOverlay } from '../terminal/math-overlay.js';
+import { TERM_MATH_MACROS, createMathExtractor } from '../terminal/math-source.js';
+import { createMathOverlay } from '../terminal/math-overlay.js';
 import {
   createExplainRequestDeduper, createShellBanners, createUpdateChecker, sendExitReport, showUpdateBar,
   snapshotExitLayout, startExitReporter,
@@ -2017,13 +2017,11 @@ export async function createWorkspaceShell({
   }
 
   const COPY_FRESH_MS = 10 * 60 * 1000;
-  const MATH_INPLACE_KEY = 'ws.mathInplace';
   let lastTerminalCopy = null;
-  let mathPreview = null;
   let mathOverlay = null;
   let sharedMathExtractor = null;
 
-  // One extractor (and source cache) for the preview and the overlay, once the parsers are loaded.
+  // One extractor (and its source cache) for the overlay, once the parsers are loaded.
   function mathExtractor() {
     if (sharedMathExtractor) return sharedMathExtractor;
     if (typeof win?.markdownit !== 'function' || !win?.MathSplit) return null;
@@ -2045,17 +2043,6 @@ export async function createWorkspaceShell({
     await win.navigator.clipboard.writeText(text);
   }
 
-  function mathInplaceMode() {
-    const saved = readLayoutPreference(MATH_INPLACE_KEY);
-    return MATH_INPLACE_MODES.includes(saved) ? saved : 'render';
-  }
-
-  function setMathInplaceMode(mode) {
-    if (!MATH_INPLACE_MODES.includes(mode)) return;
-    saveLayoutPreference(MATH_INPLACE_KEY, mode);
-    mathOverlay?.setMode(mode);
-  }
-
   function mountMathOverlay(term) {
     if (!term || mathOverlay) return;
     mathOverlay = createMathOverlay({
@@ -2069,7 +2056,6 @@ export async function createWorkspaceShell({
       },
       typeset: typesetMath,
       copy: copyText,
-      mode: mathInplaceMode(),
     });
     cleanups.push(() => { mathOverlay?.dispose(); mathOverlay = null; });
     // The parsers and KaTeX load after the terminal: draw again once they are in.
@@ -2093,29 +2079,6 @@ export async function createWorkspaceShell({
     return explainer.sendContext({
       selected_text: selected, quoted_claim: selected, source_sid: sid, source_label: '终端选区',
     }, { surface: 'terminal' }) === true;
-  }
-
-  function openMathPreview() {
-    const view = terminalControls.target === 'sys' ? sysTermView : mainTermView;
-    if (!mathPreview) {
-      mathPreview = createMathPreview({
-        document: doc,
-        extractor: mathExtractor() ?? createMathExtractor({ markdownIt: win?.markdownit, mathSplit: win?.MathSplit }),
-        read: () => {
-          const fresh = lastTerminalCopy && Date.now() - lastTerminalCopy.at <= COPY_FRESH_MS ? lastTerminalCopy.text : null;
-          return readTerminalSnapshot((terminalControls.target === 'sys' ? sysTermView : mainTermView)?.xterm, fresh);
-        },
-        source: async () => {
-          const res = await api.postJson('/api/term/math', {});
-          return res.ok && res.data?.session && Array.isArray(res.data.messages) ? res.data.messages : null;
-        },
-        typeset: typesetMath,
-        copy: copyText,
-        beforeOpen: () => view?.xterm?.textarea?.blur?.(),
-        inplace: { get: () => mathOverlay?.mode ?? mathInplaceMode(), set: setMathInplaceMode },
-      });
-    }
-    mathPreview.open();
   }
 
   async function refitTerminal() {
@@ -2443,7 +2406,6 @@ export async function createWorkspaceShell({
     if (!readModeActive) (terminalControls.target === 'sys' ? sysTermView : mainTermView)?.focus?.();
   }
   listen(query('term-read-mode'), 'click', () => toggleReadMode());
-  listen(query('term-math'), 'click', () => openMathPreview());
   listen(query('term-refit'), 'click', () => { void refitTerminal(); });
 
   function setSysShellOpen(nextOpen, { explicitGesture } = {}) {

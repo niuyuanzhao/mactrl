@@ -9,17 +9,16 @@
 // redrawn; while a selection may be on screen (a drag, a double click, a touch long press, or an
 // xterm selection) it stays hidden until the next plain click or key.
 //
-// Modes: 'render' typesets a formula in place when it fits (an inline formula left-aligned in its
-// cells at scale >= 0.75, a wrapped one in its widest row piece with the other pieces blanked, a
-// display formula centred over every row from its first to its last one, blank rows Markdown put in
-// between included, out to the right edge and into the blank row above and below when it is taller,
-// at scale >= 0.8) and marks it otherwise; covers take
-// the cell's own colours, so diff and highlight backgrounds stay intact. 'mark' only underlines
-// located formulas; 'off' draws nothing. With a fine pointer, hovering a located formula opens a
-// card with the full rendering and a copy button.
+// Each located formula is typeset in place when it fits and underlined otherwise: an inline formula
+// left-aligned in its cells at scale >= 0.75, a wrapped one in its widest row piece with the other
+// pieces blanked; a display formula covers every row from its first to its last one (blank rows
+// Markdown put in between included), out to the right edge and into the blank row above and below
+// when it is taller, grows up to 2x to fill its rows, at scale >= 0.8, and is centred under the text
+// around it rather than the whole width. Covers take the cell's own colours, so diff and highlight
+// backgrounds stay intact. With a fine pointer, hovering a located formula opens a card with the full
+// rendering and a copy button.
 import { screenIndex, locateFormulas } from './math-locate.js';
-
-export const MATH_INPLACE_MODES = Object.freeze(['render', 'mark', 'off']);
+import { isScreenFiller } from './math-source.js';
 
 const STRINGS = Object.freeze({
   copy: '复制 LaTeX',
@@ -40,7 +39,12 @@ const HOVER_MS = 250;
 const CARD_HIDE_MS = 250; // grace for crossing from the formula to its card
 const INLINE_MIN_SCALE = 0.75;
 const DISPLAY_MIN_SCALE = 0.8;
+// A display formula grows to fill the rows it owns, up to twice the terminal font: there its smallest
+// KaTeX size (scriptscript, 0.5 em, as in an underbrace label's subscript) is as large as the text.
+const DISPLAY_MAX_SCALE = 2;
 const CARD_FONT_PX = 18;
+const MASS_ROWS = 4; // text rows on each side of a display block that set where it is centred
+const MASS_SCAN = 12; // rows looked at on each side to find them
 const CACHE_MAX = 300;
 const ANSI_KEYS = Object.freeze([
   'black', 'red', 'green', 'yellow', 'blue', 'magenta', 'cyan', 'white',
@@ -52,10 +56,10 @@ const ANSI_DEFAULTS = Object.freeze([
   '#555753', '#ef2929', '#8ae234', '#fce94f', '#729fcf', '#ad7fa8', '#34e2e2', '#eeeeec',
 ]);
 
-/** Fit a rendered size into a box: the scale (capped at 1) or 0 when either side is empty. */
-export function fitScale(boxW, boxH, w, h) {
+/** Fit a rendered size into a box: the scale (capped at `max`, 1 by default) or 0 when either side is empty. */
+export function fitScale(boxW, boxH, w, h, max = 1) {
   if (!(w > 0) || !(h > 0) || !(boxW > 0) || !(boxH > 0)) return 0;
-  return Math.min(1, boxW / w, boxH / h);
+  return Math.min(max, boxW / w, boxH / h);
 }
 
 /**
@@ -90,12 +94,10 @@ export function createMathOverlay({
   fetchSources,
   typeset,
   copy,
-  mode = 'render',
   now = () => Date.now(),
   setTimer = (fn, ms) => win.setTimeout(fn, ms),
   clearTimer = (id) => win.clearTimeout(id),
 }) {
-  let current = MATH_INPLACE_MODES.includes(mode) ? mode : 'render';
   let disposed = false;
   let layer = null;
   let screenEl = null;
@@ -278,13 +280,55 @@ export function createMathOverlay({
     return row >= 0 && row < (term.rows ?? 0) && !rowText(row).trim();
   }
 
+  // Last printed column of a row (a wide character's second cell included), or -1 when the row is
+  // blank or mostly drawing glyphs (a rule, a table border, the input box frame and its title).
+  function textEnd(row) {
+    const buffer = term.buffer?.active;
+    const line = buffer?.getLine?.((buffer.viewportY ?? 0) + row);
+    if (!line) return -1;
+    let end = -1;
+    let text = 0;
+    let drawing = 0;
+    for (let c = 0; c < term.cols; c++) {
+      const cell = line.getCell?.(c);
+      const ch = cell?.getChars?.() ?? '';
+      if (!ch || /\s/.test(ch[0])) continue;
+      if (isScreenFiller(ch[0])) {
+        drawing += 1;
+        continue;
+      }
+      text += 1;
+      end = c + Math.max(1, cell.getWidth?.() ?? 1) - 1;
+    }
+    return text > drawing ? end : -1;
+  }
+
+  // Where the text around a display block ends on the right: the widest of the nearest text rows
+  // above and below it, skipping rows that display formulas cover. A short paragraph on a wide screen
+  // keeps the formula under the paragraph instead of in the middle of the empty right side.
+  function massEnd(top, bottom, covered) {
+    let end = -1;
+    for (const [from, step] of [[top - 1, -1], [bottom + 1, 1]]) {
+      let seen = 0;
+      for (let r = from, n = 0; r >= 0 && r < (term.rows ?? 0) && seen < MASS_ROWS && n < MASS_SCAN; r += step, n += 1) {
+        if (covered.has(r)) continue;
+        const e = textEnd(r);
+        if (e < 0) continue;
+        end = Math.max(end, e);
+        seen += 1;
+      }
+    }
+    return end;
+  }
+
   // The rows a display formula may cover: every row from its first to its last one (Markdown puts
   // blank rows inside a block, after a line it took for a heading underline), plus the blank row
-  // above and below, used only when the formula is taller than its own rows.
-  function displayArea(match) {
+  // above and below, used only when the formula is taller than its own rows; and where the text
+  // around it ends, which sets its centre.
+  function displayArea(match, covered) {
     const top = match.segments[0].row;
     const bottom = match.segments[match.segments.length - 1].row;
-    return { top, bottom, above: rowBlank(top - 1), below: rowBlank(bottom + 1) };
+    return { top, bottom, above: rowBlank(top - 1), below: rowBlank(bottom + 1), end: massEnd(top, bottom, covered) };
   }
 
   function rowRange(top, bottom) {
@@ -295,8 +339,10 @@ export function createMathOverlay({
 
   // Typeset into covering boxes and keep them only when the formula parses and fits at the minimum
   // scale. An inline formula sits left-aligned in its row piece (a wrapped one in its widest piece,
-  // the other pieces blanked); a display formula is centred in its area, whose rows are its own, so
-  // it may also use them out to the right edge. Returns the nodes, the rows they cover and the box.
+  // the other pieces blanked); a display formula covers its area, whose rows are its own, out to the
+  // right edge, and is centred under the text around it (the span from its column to where that
+  // text ends), moved only as far as it needs to stay inside. Returns the nodes, the rows they cover
+  // and the box.
   function rendered(match, plan, cw, ch, fontPx, theme, area) {
     const segs = match.segments;
     const display = plan === 'render-display';
@@ -307,8 +353,9 @@ export function createMathOverlay({
     let top = segs[0].row;
     let bottom = top;
     let host = segs[0];
+    let col0 = segs[0].col0;
     if (display) {
-      const col0 = Math.min(...segs.map((s) => s.col0));
+      col0 = Math.min(...segs.map((s) => s.col0));
       ({ top, bottom } = area);
       [x, y, w, h] = [col0 * cw, top * ch, Math.max(1, term.cols - col0) * cw, (bottom - top + 1) * ch];
     } else {
@@ -343,12 +390,15 @@ export function createMathOverlay({
       cover.style.top = `${y}px`;
       cover.style.height = `${h}px`;
     }
-    const scale = fitScale(w, h, size.w, size.h);
+    const scale = fitScale(w, h, size.w, size.h, display ? DISPLAY_MAX_SCALE : 1);
     if (scale < (display ? DISPLAY_MIN_SCALE : INLINE_MIN_SCALE)) {
       cover.remove();
       return null;
     }
     if (display) {
+      const half = (size.w * scale) / 2;
+      const mass = area.end >= col0 ? (area.end + 1 - col0) * cw : w;
+      body.style.left = `${Math.min(Math.max(mass / 2, half), w - half)}px`;
       body.style.transform = `translate(-50%, -50%) scale(${scale})`;
     } else {
       body.style.left = '0';
@@ -386,17 +436,23 @@ export function createMathOverlay({
     const ch = rect.height / term.rows;
     if (!(cw > 0) || !(ch > 0)) return;
     const fontPx = Number(term?.options?.fontSize) || 12;
-    const geo = `${current}|${cw}|${ch}|${fontPx}|${term.cols}x${term.rows}`;
+    const geo = `${cw}|${ch}|${fontPx}|${term.cols}x${term.rows}`;
     if (geo !== geometryKey) {
       clearDrawn();
       geometryKey = geo;
     }
     const theme = themeColors();
     const next = new Map();
+    // Rows display formulas cover hold raw TeX, not text that sets where a neighbour is centred.
+    const covered = new Set();
     for (const match of matches) {
-      const plan = current === 'render' ? planMatch(match) : 'mark';
-      const area = plan === 'render-display' ? displayArea(match) : null;
-      const room = area ? `|${area.above ? 1 : 0}${area.below ? 1 : 0}` : '';
+      if (planMatch(match) !== 'render-display') continue;
+      for (let r = match.segments[0].row; r <= match.segments[match.segments.length - 1].row; r++) covered.add(r);
+    }
+    for (const match of matches) {
+      const plan = planMatch(match);
+      const area = plan === 'render-display' ? displayArea(match, covered) : null;
+      const room = area ? `|${area.above ? 1 : 0}${area.below ? 1 : 0}|${area.end}` : '';
       const sig = `${plan}|${match.segments.map((s) => `${s.row}:${s.col0}-${s.col1}`).join(',')}${room}`;
       const old = drawn.get(match.id);
       if (old && old.sig === sig) {
@@ -436,11 +492,6 @@ export function createMathOverlay({
       rerun = true;
       return;
     }
-    if (current === 'off') {
-      clearDrawn();
-      hideCard();
-      return;
-    }
     if (hidden()) {
       waitingVisible = true; // a background tab neither polls the transcript nor paints
       return;
@@ -457,7 +508,7 @@ export function createMathOverlay({
     running = true;
     try {
       await refreshSource();
-      if (disposed || current === 'off') return;
+      if (disposed) return;
       // A press, selection or resize may have started while the transcript was being fetched.
       if (blocked()) {
         if (!press && !selecting) schedule(Math.max(0, heldUntil - now()));
@@ -579,7 +630,7 @@ export function createMathOverlay({
   }
 
   function onMouseMove(e) {
-    if (current === 'off' || !fine()) return;
+    if (!fine()) return;
     const hit = hitTest(e.clientX, e.clientY);
     if (!hit) {
       clearTimer(hoverTimer);
@@ -702,15 +753,6 @@ export function createMathOverlay({
   onActivity();
 
   return {
-    get mode() { return current; },
-    setMode(next) {
-      if (!MATH_INPLACE_MODES.includes(next) || next === current) return;
-      current = next;
-      geometryKey = '';
-      clearDrawn();
-      hideCard();
-      schedule(0);
-    },
     /** Ask the transcript again and redraw everything (e.g. once the typesetter has loaded). */
     refresh() {
       forceFetch = true;

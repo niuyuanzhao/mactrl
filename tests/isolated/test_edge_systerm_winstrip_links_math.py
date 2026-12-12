@@ -7,6 +7,7 @@ import re
 import shlex
 import stat
 import time
+import unicodedata
 from urllib.parse import urlsplit
 
 
@@ -53,14 +54,6 @@ _TERMINAL_PROBE = r"""(() => {
         const box = term.element.querySelector('.xterm-screen').getBoundingClientRect();
         return [box.left + (column + .2) * box.width / term.cols, box.top + (row + .5) * box.height / term.rows];
     };
-    const keys = window.__suiteCaptureKeys = new Set();
-    for (const [method, op] of [['addEventListener', 'add'], ['removeEventListener', 'delete']]) {
-        const original = document[method];
-        document[method] = function (type, listener, options) {
-            if (type === 'keydown' && (options === true || options?.capture)) keys[op](listener);
-            return Reflect.apply(original, this, arguments);
-        };
-    }
 })();"""
 
 
@@ -469,49 +462,6 @@ def test_edge_terminal_osc8_file_links_missing_and_external_schemes(edge_workspa
         expect(title).to_have_text("line-fixture.txt")
 
 
-def test_edge_term_math_renders_screen_and_selection_copies_and_unbinds_escape(edge_workspace):
-    from playwright.sync_api import expect
-
-    with edge_workspace() as ws:
-        page = _open(ws)
-        inline, display = "$x_i^2$", r"\[\sum_{k=1}^n k\]"
-        fixture = ws.root / "terminal-math.txt"
-        fixture.write_text(f"Inline: {inline}\n{display}\nPlain percent: 50%\n", encoding="utf-8")
-        _shell_command(page, _MAIN, f"/bin/cat {shlex.quote(str(fixture))}")
-        _screen_has(page, "Plain percent: 50%")
-        toggle = page.locator("#term-math")
-        modal = page.get_by_role("dialog", name="公式预览")
-        baseline = page.evaluate("window.__suiteCaptureKeys.size")
-        toggle.click()
-        expect(modal).to_be_focused()
-        expect(modal.locator(".ws-math-title")).to_have_text("当前屏幕 · 1 行间 / 1 行内")
-        expect(modal.locator(".katex")).to_have_count(2)
-        expect(modal.locator(".ws-math-error")).to_have_count(0)
-        assert modal.locator(".ws-math-source pre").all_text_contents() == [display, inline]
-        modal.get_by_role("button", name="复制 LaTeX 源码").first.click()
-        expect(modal.get_by_text("已复制", exact=True)).to_be_visible()
-        assert page.evaluate("window.__edgeClipboard.writes") == [display]
-        assert page.evaluate("window.__suiteCaptureKeys.size") == baseline + 1
-        page.keyboard.press("Escape")
-        expect(modal).to_have_count(0)
-        assert page.evaluate("window.__suiteCaptureKeys.size") == baseline
-
-        # Select only the inline expression using the actual xterm mouse surface.
-        start, end = _cell(page, inline), _cell(page, inline, end=True)
-        page.mouse.move(*start)
-        page.mouse.down()
-        page.mouse.move(*end, steps=8)
-        page.mouse.up()
-        page.wait_for_function("text => window.__suiteTerms.main.getSelection() === text", arg=inline)
-        toggle.click()
-        expect(modal.locator(".ws-math-title")).to_have_text("选区 · 0 行间 / 1 行内")
-        expect(modal.locator(".katex")).to_have_count(1)
-        assert modal.locator(".ws-math-source pre").all_text_contents() == [inline]
-        page.keyboard.press("Escape")
-        expect(modal).to_have_count(0)
-        assert page.evaluate("window.__suiteCaptureKeys.size") == baseline
-
-
 # The answer as Claude Code shows it (emphasis ate the stars) and as the transcript stores it.
 _OVERLAY_SCREEN = (
     "The quantity $a_1 + b_1$ is the first pair and $\\frac{a}{b}$ is a fraction.\n"
@@ -543,6 +493,12 @@ _OVERLAY_BOXES = r"""() => {
         width: parseFloat(el.style.width), height: parseFloat(el.style.height),
         katex: !!el.querySelector('.katex'), error: !!el.querySelector('.katex-error'),
         transform: el.querySelector('.ws-math-inplace-body')?.style.transform ?? '',
+        body: (() => {
+            const b = el.querySelector('.ws-math-inplace-body');
+            if (!b) return null;
+            const br = b.getBoundingClientRect();
+            return {left: br.left - r.left, width: br.width};
+        })(),
     }));
     return {cw, ch, lines, boxes, held: layer?.classList.contains('is-held') ?? null,
             pointer: layer ? getComputedStyle(layer).pointerEvents : null};
@@ -591,6 +547,10 @@ _DISPLAY_SOURCE = (
 )
 
 
+def _display_width(line):
+    return sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in line.rstrip())
+
+
 def test_edge_term_math_inplace_display_blocks_cover_every_row(edge_workspace):
     with edge_workspace() as ws:
         page = _open(ws)
@@ -600,7 +560,8 @@ def test_edge_term_math_inplace_display_blocks_cover_every_row(edge_workspace):
                              "messages": [_DISPLAY_SOURCE]})))
         fixture = ws.root / "display-math.txt"
         fixture.write_text(_DISPLAY_SCREEN, encoding="utf-8")
-        _shell_command(page, _MAIN, f"/bin/cat {shlex.quote(str(fixture))}")
+        # Cleared first, so the rows around the blocks are the answer's own, as in Claude Code.
+        _shell_command(page, _MAIN, f"clear; /bin/cat {shlex.quote(str(fixture))}")
         _screen_has(page, "Jensen–Shannon divergence")
         page.wait_for_function("() => document.querySelectorAll('.ws-math-layer .is-display').length === 2"
                                " && !document.querySelector('.ws-math-layer .ws-math-mark')", timeout=8000)
@@ -622,6 +583,17 @@ def test_edge_term_math_inplace_display_blocks_cover_every_row(edge_workspace):
             assert abs(box["width"] - (cols - col) * state["cw"]) < 0.5, box
             scale = float(re.search(r"scale\(([\d.]+)\)", box["transform"]).group(1))
             assert scale >= 0.8, box
+        # On this wide terminal each formula sits under the text around it, not in the middle of the
+        # empty right side: its centre is no further from the block's column than half the widest prose
+        # row (or half its own width when it is wider), well short of the cover's middle.
+        widest = max(_display_width(line) for line in _DISPLAY_SCREEN.splitlines()
+                     if line.strip() and line.strip() not in "[]+" and "\\" not in line)
+        for box in covers:
+            col = box["left"] / state["cw"]
+            centre = box["body"]["left"] + box["body"]["width"] / 2 - box["left"]
+            limit = max((widest - col) * state["cw"] / 2, box["body"]["width"] / 2) + 1
+            assert box["body"]["width"] / 2 - 1 <= centre <= limit, (box, widest)
+            assert limit < box["width"] / 2, "the terminal is wide enough for the check to mean something"
         # Nothing outside the blocks is covered: the prose rows between them stay visible.
         prose = next(i for i, line in enumerate(lines) if "也就是说" in line)
         assert all(not (b["top"] <= prose * state["ch"] < b["top"] + b["height"]) for b in covers), covers
@@ -721,21 +693,3 @@ def test_edge_term_math_inplace_overlay_renders_from_session_source(edge_workspa
             page.wait_for_timeout(50)
         page.wait_for_timeout(300)
         assert page.evaluate("document.querySelectorAll('.ws-math-layer .ws-math-inplace').length") == 4
-
-        # The ∑ preview toolbar cycles the mode: render -> mark -> off -> render, remembered.
-        page.locator("#term-math").click()
-        modal = page.get_by_role("dialog", name="公式预览")
-        mode = modal.locator(".ws-math-inplace-mode")
-        expect(mode).to_have_text("原地：渲染")
-        mode.click()
-        expect(mode).to_have_text("原地：标记")
-        page.wait_for_function("() => document.querySelectorAll('.ws-math-layer .ws-math-mark').length === 5"
-                               " && !document.querySelector('.ws-math-layer .ws-math-inplace')")
-        mode.click()
-        expect(mode).to_have_text("原地：关")
-        page.wait_for_function("() => !document.querySelector('.ws-math-layer .ws-math-mark, .ws-math-layer .ws-math-inplace')")
-        assert page.evaluate("localStorage.getItem('ws.mathInplace')") == "off"
-        mode.click()
-        expect(mode).to_have_text("原地：渲染")
-        page.keyboard.press("Escape")
-        page.wait_for_function("() => document.querySelectorAll('.ws-math-layer .ws-math-inplace').length === 4")

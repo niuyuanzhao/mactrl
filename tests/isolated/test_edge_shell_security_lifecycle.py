@@ -466,7 +466,7 @@ def test_qtip_leaves_touch_and_iframe_native_titles_alone(edge_workspace, surfac
         page = ws.open_mobile_page() if surface == "touch" else ws.open_page()
         expect_terminal_connected(page)
         if surface == "touch":
-            target = page.locator("#term-math")
+            target = page.locator("#term-refit")
             pointer = target.evaluate_handle(
                 """el => {
                   let seen;

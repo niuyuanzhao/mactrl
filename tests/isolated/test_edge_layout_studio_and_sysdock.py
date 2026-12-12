@@ -64,7 +64,6 @@ def test_edge_layout_studio_drag_preview_revert_save_and_ssr_reload(edge_workspa
         preview_geo = page.evaluate("""() => {
             const layoutBtn = document.getElementById('layout-studio-btn').getBoundingClientRect();
             const refitBtn = document.getElementById('term-refit').getBoundingClientRect();
-            const mathBtn = document.getElementById('term-math').getBoundingClientRect();
             const pvRoot = document.querySelector('.ws-preview-view');
             const pvBody = document.getElementById('pvbody');
             const orig = pvBody?.querySelector('.ws-preview-original');
@@ -92,7 +91,7 @@ def test_edge_layout_studio_drag_preview_revert_save_and_ssr_reload(edge_workspa
                 bothOrder: pvBody?.getAttribute('data-both-order'),
                 bothFlexDir,
                 bothTpLeftOfOrig: bothTpLeft < bothOrigLeft,
-                layoutBeforeRefit: layoutBtn.right <= refitBtn.left + 1 && refitBtn.right <= mathBtn.left + 1,
+                layoutBeforeRefit: layoutBtn.right <= refitBtn.left + 1,
                 frameToken: document.getElementById('preview-frame')?.__layoutToken,
             };
         }""")

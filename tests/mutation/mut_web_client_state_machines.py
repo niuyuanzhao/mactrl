@@ -182,12 +182,5 @@ MANIFEST = Manifest(
             "const pageCount = artifact?.numPages ?? 0;",
             _CLOSEOUT, runner="node",
         ),
-        MutationCase(
-            "terminal_math_accepts_an_unfinished_delimiter_in_selection",
-            "packages/web/terminal/math-preview.js",
-            "else if (!PARTIAL.test(bare) && MATHY.test(bare)) {",
-            "else if (MATHY.test(bare)) {",
-            ("packages/web/tests/terminal-parity.test.mjs",), runner="node",
-        ),
     ),
 )

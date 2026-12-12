@@ -3,7 +3,7 @@
 // xterm buffer API (`viewportY + row`, bounded by `cols`), never `isWrapped`: tmux leaves stale wrap
 // flags after a reflow and Claude Code hard-wraps itself. Whitespace and drawing glyphs are skipped,
 // so continuation indents, the blockquote bar and table borders vanish from the matching form, which
-// is the same `squash` form the formula keys use (see math-preview.js). Everything compares across
+// is the same `squash` form the formula keys use (see math-source.js). Everything compares across
 // rows: a wrapped line, a list item or a paragraph boundary is just more squashed text.
 //
 // Matching runs over views of the squashed screen, each mapping back to cells:
@@ -14,7 +14,7 @@
 //     cell (on the screen itself the neighbouring columns interleave with them);
 //   - a context view without list markers at row starts, emphasis marks, ticks, pipes and bullets,
 //     for comparing a formula's displayed neighbours with the message.
-import { isScreenFiller } from './math-preview.js';
+import { isScreenFiller } from './math-source.js';
 
 const PUNCT_RE = /[!-/:-@[-`{-~]/;
 const NOISE_RE = /[*_`|\u2022\u2023\u25aa\u25e6]/;
@@ -330,10 +330,7 @@ export function locateFormulas(index, messages, extractor, { accept = acceptKey 
     if (typeof md !== 'string' || !md) continue;
     const entry = extractor.sourceEntry(md);
     if (!entry.keyed.length) continue;
-    const shown = typeof extractor.messageOnScreen === 'function'
-      ? extractor.messageOnScreen(entry, index.text, looseHay)
-      : extractor.messageShown(entry, index.text);
-    if (!shown) continue;
+    if (!extractor.messageOnScreen(entry, index.text, looseHay)) continue;
     const contexts = typeof entry.contexts === 'function' ? entry.contexts() : [];
     entry.keyed.forEach((keyed, i) => {
       // A short formula such as `$b$` is too common to place by its text alone: it needs a

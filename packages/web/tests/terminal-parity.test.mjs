@@ -504,7 +504,7 @@ test('openTerminalLink resolves files to the preview, surfaces misses, and yield
 
 import fs from 'node:fs';
 import vm from 'node:vm';
-import { createMathExtractor, createMathPreview, readTerminalSnapshot, renderedForm, screenForm } from '../terminal/math-preview.js';
+import { createMathExtractor, screenForm } from '../terminal/math-source.js';
 
 function loadVendoredMath() {
   const dist = new URL('../vendor/dist/', import.meta.url);
@@ -520,65 +520,17 @@ function loadVendoredMath() {
   return ctx;
 }
 
-test('terminal math extraction: real delimiters only, currency and code ignored, session source preferred', (t) => {
+test('terminal math source: real delimiters only, currency and code ignored, keys in their screen form', (t) => {
   const ctx = loadVendoredMath();
   if (!ctx) { t.skip('vendor/dist not synced'); return; }
   const ex = createMathExtractor({ markdownIt: ctx.markdownit, mathSplit: ctx.MathSplit });
-  const screen = 'Cost is $5 and $10 today.\nEnergy $E=mc^2$ and `$not$` code.\n$$\\int_0^1 x\\,dx$$\n';
-  const items = ex.extract(screen, false).items;
-  assert.deepEqual(items.map((i) => [i.tex, i.display]), [['E=mc^2', false], ['\\int_0^1 x\\,dx', true]]);
-  assert.equal(ex.extract('50% done', false).items.length, 0);
-  assert.equal(ex.extract('x^2 + y^2', true).items[0].display, true, 'bare selected TeX is typeset');
-  assert.equal(ex.extract('x^2 $ broken', true).items.length, 0, 'partial delimiters are never completed');
-  // Screen lost the backslashes; the session source restores them.
-  const source = ['The ratio $\\frac{a}{b}$ holds and \\(x\\) too.'];
-  const shown = renderedForm(source[0]);
-  const collected = ex.collect({ text: shown, selected: false, sources: source });
-  assert.equal(collected.fromSource, 2);
-  assert.equal(collected.items[0].tex, '\\frac{a}{b}');
-  assert.deepEqual(ex.collect({ text: 'nothing', selected: false, sources: null }).items, []);
-  assert.equal(createMathExtractor({}).extract('$x$').error, '公式解析组件未加载');
-});
-
-test('math preview modal paints from snapshot, waits for session source, typesets and closes on Escape', async () => {
-  const ctx = loadVendoredMath();
-  if (!ctx) return;
-  const doc = createFakeDocument();
-  const typeset = [];
-  let resolveSource;
-  const preview = createMathPreview({
-    document: doc,
-    extractor: createMathExtractor({ markdownIt: ctx.markdownit, mathSplit: ctx.MathSplit }),
-    read: () => ({ text: 'see $a+b$ here', selected: false, truncated: false }),
-    source: () => new Promise((r) => { resolveSource = r; }),
-    typeset: (tex, display, target) => { typeset.push([tex, display]); target.textContent = tex; },
-    copy: async () => {},
-    setTimer: () => 0,
-  });
-  preview.open();
-  assert.equal(preview.isOpen, true);
-  assert.match(doc.querySelector('.ws-math-title').textContent, /读取中/);
-  await tick();
-  resolveSource(null);
-  await tick();
-  await tick();
-  assert.match(doc.querySelector('.ws-math-title').textContent, /0 行间 \/ 1 行内/);
-  assert.deepEqual(typeset, [['a+b', false]]);
-  doc.dispatch('keydown', { key: 'Escape', stopImmediatePropagation() {} });
-  assert.equal(preview.isOpen, false);
-  assert.equal(doc.querySelector('#ws-math-preview'), null);
-});
-
-test('terminal snapshot prefers selection, then a fresh copy, then the screen with wrapped lines joined', () => {
-  const lines = [{ text: 'abc', wrapped: false }, { text: 'def', wrapped: true }, { text: 'ghi', wrapped: false }];
-  const term = {
-    rows: 3,
-    hasSelection: () => false,
-    buffer: { active: { viewportY: 0, length: 3, getLine: (y) => lines[y] && { isWrapped: lines[y].wrapped, translateToString: () => lines[y].text } } },
-  };
-  assert.deepEqual(readTerminalSnapshot(term, null), { text: 'abcdef\nghi\n', selected: false, truncated: false });
-  assert.deepEqual(readTerminalSnapshot(term, 'copied'), { text: 'copied', selected: true, truncated: false });
-  assert.deepEqual(readTerminalSnapshot({ ...term, hasSelection: () => true, getSelection: () => 'sel' }, 'x'), { text: 'sel', selected: true, truncated: false });
+  const keyed = (md) => ex.sourceEntry(md).keyed.map((k) => [k.it.tex, k.it.display, k.key]);
+  assert.deepEqual(keyed('Cost is $5 and $10 today.\nEnergy $E=mc^2$ and `$not$` code.\n$$\\int_0^1 x\\,dx$$\n'),
+    [['E=mc^2', false, '$E=mc^2$'], ['\\int_0^1 x\\,dx', true, '$$\\int_0^1x,dx$$']]);
+  assert.deepEqual(keyed('50% done'), []);
+  // The screen loses the backslash before ASCII punctuation; the key is what Claude Code shows.
+  assert.deepEqual(keyed('The ratio $\\frac{a}{b}$ holds and \\(x\\) too.').map(([, , key]) => key), ['$\\frac{a}{b}$', '(x)']);
+  assert.deepEqual(createMathExtractor({}).sourceEntry('$x$').keyed, [], 'no parser, no formulas');
 });
 
 import { acceptKey, locateFormulas, looseForm, screenIndex } from '../terminal/math-locate.js';
@@ -618,24 +570,6 @@ function fakeBuffer(text, { viewportY = 0 } = {}) {
     },
   };
 }
-
-test('terminal math: the preview drops screen-only formulas the session source explains', (t) => {
-  const ctx = loadVendoredMath();
-  if (!ctx) { t.skip('vendor/dist not synced'); return; }
-  for (const cols of [80, 120]) {
-    const ex = createMathExtractor({ markdownIt: ctx.markdownit, mathSplit: ctx.MathSplit });
-    const screen = termmathScreen(cols);
-    const withSource = ex.collect({ text: screen, selected: false, sources: [termmathSource()] });
-    // 27 of 28 source formulas are on screen (the long one wrapped inside a table cell is not);
-    // emphasis-eaten, table-bordered and code-span screen forms are not typeset as extras.
-    assert.equal(withSource.fromSource, 27, `${cols} cols`);
-    assert.equal(withSource.items.length, 27, `${cols} cols: no screen-only extras`);
-    assert.ok(withSource.items.some((it) => it.source === '$a*b*c$'), 'found through the emphasis-free key');
-    assert.ok(!withSource.items.some((it) => it.source === '$abc$' || it.source === '$x$'));
-    // Without a session the screen is all there is: its formulas still show.
-    assert.equal(ex.collect({ text: screen, selected: false, sources: null }).items.length, 28);
-  }
-});
 
 test('terminal math locator: real screens map every accepted source formula to its exact cells', (t) => {
   const ctx = loadVendoredMath();
@@ -701,6 +635,8 @@ test('terminal math overlay: fit and plan rules', () => {
   assert.equal(fitScale(60, 13, 30, 13), 1);
   assert.equal(fitScale(60, 13, 30, 26), 0.5);
   assert.equal(fitScale(0, 13, 30, 13), 0);
+  assert.equal(fitScale(60, 39, 20, 13, 2), 2);
+  assert.equal(fitScale(60, 39, 20, 13), 1);
   const inline = { item: { display: false }, segments: [{ row: 1, col0: 0, col1: 4 }], ownsRows: false };
   assert.equal(planMatch(inline), 'render-inline');
   assert.equal(planMatch({ ...inline, segments: [inline.segments[0], { row: 2, col0: 0, col1: 3 }] }), 'render-wrapped');
@@ -744,9 +680,8 @@ test('terminal math overlay: settles, marks cells, asks the transcript with its 
         ? { session: true, stamp: 'stamp-1', unchanged: true, messages: [] }
         : { session: true, stamp: 'stamp-1', unchanged: false, messages: [termmathSource()] };
     },
-    typeset: () => { throw new Error('mark mode never typesets'); },
+    typeset: () => { throw new Error('KaTeX is not loaded'); }, // so every formula is underlined
     copy: async () => {},
-    mode: 'mark',
     now: () => timers.now,
     setTimer: timers.setTimeout,
     clearTimer: timers.clearTimeout,
@@ -778,10 +713,6 @@ test('terminal math overlay: settles, marks cells, asks the transcript with its 
   timers.advance(400);
   await tick(); await tick(); await tick();
   assert.equal(layer.classList.contains('is-held'), false);
-  overlay.setMode('off');
-  timers.advance(1);
-  await tick();
-  assert.equal(findAll(layer, (n) => n.classList?.contains('ws-math-mark')).length, 0);
   overlay.dispose();
   assert.equal(doc.querySelector('.ws-math-layer'), null);
 });
@@ -826,7 +757,6 @@ test('terminal math overlay: renders in place, falls back to a mark, measures ag
       target.getBoundingClientRect = () => ({ width, height: 12 });
     },
     copy: async () => {},
-    mode: 'render',
     now: () => timers.now,
     setTimer: timers.setTimeout,
     clearTimer: timers.clearTimeout,
@@ -885,7 +815,6 @@ test('terminal math overlay: re-anchors under continuous output, hides formulas 
       target.getBoundingClientRect = () => { measured++; return { width: 40, height: 12 }; };
     },
     copy: async () => {},
-    mode: 'render',
     now: () => timers.now,
     setTimer: timers.setTimeout,
     clearTimer: timers.clearTimeout,
@@ -1100,7 +1029,7 @@ test('terminal math locator: neighbours are read across rows, list markers, tabl
 });
 
 // A small overlay rig over a fake terminal: 40 columns of 6x13 px cells.
-function overlayRig(ctx, { screen, messages, typeset, fetchSources, mode = 'render', document: doc = createFakeDocument(),
+function overlayRig(ctx, { screen, messages, typeset, fetchSources, document: doc = createFakeDocument(),
   window: win = { matchMedia: () => ({ matches: false }), innerWidth: 1000, innerHeight: 900 }, theme = {} }) {
   const timers = createFakeTimers();
   const ex = createMathExtractor({ markdownIt: ctx.markdownit, mathSplit: ctx.MathSplit });
@@ -1131,7 +1060,6 @@ function overlayRig(ctx, { screen, messages, typeset, fetchSources, mode = 'rend
     fetchSources: fetchSources ?? (async (since) => { calls.push([timers.now, since]); return { session: true, stamp: 's', unchanged: false, messages }; }),
     typeset: typeset ?? ((tex, display, target) => { target.getBoundingClientRect = () => ({ width: 40, height: 12 }); }),
     copy: async () => {},
-    mode,
     now: () => timers.now,
     setTimer: timers.setTimeout,
     clearTimer: timers.clearTimeout,
@@ -1195,7 +1123,50 @@ test('terminal math overlay: a display block covers every row it spans, out to t
   assert.equal(rig.nodes('ws-math-mark').length, 0);
   // Rows 2-6, the closing bracket and the blank row inside included; columns 2-39.
   assert.deepEqual(covers.map((c) => [c.style.left, c.style.top, c.style.width, c.style.height]), [['12px', '26px', '228px', '65px']]);
+  // Centred under the text around it, not the whole width: the prose ends at column 33, so the
+  // centre is half of columns 2-33 (96 px into the cover), not 114 px.
+  assert.equal(rig.nodes('ws-math-inplace-body')[0].style.left, '96px');
+  // Five rows of room: it grows to twice the terminal font (capped), not just to fit.
+  assert.equal(rig.nodes('ws-math-inplace-body')[0].style.transform, 'translate(-50%, -50%) scale(2)');
+  // The text below grows to the right edge while the block's own rows stay: the next pass moves it.
+  rig.buffer.setText(`${screen.replace('完全相同。', '完全相同。只改一')}\n`);
+  rig.write();
+  await rig.settle();
+  assert.equal(rig.nodes('ws-math-inplace-body')[0].style.left, '114px');
   rig.overlay.dispose();
+
+  // Text running to the right edge centres it in the whole width; a formula wider than the text
+  // shifts only as far as it needs to (200 px wide: its centre at 100 px, its left edge on the column).
+  const wideText = 'The paragraph above runs right to edge and continues here.\n\n$$x+y$$\n\nThe paragraph below is short.';
+  const wideScreen = ['  The paragraph above runs right to edge', '  and continues here.', '', '  $$x+y$$', '', '  The paragraph below is short.'];
+  const across = overlayRig(ctx, { screen: `${wideScreen.join('\n')}\n`, messages: [wideText] });
+  await across.settle();
+  assert.equal(across.nodes('ws-math-inplace-body')[0].style.left, '114px');
+  across.overlay.dispose();
+  const broad = overlayRig(ctx, {
+    screen: `${['  Short line above it.', '', '  $$x+y$$', '', '  Short line below it.'].join('\n')}\n`,
+    messages: ['Short line above it.\n\n$$x+y$$\n\nShort line below it.'],
+    typeset: (tex, display, target) => { target.getBoundingClientRect = () => ({ width: display ? 200 : 40, height: 13 }); },
+  });
+  await broad.settle();
+  assert.equal(broad.nodes('ws-math-inplace-body')[0].style.left, '100px');
+  broad.overlay.dispose();
+  // Only the nearest four text rows on each side count; another display block's raw TeX and a rule
+  // with a title (the input box frame) do not: the centre follows 'Four short lines.' (columns 2-18).
+  const nearRows = [
+    '  This far line runs right up to the edge', '  one.', '  two.', '  three.', '  Four short lines.', '',
+    '  $$x+y$$', '', '  $$\\alpha+\\beta+\\gamma+\\delta+z$$', '', `  ${'─'.repeat(30)} title ─`,
+  ];
+  const near = overlayRig(ctx, {
+    screen: `${nearRows.join('\n')}\n`,
+    messages: ['This far line runs right up to the edge one. two. three. Four short lines.\n\n$$x+y$$\n\n$$\\alpha+\\beta+\\gamma+\\delta+z$$'],
+  });
+  await near.settle();
+  const first = near.nodes('is-display').find((c) => c.style.top === '78px');
+  assert.ok(first, 'the first block is typeset');
+  assert.equal(first.querySelector('.ws-math-inplace-body')?.style.left
+    ?? findAll(first, (n) => n.classList?.contains('ws-math-inplace-body'))[0].style.left, '51px');
+  near.overlay.dispose();
 
   // A one-row display formula taller than its row takes the blank row above and below.
   const tall = '先写出比值的定义如下所示：\n\n$$\\frac{a}{b}$$\n\n其中分母不为零的情况成立。';
@@ -1205,7 +1176,7 @@ test('terminal math overlay: a display block covers every row it spans, out to t
   await grow.settle();
   const cover = () => grow.nodes('is-display').map((c) => [c.style.top, c.style.height]);
   assert.deepEqual(cover(), [['13px', '39px']]);
-  assert.equal(grow.nodes('ws-math-inplace-body')[0].style.transform, 'translate(-50%, -50%) scale(1)');
+  assert.equal(grow.nodes('ws-math-inplace-body')[0].style.transform, 'translate(-50%, -50%) scale(1.3)'); // 39 px of room for 30
   // Text appears in the row below: the formula keeps the row above only and shrinks to fit (26/30).
   lines[3] = '  另起一行。';
   grow.buffer.setText(`${lines.join('\n')}\n`);

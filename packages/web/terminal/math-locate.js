@@ -3,23 +3,47 @@
 // xterm buffer API (`viewportY + row`, bounded by `cols`), never `isWrapped`: tmux leaves stale wrap
 // flags after a reflow and Claude Code hard-wraps itself. Whitespace and drawing glyphs are skipped,
 // so continuation indents, the blockquote bar and table borders vanish from the matching form, which
-// is the same `squash` form the formula keys use (see math-preview.js).
+// is the same `squash` form the formula keys use (see math-preview.js). Everything compares across
+// rows: a wrapped line, a list item or a paragraph boundary is just more squashed text.
+//
+// Matching runs over views of the squashed screen, each mapping back to cells:
+//   - the screen itself, for the exact screen form of a formula;
+//   - a loose view without emphasis marks and without the backslash before ASCII punctuation, for
+//     formulas Claude Code's Markdown changed in a way the key does not model exactly;
+//   - a table view that reads boxed table cells column by column, for formulas wrapped inside a
+//     cell (on the screen itself the neighbouring columns interleave with them);
+//   - a context view without list markers at row starts, emphasis marks, ticks, pipes and bullets,
+//     for comparing a formula's displayed neighbours with the message.
 import { isScreenFiller } from './math-preview.js';
+
+const PUNCT_RE = /[!-/:-@[-`{-~]/;
+const NOISE_RE = /[*_`|\u2022\u2023\u25aa\u25e6]/;
+const NOISE_ALL_RE = new RegExp(NOISE_RE.source, 'g');
+// What Claude Code prints at the start of a row in front of the text: list markers (nested ordered
+// lists are lettered: `a.`), the quote marker, its own message and tool glyphs.
+const ROW_MARK_RE = /^(?:[a-z]{1,3}\.|[-+>\u23fa\u23bf]|\d{1,3}[.)])/;
+const BOX_BAR = '\u2502';
+const CELL_END = '\u0000';
+const CONTEXT_WINDOW = 48;
 
 /**
  * Index the visible rows of an xterm buffer: `text` is the squashed screen, and for every UTF-16
  * unit of it `pos` holds `row * cols + col` and `widths` the cell width (2 for wide characters).
- * `rowSpan[row]` is the [first, last] text index printed on that row, or undefined.
+ * `rowSpan[row]` is the [first, last] text index printed on that row, or undefined. `rowCells[row]`
+ * lists every printed cell as [col, char, text index or -1 for a drawing glyph].
  */
 export function screenIndex(buffer, rows, cols) {
   const units = [];
   const pos = [];
   const widths = [];
   const rowSpan = [];
+  const rowCells = [];
   const top = Number.isInteger(buffer?.viewportY) ? buffer.viewportY : 0;
   const scratch = typeof buffer?.getNullCell === 'function' ? buffer.getNullCell() : undefined;
   for (let r = 0; r < rows; r++) {
     const line = buffer?.getLine?.(top + r);
+    const cells = [];
+    rowCells[r] = cells;
     if (!line) continue;
     const first = units.length;
     for (let c = 0; c < cols; c++) {
@@ -28,7 +52,12 @@ export function screenIndex(buffer, rows, cols) {
       const width = cell.getWidth();
       if (width === 0) continue; // trailing half of a wide character
       const chars = cell.getChars();
-      if (!chars || isScreenFiller(chars[0])) continue;
+      if (!chars || /\s/.test(chars[0])) continue;
+      if (isScreenFiller(chars[0])) {
+        cells.push([c, chars[0], -1]);
+        continue;
+      }
+      cells.push([c, chars, units.length]);
       for (let i = 0; i < chars.length; i++) {
         units.push(chars[i]);
         pos.push(r * cols + c);
@@ -37,22 +66,103 @@ export function screenIndex(buffer, rows, cols) {
     }
     if (units.length > first) rowSpan[r] = [first, units.length - 1];
   }
-  return { text: units.join(''), pos, widths, rowSpan, rows, cols, loose: null };
+  return { text: units.join(''), pos, widths, rowSpan, rowCells, rows, cols, views: {} };
 }
 
-// The emphasis-free view of the index (no `*`/`_`), mapping back to full-text indices.
-function looseView(index) {
-  if (index.loose) return index.loose;
+/** Loose matching form: no emphasis marks, no backslash before ASCII punctuation. */
+export function looseForm(s) {
+  let out = '';
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === '*' || ch === '_') continue;
+    if (ch === '\\' && PUNCT_RE.test(s[i + 1] ?? '')) continue;
+    out += ch;
+  }
+  return out;
+}
+
+function filteredView(index, keep) {
   let text = '';
   const map = [];
   for (let i = 0; i < index.text.length; i++) {
-    const ch = index.text[i];
-    if (ch === '*' || ch === '_') continue;
-    text += ch;
+    if (!keep(i)) continue;
+    text += index.text[i];
     map.push(i);
   }
-  index.loose = { text, map };
-  return index.loose;
+  return { text, map };
+}
+
+function looseView(index) {
+  return (index.views.loose ??= filteredView(index, (i) => {
+    const ch = index.text[i];
+    if (ch === '*' || ch === '_') return false;
+    return !(ch === '\\' && PUNCT_RE.test(index.text[i + 1] ?? ''));
+  }));
+}
+
+// The context view drops list markers at row starts and noise characters; `at[i]` is the view
+// position of the first kept character at or after text index i.
+function contextView(index) {
+  if (index.views.context) return index.views.context;
+  const drop = new Uint8Array(index.text.length);
+  for (const span of index.rowSpan) {
+    if (!span) continue;
+    const m = ROW_MARK_RE.exec(index.text.slice(span[0], span[0] + 4));
+    if (m) drop.fill(1, span[0], span[0] + m[0].length);
+  }
+  const view = filteredView(index, (i) => !drop[i] && !NOISE_RE.test(index.text[i]));
+  const at = new Int32Array(index.text.length + 1);
+  let v = view.text.length;
+  at[index.text.length] = v;
+  for (let i = index.text.length - 1; i >= 0; i--) {
+    if (view.map[v - 1] === i) v -= 1;
+    at[i] = v;
+  }
+  view.at = at;
+  return (index.views.context = view);
+}
+
+// Boxed tables (│ separators): each cell read column by column across its wrapped rows, cells
+// separated by CELL_END. Rows without bars but with box glyphs (├───┼───┤) end a table row.
+function tableView(index) {
+  if (index.views.table) return index.views.table;
+  let text = '';
+  const map = [];
+  const cellAt = new Int32Array(index.text.length).fill(-1); // text index -> table view index
+  let group = null; // { bars: [cols], cells: [[text indices]] }
+  const flush = () => {
+    if (!group) return;
+    for (const cell of group.cells) {
+      const units = cell.filter((ti) => ti >= 0);
+      if (!units.length) continue;
+      for (const ti of units) {
+        cellAt[ti] = text.length;
+        text += index.text[ti];
+        map.push(ti);
+      }
+      text += CELL_END;
+      map.push(-1);
+    }
+    group = null;
+  };
+  for (const cells of index.rowCells) {
+    const bars = (cells ?? []).filter(([, ch]) => ch === BOX_BAR).map(([col]) => col);
+    if (bars.length < 2) {
+      flush(); // a border row (├───┼───┤) or any other row ends the table row
+      continue;
+    }
+    if (!group || group.bars.join() !== bars.join()) {
+      flush();
+      group = { bars, cells: bars.slice(1).map(() => []) };
+    }
+    for (const [col, ch, ti] of cells) {
+      if (ti < 0) continue;
+      const j = bars.findIndex((b, k) => k + 1 < bars.length && col > b && col < bars[k + 1]);
+      if (j >= 0) for (let u = 0; u < ch.length; u++) group.cells[j].push(ti + u);
+    }
+  }
+  flush();
+  return (index.views.table = { text, map, cellAt });
 }
 
 function allIndexes(hay, needle) {
@@ -73,11 +183,6 @@ export function acceptKey(key) {
   return key.length >= 4 && (/[\\^_{}=]/.test(key) || (key[0] === '$' && key[key.length - 1] === '$'));
 }
 
-// The screen in context form (see contextForm in math-preview.js): no emphasis marks, code ticks,
-// ASCII pipes or list bullets, which Claude Code adds or removes around the same prose.
-const SCREEN_NOISE_RE = /[*_`|\u2022\u2023\u25aa\u25e6]/g;
-const CONTEXT_WINDOW = 48;
-
 // One side of a formula on screen against its neighbours in the message: 'match', 'mismatch', or
 // 'unknown' when the message has nothing there or the screen ends first.
 function sideFits(screen, want, atEdge, before) {
@@ -86,24 +191,60 @@ function sideFits(screen, want, atEdge, before) {
   return (before ? screen.endsWith(want) : screen.startsWith(want)) ? 'match' : 'mismatch';
 }
 
+// The table-view range of a span lying inside one table cell, or null.
+function cellRange(index, span) {
+  if (span.cell) return [span.v0, span.v1];
+  const { text, cellAt } = tableView(index);
+  if (!text) return null;
+  const v0 = cellAt[span.units[0]];
+  const v1 = cellAt[span.units[span.units.length - 1]] + 1;
+  if (v0 < 0 || v1 <= v0 || text.slice(v0, v1).includes(CELL_END)) return null;
+  return [v0, v1];
+}
+
+// Displayed neighbours of a span: [before, after, beforeAtEdge, afterAtEdge]. Inside a table cell
+// the neighbours are the rest of that cell: Claude re-lays tables, and the next column or the
+// row above is not the formula's neighbour in the message.
+function neighbours(index, span) {
+  const range = cellRange(index, span);
+  if (range) {
+    const { text } = tableView(index);
+    const start = text.lastIndexOf(CELL_END, range[0] - 1) + 1;
+    const end = text.indexOf(CELL_END, range[1]);
+    const before = text.slice(start, range[0]).replace(NOISE_ALL_RE, '');
+    const after = text.slice(range[1], end < 0 ? text.length : end).replace(NOISE_ALL_RE, '');
+    return [before, after, false, false];
+  }
+  const view = contextView(index);
+  const s = view.at[span.start];
+  const e = view.at[span.end];
+  const from = Math.max(0, s - CONTEXT_WINDOW);
+  const to = Math.min(view.text.length, e + CONTEXT_WINDOW);
+  return [view.text.slice(from, s), view.text.slice(e, to), from === 0, to === view.text.length];
+}
+
 /**
  * Whether a screen occurrence is the formula itself rather than a copy of its TeX in a diff, a file,
  * code or the input line: one displayed neighbour matches, or (unless `strict`) neither side can be
  * checked.
  */
-function contextFits(index, start, end, context, strict = false) {
+function contextFits(index, span, context, strict) {
   if (!context) return !strict;
-  const from = Math.max(0, start - CONTEXT_WINDOW);
-  const to = Math.min(index.text.length, end + CONTEXT_WINDOW);
-  const before = sideFits(index.text.slice(from, start).replace(SCREEN_NOISE_RE, ''), context.before, from === 0, true);
-  const after = sideFits(index.text.slice(end, to).replace(SCREEN_NOISE_RE, ''), context.after, to === index.text.length, false);
+  const [screenBefore, screenAfter, edgeBefore, edgeAfter] = neighbours(index, span);
+  // A formula that is a whole table cell in the message and a whole cell on screen.
+  if (!context.before && !context.after && !screenBefore && !screenAfter && cellRange(index, span)) return true;
+  const before = sideFits(screenBefore, context.before, edgeBefore, true);
+  const after = sideFits(screenAfter, context.after, edgeAfter, false);
+  // A short formula needs a matching neighbour and no contradicting one: a message quoting a line of
+  // a diff ("omit the block index $b$") matches the diff on one side only.
+  if (strict) return (before === 'match' || after === 'match') && before !== 'mismatch' && after !== 'mismatch';
   if (before === 'match' || after === 'match') return true;
-  return !strict && before !== 'mismatch' && after !== 'mismatch';
+  return before !== 'mismatch' && after !== 'mismatch';
 }
 
-function buildMatch(index, keyed, start, end) {
+function buildMatch(index, keyed, units) {
   const rows = new Map();
-  for (let i = start; i < end; i++) {
+  for (const i of units) {
     const p = index.pos[i];
     const row = Math.floor(p / index.cols);
     const col = p % index.cols;
@@ -117,10 +258,13 @@ function buildMatch(index, keyed, start, end) {
     }
   }
   const segments = [...rows.values()].sort((a, b) => a.row - b.row);
+  const start = Math.min(...units);
+  const end = Math.max(...units) + 1;
   const firstRow = segments[0].row;
   const lastRow = segments[segments.length - 1].row;
   // The formula owns its rows when nothing else printable shares the first or the last row.
-  const ownsRows = index.rowSpan[firstRow]?.[0] === start && index.rowSpan[lastRow]?.[1] === end - 1;
+  const ownsRows = index.rowSpan[firstRow]?.[0] === start && index.rowSpan[lastRow]?.[1] === end - 1
+    && units.length === end - start;
   return {
     id: `${keyed.it.display ? 'D' : 'I'}${segments[0].row}:${segments[0].col0}:${keyed.key}`,
     item: keyed.it,
@@ -129,7 +273,39 @@ function buildMatch(index, keyed, start, end) {
     end,
     segments,
     ownsRows,
+    units,
   };
+}
+
+// Screen occurrences of one key: exact first, then the loose view, then table cells.
+function spansOf(index, key, strict, accept) {
+  const spans = allIndexes(index.text, key).map((s) => {
+    const units = [];
+    for (let i = s; i < s + key.length; i++) units.push(i);
+    return { start: s, end: s + key.length, units };
+  });
+  if (spans.length) return spans;
+  const loose = looseForm(key);
+  if (!strict && accept(loose)) {
+    const view = looseView(index);
+    for (const s of allIndexes(view.text, loose)) {
+      const units = view.map.slice(s, s + loose.length);
+      spans.push({ start: units[0], end: units[units.length - 1] + 1, units });
+    }
+    if (spans.length) return spans;
+  }
+  const table = tableView(index);
+  if (!table.text) return spans;
+  for (const [needle, ok] of [[key, true], [loose, !strict && accept(loose)]]) {
+    if (!ok) continue;
+    for (const s of allIndexes(table.text, needle)) {
+      const units = table.map.slice(s, s + needle.length);
+      if (units.some((u) => u < 0)) continue;
+      spans.push({ start: Math.min(...units), end: Math.max(...units) + 1, units, cell: true, v0: s, v1: s + needle.length });
+    }
+    if (spans.length) break;
+  }
+  return spans;
 }
 
 /**
@@ -141,8 +317,9 @@ function buildMatch(index, keyed, start, end) {
  */
 export function locateFormulas(index, messages, extractor, { accept = acceptKey } = {}) {
   if (!index?.text || !Array.isArray(messages) || typeof extractor?.sourceEntry !== 'function') return [];
+  index.views ??= {};
   const found = [];
-  const looseHay = index.text.replace(SCREEN_NOISE_RE, '');
+  const looseHay = contextView(index).text;
   for (const md of messages) {
     if (typeof md !== 'string' || !md) continue;
     const entry = extractor.sourceEntry(md);
@@ -156,23 +333,20 @@ export function locateFormulas(index, messages, extractor, { accept = acceptKey 
       // A short formula such as `$b$` is too common to place by its text alone: it needs a
       // displayed neighbour that matches the message.
       const strict = !accept(keyed.key);
-      let spans = allIndexes(index.text, keyed.key).map((s) => [s, s + keyed.key.length]);
-      if (!spans.length && !strict && keyed.loose !== keyed.key && accept(keyed.loose)) {
-        const view = looseView(index);
-        spans = allIndexes(view.text, keyed.loose)
-          .map((s) => [view.map[s], view.map[s + keyed.loose.length - 1] + 1]);
-      }
-      for (const [start, end] of spans) {
-        if (contextFits(index, start, end, contexts[i], strict)) found.push(buildMatch(index, keyed, start, end));
+      for (const span of spansOf(index, keyed.key, strict, accept)) {
+        if (contextFits(index, span, contexts[i], strict)) found.push(buildMatch(index, keyed, span.units));
       }
     });
   }
-  found.sort((a, b) => (b.end - b.start) - (a.end - a.start) || a.start - b.start);
+  // Overlapping matches keep the longest key; cells, not text ranges, decide the overlap (a table
+  // cell's units are not contiguous in the squashed screen).
+  found.sort((a, b) => b.units.length - a.units.length || a.start - b.start);
   const kept = [];
+  const claimed = new Set();
   for (const m of found) {
-    if (kept.some((k) => m.start < k.end && k.start < m.end)) continue;
+    if (m.units.some((u) => claimed.has(u))) continue;
+    for (const u of m.units) claimed.add(u);
     kept.push(m);
   }
   return kept.sort((a, b) => a.start - b.start);
 }
-

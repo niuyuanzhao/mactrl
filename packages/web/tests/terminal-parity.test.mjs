@@ -581,7 +581,7 @@ test('terminal snapshot prefers selection, then a fresh copy, then the screen wi
   assert.deepEqual(readTerminalSnapshot({ ...term, hasSelection: () => true, getSelection: () => 'sel' }, 'x'), { text: 'sel', selected: true, truncated: false });
 });
 
-import { acceptKey, locateFormulas, screenIndex } from '../terminal/math-locate.js';
+import { acceptKey, locateFormulas, looseForm, screenIndex } from '../terminal/math-locate.js';
 import { createMathOverlay, fitScale, paletteColor, planMatch } from '../terminal/math-overlay.js';
 
 // Real Claude Code 2.1.337 fullscreen screens (80/120 columns) of one crafted answer, plus its
@@ -645,7 +645,8 @@ test('terminal math locator: real screens map every accepted source formula to i
   const buffer = fakeBuffer(screen);
   const index = screenIndex(buffer, buffer.rowsOf, 80);
   const matches = locateFormulas(index, [termmathSource()], ex);
-  assert.equal(matches.length, 27);
+  // All 28, including the long formula wrapped inside a table cell (read column by column).
+  assert.equal(matches.length, 28);
   const at = (source) => matches.find((m) => m.item.source === source);
   // Same cells the P0 capture recorded (rows/cols 0-based).
   assert.deepEqual(at('$a_1 + b_1$').segments, [{ row: 16, col0: 31, col1: 41 }]);
@@ -662,11 +663,14 @@ test('terminal math locator: real screens map every accepted source formula to i
   // A wrapped inline formula spans two rows; the blockquote bar between them is skipped.
   assert.ok(matches.some((m) => !m.item.display && m.segments.length === 2));
   assert.ok(matches.every((m) => m.segments.every((seg) => seg.col1 < 80)));
+  const cell = at('$\\sum_{k=0}^{n} \\binom{n}{k} a^{k} b^{n-k} = (a+b)^{n} \\quad \\text{and} \\quad \\prod_{j=1}^{m} (1 + x^{j}) \\ge 1 + \\sum_{j=1}^{m} x^{j}$');
+  assert.deepEqual(cell.segments, [{ row: 81, col0: 12, col1: 71 }, { row: 82, col0: 12, col1: 63 }, { row: 83, col0: 12, col1: 32 }],
+    'three pieces in the same table column, none from the neighbouring column');
   // The same answer at 120 columns: all found again, at the new places.
   const wideBuffer = fakeBuffer(termmathScreen(120));
   const wideIndex = screenIndex(wideBuffer, wideBuffer.rowsOf, 120);
   const wideMatches = locateFormulas(wideIndex, [termmathSource()], ex);
-  assert.equal(wideMatches.length, 27);
+  assert.equal(wideMatches.length, 28);
   assert.deepEqual(wideMatches.find((m) => m.item.source === '$a_1 + b_1$').segments, [{ row: 15, col0: 31, col1: 41 }]);
   // Nothing is located for a message that is not on screen.
   assert.deepEqual(locateFormulas(index, ['A different answer about $\\alpha+\\beta=\\gamma$ only.'], ex), []);
@@ -751,7 +755,7 @@ test('terminal math overlay: settles, marks cells, asks the transcript with its 
   await tick(); await tick(); await tick();
   const layer = doc.querySelector('.ws-math-layer');
   assert.ok(layer && layer.parentNode === screenEl, 'the layer lives inside .xterm-screen');
-  assert.equal(overlay.matches.length, 27);
+  assert.equal(overlay.matches.length, 28);
   assert.deepEqual(asked, ['']);
   const marks = findAll(layer, (n) => n.classList?.contains('ws-math-mark'));
   // $a_1 + b_1$ at row 16, cols 31-41: 6 px cells, 13 px rows.
@@ -764,7 +768,7 @@ test('terminal math overlay: settles, marks cells, asks the transcript with its 
   timers.advance(1500);
   await tick(); await tick();
   assert.deepEqual(asked, ['', 'stamp-1']);
-  assert.equal(overlay.matches.length, 27, 'unchanged keeps the cached messages');
+  assert.equal(overlay.matches.length, 28, 'unchanged keeps the cached messages');
   // A resize hides the layer until tmux has had time to redraw.
   listeners.resize.forEach((fn) => fn());
   assert.equal(layer.classList.contains('is-held'), true);
@@ -982,6 +986,61 @@ test('terminal math locator: single-letter formulas are placed only where their 
   const ending = '开头只交代按单个块的证明方式，最后再把它记作 $b$';
   const top = fakeBuffer('$b$ in a diff line\n开头只交代按单个块的证明方式，最后再把它记作 $b$\n');
   assert.deepEqual(locateFormulas(screenIndex(top, top.rowsOf, 80), [ending], ex).map((m) => m.segments[0].row), [1]);
+});
+
+test('terminal math locator: neighbours are read across rows, list markers, table re-layouts and Markdown quirks', (t) => {
+  const ctx = loadVendoredMath();
+  if (!ctx) { t.skip('vendor/dist not synced'); return; }
+  const ex = createMathExtractor({ markdownIt: ctx.markdownit, mathSplit: ctx.MathSplit });
+  const locate = (screen, md, cols = 60) => {
+    const buffer = fakeBuffer(`${screen}\n`);
+    return locateFormulas(screenIndex(buffer, buffer.rowsOf, cols), [md], ex).map((m) => [m.item.source, m.segments.map((g) => [g.row, g.col0, g.col1])]);
+  };
+  // A nested ordered list is lettered on screen (`a.`), and the item starts on its own row.
+  assert.deepEqual(locate('  有两种写法：\n    a. 连发 $k$ 帧，发完最后一帧再放令牌。', '有两种写法：\n\n1. 连发 $k$ 帧，发完最后一帧再放令牌。'),
+    [['$k$', [[1, 12, 14]]]]);
+  // A bullet list: the next item's marker sits between a formula and its neighbour.
+  assert.deepEqual(locate('  解出：\n  - $\\alpha_1=\\sin t$\n  - $\\alpha_2=\\cos t$\n  结论：两个系数都有界。',
+    '解出：\n- $\\alpha_1=\\sin t$\n- $\\alpha_2=\\cos t$\n\n结论：两个系数都有界。').map(([src]) => src),
+    ['$\\alpha_1=\\sin t$', '$\\alpha_2=\\cos t$']);
+  // A boxed table: neighbours are the rest of the cell, a wrapped cell is read down its column, and a
+  // formula that is a whole cell is a whole cell on both sides.
+  const table = [
+    '| 场合 | 原写法 | 说明 |',
+    '|---|---|---|',
+    '| 读出噪声 $\\sigma_v,\\sigma_r$ | $\\sigma_V,\\sigma_R$，下标就是状态 | $i$ |',
+  ].join('\n');
+  // Pad by display width (CJK cells are two columns wide) so the bars line up as Claude draws them.
+  const cellWidth = (text) => [...text].reduce((n, ch) => n + (/[\u2e80-\ua4cf\uff00-\uff60]/.test(ch) ? 2 : 1), 0);
+  const widths = [20, 17, 4];
+  const row = (cells) => `  │ ${cells.map((c, j) => c + ' '.repeat(widths[j] - cellWidth(c))).join(' │ ')} │`;
+  const rule = (l, m, r) => `  ${l}${widths.map((w) => '─'.repeat(w + 2)).join(m)}${r}`;
+  const boxed = [
+    '  下面是对照：',
+    rule('┌', '┬', '┐'),
+    row(['场合', '原写法', '说明']),
+    rule('├', '┼', '┤'),
+    row(['读出噪声', '$\\sigma_V,\\sigma_', '$i$']),
+    row(['$\\sigma_v,\\sigma_r$', 'R$，下标就是状态', '']),
+    rule('└', '┴', '┘'),
+    '  以上就是这次对照的全部内容。',
+  ].join('\n');
+  const found = locate(boxed, `下面是对照：\n\n${table}\n\n以上就是这次对照的全部内容。`, 54);
+  assert.deepEqual(found.map(([src]) => src).sort(), ['$\\sigma_V,\\sigma_R$', '$\\sigma_v,\\sigma_r$', '$i$'].sort());
+  assert.deepEqual(found.find(([src]) => src === '$\\sigma_V,\\sigma_R$')[1], [[4, 27, 43], [5, 27, 28]], 'both pieces in the second column');
+  // `\{` keeps its backslash on screen while `\}` loses it; a lone `=` line in a display block is
+  // read as a heading underline and disappears.
+  assert.deepEqual(locate('  记录 $K\\in\\{8,32}$ 的捕获比，然后比较两组结果。', '记录 $K\\in\\{8,32\\}$ 的捕获比，然后比较两组结果。').map(([src]) => src),
+    ['$K\\in\\{8,32\\}$']);
+  const display = '先写出矩阵的定义如下所示：\n\n$$\nF_{n}\n=\n[\\phi_0,\\ldots,\\phi_{n-1}]\n$$\n\n其中每一列都是傅里叶向量。';
+  assert.deepEqual(locate('  先写出矩阵的定义如下所示：\n\n  $$\n  F_{n}\n  [\\phi_0,\\ldots,\\phi_{n-1}]\n  $$\n\n  其中每一列都是傅里叶向量。', display).map(([src]) => src.replace(/\n/g, ' ')),
+    ['$$ F_{n} = [\\phi_0,\\ldots,\\phi_{n-1}] $$']);
+  // The loose form drops emphasis marks and any backslash before ASCII punctuation, on both sides.
+  assert.equal(looseForm('$\\{x_1\\}*$'), '${x1}$');
+  // A message quoting a diff line matches the diff on one side only: the short formula stays undrawn there.
+  const quoting = '我把 "omit the block index $b$" 换成了显式说明，正文其余部分保持不变。';
+  assert.deepEqual(locate('  14 -lock index $b$. The inner product\n  我把 "omit the block index $b$" 换成了显式说明，正文其余部分保持不变。', quoting),
+    [['$b$', [[1, 29, 31]]]]);
 });
 
 // A small overlay rig over a fake terminal: 40 columns of 6x13 px cells.

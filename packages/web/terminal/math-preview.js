@@ -71,6 +71,17 @@ export function renderedForm(src) {
   return String(src).replace(/\\([!-/:-@[-`{-~])/g, '$1');
 }
 
+/**
+ * Screen form of a formula's source: renderedForm, and a line made only of `=` or `-` right after a
+ * text line is dropped (Claude Code's Markdown reads it as a setext heading underline, as in a
+ * display block written `F\n=\nG`).
+ */
+export function screenForm(src) {
+  const lines = String(src).split('\n');
+  const kept = lines.filter((line, i) => !(i > 0 && /^\s*(?:=+|-+)\s*$/.test(line) && lines[i - 1].trim()));
+  return renderedForm(kept.join('\n'));
+}
+
 // Claude Code draws box-drawing and block glyphs (table borders, the blockquote bar) into wrapped
 // formula rows; they are never TeX, so the matching form drops them together with whitespace.
 const DECOR_RE = /[\u2500-\u259f]/g;
@@ -106,6 +117,8 @@ const LINE_MARK_RE = /^\s*(?:(?:[-*+]|\d+[.)]|#{1,6}|>)\s+)+/;
 const FENCE_MARK_RE = /^\s*(?:`{3,}|~{3,})/;
 const LETTER_RE = /\p{L}/gu;
 const INLINE_CODE_RE = /(`+)[^\n]*?\1/g;
+const TABLE_ROW_RE = /^\s*\|.*\|\s*$/;
+const TABLE_RULE_RE = /^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)*\|?\s*$/;
 
 /** Formula extraction over a pluggable markdown-it factory and KaTeX splitter. */
 export function createMathExtractor({ markdownIt, mathSplit }) {
@@ -222,7 +235,7 @@ export function createMathExtractor({ markdownIt, mathSplit }) {
       return entry;
     }
     const keyed = extract(md, false).items.map((it) => {
-      const key = squash(renderedForm(it.source));
+      const key = squash(screenForm(it.source));
       return { it, key, loose: emphasisFree(key) };
     });
     entry = { keyed, prose: null, code: null, layout: null };
@@ -277,7 +290,7 @@ export function createMathExtractor({ markdownIt, mathSplit }) {
       if (at < 0) return null;
       cursor = at + k.it.source.length;
       skip.fill(2, at, cursor);
-      return { before: contextBefore(src, at), after: contextAfter(src, cursor) };
+      return tableCellContext(src, at, cursor) ?? { before: contextBefore(src, at), after: contextAfter(src, cursor) };
     });
     // Prose pieces never span code or a formula: on screen those sit between them.
     const chunks = [];
@@ -298,36 +311,53 @@ export function createMathExtractor({ markdownIt, mathSplit }) {
     return { contexts, chunks };
   }
 
+  // Displayed text of one source line next to a formula: list/heading/quote markers and fence
+  // lines are not shown; a table row shows its cells without the pipes.
+  const shownLine = (line) => (FENCE_MARK_RE.test(line) || TABLE_RULE_RE.test(line) ? '' : contextForm(line.replace(LINE_MARK_RE, '')));
+
+  // The CONTEXT_CHARS displayed characters before a formula, reading back across lines as needed.
   function contextBefore(src, pos) {
     let lineStart = pos > 0 ? src.lastIndexOf('\n', pos - 1) + 1 : 0;
-    let text = src.slice(lineStart, pos).replace(LINE_MARK_RE, '');
-    for (let hops = 0; hops <= 3; hops++) {
-      const c = contextForm(text);
-      if (c) return c.slice(-CONTEXT_CHARS);
-      if (lineStart === 0) return '';
+    let acc = contextForm(src.slice(lineStart, pos).replace(LINE_MARK_RE, ''));
+    for (let hops = 0; acc.length < CONTEXT_CHARS && lineStart > 0 && hops < 6; hops++) {
       const prevEnd = lineStart - 1;
       lineStart = prevEnd > 0 ? src.lastIndexOf('\n', prevEnd - 1) + 1 : 0;
-      const line = src.slice(lineStart, prevEnd);
-      text = FENCE_MARK_RE.test(line) ? '' : line.replace(LINE_MARK_RE, '');
+      acc = shownLine(src.slice(lineStart, prevEnd)) + acc;
     }
-    return '';
+    return acc.slice(-CONTEXT_CHARS);
   }
 
+  // The CONTEXT_CHARS displayed characters after a formula, reading on across lines as needed.
   function contextAfter(src, pos) {
     let lineEnd = src.indexOf('\n', pos);
     if (lineEnd < 0) lineEnd = src.length;
-    let text = src.slice(pos, lineEnd);
-    for (let hops = 0; hops <= 3; hops++) {
-      const c = contextForm(text);
-      if (c) return c.slice(0, CONTEXT_CHARS);
-      if (lineEnd >= src.length) return '';
+    let acc = contextForm(src.slice(pos, lineEnd));
+    for (let hops = 0; acc.length < CONTEXT_CHARS && lineEnd < src.length && hops < 6; hops++) {
       const nextStart = lineEnd + 1;
       lineEnd = src.indexOf('\n', nextStart);
       if (lineEnd < 0) lineEnd = src.length;
-      const line = src.slice(nextStart, lineEnd);
-      text = FENCE_MARK_RE.test(line) ? '' : line.replace(LINE_MARK_RE, '');
+      acc += shownLine(src.slice(nextStart, lineEnd));
     }
-    return '';
+    return acc.slice(0, CONTEXT_CHARS);
+  }
+
+  // A formula in a Markdown table cell: its neighbours are the rest of that cell only (possibly
+  // empty). Null when the formula is not in a table row.
+  function tableCellContext(src, at, end) {
+    const lineStart = at > 0 ? src.lastIndexOf('\n', at - 1) + 1 : 0;
+    let lineEnd = src.indexOf('\n', end);
+    if (lineEnd < 0) lineEnd = src.length;
+    const line = src.slice(lineStart, lineEnd);
+    if (!TABLE_ROW_RE.test(line)) return null;
+    const left = src.slice(lineStart, at);
+    const right = src.slice(end, lineEnd);
+    const cellStart = left.lastIndexOf('|');
+    const cellEnd = right.indexOf('|');
+    if (cellStart < 0 || cellEnd < 0) return null;
+    return {
+      before: contextForm(left.slice(cellStart + 1)).slice(-CONTEXT_CHARS),
+      after: contextForm(right.slice(0, cellEnd)).slice(0, CONTEXT_CHARS),
+    };
   }
 
   /**

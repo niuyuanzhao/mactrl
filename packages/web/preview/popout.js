@@ -10,6 +10,7 @@
 // The main window treats the popout as gone on any of: gone{closed} (sent on pagehide), a closed
 // window reference (checked every second), or heartbeat silence (6 s, then a ping with 1.5 s grace).
 import { WaiterRegistry } from '../shared/events.js';
+import { confirmUnload } from '../shared/window-lease.js';
 
 export const POPOUT_CHANNEL = 'ws-pop';
 
@@ -19,7 +20,7 @@ const PRE_KEY = 'pop:pre';
 const HOST_KEY = 'pop:host';
 
 const timing = Object.freeze({
-  check: 1000, silence: 6000, pingWait: 1500, pullWait: 1500, goneWithRef: 400, goneWithoutRef: 1500,
+  check: 1000, silence: 6000, pingWait: 1500, pullWait: 1500,
   stubDelay: 300, claimWait: 1000, bootWait: 300, alive: 2000, geomEvery: 15000, geomDebounce: 300,
   openWait: 120000,
 });
@@ -408,11 +409,12 @@ export function createPreviewPopout({
     } else if (m.t === 'gone' && popped) {
       // pagehide fires for reloads too: a reloading popout says `here` again before the recheck.
       const at = now();
-      later(() => {
-        if (!popped) return;
-        if (popWin ? !popWin.closed : seenAt > at) return;
-        gone(m);
-      }, popWin ? timing.goneWithRef : timing.goneWithoutRef);
+      confirmUnload({
+        later,
+        ref: popWin,
+        stillPending: () => popped && seenAt <= at,
+        onGone: () => gone(m),
+      });
     } else if (m.t === 'preview-explain-ask' && typeof m.request_id === 'string' && m.request_id) {
       if (!popped || !hostId || m.host !== hostId || !freshExplainRequest(m)) return;
       const seq = ++explainRouteSeq;

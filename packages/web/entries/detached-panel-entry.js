@@ -8,6 +8,7 @@ import {
   startExitReporter,
 } from './app-lifecycle.js';
 import { mountControlPanel } from '../views/control-panel-view.js';
+import { createDetachedLease } from '../shared/window-lease.js';
 
 function hasControlPanelBundle(capabilities) {
   if (!capabilities || typeof capabilities !== 'object') return false;
@@ -44,11 +45,6 @@ export async function createDetachedPanelShell({
   const bag = createCleanupBag();
   const { listen, trackedRepeat } = bag;
   let panel = null;
-  let panelBus = null;
-  let retired = false;
-  let retiring = false;
-  let localClaim = '';
-  let claimAt = 0;
 
   function query(id) {
     return doc && typeof doc.getElementById === 'function' ? doc.getElementById(id) : null;
@@ -66,17 +62,6 @@ export async function createDetachedPanelShell({
   });
   const { showAuthExpired, showToast } = banners;
 
-  function sendWindowState(type, extra = {}) {
-    panelBus?.postMessage({
-      type,
-      kind: windowKind,
-      claim: localClaim,
-      at: claimAt,
-      view: isServiceWindow ? panel?.view : undefined,
-      ...extra,
-    });
-  }
-
   function setHostVisible(visible) {
     const host = query('optional-panels');
     const pane = query('control-panel-pane');
@@ -84,62 +69,40 @@ export async function createDetachedPanelShell({
     if (pane) pane.hidden = !visible;
   }
 
-  function claimWindow() {
-    if (retiring || bag.disposed) return;
-    localClaim = win?.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
-    claimAt = Date.now();
-    retired = false;
-    query('window-retired')?.setAttribute('hidden', '');
-    setClass(doc?.body, 'window-retired', false);
-    if (panel) {
-      setHostVisible(true);
-      if (isCodeWindow) {
-        panel.code?.open?.();
-      } else {
-        panel.activate();
-      }
+  // Show and start the mounted panel while this window owns it (a no-op before the panel mounts).
+  function showOwned() {
+    if (!panel || lease.retired) return;
+    setHostVisible(true);
+    if (isCodeWindow) {
+      panel.code?.open?.();
+    } else {
+      panel.activate();
     }
-    sendWindowState('claim');
   }
 
-  async function retireWindow() {
-    if (retired || retiring || bag.disposed) return;
-    retiring = true;
-    if (isCodeWindow && panel?.code) {
-      await panel.code.handover?.();
-      panel.code.close?.();
-      panel.code.frame?.removeAttribute?.('src');
-    }
-    if (bag.disposed) return;
-    if (isServiceWindow) {
-      panel?.deactivate?.();
-      setHostVisible(false);
-    }
-    retiring = false;
-    retired = true;
-    sendWindowState('gone');
-    try { win?.close?.(); } catch { /* Desktop webviews may not support close. */ }
-    setClass(doc?.body, 'window-retired', true);
-    query('window-retired')?.removeAttribute('hidden');
-  }
-
-  function openDetachedBus() {
-    if (panelBus || typeof win?.BroadcastChannel !== 'function') return;
-    panelBus = new win.BroadcastChannel('ws:detached-panels');
-    bag.add(() => panelBus.close());
-    listen(panelBus, 'message', ({ data: m }) => {
-      if (m?.type === 'who') {
-        if (!retired && !retiring) sendWindowState('here');
-        return;
+  const lease = createDetachedLease({
+    window: win,
+    document: doc,
+    kind: windowKind,
+    listen,
+    isDisposed: () => bag.disposed,
+    describe: () => ({ view: isServiceWindow ? panel?.view : undefined }),
+    onOwned: () => showOwned(),
+    onRetire: async () => {
+      if (isCodeWindow && panel?.code) {
+        await panel.code.handover?.();
+        panel.code.close?.();
+        panel.code.frame?.removeAttribute?.('src');
       }
-      if (m?.kind !== windowKind || typeof m.claim !== 'string' || !m.claim || retired || retiring) return;
-      if (m.type === 'pull' && m.claim === localClaim) void retireWindow();
-      if ((m.type === 'claim' || m.type === 'here') && Number.isFinite(m.at)
-        && (m.at > claimAt || (m.at === claimAt && m.claim > localClaim))) {
-        void retireWindow();
+      if (bag.disposed) return;
+      if (isServiceWindow) {
+        panel?.deactivate?.();
+        setHostVisible(false);
       }
-    });
-  }
+    },
+  });
+  const retireWindow = () => lease.retire();
+  const claimWindow = () => lease.claim();
 
   function dispose() {
     bag.dispose(() => {
@@ -152,7 +115,9 @@ export async function createDetachedPanelShell({
   try {
     bag.add(api.subscribeAuthRequired?.(showAuthExpired));
 
-    openDetachedBus();
+    // This window owns the panel from its first line: claiming before anything loads makes a reload
+    // a handover the opener never sees.
+    bag.add(lease.start());
 
     // Apply SSR/client body classes immediately so CSS shows only the panel surface.
     setClass(doc?.body, 'win', true);
@@ -188,11 +153,7 @@ export async function createDetachedPanelShell({
       });
       if (isServiceWindow && initialView) panel.show(initialView);
     }
-
-    claimWindow();
-    listen(win, 'pagehide', () => { if (!retired) sendWindowState('gone'); });
-    listen(win, 'pageshow', (event) => { if (event?.persisted && !retired) claimWindow(); });
-    listen(query('window-continue'), 'click', claimWindow);
+    showOwned();
 
     if (isCodeWindow) {
       const code = panel?.code;
@@ -211,7 +172,7 @@ export async function createDetachedPanelShell({
         void retireWindow();
       }, true);
       listen(doc, 'keydown', (event) => {
-        if (event.key !== 'Escape' || retired) return;
+        if (event.key !== 'Escape' || lease.retired) return;
         event.stopImmediatePropagation();
         void retireWindow();
       }, true);
@@ -253,7 +214,7 @@ export async function createDetachedPanelShell({
   return {
     get disposed() { return bag.disposed; },
     get windowKind() { return windowKind; },
-    get retired() { return retired; },
+    get retired() { return lease.retired; },
     get panel() { return panel; },
     api,
     showToast,

@@ -11,6 +11,7 @@ import {
   sendExitReport, showUpdateBar, startExitReporter,
 } from './app-lifecycle.js';
 import { mountExplainer } from '../views/explainer-view.js';
+import { createDetachedLease } from '../shared/window-lease.js';
 
 const DOC_VENDOR_STYLES = Object.freeze([
   '/static/vendor/dist/katex.min.css',
@@ -92,11 +93,6 @@ export async function createDetachedExplainerShell({
   const freshBusExplainRequest = createExplainRequestDeduper();
   let explainer = null;
   let explainerActivated = false;
-  let panelBus = null;
-  let retired = false;
-  let retiring = false;
-  let localClaim = '';
-  let claimAt = 0;
 
   function query(id) {
     return doc && typeof doc.getElementById === 'function' ? doc.getElementById(id) : null;
@@ -114,19 +110,9 @@ export async function createDetachedExplainerShell({
   });
   const { showAuthExpired, showToast } = banners;
 
-  function sendWindowState(type, extra = {}) {
-    panelBus?.postMessage({
-      type,
-      kind: 'explain',
-      claim: localClaim,
-      at: claimAt,
-      ...extra,
-    });
-  }
-
   function syncVisible() {
     const exPanel = query('explainer-panel');
-    const visible = !retired && Boolean(explainer);
+    const visible = !lease.retired && Boolean(explainer);
     if (exPanel) exPanel.hidden = !visible;
     if (visible && explainer) {
       if (!explainerActivated) {
@@ -139,54 +125,27 @@ export async function createDetachedExplainerShell({
     }
   }
 
-  function claimWindow() {
-    if (retiring || bag.disposed) return;
-    localClaim = win?.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
-    claimAt = Date.now();
-    retired = false;
-    query('window-retired')?.setAttribute('hidden', '');
-    setClass(doc?.body, 'window-retired', false);
-    syncVisible();
-    sendWindowState('claim');
-  }
-
-  async function retireWindow() {
-    if (retired || retiring || bag.disposed) return;
-    retiring = true;
-    explainer?.beforeHide?.();
-    explainer?.controller?.suspend?.();
-    const exPanel = query('explainer-panel');
-    if (exPanel) exPanel.hidden = true;
-    retiring = false;
-    retired = true;
-    sendWindowState('gone');
-    try { win?.close?.(); } catch { /* Desktop webviews may not support close. */ }
-    setClass(doc?.body, 'window-retired', true);
-    query('window-retired')?.removeAttribute('hidden');
-  }
-
-  function openDetachedBus() {
-    if (panelBus || typeof win?.BroadcastChannel !== 'function') return;
-    panelBus = new win.BroadcastChannel('ws:detached-panels');
-    bag.add(() => panelBus.close());
-    listen(panelBus, 'message', ({ data: m }) => {
-      if (m?.type === 'who') {
-        if (!retired && !retiring) sendWindowState('here');
-        return;
-      }
-      if (m?.kind !== 'explain' || typeof m.claim !== 'string' || !m.claim || retired || retiring) return;
-      if (m.type === 'pull' && m.claim === localClaim) void retireWindow();
-      if (m.type === 'explain-ask' && m.claim === localClaim && freshBusExplainRequest(m)) {
-        const accepted = explainer?.sendContext?.(m.ctx, { surface: m.ctx?.preview_ref ? 'preview' : 'box' }) === true;
-        panelBus?.postMessage({ type: 'explain-ack', kind: 'explain', claim: localClaim, request_id: m.request_id, accepted });
-        return;
-      }
-      if ((m.type === 'claim' || m.type === 'here') && Number.isFinite(m.at)
-        && (m.at > claimAt || (m.at === claimAt && m.claim > localClaim))) {
-        void retireWindow();
-      }
-    });
-  }
+  const lease = createDetachedLease({
+    window: win,
+    document: doc,
+    kind: 'explain',
+    listen,
+    isDisposed: () => bag.disposed,
+    onOwned: () => syncVisible(),
+    onRetire: () => {
+      explainer?.beforeHide?.();
+      explainer?.controller?.suspend?.();
+      const exPanel = query('explainer-panel');
+      if (exPanel) exPanel.hidden = true;
+    },
+    onAsk: (m, reply) => {
+      if (!freshBusExplainRequest(m)) return;
+      const accepted = explainer?.sendContext?.(m.ctx, { surface: m.ctx?.preview_ref ? 'preview' : 'box' }) === true;
+      reply({ type: 'explain-ack', request_id: m.request_id, accepted });
+    },
+  });
+  const retireWindow = () => lease.retire();
+  const claimWindow = () => lease.claim();
 
   function dispose() {
     bag.dispose(() => {
@@ -199,7 +158,9 @@ export async function createDetachedExplainerShell({
   try {
     bag.add(api.subscribeAuthRequired?.(showAuthExpired));
 
-    openDetachedBus();
+    // This window owns the panel from its first line: claiming before anything loads makes a reload
+    // a handover the opener never sees, instead of the panel docking back there while this page boots.
+    bag.add(lease.start());
 
     setClass(doc?.body, 'win', true);
     setClass(doc?.body, 'win-explain', true);
@@ -251,10 +212,7 @@ export async function createDetachedExplainerShell({
       }
     }
 
-    claimWindow();
-    listen(win, 'pagehide', () => { if (!retired) sendWindowState('gone'); });
-    listen(win, 'pageshow', (event) => { if (event?.persisted && !retired) claimWindow(); });
-    listen(query('window-continue'), 'click', claimWindow);
+    syncVisible();
     if (query('exdock')) query('exdock').hidden = false;
 
     if (!bag.disposed && doc && typeof doc.createElement === 'function' && win?.location?.protocol?.startsWith?.('http')) {
@@ -292,7 +250,7 @@ export async function createDetachedExplainerShell({
 
   return {
     get disposed() { return bag.disposed; },
-    get retired() { return retired; },
+    get retired() { return lease.retired; },
     get explainer() { return explainer; },
     api,
     showToast,

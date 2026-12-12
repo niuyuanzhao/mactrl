@@ -21,7 +21,9 @@ from tornado.netutil import bind_sockets
 from mpworkspace import site_routes
 from mpworkspace.app import close_workspace_app, create_workspace_app
 from mpworkspace.config import WorkspaceConfig
-from mpworkspace.site_routes import LAZY_ASSET_NAMES, StaticAssets, stamp_index_html
+from mpworkspace.site_routes import LAZY_ASSET_NAMES, StaticAssets, page_template_for, stamp_page_html
+
+WEB_DIR = Path(__file__).resolve().parents[2] / "web"
 
 
 def _make_config(tmp_path: Path, **kwargs) -> WorkspaceConfig:
@@ -178,7 +180,7 @@ def test_static_assets_read_cached_does_not_hold_lock_during_disk_read(tmp_path:
         assets.close()
 
 
-def test_stamp_index_html_importmap_lazy_assets_capabilities_and_subpage_modes() -> None:
+def test_stamp_page_html_importmap_lazy_assets_capabilities_and_page_modes() -> None:
     sample_html = (
         "<!doctype html><html><head>"
         '<link rel="stylesheet" href="/static/shared/tokens.css">\n'
@@ -246,7 +248,7 @@ def test_stamp_index_html_importmap_lazy_assets_capabilities_and_subpage_modes()
         assert expected in LAZY_ASSET_NAMES
 
     # Default mode: valid importmap before module script, no capabilities when omitted, full CSS kept.
-    default_out = stamp_index_html(sample_html, "ver123", stamps)
+    default_out = stamp_page_html(sample_html, "ver123", stamps)
     match = re.search(r'<script type="importmap">(\{.*?\})</script>', default_out)
     assert match is not None
     importmap = json.loads(match.group(1))
@@ -273,55 +275,57 @@ def test_stamp_index_html_importmap_lazy_assets_capabilities_and_subpage_modes()
     assert lazy_urls["mathsplit.js"] == "/static/vendor/dist/mathsplit.js?v=119"
     assert lazy_urls["mathsplit.min.js"] == "/static/vendor/dist/mathsplit.min.js?v=120"
 
-    # Capabilities injection + svc mode: body class, stripped xterm & preview CSS, swapped entry.
+    # Detached panel windows render from their own template: body classes, the panel stylesheets in
+    # <head> (render-blocking, so the first paint is already the panel) and the window's entry module.
+    window_html = (
+        "<!doctype html><html><head>"
+        '<link rel="stylesheet" href="/static/shared/tokens.css">\n'
+        '<link rel="stylesheet" href="/static/app.css">\n'
+        "</head><body><main id=\"ws-main\"></main></body></html>"
+    )
     caps = {"bundles": ["control-panel", "explainer"], "version": "1.2.3"}
-    svc_out = stamp_index_html(sample_html, "ver123", stamps, capabilities=caps, page_mode="svc")
+    assert page_template_for("") == "index.html" and page_template_for("pop") == "index.html"
+    for mode in ("svc", "code", "explain"):
+        assert page_template_for(mode) == "window.html"
+
+    svc_out = stamp_page_html(window_html, "ver123", stamps, capabilities=caps, page_mode="svc")
     assert 'window.__CAPABILITIES__={"bundles": ["control-panel", "explainer"], "version": "1.2.3"};' in svc_out
     assert '<body class="win ws-service-window">' in svc_out
-    assert "xterm.css" not in svc_out
-    assert "terminal-fonts.css" not in svc_out
-    assert "preview.css" not in svc_out
-    assert "/static/app.css?v=103" in svc_out
+    assert '<link rel="stylesheet" href="/static/control-panel/control-panel.css?v=123" data-control-panel-css>' in svc_out
+    assert svc_out.index("control-panel.css") < svc_out.index("</head>")
     assert 'src="/static/entries/detached-panel-entry.js?v=106"' in svc_out
+    assert svc_out.index('<script type="module" src="/static/entries/detached-panel-entry.js') > svc_out.index("<body")
+    assert 'type="module" src="/static/entries/main-entry.js' not in svc_out
+    assert "xterm.css" not in svc_out and "preview.css" not in svc_out
 
-    # code mode: body class, stripped xterm & preview CSS, swapped entry.
-    code_out = stamp_index_html(sample_html, "ver123", stamps, capabilities=caps, page_mode="code")
+    code_out = stamp_page_html(window_html, "ver123", stamps, capabilities=caps, page_mode="code")
     assert '<body class="win win-code ws-code-window">' in code_out
-    assert "xterm.css" not in code_out
-    assert "terminal-fonts.css" not in code_out
-    assert "preview.css" not in code_out
+    assert "/static/control-panel/control-panel.css?v=123" in code_out
     assert 'src="/static/entries/detached-panel-entry.js?v=106"' in code_out
 
-    # explain mode: body class, stripped xterm CSS only, keeps preview.css, swapped explainer entry.
-    explain_out = stamp_index_html(sample_html, "ver123", stamps, capabilities=caps, page_mode="explain")
+    explain_out = stamp_page_html(window_html, "ver123", stamps, capabilities=caps, page_mode="explain")
     assert '<body class="win win-explain ws-explainer-window">' in explain_out
-    assert "xterm.css" not in explain_out
-    assert "terminal-fonts.css" not in explain_out
-    assert "/static/preview/preview.css?v=104" in explain_out
+    head = explain_out.split("</head>")[0]
+    assert "/static/preview/preview.css?v=104" in head
+    assert "/static/vendor/dist/katex.min.css?v=118" in head
+    assert '<link rel="stylesheet" href="/static/explainer/explainer.css?v=125" data-explainer-css>' in head
     assert 'src="/static/entries/detached-explainer-entry.js?v=107"' in explain_out
+    assert 'href="/static/control-panel/control-panel.css' not in head
 
-    # pop mode: body class, stripped xterm CSS, keeps preview.css and main-entry.js.
-    pop_out = stamp_index_html(sample_html, "ver123", stamps, capabilities=caps, page_mode="pop")
+    # pop mode: the workspace page itself, body class, terminal CSS stripped, keeps preview.css and main-entry.js.
+    pop_out = stamp_page_html(sample_html, "ver123", stamps, capabilities=caps, page_mode="pop")
     assert '<body class="pop">' in pop_out
     assert "xterm.css" not in pop_out
     assert "terminal-fonts.css" not in pop_out
     assert "/static/preview/preview.css?v=104" in pop_out
     assert 'src="/static/entries/main-entry.js?v=105"' in pop_out
 
-    # Fallback when dedicated entries are absent from stamps: keeps main-entry.js cleanly.
-    stamps_no_dedicated = {
-        k: v for k, v in stamps.items()
-        if k not in ("entries/detached-panel-entry.js", "entries/detached-explainer-entry.js")
-    }
-    svc_fallback = stamp_index_html(sample_html, "ver123", stamps_no_dedicated, page_mode="svc")
-    assert '<body class="win ws-service-window">' in svc_fallback
-    assert 'src="/static/entries/main-entry.js?v=105"' in svc_fallback
-    explain_fallback = stamp_index_html(sample_html, "ver123", stamps_no_dedicated, page_mode="explain")
-    assert '<body class="win win-explain ws-explainer-window">' in explain_fallback
-    assert 'src="/static/entries/main-entry.js?v=105"' in explain_fallback
+    # A window template without the slots it needs is a packaging error, not something to paper over.
+    with pytest.raises(ValueError):
+        stamp_page_html("<html><body></body></html>", "v0", stamps, page_mode="svc")
 
     # No JS/MJS files -> omit importmap completely.
-    css_only = stamp_index_html("<html><head></head><body></body></html>", "v0", {"app.css": 1})
+    css_only = stamp_page_html("<html><head></head><body></body></html>", "v0", {"app.css": 1})
     assert "importmap" not in css_only
 
 
@@ -351,6 +355,12 @@ def test_landing_handler_subpage_modes_and_capabilities(tmp_path: Path) -> None:
     (static / "entries" / "main-entry.js").write_text("export {};", encoding="utf-8")
     (static / "entries" / "detached-panel-entry.js").write_text("export {};", encoding="utf-8")
     (static / "entries" / "detached-explainer-entry.js").write_text("export {};", encoding="utf-8")
+    shutil.copyfile(WEB_DIR / "window.html", static / "window.html")
+    (static / "control-panel").mkdir()
+    (static / "control-panel" / "control-panel.css").write_text(".cp{}", encoding="utf-8")
+    (static / "explainer").mkdir()
+    (static / "explainer" / "explainer.css").write_text(".ex{}", encoding="utf-8")
+    (static / "vendor" / "dist" / "katex.min.css").write_text(".katex{}", encoding="utf-8")
 
     fake_bundle = SimpleNamespace(name="explainer", routes=lambda _ctx: [], close=lambda: None)
 
@@ -376,20 +386,21 @@ def test_landing_handler_subpage_modes_and_capabilities(tmp_path: Path) -> None:
                 "ui_prefs_rev": "default",
             }
 
-            svc = (await client.fetch(base + "/?win=svc")).body.decode()
-            assert '<body class="win ws-service-window">' in svc
-            assert "xterm.css" not in svc and "terminal-fonts.css" not in svc and "preview.css" not in svc
-            assert "/static/entries/detached-panel-entry.js?v=" in svc
-
-            code = (await client.fetch(base + "/?win=code")).body.decode()
-            assert '<body class="win win-code ws-code-window">' in code
-            assert "xterm.css" not in code and "terminal-fonts.css" not in code and "preview.css" not in code
-            assert "/static/entries/detached-panel-entry.js?v=" in code
-
-            explain = (await client.fetch(base + "/?win=explain")).body.decode()
-            assert '<body class="win win-explain ws-explainer-window">' in explain
-            assert "xterm.css" not in explain and "terminal-fonts.css" not in explain and "/static/preview/preview.css?v=" in explain
-            assert "/static/entries/detached-explainer-entry.js?v=" in explain
+            for query, body_class, entry, panel_css in (
+                ("svc", "win ws-service-window", "detached-panel-entry.js", "control-panel/control-panel.css"),
+                ("code", "win win-code ws-code-window", "detached-panel-entry.js", "control-panel/control-panel.css"),
+                ("explain", "win win-explain ws-explainer-window", "detached-explainer-entry.js",
+                 "explainer/explainer.css"),
+            ):
+                page = (await client.fetch(base + f"/?win={query}")).body.decode()
+                assert f'<body class="{body_class}">' in page
+                head = page.split("</head>")[0]
+                assert f"/static/{panel_css}?v=" in head, query
+                assert f'<script type="module" src="/static/entries/{entry}?v=' in page
+                # The detached window has no workspace layout that could ever paint first.
+                for main_only in ('id="terminal-pane"', 'id="files-pane"', 'id="preview-pane"', 'id="tabs"',
+                                  "main-entry.js?v=\"></script>", "xterm.css", "terminal-fonts.css"):
+                    assert main_only not in page, (query, main_only)
 
             pop = (await client.fetch(base + "/?pop=1")).body.decode()
             assert '<body class="pop">' in pop
@@ -397,6 +408,19 @@ def test_landing_handler_subpage_modes_and_capabilities(tmp_path: Path) -> None:
             assert "/static/entries/main-entry.js?v=" in pop
 
     asyncio.run(run())
+
+
+def test_window_template_holds_only_the_detached_panel_surface() -> None:
+    """The shipped window.html carries exactly what the detached entries mount into, nothing of the
+    workspace layout, and no entry script of its own (the server adds the window's entry)."""
+    html = (WEB_DIR / "window.html").read_text(encoding="utf-8")
+    for needed in ('id="workspace-root"', 'id="ws-main"', 'id="explainer-panel"', 'id="explainer-mount"',
+                   'id="optional-panels"', 'id="control-panel-pane"', 'id="window-retired"',
+                   'id="window-continue"', 'id="ws-toast"', "/static/app.css", "/static/shared/tokens.css"):
+        assert needed in html, needed
+    for main_only in ('id="terminal-pane"', 'id="files-pane"', 'id="preview-pane"', 'id="tabs"',
+                      'id="sys-shell-drawer"', "<script", "xterm.css"):
+        assert main_only not in html, main_only
 
 
 def test_workspace_bg_pool_is_isolated_and_closed_cleanly(tmp_path: Path) -> None:

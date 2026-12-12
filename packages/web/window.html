@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="zh">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <title>工作台</title>
+  <meta name="theme-color" content="#333333">
+  <link rel="icon" type="image/png" sizes="192x192" href="/static/icon-192.png">
+  <link rel="stylesheet" href="/static/shared/tokens.css">
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<!-- Standalone page for a detached panel window (?win=explain|svc|code). The server picks it by the
+     query, adds the window's body classes, its panel stylesheets and its own entry module; the main
+     workspace layout (terminal, files, preview) does not exist here at all. -->
+<body>
+  <div id="workspace-root" class="ws-shell">
+    <main id="ws-main" class="ws-main">
+      <section id="explainer-panel" class="ws-pane" data-optional-panel="explainer" hidden aria-label="讲解">
+        <div id="explainer-mount"></div>
+      </section>
+      <aside id="optional-panels" class="ws-optional-host" hidden aria-label="附加面板">
+        <section id="control-panel-pane" class="ws-pane ws-optional-pane" data-optional-panel="control-panel" hidden aria-label="服务面板"></section>
+      </aside>
+    </main>
+    <div id="window-retired" hidden role="status"><span>此面板已移到其他窗口 · 可按 ⌘W 关闭</span><button id="window-continue" class="ws-btn ctl-md" type="button">在此继续</button></div>
+    <div id="ws-toast" class="ws-toast" role="status" aria-live="polite" hidden></div>
+  </div>
+</body>
+</html>

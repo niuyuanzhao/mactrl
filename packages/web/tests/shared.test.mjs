@@ -1030,3 +1030,35 @@ test('transaction guards pre-abort, re-entrant abort cancel, sync-only commit, a
   assert.deepEqual(disposed, ['bad-commit', 'async-commit']);
   assert.equal(tx.active, 'B');
 });
+
+test('confirmUnload: an unload is a reload until the window is known gone (one rule for every detached window)', async () => {
+  const { confirmUnload, UNLOAD_GRACE } = await import('../shared/window-lease.js');
+  const scheduled = [];
+  const later = (fn, ms) => { scheduled.push({ fn, ms }); return scheduled.length; };
+  const run = () => { const { fn } = scheduled.shift(); fn(); };
+
+  // A live reference: short wait, then .closed decides. Still open = reloading, nothing settles.
+  let gone = 0;
+  const ref = { closed: false };
+  confirmUnload({ later, ref, stillPending: () => true, onGone: () => { gone += 1; } });
+  assert.equal(scheduled[0].ms, UNLOAD_GRACE.withRef);
+  run();
+  assert.equal(gone, 0, 'an open window that unloaded is reloading, not gone');
+  ref.closed = true;
+  confirmUnload({ later, ref, stillPending: () => true, onGone: () => { gone += 1; } });
+  run();
+  assert.equal(gone, 1, 'a closed reference settles the window as gone');
+
+  // No reference (the opener reloaded): the longer grace, and a re-announced window is kept.
+  let pending = true;
+  confirmUnload({ later, ref: null, stillPending: () => pending, onGone: () => { gone += 1; } });
+  assert.equal(scheduled[0].ms, UNLOAD_GRACE.withoutRef);
+  pending = false;
+  run();
+  assert.equal(gone, 1, 'the reloaded page claimed again within the grace period');
+  confirmUnload({ later, ref: null, stillPending: () => true, onGone: () => { gone += 1; } });
+  run();
+  assert.equal(gone, 2, 'silence through the grace period means the window is gone');
+
+  assert.throws(() => confirmUnload({ later, stillPending: () => true }), TypeError);
+});

@@ -1,5 +1,6 @@
 import { createApiClient } from '../shared/api.js';
 import { WaiterRegistry } from '../shared/events.js';
+import { confirmUnload } from '../shared/window-lease.js';
 import { attachVisualViewport } from '../terminal/fit-guard.js';
 import { createStripMenuController } from '../shared/ui.js';
 import { createTerminalSession } from '../terminal/session.js';
@@ -2733,6 +2734,8 @@ export async function createWorkspaceShell({
   let claimAt = 0;
   let handoff = null;
   let codePopPending = false;
+  // Window references from openWindow (lost when this page reloads): they tell a reload from a close.
+  const windowRefs = new Map();
 
   function openWindow(kind, view, beforeNavigate) {
     if (!win?.location?.href) return false;
@@ -2741,6 +2744,7 @@ export async function createWorkspaceShell({
     if (view) url.searchParams.set('v', view);
     const popup = win.open?.(beforeNavigate ? '' : 'about:blank', '_blank', 'popup,width=1200,height=900');
     if (!popup) { showToast('新窗口被浏览器拦截'); return false; }
+    windowRefs.set(kind, popup);
     const navigate = () => {
       if (disposed || popup.closed) return false;
       try { popup.location.replace(url.href); return true; }
@@ -2885,9 +2889,25 @@ export async function createWorkspaceShell({
       }
       const existing = poppedWindows.get(m.kind);
       if (m.type === 'gone' && existing?.claim === m.claim) {
-        poppedWindows.delete(m.kind);
-        paintWindowClaim(m.kind);
-        if (handoff?.claim === m.claim) { handoff = null; adoptWindow(m.kind, m.view); }
+        const settle = () => {
+          poppedWindows.delete(m.kind);
+          paintWindowClaim(m.kind);
+        };
+        if (handoff?.claim === m.claim) {
+          settle();
+          handoff = null;
+          adoptWindow(m.kind, m.view);
+        } else if (m.why === 'retired') {
+          settle();
+        } else {
+          // An unload is also a reload: keep the panel out of this window until the window is known gone.
+          confirmUnload({
+            later: scheduleTimer,
+            ref: windowRefs.get(m.kind) ?? null,
+            stillPending: () => poppedWindows.get(m.kind)?.claim === m.claim,
+            onGone: settle,
+          });
+        }
       } else if ((m.type === 'claim' || m.type === 'here') && Number.isFinite(m.at)
             && (!existing || m.at > existing.at || (m.at === existing.at && m.claim >= existing.claim))) {
         poppedWindows.set(m.kind, { ...m, seen: Date.now() });

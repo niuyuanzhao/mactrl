@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Mapping
+from dataclasses import dataclass
 import errno
 import hashlib
 import json
@@ -78,23 +79,34 @@ _VERSION_TTL_SECONDS = 0.5
 _STATIC_CACHE_MAX_FILE_BYTES = 4 * 1024 * 1024
 _STATIC_CACHE_MAX_ENTRIES = 256
 _STATIC_CACHE_MAX_TOTAL_BYTES = 32 * 1024 * 1024
-_PAGE_BODY_CLASSES: dict[str, str] = {
-    "svc": "win ws-service-window",
-    "code": "win win-code ws-code-window",
-    "explain": "win win-explain ws-explainer-window",
-    "pop": "pop",
+PAGE_TEMPLATE = "index.html"
+WINDOW_TEMPLATE = "window.html"
+
+
+@dataclass(frozen=True)
+class _WindowPage:
+    """A detached panel window: body classes, entry module, panel stylesheets (rel, marker attribute)."""
+
+    body_class: str
+    entry: str
+    styles: tuple[tuple[str, str], ...]
+
+
+# Detached panel windows are their own page (window.html): no workspace layout to hide, the panel's
+# stylesheets in <head> so the first paint is already the panel, and the window's own entry module.
+# The marker attribute is the one the panel checks before injecting its stylesheet itself.
+_WINDOW_PAGES: dict[str, _WindowPage] = {
+    "svc": _WindowPage("win ws-service-window", "entries/detached-panel-entry.js",
+                       (("control-panel/control-panel.css", "data-control-panel-css"),)),
+    "code": _WindowPage("win win-code ws-code-window", "entries/detached-panel-entry.js",
+                        (("control-panel/control-panel.css", "data-control-panel-css"),)),
+    "explain": _WindowPage("win win-explain ws-explainer-window", "entries/detached-explainer-entry.js",
+                           (("preview/preview.css", ""), ("vendor/dist/katex.min.css", ""),
+                            ("explainer/explainer.css", "data-explainer-css"))),
 }
-_PAGE_STRIP_STYLES: dict[str, tuple[str, ...]] = {
-    "svc": ("vendor/dist/xterm.css", "vendor/dist/terminal-fonts.css", "preview/preview.css"),
-    "code": ("vendor/dist/xterm.css", "vendor/dist/terminal-fonts.css", "preview/preview.css"),
-    "explain": ("vendor/dist/xterm.css", "vendor/dist/terminal-fonts.css"),
-    "pop": ("vendor/dist/xterm.css", "vendor/dist/terminal-fonts.css"),
-}
-_PAGE_DEDICATED_ENTRIES: dict[str, str] = {
-    "svc": "entries/detached-panel-entry.js",
-    "code": "entries/detached-panel-entry.js",
-    "explain": "entries/detached-explainer-entry.js",
-}
+# The preview popout is the workspace page itself (files + preview) without the terminal stylesheets.
+_POP_BODY_CLASS = "pop"
+_POP_STRIP_STYLES = ("vendor/dist/xterm.css", "vendor/dist/terminal-fonts.css")
 _EXIT_KEEP = 500
 _EXIT_NUMBERS = ("start", "last", "beats", "elements", "pages", "pages_total", "svgs", "units", "heap_mb",
                  "w", "h", "dpr", "gap")
@@ -312,7 +324,24 @@ def _strip_stylesheet_links(html: str, rel_paths: tuple[str, ...]) -> str:
     return result
 
 
-def stamp_index_html(
+def _add_window_assets(html: str, window: _WindowPage) -> str:
+    """Put the window's panel stylesheets at the end of <head> and its entry module at the end of <body>."""
+    links = "".join(
+        f'  <link rel="stylesheet" href="/static/{rel}"{" " + marker if marker else ""}>\n'
+        for rel, marker in window.styles
+    )
+    script = f'  <script type="module" src="/static/{window.entry}"></script>\n'
+    if "</head>" not in html or "</body>" not in html:
+        raise ValueError("Window template needs a </head> and a </body>.")
+    return html.replace("</head>", links + "</head>", 1).replace("</body>", script + "</body>", 1)
+
+
+def page_template_for(page_mode: str) -> str:
+    """The static template a page mode renders from: detached panel windows have their own page."""
+    return WINDOW_TEMPLATE if page_mode in _WINDOW_PAGES else PAGE_TEMPLATE
+
+
+def stamp_page_html(
     html: str,
     version: str,
     stamps: dict[str, int],
@@ -320,7 +349,14 @@ def stamp_index_html(
     capabilities: Mapping[str, Any] | None = None,
     page_mode: str = "",
 ) -> str:
-    """Append ?v=<mtime> to /static references, emit versioned importmap, expose globals, and specialize subpages."""
+    """Specialize a page template for its mode, append ?v=<mtime> to /static references, emit the
+    versioned importmap and expose the page globals."""
+    window = _WINDOW_PAGES.get(page_mode)
+    if window is not None:
+        html = _inject_body_class(_add_window_assets(html, window), window.body_class)
+    elif page_mode == "pop":
+        html = _strip_stylesheet_links(_inject_body_class(html, _POP_BODY_CLASS), _POP_STRIP_STYLES)
+
     def _stamp(match: re.Match[str]) -> str:
         stamp = stamps.get(match.group(3))
         if stamp is None:
@@ -328,21 +364,6 @@ def stamp_index_html(
         return f"{match.group(1)}{match.group(2)}?v={stamp}{match.group(4)}"
 
     stamped = _STAMP_RE.sub(_stamp, html)
-
-    if page_mode in _PAGE_BODY_CLASSES:
-        stamped = _inject_body_class(stamped, _PAGE_BODY_CLASSES[page_mode])
-    if page_mode in _PAGE_STRIP_STYLES:
-        stamped = _strip_stylesheet_links(stamped, _PAGE_STRIP_STYLES[page_mode])
-    dedicated_entry = _PAGE_DEDICATED_ENTRIES.get(page_mode)
-    if dedicated_entry is not None and dedicated_entry in stamps:
-        entry_stamp = stamps[dedicated_entry]
-        stamped = re.sub(
-            r'(<script\b[^>]*\btype="module"[^>]*\bsrc=")/static/entries/main-entry\.js(?:\?[^"]*)?(")',
-            rf"\1/static/{dedicated_entry}?v={entry_stamp}\2",
-            stamped,
-            count=1,
-            flags=re.IGNORECASE,
-        )
 
     imports: dict[str, str] = {}
     lazy: dict[str, str] = {}
@@ -386,7 +407,8 @@ class LandingHandler(BaseHandler):
             self.write('<!doctype html><html lang="en"><meta charset="utf-8"><title>Workspace</title>'
                        '<main>Workspace</main></html>')
             return
-        data, _ = await self._run(assets.read, "index.html")
+        page_mode = _resolve_page_mode(self)
+        data, _ = await self._run(assets.read, page_template_for(page_mode))
         version, stamps = await self._run(assets.version)
         capabilities: dict[str, Any] = {
             "bundles": sorted(self.settings.get("workspace_bundles", {})),
@@ -397,9 +419,8 @@ class LandingHandler(BaseHandler):
             ui_prefs, ui_prefs_rev = await self._run(ui_prefs_store.load)
             capabilities["ui_prefs"] = ui_prefs
             capabilities["ui_prefs_rev"] = ui_prefs_rev
-        page_mode = _resolve_page_mode(self)
         self.write(
-            stamp_index_html(
+            stamp_page_html(
                 data.decode("utf-8"),
                 version,
                 stamps,

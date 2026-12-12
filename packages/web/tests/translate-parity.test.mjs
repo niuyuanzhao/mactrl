@@ -9,13 +9,15 @@ import { applyMarkToFlow, readFlowMark, syncPdfParagraphs } from '../translate/a
 import { createTranslationStream } from '../translate/stream-view.js';
 import { checkableProse } from '../translate/prose.js';
 import {
-  canonS1, checkPageProse, composePage, foldCont, needOverfill, pairUp, parseEnBlocks, parseZhBlocks, referenceMask,
-  replaceDupeHead, seamAfter, splitRatio, stripSeams, trimOverlap, wordSplit, zhStream,
+  applyCut, blockKind, canonS1, checkPageProse, composePage, foldCont, pageSeam, pairUp, parseEnBlocks, parseZhBlocks,
+  proseSendIds, referenceMask, replaceDupeHead, replyBlocks, seamAfter, sentenceEnds, splitRatio, stripSeams, trimOverlap,
+  wordSplit, zhStream,
 } from '../translate/stages.js';
 import {
   decideColumns, detectColumns, extractPage, pageTailFromTc, pageTextFromTc, rawItems, referenceLines,
 } from '../translate/pdf-extract.js';
 import { buildPdfUnits, extractMarkdown, extractText, probeSource, sourceKindFor, translatable } from '../translate/units.js';
+import { exportPdfMd } from '../translate/export.js';
 import { QUEUE_LIMITS, createTranslationQueue, unitCacheKey } from '../translate/queue.js';
 import { WINDOW_RADIUS, createWindowThrottle, planWindow } from '../translate/window.js';
 import { mountTranslateView } from '../views/translate-view.js';
@@ -52,7 +54,7 @@ const s2Reply = (body, fn = () => ZH) => jsonResponse({ results: [{ ok: true,
 
 function pageUnit(page, en = null) {
   return { kind: 'page', page, text: `page ${page} text layer`, prevTail: '', ckey: `p${page}:x:y:page ${page}`, en: en ?? '',
-    body: async () => ({ image: 'QUJD', mime: 'image/jpeg', textlayer: `page ${page} text layer`, prev_tail: '', target: 'zh-Hans' }) };
+    body: async () => ({ image: 'QUJD', mime: 'image/jpeg', textlayer: `page ${page} text layer`, target: 'zh-Hans' }) };
 }
 
 function textItem(str, x, y, { h = 10, w = str.length * 5, eol = false } = {}) {
@@ -97,7 +99,7 @@ test('translation sources never assign HTML strings, fetch remote URLs or import
 test('cache keys hash content with the legacy cyrb53 vectors and never collide by position', () => {
   assert.deepEqual(['', 'a', 'Hello world', 'p3:abc:def:Some page text'].map(hashText),
     ['wvjl67o803', '262p94epp1d', 'yekku5o2mw', '2cj8hrhhqzg']);
-  assert.equal(cacheKey('Hello world'), 'tp:5:zh-Hans:im-model:yekku5o2mw');
+  assert.equal(cacheKey('Hello world'), 'tp:6:zh-Hans:im-model:yekku5o2mw');
   // Same position in two different documents: the old `p-N` scheme collides, content keys do not.
   const docA = extractText(`${english('First')}\n\n${english('Second')}`);
   const docB = extractText(`${english('Other')}\n\n${english('Second')}`);
@@ -151,35 +153,74 @@ test('stage-1 blocks split only on anchored @@B lines; stage-2 blocks are keyed 
   assert.deepEqual([...zh], [[1, '甲'], [3, '丙'], [12, '十二']]);
   assert.equal(zhStream(zh), '@@1\n甲\n@@3\n丙\n@@12\n十二');
   assert.equal(canonS1('a\n@@EQ-CONT\n@@B\n@@12\nb'), 'a\n[[EQ-CONT]]\n@@B\n@@12\nb');
+  // An echoed context section closes the block it interrupts; its text belongs to no block.
+  assert.deepEqual([...parseZhBlocks('@@1\n甲\n@@CTX-AFTER\nLeaked next page text\n@@2\n乙')], [[1, '甲'], [2, '乙']]);
+  // A reply with exactly n blocks whose only defect is a stray or repeated id is taken in order.
+  assert.deepEqual([...replyBlocks('@@1\n甲\n@@3\n乙', 2)], [[1, '甲'], [2, '乙']]);
+  assert.deepEqual([...replyBlocks('@@1\n甲\n@@1\n乙', 2)], [[1, '甲'], [2, '乙']]);
+  assert.deepEqual([...replyBlocks('@@2\n乙', 2)], [[2, '乙']], 'a short reply keeps its ids');
+  assert.deepEqual([...replyBlocks('@@1\n甲\n@@9\n多余', 1)], [[1, '甲']], 'an extra block is ignored, never shifted in');
+  // Canonical stage 1: a page-number block is furniture; a heading block runs only to its line.
+  assert.equal(canonS1('@@B\n## 1 Intro\n\nBody text of the section.\n@@B\n4'), '@@B\n## 1 Intro\n@@B\nBody text of the section.');
+  const plain = `@@B\n## Title\n@@B\n${english('Alpha')}`;
+  assert.equal(canonS1(plain), plain, 'untouched text is returned as is');
 });
 
-test('foldCont joins short page continuations and math-interrupted sentences; pairUp restores the order', () => {
+test('foldCont joins math-interrupted sentences; pairUp restores the order', () => {
   const unfinished = 'The two conditional expectations defined in the previous section are combined as';
-  const blocks = ['[[PAGE-CONT]] scenarios.', '## Method', unfinished, '$$a+b=c$$', 'where c is the total.', '| a | b |\n|---|---|'];
+  const blocks = ['## Method', unfinished, '$$a+b=c$$', 'where c is the total.', '| a | b |\n|---|---|'];
   const { send, plan } = foldCont(blocks);
-  assert.deepEqual(send, ['scenarios. ## Method', `${unfinished}\n\n$$a+b=c$$\n\nwhere c is the total.`, blocks[5]]);
-  assert.deepEqual(plan.map((p) => p.kind), ['join', 'join', 'plain']);
-  assert.deepEqual(plan[1].eq, [3]);
-  const zhMap = new Map([[1, '场景。'], [2, '两个条件期望合并为\n\n$$a + b = c$$\n\n其中 c 为总数。'], [3, '| 甲 |']]);
+  assert.deepEqual(send, ['## Method', `${unfinished}\n\n$$a+b=c$$\n\nwhere c is the total.`, blocks[4]]);
+  assert.deepEqual(plan.map((p) => p.kind), ['plain', 'join', 'plain']);
+  assert.deepEqual(plan[1].eq, [2]);
+  const zhMap = new Map([[1, '## 方法'], [2, '两个条件期望合并为\n\n$$a + b = c$$\n\n其中 c 为总数。'], [3, '| 甲 |']]);
   const paired = pairUp(blocks, plan, zhMap);
-  assert.equal(paired.zh[2], '两个条件期望合并为\n\n$$a+b=c$$\n\n其中 c 为总数。', 'formula restored from the English source');
-  assert.deepEqual([paired.zh[1], paired.zh[3], paired.zh[4]], ['', '', '']);
+  assert.equal(paired.zh[1], '两个条件期望合并为\n\n$$a+b=c$$\n\n其中 c 为总数。', 'formula restored from the English source');
+  assert.deepEqual([paired.zh[2], paired.zh[3]], ['', '']);
   // Formula count mismatch: the sentence is split by ratio around the formula instead.
   const mismatch = pairUp(blocks, plan, new Map([[2, '两个条件期望合并为一个整体，其中 c 为总数，这句话足够长。']]));
-  assert.match(mismatch.zh[2], /\$\$a\+b=c\$\$/);
+  assert.match(mismatch.zh[1], /\$\$a\+b=c\$\$/);
   const table = foldCont(['A long unfinished sentence that is interrupted by a table and keeps', '| x |', 'going here.']);
   assert.deepEqual(table.plan[0].mid, [1]);
   assert.equal(table.send[0], 'A long unfinished sentence that is interrupted by a table and keeps going here.');
 });
 
-test('seam and overfill gates refuse finished blocks and interrupter heads', () => {
-  const open = 'This sentence runs over the page break and does not end within this block';
+test('sentence rule: masked math, decimals, abbreviations, emphasis closers and single initials', () => {
+  const at = (s) => sentenceEnds(s).map((e) => s.slice(0, e.end));
+  assert.deepEqual(at('A value of 0.0308 holds. Next one.'), ['A value of 0.0308 holds.', 'A value of 0.0308 holds. Next one.']);
+  assert.deepEqual(at('See Fig. 3 and Eq. 2, e.g. here, i.e. there, et al. too. End'), ['See Fig. 3 and Eq. 2, e.g. here, i.e. there, et al. too.']);
+  assert.deepEqual(at('The bound $a. b$ stays. done'), ['The bound $a. b$ stays.'], 'a dot inside math never ends a sentence');
+  const bold = '**Modeling boundary.** Modeling text follows';
+  const [b0] = sentenceEnds(bold);
+  assert.deepEqual([bold.slice(0, b0.end), bold.slice(b0.next)], ['**Modeling boundary.**', 'Modeling text follows']);
+  assert.deepEqual(at('Tables appear in Appendices A and B.'), ['Tables appear in Appendices A and B.']);
+});
+
+test('seams are read off both pages\' labelled stage-1 blocks', () => {
+  const open = 'Because the bead floats in a chamber with almost no friction, any swing still left when';
   assert.equal(seamAfter(open), true);
-  assert.equal(seamAfter(`${open}.`), false);
+  assert.equal(seamAfter(`${open} the run ends.`), false);
+  assert.equal(seamAfter(`${open} shown in Fig.`), true, 'a dot after an abbreviation does not finish the block');
+  assert.equal(seamAfter('Secondary sweeps and complete numerical tables appear in Appendices A and B.'), false);
+  assert.equal(seamAfter('**Stochastic heating and backaction limits across the readout sweep.**'), false);
   assert.equal(seamAfter('# Heading without punctuation that is quite long indeed for sure'), false);
-  assert.equal(needOverfill(open, 'continues on the next page.'), true);
-  assert.equal(needOverfill(open, '[[FIGURE]] Figure 2: EMNIST samples.'), false);
-  assert.equal(needOverfill(`${open}.`, 'continues on the next page.'), false);
+  assert.deepEqual(['[[FIGURE]] Figure 1: bench.', 'Table 2: results\n| a | b |\n|---|---|', '$$x$$', '```\nx = 1\n```', '## Method', 'Prose.']
+    .map(blockKind), ['figure', 'table', 'equation', 'code', 'heading', 'body']);
+  const prev = [english('Lead'), open];
+  const cont = 'the well stops keeps ringing as an undamped swing.';
+  const head = `${cont} In a processor this spoils the next step.`;
+  const seam = (next, p = prev, pk = new Set(), nk = new Set()) => pageSeam(p, pk, next, nk);
+  assert.deepEqual(seam(['[[FIGURE]] Figure 1: bench.', head, english('Next')]), { tail: 1, head: 1, at: cont.length, cont },
+    'a figure-first page continues after its figure');
+  assert.equal(seam(['Table 2: results\n| a | b |\n|---|---|', head]).head, 1, 'a table-first page continues after the table and its caption');
+  assert.equal(seam(['# 2 System Model', head]), null, 'a heading opens no continuation');
+  assert.equal(seam([head], [english('Lead'), english('Done')]), null, 'a finished last sentence opens no seam');
+  assert.equal(seam([head], [open, '[[FIGURE]] Figure 9: trailing plot.']).tail, 0, 'trailing assets are skipped');
+  assert.equal(seam([head], prev, new Set([1])), null, 'reference blocks never join');
+  const whole = 'the run keeps going without any end in this block';
+  assert.deepEqual(seam([whole]), { tail: 1, head: 0, at: whole.length, cont: whole });
+  assert.deepEqual(applyCut(['[[FIGURE]] F', head], [1, cont.length]), ['[[FIGURE]] F', cont, 'In a processor this spoils the next step.']);
+  assert.deepEqual(applyCut([whole], [0, whole.length]), [whole], 'nothing to split off');
 });
 
 test('reference section mask inherits across pages and ends at the next section', () => {
@@ -212,9 +253,9 @@ test('cross-page sentence: the overfill is trimmed at the sentence end and its b
   assert.equal(merged[0].md + prev.ovSplit, '我们现在证明这两个条件期望是相等的。');
   assert.ok(prev.ovSplit.length > 0);
   const cur = { kind: 'page', page: 2, cont: true, contIdx: 0 };
-  const curMerged = [{ en: 'expectations are equal. Next.', md: '期望是相等的。下一句话。' }];
+  const curMerged = [{ en: 'expectations are equal.', md: '期望是相等的。' }, { en: 'Next.', md: '下一句话。' }];
   assert.equal(replaceDupeHead(cur, curMerged, prev), true);
-  assert.equal(curMerged[0].md, `${prev.ovSplit}下一句话。`);
+  assert.deepEqual(curMerged.map((b) => b.md), [prev.ovSplit, '下一句话。'], 'the continued-sentence block is replaced whole');
   // A drifted overfill length must never cut (dropping text is worse than duplication).
   const drift = { kind: 'page', page: 1, ovLen: 5, ovText };
   const kept = [{ en: 'x', md: '原样保留。' }];
@@ -229,14 +270,13 @@ test('ratio and word splits respect banned spans', () => {
   assert.ok(ws && !ws[0].endsWith('$x') && ws.join('').replace(/\s/g, '') === '我们提出一种新的方法$x+y$来解决问题');
 });
 
-test('stripSeams removes markers from both languages and only PAGE-CONT marks a continuation', () => {
+test('stripSeams removes seam markers from both languages and drops a first block left empty', () => {
   const merged = [{ en: '[[FIGURE]] Figure 1', md: '[[图]] 图 1' }, { en: '[[PAGE-CONT]] tail words', md: '[续前页] 尾部' }];
-  const seam = stripSeams(merged);
-  assert.deepEqual(seam, { cont: true, contIdx: 1 });
-  assert.equal(merged[1].en, 'tail words');
-  assert.equal(merged[1].md, '尾部');
-  assert.equal(merged[0].md, '[[图]] 图 1', 'figure markers are not seam markers');
-  assert.deepEqual(stripSeams([{ en: 'a [[EQ-CONT]]', md: '甲' }]), { cont: false, contIdx: -1 });
+  stripSeams(merged);
+  assert.deepEqual(merged.map((b) => [b.en, b.md]), [['[[FIGURE]] Figure 1', '[[图]] 图 1'], ['tail words', '尾部']]);
+  const lead = [{ en: '[[EQ-CONT]]', md: '[[EQ-CONT]]' }, { en: 'b', md: '乙' }];
+  stripSeams(lead);
+  assert.deepEqual(lead.map((b) => b.md), ['乙']);
 });
 
 // ── PDF extraction ─────────────────────────────────────────────────────────────────────────────
@@ -280,7 +320,8 @@ test('PDF page units: content keys with neighbour hashes, image-only pages keyed
   assert.equal(pages.length, 3);
   assert.equal(pages[0].ckey, `p1:${hashText('')}:${hashText('')}:First page body text.`);
   assert.equal(pages[1].ckey, `p2:${hashText('First page body text.')}:${hashText('Third page body.')}:[image-only:fp-doc]`);
-  assert.deepEqual(await pages[2].body(), { image: 'IMG3', mime: 'image/jpeg', textlayer: 'Third page body.', prev_tail: '', target: 'zh-Hans' });
+  assert.deepEqual(await pages[2].body(), { image: 'IMG3', mime: 'image/jpeg', textlayer: 'Third page body.', target: 'zh-Hans' },
+    'stage 1 reads one page: no neighbour text is sent');
   let current = true;
   const superseded = buildPdfUnits({ pdfDoc: pdf, isCurrent: () => current, pageImage: async () => null });
   current = false;
@@ -368,7 +409,8 @@ test('PDF alignment and marks use the welded continuation where it renders on th
     [textItem(prev, 100, 590)], [textItem(cont, 100, 730), textItem(next, 100, 390)],
   ]);
   h.paint(h.units[0], [prev]);
-  h.paint(h.units[1], [`[[PAGE-CONT]] ${cont}`, next]);
+  h.units[1].cut = [0, cont.length];
+  h.paint(h.units[1], [cont, next]);
   const [first] = byClass(h.units[0].el, 'tp-blk');
   const [oldHead, later] = byClass(h.units[1].el, 'tp-blk');
   const [weld] = byClass(first, 'tp-weld');
@@ -469,7 +511,7 @@ test('page job: stage 1 then stage 2 with the legacy bodies; envelope written st
   queue.add([u]);
   await settle();
   const bodies = server.translateBodies();
-  assert.deepEqual(bodies[0], { image: 'QUJD', mime: 'image/jpeg', textlayer: 'page 1 text layer', prev_tail: '', target: 'zh-Hans', stage: 1 });
+  assert.deepEqual(bodies[0], { image: 'QUJD', mime: 'image/jpeg', textlayer: 'page 1 text layer', target: 'zh-Hans', stage: 1 });
   assert.deepEqual(bodies[1], { stage: 2, blocks: ['# Introduction', english('Alpha')], target: 'zh-Hans', ctx_before: '', ctx_after: '' });
   const [get, put1, put2] = server.cacheBodies();
   assert.deepEqual(get, { get: [unitCacheKey(u)], src: 'paper.pdf' });
@@ -528,7 +570,7 @@ test('page job: all blocks echoed fails as untranslated with English kept; bad p
   assert.equal(bad.cacheBodies().some((b) => b.put), false);
 });
 
-test('stage-2 output is taken by id only (CTX and extra blocks ignored); a server prose_echo fails stage 2', async () => {
+test('stage-2 output is taken by id only (CTX sections and extra blocks dropped); a server prose_echo fails stage 2', async () => {
   const s1 = english('Alpha');
   const leaky = `@@CTX-BEFORE\nLeaked context before\n\n@@1\n${ZH}\n@@2\nExtra leaked block\n@@CTX-AFTER\nLeaked after`;
   const server = fakeServer({ translate: (body) => jsonResponse({ results: [{ ok: true, text: body.stage === 1 ? `${s1}\n@@B\n` : leaky }] }) });
@@ -536,7 +578,7 @@ test('stage-2 output is taken by id only (CTX and extra blocks ignored); a serve
   const h = queueHarness(server, { pages: [u] });
   h.queue.add([u]);
   await settle();
-  assert.equal(h.done[0].res.zh, leaky, 'the normal path keeps the stage-2 protocol text byte for byte');
+  assert.equal(h.done[0].res.zh, `@@1\n${ZH}`, 'only the requested ids are kept, in the canonical stream');
   const painted = composePage([u], u, h.done[0].res);
   assert.deepEqual(painted.merged.map((b) => b.md), [ZH]);
   assert.doesNotMatch(painted.merged[0].md, /@@|Leaked|Extra/);
@@ -853,5 +895,164 @@ test('translation stream exposes #tpwrap/#tpflow and translate.css keeps full-wi
   assert.doesNotMatch(css, /max-width\s*:\s*56em/i, 'translation flow must not impose an artificial 56em max-width cap');
   assert.match(css, /\.tp-flow\s*\{[^}]*max-width:\s*none;/);
   assert.match(css, /#tpfindbar\s*\{[^}]*flex-wrap:\s*nowrap;[^}]*right:\s*10px;/);
+  view.dispose();
+});
+
+// ── sentences cut by a figure or by a page break ──────────────────────────────────────────────
+const CUT_OPEN = 'The bench controller keeps the leftover swing of the bead small while the transport segment';
+const CUT_FIG = '[[FIGURE]] Figure 1: Synthetic bench layout showing the segmented rail, both transport zones, the drive electrodes and the readout probe.';
+const CUT_REST = 'finishes inside the prescribed window of time.';
+const ZH_FIG = '[[FIGURE]] 图 1：合成的实验台布局，标出分段导轨、两个输运区、驱动电极和读出探针。';
+const ZH_CUT = '控制器在输运段于规定时间窗内完成时，使小珠残余的摆动保持很小。';
+const P1_BODY = 'Section one sets up the synthetic bench used throughout this report and fixes the notation. The bench moves a '
+  + 'charged bead between two zones of a segmented rail. Moving the bead within one swing period keeps the schedule short, '
+  + 'but a finite push makes the bead trail the moving well and pick up energy. Because the bead floats in a chamber with '
+  + 'almost no friction, any swing that is still left when';
+test('a captioned figure inside a joined sentence gets its own slot: paired back, echo-checked, never filled with English', () => {
+  const blocks = [CUT_OPEN, CUT_FIG, CUT_REST];
+  const { send, plan } = foldCont(blocks);
+  assert.deepEqual(send, [CUT_FIG, `${CUT_OPEN} ${CUT_REST}`], 'the caption goes first so the last slot keeps the prose');
+  assert.deepEqual(plan, [{ kind: 'plain', i: 1, inside: 0, sendIdx: 0 }, { kind: 'join', parts: [0, 2], mid: [], sendIdx: 1 }]);
+  const wordless = foldCont([CUT_OPEN, '[[FIGURE]]', CUT_REST]);
+  assert.deepEqual([wordless.plan[0].mid, wordless.send.length], [[1], 1], 'a figure without words is still copied verbatim');
+  const zhMap = new Map([[1, ZH_FIG], [2, ZH_CUT]]);
+  assert.deepEqual(pairUp(blocks, plan, zhMap).zh, [ZH_CUT, ZH_FIG, '']);
+  const u = { kind: 'page', page: 1, text: '' };
+  const en = blocks.join('\n@@B\n');
+  const painted = composePage([u], u, { en, zh: zhStream(zhMap) });
+  assert.deepEqual(painted.merged.map((b) => [b.md, Boolean(b.fallback)]), [[ZH_CUT, false], [ZH_FIG, false]]);
+  assert.equal(painted.merged[1].en, CUT_FIG, 'the English caption stays the source line under the translation');
+  // No translation for the caption: a yellow fallback block, never English presented as the translation.
+  assert.equal(pairUp(blocks, plan, new Map([[2, ZH_CUT]])).zh[1], null);
+  const missing = composePage([u], u, { en, zh: `@@2\n${ZH_CUT}` });
+  assert.deepEqual(missing.merged.map((b) => Boolean(b.fallback)), [false, true]);
+  // An echoed caption is caught by the per-block check and maps back to its own send slot.
+  const check = checkPageProse([u], u, blocks, new Map([[1, CUT_FIG], [2, ZH_CUT]]), []);
+  assert.deepEqual(check.echoed, [2]);
+  assert.deepEqual(proseSendIds(check, check.echoed), [1]);
+});
+
+const P2_FIRST = 'the well stops keeps ringing as an undamped swing.';
+const P2_REST = 'In a processor this leftover motion spoils the next operation and forces a slow cooling step [3].';
+
+test('cross-page sentence: the continued sentence is a block of its own, replaced whole by the previous page\'s back half', () => {
+  const ovText = P2_FIRST;
+  const p1 = { kind: 'page', page: 1, text: '', ovLen: ovText.length + 1, ovText };
+  const p2 = { kind: 'page', page: 2, text: '', cut: [1, P2_FIRST.length] };
+  const en1 = [english('Opening'), P1_BODY].join('\n@@B\n');
+  const zh1 = `@@1\n${ZH}\n@@2\n因为小珠悬浮在几乎没有摩擦的腔体中，导轨停止时残留的任何摆动都会作为无阻尼振荡持续存在。`;
+  const en2 = [CUT_FIG, `${P2_FIRST} ${P2_REST}`].join('\n@@B\n');
+  const zh2 = `@@1\n${ZH_FIG}\n@@2\n本页自己译出的同一句。\n@@3\n在处理器中，这种残余运动会破坏下一步操作。`;
+  const pages = [p1, p2];
+  composePage(pages, p1, { en: en1, zh: zh1 });
+  assert.ok(p1.ovSplit, 'fixture: page 1 hands a back half to page 2');
+  const painted = composePage(pages, p2, { en: en2, zh: zh2 });
+  assert.deepEqual([p2.cont, p2.contIdx], [true, 1], 'the continued block is known from the stored cut');
+  assert.deepEqual(painted.merged.map((b) => b.md), [ZH_FIG, p1.ovSplit, '在处理器中，这种残余运动会破坏下一步操作。']);
+  // The export assembles the same seam.
+  const x1 = { ...p1, en: en1, zh: zh1, ovSplit: '' };
+  const x2 = { ...p2, en: en2, zh: zh2 };
+  const exported = exportPdfMd([x1, x2]).md;
+  assert.ok(x1.ovSplit && exported.includes(x1.ovSplit));
+  assert.doesNotMatch(exported, /本页自己译出的同一句/);
+  assert.match(exported, /合成的实验台布局/);
+  // Before page 1 is translated page 2 keeps its own translation of the sentence.
+  const alone = composePage([{ kind: 'page', page: 1, text: '' }, { ...p2 }], { ...p2 }, { en: en2, zh: zh2 });
+  assert.match(alone.merged[1].md, /本页自己译出的同一句/);
+
+  // The page ends inside a sentence cut by a figure: the overfill is trimmed from the sentence, not the caption.
+  const p3 = { kind: 'page', page: 3, text: '', ovLen: ovText.length + 1, ovText };
+  const en3 = [english('Lead'), CUT_OPEN, CUT_FIG, 'and hands the bead over to the next rail segment where the swing'].join('\n@@B\n');
+  const zh3 = `@@1\n${ZH}\n@@2\n${ZH_FIG}\n@@3\n我们现在证明这两个条件期望是相等的。随后下一页还有更多内容在这里出现。`;
+  const tail = composePage([p3], p3, { en: en3, zh: zh3 });
+  assert.equal(tail.merged[2].md, ZH_FIG);
+  assert.ok(p3.ovSplit && tail.merged[1].md !== '我们现在证明这两个条件期望是相等的。随后下一页还有更多内容在这里出现。');
+});
+
+function twoPageServer(page2) {
+  return fakeServer({ translate: (body) => {
+    if (body.stage === 1) {
+      const text = body.textlayer.startsWith('page 1') ? `@@B\n${english('Intro')}\n@@B\n${P1_BODY}` : page2;
+      return jsonResponse({ results: [{ ok: true, text }] });
+    }
+    return s2Reply(body);
+  } });
+}
+
+test('wiring: a seam is decided from both stage-1 outputs; the overfill and the split are exact and cached', async () => {
+  const server = twoPageServer(`@@B\n${CUT_FIG}\n@@B\n${P2_FIRST} ${P2_REST}\n@@B\n${english('Next')}`);
+  const p1 = pageUnit(1);
+  const p2 = pageUnit(2);
+  const h = queueHarness(server, { pages: [p1, p2] });
+  h.queue.add([p1, p2]);
+  await settle(80);
+  const s2 = server.translateBodies().filter((b) => b.stage === 2);
+  const of = (lead) => s2.find((b) => b.blocks[0].startsWith(lead));
+  assert.deepEqual(of('Intro').blocks, [english('Intro'), `${P1_BODY} ${P2_FIRST}`], 'page 1 carries exactly the continued sentence');
+  assert.deepEqual(of('[[FIGURE]]').blocks, [CUT_FIG, P2_FIRST, P2_REST, english('Next')], 'page 2 sends that sentence as its own block');
+  assert.deepEqual([p1.ovText, p1.ovLen, p2.cut], [P2_FIRST, P2_FIRST.length + 1, [1, P2_FIRST.length]]);
+  const env = (u) => JSON.parse(server.store.get(unitCacheKey(u)));
+  assert.deepEqual([env(p1).ovt, env(p2).cut], [P2_FIRST, [1, P2_FIRST.length]]);
+  for (const b of server.translateBodies().filter((x) => x.stage === 1)) assert.equal('prev_tail' in b, false);
+});
+
+test('wiring: a heading-first next page opens no seam (negative control)', async () => {
+  const server = twoPageServer(`@@B\n# 2 System Model\n@@B\n${P2_FIRST} ${P2_REST}`);
+  const p1 = pageUnit(1);
+  const p2 = pageUnit(2);
+  const h = queueHarness(server, { pages: [p1, p2] });
+  h.queue.add([p1, p2]);
+  await settle(40);
+  const s2 = server.translateBodies().filter((b) => b.stage === 2);
+  assert.deepEqual(s2.find((b) => b.blocks[0].startsWith('Intro')).blocks, [english('Intro'), P1_BODY]);
+  assert.deepEqual([p1.ovLen, p2.cut], [0, null]);
+});
+
+test('page job: a block missing from the stage-2 reply is re-sent alone', async () => {
+  const s1 = `${english('Alpha')}\n@@B\n${english('Beta')}`;
+  let drop = true;
+  const server = fakeServer({ translate: (body) => {
+    if (body.stage === 1) return jsonResponse({ results: [{ ok: true, text: s1 }] });
+    const text = body.blocks.map((b, i) => (drop && b.startsWith('Beta') ? '' : `@@${i + 1}\n${ZH}`)).filter(Boolean).join('\n');
+    drop = false;
+    return jsonResponse({ results: [{ ok: true, text }] });
+  } });
+  const u = pageUnit(1);
+  const { queue, done } = queueHarness(server, { pages: [u] });
+  queue.add([u]);
+  await settle();
+  const s2 = server.translateBodies().filter((b) => b.stage === 2);
+  assert.deepEqual(s2.map((b) => b.blocks), [[english('Alpha'), english('Beta')], [english('Beta')]]);
+  assert.equal(done[0].res.zh, `@@1\n${ZH}\n@@2\n${ZH}`);
+});
+
+test('pages: a missing caption from inside a joined sentence is a yellow block whose retry resends exactly that caption', async () => {
+  const doc = canvasDocument();
+  const s1 = `@@B\n${CUT_OPEN}\n@@B\n${CUT_FIG}\n@@B\n${CUT_REST}`;
+  let dropCaption = true;
+  const server = fakeServer({ translate: (body) => {
+    if (body.stage === 1) return jsonResponse({ results: [{ ok: true, text: s1 }] });
+    const text = body.blocks.map((b, i) => (b !== CUT_FIG ? `@@${i + 1}\n${ZH_CUT}` : dropCaption ? '' : `@@${i + 1}\n${ZH_FIG}`))
+      .filter(Boolean).join('\n');
+    return jsonResponse({ results: [{ ok: true, text }] });
+  } });
+  const { container, view } = mountView({ doc, server });
+  view.setDocument({ kind: 'pdf', rel: 'cut.pdf', name: 'cut.pdf', doc: fakePdf([[textItem('Page body.', 50, 700, { eol: true })]], 'fp-cut') });
+  view.activate();
+  await settle(30);
+  assert.deepEqual(server.translateBodies().filter((b) => b.stage === 2).map((b) => b.blocks),
+    [[CUT_FIG, `${CUT_OPEN} ${CUT_REST}`], [CUT_FIG]], 'the missing caption is re-sent alone once');
+  const zh = byClass(container.children[0], 'tp-zh')[0];
+  const blocks = byClass(zh, 'tp-blk');
+  assert.deepEqual(blocks.map((b) => b.classList.contains('tp-fallback')), [false, true],
+    'the English caption is never shown as its translation');
+  dropCaption = false;
+  const before = server.translateBodies().length;
+  byClass(blocks[1], 'tp-blk-retry')[0].click();
+  await settle(20);
+  assert.deepEqual(server.translateBodies().slice(before).map((b) => b.blocks), [[CUT_FIG]]);
+  const after = byClass(byClass(container.children[0], 'tp-zh')[0], 'tp-blk');
+  assert.deepEqual(after.map((b) => b.classList.contains('tp-fallback')), [false, false]);
+  assert.match(after[1].textContent, /合成的实验台布局/);
   view.dispose();
 });

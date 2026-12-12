@@ -23,7 +23,6 @@ IMAGE_MIME = frozenset({"image/png", "image/jpeg"})
 MAX_TEXT_ITEMS = 16
 MAX_TEXT_CHARS = 6_000
 MAX_IMAGE_B64 = 4 * 1024 * 1024
-MAX_PREV_TAIL = 2_000
 S2_MAX_BLOCKS = 64
 S2_MAX_CHARS = 40_000
 S2_MAX_CTX = 1_200
@@ -36,8 +35,6 @@ PAGE_TIMEOUT_S = 150.0
 S2_MAX_TOKENS = 12_000
 S2_TIMEOUT_S = 150.0
 _MAX_RESPONSE_BYTES = 2 * 1024 * 1024
-_ABBREV_END_RE = re.compile(r"(?:\b[A-Z][a-z]{0,3}|\bet al|\bvs|\bcf|\be\.g|\bi\.e)\.$")
-_SENTENCE_END = ".!?\u3002\uff01?\u300d\u300f\u201d\"')]}"
 
 
 def load_prompt(name: str) -> str:
@@ -53,16 +50,6 @@ S2_SYSTEM = load_prompt("stage2_translate.txt")
 GEO_SYSTEM = load_prompt("figure_geometry.txt")
 FURN_SYSTEM = load_prompt("furniture_body.txt")
 FURN_ASK_SYSTEM = load_prompt("furniture_ask.txt")
-
-
-def ends_complete(tail: str) -> bool:
-    """Return True when the previous page's tail ends a sentence, so no continuation context is sent."""
-    stripped = (tail or "").rstrip()
-    if not stripped:
-        return True
-    if stripped[-1] in _SENTENCE_END:
-        return not _ABBREV_END_RE.search(stripped)
-    return stripped.endswith("$$") or stripped.endswith("|")
 
 
 def _json_span(raw_text: str | None) -> Any:
@@ -313,7 +300,6 @@ class TranslateGatewayClient:
         image = payload.get("image")
         mime = payload.get("mime", "image/jpeg")
         textlayer = payload.get("textlayer") or ""
-        prev_tail = payload.get("prev_tail") or ""
         if not isinstance(image, str) or not image:
             raise _bad("image must be base64 str")
         if mime not in IMAGE_MIME:
@@ -326,8 +312,6 @@ class TranslateGatewayClient:
             raise _bad("image is not valid base64") from None
         if not isinstance(textlayer, str) or len(textlayer) > MAX_TEXT_CHARS * 4:
             raise _bad("textlayer too large")
-        if not isinstance(prev_tail, str) or len(prev_tail) > MAX_PREV_TAIL:
-            raise _bad("prev_tail too large")
         if stage == 3:
             result = await self._message(
                 system=GEO_SYSTEM,
@@ -340,9 +324,8 @@ class TranslateGatewayClient:
             return 200, {"ok": bool(result.get("ok")), "figures": figures}
         if stage != 1:
             raise _bad("image requires stage 1 or 3 (legacy stage-0 removed; reload)")
+        # Stage 1 reads this page only; cross-page seams are decided later from both pages' blocks.
         head = f"TEXT LAYER:\n\n{textlayer}\n\n" if textlayer else ""
-        if prev_tail and not ends_complete(prev_tail):
-            head = f"CONTEXT \u2014 the previous page ended mid-flow with:\n---\n{prev_tail}\n---\n\n" + head
         result = await self._message(
             system=S1_SYSTEM,
             content=[_image_block(image, mime), {"type": "text", "text": head + "Transcribe this page."}],

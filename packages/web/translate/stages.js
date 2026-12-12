@@ -1,9 +1,10 @@
 // Two-stage parse layer for page translation. Stage 1 turns a page image plus its text layer into
 // English Markdown blocks separated by `@@B` lines; stage 2 turns numbered English blocks into
-// Chinese blocks keyed by `@@N`. This module folds sentences split by page breaks or display math
-// into one sent block, restores them afterwards, masks the reference section, checks per-block
-// prose echoes and splits the cross-page sentence back onto both pages. Pure functions over
-// strings and page records; `pages` is the ordered list of page units of the current document.
+// Chinese blocks keyed by `@@N`. This module folds sentences split by display math, figures or
+// tables into one sent block, decides cross-page seams from both pages' labelled stage-1 blocks
+// (stage 1 sees one page only), restores stage-2 output, masks the reference section, checks
+// per-block prose echoes and splits the cross-page sentence back onto both pages. Pure functions
+// over strings and page records; `pages` is the ordered list of page units of the current document.
 import { checkableProse } from './prose.js';
 
 /** Characters of neighbour-page context sent with stage 2 (each side). */
@@ -23,7 +24,6 @@ export const CONT_ANY = new RegExp(
 /** Figure placeholder markers by shape (including translated names). Global: replace()/split() only. */
 export const FIG_ANY = /\[\[(?!(?:PAGE|FIG|TAB|EQ)-CONT\]\])[^\][\s]{1,12}\]\]/g;
 const MID_CONT = /\[\[(?:FIG|TAB|EQ)-CONT\]\]|^[ \t]*@@(?:FIG|TAB|EQ)-CONT[ \t]*$/gm;
-export const PAGE_CONT = /\[\[PAGE-CONT\]\]/;
 const S1_AT_CONT = /^@@((?:PAGE|FIG|TAB|EQ)-CONT)$/gm;
 const FENCE = /^\s*(```|~~~)/;
 const EQ_BLOCK = /^\s*\$\$/;
@@ -47,20 +47,69 @@ export function parseEnBlocks(txt) {
   return String(txt).split(/^@@B$/m).map((s) => s.trim()).filter(Boolean);
 }
 
-/** Normalize `@@EQ-CONT`-style whole-line seam drift to the `[[EQ-CONT]]` protocol spelling. */
+const PAGE_NUMBER = /^\s*\d{1,4}\s*$/;
+
+/**
+ * Canonical stage-1 text: `@@EQ-CONT`-style whole-line seam drift becomes the `[[EQ-CONT]]`
+ * spelling, a block that is only a page number (furniture) is dropped, and a heading block that
+ * runs on after a blank line is split there (a Markdown heading ends at its line). Untouched text
+ * is returned as is, so repeated calls are stable.
+ */
 export function canonS1(txt) {
-  return String(txt || '').replace(S1_AT_CONT, '[[$1]]');
+  const s = String(txt || '').replace(S1_AT_CONT, '[[$1]]');
+  const out = [];
+  let changed = false;
+  for (const b of parseEnBlocks(s)) {
+    if (PAGE_NUMBER.test(b)) { changed = true; continue; }
+    const brk = /^#/.test(b) ? b.search(/\n[ \t]*\n/) : -1;
+    if (brk > 0) {
+      changed = true;
+      out.push(b.slice(0, brk).trim(), b.slice(brk).trim());
+      continue;
+    }
+    out.push(b);
+  }
+  return changed && out.length ? `@@B\n${out.join('\n@@B\n')}` : s;
+}
+
+/**
+ * Stage-2 output to [{id, text}] in reply order. An `@@N` line opens block N; any other whole-line
+ * `@@NAME` (an echoed `@@CTX-AFTER` section) closes the open block, and its text belongs to no block.
+ */
+function zhEntries(txt) {
+  const out = [];
+  let cur = null;
+  for (const line of String(txt).split('\n')) {
+    const id = /^@@(\d+)$/.exec(line);
+    if (id) { cur = { id: Number(id[1]), lines: [] }; out.push(cur); continue; }
+    if (/^@@[A-Z][A-Z-]*$/.test(line)) { cur = null; continue; }
+    if (cur) cur.lines.push(line);
+  }
+  return out.map((e) => ({ id: e.id, text: e.lines.join('\n').trim() }));
 }
 
 /** Stage-2 output to Map(id -> Chinese block) keyed by `@@N` id, never by position. */
 export function parseZhBlocks(txt) {
   const out = new Map();
-  const re = /^@@(\d+)$\n?([\s\S]*?)(?=^@@\d+$|$(?![\s\S]))/gm;
-  let m;
-  while ((m = re.exec(String(txt))) !== null) {
-    const zh = (m[2] || '').trim();
-    if (zh) out.set(Number(m[1]), zh);
+  for (const { id, text } of zhEntries(txt)) if (text) out.set(id, text);
+  return out;
+}
+
+/**
+ * A stage-2 reply to a request of `n` blocks as Map(1..n -> text). Ids are trusted, except when the
+ * reply has exactly n blocks and its only defects are ids outside 1..n or repeated ids: then the
+ * blocks are taken in reply order.
+ */
+export function replyBlocks(txt, n) {
+  const entries = zhEntries(txt);
+  const ids = entries.map((e) => e.id);
+  const exact = ids.every((id, k) => ids.indexOf(id) === k && id >= 1 && id <= n);
+  const out = new Map();
+  if (!exact && entries.length === n) {
+    entries.forEach((e, k) => { if (e.text) out.set(k + 1, e.text); });
+    return out;
   }
+  for (const e of entries) if (e.text && e.id >= 1 && e.id <= n && !out.has(e.id)) out.set(e.id, e.text);
   return out;
 }
 
@@ -118,10 +167,35 @@ export function splitRatio(zh, enTailLen, enHeadLen) {
   return [s, ''];
 }
 
-/** End index of the first sentence in the overfill text (punctuation followed by space/end), or -1. */
-function ovSentEnd(ovText) {
-  const m = /[.!?。！?]["'")\]]*(?=\s|$)/.exec(String(ovText || ''));
-  return m ? m.index + m[0].length : -1;
+// A dot after these never ends a sentence (decimals never match: a digit follows the dot).
+const SENT_ABBR = /(?:^|[^\p{L}])(?:Figs?|Eqs?|Secs?|Refs?|Tab|No|vs|cf|al|e\.g|i\.e)$/u;
+
+/**
+ * Sentence ends of English text as [{end, next}]: `end` follows the punctuation and its closers
+ * (quotes, brackets, Markdown emphasis), `next` is where the next sentence starts. Math is masked
+ * first; a dot after a listed abbreviation is not an end; a single capital letter with a dot is.
+ * When unsure the rule ends the sentence: cutting early can only leave a repeat, never drop words.
+ */
+export function sentenceEnds(text) {
+  const s = String(text || '');
+  const masked = s.replace(/\$\$[\s\S]*?\$\$|\$[^$\n]*\$/g, (m) => 'x'.repeat(m.length));
+  const out = [];
+  const re = /[.!?。！？]["'”’)\]*_]*(?=\s|$)/g;
+  let m;
+  while ((m = re.exec(masked)) !== null) {
+    if (masked[m.index] === '.' && SENT_ABBR.test(masked.slice(0, m.index))) continue;
+    const end = m.index + m[0].length;
+    let next = end;
+    while (next < s.length && /\s/.test(s[next])) next++;
+    out.push({ end, next });
+  }
+  return out;
+}
+
+/** End index of the first sentence of `text`, or -1. */
+function firstSentenceEnd(text) {
+  const e = sentenceEnds(text)[0];
+  return e ? e.end : -1;
 }
 
 let zhSegmenter;
@@ -153,15 +227,93 @@ export function wordSplit(s, keepLen, dropLen) {
   return back ? [text.slice(0, best).trimEnd(), back] : null;
 }
 
-/** A block that ends mid-sentence (model seam marker, or no closing punctuation and >= 40 letters). */
+/**
+ * Whether a block ends mid-sentence: a trailing page-local seam marker, or prose of at least 40
+ * letters whose last sentence has no end by the shared sentence rule. Headings, figures, tables,
+ * display math and code never do; a closing colon, semicolon, parenthesis or quote counts as an end.
+ */
 export function seamAfter(block) {
   const p = String(block || '').trim();
   if (!p || FENCE.test(p)) return false;
   if (CONT_RE.test((p.split('\n').pop() || '').trim())) return true;
   if (/^#/.test(p) || /^\[\[FIGURE\]\]/.test(p)) return false;
-  if (/[.!?:;)"”。！?]$/.test(p)) return false;
   if (p.endsWith('$$') || p.endsWith('|')) return false;
-  return (p.match(/[A-Za-z]/g) || []).length >= 40;
+  const text = p.replace(CONT_ANY, '').trim();
+  if (/[:;)"”]$/.test(text)) return false;
+  const ends = sentenceEnds(text);
+  if (ends.length && ends[ends.length - 1].end >= text.length) return false;
+  return (text.match(/[A-Za-z]/g) || []).length >= 40;
+}
+
+/** Stage-1 block label: 'figure' | 'table' (its caption is inside) | 'equation' | 'code' | 'heading' | 'body'. */
+export function blockKind(block) {
+  const p = String(block || '').trim();
+  if (/^\[\[FIGURE\]\]/.test(p)) return 'figure';
+  if (p.split('\n').some((l) => /^\s*\|/.test(l))) return 'table';
+  if (EQ_BLOCK.test(p)) return 'equation';
+  if (FENCE.test(p)) return 'code';
+  if (/^#/.test(p)) return 'heading';
+  return 'body';
+}
+
+const ASSET_KINDS = new Set(['figure', 'table', 'equation', 'code']);
+
+/** Index of the first (dir 1) or last (dir -1) block that is not a figure, table, equation or code. */
+function textEdgeIdx(blocks, dir) {
+  for (let k = 0; k < blocks.length; k++) {
+    const i = dir > 0 ? k : blocks.length - 1 - k;
+    if (!ASSET_KINDS.has(blockKind(blocks[i]))) return i;
+  }
+  return -1;
+}
+
+/** The page's last text block when it is body outside the references, else -1 (trailing assets skipped). */
+export function seamTailIdx(blocks, keep = new Set()) {
+  const i = textEdgeIdx(blocks, -1);
+  return i >= 0 && blockKind(blocks[i]) === 'body' && !keep.has(i) ? i : -1;
+}
+
+/** The page's first text block when it is body outside the references, else -1 (leading assets skipped). */
+export function seamHeadIdx(blocks, keep = new Set()) {
+  const i = textEdgeIdx(blocks, 1);
+  return i >= 0 && blockKind(blocks[i]) === 'body' && !keep.has(i) ? i : -1;
+}
+
+/**
+ * Cross-page seam between consecutive pages, read off both pages' labelled stage-1 blocks: the
+ * previous page's last body block ends mid-sentence and this page's first text block is body.
+ * Returns {tail, head, at, cont} — `at` is where the continued sentence ends inside the trimmed
+ * blocks[head] (its length when the sentence does not end there), `cont` that sentence — or null.
+ */
+export function pageSeam(prevBlocks, prevKeep, blocks, keep) {
+  const tail = seamTailIdx(prevBlocks, prevKeep);
+  const head = seamHeadIdx(blocks, keep);
+  if (tail < 0 || head < 0 || !seamAfter(prevBlocks[tail])) return null;
+  const b = blocks[head].trim();
+  const end = firstSentenceEnd(b);
+  const at = end > 0 ? end : b.length;
+  const cont = contClean(b.slice(0, at));
+  return cont ? { tail, head, at, cont } : null;
+}
+
+/** Stage-1 blocks with the continued sentence split off as its own block (`cut` = [head, at]). */
+export function applyCut(blocks, cut) {
+  if (!Array.isArray(cut) || cut.length !== 2) return blocks;
+  const [i, at] = cut;
+  const b = typeof blocks[i] === 'string' ? blocks[i].trim() : '';
+  const rest = b && at > 0 ? b.slice(at).trim() : '';
+  if (!rest) return blocks;
+  return [...blocks.slice(0, i), b.slice(0, at).trim(), rest, ...blocks.slice(i + 1)];
+}
+
+/** A page's stage-1 blocks as sent and painted: its continued sentence (u.cut) is a block of its own. */
+export function pageBlocks(u, en = u && u.en) {
+  return applyCut(parseEnBlocks(en || ''), u && u.cut);
+}
+
+/** The plan entry whose send slot carries block `i` (plain, or any part of a join). */
+export function slotOf(plan, i) {
+  return (plan || []).find((p) => (p.kind === 'plain' ? p.i === i : p.parts.includes(i))) || null;
 }
 
 /** Display math, a table or a figure block: the only blocks that can interrupt a sentence. */
@@ -172,21 +324,20 @@ function isInterrupter(block) {
 
 const unjoinable = (block) => isInterrupter(block) || FENCE.test(String(block || ''));
 
-/** Overfill only when the last sent block is unfinished and the next page's head is plain prose. */
-export function needOverfill(lastSent, after) {
-  return Boolean(lastSent && seamAfter(lastSent) && after && !unjoinable(after));
-}
-
 const proseJoinText = (blocks, parts) => parts.map((k) => contClean(blocks[k])).filter(Boolean).join(' ');
 const eqJoinText = (blocks, parts, eq) => parts.concat(eq).sort((a, b) => a - b)
   .map((k) => contClean(blocks[k])).filter(Boolean).join('\n\n');
+/** An interrupter with words to translate (a captioned figure or a table); display math never is. */
+const midSendable = (block) => !EQ_BLOCK.test(block) && /\p{L}{2}/u.test(contClean(block).replace(FIG_ANY, ''));
 
 /**
  * Fold stage-1 blocks into the blocks sent to stage 2. Returns {send, plan}; plan entries are
- * {kind:'plain', i, sendIdx} or {kind:'join', parts, mid, eq?, sendIdx}. A short [[PAGE-CONT]]
- * head joins the next block; an unfinished block interrupted by display math travels with the math
- * (eq); one interrupted by a table or figure is joined around it (mid, not sent). `keep` indexes
- * (reference blocks) are always plain.
+ * {kind:'plain', i, sendIdx, inside?} or {kind:'join', parts, mid, eq?, sendIdx}. An unfinished
+ * block interrupted by display math travels with the math (eq); one interrupted by a table or figure
+ * is joined around it. A captioned figure
+ * or a table there gets its own slot (a plain entry with `inside` = the sentence's first block, sent
+ * just before the sentence so the last slot still carries the page's last prose); one without words
+ * stays in `mid` and is copied verbatim. `keep` indexes (reference blocks) are always plain.
  */
 export function foldCont(blocks, keep = new Set()) {
   const send = [];
@@ -198,13 +349,6 @@ export function foldCont(blocks, keep = new Set()) {
       plan.push({ kind: 'plain', i, sendIdx: send.length });
       send.push(b);
       i++;
-      continue;
-    }
-    if (PAGE_CONT.test(b) && i + 1 < blocks.length && b.replace(CONT_ANY, '').trim().length < 80
-        && !keep.has(i + 1) && !unjoinable(blocks[i + 1])) {
-      plan.push({ kind: 'join', parts: [i, i + 1], mid: [], sendIdx: send.length });
-      send.push([b, blocks[i + 1]].map((x) => x.replace(CONT_ANY, '').trim()).filter(Boolean).join(' '));
-      i += 2;
       continue;
     }
     if (seamAfter(b) && i + 2 < blocks.length && isInterrupter(blocks[i + 1])
@@ -224,7 +368,11 @@ export function foldCont(blocks, keep = new Set()) {
         plan.push({ kind: 'join', parts, mid: [], eq: mid, sendIdx: send.length });
         send.push(eqJoinText(blocks, parts, mid));
       } else {
-        plan.push({ kind: 'join', parts, mid, sendIdx: send.length });
+        for (const m of mid.filter((k) => midSendable(blocks[k]))) {
+          plan.push({ kind: 'plain', i: m, inside: i, sendIdx: send.length });
+          send.push(blocks[m]);
+        }
+        plan.push({ kind: 'join', parts, mid: mid.filter((k) => !midSendable(blocks[k])), sendIdx: send.length });
         send.push(proseJoinText(blocks, parts));
       }
       i = j + 1;
@@ -235,11 +383,6 @@ export function foldCont(blocks, keep = new Set()) {
     i++;
   }
   return { send, plan };
-}
-
-/** Whether a stage-1 page has a sentence folded together with its display math. */
-export function hasEqJoin(en) {
-  return foldCont(parseEnBlocks(en)).plan.some((p) => p.eq && p.eq.length);
 }
 
 /** Split one Chinese sentence into lens.length pieces by English length ratios (punctuation, then words). */
@@ -261,7 +404,8 @@ function ratioPieces(s, lens) {
  * Inverse of foldCont: spread stage-2 output (Map sendIdx+1 -> text) back over the original block
  * order with the matching English. zh[i] === '' means merged into an earlier block; null means no
  * translation. Display math sent with a sentence is swapped back to the English source when the
- * formula count matches, otherwise the sentence is split by ratio around the formulas.
+ * formula count matches, otherwise the sentence is split by ratio around the formulas. Only the
+ * wordless interrupters left in `mid` are copied; a sent one is a plain entry like any other.
  */
 export function pairUp(blocks, plan, zhMap) {
   const zh = new Array(blocks.length).fill(null);
@@ -299,25 +443,13 @@ export function pairUp(blocks, plan, zhMap) {
   return { zh, en };
 }
 
-/** Strip seam markers from both languages; report whether (and where) the page continues the previous one. */
+/** Strip seam markers from both languages and drop a first block left empty. */
 export function stripSeams(merged) {
-  const contRe = new RegExp(CONT_ANY.source);
-  const pageMark = (s) => contRe.test(String(s || '').replace(MID_CONT, ''));
   const strip = (s) => String(s || '').replace(CONT_ANY, '').replace(/^\s+/, '');
-  let cont = false;
-  let contIdx = -1;
   for (let i = 0; i < merged.length; i++) {
-    if (contIdx < 0 && (pageMark(merged[i].md) || pageMark(merged[i].en))) {
-      cont = true;
-      contIdx = i;
-    }
     merged[i] = { ...merged[i], md: strip(merged[i].md), en: strip(merged[i].en) };
   }
-  if (merged.length && !merged[0].md.trim()) {
-    merged.shift();
-    if (contIdx >= 0) contIdx--;
-  }
-  return { cont, contIdx };
+  if (merged.length && !merged[0].md.trim()) merged.shift();
 }
 
 /** The page `delta` positions away from `u` in the page list, or null. */
@@ -326,15 +458,22 @@ export function neighbour(pages, u, delta) {
   return i >= 0 ? (pages[i + delta] || null) : null;
 }
 
-/** Head or tail block of a page's stage-1 output, joined forward until a sentence ends (head only). */
+/**
+ * Head or tail text block of a page's stage-1 output (figures, tables, equations and code skipped),
+ * the head joined forward until a sentence ends.
+ */
 function s1Edge(page, which) {
   if (!page || !page.en) return '';
-  const blocks = parseEnBlocks(page.en);
+  const blocks = pageBlocks(page);
   if (!blocks.length) return '';
-  if (which !== 'head') return ctxClean(blocks[blocks.length - 1].replace(CONT_ANY, ''));
-  let head = ctxClean(blocks[0].replace(CONT_ANY, ''));
-  for (let i = 1; i < blocks.length && head.length < OVERLAP_CHARS
-       && ovSentEnd(head.slice(0, OVERLAP_CHARS)) < 0 && !/[.!?:;)"”。！？]$/.test(head); i++) {
+  if (which !== 'head') {
+    const t = textEdgeIdx(blocks, -1);
+    return ctxClean(blocks[t >= 0 ? t : blocks.length - 1].replace(CONT_ANY, ''));
+  }
+  const h = Math.max(0, textEdgeIdx(blocks, 1));
+  let head = ctxClean(blocks[h].replace(CONT_ANY, ''));
+  for (let i = h + 1; i < blocks.length && head.length < OVERLAP_CHARS
+       && firstSentenceEnd(head.slice(0, OVERLAP_CHARS)) < 0 && !/[.!?:;)"”。！？]$/.test(head); i++) {
     const nx = blocks[i];
     if (/^#/.test(nx) || unjoinable(nx)) break;
     head = ctxClean(head + ' ' + nx.replace(CONT_ANY, ''));
@@ -476,7 +615,7 @@ function pagePairs(pages, u, blocks, zhMap, refPlan) {
   const keep = referenceMask(pages, u, blocks);
   const { plan } = foldCont(blocks, new Set(Array.isArray(refPlan) ? refPlan : []));
   const paired = pairUp(blocks, plan, zhMap);
-  if (keep.has(blocks.length - 1)) { u.ovLen = 0; u.ovText = ''; }
+  if (seamTailIdx(blocks, keep) < 0) { u.ovLen = 0; u.ovText = ''; }
   for (const i of keep) { paired.zh[i] = blocks[i]; paired.en[i] = ''; }
   return { ...paired, keep, plan };
 }
@@ -484,7 +623,8 @@ function pagePairs(pages, u, blocks, zhMap, refPlan) {
 /**
  * Per-block echo check of a restored page. Returns {en, keep, plan, mergedAway, zhMap, miss,
  * echoed, allMissed}: miss lists checkable block ids without Chinese; echoed those present but
- * English; allMissed when every checkable block missed.
+ * English; allMissed when every checkable block missed. Only merged-away blocks and the copied
+ * wordless interrupters (`mid`) are exempt; a figure or table sent from inside a sentence is checked.
  */
 export function checkPageProse(pages, u, blocks, restored, refPlan) {
   const { zh, en, keep, plan } = pagePairs(pages, u, blocks, restored, refPlan);
@@ -552,7 +692,7 @@ export function trimOverlap(u, merged, ovTextOpt, nextHeadMd) {
   if (!last || !last.md || last.fallback) return false;
   const ovText = ovTextOpt !== undefined ? String(ovTextOpt) : String(u.ovText || '');
   if (ovText.length !== u.ovLen - 1) return false;
-  const se = ovSentEnd(ovText);
+  const se = firstSentenceEnd(ovText);
   if (se < 0) {
     if (nextHeadMd == null) u.ovOpen = true;
     return cutOpenOverlap(last, ovText.length, nextHeadMd);
@@ -585,26 +725,25 @@ export function trimOverlap(u, merged, ovTextOpt, nextHeadMd) {
 }
 
 /**
- * Replace the duplicated first sentence of this page's continuation block with the previous page's
- * back half (prev.ovSplit). Fails toward keeping this page's own translation.
+ * Replace this page's continued-sentence block (its own block, see applyCut) with the previous
+ * page's back half of the whole sentence (prev.ovSplit). Fails toward keeping this page's own
+ * translation of that sentence.
  */
 export function replaceDupeHead(u, merged, prevPg) {
   if (!u || !u.cont || u.contIdx < 0 || !merged || !merged[u.contIdx]) return false;
   if (!prevPg || typeof prevPg.ovSplit !== 'string' || !prevPg.ovSplit) return false;
   const dupe = merged[u.contIdx];
   if (!dupe.md || dupe.fallback) return false;
-  const zhEnd = /[。！？][”’")\]）】》」』]*/.exec(dupe.md);
-  if (!zhEnd) { dupe.md = prevPg.ovSplit; return true; }
-  const rest = dupe.md.slice(zhEnd.index + zhEnd[0].length).trim();
-  dupe.md = rest ? prevPg.ovSplit + rest : prevPg.ovSplit;
+  dupe.md = prevPg.ovSplit;
   return true;
 }
 
-/** First stage-2 block of a page (pre-strip), or null when the page has no translation yet. */
-function headZhOf(p) {
-  if (!p || !p.zh) return null;
-  const m = parseZhBlocks(p.zh);
-  return m.size ? m.get(Math.min(...m.keys())) || null : null;
+/** Stage-2 text of a page's continued-sentence block, or null before it is translated. */
+function contZhOf(p) {
+  if (!p || !p.zh || !Array.isArray(p.cut)) return null;
+  const { plan } = foldCont(pageBlocks(p), new Set(Array.isArray(p.refplan) ? p.refplan : []));
+  const slot = slotOf(plan, p.cut[0]);
+  return slot ? parseZhBlocks(p.zh).get(slot.sendIdx + 1) || null : null;
 }
 
 /** Pair list items one-to-one when both sides are pure lists of equal length (>= 2 items). */
@@ -626,14 +765,14 @@ export function stripListMarker(s) {
 
 /**
  * Compose a painted page from {en, zh}: per-block {en, md, origIdx, fallback?} with missing or
- * echoed blocks falling back to English, page-number blocks dropped, the overfill trimmed and the
- * duplicated continuation head replaced. Mutates u.cont/contIdx/ovSplit/ovOpen. Returns
- * {status:'ok', merged} | {status:'empty'} | {status:'untranslated'}.
+ * echoed blocks falling back to English, page-number blocks dropped, the overfill trimmed off the
+ * seam tail block and the continued-sentence block replaced. Mutates u.cont/contIdx/tailIdx/
+ * ovSplit/ovOpen. Returns {status:'ok', merged} | {status:'empty'} | {status:'untranslated'}.
  */
 export function composePage(pages, u, res) {
-  const enBlocks = parseEnBlocks(res.en);
+  const enBlocks = pageBlocks(u, res.en);
   if (!enBlocks.length) return { status: 'empty' };
-  const { en: enArr, keep, mergedAway, zhMap, miss, allMissed } =
+  const { en: enArr, keep, plan, mergedAway, zhMap, miss, allMissed } =
     checkPageProse(pages, u, enBlocks, parseZhBlocks(res.zh), u.refplan);
   if (allMissed && miss.some((id) => zhMap.has(id))) return { status: 'untranslated' };
   const missSet = new Set(miss);
@@ -644,11 +783,16 @@ export function composePage(pages, u, res) {
     return z && !missSet.has(i + 1) ? { en, md: z, origIdx: i } : { en: '', md: en, fallback: true, origIdx: i };
   }).filter(Boolean)
     .filter((b) => !(/^\s*\d{1,4}\s*$/.test(b.en || '') && /^\s*\d{1,4}\s*$/.test(b.md || '')));
-  trimOverlap(u, merged, undefined, headZhOf(neighbour(pages, u, 1)));
-  const seam = stripSeams(merged);
-  u.cont = seam.cont;
-  u.contIdx = seam.contIdx;
-  if (u.cont && keep.has(enBlocks.findIndex((e) => PAGE_CONT.test(e)))) { u.cont = false; u.contIdx = -1; }
+  const tail = seamTailIdx(enBlocks, keep);
+  const slot = tail >= 0 ? slotOf(plan, tail) : null;
+  const tailOrig = slot ? (slot.kind === 'plain' ? slot.i : slot.parts[0]) : -1;
+  const target = merged.find((b) => b.origIdx === tailOrig);
+  trimOverlap(u, target ? [target] : [], undefined, contZhOf(neighbour(pages, u, 1)));
+  stripSeams(merged);
+  const head = Array.isArray(u.cut) && !keep.has(u.cut[0]) ? u.cut[0] : -1;
+  u.contIdx = head >= 0 ? merged.findIndex((b) => b.origIdx === head) : -1;
+  u.cont = u.contIdx >= 0;
+  u.tailIdx = tailOrig >= 0 ? merged.findIndex((b) => b.origIdx === tailOrig) : -1;
   replaceDupeHead(u, merged, neighbour(pages, u, -1));
   return { status: 'ok', merged };
 }

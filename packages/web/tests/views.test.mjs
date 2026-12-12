@@ -566,7 +566,7 @@ test('mountTranslateView translates the bound document into one immersive stream
   assert.deepEqual(translate, [{ texts: [longEnglish], target: 'zh-Hans' }]);
   const puts = posts.filter((p) => p.body.put).map((p) => p.body.put[0]);
   assert.equal(puts.length, 1);
-  assert.match(puts[0].k, /^tp:5:zh-Hans:im-model:[0-9a-z]+$/);
+  assert.match(puts[0].k, /^tp:6:zh-Hans:im-model:[0-9a-z]+$/);
   assert.equal(puts[0].src, 'notes/paper.txt');
   const unit = findAll(container, (n) => n.classList?.contains('tp-unit'))[0];
   assert.deepEqual(unit.children.map((c) => c.className), ['tp-src', 'tp-zh']);

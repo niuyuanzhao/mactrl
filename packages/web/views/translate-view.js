@@ -8,8 +8,8 @@ import { READING_ANCHOR } from '../preview/reading-geometry.js';
 import { createPdfCanvasRenderer } from '../translate/pipeline.js';
 import { TRANSLATE_TARGET, createTranslationCacheClient, packEnv } from '../translate/cache.js';
 import {
-  CONT_ANY, CTX_CHARS, checkPageProse, ctxClean, foldCont, parseEnBlocks, parseZhBlocks, proseSendIds,
-  referenceMask, s1Ctx, zhStream,
+  CONT_ANY, CTX_CHARS, checkPageProse, ctxClean, foldCont, pageBlocks, parseZhBlocks, proseSendIds,
+  referenceMask, s1Ctx, seamTailIdx, slotOf, zhStream,
 } from '../translate/stages.js';
 import { buildPdfUnits, extractMarkdown, extractText, probeSource, sourceKindFor } from '../translate/units.js';
 import { createTranslationQueue, unitCacheKey } from '../translate/queue.js';
@@ -444,15 +444,16 @@ export function mountTranslateView({
     btn.textContent = STREAM_STRINGS.retryingBlock;
     const q = queue;
     try {
-      const blocks = parseEnBlocks(u.en);
+      const blocks = pageBlocks(u);
       if (!blocks.length) throw new Error('no_blocks');
       const keep = Array.isArray(u.refplan) ? new Set(u.refplan) : referenceMask(pages, u, blocks);
       const { send, plan } = foldCont(blocks, keep);
-      const entry = plan.find((p) => (p.kind === 'plain' ? p.i === origIdx : p.parts.includes(origIdx)));
+      const entry = slotOf(plan, origIdx);
       if (!entry) throw new Error('no_plan_entry');
       const { sendIdx } = entry;
       let sendText = send[sendIdx];
-      if (sendIdx === send.length - 1 && u.ovText && !keep.has(blocks.length - 1)) sendText = `${sendText} ${u.ovText}`;
+      const tail = seamTailIdx(blocks, keep);
+      if (u.ovText && tail >= 0 && slotOf(plan, tail) === entry) sendText = `${sendText} ${u.ovText}`;
       const pageCtx = s1Ctx(pages, u);
       const held = entry.kind === 'plain' && keep.has(entry.i);
       const near = (k) => ctxClean(send[k].replace(CONT_ANY, ''));
@@ -572,7 +573,7 @@ export function mountTranslateView({
   function restartPurged(my) {
     for (const u of units) {
       if (!u.ckey) continue;
-      Object.assign(u, { zh: '', en: '', hit: false, enqueued: false, cont: false, contIdx: -1, ovLen: 0, ovText: '',
+      Object.assign(u, { zh: '', en: '', cut: null, hit: false, enqueued: false, cont: false, contIdx: -1, tailIdx: -1, ovLen: 0, ovText: '',
         ovSplit: '', ovTaken: false, ovOpen: false, ovOpenDone: false });
     }
     queue?.cancel();

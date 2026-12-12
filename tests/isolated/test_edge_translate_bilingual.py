@@ -238,8 +238,17 @@ def test_tr_onebutton_twostage_e2e_keeps_dom_and_hits_server_cache(edge_workspac
 @pytest.mark.parametrize('mobile', [False, True], ids=['fine-pointer', 'coarse-touch'])
 def test_blockretry_only_resends_missing_block(edge_workspace, mobile):
     lines = tuple(_prose(label) for label in ('Alpha', 'Missing', 'Omega'))
+    dropped = []
+
+    # The queue re-sends a missing block alone once on its own; drop it there too so the page still
+    # shows a yellow block, then let the manual retry succeed.
     def reply(blocks):
-        return numbered(None if len(blocks) == 3 and b == lines[1] else translated(b) for b in blocks)
+        def one(b):
+            if b == lines[1] and len(dropped) < 2:
+                dropped.append(len(blocks))
+                return None
+            return translated(b)
+        return numbered(one(b) for b in blocks)
 
     stub = TranslationStub(reply=reply)
     with edge_workspace(enable=('documents',), stub=stub) as ws:
@@ -267,6 +276,7 @@ def test_blockretry_only_resends_missing_block(edge_workspace, mobile):
             expect(button).to_have_css('opacity', '0')
             fallback.hover()
             assert float(button.evaluate('el => getComputedStyle(el).opacity')) > .9
+        assert dropped == [3, 1], 'the missing block was re-sent alone once before giving up'
         untouched = page.locator('.tp-blk:not(.tp-fallback)').all_text_contents()
         before = calls.copy()
         button.tap() if mobile else button.click()

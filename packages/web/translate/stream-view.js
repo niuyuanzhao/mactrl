@@ -5,7 +5,7 @@
 // yellow fallback blocks). Markdown always goes through md-dom; no HTML string is ever assigned.
 // Figure, asset band and figure-placement rendering are hooks for the figure renderer.
 import {
-  FIG_ANY, composePage, contClean, neighbour, pairListItems, parseEnBlocks, stripListMarker,
+  FIG_ANY, composePage, contClean, neighbour, pageBlocks, pairListItems, stripListMarker,
 } from './stages.js';
 
 export const STREAM_STRINGS = Object.freeze({
@@ -262,7 +262,7 @@ export function createTranslationStream({
       const curBlks = blocksOf(cur);
       const curFirst = curBlks[cur.contIdx >= 0 ? cur.contIdx : 0];
       if (!prevBlks.length || !curFirst) return;
-      const prevLast = prevBlks[prevBlks.length - 1];
+      const prevLast = prevBlks[prev.tailIdx >= 0 ? prev.tailIdx : prevBlks.length - 1] || prevBlks[prevBlks.length - 1];
       prevLast.classList.add('tp-join-end');
       curFirst.classList.add('tp-join-start');
       const siblings = Array.from(cur.el.parentNode?.children ?? []);
@@ -304,9 +304,10 @@ export function createTranslationStream({
         u.zh = '';
         u.cont = false;
         u.contIdx = -1;
+        u.tailIdx = -1;
         u.ovSplit = '';
         u.ovOpen = false;
-        paintBlocks(u, zh, parseEnBlocks(res.en).map((e) => ({ en: '', md: contClean(e) })), true);
+        paintBlocks(u, zh, pageBlocks(u, res.en).map((e) => ({ en: '', md: contClean(e) })), true);
         const tip = el('div', 'tp-zh tp-err tp-retry2', res.error === 'untranslated' ? S.pageUntranslated : S.stageTwoIncomplete);
         setClick(tip, () => actions.retryStageTwo?.(u, zh, tip));
         zh.appendChild(tip);

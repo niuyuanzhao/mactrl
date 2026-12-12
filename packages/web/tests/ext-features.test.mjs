@@ -11,7 +11,7 @@ const turn = () => new Promise((resolve) => setImmediate(resolve));
 const source = 'abcdefghij '.repeat(8).trim();
 // Stage-1 output always carries the anchored @@B block separator; envelopes without it are refused.
 const stage1 = `${source}\n@@B\nSecond block.`;
-const envelope = (en, zh = '') => ({ v: 5, s2v: 6, en: en === source ? stage1 : en, zh, src: 'paper.pdf' });
+const envelope = (en, zh = '') => ({ v: 6, s2v: 7, en: en === source ? stage1 : en, zh, src: 'paper.pdf' });
 const translated = '这是一段用来验证译文缓存的中文正文。';
 
 function cacheHarness(post) {
@@ -129,11 +129,11 @@ test('cache writes use the legacy envelope shape; stage-1-only writes carry the 
   assert.equal((await cache.putPage('page', envelope(source, translated))).ok, true);
   assert.equal((await cache.putPage('page', envelope(source))).ok, true);
   assert.deepEqual(calls.map(({ put: [item] }) => item.v), [
-    JSON.stringify({ v: 5, s2v: 6, en: stage1, zh: translated, ov: 0, ovt: '' }),
-    JSON.stringify({ v: 5, s2v: 6, en: stage1, zh: '', ov: 0, ovt: '' }),
+    JSON.stringify({ v: 6, s2v: 7, en: stage1, zh: translated, ov: 0, ovt: '' }),
+    JSON.stringify({ v: 6, s2v: 7, en: stage1, zh: '', ov: 0, ovt: '' }),
   ]);
   assert.deepEqual(calls.map(({ put: [item] }) => item.src), ['paper.pdf', 'paper.pdf']);
-  for (const raw of [{ v: 5, en: stage1 }, { ...envelope(source), s2v: 0 }, { ...envelope(source), en: source + ' no separator' }]) {
+  for (const raw of [{ v: 6, en: stage1 }, { ...envelope(source), s2v: 0 }, { ...envelope(source), en: source + ' no separator' }]) {
     assert.equal((await cache.putPage('page', raw)).kind, 'validation');
   }
   assert.equal((await cache.putPage('page', { ...envelope(source, translated), v: 1 })).error, 'envelope-version');
@@ -141,21 +141,22 @@ test('cache writes use the legacy envelope shape; stage-1-only writes carry the 
 });
 
 test('envelopes reject malformed and unversioned entries while retaining reusable Stage 1', () => {
-  for (const raw of ['legacy data', '{', '[]', null, { en: source, zh: translated }, { v: 5, en: 8 }]) {
+  for (const raw of ['legacy data', '{', '[]', null, { en: source, zh: translated }, { v: 6, en: 8 }]) {
     assert.equal(unpackEnv(raw).valid, false);
   }
-  assert.equal(unpackEnv({ v: 5, s2v: 6, en: source, zh: translated }).reason, 'bad-protocol');
-  for (const s2v of [undefined, 7, '6', 6.5]) {
+  assert.equal(unpackEnv({ v: 6, s2v: 7, en: source, zh: translated }).reason, 'bad-protocol');
+  for (const s2v of [undefined, 8, '7', 6.5]) {
     const parsed = unpackEnv(JSON.stringify({ ...envelope(source, translated), s2v }));
     assert.equal(parsed.valid, true);
     assert.equal(parsed.stage1, stage1);
     assert.equal(parsed.stage2, '');
     assert.equal(parsed.reason, 'stage2-version');
   }
-  // s2v=5 stays valid on pages without a math-folded sentence (5 -> 6 changed only those pages).
-  assert.equal(unpackEnv({ ...envelope(source, translated), s2v: 5 }).stage2, translated);
-  const folded = `${'An unfinished sentence that continues after the display formula with enough words'}\n@@B\n$$x=1$$\n@@B\nand ends here.`;
-  assert.equal(unpackEnv({ ...envelope(folded, translated), s2v: 5 }).reason, 'stage2-version');
+  // Older stage-2 versions are never reused: no compatibility reads of old data.
+  for (const s2v of [5, 6]) assert.equal(unpackEnv({ ...envelope(source, translated), s2v }).reason, 'stage2-version');
+  // The continued-sentence cut travels with the envelope; a malformed one is dropped.
+  assert.deepEqual(unpackEnv({ ...envelope(source, translated), cut: [1, 5] }).cut, [1, 5]);
+  assert.equal(unpackEnv({ ...envelope(source, translated), cut: [1, -1] }).cut, null);
   assert.equal(unpackEnv({ ...envelope(source, translated), en: `${source}\n@@EQ-CONT\n@@B\nx` }).stage1,
     `${source}\n[[EQ-CONT]]\n@@B\nx`);
   assert.equal(unpackEnv(envelope(source)).reason, 'stage1-only');
@@ -180,8 +181,8 @@ test('prose threshold ignores math and code; the cache client refuses non-curren
     { checkable: true, echoed: true, asciiLetters: 80 });
   assert.equal(checkableProse('\\begin{align*}' + 'x'.repeat(90) + '\\end{align*}', '').asciiLetters, 0);
   const { cache, calls } = cacheHarness();
-  assert.equal((await cache.putPage('page-1', { ...envelope(source), s2v: '6' })).kind, 'validation');
-  assert.equal((await cache.putPage('page-1', { ...envelope(source), s2v: 5 })).kind, 'validation');
+  assert.equal((await cache.putPage('page-1', { ...envelope(source), s2v: '7' })).kind, 'validation');
+  for (const s2v of [5, 6]) assert.equal((await cache.putPage('page-1', { ...envelope(source), s2v })).kind, 'validation');
   assert.equal(calls.length, 0);
 });
 

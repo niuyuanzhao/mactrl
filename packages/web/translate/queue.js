@@ -6,8 +6,8 @@
 // re-runs just stage 2. A 503 marks the queue dead once; cancel() aborts every request in flight.
 import { TRANSLATE_TARGET, cacheKey, packEnv, unpackEnv } from './cache.js';
 import {
-  OVERLAP_CHARS, PAGE_CONT, canonS1, checkPageProse, foldCont, neighbour, parseEnBlocks, parseZhBlocks,
-  proseSendIds, referenceMask, s1Ctx, seamAfter, needOverfill, zhStream,
+  canonS1, checkPageProse, foldCont, neighbour, pageBlocks, pageSeam, parseEnBlocks, proseSendIds, referenceMask,
+  replyBlocks, s1Ctx, seamAfter, seamHeadIdx, seamTailIdx, slotOf, zhStream,
 } from './stages.js';
 
 export const QUEUE_LIMITS = Object.freeze({ batch: 8, textConcurrency: 3, pageConcurrency: 3 });
@@ -49,12 +49,13 @@ export function createTranslationQueue({
     const env = unpackEnv(raw);
     if (!env.valid) return false;
     u.en = env.stage1;
+    u.cut = env.cut;
     u.ovLen = env.ov;
     u.ovText = env.ovt;
     u.refplan = env.refplan;
     if (!env.stage2) return false;
     let zh = env.stage2;
-    const blocks = parseEnBlocks(env.stage1);
+    const blocks = pageBlocks(u);
     const keep = referenceMask(pages(), u, blocks);
     if (keep.size === blocks.length) {
       const { send } = foldCont(blocks, keep);
@@ -143,7 +144,7 @@ export function createTranslationQueue({
     const raw = cache.getLocal(key) || (await cache.fetchServer([key], { src: src() }))[key];
     if (raw) {
       const env = unpackEnv(raw);
-      if (env.valid) { p.en = env.stage1; return; }
+      if (env.valid) { p.en = env.stage1; if (!Array.isArray(p.cut)) p.cut = env.cut; return; }
     }
     if (abort.signal.aborted || dead) return;
     // Neighbour context is optional: on failure the text layer stands in.
@@ -155,27 +156,39 @@ export function createTranslationQueue({
     if (r.dead) return { dead: true };
     if (r.error) return { res: { ok: false, stage: 1, error: r.error } };
     const all = pages();
-    const blocks = parseEnBlocks(u.en);
-    if (!blocks.length) return { res: { ok: false, stage: 1, error: 'no_blocks' } };
+    const own = parseEnBlocks(u.en);
+    if (!own.length) return { res: { ok: false, stage: 1, error: 'no_blocks' } };
+    // Seams are read off both pages' labelled stage-1 blocks; a neighbour's stage 1 is awaited only
+    // when this page's own edge could carry a sentence across the break.
+    const prev = neighbour(all, u, -1);
+    const next = neighbour(all, u, 1);
+    const ownKeep = referenceMask(all, u, own);
+    const ownTail = seamTailIdx(own, ownKeep);
+    if (prev && seamHeadIdx(own, ownKeep) >= 0) await ensureEn(prev);
+    if (next && ownTail >= 0 && seamAfter(own[ownTail])) await ensureEn(next);
+    if (abort.signal.aborted) return { res: { ok: false, error: 'aborted' } };
+    const edgeOf = (p) => (p && p.en ? parseEnBlocks(p.en) : null);
+    const prevBlocks = edgeOf(prev);
+    const before = prevBlocks ? pageSeam(prevBlocks, referenceMask(all, prev, prevBlocks), own, ownKeep) : null;
+    u.cut = before ? [before.head, before.at] : null;
+    const blocks = pageBlocks(u);
     const keep = referenceMask(all, u, blocks);
     const { send, plan } = foldCont(blocks, keep);
     const held = new Map();
     for (const p of plan) if (p.kind === 'plain' && keep.has(p.i)) held.set(p.sendIdx + 1, blocks[p.i]);
-    const lastSent = send.length ? send[send.length - 1] : '';
-    const needAfter = Boolean(send.length && !held.has(send.length) && seamAfter(lastSent));
-    const needBefore = !keep.has(0) && PAGE_CONT.test(blocks[0] || '');
-    if (needBefore) await ensureEn(neighbour(all, u, -1));
-    if (needAfter) await ensureEn(neighbour(all, u, 1));
-    if (abort.signal.aborted) return { res: { ok: false, error: 'aborted' } };
+    // Overfill: the next page's continued sentence, exactly, rides on the slot of this page's seam tail.
+    const nextBlocks = edgeOf(next);
+    const after = nextBlocks ? pageSeam(blocks, keep, nextBlocks, referenceMask(all, next, nextBlocks)) : null;
+    const slot = after ? slotOf(plan, after.tail) : null;
+    const overlap = slot && !held.has(slot.sendIdx + 1) ? after.cont : '';
+    if (overlap) send[slot.sendIdx] = `${send[slot.sendIdx]} ${overlap}`;
+    u.ovLen = overlap ? overlap.length + 1 : 0;
+    u.ovText = overlap;
     const ctx = s1Ctx(all, u);
     const firstPlan = plan[0];
     const lastPlan = plan[plan.length - 1];
     if (firstPlan && firstPlan.kind === 'plain' && keep.has(firstPlan.i)) ctx.before = '';
     if (lastPlan && lastPlan.kind === 'plain' && keep.has(lastPlan.i)) ctx.after = '';
-    const overlap = needOverfill(lastSent, ctx.after) && !held.has(send.length) ? ctx.after.slice(0, OVERLAP_CHARS) : '';
-    if (overlap) send[send.length - 1] = lastSent + ' ' + overlap;
-    u.ovLen = overlap ? overlap.length + 1 : 0;
-    u.ovText = overlap;
     const ids = send.map((_, i) => i + 1).filter((id) => !held.has(id));
     let text = zhStream(held);
     u.refplan = [...keep];
@@ -189,26 +202,25 @@ export function createTranslationQueue({
       if (abort.signal.aborted) return failed('aborted');
       const restored = new Map(held);
       const merge = (wanted, raw) => {
-        const got = parseZhBlocks(raw);
+        const got = replyBlocks(raw, wanted.length);
         wanted.forEach((id, i) => { if (got.has(i + 1)) restored.set(id, got.get(i + 1)); });
       };
       merge(ids, r2.res.text);
       let check = checkPageProse(all, u, blocks, restored, u.refplan);
-      if (check.echoed.length) {
-        const retryIds = check.allMissed ? ids : proseSendIds(check, check.echoed);
+      // Missing or echoed blocks are re-sent on their own once.
+      if (check.miss.length) {
+        const retryIds = check.allMissed ? ids : proseSendIds(check, check.miss);
         const retry = await sendIds(retryIds).catch(() => null);
         if (retry?.res?.ok) merge(retryIds, retry.res.text);
         if (abort.signal.aborted) return failed('aborted');
         check = checkPageProse(all, u, blocks, restored, u.refplan);
         if (check.allMissed) return failed('untranslated');
         for (const id of proseSendIds(check, check.miss)) restored.delete(id);
-        text = zhStream(restored);
-      } else {
-        text = held.size ? zhStream(restored) : r2.res.text;
       }
+      text = zhStream(restored);
     }
-    void cache.putPage(unitCacheKey(u), packEnv({ en: u.en, zh: text, ov: u.ovLen, ovt: u.ovText, refplan: u.refplan }),
-      { src: tag() });
+    void cache.putPage(unitCacheKey(u),
+      packEnv({ en: u.en, zh: text, ov: u.ovLen, ovt: u.ovText, refplan: u.refplan, cut: u.cut }), { src: tag() });
     return { res: { ok: true, en: u.en, zh: text } };
   }
 

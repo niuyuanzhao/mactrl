@@ -3,12 +3,12 @@
 // Keys hash the content (paragraph text, or page number + neighbour hashes + page text layer), so
 // an edited file invalidates exactly the changed units and reopening hits 100% with no requests.
 import { classifyApiResult, KeyedWriteQueue } from '../shared/api.js';
-import { canonS1, hasEqJoin } from './stages.js';
+import { canonS1 } from './stages.js';
 
-/** Cache schema version; part of every key. */
-export const CACHE_VERSION = 5;
+/** Cache schema version; part of every key. 6: stage 1 transcribes one page with no neighbour context. */
+export const CACHE_VERSION = 6;
 /** Stage-2 version stored in the envelope; a mismatch keeps stage 1 and re-runs only stage 2. */
-export const STAGE2_VERSION = 6;
+export const STAGE2_VERSION = 7;
 /** Translation target sent to the server and embedded in keys. */
 export const TRANSLATE_TARGET = 'zh-Hans';
 const CACHE_MODEL = 'im-model';
@@ -39,10 +39,17 @@ export function cacheKey(text) {
   return `${LOCAL_PREFIX}${CACHE_VERSION}:${TRANSLATE_TARGET}:${CACHE_MODEL}:${hashText(text)}`;
 }
 
-/** Serialize a page envelope {v,s2v,en,zh,ov,ovt,refplan?} exactly as the server stores it. */
-export function packEnv({ en = '', zh = '', ov = 0, ovt = '', refplan } = {}) {
+const validCut = (cut) => (Array.isArray(cut) && cut.length === 2 && cut.every((n) => Number.isSafeInteger(n) && n >= 0)
+  ? cut : null);
+
+/**
+ * Serialize a page envelope {v,s2v,en,zh,ov,ovt,refplan?,cut?} exactly as the server stores it. `cut`
+ * ([block, at]) is where this page's continued sentence was split off; like the overfill text it
+ * depends on the neighbouring page, so it is stored rather than re-derived.
+ */
+export function packEnv({ en = '', zh = '', ov = 0, ovt = '', refplan, cut } = {}) {
   return JSON.stringify({ v: CACHE_VERSION, s2v: STAGE2_VERSION, en: en || '', zh: zh || '',
-    ov: ov || 0, ovt: ovt || '', refplan: Array.isArray(refplan) ? refplan : undefined });
+    ov: ov || 0, ovt: ovt || '', refplan: Array.isArray(refplan) ? refplan : undefined, cut: validCut(cut) || undefined });
 }
 
 function parseEnvelope(raw) {
@@ -52,12 +59,12 @@ function parseEnvelope(raw) {
 
 /**
  * Decode a page envelope. Stage 1 is reusable when v matches and `en` carries the `@@B` protocol;
- * stage 2 is kept when s2v is current, or s2v=5 on a page without a math-folded sentence.
- * Returns {valid, stage1, stage2, version, s2v, ov, ovt, refplan, reason}.
+ * stage 2 is kept when s2v is current. Returns {valid, stage1, stage2, version, s2v, ov, ovt,
+ * refplan, cut, reason}.
  */
 export function unpackEnv(raw, { expectedS1Version = CACHE_VERSION, expectedS2Version = STAGE2_VERSION } = {}) {
   const out = { valid: false, stage1: '', stage2: '', version: null, s2v: null, ov: 0, ovt: '', refplan: null,
-    reason: 'invalid-envelope' };
+    cut: null, reason: 'invalid-envelope' };
   const env = parseEnvelope(raw);
   if (!env || typeof env !== 'object' || Array.isArray(env)) return out;
   if (Number.isSafeInteger(env.s2v) && env.s2v >= 0) out.s2v = env.s2v;
@@ -70,9 +77,9 @@ export function unpackEnv(raw, { expectedS1Version = CACHE_VERSION, expectedS2Ve
   out.ov = Number(env.ov) || 0;
   out.ovt = typeof env.ovt === 'string' ? env.ovt : '';
   out.refplan = Array.isArray(env.refplan) ? env.refplan.filter((i) => Number.isInteger(i) && i >= 0) : null;
+  out.cut = validCut(env.cut);
   if (env.zh === '' || env.zh === undefined) return { ...out, reason: 'stage1-only' };
-  const legacyOk = expectedS2Version === STAGE2_VERSION && out.s2v === 5 && !hasEqJoin(out.stage1);
-  if (!(out.s2v === expectedS2Version && out.s2v > 0) && !legacyOk) return { ...out, reason: 'stage2-version' };
+  if (!(out.s2v === expectedS2Version && out.s2v > 0)) return { ...out, reason: 'stage2-version' };
   if (!hasText(env.zh)) return { ...out, reason: 'invalid-stage2' };
   return { ...out, stage2: env.zh, reason: null };
 }
@@ -169,12 +176,12 @@ export function createTranslationCacheClient({ api, storage = null, queue = new 
     if (sourceGen !== sourceGeneration) return invalidCacheRequest('stale-source-generation');
     if (!hasText(key)) return invalidCacheRequest('Expected a cache key.');
     const env = parseEnvelope(envelope);
-    const { valid, stage1, stage2, reason, ov, ovt, refplan } = unpackEnv(env);
+    const { valid, stage1, stage2, reason, ov, ovt, refplan, cut } = unpackEnv(env);
     if (!valid || (reason !== null && reason !== 'stage1-only')) return invalidCacheRequest(reason);
     if (env.s2v !== STAGE2_VERSION) return invalidCacheRequest('stage2-version');
     const source = sourceTag(src ?? env.src);
     if (source === null) return invalidCacheRequest('Invalid cache source.');
-    return write(key, packEnv({ en: stage1, zh: stage2, ov, ovt, refplan: refplan ?? undefined }), source, sourceGen);
+    return write(key, packEnv({ en: stage1, zh: stage2, ov, ovt, refplan: refplan ?? undefined, cut }), source, sourceGen);
   }
 
   /** Write a plain-text unit translation to both tiers, tagged with the file path. */

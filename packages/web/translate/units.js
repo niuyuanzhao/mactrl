@@ -181,6 +181,8 @@ export async function buildPdfUnits({ pdfDoc, rel = '', isCurrent = () => true, 
   for (let k = 0; k < meta.length; k++) {
     const m = meta[k];
     const txt = m.txt;
+    // Neighbour text-layer hashes keep the key honest for stage 2 (its context and overfill come from
+    // the neighbours); stage 1 itself reads this page only. prevTail is stage 2's fallback context.
     const tail = k > 0 ? meta[k - 1].tail : '';
     const nhead = k + 1 < meta.length ? ctxClean(meta[k + 1].txt).slice(0, CTX_CHARS) : '';
     const keyBody = txt || `[image-only:${docFp}]`;
@@ -189,7 +191,7 @@ export async function buildPdfUnits({ pdfDoc, rel = '', isCurrent = () => true, 
       page: m.pn, kind: 'page', text: txt, refText: referenceLines(m.tc), prevTail: tail,
       ckey: `p${m.pn}:${hashText(tail)}:${hashText(nhead)}:${keyBody}`,
       body: async () => ({ image: await pageImage(m.pn), mime: 'image/jpeg', textlayer: txt.slice(0, TEXTLAYER_MAX),
-        prev_tail: tail, target: TRANSLATE_TARGET }),
+        target: TRANSLATE_TARGET }),
       left: 0, top: 0, width: 100, height: 0,
     });
     units.push(...extractPage(m.tc, viewport, m.pn, cols));

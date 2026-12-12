@@ -24,7 +24,7 @@ _PROMPT_SHA256 = {
     "figure_geometry.txt": "7ed3aaa9ee7d88cda0bd37486bad325ed75b7d9bc225336eaa90a33e64efc40e",
     "furniture_ask.txt": "6c4aceeb1cc157fab460700a24f93c61e2c2676a0e2134ee33baeec689ce0487",
     "furniture_body.txt": "877ccacbca99e9a8b6fe6a89ba475aaf175ae66d8f8effeefeb15fd631132be4",
-    "stage1_transcribe.txt": "123cfe567c9175f31aca7e70d9e5486039f13a72531b7dabc335f9426c87ff85",
+    "stage1_transcribe.txt": "8da071715c1b3c5a6c21dc3f144c3a7e431cd78be14c7cfd5338143f8557854f",
     "stage2_translate.txt": "14262ea3f2a5d59179c05fea2e3e91b008a460ae748cd131fac70628225bdcc4",
     "translate_text.txt": "8df30ceed53f4baa30ce524eddf36613d206d790475e9679acabedd45140a686",
 }
@@ -212,10 +212,6 @@ def test_parsers_follow_legacy_scale_rules() -> None:
     assert tc.parse_body_box('{"body":null}') is None
     assert tc.parse_verdict('{"verdict":"furniture"}') == "furniture"
     assert tc.parse_verdict('{"verdict":"maybe"}') is None
-    assert tc.ends_complete("as shown in Fig.") is False
-    assert tc.ends_complete("the result holds.") is True
-    assert tc.ends_complete("and therefore the") is False
-    assert tc.ends_complete("| a | b |") is True
 
 
 def _gateway(captured: list[dict]) -> httpx.MockTransport:
@@ -252,8 +248,9 @@ def test_gateway_requests_are_built_server_side_for_every_stage() -> None:
                                                "textlayer": "Layer", "prev_tail": "ends mid"})
         assert status == 200 and body["results"][0]["ok"] is True
         text = captured[-1]["messages"][0]["content"][1]["text"]
-        assert text.startswith("CONTEXT — the previous page ended mid-flow with:\n---\nends mid\n---\n\n")
-        assert text.endswith("TEXT LAYER:\n\nLayer\n\nTranscribe this page.")
+        # Stage 1 reads one page: a stale client's previous-page tail is never forwarded.
+        assert text == "TEXT LAYER:\n\nLayer\n\nTranscribe this page."
+        assert "CONTEXT" not in tc.S1_SYSTEM and "PAGE-CONT" not in tc.S1_SYSTEM
         assert captured[-1]["max_tokens"] == 12000
 
         status, body = await client.translate({"stage": 2, "blocks": ["Hello", "World"], "ctx_before": "Prev."})

@@ -1,9 +1,7 @@
 // ZIP export of translated documents (Markdown + vector SVGs / raster PNG assets).
 // Posts `{name, files}` to POST /api/export/zip and downloads the returned one-time
 // `/api/export/get?t=...` URL. Prompts via the inline confirmation bar when untranslated units remain.
-import {
-  CONT_ANY, FIG_ANY, PAGE_CONT, checkPageProse, parseEnBlocks, parseZhBlocks, replaceDupeHead, trimOverlap,
-} from './stages.js';
+import { CONT_ANY, FIG_ANY, composePage, contClean, pageBlocks } from './stages.js';
 import { texResolveStr } from './tex-build.js';
 
 export const EXPORT_STRINGS = Object.freeze({
@@ -47,26 +45,8 @@ export function exportPdfMd(units) {
     }
     let blocks;
     if (u.en) {
-      const enB = parseEnBlocks(u.en);
-      const { en: enX, keep, mergedAway, zhMap } = checkPageProse(pages, u, enB, parseZhBlocks(u.zh), u.refplan);
-      const pairs = [];
-      enB.forEach((e, i) => {
-        if (mergedAway.has(i + 1)) return;
-        const z = zhMap.get(i + 1);
-        const en = keep.has(i) ? '' : (enX[i] || e);
-        pairs.push({ en, md: z || en });
-      });
-      trimOverlap(u, pairs);
-      const contRe = new RegExp(CONT_ANY.source);
-      let ci = -1;
-      for (let i = 0; i < pairs.length; i++) {
-        if (contRe.test(pairs[i].md) || contRe.test(pairs[i].en || '')) { ci = i; break; }
-      }
-      if (ci >= 0 && !keep.has(enB.findIndex((e) => PAGE_CONT.test(e)))) {
-        const pi = pages.indexOf(u);
-        replaceDupeHead({ cont: true, contIdx: ci }, pairs, pi > 0 ? pages[pi - 1] : null);
-      }
-      blocks = pairs.map((p) => p.md);
+      const composed = composePage(pages, u, { en: u.en, zh: u.zh });
+      blocks = composed.status === 'ok' ? composed.merged.map((p) => p.md) : pageBlocks(u).map(contClean);
     } else {
       blocks = [String(u.zh)];
     }

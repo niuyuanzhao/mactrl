@@ -33,6 +33,8 @@ export const EDIT_STRINGS = Object.freeze({
   pickTitle: (id, text, title, provider, image) => `${id} (${text})\n${title}\nprovider=${provider} image=${image}`,
   swapHead: (n, base) => `更换第 ${n} 个候选：${base}`,
   keep: '不更换',
+  offTag: '已停用',
+  offTagTitle: '本路由已停用此候选（保存路由时原样保留；退出编辑后点「启用」恢复）',
 });
 
 export function createRouteEditor(kit, st, repaint) {
@@ -146,6 +148,11 @@ export function createRouteEditor(kit, st, repaint) {
       const bt = el('span', 'edit-ctx-tag', `窗口 ${formatCompactTokens(c.input_budget)}`);
       bt.title = `本路由独立窗口：${c.input_budget} token（保存路由时将原样保留；退出编辑后点击窗口芯片可修改或清除）`;
       bot.appendChild(bt);
+    }
+    if (c.enabled === false) {
+      const offTag = el('span', 'edit-ctx-tag', EDIT_STRINGS.offTag);
+      offTag.title = EDIT_STRINGS.offTagTitle;
+      bot.appendChild(offTag);
     }
     bot.appendChild(eb);
     if (!(caps && caps.thinking === false)) {

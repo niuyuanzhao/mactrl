@@ -1,8 +1,9 @@
 // UCP models page: live routes and candidates from GET /api/ucp/routes (nothing hardcoded), UCP
 // candidate cooldowns, UCP channel pauses and CPA credential cooldowns shown separately, scoped
-// clears (POST /api/ucp/clear), the one-route-at-a-time editor (GET /api/ucp/catalog,
-// POST /api/ucp/routes/save) and the confirmed UCP restart (POST /api/svc/restart). The only
-// timer is the 1 s countdown, which runs only while a cooldown is visible on an open page.
+// clears (POST /api/ucp/clear), per-route candidate skip/resume (POST /api/ucp/routes/enabled),
+// the one-route-at-a-time editor (GET /api/ucp/catalog, POST /api/ucp/routes/save) and the
+// confirmed UCP restart (POST /api/svc/restart). The only timer is the 1 s countdown, which runs
+// only while a cooldown is visible on an open page.
 import {
   createCatalogIndex, effortSummary, formatCountdown, formatEffortTable, parseEffortTable, sameSavedRoute,
   splitCandidate,
@@ -20,17 +21,24 @@ const RESTART_SETTLE_MS = 2500;
 const CATALOG_TIMEOUT_MS = 35000;
 // The release command may run for up to 15 minutes server-side; never cut it off client-side first.
 const RESTART_TIMEOUT_MS = 960000;
-const CARD_MIN_WIDTH = 254;
-const CARD_GAP = 8;
 
 export const MODELS_STRINGS = Object.freeze({
   available: '可用',
-  ucpCooling: 'UCP 冷却',
   noUcpCooldown: 'UCP 无模型冷却',
   channelBlockedTitle: BREAKER_STRINGS.blockedRowTitle,
   cpaUnknownTitle: 'UCP 无模型冷却（CPA 返回该渠道的冷却状态未知）',
   okTitle: 'UCP 无模型冷却（CPA 凭据冷却单独标记；不代表上游一定能返回结果）',
   coolTitle: 'UCP 模型冷却中，此期间不会被选中',
+  off: '已停用',
+  offTitle: '已在本路由停用：路由时直接跳过，直到点「启用」（不影响其他路由）',
+  disable: '停用',
+  disableTitle: '在本路由跳过此候选，直到手动启用；写入 routes.yaml，不影响其他路由',
+  enable: '启用',
+  enableTitle: '恢复本路由对此候选的路由',
+  lastEnabledAsk: '这是本路由最后一个启用的候选，停用后请求将直接走兜底路由，确定？',
+  toggling: '…',
+  toggleNotLive: (route) => `已写入 routes.yaml，但 UCP 还没有加载 ${route} 的新状态，请稍后刷新查看`,
+  routeDisabled: (n) => ` · ${n} 个已停用`,
   ucp: 'UCP',
   unreachable: 'UCP 未启动或不可达',
   unreachableWith: (why) => `UCP 未启动或不可达（${why}）`,
@@ -56,8 +64,10 @@ export const MODELS_STRINGS = Object.freeze({
   savedWaiting: '已保存，等待 UCP 加载…',
   clear: '清除',
   clearTitle: '清除此模型在 UCP 的冷却与失败计数（不影响同渠道其他模型）',
-  cpaCredentialCool: 'CPA 整凭据冷却',
-  cpaCool: 'CPA 冷却',
+  cpaCredentialCool: 'CPA 凭据',
+  cpaCool: 'CPA',
+  cpaCredentialCoolTitle: 'CPA 整凭据冷却',
+  cpaCoolTitle: 'CPA 此模型冷却',
   clearAll: BREAKER_STRINGS.clearAll,
   restart: '重启 UCP',
   restartAsk: '确定重启？进行中的请求将被中断',
@@ -70,7 +80,7 @@ export const MODELS_STRINGS = Object.freeze({
 });
 
 export function createModelsPage(kit) {
-  const { el, button, api, win } = kit;
+  const { el, button, api } = kit;
   const S = MODELS_STRINGS;
   const root = el('div', 'cp-pane cp-models');
   const st = {
@@ -78,7 +88,7 @@ export function createModelsPage(kit) {
     channelBreakers: {},
     cpaAvailable: undefined,
     routesObservedMs: 0,
-    batchClearNotice: null,
+    routeNotice: null,
     editing: null,
     draft: null,
     effRoute: null,
@@ -107,17 +117,20 @@ export function createModelsPage(kit) {
   const editor = createRouteEditor(kit, st, () => paint());
   const cards = createModelCards(kit, st, { repaint: () => paint(), load: () => load(), isShown });
 
-  // One state renderer for first paint and countdown expiry so both paths look identical.
-  function setState(s, ok) {
+  // One state renderer for first paint and countdown expiry so both paths look identical. A UCP
+  // cooldown is the status itself (the yellow capsule with its countdown), never a second mark.
+  function setState(s, ok, left = 0) {
     const blocked = s.dataset.channelBlocked === '1';
     const cpaUnknown = s.dataset.cpaUnknown === '1';
     const onlyUcp = blocked || s.dataset.cpaReported === '1' || cpaUnknown || st.cpaAvailable === false;
-    s.className = `st${ok ? (onlyUcp ? '' : ' ok') : ' cool'}`;
     if (ok) {
+      s.className = `st${onlyUcp ? '' : ' ok'}`;
       s.textContent = onlyUcp ? S.noUcpCooldown : S.available;
       s.title = blocked ? S.channelBlockedTitle : cpaUnknown ? S.cpaUnknownTitle : S.okTitle;
+      s.removeAttribute?.('data-until');
     } else {
-      s.textContent = S.ucpCooling;
+      s.className = 'st cool ucp-cool';
+      s.textContent = `${S.ucp} ${formatCountdown(left)}`;
       s.title = S.coolTitle;
     }
     s.closest?.('li')?.classList.toggle('cool', !ok);
@@ -143,6 +156,15 @@ export function createModelsPage(kit) {
         if (left <= 0) c.node.removeAttribute('data-until');
         return left > 0;
       }
+      if (c.kind === 'ucp') {
+        if (left > 0) {
+          setState(c.node, false, left);
+          return true;
+        }
+        c.row.ucpCooling = false;
+        setState(c.node, true);
+        return false;
+      }
       if (left > 0) {
         c.node.textContent = `${c.node.dataset.label || S.ucp} ${formatCountdown(left)}`;
         return true;
@@ -156,16 +178,14 @@ export function createModelsPage(kit) {
         }
         return false;
       }
-      c.node.remove();
-      c.row.ucpCooling = false;
-      setState(c.row.status, true);
       return false;
     });
     syncModelTimer();
   }
 
-  function row(m, route, cpaSet) {
+  function row(m, route, cpaSet, enabledCount) {
     const li = el('li');
+    const off = m.enabled === false;
     const key = `${route}\u0000${m.model}`;
     li.dataset.model = m.model;
     if (m.ctx && m.ctx.upstream) li.dataset.upstream = m.ctx.upstream;
@@ -192,16 +212,12 @@ export function createModelsPage(kit) {
       meta.appendChild(et);
     }
     const ref = { li, status, cpaChips: 0, ucpCooling: false };
-    if (m.cooldown > 0) {
-      const chip = el('span', 'cooldown-chip ucp-cool', `${S.ucp} ${formatCountdown(m.cooldown)}`);
-      chip.title = S.coolTitle;
-      chip.dataset.until = String(Date.now() + m.cooldown * 1000);
-      chip.dataset.label = S.ucp;
-      countdowns.push({ node: chip, kind: 'ucp', row: ref });
+    if (m.cooldown > 0 && !off) {
+      status.dataset.until = String(Date.now() + m.cooldown * 1000);
+      countdowns.push({ node: status, kind: 'ucp', row: ref });
       ref.ucpCooling = true;
-      meta.appendChild(chip);
     }
-    if (m.channel_blocked) {
+    if (m.channel_blocked && !off) {
       const breaker = st.channelBreakers[m.channel];
       const until = breaker?.latched !== true && Number.isFinite(breaker?.remaining_seconds)
         ? st.routesObservedMs + breaker.remaining_seconds * 1000 : null;
@@ -217,12 +233,21 @@ export function createModelsPage(kit) {
     }
     appendCpaCooldownChips(m, meta, ref);
     if (ref.cpaChips > 0) status.dataset.cpaReported = '1';
-    // Every candidate gets a clear button, pinned on the far right after all cooldown chips.
+    // Skip/resume in this route, then the clear button pinned on the far right after all chips.
+    const tog = button(off ? S.enable : S.disable, off ? 'btn-off on' : 'btn-off',
+      off ? S.enableTitle : S.disableTitle, () => toggleEnabled(route, m.model, off, tog, enabledCount));
     const clr = button(S.clear, 'btn-clr', S.clearTitle, () => clear('model', m.model, clr));
-    bot.append(meta, clr);
+    bot.append(meta, tog, clr);
 
     li.append(top, bot);
-    setState(status, !ref.ucpCooling);
+    if (off) {
+      li.classList.add('off');
+      status.className = 'st off';
+      status.textContent = S.off;
+      status.title = S.offTitle;
+    } else {
+      setState(status, !ref.ucpCooling, m.cooldown);
+    }
     if (st.ctxOpen === key && m.ctx) li.appendChild(cards.ctxDetail(m, key, route));
     rowRefs.push({ li, nm, model: m.model, upstream: li.dataset.upstream });
     return li;
@@ -235,7 +260,8 @@ export function createModelsPage(kit) {
       if (left !== null && left <= 0) continue;
       const text = state.scope === 'credential' ? S.cpaCredentialCool : S.cpaCool;
       const chip = el('span', 'cooldown-chip cpa-cool', left === null ? text : `${text} ${formatCountdown(left)}`);
-      chip.title = [state.label, state.model_key, state.reason].filter(Boolean).join(' · ');
+      chip.title = [state.scope === 'credential' ? S.cpaCredentialCoolTitle : S.cpaCoolTitle,
+        state.label, state.model_key, state.reason].filter(Boolean).join(' · ');
       if (until !== null) {
         chip.dataset.until = String(until);
         chip.dataset.label = text;
@@ -246,83 +272,27 @@ export function createModelsPage(kit) {
     }
   }
 
-  // Longest-processing-time packing plus neighbour swaps balances measured card heights over columns.
-  function balanceCols(box, container) {
-    const list = Array.from(container.children);
-    if (!list.length) return;
-    const availW = (box.clientWidth || win?.innerWidth || 1400) - 20;
-    const ncols = st.editing ? 1
-      : Math.max(1, Math.min(5, list.length, Math.floor((availW + CARD_GAP) / (CARD_MIN_WIDTH + CARD_GAP))));
-    container.style.setProperty('--rcols', String(ncols));
-    if (ncols <= 1) return;
-    const colEls = Array.from({ length: ncols }, () => ({ d: el('div', 'rcol'), items: [], h: 0 }));
-    container.textContent = '';
-    colEls.forEach((c) => container.appendChild(c.d));
-    list.forEach((c) => colEls[0].d.appendChild(c));
-    const items = list.map((c) => ({ el: c, h: c.getBoundingClientRect?.().height || 120 }));
-    colEls[0].d.textContent = '';
-    const gap = 5;
-    items.sort((a, b) => b.h - a.h).forEach((it) => {
-      let best = colEls[0];
-      for (let i = 1; i < ncols; i++) if (colEls[i].h < best.h) best = colEls[i];
-      best.h += (best.items.length ? gap : 0) + it.h;
-      best.items.push(it);
-    });
-    const colH = (arr) => arr.reduce((s, x) => s + x.h, 0) + gap * Math.max(0, arr.length - 1);
-    for (let step = 0; step < 8; step++) {
-      let improved = false;
-      let hi = 0;
-      for (let i = 1; i < ncols; i++) if (colH(colEls[i].items) > colH(colEls[hi].items)) hi = i;
-      const mh = colH(colEls[hi].items);
-      for (let ia = 0; ia < colEls[hi].items.length && !improved; ia++) {
-        const a = colEls[hi].items[ia];
-        for (let j = 0; j < ncols && !improved; j++) {
-          if (j === hi) continue;
-          const nhi = colEls[hi].items.filter((_, k) => k !== ia);
-          const nj = colEls[j].items.concat([a]);
-          if (Math.max(colH(nhi), colH(nj)) < mh - 1) {
-            colEls[hi].items = nhi;
-            colEls[j].items = nj;
-            improved = true;
-            break;
-          }
-          for (let ib = 0; ib < colEls[j].items.length; ib++) {
-            const nhi2 = colEls[hi].items.slice();
-            nhi2[ia] = colEls[j].items[ib];
-            const nj2 = colEls[j].items.slice();
-            nj2[ib] = a;
-            if (Math.max(colH(nhi2), colH(nj2)) < mh - 1) {
-              colEls[hi].items = nhi2;
-              colEls[j].items = nj2;
-              improved = true;
-              break;
-            }
-          }
-        }
-      }
-      if (!improved) break;
-    }
-    colEls.forEach((col) => col.items.forEach((it) => col.d.appendChild(it.el)));
-  }
-
   function routeCard(g, cpaSet) {
     const isEditing = st.editing === g.route;
     const sec = el('section', isEditing ? 'svc-rt editing-card' : 'svc-rt');
     sec.dataset.route = g.route;
     const h = el('div', 'rt-hd');
-    h.appendChild(el('span', 'rt-nm', g.route));
+    h.appendChild(kit.clipped('span', 'rt-nm', g.route));
     // Both states speak: silence would be indistinguishable from "not rendered yet".
     const models = Array.isArray(g.models) ? g.models : [];
+    const enabledCount = models.filter((m) => m.enabled !== false).length;
+    const disabled = models.length - enabledCount;
     const c = el('span');
     if (g.cooling) {
       c.className = 'rt-cool';
       c.textContent = S.routeCooling(g.cooling, models.length);
     } else {
-      const blocked = models.filter((m) => m.channel_blocked)
+      const blocked = models.filter((m) => m.channel_blocked && m.enabled !== false)
         .map((m) => breakerPresentation(m.channel, st.channelBreakers[m.channel]));
       c.className = 'rt-ok';
-      c.textContent = (blocked.find((state) => state.latched) || blocked[0])?.summary ?? S.routeOk(models.length);
+      c.textContent = (blocked.find((state) => state.latched) || blocked[0])?.summary ?? S.routeOk(enabledCount);
     }
+    if (disabled) c.textContent += S.routeDisabled(disabled);
     h.appendChild(c);
     if (isEditing) {
       h.appendChild(button(S.cancel, '', '', () => {
@@ -337,7 +307,7 @@ export function createModelsPage(kit) {
       h.append(eb, cb);
     }
     sec.appendChild(h);
-    if (st.batchClearNotice?.route === g.route) sec.appendChild(el('div', 'rt-clear-notice', st.batchClearNotice.text));
+    if (st.routeNotice?.route === g.route) sec.appendChild(el('div', 'rt-clear-notice', st.routeNotice.text));
     const saved = st.routeSaved;
     if (saved && saved.route === g.route && !isEditing) {
       sec.appendChild(el('div', `rt-saved${saved.live ? '' : ' warn'}`,
@@ -353,7 +323,7 @@ export function createModelsPage(kit) {
     }
     const ul = el('ul');
     if (isEditing) st.draft.forEach((cand, i) => ul.appendChild(editor.editRow(cand, i)));
-    else g.models.forEach((m) => ul.appendChild(row(m, g.route, cpaSet)));
+    else models.forEach((m) => ul.appendChild(row(m, g.route, cpaSet, enabledCount)));
     sec.appendChild(ul);
     if (isEditing) editor.addPicker(sec);
     return sec;
@@ -368,7 +338,8 @@ export function createModelsPage(kit) {
     const head = el('div', 'svc-hd', cooling ? S.headCooling(cooling) : S.headRoutes(st.groups.length));
     if (st.cpaAvailable === false) head.textContent += S.headCpaUnavailable;
     root.appendChild(head);
-    // Cards go into an inner multi-column box: a row grid would leave gaps under short cards.
+    // Cards flow through CSS columns sized by the card's minimum width, so the column count follows
+    // the box on every resize (no measuring, no repaint) and short cards leave no gaps.
     cols = el('div', st.editing ? 'rcols editing-mode' : 'rcols');
     root.appendChild(cols);
     const cpaSet = cards.cpaNames();
@@ -377,7 +348,6 @@ export function createModelsPage(kit) {
       cols.appendChild(routeCard(g, cpaSet));
     });
     if (st.cpa && !st.editing) cols.appendChild(cards.cpaCard());
-    balanceCols(root, cols);
 
     const foot = el('div', 'svc-ft');
     Object.entries(st.channelBreakers).forEach(([channel, status]) => {
@@ -414,35 +384,12 @@ export function createModelsPage(kit) {
       return;
     }
     const next = cards.cpaCard();
-    if (cur) {
-      cur.replaceWith(next);
-      return;
-    }
-    const rcols = Array.from(cols.children).filter((c) => c.classList?.contains('rcol'));
-    if (rcols.length) {
-      let best = rcols[0];
-      let bestH = best.getBoundingClientRect?.().height ?? 0;
-      for (let i = 1; i < rcols.length; i++) {
-        const h = rcols[i].getBoundingClientRect?.().height ?? 0;
-        if (h < bestH) {
-          best = rcols[i];
-          bestH = h;
-        }
-      }
-      best.appendChild(next);
-    } else {
-      cols.appendChild(next);
-    }
+    if (cur) cur.replaceWith(next);
+    else cols.appendChild(next);
   }
 
   function findCpaCard() {
-    const stack = cols ? [...cols.children] : [];
-    while (stack.length) {
-      const node = stack.shift();
-      if (node.classList?.contains('cpa-card')) return node;
-      if (node.classList?.contains('rcol')) stack.push(...node.children);
-    }
-    return null;
+    return cols ? Array.from(cols.children).find((node) => node.classList?.contains('cpa-card')) ?? null : null;
   }
 
   function fail(message) {
@@ -528,6 +475,8 @@ export function createModelsPage(kit) {
         efforts: c.efforts && typeof c.efforts === 'object' ? { ...c.efforts } : null,
       };
       if (Number.isInteger(c.input_budget) && c.input_budget > 0) item.input_budget = c.input_budget;
+      // A skipped candidate stays skipped through an edit of its route.
+      if (c.enabled === false) item.enabled = false;
       return item;
     });
     st.editing = route;
@@ -609,13 +558,23 @@ export function createModelsPage(kit) {
     return postCooldown(name ? { scope, name } : { scope }, btn);
   }
 
+  // Skip or resume one candidate in one route; the reply says whether UCP has loaded it yet.
+  async function toggleEnabled(route, model, wasOff, btn, enabledCount) {
+    if (!wasOff && enabledCount <= 1 && !await kit.askInline(btn, S.lastEnabledAsk)) return;
+    const data = await kit.postAction('/api/ucp/routes/enabled', { route, model, enabled: wasOff }, btn,
+      { busy: S.toggling });
+    if (!data || disposed) return;
+    st.routeNotice = data.live === true ? null : { route, text: S.toggleNotLive(route) };
+    if (isShown()) await load();
+  }
+
   // Exactly the candidates on the card, in one batch: not the route scope that spreads to fallbacks.
   function clearMany(names, route, btn) {
     const unique = [...new Set(names)];
     return postCooldown({ scope: 'models', names: unique }, btn, (result) => {
       const cleared = new Set(result.cleared);
       const missing = unique.filter((n) => !cleared.has(n));
-      st.batchClearNotice = missing.length ? { route, text: S.notCleared(missing.length, missing.join(', ')) } : null;
+      st.routeNotice = missing.length ? { route, text: S.notCleared(missing.length, missing.join(', ')) } : null;
     });
   }
 

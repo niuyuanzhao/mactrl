@@ -170,7 +170,7 @@ def test_admin_views_have_the_legacy_shapes(tmp_path: Path) -> None:
                 "thinking_origin", "mid_system"):
         assert key in view
     assert view["routes"]["main"][1] == {"model": "seer-beta-2", "provider": "gemini", "order": 2, "channel": "seer",
-                                         "upstream": "seer/beta-2"}
+                                         "upstream": "seer/beta-2", "enabled": True}
     assert view["cooldowns"].keys() == {"codex-gamma-3"} and view["max_route_attempts"] == 20
     assert bad.status_code == 400 and bad.json() == {"ok": False, "error": "unknown_candidate", "unknown": ["nope"]}
     assert ambiguous.json()["error"] == "ambiguous_scope"

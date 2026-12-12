@@ -83,6 +83,17 @@ export function createPanelKit({
     return node;
   }
 
+  // Text that may end in an ellipsis: the tooltip always starts with the full text, then any detail
+  // lines, so whatever is clipped can still be read.
+  function clipTitle(node, text, ...details) {
+    node.title = [text, ...details].filter((part) => part !== undefined && part !== null && part !== '').join('\n');
+    return node;
+  }
+
+  function clipped(tag, className, text, ...details) {
+    return clipTitle(el(tag, className, text), String(text ?? ''), ...details);
+  }
+
   function svg(tag, attrs = {}) {
     const node = doc.createElementNS(SVGNS, tag);
     for (const [name, value] of Object.entries(attrs)) node.setAttribute(name, String(value));
@@ -208,6 +219,8 @@ export function createPanelKit({
     api,
     el,
     button,
+    clipped,
+    clipTitle,
     svg,
     later,
     cancel,

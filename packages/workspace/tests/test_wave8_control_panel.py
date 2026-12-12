@@ -293,6 +293,7 @@ def test_models_page_backend_round_trips_against_fake_gateway_admin(tmp_path: Pa
                         "ctx": {"upstream": "antigravity/model-a", "input_budget": 100000},
                         "efforts": {"low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh",
                                     "max": "max"},
+                        "enabled": True,
                     }
                     assert cand_b["cooldown"] == 120 and cand_b["cpa_unknown"] is True
                     assert cand_b["efforts"]["max"] == 32768

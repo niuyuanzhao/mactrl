@@ -227,7 +227,7 @@ export function createClaudePage(kit) {
   function card(title) {
     const c = el('div', 'svc-rt');
     const hd = el('div', 'rt-hd');
-    hd.appendChild(el('div', 'rt-nm', title));
+    hd.appendChild(kit.clipped('div', 'rt-nm', title));
     c.appendChild(hd);
     return c;
   }

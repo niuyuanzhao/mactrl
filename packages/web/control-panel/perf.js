@@ -1,7 +1,8 @@
 // UCP performance page of the control panel: the UCP request-trace view (GET /api/ucp/perf) and
 // the native Bifrost dashboard view (GET /api/ucp/perf/bifrost). Tables are built from DOM nodes;
 // nothing polls. A new query, a view switch or close() aborts the request in flight, and a
-// superseded response is never painted.
+// superseded response is never painted. A record row can skip its candidate in the route that holds
+// it (GET /api/ucp/routes, then POST /api/ucp/routes/enabled after an inline confirmation).
 
 const PERF_LOCALE = 'zh-CN';
 
@@ -64,6 +65,14 @@ const STRINGS = Object.freeze({
     failures: '失败尝试数', outputTokens: '已报告输出 tokens',
   }),
   drill: '查看实际尝试',
+  disable: '在路由中停用此候选',
+  disableAsk: (route, cand) => `在 ${route} 中停用 ${cand}？之后路由时直接跳过，直到在「模型」页点启用`,
+  disableGone: '当前路由里已没有这个候选',
+  disableAmbiguous: (routes) => `该候选在多条路由中（${routes.join('、')}），请到「模型」页逐条停用`,
+  alreadyOff: (route) => `已在 ${route} 停用`,
+  disabledLive: (route) => `已在 ${route} 停用（UCP 已生效）`,
+  disabledPending: '已写入，UCP 尚未加载',
+  routesUnavailable: '读取路由失败',
   yes: '是',
   no: '否',
   loadingBifrost: '正在读取 Bifrost 原生统计…',
@@ -386,6 +395,10 @@ export function createPerfPage(kit) {
       const tail = context ? ` · ${context}` : '';
       node.append(lazyDetails(`${perfTime(row.at)} · ${status} · ${time}${ordinal}${tail}`, (detail) => {
         detail.append(pairs(rowFields(row, attempts).map(([label, x]) => [label, perfValue(x)])));
+        if (typeof row.route === 'string' && row.route && typeof row.candidate === 'string' && row.candidate) {
+          const off = kit.button(STRINGS.disable, '', '', () => { void disableFromRecord(row, off); });
+          detail.append(off);
+        }
         if (!attempts && typeof row.request_id === 'string' && row.request_id) {
           detail.append(kit.button(STRINGS.drill, '', '', () => {
             perfReturn = { ...perfQuery };
@@ -396,6 +409,35 @@ export function createPerfPage(kit) {
       }));
     }
     return node;
+  }
+
+  // A record names the requested route; a fallback attempt's candidate lives in another route, so
+  // the route that actually holds the candidate is looked up before anything is written.
+  async function disableFromRecord(row, btn) {
+    const res = await api.getJson('/api/ucp/routes');
+    if (kit.isAuth(res)) return;
+    const groups = res.ok && Array.isArray(res.data?.routes) ? res.data.routes : null;
+    if (!groups) {
+      kit.flash(btn, STRINGS.routesUnavailable, 2500);
+      return;
+    }
+    const holders = groups.filter((g) => (g.models || []).some((m) => m.model === row.candidate)).map((g) => g.route);
+    const target = holders.includes(row.route) ? row.route : holders.length === 1 ? holders[0] : null;
+    if (!target) {
+      kit.flash(btn, holders.length ? STRINGS.disableAmbiguous(holders) : STRINGS.disableGone, 4000);
+      return;
+    }
+    const held = groups.find((g) => g.route === target).models.find((m) => m.model === row.candidate);
+    if (held.enabled === false) {
+      kit.flash(btn, STRINGS.alreadyOff(target), 3000);
+      return;
+    }
+    if (!await kit.askInline(btn, STRINGS.disableAsk(target, row.candidate))) return;
+    const data = await kit.postAction('/api/ucp/routes/enabled', { route: target, model: row.candidate, enabled: false },
+      btn, { busy: '…' });
+    if (!data) return;
+    btn.textContent = data.live === true ? STRINGS.disabledLive(target) : STRINGS.disabledPending;
+    btn.disabled = true;
   }
 
   function ucpFailure(res, d) {

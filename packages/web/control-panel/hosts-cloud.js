@@ -197,8 +197,7 @@ export function createCloudCards(kit, host) {
     const sec = kit.el('section', 'svc-rt hcard');
     sec.dataset.vpn = '1';
     const hd = kit.el('div', 'rt-hd');
-    const nm = kit.el('span', 'rt-nm', STRINGS.vpnName(t.name));
-    nm.title = `vpnbox-${t.name}`;
+    const nm = kit.clipped('span', 'rt-nm', STRINGS.vpnName(t.name), `vpnbox-${t.name}`);
     const meta = vpnMeta(t);
     const st = kit.el('span', `st ${meta.cls}`, meta.t);
     if (t.detail) st.title = t.detail;
@@ -313,8 +312,7 @@ export function createCloudCards(kit, host) {
   function sessionRow(s, withSlot) {
     const row = kit.el('div', 'cinst');
     if (withSlot) row.dataset.slot = s.slot;
-    const info = kit.el('span', 'cinm', (withSlot ? STRINGS.slotPrefix(s.slot) : '') + sessionText(s));
-    info.title = s.endpoint || '';
+    const info = kit.clipped('span', 'cinm', (withSlot ? STRINGS.slotPrefix(s.slot) : '') + sessionText(s), s.endpoint);
     const btn = kit.button(STRINGS.release, '', '', () => colabStop(btn, s));
     row.append(info, btn);
     return row;
@@ -336,8 +334,7 @@ export function createCloudCards(kit, host) {
     const sec = kit.el('section', 'svc-rt hcard');
     sec.dataset.colab = '1';
     const hd = kit.el('div', 'rt-hd');
-    const nm = kit.el('span', 'rt-nm', STRINGS.colabName);
-    nm.title = 'colab-account';
+    const nm = kit.clipped('span', 'rt-nm', STRINGS.colabName, 'colab-account');
     const meta = colabMeta(c.state);
     const st = kit.el('span', `st ${meta.cls}`, meta.t);
     if (c.detail) st.title = c.detail;
@@ -580,7 +577,7 @@ export function createCloudCards(kit, host) {
     const setSpent = (sp) => {
       const s = isObject(sp) ? sp : {};
       sum.textContent = STRINGS.spent(fixed(s['1h'], 1), fixed(s['24h'], 1), fixed(s['7d'], 1));
-      sum.title = num(s['30d']) ? STRINGS.spent30d(s['30d'].toFixed(2)) : '';
+      kit.clipTitle(sum, sum.textContent, num(s['30d']) ? STRINGS.spent30d(s['30d'].toFixed(2)) : '');
     };
     setSpent(tr.spent);
     const tabs = kit.el('div', 'cttabs');

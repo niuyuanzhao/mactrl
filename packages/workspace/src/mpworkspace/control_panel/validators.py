@@ -108,6 +108,12 @@ def gateway_routes_validator(data: bytes) -> Any:
     return _with_temp_file(data, ".yaml", lambda path: config.GatewayConfigLoader(path).load().value)
 
 
+def gateway_candidate_key(upstream: str) -> str:
+    """The gateway's candidate key for an upstream id (effort suffix dropped, separators folded)."""
+    config = _import("mpgateway.config")
+    return config.safe_name(config.species_of(upstream))
+
+
 def cpa_overrides_module() -> Any:
     """Return `mpgateway.cpa.cpa_overrides`, the single owner of the declaration schema and channel table."""
     return _import("mpgateway.cpa.cpa_overrides")

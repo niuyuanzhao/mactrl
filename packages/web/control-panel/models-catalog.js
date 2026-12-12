@@ -52,14 +52,17 @@ export function sameSavedRoute(raw, models) {
   return raw.every((c, i) => c.upstream === models[i].upstream
     && c.provider === models[i].provider
     && formatEffortTable(c.efforts) === models[i].efforts
-    && (c.input_budget ?? null) === (models[i].input_budget ?? null));
+    && (c.input_budget ?? null) === (models[i].input_budget ?? null)
+    && (c.enabled === false) === (models[i].enabled === false));
 }
 
-/** Countdown text "m:ss". */
+/** Compact countdown: "m:ss" under an hour, then "4h21m", then "5d6h" (seconds stop mattering). */
 export function formatCountdown(sec) {
-  const m = Math.floor(sec / 60);
-  const s = sec % 60;
-  return `${m}:${String(s).padStart(2, '0')}`;
+  const total = Math.max(0, Math.floor(sec));
+  if (total < 3600) return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`;
+  const hours = Math.floor(total / 3600);
+  if (hours < 24) return `${hours}h${String(Math.floor((total % 3600) / 60)).padStart(2, '0')}m`;
+  return `${Math.floor(hours / 24)}d${hours % 24}h`;
 }
 
 /** Read-only effort summary: one value, or "low..max" in tier order rather than insertion order. */

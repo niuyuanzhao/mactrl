@@ -236,6 +236,7 @@ class ControlPanelBundle:
 
         return (
             route(r"/api/ucp/routes/save/?", post=s.policies.routes_save),
+            route(r"/api/ucp/routes/enabled/?", post=s.policies.routes_enabled),
             route(r"/api/ucp/context/override/?", post=s.policies.context_override),
             route(r"/api/ucp/compaction/?", get=s.policies.compaction_get, post=s.policies.compaction_post),
             route(r"/api/ucp/decision-policy/?", get=s.policies.decision_get, post=s.policies.decision_post,

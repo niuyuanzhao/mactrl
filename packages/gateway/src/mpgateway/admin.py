@@ -22,7 +22,7 @@ from mpcore.http_guard import EgressPolicy, resolve_egress_url
 from starlette.concurrency import run_in_threadpool
 
 from .agy_safety_sentinel import GUARDED_CHANNEL
-from .config import CLIENT_EFFORT_TIERS, GatewayConfigLoader, species_of
+from .config import CLIENT_EFFORT_TIERS, GatewayConfigLoader, member_enabled, species_of
 from .context import COMPACTION_DEFAULTS, context_references, context_species
 from .health import META_KEYS, SCHEMA_VERSION, HealthStateError, HealthStore
 from .routing import RouteRunner
@@ -194,10 +194,11 @@ def build_admin_router(
             for order, member in enumerate(table.members.get(name, []), start=1):
                 key = species_of(str(member["upstream"])).replace("/", "-").replace("(", "-").replace(")", "").strip("-")
                 entries.append({"model": key, "provider": str(member["provider"]), "order": order,
-                                "channel": channel_of(key), "upstream": upstream_of(key)})
+                                "channel": channel_of(key), "upstream": upstream_of(key),
+                                "enabled": member_enabled(member)})
             for order, spec in enumerate(table.explicit.get(name, []), start=1):
                 entries.append({"model": spec.id, "provider": spec.provider, "order": order, "channel": spec.channel,
-                                "upstream": spec.upstream or spec.model})
+                                "upstream": spec.upstream or spec.model, "enabled": spec.enabled})
             routes[name] = entries
         for alias, target in table.aliases.items():
             if alias not in routes and target in routes:
@@ -420,6 +421,7 @@ def build_admin_router(
                     **({"input_budget": m["input_budget"]}
                        if isinstance(m.get("input_budget"), int) and not isinstance(m.get("input_budget"), bool)
                        and m["input_budget"] > 0 else {}),
+                    **({} if member_enabled(m) else {"enabled": False}),
                 }
                 for m in members if isinstance(m, Mapping) and m.get("upstream")
             ]

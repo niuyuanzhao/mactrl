@@ -3,7 +3,7 @@
 Two document shapes are accepted and normalized into one ``RouteTable``:
 
 - the operator route document (``routes:`` maps a route name to an ordered member
-  list of ``{upstream, provider, image, efforts}``, plus ``fallbacks``, ``aliases``,
+  list of ``{upstream, provider, image, efforts, enabled?}``, plus ``fallbacks``, ``aliases``,
   ``direct``, ``search``, ``vision``, ``cache`` and ``premium_routes`` blocks), where
   every member is served by one upstream base URL and credential reference supplied
   by the runtime;
@@ -117,6 +117,11 @@ def member_effort_values(member: Mapping[str, Any]) -> list[str]:
         if value and value not in out:
             out.append(value)
     return out
+
+
+def member_enabled(member: Mapping[str, Any]) -> bool:
+    """Whether a route member takes part in routing; only an explicit ``enabled: false`` turns it off."""
+    return bool_setting(member.get("enabled"), True) if isinstance(member, Mapping) else True
 
 
 def client_effort_from_body(body: Any) -> str | None:
@@ -336,16 +341,22 @@ class RouteTable:
         target = self._target(name)
         return target in self.members or target in self.explicit
 
-    def route_candidate_ids(self, name: str) -> list[str]:
-        """Candidate keys of one route in declaration order (no fallbacks, duplicates removed)."""
+    def route_candidate_ids(self, name: str, *, include_disabled: bool = False) -> list[str]:
+        """Candidate keys of one route in declaration order (no fallbacks, duplicates removed).
+
+        A candidate declared ``enabled: false`` (explicit form) or a member with ``enabled: false``
+        (operator form) stays declared but is never offered for routing until it is enabled again.
+        """
         target = self._target(name)
         out: list[str] = []
         if target in self.explicit:
             for candidate in self.explicit[target]:
-                if candidate.enabled and candidate.id not in out:
+                if (include_disabled or candidate.enabled) and candidate.id not in out:
                     out.append(candidate.id)
             return out
         for member in self.members.get(target, []):
+            if not include_disabled and not member_enabled(member):
+                continue
             key = safe_name(species_of(str(member["upstream"])))
             if key not in out:
                 out.append(key)
@@ -389,10 +400,10 @@ class RouteTable:
         return healthy + cooled
 
     def all_route_candidates(self) -> set[str]:
-        """Every candidate reachable from any route or fallback target (for health views)."""
+        """Every candidate declared on any route or fallback target, disabled ones included (for health views)."""
         names = set(self.members) | set(self.explicit) | set(self.fallbacks)
         names.update(str(t) for targets in self.fallbacks.values() for t in (targets or ()))
-        return {candidate for name in names for candidate in self.route_candidate_ids(name)}
+        return {candidate for name in names for candidate in self.route_candidate_ids(name, include_disabled=True)}
 
     def resolve(self, candidate: str) -> ResolvedCandidate | None:
         """Resolve a species key, literal upstream, direct key, effort alias or raw ``source/model``."""

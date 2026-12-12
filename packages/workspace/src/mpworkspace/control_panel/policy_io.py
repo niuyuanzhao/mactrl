@@ -26,6 +26,7 @@ except ImportError:
 EFFORT_TIERS = ("low", "medium", "high", "xhigh", "max")
 _UPSTREAM_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*(\([A-Za-z0-9]+\))?$")
 _EFFORTS_OK = re.compile(r"^\{[A-Za-z0-9_.,:\- ]*\}$")
+_ENABLED_LINE = re.compile(r"^(?P<indent>\s*)enabled:\s*[A-Za-z0-9]+\s*$")
 ROUTE_PROVIDERS = ("gemini", "openai", "anthropic")
 # mpcore.fs reports a failed in-place readback (after restoring the prior bytes) with these messages.
 _READBACK_ERRORS = frozenset({"In-place write unexpectedly changed target inode.",
@@ -110,9 +111,10 @@ def rewrite_json_inplace(
 
 
 def check_candidate(index: int, cand: Any) -> tuple[dict[str, Any] | None, str | None]:
-    """Validate one route-editor candidate `{upstream, provider, image?, efforts}`; return (clean, error).
+    """Validate one route-editor candidate `{upstream, provider, image?, efforts, input_budget?, enabled?}`.
 
-    `efforts` stays the verbatim one-line flow-mapping text the page sent; all five tiers must be keys.
+    Returns (clean, error). `efforts` stays the verbatim one-line flow-mapping text the page sent;
+    all five tiers must be keys. Only `enabled: false` is written (enabled is the default).
     """
     if not isinstance(cand, dict):
         return None, f"models[{index}] must be an object"
@@ -135,6 +137,11 @@ def check_candidate(index: int, cand: Any) -> tuple[dict[str, Any] | None, str |
         if not isinstance(raw_budget, int) or isinstance(raw_budget, bool) or raw_budget <= 0:
             return None, f"models[{index}].input_budget must be a positive integer"
         cleaned["input_budget"] = raw_budget
+    enabled = cand.get("enabled", True)
+    if not isinstance(enabled, bool):
+        return None, f"models[{index}].enabled must be true or false"
+    if not enabled:
+        cleaned["enabled"] = False
     return cleaned, None
 
 
@@ -196,7 +203,57 @@ class RoutesFile:
         """
         if self._path is None:
             return False, "routes file is not configured"
+        return self._rewrite_route(read_locked(self._path), route, cands)
+
+    def set_enabled(self, route: str, matches: Callable[[str], bool], enabled: bool) -> tuple[bool, str, int]:
+        """Turn the route's candidates whose upstream `matches` off (`enabled: false`) or back on, in place.
+
+        A surgical line edit: turning off inserts one `enabled: false` line at the end of each matching
+        candidate (or rewrites its existing `enabled:` line), turning on removes that line. No other
+        byte of the file moves; the result must parse to the original document with only those
+        `enabled` keys changed before the gateway validator and the digest-guarded write run.
+        Returns `(ok, detail, matched_count)`.
+        """
+        if self._path is None:
+            return False, "routes file is not configured", 0
         raw = read_locked(self._path)
+        text = raw.decode("utf-8")
+        try:
+            rendered, matched = toggle_enabled_lines(text, route, matches, enabled)
+        except KeyError:
+            return False, MSG.message("routes.unknown_route", route=route), 0
+        except RouteEditRefused as exc:
+            return False, str(exc), 0
+        if not matched:
+            return False, "candidate is not in this route", 0
+        if rendered == text:
+            return True, "", matched
+        try:
+            old, new = yaml.safe_load(text), yaml.safe_load(rendered)
+        except yaml.YAMLError as exc:
+            return False, MSG.message("routes.render_unparsable", exc=exc)[:200], 0
+        for item in old["routes"][route]:
+            if isinstance(item, dict) and isinstance(item.get("upstream"), str) and matches(item["upstream"]):
+                item.pop("enabled", None)
+                if not enabled:
+                    item["enabled"] = False
+        if new != old:
+            return False, f"the edit of {route} would change routes.yaml beyond the enabled flag; nothing written", 0
+        data = rendered.encode("utf-8")
+        try:
+            self._validate(data)
+        except PolicyInvalid as exc:
+            return False, f"the gateway rejects the generated routes document: {exc}"[:300], 0
+        try:
+            write_inplace_verified(self._path, data, raw, "policy.readback_restored")
+        except StaleDocument:
+            return False, "routes.yaml changed while it was being edited; nothing written", 0
+        except ReadbackRestored as exc:
+            return False, str(exc), 0
+        return True, "", matched
+
+    def _rewrite_route(self, raw: bytes, route: str, cands: Sequence[Mapping[str, Any]]) -> tuple[bool, str]:
+        assert self._path is not None
         text = raw.decode("utf-8")
         try:
             rendered = replace_route_candidates(text, route, cands)
@@ -288,6 +345,8 @@ def _render_items(loader: Any, cands: Sequence[Mapping[str, Any]], dash_col: int
         item["efforts"] = efforts
         if "input_budget" in cand and cand["input_budget"] is not None:
             item["input_budget"] = int(cand["input_budget"])
+        if cand.get("enabled") is False:
+            item["enabled"] = False
         seq.append(item)
     buf = io.StringIO()
     loader.dump(seq, buf)
@@ -352,6 +411,66 @@ def replace_route_candidates(text: str, route: str, cands: Sequence[Mapping[str,
     return "\n".join(out)
 
 
+def toggle_enabled_lines(text: str, route: str, matches: Callable[[str], bool], enabled: bool) -> tuple[str, int]:
+    """Return `(text, matched)` with `enabled: false` set or removed on the route's matching candidates only.
+
+    KeyError when the route does not exist; RouteEditRefused when a matching candidate is not a plain
+    block mapping whose `enabled:` (if any) is a one-line scalar.
+    """
+    loader = _round_trip()
+    try:
+        doc = loader.load(text)
+    except Exception as exc:  # ruamel raises several unrelated parser error types
+        raise RouteEditRefused(MSG.message("routes.render_unparsable", exc=exc)[:200]) from None
+    if not isinstance(doc, CommentedMap) or "routes" not in doc:
+        raise RouteEditRefused(MSG.message("routes.no_routes_block"))
+    routes = doc["routes"]
+    if not isinstance(routes, CommentedMap) or route not in routes:
+        raise KeyError(route)
+    seq = routes[route]
+    if not isinstance(seq, CommentedSeq):
+        raise RouteEditRefused(f"route {route} is not a block sequence; edit routes.yaml by hand")
+    lines = text.split("\n")
+    end = _block_end(doc, routes, route, len(lines))
+    starts = [seq.lc.item(i)[0] for i in range(len(seq))]
+    inserts: dict[int, str] = {}
+    replaces: dict[int, str] = {}
+    drops: set[int] = set()
+    matched = 0
+    for index, item in enumerate(seq):
+        if not (isinstance(item, CommentedMap) and isinstance(item.get("upstream"), str) and matches(item["upstream"])):
+            continue
+        matched += 1
+        keys = list(item)
+        if len(keys) < 2:
+            raise RouteEditRefused(f"route {route} item {index} is not a block mapping; edit routes.yaml by hand")
+        col = item.lc.key(keys[-1])[1]
+        if "enabled" in item:
+            line_no = item.lc.key("enabled")[0]
+            found = _ENABLED_LINE.match(lines[line_no])
+            if found is None or len(found.group("indent")) != item.lc.key("enabled")[1]:
+                raise RouteEditRefused(f"route {route} item {index} has an unusual enabled line; edit routes.yaml by hand")
+            if enabled:
+                drops.add(line_no)
+            else:
+                replaces[line_no] = f"{found.group('indent')}enabled: false"
+            continue
+        if enabled:
+            continue
+        stop = starts[index + 1] if index + 1 < len(starts) else end
+        while stop > starts[index] + 1 and _is_comment_or_blank(lines[stop - 1]):
+            stop -= 1
+        inserts[stop - 1] = " " * col + "enabled: false"
+    out: list[str] = []
+    for number, line in enumerate(lines):
+        if number in drops:
+            continue
+        out.append(replaces.get(number, line))
+        if number in inserts:
+            out.append(inserts[number])
+    return "\n".join(out), matched
+
+
 def _comment_lines(text: str) -> list[str]:
     return [line for line in text.split("\n") if line.strip().startswith("#")]
 
@@ -368,6 +487,7 @@ def _outside_edit_drift(before: str, after: str, route: str, cands: Sequence[Map
                 "upstream": c["upstream"], "provider": c["provider"], "image": bool(c["image"]),
                 "efforts": (dict(c["efforts"]) if isinstance(c["efforts"], Mapping) else yaml.safe_load(c["efforts"])),
                 **({"input_budget": int(c["input_budget"])} if c.get("input_budget") is not None else {}),
+                **({"enabled": False} if c.get("enabled") is False else {}),
             }
             for c in cands
         ]

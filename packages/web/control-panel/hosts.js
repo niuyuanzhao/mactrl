@@ -216,8 +216,8 @@ export function createHostsPage(kit) {
   function hostCard(h) {
     const sec = kit.el('section', 'svc-rt hcard');
     const hd = kit.el('div', 'rt-hd');
-    const nm = kit.el('span', 'rt-nm', h.label || h.alias);
-    nm.title = h.alias;
+    const name = h.label || h.alias;
+    const nm = kit.clipped('span', 'rt-nm', name, h.alias !== name ? h.alias : '');
     // The state cell always has text: blank reads as "no information", not "fine".
     const meta = stateMeta(HOST_CLASS, STRINGS.hostState, h.state);
     const st = kit.el('span', `st ${meta.cls}`, meta.t);
@@ -294,8 +294,9 @@ export function createHostsPage(kit) {
     const ref = hostRefs.get(sec);
     if (!ref || ref.shape !== hostShapeSig(h)) return hostCard(h);
     const meta = stateMeta(HOST_CLASS, STRINGS.hostState, h.state);
-    ref.nm.textContent = h.label || h.alias;
-    ref.nm.title = h.alias;
+    const name = h.label || h.alias;
+    ref.nm.textContent = name;
+    kit.clipTitle(ref.nm, name, h.alias !== name ? h.alias : '');
     ref.st.className = `st ${meta.cls}`;
     ref.st.textContent = meta.t;
     ref.st.title = h.detail || '';

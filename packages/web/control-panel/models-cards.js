@@ -404,7 +404,7 @@ export function createModelCards(kit, st, { repaint, load, isShown }) {
     const cpa = st.cpa;
     const sec = el('section', 'svc-rt cpa-card');
     const h = el('div', 'rt-hd');
-    h.appendChild(el('span', 'rt-nm', CARD_STRINGS.cpaTitle));
+    h.appendChild(kit.clipped('span', 'rt-nm', CARD_STRINGS.cpaTitle));
     const wrap = el('div', 'cwd');
     const entries = Object.entries((cpa.declaration && cpa.declaration.overrides) || {});
     if (cpa.declaration) {

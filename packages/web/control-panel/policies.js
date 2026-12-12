@@ -205,7 +205,7 @@ export function createPoliciesPage(kit) {
   function cardShell(title, badge, extraClass = '') {
     const card = el('section', `svc-rt policy-card${extraClass ? ` ${extraClass}` : ''}`);
     const hd = el('div', 'rt-hd');
-    hd.append(el('span', 'rt-nm', title), badge);
+    hd.append(kit.clipped('span', 'rt-nm', title), badge);
     card.appendChild(hd);
     return card;
   }

@@ -543,15 +543,22 @@ def test_models_state_context_cpa_and_reload(configured_panel):
     route = page.locator('[data-route="reasoning"]')
     expect(route.locator("[data-model] .nm")).to_have_text(["fixture-a", "fixture-b"])
     expect(route.locator(".channel-blocked")).to_have_text(re.compile("锁定"))
-    expect(route.locator('[data-model="fixture-b"] .st')).to_contain_text("UCP")
-    ucp_chip = route.locator('[data-model="fixture-b"] .r2 .cooldown-chip.ucp-cool')
-    expect(ucp_chip).to_contain_text("UCP")
+    # A UCP cooldown is one mark: the status capsule (with countdown) in the row's top-right slot.
+    ucp_chip = route.locator('[data-model="fixture-b"] .r1 .st.ucp-cool')
+    expect(ucp_chip).to_have_text(re.compile(r"^UCP \d+:\d\d$"))
+    expect(route.locator(".r2 .ucp-cool")).to_have_count(0)
     cpa_chip = route.locator('[data-model="fixture-a"] .r2 .cooldown-chip').filter(has_text="CPA")
     expect(cpa_chip).to_be_visible()
-    for row_sel, chip in (('[data-model="fixture-a"]', cpa_chip), ('[data-model="fixture-b"]', ucp_chip)):
-        chip_box = chip.bounding_box()
+    for row_sel in ('[data-model="fixture-a"]', '[data-model="fixture-b"]'):
+        off_box = route.locator(f"{row_sel} .r2 .btn-off").bounding_box()
         clr_box = route.locator(f"{row_sel} .r2 .btn-clr").bounding_box()
-        assert chip_box and clr_box and chip_box["x"] + chip_box["width"] <= clr_box["x"], (row_sel, chip_box, clr_box)
+        r2_box = route.locator(f"{row_sel} .r2").bounding_box()
+        assert off_box and clr_box and off_box["x"] + off_box["width"] <= clr_box["x"], (row_sel, off_box, clr_box)
+        # Everything below the name fits one line: no row spends a third line on a chip.
+        assert r2_box["height"] <= clr_box["height"] + 2, (row_sel, r2_box, clr_box)
+    chip_box = cpa_chip.bounding_box()
+    assert chip_box["x"] + chip_box["width"] <= route.locator(
+        '[data-model="fixture-a"] .r2 .btn-off').bounding_box()["x"], chip_box
     expect(page.locator(".btn-channel-clear")).to_contain_text("antigravity")
     cpa = page.locator(".cpa-card")
     expect(cpa.locator(".cpa-override-status")).to_contain_text("CPA 已列出")
@@ -579,20 +586,82 @@ def test_models_state_context_cpa_and_reload(configured_panel):
     expect(page.locator(".cp-frame[src]")).to_have_count(0)
 
     # At 390px mobile width, passive cooldown chips stay compact on the left and Clear stays pinned flush right.
+    # The card columns follow the box width on resize alone: no reload, no repaint.
+    wide_x = {route.bounding_box()["x"], page.locator(".cpa-card").bounding_box()["x"]}
+    assert len(wide_x) == 2, wide_x
+    routes_before = services.hits["GET", "/__routes"]
     page.set_viewport_size({"width": 390, "height": 844})
+    page.wait_for_function("""() => {
+      const a = document.querySelector('[data-route="reasoning"]').getBoundingClientRect();
+      const b = document.querySelector('.cpa-card').getBoundingClientRect();
+      return Math.abs(a.x - b.x) < 1 && b.y > a.y;
+    }""")
+    assert services.hits["GET", "/__routes"] == routes_before
+    assert route.bounding_box()["width"] >= 330
     clr_rights = []
-    for row_sel, chip_sel in (
-        ('[data-model="fixture-a"]', '.r2 .cooldown-chip.cpa-cool'),
-        ('[data-model="fixture-b"]', '.r2 .cooldown-chip.ucp-cool'),
-    ):
-        chip_box = route.locator(f"{row_sel} {chip_sel}").bounding_box()
+    cpa_box = route.locator('[data-model="fixture-a"] .r2 .cooldown-chip.cpa-cool').bounding_box()
+    assert cpa_box and 24 <= cpa_box["height"] <= 30, cpa_box
+    capsule = route.locator('[data-model="fixture-b"] .r1 .st.ucp-cool').bounding_box()
+    assert capsule and capsule["height"] <= 24, capsule
+    for row_sel in ('[data-model="fixture-a"]', '[data-model="fixture-b"]'):
+        off_box = route.locator(f"{row_sel} .r2 .btn-off").bounding_box()
         clr_box = route.locator(f"{row_sel} .r2 .btn-clr").bounding_box()
-        assert chip_box and clr_box, (row_sel, chip_box, clr_box)
-        assert 24 <= chip_box["height"] <= 30, (row_sel, chip_box)
-        assert clr_box["height"] >= 44, (row_sel, clr_box)
-        assert chip_box["x"] + chip_box["width"] <= clr_box["x"], (row_sel, chip_box, clr_box)
+        assert off_box and clr_box, (row_sel, off_box, clr_box)
+        assert clr_box["height"] >= 44 and off_box["height"] >= 44, (row_sel, off_box, clr_box)
+        assert off_box["x"] + off_box["width"] <= clr_box["x"], (row_sel, off_box, clr_box)
         clr_rights.append(clr_box["x"] + clr_box["width"])
+    assert cpa_box["x"] + cpa_box["width"] <= route.locator(
+        '[data-model="fixture-a"] .r2 .btn-off').bounding_box()["x"], cpa_box
     assert abs(clr_rights[0] - clr_rights[1]) <= 1, clr_rights
+
+
+_CARD_NAMES_JS = """() => [...document.querySelectorAll('.cp-pane.cp-models .rt-nm, .cp-pane.cp-policy .rt-nm')]
+  .filter((n) => n.offsetParent !== null)
+  .map((n) => {
+    const hd = n.closest('.rt-hd');
+    const btns = [...hd.querySelectorAll('button')].filter((b) => b.offsetParent !== null);
+    return {text: n.textContent, title: n.title, clipped: n.scrollWidth > n.clientWidth + 1,
+            top: n.getBoundingClientRect().top,
+            btnTops: btns.map((b) => b.getBoundingClientRect().top),
+            fits: hd.getBoundingClientRect().right <= hd.closest('.svc-rt').getBoundingClientRect().right + 1};
+  })"""
+
+
+def test_card_names_wrap_buttons_instead_of_clipping(configured_panel, monkeypatch):
+    """A card header gives its name priority: buttons wrap to a second line before the name is clipped."""
+    ws, page, services = configured_panel
+    long_route = "subagent-high-reasoning-overflow-route"
+    original = _Services.__call__
+
+    def patched(self, request):
+        if urlsplit(request.path).path == "/__routes":
+            self.hits[request.command, request.path] += 1
+            return _send(request, {
+                "routes": {long_route: [{"model": "fixture-a", "order": 1, "provider": "anthropic",
+                                         "channel": "antigravity"}]},
+                "cooldowns": {}, "channel_breakers": {}, "context": {"candidates": {}},
+                "compaction": {"available": True}})
+        return original(self, request)
+
+    monkeypatch.setattr(_Services, "__call__", patched)
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.goto(ws.url)
+    _open_panel(page)
+    for tab in ("models", "policy"):
+        _tab(page, tab).click()
+        page.locator(f".cp-pane.cp-{'models' if tab == 'models' else 'policy'} .rt-nm").first.wait_for()
+        names = page.evaluate(_CARD_NAMES_JS)
+        assert names, tab
+        for row in names:
+            # The tooltip always starts with the full text, so even a clipped name stays readable.
+            assert row["title"].split("\n")[0] == row["text"], (tab, row)
+            assert row["fits"], (tab, row)
+            if len(row["text"]) <= 40:
+                assert not row["clipped"], (tab, row)
+        if tab == "models":
+            head = next(r for r in names if r["text"] == long_route)
+            # The buttons moved below the name instead of squeezing it.
+            assert head["btnTops"] and min(head["btnTops"]) > head["top"], head
 
 
 def test_route_editor_keeps_draft_on_conflict(configured_panel):

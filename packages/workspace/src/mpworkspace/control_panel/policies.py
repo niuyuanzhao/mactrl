@@ -37,6 +37,7 @@ from mpworkspace.control_panel.validators import (
     agy_safety_policy_validator,
     cpa_overrides_module,
     cpa_overrides_validator,
+    gateway_candidate_key,
     gateway_policy_validator,
     searxng_rag_policy_validator,
     searxng_rag_rerank_model_fields,
@@ -47,6 +48,10 @@ _MAX_BUDGET = 100_000_000
 _COMPACTION_KEYS = frozenset({"proactive_enabled", "trigger_tokens", "despite"})
 _CPA_PAYLOAD = frozenset({"name", "entry", "delete"})
 _CPA_ENTRY = frozenset({"upstream_model", "plan_type", "headers", "enabled", "note", "source"})
+_ROUTE_ENABLE_FIELDS = frozenset({"route", "model", "enabled"})
+# After the in-place write the gateway hot-reloads routes.yaml; follow it this long before reporting.
+_ROUTE_ENABLE_FOLLOW_S = 12.0
+_ROUTE_ENABLE_POLL_S = 0.5
 
 
 @dataclass(frozen=True)
@@ -651,6 +656,53 @@ class PolicyPanel:
             # Only a request naming a route that does not exist is the client's error (legacy rule).
             return fail(400 if detail.startswith("route ") else 500, "write_failed", detail)
         return ok({"ok": True, "route": route, "count": len(clean)})
+
+    async def routes_enabled(self, payload: dict[str, Any]) -> PanelReply:
+        """Skip one candidate of one route until it is turned back on (`enabled: false` in routes.yaml).
+
+        The write is the route editor's comment-preserving in-place rewrite; the reply says whether the
+        gateway has already loaded it (`live`), so the page never claims an effect it has not observed.
+        """
+        route, model, enabled = payload.get("route"), payload.get("model"), payload.get("enabled")
+        if set(payload) - _ROUTE_ENABLE_FIELDS:
+            return bad_request("unexpected fields")
+        if not isinstance(route, str) or not route:
+            return bad_request("route required")
+        if not isinstance(model, str) or not model:
+            return bad_request("model required")
+        if not isinstance(enabled, bool):
+            return bad_request("enabled must be true or false")
+        if self._routes_file.path is None:
+            return _unavailable("routes file is not configured", 503)
+
+        def matches(upstream: str) -> bool:
+            return gateway_candidate_key(upstream) == model
+
+        async with self._write_lock:
+            try:
+                good, detail, matched = await asyncio.to_thread(self._routes_file.set_enabled, route, matches, enabled)
+            except (OSError, PolicyUnavailable, ValueError) as exc:
+                return fail(500, "write_failed", str(exc)[:200])
+        if not good:
+            client_error = detail.startswith("route ") or detail == "candidate is not in this route"
+            return fail(400 if client_error else 500, "write_failed", detail)
+        live = await self._follow_enabled(route, model, enabled)
+        return ok({"ok": True, "route": route, "model": model, "enabled": enabled, "matched": matched, "live": live})
+
+    async def _follow_enabled(self, route: str, model: str, enabled: bool) -> bool:
+        """Poll `/__routes` until the gateway reports the candidate's new state (bounded, no standing poll)."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _ROUTE_ENABLE_FOLLOW_S
+        while True:
+            doc = await self._routes_doc(3.0, coalesce=False)
+            rows = ((doc or {}).get("routes") or {}).get(route)
+            if isinstance(rows, list):
+                states = [row.get("enabled") for row in rows if isinstance(row, dict) and row.get("model") == model]
+                if states and all(state is enabled for state in states):
+                    return True
+            if loop.time() >= deadline:
+                return False
+            await asyncio.sleep(_ROUTE_ENABLE_POLL_S)
 
 
 def _sha(raw: bytes) -> str:

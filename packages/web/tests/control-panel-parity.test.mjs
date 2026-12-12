@@ -13,7 +13,8 @@ import {
 } from './helpers/fake-dom.mjs';
 import { createPanelKit, formatCompactTokens, proxyBase, replyText } from '../control-panel/panel.js';
 import {
-  createCatalogIndex, effortSummary, formatEffortTable, parseEffortTable, sameSavedRoute, splitCandidate, swapCandidate,
+  createCatalogIndex, effortSummary, formatCountdown, formatEffortTable, parseEffortTable, sameSavedRoute, splitCandidate,
+  swapCandidate,
 } from '../control-panel/models-catalog.js';
 import { createModelsPage } from '../control-panel/models.js';
 import { createPoliciesPage } from '../control-panel/policies.js';
@@ -135,6 +136,27 @@ test('askInline resolves true only on Confirm and restores the button', async ()
 
 // ── Catalog helpers ──────────────────────────────────────────────────────
 
+test('kit.clipped: the tooltip always starts with the full text, then non-empty detail lines', () => {
+  const h = cpHarness();
+  const a = h.kit.clipped('span', 'rt-nm', 'a-very-long-route-name');
+  assert.equal(a.className, 'rt-nm');
+  assert.equal(a.textContent, 'a-very-long-route-name');
+  assert.equal(a.title, 'a-very-long-route-name');
+  assert.equal(h.kit.clipped('span', 'x', 'shown', '', null, 'detail').title, 'shown\ndetail');
+  const b = h.kit.el('span', 'ctsum', 'later text');
+  assert.equal(h.kit.clipTitle(b, b.textContent, 'more'), b);
+  assert.equal(b.title, 'later text\nmore');
+});
+
+test('countdowns stay short: m:ss under an hour, then hours+minutes, then days+hours', () => {
+  assert.equal(formatCountdown(90), '1:30');
+  assert.equal(formatCountdown(3599), '59:59');
+  assert.equal(formatCountdown(3600), '1h00m');
+  assert.equal(formatCountdown(68394), '18h59m');
+  assert.equal(formatCountdown(454693), '5d6h');
+  assert.equal(formatCountdown(-5), '0:00');
+});
+
 test('catalog index derives choices and clamping only from the server catalog', () => {
   const ix = createCatalogIndex(cpCatalog());
   assert.equal(ix.clampedTo('chan-a/model-x', 'max'), 'high');
@@ -184,22 +206,30 @@ test('models page: zero requests and timers before open, then live routes with s
   const cards = cpByClass(h.page.root, 'svc-rt').filter((c) => c.dataset.route);
   assert.deepEqual(cards.map((c) => c.dataset.route), ['general-fast', 'reasoning']);
   assert.equal(cpByClass(cards[0], 'nm')[0].textContent, 'chan-a-model-x-high');
+  assert.deepEqual(cards.map((c) => cpByClass(c, 'rt-nm')[0].title), ['general-fast', 'reasoning']);
   // UCP model cooldown, UCP channel pause and CPA credential cooldown are three distinct marks.
-  // All cooldown chips sit inside .r2-meta on the left while .btn-clr stays pinned last on the right.
-  assert.equal(cpStatus(cards[0], 'cool')[0].textContent, 'UCP 冷却');
-  const ucpChip = cpByClass(cards[0], 'ucp-cool')[0];
+  // The UCP cooldown is the status capsule itself in the top-right slot (one mark, with countdown);
+  // channel and CPA chips sit inside .r2-meta, then the skip toggle and the clear button on the right.
+  const ucpChip = cpStatus(cards[0], 'cool')[0];
   assert.match(ucpChip.textContent, /^UCP 1:30$/);
+  assert.ok(ucpChip.classList.contains('ucp-cool'));
+  assert.ok(cpByClass(cards[0], 'r1')[0].children.includes(ucpChip), 'the capsule is the r1 status slot');
+  assert.equal(cpByClass(cards[0], 'ucp-cool').length, 1, 'no second UCP cooldown mark below');
+  assert.ok(!cpByClass(cards[0], 'r2-meta')[0].children.some((n) => n.classList.contains('ucp-cool')));
   const chip = cpByClass(cards[0], 'channel-blocked')[0];
   assert.equal(chip.textContent, '渠道暂停 1:00');
   assert.equal(chip.title, 'chan-b · errors');
   assert.equal(cpByClass(cards[0], 'r1')[1].children[2].title, '模型本身未冷却，但所属渠道已被 UCP 暂停或锁定');
-  assert.match(cpByClass(cards[0], 'cpa-cool')[0].textContent, /^CPA 整凭据冷却 0:30$/);
+  // The capsule colour already says "cooling": the chip carries only its source and countdown.
+  assert.match(cpByClass(cards[0], 'cpa-cool')[0].textContent, /^CPA 凭据 0:30$/);
+  assert.match(cpByClass(cards[0], 'cpa-cool')[0].title, /^CPA 整凭据冷却 · acct-1/);
   for (const r2 of cpByClass(cards[0], 'r2')) {
-    assert.equal(r2.children.length, 2);
+    assert.equal(r2.children.length, 3);
     assert.ok(r2.children[0].classList.contains('r2-meta'));
-    assert.ok(r2.children[1].classList.contains('btn-clr'));
+    assert.ok(r2.children[1].classList.contains('btn-off'));
+    assert.equal(r2.children[1].textContent, '停用');
+    assert.ok(r2.children[2].classList.contains('btn-clr'));
   }
-  assert.ok(cpByClass(cards[0], 'r2-meta')[0].children.includes(ucpChip));
   assert.ok(cpByClass(cards[0], 'r2-meta')[1].children.includes(chip));
   assert.ok(cpByClass(cards[0], 'r2-meta')[1].children.includes(cpByClass(cards[0], 'cpa-cool')[0]));
   // The countdown runs only while a cooldown is visible, and close() stops it.
@@ -252,23 +282,26 @@ test('models page: combined UCP and CPA cooldowns keep UCP chip left of CPA chip
   await cpSettle();
   const r2 = cpByClass(h.page.root, 'r2')[0];
   const meta = r2.children[0];
-  const clr = r2.children[1];
+  const clr = r2.children[r2.children.length - 1];
   assert.ok(clr.classList.contains('btn-clr'));
-  const classes = meta.children.map((n) => n.className);
-  assert.ok(classes.indexOf('cooldown-chip ucp-cool') < classes.indexOf('cooldown-chip cpa-cool'));
+  // The CPA chip has the second line to itself; the UCP capsule is the status slot above it.
+  assert.deepEqual(meta.children.filter((n) => /cooldown-chip/.test(n.className)).map((n) => n.className),
+    ['cooldown-chip cpa-cool']);
   const status = cpByClass(h.page.root, 'r1')[0].children[2];
-  assert.equal(status.textContent, 'UCP 冷却');
-  // CPA expires first at 20s: UCP cooldown remains active.
+  assert.equal(status.textContent, 'UCP 1:00');
+  assert.ok(status.classList.contains('ucp-cool'));
+  // CPA expires first at 20s: UCP cooldown remains active and keeps counting in the capsule.
   h.timers.advance(21000);
   assert.equal(cpByClass(h.page.root, 'cpa-cool').length, 0);
   assert.equal(cpByClass(h.page.root, 'ucp-cool').length, 1);
-  assert.equal(status.textContent, 'UCP 冷却');
+  assert.equal(status.textContent, 'UCP 0:39');
   assert.ok(status.classList.contains('cool'));
-  // UCP expires at 60s: chip disappears and row returns to 可用.
+  // UCP expires at 60s: the capsule turns back into the plain 可用 status.
   h.timers.advance(40000);
   assert.equal(cpByClass(h.page.root, 'ucp-cool').length, 0);
   assert.equal(status.textContent, '可用');
   assert.ok(status.classList.contains('ok'));
+  assert.equal(status.getAttribute('data-until'), null);
   assert.equal(h.timers.pendingCount, 0);
   h.page.close();
 });
@@ -298,6 +331,76 @@ test('models page: clears post the legacy scopes and bodies', async () => {
     ['/api/ucp/clear', { scope: 'all' }],
     ['/api/ucp/clear', { scope: 'channel', name: 'chan-b' }],
   ]);
+});
+
+test('models page: skip and resume one candidate in one route through POST /api/ucp/routes/enabled', async () => {
+  const doc = cpRoutesDoc();
+  doc.routes[0].models[1].enabled = false;
+  const posts = [];
+  const h = cpModelsHarness({
+    'GET /api/ucp/routes': { body: doc },
+    'POST /api/ucp/routes/enabled': ({ body }) => {
+      posts.push(body);
+      return { body: { ok: true, ...body, matched: 1, live: body.model !== 'chan-b-model-y' } };
+    },
+  });
+  h.page.open();
+  await cpSettle();
+  const card = () => cpByClass(h.page.root, 'svc-rt').find((c) => c.dataset.route === 'general-fast');
+  const rows = cpByClass(card(), 'r1');
+  // A skipped row says so in its status slot, shows no cooldown capsule and offers 启用.
+  const offStatus = rows[1].children[2];
+  assert.equal(offStatus.textContent, '已停用');
+  assert.ok(offStatus.classList.contains('off'));
+  assert.ok(card().querySelectorAll('li')[1].classList.contains('off'));
+  assert.equal(cpByClass(card(), 'channel-blocked').length, 0, 'a skipped row hides channel state');
+  assert.match(cpByClass(card(), 'rt-cool')[0].textContent, /1 个已停用$/);
+  // Disabling the only enabled candidate asks first; cancelling posts nothing.
+  cpButton(card(), '停用').click();
+  await cpSettle();
+  assert.match(cpByClass(card(), 'svc-ask')[0].textContent, /最后一个启用的候选/);
+  cpButton(card(), '取消').click();
+  await cpSettle();
+  assert.equal(posts.length, 0);
+  cpButton(card(), '停用').click();
+  cpButton(card(), '确定').click();
+  await cpSettle();
+  assert.deepEqual(posts[0], { route: 'general-fast', model: 'chan-a-model-x-high', enabled: false });
+  // Resuming does not ask; a reply that UCP has not loaded yet is said on the card.
+  cpButton(card(), '启用').click();
+  await cpSettle();
+  assert.deepEqual(posts[1], { route: 'general-fast', model: 'chan-b-model-y', enabled: true });
+  assert.match(cpByClass(card(), 'rt-clear-notice')[0].textContent, /UCP 还没有加载 general-fast/);
+  // The other route holding the same model is untouched by the toggle.
+  const other = cpByClass(h.page.root, 'svc-rt').find((c) => c.dataset.route === 'reasoning');
+  assert.equal(cpByClass(other, 'r1')[0].children[2].textContent !== '已停用', true);
+  h.page.close();
+});
+
+test('models page: a skipped candidate stays skipped through the route editor save', async () => {
+  const catalog = cpCatalog();
+  catalog.raw_routes['general-fast'][1].enabled = false;
+  let saved = null;
+  const h = cpModelsHarness({
+    'GET /api/ucp/catalog': { body: catalog },
+    'POST /api/ucp/routes/save': ({ body }) => {
+      saved = body;
+      return { body: { ok: true, route: body.route, count: body.models.length } };
+    },
+  });
+  h.page.open();
+  await cpSettle();
+  cpButton(cpByClass(h.page.root, 'svc-rt').find((c) => c.dataset.route === 'general-fast'), '编辑').click();
+  await cpSettle();
+  assert.ok(cpByClass(h.page.root, 'edit-ctx-tag').some((n) => n.textContent === '已停用'));
+  cpButton(h.page.root, '保存').click();
+  await cpSettle();
+  assert.equal(saved.models[0].enabled, undefined);
+  assert.equal(saved.models[1].enabled, false);
+  // Negative control: the saved-route comparison tells a skip apart from a plain candidate.
+  assert.equal(sameSavedRoute(catalog.raw_routes['general-fast'],
+    saved.models.map((m) => ({ ...m, enabled: undefined }))), false);
+  h.page.close();
 });
 
 test('models page: locked channel chip, route summary and release all show the same state', async () => {
@@ -638,6 +741,7 @@ test('sentinel card: live telemetry, SHA, candidate and guarded-channel-only bre
   page.open();
   await cpSettle();
   assert.equal(cpByClass(card(), 'rt-nm')[0].textContent, 'Antigravity 违规信号哨兵 (agy-safety-policy.json)');
+  assert.equal(cpByClass(card(), 'rt-nm')[0].title, 'Antigravity 违规信号哨兵 (agy-safety-policy.json)');
   assert.equal(cpByClass(card(), 'pol-sha')[0].textContent, 'UCP 已热加载 · abababab');
   assert.equal(banner(), '⚠ watched-channel 渠道已锁定（需手动解除）· safety_signals_violative');
   assert.match(card().textContent, /哨兵线程：运行中 · 日志：可读 \(\/runtime\/sentinel\.log\)/);
@@ -1297,6 +1401,12 @@ test('hosts: open paints a skeleton frame, then one parallel round with the exac
   assert.equal(s.root.querySelector('.svc-hd').textContent, '3 台，1 台未采集到数据');
   const [local, gpu1, stray] = hostsCards(s.root);
   assert.equal(local.querySelector('.rt-nm').textContent, 'This Mac');
+  // A clipped card name is readable from its tooltip: the shown text first, the alias only when different.
+  assert.ok(local.querySelector('.rt-nm').title.startsWith('This Mac'));
+  for (const card of hostsCards(s.root)) {
+    const nm = card.querySelector('.rt-nm');
+    assert.equal(nm.title.split('\n')[0], nm.textContent);
+  }
   assert.equal(local.querySelector('.st').textContent, '正常');
   assert.equal(local.querySelector('.hms').textContent, '260ms');
   assert.equal(hostsCpuText(s.root), '12.5%');
@@ -1327,6 +1437,9 @@ test('hosts: open paints a skeleton frame, then one parallel round with the exac
   assert.equal(colabCard.querySelector('.hload').textContent, '总余额 10.50 CCU');
   assert.deepEqual(colabCard.querySelectorAll('.cinm').map((n) => n.textContent),
     ['slot 1 · [train] T4', 'slot 2 · [未命名] A100 · High-RAM']);
+  for (const n of [...colabCard.querySelectorAll('.cinm'), vpnCard.querySelector('.rt-nm'), colabCard.querySelector('.rt-nm')]) {
+    assert.equal(n.title.split('\n')[0], n.textContent, 'tooltip starts with the clipped text');
+  }
   s.page.close();
 });
 
@@ -1345,6 +1458,8 @@ test('hosts: rounds repeat 3000 ms after each one ends and patch cards in place'
   assert.equal(s.timers.pendingCount, 0, 'no timer while a round is in flight');
   await hostsAnswerRound(s.fake, { stats: hostsStats(40) });
   assert.equal(hostsCards(s.root)[0], firstCard, 'same shape: patched, not rebuilt');
+  const patchedName = firstCard.querySelector('.rt-nm');
+  assert.equal(patchedName.title.split('\n')[0], patchedName.textContent, 'the patch keeps the full-text tooltip');
   assert.equal(hostsCpuText(s.root), '40.0%');
   assert.equal(spark.getAttribute('points'), '0.0,19.3 1.2,13.2');
   // Negative control: a shape change (ok -> timeout) does rebuild, so the identity check is meaningful.
@@ -1754,7 +1869,8 @@ test('hosts: CCU trend renders SVG paths, spent summary and a hover readout', as
   assert.equal(blocks[0].firstChild.textContent, 'slot 1 · CCU 历史');
   const sum = blocks[0].querySelector('.ctsum');
   assert.equal(sum.textContent, '已用 1h 0.5 · 24h 3.0 · 7d 9.0');
-  assert.equal(sum.title, '30天累计消耗 20.25 CCU');
+  // The tooltip starts with the (possibly clipped) summary itself, then the 30-day detail.
+  assert.equal(sum.title, '已用 1h 0.5 · 24h 3.0 · 7d 9.0\n30天累计消耗 20.25 CCU');
   assert.equal(blocks[1].querySelector('.ctsum').textContent, '已用 1h — · 24h — · 7d —');
   assert.equal(blocks[1].lastChild.textContent, '暂无历史点');
   const chart = blocks[0].querySelector('.cchart');
@@ -2474,6 +2590,53 @@ test('perf page: group filter and request drill-down build the legacy queries; B
   back.click();
   assert.equal(api.last().path, '/api/ucp/perf?window=1h&kind=request&route=reasoning&channel=cpa&candidate=c1&limit=40');
   assert.equal(back.hidden, true);
+});
+
+test('perf page: a record skips its candidate in the route that holds it, after confirmation', async () => {
+  const { api, page } = perfOpen();
+  // A fallback attempt: the record names the requested route, the candidate lives in `backup`.
+  api.calls[0].reply(perfFixture({ kind: 'attempt', rows: [{ id: 2, request_id: 'req-2', kind: 'attempt',
+    at: '2026-12-05T09:30:00Z', route: 'reasoning', channel: 'cpa', candidate: 'fb-1', model: 'm2',
+    status: 'error', total_ms: 900, attempt_no: 2 }] }));
+  await claudePerfFlush();
+  const detail = page.root.querySelectorAll('section')[2].querySelector('details');
+  detail.open = true;
+  detail.dispatch('toggle');
+  const btn = claudePerfButton(detail, '在路由中停用此候选');
+  btn.click();
+  assert.equal(api.last().path, '/api/ucp/routes');
+  api.last().reply({ routes: [
+    { route: 'reasoning', models: [{ model: 'c1', enabled: true }] },
+    { route: 'backup', models: [{ model: 'fb-1', enabled: true }] },
+  ] });
+  await claudePerfFlush();
+  const ask = detail.querySelector('.svc-ask');
+  assert.match(ask.textContent, /在 backup 中停用 fb-1？/);
+  assert.equal(api.calls.filter((c) => c.method === 'POST').length, 0, 'nothing is written before confirming');
+  claudePerfButton(detail, '确定').click();
+  await claudePerfFlush();
+  assert.deepEqual([api.last().method, api.last().path, api.last().body],
+    ['POST', '/api/ucp/routes/enabled', { route: 'backup', model: 'fb-1', enabled: false }]);
+  api.last().reply({ ok: true, route: 'backup', model: 'fb-1', enabled: false, matched: 1, live: true });
+  await claudePerfFlush();
+  assert.equal(btn.textContent, '已在 backup 停用（UCP 已生效）');
+  assert.equal(btn.disabled, true);
+});
+
+test('perf page: a candidate held by several routes (none the record route) is not guessed', async () => {
+  const { api, page } = perfOpen();
+  api.calls[0].reply(perfFixture({ rows: [{ id: 3, request_id: 'req-3', kind: 'request', at: '2026-12-05T09:30:00Z',
+    route: 'main', channel: 'cpa', candidate: 'x', model: 'm', status: 'error', total_ms: 1 }] }));
+  await claudePerfFlush();
+  const detail = page.root.querySelectorAll('section')[2].querySelector('details');
+  detail.open = true;
+  detail.dispatch('toggle');
+  const btn = claudePerfButton(detail, '在路由中停用此候选');
+  btn.click();
+  api.last().reply({ routes: [{ route: 'a', models: [{ model: 'x' }] }, { route: 'b', models: [{ model: 'x' }] }] });
+  await claudePerfFlush();
+  assert.match(btn.textContent, /多条路由中（a、b）/);
+  assert.equal(api.calls.filter((c) => c.method === 'POST').length, 0);
 });
 
 test('perf page: every failure maps to the legacy status text', async () => {

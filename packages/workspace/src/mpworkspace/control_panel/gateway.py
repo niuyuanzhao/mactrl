@@ -313,11 +313,15 @@ class UcpPanel:
                     "cpa_unknown": isinstance(channel, str) and channel.casefold() in unknown,
                     "cooldown": max(0, int((cooldowns.get(model) or 0) - now)),
                     "ctx": row_ctx,
+                    # Only an explicit false from the gateway means skipped; an older gateway omits the key.
+                    "enabled": cand.get("enabled") is not False,
                 }
                 if eff_tbl is not None:
                     item["efforts"] = eff_tbl
                 items.append(item)
-            out.append({"route": rname, "models": items, "cooling": sum(1 for x in items if x["cooldown"])})
+            out.append({"route": rname, "models": items,
+                        "cooling": sum(1 for x in items if x["cooldown"] and x["enabled"]),
+                        "disabled": sum(1 for x in items if not x["enabled"])})
         out.sort(key=lambda r: 0 if r["cooling"] else 1)
         return ok({
             "routes": out,

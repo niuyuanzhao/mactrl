@@ -1,4 +1,4 @@
-// Pure zero-DOM layout preferences schema, normalization, grid plan computation, and presets.
+// Pure zero-DOM layout preferences schema, normalization and grid plan computation.
 
 function deepFreeze(value) {
   if (!value || typeof value !== 'object') return value;
@@ -41,49 +41,6 @@ export const DEFAULT_UI_PREFS = deepFreeze({
     },
   },
 });
-
-export const LAYOUT_PRESETS = deepFreeze([
-  {
-    id: 'default',
-    name: '默认四栏',
-    desc: '文件 | 终端 | 讲解 | 预览',
-    layout: {
-      main_order: ['files', 'term', 'explain', 'preview'],
-      pop_order: ['files', 'preview'],
-      both_order: ['original', 'translation'],
-    },
-  },
-  {
-    id: 'reader-left',
-    name: '阅读紧邻（左）',
-    desc: '文件 | 预览 | 终端 | 讲解',
-    layout: {
-      main_order: ['files', 'preview', 'term', 'explain'],
-      pop_order: ['files', 'preview'],
-      both_order: ['original', 'translation'],
-    },
-  },
-  {
-    id: 'reader-right',
-    name: '终端居左 + 右侧阅读',
-    desc: '终端 | 讲解 | 文件 | 预览',
-    layout: {
-      main_order: ['term', 'explain', 'files', 'preview'],
-      pop_order: ['files', 'preview'],
-      both_order: ['original', 'translation'],
-    },
-  },
-  {
-    id: 'preview-center',
-    name: '预览居中',
-    desc: '文件 | 终端 | 预览 | 讲解',
-    layout: {
-      main_order: ['files', 'term', 'preview', 'explain'],
-      pop_order: ['files', 'preview'],
-      both_order: ['original', 'translation'],
-    },
-  },
-]);
 
 const TRACK_VAR = Object.freeze({
   files: 'var(--files-track)',

@@ -2084,38 +2084,6 @@ body.win.window-retired #window-retired {
   gap: 14px;
 }
 
-.ws-layout-studio .ls-presets {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
-  gap: 8px;
-}
-
-.ws-layout-studio .ls-preset {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 2px;
-  padding: 8px 10px;
-  border: 1px solid var(--border);
-  border-radius: var(--box-r);
-  background-color: var(--surface-raised);
-  color: var(--text);
-  text-align: left;
-  cursor: pointer;
-  font: inherit;
-}
-
-.ws-layout-studio .ls-preset:hover { background-color: var(--menu-item-bg); }
-.ws-layout-studio .ls-preset.is-active {
-  background-color: var(--status-active-bg);
-  border-color: var(--status-active-accent);
-  color: var(--status-active-fg);
-}
-
-.ws-layout-studio .ls-preset-name { font-size: 12.5px; font-weight: 600; }
-.ws-layout-studio .ls-preset-desc { font-size: 11px; color: var(--text-muted); }
-.ws-layout-studio .ls-preset.is-active .ls-preset-desc { color: var(--text); }
-
 .ws-layout-studio .ls-section {
   display: flex;
   flex-direction: column;

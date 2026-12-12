@@ -3,7 +3,6 @@ import { test } from 'node:test';
 import {
   BOTH_PANES,
   DEFAULT_UI_PREFS,
-  LAYOUT_PRESETS,
   MAIN_PANES,
   PANE_META,
   POP_PANES,
@@ -134,8 +133,7 @@ test('computeMainGridPlan filesLeftOfTerm respects visibleMap including hidden i
   );
 });
 
-test('computePopGridPlan, computeBothPlan, resolveMobileTabOrder, reorderItem, and presets', () => {
-  assert.equal(LAYOUT_PRESETS.length, 4);
+test('computePopGridPlan, computeBothPlan, resolveMobileTabOrder and reorderItem', () => {
   assert.deepEqual(PANE_META.term.toggleable, false);
   assert.deepEqual(PANE_META.files.resizable, true);
 
@@ -322,16 +320,19 @@ test('createLayoutStudio end-to-end state machine, isolated drag, preview, save,
     assert.equal(node.innerHTMLWrites, 0);
   }
 
-  // Click preset 'reader-left' -> draft updates, live workspace untouched
-  const readerLeftBtn = modal.querySelector('[data-preset="reader-left"]');
-  assert.ok(readerLeftBtn);
-  readerLeftBtn.click();
+  // The studio offers no canned layouts; panes are arranged directly.
+  assert.equal(modal.querySelector('.ls-presets'), null);
+  assert.equal(modal.querySelector('[data-preset]'), null);
+
+  // Nudge 'preview' left twice from the default -> draft updates, live workspace untouched
+  const mainStage = modal.querySelector('.ls-stage[data-group="main"]');
+  const mainCard = (pane) => mainStage.children.find((c) => c.getAttribute('data-pane') === pane);
+  mainCard('preview').querySelector('[data-move="-1"]').click();
+  mainCard('preview').querySelector('[data-move="-1"]').click();
   assert.deepEqual(studio.getDraft().layout.main_order, ['files', 'preview', 'term', 'explain']);
-  assert.equal(readerLeftBtn.classList.contains('is-active'), true);
   assert.equal(previewApplies.length, 0);
 
   // Nudge first main card ('files') right -> ['preview', 'files', 'term', 'explain']
-  const mainStage = modal.querySelector('.ls-stage[data-group="main"]');
   const firstCardRightBtn = mainStage.children[0].querySelector('[data-move="1"]');
   firstCardRightBtn.click();
   assert.deepEqual(studio.getDraft().layout.main_order, ['preview', 'files', 'term', 'explain']);
@@ -415,7 +416,7 @@ test('createLayoutStudio end-to-end state machine, isolated drag, preview, save,
 
   // Reopen, edit, test 409 error handling keeps modal open and shows error message
   studio.open();
-  modal.querySelector('[data-preset="reader-right"]').click();
+  modal.querySelector('.ls-stage[data-group="main"]').children[0].querySelector('[data-move="1"]').click();
   nextSaveResult = { ok: false, status: 409, error: '版本冲突，请刷新重试' };
   modal.querySelector('[data-action="save"]').click();
   await tick();

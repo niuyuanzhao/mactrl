@@ -38,8 +38,12 @@ def test_edge_layout_studio_drag_preview_revert_save_and_ssr_reload(edge_workspa
         studio = page.locator("#layout-studio")
         expect(studio).to_be_visible(timeout=5000)
 
-        # Choose "reader-left" preset: files | preview | term | explain (files adjacent to preview!).
-        studio.locator("[data-preset='reader-left']").click()
+        # The studio has no canned layouts any more.
+        expect(studio.locator(".ls-presets")).to_have_count(0)
+        # Move preview left twice: files | preview | term | explain (files adjacent to preview!).
+        move_preview_left = studio.locator(".ls-stage[data-group='main'] [data-pane='preview'] [data-move='-1']")
+        move_preview_left.click()
+        move_preview_left.click()
         # Swap bilingual side-by-side order to translation-first and popout order to preview-first.
         studio.locator("[data-swap='both']").click()
         studio.locator("[data-swap='pop']").click()
@@ -123,10 +127,11 @@ def test_edge_layout_studio_drag_preview_revert_save_and_ssr_reload(edge_workspa
         assert reverted_geo["filesX"] < reverted_geo["termX"] < reverted_geo["previewX"], reverted_geo
         assert reverted_geo["filesLeftOfTerm"] is True, reverted_geo
 
-        # Reopen Studio, apply reader-left + both swap + sys_shell_side=left, and SAVE to workspace-ui.yaml!
+        # Reopen Studio, move preview next to files + both swap + sys_shell_side=left, and SAVE to workspace-ui.yaml!
         page.locator("#layout-studio-btn").click()
         expect(studio).to_be_visible(timeout=5000)
-        studio.locator("[data-preset='reader-left']").click()
+        move_preview_left.click()
+        move_preview_left.click()
         studio.locator("[data-swap='both']").click()
         studio.locator("[data-sys-side='left']").click()
         studio.locator("[data-action='save']").click()

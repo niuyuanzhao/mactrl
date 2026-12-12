@@ -4,7 +4,6 @@
 import {
   BOTH_PANES,
   DEFAULT_UI_PREFS,
-  LAYOUT_PRESETS,
   MAIN_PANES,
   PANE_META,
   POP_PANES,
@@ -51,25 +50,6 @@ function clearChildren(node) {
     return;
   }
   while (node.firstChild) node.removeChild(node.firstChild);
-}
-
-function arraysMatch(a, b) {
-  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i += 1) {
-    if (a[i] !== b[i]) return false;
-  }
-  return true;
-}
-
-function presetMatchesDraft(preset, draft) {
-  const pl = preset?.layout;
-  const dl = draft?.layout;
-  if (!pl || !dl) return false;
-  return (
-    arraysMatch(pl.main_order, dl.main_order)
-    && arraysMatch(pl.pop_order, dl.pop_order)
-    && arraysMatch(pl.both_order, dl.both_order)
-  );
 }
 
 function isInteractiveTarget(target, boundary) {
@@ -248,25 +228,6 @@ export function createLayoutStudio(options = {}) {
   // Body
   const body = makeEl(doc, 'div', 'ls-body');
   panel.appendChild(body);
-
-  // Presets row
-  const presetsRow = makeEl(doc, 'div', 'ls-presets');
-  const presetButtons = new Map();
-  for (const preset of LAYOUT_PRESETS) {
-    const btn = makeButton(doc, '', 'ls-preset', { 'data-preset': preset.id });
-    btn.appendChild(makeEl(doc, 'span', 'ls-preset-name', preset.name));
-    btn.appendChild(makeEl(doc, 'span', 'ls-preset-desc', preset.desc));
-    listen(btn, 'click', () => {
-      draft.layout.main_order = preset.layout.main_order.slice();
-      draft.layout.pop_order = preset.layout.pop_order.slice();
-      draft.layout.both_order = preset.layout.both_order.slice();
-      setStatus('');
-      renderAll();
-    });
-    presetButtons.set(preset.id, btn);
-    presetsRow.appendChild(btn);
-  }
-  body.appendChild(presetsRow);
 
   // Stage 1: Main workspace 4 panes
   const mainSection = makeEl(doc, 'section', 'ls-section');
@@ -719,14 +680,6 @@ export function createLayoutStudio(options = {}) {
     }
   }
 
-  function renderPresets() {
-    for (const preset of LAYOUT_PRESETS) {
-      const btn = presetButtons.get(preset.id);
-      if (!btn) continue;
-      btn.classList.toggle('is-active', presetMatchesDraft(preset, draft));
-    }
-  }
-
   function renderNotes() {
     clearChildren(notesEl);
     for (const note of describeLayoutNotes(draft)) {
@@ -766,7 +719,6 @@ export function createLayoutStudio(options = {}) {
 
   function renderAll() {
     filePill.textContent = saved.fileLabel;
-    renderPresets();
     renderMainStage();
     renderPopStage();
     renderBothStage();

@@ -504,7 +504,7 @@ test('openTerminalLink resolves files to the preview, surfaces misses, and yield
 
 import fs from 'node:fs';
 import vm from 'node:vm';
-import { createMathExtractor, createMathPreview, readTerminalSnapshot, renderedForm } from '../terminal/math-preview.js';
+import { createMathExtractor, createMathPreview, readTerminalSnapshot, renderedForm, screenForm } from '../terminal/math-preview.js';
 
 function loadVendoredMath() {
   const dist = new URL('../vendor/dist/', import.meta.url);
@@ -1035,6 +1035,62 @@ test('terminal math locator: neighbours are read across rows, list markers, tabl
   const display = '先写出矩阵的定义如下所示：\n\n$$\nF_{n}\n=\n[\\phi_0,\\ldots,\\phi_{n-1}]\n$$\n\n其中每一列都是傅里叶向量。';
   assert.deepEqual(locate('  先写出矩阵的定义如下所示：\n\n  $$\n  F_{n}\n  [\\phi_0,\\ldots,\\phi_{n-1}]\n  $$\n\n  其中每一列都是傅里叶向量。', display).map(([src]) => src.replace(/\n/g, ' ')),
     ['$$ F_{n} = [\\phi_0,\\ldots,\\phi_{n-1}] $$']);
+  // Two `}_{` in one block pair up as emphasis and vanish from the screen (Claude Code 2.1.337, 79
+  // columns). The block is found loosely and still owns its rows: only underscores lie between its
+  // characters, so it is typeset over the whole block instead of being underlined.
+  const braces = '那么：\n\n\\[\n\\underbrace{H(\\bar p)}_{\\text{混合分布的不确定性}}\n=\n\\underbrace{\\mathbb E_S[H(p_S)]}_{\\text{单次预测内部的不确定性}}\n+\n\\underbrace{I(Y;S)}_{\\text{预测对等价表达的依赖}}\n\\]\n\n右边最后一项也就是广义 Jensen–Shannon divergence。';
+  const bracesScreen = [
+    '  那么：', '', '  [', '  \\underbrace{H(\\bar p)}_{\\text{混合分布的不确定性}}', '',
+    '  \\underbrace{\\mathbb E_S[H(p_S)]}{\\text{单次预测内部的不确定性}}', '  +',
+    '  \\underbrace{I(Y;S)}{\\text{预测对等价表达的依赖}}', '  ]', '', '  右边最后一项也就是广义 Jensen–Shannon divergence。',
+  ].join('\n');
+  const bracesBuffer = fakeBuffer(`${bracesScreen}\n`);
+  const blocks = locateFormulas(screenIndex(bracesBuffer, bracesBuffer.rowsOf, 79), [braces], ex);
+  assert.deepEqual(blocks.map((m) => [m.item.display, m.ownsRows, m.segments.map((g) => g.row)]), [[true, true, [2, 3, 5, 6, 7, 8]]]);
+  // A table cell found the same way does not own its row: other cells sit between its characters.
+  const boxedBuffer = fakeBuffer(`${boxed}\n`);
+  const cells = locateFormulas(screenIndex(boxedBuffer, boxedBuffer.rowsOf, 54), [`下面是对照：\n\n${table}\n\n以上就是这次对照的全部内容。`], ex);
+  assert.deepEqual(cells.map((m) => m.ownsRows), [false, false, false]);
+  // Setext underlines as Claude Code 2.1.337 (marked) draws them, measured on a probe message: a lone
+  // `=` or `-` after text goes, `+` stays; a line indented four columns stops the heading, and the rest
+  // of that paragraph keeps its rules; three columns do not; a block inside a list item counts from its
+  // own indent.
+  const shown = (src) => screenForm(src).split('\n').map((l) => l.trim()).filter(Boolean).join(' ');
+  assert.equal(shown('\\[\nA_2\n=\nB_2\n\\]'), '[ A_2 B_2 ]');
+  assert.equal(shown('\\[\nA_1\n    {B_1}\n=\nC_1\n\\]'), '[ A_1 {B_1} = C_1 ]');
+  assert.equal(shown('\\[\nA_3\n    {B_3}\nx_3\n=\ny_3\n\\]'), '[ A_3 {B_3} x_3 = y_3 ]');
+  assert.equal(shown('\\[\nA_5\n   {B_5}\n=\nC_5\n\\]'), '[ A_5 {B_5} C_5 ]');
+  assert.equal(shown('\\[\n  A_6\n  =\n  B_6\n  \\]'), '[ A_6 B_6 ]');
+  assert.equal(shown('\\[\nA_7\n-\nB_7\n+\nC_7\n\\]'), '[ A_7 B_7 + C_7 ]');
+  assert.equal(shown('$$\nA_4\n=\nB_4\n$$'), '$$ A_4 B_4 $$');
+  // A nested list item indents the block four columns as a whole; a line indented four columns right
+  // after an underline is code, so the `-` after it starts a block and stays; an indented rule stays.
+  assert.equal(shown('\\[\n    A_8\n    =\n    B_8\n    \\]'), '[ A_8 B_8 ]');
+  assert.equal(shown('\\[\nA_10\n=\n    B_10\n-\nC_10\n\\]'), '[ A_10 B_10 - C_10 ]');
+  assert.equal(shown('\\[\nA_11\n    =\nB_11\n\\]'), '[ A_11 = B_11 ]');
+  assert.equal(shown('\\[\nA_12\n=\n    B_12\nC_12\n=\nD_12\n\\]'), '[ A_12 B_12 C_12 D_12 ]');
+  // A display block in a list item, or right after Claude Code's message glyph, still owns its rows:
+  // the marker stays outside its cells.
+  const item = 'Case H, in a list item:\n\n- \\[\n  A_6\n  =\n  B_6\n  \\]\n- next item';
+  const itemScreen = '  Case H, in a list item:\n\n  - [\n    A_6\n\n    B_6\n    ]\n  - next item';
+  const itemBuffer = fakeBuffer(`${itemScreen}\n`);
+  assert.deepEqual(locateFormulas(screenIndex(itemBuffer, itemBuffer.rowsOf, 79), [item], ex)
+    .map((m) => [m.ownsRows, m.segments.map((g) => [g.row, g.col0])]), [[true, [[2, 4], [3, 4], [5, 4], [6, 4]]]]);
+  const glyph = '\\[\nh_t\n\\rightarrow z_t\n\\rightarrow h_{t+1}\n\\]\n\n而你们原始连续场的思路是这样的。';
+  const glyphBuffer = fakeBuffer('⏺ [\n  h_t\n  \\rightarrow z_t\n  \\rightarrow h_{t+1}\n  ]\n\n  而你们原始连续场的思路是这样的。\n');
+  assert.deepEqual(locateFormulas(screenIndex(glyphBuffer, glyphBuffer.rowsOf, 79), [glyph], ex).map((m) => m.ownsRows), [true]);
+  // Even when the cell starts its first row and ends its last one, the next column's text sits
+  // between its characters: a display formula wrapped in a table cell is not typeset over the row.
+  const tableDisplay = 'The update rule, written as a table entry:\n\n| eq | note |\n|---|---|\n| $$a+b$$ | x |\n\nThat is the whole rule for this step.';
+  const tableScreen = [
+    '  The update rule, written as a table entry:', '',
+    '  ┌──────┬──────┐', '  │ eq   │ note │', '  ├──────┼──────┤', '  │ $$a+ │ x    │', '  │ b$$  │      │', '  └──────┴──────┘', '',
+    '  That is the whole rule for this step.',
+  ].join('\n');
+  const tableBuffer = fakeBuffer(`${tableScreen}\n`);
+  const inCell = locateFormulas(screenIndex(tableBuffer, tableBuffer.rowsOf, 40), [tableDisplay], ex);
+  assert.deepEqual(inCell.map((m) => [m.item.source, m.ownsRows, m.segments.map((g) => [g.row, g.col0, g.col1])]),
+    [['$$a+b$$', false, [[5, 4, 7], [6, 4, 6]]]]);
   // The loose form drops emphasis marks and any backslash before ASCII punctuation, on both sides.
   assert.equal(looseForm('$\\{x_1\\}*$'), '${x1}$');
   // A message quoting a diff line matches the diff on one side only: the short formula stays undrawn there.
@@ -1121,6 +1177,49 @@ test('terminal math overlay: inline formulas sit left in their cells, wrapped on
   assert.equal(paletteColor(244), 'rgb(128, 128, 128)');
   assert.equal(paletteColor(256), null);
   rig.overlay.dispose();
+});
+
+test('terminal math overlay: a display block covers every row it spans, out to the right edge, and borrows blank rows when taller', async (t) => {
+  const ctx = loadVendoredMath();
+  if (!ctx) { t.skip('vendor/dist not synced'); return; }
+  // As Claude Code draws `\[ ... \]`: the brackets lose their backslash, the lone `=` line is taken for
+  // a heading underline and leaves a blank row behind.
+  const message = '然后定义模型对反证的响应：\n\n\\[\n\\Delta_{\\mathrm{evidence}}\n=\ns(B,Y_A)-s(A,Y_A)\n\\]\n\n也就是说：保持候选答案完全相同。';
+  const screen = [
+    '  然后定义模型对反证的响应：', '', '  [', '  \\Delta_{\\mathrm{evidence}}', '', '  s(B,Y_A)-s(A,Y_A)', '  ]', '',
+    '  也就是说：保持候选答案完全相同。',
+  ].join('\n');
+  const rig = overlayRig(ctx, { screen: `${screen}\n`, messages: [message] });
+  await rig.settle();
+  const covers = rig.nodes('is-display');
+  assert.equal(rig.nodes('ws-math-mark').length, 0);
+  // Rows 2-6, the closing bracket and the blank row inside included; columns 2-39.
+  assert.deepEqual(covers.map((c) => [c.style.left, c.style.top, c.style.width, c.style.height]), [['12px', '26px', '228px', '65px']]);
+  rig.overlay.dispose();
+
+  // A one-row display formula taller than its row takes the blank row above and below.
+  const tall = '先写出比值的定义如下所示：\n\n$$\\frac{a}{b}$$\n\n其中分母不为零的情况成立。';
+  const sized = (h) => (tex, display, target) => { target.getBoundingClientRect = () => ({ width: 40, height: display ? h : 12 }); };
+  const lines = ['  先写出比值的定义如下所示：', '', '  $$\\frac{a}{b}$$', '', '  其中分母不为零的情况成立。'];
+  const grow = overlayRig(ctx, { screen: `${lines.join('\n')}\n`, messages: [tall], typeset: sized(30) });
+  await grow.settle();
+  const cover = () => grow.nodes('is-display').map((c) => [c.style.top, c.style.height]);
+  assert.deepEqual(cover(), [['13px', '39px']]);
+  assert.equal(grow.nodes('ws-math-inplace-body')[0].style.transform, 'translate(-50%, -50%) scale(1)');
+  // Text appears in the row below: the formula keeps the row above only and shrinks to fit (26/30).
+  lines[3] = '  另起一行。';
+  grow.buffer.setText(`${lines.join('\n')}\n`);
+  grow.write();
+  await grow.settle();
+  assert.deepEqual(cover(), [['13px', '26px']]);
+  assert.match(grow.nodes('ws-math-inplace-body')[0].style.transform, /scale\(0\.86/);
+  // No blank row on either side: too small to read, so it is marked instead.
+  grow.buffer.setText(`${[lines[0], lines[2], lines[4]].join('\n')}\n`);
+  grow.write();
+  await grow.settle();
+  assert.deepEqual(cover(), []);
+  assert.equal(grow.nodes('ws-math-mark').length, 1);
+  grow.overlay.dispose();
 });
 
 test('terminal math overlay: stays off a selection until the next plain click or key, ignores right clicks, and redraws when the plan changes', async (t) => {

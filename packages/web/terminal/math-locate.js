@@ -69,15 +69,16 @@ export function screenIndex(buffer, rows, cols) {
   return { text: units.join(''), pos, widths, rowSpan, rowCells, rows, cols, views: {} };
 }
 
+// Characters the loose view leaves out: emphasis marks and a backslash before ASCII punctuation.
+function looseDrops(s, i) {
+  const ch = s[i];
+  return ch === '*' || ch === '_' || (ch === '\\' && PUNCT_RE.test(s[i + 1] ?? ''));
+}
+
 /** Loose matching form: no emphasis marks, no backslash before ASCII punctuation. */
 export function looseForm(s) {
   let out = '';
-  for (let i = 0; i < s.length; i++) {
-    const ch = s[i];
-    if (ch === '*' || ch === '_') continue;
-    if (ch === '\\' && PUNCT_RE.test(s[i + 1] ?? '')) continue;
-    out += ch;
-  }
+  for (let i = 0; i < s.length; i++) if (!looseDrops(s, i)) out += s[i];
   return out;
 }
 
@@ -93,11 +94,7 @@ function filteredView(index, keep) {
 }
 
 function looseView(index) {
-  return (index.views.loose ??= filteredView(index, (i) => {
-    const ch = index.text[i];
-    if (ch === '*' || ch === '_') return false;
-    return !(ch === '\\' && PUNCT_RE.test(index.text[i + 1] ?? ''));
-  }));
+  return (index.views.loose ??= filteredView(index, (i) => !looseDrops(index.text, i)));
 }
 
 // The context view drops list markers at row starts and noise characters; `at[i]` is the view
@@ -262,9 +259,18 @@ function buildMatch(index, keyed, units) {
   const end = Math.max(...units) + 1;
   const firstRow = segments[0].row;
   const lastRow = segments[segments.length - 1].row;
-  // The formula owns its rows when nothing else printable shares the first or the last row.
-  const ownsRows = index.rowSpan[firstRow]?.[0] === start && index.rowSpan[lastRow]?.[1] === end - 1
-    && units.length === end - start;
+  // The formula owns its rows when nothing else printable shares the first or the last row, and
+  // nothing else sits between its characters: a loose match may skip only what the loose view drops
+  // (emphasis marks Markdown left standing, an escaping backslash), while a table cell's characters
+  // interleave with the other cells.
+  // The first row may open with a row marker (a list bullet, Claude Code's message glyph): it stays
+  // outside the formula's cells.
+  const own = new Set(units);
+  let solid = true;
+  for (let i = start; solid && i < end; i++) solid = own.has(i) || looseDrops(index.text, i);
+  const lead = index.rowSpan[firstRow] ? index.text.slice(index.rowSpan[firstRow][0], start) : null;
+  const opens = lead === '' || (lead !== null && ROW_MARK_RE.exec(lead)?.[0] === lead);
+  const ownsRows = solid && opens && index.rowSpan[lastRow]?.[1] === end - 1;
   return {
     id: `${keyed.it.display ? 'D' : 'I'}${segments[0].row}:${segments[0].col0}:${keyed.key}`,
     item: keyed.it,

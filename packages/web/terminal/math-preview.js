@@ -72,13 +72,36 @@ export function renderedForm(src) {
 }
 
 /**
- * Screen form of a formula's source: renderedForm, and a line made only of `=` or `-` right after a
- * text line is dropped (Claude Code's Markdown reads it as a setext heading underline, as in a
- * display block written `F\n=\nG`).
+ * Screen form of a formula's source: renderedForm, with the lines Claude Code's Markdown (marked)
+ * takes for setext heading underlines dropped. A line of only `=` or only `-` (indented at most three
+ * columns) after text in the same paragraph is an underline, as in a display block written
+ * `F\n=\nG`; the next line starts a new paragraph. A heading cannot span a line indented four or
+ * more columns, and setext headings do not interrupt a paragraph, so once such a line appears the
+ * rest of that paragraph keeps its `=` and `-` lines. Indentation counts from the block's common
+ * indent (a display block inside a list item is indented as a whole).
  */
 export function screenForm(src) {
   const lines = String(src).split('\n');
-  const kept = lines.filter((line, i) => !(i > 0 && /^\s*(?:=+|-+)\s*$/.test(line) && lines[i - 1].trim()));
+  const width = (line) => line.length - line.trimStart().length;
+  const rest = lines.slice(1).filter((line) => line.trim());
+  const base = rest.length ? Math.min(...rest.map(width)) : 0;
+  const kept = [];
+  let start = 0; // first line of the current paragraph
+  let plain = false; // the current paragraph can no longer end in a setext heading
+  lines.forEach((line, i) => {
+    const indent = width(line) - (i > 0 ? base : 0);
+    if (!line.trim()) {
+      start = i + 1;
+      plain = false;
+    } else if (i > start && !plain && indent <= 3 && /^\s*(?:=+|-+)\s*$/.test(line)) {
+      start = i + 1; // an underline: dropped, and a new paragraph begins after it
+      return;
+    } else if (indent >= 4) {
+      if (i === start) start = i + 1; // an indented code line, not part of a paragraph
+      else plain = true;
+    }
+    kept.push(line);
+  });
   return renderedForm(kept.join('\n'));
 }
 

@@ -11,7 +11,9 @@
 //
 // Modes: 'render' typesets a formula in place when it fits (an inline formula left-aligned in its
 // cells at scale >= 0.75, a wrapped one in its widest row piece with the other pieces blanked, a
-// display formula centred in the rows it owns at scale >= 0.8) and marks it otherwise; covers take
+// display formula centred over every row from its first to its last one, blank rows Markdown put in
+// between included, out to the right edge and into the blank row above and below when it is taller,
+// at scale >= 0.8) and marks it otherwise; covers take
 // the cell's own colours, so diff and highlight backgrounds stay intact. 'mark' only underlines
 // located formulas; 'off' draws nothing. With a fine pointer, hovering a located formula opens a
 // card with the full rendering and a copy button.
@@ -111,7 +113,7 @@ export function createMathOverlay({
   let forceFetch = false;
   let lastFetch = -Infinity;
   let source = { stamp: '', messages: [] };
-  let drawn = new Map(); // id -> { match, sig, nodes, rects, rows, stale }
+  let drawn = new Map(); // id -> { match, sig, nodes, rects, rowList, rows (row -> text), stale }
   let geometryKey = '';
   const sizes = new Map(); // natural size per (display, font, tex); null when it does not parse
   const templates = new Map(); // typeset body per (display, font, tex), cloned instead of re-typesetting
@@ -272,21 +274,43 @@ export function createMathOverlay({
     return body;
   }
 
+  function rowBlank(row) {
+    return row >= 0 && row < (term.rows ?? 0) && !rowText(row).trim();
+  }
+
+  // The rows a display formula may cover: every row from its first to its last one (Markdown puts
+  // blank rows inside a block, after a line it took for a heading underline), plus the blank row
+  // above and below, used only when the formula is taller than its own rows.
+  function displayArea(match) {
+    const top = match.segments[0].row;
+    const bottom = match.segments[match.segments.length - 1].row;
+    return { top, bottom, above: rowBlank(top - 1), below: rowBlank(bottom + 1) };
+  }
+
+  function rowRange(top, bottom) {
+    const rows = [];
+    for (let r = top; r <= bottom; r++) rows.push(r);
+    return rows;
+  }
+
   // Typeset into covering boxes and keep them only when the formula parses and fits at the minimum
   // scale. An inline formula sits left-aligned in its row piece (a wrapped one in its widest piece,
-  // the other pieces blanked); a display formula is centred in the rows it owns.
-  function rendered(match, plan, cw, ch, fontPx, theme) {
+  // the other pieces blanked); a display formula is centred in its area, whose rows are its own, so
+  // it may also use them out to the right edge. Returns the nodes, the rows they cover and the box.
+  function rendered(match, plan, cw, ch, fontPx, theme, area) {
     const segs = match.segments;
     const display = plan === 'render-display';
     let x;
     let y;
     let w;
     let h;
+    let top = segs[0].row;
+    let bottom = top;
     let host = segs[0];
     if (display) {
       const col0 = Math.min(...segs.map((s) => s.col0));
-      const col1 = Math.max(...segs.map((s) => s.col1));
-      [x, y, w, h] = [col0 * cw, segs[0].row * ch, (col1 - col0 + 1) * cw, segs.length * ch];
+      ({ top, bottom } = area);
+      [x, y, w, h] = [col0 * cw, top * ch, Math.max(1, term.cols - col0) * cw, (bottom - top + 1) * ch];
     } else {
       host = segs.reduce((a, b) => (b.col1 - b.col0 > a.col1 - a.col0 ? b : a));
       [x, y, w, h] = [host.col0 * cw, host.row * ch, (host.col1 - host.col0 + 1) * cw, ch];
@@ -311,6 +335,14 @@ export function createMathOverlay({
       size = { w: r.width, h: r.height };
       if (size.w > 0 && size.h > 0) remember(sizes, key, size);
     }
+    if (display && size.h > h) {
+      // Taller than its rows: borrow the blank row above and below.
+      if (area.above) top -= 1;
+      if (area.below) bottom += 1;
+      [y, h] = [top * ch, (bottom - top + 1) * ch];
+      cover.style.top = `${y}px`;
+      cover.style.height = `${h}px`;
+    }
     const scale = fitScale(w, h, size.w, size.h);
     if (scale < (display ? DISPLAY_MIN_SCALE : INLINE_MIN_SCALE)) {
       cover.remove();
@@ -334,7 +366,8 @@ export function createMathOverlay({
       layer.appendChild(blank);
       nodes.push(blank);
     }
-    return nodes;
+    const rows = display ? rowRange(top, bottom) : segs.map((s) => s.row);
+    return { nodes, rows, rects: display ? [{ x0: x, y0: y, x1: x + w, y1: y + h }] : null };
   }
 
   function rowText(row) {
@@ -342,8 +375,9 @@ export function createMathOverlay({
     return buffer?.getLine?.((buffer.viewportY ?? 0) + row)?.translateToString?.(true) ?? '';
   }
 
-  function rowsOf(match) {
-    return new Map(match.segments.map((s) => [s.row, rowText(s.row)]));
+  // The text of the rows a drawing covers, to hide it when a repaint changes any of them.
+  function rowsOf(rows) {
+    return new Map(rows.map((r) => [r, rowText(r)]));
   }
 
   function paint(matches) {
@@ -361,25 +395,28 @@ export function createMathOverlay({
     const next = new Map();
     for (const match of matches) {
       const plan = current === 'render' ? planMatch(match) : 'mark';
-      const sig = `${plan}|${match.segments.map((s) => `${s.row}:${s.col0}-${s.col1}`).join(',')}`;
+      const area = plan === 'render-display' ? displayArea(match) : null;
+      const room = area ? `|${area.above ? 1 : 0}${area.below ? 1 : 0}` : '';
+      const sig = `${plan}|${match.segments.map((s) => `${s.row}:${s.col0}-${s.col1}`).join(',')}${room}`;
       const old = drawn.get(match.id);
       if (old && old.sig === sig) {
         // Same formula, same cells, same plan: show it again if a repaint had hidden it.
         if (old.stale) for (const n of old.nodes) n.style.visibility = '';
-        next.set(match.id, { ...old, rows: rowsOf(match), stale: false });
+        next.set(match.id, { ...old, rows: rowsOf(old.rowList), stale: false });
         continue;
       }
       if (old) for (const n of old.nodes) n.remove();
-      let nodes = null;
-      if (plan !== 'mark') nodes = rendered(match, plan, cw, ch, fontPx, theme);
-      if (!nodes) {
-        nodes = marks(match, cw, ch);
-        for (const n of nodes) layer.appendChild(n);
+      let drawing = plan !== 'mark' ? rendered(match, plan, cw, ch, fontPx, theme, area) : null;
+      if (!drawing) {
+        drawing = { nodes: marks(match, cw, ch), rows: match.segments.map((s) => s.row), rects: null };
+        for (const n of drawing.nodes) layer.appendChild(n);
       }
-      const rects = match.segments.map((s) => ({
+      const rects = drawing.rects ?? match.segments.map((s) => ({
         x0: s.col0 * cw, y0: s.row * ch, x1: (s.col1 + 1) * cw, y1: (s.row + 1) * ch,
       }));
-      next.set(match.id, { match, sig, nodes, rects, rows: rowsOf(match), stale: false });
+      next.set(match.id, {
+        match, sig, nodes: drawing.nodes, rects, rowList: drawing.rows, rows: rowsOf(drawing.rows), stale: false,
+      });
     }
     for (const [id, entry] of drawn) {
       if (!next.has(id)) for (const n of entry.nodes) n.remove();

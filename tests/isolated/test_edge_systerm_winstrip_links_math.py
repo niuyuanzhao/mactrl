@@ -555,6 +555,78 @@ def _expected_box(state, text):
     return col * state["cw"], row * state["ch"], len(text) * state["cw"]
 
 
+# Display blocks as Claude Code 2.1.337 draws `\[ ... \]` (measured): the brackets lose their backslash,
+# a lone `=` line is taken for a heading underline and leaves a blank row, and two `}_{` in one block
+# pair up as emphasis and vanish.
+_DISPLAY_SCREEN = (
+    "  然后定义模型对反证的响应：\n"
+    "\n"
+    "  [\n"
+    "  \\Delta_{\\mathrm{evidence}}\n"
+    "\n"
+    "  s(B,Y_A)-s(A,Y_A)\n"
+    "  ]\n"
+    "\n"
+    "  也就是说：保持候选答案完全相同。\n"
+    "\n"
+    "  那么：\n"
+    "\n"
+    "  [\n"
+    "  \\underbrace{H(\\bar p)}_{\\text{混合分布的不确定性}}\n"
+    "\n"
+    "  \\underbrace{\\mathbb E_S[H(p_S)]}{\\text{单次预测内部的不确定性}}\n"
+    "  +\n"
+    "  \\underbrace{I(Y;S)}{\\text{预测对等价表达的依赖}}\n"
+    "  ]\n"
+    "\n"
+    "  右边最后一项也就是广义 Jensen–Shannon divergence。\n"
+)
+_DISPLAY_SOURCE = (
+    "然后定义模型对反证的响应：\n\n\\[\n\\Delta_{\\mathrm{evidence}}\n=\ns(B,Y_A)-s(A,Y_A)\n\\]\n\n"
+    "也就是说：保持候选答案完全相同。\n\n那么：\n\n"
+    "\\[\n\\underbrace{H(\\bar p)}_{\\text{混合分布的不确定性}}\n=\n"
+    "\\underbrace{\\mathbb E_S[H(p_S)]}_{\\text{单次预测内部的不确定性}}\n+\n"
+    "\\underbrace{I(Y;S)}_{\\text{预测对等价表达的依赖}}\n\\]\n\n"
+    "右边最后一项也就是广义 Jensen–Shannon divergence。"
+)
+
+
+def test_edge_term_math_inplace_display_blocks_cover_every_row(edge_workspace):
+    with edge_workspace() as ws:
+        page = _open(ws)
+        page.route("**/api/term/math", lambda route: route.fulfill(
+            status=200, content_type="application/json",
+            body=json.dumps({"session": True, "sid": "fixture", "stamp": "st-d", "unchanged": False,
+                             "messages": [_DISPLAY_SOURCE]})))
+        fixture = ws.root / "display-math.txt"
+        fixture.write_text(_DISPLAY_SCREEN, encoding="utf-8")
+        _shell_command(page, _MAIN, f"/bin/cat {shlex.quote(str(fixture))}")
+        _screen_has(page, "Jensen–Shannon divergence")
+        page.wait_for_function("() => document.querySelectorAll('.ws-math-layer .is-display').length === 2"
+                               " && !document.querySelector('.ws-math-layer .ws-math-mark')", timeout=8000)
+        state = page.evaluate(_OVERLAY_BOXES)
+        cols = page.evaluate("window.__suiteTerms.main.cols")
+        covers = sorted((b for b in state["boxes"] if " is-display" in b["cls"]), key=lambda b: b["top"])
+        assert all(b["katex"] and not b["error"] for b in covers), covers
+        lines = state["lines"]
+        # Each block's cover starts on its `[` row and reaches at least its `]` row (blank rows inside
+        # included), from the bracket's column out to the right edge, at a readable scale.
+        opens = [i for i, line in enumerate(lines) if line.strip() == "["]
+        closes = [i for i, line in enumerate(lines) if line.strip() == "]"]
+        assert len(opens) == len(closes) == 2, lines
+        for box, first, last in zip(covers, opens, closes):
+            col = lines[first].index("[")
+            assert box["top"] <= first * state["ch"] + 0.5, (box, first)
+            assert box["top"] + box["height"] >= (last + 1) * state["ch"] - 0.5, (box, last)
+            assert abs(box["left"] - col * state["cw"]) < 0.5, box
+            assert abs(box["width"] - (cols - col) * state["cw"]) < 0.5, box
+            scale = float(re.search(r"scale\(([\d.]+)\)", box["transform"]).group(1))
+            assert scale >= 0.8, box
+        # Nothing outside the blocks is covered: the prose rows between them stay visible.
+        prose = next(i for i, line in enumerate(lines) if "也就是说" in line)
+        assert all(not (b["top"] <= prose * state["ch"] < b["top"] + b["height"]) for b in covers), covers
+
+
 def test_edge_term_math_inplace_overlay_renders_from_session_source(edge_workspace):
     from playwright.sync_api import expect
 

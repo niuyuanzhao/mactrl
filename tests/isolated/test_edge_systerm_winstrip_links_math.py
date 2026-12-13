@@ -604,6 +604,57 @@ def test_edge_term_math_inplace_display_blocks_cover_every_row(edge_workspace):
         assert all(not (b["top"] <= prose * state["ch"] < b["top"] + b["height"]) for b in covers), covers
 
 
+_SETTLED = """() => document.fonts.status === 'loaded'
+    && document.querySelectorAll('.ws-math-layer .is-display').length === 2
+    && [...document.querySelectorAll('.ws-math-layer .is-display .ws-math-inplace-body')]
+        .every((b) => parseFloat(b.style.left) >= b.getBoundingClientRect().width / 2 - 1)"""
+
+
+def test_edge_term_math_inplace_scroll_moves_drawings_without_hiding_them(edge_workspace):
+    with edge_workspace() as ws:
+        page = _open(ws)
+        page.route("**/api/term/math", lambda route: route.fulfill(
+            status=200, content_type="application/json",
+            body=json.dumps({"session": True, "sid": "fixture", "stamp": "st-s", "unchanged": False,
+                             "messages": [_DISPLAY_SOURCE]})))
+        fixture = ws.root / "display-math.txt"
+        fixture.write_text(_DISPLAY_SCREEN, encoding="utf-8")
+        # A full screen, the answer at its bottom: more output scrolls it up row by row.
+        _shell_command(page, _MAIN, f"clear; seq 1 300; /bin/cat {shlex.quote(str(fixture))}")
+        _screen_has(page, "Jensen–Shannon divergence")
+        page.wait_for_function(_SETTLED, timeout=8000)
+        page.wait_for_timeout(400)
+        before = page.evaluate("""() => {
+            window.__covers = [...document.querySelectorAll('.ws-math-layer .is-display')];
+            window.__hidden = 0;
+            window.__watch = new MutationObserver((records) => {
+                for (const r of records) if (r.target.style.visibility === 'hidden') window.__hidden += 1;
+            });
+            for (const c of window.__covers) window.__watch.observe(c, { attributes: true, attributeFilter: ['style'] });
+            const term = window.__suiteTerms.main;
+            const ch = term.element.querySelector('.xterm-screen').getBoundingClientRect().height / term.rows;
+            return { tops: window.__covers.map((c) => parseFloat(c.style.top)), lefts: window.__covers.map((c) =>
+                c.querySelector('.ws-math-inplace-body').style.left), ch };
+        }""")
+        _shell_command(page, _MAIN, "printf 'one\\ntwo\\nthree\\nSCROLL_%s\\n' DONE")
+        _screen_has(page, "SCROLL_DONE")
+        page.wait_for_timeout(2000)  # past the settle and the trailing re-anchor
+        after = page.evaluate("""() => ({
+            connected: window.__covers.map((c) => c.isConnected),
+            current: [...document.querySelectorAll('.ws-math-layer .is-display')].every((c, i) => c === window.__covers[i]),
+            tops: window.__covers.map((c) => parseFloat(c.style.top)),
+            lefts: window.__covers.map((c) => c.querySelector('.ws-math-inplace-body').style.left),
+            hidden: window.__hidden,
+        })""")
+        # The same two drawings, moved up by the same whole number of rows, never hidden on the way, and
+        # still on the same axis.
+        assert after["connected"] == [True, True] and after["current"], after
+        moved = [(b - a) / before["ch"] for a, b in zip(before["tops"], after["tops"])]
+        assert moved[0] == moved[1] and moved[0] <= -4 and abs(moved[0] - round(moved[0])) < 0.01, (before, after)
+        assert after["hidden"] == 0, after
+        assert after["lefts"] == before["lefts"], (before, after)
+
+
 def test_edge_term_math_inplace_overlay_renders_from_session_source(edge_workspace):
     from playwright.sync_api import expect
 

@@ -13,8 +13,10 @@
 // left-aligned in its cells at scale >= 0.75, a wrapped one in its widest row piece with the other
 // pieces blanked; a display formula covers every row from its first to its last one (blank rows
 // Markdown put in between included), out to the right edge and into the blank row above and below
-// when it is taller, grows up to 2x to fill its rows, at scale >= 0.8, and is centred on the
-// horizontal centre of mass of the text around it rather than the whole width. Covers take the cell's own colours, so diff and highlight
+// when it is taller, grows up to 2x to fill its rows, at scale >= 0.8, and is centred on the text
+// axis: the centre of mass of all the text seen in the session, one value for every formula. Drawings
+// are kept and moved, never typeset again: a scroll moves them with the text in the same frame, and
+// the next re-anchor only repositions them. Covers take the cell's own colours, so diff and highlight
 // backgrounds stay intact. With a fine pointer, hovering a located formula opens a card with the full
 // rendering and a copy button.
 import { screenIndex, locateFormulas } from './math-locate.js';
@@ -43,8 +45,10 @@ const DISPLAY_MIN_SCALE = 0.8;
 // KaTeX size (scriptscript, 0.5 em, as in an underbrace label's subscript) is as large as the text.
 const DISPLAY_MAX_SCALE = 2;
 const CARD_FONT_PX = 18;
-const MASS_SIGMA = 8; // rows: how fast the pull of text falls off with its distance from a display block
-const MASS_REACH = 24; // rows looked at on each side (three sigma)
+const AXIS_ROWS_MAX = 4000; // distinct text rows remembered for one session's text axis
+const AXIS_STEP = 0.5; // columns: the axis moves in half-column steps...
+const AXIS_HOLD = 1; // ...and only once the estimate is a whole column away
+const INPUT_ROWS = 10; // the input box is looked for this far up from the bottom
 const CACHE_MAX = 300;
 const ANSI_KEYS = Object.freeze([
   'black', 'red', 'green', 'yellow', 'blue', 'magenta', 'cyan', 'white',
@@ -115,8 +119,12 @@ export function createMathOverlay({
   let forceFetch = false;
   let lastFetch = -Infinity;
   let source = { stamp: '', messages: [] };
-  let drawn = new Map(); // id -> { match, sig, nodes, rects, rowList, rows (row -> text), stale }
+  // id -> { ident, plan, shape, match, nodes, cover?, body?, size?, blanks?, marks?, rects,
+  //        rows (row -> text it covers), stale, noFit? }
+  let drawn = new Map();
   let geometryKey = '';
+  let cell = { cw: 0, ch: 0 }; // the cell size of the last paint, for moving drawings between paints
+  let axis = { sid: '', cols: 0, rows: new Map(), sum: 0, ink: 0, value: null };
   const sizes = new Map(); // natural size per (display, font, tex); null when it does not parse
   const templates = new Map(); // typeset body per (display, font, tex), cloned instead of re-typesetting
   let card = null;
@@ -149,7 +157,7 @@ export function createMathOverlay({
   }
 
   function clearDrawn() {
-    for (const entry of drawn.values()) for (const n of entry.nodes) n.remove();
+    for (const entry of drawn.values()) for (const n of entry.nodes ?? []) n.remove();
     drawn = new Map();
   }
 
@@ -214,7 +222,11 @@ export function createMathOverlay({
     if (reply.session === false) {
       source = { stamp: '', messages: [] };
     } else if (!reply.unchanged && Array.isArray(reply.messages)) {
-      source = { stamp: typeof reply.stamp === 'string' ? reply.stamp : '', messages: reply.messages };
+      source = {
+        stamp: typeof reply.stamp === 'string' ? reply.stamp : '',
+        sid: typeof reply.sid === 'string' ? reply.sid : '',
+        messages: reply.messages,
+      };
     }
   }
 
@@ -243,17 +255,20 @@ export function createMathOverlay({
     return { bg, fg };
   }
 
-  function box(cls, x, y, w, h) {
-    const el = node('div', cls);
+  function place(el, x, y, w, h) {
     el.style.left = `${x}px`;
     el.style.top = `${y}px`;
     el.style.width = `${w}px`;
     el.style.height = `${h}px`;
-    return el;
   }
 
-  function marks(match, cw, ch) {
-    return match.segments.map((s) => box('ws-math-mark', s.col0 * cw, s.row * ch, (s.col1 - s.col0 + 1) * cw, ch));
+  function dropNodes(d) {
+    for (const n of d.nodes ?? []) n.remove();
+    d.nodes = [];
+  }
+
+  function segmentRects(segs, cw, ch) {
+    return segs.map((s) => ({ x0: s.col0 * cw, y0: s.row * ch, x1: (s.col1 + 1) * cw, y1: (s.row + 1) * ch }));
   }
 
   // The typeset body for one formula: a clone of an earlier rendering, or a fresh one. Null when it
@@ -276,14 +291,17 @@ export function createMathOverlay({
     return body;
   }
 
+  // Off-screen rows count as blank: a block scrolled to the edge keeps its size and runs off the
+  // screen instead of shrinking.
   function rowBlank(row) {
-    return row >= 0 && row < (term.rows ?? 0) && !rowText(row).trim();
+    if (row < 0 || row >= (term.rows ?? 0)) return true;
+    return !rowText(row).trim();
   }
 
   // The ink of one row: the sum of its printed cells' centre columns and how many cells that is (a
   // wide character weighs two; drawing glyphs weigh nothing). Null when the row has no text (blank, a
   // table border); { frame: true } for a horizontal rule across at least half the width (the input
-  // box frame, a Markdown rule), past which the text no longer belongs with the block.
+  // box frame, a Markdown rule).
   function rowInk(row) {
     const buffer = term.buffer?.active;
     const line = buffer?.getLine?.((buffer.viewportY ?? 0) + row);
@@ -298,7 +316,7 @@ export function createMathOverlay({
       if (!ch || /\s/.test(ch[0])) continue;
       if (isScreenFiller(ch[0])) {
         drawing += 1;
-        if (ch[0] === '\u2500') rule += 1;
+        if (ch[0] === '─') rule += 1;
         continue;
       }
       const width = Math.max(1, cell.getWidth?.() ?? 1);
@@ -309,41 +327,52 @@ export function createMathOverlay({
     return ink ? { sum, ink } : null;
   }
 
-  // The horizontal centre of mass of the text around a display block, in columns: every printed cell
-  // of the rows up to MASS_REACH above and below it, each row weighted by a Gaussian of its distance
-  // from the block, skipping rows display formulas cover and stopping at a frame. Both edges of every
-  // line count: full lines centre the formula on the text column, a short paragraph on a wide screen
-  // keeps it under the paragraph, an indented list pulls it right. Null when there is no text around.
-  function massCentre(top, bottom, covered, inks) {
-    let sum = 0;
-    let weight = 0;
-    for (const [from, step] of [[top - 1, -1], [bottom + 1, 1]]) {
-      for (let d = 1; d <= MASS_REACH; d++) {
-        const r = from + step * (d - 1);
-        if (r < 0 || r >= (term.rows ?? 0)) break;
-        if (covered.has(r)) continue;
-        if (!inks.has(r)) inks.set(r, rowInk(r));
-        const ink = inks.get(r);
-        if (ink?.frame) break;
-        if (!ink) continue;
-        const w = Math.exp(-(d * d) / (2 * MASS_SIGMA * MASS_SIGMA));
-        sum += w * ink.sum;
-        weight += w * ink.ink;
+  // Where the conversation ends: at the input box (the topmost frame among the last rows of the
+  // screen), or the bottom of the screen when there is none.
+  function contentEnd(inkOf) {
+    const rows = term.rows ?? 0;
+    let end = rows;
+    for (let r = rows - 1; r >= Math.max(0, rows - INPUT_ROWS); r--) if (inkOf(r)?.frame) end = r;
+    return end;
+  }
+
+  // The text axis every display formula is centred on: the horizontal centre of mass of all the
+  // distinct text rows seen in this session at this width, each counted once however often it is
+  // drawn, rows under display formulas (raw TeX) and the input box left out. It is one value for the
+  // whole screen, and a streaming estimate over every screen seen, so scrolling does not move it; it
+  // moves in half-column steps and only once the estimate is a whole column away.
+  function updateAxis(covered, inkOf) {
+    const sid = typeof source.sid === 'string' ? source.sid : '';
+    if (axis.sid !== sid || axis.cols !== term.cols) axis = { sid, cols: term.cols, rows: new Map(), sum: 0, ink: 0, value: null };
+    const end = contentEnd(inkOf);
+    for (let r = 0; r < end; r++) {
+      if (covered.has(r)) continue;
+      const ink = inkOf(r);
+      if (!ink || ink.frame) continue;
+      const text = rowText(r);
+      if (axis.rows.has(text)) continue;
+      if (axis.rows.size >= AXIS_ROWS_MAX) {
+        const [oldest, gone] = axis.rows.entries().next().value;
+        axis.rows.delete(oldest);
+        axis.sum -= gone.sum;
+        axis.ink -= gone.ink;
       }
+      axis.rows.set(text, ink);
+      axis.sum += ink.sum;
+      axis.ink += ink.ink;
     }
-    return weight > 0 ? sum / weight : null;
+    if (!(axis.ink > 0)) return;
+    const estimate = Math.round(axis.sum / axis.ink / AXIS_STEP) * AXIS_STEP;
+    if (axis.value === null || Math.abs(estimate - axis.value) >= AXIS_HOLD) axis.value = estimate;
   }
 
   // The rows a display formula may cover: every row from its first to its last one (Markdown puts
   // blank rows inside a block, after a line it took for a heading underline), plus the blank row
-  // above and below, used only when the formula is taller than its own rows; and the centre of mass
-  // of the text around it, where it is centred.
-  function displayArea(match, covered, inks) {
+  // above and below, used only when the formula is taller than its own rows.
+  function displayArea(match) {
     const top = match.segments[0].row;
     const bottom = match.segments[match.segments.length - 1].row;
-    return {
-      top, bottom, above: rowBlank(top - 1), below: rowBlank(bottom + 1), centre: massCentre(top, bottom, covered, inks),
-    };
+    return { top, bottom, above: rowBlank(top - 1), below: rowBlank(bottom + 1) };
   }
 
   function rowRange(top, bottom) {
@@ -352,96 +381,186 @@ export function createMathOverlay({
     return rows;
   }
 
-  // Typeset into covering boxes and keep them only when the formula parses and fits at the minimum
-  // scale. An inline formula sits left-aligned in its row piece (a wrapped one in its widest piece,
-  // the other pieces blanked); a display formula covers its area, whose rows are its own, out to the
-  // right edge, and is centred on the text's centre of mass, moved only as far as it needs to stay
-  // inside (never left of its own column). Returns the nodes, the rows they cover and the box.
-  function rendered(match, plan, cw, ch, fontPx, theme, area) {
-    const segs = match.segments;
-    const display = plan === 'render-display';
-    let x;
-    let y;
-    let w;
-    let h;
-    let top = segs[0].row;
-    let bottom = top;
-    let host = segs[0];
-    let col0 = segs[0].col0;
-    if (display) {
-      col0 = Math.min(...segs.map((s) => s.col0));
-      ({ top, bottom } = area);
-      [x, y, w, h] = [col0 * cw, top * ch, Math.max(1, term.cols - col0) * cw, (bottom - top + 1) * ch];
-    } else {
-      host = segs.reduce((a, b) => (b.col1 - b.col0 > a.col1 - a.col0 ? b : a));
-      [x, y, w, h] = [host.col0 * cw, host.row * ch, (host.col1 - host.col0 + 1) * cw, ch];
-    }
-    const key = `${display ? 'D' : 'I'}|${fontPx}|${match.item.tex}`;
-    let size = sizes.get(key);
-    if (size === null) return null;
-    const body = typesetBody(key, match.item.tex, display, fontPx);
-    if (!body) return null;
-    const colors = colorsAt(host.row, host.col0, theme);
-    const cover = box(display ? 'ws-math-inplace is-display' : 'ws-math-inplace', x, y, w, h);
-    cover.style.background = colors.bg;
-    cover.style.color = colors.fg;
-    cover.appendChild(body);
-    if (!size) {
-      // Measure once per formula (a forced layout), not on every re-anchor while output scrolls.
-      // Measure the shrink-to-fit body, not `.katex-html`: that inline span only reports one line
-      // box, while the body's height includes KaTeX's struts (fractions, sub/superscripts, matrices).
-      cover.style.visibility = 'hidden';
-      layer.appendChild(cover);
-      const r = body.getBoundingClientRect();
-      size = { w: r.width, h: r.height };
-      if (size.w > 0 && size.h > 0) remember(sizes, key, size);
-    }
-    if (display && size.h > h) {
-      // Taller than its rows: borrow the blank row above and below.
-      if (area.above) top -= 1;
-      if (area.below) bottom += 1;
-      [y, h] = [top * ch, (bottom - top + 1) * ch];
-      cover.style.top = `${y}px`;
-      cover.style.height = `${h}px`;
-    }
-    const scale = fitScale(w, h, size.w, size.h, display ? DISPLAY_MAX_SCALE : 1);
-    if (scale < (display ? DISPLAY_MIN_SCALE : INLINE_MIN_SCALE)) {
-      cover.remove();
-      return null;
-    }
-    if (display) {
-      const half = (size.w * scale) / 2;
-      const centre = area.centre === null ? w / 2 : area.centre * cw - x;
-      body.style.left = `${Math.min(Math.max(centre, half), w - half)}px`;
-      body.style.transform = `translate(-50%, -50%) scale(${scale})`;
-    } else {
-      body.style.left = '0';
-      body.style.transformOrigin = 'left center';
-      body.style.transform = `translateY(-50%) scale(${scale})`;
-    }
-    cover.style.visibility = '';
-    if (cover.parentNode !== layer) layer.appendChild(cover);
-    const nodes = [cover];
-    for (const s of segs) {
-      if (display || s === host) continue;
-      const blank = box('ws-math-inplace is-blank', s.col0 * cw, s.row * ch, (s.col1 - s.col0 + 1) * cw, ch);
-      const c = colorsAt(s.row, s.col0, theme);
-      blank.style.background = c.bg;
-      layer.appendChild(blank);
-      nodes.push(blank);
-    }
-    const rows = display ? rowRange(top, bottom) : segs.map((s) => s.row);
-    return { nodes, rows, rects: display ? [{ x0: x, y0: y, x1: x + w, y1: y + h }] : null };
-  }
-
   function rowText(row) {
     const buffer = term.buffer?.active;
     return buffer?.getLine?.((buffer.viewportY ?? 0) + row)?.translateToString?.(true) ?? '';
   }
 
-  // The text of the rows a drawing covers, to hide it when a repaint changes any of them.
+  // The text of the rows a drawing covers: a repaint that changes them either moved the drawing
+  // (scrolling) or took its cells away.
   function rowsOf(rows) {
     return new Map(rows.map((r) => [r, rowText(r)]));
+  }
+
+  // A cover with the typeset body for a located formula, measured once per formula (a forced
+  // layout) on the shrink-to-fit body: `.katex-html` only reports one line box, while the body's
+  // height includes KaTeX's struts. Null when it does not parse or the typesetter is not ready.
+  function buildRendered(match, plan, fontPx) {
+    const display = plan === 'render-display';
+    const key = `${display ? 'D' : 'I'}|${fontPx}|${match.item.tex}`;
+    if (sizes.get(key) === null) return null;
+    const body = typesetBody(key, match.item.tex, display, fontPx);
+    if (!body) return null;
+    const cover = node('div', display ? 'ws-math-inplace is-display' : 'ws-math-inplace');
+    cover.appendChild(body);
+    cover.style.visibility = 'hidden';
+    layer.appendChild(cover);
+    let size = sizes.get(key);
+    if (!size) {
+      const r = body.getBoundingClientRect();
+      size = { w: r.width, h: r.height };
+      if (size.w > 0 && size.h > 0) remember(sizes, key, size);
+    }
+    return { cover, body, key, size, blanks: [], nodes: [cover] };
+  }
+
+  // The natural size of a drawing's body, measured again (without its scale) when the cache was
+  // cleared because KaTeX's fonts arrived.
+  function sizeOf(d) {
+    let size = sizes.get(d.key);
+    if (!size) {
+      const { left, transform } = d.body.style;
+      d.body.style.transform = '';
+      const r = d.body.getBoundingClientRect();
+      [d.body.style.left, d.body.style.transform] = [left, transform];
+      size = { w: r.width, h: r.height };
+      if (size.w > 0 && size.h > 0) remember(sizes, d.key, size);
+    }
+    d.size = size;
+    return size;
+  }
+
+  // Place a typeset formula for this match; false when it does not fit at its minimum scale. An
+  // inline formula sits left-aligned in its row piece (a wrapped one in its widest piece, the other
+  // pieces blanked); a display formula covers its area, whose rows are its own, out to the right
+  // edge, grown up to DISPLAY_MAX_SCALE to fill it and centred on the text axis, moved only as far
+  // as it needs to stay inside (never left of its own column).
+  function layoutRendered(d, match, plan, g) {
+    sizeOf(d);
+    const segs = match.segments;
+    const display = plan === 'render-display';
+    const { cw, ch } = g;
+    let host = segs[0];
+    let x;
+    let y;
+    let w;
+    let h;
+    let rows;
+    if (display) {
+      const area = displayArea(match);
+      let { top, bottom } = area;
+      const col0 = Math.min(...segs.map((s) => s.col0));
+      if (d.size.h > (bottom - top + 1) * ch) {
+        // Taller than its rows: borrow the blank row above and below.
+        if (area.above) top -= 1;
+        if (area.below) bottom += 1;
+      }
+      [x, y, w, h] = [col0 * cw, top * ch, Math.max(1, term.cols - col0) * cw, (bottom - top + 1) * ch];
+      rows = rowRange(top, bottom);
+    } else {
+      host = segs.reduce((a, b) => (b.col1 - b.col0 > a.col1 - a.col0 ? b : a));
+      [x, y, w, h] = [host.col0 * cw, host.row * ch, (host.col1 - host.col0 + 1) * cw, ch];
+      rows = segs.map((s) => s.row);
+    }
+    const scale = fitScale(w, h, d.size.w, d.size.h, display ? DISPLAY_MAX_SCALE : 1);
+    if (scale < (display ? DISPLAY_MIN_SCALE : INLINE_MIN_SCALE)) return false;
+    const colors = colorsAt(host.row, host.col0, g.theme);
+    place(d.cover, x, y, w, h);
+    d.cover.style.background = colors.bg;
+    d.cover.style.color = colors.fg;
+    if (display) {
+      const half = (d.size.w * scale) / 2;
+      const centre = g.axis === null ? w / 2 : g.axis * cw - x;
+      d.body.style.left = `${Math.min(Math.max(centre, half), w - half)}px`;
+      d.body.style.transform = `translate(-50%, -50%) scale(${scale})`;
+    } else {
+      d.body.style.left = '0';
+      d.body.style.transformOrigin = 'left center';
+      d.body.style.transform = `translateY(-50%) scale(${scale})`;
+    }
+    const others = display ? [] : segs.filter((s) => s !== host);
+    while (d.blanks.length > others.length) d.blanks.pop().remove();
+    others.forEach((s, i) => {
+      if (!d.blanks[i]) {
+        d.blanks[i] = node('div', 'ws-math-inplace is-blank');
+        layer.appendChild(d.blanks[i]);
+      }
+      place(d.blanks[i], s.col0 * cw, s.row * ch, (s.col1 - s.col0 + 1) * cw, ch);
+      d.blanks[i].style.background = colorsAt(s.row, s.col0, g.theme).bg;
+      d.blanks[i].style.visibility = '';
+    });
+    d.cover.style.visibility = '';
+    d.nodes = [d.cover, ...d.blanks];
+    d.rows = rowsOf(rows);
+    d.rects = display ? [{ x0: x, y0: y, x1: x + w, y1: y + h }] : segmentRects(segs, cw, ch);
+    return true;
+  }
+
+  // Underline the located cells (a formula that does not fit, or is not typeset yet).
+  function layoutMarks(d, match, g) {
+    const segs = match.segments;
+    d.marks ??= [];
+    while (d.marks.length > segs.length) d.marks.pop().remove();
+    segs.forEach((s, i) => {
+      if (!d.marks[i]) {
+        d.marks[i] = node('div', 'ws-math-mark');
+        layer.appendChild(d.marks[i]);
+      }
+      place(d.marks[i], s.col0 * g.cw, s.row * g.ch, (s.col1 - s.col0 + 1) * g.cw, g.ch);
+      d.marks[i].style.visibility = '';
+    });
+    d.nodes = d.marks.slice();
+    d.rows = rowsOf(segs.map((s) => s.row));
+    d.rects = segmentRects(segs, g.cw, g.ch);
+  }
+
+  const identOf = (match) => `${match.item.display ? 'D' : 'I'}|${match.item.source}`;
+  const shapeOf = (match) => match.segments.map((s) => `${s.row - match.segments[0].row}:${s.col1 - s.col0}`).join(',');
+  const firstRow = (d) => Math.min(...d.rows.keys());
+
+  // Draw one located formula, reusing the drawing it had (moved, recoloured, re-centred) instead of
+  // typesetting it again: a drawing is rebuilt only when its plan or its shape (a different wrap)
+  // changed, or it turns from underline to typeset.
+  function drawMatch(match, plan, g, reuse) {
+    const same = reuse && reuse.plan === plan && (plan === 'render-display' || reuse.shape === shapeOf(match));
+    let d = same ? reuse : null;
+    if (reuse && !same) dropNodes(reuse);
+    if (plan !== 'mark') {
+      if (d?.cover) {
+        if (layoutRendered(d, match, plan, g)) return d;
+        dropNodes(d);
+        d = { noFit: true };
+      } else if (!d?.noFit) {
+        const built = buildRendered(match, plan, g.fontPx);
+        if (built && layoutRendered(built, match, plan, g)) {
+          if (d) dropNodes(d);
+          return Object.assign(built, { id: d?.id });
+        }
+        if (built) {
+          dropNodes(built);
+          d = Object.assign(d ?? {}, { noFit: true });
+        }
+      }
+    } else if (d?.cover) {
+      dropNodes(d);
+      d = null;
+    }
+    d ??= {};
+    layoutMarks(d, match, g);
+    return d;
+  }
+
+  // A drawing the locator did not find again (its message's prose scrolled away, or part of the
+  // block did) stays while every one of its rows still on screen holds the text it covered.
+  function stillThere(d) {
+    const rows = term.rows ?? 0;
+    let seen = 0;
+    for (const [r, text] of d.rows) {
+      if (r < 0 || r >= rows) continue;
+      if (rowText(r) !== text) return false;
+      if (text.trim()) seen += 1;
+    }
+    return seen > 0;
   }
 
   function paint(matches) {
@@ -455,42 +574,54 @@ export function createMathOverlay({
       clearDrawn();
       geometryKey = geo;
     }
-    const theme = themeColors();
-    const next = new Map();
-    // Rows display formulas cover hold raw TeX, not text that sets where a neighbour is centred.
+    cell = { cw, ch };
+    // Rows display formulas cover hold raw TeX, not text that sets the axis.
     const covered = new Set();
-    const inks = new Map();
     for (const match of matches) {
       if (planMatch(match) !== 'render-display') continue;
       for (let r = match.segments[0].row; r <= match.segments[match.segments.length - 1].row; r++) covered.add(r);
     }
+    const inks = new Map();
+    updateAxis(covered, (r) => {
+      if (!inks.has(r)) inks.set(r, rowInk(r));
+      return inks.get(r);
+    });
+    const g = { cw, ch, fontPx, theme: themeColors(), axis: axis.value };
+    const pool = new Map();
+    for (const d of drawn.values()) {
+      const list = pool.get(d.ident) ?? [];
+      list.push(d);
+      pool.set(d.ident, list);
+    }
+    const fresh = [];
     for (const match of matches) {
       const plan = planMatch(match);
-      const area = plan === 'render-display' ? displayArea(match, covered, inks) : null;
-      const room = area ? `|${area.above ? 1 : 0}${area.below ? 1 : 0}|${area.centre?.toFixed(2) ?? '-'}` : '';
-      const sig = `${plan}|${match.segments.map((s) => `${s.row}:${s.col0}-${s.col1}`).join(',')}${room}`;
-      const old = drawn.get(match.id);
-      if (old && old.sig === sig) {
-        // Same formula, same cells, same plan: show it again if a repaint had hidden it.
-        if (old.stale) for (const n of old.nodes) n.style.visibility = '';
-        next.set(match.id, { ...old, rows: rowsOf(old.rowList), stale: false });
-        continue;
+      const ident = identOf(match);
+      const list = pool.get(ident) ?? [];
+      let best = -1;
+      for (let i = 0; i < list.length; i++) {
+        if (best < 0 || Math.abs(firstRow(list[i]) - match.segments[0].row) < Math.abs(firstRow(list[best]) - match.segments[0].row)) best = i;
       }
-      if (old) for (const n of old.nodes) n.remove();
-      let drawing = plan !== 'mark' ? rendered(match, plan, cw, ch, fontPx, theme, area) : null;
-      if (!drawing) {
-        drawing = { nodes: marks(match, cw, ch), rows: match.segments.map((s) => s.row), rects: null };
-        for (const n of drawing.nodes) layer.appendChild(n);
-      }
-      const rects = drawing.rects ?? match.segments.map((s) => ({
-        x0: s.col0 * cw, y0: s.row * ch, x1: (s.col1 + 1) * cw, y1: (s.row + 1) * ch,
-      }));
-      next.set(match.id, {
-        match, sig, nodes: drawing.nodes, rects, rowList: drawing.rows, rows: rowsOf(drawing.rows), stale: false,
-      });
+      const reuse = best >= 0 ? list.splice(best, 1)[0] : null;
+      const d = drawMatch(match, plan, g, reuse);
+      Object.assign(d, { ident, plan, shape: shapeOf(match), match, stale: false });
+      fresh.push(d);
     }
-    for (const [id, entry] of drawn) {
-      if (!next.has(id)) for (const n of entry.nodes) n.remove();
+    for (const list of pool.values()) {
+      for (const d of list) {
+        if (!d.stale && stillThere(d)) fresh.push(d);
+        else dropNodes(d);
+      }
+    }
+    // Ids follow the formula, not the drawing: a rebuild (new fonts, the typesetter arriving) keeps
+    // them, so an open hover card survives it.
+    const next = new Map(fresh.filter((d) => d.id).map((d) => [d.id, d]));
+    for (const d of fresh) {
+      if (d.id) continue;
+      let k = 0;
+      while (next.has(`${d.ident}#${k}`)) k += 1;
+      d.id = `${d.ident}#${k}`;
+      next.set(d.id, d);
     }
     drawn = next;
     if (hoverId && !drawn.has(hoverId)) hideCard();
@@ -542,25 +673,84 @@ export function createMathOverlay({
     }
   }
 
-  // A repaint that changes the text under a drawn formula hides it until the next re-anchor; cursor
-  // blinks and selection repaints leave the text alone and keep it.
-  function onRender(range) {
-    if (disposed || !drawn.size) return;
-    const start = Number.isInteger(range?.start) ? range.start : 0;
-    const end = Number.isInteger(range?.end) ? range.end : (term.rows ?? 0) - 1;
-    let changed = false;
-    for (const [id, entry] of drawn) {
-      if (entry.stale) continue;
-      for (const [row, text] of entry.rows) {
-        if (row >= start && row <= end && rowText(row) !== text) {
-          entry.stale = true;
+  // How far a drawing's rows moved: the smallest shift (rows) under which every row it covered that
+  // is still on screen shows the same text again, with at least one non-blank row among them; null
+  // when no shift explains the screen. `where` maps a row text to the rows that show it now.
+  function shiftOf(d, textAt, where, rows, allowZero) {
+    const candidates = new Set();
+    for (const [r, text] of d.rows) {
+      if (!text.trim()) continue;
+      for (const at of where().get(text) ?? []) candidates.add(at - r);
+    }
+    let best = null;
+    for (const k of candidates) {
+      if ((k === 0 && !allowZero) || (best !== null && Math.abs(k) >= Math.abs(best))) continue;
+      let seen = 0;
+      let fits = true;
+      for (const [r, text] of d.rows) {
+        const at = r + k;
+        if (at < 0 || at >= rows) continue;
+        if (textAt(at) !== text) {
+          fits = false;
           break;
         }
+        if (text.trim()) seen += 1;
       }
-      if (!entry.stale) continue;
-      for (const n of entry.nodes) n.style.visibility = 'hidden';
-      if (hoverId === id) hideCard();
+      if (fits && seen) best = k;
+    }
+    return best;
+  }
+
+  function shiftDrawing(d, k) {
+    const dy = k * cell.ch;
+    for (const n of d.nodes) n.style.top = `${parseFloat(n.style.top) + dy}px`;
+    d.rows = new Map([...d.rows].map(([r, text]) => [r + k, text]));
+    d.rects = d.rects.map((b) => ({ ...b, y0: b.y0 + dy, y1: b.y1 + dy }));
+    d.match = { ...d.match, segments: d.match.segments.map((s) => ({ ...s, row: s.row + k })) };
+  }
+
+  // A repaint that changes the text under a drawn formula: when the same text shows up some rows
+  // away (Claude Code or tmux scrolled), the drawing moves with it in the same frame; otherwise it
+  // hides until the next re-anchor. A hidden drawing whose text comes back (a frame drawn in two
+  // writes) shows again. Cursor blinks and selection repaints leave the text alone and keep it.
+  function onRender(range) {
+    if (disposed || !drawn.size) return;
+    const rows = term.rows ?? 0;
+    const start = Number.isInteger(range?.start) ? range.start : 0;
+    const end = Number.isInteger(range?.end) ? range.end : rows - 1;
+    let screen = null;
+    const textAt = (r) => (screen ??= Array.from({ length: rows }, (_, i) => rowText(i)))[r];
+    let index = null;
+    const where = () => {
+      if (index) return index;
+      index = new Map();
+      for (let r = 0; r < rows; r++) {
+        const list = index.get(textAt(r)) ?? [];
+        list.push(r);
+        index.set(textAt(r), list);
+      }
+      return index;
+    };
+    let changed = false;
+    for (const [id, d] of drawn) {
+      let touched = d.stale;
+      for (const [row, text] of d.rows) {
+        if (touched) break;
+        if (row >= start && row <= end && row >= 0 && row < rows && textAt(row) !== text) touched = true;
+      }
+      if (!touched) continue;
       changed = true;
+      const k = shiftOf(d, textAt, where, rows, d.stale);
+      if (k !== null) {
+        if (k) shiftDrawing(d, k);
+        if (d.stale) for (const n of d.nodes) n.style.visibility = '';
+        d.stale = false;
+        continue;
+      }
+      if (d.stale) continue;
+      d.stale = true;
+      for (const n of d.nodes) n.style.visibility = 'hidden';
+      if (hoverId === id) hideCard();
     }
     if (changed) onActivity();
   }
@@ -759,19 +949,19 @@ export function createMathOverlay({
   listen(doc, 'pointercancel', releasePress, { passive: true, capture: true });
   listen(doc, 'visibilitychange', onVisibility);
   listen(win, 'blur', releasePress);
-  // KaTeX fonts load on first use, so the first fit is measured in a fallback face: measure again.
+    // KaTeX fonts load on first use, so the first fit is measured in a fallback face: measure again,
+  // on the drawings already there.
   listen(doc?.fonts, 'loadingdone', () => {
     sizes.clear();
-    geometryKey = '';
+    for (const d of drawn.values()) d.noFit = false; // what did not fit in the fallback face may now
     schedule(SETTLE_MS);
   });
   onActivity();
 
   return {
-    /** Ask the transcript again and redraw everything (e.g. once the typesetter has loaded). */
+    /** Ask the transcript again and re-anchor now (e.g. once the typesetter has loaded). */
     refresh() {
       forceFetch = true;
-      geometryKey = '';
       schedule(0);
     },
     get matches() { return [...drawn.values()].map((e) => e.match); },

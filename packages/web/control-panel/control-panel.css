@@ -659,9 +659,14 @@
 }
 .cp-policy .pol-meta { margin-top: 8px; padding-top: 6px; border-top: 1px solid var(--cp-line); display: flex; flex-direction: column; gap: 2px; }
 .cp-policy .agy-safety-tele { margin: 0 0 10px; padding: 0 0 8px; border-top: 0; border-bottom: 1px solid var(--cp-line); }
-.cp-policy .agy-breaker-pill {
-  align-self: flex-start;
+.cp-policy .agy-breaker-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
   margin-bottom: 4px;
+}
+.cp-policy .agy-breaker-pill {
   padding: 3px 8px;
   border: 1px solid var(--cp-warn);
   border-radius: var(--ctl-r);
@@ -670,6 +675,15 @@
   font-size: 11px;
   font-weight: 600;
   overflow-wrap: anywhere;
+}
+.cp-policy .agy-breaker-row .btn-channel-clear {
+  min-height: 24px;
+  padding: 2px 9px;
+  border: 1px solid var(--cp-warn);
+  background: var(--cp-warn-bg);
+  color: var(--cp-warn);
+  font-size: 11px;
+  font-weight: 600;
 }
 .cp-policy .agy-verdicts { gap: 8px 12px; }
 .cp-policy .agy-verdicts label { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; cursor: pointer; }

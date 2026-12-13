@@ -13,6 +13,7 @@ __all__ = [
     "offload_runtime",
     "offload_turn",
     "prep_pool",
+    "safeguard_synthesis",
     "subagent",
     "trusted_remote",
     "yolonot",

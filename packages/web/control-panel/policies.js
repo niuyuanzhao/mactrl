@@ -64,6 +64,7 @@ export const POLICY_STRINGS = Object.freeze({
   agyNeedVerdict: '至少勾选一项监控判定类型 (verdicts)',
   agyReset: '重置',
   agyDefaults: '恢复默认值',
+  agyClearing: '解除中…',
   agyDirty: '有未保存修改',
   agyNumberLabel: (label, lo, hi) => `${label} (${lo}–${hi})`,
   agyNumberError: (label, lo, hi, whole) => `${label} 须为 ${lo}–${hi} 之间的${whole ? '整数' : '数值'}`,
@@ -191,6 +192,18 @@ export function createPoliciesPage(kit) {
     const data = await kit.postAction('/api/ucp/compaction', patch, btn);
     if (!data || disposed) return;
     pol.compSaved = data.sha256 || '';
+    if (shown) await load();
+  }
+
+  async function releaseBreaker(channel, btn) {
+    const data = await kit.postAction('/api/ucp/clear', { scope: 'channel', name: channel }, btn,
+      { busy: P.agyClearing, sliceAt: 36, failMs: 3500, holdDisabled: true });
+    if (!data || disposed) return;
+    if (data.ok === false) {
+      btn.disabled = false;
+      kit.notify(P.requestFailed(data.error || P.loadFailed));
+      return;
+    }
     if (shown) await load();
   }
 
@@ -416,7 +429,16 @@ export function createPoliciesPage(kit) {
     const channel = agy.channel || live?.channel || live?.runtime?.channel || '';
     if (channel && Object.hasOwn(agy.channel_breakers || {}, channel)) {
       const view = breakerPresentation(channel, agy.channel_breakers[channel]);
-      tele.appendChild(line('agy-breaker-pill', view.banner));
+      const row = el('div', 'agy-breaker-row');
+      row.appendChild(line('agy-breaker-pill', view.banner));
+      const btn = button(view.release, 'btn-channel-clear', view.title);
+      btn.addEventListener('click', async () => {
+        if (await kit.askInline(btn, view.confirm) && btn.isConnected !== false && !disposed) {
+          await releaseBreaker(channel, btn);
+        }
+      });
+      row.appendChild(btn);
+      tele.appendChild(row);
     }
     const file = live?.file;
     if (!live || live.available === false) {

@@ -201,7 +201,7 @@ def test_installer_cli_applies_everything_idempotently_and_cleans_opt_out_artifa
                                   "SubagentStop", "StopFailure", "PermissionRequest"}
     pre = [entry["hooks"][0]["command"] for entry in data["hooks"]["PreToolUse"]]
     assert len(pre) == 4 and not any("kill_guard_hook.py" in command for command in pre)
-    assert data["env"]["CLAUDE_CODE_AUTO_MODE_SERVER"] == "0" and data["worktree"] == {"bgIsolation": "none"}
+    assert data["env"]["CLAUDE_CODE_AUTO_MODE_SERVER"] == "1" and data["worktree"] == {"bgIsolation": "none"}
     assert data["enableArtifact"] is False and data["disableDeepLinkRegistration"] == "disable"
     assert not (home / ".local/bin/claude").exists() and not (versions / "2.1.300").exists()
     assert not (home / claude_setup.URL_HANDLER_APP).exists()

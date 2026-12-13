@@ -97,12 +97,33 @@ def headers_for_native_claude(headers: Mapping[str, str], *, channel: str) -> di
     return out
 
 
+_SAFEGUARD_REJECT_RE = re.compile(
+    r"\bsafeguards\b|dangerous[-_]tool[-_]use|evaluate[-_]safeguards|auto[-_]mode[-_]classifier|subagent[-_]review",
+    re.I,
+)
+
+
 def has_server_review(body: Mapping[str, Any], headers: Mapping[str, str]) -> bool:
-    """Recognize the Messages server-review envelope (beta token plus ``dangerous_tool_use`` safeguards)."""
-    betas = {b.strip() for b in (header_value(headers, "anthropic-beta") or "").split(",")}
+    """Recognize the Messages server-review envelope (``dangerous-tool-use-*`` beta plus ``safeguards``)."""
+    betas = {b.strip().lower() for b in (header_value(headers, "anthropic-beta") or "").split(",") if b.strip()}
     safeguards = body.get("safeguards")
-    return (SERVER_REVIEW_BETA in betas and isinstance(safeguards, list)
+    return (any(b.startswith("dangerous-tool-use-") for b in betas) and isinstance(safeguards, list)
             and any(isinstance(item, Mapping) and item.get("type") == "dangerous_tool_use" for item in safeguards))
+
+
+def is_safeguard_rejection(failure: Any) -> bool:
+    """True when an upstream rejected the server-review ``safeguards`` field or beta with HTTP 400."""
+    if getattr(failure, "http_status", 0) != 400 or getattr(failure, "streamed_content", False):
+        return False
+    message = str(getattr(failure, "message", "") or "")
+    if _SAFEGUARD_REJECT_RE.search(message):
+        return True
+    payload = getattr(failure, "payload", None)
+    if isinstance(payload, Mapping):
+        err = payload.get("error")
+        if isinstance(err, Mapping) and _SAFEGUARD_REJECT_RE.search(str(err.get("message") or "")):
+            return True
+    return False
 
 
 def strip_server_review(body: dict[str, Any], headers: dict[str, str]) -> tuple[dict[str, Any], dict[str, str], bool]:

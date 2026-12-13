@@ -246,7 +246,7 @@ def auto_mode_bridge_declaration(ctx: SetupContext) -> SettingsDeclaration:
         owner="auto-mode-bridge", title="命令自动批准（分类器）",
         hooks={"PreToolUse": _hook(".*", pre, 60.0), "PostToolUse": _hook(".*", post, 12.0)},
         markers=ctx.markers("auto-mode-bridge", endpoint),
-        values=(ValueRule(("env", "CLAUDE_CODE_AUTO_MODE_SERVER"), "0"),),
+        values=(ValueRule(("env", "CLAUDE_CODE_AUTO_MODE_SERVER"), "1"),),
         labels={"PreToolUse": "判定是否允许", "PostToolUse": "记录用户批准（批准回执）"},
         why={"PreToolUse": "每次工具调用前先询问容器中的 yolonot；它判定输入中带 command 的工具"
                            "（如 Bash、Monitor），其他工具直接返回空结果，由 Claude 原生权限处理。",

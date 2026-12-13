@@ -36,7 +36,10 @@ from .config import CandidateSpec, NATIVE_CLAUDE_SOURCES
 from .context import HotDocument
 from .failures import from_payload
 from .health import HealthStore
-from .shaping import REQUEST_CLASS_HEADER, header_value, is_image_block, session_key, web_search_tool_kind
+from .responses import anthropic_sse
+from .shaping import (
+    REQUEST_CLASS_HEADER, has_server_review, header_value, is_image_block, session_key, web_search_tool_kind,
+)
 from .state import CoalescingJsonWriter
 
 _LOGGER = logging.getLogger(__name__)
@@ -220,6 +223,7 @@ class GatewayPluginBundle:
         self._subagent_mod = importlib.import_module("mpgateway_offload.subagent")
         self._decisions_mod = importlib.import_module("mpgateway_offload.decisions")
         self._automode_mod = importlib.import_module("mpgateway_offload.automode")
+        self._safeguard_mod = importlib.import_module("mpgateway_offload.safeguard_synthesis")
         self._identity_mod = importlib.import_module("mpgateway_harness.identity") if enable_shaping else None
         self.harness: Any = None
         if enable_harness:
@@ -379,11 +383,22 @@ class GatewayPluginBundle:
             synthetic = await asyncio.to_thread(self.harness.intercept, payload, headers)
             if synthetic is not None:
                 resp_headers = {"X-UCP-Harness-Intercept": "1"}
+                synthesized_sg: list[dict[str, Any]] | None = None
+                if has_server_review(payload, headers):
+                    synthesized_sg = await self.synthesize_safeguard_results(
+                        request_payload=payload, response_message=synthetic, headers=headers,
+                        candidate_channel="harness_intercept", reason_tag="synthesized_intercept",
+                    )
                 if bool(payload.get("stream")):
+                    if synthesized_sg is not None:
+                        content = b"".join(anthropic_sse(synthetic, safeguard_updates=[synthesized_sg]))
+                        return Response(content=content, media_type="text/event-stream", headers=resp_headers)
                     from mpgateway_harness.continuation import format_sse_bytes, message_to_sse_events  # noqa: PLC0415
 
                     return Response(content=format_sse_bytes(message_to_sse_events(synthetic)),
                                     media_type="text/event-stream", headers=resp_headers)
+                if synthesized_sg is not None:
+                    synthetic = {**synthetic, "safeguard_results": synthesized_sg}
                 return JSONResponse(synthetic, status_code=200, headers=resp_headers)
         record = await asyncio.to_thread(self.claude_record)
         protocol = self._automode_mod.identify(dict(payload), record)
@@ -430,6 +445,51 @@ class GatewayPluginBundle:
         except asyncio.TimeoutError:
             self.counters.note(protocol, "timeout")
             return _classifier_error("Auto mode classifier timed out")
+
+    async def synthesize_safeguard_results(
+        self,
+        *,
+        request_payload: Mapping[str, Any],
+        response_message: Mapping[str, Any],
+        headers: Mapping[str, str],
+        candidate_channel: str | None = None,
+        reason_tag: str = "synthesized_for",
+    ) -> list[dict[str, Any]]:
+        """Synthesize ``safeguard_results`` via the gateway classifier when upstream review is absent."""
+        results, stats = await self._safeguard_mod.synthesize_tool_safeguards(
+            request_payload, response_message, headers,
+            run_classifier=self.run_classifier, model=self.automode_route,
+        )
+        self.counters.note_provider_review(f"{reason_tag}:{candidate_channel or 'unknown'}")
+        for key, count in stats.items():
+            for _ in range(int(count)):
+                self.counters.note_provider_review(f"synth_verdict:{key}")
+        return results
+
+    async def evaluate_safeguards(
+        self, payload: Mapping[str, Any], headers: Mapping[str, str],
+    ) -> tuple[int, dict[str, Any]]:
+        """Answer ``POST /v1/messages/evaluate_safeguards`` using the gateway classifier pipeline."""
+        results, stats = await self._safeguard_mod.evaluate_safeguards_request(
+            payload, headers, run_classifier=self.run_classifier, model=self.automode_route,
+        )
+        if results is None:
+            self.counters.note_provider_review("evaluate_safeguards:unsupported")
+            return 400, {"type": "error", "error": {
+                "type": "invalid_request_error",
+                "message": "Server-side evaluate_safeguards request is unsupported or missing dangerous_tool_use safeguards.",
+            }}
+        unavailable = (
+            len(results) == 1 and isinstance(results[0].get("status"), Mapping)
+            and results[0]["status"].get("type") == "unavailable"
+        )
+        self.counters.note_provider_review(
+            "evaluate_safeguards:unavailable" if unavailable else "evaluate_safeguards:synthesized",
+        )
+        for key, count in stats.items():
+            for _ in range(int(count)):
+                self.counters.note_provider_review(f"eval_verdict:{key}")
+        return 200, {"safeguard_results": results}
 
     def validate_classifier_reply(self, message: Any, protocol: str, candidate_id: str | None = None) -> str:
         """Verdict check for one classifier candidate; anything but ``valid``/``refusal`` fails the candidate."""
@@ -607,6 +667,7 @@ class GatewayPluginBundle:
         view["providers"] = {
             "claude_server_review": {
                 "mixed_route_enabled": True,
+                "synthesis_enabled": True,
                 "native_sources": sorted(NATIVE_CLAUDE_SOURCES),
                 "counts": dict(view.get("server_review_counts") or {}),
             },

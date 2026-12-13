@@ -781,6 +781,41 @@ test('sentinel card: live telemetry, SHA, candidate and guarded-channel-only bre
   page.close();
 });
 
+test('sentinel card: inline channel breaker release button clears guarded channel and reloads', async () => {
+  const body = cpAgyDoc();
+  const h = cpHarness(cpPolicyRoutes({
+    [`GET ${cpAgyPath}`]: { body },
+    'POST /api/ucp/clear': (req) => {
+      assert.deepEqual(req.body, { scope: 'channel', name: 'watched-channel' });
+      delete body.channel_breakers['watched-channel'];
+      return { body: { ok: true, cleared: [], released_channels: ['watched-channel'] } };
+    },
+  }));
+  const page = createPoliciesPage(h.kit);
+  h.doc.body.appendChild(page.root);
+  const card = () => cpByClass(page.root, 'agy-safety-policy-card')[0];
+  page.open();
+  await cpSettle();
+  const releaseBtn = cpByClass(card(), 'btn-channel-clear')[0];
+  assert.ok(releaseBtn, 'sentinel card must expose inline release button while channel is locked');
+  assert.equal(releaseBtn.textContent, '解除 watched-channel 渠道锁定');
+  releaseBtn.click();
+  await cpSettle();
+  cpButton(card(), '取消').click();
+  await cpSettle();
+  assert.equal(h.calls.filter((c) => c.method === 'POST').length, 0);
+  releaseBtn.click();
+  await cpSettle();
+  const askConfirm = cpButton(card(), '确定');
+  assert.ok(askConfirm, 'clicking release must ask inline confirmation');
+  askConfirm.click();
+  await cpSettle();
+  assert.equal(h.calls.filter((c) => c.method === 'POST' && c.url === '/api/ucp/clear').length, 1);
+  assert.equal(cpByClass(card(), 'agy-breaker-pill').length, 0);
+  assert.equal(cpByClass(card(), 'btn-channel-clear').length, 0);
+  page.close();
+});
+
 test('sentinel card: dirty form, numeric and verdict checks, restore defaults and partial save', async () => {
   const body = cpAgyDoc();
   const h = cpHarness(cpPolicyRoutes({

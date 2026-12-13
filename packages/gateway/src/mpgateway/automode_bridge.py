@@ -203,12 +203,16 @@ def build_automode_router(
         return await systemone_answer(request)
 
     @router.post("/v1/messages/evaluate_safeguards")
-    async def evaluate_safeguards() -> JSONResponse:
-        bundle.counters.note_provider_review("evaluate_safeguards:unsupported")
-        return JSONResponse({"type": "error", "error": {
-            "type": "invalid_request_error",
-            "message": "Server-side evaluate_safeguards is not supported by upstream CPA; fall back to local review.",
-        }}, status_code=400)
+    async def evaluate_safeguards(request: Request) -> JSONResponse:
+        try:
+            payload = await request.json()
+        except ValueError:
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+        headers: Mapping[str, str] = {k: v for k, v in request.headers.items() if k.lower() not in _DROP_HEADERS}
+        status, data = await bundle.evaluate_safeguards(payload, headers)
+        return JSONResponse(data, status_code=status)
 
     async def classifier_callback(request: Request) -> Response:
         try:

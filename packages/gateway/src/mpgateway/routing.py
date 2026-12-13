@@ -59,7 +59,7 @@ from .responses import RouteOutcome, anthropic_sse, error_sse, exhausted_outcome
 from .shaping import (
     _CREDENTIAL_HEADERS, REASONING_REFUSAL_CODE, copy_client_headers, demote_mid_system_for_chat,
     has_mid_system_messages, has_server_review, header_value, headers_for_native_claude, invalid_tool_uses,
-    is_reasoning_refusal_message, is_single_turn_no_thinking, lift_mid_system_messages,
+    is_reasoning_refusal_message, is_safeguard_rejection, is_single_turn_no_thinking, lift_mid_system_messages,
     merge_split_assistant_turns, normalize_tool_ids, prompt_cache_key, raw_session_id, reorder_system_messages,
     repair_generated_tool_ids, request_has_image, sanitize_single_turn_no_thinking, session_key,
     strip_server_review, strip_trailing_post_text_thinking, web_search_tool_kind,
@@ -1217,13 +1217,61 @@ class RouteRunner:
             return None
         return AnthropicEvent(event_name or str(obj.get("type") or ""), obj, frame)
 
+    @staticmethod
+    def _is_terminal_sse_frame(frame: bytes) -> bool:
+        if b"message_delta" not in frame and b"message_stop" not in frame:
+            return False
+        parsed = RouteRunner._parse_frame_event(frame)
+        if parsed is None:
+            return False
+        kind = str(parsed.data.get("type") or parsed.name or "")
+        return kind in ("message_delta", "message_stop")
+
+    @staticmethod
+    def _inject_safeguard_into_terminal_frames(frames: list[bytes], safeguard_results: Any) -> list[bytes]:
+        out = list(frames)
+        last_delta_idx: int | None = None
+        first_stop_idx: int | None = None
+        for idx, frame in enumerate(out):
+            parsed = RouteRunner._parse_frame_event(frame)
+            if parsed is None:
+                continue
+            kind = str(parsed.data.get("type") or parsed.name or "")
+            if kind == "message_delta":
+                last_delta_idx = idx
+            elif kind == "message_stop" and first_stop_idx is None:
+                first_stop_idx = idx
+        if last_delta_idx is not None:
+            parsed = RouteRunner._parse_frame_event(out[last_delta_idx])
+            if parsed is not None:
+                data = dict(parsed.data)
+                delta = dict(data.get("delta")) if isinstance(data.get("delta"), Mapping) else {}
+                delta["safeguard_results"] = safeguard_results
+                data["delta"] = delta
+                encoded = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+                out[last_delta_idx] = f"event: message_delta\ndata: {encoded}\n\n".encode("utf-8")
+                return out
+        extra = json.dumps(
+            {"type": "message_delta", "delta": {"safeguard_results": safeguard_results}},
+            ensure_ascii=False, separators=(",", ":"),
+        )
+        frame = f"event: message_delta\ndata: {extra}\n\n".encode("utf-8")
+        if first_stop_idx is not None:
+            out.insert(first_stop_idx, frame)
+        else:
+            out.append(frame)
+        return out
+
     def _live_outcome(self, state: _RunState, stream: CandidateStream, peek: _Peek, candidate: CandidateSpec, *,
                       session: str | None, effort_meta: Mapping[str, Any], single_turn: bool,
                       release: Callable[[], None], binding: Any = None,
-                      subscription_review: bool = False, attempt_started: float | None = None,
-                      attempt_no: int | None = None) -> RouteOutcome:
+                      subscription_review: bool = False, needs_safeguard: bool = False,
+                      attempt_started: float | None = None, attempt_no: int | None = None) -> RouteOutcome:
         runner = self
         request = state.request
+        synth_fn = (getattr(runner.plugins, "synthesize_safeguard_results", None)
+                    if needs_safeguard and runner.plugins is not None else None)
+        hold_terminal = callable(synth_fn)
         if self.plugins is not None:
             try:
                 tool_filter = self.plugins.create_stream_tool_filter(
@@ -1294,13 +1342,23 @@ class RouteRunner:
             committed_tool_filter = False
             finished_tool_filter = False
             cancelled = False
+            pending_terminal: list[bytes] = []
+
+            def maybe_hold(frame: bytes) -> bytes | None:
+                if hold_terminal and runner._is_terminal_sse_frame(frame):
+                    pending_terminal.append(frame)
+                    return None
+                return frame
+
             try:
                 for event in peek.prefix:
                     for frame in frames_for(event):
-                        yield frame
-                        if tool_filter is not None and not committed_tool_filter:
-                            tool_filter.commit()
-                            committed_tool_filter = True
+                        out_frame = maybe_hold(frame)
+                        if out_frame is not None:
+                            yield out_frame
+                            if tool_filter is not None and not committed_tool_filter:
+                                tool_filter.commit()
+                                committed_tool_filter = True
                     if event_filter.finished:
                         break
                 if peek.pending is not None and not event_filter.finished:
@@ -1310,10 +1368,12 @@ class RouteRunner:
                         event = None
                     if event is not None:
                         for frame in frames_for(event):
-                            yield frame
-                            if tool_filter is not None and not committed_tool_filter:
-                                tool_filter.commit()
-                                committed_tool_filter = True
+                            out_frame = maybe_hold(frame)
+                            if out_frame is not None:
+                                yield out_frame
+                                if tool_filter is not None and not committed_tool_filter:
+                                    tool_filter.commit()
+                                    committed_tool_filter = True
                 if not peek.complete:
                     while not event_filter.finished:
                         try:
@@ -1321,16 +1381,20 @@ class RouteRunner:
                         except StopAsyncIteration:
                             break
                         for frame in frames_for(event):
-                            yield frame
-                            if tool_filter is not None and not committed_tool_filter:
-                                tool_filter.commit()
-                                committed_tool_filter = True
+                            out_frame = maybe_hold(frame)
+                            if out_frame is not None:
+                                yield out_frame
+                                if tool_filter is not None and not committed_tool_filter:
+                                    tool_filter.commit()
+                                    committed_tool_filter = True
                 if not aggregator.terminal and not event_filter.finished:
                     failure = local("stream_closed_before_terminal_event", phase="stream", streamed_content=True)
                 elif tool_filter is not None and not event_filter.finished:
                     finished_tool_filter = True
                     for frame in flush_tool_filter_closures(commit=True):
-                        yield frame
+                        out_frame = maybe_hold(frame)
+                        if out_frame is not None:
+                            yield out_frame
             except asyncio.CancelledError:
                 cancelled = True
                 finalize = getattr(runner.plugins, "finalize_stream_filter", None)
@@ -1352,7 +1416,7 @@ class RouteRunner:
                 return
             finalize = getattr(runner.plugins, "finalize_stream_filter", None)
             if event_filter.cut is not None:
-                if subscription_review:
+                if subscription_review or (hold_terminal and event_filter._seen_tool):
                     if callable(finalize) and tool_filter is not None:
                         finalize(tool_filter, commit=False, reason="review_stream_cut")
                     reason = local("review_stream_cut", status=200, phase="stream", streamed_content=True,
@@ -1363,6 +1427,10 @@ class RouteRunner:
                     for frame in error_sse(reason.public(), request.path):
                         yield frame
                     return
+                if hold_terminal and pending_terminal:
+                    empty_sg = [{"type": "dangerous_tool_use", "status": {"type": "available", "tool_uses": {}}}]
+                    for frame in runner._inject_safeguard_into_terminal_frames(pending_terminal, empty_sg):
+                        yield frame
                 if callable(finalize) and tool_filter is not None:
                     finalize(tool_filter, commit=bool(event_filter._seen_tool), reason="fab_cut")
                 message = aggregator.result()
@@ -1374,7 +1442,8 @@ class RouteRunner:
                 if tool_filter is not None and not finished_tool_filter:
                     finished_tool_filter = True
                     for frame in flush_tool_filter_closures(commit=False):
-                        yield frame
+                        if not (hold_terminal and runner._is_terminal_sse_frame(frame)):
+                            yield frame
                 if callable(finalize) and tool_filter is not None:
                     finalize(tool_filter, commit=False, reason="stream_error")
                 runner._finish_live_failure(state, candidate, failure, started_leg=started_leg,
@@ -1386,6 +1455,18 @@ class RouteRunner:
             if callable(finalize) and tool_filter is not None:
                 finalize(tool_filter, commit=True, reason="committed")
             message = aggregator.result()
+            if hold_terminal:
+                if aggregator.safeguard_updates:
+                    for frame in pending_terminal:
+                        yield frame
+                else:
+                    reason_tag = "synthesized_after_missing" if subscription_review else "synthesized_for"
+                    synthesized = await synth_fn(
+                        request_payload=request.payload, response_message=message,
+                        headers=request.headers, candidate_channel=candidate.channel, reason_tag=reason_tag,
+                    )
+                    for frame in runner._inject_safeguard_into_terminal_frames(pending_terminal, synthesized):
+                        yield frame
             runner._finish_live_success(state, candidate, message, session=session, effort_meta=effort_meta,
                                         cut=None, started_leg=started_leg, attempt_no=attempt_no,
                                         timings=timings, upstream_stream=stream.upstream_stream)
@@ -1689,7 +1770,11 @@ class RouteRunner:
 
             candidate_body: dict[str, Any] = payload
             candidate_headers = client_headers
+            needs_safeguard = review and not request.internal_classifier and not request.automode_protocol
+            synth_fn = (getattr(self.plugins, "synthesize_safeguard_results", None)
+                        if needs_safeguard and self.plugins is not None else None)
             subscription_review = review and candidate.native_claude
+            attempt_subscription_review = subscription_review
             if request.subscription_review_route and candidate.channel != "claude":
                 state.other_failure = True
                 state.errors.append({"model": candidate.id, "skipped": "subscription_review_route_changed"})
@@ -1769,8 +1854,12 @@ class RouteRunner:
                     self._emit_perf(state, kind="attempt", status="success", candidate=candidate, http_status=200,
                                     started=attempt_started, usage=message.get("usage"), mode="search_takeover",
                                     transport="native", attempt_no=attempt_no, upstream_stream=False)
+                    takeover_sg = ([[{"type": "dangerous_tool_use",
+                                      "status": {"type": "available", "tool_uses": {}}}]]
+                                   if needs_safeguard and callable(synth_fn) else None)
                     return self._deliver(state, message, candidate, session=session, effort_meta=effort_meta,
-                                         search_takeover=True, mode="search_takeover", upstream_stream=False)
+                                         search_takeover=True, safeguard_updates=takeover_sg,
+                                         mode="search_takeover", upstream_stream=False)
                 shaped, headers = self._upstream_headers(call_candidate, request, shaped, candidate_headers, cache,
                                                          native_search=native_search)
                 content_deadline = None
@@ -1813,6 +1902,7 @@ class RouteRunner:
                                                   effort_meta=effort_meta, single_turn=single_turn,
                                                   release=lambda c=candidate.channel: self.source_gate.release(c),
                                                   binding=harness_binding, subscription_review=subscription_review,
+                                                  needs_safeguard=needs_safeguard,
                                                   attempt_started=attempt_started, attempt_no=attempt_no)
                     if state.recovering and not subscription_review:
                         message = await self._compaction_call(state, probe, call_candidate, shaped, headers,
@@ -1867,7 +1957,68 @@ class RouteRunner:
                     if failure.local_code in _LOCAL_CANDIDATE_SKIPS:
                         self._note_local_skip(state, candidate, failure)
                         continue
-                    if (candidate.native_claude and not request.automode_protocol and failure.classifier_fallback
+                    if (subscription_review and not request.automode_protocol and callable(synth_fn)
+                            and is_safeguard_rejection(failure)):
+                        stripped_body, stripped_headers, stripped = strip_server_review(shaped, dict(headers))
+                        if stripped:
+                            counters = getattr(self.plugins, "counters", None)
+                            note_review = getattr(counters, "note_provider_review", None)
+                            if callable(note_review):
+                                note_review(f"passthrough_rejected_retry:{candidate.channel or 'claude'}")
+                            attempt_subscription_review = False
+                            try:
+                                if live:
+                                    stream = await self._open(call_candidate, stripped_body, stripped_headers,
+                                                              route_name=route_name, content_deadline=content_deadline,
+                                                              force_stream=True)
+                                    try:
+                                        peek = await peek_until_commit(
+                                            stream, peek_seconds=self.settings.live_peek_seconds,
+                                            peek_bytes=self.settings.live_peek_bytes, content_deadline=content_deadline,
+                                            detect_refusal=candidate.native_claude,
+                                            require_text=single_turn,
+                                        )
+                                    except asyncio.CancelledError:
+                                        try:
+                                            await stream.aclose()
+                                        except Exception:
+                                            pass
+                                        raise
+                                    if peek.failure is not None:
+                                        await stream.aclose()
+                                        if peek.failure.local_code == REASONING_REFUSAL_CODE:
+                                            aggregator = MessageAggregator(model=call_candidate.model)
+                                            for event in peek.prefix:
+                                                aggregator.feed(event)
+                                            self._hold_refusal(state, candidate, aggregator.result(), peek.failure)
+                                            continue
+                                        raise CandidateFailure(peek.failure)
+                                    handed_off = True
+                                    return self._live_outcome(
+                                        state, stream, peek, call_candidate, session=session,
+                                        effort_meta=effort_meta, single_turn=single_turn,
+                                        release=lambda c=candidate.channel: self.source_gate.release(c),
+                                        binding=harness_binding, subscription_review=False,
+                                        needs_safeguard=needs_safeguard,
+                                        attempt_started=attempt_started, attempt_no=attempt_no,
+                                    )
+                                message, agg_meta = await self._aggregate_call_meta(
+                                    call_candidate, stripped_body, stripped_headers, route_name=route_name,
+                                    content_deadline=content_deadline, force_stream=force_stream)
+                                safeguard_updates = []
+                            except asyncio.CancelledError:
+                                self._finish_attempt_cancelled(
+                                    state, call_candidate, shaped=stripped_body, started_leg=attempt_started,
+                                    attempt_no=attempt_no, mode="live" if live else "aggregate",
+                                    upstream_stream=force_stream,
+                                )
+                                raise
+                            except CandidateFailure as retry_exc:
+                                failure = retry_exc.failure
+                            else:
+                                failure = None
+                    if (failure is not None and candidate.native_claude and not request.automode_protocol
+                            and failure.classifier_fallback
                             and not failure.streamed_content and has_mid_system_messages(shaped)):
                         lifted = lift_mid_system_messages(shaped)
                         try:
@@ -1902,6 +2053,7 @@ class RouteRunner:
                                                           release=lambda c=candidate.channel: self.source_gate.release(c),
                                                           binding=harness_binding,
                                                           subscription_review=subscription_review,
+                                                          needs_safeguard=needs_safeguard,
                                                           attempt_started=attempt_started, attempt_no=attempt_no)
                             message, agg_meta = await self._aggregate_call_meta(
                                 call_candidate, lifted, headers, route_name=route_name,
@@ -1965,6 +2117,15 @@ class RouteRunner:
                         continue
                 else:
                     message = strip_trailing_post_text_thinking(message)
+                if needs_safeguard and callable(synth_fn):
+                    has_upstream_sg = bool(safeguard_updates) or ("safeguard_results" in message)
+                    if not has_upstream_sg:
+                        reason_tag = "synthesized_after_missing" if attempt_subscription_review else "synthesized_for"
+                        synthesized = await synth_fn(
+                            request_payload=payload, response_message=message,
+                            headers=request.headers, candidate_channel=candidate.channel, reason_tag=reason_tag,
+                        )
+                        safeguard_updates = [synthesized]
                 up_stream = agg_meta.get("upstream_stream", force_stream)
                 self._emit_perf(state, kind="attempt", status="success", candidate=candidate, http_status=200,
                                 started=attempt_started, usage=message.get("usage"),

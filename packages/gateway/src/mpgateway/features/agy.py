@@ -1,8 +1,8 @@
 """Extract Antigravity prompts, tool contracts, and CPA injection status into ``agy-features.json``.
 
 Follows the exact discipline of ``codex.py`` and ``record.py``:
-- Never executes any Antigravity or CLIProxyAPI binary (reads file bytes and
-  ``Info.plist`` / Caskroom path metadata only).
+- Extraction is read-only. Writable sync can sample a signed Homebrew CLI
+  inside a temporary sandbox with loopback-only model traffic.
 - Extracts identity templates (generic and coding branches), auxiliary role
   prompts, 10 AGY tool field contracts (including getter drift tracking), and
   whether the installed CLIProxyAPI binary already injects ``You are Antigravity``.
@@ -1114,13 +1114,29 @@ def sync(
             details={"failed": dict(report.get("failed") or {})},
         )
 
+    from .agy_runtime import sync_cli_runtime
+
     block = extracted_block(report, at=today or dt.date.today().isoformat(), previous=previous)
+    source = block["cli"] if cli_caskroom == DEFAULT_CLI_CASKROOM else {}
+    runtime, drift = sync_cli_runtime(source, previous.get("cli_runtime"), check=check)
+    warning = ""
+    if runtime:
+        block["cli_runtime"] = runtime
+    if drift:
+        block["cli_runtime_drift"] = drift
+        mode = "static fallback" if not runtime else "per-tool fallback"
+        if runtime and ("sampling" in drift or runtime["sha256"] != block["cli"].get("sha256")):
+            mode = f"using last-good {runtime['version']} ({runtime['sha256'][:12]})"
+        reasons = "; ".join(f"{name}: {why}" for name, why in sorted(drift.items()))
+        warning = f"WARNING: CLI runtime drift ({mode}): {reasons}"
     broken = dict(report.get("failed") or {})
     unchanged = (
         bool(previous)
         and (previous.get("desktop") or {}).get("sha256") == block["desktop"]["sha256"]
         and (previous.get("cli") or {}).get("sha256") == block["cli"].get("sha256")
         and (previous.get("cpa") or {}).get("sha256") == block["cpa"].get("sha256")
+        and previous.get("cli_runtime") == runtime
+        and previous.get("cli_runtime_drift") == block.get("cli_runtime_drift")
         and previous.get("identity") == block["identity"]
         and previous.get("prompt_sections") == block["prompt_sections"]
         and previous.get("tool_descriptions") == block["tool_descriptions"]
@@ -1137,10 +1153,13 @@ def sync(
         "tool_descriptions_tracked": len(block["tool_descriptions"]),
         "cpa_injects_identity": bool(block["cpa"].get("injects_antigravity_identity")),
     }
+    if warning:
+        details.update(cli_runtime_warning=warning, cli_runtime_drift=drift)
     if unchanged:
         if broken:
-            return SyncOutcome("failed", False, f"anchors failing: {sorted(broken)}", exit_code=1, details=details)
-        return SyncOutcome("ok", True, details=details)
+            error = "; ".join(filter(None, (f"anchors failing: {sorted(broken)}", warning)))
+            return SyncOutcome("failed", False, error, exit_code=1, details=details)
+        return SyncOutcome("ok", True, warning, details=details)
 
     if not check:
         try:
@@ -1161,7 +1180,7 @@ def sync(
         f"tools={len(block['tool_contracts'])} prompts={len(block['prompt_sections'])} "
         f"tool_descriptions={len(block['tool_descriptions'])}"
     )
-    warnings: list[str] = []
+    warnings: list[str] = [warning] if warning else []
     if block["cpa"].get("injects_antigravity_identity"):
         warnings.append("CLIProxyAPI injects 'You are Antigravity'")
     if block["getter_changes"]:

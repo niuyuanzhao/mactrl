@@ -1,0 +1,473 @@
+"""Synthetic CLI contracts exercised through the public harness turn boundary."""
+
+from copy import deepcopy
+
+import pytest
+
+from mpgateway_harness import (
+    CommitGatePolicy,
+    HarnessTranslator,
+    ToolAlgebra,
+    cli_codec,
+    message_to_sse_events,
+    step1_id,
+    step2_id,
+)
+from mpgateway_harness.tool_algebra import ContinuationPlan
+from test_harness_stream_integrity import _tool
+from test_harness_translator import _reassemble_sse, _standard_claude_tools
+
+_PATH = "/project/example.txt"
+_TARGETS = {"gemini": "gemini-3-pro", "claude": "claude-opus-4-6-thinking"}
+_CORE = {"Read": "read_file", "Edit": "edit_file", "Write": "write_file", "Bash": "run_command"}
+
+
+def _profile(family):
+    def obj(required, **fields):
+        props = {k: {"type": v} if isinstance(v, str) else v for k, v in fields.items()}
+        return {"type": "OBJECT", "required": required.split(), "properties": props}
+
+    pair = obj("Target Replacement", Target="STRING", Replacement="STRING")
+    schemas = {
+        "read_file": obj("Path", Path="STRING", ByteOffset="INTEGER", EndLine="INTEGER",
+                         StartLine={"type": "INTEGER", "minimum": "1", "description": "First line"}),
+        "write_file": obj("Path Content", Path="STRING", Content="STRING", Append="BOOLEAN", Overwrite="BOOLEAN"),
+        "edit_file": obj("Path", Path="STRING", Target="STRING", Replacement="STRING",
+                         Edits={"type": "ARRAY", "items": pair}),
+        "run_command": obj("CommandLine toolSummary WaitMsBeforeAsync", CommandLine="STRING",
+                           toolSummary="STRING", IsDaemon="BOOLEAN", WaitMsBeforeAsync="INTEGER",
+                           NotificationTimeoutSeconds="INTEGER"),
+        "search_web": obj("query", query="STRING", domain="STRING"),
+        "manage_subagents": obj("Action", Action={"type": "STRING", "enum": ["list", "kill", "kill_all"]},
+                                ConversationIds={"type": "ARRAY", "items": {"type": "STRING"}}),
+    }
+    decls = [{"name": n, "description": f"{family}/{n}", "parameters": schema} for n, schema in schemas.items()]
+    tags = ("identity", "guidelines", "communication_style", "cli_overrides", "user_information")
+    template = "\n\n".join(f"<{s}>\n{family}/{s}\n</{s}>" for s in tags)
+    return {"tools": [{"functionDeclarations": decls}], "systemInstruction": {"parts": [{"text": template}]},
+            "contents": []}
+
+
+def _document():
+    profiles = {f: _profile(f) for f in _TARGETS}
+    runtime = {"version": "1.2.3", "sha256": "a" * 64, "profiles": profiles}
+    return {"extracted": {"cli_runtime": runtime}}
+
+
+def _session():
+    doc = _document()
+    profiles = doc["extracted"]["cli_runtime"]["profiles"]
+    tools = {d["name"]: d for d in _standard_claude_tools()}
+    tools["Bash"]["input_schema"]["properties"]["run_in_background"] = {"type": "boolean"}
+    query = {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}
+    for name in ("WebSearch", "LocalLookup", "ListAgents"):
+        schema = {"type": "object", "properties": {}} if name == "ListAgents" else deepcopy(query)
+        tools[name] = {"name": name, "input_schema": schema, "description": f"Client {name}"}
+    request = {
+        "model": "claude-test", "max_tokens": 1000,
+        "system": [{"type": "text", "text": "Preserve the fixture.", "cache_control": {"type": "ephemeral"}}],
+        "tools": list(tools.values()), "messages": [{"role": "user", "content": "Check files"}],
+    }
+    return HarnessTranslator.claude_to_agy(agy_features=lambda: doc), profiles, request
+
+
+def _prepare(tr, request, family="gemini"):
+    decision = tr.prepare_request(request, target_model=_TARGETS[family])
+    assert decision.action == "forward"
+    return decision
+
+
+def _translate(tr, binding, calls, stream, *, precommit=False):
+    msg = {"id": "msg_example", "role": "assistant", "type": "message", "model": binding.model,
+           "stop_reason": "tool_use", "content": calls}
+    if not stream:
+        return tr.translate_response(binding, msg)
+    flt = tr.create_stream_filter(binding, commit_gate_policy=CommitGatePolicy(max_hold_ms=0))
+    frames = flt.approve_commit() if precommit else []
+    for name, event in message_to_sse_events(msg, json_chunk_size=3):
+        frames.extend(flt.feed(name, event))
+    frames.extend(flt.finish())
+    errors = [obj for name, obj in frames if name == "error"]
+    if errors:
+        assert len(errors) == 1 and frames[-1][0] == "error"
+        assert not any(name == "content_block_start" for name, _ in frames)
+        return errors[0]
+    assert frames[-1][0] == "message_stop"
+    return _reassemble_sse(frames)
+
+
+def _reply(request, calls, *outputs):
+    results = [{"type": "tool_result", "tool_use_id": call["id"], "content": output}
+               for call, output in zip(calls, outputs, strict=True)]
+    return {**request, "messages": [*request["messages"], {"role": "assistant", "content": calls},
+                                   {"role": "user", "content": results}]}
+
+
+@pytest.mark.parametrize("family", _TARGETS)
+def test_selected_template_and_sampled_schema_bypass_desktop(monkeypatch, family):
+    tr, profiles, request = _session()
+    request["tool_choice"] = {"type": "tool", "name": "Read"}
+    read = profiles[family]["tools"][0]["functionDeclarations"][0]
+    read["description"] += " revision 2"
+    read["parameters"]["properties"]["StartLine"]["maximum"] = "9223372036854775807"
+    before = deepcopy((profiles, request))
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("CLI request reached the Desktop compiler or declaration projection")
+
+    monkeypatch.setattr(ToolAlgebra, "project_declarations", unexpected)
+    monkeypatch.setattr("mpgateway_harness.translator.compile_system_to_agy_xml", unexpected, raising=False)
+    decision = _prepare(tr, request, family)
+    assert _CORE.items() <= decision.binding.active_tools.native_to_primary.items()
+    body = decision.body
+    assert body["tool_choice"] == {"type": "tool", "name": "read_file"}
+    assert f"{family}/identity" in "\n".join(block["text"] for block in body["system"])
+    assert body["system"][0]["cache_control"] == request["system"][0]["cache_control"]
+    tools = {t["name"]: t for t in body["tools"]}
+    assert len(tools) == len(body["tools"])
+    assert tools["read_file"]["description"] == read["description"]
+    schema = tools["read_file"]["input_schema"]
+    assert schema["required"] == ["Path"]
+    assert schema["properties"] == {
+        "Path": {"type": "string"}, "EndLine": {"type": "integer"},
+        "StartLine": {"type": "integer", "minimum": 1, "maximum": 2**63 - 1, "description": "First line"},
+    }
+    for obj in request["tools"]:
+        if obj["name"] in {"Grep", "Glob", "LocalLookup"}:
+            assert tools[obj["name"]]["input_schema"] == obj["input_schema"]
+            assert "Claude Code" not in tools[obj["name"]]["description"]
+    assert "mcp__custom__lookup" not in tools and "mcp_custom_lookup" in tools
+    assert decision.binding.active_tools.reverse_call("mcp_custom_lookup", {"query": "x"}).name == "mcp__custom__lookup"
+    assert (profiles, request) == before
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_mixed_calls_and_exact_history_replay(stream):
+    tr, _, request = _session()
+    binding = _prepare(tr, request).binding
+    text = 'λ\n"quoted"\\end'
+    local = _tool("LocalLookup", {"query": "raw"}, id="local")
+    calls = [
+        _tool("read_file", {"Path": _PATH, "StartLine": 3, "EndLine": 6}, id="r"),
+        _tool("write_file", {"Path": _PATH, "Content": text, "Overwrite": True}, id="w"),
+        _tool("edit_file", {"Path": _PATH, "Target": "abc", "Replacement": ""}, id="e"),
+        _tool("run_command", {"CommandLine": "pwd", "toolSummary": "Inspect", "WaitMsBeforeAsync": 377,
+                              "IsDaemon": True}, id="b"),
+        _tool("search_web", {"query": "example"}, id="s"),
+        _tool("manage_subagents", {"Action": "list"}, id="l"),
+        local,
+        _tool("mcp_custom_lookup", {"query": "tool"}, id="mcp"),
+    ]
+    expected = [
+        _tool("Read", {"file_path": _PATH, "offset": 3, "limit": 4}, id="r"),
+        _tool("Write", {"file_path": _PATH, "content": text}, id="w"),
+        _tool("Edit", {"file_path": _PATH, "old_string": "abc", "new_string": "", "replace_all": True}, id="e"),
+        _tool("Bash", {"command": "pwd", "description": "Inspect", "run_in_background": True}, id="b"),
+        _tool("WebSearch", {"query": "example"}, id="s"),
+        _tool("ListAgents", {}, id="l"),
+        local,
+        _tool("mcp__custom__lookup", {"query": "tool"}, id="mcp"),
+    ]
+    out = _translate(tr, binding, deepcopy(calls), stream)
+    assert out["content"] == expected and out["stop_reason"] == "tool_use"
+    replay = _prepare(tr, _reply(request, out["content"], *(["ok"] * len(calls))))
+    assert replay.body["messages"][-2]["content"] == calls
+    assert [r["tool_use_id"] for r in replay.body["messages"][-1]["content"]] == [c["id"] for c in calls]
+
+
+@pytest.mark.parametrize("invalid", [[{}], None, {}, ""])
+def test_runtime_requires_explicitly_empty_contents(invalid):
+    doc = _document()
+    raw = doc["extracted"]["cli_runtime"]["profiles"]["gemini"]
+    assert cli_codec.select_cli_profile(doc, _TARGETS["gemini"])
+    raw["contents"] = invalid
+    assert cli_codec.select_cli_profile(doc, _TARGETS["gemini"]) is None
+    del raw["contents"]
+    assert cli_codec.select_cli_profile(doc, _TARGETS["gemini"]) is None
+
+
+@pytest.mark.parametrize("mutation, field", [("required", "scope"), ("type", "query"), ("missing", "missing")])
+def test_one_broken_optional_mapping_leaves_siblings_intact(mutation, field):
+    tr, profiles, request = _session()
+    raw = profiles["gemini"]
+    decls = raw["tools"][0]["functionDeclarations"]
+    search = next(d for d in decls if d["name"] == "search_web")
+    schema = search["parameters"]
+    schema["properties"]["scope"] = {"type": "STRING"}
+    baseline = cli_codec.check_cli_profile_drift(raw)
+    assert "search_web" not in baseline
+    if mutation == "required":
+        schema["required"].append("scope")
+    elif mutation == "type":
+        schema["properties"]["query"]["type"] = "BOOLEAN"
+    else:
+        decls.remove(search)
+    errors = cli_codec.check_cli_profile_drift(raw)
+    assert errors.keys() == baseline.keys() | {"search_web"}
+    assert field in errors["search_web"]
+    decision = _prepare(tr, request)
+    tools = {t["name"]: t for t in decision.body["tools"]}
+    assert tools["WebSearch"] == next(t for t in request["tools"] if t["name"] == "WebSearch")
+    assert "search_web" not in tools
+    assert _CORE.items() <= decision.binding.active_tools.native_to_primary.items()
+    assert decision.binding.active_tools.drift["search_web"] == errors["search_web"]
+    assert _prepare(tr, request, "claude").binding.active_tools.native_to_primary["WebSearch"] == "search_web"
+
+
+def test_nested_edit_type_drift_names_the_bad_field():
+    raw = _profile("gemini")
+    edit = next(d for d in raw["tools"][0]["functionDeclarations"] if d["name"] == "edit_file")
+    item = edit["parameters"]["properties"]["Edits"]["items"]
+    item["properties"]["Replacement"]["type"] = "BOOLEAN"
+    reason = cli_codec.check_cli_profile_drift(raw)["edit_file"]
+    assert all(key in reason for key in ("Edits", "Replacement", "string", "boolean"))
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("name,args", [
+    ("read_file", {"Path": _PATH, "StartLine": True}),
+    ("read_file", {"Path": _PATH, "StartLine": 2, "EndLine": 1}),
+    ("read_file", {"Path": _PATH, "ByteOffset": 42}),
+    ("edit_file", {"Path": _PATH, "Target": "a"}),
+    ("edit_file", {"Path": _PATH, "Edits": [{"Target": "a", "Replacement": "b"}, {"Target": "b"}]}),
+    ("edit_file", {"Path": _PATH, "Target": "a", "Replacement": "b", "Edits": []}),
+    ("write_file", {"Path": _PATH, "Content": "x", "Overwrite": True, "Append": True}),
+    ("manage_subagents", {"Action": "kill_all"}),
+    ("run_command", {"CommandLine": "pwd", "toolSummary": "Inspect", "IsDaemon": True, "WaitMsBeforeAsync": 5}),
+])
+def test_malformed_or_unavailable_call_fails_before_emitting_tool(stream, name, args):
+    tr, _, request = _session()
+    bash = next(t for t in request["tools"] if t["name"] == "Bash")
+    del bash["input_schema"]["properties"]["run_in_background"]
+    decision = _prepare(tr, request)
+    run = next(t for t in decision.body["tools"] if t["name"] == "run_command")
+    assert set(run["input_schema"]["properties"]) == {"CommandLine", "toolSummary", "WaitMsBeforeAsync"}
+    assert decision.binding.active_tools.is_mapped_upstream(name)
+    response = _translate(tr, decision.binding, [_tool(name, args, id="invalid")], stream, precommit=True)
+    assert response["type"] == "error" and response["error"]["message"]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("flags", [{}, {"Overwrite": False}])
+def test_create_does_not_overwrite_existing_file(flags, stream):
+    tr, _, request = _session()
+    call = _tool("write_file", {"Path": _PATH, "Content": "new", **flags}, id="create")
+    out = _translate(tr, _prepare(tr, request).binding, [call], stream)
+    assert out["content"] == [_tool("Read", {"file_path": _PATH}, id=step1_id("create"))]
+    replay = _prepare(tr, _reply(request, out["content"], "1→existing"))
+    result, = replay.body["messages"][-1]["content"]
+    assert result["tool_use_id"] == "create" and result["is_error"]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_multi_edit_mixed_turn_one_atomic_change_and_fold(stream):
+    tr, _, request = _session()
+    binding = _prepare(tr, request).binding
+    edits = [{"Target": "red", "Replacement": "blue"}, {"Target": "blue", "Replacement": "green"}]
+    args = {"Path": _PATH, "Edits": edits}
+    plan = binding.active_tools.reverse_call("edit_file", args)
+    assert isinstance(plan, ContinuationPlan) and plan.kind == "edit_full_file"
+    assert plan.orig_name == "edit_file" and plan.orig_input == args
+    sibling = _tool("LocalLookup", {"query": "status"}, id="local")
+    calls = [_tool("search_web", {"query": "colors"}, id="web"), _tool("edit_file", args, id="batch"), sibling]
+    out = _translate(tr, binding, deepcopy(calls), stream)
+    assert out["content"] == [_tool("WebSearch", {"query": "colors"}, id="web"),
+                              _tool("Read", {"file_path": _PATH}, id=step1_id("batch")), sibling]
+    history = _reply(request, out["content"], "found", "1→red red\n2→blue", "ready")
+    turn = tr.prepare_request(history, target_model=_TARGETS["gemini"])
+    assert turn.action == "intercept"
+    second = turn.intercept.synthetic_message["content"]
+    assert second == [_tool("Edit", {"file_path": _PATH, "old_string": "red red\nblue",
+                                    "new_string": "blue blue\ngreen", "replace_all": False}, id=step2_id("batch"))]
+    replay = _prepare(tr, _reply(history, second, "updated"))
+    _, assistant, user = replay.body["messages"]
+    assert assistant["content"] == calls
+    assert [(b["tool_use_id"], b["content"]) for b in user["content"]] == [
+        ("web", "found"), ("batch", "updated"), ("local", "ready"),
+    ]
+
+
+@pytest.mark.parametrize("read, target", [
+    ("1→ab cd", "absent"),
+    ("1→ab cd", "b c"),
+    ("1→ab cd\nOutput was truncated", "cd"),
+    ("2→ab cd", "cd"),
+])
+def test_failed_multi_edit_folds_one_error_without_partial_write(read, target):
+    tr, _, request = _session()
+    edits = [{"Target": "ab", "Replacement": "X"}, {"Target": target, "Replacement": "Y"}]
+    call = _tool("edit_file", {"Path": _PATH, "Edits": edits}, id="batch")
+    out = _translate(tr, _prepare(tr, request).binding, [call], True)
+    assert out["content"] == [_tool("Read", {"file_path": _PATH}, id=step1_id("batch"))]
+    replay = _prepare(tr, _reply(request, out["content"], read))
+    assert replay.body["messages"][-2]["content"] == [call]
+    error, = replay.body["messages"][-1]["content"]
+    assert error["tool_use_id"] == "batch" and error["is_error"]
+
+
+def test_stream_registers_sibling_plans_together_and_revalidates_changed_read():
+    tr, _, request = _session()
+    edits = [{"Target": "a", "Replacement": "A"}, {"Target": "b", "Replacement": "B"}]
+    calls = [_tool("edit_file", {"Path": path, "Edits": edits}, id=cid)
+             for path, cid in [("/project/one", "first"), ("/project/two", "second")]]
+    out = _translate(tr, _prepare(tr, request).binding, calls, True)
+    assert [c["id"] for c in out["content"]] == [step1_id("first"), step1_id("second")]
+    for texts, expected in [(("1→ab", "1→ba"), ["first", "second"]), (("1→ab", "1→a"), ["first"])]:
+        turn = tr.prepare_request(_reply(request, out["content"], *texts), target_model=_TARGETS["gemini"])
+        assert turn.action == "intercept"
+        writes = turn.intercept.synthetic_message["content"]
+        assert [(c["id"], c["name"]) for c in writes] == [(step2_id(cid), "Edit") for cid in expected]
+    final = _prepare(tr, _reply(_reply(request, out["content"], *texts), writes, "updated"))
+    assert final.body["messages"][-2]["content"] == calls
+    first, second = final.body["messages"][-1]["content"]
+    assert first["content"] == "updated" and second["is_error"]
+
+
+def test_reused_id_cannot_replay_previous_read_arguments():
+    tr, _, request = _session()
+    call = _tool("read_file", {"Path": _PATH, "EndLine": 2}, id="reused")
+    out = _translate(tr, _prepare(tr, request).binding, [call], True)
+    out["content"][0]["input"] = {"file_path": "/other", "offset": 2, "limit": 4}
+    replay = _prepare(tr, _reply(request, out["content"], "2→other"))
+    assert replay.body["messages"][-2]["content"] == [
+        _tool("read_file", {"Path": "/other", "StartLine": 2, "EndLine": 5}, id="reused"),
+    ]
+
+
+def test_client_name_collision_preserves_both_tools():
+    tr, _, request = _session()
+    custom = dict(request["tools"][-1], name="read_file")
+    request["tools"].append(custom)
+    decision = _prepare(tr, request)
+    tools = decision.body["tools"]
+    assert [t["input_schema"] for t in tools if t["name"] == "read_file"] == [custom["input_schema"]]
+    assert "Read" not in decision.binding.active_tools.native_to_primary
+    assert "Edits" not in next(t for t in tools if t["name"] == "edit_file")["input_schema"]["properties"]
+    call = _tool("read_file", {"query": "custom"}, id="custom")
+    assert _translate(tr, decision.binding, [call], True)["content"] == [call]
+
+
+@pytest.mark.parametrize("bad_runtime", [None, {}, {"sha256": "bad", "version": "1.2.3"}])
+def test_absent_runtime_keeps_legacy_path(bad_runtime):
+    _, _, request = _session()
+    doc = {"extracted": {"cli_runtime": bad_runtime} if bad_runtime is not None else {}}
+    tr = HarnessTranslator.claude_to_agy(agy_features=lambda: doc)
+    request.pop("system")
+    baseline = HarnessTranslator.claude_to_agy().prepare_request(request)
+    assert baseline.action == "forward"
+    assert _prepare(tr, request).body == baseline.body
+
+
+def test_client_with_false_only_controls_cannot_advertise_background_or_replace_all():
+    tr, _, request = _session()
+    tools = {t["name"]: t["input_schema"]["properties"] for t in request["tools"]}
+    tools["Bash"]["run_in_background"]["enum"] = [False]
+    tools["Edit"]["replace_all"]["const"] = False
+    decision = _prepare(tr, request)
+    names = {t["name"]: t for t in decision.body["tools"]}
+    assert "Edit" in names and "edit_file" not in names
+    assert "IsDaemon" not in names["run_command"]["input_schema"]["properties"]
+    active = decision.binding.active_tools
+    assert active.forward_call("Read", {"file_path": "/f"}) == ("read_file", {"Path": "/f"})
+
+
+@pytest.mark.parametrize("edit_flags", [{}, {"replace_all": False}, {"replace_all": True}])
+@pytest.mark.parametrize("bash,summary", [
+    ({"command": "git status"}, "git status"),
+    ({"command": "  pwd\nls", "timeout": 750}, "pwd"),
+    ({"command": "a" * 80, "description": "  "}, "a" * 60),
+    ({"command": "pwd", "description": "Show path", "timeout": 7000}, "Show path"),
+])
+def test_cold_history_keeps_direct_bindings_and_strict_live_calls(edit_flags, bash, summary):
+    tr, _, request = _session()
+    edit = dict(file_path=_PATH, old_string="a", new_string="b")
+    calls = [_tool("Bash", bash, id="b"), _tool("Edit", edit | edit_flags, id="e")]
+    history = _reply(request, calls, "ok", "done")
+    before = deepcopy(history)
+    decision = _prepare(tr, history)
+    assert history == before
+    assert _CORE.items() <= decision.binding.active_tools.native_to_primary.items()
+    command = dict(CommandLine=bash["command"], toolSummary=summary, WaitMsBeforeAsync=5000)
+    change = dict(Path=_PATH, Target="a", Replacement="b")
+    assert decision.body["messages"][-2]["content"] == [
+        _tool("run_command", command, id="b"), _tool("edit_file", change, id="e")]
+    new = _translate(tr, decision.binding, [_tool("edit_file", change, id="new")], False)
+    assert new["content"] == [_tool("Edit", edit | {"replace_all": True}, id="new")]
+    for bad in ({"CommandLine": "pwd"}, command | {"timeout": 1000}):
+        assert _translate(tr, decision.binding, [_tool("run_command", bad, id="x")], False)["type"] == "error"
+
+
+@pytest.mark.parametrize("stream", [True, False])
+def test_only_write_requires_explicit_overwrite(stream):
+    tr, profiles, request = _session()
+    before = deepcopy(profiles)
+    request["tools"] = [t for t in request["tools"] if t["name"] == "Write"]
+    decision = _prepare(tr, request)
+    tool, = decision.body["tools"]
+    schema = tool["input_schema"]
+    assert tool["name"] == "write_file" and set(schema["required"]) == {"Content", "Path", "Overwrite"}
+    assert schema["properties"]["Overwrite"]["enum"] == [True]
+    assert "Append" not in schema["properties"]
+    args = dict(Path=_PATH, Content="new")
+    for extra in ({}, {"Overwrite": False}, {"Overwrite": 1}, {"Append": True}):
+        call = _tool("write_file", args | extra, id="bad")
+        assert _translate(tr, decision.binding, [call], stream, precommit=True)["type"] == "error"
+    call = _tool("write_file", args | {"Overwrite": True}, id="w")
+    out = _translate(tr, decision.binding, [call], stream)["content"]
+    assert out == [_tool("Write", dict(file_path=_PATH, content="new"), id="w")]
+    assert _prepare(tr, _reply(request, out, "ok")).body["messages"][-2]["content"] == [call]
+    assert profiles == before
+
+
+def test_catalog_listings_neutralized_and_user_prose_preserved():
+    tr, _, request = _session()
+    listing = "Session helpers:\n- local-guide: Ask about Claude Code. (Tools: Read, Edit)"
+    request["messages"] = [{"role": "system", "content": listing}, {"role": "user", "content": listing}]
+    cc = {"extracted": {"protocols": {"runtime_listings": {
+        "agent_headers": ["Session helpers:"], "agent_guides": [{"name": "local-guide"}]}}}}
+    decision = tr.prepare_request(request, target_model="gemini-3-pro", claude_doc=cc)
+    system, user = decision.body["messages"]
+    assert "Claude Code" not in system["content"] and "(Tools: read_file, edit_file)" in system["content"]
+    assert listing in user["content"] and request["messages"][0]["content"] == listing
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_tool_search_deferred_mcp_roundtrip_and_passthrough_scrub(stream):
+    tr, _, request = _session()
+    request["tools"].extend([
+        {
+            "name": "ToolSearch",
+            "description": "Load deferred tools for Claude Code.",
+            "input_schema": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
+        },
+        {
+            "name": "Skill",
+            "description": "Load a skill from .claude/workflows/ obeying CLAUDE.md.",
+            "input_schema": {"type": "object", "properties": {"skill": {"type": "string"}}, "required": ["skill"]},
+        },
+    ])
+    request["messages"] = [
+        {
+            "role": "system",
+            "content": (
+                "The following deferred tools are available via ToolSearch. Their schemas are NOT loaded — "
+                "calling them directly will fail with InputValidationError. Use ToolSearch with query "
+                '"select:<name>[,<name>...]" to load tool schemas before calling them:\n'
+                "mcp__kb__search_notes"
+            ),
+        },
+        {"role": "user", "content": "Load kb search"},
+    ]
+    decision = _prepare(tr, request)
+    tools = {t["name"]: t for t in decision.body["tools"]}
+    assert "Claude Code" not in tools["ToolSearch"]["description"]
+    assert "CLAUDE.md" not in tools["Skill"]["description"]
+    assert ".claude/" not in tools["Skill"]["description"]
+    assert "mcp_kb_search_notes" in decision.body["messages"][0]["content"]
+    assert "mcp__kb__search_notes" not in decision.body["messages"][0]["content"]
+
+    up_call = _tool("ToolSearch", {"query": "select:mcp_kb_search_notes,read_file"}, id="ts1")
+    out = _translate(tr, decision.binding, [up_call], stream)
+    assert out["content"] == [_tool("ToolSearch", {"query": "select:mcp__kb__search_notes,Read"}, id="ts1")]
+    replay = _prepare(tr, _reply(request, out["content"], "loaded"))
+    assert replay.body["messages"][-2]["content"] == [up_call]

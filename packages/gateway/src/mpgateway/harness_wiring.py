@@ -26,6 +26,7 @@ from threading import Lock
 from typing import Any
 
 from mpcore.watch import SseEvent, SseFramer, SseParser
+from mpgateway_harness.cli_codec import CliToolMap, select_cli_profile
 from mpgateway_harness import (
     BufferLimits,
     HaltNotice,
@@ -486,7 +487,8 @@ class HarnessWiring:
                     fail_closed_reason = f"prepare_error:{type(exc).__name__}"
                     self._record_error(f"specialized({role},{cand_id}):{type(exc).__name__}")
             elif not automode_protocol and not is_search_dialog:
-                if not has_mappable_tools(sanitized):
+                cli = select_cli_profile(agy_doc, target_model)
+                if not cli and not has_mappable_tools(sanitized):
                     with self._lock:
                         self._stats["skipped_no_tools"] += 1
                 else:
@@ -497,7 +499,7 @@ class HarnessWiring:
                             allow_prompt_suggestion=True, expected_prompt_suggestion=expected_suggestion,
                             agy_doc=agy_doc, features_doc=claude_doc if claude_current else None)
                         decision = tr.prepare_request(
-                            prepared, agy_identity_openers=openers_tuple, agy_doc=agy_doc,
+                            prepared, agy_identity_openers=openers_tuple, agy_doc=agy_doc, target_model=target_model,
                             claude_doc=claude_doc if claude_current else None)
                         if decision.action == "halt":
                             with self._lock:
@@ -509,7 +511,8 @@ class HarnessWiring:
                                     fail_closed_reason = "drift_guard_halted"
                         elif decision.action == "forward" and decision.body is not None and decision.binding is not None:
                             working = decision.body
-                            if not harness_identity.text_starts_with_agy_identity(working.get("system")):
+                            if (not isinstance(decision.binding.active_tools, CliToolMap)
+                                    and not harness_identity.text_starts_with_agy_identity(working.get("system"))):
                                 working, _ = ensure_antigravity_identity(working, coding=True, agy_doc=agy_doc)
                             binding = HarnessBinding(turn=decision.binding, candidate_id=cand_id)
                             with self._lock:

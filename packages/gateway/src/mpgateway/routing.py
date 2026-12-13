@@ -535,8 +535,10 @@ class RouteRunner:
                         agy_doc=self._agy_doc(),
                         mask_automode_transcript=(role == "automode-classifier"),
                     )
-                    if not result.ok:
-                        violations = list(result.violations)
+                    active = getattr(getattr(binding, "turn", None), "active_tools", None)
+                    check_cli = getattr(active, "wire_violations", None)
+                    violations = check_cli(view, result.violations) if check_cli else list(result.violations)
+                    if violations or (not result.ok and not result.violations):
                         first = violations[0].get("kind", "violation") if violations else "violation"
                         reason = f"wire_audit:{first}"
                 except Exception as exc:

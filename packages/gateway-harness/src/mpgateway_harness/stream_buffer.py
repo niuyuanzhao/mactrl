@@ -37,6 +37,7 @@ from typing import Any, Callable, Literal
 
 from mpcore.watch import SseParser
 
+from .cli_codec import CliToolMap, record_cli_call_origin
 from .commit_gate import CommitGate, CommitGatePolicy
 from .continuation import (
     ContinuationEngine,
@@ -525,7 +526,8 @@ class StreamToolFilter:
         if self._optimistic_calls:
             self._continuations.register_optimistic_calls(self._optimistic_calls)
             self._optimistic_calls.clear()
-        if self._turn_plans:
+        # A commit may precede sibling calls. Register only the complete turn.
+        if self._turn_plans and self._content_finalized:
             self._continuations.register_turn_plans(model=self._model, plans=self._turn_plans)
             self._turn_plans.clear()
 
@@ -648,7 +650,7 @@ class StreamToolFilter:
     ) -> list[tuple[str, dict[str, Any]]]:
         self._stats.codec_fallbacks += 1
         policy = self._limits.failure_policy
-        if policy == "error_event":
+        if policy == "error_event" or isinstance(self._active_tools, CliToolMap):
             return self._terminate_with_error(_codec_error_payload(reason), extra_open_index=blk.out_index)
         args = raw_args if isinstance(raw_args, dict) else {}
         early_native_name = _early_start_native_name(self._limits, blk.upstream_name) if blk.out_index is not None else None
@@ -716,7 +718,10 @@ class StreamToolFilter:
 
         if isinstance(outcome, DirectCall):
             self._stats.translated_calls += 1
-            if outcome.name == "Edit" and self._active_tools.can_continue_with_read:
+            if isinstance(self._active_tools, CliToolMap):
+                if origin := record_cli_call_origin(blk.call_id, blk.upstream_name, args, outcome):
+                    self._call_origins_pending.append(origin)
+            elif outcome.name == "Edit" and self._active_tools.can_continue_with_read:
                 self._optimistic_calls.append(OptimisticCallRecord(
                     call_id=blk.call_id,
                     model=self._model,
@@ -939,7 +944,10 @@ class StreamToolFilter:
                     self._last_emit_at = self._clock()
                     return out
 
+                cli = isinstance(self._active_tools, CliToolMap)
                 if len(self._buffered) >= self._limits.max_concurrent_blocks:
+                    if cli:
+                        return out + self._terminate_with_error(_codec_error_payload("CLI tool buffer full"))
                     out_idx = self._alloc_index()
                     self._passthrough_map[idx] = (out_idx, btype)
                     self._stats.truncated_or_aborted_blocks += 1
@@ -951,7 +959,7 @@ class StreamToolFilter:
                 init_in = deepcopy(cb.get("input", {}))
 
                 # Mode 3: Invariant Tier-1 tools emit content_block_start(native_name) at 0 ms!
-                native_name = _early_start_native_name(self._limits, uname)
+                native_name = None if cli else _early_start_native_name(self._limits, uname)
                 if native_name is not None:
                     out_idx = self._alloc_index()
                     self._emitted_any_tool = True

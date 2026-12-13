@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 from contextvars import ContextVar
 from copy import deepcopy
 import json
@@ -973,6 +974,9 @@ def format_diff_report(report: dict[str, Any], *, color: bool = False) -> str:
             lines.append(f"      - {item.get('key')}: {item.get('message')}")
             if item.get("snippet"):
                 lines.append(f"          snippet: {item['snippet']}")
+    for family, prof in (report.get("profiles") or {}).items():
+        tools_str = ", ".join(f"{k}={v}" for k, v in (prof.get("tools") or {}).items())
+        lines.append(f"    [CLI {family}] system={prof.get('system')}  {tools_str}")
 
     # Runtime protection
     lines.append(
@@ -983,6 +987,63 @@ def format_diff_report(report: dict[str, Any], *, color: bool = False) -> str:
         f"thought_signature_injected={rp.get('thought_signature_injected')}"
     )
     return "\n".join(lines)
+
+
+def _cli_identity_prefix(profile: Mapping[str, Any]) -> str:
+    parts = ((profile.get("systemInstruction") or {}).get("parts")) or ()
+    text = "".join(p.get("text", "") for p in parts if isinstance(p, Mapping))
+    head, sep, _ = text.lstrip().partition("</identity>")
+    return (head + sep) if sep else ""
+
+
+def _cli_agy_meta(doc: Mapping[str, Any], cli_report: Mapping[str, Any]) -> dict[str, Any]:
+    ext = doc.get("extracted") if isinstance(doc.get("extracted"), Mapping) else {}
+    desktop = ext.get("desktop") if isinstance(ext.get("desktop"), Mapping) else {}
+    cpa = ext.get("cpa") if isinstance(ext.get("cpa"), Mapping) else {}
+    runtime = ext.get("cli_runtime") if isinstance(ext.get("cli_runtime"), Mapping) else {}
+    ident = ext.get("identity") if isinstance(ext.get("identity"), Mapping) else {}
+    aux = ext.get("auxiliary_prompts") if isinstance(ext.get("auxiliary_prompts"), Mapping) else {}
+    smp_entry = aux.get("system_message_preamble")
+    smp_text = (
+        smp_entry["text"].strip()
+        if isinstance(smp_entry, Mapping) and isinstance(smp_entry.get("text"), str)
+        else (smp_entry.strip() if isinstance(smp_entry, str) else "")
+    )
+    profiles = cli_report.get("profiles") or {}
+    mapped_tools = [
+        status
+        for prof in profiles.values()
+        for status in (prof.get("tools") or {}).values()
+        if status != "unmapped"
+    ]
+    return {
+        "coding_opener": str(ident.get("coding_opener") or "").strip(),
+        "coding_full": str(ident.get("coding_full") or "").strip(),
+        "system_message_preamble": smp_text,
+        "desktop_version": desktop.get("version"),
+        "cli_version": runtime.get("version"),
+        "cli_matches_desktop": None,
+        "cpa_version": cpa.get("version"),
+        "cpa_injects_identity": bool(cpa.get("injects_antigravity_identity") is True),
+        "extracted_at": ext.get("at"),
+        "identity_ok": bool(profiles) and all(p.get("system") == "ok" for p in profiles.values()),
+        "coding_full_has_user_request_tag": all(
+            EXPECTED_USER_REQUEST_LINE in _cli_identity_prefix(p)
+            for p in (runtime.get("profiles") or {}).values()
+            if isinstance(p, Mapping)
+        ),
+        "system_message_preamble_status": {
+            "present": bool(smp_text),
+            "verified": "<SYSTEM_MESSAGE>" in smp_text if smp_text else False,
+            "source": (smp_entry.get("source") if isinstance(smp_entry, Mapping) else None) or ("desktop" if smp_text else None),
+            "text_preview": smp_text[:160],
+        },
+        "tool_contracts_total": len(mapped_tools),
+        "tool_contracts_verified": sum(1 for status in mapped_tools if status == "ok"),
+        "getter_changes": ext.get("getter_changes") if isinstance(ext.get("getter_changes"), dict) else {},
+        "failed_rules": dict(cli_report.get("cli_runtime_drift") or {}),
+        "kept_from_previous": list(ext.get("kept_from_previous") or []),
+    }
 
 
 def run_gate(
@@ -997,6 +1058,8 @@ def run_gate(
     warnings: list[str] = []
     cases_checked = 0
     wire_assertions_checked = 0
+    cli_report: dict[str, Any] | None = None
+    cli_identities: dict[str, str] = {}
 
     cc_meta: dict[str, Any] = {
         "version": None,
@@ -1050,10 +1113,32 @@ def run_gate(
             "message": "audit_compiled_agy_request failed to reject dirty probe payload",
         })
 
-    # ── Side 1: Antigravity (agy-features.json + tool_algebra.py) ──
-    agy_failures, agy_warnings, agy_meta, agy_doc = _run_agy_side_checks(agy_path)
-    failures.extend(agy_failures)
-    warnings.extend(agy_warnings)
+    # ── Side 1: Antigravity (sampled CLI runtime when present, else static agy-features.json) ──
+    try:
+        loaded_agy = AF.load_definitions(agy_path)
+    except (OSError, ValueError):
+        loaded_agy = None
+    cli_mode = isinstance(loaded_agy, dict) and isinstance((loaded_agy.get("extracted") or {}).get("cli_runtime"), dict)
+    if cli_mode:
+        from .agy_runtime_check import check_cli_runtime
+
+        agy_doc = loaded_agy
+        cli_report = check_cli_runtime(agy_doc)
+        failures.extend(cli_report["failures"])
+        warnings.extend(cli_report["warnings"])
+        cases_checked += cli_report["cases_checked"]
+        wire_assertions_checked += cli_report["wire_assertions_checked"]
+        agy_meta = _cli_agy_meta(agy_doc, cli_report)
+        raw_profiles = (agy_doc["extracted"]["cli_runtime"].get("profiles") or {})
+        cli_identities = {
+            fam: _cli_identity_prefix(prof)
+            for fam, prof in raw_profiles.items()
+            if isinstance(prof, Mapping)
+        }
+    else:
+        agy_failures, agy_warnings, agy_meta, agy_doc = _run_agy_side_checks(agy_path)
+        failures.extend(agy_failures)
+        warnings.extend(agy_warnings)
     fresh_coding_opener = agy_meta.get("coding_opener") or ""
     fresh_coding_full = agy_meta.get("coding_full") or ""
     fresh_smp = agy_meta.get("system_message_preamble") or ""
@@ -1147,6 +1232,7 @@ def run_gate(
         label: str,
         req: dict[str, Any],
         *,
+        candidate: CandidateSpec = OFFLINE_CANDIDATE,
         route_name: str = "reasoning",
         expect_user_prompts: tuple[str, ...] = (),
         expect_system_message: bool = False,
@@ -1158,7 +1244,6 @@ def run_gate(
         expect_subagent_identity: bool = False,
     ) -> None:
         nonlocal cases_checked, wire_assertions_checked
-        candidate = OFFLINE_CANDIDATE
         for mode, allow_harness in (("harness", True), ("degraded", False)):
             cases_checked += 1
             pipeline = active if allow_harness else degraded
@@ -1198,21 +1283,27 @@ def run_gate(
                     strict=True,
                     check_user_request_tags=True, agy_doc=agy_doc,
                 )
-                if not audit_res.ok:
-                    for v in audit_res.violations:
-                        fail_cc(
-                            proto_key,
-                            f"[{label}] wire audit failed ({v.get('kind')}) at {v.get('location')}",
-                            mode=mode,
-                            snippet=v.get("snippet", ""),
-                        )
+                active_tools = binding.turn.active_tools if (binding is not None and binding.turn is not None) else None
+                filter_cli = getattr(active_tools, "wire_violations", None)
+                audit_viols = filter_cli(wire_body, list(audit_res.violations)) if callable(filter_cli) else list(audit_res.violations)
+                for v in audit_viols:
+                    fail_cc(
+                        proto_key,
+                        f"[{label}] wire audit failed ({v.get('kind')}) at {v.get('location')}",
+                        mode=mode,
+                        snippet=v.get("snippet", ""),
+                    )
 
-                # Assertion 1: messages[0] (role=="system") starts with <identity>\n + live coding_full!
-                expected_sys_prefix = f"<identity>\n{fresh_coding_full}" if fresh_coding_full else "<identity>\nYou are Antigravity"
+                # Assertion 1: messages[0] (role=="system") starts with exact expected AGY <identity>!
+                if cli_mode:
+                    family = "claude" if "claude" in (candidate.upstream or candidate.model).lower() else "gemini"
+                    expected_sys_prefix = cli_identities.get(family) or "<identity>\nYou are Antigravity"
+                else:
+                    expected_sys_prefix = f"<identity>\n{fresh_coding_full}" if fresh_coding_full else "<identity>\nYou are Antigravity"
                 if not first_sys.startswith(expected_sys_prefix):
                     fail_cc(
                         proto_key,
-                        f"[{label}] wire messages[0] (role='system') does not start with '<identity>\\n' + live coding_full",
+                        f"[{label}] wire messages[0] (role='system') does not start with expected AGY <identity>",
                         mode=mode,
                         snippet=first_sys[:180],
                     )
@@ -1223,13 +1314,15 @@ def run_gate(
                         mode=mode,
                         snippet=first_sys[:180],
                     )
-                if expect_subagent_identity and AC.SUBAGENT_IDENTITY_LINE not in first_sys:
-                    fail_cc(
-                        proto_key,
-                        f"[{label}] subagent wire messages[0] missing delegated-subagent identity line",
-                        mode=mode,
-                        snippet=first_sys[:220],
-                    )
+                if expect_subagent_identity:
+                    has_subagent = ("<agent_role>" in first_sys) if cli_mode else (AC.SUBAGENT_IDENTITY_LINE in first_sys)
+                    if not has_subagent:
+                        fail_cc(
+                            proto_key,
+                            f"[{label}] subagent wire messages[0] missing delegated-subagent identity line",
+                            mode=mode,
+                            snippet=first_sys[:220],
+                        )
 
                 # Assertion 2, 3, 4, 7: full wire scan (zero <system-reminder>, zero OVERRIDE,
                 # zero DeferredToolPlaceholder / mcp__ in tools[], zero Claude/Anthropic brand leaks)
@@ -1277,7 +1370,8 @@ def run_gate(
                             mode=mode,
                             snippet=wire_users_joined[:160],
                         )
-                    rev_def = binding.turn.active_tools.reverse_call("search_tools", {"query": f"select:{up_mcp}"})
+                    tool_search_name = "ToolSearch" if cli_mode else "search_tools"
+                    rev_def = binding.turn.active_tools.reverse_call(tool_search_name, {"query": f"select:{up_mcp}"})
                     if (
                         getattr(rev_def, "name", None) != "ToolSearch"
                         or (getattr(rev_def, "input", None) or {}).get("query") != f"select:{nat_mcp}"
@@ -1538,6 +1632,7 @@ def run_gate(
                 },
             ],
         }
+        expected_read_name = "read_file" if cli_mode else "view_file"
         verify_request(
             "protocols.cli_prefixes+environment_bullets",
             f"cli_opener[{idx}]",
@@ -1557,10 +1652,42 @@ def run_gate(
                 "call_wire_mcp_1": TEST_THOUGHT_SIG_MCP,
             },
             expect_assistant_tool_names={
-                "call_wire_read_1": "view_file",
+                "call_wire_read_1": expected_read_name,
                 "call_wire_mcp_1": "mcp_canvas_canvas_get",
             },
         )
+        if cli_mode and idx == 0:
+            claude_cand = OFFLINE_CANDIDATE.model_copy(
+                update={
+                    "id": "antigravity-claude-fixture",
+                    "model": "antigravity/claude-opus-4-6-thinking",
+                    "upstream": "antigravity/claude-opus-4-6-thinking",
+                }
+            )
+            verify_request(
+                "protocols.cli_prefixes+environment_bullets",
+                "cli_opener[0]:claude",
+                req,
+                candidate=claude_cand,
+                expect_user_prompts=(
+                    "Inspect /tmp/app.py and check canvas layout.",
+                    "Summarize what you found.",
+                ),
+                expect_system_message=True,
+                expect_preserved_guidelines=(
+                    "Prefer concise, verified changes.",
+                    "Always run unit tests before committing.",
+                ),
+                expect_mcp_canvas=True,
+                expect_thought_sigs={
+                    "call_wire_read_1": TEST_THOUGHT_SIG_READ,
+                    "call_wire_mcp_1": TEST_THOUGHT_SIG_MCP,
+                },
+                expect_assistant_tool_names={
+                    "call_wire_read_1": expected_read_name,
+                    "call_wire_mcp_1": "mcp_canvas_canvas_get",
+                },
+            )
 
     # ── 2b. subagent_prompts (all extracted openers) ──
     sub_spec = protocols.get("subagent_prompts")
@@ -1600,6 +1727,24 @@ def run_gate(
             expect_mcp_canvas=True,
             expect_subagent_identity=True,
         )
+        if cli_mode and idx == 0:
+            claude_cand = OFFLINE_CANDIDATE.model_copy(
+                update={
+                    "id": "antigravity-claude-fixture",
+                    "model": "antigravity/claude-opus-4-6-thinking",
+                    "upstream": "antigravity/claude-opus-4-6-thinking",
+                }
+            )
+            verify_request(
+                "protocols.subagent_prompts",
+                "subagent_stock[0]:claude",
+                req_stock,
+                candidate=claude_cand,
+                route_name="subagent",
+                expect_user_prompts=("Explore module",),
+                expect_mcp_canvas=True,
+                expect_subagent_identity=True,
+            )
 
         req_minimal = {
             "model": "subagent",
@@ -1847,7 +1992,7 @@ def run_gate(
         runtime_protection=runtime_protection,
         failures=failures,
     )
-    return {
+    report: dict[str, Any] = {
         "ok": len(failures) == 0,
         "claude_features": str(claude_path),
         "agy_features": str(agy_path),
@@ -1857,6 +2002,10 @@ def run_gate(
         "warnings": warnings,
         "drift_report": drift_report,
     }
+    if cli_report is not None:
+        report["profiles"] = cli_report["profiles"]
+        report["cli_runtime_drift"] = cli_report["cli_runtime_drift"]
+    return report
 
 
 def main(argv: list[str] | None = None, *, settings_dir: Path | None = None) -> int:
@@ -1923,7 +2072,7 @@ def main(argv: list[str] | None = None, *, settings_dir: Path | None = None) -> 
         print(f"{YEL}WARNING: {warn}{NC}", file=sys.stderr)
 
     if report["ok"]:
-        if args.report_diff:
+        if args.report_diff or ("profiles" in report and not args.quiet_ok):
             print(format_diff_report(report, color=True))
         elif not args.quiet_ok:
             print(

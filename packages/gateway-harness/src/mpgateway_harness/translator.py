@@ -39,6 +39,8 @@ from .agy_compiler import (
     compile_messages_to_agy_envelopes,
     compile_system_to_agy_xml,
 )
+from .cli_codec import CliToolMap, project_cli_request, record_cli_call_origin, select_cli_profile
+from .cli_system import project_cli_system
 from .commit_gate import CommitGatePolicy
 from .continuation import (
     ContinuationEngine,
@@ -1319,6 +1321,7 @@ class HarnessTranslator:
         extra_agent_guide_names: tuple[str, ...] = (),
         agy_doc: Mapping[str, Any] | None = None,
         claude_doc: Mapping[str, Any] | None = None,
+        target_model: str | None = None,
     ) -> RequestDecision:
         """Inspect incoming frontend request -> 'halt' | 'intercept' | 'forward'."""
         if not isinstance(request, dict):
@@ -1360,6 +1363,53 @@ class HarnessTranslator:
             agy_identity_openers = tuple(identity.cli_opener_sentences(identity.extracted_cli_prefixes(claude_doc)))
 
         body = deepcopy(request)
+
+        selected = select_cli_profile(agy_doc, target_model or str(body.get("model") or ""))
+        if selected:
+            profile, template = selected
+            deferred_mcp: tuple[str, ...] = ()
+            if isinstance(body.get("messages"), list):
+                body["messages"] = self._continuations.fold_history(body["messages"])
+                deferred_mcp, _ = _collect_deferred_tool_names(
+                    body["messages"], extra_deferred_headers=eff_deferred_hdrs,
+                )
+            active = project_cli_request(
+                body,
+                profile,
+                self._continuations.get_call_origins(),
+                self._tool_algebra,
+                deferred_mcp_names=deferred_mcp,
+                scrub_tools=_scrub_unmapped_tool_descriptions,
+            )
+            if isinstance(body.get("messages"), list):
+                _scrub_runtime_listings(
+                    body["messages"],
+                    active,
+                    rename_tools=True,
+                    extra_agent_headers=eff_agent_hdrs,
+                    extra_skill_headers=eff_skill_hdrs,
+                    extra_deferred_headers=eff_deferred_hdrs,
+                    extra_agent_guide_names=eff_guide_names,
+                )
+                if self._compile_agy_xml:
+                    body["messages"] = compile_messages_to_agy_envelopes(body["messages"], active, agy_doc=agy_doc)
+            body["system"] = project_cli_system(
+                body.get("system", ""),
+                template,
+                set(active.semantic_upstream_enabled),
+                identity_openers=agy_identity_openers or (),
+                extra_subagent_openers=eff_subagent,
+                extra_env_bullet_prefixes=eff_env,
+                tool_renames=dict(active.native_to_primary),
+            )
+            binding = TurnBinding(
+                active,
+                str(body.get("model") or ""),
+                SlotReport(),
+                RecentReadIndex(),
+                DriftVerdict("AUTO_MITIGATED" if active.drift else "OK"),
+            )
+            return RequestDecision(action="forward", body=body, binding=binding)
 
         # 2. Project tool declarations (collision-safe, unmodified standard Claude Code schemas).
         raw_tools = request.get("tools")
@@ -1487,7 +1537,8 @@ class HarnessTranslator:
         """Create a per-connection adaptive SSE state machine (with optional CommitGate)."""
         return StreamToolFilter(
             binding.active_tools,
-            continuations=self._continuations if self._enable_optimistic_recovery or binding.active_tools.enable_continuations else None,
+            continuations=self._continuations if (self._enable_optimistic_recovery or binding.active_tools.enable_continuations
+                                                  or isinstance(binding.active_tools, CliToolMap)) else None,
             recent_reads=binding.recent_reads if self._enable_dynamic_downgrade else None,
             commit_gate_policy=commit_gate_policy,
             model=binding.model,
@@ -1563,7 +1614,10 @@ class HarnessTranslator:
 
             if isinstance(outcome, DirectCall):
                 emitted_tool = True
-                if (
+                if isinstance(binding.active_tools, CliToolMap):
+                    if origin := record_cli_call_origin(call_id, name, arg_dict, outcome):
+                        call_origins.append(origin)
+                elif (
                     outcome.name == "Edit"
                     and self._enable_optimistic_recovery
                     and binding.active_tools.can_continue_with_read
@@ -1606,7 +1660,7 @@ class HarnessTranslator:
             else:
                 assert isinstance(outcome, CodecFailure)
                 policy = self._buffer_limits.failure_policy
-                if policy == "error_event":
+                if policy == "error_event" or isinstance(binding.active_tools, CliToolMap):
                     # An aggregate response has no event channel: return the same
                     # Anthropic error envelope instead of a partial assistant message.
                     return _codec_error_payload(outcome.reason)

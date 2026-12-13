@@ -411,6 +411,10 @@ def synthesize_step2(
     orig_in = plan.orig_input
     is_err = bool(step1_result.get("is_error"))
 
+    if kind in ("edit_full_file", "cli_create", "cli_append"):
+        from .cli_codec import synthesize_cli_step2
+        return synthesize_cli_step2(orig_id, plan, step1_result)
+
     if kind == "write_append":
         target_file = orig_in["TargetFile"]
         code_content = orig_in["CodeContent"]

@@ -241,6 +241,7 @@ _SYSTEM_ROLES = frozenset({"system", "developer"})
 _ANTIGRAVITY_WRAPPER_HEADERS: dict[str, str] = {
     "Another Claude session sent a message": "Another Antigravity session sent a message",
     "Another Claude session sent a message:": "Another Antigravity session sent a message:",
+    "Another Claude session sent you a message:": "Another Antigravity session sent you a message:",
     "Another Claude session sent a message while you were working:":
         "Another Antigravity session sent a message while you were working:",
 }

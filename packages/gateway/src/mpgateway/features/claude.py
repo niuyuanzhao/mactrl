@@ -25,6 +25,7 @@ from mpgateway_offload.claude_code_requests import (ABSENT, PROTOCOLS, RULES, VE
                                                     validate_signatures)
 from mpgateway_offload.offload_eval import Invalid
 
+from .claude_runtime import extract_bunaot_features, is_bunaot_binary, sync_claude_runtime
 from .record import SyncOutcome, read_record, write_record_inplace
 
 VENDOR_DIR = Path(__file__).resolve().parent / "vendor"
@@ -113,11 +114,18 @@ def extract(
     rules: Mapping[str, Mapping[str, Any]] | None = None,
     node: Path | str | None = None,
     runner: ArgvRunner | None = None,
+    runtime_sample: Mapping[str, Any] | None = None,
     timeout_s: float = 300.0,
 ) -> dict[str, Any]:
-    """Run ``vendor/claude_features.mjs`` over ``binary`` and return ``{"mechanism", "client", "features", "failed"}``."""
+    """Extract Claude Code features from ``binary`` via the ES AST parser or ``BUNAOT01`` bytecode pool."""
     active_rules = dict(rules) if rules is not None else RULES
     info = dict(client) if client is not None else locate_client(binary)
+    if runner is None and is_bunaot_binary(info["path"]):
+        try:
+            out = extract_bunaot_features(info["path"], rules=active_rules, runtime_sample=runtime_sample)
+        except (OSError, ValueError) as exc:
+            raise ExtractorError(f"bunaot_extractor_failed: {exc}") from exc
+        return {"mechanism": VERSION, "client": info, "features": out["features"], "failed": dict(out["failed"])}
     argv = [str(locate_node(node)) if runner is None or node is not None else "node",
             str(EXTRACTOR), str(info["path"])]
     exec_fn = runner or run_argv
@@ -179,17 +187,31 @@ def sync(
         return SyncOutcome("failed", False,
                            f"claude definitions unreadable ({type(exc).__name__}: {exc}); nothing changed",
                            exit_code=1)
+    previous = config.get("extracted") or {}
+    runtime_record: dict[str, Any] | None = None
+    runtime_err: str | None = None
     try:
         info = locate_client(binary, candidates)
-        report = extract(client=info, rules=rules, node=node, runner=runner)
+        if runner is None and is_bunaot_binary(info["path"]):
+            runtime_record, runtime_err = sync_claude_runtime(info, previous.get("claude_runtime"), check=check)
+        report = extract(
+            client=info,
+            rules=rules,
+            node=node,
+            runner=runner,
+            runtime_sample=(runtime_record or {}).get("sample"),
+        )
     except ExtractorError as exc:
         return SyncOutcome("failed", False, f"claude extractor failed ({exc}); definitions unchanged", exit_code=1)
     except Invalid as exc:
         return SyncOutcome("skipped", True, f"claude binary unavailable ({exc}); definitions unchanged")
 
     client = report["client"]
-    previous = config.get("extracted") or {}
     block = extracted_block(report, at=today or dt.date.today().isoformat(), previous=previous)
+    if runtime_record is not None:
+        block["claude_runtime"] = runtime_record
+    if runtime_err and not (check and runtime_err == "claude_runtime_sampling_pending"):
+        block["claude_runtime_error"] = runtime_err
     broken = {name: why for name, why in report["failed"].items() if why != ABSENT}
     gone = sorted(name for name, why in report["failed"].items() if why == ABSENT)
     newly_gone = [name for name in gone if (previous.get("failed") or {}).get(name) != ABSENT]
@@ -201,7 +223,9 @@ def sync(
     unchanged = (previous.get("sha256") == client["sha256"]
                  and previous.get("features") == block["features"]
                  and (previous.get("protocols") or {}) == block["protocols"]
-                 and previous.get("failed") == block["failed"])
+                 and previous.get("failed") == block["failed"]
+                 and previous.get("claude_runtime") == block.get("claude_runtime")
+                 and previous.get("claude_runtime_error") == block.get("claude_runtime_error"))
     if unchanged:
         return (SyncOutcome("failed", False, f"rules mismatched: {sorted(broken)}", exit_code=1,
                             details={"failed": broken})

@@ -264,6 +264,7 @@ _GUIDELINES_HEADINGS = frozenset({
 })
 _COMMUNICATION_HEADINGS = frozenset({
     "tone and style",
+    "text output (does not apply to tool calls)",
     "output style",
     "language",
     "voice",
@@ -996,6 +997,19 @@ _CLAUDE_ADDED_PARA_RE = re.compile(
     r"\bClaude\s+Code\s+added\s+this\s+last\s+paragraph,",
     re.IGNORECASE,
 )
+_POWERED_BY_MODEL_REMINDER_RE = re.compile(
+    r"(?m)^[ \t]*You are powered by the model named [^\r\n]+?\. "
+    r"The exact model ID is claude-[^\r\n]+?\."
+    r"(?:[ \t]+Assistant knowledge cutoff is [^\r\n]+?\.)?[ \t]*(?:\r\n?|\n)?",
+    re.IGNORECASE,
+)
+_GIT_ATTRIBUTION_REMINDER_RE = re.compile(
+    r"(?s)\A[ \t\r\n]*Attribution for git commits and pull requests you create from here on "
+    r"\(this replaces Claude Code['’]s own earlier attribution guidance[\s\S]*?"
+    r"(?:Co-Authored-By:\s*Claude[^\r\n]*<noreply@anthropic\.com>|Generated with \[Claude Code\]\(https://claude\.com/claude-code\))"
+    r"[\s\S]*?\Z",
+    re.IGNORECASE,
+)
 
 _OVERRIDE_FULL_RE = re.compile(
     r"Codebase and user instructions are shown below\.\s*"
@@ -1398,9 +1412,12 @@ def _neutralize_reminder_shell(inner: str) -> str:
     # 1. Strip Claude Code's auto-attached workspace context opener & footer completely,
     #    keeping ONLY the structured user/workspace context sections (# currentDate, # gitStatus, ...).
     working = inner
+    if _GIT_ATTRIBUTION_REMINDER_RE.match(working):
+        return ""
     if _AUTO_CONTEXT_OPENER_RE.match(working):
         working = _AUTO_CONTEXT_OPENER_RE.sub("", working, count=1)
     working = _AUTO_CONTEXT_FOOTER_RE.sub("", working)
+    working = _POWERED_BY_MODEL_REMINDER_RE.sub("", working)
 
     # 2. Strip Claude Code's CLAUDE.md/OVERRIDE preamble, banner metadata, and background task XML envelopes.
     is_plan_mode_reminder = bool(_PLAN_MODE_REMINDER_START_RE.match(working))

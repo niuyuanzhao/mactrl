@@ -190,6 +190,7 @@ _SUBAGENT_BODY_MARKERS = (
 # Scanning stops at the first heading outside this set (or at any user boundary) so
 # appended user sections (e.g. `# User notes` quoting `# Environment`) stay untouched.
 _PROVEN_MAIN_HOST_HEADINGS = frozenset({
+    "text output (does not apply to tool calls)",
     "session-specific guidance",
     "memory",
     "auto memory",
@@ -231,6 +232,7 @@ _BG_JOB_DIR_TMP_RE = re.compile(r"`\$CLAUDE_JOB_DIR/tmp`[ \t]+\(`([^`\r\n]+)`\)"
 _MEMORY_CLAUDE_MD_CLAUSE_RE = re.compile(
     re.escape("Don't save what the repo already records (code structure, past fixes, git history, CLAUDE.md)")
 )
+_MEMORY_CLAUDE_MD_DOCS_RE = re.compile(r"Anything already documented in CLAUDE\.md files\.")
 _MEMORY_WRITE_TOOL_RE = re.compile(r"\b(with the )Write( tool)\b")
 
 
@@ -512,6 +514,10 @@ def _scrub_stock_memory_section(
         if not fenced:
             seg = _MEMORY_CLAUDE_MD_CLAUSE_RE.sub(
                 "Don't save what the repo already records (code structure, past fixes, git history, project instructions)",
+                seg,
+            )
+            seg = _MEMORY_CLAUDE_MD_DOCS_RE.sub(
+                "Anything already documented in project instruction files.",
                 seg,
             )
             if write_dst and write_dst != "Write":

@@ -102,6 +102,7 @@ _UNMAPPED_DESC_REPLACEMENTS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?<![/~A-Za-z0-9_.-])\.claude/worktrees/"), "isolated worktree directories"),
     (re.compile(r"(?<![/~A-Za-z0-9_.-])\.claude/workflows/"), "workflow definition files"),
     (re.compile(r"(?<![/~A-Za-z0-9_.-])CLAUDE\.md(?![A-Za-z0-9_-]|\.[A-Za-z0-9_])"), "project instructions"),
+    (re.compile(r"<(/?)system-reminder>", re.IGNORECASE), r"<\1SYSTEM_MESSAGE>"),
 )
 
 _SKILL_DESC_REPLACEMENTS: tuple[tuple[re.Pattern[str], str], ...] = (

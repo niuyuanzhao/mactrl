@@ -560,6 +560,33 @@ def _format_deferred_header_line(raw_header: str) -> str:
     return f"{h}:"
 
 
+def _hydrate_claude_runtime_sample(sample: Mapping[str, Any]) -> dict[str, Any]:
+    """Expand normalized ``$SANDBOX_HOME`` / ``$PROMPT`` placeholders for offline wire verification."""
+    replacements = (
+        ("$SANDBOX_HOME_SLUG", "-tmp-claude-gate"),
+        ("$SANDBOX_HOME", "/tmp/claude-gate"),
+        ("$DATE", "2026-12-13"),
+        ("$OS_VERSION", "Darwin 27.0.0"),
+        ("$PROMPT", "Inspect workspace files."),
+    )
+
+    def _walk(value: Any) -> Any:
+        if isinstance(value, str):
+            out = value
+            for src, dst in replacements:
+                out = out.replace(src, dst)
+            return out
+        if isinstance(value, list):
+            return [_walk(item) for item in value]
+        if isinstance(value, Mapping):
+            return {k: _walk(v) for k, v in value.items()}
+        return value
+
+    hydrated = _walk(sample)
+    hydrated.setdefault("max_tokens", 1024)
+    return hydrated
+
+
 def _format_listing_header_line(raw_header: str) -> str:
     h = raw_header.strip()
     return h if h.endswith(":") else f"{h}:"
@@ -1973,6 +2000,69 @@ def run_gate(
             expect_user_prompts=("Fix the test suite.",),
             expect_mcp_canvas=True,
         )
+
+    # ── 2f. Live sampled Claude Code first-turn request (when recorded in claude_runtime) ──
+    cc_runtime = ext.get("claude_runtime")
+    live_sample = cc_runtime.get("sample") if isinstance(cc_runtime, Mapping) else None
+    if isinstance(live_sample, Mapping):
+        hydrated_live = _hydrate_claude_runtime_sample(live_sample)
+        live_targets: list[tuple[str, CandidateSpec]] = [("live_first_turn:gemini", OFFLINE_CANDIDATE)]
+        if cli_mode:
+            live_targets.append((
+                "live_first_turn:claude",
+                OFFLINE_CANDIDATE.model_copy(
+                    update={
+                        "id": "antigravity-claude-fixture",
+                        "model": "antigravity/claude-opus-4-6-thinking",
+                        "upstream": "antigravity/claude-opus-4-6-thinking",
+                    }
+                ),
+            ))
+        for label, cand in live_targets:
+            cases_checked += 1
+            wire_assertions_checked += 1
+            demoted, binding, _ = active.shape(cand, deepcopy(hydrated_live), "reasoning")
+            wire_body = active.project(cand, demoted)
+            fc_reason, fc_viols = active.audit(cand, demoted, wire_body, original=hydrated_live, binding=binding)
+            if fc_reason is not None:
+                fail_cc(
+                    "claude_runtime.first_turn",
+                    f"[{label}] runtime route audit rejected live Claude first turn: {fc_reason}",
+                    mode="harness",
+                    snippet=str(fc_viols[:2])[:160],
+                )
+            audit_res = AC.audit_compiled_agy_request(
+                wire_body, strict=True, check_user_request_tags=True, agy_doc=agy_doc,
+            )
+            active_tools = binding.turn.active_tools if (binding is not None and binding.turn is not None) else None
+            filter_cli = getattr(active_tools, "wire_violations", None)
+            audit_viols = filter_cli(wire_body, list(audit_res.violations)) if callable(filter_cli) else list(audit_res.violations)
+            for v in audit_viols:
+                fail_cc(
+                    "claude_runtime.first_turn",
+                    f"[{label}] wire audit failed ({v.get('kind')}) at {v.get('location')}",
+                    mode="harness",
+                    snippet=v.get("snippet", ""),
+                )
+            for hit in _scan_wire_body(wire_body, scan_tools=True, scan_envelopes=True):
+                fail_cc(
+                    "claude_runtime.first_turn",
+                    f"[{label}] wire leak rule '{hit['rule']}' matched '{hit['match']}' at {hit['location']}",
+                    mode="harness",
+                    snippet=hit["snippet"],
+                )
+            # Confirm degraded mode blocks live Claude coding requests fail-closed.
+            deg_demoted, deg_binding, _ = degraded.shape(cand, deepcopy(hydrated_live), "reasoning")
+            deg_wire = degraded.project(cand, deg_demoted)
+            deg_reason, _ = degraded.audit(cand, deg_demoted, deg_wire, original=hydrated_live, binding=deg_binding)
+            if deg_reason is None:
+                failures.append({
+                    "side": "Runtime",
+                    "key": f"fail_closed.claude_runtime.{label}",
+                    "message": f"[{label}] runtime route audit failed to block degraded live Claude request!",
+                })
+            else:
+                runtime_protection["degraded_coding_blocked"] = True
 
     cc_meta["protocol_counts"] = {
         "cli_prefixes": len(cli_texts),

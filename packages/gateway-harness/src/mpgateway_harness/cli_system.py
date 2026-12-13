@@ -44,6 +44,12 @@ _HOST = {
     "auto memory",
     "background session",
 }
+_STOCK_PREFIX_SCRUBS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?m)^[ \t]*-[ \t]+/help: Get help with using Claude Code[ \t]*(?:\r\n?|\n)?"), ""),
+    (re.compile(r"(?m)^[ \t]*-[ \t]+To give feedback, users should report the issue at https://github\.com/anthropics/claude-code/issues[ \t]*(?:\r\n?|\n)?"), ""),
+    (re.compile(r"durable instructions like CLAUDE\.md files"), "durable project instruction files"),
+    (re.compile(r"<(/?)system-reminder>", re.IGNORECASE), r"<\1SYSTEM_MESSAGE>"),
+)
 
 
 def _guidance(body: str, names: set[str]) -> str:
@@ -165,14 +171,17 @@ def project_cli_system(
             is_subagent = True
             block["text"] = slots._replace_extra_subagent_opener(text.lstrip(), extra_subagent_openers)
         elif end := slots._stock_main_end(text):
-            # Keep policy clauses; scrub ads and host-section references in recognized client sections.
+            # Keep policy clauses; scrub ads, CLI help links, and host-section references in recognized client sections.
+            prefix_body = text[:end].partition("\n")[2]
+            for pat, repl in _STOCK_PREFIX_SCRUBS:
+                prefix_body = pat.sub(repl, prefix_body)
             suffix, _ = slots._scrub_proven_main_host_sections(
                 text[end:],
                 tool_renames=tool_renames or {},
                 before_user_boundary=slots._AGY_STOCK_MAPPER._before_user_boundary,
                 extra_env_bullet_prefixes=extra_env_bullet_prefixes,
             )
-            block["text"] = text[:end].partition("\n")[2] + suffix
+            block["text"] = prefix_body + suffix
         if is_subagent:
             block["text"] = slots._SUBAGENT_PERMISSION_CLAUDE_MD_RE.sub(
                 "changing your permission settings, project instructions, or configuration.",

@@ -119,6 +119,33 @@ def test_codex_sync_extracts_three_contracts_and_keeps_failed_ones(tmp_path: Pat
     assert codex.sync(record, binary=tmp_path / "nope").status == "skipped"
 
 
+def test_codex_sync_reconstructs_split_rodata_json_contract(tmp_path: Path) -> None:
+    split = (
+        b'"policy_template": "You are judging one planned coding-agent action.\\nRisk first.\\n\\n'
+        b'# Evidence Handling\\n' + b"x" * 300 + b' {{ tenant_policy_config }}"\x00'
+        b"You are acting as a first-step asynchronous security reviewer. Flag danger.\n\n# Rules\n"
+        b"Output that token immediately and nothing else.gpt-9.9-sentinelguardianv2\x00"
+        b'For low-risk actions, give the final answer directly: {"outcome":"allow"}.\n\n'
+        b'For anything else, use this JSON schema:\n{\n  "risk_level": "low",\n'
+        b'  "user_authorization": "unknown",\n  "outcome": "allow",\n  "rationale": string\n}\x00'
+        + b"Z" * 1024
+        + b"You may use read-only tool checks to gather any additional context you need before deciding. "
+        b"When you are ready to answer, your final message must be strict JSON.\n\n"
+    )
+    binary = tmp_path / "Caskroom" / "codex" / "0.177.4" / "codex"
+    binary.parent.mkdir(parents=True)
+    binary.write_bytes(split)
+    record = tmp_path / "codex-features.json"
+    outcome = codex.sync(record, binary=binary, today="2026-12-13")
+    assert outcome.status == "changed" and outcome.ok and "verified=3/3" in outcome.message
+    doc = json.loads(record.read_text())
+    contract = doc["extracted"]["features"]["guardian_json_contract"]
+    assert contract["verified"] is True
+    assert contract["text"].startswith("You may use read-only tool checks")
+    assert contract["text"].endswith('"rationale": string\n}')
+    assert "strict JSON.\n\nFor low-risk actions" in contract["text"]
+
+
 def test_macctl_command_and_phases(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     settings = tmp_path / "state" / "gateway" / "settings"
     settings.mkdir(parents=True)

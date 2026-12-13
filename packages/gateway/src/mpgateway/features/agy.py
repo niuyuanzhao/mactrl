@@ -71,6 +71,7 @@ AUXILIARY_PROMPT_RULES: dict[str, dict[str, Any]] = {
         ),
         "anchor": "You are a safety agent responsible for monitoring an automation agent",
         "role_usage": "tracked_reference",
+        "optional": True,
     },
     "safety_rater": {
         "pattern": (
@@ -780,7 +781,8 @@ def _extract_auxiliary_prompts(data: bytes) -> tuple[dict[str, Any], dict[str, s
     for name, spec in AUXILIARY_PROMPT_RULES.items():
         matches = list(re.finditer(spec["pattern"], data, re.S))
         if not matches:
-            failed[f"aux:{name}"] = "anchor_absent_from_build"
+            if not spec.get("optional"):
+                failed[f"aux:{name}"] = "anchor_absent_from_build"
             continue
         texts = sorted({m.group(0).decode("utf-8", errors="replace") for m in matches})
         text = texts[0]
@@ -990,8 +992,8 @@ def extracted_block(
 
     auxiliary = dict(report.get("auxiliary_prompts") or {})
     prev_aux = prev.get("auxiliary_prompts") or {}
-    for name in AUXILIARY_PROMPT_RULES:
-        if name not in auxiliary and isinstance(prev_aux.get(name), dict):
+    for name, spec in AUXILIARY_PROMPT_RULES.items():
+        if name not in auxiliary and not spec.get("optional") and isinstance(prev_aux.get(name), dict):
             auxiliary[name] = prev_aux[name]
             kept.append(f"aux:{name}")
 

@@ -197,3 +197,36 @@ def test_host_reminders_stop_at_user_boundary_and_skip_fences(boundary):
     assert "See `<SYSTEM_MESSAGE>` and <SYSTEM_MESSAGE>...</SYSTEM_MESSAGE>." in output
     assert user in output and fenced in output
     assert "<additional_instructions>\n" + user in output
+
+
+def test_21346_text_output_heading_and_stock_prefix_scrubs():
+    body = (
+        "You are an agent working with the user toward their goals, using your own judgment along the way. "
+        "Use the instructions below and the tools available to you to assist the user.\n\n"
+        "# System\n"
+        " - Tool results and user messages may include <system-reminder> or other tags.\n"
+        "  - /help: Get help with using Claude Code\n"
+        "  - To give feedback, users should report the issue at https://github.com/anthropics/claude-code/issues\n"
+        "# Executing actions with care\n"
+        "Confirm unless authorized in advance in durable instructions like CLAUDE.md files.\n"
+        "# Tone and style\n"
+        " - Only use emojis if the user explicitly requests it. Avoid using emojis in all communication unless asked.\n"
+        " - Your responses should be short and concise.\n"
+        " - When referencing specific functions or pieces of code include the pattern file_path:line_number to allow the user to easily navigate to the source code location.\n"
+        ' - Do not use a colon before tool calls. Your tool calls may not be shown directly in the output, so text like "Let me read the file:" followed by a read tool call should just be "Let me read the file." with a period.\n\n'
+        "# Text output (does not apply to tool calls)\n"
+        "Give brief status updates.\n\n"
+        "# auto memory\n"
+        "- Anything already documented in CLAUDE.md files.\n\n"
+        "# Environment\n"
+        " - The most recent Claude models are the Claude 5 family. Model IDs — Fable 5.2: 'claude-fable-5-2'.\n"
+        " - Claude Code is available as a CLI in the terminal, desktop app (Mac/Windows), web app (claude.ai/code), and IDE extensions (VS Code, JetBrains).\n"
+    )
+    out = project_cli_system(body, _TEMPLATE, set())
+    assert "<system-reminder>" not in out
+    assert "<SYSTEM_MESSAGE>" in out
+    assert "/help: Get help with using Claude Code" not in out
+    assert "anthropics/claude-code/issues" not in out
+    assert "CLAUDE.md" not in out
+    assert "The most recent Claude models" not in out
+    assert "Give brief status updates." in out

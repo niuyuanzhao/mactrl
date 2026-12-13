@@ -32,6 +32,8 @@ _AUTO_REVIEW_ANCHOR = b'"policy_template": "You are judging one planned coding-a
 _GUARDIAN_V2_START = b"You are acting as a first-step asynchronous security reviewer."
 _GUARDIAN_V2_END = b"Output that token immediately and nothing else."
 _JSON_START = b"You may use read-only tool checks to gather any additional context you need before deciding."
+_JSON_LEAD_END = b"strict JSON.\n\n"
+_JSON_BODY_START = b"For low-risk actions, give the final answer directly:"
 _JSON_END = b'"rationale": string\n}'
 _CASK_VERSION_RE = re.compile(r"/Caskroom/codex/([^/]+)/")
 _MODEL_ID_RE = re.compile(rb"\A([a-z0-9][a-z0-9._-]{2,48})")
@@ -141,10 +143,22 @@ def _json_contract(data: bytes) -> tuple[dict[str, Any] | None, str | None]:
     if start < 0:
         return None, "guardian_json_contract_anchor_absent"
     marker = data.find(_JSON_END, start, start + 2_000)
-    if marker < 0:
-        return None, "guardian_json_contract_end_absent"
+    if marker >= 0:
+        raw = data[start:marker + len(_JSON_END)]
+    else:
+        lead_end = data.find(_JSON_LEAD_END, start, start + 512)
+        if lead_end < 0:
+            return None, "guardian_json_contract_end_absent"
+        window_lo, window_hi = max(0, start - 16_384), min(len(data), start + 16_384)
+        body_start = data.find(_JSON_BODY_START, window_lo, window_hi)
+        if body_start < 0:
+            return None, "guardian_json_contract_end_absent"
+        body_end = data.find(_JSON_END, body_start, min(window_hi, body_start + 2_000))
+        if body_end < 0:
+            return None, "guardian_json_contract_end_absent"
+        raw = data[start:lead_end + len(_JSON_LEAD_END)] + data[body_start:body_end + len(_JSON_END)]
     try:
-        text = data[start:marker + len(_JSON_END)].decode("utf-8")
+        text = raw.decode("utf-8")
     except UnicodeDecodeError:
         return None, "guardian_json_contract_decode_error"
     if '"outcome":"allow"' not in text or '"risk_level"' not in text or '"user_authorization"' not in text:

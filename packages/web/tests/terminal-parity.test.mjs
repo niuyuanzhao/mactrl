@@ -774,7 +774,7 @@ test('terminal math overlay: renders in place, falls back to a mark, measures ag
   await tick(); await tick(); await tick();
   assert.deepEqual(kinds(), ['ws-math-inplace@54px,66px'], 'measured again in the loaded face: rendered');
   const body = findAll(layer, (n) => n.classList?.contains('ws-math-inplace-body'))[0];
-  assert.equal(body.style.transform, 'translateY(-50%) scale(1)');
+  assert.equal(body.style.transform, 'translateY(-50%) scale(1.0833333333333333)'); // the row's height (13/12) under 1.21
   // More fonts arrive: the same drawing is measured again in place (80 px: scale 0.825), not rebuilt;
   // a refresh (the typesetter arriving) re-anchors without rebuilding either.
   const cover = body.parentNode;
@@ -1127,7 +1127,9 @@ test('terminal math overlay: inline formulas sit left in their cells, wrapped on
   // The wrapped formula's short first piece (row 0, cols 36-39) is blanked on its own colours.
   assert.deepEqual(blanks.map((b) => [b.style.left, b.style.top, b.style.width, b.style.background]), [['216px', '0px', '24px', '#000']]);
   const bodies = rig.nodes('ws-math-inplace-body');
-  assert.deepEqual(bodies.map((b) => [b.style.left, b.style.transform]), [['0', 'translateY(-50%) scale(1)'], ['0', 'translateY(-50%) scale(1)']]);
+  // Natural size is 1.21x the terminal font; a 12 px tall formula in a 13 px row is limited to 13/12.
+  const rowFit = 'translateY(-50%) scale(1.0833333333333333)';
+  assert.deepEqual(bodies.map((b) => [b.style.left, b.style.transform]), [['0', rowFit], ['0', rowFit]]);
   assert.equal(paletteColor(2, { green: '#00ff00' }), '#00ff00');
   assert.equal(paletteColor(9, {}), '#ef2929');
   assert.equal(paletteColor(16), 'rgb(0, 0, 0)');
@@ -1159,8 +1161,8 @@ test('terminal math overlay: a display block covers every row it spans, out to t
   const bodyLeft = (r, top) => parseFloat(r.nodes('is-display').find((c) => top === undefined || c.style.top === top)
     .childNodes.find((n) => n.classList?.contains('ws-math-inplace-body')).style.left);
   assert.equal(bodyLeft(rig), 87);
-  // Five rows of room: it grows to twice the terminal font (capped), not just to fit.
-  assert.equal(rig.nodes('ws-math-inplace-body')[0].style.transform, 'translate(-50%, -50%) scale(2)');
+  // Five rows of room do not make it bigger: it stays at its natural size, 1.21x the terminal font.
+  assert.equal(rig.nodes('ws-math-inplace-body')[0].style.transform, 'translate(-50%, -50%) scale(1.21)');
   // Ten cells centred on column 19 join the estimate: (966 + 190) / 68 = 17.0, only half a column
   // away, so the formula stays where it is.
   const lower = screen.split('\n');
@@ -1193,16 +1195,16 @@ test('terminal math overlay: a display block covers every row it spans, out to t
   assert.equal(bodyLeft(indented), 90);
   indented.overlay.dispose();
   // Full lines centre it on the text column (column 21: 114 px, the cover's middle); a formula wider
-  // than the room the axis leaves shifts only as far as it must (200 px: centre at 100 px, left edge on
-  // its own column).
+  // than the room the axis leaves shifts only as far as it must (150 px at 1.21: centre 90.75 px in, its
+  // left edge on its own column).
   const full = '上下两段都写满整行的文字一直到终端右边';
   const across = await centred([`  ${full}`, '', '  $$x+y$$', '', `  ${full}`], `${full}\n\n$$x+y$$\n\n${full}`);
   assert.equal(bodyLeft(across), 114);
   across.overlay.dispose();
   const broad = await centred(['  Short line above it.', '', '  $$x+y$$', '', '  Short line below it.'],
     'Short line above it.\n\n$$x+y$$\n\nShort line below it.',
-    (tex, display, target) => { target.getBoundingClientRect = () => ({ width: display ? 200 : 40, height: 13 }); });
-  assert.equal(bodyLeft(broad), 100);
+    (tex, display, target) => { target.getBoundingClientRect = () => ({ width: display ? 150 : 40, height: 13 }); });
+  assert.equal(bodyLeft(broad), 90.75);
   broad.overlay.dispose();
   // One axis for every formula on the screen, however far each sits from which text: the full row at
   // the top and the short row both count, (38*21 + 10*7) / 48 = 18.08, 18 columns, 96 px for both
@@ -1214,6 +1216,9 @@ test('terminal math overlay: a display block covers every row it spans, out to t
   const one = await centred(axisRows, 'ABCDEFGHIJ\n\n$$x+y$$\n\n$$\\alpha+\\beta+\\gamma+\\delta+z$$');
   assert.equal(one.nodes('is-display').length, 2, 'both blocks are typeset');
   assert.deepEqual([bodyLeft(one, `${12 * 13}px`), bodyLeft(one, `${14 * 13}px`)], [96, 96]);
+  // Both are taller than a row at their natural size, but neither takes the blank row between them:
+  // the upper one shrinks to its row, the lower one borrows the free row under it instead.
+  assert.deepEqual(one.nodes('is-display').map((c) => [c.style.top, c.style.height]), [['156px', '13px'], ['182px', '26px']]);
   one.overlay.dispose();
 
   // A one-row display formula taller than its row takes the blank row above and below.
@@ -1224,7 +1229,7 @@ test('terminal math overlay: a display block covers every row it spans, out to t
   await grow.settle();
   const cover = () => grow.nodes('is-display').map((c) => [c.style.top, c.style.height]);
   assert.deepEqual(cover(), [['13px', '39px']]);
-  assert.equal(grow.nodes('ws-math-inplace-body')[0].style.transform, 'translate(-50%, -50%) scale(1.3)'); // 39 px of room for 30
+  assert.equal(grow.nodes('ws-math-inplace-body')[0].style.transform, 'translate(-50%, -50%) scale(1.21)'); // natural: 36 of 39 px
   // Text appears in the row below: the formula keeps the row above only and shrinks to fit (26/30).
   lines[3] = '  另起一行。';
   grow.buffer.setText(`${lines.join('\n')}\n`);
@@ -1339,10 +1344,14 @@ test('terminal math overlay: stays off a selection until the next plain click or
   // A right click opens a menu: the layer stays.
   rig.element.dispatch('pointerdown', { button: 2, clientX: 10, clientY: 10, pointerType: 'mouse' });
   assert.equal(rig.held(), false);
-  // A drag leaves a selection: hidden past the release, back after a key.
+  // A press alone hides nothing; a drag past 4 px starts a selection: hidden from then on, past the
+  // release, back after a key.
   rig.element.dispatch('pointerdown', { button: 0, clientX: 10, clientY: 10, pointerType: 'mouse' });
-  assert.equal(rig.held(), true);
+  assert.equal(rig.held(), false);
+  rig.doc.dispatch('pointermove', { clientX: 13, clientY: 12 });
+  assert.equal(rig.held(), false, 'within 4 px it is still a click');
   rig.doc.dispatch('pointermove', { clientX: 40, clientY: 12 });
+  assert.equal(rig.held(), true);
   rig.doc.dispatch('pointerup', { clientX: 40, clientY: 12, detail: 1 });
   await rig.settle(400);
   assert.equal(rig.held(), true);
@@ -1358,14 +1367,25 @@ test('terminal math overlay: stays off a selection until the next plain click or
   rig.doc.dispatch('pointerup', { clientX: 10, clientY: 10, detail: 1 });
   await rig.settle(160);
   assert.equal(rig.held(), false);
-  // A touch swipe only scrolls; a touch long press selects.
+  // A touch swipe only scrolls: the formulas stay drawn the whole time, and re-anchoring goes on
+  // under the finger. A touch held still for 400 ms selects: hidden from then on.
   rig.element.dispatch('pointerdown', { button: 0, clientX: 10, clientY: 10, pointerType: 'touch' });
   rig.doc.dispatch('pointermove', { clientX: 10, clientY: 80 });
+  await rig.settle(600);
+  assert.equal(rig.held(), false, 'not hidden during the swipe');
+  const runs = rig.calls.length;
+  rig.write();
+  await rig.settle(1600); // the trailing pass asks the transcript
+  await rig.settle(100);
+  assert.ok(rig.calls.length > runs, 're-anchored (and asked the transcript) during the swipe');
   rig.doc.dispatch('pointerup', { clientX: 10, clientY: 80 });
   await rig.settle(160);
   assert.equal(rig.held(), false);
   rig.element.dispatch('pointerdown', { button: 0, clientX: 10, clientY: 10, pointerType: 'touch' });
-  rig.timers.advance(450);
+  rig.timers.advance(350);
+  assert.equal(rig.held(), false);
+  rig.timers.advance(100);
+  assert.equal(rig.held(), true, 'a long press hides it before the release');
   rig.doc.dispatch('pointerup', { clientX: 10, clientY: 10 });
   await rig.settle(400);
   assert.equal(rig.held(), true);
@@ -1469,7 +1489,8 @@ test('terminal math overlay: a typesetter that is still loading is retried, and 
   rig.element.dispatch('pointerdown', { button: 0, clientX: 10, clientY: 10, pointerType: 'mouse' });
   release();
   await rig.settle(0);
-  assert.equal(rig.held(), true, 'the fetch finishing does not show the layer under a held button');
+  assert.deepEqual([rig.nodes('ws-math-mark').length, rig.nodes('ws-math-inplace').length], [1, 0],
+    'the fetch finishing does not repaint under a press that may become a selection');
   rig.doc.dispatch('pointerup', { clientX: 10, clientY: 10, detail: 1 });
   await rig.settle(160);
   assert.equal(rig.held(), false);

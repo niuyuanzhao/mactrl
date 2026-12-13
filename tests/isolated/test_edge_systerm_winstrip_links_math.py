@@ -655,6 +655,64 @@ def test_edge_term_math_inplace_scroll_moves_drawings_without_hiding_them(edge_w
         assert after["lefts"] == before["lefts"], (before, after)
 
 
+def test_edge_term_math_inplace_swipe_keeps_drawings_and_only_a_selection_hides_them(edge_workspace):
+    with edge_workspace() as ws:
+        page = _open(ws)
+        page.route("**/api/term/math", lambda route: route.fulfill(
+            status=200, content_type="application/json",
+            body=json.dumps({"session": True, "sid": "fixture", "stamp": "st-t", "unchanged": False,
+                             "messages": [_DISPLAY_SOURCE]})))
+        fixture = ws.root / "display-math.txt"
+        fixture.write_text(_DISPLAY_SCREEN, encoding="utf-8")
+        _shell_command(page, _MAIN, f"clear; /bin/cat {shlex.quote(str(fixture))}")
+        _screen_has(page, "Jensen–Shannon divergence")
+        page.wait_for_function(_SETTLED, timeout=8000)
+        page.wait_for_timeout(400)
+        spot = page.evaluate("""() => {
+            const layer = document.querySelector('.ws-math-layer');
+            window.__heldLog = [];
+            window.__downs = [];
+            new MutationObserver(() => window.__heldLog.push(layer.classList.contains('is-held')))
+                .observe(layer, { attributes: true, attributeFilter: ['class'] });
+            document.addEventListener('pointerdown', (e) => window.__downs.push(e.pointerType), true);
+            const el = window.__suiteTerms.main.element;
+            const r = el.querySelector('.xterm-screen').getBoundingClientRect();
+            return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+        }""")
+        state = """() => ({
+            held: document.querySelector('.ws-math-layer').classList.contains('is-held'),
+            shown: [...document.querySelectorAll('.ws-math-layer .is-display')]
+                .filter((c) => c.style.visibility !== 'hidden').length,
+        })"""
+        shown = page.evaluate(state)["shown"]
+        assert shown >= 1
+        # A real touch swipe over the formulas: Edge sends touch pointer events, and the drawings stay
+        # the whole way.
+        cdp = page.context.new_cdp_session(page)
+        x, y = spot["x"], spot["y"]
+        cdp.send("Input.dispatchTouchEvent", {"type": "touchStart", "touchPoints": [{"x": x, "y": y}]})
+        for i in range(1, 9):
+            cdp.send("Input.dispatchTouchEvent", {"type": "touchMove", "touchPoints": [{"x": x, "y": y - 12 * i}]})
+            page.wait_for_timeout(40)
+        mid = page.evaluate(state)
+        cdp.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+        page.wait_for_timeout(400)
+        log = page.evaluate("() => ({ held: window.__heldLog, downs: window.__downs })")
+        assert log["downs"] == ["touch"], log
+        assert mid == {"held": False, "shown": shown} and True not in log["held"], (mid, log)
+        # A mouse drag over the text selects: the layer gets out of the way until a plain click.
+        page.mouse.move(x - 60, y)
+        page.mouse.down()
+        page.mouse.move(x + 60, y, steps=6)
+        assert page.evaluate(state)["held"] is True
+        page.mouse.up()
+        page.wait_for_timeout(400)
+        assert page.evaluate(state)["held"] is True
+        page.mouse.click(x, y)
+        page.wait_for_function("() => !document.querySelector('.ws-math-layer').classList.contains('is-held')",
+                               timeout=3000)
+
+
 def test_edge_term_math_inplace_overlay_renders_from_session_source(edge_workspace):
     from playwright.sync_api import expect
 
@@ -695,10 +753,14 @@ def test_edge_term_math_inplace_overlay_renders_from_session_source(edge_workspa
         left, top, width = _expected_box(state, "$\\dfrac{\\dfrac{a}{b}}{\\dfrac{c}{d}}$")
         assert [(round(b["left"], 1), round(b["top"], 1), round(b["width"], 1)) for b in marked] == [
             (round(left, 1), round(top, 1), round(width, 1))]
-        # The display formula owns its row: its box starts at its first cell.
+        # The display formula owns its row: its box starts at its first cell. At KaTeX's own size it is
+        # taller than a row, so it takes the blank row above and below instead of shrinking, and it is
+        # drawn at that size, not stretched to fill the three rows.
         left, top, width = _expected_box(state, "$$E=mc^2$$")
-        assert any(" is-display" in b["cls"] and abs(b["top"] - top) < 0.5 and abs(b["left"] - left) < 0.5
-                   for b in rendered)
+        display = [b for b in rendered if " is-display" in b["cls"]]
+        assert [(b["left"], b["top"], b["height"]) for b in display] == [
+            (left, top - state["ch"], 3 * state["ch"])], (left, top, display)
+        assert "scale(1.21)" in display[0]["transform"], display
         assert asked == [""], "the first check carries no stamp"
 
         # Hovering a formula opens the card right under it; moving the mouse down to its copy button

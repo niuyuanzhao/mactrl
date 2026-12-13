@@ -6,19 +6,21 @@
 // redraw, not a buffer scroll. Under continuous output (spinners, streaming) it still re-anchors at
 // least every MAX_WAIT_MS, and a drawn formula whose rows are repainted with different text is hidden
 // at once, so nothing is left over stale cells. After a resize the layer stays hidden until tmux has
-// redrawn; while a selection may be on screen (a drag, a double click, a touch long press, or an
-// xterm selection) it stays hidden until the next plain click or key.
+// redrawn; once a selection starts (a mouse drag, a double click, a touch long press, or an xterm
+// selection) it stays hidden until the next plain click or key. A press alone, or a touch swipe that
+// scrolls, does not hide it: the drawings follow the text.
 //
-// Each located formula is typeset in place when it fits and underlined otherwise: an inline formula
-// left-aligned in its cells at scale >= 0.75, a wrapped one in its widest row piece with the other
-// pieces blanked; a display formula covers every row from its first to its last one (blank rows
-// Markdown put in between included), out to the right edge and into the blank row above and below
-// when it is taller, grows up to 2x to fill its rows, at scale >= 0.8, and is centred on the text
-// axis: the centre of mass of all the text seen in the session, one value for every formula. Drawings
-// are kept and moved, never typeset again: a scroll moves them with the text in the same frame, and
-// the next re-anchor only repositions them. Covers take the cell's own colours, so diff and highlight
-// backgrounds stay intact. With a fine pointer, hovering a located formula opens a card with the full
-// rendering and a copy button.
+// Each located formula is typeset in place at its natural size, the size KaTeX gives math next to
+// text of the terminal's font (1.21 em), shrunk only as far as it must to fit and underlined when
+// that would go below 0.75 (inline) or 0.8 (display) of the terminal font: an inline formula
+// left-aligned in its cells, a wrapped one in its widest row piece with the other pieces blanked; a
+// display formula covers every row from its first to its last one (blank rows Markdown put in
+// between included), out to the right edge and into the blank row above and below when it is
+// taller, and is centred on the text axis: the centre of mass of all the text seen in the session,
+// one value for every formula. Drawings are kept and moved, never typeset again: a scroll moves them
+// with the text in the same frame, and the next re-anchor only repositions them. Covers take the
+// cell's own colours, so diff and highlight backgrounds stay intact. With a fine pointer, hovering a
+// located formula opens a card with the full rendering and a copy button.
 import { screenIndex, locateFormulas } from './math-locate.js';
 import { isScreenFiller } from './math-source.js';
 
@@ -39,11 +41,12 @@ const DRAG_PX = 4; // pointer travel that turns a click into a selection drag
 const LONG_PRESS_MS = 400; // a touch press this long starts a selection
 const HOVER_MS = 250;
 const CARD_HIDE_MS = 250; // grace for crossing from the formula to its card
+// Scales are relative to the terminal font. A formula is drawn at KaTeX's own size for math next to
+// text (`.katex { font-size: 1.21em }` in its stylesheet), never larger: the room around it does not
+// make it bigger.
+const NATURAL_SCALE = 1.21;
 const INLINE_MIN_SCALE = 0.75;
 const DISPLAY_MIN_SCALE = 0.8;
-// A display formula grows to fill the rows it owns, up to twice the terminal font: there its smallest
-// KaTeX size (scriptscript, 0.5 em, as in an underbrace label's subscript) is as large as the text.
-const DISPLAY_MAX_SCALE = 2;
 const CARD_FONT_PX = 18;
 const AXIS_ROWS_MAX = 4000; // distinct text rows remembered for one session's text axis
 const AXIS_STEP = 0.5; // columns: the axis moves in half-column steps...
@@ -368,11 +371,14 @@ export function createMathOverlay({
 
   // The rows a display formula may cover: every row from its first to its last one (Markdown puts
   // blank rows inside a block, after a line it took for a heading underline), plus the blank row
-  // above and below, used only when the formula is taller than its own rows.
-  function displayArea(match) {
+  // above and below, used only when the formula is taller than its own rows, and never the one blank
+  // row that separates it from another display block (`covered`: the rows display blocks span).
+  function displayArea(match, covered) {
     const top = match.segments[0].row;
     const bottom = match.segments[match.segments.length - 1].row;
-    return { top, bottom, above: rowBlank(top - 1), below: rowBlank(bottom + 1) };
+    return {
+      top, bottom, above: rowBlank(top - 1) && !covered.has(top - 2), below: rowBlank(bottom + 1) && !covered.has(bottom + 2),
+    };
   }
 
   function rowRange(top, bottom) {
@@ -433,7 +439,7 @@ export function createMathOverlay({
   // Place a typeset formula for this match; false when it does not fit at its minimum scale. An
   // inline formula sits left-aligned in its row piece (a wrapped one in its widest piece, the other
   // pieces blanked); a display formula covers its area, whose rows are its own, out to the right
-  // edge, grown up to DISPLAY_MAX_SCALE to fill it and centred on the text axis, moved only as far
+  // edge, at its natural size when it fits, and centred on the text axis, moved only as far
   // as it needs to stay inside (never left of its own column).
   function layoutRendered(d, match, plan, g) {
     sizeOf(d);
@@ -447,11 +453,11 @@ export function createMathOverlay({
     let h;
     let rows;
     if (display) {
-      const area = displayArea(match);
+      const area = displayArea(match, g.covered);
       let { top, bottom } = area;
       const col0 = Math.min(...segs.map((s) => s.col0));
-      if (d.size.h > (bottom - top + 1) * ch) {
-        // Taller than its rows: borrow the blank row above and below.
+      if (d.size.h * NATURAL_SCALE > (bottom - top + 1) * ch) {
+        // Taller than its rows at its natural size: borrow the blank row above and below.
         if (area.above) top -= 1;
         if (area.below) bottom += 1;
       }
@@ -462,7 +468,7 @@ export function createMathOverlay({
       [x, y, w, h] = [host.col0 * cw, host.row * ch, (host.col1 - host.col0 + 1) * cw, ch];
       rows = segs.map((s) => s.row);
     }
-    const scale = fitScale(w, h, d.size.w, d.size.h, display ? DISPLAY_MAX_SCALE : 1);
+    const scale = fitScale(w, h, d.size.w, d.size.h, NATURAL_SCALE);
     if (scale < (display ? DISPLAY_MIN_SCALE : INLINE_MIN_SCALE)) return false;
     const colors = colorsAt(host.row, host.col0, g.theme);
     place(d.cover, x, y, w, h);
@@ -586,7 +592,7 @@ export function createMathOverlay({
       if (!inks.has(r)) inks.set(r, rowInk(r));
       return inks.get(r);
     });
-    const g = { cw, ch, fontPx, theme: themeColors(), axis: axis.value };
+    const g = { cw, ch, fontPx, theme: themeColors(), axis: axis.value, covered };
     const pool = new Map();
     for (const d of drawn.values()) {
       const list = pool.get(d.ident) ?? [];
@@ -627,9 +633,10 @@ export function createMathOverlay({
     if (hoverId && !drawn.has(hoverId)) hideCard();
   }
 
-  // Something on screen still owns the cells: a press, a selection, a resize redraw in flight.
+  // Something on screen still owns the cells: a press that may become a selection, a selection, a
+  // resize redraw in flight. A touch swipe is scrolling: re-anchoring goes on under it.
   function blocked() {
-    return Boolean(press) || selecting || heldUntil > now();
+    return (press && !(press.touch && press.moved)) || selecting || heldUntil > now();
   }
 
   async function run() {
@@ -859,18 +866,26 @@ export function createMathOverlay({
   }
 
   // --- presses and selections -------------------------------------------------------------------
-  // A primary press may start a tmux, Claude or xterm selection: get out of the way at once.
+  // A primary press hides nothing yet: a mouse drag past DRAG_PX or a touch held still for
+  // LONG_PRESS_MS starts a tmux, Claude or xterm selection, and only then does the layer get out of
+  // the way. A touch swipe scrolls, and the drawings move with the text.
   function onPointerDown(e) {
     if (Number.isInteger(e?.button) && e.button !== 0) return; // a right click opens a menu
-    press = { at: now(), x: e?.clientX ?? 0, y: e?.clientY ?? 0, touch: e?.pointerType === 'touch', moved: false };
+    clearTimer(press?.timer);
+    press = { at: now(), x: e?.clientX ?? 0, y: e?.clientY ?? 0, touch: e?.pointerType === 'touch', moved: false, timer: null };
     selecting = false;
-    setHeld(true);
     hideCard();
+    if (press.touch) {
+      const p = press;
+      p.timer = setTimer(() => { if (press === p && !p.moved) setHeld(true); }, LONG_PRESS_MS);
+    }
   }
 
   function onPointerMove(e) {
     if (!press || press.moved) return;
-    if (Math.abs((e?.clientX ?? 0) - press.x) > DRAG_PX || Math.abs((e?.clientY ?? 0) - press.y) > DRAG_PX) press.moved = true;
+    if (Math.abs((e?.clientX ?? 0) - press.x) <= DRAG_PX && Math.abs((e?.clientY ?? 0) - press.y) <= DRAG_PX) return;
+    press.moved = true;
+    if (!press.touch) setHeld(true); // a mouse drag selects
   }
 
   // A mouse drag or double click, or a touch long press, leaves a selection on screen; a touch
@@ -879,15 +894,18 @@ export function createMathOverlay({
     if (!press) return;
     const p = press;
     press = null;
+    clearTimer(p.timer);
     selecting = p.touch
       ? !p.moved && now() - p.at >= LONG_PRESS_MS
       : p.moved || (e?.detail ?? 0) >= 2;
-    if (!selecting) schedule(RELEASE_MS);
+    if (selecting) setHeld(true);
+    else schedule(RELEASE_MS);
   }
 
   // The button went up where we cannot see it (blur, a context menu, a hidden page).
   function releasePress() {
     if (!press) return;
+    clearTimer(press.timer);
     press = null;
     schedule(RELEASE_MS);
   }

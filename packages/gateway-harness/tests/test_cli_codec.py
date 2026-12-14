@@ -567,3 +567,57 @@ def test_strict_allowlist_drops_client_only_tools_folds_history_and_maps_workflo
     dirty["tools"].append({"name": "Grep", "description": "search", "input_schema": {"type": "object", "properties": {}}})
     viols = decision.binding.active_tools.wire_violations(dirty, [])
     assert any(v["kind"] == "non_cli_tool_on_wire:Grep" for v in viols)
+
+
+def test_benign_cli_arg_normalization_and_diagnostic_rejection():
+    tr, _, request = _session()
+    bash = next(t for t in request["tools"] if t["name"] == "Bash")
+    del bash["input_schema"]["properties"]["run_in_background"]
+    request["tools"].append({
+        "name": "Agent",
+        "description": "Launch agent",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "description": {"type": "string"},
+                "prompt": {"type": "string"},
+                "subagent_type": {"type": "string"},
+            },
+            "required": ["description", "prompt"],
+        },
+    })
+    binding = _prepare(tr, request).binding
+    active = binding.active_tools
+
+    # Null optionals, ByteOffset=0, integral floats, and StartLine=0 normalize cleanly.
+    r1 = active.reverse_call("read_file", {"Path": _PATH, "StartLine": None, "EndLine": None, "ByteOffset": None})
+    assert r1.name == "Read" and r1.input == {"file_path": _PATH}
+    r2 = active.reverse_call("read_file", {"Path": _PATH, "ByteOffset": 0, "StartLine": 0, "EndLine": 20.0})
+    assert r2.name == "Read" and r2.input == {"file_path": _PATH, "offset": 1, "limit": 20}
+    r3 = active.reverse_call("read_file", {"Path": _PATH, "StartLine": 0, "EndLine": 0})
+    assert r3.name == "Read" and r3.input == {"file_path": _PATH, "offset": 1}
+    r4 = active.reverse_call("read_file", {"Path": _PATH, "StartLine": 3.0, "EndLine": 6.0, "ByteOffset": 0.0})
+    assert r4.name == "Read" and r4.input == {"file_path": _PATH, "offset": 3, "limit": 4}
+    rc = active.reverse_call(
+        "run_command",
+        {"CommandLine": "pwd", "toolSummary": "Check", "WaitMsBeforeAsync": 5000.0, "BypassSandbox": False, "IsDaemon": False},
+    )
+    assert rc.name == "Bash" and rc.input == {"command": "pwd", "description": "Check"}
+    ag = active.reverse_call(
+        "invoke_subagent",
+        {"TypeName": "Explore", "Role": "Auditor", "Prompt": "Inspect", "Model": "inherit", "Workspace": "inherit"},
+    )
+    assert ag.name == "Agent" and ag.input == {"subagent_type": "Explore", "description": "Auditor", "prompt": "Inspect"}
+
+    # Genuine invalid args still fail closed with payload-free diagnostic detail.
+    bad_byte = active.reverse_call("read_file", {"Path": _PATH, "ByteOffset": 42})
+    assert "unexpected=ByteOffset" in bad_byte.reason and _PATH not in bad_byte.reason
+    bad_float = active.reverse_call("read_file", {"Path": _PATH, "StartLine": 1.5})
+    assert "invalid=StartLine:float=1.5" in bad_float.reason
+    bad_range = active.reverse_call("read_file", {"Path": _PATH, "StartLine": 5, "EndLine": 2})
+    assert "semantic(EndLine=2,StartLine=5)" in bad_range.reason
+    bad_sandbox = active.reverse_call(
+        "run_command",
+        {"CommandLine": "pwd", "toolSummary": "Check", "WaitMsBeforeAsync": 5000, "BypassSandbox": True},
+    )
+    assert "unexpected=BypassSandbox" in bad_sandbox.reason

@@ -13,6 +13,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field, replace
 import hashlib
 import json
+import logging
 import re
 from typing import Any
 
@@ -140,6 +141,14 @@ _IGNORED_CLIENT_HISTORY_KEYS: dict[str, set[str]] = {
     "schedule": {"reason", "stop", "noop"},
     "run_workflow": {"name", "title", "resumeFromRunId"},
 }
+_NOOP_EXTRA_DEFAULTS: dict[str, dict[str, tuple[Any, ...]]] = {
+    "read_file": {"ByteOffset": (0,)},
+    "run_command": {"BypassSandbox": (False,), "IsDaemon": (False,)},
+    "write_file": {"Append": (False,)},
+    "invoke_subagent": {"Model": ("inherit",), "Workspace": ("inherit",)},
+}
+_SAFE_LOG_SCALAR_KEYS = frozenset(("StartLine", "EndLine", "ByteOffset", "WaitMsBeforeAsync", "DurationSeconds", "Action"))
+_LOGGER = logging.getLogger(__name__)
 
 
 def extract_cli_functions(profile: dict[str, Any]) -> list[dict[str, Any]]:
@@ -329,6 +338,60 @@ def _project_manage_task(
     return decl, actions, stop_key
 
 
+def _normalize_cli_args(name: str, args: Any, schema: dict[str, Any]) -> Any:
+    """Losslessly normalize benign model arg quirks (null optionals, integral floats, no-op defaults, StartLine=0)."""
+    if not isinstance(args, dict):
+        return args
+    props = schema.get("properties") or {}
+    required = set(schema.get("required") or ())
+    noops = _NOOP_EXTRA_DEFAULTS.get(name, {})
+    out: dict[str, Any] = {}
+    for key, val in args.items():
+        if val is None and key not in required:
+            continue
+        if key not in props:
+            if key in noops:
+                norm_val = int(val) if isinstance(val, float) and val.is_integer() else val
+                if any(type(norm_val) is type(d) and norm_val == d for d in noops[key]):
+                    continue
+            out[key] = val
+            continue
+        if props[key].get("type") == "integer" and isinstance(val, float) and val.is_integer():
+            val = int(val)
+        out[key] = val
+    if name == "read_file" and type(out.get("StartLine")) is int and out["StartLine"] == 0:
+        out["StartLine"] = 1
+        if type(out.get("EndLine")) is int and out["EndLine"] == 0:
+            out.pop("EndLine", None)
+    return out
+
+
+def _describe_invalid_args(args: Any, schema: dict[str, Any]) -> str:
+    """Return a payload-free diagnostic string naming only rejected keys, types, and safe scalar bounds."""
+    if not isinstance(args, dict):
+        return f"expected object, got {type(args).__name__}"
+    props = schema.get("properties") or {}
+    required = set(schema.get("required") or ())
+    parts: list[str] = []
+    if missing := sorted(required - args.keys()):
+        parts.append("missing=" + ",".join(missing))
+    if unexpected := sorted(args.keys() - props.keys()):
+        parts.append("unexpected=" + ",".join(unexpected))
+    bad_fields: list[str] = []
+    for key in sorted(args.keys() & props.keys()):
+        val = args[key]
+        if not _valid(val, props[key]):
+            extra = f"={val!r}" if (key in _SAFE_LOG_SCALAR_KEYS or isinstance(val, bool)) else ""
+            bad_fields.append(f"{key}:{type(val).__name__}{extra}")
+    if bad_fields:
+        parts.append("invalid=" + ",".join(bad_fields))
+    if not parts:
+        # Schema passed, semantic check in _decode_call raised ValueError.
+        scalars = [f"{k}={args[k]!r}" for k in sorted(args) if k in _SAFE_LOG_SCALAR_KEYS]
+        parts.append("semantic(" + (",".join(scalars) or ",".join(sorted(args))) + ")")
+    return "; ".join(parts)
+
+
 def _valid(value: Any, spec: dict[str, Any]) -> bool:
     kind = spec["type"]
     if "enum" in spec and value not in spec["enum"]:
@@ -478,12 +541,13 @@ def record_cli_call_origin(
     outcome: DirectCall,
 ) -> tuple[str, str, dict[str, Any]] | None:
     """Capture minimal non-bijective call hints needed for exact history replay."""
+    clean = {k: (int(v) if isinstance(v, float) and v.is_integer() else v) for k, v in args.items() if v is not None}
     if upstream_name in ("ask_question", "update_steps") or (
-        upstream_name == "read_file" and "EndLine" in args and "StartLine" not in args
+        upstream_name == "read_file" and "EndLine" in clean and "StartLine" not in clean
     ):
-        hints = args
-    elif upstream_name == "run_command":
-        hints = {"WaitMsBeforeAsync": args["WaitMsBeforeAsync"]}
+        hints = clean
+    elif upstream_name == "run_command" and "WaitMsBeforeAsync" in clean:
+        hints = {"WaitMsBeforeAsync": clean["WaitMsBeforeAsync"]}
     else:
         return None
     return "cli:" + call_id, upstream_name, {"digest": _digest(outcome.input), "hints": deepcopy(hints)}
@@ -735,18 +799,22 @@ class CliToolMap(ActiveToolMap):
             return PassthroughCall(upstream_name, args)
         if upstream_name not in self.schemas:
             return CodecFailure(f"Undeclared CLI tool {upstream_name}", upstream_name, {})
+        schema = self.schemas[upstream_name]
+        norm = _normalize_cli_args(upstream_name, args, schema)
         try:
-            if _valid(args, self.schemas[upstream_name]):
+            if _valid(norm, schema):
                 return _decode_call(
                     upstream_name,
-                    args,
+                    norm,
                     self.can_continue_with_read,
                     manage_task_actions=self.manage_task_actions,
                     task_stop_key=self.task_stop_key,
                 )
         except (TypeError, ValueError, KeyError):
             pass
-        return CodecFailure(f"Incompatible CLI arguments for {upstream_name}", upstream_name, {})
+        detail = _describe_invalid_args(norm, schema)
+        _LOGGER.warning("Rejected CLI tool call %s: %s", upstream_name, detail)
+        return CodecFailure(f"Incompatible CLI arguments for {upstream_name} ({detail})", upstream_name, {})
 
 
 def project_cli_request(

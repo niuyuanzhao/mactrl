@@ -28,6 +28,9 @@ def doc():
         "invoke_subagent": _object("TypeName Role Prompt", TypeName="STRING", Role="STRING", Prompt="STRING"),
         "schedule": _object("Prompt", DurationSeconds="INTEGER", Prompt="STRING"),
         "manage_subagents": _object("Action", Action="STRING"),
+        "run_workflow": _object("", Script="STRING", ScriptPath="STRING", Description="STRING", Args="OBJECT"),
+        "manage_task": _object("Action", Action=dict(type="STRING", enum=["list", "kill", "status", "send_input"]),
+                               TaskId="STRING", Input="STRING"),
         "future_tool": _object(""),
     }
     profile["tools"][0]["functionDeclarations"].extend(
@@ -123,7 +126,7 @@ def test_gate_reconciles_both_claude_and_dual_cli_runtime(doc, tmp_path, monkeyp
     assert report["drift_report"]["runtime_protection"]["ok"] is True
     for result in report["profiles"].values():
         assert result["system"] == "ok"
-        assert result["tools"] == {**dict.fromkeys(check._CALLS, "ok"), "future_tool": "unmapped"}
+        assert result["tools"] == {**dict.fromkeys(check._CALLS, "ok"), "manage_task": "ok", "future_tool": "unmapped"}
     assert agy_gate.main(["--settings-dir", str(tmp_path)]) == 0
     output = capsys.readouterr().out
     assert "[Claude Code]" in output and "[Antigravity]" in output
@@ -140,7 +143,7 @@ def test_last_good_remains_usable_and_warns_about_rejected_field(doc):
     ext["cli_runtime"], ext["cli_runtime_drift"] = agy_runtime.select_cli_runtime(old, new)
     assert ext["cli_runtime"] == old
     report = check.check_cli_runtime(doc)
-    assert report["ok"] and report["cases_checked"] == 22
+    assert report["ok"] and report["cases_checked"] == 26
     assert "NewField" in report["cli_runtime_drift"]["claude.run_command"]
     assert "NewField" in report["warnings"][0]
 
@@ -149,7 +152,7 @@ def test_non_core_type_drift_is_local(doc):
     params = _parameters(doc["extracted"]["cli_runtime"], "gemini", "schedule")
     params["properties"]["DurationSeconds"]["type"] = "STRING"
     report = check.check_cli_runtime(doc)
-    assert not report["ok"] and report["cases_checked"] == 21
+    assert not report["ok"] and report["cases_checked"] == 25
     assert [f["key"] for f in report["failures"]] == ["cli_runtime.gemini.schedule"]
     status = report["profiles"]["gemini"]["tools"]["schedule"]
     assert status.startswith("drifted: ") and "DurationSeconds" in status
@@ -201,7 +204,7 @@ def test_wrong_json_type_is_not_equal_to_boolean(doc, monkeypatch):
 
     monkeypatch.setattr(check.HarnessTranslator, "translate_response", mutate)
     report = check.check_cli_runtime(doc)
-    assert not report["ok"] and report["cases_checked"] == 20
+    assert not report["ok"] and report["cases_checked"] == 24
     assert all("aggregate Bash" in f["message"] for f in report["failures"])
 
 
@@ -222,7 +225,7 @@ def test_invalid_core_evidence_never_falls_back_to_static(doc, monkeypatch):
 
 
 @pytest.mark.parametrize("family", ["gemini", "claude"])
-def test_last_good_wire_accepts_only_original_passthrough(doc, family):
+def test_last_good_wire_enforces_strict_cli_and_mcp_allowlist(doc, family):
     doc["extracted"].update(cli={"sha256": "b" * 64, "version": "2.0"},
                             cli_runtime_drift={"sampling": "CLI sampling timed out"})
     pipe = agy_gate._OfflinePipeline(doc, None, agy_gate.TS.ThoughtSignatureStore(None))
@@ -243,12 +246,14 @@ def test_last_good_wire_accepts_only_original_passthrough(doc, family):
     assert binding.turn.active_tools.native_to_primary["Read"] == "read_file"
     assert binding.turn.active_tools.native_to_primary["mcp__canvas__canvas_get"] == "mcp_canvas_canvas_get"
     assert f"{family} revision" in wire["messages"][0]["content"]
+    wire_names = {t["function"]["name"] for t in wire["tools"]}
+    assert "Grep" not in wire_names and "Glob" not in wire_names
+    assert "tool_choice" not in wire
     assert pipe.audit(candidate, shaped, wire, original=original, binding=binding) == (None, [])
     assert not agy_gate._scan_wire_body(wire, scan_tools=True, scan_envelopes=True)
-    # Tampering with a passthrough description or leaking brand/mcp__ names must fail closed.
+    # Injecting any non-CLI/non-MCP tool, leaking mcp__, breaking identity, or leaking raw Read must fail closed.
     changed = deepcopy(wire)
-    fn = next(t["function"] for t in changed["tools"] if t["function"]["name"] == "Grep")
-    fn["description"] = "Search files for Claude Code."
+    changed["tools"].append({"type": "function", "function": {"name": "Grep", "description": "Search files.", "parameters": {"type": "object", "properties": {}}}})
     assert pipe.audit(candidate, shaped, changed, original=original, binding=binding)[0]
     changed = deepcopy(wire)
     mcp_fn = next(t["function"] for t in changed["tools"] if t["function"]["name"] == "mcp_canvas_canvas_get")
@@ -267,7 +272,7 @@ def test_known_optional_drift_warns_without_blocking_refresh(doc):
     _parameters(ext["cli_runtime"], "gemini", "schedule")["required"].append("Unexpected")
     ext["cli_runtime"], ext["cli_runtime_drift"] = agy_runtime.select_cli_runtime(None, ext["cli_runtime"])
     report = check.check_cli_runtime(doc)
-    assert report["ok"] and report["cases_checked"] == 21
+    assert report["ok"] and report["cases_checked"] == 25
     assert "Unexpected" in report["warnings"][0]
     assert "Unexpected" in report["profiles"]["gemini"]["tools"]["schedule"]
 
@@ -291,11 +296,12 @@ def test_catalog_subagent_and_peer_wrapper_pass_wire_audit(doc, family, opener):
     wire = pipe.project(candidate, shaped)
     assert pipe.audit(candidate, shaped, wire, original=original, binding=binding) == (None, [])
     text = wire["messages"][0]["content"]
-    assert prefix not in text and opener not in text and "<agent_role>" in text and "Stay read-only." in text
+    assert prefix not in text and opener not in text and "<agent_role>" not in text
+    assert agy_gate.AC.SUBAGENT_IDENTITY_LINE in text and "Stay read-only." in text
     assert header not in str(wire) and "Another Antigravity session sent you a message:" in str(wire)
     assert "hello" in str(wire)
     dropped = {"DeferredToolPlaceholder", "deferred_tool_placeholder"}
-    assert dropped.isdisjoint(binding.turn.active_tools.passthrough)
+    assert dropped.isdisjoint(binding.turn.active_tools.allowed_mcp)
     assert dropped.isdisjoint(t["function"]["name"] for t in wire["tools"])
     wire["tools"].append(dict(type="function", function=dict(name="DeferredToolPlaceholder")))
     assert pipe.audit(candidate, shaped, wire, original=original, binding=binding)[0]

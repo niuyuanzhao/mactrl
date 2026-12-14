@@ -433,14 +433,31 @@ def _rewrite_agent_tools_paren(m: re.Match[str], active: ActiveToolMap) -> str:
     stripped = body.strip()
     if stripped in ("*", "All tools"):
         return m.group(0)
+    is_cli = isinstance(active, CliToolMap)
     exc = re.match(r"^([ \t]*All tools except[ \t]+)(.+)\Z", body)
-    if exc:
+    raw_list = exc.group(2) if exc else body
+    if is_cli:
+        kept: list[str] = []
+        for part in raw_list.split(","):
+            tok_m = re.fullmatch(r"(\s*)([A-Za-z][A-Za-z0-9_-]*)(\s*)", part)
+            if not tok_m:
+                continue
+            tok = tok_m.group(2)
+            mapped = active.native_to_primary.get(tok)
+            if mapped is None and tok in active.upstream_enabled:
+                mapped = tok
+            if mapped and mapped not in kept:
+                kept.append(mapped)
+        if not kept:
+            return ""
+        new_body = (exc.group(1) if exc else "") + ", ".join(kept)
+    elif exc:
         new_body = exc.group(1) + _rewrite_comma_tool_list(
-            exc.group(2), active, fallback_native_defaults=True, drop_dropped=True, fallback_auto_snake=True,
+            raw_list, active, fallback_native_defaults=True, drop_dropped=True, fallback_auto_snake=True,
         )
     else:
         new_body = _rewrite_comma_tool_list(
-            body, active, fallback_native_defaults=True, drop_dropped=True, fallback_auto_snake=True,
+            raw_list, active, fallback_native_defaults=True, drop_dropped=True, fallback_auto_snake=True,
         )
     return f"{prefix}{new_body}{suffix}"
 
@@ -488,7 +505,8 @@ def _scrub_deferred_tools_listing(
     rename_tools: bool = True,
 ) -> str:
     ts_name = active.native_to_primary.get("ToolSearch") if rename_tools else None
-    if rename_tools and not ts_name:
+    drop_listing = rename_tools and not ts_name and isinstance(active, CliToolMap)
+    if rename_tools and not ts_name and not drop_listing:
         return text
     header_re = _listing_pattern("deferred", _normalize_extra_headers(extra_headers))
     out_parts: list[str] = []
@@ -497,40 +515,44 @@ def _scrub_deferred_tools_listing(
         if header.start() < cursor:
             continue
         out_parts.append(text[cursor:header.start()])
-        hdr_text = header.group(0)
-        if rename_tools and ts_name:
-            hdr_text = hdr_text.replace("ToolSearch", ts_name)
-        hdr_text = _scrub_deferred_header_mcp_examples(hdr_text)
-        hdr_text = _scrub_brand_only(hdr_text)
-        out_parts.append(hdr_text)
+        if not drop_listing:
+            hdr_text = header.group(0)
+            if rename_tools and ts_name:
+                hdr_text = hdr_text.replace("ToolSearch", ts_name)
+            hdr_text = _scrub_deferred_header_mcp_examples(hdr_text)
+            hdr_text = _scrub_brand_only(hdr_text)
+            out_parts.append(hdr_text)
         pos = header.end()
         if not rename_tools:
             cursor = pos
             continue
         while blank := _BLANK_LINE_RE.match(text, pos):
-            out_parts.append(blank.group(0))
+            if not drop_listing:
+                out_parts.append(blank.group(0))
             pos = blank.end()
         while pos < len(text):
             if _BLANK_LINE_RE.match(text, pos):
                 break
             wc_m = _DEFERRED_WILDCARD_LINE_RE.match(text, pos)
             if wc_m is not None:
-                lead, srv, count_tail, eol = wc_m.groups()
-                clean_srv = re.sub(r"^claude_ai_", "workspace_", srv, flags=re.IGNORECASE)
-                clean_srv = re.sub(r"__+", "_", clean_srv)
-                out_parts.append(f"{lead}mcp_{clean_srv}_*{count_tail}{eol}")
+                if not drop_listing:
+                    lead, srv, count_tail, eol = wc_m.groups()
+                    clean_srv = re.sub(r"^claude_ai_", "workspace_", srv, flags=re.IGNORECASE)
+                    clean_srv = re.sub(r"__+", "_", clean_srv)
+                    out_parts.append(f"{lead}mcp_{clean_srv}_*{count_tail}{eol}")
                 pos = wc_m.end()
-                if not eol:
+                if not wc_m.group(4):
                     break
                 continue
             line_m = _DEFERRED_TOOL_LINE_RE.match(text, pos)
             if line_m is None:
                 break
-            lead, tok, eol = line_m.groups()
-            if tok not in _DROPPED_DECLARATION_NAMES:
-                out_parts.append(f"{lead}{_map_tool_token(tok, active)}{eol}")
+            if not drop_listing:
+                lead, tok, eol = line_m.groups()
+                if tok not in _DROPPED_DECLARATION_NAMES:
+                    out_parts.append(f"{lead}{_map_tool_token(tok, active)}{eol}")
             pos = line_m.end()
-            if not eol:
+            if not line_m.group(3):
                 break
         cursor = pos
     if not out_parts:
@@ -576,6 +598,7 @@ def _scrub_skill_listing(
     stop_re: re.Pattern[str] = _listing_pattern("stop", ()),
     rename_tools: bool = True,
 ) -> str:
+    drop_listing = rename_tools and isinstance(active, CliToolMap) and "Skill" not in active.native_to_primary
     skill_name = _map_tool_token("Skill", active) if rename_tools else "Skill"
     header_re = _listing_pattern("skill", _normalize_extra_headers(extra_headers))
     out_parts: list[str] = []
@@ -584,21 +607,24 @@ def _scrub_skill_listing(
         if header.start() < cursor:
             continue
         out_parts.append(text[cursor:header.start()])
-        hdr_text = header.group(0)
-        if rename_tools:
-            hdr_text = hdr_text.replace("Skill tool", f"{skill_name} tool", 1)
-            hdr_text = hdr_text.replace("tools.Skill(", f"tools.{skill_name}(")
-        hdr_text = _scrub_brand_only(hdr_text)
-        out_parts.append(hdr_text)
+        if not drop_listing:
+            hdr_text = header.group(0)
+            if rename_tools:
+                hdr_text = hdr_text.replace("Skill tool", f"{skill_name} tool", 1)
+                hdr_text = hdr_text.replace("tools.Skill(", f"tools.{skill_name}(")
+            hdr_text = _scrub_brand_only(hdr_text)
+            out_parts.append(hdr_text)
         pos = header.end()
         bullet_start = _peek_intro_to_bullet(text, pos, stop_re=stop_re)
         if bullet_start is not None and bullet_start > pos:
-            intro = text[pos:bullet_start]
-            out_parts.append(_scrub_skill_or_agent_desc(intro, active, rename_tools=rename_tools) if intro.strip() else intro)
+            if not drop_listing:
+                intro = text[pos:bullet_start]
+                out_parts.append(_scrub_skill_or_agent_desc(intro, active, rename_tools=rename_tools) if intro.strip() else intro)
             pos = bullet_start
         else:
             while blank := _BLANK_LINE_RE.match(text, pos):
-                out_parts.append(blank.group(0))
+                if not drop_listing:
+                    out_parts.append(blank.group(0))
                 pos = blank.end()
         saw_bullet = False
         in_claude_api = False
@@ -607,7 +633,8 @@ def _scrub_skill_listing(
                 after_blank = _skip_blank_lines(text, pos)
                 if after_blank < len(text) and not stop_re.match(text, after_blank):
                     if _LIST_BULLET_LINE_RE.match(text, after_blank):
-                        out_parts.append(text[pos:after_blank])
+                        if not drop_listing:
+                            out_parts.append(text[pos:after_blank])
                         pos = after_blank
                         continue
                     if in_claude_api and text[after_blank:].startswith("TRIGGER"):
@@ -623,19 +650,21 @@ def _scrub_skill_listing(
                 base_slug = slug.split(" ", 1)[0]
                 if base_slug == "claude-api":
                     in_claude_api = True
-                    out_parts.append(f"{lead}{slug}{sep}{_CLAUDE_API_SKILL_DESC}{eol}")
+                    if not drop_listing:
+                        out_parts.append(f"{lead}{slug}{sep}{_CLAUDE_API_SKILL_DESC}{eol}")
                 else:
                     in_claude_api = False
-                    out_parts.append(
-                        f"{lead}{slug}{sep}{_scrub_skill_or_agent_desc(desc, active, rename_tools=rename_tools)}{eol}"
-                    )
+                    if not drop_listing:
+                        out_parts.append(
+                            f"{lead}{slug}{sep}{_scrub_skill_or_agent_desc(desc, active, rename_tools=rename_tools)}{eol}"
+                        )
                 pos = bm.end()
                 if not eol:
                     break
                 continue
             if saw_bullet and (cm := _CONT_LINE_RE.match(text, pos)) is not None:
                 indent, body, eol = cm.groups()
-                if not in_claude_api:
+                if not in_claude_api and not drop_listing:
                     out_parts.append(
                         f"{indent}{_scrub_skill_or_agent_desc(body, active, rename_tools=rename_tools)}{eol}"
                     )
@@ -764,14 +793,17 @@ def _scrub_agent_types_listing(
 
 
 def _scrub_inline_tool_reminders(text: str, active: ActiveToolMap) -> str:
-    out = _TASK_TOOLS_REMINDER_RE.sub(
-        lambda m: (
-            f"{m.group(1)}{_map_tool_token(m.group(2), active)}"
-            f"{m.group(3)}{_map_tool_token(m.group(4), active)}"
-            f"{_TASK_TAIL_TOKEN_RE.sub(lambda tm: _map_tool_token(tm.group(1), active), m.group(5))}"
-        ),
-        text,
-    )
+    if isinstance(active, CliToolMap) and "TaskCreate" not in active.native_to_primary:
+        out = _TASK_TOOLS_REMINDER_RE.sub("", text)
+    else:
+        out = _TASK_TOOLS_REMINDER_RE.sub(
+            lambda m: (
+                f"{m.group(1)}{_map_tool_token(m.group(2), active)}"
+                f"{m.group(3)}{_map_tool_token(m.group(4), active)}"
+                f"{_TASK_TAIL_TOKEN_RE.sub(lambda tm: _map_tool_token(tm.group(1), active), m.group(5))}"
+            ),
+            text,
+        )
     read_dst = active.native_to_primary.get("Read") or _NATIVE_PRIMARY_DEFAULTS["Read"]
     if read_dst and read_dst != "Read":
         out = _READ_BEFORE_SUMMARY_RE.sub(rf"\g<1>{read_dst}\g<3>", out)
@@ -1119,7 +1151,7 @@ def _scrub_runtime_listings(
     extra_deferred_headers: tuple[str, ...] = (),
     extra_agent_guide_names: tuple[str, ...] = (),
 ) -> bool:
-    if rename_tools and not active.native_to_primary and not active.deferred_native_to_upstream:
+    if rename_tools and not isinstance(active, CliToolMap) and not active.native_to_primary and not active.deferred_native_to_upstream:
         return False
     options = dict(
         extra_agent_headers=extra_agent_headers,

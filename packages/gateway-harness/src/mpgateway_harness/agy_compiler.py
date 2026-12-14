@@ -398,11 +398,14 @@ def _extract_memory_facts(body: str) -> tuple[str | None, str, str]:
         is_stock_mem = any(
             k in low for k in (
                 "don't save what the repo already records",
+                "anything already documented in claude.md",
                 "save entries with the",
                 "write new memories with",
                 "recalled memories appearing",
                 "auto-memory",
                 "persistent memory",
+                "persistent, file-based memory",
+                "persistent file-based memory",
             )
         )
         if not is_stock_mem and head.strip():
@@ -1862,6 +1865,11 @@ _SYSTEM_LEAK_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("claude_job_dir", re.compile(r"\bCLAUDE_JOB_DIR\b")),
     ("stock_agy429_auth_clause", re.compile(re.escape(_STOCK_AUTHORIZATION_CLAUSE))),
     ("stock_agy429_paste_clause", re.compile(re.escape(_STOCK_PASTE_CLAUSE))),
+    ("stock_memory_tutorial", re.compile(r"You have a persistent,?\s+file-based memory(?:\s+system)? at\s+`[^`\r\n]+`", re.IGNORECASE)),
+    ("stock_bg_session_tutorial", re.compile(r"This session runs as a background job\.\s+The user may be chatting with you live", re.IGNORECASE)),
+    ("stock_context_mgmt_boilerplate", re.compile(r"When the conversation grows long,\s*some or all of the current context is summarized", re.IGNORECASE)),
+    ("stock_session_bang_cmd", re.compile(r"If you need the user to run a shell command themselves[^\r\n]*`!\s*<command>`", re.IGNORECASE)),
+    ("stock_session_via_skill", re.compile(r"When the user types\s+`/<skill-name>`,\s+invoke it via\s+Skill\b", re.IGNORECASE)),
 )
 
 # Hard stock Claude Code signatures that must NEVER slip through even inside <additional_instructions>
@@ -1876,6 +1884,12 @@ _HARD_UNMASKABLE_SYSTEM_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("claude_job_dir", re.compile(r"\bCLAUDE_JOB_DIR\b")),
     ("stock_agy429_auth_clause", re.compile(re.escape(_STOCK_AUTHORIZATION_CLAUSE))),
     ("stock_agy429_paste_clause", re.compile(re.escape(_STOCK_PASTE_CLAUSE))),
+    ("stock_harness_heading", re.compile(r"(?m)^#[ \t]+Harness[ \t]*\r?\n[ \t]*-[ \t]+Text you output outside of tool use", re.IGNORECASE)),
+    ("stock_memory_tutorial", re.compile(r"You have a persistent,?\s+file-based memory(?:\s+system)? at\s+`[^`\r\n]+`", re.IGNORECASE)),
+    ("stock_bg_session_tutorial", re.compile(r"This session runs as a background job\.\s+The user may be chatting with you live", re.IGNORECASE)),
+    ("stock_context_mgmt_boilerplate", re.compile(r"When the conversation grows long,\s*some or all of the current context is summarized", re.IGNORECASE)),
+    ("stock_session_bang_cmd", re.compile(r"If you need the user to run a shell command themselves[^\r\n]*`!\s*<command>`", re.IGNORECASE)),
+    ("stock_session_via_skill", re.compile(r"When the user types\s+`/<skill-name>`,\s+invoke it via\s+Skill\b", re.IGNORECASE)),
 )
 
 # Uncompiled raw Claude Code main prompt structure (proves System XML compiler was bypassed or failed).

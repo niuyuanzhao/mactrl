@@ -40,6 +40,11 @@ def _profile(family):
         "search_web": obj("query", query="STRING", domain="STRING"),
         "manage_subagents": obj("Action", Action={"type": "STRING", "enum": ["list", "kill", "kill_all"]},
                                 ConversationIds={"type": "ARRAY", "items": {"type": "STRING"}}),
+        "invoke_subagent": obj("TypeName Role Prompt", TypeName="STRING", Role="STRING", Prompt="STRING"),
+        "schedule": obj("Prompt", Prompt="STRING", DurationSeconds="INTEGER"),
+        "run_workflow": obj("", Script="STRING", ScriptPath="STRING", Description="STRING", Args="OBJECT"),
+        "manage_task": obj("Action", Action={"type": "STRING", "enum": ["list", "kill", "status", "send_input"]},
+                           TaskId="STRING", Input="STRING"),
     }
     decls = [{"name": n, "description": f"{family}/{n}", "parameters": schema} for n, schema in schemas.items()]
     tags = ("identity", "guidelines", "communication_style", "cli_overrides", "user_information")
@@ -132,11 +137,9 @@ def test_selected_template_and_sampled_schema_bypass_desktop(monkeypatch, family
         "Path": {"type": "string"}, "EndLine": {"type": "integer"},
         "StartLine": {"type": "integer", "minimum": 1, "maximum": 2**63 - 1, "description": "First line"},
     }
-    for obj in request["tools"]:
-        if obj["name"] in {"Grep", "Glob", "LocalLookup"}:
-            assert tools[obj["name"]]["input_schema"] == obj["input_schema"]
-            assert "Claude Code" not in tools[obj["name"]]["description"]
-    assert "mcp__custom__lookup" not in tools and "mcp_custom_lookup" in tools
+    for forbidden in ("Grep", "Glob", "LocalLookup", "mcp__custom__lookup"):
+        assert forbidden not in tools
+    assert "mcp_custom_lookup" in tools
     assert decision.binding.active_tools.reverse_call("mcp_custom_lookup", {"query": "x"}).name == "mcp__custom__lookup"
     assert (profiles, request) == before
 
@@ -146,7 +149,6 @@ def test_mixed_calls_and_exact_history_replay(stream):
     tr, _, request = _session()
     binding = _prepare(tr, request).binding
     text = 'λ\n"quoted"\\end'
-    local = _tool("LocalLookup", {"query": "raw"}, id="local")
     calls = [
         _tool("read_file", {"Path": _PATH, "StartLine": 3, "EndLine": 6}, id="r"),
         _tool("write_file", {"Path": _PATH, "Content": text, "Overwrite": True}, id="w"),
@@ -155,7 +157,6 @@ def test_mixed_calls_and_exact_history_replay(stream):
                               "IsDaemon": True}, id="b"),
         _tool("search_web", {"query": "example"}, id="s"),
         _tool("manage_subagents", {"Action": "list"}, id="l"),
-        local,
         _tool("mcp_custom_lookup", {"query": "tool"}, id="mcp"),
     ]
     expected = [
@@ -165,7 +166,6 @@ def test_mixed_calls_and_exact_history_replay(stream):
         _tool("Bash", {"command": "pwd", "description": "Inspect", "run_in_background": True}, id="b"),
         _tool("WebSearch", {"query": "example"}, id="s"),
         _tool("ListAgents", {}, id="l"),
-        local,
         _tool("mcp__custom__lookup", {"query": "tool"}, id="mcp"),
     ]
     out = _translate(tr, binding, deepcopy(calls), stream)
@@ -207,8 +207,7 @@ def test_one_broken_optional_mapping_leaves_siblings_intact(mutation, field):
     assert field in errors["search_web"]
     decision = _prepare(tr, request)
     tools = {t["name"]: t for t in decision.body["tools"]}
-    assert tools["WebSearch"] == next(t for t in request["tools"] if t["name"] == "WebSearch")
-    assert "search_web" not in tools
+    assert "WebSearch" not in tools and "search_web" not in tools
     assert _CORE.items() <= decision.binding.active_tools.native_to_primary.items()
     assert decision.binding.active_tools.drift["search_web"] == errors["search_web"]
     assert _prepare(tr, request, "claude").binding.active_tools.native_to_primary["WebSearch"] == "search_web"
@@ -268,11 +267,12 @@ def test_multi_edit_mixed_turn_one_atomic_change_and_fold(stream):
     plan = binding.active_tools.reverse_call("edit_file", args)
     assert isinstance(plan, ContinuationPlan) and plan.kind == "edit_full_file"
     assert plan.orig_name == "edit_file" and plan.orig_input == args
-    sibling = _tool("LocalLookup", {"query": "status"}, id="local")
+    sibling = _tool("mcp_custom_lookup", {"query": "status"}, id="mcp_s")
     calls = [_tool("search_web", {"query": "colors"}, id="web"), _tool("edit_file", args, id="batch"), sibling]
     out = _translate(tr, binding, deepcopy(calls), stream)
     assert out["content"] == [_tool("WebSearch", {"query": "colors"}, id="web"),
-                              _tool("Read", {"file_path": _PATH}, id=step1_id("batch")), sibling]
+                              _tool("Read", {"file_path": _PATH}, id=step1_id("batch")),
+                              _tool("mcp__custom__lookup", {"query": "status"}, id="mcp_s")]
     history = _reply(request, out["content"], "found", "1→red red\n2→blue", "ready")
     turn = tr.prepare_request(history, target_model=_TARGETS["gemini"])
     assert turn.action == "intercept"
@@ -283,7 +283,7 @@ def test_multi_edit_mixed_turn_one_atomic_change_and_fold(stream):
     _, assistant, user = replay.body["messages"]
     assert assistant["content"] == calls
     assert [(b["tool_use_id"], b["content"]) for b in user["content"]] == [
-        ("web", "found"), ("batch", "updated"), ("local", "ready"),
+        ("web", "found"), ("batch", "updated"), ("mcp_s", "ready"),
     ]
 
 
@@ -334,17 +334,15 @@ def test_reused_id_cannot_replay_previous_read_arguments():
     ]
 
 
-def test_client_name_collision_preserves_both_tools():
+def test_client_name_collision_does_not_leak_unmapped_tool():
     tr, _, request = _session()
     custom = dict(request["tools"][-1], name="read_file")
     request["tools"].append(custom)
     decision = _prepare(tr, request)
     tools = decision.body["tools"]
-    assert [t["input_schema"] for t in tools if t["name"] == "read_file"] == [custom["input_schema"]]
+    assert not any(t["name"] == "read_file" for t in tools)
     assert "Read" not in decision.binding.active_tools.native_to_primary
     assert "Edits" not in next(t for t in tools if t["name"] == "edit_file")["input_schema"]["properties"]
-    call = _tool("read_file", {"query": "custom"}, id="custom")
-    assert _translate(tr, decision.binding, [call], True)["content"] == [call]
 
 
 @pytest.mark.parametrize("bad_runtime", [None, {}, {"sha256": "bad", "version": "1.2.3"}])
@@ -365,7 +363,7 @@ def test_client_with_false_only_controls_cannot_advertise_background_or_replace_
     tools["Edit"]["replace_all"]["const"] = False
     decision = _prepare(tr, request)
     names = {t["name"]: t for t in decision.body["tools"]}
-    assert "Edit" in names and "edit_file" not in names
+    assert "Edit" not in names and "edit_file" not in names
     assert "IsDaemon" not in names["run_command"]["input_schema"]["properties"]
     active = decision.binding.active_tools
     assert active.forward_call("Read", {"file_path": "/f"}) == ("read_file", {"Path": "/f"})
@@ -432,7 +430,7 @@ def test_catalog_listings_neutralized_and_user_prose_preserved():
 
 
 @pytest.mark.parametrize("stream", [False, True])
-def test_tool_search_deferred_mcp_roundtrip_and_passthrough_scrub(stream):
+def test_strict_allowlist_drops_client_only_tools_folds_history_and_maps_workflow_and_tasks(stream):
     tr, _, request = _session()
     request["tools"].extend([
         {
@@ -445,29 +443,127 @@ def test_tool_search_deferred_mcp_roundtrip_and_passthrough_scrub(stream):
             "description": "Load a skill from .claude/workflows/ obeying CLAUDE.md.",
             "input_schema": {"type": "object", "properties": {"skill": {"type": "string"}}, "required": ["skill"]},
         },
+        {
+            "name": "Agent",
+            "description": "Launch agent",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "description": {"type": "string"},
+                    "prompt": {"type": "string"},
+                    "subagent_type": {"type": "string"},
+                    "model": {"type": "string"},
+                    "effort": {"type": "string"},
+                },
+                "required": ["description", "prompt"],
+            },
+        },
+        {
+            "name": "ScheduleWakeup",
+            "description": "Schedule wakeup",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "delaySeconds": {"type": "number"},
+                    "reason": {"type": "string"},
+                    "prompt": {"type": "string"},
+                },
+            },
+        },
+        {
+            "name": "Workflow",
+            "description": "Run workflow",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "script": {"type": "string"},
+                    "scriptPath": {"type": "string"},
+                    "description": {"type": "string"},
+                    "args": {"type": "object"},
+                },
+            },
+        },
+        {"name": "TaskList", "description": "List tasks", "input_schema": {"type": "object", "properties": {}}},
+        {"name": "TaskGet", "description": "Get task", "input_schema": {"type": "object", "properties": {"taskId": {"type": "string"}}}},
+        {"name": "TaskStop", "description": "Stop task", "input_schema": {"type": "object", "properties": {"task_id": {"type": "string"}}}},
+        {"name": "TaskCreate", "description": "Create task", "input_schema": {"type": "object", "properties": {"subject": {"type": "string"}}}},
     ])
     request["messages"] = [
         {
-            "role": "system",
+            "role": "user",
             "content": (
+                "<system-reminder>\n"
                 "The following deferred tools are available via ToolSearch. Their schemas are NOT loaded — "
                 "calling them directly will fail with InputValidationError. Use ToolSearch with query "
                 '"select:<name>[,<name>...]" to load tool schemas before calling them:\n'
-                "mcp__kb__search_notes"
+                "mcp__kb__search_notes\n\n"
+                "The following skills are available for use with the Skill tool:\n"
+                "- simplify: Review changed code.\n"
+                "</system-reminder>\n"
+                "Run checks"
             ),
         },
-        {"role": "user", "content": "Load kb search"},
+        {
+            "role": "assistant",
+            "content": [
+                _tool("ToolSearch", {"query": "select:TaskCreate"}, id="ts1"),
+                _tool("TaskCreate", {"subject": "Track work"}, id="tc1"),
+                _tool("Agent", {"description": "Check repo", "prompt": "Audit", "model": "opus", "effort": "high"}, id="ag1"),
+                _tool("ScheduleWakeup", {"delaySeconds": 120, "reason": "wait", "prompt": "Check logs"}, id="sw1"),
+                _tool("Workflow", {"script": "print(1)", "description": "Check"}, id="wf1"),
+                _tool("TaskList", {}, id="tl1"),
+                _tool("TaskGet", {"taskId": "42"}, id="tg1"),
+                _tool("TaskStop", {"task_id": "42"}, id="tk1"),
+            ],
+        },
+        {
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": "ts1", "content": [{"type": "tool_reference", "tool_name": "TaskCreate"}]},
+                {"type": "tool_result", "tool_use_id": "tc1", "content": "Task #42 created"},
+                {"type": "tool_result", "tool_use_id": "ag1", "content": "ok"},
+                {"type": "tool_result", "tool_use_id": "sw1", "content": "scheduled"},
+                {"type": "tool_result", "tool_use_id": "wf1", "content": "done"},
+                {"type": "tool_result", "tool_use_id": "tl1", "content": "list"},
+                {"type": "tool_result", "tool_use_id": "tg1", "content": "details"},
+                {"type": "tool_result", "tool_use_id": "tk1", "content": "stopped"},
+            ],
+        },
     ]
     decision = _prepare(tr, request)
     tools = {t["name"]: t for t in decision.body["tools"]}
-    assert "Claude Code" not in tools["ToolSearch"]["description"]
-    assert "CLAUDE.md" not in tools["Skill"]["description"]
-    assert ".claude/" not in tools["Skill"]["description"]
-    assert "mcp_kb_search_notes" in decision.body["messages"][0]["content"]
-    assert "mcp__kb__search_notes" not in decision.body["messages"][0]["content"]
+    for forbidden in ("ToolSearch", "Skill", "TaskCreate", "Agent", "ScheduleWakeup", "Workflow", "TaskList", "TaskGet", "TaskStop", "Grep", "Glob"):
+        assert forbidden not in tools
+    for required_cli in ("invoke_subagent", "schedule", "run_workflow", "manage_task"):
+        assert required_cli in tools
+    assert "ToolSearch" not in decision.body["messages"][0]["content"]
+    assert "Skill tool" not in decision.body["messages"][0]["content"]
+    hist_names = [b["name"] for b in decision.body["messages"][1]["content"] if b["type"] == "tool_use"]
+    assert hist_names == ["invoke_subagent", "schedule", "run_workflow", "manage_task", "manage_task", "manage_task"]
+    hist_res_ids = [b["tool_use_id"] for b in decision.body["messages"][2]["content"] if b["type"] == "tool_result"]
+    assert hist_res_ids == ["ag1", "sw1", "wf1", "tl1", "tg1", "tk1"]
 
-    up_call = _tool("ToolSearch", {"query": "select:mcp_kb_search_notes,read_file"}, id="ts1")
-    out = _translate(tr, decision.binding, [up_call], stream)
-    assert out["content"] == [_tool("ToolSearch", {"query": "select:mcp__kb__search_notes,Read"}, id="ts1")]
-    replay = _prepare(tr, _reply(request, out["content"], "loaded"))
-    assert replay.body["messages"][-2]["content"] == [up_call]
+    # Reverse dispatch round-trip for run_workflow & manage_task
+    out = _translate(
+        tr,
+        decision.binding,
+        [
+            _tool("run_workflow", {"Script": "print(2)", "Description": "Probe"}, id="rw1"),
+            _tool("manage_task", {"Action": "list"}, id="ml1"),
+            _tool("manage_task", {"Action": "status", "TaskId": "9"}, id="ms1"),
+            _tool("manage_task", {"Action": "kill", "TaskId": "9"}, id="mk1"),
+        ],
+        stream,
+    )
+    assert out["content"] == [
+        _tool("Workflow", {"script": "print(2)", "description": "Probe"}, id="rw1"),
+        _tool("TaskList", {}, id="ml1"),
+        _tool("TaskGet", {"taskId": "9"}, id="ms1"),
+        _tool("TaskStop", {"task_id": "9"}, id="mk1"),
+    ]
+
+    # wire_violations MUST reject any non-CLI / non-MCP tool or fabricated tag (zero backdoor!)
+    dirty = deepcopy(decision.body)
+    dirty["tools"].append({"name": "Grep", "description": "search", "input_schema": {"type": "object", "properties": {}}})
+    viols = decision.binding.active_tools.wire_violations(dirty, [])
+    assert any(v["kind"] == "non_cli_tool_on_wire:Grep" for v in viols)

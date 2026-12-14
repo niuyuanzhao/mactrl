@@ -1342,7 +1342,7 @@ def run_gate(
                         snippet=first_sys[:180],
                     )
                 if expect_subagent_identity:
-                    has_subagent = ("<agent_role>" in first_sys) if cli_mode else (AC.SUBAGENT_IDENTITY_LINE in first_sys)
+                    has_subagent = AC.SUBAGENT_IDENTITY_LINE in first_sys
                     if not has_subagent:
                         fail_cc(
                             proto_key,
@@ -1387,27 +1387,40 @@ def run_gate(
                                 mode=mode,
                             )
 
-                # Deferred MCP reverse-mapping check (if requested)
+                # Deferred MCP check: CLI mode strips ToolSearch & deferred listings; legacy mode rewrites & reverse-maps.
                 if expect_deferred_mcp_reverse is not None and binding is not None and binding.turn is not None:
                     up_mcp, nat_mcp = expect_deferred_mcp_reverse
-                    if up_mcp not in wire_users_joined:
-                        fail_cc(
-                            proto_key,
-                            f"[{label}] normalized deferred MCP name '{up_mcp}' missing from wire listing",
-                            mode=mode,
-                            snippet=wire_users_joined[:160],
-                        )
-                    tool_search_name = "ToolSearch" if cli_mode else "search_tools"
-                    rev_def = binding.turn.active_tools.reverse_call(tool_search_name, {"query": f"select:{up_mcp}"})
-                    if (
-                        getattr(rev_def, "name", None) != "ToolSearch"
-                        or (getattr(rev_def, "input", None) or {}).get("query") != f"select:{nat_mcp}"
-                    ):
-                        fail_cc(
-                            proto_key,
-                            f"[{label}] deferred MCP '{up_mcp}' failed ToolSearch select reverse-map to '{nat_mcp}' (got {rev_def!r})",
-                            mode=mode,
-                        )
+                    if cli_mode:
+                        wire_tool_names = {
+                            (t.get("function") or t).get("name")
+                            for t in (wire_body.get("tools") or [])
+                            if isinstance(t, dict)
+                        }
+                        if "ToolSearch" in wire_tool_names or "ToolSearch" in wire_users_joined or nat_mcp in wire_users_joined:
+                            fail_cc(
+                                proto_key,
+                                f"[{label}] deferred ToolSearch listing or tool leaked onto CLI wire",
+                                mode=mode,
+                                snippet=wire_users_joined[:160],
+                            )
+                    else:
+                        if up_mcp not in wire_users_joined:
+                            fail_cc(
+                                proto_key,
+                                f"[{label}] normalized deferred MCP name '{up_mcp}' missing from wire listing",
+                                mode=mode,
+                                snippet=wire_users_joined[:160],
+                            )
+                        rev_def = binding.turn.active_tools.reverse_call("search_tools", {"query": f"select:{up_mcp}"})
+                        if (
+                            getattr(rev_def, "name", None) != "ToolSearch"
+                            or (getattr(rev_def, "input", None) or {}).get("query") != f"select:{nat_mcp}"
+                        ):
+                            fail_cc(
+                                proto_key,
+                                f"[{label}] deferred MCP '{up_mcp}' failed ToolSearch select reverse-map to '{nat_mcp}' (got {rev_def!r})",
+                                mode=mode,
+                            )
 
                 # Assertion 5: genuine user prompts wrapped in <USER_REQUEST>...</USER_REQUEST>!
                 for prompt_text in expect_user_prompts:

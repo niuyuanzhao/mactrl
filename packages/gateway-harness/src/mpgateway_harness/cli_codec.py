@@ -1,8 +1,9 @@
-"""Candidate-local, direct Claude Code <-> Antigravity CLI codecs.
+"""Candidate-local, direct Claude Code <-> Antigravity CLI codecs with strict wire allowlisting.
 
 The installed Antigravity CLI owns the wire tool schemas and descriptions.
-Unmapped client tools pass through with scrubbed descriptions; Claude Code
-``mcp__*`` names normalize bijectively to single-underscore ``mcp_*`` names.
+Only sampled Antigravity CLI native tools and normalized user MCP tools (`mcp_*`)
+may appear on the wire; all unmapped client-only tools are dropped from declarations
+and any historical calls to them are folded into neutral text history.
 """
 
 from __future__ import annotations
@@ -36,12 +37,26 @@ from .tool_algebra import (
     _forward_todo_write,
     _reverse_ask_question,
     _reverse_update_steps,
-    _translate_select_query,
     normalize_mcp_tool_name,
 )
 
 CLI_CORE_TOOLS = frozenset(("read_file", "write_file", "edit_file", "run_command"))
 _DROPPED_PLACEHOLDERS = frozenset(("DeferredToolPlaceholder", "deferred_tool_placeholder"))
+_MANAGE_TASK_CLIENTS: dict[str, str] = {
+    "TaskList": "list",
+    "TaskGet": "status",
+    "TaskStop": "kill",
+}
+_AGENT_TYPE_REVERSE: dict[str, str] = {
+    "self": "general-purpose",
+    "research": "Explore",
+}
+_NEUTRAL_DROPPED_SUMMARIES: dict[str, str] = {
+    "TaskCreate": "Recorded a task item.",
+    "TaskUpdate": "Updated task status.",
+    "EnterPlanMode": "Entered planning mode.",
+    "ExitPlanMode": "Finished planning mode.",
+}
 
 # Wire tool -> (client tool, required wire keys, {wire key: (type, client key or None)}).
 CLI_TOOL_SPECS: dict[str, tuple[str, str, dict[str, tuple[str, str | None]]]] = {
@@ -99,11 +114,31 @@ CLI_TOOL_SPECS: dict[str, tuple[str, str, dict[str, tuple[str, str | None]]]] = 
         {"Prompt": ("string", "prompt"), "DurationSeconds": ("integer", "delaySeconds")},
     ),
     "manage_subagents": ("ListAgents", "Action", {"Action": ("string", None)}),
+    "run_workflow": (
+        "Workflow",
+        "",
+        {
+            "Script": ("string", "script"),
+            "ScriptPath": ("string", "scriptPath"),
+            "Description": ("string", "description"),
+            "Args": ("object", "args"),
+        },
+    ),
 }
 _ARRAY_ITEM_SPECS: dict[str, tuple[str, dict[str, str]]] = {
     "Edits": ("Target Replacement", {"Target": "string", "Replacement": "string"}),
     "questions": ("question options", {"question": "string", "options": "array", "is_multi_select": "boolean"}),
     "steps": ("title status", {"title": "string", "status": "string"}),
+}
+_IGNORED_CLIENT_HISTORY_KEYS: dict[str, set[str]] = {
+    "read_file": {"pages"},
+    "edit_file": {"replace_all"},
+    "run_command": {"timeout", "dangerouslyDisableSandbox"},
+    "search_web": {"allowed_domains", "blocked_domains"},
+    "invoke_subagent": {"model", "effort", "isolation", "run_in_background", "resume", "name", "team_name", "mode"},
+    "send_message": {"summary", "type"},
+    "schedule": {"reason", "stop", "noop"},
+    "run_workflow": {"name", "title", "resumeFromRunId"},
 }
 
 
@@ -253,15 +288,59 @@ def _project_declaration(fn: dict[str, Any], client: dict[str, Any], can_edit: b
     return dict(meta, name=name, description=fn["description"], input_schema=schema)
 
 
+def _project_manage_task(
+    fn: dict[str, Any],
+    clients: dict[str, dict[str, Any]],
+) -> tuple[dict[str, Any], dict[str, str], str] | None:
+    """Project sampled ``manage_task`` onto whichever subset of TaskList/TaskGet/TaskStop the client declared."""
+    actions: dict[str, str] = {}
+    stop_key = "task_id"
+    if "TaskList" in clients:
+        actions["list"] = "TaskList"
+    if "TaskGet" in clients:
+        tg_props = _mapping(_mapping(clients["TaskGet"].get("input_schema")).get("properties"))
+        if _schema_type_matches(_mapping(tg_props.get("taskId")), ("string",)):
+            actions["status"] = "TaskGet"
+    if "TaskStop" in clients:
+        ts_props = _mapping(_mapping(clients["TaskStop"].get("input_schema")).get("properties"))
+        if _schema_type_matches(_mapping(ts_props.get("task_id")), ("string",)):
+            actions["kill"] = "TaskStop"
+            stop_key = "task_id"
+        elif _schema_type_matches(_mapping(ts_props.get("shell_id")), ("string",)):
+            actions["kill"] = "TaskStop"
+            stop_key = "shell_id"
+    if not actions:
+        return None
+    params = fn.get("parameters")
+    if not isinstance(params, dict) or not isinstance(fn.get("description"), str):
+        return None
+    diff = _diff_schema(params, "Action", {"Action": "string", "TaskId": "string"})
+    if diff:
+        return None
+    raw_enum = _mapping(_mapping(params.get("properties")).get("Action")).get("enum")
+    if isinstance(raw_enum, list) and not set(actions) <= set(raw_enum):
+        return None
+    schema = deepcopy(params)
+    keep = {"Action"} | ({"TaskId"} if ("status" in actions or "kill" in actions) else set())
+    schema["properties"] = {k: v for k, v in schema["properties"].items() if k in keep}
+    schema["properties"]["Action"]["enum"] = [a for a in ("list", "status", "kill") if a in actions]
+    _normalize_schema(schema)
+    decl = {"name": "manage_task", "description": fn["description"], "input_schema": schema}
+    return decl, actions, stop_key
+
+
 def _valid(value: Any, spec: dict[str, Any]) -> bool:
     kind = spec["type"]
     if "enum" in spec and value not in spec["enum"]:
         return False
     if kind == "object":
-        props = spec["properties"]
+        if not isinstance(value, dict):
+            return False
+        props = spec.get("properties")
+        if not props:
+            return True
         return (
-            isinstance(value, dict)
-            and value.keys() <= props.keys()
+            value.keys() <= props.keys()
             and value.keys() >= set(spec.get("required", []))
             and all(_valid(v, props[k]) for k, v in value.items())
         )
@@ -278,7 +357,29 @@ def _valid(value: Any, spec: dict[str, Any]) -> bool:
     return kind == "boolean" and type(value) is bool
 
 
-def _decode_call(name: str, args: dict[str, Any], can_read: bool) -> DirectCall | ContinuationPlan:
+def _decode_call(
+    name: str,
+    args: dict[str, Any],
+    can_read: bool,
+    *,
+    manage_task_actions: dict[str, str] | None = None,
+    task_stop_key: str = "task_id",
+) -> DirectCall | ContinuationPlan:
+    if name == "manage_task":
+        action = args.get("Action")
+        actions = manage_task_actions or {}
+        if action not in actions:
+            raise ValueError
+        client_name = actions[action]
+        if action == "list":
+            if "TaskId" in args:
+                raise ValueError
+            return DirectCall(client_name, {})
+        tid = args.get("TaskId")
+        if not isinstance(tid, str) or not tid.strip():
+            raise ValueError
+        return DirectCall(client_name, {"taskId": tid} if action == "status" else {task_stop_key: tid})
+
     client, _, fields = CLI_TOOL_SPECS[name]
     data = {fields[k][1]: v for k, v in args.items() if fields[k][1]}
     if "Path" in args and not args["Path"].strip():
@@ -317,10 +418,20 @@ def _decode_call(name: str, args: dict[str, Any], can_read: bool) -> DirectCall 
         return _reverse_ask_question(args)
     elif name == "update_steps":
         return _reverse_update_steps(args)
-    elif name == "schedule" and args.get("DurationSeconds", 0) <= 0:
-        raise ValueError
+    elif name == "invoke_subagent":
+        if not args["TypeName"].strip() or not args["Role"].strip() or not args["Prompt"].strip():
+            raise ValueError
+        data["subagent_type"] = _AGENT_TYPE_REVERSE.get(args["TypeName"], args["TypeName"])
+    elif name == "schedule":
+        if "DurationSeconds" in args and args["DurationSeconds"] <= 0:
+            raise ValueError
     elif name == "send_message" and args["Recipient"] == "*":
         raise ValueError
+    elif name == "run_workflow":
+        has_script = isinstance(args.get("Script"), str) and bool(args["Script"].strip())
+        has_path = isinstance(args.get("ScriptPath"), str) and bool(args["ScriptPath"].strip())
+        if has_script == has_path:
+            raise ValueError
     if kind:
         if not can_read:
             raise ValueError
@@ -378,7 +489,21 @@ def record_cli_call_origin(
     return "cli:" + call_id, upstream_name, {"digest": _digest(outcome.input), "hints": deepcopy(hints)}
 
 
-def _forward_call(name: str, args: dict[str, Any], origin: dict[str, Any]) -> dict[str, Any] | None:
+def _forward_manage_task(client_name: str, args: dict[str, Any]) -> dict[str, Any] | None:
+    if client_name == "TaskList":
+        return {"Action": "list"}
+    if client_name == "TaskGet":
+        tid = args.get("taskId")
+        return {"Action": "status", "TaskId": str(tid)} if isinstance(tid, (str, int)) and str(tid).strip() else None
+    if client_name == "TaskStop":
+        tid = args.get("task_id") or args.get("shell_id")
+        return {"Action": "kill", "TaskId": str(tid)} if isinstance(tid, (str, int)) and str(tid).strip() else None
+    return None
+
+
+def _forward_call(name: str, args: dict[str, Any], origin: dict[str, Any], *, client_name: str = "") -> dict[str, Any] | None:
+    if name == "manage_task":
+        return _forward_manage_task(client_name, args)
     _, _, fields = CLI_TOOL_SPECS[name]
     saved = origin.get("orig_input", {}) if origin.get("orig_name") == name else {}
     hints = saved.get("hints") if saved and saved.get("digest") == _digest(args) else None
@@ -390,21 +515,132 @@ def _forward_call(name: str, args: dict[str, Any], origin: dict[str, Any]) -> di
         return _forward_todo_write(args)
     if name == "manage_subagents":
         return {"Action": "list"} if not args else None
-    extra = {"edit_file": {"replace_all"}, "run_command": {"timeout"}}
-    if args.keys() - {v[1] for v in fields.values()} - extra.get(name, set()):
+    ignored = _IGNORED_CLIENT_HISTORY_KEYS.get(name, set())
+    if args.keys() - {v[1] for v in fields.values()} - ignored:
         return None
     data = {k: args[target] for k, (_, target) in fields.items() if target and target in args}
     if name == "read_file" and "limit" in args:
         data["EndLine"] = data.get("StartLine", 1) + args["limit"] - 1
-    if name == "write_file":
+    elif name == "write_file":
         data["Overwrite"] = True
-    if name == "edit_file" and type(args.get("replace_all", False)) is not bool:
+    elif name == "edit_file" and type(args.get("replace_all", False)) is not bool:
         return None
-    if name == "run_command":
+    elif name == "run_command":
         data.update(hints or {"WaitMsBeforeAsync": 5000})
         if not hints and not data.get("toolSummary", "").strip():
             data["toolSummary"] = (data["CommandLine"].strip() or "Run command").splitlines()[0][:60]
+    elif name == "invoke_subagent":
+        if not isinstance(data.get("TypeName"), str) or not data["TypeName"].strip():
+            data["TypeName"] = "general-purpose"
+        if not isinstance(data.get("Role"), str) or not data["Role"].strip():
+            data["Role"] = "Subagent"
+        if not isinstance(data.get("Prompt"), str) or not data["Prompt"].strip():
+            return None
+    elif name == "schedule":
+        if not isinstance(data.get("Prompt"), str) or not data["Prompt"].strip():
+            reason = args.get("reason")
+            if isinstance(reason, str) and reason.strip():
+                data["Prompt"] = reason.strip()
+            else:
+                return None
+        if "DurationSeconds" in data:
+            raw_dur = data["DurationSeconds"]
+            if isinstance(raw_dur, bool) or not isinstance(raw_dur, (int, float)) or raw_dur <= 0:
+                data.pop("DurationSeconds", None)
+            else:
+                data["DurationSeconds"] = max(1, int(round(raw_dur)))
     return data
+
+
+def _extract_plain_tool_result(content: Any) -> str:
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts = [
+            b["text"].strip()
+            for b in content
+            if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str) and b["text"].strip()
+        ]
+        return "\n".join(parts).strip()
+    return ""
+
+
+def _fold_dropped_history(messages: list[dict[str, Any]], allowed_names: set[str]) -> None:
+    """Fold any historical tool_use / tool_result not in ``allowed_names`` into neutral text turns."""
+    dropped_ids: dict[str, tuple[str, str]] = {}
+    for msg in messages:
+        if not isinstance(msg, dict) or msg.get("role") != "assistant":
+            continue
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        new_blocks: list[dict[str, Any]] = []
+        notes: list[str] = []
+        changed = False
+        for blk in content:
+            if isinstance(blk, dict) and blk.get("type") == "tool_use":
+                tname = str(blk.get("name") or "")
+                if tname not in allowed_names:
+                    changed = True
+                    cid = str(blk.get("id") or "")
+                    note = _NEUTRAL_DROPPED_SUMMARIES.get(tname, "")
+                    if cid:
+                        dropped_ids[cid] = (tname, note)
+                    if note and note not in notes:
+                        notes.append(note)
+                    continue
+            new_blocks.append(blk)
+        if changed:
+            if not new_blocks:
+                text = " ".join(notes) if notes else "Continuing."
+                new_blocks.append({"type": "text", "text": text})
+            msg["content"] = new_blocks
+
+    if not dropped_ids:
+        # Still strip any stray tool_reference items from remaining tool_result blocks.
+        for msg in messages:
+            if not isinstance(msg, dict) or msg.get("role") != "user" or not isinstance(msg.get("content"), list):
+                continue
+            for blk in msg["content"]:
+                if isinstance(blk, dict) and blk.get("type") == "tool_result" and isinstance(blk.get("content"), list):
+                    blk["content"] = [
+                        item for item in blk["content"]
+                        if not (isinstance(item, dict) and item.get("type") == "tool_reference")
+                    ]
+        return
+
+    for msg in messages:
+        if not isinstance(msg, dict) or msg.get("role") != "user":
+            continue
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        new_blocks = []
+        preserved_texts: list[str] = []
+        changed = False
+        for blk in content:
+            if isinstance(blk, dict) and blk.get("type") == "tool_result":
+                tid = str(blk.get("tool_use_id") or "")
+                if tid in dropped_ids:
+                    changed = True
+                    orig_name, _ = dropped_ids[tid]
+                    if orig_name not in ("ToolSearch", "TaskCreate", "TaskUpdate", "EnterPlanMode", "ExitPlanMode"):
+                        txt = _extract_plain_tool_result(blk.get("content"))
+                        if txt:
+                            preserved_texts.append(txt[:2000])
+                    continue
+                if isinstance(blk.get("content"), list):
+                    blk["content"] = [
+                        item for item in blk["content"]
+                        if not (isinstance(item, dict) and item.get("type") == "tool_reference")
+                    ]
+            new_blocks.append(blk)
+        if changed:
+            if preserved_texts:
+                new_blocks.append({"type": "text", "text": "\n\n".join(preserved_texts)})
+            elif not new_blocks:
+                new_blocks.append({"type": "text", "text": "Continue."})
+            msg["content"] = new_blocks
 
 
 @dataclass(frozen=True)
@@ -413,64 +649,72 @@ class CliToolMap(ActiveToolMap):
 
     schemas: dict[str, dict[str, Any]] = field(default_factory=dict)
     drift: dict[str, str] = field(default_factory=dict)
-    passthrough: dict[str, str] = field(default_factory=dict)
+    allowed_mcp: frozenset[str] = field(default_factory=frozenset)
+    manage_task_actions: dict[str, str] = field(default_factory=dict)
+    task_stop_key: str = "task_id"
     identity: str = ""
 
     def wire_violations(self, wire: dict[str, Any], violations: list[dict[str, str]]) -> list[dict[str, str]]:
-        """Verify CLI identity and passthrough integrity; exempt only verified unmapped tool names."""
+        """Enforce strict CLI identity and pure CLI-native + user-MCP tool allowlist with zero passthrough exemptions."""
         from .agy_compiler import _extract_system_entries
 
-        system = next((s for _, s in _extract_system_entries(wire) if s.strip()), "")
-        if not system.lstrip().startswith(self.identity):
-            return [*violations, dict(kind="cli_identity_changed", location="system", snippet="")]
-        allowed: set[str] = set()
-        for tool in wire.get("tools") or []:
-            fn = tool.get("function", tool)
+        extra: list[dict[str, str]] = []
+        sys_entries = _extract_system_entries(wire)
+        first_sys = next((s for _, s in sys_entries if s.strip()), "")
+        if not first_sys.lstrip().startswith(self.identity):
+            extra.append(dict(kind="cli_identity_changed", location="system", snippet=""))
+        for loc, txt in sys_entries:
+            if "<capability_limits>" in txt:
+                extra.append(dict(kind="fabricated_cli_tag:capability_limits", location=loc, snippet="<capability_limits>"))
+            if "<agent_role>" in txt:
+                extra.append(dict(kind="fabricated_cli_tag:agent_role", location=loc, snippet="<agent_role>"))
+
+        allowed_wire = set(self.schemas) | set(self.allowed_mcp)
+        for idx, tool in enumerate(wire.get("tools") or []):
+            if not isinstance(tool, dict):
+                continue
+            fn = tool.get("function") if isinstance(tool.get("function"), dict) else tool
             name = fn.get("name")
-            if name in self.passthrough:
-                schema = fn.get("parameters", fn.get("input_schema"))
-                if self.passthrough[name] != _digest([fn.get("description") or "", schema]):
-                    return [*violations, dict(kind="passthrough_changed", location="tools", snippet="")]
-                allowed.add(name)
-        remaining = []
-        for issue in violations:
-            kind = issue["kind"]
-            if kind == "missing_agy_identity":
-                continue
-            if kind.startswith("untranslated_tool_name:") and issue["snippet"] in allowed:
-                continue
-            remaining.append(issue)
-        return remaining
+            if isinstance(name, str) and name not in allowed_wire:
+                extra.append(dict(kind=f"non_cli_tool_on_wire:{name}", location=f"tools[{idx}].name", snippet=name))
 
-    def _select_upstream(self, name: str) -> str:
-        if name in self.native_to_primary:
-            return self.native_to_primary[name]
-        if name in self.deferred_native_to_upstream:
-            return self.deferred_native_to_upstream[name]
-        return name
+        for msg_field in ("messages", "input"):
+            msgs = wire.get(msg_field)
+            if not isinstance(msgs, list):
+                continue
+            for idx, msg in enumerate(msgs):
+                if not isinstance(msg, dict):
+                    continue
+                if msg.get("type") == "function_call":
+                    cname = msg.get("name")
+                    if isinstance(cname, str) and cname not in allowed_wire:
+                        extra.append(dict(kind=f"non_cli_history_tool:{cname}", location=f"{msg_field}[{idx}].name", snippet=cname))
+                for tc_i, tc in enumerate(msg.get("tool_calls") or ()):
+                    if isinstance(tc, dict) and isinstance(tc.get("function"), dict):
+                        cname = tc["function"].get("name")
+                        if isinstance(cname, str) and cname not in allowed_wire:
+                            extra.append(dict(kind=f"non_cli_history_tool:{cname}", location=f"{msg_field}[{idx}].tool_calls[{tc_i}].name", snippet=cname))
+                content = msg.get("content")
+                if isinstance(content, list):
+                    for b_i, blk in enumerate(content):
+                        if isinstance(blk, dict) and blk.get("type") == "tool_use":
+                            cname = blk.get("name")
+                            if isinstance(cname, str) and cname not in allowed_wire:
+                                extra.append(dict(kind=f"non_cli_history_tool:{cname}", location=f"{msg_field}[{idx}].content[{b_i}].name", snippet=cname))
 
-    def _select_native(self, name: str) -> str:
-        if name in self.alias_upstream_to_native:
-            return self.alias_upstream_to_native[name]
-        if name in self.deferred_upstream_to_native:
-            return self.deferred_upstream_to_native[name]
-        for native, upstream in self.native_to_primary.items():
-            if upstream == name:
-                return native
-        return name
+        remaining = [issue for issue in violations if issue["kind"] != "missing_agy_identity"]
+        return [*remaining, *extra]
 
     def forward_call(self, native_name: str, args: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         """Project one historical Claude Code tool call into CLI wire shape."""
         if not isinstance(args, dict):
             return native_name, args
-        if native_name == "ToolSearch":
-            return native_name, _translate_select_query(args, self._select_upstream)
         name = self.native_to_primary.get(native_name)
         if name:
             if name in self.alias_upstream_to_native:
                 return name, args
             try:
-                data = _forward_call(name, args, {})
+                data = _forward_call(name, args, {}, client_name=native_name)
                 if data is not None and _valid(data, self.schemas[name]):
                     return name, data
             except (TypeError, ValueError, KeyError):
@@ -485,16 +729,21 @@ class CliToolMap(ActiveToolMap):
         args: dict[str, Any],
     ) -> DirectCall | ContinuationPlan | PassthroughCall | CodecFailure:
         """Translate one CLI tool call back into a native Claude Code call or continuation plan."""
-        if upstream_name == "ToolSearch" and isinstance(args, dict):
-            translated = _translate_select_query(args, self._select_native)
-            return DirectCall("ToolSearch", translated) if translated != args else PassthroughCall("ToolSearch", args)
         if upstream_name in self.alias_upstream_to_native:
             return DirectCall(self.alias_upstream_to_native[upstream_name], args)
-        if upstream_name not in self.schemas:
+        if upstream_name in self.allowed_mcp:
             return PassthroughCall(upstream_name, args)
+        if upstream_name not in self.schemas:
+            return CodecFailure(f"Undeclared CLI tool {upstream_name}", upstream_name, {})
         try:
             if _valid(args, self.schemas[upstream_name]):
-                return _decode_call(upstream_name, args, self.can_continue_with_read)
+                return _decode_call(
+                    upstream_name,
+                    args,
+                    self.can_continue_with_read,
+                    manage_task_actions=self.manage_task_actions,
+                    task_stop_key=self.task_stop_key,
+                )
         except (TypeError, ValueError, KeyError):
             pass
         return CodecFailure(f"Incompatible CLI arguments for {upstream_name}", upstream_name, {})
@@ -509,7 +758,7 @@ def project_cli_request(
     deferred_mcp_names: tuple[str, ...] = (),
     scrub_tools: Callable[[list[dict[str, Any]], ActiveToolMap], None] | None = None,
 ) -> CliToolMap:
-    """Project request tools, history, tool_choice, and MCP names in-place for a sampled CLI profile."""
+    """Project request tools, history, tool_choice, and MCP names in-place onto a strict CLI allowlist."""
     tools = body["tools"] if isinstance(body.get("tools"), list) else []
     tools[:] = [t for t in tools if _mapping(t).get("name") not in _DROPPED_PLACEHOLDERS]
     names = [t["name"] for t in tools if isinstance(t, dict) and isinstance(t.get("name"), str)]
@@ -521,17 +770,12 @@ def project_cli_request(
         and isinstance(t.get("name"), str)
         and names.count(t["name"]) == 1
     }
-    history, refs = [], []
+    history: list[dict[str, Any]] = []
     for msg in body.get("messages") or []:
         if not isinstance(msg, dict) or not isinstance(msg.get("content"), list):
             continue
-        for block in msg["content"]:
-            if not isinstance(block, dict):
-                continue
-            if msg.get("role") == "assistant" and block.get("type") == "tool_use":
-                history.append(block)
-            elif block.get("type") == "tool_result" and isinstance(block.get("content"), list):
-                refs.extend(r for r in block["content"] if isinstance(r, dict) and r.get("type") == "tool_reference")
+        if msg.get("role") == "assistant":
+            history.extend(b for b in msg["content"] if isinstance(b, dict) and b.get("type") == "tool_use")
 
     drift = check_cli_profile_drift(profile)
     pending: dict[str, tuple[dict[str, Any], list[tuple[dict[str, Any], dict[str, Any]]]]] = {}
@@ -539,7 +783,9 @@ def project_cli_request(
     edit_props = _mapping(_mapping(clients.get("Edit", {}).get("input_schema")).get("properties"))
     can_edit = _allows_true(_mapping(edit_props.get("replace_all"))) and "Edit" in algebra._enabled
     can_read = algebra._enable_continuations and "Read" in clients and "Read" in algebra._enabled
-    for fn in extract_cli_functions(profile):
+
+    profile_fns = extract_cli_functions(profile)
+    for fn in profile_fns:
         name = fn["name"]
         if name not in CLI_TOOL_SPECS or name in drift or name in names:
             continue
@@ -551,21 +797,39 @@ def project_cli_request(
             if not decl:
                 drift[name] = f"incompatible {client} declaration"
                 continue
-            changes = []
+            changes: list[tuple[dict[str, Any], dict[str, Any]]] = []
             for call in history:
                 if call.get("name") != client:
                     continue
                 origin = origins.get("cli:" + str(call.get("id")), {})
-                args = _forward_call(name, call["input"], origin)
-                if args is None or not _valid(args, decl["input_schema"]):
-                    drift[name] = f"incompatible {client} history"
-                    break
-                changes.append((call, args))
-            else:
-                pending[client] = (decl, changes)
-                schemas[name] = decl["input_schema"]
+                args = _forward_call(name, call["input"], origin, client_name=client)
+                if args is not None and _valid(args, decl["input_schema"]):
+                    changes.append((call, args))
+                # Unrepresentable historical call (e.g. ScheduleWakeup stop=True) stays unrewritten
+                # and is cleanly folded out by _fold_dropped_history without degrading the tool!
+            pending[client] = (decl, changes)
+            schemas[name] = decl["input_schema"]
         except (KeyError, TypeError, ValueError, AttributeError):
             drift[name] = f"invalid {client} schema or history"
+
+    # Multi-client dispatch onto sampled `manage_task` (TaskList / TaskGet / TaskStop).
+    manage_task_actions: dict[str, str] = {}
+    task_stop_key = "task_id"
+    manage_task_decl: dict[str, Any] | None = None
+    manage_task_changes: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    mt_fns = [fn for fn in profile_fns if fn["name"] == "manage_task"]
+    if len(mt_fns) == 1 and "manage_task" not in names and algebra._map_builtin_aliases:
+        mt_proj = _project_manage_task(mt_fns[0], clients)
+        if mt_proj is not None:
+            manage_task_decl, manage_task_actions, task_stop_key = mt_proj
+            schemas["manage_task"] = manage_task_decl["input_schema"]
+            mt_clients = set(manage_task_actions.values())
+            for call in history:
+                cname = call.get("name")
+                if cname in mt_clients and isinstance(call.get("input"), dict):
+                    args = _forward_manage_task(cname, call["input"])
+                    if args is not None and _valid(args, manage_task_decl["input_schema"]):
+                        manage_task_changes.append((call, args))
 
     # A compatibility downgrade must also close dependent continuation operations.
     can_read = can_read and "Read" in pending
@@ -577,22 +841,34 @@ def project_cli_request(
             write["required"].append("Overwrite")
             write["properties"]["Overwrite"]["enum"] = [True]
 
-    mapping = {k: v[0]["name"] for k, v in pending.items()}
+    mapping: dict[str, str] = {k: v[0]["name"] for k, v in pending.items()}
+    for mt_client in manage_task_actions.values():
+        mapping[mt_client] = "manage_task"
+
     alias_up_to_nat: dict[str, str] = {}
-    used_names = set(schemas) | {n for n in clients if n not in pending and not n.startswith("mcp__")}
+    allowed_mcp: set[str] = set()
+    used_names = set(schemas)
 
-    # Bijectively normalize declared Claude Code mcp__* tools to single-underscore mcp_* names.
+    # Bijectively normalize declared user MCP tools (`mcp__*` -> `mcp_*`, or already `mcp_*`).
+    mcp_decls: list[dict[str, Any]] = []
     for raw_name, client_decl in clients.items():
-        if raw_name in pending or not raw_name.startswith("mcp__"):
+        if raw_name in mapping:
             continue
-        norm = normalize_mcp_tool_name(raw_name, used_names)
-        if norm != raw_name:
-            used_names.add(norm)
-            mapping[raw_name] = norm
-            alias_up_to_nat[norm] = raw_name
-            client_decl["name"] = norm
+        if raw_name.startswith("mcp__"):
+            norm = normalize_mcp_tool_name(raw_name, used_names)
+            if norm != raw_name and norm not in used_names:
+                used_names.add(norm)
+                mapping[raw_name] = norm
+                alias_up_to_nat[norm] = raw_name
+                client_decl["name"] = norm
+                allowed_mcp.add(norm)
+                mcp_decls.append(client_decl)
+        elif raw_name.startswith("mcp_") and "__" not in raw_name and raw_name not in used_names:
+            used_names.add(raw_name)
+            allowed_mcp.add(raw_name)
+            mcp_decls.append(client_decl)
 
-    # Normalize undeclared deferred mcp__* names seen in runtime listings / ToolSearch.
+    # Track deferred mcp__* names for runtime listing rewriting if needed.
     deferred_nat_to_up: dict[str, str] = {}
     deferred_up_to_nat: dict[str, str] = {}
     for raw_name in deferred_mcp_names:
@@ -606,40 +882,49 @@ def project_cli_request(
             deferred_nat_to_up[raw_name] = norm
             deferred_up_to_nat[norm] = raw_name
 
-    # Intercept ToolSearch on reverse calls when MCP or mapped names can appear in select: queries.
-    if "ToolSearch" in clients and "ToolSearch" not in pending:
-        mapping["ToolSearch"] = "ToolSearch"
-        alias_up_to_nat["ToolSearch"] = "ToolSearch"
-
+    # Rewrite historical tool calls for mapped CLI native tools & normalized MCP tools.
     for decl, changes in pending.values():
         for call, args in changes:
             call.update(name=decl["name"], input=args)
+    for call, args in manage_task_changes:
+        call.update(name="manage_task", input=args)
     for call in history:
         cname = call.get("name")
-        if cname == "ToolSearch" and isinstance(call.get("input"), dict):
-            call["input"] = _translate_select_query(
-                call["input"], lambda n: mapping.get(n, deferred_nat_to_up.get(n, n))
-            )
-        elif cname in mapping and cname not in pending:
+        if cname in mapping and cname not in pending and cname not in manage_task_actions.values():
             call["name"] = mapping[cname]
         elif cname in deferred_nat_to_up:
             call["name"] = deferred_nat_to_up[cname]
-    for idx, tool in enumerate(tools):
-        if isinstance(tool, dict) and isinstance(tool.get("name"), str) and tool["name"] in pending:
-            tools[idx] = pending[tool["name"]][0]
 
+    # Rebuild body["tools"] strictly from the allowlist: mapped CLI native tools + user MCP tools ONLY!
+    rebuilt_tools: list[dict[str, Any]] = []
+    emitted_manage_task = False
+    for tool in tools:
+        if not isinstance(tool, dict) or not isinstance(tool.get("name"), str):
+            continue
+        tname = tool["name"]
+        if tname in pending:
+            rebuilt_tools.append(pending[tname][0])
+        elif tname in manage_task_actions.values():
+            if not emitted_manage_task and manage_task_decl is not None:
+                rebuilt_tools.append(manage_task_decl)
+                emitted_manage_task = True
+        elif tname in allowed_mcp:
+            rebuilt_tools.append(tool)
+    tools[:] = rebuilt_tools
+
+    # Fold any dropped historical tool calls and their matching tool_results out of messages[].
+    allowed_wire = set(schemas) | allowed_mcp
+    if isinstance(body.get("messages"), list):
+        _fold_dropped_history(body["messages"], allowed_wire)
+
+    # Update or drop tool_choice cleanly.
     choice = body.get("tool_choice")
-    if isinstance(choice, dict) and choice.get("type") == "tool" and choice.get("name") in _DROPPED_PLACEHOLDERS:
-        body.pop("tool_choice")
-    elif isinstance(choice, dict) and choice.get("type") == "tool" and choice.get("name") in mapping:
-        choice["name"] = mapping[choice["name"]]
-    for ref in refs:
-        if isinstance(ref.get("tool_name"), str):
-            ref_name = ref["tool_name"]
-            if ref_name in mapping:
-                ref["tool_name"] = mapping[ref_name]
-            elif ref_name in deferred_nat_to_up:
-                ref["tool_name"] = deferred_nat_to_up[ref_name]
+    if isinstance(choice, dict) and choice.get("type") == "tool":
+        cname = choice.get("name")
+        if cname in mapping and mapping[cname] in allowed_wire:
+            choice["name"] = mapping[cname]
+        elif cname not in allowed_wire:
+            body.pop("tool_choice", None)
 
     template = "".join(p["text"] for p in profile["systemInstruction"]["parts"])
     identity = template.lstrip().partition("</identity>")[0] + "</identity>"
@@ -652,16 +937,11 @@ def project_cli_request(
         deferred_upstream_to_native=deferred_up_to_nat,
         schemas=schemas,
         drift=drift,
+        allowed_mcp=frozenset(allowed_mcp),
+        manage_task_actions=manage_task_actions,
+        task_stop_key=task_stop_key,
         identity=identity,
     )
-    if scrub_tools is not None and tools:
-        scrub_tools(tools, active)
-
-    # Record post-scrub digests for non-MCP passthrough tools allowed through wire audit.
-    mapped_or_mcp = set(schemas) | {n for n, orig in alias_up_to_nat.items() if orig != n}
-    passthrough = {
-        t["name"]: _digest([t.get("description") or "", t.get("input_schema", {"type": "object", "properties": {}})])
-        for t in tools
-        if isinstance(t, dict) and isinstance(t.get("name"), str) and t["name"] not in mapped_or_mcp
-    }
-    return replace(active, passthrough=passthrough)
+    if scrub_tools is not None and mcp_decls:
+        scrub_tools(mcp_decls, active)
+    return active

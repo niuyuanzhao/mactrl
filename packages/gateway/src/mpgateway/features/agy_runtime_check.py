@@ -56,6 +56,10 @@ _CALLS: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {
     "send_message": (dict(Recipient="reader", Message="Report"), dict(to="reader", message="Report")),
     "schedule": (dict(DurationSeconds=60, Prompt="Check"), dict(delaySeconds=60, prompt="Check")),
     "manage_subagents": (dict(Action="list"), {}),
+    "run_workflow": (
+        dict(Script="print('ok')", Description="Probe workflow"),
+        dict(script="print('ok')", description="Probe workflow"),
+    ),
 }
 
 
@@ -153,6 +157,10 @@ def _probe_family(doc: dict[str, Any], family: str, profile: dict[str, Any]) -> 
         dict(name=CLI_TOOL_SPECS[k][0], description="Probe", input_schema=_schema(args))
         for k, (_, args) in _CALLS.items()
     ]
+    for tool_decl in tools:
+        if tool_decl["name"] == "Workflow":
+            tool_decl["input_schema"]["properties"].setdefault("scriptPath", {"type": "string"})
+            tool_decl["input_schema"]["properties"].setdefault("args", {"type": "object"})
     request = dict(
         model="claude",
         max_tokens=1024,
@@ -176,6 +184,29 @@ def _probe_family(doc: dict[str, Any], family: str, profile: dict[str, Any]) -> 
             statuses[name] = _probe_tool(tr, decision, request, target, name, declared[name])
         except Exception as exc:
             statuses[name] = f"drifted: probe raised {type(exc).__name__}"
+    if "manage_task" in declared:
+        mt_tools = [
+            dict(name="TaskList", description="List tasks", input_schema=_schema({})),
+            dict(name="TaskGet", description="Get task", input_schema=_schema({"taskId": "1"})),
+            dict(name="TaskStop", description="Stop task", input_schema=_schema({"task_id": "1"})),
+        ]
+        mt_req = {**request, "tools": tools + mt_tools}
+        mt_dec = tr.prepare_request(mt_req, target_model=target)
+        mt_wire = [t for t in (mt_dec.body or {}).get("tools", []) if t["name"] == "manage_task"]
+        if len(mt_wire) == 1 and mt_dec.binding is not None:
+            r_list = mt_dec.binding.active_tools.reverse_call("manage_task", {"Action": "list"})
+            r_get = mt_dec.binding.active_tools.reverse_call("manage_task", {"Action": "status", "TaskId": "7"})
+            r_kill = mt_dec.binding.active_tools.reverse_call("manage_task", {"Action": "kill", "TaskId": "7"})
+            if (
+                getattr(r_list, "name", None) == "TaskList"
+                and getattr(r_get, "name", None) == "TaskGet"
+                and getattr(r_kill, "name", None) == "TaskStop"
+            ):
+                statuses["manage_task"] = "ok"
+            else:
+                statuses["manage_task"] = "drifted: manage_task reverse dispatch"
+        else:
+            statuses["manage_task"] = "drifted: manage_task declaration"
     if system == "ok":
         pipe = _OfflinePipeline(doc, None, TS.ThoughtSignatureStore(None))
         candidate = OFFLINE_CANDIDATE.model_copy(update={"model": target, "upstream": target})
@@ -189,9 +220,9 @@ def _probe_family(doc: dict[str, Any], family: str, profile: dict[str, Any]) -> 
         wire = pipe.project(candidate, shaped)
         reason, _ = pipe.audit(candidate, shaped, wire, original=original, binding=binding)
         wire_names = {t["function"]["name"] for t in wire.get("tools", [])}
-        expected_names = {t["name"] for t in decision.body["tools"]} | {"Grep", "mcp_probe_test"}
+        expected_names = {t["name"] for t in decision.body["tools"]} | {"mcp_probe_test"}
         rev_mcp = binding.turn.active_tools.reverse_call("mcp_probe_test", {}) if binding and binding.turn else None
-        if reason or wire_names != expected_names or getattr(rev_mcp, "name", None) != "mcp__probe__test":
+        if reason or wire_names != expected_names or "Grep" in wire_names or getattr(rev_mcp, "name", None) != "mcp__probe__test":
             system = "drifted: " + (reason or "wire declarations")
         else:
             system = _check_system(profile, wire["messages"][0]["content"])

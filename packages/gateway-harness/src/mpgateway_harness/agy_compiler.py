@@ -56,6 +56,8 @@ from .prompt_slots import (
     _MEMORY_CLAUDE_MD_CLAUSE_RE,
     _MEMORY_USER_BOUNDARY_RE,
     _REPORTING_BLOCK,
+    _STOCK_AUTHORIZATION_CLAUSE,
+    _STOCK_PASTE_CLAUSE,
     _fence_segments,
     _outside_fence_matches,
     _rewrite_tool_mentions,
@@ -998,9 +1000,11 @@ _CLAUDE_ADDED_PARA_RE = re.compile(
     re.IGNORECASE,
 )
 _POWERED_BY_MODEL_REMINDER_RE = re.compile(
-    r"(?m)^[ \t]*You are powered by the model named [^\r\n]+?\. "
-    r"The exact model ID is claude-[^\r\n]+?\."
-    r"(?:[ \t]+Assistant knowledge cutoff is [^\r\n]+?\.)?[ \t]*(?:\r\n?|\n)?",
+    r"(?m)^[ \t]*You are powered by the model (?:"
+    r"named [^\r\n]+?\. The exact model ID is claude-[^\r\n]+?\."
+    r"(?:[ \t]+Assistant knowledge cutoff is [^\r\n]+?\.)?"
+    r"|[A-Za-z0-9._/@:-]+(?:\[\d+[kKmM]\])?\."
+    r")[ \t]*(?:\r\n?|\n)?",
     re.IGNORECASE,
 )
 _GIT_ATTRIBUTION_REMINDER_RE = re.compile(
@@ -1856,6 +1860,8 @@ _SYSTEM_LEAK_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("another_claude_session", re.compile(r"\bAnother\s+Claude\s+session\b", re.IGNORECASE)),
     ("other_claude_session", re.compile(r"\b(?:other|different)\s+Claude\s+session\b", re.IGNORECASE)),
     ("claude_job_dir", re.compile(r"\bCLAUDE_JOB_DIR\b")),
+    ("stock_agy429_auth_clause", re.compile(re.escape(_STOCK_AUTHORIZATION_CLAUSE))),
+    ("stock_agy429_paste_clause", re.compile(re.escape(_STOCK_PASTE_CLAUSE))),
 )
 
 # Hard stock Claude Code signatures that must NEVER slip through even inside <additional_instructions>
@@ -1868,6 +1874,8 @@ _HARD_UNMASKABLE_SYSTEM_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("stock_env_cli", re.compile(r"\bClaude Code is available as a CLI in the terminal\b", re.IGNORECASE)),
     ("stock_env_fast_mode", re.compile(r"\bFast mode for Claude Code gives faster output\b", re.IGNORECASE)),
     ("claude_job_dir", re.compile(r"\bCLAUDE_JOB_DIR\b")),
+    ("stock_agy429_auth_clause", re.compile(re.escape(_STOCK_AUTHORIZATION_CLAUSE))),
+    ("stock_agy429_paste_clause", re.compile(re.escape(_STOCK_PASTE_CLAUSE))),
 )
 
 # Uncompiled raw Claude Code main prompt structure (proves System XML compiler was bypassed or failed).

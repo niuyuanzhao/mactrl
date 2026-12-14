@@ -171,10 +171,11 @@ def project_cli_system(
             is_subagent = True
             block["text"] = slots._replace_extra_subagent_opener(text.lstrip(), extra_subagent_openers)
         elif end := slots._stock_main_end(text):
-            # Keep policy clauses; scrub ads, CLI help links, and host-section references in recognized client sections.
+            # Keep policy clauses; scrub ads, CLI help links, AGY anti-429 stock wording, and host-section references.
             prefix_body = text[:end].partition("\n")[2]
             for pat, repl in _STOCK_PREFIX_SCRUBS:
                 prefix_body = pat.sub(repl, prefix_body)
+            prefix_body = slots._paraphrase_agy_stock_main(prefix_body)
             suffix, _ = slots._scrub_proven_main_host_sections(
                 text[end:],
                 tool_renames=tool_renames or {},

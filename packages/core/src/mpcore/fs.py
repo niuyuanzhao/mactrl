@@ -553,6 +553,69 @@ def read_tail_lines(
     return lines[-max_lines:]
 
 
+def iter_tail_lines_reverse(
+    path: Path | str,
+    *,
+    max_bytes: int = 65536,
+    chunk_bytes: int = 1_048_576,
+    max_line_bytes: int = 32 * 1024 * 1024,
+) -> Iterator[bytes]:
+    """Yield complete raw lines (without CR/LF) newest-first within a trailing ``max_bytes`` window."""
+    if max_bytes <= 0 or chunk_bytes <= 0 or max_line_bytes <= 0:
+        return
+    with open(path, "rb") as handle:
+        handle.seek(0, os.SEEK_END)
+        file_size = handle.tell()
+        if file_size == 0:
+            return
+        pos = file_size
+        scanned = 0
+        carry = b""
+        dropping = False
+        first_chunk = True
+        while pos > 0 and scanned < max_bytes:
+            step = min(chunk_bytes, pos, max_bytes - scanned)
+            pos -= step
+            handle.seek(pos)
+            chunk = handle.read(step)
+            if not chunk:
+                break
+            scanned += len(chunk)
+            at_start = pos == 0
+            at_budget = not at_start and scanned >= max_bytes
+            parts = chunk.split(b"\n")
+            if first_chunk:
+                first_chunk = False
+                if len(parts) > 1 and parts[-1] == b"":
+                    parts.pop()
+            if dropping:
+                if len(parts) > 1:
+                    dropping = False
+                    parts.pop()
+                else:
+                    continue
+            else:
+                parts[-1] = parts[-1] + carry
+            head = parts[0]
+            for line in reversed(parts[1:]):
+                if len(line) <= max_line_bytes:
+                    yield line.rstrip(b"\r")
+            if at_start:
+                if len(head) <= max_line_bytes:
+                    yield head.rstrip(b"\r")
+                return
+            if at_budget:
+                handle.seek(pos - 1)
+                if handle.read(1) == b"\n" and len(head) <= max_line_bytes:
+                    yield head.rstrip(b"\r")
+                return
+            if len(head) > max_line_bytes:
+                carry = b""
+                dropping = True
+            else:
+                carry = head
+
+
 def read_plist_dict(path: Path | str) -> dict[str, Any] | None:
     """Read an XML or binary plist file and return its top-level mapping, or None on error."""
     try:

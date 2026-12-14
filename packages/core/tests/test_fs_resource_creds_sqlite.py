@@ -24,6 +24,7 @@ from mpcore.fs import (
     SF_DATALESS,
     DigestMismatchError,
     file_lock,
+    iter_tail_lines_reverse,
     read_tail_lines,
     resolve_within_root,
     sha256_hex,
@@ -253,6 +254,25 @@ def test_file_lock_and_read_tail_lines_truncation(tmp_path: Path) -> None:
     long_line = tmp_path / "single.log"
     long_line.write_text("x" * 200, encoding="utf-8")
     assert read_tail_lines(long_line, max_bytes=50, max_lines=5) == []
+
+    # iter_tail_lines_reverse stitches across small chunks, respects line boundaries, and skips oversized lines.
+    assert list(iter_tail_lines_reverse(log_path, max_bytes=4096, chunk_bytes=23)) == [
+        item.encode("utf-8") for item in reversed(lines)
+    ]
+    assert list(iter_tail_lines_reverse(log_path, max_bytes=45, chunk_bytes=16)) == [
+        b"line-020-payload",
+        b"line-019-payload",
+    ]
+    assert list(iter_tail_lines_reverse(log_path, max_bytes=len(two_lines), chunk_bytes=11)) == [
+        b"line-020-payload",
+        b"line-019-payload",
+    ]
+    oversized = tmp_path / "oversized.log"
+    oversized.write_bytes(b"first\r\n" + b"Z" * 120 + b"\nlast\n")
+    assert list(iter_tail_lines_reverse(oversized, max_bytes=4096, chunk_bytes=17, max_line_bytes=40)) == [
+        b"last",
+        b"first",
+    ]
 
 
 def test_file_lock_mutual_exclusion_and_symlink_rejection(tmp_path: Path) -> None:

@@ -219,7 +219,10 @@ def create_workspace_app(
         release = "0.1.0"
     static_reader = StaticAssets(config.static_dir) if config.static_dir is not None else None
     resolved_terminal = terminal_service if terminal_service is not None else TerminalService(config)
-    resolved_tmux_ops = tmux_ops if tmux_ops is not None else TmuxWorkspaceOps(config, resolved_terminal)
+    transcript_store = next((getattr(b, "store", None) for b in bundles if b.name == "transcripts"), None)
+    resolved_tmux_ops = (
+        tmux_ops if tmux_ops is not None else TmuxWorkspaceOps(config, resolved_terminal, transcript_store=transcript_store)
+    )
     resolved_code_owner = code_owner if code_owner is not None else CodeOwnerService.for_config(config)
     ui_prefs_store = UiPrefsStore(config.resolved_ui_prefs_path())
     routes: list[tuple] = [

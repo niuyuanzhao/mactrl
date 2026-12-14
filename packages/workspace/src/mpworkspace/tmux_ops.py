@@ -21,7 +21,7 @@ import threading
 import time
 from typing import Any
 
-from mpcore.fs import read_tail_lines, resolve_within_root, stat_passive, write_file_locked
+from mpcore.fs import iter_tail_lines_reverse, read_tail_lines, resolve_within_root, stat_passive, write_file_locked
 from mpcore.process import ProcessResult, run_argv
 from mpcore.tmux import RunnerFn, TmuxClient, TmuxTarget
 from mpworkspace.auth import LOCAL_IPS
@@ -60,6 +60,7 @@ _SESS_FALLBACK = 5
 _SESS_HEAD_LINES = 500
 _SESS_HEAD_MAX_BYTES = 16 * 1024 * 1024
 _MATH_WINDOW_BYTES = 4_000_000
+_MATH_SCAN_MAX_BYTES = 64_000_000
 _MATH_MAX_BLOCKS = 200
 _MATH_MAX_CHARS = 600_000
 
@@ -116,6 +117,26 @@ def unsafe_tmux_project(path: str) -> bool:
 def _tmux_cli_literal(value: str) -> str:
     # tmux still treats a trailing semicolon in argv as a command separator.
     return value[:-1] + r"\;" if value.endswith(";") else value
+
+
+def _assistant_blocks(raw: str | bytes) -> list[str]:
+    if isinstance(raw, bytes):
+        if b'"assistant"' not in raw or b'"text"' not in raw:
+            return []
+    elif '"assistant"' not in raw or '"text"' not in raw:
+        return []
+    try:
+        record = json.loads(raw)
+    except ValueError:
+        return []
+    if not isinstance(record, dict) or record.get("type") != "assistant" or record.get("isSidechain"):
+        return []
+    message = record.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    return [
+        block["text"] for block in (content if isinstance(content, list) else ())
+        if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str)
+    ]
 
 
 def _window_client_mode(tool: str, proj: str, sid: str) -> str:
@@ -250,6 +271,7 @@ class TmuxWorkspaceOps:
         claude_select: str | None = None,
         tmux_enabled: bool | None = None,
         tmux_tmpdir: Path | None = None,
+        transcript_store: Any = None,
     ) -> None:
         self._config = config
         self._tmux_enabled = config.use_tmux if tmux_enabled is None else bool(tmux_enabled)
@@ -275,6 +297,7 @@ class TmuxWorkspaceOps:
             Path(systerm_key_path) if systerm_key_path is not None else config.resolved_systerm_key_path()
         )
         self._claude_select = claude_select if claude_select is not None else config.claude_select
+        self._transcript_store = transcript_store
         self._clock = clock
         self._egress_resolver = egress_resolver
         self._panel_seen: OrderedDict[str, float] = OrderedDict()
@@ -838,33 +861,33 @@ class TmuxWorkspaceOps:
             return 403, {"detail": str(exc) or ui_text("term.link.generic")}
         return 200, split_docs_root(found, str(self._config.docs_root))
 
-    def session_texts(self, transcript_path: Path) -> list[str]:
+    def session_texts(self, transcript_path: Path, *, session_id: str | None = None) -> list[str]:
         """Recent non-sidechain assistant text blocks, oldest first, bounded by count and characters."""
         probe = stat_passive(transcript_path)
-        if probe.status != "ok" or probe.is_dir:
+        if probe.status != "ok" or probe.is_dir or probe.size is None:
             return []
-        texts: list[str] = []
-        for line in read_tail_lines(transcript_path, max_bytes=_MATH_WINDOW_BYTES, max_lines=200_000):
-            if '"assistant"' not in line or '"text"' not in line:
-                continue
-            try:
-                record = json.loads(line)
-            except ValueError:
-                continue
-            if not isinstance(record, dict) or record.get("type") != "assistant" or record.get("isSidechain"):
-                continue
-            message = record.get("message")
-            content = message.get("content") if isinstance(message, dict) else None
-            for block in content if isinstance(content, list) else []:
-                if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
-                    texts.append(block["text"])
-        texts = texts[-_MATH_MAX_BLOCKS:]
+        if self._transcript_store is not None and session_id:
+            recent_fn = getattr(self._transcript_store, "recent_assistant_texts", None)
+            if callable(recent_fn):
+                indexed = recent_fn(
+                    session_id, path=transcript_path, limit=_MATH_MAX_BLOCKS, max_chars=_MATH_MAX_CHARS,
+                )
+                if isinstance(indexed, list):
+                    return indexed
+        lines_rev = (
+            reversed(read_tail_lines(transcript_path, max_bytes=_MATH_WINDOW_BYTES, max_lines=200_000))
+            if probe.size <= _MATH_WINDOW_BYTES
+            else iter_tail_lines_reverse(transcript_path, max_bytes=_MATH_SCAN_MAX_BYTES)
+        )
         total, keep = 0, []
-        for text in reversed(texts):
-            total += len(text)
-            if total > _MATH_MAX_CHARS:
-                break
-            keep.append(text)
+        for raw in lines_rev:
+            for text in reversed(_assistant_blocks(raw)):
+                total += len(text)
+                if total > _MATH_MAX_CHARS:
+                    return keep[::-1]
+                keep.append(text)
+                if len(keep) >= _MATH_MAX_BLOCKS:
+                    return keep[::-1]
         return keep[::-1]
 
     def term_math_source(self, transcript_path: Path | None = None, since: str = "") -> dict[str, Any]:
@@ -886,4 +909,4 @@ class TmuxWorkspaceOps:
         if since and since == stamp:
             return {"session": True, "sid": sid, "stamp": stamp, "unchanged": True, "messages": []}
         return {"session": path is not None, "sid": sid, "stamp": stamp, "unchanged": False,
-                "messages": self.session_texts(path) if path else []}
+                "messages": self.session_texts(path, session_id=sid) if path else []}

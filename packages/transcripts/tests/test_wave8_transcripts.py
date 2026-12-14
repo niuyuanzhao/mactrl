@@ -107,6 +107,20 @@ def test_on_demand_index_makes_handoff_verification_work(tmp_path: Path) -> None
         assert bundle.store.get_turns(SID, turn_id="u-3")[0].verified is True
         assert bundle.store.search_turns(SID, "Bolzano")[0].turn_id == "u-3"
         assert bundle.store.warm_index(limit=5) == {"indexed": 1, "failed": 0}
+        # recent_assistant_texts catches up inline, skips sidechain assistant records, and respects bounds.
+        assert bundle.store.recent_assistant_texts(SID) == ["Closed and bounded."]
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"type": "assistant", "uuid": "a-side", "sessionId": SID, "isSidechain": True,
+                                     "message": {"role": "assistant", "content": [{"type": "text", "text": "hidden"}]}}) + "\n")
+            handle.write(json.dumps({"type": "assistant", "uuid": "a-3", "sessionId": SID,
+                                     "message": {"role": "assistant", "content": [{"type": "text", "text": "$\\Delta z=z_2-z_3$"}]}}) + "\n")
+        assert bundle.store.recent_assistant_texts(SID) == ["Closed and bounded.", "$\\Delta z=z_2-z_3$"]
+        assert bundle.store.recent_assistant_texts(SID, limit=1) == ["$\\Delta z=z_2-z_3$"]
+        assert bundle.store.recent_assistant_texts(SID, max_chars=20) == ["$\\Delta z=z_2-z_3$"]
+        # Cold gap larger than max_catchup_bytes returns None instead of blocking inline.
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"type": "file-history-snapshot", "payload": "x" * 2048}) + "\n")
+        assert bundle.store.recent_assistant_texts(SID, max_catchup_bytes=512) is None
     finally:
         bundle.close()
 

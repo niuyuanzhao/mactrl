@@ -11,7 +11,7 @@ from pathlib import Path
 from threading import Lock
 from typing import Any, Protocol
 
-from mpcore.fs import sha256_hex
+from mpcore.fs import sha256_hex, stat_passive
 from mpcore.sqlite import Migration, SqliteStore
 
 from mpcore.scoped_fs import (
@@ -130,6 +130,8 @@ def _project(record: dict[str, Any], session_id: str, turn_id: str) -> Transcrip
         return None
     role = record.get("type", record.get("role"))
     if role not in ("user", "assistant"):
+        return None
+    if role == "assistant" and record.get("isSidechain"):
         return None
     message = record.get("message", {})
     if not isinstance(message, dict) or message.get("role", role) != role:
@@ -603,6 +605,75 @@ class TranscriptStore:
             if exc.errno in _UNAVAILABLE_SOURCE:
                 return None
             raise
+
+    def recent_assistant_texts(
+        self,
+        session_id: str,
+        *,
+        path: Path | str | None = None,
+        limit: int = 200,
+        max_chars: int = 600_000,
+        max_catchup_bytes: int = 16 * 1024 * 1024,
+    ) -> list[str] | None:
+        """Return recent assistant text turns (oldest first) from the incremental SQLite index.
+
+        Catches up bounded trailing appends inline; returns None when the source is unavailable or
+        farther behind than ``max_catchup_bytes`` so callers can fall back without blocking.
+        """
+        if not isinstance(session_id, str) or not session_id.strip() or limit < 1 or max_chars < 1:
+            return None
+        target = Path(path) if path is not None else (
+            self._locator.find_session_file(session_id) if self._locator is not None else None
+        )
+        if target is None:
+            return None
+        probe = stat_passive(target)
+        if probe.status != "ok" or probe.is_dir or probe.size is None:
+            return None
+        source = str(target.absolute())
+        known = self._store.read(
+            lambda conn: conn.execute(
+                "SELECT path, ino, size, offset FROM sessions WHERE id = ?", (session_id,),
+            ).fetchone(),
+        )
+        same_file = (
+            known is not None
+            and known["path"] == source
+            and known["ino"] == probe.ino
+            and known["size"] <= probe.size
+        )
+        gap = (probe.size - int(known["offset"])) if same_file else probe.size
+        if gap > max_catchup_bytes:
+            return None
+        if not same_file or gap > 0:
+            rounds = max(2, (max(0, max_catchup_bytes) // _REFRESH_BYTES) + 2)
+            previous = -1
+            for _ in range(rounds):
+                try:
+                    result = self.index_session(
+                        session_id, target, max_bytes=_REFRESH_BYTES, max_records=_REFRESH_RECORDS,
+                    )
+                except (OSError, ValueError):
+                    return None
+                if result.next_offset >= result.incarnation[2] or result.next_offset == previous:
+                    break
+                previous = result.next_offset
+        cap = min(limit, 2000)
+        rows = self._store.read(
+            lambda conn: conn.execute(
+                "SELECT text FROM turns WHERE session_id = ? AND role = 'assistant' AND text != '' "
+                "ORDER BY start DESC, rowid DESC LIMIT ?",
+                (session_id, cap),
+            ).fetchall(),
+        )
+        total, keep = 0, []
+        for row in rows:
+            text = str(row["text"])
+            total += len(text)
+            if total > max_chars:
+                break
+            keep.append(text)
+        return keep[::-1]
 
     def get_turns(
         self, session_id: str, *, offset: int = 0, limit: int = 50, turn_id: str | None = None,

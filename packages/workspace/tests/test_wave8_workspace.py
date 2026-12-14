@@ -1021,6 +1021,58 @@ def test_term_math_route_validates_since_and_returns_stamp(tmp_path: Path, monke
     asyncio.run(run())
 
 
+def test_term_math_reaches_past_snapshot_bloat_via_store_and_chunked_fallback(tmp_path: Path, monkeypatch) -> None:
+    config = _make_config(tmp_path, claude_select=sys.executable)
+    projects = _sessions_fixture(tmp_path, config.docs_root)
+    transcript = next(projects.glob(f"*/{_UUID}.jsonl"))
+    # Shrink the small-file fast-path threshold so we exercise the >_MATH_WINDOW_BYTES fallback with KB data.
+    monkeypatch.setattr(tmux_ops_mod, "_MATH_WINDOW_BYTES", 2048)
+    monkeypatch.setattr(tmux_ops_mod, "_MATH_SCAN_MAX_BYTES", 128_000)
+    bloat = json.dumps({"type": "file-history-snapshot", "blob": "S" * 1024}) + "\n"
+    transcript.write_text(
+        _assistant_line("older $$\\Delta z = z_2 - z_3$$")
+        + _assistant_line("hidden sidechain", sidechain=True)
+        + bloat * 8
+        + _assistant_line("newest prose only"),
+        encoding="utf-8",
+    )
+    assert transcript.stat().st_size > 2048
+
+    # Without a transcript store, the chunked reverse reader skips past >4MB-equivalent snapshot bloat.
+    ops = TmuxWorkspaceOps(config, TerminalService(config), runner=lambda argv: _proc_ok(argv), sessions_root=projects)
+    ops.pane_fields = lambda pid, *formats: [_UUID]
+    reply = ops.term_math_source()
+    assert reply["messages"] == ["older $$\\Delta z = z_2 - z_3$$", "newest prose only"]
+
+    # With a transcript store wired (as create_workspace_app does when transcripts bundle is active),
+    # recent_assistant_texts answers directly without scanning the JSONL file.
+    calls: list[tuple[str, Path | None, int, int]] = []
+
+    class _FakeStore:
+        def recent_assistant_texts(self, session_id: str, *, path: Path | None = None,
+                                   limit: int = 200, max_chars: int = 600_000) -> list[str] | None:
+            calls.append((session_id, path, limit, max_chars))
+            return ["from index $$E=mc^2$$"]
+
+    class _FakeTranscriptsBundle:
+        name = "transcripts"
+        store = _FakeStore()
+
+        def routes(self, _ctx):
+            return ()
+
+        def close(self) -> None:
+            return None
+
+    app = create_workspace_app(config, bundles=(_FakeTranscriptsBundle(),))
+    try:
+        wired_ops = app.settings["workspace_tmux_ops"]
+        assert wired_ops.session_texts(transcript, session_id=_UUID) == ["from index $$E=mc^2$$"]
+        assert calls == [(_UUID, transcript, tmux_ops_mod._MATH_MAX_BLOCKS, tmux_ops_mod._MATH_MAX_CHARS)]
+    finally:
+        close_workspace_app(app)
+
+
 def test_sync_output_scanner_and_ws_frame_coalescing(tmp_path: Path) -> None:
     from mpworkspace.terminal_ws import (
         COALESCE_SECONDS,

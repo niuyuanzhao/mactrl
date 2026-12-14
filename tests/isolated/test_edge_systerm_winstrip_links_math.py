@@ -488,18 +488,23 @@ _OVERLAY_BOXES = r"""() => {
     const buffer = term.buffer.active;
     const lines = Array.from({length: term.rows}, (_, i) => buffer.getLine(buffer.viewportY + i)?.translateToString(true) ?? '');
     const layer = screen.querySelector('.ws-math-layer');
-    const boxes = [...(layer?.querySelectorAll('.ws-math-inplace, .ws-math-mark') ?? [])].map((el) => ({
-        cls: el.className, left: parseFloat(el.style.left), top: parseFloat(el.style.top),
-        width: parseFloat(el.style.width), height: parseFloat(el.style.height),
-        katex: !!el.querySelector('.katex'), error: !!el.querySelector('.katex-error'),
-        transform: el.querySelector('.ws-math-inplace-body')?.style.transform ?? '',
-        body: (() => {
-            const b = el.querySelector('.ws-math-inplace-body');
-            if (!b) return null;
-            const br = b.getBoundingClientRect();
-            return {left: br.left - r.left, width: br.width};
-        })(),
-    }));
+    const boxes = [...(layer?.querySelectorAll('.ws-math-inplace, .ws-math-mark') ?? [])].map((el) => {
+        const er = el.getBoundingClientRect();
+        return {
+            cls: el.className, left: er.left - r.left, top: er.top - r.top,
+            width: er.width, height: er.height,
+            styleTop: el.style.top, styleTransform: el.style.transform,
+            katex: !!el.querySelector('.katex'), error: !!el.querySelector('.katex-error'),
+            mathml: !!el.querySelector('.katex-mathml'),
+            transform: el.querySelector('.ws-math-inplace-body')?.style.transform ?? '',
+            body: (() => {
+                const b = el.querySelector('.ws-math-inplace-body');
+                if (!b) return null;
+                const br = b.getBoundingClientRect();
+                return {left: br.left - r.left, width: br.width};
+            })(),
+        };
+    });
     return {cw, ch, lines, boxes, held: layer?.classList.contains('is-held') ?? null,
             pointer: layer ? getComputedStyle(layer).pointerEvents : null};
 }"""
@@ -632,25 +637,35 @@ def test_edge_term_math_inplace_scroll_moves_drawings_without_hiding_them(edge_w
             });
             for (const c of window.__covers) window.__watch.observe(c, { attributes: true, attributeFilter: ['style'] });
             const term = window.__suiteTerms.main;
-            const ch = term.element.querySelector('.xterm-screen').getBoundingClientRect().height / term.rows;
-            return { tops: window.__covers.map((c) => parseFloat(c.style.top)), lefts: window.__covers.map((c) =>
-                c.querySelector('.ws-math-inplace-body').style.left), ch };
+            const sr = term.element.querySelector('.xterm-screen').getBoundingClientRect();
+            const ch = sr.height / term.rows;
+            return { tops: window.__covers.map((c) => c.getBoundingClientRect().top - sr.top),
+                styleTops: window.__covers.map((c) => c.style.top),
+                transforms: window.__covers.map((c) => c.style.transform),
+                lefts: window.__covers.map((c) => c.querySelector('.ws-math-inplace-body').style.left), ch };
         }""")
         _shell_command(page, _MAIN, "printf 'one\\ntwo\\nthree\\nSCROLL_%s\\n' DONE")
         _screen_has(page, "SCROLL_DONE")
         page.wait_for_timeout(2000)  # past the settle and the trailing re-anchor
-        after = page.evaluate("""() => ({
-            connected: window.__covers.map((c) => c.isConnected),
-            current: [...document.querySelectorAll('.ws-math-layer .is-display')].every((c, i) => c === window.__covers[i]),
-            tops: window.__covers.map((c) => parseFloat(c.style.top)),
-            lefts: window.__covers.map((c) => c.querySelector('.ws-math-inplace-body').style.left),
-            hidden: window.__hidden,
-        })""")
-        # The same two drawings, moved up by the same whole number of rows, never hidden on the way, and
-        # still on the same axis.
+        after = page.evaluate("""() => {
+            const sr = window.__suiteTerms.main.element.querySelector('.xterm-screen').getBoundingClientRect();
+            return {
+                connected: window.__covers.map((c) => c.isConnected),
+                current: [...document.querySelectorAll('.ws-math-layer .is-display')].every((c, i) => c === window.__covers[i]),
+                tops: window.__covers.map((c) => c.getBoundingClientRect().top - sr.top),
+                styleTops: window.__covers.map((c) => c.style.top),
+                transforms: window.__covers.map((c) => c.style.transform),
+                lefts: window.__covers.map((c) => c.querySelector('.ws-math-inplace-body').style.left),
+                hidden: window.__hidden,
+            };
+        }""")
+        # The same two drawings, moved up by the same whole number of rows via GPU translate3d, never
+        # hidden on the way, and still on the same axis.
         assert after["connected"] == [True, True] and after["current"], after
+        assert before["styleTops"] == ["", ""] and after["styleTops"] == ["", ""], (before, after)
+        assert all("translate3d(" in t for t in before["transforms"] + after["transforms"]), (before, after)
         moved = [(b - a) / before["ch"] for a, b in zip(before["tops"], after["tops"])]
-        assert moved[0] == moved[1] and moved[0] <= -4 and abs(moved[0] - round(moved[0])) < 0.01, (before, after)
+        assert abs(moved[0] - moved[1]) < 0.02 and moved[0] <= -4 and abs(moved[0] - round(moved[0])) < 0.02, (before, after)
         assert after["hidden"] == 0, after
         assert after["lefts"] == before["lefts"], (before, after)
 
@@ -741,25 +756,31 @@ def test_edge_term_math_inplace_overlay_renders_from_session_source(edge_workspa
         assert state["pointer"] == "none" and state["held"] is False
         rendered = [b for b in state["boxes"] if "ws-math-inplace" in b["cls"]]
         marked = [b for b in state["boxes"] if "ws-math-mark" in b["cls"]]
-        assert all(b["katex"] and not b["error"] for b in rendered)
+        assert all(b["katex"] and not b["error"] and not b["mathml"] for b in rendered), rendered
         assert all("scale(" in b["transform"] for b in rendered)
-        # Each box covers exactly the cells of its screen form; emphasis ate the stars of `a*b*c`
-        # on screen, and the source still finds it.
+        assert all(b["styleTop"] == "" and "translate3d(" in b["styleTransform"] for b in state["boxes"]), state["boxes"]
+        # Each box covers exactly the cells of its screen form, with inline formulas visually centred
+        # inside their box; emphasis ate the stars of `a*b*c` on screen, and the source still finds it.
         for text in ("$a_1 + b_1$", "$\\frac{a}{b}$", "$abc + d + e + f$"):
             left, top, width = _expected_box(state, text)
-            assert any(abs(b["left"] - left) < 0.5 and abs(b["top"] - top) < 0.5 and abs(b["width"] - width) < 0.5
-                       and abs(b["height"] - state["ch"]) < 0.5 for b in rendered), (text, rendered)
+            match = next(
+                (b for b in rendered if abs(b["left"] - left) < 0.5 and abs(b["top"] - top) < 0.5
+                 and abs(b["width"] - width) < 0.5 and abs(b["height"] - state["ch"]) < 0.5),
+                None,
+            )
+            assert match is not None, (text, rendered)
+            body_center = match["body"]["left"] + match["body"]["width"] / 2
+            box_center = match["left"] + match["width"] / 2
+            assert abs(body_center - box_center) < 1.5, (text, match)
         # Nested display-style fractions need about three rows: too small at one, so only marked.
         left, top, width = _expected_box(state, "$\\dfrac{\\dfrac{a}{b}}{\\dfrac{c}{d}}$")
-        assert [(round(b["left"], 1), round(b["top"], 1), round(b["width"], 1)) for b in marked] == [
-            (round(left, 1), round(top, 1), round(width, 1))]
+        assert len(marked) == 1 and abs(marked[0]["left"] - left) < 0.5 and abs(marked[0]["top"] - top) < 0.5 and abs(marked[0]["width"] - width) < 0.5, (left, top, width, marked)
         # The display formula owns its row: its box starts at its first cell. At KaTeX's own size it is
         # taller than a row, so it takes the blank row above and below instead of shrinking, and it is
         # drawn at that size, not stretched to fill the three rows.
         left, top, width = _expected_box(state, "$$E=mc^2$$")
         display = [b for b in rendered if " is-display" in b["cls"]]
-        assert [(b["left"], b["top"], b["height"]) for b in display] == [
-            (left, top - state["ch"], 3 * state["ch"])], (left, top, display)
+        assert len(display) == 1 and abs(display[0]["left"] - left) < 0.5 and abs(display[0]["top"] - (top - state["ch"])) < 0.5 and abs(display[0]["height"] - 3 * state["ch"]) < 0.5, (left, top, display)
         assert "scale(1.21)" in display[0]["transform"], display
         assert asked == [""], "the first check carries no stamp"
 

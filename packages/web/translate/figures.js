@@ -171,7 +171,7 @@ export function createFigureController({
     const u = figUnit.get(holder);
     const ph = Array.from(holder.children ?? []).find((c) => c.classList?.contains?.('tp-parked'));
     if (!u || !u.vecSvg || !ph) return false;
-    const built = buildVectorSvgNode(u.vecSvg, { document: doc, DOMParser: ParserCtor });
+    const built = buildVectorSvgNode(u.vecSvg, { document: doc, DOMParser: ParserCtor, sanitized: true });
     if (!built) return false;
     holder.replaceChildren(built.svg);
     return true;

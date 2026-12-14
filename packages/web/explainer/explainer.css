@@ -336,6 +336,7 @@ body.win.win-explain .ex-bar > #exdock {
   margin: 8px 0; padding: 8px; border: 1px solid var(--ex-line); border-radius: var(--box-r, 8px);
   background: #181a1d;
 }
+.ex-md :is(.tp-svgwrap, .tp-mermaid) { contain: layout style; }
 .ex-md :is(.tp-svgwrap, .tp-mermaid) svg { display: block; max-width: 100%; height: auto; margin: 0 auto; }
 .ex-md .tp-mermaid-src { margin: 0; color: var(--ex-dim); }
 .ex-md .tp-mermaid-src-toggle { margin-top: 4px; }

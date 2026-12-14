@@ -12,6 +12,8 @@ import { createDomKit } from '../explainer/dom.js';
 import { buildGraphModel, mountKbGraph, stepForceLayout } from '../explainer/kb-graph.js';
 import { buildFolderTree, mountKbBrowser } from '../explainer/kb-browser.js';
 import { createMarkdownRenderer } from '../explainer/markdown.js';
+import { createStreamView } from '../explainer/stream.js';
+import { createTranscriptRenderer } from '../explainer/transcript.js';
 import { ensureExplainerStyles, mountExplainer, mountExplainerView } from '../views/explainer-view.js';
 import { createFakeDocument, createFakeEventSource, findAll, jsonResponse, tick } from './helpers/fake-dom.mjs';
 
@@ -250,6 +252,79 @@ test('watch deltas: new/updated/removed events, jobs, live blocks, named frames 
   ctrl.close();
   src.emit('message', frame({ type: 'explain_update', eid: 'main', new_event: { id: 'late', role: 'user' } }));
   assert.equal(ctrl.state.events.some((e) => e.id === 'late'), false);
+});
+
+test('paintLive reuses unchanged block nodes, matches transcript markup, and resets at turn boundaries', () => {
+  const doc = createFakeDocument();
+  const kit = createDomKit(doc);
+  const rendered = [];
+  const md = { render(el, text) { rendered.push(text); el.textContent = text; } };
+  const transcript = createTranscriptRenderer({ kit, md });
+  const state = { eid: 'main', hits: null, events: [], liveTurnId: 't1', liveBlocks: [
+    { type: 'text', text: 'completed paragraph' },
+    { type: 'thinking', thinking: 'normalized thinking' },
+    { type: 'tool_use', name: 'Edit', input: { old_string: 'old', new_string: 'new' } },
+    { type: 'text', text: 'partial' },
+  ] };
+  const stream = createStreamView({ controller: { state }, kit, md, transcript });
+  stream.reconcile(state);
+  stream.paintLive(state);
+  const live = stream.inner.querySelector('.cc-live-turn');
+  const wrap = live.firstChild;
+  const [paragraph, thinking, tool, diff, tail] = wrap.children;
+  const snapshot = (node) => [node.tagName, node.className, node.textContent, Array.from(node.children, snapshot)];
+  assert.deepEqual(snapshot(wrap), snapshot(transcript.renderTurn({ role: 'assistant', blocks: state.liveBlocks }, state.eid)));
+  thinking.open = true;
+  thinking.dispatch('toggle');
+  diff.open = true;
+  const thinkingBody = thinking.lastChild;
+  assert.equal(thinkingBody.textContent, 'normalized thinking');
+
+  rendered.length = 0;
+  state.liveBlocks = structuredClone(state.liveBlocks);
+  state.liveBlocks.at(-1).text = 'partial response';
+  stream.paintLive(state);
+  assert.ok(live.firstChild === wrap, 'the live turn wrapper is persistent');
+  [paragraph, thinking, tool, diff].forEach((node, index) => {
+    assert.ok(wrap.children[index] === node, `unchanged prefix node ${index} stays mounted`);
+  });
+  assert.ok(thinking.open && diff.open);
+  assert.equal(thinking.lastChild, thinkingBody);
+  assert.notEqual(wrap.lastChild, tail);
+  assert.match(wrap.lastChild.textContent, /partial response/);
+  assert.deepEqual(rendered, ['partial response']);
+
+  state.liveBlocks[2] = { type: 'unknown' };
+  const updatedTail = wrap.lastChild;
+  stream.paintLive(state);
+  assert.equal(wrap.children.length, 3);
+  assert.equal(wrap.lastChild, updatedTail, 'unchanged blocks after a replaced multi-node block stay mounted');
+  assert.equal(tool.parentNode, null);
+  assert.equal(diff.parentNode, null);
+
+  state.liveBlocks = state.liveBlocks.slice(0, 2);
+  stream.paintLive(state);
+  assert.equal(wrap.children.length, 2);
+  assert.notEqual(wrap.firstChild, paragraph, 'shrinking the snapshot resets the cache');
+  const beforeTurnSwitch = wrap.firstChild;
+  state.liveTurnId = 't2';
+  stream.paintLive(state);
+  assert.equal(live.getAttribute('data-live-turn-id'), 't2');
+  assert.notEqual(wrap.firstChild, beforeTurnSwitch);
+
+  const beforeEmpty = wrap.firstChild;
+  const blocks = state.liveBlocks;
+  state.liveBlocks = [];
+  stream.paintLive(state);
+  assert.ok(live.hidden);
+  assert.equal(live.getAttribute('data-live-turn-id'), null);
+  assert.equal(live.firstChild, null);
+  assert.equal(wrap.firstChild, null);
+  state.liveBlocks = blocks;
+  stream.paintLive(state);
+  assert.equal(live.hidden, false);
+  assert.equal(live.firstChild, wrap);
+  assert.notEqual(wrap.firstChild, beforeEmpty);
 });
 
 test('watch reconnects after a fatal close with capped backoff and polls jobs meanwhile', async () => {

@@ -903,10 +903,15 @@ test('createDocumentRenderer enforces safe upstream options across markdown-it, 
   assert.equal(katexCalls[0].opts.maxSize, 20);
   assert.equal(katexCalls[0].opts.maxExpand, 500);
 
-  // Direct renderMath with displayMode: true
+  // Direct renderMath with displayMode: true and optional output mode
   renderer.renderMath('\\frac{1}{2}', { displayMode: true });
   assert.equal(katexCalls[1].opts.displayMode, true);
   assert.equal(katexCalls[1].opts.trust, false);
+  assert.equal('output' in katexCalls[1].opts, false);
+  renderer.renderMath('x^2', { displayMode: false, output: 'html' });
+  assert.equal(katexCalls[2].opts.output, 'html');
+  renderer.renderMath('x^2', { displayMode: false, output: 'bogus' });
+  assert.equal('output' in katexCalls[3].opts, false);
 
   // Mermaid strict + htmlLabels: false + sanitized output
   const svg = await renderer.renderMermaidSvg('graph TD; A-->B;', { id: 'diag_1' });

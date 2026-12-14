@@ -31,6 +31,7 @@ export const FIGURE_LIMITS = Object.freeze({
 const RECON_TOK = /\d+\.\d+|[A-Za-z]{3,}/g;
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const XLINK_NS = 'http://www.w3.org/1999/xlink';
+const svgParsers = new WeakMap();
 
 const hayCache = { str: null, set: null };
 
@@ -215,11 +216,16 @@ export function measureInkBox(base, u) {
 }
 
 function buildSvgDomFromSanitized(cleanSvg, doc, ParserCtor) {
-  if (!cleanSvg || !cleanSvg.startsWith('<svg')) return null;
+  if (!/^<svg(?=[\s/>])/.test(cleanSvg)) return null;
   if (typeof ParserCtor === 'function') {
     let parsed = null;
     try {
-      parsed = new ParserCtor().parseFromString(cleanSvg, 'image/svg+xml');
+      let parser = svgParsers.get(ParserCtor);
+      if (!parser) {
+        parser = new ParserCtor();
+        svgParsers.set(ParserCtor, parser);
+      }
+      parsed = parser.parseFromString(cleanSvg, 'image/svg+xml');
     } catch {
       parsed = null;
     }
@@ -265,19 +271,26 @@ function buildSvgDomFromSanitized(cleanSvg, doc, ParserCtor) {
 }
 
 /**
- * Sanitize raw `/api/figvec` SVG text through `shared/render.js` `sanitizeSvgMarkup`, build a
- * fresh SVG DOM node, and apply the explicit viewBox width/height + `.tp-asset` styling.
- * Returns `{svg, clean}` or null when sanitization rejects or strips the root.
+ * Build a fresh SVG node with explicit viewBox sizing and `.tp-asset` styling.
+ * Set `sanitized` only when replaying `clean` from a prior successful call.
+ * Returns `{svg, clean}` or null when the SVG is rejected.
  */
-export function buildVectorSvgNode(rawText, { document: doc, DOMParser: ParserCtor = doc?.defaultView?.DOMParser ?? globalThis.DOMParser ?? null } = {}) {
-  if (typeof rawText !== 'string' || !rawText.includes('<svg') || !doc) return null;
-  let clean = '';
-  try {
-    clean = sanitizeSvgMarkup(rawText, { document: doc });
-  } catch {
-    return null;
+export function buildVectorSvgNode(rawText, {
+  document: doc, DOMParser: ParserCtor = doc?.defaultView?.DOMParser ?? globalThis.DOMParser ?? null,
+  sanitized = false,
+} = {}) {
+  if (typeof rawText !== 'string' || !doc) return null;
+  let clean = rawText;
+  if (sanitized === true) {
+    if (!rawText.startsWith('<svg')) return null;
+  } else {
+    if (!rawText.includes('<svg')) return null;
+    try {
+      clean = sanitizeSvgMarkup(rawText, { document: doc });
+    } catch {
+      return null;
+    }
   }
-  if (!clean || !clean.startsWith('<svg')) return null;
   const svg = buildSvgDomFromSanitized(clean, doc, ParserCtor);
   if (!svg) return null;
   const vb = String(svg.getAttribute?.('viewBox') || '').split(/[\s,]+/).map(Number);

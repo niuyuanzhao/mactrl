@@ -1463,6 +1463,17 @@ function sanitizeSvgWithTokenizer(trimmed) {
   return sanitizeSvgTokens(tokenizeMarkup(trimmed));
 }
 
+const domParsers = new WeakMap();
+
+function domParserFor(ParserCtor) {
+  let parser = domParsers.get(ParserCtor);
+  if (!parser) {
+    parser = new ParserCtor();
+    domParsers.set(ParserCtor, parser);
+  }
+  return parser;
+}
+
 export function sanitizeSvgMarkup(svg, { document: doc = globalThis.document ?? null } = {}) {
   if (typeof svg !== 'string') {
     throw new TypeError('Expected SVG markup string.');
@@ -1474,7 +1485,7 @@ export function sanitizeSvgMarkup(svg, { document: doc = globalThis.document ?? 
   if (typeof ParserCtor === 'function') {
     let parsed = null;
     try {
-      const parser = new ParserCtor();
+      const parser = domParserFor(ParserCtor);
       parsed = parser.parseFromString(trimmed, 'image/svg+xml');
     } catch {
       parsed = null;
@@ -1653,7 +1664,7 @@ export function sanitizeHtmlMarkup(html, { document: doc = globalThis.document ?
   const ParserCtor = doc?.defaultView?.DOMParser ?? globalThis.DOMParser ?? null;
   if (typeof ParserCtor === 'function') {
     try {
-      const parser = new ParserCtor();
+      const parser = domParserFor(ParserCtor);
       const parsed = parser.parseFromString(html, 'text/html');
       const body = parsed?.body ?? null;
       if (body && body.childNodes) {
@@ -1900,7 +1911,7 @@ export function createDocumentRenderer({
   let mermaidInitialized = false;
   let mermaidSeq = 0;
 
-  function renderMath(tex, { displayMode = false, macros = null } = {}) {
+  function renderMath(tex, { displayMode = false, macros = null, output = null } = {}) {
     if (typeof tex !== 'string') {
       throw new TypeError('Expected TeX source string.');
     }
@@ -1914,6 +1925,7 @@ export function createDocumentRenderer({
       trust: false,
       maxSize: 20,
       maxExpand: 500,
+      ...(output === 'html' || output === 'mathml' || output === 'htmlAndMathml' ? { output } : {}),
       ...(macros && typeof macros === 'object' ? { macros: { ...macros } } : {}),
     });
   }

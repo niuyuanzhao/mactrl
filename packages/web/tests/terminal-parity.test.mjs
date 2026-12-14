@@ -644,6 +644,12 @@ test('terminal math overlay: fit and plan rules', () => {
   assert.equal(planMatch({ item: { display: true }, segments: inline.segments, ownsRows: false }), 'mark');
 });
 
+// Extract [x, y] CSS pixel strings from a GPU translate3d(xpx, ypx, 0) transform.
+function coverPos(el) {
+  const m = /^translate3d\(([^,]+),\s*([^,]+),\s*0(?:px)?\)$/.exec(el.style.transform || '');
+  return m ? [m[1].trim(), m[2].trim()] : [undefined, undefined];
+}
+
 test('terminal math overlay: settles, marks cells, asks the transcript with its stamp, holds through a resize', async (t) => {
   const ctx = loadVendoredMath();
   if (!ctx) { t.skip('vendor/dist not synced'); return; }
@@ -694,7 +700,10 @@ test('terminal math overlay: settles, marks cells, asks the transcript with its 
   assert.deepEqual(asked, ['']);
   const marks = findAll(layer, (n) => n.classList?.contains('ws-math-mark'));
   // $a_1 + b_1$ at row 16, cols 31-41: 6 px cells, 13 px rows.
-  assert.ok(marks.some((m) => m.style.left === '186px' && m.style.top === '208px' && m.style.width === '66px' && m.style.height === '13px'));
+  assert.ok(marks.some((m) => {
+    const [x, y] = coverPos(m);
+    return x === '186px' && y === '208px' && m.style.width === '66px' && m.style.height === '13px';
+  }));
   // A second frame within 1.5 s re-anchors without asking again; after it, the stamp is sent.
   listeners.write.forEach((fn) => fn());
   timers.advance(80);
@@ -765,7 +774,7 @@ test('terminal math overlay: renders in place, falls back to a mark, measures ag
   await tick(); await tick(); await tick();
   const layer = doc.querySelector('.ws-math-layer');
   const kinds = () => findAll(layer, (n) => n.classList?.contains('ws-math-mark') || n.classList?.contains('ws-math-inplace'))
-    .map((n) => `${n.className}@${n.style.left},${n.style.width}`);
+    .map((n) => `${n.className}@${coverPos(n)[0]},${n.style.width}`);
   assert.deepEqual(kinds(), ['ws-math-mark@54px,66px'], 'too narrow at 0.73: marked on its cells');
   assert.deepEqual(typeset, ['a_1 + b_1']);
   measured = 60;
@@ -774,7 +783,8 @@ test('terminal math overlay: renders in place, falls back to a mark, measures ag
   await tick(); await tick(); await tick();
   assert.deepEqual(kinds(), ['ws-math-inplace@54px,66px'], 'measured again in the loaded face: rendered');
   const body = findAll(layer, (n) => n.classList?.contains('ws-math-inplace-body'))[0];
-  assert.equal(body.style.transform, 'translateY(-50%) scale(1.0833333333333333)'); // the row's height (13/12) under 1.21
+  assert.equal(body.style.left, '50%');
+  assert.equal(body.style.transform, 'translate(-50%, -50%) scale(1.0833333333333333)'); // the row's height (13/12) under 1.21
   // More fonts arrive: the same drawing is measured again in place (80 px: scale 0.825), not rebuilt;
   // a refresh (the typesetter arriving) re-anchors without rebuilding either.
   const cover = body.parentNode;
@@ -783,7 +793,7 @@ test('terminal math overlay: renders in place, falls back to a mark, measures ag
   fontListeners.forEach((fn) => fn());
   timers.advance(80);
   await tick(); await tick(); await tick();
-  assert.deepEqual([body.parentNode, body.style.transform], [cover, 'translateY(-50%) scale(0.825)']);
+  assert.deepEqual([body.parentNode, body.style.transform], [cover, 'translate(-50%, -50%) scale(0.825)']);
   overlay.refresh();
   timers.advance(1);
   await tick(); await tick(); await tick();
@@ -840,7 +850,7 @@ test('terminal math overlay: re-anchors under continuous output, hides formulas 
   await settle();
   const layer = doc.querySelector('.ws-math-layer');
   const covers = () => findAll(layer, (n) => n.classList?.contains('ws-math-inplace'));
-  assert.deepEqual(covers().map((c) => c.style.top), ['0px']);
+  assert.deepEqual(covers().map((c) => coverPos(c)[1]), ['0px']);
   assert.equal(measured, 1);
   // Output every 50 ms never goes quiet for 80 ms; it still re-anchors about every 300 ms.
   const before = runs;
@@ -856,7 +866,7 @@ test('terminal math overlay: re-anchors under continuous output, hides formulas 
   buffer.setText(`\n${message}\nthird line\n`);
   write();
   await settle();
-  assert.deepEqual(covers().map((c) => c.style.top), ['13px']);
+  assert.deepEqual(covers().map((c) => coverPos(c)[1]), ['13px']);
   assert.equal(covers()[0], first);
   assert.deepEqual(typeset, ['a_1 + b_1']);
   assert.equal(measured, 1);
@@ -1103,7 +1113,7 @@ function overlayRig(ctx, { screen, messages, typeset, fetchSources, document: do
   return { overlay, timers, buffer, element, doc, calls, settle, layer, held, nodes, select, write, render, key: () => listeners.key.forEach((fn) => fn()) };
 }
 
-test('terminal math overlay: inline formulas sit left in their cells, wrapped ones in their widest piece, on the cell colours', async (t) => {
+test('terminal math overlay: inline formulas centre in their cells, wrapped ones in their widest piece, on the cell colours', async (t) => {
   const ctx = loadVendoredMath();
   if (!ctx) { t.skip('vendor/dist not synced'); return; }
   const message = 'See the pair $a_1 + b_1$ here, long $x_1 + x_2 + x_3$ done.';
@@ -1122,14 +1132,16 @@ test('terminal math overlay: inline formulas sit left in their cells, wrapped on
   await rig.settle();
   const covers = rig.nodes('ws-math-inplace').filter((n) => !n.classList.contains('is-blank'));
   const blanks = rig.nodes('is-blank');
-  assert.deepEqual(covers.map((c) => [c.style.left, c.style.top, c.style.width, c.style.background]),
+  assert.deepEqual(covers.map((c) => [...coverPos(c), c.style.width, c.style.background]),
     [['78px', '0px', '66px', '#000'], ['6px', '13px', '72px', '#00ff00']]);
+  assert.ok(covers.every((c) => c.style.left === undefined && c.style.top === undefined), 'positioned via GPU translate3d');
   // The wrapped formula's short first piece (row 0, cols 36-39) is blanked on its own colours.
-  assert.deepEqual(blanks.map((b) => [b.style.left, b.style.top, b.style.width, b.style.background]), [['216px', '0px', '24px', '#000']]);
+  assert.deepEqual(blanks.map((b) => [...coverPos(b), b.style.width, b.style.background]), [['216px', '0px', '24px', '#000']]);
   const bodies = rig.nodes('ws-math-inplace-body');
-  // Natural size is 1.21x the terminal font; a 12 px tall formula in a 13 px row is limited to 13/12.
-  const rowFit = 'translateY(-50%) scale(1.0833333333333333)';
-  assert.deepEqual(bodies.map((b) => [b.style.left, b.style.transform]), [['0', rowFit], ['0', rowFit]]);
+  // Natural size is 1.21x the terminal font; a 12 px tall formula in a 13 px row is limited to 13/12, centred in its cells.
+  const rowFit = 'translate(-50%, -50%) scale(1.0833333333333333)';
+  assert.deepEqual(bodies.map((b) => [b.style.left, b.style.transformOrigin, b.style.transform]),
+    [['50%', 'center', rowFit], ['50%', 'center', rowFit]]);
   assert.equal(paletteColor(2, { green: '#00ff00' }), '#00ff00');
   assert.equal(paletteColor(9, {}), '#ef2929');
   assert.equal(paletteColor(16), 'rgb(0, 0, 0)');
@@ -1154,11 +1166,11 @@ test('terminal math overlay: a display block covers every row it spans, out to t
   const covers = rig.nodes('is-display');
   assert.equal(rig.nodes('ws-math-mark').length, 0);
   // Rows 2-6, the closing bracket and the blank row inside included; columns 2-39.
-  assert.deepEqual(covers.map((c) => [c.style.left, c.style.top, c.style.width, c.style.height]), [['12px', '26px', '228px', '65px']]);
+  assert.deepEqual(covers.map((c) => [...coverPos(c), c.style.width, c.style.height]), [['12px', '26px', '228px', '65px']]);
   // Centred on the text axis, not the cover's middle (114 px): the centre of mass of the session's
   // text rows. Here two prose rows: 26 cells centred on column 15 and 32 on column 18, 966/58 = 16.66,
   // kept in half-column steps: 16.5 columns, 99 px, 87 px into the cover.
-  const bodyLeft = (r, top) => parseFloat(r.nodes('is-display').find((c) => top === undefined || c.style.top === top)
+  const bodyLeft = (r, top) => parseFloat(r.nodes('is-display').find((c) => top === undefined || coverPos(c)[1] === top)
     .childNodes.find((n) => n.classList?.contains('ws-math-inplace-body')).style.left);
   assert.equal(bodyLeft(rig), 87);
   // Five rows of room do not make it bigger: it stays at its natural size, 1.21x the terminal font.
@@ -1218,7 +1230,7 @@ test('terminal math overlay: a display block covers every row it spans, out to t
   assert.deepEqual([bodyLeft(one, `${12 * 13}px`), bodyLeft(one, `${14 * 13}px`)], [96, 96]);
   // Both are taller than a row at their natural size, but neither takes the blank row between them:
   // the upper one shrinks to its row, the lower one borrows the free row under it instead.
-  assert.deepEqual(one.nodes('is-display').map((c) => [c.style.top, c.style.height]), [['156px', '13px'], ['182px', '26px']]);
+  assert.deepEqual(one.nodes('is-display').map((c) => [coverPos(c)[1], c.style.height]), [['156px', '13px'], ['182px', '26px']]);
   one.overlay.dispose();
 
   // A one-row display formula taller than its row takes the blank row above and below.
@@ -1227,7 +1239,7 @@ test('terminal math overlay: a display block covers every row it spans, out to t
   const lines = ['  先写出比值的定义如下所示：', '', '  $$\\frac{a}{b}$$', '', '  其中分母不为零的情况成立。'];
   const grow = overlayRig(ctx, { screen: `${lines.join('\n')}\n`, messages: [tall], typeset: sized(30) });
   await grow.settle();
-  const cover = () => grow.nodes('is-display').map((c) => [c.style.top, c.style.height]);
+  const cover = () => grow.nodes('is-display').map((c) => [coverPos(c)[1], c.style.height]);
   assert.deepEqual(cover(), [['13px', '39px']]);
   assert.equal(grow.nodes('ws-math-inplace-body')[0].style.transform, 'translate(-50%, -50%) scale(1.21)'); // natural: 36 of 39 px
   // Text appears in the row below: the formula keeps the row above only and shrinks to fit (26/30).
@@ -1241,7 +1253,7 @@ test('terminal math overlay: a display block covers every row it spans, out to t
   // runs off the screen instead of shrinking.
   const edge = overlayRig(ctx, { screen: '  $$\\frac{a}{b}$$\n\n  其中分母不为零的情况成立。\n', messages: [tall], typeset: sized(30) });
   await edge.settle();
-  assert.deepEqual(edge.nodes('is-display').map((c) => [c.style.top, c.style.height]), [['-13px', '39px']]);
+  assert.deepEqual(edge.nodes('is-display').map((c) => [coverPos(c)[1], c.style.height]), [['-13px', '39px']]);
   edge.overlay.dispose();
   // No blank row on either side: too small to read, so it is marked instead.
   grow.buffer.setText(`${[lines[0], lines[2], lines[4]].join('\n')}\n`);
@@ -1292,11 +1304,13 @@ test('terminal math overlay: scrolling moves the drawings in the same frame, kee
   await rig.settle();
   const cover = rig.nodes('is-display')[0];
   const show = (text) => { rig.buffer.setText(`${text.join('\n')}\n`); rig.render(); };
-  assert.equal(cover.style.top, '26px');
+  assert.equal(coverPos(cover)[1], '26px');
+  assert.equal(cover.style.top, undefined);
   const left = cover.childNodes[0].style.left;
-  // Scrolled down two rows: the same cover moves with its text at once, never hidden.
+  // Scrolled down two rows: the same cover moves with its text at once via GPU transform, never hidden.
   show(['', '', ...lines.slice(0, 11)]);
-  assert.equal(cover.style.top, '52px');
+  assert.equal(coverPos(cover)[1], '52px');
+  assert.equal(cover.style.top, undefined);
   assert.equal(cover.style.visibility, '');
   // A frame drawn in two writes: its rows blank out, then come back. Hidden, then shown again.
   show(['', '', ...lines.slice(0, 5), '', '', ...lines.slice(7, 11)]);
@@ -1305,15 +1319,15 @@ test('terminal math overlay: scrolling moves the drawings in the same frame, kee
   assert.equal(cover.style.visibility, '');
   // The re-anchor finds it again and reuses the drawing: same node, same place, typeset once.
   await rig.settle();
-  assert.deepEqual([rig.nodes('is-display')[0], cover.style.top, cover.childNodes[0].style.left, typeset], [cover, '52px', left, 1]);
+  assert.deepEqual([rig.nodes('is-display')[0], coverPos(cover)[1], cover.childNodes[0].style.left, typeset], [cover, '52px', left, 1]);
   // Scrolled so that the first prose row is gone: the axis still counts it (rows seen in this session
   // stay in the estimate), so the formula does not move sideways.
   show(lines.slice(1));
   await rig.settle();
-  assert.deepEqual([rig.nodes('is-display')[0], cover.style.top, cover.childNodes[0].style.left], [cover, '13px', left]);
+  assert.deepEqual([rig.nodes('is-display')[0], coverPos(cover)[1], cover.childNodes[0].style.left], [cover, '13px', left]);
   // Scrolled up past its first rows: it runs off the top of the screen, still drawn.
   show([...lines.slice(4), '', '', '', '']);
-  assert.deepEqual([cover.style.top, cover.style.visibility], ['-26px', '']);
+  assert.deepEqual([coverPos(cover)[1], cover.style.visibility], ['-26px', '']);
   // The locator cannot find the cut block, but its rows on screen still hold its text: kept.
   await rig.settle();
   assert.deepEqual([rig.nodes('is-display').length, rig.nodes('is-display')[0], typeset], [1, cover, 1]);
@@ -1527,6 +1541,100 @@ test('terminal math overlay: the hover card touches its formula, survives crossi
   card.dispatch('mouseleave', { relatedTarget: rig.element });
   rig.timers.advance(300);
   assert.equal(rig.doc.querySelector('.ws-math-pop'), null);
+  rig.overlay.dispose();
+});
+
+test('terminal math overlay: batches layout reads, pools detached covers, skips mousemove reflow and lazy-checks onRender', async (t) => {
+  const ctx = loadVendoredMath();
+  if (!ctx) { t.skip('vendor/dist not synced'); return; }
+  const ops = [];
+  let typesetCount = 0;
+  let matchMediaCalls = 0;
+  let screenRectCalls = 0;
+  const fineListeners = new Set();
+  const doc = createFakeDocument();
+  const fontListeners = new Map();
+  doc.fonts = {
+    addEventListener: (type, fn) => { fontListeners.set(type, fn); },
+    removeEventListener: (type) => { fontListeners.delete(type); },
+  };
+  const message = 'First $a_1 + b_1$ and second $c_2 + d_2$ and third $e_3 + f_3$ done.';
+  const screen = 'First $a_1 + b_1$ and second $c_2 + d_2$\nand third $e_3 + f_3$ done.\n\n\n';
+  const rig = overlayRig(ctx, {
+    screen,
+    messages: [message],
+    document: doc,
+    window: {
+      matchMedia: (q) => {
+        matchMediaCalls += 1;
+        return {
+          matches: q === '(any-pointer: fine)',
+          addEventListener: (_t, fn) => fineListeners.add(fn),
+          removeEventListener: (_t, fn) => fineListeners.delete(fn),
+        };
+      },
+      innerWidth: 1000,
+      innerHeight: 900,
+    },
+    typeset: (tex, display, target) => {
+      typesetCount += 1;
+      ops.push(`typeset:${tex}`);
+      target.getBoundingClientRect = () => {
+        ops.push(`measure:${tex}`);
+        return { width: 40, height: 12 };
+      };
+    },
+  });
+  const screenEl = rig.element.querySelector('.xterm-screen');
+  const origRect = screenEl.getBoundingClientRect;
+  screenEl.getBoundingClientRect = () => { screenRectCalls += 1; return origRect(); };
+
+  await rig.settle();
+  // All 3 formulas must be typeset and attached in Pass 1 before ANY getBoundingClientRect() read in Pass 2.
+  const firstMeasure = ops.findIndex((o) => o.startsWith('measure:'));
+  const lastTypeset = ops.findLastIndex((o) => o.startsWith('typeset:'));
+  assert.ok(firstMeasure > lastTypeset && firstMeasure === 3, `expected all typesets before first measure: ${ops.join(', ')}`);
+  assert.equal(typesetCount, 3);
+
+  // Zero-reflow mousemove: screenRect & matchMedia cached after paint.
+  const rectBeforeMove = screenRectCalls;
+  const mediaBeforeMove = matchMediaCalls;
+  for (let i = 0; i < 15; i++) rig.element.dispatch('mousemove', { clientX: 20 + i * 3, clientY: 6 });
+  assert.equal(screenRectCalls, rectBeforeMove, 'mousemove must reuse cached screenRect');
+  assert.equal(matchMediaCalls, mediaBeforeMove, 'mousemove must reuse cached fine-pointer media query');
+
+  // Lazy onRender: cursor blink on an uncovered row (row 3) reads 0 buffer lines.
+  const origGetLine = rig.buffer.getLine;
+  let lineReads = 0;
+  rig.buffer.getLine = (y) => { lineReads += 1; return origGetLine(y); };
+  rig.render(3, 3);
+  assert.equal(lineReads, 0, 'unrelated row repaint should read zero buffer lines');
+  rig.buffer.getLine = origGetLine;
+
+  // Detached coverPool reuse: drop formulas off-screen, then bring them back -> same DOM cover reused, 0 re-typesets.
+  const firstCovers = rig.nodes('ws-math-inplace');
+  assert.equal(firstCovers.length, 3);
+  rig.buffer.setText('completely unrelated output\n\n\n\n');
+  rig.write();
+  await rig.settle();
+  assert.equal(rig.nodes('ws-math-inplace').length, 0);
+  rig.buffer.setText(screen);
+  rig.write();
+  await rig.settle();
+  const restoredCovers = rig.nodes('ws-math-inplace');
+  assert.equal(restoredCovers.length, 3);
+  assert.deepEqual(restoredCovers, firstCovers, 'pooled covers reused across scroll-out / scroll-back');
+  assert.equal(typesetCount, 3, 'never re-typeset when coverPool holds the cover');
+
+  // Font loadingdone ignores non-KaTeX terminal font batches, but re-measures on KaTeX faces.
+  const measuresBefore = ops.filter((o) => o.startsWith('measure:')).length;
+  fontListeners.get('loadingdone')?.({ fontfaces: [{ family: 'Sarasa Term SC' }] });
+  await rig.settle();
+  assert.equal(ops.filter((o) => o.startsWith('measure:')).length, measuresBefore, 'non-KaTeX font load skipped');
+  fontListeners.get('loadingdone')?.({ fontfaces: [{ family: 'KaTeX_Main' }] });
+  await rig.settle();
+  assert.equal(ops.filter((o) => o.startsWith('measure:')).length, measuresBefore + 3, 'KaTeX font load re-measures');
+
   rig.overlay.dispose();
 });
 

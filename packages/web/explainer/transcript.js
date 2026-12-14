@@ -110,60 +110,59 @@ export function createTranscriptRenderer({ api, kit, md, onImage, onNotice, onEv
           const row = kit.el('div', 'cc-prompt');
           row.append(kit.el('span', 'cc-g', '›'), kit.el('div', 'cc-ptext', block.text));
           wrap.appendChild(row);
-        } else if (block.type === 'image' && block.url) {
-          wrap.appendChild(renderImage(block.url));
-        } else if (block.type === 'tool_result') {
-          wrap.appendChild(renderToolResult(block));
-        } else if (block.type === 'subagent_ref' && block.agent_id) {
-          wrap.appendChild(renderSubagent(sid, block));
+        } else if (block.type === 'image' || block.type === 'tool_result' || block.type === 'subagent_ref') {
+          wrap.append(...renderBlock(block, sid));
         }
       }
-      return wrap;
-    }
-    for (const block of blocks) {
-      if (block.type === 'text' && block.text) {
-        const row = kit.el('div', 'cc-body');
-        row.appendChild(kit.el('span', 'cc-dot', '⏺'));
-        const body = kit.el('div', 'ex-md');
-        md.render(body, block.text);
-        row.appendChild(body);
-        wrap.appendChild(row);
-      } else if (block.type === 'thinking' && block.text) {
-        const det = kit.el('details', 'cc-step-d');
-        det.appendChild(kit.el('summary', 'cc-step', T.thinkingLabel));
-        mountLazyDetails(det, () => {
-          const body = kit.el('div', 'ex-md cc-indent');
-          md.render(body, block.text);
-          det.appendChild(body);
-        });
-        wrap.appendChild(det);
-      } else if (block.type === 'image' && block.url) {
-        wrap.appendChild(renderImage(block.url));
-      } else if (block.type === 'tool_use') {
-        const input = block.input && typeof block.input === 'object' ? block.input : {};
-        const name = block.name || 'tool';
-        const row = kit.el('div', 'cc-tool');
-        row.appendChild(kit.el('span', `cc-dot${block.result?.is_error ? ' bad' : ''}`, '⏺'));
-        const call = kit.el('span', 'cc-call');
-        call.append(kit.el('strong', '', name), kit.el('span', 'cc-args', `(${toolHint(name, input)})`));
-        row.appendChild(call);
-        wrap.appendChild(row);
-        if (name === 'Edit' && (input.old_string !== undefined || input.new_string !== undefined)) {
-          const det = kit.el('details', 'cc-sub-d');
-          det.appendChild(kit.el('summary', 'cc-sub', `⎿ ${T.editLines(String(input.new_string || '').split('\n').length)}`));
-          det.appendChild(renderEditDiff(input.old_string, input.new_string));
-          wrap.appendChild(det);
-        } else if (block.result) {
-          wrap.appendChild(renderToolResult(block.result));
-        }
-        if (block.subagent?.agent_id) wrap.appendChild(renderSubagent(sid, block.subagent));
-      } else if (block.type === 'tool_result') {
-        wrap.appendChild(renderToolResult(block));
-      } else if (block.type === 'subagent_ref' && block.agent_id) {
-        wrap.appendChild(renderSubagent(sid, block));
-      }
+    } else {
+      for (const block of blocks) wrap.append(...renderBlock(block, sid));
     }
     return wrap;
+  }
+
+  function renderBlock(block, sid) {
+    if (block?.type === 'text' && block.text) {
+      const row = kit.el('div', 'cc-body');
+      row.appendChild(kit.el('span', 'cc-dot', '⏺'));
+      const body = kit.el('div', 'ex-md');
+      md.render(body, block.text);
+      row.appendChild(body);
+      return [row];
+    }
+    if (block?.type === 'thinking' && block.text) {
+      const det = kit.el('details', 'cc-step-d');
+      det.appendChild(kit.el('summary', 'cc-step', T.thinkingLabel));
+      mountLazyDetails(det, () => {
+        const body = kit.el('div', 'ex-md cc-indent');
+        md.render(body, block.text);
+        det.appendChild(body);
+      });
+      return [det];
+    }
+    if (block?.type === 'image' && block.url) return [renderImage(block.url)];
+    if (block?.type === 'tool_use') {
+      const input = block.input && typeof block.input === 'object' ? block.input : {};
+      const name = block.name || 'tool';
+      const row = kit.el('div', 'cc-tool');
+      row.appendChild(kit.el('span', `cc-dot${block.result?.is_error ? ' bad' : ''}`, '⏺'));
+      const call = kit.el('span', 'cc-call');
+      call.append(kit.el('strong', '', name), kit.el('span', 'cc-args', `(${toolHint(name, input)})`));
+      row.appendChild(call);
+      const nodes = [row];
+      if (name === 'Edit' && (input.old_string !== undefined || input.new_string !== undefined)) {
+        const det = kit.el('details', 'cc-sub-d');
+        det.appendChild(kit.el('summary', 'cc-sub', `⎿ ${T.editLines(String(input.new_string || '').split('\n').length)}`));
+        det.appendChild(renderEditDiff(input.old_string, input.new_string));
+        nodes.push(det);
+      } else if (block.result) {
+        nodes.push(renderToolResult(block.result));
+      }
+      if (block.subagent?.agent_id) nodes.push(renderSubagent(sid, block.subagent));
+      return nodes;
+    }
+    if (block?.type === 'tool_result') return [renderToolResult(block)];
+    if (block?.type === 'subagent_ref' && block.agent_id) return [renderSubagent(sid, block)];
+    return [];
   }
 
   async function fetchSourceContext(ev, entry, onChange) {
@@ -287,6 +286,6 @@ export function createTranscriptRenderer({ api, kit, md, onImage, onNotice, onEv
   }
 
   return {
-    renderTurn, toggleSourceContext, sourceContextFingerprint, isSourceContextOpen, renderSourceContext, renderLeanChecks,
+    renderTurn, renderBlock, toggleSourceContext, sourceContextFingerprint, isSourceContextOpen, renderSourceContext, renderLeanChecks,
   };
 }

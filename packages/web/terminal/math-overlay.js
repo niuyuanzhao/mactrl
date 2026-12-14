@@ -13,16 +13,16 @@
 // Each located formula is typeset in place at its natural size, the size KaTeX gives math next to
 // text of the terminal's font (1.21 em), shrunk only as far as it must to fit and underlined when
 // that would go below 0.75 (inline) or 0.8 (display) of the terminal font: an inline formula
-// left-aligned in its cells, a wrapped one in its widest row piece with the other pieces blanked; a
-// display formula covers every row from its first to its last one (blank rows Markdown put in
-// between included), out to the right edge and into the blank row above and below when it is
+// centred in its cells, a wrapped one centred in its widest row piece with the other pieces
+// blanked; a display formula covers every row from its first to its last one (blank rows Markdown
+// put in between included), out to the right edge and into the blank row above and below when it is
 // taller, and is centred on the text axis: the centre of mass of all the text seen in the session,
-// one value for every formula. Drawings are kept and moved, never typeset again: a scroll moves them
-// with the text in the same frame, and the next re-anchor only repositions them. Covers take the
-// cell's own colours, so diff and highlight backgrounds stay intact. With a fine pointer, hovering a
-// located formula opens a card with the full rendering and a copy button.
+// one value for every formula. Drawings are kept, pooled when off-screen, and moved via GPU
+// transforms, never typeset again: a scroll moves them with the text in the same frame, and the
+// next re-anchor only repositions them. Covers take the cell's own colours, so diff and highlight
+// backgrounds stay intact. With a fine pointer, hovering a located formula opens a card with the
+// full rendering and a copy button.
 import { screenIndex, locateFormulas } from './math-locate.js';
-import { isScreenFiller } from './math-source.js';
 
 const STRINGS = Object.freeze({
   copy: '复制 LaTeX',
@@ -53,6 +53,7 @@ const AXIS_STEP = 0.5; // columns: the axis moves in half-column steps...
 const AXIS_HOLD = 1; // ...and only once the estimate is a whole column away
 const INPUT_ROWS = 10; // the input box is looked for this far up from the bottom
 const CACHE_MAX = 300;
+const POOL_MAX = 120; // detached covers kept ready for scroll-back / tmux window switches
 const ANSI_KEYS = Object.freeze([
   'black', 'red', 'green', 'yellow', 'blue', 'magenta', 'cyan', 'white',
   'brightBlack', 'brightRed', 'brightGreen', 'brightYellow', 'brightBlue', 'brightMagenta', 'brightCyan', 'brightWhite',
@@ -127,9 +128,13 @@ export function createMathOverlay({
   let drawn = new Map();
   let geometryKey = '';
   let cell = { cw: 0, ch: 0 }; // the cell size of the last paint, for moving drawings between paints
+  let screenRect = null; // cached bounding rect of screenEl; invalidated on resize/scroll/visibility
   let axis = { sid: '', cols: 0, rows: new Map(), sum: 0, ink: 0, value: null };
   const sizes = new Map(); // natural size per (display, font, tex); null when it does not parse
   const templates = new Map(); // typeset body per (display, font, tex), cloned instead of re-typesetting
+  const coverPool = new Map(); // key -> [{ cover, body, key }] detached covers reused across scroll/window flips
+  let poolCount = 0;
+  const boxes = new WeakMap(); // node -> { x, y, w, h } for GPU translate3d positioning and dirty-check skipping
   let card = null;
   let hoverTimer = null;
   let hideTimer = null;
@@ -137,13 +142,32 @@ export function createMathOverlay({
   const disposers = [];
 
   // Any fine pointer: an iPad with a trackpad hovers even though its primary pointer is touch.
-  const fine = () => Boolean(win?.matchMedia?.('(any-pointer: fine)')?.matches);
+  const fineMql = win?.matchMedia?.('(any-pointer: fine)') ?? null;
+  let fineCached = Boolean(fineMql?.matches);
+  const fineTracksChange = typeof fineMql?.addEventListener === 'function';
+  if (fineTracksChange) {
+    const onFineChange = (e) => { fineCached = Boolean(e?.matches); };
+    fineMql.addEventListener('change', onFineChange);
+    disposers.push(() => fineMql.removeEventListener('change', onFineChange));
+  }
+  const fine = () => (fineTracksChange ? fineCached : Boolean(win?.matchMedia?.('(any-pointer: fine)')?.matches));
   const hidden = () => doc?.visibilityState === 'hidden';
+  const invalidateRect = () => { screenRect = null; };
+  const getScreenRect = () => {
+    if (!screenEl) return null;
+    if (!screenRect) screenRect = screenEl.getBoundingClientRect();
+    return screenRect;
+  };
 
   function node(tag, cls) {
     const el = doc.createElement(tag);
     if (cls) el.className = cls;
     return el;
+  }
+
+  function clearPool() {
+    coverPool.clear();
+    poolCount = 0;
   }
 
   function ensureLayer() {
@@ -152,16 +176,19 @@ export function createMathOverlay({
     if (layer && screenEl === screen && layer.parentNode === screen) return layer;
     layer?.remove?.();
     screenEl = screen;
+    screenRect = null;
     layer = node('div', 'ws-math-layer');
     layer.setAttribute('aria-hidden', 'true');
     screen.appendChild(layer);
     drawn = new Map();
+    clearPool();
     return layer;
   }
 
   function clearDrawn() {
     for (const entry of drawn.values()) for (const n of entry.nodes ?? []) n.remove();
     drawn = new Map();
+    clearPool();
   }
 
   function setHeld(held) {
@@ -193,6 +220,7 @@ export function createMathOverlay({
 
   function onResize() {
     if (disposed) return;
+    screenRect = null;
     heldUntil = now() + RESIZE_HOLD_MS;
     setHeld(true);
     hideCard();
@@ -258,15 +286,57 @@ export function createMathOverlay({
     return { bg, fg };
   }
 
-  function place(el, x, y, w, h) {
-    el.style.left = `${x}px`;
-    el.style.top = `${y}px`;
-    el.style.width = `${w}px`;
-    el.style.height = `${h}px`;
+  function setStyle(el, prop, value) {
+    if (el.style[prop] !== value) el.style[prop] = value;
   }
 
-  function dropNodes(d) {
+  function place(el, x, y, w, h) {
+    const prev = boxes.get(el);
+    if (!prev || prev.x !== x || prev.y !== y) {
+      el.style.transform = `translate3d(${x}px, ${y}px, 0)`;
+    }
+    if (!prev || prev.w !== w) el.style.width = `${w}px`;
+    if (!prev || prev.h !== h) el.style.height = `${h}px`;
+    boxes.set(el, { x, y, w, h });
+  }
+
+  function takePooled(key) {
+    const list = coverPool.get(key);
+    if (!list || !list.length) return null;
+    const item = list.pop();
+    if (!list.length) coverPool.delete(key);
+    poolCount -= 1;
+    return item;
+  }
+
+  function parkPooled(cover, body, key) {
+    if (poolCount >= POOL_MAX) {
+      const oldestKey = coverPool.keys().next().value;
+      const oldestList = coverPool.get(oldestKey);
+      if (oldestList) {
+        oldestList.shift();
+        if (!oldestList.length) coverPool.delete(oldestKey);
+        poolCount -= 1;
+      }
+    }
+    let list = coverPool.get(key);
+    if (!list) {
+      list = [];
+      coverPool.set(key, list);
+    }
+    list.push({ cover, body, key });
+    poolCount += 1;
+  }
+
+  function dropNodes(d, recycle = false) {
     for (const n of d.nodes ?? []) n.remove();
+    if (recycle && d.cover && d.body && d.key && !d.noFit) {
+      parkPooled(d.cover, d.body, d.key);
+    }
+    d.cover = null;
+    d.body = null;
+    d.blanks = [];
+    d.marks = [];
     d.nodes = [];
   }
 
@@ -276,10 +346,10 @@ export function createMathOverlay({
 
   // The typeset body for one formula: a clone of an earlier rendering, or a fresh one. Null when it
   // does not parse (remembered) or the typesetter is not ready yet (tried again next time).
-  function typesetBody(key, tex, display, fontPx) {
+  function typesetBody(key, tex, display, fontPx, cls = 'ws-math-inplace-body') {
     const template = templates.get(key);
     if (template && typeof template.cloneNode === 'function') return template.cloneNode(true);
-    const body = node('div', 'ws-math-inplace-body');
+    const body = node('div', cls);
     body.style.fontSize = `${fontPx}px`;
     try {
       typeset(tex, display, body);
@@ -296,37 +366,34 @@ export function createMathOverlay({
 
   // Off-screen rows count as blank: a block scrolled to the edge keeps its size and runs off the
   // screen instead of shrinking.
-  function rowBlank(row) {
+  function rowBlank(row, textAt) {
     if (row < 0 || row >= (term.rows ?? 0)) return true;
-    return !rowText(row).trim();
+    return !textAt(row).trim();
   }
 
-  // The ink of one row: the sum of its printed cells' centre columns and how many cells that is (a
-  // wide character weighs two; drawing glyphs weigh nothing). Null when the row has no text (blank, a
-  // table border); { frame: true } for a horizontal rule across at least half the width (the input
-  // box frame, a Markdown rule).
-  function rowInk(row) {
-    const buffer = term.buffer?.active;
-    const line = buffer?.getLine?.((buffer.viewportY ?? 0) + row);
-    if (!line) return null;
+  // The ink of one row read directly from screenIndex's already-collected cells (zero extra reads
+  // of xterm's buffer): the sum of its printed cells' centre columns and how many cells that is (a
+  // wide character weighs two; drawing glyphs weigh nothing). Null when the row has no text;
+  // { frame: true } for a horizontal rule across at least half the width.
+  function inkFromIndex(index, row) {
+    const cells = index?.rowCells?.[row];
+    if (!cells || !cells.length) return null;
     let sum = 0;
     let ink = 0;
     let drawing = 0;
     let rule = 0;
-    for (let c = 0; c < term.cols; c++) {
-      const cell = line.getCell?.(c);
-      const ch = cell?.getChars?.() ?? '';
-      if (!ch || /\s/.test(ch[0])) continue;
-      if (isScreenFiller(ch[0])) {
+    for (let i = 0; i < cells.length; i++) {
+      const [c, ch, ti] = cells[i];
+      if (ti < 0) {
         drawing += 1;
-        if (ch[0] === '─') rule += 1;
+        if (ch === '─') rule += 1;
         continue;
       }
-      const width = Math.max(1, cell.getWidth?.() ?? 1);
+      const width = Math.max(1, index.widths[ti] ?? 1);
       sum += (c + width / 2) * width;
       ink += width;
     }
-    if (rule > 0 && rule === drawing && rule * 2 >= term.cols) return { frame: true };
+    if (rule > 0 && rule === drawing && rule * 2 >= index.cols) return { frame: true };
     return ink ? { sum, ink } : null;
   }
 
@@ -344,7 +411,7 @@ export function createMathOverlay({
   // drawn, rows under display formulas (raw TeX) and the input box left out. It is one value for the
   // whole screen, and a streaming estimate over every screen seen, so scrolling does not move it; it
   // moves in half-column steps and only once the estimate is a whole column away.
-  function updateAxis(covered, inkOf) {
+  function updateAxis(covered, inkOf, textAt) {
     const sid = typeof source.sid === 'string' ? source.sid : '';
     if (axis.sid !== sid || axis.cols !== term.cols) axis = { sid, cols: term.cols, rows: new Map(), sum: 0, ink: 0, value: null };
     const end = contentEnd(inkOf);
@@ -352,7 +419,7 @@ export function createMathOverlay({
       if (covered.has(r)) continue;
       const ink = inkOf(r);
       if (!ink || ink.frame) continue;
-      const text = rowText(r);
+      const text = textAt(r);
       if (axis.rows.has(text)) continue;
       if (axis.rows.size >= AXIS_ROWS_MAX) {
         const [oldest, gone] = axis.rows.entries().next().value;
@@ -373,11 +440,13 @@ export function createMathOverlay({
   // blank rows inside a block, after a line it took for a heading underline), plus the blank row
   // above and below, used only when the formula is taller than its own rows, and never the one blank
   // row that separates it from another display block (`covered`: the rows display blocks span).
-  function displayArea(match, covered) {
+  function displayArea(match, covered, textAt) {
     const top = match.segments[0].row;
     const bottom = match.segments[match.segments.length - 1].row;
     return {
-      top, bottom, above: rowBlank(top - 1) && !covered.has(top - 2), below: rowBlank(bottom + 1) && !covered.has(bottom + 2),
+      top, bottom,
+      above: rowBlank(top - 1, textAt) && !covered.has(top - 2),
+      below: rowBlank(bottom + 1, textAt) && !covered.has(bottom + 2),
     };
   }
 
@@ -394,58 +463,46 @@ export function createMathOverlay({
 
   // The text of the rows a drawing covers: a repaint that changes them either moved the drawing
   // (scrolling) or took its cells away.
-  function rowsOf(rows) {
-    return new Map(rows.map((r) => [r, rowText(r)]));
+  function rowsOf(rows, textAt) {
+    return new Map(rows.map((r) => [r, textAt(r)]));
   }
 
-  // A cover with the typeset body for a located formula, measured once per formula (a forced
-  // layout) on the shrink-to-fit body: `.katex-html` only reports one line box, while the body's
-  // height includes KaTeX's struts. Null when it does not parse or the typesetter is not ready.
-  function buildRendered(match, plan, fontPx) {
+  // Build (or pop from the detached pool) a hidden cover with the typeset body without reading
+  // layout yet; paint() measures every unmeasured body together in one read pass to avoid O(N²)
+  // forced synchronous layouts.
+  function prepareRendered(match, plan, fontPx) {
     const display = plan === 'render-display';
     const key = `${display ? 'D' : 'I'}|${fontPx}|${match.item.tex}`;
     if (sizes.get(key) === null) return null;
-    const body = typesetBody(key, match.item.tex, display, fontPx);
-    if (!body) return null;
-    const cover = node('div', display ? 'ws-math-inplace is-display' : 'ws-math-inplace');
-    cover.appendChild(body);
-    cover.style.visibility = 'hidden';
+    const pooled = takePooled(key);
+    let cover;
+    let body;
+    if (pooled) {
+      ({ cover, body } = pooled);
+    } else {
+      body = typesetBody(key, match.item.tex, display, fontPx);
+      if (!body) return null;
+      cover = node('div', display ? 'ws-math-inplace is-display' : 'ws-math-inplace');
+      cover.appendChild(body);
+    }
+    const size = sizes.get(key);
+    if (!size && body.style.transform) body.style.transform = '';
+    setStyle(cover, 'visibility', 'hidden');
     layer.appendChild(cover);
-    let size = sizes.get(key);
-    if (!size) {
-      const r = body.getBoundingClientRect();
-      size = { w: r.width, h: r.height };
-      if (size.w > 0 && size.h > 0) remember(sizes, key, size);
-    }
-    return { cover, body, key, size, blanks: [], nodes: [cover] };
-  }
-
-  // The natural size of a drawing's body, measured again (without its scale) when the cache was
-  // cleared because KaTeX's fonts arrived.
-  function sizeOf(d) {
-    let size = sizes.get(d.key);
-    if (!size) {
-      const { left, transform } = d.body.style;
-      d.body.style.transform = '';
-      const r = d.body.getBoundingClientRect();
-      [d.body.style.left, d.body.style.transform] = [left, transform];
-      size = { w: r.width, h: r.height };
-      if (size.w > 0 && size.h > 0) remember(sizes, d.key, size);
-    }
-    d.size = size;
-    return size;
+    return { cover, body, key, size: size ?? null, blanks: [], nodes: [cover] };
   }
 
   // Place a typeset formula for this match; false when it does not fit at its minimum scale. An
-  // inline formula sits left-aligned in its row piece (a wrapped one in its widest piece, the other
+  // inline formula sits centred in its row piece (a wrapped one in its widest piece, the other
   // pieces blanked); a display formula covers its area, whose rows are its own, out to the right
   // edge, at its natural size when it fits, and centred on the text axis, moved only as far
-  // as it needs to stay inside (never left of its own column).
+  // as it needs to stay inside (never left of its own column). Never reads layout: `d.size` was
+  // populated in the single read pass before layout writes begin.
   function layoutRendered(d, match, plan, g) {
-    sizeOf(d);
+    if (!d.size) d.size = sizes.get(d.key) ?? { w: 0, h: 0 };
     const segs = match.segments;
     const display = plan === 'render-display';
-    const { cw, ch } = g;
+    const { cw, ch, textAt } = g;
     let host = segs[0];
     let x;
     let y;
@@ -453,7 +510,7 @@ export function createMathOverlay({
     let h;
     let rows;
     if (display) {
-      const area = displayArea(match, g.covered);
+      const area = displayArea(match, g.covered, textAt);
       let { top, bottom } = area;
       const col0 = Math.min(...segs.map((s) => s.col0));
       if (d.size.h * NATURAL_SCALE > (bottom - top + 1) * ch) {
@@ -472,17 +529,18 @@ export function createMathOverlay({
     if (scale < (display ? DISPLAY_MIN_SCALE : INLINE_MIN_SCALE)) return false;
     const colors = colorsAt(host.row, host.col0, g.theme);
     place(d.cover, x, y, w, h);
-    d.cover.style.background = colors.bg;
-    d.cover.style.color = colors.fg;
+    setStyle(d.cover, 'background', colors.bg);
+    setStyle(d.cover, 'color', colors.fg);
     if (display) {
       const half = (d.size.w * scale) / 2;
       const centre = g.axis === null ? w / 2 : g.axis * cw - x;
-      d.body.style.left = `${Math.min(Math.max(centre, half), w - half)}px`;
-      d.body.style.transform = `translate(-50%, -50%) scale(${scale})`;
+      setStyle(d.body, 'left', `${Math.min(Math.max(centre, half), w - half)}px`);
+      setStyle(d.body, 'transformOrigin', 'center');
+      setStyle(d.body, 'transform', `translate(-50%, -50%) scale(${scale})`);
     } else {
-      d.body.style.left = '0';
-      d.body.style.transformOrigin = 'left center';
-      d.body.style.transform = `translateY(-50%) scale(${scale})`;
+      setStyle(d.body, 'left', '50%');
+      setStyle(d.body, 'transformOrigin', 'center');
+      setStyle(d.body, 'transform', `translate(-50%, -50%) scale(${scale})`);
     }
     const others = display ? [] : segs.filter((s) => s !== host);
     while (d.blanks.length > others.length) d.blanks.pop().remove();
@@ -492,12 +550,12 @@ export function createMathOverlay({
         layer.appendChild(d.blanks[i]);
       }
       place(d.blanks[i], s.col0 * cw, s.row * ch, (s.col1 - s.col0 + 1) * cw, ch);
-      d.blanks[i].style.background = colorsAt(s.row, s.col0, g.theme).bg;
-      d.blanks[i].style.visibility = '';
+      setStyle(d.blanks[i], 'background', colorsAt(s.row, s.col0, g.theme).bg);
+      setStyle(d.blanks[i], 'visibility', '');
     });
-    d.cover.style.visibility = '';
+    setStyle(d.cover, 'visibility', '');
     d.nodes = [d.cover, ...d.blanks];
-    d.rows = rowsOf(rows);
+    d.rows = rowsOf(rows, textAt);
     d.rects = display ? [{ x0: x, y0: y, x1: x + w, y1: y + h }] : segmentRects(segs, cw, ch);
     return true;
   }
@@ -513,10 +571,10 @@ export function createMathOverlay({
         layer.appendChild(d.marks[i]);
       }
       place(d.marks[i], s.col0 * g.cw, s.row * g.ch, (s.col1 - s.col0 + 1) * g.cw, g.ch);
-      d.marks[i].style.visibility = '';
+      setStyle(d.marks[i], 'visibility', '');
     });
     d.nodes = d.marks.slice();
-    d.rows = rowsOf(segs.map((s) => s.row));
+    d.rows = rowsOf(segs.map((s) => s.row), g.textAt);
     d.rects = segmentRects(segs, g.cw, g.ch);
   }
 
@@ -524,53 +582,22 @@ export function createMathOverlay({
   const shapeOf = (match) => match.segments.map((s) => `${s.row - match.segments[0].row}:${s.col1 - s.col0}`).join(',');
   const firstRow = (d) => Math.min(...d.rows.keys());
 
-  // Draw one located formula, reusing the drawing it had (moved, recoloured, re-centred) instead of
-  // typesetting it again: a drawing is rebuilt only when its plan or its shape (a different wrap)
-  // changed, or it turns from underline to typeset.
-  function drawMatch(match, plan, g, reuse) {
-    const same = reuse && reuse.plan === plan && (plan === 'render-display' || reuse.shape === shapeOf(match));
-    let d = same ? reuse : null;
-    if (reuse && !same) dropNodes(reuse);
-    if (plan !== 'mark') {
-      if (d?.cover) {
-        if (layoutRendered(d, match, plan, g)) return d;
-        dropNodes(d);
-        d = { noFit: true };
-      } else if (!d?.noFit) {
-        const built = buildRendered(match, plan, g.fontPx);
-        if (built && layoutRendered(built, match, plan, g)) {
-          if (d) dropNodes(d);
-          return Object.assign(built, { id: d?.id });
-        }
-        if (built) {
-          dropNodes(built);
-          d = Object.assign(d ?? {}, { noFit: true });
-        }
-      }
-    } else if (d?.cover) {
-      dropNodes(d);
-      d = null;
-    }
-    d ??= {};
-    layoutMarks(d, match, g);
-    return d;
-  }
-
   // A drawing the locator did not find again (its message's prose scrolled away, or part of the
   // block did) stays while every one of its rows still on screen holds the text it covered.
-  function stillThere(d) {
+  function stillThere(d, textAt) {
     const rows = term.rows ?? 0;
     let seen = 0;
     for (const [r, text] of d.rows) {
       if (r < 0 || r >= rows) continue;
-      if (rowText(r) !== text) return false;
+      if (textAt(r) !== text) return false;
       if (text.trim()) seen += 1;
     }
     return seen > 0;
   }
 
-  function paint(matches) {
+  function paint(matches, index) {
     const rect = screenEl.getBoundingClientRect();
+    screenRect = rect;
     const cw = rect.width / term.cols;
     const ch = rect.height / term.rows;
     if (!(cw > 0) || !(ch > 0)) return;
@@ -581,6 +608,9 @@ export function createMathOverlay({
       geometryKey = geo;
     }
     cell = { cw, ch };
+    const rowCount = term.rows ?? 0;
+    const rowCache = new Array(rowCount);
+    const textAt = (r) => (r >= 0 && r < rowCount ? (rowCache[r] ??= rowText(r)) : '');
     // Rows display formulas cover hold raw TeX, not text that sets the axis.
     const covered = new Set();
     for (const match of matches) {
@@ -589,34 +619,101 @@ export function createMathOverlay({
     }
     const inks = new Map();
     updateAxis(covered, (r) => {
-      if (!inks.has(r)) inks.set(r, rowInk(r));
+      if (!inks.has(r)) inks.set(r, inkFromIndex(index, r));
       return inks.get(r);
-    });
-    const g = { cw, ch, fontPx, theme: themeColors(), axis: axis.value, covered };
+    }, textAt);
+    const g = { cw, ch, fontPx, theme: themeColors(), axis: axis.value, covered, textAt };
     const pool = new Map();
     for (const d of drawn.values()) {
       const list = pool.get(d.ident) ?? [];
       list.push(d);
       pool.set(d.ident, list);
     }
-    const fresh = [];
+
+    // Pass 1 (Write-Build): match existing drawings, attach new/pooled covers hidden, and clear
+    // transforms on drawings whose font-size cache was invalidated — zero layout reads here.
+    const work = [];
     for (const match of matches) {
       const plan = planMatch(match);
       const ident = identOf(match);
+      const shape = shapeOf(match);
       const list = pool.get(ident) ?? [];
       let best = -1;
       for (let i = 0; i < list.length; i++) {
         if (best < 0 || Math.abs(firstRow(list[i]) - match.segments[0].row) < Math.abs(firstRow(list[best]) - match.segments[0].row)) best = i;
       }
       const reuse = best >= 0 ? list.splice(best, 1)[0] : null;
-      const d = drawMatch(match, plan, g, reuse);
-      Object.assign(d, { ident, plan, shape: shapeOf(match), match, stale: false });
+      const same = reuse && reuse.plan === plan && (plan === 'render-display' || reuse.shape === shape);
+      let d = same ? reuse : null;
+      if (reuse && !same) dropNodes(reuse, true);
+      let built = null;
+      let needMeasure = false;
+      if (plan !== 'mark') {
+        if (d?.cover) {
+          if (!sizes.get(d.key)) {
+            d.body.style.transform = '';
+            needMeasure = true;
+          }
+        } else if (!d?.noFit) {
+          built = prepareRendered(match, plan, fontPx);
+          if (built && !built.size) needMeasure = true;
+        }
+      } else if (d?.cover) {
+        dropNodes(d, true);
+        d = null;
+      }
+      work.push({ match, plan, ident, shape, d, built, needMeasure });
+    }
+
+    // Pass 2 (Single Read): measure every uncached body together so the browser runs one layout
+    // instead of one layout per formula.
+    for (const item of work) {
+      if (!item.needMeasure) continue;
+      const target = item.built ?? item.d;
+      let size = sizes.get(target.key);
+      if (!size) {
+        const r = target.body.getBoundingClientRect();
+        size = { w: r.width, h: r.height };
+        if (size.w > 0 && size.h > 0) remember(sizes, target.key, size);
+      }
+      target.size = size;
+    }
+
+    // Pass 3 (Write-Layout): position every cover/mark using only cached sizes (zero layout reads).
+    const fresh = [];
+    for (const item of work) {
+      const { match, plan, ident, shape } = item;
+      let d = item.d;
+      let done = false;
+      if (plan !== 'mark') {
+        if (d?.cover) {
+          if (layoutRendered(d, match, plan, g)) done = true;
+          else {
+            dropNodes(d, false);
+            d = { noFit: true };
+          }
+        } else if (item.built) {
+          if (layoutRendered(item.built, match, plan, g)) {
+            if (d) dropNodes(d, false);
+            d = Object.assign(item.built, { id: d?.id });
+            done = true;
+          } else {
+            dropNodes(item.built, false);
+            d = Object.assign(d ?? {}, { noFit: true });
+          }
+        }
+      }
+      if (!done) {
+        d ??= {};
+        layoutMarks(d, match, g);
+      }
+      Object.assign(d, { ident, plan, shape, match, stale: false });
       fresh.push(d);
     }
     for (const list of pool.values()) {
       for (const d of list) {
-        if (!d.stale && stillThere(d)) fresh.push(d);
-        else dropNodes(d);
+        if (!d.stale && stillThere(d, textAt)) fresh.push(d);
+        else dropNodes(d, true);
       }
     }
     // Ids follow the formula, not the drawing: a rebuild (new fonts, the typesetter arriving) keeps
@@ -669,7 +766,7 @@ export function createMathOverlay({
       }
       const buffer = term.buffer?.active;
       const index = screenIndex(buffer, term.rows, term.cols);
-      paint(locateFormulas(index, source.messages, extractor));
+      paint(locateFormulas(index, source.messages, extractor), index);
       setHeld(false);
     } finally {
       running = false;
@@ -710,7 +807,12 @@ export function createMathOverlay({
 
   function shiftDrawing(d, k) {
     const dy = k * cell.ch;
-    for (const n of d.nodes) n.style.top = `${parseFloat(n.style.top) + dy}px`;
+    for (const n of d.nodes) {
+      const b = boxes.get(n);
+      if (!b) continue;
+      b.y += dy;
+      n.style.transform = `translate3d(${b.x}px, ${b.y}px, 0)`;
+    }
     d.rows = new Map([...d.rows].map(([r, text]) => [r + k, text]));
     d.rects = d.rects.map((b) => ({ ...b, y0: b.y0 + dy, y1: b.y1 + dy }));
     d.match = { ...d.match, segments: d.match.segments.map((s) => ({ ...s, row: s.row + k })) };
@@ -725,16 +827,17 @@ export function createMathOverlay({
     const rows = term.rows ?? 0;
     const start = Number.isInteger(range?.start) ? range.start : 0;
     const end = Number.isInteger(range?.end) ? range.end : rows - 1;
-    let screen = null;
-    const textAt = (r) => (screen ??= Array.from({ length: rows }, (_, i) => rowText(i)))[r];
+    const textCache = new Array(rows);
+    const textAt = (r) => (textCache[r] ??= rowText(r));
     let index = null;
     const where = () => {
       if (index) return index;
       index = new Map();
       for (let r = 0; r < rows; r++) {
-        const list = index.get(textAt(r)) ?? [];
+        const t = textAt(r);
+        const list = index.get(t) ?? [];
         list.push(r);
-        index.set(textAt(r), list);
+        index.set(t, list);
       }
       return index;
     };
@@ -750,13 +853,13 @@ export function createMathOverlay({
       const k = shiftOf(d, textAt, where, rows, d.stale);
       if (k !== null) {
         if (k) shiftDrawing(d, k);
-        if (d.stale) for (const n of d.nodes) n.style.visibility = '';
+        if (d.stale) for (const n of d.nodes) setStyle(n, 'visibility', '');
         d.stale = false;
         continue;
       }
       if (d.stale) continue;
       d.stale = true;
-      for (const n of d.nodes) n.style.visibility = 'hidden';
+      for (const n of d.nodes) setStyle(n, 'visibility', 'hidden');
       if (hoverId === id) hideCard();
     }
     if (changed) onActivity();
@@ -784,7 +887,8 @@ export function createMathOverlay({
 
   function hitTest(clientX, clientY) {
     if (!screenEl || !layer || layer.classList?.contains?.('is-held')) return null;
-    const r = screenEl.getBoundingClientRect();
+    const r = getScreenRect();
+    if (!r) return null;
     const x = clientX - r.left;
     const y = clientY - r.top;
     for (const [id, entry] of drawn) {
@@ -800,13 +904,13 @@ export function createMathOverlay({
     const { item } = entry.match;
     card = node('div', 'ws-math-pop');
     card.setAttribute('role', 'tooltip');
-    const view = node('div', 'ws-math-pop-render');
-    view.style.fontSize = `${CARD_FONT_PX}px`;
-    try {
-      typeset(item.tex, item.display, view);
-    } catch {
-      view.textContent = item.source;
-    }
+    const cardKey = `C|${item.display ? 'D' : 'I'}|${CARD_FONT_PX}|${item.tex}`;
+    const view = typesetBody(cardKey, item.tex, item.display, CARD_FONT_PX, 'ws-math-pop-render') ?? (() => {
+      const fallback = node('div', 'ws-math-pop-render');
+      fallback.style.fontSize = `${CARD_FONT_PX}px`;
+      fallback.textContent = item.source;
+      return fallback;
+    })();
     const copyBtn = node('button', 'ws-math-pop-copy');
     copyBtn.setAttribute('type', 'button');
     copyBtn.textContent = STRINGS.copy;
@@ -828,7 +932,7 @@ export function createMathOverlay({
     });
     doc.body.appendChild(card);
     // Touch the formula's rows (no gap to cross) and stay inside the viewport.
-    const r = screenEl.getBoundingClientRect();
+    const r = getScreenRect();
     const last = entry.rects[entry.rects.length - 1];
     const first = entry.rects[0];
     const viewW = win?.innerWidth ?? 0;
@@ -927,6 +1031,7 @@ export function createMathOverlay({
   }
 
   function onVisibility() {
+    invalidateRect();
     if (hidden()) {
       releasePress();
       hideCard();
@@ -967,9 +1072,15 @@ export function createMathOverlay({
   listen(doc, 'pointercancel', releasePress, { passive: true, capture: true });
   listen(doc, 'visibilitychange', onVisibility);
   listen(win, 'blur', releasePress);
-    // KaTeX fonts load on first use, so the first fit is measured in a fallback face: measure again,
-  // on the drawings already there.
-  listen(doc?.fonts, 'loadingdone', () => {
+  listen(win, 'resize', invalidateRect, { passive: true });
+  listen(win, 'scroll', invalidateRect, { passive: true, capture: true });
+  // KaTeX fonts load on first use, so the first fit is measured in a fallback face: measure again,
+  // on the drawings already there (ignoring unrelated terminal font slices such as CJK ranges).
+  listen(doc?.fonts, 'loadingdone', (event) => {
+    const faces = event?.fontfaces;
+    if (Array.isArray(faces) && faces.length > 0 && !faces.some((f) => /^['"]?KaTeX_/i.test(String(f?.family ?? '')))) {
+      return;
+    }
     sizes.clear();
     for (const d of drawn.values()) d.noFit = false; // what did not fit in the fallback face may now
     schedule(SETTLE_MS);
@@ -995,7 +1106,9 @@ export function createMathOverlay({
       }
       layer?.remove?.();
       layer = null;
+      screenRect = null;
       drawn = new Map();
+      clearPool();
     },
   };
 }

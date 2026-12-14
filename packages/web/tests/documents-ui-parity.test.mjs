@@ -351,6 +351,66 @@ test('figvec SVG is sanitized through shared/render.js before it becomes DOM (ne
   assert.equal(buildVectorSvgNode('<div>not svg</div>', { document: doc }), null);
 });
 
+function countingSvgParser(doc) {
+  const parses = [];
+  let instances = 0;
+  class Parser {
+    constructor() { instances++; }
+    parseFromString(markup, type) {
+      parses.push([markup, type]);
+      const svg = doc.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      svg.localName = 'svg';
+      svg.setAttribute('viewBox', '0 0 100 50');
+      return { documentElement: svg };
+    }
+  }
+  doc.defaultView = { DOMParser: Parser };
+  return { Parser, parses, get instances() { return instances; } };
+}
+
+test('buildVectorSvgNode skips sanitization only for trusted SVG and reuses the parser', () => {
+  const doc = createFakeDocument();
+  const parser = countingSvgParser(doc);
+  const raw = '<svg viewBox="0 0 100 50"></svg>';
+  const opts = { document: doc, sanitized: true };
+  const first = buildVectorSvgNode(raw, opts);
+  const second = buildVectorSvgNode(raw, opts);
+  assert.equal(first.clean, raw);
+  assert.notEqual(first.svg, second.svg);
+  assert.equal(parser.instances, 1);
+  assert.deepEqual(parser.parses, [[raw, 'image/svg+xml'], [raw, 'image/svg+xml']]);
+  for (const rejected of [null, '<div><svg/></div>', ' <svg/>', '<svg-other/>']) {
+    assert.equal(buildVectorSvgNode(rejected, opts), null);
+  }
+  assert.equal(buildVectorSvgNode(raw, { sanitized: true }), null);
+  assert.equal(parser.parses.length, 2, 'rejected inputs never reach the parser');
+  assert.ok(buildVectorSvgNode(raw, { document: doc }));
+  assert.equal(parser.parses.length, 4, 'the default path still sanitizes before building');
+  assert.equal(parser.instances, 2, 'only the sanitizer instantiated a second parser');
+});
+
+test('figUnpark parses cached clean SVG once and rebuilds a fresh node after parking', async () => {
+  const doc = createFakeDocument();
+  const { Parser, parses } = countingSvgParser(doc);
+  const flow = doc.body.appendChild(doc.createElement('div'));
+  const holder = flow.appendChild(doc.createElement('div'));
+  const ctl = createFigureController({ document: doc, DOMParser: Parser, IntersectionObserver: null,
+    fetch: async () => new Response('<svg viewBox="0 0 100 50"/>'),
+    getState: () => ({ flow, srcKind: 'pdf', rel: 'paper.pdf' }) });
+  const unit = { page: 1 };
+  assert.equal(await ctl.tryVector(unit, holder, { left: 0, top: 0, width: 50, height: 25 }), 'ok');
+  const original = holder.firstChild;
+  assert.equal(parses.length, 2, 'fetch response is sanitized, then parsed for rendering');
+  assert.equal(ctl.figPark(holder), true);
+  assert.equal(original.parentNode, null);
+  assert.ok(holder.firstChild.classList.contains('tp-parked'));
+  assert.equal(holder.firstChild.style.aspectRatio, '100 / 50');
+  assert.equal(ctl.figUnpark(holder), true);
+  assert.equal(holder.firstChild.tagName, 'SVG');
+  assert.notEqual(holder.firstChild, original);
+  assert.deepEqual(parses.slice(2), [[unit.vecSvg, 'image/svg+xml']]);
+});
+
 test('tryVector: 200 inserts sanitized SVG, 204 is final, 5xx retries; a final-no degrades to a high-res raster', async () => {
   const doc = canvasDocument();
   const flow = doc.createElement('div');

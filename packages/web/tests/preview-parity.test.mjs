@@ -429,6 +429,52 @@ test('md-dom loads Mermaid lazily only when a mermaid fence is present and inser
   assert.equal(byTag(wrap, 'summary')[0].textContent, '源码');
 });
 
+test('md-dom parses repeated Mermaid source once and mounts independent deep clones', async () => {
+  const doc = createFakeDocument();
+  const createElementNS = doc.createElementNS;
+  let clones = 0;
+  doc.createElementNS = (ns, tag) => {
+    const el = createElementNS(ns, tag);
+    el.cloneNode = (deep) => {
+      clones++;
+      const copy = doc.createElementNS(ns, tag);
+      for (const { name, value } of el.attributes) copy.setAttribute(name, value);
+      if (deep) for (const child of el.childNodes) copy.appendChild(child.cloneNode(true));
+      return copy;
+    };
+    return el;
+  };
+  const parses = [];
+  class Parser {
+    parseFromString(markup, type) {
+      parses.push([markup, type]);
+      return { documentElement: inertEl('svg', {}, [inertEl('rect', { width: '10' })]) };
+    }
+  }
+  const svg = '<svg><rect width="10"/></svg>';
+  let renders = 0;
+  const md = createMarkdownDom({ document: doc, markdownIt: loadRealMarkdownIt(), DOMParser: Parser,
+    IntersectionObserver: null, renderMermaid: async () => { renders++; return svg; } });
+  const diagram = '```mermaid\ngraph TD; A-->B\n```';
+  const root = doc.createElement('div');
+  root.appendChild(md.toNodes(`${diagram}\n\n${diagram}`));
+  await md.renderDiagrams(root);
+  const [first, second] = byTag(root, 'svg');
+  assert.ok(first && second);
+  assert.notEqual(first, second);
+  assert.equal(byTag(second, 'rect')[0].getAttribute('width'), '10');
+  byTag(first, 'rect')[0].setAttribute('width', '99');
+
+  root.appendChild(md.toNodes(diagram));
+  await md.renderDiagrams(root);
+  const third = byTag(root, 'svg')[2];
+  assert.notEqual(second, third);
+  assert.equal(byTag(third, 'rect')[0].getAttribute('width'), '10', 'cache is independent of mounted diagrams');
+  assert.equal(renders, 1);
+  assert.deepEqual(parses, [[svg, 'image/svg+xml']]);
+  assert.equal(clones, 6, 'deep clone for the template and for both hits');
+});
+
 test('pdf page window mounts vector images only near visible pages and releases them when idle', async () => {
   const timers = createFakeTimers().install();
   try {

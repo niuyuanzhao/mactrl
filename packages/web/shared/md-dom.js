@@ -643,9 +643,15 @@ export function createMarkdownDom({
     return { blocks: out, refs: env.references || {} };
   }
 
-  function applyMermaidSvg(wrap, src, svgMarkup) {
-    const svgEl = svgMarkup ? svgNodeFromText(svgMarkup, { allowStyle: true }) : null;
-    if (!svgEl) return false;
+  function applyMermaidSvg(wrap, src, svgEl) {
+    if (!svgEl) {
+      const cached = mermaidCache.get(src);
+      if (!cached) return false;
+      svgEl = cached.node?.cloneNode?.(true) ?? svgNodeFromText(cached.markup, { allowStyle: true });
+      if (!svgEl) return false;
+      mermaidCache.delete(src);
+      mermaidCache.set(src, cached);
+    }
     const det = el('details', 'tp-mermaid-src-toggle');
     const sum = el('summary');
     sum.textContent = copy.mermaidSource;
@@ -665,30 +671,19 @@ export function createMarkdownDom({
     const src = wrap.dataset.mermaid || '';
     if (!src.trim()) return;
     mermaidObserver?.unobserve?.(wrap);
-    const cached = mermaidCache.get(src);
-    if (cached !== undefined) {
-      mermaidCache.delete(src);
-      mermaidCache.set(src, cached);
-      if (applyMermaidSvg(wrap, src, cached)) return;
-    }
+    if (applyMermaidSvg(wrap, src)) return;
     wrap.dataset.mmdState = 'loading';
-    try {
+    mermaidQueue = mermaidQueue.then(async () => {
+      if (applyMermaidSvg(wrap, src)) return;
       if (typeof renderMermaid !== 'function') throw new Error('Mermaid renderer is not configured.');
-      mermaidQueue = mermaidQueue.then(async () => {
-        const hit = mermaidCache.get(src);
-        if (hit !== undefined) return hit;
-        const svg = String(await renderMermaid(src) ?? '');
-        if (svg) {
-          if (mermaidCache.size >= MERMAID_SVG_CACHE_MAX) mermaidCache.delete(mermaidCache.keys().next().value);
-          mermaidCache.set(src, svg);
-        }
-        return svg;
-      }).catch(() => '');
-      const svg = await mermaidQueue;
-      if (!applyMermaidSvg(wrap, src, svg)) throw new Error('Mermaid produced no usable SVG.');
-    } catch {
-      wrap.dataset.mmdState = 'err';
-    }
+      const markup = String(await renderMermaid(src) ?? '');
+      const svgEl = svgNodeFromText(markup, { allowStyle: true });
+      if (!svgEl) throw new Error('Mermaid produced no usable SVG.');
+      if (mermaidCache.size >= MERMAID_SVG_CACHE_MAX) mermaidCache.delete(mermaidCache.keys().next().value);
+      mermaidCache.set(src, { markup, node: svgEl.cloneNode?.(true) });
+      applyMermaidSvg(wrap, src, svgEl);
+    }).catch(() => { wrap.dataset.mmdState = 'err'; });
+    await mermaidQueue;
   }
 
   function observeMermaid(wrap) {

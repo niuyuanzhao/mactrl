@@ -693,6 +693,7 @@ body.pop:has([data-role="reading-hold"]) .ws-preview-bar {
   margin: 8px 0; padding: 8px; background: var(--surface-raised); border: 1px solid var(--border);
   border-radius: var(--box-r, var(--ctl-sm-r)); max-width: 100%;
 }
+:is(.pv-mdview, .tp-flow) :is(.tp-svgwrap, .tp-mermaid) { contain: layout style; }
 :is(.pv-mdview, .tp-flow) :is(.tp-svgwrap, .tp-mermaid) svg { display: block; max-width: 100%; height: auto; margin: 0 auto; }
 :is(.pv-mdview, .tp-flow) .tp-mermaid-src-toggle { margin: 4px 0 0; font-size: .85em; color: var(--text-muted); }
 :is(.pv-mdview, .tp-flow) .tp-mermaid-src-toggle summary { cursor: pointer; width: fit-content; }

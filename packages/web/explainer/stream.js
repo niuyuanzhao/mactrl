@@ -15,6 +15,10 @@ export function createStreamView({ controller, api = controller.api, kit, md, tr
   flow.setAttribute('data-role', 'explainer-stream');
   const inner = kit.el('div', 'cc-flow-inner');
   const liveTurnEl = kit.el('section', 'cc-turn cc-live-turn');
+  const liveTurnBody = transcript.renderTurn({ role: 'assistant', blocks: [] });
+  let liveBlockCache = [];
+  let liveEid;
+  let liveTurnId = '';
   liveTurnEl.hidden = true;
   const workersEl = kit.el('div', 'cc-pending');
   workersEl.setAttribute('data-role', 'explainer-workers');
@@ -590,11 +594,34 @@ export function createStreamView({ controller, api = controller.api, kit, md, tr
   }
 
   function paintLive(state) {
-    liveTurnEl.replaceChildren();
-    const blocks = Array.isArray(state.liveBlocks) ? state.liveBlocks : [];
+    const blocks = normalizeNativeBlocks(state.liveBlocks);
+    const turnId = blocks.length ? state.liveTurnId || '' : '';
+    const reset = turnId !== liveTurnId || state.eid !== liveEid || blocks.length < liveBlockCache.length;
+    const next = blocks.map((block, index) => {
+      const fp = JSON.stringify(block);
+      const cached = reset ? null : liveBlockCache[index];
+      return cached && cached.fp === fp ? cached : { fp, nodes: transcript.renderBlock(block, state.eid) };
+    });
+    if (reset) liveTurnBody.replaceChildren();
+    // Work backward so even a block with zero or multiple nodes can be replaced in place.
+    let anchor = null;
+    for (let index = next.length - 1; index >= 0; index--) {
+      const entry = next[index];
+      const prev = reset ? null : liveBlockCache[index];
+      if (entry !== prev) {
+        for (const node of prev?.nodes ?? []) node.remove();
+        for (const node of entry.nodes) liveTurnBody.insertBefore(node, anchor);
+      }
+      if (entry.nodes.length) anchor = entry.nodes[0];
+    }
+    liveBlockCache = next;
+    liveTurnId = turnId;
+    liveEid = state.eid;
+    if (turnId) liveTurnEl.setAttribute('data-live-turn-id', turnId);
+    else liveTurnEl.removeAttribute('data-live-turn-id');
     liveTurnEl.hidden = !blocks.length;
-    if (state.liveTurnId) liveTurnEl.setAttribute('data-live-turn-id', state.liveTurnId);
-    if (blocks.length) liveTurnEl.appendChild(transcript.renderTurn({ role: 'assistant', blocks: normalizeNativeBlocks(blocks) }, state.eid, false));
+    if (!blocks.length) liveTurnBody.remove();
+    else if (!liveTurnBody.parentNode) liveTurnEl.appendChild(liveTurnBody);
   }
 
   // In-flight steps sit at the end of the stream, where Claude Code draws running tools. The active

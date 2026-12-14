@@ -1378,15 +1378,26 @@ body.files-left-of-term #gutter-files:is(:hover, .is-dragging),
 }
 
 /* In-place formulas over the terminal grid: a layer inside .xterm-screen that never takes the
-   pointer; boxes are positioned in cells by math-overlay.js and re-anchored on every settled frame. */
-.ws-math-layer { position: absolute; inset: 0; pointer-events: none; z-index: 8; overflow: hidden; }
+   pointer; boxes are positioned in cells via GPU transforms by math-overlay.js and re-anchored on
+   every settled frame. Containment isolates each cover's KaTeX DOM/SVG subtree from sibling paints. */
+.ws-math-layer { position: absolute; inset: 0; pointer-events: none; z-index: 8; overflow: hidden; contain: strict; }
 .ws-math-layer.is-held { visibility: hidden; }
 .ws-math-mark {
   position: absolute;
+  left: 0;
+  top: 0;
   box-sizing: border-box;
   border-bottom: 1px dotted var(--status-info-fg);
+  contain: layout style paint;
 }
-.ws-math-inplace { position: absolute; overflow: hidden; }
+.ws-math-inplace {
+  position: absolute;
+  left: 0;
+  top: 0;
+  overflow: hidden;
+  contain: layout style paint;
+  will-change: transform;
+}
 .ws-math-inplace-body {
   position: absolute;
   left: 50%;

@@ -222,6 +222,8 @@ UI_TEXT: Final[Mapping[str, str]] = MappingProxyType({
     "cli.tui_failed": "claude-select: Textual 菜单出错({error}),改用 fzf",
     "cli.bad_enter": "claude-select: --enter 参数无效:mode={mode}",
     "cli.sync_failed": "claude-select: 抄名失败:{error}",
+    "cli.watch_reexec_failed": "claude-select: 标题监视进程换到解释器 {python} 失败:{error}",
+    "cli.watch_reexec_missed": "claude-select: 标题监视进程重启后仍未运行在 {python} 上(MP_PYTHON 指向别处?),本进程不再切换",
 })
 
 

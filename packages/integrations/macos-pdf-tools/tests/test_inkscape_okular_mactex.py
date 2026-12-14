@@ -11,9 +11,12 @@ import plistlib
 from lxml import etree
 import pytest
 
+import mpcore
+from mpcore.paths import stable_path
 from mpcore.process import ProcessResult
 from mpcli.installers import mactex
 from macos_pdf_tools import inkscape_install, okular
+from mpcore.paths import in_versioned_interpreter
 from macos_pdf_tools.inkscape import find_redundant_clips, fold_svg_safe, risky_features
 
 _SVG = "http://www.w3.org/2000/svg"
@@ -719,14 +722,14 @@ def test_uv_python_path_stabilization_and_site_packages_omission(tmp_path, monke
         f.parent.mkdir(parents=True, exist_ok=True)
         f.write_text("# stub\n")
 
-    for mod, pkg_file in ((okular, uv_pkg_file), (inkscape_install, uv_ink_file)):
-        assert mod._stable_path(uv_bin) == stable_bin
-        assert mod._stable_path(uv_root / "bin" / "python3.15") == stable_bin
-        assert mod._is_uv_python_site_packages(uv_site) is True
-        assert mod._is_uv_python_site_packages(tmp_path / "src") is False
+    assert stable_path(uv_bin) == stable_bin
+    assert stable_path(uv_root / "bin" / "python3.15") == stable_bin
+    assert in_versioned_interpreter(uv_site) is True
+    assert in_versioned_interpreter(tmp_path / "src") is False
 
+    monkeypatch.setattr(mpcore, "__file__", str(uv_core_file))
+    for mod, pkg_file in ((okular, uv_pkg_file), (inkscape_install, uv_ink_file)):
         monkeypatch.setattr(mod, "__file__", str(pkg_file))
-        monkeypatch.setattr(mod.mpcore, "__file__", str(uv_core_file))
         assert mod._standalone_import_roots() == []
 
     # Okular shim omits PYTHONPATH when _standalone_import_roots() is empty.

@@ -13,13 +13,13 @@ import os
 import re
 import shlex
 import shutil
-import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from mpcore.launchd import LaunchdAdapter
+from mpcore.paths import stable_python
 from mpcore.process import (
     ProcessResult,
     ProcessTable,
@@ -226,10 +226,10 @@ ENTRY_COMMAND = "claude-session-supervisor"
 
 
 def entry_argv(env: Mapping[str, str] | None = None) -> list[str]:
-    """How to start this program again: the installed console script, else this interpreter."""
+    """How to start this program again: the installed console script, else this interpreter (version-agnostic)."""
     source = os.environ if env is None else env
     shim = shutil.which(ENTRY_COMMAND, path=source.get("PATH"))
-    return [shim] if shim else [sys.executable, "-m", "mpclaude.session_supervisor"]
+    return [shim] if shim else [stable_python(), "-m", "mpclaude.session_supervisor"]
 
 
 def host_from_env(env: Mapping[str, str] | None = None, **overrides: Any) -> HostProbe:

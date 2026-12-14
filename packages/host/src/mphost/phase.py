@@ -211,7 +211,8 @@ def run_stale_phase(
     for spec in specs:
         key = (spec.domain, spec.plist_dir or "")
         groups.setdefault(key, (adapter_for(spec), []))[1].append(spec)
-    manual_labels = {host.tmux.label} if host.tmux is not None else set()
+    # A tmux server is recognised by its running image (manual_commands), not by its job label: the
+    # launcher job's child is a safely restartable Python waiter until it execs the server.
     notes: list[str] = []
     failures: list[str] = []
     runbook: list[str] = []
@@ -222,7 +223,6 @@ def run_stale_phase(
             anchors=anchors,
             check_only=dry_run,
             manual_commands=host.stale.manual_commands,
-            manual_labels=manual_labels,
             report_patterns=(),
             wait=host.stale.wait_seconds,
             runner=runner,

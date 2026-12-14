@@ -386,6 +386,41 @@ def executable_path(pid: int) -> str | None:
     return os.path.realpath(os.fsdecode(buffer.raw[:length])) if length > 0 else None
 
 
+LSOF = "/usr/sbin/lsof"
+
+
+def text_files_argv(*, pid: int | None = None, uid: int | None = None) -> list[str]:
+    """`lsof` argv listing the executable text (image, then mapped libraries) of one PID or of every process of a user."""
+    if (pid is None) == (uid is None):
+        raise ValueError("Select exactly one of pid or uid.")
+    selector = ["-p", str(int(pid))] if pid is not None else ["-u", str(int(uid))]  # type: ignore[arg-type]
+    return [LSOF, "-a", *selector, "-n", "-P", "-d", "txt", "-F", "pin"]
+
+
+def parse_text_files(output: bytes | str) -> dict[int, list[tuple[str, int | None]]]:
+    """Parse `lsof -F` records into PID -> [(path, inode or None)] in listing order (first: the executable image).
+
+    Records before any ``p`` field are ignored; an ``f`` field starts a new file record.
+    """
+    text = output.decode("utf-8", errors="replace") if isinstance(output, bytes) else output
+    files: dict[int, list[tuple[str, int | None]]] = {}
+    current: list[tuple[str, int | None]] | None = None
+    inode: int | None = None
+    for line in text.splitlines():
+        tag, value = line[:1], line[1:]
+        if tag == "p" and value.isdigit():
+            current = files.setdefault(int(value), [])
+            inode = None
+        elif tag == "f":
+            inode = None
+        elif tag == "i" and value.isdigit():
+            inode = int(value)
+        elif tag == "n" and current is not None:
+            current.append((value, inode))
+            inode = None
+    return files
+
+
 def process_table(runner: RunnerFn = run_argv) -> dict[int, tuple[int, str]]:
     """Map this user's PIDs to (parent PID, command name) from `ps -xo pid=,ppid=,comm=`."""
     result = runner(["/bin/ps", "-xo", "pid=,ppid=,comm="])

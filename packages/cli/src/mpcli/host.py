@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 from pathlib import Path
-import sys
 from typing import Annotated, Any
 
 import typer
 
 from mpcore.fs import write_file_locked
 from mpcore.launchd import LaunchdAdapter, ServiceSpec
+from mpcore.paths import stable_python
 from mpcli.cli_support import (
     ConfigDirOption,
     DryRunFlag,
@@ -22,7 +22,7 @@ from mpcli.cli_support import (
     resolve_profile_arg,
     runner_from,
 )
-from mpcli.machine import machine_context, stable_executable
+from mpcli.machine import machine_context
 from mpcli.phases import PhaseResult, coerce_result
 from mphost.anchor_app import inspect_anchor_app, install_anchor_app, probe_full_disk_access
 from mphost.phase import plist_dir_for, run_phase as run_host_phase, run_stale_phase
@@ -147,7 +147,7 @@ def tmux_migration(profile: Any, *, runner: Any = None, dry_run: bool = False) -
     state = ctx.state_dir / "host"
     job_file, log_path = state / "tmux-job.json", state / "tmux-migrate.log"
     spec = migration_job_spec(
-        tmux, anchor_executable=str(profile.host.anchor.executable), python=str(stable_executable(Path(sys.executable))),
+        tmux, anchor_executable=str(profile.host.anchor.executable), python=stable_python(),
         settings_file=str(settings_file), job_file=str(job_file), log_path=str(log_path),
         environment=dict(job.environment_variables))
     if dry_run:

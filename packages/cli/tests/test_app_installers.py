@@ -17,7 +17,6 @@ from mpcli.installers import app_installer, apps, hammerspoon, mactex, pake
 from mpcli.installers.app_installer import (
     AppBundleInstaller, AppTarget, InstallError, ReleaseAsset, github_latest_asset, sourceforge_latest_asset,
 )
-from mpcli.machine import stable_executable
 from mpcli.manifest import PlatformProfile
 
 
@@ -168,16 +167,6 @@ def test_machine_arch_follows_sysctl_even_under_rosetta(monkeypatch):
     monkeypatch.setattr(app_installer.platform, "machine", lambda: "x86_64")
     assert app_installer.machine_arch(lambda argv: _result(argv, stdout=b"1\n")) == "arm64"
     assert app_installer.machine_arch(lambda argv: _result(argv, code=1)) == "x86_64"
-
-
-def test_stable_executable_maps_cellar_paths_to_opt(tmp_path):
-    cellar = tmp_path / "Cellar" / "tool" / "1.2" / "libexec" / "bin" / "python"
-    opt = tmp_path / "opt" / "tool" / "libexec" / "bin" / "python"
-    for path in (cellar, opt):
-        path.parent.mkdir(parents=True)
-        path.write_text("")
-    assert stable_executable(cellar) == opt
-    assert stable_executable(tmp_path / "elsewhere") == tmp_path / "elsewhere"
 
 
 def test_pake_signature_tracks_declaration_and_toolchain():

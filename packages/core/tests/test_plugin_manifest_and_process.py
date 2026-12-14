@@ -472,3 +472,31 @@ def test_load_service_profile_yaml_merges_slim_v2_workstation_plugins(tmp_path: 
     assert {svc.label for svc in loaded_without_env.services} == expected_labels
 
 
+
+
+def test_text_files_argv_selects_exactly_one_pid_or_user() -> None:
+    from mpcore.process import LSOF, text_files_argv
+
+    assert text_files_argv(pid=42) == [LSOF, "-a", "-p", "42", "-n", "-P", "-d", "txt", "-F", "pin"]
+    assert text_files_argv(uid=501) == [LSOF, "-a", "-u", "501", "-n", "-P", "-d", "txt", "-F", "pin"]
+    for bad in ({}, {"pid": 1, "uid": 2}):
+        with pytest.raises(ValueError):
+            text_files_argv(**bad)
+
+
+def test_parse_text_files_keeps_image_first_with_inodes_per_process() -> None:
+    from mpcore.process import parse_text_files
+
+    output = (
+        b"ndangling-before-any-process\n"
+        b"p10\nftxt\ni111\nn/u/cpython-3.15.2/bin/python3.15\nftxt\ni112\nn/u/cpython-3.15.2/lib/x.so\n"
+        b"p20\nftxt\nn/bin/zsh\n"
+        b"p30\n"
+    )
+    assert parse_text_files(output) == {
+        10: [("/u/cpython-3.15.2/bin/python3.15", 111), ("/u/cpython-3.15.2/lib/x.so", 112)],
+        20: [("/bin/zsh", None)],
+        30: [],
+    }
+    # `-F n` style records (no inode, no fd field) parse the same way.
+    assert parse_text_files("p7\nn/a\nn/b\n") == {7: [("/a", None), ("/b", None)]}

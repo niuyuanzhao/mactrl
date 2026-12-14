@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from mpcore.fs import write_file_locked
+from mpcore.paths import stable_python
 
 from .select_model import SelectContext, valid_window_index
 from .select_ops import kill_window, open_session_window_modes, run_action, sync_names, window_table
@@ -115,7 +116,7 @@ def _pick_env(ctx: SelectContext, state: Path, sessions_dir: str) -> dict[str, s
     if not all(_MOD_ARG_RE.fullmatch(arg) for arg in mod):
         raise ValueError("claude-select self command arguments must be plain words for fzf bindings.")
     return dict(os.environ, CS_PICK_STATE=str(state), CS_PICK_SELF=head, CS_PICK_MOD=" ".join(mod),
-                CS_PICK_SESSIONS=sessions_dir, MP_PYTHON=os.environ.get("MP_PYTHON") or sys.executable)
+                CS_PICK_SESSIONS=sessions_dir, MP_PYTHON=os.environ.get("MP_PYTHON") or stable_python())
 
 
 def fzf_pick(ctx: SelectContext, bdir: str, sessions_dir: str, mode: str, *, fzf_bin: str = "fzf") -> PickResult:

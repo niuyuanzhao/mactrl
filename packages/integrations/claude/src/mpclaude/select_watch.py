@@ -1,4 +1,4 @@
-"""Server-scoped single-instance title watcher and package hot-reload fingerprint."""
+"""Server-scoped single-instance title watcher, its interpreter follow-up, and package hot-reload fingerprint."""
 
 from __future__ import annotations
 
@@ -10,9 +10,11 @@ import signal
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
+from mpcore.paths import stable_python
 from mpcore.process import run_argv
 
 from .job_names import default_state_path, run_job_name_follower
@@ -21,9 +23,13 @@ from .select_ops import sync_names
 from .tui_strings import ui
 
 PACKAGE_DIR = Path(__file__).resolve().parent
+LOADED_INTERPRETER = os.path.realpath(sys.executable) if sys.executable else ""
 WATCH_INTERVAL_S = 5.0
 SYNC_TIMEOUT_S = 60.0
+INTERPRETER_CHECK_S = 60.0
 _PID_RE = re.compile(r"[1-9][0-9]*\Z")
+# Lock directories a run_watch of this process image holds; an exec starts with an empty set.
+_HELD_LOCKS: set[Path] = set()
 
 TickFn = Callable[[], None]
 
@@ -112,27 +118,98 @@ def server_watcher_alive(ctx: SelectContext, root: Path) -> bool:
     return any(_pid_alive(_lock_owner(lockdir)) for lockdir in candidates)
 
 
+def stable_interpreter() -> str:
+    """Realpath the version-agnostic spelling of this interpreter resolves to now; empty when unknown."""
+    python = stable_python()
+    return os.path.realpath(python) if python else ""
+
+
+def _entry_starts(argv: Sequence[str]) -> bool:
+    # Imported on demand so every short-lived claude-select invocation stays light.
+    from .session_supervisor_attach import entry_starts
+    return entry_starts(argv)
+
+
+@dataclass
+class InterpreterFollow:
+    """Moves the long-lived watcher onto the stable interpreter after an interpreter switch.
+
+    At most once per ``every`` seconds the interpreter the watcher was loaded with is compared
+    with the one the version-agnostic link resolves to now. On a switch, and only once the new
+    command answers ``--help``, the watcher replaces its image in place: same PID, so the new
+    image reclaims the lock. A target a re-exec did not reach (the launcher chose another
+    interpreter, such as an explicit MP_PYTHON) or could not exec is refused for this process.
+    """
+
+    loaded: str = LOADED_INTERPRETER
+    target: Callable[[], str] = stable_interpreter
+    starts: Callable[[Sequence[str]], bool] = _entry_starts
+    execv: Callable[[str, list[str]], object] = os.execv
+    clock: Callable[[], float] = time.monotonic
+    every: float = INTERPRETER_CHECK_S
+    refused: str = ""
+    next_check: float | None = None
+
+    def resumed(self) -> None:
+        """Run by an image that reclaimed its own lock: refuse a switch the re-exec did not complete."""
+        target = self.target()
+        if target and target != self.loaded:
+            self.refused = target
+            print(ui("cli.watch_reexec_missed", python=target), file=sys.stderr)
+
+    def poll(self, entry: Sequence[str], args: Sequence[str]) -> None:
+        """Re-execute into ``[*entry, *args]`` when the stable interpreter moved and ``entry`` starts."""
+        now = self.clock()
+        if self.next_check is None:
+            self.next_check = now + self.every
+        if now < self.next_check:
+            return
+        self.next_check = now + self.every
+        target = self.target()
+        if not target or target in (self.loaded, self.refused) or not self.starts(entry):
+            return
+        try:
+            self.execv(entry[0], [*entry, *args])
+        except OSError as exc:
+            self.refused = target
+            print(ui("cli.watch_reexec_failed", python=target, error=exc), file=sys.stderr)
+
+
 def run_watch(
     ctx: SelectContext, server_pid: str = "", *, root: Path, tick: TickFn,
     sleep: Callable[[float], None] = time.sleep, interval: float = WATCH_INTERVAL_S,
+    follow: InterpreterFollow | None = None,
 ) -> int:
-    """Hold the per-server lock and tick every interval until the tmux server PID exits."""
+    """Hold the per-server lock and tick every interval until the tmux server PID exits.
+
+    A lock owned by this PID but not held by this process image was left by the image this
+    process re-executed from, and is kept. With ``follow`` the watcher re-executes itself onto
+    the stable interpreter after a switch.
+    """
     spid = server_pid or (ctx.tmux.out("display-message", "-p", "#{pid}") or "").strip()
     if not _PID_RE.fullmatch(spid):
         return 1
     lockdir = watch_lockdir(root, spid, ctx.tmux.socket_name, ctx.tmux.socket_path)
+    me = str(os.getpid())
+    resumed = False
     try:
         os.mkdir(lockdir, 0o700)
     except OSError:
-        if _pid_alive(_lock_owner(lockdir)):
+        owner = _lock_owner(lockdir)
+        if owner == me and lockdir not in _HELD_LOCKS:
+            resumed = True
+        elif _pid_alive(owner):
             return 0
-        shutil.rmtree(lockdir, ignore_errors=True)
-        try:
-            os.mkdir(lockdir, 0o700)
-        except OSError:
-            return 0
-    me = str(os.getpid())
+        else:
+            shutil.rmtree(lockdir, ignore_errors=True)
+            try:
+                os.mkdir(lockdir, 0o700)
+            except OSError:
+                return 0
+    _HELD_LOCKS.add(lockdir)
     (lockdir / "pid").write_text(me + "\n", encoding="ascii")
+    if follow is not None and resumed:
+        follow.resumed()
     previous: dict[int, object] = {}
     if threading.current_thread() is threading.main_thread():
         for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
@@ -140,8 +217,11 @@ def run_watch(
     try:
         while _pid_alive(spid):
             tick()
+            if follow is not None:
+                follow.poll(ctx.self_argv, ("--watch", spid))
             sleep(interval)
     finally:
+        _HELD_LOCKS.discard(lockdir)
         for sig, handler in previous.items():
             signal.signal(sig, handler)  # type: ignore[arg-type]
         if _lock_owner(lockdir) == me:

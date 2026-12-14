@@ -55,8 +55,10 @@ def _uv(home, target, *, check_fails=False):
     def check(argv, _):
         return result(argv, returncode=1, stderr="ModuleNotFoundError: textual") if check_fails else result(argv)
 
+    # `-I` is the package asset probe (no assets declared); `lsof` lists this process and nothing else.
     return (FakeRunner().on(UV, "python", "list", reply=LIST).on(UV, "python", "find", reply=find)
-            .on(str(target), reply=check).on(UV))
+            .on(str(target), "-I", reply="[]").on(str(target), reply=check)
+            .on(python.LSOF, reply=f"p{os.getpid()}\n").on(UV))
 
 
 def test_python_rolls_syncs_checks_links_then_prunes(tmp_path, home):
@@ -85,7 +87,7 @@ def test_python_rolls_syncs_checks_links_then_prunes(tmp_path, home):
     assert compile_argv[compile_argv.index("--python") + 1] == str(target)
     assert os.readlink(home / ".local" / "bin" / "python3") == str(target)
     assert os.readlink(home / ".local" / "bin" / "textual") == str(target.parent / "textual")
-    checks = [argv[2] for argv in fake.argvs() if argv[0] == str(target)]
+    checks = [argv[2] for argv in fake.argvs() if argv[:2] == [str(target), "-c"]]
     assert checks == ["import json", "import sys; x = '#kept'"]
 
 

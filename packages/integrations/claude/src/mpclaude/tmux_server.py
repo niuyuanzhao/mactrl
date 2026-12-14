@@ -15,7 +15,10 @@ import sys
 import time
 from typing import Any
 
+from mpcore.paths import stable_python
 from mpcore.process import ProcessResult, run_argv
+
+from .paths import assets_dir
 
 DEFAULT_TMUX_BIN = "/opt/homebrew/bin/tmux"
 DEFAULT_LAUNCHCTL_BIN = "/bin/launchctl"
@@ -111,41 +114,31 @@ def _validate_config_path(
 
 
 def main_config_path() -> Path:
-    """Return the packaged path to the main tmux configuration of the dedicated server."""
-    return Path(__file__).resolve().parent / "assets" / "tmux.conf"
+    """Return the version-agnostic path to the main tmux configuration of the dedicated server."""
+    return assets_dir() / "tmux.conf"
 
 
 def native_selection_config_path() -> Path:
-    """Return the packaged path to the portable tmux native-selection configuration."""
-    return Path(__file__).resolve().parent / "assets" / "tmux-native-selection.conf"
+    """Return the version-agnostic path to the portable tmux native-selection configuration."""
+    return assets_dir() / "tmux-native-selection.conf"
 
 
 def launcher_script_path() -> Path:
-    """Return the packaged path to the sibling ``claude-select`` launcher script."""
-    return Path(__file__).resolve().parent / "assets" / "claude-select"
+    """Return the version-agnostic path to the sibling ``claude-select`` launcher script."""
+    return assets_dir() / "claude-select"
 
 
-def _stable_python_path() -> str | None:
-    """Return a path-stable symlink (~/.local/bin/python3) when it targets sys.executable, else sys.executable."""
-    if not sys.executable or _has_control_chars(sys.executable):
-        return None
-    home_str = os.environ.get("HOME")
-    if home_str:
-        candidate = Path(home_str) / ".local" / "bin" / "python3"
-        try:
-            if candidate.is_symlink() and os.access(candidate, os.X_OK):
-                if os.path.realpath(str(candidate)) == os.path.realpath(sys.executable):
-                    return str(candidate)
-        except OSError:
-            pass
-    return sys.executable
+def _recordable_python() -> str | None:
+    """The running interpreter spelled version-agnostically, or None when unusable in a tmux argument."""
+    python = stable_python()
+    return python if python and not _has_control_chars(python) else None
 
 
 def _default_mp_python() -> str | None:
     configured = (os.environ.get("MP_PYTHON") or "").strip()
     if configured and not _has_control_chars(configured):
         return configured
-    return _stable_python_path()
+    return _recordable_python()
 
 
 def build_tmux_foreground_argv(
@@ -454,10 +447,9 @@ def _clean_foreground_env() -> dict[str, str]:
     env = dict(os.environ)
     env.pop("TMUX", None)
     env.pop("TMUX_PANE", None)
-    # The packaged claude-select launcher runs `$MP_PYTHON -m mpclaude` from tmux
-    # hooks, bindings, and the watcher; prefer a path-stable symlink (~/.local/bin/python3)
-    # when it resolves to this interpreter so CPython patch upgrades never poison tmux env.
-    stable_py = _stable_python_path()
+    # The claude-select launcher runs `$MP_PYTHON -m mpclaude` from tmux hooks, bindings,
+    # and the watcher for the lifetime of the server; record the interpreter version-agnostically.
+    stable_py = _recordable_python()
     if stable_py:
         env["MP_PYTHON"] = stable_py
     return env
@@ -482,7 +474,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--config",
         type=str,
         default=str(main_config_path()),
-        help="tmux configuration file passed via -f (default: the packaged tmux.conf).",
+        help="tmux configuration file passed via -f (default: tmux.conf from the version-agnostic asset directory).",
     )
     parser.add_argument(
         "--tmux-bin",
@@ -512,7 +504,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--launcher-command",
         default=None,
-        help="Command run in the initial fallback 'menu' window (default: packaged claude-select --launcher).",
+        help="Command run in the initial fallback 'menu' window (default: claude-select --launcher from the asset directory).",
     )
     parser.add_argument(
         "--dry-run",
@@ -544,11 +536,13 @@ def main(
 ) -> int:
     """CLI entrypoint for `python -m mpclaude.tmux_server`.
 
-    `--config` defaults to the packaged `tmux.conf` (`main_config_path()`). When `exec_fn`
-    is omitted (default), foreground execution uses `os.execve` with a copy of the
-    environment stripped of `TMUX` and `TMUX_PANE` and with `MP_PYTHON` set to the current
-    interpreter for the packaged claude-select launcher. Injected `exec_fn` callables
-    receive `(executable, argv)` for isolated testing.
+    `--config` defaults to `main_config_path()`, the `tmux.conf` under the version-agnostic
+    asset link when installed, so every `#{current_file}`-derived path the server records
+    survives interpreter upgrades. When `exec_fn` is omitted (default), foreground execution
+    uses `os.execve` with a copy of the environment stripped of `TMUX` and `TMUX_PANE` and
+    with `MP_PYTHON` set to the version-agnostic spelling of the current interpreter for the
+    claude-select launcher. Injected `exec_fn` callables receive `(executable, argv)` for
+    isolated testing.
     """
     parser = _build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)

@@ -178,19 +178,3 @@ def save_declaration(path: Path, value: BaseModel, schema: type[BaseModel], *, e
     """Replace a TOML declaration under its lock, rejecting a concurrent newer revision."""
     return ResourceStore(ResourceSpec(path=path, codec="toml", schema=schema)).save(
         value.model_dump(mode="json"), expected_rev=expected_rev)
-
-
-def stable_executable(path: Path) -> Path:
-    """Map `<prefix>/Cellar/<formula>/<version>/rest` to `<prefix>/opt/<formula>/rest` when present.
-
-    Recorded interpreter paths must survive `brew upgrade` + `brew cleanup`, which delete
-    versioned Cellar directories.
-    """
-    parts = path.parts
-    if "Cellar" in parts:
-        index = parts.index("Cellar")
-        if len(parts) > index + 3:
-            candidate = Path(*parts[:index], "opt", parts[index + 1], *parts[index + 3:])
-            if candidate.exists():
-                return candidate
-    return path

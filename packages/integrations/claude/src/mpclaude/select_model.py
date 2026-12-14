@@ -6,17 +6,17 @@ import os
 import re
 import shlex
 import shutil
-import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from mpcore.paths import stable_python
 from mpcore.process import ProcessResult, run_argv
 from mpcore.tmux import RunnerFn, _escape_tmux_arg
 
 from .direct_agents import window_client_mode
+from .paths import assets_dir
 from .settings import config_dir
-from .tmux_server import native_selection_config_path
 
 UNIT_SEP = "\x1f"
 SOCKET_PATH_ENV = "CLAUDE_SELECT_SOCKET_PATH"
@@ -153,10 +153,10 @@ def _resolve_self_argv(env: Mapping[str, str]) -> tuple[str, ...]:
     configured = env.get("CLAUDE_SELECT_SELF", "").strip()
     if configured:
         return (configured,)
-    launcher = native_selection_config_path().parent / "claude-select"
+    launcher = assets_dir(env) / "claude-select"
     if os.access(launcher, os.X_OK):
         return (str(launcher),)
-    return (sys.executable, "-m", "mpclaude")
+    return (stable_python(), "-m", "mpclaude")
 
 
 class SelectTmux:
@@ -232,10 +232,10 @@ class SelectContext:
         socket_name = source.get("CLAUDE_SELECT_TMUX_SOCK", "").strip() or DEFAULT_SOCKET
         home = Path(source.get("HOME") or Path.home())
         config_home = Path(source.get("XDG_CONFIG_HOME") or home / ".config")
-        tools_file = Path(source.get("CLAUDE_SELECT_TOOLS_FILE") or _default_tools_file(config_home))
+        tools_file = Path(source.get("CLAUDE_SELECT_TOOLS_FILE") or _default_tools_file(config_home, source))
         tools_repo = Path(source.get("CLAUDE_SELECT_REPO") or tools_file.parent)
         conf_env = source.get("CLAUDE_SELECT_TMUX_CONF", "").strip()
-        tmux_conf = (Path(conf_env) if Path(conf_env).is_file() else None) if conf_env else _packaged_tmux_conf()
+        tmux_conf = (Path(conf_env) if Path(conf_env).is_file() else None) if conf_env else _packaged_tmux_conf(source)
         tmux = SelectTmux(_resolve_tmux_bin(source), socket_name=socket_name, socket_path=socket_path, runner=runner)
         return cls(tmux=tmux, self_argv=_resolve_self_argv(source), claude_dir=config_dir(source),
                    tools_file=tools_file, tools_repo=tools_repo, tmux_conf=tmux_conf, home=home)
@@ -246,7 +246,7 @@ class SelectContext:
 
     def spawn_env_args(self) -> list[str]:
         """Return tmux -e arguments pinning MP_PYTHON for self commands run in new windows and panes."""
-        python = os.environ.get("MP_PYTHON") or sys.executable
+        python = os.environ.get("MP_PYTHON") or stable_python()
         return ["-e", f"MP_PYTHON={python}"] if python and not has_control_chars(python) else []
 
     def client_session(self, client: str = "", pane: str = "") -> str:
@@ -275,15 +275,15 @@ class SelectContext:
         return closed
 
 
-def _default_tools_file(config_home: Path) -> Path:
+def _default_tools_file(config_home: Path, env: Mapping[str, str]) -> Path:
     user_file = config_home / "mpclaude" / "claude-select-tools.txt"
     if os.path.lexists(user_file):
         return user_file
-    return native_selection_config_path().parent / "claude-select-tools.txt"
+    return assets_dir(env) / "claude-select-tools.txt"
 
 
-def _packaged_tmux_conf() -> Path | None:
-    candidate = native_selection_config_path().parent / "tmux.conf"
+def _packaged_tmux_conf(env: Mapping[str, str]) -> Path | None:
+    candidate = assets_dir(env) / "tmux.conf"
     return candidate if candidate.is_file() else None
 
 

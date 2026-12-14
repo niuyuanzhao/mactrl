@@ -192,3 +192,82 @@ def test_profile_env_vars_and_plist_default_env_rendering(tmp_path: Path) -> Non
     assert plist_matches_spec(plist_file, gui_spec) is False
     # Calling pure path helpers never mutates os.environ
     assert os.environ.get("MP_PATHS_CANARY") is None
+
+
+def _fake_uv_install(home: Path, version: str) -> Path:
+    exe = home / ".local" / "share" / "uv" / "python" / f"cpython-{version}-macos-aarch64-none" / "bin" / "python3.15"
+    exe.parent.mkdir(parents=True)
+    exe.write_text("#!/bin/sh\n")
+    exe.chmod(0o755)
+    return exe
+
+
+def test_stable_path_maps_uv_interpreter_to_platform_link_across_versions(tmp_path: Path) -> None:
+    from mpcore.paths import stable_path
+
+    old = _fake_uv_install(tmp_path, "3.15.2")
+    new = _fake_uv_install(tmp_path, "3.15.3")
+    link = tmp_path / ".local" / "bin" / "python3"
+    link.parent.mkdir(parents=True)
+    link.symlink_to(new)
+    # The running interpreter may be older than the link target: still recorded via the link.
+    assert stable_path(old) == link
+    assert stable_path(new) == link
+    assert stable_path(new.parent / "python3") == link
+
+
+def test_stable_path_keeps_paths_it_cannot_make_version_agnostic(tmp_path: Path) -> None:
+    from mpcore.paths import stable_path
+
+    exe = _fake_uv_install(tmp_path, "3.15.3")
+    # No platform link yet.
+    assert stable_path(exe) == exe
+    # A link into another tree is not the platform interpreter.
+    link = tmp_path / ".local" / "bin" / "python3"
+    link.parent.mkdir(parents=True)
+    other = tmp_path / "opt" / "python3"
+    other.parent.mkdir(parents=True)
+    other.write_text("")
+    other.chmod(0o755)
+    link.symlink_to(other)
+    assert stable_path(exe) == exe
+    # Files inside the versioned tree other than the interpreter are not remapped.
+    site = exe.parent.parent / "lib" / "python3.15" / "site-packages" / "pkg" / "assets" / "x.conf"
+    assert stable_path(site) == site
+    assert stable_path(tmp_path / "elsewhere") == tmp_path / "elsewhere"
+
+
+def test_stable_path_maps_existing_cellar_to_opt(tmp_path: Path) -> None:
+    from mpcore.paths import stable_path
+
+    cellar = tmp_path / "Cellar" / "mactrl" / "0.2.24" / "libexec" / "bin" / "python"
+    opt = tmp_path / "opt" / "mactrl" / "libexec" / "bin" / "python"
+    assert stable_path(cellar) == cellar
+    opt.parent.mkdir(parents=True)
+    opt.write_text("")
+    assert stable_path(cellar) == opt
+
+
+def test_assets_root_and_package_assets_dir_precedence(tmp_path: Path) -> None:
+    from mpcore.paths import ASSETS_DIR_ENV, assets_root, package_assets_dir
+
+    home = tmp_path / "home"
+    assert assets_root(env={}, home=home) == home / ".local" / "share" / "mactrl" / "assets"
+    assert assets_root(env={ASSETS_DIR_ENV: "~/links"}, home=home) == home / "links"
+    assert assets_root("/explicit", env={ASSETS_DIR_ENV: "/env"}, home=home) == Path("/explicit")
+    assert package_assets_dir("mpclaude", env={}, home=home) == home / ".local" / "share" / "mactrl" / "assets" / "mpclaude"
+    for bad in ("", "a/b", "..", "/abs", "~x"):
+        with pytest.raises(ValueError):
+            package_assets_dir(bad, env={}, home=home)
+
+
+def test_in_versioned_interpreter_only_inside_one_version_tree(tmp_path: Path) -> None:
+    from mpcore.paths import in_versioned_interpreter
+
+    root = tmp_path / ".local" / "share" / "uv" / "python"
+    assert in_versioned_interpreter(root / "cpython-3.15.3-macos-aarch64-none" / "lib" / "python3.15" / "site-packages")
+    assert in_versioned_interpreter(root / "cpython-3.15.3-macos-aarch64-none" / "bin" / "python3.15")
+    assert not in_versioned_interpreter(root)
+    assert not in_versioned_interpreter(root / "cpython-3.15.3-macos-aarch64-none")
+    assert not in_versioned_interpreter(tmp_path / ".local" / "bin" / "python3")
+    assert not in_versioned_interpreter(tmp_path / ".local" / "share" / "mactrl" / "assets" / "mpclaude")

@@ -30,10 +30,11 @@ import urllib.parse
 
 import pytest
 
-from mpclaude.tmux_server import DEFAULT_TMUX_BIN, main_config_path
+from mpclaude.paths import PACKAGED_ASSETS
+from mpclaude.tmux_server import DEFAULT_TMUX_BIN
 
-CONF = main_config_path()
-ASSETS = CONF.parent
+ASSETS = PACKAGED_ASSETS
+CONF = ASSETS / "tmux.conf"
 SHIM = ASSETS / "claude-select"
 BATTERY = ASSETS / "tmux-status-battery.sh"
 PACKAGE_ROOT = ASSETS.parent.parent
@@ -376,9 +377,11 @@ def test_launcher_passes_argv_through_and_prefixes_pythonpath(sandbox: Sandbox) 
 
 
 def test_launcher_resolves_package_root_in_installed_layout_and_through_symlinks(sandbox: Sandbox) -> None:
+    # A source tree outside site-packages (for example a Homebrew libexec checkout).
     libexec = sandbox.root / "libexec"
     assets = libexec / "mpclaude" / "assets"
     assets.mkdir(parents=True)
+    (libexec / "mpclaude" / "__init__.py").write_text("")
     installed = assets / "claude-select"
     shutil.copy2(SHIM, installed)
     links = sandbox.root / "links"
@@ -393,6 +396,54 @@ def test_launcher_resolves_package_root_in_installed_layout_and_through_symlinks
         (record,) = sandbox.take_records()
         assert record["argv"] == ["-B", "-P", "-m", "mpclaude", "--sync"]
         assert record["pythonpath"] == str(libexec)
+
+
+def _versioned_install(root: Path) -> tuple[Path, Path]:
+    """A uv-style versioned site-packages copy of the assets plus the version-agnostic link to it."""
+    site = root / "uv" / "python" / "cpython-3.99.0-test" / "lib" / "python3.99" / "site-packages"
+    package = site / "mpclaude"
+    shutil.copytree(ASSETS, package / "assets", symlinks=True)
+    (package / "__init__.py").write_text("")
+    link = root / "mactrl-assets" / "mpclaude"
+    link.parent.mkdir()
+    link.symlink_to(package / "assets", target_is_directory=True)
+    return site, link
+
+
+def test_launcher_exports_no_pythonpath_for_an_installed_package(sandbox: Sandbox) -> None:
+    site, link = _versioned_install(sandbox.root)
+    entries = (site / "mpclaude" / "assets" / "claude-select", link / "claude-select")
+    for entry in entries:
+        result = subprocess.run([str(entry), "--sync"], env=sandbox.env, capture_output=True, text=True, timeout=10)
+        assert result.returncode == 0, result.stderr
+        (record,) = sandbox.take_records()
+        assert record["argv"] == ["-B", "-P", "-m", "mpclaude", "--sync"]
+        assert record["pythonpath"] == "<unset>", entry
+        # An inherited PYTHONPATH passes through untouched; the site-packages root is never added.
+        inherited = subprocess.run([str(entry), "--sync"], env=dict(sandbox.env, PYTHONPATH="/opt/example/site"),
+                                   capture_output=True, text=True, timeout=10)
+        assert inherited.returncode == 0, inherited.stderr
+        (record,) = sandbox.take_records()
+        assert record["pythonpath"] == "/opt/example/site", entry
+
+    # Negative control: the same tree outside a site-packages directory is a source layout.
+    source = sandbox.root / "checkout"
+    site.rename(source)
+    result = subprocess.run([str(source / "mpclaude" / "assets" / "claude-select"), "--sync"], env=sandbox.env,
+                            capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr
+    (record,) = sandbox.take_records()
+    assert record["pythonpath"] == str(source)
+
+    # A directory without the package marker is not a package root and is never exported.
+    bare = sandbox.root / "bare" / "mpclaude" / "assets"
+    bare.mkdir(parents=True)
+    shutil.copy2(SHIM, bare / "claude-select")
+    result = subprocess.run([str(bare / "claude-select"), "--sync"], env=sandbox.env, capture_output=True,
+                            text=True, timeout=10)
+    assert result.returncode == 0, result.stderr
+    (record,) = sandbox.take_records()
+    assert record["pythonpath"] == "<unset>"
 
 
 def test_launcher_falls_back_to_python3_on_path_without_mp_python(sandbox: Sandbox) -> None:
@@ -828,6 +879,33 @@ def test_conf_hot_reload_updates_paths_from_current_file(sandbox: Sandbox) -> No
     assert server.tmux("source-file", str(new_conf)).stdout == ""
     assert server.out("show-options", "-gv", "@mcfg_select") == str(new_dir / "claude-select")
     assert server.out("show-environment", "-g", "MP_TMUX_DIR") == f"MP_TMUX_DIR={new_dir}"
+
+
+@needs_tmux
+def test_conf_and_native_fragment_loaded_through_asset_link_record_link_paths(sandbox: Sandbox) -> None:
+    site, link = _versioned_install(sandbox.root)
+    server = sandbox.start(link / "tmux.conf", cfgcheck=True)
+    assert server.tmux("source-file", str(link / "tmux-native-selection.conf")).stdout == ""
+    recorded = {
+        "@mcfg_select": server.out("show-options", "-gv", "@mcfg_select"),
+        "MP_TMUX_DIR": server.out("show-environment", "-g", "MP_TMUX_DIR").partition("=")[2],
+        "@cs_web_selection_clear": server.out("show-options", "-sv", "@cs_web_selection_clear"),
+        "@cs_web_selection_forget": server.out("show-options", "-sv", "@cs_web_selection_forget"),
+    }
+    assert recorded == {
+        "@mcfg_select": str(link / "claude-select"),
+        "MP_TMUX_DIR": str(link),
+        "@cs_web_selection_clear": str(link / "tmux-native-selection-clear.conf"),
+        "@cs_web_selection_forget": str(link / "tmux-native-selection-forget.conf"),
+    }
+    assert not any("cpython-" in value for value in recorded.values())
+
+    # Negative control: loading the same files through the versioned path records the versioned path.
+    versioned = site / "mpclaude" / "assets"
+    assert server.tmux("source-file", str(versioned / "tmux.conf")).stdout == ""
+    assert server.tmux("source-file", str(versioned / "tmux-native-selection.conf")).stdout == ""
+    assert "cpython-3.99.0-test" in server.out("show-options", "-gv", "@mcfg_select")
+    assert "cpython-3.99.0-test" in server.out("show-options", "-sv", "@cs_web_selection_clear")
 
 
 @needs_tmux

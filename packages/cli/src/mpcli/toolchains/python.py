@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 import hashlib
 import importlib.metadata as importlib_metadata
 import json
@@ -11,6 +11,7 @@ from pathlib import Path
 import platform
 import re
 import shutil
+import sys
 import tempfile
 from typing import Any
 from urllib.parse import unquote, urlparse
@@ -20,15 +21,18 @@ from packaging.utils import canonicalize_name
 from packaging.version import InvalidVersion, Version
 
 from mpcore.fs import write_file_locked
+from mpcore.process import LSOF, parse_text_files, text_files_argv
+from mpcore.paths import ASSETS_ENTRY_POINT_GROUP, assets_root, package_assets_dir, stable_path
 from mpcli.machine import MachineConfigError, MachineContext, machine_context, read_text_list
 from mpcli.phases import PhaseResult
-from mpcli.runner import Runner, describe_failure, succeeded
+from mpcli.runner import CAPTURE_LIMIT_BYTES, Runner, describe_failure, succeeded
 from mpcli.toolchains import ToolchainError, ensure_formula, find_tool, replace_symlink
 
 REQUIREMENTS_FILE = "python-requirements.txt"
 OVERRIDES_FILE = "python-overrides.txt"
 CHECKS_FILE = "python-import-checks.txt"
 CONSOLE_MANIFEST = "python-console-scripts.txt"
+ASSET_MANIFEST = "python-asset-links.txt"
 DIRECT_URL_STATE = "python-direct-urls.json"
 HOMEBREW_SRC_ENV = "MACTRL_HOMEBREW_SRC"
 _FINGERPRINT_SKIP_DIRS = frozenset({
@@ -54,6 +58,18 @@ _DIST_SCRIPT = (
     "import importlib.metadata as m, json; "
     "print(json.dumps([{'name': (d.metadata.get('Name') or '').strip(), "
     "'requires': list(d.requires or ())} for d in m.distributions() if (d.metadata.get('Name') or '').strip()]))"
+)
+# Runs inside the target interpreter: `find_spec` on a top-level name locates the package without importing it.
+_ASSETS_SCRIPT = (
+    "import importlib.metadata as m, importlib.util as u, json, os\n"
+    "found = {}\n"
+    f"for ep in m.entry_points(group={ASSETS_ENTRY_POINT_GROUP!r}):\n"
+    "    name = ep.value.strip()\n"
+    "    spec = u.find_spec(name) if name.isidentifier() else None\n"
+    "    locations = (spec and spec.submodule_search_locations) or ()\n"
+    "    dirs = [os.path.join(p, 'assets') for p in locations]\n"
+    "    found.setdefault(name, next((d for d in dirs if os.path.isdir(d)), dirs[0] if dirs else None))\n"
+    "print(json.dumps(sorted(found.items())))\n"
 )
 
 
@@ -219,8 +235,7 @@ def link_console_scripts(
     dirs = _search_dirs_for(search_dirs)
     normalized_retired = _normalize_retired_roots(retired_roots)
     previous = set(read_text_list(manifest, required=False))
-    linked: list[str] = []
-    removed: list[str] = []
+    desired: dict[str, Path] = {}
     if managed_bin.is_dir():
         for entry in sorted(managed_bin.iterdir()):
             if not entry.is_file() or not os.access(entry, os.X_OK):
@@ -239,20 +254,97 @@ def link_console_scripts(
                     continue
             if _is_shadowed(name, dirs, user_bin=user_bin, uv_root=root, retired_roots=normalized_retired):
                 continue
-            if not dry_run:
-                replace_symlink(entry, dest)
-            linked.append(name)
-    for name in sorted(previous - set(linked)):
-        if _INTERPRETER_LINK.fullmatch(name):
-            continue
-        dest = user_bin / name
-        if dest.is_symlink() and _is_under(os.readlink(dest), root):
+            desired[name] = entry
+
+    def removable(name: str, dest: Path) -> bool:
+        return not _INTERPRETER_LINK.fullmatch(name) and dest.is_symlink() and _is_under(os.readlink(dest), root)
+
+    _, removed = _sync_link_farm(desired, user_bin, manifest, previous, removable=removable, dry_run=dry_run)
+    return list(desired), removed
+
+
+def _sync_link_farm(
+    desired: Mapping[str, Path], link_dir: Path, manifest: Path, previous: Iterable[str], *,
+    removable: Callable[[str, Path], bool], dry_run: bool,
+) -> tuple[list[str], list[str]]:
+    """Reconcile a manifest-owned symlink farm and return `(changed, removed)`.
+
+    Atomically points `link_dir/<name>` at each desired target, unlinks previously owned names
+    that are no longer desired when `removable(name, path)` accepts them, and records the desired
+    names as the new manifest. A dry run reports the same plan without touching the filesystem.
+    """
+    changed: list[str] = []
+    for name, target in desired.items():
+        dest = link_dir / name
+        if dry_run:
+            if not (dest.is_symlink() and os.readlink(dest) == str(target)):
+                changed.append(name)
+        elif replace_symlink(target, dest):
+            changed.append(name)
+    removed: list[str] = []
+    for name in sorted(set(previous) - set(desired)):
+        dest = link_dir / name
+        if removable(name, dest):
             if not dry_run:
                 dest.unlink(missing_ok=True)
             removed.append(name)
     if not dry_run:
-        write_file_locked(manifest, ("\n".join(linked) + ("\n" if linked else "")).encode("utf-8"))
-    return linked, removed
+        write_file_locked(manifest, ("\n".join(desired) + ("\n" if desired else "")).encode("utf-8"))
+    return changed, removed
+
+
+def discover_package_assets(ctx: MachineContext, python: Path) -> dict[str, Path | None]:
+    """Map each package declared under the `mactrl.assets` entry-point group to its `assets` dir.
+
+    Runs one isolated (`-I`) subprocess of `python`, so the answer describes that interpreter's
+    site-packages; packages are located with `find_spec`, never imported. A declared package that
+    cannot be located maps to None. Raises ToolchainError when the probe fails or prints anything
+    but the expected JSON list of `[package, directory-or-null]` pairs.
+    """
+    raw = _run_checked(ctx, [str(python), "-I", "-c", _ASSETS_SCRIPT], capture=True)
+    try:
+        listing = json.loads(raw)
+    except ValueError as exc:
+        raise ToolchainError(f"Asset discovery in {python} printed invalid JSON: {exc}") from exc
+    if not isinstance(listing, list) or not all(
+        isinstance(row, list) and len(row) == 2 and isinstance(row[0], str)
+        and (row[1] is None or isinstance(row[1], str))
+        for row in listing
+    ):
+        raise ToolchainError(f"Asset discovery in {python} printed an unexpected JSON shape.")
+    return {name: Path(directory) if directory else None for name, directory in listing}
+
+
+def link_package_assets(
+    assets: Mapping[str, Path | None], root: Path, manifest: Path, *, dry_run: bool = False,
+) -> tuple[list[str], list[str], list[str]]:
+    """Point `<root>/<package>` at the stable spelling of each existing package asset directory.
+
+    Links the manifest owned but that are no longer declared (or whose package lost its asset
+    directory) are removed; anything at a link path that is not a symlink is never replaced or
+    deleted. Returns `(changed, removed, problems)`: names created or re-pointed, names unlinked,
+    and human-readable reasons for declared packages that were skipped.
+    """
+    previous = read_text_list(manifest, required=False)
+    desired: dict[str, Path] = {}
+    problems: list[str] = []
+    for name, directory in sorted(assets.items()):
+        try:
+            dest = package_assets_dir(name, explicit=root)
+        except ValueError as exc:
+            problems.append(f"skipped asset package {name!r}: {exc}")
+            continue
+        if directory is None or not directory.is_dir():
+            problems.append(f"skipped asset package {name}: no assets directory in the target interpreter")
+            continue
+        if dest.exists() and not dest.is_symlink():
+            problems.append(f"left {dest} unchanged: it is not a symlink")
+            continue
+        desired[name] = stable_path(directory)
+    changed, removed = _sync_link_farm(
+        desired, root, manifest, previous, removable=lambda _name, dest: dest.is_symlink(), dry_run=dry_run,
+    )
+    return changed, removed, problems
 
 
 def _resolve_python_files(
@@ -612,46 +704,48 @@ def _active_python_version(local_bin: Path, uv_python_dir: Path) -> Version | No
     return parse_stable_cpython(rel.parts[0]) if rel.parts else None
 
 
-def _live_python_versions(ctx: MachineContext, uv_python_dir: Path) -> set[Version]:
-    """Concrete stable CPython versions under uv_python_dir referenced by live user processes."""
-    roots = {str(uv_python_dir)}
-    try:
-        roots.add(os.path.realpath(uv_python_dir))
-    except OSError:
-        pass
+def _versions_referenced(texts: Iterable[str], roots: Iterable[str]) -> set[Version]:
+    """Stable CPython versions named by any `<root>/cpython-<ver>-...` occurrence in texts."""
+    prefixes = {root.rstrip("/") + "/" for root in roots}
     found: set[Version] = set()
-    # Always protect the interpreter executing this process itself if it lives under uv_python_dir.
-    import sys
-
-    for self_path in (sys.executable, sys.prefix):
-        if not self_path:
-            continue
-        try:
-            resolved = os.path.realpath(self_path)
-        except OSError:
-            resolved = self_path
-        for root in roots:
-            prefix = root.rstrip("/") + "/"
-            if resolved.startswith(prefix):
-                head = resolved[len(prefix):].split("/", 1)[0]
+    for text in texts:
+        for prefix in prefixes:
+            idx = text.find(prefix)
+            while idx != -1:
+                head = (text[idx + len(prefix):].split("/", 1)[0].split() or [""])[0]
                 parsed = parse_stable_cpython(head)
                 if parsed is not None:
                     found.add(parsed)
-    result = ctx.runner(["/bin/ps", "-xo", "command="], capture=True, timeout=15)
-    if succeeded(result):
-        text = result.stdout.decode("utf-8", errors="replace")
-        for line in text.splitlines():
-            for root in roots:
-                prefix = root.rstrip("/") + "/"
-                idx = line.find(prefix)
-                while idx != -1:
-                    rest = line[idx + len(prefix):]
-                    head = rest.split("/", 1)[0].split(None, 1)[0]
-                    parsed = parse_stable_cpython(head)
-                    if parsed is not None:
-                        found.add(parsed)
-                    idx = line.find(prefix, idx + len(prefix))
+                idx = text.find(prefix, idx + len(prefix))
     return found
+
+
+def _live_python_versions(ctx: MachineContext, uv_python_dir: Path) -> set[Version]:
+    """Stable CPython versions under uv_python_dir still in use by this or any live user process.
+
+    A version is in use when this interpreter runs from it, when a command line names it
+    (`ps`), or when a process maps a file from it as executable text (`lsof -d txt`: the
+    interpreter image and loaded extension modules). The `lsof` view catches processes started
+    through the stable `~/.local/bin/python3` link, whose command line hides the versioned
+    interpreter. Raises ToolchainError when either listing is unavailable or `lsof` does not
+    list this process, so callers keep every version instead of acting on an unknown answer.
+    """
+    roots = {str(uv_python_dir), os.path.realpath(uv_python_dir)}
+    texts = [os.path.realpath(path) for path in (sys.executable, sys.prefix) if path]
+    ps = ctx.runner(["/bin/ps", "-xo", "command="], capture=True, timeout=15)
+    if not succeeded(ps):
+        raise ToolchainError(describe_failure(ps))
+    texts += ps.stdout.decode("utf-8", errors="replace").splitlines()
+    lsof = ctx.runner(text_files_argv(uid=os.getuid()), capture=True, timeout=30)
+    if not succeeded(lsof):
+        raise ToolchainError(describe_failure(lsof))
+    if len(lsof.stdout) >= CAPTURE_LIMIT_BYTES:
+        raise ToolchainError("`lsof -d txt` output reached the capture limit; its view of user processes is incomplete")
+    files = parse_text_files(lsof.stdout)
+    if os.getpid() not in files:
+        raise ToolchainError("`lsof -d txt` did not list this process; its view of user processes is incomplete")
+    texts += [path for entries in files.values() for path, _inode in entries]
+    return _versions_referenced(texts, roots)
 
 
 def _is_offline(profile: Any, offline: bool | None) -> bool:
@@ -734,7 +828,8 @@ def run_phase(
     offline: bool | None = None,
     prune_cache: bool = False,
 ) -> PhaseResult:
-    """Roll CPython (downgrade-guarded), compile with overrides (user + plugins), exact-sync, verify, link, prune."""
+    """Roll CPython (downgrade-guarded), compile with overrides (user + plugins), exact-sync, verify, link the
+    interpreter, console scripts and package assets, then prune older versions no longer in use."""
     from mpcli.plugins import (
         clear_pending_pruned_ownership,
         merge_python_checks,
@@ -791,12 +886,14 @@ def run_phase(
         req_label = req_file.name if req_file is not None else "plugins"
         ov_label = overrides_file.name if overrides_file is not None else "plugin-overrides"
         plugin_note = f" + {len(plugin_reqs)} plugin req(s)" if (req_file is not None and plugin_reqs) else ""
+        links_root = assets_root(home=ctx.home)
         if not offline_mode:
             actions.append(f"uv python install {version}")
         actions += [
             f"uv pip compile {req_label}{plugin_note} with {ov_label} and exact-sync",
             f"run {len(effective_checks)} import check(s)",
             f"link ~/.local/bin/python{{,3}} to {version}",
+            f"link package asset dirs ({ASSETS_ENTRY_POINT_GROUP}) under {links_root}",
         ]
         old_versions = [v for v in installed if v < latest]
         deferred_old = {previous_active} if switching_version and previous_active is not None else set()
@@ -888,15 +985,40 @@ def run_phase(
         )
         actions += [f"relink {name} (retired legacy link)" for name in takeovers]
         actions.append(f"linked {len(linked)} console script(s)" + (f", removed {len(removed)}" if removed else ""))
+        # Consumers may still record paths inside an older interpreter until its asset links are re-pointed,
+        # so an unknown asset state or live-process view keeps every older version for this run.
+        hold_reason: str | None = None
+        try:
+            declared_assets = discover_package_assets(ctx, target)
+        except ToolchainError as exc:
+            hold_reason = f"package asset discovery failed ({exc})"
+            warnings.append(f"{hold_reason}; asset links left unchanged")
+        else:
+            changed_assets, pruned_assets, asset_problems = link_package_assets(
+                declared_assets, links_root, ctx.state_dir / ASSET_MANIFEST,
+            )
+            actions.append(
+                f"updated {len(changed_assets)} package asset link(s)"
+                + (f", removed {len(pruned_assets)}" if pruned_assets else "")
+            )
+            warnings += asset_problems
         # Never uninstall the version switched away from in this sync (before restart-stale) or any version
         # still referenced by a live process (tmux, MCP servers, LaunchAgents).
         if old_versions:
-            live_versions = _live_python_versions(ctx, uv_python_dir)
+            live_versions: set[Version] = set()
+            if hold_reason is None:
+                try:
+                    live_versions = _live_python_versions(ctx, uv_python_dir)
+                except ToolchainError as exc:
+                    hold_reason = f"live-process scan failed ({exc})"
             for old_v in old_versions:
                 if old_v in deferred_old:
                     warnings.append(
                         f"deferred uninstall of previous CPython {old_v} until after restart-stale completes"
                     )
+                    continue
+                if hold_reason is not None:
+                    warnings.append(f"kept CPython {old_v}: {hold_reason}")
                     continue
                 if old_v in live_versions:
                     warnings.append(f"kept CPython {old_v}: still referenced by live process(es)")

@@ -50,6 +50,19 @@ def code_identity(entry: Sequence[str]) -> tuple[str, float]:
     return os.path.realpath(entry[0]), _newest_code_mtime()
 
 
+def entry_starts(entry: Sequence[str]) -> bool:
+    """The command ``entry`` answers ``--help`` with exit 0 in time: safe to re-execute into.
+
+    A half-written edit or a broken install fails this check, so a long-lived process
+    keeps the code that runs instead of replacing itself with code that cannot start.
+    """
+    try:
+        check = run_argv([*entry, "--help"], timeout=_SELF_CHECK_S)
+    except (OSError, ValueError):
+        return False
+    return not check.timed_out and check.returncode == 0
+
+
 def source_changed(entry: Sequence[str], loaded: tuple[str, float]) -> bool:
     """The installed entry or this package's code is newer than the running process, and it starts.
 
@@ -59,8 +72,7 @@ def source_changed(entry: Sequence[str], loaded: tuple[str, float]) -> bool:
     path, mtime = code_identity(entry)
     if path == loaded[0] and mtime <= LOADED_AT:
         return False
-    check = run_argv([*entry, "--help"], timeout=_SELF_CHECK_S)
-    return not check.timed_out and check.returncode == 0
+    return entry_starts(entry)
 
 
 def client_left_session(controller: Any, pid: int) -> bool:

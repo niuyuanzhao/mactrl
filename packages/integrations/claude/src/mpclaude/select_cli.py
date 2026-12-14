@@ -12,6 +12,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from mpcore.paths import stable_python
 from mpcore.process import ProcessResult, run_argv
 from mpcore.tmux import TmuxTarget
 
@@ -26,7 +27,7 @@ from .select_rows import (
     render_running, render_sessions, render_static, render_tool_data,
 )
 from .select_watch import (
-    run_watch, runtime_dir, server_watcher_alive, start_local_watcher, sync_once, sync_tick,
+    InterpreterFollow, run_watch, runtime_dir, server_watcher_alive, start_local_watcher, sync_once, sync_tick,
 )
 from .titles import TitleResolver
 from .tui_strings import ui
@@ -128,7 +129,8 @@ def _cmd_action(inv: Invocation) -> int:
 
 
 def _cmd_watch(inv: Invocation) -> int:
-    return run_watch(inv.ctx, inv.arg(0), root=runtime_dir(inv.env), tick=sync_tick(inv.ctx))
+    return run_watch(inv.ctx, inv.arg(0), root=runtime_dir(inv.env), tick=sync_tick(inv.ctx),
+                     follow=InterpreterFollow())
 
 
 def _cmd_popup(inv: Invocation) -> int:
@@ -363,7 +365,7 @@ def main(
     args = list(sys.argv[1:] if argv is None else argv)
     environ = os.environ if env is None else env
     web = WebClientEnv.take_from(environ)
-    environ.setdefault("MP_PYTHON", sys.executable)
+    environ.setdefault("MP_PYTHON", stable_python())
     try:
         ctx = SelectContext.from_env(environ, runner=runner)  # type: ignore[arg-type]
     except ValueError as exc:

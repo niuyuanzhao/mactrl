@@ -16,8 +16,8 @@ from typing import Any
 
 from lxml import etree
 
-import mpcore
 from mpcore.fs import strip_quarantine, write_file_locked
+from mpcore.paths import stable_python
 from mpcore.plugin_manifest import build_wrapper_manifest
 from mpcore.process import ProcessResult, run_argv
 from mpcore.resource import ResourceSpec, SnapshotLoader
@@ -32,12 +32,7 @@ _CODECS = {".yaml": "yaml", ".yml": "yaml", ".json": "json", ".toml": "toml"}
 _Runner = Callable[..., ProcessResult]
 
 
-from ._paths import (
-    _is_uv_python_site_packages,
-    _stable_path,
-    _standalone_import_roots_for,
-    _uv_python_prefix_index,
-)
+from ._paths import _standalone_import_roots_for
 
 
 def _standalone_import_roots() -> list[str]:
@@ -376,7 +371,7 @@ def main(argv: Sequence[str] | None = None, *, runner: _Runner = run_argv) -> in
         managed_py = (args.managed_python
                       or Path(cfg.get("managed_python", str(home / ".local" / "bin" / "python3"))).expanduser())
         platform_py = (args.platform_python
-                       or Path(cfg.get("platform_python", str(_stable_path(Path(sys.executable))))).expanduser())
+                       or Path(cfg.get("platform_python", stable_python())).expanduser())
         lib_path = args.library_path or str(cfg.get("library_path", str(prefix / "lib")))
         cli = args.cli if args.cli is not None else cfg.get("cli", shutil.which("inkscape"))
         caskroom_val = args.caskroom or (Path(cfg["caskroom"]).expanduser() if "caskroom" in cfg

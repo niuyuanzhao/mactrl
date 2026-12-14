@@ -13,7 +13,15 @@ import pytest
 from mpcore.launchd import LaunchdAdapter, ServiceSpec, render_plist_bytes
 
 from mphost.phase import run_stale_phase
-from mphost.restart_stale import StaleItem, plan_stale, restart_item, running_executable, stale_executable
+from mphost.restart_stale import (
+    StaleItem,
+    configured_program,
+    plan_stale,
+    restart_item,
+    run_stale_restart,
+    running_executable,
+    stale_executable,
+)
 from mphost.settings import AnchorAppSettings, HostSettings
 from mphost_fakes import FakeLaunchctl, result
 
@@ -71,7 +79,8 @@ STALE = {11, 21, 31, 40, 60}
 
 def test_plan_chooses_the_safe_restart_for_each_service() -> None:
     todo = plan_stale(SPECS, anchors={ANCHOR}, pid_of=lambda s: PIDS.get(s.label), children=lambda p: KIDS.get(p, []),
-                      command=lambda p: COMMANDS.get(p, ""), stale=lambda p: f"/gone/{p}" if p in STALE else None)
+                      command=lambda p: COMMANDS.get(p, ""),
+                      stale=lambda p, program: f"/gone/{p}" if p in STALE else None)
     by_label = {item.label: item.action for item in todo}
     assert by_label == {"org.example.web": "sighup", "org.example.tmux": "manual",
                         "org.example.helper": "kickstart", "org.example.daemon": "privileged"}
@@ -242,8 +251,8 @@ def test_stale_phase_discovers_and_restarts_plugin_managed_launchagents(tmp_path
     assert not any("symlinked" in " ".join(call) for call in fake.calls)
 
 
-def test_plan_and_run_stale_defer_caller_workspace_and_mark_pre_execve_tmux_manual(tmp_path: Path) -> None:
-    """D-10: pre-execve python3 -m mpclaude.tmux_server is manual, and caller ancestor workspace is deferred."""
+def test_plan_and_run_stale_defer_caller_workspace_and_restart_pre_execve_tmux_launcher(tmp_path: Path) -> None:
+    """Caller ancestor workspace is deferred; a tmux_server launcher still running Python is SIGHUP-restarted."""
     workspace_spec = _spec("org.macos-platform.workspace", ANCHOR, "--", "/py", "-m", "mpworkspace",
                            plist_dir=str(tmp_path))
     tmux_spec = _spec("org.macos-platform.tmux", ANCHOR, "--", "/py", "-m", "mpclaude.tmux_server",
@@ -263,7 +272,8 @@ def test_plan_and_run_stale_defer_caller_workspace_and_mark_pre_execve_tmux_manu
         201: "/old/python3 -m mpclaude.tmux_server --socket=claude",
         301: "/old/python3 -m lanproxy",
     }
-    fake.on_start = lambda target: kids.update({300: [302]}) if "lanproxy" in target else None
+    replacements = {"gui/501/org.macos-platform.lanproxy": (300, 302), "gui/501/org.macos-platform.tmux": (200, 202)}
+    fake.on_start = lambda target: kids.update({replacements[target][0]: [replacements[target][1]]})
     me = os.getpid()
 
     def runner(argv):
@@ -296,10 +306,167 @@ def test_plan_and_run_stale_defer_caller_workspace_and_mark_pre_execve_tmux_manu
     )
     assert report.ok
     assert any("deferred: would kill caller (org.macos-platform.workspace" in n for n in report.notes)
-    assert any("org.macos-platform.tmux: tmux server pid 201" in n for n in report.notes)
+    assert "restarted org.macos-platform.tmux: pid 201 -> 202" in report.notes
     assert "restarted org.macos-platform.lanproxy: pid 301 -> 302" in report.notes
     signaled = [c[-1] for c in fake.calls if c[1] == "kill"]
-    assert signaled == ["gui/501/org.macos-platform.lanproxy"]
+    assert signaled == ["gui/501/org.macos-platform.tmux", "gui/501/org.macos-platform.lanproxy"]
 
 
+def test_configured_program_is_the_absolute_argv0_the_job_launches() -> None:
+    anchors = {ANCHOR}
+    assert configured_program(_spec("a", ANCHOR, "--", "/py", "-m", "svc"), anchors) == "/py"
+    assert configured_program(_spec("a", ANCHOR, "--pre", "true", "--", "/py", "x"), anchors) == "/py"
+    assert configured_program(_spec("a", ANCHOR), anchors) is None
+    assert configured_program(_spec("a", ANCHOR, "--", "python3", "x"), anchors) is None
+    assert configured_program(_spec("p", "/rt/helper", "fg"), anchors) == "/rt/helper"
+    assert configured_program(_spec("p", "/rt/helper", program="/rt/helper"), anchors) == "/rt/helper"
+    assert configured_program(_spec("p", "keygen-wrapper", program="/usr/libexec/keygen-wrapper"), anchors) is None
+    assert configured_program(_spec("p", "python3", "-m", "x"), anchors) is None
 
+
+def _interpreter_tree(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """Two versioned interpreter files and a version-agnostic link naming the first."""
+    old = tmp_path / "uv" / "cpython-3.15.2" / "bin" / "python3.15"
+    new = tmp_path / "uv" / "cpython-3.15.3" / "bin" / "python3.15"
+    for path in (old, new):
+        path.parent.mkdir(parents=True)
+        path.write_bytes(path.parent.parent.name.encode())
+        path.chmod(0o755)
+    link = tmp_path / "bin" / "python3"
+    link.parent.mkdir()
+    link.symlink_to(old)
+    return old, new, link
+
+
+def _repoint(link: Path, target: Path) -> None:
+    staged = link.with_name(link.name + ".staged")
+    staged.symlink_to(target)
+    os.replace(staged, link)
+
+
+def test_stale_executable_flags_a_retargeted_link_only_while_the_process_runs_as_it(tmp_path: Path) -> None:
+    old, new, link = _interpreter_tree(tmp_path)
+
+    def exe(pid: int) -> tuple[str, int]:
+        return str(old), old.stat().st_ino
+
+    def as_link(pid: int) -> str:
+        return f"{link} -m svc"
+
+    assert stale_executable(7, exe, program=str(link), command=as_link) is None
+    _repoint(link, new)
+    assert stale_executable(7, exe, program=str(link), command=as_link) == str(old)
+    # Without the configured program only the gone/replaced criterion applies.
+    assert stale_executable(7, exe, command=as_link) is None
+    # argv[0] no longer names the program: the process exec'd something else (a tmux server,
+    # a shell `exec`, a shebang or framework interpreter), so the link says nothing about it.
+    assert stale_executable(7, exe, program=str(link), command=lambda pid: f"{old} -m svc") is None
+    assert stale_executable(7, exe, program=str(link), command=lambda pid: "/opt/homebrew/bin/tmux -L x -D") is None
+    # A dangling configured program has nothing newer to run.
+    _repoint(link, tmp_path / "missing")
+    assert stale_executable(7, exe, program=str(link), command=as_link) is None
+    # The gone criterion is unchanged when a program is given.
+    old.unlink()
+    assert stale_executable(7, lambda pid: (str(old), 1), program=str(link), command=as_link) == str(old)
+
+
+def test_run_stale_restart_restarts_services_whose_program_link_was_retargeted(tmp_path: Path) -> None:
+    old, new, link = _interpreter_tree(tmp_path)
+    anchored = _spec("org.example.web", ANCHOR, "--", str(link), "-m", "web")
+    plain = _spec("org.example.agent", str(link), "-m", "agent")
+    daemon = _spec("org.example.daemon", str(link), "-m", "daemon", domain="system")
+    agents = tmp_path / "agents"
+    agents.mkdir()
+    for spec in (anchored, plain):
+        (agents / f"{spec.label}.plist").write_bytes(render_plist_bytes(spec))
+    fake = FakeLaunchctl()
+    fake.jobs["gui/501/org.example.web"] = 10
+    fake.jobs["gui/501/org.example.agent"] = 20
+    system_fake = FakeLaunchctl("system")
+    system_fake.jobs["system/org.example.daemon"] = 60
+    kids = {10: [11]}
+    images = {11: old, 20: old, 60: old}
+    commands = {11: f"{link} -m web", 20: f"{link} -m agent", 60: f"{link} -m daemon"}
+
+    def runner(argv):
+        if argv[0] == "/bin/launchctl":
+            return fake(argv)
+        if argv[0] == "/usr/bin/pgrep":
+            return result(argv, stdout="\n".join(str(pid) for pid in kids.get(int(argv[2]), [])).encode())
+        if argv[0] == "/bin/ps":
+            return result(argv, stdout=commands.get(int(argv[-1]), "").encode())
+        if argv[0] == "/usr/sbin/lsof":
+            pid = int(argv[3])
+            image = images.get(pid)
+            return result(argv, stdout=f"p{pid}\ni{image.stat().st_ino}\nn{image}\n".encode() if image else b"")
+        raise AssertionError(argv)
+
+    def relaunch_with(image: Path):
+        def on_start(target: str) -> None:
+            if target.endswith("web"):
+                kids[10] = [12]
+                images[12], commands[12] = image, f"{link} -m web"
+            else:
+                images[fake.jobs[target]], commands[fake.jobs[target]] = image, f"{link} -m agent"
+        return on_start
+
+    now = [0.0]
+
+    def tick(seconds: float) -> None:
+        now[0] += seconds
+
+    adapter = LaunchdAdapter(agents, runner=runner, uid=501, anchor_executables=[ANCHOR], sleep=lambda s: None)
+    system_adapter = LaunchdAdapter(tmp_path / "daemons", runner=system_fake, domain="system")
+    common = dict(anchors={ANCHOR}, caller_pids={os.getpid()}, wait=3, runner=runner, sleep=tick,
+                  clock=lambda: now[0])
+
+    unchanged = run_stale_restart([anchored, plain], adapter=adapter, check_only=True, **common)
+    unchanged_system = run_stale_restart([daemon], adapter=system_adapter, check_only=True, **common)
+    assert not (unchanged.pending or unchanged.manual or unchanged.failed or unchanged_system.privileged)
+
+    _repoint(link, new)
+    planned = run_stale_restart([anchored, plain], adapter=adapter, check_only=True, **common)
+    assert {(i.label, i.pid, i.exe, i.action) for i in planned.pending} == {
+        ("org.example.web", 11, str(old), "sighup"),
+        ("org.example.agent", 20, str(old), "kickstart"),
+    }
+    planned_system = run_stale_restart([daemon], adapter=system_adapter, check_only=True, **common)
+    assert planned_system.privileged == ["/usr/bin/sudo /bin/launchctl kickstart -k system/org.example.daemon"]
+    assert not any(call[1] in ("kill", "kickstart") for call in fake.calls + system_fake.calls)
+
+    # Negative control: a replacement that still runs the old interpreter is not a restart.
+    fake.on_start = relaunch_with(old)
+    stuck = run_stale_restart([anchored, plain], adapter=adapter, check_only=False, **common)
+    assert {item.label for item in stuck.failed} == {"org.example.web", "org.example.agent"} and not stuck.restarted
+
+    kids[10] = [11]
+    fake.jobs["gui/501/org.example.agent"] = 20
+    fake.on_start = relaunch_with(link.resolve())
+    done = run_stale_restart([anchored, plain], adapter=adapter, check_only=False, **common)
+    assert done.ok and sorted(done.restarted) == [("org.example.agent", 20, fake.next_pid), ("org.example.web", 11, 12)]
+    assert ["/bin/launchctl", "kill", "SIGHUP", "gui/501/org.example.web"] in fake.calls
+    assert ["/bin/launchctl", "kickstart", "-k", "gui/501/org.example.agent"] in fake.calls
+
+
+def test_tmux_launcher_is_restarted_until_it_execs_tmux() -> None:
+    spec = _spec("org.example.tmux", ANCHOR, "--", "/u/.local/bin/python3", "-m", "mpclaude.tmux_server")
+    waiting = ("/u/.local/share/uv/python/cpython-3.15.2-macos-aarch64-none/bin/python3.15",
+               "/u/.local/bin/python3 -m mpclaude.tmux_server --socket=claude")
+    serving = ("/opt/homebrew/Cellar/tmux/3.5a/bin/tmux", "/opt/homebrew/bin/tmux -L claude -f /etc/tmux.conf -D")
+    programs: list[str | None] = []
+
+    def plan(image: str, cmdline: str, **extra) -> list[tuple[str, str]]:
+        def stale(pid: int, program: str | None) -> str:
+            programs.append(program)
+            return image
+        todo = plan_stale([spec], anchors={ANCHOR}, pid_of=lambda s: 30, children=lambda p: [31],
+                          command=lambda p: cmdline, stale=stale, **extra)
+        return [(item.action, item.exe) for item in todo]
+
+    assert plan(*waiting) == [("sighup", waiting[0])]
+    assert plan(*serving) == [("manual", serving[0])]
+    # The running image decides even when argv[0] does not name tmux.
+    assert plan(serving[0], "tmux: server (/private/tmp/tmux-501/claude)") == [("manual", serving[0])]
+    # An explicitly manual label stays manual whatever the process runs.
+    assert plan(*waiting, manual_labels={"org.example.tmux"}) == [("manual", waiting[0])]
+    assert set(programs) == {"/u/.local/bin/python3"}

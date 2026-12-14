@@ -2,10 +2,13 @@
 # claude-select launcher used by tmux.conf bindings, hooks, and the watcher.
 # Runs `python -m mpclaude` with every argument passed through unchanged.
 # The package root is derived from this file's location
-# (assets -> mpclaude -> package root), so the launcher works from a source
-# checkout and from an installed libexec tree alike. mpclaude.tmux_server
-# exports MP_PYTHON (its own interpreter) into the tmux server environment;
-# python3 from PATH is the fallback.
+# (assets -> mpclaude -> package root). A source checkout puts that root on
+# PYTHONPATH; an installed package (root is a site-packages directory, also
+# when reached through the version-agnostic asset link) is already importable
+# by its interpreter and exports nothing, so no descendant process is pinned
+# to a versioned interpreter directory. mpclaude.tmux_server exports MP_PYTHON
+# (the version-agnostic spelling of its interpreter) into the tmux server
+# environment; the platform python and python3 from PATH are the fallbacks.
 set -eu
 
 self=$0
@@ -18,8 +21,15 @@ while [ -L "$self" ]; do
 done
 root=$(cd -P -- "$(dirname -- "$self")/../.." && pwd -P)
 
-PYTHONPATH="$root${PYTHONPATH:+:$PYTHONPATH}"
-export PYTHONPATH
+case $root in
+    */site-packages | */dist-packages) ;;
+    *)
+        if [ -f "$root/mpclaude/__init__.py" ]; then
+            PYTHONPATH="$root${PYTHONPATH:+:$PYTHONPATH}"
+            export PYTHONPATH
+        fi
+        ;;
+esac
 platform_py="${MP_PLATFORM_PYTHON:-${HOME:-}/.local/bin/python3}"
 if [ -n "${MP_PYTHON:-}" ] && [ -x "$MP_PYTHON" ]; then
     py="$MP_PYTHON"

@@ -1,4 +1,8 @@
-"""Single path authority for platform state, cache, config, and Homebrew prefix roots.
+"""Single path authority for platform state, cache, config, Homebrew prefix and asset-link roots.
+
+Paths handed to long-lived consumers are version-agnostic: ``stable_path`` spells installed
+files through links the toolchains re-point on upgrade, and ``package_assets_dir`` names a
+package's assets through ``<assets_root>/<package>`` instead of a versioned interpreter tree.
 
 Precedence for mutable state and cache roots:
     explicit argument > package-specific override env(s) > MACTRL_{STATE,CACHE}_DIR > default.
@@ -17,6 +21,8 @@ from collections.abc import Mapping, Sequence
 import os
 from pathlib import Path
 import platform
+import re
+import sys
 
 APP_NAME = "mactrl"
 STATE_DIR_ENV = "MACTRL_STATE_DIR"
@@ -29,6 +35,12 @@ BREW_PREFIX_ENV_VARS: tuple[str, ...] = (
     "HOMEBREW_PREFIX",
 )
 
+ASSETS_DIR_ENV = "MACTRL_ASSETS_DIR"
+ASSETS_ENTRY_POINT_GROUP = "mactrl.assets"
+
+_DEFAULT_ASSETS_PARTS: tuple[str, ...] = (".local", "share", APP_NAME, "assets")
+_UV_PYTHON_MARKER: tuple[str, ...] = (".local", "share", "uv", "python")
+_PYTHON_EXE_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?$")
 _DEFAULT_STATE_PARTS: tuple[str, ...] = ("Library", "Application Support", APP_NAME)
 _DEFAULT_CACHE_PARTS: tuple[str, ...] = ("Library", "Caches", APP_NAME)
 
@@ -218,20 +230,113 @@ def profile_env_vars(
     return out
 
 
+def assets_root(
+    explicit: Path | str | None = None, *, env: Mapping[str, str] | None = None,
+    home: Path | str | None = None,
+) -> Path:
+    """Resolve the directory of version-agnostic links to installed package asset directories.
+
+    Precedence: ``explicit`` > ``MACTRL_ASSETS_DIR`` > ``~/.local/share/mactrl/assets``.
+    Each entry ``<root>/<package>`` is a symlink the Python toolchain re-points whenever the
+    managed interpreter changes, so paths handed to long-lived consumers (tmux options,
+    pane commands, wrappers) never name a versioned interpreter directory.
+    """
+    return _resolve_root_dir(
+        explicit, env=env, override_envs=(), home=home,
+        env_var=ASSETS_DIR_ENV, default_parts=_DEFAULT_ASSETS_PARTS,
+    )
+
+
+def package_assets_dir(
+    package: str, *, explicit: Path | str | None = None, env: Mapping[str, str] | None = None,
+    home: Path | str | None = None,
+) -> Path:
+    """Return ``<assets_root>/<package>``: the version-agnostic path of one package's assets."""
+    parts = _validate_subpath(package)
+    if len(parts) != 1:
+        raise ValueError(f"Asset package name must be a single path segment: {package!r}")
+    return assets_root(explicit, env=env, home=home) / parts[0]
+
+
+def _uv_python_root_end(parts: tuple[str, ...]) -> int | None:
+    """Index just past ``.local/share/uv/python`` in ``parts``, or None."""
+    width = len(_UV_PYTHON_MARKER)
+    for index in range(len(parts) - width + 1):
+        if parts[index:index + width] == _UV_PYTHON_MARKER:
+            return index + width
+    return None
+
+
+def in_versioned_interpreter(path: Path | str) -> bool:
+    """True when ``path`` lies inside one versioned uv-managed interpreter tree (``.../uv/python/<cpython-X>/...``).
+
+    Such paths disappear when that interpreter is uninstalled, so they must never be recorded for
+    long-lived consumers; use ``stable_path`` or ``package_assets_dir`` instead.
+    """
+    parts = Path(path).parts
+    root_end = _uv_python_root_end(parts)
+    return root_end is not None and len(parts) > root_end + 1
+
+
+def stable_path(path: Path | str) -> Path:
+    """Return the version-agnostic spelling of an installed path, else ``path`` unchanged.
+
+    Any path recorded for a long-lived consumer must survive interpreter and formula upgrades:
+
+    * ``<prefix>/Cellar/<formula>/<version>/<rest>`` -> ``<prefix>/opt/<formula>/<rest>`` when it
+      exists (``brew upgrade`` + ``brew cleanup`` delete versioned Cellar directories);
+    * a uv-managed interpreter executable ``<home>/.local/share/uv/python/<cpython-X>/bin/python*``
+      -> ``<home>/.local/bin/python3`` when that link resolves into the same uv Python root (the
+      platform toolchain re-points it atomically on every interpreter switch).
+    """
+    source = Path(path)
+    parts = source.parts
+    if "Cellar" in parts:
+        index = parts.index("Cellar")
+        if len(parts) > index + 3:
+            candidate = Path(*parts[:index], "opt", parts[index + 1], *parts[index + 3:])
+            if candidate.exists():
+                return candidate
+    root_end = _uv_python_root_end(parts)
+    if (
+        root_end is not None
+        and len(parts) == root_end + 3
+        and parts[root_end + 1] == "bin"
+        and _PYTHON_EXE_RE.fullmatch(parts[root_end + 2])
+    ):
+        link = Path(*parts[:root_end - len(_UV_PYTHON_MARKER)]) / ".local" / "bin" / "python3"
+        uv_root = os.path.realpath(Path(*parts[:root_end])).rstrip("/") + "/"
+        if link.is_symlink() and os.access(link, os.X_OK) and os.path.realpath(link).startswith(uv_root):
+            return link
+    return source
+
+
+def stable_python() -> str:
+    """The running interpreter spelled version-agnostically (see ``stable_path``); empty when unknown."""
+    return str(stable_path(sys.executable)) if sys.executable else ""
+
+
 __all__ = [
     "APP_NAME",
+    "ASSETS_DIR_ENV",
+    "ASSETS_ENTRY_POINT_GROUP",
     "BREW_PREFIX_ENV_VARS",
     "CACHE_DIR_ENV",
     "CONFIG_DIR_ENV",
     "PROFILE_ENV_VARS",
     "STATE_DIR_ENV",
+    "assets_root",
     "brew_prefix",
     "cache_dir",
     "config_dir",
     "default_cache_dir_str",
     "default_state_dir_str",
+    "in_versioned_interpreter",
+    "package_assets_dir",
     "plugin_cache_dir",
     "plugin_state_dir",
     "profile_env_vars",
+    "stable_path",
+    "stable_python",
     "state_dir",
 ]

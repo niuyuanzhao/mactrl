@@ -280,7 +280,7 @@ plugins:
     assert seen_reqs[0].count("shared-py") == 1
     assert "beta-dist>=0.1.0" in seen_reqs[0]
     assert "user-ov<2,>=1" in seen_ovs[0] and "shared-ov<3,>=2" in seen_ovs[0] and "beta-ov<4,>=3" in seen_ovs[0]
-    ran_checks = [argv[2] for argv in fake_py.argvs() if argv[0] == str(target)]
+    ran_checks = [argv[2] for argv in fake_py.argvs() if argv[:2] == [str(target), "-c"]]
     assert ran_checks == ["import json", "import alpha_pkg", "import beta_pkg"]
 
     # CRITICAL INVARIANT: base user files were NEVER mutated!

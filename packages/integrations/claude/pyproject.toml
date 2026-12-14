@@ -30,6 +30,9 @@ mpclaude-explain-hook = "mpclaude.explain_hook:main"
 mpclaude-yolonot-approvals = "mpclaude.yolonot_approvals:main"
 mpclaude-tmux = "mpclaude.tmux_server:main"
 
+[project.entry-points."mactrl.assets"]
+mpclaude = "mpclaude"
+
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
 

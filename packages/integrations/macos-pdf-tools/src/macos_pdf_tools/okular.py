@@ -26,10 +26,9 @@ from typing import Any, Literal
 
 import httpx
 
-import mpcore
 from mpcore.fs import ensure_local, find_app_bundle, read_plist_dict, strip_quarantine, write_file_locked
 from mpcore.http_guard import EgressPolicy, ResolverFn, create_pinned_transport, resolve_egress_url
-from mpcore.paths import state_dir as core_state_dir
+from mpcore.paths import stable_python, state_dir as core_state_dir
 from mpcore.plugin_manifest import build_wrapper_manifest
 from mpcore.process import ProcessResult, run_argv
 
@@ -53,12 +52,7 @@ class InstallError(RuntimeError):
     """An Okular build or launcher could not be resolved, extracted, or swapped in."""
 
 
-from ._paths import (
-    _is_uv_python_site_packages,
-    _stable_path,
-    _standalone_import_roots_for,
-    _uv_python_prefix_index,
-)
+from ._paths import _standalone_import_roots_for
 
 
 def _standalone_import_roots() -> list[str]:
@@ -808,7 +802,7 @@ def _cli_main(
                      help="Destination OkularLauncher.app path.")
     lnc.add_argument("--okular-bin", default=None, help="Absolute path to the Okular binary.")
     lnc.add_argument("--ghostscript", default=None, help="Absolute path to gs (auto-detected if omitted).")
-    lnc.add_argument("--python", default=str(_stable_path(Path(sys.executable))),
+    lnc.add_argument("--python", default=stable_python(),
                      help="Absolute path to Python for the lpr shim.")
     lnc.add_argument("--staging-root", type=Path, default=None, help="Temporary build staging directory.")
     lnc.add_argument("--dry-run", action="store_true", help="Check launcher stamp without compiling.")

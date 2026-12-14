@@ -353,3 +353,139 @@ export function locateFormulas(index, messages, extractor, { accept = acceptKey 
   }
   return kept.sort((a, b) => a.start - b.start);
 }
+
+/**
+ * Split a wrapped inline formula's TeX across its screen segments so each row can render its own
+ * piece in place instead of squeezing the whole formula into one row or blanking the next row.
+ * Returns `[{ seg, tex }, ...]` (one entry per segment; `tex` may be empty for a delimiter-only
+ * edge piece), or null when a line break lands inside a TeX group, `\left..\right`, environment,
+ * control sequence, or between a base and its script/prime.
+ */
+export function splitWrappedTex(index, match) {
+  if (!index?.text || !match || match.item?.display || !Array.isArray(match.segments) || match.segments.length < 2) {
+    return null;
+  }
+  const source = String(match.item.source ?? '');
+  const tex = String(match.item.tex ?? '');
+  const openLen = source.indexOf(tex);
+  if (openLen < 0 || !tex) return null;
+  const closeStart = openLen + tex.length;
+
+  const byRow = new Map(match.segments.map((s) => [s.row, []]));
+  for (const u of match.units ?? []) {
+    const bucket = byRow.get(Math.floor(index.pos[u] / index.cols));
+    if (bucket) bucket.push(u);
+  }
+  const segTexts = match.segments.map((s) => (byRow.get(s.row) ?? []).map((u) => index.text[u]).join(''));
+  if (segTexts.some((t) => !t)) return null;
+
+  const align = (loose) => {
+    let pos = 0;
+    const cuts = [];
+    for (let k = 0; k < segTexts.length; k++) {
+      const want = segTexts[k];
+      for (let j = 0; j < want.length; j++) {
+        const target = want[j];
+        let matched = false;
+        while (pos < source.length) {
+          const ch = source[pos];
+          if (isScreenFiller(ch)) {
+            pos += 1;
+            continue;
+          }
+          if (ch === '\\' && PUNCT_RE.test(source[pos + 1] ?? '') && source[pos + 1] === target) {
+            pos += 2;
+            matched = true;
+            break;
+          }
+          if (ch === target) {
+            pos += 1;
+            matched = true;
+            break;
+          }
+          if (loose && looseDrops(source, pos)) {
+            pos += 1;
+            continue;
+          }
+          return null;
+        }
+        if (!matched) return null;
+      }
+      cuts.push(Math.max(openLen, Math.min(closeStart, pos)));
+    }
+    while (pos < source.length) {
+      if (isScreenFiller(source[pos]) || (loose && looseDrops(source, pos))) pos += 1;
+      else return null;
+    }
+    return cuts;
+  };
+
+  const cuts = align(false) ?? align(true);
+  if (!cuts) return null;
+
+  // Record brace / \left..\right / \begin..\end depth and mark inside-command positions unsplittable.
+  const depths = new Int32Array(tex.length + 1);
+  let brace = 0;
+  let lr = 0;
+  let env = 0;
+  for (let i = 0; i < tex.length;) {
+    depths[i] = brace + lr + env;
+    if (tex[i] === '\\') {
+      const rest = tex.slice(i);
+      const envM = /^\\(begin|end)\s*\{[^}]+\}/.exec(rest);
+      if (envM) {
+        env += envM[1] === 'begin' ? 1 : -1;
+        if (env < 0) return null;
+        for (let k = 1; k < envM[0].length; k++) depths[i + k] = 1;
+        i += envM[0].length;
+        continue;
+      }
+      const lrM = /^\\(left|right)(?![a-zA-Z])/.exec(rest);
+      if (lrM) {
+        lr += lrM[1] === 'left' ? 1 : -1;
+        if (lr < 0) return null;
+        for (let k = 1; k < lrM[0].length; k++) depths[i + k] = 1;
+        i += lrM[0].length;
+        continue;
+      }
+      let len = 2;
+      if (i + 1 < tex.length && /[a-zA-Z]/.test(tex[i + 1])) {
+        while (i + len < tex.length && /[a-zA-Z]/.test(tex[i + len])) len += 1;
+      }
+      for (let k = 1; k < len && i + k < tex.length; k++) depths[i + k] = 1;
+      i += Math.min(len, tex.length - i);
+      continue;
+    }
+    if (tex[i] === '{') brace += 1;
+    else if (tex[i] === '}') {
+      brace -= 1;
+      if (brace < 0) return null;
+    }
+    i += 1;
+  }
+  depths[tex.length] = brace + lr + env;
+  if (brace !== 0 || lr !== 0 || env !== 0) return null;
+
+  const pieces = [];
+  let prev = openLen;
+  for (let k = 0; k < match.segments.length; k++) {
+    const end = k === match.segments.length - 1 ? closeStart : cuts[k];
+    if (end < prev) return null;
+    if (k < match.segments.length - 1 && depths[end - openLen] !== 0) return null;
+    pieces.push({ seg: match.segments[k], tex: source.slice(prev, end).trim() });
+    prev = end;
+  }
+
+  let nonEmpty = 0;
+  for (let k = 0; k < pieces.length; k++) {
+    if (!pieces[k].tex) continue;
+    nonEmpty += 1;
+    if (k > 0 && pieces[k - 1].tex) {
+      const left = pieces[k - 1].tex;
+      const right = pieces[k].tex;
+      if (/^[_^'}]/.test(right)) return null;
+      if (/(?:[_^]|\\(?:not|bigl?|bigr?|Bigl?|Bigr?|biggl?|biggr?|Biggl?|Biggr?))$/.test(left)) return null;
+    }
+  }
+  return nonEmpty > 0 ? pieces : null;
+}

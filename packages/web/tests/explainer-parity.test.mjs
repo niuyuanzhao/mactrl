@@ -830,6 +830,10 @@ test('native remediation_draft proposals render, fold/unfold, snapshot command b
           kind: 'remediation_draft', proposal_id: 'p2', skipped: true, status: 'pending',
           payload: { target_sid: '999988887777', summary: 'Optional cleanup', command: 'cleanup cmd' },
         },
+        {
+          kind: 'remediation_draft', proposal_id: 'p3', status: 'sent', version: 1,
+          payload: { target_sid: 'cd5646130000', summary: 'Already dispatched', command: 'dispatched cmd' },
+        },
       ],
     },
     { id: 'user-held', role: 'user', text: 'Held question' },
@@ -884,16 +888,22 @@ test('native remediation_draft proposals render, fold/unfold, snapshot command b
     assert.doesNotMatch(held.textContent, /legacy held verdict/);
     assert.doesNotMatch(excluded.textContent, /legacy excluded verdict/);
 
-    // Native remediation_draft cards: pending (p1) + skipped/collapsed (p2).
+    // Native remediation_draft cards: pending (p1) + skipped/collapsed (p2) + sent read-only (p3).
     const propTurn = flow.querySelector('[data-ev-id="native-proposals"]');
     const p1Card = propTurn.querySelector('[data-proposal-id="p1"]');
     const p2Card = propTurn.querySelector('[data-proposal-id="p2"]');
-    assert.ok(p1Card && p2Card);
+    const p3Card = propTurn.querySelector('[data-proposal-id="p3"]');
+    assert.ok(p1Card && p2Card && p3Card);
     assert.match(p1Card.textContent, /整改草案 · 待你确认发送 · abcdef12/);
     assert.match(p1Card.textContent, /Fix race in worker/);
     assert.match(p1Card.textContent, /依据：line 42/);
     const ta = p1Card.querySelector('textarea');
     assert.equal(ta.value, 'initial fix cmd');
+    assert.notEqual(ta.readOnly, true);
+    const p3Ta = p3Card.querySelector('textarea.ex-rem-cmd');
+    assert.equal(p3Ta.value, 'dispatched cmd');
+    assert.equal(p3Ta.readOnly, true, 'sent remediation card textarea is read-only');
+    assert.equal(p3Card.querySelector('[data-action="remediation-send"]'), null);
 
     // Skipped card toggles open and unskips via POST /api/explain/remediate/fold.
     const p2Head = p2Card.querySelector('[data-action="remediation-toggle"]');

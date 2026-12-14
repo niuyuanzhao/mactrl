@@ -531,9 +531,12 @@ test('terminal math source: real delimiters only, currency and code ignored, key
   // The screen loses the backslash before ASCII punctuation; the key is what Claude Code shows.
   assert.deepEqual(keyed('The ratio $\\frac{a}{b}$ holds and \\(x\\) too.').map(([, , key]) => key), ['$\\frac{a}{b}$', '(x)']);
   assert.deepEqual(createMathExtractor({}).sourceEntry('$x$').keyed, [], 'no parser, no formulas');
+  // Dense math messages with >64 inline formulas are not truncated at 64.
+  const dense = Array.from({ length: 90 }, (_, i) => `item $x_{${i}} = ${i}$`).join(', ');
+  assert.equal(ex.sourceEntry(dense).keyed.length, 90);
 });
 
-import { acceptKey, locateFormulas, looseForm, screenIndex } from '../terminal/math-locate.js';
+import { acceptKey, locateFormulas, looseForm, screenIndex, splitWrappedTex } from '../terminal/math-locate.js';
 import { createMathOverlay, fitScale, paletteColor, planMatch } from '../terminal/math-overlay.js';
 
 // Real Claude Code 2.1.337 fullscreen screens (80/120 columns) of one crafted answer, plus its
@@ -1113,7 +1116,7 @@ function overlayRig(ctx, { screen, messages, typeset, fetchSources, document: do
   return { overlay, timers, buffer, element, doc, calls, settle, layer, held, nodes, select, write, render, key: () => listeners.key.forEach((fn) => fn()) };
 }
 
-test('terminal math overlay: inline formulas centre in their cells, wrapped ones in their widest piece, on the cell colours', async (t) => {
+test('terminal math overlay: inline formulas centre only when flanked on both sides, left-align at row/cell edges, on the cell colours', async (t) => {
   const ctx = loadVendoredMath();
   if (!ctx) { t.skip('vendor/dist not synced'); return; }
   const message = 'See the pair $a_1 + b_1$ here, long $x_1 + x_2 + x_3$ done.';
@@ -1138,10 +1141,12 @@ test('terminal math overlay: inline formulas centre in their cells, wrapped ones
   // The wrapped formula's short first piece (row 0, cols 36-39) is blanked on its own colours.
   assert.deepEqual(blanks.map((b) => [...coverPos(b), b.style.width, b.style.background]), [['216px', '0px', '24px', '#000']]);
   const bodies = rig.nodes('ws-math-inplace-body');
-  // Natural size is 1.21x the terminal font; a 12 px tall formula in a 13 px row is limited to 13/12, centred in its cells.
-  const rowFit = 'translate(-50%, -50%) scale(1.0833333333333333)';
+  // Natural size is 1.21x the terminal font; a 12 px tall formula in a 13 px row is limited to 13/12.
+  // First formula is flanked by prose on both sides -> centred; second starts row 1 -> left-aligned.
+  const centredFit = 'translate(-50%, -50%) scale(1.0833333333333333)';
+  const leftFit = 'translateY(-50%) scale(1.0833333333333333)';
   assert.deepEqual(bodies.map((b) => [b.style.left, b.style.transformOrigin, b.style.transform]),
-    [['50%', 'center', rowFit], ['50%', 'center', rowFit]]);
+    [['50%', 'center', centredFit], ['0', 'left center', leftFit]]);
   assert.equal(paletteColor(2, { green: '#00ff00' }), '#00ff00');
   assert.equal(paletteColor(9, {}), '#ef2929');
   assert.equal(paletteColor(16), 'rgb(0, 0, 0)');
@@ -1149,6 +1154,137 @@ test('terminal math overlay: inline formulas centre in their cells, wrapped ones
   assert.equal(paletteColor(244), 'rgb(128, 128, 128)');
   assert.equal(paletteColor(256), null);
   rig.overlay.dispose();
+
+  // Table cell boundaries and leading list bullets keep edge formulas left-aligned while flanked ones stay centred.
+  const tblMd = [
+    '| a | b |',
+    '|---|---|',
+    '| label $\\kappa(\\cdot)$ | $\\varepsilon$ |',
+    '| $\\sigma_r$ mid $r$ tail | ($\\alpha_1$) |',
+    '',
+    '- $\\delta_1$ starts and ends $\\delta_2$',
+  ].join('\n');
+  const tblScreen = [
+    '│ label $\\kappa(\\cdot)$ │ $\\varepsilon$ │',
+    '│ $\\sigma_r$ mid $r$ tail │ ($\\alpha_1$) │',
+    '- $\\delta_1$ starts and ends $\\delta_2$',
+  ].join('\n');
+  const tblRig = overlayRig(ctx, {
+    screen: `${tblScreen}\n`,
+    messages: [tblMd],
+    typeset: (_tex, _display, target) => { target.getBoundingClientRect = () => ({ width: 12, height: 12 }); },
+  });
+  await tblRig.settle();
+  const byTex = Object.fromEntries(tblRig.overlay.matches.map((m, i) => [m.item.tex, tblRig.nodes('ws-math-inplace-body')[i].style.left]));
+  assert.deepEqual(byTex, {
+    '\\kappa(\\cdot)': '0', // cell end
+    '\\varepsilon': '0', // alone in cell
+    '\\sigma_r': '0', // cell start
+    r: '50%', // flanked inside cell
+    '\\alpha_1': '50%', // flanked by parentheses inside cell
+    '\\delta_1': '0', // right after leading list bullet
+    '\\delta_2': '0', // row end
+  });
+  tblRig.overlay.dispose();
+});
+
+test('terminal math overlay: wrapped inline formulas split per row when single-host would shrink/fail, pad italic overhang, and fall back cleanly', async (t) => {
+  const ctx = loadVendoredMath();
+  if (!ctx) { t.skip('vendor/dist not synced'); return; }
+  const ex = createMathExtractor({ markdownIt: ctx.markdownit, mathSplit: ctx.MathSplit });
+
+  // Direct splitWrappedTex checks: exact wrap, loose wrap (dropped _), delimiter-only wrap, and unsafe wraps.
+  const splitFor = (md, screen, cols = 60) => {
+    const buf = fakeBuffer(`${screen}\n`);
+    const idx = screenIndex(buf, buf.rowsOf, cols);
+    const ms = locateFormulas(idx, [md], ex);
+    return ms.map((m) => splitWrappedTex(idx, m)?.map((p) => p.tex) ?? null);
+  };
+  assert.deepEqual(
+    splitFor('Note ($0\\le d<n$) and $(A_{k,d})_{rc}=1 \\iff Z_k(r,c)=d$ end.',
+      'Note ($0\\le\nd<n$) and $(A_{k,d}){rc}=1\n\\iff Z_k(r,c)=d$ end.'),
+    [['0\\le', 'd<n'], ['(A_{k,d})_{rc}=1', '\\iff Z_k(r,c)=d']],
+  );
+  assert.deepEqual(
+    splitFor('Ratio $B=1.22, A=0.44 \\implies r = 2.77$ ok.', 'Ratio $B=1.22, A=0.44\n\\implies r = 2.77$ ok.'),
+    [['B=1.22, A=0.44', '\\implies r = 2.77']],
+  );
+  assert.deepEqual(
+    splitFor('Leading prose check $x_1 + y_1$ complete.', 'Leading prose check $\nx_1 + y_1$ complete.'),
+    [['', 'x_1 + y_1']],
+  );
+  // Unsafe breaks inside braces, \left..\right, mid-macro, or before a subscript return null.
+  assert.deepEqual(
+    splitFor('Fraction prose check $\\frac{a+b}{c+d}$ complete.', 'Fraction prose check $\\frac{a+\nb}{c+d}$ complete.'),
+    [null],
+  );
+  assert.deepEqual(
+    splitFor('Delimiter prose check $\\left(a + b\\right)$ complete.', 'Delimiter prose check $\\left(a +\nb\\right)$ complete.'),
+    [null],
+  );
+  assert.deepEqual(
+    splitFor('Control word prose check $a \\implies b$ complete.', 'Control word prose check $a \\im\nplies b$ complete.'),
+    [null],
+  );
+  assert.deepEqual(
+    splitFor('Subscript prose check $X_{k,d}$ complete.', 'Subscript prose check $X\n{k,d}$ complete.'),
+    [null],
+  );
+
+  // Overlay split rendering: when the whole formula (150 px) cannot fit on row 1 (96 px), each row
+  // renders its own piece (65 px / 75 px) with zero marks and zero blanks, while hover keeps full TeX.
+  const wrapMd = 'Check $B=1.22, A=0.44 \\implies r = 2.77$ and $\\frac{a+b}{c+d}$ end.';
+  const wrapScreen = 'Check $B=1.22, A=0.44\n\\implies r = 2.77$ and $\\frac{a+\nb}{c+d}$ end.\n';
+  const renderedTex = [];
+  const rig = overlayRig(ctx, {
+    screen: wrapScreen,
+    messages: [wrapMd],
+    cols: 60,
+    typeset: (tex, _display, target) => {
+      renderedTex.push(tex);
+      const widths = {
+        'B=1.22, A=0.44 \\implies r = 2.77': 150,
+        'B=1.22, A=0.44': 65,
+        '\\implies r = 2.77': 75,
+        '\\frac{a+b}{c+d}': 55,
+      };
+      target.getBoundingClientRect = () => ({ width: widths[tex] ?? 40, height: 12 });
+    },
+  });
+  await rig.settle();
+  assert.equal(rig.nodes('ws-math-mark').length, 0, 'both wrapped formulas render with zero marks');
+  // First formula split into 2 covers (0 blanks); second unsplittable formula uses 1 cover + 1 blank.
+  assert.equal(rig.nodes('ws-math-inplace').filter((n) => !n.classList.contains('is-blank')).length, 3);
+  assert.equal(rig.nodes('is-blank').length, 1);
+  assert.ok(renderedTex.includes('B=1.22, A=0.44') && renderedTex.includes('\\implies r = 2.77'));
+  // Full original match is preserved for hover/copy across both pieces.
+  assert.equal(rig.overlay.matches[0].item.tex, 'B=1.22, A=0.44 \\implies r = 2.77');
+  assert.equal(rig.overlay.matches[0].segments.length, 2);
+  rig.overlay.dispose();
+
+  // Italic closing `$` overhang padding: extends cover width on the right without affecting non-italic covers.
+  const itMd = 'Before $(P_k)_{r,u}=1$ after.';
+  const itRig = overlayRig(ctx, {
+    screen: `${itMd}\n`,
+    messages: [itMd],
+    cols: 50,
+    typeset: (_tex, _display, target) => { target.getBoundingClientRect = () => ({ width: 30, height: 12 }); },
+  });
+  const origGetLine = itRig.buffer.getLine;
+  itRig.buffer.getLine = (y) => {
+    const line = origGetLine(y);
+    if (!line || y !== 0) return line;
+    return {
+      ...line,
+      getCell: (x) => ({ ...line.getCell(x), isItalic: () => x === 21 }),
+    };
+  };
+  await itRig.settle();
+  const itCovers = itRig.nodes('ws-math-inplace').filter((n) => !n.classList.contains('is-blank'));
+  // Raw `$(P_k)_{r,u}=1$` is 15 cols * 6 px = 90 px; italic closing `$` before space adds ceil(6 * 0.5) = 3 px.
+  assert.equal(itCovers.length, 1);
+  assert.equal(itCovers[0].style.width, '93px');
+  itRig.overlay.dispose();
 });
 
 test('terminal math overlay: a display block covers every row it spans, out to the right edge, and borrows blank rows when taller', async (t) => {

@@ -812,8 +812,9 @@ body.win.win-explain .ex-bar > #exdock {
     padding: 0 9px;
     font-size: 14px;
   }
-  .ex-root :is(input, textarea, select):not([type="file"]):not(.ex-rem-cmd):not(.ex-input) { font-size: 16px; }
+  .ex-root :is(input, textarea, select):not([type="file"]):not(.ex-rem-cmd):not(.ex-note-edit):not(.ex-input) { font-size: 16px; }
   .ex-root .ex-input { font-size: 13px; line-height: 1.5; }
+  .ex-root :is(.ex-rem-cmd, .ex-note-edit) { font-size: 12px; line-height: 1.5; }
   .ex-root summary { min-height: 44px; align-content: center; }
   .cc-flow-inner { padding: 12px 10px 16px; }
   .ex-code-hd, .cc-meta, .cc-foot, .cc-sub, .cc-ctx {

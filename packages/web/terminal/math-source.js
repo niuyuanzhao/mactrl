@@ -7,7 +7,7 @@
 
 const MAX_TEXT = 65536;
 const MAX_MATH = 16384;
-const MAX_ITEMS = 64;
+const MAX_ITEMS = 512;
 const SOURCE_CACHE_MAX = 512;
 const ENVS = ['equation', 'equation*', 'align', 'align*', 'alignat', 'alignat*', 'gather', 'gather*', 'aligned',
   'alignedat', 'gathered', 'cases', 'matrix', 'pmatrix', 'bmatrix', 'Bmatrix', 'vmatrix', 'Vmatrix', 'array', 'CD'];

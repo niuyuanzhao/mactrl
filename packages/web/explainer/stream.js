@@ -344,6 +344,7 @@ export function createStreamView({ controller, api = controller.api, kit, md, tr
       const ta = kit.el('textarea', 'ex-rem-cmd');
       ta.rows = 2;
       ta.value = p.command || '';
+      if (prop.status === 'sent') ta.readOnly = true;
       col.appendChild(ta);
       if (prop.status !== 'sent') {
         const sendB = kit.button(T.remediationSend, 'ctl-xs ex-danger', T.remediationSendTitle, async () => {

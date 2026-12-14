@@ -795,12 +795,29 @@ def test_explainer_390px_scroll_containment_touch_and_localized_settings(edge_wo
 
     with _settings(edge_workspace(enable=("explainer",)), lambda ws, cfg, _: _seed_records(ws, records=[
         _record("wide", "Wide content", _WIDE_ANSWER),
-    ])) as ws:
-        page = ws.open_mobile_page((390, 844))
+    ], notes=[_note("mob-note", "Mobile note")])) as ws:
+        page = ws.open_mobile_page((390, 844), path=None)
+        sockets = _capture_watch(page)
+        page.goto(ws.url)
         pane = _open_explainer(page)
+        _wait_socket(page, "/ws/explain")
+        _send_explain(sockets[0], "explain_update", new_event={
+            "id": "mob-rem", "role": "assistant", "text": "Sent remediation card check",
+            "proposals": [{
+                "kind": "remediation_draft", "proposal_id": "p-sent", "status": "sent",
+                "payload": {"target_sid": "cd5646130000", "summary": "Card summary", "command": "Sent command"},
+            }],
+        })
         assert page.evaluate("[innerWidth, matchMedia('(pointer: coarse)').matches]") == [390, True]
         answer = _answer(page, "wide")
         expect(answer).to_contain_text("Nonwrapping cell value")
+        rem_ta = pane.locator('[data-proposal-id="p-sent"] textarea.ex-rem-cmd')
+        expect(rem_ta).to_be_visible()
+        expect(rem_ta).to_have_css("font-size", "12px")
+        assert rem_ta.evaluate("el => el.readOnly") is True
+        note_ta = pane.locator('[data-ev-id="mob-note"] textarea.ex-note-edit')
+        expect(note_ta).to_be_visible()
+        expect(note_ta).to_have_css("font-size", "12px")
         for selector in (".tp-tablewrap", ".tp-mathblock", ".ex-math-wide"):
             wrapper = answer.locator(selector)
             expect(wrapper).to_be_visible()

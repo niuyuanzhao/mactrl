@@ -13,16 +13,17 @@
 // Each located formula is typeset in place at its natural size, the size KaTeX gives math next to
 // text of the terminal's font (1.21 em), shrunk only as far as it must to fit and underlined when
 // that would go below 0.75 (inline) or 0.8 (display) of the terminal font: an inline formula
-// centred in its cells, a wrapped one centred in its widest row piece with the other pieces
-// blanked; a display formula covers every row from its first to its last one (blank rows Markdown
-// put in between included), out to the right edge and into the blank row above and below when it is
-// taller, and is centred on the text axis: the centre of mass of all the text seen in the session,
-// one value for every formula. Drawings are kept, pooled when off-screen, and moved via GPU
-// transforms, never typeset again: a scroll moves them with the text in the same frame, and the
-// next re-anchor only repositions them. Covers take the cell's own colours, so diff and highlight
-// backgrounds stay intact. With a fine pointer, hovering a located formula opens a card with the
-// full rendering and a copy button.
-import { screenIndex, locateFormulas } from './math-locate.js';
+// centred in its cells when prose sits on both sides within its row/cell and left-aligned at the
+// start or end of a row/cell (so columns stay aligned and trailing labels keep no gap), a wrapped
+// one in its widest row piece with the other pieces blanked; a display formula covers every row
+// from its first to its last one (blank rows Markdown put in between included), out to the right
+// edge and into the blank row above and below when it is taller, and is centred on the text axis:
+// the centre of mass of all the text seen in the session, one value for every formula. Drawings
+// are kept, pooled when off-screen, and moved via GPU transforms, never typeset again: a scroll
+// moves them with the text in the same frame, and the next re-anchor only repositions them. Covers
+// take the cell's own colours, so diff and highlight backgrounds stay intact. With a fine pointer,
+// hovering a located formula opens a card with the full rendering and a copy button.
+import { screenIndex, locateFormulas, splitWrappedTex } from './math-locate.js';
 
 const STRINGS = Object.freeze({
   copy: '复制 LaTeX',
@@ -54,6 +55,12 @@ const AXIS_HOLD = 1; // ...and only once the estimate is a whole column away
 const INPUT_ROWS = 10; // the input box is looked for this far up from the bottom
 const CACHE_MAX = 300;
 const POOL_MAX = 120; // detached covers kept ready for scroll-back / tmux window switches
+// Pure row/cell prefixes (list bullets, quote bars, Claude's message glyph, ordered markers) do
+// not count as left-hand prose when deciding whether an inline formula is flanked on both sides.
+const LEAD_MARK_RE = /^(?:[-*+>•‣▪◦⏺⎿]+|(?:[-*+>•‣▪◦⏺⎿])?(?:[a-z]{1,3}\.|\d{1,3}[.)]))$/;
+// Full-width CJK punctuation carries generous left sidebearing, so a small right pad covering an
+// italic closing `$` overhang never touches its ink.
+const CJK_OPEN_PUNCT_RE = /^[（【《「『，。、；：！？）]/;
 const ANSI_KEYS = Object.freeze([
   'black', 'red', 'green', 'yellow', 'blue', 'magenta', 'cyan', 'white',
   'brightBlack', 'brightRed', 'brightGreen', 'brightYellow', 'brightBlue', 'brightMagenta', 'brightCyan', 'brightWhite',
@@ -328,13 +335,23 @@ export function createMathOverlay({
     poolCount += 1;
   }
 
+  function dropPiece(p, recycle = false) {
+    if (!p) return;
+    p.cover?.remove?.();
+    if (recycle && p.cover && p.body && p.key) parkPooled(p.cover, p.body, p.key);
+  }
+
   function dropNodes(d, recycle = false) {
     for (const n of d.nodes ?? []) n.remove();
-    if (recycle && d.cover && d.body && d.key && !d.noFit) {
-      parkPooled(d.cover, d.body, d.key);
+    if (recycle && !d.noFit) {
+      if (d.cover && d.body && d.key) parkPooled(d.cover, d.body, d.key);
+      for (const p of d.pieces ?? []) {
+        if (p.cover && p.body && p.key) parkPooled(p.cover, p.body, p.key);
+      }
     }
     d.cover = null;
     d.body = null;
+    d.pieces = null;
     d.blanks = [];
     d.marks = [];
     d.nodes = [];
@@ -470,9 +487,8 @@ export function createMathOverlay({
   // Build (or pop from the detached pool) a hidden cover with the typeset body without reading
   // layout yet; paint() measures every unmeasured body together in one read pass to avoid O(N²)
   // forced synchronous layouts.
-  function prepareRendered(match, plan, fontPx) {
-    const display = plan === 'render-display';
-    const key = `${display ? 'D' : 'I'}|${fontPx}|${match.item.tex}`;
+  function prepareCover(tex, display, fontPx) {
+    const key = `${display ? 'D' : 'I'}|${fontPx}|${tex}`;
     if (sizes.get(key) === null) return null;
     const pooled = takePooled(key);
     let cover;
@@ -480,7 +496,7 @@ export function createMathOverlay({
     if (pooled) {
       ({ cover, body } = pooled);
     } else {
-      body = typesetBody(key, match.item.tex, display, fontPx);
+      body = typesetBody(key, tex, display, fontPx);
       if (!body) return null;
       cover = node('div', display ? 'ws-math-inplace is-display' : 'ws-math-inplace');
       cover.appendChild(body);
@@ -489,21 +505,181 @@ export function createMathOverlay({
     if (!size && body.style.transform) body.style.transform = '';
     setStyle(cover, 'visibility', 'hidden');
     layer.appendChild(cover);
-    return { cover, body, key, size: size ?? null, blanks: [], nodes: [cover] };
+    return { cover, body, key, size: size ?? null };
+  }
+
+  function prepareRendered(match, plan, fontPx) {
+    const built = prepareCover(match.item.tex, plan === 'render-display', fontPx);
+    return built ? { ...built, blanks: [], nodes: [built.cover] } : null;
+  }
+
+  // Centre an inline formula only when real text sits on both sides of it within the same row or
+  // table cell; at the start or end of a row/cell (after a border or list marker, or before empty
+  // trailing space) left-alignment keeps columns straight and avoids floating voids after labels.
+  function inlineCentered(index, seg) {
+    const cells = index?.rowCells?.[seg.row];
+    if (!cells || !cells.length) return false;
+    let right = false;
+    let leftChars = '';
+    for (let i = 0; i < cells.length; i++) {
+      const [col, ch, ti] = cells[i];
+      if (col < seg.col0) {
+        if (ti < 0) leftChars = ''; // box-drawing border starts a new cell
+        else leftChars += ch;
+      } else if (col > seg.col1) {
+        if (ti < 0) break; // box-drawing border ends this cell
+        right = true;
+        break;
+      }
+    }
+    return right && Boolean(leftChars) && !LEAD_MARK_RE.test(leftChars);
+  }
+
+  // True when `seg` is the last printed content on its row (no prose or table border to its right).
+  function isRowEnd(index, seg) {
+    const cells = index?.rowCells?.[seg.row];
+    if (!cells || !cells.length) return false;
+    for (let i = cells.length - 1; i >= 0; i--) {
+      if (cells[i][0] > seg.col1) return false;
+    }
+    return true;
+  }
+
+  // An italic closing `$` (from Claude Code Markdown turning TeX `_` into emphasis, especially
+  // synthetic oblique on iOS Safari) leans past its cell's right edge, leaving a stray tick outside
+  // the cover. Pad the cover box into adjacent whitespace / CJK sidebearing without altering sizing.
+  function italicPad(seg, cw) {
+    const buffer = term.buffer?.active;
+    const line = buffer?.getLine?.((buffer.viewportY ?? 0) + seg.row);
+    if (!line) return { padL: 0, padR: 0 };
+    const startCell = line.getCell?.(seg.col0);
+    const endCell = line.getCell?.(seg.col1);
+    let padL = 0;
+    let padR = 0;
+    if (startCell?.isItalic?.() && seg.col0 > 0) {
+      const prev = line.getCell?.(seg.col0 - 1)?.getChars?.() ?? '';
+      if (!prev || /\s/.test(prev[0])) padL = Math.ceil(cw * 0.25);
+    }
+    if (endCell?.isItalic?.()) {
+      const next = seg.col1 + 1 < term.cols ? (line.getCell?.(seg.col1 + 1)?.getChars?.() ?? '') : '';
+      const generous = !next || /\s/.test(next[0]) || CJK_OPEN_PUNCT_RE.test(next);
+      padR = generous ? Math.ceil(cw * 0.5) : Math.min(2, Math.ceil(cw * 0.3));
+    }
+    return { padL, padR };
+  }
+
+  // Available width for an inline segment: its own cells, plus empty trailing space at the end of
+  // the row only as far as needed so row-end formulas/pieces do not needlessly shrink or fail.
+  function inlineBoxWidth(seg, size, g, allowFreeRight) {
+    const baseW = (seg.col1 - seg.col0 + 1) * g.cw;
+    if (!allowFreeRight || !size || !(size.w > 0) || !isRowEnd(g.index, seg)) return baseW;
+    const targetScale = Math.min(NATURAL_SCALE, size.h > 0 ? g.ch / size.h : NATURAL_SCALE);
+    const needW = size.w * targetScale;
+    if (needW <= baseW) return baseW;
+    const maxW = Math.max(baseW, (term.cols - seg.col0) * g.cw);
+    return Math.min(maxW, Math.ceil(needW));
+  }
+
+  function placeBlank(el, seg, g) {
+    const { padL, padR } = italicPad(seg, g.cw);
+    const baseW = (seg.col1 - seg.col0 + 1) * g.cw;
+    place(el, seg.col0 * g.cw - padL, seg.row * g.ch, baseW + padL + padR, g.ch);
+    setStyle(el, 'background', colorsAt(seg.row, seg.col0, g.theme).bg);
+    setStyle(el, 'visibility', '');
+  }
+
+  function placeInlineCover(cover, body, seg, w, scale, g) {
+    const { padL, padR } = italicPad(seg, g.cw);
+    const colors = colorsAt(seg.row, seg.col0, g.theme);
+    place(cover, seg.col0 * g.cw - padL, seg.row * g.ch, w + padL + padR, g.ch);
+    setStyle(cover, 'background', colors.bg);
+    setStyle(cover, 'color', colors.fg);
+    if (inlineCentered(g.index, seg)) {
+      setStyle(body, 'left', padL || padR ? `${padL + w / 2}px` : '50%');
+      setStyle(body, 'transformOrigin', 'center');
+      setStyle(body, 'transform', `translate(-50%, -50%) scale(${scale})`);
+    } else {
+      setStyle(body, 'left', padL ? `${padL}px` : '0');
+      setStyle(body, 'transformOrigin', 'left center');
+      setStyle(body, 'transform', `translateY(-50%) scale(${scale})`);
+    }
+    setStyle(cover, 'visibility', '');
+  }
+
+  // True when a wrapped inline formula can sit unbroken on its last row segment without horizontal
+  // shrinking and without leaving a blank hole before text on earlier rows.
+  function fitsWholeOnLast(size, segs, g) {
+    if (!size || !(size.w > 0) || !(size.h > 0) || segs.length < 2) return false;
+    for (let i = 0; i < segs.length - 1; i++) {
+      if (!isRowEnd(g.index, segs[i])) return false;
+    }
+    const last = segs[segs.length - 1];
+    const lastW = inlineBoxWidth(last, size, g, true);
+    const hScale = Math.min(NATURAL_SCALE, g.ch / size.h);
+    const scale = fitScale(lastW, g.ch, size.w, size.h, NATURAL_SCALE);
+    return scale >= INLINE_MIN_SCALE && size.w * hScale <= lastW + 0.5;
+  }
+
+  // Place a split wrapped inline formula with one cover per non-empty row piece (and blanks for
+  // any delimiter-only pieces). Returns false when any piece fails `INLINE_MIN_SCALE`.
+  function layoutSplit(d, entries, match, g) {
+    const planned = [];
+    for (const entry of entries) {
+      if (!entry.piece) {
+        planned.push({ seg: entry.seg, piece: null, w: 0, scale: 0 });
+        continue;
+      }
+      const size = entry.piece.size ?? sizes.get(entry.piece.key) ?? { w: 0, h: 0 };
+      entry.piece.size = size;
+      const w = inlineBoxWidth(entry.seg, size, g, true);
+      const scale = fitScale(w, g.ch, size.w, size.h, NATURAL_SCALE);
+      if (scale < INLINE_MIN_SCALE) return false;
+      planned.push({ seg: entry.seg, piece: entry.piece, w, scale });
+    }
+    const covers = [];
+    const pieces = [];
+    const blankSegs = [];
+    for (const item of planned) {
+      if (item.piece) {
+        placeInlineCover(item.piece.cover, item.piece.body, item.seg, item.w, item.scale, g);
+        covers.push(item.piece.cover);
+        pieces.push(item.piece);
+      } else {
+        blankSegs.push(item.seg);
+      }
+    }
+    d.blanks ??= [];
+    while (d.blanks.length > blankSegs.length) d.blanks.pop().remove();
+    blankSegs.forEach((seg, i) => {
+      if (!d.blanks[i]) {
+        d.blanks[i] = node('div', 'ws-math-inplace is-blank');
+        layer.appendChild(d.blanks[i]);
+      }
+      placeBlank(d.blanks[i], seg, g);
+    });
+    d.cover = null;
+    d.body = null;
+    d.pieces = pieces;
+    d.splitEntries = entries;
+    d.nodes = [...covers, ...d.blanks];
+    d.rows = rowsOf(match.segments.map((s) => s.row), g.textAt);
+    d.rects = segmentRects(match.segments, g.cw, g.ch);
+    return true;
   }
 
   // Place a typeset formula for this match; false when it does not fit at its minimum scale. An
-  // inline formula sits centred in its row piece (a wrapped one in its widest piece, the other
-  // pieces blanked); a display formula covers its area, whose rows are its own, out to the right
-  // edge, at its natural size when it fits, and centred on the text axis, moved only as far
-  // as it needs to stay inside (never left of its own column). Never reads layout: `d.size` was
-  // populated in the single read pass before layout writes begin.
-  function layoutRendered(d, match, plan, g) {
+  // inline formula sits centred in its row piece when flanked by text on both sides, otherwise
+  // left-aligned (a wrapped one split per row when possible, or on one host with others blanked);
+  // a display formula covers its area, whose rows are its own, out to the right edge, at its
+  // natural size when it fits, and centred on the text axis, moved only as far as it needs to stay
+  // inside (never left of its own column). Never reads layout: `d.size` was populated in the single
+  // read pass before layout writes begin.
+  function layoutRendered(d, match, plan, g, forcedHost = null) {
     if (!d.size) d.size = sizes.get(d.key) ?? { w: 0, h: 0 };
     const segs = match.segments;
     const display = plan === 'render-display';
     const { cw, ch, textAt } = g;
-    let host = segs[0];
+    let host = forcedHost ?? segs[0];
     let x;
     let y;
     let w;
@@ -521,26 +697,29 @@ export function createMathOverlay({
       [x, y, w, h] = [col0 * cw, top * ch, Math.max(1, term.cols - col0) * cw, (bottom - top + 1) * ch];
       rows = rowRange(top, bottom);
     } else {
-      host = segs.reduce((a, b) => (b.col1 - b.col0 > a.col1 - a.col0 ? b : a));
-      [x, y, w, h] = [host.col0 * cw, host.row * ch, (host.col1 - host.col0 + 1) * cw, ch];
+      if (!forcedHost) {
+        const allowFree = plan === 'render-wrapped';
+        host = segs.reduce((a, b) => (inlineBoxWidth(b, d.size, g, allowFree) > inlineBoxWidth(a, d.size, g, allowFree) ? b : a));
+      }
+      w = inlineBoxWidth(host, d.size, g, plan === 'render-wrapped');
+      [x, y, h] = [host.col0 * cw, host.row * ch, ch];
       rows = segs.map((s) => s.row);
     }
     const scale = fitScale(w, h, d.size.w, d.size.h, NATURAL_SCALE);
     if (scale < (display ? DISPLAY_MIN_SCALE : INLINE_MIN_SCALE)) return false;
-    const colors = colorsAt(host.row, host.col0, g.theme);
-    place(d.cover, x, y, w, h);
-    setStyle(d.cover, 'background', colors.bg);
-    setStyle(d.cover, 'color', colors.fg);
     if (display) {
+      const colors = colorsAt(host.row, host.col0, g.theme);
+      place(d.cover, x, y, w, h);
+      setStyle(d.cover, 'background', colors.bg);
+      setStyle(d.cover, 'color', colors.fg);
       const half = (d.size.w * scale) / 2;
       const centre = g.axis === null ? w / 2 : g.axis * cw - x;
       setStyle(d.body, 'left', `${Math.min(Math.max(centre, half), w - half)}px`);
       setStyle(d.body, 'transformOrigin', 'center');
       setStyle(d.body, 'transform', `translate(-50%, -50%) scale(${scale})`);
+      setStyle(d.cover, 'visibility', '');
     } else {
-      setStyle(d.body, 'left', '50%');
-      setStyle(d.body, 'transformOrigin', 'center');
-      setStyle(d.body, 'transform', `translate(-50%, -50%) scale(${scale})`);
+      placeInlineCover(d.cover, d.body, host, w, scale, g);
     }
     const others = display ? [] : segs.filter((s) => s !== host);
     while (d.blanks.length > others.length) d.blanks.pop().remove();
@@ -549,11 +728,10 @@ export function createMathOverlay({
         d.blanks[i] = node('div', 'ws-math-inplace is-blank');
         layer.appendChild(d.blanks[i]);
       }
-      place(d.blanks[i], s.col0 * cw, s.row * ch, (s.col1 - s.col0 + 1) * cw, ch);
-      setStyle(d.blanks[i], 'background', colorsAt(s.row, s.col0, g.theme).bg);
-      setStyle(d.blanks[i], 'visibility', '');
+      placeBlank(d.blanks[i], s, g);
     });
-    setStyle(d.cover, 'visibility', '');
+    d.pieces = null;
+    d.splitEntries = null;
     d.nodes = [d.cover, ...d.blanks];
     d.rows = rowsOf(rows, textAt);
     d.rects = display ? [{ x0: x, y0: y, x1: x + w, y1: y + h }] : segmentRects(segs, cw, ch);
@@ -622,7 +800,7 @@ export function createMathOverlay({
       if (!inks.has(r)) inks.set(r, inkFromIndex(index, r));
       return inks.get(r);
     }, textAt);
-    const g = { cw, ch, fontPx, theme: themeColors(), axis: axis.value, covered, textAt };
+    const g = { cw, ch, fontPx, theme: themeColors(), axis: axis.value, covered, textAt, index };
     const pool = new Map();
     for (const d of drawn.values()) {
       const list = pool.get(d.ident) ?? [];
@@ -633,6 +811,7 @@ export function createMathOverlay({
     // Pass 1 (Write-Build): match existing drawings, attach new/pooled covers hidden, and clear
     // transforms on drawings whose font-size cache was invalidated — zero layout reads here.
     const work = [];
+    const measureTargets = [];
     for (const match of matches) {
       const plan = planMatch(match);
       const ident = identOf(match);
@@ -647,29 +826,57 @@ export function createMathOverlay({
       let d = same ? reuse : null;
       if (reuse && !same) dropNodes(reuse, true);
       let built = null;
-      let needMeasure = false;
+      let splitEntries = null;
       if (plan !== 'mark') {
+        if (d?.pieces?.length) {
+          if (!d.pieces.every((p) => sizes.get(p.key))) {
+            // Font load invalidated cached piece metrics: rebuild via pool so whole-vs-split re-evaluates.
+            const keepId = d.id;
+            dropNodes(d, true);
+            d = keepId ? { id: keepId } : null;
+          }
+        }
         if (d?.cover) {
           if (!sizes.get(d.key)) {
             d.body.style.transform = '';
-            needMeasure = true;
+            measureTargets.push(d);
           }
-        } else if (!d?.noFit) {
+        } else if (!d?.pieces?.length && !d?.noFit) {
           built = prepareRendered(match, plan, fontPx);
-          if (built && !built.size) needMeasure = true;
+          if (built && !built.size) measureTargets.push(built);
+          if (plan === 'render-wrapped' && !(built?.size && fitsWholeOnLast(built.size, match.segments, g))) {
+            const spec = splitWrappedTex(index, match);
+            if (spec) {
+              const builtPieces = [];
+              let ok = true;
+              for (const s of spec) {
+                if (!s.tex) {
+                  builtPieces.push({ seg: s.seg, tex: '', piece: null });
+                  continue;
+                }
+                const piece = prepareCover(s.tex, false, fontPx);
+                if (!piece) {
+                  ok = false;
+                  break;
+                }
+                if (!piece.size) measureTargets.push(piece);
+                builtPieces.push({ seg: s.seg, tex: s.tex, piece });
+              }
+              if (ok) splitEntries = builtPieces;
+              else for (const bp of builtPieces) dropPiece(bp.piece, true);
+            }
+          }
         }
-      } else if (d?.cover) {
+      } else if (d?.cover || d?.pieces?.length) {
         dropNodes(d, true);
         d = null;
       }
-      work.push({ match, plan, ident, shape, d, built, needMeasure });
+      work.push({ match, plan, ident, shape, d, built, splitEntries });
     }
 
     // Pass 2 (Single Read): measure every uncached body together so the browser runs one layout
     // instead of one layout per formula.
-    for (const item of work) {
-      if (!item.needMeasure) continue;
-      const target = item.built ?? item.d;
+    for (const target of measureTargets) {
       let size = sizes.get(target.key);
       if (!size) {
         const r = target.body.getBoundingClientRect();
@@ -685,20 +892,56 @@ export function createMathOverlay({
       const { match, plan, ident, shape } = item;
       let d = item.d;
       let done = false;
+      const dropSplit = (recycle) => {
+        for (const e of item.splitEntries ?? []) dropPiece(e.piece, recycle);
+      };
       if (plan !== 'mark') {
-        if (d?.cover) {
+        if (d?.pieces?.length && d.splitEntries) {
+          const synced = d.splitEntries.map((e, i) => ({ ...e, seg: match.segments[i] ?? e.seg }));
+          if (layoutSplit(d, synced, match, g)) done = true;
+          else {
+            dropNodes(d, false);
+            d = { noFit: true };
+          }
+        } else if (d?.cover) {
           if (layoutRendered(d, match, plan, g)) done = true;
           else {
             dropNodes(d, false);
             d = { noFit: true };
           }
-        } else if (item.built) {
-          if (layoutRendered(item.built, match, plan, g)) {
-            if (d) dropNodes(d, false);
-            d = Object.assign(item.built, { id: d?.id });
-            done = true;
-          } else {
-            dropNodes(item.built, false);
+        } else if (item.built || item.splitEntries) {
+          const wholeSize = item.built ? (item.built.size ?? sizes.get(item.built.key)) : null;
+          const preferWholeLast = plan === 'render-wrapped' && item.built && fitsWholeOnLast(wholeSize, match.segments, g);
+          if (preferWholeLast) {
+            dropSplit(true);
+            if (layoutRendered(item.built, match, plan, g, match.segments[match.segments.length - 1])) {
+              if (d) dropNodes(d, false);
+              d = Object.assign(item.built, { id: d?.id });
+              done = true;
+            }
+          }
+          if (!done && item.splitEntries) {
+            const target = { id: d?.id, blanks: [] };
+            if (layoutSplit(target, item.splitEntries, match, g)) {
+              if (item.built) dropNodes(item.built, true);
+              if (d) dropNodes(d, false);
+              d = target;
+              done = true;
+            } else {
+              dropSplit(true);
+            }
+          }
+          if (!done && item.built) {
+            if (layoutRendered(item.built, match, plan, g)) {
+              if (d) dropNodes(d, false);
+              d = Object.assign(item.built, { id: d?.id });
+              done = true;
+            } else {
+              dropNodes(item.built, false);
+              d = Object.assign(d ?? {}, { noFit: true });
+            }
+          }
+          if (!done && !item.built) {
             d = Object.assign(d ?? {}, { noFit: true });
           }
         }

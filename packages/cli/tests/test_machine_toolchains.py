@@ -78,7 +78,7 @@ def test_python_rolls_syncs_checks_links_then_prunes(tmp_path, home):
     assert outcome.status == "changed", outcome.message
     order = [argv[1:3] for argv in fake.argvs() if argv[0] == UV]
     assert order == [["python", "list"], ["python", "install"], ["python", "find"], ["pip", "compile"],
-                     ["pip", "sync"], ["python", "uninstall"]]
+                     ["pip", "sync"], ["cache", "prune"], ["python", "uninstall"]]
     assert fake.argvs()[-1] == [UV, "python", "uninstall", "3.14.9"]
     assert not any(argv[:3] == [UV, "python", "uninstall"] and argv[3] == "3.15" for argv in fake.argvs())
     assert not any(argv[1:3] == ["cache", "clean"] for argv in fake.argvs())
@@ -309,6 +309,7 @@ def test_python_offline_uses_installed_cpython_without_remote_list_or_cache_clea
     assert not fake.ran(UV, "python", "list")
     assert not fake.ran(UV, "python", "install")
     assert not fake.ran(UV, "cache", "clean")
+    assert not fake.ran(UV, "cache", "prune")
     compile_argv = next(argv for argv in fake.argvs() if argv[1:3] == ["pip", "compile"])
     sync_argv = next(argv for argv in fake.argvs() if argv[1:3] == ["pip", "sync"])
     assert "--offline" in compile_argv and "--offline" in sync_argv

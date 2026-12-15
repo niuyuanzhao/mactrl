@@ -23,7 +23,12 @@
 // moves them with the text in the same frame, and the next re-anchor only repositions them. Covers
 // take the cell's own colours, so diff and highlight backgrounds stay intact. With a fine pointer,
 // hovering a located formula opens a card with the full rendering and a copy button.
+import { isScreenFiller } from './math-source.js';
 import { screenIndex, locateFormulas, splitWrappedTex } from './math-locate.js';
+import {
+  classifyRows, detectScrollDelta, inlineWasteCols, matchNeedsReflow, planReflowBands,
+  buildBandDOM, fitBandVertically, ROW_WASTE_COLS,
+} from './math-reflow.js';
 
 const STRINGS = Object.freeze({
   copy: '复制 LaTeX',
@@ -55,6 +60,9 @@ const AXIS_HOLD = 1; // ...and only once the estimate is a whole column away
 const INPUT_ROWS = 10; // the input box is looked for this far up from the bottom
 const CACHE_MAX = 300;
 const POOL_MAX = 120; // detached covers kept ready for scroll-back / tmux window switches
+const OVERSCAN_MAX = 80; // off-screen rendered blocks/covers kept across scrolls for 0 ms restore
+const PREWARM_NEIGHBORS = 3; // neighboring assistant messages pre-typeset in idle time
+const PREWARM_BATCH = 24; // max uncached formulas pre-typeset per idle pass
 // Pure row/cell prefixes (list bullets, quote bars, Claude's message glyph, ordered markers) do
 // not count as left-hand prose when deciding whether an inline formula is flanked on both sides.
 const LEAD_MARK_RE = /^(?:[-*+>•‣▪◦⏺⎿]+|(?:[-*+>•‣▪◦⏺⎿])?(?:[a-z]{1,3}\.|\d{1,3}[.)]))$/;
@@ -133,6 +141,13 @@ export function createMathOverlay({
   // id -> { ident, plan, shape, match, nodes, cover?, body?, size?, blanks?, marks?, rects,
   //        rows (row -> text it covers), stale, noFit? }
   let drawn = new Map();
+  const overscan = new Map(); // off-screen overscan store (key -> entry) for 0 ms scroll-back
+  let virtualTop = 0; // cumulative virtual row of screen row 0 across scrolls
+  let lastScreen = { rows: [], endRow: 0 };
+  let liveEndRow = 0;
+  let scrollRaf = null;
+  let prewarmTimer = null;
+  let lastMatchedMsgs = new Set();
   let geometryKey = '';
   let cell = { cw: 0, ch: 0 }; // the cell size of the last paint, for moving drawings between paints
   let screenRect = null; // cached bounding rect of screenEl; invalidated on resize/scroll/visibility
@@ -177,6 +192,26 @@ export function createMathOverlay({
     poolCount = 0;
   }
 
+  function clearOverscan(recycle = false) {
+    for (const entry of overscan.values()) dropNodes(entry, recycle && !entry.isReflow);
+    overscan.clear();
+  }
+
+  function cancelPrewarm() {
+    if (!prewarmTimer) return;
+    if (prewarmTimer.idle) win?.cancelIdleCallback?.(prewarmTimer.id);
+    else clearTimer(prewarmTimer.id);
+    prewarmTimer = null;
+  }
+
+  function cancelAsyncVisuals() {
+    if (scrollRaf !== null) {
+      win?.cancelAnimationFrame?.(scrollRaf);
+      scrollRaf = null;
+    }
+    cancelPrewarm();
+  }
+
   function ensureLayer() {
     const screen = term?.element?.querySelector?.('.xterm-screen') ?? null;
     if (!screen) return null;
@@ -188,14 +223,33 @@ export function createMathOverlay({
     layer.setAttribute('aria-hidden', 'true');
     screen.appendChild(layer);
     drawn = new Map();
+    clearOverscan(false);
     clearPool();
+    virtualTop = 0;
+    lastScreen = { rows: [], endRow: 0 };
     return layer;
   }
 
   function clearDrawn() {
     for (const entry of drawn.values()) for (const n of entry.nodes ?? []) n.remove();
     drawn = new Map();
+    clearOverscan(false);
     clearPool();
+    virtualTop = 0;
+    lastScreen = { rows: [], endRow: 0 };
+  }
+
+  function syncLayerClip(endRow, ch) {
+    liveEndRow = endRow;
+    if (!layer) return;
+    const rows = term.rows ?? 0;
+    if (endRow > 0 && endRow < rows && ch > 0) {
+      setStyle(layer, 'bottom', 'auto');
+      setStyle(layer, 'height', `${endRow * ch}px`);
+    } else {
+      setStyle(layer, 'bottom', '');
+      setStyle(layer, 'height', '');
+    }
   }
 
   function setHeld(held) {
@@ -228,6 +282,7 @@ export function createMathOverlay({
   function onResize() {
     if (disposed) return;
     screenRect = null;
+    cancelAsyncVisuals();
     heldUntil = now() + RESIZE_HOLD_MS;
     setHeld(true);
     hideCard();
@@ -258,11 +313,14 @@ export function createMathOverlay({
     }
     failures = 0;
     if (reply.session === false) {
+      if (source.sid) clearOverscan(true);
       source = { stamp: '', messages: [] };
     } else if (!reply.unchanged && Array.isArray(reply.messages)) {
+      const nextSid = typeof reply.sid === 'string' ? reply.sid : '';
+      if (nextSid !== (source.sid ?? '')) clearOverscan(true);
       source = {
         stamp: typeof reply.stamp === 'string' ? reply.stamp : '',
-        sid: typeof reply.sid === 'string' ? reply.sid : '',
+        sid: nextSid,
         messages: reply.messages,
       };
     }
@@ -381,10 +439,10 @@ export function createMathOverlay({
     return body;
   }
 
-  // Off-screen rows count as blank: a block scrolled to the edge keeps its size and runs off the
-  // screen instead of shrinking.
-  function rowBlank(row, textAt) {
-    if (row < 0 || row >= (term.rows ?? 0)) return true;
+  // Off-screen rows (above row 0 or past the input-box boundary `endRow`) count as blank: a block
+  // scrolled to either edge keeps its size and runs behind the clip edge instead of shrinking.
+  function rowBlank(row, textAt, endRow = term.rows ?? 0) {
+    if (row < 0 || row >= endRow) return true;
     return !textAt(row).trim();
   }
 
@@ -423,6 +481,27 @@ export function createMathOverlay({
     return end;
   }
 
+  // Fast text-only equivalent of contentEnd for onRender (avoids building screenIndex).
+  function contentEndFromText(textAt, rows) {
+    const cols = term.cols ?? 0;
+    let end = rows;
+    for (let r = rows - 1; r >= Math.max(0, rows - INPUT_ROWS); r--) {
+      const t = textAt(r);
+      let drawing = 0;
+      let rule = 0;
+      for (let i = 0; i < t.length; i++) {
+        const ch = t[i];
+        if (/\s/.test(ch)) continue;
+        if (isScreenFiller(ch)) {
+          drawing += 1;
+          if (ch === '─') rule += 1;
+        }
+      }
+      if (rule > 0 && rule === drawing && rule * 2 >= cols) end = r;
+    }
+    return end;
+  }
+
   // The text axis every display formula is centred on: the horizontal centre of mass of all the
   // distinct text rows seen in this session at this width, each counted once however often it is
   // drawn, rows under display formulas (raw TeX) and the input box left out. It is one value for the
@@ -457,13 +536,13 @@ export function createMathOverlay({
   // blank rows inside a block, after a line it took for a heading underline), plus the blank row
   // above and below, used only when the formula is taller than its own rows, and never the one blank
   // row that separates it from another display block (`covered`: the rows display blocks span).
-  function displayArea(match, covered, textAt) {
+  function displayArea(match, covered, textAt, endRow = term.rows ?? 0) {
     const top = match.segments[0].row;
     const bottom = match.segments[match.segments.length - 1].row;
     return {
       top, bottom,
-      above: rowBlank(top - 1, textAt) && !covered.has(top - 2),
-      below: rowBlank(bottom + 1, textAt) && !covered.has(bottom + 2),
+      above: rowBlank(top - 1, textAt, endRow) && !covered.has(top - 2),
+      below: rowBlank(bottom + 1, textAt, endRow) && !covered.has(bottom + 2),
     };
   }
 
@@ -686,7 +765,7 @@ export function createMathOverlay({
     let h;
     let rows;
     if (display) {
-      const area = displayArea(match, g.covered, textAt);
+      const area = displayArea(match, g.covered, textAt, g.endRow);
       let { top, bottom } = area;
       const col0 = Math.min(...segs.map((s) => s.col0));
       if (d.size.h * NATURAL_SCALE > (bottom - top + 1) * ch) {
@@ -762,15 +841,91 @@ export function createMathOverlay({
 
   // A drawing the locator did not find again (its message's prose scrolled away, or part of the
   // block did) stays while every one of its rows still on screen holds the text it covered.
-  function stillThere(d, textAt) {
-    const rows = term.rows ?? 0;
+  function stillThere(d, textAt, endRow = term.rows ?? 0) {
     let seen = 0;
     for (const [r, text] of d.rows) {
-      if (r < 0 || r >= rows) continue;
+      if (r < 0 || r >= endRow) continue;
       if (textAt(r) !== text) return false;
       if (text.trim()) seen += 1;
     }
     return seen > 0;
+  }
+
+  // Verify whether a mounted reflow block can stay untouched (0 DOM churn), including while
+  // partially scrolled past the top edge or the input-box boundary `endRow`.
+  function reflowIntact(d, textAt, endRow, matches) {
+    if (d.fontStale || d.stale) return null;
+    let seenNonBlank = 0;
+    let partial = false;
+    for (const [r, txt] of d.rows) {
+      if (r < 0 || r >= endRow) {
+        partial = true;
+        continue;
+      }
+      if (textAt(r) !== txt) return null;
+      if (txt.trim()) seenNonBlank += 1;
+    }
+    if (!seenNonBlank) return null;
+    const matchedHere = [];
+    for (const m of matches) {
+      if (!m.segments.some((s) => d.rows.has(s.row))) continue;
+      if (!m.segments.every((s) => d.rows.has(s.row))) return null;
+      if (!d.matchIdents?.has(identOf(m))) return null;
+      matchedHere.push(m);
+    }
+    if (!partial) {
+      const sig = matchedHere.map(identOf).join('\u0001');
+      if (!matchedHere.length || sig !== d.matchSig) return null;
+    }
+    return matchedHere;
+  }
+
+  function overscanKeyOf(d) {
+    if (d.isReflow && d.reflowKey) return `R|${d.reflowKey}`;
+    return `C|${d.ident}\u0002${[...d.rows.values()].join('\n')}`;
+  }
+
+  function parkOverscan(d, syncedTop) {
+    if (!d || d.fontStale || d.noFit) {
+      if (d) dropNodes(d, !d.isReflow);
+      return;
+    }
+    if (!d.isReflow && !d.cover && !d.pieces?.length) {
+      dropNodes(d, false);
+      return;
+    }
+    for (const n of d.nodes ?? []) {
+      setStyle(n, 'visibility', '');
+      n.remove();
+    }
+    d.stale = false;
+    d.parkedAtTop = syncedTop;
+    const key = overscanKeyOf(d);
+    const prev = overscan.get(key);
+    if (prev && prev !== d) dropNodes(prev, !prev.isReflow);
+    overscan.delete(key);
+    if (overscan.size >= OVERSCAN_MAX) {
+      const oldestKey = overscan.keys().next().value;
+      const oldest = overscan.get(oldestKey);
+      overscan.delete(oldestKey);
+      if (oldest) dropNodes(oldest, !oldest.isReflow);
+    }
+    overscan.set(key, d);
+  }
+
+  function makeRowWhere(textAt, endRow) {
+    let map = null;
+    return () => {
+      if (map) return map;
+      map = new Map();
+      for (let r = 0; r < endRow; r++) {
+        const t = textAt(r);
+        const list = map.get(t) ?? [];
+        list.push(r);
+        map.set(t, list);
+      }
+      return map;
+    };
   }
 
   function paint(matches, index) {
@@ -796,16 +951,54 @@ export function createMathOverlay({
       for (let r = match.segments[0].row; r <= match.segments[match.segments.length - 1].row; r++) covered.add(r);
     }
     const inks = new Map();
-    updateAxis(covered, (r) => {
+    const inkOf = (r) => {
       if (!inks.has(r)) inks.set(r, inkFromIndex(index, r));
       return inks.get(r);
-    }, textAt);
-    const g = { cw, ch, fontPx, theme: themeColors(), axis: axis.value, covered, textAt, index };
+    };
+    const endRow = contentEnd(inkOf);
+    syncLayerClip(endRow, ch);
+    updateAxis(covered, inkOf, textAt);
+    const snapRows = new Array(endRow);
+    for (let r = 0; r < endRow; r++) snapRows[r] = textAt(r);
+    syncDrawingsToScreen(textAt, snapRows, endRow, {
+      hideMismatched: false,
+      rangeStart: 0,
+      rangeEnd: rowCount - 1,
+      allowRestore: source.messages.length > 0,
+    });
+    const g = { cw, ch, fontPx, theme: themeColors(), axis: axis.value, covered, textAt, index, endRow };
     const pool = new Map();
+    const reflowPool = new Map();
     for (const d of drawn.values()) {
-      const list = pool.get(d.ident) ?? [];
-      list.push(d);
-      pool.set(d.ident, list);
+      if (d.isReflow) {
+        const list = reflowPool.get(d.reflowKey) ?? [];
+        list.push(d);
+        reflowPool.set(d.reflowKey, list);
+      } else {
+        const list = pool.get(d.ident) ?? [];
+        list.push(d);
+        pool.set(d.ident, list);
+      }
+    }
+
+    // Fast path: reuse mounted reflow blocks whose visible rows still match verbatim (0 DOM churn),
+    // including blocks partially scrolled past the top edge or `endRow`.
+    const fresh = [];
+    const claimedByReflow = new Set();
+    const claimedRows = new Set();
+    const liveReflows = [];
+    for (const list of reflowPool.values()) {
+      for (let i = list.length - 1; i >= 0; i--) {
+        const d = list[i];
+        const matchedHere = reflowIntact(d, textAt, endRow, matches);
+        if (!matchedHere) continue;
+        list.splice(i, 1);
+        for (const m of matchedHere) claimedByReflow.add(m);
+        for (const r of d.rows.keys()) if (r >= 0 && r < endRow) claimedRows.add(r);
+        if (matchedHere.length) d.matches = matchedHere;
+        d.stale = false;
+        liveReflows.push(d);
+      }
     }
 
     // Pass 1 (Write-Build): match existing drawings, attach new/pooled covers hidden, and clear
@@ -813,6 +1006,7 @@ export function createMathOverlay({
     const work = [];
     const measureTargets = [];
     for (const match of matches) {
+      if (claimedByReflow.has(match)) continue;
       const plan = planMatch(match);
       const ident = identOf(match);
       const shape = shapeOf(match);
@@ -886,15 +1080,150 @@ export function createMathOverlay({
       target.size = size;
     }
 
+    // Elastic Reflow Pass (real layout engines only): upgrade non-table, link-free bands that hold
+    // space-starved, wrapped, or high-void formulas so horizontal voids collapse and tall formulas
+    // borrow vertical room from nearby blank rows.
+    const probeEl = doc.createElement('div');
+    const canReflow = typeof probeEl.getBoundingClientRect === 'function' && typeof probeEl.cloneNode === 'function';
+    if (canReflow && work.length) {
+      const triggerMatches = new Set();
+      const hardFailMatches = new Set();
+      const nonReflowDisplayRows = new Set();
+      const rowWaste = new Map();
+      const rowInlines = new Map();
+      for (const item of work) {
+        const { match, plan } = item;
+        const disp = plan === 'render-display';
+        const key = `${disp ? 'D' : 'I'}|${fontPx}|${match.item.tex}`;
+        const sz = item.built?.size ?? item.d?.size ?? sizes.get(key);
+        if (plan === 'render-display') {
+          if (sz && sz.w > 0 && sz.h > 0) {
+            const area = displayArea(match, covered, textAt, endRow);
+            let { top, bottom } = area;
+            if (sz.h * NATURAL_SCALE > (bottom - top + 1) * ch) {
+              if (area.above) top -= 1;
+              if (area.below) bottom += 1;
+            }
+            const col0 = Math.min(...match.segments.map((s) => s.col0));
+            const dw = Math.max(1, term.cols - col0) * cw;
+            const dh = (bottom - top + 1) * ch;
+            const sc = fitScale(dw, dh, sz.w, sz.h, NATURAL_SCALE);
+            if (sc < DISPLAY_MIN_SCALE) {
+              triggerMatches.add(match);
+              hardFailMatches.add(match);
+            } else {
+              for (let r = top; r <= bottom; r++) nonReflowDisplayRows.add(r);
+            }
+          }
+        } else if (plan === 'mark') {
+          triggerMatches.add(match);
+          hardFailMatches.add(match);
+        } else if (matchNeedsReflow(match, sz, cw, ch, INLINE_MIN_SCALE, fitScale)) {
+          triggerMatches.add(match);
+          if (match.segments.length === 1 && sz) {
+            const s = match.segments[0];
+            if (fitScale((s.col1 - s.col0 + 1) * cw, ch, sz.w, sz.h, NATURAL_SCALE) < INLINE_MIN_SCALE) {
+              hardFailMatches.add(match);
+            }
+          } else if (match.segments.length > 1 && !item.splitEntries) {
+            hardFailMatches.add(match);
+          }
+        } else if (plan === 'render-inline' && sz) {
+          const w = inlineWasteCols(match, sz, cw, ch, fitScale);
+          if (w > 0) {
+            const r = match.segments[0].row;
+            rowWaste.set(r, (rowWaste.get(r) ?? 0) + w);
+            const list = rowInlines.get(r) ?? [];
+            list.push(match);
+            rowInlines.set(r, list);
+          }
+        }
+      }
+      for (const [r, totalWaste] of rowWaste) {
+        if (totalWaste >= ROW_WASTE_COLS) {
+          for (const m of rowInlines.get(r) ?? []) triggerMatches.add(m);
+        }
+      }
+      if (triggerMatches.size) {
+        const metas = classifyRows(term, endRow, g.theme, colorsAt);
+        const remainingMatches = work.map((it) => it.match);
+        const { bands } = planReflowBands(metas, remainingMatches, triggerMatches, term.cols, { hardFailMatches });
+        const reservedRows = new Set([...claimedRows, ...nonReflowDisplayRows]);
+        const renderMath = (tex, display, px) => {
+          const k = `${display ? 'D' : 'I'}|${px}|${tex}`;
+          const el = typesetBody(k, tex, display, px);
+          if (!el) return null;
+          el.className = display ? 'ws-math-disp-body' : 'ws-math-inline-katex';
+          return el;
+        };
+        for (const band of bands) {
+          if (band.matches.some((m) => m.segments.some((s) => reservedRows.has(s.row)))) continue;
+          const buildOpts = (b, extra) => buildBandDOM({
+            doc, term, band: b, theme: g.theme, cw, ch, fontPx,
+            readColors: colorsAt, renderMath, axisCol: g.axis, ...extra,
+          });
+          const initial = buildOpts(band, {});
+          if (!initial) continue;
+          setStyle(initial.block, 'visibility', 'hidden');
+          layer.appendChild(initial.block);
+          const fitted = fitBandVertically({
+            band,
+            built: initial,
+            layer,
+            metas,
+            ch,
+            fontPx,
+            claimedRows: reservedRows,
+            measureHeight: (el) => el.getBoundingClientRect().height,
+            rebuild: (b, opts) => buildOpts(b, opts),
+          });
+          if (!fitted) continue;
+          const { top, bottom, availH, built: doneBuilt } = fitted;
+          const blockW = term.cols * cw;
+          place(doneBuilt.block, 0, top * ch, blockW, availH);
+          setStyle(doneBuilt.block, 'visibility', '');
+          const rows = rowRange(top, bottom);
+          for (const r of rows) {
+            reservedRows.add(r);
+            claimedRows.add(r);
+          }
+          for (const m of band.matches) claimedByReflow.add(m);
+          const matchSig = band.matches.map(identOf).join('\u0001');
+          const reflowKey = `${rows.map(textAt).join('\n')}\u0002${matchSig}`;
+          liveReflows.push({
+            isReflow: true,
+            ident: `R|${matchSig.slice(0, 64)}`,
+            reflowKey,
+            matchSig,
+            matchIdents: new Set(band.matches.map(identOf)),
+            nodes: [doneBuilt.block],
+            rows: rowsOf(rows, textAt),
+            rects: [{ x0: 0, y0: top * ch, x1: blockW, y1: top * ch + availH }],
+            matches: band.matches,
+            matchEls: doneBuilt.matchEls,
+            stale: false,
+            fontStale: false,
+          });
+        }
+      }
+    }
+
+    for (const d of liveReflows) fresh.push(d);
+
     // Pass 3 (Write-Layout): position every cover/mark using only cached sizes (zero layout reads).
-    const fresh = [];
     for (const item of work) {
       const { match, plan, ident, shape } = item;
       let d = item.d;
-      let done = false;
       const dropSplit = (recycle) => {
         for (const e of item.splitEntries ?? []) dropPiece(e.piece, recycle);
       };
+      if (claimedByReflow.has(match)) {
+        if (d) dropNodes(d, true);
+        if (item.built) dropNodes(item.built, true);
+        dropSplit(true);
+        continue;
+      }
+      let done = false;
       if (plan !== 'mark') {
         if (d?.pieces?.length && d.splitEntries) {
           const synced = d.splitEntries.map((e, i) => ({ ...e, seg: match.segments[i] ?? e.seg }));
@@ -953,10 +1282,35 @@ export function createMathOverlay({
       Object.assign(d, { ident, plan, shape, match, stale: false });
       fresh.push(d);
     }
+    const workRows = new Set();
+    for (const d of fresh) {
+      if (d.isReflow) continue;
+      for (const r of d.rows?.keys?.() ?? []) if (r >= 0 && r < endRow) workRows.add(r);
+    }
     for (const list of pool.values()) {
       for (const d of list) {
-        if (!d.stale && stillThere(d, textAt)) fresh.push(d);
-        else dropNodes(d, true);
+        const overlapsReflow = [...d.rows.keys()].some((r) => claimedRows.has(r));
+        if (stillThere(d, textAt, endRow)) {
+          if (!d.stale && !overlapsReflow) fresh.push(d);
+          else dropNodes(d, true);
+        } else if (!d.noFit && !d.fontStale && (d.cover || d.pieces?.length)) {
+          parkOverscan(d, null);
+        } else {
+          dropNodes(d, true);
+        }
+      }
+    }
+    for (const list of reflowPool.values()) {
+      for (const d of list) {
+        const overlapsAny = [...d.rows.keys()].some((r) => claimedRows.has(r) || workRows.has(r));
+        if (stillThere(d, textAt, endRow)) {
+          if (!d.stale && !d.fontStale && !overlapsAny && source.messages.length) fresh.push(d);
+          else dropNodes(d, false);
+        } else if (!d.fontStale) {
+          parkOverscan(d, null);
+        } else {
+          dropNodes(d, false);
+        }
       }
     }
     // Ids follow the formula, not the drawing: a rebuild (new fonts, the typesetter arriving) keeps
@@ -970,13 +1324,77 @@ export function createMathOverlay({
       next.set(d.id, d);
     }
     drawn = next;
-    if (hoverId && !drawn.has(hoverId)) hideCard();
+    const hoverOwner = hoverId && hoverId.includes('@') ? hoverId.slice(0, hoverId.lastIndexOf('@')) : hoverId;
+    if (hoverId && !drawn.has(hoverId) && !drawn.has(hoverOwner)) hideCard();
   }
 
   // Something on screen still owns the cells: a press that may become a selection, a selection, a
   // resize redraw in flight. A touch swipe is scrolling: re-anchoring goes on under it.
   function blocked() {
     return (press && !(press.touch && press.moved)) || selecting || heldUntil > now();
+  }
+
+  function schedulePrewarm(fontPx) {
+    if (disposed || prewarmTimer !== null || !source.messages.length || !lastMatchedMsgs.size) return;
+    if (typeof win?.requestAnimationFrame !== 'function' && typeof win?.requestIdleCallback !== 'function') return;
+    const runIdle = () => {
+      prewarmTimer = null;
+      if (disposed || hidden() || blocked()) return;
+      const extractor = getExtractor?.();
+      if (!extractor?.sourceEntry) return;
+      const msgs = source.messages;
+      const wanted = new Set();
+      for (const mi of lastMatchedMsgs) {
+        for (let delta = -PREWARM_NEIGHBORS; delta <= PREWARM_NEIGHBORS; delta++) {
+          const idx = mi + delta;
+          if (idx >= 0 && idx < msgs.length) wanted.add(idx);
+        }
+      }
+      let done = 0;
+      for (const idx of wanted) {
+        if (done >= PREWARM_BATCH) break;
+        const entry = extractor.sourceEntry(msgs[idx]);
+        entry.prose();
+        for (const { it } of entry.keyed ?? []) {
+          if (done >= PREWARM_BATCH) break;
+          const key = `${it.display ? 'D' : 'I'}|${fontPx}|${it.tex}`;
+          if (templates.has(key) || sizes.get(key) === null) continue;
+          typesetBody(key, it.tex, it.display, fontPx);
+          done += 1;
+        }
+      }
+    };
+    if (typeof win?.requestIdleCallback === 'function') {
+      prewarmTimer = { idle: true, id: win.requestIdleCallback(runIdle, { timeout: 500 }) };
+    } else {
+      prewarmTimer = { idle: false, id: setTimer(runIdle, 180) };
+    }
+  }
+
+  function paintCached() {
+    if (disposed || running || hidden() || blocked()) return;
+    if (term?.modes?.synchronizedOutputMode === true) return;
+    if (!source.messages.length) return;
+    const extractor = getExtractor?.();
+    if (!extractor || !ensureLayer()) return;
+    const buffer = term.buffer?.active;
+    const index = screenIndex(buffer, term.rows, term.cols);
+    const matched = new Set();
+    paint(locateFormulas(index, source.messages, extractor, { matchedMessages: matched }), index);
+    if (matched.size) {
+      lastMatchedMsgs = matched;
+      schedulePrewarm(Number(term?.options?.fontSize) || 12);
+    }
+    setHeld(false);
+  }
+
+  function scheduleScrollPaint() {
+    if (disposed || scrollRaf !== null || !source.messages.length) return;
+    if (typeof win?.requestAnimationFrame !== 'function') return;
+    scrollRaf = win.requestAnimationFrame(() => {
+      scrollRaf = null;
+      paintCached();
+    });
   }
 
   async function run() {
@@ -1009,7 +1427,12 @@ export function createMathOverlay({
       }
       const buffer = term.buffer?.active;
       const index = screenIndex(buffer, term.rows, term.cols);
-      paint(locateFormulas(index, source.messages, extractor), index);
+      const matched = new Set();
+      paint(locateFormulas(index, source.messages, extractor, { matchedMessages: matched }), index);
+      if (matched.size) {
+        lastMatchedMsgs = matched;
+        schedulePrewarm(Number(term?.options?.fontSize) || 12);
+      }
       setHeld(false);
     } finally {
       running = false;
@@ -1020,10 +1443,21 @@ export function createMathOverlay({
     }
   }
 
+  function fitsAt(d, k, textAt, endRow) {
+    let seen = 0;
+    for (const [r, text] of d.rows) {
+      const at = r + k;
+      if (at < 0 || at >= endRow) continue;
+      if (textAt(at) !== text) return false;
+      if (text.trim()) seen += 1;
+    }
+    return seen > 0;
+  }
+
   // How far a drawing's rows moved: the smallest shift (rows) under which every row it covered that
   // is still on screen shows the same text again, with at least one non-blank row among them; null
   // when no shift explains the screen. `where` maps a row text to the rows that show it now.
-  function shiftOf(d, textAt, where, rows, allowZero) {
+  function shiftOf(d, textAt, where, endRow, allowZero) {
     const candidates = new Set();
     for (const [r, text] of d.rows) {
       if (!text.trim()) continue;
@@ -1032,18 +1466,7 @@ export function createMathOverlay({
     let best = null;
     for (const k of candidates) {
       if ((k === 0 && !allowZero) || (best !== null && Math.abs(k) >= Math.abs(best))) continue;
-      let seen = 0;
-      let fits = true;
-      for (const [r, text] of d.rows) {
-        const at = r + k;
-        if (at < 0 || at >= rows) continue;
-        if (textAt(at) !== text) {
-          fits = false;
-          break;
-        }
-        if (text.trim()) seen += 1;
-      }
-      if (fits && seen) best = k;
+      if (fitsAt(d, k, textAt, endRow)) best = k;
     }
     return best;
   }
@@ -1058,53 +1481,227 @@ export function createMathOverlay({
     }
     d.rows = new Map([...d.rows].map(([r, text]) => [r + k, text]));
     d.rects = d.rects.map((b) => ({ ...b, y0: b.y0 + dy, y1: b.y1 + dy }));
-    d.match = { ...d.match, segments: d.match.segments.map((s) => ({ ...s, row: s.row + k })) };
+    if (d.isReflow) {
+      d.matches = d.matches.map((m) => ({ ...m, segments: m.segments.map((s) => ({ ...s, row: s.row + k })) }));
+    } else if (d.match) {
+      d.match = { ...d.match, segments: d.match.segments.map((s) => ({ ...s, row: s.row + k })) };
+    }
   }
 
-  // A repaint that changes the text under a drawn formula: when the same text shows up some rows
-  // away (Claude Code or tmux scrolled), the drawing moves with it in the same frame; otherwise it
-  // hides until the next re-anchor. A hidden drawing whose text comes back (a frame drawn in two
-  // writes) shows again. Cursor blinks and selection repaints leave the text alone and keep it.
-  function onRender(range) {
-    if (disposed || !drawn.size) return;
-    const rows = term.rows ?? 0;
-    const start = Number.isInteger(range?.start) ? range.start : 0;
-    const end = Number.isInteger(range?.end) ? range.end : rows - 1;
-    const textCache = new Array(rows);
-    const textAt = (r) => (textCache[r] ??= rowText(r));
-    let index = null;
-    const where = () => {
-      if (index) return index;
-      index = new Map();
-      for (let r = 0; r < rows; r++) {
-        const t = textAt(r);
-        const list = index.get(t) ?? [];
-        list.push(r);
-        index.set(t, list);
+  function restoreFromOverscan(textAt, where, endRow) {
+    const fullRows = new Set();
+    const inlineRows = new Set();
+    const inlineRects = [];
+    for (const d of drawn.values()) {
+      if (d.stale) continue;
+      if (d.isReflow || d.plan === 'render-display') {
+        for (const r of d.rows.keys()) if (r >= 0 && r < endRow) fullRows.add(r);
+      } else {
+        for (const r of d.rows.keys()) if (r >= 0 && r < endRow) inlineRows.add(r);
+        for (const b of d.rects ?? []) inlineRects.push(b);
       }
-      return index;
-    };
+    }
+    let restored = false;
+    const entries = [...overscan.entries()];
+    for (const [key, p] of entries) {
+      if (p.fontStale) continue;
+      let k = null;
+      if (p.parkedAtTop !== null && p.parkedAtTop !== undefined) {
+        const exactK = p.parkedAtTop - virtualTop;
+        if (fitsAt(p, exactK, textAt, endRow)) k = exactK;
+      }
+      if (k === null) {
+        const cand = shiftOf(p, textAt, where, endRow, true);
+        if (cand !== null) {
+          let totalNonBlank = 0;
+          let seenNonBlank = 0;
+          let anyUnique = false;
+          let anyLong = false;
+          for (const [r, txt] of p.rows) {
+            const trimmed = txt.trim();
+            if (!trimmed) continue;
+            totalNonBlank += 1;
+            const at = r + cand;
+            if (at < 0 || at >= endRow) continue;
+            seenNonBlank += 1;
+            if ((where().get(txt)?.length ?? 0) === 1) anyUnique = true;
+            if (trimmed.length >= 8) anyLong = true;
+          }
+          if (seenNonBlank >= 2 || seenNonBlank === totalNonBlank || anyUnique || anyLong) k = cand;
+        }
+      }
+      if (k === null) continue;
+      const isFull = Boolean(p.isReflow || p.plan === 'render-display');
+      const visRows = [];
+      let clash = false;
+      for (const r of p.rows.keys()) {
+        const at = r + k;
+        if (at < 0 || at >= endRow) continue;
+        if (fullRows.has(at) || (isFull && inlineRows.has(at))) { clash = true; break; }
+        visRows.push(at);
+      }
+      if (clash || !visRows.length) continue;
+      const dy = k * cell.ch;
+      const shiftedRects = (p.rects ?? []).map((b) => ({ x0: b.x0, y0: b.y0 + dy, x1: b.x1, y1: b.y1 + dy }));
+      if (!isFull) {
+        for (const b of shiftedRects) {
+          if (inlineRects.some((o) => b.x0 < o.x1 && b.x1 > o.x0 && b.y0 < o.y1 && b.y1 > o.y0)) {
+            clash = true;
+            break;
+          }
+        }
+        if (clash) continue;
+      }
+      overscan.delete(key);
+      p.parkedAtTop = null;
+      p.stale = false;
+      for (const n of p.nodes) {
+        setStyle(n, 'visibility', '');
+        layer.appendChild(n);
+      }
+      if (k) shiftDrawing(p, k);
+      let id = p.id;
+      if (!id || drawn.has(id)) {
+        let n = 0;
+        while (drawn.has(`${p.ident}#${n}`)) n += 1;
+        id = `${p.ident}#${n}`;
+        p.id = id;
+      }
+      drawn.set(id, p);
+      if (isFull) {
+        for (const r of visRows) fullRows.add(r);
+      } else {
+        for (const r of visRows) inlineRows.add(r);
+        for (const b of shiftedRects) inlineRects.push(b);
+      }
+      restored = true;
+    }
+    return restored;
+  }
+
+  // Reconcile mounted drawings and the virtual overscan cache against the current content rows.
+  // Shared by both onRender (0 ms same-frame scroll tracking) and paint (when a timer beats xterm's
+  // onRender frame), so drawings never lose track of a scroll regardless of event order.
+  function syncDrawingsToScreen(textAt, curLines, curEnd, { hideMismatched, rangeStart, rangeEnd, allowRestore }) {
+    const where = makeRowWhere((r) => curLines[r], curEnd);
+    const scrollDelta = lastScreen.rows.length
+      ? detectScrollDelta(lastScreen.rows, curLines, where())
+      : 0;
+    if (scrollDelta) virtualTop -= scrollDelta;
+    lastScreen = { rows: curLines, endRow: curEnd };
+
+    if (!drawn.size && !overscan.size) return { scrollDelta, changed: false };
+
     let changed = false;
+    const toPark = [];
     for (const [id, d] of drawn) {
       let touched = d.stale;
+      let hasMismatch = false;
       for (const [row, text] of d.rows) {
-        if (touched) break;
-        if (row >= start && row <= end && row >= 0 && row < rows && textAt(row) !== text) touched = true;
+        if (row >= 0 && row < curEnd) {
+          if ((scrollDelta !== 0 || (row >= rangeStart && row <= rangeEnd)) && textAt(row) !== text) {
+            touched = true;
+            hasMismatch = true;
+            break;
+          }
+        } else if (scrollDelta !== 0) {
+          const nextRow = row + scrollDelta;
+          if (nextRow >= 0 && nextRow < curEnd) touched = true;
+        }
+      }
+      if (!touched && !stillThere(d, textAt, curEnd)) {
+        touched = true;
+        hasMismatch = true;
       }
       if (!touched) continue;
       changed = true;
-      const k = shiftOf(d, textAt, where, rows, d.stale);
+      let k = null;
+      if (scrollDelta !== 0 && fitsAt(d, scrollDelta, textAt, curEnd)) {
+        k = scrollDelta;
+      } else {
+        k = shiftOf(d, textAt, where, curEnd, d.stale || !hasMismatch);
+      }
       if (k !== null) {
         if (k) shiftDrawing(d, k);
         if (d.stale) for (const n of d.nodes) setStyle(n, 'visibility', '');
         d.stale = false;
         continue;
       }
-      if (d.stale) continue;
+      if (!d.stale && scrollDelta !== 0) {
+        let anyOnScreen = false;
+        for (const r of d.rows.keys()) {
+          const at = r + scrollDelta;
+          if (at >= 0 && at < curEnd) { anyOnScreen = true; break; }
+        }
+        if (!anyOnScreen) {
+          toPark.push([id, d]);
+          continue;
+        }
+      }
+      if (!hideMismatched || d.stale) continue;
       d.stale = true;
       for (const n of d.nodes) setStyle(n, 'visibility', 'hidden');
-      if (hoverId === id) hideCard();
+      if (hoverId === id || hoverId?.startsWith(`${id}@`)) hideCard();
     }
+    for (const [id, d] of toPark) {
+      drawn.delete(id);
+      if (hoverId === id || hoverId?.startsWith(`${id}@`)) hideCard();
+      shiftDrawing(d, scrollDelta);
+      parkOverscan(d, virtualTop);
+    }
+    if (allowRestore && overscan.size) {
+      if (restoreFromOverscan(textAt, where, curEnd)) changed = true;
+    }
+    return { scrollDelta, changed };
+  }
+
+  // A repaint that changes the text under a drawn formula: when the same text shows up some rows
+  // away (Claude Code or tmux scrolled), the drawing moves with it in the same frame; drawings that
+  // scroll completely off-screen are parked in the virtual overscan cache and restored in 0 ms on
+  // scroll-back. A hidden drawing whose text comes back (two-write redraw) shows again; cursor
+  // blinks and selection repaints leave the text alone and keep it.
+  function onRender(range) {
+    if (disposed || !layer) return;
+    if (term?.modes?.synchronizedOutputMode === true) return;
+    const rows = term.rows ?? 0;
+    if (!(rows > 0)) return;
+    const start = Number.isInteger(range?.start) ? range.start : 0;
+    const end = Number.isInteger(range?.end) ? range.end : rows - 1;
+    // Fast path: a narrow repaint (cursor blink / single-row spinner) that touches no drawn row
+    // and cannot scroll content reads zero buffer lines.
+    if (end - start < 2 && !overscan.size) {
+      let hits = false;
+      for (const d of drawn.values()) {
+        if (d.stale) { hits = true; break; }
+        for (const row of d.rows.keys()) {
+          if (row >= start && row <= end) { hits = true; break; }
+        }
+        if (hits) break;
+      }
+      if (!hits) return;
+    }
+    // Typing inside the bottom input box (below liveEndRow) never moves conversation rows.
+    if (liveEndRow > 0 && liveEndRow < rows && start >= liveEndRow && end - start < 2) return;
+
+    const textCache = new Array(rows);
+    const textAt = (r) => (r >= 0 && r < rows ? (textCache[r] ??= rowText(r)) : '');
+    if (end === start && start < lastScreen.rows.length && textAt(start) === lastScreen.rows[start]) {
+      let anyStale = false;
+      for (const d of drawn.values()) if (d.stale) { anyStale = true; break; }
+      if (!anyStale) return;
+    }
+    const curEnd = contentEndFromText(textAt, rows);
+    if (cell.ch > 0 && curEnd !== liveEndRow) syncLayerClip(curEnd, cell.ch);
+
+    const curLines = new Array(curEnd);
+    for (let r = 0; r < curEnd; r++) curLines[r] = textAt(r);
+    const { scrollDelta, changed } = syncDrawingsToScreen(textAt, curLines, curEnd, {
+      hideMismatched: true,
+      rangeStart: start,
+      rangeEnd: end,
+      allowRestore: true,
+    });
+    if (scrollDelta !== 0) scheduleScrollPaint();
     if (changed) onActivity();
   }
 
@@ -1134,9 +1731,23 @@ export function createMathOverlay({
     if (!r) return null;
     const x = clientX - r.left;
     const y = clientY - r.top;
+    if (y < 0 || (liveEndRow > 0 && cell.ch > 0 && y >= liveEndRow * cell.ch)) return null;
     for (const [id, entry] of drawn) {
       if (entry.stale) continue;
-      if (entry.rects.some((b) => x >= b.x0 && x < b.x1 && y >= b.y0 && y < b.y1)) return { id, entry };
+      if (!entry.rects.some((b) => x >= b.x0 && x < b.x1 && y >= b.y0 && y < b.y1)) continue;
+      if (entry.isReflow) {
+        for (let i = 0; i < (entry.matchEls?.length ?? 0); i++) {
+          const item = entry.matchEls[i];
+          const mr = item.el?.getBoundingClientRect?.();
+          if (!mr) continue;
+          if (clientX >= mr.left && clientX <= mr.right && clientY >= mr.top && clientY <= mr.bottom) {
+            const localRect = { x0: mr.left - r.left, y0: mr.top - r.top, x1: mr.right - r.left, y1: mr.bottom - r.top };
+            return { id: `${id}@${i}`, ownerId: id, entry: { match: item.match, rects: [localRect] } };
+          }
+        }
+        continue;
+      }
+      return { id, entry };
     }
     return null;
   }
@@ -1202,8 +1813,8 @@ export function createMathOverlay({
     clearTimer(hoverTimer);
     hoverTimer = setTimer(() => {
       hoverTimer = null;
-      const again = drawn.get(hit.id);
-      if (again && !again.stale) showCard(hit.id, again);
+      const again = drawn.get(hit.ownerId ?? hit.id);
+      if (again && !again.stale) showCard(hit.id, hit.ownerId ? hit.entry : again);
     }, HOVER_MS);
   }
 
@@ -1276,6 +1887,7 @@ export function createMathOverlay({
   function onVisibility() {
     invalidateRect();
     if (hidden()) {
+      cancelAsyncVisuals();
       releasePress();
       hideCard();
       return;
@@ -1325,7 +1937,11 @@ export function createMathOverlay({
       return;
     }
     sizes.clear();
-    for (const d of drawn.values()) d.noFit = false; // what did not fit in the fallback face may now
+    clearOverscan(false);
+    for (const d of drawn.values()) {
+      d.noFit = false; // what did not fit in the fallback face may now
+      if (d.isReflow) d.fontStale = true;
+    }
     schedule(SETTLE_MS);
   });
   onActivity();
@@ -1336,13 +1952,14 @@ export function createMathOverlay({
       forceFetch = true;
       schedule(0);
     },
-    get matches() { return [...drawn.values()].map((e) => e.match); },
+    get matches() { return [...drawn.values()].flatMap((e) => (e.isReflow ? e.matches : [e.match])); },
     dispose() {
       if (disposed) return;
       disposed = true;
       clearTimer(settleTimer);
       clearTimer(trailTimer);
       clearTimer(retryTimer);
+      cancelAsyncVisuals();
       hideCard();
       for (const off of disposers.splice(0)) {
         try { off(); } catch {}
@@ -1351,6 +1968,7 @@ export function createMathOverlay({
       layer = null;
       screenRect = null;
       drawn = new Map();
+      clearOverscan(false);
       clearPool();
     },
   };

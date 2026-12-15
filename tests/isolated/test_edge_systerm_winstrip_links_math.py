@@ -464,20 +464,24 @@ def test_edge_terminal_osc8_file_links_missing_and_external_schemes(edge_workspa
 
 # The answer as Claude Code shows it (emphasis ate the stars) and as the transcript stores it.
 _OVERLAY_SCREEN = (
-    "The quantity $a_1 + b_1$ is the first pair and $\\frac{a}{b}$ is a fraction.\n"
+    "The quantity $a_1 + b_1$ is the first pair here.\n"
     "\n"
     "  $$E=mc^2$$\n"
     "\n"
     "Stars got eaten here: $abc + d + e + f$ in this line.\n"
-    "Too tall for one row: $\\dfrac{\\dfrac{a}{b}}{\\dfrac{c}{d}}$ stays marked.\n"
+    "Too tall for one row: $\\dfrac{\\dfrac{a}{b}}{\\dfrac{c}{d}}$ rescued by reflow.\n"
+    "\n"
+    "\n"
+    "│ Table cell too tall: $\\dfrac{\\dfrac{a}{b}}{\\dfrac{c}{d}}$ stays marked │ $\\frac{a}{b}$ │\n"
     "\n"
     "14 +  $a_1 + b_1$ , copied into a diff\n"
 )
 _OVERLAY_SOURCE = (
-    "The quantity $a_1 + b_1$ is the first pair and $\\frac{a}{b}$ is a fraction.\n\n"
+    "The quantity $a_1 + b_1$ is the first pair here.\n\n"
     "$$E=mc^2$$\n\n"
     "Stars got eaten here: $a*b*c + d + e + f$ in this line.\n"
-    "Too tall for one row: $\\dfrac{\\dfrac{a}{b}}{\\dfrac{c}{d}}$ stays marked."
+    "Too tall for one row: $\\dfrac{\\dfrac{a}{b}}{\\dfrac{c}{d}}$ rescued by reflow.\n\n"
+    "| Table cell too tall: $\\dfrac{\\dfrac{a}{b}}{\\dfrac{c}{d}}$ stays marked | $\\frac{a}{b}$ |"
 )
 
 _OVERLAY_BOXES = r"""() => {
@@ -750,6 +754,7 @@ def test_edge_term_math_inplace_overlay_renders_from_session_source(edge_workspa
         _shell_command(page, _MAIN, f"/bin/cat {shlex.quote(str(fixture))}")
         _screen_has(page, "Stars got eaten here")
         page.wait_for_function("() => document.querySelectorAll('.ws-math-layer .ws-math-inplace').length === 4"
+                               " && document.querySelectorAll('.ws-math-layer .ws-math-block').length === 1"
                                " && document.querySelectorAll('.ws-math-layer .ws-math-mark').length === 1",
                                timeout=8000)
         state = page.evaluate(_OVERLAY_BOXES)
@@ -760,8 +765,9 @@ def test_edge_term_math_inplace_overlay_renders_from_session_source(edge_workspa
         assert all("scale(" in b["transform"] for b in rendered)
         assert all(b["styleTop"] == "" and "translate3d(" in b["styleTransform"] for b in state["boxes"]), state["boxes"]
         # Each box covers exactly the cells of its screen form, with inline formulas visually centred
-        # inside their box; emphasis ate the stars of `a*b*c` on screen, and the source still finds it.
-        for text in ("$a_1 + b_1$", "$\\frac{a}{b}$", "$abc + d + e + f$"):
+        # inside their box (except alone inside a table cell, which left-aligns); emphasis ate the
+        # stars of `a*b*c` on screen, and the source still finds it.
+        for text, centered in (("$a_1 + b_1$", True), ("$\\frac{a}{b}$", False), ("$abc + d + e + f$", True)):
             left, top, width = _expected_box(state, text)
             match = next(
                 (b for b in rendered if abs(b["left"] - left) < 0.5 and abs(b["top"] - top) < 0.5
@@ -769,11 +775,26 @@ def test_edge_term_math_inplace_overlay_renders_from_session_source(edge_workspa
                 None,
             )
             assert match is not None, (text, rendered)
-            body_center = match["body"]["left"] + match["body"]["width"] / 2
-            box_center = match["left"] + match["width"] / 2
-            assert abs(body_center - box_center) < 1.5, (text, match)
-        # Nested display-style fractions need about three rows: too small at one, so only marked.
-        left, top, width = _expected_box(state, "$\\dfrac{\\dfrac{a}{b}}{\\dfrac{c}{d}}$")
+            if centered:
+                body_center = match["body"]["left"] + match["body"]["width"] / 2
+                box_center = match["left"] + match["width"] / 2
+                assert abs(body_center - box_center) < 1.5, (text, match)
+        # In prose with a nearby blank row, elastic reflow rescues the nested 3-story fraction into a
+        # .ws-math-block without clipping; inside a boxed table cell it stays marked.
+        reflow_info = page.evaluate("""() => {
+            const b = document.querySelector('.ws-math-layer .ws-math-block');
+            const inner = b?.querySelector('.ws-math-flow-inner');
+            return b ? {
+                katex: !!b.querySelector('.katex'),
+                error: !!b.querySelector('.katex-error'),
+                mathml: !!b.querySelector('.katex-mathml'),
+                clipped: inner.getBoundingClientRect().height > b.getBoundingClientRect().height + 1,
+            } : null;
+        }""")
+        assert reflow_info == {"katex": True, "error": False, "mathml": False, "clipped": False}, reflow_info
+        table_row = next(i for i, line in enumerate(state["lines"]) if "Table cell too tall" in line)
+        table_col = state["lines"][table_row].index("$\\dfrac{\\dfrac{a}{b}}{\\dfrac{c}{d}}$")
+        left, top, width = table_col * state["cw"], table_row * state["ch"], len("$\\dfrac{\\dfrac{a}{b}}{\\dfrac{c}{d}}$") * state["cw"]
         assert len(marked) == 1 and abs(marked[0]["left"] - left) < 0.5 and abs(marked[0]["top"] - top) < 0.5 and abs(marked[0]["width"] - width) < 0.5, (left, top, width, marked)
         # The display formula owns its row: its box starts at its first cell. At KaTeX's own size it is
         # taller than a row, so it takes the blank row above and below instead of shrinking, and it is
@@ -832,3 +853,199 @@ def test_edge_term_math_inplace_overlay_renders_from_session_source(edge_workspa
             page.wait_for_timeout(50)
         page.wait_for_timeout(300)
         assert page.evaluate("document.querySelectorAll('.ws-math-layer .ws-math-inplace').length") == 4
+
+
+def test_edge_term_math_elastic_reflow_blockquote_display_and_hover(edge_workspace):
+    from playwright.sync_api import expect
+
+    bq_source = (
+        "- Official solution:\n"
+        "  > *After $k$ frames each station waits one ring latency time.*\n"
+        "  > $$\\rho_{\\max} = \\frac{M \\cdot k \\cdot X_{\\text{frame}}}{M(k \\cdot X_{\\text{frame}} + X_{\\text{token}} + \\tau) + \\tau}$$\n"
+        "  Because single-frame waits once ($\\tau'$) per token cycle.\n"
+    )
+    bq_screen = (
+        "  - Official solution:\n"
+        "  ▎ After $k$ frames each station waits one ring latency time.\n"
+        "  ▎ $$\\rho_{\\max} = \\frac{M \\cdot k \\cdot X_{\\text{frame}}}{M(k \\cdot X_{\\text{frame}} + X_{\\text{token}} + \\tau) + \\tau}$$\n"
+        "  ▎ Because single-frame waits once ($\\tau'$) per token cycle.\n"
+        "\n"
+        "  ---\n"
+    )
+    with edge_workspace() as ws:
+        page = _open(ws)
+        page.route("**/api/term/math", lambda route: route.fulfill(
+            status=200, content_type="application/json",
+            body=json.dumps({"session": True, "sid": "bq", "stamp": "bq-1", "unchanged": False, "messages": [bq_source]}),
+        ))
+        fixture = ws.root / "bq-math.txt"
+        fixture.write_text(bq_screen, encoding="utf-8")
+        _shell_command(page, _MAIN, f"/bin/cat {shlex.quote(str(fixture))}")
+        _screen_has(page, "per token cycle.")
+        page.wait_for_function("() => document.querySelectorAll('.ws-math-layer .ws-math-block').length === 1"
+                               " && document.querySelectorAll('.ws-math-layer .ws-math-mark').length === 0",
+                               timeout=8000)
+        info = page.evaluate("""() => {
+            const b = document.querySelector('.ws-math-layer .ws-math-block');
+            const inner = b.querySelector('.ws-math-flow-inner');
+            const disp = b.querySelector('.ws-math-disp-body');
+            const dr = disp.getBoundingClientRect();
+            return {
+                katexCount: b.querySelectorAll('.katex').length,
+                errors: b.querySelectorAll('.katex-error').length,
+                clipped: inner.getBoundingClientRect().height > b.getBoundingClientRect().height + 1,
+                quoteBars: b.querySelectorAll('.ws-math-quote-bar').length,
+                dispCenter: [dr.left + dr.width / 2, dr.top + dr.height / 2],
+            };
+        }""")
+        assert info["katexCount"] == 3 and info["errors"] == 0 and info["clipped"] is False and info["quoteBars"] == 3, info
+        # Hovering the reflowed display fraction opens the tooltip card with the full original LaTeX copy.
+        page.mouse.move(*info["dispCenter"])
+        card = page.locator(".ws-math-pop")
+        expect(card).to_be_visible()
+        card.get_by_role("button", name="复制 LaTeX").click()
+        expect(card.get_by_role("button", name="已复制")).to_be_visible()
+        assert "\\rho_{\\max}" in page.evaluate("window.__edgeClipboard.writes")[-1]
+
+
+def test_edge_term_math_overscan_scroll_stability(edge_workspace):
+    bq_source = (
+        "- Official solution:\n"
+        "  > *After $k$ frames each station waits one ring latency time.*\n"
+        "  > $$\\rho_{\\max} = \\frac{M \\cdot k \\cdot X_{\\text{frame}}}{M(k \\cdot X_{\\text{frame}} + X_{\\text{token}} + \\tau) + \\tau}$$\n"
+        "  Because single-frame waits once ($\\tau'$) per token cycle.\n"
+    )
+    doc_lines = [
+        "  - Official solution:",
+        "  ▎ After $k$ frames each station waits one ring latency time.",
+        "  ▎ $$\\rho_{\\max} = \\frac{M \\cdot k \\cdot X_{\\text{frame}}}{M(k \\cdot X_{\\text{frame}} + X_{\\text{token}} + \\tau) + \\tau}$$",
+        "  ▎ Because single-frame waits once ($\\tau'$) per token cycle.",
+        "",
+        *[f"  Scroll filler paragraph line {i:02d} with distinct text {i * 31}" for i in range(60)],
+    ]
+    with edge_workspace() as ws:
+        page = _open(ws)
+        page.route("**/api/term/math", lambda route: route.fulfill(
+            status=200, content_type="application/json",
+            body=json.dumps({"session": True, "sid": "ov", "stamp": "ov-1", "unchanged": False, "messages": [bq_source]}),
+        ))
+
+        def draw_frame(offset):
+            page.evaluate("""([allLines, off]) => {
+                const t = window.__suiteTerms.main;
+                const rows = t.rows;
+                const contentRows = Math.max(8, rows - 3);
+                const slice = allLines.slice(off, off + contentRows);
+                while (slice.length < contentRows) slice.push('');
+                const rule = '─'.repeat(t.cols);
+                const frame = [...slice, rule, '❯ ', ''];
+                const out = '\\x1b[?2026h\\x1b[?1049h\\x1b[H\\x1b[2J' + frame.join('\\r\\n') + '\\x1b[?2026l';
+                t.write(out);
+            }""", [doc_lines, offset])
+
+        draw_frame(0)
+        page.wait_for_function("() => document.querySelectorAll('.ws-math-layer .ws-math-block').length === 1", timeout=8000)
+        # Wait for the one-time KaTeX webfont load + its 80 ms re-measure settle before capturing
+        # the steady-state reflow block reference for scroll invariance checks.
+        page.evaluate("() => document.fonts.ready")
+        page.wait_for_timeout(150)
+        initial = page.evaluate("""() => {
+            const layer = document.querySelector('.ws-math-layer');
+            const b = layer.querySelector('.ws-math-block');
+            window.__savedBlock = b;
+            return {
+                height: b.getBoundingClientRect().height,
+                layerBottom: layer.style.bottom,
+                layerHeight: parseFloat(layer.style.height),
+                screenHeight: document.querySelector('.xterm-screen').getBoundingClientRect().height,
+            };
+        }""")
+        assert initial["layerBottom"] == "auto" and initial["layerHeight"] < initial["screenHeight"], initial
+
+        # Scroll down 2 rows so the top of the reflow block clips past row 0: exact same DOM node kept,
+        # never truncated or rebuilt, with negative translate3d Y.
+        draw_frame(2)
+        page.wait_for_timeout(250)
+        partial = page.evaluate("""() => {
+            const layer = document.querySelector('.ws-math-layer');
+            const b = layer.querySelector('.ws-math-block');
+            return {
+                hasBlock: !!b,
+                sameNode: b === window.__savedBlock,
+                height: b?.getBoundingClientRect().height ?? null,
+                transform: b?.style.transform ?? null,
+                visibility: b?.style.visibility ?? null,
+                childClasses: Array.from(layer.children).map((c) => c.className),
+            };
+        }""")
+        assert partial["hasBlock"] and partial["sameNode"] is True, json.dumps({"initial": initial, "partial": partial}, ensure_ascii=False)
+        assert abs(partial["height"] - initial["height"]) < 0.5, (partial, initial)
+        assert partial["visibility"] == "" and ",-" in partial["transform"].replace(" ", ""), partial
+
+        # Scroll down 12 rows so the entire blockquote leaves the viewport -> parked in overscan.
+        draw_frame(12)
+        page.wait_for_function("() => document.querySelectorAll('.ws-math-layer .ws-math-block').length === 0", timeout=4000)
+
+        # Scroll back up to offset 0 -> exact same DOM node restored cleanly with full height and 0 marks!
+        draw_frame(6)
+        page.wait_for_timeout(60)
+        draw_frame(0)
+        page.wait_for_function("() => document.querySelectorAll('.ws-math-layer .ws-math-block').length === 1", timeout=4000)
+        restored = page.evaluate("""() => {
+            const b = document.querySelector('.ws-math-layer .ws-math-block');
+            return {
+                sameNode: b === window.__savedBlock,
+                height: b.getBoundingClientRect().height,
+                marks: document.querySelectorAll('.ws-math-layer .ws-math-mark').length,
+                visibility: b.style.visibility,
+            };
+        }""")
+        assert restored["sameNode"] is True and restored["marks"] == 0 and restored["visibility"] == "", restored
+        assert abs(restored["height"] - initial["height"]) < 0.5, (restored, initial)
+
+
+def test_edge_term_math_void_compression_and_mixed_exact_loose_emphasis(edge_workspace):
+    md_source = (
+        "把“去噪 $\\mathcal{O}$”反过来，变成“在干净 $\\mathcal{O}$ 下隔离去噪 $\\mathcal{U}$ 的局部片段”：\n\n"
+        "- 前提区 $\\mathcal{O}_{\\text{prem}}$ 保持 $\\sigma=0$，规划区 $\\mathcal{U}_{\\text{plan}}$ 加噪，"
+        "只保留每个位置看 $\\mathcal{O}_{\\text{prem}}$ + 自身周围半径 $w$。\n"
+        "- 检测期测 $\\mathcal{U}_{\\text{plan}}$ 的方差。\n"
+    )
+    screen_text = (
+        "  把“去噪 $\\mathcal{O}$”反过来，变成“在干净 $\\mathcal{O}$ 下隔离去噪 $\\mathcal{U}$ 的局部片段”：\n"
+        "\n"
+        "  - 前提区 $\\mathcal{O}_{\\text{prem}}$ 保持 $\\sigma=0$，规划区 $\\mathcal{U}{\\text{plan}}$ 加噪，\n"
+        "    只保留每个位置看 $\\mathcal{O}{\\text{prem}}$ + 自身周围半径 $w$。\n"
+        "  - 检测期测 $\\mathcal{U}_{\\text{plan}}$ 的方差。\n"
+        "\n"
+    )
+    with edge_workspace() as ws:
+        page = _open(ws)
+        page.route("**/api/term/math", lambda route: route.fulfill(
+            status=200, content_type="application/json",
+            body=json.dumps({"session": True, "sid": "mix", "stamp": "mix-1", "unchanged": False, "messages": [md_source]}),
+        ))
+        fixture = ws.root / "mixed-void.txt"
+        fixture.write_text(screen_text, encoding="utf-8")
+        _shell_command(page, _MAIN, f"clear; /bin/cat {shlex.quote(str(fixture))}")
+        _screen_has(page, "的方差。")
+        page.wait_for_function("() => document.querySelectorAll('.ws-math-layer .ws-math-block').length === 3"
+                               " && document.querySelectorAll('.ws-math-layer .ws-math-mark').length === 0",
+                               timeout=8000)
+        info = page.evaluate("""() => {
+            const blocks = [...document.querySelectorAll('.ws-math-layer .ws-math-block')];
+            return blocks.map((b) => ({
+                katex: b.querySelectorAll('.katex').length,
+                errors: b.querySelectorAll('.katex-error').length,
+                hasRawDollar: b.textContent.includes('$'),
+                hasRawMathcal: b.textContent.includes('mathcal'),
+                nobrQuotes: [...b.querySelectorAll('.ws-math-nobr')].filter((n) => n.textContent.includes('”')).length,
+            }));
+        }""")
+        assert len(info) == 3, info
+        assert all(b["errors"] == 0 and not b["hasRawDollar"] and not b["hasRawMathcal"] for b in info), info
+        # Line 1: 3 calligraphic symbols compressed with zero raw TeX and closing quote glued;
+        # Line 2: all 5 formulas (including both emphasis-eaten U_plan and O_prem) rendered;
+        # Line 3: exact U_plan rendered.
+        assert [b["katex"] for b in info] == [3, 5, 1], info
+        assert info[0]["nobrQuotes"] == 1, info

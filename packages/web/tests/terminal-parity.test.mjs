@@ -537,6 +537,10 @@ test('terminal math source: real delimiters only, currency and code ignored, key
 });
 
 import { acceptKey, locateFormulas, looseForm, screenIndex, splitWrappedTex } from '../terminal/math-locate.js';
+import {
+  buildBandDOM, classifyRows, detectScrollDelta, findSlidableBlank, fitBandVertically,
+  inlineWasteCols, matchNeedsReflow, planReflowBands,
+} from '../terminal/math-reflow.js';
 import { createMathOverlay, fitScale, paletteColor, planMatch } from '../terminal/math-overlay.js';
 
 // Real Claude Code 2.1.337 fullscreen screens (80/120 columns) of one crafted answer, plus its
@@ -1067,6 +1071,36 @@ test('terminal math locator: neighbours are read across rows, list markers, tabl
   const quoting = '我把 "omit the block index $b$" 换成了显式说明，正文其余部分保持不变。';
   assert.deepEqual(locate('  14 -lock index $b$. The inner product\n  我把 "omit the block index $b$" 换成了显式说明，正文其余部分保持不变。', quoting),
     [['$b$', [[1, 29, 31]]]]);
+  // Mixed exact + emphasis-eaten occurrences of the same formula on one screen: exact hits must
+  // not shadow loose hits where Markdown paired `_` across two formulas on another line.
+  const mixedMd = [
+    '- 前提区 $\\mathcal{O}_{\\text{prem}}$ 保持 $\\sigma=0$，规划区 $\\mathcal{U}_{\\text{plan}}$ 加噪，只看 $\\mathcal{O}_{\\text{prem}}$ + 自身。',
+    '- 检测期测 $\\mathcal{U}_{\\text{plan}}$ 的方差。',
+  ].join('\n');
+  const mixedScreen = [
+    '  - 前提区 $\\mathcal{O}_{\\text{prem}}$ 保持 $\\sigma=0$，规划区 $\\mathcal{U}{\\text{plan}}$ 加噪，只看 $\\mathcal{O}{\\text{prem}}$ + 自身。',
+    '  - 检测期测 $\\mathcal{U}_{\\text{plan}}$ 的方差。',
+  ].join('\n');
+  const mixedFound = locate(mixedScreen, mixedMd, 160).map(([src, segs]) => [src, segs[0][0]]);
+  assert.deepEqual(
+    mixedFound.filter(([src]) => src.includes('prem') || src.includes('plan')),
+    [
+      ['$\\mathcal{O}_{\\text{prem}}$', 0],
+      ['$\\mathcal{U}_{\\text{plan}}$', 0],
+      ['$\\mathcal{O}_{\\text{prem}}$', 0],
+      ['$\\mathcal{U}_{\\text{plan}}$', 1],
+    ],
+  );
+  // Same formula intact in prose AND wrapped inside a boxed table cell on the same screen: both found.
+  const proseAndTableMd = 'Note $\\alpha_1 + \\beta_1$ in prose.\n\n| eq | v |\n|---|---|\n| $\\alpha_1 + \\beta_1$ | 1 |';
+  const proseAndTableScreen = [
+    '  Note $\\alpha_1 + \\beta_1$ in prose.',
+    '  ┌───────────┬───┐',
+    '  │ $\\alpha_1 │ 1 │',
+    '  │ +\\beta_1$ │   │',
+    '  └───────────┴───┘',
+  ].join('\n');
+  assert.equal(locate(proseAndTableScreen, proseAndTableMd).length, 2, 'finds both prose exact and wrapped table cell');
 });
 
 // A small overlay rig over a fake terminal: 40 columns of 6x13 px cells.
@@ -1113,7 +1147,7 @@ function overlayRig(ctx, { screen, messages, typeset, fetchSources, document: do
   const select = (on) => { selected = on; listeners.selection.forEach((fn) => fn()); };
   const write = () => listeners.write.forEach((fn) => fn());
   const render = (start = 0, end = rows - 1) => listeners.render.forEach((fn) => fn({ start, end }));
-  return { overlay, timers, buffer, element, doc, calls, settle, layer, held, nodes, select, write, render, key: () => listeners.key.forEach((fn) => fn()) };
+  return { overlay, term, timers, buffer, element, doc, calls, settle, layer, held, nodes, select, write, render, key: () => listeners.key.forEach((fn) => fn()) };
 }
 
 test('terminal math overlay: inline formulas centre only when flanked on both sides, left-align at row/cell edges, on the cell colours', async (t) => {
@@ -1285,6 +1319,110 @@ test('terminal math overlay: wrapped inline formulas split per row when single-h
   assert.equal(itCovers.length, 1);
   assert.equal(itCovers[0].style.width, '93px');
   itRig.overlay.dispose();
+});
+
+test('terminal math reflow: classifies rows, groups blockquote/prose bands, borrows/slides blanks, compacts display, and guards tables/links', (t) => {
+  const ctx = loadVendoredMath();
+  if (!ctx) { t.skip('vendor/dist not synced'); return; }
+  const ex = createMathExtractor({ markdownIt: ctx.markdownit, mathSplit: ctx.MathSplit });
+  const md = [
+    '- See official solution:',
+    '  > *After $k$ frames each station waits:*',
+    '  > $$\\rho_{\\max} = \\frac{M \\cdot k \\cdot X_{\\text{frame}}}{M(k \\cdot X_{\\text{frame}} + X_{\\text{token}} + \\tau) + \\tau}$$',
+    '  Because ring latency is counted once per station ($\\tau\'$).',
+    '',
+    '│ table $\\frac{a}{b}$ │',
+  ].join('\n');
+  const screen = [
+    '  - See official solution https://example.test/hw.pdf:',
+    '  ▎ After $k$ frames each station waits:',
+    '  ▎ $$\\rho_{\\max} = \\frac{M \\cdot k \\cdot X_{\\text{frame}}}{M(k \\cdot X_{\\text{frame}} + X_{\\text{token}} + \\tau) + \\tau}$$',
+    '  ▎ Because ring latency is counted once per station ($\\tau\'$).',
+    '  trailing prose row',
+    '',
+    '│ table $\\frac{a}{b}$ │',
+  ].join('\n');
+  const buf = fakeBuffer(`${screen}\n`);
+  const term = { cols: 140, rows: buf.rowsOf, options: { fontFamily: 'monospace' }, buffer: { active: buf } };
+  const theme = { bg: '#1e1e1e', fg: '#ddd' };
+  const readColors = () => theme;
+  const metas = classifyRows(term, buf.rowsOf, theme, readColors);
+  assert.equal(metas[0].hasLink, true, 'URL row excluded from reflow');
+  assert.equal(metas[1].quoteCol, 2, 'blockquote bar column detected');
+  assert.equal(metas[2].quoteCol, 2);
+  assert.equal(metas[5].blank, true);
+  assert.equal(metas[6].table, true, 'boxed table row excluded from reflow');
+
+  const idx = screenIndex(buf, buf.rowsOf, 140);
+  const matches = locateFormulas(idx, [md], ex);
+  const dispMatch = matches.find((m) => m.item.display);
+  assert.ok(dispMatch);
+  assert.equal(matchNeedsReflow(dispMatch, { w: 180, h: 25.4 }, 6, 13, 0.8, fitScale), true);
+  assert.equal(matchNeedsReflow(matches[0], { w: 10, h: 12 }, 6, 13, 0.75, fitScale), false);
+  // Calligraphic symbols like $\mathcal{O}$ (13 raw cols -> ~1.5 rendered cols) waste ~11.5 cols and
+  // trigger horizontal-void compression, while short $a_1 + b_1$ (~4.5 cols waste) stays in-place.
+  const calMatch = { item: { display: false }, segments: [{ row: 0, col0: 4, col1: 16 }] };
+  assert.equal(matchNeedsReflow(calMatch, { w: 9, h: 10 }, 6, 13, 0.75, fitScale), true);
+  assert.ok(inlineWasteCols(calMatch, { w: 9, h: 10 }, 6, 13, fitScale) > 10);
+  const mildMatch = { item: { display: false }, segments: [{ row: 0, col0: 4, col1: 14 }] };
+  assert.equal(matchNeedsReflow(mildMatch, { w: 36, h: 10 }, 6, 13, 0.75, fitScale), false);
+  assert.ok(inlineWasteCols(mildMatch, { w: 36, h: 10 }, 6, 13, fitScale) < 6);
+
+  const { bands } = planReflowBands(metas, matches, new Set([dispMatch]), 140);
+  assert.equal(bands.length, 1, 'blockquote forms one contiguous band; link and table rows untouched');
+  assert.deepEqual([bands[0].r0, bands[0].r1], [1, 3]);
+  assert.equal(findSlidableBlank(metas, 3, 1, new Set(), theme.bg), 5, 'finds blank row past 1 prose row');
+  assert.equal(findSlidableBlank(metas, 3, -1, new Set(), theme.bg), -1, 'stops at link row upward');
+
+  const doc = createFakeDocument();
+  const layer = doc.createElement('div');
+  const variants = [];
+  const renderMath = (tex, display) => {
+    const el = doc.createElement('div');
+    el.textContent = `${display ? 'D' : 'I'}:${tex}`;
+    return el;
+  };
+  const rebuild = (band, opts) => {
+    variants.push(opts);
+    return buildBandDOM({ doc, term, band, theme, cw: 6, ch: 13, fontPx: 11, readColors, renderMath, ...opts });
+  };
+  const initial = rebuild(bands[0], {});
+  layer.appendChild(initial.block);
+  assert.equal(initial.matchEls.length, 3, 'all 3 formulas in the blockquote tracked for hover');
+
+  // Elastic solver slides row 4 down into blank row 5 (5 rows = 65 px), fitting a 62 px blockquote!
+  const fitted = fitBandVertically({
+    band: bands[0],
+    built: initial,
+    layer,
+    metas,
+    ch: 13,
+    fontPx: 11,
+    claimedRows: new Set(),
+    measureHeight: (el) => (el.childNodes.length === 3 ? 52 : 62),
+    rebuild,
+  });
+  assert.ok(fitted);
+  assert.deepEqual([fitted.top, fitted.bottom, fitted.availH], [1, 5, 65]);
+  assert.equal(variants.length, 2, 'initial + 1 downward slide into row 5');
+
+  // Negative control: when no blanks exist and even compact+scaled overflows, returns null (never clips prose).
+  const blockedMetas = metas.slice(0, 4);
+  const tight = rebuild({ ...bands[0], items: bands[0].items.slice(0, 3) }, {});
+  layer.appendChild(tight.block);
+  const bail = fitBandVertically({
+    band: { ...bands[0], r0: 1, r1: 3, items: bands[0].items.slice(0, 3) },
+    built: tight,
+    layer,
+    metas: blockedMetas,
+    ch: 13,
+    fontPx: 11,
+    claimedRows: new Set([0]),
+    measureHeight: () => 200,
+    rebuild,
+  });
+  assert.equal(bail, null, 'refuses to clip prose when no vertical room exists');
+  assert.equal(variants.some((v) => v.compactDisplay === true), true, 'tried compact display fallback before bailing');
 });
 
 test('terminal math overlay: a display block covers every row it spans, out to the right edge, and borrows blank rows when taller', async (t) => {
@@ -1771,6 +1909,177 @@ test('terminal math overlay: batches layout reads, pools detached covers, skips 
   await rig.settle();
   assert.equal(ops.filter((o) => o.startsWith('measure:')).length, measuresBefore + 3, 'KaTeX font load re-measures');
 
+  rig.overlay.dispose();
+});
+
+test('terminal math overlay: virtual overscan parks/restores in 0 ms, clips above input box, guards DEC 2026, and paints scrolled rows on rAF with prewarm', async (t) => {
+  const ctx = loadVendoredMath();
+  if (!ctx) { t.skip('vendor/dist not synced'); return; }
+
+  // 1. detectScrollDelta: downward scroll, upward scroll, stationary edit, disjoint jump.
+  const whereOf = (lines) => {
+    const m = new Map();
+    lines.forEach((l, i) => { const a = m.get(l) ?? []; a.push(i); m.set(l, a); });
+    return m;
+  };
+  const docLines = Array.from({ length: 14 }, (_, i) => (i % 4 === 3 ? '' : `Line ${i}: distinct prose content ${i * 17}`));
+  const view0 = docLines.slice(0, 8);
+  const viewDown3 = docLines.slice(3, 11);
+  assert.equal(detectScrollDelta(view0, viewDown3, whereOf(viewDown3)), -3);
+  assert.equal(detectScrollDelta(viewDown3, docLines.slice(1, 9), whereOf(docLines.slice(1, 9))), 2);
+  const edited = view0.slice();
+  edited[2] = 'Line 2: edited in place';
+  assert.equal(detectScrollDelta(view0, edited, whereOf(edited)), 0);
+  const disjoint = Array.from({ length: 8 }, (_, i) => `Completely other page row ${i}`);
+  assert.equal(detectScrollDelta(view0, disjoint, whereOf(disjoint)), 0);
+
+  // 2. planReflowBands keeps non-blockquote items independent and skips premature edge-clipped bands without hardFail.
+  const ex = createMathExtractor({ markdownIt: ctx.markdownit, mathSplit: ctx.MathSplit });
+  const twoItemsMd = '- First item with $a_1 + b_1 + c_1$ here.\n- Second item with $x_1 + y_1 + z_1$ here.';
+  const twoItemsScreen = [
+    '  - First item with $a_1 + b_1 + c_1$ here.',
+    '  - Second item with $x_1 + y_1 + z_1$ here.',
+  ].join('\n');
+  const twoBuf = fakeBuffer(`${twoItemsScreen}\n`);
+  const twoTerm = { cols: 60, rows: twoBuf.rowsOf, options: { fontFamily: 'monospace' }, buffer: { active: twoBuf } };
+  const twoTheme = { bg: '#000', fg: '#fff' };
+  const twoMetas = classifyRows(twoTerm, twoBuf.rowsOf, twoTheme, () => twoTheme);
+  const twoMatches = locateFormulas(screenIndex(twoBuf, twoBuf.rowsOf, 60), [twoItemsMd], ex);
+  const { bands: sepBands } = planReflowBands(twoMetas, twoMatches, new Set(twoMatches), 60, { hardFailMatches: new Set(twoMatches) });
+  assert.equal(sepBands.length, 2, 'non-blockquote list items form independent bands');
+  const edgeScreen = [
+    '    continued clipped prose with $a_1 + b_1 + c_1$ here.',
+    '  normal row',
+  ].join('\n');
+  const edgeBuf = fakeBuffer(`${edgeScreen}\n`);
+  const edgeTerm = { cols: 60, rows: edgeBuf.rowsOf, options: { fontFamily: 'monospace' }, buffer: { active: edgeBuf } };
+  const edgeMetas = classifyRows(edgeTerm, edgeBuf.rowsOf, twoTheme, () => twoTheme);
+  const edgeMatches = locateFormulas(screenIndex(edgeBuf, edgeBuf.rowsOf, 60), ['continued clipped prose with $a_1 + b_1 + c_1$ here.'], ex);
+  assert.equal(
+    planReflowBands(edgeMetas, edgeMatches, new Set(edgeMatches), 60, { hardFailMatches: new Set() }).bands.length,
+    0,
+    'edge-clipped band without hard-fail waits until fully scrolled into view',
+  );
+  assert.equal(
+    planReflowBands(edgeMetas, edgeMatches, new Set(edgeMatches), 60, { hardFailMatches: new Set(edgeMatches) }).bands.length,
+    1,
+    'edge-clipped band with hard-fail still reflows',
+  );
+
+  // 3. Full overlay: endRow clipping, 0 ms overscan park & restore, DEC 2026 guard, rAF scroll paint + idle prewarm.
+  const msg0 = 'Message zero lead.\n\n$$\\alpha_0 + \\beta_0$$\n\nMessage zero tail.';
+  const msg1 = 'Message one lead.\n\n$$\\gamma_1 + \\delta_1$$\n\nMessage one tail.';
+  const allRows = [
+    '  Message zero lead.',
+    '',
+    '  $$\\alpha_0 + \\beta_0$$',
+    '',
+    '  Message zero tail.',
+    '  Spacer alpha line for scroll tracking',
+    '  Spacer beta line for scroll tracking',
+    '  Spacer gamma line for scroll tracking',
+    '  Spacer delta line for scroll tracking',
+    '  Spacer epsilon line for scroll tracking',
+    '  Message one lead.',
+    '',
+    '  $$\\gamma_1 + \\delta_1$$',
+    '',
+    '  Message one tail.',
+  ];
+  const inputBox = [`  ${'─'.repeat(30)}`, '  ❯ prompt'];
+  const viewAt = (offset) => `${[...allRows.slice(offset, offset + 7), ...inputBox].join('\n')}\n`;
+
+  let rafId = 0;
+  const rafQueue = new Map();
+  let idleId = 0;
+  const idleQueue = new Map();
+  const win = {
+    matchMedia: () => ({ matches: false }),
+    innerWidth: 1000,
+    innerHeight: 900,
+    requestAnimationFrame: (fn) => { const id = ++rafId; rafQueue.set(id, fn); return id; },
+    cancelAnimationFrame: (id) => { rafQueue.delete(id); },
+    requestIdleCallback: (fn) => { const id = ++idleId; idleQueue.set(id, fn); return id; },
+    cancelIdleCallback: (id) => { idleQueue.delete(id); },
+  };
+  const flushRaf = () => { const fns = [...rafQueue.values()]; rafQueue.clear(); fns.forEach((fn) => fn()); };
+  const flushIdle = () => { const fns = [...idleQueue.values()]; idleQueue.clear(); fns.forEach((fn) => fn()); };
+
+  const typesetCalls = [];
+  const rig = overlayRig(ctx, {
+    screen: viewAt(0),
+    messages: [msg0, msg1],
+    window: win,
+    typeset: (tex, display, target) => {
+      typesetCalls.push(tex);
+      target.getBoundingClientRect = () => ({ width: 40, height: 12 });
+    },
+  });
+
+  await rig.settle();
+  // Layer clips strictly above the bottom input box (7 content rows * 13 px = 91 px).
+  assert.equal(rig.layer().style.bottom, 'auto');
+  assert.equal(rig.layer().style.height, '91px');
+  const cover0 = rig.nodes('is-display')[0];
+  assert.ok(cover0);
+  // Display formula (12 * 1.21 = 14.52 > 13 px) borrows blank rows 1 and 3 -> starts at row 1 (13 px).
+  assert.equal(coverPos(cover0)[1], '13px');
+  assert.deepEqual(typesetCalls, ['\\alpha_0 + \\beta_0']);
+
+  // Idle prewarm extracts and pre-typesets neighbor message 1 before we even scroll to it.
+  flushIdle();
+  assert.ok(typesetCalls.includes('\\gamma_1 + \\delta_1'), 'idle prewarm cached neighbor formula template');
+  const callsBeforeScroll = rig.calls.length;
+
+  // DEC 2026 synchronized output mode suppresses onRender mid-frame updates.
+  rig.term.modes.synchronizedOutputMode = true;
+  rig.buffer.setText(viewAt(4));
+  rig.render();
+  assert.equal(rig.nodes('is-display').length, 1, 'DEC 2026 sync frame never hides/parks mid-write');
+  assert.equal(cover0.style.visibility, '');
+  rig.term.modes.synchronizedOutputMode = false;
+
+  // Now commit the scroll down 4 rows (msg0 rows 1..3 -> -3..-1 -> completely off-screen -> parked in overscan).
+  rig.render();
+  assert.equal(rig.nodes('is-display').length, 0, 'scrolled-off cover parked out of live layer');
+
+  // Scroll further down to offset 8: msg1 enters screen -> rAF paintCached renders msg1 with 0 fetchSources!
+  rig.buffer.setText(viewAt(8));
+  rig.render();
+  assert.ok(rafQueue.size > 0, 'scroll queued a 1-frame rAF paint');
+  flushRaf();
+  assert.equal(rig.calls.length, callsBeforeScroll, 'rAF scroll paint reuses cached transcript (0 fetches)');
+  assert.equal(rig.nodes('is-display').length, 1, 'msg1 rendered in 1 animation frame');
+  const cover1 = rig.nodes('is-display')[0];
+  assert.equal(coverPos(cover1)[1], '39px');
+
+  // Scroll back up to offset 1 (msg0 returns to rows 0..2, msg1 leaves screen):
+  // BEFORE any rAF or settle(), onRender restores the EXACT SAME cover0 DOM node at 0 ms!
+  rig.buffer.setText(viewAt(4));
+  rig.render();
+  rig.buffer.setText(viewAt(1));
+  rig.render();
+  assert.equal(rig.nodes('is-display').length, 1, '0 ms overscan restore on scroll-back');
+  assert.equal(rig.nodes('is-display')[0], cover0, 'exact same cover0 DOM node restored from overscan');
+  assert.equal(coverPos(cover0)[1], '0px', 'restored at exact shifted Y coordinate');
+  assert.equal(cover0.style.visibility, '');
+
+  // Scroll back to offset 0: cover0 shifts cleanly to 13 px.
+  rig.buffer.setText(viewAt(0));
+  rig.render();
+  assert.equal(rig.nodes('is-display')[0], cover0);
+  assert.equal(coverPos(cover0)[1], '13px');
+
+  // Big disjoint jump (zero overlap) -> settle parks cover0, jumping back restores cover0 in 0 ms!
+  const jumpLines = `${[...Array.from({ length: 7 }, (_, i) => `  Unrelated jump page row ${i}`), ...inputBox].join('\n')}\n`;
+  rig.buffer.setText(jumpLines);
+  rig.render();
+  await rig.settle();
+  assert.equal(rig.nodes('is-display').length, 0);
+  rig.buffer.setText(viewAt(0));
+  rig.render();
+  assert.equal(rig.nodes('is-display').length, 1, '0 ms restore after PageUp jump back');
+  assert.equal(rig.nodes('is-display')[0], cover0);
   rig.overlay.dispose();
 });
 

@@ -283,22 +283,34 @@ function buildMatch(index, keyed, units) {
   };
 }
 
-// Screen occurrences of one key: exact first, then the loose view, then table cells.
+function unitsOverlap(existing, units) {
+  const u0 = Math.min(...units);
+  const u1 = Math.max(...units);
+  for (let i = 0; i < existing.length; i++) {
+    const e = existing[i];
+    if (u1 < e.start || u0 >= e.end) continue;
+    const set = (e._set ??= new Set(e.units));
+    for (let j = 0; j < units.length; j++) if (set.has(units[j])) return true;
+  }
+  return false;
+}
+
+// Screen occurrences of one key: exact first, then non-overlapping loose occurrences (e.g. when a
+// second copy on the same screen had its `_`/`*` eaten by Markdown emphasis), then table cells.
 function spansOf(index, key, strict, accept) {
   const spans = allIndexes(index.text, key).map((s) => {
     const units = [];
     for (let i = s; i < s + key.length; i++) units.push(i);
     return { start: s, end: s + key.length, units };
   });
-  if (spans.length) return spans;
   const loose = looseForm(key);
   if (!strict && accept(loose)) {
     const view = looseView(index);
     for (const s of allIndexes(view.text, loose)) {
       const units = view.map.slice(s, s + loose.length);
+      if (!units.length || unitsOverlap(spans, units)) continue;
       spans.push({ start: units[0], end: units[units.length - 1] + 1, units });
     }
-    if (spans.length) return spans;
   }
   const table = tableView(index);
   if (!table.text) return spans;
@@ -306,10 +318,9 @@ function spansOf(index, key, strict, accept) {
     if (!ok) continue;
     for (const s of allIndexes(table.text, needle)) {
       const units = table.map.slice(s, s + needle.length);
-      if (units.some((u) => u < 0)) continue;
+      if (!units.length || units.some((u) => u < 0) || unitsOverlap(spans, units)) continue;
       spans.push({ start: Math.min(...units), end: Math.max(...units) + 1, units, cell: true, v0: s, v1: s + needle.length });
     }
-    if (spans.length) break;
   }
   return spans;
 }
@@ -321,16 +332,18 @@ function spansOf(index, key, strict, accept) {
  * that actually matches. Overlapping matches keep the longest key. `extractor` is
  * createMathExtractor(); `messages` are assistant text blocks, oldest first.
  */
-export function locateFormulas(index, messages, extractor, { accept = acceptKey } = {}) {
+export function locateFormulas(index, messages, extractor, { accept = acceptKey, matchedMessages = null } = {}) {
   if (!index?.text || !Array.isArray(messages) || typeof extractor?.sourceEntry !== 'function') return [];
   index.views ??= {};
   const found = [];
   const looseHay = contextView(index).text;
-  for (const md of messages) {
+  for (let mi = 0; mi < messages.length; mi++) {
+    const md = messages[mi];
     if (typeof md !== 'string' || !md) continue;
     const entry = extractor.sourceEntry(md);
     if (!entry.keyed.length) continue;
     if (!extractor.messageOnScreen(entry, index.text, looseHay)) continue;
+    matchedMessages?.add?.(mi);
     const contexts = typeof entry.contexts === 'function' ? entry.contexts() : [];
     entry.keyed.forEach((keyed, i) => {
       // A short formula such as `$b$` is too common to place by its text alone: it needs a

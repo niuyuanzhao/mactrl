@@ -826,7 +826,7 @@ def run_phase(
     dry_run: bool,
     runner: Runner | None = None,
     offline: bool | None = None,
-    prune_cache: bool = False,
+    prune_cache: bool = True,
 ) -> PhaseResult:
     """Roll CPython (downgrade-guarded), compile with overrides (user + plugins), exact-sync, verify, link the
     interpreter, console scripts and package assets, then prune older versions no longer in use."""

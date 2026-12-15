@@ -1103,3 +1103,61 @@ test('initial activation absorbs in-flight watch_sync without duplicate session/
   assert.equal(s2, 2, 'subsequent watch_sync still reloads authoritatively');
   ctrl2.close();
 });
+
+test('mountExplainerView hoists route/peer controls into top .ex-bar whenever the pane width is < 640px on desktop and restores them when widened', () => {
+  const doc = createFakeDocument();
+  const panel = doc.createElement('section');
+  panel.id = 'explainer-panel';
+  panel.clientWidth = 414;
+  doc.body.appendChild(panel);
+  const roCallbacks = [];
+  const win = {
+    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+    addEventListener() {},
+    removeEventListener() {},
+    ResizeObserver: class {
+      constructor(cb) { this.cb = cb; roCallbacks.push(cb); }
+      observe() {}
+      disconnect() {}
+    },
+  };
+  const { api } = recordingApi();
+  const explainer = mountExplainer({ container: panel, api, watchFactory: watchRecorder().factory, document: doc, window: win });
+  const root = explainer.view.root;
+  const header = explainer.view.elements.header;
+  const compBar = panel.querySelector('.ex-comp-bar');
+  const routePill = panel.querySelector('[data-action="route-menu"]');
+  const peerToggle = panel.querySelector('[data-action="peer-inquiry"]');
+
+  // Narrow desktop pane (414px, fine pointer, viewport > 820px): hoisted into top header.
+  assert.equal(root.classList.contains('ex-mobile-top-controls'), true);
+  assert.equal(routePill.parentNode, header);
+  assert.equal(peerToggle.parentNode, header);
+  assert.equal(routePill.hidden, false);
+
+  // Switching to Knowledge tab hides hoisted chat controls in top header; returning restores them.
+  explainer.view.switchTab('kb');
+  assert.equal(routePill.hidden, true);
+  assert.equal(peerToggle.hidden, true);
+  explainer.view.switchTab('chat');
+  assert.equal(routePill.hidden, false);
+  assert.equal(peerToggle.hidden, false);
+
+  // Dragging the desktop pane wide (>= 640px) returns controls to the bottom composer bar.
+  panel.clientWidth = 720;
+  root.clientWidth = 720;
+  for (const cb of roCallbacks) cb();
+  assert.equal(root.classList.contains('ex-mobile-top-controls'), false);
+  assert.equal(routePill.parentNode, compBar);
+  assert.equal(peerToggle.parentNode, compBar);
+
+  // Shrinking back below 640px hoists them again.
+  panel.clientWidth = 420;
+  root.clientWidth = 420;
+  for (const cb of roCallbacks) cb();
+  assert.equal(root.classList.contains('ex-mobile-top-controls'), true);
+  assert.equal(routePill.parentNode, header);
+  assert.equal(peerToggle.parentNode, header);
+
+  explainer.dispose();
+});

@@ -16,6 +16,7 @@ import { resolveStaticAssetUrl } from '../shared/render.js';
 
 const STYLESHEET_HREF = '/static/explainer/explainer.css';
 const NOTICE_MS = 4000;
+const NARROW_TOP_CONTROLS_PX = 640; // match kb-browser.js NARROW_PX: hoist route/peer controls whenever the pane itself is narrow
 
 export function ensureExplainerStyles(doc, win = doc?.defaultView ?? globalThis.window ?? null) {
   if (!doc?.head || typeof doc.createElement !== 'function') return null;
@@ -190,8 +191,12 @@ export function mountExplainerView({
   container.appendChild(root);
 
   const mobileMedia = win?.matchMedia?.('(max-width: 820px), (pointer: coarse)') ?? null;
+  function isNarrowPane() {
+    const width = root.clientWidth || container?.clientWidth || 0;
+    return width > 0 && width < NARROW_TOP_CONTROLS_PX;
+  }
   function syncMobileHeaderControls() {
-    const toTop = Boolean(mobileMedia?.matches);
+    const toTop = Boolean(mobileMedia?.matches) || isNarrowPane();
     root.classList?.toggle?.('ex-mobile-top-controls', toTop);
     const { routePill, peerToggle, routeSlot, bar } = composer;
     if (!routePill || !peerToggle || !routeSlot || !bar) return;
@@ -221,6 +226,7 @@ export function mountExplainerView({
   }
   syncMobileHeaderControls();
   listen(mobileMedia, 'change', syncMobileHeaderControls);
+  listen(win, 'resize', syncMobileHeaderControls);
 
   const detachScroller = typeof activeScroller.attach === 'function'
     ? activeScroller.attach({
@@ -556,9 +562,11 @@ export function mountExplainerView({
   listen(doc.fonts, 'loadingdone', queueMathFit);
   const RO = win?.ResizeObserver ?? globalThis.ResizeObserver ?? null;
   const panelObserver = typeof RO === 'function' ? new RO(() => {
+    syncMobileHeaderControls();
     kb?.relayout();
     queueMathFit();
   }) : null;
+  panelObserver?.observe?.(root);
   panelObserver?.observe?.(stream.flow);
   panelObserver?.observe?.(kbPane);
 
@@ -603,7 +611,10 @@ export function mountExplainerView({
     openKbNote,
     sendContext,
     beforeHide: () => activeScroller.beforeHide?.() ?? null,
-    afterShow: () => activeScroller.afterShow?.(),
+    afterShow: () => {
+      syncMobileHeaderControls();
+      return activeScroller.afterShow?.();
+    },
     dispose,
   };
 }

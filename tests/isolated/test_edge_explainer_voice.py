@@ -914,6 +914,82 @@ def test_detached_explainer_stream_is_centered_at_1440(edge_workspace):
         assert abs((a["x"] + a["width"] / 2) - (b["x"] + b["width"] / 2)) <= 1, (a, b)
 
 
+def test_desktop_narrow_explainer_pane_uses_top_controls_and_single_row_composer(edge_workspace):
+    from playwright.sync_api import expect
+
+    with edge_workspace(enable=("explainer",)) as ws:
+        page = ws.open_page((1440, 900))
+        expect_terminal_connected(page)
+        pane = _open_explainer(page)
+        # Shrink the docked desktop explainer pane to 414px (while viewport stays 1440px fine-pointer desktop).
+        page.evaluate("""() => {
+            const panel = document.getElementById('explainer-panel');
+            panel.style.width = '414px';
+            panel.style.maxWidth = '414px';
+        }""")
+        page.wait_for_function(
+            "() => document.querySelector('#explainer-panel .ex-bar [data-action=\"route-menu\"]') !== null",
+            timeout=4000,
+        )
+        narrow_geo = pane.evaluate("""() => {
+            const bar = document.querySelector('#explainer-panel .ex-bar');
+            const compBar = document.querySelector('#explainer-panel .ex-comp-bar');
+            const route = bar?.querySelector('[data-action="route-menu"]');
+            const peer = bar?.querySelector('[data-action="peer-inquiry"]');
+            const compButtons = [...(compBar?.querySelectorAll('button') ?? [])].filter((b) => b.offsetWidth > 0);
+            const tops = compButtons.map((b) => Math.round(b.getBoundingClientRect().top));
+            const barRect = bar?.getBoundingClientRect();
+            return {
+                viewportW: window.innerWidth,
+                paneW: Math.round(document.getElementById('explainer-panel').getBoundingClientRect().width),
+                barHeight: Math.round(barRect.height),
+                routeInTopBar: Boolean(route),
+                peerInTopBar: Boolean(peer),
+                singleRowCompBar: tops.length >= 4 && (Math.max(...tops) - Math.min(...tops)) <= 2,
+                topBarFits: Boolean(barRect && bar.scrollWidth <= bar.clientWidth + 2),
+            };
+        }""")
+        assert narrow_geo["viewportW"] == 1440 and 400 <= narrow_geo["paneW"] <= 430, narrow_geo
+        assert narrow_geo["barHeight"] <= 38, narrow_geo  # keeps desktop 36px header height (not mobile 44px)
+        assert narrow_geo["routeInTopBar"] and narrow_geo["peerInTopBar"], narrow_geo
+        assert narrow_geo["singleRowCompBar"] and narrow_geo["topBarFits"], narrow_geo
+
+        # Opening route menu drops cleanly below the 36px top bar.
+        pane.locator('[data-action="route-menu"]').click()
+        menu = pane.locator('[data-role="route-menu"]')
+        expect(menu).to_be_visible()
+        menu_top = page.evaluate("""() => {
+            const bar = document.querySelector('#explainer-panel .ex-bar').getBoundingClientRect();
+            const m = document.querySelector('#explainer-panel [data-role="route-menu"]').getBoundingClientRect();
+            return { barBottom: Math.round(bar.bottom), menuTop: Math.round(m.top) };
+        }""")
+        assert menu_top["menuTop"] >= menu_top["barBottom"], menu_top
+        pane.locator('[data-action="route-menu"]').click()
+        expect(menu).to_be_hidden()
+
+        # Widening the pane >= 640px returns route-menu and peer-inquiry cleanly to the bottom composer bar.
+        page.evaluate("""() => {
+            const panel = document.getElementById('explainer-panel');
+            panel.style.width = '720px';
+            panel.style.maxWidth = '720px';
+        }""")
+        page.wait_for_function(
+            "() => document.querySelector('#explainer-panel .ex-comp-bar [data-action=\"route-menu\"]') !== null",
+            timeout=4000,
+        )
+        wide_geo = pane.evaluate("""() => {
+            const compBar = document.querySelector('#explainer-panel .ex-comp-bar');
+            const compButtons = [...(compBar?.querySelectorAll('button') ?? [])].filter((b) => b.offsetWidth > 0);
+            const tops = compButtons.map((b) => Math.round(b.getBoundingClientRect().top));
+            return {
+                routeInCompBar: Boolean(compBar?.querySelector('[data-action="route-menu"]')),
+                peerInCompBar: Boolean(compBar?.querySelector('[data-action="peer-inquiry"]')),
+                singleRowCompBar: tops.length >= 6 && (Math.max(...tops) - Math.min(...tops)) <= 2,
+            };
+        }""")
+        assert wide_geo == {"routeInCompBar": True, "peerInCompBar": True, "singleRowCompBar": True}, wide_geo
+
+
 def _alt_drag(page, start, end):
     page.mouse.move(*start)
     page.keyboard.down("Alt")

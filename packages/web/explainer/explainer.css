@@ -532,11 +532,47 @@ body.win.win-explain .ex-bar > #exdock {
   z-index: 60; overflow: auto; overscroll-behavior: contain;
   box-shadow: 0 8px 28px var(--scrim, rgba(0, 0, 0, 0.55));
 }
+:where(.ex-root.ex-mobile-top-controls) .ex-bar {
+  padding: 0 6px;
+  gap: 4px;
+}
+:where(.ex-root.ex-mobile-top-controls) .ex-bar > .grow { min-width: 0; }
+:where(.ex-root.ex-mobile-top-controls) .ex-bar > button {
+  padding: 0 7px;
+  font-size: 12.5px;
+}
+:where(.ex-root.ex-mobile-top-controls) .ex-bar > .ex-route-pill {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 140px;
+  gap: 4px;
+  padding: 0 7px;
+  font-size: 11.5px;
+}
+:where(.ex-root.ex-mobile-top-controls) .ex-bar > .ex-peer-toggle {
+  flex: 0 0 auto;
+  min-width: 0;
+  padding: 0 7px;
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+:where(.ex-root.ex-mobile-top-controls) .ex-bar > button:is([data-action="explainer-settings"], #expop, #exdock, #exhide) {
+  width: var(--ctl-h);
+  min-width: var(--ctl-h);
+  padding: 0;
+}
 .ex-root.ex-mobile-top-controls > .ex-slot > .ex-route-menu {
-  top: calc(var(--phh, 44px) + 4px);
+  top: calc(var(--phh, 36px) + 4px);
   bottom: auto;
   inset-inline: 8px;
 }
+:where(.ex-root.ex-mobile-top-controls) .cc-flow-inner { padding: 12px 10px 16px; }
+:where(.ex-root.ex-mobile-top-controls) .cc-foot { padding-left: 0; gap: 4px 6px; }
+:where(.ex-root.ex-mobile-top-controls) .ex-status-dock { padding: 0 8px; }
+:where(.ex-root.ex-mobile-top-controls) .ex-comp-wrap { padding: 6px 8px; }
+:where(.ex-root.ex-mobile-top-controls) .ex-comp-bar { gap: 5px; row-gap: 4px; }
+:where(.ex-root.ex-mobile-top-controls) .ex-comp-bar > .ws-btn { padding: 0 7px; }
+:where(.ex-root.ex-mobile-top-controls) .ex-comp-bar > [data-action="attach"].ws-btn { padding: 0 6px; }
 .ex-route-menu, .ex-ctx-menu, .ex-cfg-pop {
   display: flex; flex-direction: column; gap: 8px; padding: 10px;
   border: 1px solid var(--ex-line); border-radius: var(--box-r, 8px);

@@ -1430,16 +1430,18 @@ body.files-left-of-term #gutter-files:is(:hover, .is-dragging),
 .ws-math-inline-katex { display: inline-block; vertical-align: baseline; line-height: 1; margin: 0 0.06em; }
 .ws-math-inline-katex .katex { font-size: 1em; line-height: 1; }
 .ws-math-nobr { white-space: nowrap; }
+.ws-math-link { text-decoration: underline dotted; text-underline-offset: 2px; }
 .ws-math-disp-row {
   display: flex;
-  justify-content: center;
+  justify-content: safe center;
   align-items: center;
   width: 100%;
+  min-width: max-content;
   box-sizing: border-box;
   padding: 2px 0;
 }
 .ws-math-disp-body { line-height: 1; }
-.ws-math-disp-row .katex { font-size: 1.15em; line-height: 1; }
+.ws-math-disp-row .katex { font-size: 1.21em; line-height: 1; }
 .ws-math-disp-row .katex-display { margin: 0; }
 .ws-math-pop {
   position: fixed;

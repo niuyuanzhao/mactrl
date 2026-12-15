@@ -1049,3 +1049,288 @@ def test_edge_term_math_void_compression_and_mixed_exact_loose_emphasis(edge_wor
         # Line 3: exact U_plan rendered.
         assert [b["katex"] for b in info] == [3, 5, 1], info
         assert info[0]["nobrQuotes"] == 1, info
+
+
+def test_edge_term_math_preloads_open_windows_for_instant_switch(edge_workspace):
+    win1_md = "第一窗把“去噪 $\\mathcal{O}$”反过来，变成“在干净 $\\mathcal{O}$ 下隔离去噪 $\\mathcal{U}$”。\n"
+    win2_md = "第二窗把“切断 $\\mathcal{U}$”内部串供，直接去干净 $\\mathcal{O}_{\\text{prem}}$ 里寻址。\n"
+    win1_screen = "  第一窗把“去噪 $\\mathcal{O}$”反过来，变成“在干净 $\\mathcal{O}$ 下隔离去噪 $\\mathcal{U}$”。\n\n"
+    win2_screen = "  第二窗把“切断 $\\mathcal{U}$”内部串供，直接去干净 $\\mathcal{O}_{\\text{prem}}$ 里寻址。\n\n"
+    with edge_workspace(use_tmux=True) as ws:
+        page = _open(ws)
+        state = {"active": 1, "preloads": 0, "block_single_after_preload": False, "blocked_singles": 0}
+
+        def handle_windows(route):
+            route.fulfill(
+                status=200, content_type="application/json",
+                body=json.dumps({
+                    "ok": True,
+                    "ws": [
+                        {"i": 1, "active": state["active"] == 1, "bell": False, "name": "win1", "title": "win1"},
+                        {"i": 2, "active": state["active"] == 2, "bell": False, "name": "win2", "title": "win2"},
+                    ],
+                }),
+            )
+
+        def handle_math(route):
+            body = route.request.post_data_json or {}
+            if body.get("all") is True:
+                state["preloads"] += 1
+                known = body.get("known") or {}
+                route.fulfill(
+                    status=200, content_type="application/json",
+                    body=json.dumps({
+                        "ok": True,
+                        "windows": [
+                            {"i": 1, "active": state["active"] == 1, "sid": "s1", "stamp": "st1",
+                             "unchanged": known.get("s1") == "st1", "partial": False,
+                             "messages": [] if known.get("s1") == "st1" else [win1_md]},
+                            {"i": 2, "active": state["active"] == 2, "sid": "s2", "stamp": "st2",
+                             "unchanged": known.get("s2") == "st2", "partial": True,
+                             "messages": [] if known.get("s2") == "st2" else [win2_md]},
+                        ],
+                    }),
+                )
+                return
+            if state["block_single_after_preload"]:
+                state["blocked_singles"] += 1
+                route.abort()
+                return
+            if state["active"] == 1:
+                route.fulfill(
+                    status=200, content_type="application/json",
+                    body=json.dumps({"session": True, "sid": "s1", "stamp": "st1", "unchanged": False, "messages": [win1_md]}),
+                )
+            else:
+                route.fulfill(
+                    status=200, content_type="application/json",
+                    body=json.dumps({"session": True, "sid": "s2", "stamp": "st2", "unchanged": False, "messages": [win2_md]}),
+                )
+
+        page.route("**/api/tmux/windows", handle_windows)
+        page.route("**/api/term/math", handle_math)
+        page.evaluate("() => window.dispatchEvent(new Event('online'))")
+        # Wait for the routed 2-window strip to arrive (which triggers background {all: true} preload)
+        # and for tmux's initial resize paint to settle before writing our synthetic alternate-screen frames.
+        deadline = time.monotonic() + 6.0
+        while state["preloads"] < 1:
+            assert time.monotonic() < deadline, "expected background {all: true} preload"
+            page.wait_for_timeout(50)
+        page.wait_for_timeout(300)
+
+        def draw_screen(text):
+            page.evaluate("""(txt) => {
+                const t = window.__suiteTerms.main;
+                const lines = txt.split('\\n');
+                const rule = '─'.repeat(t.cols);
+                const pad = Math.max(0, t.rows - lines.length - 3);
+                const frame = [...lines, ...Array(pad).fill(''), rule, '❯ ', ''];
+                t.write('\\x1b[?2026h\\x1b[?1049h\\x1b[H\\x1b[2J' + frame.join('\\r\\n') + '\\x1b[?2026l');
+            }""", text)
+
+        draw_screen(win1_screen)
+        page.wait_for_function("() => document.querySelectorAll('.ws-math-layer .ws-math-block').length === 1", timeout=8000)
+        page.evaluate("() => document.fonts.ready")
+        page.wait_for_timeout(200)
+        page.evaluate("() => { window.__win1Block = document.querySelector('.ws-math-layer .ws-math-block'); }")
+
+        # Abort all single-window /api/term/math fetches while switching to window 2: proves window 2
+        # renders purely from preloaded transcript + pre-warmed KaTeX templates & measured sizes!
+        state["active"] = 2
+        state["block_single_after_preload"] = True
+        draw_screen(win2_screen)
+        page.wait_for_function(
+            "() => { const b = document.querySelector('.ws-math-layer .ws-math-block'); "
+            "return b && b !== window.__win1Block && b.querySelectorAll('.katex').length === 2 && !b.textContent.includes('$'); }",
+            timeout=4000,
+        )
+
+        # Switch back to window 1 (still zero network!) -> exact same window 1 DOM block restored!
+        state["active"] = 1
+        draw_screen(win1_screen)
+        page.wait_for_function(
+            "() => document.querySelector('.ws-math-layer .ws-math-block') === window.__win1Block",
+            timeout=4000,
+        )
+
+
+def test_edge_term_math_reflows_osc8_link_rows_and_preserves_clicking(edge_workspace):
+    from playwright.sync_api import expect
+
+    md_source = (
+        "我核对了 prosqa01/models.py：只见过局部小窗加噪的 $\\sigma$ 场，"
+        "以及 $\\sigma_{\\mathcal{U}}=1$ 在 $\\mathcal{O}$ 上撒随机小窗（见结尾 link.txt）。\n"
+    )
+    with edge_workspace() as ws:
+        target = ws.docs / "prosqa01" / "models.py"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("# line 1\n# line 2\nx = 42\n", encoding="utf-8")
+        end_file = ws.docs / "link.txt"
+        end_file.write_text("trailing target\n", encoding="utf-8")
+
+        page = _open(ws)
+        page.route("**/api/term/math", lambda route: route.fulfill(
+            status=200, content_type="application/json",
+            body=json.dumps({"session": True, "sid": "lnk", "stamp": "lnk-1", "unchanged": False, "messages": [md_source]}),
+        ))
+        osc_line = (
+            f"  我核对了 \x1b[94m\x1b]8;;file://{target}#L3\x1b\\prosqa01/models.py\x1b[39m\x1b]8;;\x1b\\："
+            "只见过局部小窗加噪的 $\\sigma$ 场，以及 $\\sigma_{\\mathcal{U}}=1$ 在 $\\mathcal{O}$ 上撒随机小窗"
+            f"（见结尾 \x1b[94m\x1b]8;;file://{end_file}\x1b\\link.txt\x1b[39m\x1b]8;;\x1b\\）。\r\n"
+        )
+        page.evaluate("""(line) => {
+            const t = window.__suiteTerms.main;
+            t.write('\\x1b[?2026h\\x1b[?1049h\\x1b[H\\x1b[2J' + line + '\\r\\n\\x1b[?2026l');
+        }""", osc_line)
+        page.wait_for_function(
+            "() => document.querySelectorAll('.ws-math-layer .ws-math-block').length === 1"
+            " && document.querySelectorAll('.ws-math-layer .ws-math-block .ws-math-link').length === 2",
+            timeout=8000,
+        )
+        info = page.evaluate("""() => {
+            const b = document.querySelector('.ws-math-layer .ws-math-block');
+            const links = [...b.querySelectorAll('.ws-math-link')].map((el) => {
+                const r = el.getBoundingClientRect();
+                return { text: el.textContent, href: el.getAttribute('data-link'), cx: r.left + r.width / 2, cy: r.top + r.height / 2 };
+            });
+            return { katex: b.querySelectorAll('.katex').length, hasRawDollar: b.textContent.includes('$'), links };
+        }""")
+        assert info["katex"] == 3 and not info["hasRawDollar"], info
+        assert [l["text"] for l in info["links"]] == ["prosqa01/models.py", "link.txt"], info
+
+        # Clicking the shifted trailing link (link.txt moved far left after reflowing 3 formulas!)
+        # still opens link.txt in the preview pane cleanly via hitOverride.
+        title = page.locator("[data-role='preview-title']")
+        trail = info["links"][1]
+        page.mouse.click(trail["cx"], trail["cy"])
+        expect(title).to_have_text("link.txt", timeout=6000)
+        expect(page.locator("#preview-pane")).to_contain_text("trailing target")
+
+        # Clicking the leading OSC-8 link opens models.py too.
+        lead = info["links"][0]
+        page.mouse.click(lead["cx"], lead["cy"])
+        expect(title).to_have_text("models.py", timeout=6000)
+        expect(page.locator("#preview-pane")).to_contain_text("x = 42")
+
+
+def test_edge_term_math_rescues_trapped_underbrace_display_in_dense_list(edge_workspace):
+    md_source = "\n".join([
+        "- **Slide 4**：删掉多频率求和 $\\sum_{i=1}^M \\alpha_i(\\cdots)$ 和积分 $\\left|\\int_0^{\\tau_f} a(\\tau)\\mathrm{d}\\tau\\right|^2$。",
+        "- **Slide 8**：只留一行带大括号标注的二自由度控制律：",
+        "  $$a_k = \\operatorname{clip}\\!\\bigl(\\underbrace{a_{\\mathrm{ff},k}}_{\\text{QP feedforward}} - \\underbrace{K_d^\\star(\\hat z_{k|k} - z_{\\mathrm{ref},k})}_{\\text{LQR + Kalman feedback}}\\bigr)$$",
+        "  观众扫一眼就懂你们控制器长什么样。",
+        "- **Slide 10**：删掉右上角的方差求和公式框，让曲线图直接占满中间区域。",
+    ])
+    screen_lines = [
+        "  - Slide 4：删掉多频率求和 $\\sum_{i=1}^M \\alpha_i(\\cdots)$ 和积分 $\\left|\\int_0^{\\tau_f} a(\\tau)\\mathrm{d}\\tau\\right|^2$。",
+        "  - Slide 8：只留一行带大括号标注的二自由度控制律：",
+        "    $$a_k = \\operatorname{clip}\\!\\bigl(\\underbrace{a_{\\mathrm{ff},k}}{\\text{QP feedforward}} - \\underbrace{K_d^\\star(\\hat z{k|k} - z_{\\mathrm{ref},k})}_{\\text{LQR + Kalman feedback}}\\bigr)$$",
+        "    观众扫一眼就懂你们控制器长什么样。",
+        *[f"  - Slide {10 + i}：额外连续要点第 {i} 行，中间没有任何空行阻断。" for i in range(12)],
+        "",
+        "  更新后的文件列表",
+        "",
+    ]
+    with edge_workspace() as ws:
+        page = _open(ws)
+        page.set_viewport_size({"width": 2000, "height": 900})
+        page.wait_for_timeout(900)
+        page.route("**/api/term/math", lambda route: route.fulfill(
+            status=200, content_type="application/json",
+            body=json.dumps({"session": True, "sid": "ub", "stamp": "ub-1", "unchanged": False, "messages": [md_source]}),
+        ))
+        page.wait_for_timeout(900)
+        page.evaluate("""(ls) => {
+            const t = window.__suiteTerms.main;
+            t.write('\\x1b[?2026h\\x1b[?1049h\\x1b[H\\x1b[2J' + ls.join('\\r\\n') + '\\r\\n\\x1b[?2026l');
+        }""", screen_lines)
+        page.wait_for_function(
+            "() => document.querySelectorAll('.ws-math-layer .ws-math-block .ws-math-disp-body .katex').length === 1"
+            " && document.querySelectorAll('.ws-math-layer .ws-math-mark').length === 0",
+            timeout=8000,
+        )
+        info = page.evaluate("""() => {
+            const blocks = [...document.querySelectorAll('.ws-math-layer .ws-math-block')];
+            return blocks.map((b) => ({
+                katex: b.querySelectorAll('.katex').length,
+                errors: b.querySelectorAll('.katex-error').length,
+                hasRawDollar: b.textContent.includes('$'),
+                dispMode: !!b.querySelector('.ws-math-disp-body .katex-display'),
+                clipped: b.querySelector('.ws-math-flow-inner').getBoundingClientRect().height > b.getBoundingClientRect().height + 1,
+            }));
+        }""")
+        assert sum(b["katex"] for b in info) == 3, info
+        assert any(b["dispMode"] for b in info), info
+        assert all(b["errors"] == 0 and not b["hasRawDollar"] and not b["clipped"] for b in info), info
+
+
+def test_edge_term_math_page_cosolve_breaks_through_cached_inline_reflow_to_borrow_blanks(edge_workspace):
+    # Frame 1 mounts a cached 1-row inline reflow block ($\mathcal{O}$) at row 2.
+    # Frame 2 reveals a tall trapped display fraction at row 5 with the page's only blank rows at
+    # rows 0..1 (above the cached row-2 reflow block!). Page-region co-solving dissolves the stale
+    # wall and unifies the region so the trapped display formula renders at full \displaystyle (0 marks).
+    md_source = "\n".join([
+        "前置说明段把“去噪 $\\mathcal{O}$”反过来，在干净 $\\mathcal{O}$ 下隔离去噪 $\\mathcal{U}$。",
+        "紧密衔接正文第一行说明控制结构。",
+        "紧密衔接正文第二行给出闭式表达：",
+        "$$a_k = \\operatorname{clip}\\!\\bigl(\\underbrace{a_{\\mathrm{ff},k}}_{\\text{QP feedforward}} - \\underbrace{K_d^\\star(\\hat z_{k|k} - z_{\\mathrm{ref},k})}_{\\text{LQR + Kalman feedback}}\\bigr)$$",
+        "紧密结尾说明行。",
+    ])
+    frame1 = [
+        "",
+        "",
+        "  前置说明段把“去噪 $\\mathcal{O}$”反过来，在干净 $\\mathcal{O}$ 下隔离去噪 $\\mathcal{U}$。",
+        "  紧密衔接正文第一行说明控制结构。",
+        "  紧密衔接正文第二行给出闭式表达：",
+        "  ❯ bottom prompt barrier",
+    ]
+    frame2 = [
+        "",
+        "",
+        "  前置说明段把“去噪 $\\mathcal{O}$”反过来，在干净 $\\mathcal{O}$ 下隔离去噪 $\\mathcal{U}$。",
+        "  紧密衔接正文第一行说明控制结构。",
+        "  紧密衔接正文第二行给出闭式表达：",
+        "  $$a_k = \\operatorname{clip}\\!\\bigl(\\underbrace{a_{\\mathrm{ff},k}}{\\text{QP feedforward}} - \\underbrace{K_d^\\star(\\hat z{k|k} - z_{\\mathrm{ref},k})}_{\\text{LQR + Kalman feedback}}\\bigr)$$",
+        "  紧密结尾说明行。",
+        "  ❯ bottom prompt barrier",
+    ]
+    with edge_workspace() as ws:
+        page = _open(ws)
+        page.set_viewport_size({"width": 2000, "height": 900})
+        page.wait_for_timeout(900)
+        page.route("**/api/term/math", lambda route: route.fulfill(
+            status=200, content_type="application/json",
+            body=json.dumps({"session": True, "sid": "co", "stamp": "co-1", "unchanged": False, "messages": [md_source]}),
+        ))
+        page.wait_for_timeout(900)
+
+        def write_lines(lines):
+            page.evaluate("""(ls) => {
+                const t = window.__suiteTerms.main;
+                t.write('\\x1b[?2026h\\x1b[?1049h\\x1b[H\\x1b[2J' + ls.join('\\r\\n') + '\\r\\n\\x1b[?2026l');
+            }""", lines)
+
+        # Frame 1: mount the row-2 inline reflow block.
+        write_lines(frame1)
+        page.wait_for_function("() => document.querySelectorAll('.ws-math-layer .ws-math-block').length === 1", timeout=8000)
+
+        # Frame 2: trapped tall display formula arrives below row 2; the only blanks are at rows 0..1 above row 2.
+        write_lines(frame2)
+        page.wait_for_function(
+            "() => document.querySelectorAll('.ws-math-layer .ws-math-block .ws-math-disp-body .katex').length === 1"
+            " && document.querySelectorAll('.ws-math-layer .ws-math-mark').length === 0",
+            timeout=8000,
+        )
+        info = page.evaluate("""() => {
+            const blocks = [...document.querySelectorAll('.ws-math-layer .ws-math-block')];
+            return blocks.map((b) => ({
+                katex: b.querySelectorAll('.katex').length,
+                errors: b.querySelectorAll('.katex-error').length,
+                hasRawDollar: b.textContent.includes('$'),
+                dispMode: !!b.querySelector('.ws-math-disp-body .katex-display'),
+                clipped: b.querySelector('.ws-math-flow-inner').getBoundingClientRect().height > b.getBoundingClientRect().height + 1,
+            }));
+        }""")
+        assert sum(b["katex"] for b in info) == 4, info
+        assert any(b["dispMode"] for b in info), info
+        assert all(b["errors"] == 0 and not b["hasRawDollar"] and not b["clipped"] for b in info), info

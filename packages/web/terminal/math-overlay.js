@@ -58,11 +58,15 @@ const AXIS_ROWS_MAX = 4000; // distinct text rows remembered for one session's t
 const AXIS_STEP = 0.5; // columns: the axis moves in half-column steps...
 const AXIS_HOLD = 1; // ...and only once the estimate is a whole column away
 const INPUT_ROWS = 10; // the input box is looked for this far up from the bottom
-const CACHE_MAX = 300;
+const CACHE_MAX = 1200; // typeset templates + natural sizes across all open windows
 const POOL_MAX = 120; // detached covers kept ready for scroll-back / tmux window switches
-const OVERSCAN_MAX = 80; // off-screen rendered blocks/covers kept across scrolls for 0 ms restore
+const OVERSCAN_MAX = 120; // off-screen rendered blocks/covers kept across scrolls & window switches
+const SESSIONS_MAX = 16; // preloaded open tmux windows cached concurrently
+const PRELOAD_MIN_MS = 15000; // minimum interval between routine background multi-window preloads
 const PREWARM_NEIGHBORS = 3; // neighboring assistant messages pre-typeset in idle time
-const PREWARM_BATCH = 24; // max uncached formulas pre-typeset per idle pass
+const PREWARM_WINDOW_TAIL = 6; // tail messages pre-parsed & pre-typeset per inactive open window
+const PREWARM_SLICE_BATCH = 8; // max uncached formulas pre-typeset per idle slice
+const PREWARM_SLICE_MS = 8; // max main-thread budget (ms) per idle prewarm slice
 // Pure row/cell prefixes (list bullets, quote bars, Claude's message glyph, ordered markers) do
 // not count as left-hand prose when deciding whether an inline formula is flanked on both sides.
 const LEAD_MARK_RE = /^(?:[-*+>•‣▪◦⏺⎿]+|(?:[-*+>•‣▪◦⏺⎿])?(?:[a-z]{1,3}\.|\d{1,3}[.)]))$/;
@@ -115,6 +119,7 @@ export function createMathOverlay({
   window: win,
   getExtractor,
   fetchSources,
+  fetchAllSources = null,
   typeset,
   copy,
   now = () => Date.now(),
@@ -127,6 +132,7 @@ export function createMathOverlay({
   let settleTimer = null;
   let trailTimer = null;
   let retryTimer = null;
+  let preloadTimer = null;
   let failures = 0;
   let heldUntil = 0;
   let pendingSince = 0; // first activity not yet followed by a re-anchor
@@ -137,20 +143,29 @@ export function createMathOverlay({
   let rerun = false;
   let forceFetch = false;
   let lastFetch = -Infinity;
-  let source = { stamp: '', messages: [] };
+  let preloading = false;
+  let lastPreload = -Infinity;
+  let pendingWindowSid = null;
+  let source = { sid: '', stamp: '', messages: [], partial: false };
+  const sessions = new Map(); // sid -> { sid, stamp, messages, partial, windowIndex }
+  const windowSid = new Map(); // tmux window index -> sid
   // id -> { ident, plan, shape, match, nodes, cover?, body?, size?, blanks?, marks?, rects,
   //        rows (row -> text it covers), stale, noFit? }
   let drawn = new Map();
-  const overscan = new Map(); // off-screen overscan store (key -> entry) for 0 ms scroll-back
+  const overscan = new Map(); // `${sid}\u0003${key}` -> entry, preserved across scrolls & window switches
   let virtualTop = 0; // cumulative virtual row of screen row 0 across scrolls
   let lastScreen = { rows: [], endRow: 0 };
   let liveEndRow = 0;
   let scrollRaf = null;
   let prewarmTimer = null;
+  let prewarmQueue = [];
+  let prewarmFontPx = 0;
+  const warmedMsgs = new Set(); // message texts already parsed & typeset at prewarmFontPx
   let lastMatchedMsgs = new Set();
   let geometryKey = '';
   let cell = { cw: 0, ch: 0 }; // the cell size of the last paint, for moving drawings between paints
   let screenRect = null; // cached bounding rect of screenEl; invalidated on resize/scroll/visibility
+  const axisBySid = new Map(); // sid -> { sid, cols, rows, sum, ink, value }
   let axis = { sid: '', cols: 0, rows: new Map(), sum: 0, ink: 0, value: null };
   const sizes = new Map(); // natural size per (display, font, tex); null when it does not parse
   const templates = new Map(); // typeset body per (display, font, tex), cloned instead of re-typesetting
@@ -161,6 +176,7 @@ export function createMathOverlay({
   let hoverTimer = null;
   let hideTimer = null;
   let hoverId = null;
+  let linkCursorActive = false;
   const disposers = [];
 
   // Any fine pointer: an iPad with a trackpad hovers even though its primary pointer is touch.
@@ -209,7 +225,59 @@ export function createMathOverlay({
       win?.cancelAnimationFrame?.(scrollRaf);
       scrollRaf = null;
     }
+    if (preloadTimer !== null) {
+      if (preloadTimer.idle) win?.cancelIdleCallback?.(preloadTimer.id);
+      else clearTimer(preloadTimer.id);
+      preloadTimer = null;
+    }
     cancelPrewarm();
+  }
+
+  function rememberSession(sid, entry) {
+    if (!sid) return entry;
+    sessions.delete(sid);
+    if (sessions.size >= SESSIONS_MAX) {
+      const oldestSid = sessions.keys().next().value;
+      if (oldestSid && oldestSid !== (source.sid ?? '')) {
+        sessions.delete(oldestSid);
+        axisBySid.delete(oldestSid);
+      }
+    }
+    sessions.set(sid, entry);
+    return entry;
+  }
+
+  function parkAllDrawnToOverscan(sid) {
+    if (!drawn.size) return;
+    const ownerSid = sid ?? source.sid ?? '';
+    for (const d of drawn.values()) {
+      if (d.fontStale || d.noFit) {
+        dropNodes(d, !d.isReflow);
+        continue;
+      }
+      if (!d.isReflow && !d.cover && !d.pieces?.length) {
+        dropNodes(d, false);
+        continue;
+      }
+      parkOverscan(d, null, ownerSid);
+    }
+    drawn = new Map();
+    hideCard();
+  }
+
+  function switchActiveSession(nextEntry, { parkCurrent = true } = {}) {
+    const prevSid = source.sid ?? '';
+    const nextSid = nextEntry?.sid ?? '';
+    if (parkCurrent && prevSid !== nextSid && drawn.size) {
+      parkAllDrawnToOverscan(prevSid);
+    }
+    source = nextEntry ?? { sid: '', stamp: '', messages: [], partial: false };
+    virtualTop = 0;
+    lastMatchedMsgs = new Set();
+    if (pendingWindowSid && pendingWindowSid === nextSid) pendingWindowSid = null;
+    if (nextSid && axisBySid.has(nextSid) && axisBySid.get(nextSid).cols === term.cols) {
+      axis = axisBySid.get(nextSid);
+    }
   }
 
   function ensureLayer() {
@@ -302,8 +370,9 @@ export function createMathOverlay({
     forceFetch = false;
     lastFetch = now();
     let reply = null;
+    const reqSince = source.partial ? '' : source.stamp;
     try {
-      reply = await fetchSources(source.stamp);
+      reply = await fetchSources(reqSince);
     } catch {
       reply = null;
     }
@@ -313,16 +382,80 @@ export function createMathOverlay({
     }
     failures = 0;
     if (reply.session === false) {
-      if (source.sid) clearOverscan(true);
-      source = { stamp: '', messages: [] };
+      switchActiveSession({ sid: '', stamp: '', messages: [], partial: false }, { parkCurrent: Boolean(source.sid) });
     } else if (!reply.unchanged && Array.isArray(reply.messages)) {
       const nextSid = typeof reply.sid === 'string' ? reply.sid : '';
-      if (nextSid !== (source.sid ?? '')) clearOverscan(true);
-      source = {
-        stamp: typeof reply.stamp === 'string' ? reply.stamp : '',
+      const entry = rememberSession(nextSid, {
         sid: nextSid,
+        stamp: typeof reply.stamp === 'string' ? reply.stamp : '',
         messages: reply.messages,
-      };
+        partial: false,
+        windowIndex: sessions.get(nextSid)?.windowIndex ?? null,
+      });
+      switchActiveSession(entry, { parkCurrent: nextSid !== (source.sid ?? '') });
+    } else if (reply.unchanged && typeof reply.sid === 'string' && reply.sid && reply.sid !== (source.sid ?? '')) {
+      const cached = sessions.get(reply.sid);
+      if (cached) switchActiveSession(cached, { parkCurrent: true });
+    }
+  }
+
+  async function preloadWindows({ force = false } = {}) {
+    if (disposed || typeof fetchAllSources !== 'function' || preloading || hidden()) return;
+    if (!force && now() - lastPreload < PRELOAD_MIN_MS) return;
+    preloading = true;
+    lastPreload = now();
+    const known = {};
+    for (const [sid, entry] of sessions) {
+      if (sid && entry.stamp) known[sid] = entry.stamp;
+    }
+    let reply = null;
+    try {
+      reply = await fetchAllSources(known);
+    } catch {
+      reply = null;
+    } finally {
+      preloading = false;
+    }
+    if (disposed || !reply || reply.ok === false || !Array.isArray(reply.windows)) return;
+    const activeSids = new Set();
+    if (source.sid) activeSids.add(source.sid);
+    let updatedAny = false;
+    windowSid.clear();
+    for (const w of reply.windows) {
+      const sid = typeof w?.sid === 'string' ? w.sid : '';
+      if (!sid) continue;
+      activeSids.add(sid);
+      if (Number.isInteger(w.i) && w.i >= 0) windowSid.set(w.i, sid);
+      const existing = sessions.get(sid);
+      if (w.unchanged && existing) {
+        existing.windowIndex = Number.isInteger(w.i) ? w.i : existing.windowIndex;
+        continue;
+      }
+      if (!Array.isArray(w.messages)) continue;
+      const nextStamp = typeof w.stamp === 'string' ? w.stamp : '';
+      // Never downgrade a full transcript to a partial tail slice for the same stamp.
+      if (existing && !existing.partial && w.partial && existing.stamp === nextStamp) {
+        existing.windowIndex = Number.isInteger(w.i) ? w.i : existing.windowIndex;
+        continue;
+      }
+      const entry = rememberSession(sid, {
+        sid,
+        stamp: nextStamp,
+        messages: w.messages,
+        partial: Boolean(w.partial),
+        windowIndex: Number.isInteger(w.i) ? w.i : (existing?.windowIndex ?? null),
+      });
+      if (sid === (source.sid ?? '')) source = entry;
+      updatedAny = true;
+    }
+    for (const sid of [...sessions.keys()]) {
+      if (!activeSids.has(sid)) {
+        sessions.delete(sid);
+        axisBySid.delete(sid);
+      }
+    }
+    if (updatedAny || sessions.size > 1) {
+      schedulePrewarm(Number(term?.options?.fontSize) || 12);
     }
   }
 
@@ -509,7 +642,16 @@ export function createMathOverlay({
   // moves in half-column steps and only once the estimate is a whole column away.
   function updateAxis(covered, inkOf, textAt) {
     const sid = typeof source.sid === 'string' ? source.sid : '';
-    if (axis.sid !== sid || axis.cols !== term.cols) axis = { sid, cols: term.cols, rows: new Map(), sum: 0, ink: 0, value: null };
+    const saved = sid ? axisBySid.get(sid) : null;
+    if (saved && saved.cols === term.cols) {
+      axis = saved;
+    } else if (axis.sid !== sid || axis.cols !== term.cols) {
+      axis = { sid, cols: term.cols, rows: new Map(), sum: 0, ink: 0, value: null };
+      if (sid) {
+        if (axisBySid.size >= SESSIONS_MAX) axisBySid.delete(axisBySid.keys().next().value);
+        axisBySid.set(sid, axis);
+      }
+    }
     const end = contentEnd(inkOf);
     for (let r = 0; r < end; r++) {
       if (covered.has(r)) continue;
@@ -885,7 +1027,7 @@ export function createMathOverlay({
     return `C|${d.ident}\u0002${[...d.rows.values()].join('\n')}`;
   }
 
-  function parkOverscan(d, syncedTop) {
+  function parkOverscan(d, syncedTop, sid = source.sid ?? '') {
     if (!d || d.fontStale || d.noFit) {
       if (d) dropNodes(d, !d.isReflow);
       return;
@@ -899,8 +1041,9 @@ export function createMathOverlay({
       n.remove();
     }
     d.stale = false;
+    d.sid = sid;
     d.parkedAtTop = syncedTop;
-    const key = overscanKeyOf(d);
+    const key = `${sid}\u0003${overscanKeyOf(d)}`;
     const prev = overscan.get(key);
     if (prev && prev !== d) dropNodes(prev, !prev.isReflow);
     overscan.delete(key);
@@ -1111,6 +1254,10 @@ export function createMathOverlay({
             if (sc < DISPLAY_MIN_SCALE) {
               triggerMatches.add(match);
               hardFailMatches.add(match);
+            } else if (sc < 1) {
+              // Readable but noticeably shrunk below 1x: try full-page blank borrowing to upgrade
+              // to full \displaystyle without allowing \textstyle downgrade if no blanks exist.
+              triggerMatches.add(match);
             } else {
               for (let r = top; r <= bottom; r++) nonReflowDisplayRows.add(r);
             }
@@ -1148,6 +1295,13 @@ export function createMathOverlay({
         const metas = classifyRows(term, endRow, g.theme, colorsAt);
         const remainingMatches = work.map((it) => it.match);
         const { bands } = planReflowBands(metas, remainingMatches, triggerMatches, term.cols, { hardFailMatches });
+        // Solve vertically needy bands (display / hard-failing formulas) before horizontal-void-only
+        // inline bands so they get first pick of reachable blank rows across the whole page.
+        bands.sort((a, b) => {
+          const needA = (a.items.some((it) => it.kind === 'display') || a.matches.some((m) => hardFailMatches.has(m))) ? 0 : 1;
+          const needB = (b.items.some((it) => it.kind === 'display') || b.matches.some((m) => hardFailMatches.has(m))) ? 0 : 1;
+          return needA - needB || a.r0 - b.r0;
+        });
         const reservedRows = new Set([...claimedRows, ...nonReflowDisplayRows]);
         const renderMath = (tex, display, px) => {
           const k = `${display ? 'D' : 'I'}|${px}|${tex}`;
@@ -1156,28 +1310,7 @@ export function createMathOverlay({
           el.className = display ? 'ws-math-disp-body' : 'ws-math-inline-katex';
           return el;
         };
-        for (const band of bands) {
-          if (band.matches.some((m) => m.segments.some((s) => reservedRows.has(s.row)))) continue;
-          const buildOpts = (b, extra) => buildBandDOM({
-            doc, term, band: b, theme: g.theme, cw, ch, fontPx,
-            readColors: colorsAt, renderMath, axisCol: g.axis, ...extra,
-          });
-          const initial = buildOpts(band, {});
-          if (!initial) continue;
-          setStyle(initial.block, 'visibility', 'hidden');
-          layer.appendChild(initial.block);
-          const fitted = fitBandVertically({
-            band,
-            built: initial,
-            layer,
-            metas,
-            ch,
-            fontPx,
-            claimedRows: reservedRows,
-            measureHeight: (el) => el.getBoundingClientRect().height,
-            rebuild: (b, opts) => buildOpts(b, opts),
-          });
-          if (!fitted) continue;
+        const commitFittedBand = (band, fitted) => {
           const { top, bottom, availH, built: doneBuilt } = fitted;
           const blockW = term.cols * cw;
           place(doneBuilt.block, 0, top * ch, blockW, availH);
@@ -1201,9 +1334,123 @@ export function createMathOverlay({
             rects: [{ x0: 0, y0: top * ch, x1: blockW, y1: top * ch + availH }],
             matches: band.matches,
             matchEls: doneBuilt.matchEls,
+            linkEls: doneBuilt.linkEls ?? [],
             stale: false,
             fontStale: false,
           });
+        };
+
+        const failedNeedy = [];
+        for (const band of bands) {
+          if (band.matches.some((m) => m.segments.some((s) => reservedRows.has(s.row)))) continue;
+          const buildOpts = (b, extra) => buildBandDOM({
+            doc, term, band: b, theme: g.theme, cw, ch, fontPx,
+            readColors: colorsAt, renderMath, axisCol: g.axis, ...extra,
+          });
+          const hasHardFail = band.matches.some((m) => hardFailMatches.has(m));
+          const allowCompact = hasHardFail || !band.items.some((it) => it.kind === 'display');
+          const origItems = band.items.slice();
+          const origMatches = band.matches.slice();
+          const initial = buildOpts(band, {});
+          if (!initial) continue;
+          setStyle(initial.block, 'visibility', 'hidden');
+          layer.appendChild(initial.block);
+          const fitted = fitBandVertically({
+            band,
+            built: initial,
+            layer,
+            metas,
+            ch,
+            fontPx,
+            claimedRows: reservedRows,
+            measureHeight: (el) => el.getBoundingClientRect().height,
+            rebuild: (b, opts) => buildOpts(b, opts),
+            allowCompact,
+          });
+          if (fitted) {
+            commitFittedBand(band, fitted);
+          } else if (hasHardFail) {
+            band.items = origItems;
+            band.matches = origMatches;
+            failedNeedy.push(band);
+          }
+        }
+
+        // Page-region co-solve fallback: when a hard-failing band still could not fit because an
+        // already-mounted liveReflow or standalone display formula in the SAME barrier-free page
+        // region walled off reachable blank rows, retry with the full page region open so those
+        // formulas co-layout smoothly inside one unified block instead of degrading to a mark.
+        for (const fb of failedNeedy) {
+          let regTop = fb.r0;
+          let regBot = fb.r1;
+          while (regTop > 0) {
+            const mt = metas[regTop - 1];
+            if (mt.table || mt.chrome || (!mt.blank && mt.bg !== fb.bg)) break;
+            regTop -= 1;
+          }
+          while (regBot + 1 < metas.length) {
+            const mt = metas[regBot + 1];
+            if (mt.table || mt.chrome || (!mt.blank && mt.bg !== fb.bg)) break;
+            regBot += 1;
+          }
+          let hasBlockedBlank = false;
+          let hasRegionWall = false;
+          for (let r = regTop; r <= regBot; r++) {
+            if (metas[r].blank) hasBlockedBlank = true;
+            if (reservedRows.has(r)) hasRegionWall = true;
+          }
+          if (!hasBlockedBlank || !hasRegionWall) continue;
+          // Re-build region-wide items/matches including any formulas inside liveReflows in [regTop..regBot].
+          const regionReserved = new Set([...reservedRows].filter((r) => r < regTop || r > regBot));
+          const regionAllMatches = matches.filter((m) => m.segments.every((s) => s.row >= regTop && s.row <= regBot));
+          const fullPlan = planReflowBands(metas, regionAllMatches, new Set(fb.matches), term.cols, { hardFailMatches });
+          const retryBand = {
+            ...fb,
+            items: fb.items.slice(),
+            matches: fb.matches.slice(),
+            itemsByRow: fullPlan.bands[0]?.itemsByRow ?? fb.itemsByRow,
+            allMatches: regionAllMatches,
+          };
+          const buildOpts = (b, extra) => buildBandDOM({
+            doc, term, band: b, theme: g.theme, cw, ch, fontPx,
+            readColors: colorsAt, renderMath, axisCol: g.axis, ...extra,
+          });
+          const initial = buildOpts(retryBand, {});
+          if (!initial) continue;
+          setStyle(initial.block, 'visibility', 'hidden');
+          layer.appendChild(initial.block);
+          const fitted = fitBandVertically({
+            band: retryBand,
+            built: initial,
+            layer,
+            metas,
+            ch,
+            fontPx,
+            claimedRows: regionReserved,
+            measureHeight: (el) => el.getBoundingClientRect().height,
+            rebuild: (b, opts) => buildOpts(b, opts),
+            allowCompact: true,
+          });
+          if (!fitted) continue;
+          // Drop any previously mounted liveReflow whose rows overlap the newly unified region block.
+          for (let i = liveReflows.length - 1; i >= 0; i--) {
+            const old = liveReflows[i];
+            if ([...old.rows.keys()].some((r) => r >= fitted.top && r <= fitted.bottom)) {
+              liveReflows.splice(i, 1);
+              for (const r of old.rows.keys()) {
+                reservedRows.delete(r);
+                claimedRows.delete(r);
+              }
+              for (const m of old.matches ?? []) {
+                if (!retryBand.matches.includes(m)) {
+                  claimedByReflow.delete(m);
+                  schedule(0);
+                }
+              }
+              dropNodes(old, false);
+            }
+          }
+          commitFittedBand(retryBand, fitted);
         }
       }
     }
@@ -1334,53 +1581,171 @@ export function createMathOverlay({
     return (press && !(press.touch && press.moved)) || selecting || heldUntil > now();
   }
 
-  function schedulePrewarm(fontPx) {
-    if (disposed || prewarmTimer !== null || !source.messages.length || !lastMatchedMsgs.size) return;
-    if (typeof win?.requestAnimationFrame !== 'function' && typeof win?.requestIdleCallback !== 'function') return;
-    const runIdle = () => {
-      prewarmTimer = null;
-      if (disposed || hidden() || blocked()) return;
-      const extractor = getExtractor?.();
-      if (!extractor?.sourceEntry) return;
-      const msgs = source.messages;
-      const wanted = new Set();
-      for (const mi of lastMatchedMsgs) {
-        for (let delta = -PREWARM_NEIGHBORS; delta <= PREWARM_NEIGHBORS; delta++) {
-          const idx = mi + delta;
-          if (idx >= 0 && idx < msgs.length) wanted.add(idx);
-        }
+  function enqueuePrewarm(fontPx) {
+    if (fontPx !== prewarmFontPx) {
+      prewarmFontPx = fontPx;
+      warmedMsgs.clear();
+      prewarmQueue = [];
+    }
+    const seen = new Set(prewarmQueue);
+    const push = (md) => {
+      if (typeof md !== 'string' || !md || warmedMsgs.has(md) || seen.has(md)) return;
+      seen.add(md);
+      prewarmQueue.push(md);
+    };
+    const msgs = source.messages;
+    for (const mi of lastMatchedMsgs) {
+      for (let delta = -PREWARM_NEIGHBORS; delta <= PREWARM_NEIGHBORS; delta++) {
+        const idx = mi + delta;
+        if (idx >= 0 && idx < msgs.length) push(msgs[idx]);
       }
-      let done = 0;
-      for (const idx of wanted) {
-        if (done >= PREWARM_BATCH) break;
-        const entry = extractor.sourceEntry(msgs[idx]);
-        entry.prose();
-        for (const { it } of entry.keyed ?? []) {
-          if (done >= PREWARM_BATCH) break;
-          const key = `${it.display ? 'D' : 'I'}|${fontPx}|${it.tex}`;
-          if (templates.has(key) || sizes.get(key) === null) continue;
-          typesetBody(key, it.tex, it.display, fontPx);
-          done += 1;
-        }
+    }
+    const activeSid = source.sid ?? '';
+    for (const [sid, entry] of sessions) {
+      if (sid === activeSid || !Array.isArray(entry.messages) || !entry.messages.length) continue;
+      const list = entry.messages;
+      const from = Math.max(0, list.length - PREWARM_WINDOW_TAIL);
+      for (let i = list.length - 1; i >= from; i--) push(list[i]);
+    }
+    // Expand outward across further messages in the active window (up to 24 messages) during idle
+    // slices so PageUp across multiple pages in a long conversation hits pre-warmed templates.
+    if (msgs.length > PREWARM_NEIGHBORS * 2 + 1 && lastMatchedMsgs.size) {
+      const anchor = Math.min(...lastMatchedMsgs);
+      for (let dist = PREWARM_NEIGHBORS + 1; dist <= 24; dist++) {
+        if (anchor - dist >= 0) push(msgs[anchor - dist]);
+        if (anchor + dist < msgs.length) push(msgs[anchor + dist]);
+      }
+    }
+  }
+
+  function schedulePrewarm(fontPx) {
+    if (disposed) return;
+    if (typeof win?.requestAnimationFrame !== 'function' && typeof win?.requestIdleCallback !== 'function') return;
+    enqueuePrewarm(fontPx);
+    if (prewarmTimer !== null || !prewarmQueue.length) return;
+    const scheduleNext = () => {
+      if (disposed || prewarmTimer !== null || !prewarmQueue.length) return;
+      if (typeof win?.requestIdleCallback === 'function') {
+        prewarmTimer = { idle: true, id: win.requestIdleCallback(runSlice, { timeout: 600 }) };
+      } else {
+        prewarmTimer = { idle: false, id: setTimer(runSlice, 60) };
       }
     };
-    if (typeof win?.requestIdleCallback === 'function') {
-      prewarmTimer = { idle: true, id: win.requestIdleCallback(runIdle, { timeout: 500 }) };
-    } else {
-      prewarmTimer = { idle: false, id: setTimer(runIdle, 180) };
+    const runSlice = (deadline) => {
+      prewarmTimer = null;
+      if (disposed || hidden() || blocked() || running) return;
+      const extractor = getExtractor?.();
+      if (!extractor?.sourceEntry) return;
+      const sliceStart = now();
+      const px = prewarmFontPx || (Number(term?.options?.fontSize) || 12);
+      const fontsLoading = doc?.fonts?.status === 'loading';
+      const canMeasure = Boolean(layer && !fontsLoading && typeof doc.createElement('div').cloneNode === 'function');
+      const toMeasure = [];
+      let done = 0;
+      const hasBudget = () => {
+        if (done >= PREWARM_SLICE_BATCH) return false;
+        if (typeof deadline?.timeRemaining === 'function' && done > 0 && deadline.timeRemaining() < 2) return false;
+        return now() - sliceStart < PREWARM_SLICE_MS;
+      };
+      while (prewarmQueue.length && hasBudget()) {
+        const md = prewarmQueue.shift();
+        if (warmedMsgs.has(md)) continue;
+        const entry = extractor.sourceEntry(md);
+        entry.prose();
+        entry.contexts?.();
+        entry.chunks?.();
+        let allDone = true;
+        for (const { it } of entry.keyed ?? []) {
+          const key = `${it.display ? 'D' : 'I'}|${px}|${it.tex}`;
+          if (templates.has(key) && (!canMeasure || sizes.has(key))) continue;
+          if (sizes.get(key) === null) continue;
+          if (!hasBudget()) {
+            allDone = false;
+            break;
+          }
+          const body = typesetBody(key, it.tex, it.display, px);
+          if (body && canMeasure && !sizes.has(key)) toMeasure.push({ key, display: it.display, body });
+          done += 1;
+        }
+        if (allDone && !fontsLoading) {
+          if (warmedMsgs.size >= 512) warmedMsgs.delete(warmedMsgs.values().next().value);
+          warmedMsgs.add(md);
+        } else if (!allDone) {
+          prewarmQueue.unshift(md);
+          break;
+        }
+      }
+      // Single-pass hidden measurement inside .ws-math-layer (contain: strict) at full viewport
+      // width so CJK \text{} never wraps against a 0-px box and formula sizes are ready on switch.
+      if (toMeasure.length && layer) {
+        const probeW = Math.max(1000, (term.cols || 120) * (cell.cw || 8));
+        const probe = node('div', 'ws-math-inplace');
+        setStyle(probe, 'visibility', 'hidden');
+        setStyle(probe, 'width', `${probeW}px`);
+        setStyle(probe, 'height', '200px');
+        for (const item of toMeasure) probe.appendChild(item.body);
+        layer.appendChild(probe);
+        for (const item of toMeasure) {
+          const r = item.body.getBoundingClientRect();
+          if (r.width > 0 && r.height > 0) remember(sizes, item.key, { w: r.width, h: r.height });
+        }
+        probe.remove();
+      }
+      if (prewarmQueue.length) scheduleNext();
+    };
+    scheduleNext();
+  }
+
+  function adoptMatchingSession(index, extractor) {
+    if (!index?.text || sessions.size <= 1 || typeof extractor?.messageOnScreen !== 'function') return false;
+    const curSid = source.sid ?? '';
+    const looseHay = index.views?.context?.text ?? index.text;
+    const order = [];
+    if (pendingWindowSid && pendingWindowSid !== curSid && sessions.has(pendingWindowSid)) {
+      order.push(sessions.get(pendingWindowSid));
     }
+    for (const [sid, entry] of sessions) {
+      if (sid === curSid || sid === pendingWindowSid) continue;
+      order.push(entry);
+    }
+    for (const candidate of order) {
+      const msgs = candidate?.messages;
+      if (!Array.isArray(msgs) || !msgs.length) continue;
+      const from = Math.max(0, msgs.length - PREWARM_WINDOW_TAIL);
+      for (let i = msgs.length - 1; i >= from; i--) {
+        const entry = extractor.sourceEntry(msgs[i]);
+        if (!entry.keyed.length) continue;
+        if (extractor.messageOnScreen(entry, index.text, looseHay)) {
+          switchActiveSession(candidate, { parkCurrent: true });
+          forceFetch = true;
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  function locateForCurrentScreen(index, extractor, matched) {
+    let located = source.messages.length
+      ? locateFormulas(index, source.messages, extractor, { matchedMessages: matched })
+      : [];
+    if (!located.length && sessions.size > 1 && adoptMatchingSession(index, extractor)) {
+      matched.clear();
+      located = locateFormulas(index, source.messages, extractor, { matchedMessages: matched });
+    }
+    return located;
   }
 
   function paintCached() {
     if (disposed || running || hidden() || blocked()) return;
     if (term?.modes?.synchronizedOutputMode === true) return;
-    if (!source.messages.length) return;
+    if (!source.messages.length && !sessions.size) return;
     const extractor = getExtractor?.();
     if (!extractor || !ensureLayer()) return;
     const buffer = term.buffer?.active;
     const index = screenIndex(buffer, term.rows, term.cols);
     const matched = new Set();
-    paint(locateFormulas(index, source.messages, extractor, { matchedMessages: matched }), index);
+    paint(locateForCurrentScreen(index, extractor, matched), index);
     if (matched.size) {
       lastMatchedMsgs = matched;
       schedulePrewarm(Number(term?.options?.fontSize) || 12);
@@ -1389,7 +1754,7 @@ export function createMathOverlay({
   }
 
   function scheduleScrollPaint() {
-    if (disposed || scrollRaf !== null || !source.messages.length) return;
+    if (disposed || scrollRaf !== null || (!source.messages.length && !sessions.size)) return;
     if (typeof win?.requestAnimationFrame !== 'function') return;
     scrollRaf = win.requestAnimationFrame(() => {
       scrollRaf = null;
@@ -1428,7 +1793,7 @@ export function createMathOverlay({
       const buffer = term.buffer?.active;
       const index = screenIndex(buffer, term.rows, term.cols);
       const matched = new Set();
-      paint(locateFormulas(index, source.messages, extractor, { matchedMessages: matched }), index);
+      paint(locateForCurrentScreen(index, extractor, matched), index);
       if (matched.size) {
         lastMatchedMsgs = matched;
         schedulePrewarm(Number(term?.options?.fontSize) || 12);
@@ -1488,7 +1853,40 @@ export function createMathOverlay({
     }
   }
 
-  function restoreFromOverscan(textAt, where, endRow) {
+  function overscanShiftFor(p, textAt, where, endRow) {
+    if (p.fontStale) return null;
+    if (p.parkedAtTop !== null && p.parkedAtTop !== undefined) {
+      const exactK = p.parkedAtTop - virtualTop;
+      if (fitsAt(p, exactK, textAt, endRow)) return exactK;
+    }
+    const cand = shiftOf(p, textAt, where, endRow, true);
+    if (cand === null) return null;
+    let totalNonBlank = 0;
+    let seenNonBlank = 0;
+    let anyUnique = false;
+    let anyLong = false;
+    for (const [r, txt] of p.rows) {
+      const trimmed = txt.trim();
+      if (!trimmed) continue;
+      totalNonBlank += 1;
+      const at = r + cand;
+      if (at < 0 || at >= endRow) continue;
+      seenNonBlank += 1;
+      if ((where().get(txt)?.length ?? 0) === 1) anyUnique = true;
+      if (trimmed.length >= 8) anyLong = true;
+    }
+    return (seenNonBlank >= 2 || seenNonBlank === totalNonBlank || anyUnique || anyLong) ? cand : null;
+  }
+
+  function findMatchingOverscanSid(textAt, where, endRow, excludeSid) {
+    for (const p of overscan.values()) {
+      if (!p.sid || p.sid === excludeSid || !sessions.has(p.sid)) continue;
+      if (overscanShiftFor(p, textAt, where, endRow) !== null) return p.sid;
+    }
+    return null;
+  }
+
+  function restoreFromOverscan(textAt, where, endRow, targetSid = source.sid ?? '') {
     const fullRows = new Set();
     const inlineRows = new Set();
     const inlineRects = [];
@@ -1504,32 +1902,8 @@ export function createMathOverlay({
     let restored = false;
     const entries = [...overscan.entries()];
     for (const [key, p] of entries) {
-      if (p.fontStale) continue;
-      let k = null;
-      if (p.parkedAtTop !== null && p.parkedAtTop !== undefined) {
-        const exactK = p.parkedAtTop - virtualTop;
-        if (fitsAt(p, exactK, textAt, endRow)) k = exactK;
-      }
-      if (k === null) {
-        const cand = shiftOf(p, textAt, where, endRow, true);
-        if (cand !== null) {
-          let totalNonBlank = 0;
-          let seenNonBlank = 0;
-          let anyUnique = false;
-          let anyLong = false;
-          for (const [r, txt] of p.rows) {
-            const trimmed = txt.trim();
-            if (!trimmed) continue;
-            totalNonBlank += 1;
-            const at = r + cand;
-            if (at < 0 || at >= endRow) continue;
-            seenNonBlank += 1;
-            if ((where().get(txt)?.length ?? 0) === 1) anyUnique = true;
-            if (trimmed.length >= 8) anyLong = true;
-          }
-          if (seenNonBlank >= 2 || seenNonBlank === totalNonBlank || anyUnique || anyLong) k = cand;
-        }
-      }
+      if ((p.sid ?? '') !== targetSid) continue;
+      const k = overscanShiftFor(p, textAt, where, endRow);
       if (k === null) continue;
       const isFull = Boolean(p.isReflow || p.plan === 'render-display');
       const visRows = [];
@@ -1583,18 +1957,22 @@ export function createMathOverlay({
   // Shared by both onRender (0 ms same-frame scroll tracking) and paint (when a timer beats xterm's
   // onRender frame), so drawings never lose track of a scroll regardless of event order.
   function syncDrawingsToScreen(textAt, curLines, curEnd, { hideMismatched, rangeStart, rangeEnd, allowRestore }) {
+    const prevRows = lastScreen.rows;
     const where = makeRowWhere((r) => curLines[r], curEnd);
-    const scrollDelta = lastScreen.rows.length
-      ? detectScrollDelta(lastScreen.rows, curLines, where())
+    const scrollDelta = prevRows.length
+      ? detectScrollDelta(prevRows, curLines, where())
       : 0;
     if (scrollDelta) virtualTop -= scrollDelta;
     lastScreen = { rows: curLines, endRow: curEnd };
 
-    if (!drawn.size && !overscan.size) return { scrollDelta, changed: false };
-
+    const curSid = source.sid ?? '';
     let changed = false;
+    let screenReplaced = false;
     const toPark = [];
+    let liveCount = 0;
+    let mismatchCount = 0;
     for (const [id, d] of drawn) {
+      if (!d.stale) liveCount += 1;
       let touched = d.stale;
       let hasMismatch = false;
       for (const [row, text] of d.rows) {
@@ -1638,6 +2016,7 @@ export function createMathOverlay({
           continue;
         }
       }
+      if (!d.stale) mismatchCount += 1;
       if (!hideMismatched || d.stale) continue;
       d.stale = true;
       for (const n of d.nodes) setStyle(n, 'visibility', 'hidden');
@@ -1647,12 +2026,47 @@ export function createMathOverlay({
       drawn.delete(id);
       if (hoverId === id || hoverId?.startsWith(`${id}@`)) hideCard();
       shiftDrawing(d, scrollDelta);
-      parkOverscan(d, virtualTop);
+      parkOverscan(d, virtualTop, curSid);
     }
+
+    // Detect full-screen replacement (e.g. switching tmux windows via tab click or Ctrl-b) so we
+    // switch sessions and restore cached overscan blocks in 0 ms or paint preloaded messages on rAF.
+    if (allowRestore && scrollDelta === 0 && (sessions.size > 1 || pendingWindowSid)) {
+      if (liveCount > 0 && mismatchCount === liveCount) {
+        screenReplaced = true;
+      } else if (liveCount === 0 && prevRows.length) {
+        let prevNonBlank = 0;
+        let unchangedLines = 0;
+        for (let r = 0; r < prevRows.length; r++) {
+          const t = prevRows[r];
+          if (!t.trim()) continue;
+          prevNonBlank += 1;
+          if (r < curEnd && curLines[r] === t) unchangedLines += 1;
+        }
+        if (prevNonBlank > 0 && unchangedLines * 3 < prevNonBlank) screenReplaced = true;
+      }
+    }
+
+    if (screenReplaced) {
+      let targetSid = (pendingWindowSid && pendingWindowSid !== curSid && sessions.has(pendingWindowSid))
+        ? pendingWindowSid
+        : null;
+      if (!targetSid && overscan.size) {
+        targetSid = findMatchingOverscanSid(textAt, where, curEnd, curSid);
+      }
+      if (targetSid) {
+        switchActiveSession(sessions.get(targetSid), { parkCurrent: true });
+        forceFetch = true;
+        changed = true;
+      } else if (sessions.size > 1) {
+        forceFetch = true;
+      }
+    }
+
     if (allowRestore && overscan.size) {
-      if (restoreFromOverscan(textAt, where, curEnd)) changed = true;
+      if (restoreFromOverscan(textAt, where, curEnd, source.sid ?? '')) changed = true;
     }
-    return { scrollDelta, changed };
+    return { scrollDelta, changed, screenReplaced };
   }
 
   // A repaint that changes the text under a drawn formula: when the same text shows up some rows
@@ -1669,7 +2083,7 @@ export function createMathOverlay({
     const end = Number.isInteger(range?.end) ? range.end : rows - 1;
     // Fast path: a narrow repaint (cursor blink / single-row spinner) that touches no drawn row
     // and cannot scroll content reads zero buffer lines.
-    if (end - start < 2 && !overscan.size) {
+    if (end - start < 2 && !overscan.size && !pendingWindowSid) {
       let hits = false;
       for (const d of drawn.values()) {
         if (d.stale) { hits = true; break; }
@@ -1695,14 +2109,14 @@ export function createMathOverlay({
 
     const curLines = new Array(curEnd);
     for (let r = 0; r < curEnd; r++) curLines[r] = textAt(r);
-    const { scrollDelta, changed } = syncDrawingsToScreen(textAt, curLines, curEnd, {
+    const { scrollDelta, changed, screenReplaced } = syncDrawingsToScreen(textAt, curLines, curEnd, {
       hideMismatched: true,
       rangeStart: start,
       rangeEnd: end,
       allowRestore: true,
     });
-    if (scrollDelta !== 0) scheduleScrollPaint();
-    if (changed) onActivity();
+    if (scrollDelta !== 0 || screenReplaced) scheduleScrollPaint();
+    if (changed || screenReplaced) onActivity();
   }
 
   // --- hover card -------------------------------------------------------------------------------
@@ -1799,8 +2213,45 @@ export function createMathOverlay({
     card.style.top = `${top}px`;
   }
 
+  // Resolve clickable links rendered inside a reflowed .ws-math-block so clicking opens the exact
+  // target even when reflow shifted columns. Returns:
+  //   - `{ text, range }` when the pointer is over a reflowed `.ws-math-link`;
+  //   - `null` when inside a `.ws-math-block` but NOT over a link (blocks stale underlying cells);
+  //   - `undefined` when outside every reflow block (lets xterm's normal link hit-test run).
+  function hitLink(clientX, clientY) {
+    if (!screenEl || !layer || layer.classList?.contains?.('is-held')) return undefined;
+    const r = getScreenRect();
+    if (!r) return undefined;
+    const x = clientX - r.left;
+    const y = clientY - r.top;
+    if (x < 0 || y < 0 || x >= r.width || (liveEndRow > 0 && cell.ch > 0 && y >= liveEndRow * cell.ch)) {
+      return undefined;
+    }
+    for (const [id, entry] of drawn) {
+      if (!entry.isReflow || entry.stale) continue;
+      if (!entry.rects.some((b) => x >= b.x0 && x < b.x1 && y >= b.y0 && y < b.y1)) continue;
+      for (let i = 0; i < (entry.linkEls?.length ?? 0); i++) {
+        const item = entry.linkEls[i];
+        const lr = item.el?.getBoundingClientRect?.();
+        if (!lr) continue;
+        if (clientX >= lr.left && clientX <= lr.right && clientY >= lr.top && clientY <= lr.bottom) {
+          return { text: item.text, range: { reflow: id, idx: i } };
+        }
+      }
+      return null;
+    }
+    return undefined;
+  }
+
+  function setLinkCursor(on) {
+    if (linkCursorActive === on) return;
+    linkCursorActive = on;
+    if (screenEl) setStyle(screenEl, 'cursor', on ? 'pointer' : '');
+  }
+
   function onMouseMove(e) {
     if (!fine()) return;
+    setLinkCursor(Boolean(hitLink(e.clientX, e.clientY)));
     const hit = hitTest(e.clientX, e.clientY);
     if (!hit) {
       clearTimer(hoverTimer);
@@ -1819,6 +2270,7 @@ export function createMathOverlay({
   }
 
   function onMouseLeave(e) {
+    setLinkCursor(false);
     if (card && card.contains(e.relatedTarget)) return;
     hideCard();
   }
@@ -1936,7 +2388,10 @@ export function createMathOverlay({
     if (Array.isArray(faces) && faces.length > 0 && !faces.some((f) => /^['"]?KaTeX_/i.test(String(f?.family ?? '')))) {
       return;
     }
+    cancelPrewarm();
+    prewarmQueue = [];
     sizes.clear();
+    warmedMsgs.clear();
     clearOverscan(false);
     for (const d of drawn.values()) {
       d.noFit = false; // what did not fit in the fallback face may now
@@ -1952,10 +2407,30 @@ export function createMathOverlay({
       forceFetch = true;
       schedule(0);
     },
+    /** Preload and idle-warm transcripts + KaTeX templates for all open tmux windows. */
+    preload(opts) {
+      return preloadWindows(opts);
+    },
+    /** Hint that tmux switched to window `index` so preloaded data applies with zero throttle wait. */
+    selectWindow(index) {
+      if (disposed || !Number.isInteger(index) || index < 0) return;
+      const targetSid = windowSid.get(index) ?? null;
+      forceFetch = true;
+      if (targetSid && targetSid !== (source.sid ?? '') && sessions.has(targetSid)) {
+        pendingWindowSid = targetSid;
+        // If tmux already repainted the new window before selectWindow was called (e.g. poller catch-up),
+        // let a 1-frame cached paint adopt it immediately; otherwise onRender switches on arrival.
+        scheduleScrollPaint();
+      }
+      schedule(SETTLE_MS);
+    },
+    /** Resolve a clickable link inside a reflowed .ws-math-block (undefined outside reflow blocks). */
+    hitLink,
     get matches() { return [...drawn.values()].flatMap((e) => (e.isReflow ? e.matches : [e.match])); },
     dispose() {
       if (disposed) return;
       disposed = true;
+      setLinkCursor(false);
       clearTimer(settleTimer);
       clearTimer(trailTimer);
       clearTimer(retryTimer);
@@ -1968,6 +2443,11 @@ export function createMathOverlay({
       layer = null;
       screenRect = null;
       drawn = new Map();
+      sessions.clear();
+      windowSid.clear();
+      axisBySid.clear();
+      warmedMsgs.clear();
+      prewarmQueue = [];
       clearOverscan(false);
       clearPool();
     },

@@ -20,7 +20,8 @@ const URL_RE = /(?:https?:\/\/|file:\/\/)/i;
 const LEAD_ITEM_RE = /^((?:[-*+•‣▪◦⏺]|\d{1,3}[.)]|[a-z]{1,2}[.)])\s+)/;
 const CLOSE_PUNCT_RE = /^[，。、；：！？）》」』”’.,;:!?)]/;
 const QUOTE_BAR = '▎';
-const SLIDE_MAX = 6;
+const DISTANT_SLIDE_ROWS = 8; // try zero-shrink leading tightening before dragging >8 intervening rows
+const FIT_EPS = 0.5; // subpixel tolerance so 0.2 px KaTeX descender rounding never steals a blank row
 const MIN_MATH_SCALE = 0.78;
 const WASTE_COLS = 6;
 const ROW_WASTE_COLS = 10;
@@ -170,7 +171,7 @@ export function inlineWasteCols(match, size, cw, ch, fitScaleFn) {
 export { ROW_WASTE_COLS };
 
 function rowEligible(meta) {
-  return Boolean(meta && !meta.blank && !meta.table && !meta.rule && !meta.chrome && !meta.hasLink);
+  return Boolean(meta && !meta.blank && !meta.table && !meta.rule && !meta.chrome);
 }
 
 /**
@@ -207,12 +208,16 @@ export function planReflowBands(metas, matches, triggerMatches, termCols, { hard
   }
   if (!triggerRows.size) return { bands: [], bandMatches: new Set() };
 
-  // Estimate the paragraph right-wrap column from non-barrier rows on screen.
-  let maxEnd = 0;
+  // Estimate the page prose wrap column from non-display prose rows so an unwrapped raw `$$...$$`
+  // line never inflates wrapCols and breaks paragraph wrap detection across the rest of the page.
+  let proseMaxEnd = 0;
+  let anyMaxEnd = 0;
   for (const mt of metas) {
-    if (rowEligible(mt) && mt.endCol > maxEnd) maxEnd = mt.endCol;
+    if (!rowEligible(mt)) continue;
+    if (mt.endCol > anyMaxEnd) anyMaxEnd = mt.endCol;
+    if (!displayRowToMatch.has(mt.row) && mt.endCol > proseMaxEnd) proseMaxEnd = mt.endCol;
   }
-  const wrapCols = Math.min(termCols, Math.max(48, maxEnd + 1));
+  const wrapCols = Math.min(termCols, Math.max(48, (proseMaxEnd || anyMaxEnd) + 1));
 
   // Build paragraph items across all eligible rows so adjacent items can pack cleanly.
   const items = [];
@@ -362,7 +367,82 @@ export function detectScrollDelta(prevLines, curLines, where) {
   return bestVotes >= minVotes && bestVotes > zeroVotes ? bestK : 0;
 }
 
-function readCellRuns(term, row, colStart, colEnd, theme, readColors, trimTrailing) {
+/**
+ * Read clickable link ranges on viewport row `row` from xterm's link providers (OSC-8 hyperlinks
+ * and WebLinksAddon URLs), falling back to `_oscLinkService` or plain URL regex when needed.
+ * Returns `[{ col0, col1, text, osc }]` in 0-based terminal columns.
+ */
+export function readRowLinks(term, row) {
+  const buf = term?.buffer?.active;
+  const cols = term?.cols ?? 0;
+  if (!buf || !(cols > 0)) return [];
+  const y0 = (buf.viewportY ?? 0) + row;
+  const y1 = y0 + 1; // xterm link providers use 1-based buffer row coordinates
+  const out = [];
+  const covered = (c0, c1) => out.some((x) => c0 <= x.col1 && c1 >= x.col0);
+  const service = term?._core?._linkProviderService;
+  if (service && Array.isArray(service.linkProviders)) {
+    const replies = new Map();
+    service.linkProviders.forEach((provider, idx) => {
+      try {
+        provider.provideLinks(y1, (links) => {
+          if (Array.isArray(links) && links.length) replies.set(idx, links.map((link) => ({ link })));
+        });
+      } catch {}
+    });
+    try {
+      term._core.linkifier?._removeIntersectingLinks?.(y1, replies);
+    } catch {}
+    for (const list of replies.values()) {
+      for (const { link } of list ?? []) {
+        const range = link?.range;
+        if (!range || !link.text || y1 < range.start.y || y1 > range.end.y) continue;
+        const col0 = range.start.y < y1 ? 0 : Math.max(0, range.start.x - 1);
+        const col1 = range.end.y > y1 ? cols - 1 : Math.min(cols - 1, range.end.x - 1);
+        if (col0 <= col1 && !covered(col0, col1)) {
+          out.push({ col0, col1, text: String(link.text), osc: false });
+        }
+      }
+    }
+  }
+  const line = buf.getLine?.(y0);
+  if (line) {
+    const oscSvc = term?._core?._oscLinkService;
+    let curId = 0;
+    let curStart = -1;
+    const flushOsc = (endCol) => {
+      if (!curId || curStart < 0 || endCol < curStart) return;
+      const existing = out.find((x) => curStart <= x.col1 && endCol >= x.col0);
+      if (existing) {
+        existing.osc = true;
+      } else {
+        const uri = oscSvc?.getLinkData?.(curId)?.uri;
+        if (uri) out.push({ col0: curStart, col1: endCol, text: String(uri), osc: true });
+      }
+    };
+    for (let c = 0; c < cols; c++) {
+      const cell = line.getCell?.(c);
+      const id = cell?.extended?.urlId || 0;
+      if (id !== curId) {
+        flushOsc(c - 1);
+        curId = id;
+        curStart = id ? c : -1;
+      }
+    }
+    flushOsc(cols - 1);
+  }
+  return out.sort((a, b) => a.col0 - b.col0);
+}
+
+function linkAtCol(links, col) {
+  for (let i = 0; i < links.length; i++) {
+    const l = links[i];
+    if (col >= l.col0 && col <= l.col1) return l;
+  }
+  return null;
+}
+
+function readCellRuns(term, row, colStart, colEnd, theme, readColors, trimTrailing, rowLinks = []) {
   const buf = term.buffer?.active;
   const line = buf?.getLine?.((buf.viewportY ?? 0) + row);
   if (!line || colStart > colEnd) return [];
@@ -379,10 +459,13 @@ function readCellRuns(term, row, colStart, colEnd, theme, readColors, trimTraili
     const italic = Boolean(cell.isItalic?.());
     const dim = Boolean(cell.isDim?.());
     const underline = Boolean(cell.isUnderline?.());
-    const key = `${fg}|${bg}|${bold ? 1 : 0}${italic ? 1 : 0}${dim ? 1 : 0}${underline ? 1 : 0}`;
+    const link = rowLinks.length ? linkAtCol(rowLinks, c) : null;
+    const linkText = link?.text ?? '';
+    const linkOsc = Boolean(link?.osc);
+    const key = `${fg}|${bg}|${bold ? 1 : 0}${italic ? 1 : 0}${dim ? 1 : 0}${underline ? 1 : 0}|${linkText}`;
     if (cur && cur.key === key) cur.text += ch;
     else {
-      cur = { key, text: ch, fg, bg, bold, italic, dim, underline };
+      cur = { key, text: ch, fg, bg, bold, italic, dim, underline, linkText, linkOsc };
       runs.push(cur);
     }
   }
@@ -393,7 +476,7 @@ function readCellRuns(term, row, colStart, colEnd, theme, readColors, trimTraili
   return runs;
 }
 
-function appendRuns(doc, parent, runs, theme) {
+function appendRuns(doc, parent, runs, theme, linkEls = null) {
   for (const r of runs) {
     if (!r.text) continue;
     const sp = doc.createElement('span');
@@ -403,7 +486,13 @@ function appendRuns(doc, parent, runs, theme) {
     if (r.bold) sp.style.fontWeight = '700';
     if (r.italic) sp.style.fontStyle = 'italic';
     if (r.dim) sp.style.opacity = '0.65';
-    if (r.underline) sp.style.textDecoration = 'underline';
+    if (r.linkText) {
+      sp.className = r.linkOsc ? 'ws-math-link is-osc' : 'ws-math-link';
+      sp.setAttribute?.('data-link', r.linkText);
+      if (linkEls) linkEls.push({ el: sp, text: r.linkText });
+    } else if (r.underline) {
+      sp.style.textDecoration = 'underline';
+    }
     parent.appendChild(sp);
   }
 }
@@ -427,11 +516,11 @@ export function buildBandDOM({
   const termCols = term.cols ?? 0;
   block.style.width = `${termCols * cw}px`;
 
-  // On ultrawide desktop screens (>140 cols), keep the reflowed band's prose/display width anchored
-  // to the message's actual wrap width so prose doesn't sprawl and display formulas stay centred on
-  // the text column rather than drifting to the far right edge.
+  // Keep reflowed prose width anchored to the page's actual prose wrap width (ignoring unwrapped
+  // raw `$$...$$` display rows) so prose matches surrounding non-reflowed paragraphs uniformly.
   let bandMaxEnd = band.wrapCols ?? termCols;
   for (const it of band.items) {
+    if (it.kind === 'display') continue;
     if (it.metas) for (const m of it.metas) if (m.endCol + 1 > bandMaxEnd) bandMaxEnd = m.endCol + 1;
     else if (it.endCol != null && it.endCol + 1 > bandMaxEnd) bandMaxEnd = it.endCol + 1;
   }
@@ -451,15 +540,21 @@ export function buildBandDOM({
   }
 
   const matchEls = [];
+  const linkEls = [];
   const emittedMatch = new Set();
+  const linkCache = new Map();
+  const linksForRow = (row) => {
+    if (!linkCache.has(row)) linkCache.set(row, readRowLinks(term, row));
+    return linkCache.get(row);
+  };
 
   for (const item of band.items) {
     if (item.kind === 'rule' || item.kind === 'raw') {
       const lineDiv = doc.createElement('div');
       lineDiv.className = 'ws-math-raw-row';
       lineDiv.style.paddingLeft = `${item.leadCol * cw}px`;
-      const runs = readCellRuns(term, item.r0, item.leadCol, item.endCol, theme, readColors, true);
-      appendRuns(doc, lineDiv, runs, theme);
+      const runs = readCellRuns(term, item.r0, item.leadCol, item.endCol, theme, readColors, true, linksForRow(item.r0));
+      appendRuns(doc, lineDiv, runs, theme, linkEls);
       inner.appendChild(lineDiv);
       continue;
     }
@@ -478,10 +573,14 @@ export function buildBandDOM({
         wrap.appendChild(bar);
       }
       if (leftPad > 0) wrap.style.paddingLeft = `${leftPad}px`;
-      if (axisCol !== null && contentCols < termCols) {
-        // Align display formula near the session text axis when narrower than the full viewport.
-        const targetWidth = Math.max(leftPad + 120, Math.min(termCols * cw, axisCol * 2 * cw));
+      if (axisCol !== null) {
+        // Centre display formulas on the exact session/page text axis (`(leftPad + W)/2 === axisCol * cw`),
+        // matching standalone `.ws-math-inplace.is-display`; min-width: max-content prevents left clipping.
+        const maxW = termCols * cw;
+        const axisW = Math.round(axisCol * 2 * cw - leftPad);
+        const targetWidth = Math.min(maxW, Math.max(leftPad + 120, axisW));
         wrap.style.width = `${targetWidth}px`;
+        wrap.style.maxWidth = `${maxW}px`;
       }
       const displayMode = !compactDisplay;
       const body = renderMath(item.match.item.tex, displayMode, fontPx);
@@ -533,16 +632,17 @@ export function buildBandDOM({
         nobr.className = 'ws-math-nobr';
         lastMathEl.parentNode?.insertBefore?.(nobr, lastMathEl);
         nobr.appendChild(lastMathEl);
-        appendRuns(doc, nobr, [{ ...runs[0], text: ch0 }], theme);
+        appendRuns(doc, nobr, [{ ...runs[0], text: ch0 }], theme, linkEls);
         runs[0] = { ...runs[0], text: runs[0].text.slice(1) };
       }
       lastMathEl = null;
-      appendRuns(doc, textEl, runs, theme);
+      appendRuns(doc, textEl, runs, theme, linkEls);
     };
 
     for (let i = 0; i < item.rows.length; i++) {
       const r = item.rows[i];
       const meta = item.metas[i];
+      const rowLinks = meta.hasLink ? linksForRow(r) : [];
       const startCol = i === 0 ? item.bodyCol : meta.leadCol;
       const endCol = meta.endCol;
       const rowMatches = (byRow.get(r) ?? []).slice().sort((a, b) => a.seg.col0 - b.seg.col0);
@@ -558,7 +658,7 @@ export function buildBandDOM({
       for (const rm of rowMatches) {
         if (rm.seg.col0 > curCol) {
           // Preserve exact spacing immediately before a formula!
-          const runs = readCellRuns(term, r, curCol, rm.seg.col0 - 1, theme, readColors, false);
+          const runs = readCellRuns(term, r, curCol, rm.seg.col0 - 1, theme, readColors, false, rowLinks);
           appendRunsWithGlue(runs);
           const tail = runs[runs.length - 1]?.text ?? '';
           if (tail) lastWasAscii = /[A-Za-z0-9,.;:!?)]$/.test(tail.trimEnd());
@@ -577,7 +677,7 @@ export function buildBandDOM({
         curCol = rm.seg.col1 + 1;
       }
       if (curCol <= endCol) {
-        const runs = readCellRuns(term, r, curCol, endCol, theme, readColors, true);
+        const runs = readCellRuns(term, r, curCol, endCol, theme, readColors, true, rowLinks);
         appendRunsWithGlue(runs);
         const tail = runs[runs.length - 1]?.text ?? '';
         if (tail) lastWasAscii = /[A-Za-z0-9,.;:!?)]$/.test(tail);
@@ -589,20 +689,23 @@ export function buildBandDOM({
   }
 
   block.appendChild(inner);
-  return { block, inner, matchEls };
+  return { block, inner, matchEls, linkEls };
 }
 
 function canSlideRow(meta, claimedRows, bandBg) {
-  return Boolean(meta && !claimedRows.has(meta.row) && !meta.table && !meta.chrome && !meta.hasLink
+  return Boolean(meta && !claimedRows.has(meta.row) && !meta.table && !meta.chrome
     && (bandBg == null || meta.bg === bandBg));
 }
 
 /**
- * Find the nearest unclaimed blank row within `SLIDE_MAX` rows in `dir` (+1 down, -1 up) where
- * every intervening row can safely be slid inside the band. Returns the blank row index or -1.
+ * Find the nearest unclaimed blank row across the visible page (up to `maxSteps`, defaulting to
+ * `metas.length`) in direction `dir` (+1 down, -1 up) where every intervening row can safely be
+ * slid inside the band (non-table, non-chrome, unclaimed, same background). Returns the blank row
+ * index or -1.
  */
-export function findSlidableBlank(metas, startRow, dir, claimedRows, bandBg = null) {
-  for (let step = 1; step <= SLIDE_MAX; step++) {
+export function findSlidableBlank(metas, startRow, dir, claimedRows, bandBg = null, maxSteps = metas.length) {
+  const limit = Math.max(0, Math.min(maxSteps, metas.length));
+  for (let step = 1; step <= limit; step++) {
     const r = startRow + dir * step;
     if (r < 0 || r >= metas.length) return -1;
     if (claimedRows.has(r)) return -1;
@@ -614,37 +717,40 @@ export function findSlidableBlank(metas, startRow, dir, claimedRows, bandBg = nu
 }
 
 /**
- * Fit an already-attached reflow band into vertical space using the 5-layer elastic solver:
+ * Fit an already-attached reflow band into vertical space using the full-page elastic solver:
  *   1. Own rows `[r0..r1]`
  *   2. Adjacent unclaimed blank rows (`bottom + 1`, `top - 1`)
- *   3. Slide up to SLIDE_MAX intervening prose/rule rows into a nearby blank row (down, then up)
+ *   3. Full-page nearest-blank borrowing: slides intervening safe rows into the closer reachable
+ *      blank row (up or down across the whole visible page, up to real barriers) before shrinking
+ *      any math; tries zero-shrink leading tightening first when the next blank is >8 rows away
  *   4. Tighten non-math line-height slightly and collapse display padding
- *   5. Compact display formulas to `\textstyle` and/or gently scale tall formulas down to MIN_MATH_SCALE
+ *   5. Compact display formulas to `\textstyle` and/or math-only scale down to MIN_MATH_SCALE
  * Returns `{ top, bottom, availH, built }` or `null` if prose would still clip.
  */
 export function fitBandVertically({
-  band, built, layer, metas, ch, fontPx, claimedRows, measureHeight, rebuild,
+  band, built, layer, metas, ch, fontPx, claimedRows, measureHeight, rebuild, allowCompact = true,
 }) {
   let top = band.r0;
   let bottom = band.r1;
   let current = built;
-  let needH = Math.ceil(measureHeight(current.inner));
+  let needH = measureHeight(current.inner);
   if (!(needH > 0)) {
     current.block.remove();
     return null;
   }
   let availH = (bottom - top + 1) * ch;
+  const fits = () => needH <= availH + FIT_EPS;
 
   const borrowAdjacentBlanks = () => {
     let grew = true;
-    while (needH > availH && grew) {
+    while (!fits() && grew) {
       grew = false;
       if (bottom + 1 < metas.length && metas[bottom + 1].blank && !claimedRows.has(bottom + 1)) {
         bottom += 1;
         availH = (bottom - top + 1) * ch;
         grew = true;
       }
-      if (needH > availH && top - 1 >= 0 && metas[top - 1].blank && !claimedRows.has(top - 1)) {
+      if (!fits() && top - 1 >= 0 && metas[top - 1].blank && !claimedRows.has(top - 1)) {
         top -= 1;
         availH = (bottom - top + 1) * ch;
         grew = true;
@@ -653,12 +759,23 @@ export function fitBandVertically({
   };
 
   borrowAdjacentBlanks();
-  if (needH <= availH) return { top, bottom, availH, built: current };
+  if (fits()) return { top, bottom, availH, built: current };
 
-  // Layer 3: slide intervening prose/rule rows into a nearby blank row (downward first, then upward).
-  const trySlide = (dir) => {
-    const start = dir > 0 ? bottom : top;
-    const blankRow = findSlidableBlank(metas, start, dir, claimedRows, band.bg);
+  const tightLineH = Math.max(fontPx + 0.5, ch - 1.5);
+  const tryVariant = (opts) => {
+    const nextBuilt = rebuild(band, opts);
+    if (!nextBuilt) return false;
+    nextBuilt.block.style.visibility = 'hidden';
+    layer.appendChild(nextBuilt.block);
+    const nextNeed = measureHeight(nextBuilt.inner);
+    current.block.remove();
+    current = nextBuilt;
+    needH = nextNeed;
+    return fits();
+  };
+
+  // Slide intervening safe rows into a reachable blank row in direction `dir` (+1 down, -1 up).
+  const trySlide = (dir, blankRow) => {
     if (blankRow < 0) return false;
     const extraItems = [];
     const seenExtra = new Set();
@@ -693,7 +810,7 @@ export function fitBandVertically({
     if (!nextBuilt) return false;
     nextBuilt.block.style.visibility = 'hidden';
     layer.appendChild(nextBuilt.block);
-    const nextNeed = Math.ceil(measureHeight(nextBuilt.inner));
+    const nextNeed = measureHeight(nextBuilt.inner);
     const nextAvail = (nextBottom - nextTop + 1) * ch;
     current.block.remove();
     current = nextBuilt;
@@ -706,37 +823,65 @@ export function fitBandVertically({
     return true;
   };
 
-  if (needH > availH && trySlide(1)) borrowAdjacentBlanks();
-  if (needH > availH && trySlide(-1)) borrowAdjacentBlanks();
-  if (needH <= availH) return { top, bottom, availH, built: current };
+  // Layer 3: borrow reachable blank rows across the whole visible page (no arbitrary row or count
+  // cap — bounded only by structural barriers and page size), nearest blank first, so formulas keep
+  // full standard \displaystyle size whenever the page has unclaimed blank rows.
+  let blockedDown = false;
+  let blockedUp = false;
+  let triedTightAtSpan = -1;
+  for (let slides = 0; !fits() && slides < metas.length; slides++) {
+    const downBlank = blockedDown ? -1 : findSlidableBlank(metas, bottom, 1, claimedRows, band.bg);
+    const upBlank = blockedUp ? -1 : findSlidableBlank(metas, top, -1, claimedRows, band.bg);
+    if (downBlank < 0 && upBlank < 0) break;
+    const downDist = downBlank >= 0 ? downBlank - bottom : Infinity;
+    const upDist = upBlank >= 0 ? top - upBlank : Infinity;
+    const minDist = Math.min(downDist, upDist);
+    // If the nearest blank is far away and mere leading tightening (zero math shrinking) already
+    // fits, avoid dragging a distant block of prose just for a few pixels.
+    if (minDist > DISTANT_SLIDE_ROWS && triedTightAtSpan !== bottom - top) {
+      triedTightAtSpan = bottom - top;
+      if (tryVariant({ lineHeightPx: tightLineH, displayPadPx: 0 })) {
+        return { top, bottom, availH, built: current };
+      }
+    }
+    const dir = downDist <= upDist ? 1 : -1;
+    const targetBlank = dir > 0 ? downBlank : upBlank;
+    if (trySlide(dir, targetBlank)) {
+      borrowAdjacentBlanks();
+    } else if (dir > 0) {
+      blockedDown = true;
+    } else {
+      blockedUp = true;
+    }
+  }
+  if (fits()) return { top, bottom, availH, built: current };
 
-  // Layer 4: tighten normal line-height slightly and remove display padding.
-  const tightLineH = Math.max(fontPx + 0.5, ch - 1.5);
-  const tryVariant = (opts) => {
-    const nextBuilt = rebuild(band, opts);
-    if (!nextBuilt) return false;
-    nextBuilt.block.style.visibility = 'hidden';
-    layer.appendChild(nextBuilt.block);
-    const nextNeed = Math.ceil(measureHeight(nextBuilt.inner));
-    current.block.remove();
-    current = nextBuilt;
-    needH = nextNeed;
-    return needH <= availH;
-  };
-
+  // Layer 4 & 5: no more reachable blank rows on the page — tighten leading first (still 100% full
+  // math size); only downgrade to \textstyle / scale math when `allowCompact` is true (hard-failing
+  // formulas that would otherwise degrade to an underline mark).
   if (tryVariant({ lineHeightPx: tightLineH, displayPadPx: 0 })) {
     return { top, bottom, availH, built: current };
   }
-
-  // Layer 5a: downgrade display formulas in this tight band to compact `\textstyle`.
+  if (!allowCompact) {
+    current.block.remove();
+    return null;
+  }
   const hasDisplay = band.items.some((it) => it.kind === 'display');
   if (hasDisplay && tryVariant({ compactDisplay: true, lineHeightPx: tightLineH, displayPadPx: 0 })) {
     return { top, bottom, availH, built: current };
   }
-
-  // Layer 5b: gently scale formulas down (never below MIN_MATH_SCALE) while keeping prose untouched.
-  const ratio = Math.max(MIN_MATH_SCALE, Math.min(0.92, (availH / Math.max(1, needH)) * 0.96));
-  if (tryVariant({ compactDisplay: hasDisplay, lineHeightPx: tightLineH, displayPadPx: 0, mathScale: ratio })) {
+  const proseRows = band.items.reduce((n, it) => n + (it.kind === 'display' ? 0 : (it.rows?.length ?? 1)), 0);
+  const estProseH = proseRows * tightLineH;
+  const curMathH = Math.max(1, needH - estProseH);
+  const availMathH = availH - estProseH;
+  const estScale = availMathH > 0
+    ? Math.max(MIN_MATH_SCALE, Math.min(0.92, (availMathH / curMathH) * 0.95))
+    : MIN_MATH_SCALE;
+  if (tryVariant({ compactDisplay: hasDisplay, lineHeightPx: tightLineH, displayPadPx: 0, mathScale: estScale })) {
+    return { top, bottom, availH, built: current };
+  }
+  if (estScale > MIN_MATH_SCALE
+      && tryVariant({ compactDisplay: hasDisplay, lineHeightPx: tightLineH, displayPadPx: 0, mathScale: MIN_MATH_SCALE })) {
     return { top, bottom, availH, built: current };
   }
 

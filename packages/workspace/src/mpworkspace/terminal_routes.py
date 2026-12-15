@@ -16,6 +16,7 @@ from mpworkspace.web_links import WEB_LINK_DEADLINE_SECONDS
 
 _SAME_PAGE_SITES = (None, "same-origin", "none")
 _MATH_SINCE_MAX = 128  # /api/term/math "since" stamps are "<size>-<mtime_ns>"; anything longer is not ours
+_MATH_KNOWN_MAX = 64  # cap on per-sid stamp entries accepted by /api/term/math {all: true}
 
 
 class _OpsHandler(BaseHandler):
@@ -177,6 +178,21 @@ class TermMathHandler(_OpsHandler):
             self.write({"detail": ui_text("term.same_page_only")})
             return
         payload = self._payload()
+        if payload.get("all") is True:
+            known_raw = payload.get("known")
+            if known_raw is None:
+                known: dict[str, str] = {}
+            elif isinstance(known_raw, dict) and len(known_raw) <= _MATH_KNOWN_MAX:
+                known = {}
+                for k, v in known_raw.items():
+                    if (not isinstance(k, str) or not isinstance(v, str)
+                            or len(k) > _MATH_SINCE_MAX or len(v) > _MATH_SINCE_MAX):
+                        raise web.HTTPError(400)
+                    known[k] = v
+            else:
+                raise web.HTTPError(400)
+            self.write(await self._run(self.ops.term_math_sources_all, known))
+            return
         since = payload.get("since")
         if since is None:
             since = ""

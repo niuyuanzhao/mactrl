@@ -1073,6 +1073,83 @@ def test_term_math_reaches_past_snapshot_bloat_via_store_and_chunked_fallback(tm
         close_workspace_app(app)
 
 
+def test_term_math_sources_all_preloads_open_windows_and_respects_known_stamps(tmp_path: Path, monkeypatch) -> None:
+    config = _make_config(tmp_path, claude_select=sys.executable)
+    projects = _sessions_fixture(tmp_path, config.docs_root)
+    t1 = next(projects.glob(f"*/{_UUID}.jsonl"))
+    uuid2 = "11111111-2222-3333-4444-555555555555"
+    t2 = t1.with_name(f"{uuid2}.jsonl")
+    t1.write_text(_assistant_line("win1 $\\alpha_1$"), encoding="utf-8")
+    t2.write_text(_assistant_line("win2 $\\beta_2$"), encoding="utf-8")
+    s1, s2 = _file_stamp(t1), _file_stamp(t2)
+
+    tmux_out = "\n".join([
+        "0\t0\tmenu\t\t1",
+        f"1\t1\tcode-a\t{_UUID}\t0",
+        f"2\t0\tcode-b\t{uuid2}\t0",
+    ]) + "\n"
+    ops = TmuxWorkspaceOps(
+        config, TerminalService(config),
+        runner=lambda argv: _proc_ok(argv, stdout=tmux_out.encode() if "list-windows" in argv else b""),
+        sessions_root=projects,
+        tmux_enabled=True,
+    )
+
+    async def run() -> None:
+        async with _Serve(create_workspace_app(config, tmux_ops=ops)) as base:
+            post = {"Content-Type": "application/json", **_FETCH}
+
+            async def math(body: dict[str, object]) -> tuple[int, object]:
+                reply = await _fetch(base + "/api/term/math", method="POST", headers=post,
+                                     body=json.dumps(body).encode())
+                return reply.code, json.loads(reply.body) if reply.code == 200 else None
+
+            code, data = await math({"all": True})
+            assert code == 200 and data == {
+                "ok": True,
+                "windows": [
+                    {"i": 1, "active": True, "sid": _UUID, "stamp": s1, "unchanged": False, "partial": False,
+                     "messages": ["win1 $\\alpha_1$"]},
+                    {"i": 2, "active": False, "sid": uuid2, "stamp": s2, "unchanged": False, "partial": True,
+                     "messages": ["win2 $\\beta_2$"]},
+                ],
+            }
+
+            # Matching `known` stamps skip reading both JSONL files completely.
+            real_read = tmux_ops_mod.read_tail_lines
+            monkeypatch.setattr(tmux_ops_mod, "read_tail_lines", _refuse_read)
+            code, unchanged = await math({"all": True, "known": {_UUID: s1, uuid2: s2}})
+            assert code == 200 and unchanged == {
+                "ok": True,
+                "windows": [
+                    {"i": 1, "active": True, "sid": _UUID, "stamp": s1, "unchanged": True, "messages": []},
+                    {"i": 2, "active": False, "sid": uuid2, "stamp": s2, "unchanged": True, "messages": []},
+                ],
+            }
+            monkeypatch.setattr(tmux_ops_mod, "read_tail_lines", real_read)
+
+            # Updating window 2 returns only window 2's messages while window 1 stays unchanged.
+            with t2.open("a", encoding="utf-8") as handle:
+                handle.write(_assistant_line("win2 follow-up $$\\gamma_2$$"))
+            s2_new = _file_stamp(t2)
+            assert s2_new != s2
+            code, delta = await math({"all": True, "known": {_UUID: s1, uuid2: s2}})
+            assert code == 200 and delta == {
+                "ok": True,
+                "windows": [
+                    {"i": 1, "active": True, "sid": _UUID, "stamp": s1, "unchanged": True, "messages": []},
+                    {"i": 2, "active": False, "sid": uuid2, "stamp": s2_new, "unchanged": False, "partial": True,
+                     "messages": ["win2 $\\beta_2$", "win2 follow-up $$\\gamma_2$$"]},
+                ],
+            }
+
+            # Malformed `known` payloads are rejected with 400.
+            for bad_known in ("nope", [1], {"a": 123}, {"k" * 129: "v"}, {f"k{i}": "v" for i in range(65)}):
+                assert (await math({"all": True, "known": bad_known}))[0] == 400, bad_known
+
+    asyncio.run(run())
+
+
 def test_sync_output_scanner_and_ws_frame_coalescing(tmp_path: Path) -> None:
     from mpworkspace.terminal_ws import (
         COALESCE_SECONDS,

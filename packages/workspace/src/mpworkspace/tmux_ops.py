@@ -63,6 +63,9 @@ _MATH_WINDOW_BYTES = 4_000_000
 _MATH_SCAN_MAX_BYTES = 64_000_000
 _MATH_MAX_BLOCKS = 200
 _MATH_MAX_CHARS = 600_000
+_MATH_PRELOAD_MAX_WINDOWS = 16
+_MATH_PRELOAD_BLOCKS = 24
+_MATH_PRELOAD_CHARS = 120_000
 
 __all__ = [
     "USER971_SEQ", "USER972_SEQ", "NativeSelectionBridge", "PanelRejected", "TmuxWorkspaceOps",
@@ -861,7 +864,14 @@ class TmuxWorkspaceOps:
             return 403, {"detail": str(exc) or ui_text("term.link.generic")}
         return 200, split_docs_root(found, str(self._config.docs_root))
 
-    def session_texts(self, transcript_path: Path, *, session_id: str | None = None) -> list[str]:
+    def session_texts(
+        self,
+        transcript_path: Path,
+        *,
+        session_id: str | None = None,
+        limit: int = _MATH_MAX_BLOCKS,
+        max_chars: int = _MATH_MAX_CHARS,
+    ) -> list[str]:
         """Recent non-sidechain assistant text blocks, oldest first, bounded by count and characters."""
         probe = stat_passive(transcript_path)
         if probe.status != "ok" or probe.is_dir or probe.size is None:
@@ -870,7 +880,7 @@ class TmuxWorkspaceOps:
             recent_fn = getattr(self._transcript_store, "recent_assistant_texts", None)
             if callable(recent_fn):
                 indexed = recent_fn(
-                    session_id, path=transcript_path, limit=_MATH_MAX_BLOCKS, max_chars=_MATH_MAX_CHARS,
+                    session_id, path=transcript_path, limit=limit, max_chars=max_chars,
                 )
                 if isinstance(indexed, list):
                     return indexed
@@ -883,10 +893,10 @@ class TmuxWorkspaceOps:
         for raw in lines_rev:
             for text in reversed(_assistant_blocks(raw)):
                 total += len(text)
-                if total > _MATH_MAX_CHARS:
+                if total > max_chars:
                     return keep[::-1]
                 keep.append(text)
-                if len(keep) >= _MATH_MAX_BLOCKS:
+                if len(keep) >= limit:
                     return keep[::-1]
         return keep[::-1]
 
@@ -910,3 +920,62 @@ class TmuxWorkspaceOps:
             return {"session": True, "sid": sid, "stamp": stamp, "unchanged": True, "messages": []}
         return {"session": path is not None, "sid": sid, "stamp": stamp, "unchanged": False,
                 "messages": self.session_texts(path, session_id=sid) if path else []}
+
+    def term_math_sources_all(self, known: Mapping[str, str] | None = None) -> dict[str, Any]:
+        """Batch assistant text sources for every open Claude window in =code for background preloading.
+
+        Windows whose ``sid`` already matches ``known[sid]`` return ``unchanged: True`` from a single
+        metadata probe without reading their transcript. Inactive windows return a bounded tail slice
+        (``partial: True``) so preloading stays light and fast.
+        """
+        fmt = "#{window_index}\t#{window_active}\t#{window_name}\t#{@sid}\t#{@launcher}"
+        res = self._run_tmux("list-windows", "-t", f"={self._code_session}", "-F", fmt)
+        if res.timed_out or res.returncode != 0:
+            return {"ok": False, "windows": []}
+        known_map = known if isinstance(known, Mapping) else {}
+        entries: list[tuple[int, bool, str]] = []
+        for line in _text(res).splitlines():
+            parts = line.split("\t")
+            if len(parts) < 4 or not parts[0].isdigit():
+                continue
+            idx = int(parts[0])
+            active = parts[1] == "1"
+            name = parts[2]
+            sid = parts[3].strip()
+            launcher = (len(parts) >= 5 and parts[4].strip() == "1") or (idx == 0 and name == "menu")
+            if launcher or not sid:
+                continue
+            entries.append((idx, active, sid))
+        # Active window first, then ascending window index; deduplicate by sid keeping the active one.
+        entries.sort(key=lambda item: (0 if item[1] else 1, item[0]))
+        seen_sids: set[str] = set()
+        windows: list[dict[str, Any]] = []
+        for idx, active, sid in entries:
+            if sid in seen_sids:
+                continue
+            seen_sids.add(sid)
+            if len(windows) >= _MATH_PRELOAD_MAX_WINDOWS:
+                break
+            path = self.session_file(sid)
+            probe = stat_passive(path) if path is not None else None
+            stamp = f"{probe.size}-{probe.mtime_ns}" if probe and probe.status == "ok" and not probe.is_dir else ""
+            if stamp and known_map.get(sid) == stamp:
+                windows.append({
+                    "i": idx, "active": active, "sid": sid, "stamp": stamp,
+                    "unchanged": True, "messages": [],
+                })
+                continue
+            if path is not None and stamp:
+                limit = _MATH_MAX_BLOCKS if active else _MATH_PRELOAD_BLOCKS
+                max_chars = _MATH_MAX_CHARS if active else _MATH_PRELOAD_CHARS
+                msgs = self.session_texts(path, session_id=sid, limit=limit, max_chars=max_chars)
+                windows.append({
+                    "i": idx, "active": active, "sid": sid, "stamp": stamp,
+                    "unchanged": False, "partial": not active, "messages": msgs,
+                })
+            else:
+                windows.append({
+                    "i": idx, "active": active, "sid": sid, "stamp": "",
+                    "unchanged": False, "partial": False, "messages": [],
+                })
+        return {"ok": True, "windows": windows}

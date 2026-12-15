@@ -1538,6 +1538,7 @@ export async function createWorkspaceShell({
           setClass(btn, 'is-alert', false);
           setClass(btn, 'bell', false);
         }
+        mathOverlay?.selectWindow?.(idx);
         void api.postJson('/api/tmux/select', { i: idx }).then(() => {
           if (!disposed) void refreshTmuxWindows();
         });
@@ -1672,8 +1673,27 @@ export async function createWorkspaceShell({
       });
     }
     windowStrip.setItems(mapped);
+    const nonLaunchers = mapped.filter((w) => !w.launcher);
+    const openKey = nonLaunchers.map((w) => w.index).join(',');
+    const bellKey = nonLaunchers.filter((w) => w.alert).map((w) => w.index).join(',');
+    const activeWin = nonLaunchers.find((w) => w.active);
+    const activeIdx = activeWin ? activeWin.index : -1;
+    if (activeIdx >= 0 && lastTmuxActiveIdx >= 0 && activeIdx !== lastTmuxActiveIdx) {
+      mathOverlay?.selectWindow?.(activeIdx);
+    }
+    const openChanged = openKey !== lastTmuxOpenKey;
+    const bellChanged = bellKey !== '' && bellKey !== lastTmuxBellKey;
+    lastTmuxActiveIdx = activeIdx;
+    lastTmuxOpenKey = openKey;
+    lastTmuxBellKey = bellKey;
+    if (nonLaunchers.length > 1 && (openChanged || bellChanged)) {
+      void mathOverlay?.preload?.({ force: openChanged || bellChanged });
+    }
   }
 
+  let lastTmuxActiveIdx = -1;
+  let lastTmuxOpenKey = '';
+  let lastTmuxBellKey = '';
   let tmuxPoller = null;
   let stripTouch = null;
   let suppressStripClick = 0;
@@ -1926,6 +1946,7 @@ export async function createWorkspaceShell({
     onSelect: (item) => {
       const idx = item?.index ?? item?.id;
       if (disposed || !Number.isSafeInteger(idx) || idx < 0) return;
+      mathOverlay?.selectWindow?.(idx);
       void api.postJson('/api/tmux/select', { i: idx }).then(() => {
         if (!disposed) void refreshTmuxWindows();
       });
@@ -1999,6 +2020,7 @@ export async function createWorkspaceShell({
       term,
       element,
       selecting: () => Boolean(terminalControls.selection?.active),
+      hitOverride: (x, y) => (term === mainTermView?.xterm ? mathOverlay?.hitLink?.(x, y) : undefined),
       WebLinksAddonCtor,
       loadHttpAddon: false,
       document: doc,
@@ -2055,12 +2077,19 @@ export async function createWorkspaceShell({
         const res = await api.postJson('/api/term/math', since ? { since } : {});
         return res.ok ? res.data : null;
       },
+      fetchAllSources: async (known) => {
+        const res = await api.postJson('/api/term/math', { all: true, known: known ?? {} });
+        return res.ok ? res.data : null;
+      },
       typeset: typesetMath,
       copy: copyText,
     });
     cleanups.push(() => { mathOverlay?.dispose(); mathOverlay = null; });
-    // The parsers and KaTeX load after the terminal: draw again once they are in.
-    Promise.resolve(activeRenderers?.documentsReady).then(() => mathOverlay?.refresh());
+    // The parsers and KaTeX load after the terminal: draw again (and pre-warm preloaded windows) once they are in.
+    Promise.resolve(activeRenderers?.documentsReady).then(() => {
+      mathOverlay?.refresh();
+      if (lastTmuxOpenKey.includes(',')) void mathOverlay?.preload?.({ force: true });
+    });
   }
 
   async function askFromTerminalSelection() {

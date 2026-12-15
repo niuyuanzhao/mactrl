@@ -539,7 +539,7 @@ test('terminal math source: real delimiters only, currency and code ignored, key
 import { acceptKey, locateFormulas, looseForm, screenIndex, splitWrappedTex } from '../terminal/math-locate.js';
 import {
   buildBandDOM, classifyRows, detectScrollDelta, findSlidableBlank, fitBandVertically,
-  inlineWasteCols, matchNeedsReflow, planReflowBands,
+  inlineWasteCols, matchNeedsReflow, planReflowBands, readRowLinks,
 } from '../terminal/math-reflow.js';
 import { createMathOverlay, fitScale, paletteColor, planMatch } from '../terminal/math-overlay.js';
 
@@ -1104,7 +1104,7 @@ test('terminal math locator: neighbours are read across rows, list markers, tabl
 });
 
 // A small overlay rig over a fake terminal: 40 columns of 6x13 px cells.
-function overlayRig(ctx, { screen, messages, typeset, fetchSources, document: doc = createFakeDocument(),
+function overlayRig(ctx, { screen, messages, typeset, fetchSources, fetchAllSources = null, document: doc = createFakeDocument(),
   window: win = { matchMedia: () => ({ matches: false }), innerWidth: 1000, innerHeight: 900 }, theme = {} }) {
   const timers = createFakeTimers();
   const ex = createMathExtractor({ markdownIt: ctx.markdownit, mathSplit: ctx.MathSplit });
@@ -1134,6 +1134,7 @@ function overlayRig(ctx, { screen, messages, typeset, fetchSources, document: do
     term, document: doc, window: win,
     getExtractor: () => ex,
     fetchSources: fetchSources ?? (async (since) => { calls.push([timers.now, since]); return { session: true, stamp: 's', unchanged: false, messages }; }),
+    fetchAllSources,
     typeset: typeset ?? ((tex, display, target) => { target.getBoundingClientRect = () => ({ width: 40, height: 12 }); }),
     copy: async () => {},
     now: () => timers.now,
@@ -1321,7 +1322,7 @@ test('terminal math overlay: wrapped inline formulas split per row when single-h
   itRig.overlay.dispose();
 });
 
-test('terminal math reflow: classifies rows, groups blockquote/prose bands, borrows/slides blanks, compacts display, and guards tables/links', (t) => {
+test('terminal math reflow: classifies rows, groups blockquote/prose bands, preserves clickable links, borrows/slides blanks, compacts display, and guards tables', (t) => {
   const ctx = loadVendoredMath();
   if (!ctx) { t.skip('vendor/dist not synced'); return; }
   const ex = createMathExtractor({ markdownIt: ctx.markdownit, mathSplit: ctx.MathSplit });
@@ -1334,7 +1335,7 @@ test('terminal math reflow: classifies rows, groups blockquote/prose bands, borr
     '│ table $\\frac{a}{b}$ │',
   ].join('\n');
   const screen = [
-    '  - See official solution https://example.test/hw.pdf:',
+    '  ❯ prompt chrome barrier',
     '  ▎ After $k$ frames each station waits:',
     '  ▎ $$\\rho_{\\max} = \\frac{M \\cdot k \\cdot X_{\\text{frame}}}{M(k \\cdot X_{\\text{frame}} + X_{\\text{token}} + \\tau) + \\tau}$$',
     '  ▎ Because ring latency is counted once per station ($\\tau\'$).',
@@ -1347,7 +1348,7 @@ test('terminal math reflow: classifies rows, groups blockquote/prose bands, borr
   const theme = { bg: '#1e1e1e', fg: '#ddd' };
   const readColors = () => theme;
   const metas = classifyRows(term, buf.rowsOf, theme, readColors);
-  assert.equal(metas[0].hasLink, true, 'URL row excluded from reflow');
+  assert.equal(metas[0].chrome, true, 'prompt chrome row excluded from reflow');
   assert.equal(metas[1].quoteCol, 2, 'blockquote bar column detected');
   assert.equal(metas[2].quoteCol, 2);
   assert.equal(metas[5].blank, true);
@@ -1369,10 +1370,58 @@ test('terminal math reflow: classifies rows, groups blockquote/prose bands, borr
   assert.ok(inlineWasteCols(mildMatch, { w: 36, h: 10 }, 6, 13, fitScale) < 6);
 
   const { bands } = planReflowBands(metas, matches, new Set([dispMatch]), 140);
-  assert.equal(bands.length, 1, 'blockquote forms one contiguous band; link and table rows untouched');
+  assert.equal(bands.length, 1, 'blockquote forms one contiguous band; chrome and table rows untouched');
   assert.deepEqual([bands[0].r0, bands[0].r1], [1, 3]);
   assert.equal(findSlidableBlank(metas, 3, 1, new Set(), theme.bg), 5, 'finds blank row past 1 prose row');
-  assert.equal(findSlidableBlank(metas, 3, -1, new Set(), theme.bg), -1, 'stops at link row upward');
+  assert.equal(findSlidableBlank(metas, 3, -1, new Set(), theme.bg), -1, 'stops at chrome row upward');
+
+  // Prose row with an OSC-8 hyperlink + formulas still reflows and emits a clickable .ws-math-link run.
+  const linkMd = 'Check prosqa01/models.py for the $\\sigma$ field on $\\mathcal{O}$ here.';
+  const linkScreen = '  Check prosqa01/models.py for the $\\sigma$ field on $\\mathcal{O}$ here.\n';
+  const linkBuf = fakeBuffer(linkScreen);
+  const origGetLine = linkBuf.getLine;
+  linkBuf.getLine = (y) => {
+    const line = origGetLine(y);
+    if (!line || y !== 0) return line;
+    return {
+      ...line,
+      getCell: (x) => {
+        const c = line.getCell(x);
+        if (!c) return c;
+        return x >= 8 && x <= 25 ? { ...c, extended: { urlId: 7 } } : c;
+      },
+    };
+  };
+  const linkTerm = {
+    cols: 120,
+    rows: 2,
+    options: { fontFamily: 'monospace' },
+    buffer: { active: linkBuf },
+    _core: {
+      _oscLinkService: { getLinkData: (id) => (id === 7 ? { uri: 'file:///repo/prosqa01/models.py#L10' } : null) },
+      _linkProviderService: {
+        linkProviders: [{
+          provideLinks: (y, cb) => cb(y === 1 ? [{ text: 'file:///repo/prosqa01/models.py#L10', range: { start: { x: 9, y: 1 }, end: { x: 26, y: 1 } } }] : []),
+        }],
+      },
+      linkifier: { _removeIntersectingLinks() {} },
+    },
+  };
+  const linkMetas = classifyRows(linkTerm, 1, theme, readColors);
+  assert.equal(linkMetas[0].hasLink, true);
+  assert.deepEqual(readRowLinks(linkTerm, 0), [{ col0: 8, col1: 25, text: 'file:///repo/prosqa01/models.py#L10', osc: true }]);
+  const linkMatches = locateFormulas(screenIndex(linkBuf, 1, 120), [linkMd], ex);
+  const { bands: linkBands } = planReflowBands(linkMetas, linkMatches, new Set(linkMatches), 120);
+  assert.equal(linkBands.length, 1, 'row with OSC-8 link and formulas enters reflow');
+  const linkDoc = createFakeDocument();
+  const linkBuilt = buildBandDOM({
+    doc: linkDoc, term: linkTerm, band: linkBands[0], theme, cw: 6, ch: 13, fontPx: 11, readColors,
+    renderMath: (tex) => { const el = linkDoc.createElement('div'); el.textContent = tex; return el; },
+  });
+  assert.equal(linkBuilt.linkEls.length, 1);
+  assert.equal(linkBuilt.linkEls[0].text, 'file:///repo/prosqa01/models.py#L10');
+  assert.equal(linkBuilt.linkEls[0].el.textContent, 'prosqa01/models.py');
+  assert.ok(linkBuilt.linkEls[0].el.className.includes('ws-math-link'));
 
   const doc = createFakeDocument();
   const layer = doc.createElement('div');
@@ -1423,6 +1472,109 @@ test('terminal math reflow: classifies rows, groups blockquote/prose bands, borr
   });
   assert.equal(bail, null, 'refuses to clip prose when no vertical room exists');
   assert.equal(variants.some((v) => v.compactDisplay === true), true, 'tried compact display fallback before bailing');
+  assert.equal(variants.some((v) => v.mathScale === 0.78), true, 'always tries MIN_MATH_SCALE floor before bailing');
+
+  // Math-only scale estimation: when a band has 5 prose rows + 1 tall \underbrace display formula
+  // (37 px) and total availH = 90 px, scaling from math-only height fits cleanly instead of under-scaling.
+  const tallVariants = [];
+  const tallBand = {
+    ...bands[0],
+    r0: 1,
+    r1: 3,
+    items: bands[0].items.slice(0, 3),
+  };
+  const tallRebuild = (band, opts) => {
+    tallVariants.push(opts);
+    return buildBandDOM({ doc, term, band, theme, cw: 6, ch: 15, fontPx: 12, readColors, renderMath, ...opts });
+  };
+  const tallInit = tallRebuild(tallBand, {});
+  layer.appendChild(tallInit.block);
+  const tallFitted = fitBandVertically({
+    band: tallBand,
+    built: tallInit,
+    layer,
+    metas: metas.slice(0, 4), // 3 rows = 45 px; prose = 2 rows, math = 37 px (needs scale <= 0.78 -> 28.8 + 27 -> 56; wait use 4 rows)
+    ch: 15,
+    fontPx: 12,
+    claimedRows: new Set([0]),
+    measureHeight: (_el) => {
+      const last = tallVariants[tallVariants.length - 1] ?? {};
+      const lh = last.lineHeightPx ?? 15;
+      const ms = last.mathScale ?? 1;
+      const pad = last.displayPadPx ?? 2;
+      // 2 prose rows (unscaled by mathScale) + 1 \underbrace display (22 px at 1x -> 17.6 px at 0.8x).
+      return 2 * lh + 22 * ms + pad * 2;
+    },
+    rebuild: tallRebuild,
+  });
+  assert.ok(tallFitted, 'math-only scale estimate rescues band that total-height ratio would miss');
+  assert.ok((tallVariants.at(-1)?.mathScale ?? 1) <= 0.85, tallVariants);
+
+  // Full-page nearest-blank borrowing: a formula buried 15 rows from the nearest blank reaches
+  // across the whole page (no 10-row artificial cap) and picks the closer direction (up vs down).
+  const longLines = [
+    '', // row 0: blank, 14 rows above row 14
+    ...Array.from({ length: 13 }, (_, i) => `  - item above ${i}`),
+    '  $$\\rho_{\\max} = \\frac{a}{b}$$', // row 14: trapped display formula
+    ...Array.from({ length: 18 }, (_, i) => `  - item below ${i}`),
+    '', // row 33: blank, 19 rows below row 14
+  ];
+  const longBuf = fakeBuffer(`${longLines.join('\n')}\n`);
+  const longTerm = { cols: 80, rows: longBuf.rowsOf, options: { fontFamily: 'monospace' }, buffer: { active: longBuf } };
+  const longMetas = classifyRows(longTerm, longBuf.rowsOf, theme, readColors);
+  assert.equal(findSlidableBlank(longMetas, 14, -1, new Set(), theme.bg), 0, 'reaches blank 14 rows up');
+  assert.equal(findSlidableBlank(longMetas, 14, 1, new Set(), theme.bg), 33, 'reaches blank 19 rows down');
+  const longBand = {
+    r0: 14, r1: 14, bg: theme.bg, quoteCol: -1, wrapCols: 80,
+    items: [{ kind: 'display', match: dispMatch, r0: 14, r1: 14, rows: [14], quoteCol: -1, leadCol: 2, bg: theme.bg }],
+    matches: [dispMatch], allMatches: [dispMatch], itemsByRow: new Map(),
+  };
+  const longBuilt = buildBandDOM({ doc, term: longTerm, band: longBand, theme, cw: 6, ch: 15, fontPx: 12, readColors, renderMath });
+  layer.appendChild(longBuilt.block);
+  const longFit = fitBandVertically({
+    band: longBand,
+    built: longBuilt,
+    layer,
+    metas: longMetas,
+    ch: 15,
+    fontPx: 12,
+    claimedRows: new Set(),
+    measureHeight: (el) => {
+      // Initial 1-row display needs 28 px; adding 13 prose rows adds 13 * 15 = 195 px -> 223 px <= 15 * 15 = 225 px!
+      const extra = el.childNodes.length - 1;
+      return 28 + extra * 15;
+    },
+    rebuild: (b, opts) => buildBandDOM({ doc, term: longTerm, band: b, theme, cw: 6, ch: 15, fontPx: 12, readColors, renderMath, ...opts }),
+  });
+  assert.ok(longFit, 'borrows blank 14 rows away across the full page without shrinking math');
+  assert.deepEqual([longFit.top, longFit.bottom], [0, 14], 'chose closer upward blank (14 rows) over downward blank (19 rows)');
+
+  // Page-level wrapCols ignores long unwrapped raw `$$...$$` display rows, and display alignment
+  // inside reflow blocks centres on the exact session axis (`(leftPad + width)/2 === axisCol * cw`).
+  const axisMd = [
+    'Short prose row here.',
+    '$$a_k = \\operatorname{clip}(\\underbrace{a_{\\mathrm{ff},k}}_{\\text{QP feedforward}} - \\underbrace{K_d^\\star(\\hat z_{k|k} - z_{\\mathrm{ref},k})}_{\\text{LQR + Kalman feedback}})$$',
+    'Short prose tail.',
+  ].join('\n');
+  const axisScreen = [
+    '  Short prose row here.',
+    '  $$a_k = \\operatorname{clip}(\\underbrace{a_{\\mathrm{ff},k}}_{\\text{QP feedforward}} - \\underbrace{K_d^\\star(\\hat z_{k|k} - z_{\\mathrm{ref},k})}_{\\text{LQR + Kalman feedback}})$$',
+    '  Short prose tail.',
+  ].join('\n');
+  const axisBuf = fakeBuffer(`${axisScreen}\n`);
+  const axisTerm = { cols: 240, rows: axisBuf.rowsOf, options: { fontFamily: 'monospace' }, buffer: { active: axisBuf } };
+  const axisMetas = classifyRows(axisTerm, axisBuf.rowsOf, theme, readColors);
+  const axisMatches = locateFormulas(screenIndex(axisBuf, axisBuf.rowsOf, 240), [axisMd], ex);
+  const { bands: axisBands } = planReflowBands(axisMetas, axisMatches, new Set(axisMatches), 240);
+  assert.equal(axisBands.length, 1);
+  assert.equal(axisBands[0].wrapCols, 48, 'long raw display TeX row does not inflate page wrapCols');
+  const axisBuilt = buildBandDOM({
+    doc, term: axisTerm, band: axisBands[0], theme, cw: 6, ch: 15, fontPx: 12, readColors, renderMath, axisCol: 50,
+  });
+  const dispWrap = findAll(axisBuilt.block, (n) => n.className?.includes('ws-math-disp-row'))[0];
+  // leftPad = 2 * 6 = 12 px, axisCol = 50 -> 2 * 50 * 6 - 12 = 588 px -> visual center = (12 + 588)/2 = 300 px = 50 * 6.
+  assert.equal(dispWrap.style.paddingLeft, '12px');
+  assert.equal(dispWrap.style.width, '588px');
 });
 
 test('terminal math overlay: a display block covers every row it spans, out to the right edge, and borrows blank rows when taller', async (t) => {
@@ -2080,6 +2232,111 @@ test('terminal math overlay: virtual overscan parks/restores in 0 ms, clips abov
   rig.render();
   assert.equal(rig.nodes('is-display').length, 1, '0 ms restore after PageUp jump back');
   assert.equal(rig.nodes('is-display')[0], cover0);
+  rig.overlay.dispose();
+});
+
+test('terminal math overlay: preloads all open windows, pre-warms templates in idle slices, switches in 1 rAF on first entry and 0 ms on return', async (t) => {
+  const ctx = loadVendoredMath();
+  if (!ctx) { t.skip('vendor/dist not synced'); return; }
+  const msg1 = 'Window one lead.\n\n$$\\alpha_1 + \\beta_1$$\n\nWindow one tail.';
+  const msg2 = 'Window two lead.\n\n$$\\gamma_2 + \\delta_2$$\n\nWindow two tail.';
+  const win1Screen = ['  Window one lead.', '', '  $$\\alpha_1 + \\beta_1$$', '', '  Window one tail.', '', ''].join('\n') + '\n';
+  const win2Screen = ['  Window two lead.', '', '  $$\\gamma_2 + \\delta_2$$', '', '  Window two tail.', '', ''].join('\n') + '\n';
+
+  let rafId = 0;
+  const rafQueue = new Map();
+  let idleId = 0;
+  const idleQueue = new Map();
+  const win = {
+    matchMedia: () => ({ matches: false }),
+    innerWidth: 1000,
+    innerHeight: 900,
+    requestAnimationFrame: (fn) => { const id = ++rafId; rafQueue.set(id, fn); return id; },
+    cancelAnimationFrame: (id) => { rafQueue.delete(id); },
+    requestIdleCallback: (fn) => { const id = ++idleId; idleQueue.set(id, fn); return id; },
+    cancelIdleCallback: (id) => { idleQueue.delete(id); },
+  };
+  const flushRaf = () => { const fns = [...rafQueue.values()]; rafQueue.clear(); fns.forEach((fn) => fn()); };
+  const flushIdle = () => {
+    for (let guard = 0; guard < 10 && idleQueue.size; guard++) {
+      const fns = [...idleQueue.values()];
+      idleQueue.clear();
+      fns.forEach((fn) => fn({ timeRemaining: () => 16 }));
+    }
+  };
+
+  let activeWindow = 1;
+  const fetchCalls = [];
+  const preloadCalls = [];
+  const typesetCalls = [];
+  const rig = overlayRig(ctx, {
+    screen: win1Screen,
+    messages: [msg1],
+    window: win,
+    fetchSources: async (since) => {
+      fetchCalls.push([activeWindow, since]);
+      if (activeWindow === 1) {
+        return since === 'st-1'
+          ? { session: true, sid: 's1', stamp: 'st-1', unchanged: true, messages: [] }
+          : { session: true, sid: 's1', stamp: 'st-1', unchanged: false, messages: [msg1] };
+      }
+      return { session: true, sid: 's2', stamp: 'st-2', unchanged: false, messages: [msg2] };
+    },
+    fetchAllSources: async (known) => {
+      preloadCalls.push(known);
+      return {
+        ok: true,
+        windows: [
+          { i: 1, active: activeWindow === 1, sid: 's1', stamp: 'st-1', unchanged: known.s1 === 'st-1', partial: false, messages: known.s1 === 'st-1' ? [] : [msg1] },
+          { i: 2, active: activeWindow === 2, sid: 's2', stamp: 'st-2', unchanged: known.s2 === 'st-2', partial: true, messages: known.s2 === 'st-2' ? [] : [msg2] },
+        ],
+      };
+    },
+    typeset: (tex, _display, target) => {
+      typesetCalls.push(tex);
+      target.getBoundingClientRect = () => ({ width: 40, height: 12 });
+    },
+  });
+
+  // Initial paint on window 1, then preload all open windows + idle prewarm of window 2.
+  await rig.settle();
+  const cover1 = rig.nodes('is-display')[0];
+  assert.ok(cover1);
+  assert.deepEqual(typesetCalls, ['\\alpha_1 + \\beta_1']);
+  await rig.overlay.preload({ force: true });
+  flushIdle();
+  assert.equal(preloadCalls.length, 1, 'multi-window preload ran once');
+  assert.deepEqual(preloadCalls[0], { s1: 'st-1' }, 'preload sends already-known active stamp');
+  assert.ok(typesetCalls.includes('\\gamma_2 + \\delta_2'), 'window 2 formula pre-typeset before switching');
+
+  // Click window 2 (selectWindow): window 1 cover stays intact until tmux actually repaints window 2 (zero flash).
+  const fetchesBeforeSwitch = fetchCalls.length;
+  rig.overlay.selectWindow(2);
+  assert.equal(rig.nodes('is-display')[0], cover1, 'window 1 stays visible until window 2 arrives');
+
+  // Tmux paints window 2 -> 1 rAF renders window 2 from preloaded messages with 0 network wait!
+  activeWindow = 2;
+  rig.buffer.setText(win2Screen);
+  rig.render();
+  flushRaf();
+  assert.equal(fetchCalls.length, fetchesBeforeSwitch, 'first entry into preloaded window 2 needs 0 fetches');
+  assert.equal(rig.nodes('is-display').length, 1);
+  const cover2 = rig.nodes('is-display')[0];
+  assert.notEqual(cover2, cover1);
+
+  // Background settle silently upgrades window 2 from partial:true using since='' (bypassing SOURCE_MIN_MS!).
+  await rig.settle();
+  assert.equal(fetchCalls.length, fetchesBeforeSwitch + 1);
+  assert.deepEqual(fetchCalls.at(-1), [2, ''], 'partial preloaded window upgrades with empty since');
+
+  // Pure keyboard switch back to window 1 (no selectWindow call!): onRender restores the EXACT SAME
+  // cover1 DOM node from window 1's per-session overscan in 0 ms (before rAF or settle!).
+  activeWindow = 1;
+  rig.buffer.setText(win1Screen);
+  rig.render();
+  assert.equal(rig.nodes('is-display').length, 1, '0 ms restore on keyboard switch back to window 1');
+  assert.equal(rig.nodes('is-display')[0], cover1, 'exact same cover1 DOM node restored from per-session overscan');
+  assert.equal(cover1.style.visibility, '');
   rig.overlay.dispose();
 });
 

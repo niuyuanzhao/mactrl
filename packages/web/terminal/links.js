@@ -105,7 +105,7 @@ export async function openTerminalLink(uri, { api, onOpenPreview, notify = () =>
  * `selecting()` reports an active touch selection (links are inert while selecting).
  */
 export function attachTerminalLinks({
-  term, element, open, selecting = () => false, WebLinksAddonCtor, loadHttpAddon = true,
+  term, element, open, selecting = () => false, hitOverride = null, WebLinksAddonCtor, loadHttpAddon = true,
   document: doc = globalThis.document, window: win = globalThis.window,
 }) {
   const service = term?._core?._linkProviderService;
@@ -144,6 +144,10 @@ export function attachTerminalLinks({
     && (p.y !== range.start.y || p.x >= range.start.x)
     && (p.y !== range.end.y || p.x <= range.end.x);
   function hit(x, y) {
+    if (typeof hitOverride === 'function') {
+      const over = hitOverride(x, y);
+      if (over !== undefined) return over ? { text: over.text, range: over.range, cell: cell(x, y) } : null;
+    }
     const p = cell(x, y);
     if (!p) return null;
     const replies = new Map();

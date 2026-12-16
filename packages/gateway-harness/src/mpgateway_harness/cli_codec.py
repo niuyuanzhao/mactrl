@@ -506,6 +506,8 @@ def synthesize_cli_step2(
     call_id: str,
     plan: ContinuationPlan,
     result: dict[str, Any],
+    *,
+    external_truncated: bool = False,
 ) -> tuple[DirectCall | None, dict[str, Any] | None]:
     """Synthesize step 2 (Write/Edit) or a short-circuit error from the step-1 Read result."""
     args = plan.orig_input
@@ -516,10 +518,16 @@ def synthesize_cli_step2(
         return None, {**result, "tool_use_id": call_id}
     if plan.kind == "cli_create":
         return None, _error_result(call_id, "File already exists and Overwrite is false.")
-    parsed = parse_claude_read_output(result.get("content"))
+    parsed = parse_claude_read_output(result.get("content"), external_truncated=external_truncated)
     if plan.kind == "cli_append":
         call, err = _compile_append(path, args["Content"], parsed)
     else:
+        if parsed.truncated:
+            return None, _error_result(
+                call_id,
+                f"Cannot apply multi-edit to {path}: file exceeds single Read limit and was truncated. "
+                "Use single-target edit_file(Path, Target, Replacement) calls instead of Edits.",
+            )
         spans = []
         for edit in args["Edits"]:
             found = _locate_chunk_in_window(parsed, edit["Target"], None, None, allow_multiple=True, full_file=True)

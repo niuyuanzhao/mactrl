@@ -1308,13 +1308,21 @@ class ToolAlgebra:
                             history_ids[cid] += 1
 
         for i, msg in enumerate(out_messages):
-            folds = previous_folds
-            previous_folds = {}
-            if not isinstance(msg, dict) or not isinstance(msg.get("content"), list):
+            if not isinstance(msg, dict):
+                previous_folds = {}
                 continue
             role = msg.get("role")
+            if role in ("system", "developer"):
+                continue
+            folds = previous_folds
+            previous_folds = {}
+            if not isinstance(msg.get("content"), list):
+                continue
             if role == "assistant":
-                next_msg = out_messages[i + 1] if i + 1 < len(out_messages) else None
+                j = i + 1
+                while j < len(out_messages) and isinstance(out_messages[j], dict) and out_messages[j].get("role") in ("system", "developer"):
+                    j += 1
+                next_msg = out_messages[j] if j < len(out_messages) else None
                 adjacent_results = (
                     self._group_fanout_blocks(next_msg["content"], "tool_result", "tool_use_id")
                     if history_ids and isinstance(next_msg, dict) and next_msg.get("role") == "user"

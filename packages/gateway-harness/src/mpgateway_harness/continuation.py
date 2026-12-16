@@ -27,12 +27,14 @@ Also checks runtime ``Read`` output format integrity during line-scoped edits an
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
 import hashlib
 import json
 import logging
 from pathlib import Path
+import posixpath
 import re
 from threading import RLock
 import time
@@ -84,6 +86,142 @@ _TRUNCATION_HINTS = (
     "binary file",
     "cannot read binary",
 )
+_SYSTEM_MSG_ROLES = frozenset({"system", "developer"})
+_SYSTEM_TRUNCATION_BANNER_RE = re.compile(
+    r"\[Truncated:\s*PARTIAL\s+view\s*[—–-]\s*(.+?):\s*showing\b[^\n\]]*\]",
+    re.IGNORECASE,
+)
+_SYSTEM_TRUNCATION_FALLBACK_RE = re.compile(
+    r"\[Truncated:\s*|\bPARTIAL\s+view\b",
+    re.IGNORECASE,
+)
+
+
+def _norm_abs_path(path: Any) -> str | None:
+    if not isinstance(path, str) or not path or "\x00" in path:
+        return None
+    stripped = path.strip()
+    if not stripped:
+        return None
+    return posixpath.normpath(stripped) if posixpath.isabs(stripped) else stripped
+
+
+def _is_system_message(msg: Any) -> bool:
+    return isinstance(msg, Mapping) and msg.get("role") in _SYSTEM_MSG_ROLES
+
+
+def _extract_message_text(msg: Any) -> str:
+    if not isinstance(msg, Mapping):
+        return ""
+    content = msg.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(
+            block["text"]
+            for block in content
+            if isinstance(block, Mapping) and block.get("type") == "text" and isinstance(block.get("text"), str)
+        )
+    return ""
+
+
+def _extract_truncated_read_paths(system_msgs: Sequence[Any]) -> tuple[frozenset[str], bool]:
+    """Extract file paths named in out-of-band role=system Read truncation notices."""
+    paths: set[str] = set()
+    wildcard = False
+    for msg in system_msgs:
+        text = _extract_message_text(msg)
+        if not text:
+            continue
+        matched = False
+        for raw_path in _SYSTEM_TRUNCATION_BANNER_RE.findall(text):
+            matched = True
+            norm = _norm_abs_path(raw_path)
+            if norm:
+                paths.add(norm)
+            stripped = raw_path.strip()
+            if stripped:
+                paths.add(stripped)
+        if not matched and _SYSTEM_TRUNCATION_FALLBACK_RE.search(text):
+            wildcard = True
+    return frozenset(paths), wildcard
+
+
+def _is_path_externally_truncated(path: Any, truncated_paths: frozenset[str], wildcard: bool) -> bool:
+    if wildcard:
+        return True
+    if not truncated_paths or not isinstance(path, str) or not path:
+        return False
+    norm = _norm_abs_path(path)
+    return path in truncated_paths or (norm is not None and norm in truncated_paths)
+
+
+def _locate_trailing_turn(messages: Sequence[Any]) -> tuple[Any, dict[str, Any], list[Any]] | None:
+    """Locate (prior_msg, trailing_user_msg, trailing_system_msgs), skipping role=system/developer trailers."""
+    idx = len(messages) - 1
+    trailing_system: list[Any] = []
+    while idx >= 0 and _is_system_message(messages[idx]):
+        trailing_system.append(messages[idx])
+        idx -= 1
+    trailing_system.reverse()
+    if idx < 1:
+        return None
+    last = messages[idx]
+    if not isinstance(last, dict) or last.get("role") != "user" or not isinstance(last.get("content"), list):
+        return None
+    prior_idx = idx - 1
+    while prior_idx >= 0 and _is_system_message(messages[prior_idx]):
+        prior_idx -= 1
+    if prior_idx < 0:
+        return None
+    return messages[prior_idx], last, trailing_system
+
+
+def _next_non_system(messages: Sequence[Any], start: int) -> tuple[int | None, list[Any]]:
+    """Advance past role=system/developer messages from ``start`` and return (next_idx, skipped)."""
+    skipped: list[Any] = []
+    idx = start
+    n = len(messages)
+    while idx < n and _is_system_message(messages[idx]):
+        skipped.append(messages[idx])
+        idx += 1
+    return (idx if idx < n else None), skipped
+
+
+def _strip_folded_truncation_from_system(msg: dict[str, Any], folded_paths: frozenset[str]) -> dict[str, Any] | None:
+    """Strip Read truncation banners belonging solely to folded synthetic Step-1 probes."""
+    if not folded_paths:
+        return msg
+
+    def _clean_text(text: str) -> str:
+        def _repl(match: re.Match[str]) -> str:
+            return "" if _is_path_externally_truncated(match.group(1), folded_paths, False) else match.group(0)
+
+        cleaned = _SYSTEM_TRUNCATION_BANNER_RE.sub(_repl, text)
+        if cleaned == text:
+            return text
+        return re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+
+    content = msg.get("content")
+    if isinstance(content, str):
+        cleaned = _clean_text(content)
+        return {**msg, "content": cleaned} if cleaned else None
+    if isinstance(content, list):
+        new_blocks: list[Any] = []
+        changed = False
+        for block in content:
+            if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
+                cleaned = _clean_text(block["text"])
+                if cleaned != block["text"]:
+                    changed = True
+                if cleaned:
+                    new_blocks.append({**block, "text": cleaned} if cleaned != block["text"] else block)
+            else:
+                new_blocks.append(block)
+        if not changed:
+            return msg
+        return {**msg, "content": new_blocks} if new_blocks else None
+    return msg
 
 
 def _synth_id(orig_id: str, suffix: str) -> str:
@@ -128,7 +266,7 @@ class ParsedReadOutput:
     complete_file: bool = False
 
 
-def parse_claude_read_output(content: Any) -> ParsedReadOutput:
+def parse_claude_read_output(content: Any, *, external_truncated: bool = False) -> ParsedReadOutput:
     """Parse line numbering without stripping or splitting bytes inside numbered lines."""
     text = _extract_tool_result_text(content)
     mixed_content = isinstance(content, list) and any(
@@ -157,7 +295,7 @@ def parse_claude_read_output(content: Any) -> ParsedReadOutput:
         ordered_text.append(match[2])
 
     metadata = "\n".join([*reminders, *non_matching]).casefold()
-    truncated = any(hint in metadata for hint in (*_TRUNCATION_HINTS, "truncated", "more lines"))
+    truncated = external_truncated or any(hint in metadata for hint in (*_TRUNCATION_HINTS, "truncated", "more lines"))
     if ordered:
         clean_window = (
             not non_matching and not mixed_content and not truncated and ordered[0] >= 1
@@ -402,6 +540,7 @@ def synthesize_step2(
     step1_result: dict[str, Any],
     *,
     drift_guard: DriftGuard | None = None,
+    external_truncated: bool = False,
 ) -> tuple[DirectCall | None, dict[str, Any] | None]:
     """Given Step 1's frontend tool_result, produce either:
     - (DirectCall, None)  -> execute Step 2 on the frontend
@@ -413,7 +552,7 @@ def synthesize_step2(
 
     if kind in ("edit_full_file", "cli_create", "cli_append"):
         from .cli_codec import synthesize_cli_step2
-        return synthesize_cli_step2(orig_id, plan, step1_result)
+        return synthesize_cli_step2(orig_id, plan, step1_result, external_truncated=external_truncated)
 
     if kind == "write_append":
         target_file = orig_in["TargetFile"]
@@ -424,7 +563,7 @@ def synthesize_step2(
             if _is_enoent_error(step1_result):
                 return DirectCall("Write", {"file_path": target_file, "content": code_content}), None
             return None, {**deepcopy(step1_result), "tool_use_id": orig_id}
-        parsed = parse_claude_read_output(step1_result.get("content"))
+        parsed = parse_claude_read_output(step1_result.get("content"), external_truncated=external_truncated)
         call, err = _compile_append(target_file, code_content, parsed)
         return (call, None) if call is not None else (None, _error_result(orig_id, f"Cannot safely append: {err}"))
 
@@ -444,7 +583,7 @@ def synthesize_step2(
         target_file = orig_in["TargetFile"]
         if is_err:
             return None, {**deepcopy(step1_result), "tool_use_id": orig_id}
-        parsed = parse_claude_read_output(step1_result.get("content"))
+        parsed = parse_claude_read_output(step1_result.get("content"), external_truncated=external_truncated)
         if parsed.truncated:
             return None, _error_result(
                 orig_id,
@@ -502,6 +641,7 @@ class PendingContinuation:
     step2_to_orig: dict[str, str] = field(default_factory=dict)
     step2_message: dict[str, Any] | None = None
     read_results: dict[str, dict[str, Any]] = field(default_factory=dict)
+    read_truncated: dict[str, bool] = field(default_factory=dict)
     resolved_results: dict[str, dict[str, Any]] = field(default_factory=dict)
     created_at: float = field(default_factory=time.monotonic)
 
@@ -533,6 +673,7 @@ class PendingRecovery:
     retry_to_orig: dict[str, str] = field(default_factory=dict)
     retry_message: dict[str, Any] | None = None
     read_results: dict[str, dict[str, Any]] = field(default_factory=dict)
+    read_truncated: dict[str, bool] = field(default_factory=dict)
     resolved_results: dict[str, dict[str, Any]] = field(default_factory=dict)
     created_at: float = field(default_factory=time.monotonic)
 
@@ -1005,9 +1146,11 @@ class ContinuationEngine:
         messages = request.get("messages")
         if not isinstance(messages, list) or len(messages) < 2:
             return None
-        last = messages[-1]
-        if not isinstance(last, dict) or last.get("role") != "user" or not isinstance(last.get("content"), list):
+        located = _locate_trailing_turn(messages)
+        if located is None:
             return None
+        prior, last, trailing_system = located
+        trunc_paths, trunc_wildcard = _extract_truncated_read_paths(trailing_system)
 
         results_by_id: dict[str, dict[str, Any]] = {}
         has_user_interrupt_text = False
@@ -1034,14 +1177,16 @@ class ContinuationEngine:
             matched_pending = next((self._id_to_pending[t] for t in results_by_id if t in self._id_to_pending), None)
             if matched_pending is not None:
                 return self._handle_planned_locked(
-                    matched_pending, request, results_by_id, has_user_interrupt_text, drift_guard
+                    matched_pending, request, prior, results_by_id,
+                    has_user_interrupt_text, drift_guard, trunc_paths, trunc_wildcard,
                 )
 
             # ── 2. Check active Tier-1 -> Tier-3 recovery micro-loops ──
             matched_rec = next((self._id_to_recovery[t] for t in results_by_id if t in self._id_to_recovery), None)
             if matched_rec is not None:
                 return self._handle_recovery_locked(
-                    matched_rec, request, results_by_id, has_user_interrupt_text, drift_guard
+                    matched_rec, request, prior, results_by_id,
+                    has_user_interrupt_text, drift_guard, trunc_paths, trunc_wildcard,
                 )
 
             # ── 3. Check optimistic Tier-1 Edit results for recoverable upgrade! ──
@@ -1063,7 +1208,7 @@ class ContinuationEngine:
             recoverable: dict[str, tuple[OptimisticCallRecord, str]] = {}
             for tid, res_block in results_by_id.items():
                 opt_rec = self._optimistic.get(tid)
-                if opt_rec is None or not _matches_emitted_calls(messages[-2], {tid: opt_rec.emitted_call}):
+                if opt_rec is None or not _matches_emitted_calls(prior, {tid: opt_rec.emitted_call}):
                     continue
                 self._optimistic.pop(tid)
                 err_kind = classify_recoverable_edit_error(res_block)
@@ -1106,14 +1251,22 @@ class ContinuationEngine:
         self,
         matched_key: str,
         request: dict[str, Any],
+        prior: Any,
         results_by_id: dict[str, dict[str, Any]],
         has_user_interrupt_text: bool,
         drift_guard: DriftGuard | None,
+        trunc_paths: frozenset[str],
+        trunc_wildcard: bool,
     ) -> InterceptDecision | None:
         pending = self._pending[matched_key]
-        prior = request["messages"][-2]
         seen = results_by_id.keys()
         returns_step1 = pending.step1_to_orig.keys() <= seen and _matches_emitted_calls(prior, pending.step1_calls)
+        cur_truncated = {
+            s1: _is_path_externally_truncated(
+                pending.step1_calls[s1].input.get("file_path"), trunc_paths, trunc_wildcard
+            )
+            for s1 in pending.step1_to_orig
+        }
         if pending.step2_message is not None:
             if pending.step2_to_orig.keys() <= seen and _matches_synthetic_message(prior, pending.step2_message):
                 self._record_planned_fold_locked(pending)
@@ -1121,7 +1274,7 @@ class ContinuationEngine:
                 return None
             if not returns_step1 or pending.step2_to_orig.keys() & seen or has_user_interrupt_text:
                 return None
-            if _same_read_results(results_by_id, pending.read_results):
+            if _same_read_results(results_by_id, pending.read_results) and cur_truncated == pending.read_truncated:
                 return _replay_message(pending.step2_message)
             # A rerun reused the Read IDs but returned new evidence. Revalidate
             # all plans, including any siblings that previously short-circuited.
@@ -1147,7 +1300,9 @@ class ContinuationEngine:
         step2_calls: list[tuple[str, DirectCall]] = []
         for s1, oid in pending.step1_to_orig.items():
             plan = pending.plans[oid]
-            s2_call, short_err = synthesize_step2(oid, plan, results_by_id[s1], drift_guard=drift_guard)
+            s2_call, short_err = synthesize_step2(
+                oid, plan, results_by_id[s1], drift_guard=drift_guard, external_truncated=cur_truncated[s1]
+            )
             if s2_call is not None:
                 s2_id = step2_id(oid)
                 pending.step2_to_orig[s2_id] = oid
@@ -1167,6 +1322,7 @@ class ContinuationEngine:
 
         req_model = str(request.get("model") or pending.model or "assistant")
         pending.read_results = {sid: deepcopy(results_by_id[sid]) for sid in pending.step1_to_orig}
+        pending.read_truncated = cur_truncated
         pending.step2_message = build_synthetic_step2_message(req_model, step2_calls)
         return _replay_message(pending.step2_message)
 
@@ -1174,23 +1330,31 @@ class ContinuationEngine:
         self,
         matched_key: str,
         request: dict[str, Any],
+        prior: Any,
         results_by_id: dict[str, dict[str, Any]],
         has_user_interrupt_text: bool,
         drift_guard: DriftGuard | None,
+        trunc_paths: frozenset[str],
+        trunc_wildcard: bool,
     ) -> InterceptDecision | None:
         from .dynamic_tier import classify_recoverable_edit_error
 
         rec = self._recoveries[matched_key]
-        prior = request["messages"][-2]
         seen = results_by_id.keys()
         returns_read = rec.read_to_orig.keys() <= seen and _matches_synthetic_message(prior, rec.read_message)
+        cur_truncated = {
+            r1_id: _is_path_externally_truncated(
+                rec.records[oid][0].emitted_call.input.get("file_path"), trunc_paths, trunc_wildcard
+            )
+            for r1_id, oid in rec.read_to_orig.items()
+        }
         if rec.retry_message is not None:
             if rec.retry_to_orig.keys() <= seen and _matches_synthetic_message(prior, rec.retry_message):
                 self._record_recovery_fold_locked(rec)
                 self._drop_recovery_locked(matched_key)
                 return None
             if returns_read and not (rec.retry_to_orig.keys() & seen) and not has_user_interrupt_text:
-                if _same_read_results(results_by_id, rec.read_results):
+                if _same_read_results(results_by_id, rec.read_results) and cur_truncated == rec.read_truncated:
                     return _replay_message(rec.retry_message)
                 for sid in rec.retry_to_orig:
                     self._id_to_recovery.pop(sid, None)
@@ -1234,7 +1398,9 @@ class ContinuationEngine:
                 # Unscoped Edit: let Claude Code retry its native uniqueness checks.
                 call, err = opt_rec.emitted_call, None
             else:
-                parsed = parse_claude_read_output(read_res.get("content"))
+                parsed = parse_claude_read_output(
+                    read_res.get("content"), external_truncated=cur_truncated[r1_id]
+                )
                 if is_append:
                     # An unread downgraded append may retry only if the fresh Read
                     # still produces the same Edit, never a different Edit or Write.
@@ -1280,6 +1446,7 @@ class ContinuationEngine:
 
         req_model = str(request.get("model") or rec.model or "assistant")
         rec.read_results = {sid: deepcopy(results_by_id[sid]) for sid in rec.read_to_orig}
+        rec.read_truncated = cur_truncated
         rec.retry_message = build_synthetic_step2_message(req_model, retry_calls)
         return _replay_message(rec.retry_message)
 
@@ -1307,56 +1474,84 @@ class ContinuationEngine:
                 continue
 
             anchor_ids = set(rec.anchor_to_backend_call)
+            folded_paths = self._folded_probe_paths(msg, rec)
 
             if rec.mode == "planned":
+                u1, sys_a = _next_non_system(src, i + 1)
                 if not rec.final_to_orig:
-                    # 2-message short-circuit fold
-                    if i + 1 < n and self._is_matching_user(src[i + 1], anchor_ids):
+                    # 2-message short-circuit fold (plus cleaning any trailing synthetic-Read truncation banner)
+                    if u1 is not None and self._is_matching_user(src[u1], anchor_ids):
                         out.append(self._rewrite_anchor_assistant(msg, rec))
-                        out.append(self._rewrite_user_short_circuit(src[i + 1], rec))
-                        i += 2
+                        out.append(self._rewrite_user_short_circuit(src[u1], rec))
+                        next_idx, sys_tail = _next_non_system(src, u1 + 1)
+                        for sys_msg in (*sys_a, *sys_tail):
+                            cleaned = _strip_folded_truncation_from_system(sys_msg, folded_paths)
+                            if cleaned is not None:
+                                out.append(cleaned)
+                        i = next_idx if next_idx is not None else n
                         continue
                 else:
-                    # 4-message standard fold
+                    # 4-message standard fold, tolerating interleaved role=system/developer messages
+                    a2, sys_b = _next_non_system(src, u1 + 1) if u1 is not None else (None, [])
+                    u2, sys_c = _next_non_system(src, a2 + 1) if a2 is not None else (None, [])
                     if (
-                        i + 3 < n
-                        and self._is_matching_user(src[i + 1], anchor_ids)
-                        and self._is_matching_assistant_ids(src[i + 2], set(rec.final_to_orig))
-                        and self._is_matching_user(src[i + 3], set(rec.final_to_orig))
+                        u1 is not None and a2 is not None and u2 is not None
+                        and self._is_matching_user(src[u1], anchor_ids)
+                        and self._is_matching_assistant_ids(src[a2], set(rec.final_to_orig))
+                        and self._is_matching_user(src[u2], set(rec.final_to_orig))
                     ):
                         out.append(self._rewrite_anchor_assistant(msg, rec))
-                        out.append(self._merge_folded_users(src[i + 1], src[i + 3], rec))
-                        i += 4
+                        out.append(self._merge_folded_users(src[u1], src[u2], rec))
+                        for sys_msg in (*sys_a, *sys_b, *sys_c):
+                            cleaned = _strip_folded_truncation_from_system(sys_msg, folded_paths)
+                            if cleaned is not None:
+                                out.append(cleaned)
+                        i = u2 + 1
                         continue
 
             elif rec.mode == "recovery":
                 read_ids = set(rec.read_to_orig)
+                u1, sys_a = _next_non_system(src, i + 1)
+                a2, sys_b = _next_non_system(src, u1 + 1) if u1 is not None else (None, [])
+                u2, sys_c = _next_non_system(src, a2 + 1) if a2 is not None else (None, [])
                 if not rec.final_to_orig:
                     # 4-message recovery short-circuit (failed Edit + failed Read)
                     if (
-                        i + 3 < n
-                        and self._is_matching_user(src[i + 1], anchor_ids)
-                        and self._is_matching_assistant_ids(src[i + 2], read_ids)
-                        and self._is_matching_user(src[i + 3], read_ids)
+                        u1 is not None and a2 is not None and u2 is not None
+                        and self._is_matching_user(src[u1], anchor_ids)
+                        and self._is_matching_assistant_ids(src[a2], read_ids)
+                        and self._is_matching_user(src[u2], read_ids)
                     ):
                         out.append(self._rewrite_anchor_assistant(msg, rec))
-                        out.append(self._rewrite_user_short_circuit(src[i + 1], rec))
-                        i += 4
+                        out.append(self._rewrite_user_short_circuit(src[u1], rec))
+                        next_idx, sys_tail = _next_non_system(src, u2 + 1)
+                        for sys_msg in (*sys_a, *sys_b, *sys_c, *sys_tail):
+                            cleaned = _strip_folded_truncation_from_system(sys_msg, folded_paths)
+                            if cleaned is not None:
+                                out.append(cleaned)
+                        i = next_idx if next_idx is not None else n
                         continue
                 else:
                     # 6-message full recovery fold:
                     # assistant(E), user(err_E), assistant(r1), user(R1), assistant(r2), user(ok_R2)
+                    a3, sys_d = _next_non_system(src, u2 + 1) if u2 is not None else (None, [])
+                    u3, sys_e = _next_non_system(src, a3 + 1) if a3 is not None else (None, [])
                     if (
-                        i + 5 < n
-                        and self._is_matching_user(src[i + 1], anchor_ids)
-                        and self._is_matching_assistant_ids(src[i + 2], read_ids)
-                        and self._is_matching_user(src[i + 3], read_ids)
-                        and self._is_matching_assistant_ids(src[i + 4], set(rec.final_to_orig))
-                        and self._is_matching_user(src[i + 5], set(rec.final_to_orig))
+                        u1 is not None and a2 is not None and u2 is not None
+                        and a3 is not None and u3 is not None
+                        and self._is_matching_user(src[u1], anchor_ids)
+                        and self._is_matching_assistant_ids(src[a2], read_ids)
+                        and self._is_matching_user(src[u2], read_ids)
+                        and self._is_matching_assistant_ids(src[a3], set(rec.final_to_orig))
+                        and self._is_matching_user(src[u3], set(rec.final_to_orig))
                     ):
                         out.append(self._rewrite_anchor_assistant(msg, rec))
-                        out.append(self._merge_folded_users(src[i + 1], src[i + 5], rec))
-                        i += 6
+                        out.append(self._merge_folded_users(src[u1], src[u3], rec))
+                        for sys_msg in (*sys_a, *sys_b, *sys_c, *sys_d, *sys_e):
+                            cleaned = _strip_folded_truncation_from_system(sys_msg, folded_paths)
+                            if cleaned is not None:
+                                out.append(cleaned)
+                        i = u3 + 1
                         continue
 
             # Compaction sliced history -> degrade gracefully without throwing.
@@ -1364,6 +1559,34 @@ class ContinuationEngine:
             i += 1
 
         return out
+
+    @staticmethod
+    def _folded_probe_paths(anchor_msg: dict[str, Any], rec: FoldedTurnRecord) -> frozenset[str]:
+        """Return paths whose synthetic Step-1/recovery Read was folded and not also read by a kept sibling."""
+        folded: set[str] = set()
+        for call in rec.anchor_to_backend_call.values():
+            inp = call.get("input") if isinstance(call, dict) else None
+            if not isinstance(inp, dict):
+                continue
+            for key in ("Path", "TargetFile", "file_path"):
+                norm = _norm_abs_path(inp.get(key))
+                if norm:
+                    folded.add(norm)
+        if not folded:
+            return frozenset()
+        kept_reads: set[str] = set()
+        for block in anchor_msg.get("content") or ():
+            if (
+                isinstance(block, dict)
+                and block.get("type") == "tool_use"
+                and block.get("id") not in rec.anchor_to_backend_call
+                and block.get("name") == "Read"
+                and isinstance(block.get("input"), dict)
+            ):
+                norm = _norm_abs_path(block["input"].get("file_path"))
+                if norm:
+                    kept_reads.add(norm)
+        return frozenset(folded - kept_reads)
 
     @staticmethod
     def _match_anchor_assistant(

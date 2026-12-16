@@ -468,3 +468,55 @@ def test_automode_classifier_scrubs_system_and_masks_transcript_end_to_end(tmp_p
     assert reply.status_code == 200, reply.text
     assert [call.body["model"] for call in transport.calls] == [AGY]
     assert view["harness"]["fail_closed_skips"] == 0
+
+
+def test_stream_continuation_intercepts_and_folds_with_trailing_system_messages(tmp_path):
+    """Gateway _has_trailing_tool_result + ContinuationEngine must intercept past trailing role=system notices."""
+    call = {"index": 0, "id": "call_w2", "type": "function", "function": {
+        "name": "write_to_file",
+        "arguments": json.dumps({"TargetFile": "/repo/out.txt", "CodeContent": "line2\n", "Append": True}),
+    }}
+    wire = f"data: {json.dumps({'choices': [{'index': 0, 'delta': {'tool_calls': [call]}, 'finish_reason': 'tool_calls'}]})}\n\ndata: [DONE]\n\n".encode()
+
+    def read_tools(blob):
+        aggregator = MessageAggregator(model="main")
+        for event, raw in SseParser().feed_raw(blob):
+            if event is not None:
+                data = json.loads(event.data)
+                aggregator.feed(AnthropicEvent(data["type"], data, raw))
+        return [block for block in aggregator.result()["content"] if block.get("type") == "tool_use"]
+
+    transport = FakeTransport((200, wire), (200, chat_sse("Appended.")))
+    app = build(tmp_path, transport, routes=routes(), enable_harness=True)
+    body = {"model": "main", "stream": True, "max_tokens": 64, "tools": _standard_claude_tools(),
+            "messages": [{"role": "user", "content": "Append line2."}]}
+
+    async def run():
+        async with client(app) as session:
+            first = await session.post("/v1/messages", json=body)
+            assert first.status_code == 200, first.text
+            first_tools = read_tools(first.content)
+            assert [(b["name"], b["id"]) for b in first_tools] == [("Read", "call_w2__s1")]
+            body["messages"] += [
+                {"role": "assistant", "content": first_tools},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call_w2__s1", "content": "     1\tline1"}]},
+                {"role": "system", "content": [{"type": "text", "text": "Here are the existing tasks:\n#1. [in_progress] append"}]},
+            ]
+            second = await session.post("/v1/messages", json=body)
+            assert second.headers["x-ucp-harness-intercept"] == "1" and len(transport.calls) == 1
+            second_tools = read_tools(second.content)
+            assert second_tools[0]["name"] == "Edit" and second_tools[0]["id"] == "call_w2__s2"
+            body["messages"] += [
+                {"role": "assistant", "content": second_tools},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call_w2__s2", "content": "Wrote result."}]},
+                {"role": "system", "content": "Today's date is 2026-12-15."},
+            ]
+            third = await session.post("/v1/messages", json=body)
+            assert third.status_code == 200 and "Appended." in third.text and len(transport.calls) == 2
+            folded = transport.calls[-1].body["messages"]
+            native_calls = next(row["tool_calls"] for row in folded if row["role"] == "assistant")
+            assert [entry["id"] for entry in native_calls] == ["call_w2"]
+            assert [entry["function"]["name"] for entry in native_calls] == ["write_to_file"]
+            assert not any("call_w2__s" in json.dumps(row) for row in folded)
+
+    asyncio.run(run())

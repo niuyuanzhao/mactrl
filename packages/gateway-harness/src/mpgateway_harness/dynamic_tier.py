@@ -28,7 +28,13 @@ import posixpath
 import re
 from typing import Any
 
-from .continuation import ParsedReadOutput, parse_claude_read_output
+from .continuation import (
+    ParsedReadOutput,
+    _extract_truncated_read_paths,
+    _is_path_externally_truncated,
+    _next_non_system,
+    parse_claude_read_output,
+)
 from .tool_algebra import _extract_tool_result_text
 
 # Conservative allowlist of read-only Bash command prefixes that cannot mutate files.
@@ -89,7 +95,7 @@ class RecentReadIndex:
         pending_calls: dict[str, tuple[str, str | None, bool]] = {}
         entries: dict[str, CachedReadEntry] = {}
 
-        for msg in messages:
+        for msg_idx, msg in enumerate(messages):
             if not isinstance(msg, dict) or not isinstance(msg.get("content"), list):
                 continue
             role = msg.get("role")
@@ -126,6 +132,8 @@ class RecentReadIndex:
                             entries.clear()
 
             elif role == "user":
+                _, following_system = _next_non_system(messages, msg_idx + 1)
+                trunc_paths, trunc_wildcard = _extract_truncated_read_paths(following_system)
                 for block in msg["content"]:
                     if not isinstance(block, dict) or block.get("type") != "tool_result":
                         continue
@@ -139,7 +147,8 @@ class RecentReadIndex:
                     entries.pop(path, None)
                     if block.get("is_error"):
                         continue
-                    parsed = parse_claude_read_output(block.get("content"))
+                    ext_trunc = _is_path_externally_truncated(path, trunc_paths, trunc_wildcard)
+                    parsed = parse_claude_read_output(block.get("content"), external_truncated=ext_trunc)
                     if parsed.empty_file:
                         entries[path] = CachedReadEntry(
                             path=path, parsed=parsed, is_full_file=is_full, start_line=1, end_line=0

@@ -3520,6 +3520,128 @@ class ClaudeCode21334LeakScrubbingTests(unittest.TestCase):
             self.assertEqual(agg["content"][0]["name"], native_name)
             self.assertEqual(agg["content"][0]["input"], {"arg": "v"})
 
+    def test_optimistic_recovery_and_recent_read_index_handle_trailing_system_and_external_truncation(self):
+        # 1) RecentReadIndex must NOT treat a file followed by role=system PARTIAL view as a complete full-file read,
+        #    while still caching clean sibling files in the same turn.
+        trunc_msgs = [
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "tool_use", "id": "r_ok", "name": "Read", "input": {"file_path": "/repo/small.c"}},
+                    {"type": "tool_use", "id": "r_part", "name": "Read", "input": {"file_path": "/repo/packages.c"}},
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "r_ok", "content": "1→alpha\n2→beta"},
+                    {"type": "tool_result", "tool_use_id": "r_part", "content": "1→first\n2→second"},
+                ],
+            },
+            {
+                "role": "system",
+                "content": "[Truncated: PARTIAL view — /repo/packages.c: showing lines 1-1738 of 2723 total (33288 tokens, cap 25000).]",
+            },
+        ]
+        idx = RecentReadIndex.from_messages(trunc_msgs)
+        self.assertIsNotNone(idx.get_full_file("/repo/small.c"))
+        self.assertIsNone(idx.get_full_file("/repo/packages.c"))
+        self.assertIsNone(idx.get_covering_range("/repo/packages.c", 1, 2))
+
+        # 2) Optimistic Tier-1 -> Tier-3 recovery must intercept and fold 6->2 cleanly across trailing role=system notices.
+        tr = HarnessTranslator.claude_to_agy()
+        req0 = _base_request([{"role": "user", "content": "edit file"}])
+        dec0 = tr.prepare_request(req0)
+        self.assertEqual(dec0.action, "forward")
+        resp0 = tr.translate_response(dec0.binding, {
+            "id": "m_opt", "type": "message", "role": "assistant", "model": "m",
+            "content": [{
+                "type": "tool_use", "id": "tu_rec1", "name": "replace_file_content",
+                "input": {
+                    "TargetFile": "/repo/app.py",
+                    "TargetContent": "old_val",
+                    "ReplacementContent": "new_val",
+                },
+            }],
+            "stop_reason": "tool_use",
+        })
+        self.assertEqual(resp0["content"][0]["name"], "Edit")
+
+        # Failed Edit followed by trailing role=system task reminder -> intercepts and emits Read(__r1).
+        req1 = _base_request([
+            {"role": "user", "content": "edit file"},
+            {"role": "assistant", "content": resp0["content"]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu_rec1", "is_error": True,
+                                          "content": "File has not been read yet. Read it first before writing to it."}]},
+            {"role": "system", "content": "Here are the existing tasks:\n#1. [in_progress] check"},
+        ])
+        dec1 = tr.prepare_request(req1)
+        self.assertEqual(dec1.action, "intercept")
+        read_call = dec1.intercept.synthetic_message["content"][0]
+        self.assertEqual(read_call["id"], recovery_read_id("tu_rec1"))
+        self.assertEqual(read_call["name"], "Read")
+
+        # Recovery Read returns with trailing role=system notice -> intercepts and emits retry Edit(__r2).
+        req2 = _base_request([
+            *req1["messages"],
+            {"role": "assistant", "content": dec1.intercept.synthetic_message["content"]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": read_call["id"], "content": "1→hdr\n2→old_val\n3→ftr"}]},
+            {"role": "system", "content": "Today's date is 2026-12-15."},
+        ])
+        dec2 = tr.prepare_request(req2)
+        self.assertEqual(dec2.action, "intercept")
+        retry_call = dec2.intercept.synthetic_message["content"][0]
+        self.assertEqual(retry_call["id"], recovery_retry_id("tu_rec1"))
+        self.assertEqual(retry_call["name"], "Edit")
+
+        # Retry Edit succeeds with trailing role=system notice -> completes and folds all 6 turns -> 2 + preserved system notices.
+        req3 = _base_request([
+            *req2["messages"],
+            {"role": "assistant", "content": dec2.intercept.synthetic_message["content"]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": retry_call["id"], "content": "Updated app.py"}]},
+            {"role": "system", "content": "Done check."},
+        ])
+        dec3 = tr.prepare_request(req3)
+        self.assertEqual(dec3.action, "forward")
+        wire = json.dumps(dec3.body["messages"])
+        self.assertNotIn("__r1", wire)
+        self.assertNotIn("__r2", wire)
+        self.assertIn("Updated app.py", wire)
+        self.assertIn("Today's date is 2026-12-15.", wire)
+        self.assertIn("Done check.", wire)
+        assts = [m for m in dec3.body["messages"] if m.get("role") == "assistant"]
+        self.assertEqual(len(assts), 1)
+        self.assertEqual(assts[0]["content"][0]["name"], "replace_file_content")
+        self.assertEqual(assts[0]["content"][0]["id"], "tu_rec1")
+
+    def test_fanout_projection_folds_across_interleaved_system_message(self):
+        algebra = ToolAlgebra()
+        _, active = algebra.project_declarations(_standard_claude_tools())
+        ids = [fanout_child_id("tu_fo", 0), fanout_child_id("tu_fo", 1)]
+        msgs = [
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "tool_use", "id": ids[0], "name": "Edit", "input": {"file_path": "/repo/x.py", "old_string": "a", "new_string": "b"}},
+                    {"type": "tool_use", "id": ids[1], "name": "Edit", "input": {"file_path": "/repo/x.py", "old_string": "c", "new_string": "d"}},
+                ],
+            },
+            {"role": "system", "content": "Today's date is 2026-12-15."},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": ids[0], "content": "ok1"},
+                    {"type": "tool_result", "tool_use_id": ids[1], "content": "ok2"},
+                ],
+            },
+        ]
+        projected = algebra.project_messages(msgs, active)
+        self.assertEqual(len(projected[0]["content"]), 1)
+        self.assertEqual(projected[0]["content"][0]["id"], "tu_fo")
+        self.assertEqual(projected[0]["content"][0]["name"], "multi_replace_file_content")
+        self.assertEqual(len(projected[2]["content"]), 1)
+        self.assertEqual(projected[2]["content"][0]["tool_use_id"], "tu_fo")
+
     def test_cc21337_post_compaction_summary_and_future_deferred_builtin_bijective_roundtrip(self):
         from mpgateway_harness.agy_compiler import audit_compiled_agy_request
         from mpgateway_harness.tool_algebra import ActiveToolMap

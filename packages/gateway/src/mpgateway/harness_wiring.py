@@ -181,7 +181,12 @@ def _has_trailing_tool_result(body: Any) -> bool:
     messages = body.get("messages")
     if not isinstance(messages, list) or len(messages) < 2:
         return False
-    last = messages[-1]
+    idx = len(messages) - 1
+    while idx >= 0 and isinstance(messages[idx], Mapping) and messages[idx].get("role") in ("system", "developer"):
+        idx -= 1
+    if idx < 1:
+        return False
+    last = messages[idx]
     if not isinstance(last, Mapping) or last.get("role") != "user":
         return False
     content = last.get("content")

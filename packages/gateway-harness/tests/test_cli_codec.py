@@ -621,3 +621,151 @@ def test_benign_cli_arg_normalization_and_diagnostic_rejection():
         {"CommandLine": "pwd", "toolSummary": "Check", "WaitMsBeforeAsync": 5000, "BypassSandbox": True},
     )
     assert "unexpected=BypassSandbox" in bad_sandbox.reason
+
+
+@pytest.mark.parametrize("sys_as_list", [False, True])
+def test_multi_edit_intercepts_and_folds_past_trailing_system_truncation_and_task_reminder(sys_as_list):
+    """Regression: Claude Code trailing role=system notices (PARTIAL view / task_reminder) must not bypass intercept or hide truncation."""
+    tr, _, request = _session()
+    binding = _prepare(tr, request).binding
+    p_small = "/project/small.c"
+    p_part = "/project/partial.c"
+    p_huge = "/project/huge.c"
+    calls = [
+        _tool("edit_file", {"Path": p_small, "Edits": [{"Target": "old_a", "Replacement": "new_a"}, {"Target": "old_b", "Replacement": "new_b"}]}, id="c_small"),
+        _tool("edit_file", {"Path": p_part, "Edits": [{"Target": "foo", "Replacement": "bar"}]}, id="c_part"),
+        _tool("edit_file", {"Path": p_huge, "Edits": [{"Target": "baz", "Replacement": "qux"}]}, id="c_huge"),
+    ]
+    out = _translate(tr, binding, deepcopy(calls), True)
+    assert [(c["name"], c["id"]) for c in out["content"]] == [
+        ("Read", step1_id("c_small")),
+        ("Read", step1_id("c_part")),
+        ("Read", step1_id("c_huge")),
+    ]
+
+    trunc_banner = (
+        f"[Truncated: PARTIAL view — {p_part}: showing lines 1-1738 of 2723 total (33288 tokens, cap 25000). "
+        "Call Read with offset=1739 limit=1738 for the next page.]"
+    )
+    sys_text = f"{trunc_banner}\n\nHere are the existing tasks:\n#1. [in_progress] Finish audit"
+    sys_msg = {
+        "role": "system",
+        "content": [{"type": "text", "text": sys_text}] if sys_as_list else sys_text,
+    }
+    step1_history = {
+        **request,
+        "messages": [
+            *request["messages"],
+            {"role": "assistant", "content": out["content"]},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": step1_id("c_small"), "content": "1→old_a\n2→old_b"},
+                    {"type": "tool_result", "tool_use_id": step1_id("c_part"), "content": "1→foo\n2→rest"},
+                    {"type": "tool_result", "tool_use_id": step1_id("c_huge"), "is_error": True,
+                     "content": "File content (421.7KB) exceeds maximum allowed size (256KB)."},
+                ],
+            },
+            sys_msg,
+        ],
+    }
+
+    # Step 1 MUST be intercepted despite trailing role=system; only p_small gets Step 2 Edit while p_part short-circuits as truncated!
+    turn = tr.prepare_request(step1_history, target_model=_TARGETS["gemini"])
+    assert turn.action == "intercept"
+    second = turn.intercept.synthetic_message["content"]
+    assert second == [
+        _tool(
+            "Edit",
+            {"file_path": p_small, "old_string": "old_a\nold_b", "new_string": "new_a\nnew_b", "replace_all": False},
+            id=step2_id("c_small"),
+        )
+    ]
+
+    # Step 2 returns with another trailing role=system task reminder; must complete and fold cleanly across interleaved system messages.
+    step2_history = {
+        **step1_history,
+        "messages": [
+            *step1_history["messages"],
+            {"role": "assistant", "content": second},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": step2_id("c_small"), "content": "Updated small.c"}]},
+            {"role": "system", "content": "Here are the existing tasks:\n#1. [in_progress] Finish audit"},
+        ],
+    }
+    replay = _prepare(tr, step2_history)
+    assert replay.action == "forward"
+    msgs = replay.body["messages"]
+    asst_msgs = [m for m in msgs if m.get("role") == "assistant"]
+    assert len(asst_msgs) == 1
+    assert asst_msgs[0]["content"] == calls
+    user_res_msg = next(m for m in msgs if m.get("role") == "user" and isinstance(m.get("content"), list))
+    by_id = {b["tool_use_id"]: b for b in user_res_msg["content"] if b.get("type") == "tool_result"}
+    assert by_id["c_small"]["content"] == "Updated small.c" and not by_id["c_small"].get("is_error")
+    assert by_id["c_part"]["is_error"] is True and "truncated" in by_id["c_part"]["content"].lower()
+    assert "edit_file(Path, Target, Replacement)" in by_id["c_part"]["content"]
+    assert by_id["c_huge"]["is_error"] is True and "421.7KB" in by_id["c_huge"]["content"]
+    # Synthetic probe truncation banner for folded p_part is stripped while task reminder stays intact.
+    import json
+    all_wire = json.dumps(msgs)
+    assert "__s1" not in all_wire and "__s2" not in all_wire
+    assert "PARTIAL view" not in all_wire
+    assert "Finish audit" in all_wire
+
+
+def test_all_short_circuit_multi_edit_with_trailing_system_folds_without_looping():
+    tr, _, request = _session()
+    binding = _prepare(tr, request).binding
+    p_part = "/project/partial.c"
+    p_huge = "/project/huge.c"
+    calls = [
+        _tool("edit_file", {"Path": p_part, "Edits": [{"Target": "foo", "Replacement": "bar"}]}, id="c_part"),
+        _tool("edit_file", {"Path": p_huge, "Edits": [{"Target": "baz", "Replacement": "qux"}]}, id="c_huge"),
+    ]
+    out = _translate(tr, binding, deepcopy(calls), True)
+    step1_history = {
+        **request,
+        "messages": [
+            *request["messages"],
+            {"role": "assistant", "content": out["content"]},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": step1_id("c_part"), "content": "1→foo\n2→bar"},
+                    {"type": "tool_result", "tool_use_id": step1_id("c_huge"), "is_error": True,
+                     "content": "File content (421.7KB) exceeds maximum allowed size (256KB)."},
+                ],
+            },
+            {
+                "role": "system",
+                "content": [{"type": "text", "text": f"[Truncated: PARTIAL view — {p_part}: showing lines 1-1738 of 2723 total]"}],
+            },
+        ],
+    }
+    replay = _prepare(tr, step1_history)
+    assert replay.action == "forward"
+    msgs = replay.body["messages"]
+    assert [m["role"] for m in msgs] == ["user", "assistant", "user"]
+    assert msgs[1]["content"] == calls
+    res = {b["tool_use_id"]: b for b in msgs[2]["content"]}
+    assert res["c_part"]["is_error"] is True and "truncated" in res["c_part"]["content"].lower()
+    assert res["c_huge"]["is_error"] is True and "421.7KB" in res["c_huge"]["content"]
+
+
+def test_unrecognized_system_truncation_banner_fails_closed():
+    tr, _, request = _session()
+    binding = _prepare(tr, request).binding
+    call = _tool("edit_file", {"Path": _PATH, "Edits": [{"Target": "foo", "Replacement": "bar"}]}, id="c_wc")
+    out = _translate(tr, binding, [call], True)
+    history = {
+        **request,
+        "messages": [
+            *request["messages"],
+            {"role": "assistant", "content": out["content"]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": step1_id("c_wc"), "content": "1→foo"}]},
+            {"role": "system", "content": "[Truncated: output omitted due to token budget]"},
+        ],
+    }
+    replay = _prepare(tr, history)
+    assert replay.action == "forward"
+    res = replay.body["messages"][2]["content"][0]
+    assert res["tool_use_id"] == "c_wc" and res["is_error"] is True and "truncated" in res["content"].lower()

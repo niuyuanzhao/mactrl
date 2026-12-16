@@ -1575,6 +1575,38 @@ test('terminal math reflow: classifies rows, groups blockquote/prose bands, pres
   // leftPad = 2 * 6 = 12 px, axisCol = 50 -> 2 * 50 * 6 - 12 = 588 px -> visual center = (12 + 588)/2 = 300 px = 50 * 6.
   assert.equal(dispWrap.style.paddingLeft, '12px');
   assert.equal(dispWrap.style.width, '588px');
+
+  // Wrapped inline formula whose continuation row begins with a list-marker lookalike (`y) ...`):
+  // planReflowBands must keep the whole list item in one band (never splitting the formula or
+  // turning `y) ` into a bullet) and buildBandDOM must glue following `；` without an extra space.
+  const wrapMd = '- 给出高能量 $\\mathcal{E}(x, y) \\approx \\|0 - C_w\\|^2 = 1.0$；只有截面 $x^*$ 对上前提，结尾 $\\mathcal{E} \\approx 1.0$。';
+  const wrapScreen = [
+    '  - 给出高能量 $\\mathcal{E}(x,',
+    '    y) \\approx |0 - C_w|^2 = 1.0$；只有截面 $x^*$ 对上前提，',
+    '    结尾 $\\mathcal{E} \\approx 1.0$。',
+  ].join('\n');
+  const wrapBuf = fakeBuffer(`${wrapScreen}\n`);
+  const wrapTerm = { cols: 80, rows: wrapBuf.rowsOf, options: { fontFamily: 'monospace' }, buffer: { active: wrapBuf } };
+  const wrapMetas = classifyRows(wrapTerm, wrapBuf.rowsOf, theme, readColors);
+  assert.equal(wrapMetas[1].hasMarker, true, 'raw regex classifies `y) ` as a marker before formula context');
+  const wrapMatches = locateFormulas(screenIndex(wrapBuf, wrapBuf.rowsOf, 80), [wrapMd], ex);
+  assert.equal(wrapMatches.length, 3);
+  const { bands: wrapBands, bandMatches: wrapClaimed } = planReflowBands(wrapMetas, wrapMatches, new Set(wrapMatches), 80);
+  assert.equal(wrapBands.length, 1, 'continuation row starting with `y) ` stays inside the same bullet band');
+  assert.equal(wrapBands[0].r0, 0);
+  assert.equal(wrapBands[0].r1, 2);
+  assert.equal(wrapClaimed.size, 3, 'wrapped formula is claimed and rendered, not orphaned');
+  const wrapBuilt = buildBandDOM({
+    doc, term: wrapTerm, band: wrapBands[0], theme, cw: 6, ch: 15, fontPx: 12, readColors, renderMath,
+  });
+  assert.equal(wrapBuilt.matchEls.length, 3);
+  const nobrs = findAll(wrapBuilt.block, (n) => n.className === 'ws-math-nobr');
+  assert.ok(
+    nobrs.some((n) => n.childNodes?.[0]?.textContent === 'I:\\mathcal{E}(x, y) \\approx \\|0 - C_w\\|^2 = 1.0' && n.childNodes?.[1]?.textContent === '；'),
+    'closing punctuation after wrapped formula glues directly with no spurious space',
+  );
+  const textContent = (n) => (n.nodeType === 3 ? n.nodeValue ?? n.textContent ?? '' : (n.childNodes?.length ? n.childNodes.map(textContent).join('') : (n.textContent ?? '')));
+  assert.equal(textContent(wrapBuilt.block).includes('|0 - C_w|'), false, 'raw wrapped TeX tail is fully replaced');
 });
 
 test('terminal math overlay: a display block covers every row it spans, out to the right edge, and borrows blank rows when taller', async (t) => {
@@ -2338,6 +2370,365 @@ test('terminal math overlay: preloads all open windows, pre-warms templates in i
   assert.equal(rig.nodes('is-display')[0], cover1, 'exact same cover1 DOM node restored from per-session overscan');
   assert.equal(cover1.style.visibility, '');
   rig.overlay.dispose();
+});
+
+test('terminal math hardening: ownership invariants, bg/invisible/punct/tag, 2D fit & backtracking, input-box vs HR, scroll confidence, and stale-fetch/link guards', async (t) => {
+  const ctx = loadVendoredMath();
+  if (!ctx) { t.skip('vendor/dist not synced'); return; }
+  const ex = createMathExtractor({ markdownIt: ctx.markdownit, mathSplit: ctx.MathSplit });
+
+  const theme = { bg: '#1e1e1e', fg: '#ddd' };
+  const doc = createFakeDocument();
+  const makeStyledCell = (ch, w = 1, { bg = '#1e1e1e', fg = '#ddd', invisible = false, strikethrough = false } = {}) => ({
+    getChars: () => ch,
+    getWidth: () => w,
+    isBold: () => false,
+    isItalic: () => false,
+    isDim: () => false,
+    isUnderline: () => false,
+    isInvisible: () => invisible,
+    isStrikethrough: () => strikethrough,
+    _bg: bg,
+    _fg: fg,
+  });
+
+  // 1. Inline-code-at-row-start must NOT split a wrapped paragraph or tint the whole block bg;
+  //    SGR 8 invisible cells must NOT re-appear; consecutive closing punctuation `），` stays glued.
+  const lines1 = [
+    '  - First line wraps cleanly right up to the edge with $x_1$ and code',
+    '    foo_bar continues the same bullet with（参见 $y_2$），and SECRET.',
+  ];
+  const makeStyledBuf = (rows, styleFn) => ({
+    viewportY: 0,
+    getLine: (y) => {
+      const str = rows[y] ?? '';
+      const cells = [];
+      let col = 0;
+      for (let i = 0; i < str.length; i++) {
+        const ch = str[i];
+        const w = /[ᄀ-ᅟ⺀-꓏가-힣豈-﫿︰-﹏＀-｠￠-￦]/.test(ch) ? 2 : 1;
+        cells[col] = makeStyledCell(ch, w, styleFn(y, col, ch, i));
+        if (w === 2) cells[col + 1] = makeStyledCell('', 0, {});
+        col += w;
+      }
+      return { getCell: (c) => cells[c] ?? makeStyledCell(' ', 1, {}), translateToString: () => str };
+    },
+  });
+  const buf1 = makeStyledBuf(lines1, (y, _col, _ch, i) => ({
+    bg: y === 1 && i >= 4 && i <= 10 ? '#2b2d30' : '#1e1e1e',
+    invisible: y === 1 && i >= 56 && i <= 61, // "SECRET"
+  }));
+  const term1 = { cols: 80, rows: 2, options: { fontFamily: 'monospace' }, buffer: { active: buf1 } };
+  const readColors1 = (r, c) => {
+    const cell = buf1.getLine(r).getCell(c);
+    return { bg: cell._bg, fg: cell._fg };
+  };
+  const metas1 = classifyRows(term1, 2, theme, readColors1);
+  assert.equal(metas1[0].bg, '#1e1e1e');
+  assert.equal(metas1[1].bg, '#1e1e1e', 'dominant row bg ignores short leading inline-code highlight');
+  const idx1 = screenIndex(buf1, 2, 80);
+  const ms1 = locateFormulas(idx1, ['First line wraps cleanly right up to the edge with $x_1$ and code foo_bar continues the same bullet with（参见 $y_2$），and SECRET.'], ex);
+  assert.equal(ms1.length, 2);
+  const plan1 = planReflowBands(metas1, ms1, new Set(ms1), 80);
+  assert.equal(plan1.bands.length, 1, 'inline-code start stays merged in one paragraph band');
+  assert.equal(plan1.bands[0].bg, '#1e1e1e', 'block bg is not tainted by inline-code bg');
+  const built1 = buildBandDOM({
+    doc, term: term1, band: plan1.bands[0], theme, cw: 6, ch: 14, fontPx: 12,
+    readColors: readColors1,
+    renderMath: (tex) => { const el = doc.createElement('span'); el.textContent = `[M:${tex}]`; return el; },
+  });
+  assert.ok(built1);
+  assert.equal(built1.renderedMatches.length, 2);
+  const fullText1 = built1.inner.textContent;
+  assert.ok(!fullText1.includes('SECRET'), `invisible SGR 8 text must not re-appear: ${fullText1}`);
+  const nobrs1 = built1.inner.querySelectorAll('.ws-math-nobr');
+  assert.equal(nobrs1.length, 1);
+  assert.equal(nobrs1[0].textContent, '[M:y_2]），', 'both consecutive closing punctuation marks stay glued');
+
+  // 2. Display formula in a bullet keeps its `- ` prefix; raw/rule width is not dropped by dangling else.
+  const bulletDispBuf = fakeBuffer('  - $$a_1 + b_1$$\n');
+  const bulletDispTerm = { cols: 80, rows: 1, options: { fontFamily: 'monospace' }, buffer: { active: bulletDispBuf } };
+  const bulletDispMetas = classifyRows(bulletDispTerm, 1, theme, () => theme);
+  const bulletDispIdx = screenIndex(bulletDispBuf, 1, 80);
+  const bulletDispMs = locateFormulas(bulletDispIdx, ['- $$a_1 + b_1$$'], ex);
+  assert.equal(bulletDispMs.length, 1);
+  assert.equal(bulletDispMs[0].ownsRows, true);
+  const bulletPlan = planReflowBands(bulletDispMetas, bulletDispMs, new Set(bulletDispMs), 80);
+  assert.equal(bulletPlan.bands.length, 1);
+  const bulletBuilt = buildBandDOM({
+    doc, term: bulletDispTerm, band: bulletPlan.bands[0], theme, cw: 6, ch: 14, fontPx: 12,
+    readColors: () => theme,
+    renderMath: (tex) => { const el = doc.createElement('span'); el.textContent = `[D:${tex}]`; return el; },
+  });
+  assert.ok(bulletBuilt.inner.textContent.includes('- '), 'display item preserves leading list bullet');
+
+  // 3. fitBandVertically: 2D width check rejects horizontal overflow, direction backtracking rescues
+  //    an upward-only solution after a bad downward step, and displayMode scaling preserves `\tag{7}`
+  //    before falling back to inline compactDisplay.
+  const btLines = [
+    '', // row 0: blank up (2 steps away)
+    '  short line', // row 1: cheap row above
+    '  $$x = 1 \\tag{7}$$', // row 2: trapped display
+    '  tall blocker below', // row 3: sliding down pulls in tall content (worsens deficit!)
+    '', // row 4: blank down (2 steps away, same distance -> greedy tries down first!)
+  ];
+  const btBuf = fakeBuffer(`${btLines.join('\n')}\n`);
+  const btTerm = { cols: 80, rows: 5, options: { fontFamily: 'monospace' }, buffer: { active: btBuf } };
+  const btMetas = classifyRows(btTerm, 5, theme, () => theme);
+  const btIdx = screenIndex(btBuf, 5, 80);
+  const btMs = locateFormulas(btIdx, ['short line\n\n$$x = 1 \\tag{7}$$\n\ntall blocker below'], ex);
+  const btPlan = planReflowBands(btMetas, btMs, new Set(btMs), 80);
+  const btLayer = doc.createElement('div');
+  const btRender = (tex, displayMode) => {
+    // Real KaTeX rejects \tag{7} when displayMode === false!
+    if (!displayMode && tex.includes('\\tag')) return null;
+    const el = doc.createElement('span');
+    el.textContent = tex;
+    return el;
+  };
+  const btRebuild = (b, opts) => {
+    const built = buildBandDOM({ doc, term: btTerm, band: b, theme, cw: 6, ch: 15, fontPx: 12, readColors: () => theme, renderMath: btRender, ...opts });
+    if (built) built._items = b.items;
+    return built;
+  };
+  const btBand = btPlan.bands[0];
+  const btInit = btRebuild(btBand, {});
+  btLayer.appendChild(btInit.block);
+  const btFit = fitBandVertically({
+    band: btBand,
+    built: btInit,
+    layer: btLayer,
+    metas: btMetas,
+    ch: 15,
+    fontPx: 12,
+    claimedRows: new Set(),
+    measureHeight: (inner) => {
+      const txt = inner.textContent;
+      // Display alone = 32 px (> 15 px). Sliding down pulls in a tall block (+45 px -> 77 px > 45 px,
+      // and even after also pulling up -> 87 px > 75 px), whereas pure-upward sliding adds only
+      // short line (+10 px -> 42 px <= 45 px) and succeeds cleanly.
+      let h = 32;
+      if (txt.includes('tall blocker')) h += 45;
+      if (txt.includes('short line')) h += 10;
+      return h;
+    },
+    rebuild: btRebuild,
+    allowCompact: false,
+  });
+  assert.ok(btFit, 'backtracking finds pure-upward solution when greedy downward slide worsens deficit');
+  assert.equal(btFit.top, 0);
+  assert.equal(btFit.bottom, 2);
+
+  // Horizontal overflow rejection: height fits (14 <= 15) but width overflows (600 > 480) -> bails cleanly.
+  const tagBuf = fakeBuffer('  $$x = 1 \\tag{7}$$\n');
+  const tagTerm = { cols: 80, rows: 1, options: { fontFamily: 'monospace' }, buffer: { active: tagBuf } };
+  const tagMetas = classifyRows(tagTerm, 1, theme, () => theme);
+  const tagIdx = screenIndex(tagBuf, 1, 80);
+  const tagMs = locateFormulas(tagIdx, ['$$x = 1 \\tag{7}$$'], ex);
+  const tagPlan = planReflowBands(tagMetas, tagMs, new Set(tagMs), 80);
+  const wideBand = { ...tagPlan.bands[0], items: tagPlan.bands[0].items.slice(), matches: tagPlan.bands[0].matches.slice() };
+  const wideRebuild = (b, opts) => buildBandDOM({ doc, term: tagTerm, band: b, theme, cw: 6, ch: 15, fontPx: 12, readColors: () => theme, renderMath: btRender, ...opts });
+  const wideInit = wideRebuild(wideBand, {});
+  btLayer.appendChild(wideInit.block);
+  const wideFit = fitBandVertically({
+    band: wideBand,
+    built: wideInit,
+    layer: btLayer,
+    metas: tagMetas,
+    ch: 15,
+    fontPx: 12,
+    claimedRows: new Set(),
+    measureHeight: () => 14,
+    measureWidth: () => 600,
+    maxWidth: 480,
+    rebuild: wideRebuild,
+    allowCompact: false,
+  });
+  assert.equal(wideFit, null, '2D check rejects horizontally clipped band even when height fits');
+
+  // \tag{7} rescue via scaled displayMode=true when no blanks exist (inline compactDisplay would fail!).
+  const tagBand = { ...tagPlan.bands[0], items: tagPlan.bands[0].items.slice(), matches: tagPlan.bands[0].matches.slice() };
+  const tagModes = [];
+  const tagRebuild = (b, opts) => {
+    tagModes.push({ compactDisplay: Boolean(opts.compactDisplay), mathScale: opts.mathScale ?? 1 });
+    return buildBandDOM({ doc, term: tagTerm, band: b, theme, cw: 6, ch: 20, fontPx: 12, readColors: () => theme, renderMath: btRender, ...opts });
+  };
+  const tagInit = tagRebuild(tagBand, {});
+  btLayer.appendChild(tagInit.block);
+  const tagFit = fitBandVertically({
+    band: tagBand,
+    built: tagInit,
+    layer: btLayer,
+    metas: tagMetas,
+    ch: 20,
+    fontPx: 12,
+    claimedRows: new Set(),
+    measureHeight: () => 22 * (tagModes.at(-1)?.mathScale ?? 1),
+    rebuild: tagRebuild,
+    allowCompact: true,
+  });
+  assert.ok(tagFit, 'scaled displayMode=true rescues \\tag{7} without triggering inline-mode ParseError');
+  assert.equal(tagModes.at(-1).compactDisplay, false);
+
+  // 4. detectScrollDelta rejects 1-row false positives and ties on multi-row screens.
+  const whereOf = (ls) => {
+    const m = new Map();
+    ls.forEach((l, i) => { const a = m.get(l) ?? []; a.push(i); m.set(l, a); });
+    return m;
+  };
+  assert.equal(detectScrollDelta(['ready', 'job a'], ['job b', 'ready'], whereOf(['job b', 'ready'])), 0, '1 of 2 lines matching is not a scroll');
+  assert.equal(detectScrollDelta(
+    ['a', 'b', 'c', 'd', 'e', 'f', 'g'],
+    ['x', 'y', 'a', 'z', 'w', 'q', 'r'],
+    whereOf(['x', 'y', 'a', 'z', 'w', 'q', 'r']),
+  ), 0, 'single accidental line match on 7-row screen does not spoof scroll');
+
+  // 5. Markdown `---` horizontal rule above Claude input box (and lone `---` without input box)
+  //    must NOT clip formulas rendered below the rule.
+  const hrRule = `  ${'─'.repeat(30)}`;
+  const hrScreen = [
+    '  Section one prose before divider.',
+    hrRule,
+    '',
+    '  Formula below rule: $a_1 + b_1 = c_1$.',
+    '',
+    '─'.repeat(40),
+    '❯ ',
+    '─'.repeat(40),
+  ].join('\n') + '\n';
+  const hrRig = overlayRig(ctx, {
+    screen: hrScreen,
+    cols: 40,
+    rows: 8,
+    messages: ['Section one prose before divider.\n\n---\n\nFormula below rule: $a_1 + b_1 = c_1$.'],
+    typeset: (_tex, _d, target) => { target.getBoundingClientRect = () => ({ width: 50, height: 12 }); },
+  });
+  await hrRig.settle();
+  assert.equal(hrRig.nodes('ws-math-inplace').length, 1, 'formula between Markdown --- and Claude input box is NOT clipped');
+  assert.equal(hrRig.layer().style.height, `${5 * 13}px`, 'layer clips at actual input box top (row 5), not Markdown rule (row 1)');
+  // Lone Markdown `---` with NO input box at bottom must not clip at all.
+  hrRig.buffer.setText(['  Section one prose before divider.', hrRule, '', '  Formula below rule: $a_1 + b_1 = c_1$.', '', '', '', ''].join('\n') + '\n');
+  hrRig.write();
+  await hrRig.settle();
+  assert.equal(hrRig.nodes('ws-math-inplace').length, 1, 'lone Markdown --- does not clip formulas below it');
+  assert.equal(hrRig.layer().style.height, '', 'no bottom clip when no input box exists');
+  hrRig.overlay.dispose();
+
+  // 6. Permanent KaTeX ParseError is cached (not re-run every frame), while transient loader error retries;
+  //    empty source clears old covers (stillThere does not keep zombie covers); hidden after await skips paint.
+  let parseCalls = 0;
+  const errRig = overlayRig(ctx, {
+    screen: '  Bad macro $\\unknowncmd{x}$ here.\n  Good formula $x_1 + y_1$ done.\n',
+    messages: ['Bad macro $\\unknowncmd{x}$ here.\n\nGood formula $x_1 + y_1$ done.'],
+    typeset: (tex, _d, target) => {
+      if (tex.includes('unknowncmd')) {
+        parseCalls += 1;
+        const e = new Error('Undefined control sequence');
+        e.name = 'ParseError';
+        throw e;
+      }
+      target.getBoundingClientRect = () => ({ width: 40, height: 12 });
+    },
+  });
+  await errRig.settle();
+  assert.equal(parseCalls, 1);
+  assert.equal(errRig.nodes('ws-math-mark').length, 1, 'ParseError falls back to mark');
+  assert.equal(errRig.nodes('ws-math-inplace').length, 1, 'valid sibling formula still renders');
+  errRig.write();
+  await errRig.settle();
+  assert.equal(parseCalls, 1, 'ParseError is negatively cached instead of re-parsed every frame');
+  errRig.overlay.dispose();
+
+  // Empty source (e.g. session: false) must clear previously drawn in-place covers even when text stays.
+  let hasSession = true;
+  const emptyRig = overlayRig(ctx, {
+    screen: '  Active formula $p_1 + q_1 = r_1$ ok.\n',
+    fetchSources: async () => (hasSession
+      ? { session: true, sid: 'live', stamp: 'st1', unchanged: false, messages: ['Active formula $p_1 + q_1 = r_1$ ok.'] }
+      : { session: false, sid: '', stamp: '', unchanged: false, messages: [] }),
+    typeset: (_t, _d, target) => { target.getBoundingClientRect = () => ({ width: 40, height: 12 }); },
+  });
+  await emptyRig.settle();
+  assert.equal(emptyRig.nodes('ws-math-inplace').length, 1);
+  hasSession = false;
+  emptyRig.timers.advance(2000);
+  emptyRig.overlay.refresh();
+  await emptyRig.settle();
+  assert.equal(emptyRig.nodes('ws-math-inplace').length, 0, 'empty session clears zombie in-place covers');
+  emptyRig.overlay.dispose();
+
+  // Stale fetch epoch guard: switching window while an old fetchSources is in flight discards the stale reply.
+  let resolveSlow = null;
+  let fetchN = 0;
+  const epochRig = overlayRig(ctx, {
+    screen: '  Window one formula $u_1 + v_1$.\n',
+    fetchSources: () => {
+      fetchN += 1;
+      if (fetchN === 1) return Promise.resolve({ session: true, sid: 'w1', stamp: '1', unchanged: false, messages: ['Window one formula $u_1 + v_1$.'] });
+      if (fetchN === 2) return new Promise((resolve) => { resolveSlow = resolve; });
+      return Promise.resolve({ session: true, sid: 'w2', stamp: '2', unchanged: false, messages: ['Window two formula $m_2 + n_2$.'] });
+    },
+    fetchAllSources: async () => ({
+      ok: true,
+      windows: [
+        { i: 1, active: true, sid: 'w1', stamp: '1', unchanged: false, partial: false, messages: ['Window one formula $u_1 + v_1$.'] },
+        { i: 2, active: false, sid: 'w2', stamp: '2', unchanged: false, partial: false, messages: ['Window two formula $m_2 + n_2$.'] },
+      ],
+    }),
+    typeset: (_t, _d, target) => { target.getBoundingClientRect = () => ({ width: 40, height: 12 }); },
+  });
+  await epochRig.settle();
+  await epochRig.overlay.preload({ force: true });
+  epochRig.timers.advance(2000);
+  epochRig.write();
+  epochRig.timers.advance(100); // starts fetch #2 (slow reply for w1)
+  assert.ok(resolveSlow, 'slow w1 fetch is in flight');
+  epochRig.overlay.selectWindow(2);
+  // Stale w1 reply arrives after selectWindow(2) bumped sourceEpoch -> must be ignored!
+  resolveSlow({ session: true, sid: 'w1', stamp: '1-stale', unchanged: false, messages: ['Stale w1 $z_9$'] });
+  await Promise.resolve();
+  await Promise.resolve();
+  epochRig.buffer.setText('  Window two formula $m_2 + n_2$.\n');
+  epochRig.timers.advance(2000);
+  await epochRig.settle();
+  assert.ok(epochRig.overlay.matches.some((m) => m.item.tex === 'm_2 + n_2'), 'newer window 2 wins over stale slow w1 reply');
+  epochRig.overlay.dispose();
+
+  // 7. Source & locator hardening: currency `$` does not swallow following inline formula; escaped `\$`
+  //    does not skew sourceLayout contexts; wrapped table loose match finds emphasis-eaten TeX;
+  //    splitWrappedTex refuses unsafe cuts inside `\frac{a}|{b}` and after top-level `\color{red}`.
+  const curEntry = ex.sourceEntry('Costs $5, use ($x+1$) and $0.5\\text{ ms}$ or $1, 2, 3$ total.');
+  assert.deepEqual(curEntry.keyed.map((k) => k.it.tex), ['x+1', '0.5\\text{ ms}', '1, 2, 3']);
+
+  const escMd = 'Escaped \\$a_1 + b_1$ here, then real alpha $a_1 + b_1$ omega.';
+  const escEntry = ex.sourceEntry(escMd);
+  assert.equal(escEntry.keyed.length, 1);
+  assert.equal(escEntry.contexts()[0]?.before, 'pha');
+  assert.equal(escEntry.contexts()[0]?.after, 'ome');
+
+  const tblBuf = fakeBuffer([
+    '  ┌───────────┬─────┐',
+    '  │ $a_{1} +  │ col │',
+    '  │ b{2}$     │ two │',
+    '  └───────────┴─────┘',
+  ].join('\n') + '\n');
+  const tblIdx = screenIndex(tblBuf, tblBuf.rowsOf, 40);
+  const tblMs = locateFormulas(tblIdx, ['| $a_{1} + b_{2}$ | col two |'], ex);
+  assert.equal(tblMs.length, 1, 'wrapped table loose match locates emphasis-eaten formula inside cell');
+  assert.equal(tblMs[0].item.tex, 'a_{1} + b_{2}');
+
+  // splitWrappedTex must reject splitting between \frac's numerator and denominator, or across \color scope.
+  const fracBuf = fakeBuffer('  prefix $\\frac{a_1}\n  {b_1}$ suffix\n');
+  const fracIdx = screenIndex(fracBuf, fracBuf.rowsOf, 40);
+  const fracMs = locateFormulas(fracIdx, ['prefix $\\frac{a_1}{b_1}$ suffix'], ex);
+  assert.equal(fracMs.length, 1);
+  assert.equal(splitWrappedTex(fracIdx, fracMs[0]), null, 'refuses cut between \\frac numerator and denominator');
+
+  const colorBuf = fakeBuffer('  prefix $\\color{red}a_1 +\n  b_1$ suffix\n');
+  const colorIdx = screenIndex(colorBuf, colorBuf.rowsOf, 40);
+  const colorMs = locateFormulas(colorIdx, ['prefix $\\color{red}a_1 + b_1$ suffix'], ex);
+  assert.equal(colorMs.length, 1);
+  assert.equal(splitWrappedTex(colorIdx, colorMs[0]), null, 'refuses cut across top-level \\color scope');
 });
 
 import { createSizeFlipGuard, healSplitBase } from '../terminal/fit-guard.js';

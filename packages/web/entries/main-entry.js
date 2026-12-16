@@ -2056,7 +2056,8 @@ export async function createWorkspaceShell({
     const sanitize = activeRenderers?.sanitizeHtmlMarkup;
     if (typeof renderMath !== 'function' || typeof sanitize !== 'function') throw new Error('KaTeX is not loaded');
     // The terminal overlay is aria-hidden="true": emit HTML only so invisible MathML never inflates the DOM.
-    const clean = sanitize(renderMath(tex, { displayMode: display, macros: TERM_MATH_MACROS, output: 'html' }), { document: doc });
+    const markup = renderMath(tex, { displayMode: display, macros: TERM_MATH_MACROS, output: 'html', throwOnError: true });
+    const clean = sanitize(markup, { document: doc });
     if (typeof clean !== 'string') throw new Error('Sanitizer rejected the formula markup');
     target.innerHTML = clean;
   }

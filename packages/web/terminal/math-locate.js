@@ -25,6 +25,24 @@ const ROW_MARK_RE = /^(?:[a-z]{1,3}\.|[-+>\u23fa\u23bf]|\d{1,3}[.)])/;
 const BOX_BAR = '\u2502';
 const CELL_END = '\u0000';
 const CONTEXT_WINDOW = 48;
+const ONE_TEX_ARG = new Set([
+  'sqrt', 'text', 'textrm', 'textit', 'textbf', 'mathrm', 'mathbf', 'mathit', 'mathsf', 'mathtt',
+  'mathcal', 'mathbb', 'mathfrak', 'mathscr', 'boldsymbol', 'operatorname', 'hat', 'widehat', 'tilde',
+  'widetilde', 'bar', 'overline', 'underline', 'vec', 'dot', 'ddot', 'boxed', 'phantom', 'hphantom',
+  'vphantom', 'xrightarrow', 'xleftarrow', 'substack', 'cancel', 'bcancel', 'xcancel', 'overbrace',
+  'underbrace', 'color',
+]);
+const TWO_TEX_ARGS = new Set([
+  'frac', 'dfrac', 'tfrac', 'cfrac', 'binom', 'dbinom', 'tbinom', 'overset', 'underset', 'stackrel',
+  'textcolor', 'colorbox',
+]);
+const OPTIONAL_TEX_ARG = new Set(['sqrt', 'cfrac', 'xrightarrow', 'xleftarrow']);
+const TEX_SCOPE_SWITCHES = new Set([
+  'color', 'bf', 'it', 'rm', 'sf', 'tt', 'tiny', 'scriptsize', 'footnotesize', 'small', 'normalsize',
+  'large', 'Large', 'LARGE', 'huge', 'Huge', 'displaystyle', 'textstyle', 'scriptstyle', 'scriptscriptstyle',
+]);
+const TEX_BOUND_RIGHT = /^(?:[_^'}]|\\(?:limits|nolimits)(?![a-zA-Z]))/;
+const TEX_BOUND_LEFT = /(?:[_^]|\\(?:not|left|middle|right|[bB]igg?[lmr]?))$/;
 
 /**
  * Index the visible rows of an xterm buffer: `text` is the squashed screen, and for every UTF-16
@@ -162,10 +180,17 @@ function tableView(index) {
   return (index.views.table = { text, map, cellAt });
 }
 
+function tableLooseView(index) {
+  if (index.views.tableLoose) return index.views.tableLoose;
+  const table = tableView(index);
+  const { text, map: tableIndex } = filteredView(table, (i) => table.text[i] === CELL_END || !looseDrops(table.text, i));
+  return (index.views.tableLoose = { text, map: tableIndex.map((i) => table.map[i]), tableIndex });
+}
+
 function allIndexes(hay, needle) {
   const out = [];
   if (!needle) return out;
-  for (let at = hay.indexOf(needle); at >= 0; at = hay.indexOf(needle, at + needle.length)) out.push(at);
+  for (let at = hay.indexOf(needle); at >= 0; at = hay.indexOf(needle, at + 1)) out.push(at);
   return out;
 }
 
@@ -283,43 +308,43 @@ function buildMatch(index, keyed, units) {
   };
 }
 
-function unitsOverlap(existing, units) {
-  const u0 = Math.min(...units);
-  const u1 = Math.max(...units);
-  for (let i = 0; i < existing.length; i++) {
-    const e = existing[i];
-    if (u1 < e.start || u0 >= e.end) continue;
-    const set = (e._set ??= new Set(e.units));
-    for (let j = 0; j < units.length; j++) if (set.has(units[j])) return true;
-  }
-  return false;
-}
-
-// Screen occurrences of one key: exact first, then non-overlapping loose occurrences (e.g. when a
-// second copy on the same screen had its `_`/`*` eaten by Markdown emphasis), then table cells.
+// Distinct occurrences must reach the context check, even when a higher-ranked match overlaps.
 function spansOf(index, key, strict, accept) {
-  const spans = allIndexes(index.text, key).map((s) => {
+  const spans = [];
+  const seen = new Set();
+  const add = (span) => {
+    const signature = span.units.join(',');
+    if (seen.has(signature)) return;
+    seen.add(signature);
+    spans.push(span);
+  };
+  for (const s of allIndexes(index.text, key)) {
     const units = [];
     for (let i = s; i < s + key.length; i++) units.push(i);
-    return { start: s, end: s + key.length, units };
-  });
+    add({ start: s, end: s + key.length, units, rank: 0 });
+  }
   const loose = looseForm(key);
-  if (!strict && accept(loose)) {
+  const useLoose = !strict && accept(loose);
+  if (useLoose) {
     const view = looseView(index);
     for (const s of allIndexes(view.text, loose)) {
       const units = view.map.slice(s, s + loose.length);
-      if (!units.length || unitsOverlap(spans, units)) continue;
-      spans.push({ start: units[0], end: units[units.length - 1] + 1, units });
+      add({ start: units[0], end: units[units.length - 1] + 1, units, rank: 1 });
     }
   }
   const table = tableView(index);
   if (!table.text) return spans;
-  for (const [needle, ok] of [[key, true], [loose, !strict && accept(loose)]]) {
-    if (!ok) continue;
-    for (const s of allIndexes(table.text, needle)) {
-      const units = table.map.slice(s, s + needle.length);
-      if (!units.length || units.some((u) => u < 0) || unitsOverlap(spans, units)) continue;
-      spans.push({ start: Math.min(...units), end: Math.max(...units) + 1, units, cell: true, v0: s, v1: s + needle.length });
+  const views = [[key, table, 2]];
+  if (useLoose) views.push([loose, tableLooseView(index), 3]);
+  for (const [needle, view, rank] of views) {
+    for (const s of allIndexes(view.text, needle)) {
+      const last = s + needle.length - 1;
+      const units = view.map.slice(s, last + 1);
+      if (units.some((u) => u < 0)) continue;
+      add({
+        start: units[0], end: units[units.length - 1] + 1, units, rank, cell: true,
+        v0: view.tableIndex?.[s] ?? s, v1: (view.tableIndex?.[last] ?? last) + 1,
+      });
     }
   }
   return spans;
@@ -337,12 +362,13 @@ export function locateFormulas(index, messages, extractor, { accept = acceptKey,
   index.views ??= {};
   const found = [];
   const looseHay = contextView(index).text;
+  const tableHay = tableView(index).text;
   for (let mi = 0; mi < messages.length; mi++) {
     const md = messages[mi];
     if (typeof md !== 'string' || !md) continue;
     const entry = extractor.sourceEntry(md);
     if (!entry.keyed.length) continue;
-    if (!extractor.messageOnScreen(entry, index.text, looseHay)) continue;
+    if (!extractor.messageOnScreen(entry, index.text, looseHay, tableHay)) continue;
     matchedMessages?.add?.(mi);
     const contexts = typeof entry.contexts === 'function' ? entry.contexts() : [];
     entry.keyed.forEach((keyed, i) => {
@@ -350,16 +376,17 @@ export function locateFormulas(index, messages, extractor, { accept = acceptKey,
       // displayed neighbour that matches the message.
       const strict = !accept(keyed.key);
       for (const span of spansOf(index, keyed.key, strict, accept)) {
-        if (contextFits(index, span, contexts[i], strict)) found.push(buildMatch(index, keyed, span.units));
+        if (!contextFits(index, span, contexts[i], strict)) continue;
+        found.push({ ...buildMatch(index, keyed, span.units), _rank: span.rank });
       }
     });
   }
-  // Overlapping matches keep the longest key; cells, not text ranges, decide the overlap (a table
-  // cell's units are not contiguous in the squashed screen).
-  found.sort((a, b) => b.units.length - a.units.length || a.start - b.start);
+  // Overlapping matches keep the longest key, preferring exact matches on ties. Cells, not text
+  // ranges, decide overlap: a table cell's units are not contiguous in the squashed screen.
+  found.sort((a, b) => b.units.length - a.units.length || a._rank - b._rank || a.start - b.start);
   const kept = [];
   const claimed = new Set();
-  for (const m of found) {
+  for (const { _rank, ...m } of found) {
     if (m.units.some((u) => claimed.has(u))) continue;
     for (const u of m.units) claimed.add(u);
     kept.push(m);
@@ -436,14 +463,39 @@ export function splitWrappedTex(index, match) {
   const cuts = align(false) ?? align(true);
   if (!cuts) return null;
 
-  // Record brace / \left..\right / \begin..\end depth and mark inside-command positions unsplittable.
+  // Mark groups, command tokens and their unfinished argument lists as unsplittable.
   const depths = new Int32Array(tex.length + 1);
+  const args = []; // Each frame waits for arguments at its opening brace depth.
   let brace = 0;
   let lr = 0;
   let env = 0;
+  let scopeStart = Infinity;
   for (let i = 0; i < tex.length;) {
-    depths[i] = brace + lr + env;
-    if (tex[i] === '\\') {
+    depths[i] = brace + lr + env + args.length;
+    const pending = args[args.length - 1];
+    const ch = tex[i];
+    if (pending?.brace === brace) {
+      if (pending.brackets) {
+        if (ch === '[') pending.brackets += 1;
+        else if (ch === ']') pending.brackets -= 1;
+      } else if (!/\s/.test(ch)) {
+        if (pending.star && ch === '*') {
+          pending.star = false;
+          i += 1;
+          continue;
+        }
+        if (pending.optional && ch === '[') {
+          pending.brackets = 1;
+          pending.optional = false;
+          i += 1;
+          continue;
+        }
+        if (ch === '}') return null;
+        pending.star = pending.optional = false;
+        if (--pending.remaining === 0) args.pop();
+      }
+    }
+    if (ch === '\\') {
       const rest = tex.slice(i);
       const envM = /^\\(begin|end)\s*\{[^}]+\}/.exec(rest);
       if (envM) {
@@ -465,40 +517,40 @@ export function splitWrappedTex(index, match) {
       if (i + 1 < tex.length && /[a-zA-Z]/.test(tex[i + 1])) {
         while (i + len < tex.length && /[a-zA-Z]/.test(tex[i + len])) len += 1;
       }
+      const command = tex.slice(i + 1, i + len);
+      if (depths[i] === 0 && TEX_SCOPE_SWITCHES.has(command)) scopeStart = Math.min(scopeStart, i);
+      const remaining = ONE_TEX_ARG.has(command) ? 1 : TWO_TEX_ARGS.has(command) ? 2 : command === 'fcolorbox' ? 3 : 0;
+      if (remaining) args.push({ brace, remaining, optional: OPTIONAL_TEX_ARG.has(command), star: command === 'operatorname', brackets: 0 });
       for (let k = 1; k < len && i + k < tex.length; k++) depths[i + k] = 1;
       i += Math.min(len, tex.length - i);
       continue;
     }
-    if (tex[i] === '{') brace += 1;
-    else if (tex[i] === '}') {
+    if (ch === '{') brace += 1;
+    else if (ch === '}') {
       brace -= 1;
       if (brace < 0) return null;
     }
     i += 1;
   }
-  depths[tex.length] = brace + lr + env;
-  if (brace !== 0 || lr !== 0 || env !== 0) return null;
+  depths[tex.length] = brace + lr + env + args.length;
+  if (depths[tex.length] !== 0) return null;
 
   const pieces = [];
   let prev = openLen;
   for (let k = 0; k < match.segments.length; k++) {
     const end = k === match.segments.length - 1 ? closeStart : cuts[k];
     if (end < prev) return null;
-    if (k < match.segments.length - 1 && depths[end - openLen] !== 0) return null;
+    const cut = end - openLen;
+    if (cut < tex.length && (depths[cut] !== 0 || scopeStart < cut)) return null;
     pieces.push({ seg: match.segments[k], tex: source.slice(prev, end).trim() });
     prev = end;
   }
 
-  let nonEmpty = 0;
-  for (let k = 0; k < pieces.length; k++) {
-    if (!pieces[k].tex) continue;
-    nonEmpty += 1;
-    if (k > 0 && pieces[k - 1].tex) {
-      const left = pieces[k - 1].tex;
-      const right = pieces[k].tex;
-      if (/^[_^'}]/.test(right)) return null;
-      if (/(?:[_^]|\\(?:not|bigl?|bigr?|Bigl?|Bigr?|biggl?|biggr?|Biggl?|Biggr?))$/.test(left)) return null;
-    }
+  let left = '';
+  for (const { tex: right } of pieces) {
+    if (!right) continue;
+    if (left && (TEX_BOUND_RIGHT.test(right) || TEX_BOUND_LEFT.test(left))) return null;
+    left = right;
   }
-  return nonEmpty > 0 ? pieces : null;
+  return left ? pieces : null;
 }

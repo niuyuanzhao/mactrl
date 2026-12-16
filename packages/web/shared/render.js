@@ -1911,7 +1911,7 @@ export function createDocumentRenderer({
   let mermaidInitialized = false;
   let mermaidSeq = 0;
 
-  function renderMath(tex, { displayMode = false, macros = null, output = null } = {}) {
+  function renderMath(tex, { displayMode = false, macros = null, output = null, throwOnError = false } = {}) {
     if (typeof tex !== 'string') {
       throw new TypeError('Expected TeX source string.');
     }
@@ -1920,7 +1920,7 @@ export function createDocumentRenderer({
     }
     return katex.renderToString(tex, {
       displayMode: Boolean(displayMode),
-      throwOnError: false,
+      throwOnError: Boolean(throwOnError),
       strict: 'ignore',
       trust: false,
       maxSize: 20,

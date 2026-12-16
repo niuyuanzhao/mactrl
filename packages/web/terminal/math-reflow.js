@@ -1,24 +1,26 @@
 // Elastic local region reflow for the web terminal math overlay.
 //
-// When a non-table, link-free prose/list/blockquote band contains a space-starved formula (e.g. a
-// single-row `$$...$$` fraction trapped between non-blank lines, a tall inline `\sum`/`\frac`/matrix,
-// a wrapped inline formula, or wide raw-TeX horizontal voids), this module re-lays out that local
-// band inside `.ws-math-layer` using the terminal's exact font and ANSI styling:
+// When a non-table prose/list/blockquote band contains a space-starved formula (e.g. a single-row
+// `$$...$$` fraction trapped between non-blank lines, a tall inline `\sum`/`\frac`/matrix, a wrapped
+// inline formula, or wide raw-TeX horizontal voids), this module re-lays out that local band inside
+// `.ws-math-layer` using the terminal's exact font and ANSI styling:
 //   1. Horizontal void compaction: raw TeX collapses to natural KaTeX inline width, freeing 1-3 rows.
 //   2. Adjacent blank-row borrowing: expands into unclaimed blank rows directly above/below.
-//   3. Distant blank-row sliding: pulls up to SLIDE_MAX intervening prose/rule rows into a nearby
-//      blank row so buried tall formulas gain full vertical height without overlapping anything.
+//   3. Distant blank-row sliding: pulls safe intervening prose/rule rows into a reachable blank row
+//      (with independent up/down backtracking so a bad greedy step never blocks a feasible direction).
 //   4. Vertical leading compression: tightens normal line-height slightly inside tight bands.
-//   5. Smart math compaction: downgrades blocked display formulas to `\textstyle` or gently scales
-//      only tall formulas down to MIN_MATH_SCALE. Prose is never clipped; if a band still cannot
-//      fit, layout returns null so the caller falls back to per-formula covers/marks.
+//   5. Smart math compaction: scales math down to MIN_MATH_SCALE while preserving display mode first
+//      (keeping `\tag{}` valid), and only falls back to inline mode when display mode still overflows.
+// Every candidate is verified against both vertical and horizontal bounds and must actually render
+// every match it claims; if no valid layout exists, null is returned so the caller falls back cleanly.
+import { resolveTerminalRowLinks } from './links.js';
 
 const TABLE_BORDER_RE = /[│┌┐└┘├┤┬┴┼─]/;
 const RULE_LINE_RE = /^(?:─{3,}|-{3,}|={3,})$/;
 const CHROME_LINE_RE = /^[❯✻∷⎿⏵]/;
 const URL_RE = /(?:https?:\/\/|file:\/\/)/i;
 const LEAD_ITEM_RE = /^((?:[-*+•‣▪◦⏺]|\d{1,3}[.)]|[a-z]{1,2}[.)])\s+)/;
-const CLOSE_PUNCT_RE = /^[，。、；：！？）》」』”’.,;:!?)]/;
+const CLOSE_PUNCT_PREFIX_RE = /^[，。、；：！？）》」』”’.,;:!?)]+/;
 const QUOTE_BAR = '▎';
 const DISTANT_SLIDE_ROWS = 8; // try zero-shrink leading tightening before dragging >8 intervening rows
 const FIT_EPS = 0.5; // subpixel tolerance so 0.2 px KaTeX descender rounding never steals a blank row
@@ -26,34 +28,14 @@ const MIN_MATH_SCALE = 0.78;
 const WASTE_COLS = 6;
 const ROW_WASTE_COLS = 10;
 
-function charWidth(ch) {
-  return /[ᄀ-ᅟ⺀-꓏가-힣豈-﫿︰-﹏＀-｠￠-￦]/.test(ch) ? 2 : 1;
-}
-
-function displayWidth(s) {
-  let w = 0;
-  for (const ch of s) w += charWidth(ch);
-  return w;
-}
-
-// Minimum non-splittable leading token width on a row: one CJK glyph (plus closing punct) or the
-// first ASCII/word run before whitespace or CJK.
-function leadingAtomicCols(text) {
-  const s = text.trimStart();
-  if (!s) return 0;
-  if (charWidth(s[0]) === 2) return 2;
-  let w = 0;
-  for (const ch of s) {
-    if (/\s/.test(ch) || charWidth(ch) === 2) break;
-    w += 1;
-  }
-  return w;
+function isWideFallback(ch) {
+  return /[ᄀ-ᅟ⺀-꓏가-힣豈-﫿︰-﹏＀-｠￠-￦]/.test(ch);
 }
 
 /**
  * Inspect visible rows `[0 .. contentEnd - 1]` of an xterm buffer and classify structural features
  * (blank, table border, horizontal rule, prompt chrome, clickable link, blockquote bar, list
- * marker, indent, end column, and first-token width for wrap detection).
+ * marker, indent, end column, first-token width, and row background).
  */
 export function classifyRows(term, contentEnd, theme, readColors) {
   const buf = term.buffer?.active;
@@ -65,10 +47,22 @@ export function classifyRows(term, contentEnd, theme, readColors) {
     const text = line?.translateToString?.(true) ?? '';
     const trimmed = text.trim();
     if (!trimmed) {
+      let blankBg = theme.bg;
+      let coloredBlank = false;
+      for (let c = 0; c < cols; c++) {
+        const cell = line?.getCell?.(c);
+        if (!cell) continue;
+        const cbg = readColors(r, c, theme).bg;
+        if (cbg !== theme.bg) {
+          blankBg = cbg;
+          coloredBlank = true;
+          break;
+        }
+      }
       metas[r] = {
-        row: r, blank: true, table: false, rule: false, chrome: false, hasLink: false,
+        row: r, blank: true, coloredBlank, table: false, rule: false, chrome: false, hasLink: false,
         quoteCol: -1, quoteColor: theme.fg, quoteDim: false, leadCol: 0, bodyCol: 0, hasMarker: false,
-        endCol: -1, firstTokenCols: 0, bg: theme.bg, text,
+        endCol: -1, firstTokenCols: 0, bg: blankBg, canvasBg: blankBg, text,
       };
       continue;
     }
@@ -81,14 +75,13 @@ export function classifyRows(term, contentEnd, theme, readColors) {
     let quoteDim = false;
     let leadCol = -1;
     let endCol = -1;
-    let bg = theme.bg;
-    let afterQuoteStr = '';
     for (let c = 0; c < cols; c++) {
       const cell = line?.getCell?.(c);
       if (!cell) continue;
       if (cell.extended?.urlId) hasLink = true;
       const w = cell.getWidth?.() ?? 1;
       if (w === 0) continue;
+      if (cell.isInvisible?.()) continue;
       const ch = cell.getChars?.() ?? '';
       if (!ch || /\s/.test(ch[0])) continue;
       if (ch[0] === QUOTE_BAR && quoteCol < 0 && leadCol < 0) {
@@ -97,36 +90,85 @@ export function classifyRows(term, contentEnd, theme, readColors) {
         quoteDim = Boolean(cell.isDim?.());
         continue;
       }
-      if (leadCol < 0) {
-        leadCol = c;
-        bg = readColors(r, c, theme).bg;
-      }
+      if (leadCol < 0) leadCol = c;
       endCol = c + w - 1;
     }
     if (leadCol < 0) {
+      const padBg = cols > 0 ? readColors(r, 0, theme).bg : theme.bg;
       metas[r] = {
-        row: r, blank: true, table: false, rule: false, chrome: false, hasLink,
+        row: r, blank: true, coloredBlank: padBg !== theme.bg, table: false, rule: false, chrome: false, hasLink,
         quoteCol, quoteColor, quoteDim, leadCol: 0, bodyCol: 0, hasMarker: false,
-        endCol: -1, firstTokenCols: 0, bg: theme.bg, text,
+        endCol: -1, firstTokenCols: 0, bg: padBg, canvasBg: padBg, text,
       };
       continue;
     }
-    // Extract text from leadCol onward to test list marker & first-token width.
+
+    // Determine row background from the dominant printed cell background rather than only `leadCol`,
+    // so prose starting with ANSI-highlighted inline code never splits its paragraph or tints the band.
+    const bgCounts = new Map();
+    const charCols = [];
+    const charWidths = [];
     let fromLead = '';
     for (let c = leadCol; c <= endCol; c++) {
       const cell = line?.getCell?.(c);
-      if (!cell || (cell.getWidth?.() ?? 1) === 0) continue;
-      fromLead += cell.getChars?.() || ' ';
+      if (!cell) continue;
+      const w = cell.getWidth?.() ?? 1;
+      if (w === 0) continue;
+      const invisible = Boolean(cell.isInvisible?.());
+      const ch = invisible ? ' ' : (cell.getChars?.() || ' ');
+      const cbg = readColors(r, c, theme).bg;
+      bgCounts.set(cbg, (bgCounts.get(cbg) ?? 0) + w);
+      for (let i = 0; i < ch.length; i++) {
+        charCols.push(c);
+        charWidths.push(i === 0 ? w : 0);
+      }
+      fromLead += ch;
     }
-    afterQuoteStr = fromLead;
-    const mk = LEAD_ITEM_RE.exec(afterQuoteStr);
-    const markerCols = mk ? displayWidth(mk[1]) : 0;
-    const bodyCol = leadCol + markerCols;
-    const firstTokenCols = leadingAtomicCols(afterQuoteStr);
+    let padBg = null;
+    if (leadCol > 0) padBg = readColors(r, 0, theme).bg;
+    else if (endCol + 1 < cols) padBg = readColors(r, endCol + 1, theme).bg;
+    let bg = theme.bg;
+    let bestCount = -1;
+    for (const [color, count] of bgCounts) {
+      if (count > bestCount || (count === bestCount && (color === padBg || color === theme.bg))) {
+        bestCount = count;
+        bg = color;
+      }
+    }
+    const canvasBg = bgCounts.size === 1 ? (padBg ?? bg) : bg;
+
+    const mk = LEAD_ITEM_RE.exec(fromLead);
+    let bodyCol = leadCol;
+    if (mk) {
+      const idx = mk[1].length;
+      if (idx < charCols.length) {
+        bodyCol = charCols[idx];
+      } else {
+        bodyCol = endCol + 1;
+      }
+    }
+    // First atomic token width measured from actual xterm cell widths.
+    let firstTokenCols = 0;
+    const trimmedLead = fromLead.trimStart();
+    const leadOffset = fromLead.length - trimmedLead.length;
+    if (trimmedLead) {
+      const firstW = charWidths[leadOffset] || (isWideFallback(trimmedLead[0]) ? 2 : 1);
+      if (firstW >= 2) {
+        firstTokenCols = firstW;
+      } else {
+        for (let i = leadOffset; i < fromLead.length; i++) {
+          const ch = fromLead[i];
+          const w = charWidths[i] ?? 1;
+          if (/\s/.test(ch) || w >= 2) break;
+          firstTokenCols += w;
+        }
+      }
+    }
+
     metas[r] = {
-      row: r, blank: false, table, rule, chrome, hasLink,
+      row: r, blank: false, coloredBlank: false, table, rule, chrome, hasLink,
       quoteCol, quoteColor, quoteDim, leadCol, bodyCol, hasMarker: Boolean(mk),
-      endCol, firstTokenCols, bg, text,
+      endCol, firstTokenCols, bg, canvasBg, text,
     };
   }
   return metas;
@@ -139,9 +181,7 @@ export function classifyRows(term, contentEnd, theme, readColors) {
 export function matchNeedsReflow(match, size, cw, ch, minScale, fitScaleFn) {
   if (!match || !size || !(size.w > 0) || !(size.h > 0)) return false;
   if (match.item.display) {
-    // Only reflow a display match when single/multi-row in-place display cannot fit.
     const rows = match.segments[match.segments.length - 1].row - match.segments[0].row + 1;
-    // Caller checks actual available display height (including adjacent blanks); here check bare rows.
     const scale = fitScaleFn(Math.max(1, 200) * cw, rows * ch, size.w, size.h, 1.21);
     return scale < minScale;
   }
@@ -174,39 +214,59 @@ function rowEligible(meta) {
   return Boolean(meta && !meta.blank && !meta.table && !meta.rule && !meta.chrome);
 }
 
+function isBorrowableBlank(meta, band, claimedRows, protectedRows) {
+  if (!meta || !meta.blank || meta.coloredBlank) return false;
+  if (claimedRows?.has?.(meta.row) || protectedRows?.has?.(meta.row)) return false;
+  if (meta.quoteCol >= 0 && band && meta.quoteCol !== band.quoteCol) return false;
+  if (band?.bg != null && meta.bg !== band.bg && meta.canvasBg !== band.bg) return false;
+  return true;
+}
+
 /**
- * Group non-table, link-free rows with formulas into logical paragraphs and contiguous elastic
- * bands. Returns `{ bands, bandMatches }` where each band covers `[r0..r1]` with structured items
- * (`kind: 'prose' | 'display' | 'rule'`), and `bandMatches` is the Set of matches claimed by bands.
+ * Group non-table rows with formulas into logical paragraphs and contiguous elastic bands.
+ * Enforces ownership closure: multi-row display interior blanks are protected from borrowing, and
+ * no emitted band ever covers only part of a multi-row formula.
  */
 export function planReflowBands(metas, matches, triggerMatches, termCols, { hardFailMatches = null } = {}) {
   const contentEnd = metas.length;
   const displayRowToMatch = new Map();
+  const displayOwnedRows = new Set();
   const matchRows = new Set();
   const triggerRows = new Set();
   const wrappedJoinRows = new Set();
+  const markerOverlapsFormula = new Set();
   const rowLeadFormulaCols = new Map();
 
   for (const m of matches) {
-    const ok = m.segments.every((s) => s.row >= 0 && s.row < contentEnd && rowEligible(metas[s.row]));
+    // A multi-row display formula may contain blank rows in between its first and last segment.
+    const isOwnedDisplay = Boolean(m.item.display && m.ownsRows);
+    const ok = isOwnedDisplay
+      ? m.segments.every((s) => s.row >= 0 && s.row < contentEnd && rowEligible(metas[s.row]))
+      : m.segments.every((s) => s.row >= 0 && s.row < contentEnd && rowEligible(metas[s.row]));
     if (!ok) continue;
     for (let i = 0; i < m.segments.length; i++) {
       const seg = m.segments[i];
       matchRows.add(seg.row);
       if (triggerMatches.has(m)) triggerRows.add(seg.row);
       if (i > 0) wrappedJoinRows.add(seg.row);
+      if (metas[seg.row].hasMarker && seg.col0 < metas[seg.row].bodyCol) {
+        markerOverlapsFormula.add(seg.row);
+      }
       if (seg.col0 === metas[seg.row].leadCol) {
         const spanW = seg.col1 - seg.col0 + 1;
         rowLeadFormulaCols.set(seg.row, Math.max(rowLeadFormulaCols.get(seg.row) ?? 0, spanW));
       }
     }
-    if (m.item.display && m.ownsRows) {
-      for (let r = m.segments[0].row; r <= m.segments[m.segments.length - 1].row; r++) {
+    if (isOwnedDisplay) {
+      const r0 = m.segments[0].row;
+      const r1 = m.segments[m.segments.length - 1].row;
+      for (let r = r0; r <= r1; r++) {
         displayRowToMatch.set(r, m);
+        displayOwnedRows.add(r);
       }
     }
   }
-  if (!triggerRows.size) return { bands: [], bandMatches: new Set() };
+  if (!triggerRows.size) return { bands: [], bandMatches: new Set(), displayOwnedRows };
 
   // Estimate the page prose wrap column from non-display prose rows so an unwrapped raw `$$...$$`
   // line never inflates wrapCols and breaks paragraph wrap detection across the rest of the page.
@@ -224,17 +284,16 @@ export function planReflowBands(metas, matches, triggerMatches, termCols, { hard
   const rowToItem = new Map();
   let r = 0;
   while (r < contentEnd) {
-    const mt = metas[r];
-    if (!rowEligible(mt)) {
-      r += 1;
-      continue;
-    }
     const dm = displayRowToMatch.get(r);
     if (dm) {
+      const mt = metas[r];
       const r1 = dm.segments[dm.segments.length - 1].row;
+      const firstSegCol0 = dm.segments[0].col0;
+      const markerEndCol = firstSegCol0 > mt.leadCol ? firstSegCol0 - 1 : -1;
       const it = {
         kind: 'display', match: dm, r0: r, r1, rows: [],
-        quoteCol: mt.quoteCol, quoteColor: mt.quoteColor, quoteDim: mt.quoteDim, leadCol: mt.leadCol, bg: mt.bg,
+        quoteCol: mt.quoteCol, quoteColor: mt.quoteColor, quoteDim: mt.quoteDim,
+        leadCol: mt.leadCol, markerEndCol, bg: mt.bg, canvasBg: mt.canvasBg ?? mt.bg,
         hasMatch: true, triggered: triggerMatches.has(dm),
       };
       for (let k = r; k <= r1; k++) {
@@ -245,6 +304,13 @@ export function planReflowBands(metas, matches, triggerMatches, termCols, { hard
       r = r1 + 1;
       continue;
     }
+    const mt = metas[r];
+    if (!rowEligible(mt)) {
+      r += 1;
+      continue;
+    }
+    const startHasMarker = mt.hasMarker && !markerOverlapsFormula.has(r);
+    const startBodyCol = startHasMarker ? mt.bodyCol : mt.leadCol;
     const pRows = [r];
     const pMetas = [mt];
     let hasMatch = matchRows.has(r);
@@ -255,10 +321,13 @@ export function planReflowBands(metas, matches, triggerMatches, termCols, { hard
       if (!rowEligible(nm) || displayRowToMatch.has(next)) break;
       const prevM = pMetas[pMetas.length - 1];
       const hardWrap = nm.quoteCol < 0 && nm.leadCol === 0 && prevM.endCol >= termCols - 2;
-      if ((nm.quoteCol !== mt.quoteCol && !hardWrap) || nm.bg !== mt.bg || nm.hasMarker) break;
-      if (nm.leadCol < mt.bodyCol - 1 && !wrappedJoinRows.has(next) && !hardWrap) break;
+      const joinWrap = wrappedJoinRows.has(next);
+      const nextHasMarker = nm.hasMarker && !markerOverlapsFormula.has(next);
+      const bgOk = nm.bg === mt.bg || (joinWrap && (nm.canvasBg ?? nm.bg) === (mt.canvasBg ?? mt.bg));
+      if ((nm.quoteCol !== mt.quoteCol && !hardWrap && !joinWrap) || !bgOk || (nextHasMarker && !joinWrap)) break;
+      if (nm.leadCol < startBodyCol - 1 && !joinWrap && !hardWrap) break;
       const nextAtomic = Math.max(nm.firstTokenCols, rowLeadFormulaCols.get(next) ?? 0);
-      const wrapped = wrappedJoinRows.has(next)
+      const wrapped = joinWrap
         || hardWrap
         || (prevM.endCol + 1 + nextAtomic >= wrapCols - 2);
       if (!wrapped) break;
@@ -270,8 +339,8 @@ export function planReflowBands(metas, matches, triggerMatches, termCols, { hard
     }
     const it = {
       kind: 'prose', rows: pRows, metas: pMetas, r0: r, r1: pRows[pRows.length - 1],
-      quoteCol: mt.quoteCol, quoteColor: mt.quoteColor, quoteDim: mt.quoteDim, leadCol: mt.leadCol, bodyCol: mt.bodyCol,
-      bg: mt.bg, hasMatch, triggered,
+      quoteCol: mt.quoteCol, quoteColor: mt.quoteColor, quoteDim: mt.quoteDim, leadCol: mt.leadCol, bodyCol: startBodyCol,
+      bg: mt.bg, canvasBg: mt.canvasBg ?? mt.bg, hasMatch, triggered,
     };
     for (const pr of pRows) rowToItem.set(pr, it);
     items.push(it);
@@ -291,7 +360,49 @@ export function planReflowBands(metas, matches, triggerMatches, termCols, { hard
       prev.r1 = it.r1;
       prev.triggered ||= it.triggered;
     } else {
-      rawBands.push({ r0: it.r0, r1: it.r1, items: [it], bg: it.bg, quoteCol: it.quoteCol, triggered: it.triggered });
+      rawBands.push({
+        r0: it.r0, r1: it.r1, items: [it], bg: it.bg, canvasBg: it.canvasBg ?? it.bg,
+        quoteCol: it.quoteCol, triggered: it.triggered,
+      });
+    }
+  }
+
+  // Match-span closure: if any match spans adjacent rawBands with compatible canvas background and
+  // no ineligible gap rows between them, fuse those bands so no match is ever split across a boundary.
+  let merged = true;
+  while (merged) {
+    merged = false;
+    for (const m of matches) {
+      if (m.segments.length < 2) continue;
+      let firstIdx = -1;
+      let lastIdx = -1;
+      for (let bi = 0; bi < rawBands.length; bi++) {
+        const rb = rawBands[bi];
+        if (m.segments.some((s) => s.row >= rb.r0 && s.row <= rb.r1)) {
+          if (firstIdx < 0) firstIdx = bi;
+          lastIdx = bi;
+        }
+      }
+      if (firstIdx < 0 || firstIdx === lastIdx) continue;
+      const base = rawBands[firstIdx];
+      let contiguous = true;
+      for (let bi = firstIdx + 1; bi <= lastIdx; bi++) {
+        const prev = rawBands[bi - 1];
+        const cur = rawBands[bi];
+        if (cur.r0 !== prev.r1 + 1 || cur.canvasBg !== base.canvasBg) {
+          contiguous = false;
+          break;
+        }
+      }
+      if (!contiguous) continue;
+      for (let bi = firstIdx + 1; bi <= lastIdx; bi++) {
+        base.items.push(...rawBands[bi].items);
+        base.r1 = rawBands[bi].r1;
+        base.triggered ||= rawBands[bi].triggered;
+      }
+      rawBands.splice(firstIdx + 1, lastIdx - firstIdx);
+      merged = true;
+      break;
     }
   }
 
@@ -304,16 +415,24 @@ export function planReflowBands(metas, matches, triggerMatches, termCols, { hard
     b.wrapCols = wrapCols;
     b.itemsByRow = rowToItem;
     b.allMatches = matches;
+    b.displayOwnedRows = displayOwnedRows;
     const bMatchList = [];
+    let hasPartialOverlap = false;
     for (const m of matches) {
-      if (m.segments.every((s) => s.row >= b.r0 && s.row <= b.r1)) {
-        bMatchList.push(m);
+      const anyIn = m.segments.some((s) => s.row >= b.r0 && s.row <= b.r1);
+      if (!anyIn) continue;
+      const allIn = m.segments.every((s) => s.row >= b.r0 && s.row <= b.r1);
+      if (!allIn) {
+        hasPartialOverlap = true;
+        break;
       }
+      bMatchList.push(m);
     }
-    if (!bMatchList.length) continue;
+    // Never emit a band whose opaque cover would cross a formula it cannot wholly own.
+    if (hasPartialOverlap || !bMatchList.length) continue;
     const topClipped = b.r0 === 0
       && b.items[0].kind !== 'display'
-      && !metas[0].hasMarker
+      && !(metas[0].hasMarker && !markerOverlapsFormula.has(0))
       && (metas[0].leadCol >= 4 || metas[0].quoteCol >= 0);
     const botClipped = b.r1 === contentEnd - 1
       && b.items[b.items.length - 1].kind !== 'display'
@@ -324,13 +443,12 @@ export function planReflowBands(metas, matches, triggerMatches, termCols, { hard
     b.matches = bMatchList;
     bands.push(b);
   }
-  return { bands, bandMatches };
+  return { bands, bandMatches, displayOwnedRows };
 }
 
 /**
  * Infer the dominant integer viewport scroll shift (`curRow - prevRow`) between two consecutive
- * screen snapshots of content rows. Returns `0` when no clear scroll shift occurred (e.g. edits,
- * spinners, or window switch).
+ * screen snapshots of content rows. Returns `0` when no clear, unique scroll shift occurred.
  */
 export function detectScrollDelta(prevLines, curLines, where) {
   if (!Array.isArray(prevLines) || !prevLines.length || !Array.isArray(curLines) || !curLines.length) return 0;
@@ -348,28 +466,41 @@ export function detectScrollDelta(prevLines, curLines, where) {
     uniquePrev += 1;
     const curRows = where.get(t);
     if (!curRows || curRows.length > 2) continue;
+    const seenK = new Set();
     for (let j = 0; j < curRows.length; j++) {
       const k = curRows[j] - r;
+      if (seenK.has(k)) continue;
+      seenK.add(k);
       votes.set(k, (votes.get(k) ?? 0) + 1);
     }
   }
+  if (!uniquePrev) return 0;
   const zeroVotes = votes.get(0) ?? 0;
   let bestK = 0;
   let bestVotes = 0;
+  let secondVotes = 0;
   for (const [k, count] of votes) {
     if (k === 0) continue;
-    if (count > bestVotes || (count === bestVotes && Math.abs(k) < Math.abs(bestK))) {
+    if (count > bestVotes) {
+      secondVotes = bestVotes;
       bestK = k;
       bestVotes = count;
+    } else if (count === bestVotes) {
+      secondVotes = count;
+    } else if (count > secondVotes) {
+      secondVotes = count;
     }
   }
-  const minVotes = uniquePrev <= 3 ? 1 : 2;
-  return bestVotes >= minVotes && bestVotes > zeroVotes ? bestK : 0;
+  if (!bestVotes || bestVotes <= zeroVotes || bestVotes === secondVotes) return 0;
+  const minVotes = uniquePrev <= 2 ? uniquePrev : Math.max(2, Math.ceil(Math.min(uniquePrev, 9) / 3));
+  return bestVotes >= minVotes ? bestK : 0;
 }
 
+const LINK_IDS = new WeakMap();
+
 /**
- * Read clickable link ranges on viewport row `row` from xterm's link providers (OSC-8 hyperlinks
- * and WebLinksAddon URLs), falling back to `_oscLinkService` or plain URL regex when needed.
+ * Read clickable link ranges on viewport row `row` from xterm's link providers (sharing the exact
+ * provider resolution contract with `links.js`) plus `_oscLinkService` fallback.
  * Returns `[{ col0, col1, text, osc }]` in 0-based terminal columns.
  */
 export function readRowLinks(term, row) {
@@ -380,29 +511,17 @@ export function readRowLinks(term, row) {
   const y1 = y0 + 1; // xterm link providers use 1-based buffer row coordinates
   const out = [];
   const covered = (c0, c1) => out.some((x) => c0 <= x.col1 && c1 >= x.col0);
-  const service = term?._core?._linkProviderService;
-  if (service && Array.isArray(service.linkProviders)) {
-    const replies = new Map();
-    service.linkProviders.forEach((provider, idx) => {
-      try {
-        provider.provideLinks(y1, (links) => {
-          if (Array.isArray(links) && links.length) replies.set(idx, links.map((link) => ({ link })));
-        });
-      } catch {}
-    });
-    try {
-      term._core.linkifier?._removeIntersectingLinks?.(y1, replies);
-    } catch {}
-    for (const list of replies.values()) {
-      for (const { link } of list ?? []) {
-        const range = link?.range;
-        if (!range || !link.text || y1 < range.start.y || y1 > range.end.y) continue;
-        const col0 = range.start.y < y1 ? 0 : Math.max(0, range.start.x - 1);
-        const col1 = range.end.y > y1 ? cols - 1 : Math.min(cols - 1, range.end.x - 1);
-        if (col0 <= col1 && !covered(col0, col1)) {
-          out.push({ col0, col1, text: String(link.text), osc: false });
-        }
-      }
+  const providerLinks = resolveTerminalRowLinks(term, y1);
+  for (const link of providerLinks) {
+    const range = link?.range;
+    if (!range || !link.text || y1 < range.start.y || y1 > range.end.y) continue;
+    const col0 = range.start.y < y1 ? 0 : Math.max(0, range.start.x - 1);
+    const col1 = range.end.y > y1 ? cols - 1 : Math.min(cols - 1, range.end.x - 1);
+    if (col0 <= col1 && !covered(col0, col1)) {
+      const text = String(link.text);
+      const entry = { col0, col1, text, osc: false };
+      LINK_IDS.set(entry, `p:${range.start.y}:${range.start.x}:${range.end.y}:${range.end.x}:${text}`);
+      out.push(entry);
     }
   }
   const line = buf.getLine?.(y0);
@@ -412,12 +531,28 @@ export function readRowLinks(term, row) {
     let curStart = -1;
     const flushOsc = (endCol) => {
       if (!curId || curStart < 0 || endCol < curStart) return;
-      const existing = out.find((x) => curStart <= x.col1 && endCol >= x.col0);
-      if (existing) {
-        existing.osc = true;
-      } else {
-        const uri = oscSvc?.getLinkData?.(curId)?.uri;
-        if (uri) out.push({ col0: curStart, col1: endCol, text: String(uri), osc: true });
+      const uri = oscSvc?.getLinkData?.(curId)?.uri;
+      // Only mark an existing provider span as OSC when it spans the same range and target;
+      // otherwise emit the true OSC-8 URI for uncovered cells without corrupting provider targets.
+      const exactExisting = out.find((x) => x.col0 === curStart && x.col1 === endCol && (!uri || x.text === String(uri)));
+      if (exactExisting) {
+        exactExisting.osc = true;
+        return;
+      }
+      if (!uri) return;
+      const uriText = String(uri);
+      // Emit uncovered sub-intervals of [curStart..endCol].
+      let segStart = curStart;
+      for (let c = curStart; c <= endCol + 1; c++) {
+        const blocked = c > endCol || covered(c, c);
+        if (blocked) {
+          if (segStart < c) {
+            const entry = { col0: segStart, col1: c - 1, text: uriText, osc: true };
+            LINK_IDS.set(entry, `osc:${curId}:${uriText}`);
+            out.push(entry);
+          }
+          segStart = c + 1;
+        }
       }
     };
     for (let c = 0; c < cols; c++) {
@@ -432,6 +567,18 @@ export function readRowLinks(term, row) {
     flushOsc(cols - 1);
   }
   return out.sort((a, b) => a.col0 - b.col0);
+}
+
+/** Stable signature of all clickable link targets across `rows` (detects same-label URI changes). */
+export function rowLinksSignature(term, rows) {
+  const parts = [];
+  for (const r of rows) {
+    if (r < 0 || r >= (term?.rows ?? 0)) continue;
+    const links = readRowLinks(term, r);
+    if (!links.length) continue;
+    parts.push(`${r}:${links.map((l) => `${l.col0}-${l.col1}=${l.text}`).join(',')}`);
+  }
+  return parts.join('|');
 }
 
 function linkAtCol(links, col) {
@@ -453,19 +600,22 @@ function readCellRuns(term, row, colStart, colEnd, theme, readColors, trimTraili
     if (!cell) continue;
     const w = cell.getWidth?.() ?? 1;
     if (w === 0) continue;
-    const ch = cell.getChars?.() || ' ';
+    const invisible = Boolean(cell.isInvisible?.());
+    const ch = invisible ? ' ' : (cell.getChars?.() || ' ');
     const { fg, bg } = readColors(row, c, theme);
-    const bold = Boolean(cell.isBold?.());
-    const italic = Boolean(cell.isItalic?.());
-    const dim = Boolean(cell.isDim?.());
-    const underline = Boolean(cell.isUnderline?.());
-    const link = rowLinks.length ? linkAtCol(rowLinks, c) : null;
+    const bold = !invisible && Boolean(cell.isBold?.());
+    const italic = !invisible && Boolean(cell.isItalic?.());
+    const dim = !invisible && Boolean(cell.isDim?.());
+    const underline = !invisible && Boolean(cell.isUnderline?.());
+    const strikethrough = !invisible && Boolean(cell.isStrikethrough?.());
+    const link = !invisible && rowLinks.length ? linkAtCol(rowLinks, c) : null;
     const linkText = link?.text ?? '';
     const linkOsc = Boolean(link?.osc);
-    const key = `${fg}|${bg}|${bold ? 1 : 0}${italic ? 1 : 0}${dim ? 1 : 0}${underline ? 1 : 0}|${linkText}`;
+    const linkId = link ? (LINK_IDS.get(link) ?? `${row}:${link.col0}-${link.col1}:${linkText}`) : '';
+    const key = `${fg}|${bg}|${bold ? 1 : 0}${italic ? 1 : 0}${dim ? 1 : 0}${underline ? 1 : 0}${strikethrough ? 1 : 0}|${linkId}`;
     if (cur && cur.key === key) cur.text += ch;
     else {
-      cur = { key, text: ch, fg, bg, bold, italic, dim, underline, linkText, linkOsc };
+      cur = { key, text: ch, fg, bg, bold, italic, dim, underline, strikethrough, linkText, linkOsc, linkId };
       runs.push(cur);
     }
   }
@@ -489,9 +639,14 @@ function appendRuns(doc, parent, runs, theme, linkEls = null) {
     if (r.linkText) {
       sp.className = r.linkOsc ? 'ws-math-link is-osc' : 'ws-math-link';
       sp.setAttribute?.('data-link', r.linkText);
-      if (linkEls) linkEls.push({ el: sp, text: r.linkText });
+      if (r.strikethrough) sp.style.textDecoration = 'underline dotted line-through';
+      if (linkEls) linkEls.push({ el: sp, text: r.linkText, linkId: r.linkId || r.linkText });
+    } else if (r.underline && r.strikethrough) {
+      sp.style.textDecoration = 'underline line-through';
     } else if (r.underline) {
       sp.style.textDecoration = 'underline';
+    } else if (r.strikethrough) {
+      sp.style.textDecoration = 'line-through';
     }
     parent.appendChild(sp);
   }
@@ -499,8 +654,8 @@ function appendRuns(doc, parent, runs, theme, linkEls = null) {
 
 /**
  * Build the DOM for an elastic reflow band (including any extra slid prose/rule rows).
- * Returns `{ block, inner, matchEls }` where `matchEls` maps each located match to its rendered
- * formula element so hover cards and copy stay exact.
+ * Returns `{ block, inner, matchEls, linkEls, renderedMatches }` where `renderedMatches` is the
+ * authoritative list of matches actually rendered into `matchEls`.
  */
 export function buildBandDOM({
   doc, term, band, theme, cw, ch, fontPx, readColors, renderMath, axisCol = null,
@@ -521,8 +676,13 @@ export function buildBandDOM({
   let bandMaxEnd = band.wrapCols ?? termCols;
   for (const it of band.items) {
     if (it.kind === 'display') continue;
-    if (it.metas) for (const m of it.metas) if (m.endCol + 1 > bandMaxEnd) bandMaxEnd = m.endCol + 1;
-    else if (it.endCol != null && it.endCol + 1 > bandMaxEnd) bandMaxEnd = it.endCol + 1;
+    if (it.metas) {
+      for (const m of it.metas) {
+        if (m.endCol + 1 > bandMaxEnd) bandMaxEnd = m.endCol + 1;
+      }
+    } else if (it.endCol != null && it.endCol + 1 > bandMaxEnd) {
+      bandMaxEnd = it.endCol + 1;
+    }
   }
   const contentCols = Math.min(termCols, Math.max(48, bandMaxEnd));
 
@@ -548,13 +708,92 @@ export function buildBandDOM({
     return linkCache.get(row);
   };
 
+  const appendRowInlineSegments = (container, r, startCol, endCol, rowLinks, trimEnd, state) => {
+    const rowMatches = (byRow.get(r) ?? []).slice().sort((a, b) => a.seg.col0 - b.seg.col0);
+    let curCol = startCol;
+    let rmIdx = 0;
+    while (rmIdx < rowMatches.length && rowMatches[rmIdx].seg.col0 === curCol && emittedMatch.has(rowMatches[rmIdx].match)) {
+      curCol = rowMatches[rmIdx].seg.col1 + 1;
+      rmIdx += 1;
+    }
+    if (state.isContinuation && rmIdx === 0 && state.lastWasAscii && curCol <= endCol) {
+      const peek = readCellRuns(term, r, curCol, Math.min(curCol + 1, endCol), theme, readColors, false);
+      const firstCh = peek[0]?.text?.[0] ?? '';
+      if (firstCh && /[A-Za-z0-9$([\-+]/.test(firstCh)) {
+        container.appendChild(doc.createTextNode(' '));
+        state.lastMathEl = null;
+      }
+    }
+    const appendRunsWithGlue = (runs) => {
+      if (state.lastMathEl && runs.length) {
+        let nobr = null;
+        for (let ri = 0; ri < runs.length; ri++) {
+          const pm = CLOSE_PUNCT_PREFIX_RE.exec(runs[ri].text);
+          if (!pm) break;
+          if (!nobr) {
+            nobr = doc.createElement('span');
+            nobr.className = 'ws-math-nobr';
+            state.lastMathEl.parentNode?.insertBefore?.(nobr, state.lastMathEl);
+            nobr.appendChild(state.lastMathEl);
+          }
+          const punct = pm[0];
+          appendRuns(doc, nobr, [{ ...runs[ri], text: punct }], theme, linkEls);
+          runs[ri] = { ...runs[ri], text: runs[ri].text.slice(punct.length) };
+          if (runs[ri].text.length > 0) break;
+        }
+      }
+      state.lastMathEl = null;
+      const nonEmpty = runs.filter((x) => x.text.length > 0);
+      appendRuns(doc, container, nonEmpty, theme, linkEls);
+      return nonEmpty;
+    };
+
+    for (; rmIdx < rowMatches.length; rmIdx++) {
+      const rm = rowMatches[rmIdx];
+      if (rm.seg.col0 > curCol) {
+        const runs = readCellRuns(term, r, curCol, rm.seg.col0 - 1, theme, readColors, false, rowLinks);
+        const kept = appendRunsWithGlue(runs);
+        const tail = kept[kept.length - 1]?.text ?? '';
+        if (tail) state.lastWasAscii = /[A-Za-z0-9,.;:!?)]$/.test(tail.trimEnd());
+      }
+      if (!emittedMatch.has(rm.match)) {
+        emittedMatch.add(rm.match);
+        const body = renderMath(rm.match.item.tex, false, fontPx);
+        if (!body) return false;
+        body.className = 'ws-math-inline-katex';
+        if (mathScale !== 1) body.style.fontSize = `${fontPx * mathScale}px`;
+        container.appendChild(body);
+        matchEls.push({ match: rm.match, el: body });
+        state.lastMathEl = body;
+        state.lastWasAscii = true;
+      }
+      curCol = rm.seg.col1 + 1;
+    }
+    if (curCol <= endCol) {
+      const runs = readCellRuns(term, r, curCol, endCol, theme, readColors, trimEnd, rowLinks);
+      const kept = appendRunsWithGlue(runs);
+      const tail = kept[kept.length - 1]?.text ?? '';
+      if (tail) state.lastWasAscii = /[A-Za-z0-9,.;:!?)]$/.test(tail);
+    }
+    return true;
+  };
+
   for (const item of band.items) {
     if (item.kind === 'rule' || item.kind === 'raw') {
       const lineDiv = doc.createElement('div');
       lineDiv.className = 'ws-math-raw-row';
       lineDiv.style.paddingLeft = `${item.leadCol * cw}px`;
-      const runs = readCellRuns(term, item.r0, item.leadCol, item.endCol, theme, readColors, true, linksForRow(item.r0));
-      appendRuns(doc, lineDiv, runs, theme, linkEls);
+      const rowLinks = linksForRow(item.r0);
+      if (item.kind === 'raw' && byRow.has(item.r0)) {
+        const ok = appendRowInlineSegments(
+          lineDiv, item.r0, item.leadCol, item.endCol, rowLinks, true,
+          { isContinuation: false, lastWasAscii: false, lastMathEl: null },
+        );
+        if (!ok) return null;
+      } else {
+        const runs = readCellRuns(term, item.r0, item.leadCol, item.endCol, theme, readColors, true, rowLinks);
+        appendRuns(doc, lineDiv, runs, theme, linkEls);
+      }
       inner.appendChild(lineDiv);
       continue;
     }
@@ -572,10 +811,20 @@ export function buildBandDOM({
         if (item.quoteDim) bar.style.opacity = '0.5';
         wrap.appendChild(bar);
       }
+      if (item.markerEndCol != null && item.markerEndCol >= item.leadCol) {
+        wrap.classList.add('has-quote');
+        const leadEl = doc.createElement('span');
+        leadEl.className = 'ws-math-lead';
+        leadEl.style.position = 'absolute';
+        leadEl.style.left = `${item.leadCol * cw}px`;
+        const leadRuns = readCellRuns(
+          term, item.r0, item.leadCol, item.markerEndCol, theme, readColors, false, linksForRow(item.r0),
+        );
+        appendRuns(doc, leadEl, leadRuns, theme, linkEls);
+        wrap.appendChild(leadEl);
+      }
       if (leftPad > 0) wrap.style.paddingLeft = `${leftPad}px`;
       if (axisCol !== null) {
-        // Centre display formulas on the exact session/page text axis (`(leftPad + W)/2 === axisCol * cw`),
-        // matching standalone `.ws-math-inplace.is-display`; min-width: max-content prevents left clipping.
         const maxW = termCols * cw;
         const axisW = Math.round(axisCol * 2 * cw - leftPad);
         const targetWidth = Math.min(maxW, Math.max(leftPad + 120, axisW));
@@ -589,6 +838,7 @@ export function buildBandDOM({
       if (mathScale !== 1) body.style.fontSize = `${fontPx * mathScale}px`;
       wrap.appendChild(body);
       inner.appendChild(wrap);
+      emittedMatch.add(item.match);
       matchEls.push({ match: item.match, el: body });
       continue;
     }
@@ -613,177 +863,178 @@ export function buildBandDOM({
       const leadEl = doc.createElement('span');
       leadEl.className = 'ws-math-lead';
       leadEl.style.width = `${leadW * cw}px`;
-      const leadRuns = readCellRuns(term, item.rows[0], item.leadCol, item.bodyCol - 1, theme, readColors, false);
-      appendRuns(doc, leadEl, leadRuns, theme);
+      const leadRuns = readCellRuns(
+        term, item.rows[0], item.leadCol, item.bodyCol - 1, theme, readColors, false, linksForRow(item.rows[0]),
+      );
+      appendRuns(doc, leadEl, leadRuns, theme, linkEls);
       rowBox.appendChild(leadEl);
     }
 
     const textEl = doc.createElement('div');
     textEl.className = 'ws-math-text';
-    let lastWasAscii = false;
-    let lastMathEl = null;
-
-    // Bind leading closing punctuation (`。`, `，`, `）`, etc.) to the preceding inline formula so
-    // it never wraps onto an orphaned line of its own.
-    const appendRunsWithGlue = (runs) => {
-      if (lastMathEl && runs.length && CLOSE_PUNCT_RE.test(runs[0].text)) {
-        const ch0 = runs[0].text[0];
-        const nobr = doc.createElement('span');
-        nobr.className = 'ws-math-nobr';
-        lastMathEl.parentNode?.insertBefore?.(nobr, lastMathEl);
-        nobr.appendChild(lastMathEl);
-        appendRuns(doc, nobr, [{ ...runs[0], text: ch0 }], theme, linkEls);
-        runs[0] = { ...runs[0], text: runs[0].text.slice(1) };
-      }
-      lastMathEl = null;
-      appendRuns(doc, textEl, runs, theme, linkEls);
-    };
+    const state = { isContinuation: false, lastWasAscii: false, lastMathEl: null };
 
     for (let i = 0; i < item.rows.length; i++) {
       const r = item.rows[i];
       const meta = item.metas[i];
-      const rowLinks = meta.hasLink ? linksForRow(r) : [];
+      const rowLinks = linksForRow(r);
       const startCol = i === 0 ? item.bodyCol : meta.leadCol;
       const endCol = meta.endCol;
-      const rowMatches = (byRow.get(r) ?? []).slice().sort((a, b) => a.seg.col0 - b.seg.col0);
-      let curCol = startCol;
-      if (i > 0 && lastWasAscii && curCol <= endCol) {
-        const peek = readCellRuns(term, r, curCol, Math.min(curCol + 1, endCol), theme, readColors, false);
-        const firstCh = peek[0]?.text?.[0] ?? '';
-        if (firstCh && /[A-Za-z0-9$([\-+]/.test(firstCh)) {
-          textEl.appendChild(doc.createTextNode(' '));
-          lastMathEl = null;
-        }
-      }
-      for (const rm of rowMatches) {
-        if (rm.seg.col0 > curCol) {
-          // Preserve exact spacing immediately before a formula!
-          const runs = readCellRuns(term, r, curCol, rm.seg.col0 - 1, theme, readColors, false, rowLinks);
-          appendRunsWithGlue(runs);
-          const tail = runs[runs.length - 1]?.text ?? '';
-          if (tail) lastWasAscii = /[A-Za-z0-9,.;:!?)]$/.test(tail.trimEnd());
-        }
-        if (!emittedMatch.has(rm.match)) {
-          emittedMatch.add(rm.match);
-          const body = renderMath(rm.match.item.tex, false, fontPx);
-          if (!body) return null;
-          body.className = 'ws-math-inline-katex';
-          if (mathScale !== 1) body.style.fontSize = `${fontPx * mathScale}px`;
-          textEl.appendChild(body);
-          matchEls.push({ match: rm.match, el: body });
-          lastMathEl = body;
-          lastWasAscii = true;
-        }
-        curCol = rm.seg.col1 + 1;
-      }
-      if (curCol <= endCol) {
-        const runs = readCellRuns(term, r, curCol, endCol, theme, readColors, true, rowLinks);
-        appendRunsWithGlue(runs);
-        const tail = runs[runs.length - 1]?.text ?? '';
-        if (tail) lastWasAscii = /[A-Za-z0-9,.;:!?)]$/.test(tail);
-      }
+      state.isContinuation = i > 0;
+      const ok = appendRowInlineSegments(textEl, r, startCol, endCol, rowLinks, true, state);
+      if (!ok) return null;
     }
     rowBox.appendChild(textEl);
     para.appendChild(rowBox);
     inner.appendChild(para);
   }
 
+  // Invariant: every match declared on the band must actually have been rendered.
+  const renderedMatches = matchEls.map((e) => e.match);
+  if (band.matches.some((m) => !emittedMatch.has(m))) return null;
+
   block.appendChild(inner);
-  return { block, inner, matchEls, linkEls };
+  return { block, inner, matchEls, linkEls, renderedMatches };
 }
 
-function canSlideRow(meta, claimedRows, bandBg) {
-  return Boolean(meta && !claimedRows.has(meta.row) && !meta.table && !meta.chrome
-    && (bandBg == null || meta.bg === bandBg));
+function canSlideRow(meta, claimedRows, protectedRows, bandBg) {
+  return Boolean(meta && !claimedRows.has(meta.row) && !protectedRows?.has?.(meta.row)
+    && !meta.table && !meta.chrome && !meta.coloredBlank
+    && (bandBg == null || meta.bg === bandBg || meta.canvasBg === bandBg));
 }
 
 /**
  * Find the nearest unclaimed blank row across the visible page (up to `maxSteps`, defaulting to
  * `metas.length`) in direction `dir` (+1 down, -1 up) where every intervening row can safely be
- * slid inside the band (non-table, non-chrome, unclaimed, same background). Returns the blank row
- * index or -1.
+ * slid inside the band (non-table, non-chrome, unclaimed, compatible background).
  */
-export function findSlidableBlank(metas, startRow, dir, claimedRows, bandBg = null, maxSteps = metas.length) {
+export function findSlidableBlank(
+  metas, startRow, dir, claimedRows, bandBg = null, maxSteps = metas.length,
+  { protectedRows = null, quoteCol = -1 } = {},
+) {
   const limit = Math.max(0, Math.min(maxSteps, metas.length));
+  const bandRef = { bg: bandBg, quoteCol };
   for (let step = 1; step <= limit; step++) {
     const r = startRow + dir * step;
     if (r < 0 || r >= metas.length) return -1;
-    if (claimedRows.has(r)) return -1;
+    if (claimedRows.has(r) || protectedRows?.has?.(r)) return -1;
     const mt = metas[r];
-    if (mt.blank) return r;
-    if (!canSlideRow(mt, claimedRows, bandBg)) return -1;
+    if (mt.blank) return isBorrowableBlank(mt, bandRef, claimedRows, protectedRows) ? r : -1;
+    if (!canSlideRow(mt, claimedRows, protectedRows, bandBg)) return -1;
   }
   return -1;
 }
 
 /**
- * Fit an already-attached reflow band into vertical space using the full-page elastic solver:
+ * Fit an already-attached reflow band into vertical (and optional horizontal) space using an
+ * immutable 2D elastic solver:
  *   1. Own rows `[r0..r1]`
  *   2. Adjacent unclaimed blank rows (`bottom + 1`, `top - 1`)
- *   3. Full-page nearest-blank borrowing: slides intervening safe rows into the closer reachable
- *      blank row (up or down across the whole visible page, up to real barriers) before shrinking
- *      any math; tries zero-shrink leading tightening first when the next blank is >8 rows away
- *   4. Tighten non-math line-height slightly and collapse display padding
- *   5. Compact display formulas to `\textstyle` and/or math-only scale down to MIN_MATH_SCALE
- * Returns `{ top, bottom, availH, built }` or `null` if prose would still clip.
+ *   3. Full-page blank borrowing with independent up/down backtracking so an unhelpful greedy step
+ *      in one direction never blocks a feasible layout in the opposite direction
+ *   4. Tight leading (still 100% math size)
+ *   5. Math scaling keeping displayMode=true first (preserving `\tag{}`), falling back to
+ *      compactDisplay only if displayMode still overflows
+ * Returns `{ top, bottom, availH, built, items, matches }` or `null` if content would still clip.
  */
 export function fitBandVertically({
   band, built, layer, metas, ch, fontPx, claimedRows, measureHeight, rebuild, allowCompact = true,
+  measureWidth = null, maxWidth = Infinity, protectedRows = null,
 }) {
-  let top = band.r0;
-  let bottom = band.r1;
-  let current = built;
-  let needH = measureHeight(current.inner);
-  if (!(needH > 0)) {
-    current.block.remove();
+  const displayProtected = protectedRows ?? band.displayOwnedRows ?? null;
+  const checkWidth = typeof measureWidth === 'function' && Number.isFinite(maxWidth) && maxWidth > 0;
+  const measureBox = (candBuilt) => {
+    const h = measureHeight(candBuilt.inner);
+    const w = checkWidth ? measureWidth(candBuilt.inner) : 0;
+    return { h, w };
+  };
+  const fitsDims = (h, w, availH) => (
+    h > 0 && h <= availH + FIT_EPS && (!checkWidth || !(w > 0) || w <= maxWidth + FIT_EPS)
+  );
+  const attachHidden = (candBuilt) => {
+    candBuilt.block.style.visibility = 'hidden';
+    layer.appendChild(candBuilt.block);
+    return measureBox(candBuilt);
+  };
+
+  const initDims = measureBox(built);
+  if (!(initDims.h > 0)) {
+    built.block.remove();
     return null;
   }
-  let availH = (bottom - top + 1) * ch;
-  const fits = () => needH <= availH + FIT_EPS;
 
-  const borrowAdjacentBlanks = () => {
+  const borrowAdjacent = (state) => {
+    let { top, bottom, availH } = state;
     let grew = true;
-    while (!fits() && grew) {
+    while (!fitsDims(state.needH, state.needW, availH) && grew) {
       grew = false;
-      if (bottom + 1 < metas.length && metas[bottom + 1].blank && !claimedRows.has(bottom + 1)) {
+      if (bottom + 1 < metas.length && isBorrowableBlank(metas[bottom + 1], band, claimedRows, displayProtected)) {
         bottom += 1;
         availH = (bottom - top + 1) * ch;
         grew = true;
       }
-      if (!fits() && top - 1 >= 0 && metas[top - 1].blank && !claimedRows.has(top - 1)) {
+      if (!fitsDims(state.needH, state.needW, availH)
+          && top - 1 >= 0 && isBorrowableBlank(metas[top - 1], band, claimedRows, displayProtected)) {
         top -= 1;
         availH = (bottom - top + 1) * ch;
         grew = true;
       }
     }
+    return { ...state, top, bottom, availH };
   };
 
-  borrowAdjacentBlanks();
-  if (fits()) return { top, bottom, availH, built: current };
+  let initState = borrowAdjacent({
+    top: band.r0,
+    bottom: band.r1,
+    availH: (band.r1 - band.r0 + 1) * ch,
+    items: band.items.slice(),
+    matches: band.matches.slice(),
+    built,
+    needH: initDims.h,
+    needW: initDims.w,
+  });
+
+  const finalize = (state) => {
+    band.items = state.items;
+    band.matches = state.matches;
+    return {
+      top: state.top,
+      bottom: state.bottom,
+      availH: state.availH,
+      built: state.built,
+      items: state.items,
+      matches: state.matches,
+    };
+  };
+
+  if (fitsDims(initState.needH, initState.needW, initState.availH)) {
+    return finalize(initState);
+  }
 
   const tightLineH = Math.max(fontPx + 0.5, ch - 1.5);
-  const tryVariant = (opts) => {
-    const nextBuilt = rebuild(band, opts);
-    if (!nextBuilt) return false;
-    nextBuilt.block.style.visibility = 'hidden';
-    layer.appendChild(nextBuilt.block);
-    const nextNeed = measureHeight(nextBuilt.inner);
-    current.block.remove();
-    current = nextBuilt;
-    needH = nextNeed;
-    return fits();
+  const tryVariantOn = (state, opts) => {
+    const candBand = { ...band, items: state.items, matches: state.matches };
+    const nextBuilt = rebuild(candBand, opts);
+    if (!nextBuilt) return null;
+    const dims = attachHidden(nextBuilt);
+    if (fitsDims(dims.h, dims.w, state.availH)) {
+      return { ...state, built: nextBuilt, needH: dims.h, needW: dims.w };
+    }
+    nextBuilt.block.remove();
+    return null;
   };
 
-  // Slide intervening safe rows into a reachable blank row in direction `dir` (+1 down, -1 up).
-  const trySlide = (dir, blankRow) => {
-    if (blankRow < 0) return false;
+  const buildSlideCandidate = (state, dir, blankRow) => {
+    if (blankRow < 0) return null;
     const extraItems = [];
     const seenExtra = new Set();
-    const from = dir > 0 ? bottom + 1 : blankRow + 1;
-    const to = dir > 0 ? blankRow - 1 : top - 1;
+    const from = dir > 0 ? state.bottom + 1 : blankRow + 1;
+    const to = dir > 0 ? blankRow - 1 : state.top - 1;
     for (let r = from; r <= to; r++) {
       const existing = band.itemsByRow?.get?.(r);
-      if (existing && existing.r0 >= from && existing.r1 <= to) {
+      if (existing) {
+        // Never slice an existing multi-row prose or display item in half into raw rows.
+        if (existing.r0 < from || existing.r1 > to) return null;
         if (!seenExtra.has(existing)) {
           seenExtra.add(existing);
           extraItems.push(existing);
@@ -794,98 +1045,163 @@ export function fitBandVertically({
       extraItems.push({
         kind: mt.rule ? 'rule' : 'raw', r0: r, r1: r, rows: [r],
         leadCol: mt.leadCol, endCol: mt.endCol, quoteCol: mt.quoteCol, quoteColor: mt.quoteColor,
-        quoteDim: mt.quoteDim, bg: mt.bg,
+        quoteDim: mt.quoteDim, bg: mt.bg, canvasBg: mt.canvasBg ?? mt.bg,
       });
     }
-    const nextItems = dir > 0 ? [...band.items, ...extraItems] : [...extraItems, ...band.items];
-    const nextTop = dir > 0 ? top : blankRow;
-    const nextBottom = dir > 0 ? blankRow : bottom;
-    const nextMatches = [...band.matches];
+    const nextTop = dir > 0 ? state.top : blankRow;
+    const nextBottom = dir > 0 ? blankRow : state.bottom;
+    const nextItems = dir > 0 ? [...state.items, ...extraItems] : [...extraItems, ...state.items];
+    const nextMatches = [...state.matches];
     for (const m of band.allMatches ?? []) {
-      if (nextMatches.includes(m)) continue;
-      if (m.segments.every((s) => s.row >= from && s.row <= to)) nextMatches.push(m);
+      const anyIn = m.segments.some((s) => s.row >= nextTop && s.row <= nextBottom);
+      if (!anyIn) continue;
+      const allIn = m.segments.every((s) => s.row >= nextTop && s.row <= nextBottom);
+      if (!allIn) return null; // Never cover only part of a formula.
+      if (!nextMatches.includes(m)) nextMatches.push(m);
     }
-    const candidateBand = { ...band, items: nextItems, matches: nextMatches };
-    const nextBuilt = rebuild(candidateBand, {});
-    if (!nextBuilt) return false;
-    nextBuilt.block.style.visibility = 'hidden';
-    layer.appendChild(nextBuilt.block);
-    const nextNeed = measureHeight(nextBuilt.inner);
-    const nextAvail = (nextBottom - nextTop + 1) * ch;
-    current.block.remove();
-    current = nextBuilt;
-    band.items = nextItems;
-    band.matches = nextMatches;
-    top = nextTop;
-    bottom = nextBottom;
-    needH = nextNeed;
-    availH = nextAvail;
-    return true;
+    const candBand = { ...band, items: nextItems, matches: nextMatches };
+    const nextBuilt = rebuild(candBand, {});
+    if (!nextBuilt) return null;
+    const dims = attachHidden(nextBuilt);
+    if (!(dims.h > 0)) {
+      nextBuilt.block.remove();
+      return null;
+    }
+    const nextState = borrowAdjacent({
+      top: nextTop,
+      bottom: nextBottom,
+      availH: (nextBottom - nextTop + 1) * ch,
+      items: nextItems,
+      matches: nextMatches,
+      built: nextBuilt,
+      needH: dims.h,
+      needW: dims.w,
+    });
+    return nextState;
   };
 
-  // Layer 3: borrow reachable blank rows across the whole visible page (no arbitrary row or count
-  // cap — bounded only by structural barriers and page size), nearest blank first, so formulas keep
-  // full standard \displaystyle size whenever the page has unclaimed blank rows.
-  let blockedDown = false;
-  let blockedUp = false;
-  let triedTightAtSpan = -1;
-  for (let slides = 0; !fits() && slides < metas.length; slides++) {
-    const downBlank = blockedDown ? -1 : findSlidableBlank(metas, bottom, 1, claimedRows, band.bg);
-    const upBlank = blockedUp ? -1 : findSlidableBlank(metas, top, -1, claimedRows, band.bg);
-    if (downBlank < 0 && upBlank < 0) break;
-    const downDist = downBlank >= 0 ? downBlank - bottom : Infinity;
-    const upDist = upBlank >= 0 ? top - upBlank : Infinity;
-    const minDist = Math.min(downDist, upDist);
-    // If the nearest blank is far away and mere leading tightening (zero math shrinking) already
-    // fits, avoid dragging a distant block of prose just for a few pixels.
-    if (minDist > DISTANT_SLIDE_ROWS && triedTightAtSpan !== bottom - top) {
-      triedTightAtSpan = bottom - top;
-      if (tryVariant({ lineHeightPx: tightLineH, displayPadPx: 0 })) {
-        return { top, bottom, availH, built: current };
+  // Run a slide search from `startState` under strategy `mode`: 'nearest' | 'up' | 'down'.
+  // Never mutates `startState.built`; frees any intermediate DOM nodes it creates.
+  const runSlideStrategy = (startState, mode) => {
+    let cur = startState;
+    let ownsBuilt = false;
+    let blockedDown = mode === 'up';
+    let blockedUp = mode === 'down';
+    let triedTightAtSpan = -1;
+    const blankOpts = { protectedRows: displayProtected, quoteCol: band.quoteCol ?? -1 };
+    for (let slides = 0; !fitsDims(cur.needH, cur.needW, cur.availH) && slides < metas.length; slides++) {
+      const downBlank = blockedDown ? -1 : findSlidableBlank(metas, cur.bottom, 1, claimedRows, band.bg, metas.length, blankOpts);
+      const upBlank = blockedUp ? -1 : findSlidableBlank(metas, cur.top, -1, claimedRows, band.bg, metas.length, blankOpts);
+      if (downBlank < 0 && upBlank < 0) break;
+      const downDist = downBlank >= 0 ? downBlank - cur.bottom : Infinity;
+      const upDist = upBlank >= 0 ? cur.top - upBlank : Infinity;
+      const minDist = Math.min(downDist, upDist);
+      if (minDist > DISTANT_SLIDE_ROWS && triedTightAtSpan !== cur.bottom - cur.top) {
+        triedTightAtSpan = cur.bottom - cur.top;
+        const tightWin = tryVariantOn(cur, { lineHeightPx: tightLineH, displayPadPx: 0 });
+        if (tightWin) {
+          if (ownsBuilt) cur.built.block.remove();
+          return { state: tightWin, solved: true, ownsBuilt: true };
+        }
+      }
+      const dir = mode === 'up' ? -1 : mode === 'down' ? 1 : (downDist <= upDist ? 1 : -1);
+      const targetBlank = dir > 0 ? downBlank : upBlank;
+      const next = buildSlideCandidate(cur, dir, targetBlank);
+      if (next) {
+        if (ownsBuilt) cur.built.block.remove();
+        cur = next;
+        ownsBuilt = true;
+      } else if (dir > 0) {
+        blockedDown = true;
+      } else {
+        blockedUp = true;
       }
     }
-    const dir = downDist <= upDist ? 1 : -1;
-    const targetBlank = dir > 0 ? downBlank : upBlank;
-    if (trySlide(dir, targetBlank)) {
-      borrowAdjacentBlanks();
-    } else if (dir > 0) {
-      blockedDown = true;
-    } else {
-      blockedUp = true;
+    return { state: cur, solved: fitsDims(cur.needH, cur.needW, cur.availH), ownsBuilt };
+  };
+
+  // Layer 3: greedy nearest-blank search, with backtracking to pure-up / pure-down if greedy stalls.
+  const greedy = runSlideStrategy(initState, 'nearest');
+  if (greedy.solved) {
+    if (greedy.ownsBuilt) initState.built.block.remove();
+    return finalize(greedy.state);
+  }
+
+  let best = greedy;
+  const deficitOf = (st) => Math.max(0, st.needH - st.availH) + (checkWidth ? Math.max(0, st.needW - maxWidth) : 0);
+  for (const dirMode of ['up', 'down']) {
+    const alt = runSlideStrategy(initState, dirMode);
+    if (alt.solved) {
+      if (best.ownsBuilt) best.state.built.block.remove();
+      if (alt.ownsBuilt) initState.built.block.remove();
+      return finalize(alt.state);
+    }
+    if (deficitOf(alt.state) < deficitOf(best.state)) {
+      if (best.ownsBuilt) best.state.built.block.remove();
+      best = alt;
+    } else if (alt.ownsBuilt) {
+      alt.state.built.block.remove();
     }
   }
-  if (fits()) return { top, bottom, availH, built: current };
 
-  // Layer 4 & 5: no more reachable blank rows on the page — tighten leading first (still 100% full
-  // math size); only downgrade to \textstyle / scale math when `allowCompact` is true (hard-failing
-  // formulas that would otherwise degrade to an underline mark).
-  if (tryVariant({ lineHeightPx: tightLineH, displayPadPx: 0 })) {
-    return { top, bottom, availH, built: current };
-  }
+  const working = best.state;
+  const cleanupAll = () => {
+    if (best.ownsBuilt) working.built.block.remove();
+    initState.built.block.remove();
+  };
+  const winWith = (solvedState) => {
+    cleanupAll();
+    return finalize(solvedState);
+  };
+
+  // Layer 4: tight leading (100% full math size).
+  const tightWin = tryVariantOn(working, { lineHeightPx: tightLineH, displayPadPx: 0 });
+  if (tightWin) return winWith(tightWin);
+
   if (!allowCompact) {
-    current.block.remove();
+    cleanupAll();
     return null;
   }
-  const hasDisplay = band.items.some((it) => it.kind === 'display');
-  if (hasDisplay && tryVariant({ compactDisplay: true, lineHeightPx: tightLineH, displayPadPx: 0 })) {
-    return { top, bottom, availH, built: current };
-  }
-  const proseRows = band.items.reduce((n, it) => n + (it.kind === 'display' ? 0 : (it.rows?.length ?? 1)), 0);
+
+  // Layer 5: scale math down while KEEPING displayMode=true first (preserves `\tag{}` and display
+  // typography), then try compactDisplay only as a last resort when displayMode still overflows.
+  const hasDisplay = working.items.some((it) => it.kind === 'display');
+  const proseRows = working.items.reduce((n, it) => n + (it.kind === 'display' ? 0 : (it.rows?.length ?? 1)), 0);
   const estProseH = proseRows * tightLineH;
-  const curMathH = Math.max(1, needH - estProseH);
-  const availMathH = availH - estProseH;
-  const estScale = availMathH > 0
-    ? Math.max(MIN_MATH_SCALE, Math.min(0.92, (availMathH / curMathH) * 0.95))
-    : MIN_MATH_SCALE;
-  if (tryVariant({ compactDisplay: hasDisplay, lineHeightPx: tightLineH, displayPadPx: 0, mathScale: estScale })) {
-    return { top, bottom, availH, built: current };
-  }
-  if (estScale > MIN_MATH_SCALE
-      && tryVariant({ compactDisplay: hasDisplay, lineHeightPx: tightLineH, displayPadPx: 0, mathScale: MIN_MATH_SCALE })) {
-    return { top, bottom, availH, built: current };
+  const curMathH = Math.max(1, working.needH - estProseH);
+  const availMathH = working.availH - estProseH;
+  const hScale = availMathH > 0 ? (availMathH / curMathH) * 0.95 : MIN_MATH_SCALE;
+  const wScale = (checkWidth && working.needW > maxWidth && working.needW > 0)
+    ? (maxWidth / working.needW) * 0.96
+    : 1;
+  const estScale = Math.max(MIN_MATH_SCALE, Math.min(0.92, hScale, wScale));
+
+  const tryScales = (compact) => {
+    if (compact) {
+      const fullCompact = tryVariantOn(working, { compactDisplay: true, lineHeightPx: tightLineH, displayPadPx: 0 });
+      if (fullCompact) return fullCompact;
+    }
+    const scaled = tryVariantOn(working, {
+      compactDisplay: compact, lineHeightPx: tightLineH, displayPadPx: 0, mathScale: estScale,
+    });
+    if (scaled) return scaled;
+    if (estScale > MIN_MATH_SCALE) {
+      const minScaled = tryVariantOn(working, {
+        compactDisplay: compact, lineHeightPx: tightLineH, displayPadPx: 0, mathScale: MIN_MATH_SCALE,
+      });
+      if (minScaled) return minScaled;
+    }
+    return null;
+  };
+
+  // Keep displayMode first; only try compactDisplay if displayMode still cannot fit.
+  const dispScaled = tryScales(false);
+  if (dispScaled) return winWith(dispScaled);
+  if (hasDisplay) {
+    const compactWin = tryScales(true);
+    if (compactWin) return winWith(compactWin);
   }
 
-  // Still overflows: never clip prose! Clean up and let caller fall back to per-formula overlay.
-  current.block.remove();
+  cleanupAll();
   return null;
 }

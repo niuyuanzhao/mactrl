@@ -618,7 +618,7 @@ class TranscriptStore:
         """Return recent assistant text turns (oldest first) from the incremental SQLite index.
 
         Catches up bounded trailing appends inline; returns None when the source is unavailable or
-        farther behind than ``max_catchup_bytes`` so callers can fall back without blocking.
+        the index cannot reach its end within the catch-up budget, so callers can fall back.
         """
         if not isinstance(session_id, str) or not session_id.strip() or limit < 1 or max_chars < 1:
             return None
@@ -645,7 +645,8 @@ class TranscriptStore:
         gap = (probe.size - int(known["offset"])) if same_file else probe.size
         if gap > max_catchup_bytes:
             return None
-        if not same_file or gap > 0:
+        caught_up = same_file and gap == 0
+        if not caught_up:
             rounds = max(2, (max(0, max_catchup_bytes) // _REFRESH_BYTES) + 2)
             previous = -1
             for _ in range(rounds):
@@ -655,9 +656,14 @@ class TranscriptStore:
                     )
                 except (OSError, ValueError):
                     return None
-                if result.next_offset >= result.incarnation[2] or result.next_offset == previous:
+                if result.next_offset >= result.incarnation[2]:
+                    caught_up = True
+                    break
+                if result.next_offset == previous:
                     break
                 previous = result.next_offset
+        if not caught_up:
+            return None
         cap = min(limit, 2000)
         rows = self._store.read(
             lambda conn: conn.execute(

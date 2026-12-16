@@ -1334,3 +1334,146 @@ def test_edge_term_math_page_cosolve_breaks_through_cached_inline_reflow_to_borr
         assert sum(b["katex"] for b in info) == 4, info
         assert any(b["dispMode"] for b in info), info
         assert all(b["errors"] == 0 and not b["hasRawDollar"] and not b["clipped"] for b in info), info
+
+
+def test_edge_term_math_systemic_hardening_real_layout_and_css(edge_workspace):
+    # Real-browser proof of the systemic invariants that fake DOM cannot verify:
+    # 1. Markdown `---` above Claude's `─── / ❯ ` input box does NOT clip formulas below it.
+    # 2. Leading ANSI-highlighted inline code does not split its paragraph or tint the block bg;
+    #    SGR 8 hidden text stays hidden; double closing punctuation `），` stays glued in .ws-math-nobr.
+    # 3. Undefined KaTeX macro (`\unknowncmd`) throws ParseError and falls back to mark (no red #cc0000 text).
+    # 4. xterm DOM-renderer `span:not(.xterm-bold)` injection cannot override `\mathbf{W}` weight 700.
+    # 5. Display formula with `\tag{7}` survives tight fitting without horizontal clipping.
+    md_source = "\n".join([
+        "- 第一行说明带行内公式（参见 $\\mathbf{W}x_1$），然后折到下一行继续写出 `foo_bar` 与 $\\mathcal{E}(x, y) \\approx 1.0$），以及隐藏词。",
+        "",
+        "---",
+        "",
+        "分割线下方公式 $\\alpha_1 + \\beta_1 = 1$ 与未定义宏 $\\unknowncmd{z}$ 同时存在。",
+        "",
+        "$$a_k = \\frac{1}{1 + \\lambda} \\tag{7}$$",
+    ])
+    with edge_workspace() as ws:
+        page = _open(ws)
+        page.set_viewport_size({"width": 1400, "height": 900})
+        page.wait_for_timeout(900)
+        page.route("**/api/term/math", lambda route: route.fulfill(
+            status=200, content_type="application/json",
+            body=json.dumps({"session": True, "sid": "hard", "stamp": "hard-1", "unchanged": False, "messages": [md_source]}),
+        ))
+        page.wait_for_timeout(900)
+
+        page.evaluate("""() => {
+            const t = window.__suiteTerms.main;
+            const cols = t.cols;
+            const hr = '  ' + '─'.repeat(Math.min(48, cols - 4));
+            const boxRule = '─'.repeat(cols);
+            const lines = [
+                '  - 第一行说明带行内公式（参见 $\\\\mathbf{W}x_1$），然后折到下一行继续写出',
+                '    \\x1b[48;2;43;45;48mfoo_bar\\x1b[0m 与 $\\\\mathcal{E}(x, y) \\\\approx 1.0$），以及\\x1b[8mSECRET\\x1b[28m隐藏词。',
+                '',
+                hr,
+                '',
+                '  分割线下方公式 $\\\\alpha_1 + \\\\beta_1 = 1$ 与未定义宏 $\\\\unknowncmd{z}$ 同时存在。',
+                '',
+                '  $$a_k = \\\\frac{1}{1 + \\\\lambda} \\\\tag{7}$$',
+                '',
+                boxRule,
+                '❯ ',
+                boxRule,
+            ];
+            t.write('\\x1b[?2026h\\x1b[?1049h\\x1b[H\\x1b[2J' + lines.join('\\r\\n') + '\\r\\n\\x1b[?2026l');
+        }""")
+
+        page.wait_for_function(
+            "() => document.querySelectorAll('.ws-math-layer .katex').length >= 4"
+            " && document.querySelectorAll('.ws-math-layer .ws-math-mark').length === 1",
+            timeout=10000,
+        )
+
+        # Simulate xterm DOM renderer's injected `span:not(.xterm-bold)` rule on the `.xterm` ancestor
+        # to prove `.ws-math-layer` CSS isolation keeps `\mathbf{W}` bold (font-weight: 700).
+        result = page.evaluate("""() => {
+            const layer = document.querySelector('.ws-math-layer');
+            const xterm = layer.closest('.xterm');
+            xterm.classList.add('xterm-dom-renderer-owner-99');
+            const st = document.createElement('style');
+            st.textContent = '.xterm-dom-renderer-owner-99 span:not(.xterm-bold) { font-weight: 400; }';
+            document.head.appendChild(st);
+            try {
+                const blocks = [...layer.querySelectorAll('.ws-math-block')];
+                const katexEls = [...layer.querySelectorAll('.katex')];
+                const marks = [...layer.querySelectorAll('.ws-math-mark')];
+                const redErrors = [...layer.querySelectorAll('[style*="#cc0000"], [style*="rgb(204, 0, 0)"], .katex-error')];
+                const mathbf = layer.querySelector('.katex .mathbf');
+                const nobrs = [...layer.querySelectorAll('.ws-math-nobr')].map((n) => n.textContent);
+                const layerText = layer.textContent || '';
+                const clippedX = blocks.some((b) => {
+                    const inner = b.querySelector('.ws-math-flow-inner');
+                    return inner && inner.scrollWidth > b.getBoundingClientRect().width + 1;
+                });
+                const clippedY = blocks.some((b) => {
+                    const inner = b.querySelector('.ws-math-flow-inner');
+                    return inner && inner.getBoundingClientRect().height > b.getBoundingClientRect().height + 1;
+                });
+                const taintedBg = blocks.some((b) => getComputedStyle(b).backgroundColor === 'rgb(43, 45, 48)');
+                return {
+                    katexCount: katexEls.length,
+                    markCount: marks.length,
+                    redErrorCount: redErrors.length,
+                    mathbfWeight: mathbf ? getComputedStyle(mathbf).fontWeight : null,
+                    hasSecret: layerText.includes('SECRET'),
+                    hasTag7: layerText.includes('(7)'),
+                    nobrs,
+                    clippedX,
+                    clippedY,
+                    taintedBg,
+                };
+            } finally {
+                st.remove();
+                xterm.classList.remove('xterm-dom-renderer-owner-99');
+            }
+        }""")
+        assert result["katexCount"] >= 4, result
+        assert result["markCount"] == 1, result
+        assert result["redErrorCount"] == 0, result
+        assert result["mathbfWeight"] in ("700", "bold"), result
+        assert result["hasSecret"] is False, result
+        assert result["hasTag7"] is True, result
+        assert any("），" in s for s in result["nobrs"]), result
+        assert result["clippedX"] is False and result["clippedY"] is False, result
+        assert result["taintedBg"] is False, result
+
+
+def test_edge_term_math_osc8_uri_change_invalidates_same_text_reflow_block(edge_workspace):
+    # Same visible text on screen, but OSC-8 hyperlink URI changes from target-a.py to target-b.py:
+    # reflowIntact must detect the URI change via rowLinkSigs and rebuild data-link immediately.
+    md_source = "打开源码详情（参见 $\\mathcal{O}_{\\text{prem}}$ 与 $\\mathcal{U}_{\\text{plan}}$）并查看说明。"
+    with edge_workspace() as ws:
+        page = _open(ws)
+        page.set_viewport_size({"width": 1400, "height": 900})
+        page.wait_for_timeout(900)
+        page.route("**/api/term/math", lambda route: route.fulfill(
+            status=200, content_type="application/json",
+            body=json.dumps({"session": True, "sid": "osc", "stamp": "osc-1", "unchanged": False, "messages": [md_source]}),
+        ))
+        page.wait_for_timeout(900)
+
+        def write_osc(uri: str):
+            page.evaluate("""(u) => {
+                const t = window.__suiteTerms.main;
+                const link = `\\x1b]8;;${u}\\x07打开源码详情\\x1b]8;;\\x07`;
+                const line = `  ${link}（参见 $\\\\mathcal{O}_{\\\\text{prem}}$ 与 $\\\\mathcal{U}_{\\\\text{plan}}$）并查看说明。`;
+                t.write('\\x1b[?2026h\\x1b[?1049h\\x1b[H\\x1b[2J' + line + '\\r\\n\\x1b[?2026l');
+            }""", uri)
+
+        write_osc("file:///tmp/target-a.py")
+        page.wait_for_function(
+            "() => document.querySelector('.ws-math-layer .ws-math-block .ws-math-link')?.getAttribute('data-link') === 'file:///tmp/target-a.py'",
+            timeout=8000,
+        )
+        write_osc("file:///tmp/target-b.py")
+        page.wait_for_function(
+            "() => document.querySelector('.ws-math-layer .ws-math-block .ws-math-link')?.getAttribute('data-link') === 'file:///tmp/target-b.py'",
+            timeout=8000,
+        )

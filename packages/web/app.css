@@ -1410,6 +1410,10 @@ body.files-left-of-term #gutter-files:is(:hover, .is-dragging),
 }
 .ws-math-inplace .katex { font-size: 1em; line-height: 1; }
 .ws-math-inplace .katex-display { margin: 0; }
+.ws-math-layer .katex span:not(.xterm-bold) { font-weight: inherit; }
+.ws-math-layer .katex span:is(.textbf, .mathbf, .boldsymbol, .mathboldfrak, .textboldfrak, .mathboldsf, .textboldsf) {
+  font-weight: 700;
+}
 .ws-math-block {
   position: absolute;
   left: 0;
@@ -1447,6 +1451,7 @@ body.files-left-of-term #gutter-files:is(:hover, .is-dragging),
   position: fixed;
   z-index: 95;
   max-width: min(80vw, 640px);
+  max-height: min(70vh, 480px);
   padding: 8px 10px;
   display: flex;
   flex-direction: column;
@@ -1458,8 +1463,9 @@ body.files-left-of-term #gutter-files:is(:hover, .is-dragging),
   border-radius: var(--ctl-md-r);
   box-shadow: 0 2px 10px var(--scrim);
 }
-.ws-math-pop-render { overflow-x: auto; max-width: 100%; }
+.ws-math-pop-render { overflow: auto; max-width: 100%; min-height: 0; flex: 1 1 auto; }
 .ws-math-pop-copy {
+  flex: 0 0 auto;
   min-height: var(--ctl-sm-h, 26px);
   padding: 2px 8px;
   border: 0;

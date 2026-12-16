@@ -155,6 +155,28 @@ def test_store_fts_pagination_and_replacement_invalidate_both_views(tmp_path, st
     assert [turn.turn_id for turn in store.search_turns("session", "quadratic")] == ["d"]
 
 
+@pytest.mark.parametrize("stalled", [True, False], ids=["stalled", "rounds-exhausted"])
+def test_recent_assistant_texts_requires_complete_catchup(tmp_path, store, monkeypatch, stalled):
+    source = tmp_path / "session.jsonl"
+    source.write_bytes(_line("a", "indexed", role="assistant"))
+    store.index_session("session", source)
+    assert store.recent_assistant_texts("session", path=source) == ["indexed"]
+
+    appended = b"".join(_line(label, label, role="assistant") for label in "bcd")
+    if stalled:
+        appended = appended[:-1]  # An incomplete final record leaves the offset short of EOF.
+    else:
+        monkeypatch.setattr("mptranscripts.store._REFRESH_RECORDS", 1)  # Only two pages fit the round budget.
+    with source.open("ab") as handle:
+        handle.write(appended)
+
+    assert store.recent_assistant_texts("session", path=source, max_catchup_bytes=len(appended)) is None
+    if stalled:
+        with source.open("ab") as handle:
+            handle.write(b"\n")
+    assert store.recent_assistant_texts("session", path=source) == ["indexed", "b", "c", "d"]
+
+
 def test_index_builds_from_start_in_bounded_pages_without_losing_old_turns(tmp_path, store):
     source = tmp_path / "session.jsonl"
     records = [_line(str(i), "searchable") for i in range(10)]

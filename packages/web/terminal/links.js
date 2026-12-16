@@ -101,6 +101,36 @@ export async function openTerminalLink(uri, { api, onOpenPreview, notify = () =>
 }
 
 /**
+ * Query xterm's registered link providers for 1-based buffer row `y1`, resolving intersections
+ * through xterm's own linkifier priority order. Shared by terminal pointer hit-testing and
+ * reflowed math blocks so both layers see identical link targets and precedence.
+ */
+export function resolveTerminalRowLinks(term, y1) {
+  const service = term?._core?._linkProviderService;
+  if (!service || !Array.isArray(service.linkProviders)) return [];
+  const replies = new Map();
+  service.linkProviders.forEach((provider, index) => {
+    try {
+      provider.provideLinks(y1, (links) => {
+        replies.set(index, Array.isArray(links) ? links.map((link) => ({ link })) : undefined);
+      });
+    } catch {
+      replies.set(index, undefined);
+    }
+  });
+  try {
+    term._core.linkifier?._removeIntersectingLinks?.(y1, replies);
+  } catch {}
+  const out = [];
+  for (const links of replies.values()) {
+    for (const entry of links || []) {
+      if (entry?.link) out.push(entry.link);
+    }
+  }
+  return out;
+}
+
+/**
  * Capture link gestures on an xterm instance. `open(text)` receives the provider link text.
  * `selecting()` reports an active touch selection (links are inert while selecting).
  */
@@ -150,18 +180,8 @@ export function attachTerminalLinks({
     }
     const p = cell(x, y);
     if (!p) return null;
-    const replies = new Map();
-    service.linkProviders.forEach((provider, index) => {
-      provider.provideLinks(p.y, (links) => {
-        replies.set(index, links && links.map((link) => ({ link })));
-      });
-    });
-    term._core.linkifier._removeIntersectingLinks(p.y, replies);
-    for (const links of replies.values()) {
-      const found = (links || []).find(({ link }) => contains(link.range, p));
-      if (found) return { text: found.link.text, range: found.link.range, cell: p };
-    }
-    return null;
+    const found = resolveTerminalRowLinks(term, p.y).find((link) => contains(link.range, p));
+    return found ? { text: found.text, range: found.range, cell: p } : null;
   }
   const same = (a, b) => a && b && a.text === b.text && JSON.stringify(a.range) === JSON.stringify(b.range);
   const stop = (e) => { e.preventDefault(); e.stopImmediatePropagation(); };

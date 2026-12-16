@@ -106,6 +106,21 @@ const LETTER_RE = /\p{L}/gu;
 const INLINE_CODE_RE = /(`+)[^\n]*?\1/g;
 const TABLE_ROW_RE = /^\s*\|.*\|\s*$/;
 const TABLE_RULE_RE = /^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)*\|?\s*$/;
+const CURRENCY_START_RE = /^\d+(?:,\d{3})*(?:\.\d+)?(?:\s*[kKmMbB])?(?:[\s,.;:!?(\[]|$)/;
+const NUMBERS_RE = /^\d+(?:\.\d+)?(?:\s*,\s*\d+(?:\.\d+)?)*$/;
+const MATH_STRUCTURE_RE = /[\\^_{}=+\-*/<>|≈≠≤≥∑∫∏]/;
+const UNESCAPED_TICK_RE = /(?<!\\)(?:\\\\)*`/;
+
+// Keep offsets stable. Apply the same mask to a formula key, which can contain escaped punctuation.
+function maskEscapedDelimiters(src) {
+  let masked = '';
+  let slashes = 0;
+  for (const ch of src) {
+    masked += slashes % 2 && /[\\$[(]/.test(ch) ? ' ' : ch;
+    slashes = ch === '\\' ? slashes + 1 : 0;
+  }
+  return masked;
+}
 
 /** Formula extraction over a pluggable markdown-it factory and KaTeX splitter. */
 export function createMathExtractor({ markdownIt, mathSplit }) {
@@ -126,6 +141,8 @@ export function createMathExtractor({ markdownIt, mathSplit }) {
       const body = first.data;
       const after = src[pos + first.rawData.length] || '';
       if (!body || /^\s|\s$/.test(body) || (/\d/.test(after) && (/\s/.test(body) || !body.includes('\\')))) return null;
+      if (body.includes('\n\n') || UNESCAPED_TICK_RE.test(body)) return null;
+      if (CURRENCY_START_RE.test(body) && !NUMBERS_RE.test(body) && !MATH_STRUCTURE_RE.test(body)) return null;
     }
     return { tex: first.data, source: first.rawData, display: first.display };
   }
@@ -222,13 +239,21 @@ export function createMathExtractor({ markdownIt, mathSplit }) {
     for (const m of src.matchAll(INLINE_CODE_RE)) {
       if (!skip[m.index]) skip.fill(1, m.index, m.index + m[0].length);
     }
+    const escaped = maskEscapedDelimiters(src);
     let masked = '';
-    for (let i = 0; i < src.length; i++) masked += skip[i] && src[i] !== '\n' ? ' ' : src[i];
+    for (let i = 0; i < src.length; i++) masked += skip[i] && src[i] !== '\n' ? ' ' : escaped[i];
     let cursor = 0;
     const contexts = keyed.map((k) => {
-      const at = masked.indexOf(k.it.source, cursor);
+      const { source } = k.it;
+      const needle = maskEscapedDelimiters(source);
+      const singleDollar = source.startsWith('$') && !source.startsWith('$$');
+      let at = masked.indexOf(needle, cursor);
+      while (at >= 0 && (!src.startsWith(source, at)
+          || (singleDollar && (masked[at - 1] === '$' || masked[at + needle.length] === '$')))) {
+        at = masked.indexOf(needle, at + 1);
+      }
       if (at < 0) return null;
-      cursor = at + k.it.source.length;
+      cursor = at + needle.length;
       skip.fill(2, at, cursor);
       return tableCellContext(src, at, cursor) ?? { before: contextBefore(src, at), after: contextAfter(src, cursor) };
     });
@@ -243,11 +268,15 @@ export function createMathExtractor({ markdownIt, mathSplit }) {
       }
       piece = '';
     };
-    for (let i = 0; i < src.length; i++) {
-      if (skip[i] || src[i] === '\n') flush();
-      else piece += src[i];
+    for (const line of src.matchAll(/[^\n]+/g)) {
+      const tableRow = TABLE_ROW_RE.test(line[0]);
+      const end = line.index + line[0].length;
+      for (let i = line.index; i < end; i++) {
+        if (skip[i] || (tableRow && src[i] === '|')) flush();
+        else piece += src[i];
+      }
+      flush();
     }
-    flush();
     return { contexts, chunks };
   }
 
@@ -316,9 +345,18 @@ export function createMathExtractor({ markdownIt, mathSplit }) {
     };
   }
 
-  /** True when the message is visibly on the screen: one long formula key or one prose line matches. */
-  function messageShown(entry, hay) {
-    if (entry.keyed.some((k) => k.key.length >= 8 && hay.includes(k.key))) return true;
+  /** True when one long formula key or one prose line is visible. */
+  function messageShown(entry, hay, looseHay, tableHay) {
+    const looseScreen = renderedForm(looseHay);
+    const looseTable = emphasisFree(renderedForm(tableHay));
+    for (const { key } of entry.keyed) {
+      if (key.length < 8) continue;
+      if (hay.includes(key) || tableHay.includes(key)) return true;
+      const loose = contextForm(key);
+      if (loose && looseScreen.includes(loose)) return true;
+      const tableKey = emphasisFree(renderedForm(key));
+      if (tableKey && looseTable.includes(tableKey)) return true;
+    }
     return entry.prose().some((k) => hay.includes(k));
   }
 
@@ -326,11 +364,11 @@ export function createMathExtractor({ markdownIt, mathSplit }) {
    * Stricter proof for drawing over the screen: a piece of the message's own prose is visible
    * (`looseHay` is the screen without emphasis marks, ticks, pipes or bullets). A formula key alone
    * is not enough, since the same TeX shows up in diffs, files and the input line. Messages without
-   * prose fall back to messageShown.
+   * prose chunks fall back to messageShown, including wrapped table formulas.
    */
-  function messageOnScreen(entry, hay, looseHay) {
+  function messageOnScreen(entry, hay, looseHay = '', tableHay = '') {
     const chunks = entry.chunks();
-    if (!chunks.length) return messageShown(entry, hay);
+    if (!chunks.length) return messageShown(entry, hay, looseHay, tableHay);
     return chunks.some((c) => looseHay.includes(c));
   }
 

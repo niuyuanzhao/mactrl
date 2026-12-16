@@ -64,6 +64,11 @@ class TmuxMenuHandler(_OpsHandler):
         self._reply(await self._run(self.ops.open_menu))
 
 
+class TmuxCompactHandler(_OpsHandler):
+    async def post(self) -> None:
+        self._reply(await self._run(self.ops.compact_windows))
+
+
 class SessionsListHandler(_OpsHandler):
     async def get(self) -> None:
         try:
@@ -213,6 +218,7 @@ def terminal_routes() -> list[tuple]:
         (r"/api/tmux/windows/?", TmuxWindowsHandler),
         (r"/api/tmux/select/?", TmuxSelectHandler),
         (r"/api/tmux/menu/?", TmuxMenuHandler),
+        (r"/api/tmux/compact/?", TmuxCompactHandler),
         (r"/api/sessions/?", SessionsListHandler),
         (r"/api/sessions/new/?", SessionNewHandler),
         (r"/api/sessions/reattach/?", SessionReattachHandler),

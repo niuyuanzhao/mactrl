@@ -303,6 +303,11 @@ def open_direct(ctx: SelectContext, agent: str, directory: str, sid: str = "") -
     return True
 
 
+def compact_windows(ctx: SelectContext) -> bool:
+    """Renumber all windows in the code session sequentially from base-index (tmux move-window -r)."""
+    return ctx.tmux.ok("move-window", "-r", "-t", f"={ctx.session}")
+
+
 def kill_window(ctx: SelectContext, target: str) -> bool:
     """Close one work window by index, refusing launcher and legacy menu windows."""
     if not valid_window_index(target):
@@ -384,7 +389,7 @@ def open_popup(
 
 
 def run_action(ctx: SelectContext, args: Sequence[str], *, env: Mapping[str, str] | None = None) -> int:
-    """Execute `--action <win|new|resume|tool|shell|killwin|detach> ...` with legacy exit codes."""
+    """Execute `--action <win|new|resume|tool|direct|shell|killwin|compact|detach> ...` with legacy exit codes."""
     source = os.environ if env is None else env
     client = source.get("CLAUDE_SELECT_CLIENT", "")
     pane = source.get("TMUX_PANE", "")
@@ -409,6 +414,8 @@ def run_action(ctx: SelectContext, args: Sequence[str], *, env: Mapping[str, str
         return open_shell(ctx, client, env=source)
     if verb == "killwin":
         return 0 if kill_window(ctx, first) else 1
+    if verb == "compact":
+        return 0 if compact_windows(ctx) else 1
     if verb == "detach":
         return 0 if ctx.tmux.ok("detach-client") else 1
     return 2

@@ -754,6 +754,95 @@ def test_tmux_ops_legacy_shapes_sessions_and_reattach_without_duplicates(tmp_pat
     assert ops.start_session('bad"name') == (400, {"ok": False, "why": "unsafe_project"})
 
 
+def test_list_sessions_pins_open_windows_by_index_highlights_active_and_matches_older_open_sid(tmp_path: Path) -> None:
+    config = _make_config(tmp_path, claude_select=sys.executable, use_tmux=True)
+    sessions_root = tmp_path / "projects"
+
+    def _mk_proj(rel: str, entries: list[tuple[str, str, int]]) -> Path:
+        p = config.docs_root / rel
+        p.mkdir(parents=True, exist_ok=True)
+        store = sessions_root / mangle_project_dir(str(p.resolve()))
+        store.mkdir(parents=True, exist_ok=True)
+        for sid, title, mtime in entries:
+            f = store / f"{sid}.jsonl"
+            f.write_text(
+                json.dumps({"type": "user", "cwd": str(p.resolve())}) + "\n"
+                + json.dumps({"type": "custom-title", "customTitle": title}) + "\n",
+                encoding="utf-8",
+            )
+            os.utime(f, (mtime, mtime))
+        return p.resolve()
+
+    sid_a = "11111111-1111-4111-8111-111111111111"
+    sid_b_open = "22222222-2222-4222-8222-222222222222"
+    sid_b_newer_closed = "22222222-2222-4222-8222-222222222223"
+    sid_c = "33333333-3333-4333-8333-333333333333"
+    sid_d = "44444444-4444-4444-8444-444444444444"
+
+    now = int(time.time())
+    p_a = _mk_proj("ProjA", [(sid_a, "Win 4 older open", now - 9000)])
+    p_b = _mk_proj("ProjB", [
+        (sid_b_open, "Win 1 open older sid", now - 5000),
+        (sid_b_newer_closed, "Closed newer sid in ProjB", now - 10),
+    ])
+    _mk_proj("ProjClosedNewest", [(sid_c, "Closed newest", now - 5)])
+    _mk_proj("ProjClosedMid", [(sid_d, "Closed mid", now - 100)])
+    p_fresh = config.docs_root / "ProjFreshNoJsonl"
+    p_fresh.mkdir(parents=True)
+    p_fresh_real = p_fresh.resolve()
+
+    active_win = {"idx": 4}
+
+    def runner(argv):
+        cmd = list(argv)
+        if "list-windows" in cmd:
+            a1 = "1" if active_win["idx"] == 1 else "0"
+            a2 = "1" if active_win["idx"] == 2 else "0"
+            a4 = "1" if active_win["idx"] == 4 else "0"
+            rows = "\n".join([
+                "0\t\t\t0\tmenu\t1",
+                f"4\t{sid_a}\t{p_a}\t{a4}\twin4\t",
+                f"1\t{sid_b_open}\t{p_b}\t{a1}\twin1\t",
+                f"2\t\t{p_fresh_real}\t{a2}\tfresh-shell\t",
+            ]) + "\n"
+            return _proc_ok(cmd, rows.encode("utf-8"))
+        return _proc_ok(cmd)
+
+    ops = TmuxWorkspaceOps(config, TerminalService(config), runner=runner, sessions_root=sessions_root)
+    rows = ops.list_sessions()["projects"]
+    # Open windows pinned first in fixed ascending window-index order (#1, #2, #4), then closed by mtime desc!
+    assert [r["rel"] for r in rows] == ["ProjB", "ProjFreshNoJsonl", "ProjA", "ProjClosedNewest", "ProjClosedMid"]
+    assert [r.get("win") for r in rows] == [1, 2, 4, None, None]
+    assert [r.get("active") for r in rows] == [None, None, True, None, None]
+    # ProjB must reflect the live open session sid_b_open (not the newer closed sid_b_newer_closed).
+    assert rows[0]["sid"] == sid_b_open and rows[0]["title"] == "Win 1 open older sid"
+    # Fresh window without transcript still surfaces with its window index and empty sid.
+    assert rows[1]["sid"] == "" and rows[1]["title"] == "fresh-shell"
+
+    # Switching active window to #1 highlights ProjB WITHOUT reordering the fixed #1, #2, #4 slots.
+    active_win["idx"] = 1
+    rows2 = ops.list_sessions()["projects"]
+    assert [r["rel"] for r in rows2] == ["ProjB", "ProjFreshNoJsonl", "ProjA", "ProjClosedNewest", "ProjClosedMid"]
+    assert [r.get("active") for r in rows2] == [True, None, None, None, None]
+
+
+def test_tmux_compact_windows_runs_move_window_r(tmp_path: Path) -> None:
+    seen: list[list[str]] = []
+
+    def runner(argv):
+        cmd = list(argv)
+        seen.append(cmd)
+        return _proc_ok(cmd)
+
+    disabled = TmuxWorkspaceOps(_make_config(tmp_path, use_tmux=False), TerminalService(_make_config(tmp_path, use_tmux=False)), runner=runner)
+    assert disabled.compact_windows() == (200, {"ok": False, "why": "tmux disabled"})
+
+    config = _make_config(tmp_path, use_tmux=True)
+    ops = TmuxWorkspaceOps(config, TerminalService(config), runner=runner)
+    assert ops.compact_windows() == (200, {"ok": True})
+    assert seen[-1][-4:] == ["move-window", "-r", "-t", "=code"]
+
+
 def test_list_windows_derives_client_modes(tmp_path: Path) -> None:
     config = _make_config(tmp_path, claude_select=sys.executable, use_tmux=True)
     lines = "\n".join([

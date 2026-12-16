@@ -590,3 +590,139 @@ def test_edge_icloud_placeholder_shows_loading_and_rechecks_real_directory(edge_
         _preview(page, name, "provider completed fixture contents")
         expect(icon).to_have_text("📄")
         expect(status).to_be_hidden()
+
+
+def test_edge_recent_sessions_pins_open_windows_by_index_and_highlights_active(edge_workspace):
+    from playwright.sync_api import expect
+
+    with edge_workspace(use_tmux=True) as ws:
+        launcher = _private_session_launcher(ws)
+        newest_closed = ws.docs / "newest_closed"
+        open_low = ws.docs / "open_low"
+        open_high = ws.docs / "open_high"
+        for folder in (newest_closed, open_low, open_high):
+            folder.mkdir()
+        now = int(time.time())
+        sid_closed = "12345678-9abc-4def-8abc-123456789001"
+        sid_low = "12345678-9abc-4def-8abc-123456789002"
+        sid_high = "12345678-9abc-4def-8abc-123456789003"
+        _transcript(ws, newest_closed, sid_closed, "Closed newest session", now - 20)
+        _transcript(ws, open_low, sid_low, "Older open session low", now - 3600)
+        _transcript(ws, open_high, sid_high, "Older open session high", now - 1800)
+
+        page = ws.open_page()
+        expect_terminal_connected(page)
+        ws.tmux("set-environment", "-g", "CLAUDE_SELECT_SUPERVISOR", shlex.quote(str(launcher)))
+        sessions = page.locator("[data-role='sessions-list']")
+        expect(sessions.locator(".ws-sessions-item")).to_have_count(3, timeout=10000)
+        # Before opening any tmux window, order is mtime desc: newest_closed -> open_high -> open_low.
+        expect(sessions.locator(".ws-sessions-item").nth(0)).to_have_attribute("data-rel", "newest_closed")
+
+        # Open `open_low`, then `open_high` (note: killing the initial launcher frees slot #1).
+        with page.expect_response(lambda res: _path(res, "/api/sessions/reattach")) as r_low:
+            sessions.locator("[data-rel='open_low'] [data-action='session-attach']").click()
+        low_i = r_low.value.json()["i"]
+        with page.expect_response(lambda res: _path(res, "/api/sessions/reattach")) as r_high:
+            sessions.locator("[data-rel='open_high'] [data-action='session-attach']").click()
+        high_i = r_high.value.json()["i"]
+        assert low_i != high_i
+        ordered_open = sorted([(low_i, "open_low"), (high_i, "open_high")], key=lambda pair: pair[0])
+
+        # Both open sessions are pinned ahead of `newest_closed` in fixed ascending window-index order!
+        expect(sessions.locator(".ws-sessions-item").nth(0)).to_have_attribute("data-rel", ordered_open[0][1], timeout=10000)
+        expect(sessions.locator(".ws-sessions-item").nth(1)).to_have_attribute("data-rel", ordered_open[1][1])
+        expect(sessions.locator(".ws-sessions-item").nth(2)).to_have_attribute("data-rel", "newest_closed")
+        row_low = sessions.locator("[data-rel='open_low']")
+        row_high = sessions.locator("[data-rel='open_high']")
+        row_closed = sessions.locator("[data-rel='newest_closed']")
+        expect(row_high).to_have_class(re.compile(r"\bis-open\b"))
+        expect(row_high).to_have_class(re.compile(r"\bis-active\b"))
+        expect(row_low).to_have_class(re.compile(r"\bis-open\b"))
+        expect(row_low).not_to_have_class(re.compile(r"\bis-active\b"))
+        expect(row_closed).not_to_have_class(re.compile(r"\bis-open\b"))
+
+        # Switching active window to `low_i` moves the active highlight to `open_low` WITHOUT reordering!
+        with page.expect_response(lambda res: _path(res, "/api/sessions/reattach")) as sw:
+            row_low.locator("[data-action='session-attach']").click()
+        assert sw.value.json() == {"ok": True, "mode": "switched", "i": low_i}
+        expect(sessions.locator(".ws-sessions-item").nth(0)).to_have_attribute("data-rel", ordered_open[0][1])
+        expect(sessions.locator(".ws-sessions-item").nth(1)).to_have_attribute("data-rel", ordered_open[1][1])
+        expect(row_low).to_have_class(re.compile(r"\bis-active\b"))
+        expect(row_high).not_to_have_class(re.compile(r"\bis-active\b"))
+
+
+def test_edge_desktop_notifications_fallback_to_live_sse_and_receive_bell(edge_workspace):
+    import urllib.request
+    from playwright.sync_api import expect
+
+    with edge_workspace(enable=("notifications",)) as ws:
+        page = ws.open_page(path=None)
+        page.add_init_script("""(() => {
+            window.__shownNotifications = [];
+            function RecordedNotification(title, options = {}) {
+                window.__shownNotifications.push({ title, options });
+                this.title = title;
+                this.options = options;
+                this.close = () => {};
+            }
+            Object.defineProperty(RecordedNotification, 'permission', { get: () => 'granted' });
+            RecordedNotification.requestPermission = async () => 'granted';
+            window.Notification = RecordedNotification;
+            try { delete window.PushManager; } catch { Object.defineProperty(window, 'PushManager', { value: undefined }); }
+        })();""")
+        page.goto(ws.url + "/", wait_until="domcontentloaded")
+        expect_terminal_connected(page)
+        btn = page.locator("#push-toggle")
+        expect(btn).to_be_visible(timeout=10000)
+        expect(btn).to_have_text("🔕")
+
+        with page.expect_response(lambda res: _path(res, "/api/push/test") and res.request.method == "POST") as tested:
+            btn.click()
+        assert tested.value.ok and tested.value.json()["mode"] == "live" and tested.value.json()["ok"] is True
+        expect(btn).to_have_text("🔔")
+        expect(btn).to_have_attribute("data-notify-mode", "live")
+        page.wait_for_function("() => window.__shownNotifications.length >= 1", timeout=5000)
+        first_notice = page.evaluate("() => window.__shownNotifications[0]")
+        assert first_notice["title"]
+
+        req = urllib.request.Request(f"{ws.url}/api/push/bell?p=/work/edge-desktop&w=win-e", method="POST", data=b"")
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            assert resp.status == 200
+        page.wait_for_function("() => window.__shownNotifications.length >= 2", timeout=5000)
+        bell_notice = page.evaluate("() => window.__shownNotifications[1]")
+        assert "edge-desktop" in bell_notice["title"] or "edge-desktop" in str(bell_notice["options"])
+
+        btn.click()
+        expect(btn).to_have_text("🔕")
+
+
+def test_edge_winstrip_compact_button_appears_on_gap_and_renumbers_live_tmux(edge_workspace):
+    from playwright.sync_api import expect
+
+    with edge_workspace(use_tmux=True) as ws:
+        p1, p2, p4 = ws.docs / "proj1", ws.docs / "proj2", ws.docs / "proj4"
+        for p in (p1, p2, p4):
+            p.mkdir()
+        page = ws.open_page()
+        expect_terminal_connected(page)
+        ws.tmux("set", "-g", "base-index", "1")
+        ws.tmux("new-window", "-d", "-t", "=code:2", "-n", "win-two", "/bin/sh")
+        ws.tmux("new-window", "-d", "-t", "=code:4", "-n", "win-four", "/bin/sh")
+        ws.tmux("set-option", "-w", "-t", "=code:1", "@proj", str(p1))
+        ws.tmux("set-option", "-w", "-t", "=code:2", "@proj", str(p2))
+        ws.tmux("set-option", "-w", "-t", "=code:4", "@proj", str(p4))
+
+        page.reload(wait_until="domcontentloaded")
+        expect_terminal_connected(page)
+        # In default 3-column desktop view, the Recent Sessions header shows the compact button cleanly.
+        sessions_compact = page.locator(".ws-sessions-hd [data-action='tmux-compact']")
+        expect(sessions_compact).to_be_visible(timeout=10000)
+
+        with page.expect_response(lambda res: _path(res, "/api/tmux/compact") and res.request.method == "POST") as compacted:
+            sessions_compact.click()
+        assert compacted.value.ok and compacted.value.json() == {"ok": True}
+
+        # After compaction, tmux indices are strictly sequential 1, 2, 3 and the compact button hides.
+        expect(sessions_compact).to_be_hidden(timeout=10000)
+        after = [line.strip() for line in ws.tmux("list-windows", "-t", "=code", "-F", "#{window_index}").stdout.splitlines() if line.strip()]
+        assert after == ["1", "2", "3"]

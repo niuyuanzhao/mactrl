@@ -470,6 +470,102 @@ def test_finding10_bell_tuple_keys_make_ask_collision_impossible_and_strip_contr
     asyncio.run(run())
 
 
+def test_live_events_sse_delivers_test_and_bell_without_webpush_subscriptions(tmp_path: Path) -> None:
+    """/api/push/events requires auth, emits watch_sync, and streams live test/bell notifications even with 0 Web Push subs."""
+    from mpcore.watch import SseParser
+
+    now = [5_000.0]
+    sent: list[tuple[str, dict[str, Any]]] = []
+    router = _make_router(tmp_path, sent, clock=lambda: now[0])
+    bundle = NotificationsBundle(router, vapid_public_key=_VAPID_PUB, sessions_root=tmp_path / "sessions", clock=lambda: now[0])
+
+    async def run() -> None:
+        async with _serve_notifications(tmp_path, bundle, require_password=True) as (http, base, _):
+            # Unauthenticated SSE fails closed with 401.
+            unauth = await http.fetch(base + "/api/push/events", headers=_FETCH, raise_error=False)
+            assert unauth.code == 401
+
+            auth = await _login_headers(http, base)
+            bad = await http.fetch(base + "/api/push/events?after=nope", headers=auth, raise_error=False)
+            assert bad.code == 400
+
+            # With zero live listeners, live test reports no_targets.
+            empty_test = await http.fetch(
+                base + "/api/push/test",
+                method="POST",
+                body=json.dumps({"mode": "live"}).encode(),
+                headers=auth,
+                raise_error=False,
+            )
+            assert empty_test.code == 200
+            assert json.loads(empty_test.body)["status"] == "no_targets"
+
+            parser = SseParser()
+            received: list[tuple[str | None, dict[str, Any]]] = []
+            got_sync = asyncio.Event()
+            got_bell = asyncio.Event()
+
+            def on_chunk(chunk: bytes) -> None:
+                for ev in parser.feed(chunk):
+                    data = json.loads(ev.data)
+                    received.append((ev.event, data))
+                    if ev.event == "watch_sync":
+                        got_sync.set()
+                    if data.get("source") == "bell":
+                        got_bell.set()
+
+            stream_task = http.fetch(
+                base + "/api/push/events",
+                headers={k: v for k, v in auth.items() if k != "Content-Type"},
+                streaming_callback=on_chunk,
+                request_timeout=10.0,
+                raise_error=False,
+            )
+            try:
+                await asyncio.wait_for(got_sync.wait(), timeout=3.0)
+                assert bundle.live_subscriber_count() == 1
+                assert bundle.live_subscriber_count("local") == 1
+
+                # Live test dispatches over SSE without touching Web Push.
+                live_test = await http.fetch(
+                    base + "/api/push/test",
+                    method="POST",
+                    body=json.dumps({"mode": "live", "title": "Desktop Test", "body": "Hello desktop"}).encode(),
+                    headers=auth,
+                    raise_error=False,
+                )
+                assert live_test.code == 200
+                live_body = json.loads(live_test.body)
+                assert live_body["ok"] is True and live_body["sent"] == 1 and live_body["mode"] == "live"
+                assert sent == []
+
+                # All-mode test also succeeds via live listeners even with 0 Web Push subs.
+                all_test = await http.fetch(
+                    base + "/api/push/test",
+                    method="POST",
+                    body=json.dumps({"mode": "all", "title": "All Test", "body": "Hello all"}).encode(),
+                    headers=auth,
+                    raise_error=False,
+                )
+                assert all_test.code == 200
+                all_body = json.loads(all_test.body)
+                assert all_body["ok"] is True and all_body["live_sent"] == 1 and all_body["status"] == "dispatched"
+
+                # Loopback bell delivers to SSE even when router has 0 Web Push subscriptions.
+                bell = await http.fetch(base + "/api/push/bell?p=/work/desktop-proj&w=win-d&s=sid-d", method="POST", body=b"", raise_error=False)
+                assert bell.code == 200
+                await asyncio.wait_for(got_bell.wait(), timeout=3.0)
+                msgs = [data for ev, data in received if ev == "message"]
+                assert any(m["type"] == "notification" and m["title"] == "Desktop Test" and m["source"] == "test" for m in msgs)
+                assert any(m["type"] == "notification" and m["source"] == "bell" and m["proj"] == "/work/desktop-proj" for m in msgs)
+            finally:
+                bundle.close()
+                await asyncio.wait_for(stream_task, timeout=3.0)
+            assert bundle.live_subscriber_count() == 0
+
+    asyncio.run(run())
+
+
 def test_bell_accepts_tmux_alert_bell_curl_form_body(tmp_path: Path) -> None:
     """Contract: tmux alert-bell posts `curl --data-urlencode w=.. p=.. s=..` as a form body with no Origin."""
     now = [5_000.0]

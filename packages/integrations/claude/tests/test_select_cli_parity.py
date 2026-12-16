@@ -495,6 +495,28 @@ def test_web_panel_fails_closed_before_any_request(tmp_path, panel_key):
     assert web_panel(ctx, "open", "/dev/ttys009", opener=opener) and len(sent) == 1
 
 
+def test_compact_cli_and_action_call_tmux_move_window_r(tmp_path):
+    from mpclaude.select_cli import main as cli_main
+    from mpclaude.select_ops import run_action
+
+    calls: list[list[str]] = []
+
+    def fake_run(argv, **kwargs):
+        calls.append(list(argv))
+        return ProcessResult(argv=list(argv), returncode=0, stdout=b"", stderr=b"", timed_out=False, duration_ms=1.0)
+
+    ctx = SelectContext.from_env({"HOME": str(tmp_path)}, runner=fake_run)
+    assert run_action(ctx, ["compact"]) == 0
+    assert Path(calls[-1][0]).name == "tmux"
+    assert calls[-1][1:] == ["-L", "claude", "move-window", "-r", "-t", "=code"]
+
+    calls.clear()
+    rc = cli_main(["--compact"], env={"HOME": str(tmp_path)}, runner=fake_run)
+    assert rc == 0
+    assert Path(calls[-1][0]).name == "tmux"
+    assert calls[-1][1:] == ["-L", "claude", "move-window", "-r", "-t", "=code"]
+
+
 def test_web_panel_client_drives_real_workspace_panel_endpoint(tmp_path, panel_key):
     """The real claude-select client signs; the real workspace handler verifies and pushes to the page."""
     import asyncio

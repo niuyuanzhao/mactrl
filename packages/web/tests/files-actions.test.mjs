@@ -157,6 +157,40 @@ test('sessions list renders projects, rebuilds only on change, reattaches with l
   assert.equal(timers.pendingCount, 0);
 });
 
+test('sessions list highlights active open row and switches live windows without sid via tmux/select', async () => {
+  const doc = createFakeDocument();
+  const host = doc.createElement('div');
+  const timers = createFakeTimers();
+  const projects = [
+    { rel: 'proj/open1', name: 'open1', mtime: 800, sid: '', win: 1, active: true, title: 'Fresh window' },
+    { rel: 'proj/open4', name: 'open4', mtime: 700, sid: 'sid4', win: 4, title: 'Background window' },
+    { rel: 'proj/closed', name: 'closed', mtime: 999, sid: 'sidc' },
+  ];
+  const posts = [];
+  const api = {
+    async getJson() { return { ok: true, status: 200, data: { projects } }; },
+    async postJson(path, body) { posts.push([path, body]); return { ok: true, status: 200, data: { ok: true } }; },
+  };
+  const list = mountSessionsList({
+    container: host, document: doc, api,
+    setRepeat: timers.setInterval, clearRepeat: timers.clearInterval, now: () => 1_000_000,
+  });
+  await list.refresh();
+  const items = host.querySelectorAll('.ws-sessions-item');
+  assert.equal(items.length, 3);
+  assert.equal(items[0].classList.contains('is-open'), true);
+  assert.equal(items[0].classList.contains('is-active'), true);
+  assert.equal(items[0].getAttribute('aria-current'), 'true');
+  assert.equal(items[0].querySelector('[data-action="session-attach"]').classList.contains('is-active'), true);
+  assert.equal(items[1].classList.contains('is-open'), true);
+  assert.equal(items[1].classList.contains('is-active'), false);
+  assert.equal(items[2].classList.contains('is-open'), false);
+  items[0].querySelector('[data-action="session-attach"]').dispatch('click', { stopPropagation() {} });
+  await tick();
+  assert.deepEqual(posts, [['/api/tmux/select', { i: 1 }]]);
+  list.dispose();
+});
+
 test('reattach failures surface the server reason and relative time formats', async () => {
   const res = await reattachSession({ postJson: async () => ({ ok: true, status: 200, data: { ok: false, why: 'tmux not running' } }) }, { rel: 'a', sid: 's', name: 'a' });
   assert.deepEqual(res, { ok: false, message: '未能接入终端：tmux not running' });

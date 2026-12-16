@@ -81,6 +81,7 @@ def compose_workbench(browse_dir: str) -> ComposeResult:
                     with Horizontal(classes="pane-header"):
                         yield Static(ui("pane.running_title"), id="running-title", classes="pane-title")
                         yield Static(ui("pane.running_hint"), id="running-hint", classes="pane-meta")
+                        yield Button(ui("button.compact_windows"), id="btn-compact", classes="hidden")
                     yield ActionListView(id="running-list")
                 with Vertical(id="tools-pane", classes="pane"):
                     with Horizontal(classes="pane-header"):

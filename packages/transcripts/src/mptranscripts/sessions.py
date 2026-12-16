@@ -287,10 +287,37 @@ class SessionLocator:
         return entries[: max(1, limit)]
 
     def list_sessions(self, limit: int = 60) -> list[dict[str, Any]]:
-        """List recent sessions newest first with title, project cwd and live status (legacy shape)."""
+        """List recent sessions with live sessions pinned first, then newest first (legacy shape)."""
+        cap = max(1, min(limit, 200))
         live = self.live_sessions_map()
+        candidates = self.iter_session_files(max(cap, 200) if live else cap)
+        seen_sids: set[str] = set()
+        selected: list[tuple[float, str, Path, int]] = []
+        offline_count = 0
+        for item in candidates:
+            _, sid, _, _ = item
+            if sid in live:
+                seen_sids.add(sid)
+                selected.append(item)
+            elif offline_count < cap:
+                seen_sids.add(sid)
+                selected.append(item)
+                offline_count += 1
+        # Ensure live sessions older than the top 200 files are still surfaced.
+        for sid in live:
+            if sid in seen_sids:
+                continue
+            path = self.find_session_file(sid)
+            if path is None:
+                continue
+            try:
+                info = path.stat()
+            except OSError:
+                continue
+            selected.append((info.st_mtime, sid, path, info.st_size))
+            seen_sids.add(sid)
         out: list[dict[str, Any]] = []
-        for mtime, sid, path, size in self.iter_session_files(max(1, min(limit, 200))):
+        for mtime, sid, path, size in selected:
             cwd = head_cwd(path)
             if self.is_excluded_cwd(cwd):
                 continue
@@ -308,4 +335,6 @@ class SessionLocator:
                 "status": registration.get("status") or "offline",
                 "pid": registration.get("pid"),
             })
-        return out
+        out.sort(key=lambda item: (not item["live"], -(item["mtime"] or 0.0)))
+        live_count = sum(1 for item in out if item["live"])
+        return out[: max(cap, live_count)]

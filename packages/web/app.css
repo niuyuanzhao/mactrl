@@ -376,6 +376,17 @@ body.files-left-of-term #gutter-files:is(:hover, .is-dragging),
   user-select: none;
 }
 
+.ws-sessions-compact {
+  margin-left: auto;
+  padding: 0 6px;
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+.ws-sessions-compact:hover {
+  color: var(--text);
+}
+
 .ws-sessions-ic { font-size: 11px; opacity: 0.8; }
 
 #files-pane .ws-sessions-list {
@@ -395,6 +406,34 @@ body.files-left-of-term #gutter-files:is(:hover, .is-dragging),
 }
 
 .ws-sessions-item:hover { background-color: var(--menu-item-bg); }
+
+.ws-sessions-item.is-active {
+  background-color: var(--status-active-bg);
+}
+
+.ws-sessions-item.is-active:hover {
+  background-color: color-mix(in srgb, var(--status-active-bg) 82%, var(--menu-item-bg));
+}
+
+.ws-sessions-item.is-active .ws-sessions-name {
+  color: var(--status-active-fg);
+}
+
+.ws-sessions-item.is-open + .ws-sessions-item:not(.is-open) {
+  position: relative;
+  margin-top: 5px;
+}
+
+.ws-sessions-item.is-open + .ws-sessions-item:not(.is-open)::before {
+  content: '';
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  top: -3px;
+  height: 1px;
+  background-color: var(--border);
+  pointer-events: none;
+}
 
 .ws-sessions-row {
   display: flex;
@@ -442,6 +481,12 @@ body.files-left-of-term #gutter-files:is(:hover, .is-dragging),
   background-color: var(--session-live-bg);
   border-color: var(--session-live-border);
   color: var(--session-live-fg);
+}
+
+.ws-session-go.is-live.is-active {
+  background-color: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-fg);
 }
 
 .ws-session-go.is-live:hover { filter: brightness(1.15); }
@@ -748,6 +793,24 @@ body.files-left-of-term #gutter-files:is(:hover, .is-dragging),
 
 #winstrip button.wmenu:hover {
   background-color: var(--badge-menu-hover);
+}
+
+#winstrip button.ws-win-compact-btn {
+  padding: 0 7px;
+  color: var(--text-muted);
+  border-style: dashed;
+}
+
+#winstrip button.ws-win-compact-btn:hover {
+  color: var(--text);
+  border-style: solid;
+}
+
+.ws-win-item.wm-compact {
+  border-top: 1px solid var(--border);
+  margin-top: 3px;
+  padding-top: 6px;
+  color: var(--text-muted);
 }
 
 #winstrip button:is(.on, .is-active) {

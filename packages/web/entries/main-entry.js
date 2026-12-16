@@ -1509,6 +1509,34 @@ export async function createWorkspaceShell({
       });
     };
 
+    const onTmuxCompact = () => {
+      if (disposed) return;
+      windowStrip.closeMenu();
+      mainTermView?.focus?.();
+      void api.postJson('/api/tmux/compact', {}).then((res) => {
+        if (disposed) return;
+        if (res?.ok && res.data?.ok) {
+          showToast('已压紧窗口序号');
+          void refreshTmuxWindows();
+          if (isFilesPaneVisible()) void mountedViews.get('sessions')?.refresh?.();
+          void mathOverlay?.preload?.({ force: true });
+        } else {
+          showToast(`压紧窗口序号失败：${res?.data?.why || res?.error || '未知错误'}`);
+        }
+      });
+    };
+
+    const workIndices = displayItems
+      .filter((item) => !isWinMenuItem(item))
+      .map((item) => item.index ?? item.id)
+      .filter((n) => Number.isSafeInteger(n) && n >= 0)
+      .sort((a, b) => a - b);
+    const hasIndexGap = workIndices.length >= 1 && workIndices[0] >= 1
+      && workIndices.some((n, pos) => n !== pos + 1);
+    const compactTip = hasIndexGap
+      ? `压紧窗口序号（${workIndices.join(',')} → 1..${workIndices.length}）`
+      : '';
+
     for (const item of displayItems) {
       const isMenu = isWinMenuItem(item);
       const isSyntheticMenu = item.menu === true;
@@ -1612,6 +1640,37 @@ export async function createWorkspaceShell({
       }
     }
 
+    if (hasIndexGap) {
+      if (canRenderStrip) {
+        const compactBtn = doc.createElement('button');
+        compactBtn.className = 'ws-btn ctl-sm ws-win-compact-btn';
+        compactBtn.textContent = '⇄';
+        compactBtn.setAttribute?.('type', 'button');
+        compactBtn.setAttribute?.('data-action', 'tmux-compact');
+        compactBtn.setAttribute?.('title', compactTip);
+        compactBtn.setAttribute?.('aria-label', compactTip);
+        bindWinStripBtn(compactBtn, onTmuxCompact);
+        stripEl.appendChild(compactBtn);
+      }
+      if (canRenderMenu) {
+        const compactMenuBtn = doc.createElement('button');
+        compactMenuBtn.className = 'ws-menu-item ws-win-item wm-compact';
+        const iconSpan = doc.createElement('span');
+        iconSpan.className = 'wm-idx';
+        iconSpan.textContent = '⇄';
+        const labelSpan = doc.createElement('span');
+        labelSpan.className = 'wm-name';
+        labelSpan.textContent = '压紧窗口序号';
+        compactMenuBtn.append(iconSpan, labelSpan);
+        compactMenuBtn.setAttribute?.('type', 'button');
+        compactMenuBtn.setAttribute?.('role', 'menuitem');
+        compactMenuBtn.setAttribute?.('data-action', 'tmux-compact');
+        compactMenuBtn.setAttribute?.('title', compactTip);
+        bindWinStripBtn(compactMenuBtn, onTmuxCompact);
+        menuEl.appendChild(compactMenuBtn);
+      }
+    }
+
     syncWinStripLayout(true);
     if (!winCompact && canRenderStrip) {
       const on = stripEl.querySelector?.('button.on, button.is-active');
@@ -1682,10 +1741,15 @@ export async function createWorkspaceShell({
       mathOverlay?.selectWindow?.(activeIdx);
     }
     const openChanged = openKey !== lastTmuxOpenKey;
+    const activeChanged = lastTmuxActiveIdx >= 0 && activeIdx !== lastTmuxActiveIdx;
     const bellChanged = bellKey !== '' && bellKey !== lastTmuxBellKey;
+    const hadOpen = lastTmuxOpenKey !== '';
     lastTmuxActiveIdx = activeIdx;
     lastTmuxOpenKey = openKey;
     lastTmuxBellKey = bellKey;
+    if ((activeChanged || (openChanged && hadOpen)) && isFilesPaneVisible()) {
+      void mountedViews.get('sessions')?.refresh?.();
+    }
     if (nonLaunchers.length > 1 && (openChanged || bellChanged)) {
       void mathOverlay?.preload?.({ force: openChanged || bellChanged });
     }
@@ -3355,7 +3419,18 @@ export async function createWorkspaceShell({
     if (!isDetachedSurface && pushButton && bundles.includes('notifications')) {
       void import('../notifications/push.js').then((mod) => {
         if (disposed) return;
-        const push = mod.createPushController({ api, window: win, button: pushButton, notify: showToast });
+        const push = mod.createPushController({
+          api,
+          window: win,
+          button: pushButton,
+          notify: showToast,
+          watchFactory,
+          onNotificationClick: () => {
+            try { win.focus?.(); } catch {}
+            tmuxPoller?.kick?.();
+          },
+        });
+        cleanups.push(() => push.dispose?.());
         listen(pushButton, 'click', () => { void push.toggle(); });
         return push.init();
       }).catch((err) => showToast(`通知不可用：${err?.message ?? err}`));

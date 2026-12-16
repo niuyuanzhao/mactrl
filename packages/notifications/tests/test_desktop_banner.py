@@ -216,3 +216,69 @@ def test_bell_route_posts_banner_after_push_and_debounce_suppresses_it(tmp_path:
             assert len(runner.banners()) == 1 and len(pushed) == 1
 
     asyncio.run(run())
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="the desktop leg is enabled on macOS only")
+def test_local_live_sse_subscriber_suppresses_duplicate_osascript_banner_and_restores_on_close(tmp_path: Path) -> None:
+    from mpcore.watch import SseParser
+
+    pem = tmp_path / "vapid.pem"
+    generate_vapid_key_file(pem)
+    (tmp_path / "docs").mkdir()
+    config = WorkspaceConfig(
+        docs_root=tmp_path / "docs", state_dir=tmp_path / "state", cache_dir=tmp_path / "cache",
+        tmux_socket="mp-test-banner-dedup", sessions_root=tmp_path / "sessions",
+        bundle_settings={"notifications": {
+            "vapid_key": {"name": "vapid", "source": "plain_file", "location": str(pem)},
+            "subject": "mailto:ops@example.com", "summary": {"enabled": False},
+            "desktop": {"notifier_command": ["osascript"], "tmux_session": "code"},
+        }},
+    )
+    runner = FakeRunner(clients="950\n")
+    bundle = NotificationsBundle.from_workspace_config(config, sender=lambda *_: 201, resolver=lambda _h: ("93.184.216.34",),
+                                                      desktop_runner=runner)
+
+    async def run() -> None:
+        async with _serve(config, bundle) as (http, base):
+            parser = SseParser()
+            got_sync = asyncio.Event()
+            got_msg = asyncio.Event()
+
+            def on_chunk(chunk: bytes) -> None:
+                for ev in parser.feed(chunk):
+                    if ev.event == "watch_sync":
+                        got_sync.set()
+                    elif ev.event == "message":
+                        got_msg.set()
+
+            stream_task = http.fetch(
+                base + "/api/push/events",
+                headers={"Sec-Fetch-Site": "same-origin"},
+                streaming_callback=on_chunk,
+                request_timeout=10.0,
+                raise_error=False,
+            )
+            await asyncio.wait_for(got_sync.wait(), timeout=3.0)
+            assert bundle.live_subscriber_count("local") == 1
+
+            # While a local live SSE client is listening, osascript is suppressed to avoid double banners.
+            r1 = await http.fetch(base + "/api/push/bell?p=/work/first", method="POST", body=b"", raise_error=False)
+            assert r1.code == 200
+            await asyncio.wait_for(got_msg.wait(), timeout=3.0)
+            await asyncio.sleep(0.08)
+            assert runner.banners() == []
+
+            # Once the local SSE client disconnects, osascript resumes for subsequent bells.
+            bundle.close()
+            await asyncio.wait_for(stream_task, timeout=3.0)
+            assert bundle.live_subscriber_count("local") == 0
+
+            r2 = await http.fetch(base + "/api/push/bell?p=/work/second", method="POST", body=b"", raise_error=False)
+            assert r2.code == 200
+            for _ in range(200):
+                if runner.banners():
+                    break
+                await asyncio.sleep(0.01)
+            assert len(runner.banners()) == 1
+
+    asyncio.run(run())

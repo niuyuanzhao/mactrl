@@ -112,6 +112,7 @@ class ClaudeSelectApp(App[None]):
         Binding("m", "mkdir", ui("binding.mkdir"), key_display="m"),
         Binding("d", "open_direct", ui("binding.direct"), key_display="d"),
         Binding("s", "open_shell", ui("binding.open_shell"), key_display="s"),
+        Binding("c", "compact_windows", ui("binding.compact"), key_display="c"),
         Binding("r", "refresh_all", ui("binding.refresh"), key_display="r"),
         Binding("ctrl+r", "refresh_all", "", show=False),
         Binding("1", "jump_section('running')", "", show=False),
@@ -498,6 +499,8 @@ class ClaudeSelectApp(App[None]):
         tab_run.set_class(bell_count > 0, "has-bell")
 
         base.query_one("#running-title", Static).update(ui("pane.running_title_count", count=win_count))
+        compact_btn = base.query_one("#btn-compact", Button)
+        compact_btn.set_class(not self._has_window_index_gap(), "hidden")
         base.query_one("#recent-title", Static).update(ui("pane.recent_title_count", count=len(self._projects)))
         base.query_one("#dirs-path", Static).update(Text(short_path(self.bdir)))
 
@@ -735,6 +738,10 @@ class ClaudeSelectApp(App[None]):
     @on(Button.Pressed, "#btn-shell")
     def _on_btn_shell(self) -> None:
         self.action_open_shell()
+
+    @on(Button.Pressed, "#btn-compact")
+    def _on_btn_compact(self) -> None:
+        self.action_compact_windows()
 
     @on(Button.Pressed, "#btn-back")
     def _on_btn_back(self) -> None:
@@ -1034,6 +1041,34 @@ class ClaudeSelectApp(App[None]):
         if self._is_modal_open() or self._is_filter_focused():
             return
         self._run_action(self.backend.open_shell, "error.open_shell")
+
+    def _has_window_index_gap(self) -> bool:
+        nums = sorted(int(w.index) for w in self._windows if str(w.index).isdigit() and int(w.index) >= 1)
+        return any(num != pos + 1 for pos, num in enumerate(nums))
+
+    def action_compact_windows(self) -> None:
+        """c: renumber open windows sequentially from 1 without closing the workbench."""
+        if self._is_modal_open() or self._is_filter_focused():
+            return
+        if not self._has_window_index_gap():
+            self.notify(ui("notify.compact_noop"), severity="information", markup=False)
+            return
+        self._spawn(self._do_compact_windows())
+
+    async def _do_compact_windows(self) -> None:
+        if self._action_busy:
+            return
+        self._action_busy = True
+        try:
+            ok, err = await asyncio.to_thread(self.backend.compact_windows)
+            if ok:
+                self.notify(ui("notify.compact_done"), severity="information", markup=False)
+            elif err:
+                self.notify(ui("notify.action_failed", prefix=ui("error.compact_windows"), error=err),
+                            severity="error", markup=False)
+        finally:
+            self._action_busy = False
+        await self._refresh_all_async(check_reload=False)
 
     def action_refresh_all(self) -> None:
         """r / ctrl+r: refresh everything now (with hot-reload check)."""

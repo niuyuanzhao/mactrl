@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+from dataclasses import replace
 import os
 import pty
 import re
@@ -125,6 +126,11 @@ class FakeBackend:
     def kill_window(self, idx):
         self.windows = [w for w in self.windows if w.index != idx]
         return self._act("killwin", idx)
+
+    def compact_windows(self):
+        ordered = sorted(self.windows, key=lambda w: int(w.index) if str(w.index).isdigit() else 9999)
+        self.windows = [replace(w, index=str(pos + 1)) for pos, w in enumerate(ordered)]
+        return self._act("compact")
 
     def publish_socket(self, sock_path):
         self.calls.append(("publish", sock_path))
@@ -271,6 +277,7 @@ LEGACY_APP_BINDINGS = [
     ("m", "mkdir", "建目录", True, False),
     ("d", "open_direct", "直连", True, False),
     ("s", "open_shell", "独立 Shell", True, False),
+    ("c", "compact_windows", "压紧序号", True, False),
     ("r", "refresh_all", "刷新", True, False),
     ("ctrl+r", "refresh_all", "", False, False),
     ("1", "jump_section('running')", "", False, False),
@@ -294,7 +301,7 @@ def test_bindings_match_legacy_keymap():
     got = [(b.key, b.action, b.description, b.show, b.priority) for b in ClaudeSelectApp.BINDINGS]
     assert got == LEGACY_APP_BINDINGS
     displays = {b.key: b.key_display for b in ClaudeSelectApp.BINDINGS if b.show}
-    assert displays == {"/": "/", "tab": "Tab", "n": "n", "m": "m", "d": "d", "s": "s", "r": "r"}
+    assert displays == {"/": "/", "tab": "Tab", "n": "n", "m": "m", "d": "d", "s": "s", "c": "c", "r": "r"}
     assert [(b.key, b.action) for b in ActionListView.BINDINGS] == [("j", "cursor_down"), ("k", "cursor_up")]
     assert [(b.key, b.action) for b in ConfirmModal.BINDINGS] == [("escape", "cancel"), ("n", "cancel"),
                                                                    ("y", "confirm")]
@@ -924,6 +931,43 @@ def test_shell_button_and_shortcut_open_shell(bench):
             assert ("shell",) in bench.backend.calls
 
     _run(second())
+
+
+def test_compact_windows_button_and_hotkey_only_appear_on_gaps_and_stay_open(bench):
+    # Sequential indices (1, 2): #btn-compact stays hidden and pressing `c` notifies noop.
+    app_seq = bench.make_app(mode="once")
+    notes_seq = _capture_notes(app_seq)
+
+    async def run_seq():
+        async with app_seq.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            assert app_seq.query_one("#btn-compact", Button).has_class("hidden")
+            await pilot.press("c")
+            await pilot.pause()
+            assert ("compact",) not in bench.backend.calls
+            assert any("连续" in msg for msg, _ in notes_seq)
+
+    _run(run_seq())
+
+    # Gap in indices (1, 4): #btn-compact is visible; clicking compacts to (1, 2) without closing popup.
+    bench.backend.windows = [replace(bench.backend.windows[0], index="1"), replace(bench.backend.windows[1], index="4")]
+    app_gap = bench.make_app(mode="once")
+    notes_gap = _capture_notes(app_gap)
+
+    async def run_gap():
+        async with app_gap.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            btn = app_gap.query_one("#btn-compact", Button)
+            assert not btn.has_class("hidden")
+            await pilot.click("#btn-compact")
+            await pilot.pause()
+            assert ("compact",) in bench.backend.calls
+            assert [w.index for w in bench.backend.windows] == ["1", "2"]
+            assert btn.has_class("hidden")
+            assert any("已压紧" in msg for msg, _ in notes_gap)
+            assert not app_gap._exit
+
+    _run(run_gap())
 
 
 # ── Activation, actions, and focus resolution ───────────────────────────────

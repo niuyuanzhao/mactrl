@@ -9,8 +9,12 @@ const STRINGS = Object.freeze({
   title: '最近会话',
   empty: '没有会话记录',
   resume: '恢复',
+  compact: '⇄ 压紧',
+  compactDone: '已压紧窗口序号',
+  compactTitle: (indices) => `压紧窗口序号（${indices.join(',')} → 1..${indices.length}）`,
   resumeTitle: (sid) => `在终端中恢复并接入此会话（${sid}）`,
   switchTitle: (win) => `正在终端窗口 #${win} 中运行 · 切换到该窗口`,
+  activeTitle: (win) => `当前终端窗口 #${win}`,
   lastActive: (when) => `最近活动：${when}`,
   switched: (i, name) => `已切换到终端 #${i} · ${name}`,
   resumed: (name) => `已在终端中恢复 · ${name}`,
@@ -32,6 +36,20 @@ export function formatRelativeTime(ts, now = Date.now()) {
 }
 
 export async function reattachSession(api, project) {
+  const live = project?.win !== null && project?.win !== undefined;
+  if (!project?.sid && live) {
+    const res = await api.postJson('/api/tmux/select', { i: project.win });
+    const data = res?.data && typeof res.data === 'object' ? res.data : {};
+    if (res?.ok && data.ok) {
+      return {
+        ok: true,
+        mode: 'switched',
+        index: project.win,
+        message: STRINGS.switched(project.win, project.name),
+      };
+    }
+    return { ok: false, message: STRINGS.failed(data.why || res?.error || STRINGS.noTmux) };
+  }
   const res = await api.postJson('/api/sessions/reattach', { rel: project.rel, sid: project.sid });
   const data = res?.data && typeof res.data === 'object' ? res.data : {};
   if (res?.ok && data.ok) {
@@ -70,7 +88,13 @@ export function mountSessionsList({
   const headingText = doc.createElement('span');
   headingText.className = 'ws-sessions-hd-title';
   headingText.textContent = STRINGS.title;
-  heading.append(clock, headingText);
+  const compactBtn = doc.createElement('button');
+  compactBtn.setAttribute('type', 'button');
+  compactBtn.className = 'ws-btn ctl-xs ws-sessions-compact';
+  compactBtn.setAttribute('data-action', 'tmux-compact');
+  compactBtn.textContent = STRINGS.compact;
+  compactBtn.hidden = true;
+  heading.append(clock, headingText, compactBtn);
   const list = doc.createElement('ul');
   list.className = 'ws-sessions-list';
   list.setAttribute('data-role', 'sessions-list');
@@ -82,6 +106,32 @@ export function mountSessionsList({
   let disposed = false;
   const rowOffs = [];
 
+  const onCompactClick = async (event) => {
+    event?.stopPropagation?.();
+    const res = await api.postJson('/api/tmux/compact', {});
+    if (res?.ok && res.data?.ok) {
+      notify(STRINGS.compactDone);
+      onAttached?.({ ok: true, mode: 'compacted' });
+      void refresh();
+    } else {
+      notify(STRINGS.failed(res?.data?.why || res?.error || STRINGS.noTmux));
+    }
+  };
+  compactBtn.addEventListener('click', onCompactClick);
+
+  function syncCompactButton(data) {
+    const canCompact = data?.can_compact === true;
+    const indices = Array.isArray(data?.win_indices)
+      ? data.win_indices.filter((n) => Number.isSafeInteger(n) && n >= 1)
+      : [];
+    compactBtn.hidden = !canCompact;
+    if (canCompact) {
+      const tip = indices.length ? STRINGS.compactTitle(indices) : STRINGS.compact;
+      compactBtn.setAttribute('title', tip);
+      compactBtn.setAttribute('aria-label', tip);
+    }
+  }
+
   function clearRows() {
     for (const off of rowOffs.splice(0)) off();
     list.replaceChildren();
@@ -92,7 +142,8 @@ export function mountSessionsList({
     rowOffs.push(() => node.removeEventListener(type, fn));
   }
 
-  function render(projects) {
+  function render(projects, meta = null) {
+    syncCompactButton(meta);
     const prevScroll = list.scrollTop;
     clearRows();
     if (!projects.length) {
@@ -103,10 +154,13 @@ export function mountSessionsList({
       return;
     }
     for (const project of projects) {
+      const live = project.win !== null && project.win !== undefined;
+      const active = live && project.active === true;
       const li = doc.createElement('li');
-      li.className = 'ws-sessions-item';
+      li.className = `ws-sessions-item${live ? ' is-open' : ''}${active ? ' is-active' : ''}`;
       li.setAttribute('title', String(project.rel ?? ''));
       li.setAttribute('data-rel', String(project.rel ?? ''));
+      if (active) li.setAttribute('aria-current', 'true');
       const row = doc.createElement('div');
       row.className = 'ws-sessions-row';
       const name = doc.createElement('span');
@@ -118,14 +172,13 @@ export function mountSessionsList({
       time.textContent = formatRelativeTime(project.mtime, now());
       if (project.mtime) time.setAttribute('title', STRINGS.lastActive(new Date(Number(project.mtime) * (project.mtime < 1e12 ? 1000 : 1)).toLocaleString()));
       row.append(name, time);
-      if (project.sid) {
-        const live = project.win !== null && project.win !== undefined;
+      if (project.sid || live) {
         const go = doc.createElement('button');
         go.setAttribute('type', 'button');
-        go.className = `ws-btn ctl-xs ws-session-go${live ? ' is-live' : ''}`;
+        go.className = `ws-btn ctl-xs ws-session-go${live ? ' is-live' : ''}${active ? ' is-active' : ''}`;
         go.setAttribute('data-action', 'session-attach');
         go.textContent = live ? `#${project.win}` : STRINGS.resume;
-        go.setAttribute('title', live ? STRINGS.switchTitle(project.win) : STRINGS.resumeTitle(String(project.sid).slice(0, 8)));
+        go.setAttribute('title', active ? STRINGS.activeTitle(project.win) : (live ? STRINGS.switchTitle(project.win) : STRINGS.resumeTitle(String(project.sid).slice(0, 8))));
         bind(go, 'click', async (event) => {
           event?.stopPropagation?.();
           const res = await reattach(project);
@@ -157,7 +210,7 @@ export function mountSessionsList({
     const res = await api.getJson('/api/sessions', { cache: 'no-store' });
     if (disposed || gen !== generation || !res?.ok || !res.data) return res ?? null;
     const projects = Array.isArray(res.data.projects) ? res.data.projects : [];
-    const next = JSON.stringify(projects);
+    const next = JSON.stringify({ projects, can_compact: res.data.can_compact === true, win_indices: res.data.win_indices ?? null });
     if (next === key && list.children.length) {
       for (const time of list.querySelectorAll('[data-ts]')) {
         time.textContent = formatRelativeTime(time.getAttribute('data-ts'), now());
@@ -165,7 +218,7 @@ export function mountSessionsList({
       return res;
     }
     key = next;
-    render(projects);
+    render(projects, res.data);
     return res;
   }
 
@@ -189,6 +242,7 @@ export function mountSessionsList({
       if (timer !== null) clearRepeat(timer);
       timer = null;
       clearRows();
+      compactBtn.removeEventListener('click', onCompactClick);
       root.remove?.();
     },
   };

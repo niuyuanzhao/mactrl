@@ -22,6 +22,7 @@ UI_TEXT: Final[Mapping[str, str]] = MappingProxyType({
     "binding.mkdir": "建目录",
     "binding.direct": "直连",
     "binding.open_shell": "独立 Shell",
+    "binding.compact": "压紧序号",
     "binding.refresh": "刷新",
     # Header bar.
     "header.brand": "◆ claude-select",
@@ -50,6 +51,7 @@ UI_TEXT: Final[Mapping[str, str]] = MappingProxyType({
     "pane.sessions_title_dir": "{dirname} · 选会话",
     "pane.sessions_loading_dir": "{dirname} · 加载中…",
     # Inline buttons.
+    "button.compact_windows": "⇄ 压紧",
     "button.dir_mkdir": "+ 目录",
     "button.dir_new": "+ 新开",
     "button.dir_history": "↻ 历史",
@@ -121,6 +123,8 @@ UI_TEXT: Final[Mapping[str, str]] = MappingProxyType({
     "notify.mkdir_done": "已建目录：{name}",
     "notify.kill_done": "已关闭窗口 #{index}：{title}",
     "notify.kill_failed": "关闭窗口失败：{detail}",
+    "notify.compact_done": "已压紧窗口序号",
+    "notify.compact_noop": "窗口序号已是连续的",
     "notify.rmdir_done": "已删除空目录：{name}",
     "notify.rmdir_failed": "删除失败（{name}）：{detail}",
     # Action error prefixes.
@@ -131,6 +135,7 @@ UI_TEXT: Final[Mapping[str, str]] = MappingProxyType({
     "error.open_direct": "直连启动失败",
     "error.resume_session": "恢复会话失败",
     "error.open_shell": "打开独立 Shell 失败",
+    "error.compact_windows": "压紧窗口序号失败",
     "error.detach": "挂起客户端失败",
     # Confirmation modal copy.
     "confirm.kill_tool_title": "关闭工具窗口？",

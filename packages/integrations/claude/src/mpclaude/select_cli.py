@@ -19,7 +19,7 @@ from mpcore.tmux import TmuxTarget
 from .select import tmux_context_is_live
 from .select_model import DEFAULT_SOCKET, SelectContext, SelectTmux
 from .select_ops import (
-    ExecFn, enter_direct, enter_session, open_popup, open_session_window_modes, run_action, window_table,
+    ExecFn, compact_windows, enter_direct, enter_session, open_popup, open_session_window_modes, run_action, window_table,
 )
 from .select_picker import picker_rows, prompt_mkdir, prompt_remove, run_menu_entry
 from .select_rows import (
@@ -42,9 +42,9 @@ USAGE = """usage: claude-select [--tmux]
        claude-select --enter-direct <claude|codex|agy> <dir> [<session-id>]
        claude-select --list [<dir>] | --sessions <dir> | --picker-rows [full|running|dir]
        claude-select --data <recent|tools|running>
-       claude-select --action <win|new|resume|tool|direct|shell|killwin|detach> [args...]
+       claude-select --action <win|new|resume|tool|direct|shell|killwin|compact|detach> [args...]
        claude-select --popup [<client>] | --close-popup | --toggle-shell [<client>] | --shell-back [<client>]
-       claude-select --shell | --shell-exited | --sync | --watch [<server-pid>]
+       claude-select --shell | --shell-exited | --compact | --sync | --watch [<server-pid>]
        claude-select --mkdir <dir> | --xrm <ACTION> <KEY>
 """
 ANCHOR_WAIT_TICKS = 40
@@ -240,6 +240,10 @@ def _cmd_shell(inv: Invocation) -> int:
     return 1
 
 
+def _cmd_compact(inv: Invocation) -> int:
+    return 0 if compact_windows(inv.ctx) else 1
+
+
 def _cmd_sync(inv: Invocation) -> int:
     sync_once(inv.ctx)
     return 0
@@ -262,7 +266,7 @@ EARLY_COMMANDS: dict[str, Callable[[Invocation], int]] = {
     "--list": _cmd_list, "--picker-rows": _cmd_picker_rows, "--sessions": _cmd_sessions, "--data": _cmd_data,
     "--action": _cmd_action, "--watch": _cmd_watch, "--popup": _cmd_popup, "--close-popup": _cmd_close_popup,
     "--toggle-shell": _cmd_toggle_shell, "--shell-back": _cmd_shell_back, "--shell-exited": _cmd_shell_exited,
-    "--shell": _cmd_shell, "--sync": _cmd_sync, "--mkdir": _cmd_mkdir, "--xrm": _cmd_xrm, "--help": _cmd_help,
+    "--shell": _cmd_shell, "--compact": _cmd_compact, "--sync": _cmd_sync, "--mkdir": _cmd_mkdir, "--xrm": _cmd_xrm, "--help": _cmd_help,
     "-h": _cmd_help,
 }
 

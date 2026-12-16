@@ -17,7 +17,7 @@ from .select_model import (
     SOCKET_PATH_ENV, DirEntryInfo, OpenWindowTag, ProjectInfo, SelectContext, SelectTmux, SessionInfo, Snapshot,
     ToolInfo, WindowInfo, self_argv_from,
 )
-from .select_ops import kill_window, list_windows, open_session_window_modes, run_action
+from .select_ops import compact_windows, kill_window, list_windows, open_session_window_modes, run_action
 from .select_rows import (
     direct_tool_entries, excluded_project_cwds, list_projects, list_sessions, read_tool_registry, save_last_browse_dir,
     scan_directories, validate_dirname,
@@ -301,6 +301,11 @@ class Backend:
         """Close a work window, keeping the code session alive via a launcher window."""
         ok = kill_window(self.ctx, str(idx))
         return ok, "" if ok else ui("backend.action_failed", verb="killwin", rc=1)
+
+    def compact_windows(self) -> tuple[bool, str]:
+        """Renumber open code windows sequentially starting from base-index (move-window -r)."""
+        ok = compact_windows(self.ctx)
+        return ok, "" if ok else ui("backend.action_failed", verb="compact", rc=1)
 
     def detach_client(self) -> tuple[bool, str]:
         """Detach the current tmux client."""

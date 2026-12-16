@@ -7,6 +7,7 @@ import base64
 import json
 import os
 from pathlib import Path
+import time
 from typing import Any
 
 import pytest
@@ -200,6 +201,31 @@ def test_live_roster_ignores_dead_pids_and_inbox_refuses_unverified_receivers(tm
         deliver_inbox_message(claude, {"pid": -1, "sessionId": SID}, "hello", "00000000-0000-4000-8000-000000000000")
     with pytest.raises(InboxError, match="inbox_message_empty"):
         deliver_inbox_message(claude, live[SID], " ", "00000000-0000-4000-8000-000000000000")
+
+
+def test_locator_list_sessions_pins_live_sessions_ahead_of_newer_offline_sessions(tmp_path: Path) -> None:
+    claude = tmp_path / "claude"
+    sessions_dir = claude / "sessions"
+    sessions_dir.mkdir(parents=True)
+    live_sid = "11111111-2222-4333-8444-555555555555"
+    offline_sid = "66666666-7777-4888-8999-aaaaaaaaaaaa"
+    proj_dir = claude / "projects" / encode_project_dir("/work/liveproj")
+    _write(proj_dir / f"{live_sid}.jsonl", [
+        {"type": "user", "uuid": "u-1", "sessionId": live_sid, "cwd": "/work/liveproj", "message": {"role": "user", "content": "hi"}},
+        {"type": "summary", "customTitle": "Live Older"},
+    ])
+    _write(proj_dir / f"{offline_sid}.jsonl", [
+        {"type": "user", "uuid": "u-2", "sessionId": offline_sid, "cwd": "/work/liveproj", "message": {"role": "user", "content": "hi"}},
+        {"type": "summary", "customTitle": "Offline Newer"},
+    ])
+    now = time.time()
+    os.utime(proj_dir / f"{live_sid}.jsonl", (now - 3600, now - 3600))
+    os.utime(proj_dir / f"{offline_sid}.jsonl", (now - 5, now - 5))
+    (sessions_dir / f"{os.getpid()}.json").write_text(json.dumps({"pid": os.getpid(), "sessionId": live_sid}))
+    locator = SessionLocator(claude / "projects", claude)
+    items = locator.list_sessions(limit=10)
+    assert [it["sid"] for it in items] == [live_sid, offline_sid]
+    assert items[0]["live"] is True and items[1]["live"] is False
 
 
 

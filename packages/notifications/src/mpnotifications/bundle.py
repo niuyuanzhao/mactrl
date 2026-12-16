@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict
 import ipaddress
 import json
@@ -16,6 +16,7 @@ import sys
 import threading
 import time
 from typing import Any, Literal
+from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from tornado import httputil, web
@@ -23,6 +24,7 @@ from tornado import httputil, web
 from mpcore.credentials import CredentialBroker, SecretRef
 from mpcore.fs import resolve_within_root
 from mpcore.http_guard import EgressPolicy, ResolverFn, check_fetch_metadata, is_loopback_host_header
+from mpcore.watch import WatchEvent, WatchHub
 from mpnotifications.desktop import DEFAULT_NOTIFIER, DEFAULT_PS, DesktopNotifier, PresenceFn, Runner
 from mpnotifications.messages import NotificationMessages, load_notification_messages
 from mpnotifications.notice import BellNoticeComposer, gateway_summarizer
@@ -388,6 +390,7 @@ class _TestPushRequest(BaseModel):
     scope: str | None = None
     title: str | None = None
     body: str | None = None
+    mode: Literal["push", "live", "all"] = "push"
 
 
 class _PushHookState:
@@ -475,6 +478,14 @@ class NotificationsBundle:
         self._composer = composer or BellNoticeComposer(sessions_root, NotificationMessages(), clock=clock)
         self._hook_state = _PushHookState(clock=clock)
         self._ring_listeners: list[RingListener] = []
+        self._watch_hub = WatchHub(
+            replay_capacity=32,
+            queue_capacity=32,
+            on_overflow="drop_oldest",
+            snapshot_fn=lambda: {"kind": "watch_sync"},
+        )
+        self._live_lock = threading.Lock()
+        self._live_subs: dict[int, tuple[str, Any]] = {}
 
     @classmethod
     def from_workspace_config(
@@ -605,6 +616,27 @@ class NotificationsBundle:
         """Register a callback receiving {source, title, body, proj, win, sid} after each delivered bell."""
         self._ring_listeners.append(listener)
 
+    def live_subscriber_count(self, entrance: str | None = None) -> int:
+        """Return the count of active SSE live-notification clients, optionally filtered by entrance."""
+        with self._live_lock:
+            if entrance is None:
+                return len(self._live_subs)
+            return sum(1 for item_entrance, _ in self._live_subs.values() if item_entrance == entrance)
+
+    def publish_live_event(self, payload: Mapping[str, Any]) -> WatchEvent:
+        """Broadcast one notification payload to connected ``/api/push/events`` SSE clients."""
+        return self._watch_hub.publish("message", {"type": "notification", **dict(payload)})
+
+    def _register_live_sub(self, entrance: str, sub: Any) -> int:
+        token = id(sub)
+        with self._live_lock:
+            self._live_subs[token] = (entrance, sub)
+        return token
+
+    def _unregister_live_sub(self, token: int) -> None:
+        with self._live_lock:
+            self._live_subs.pop(token, None)
+
     def public_key(self) -> str:
         """Return the application server key, deriving it from the VAPID private key reference when not injected."""
         if self._vapid_public_key is not None:
@@ -674,9 +706,21 @@ class NotificationsBundle:
                 "Push tag=%s -> %s", tag,
                 " ".join(f"{t.http_status or t.status}@{t.client_id}" for t in receipt.targets) or "no subscriptions",
             )
+            bundle.publish_live_event({
+                "id": receipt.notification_id or event_key,
+                "title": title,
+                "body": body,
+                "tag": tag,
+                "source": source,
+                "proj": proj,
+                "win": win,
+                "sid": sid,
+            })
             bundle._notify_listeners({"source": source, "title": title, "body": body, "proj": proj, "win": win, "sid": sid})
             # Desktop banner leg: fire and forget so the hook's HTTP response never waits on it.
-            bundle._spawn_desktop(title, body)
+            # Skip osascript when a local web/desktop client already receives live SSE notifications.
+            if bundle.live_subscriber_count("local") == 0:
+                bundle._spawn_desktop(title, body)
             return result
 
         class _SubscribeHandler(context.base_handler):
@@ -806,11 +850,95 @@ class NotificationsBundle:
                     raise web.HTTPError(400) from None
                 scope = req.scope or default_scope
                 messages = composer.messages
-                event_key = hook_state.next_event_key("test", scope)
-                payload = {"title": req.title or messages.test_title, "body": req.body or messages.test_body}
-                receipt = await self._run(lambda: router.dispatch(scope, event_key, payload))
+                title = req.title or messages.test_title
+                body = req.body or messages.test_body
                 self.set_header("Cache-Control", "no-store")
-                self.write(push_result(receipt))
+                if req.mode == "live":
+                    notification_id = uuid4().hex
+                    live_sent = bundle.live_subscriber_count()
+                    if live_sent > 0:
+                        bundle.publish_live_event({
+                            "id": notification_id,
+                            "title": title,
+                            "body": body,
+                            "tag": "workspace-test",
+                            "source": "test",
+                        })
+                        self.write({
+                            "ok": True,
+                            "sent": live_sent,
+                            "total": live_sent,
+                            "status": "dispatched",
+                            "mode": "live",
+                            "notification_id": notification_id,
+                        })
+                    else:
+                        self.write({
+                            "ok": False,
+                            "sent": 0,
+                            "total": 0,
+                            "status": "no_targets",
+                            "mode": "live",
+                            "detail": "no live listeners",
+                        })
+                    return
+                event_key = hook_state.next_event_key("test", scope)
+                payload = {"title": title, "body": body}
+                receipt = await self._run(lambda: router.dispatch(scope, event_key, payload))
+                out = push_result(receipt)
+                if req.mode == "all":
+                    live_sent = bundle.live_subscriber_count()
+                    notification_id = receipt.notification_id or uuid4().hex
+                    if live_sent > 0:
+                        bundle.publish_live_event({
+                            "id": notification_id,
+                            "title": title,
+                            "body": body,
+                            "tag": "workspace-test",
+                            "source": "test",
+                        })
+                    out = {
+                        **out,
+                        "mode": "all",
+                        "live_sent": live_sent,
+                        "sent": int(out.get("sent", 0)) + live_sent,
+                        "total": int(out.get("total", 0)) + live_sent,
+                        "ok": bool(out.get("ok")) or live_sent > 0,
+                    }
+                    if live_sent > 0 and out.get("status") == "no_targets":
+                        out["status"] = "dispatched"
+                        out["notification_id"] = notification_id
+                        out.pop("detail", None)
+                self.write(out)
+
+        class _EventsHandler(context.base_handler):
+            _subscription = None
+
+            async def get(self) -> None:
+                raw_id = self.request.headers.get("Last-Event-ID")
+                cursor = raw_id if raw_id is not None else self.get_query_argument("after", None)
+                try:
+                    after = int(cursor) if cursor is not None else None
+                except ValueError:
+                    raise web.HTTPError(400) from None
+                if after is not None and after < 0:
+                    raise web.HTTPError(400)
+                try:
+                    sub = bundle._watch_hub.subscribe(after_seq=after)
+                except RuntimeError:
+                    raise web.HTTPError(503) from None
+                entrance = "serve" if self.settings.get("serve_entrance") else "local"
+                token = bundle._register_live_sub(entrance, sub)
+                self.set_header("Cache-Control", "no-cache")
+                try:
+                    await self._stream_watch(sub)
+                finally:
+                    bundle._unregister_live_sub(token)
+
+            def on_connection_close(self) -> None:
+                if self._subscription is not None:
+                    self._subscription.close()
+                super().on_connection_close()
 
         class _BellHandler(context.base_handler):
             def prepare(self) -> None:
@@ -894,10 +1022,19 @@ class NotificationsBundle:
             (r"/api/push/key/?", _KeyHandler),
             (r"/api/push/sub/?", _ParitySubHandler),
             (r"/api/push/test/?", _TestHandler),
+            (r"/api/push/events/?", _EventsHandler),
             (r"/api/push/bell/?", _BellHandler),
             (r"/api/push/notify/?", _NotifyHandler),
         )
 
     def close(self) -> None:
         """Release NotificationsBundle resources cleanly on shutdown."""
+        with self._live_lock:
+            subs = [sub for _, sub in self._live_subs.values()]
+            self._live_subs.clear()
+        for sub in subs:
+            try:
+                sub.close()
+            except Exception:
+                continue
         return None

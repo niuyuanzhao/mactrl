@@ -446,6 +446,23 @@ Screen {
     color: #596370;
     text-align: right;
 }
+#btn-compact {
+    width: auto;
+    min-width: 8;
+    height: 1;
+    border: none;
+    background: #1b2838;
+    color: #79c0ff;
+    padding: 0 1;
+    margin-left: 1;
+}
+#btn-compact:hover, #btn-compact:focus {
+    background: #26405e;
+    color: #f0f6fc;
+}
+#btn-compact.hidden {
+    display: none;
+}
 #dirs-path {
     width: 1fr;
     color: #7d8590;

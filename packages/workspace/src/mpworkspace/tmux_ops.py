@@ -458,6 +458,17 @@ class TmuxWorkspaceOps:
             return 200, {"ok": False, "why": _why(step)}
         return 200, {"ok": True, "client": name}
 
+    def compact_windows(self) -> Reply:
+        """Renumber open code windows sequentially from base-index (tmux move-window -r)."""
+        if not self._tmux_enabled:
+            return 200, {"ok": False, "why": "tmux disabled"}
+        res = self._run_tmux("move-window", "-r", "-t", f"={self._code_session}")
+        if res.timed_out:
+            return 504, {"ok": False, "why": "timeout"}
+        if res.returncode != 0:
+            return 200, {"ok": False, "why": _why(res)}
+        return 200, {"ok": True}
+
     def refit_clients(self, before: Mapping[str, Any] | None = None, after: Mapping[str, Any] | None = None) -> Reply:
         """Ask tmux to repaint every client (refresh-client -t each) and report honestly."""
         if not self._tmux_enabled:
@@ -480,34 +491,55 @@ class TmuxWorkspaceOps:
 
     # ── sessions ──────────────────────────────────────────────────────────
 
-    def _open_windows(self) -> tuple[dict[str, int], dict[str, int]]:
-        res = self._run_tmux("list-windows", "-t", f"={self._code_session}", "-F",
-                             "#{window_index}\t#{@sid}\t#{@proj}")
-        by_sid: dict[str, int] = {}
-        by_proj: dict[str, int] = {}
+    def _open_windows(self) -> tuple[list[tuple[int, str, str, bool, str]], list[int]]:
+        res = self._run_tmux(
+            "list-windows", "-t", f"={self._code_session}", "-F",
+            "#{window_index}\t#{@sid}\t#{@proj}\t#{window_active}\t#{window_name}\t#{@launcher}",
+        )
         if res.timed_out or res.returncode != 0:
-            return by_sid, by_proj
+            return [], []
+        windows: list[tuple[int, str, str, bool, str]] = []
+        all_indices: list[int] = []
         for line in _text(res).splitlines():
             parts = line.split("\t")
             if len(parts) < 3 or not parts[0].isdigit():
                 continue
-            idx, sid, proj = int(parts[0]), parts[1].strip(), parts[2].strip()
-            if sid:
-                by_sid.setdefault(sid, idx)
-            elif proj:
-                by_proj.setdefault(os.path.realpath(proj), idx)
-        return by_sid, by_proj
+            idx = int(parts[0])
+            all_indices.append(idx)
+            sid = parts[1].strip()
+            proj = parts[2].strip()
+            active = len(parts) >= 4 and parts[3].strip() == "1"
+            wname = parts[4].strip() if len(parts) >= 5 else ""
+            launcher = (len(parts) >= 6 and parts[5].strip() == "1") or (idx == 0 and wname == "menu")
+            if launcher:
+                continue
+            proj_real = os.path.realpath(proj) if proj else ""
+            windows.append((idx, sid, proj_real, active, wname))
+        windows.sort(key=lambda item: item[0])
+        all_indices.sort()
+        return windows, all_indices
 
     def list_sessions(self) -> dict[str, Any]:
-        """Recent Claude projects under docs_root: {projects:[{rel,name,title,mtime,sid,win?}]}."""
+        """Recent Claude projects under docs_root: open tmux windows pinned by window index, then closed by mtime."""
         docs_real = os.path.realpath(self._config.docs_root)
+        open_wins, all_win_indices = self._open_windows()
+        wins_by_sid: dict[str, list[tuple[int, str, str, bool, str]]] = {}
+        wins_by_proj: dict[str, list[tuple[int, str, str, bool, str]]] = {}
+        open_mangled: set[str] = set()
+        for win in open_wins:
+            _, w_sid, w_proj, _, _ = win
+            if w_sid:
+                wins_by_sid.setdefault(w_sid, []).append(win)
+            if w_proj:
+                wins_by_proj.setdefault(w_proj, []).append(win)
+                open_mangled.add(mangle_project_dir(w_proj))
+
         root = self._sessions_root
         try:
             names = os.listdir(root)
         except OSError:
-            return {"projects": []}
-        by_sid, by_proj = self._open_windows()
-        candidates: list[tuple[float, str, list[Path]]] = []
+            names = []
+        candidates: list[tuple[float, str, list[tuple[float, Path]]]] = []
         for name in names:
             sub = root / name
             files: list[tuple[float, Path]] = []
@@ -523,41 +555,138 @@ class TmuxWorkspaceOps:
                 continue
             if files:
                 files.sort(reverse=True)
-                candidates.append((files[0][0], name, [path for _, path in files]))
+                candidates.append((files[0][0], name, files))
         candidates.sort(reverse=True)
-        projects: list[dict[str, Any]] = []
-        for mtime, dirname, ranked in candidates[:_SESS_SCAN]:
-            title = effective_title(ranked[0], None, self._jobs_root)
+
+        open_rows: list[tuple[int, dict[str, Any]]] = []
+        closed_rows: list[dict[str, Any]] = []
+        seen_reals: set[str] = set()
+
+        for rank_idx, (mtime, dirname, ranked_pairs) in enumerate(candidates):
+            is_open_candidate = (
+                dirname in open_mangled
+                or any(path.name[:-len(".jsonl")] in wins_by_sid for _, path in ranked_pairs)
+            )
+            if rank_idx >= _SESS_SCAN and not is_open_candidate:
+                continue
+            ranked = [path for _, path in ranked_pairs]
+            path_by_sid = {path.name[:-len(".jsonl")]: (mt, path) for mt, path in ranked_pairs}
+
+            # Prefer an open window's transcript when extracting cwd so a broken newest file never hides it.
+            cwd_probe: list[Path] = []
+            if wins_by_sid:
+                for w_sid in wins_by_sid:
+                    if w_sid in path_by_sid:
+                        cwd_probe.append(path_by_sid[w_sid][1])
+            for path in ranked[:_SESS_FALLBACK]:
+                if path not in cwd_probe:
+                    cwd_probe.append(path)
             cwd, chosen = None, ranked[0]
-            for candidate in ranked[:_SESS_FALLBACK]:
+            for candidate in cwd_probe:
                 cwd = _head_cwd(candidate)
                 if cwd:
                     chosen = candidate
                     break
             if not cwd:
                 continue
-            if not title and chosen != ranked[0]:
-                title = effective_title(chosen, None, self._jobs_root)
             project = unmangle_project_dir(dirname, cwd)
             if not project or not os.path.isdir(project):
                 continue
             real = os.path.realpath(project)
             if real != docs_real and not real.startswith(docs_real + os.sep):
                 continue
+            if real in seen_reals:
+                continue
+
+            matching_map: dict[int, tuple[int, str, str, bool, str]] = {}
+            for win in wins_by_proj.get(real, ()):
+                matching_map[win[0]] = win
+            if wins_by_sid:
+                for w_sid, wlist in wins_by_sid.items():
+                    if w_sid in path_by_sid:
+                        for win in wlist:
+                            matching_map[win[0]] = win
+            matching_wins = [matching_map[k] for k in sorted(matching_map)]
+
+            title = effective_title(ranked[0], None, self._jobs_root)
+            if not title and chosen != ranked[0]:
+                title = effective_title(chosen, None, self._jobs_root)
             sid = chosen.name[:-len(".jsonl")]
-            item: dict[str, Any] = {
-                "rel": os.path.relpath(real, docs_real),
-                "name": os.path.basename(real),
-                "title": title or "",
-                "mtime": int(mtime),
-                "sid": sid,
+            item_mtime = mtime
+
+            if matching_wins:
+                sort_win = matching_wins[0][0]
+                is_active = any(w[3] for w in matching_wins)
+                disp = next((w for w in matching_wins if w[3]), matching_wins[0])
+                win_idx, win_sid, _, _, win_name = disp
+                if win_sid and win_sid in path_by_sid:
+                    disp_mtime, disp_path = path_by_sid[win_sid]
+                    sid = win_sid
+                    title = effective_title(disp_path, win_sid, self._jobs_root) or win_name or title
+                    item_mtime = disp_mtime
+                elif win_sid:
+                    # Live window points to a session not yet written into this store; switch directly by window index.
+                    sid = ""
+                    title = win_name or title
+                elif win_name and not title:
+                    title = win_name
+                item: dict[str, Any] = {
+                    "rel": os.path.relpath(real, docs_real),
+                    "name": os.path.basename(real),
+                    "title": title or "",
+                    "mtime": int(item_mtime),
+                    "sid": sid,
+                    "win": win_idx,
+                }
+                if is_active:
+                    item["active"] = True
+                seen_reals.add(real)
+                open_rows.append((sort_win, item))
+            elif len(closed_rows) < _SESS_LIMIT:
+                item = {
+                    "rel": os.path.relpath(real, docs_real),
+                    "name": os.path.basename(real),
+                    "title": title or "",
+                    "mtime": int(item_mtime),
+                    "sid": sid,
+                }
+                seen_reals.add(real)
+                closed_rows.append(item)
+
+        # Include open tmux windows whose @proj is inside docs_root even before any transcript exists.
+        for proj_real, matching_wins in wins_by_proj.items():
+            if proj_real in seen_reals or not os.path.isdir(proj_real):
+                continue
+            if proj_real != docs_real and not proj_real.startswith(docs_real + os.sep):
+                continue
+            sort_win = matching_wins[0][0]
+            is_active = any(w[3] for w in matching_wins)
+            disp = next((w for w in matching_wins if w[3]), matching_wins[0])
+            win_idx, _, _, _, win_name = disp
+            try:
+                proj_mtime = int(os.stat(proj_real).st_mtime)
+            except OSError:
+                proj_mtime = 0
+            item = {
+                "rel": os.path.relpath(proj_real, docs_real),
+                "name": os.path.basename(proj_real),
+                "title": win_name or "",
+                "mtime": proj_mtime,
+                "sid": "",
+                "win": win_idx,
             }
-            window = by_sid.get(sid, by_proj.get(real))
-            if window is not None:
-                item["win"] = window
-            projects.append(item)
-            if len(projects) >= _SESS_LIMIT:
-                break
+            if is_active:
+                item["active"] = True
+            seen_reals.add(proj_real)
+            open_rows.append((sort_win, item))
+
+        open_rows.sort(key=lambda pair: (pair[0], -pair[1]["mtime"]))
+        closed_rows.sort(key=lambda item: -item["mtime"])
+        remaining = max(0, _SESS_LIMIT - len(open_rows))
+        projects = [item for _, item in open_rows] + closed_rows[:remaining]
+        all_indices = [idx for idx in all_win_indices if idx >= 1]
+        if all_win_indices and all_win_indices[0] >= 1 and any(idx != pos + 1 for pos, idx in enumerate(all_indices)):
+            return {"projects": projects, "can_compact": True, "win_indices": all_indices}
         return {"projects": projects}
 
     def project_dir(self, rel: Any) -> Path:

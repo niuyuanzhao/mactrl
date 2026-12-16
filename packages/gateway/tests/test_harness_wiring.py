@@ -8,10 +8,14 @@ import pytest
 from mpcore.watch import SseParser
 
 from mpgateway.executor import AnthropicEvent, MessageAggregator
+from mpgateway.harness_wiring import HarnessWiring, _is_readonly_auxiliary_fast_path
 from mpgateway.routing import RouteSettings
 from mpgateway_harness import agy_compiler
+from mpgateway_harness.cli_codec import CliToolMap
+from mpgateway_harness.stream_buffer import StreamToolFilter
+from mpgateway_harness.tool_algebra import ActiveToolMap
 from mpgateway_harness.translator import RequestDecision
-from wave8_gateway_support import FakeTransport, build, chat_sse, client
+from wave8_gateway_support import FakeTransport, build, chat_sse, client, message_events
 
 AGY = "antigravity/gemini-fixture"
 AGY_NON_GEMINI = "antigravity/alternate-fixture"
@@ -376,6 +380,50 @@ def test_aggregate_harness_tool_translation_precedes_client_validation(tmp_path)
     assert view["harness"]["stats"]["aggregated"] == 1
 
 
+def test_aggregate_tool_translation_error_falls_back(tmp_path, monkeypatch):
+    transport = FakeTransport((200, chat_sse("rejected")), (200, chat_sse("accepted")))
+    app = build(tmp_path, transport, routes=routes(), enable_harness=True)
+    rewrite = app.state.plugins.rewrite_json_response_tools
+
+    def rewrite_first(message, **kwargs):
+        if message["content"][0]["text"] == "rejected":
+            return {"type": "error", "error": {"type": "invalid_request_error", "message": "codec rejected call"}}
+        return rewrite(message, **kwargs)
+
+    monkeypatch.setattr(app.state.plugins, "rewrite_json_response_tools", rewrite_first)
+    reply, _ = send(app, "/v1/messages", {"model": "main", "max_tokens": 32,
+        "messages": [{"role": "user", "content": "Continue."}]})
+    assert reply.status_code == 200, reply.text
+    assert reply.json()["content"] == [{"type": "text", "text": "accepted"}]
+    assert [call.body["model"] for call in transport.calls] == [AGY, FALLBACK]
+
+
+@pytest.mark.parametrize("metadata", [{}, {"stop_reason": None}, {"stop_reason": ""}])
+def test_stream_metadata_delta_preserves_open_and_subsequent_blocks(metadata):
+    events = message_events(
+        {"type": "tool_use", "id": "fixture-call", "name": "Unmapped", "input": {"value": "first"}},
+        {"type": "text", "text": "second"}, stop="tool_use",
+    )
+    usage_delta = ("message_delta", {"type": "message_delta", "delta": metadata, "usage": {"output_tokens": 1}})
+    events.insert(2, usage_delta)
+    events.insert(5, usage_delta)
+    flt = StreamToolFilter(ActiveToolMap({}, frozenset()))
+    assert [frame for name, event in events for frame in flt.feed(name, event)] == events
+
+
+@pytest.mark.parametrize("name", ["Undeclared", "mcp__fixture__declared"])
+def test_cli_stream_uses_strict_allowlist_without_blocking_declared_mcp(name):
+    events = message_events({"type": "tool_use", "id": "fixture-call", "name": name, "input": {}}, stop="tool_use")
+    tools = CliToolMap({}, frozenset(), allowed_mcp=frozenset({"mcp__fixture__declared"}))
+    flt = StreamToolFilter(tools)
+    frames = [frame for event, data in events for frame in flt.feed(event, data)]
+    if name == "Undeclared":
+        assert [event for event, _ in frames] == ["message_start", "error"]
+        assert "Undeclared CLI tool" in frames[-1][1]["error"]["message"]
+    else:
+        assert frames == events
+
+
 def test_breaker_that_opens_during_audit_stops_dispatch_without_penalty(tmp_path, monkeypatch):
     transport = FakeTransport((200, chat_sse("fallback")))
     app = build(tmp_path, transport, routes=routes(), enable_harness=True,
@@ -468,6 +516,55 @@ def test_automode_classifier_scrubs_system_and_masks_transcript_end_to_end(tmp_p
     assert reply.status_code == 200, reply.text
     assert [call.body["model"] for call in transport.calls] == [AGY]
     assert view["harness"]["fail_closed_skips"] == 0
+
+
+@pytest.mark.parametrize("start_before_intercept", [False, True])
+def test_harness_reloads_persisted_state_on_start_or_intercept(tmp_path, start_before_intercept):
+    fanout = {"fixture-call": {"orig_name": "view_file", "orig_input": {"AbsolutePath": "/fixture"}}}
+    (tmp_path / "agy_harness_state.json").write_text(json.dumps({"v": 2, "folded": {}, "fanout": fanout}))
+    harness = HarnessWiring(agy_features=lambda: None, claude_features=lambda: None, data_dir=tmp_path)
+    assert harness.translator is None
+    try:
+        if start_before_intercept:
+            harness.start()
+            assert harness.translator is not None
+        assert harness.intercept({"messages": [
+            {"role": "assistant", "content": []},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "fixture-call"}]},
+        ]}, {}) is None
+        assert harness.translator is not None
+        assert harness.translator.continuations.get_fanout_meta() == fanout
+    finally:
+        assert harness.stop()
+
+
+def test_orphan_synthetic_results_observed_across_trailing_user_run(caplog):
+    harness = HarnessWiring(agy_features=lambda: None, claude_features=lambda: None, data_dir=None)
+
+    def result(tool_id):
+        return {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": tool_id, "content": "private fixture body"},
+        ]}
+
+    messages = [
+        result("ignored__r1"), {"role": "assistant", "content": []},
+        result("fixture__s1"), {"role": "developer", "content": "Instruction"},
+        result("fixture__p2_1"), result("fixture__r1_suffix"),
+        {"role": "user", "content": "Additional user message"}, {"role": "system", "content": "Notice"},
+    ]
+    assert harness.intercept({"messages": [*messages, {"role": []}]}, {}) is None
+    assert harness.view()["stats"]["orphan_synthetic_results"] == 0
+    assert harness.intercept({"messages": messages}, {}) is None
+    assert harness.view()["stats"]["orphan_synthetic_results"] == 2
+    assert caplog.messages == ["Unmatched synthetic continuation tool_result observed: count=2"]
+
+
+def test_auxiliary_fast_path_requires_trailing_user_prompt():
+    prompt = "Describe your most recent action in 3-5 words using present tense (-ing)."
+    notices = [{"role": "system", "content": "Notice"}, {"role": "developer", "content": "Instruction"}]
+    for role, expected in (("user", True), ("assistant", False), ([], False)):
+        body = {"messages": [{"role": role, "content": prompt}, *notices]}
+        assert _is_readonly_auxiliary_fast_path(body) is expected
 
 
 def test_stream_continuation_intercepts_and_folds_with_trailing_system_messages(tmp_path):

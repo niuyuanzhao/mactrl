@@ -462,10 +462,10 @@ class StreamToolFilter:
 
         # Deferred side effects (committed to ContinuationEngine ONLY once stream commits!)
         self._turn_plans: dict[str, ContinuationPlan] = {}
+        self._turn_step1_ids: dict[str, str] = {}
         self._optimistic_calls: list[OptimisticCallRecord] = []
         self._fanout_pending: list[tuple[str, str, dict[str, Any]]] = []
         self._call_origins_pending: list[tuple[str, str, dict[str, Any]]] = []
-        self._emitted_any_tool = False
         self._content_finalized = False
         self._terminal = False
         self._last_emit_at = self._clock()
@@ -528,11 +528,15 @@ class StreamToolFilter:
             self._optimistic_calls.clear()
         # A commit may precede sibling calls. Register only the complete turn.
         if self._turn_plans and self._content_finalized:
-            self._continuations.register_turn_plans(model=self._model, plans=self._turn_plans)
+            self._continuations.register_turn_plans(
+                model=self._model, plans=self._turn_plans, step1_ids=self._turn_step1_ids
+            )
             self._turn_plans.clear()
+            self._turn_step1_ids.clear()
 
     def _discard_side_effects(self, _reason: str) -> None:
         self._turn_plans.clear()
+        self._turn_step1_ids.clear()
         self._optimistic_calls.clear()
         self._fanout_pending.clear()
         self._call_origins_pending.clear()
@@ -619,7 +623,6 @@ class StreamToolFilter:
         *,
         existing_out_idx: int | None = None,
     ) -> list[tuple[str, dict[str, Any]]]:
-        self._emitted_any_tool = True
         frames: list[tuple[str, dict[str, Any]]] = []
         if existing_out_idx is not None:
             out_idx = existing_out_idx
@@ -746,7 +749,11 @@ class StreamToolFilter:
         if isinstance(outcome, ContinuationPlan):
             self._stats.continuation_calls += 1
             self._turn_plans[blk.call_id] = outcome
-            s1_id = step1_id(blk.call_id)
+            s1_id = (
+                self._continuations._allocate_step1_id(blk.call_id, set(self._turn_step1_ids.values()))
+                if self._continuations is not None else step1_id(blk.call_id)
+            )
+            self._turn_step1_ids[blk.call_id] = s1_id
             return self._emit_tool_block(s1_id, outcome.step1.name, outcome.step1.input)
 
         if isinstance(outcome, PassthroughCall):
@@ -786,7 +793,6 @@ class StreamToolFilter:
             blk.mode = "streaming_committed"
             self._stats.early_streamed_writes += 1
             self._stats.translated_calls += 1
-            self._emitted_any_tool = True
 
             # Flush any held post-text thinking right before emitting Write start!
             frames.extend(self._flush_post_text_thinking())
@@ -921,20 +927,21 @@ class StreamToolFilter:
                 cb = {**cb, "id": _new_tool_call_id()}
                 event_obj = {**event_obj, "content_block": cb}
 
-            # Mapped tool_use handling (Bijective Alias 0-buffer / Mode 3 Early-Start / Mode 4 Hold-Deciding)
-            if (
-                btype == "tool_use"
-                and isinstance(cb.get("name"), str)
-                and self._active_tools.is_mapped_upstream(cb["name"])
+            # Undeclared CLI calls must also reach the reverse codec, never raw passthrough.
+            cli_tools = self._active_tools if isinstance(self._active_tools, CliToolMap) else None
+            uname = cb.get("name") if btype == "tool_use" else None
+            if btype == "tool_use" and cli_tools is not None and not isinstance(uname, str):
+                return out + self._terminate_with_error(_codec_error_payload("Invalid CLI tool name"))
+            if isinstance(uname, str) and (
+                self._active_tools.is_mapped_upstream(uname)
+                or (cli_tools is not None and uname not in cli_tools.allowed_mcp)
             ):
-                uname = cb["name"]
                 # Bijective 1:1 alias tools (e.g. invoke_subagent -> Agent, read_url_content -> WebFetch):
                 # identical JSON Schema -> rename content_block.name in-place at 0 ms & 0 bytes buffered!
                 alias_native = self._active_tools.alias_native_name(uname)
                 if alias_native is not None:
                     out_idx = self._alloc_index()
                     self._passthrough_map[idx] = (out_idx, btype)
-                    self._emitted_any_tool = True
                     self._stats.early_started_tools += 1
                     self._stats.translated_calls += 1
                     ev_copy = deepcopy(event_obj)
@@ -944,9 +951,8 @@ class StreamToolFilter:
                     self._last_emit_at = self._clock()
                     return out
 
-                cli = isinstance(self._active_tools, CliToolMap)
                 if len(self._buffered) >= self._limits.max_concurrent_blocks:
-                    if cli:
+                    if cli_tools is not None:
                         return out + self._terminate_with_error(_codec_error_payload("CLI tool buffer full"))
                     out_idx = self._alloc_index()
                     self._passthrough_map[idx] = (out_idx, btype)
@@ -959,10 +965,9 @@ class StreamToolFilter:
                 init_in = deepcopy(cb.get("input", {}))
 
                 # Mode 3: Invariant Tier-1 tools emit content_block_start(native_name) at 0 ms!
-                native_name = None if cli else _early_start_native_name(self._limits, uname)
+                native_name = None if cli_tools is not None else _early_start_native_name(self._limits, uname)
                 if native_name is not None:
                     out_idx = self._alloc_index()
-                    self._emitted_any_tool = True
                     self._stats.early_started_tools += 1
                     self._buffered[idx] = _BufferedToolBlock(
                         upstream_index=idx,
@@ -1008,8 +1013,6 @@ class StreamToolFilter:
             out_idx = self._alloc_index()
             self._passthrough_map[idx] = (out_idx, btype)
             self._stats.passthrough_blocks += 1
-            if btype in _TOOL_TYPES:
-                self._emitted_any_tool = True
             out.append((event_name or "content_block_start", {**deepcopy(event_obj), "index": out_idx}))
             self._last_emit_at = self._clock()
             return out
@@ -1098,15 +1101,13 @@ class StreamToolFilter:
             return out
 
         if etype == "message_delta":
-            ev_copy = deepcopy(event_obj)
-            delta = ev_copy.get("delta")
+            delta = event_obj.get("delta")
             stop_reason = delta.get("stop_reason") if isinstance(delta, dict) else None
-            out.extend(self._close_content(drop_trailing_thinking=stop_reason == "end_turn"))
-            if self._emitted_any_tool and isinstance(delta, dict) and not delta.get("stop_reason"):
-                delta["stop_reason"] = "tool_use"
-            # Register continuation plans BEFORE message_delta/message_stop hits the wire!
-            self._register_turn_plans_once()
-            out.append((event_name or "message_delta", ev_copy))
+            has_stop = isinstance(stop_reason, str) and bool(stop_reason)
+            if has_stop:
+                out.extend(self._close_content(drop_trailing_thinking=stop_reason == "end_turn"))
+                self._register_turn_plans_once()
+            out.append((event_name or "message_delta", deepcopy(event_obj)))
             self._last_emit_at = self._clock()
             return out
 

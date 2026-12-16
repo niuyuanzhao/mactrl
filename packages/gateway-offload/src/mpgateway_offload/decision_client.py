@@ -24,6 +24,8 @@ import httpx
 from mpcore.credentials import CredentialBroker, SecretRef
 from mpcore.http_guard import EgressPolicy, validate_egress_url
 
+from .automode import _trailing_user_messages
+
 _LOGGER = logging.getLogger(__name__)
 _RETRY_IN = re.compile(r"Please retry in ([\d.]+)s", re.I)
 TIERS = ("aistudio", "bifrost")
@@ -290,11 +292,8 @@ class DecisionTierClient:
         native = policy.get("native_block") or {}
         if not policy.get("enabled", True) or not native.get("enabled", True):
             return None
-        messages = body.get("messages")
-        if not isinstance(messages, list) or not messages:
-            return None
-        last = messages[-1]
-        if not isinstance(last, dict) or last.get("role") != "user":
+        last = next(_trailing_user_messages(body.get("messages")), None)
+        if last is None:
             return None
         user_text = _text(last.get("content"))
         opening, closing = user_text.find(TRANSCRIPT_OPEN), user_text.rfind(TRANSCRIPT_CLOSE)

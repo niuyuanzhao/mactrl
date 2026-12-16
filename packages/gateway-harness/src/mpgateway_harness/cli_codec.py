@@ -19,6 +19,7 @@ from typing import Any
 
 from .cli_system import extract_cli_skeleton
 from .continuation import (
+    ParsedReadOutput,
     _compile_append,
     _compile_window_edit,
     _error_result,
@@ -508,6 +509,7 @@ def synthesize_cli_step2(
     result: dict[str, Any],
     *,
     external_truncated: bool = False,
+    parsed_override: ParsedReadOutput | None = None,
 ) -> tuple[DirectCall | None, dict[str, Any] | None]:
     """Synthesize step 2 (Write/Edit) or a short-circuit error from the step-1 Read result."""
     args = plan.orig_input
@@ -518,14 +520,16 @@ def synthesize_cli_step2(
         return None, {**result, "tool_use_id": call_id}
     if plan.kind == "cli_create":
         return None, _error_result(call_id, "File already exists and Overwrite is false.")
-    parsed = parse_claude_read_output(result.get("content"), external_truncated=external_truncated)
+    parsed = parsed_override if parsed_override is not None else parse_claude_read_output(
+        result.get("content"), external_truncated=external_truncated
+    )
     if plan.kind == "cli_append":
         call, err = _compile_append(path, args["Content"], parsed)
     else:
         if parsed.truncated:
             return None, _error_result(
                 call_id,
-                f"Cannot apply multi-edit to {path}: file exceeds single Read limit and was truncated. "
+                f"Cannot apply multi-edit to {path}: file Read was truncated and could not be completed. "
                 "Use single-target edit_file(Path, Target, Replacement) calls instead of Edits.",
             )
         spans = []
@@ -549,7 +553,23 @@ def record_cli_call_origin(
     outcome: DirectCall,
 ) -> tuple[str, str, dict[str, Any]] | None:
     """Capture minimal non-bijective call hints needed for exact history replay."""
-    clean = {k: (int(v) if isinstance(v, float) and v.is_integer() else v) for k, v in args.items() if v is not None}
+    spec_fields = CLI_TOOL_SPECS.get(upstream_name, (None, "", {}))[2]
+    noops = _NOOP_EXTRA_DEFAULTS.get(upstream_name, {})
+    clean: dict[str, Any] = {}
+    for k, v in args.items():
+        if v is None:
+            continue
+        norm_v = int(v) if isinstance(v, float) and v.is_integer() else v
+        if k in noops and k not in spec_fields:
+            if any(type(norm_v) is type(d) and norm_v == d for d in noops[k]):
+                continue
+        if spec_fields and k not in spec_fields:
+            continue
+        clean[k] = norm_v
+    if upstream_name == "read_file" and type(clean.get("StartLine")) is int and clean["StartLine"] == 0:
+        clean["StartLine"] = 1
+        if type(clean.get("EndLine")) is int and clean["EndLine"] == 0:
+            clean.pop("EndLine", None)
     if upstream_name in ("ask_question", "update_steps") or (
         upstream_name == "read_file" and "EndLine" in clean and "StartLine" not in clean
     ):
@@ -925,10 +945,19 @@ def project_cli_request(
     allowed_mcp: set[str] = set()
     used_names = set(schemas)
 
-    # Bijectively normalize declared user MCP tools (`mcp__*` -> `mcp_*`, or already `mcp_*`).
+    # First reserve already-valid single-underscore `mcp_*` tools so `mcp__*` normalization never collides.
     mcp_decls: list[dict[str, Any]] = []
     for raw_name, client_decl in clients.items():
         if raw_name in mapping:
+            continue
+        if raw_name.startswith("mcp_") and "__" not in raw_name and raw_name not in used_names:
+            used_names.add(raw_name)
+            allowed_mcp.add(raw_name)
+            mcp_decls.append(client_decl)
+
+    # Then bijectively normalize declared user MCP tools (`mcp__*` -> `mcp_*`).
+    for raw_name, client_decl in clients.items():
+        if raw_name in mapping or raw_name in allowed_mcp:
             continue
         if raw_name.startswith("mcp__"):
             norm = normalize_mcp_tool_name(raw_name, used_names)
@@ -939,10 +968,6 @@ def project_cli_request(
                 client_decl["name"] = norm
                 allowed_mcp.add(norm)
                 mcp_decls.append(client_decl)
-        elif raw_name.startswith("mcp_") and "__" not in raw_name and raw_name not in used_names:
-            used_names.add(raw_name)
-            allowed_mcp.add(raw_name)
-            mcp_decls.append(client_decl)
 
     # Track deferred mcp__* names for runtime listing rewriting if needed.
     deferred_nat_to_up: dict[str, str] = {}

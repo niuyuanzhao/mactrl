@@ -17,7 +17,7 @@ import logging
 import math
 import re
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from copy import deepcopy
 from typing import Any
 
@@ -79,20 +79,29 @@ def claude_feature_record(config: Any) -> dict[str, Any]:
         raise FeatureRecordInvalid(str(exc)) from exc
 
 
+def _trailing_user_messages(messages: Any) -> Iterator[dict[str, Any]]:
+    """Yield the final contiguous user run newest first, skipping instruction trailers."""
+    if not isinstance(messages, list):
+        return
+    found_user = False
+    for message in reversed(messages):
+        role = message.get("role") if isinstance(message, dict) else None
+        if not isinstance(role, str):
+            break
+        if not found_user and role in ("system", "developer"):
+            continue
+        if role != "user":
+            break
+        found_user = True
+        yield message
+
+
 def identify(body: Any, record: Mapping[str, Any] | None) -> str | None:
     """``None`` for ordinary requests, ``block``/``severity`` for verified classifier calls, else ``unverified``."""
     if not isinstance(body, dict) or body.get("tools"):
         return None
     spec = ((record or {}).get("features") or {}).get("auto_mode") or {}
-    messages = body.get("messages")
-    if (not isinstance(messages, list) or not messages or not isinstance(messages[-1], dict)
-            or messages[-1].get("role") != "user"):
-        return None
-    trailing = []
-    for message in reversed(messages):
-        if not isinstance(message, dict) or message.get("role") != "user":
-            break
-        trailing.append(text(message.get("content"), separator="\n"))
+    trailing = [text(message.get("content")) for message in _trailing_user_messages(body.get("messages"))]
     envelope = "\n".join(reversed(trailing))
     contract = spec.get("request_contract") or {}
     opening_tag = contract.get("opening", "<transcript>")

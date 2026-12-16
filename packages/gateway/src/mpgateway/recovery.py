@@ -1,7 +1,8 @@
 """Split a compaction request that does not fit, then reattach the newest part.
 
-Only requests marked as compaction are split; the last message is the client's
-compaction directive. The upstream's ``N tokens > M maximum`` locates the cut: the
+Only requests marked as compaction are split; the final user message before any
+system/developer trailers is the client's compaction directive. The upstream's
+``N tokens > M maximum`` locates the cut: the
 longest prefix that fits (on a tool-exchange-safe user boundary) is summarized first,
 and the suffix is appended verbatim after that summary and sent with the same
 directive. The client keeps owning the compaction boundary and the final answer.
@@ -34,6 +35,17 @@ class AttemptResult:
 
 
 Execute = Callable[[dict[str, Any]], Awaitable[AttemptResult]]
+
+
+def _compaction_directive_index(messages: list[Any]) -> int | None:
+    """Locate a final user directive before notices, with at least two history messages."""
+    for index in range(len(messages) - 1, 1, -1):
+        message = messages[index]
+        role = message.get("role") if isinstance(message, Mapping) else None
+        if isinstance(role, str) and role in ("system", "developer"):
+            continue
+        return index if role == "user" else None
+    return None
 
 
 def safe_cuts(history: list[Any]) -> list[int]:
@@ -92,14 +104,11 @@ class CompactionRecovery:
     async def run(self, body: Mapping[str, Any], initial: AttemptResult, execute: Execute) -> AttemptResult:
         """Recover a failed compaction call; returns the final result (the initial one when unsplittable)."""
         messages = body.get("messages")
-        if not isinstance(messages, list) or len(messages) < 3:
-            return initial
-        directive = messages[-1]
-        if not isinstance(directive, Mapping) or directive.get("role") != "user":
+        if not isinstance(messages, list) or (directive_idx := _compaction_directive_index(messages)) is None:
             return initial
         self._rate_splits = 0
         self._rate_proven_healthy = False
-        return await self._compact(body, messages[:-1], directive, initial, execute)
+        return await self._compact(body, messages[:directive_idx], messages[directive_idx:], initial, execute)
 
     def _can_split(self, failure: UpstreamFailure | None, history: list[Any]) -> bool:
         if failure is None:
@@ -116,14 +125,14 @@ class CompactionRecovery:
             return True
         return sum(len(json.dumps(m, ensure_ascii=False).encode()) for m in history) >= 8_000_000
 
-    async def _call(self, body: Mapping[str, Any], history: list[Any], directive: Mapping[str, Any],
+    async def _call(self, body: Mapping[str, Any], history: list[Any], directive_tail: list[Any],
                     execute: Execute) -> AttemptResult | None:
         if self.remaining <= 0:
             return None
         self.remaining -= 1
-        return await execute({**body, "stream": False, "messages": [*history, directive]})
+        return await execute({**body, "stream": False, "messages": [*history, *directive_tail]})
 
-    async def _compact(self, body: Mapping[str, Any], history: list[Any], directive: Mapping[str, Any],
+    async def _compact(self, body: Mapping[str, Any], history: list[Any], directive_tail: list[Any],
                        result: AttemptResult, execute: Execute) -> AttemptResult:
         failure = result.failure
         if not self._can_split(failure, history) or self.remaining < 2 or len(history) < 2:
@@ -137,16 +146,16 @@ class CompactionRecovery:
             self._rate_splits += 1
         cut, basis = locate(history, cuts, failure)
         prefix, suffix = history[:cut], history[cut:]
-        key = hashlib.sha256(json.dumps([body.get("system"), prefix, directive], sort_keys=True,
+        key = hashlib.sha256(json.dumps([body.get("system"), prefix, directive_tail], sort_keys=True,
                                         ensure_ascii=False).encode()).hexdigest()
         summary = self.summaries.get(key)
         if summary is None:
             self.events.append({"kind": "split", "basis": basis, "prefix": len(prefix), "suffix": len(suffix)})
-            compacted = await self._call(body, prefix, directive, execute)
+            compacted = await self._call(body, prefix, directive_tail, execute)
             if compacted is None:
                 return result
             if not compacted.ok:
-                compacted = await self._compact(body, prefix, directive, compacted, execute)
+                compacted = await self._compact(body, prefix, directive_tail, compacted, execute)
             if not compacted.ok:
                 return compacted
             if isinstance(compacted.message, Mapping) and compacted.message.get("stop_reason") == "refusal":
@@ -157,11 +166,11 @@ class CompactionRecovery:
             self._rate_proven_healthy = True
             self.summaries[key] = summary
         self.events.append({"kind": "reattach", "basis": basis, "summarized": len(prefix), "preserved": len(suffix)})
-        continued = await self._call(body, [summary, *suffix], directive, execute)
+        continued = await self._call(body, [summary, *suffix], directive_tail, execute)
         if continued is None:
             return result
         if not continued.ok and self._can_split(continued.failure, [summary, *suffix]):
-            continued = await self._compact(body, [summary, *suffix], directive, continued, execute)
+            continued = await self._compact(body, [summary, *suffix], directive_tail, continued, execute)
         if continued.ok:
             self.events.append({"kind": "complete", "calls_remaining": self.remaining})
         return continued

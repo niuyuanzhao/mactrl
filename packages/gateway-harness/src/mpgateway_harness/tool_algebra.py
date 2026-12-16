@@ -550,8 +550,14 @@ def _reverse_write_to_file(
     if not isinstance(content, str):
         return CodecFailure("write_to_file requires string CodeContent", "write_to_file", args)
 
-    append = args.get("Append") is True
-    overwrite = args.get("Overwrite")
+    raw_append = args.get("Append")
+    raw_overwrite = args.get("Overwrite")
+    if raw_append is not None and type(raw_append) is not bool:
+        return CodecFailure("write_to_file Append must be a boolean", "write_to_file", args)
+    if raw_overwrite is not None and type(raw_overwrite) is not bool:
+        return CodecFailure("write_to_file Overwrite must be a boolean", "write_to_file", args)
+    append = raw_append is True
+    overwrite = raw_overwrite
 
     # Tier 3a: Append -> Step 1 Read(file_path), Step 2 Edit (or Write if empty/missing).
     if append:
@@ -1312,7 +1318,7 @@ class ToolAlgebra:
                 previous_folds = {}
                 continue
             role = msg.get("role")
-            if role in ("system", "developer"):
+            if isinstance(role, str) and role in ("system", "developer"):
                 continue
             folds = previous_folds
             previous_folds = {}
@@ -1320,7 +1326,12 @@ class ToolAlgebra:
                 continue
             if role == "assistant":
                 j = i + 1
-                while j < len(out_messages) and isinstance(out_messages[j], dict) and out_messages[j].get("role") in ("system", "developer"):
+                while (
+                    j < len(out_messages)
+                    and isinstance(out_messages[j], dict)
+                    and isinstance(out_messages[j].get("role"), str)
+                    and out_messages[j].get("role") in ("system", "developer")
+                ):
                     j += 1
                 next_msg = out_messages[j] if j < len(out_messages) else None
                 adjacent_results = (

@@ -51,7 +51,7 @@ from .failures import UpstreamFailure, classify_transport_error, coerce, from_ev
 from .health import HealthStore
 from .dialects import AnthropicToChatStream, AnthropicToResponsesStream
 from .provenance import FallbackMarkers, ThinkingOrigin
-from .recovery import AttemptResult, CompactionRecovery, safe_cuts
+from .recovery import AttemptResult, CompactionRecovery, _compaction_directive_index, safe_cuts
 from .streams import SourceGate, _Peek, _settle, estimate_tokens, peek_until_commit
 from .providers import ProviderRequest, request_url
 from .responses import RouteOutcome, anthropic_sse, error_sse, exhausted_outcome, failure_details, failure_log, \
@@ -919,10 +919,12 @@ class RouteRunner:
         else:
             first = await execute(body)
         failure = first.failure
-        messages = body.get("messages") if isinstance(body.get("messages"), list) else []
+        messages = body.get("messages")
+        directive_idx = _compaction_directive_index(messages) if isinstance(messages, list) else None
         splittable = failure is not None and (failure.category == "too_long" or (
             failure.category == "rate" and not self._is_agy_content_rejection(candidate, failure)
-            and failure.local_code != "queue_timeout" and len(messages) >= 3 and safe_cuts(messages[:-1])))
+            and failure.local_code != "queue_timeout" and directive_idx is not None
+            and safe_cuts(messages[:directive_idx])))
         result = first
         if splittable:
             remaining = state.started + float(recovery_cfg.get("timeout_seconds", 540)) - time.monotonic()
@@ -2100,6 +2102,15 @@ class RouteRunner:
                             message, dialect="anthropic", binding=harness_binding)
                     except TypeError:
                         message = self.plugins.rewrite_json_response_tools(message, dialect="anthropic")
+                    if isinstance(message, Mapping) and message.get("type") == "error":
+                        state.other_failure = True
+                        state.errors.append({"model": candidate.id, "status": 200,
+                                             "error": "response_tool_translation_failed"})
+                        self._emit_perf(state, kind="attempt", status="error", candidate=candidate, http_status=200,
+                                        started=attempt_started, mode="aggregate",
+                                        transport=self._transport_label(call_candidate), attempt_no=attempt_no,
+                                        upstream_stream=agg_meta.get("upstream_stream", force_stream))
+                        continue
                 bad = invalid_tool_uses(message, candidate_body)
                 if bad:
                     state.other_failure = True

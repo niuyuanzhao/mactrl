@@ -32,7 +32,7 @@ from .continuation import (
     ParsedReadOutput,
     _extract_truncated_read_paths,
     _is_path_externally_truncated,
-    _next_non_system,
+    _is_system_message,
     parse_claude_read_output,
 )
 from .tool_algebra import _extract_tool_result_text
@@ -100,6 +100,8 @@ class RecentReadIndex:
                 continue
             role = msg.get("role")
             if role == "assistant":
+                turn_mutated_paths: set[str] = set()
+                turn_mutated_all = False
                 for block in msg["content"]:
                     if not isinstance(block, dict) or block.get("type") != "tool_use":
                         continue
@@ -117,23 +119,62 @@ class RecentReadIndex:
                         p = _norm_path(inp.get("AbsolutePath"))
                         is_full = inp.get("StartLine") is None and inp.get("EndLine") is None and not inp.get("Pages")
                         pending_calls[cid] = ("read", p, is_full)
+                    elif name == "read_file":
+                        p = _norm_path(inp.get("Path"))
+                        is_full = inp.get("StartLine") is None and inp.get("EndLine") is None
+                        pending_calls[cid] = ("read", p, is_full)
                     elif name in ("Edit", "Write"):
                         p = _norm_path(inp.get("file_path"))
                         if p:
-                            entries.pop(p, None)
+                            turn_mutated_paths.add(p)
                     elif name in ("replace_file_content", "multi_replace_file_content", "write_to_file"):
                         p = _norm_path(inp.get("TargetFile"))
                         if p:
-                            entries.pop(p, None)
+                            turn_mutated_paths.add(p)
+                    elif name in ("edit_file", "write_file"):
+                        p = _norm_path(inp.get("Path"))
+                        if p:
+                            turn_mutated_paths.add(p)
                     elif name in ("Bash", "run_command"):
                         cmd = inp.get("command") if name == "Bash" else inp.get("CommandLine")
                         if _bash_might_mutate_files(cmd):
                             # Conservative: shell command could have modified any file on disk.
-                            entries.clear()
+                            turn_mutated_all = True
+
+                if turn_mutated_all:
+                    entries.clear()
+                    for pcid, (_, ppath, _) in list(pending_calls.items()):
+                        pending_calls[pcid] = ("tainted", ppath, False)
+                elif turn_mutated_paths:
+                    for p in turn_mutated_paths:
+                        entries.pop(p, None)
+                    for pcid, (_, ppath, _) in list(pending_calls.items()):
+                        if ppath in turn_mutated_paths:
+                            pending_calls[pcid] = ("tainted", ppath, False)
 
             elif role == "user":
-                _, following_system = _next_non_system(messages, msg_idx + 1)
-                trunc_paths, trunc_wildcard = _extract_truncated_read_paths(following_system)
+                attached_system: list[Any] = []
+                prev_idx = msg_idx - 1
+                while prev_idx >= 0 and _is_system_message(messages[prev_idx]):
+                    attached_system.append(messages[prev_idx])
+                    prev_idx -= 1
+                attached_system.reverse()
+                scan_idx = msg_idx + 1
+                while scan_idx < len(messages):
+                    nxt = messages[scan_idx]
+                    if _is_system_message(nxt):
+                        attached_system.append(nxt)
+                        scan_idx += 1
+                    elif (
+                        isinstance(nxt, dict)
+                        and nxt.get("role") == "user"
+                        and isinstance(nxt.get("content"), list)
+                        and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in nxt["content"])
+                    ):
+                        scan_idx += 1
+                    else:
+                        break
+                trunc_paths, trunc_wildcard = _extract_truncated_read_paths(attached_system)
                 for block in msg["content"]:
                     if not isinstance(block, dict) or block.get("type") != "tool_result":
                         continue
@@ -141,10 +182,12 @@ class RecentReadIndex:
                     if not isinstance(tid, str) or tid not in pending_calls:
                         continue
                     kind, path, is_full = pending_calls.pop(tid)
-                    if kind != "read" or not path:
+                    if not path:
                         continue
-                    # A newer unreadable result must not leave a stale full-file snapshot usable.
+                    # A newer unreadable or tainted result must not leave a stale snapshot usable.
                     entries.pop(path, None)
+                    if kind != "read":
+                        continue
                     if block.get("is_error"):
                         continue
                     ext_trunc = _is_path_externally_truncated(path, trunc_paths, trunc_wildcard)

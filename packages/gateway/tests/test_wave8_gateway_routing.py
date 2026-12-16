@@ -535,7 +535,10 @@ def test_runtime_mounts_plugin_perf_release_and_bridge_routes(tmp_path: Path) ->
     assert all(reply.status_code != 404 for reply in replies.values()), {k: v.status_code for k, v in replies.items()}
 
 
-def test_compaction_request_too_long_is_split_and_reattached(tmp_path: Path) -> None:
+@pytest.mark.parametrize("trailing_system", [[], [
+    {"role": "system", "content": "System notice"}, {"role": "developer", "content": "Developer notice"},
+]])
+def test_compaction_request_too_long_is_split_and_reattached(tmp_path: Path, trailing_system) -> None:
     from mpgateway.recovery import locate, safe_cuts
 
     history = [
@@ -553,7 +556,7 @@ def test_compaction_request_too_long_is_split_and_reattached(tmp_path: Path) -> 
                               (200, sse(message_events({"type": "text", "text": "SUMMARY"}))),
                               (200, sse(message_events({"type": "text", "text": "FINAL"}))))
     app = build(tmp_path, transport)
-    body = {"model": "main", "max_tokens": 64, "stream": True, "messages": [*history, directive]}
+    body = {"model": "main", "max_tokens": 64, "stream": True, "messages": [*history, directive, *trailing_system]}
     headers = {"x-claude-code-request-class": "compaction", "x-claude-code-session-id": "s-compact"}
 
     async def go():
@@ -563,9 +566,9 @@ def test_compaction_request_too_long_is_split_and_reattached(tmp_path: Path) -> 
     reply = run(go())
     assert reply.status_code == 200 and b"FINAL" in reply.content and len(transport.calls) == 3
     second, third = transport.calls[1].body["messages"], transport.calls[2].body["messages"]
-    assert len(second) == 5 and second[-1]["content"] == "Summarize the conversation."
-    assert third[0] == {"role": "user", "content": [{"type": "text", "text": "SUMMARY"}]}
-    assert len(third) == 4 and third[1]["content"].startswith("more ")
+    assert second == [*history[:4], directive, *trailing_system]
+    summary = {"role": "user", "content": [{"type": "text", "text": "SUMMARY"}]}
+    assert third == [summary, *history[4:], directive, *trailing_system]
     from mpgateway.failures import from_http as parse
     assert locate(history, [2, 4], parse(400, too_long))[1] == "located"
     assert app.state.health.cooldowns() == {}

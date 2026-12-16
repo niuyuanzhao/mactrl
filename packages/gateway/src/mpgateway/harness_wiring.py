@@ -17,11 +17,12 @@ without global module singletons:
 from __future__ import annotations
 
 import copy
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 import json
 import logging
 from pathlib import Path
+import re
 from threading import Lock
 from typing import Any
 
@@ -175,24 +176,31 @@ def has_mappable_tools(body: Any) -> bool:
     return False
 
 
+def _trailing_user_messages(body: Any) -> Iterator[Mapping[str, Any]]:
+    """Yield the trailing user run newest first, ignoring system/developer notices."""
+    messages = body.get("messages") if isinstance(body, Mapping) else None
+    if not isinstance(messages, list):
+        return
+    for message in reversed(messages):
+        role = message.get("role") if isinstance(message, Mapping) else None
+        if not isinstance(role, str):
+            break
+        if role in ("system", "developer"):
+            continue
+        if role != "user":
+            break
+        yield message
+
+
+def _trailing_tool_results(body: Any) -> Iterator[Mapping[str, Any]]:
+    for message in _trailing_user_messages(body):
+        content = message.get("content")
+        if isinstance(content, list):
+            yield from (block for block in content if isinstance(block, Mapping) and block.get("type") == "tool_result")
+
+
 def _has_trailing_tool_result(body: Any) -> bool:
-    if not isinstance(body, Mapping):
-        return False
-    messages = body.get("messages")
-    if not isinstance(messages, list) or len(messages) < 2:
-        return False
-    idx = len(messages) - 1
-    while idx >= 0 and isinstance(messages[idx], Mapping) and messages[idx].get("role") in ("system", "developer"):
-        idx -= 1
-    if idx < 1:
-        return False
-    last = messages[idx]
-    if not isinstance(last, Mapping) or last.get("role") != "user":
-        return False
-    content = last.get("content")
-    if not isinstance(content, list):
-        return False
-    return any(isinstance(b, Mapping) and b.get("type") == "tool_result" for b in content)
+    return next(_trailing_tool_results(body), None) is not None
 
 
 def _candidate_channel(candidate: Any) -> str:
@@ -247,10 +255,10 @@ def _is_readonly_auxiliary_fast_path(body: Mapping[str, Any], *, route_name: str
         return False
     if (route_name or "").strip().lower() == "auxiliary-fast":
         return True
-    messages = body.get("messages")
-    if not isinstance(messages, list) or not messages:
+    last_msg = next(_trailing_user_messages(body), None)
+    if last_msg is None:
         return False
-    last_content = messages[-1].get("content") if isinstance(messages[-1], dict) else None
+    last_content = last_msg.get("content")
     texts: list[str] = []
     if isinstance(last_content, str):
         texts.append(last_content)
@@ -291,6 +299,7 @@ class HarnessWiring:
             "specialized": 0,
             "bare_identity_added": 0,
             "intercepted": 0,
+            "orphan_synthetic_results": 0,
             "stream_filters": 0,
             "aggregated": 0,
             "skipped_no_tools": 0,
@@ -378,6 +387,8 @@ class HarnessWiring:
             tr = self._translator
         if tr is not None:
             tr.continuations.start()
+        elif self._state_path is not None and self._state_path.is_file():
+            self._get_translator()
 
     def stop(self, timeout: float = 3.0) -> bool:
         """Flush continuation fold state and stop the background writer."""
@@ -388,7 +399,7 @@ class HarnessWiring:
 
     @property
     def translator(self) -> HarnessTranslator | None:
-        """Initialized ``HarnessTranslator`` instance, or ``None`` until first coding turn."""
+        """Return the translator if initialized, without loading state."""
         with self._lock:
             return self._translator
 
@@ -721,21 +732,31 @@ class HarnessWiring:
             return None
         with self._lock:
             tr = self._translator
-        if tr is None:
-            return None
         try:
-            if tr.drift_guard.is_halted:
-                return None
-            decision = tr.continuations.check_intercept(dict(payload), drift_guard=tr.drift_guard)
-            if tr.drift_guard.is_halted:
+            if tr is None and self._state_path is not None and self._state_path.is_file():
+                tr = self._get_translator()
+            if tr is not None:
+                if tr.drift_guard.is_halted:
+                    return None
+                decision = tr.continuations.check_intercept(dict(payload), drift_guard=tr.drift_guard)
+                if tr.drift_guard.is_halted:
+                    with self._lock:
+                        self._stats["halted_fallbacks"] += 1
+                    return None
+                if decision is not None:
+                    with self._lock:
+                        self._stats["intercepted"] += 1
+                    return decision.synthetic_message
+            orphan_count = sum(
+                1 for block in _trailing_tool_results(payload)
+                if isinstance(tid := block.get("tool_use_id"), str)
+                and re.search(r"(?:__|toolu_ht_[0-9a-f]{16}_)(?:s1|p\d+|r1)(?:_\d+)?\Z", tid)
+            )
+            if orphan_count:
                 with self._lock:
-                    self._stats["halted_fallbacks"] += 1
-                return None
-            if decision is None:
-                return None
-            with self._lock:
-                self._stats["intercepted"] += 1
-            return decision.synthetic_message
+                    self._stats["orphan_synthetic_results"] += orphan_count
+                _LOGGER.warning("Unmatched synthetic continuation tool_result observed: count=%d", orphan_count)
+            return None
         except Exception as exc:  # noqa: BLE001
             self._record_error(f"intercept:{type(exc).__name__}: {exc}")
             return None

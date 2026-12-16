@@ -624,8 +624,8 @@ def test_benign_cli_arg_normalization_and_diagnostic_rejection():
 
 
 @pytest.mark.parametrize("sys_as_list", [False, True])
-def test_multi_edit_intercepts_and_folds_past_trailing_system_truncation_and_task_reminder(sys_as_list):
-    """Regression: Claude Code trailing role=system notices (PARTIAL view / task_reminder) must not bypass intercept or hide truncation."""
+def test_multi_edit_paginates_past_trailing_system_truncation_and_folds(sys_as_list):
+    """Regression: trailing role=system PARTIAL view triggers paginated Read(offset=...) so large-file multi-edits SUCCEED and fold cleanly."""
     tr, _, request = _session()
     binding = _prepare(tr, request).binding
     p_small = "/project/small.c"
@@ -633,7 +633,7 @@ def test_multi_edit_intercepts_and_folds_past_trailing_system_truncation_and_tas
     p_huge = "/project/huge.c"
     calls = [
         _tool("edit_file", {"Path": p_small, "Edits": [{"Target": "old_a", "Replacement": "new_a"}, {"Target": "old_b", "Replacement": "new_b"}]}, id="c_small"),
-        _tool("edit_file", {"Path": p_part, "Edits": [{"Target": "foo", "Replacement": "bar"}]}, id="c_part"),
+        _tool("edit_file", {"Path": p_part, "Edits": [{"Target": "foo", "Replacement": "bar"}, {"Target": "tail_old", "Replacement": "tail_new"}]}, id="c_part"),
         _tool("edit_file", {"Path": p_huge, "Edits": [{"Target": "baz", "Replacement": "qux"}]}, id="c_huge"),
     ]
     out = _translate(tr, binding, deepcopy(calls), True)
@@ -644,8 +644,8 @@ def test_multi_edit_intercepts_and_folds_past_trailing_system_truncation_and_tas
     ]
 
     trunc_banner = (
-        f"[Truncated: PARTIAL view — {p_part}: showing lines 1-1738 of 2723 total (33288 tokens, cap 25000). "
-        "Call Read with offset=1739 limit=1738 for the next page.]"
+        f"[Truncated: PARTIAL view — {p_part}: showing lines 1-2 of 4 total (33288 tokens, cap 25000). "
+        "Call Read with offset=3 limit=2 for the next page.]"
     )
     sys_text = f"{trunc_banner}\n\nHere are the existing tasks:\n#1. [in_progress] Finish audit"
     sys_msg = {
@@ -670,25 +670,52 @@ def test_multi_edit_intercepts_and_folds_past_trailing_system_truncation_and_tas
         ],
     }
 
-    # Step 1 MUST be intercepted despite trailing role=system; only p_small gets Step 2 Edit while p_part short-circuits as truncated!
-    turn = tr.prepare_request(step1_history, target_model=_TARGETS["gemini"])
-    assert turn.action == "intercept"
-    second = turn.intercept.synthetic_message["content"]
+    # Turn 1 intercept: automatically fetches Page 2 for p_part (offset=3) while preserving c_small & c_huge results!
+    page_turn = tr.prepare_request(step1_history, target_model=_TARGETS["gemini"])
+    assert page_turn.action == "intercept"
+    page_calls = page_turn.intercept.synthetic_message["content"]
+    assert page_calls == [
+        _tool("Read", {"file_path": p_part, "offset": 3}, id="c_part__p1")
+    ]
+
+    # Turn 2 intercept: Page 2 completes p_part -> BOTH c_small AND c_part get atomic Step-2 Edits!
+    page2_history = {
+        **step1_history,
+        "messages": [
+            *step1_history["messages"],
+            {"role": "assistant", "content": page_calls},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c_part__p1", "content": "3→mid\n4→tail_old"}]},
+        ],
+    }
+    turn2 = tr.prepare_request(page2_history, target_model=_TARGETS["gemini"])
+    assert turn2.action == "intercept"
+    second = turn2.intercept.synthetic_message["content"]
     assert second == [
         _tool(
             "Edit",
             {"file_path": p_small, "old_string": "old_a\nold_b", "new_string": "new_a\nnew_b", "replace_all": False},
             id=step2_id("c_small"),
-        )
+        ),
+        _tool(
+            "Edit",
+            {"file_path": p_part, "old_string": "foo\nrest\nmid\ntail_old", "new_string": "bar\nrest\nmid\ntail_new", "replace_all": False},
+            id=step2_id("c_part"),
+        ),
     ]
 
-    # Step 2 returns with another trailing role=system task reminder; must complete and fold cleanly across interleaved system messages.
+    # Step 2 returns with another trailing role=system task reminder; all 6 messages collapse cleanly to 2!
     step2_history = {
-        **step1_history,
+        **page2_history,
         "messages": [
-            *step1_history["messages"],
+            *page2_history["messages"],
             {"role": "assistant", "content": second},
-            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": step2_id("c_small"), "content": "Updated small.c"}]},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": step2_id("c_small"), "content": "Updated small.c"},
+                    {"type": "tool_result", "tool_use_id": step2_id("c_part"), "content": "Updated partial.c"},
+                ],
+            },
             {"role": "system", "content": "Here are the existing tasks:\n#1. [in_progress] Finish audit"},
         ],
     }
@@ -701,13 +728,11 @@ def test_multi_edit_intercepts_and_folds_past_trailing_system_truncation_and_tas
     user_res_msg = next(m for m in msgs if m.get("role") == "user" and isinstance(m.get("content"), list))
     by_id = {b["tool_use_id"]: b for b in user_res_msg["content"] if b.get("type") == "tool_result"}
     assert by_id["c_small"]["content"] == "Updated small.c" and not by_id["c_small"].get("is_error")
-    assert by_id["c_part"]["is_error"] is True and "truncated" in by_id["c_part"]["content"].lower()
-    assert "edit_file(Path, Target, Replacement)" in by_id["c_part"]["content"]
+    assert by_id["c_part"]["content"] == "Updated partial.c" and not by_id["c_part"].get("is_error")
     assert by_id["c_huge"]["is_error"] is True and "421.7KB" in by_id["c_huge"]["content"]
-    # Synthetic probe truncation banner for folded p_part is stripped while task reminder stays intact.
     import json
     all_wire = json.dumps(msgs)
-    assert "__s1" not in all_wire and "__s2" not in all_wire
+    assert "__s1" not in all_wire and "__p1" not in all_wire and "__s2" not in all_wire
     assert "PARTIAL view" not in all_wire
     assert "Finish audit" in all_wire
 
@@ -737,18 +762,33 @@ def test_all_short_circuit_multi_edit_with_trailing_system_folds_without_looping
             },
             {
                 "role": "system",
-                "content": [{"type": "text", "text": f"[Truncated: PARTIAL view — {p_part}: showing lines 1-1738 of 2723 total]"}],
+                "content": [{"type": "text", "text": f"[Truncated: PARTIAL view — {p_part}: showing lines 1-2 of 4 total]"}],
             },
         ],
     }
-    replay = _prepare(tr, step1_history)
+    # Page 2 fails with unrecognized truncation -> all short-circuit and fold cleanly without looping!
+    page_turn = tr.prepare_request(step1_history, target_model=_TARGETS["gemini"])
+    assert page_turn.action == "intercept"
+    page_calls = page_turn.intercept.synthetic_message["content"]
+    page2_fail = {
+        **step1_history,
+        "messages": [
+            *step1_history["messages"],
+            {"role": "assistant", "content": page_calls},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": page_calls[0]["id"], "content": "3→baz"}]},
+            {"role": "system", "content": "[Truncated: output omitted due to token budget]"},
+        ],
+    }
+    replay = _prepare(tr, page2_fail)
     assert replay.action == "forward"
     msgs = replay.body["messages"]
-    assert [m["role"] for m in msgs] == ["user", "assistant", "user"]
+    assert [m["role"] for m in msgs][:3] == ["user", "assistant", "user"]
     assert msgs[1]["content"] == calls
     res = {b["tool_use_id"]: b for b in msgs[2]["content"]}
     assert res["c_part"]["is_error"] is True and "truncated" in res["c_part"]["content"].lower()
     assert res["c_huge"]["is_error"] is True and "421.7KB" in res["c_huge"]["content"]
+    import json
+    assert "PARTIAL view" not in json.dumps(msgs)
 
 
 def test_unrecognized_system_truncation_banner_fails_closed():
@@ -769,3 +809,125 @@ def test_unrecognized_system_truncation_banner_fails_closed():
     assert replay.action == "forward"
     res = replay.body["messages"][2]["content"][0]
     assert res["tool_use_id"] == "c_wc" and res["is_error"] is True and "truncated" in res["content"].lower()
+
+
+def test_large_2723_line_file_paginated_multi_edit_uses_compact_unique_window():
+    """Models the exact 2723-line packages.c scenario: 2-page Read -> compact atomic Edit -> 2-message fold."""
+    tr, _, request = _session()
+    binding = _prepare(tr, request).binding
+    big_path = "/project/packages.c"
+    lines = [f"static int item_{n:04d}(void) {{ return {n} * 3 + 1; }}" for n in range(1, 2724)]
+    lines[1999] = "static int target_one(void) { return OLD_VAL_ONE; }"
+    lines[2005] = "static int target_two(void) { return OLD_VAL_TWO; }"
+    call = _tool(
+        "edit_file",
+        {
+            "Path": big_path,
+            "Edits": [
+                {"Target": "OLD_VAL_ONE", "Replacement": "NEW_VAL_ONE"},
+                {"Target": "OLD_VAL_TWO", "Replacement": "NEW_VAL_TWO"},
+            ],
+        },
+        id="c_pkg",
+    )
+    out = _translate(tr, binding, [call], True)
+    page1_content = "\n".join(f"{i}→{lines[i - 1]}" for i in range(1, 1739))
+    page2_content = "\n".join(f"{i}→{lines[i - 1]}" for i in range(1739, 2724))
+
+    hist1 = {
+        **request,
+        "messages": [
+            *request["messages"],
+            {"role": "assistant", "content": out["content"]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": step1_id("c_pkg"), "content": page1_content}]},
+            {"role": "system", "content": f"[Truncated: PARTIAL view — {big_path}: showing lines 1-1738 of 2723 total]"},
+        ],
+    }
+    t1 = tr.prepare_request(hist1, target_model=_TARGETS["gemini"])
+    assert t1.action == "intercept"
+    p1 = t1.intercept.synthetic_message["content"]
+    assert p1 == [_tool("Read", {"file_path": big_path, "offset": 1739}, id="c_pkg__p1")]
+
+    hist2 = {
+        **hist1,
+        "messages": [
+            *hist1["messages"],
+            {"role": "assistant", "content": p1},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c_pkg__p1", "content": page2_content}]},
+        ],
+    }
+    t2 = tr.prepare_request(hist2, target_model=_TARGETS["gemini"])
+    assert t2.action == "intercept"
+    s2 = t2.intercept.synthetic_message["content"]
+    assert len(s2) == 1 and s2[0]["name"] == "Edit"
+    old_s = s2[0]["input"]["old_string"]
+    new_s = s2[0]["input"]["new_string"]
+    full_text = "\n".join(lines)
+    # Compact unique slice instead of all 2723 lines, and applying it yields the exact multi-edit result!
+    assert len(old_s) < 2000
+    assert full_text.count(old_s) == 1
+    assert full_text.replace(old_s, new_s, 1) == full_text.replace("OLD_VAL_ONE", "NEW_VAL_ONE").replace("OLD_VAL_TWO", "NEW_VAL_TWO")
+
+    hist3 = {
+        **hist2,
+        "messages": [
+            *hist2["messages"],
+            {"role": "assistant", "content": s2},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": s2[0]["id"], "content": "Updated packages.c"}]},
+        ],
+    }
+    final = _prepare(tr, hist3)
+    assert final.action == "forward"
+    assert [m["role"] for m in final.body["messages"]] == ["user", "assistant", "user"]
+    assert final.body["messages"][1]["content"] == [call]
+    assert final.body["messages"][2]["content"][0]["tool_use_id"] == "c_pkg"
+    assert final.body["messages"][2]["content"][0]["content"] == "Updated packages.c"
+
+
+def test_cli_origin_strips_noop_defaults_and_mcp_reserves_single_underscore_names():
+    tr, _, request = _session()
+    # 1. MCP normalization must preserve existing single-underscore mcp_foo_bar even when mcp__foo__bar appears first.
+    req_mcp = deepcopy(request)
+    req_mcp["tools"].extend([
+        {"name": "mcp__foo__bar", "description": "double", "input_schema": {"type": "object", "properties": {}}},
+        {"name": "mcp_foo_bar", "description": "single", "input_schema": {"type": "object", "properties": {}}},
+    ])
+    dec = _prepare(tr, req_mcp)
+    wire_names = [t["name"] for t in dec.body["tools"]]
+    assert "mcp_foo_bar" in wire_names
+    assert dec.binding.active_tools.native_to_primary["mcp__foo__bar"] != "mcp_foo_bar"
+    assert dec.binding.active_tools.native_to_primary["mcp__foo__bar"] in wire_names
+    assert len(wire_names) == len(set(wire_names))
+
+    # 2. record_cli_call_origin strips _NOOP_EXTRA_DEFAULTS (ByteOffset=0) so history replay passes _valid().
+    out = _translate(
+        tr, dec.binding,
+        [_tool("read_file", {"Path": _PATH, "EndLine": 10, "ByteOffset": 0}, id="rf_noop")],
+        False,
+    )
+    assert out["content"] == [_tool("Read", {"file_path": _PATH, "offset": 1, "limit": 10}, id="rf_noop")]
+    replay_req = {
+        **req_mcp,
+        "messages": [
+            *req_mcp["messages"],
+            {"role": "assistant", "content": out["content"]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "rf_noop", "content": "1→hi"}]},
+        ],
+    }
+    rep = _prepare(tr, replay_req)
+    asst_call = rep.body["messages"][1]["content"][0]
+    assert asst_call["name"] == "read_file"
+    assert asst_call["input"] == {"Path": _PATH, "EndLine": 10}
+
+
+def test_cli_aggregate_rejects_undeclared_tool_matching_stream_filter():
+    tr, _, request = _session()
+    binding = _prepare(tr, request).binding
+    bad_msg = {
+        "id": "m_bad", "type": "message", "role": "assistant", "model": "m",
+        "stop_reason": "tool_use",
+        "content": [_tool("hallucinated_tool", {"x": 1}, id="u1")],
+    }
+    res = tr.translate_response(binding, bad_msg)
+    assert res["type"] == "error"
+    assert "hallucinated_tool" in res["error"]["message"]

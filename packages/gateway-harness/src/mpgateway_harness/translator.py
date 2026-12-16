@@ -1592,6 +1592,7 @@ class HarnessTranslator:
 
         new_content: list[Any] = []
         turn_plans: dict[str, ContinuationPlan] = {}
+        turn_step1_ids: dict[str, str] = {}
         optimistic_calls: list[OptimisticCallRecord] = []
         call_origins: list[tuple[str, str, dict[str, Any]]] = []
         fanout_meta: list[tuple[str, str, dict[str, Any]]] = []
@@ -1608,7 +1609,13 @@ class HarnessTranslator:
             if not block.get("id"):
                 block["id"] = _new_tool_call_id()
             call_id = str(block["id"])
-            if not isinstance(name, str) or not binding.active_tools.is_mapped_upstream(name):
+            cli_tools = binding.active_tools if isinstance(binding.active_tools, CliToolMap) else None
+            if cli_tools is not None and not isinstance(name, str):
+                return _codec_error_payload("Invalid CLI tool name")
+            if not isinstance(name, str) or (
+                not binding.active_tools.is_mapped_upstream(name)
+                and not (cli_tools is not None and name not in cli_tools.allowed_mcp)
+            ):
                 emitted_tool = True
                 new_content.append(block)
                 continue
@@ -1681,9 +1688,11 @@ class HarnessTranslator:
             elif isinstance(outcome, ContinuationPlan):
                 emitted_tool = True
                 turn_plans[call_id] = outcome
+                s1_id = self._continuations._allocate_step1_id(call_id, set(turn_step1_ids.values()))
+                turn_step1_ids[call_id] = s1_id
                 new_content.append({
                     "type": "tool_use",
-                    "id": step1_id(call_id),
+                    "id": s1_id,
                     "name": outcome.step1.name,
                     "input": outcome.step1.input,
                 })
@@ -1713,7 +1722,7 @@ class HarnessTranslator:
         if optimistic_calls:
             self._continuations.register_optimistic_calls(optimistic_calls)
         if turn_plans:
-            self._continuations.register_turn_plans(model=msg_model, plans=turn_plans)
+            self._continuations.register_turn_plans(model=msg_model, plans=turn_plans, step1_ids=turn_step1_ids)
 
         out["content"] = new_content
         if emitted_tool and not out.get("stop_reason"):

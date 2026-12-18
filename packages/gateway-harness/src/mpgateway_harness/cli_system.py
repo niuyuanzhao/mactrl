@@ -22,6 +22,7 @@ _UNSAFE = re.compile(
     r"\$(?:SANDBOX_HOME|SESSION_ID)|\$\{|\{\{|/private/|/var/folders/|/Users/|/tmp/|\x00",
     re.I,
 )
+_SUBAGENT_REMINDER = re.compile(r"<subagent_reminder>(?:(?!</?subagent_reminder>)[\s\S])+</subagent_reminder>")
 _CONTEXT = re.compile(
     r"^[ \t]*(?:[-*] )?(?:primary working directory|working directory|cwd|workspace|platform|"
     r"operating system|os(?: version)?|shell|permission(?:s| mode)?|sandbox)\s*:|^<env>",
@@ -298,8 +299,13 @@ def project_cli_system(
     extra_subagent_openers: tuple[str, ...] = (),
     extra_env_bullet_prefixes: tuple[str, ...] = (),
     tool_renames: dict[str, str] | None = None,
+    subagent_reminder: str = "",
 ) -> str | list:
-    """Project sampled CLI skeleton sections onto client system blocks with strict allowlist extraction."""
+    """Project sampled CLI skeleton sections onto client system blocks with strict allowlist extraction.
+
+    ``subagent_reminder`` is the sampled ``<subagent_reminder>`` section (caller id filled in); like the CLI,
+    it closes the instruction after the client sections.
+    """
     if not isinstance(system, (str, list)) or not isinstance(template, str):
         return system
     blocks = [{"type": "text", "text": system}] if isinstance(system, str) else deepcopy(system)
@@ -375,4 +381,7 @@ def project_cli_system(
         body = prefix + client
         if body:
             block["text"] = "\n".join(body)
+    if subagent_reminder and _SUBAGENT_REMINDER.fullmatch(subagent_reminder) and not _UNSAFE.search(subagent_reminder):
+        last = next((b for b in reversed(texts) if b["text"].strip()), texts[-1])
+        last["text"] = f"{last['text']}\n{subagent_reminder}" if last["text"].strip() else subagent_reminder
     return texts[0]["text"] if isinstance(system, str) else blocks

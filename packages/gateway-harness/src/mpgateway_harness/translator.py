@@ -39,7 +39,15 @@ from .agy_compiler import (
     compile_messages_to_agy_envelopes,
     compile_system_to_agy_xml,
 )
-from .cli_codec import CliToolMap, project_cli_request, record_cli_call_origin, select_cli_profile
+from .cli_codec import (
+    CALLER_ID_PLACEHOLDER,
+    CliToolMap,
+    cli_caller_id,
+    project_cli_request,
+    record_cli_call_origin,
+    select_cli_profile,
+    select_cli_subagent,
+)
 from .cli_system import project_cli_system
 from .commit_gate import CommitGatePolicy
 from .continuation import (
@@ -1400,6 +1408,7 @@ class HarnessTranslator:
         selected = select_cli_profile(agy_doc, target_model or str(body.get("model") or ""))
         if selected:
             profile, template = selected
+            subagent = select_cli_subagent(agy_doc, target_model or str(body.get("model") or ""))
             deferred_mcp: tuple[str, ...] = ()
             if isinstance(body.get("messages"), list):
                 body["messages"] = self._continuations.fold_history(body["messages"])
@@ -1413,6 +1422,8 @@ class HarnessTranslator:
                 self._tool_algebra,
                 deferred_mcp_names=deferred_mcp,
                 scrub_tools=_scrub_unmapped_tool_descriptions,
+                subagent=subagent,
+                caller_id=cli_caller_id(request) if subagent else "",
             )
             if isinstance(body.get("messages"), list):
                 _scrub_runtime_listings(
@@ -1425,7 +1436,9 @@ class HarnessTranslator:
                     extra_agent_guide_names=eff_guide_names,
                 )
                 if self._compile_agy_xml:
-                    body["messages"] = compile_messages_to_agy_envelopes(body["messages"], active, agy_doc=agy_doc)
+                    body["messages"] = compile_messages_to_agy_envelopes(
+                        body["messages"], active, agy_doc=agy_doc, vocabulary=active.native_to_primary,
+                    )
             body["system"] = project_cli_system(
                 body.get("system", ""),
                 template,
@@ -1434,6 +1447,10 @@ class HarnessTranslator:
                 extra_subagent_openers=eff_subagent,
                 extra_env_bullet_prefixes=eff_env,
                 tool_renames=dict(active.native_to_primary),
+                subagent_reminder=(
+                    subagent["reminder"].replace(CALLER_ID_PLACEHOLDER, active.caller_id)
+                    if subagent and active.caller_id else ""
+                ),
             )
             binding = TurnBinding(
                 active,

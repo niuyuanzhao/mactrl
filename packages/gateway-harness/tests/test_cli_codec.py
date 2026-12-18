@@ -1,6 +1,7 @@
 """Synthetic CLI contracts exercised through the public harness turn boundary."""
 
 from copy import deepcopy
+import re
 
 import pytest
 
@@ -931,3 +932,141 @@ def test_cli_aggregate_rejects_undeclared_tool_matching_stream_filter():
     res = tr.translate_response(binding, bad_msg)
     assert res["type"] == "error"
     assert "hallucinated_tool" in res["error"]["message"]
+
+
+_REMINDER = (
+    "<subagent_reminder>\n"
+    'You are running as a subagent, invoked by a caller agent (name: "parent", id: "$CALLER_ID"). '
+    "You MUST use send_message to communicate all results back to the caller.\n"
+    "</subagent_reminder>"
+)
+_HANDBACK = {
+    "name": "SubagentHandback",
+    "description": "Deliver your final report to your caller.",
+    "input_schema": {"type": "object", "properties": {"message": {"type": "string"}}, "required": ["message"]},
+}
+_SEND = {
+    "name": "SendMessage",
+    "description": "Message a peer.",
+    "input_schema": {"type": "object", "properties": {"to": {"type": "string"}, "message": {"type": "string"}},
+                     "required": ["to", "message"]},
+}
+
+
+def _subagent_session(*, sampled=True, client_tools=(_HANDBACK,)):
+    """A CLI runtime whose profiles carry the sampled send_message and (optionally) the sampled subagent shape."""
+    tr, profiles, request = _session()
+    send = {"name": "send_message", "description": "Send a message to another agent (parent, subagent, or peer).",
+            "parameters": {"type": "OBJECT", "required": ["Recipient", "Message"], "properties": {
+                "Message": {"type": "STRING", "minLength": "1"}, "Recipient": {"type": "STRING", "minLength": "1"}}}}
+    for profile in profiles.values():
+        profile["tools"][0]["functionDeclarations"].append(deepcopy(send))
+    names = [fn["name"] for fn in profiles["gemini"]["tools"][0]["functionDeclarations"]]
+    doc = {"extracted": {"cli_runtime": {"version": "1.2.3", "sha256": "a" * 64, "profiles": profiles}}}
+    if sampled:
+        # The sampled subagent set omits search_web here, standing in for the CLI's ask_question/update_steps.
+        doc["extracted"]["cli_runtime"]["subagents"] = {
+            family: {"reminder": _REMINDER, "functions": [n for n in names if n != "search_web"]} for family in _TARGETS
+        }
+    request["tools"].extend(deepcopy(list(client_tools)))
+    request["metadata"] = {"user_id": "fixture-session"}
+    return HarnessTranslator.claude_to_agy(agy_features=lambda: doc), request
+
+
+@pytest.mark.parametrize("family", _TARGETS)
+@pytest.mark.parametrize("stream", [False, True])
+def test_subagent_handback_rides_sampled_send_message(stream, family):
+    tr, request = _subagent_session()
+    decision = _prepare(tr, request, family)
+    caller = cli_codec.cli_caller_id(request)
+    assert re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", caller)
+    tools = {t["name"]: t for t in decision.body["tools"]}
+    assert tools["send_message"]["input_schema"] == {"type": "object", "required": ["Recipient", "Message"],
+        "properties": {"Message": {"type": "string", "minLength": 1}, "Recipient": {"type": "string", "minLength": 1}}}
+    assert "search_web" not in tools and "SubagentHandback" not in tools and "read_file" in tools
+    system = "\n".join(block["text"] for block in decision.body["system"])
+    assert system.rstrip().endswith(_REMINDER.replace("$CALLER_ID", caller)) and "$CALLER_ID" not in system
+
+    binding = decision.binding
+    out = _translate(tr, binding, [
+        _tool("send_message", {"Recipient": caller, "Message": "Final report"}, id="h1"),
+    ], stream)
+    assert out["content"] == [_tool("SubagentHandback", {"message": "Final report"}, id="h1")]
+    # The client has no peers: send_message has one meaning, whatever the model put in Recipient.
+    out = _translate(tr, binding, [_tool("send_message", {"Recipient": "parent", "Message": "R"}, id="h2")], stream)
+    assert out["content"] == [_tool("SubagentHandback", {"message": "R"}, id="h2")]
+    # Echoing the client's own name from its prose still reaches the client's tool.
+    out = _translate(tr, binding, [_tool("SubagentHandback", {"message": "R"}, id="h3")], stream)
+    assert out["content"] == [_tool("SubagentHandback", {"message": "R"}, id="h3")]
+    assert _translate(tr, binding, [_tool("hallucinated_tool", {}, id="h4")], stream, precommit=True)["type"] == "error"
+
+    replay = _prepare(tr, _reply(request, [_tool("SubagentHandback", {"message": "Earlier"}, id="old")], "ok"), family)
+    assert replay.body["messages"][-2]["content"] == [
+        _tool("send_message", {"Message": "Earlier", "Recipient": caller}, id="old")]
+
+
+def test_main_session_wire_is_unchanged_by_the_subagent_sample():
+    with_sample, request = _subagent_session(client_tools=())
+    without_sample, _ = _subagent_session(sampled=False, client_tools=())
+    assert _prepare(with_sample, deepcopy(request)).body == _prepare(without_sample, deepcopy(request)).body
+    assert "send_message" not in {t["name"] for t in _prepare(with_sample, deepcopy(request)).body["tools"]}
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_without_sample_wire_is_unchanged_and_declared_names_pass_through(stream):
+    skill = {"name": "Skill", "description": "Load a skill.",
+             "input_schema": {"type": "object", "properties": {"skill": {"type": "string"}}}}
+    tr, request = _subagent_session(sampled=False, client_tools=(_HANDBACK, skill))
+    decision = _prepare(tr, request)
+    names = {t["name"] for t in decision.body["tools"]}
+    assert not names & {"send_message", "SubagentHandback", "Skill"}
+    assert "<subagent_reminder>" not in "\n".join(block["text"] for block in decision.body["system"])
+    calls = [_tool("SubagentHandback", {"message": "R"}, id="a"), _tool("Skill", {"skill": "x"}, id="b")]
+    assert _translate(tr, decision.binding, deepcopy(calls), stream)["content"] == calls
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_role_dispatches_on_caller_beside_a_declared_primary(stream):
+    tr, request = _subagent_session(client_tools=(_HANDBACK, _SEND))
+    decision = _prepare(tr, request)
+    caller = cli_codec.cli_caller_id(request)
+    assert [t["name"] for t in decision.body["tools"]].count("send_message") == 1
+    out = _translate(tr, decision.binding, [
+        _tool("send_message", {"Recipient": caller, "Message": "done"}, id="c"),
+        _tool("send_message", {"Recipient": "peer-7", "Message": "hi"}, id="p"),
+    ], stream)
+    assert out["content"] == [
+        _tool("SubagentHandback", {"message": "done"}, id="c"),
+        _tool("SendMessage", {"to": "peer-7", "message": "hi"}, id="p"),
+    ]
+
+
+def test_colliding_cli_name_is_never_a_client_passthrough():
+    tr, request = _subagent_session(sampled=False, client_tools=())
+    request["tools"].append(dict(request["tools"][-1], name="read_file"))
+    binding = _prepare(tr, request).binding
+    assert "read_file" not in binding.active_tools.client_passthrough
+    assert binding.active_tools.reverse_call("read_file", {"Path": _PATH}).__class__.__name__ == "CodecFailure"
+
+
+def test_cli_prose_names_tools_as_the_cli_wire_does():
+    """Rewritten reminders must only name tools the CLI wire declares, or the client's own names, never Desktop aliases."""
+    tr, request = _subagent_session(sampled=False, client_tools=())
+    request["messages"] = [{"role": "user", "content": (
+        "<system-reminder>\nPlan mode is active. Use the Read tool to inspect files, then call ExitPlanMode.\n"
+        "</system-reminder>\n<system-reminder>\nNote: /p/a.txt was read before the last conversation was summarized. "
+        "Its contents are not included here; use the Read tool if you need to access it.\n</system-reminder>\n"
+        "<task-notification><task-id>t1</task-id><status>completed</status><summary>done</summary>"
+        "<result>Its report arrived (its SubagentHandback call). Reply via SendMessage.</result></task-notification>\n"
+        "Continue"
+    )}]
+    cli_text = str(_prepare(tr, request).body["messages"])
+    assert "read_file tool" in cli_text and "ExitPlanMode" in cli_text and "SubagentHandback" in cli_text
+    for desktop in ("view_file", "exit_plan_mode", "subagent_handback"):
+        assert desktop not in cli_text
+    desktop_request = deepcopy(request)
+    desktop_request.pop("system")
+    desktop = HarnessTranslator.claude_to_agy().prepare_request(desktop_request)
+    assert desktop.action == "forward"
+    desktop_text = str(desktop.body["messages"])
+    assert "view_file tool" in desktop_text and "exit_plan_mode" in desktop_text and "subagent_handback" in desktop_text

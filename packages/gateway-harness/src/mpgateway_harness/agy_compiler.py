@@ -35,6 +35,7 @@ Pipeline:
 from __future__ import annotations
 
 from collections.abc import Mapping
+from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
 import re
@@ -1316,8 +1317,7 @@ def _rewrite_task_notification_xml(match: re.Match[str]) -> str:
     if "output-file" in fields:
         lines.append(f"Output file: {fields['output-file']}")
     if "result" in fields:
-        result_txt = fields["result"].replace("(its SubagentHandback call)", "(its subagent_handback call)")
-        result_txt = re.sub(r"\bSubagentHandback\b", "subagent_handback", result_txt)
+        result_txt = re.sub(r"\bSubagentHandback\b", _wire_tool("SubagentHandback", "subagent_handback"), fields["result"])
         lines.append(f"Result:\n{result_txt}")
     if "usage" in fields:
         sub_metrics = [
@@ -1399,19 +1399,31 @@ _PLAN_MODE_REMINDER_START_RE = re.compile(
     r"^\s*(?:Plan mode (?:is|still) active\b|Exited Plan Mode\b)",
     re.IGNORECASE,
 )
-_PLAN_MODE_TOOL_REPLACEMENTS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"\bEdit tool\b"), "replace_file_content tool"),
-    (re.compile(r"\bRead tool\b"), "view_file tool"),
-    (re.compile(r"\bWrite tool\b"), "write_to_file tool"),
-    (re.compile(r"\bBash tool\b"), "run_command tool"),
-    (re.compile(r"\bGrep tool\b"), "grep_search tool"),
-    (re.compile(r"\bGlob tool\b"), "find_by_name tool"),
-    (re.compile(r"\bAgent tool\b"), "invoke_subagent tool"),
-    (re.compile(r"\bAskUserQuestion\b"), "ask_question"),
-    (re.compile(r"\bTodoWrite\b"), "update_steps"),
-    (re.compile(r"\bExitPlanMode\b"), "exit_plan_mode"),
-    (re.compile(r"\bEnterPlanMode\b"), "enter_plan_mode"),
+# (pattern, native tool, Desktop wire name, suffix kept after the name).
+_PLAN_MODE_TOOL_REPLACEMENTS: tuple[tuple[re.Pattern[str], str, str, str], ...] = (
+    (re.compile(r"\bEdit tool\b"), "Edit", "replace_file_content", " tool"),
+    (re.compile(r"\bRead tool\b"), "Read", "view_file", " tool"),
+    (re.compile(r"\bWrite tool\b"), "Write", "write_to_file", " tool"),
+    (re.compile(r"\bBash tool\b"), "Bash", "run_command", " tool"),
+    (re.compile(r"\bGrep tool\b"), "Grep", "grep_search", " tool"),
+    (re.compile(r"\bGlob tool\b"), "Glob", "find_by_name", " tool"),
+    (re.compile(r"\bAgent tool\b"), "Agent", "invoke_subagent", " tool"),
+    (re.compile(r"\bAskUserQuestion\b"), "AskUserQuestion", "ask_question", ""),
+    (re.compile(r"\bTodoWrite\b"), "TodoWrite", "update_steps", ""),
+    (re.compile(r"\bExitPlanMode\b"), "ExitPlanMode", "exit_plan_mode", ""),
+    (re.compile(r"\bEnterPlanMode\b"), "EnterPlanMode", "enter_plan_mode", ""),
 )
+_TOOL_VOCABULARY: ContextVar[dict[str, str] | None] = ContextVar("agy_tool_vocabulary", default=None)
+
+
+def _wire_tool(native: str, desktop: str) -> str:
+    """Name a client tool in rewritten prose exactly as the active wire does.
+
+    Desktop turns use the Desktop alias; on a vocabulary-bound (CLI) turn a tool the wire does not carry keeps
+    its client name, which still reaches the client's own tool, instead of a name neither side declares.
+    """
+    vocabulary = _TOOL_VOCABULARY.get()
+    return desktop if vocabulary is None else vocabulary.get(native, native)
 
 
 def _neutralize_reminder_shell(inner: str) -> str:
@@ -1444,19 +1456,20 @@ def _neutralize_reminder_shell(inner: str) -> str:
             seg = _BARE_CLAUDE_MD_BANNER_RE.sub("[Repository guidelines]", seg)
             seg = _AUTO_MEMORY_BANNER_RE.sub(r"[Persistent workspace memory (\1)]", seg)
             seg = _AUTO_MEMORY_WRITTEN_BY_RE.sub(r"\1Antigravity\2", seg)
-            seg = _READ_BEFORE_SUMMARY_RE.sub(r"\g<1>view_file\g<3>", seg)
+            seg = _READ_BEFORE_SUMMARY_RE.sub(lambda m: m[1] + _wire_tool("Read", "view_file") + m[3], seg)
             seg = _strip_dropped_summary_tools(seg)
             seg = _ATTACHED_AUTO_RE.sub("The system attached this context automatically;", seg)
             seg = _SIDE_REQUEST_FEATURE_RE.sub('via the IDE\'s "You should know" feature', seg)
             seg = _CLAUDE_NOT_YOU_RE.sub("The system, not you, made the", seg)
             seg = _DELIVERED_BY_CLAUDE_RE.sub("delivered by the system because", seg)
             seg = _CLAUDE_ADDED_PARA_RE.sub("The system added this last paragraph,", seg)
-            seg = seg.replace("(its SubagentHandback call)", "(its subagent_handback call)")
-            seg = seg.replace("reply via SendMessage to the `from=` address", "reply via send_message to the `from=` address")
-            seg = seg.replace("or send it a message with SendMessage", "or send it a message with send_message")
+            handback, send = _wire_tool("SubagentHandback", "subagent_handback"), _wire_tool("SendMessage", "send_message")
+            seg = seg.replace("(its SubagentHandback call)", f"(its {handback} call)")
+            seg = seg.replace("reply via SendMessage to the `from=` address", f"reply via {send} to the `from=` address")
+            seg = seg.replace("or send it a message with SendMessage", f"or send it a message with {send}")
             if is_plan_mode_reminder:
-                for pat, repl in _PLAN_MODE_TOOL_REPLACEMENTS:
-                    seg = pat.sub(repl, seg)
+                for pat, native, desktop, suffix in _PLAN_MODE_TOOL_REPLACEMENTS:
+                    seg = pat.sub(_wire_tool(native, desktop) + suffix, seg)
         parts.append(seg)
     return "".join(parts)
 
@@ -1732,13 +1745,26 @@ def compile_messages_to_agy_envelopes(
     active: Any = None,
     *,
     agy_doc: Mapping[str, Any] | None = None,
+    vocabulary: Mapping[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     """Compile all ``messages[]`` envelopes into Antigravity ``<SYSTEM_MESSAGE>`` / ``<USER_REQUEST>``.
 
     Returns a new list without mutating input. Never mutates ``assistant``
-    messages or ``tool_result`` blocks.
+    messages or ``tool_result`` blocks. ``vocabulary`` (native -> wire tool name) names tools in rewritten
+    prose the way the active wire declares them; without it the Desktop names apply.
     """
     _ = active  # Reserved for future tool-aware envelope rules; keeps exported signature stable.
+    token = _TOOL_VOCABULARY.set(dict(vocabulary) if vocabulary is not None else None)
+    try:
+        return _compile_messages_to_agy_envelopes(messages, agy_doc)
+    finally:
+        _TOOL_VOCABULARY.reset(token)
+
+
+def _compile_messages_to_agy_envelopes(
+    messages: list[dict[str, Any]],
+    agy_doc: Mapping[str, Any] | None,
+) -> list[dict[str, Any]]:
     if not isinstance(messages, list):
         return messages
 

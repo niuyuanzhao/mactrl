@@ -16,6 +16,7 @@ import json
 import logging
 import re
 from typing import Any
+import uuid
 
 from .cli_system import extract_cli_skeleton
 from .continuation import (
@@ -127,6 +128,13 @@ CLI_TOOL_SPECS: dict[str, tuple[str, str, dict[str, tuple[str, str | None]]]] = 
         },
     ),
 }
+# A sampled CLI function may serve a different client tool by role, bound to a context value the request
+# supplies: an agy subagent reports to its caller with send_message(Recipient=<caller id>), which is
+# Claude Code's SubagentHandback. Entry: function -> (client, CLI field -> client field, CLI field -> context key).
+CLI_ROLE_SPECS: dict[str, tuple[str, dict[str, str], dict[str, str]]] = {
+    "send_message": ("SubagentHandback", {"Message": "message"}, {"Recipient": "caller_id"}),
+}
+CALLER_ID_PLACEHOLDER = "$CALLER_ID"
 _ARRAY_ITEM_SPECS: dict[str, tuple[str, dict[str, str]]] = {
     "Edits": ("Target Replacement", {"Target": "string", "Replacement": "string"}),
     "questions": ("question options", {"question": "string", "options": "array", "is_multi_select": "boolean"}),
@@ -234,6 +242,35 @@ def select_cli_profile(doc: Any, model: str) -> tuple[dict[str, Any], str] | Non
     return None
 
 
+def select_cli_subagent(doc: Any, model: str) -> dict[str, Any] | None:
+    """Return the sampled subagent shape (reminder section with the caller placeholder, functions) for ``model``."""
+    runtime = _mapping(_extracted(doc).get("cli_runtime"))
+    family = re.search(r"(?:^|[/:-])(gemini|claude)(?:[-./:]|$)", model.lower())
+    sub = _mapping(_mapping(runtime.get("subagents")).get(family[1])) if family else {}
+    reminder, functions = sub.get("reminder"), sub.get("functions")
+    if (
+        isinstance(reminder, str)
+        and reminder.count(CALLER_ID_PLACEHOLDER) == 1
+        and re.fullmatch(r"<subagent_reminder>(?:(?!</?subagent_reminder>)[\s\S])+</subagent_reminder>", reminder)
+        and isinstance(functions, list)
+        and functions
+        and all(isinstance(name, str) for name in functions)
+    ):
+        return {"reminder": reminder, "functions": list(functions)}
+    return None
+
+
+def cli_caller_id(request: dict[str, Any]) -> str:
+    """Stable agy-shaped conversation id standing for the caller of a delegated request (never the raw client id)."""
+    seed = _mapping(request.get("metadata")).get("user_id")
+    if not isinstance(seed, str) or not seed.strip():
+        first = next(
+            (m for m in request.get("messages") or [] if isinstance(m, dict) and m.get("role") == "user"), {}
+        )
+        seed = json.dumps(first.get("content"), sort_keys=True, ensure_ascii=False, default=str)
+    return str(uuid.UUID(bytes=hashlib.sha256(("agy-caller\0" + seed).encode()).digest()[:16], version=4))
+
+
 def _normalize_schema(spec: dict[str, Any]) -> None:
     spec["type"] = spec["type"].lower()
     for key in (
@@ -337,6 +374,56 @@ def _project_manage_task(
     _normalize_schema(schema)
     decl = {"name": "manage_task", "description": fn["description"], "input_schema": schema}
     return decl, actions, stop_key
+
+
+@dataclass(frozen=True)
+class RoleBinding:
+    """One sampled CLI function serving ``client`` in this request; ``pinned`` holds resolved context values."""
+
+    client: str
+    fields: dict[str, str]
+    pinned: dict[str, str]
+    sole: bool
+
+    def matches(self, args: dict[str, Any]) -> bool:
+        # The sole meaning of the function needs no dispatch; beside its primary client, pinned values decide.
+        return self.sole or all(args.get(key) == value for key, value in self.pinned.items())
+
+    def decode(self, args: dict[str, Any]) -> DirectCall:
+        return DirectCall(self.client, {target: args[key] for key, target in self.fields.items() if key in args})
+
+    def forward(self, args: Any) -> dict[str, Any] | None:
+        if not isinstance(args, dict) or args.keys() - set(self.fields.values()):
+            return None
+        return {**{key: args[target] for key, target in self.fields.items() if target in args}, **self.pinned}
+
+
+def _bind_role(name: str, clients: dict[str, dict[str, Any]], context: dict[str, str]) -> RoleBinding | None:
+    """Bind ``name``'s role when its client is declared with compatible fields and every pinned value is known."""
+    spec = CLI_ROLE_SPECS.get(name)
+    if spec is None:
+        return None
+    client, fields, pins = spec
+    if client not in clients or not all(context.get(key) for key in pins.values()):
+        return None
+    native = _mapping(clients[client].get("input_schema"))
+    props = _mapping(native.get("properties"))
+    kinds = CLI_TOOL_SPECS[name][2]
+    if native.get("type") != "object" or set(native.get("required", [])) - set(fields.values()):
+        return None
+    if not all(_schema_type_matches(_mapping(props.get(target)), (kinds[key][0],)) for key, target in fields.items()):
+        return None
+    primary = CLI_TOOL_SPECS[name][0]
+    return RoleBinding(client, dict(fields), {key: context[ctx] for key, ctx in pins.items()}, primary not in clients)
+
+
+def _project_role_declaration(fn: dict[str, Any], client: dict[str, Any]) -> dict[str, Any]:
+    """Declare the sampled function unchanged (same fields as its primary projection) for a role-bound client."""
+    schema = deepcopy(fn["parameters"])
+    schema["properties"] = {k: v for k, v in schema["properties"].items() if k in CLI_TOOL_SPECS[fn["name"]][2]}
+    _normalize_schema(schema)
+    meta = {k: client[k] for k in ("cache_control", "defer_loading") if k in client}
+    return dict(meta, name=fn["name"], description=fn["description"], input_schema=schema)
 
 
 def _normalize_cli_args(name: str, args: Any, schema: dict[str, Any]) -> Any:
@@ -745,6 +832,10 @@ class CliToolMap(ActiveToolMap):
     manage_task_actions: dict[str, str] = field(default_factory=dict)
     task_stop_key: str = "task_id"
     identity: str = ""
+    role_bindings: dict[str, RoleBinding] = field(default_factory=dict)
+    # Client-declared names the CLI wire never carries; a model echoing one still targets the client's own tool.
+    client_passthrough: frozenset[str] = field(default_factory=frozenset)
+    caller_id: str = ""
 
     def wire_violations(self, wire: dict[str, Any], violations: list[dict[str, str]]) -> list[dict[str, str]]:
         """Enforce strict CLI identity and pure CLI-native + user-MCP tool allowlist with zero passthrough exemptions."""
@@ -802,6 +893,10 @@ class CliToolMap(ActiveToolMap):
         if not isinstance(args, dict):
             return native_name, args
         name = self.native_to_primary.get(native_name)
+        role = self.role_bindings.get(name or "")
+        if role is not None and role.client == native_name:
+            data = role.forward(args)
+            return (name, data) if data is not None and _valid(data, self.schemas[name]) else (native_name, args)
         if name:
             if name in self.alias_upstream_to_native:
                 return name, args
@@ -826,11 +921,16 @@ class CliToolMap(ActiveToolMap):
         if upstream_name in self.allowed_mcp:
             return PassthroughCall(upstream_name, args)
         if upstream_name not in self.schemas:
+            if upstream_name in self.client_passthrough:
+                return PassthroughCall(upstream_name, args)
             return CodecFailure(f"Undeclared CLI tool {upstream_name}", upstream_name, {})
         schema = self.schemas[upstream_name]
         norm = _normalize_cli_args(upstream_name, args, schema)
         try:
             if _valid(norm, schema):
+                role = self.role_bindings.get(upstream_name)
+                if role is not None and role.matches(norm):
+                    return role.decode(norm)
                 return _decode_call(
                     upstream_name,
                     norm,
@@ -853,8 +953,14 @@ def project_cli_request(
     *,
     deferred_mcp_names: tuple[str, ...] = (),
     scrub_tools: Callable[[list[dict[str, Any]], ActiveToolMap], None] | None = None,
+    subagent: dict[str, Any] | None = None,
+    caller_id: str = "",
 ) -> CliToolMap:
-    """Project request tools, history, tool_choice, and MCP names in-place onto a strict CLI allowlist."""
+    """Project request tools, history, tool_choice, and MCP names in-place onto a strict CLI allowlist.
+
+    With a sampled ``subagent`` shape and a client that hands back to its caller, the request takes the
+    sampled subagent function set and its handback rides the sampled ``send_message`` role.
+    """
     tools = body["tools"] if isinstance(body.get("tools"), list) else []
     tools[:] = [t for t in tools if _mapping(t).get("name") not in _DROPPED_PLACEHOLDERS]
     names = [t["name"] for t in tools if isinstance(t, dict) and isinstance(t.get("name"), str)]
@@ -881,12 +987,45 @@ def project_cli_request(
     can_read = algebra._enable_continuations and "Read" in clients and "Read" in algebra._enabled
 
     profile_fns = extract_cli_functions(profile)
+    handback = bool(subagent) and bool(caller_id) and CLI_ROLE_SPECS["send_message"][0] in clients
+    context = {"caller_id": caller_id} if handback else {}
+    allowed_fns = frozenset(subagent["functions"]) if handback and subagent else None
+    role_bindings: dict[str, RoleBinding] = {}
+    role_history: dict[str, list[tuple[dict[str, Any], dict[str, Any]]]] = {}
+
+    def usable(client_name: str) -> bool:
+        return client_name in clients and (client_name in algebra._enabled or algebra._map_builtin_aliases)
+
     for fn in profile_fns:
         name = fn["name"]
         if name not in CLI_TOOL_SPECS or name in drift or name in names:
             continue
+        if allowed_fns is not None and name not in allowed_fns:
+            continue
         client = CLI_TOOL_SPECS[name][0]
-        if client not in clients or (client not in algebra._enabled and not algebra._map_builtin_aliases):
+        role = _bind_role(name, clients, context)
+        if role is not None and not usable(role.client):
+            role = None
+        if role is not None:
+            try:
+                decl = _project_role_declaration(fn, clients[role.client])
+                bound = [
+                    (call, args)
+                    for call in history
+                    if call.get("name") == role.client
+                    and (args := role.forward(call.get("input"))) is not None
+                    and _valid(args, decl["input_schema"])
+                ]
+            except (KeyError, TypeError, ValueError, AttributeError):
+                role = None
+            else:
+                role_bindings[name] = role
+                if role.sole:
+                    pending[role.client] = (decl, bound)
+                    schemas[name] = decl["input_schema"]
+                    continue
+                role_history[name] = bound
+        if not usable(client):
             continue
         try:
             decl = _project_declaration(fn, clients[client], can_edit)
@@ -908,13 +1047,26 @@ def project_cli_request(
         except (KeyError, TypeError, ValueError, AttributeError):
             drift[name] = f"invalid {client} schema or history"
 
+    # A role sharing its function with a declared primary client rides that declaration, or not at all.
+    for name, bound in role_history.items():
+        primary = pending.get(CLI_TOOL_SPECS[name][0])
+        if primary is None or primary[0]["name"] != name:
+            del role_bindings[name]
+            continue
+        primary[1].extend(pair for pair in bound if _valid(pair[1], primary[0]["input_schema"]))
+
     # Multi-client dispatch onto sampled `manage_task` (TaskList / TaskGet / TaskStop).
     manage_task_actions: dict[str, str] = {}
     task_stop_key = "task_id"
     manage_task_decl: dict[str, Any] | None = None
     manage_task_changes: list[tuple[dict[str, Any], dict[str, Any]]] = []
     mt_fns = [fn for fn in profile_fns if fn["name"] == "manage_task"]
-    if len(mt_fns) == 1 and "manage_task" not in names and algebra._map_builtin_aliases:
+    if (
+        len(mt_fns) == 1
+        and "manage_task" not in names
+        and algebra._map_builtin_aliases
+        and (allowed_fns is None or "manage_task" in allowed_fns)
+    ):
         mt_proj = _project_manage_task(mt_fns[0], clients)
         if mt_proj is not None:
             manage_task_decl, manage_task_actions, task_stop_key = mt_proj
@@ -1042,6 +1194,11 @@ def project_cli_request(
         manage_task_actions=manage_task_actions,
         task_stop_key=task_stop_key,
         identity=identity,
+        role_bindings=role_bindings,
+        # Never a sampled CLI function name: a colliding client tool must not receive CLI-shaped arguments.
+        client_passthrough=frozenset(clients) - frozenset(CLI_TOOL_SPECS) - {fn["name"] for fn in profile_fns}
+        - {"manage_task"} - frozenset(schemas) - allowed_mcp - frozenset(alias_up_to_nat),
+        caller_id=caller_id if role_bindings else "",
     )
     if scrub_tools is not None and mcp_decls:
         scrub_tools(mcp_decls, active)

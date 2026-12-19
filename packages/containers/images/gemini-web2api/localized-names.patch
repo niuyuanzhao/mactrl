@@ -1,0 +1,200 @@
+diff --git a/internal/gemini/client.go b/internal/gemini/client.go
+index c305000..f26d924 100644
+--- a/internal/gemini/client.go
++++ b/internal/gemini/client.go
+@@ -1024,6 +1024,7 @@ func (c *Client) fetchModelCatalog(ctx context.Context, bootstrap Bootstrap, req
+ 	if err != nil {
+ 		return ModelCatalog{}, AccountTier{}, err
+ 	}
++	c.applyLocalizedNames(ctx, bootstrap, &catalog)
+ 	return catalog, parseAccountTier(payload), nil
+ }
+ 
+diff --git a/internal/gemini/localized_names.go b/internal/gemini/localized_names.go
+new file mode 100644
+index 0000000..a9fa911
+--- /dev/null
++++ b/internal/gemini/localized_names.go
+@@ -0,0 +1,62 @@
++package gemini
++
++import (
++	"context"
++	"strings"
++
++	"github.com/Mag1cFall/Gemini-Web2API/internal/logging"
++)
++
++// isEnglishLanguage 判断界面语言标签的主语言是否为英文，英文界面下回答回报的型号名与英文目录一致
++func isEnglishLanguage(language string) bool {
++	primary, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(language)), "-")
++	primary, _, _ = strings.Cut(primary, "_")
++	return primary == "en"
++}
++
++// chatPosition 返回条目对应的聊天模型位置键：Task 与 Deep Research 条目回报所属聊天模型的型号名
++func chatPosition(position string) string {
++	for _, prefix := range []string{"task/", "research/"} {
++		if rest, ok := strings.CutPrefix(position, prefix); ok {
++			return "chat/" + rest
++		}
++	}
++	return position
++}
++
++// localizedChatNames 返回目录中聊天模型位置键到型号名的映射
++func localizedChatNames(catalog ModelCatalog) map[string]string {
++	names := make(map[string]string)
++	for _, model := range catalog.models {
++		if model.Feature == 0 && strings.HasPrefix(model.Position, "chat/") && model.DisplayName != "" {
++			names[model.Position] = model.DisplayName
++		}
++	}
++	return names
++}
++
++// localize 按位置键为每个条目写入账号界面语言下的聊天模型型号名，位置键在官网改名与换语言时不变
++func (c *ModelCatalog) localize(names map[string]string) {
++	for index := range c.models {
++		c.models[index].LocalizedName = names[chatPosition(c.models[index].Position)]
++	}
++}
++
++// applyLocalizedNames 在账号界面语言不是英文时按该语言再读一次模型目录，为模型守卫提供回答回报的本地化型号名；
++// 读取失败时只记日志，条目没有本地化型号名，守卫仍按英文型号名核对
++func (c *Client) applyLocalizedNames(ctx context.Context, bootstrap Bootstrap, catalog *ModelCatalog) {
++	if bootstrap.Language == "" || isEnglishLanguage(bootstrap.Language) {
++		return
++	}
++	payload, err := c.batchExecute(ctx, bootstrap, batchRequest{rpcID: "otAQ7b", payload: "[1]", sourcePath: "/app", language: bootstrap.Language, extension: "[]"})
++	if err == nil {
++		var local ModelCatalog
++		if local, err = parseModelCatalog(payload); err == nil {
++			names := localizedChatNames(local)
++			catalog.localize(names)
++			logging.Info(c.accountID, "已读取本地化型号名", "界面语言", bootstrap.Language, "数量", len(names))
++			return
++		}
++	}
++	logging.Warn(c.accountID, "读取本地化型号名失败，模型守卫只认英文型号名", "界面语言", bootstrap.Language, "原因", err)
++}
+diff --git a/internal/gemini/localized_names_test.go b/internal/gemini/localized_names_test.go
+new file mode 100644
+index 0000000..fc5f341
+--- /dev/null
++++ b/internal/gemini/localized_names_test.go
+@@ -0,0 +1,81 @@
++package gemini
++
++import "testing"
++
++func TestIsEnglishLanguage(t *testing.T) {
++	for language, want := range map[string]bool{"en": true, "en-US": true, "EN_gb": true, "zh-CN": false, "zh": false, "es-419": false, "": false} {
++		if got := isEnglishLanguage(language); got != want {
++			t.Errorf("isEnglishLanguage(%q) = %v, want %v", language, got, want)
++		}
++	}
++}
++
++func TestServedByAcceptsLocalizedModelName(t *testing.T) {
++	helium := Model{ID: "gemini-helium", DisplayName: "Helium", Hash: "h-he", LocalizedName: "氦"}
++	english := Model{ID: "gemini-helium", DisplayName: "Helium", Hash: "h-he"}
++	task := Model{ID: "gemini-helium-task", DisplayName: "Helium Task", Hash: "h-he", Feature: FeatureTask, LocalizedName: "氦"}
++	variant := Model{ID: "gemini-neon-pro", DisplayName: "Neon Pro", Hash: "v-pro", Variant: "v-pro", LocalizedName: "氖 Pro"}
++	cases := []struct {
++		name  string
++		model Model
++		meta  EventMetadataData
++		want  bool
++	}{
++		{"localized plain name", helium, EventMetadataData{ModelHash: "h-he", ModelName: "氦"}, true},
++		{"localized name with level", helium, EventMetadataData{ModelHash: "h-he", ModelName: "氦 中"}, true},
++		{"english name still accepted", helium, EventMetadataData{ModelHash: "h-he", ModelName: "Helium Medium"}, true},
++		{"substitute still rejected", helium, EventMetadataData{ModelHash: "h-he", ModelName: "3.5 Flash-Lite"}, false},
++		{"localized name with other hash", helium, EventMetadataData{ModelHash: "h-other", ModelName: "氦"}, false},
++		{"no localized name keeps the English check", english, EventMetadataData{ModelHash: "h-he", ModelName: "氦"}, false},
++		{"task served by localized base name", task, EventMetadataData{ModelHash: "h-he", ModelName: "氦"}, true},
++		{"variant localized name", variant, EventMetadataData{ModelHash: "v-pro", ModelName: "氖 Pro"}, true},
++		{"localized prefix needs a separator", variant, EventMetadataData{ModelHash: "v-pro", ModelName: "氖 Pro2"}, false},
++	}
++	for _, tc := range cases {
++		if got := tc.model.ServedBy(tc.meta); got != tc.want {
++			t.Errorf("%s: ServedBy = %v, want %v", tc.name, got, tc.want)
++		}
++	}
++}
++
++// localizedCatalogPayload 是 taskCatalogPayload 换成中文界面时的目录：型号名变成「氖」，hash、mode 与位置不变
++func localizedCatalogPayload() []any {
++	payload := taskCatalogPayload()
++	row := payload[15].([]any)[0].([]any)
++	row[1], row[11] = "氖", "氖"
++	for _, policy := range payload[24].([]any)[1].([]any) {
++		header := policy.([]any)[0].([]any)
++		header[4], header[12] = "氖", "氖"
++	}
++	return payload
++}
++
++func TestCatalogLocalizeKeepsEnglishIDsAndAddsServedNames(t *testing.T) {
++	t.Setenv(taskThinkingEnv, "")
++	catalog, err := parseModelCatalog(taskCatalogPayload())
++	if err != nil {
++		t.Fatal(err)
++	}
++	local, err := parseModelCatalog(localizedCatalogPayload())
++	if err != nil {
++		t.Fatal(err)
++	}
++	catalog.localize(localizedChatNames(local))
++	for _, id := range []string{"gemini-neon", "gemini-neon-task"} {
++		model, err := catalog.Resolve(id)
++		if err != nil {
++			t.Fatalf("%s must keep its English ID: %v", id, err)
++		}
++		if model.LocalizedName != "氖" {
++			t.Errorf("%s: LocalizedName = %q, want 氖", id, model.LocalizedName)
++		}
++		if !model.ServedBy(EventMetadataData{ModelHash: "h-neon", ModelName: "氖"}) {
++			t.Errorf("%s must accept the localized served name", id)
++		}
++	}
++	catalog.localize(nil)
++	model, _ := catalog.Resolve("gemini-neon")
++	if model.LocalizedName != "" || model.ServedBy(EventMetadataData{ModelHash: "h-neon", ModelName: "氖"}) {
++		t.Error("a catalog without localized names must keep the English-only check")
++	}
++}
+diff --git a/internal/gemini/model_guard.go b/internal/gemini/model_guard.go
+index 06d2e02..5e5639b 100644
+--- a/internal/gemini/model_guard.go
++++ b/internal/gemini/model_guard.go
+@@ -233,8 +233,12 @@ func (m Model) ServedBy(metadata EventMetadataData) bool {
+ 			return true
+ 		}
+ 	}
+-	name := m.servedName()
+-	return metadata.ModelName == name || strings.HasPrefix(metadata.ModelName, name+" ")
++	return servedAs(metadata.ModelName, m.servedName()) || m.LocalizedName != "" && servedAs(metadata.ModelName, m.LocalizedName)
++}
++
++// servedAs 判断上游回报的型号名是否为 name，或 name 后接空格与思考强度
++func servedAs(served, name string) bool {
++	return served == name || strings.HasPrefix(served, name+" ")
+ }
+ 
+ // servedName 返回上游回报的型号名前缀：Task 与 Deep Research 模型回报不带功能后缀的型号名
+diff --git a/internal/gemini/models.go b/internal/gemini/models.go
+index 37db06e..a04090c 100644
+--- a/internal/gemini/models.go
++++ b/internal/gemini/models.go
+@@ -35,6 +35,9 @@ type Model struct {
+ 	Variant string
+ 	// Position 是条目在官网目录中的位置键（界面与 mode、变体键或工具编号），官网改名时不变
+ 	Position string
++	// LocalizedName 为账号界面语言下所属聊天模型的型号名：目录按英文读取，回答却按账号界面语言回报型号名，
++	// 两者不同时模型守卫也认它；英文界面或读取失败时为空
++	LocalizedName string
+ }
+ 
+ // ImageModelID 是官网 Create image 工具的公开模型 ID

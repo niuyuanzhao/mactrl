@@ -18,10 +18,11 @@ import websockets
 from mpcore.credentials import CredentialBroker
 from mpcore.http_guard import IngressPolicy, check_ws_origin
 from mpworkspace.proxy import assets
-from mpworkspace.proxy.a2a import A2A_COOKIE, A2A_SESSION_PATH, A2ASessionManager, is_session_set_cookie, needs_relogin
+from mpworkspace.proxy.admin_session import WebAdminSession, is_session_set_cookie, needs_relogin
 from mpworkspace.proxy.code_owner import MAX_STATE_BYTES, CodeOwnerService, owner_query
 from mpworkspace.proxy.gate import (
     _check_subport_fetch_metadata,
+    _host_allowed,
     _listener_origins,
     _subport_identity,
     login_redirect_url,
@@ -39,7 +40,7 @@ from mpworkspace.proxy.headers import (
     resolve_secrets,
     secrets_needed,
 )
-from mpworkspace.proxy.inject import RewriteRequest, pop_query_param, rewrite_body
+from mpworkspace.proxy.inject import RewriteRequest, _mime, pop_query_param, rewrite_body
 from mpworkspace.proxy.settings import HeaderInjection, SubPortProxySpec, SubPortSettings
 from mpworkspace.ui_text import ui_text
 
@@ -65,10 +66,10 @@ class ProxyContext:
     frame_policy: str
     base_origins: frozenset[str]
     code_owner: CodeOwnerService | None
-    a2a: A2ASessionManager | None
+    admin_session: WebAdminSession | None
     workspace_port: int | None = None
     log_mode: str = "off"
-    a2a_source: str = ""
+    admin_password_source: str = ""
 
     def ingress_for(self, request: Any) -> IngressPolicy:
         """Return the ingress policy: trusted origins plus this listener's socket-derived origins."""
@@ -77,10 +78,12 @@ class ProxyContext:
             allow_cross_site_navigation=False,
         )
 
-    def a2a_unavailable_message(self) -> str:
-        """Legacy operator text when no AIStudio2API admin session can be obtained."""
-        source = self.a2a_source or (self.a2a.describe_credentials() if self.a2a is not None else "")
-        return assets.CATALOG.message("proxy.a2a_no_session", source=source or "proxies.a2a_env_file")
+    def admin_session_unavailable_message(self) -> str:
+        """Render the operator message when an upstream admin session cannot be obtained."""
+        return assets.CATALOG.message(
+            "proxy.a2a_no_session", service=self.spec.admin_label or self.spec.name,
+            source=self.admin_password_source or f"proxies.admin_sessions.{self.spec.name}.password",
+        )
 
 
 def _split_uri(uri: str) -> tuple[str, str]:
@@ -178,11 +181,15 @@ class _SubPortBaseHandler(web.RequestHandler):
 
     async def _admit(self) -> bool:
         """Fetch Metadata / embed-only gate, then identity; unauthenticated navigations go to the login page."""
+        policy = self.ctx.ingress_for(self.request)
+        serve_entrance = bool(self.settings.get("serve_entrance"))
+        if not _host_allowed(self.request.host, self.request.protocol, policy, serve_entrance=serve_entrance):
+            self._deny(403, assets.CATALOG.message("proxy.forbidden"))
         allowed, status_code, reason = _check_subport_fetch_metadata(
             self.request.method,
             self.request.headers,
             spec=self.ctx.spec,
-            policy=self.ctx.ingress_for(self.request),
+            policy=policy,
         )
         if not allowed:
             self._diag(bool(_subport_identity(self, self.ctx.auth)))
@@ -194,7 +201,7 @@ class _SubPortBaseHandler(web.RequestHandler):
             return True
         if self._is_navigation():
             target = login_redirect_url(self.request, workspace_port=self.ctx.workspace_port,
-                                        serve_entrance=bool(self.settings.get("serve_entrance")))
+                                        serve_entrance=serve_entrance)
             if target is not None:
                 self.redirect(target)
                 self._diag(False)
@@ -379,47 +386,49 @@ class _HttpProxyHandler(_SubPortBaseHandler):
             name=spec.name, method=request.method, path=path, uri=request.uri or "/",
             cpa_seed_key=seed.reveal() if seed is not None else None,
         )
-        # Browser cookies reach every upstream except AIStudio2API, which only sees the server-held session.
+        # Admin upstreams only see the server-held session, never browser cookies.
         headers = _build_forwarded_headers(
             request.headers, spec, ctx.broker, path=path, rules=ctx.rules, resolved=resolved,
-            strip_forwarded=spec.name == "cpa", keep_cookie=spec.name != "a2a",
+            strip_forwarded=spec.name == "cpa", keep_cookie=ctx.admin_session is None,
         )
         drop_headers(headers, rewrite.conditional_headers_to_drop(accept, request.headers.get("Sec-Fetch-Dest") or ""))
         target = _proxy_target_url(spec.upstream_url, uri)
         token = ""
-        if spec.name == "a2a":
-            token = await self._a2a_session(headers)
+        if ctx.admin_session is not None:
+            token = await self._admin_session(headers)
             if not token:
-                self._fail_text(503, ctx.a2a_unavailable_message())
+                self._fail_text(503, ctx.admin_session_unavailable_message())
                 return
-        a2a_events = spec.name == "a2a" and "text/event-stream" in accept
-        limit = None if a2a_events else ctx.settings.request_timeout_s
+        wants_events = ctx.admin_session is not None and "text/event-stream" in accept.lower()
         try:
-            async with asyncio.timeout(limit):
-                await self._exchange(target, headers, rewrite, token, a2a_events=a2a_events)
+            async with asyncio.timeout(ctx.settings.request_timeout_s) as deadline:
+                await self._exchange(target, headers, rewrite, token, wants_events=wants_events, deadline=deadline)
         except TimeoutError as exc:
             if not self._headers_written:
                 self._fail_text(502, assets.CATALOG.message("proxy.upstream_unreachable", error=type(exc).__name__))
             elif not self._finished:
                 self.finish()
 
-    async def _a2a_session(self, headers: dict[str, str], *, force: bool = False, stale: str = "") -> str:
-        assert self.ctx.a2a is not None
+    async def _admin_session(self, headers: dict[str, str], *, force: bool = False, stale: str = "") -> str:
+        assert self.ctx.admin_session is not None
         try:
-            token = await self.ctx.a2a.session(force=force, stale=stale)
+            token = await self.ctx.admin_session.session(force=force, stale=stale)
         except (OSError, ValueError) as exc:
-            raise CredentialUnavailableError("a2a admin credentials", exc) from None
-        # AIStudio2API compares Origin with Host, so the browser's Host is relayed. Browser
+            raise CredentialUnavailableError(f"{self.ctx.spec.name} admin credentials", exc) from None
+        # Admin upstreams compare Origin with Host, so relay the browser's Host. Browser
         # cookies were already dropped; only the server-held session is sent.
         headers["Host"] = self.request.host
         if token:
-            headers["Cookie"] = f"{A2A_COOKIE}={token}"
+            headers["Cookie"] = self.ctx.admin_session.cookie_header(token)
         return token
 
-    async def _open(self, target: str, headers: Mapping[str, str]) -> httpx.Response:
+    async def _open(self, target: str, headers: Mapping[str, str], *, wants_events: bool) -> httpx.Response:
         body = bytes(self._body) if self._body and self.request.method in _BODY_METHODS else None
-        req = self.ctx.client.build_request(self.request.method, target, headers=headers, content=body)
-        return await self.ctx.client.send(req, stream=True)
+        client = self.ctx.client
+        timeout = (httpx.Timeout(**{**client.timeout.as_dict(), "read": None})
+                   if wants_events else httpx.USE_CLIENT_DEFAULT)
+        req = client.build_request(self.request.method, target, headers=headers, content=body, timeout=timeout)
+        return await client.send(req, stream=True)
 
     def _unreachable(self, exc: BaseException) -> None:
         self._fail_text(502, assets.CATALOG.message("proxy.upstream_unreachable", error=type(exc).__name__))
@@ -431,42 +440,47 @@ class _HttpProxyHandler(_SubPortBaseHandler):
         rewrite: RewriteRequest,
         token: str,
         *,
-        a2a_events: bool,
+        wants_events: bool,
+        deadline: asyncio.Timeout,
     ) -> None:
         ctx = self.ctx
-        is_a2a = ctx.spec.name == "a2a"
+        admin = ctx.admin_session
         try:
-            resp = await self._open(target, headers)
+            resp = await self._open(target, headers, wants_events=wants_events)
         except httpx.HTTPError as exc:
             self._unreachable(exc)
             return
         try:
             chunks = resp.aiter_raw()
             buffered, complete = b"", False
-            if is_a2a and token:
+            if admin is not None and token:
                 stale = False
                 status = resp.status_code
-                if a2a_events:
+                if wants_events:
                     stale = status == 401
-                elif status == 401 or (rewrite.path == A2A_SESSION_PATH and status == 200):
+                elif status == 401 or (rewrite.path == admin.profile.session_path and status == 200):
                     buffered, complete = await _read_bounded(chunks, REWRITE_BODY_LIMIT)
-                    stale = complete and needs_relogin(rewrite.path, status, buffered)
+                    stale = complete and needs_relogin(rewrite.path, status, buffered, profile=admin.profile)
                 if stale:
-                    fresh = await self._a2a_session(headers, force=True, stale=token)
+                    fresh = await self._admin_session(headers, force=True, stale=token)
                     if fresh:
                         await resp.aclose()
                         try:
-                            resp = await self._open(target, headers)
+                            resp = await self._open(target, headers, wants_events=wants_events)
                         except httpx.HTTPError as exc:
                             self._unreachable(exc)
                             return
                         chunks = resp.aiter_raw()
                         buffered, complete = b"", False
-                    elif a2a_events:
+                    elif wants_events:
                         self.set_status(502)
                         self.finish()
                         return
-            await self._respond(resp, chunks, rewrite, buffered, complete, a2a_events=a2a_events)
+            admin_events = wants_events and resp.is_success and _mime(resp.headers.get("content-type", "")) == "text/event-stream"
+            if admin_events:
+                # Replace the normal deadline with the existing SSE cap and disconnect watcher.
+                deadline.reschedule(None)
+            await self._respond(resp, chunks, rewrite, buffered, complete, admin_events=admin_events)
         except httpx.HTTPError as exc:
             if not self._headers_written:
                 self._unreachable(exc)
@@ -483,7 +497,7 @@ class _HttpProxyHandler(_SubPortBaseHandler):
         buffered: bytes,
         complete: bool,
         *,
-        a2a_events: bool,
+        admin_events: bool,
     ) -> None:
         status = resp.status_code
         content_type = resp.headers.get("content-type") or ""
@@ -496,12 +510,12 @@ class _HttpProxyHandler(_SubPortBaseHandler):
             result = rewrite_body(rewrite, status, content_type, content_encoding, buffered)
             buffered, no_store, drop_integrity = result.body, result.no_store, result.drop_integrity
         sse = "text/event-stream" in content_type.lower()
-        self._emit_head(resp, no_store=no_store, drop_integrity=drop_integrity, events=a2a_events)
+        self._emit_head(resp, no_store=no_store, drop_integrity=drop_integrity, events=admin_events)
         if buffered:
             self.write(buffered)
         if not complete:
-            limit = self.ctx.settings.a2a_stream_max_seconds if a2a_events else None
-            if await self._pump(chunks, watch_close=sse or a2a_events, max_seconds=limit) is False:
+            limit = self.ctx.settings.admin_stream_max_seconds if admin_events else None
+            if await self._pump(chunks, watch_close=sse or admin_events, max_seconds=limit) is False:
                 return
         if not self._finished:
             self.finish()
@@ -514,8 +528,9 @@ class _HttpProxyHandler(_SubPortBaseHandler):
             drop |= VALIDATOR_HEADERS
         if drop_integrity:
             drop |= INTEGRITY_HEADERS
-        skip = (lambda key, value: key == "set-cookie" and is_session_set_cookie(value)) \
-            if self.ctx.spec.name == "a2a" else None
+        admin = self.ctx.admin_session
+        skip = (lambda key, value: key == "set-cookie" and is_session_set_cookie(value, profile=admin.profile)) \
+            if admin is not None else None
         self.clear_header("Content-Type")
         copy_response_headers(self, pairs, drop, skip=skip)
         self.set_header("Content-Security-Policy", self.ctx.frame_policy)
@@ -634,7 +649,12 @@ class _WsProxyHandler(websocket.WebSocketHandler):
         path = self.request.path
         try:
             resolved = await resolve_secrets(ctx.broker, secrets_needed(ctx.rules, path, websocket=True))
-            cookie = await self._a2a_cookie() if ctx.a2a is not None else self.request.headers.get("Cookie")
+            cookie = self.request.headers.get("Cookie")
+            if ctx.admin_session is not None:
+                cookie = await self._admin_cookie()
+                if not cookie:
+                    self.close(code=1011, reason="Upstream admin session unavailable.")
+                    return
         except CredentialUnavailableError as exc:
             _LOG.warning("sub-port %s websocket: %s", ctx.spec.name, exc)
             self._release_code_instance()
@@ -664,13 +684,13 @@ class _WsProxyHandler(websocket.WebSocketHandler):
         self._upstream_ws = upstream
         self._pump_task = asyncio.create_task(self._pump_upstream())
 
-    async def _a2a_cookie(self) -> str | None:
-        assert self.ctx.a2a is not None
+    async def _admin_cookie(self) -> str | None:
+        assert self.ctx.admin_session is not None
         try:
-            token = await self.ctx.a2a.session()
+            token = await self.ctx.admin_session.session()
         except (OSError, ValueError) as exc:
-            raise CredentialUnavailableError("a2a admin credentials", exc) from None
-        return f"{A2A_COOKIE}={token}" if token else None
+            raise CredentialUnavailableError(f"{self.ctx.spec.name} admin credentials", exc) from None
+        return self.ctx.admin_session.cookie_header(token) if token else None
 
     def _release_code_instance(self) -> None:
         if self._code_tag is not None and self.ctx.code_owner is not None:

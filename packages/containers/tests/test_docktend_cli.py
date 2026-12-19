@@ -11,7 +11,7 @@ from mpcontainers.commands import COMMANDS
 from mpcontainers.lifecycle import Ports
 from mpcontainers.manifest import wrapper_manifest
 from mpcontainers.settings import resolve_profile
-from test_lifecycle import GATEWAY, NOW, FakeDocker, is_compose, responder
+from test_lifecycle import GATEWAY, NOW, FakeDocker, fixed_fingerprint, is_compose, responder
 
 
 def _write_stacks_yaml(tmp_path: Path, stacks: dict | None = None, **extra) -> Path:
@@ -101,11 +101,12 @@ def test_standalone_cli_sync_vs_upgrade_inventory_completions_and_subcommands(tm
 
     # upgrade --dry-run --json runs the full upgrade phase (sync + daemon + pull/build/replace/cleanup).
     fake_up = FakeDocker(responder(tmp_path / "state" / "containers", running=("aistudio2api",)))
+    fixed_fingerprint(monkeypatch)
     code, out, err = _run_cli(tmp_path, ["--config", str(cfg), "upgrade", "--dry-run", "--json"], fake_up)
     assert code == 0 and not err
     up_payload = json.loads(out)
     up_names = {step["name"] for step in up_payload["steps"]}
-    assert {"data-dirs", "docker-daemon", "pull:aistudio2api", "replace:aistudio2api"} <= up_names
+    assert {"data-dirs", "docker-daemon", "build:aistudio2api", "pull:aistudio2api", "replace:aistudio2api"} <= up_names
 
     # inventory --json returns selection/dependencies/pending_deletion/missing.
     monkeypatch.setattr("mpcontainers.phases.shutil.which", lambda name, path=None: None)

@@ -1,0 +1,62 @@
+# Gemini-Web2API v0.2.3, pinned to the Git commit verified below.
+# saved-chats.patch uses saved chats with post-generation deletion for plain requests: Temporary
+# Chat can return a different model despite echoing the requested model hash. The patch checks the
+# served model name and logs it. Drop the patch once upstream provides equivalent behavior.
+# account-email.patch exposes the stored identity when a client cannot bootstrap; drop it once
+# the upstream admin account list identifies an expired account after restart.
+# frame-trace.patch logs the shape of each upstream stream record before the first content event
+# (non-empty field positions and heartbeat values, never text), to tell stalled turns from slow ones.
+# stream-generate.patch adds the classic StreamGenerate transport next to the processSession
+# WebChannel (GEMINI_GENERATE_TRANSPORT=stream_generate, or alternate to compare both). Request,
+# model header and decoder are shared; only the wire differs.
+# task-thinking.patch lets Task models send the requested thinking level (GEMINI_TASK_THINKING=open)
+# instead of clamping to the Standard level the catalog lists; the model guard still checks the served name.
+# When open, the catalog (admin /api/models and the public /v1 model lists) also reports the levels a
+# Task model can then use: its chat model's levels plus the Task list.
+# webui-status.patch resets the status to 200 before the admin UI handles an unmatched route: gin marks
+# NoRoute 404 in advance and the static server does not always write a status (decompressed gzip assets,
+# HEAD), so built assets came back 404 with their full body to clients that do not accept gzip.
+# To upgrade, bump the commit and VERSION and re-check that all patches apply.
+
+FROM --platform=$BUILDPLATFORM golang:1.27-trixie AS source
+WORKDIR /src
+RUN commit=6aff72e968ad8c3ca56d56286264b15eca31fdca \
+    && git init -q \
+    && git fetch -q --depth 1 https://github.com/Mag1cFall/Gemini-Web2API.git "$commit" \
+    && test "$(git rev-parse FETCH_HEAD)" = "$commit" \
+    && git checkout -q --detach FETCH_HEAD
+COPY saved-chats.patch account-email.patch frame-trace.patch stream-generate.patch task-thinking.patch webui-status.patch /tmp/
+RUN git apply /tmp/saved-chats.patch /tmp/account-email.patch /tmp/frame-trace.patch /tmp/stream-generate.patch /tmp/task-thinking.patch /tmp/webui-status.patch
+
+FROM --platform=$BUILDPLATFORM node:22-trixie-slim AS web
+WORKDIR /src/web
+RUN corepack enable
+COPY --from=source /src/web/package.json /src/web/pnpm-lock.yaml ./
+RUN --mount=type=cache,target=/pnpm-store pnpm install --frozen-lockfile --store-dir /pnpm-store
+COPY --from=source /src/web/ ./
+COPY --from=source /src/internal/i18n/messages/ /src/internal/i18n/messages/
+RUN pnpm run build
+
+FROM source AS build
+ARG TARGETOS
+ARG TARGETARCH
+ARG VERSION=v0.2.3
+RUN --mount=type=cache,target=/go/pkg/mod go mod download
+COPY --from=web /src/internal/webui/dist internal/webui/dist
+RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -tags nomsgpack -trimpath -ldflags="-s -w -X github.com/Mag1cFall/Gemini-Web2API/internal/app.version=${VERSION}" -o /out/gemini-web2api ./cmd/gemini-web2api
+
+FROM debian:trixie-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates tzdata \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --uid 1000 --user-group --home-dir /data --no-create-home gemini \
+    && mkdir /data && chown gemini:gemini /data
+COPY --from=build /out/gemini-web2api /usr/local/bin/gemini-web2api
+WORKDIR /data
+ENV LISTEN_ADDR=0.0.0.0:8007
+EXPOSE 8007
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s \
+    CMD ["bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/${LISTEN_ADDR##*:} && printf 'GET /readyz HTTP/1.0\\r\\n\\r\\n' >&3 && head -n 1 <&3 | grep -q ' 200 '"]
+# The projected script seeds /data/.env before the upstream entrypoint chowns it and drops privileges.
+ENTRYPOINT ["/bin/sh", "/opt/gw2a-init/init-env.sh", "/bin/sh", "-c", "if [ \"$(id -u)\" = 0 ]; then chown -R gemini:gemini /data && exec setpriv --reuid=gemini --regid=gemini --init-groups \"$@\"; fi; exec \"$@\"", "entrypoint"]
+CMD ["gemini-web2api", "--open-ui=false"]

@@ -183,7 +183,7 @@ def test_p0_08_gateway_fresh_mac_seeds_all_create_host_path_false_mounts_without
         v for v in gw_compose["services"]["gateway"]["volumes"]
         if isinstance(v, dict) and (v.get("bind") or {}).get("create_host_path") is False
     ]
-    assert len(no_create_mounts) == 14
+    assert len(no_create_mounts) == 15
 
     home = tmp_path / "home"
     home.mkdir()

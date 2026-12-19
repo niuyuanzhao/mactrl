@@ -1,0 +1,150 @@
+diff --git a/internal/gemini/models.go b/internal/gemini/models.go
+index a432554..37db06e 100644
+--- a/internal/gemini/models.go
++++ b/internal/gemini/models.go
+@@ -469,7 +469,7 @@ func parseModelCatalog(payload []any) (ModelCatalog, error) {
+ 		if !ok {
+ 			continue
+ 		}
+-		entry.ID, entry.DisplayName, entry.Default, entry.Feature, entry.ThinkingLevels, entry.Position = entry.ID+"-task", entry.DisplayName+" Task", false, FeatureTask, levels, "task/"+strings.TrimPrefix(entry.Position, "chat/")
++		entry.ID, entry.DisplayName, entry.Default, entry.Feature, entry.ThinkingLevels, entry.Position = entry.ID+"-task", entry.DisplayName+" Task", false, FeatureTask, taskThinkingLevels(levels, entry.ThinkingLevels), "task/"+strings.TrimPrefix(entry.Position, "chat/")
+ 		catalog.add(entry)
+ 	}
+ 	return catalog, nil
+@@ -555,7 +555,7 @@ func thinkingRank(level ThinkingLevel) int {
+ 
+ // thinkingLevel 返回模型可选思考强度中不高于请求强度的最强一档，都高于请求时取最弱一档
+ func (m Model) thinkingLevel(requested ThinkingLevel) ThinkingLevel {
+-	if len(m.ThinkingLevels) == 0 || slices.Contains(m.ThinkingLevels, requested) {
++	if len(m.ThinkingLevels) == 0 || slices.Contains(m.ThinkingLevels, requested) || m.Feature == FeatureTask && taskThinkingOpen() {
+ 		return requested
+ 	}
+ 	selected, found := m.ThinkingLevels[0], false
+diff --git a/internal/gemini/task_thinking.go b/internal/gemini/task_thinking.go
+new file mode 100644
+index 0000000..f07d4c4
+--- /dev/null
++++ b/internal/gemini/task_thinking.go
+@@ -0,0 +1,32 @@
++package gemini
++
++import (
++	"os"
++	"slices"
++	"strings"
++)
++
++// taskThinkingEnv 设为 open 时 Task 模型按请求的思考强度发送，不钳到目录列出的 Standard：
++// Task 界面只列 Standard，但上游对 Task 管道发 Medium、High 时按型号名回报「<型号> Medium」「<型号> High」，由模型守卫照常核对
++const taskThinkingEnv = "GEMINI_TASK_THINKING"
++
++// taskThinkingOpen 报告 Task 模型是否放开思考强度；每次读取环境变量，因为 .env 晚于包初始化装载
++func taskThinkingOpen() bool {
++	return strings.EqualFold(strings.TrimSpace(os.Getenv(taskThinkingEnv)), "open")
++}
++
++// taskThinkingLevels 返回 Task 条目在目录中的思考强度：放开时为 Task 界面所列与同一模型 Chat 各档的并集（按 Low、Medium、High 排序），
++// 管理端与公开模型列表都从目录读取，如实报告放开后能发的档位；未放开时为 Task 界面所列。目录在 .env 装载后的账号初始化时生成
++func taskThinkingLevels(task, chat []ThinkingLevel) []ThinkingLevel {
++	if !taskThinkingOpen() {
++		return task
++	}
++	levels := slices.Clone(task)
++	for _, level := range chat {
++		if !slices.Contains(levels, level) {
++			levels = append(levels, level)
++		}
++	}
++	slices.SortStableFunc(levels, func(left, right ThinkingLevel) int { return thinkingRank(left) - thinkingRank(right) })
++	return levels
++}
+diff --git a/internal/gemini/task_thinking_test.go b/internal/gemini/task_thinking_test.go
+new file mode 100644
+index 0000000..0fa4ad8
+--- /dev/null
++++ b/internal/gemini/task_thinking_test.go
+@@ -0,0 +1,84 @@
++package gemini
++
++import (
++	"slices"
++	"testing"
++)
++
++func TestTaskThinkingClampOpensOnlyWhenAsked(t *testing.T) {
++	task := Model{ID: "gemini-neon-task", Feature: FeatureTask, ThinkingLevels: []ThinkingLevel{ThinkingLow}}
++	chat := Model{ID: "gemini-neon", ThinkingLevels: []ThinkingLevel{ThinkingLow}}
++	t.Setenv(taskThinkingEnv, "")
++	if got := task.thinkingLevel(ThinkingHigh); got != ThinkingLow {
++		t.Fatalf("default must keep the catalog clamp, got %v", got)
++	}
++	t.Setenv(taskThinkingEnv, "open")
++	if got := task.thinkingLevel(ThinkingHigh); got != ThinkingHigh {
++		t.Fatalf("open must send the requested level for Task, got %v", got)
++	}
++	if got := chat.thinkingLevel(ThinkingHigh); got != ThinkingLow {
++		t.Fatalf("open must not touch chat models, got %v", got)
++	}
++}
++
++// taskCatalogPayload 构造最小 otAQ7b 目录：一个 mode 3 的 Neon 模型行，Chat 策略列 Low、Medium、High，Task 策略只列 Low
++func taskCatalogPayload() []any {
++	row := make([]any, 18)
++	row[0], row[1], row[11], row[17] = "h-neon", "Neon", "Neon", float64(3)
++	header := make([]any, 13)
++	header[1], header[4], header[12] = float64(3), "Neon", "Neon"
++	options := func(levels ...ThinkingLevel) []any {
++		items := make([]any, 0, len(levels))
++		for _, level := range levels {
++			items = append(items, []any{float64(level)})
++		}
++		return items
++	}
++	chat := []any{header, options(ThinkingLow, ThinkingMedium, ThinkingHigh), nil, []any{float64(1)}}
++	task := []any{header, options(ThinkingLow), nil, []any{float64(2)}}
++	payload := make([]any, 25)
++	payload[0], payload[15], payload[24] = float64(3), []any{row}, []any{nil, []any{chat, task}}
++	return payload
++}
++
++func TestTaskCatalogReportsOpenThinkingLevels(t *testing.T) {
++	all := []ThinkingLevel{ThinkingLow, ThinkingMedium, ThinkingHigh}
++	for _, tc := range []struct {
++		env  string
++		want []ThinkingLevel
++		sent ThinkingLevel
++	}{
++		{"", []ThinkingLevel{ThinkingLow}, ThinkingLow},
++		{"open", all, ThinkingMedium},
++	} {
++		t.Setenv(taskThinkingEnv, tc.env)
++		catalog, err := parseModelCatalog(taskCatalogPayload())
++		if err != nil {
++			t.Fatal(err)
++		}
++		task, err := catalog.Resolve("gemini-neon-task")
++		if err != nil {
++			t.Fatal(err)
++		}
++		if !slices.Equal(task.ThinkingLevels, tc.want) {
++			t.Errorf("%s=%q: Task levels = %v, want %v", taskThinkingEnv, tc.env, task.ThinkingLevels, tc.want)
++		}
++		if got := task.thinkingLevel(ThinkingMedium); got != tc.sent {
++			t.Errorf("%s=%q: Task sends %v for Medium, want %v", taskThinkingEnv, tc.env, got, tc.sent)
++		}
++		listed := false
++		for _, model := range catalog.List() {
++			switch model.ID {
++			case "gemini-neon":
++				if !slices.Equal(model.ThinkingLevels, all) {
++					t.Errorf("%s=%q: chat levels = %v, want %v", taskThinkingEnv, tc.env, model.ThinkingLevels, all)
++				}
++			case "gemini-neon-task":
++				listed = slices.Equal(model.ThinkingLevels, tc.want)
++			}
++		}
++		if !listed {
++			t.Errorf("%s=%q: List() does not report Task levels %v", taskThinkingEnv, tc.env, tc.want)
++		}
++	}
++}

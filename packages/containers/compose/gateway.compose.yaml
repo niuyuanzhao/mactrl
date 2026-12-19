@@ -171,6 +171,9 @@ services:
         source: "${GATEWAY_SETTINGS_DIR:?Set GATEWAY_SETTINGS_DIR to the gateway settings directory}/subagent-policy.json"
         target: /etc/mpgateway/subagent-policy.json
       - <<: *settings-file
+        source: "${GATEWAY_SETTINGS_DIR:?Set GATEWAY_SETTINGS_DIR to the gateway settings directory}/bridge-catalogs.json"
+        target: /etc/mpgateway/bridge-catalogs.json
+      - <<: *settings-file
         source: "${GATEWAY_PRICING_ALIASES_FILE:-${GATEWAY_SETTINGS_DIR:?Set GATEWAY_SETTINGS_DIR to the gateway settings directory}/pricing-aliases.json}"
         target: /etc/mpgateway/pricing-aliases.json
       - <<: *settings-file

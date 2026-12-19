@@ -48,6 +48,7 @@ _GATEWAY_SETTINGS_SEEDS: dict[str, bytes] = {
     "compaction.json": b"{}\n",
     "decision-policy.json": b"{}\n",
     "subagent-policy.json": b"{}\n",
+    "bridge-catalogs.json": b"{}\n",
     "pricing-aliases.json": b"{}\n",
     "trusted-remote.json": b"{}\n",
 }
@@ -146,7 +147,7 @@ class ContainerManager:
         self.steps: list[StepResult] = []
         self._path = base_path(resolved.home, self.settings.orbstack_app, self.ports.environ.get("PATH", ""))
         self._chooser = DockerConfigChooser(resolved.home, path=self._path, runner=self.ports.run)
-        self._models: dict[str, dict[str, Any]] = {}
+        self._models: dict[tuple[str, tuple[str, ...]], dict[str, Any]] = {}
         self._daemon_ready = False
         self._records = BuildRecordStore(resolved.build_record_dir)
         self._http: httpx.Client | None = None
@@ -228,17 +229,19 @@ class ContainerManager:
                                   inherited=self.ports.environ, extra=extra)
 
     def _runner(self, stack: StackSpec | None, timeout: float, *, cwd: Path | None = None,
-                client: bool = True) -> Callable[[Sequence[str]], ProcessResult]:
+                client: bool = True, pass_fds: tuple[int, ...] = ()) -> Callable[[Sequence[str]], ProcessResult]:
+        inherited = {"pass_fds": pass_fds} if pass_fds else {}
         return partial(self.ports.run, env=self._env(stack, client=client), timeout=timeout,
-                       cwd=cwd, max_output_bytes=_OUTPUT_LIMIT)
+                       cwd=cwd, max_output_bytes=_OUTPUT_LIMIT, **inherited)
 
     def _docker(self, argv: Sequence[str], timeout: float) -> ProcessResult:
         return self._runner(None, timeout)(list(argv))
 
-    def _compose(self, stack: StackSpec, timeout: float) -> ComposeRunner:
-        return ComposeRunner(self.resolved.lock_dir, runner=self._runner(stack, timeout,
-                                                                         cwd=stack.compose_file.parent),
-                             host=self.ports.host, clock=self.ports.clock, data_root=self.resolved.data_root)
+    def _compose(self, stack: StackSpec, timeout: float, *, client: bool = True,
+                 pass_fds: tuple[int, ...] = ()) -> ComposeRunner:
+        runner = self._runner(stack, timeout, cwd=stack.compose_file.parent, client=client, pass_fds=pass_fds)
+        return ComposeRunner(self.resolved.lock_dir, runner=runner, host=self.ports.host, clock=self.ports.clock,
+                             data_root=self.resolved.data_root)
 
     def _compose_run(self, stack: StackSpec, subcommand: Sequence[str], kind: str, *,
                      release_after_down: bool = False) -> ProcessResult:
@@ -270,11 +273,13 @@ class ContainerManager:
             selected.append(stack)
         return selected
 
-    def model(self, stack: StackSpec) -> dict[str, Any]:
-        """Resolved Compose model (docker compose config --format json), cached for this run."""
-        if stack.name not in self._models:
-            runner = self._runner(stack, _TIMEOUTS["config"], cwd=stack.compose_file.parent, client=False)
-            result = runner(_compose_argv(stack, ["config", "--format", "json"]))
+    def model(self, stack: StackSpec, *, services: tuple[str, ...] = (),
+              timeout: float = _TIMEOUTS["config"]) -> dict[str, Any]:
+        """Resolve the Compose model for the selected services, cached for this run."""
+        key = (stack.name, services)
+        if key not in self._models:
+            runner = self._runner(stack, timeout, cwd=stack.compose_file.parent, client=False)
+            result = runner(_compose_argv(stack, ["config", "--format", "json", *services]))
             if not _ok(result):
                 raise ContainersError(f"Compose configuration for {stack.name} is invalid: {_tail(result.stderr)}")
             try:
@@ -283,8 +288,8 @@ class ContainerManager:
                     raise ValueError
             except ValueError:
                 raise ContainersError(f"Compose configuration for {stack.name} is not a JSON model.") from None
-            self._models[stack.name] = model
-        return self._models[stack.name]
+            self._models[key] = model
+        return self._models[key]
 
     # ----- runtime setup --------------------------------------------------------------------------
 

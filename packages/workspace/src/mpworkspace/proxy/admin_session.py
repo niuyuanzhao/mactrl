@@ -1,38 +1,55 @@
-"""Server-held AIStudio2API admin session shared by every request of the a2a sub-port proxy."""
+"""Server-held admin sessions for workspace proxies that share the web admin protocol."""
 
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 from http.cookies import CookieError, SimpleCookie
 import json
 import logging
-from urllib.parse import urlsplit
 
 import httpx
 
 from mpcore.credentials import CredentialBroker, SecretRef
-from mpworkspace.proxy.settings import A2A_DEFAULT_USERNAME
 
-A2A_COOKIE = "aistudio_admin"
-A2A_SESSION_PATH = "/api/auth/session"
-_LOGIN_PATH = "/api/auth/login"
 _LOGIN_TIMEOUT = httpx.Timeout(15.0, connect=5.0)
 _LOG = logging.getLogger(__name__)
 
 
-def is_session_set_cookie(value: str) -> bool:
+@dataclass(frozen=True)
+class WebAdminProfile:
+    """Describe the admin session protocol of an upstream service."""
+
+    cookie: str
+    login_path: str = "/api/auth/login"
+    session_path: str = "/api/auth/session"
+    default_username: str = "admin"
+
+
+AISTUDIO_ADMIN = WebAdminProfile(cookie="aistudio_admin")
+GEMINI_WEB_ADMIN = WebAdminProfile(cookie="gw_admin")
+
+
+def is_session_set_cookie(value: str, *, profile: WebAdminProfile) -> bool:
     """Return True for an upstream Set-Cookie that issues or clears the admin session."""
-    return A2A_COOKIE in value
+    name, sep, _ = value.partition("=")
+    return bool(sep) and name.strip() == profile.cookie
 
 
-def needs_relogin(path: str, status: int, body: bytes) -> bool:
+def needs_relogin(path: str, status: int, body: bytes, *, profile: WebAdminProfile) -> bool:
     """Return True when an upstream answer means the injected admin session has expired."""
-    if status == 401 and b"admin_login_required" in body:
-        return True
-    return path == A2A_SESSION_PATH and status == 200 and b'"authenticated":false' in body
+    if status == 401:
+        return b"admin_login_required" in body
+    if path == profile.session_path and status == 200:
+        try:
+            payload = json.loads(body)
+        except (ValueError, UnicodeError):
+            return False
+        return isinstance(payload, dict) and payload.get("authenticated") is False
+    return False
 
 
-def parse_session_cookie(set_cookie_values: list[str]) -> str:
+def parse_session_cookie(set_cookie_values: list[str], *, profile: WebAdminProfile) -> str:
     """Extract the last nonempty admin session value from upstream Set-Cookie headers."""
     token = ""
     for raw in set_cookie_values:
@@ -41,13 +58,13 @@ def parse_session_cookie(set_cookie_values: list[str]) -> str:
             jar.load(raw)
         except CookieError:
             continue
-        morsel = jar.get(A2A_COOKIE)
+        morsel = jar.get(profile.cookie)
         if morsel is not None and morsel.value:
             token = morsel.value
     return token
 
 
-class A2ASessionManager:
+class WebAdminSession:
     """Log in once with server-held credentials and share the session across concurrent requests.
 
     Credentials are re-read through the broker on every login, so a rotated password applies
@@ -60,10 +77,12 @@ class A2ASessionManager:
         upstream_url: str,
         broker: CredentialBroker,
         *,
+        profile: WebAdminProfile,
         username_ref: SecretRef | None,
         password_ref: SecretRef | None,
         client: httpx.AsyncClient,
     ) -> None:
+        self.profile = profile
         self._upstream = upstream_url.rstrip("/")
         self._broker = broker
         self._username_ref = username_ref
@@ -84,28 +103,29 @@ class A2ASessionManager:
         if password is None:
             return None
         username = self._broker.resolve(self._username_ref) if self._username_ref is not None else None
-        return (username.reveal() if username is not None else A2A_DEFAULT_USERNAME), password.reveal()
+        return (username.reveal() if username is not None else self.profile.default_username), password.reveal()
 
     async def _login(self) -> str:
         creds = await asyncio.to_thread(self._read_credentials)
         if creds is None:
             return ""
-        hostport = urlsplit(self._upstream).netloc
-        body = json.dumps({"username": creds[0], "password": creds[1], "remember": False}).encode("utf-8")
+        url = httpx.URL(self._upstream)
+        origin = f"{url.scheme}://{url.netloc.decode('ascii')}"
         try:
             resp = await self._client.post(
-                self._upstream + _LOGIN_PATH,
-                content=body,
-                headers={"Host": hostport, "Origin": f"http://{hostport}", "Content-Type": "application/json"},
+                self._upstream + self.profile.login_path,
+                json={"username": creds[0], "password": creds[1], "remember": False},
+                headers={"Origin": origin},
                 timeout=_LOGIN_TIMEOUT,
                 follow_redirects=False,
             )
         except httpx.HTTPError as exc:
-            _LOG.warning("a2a admin login failed: %s", type(exc).__name__)
+            _LOG.warning("%s admin login failed: %s", self.profile.cookie, type(exc).__name__)
             return ""
-        token = parse_session_cookie(resp.headers.get_list("set-cookie"))
+        token = (parse_session_cookie(resp.headers.get_list("set-cookie"), profile=self.profile)
+                 if resp.is_success else "")
         if not token:
-            _LOG.warning("a2a admin login returned HTTP %s without a session cookie.", resp.status_code)
+            _LOG.warning("%s admin login returned HTTP %s without a session.", self.profile.cookie, resp.status_code)
         return token
 
     async def session(self, *, force: bool = False, stale: str = "") -> str:
@@ -118,3 +138,7 @@ class A2ASessionManager:
             self._token = ""
             self._token = await self._login()
             return self._token
+
+    def cookie_header(self, token: str) -> str:
+        """Format the upstream-only Cookie header for a session value."""
+        return f"{self.profile.cookie}={token}"

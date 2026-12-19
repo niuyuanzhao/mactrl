@@ -74,7 +74,9 @@ def model_for(stack: str, data_root: Path) -> bytes:
                                           "volumes": [{"type": "bind", "source": str(data_root / "search-rag/cache"),
                                                        "target": "/data/cache"},
                                                       {"type": "bind", "source": "/etc/hosts", "target": "/x"}]}},
-        "aistudio2api": {"aistudio2api": {"image": "ghcr.io/example/aistudio2api:latest"}},
+        "aistudio2api": {"aistudio2api": {"image": "ghcr.io/example/aistudio2api:latest"},
+                        "gemini-web2api": {"build": {"context": "../images/gemini-web2api"},
+                                          "image": "mactrl/gemini-web2api:local"}},
     }[stack]
     return json.dumps({"name": f"mactrl-{stack}", "services": services}).encode()
 
@@ -199,6 +201,25 @@ def test_build_if_needed_skips_or_rebuilds(tmp_path, monkeypatch, age_days, imag
             assert record.built_at == NOW - age_days * DAY and "not found" in step.detail
     else:
         assert step.status == ("warning" if current is None else "skipped")
+
+
+def test_aistudio2api_builds_the_local_bridge_before_pulling_the_rolling_image(tmp_path, monkeypatch):
+    manager, fake = make_manager(tmp_path, None, {"aistudio2api": {"enabled": True}})
+    fake.respond = responder(manager.resolved.data_root)
+    fixed_fingerprint(monkeypatch)
+    stack = manager.resolved.stack("aistudio2api")
+    with manager:
+        steps = manager.prepare_images(stack)
+    assert [step.status for step in steps] == ["changed", "ok"]
+    builds = fake.matching(lambda argv: is_compose(argv, "build"))
+    pulls = fake.matching(lambda argv: is_compose(argv, "pull"))
+    assert len(builds) == len(pulls) == 1
+    assert builds[0][-2:] == ["build", "--pull"] and pulls[0][-2:] == ["pull", "--ignore-buildable"]
+    assert fake.index(lambda argv: argv == builds[0]) < fake.index(lambda argv: argv == pulls[0])
+    inspected = fake.matching(lambda argv: argv[3:5] == ["image", "inspect"])
+    assert [argv[-1] for argv in inspected] == ["mactrl/gemini-web2api:local"]
+    record = BuildRecordStore(manager.resolved.build_record_dir).read(stack.name)
+    assert record is not None and record.image_ids == [IMAGE_ID]
 
 
 def test_unresolved_build_anchors_block_the_build(tmp_path, monkeypatch):
@@ -946,7 +967,13 @@ def test_file_projection_preserves_bind_mount_inode_and_auto_projects_bundled_as
                                 {"type": "bind", "source": str(root2 / "aistudio2api"), "target": "/data"},
                                 {"type": "bind", "source": str(root2 / "projected/aistudio2api"), "target": "/opt/a2a-init"},
                             ]
-                        }
+                        },
+                        "gemini-web2api": {
+                            "volumes": [
+                                {"type": "bind", "source": str(root2 / "gemini-web2api"), "target": "/data"},
+                                {"type": "bind", "source": str(root2 / "projected/gemini-web2api"), "target": "/opt/gw2a-init"},
+                            ]
+                        },
                     },
                 }).encode()
         return None
@@ -967,6 +994,10 @@ def test_file_projection_preserves_bind_mount_inode_and_auto_projects_bundled_as
     assert (root2 / "projected" / "bifrost" / "bifrost-housekeeping.sh").is_file()
     assert (root2 / "projected" / "graphiti" / "config" / "config.yaml").is_file()
     assert (root2 / "projected" / "aistudio2api" / "init-env.sh").is_file()
+    gemini_init = root2 / "projected/gemini-web2api/init-env.sh"
+    assert gemini_init.read_bytes() == (real_assets / "images/gemini-web2api/init-env.sh").read_bytes()
+    assert stat.S_IMODE(gemini_init.stat().st_mode) == 0o755
+    assert (root2 / "gemini-web2api").is_dir() and not (root2 / "gemini-web2api/.env").exists()
     assert (root2 / "bifrost-snapshots").is_dir()
 
 
@@ -1123,7 +1154,7 @@ def test_offline_prepare_images_skips_remote_pull(tmp_path, monkeypatch):
     assert not fake.matching(lambda argv: is_compose(argv, "pull"))
 
     # Explicit offline=True skips pull_images directly even for pull-policy stacks.
-    offline_mgr, offline_fake = make_manager(tmp_path, None, {"aistudio2api": {"enabled": True}})
+    offline_mgr, offline_fake = make_manager(tmp_path, None, {"aistudio2api": {"enabled": True, "policy": "pull"}})
     offline_mgr.offline = True
     with offline_mgr:
         pull_steps = offline_mgr.prepare_images(offline_mgr.resolved.stack("aistudio2api"))

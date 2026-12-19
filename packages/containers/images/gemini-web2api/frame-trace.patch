@@ -1,0 +1,151 @@
+diff --git a/internal/gemini/client.go b/internal/gemini/client.go
+index 16cbe1c..0ad3606 100644
+--- a/internal/gemini/client.go
++++ b/internal/gemini/client.go
+@@ -725,6 +725,10 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
+ 	}
+ 	decoder := NewFrameDecoder()
+ 	decoder.heartbeat = trace.UpstreamHeartbeat
++	frameStarted := time.Now()
++	decoder.frameTrace = func(desc string) {
++		trace.Progress("INFO", c.accountID, "上游首内容前帧", "形状", desc, "已等待", time.Since(frameStarted).Truncate(10*time.Millisecond))
++	}
+ 	decoder.awaitIncomplete = request.researchPlan != nil
+ 	prevRID := next.RID
+ 	receiptSent := false
+diff --git a/internal/gemini/decoder.go b/internal/gemini/decoder.go
+index 3661247..b55cc75 100644
+--- a/internal/gemini/decoder.go
++++ b/internal/gemini/decoder.go
+@@ -53,6 +53,9 @@ type FrameDecoder struct {
+ 	researchConfirm string
+ 	// heartbeat 在收到上游等待心跳帧 [{"37":[n]}] 时调用
+ 	heartbeat func()
++	// frameTrace 在首个内容事件之前对每条生成流记录调用，只描述记录形状（非空字段位置、心跳值），不含正文
++	frameTrace func(desc string)
++	sawContent bool
+ }
+ 
+ type codeEventKey struct {
+@@ -87,9 +90,23 @@ func (d *FrameDecoder) begin(state *ConversationState) {
+ // Decode 依次解析 records 给出的生成流记录并原子更新会话状态
+ func (d *FrameDecoder) Decode(records func(yield func(streamRecord) error) error, state *ConversationState, emit func(Event) error) error {
+ 	d.begin(state)
++	d.sawContent = false
++	if d.frameTrace != nil {
++		inner := emit
++		emit = func(event Event) error {
++			switch event.Kind {
++			case EventText, EventThought, EventCode, EventMedia:
++				d.sawContent = true
++			}
++			return inner(event)
++		}
++	}
+ 
+ 	var protocolErr *ProtocolError
+ 	err := records(func(record streamRecord) error {
++		if d.frameTrace != nil && !d.sawContent {
++			d.frameTrace(describeRecord(record))
++		}
+ 		switch {
+ 		case record.bardCode != 0:
+ 			protocolErr = bardProtocolError(record.bardCode)
+@@ -1522,3 +1539,59 @@ func normalizeSnapshot(value string) string {
+ 	}
+ 	return outsideCode(value, snapshotReplacer.Replace)
+ }
++
++// describeRecord 给出生成流记录的形状：错误码、心跳值或载荷非空字段位置及候选字段位置，不含任何文本
++func describeRecord(record streamRecord) string {
++	switch {
++	case record.bardCode != 0:
++		return fmt.Sprintf("bard=%d", record.bardCode)
++	case record.err != nil:
++		return "error"
++	case record.end:
++		return "end"
++	case isHeartbeat(record.payload):
++		fields, _ := record.payload[0].(map[string]any)
++		encoded, _ := json.Marshal(fields["37"])
++		return "heartbeat=" + string(encoded)
++	}
++	return "payload" + shapeOf(record.payload, 2)
++}
++
++// shapeOf 列出数组中非空元素的下标；depth>1 时对数组元素递归一层
++func shapeOf(value any, depth int) string {
++	list, ok := value.([]any)
++	if !ok {
++		switch value.(type) {
++		case string:
++			return "s"
++		case float64, int, int64, json.Number:
++			return "n"
++		case bool:
++			return "b"
++		case map[string]any:
++			return "{}"
++		}
++		return "?"
++	}
++	var b strings.Builder
++	b.WriteString("[")
++	first := true
++	for index, item := range list {
++		if item == nil {
++			continue
++		}
++		if !first {
++			b.WriteString(",")
++		}
++		first = false
++		b.WriteString(strconv.Itoa(index))
++		if depth > 1 {
++			if _, nested := item.([]any); nested {
++				b.WriteString(":")
++				b.WriteString(shapeOf(item, depth-1))
++			}
++		}
++	}
++	b.WriteString("]")
++	return b.String()
++}
+diff --git a/internal/gemini/frame_trace_test.go b/internal/gemini/frame_trace_test.go
+new file mode 100644
+index 0000000..8aa989f
+--- /dev/null
++++ b/internal/gemini/frame_trace_test.go
+@@ -0,0 +1,32 @@
++package gemini
++
++import "testing"
++
++func TestDescribeRecordShapesWithoutText(t *testing.T) {
++	heartbeat := streamRecord{payload: []any{map[string]any{"37": []any{float64(2)}}}}
++	if got := describeRecord(heartbeat); got != "heartbeat=[2]" {
++		t.Fatalf("heartbeat = %q", got)
++	}
++	payload := streamRecord{payload: []any{nil, []any{"c_secret", "r_secret"}, nil, nil, []any{[]any{"rc_x", []any{"hello text"}}}}}
++	got := describeRecord(payload)
++	if got != "payload[1:[0,1],4:[0]]" {
++		t.Fatalf("payload shape = %q", got)
++	}
++	for _, leaked := range []string{"secret", "hello", "rc_x"} {
++		if contains(got, leaked) {
++			t.Fatalf("shape leaked %q: %q", leaked, got)
++		}
++	}
++	if describeRecord(streamRecord{end: true}) != "end" || describeRecord(streamRecord{bardCode: 1037}) != "bard=1037" {
++		t.Fatal("terminal records")
++	}
++}
++
++func contains(s, sub string) bool {
++	for i := 0; i+len(sub) <= len(s); i++ {
++		if s[i:i+len(sub)] == sub {
++			return true
++		}
++	}
++	return false
++}

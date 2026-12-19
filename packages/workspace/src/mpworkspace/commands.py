@@ -484,7 +484,7 @@ def _status(spec: ServiceSpec, runner: RunnerFn | None, out: TextIO, probe: Call
             if not probe(proxy_port):
                 state = f"no (proxy port :{proxy_port} not listening)"
             elif not probe(upstream_port):
-                state = f"proxy up, upstream :{upstream_port} down"
+                state = "proxy up, login helper idle" if proxy.transient else f"proxy up, upstream :{upstream_port} down"
             else:
                 state = f"yes  :{proxy_port} -> :{upstream_port}"
             out.write(f"{proxy.name:<13}: {state}\n")

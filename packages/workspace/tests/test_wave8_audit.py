@@ -80,14 +80,14 @@ def test_phone_origins_come_from_the_tailscale_identity_not_host_headers(tmp_pat
     assert name == test_dns_name
     config = _config(tmp_path, allowed_origins={"https://configured.example.invalid"}, public_port=8850)
     origins = allowed_origins(config, dns_name=name)
-    for port in (8850, 8851, 8852, 8856, 8857):
+    for port in (8850, 8851, 8852, 8856, 8857, 8858, 8862):
         assert f"https://{test_dns_name}:{port}" in origins
         assert f"http://127.0.0.1:{port}" in origins
     assert f"https://{test_dns_name}" in origins
     assert "https://configured.example.invalid" in origins
     assert allowed_origins(config, dns_name=None, tailscale_ips=None) == frozenset(
         {"https://configured.example.invalid"} | {f"http://{h}:{p}" for h in ("127.0.0.1", "localhost", "[::1]")
-                                                  for p in (8850, 8851, 8852, 8856, 8857)})
+                                                  for p in (8850, 8851, 8852, 8856, 8857, 8858, 8862)})
     assert tailnet_dns_name(tailscale_bin="/fake/tailscale",
                             runner=lambda argv: ProcessResult(argv=list(argv), returncode=1, stdout=b"", stderr=b"",
                                                               timed_out=False, duration_ms=0.0)) is None

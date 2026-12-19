@@ -159,27 +159,40 @@ class RoutesFile:
         """Return the configured routes.yaml path."""
         return self._path
 
-    def routes_block(self) -> dict[str, Any]:
-        """Return the parsed `routes` mapping (empty when unreadable), cached by (mtime_ns, size)."""
+    def _snapshot(self) -> dict[str, Any] | None:
         if self._path is None:
-            return {}
+            return None
         try:
             st = os.stat(self._path)
         except OSError:
-            return {}
+            return None
         key = (st.st_mtime_ns, st.st_size)
         with self._lock:
             if self._cache is not None and self._cache[0] == key:
                 return self._cache[1]
         try:
-            doc = yaml.safe_load(read_locked(self._path).decode("utf-8")) or {}
-            block = doc.get("routes") if isinstance(doc, dict) else None
-            routes = block if isinstance(block, dict) else {}
+            doc = yaml.safe_load(read_locked(self._path).decode("utf-8"))
         except (OSError, ValueError, yaml.YAMLError):
-            routes = {}
+            return None
+        if not isinstance(doc, dict):
+            return None
         with self._lock:
-            self._cache = (key, routes)
-        return routes
+            self._cache = (key, doc)
+        return doc
+
+    def routes_block(self) -> dict[str, Any]:
+        """Return the parsed `routes` mapping (empty when unreadable), cached by (mtime_ns, size)."""
+        doc = self._snapshot()
+        block = doc.get("routes") if doc is not None else None
+        return block if isinstance(block, dict) else {}
+
+    def premium_routes(self) -> tuple[str, ...] | None:
+        """Return declared premium routes, or None when the configured document cannot be read."""
+        if self._path is None:
+            return ()
+        doc = self._snapshot()
+        names = doc.get("premium_routes", []) if doc is not None else None
+        return tuple(names) if isinstance(names, list) and all(isinstance(n, str) and n for n in names) else None
 
     def route_names(self) -> tuple[list[str] | None, str]:
         """Return `(route names, "")` or `(None, reason)`; an unreadable file is never an empty list."""

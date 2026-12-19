@@ -227,11 +227,14 @@ class UpstreamFailure:
     google_resource: str | None = None
     cpa_model_cooldown: bool = False
     request_id: str | None = None
+    category_override: str | None = None
     payload: dict | None = field(default=None, repr=False, compare=False)
     answer: dict | None = field(default=None, repr=False, compare=False)
 
     @property
     def category(self) -> str:
+        if self.category_override is not None:
+            return self.category_override
         if self.virtual_key_inactive or self.account_disabled:
             return "quota"
         if self.error_type in PERMISSION_TYPES or self.error_code in PERMISSION_CODES or self.http_status in (401, 403):
@@ -392,6 +395,24 @@ def _unwrap_error(error: Any, *, max_depth: int = 3) -> Any:
 
 def _hashable(value: Any) -> Any:
     return value if isinstance(value, (str, int)) and not isinstance(value, bool) else None
+
+
+def as_bridge_failure(failure: UpstreamFailure, cooldown_s: float, *, now: float | None = None) -> UpstreamFailure:
+    """Read a web-session bridge's mapped failure as a short told rate cooldown instead of the hard ladder.
+
+    A bridge reports one stalled or canned-reply turn (502/504, streamed as ``overloaded_error``) and its
+    own account cooldown (429 with Retry-After) in provider error shapes. Neither means the model is gone:
+    the candidate waits the told Retry-After, else the bridge's own cooldown ``cooldown_s``, and is not
+    retried at once. Local transport failures and every other category pass through unchanged.
+    """
+    if failure.local_code is not None or failure.category not in ("hard", "soft"):
+        return failure
+    if not (failure.http_status == 429 or failure.http_status >= 500
+            or failure.error_type in RATE_TYPES or failure.error_type in SERVICE_TYPES):
+        return failure
+    current = time.time() if now is None else now
+    retry_at = failure.retry_at if failure.retry_at is not None else current + max(1.0, cooldown_s)
+    return replace(failure, category_override="rate", retry_at=retry_at)
 
 
 def _sse_error_payload(raw_text: str) -> dict | None:

@@ -471,6 +471,7 @@ class NotificationsBundle:
         self._router = router
         self._desktop = desktop
         self._desktop_tasks: set[asyncio.Future[Any]] = set()
+        self._service_tasks: set[asyncio.Task[None]] = set()
         self._vapid_public_key = vapid_public_key.strip() if isinstance(vapid_public_key, str) and vapid_public_key.strip() else None
         self._auto_generate_vapid = auto_generate_vapid
         self._sessions_root = sessions_root
@@ -612,6 +613,29 @@ class NotificationsBundle:
         self._desktop_tasks.add(future)
         future.add_done_callback(self._desktop_tasks.discard)
 
+    def service_alert(self, *, key: str, title: str, body: str, severity: str) -> None:
+        """Publish a service notice on the workspace loop, independently of session rings."""
+        loop = asyncio.get_running_loop()
+        event_key = f"svc:{uuid4().hex}"
+        payload = {"title": title, "body": body, "tag": f"svc:{key}", "source": "service",
+                   "key": key, "severity": severity}
+        self._publish_notice({**payload, "id": event_key})
+        task = loop.create_task(self._dispatch_service_alert(event_key, payload))
+        self._service_tasks.add(task)
+        task.add_done_callback(self._service_tasks.discard)
+
+    async def _dispatch_service_alert(self, event_key: str, payload: Mapping[str, str]) -> None:
+        try:
+            await asyncio.to_thread(self._router.dispatch_all, event_key, payload)
+        except Exception:
+            _LOG.exception("Service alert Web Push failed.")
+
+    def _publish_notice(self, payload: Mapping[str, str]) -> None:
+        self.publish_live_event(payload)
+        # Skip the local desktop leg when an attached local web client can already show the banner.
+        if self.live_subscriber_count("local") == 0:
+            self._spawn_desktop(payload["title"], payload["body"])
+
     def add_ring_listener(self, listener: RingListener) -> None:
         """Register a callback receiving {source, title, body, proj, win, sid} after each delivered bell."""
         self._ring_listeners.append(listener)
@@ -706,21 +730,8 @@ class NotificationsBundle:
                 "Push tag=%s -> %s", tag,
                 " ".join(f"{t.http_status or t.status}@{t.client_id}" for t in receipt.targets) or "no subscriptions",
             )
-            bundle.publish_live_event({
-                "id": receipt.notification_id or event_key,
-                "title": title,
-                "body": body,
-                "tag": tag,
-                "source": source,
-                "proj": proj,
-                "win": win,
-                "sid": sid,
-            })
+            bundle._publish_notice({**payload, "id": receipt.notification_id or event_key})
             bundle._notify_listeners({"source": source, "title": title, "body": body, "proj": proj, "win": win, "sid": sid})
-            # Desktop banner leg: fire and forget so the hook's HTTP response never waits on it.
-            # Skip osascript when a local web/desktop client already receives live SSE notifications.
-            if bundle.live_subscriber_count("local") == 0:
-                bundle._spawn_desktop(title, body)
             return result
 
         class _SubscribeHandler(context.base_handler):

@@ -114,7 +114,7 @@ def test_default_brew_prefix_honors_mactrl_brew_prefix() -> None:
 def test_status_reports_listeners_and_proxy_upstreams(tmp_path: Path) -> None:
     profile, _ = _profile(tmp_path, "--enable-proxies")
     (tmp_path / "pw").write_text("x")
-    listening = {18850, 18853, 18851, 19000}
+    listening = {18850, 18853, 18851, 19000, 18858, 8007, 18862}
     out = io.StringIO()
     code = commands.macctl_command(profile, "workspace", ["status"], runner=_Launchctl(), out=out,
                                    probe=lambda port: port in listening)
@@ -125,6 +125,8 @@ def test_status_reports_listeners_and_proxy_upstreams(tmp_path: Path) -> None:
     assert "serve entry  : yes  127.0.0.1:18853" in text
     assert "bifrost      : yes  :18851 -> :19000" in text
     assert "cpa          : no (proxy port :18852 not listening)" in text
+    assert "gw           : yes  :18858 -> :8007" in text
+    assert "gwlogin      : proxy up, login helper idle" in text
 
 
 def test_refresh_requires_password_and_uninstall_keeps_it(tmp_path: Path) -> None:

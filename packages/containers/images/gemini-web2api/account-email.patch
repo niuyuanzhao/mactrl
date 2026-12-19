@@ -1,0 +1,87 @@
+diff --git a/internal/accounts/manager.go b/internal/accounts/manager.go
+--- a/internal/accounts/manager.go
++++ b/internal/accounts/manager.go
+@@ -85,6 +85,17 @@ func New(ctx context.Context, pool *balancer.AccountPool, settings Settings) *Mana
+ 	return manager
+ }
+ 
++// StoredEmail returns the persisted identity when the client cannot bootstrap.
++func (m *Manager) StoredEmail(id string) string {
++	m.mu.Lock()
++	entry := m.accounts[id]
++	m.mu.Unlock()
++	if entry == nil || entry.account.File == nil {
++		return ""
++	}
++	return entry.account.File.Metadata().Email
++}
++
+ // Settings 返回当前账号配置
+ func (m *Manager) Settings() Settings {
+ 	m.mu.Lock()
+diff --git a/internal/admin/accounts.go b/internal/admin/accounts.go
+--- a/internal/admin/accounts.go
++++ b/internal/admin/accounts.go
+@@ -79,7 +79,7 @@ func (store *browserSnapshots) get(token string, now time.Time) (string, bool) {
+ // accountView 是管理端返回的账号状态与首页读取的登录邮箱
+ type accountView struct {
+ 	balancer.AccountStatus
+-	// Email 是首页 oPEP7c 给出的登录邮箱，账号尚未初始化时为空
++	// Email prefers the live identity and falls back to the persisted login email.
+ 	Email string `json:"email,omitempty"`
+ 	// Abuse 是最近一次初始化读取的账号异常状态，尚未读取时为空
+ 	Abuse *gemini.AbuseStatus `json:"abuse,omitempty"`
+@@ -101,6 +101,9 @@ func (h *handler) accountViewsFrom(pool balancer.PoolStatus) []accountView {
+ 			views[index].Email = client.Email()
+ 			views[index].Abuse = client.AbuseStatus()
+ 		}
++		if views[index].Email == "" && h.Accounts != nil {
++			views[index].Email = h.Accounts.StoredEmail(account.AccountID)
++		}
+ 		if h.Accounts != nil && account.FixedProxy != "" {
+ 			views[index].FixedProxyID = h.Accounts.PoolProxyID(account.FixedProxy)
+ 		}
+diff --git a/internal/admin/account_email_test.go b/internal/admin/account_email_test.go
+new file mode 100644
+--- /dev/null
++++ b/internal/admin/account_email_test.go
+@@ -0,0 +1,39 @@
++package admin
++
++import (
++	"context"
++	"path/filepath"
++	"testing"
++
++	"github.com/Mag1cFall/Gemini-Web2API/internal/accounts"
++	"github.com/Mag1cFall/Gemini-Web2API/internal/auth"
++	"github.com/Mag1cFall/Gemini-Web2API/internal/balancer"
++)
++
++func TestAccountViewUsesStoredEmailWithoutClient(t *testing.T) {
++	ctx, cancel := context.WithCancel(context.Background())
++	cancel() // Do not initialize the guest client or contact any upstream.
++	pool := balancer.NewAccountPool(0, 0)
++	manager := accounts.New(ctx, pool, accounts.Settings{})
++	const id = "fixture-account"
++	const email = "fixture@example.invalid"
++	file, err := auth.New(filepath.Join(t.TempDir(), "storage-state.json"), auth.StorageState{
++		Cookies:  []auth.StateCookie{{Name: "fixture", Value: "test", Domain: "example.invalid"}},
++		Metadata: auth.Metadata{ID: id, Email: email, Disabled: true},
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := file.Write(); err != nil {
++		t.Fatal(err)
++	}
++	manager.Start([]auth.LoadedAccount{file.Account()})
++	if pool.Client(id) != nil {
++		t.Fatal("disabled account unexpectedly has a client")
++	}
++	h := &handler{Deps: Deps{Pool: pool, Accounts: manager}}
++	account, ok := h.account(id)
++	if !ok || account.Email != email {
++		t.Fatalf("missing stored identity: found=%v email=%q", ok, account.Email)
++	}
++}

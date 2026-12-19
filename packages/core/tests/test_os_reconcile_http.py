@@ -100,6 +100,26 @@ def test_responsible_pid_and_executable_path_answer_for_current_process() -> Non
     assert executable_path(-1) is None
 
 
+def test_run_argv_passes_only_explicit_lock_fds(tmp_path: Path) -> None:
+    from mpcore.fs import file_lock
+
+    lock = tmp_path / "child.lock"
+    probe = (
+        "import fcntl, os, sys\n"
+        "fd, path = int(sys.argv[1]), sys.argv[2]\n"
+        "try:\n    os.fstat(fd)\nexcept OSError:\n    print('closed'); raise SystemExit\n"
+        "other = os.open(path, os.O_RDONLY)\n"
+        "try:\n    fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)\n    print('free')\n"
+        "except BlockingIOError:\n    print('held-by-inherited-fd')\n"
+    )
+    with file_lock(lock) as fd:
+        argv = [sys.executable, "-c", probe, str(fd), str(lock)]
+        assert run_argv(argv, timeout=5.0).stdout == b"closed\n"
+        assert run_argv(argv, timeout=5.0, pass_fds=(fd,)).stdout == b"held-by-inherited-fd\n"
+    with file_lock(lock, blocking=False):
+        pass  # Child copies are closed; the lock is released.
+
+
 def test_run_argv_rejects_invalid_argv() -> None:
     with pytest.raises(TypeError):
         run_argv("echo hi")  # type: ignore[arg-type]

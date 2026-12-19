@@ -13,7 +13,7 @@ function surface(url) {
   return ['pop', 'win', 'popout'].some((key) => url.searchParams.has(key)) ? 'detached' : 'main';
 }
 
-export function pickNotificationClient(clients, { targetUrl } = {}) {
+export function pickNotificationClient(clients, { targetUrl, mainOnly = false } = {}) {
   const target = parseHttpUrl(targetUrl, globalThis.location?.href);
   let clientId = null;
   let best = 0;
@@ -22,7 +22,7 @@ export function pickNotificationClient(clients, { targetUrl } = {}) {
     if (!target || !url || url.origin !== target.origin || typeof client.id !== 'string' || !client.id ||
         (client.type !== undefined && client.type !== 'window')) continue;
     const kind = surface(url);
-    if (kind !== 'login' && url.pathname !== target.pathname) continue;
+    if ((mainOnly && kind !== 'main') || (kind !== 'login' && url.pathname !== target.pathname)) continue;
     const rank = { main: 8, detached: 4, login: 1 }[kind] + (client.visibilityState === 'visible' ? 2 : 0);
     if (rank > best) {
       clientId = client.id;
@@ -54,7 +54,7 @@ export function buildPushPayload(rawEvent) {
     title: text(payload.title, 'Workspace', 120),
     body: text(payload.body, 'A task needs attention.', 500),
     tag: text(payload.tag, 'workspace-bell', 120),
-    data,
+    data: payload.source === 'service' ? { ...data, source: 'service' } : data,
   };
 }
 
@@ -87,19 +87,21 @@ export function installNotificationHandlers(scope) {
     const { title, ...options } = buildPushPayload(event);
     const { payload, error: parseError } = parsePushJson(event);
     const id = typeof payload.id === 'string' || typeof payload.id === 'number' ? String(payload.id).slice(0, 40) : '-';
+    // Reduced retries for platforms rejecting rich options; a service alert keeps its click
+    // destination (data first, then the svc: tag alone when data itself is unsupported).
+    const reduced = options.data.source === 'service'
+      ? [{ body: options.body, data: { source: 'service' }, tag: options.tag }, { body: options.body, tag: options.tag }]
+      : [{ body: options.body }];
     event.waitUntil((async () => {
-      let shown = true;
+      let shown = false;
       let err = '';
-      try {
-        await scope.registration.showNotification(title, {
-          ...options, icon: NOTIFICATION_ICON, badge: NOTIFICATION_ICON, renotify: true,
-        });
-      } catch (first) {
-        err = String(first?.message ?? first).slice(0, 80);
+      for (const attempt of [{ ...options, icon: NOTIFICATION_ICON, badge: NOTIFICATION_ICON, renotify: true }, ...reduced]) {
         try {
-          await scope.registration.showNotification(title, { body: options.body });
-        } catch {
-          shown = false;
+          await scope.registration.showNotification(title, attempt);
+          shown = true;
+          break;
+        } catch (failure) {
+          err ||= String(failure?.message ?? failure).slice(0, 80);
         }
       }
       await postAck(scope, { id, shown, err: err || parseError || undefined });
@@ -133,12 +135,14 @@ export function installNotificationHandlers(scope) {
       const target = requested?.origin === home.origin && requested.pathname === home.pathname &&
         surface(requested) === 'main' ? requested : home;
       target.searchParams.set('passive', '1');
+      const service = event.notification.data?.source === 'service' || event.notification.tag?.startsWith('svc:') === true;
+      if (service) target.searchParams.set('service-alerts', '1');
       const clients = await scope.clients.matchAll({ type: 'window', includeUncontrolled: true });
-      const intent = pickNotificationClient(clients, { targetUrl: target.href });
+      const intent = pickNotificationClient(clients, { targetUrl: target.href, mainOnly: service });
       const client = clients.find(({ id }) => id === intent.clientId);
       if (client) {
         try {
-          client.postMessage({ type: 'notification_click', passive: intent.passive });
+          client.postMessage({ type: 'notification_click', passive: intent.passive, ...(service ? { source: 'service' } : {}) });
           return await client.focus();
         } catch {
           // A selected window can disappear before it receives the intent or focus.

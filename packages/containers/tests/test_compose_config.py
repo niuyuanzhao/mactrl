@@ -15,8 +15,11 @@ from pathlib import Path
 import pytest
 import yaml
 
+from mpcore.process import ProcessResult
+
 from mpcontainers.catalog import CATALOG, build_default_stack_catalog, default_compose_dir
 from mpcontainers.datadirs import data_root_bind_sources
+from mpcontainers.fingerprint import BuildFingerprintPlanner
 
 COMPOSE_DIR = default_compose_dir()
 _REQUIRED = re.compile(r"\$\{([A-Z_][A-Z0-9_]*):\?")
@@ -95,7 +98,8 @@ def test_catalog_matches_compose_files_and_resolves_data_dirs(tmp_path):
     expected = {
         "search-rag.compose.yaml": ["search-rag/cache", "aistudio2api", "search-rag/cpa-key", "search-rag/vertex-vk"],
         "graphiti.compose.yaml": ["graphiti/data", "graphiti/logs", "projected/graphiti/config"],
-        "aistudio2api.compose.yaml": ["aistudio2api", "projected/aistudio2api"],
+        "aistudio2api.compose.yaml": ["aistudio2api", "projected/aistudio2api", "gemini-web2api",
+                                     "projected/gemini-web2api"],
         "bifrost.compose.yaml": ["bifrost", "projected/bifrost/bifrost-housekeeping.sh",
                                  "bifrost-snapshots", "bifrost-pg"],
     }
@@ -105,6 +109,48 @@ def test_catalog_matches_compose_files_and_resolves_data_dirs(tmp_path):
         result = _config(compose, env)
         assert result.returncode == 0, result.stderr[-2000:]
         assert data_root_bind_sources(json.loads(result.stdout), Path(env["PLATFORM_DATA_ROOT"])) == dirs
+
+
+def test_gemini_web2api_resolved_build_tracks_patch_and_pin(tmp_path):
+    spec = next(s for s in build_default_stack_catalog(COMPOSE_DIR, enabled=frozenset({"aistudio2api"}))
+                if s.name == "aistudio2api")
+    assert spec.enabled and spec.policy == "build"
+    compose_dir = tmp_path / "compose"
+    compose_dir.mkdir()
+    compose = compose_dir / spec.compose_file.name
+    shutil.copyfile(spec.compose_file, compose)
+    context = tmp_path / "images" / "gemini-web2api"
+    shutil.copytree(COMPOSE_DIR.parent / "images" / "gemini-web2api", context)
+    env = _dummy_env(compose, tmp_path)
+    env.update(DOCKER_DATA_ROOT=str(tmp_path / "projected-root"), GEMINI_WEB2API_PORT="18007",
+               GEMINI_WEB2API_IMAGE="local/bridge:test", GEMINI_WEB2API_TZ="Etc/UTC")
+    result = _config(compose, env)
+    assert result.returncode == 0, result.stderr
+    svc = json.loads(result.stdout)["services"]["gemini-web2api"]
+    assert svc["build"]["context"] == str(context)
+    assert svc["image"] == "local/bridge:test" and svc["environment"]["TZ"] == "Etc/UTC"
+    assert svc["ports"][0]["host_ip"] == "127.0.0.1" and str(svc["ports"][0]["published"]) == "18007"
+    mounts = {v["target"]: v for v in svc["volumes"]}
+    assert mounts["/data"]["source"] == str(Path(env["PLATFORM_DATA_ROOT"]) / "gemini-web2api")
+    assert mounts["/opt/gw2a-init"]["source"] == str(Path(env["DOCKER_DATA_ROOT"]) / "projected/gemini-web2api")
+    assert mounts["/opt/gw2a-init"]["read_only"] is True
+
+    planner = BuildFingerprintPlanner(
+        runner=lambda argv: ProcessResult(argv=list(argv), returncode=0, stdout=result.stdout.encode(),
+                                          stderr=b"", timed_out=False, duration_ms=0),
+        resolvers={"base": lambda image: "sha256:" + "a" * 64},
+    )
+    stack = spec.model_copy(update={"compose_file": compose})
+    first = planner.compute(stack)
+    assert first.status == "verified" and first.digest
+    patch = context / "saved-chats.patch"
+    patch.write_bytes(patch.read_bytes() + b"\n")
+    patched = planner.compute(stack)
+    assert patched.status == "verified" and patched.digest != first.digest
+    dockerfile = context / "Dockerfile"
+    dockerfile.write_text(re.sub(r"(?<=commit=)[0-9a-f]{40}", "0" * 40, dockerfile.read_text()))
+    repinned = planner.compute(stack)
+    assert repinned.status == "verified" and repinned.digest != patched.digest
 
 
 def test_default_compose_dir_finds_packaged_wheel_and_source_checkout_layouts(tmp_path, monkeypatch):
@@ -188,6 +234,8 @@ def test_p0_04_built_wheel_bundles_compose_and_images_assets_and_resolves_outsid
         assert "mpcontainers/assets/images/bifrost-housekeeper/Dockerfile" in names
         assert "mpcontainers/assets/images/graphiti/config/config.yaml" in names
         assert "mpcontainers/assets/images/aistudio2api/init-env.sh" in names
+        prefix = "mpcontainers/assets/images/gemini-web2api"
+        assert {f"{prefix}/{name}" for name in ("Dockerfile", "init-env.sh", "saved-chats.patch")} <= names
         extract_dir = tmp_path / "site-packages"
         zf.extractall(extract_dir)
 

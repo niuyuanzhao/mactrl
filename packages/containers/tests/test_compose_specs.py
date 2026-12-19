@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -26,6 +27,7 @@ _SEARCH_RAG_DOCKERFILE = _PACKAGE.parent / "integrations" / "search-rag" / "Dock
 _GRAPHITI_DOCKERFILE = _IMAGES / "graphiti" / "Dockerfile"
 _HOUSEKEEPER_DOCKERFILE = _IMAGES / "bifrost-housekeeper" / "Dockerfile"
 _AISTUDIO2API_INIT = _IMAGES / "aistudio2api" / "init-env.sh"
+_GEMINI_WEB2API = _IMAGES / "gemini-web2api"
 
 _SECRET_PREFIXES = (
     "sk" + "-ant-",
@@ -41,11 +43,9 @@ _PERSONAL_PATTERNS = [
     re.compile(r"\b(?:" + "|".join(_SECRET_PREFIXES) + ")"),
 ]
 _ACCELERATOR = re.compile(r"\b(?:torch|pytorch|cuda|nvidia|cudnn|sentence-transformers)\b", re.IGNORECASE)
-# Upstream images keep the capability set the legacy deployment ran them with: the SearXNG
-# entrypoint drops privileges itself, FalkorDB writes its existing data directory as root, and the
-# AI Studio account fingerprint must not change with a different runtime. Images built from this
-# repository drop every capability.
-_UPSTREAM_DEFAULT_CAPS = {"searxng", "graphiti", "aistudio2api"}
+# These services retain upstream capabilities. Gemini-Web2API needs chown, setuid and setgid
+# during startup, then runs as its unprivileged user.
+_UPSTREAM_DEFAULT_CAPS = {"searxng", "graphiti", "aistudio2api", "gemini-web2api", "gemini-web-login"}
 
 
 def _load_compose(path: Path) -> tuple[str, dict]:
@@ -89,7 +89,7 @@ def test_owned_compose_files_are_hardened(compose_path: Path) -> None:
     for name, svc in doc["services"].items():
         assert "no-new-privileges:true" in (svc.get("security_opt") or []), name
         if name in _UPSTREAM_DEFAULT_CAPS:
-            assert "build" not in svc or name == "graphiti"
+            assert "build" not in svc or name in {"graphiti", "gemini-web2api"}
         else:
             assert "ALL" in (svc.get("cap_drop") or []), f"{name} must drop all capabilities"
             assert svc.get("read_only") is True and svc.get("user") == "65532:65532"
@@ -223,6 +223,118 @@ def test_aistudio2api_init_creates_private_env_once_and_keeps_user_edits(tmp_pat
     again = subprocess.run(["/bin/sh", str(script), "/usr/bin/true"], capture_output=True, text=True, timeout=20)
     assert again.returncode == 0 and env_file.read_text().endswith("CUSTOM=kept\n")
     assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+
+
+def test_login_helper_uses_only_its_profile_and_data() -> None:
+    _, doc = _load_compose(_AISTUDIO2API_COMPOSE)
+    production = doc["services"]["aistudio2api"]
+    helper = doc["services"]["gemini-web-login"]
+    assert helper["profiles"] == ["gemini-web-login"]
+    assert helper["image"] == production["image"]
+    assert helper["environment"]["TZ"] == production["environment"]["TZ"]
+    assert helper["ports"] == ["127.0.0.1:${GEMINI_WEB_LOGIN_PORT:-12048}:2048"]
+    assert len(helper["volumes"]) == 1
+    assert _bind(helper, "/data")["source"].endswith("}/gemini-web-login")
+    assert not _bind(helper, "/data")["bind"]["create_host_path"]
+    assert "restart" not in helper and "depends_on" not in helper
+
+
+def test_gemini_web2api_compose_builds_and_mounts_the_projected_entrypoint() -> None:
+    _, doc = _load_compose(_AISTUDIO2API_COMPOSE)
+    assert doc["name"] == "mactrl-aistudio2api"
+    assert {name for name, service in doc["services"].items() if not service.get("profiles")} == {
+        "aistudio2api", "gemini-web2api",
+    }
+    svc = doc["services"]["gemini-web2api"]
+    assert "build" not in doc["services"]["aistudio2api"]
+    assert svc["image"] == "${GEMINI_WEB2API_IMAGE:-mactrl/gemini-web2api:local}"
+    assert (_COMPOSE_DIR / svc["build"]["context"]).resolve() == _GEMINI_WEB2API.resolve()
+    assert svc["build"]["dockerfile"] == "Dockerfile"
+    assert svc["restart"] == "unless-stopped" and svc["init"] is True and svc["mem_limit"] == "768m"
+    assert svc["ports"] == ["127.0.0.1:${GEMINI_WEB2API_PORT:-8007}:8007"]
+    assert svc["environment"]["TZ"] == "${GEMINI_WEB2API_TZ:-America/New_York}"
+    assert _bind(svc, "/data")["source"].endswith("}/gemini-web2api")
+    init = _bind(svc, "/opt/gw2a-init")
+    assert init["read_only"] is True and init["source"].endswith("}/projected/gemini-web2api")
+    assert "DOCKER_DATA_ROOT" in init["source"]
+    assert "entrypoint" not in svc and "command" not in svc  # Keep the image's privilege drop and CMD.
+
+
+def test_gemini_web2api_image_pins_source_and_keeps_upstream_runtime() -> None:
+    dockerfile = (_GEMINI_WEB2API / "Dockerfile").read_text(encoding="utf-8")
+    for name in ("Dockerfile", "init-env.sh", "saved-chats.patch", "account-email.patch", "frame-trace.patch", "stream-generate.patch", "task-thinking.patch", "webui-status.patch"):
+        text = (_GEMINI_WEB2API / name).read_text(encoding="utf-8")
+        for pattern in _PERSONAL_PATTERNS:
+            assert pattern.search(text) is None, (name, pattern.pattern)
+    assert re.search(r"\bcommit=[0-9a-f]{40}\b", dockerfile)
+    assert 'test "$(git rev-parse FETCH_HEAD)" = "$commit"' in dockerfile
+    assert "RUN git apply /tmp/saved-chats.patch /tmp/account-email.patch /tmp/frame-trace.patch /tmp/stream-generate.patch /tmp/task-thinking.patch /tmp/webui-status.patch" in dockerfile
+    assert "--uid 1000 --user-group --home-dir /data" in dockerfile
+    assert "/readyz" in dockerfile
+    assert 'CMD ["gemini-web2api", "--open-ui=false"]' in dockerfile
+
+
+@pytest.mark.parametrize("empty_file", [False, True], ids=["missing", "empty"])
+def test_gemini_web2api_entrypoint_seeds_private_env_before_privilege_drop(tmp_path, empty_file) -> None:
+    # Run the image's entrypoint chain on a scratch copy, stubbing only the root operations.
+    data = tmp_path / "data"
+    data.mkdir()
+    env_file = data / ".env"
+    if empty_file:
+        env_file.touch()
+    script = tmp_path / "init-env.sh"
+    script.write_text((_GEMINI_WEB2API / "init-env.sh").read_text().replace("/data/.env", "./data/.env"))
+    dockerfile = (_GEMINI_WEB2API / "Dockerfile").read_text()
+    entry = json.loads(next(line.removeprefix("ENTRYPOINT ") for line in dockerfile.splitlines()
+                            if line.startswith("ENTRYPOINT ")))
+    assert entry[1] == "/opt/gw2a-init/init-env.sh"
+    entry[1], entry[4] = str(script), entry[4].replace("/data", "./data")
+    for name, body in {
+        "id": "printf '0\\n'",
+        "chown": "test \"$*\" = '-R gemini:gemini ./data' && test -s ./data/.env && printf 'chowned\\n'",
+        "setpriv": "test \"$1 $2 $3\" = '--reuid=gemini --regid=gemini --init-groups' || exit 1\n"
+                   "test -s ./data/.env || exit 1\nshift 3\nprintf 'dropped\\n'\nexec \"$@\"",
+    }.items():
+        stub = tmp_path / name
+        stub.write_text(f"#!/bin/sh\n{body}\n")
+        stub.chmod(0o755)
+
+    def run():
+        return subprocess.run([*entry, "/bin/echo", "started"], cwd=tmp_path,
+                              env={"PATH": f"{tmp_path}{os.pathsep}{os.defpath}"},
+                              capture_output=True, text=True, timeout=20)
+
+    first = run()
+    assert first.returncode == 0, first.stdout + first.stderr
+    assert first.stdout.splitlines()[-3:] == ["chowned", "dropped", "started"]
+    body = env_file.read_text()
+    keys = dict(line.split("=", 1) for line in body.splitlines() if line and not line.startswith("#"))
+    secrets = [keys.pop("PROXY_API_KEY"), keys.pop("ADMIN_PASSWORD")]
+    assert secrets[0] != secrets[1]
+    assert all(re.fullmatch(r"[0-9a-f]{64}", value) and value not in first.stdout + first.stderr for value in secrets)
+    assert keys == {
+        "GEMINI_AUTH_STATES": "auth", "LISTEN_ADDR": "0.0.0.0:8007", "ADMIN_AUTH_ENABLED": "true",
+        "ADMIN_USERNAME": "admin", "GEMINI_SAVE_HISTORY": "false", "GEMINI_PLAIN_TEMPORARY_CHAT": "false",
+        "GEMINI_CONTINUE_SESSION": "true", "PER_ACCOUNT_CONCURRENCY": "20", "FIRST_EVENT_HEDGE": "off", "GEMINI_TASK_THINKING": "open", "FIRST_EVENT_TIMEOUT": "120",
+        "LOG_LEVEL": "info", "LOG_FILE": "true", "LOG_MAX_TOTAL_MB": "200", "REQUEST_BODY_LOG": "false",
+    }
+    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+    edited = body.replace("PER_ACCOUNT_CONCURRENCY=1", "PER_ACCOUNT_CONCURRENCY=2")
+    env_file.write_text(edited)
+    env_file.chmod(0o644)
+    again = run()
+    assert again.returncode == 0 and again.stdout.splitlines() == ["chowned", "dropped", "started"]
+    assert env_file.read_text() == edited
+    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+    assert not list(data.glob(".env.init.*"))
+
+    env_file.unlink()
+    unrelated = tmp_path / "unrelated"
+    unrelated.touch(mode=0o644)
+    env_file.symlink_to(unrelated)
+    rejected = run()
+    assert rejected.returncode != 0 and "must be a regular file" in rejected.stderr
+    assert not rejected.stdout and not unrelated.read_bytes() and env_file.is_symlink()
 
 
 def test_bifrost_housekeeping_script_guards() -> None:

@@ -415,7 +415,10 @@ class EdgeWorkspaceHarness:
         messages = upstream + "/v1/messages"
         # Real optional surfaces stay enabled; never send their traffic to host services.
         settings = {
-            "control-panel": {"gateway": {"admin_url": upstream, "bifrost_url": upstream},
+            "control-panel": {"gateway": {"admin_url": upstream, "bifrost_url": upstream,
+                                          "docker_bin": "/usr/bin/false"},
+                              "web_bridges": {"gw_url": upstream, "a2a_url": upstream, "login_timeout_s": 30},
+                              "alerts": {"interval_s": 5, "probe_timeout_s": 2},
                               "claude": {"claude_bin": "/usr/bin/false", "health_argv": ["/usr/bin/false"]}},
             "documents": {"translate_url": messages, "icloud_hook_roots": [],
                           "paste_helper": "/usr/bin/false"},

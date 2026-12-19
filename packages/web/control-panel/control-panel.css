@@ -134,6 +134,52 @@
    UA canvas. */
 .cp-frame { width: 100%; height: 100%; border: 0; display: block; background: #09090b; }
 
+.cp-service { height: 100%; display: flex; flex-direction: column; }
+.cp-service .cp-frame { flex: 1; height: auto; min-height: 0; }
+.cp-web-bridge {
+  --ctl-h: var(--ctl-sm-h, 26px);
+  --ctl-r: var(--ctl-sm-r, 6px);
+  flex: none;
+  padding: 4px 8px;
+  background: var(--cp-card);
+  border-bottom: 1px solid var(--cp-line);
+  font-size: 12px;
+}
+.cp-bridge-row, .cp-bridge-accounts { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; min-width: 0; }
+.cp-bridge-accounts { flex: 1 1 auto; }
+.cp-bridge-badge {
+  max-width: 100%;
+  box-sizing: border-box;
+  padding: 2px 6px;
+  border-radius: var(--ctl-r);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  background: var(--cp-btn-subtle);
+  color: var(--cp-dim);
+}
+.cp-bridge-badge.ok { background: var(--cp-ok-bg); color: var(--cp-ok-fg); }
+.cp-bridge-badge.half { background: var(--cp-half-bg); color: var(--cp-half); }
+.cp-bridge-badge.warn { background: var(--cp-warn-bg); color: var(--cp-warn); }
+.cp-bridge-job, .cp-bridge-hint { color: var(--cp-dim); overflow-wrap: anywhere; }
+.cp-bridge-job.warn { color: var(--cp-warn); }
+.cp-bridge-hint { margin: 4px 0 2px; }
+.cp-web-bridge button {
+  height: var(--ctl-h);
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--ctl-r);
+  font-size: inherit;
+  background: var(--cp-btn);
+  color: var(--cp-fg);
+  cursor: pointer;
+}
+.cp-web-bridge button:not(:disabled):hover { background: var(--cp-btn-active); }
+.cp-web-bridge button:disabled { opacity: 0.5; cursor: default; }
+@media (pointer: coarse) {
+  .cp-web-bridge { --ctl-h: var(--ctl-lg-h, 44px); --ctl-r: var(--ctl-lg-r, 10px); }
+}
+
 /* ── Code layer: full-screen overlay; the parent bar only exists on touch devices ── */
 .cp-code {
   z-index: 51;

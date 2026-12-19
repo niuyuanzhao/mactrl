@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import hmac
 import json
 from collections.abc import AsyncIterator, Iterable, Mapping
@@ -82,6 +84,43 @@ class _LeasedStream(StreamingResponse):
                         await close()
             finally:
                 self._barrier.finish_cleanup(self._lease_id)
+
+
+_CLIENT_GONE = object()
+
+
+async def _client_disconnected(receive: Receive) -> None:
+    """Return once the client has gone (the request body was already read)."""
+    while True:
+        message = await receive()
+        if message.get("type") == "http.disconnect":
+            return
+
+
+async def _run_unless_client_leaves(run: Any, receive: Receive) -> Any:
+    """Await the route run, cancelling it when the client disconnects before a response exists.
+
+    Without this, a client that gives up while the upstream is still thinking leaves the attempt
+    (and its channel slot) running until the upstream answers or times out. Returns the finished
+    run task, or ``_CLIENT_GONE`` after the run was cancelled.
+    """
+    run_task = asyncio.ensure_future(run)
+    gone_task = asyncio.ensure_future(_client_disconnected(receive))
+    try:
+        done, _ = await asyncio.wait({run_task, gone_task}, return_when=asyncio.FIRST_COMPLETED)
+    except BaseException:
+        run_task.cancel()
+        gone_task.cancel()
+        raise
+    gone_task.cancel()
+    with contextlib.suppress(asyncio.CancelledError, Exception):
+        await gone_task
+    if run_task in done:
+        return run_task
+    run_task.cancel()
+    with contextlib.suppress(asyncio.CancelledError, Exception):
+        await run_task
+    return _CLIENT_GONE
 
 
 async def _iterate(frames: Iterable[bytes]) -> AsyncIterator[bytes]:
@@ -302,8 +341,11 @@ def create_gateway_app(
                 raw_request_class=request_class, subscription_review_route=subscription_review,
                 log_metadata=meta, client_dialect=dialect, client_payload=payload, delivery=delivery,
             )
+            outcome_or_none = await _run_unless_client_leaves(runner.run(inbound), request.receive)
+            if outcome_or_none is _CLIENT_GONE:
+                return Response(status_code=499)
             try:
-                outcome = await runner.run(inbound)
+                outcome = outcome_or_none.result()
             except ResourceError:
                 return _error(503, "config_unavailable", "Gateway configuration is unavailable.",
                               anthropic=is_anthropic)

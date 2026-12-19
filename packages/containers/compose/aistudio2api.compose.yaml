@@ -2,8 +2,8 @@ name: mactrl-aistudio2api
 
 services:
   aistudio2api:
-    # Rolling upstream image (pull policy). Pin a tag through AISTUDIO2API_TAG to roll back.
-    image: ghcr.io/mag1cfall/aistudio2api:${AISTUDIO2API_TAG:-latest}
+    # Rolling upstream image. Pin a tag through AISTUDIO2API_TAG to roll back.
+    image: &aistudio-image ghcr.io/mag1cfall/aistudio2api:${AISTUDIO2API_TAG:-latest}
     restart: unless-stopped
     init: true
     # A browser login takes about 0.5-0.7 GB; each account backend about 100-150 MB.
@@ -27,4 +27,45 @@ services:
     environment:
       # The account fingerprint takes its time zone from the container. It is fixed on purpose
       # and does not follow the host time zone: changing it changes the fingerprint.
-      TZ: "${AISTUDIO2API_TZ:-America/New_York}"
+      TZ: &aistudio-tz "${AISTUDIO2API_TZ:-America/New_York}"
+
+  gemini-web-login:
+    profiles: [gemini-web-login]
+    image: *aistudio-image
+    mem_limit: 1536m
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "127.0.0.1:${GEMINI_WEB_LOGIN_PORT:-12048}:2048"
+    volumes:
+      - type: bind
+        source: ${PLATFORM_DATA_ROOT:?Set PLATFORM_DATA_ROOT to your local container data root}/gemini-web-login
+        target: /data
+        bind:
+          create_host_path: false
+    environment:
+      TZ: *aistudio-tz
+
+  gemini-web2api:
+    image: ${GEMINI_WEB2API_IMAGE:-mactrl/gemini-web2api:local}
+    build:
+      context: ../images/gemini-web2api
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    init: true
+    mem_limit: 768m
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "127.0.0.1:${GEMINI_WEB2API_PORT:-8007}:8007"
+    volumes:
+      - type: bind
+        source: ${PLATFORM_DATA_ROOT:?Set PLATFORM_DATA_ROOT to your local container data root}/gemini-web2api
+        target: /data
+      - type: bind
+        source: ${DOCKER_DATA_ROOT:-${PLATFORM_DATA_ROOT:?Set PLATFORM_DATA_ROOT to your local container data root}}/projected/gemini-web2api
+        target: /opt/gw2a-init
+        read_only: true
+    environment:
+      # Keep the account fingerprint time zone fixed rather than following the host time zone.
+      TZ: "${GEMINI_WEB2API_TZ:-America/New_York}"

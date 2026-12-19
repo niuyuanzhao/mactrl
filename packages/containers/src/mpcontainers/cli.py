@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Mapping, Sequence
 import json
+import math
 import os
 from pathlib import Path
 import sys
@@ -26,6 +27,7 @@ from mpcore.paths import default_cache_dir_str, default_state_dir_str
 from mpcore.resource import ManifestError, ResourceSpec, SnapshotLoader
 
 from .commands import COMMANDS, ExecFn, _dispatch, _parser, _print_steps, _wants_help
+from .gemini_web_login import DEFAULT_TIMEOUT_S, failure_event, run_login
 from .lifecycle import ContainerManager, Ports
 from .manifest import wrapper_manifest
 from .phases import list_inventory, run_docker_phase, run_docker_sync
@@ -33,6 +35,7 @@ from .settings import (
     MODULE_NAME, ContainersSettings, ProfileView, load_profile_view, module_enabled, resolve_profile,
 )
 
+_EXTRA_COMMANDS = ("inventory", "completions", "uninstall", "gemini-web")
 _CODECS = {".yaml": "yaml", ".yml": "yaml", ".json": "json", ".toml": "toml"}
 _DEFAULT_STATE_DIR = default_state_dir_str()
 _DEFAULT_CACHE_DIR = default_cache_dir_str()
@@ -190,14 +193,26 @@ def _subcommand_parser(cmd: str) -> argparse.ArgumentParser | None:
         parser.add_argument("--dry-run", action="store_true", dest="dry_run")
         parser.add_argument("--json", action="store_true", dest="json_output")
         return parser
+    if cmd == "gemini-web":
+        parser = argparse.ArgumentParser(
+            prog="mactrl-docker gemini-web", description="Renew a Gemini Web account in disposable Camoufox.",
+            exit_on_error=False, allow_abbrev=False,
+        )
+        parser.add_argument("operation", choices=("login",))
+        modes = parser.add_mutually_exclusive_group()
+        modes.add_argument("--timeout-s", type=float, help="Login deadline in seconds (default: 1200).")
+        modes.add_argument("--cancel", dest="action", action="store_const", const="cancel",
+                           help="Remove an abandoned helper and its data; does not signal another CLI.")
+        modes.add_argument("--status", dest="action", action="store_const", const="status",
+                           help="Report whether the helper is running or has leftovers.")
+        return parser
     if cmd in COMMANDS:
         return _parser(cmd, prog_prefix="mactrl-docker")
     return None
 
 
 def _usage_text() -> str:
-    extra = ("inventory", "completions", "uninstall")
-    all_cmds = ", ".join([*COMMANDS, *extra])
+    all_cmds = ", ".join((*COMMANDS, *_EXTRA_COMMANDS))
     return (
         "usage: mactrl-docker [--wrapper-manifest] [--config PATH] <command> [args...]\n\n"
         f"Commands: {all_cmds}\n"
@@ -264,7 +279,7 @@ def main(
     parser = _subcommand_parser(cmd)
     if parser is None:
         err.write(
-            f"Unknown mactrl-docker command: {cmd}. Commands: {', '.join([*COMMANDS, 'inventory', 'completions', 'uninstall'])}.\n"
+            f"Unknown mactrl-docker command: {cmd}. Commands: {', '.join((*COMMANDS, *_EXTRA_COMMANDS))}.\n"
         )
         return 2
     if _wants_help(cmd_args):
@@ -348,6 +363,13 @@ def main(
             _print_steps(steps, out)
         return 0
 
+    if cmd == "gemini-web":
+        timeout = DEFAULT_TIMEOUT_S if parsed.timeout_s is None else parsed.timeout_s
+        if not 0 < timeout < math.inf:
+            err.write("mactrl-docker gemini-web: --timeout-s must be positive and finite.\n")
+            return 2
+        return _gemini_web(view, parsed.action or "login", timeout, out, ports=ports, home=home)
+
     if not module_enabled(view):
         err.write("The containers module is not enabled in this configuration.\n")
         return 1
@@ -358,6 +380,19 @@ def main(
             return _dispatch(manager, cmd, parsed, out, exec_fn)
     except (RuntimeError, OSError, ValueError) as exc:
         err.write(f"mactrl-docker {cmd}: {exc}\n")
+        return 1
+
+
+def _gemini_web(view: ProfileView, action: str, timeout: float, out: TextIO, *,
+                ports: Ports | None, home: Path | None) -> int:
+    try:
+        if not module_enabled(view):
+            raise ValueError
+        resolved = resolve_profile(view, home=home, environ=None if ports is None else ports.environ)
+        with ContainerManager(resolved, ports) as manager:
+            return run_login(manager, action, timeout, out)
+    except (OSError, RuntimeError, ValueError):
+        print(json.dumps(failure_event("config_error", action), ensure_ascii=False), file=out, flush=True)
         return 1
 
 
@@ -375,7 +410,7 @@ def _handle_completions(
         return 2
     kind = cmd_args[0] if cmd_args else "subcommands"
     if kind == "subcommands":
-        for name in (*COMMANDS, "inventory", "completions", "uninstall"):
+        for name in (*COMMANDS, *_EXTRA_COMMANDS):
             out.write(name + "\n")
         return 0
     if kind == "stacks":

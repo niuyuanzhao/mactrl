@@ -273,8 +273,10 @@ routes:
 def _proxy_routes(ws, page):
     # Production computes the service origins by offset. --port 0 intentionally
     # binds each listener independently; only the network destination is remapped.
+    from mpworkspace.proxy import default_subport_specs
+
     port = urlsplit(ws.url).port
-    for service, offset in (("bifrost", 1), ("cpa", 2), ("code", 6), ("a2a", 7)):
+    for service, offset in ((spec.name, spec.port_offset) for spec in default_subport_specs()):
         front = f"http://127.0.0.1:{port + offset}"
         actual = ws.proxy_urls[f"proxy-{service}"]
         if front != actual:

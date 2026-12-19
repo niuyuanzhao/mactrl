@@ -292,6 +292,10 @@ class NotificationRouter:
             results = tuple(self._deliver(scope, client, sub, notification_id, body) for client, sub in selected)
         return DeliveryReceipt("dispatched", notification_id, results)
 
+    def dispatch_all(self, event_key: str, payload: Mapping[str, object]) -> tuple[DeliveryReceipt, ...]:
+        """Dispatch an operator service notice to every registered scope using the regular delivery pipeline."""
+        return tuple(self.dispatch(scope, event_key, payload) for scope in _read_registry(self._path))
+
     def ack(self, notification_id: str, client_id: str) -> bool:
         """Accept one ACK per notification and authenticated client.
 

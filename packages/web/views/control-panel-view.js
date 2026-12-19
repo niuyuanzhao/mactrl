@@ -6,6 +6,7 @@
 // the embedded UI, matching the legacy panel close.
 import { createPanelKit } from '../control-panel/panel.js';
 import { SERVICE_TABS, createServiceFrames } from '../control-panel/services.js';
+import { createWebBridgeStatus } from '../control-panel/web-bridge.js';
 import { createCodeLayer } from '../control-panel/code-layer.js';
 import { resolveStaticAssetUrl } from '../shared/render.js';
 
@@ -99,10 +100,18 @@ export function mountControlPanel({
   notice.setAttribute('role', 'status');
   notice.hidden = true;
   const body = el('div', 'cp-body');
+  const serviceHost = el('div', 'cp-service');
+  body.appendChild(serviceHost);
   root.append(bar, notice, body);
   container.appendChild(root);
 
-  const frames = createServiceFrames(kit, { host: body, onRefreshState: () => paintReload() });
+  const frames = createServiceFrames(kit, { host: serviceHost, onRefreshState: () => paintReload() });
+  const bridge = createWebBridgeStatus(kit, {
+    onHelperView(helper) {
+      if (active && view === 'gw') frames.show(helper ? 'gwlogin' : 'gw');
+    },
+  });
+  serviceHost.appendChild(bridge.root);
   const code = createCodeLayer(kit, {
     host: root,
     onSuspendUnderlying,
@@ -155,8 +164,7 @@ export function mountControlPanel({
     return b;
   };
   if (closable) bar.appendChild(closeButton());
-  const [bifrost, cpa, a2a] = SERVICE_TABS;
-  for (const t of [bifrost, cpa, a2a]) addTab(t.id, t.label, '', () => show(t.id));
+  for (const t of SERVICE_TABS) addTab(t.id, t.label, '', () => show(t.id));
   for (const spec of PAGE_TABS) addTab(spec.id, S[spec.id], '', () => show(spec.id));
   bar.appendChild(tabStrip);
   if (!standalone && typeof onPop === 'function') {
@@ -179,7 +187,7 @@ export function mountControlPanel({
   }
   if (closable) bar.appendChild(closeButton());
 
-  let view = bifrost.id;
+  let view = SERVICE_TABS[0].id;
   let active = false;
   let disposed = false;
 
@@ -213,6 +221,7 @@ export function mountControlPanel({
     }
     tabButtons.get(id)?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
     stopPages();
+    if (id !== 'gw') bridge.close();
     for (const page of pages.values()) page.root.hidden = true;
     if (PAGE_SPECS.has(id)) {
       frames.hide();
@@ -232,7 +241,8 @@ export function mountControlPanel({
       });
       return;
     }
-    frames.show(id);
+    if (id === 'gw') bridge.open();
+    else frames.show(id);
     paintReload();
   }
 
@@ -241,12 +251,17 @@ export function mountControlPanel({
     const page = pages.get(view);
     if (page) page.refresh();
     else if (PAGE_SPECS.has(view)) show(view);
-    else frames.reload();
+    else {
+      frames.reload();
+      if (view === 'gw') void bridge.refresh();
+    }
   }
 
   function onVisibility() {
     if (!active) return;
-    pages.get(view)?.onVisibility?.(!kit.pageHidden());
+    const visible = !kit.pageHidden();
+    pages.get(view)?.onVisibility?.(visible);
+    if (view === 'gw') bridge.onVisibility(visible);
   }
 
   // Escape closes the overlay; the code layer above it handles its own Escape first.
@@ -268,6 +283,7 @@ export function mountControlPanel({
     doc.removeEventListener?.('visibilitychange', onVisibility);
     doc.removeEventListener?.('keydown', onKey);
     stopPages();
+    bridge.close();
     frames.hide();
     code.close();
   }
@@ -279,6 +295,7 @@ export function mountControlPanel({
     for (const page of pages.values()) page.dispose();
     pages.clear();
     pageLoads.clear();
+    bridge.dispose();
     frames.dispose();
     code.dispose();
     kit.dispose();

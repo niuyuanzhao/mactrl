@@ -2,15 +2,17 @@
 
 The gateway is the only component that talks to the upstream proxy (CPA); the model page
 reads these read-only relays instead. ``/__routes/clear`` is the only mutating endpoint
-and it only resets local cooldown state.
+and it only resets local cooldown state. ``/__catalog`` takes thinking capabilities from CPA
+model definitions first, then from declared bridge model lists, then from models.dev.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -22,24 +24,50 @@ from mpcore.http_guard import EgressPolicy, resolve_egress_url
 from starlette.concurrency import run_in_threadpool
 
 from .agy_safety_sentinel import GUARDED_CHANNEL
-from .config import CLIENT_EFFORT_TIERS, GatewayConfigLoader, member_enabled, species_of
+from .catalog_sources import BridgeCatalogs, CatalogFetchError, ClientFactory, get_json
+from .config import CLIENT_EFFORT_TIERS, DIRECT_PREFIX_PROVIDER, GatewayConfigLoader, member_enabled, species_of
 from .context import COMPACTION_DEFAULTS, context_references, context_species
 from .health import META_KEYS, SCHEMA_VERSION, HealthStateError, HealthStore
 from .routing import RouteRunner
 from .turnguard import MARKERS
 
-CATALOG_CHANNELS = ("claude", "gemini", "vertex", "aistudio", "kimi", "antigravity", "xai", "codex")
+CATALOG_CHANNELS = ("claude", "gemini", "vertex", "aistudio", "gemini-web", "kimi", "antigravity", "xai", "codex")
 EFFORT_LEVELS = (
     {"id": "none", "budget": 0, "label": "off"}, {"id": "minimal", "budget": 512, "label": "minimal"},
     {"id": "low", "budget": 1024, "label": "low"}, {"id": "medium", "budget": 8192, "label": "medium"},
     {"id": "high", "budget": 24576, "label": "high"}, {"id": "xhigh", "budget": 32768, "label": "x-high"},
     {"id": "max", "budget": None, "label": "max"}, {"id": "auto", "budget": -1, "label": "auto"},
 )
-PREFIX_PROVIDER = {"antigravity": "gemini", "claude": "anthropic", "claude-api": "anthropic", "aistudio": "anthropic",
-                   "vertex-api": "anthropic", "codex": "openai", "openai-api": "openai", "opencode": "openai"}
-PREFIX_IMAGE = {"antigravity": True, "claude": True, "claude-api": True, "aistudio": True, "vertex-api": True,
-                "codex": True, "openai-api": True, "opencode": False}
+PREFIX_IMAGE = {"antigravity": True, "claude": True, "claude-api": True, "aistudio": True, "gemini-web": True,
+                "vertex-api": True, "codex": True, "openai-api": True, "opencode": False}
 _NO_STORE = {"Cache-Control": "no-store"}
+# Catalog prefixes whose CPA model definitions are published under another channel name.
+CATALOG_PREFIX_ALIASES = {"vertex-api": "vertex", "openai-api": "codex"}
+_EFFORT_ORDER = {level["id"]: index for index, level in enumerate(EFFORT_LEVELS)}
+
+
+def accepted_levels(caps: dict[tuple[str, str], Any], declared: Mapping[tuple[str, str], Sequence[str]]) -> None:
+    """Narrow each model's thinking levels to those its CPA group accepts; fill unknown models from the group.
+
+    A model's own source says which levels it has; the CPA group declaration says which ones CPA lets through
+    (anything else is a 400, which the gateway treats as fatal). What can actually be chosen is the overlap.
+    """
+    for key, accepted in declared.items():
+        allowed = sorted({level for level in accepted if level in _EFFORT_ORDER}, key=_EFFORT_ORDER.__getitem__)
+        if not allowed:
+            continue
+        prefix, name = key
+        alias = CATALOG_PREFIX_ALIASES.get(prefix)
+        current = caps.get(key) or (caps.get((alias, name)) if alias else None)
+        if current is None:
+            caps[key] = {"thinking": True, "levels": allowed, "min": None, "max": None, "src": "cpa-group"}
+            continue
+        if not current.get("thinking") or not isinstance(current.get("levels"), list):
+            continue
+        overlap = [level for level in current["levels"] if level in allowed]
+        if overlap != current["levels"]:
+            caps[key] = {**current, "levels": overlap or allowed, "accepted_by": "cpa-group"}
+_LOGGER = logging.getLogger(__name__)
 
 
 class UpstreamManagement:
@@ -112,6 +140,7 @@ def build_admin_router(
     upstream: UpstreamManagement | None = None, plugins: Any = None, record_document: Any = None,
     data_dir: Path | None = None, extra_views: Callable[[], Mapping[str, Any]] | None = None,
     models_dev_url: str | None = None, egress: EgressPolicy | None = None,
+    bridge_catalogs: BridgeCatalogs | None = None, catalog_client_factory: ClientFactory | None = None,
 ) -> APIRouter:
     """Router with ``/__routes``, ``/__routes/clear``, ``/__catalog``, ``/__cpa/cooldowns`` and ``/v1/models``."""
     router = APIRouter()
@@ -204,12 +233,15 @@ def build_admin_router(
             if alias not in routes and target in routes:
                 routes[alias] = list(routes[target])
         settings = health.settings
+        runner_status = runner.status()
         view: dict[str, Any] = {
             "upstream_base": table.base_url, "routes_yaml": str(config_loader.path), "routing_strategy": "ordered",
             "max_route_attempts": runner.settings.max_attempts, "cooldown_seconds": settings.base_cooldown,
             "soft_cooldown_seconds": settings.soft_cooldown, "rate_cooldown_seconds": settings.rate_cooldown,
-            "aistudio_queue_guard": runner.source_gate.status(runner.settings.aistudio_first_content_seconds),
+            "aistudio_queue_guard": runner_status["aistudio_queue_guard"],
+            "source_queue_guard": runner_status["source_queue_guard"],
             "cooldowns": health.cooldowns(), "channel_breakers": health.channel_breakers(),
+            "unproven": health.unproven(),
             "exposed_models": table.visible_models(), "routes": routes, "fallbacks": dict(table.fallbacks),
             "fabricated_turn_guard": runner.settings.fabricated_turn_guard,
             "fabricated_turn_markers": len(MARKERS), "effort_routing": runner.settings.effort_routing,
@@ -331,17 +363,15 @@ def build_admin_router(
         if raw is None:
             try:
                 effective_egress = egress or (getattr(upstream, "_egress", None) if upstream is not None else None) or EgressPolicy()
-                decision = await run_in_threadpool(lambda: resolve_egress_url(models_dev_url, policy=effective_egress))
-                if decision.allowed:
-                    async with httpx.AsyncClient(timeout=10.0, trust_env=False) as client:
-                        response = await client.get(models_dev_url)
-                    if response.status_code == 200:
-                        raw = response.json()
-                        from mpcore.fs import write_file_locked  # noqa: PLC0415
-                        await run_in_threadpool(lambda: write_file_locked(
-                            path, json.dumps(raw).encode("utf-8"), mode="atomic", file_mode=0o600))
-            except (httpx.HTTPError, ValueError, OSError):
+                raw = await get_json(models_dev_url, egress=effective_egress, timeout_s=10.0,
+                                     client_factory=catalog_client_factory)
+                from mpcore.fs import write_file_locked  # noqa: PLC0415
+                await run_in_threadpool(lambda: write_file_locked(
+                    path, json.dumps(raw).encode("utf-8"), mode="atomic", file_mode=0o600))
+            except CatalogFetchError:
                 raw = None
+            except OSError as exc:
+                _LOGGER.warning("models.dev cache write failed: %s", type(exc).__name__)
         if raw is None:
             raw = await run_in_threadpool(read_cache, False)
         out: dict[tuple[str, str], Any] = {}
@@ -361,6 +391,28 @@ def build_admin_router(
                         low, high = option.get("min"), option.get("max")
                 out[key] = {"thinking": True, "levels": levels, "min": low, "max": high, "src": "models.dev"}
         return out
+
+    async def cpa_group_levels() -> dict[tuple[str, str], list[str]]:
+        """Thinking levels each CPA provider group declares per model (CPA answers 400 for any other level)."""
+        try:
+            block = await management_json("claude-api-key")
+        except (RuntimeError, LookupError, PermissionError, httpx.HTTPError, ValueError):
+            return {}
+        groups = block.get("claude-api-key") if isinstance(block, Mapping) else block
+        declared: dict[tuple[str, str], list[str]] = {}
+        for group in groups if isinstance(groups, list) else []:
+            prefix = group.get("prefix") if isinstance(group, Mapping) else None
+            if not isinstance(prefix, str) or not prefix:
+                continue
+            for model in group.get("models") or []:
+                thinking = model.get("thinking") if isinstance(model, Mapping) else None
+                levels = thinking.get("levels") if isinstance(thinking, Mapping) else None
+                if not isinstance(levels, list) or not levels:
+                    continue
+                for name in (model.get("alias"), model.get("name")):
+                    if isinstance(name, str) and name:
+                        declared[(prefix, name)] = [str(level) for level in levels]
+        return declared
 
     @router.get("/__catalog")
     async def catalog() -> JSONResponse:
@@ -386,9 +438,17 @@ def build_admin_router(
                         "max": thinking.get("max"), "zero_allowed": thinking.get("zero_allowed"), "src": "cpa"})
                     if channel == "claude":
                         caps.setdefault(("claude-api", key[1]), caps[key])
-        if caps:
+        cpa_answered = bool(caps)
+        bridge_view: dict[str, Any] | None = None
+        if bridge_catalogs is not None:
+            bridge_caps, bridge_view = await bridge_catalogs.caps([level["id"] for level in EFFORT_LEVELS])
+            for key, value in bridge_caps.items():
+                caps.setdefault(key, value)
+        if cpa_answered:
             for key, value in (await models_dev_caps()).items():
                 caps.setdefault(key, value)
+        if upstream.has_management_key():
+            accepted_levels(caps, await cpa_group_levels())
         try:
             response = await upstream.models()
         except (httpx.HTTPError, PermissionError) as exc:
@@ -405,9 +465,9 @@ def build_admin_router(
             if "/" not in model_id:
                 continue
             prefix, bare = model_id.split("/", 1)
-            alias = {"vertex-api": "vertex", "openai-api": "codex"}.get(prefix)
+            alias = CATALOG_PREFIX_ALIASES.get(prefix)
             models.append({"id": model_id, "prefix": prefix, "owned_by": item.get("owned_by"),
-                           "provider": PREFIX_PROVIDER.get(prefix, ""), "image": PREFIX_IMAGE.get(prefix, False),
+                           "provider": DIRECT_PREFIX_PROVIDER.get(prefix, ""), "image": PREFIX_IMAGE.get(prefix, False),
                            "caps": caps.get((prefix, bare)) or caps.get((alias, bare))})
         models.sort(key=lambda m: m["id"])
         table = config_loader.table()
@@ -426,7 +486,8 @@ def build_admin_router(
                 for m in members if isinstance(m, Mapping) and m.get("upstream")
             ]
         return JSONResponse({"models": models, "efforts": list(EFFORT_LEVELS), "tiers": list(CLIENT_EFFORT_TIERS),
-                             "providers": ["gemini", "openai", "anthropic"], "raw_routes": raw_routes})
+                             "providers": ["gemini", "openai", "anthropic"], "raw_routes": raw_routes,
+                             **({"bridge_catalogs": bridge_view} if bridge_view is not None else {})})
 
     @router.get("/__cpa/cooldowns")
     async def cpa_cooldowns() -> JSONResponse:

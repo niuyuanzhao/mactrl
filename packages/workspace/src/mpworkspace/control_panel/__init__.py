@@ -12,10 +12,12 @@ from pathlib import Path
 import pkgutil
 from typing import Any
 
-from mpcore.credentials import CredentialBroker, SecretRef
+from mpcore.credentials import CredentialBroker
 from mpworkspace.background import BackgroundJob
 from mpworkspace.bundles import BundleContext
 from mpworkspace.config import WorkspaceConfig
+from mpworkspace.control_panel.alerts import AlertCenter, AlertSink
+from mpworkspace.control_panel.alert_probes import AlertProbes, ServiceAlerts
 from mpworkspace.control_panel.claude import ClaudePanel
 from mpworkspace.control_panel.colab import ColabService, open_ccu_store
 from mpworkspace.control_panel.common import MSG, PanelReply, bad_request, make_handler
@@ -28,6 +30,7 @@ from mpworkspace.control_panel.settings import BUNDLE_NAME, ControlPanelSettings
 from mpworkspace.control_panel.upstream import AdminClient, ClientFactory, default_client_factory
 from mpworkspace.control_panel.validators import Validator, gateway_routes_validator
 from mpworkspace.control_panel.vpn import VpnService
+from mpworkspace.control_panel.web_bridges import BridgeLogin, BridgeSpec, WebBridge, WebBridges
 from mpworkspace.proxy import SubPortSettings, default_subport_specs
 
 __all__ = [
@@ -39,6 +42,7 @@ __all__ = [
 ]
 
 _CCU_INITIAL_DELAY_S = 15.0
+_ALERTS_INITIAL_DELAY_S = 30.0
 _CCU_TIMEOUT_S = 120.0
 _DEFAULT_LIVE_CACHE_TTL_S = 3.0
 
@@ -54,6 +58,8 @@ class ControlPanelService:
     vpn: VpnService
     colab: ColabService
     ccu_interval_s: float
+    web_bridges: WebBridges
+    alerts: ServiceAlerts
     gcp: GcpCreditReconciler | None = None
     gcp_interval_s: float = 600.0
     gcp_initial_delay_s: float = 45.0
@@ -64,6 +70,7 @@ class ControlPanelService:
         """Release owned resources (HTTP client pools, Colab CCU database and GCP reconciler worker)."""
         for client in self._http_clients:
             client.close()
+        self.web_bridges.close()
         self.colab.close()
         if self.gcp is not None and hasattr(self.gcp, "close"):
             self.gcp.close()
@@ -85,8 +92,26 @@ class ControlPanelOverrides:
     vpn: Mapping[str, Any] = field(default_factory=dict)
 
 
-def _bifrost_token(settings: ControlPanelSettings) -> SecretRef | None:
-    return SubPortSettings.model_validate(settings.proxies).bifrost_setup_token
+def _build_bridges(cfg: ControlPanelSettings, proxies: SubPortSettings, ov: ControlPanelOverrides,
+                   broker: CredentialBroker) -> WebBridges:
+    defaults = {spec.name: spec for spec in default_subport_specs()}
+    opt = cfg.web_bridges
+    bridges = []
+    for name, label, url, id_key, label_key in (
+        ("gw", "Gemini Web", opt.gw_url, "account_id", "email"),
+        ("a2a", "AI Studio", opt.a2a_url, "id", "label"),
+    ):
+        spec = defaults[name]
+        assert spec.admin_profile is not None
+        bridges.append(WebBridge(BridgeSpec(name, label, url or spec.upstream_url, spec.admin_profile, id_key, label_key),
+                                 broker, refs=proxies.admin_credential_refs(name), client_factory=ov.client_factory,
+                                 timeout_s=opt.status_timeout_s))
+    dock = cfg.gateway
+    argv = None
+    if dock.docker_bin is not None:
+        config = ["--config", str(dock.docker_config)] if dock.docker_config is not None else []
+        argv = [dock.docker_bin, *config, "gemini-web", "login"]
+    return WebBridges(bridges, BridgeLogin(argv, timeout_s=opt.login_timeout_s))
 
 
 def _bifrost_url(settings: ControlPanelSettings) -> str:
@@ -124,6 +149,8 @@ def build_control_panel_service(
     """Compose every card backend from the validated `bundle_settings["control-panel"]` section."""
     cfg = settings if settings is not None else settings_from_config(config)
     ov = overrides or ControlPanelOverrides()
+    proxies = SubPortSettings.model_validate(cfg.proxies)
+    broker = ov.broker if ov.broker is not None else CredentialBroker()
     admin = AdminClient(cfg.gateway.admin_url, client_factory=ov.client_factory)
     bifrost = AdminClient(_bifrost_url(cfg), client_factory=ov.client_factory)
     routes_file = RoutesFile(cfg.policies.routes_file, ov.routes_validator)
@@ -132,7 +159,7 @@ def build_control_panel_service(
     http_clients = tuple(c for c in (admin, bifrost, status_client) if c is not None)
     ucp = UcpPanel(
         admin, routes_file, bifrost=bifrost,
-        bifrost_token=_bifrost_token(cfg), restart_targets=cfg.restart_targets(), broker=ov.broker, **ov.ucp,
+        bifrost_token=proxies.bifrost_setup_token, restart_targets=cfg.restart_targets(), broker=broker, **ov.ucp,
     )
     policies = PolicyPanel(
         cfg.policies, admin, routes_file, validators=ov.validators or PolicyValidators.real(),
@@ -169,8 +196,16 @@ def build_control_panel_service(
                 relay_root = candidate
         if relay_root is not None:
             gcp = GcpCreditReconciler(relay_root, slot=cfg.gcp_credits.slot)
+    web_bridges = _build_bridges(cfg, proxies, ov, broker)
+    alerts = ServiceAlerts(
+        AlertCenter(config.state_dir / cfg.alerts.state_file),
+        AlertProbes(admin, routes_file, web_bridges, timeout_s=cfg.alerts.probe_timeout_s,
+                    account_key_path=config.state_dir / cfg.alerts.account_key_file, broker=broker),
+        interval_s=cfg.alerts.interval_s, timeout_s=cfg.alerts.probe_timeout_s + 2.0,
+    )
     return ControlPanelService(ucp=ucp, policies=policies, claude=claude, hosts=hosts, vpn=vpn, colab=colab,
-                               ccu_interval_s=cfg.colab.ccu_sample_interval_s, gcp=gcp,
+                               ccu_interval_s=cfg.colab.ccu_sample_interval_s, web_bridges=web_bridges,
+                               alerts=alerts, gcp=gcp,
                                gcp_interval_s=cfg.gcp_credits.interval_s,
                                gcp_initial_delay_s=cfg.gcp_credits.initial_delay_s,
                                gcp_timeout_s=cfg.gcp_credits.timeout_s,
@@ -201,18 +236,27 @@ class ControlPanelBundle:
         """Return the composed card backends."""
         return self._service
 
-    def background_jobs(self, _config: WorkspaceConfig) -> list[BackgroundJob]:
-        """Return the CCU sampler (when Colab is configured) and the GCP reconciler (when a relay root is set).
+    def set_alert_sink(self, sink: AlertSink) -> None:
+        """Attach the optional notification peer; monitoring and acknowledgement do not need it."""
+        self._service.alerts.sink = sink
 
-        Call from the serving event loop: the CCU sampler's coroutine runs on that loop because it
-        shares the Colab snapshot cache and locks with the request handlers.
-        """
+    def background_jobs(self, _config: WorkspaceConfig) -> list[BackgroundJob]:
+        """Return service alert polling and any configured CCU and GCP jobs from the serving loop."""
         if not self._background:
             return []
         s = self._service
         jobs: list[BackgroundJob] = []
-        if s.colab.configured:
+        try:
             loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if loop is not None:
+            budget = s.alerts.timeout_s + 5.0
+            jobs.append(BackgroundJob(
+                "service-alerts", partial(run_on_loop, loop, s.alerts.poll, budget),
+                interval_s=s.alerts.interval_s, initial_delay_s=_ALERTS_INITIAL_DELAY_S, timeout_s=budget + 5.0,
+            ))
+        if loop is not None and s.colab.configured:
             jobs.append(BackgroundJob(
                 "colab-ccu-sampler", partial(run_on_loop, loop, s.colab.sample_ccu, _CCU_TIMEOUT_S),
                 interval_s=s.ccu_interval_s, initial_delay_s=_CCU_INITIAL_DELAY_S, timeout_s=_CCU_TIMEOUT_S + 5.0,
@@ -235,6 +279,11 @@ class ControlPanelBundle:
             return (pattern, make_handler(base, get=get, post=post, **replies))
 
         return (
+            route(r"/api/web-bridges/?", get=_no_query(s.web_bridges.status)),
+            route(r"/api/web-bridges/gw/login/?", post=s.web_bridges.login.start),
+            route(r"/api/web-bridges/gw/login/cancel/?", post=s.web_bridges.login.cancel),
+            route(r"/api/alerts/?", get=_no_query(s.alerts.status)),
+            route(r"/api/alerts/ack/?", post=s.alerts.ack),
             route(r"/api/ucp/routes/save/?", post=s.policies.routes_save),
             route(r"/api/ucp/routes/enabled/?", post=s.policies.routes_enabled),
             route(r"/api/ucp/context/override/?", post=s.policies.context_override),

@@ -111,7 +111,7 @@ async def start_subport_proxies(
             entrance = create_subport_proxy_app(
                 config, spec, code_owner=owner, main_origin=main_origin, auth=auth,
                 workspace_port=bound_port, serve_entrance=True, trusted_origins=origins,
-                a2a_sessions=app.settings["subport"].a2a,
+                admin_session=app.settings["subport"].admin_session,
             )
             startup.apps.append(entrance)
             entrance_port = 0 if ephemeral else bound_port + spec.serve_offset

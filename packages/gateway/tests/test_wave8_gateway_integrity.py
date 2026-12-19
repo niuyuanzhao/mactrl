@@ -169,6 +169,11 @@ def test_admin_views_have_the_legacy_shapes(tmp_path: Path) -> None:
                 "effort_tiers", "health_schema_version", "context", "compaction", "fallback_markers",
                 "thinking_origin", "mid_system"):
         assert key in view
+    legacy_guard = view["aistudio_queue_guard"]
+    channels = view["source_queue_guard"]
+    assert legacy_guard["aistudio_max_inflight"] == channels["aistudio"]["max_inflight"]
+    assert legacy_guard["aistudio_first_content_seconds"] == channels["aistudio"]["first_content_seconds"]
+    assert channels["gemini-web"]["total_queue_timeouts"] == 0
     assert view["routes"]["main"][1] == {"model": "seer-beta-2", "provider": "gemini", "order": 2, "channel": "seer",
                                          "upstream": "seer/beta-2", "enabled": True}
     assert view["cooldowns"].keys() == {"codex-gamma-3"} and view["max_route_attempts"] == 20
@@ -206,7 +211,9 @@ def test_cpa_cooldowns_and_catalog_relay_with_management_key(tmp_path: Path) -> 
             {"scope": "model", "model_key": "codex/gamma-3", "reason": "quota", "remaining_seconds": 30},
             {"scope": "bogus"}]}, {"auth_index": "idx-2", "type": "opencode"}]},
         "/model-definitions/codex": {"models": [{"id": "gamma-3", "thinking": {"levels": ["low", "high"]}}]},
-        "/v1/models": {"data": [{"id": "codex/gamma-3", "owned_by": "codex"}, {"id": "bare"}]},
+        "/model-definitions/gemini-web": {"models": [{"id": "gemini-helium", "thinking": {"levels": ["low", "max"]}}]},
+        "/v1/models": {"data": [{"id": "codex/gamma-3", "owned_by": "codex"}, {"id": "bare"},
+                                {"id": "gemini-web/gemini-helium", "owned_by": "gemini-web"}]},
     })
     upstream = UpstreamManagement("http://upstream.invalid/v1", api_key=lambda: SecretValue("k"),
                                   management_key=lambda: SecretValue("m"), client_factory=fake)
@@ -232,8 +239,11 @@ def test_cpa_cooldowns_and_catalog_relay_with_management_key(tmp_path: Path) -> 
     assert data["by_candidate"]["codex-gamma-3"][0]["remaining_seconds"] == 30
     assert data["credentials"][0]["label"].startswith("codex#") and cooldowns.headers["cache-control"] == "no-store"
     cat = catalog.json()
-    assert [m["id"] for m in cat["models"]] == ["codex/gamma-3"]
+    assert [m["id"] for m in cat["models"]] == ["codex/gamma-3", "gemini-web/gemini-helium"]
     assert cat["models"][0]["caps"]["levels"] == ["low", "high"] and cat["models"][0]["provider"] == "openai"
+    web = cat["models"][1]
+    assert (web["prefix"], web["provider"], web["image"]) == ("gemini-web", "anthropic", True)
+    assert web["caps"]["levels"] == ["low", "max"]
     assert cat["raw_routes"]["main"][0]["upstream"] == "claude-api/alpha-1"
 
 

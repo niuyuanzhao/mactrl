@@ -134,10 +134,36 @@ class GcpCreditsSettings(_Section):
     timeout_s: float = Field(default=1800.0, gt=0, le=7200, allow_inf_nan=False)
 
 
+class WebBridgesSettings(_Section):
+    """Optional overrides for upstream URLs declared by the sub-port proxy specs."""
+
+    gw_url: str | None = None
+    a2a_url: str | None = None
+    login_timeout_s: int = Field(default=600, ge=30, le=3600)
+    # Whole account read per bridge, including admin login and one expired-session retry.
+    status_timeout_s: float = Field(default=5.0, gt=0, le=10, allow_inf_nan=False)
+
+    @field_validator("gw_url", "a2a_url")
+    @classmethod
+    def _urls(cls, value: str | None) -> str | None:
+        return _http_url(value)
+
+
+class ServiceAlertsSettings(_Section):
+    """Polling budget and alert file (relative files are placed in the workspace state dir)."""
+
+    interval_s: float = Field(default=60.0, gt=0, le=86400, allow_inf_nan=False)
+    probe_timeout_s: float = Field(default=15.0, gt=0, le=60, allow_inf_nan=False)
+    state_file: Path = Path("service-alerts.json")
+    account_key_file: Path = Path("service-alert-account.key")
+
+
 class ControlPanelSettings(_Section):
     """Root of `bundle_settings["control-panel"]`; `proxies` is validated by `mpworkspace.proxy`."""
 
     gateway: GatewaySettings = Field(default_factory=GatewaySettings)
+    web_bridges: WebBridgesSettings = Field(default_factory=WebBridgesSettings)
+    alerts: ServiceAlertsSettings = Field(default_factory=ServiceAlertsSettings)
     restart: dict[str, RestartTarget] = Field(default_factory=dict)
     policies: PolicySettings = Field(default_factory=PolicySettings)
     claude: ClaudeSection = Field(default_factory=ClaudeSection)

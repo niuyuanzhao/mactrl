@@ -9,7 +9,7 @@ import secrets
 import os
 import re
 import sys
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import fields as dataclass_fields
 from pathlib import Path
@@ -27,6 +27,7 @@ from .admin import UpstreamManagement, build_admin_router
 from .admission import AdmissionBarrier
 from .app import create_gateway_app, outcome_response
 from .automode_bridge import DEFAULT_YOLONOT_BINARY, INTERNAL_PREFIX, build_automode_router
+from .catalog_sources import BridgeCatalogs, bridge_catalogs_document
 from .client_gate import ClientBaseline
 from .config import CandidateSpec, GatewayConfigLoader, NATIVE_CLAUDE_SOURCES
 from .context import CompactionLedger, compaction_document, overrides_document, record_document
@@ -61,6 +62,7 @@ SETTINGS_FILES = {
     "compaction_policy_path": "compaction.json",
     "decision_policy_path": "decision-policy.json",
     "subagent_policy_path": "subagent-policy.json",
+    "bridge_catalogs_path": "bridge-catalogs.json",
 }
 
 
@@ -394,6 +396,8 @@ def build_runtime_app(
     agy_features_path: Path | str | None = None,
     agy_safety_policy_path: Path | str | None = None,
     codex_features_path: Path | str | None = None,
+    bridge_catalogs_path: Path | str | None = None,
+    catalog_client_factory: Callable[[], Any] | None = None,
     cpa_management_key_env: str | None = None,
     route_settings: RouteSettings | None = None,
     log_sink: Any = None,
@@ -418,6 +422,7 @@ def build_runtime_app(
         "model_context_path": model_context_path, "context_overrides_path": context_overrides_path,
         "compaction_policy_path": compaction_policy_path, "decision_policy_path": decision_policy_path,
         "subagent_policy_path": subagent_policy_path, "agy_safety_policy_path": agy_safety_policy_path,
+        "bridge_catalogs_path": bridge_catalogs_path,
     })
     config_loader = GatewayConfigLoader(Path(routes_path), reload_policy="last_good",
                                         upstream_base_url=upstream_base_url,
@@ -529,6 +534,10 @@ def build_runtime_app(
     compaction_doc = compaction_document(paths["compaction_policy_path"])
     overrides = overrides_document(paths["context_overrides_path"])
     record = record_document(paths["model_context_path"])
+    bridge_doc = bridge_catalogs_document(paths["bridge_catalogs_path"])
+    bridge_catalogs = BridgeCatalogs(
+        bridge_doc, broker=broker, egress=egress, client_factory=catalog_client_factory,
+        reserved_names=forbidden_names | frozenset(name for name in (upstream_key_env,) if name))
     client_gate_enabled = _env_bool("MPGATEWAY_CLIENT_GATE", "UNICLAUDE_CLIENT_GATE", default=True)
     client_gate = ClientBaseline(paths["client_baseline_path"], enabled=client_gate_enabled)
     barrier = AdmissionBarrier(max_inflight=max_inflight, worker_generation=worker_generation)
@@ -604,7 +613,7 @@ def build_runtime_app(
     admin_router = build_admin_router(
         runner=runner, config_loader=config_loader, health=health, upstream=upstream, plugins=active_plugins,
         record_document=record, data_dir=state_dir, extra_views=extra_views, models_dev_url=models_dev_url,
-        egress=egress,
+        egress=egress, bridge_catalogs=bridge_catalogs, catalog_client_factory=catalog_client_factory,
     )
 
     def persistence_probe() -> dict[str, int]:
@@ -677,7 +686,8 @@ def build_runtime_app(
     app.add_middleware(WorkerGenerationMiddleware, barrier=barrier)
     app.add_middleware(MallocTrimMiddleware, enabled=malloc_trim)
     writers = [health, thinking.writer, markers.writer, ledger.writer]
-    hot_docs = [doc for doc in (compaction_doc, overrides, record, safety_sentinel.document) if doc is not None]
+    hot_docs = [doc for doc in (compaction_doc, overrides, record, bridge_doc, safety_sentinel.document)
+                if doc is not None]
     if active_plugins is not None and callable(getattr(active_plugins, "hot_documents", None)):
         hot_docs.extend(active_plugins.hot_documents())
 

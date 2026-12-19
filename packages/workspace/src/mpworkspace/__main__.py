@@ -205,6 +205,11 @@ def wire_bundle_peers(bundles: Mapping[str, Any]) -> list[str]:
     if callable(add_listener) and callable(bridge):
         add_listener(bridge)
         wired.append("notifications->voice")
+    set_alert_sink = getattr(bundles.get("control-panel"), "set_alert_sink", None)
+    service_alert = getattr(notifications, "service_alert", None)
+    if callable(set_alert_sink) and callable(service_alert):
+        set_alert_sink(service_alert)
+        wired.append("control-panel->notifications")
     # The explain panel's knowledge_mcp toggle (explain-config.json) gates the knowledge bundle's
     # model-facing MCP tools; registering syncs the persisted value at once, then on every change.
     explainer, knowledge = bundles.get("explainer"), bundles.get("knowledge")

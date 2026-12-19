@@ -227,8 +227,9 @@ def run_argv(
     cwd: Path | str | None = None,
     env: Mapping[str, str] | None = None,
     input_bytes: bytes | None = None,
+    pass_fds: tuple[int, ...] = (),
 ) -> ProcessResult:
-    """Execute argv directly in its own session with bounded output and timeout cleanup."""
+    """Execute argv in its own session, keeping only explicitly passed extra fds."""
     cmd = _validate_argv(argv)
     timeout_s = _validate_positive_timeout(timeout, "timeout")
     limit = _validate_non_negative_int(max_output_bytes, "max_output_bytes")
@@ -246,6 +247,7 @@ def run_argv(
         env=dict(env) if env is not None else None,
         shell=False,
         start_new_session=True,
+        pass_fds=pass_fds,
     )
     pgid = proc.pid
     timed_out = False

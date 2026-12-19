@@ -243,6 +243,7 @@ def test_g12_hot_document_status_and_cold_compaction_view(tmp_path: Path) -> Non
             return (await c.get("/__routes")).json()
 
     view = asyncio.run(fetch())
+    assert view["unproven"] == {}
     comp_file = view["compaction"]["file"]
     assert comp_file["status"] == "current"
     assert comp_file["path"] == str(comp_path)

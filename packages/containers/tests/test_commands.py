@@ -11,7 +11,7 @@ from mpcontainers.fingerprint import BuildFingerprintResult
 from mpcontainers.lifecycle import ContainerManager, Ports, inputs_digest
 from mpcontainers.phases import list_inventory, run_docker_phase
 
-from test_lifecycle import FP, GATEWAY, HOOK, IMAGE_ID, NOW, FakeDocker, responder
+from test_lifecycle import FP, GATEWAY, HOOK, IMAGE_ID, NOW, FakeDocker, fixed_fingerprint, responder
 
 
 def profile(tmp_path, stacks, images=None):
@@ -137,12 +137,14 @@ def test_macctl_docker_help_exits_zero_with_zero_side_effects(tmp_path):
     assert fake.calls == []
 
 
-def test_upgrade_command_and_phase_status(tmp_path):
+def test_upgrade_command_and_phase_status(tmp_path, monkeypatch):
     prof = profile(tmp_path, {"aistudio2api": {"enabled": True}})
     fake = FakeDocker(responder(tmp_path / "state" / "containers"))
+    fingerprints = fixed_fingerprint(monkeypatch)
     code, out, _ = run(tmp_path, prof, "upgrade", ["--dry-run"], fake)
     # OrbStack is not installed in the fixture: reported as a warning, like the legacy `|| true` link step.
     assert code == 0 and "[warning] orbstack-cli: OrbStack is not installed" in out
+    assert "[planned] build:aistudio2api" in out and fingerprints == ["aistudio2api"]
     result = run_docker_phase(dict(prof, enabled_modules=[]), runner=fake)
     assert result.status == "skipped" and result.ok
 

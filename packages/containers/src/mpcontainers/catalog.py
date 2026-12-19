@@ -50,12 +50,17 @@ CATALOG: Final[tuple[CatalogEntry, ...]] = (
         "SearXNG behind the search, RAG, embedding and rerank bridge",
     ),
     CatalogEntry(
-        "aistudio2api", "aistudio2api.compose.yaml", "mactrl-aistudio2api", "pull",
-        "AI Studio web-session API bridge (rolling upstream image)",
+        "aistudio2api", "aistudio2api.compose.yaml", "mactrl-aistudio2api", "build",
+        "AI Studio and Gemini web-session API bridges",
         default_file_projections=(
             FileProjection(
                 source="asset:images/aistudio2api/init-env.sh",
                 target_rel="projected/aistudio2api/init-env.sh",
+                file_mode=0o755,
+            ),
+            FileProjection(
+                source="asset:images/gemini-web2api/init-env.sh",
+                target_rel="projected/gemini-web2api/init-env.sh",
                 file_mode=0o755,
             ),
         ),

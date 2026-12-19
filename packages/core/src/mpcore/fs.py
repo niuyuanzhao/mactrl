@@ -428,8 +428,12 @@ def ensure_local(
 
 
 @contextmanager
-def file_lock(lock_path: Path | str) -> Iterator[None]:
-    """Acquire an exclusive POSIX advisory flock on lock_path without following symlinks."""
+def file_lock(lock_path: Path | str, *, blocking: bool = True) -> Iterator[int]:
+    """Yield an exclusively locked fd, without following symlinks.
+
+    Nonblocking contention raises BlockingIOError. If the caller explicitly
+    passes the fd to a child, the lock remains held until the last copy closes.
+    """
     path = Path(lock_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
@@ -437,11 +441,8 @@ def file_lock(lock_path: Path | str) -> Iterator[None]:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise ValueError("Lock path must be a regular file.")
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+        fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+        yield fd
     finally:
         os.close(fd)
 

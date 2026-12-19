@@ -494,6 +494,77 @@ def test_cpa_keys_defaults_spec_and_env_file_from_cpa_settings(tmp_path: Path, m
     assert json.loads(capsys.readouterr().out.splitlines()[-1])["present"] is False
 
 
+def test_gemini_web_cpa_keys_lifecycle(tmp_path: Path, monkeypatch, capsys) -> None:
+    from mpgateway import commands
+
+    spec = {"base_url": "http://127.0.0.1:8007", "levels": ["max", "xhigh", "high", "medium", "low"],
+            "models": ["gemini-helium", "gemini-neon"]}
+    specs = tmp_path / "cpa"
+    specs.mkdir()
+    (specs / "gemini-web-group.json").write_text(json.dumps(spec))
+    data_root = tmp_path / "data"
+    env_file = data_root / "gemini-web2api" / ".env"
+    env_file.parent.mkdir(parents=True)
+    key = "proxy_fixture_" + "a" * 16
+    env_file.write_text(f"PROXY_API_KEY={key}\n")
+    env_file.chmod(0o644)
+    conf = tmp_path / "cliproxyapi.conf"
+    conf.write_text("config-version: 8\napi-keys:\n    claude: []\n")
+    before = conf.read_text()
+    settings = tmp_path / "cpa.yaml"
+    settings.write_text(f"cpa_conf: {conf}\ndocker_data_root: {data_root}\n")
+    monkeypatch.setenv("MPGATEWAY_CPA_SETTINGS", str(settings))
+    monkeypatch.delenv("GEMINI_WEB_ENVFILE", raising=False)
+    monkeypatch.delenv("MACTRL_PROFILE", raising=False)
+    monkeypatch.delenv("MACCTL_PROFILE", raising=False)
+    args = ["cpa-keys", "gemini-web", "--offline"]
+
+    assert commands.main(args) == 2
+    assert "PermissionError" in capsys.readouterr().err
+    assert conf.read_text() == before
+    env_file.chmod(0o600)
+    assert commands.main(args) == 0
+    assert key not in capsys.readouterr().out
+    (group,) = yaml.safe_load(conf.read_text())["api-keys"]["claude"]
+    assert group == {"name": "gemini-web", "prefix": "gemini-web", "base-url": spec["base_url"],
+                     "disable-cooling": True, "request-retry": 0, "keys": [{"api-key": key}],
+                     "models": [{"name": name, "thinking": {"levels": spec["levels"]}} for name in spec["models"]]}
+    assert stat.S_IMODE(conf.stat().st_mode) == 0o600
+    env_file.unlink()  # Inspection and clear must not resolve credentials.
+    assert commands.main([*args, "--status", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "present": True, "key_count": 1, "fingerprints": [keys_mod.key_fingerprint(key)],
+    }
+    assert commands.main([*args, "--clear"]) == 0
+    assert key not in capsys.readouterr().out
+    assert commands.main([*args, "--status", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"present": False, "key_count": 0, "fingerprints": []}
+
+
+@pytest.mark.parametrize(("group", "env_var", "subdir"), [
+    ("aistudio", "AISTUDIO_ENVFILE", "aistudio2api"), ("gemini-web", "GEMINI_WEB_ENVFILE", "gemini-web2api"),
+])
+def test_web_bridge_env_file_defaults(group: str, env_var: str, subdir: str, tmp_path: Path) -> None:
+    from mpgateway.cpa import CpaSettings
+
+    root = tmp_path / "configured"
+    fallback = tmp_path / "fallback"
+    explicit = tmp_path / "override.env"
+    assert keys_mod.default_web_bridge_env_file(group, {"DOCKER_DATA_ROOT": str(fallback)},
+                                                 settings=CpaSettings(docker_data_root=root)) == root / subdir / ".env"
+    assert keys_mod.default_web_bridge_env_file(group, {"DOCKER_DATA_ROOT": str(fallback)}) == fallback / subdir / ".env"
+    assert keys_mod.default_web_bridge_env_file(group, {env_var: f" {explicit} "},
+                                                 settings=CpaSettings(docker_data_root=root)) == explicit
+    assert keys_mod.default_web_bridge_env_file(group, {}) is None
+
+
+@pytest.mark.parametrize(("group", "error"), [("aistudio", "aistudio"), ("gemini-web", "gemini_web")])
+def test_web_bridge_validator_rejects_unknown_levels(group: str, error: str) -> None:
+    with pytest.raises(keys_mod.CpaConfigError, match=rf"^invalid_{error}_levels$"):
+        keys_mod.validate_web_bridge_spec({"base_url": "http://localhost", "levels": ["invalid"],
+                                           "models": ["test-model"]}, group=group)
+
+
 def test_gateway_cpa_phases_commands_and_wrapper_manifest(tmp_path: Path, monkeypatch, capsys) -> None:
     from types import SimpleNamespace
     from mpgateway import __main__ as gw_main
@@ -539,6 +610,7 @@ def test_gateway_cpa_phases_commands_and_wrapper_manifest(tmp_path: Path, monkey
     wm = gw_manifest.wrapper_manifest()
     assert wm["schema_version"] == 1 and wm["name"] == "gateway" and wm["package"] == "mpgateway"
     cmd_names = {c["name"] for c in wm["cli"]["commands"]}
+    assert "gemini-web" in next(c["usage"] for c in wm["cli"]["commands"] if c["name"] == "cpa-keys")
     assert {"cpa", "cpa-session", "cpa-overrides", "cpa-sweep-leftovers", "claude-features", "agy-features", "agy-gate", "codex-features", "model-context"} <= cmd_names
     assert gw_commands.main(["--wrapper-manifest"]) == 0
     assert json.loads(capsys.readouterr().out) == wm

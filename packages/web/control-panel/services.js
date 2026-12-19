@@ -1,4 +1,4 @@
-// Service tabs that embed the real web UIs (Bifrost, CPA management, AIStudio2API) through the
+// Service tabs that embed the real web UIs (Bifrost, CPA management, AI Studio, Gemini Web) through the
 // workspace's authenticated sub-port proxies. The iframe is created on the first visit of such a
 // tab; at most one UI is loaded at a time and leaving the tab unloads it (Bifrost keeps a live
 // WebSocket). Addresses are computed from the page location at runtime, never a loopback literal.
@@ -24,6 +24,7 @@ export const SERVICE_TABS = Object.freeze([
   Object.freeze({ id: 'bifrost', label: 'Bifrost', offset: SERVICE_PROXY_OFFSETS.bifrost, path: '' }),
   Object.freeze({ id: 'cpa', label: 'CPAMC', offset: SERVICE_PROXY_OFFSETS.cpa, path: 'management.html', nonce: true }),
   Object.freeze({ id: 'a2a', label: 'AI Studio', offset: SERVICE_PROXY_OFFSETS.a2a, path: '' }),
+  Object.freeze({ id: 'gw', label: 'Gemini Web', offset: SERVICE_PROXY_OFFSETS.gw, path: '' }),
 ]);
 
 export function createServiceFrames(kit, { host, onRefreshState = null }) {
@@ -32,6 +33,8 @@ export function createServiceFrames(kit, { host, onRefreshState = null }) {
   // would skip the proxy's injected auto-login script.
   const nonce = String(Date.now());
   const tabs = new Map(SERVICE_TABS.map((t) => [t.id, t]));
+  // A target of the Gemini Web tab, not a separately selectable tab.
+  tabs.set('gwlogin', { label: 'Gemini Web login helper', offset: SERVICE_PROXY_OFFSETS.gwlogin, path: '' });
   const frameHref = Object.create(null);
   const refresh = Object.create(null);
   let frame = null;

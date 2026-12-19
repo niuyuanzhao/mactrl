@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 import time
 import uuid
-from collections.abc import AsyncIterator, Iterator, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -22,6 +22,39 @@ ROUTE_ERROR_HEADER = "x-ucp-route-error"
 TOO_LONG_TOKENS_HEADER = "x-ucp-too-long-tokens"
 TOO_LONG_LIMIT_HEADER = "x-ucp-too-long-limit"
 TOO_LONG_MODEL_HEADER = "x-ucp-too-long-model"
+
+
+class GuardedStream:
+    """Async iterator over a live relay generator that still cleans up when closed before its first frame.
+
+    Closing an async generator that never started skips its body, including the ``finally`` that
+    closes the upstream stream and releases the channel slot. A client that disconnects before the
+    response starts would otherwise leak both; ``on_unstarted_close`` runs that cleanup instead.
+    """
+
+    def __init__(self, body: AsyncGenerator[bytes, None], on_unstarted_close: Callable[[], Awaitable[None]]) -> None:
+        self._body = body
+        self._on_unstarted_close = on_unstarted_close
+        self._started = False
+        self._closed = False
+
+    def __aiter__(self) -> GuardedStream:
+        return self
+
+    async def __anext__(self) -> bytes:
+        self._started = True
+        return await self._body.__anext__()
+
+    async def aclose(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        started = self._started
+        try:
+            await self._body.aclose()
+        finally:
+            if not started:
+                await self._on_unstarted_close()
 
 
 @dataclass

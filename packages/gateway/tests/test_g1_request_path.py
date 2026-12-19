@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 import json
 from pathlib import Path
 from typing import Any
@@ -803,6 +804,339 @@ routes:
     assert "queue_timeout" in json.dumps(out_gen.body)
 
 
+def test_source_gate_settings_and_independent_channel_limits(tmp_path: Path) -> None:
+    defaults = RouteSettings.from_env({})
+    assert defaults.source_gate_limits == {"aistudio": (1, 45.0), "gemini-web": (20, 900.0)}
+    assert defaults.source_gate_rates == {"aistudio": 0, "gemini-web": 60}
+    assert defaults.source_gate_queues == {"aistudio": 300.0, "gemini-web": 300.0}
+    assert RouteSettings.from_env({"MPGATEWAY_GEMINI_WEB_QUEUE_SECONDS": "0"}).source_gate_queues["gemini-web"] == 0.0
+    settings = RouteSettings.from_env({
+        "MPGATEWAY_AISTUDIO_MAX_INFLIGHT": "2",
+        "UNICLAUDE_AISTUDIO_MAX_INFLIGHT": "7",
+        "UNICLAUDE_AISTUDIO_FIRST_CONTENT_SECONDS": "12.5",
+        "MPGATEWAY_GEMINI_WEB_MAX_INFLIGHT": "4",
+        "MPGATEWAY_GEMINI_WEB_FIRST_CONTENT_SECONDS": "0",
+    })
+    runner, _, _, _ = _make_runner(tmp_path, FakeTransport(), settings=settings)
+    gate = runner.source_gate
+    for channel, limit in (("aistudio", 2), ("gemini-web", 4)):
+        for _ in range(limit):
+            assert gate.acquire(channel)
+        assert gate.busy(channel) == f"{channel}_busy"
+        assert not gate.acquire(channel)
+    assert gate.acquire("unrelated") and gate.busy("unrelated") is None
+    gate.release("gemini-web")
+    assert gate.busy("gemini-web") is None and gate.acquire("gemini-web")
+    assert gate.busy("aistudio") == "aistudio_busy"
+    assert gate.content_deadline("gemini-web") is None  # Concurrency remains capped even with no deadline.
+    status = runner.status()
+    assert status["aistudio_queue_guard"]["aistudio_max_inflight"] == 2
+    assert status["aistudio_queue_guard"]["aistudio_first_content_seconds"] == 12.5
+    assert status["source_queue_guard"]["gemini-web"] == {
+        "max_inflight": 4, "first_content_seconds": 0.0, "max_per_minute": 60, "queue_seconds": 300.0,
+        "admitted_last_minute": 5, "draining": False, "inflight": 4, "total_acquired": 5, "total_rejected_busy": 2,
+        "total_rejected_rate": 0, "total_queue_timeouts": 0, "waiting": 0, "total_queue_waits": 0,
+        "total_queue_expired": 0,
+    }
+
+
+def test_source_gate_rate_cap_drains_and_recovers_as_window_slides(tmp_path: Path) -> None:
+    """At the hard per-minute cap, new admissions drain off immediately while in-flight work finishes,
+    and admissions resume as soon as the oldest timestamp leaves the 60 s window."""
+    from mpgateway.streams import SourceGate
+
+    assert RouteSettings.from_env({"MPGATEWAY_GEMINI_WEB_MAX_PER_MINUTE": "0"}).source_gate_rates["gemini-web"] == 0
+    assert RouteSettings.from_env({"MPGATEWAY_GEMINI_WEB_MAX_PER_MINUTE": "45"}).source_gate_rates["gemini-web"] == 45
+
+    now = [100.0]
+    gate = SourceGate({"gemini-web": (20, 900.0)}, {"gemini-web": 2}, clock=lambda: now[0])
+    assert gate.acquire("gemini-web")
+    now[0] = 110.0
+    assert gate.acquire("gemini-web")
+    assert gate.draining("gemini-web")
+    # Even after one in-flight finishes, the per-minute cap keeps new admissions draining.
+    gate.release("gemini-web")
+    assert gate.busy("gemini-web") == "gemini-web_rate_draining"
+    assert not gate.acquire("gemini-web")
+    channel = gate.status()["channels"]["gemini-web"]
+    assert (channel["inflight"], channel["admitted_last_minute"], channel["draining"], channel["total_rejected_rate"]) == (
+        1, 2, True, 2
+    )
+    # 60 s after the first admission (100 -> 160.1) one slot opens while the second (at 110) stays counted.
+    now[0] = 160.1
+    assert not gate.draining("gemini-web") and gate.busy("gemini-web") is None
+    assert gate.acquire("gemini-web")
+    assert gate.draining("gemini-web")
+    # In-flight work admitted before draining finishes and releases its slot without losing rate accounting.
+    gate.release("gemini-web")
+    gate.release("gemini-web")
+    assert gate.status()["channels"]["gemini-web"]["inflight"] == 0
+    assert gate.draining("gemini-web")
+
+
+def test_rate_draining_falls_through_without_cooling_or_disturbing_inflight(tmp_path: Path) -> None:
+    """When gemini-web hits its hard per-minute cap, an already-admitted stream finishes normally while
+    extra requests fall through to the next candidate without cooling gemini-web."""
+    from mpgateway.streams import SourceGate
+
+    routes = """
+routes:
+  r:
+    - upstream: gemini-web/gemini-neon-task
+      provider: anthropic
+    - upstream: claude/claude-opus-5-5
+      provider: anthropic
+"""
+    now = [1000.0]
+    fail_claude = [False]
+
+    async def _one(data: bytes):
+        yield data
+
+    async def scenario() -> None:
+        proceed = asyncio.Event()
+        in_first = asyncio.Event()
+
+        class _OverlapTransport:
+            def __init__(self) -> None:
+                self.calls: list[str] = []
+
+            def _wire(self, req: ProviderRequest, text: str) -> bytes:
+                if req.dialect in ("passthrough", "anthropic") or req.url.endswith("/messages"):
+                    return sse(message_events({"type": "text", "text": text}))
+                return chat_sse(text)
+
+            async def send_stream(self, req: ProviderRequest, timeout: float | None) -> UpstreamResponse:
+                model = str(req.body.get("model") or "")
+                self.calls.append(model)
+                if model.startswith("gemini-web/") and len(self.calls) == 1:
+                    async def slow():
+                        in_first.set()
+                        await proceed.wait()
+                        yield self._wire(req, "from-web-inflight")
+
+                    return UpstreamResponse(status_code=200, headers={"content-type": "text/event-stream"},
+                                            stream=slow())
+                if fail_claude[0] and not model.startswith("gemini-web/"):
+                    return UpstreamResponse(status_code=400, headers={"content-type": "application/json"},
+                                            body=error_body("invalid_request_error", "prompt is too long: 200001 > 200000"))
+                label = "from-web" if model.startswith("gemini-web/") else "from-claude"
+                return UpstreamResponse(status_code=200, headers={"content-type": "text/event-stream"},
+                                        stream=_one(self._wire(req, label)))
+
+            async def send_json(self, req: ProviderRequest, timeout: float | None) -> UpstreamResponse:
+                return await self.send_stream(req, timeout)
+
+        transport = _OverlapTransport()
+        runner, _, _, _ = _make_runner(tmp_path, transport, routes)
+        runner.source_gate = SourceGate({"gemini-web": (20, 900.0)}, {"gemini-web": 1}, clock=lambda: now[0])
+
+        def req() -> InboundRequest:
+            return InboundRequest(path="/v1/messages", payload=prompt("r", stream=False), headers={}, body_bytes=30,
+                                  client_model="r", routing_model="r", stream=False)
+        first_task = asyncio.create_task(runner.run(req()))
+        async with asyncio.timeout(5):
+            await in_first.wait()
+        # While request 1 is still in flight on gemini-web, request 2 hits the 1/min cap and drains to claude.
+        second = await runner.run(req())
+        assert second.status == 200 and second.body["content"][0]["text"] == "from-claude"
+        assert runner.source_gate.status()["channels"]["gemini-web"]["total_rejected_rate"] >= 1
+        assert runner.health.cooldowns() == {}
+        # OpenAI generic path also drains to claude instead of stalling.
+        generic = await runner.run(InboundRequest(
+            path="/v1/chat/completions", payload={"model": "r", "messages": [{"role": "user", "content": "hi"}]},
+            headers={}, body_bytes=30, client_model="r", routing_model="r", stream=False,
+            client_dialect="openai", client_payload={"model": "r", "messages": [{"role": "user", "content": "hi"}]},
+        ))
+        assert generic.status == 200 and "from-claude" in json.dumps(generic.body)
+        # Request 1 finishes undisturbed.
+        proceed.set()
+        first = await first_task
+        assert first.status == 200 and first.body["content"][0]["text"] == "from-web-inflight"
+        # On the generic path, a draining candidate prevents a sibling too_long from becoming a context verdict:
+        # with nothing else left the request queues for gemini-web, and when the queue expires it is exhausted.
+        assert runner.source_gate.admit("gemini-web") == "gemini-web_rate_draining"
+        fail_claude[0] = True
+        runner.source_gate._queues["gemini-web"] = 0.2
+
+        def generic_req() -> InboundRequest:
+            body = {"model": "r", "messages": [{"role": "user", "content": "hi"}]}
+            return InboundRequest(path="/v1/chat/completions", payload=body, headers={}, body_bytes=30,
+                                  client_model="r", routing_model="r", stream=False, client_dialect="openai",
+                                  client_payload=body)
+
+        draining_generic = await runner.run(generic_req())
+        assert draining_generic.status == 502 and draining_generic.kind == "exhausted"
+        attempts = draining_generic.body["error"]["attempts"]
+        assert attempts[0]["skipped"] == "gemini-web_rate_draining"
+        assert any(a.get("skipped") == "gemini-web_queue_expired" for a in attempts)
+        # Queued again, the window frees while it waits: the request is served by gemini-web, not failed.
+        runner.source_gate._queues["gemini-web"] = 5.0
+
+        async def free_window_soon() -> None:
+            await asyncio.sleep(0.1)
+            now[0] += 61.0
+
+        freer = asyncio.create_task(free_window_soon())
+        served_after_queue = await runner.run(generic_req())
+        await freer
+        fail_claude[0] = False
+        assert served_after_queue.status == 200 and "from-web" in json.dumps(served_after_queue.body)
+        assert runner.source_gate.status()["channels"]["gemini-web"]["total_queue_waits"] >= 2
+        # After 60 s the window clears and gemini-web admits again.
+        now[0] += 61.0
+        third = await runner.run(req())
+        assert third.status == 200 and third.body["content"][0]["text"] == "from-web"
+
+    _run(scenario())
+
+
+def test_last_usable_candidate_queues_for_capacity_instead_of_failing(tmp_path: Path) -> None:
+    """With no other usable candidate, a busy or draining channel is waited for (bounded), not exhausted."""
+    from mpgateway.streams import SourceGate
+
+    routes = """
+routes:
+  r:
+    - upstream: gemini-web/gemini-neon-task
+      provider: anthropic
+"""
+
+    async def _one(data: bytes):
+        yield data
+
+    async def scenario() -> None:
+        proceed = asyncio.Event()
+        in_first = asyncio.Event()
+
+        class _Transport:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            async def send_stream(self, req: ProviderRequest, timeout: float | None) -> UpstreamResponse:
+                self.calls += 1
+                if self.calls == 1:
+                    async def slow():
+                        in_first.set()
+                        await proceed.wait()
+                        yield sse(message_events({"type": "text", "text": "first"}))
+
+                    return UpstreamResponse(status_code=200, headers={"content-type": "text/event-stream"},
+                                            stream=slow())
+                return UpstreamResponse(status_code=200, headers={"content-type": "text/event-stream"},
+                                        stream=_one(sse(message_events({"type": "text", "text": f"call{self.calls}"}))))
+
+            async def send_json(self, req: ProviderRequest, timeout: float | None) -> UpstreamResponse:
+                return await self.send_stream(req, timeout)
+
+        runner, _, _, _ = _make_runner(tmp_path, _Transport(), routes)
+        runner.source_gate = SourceGate({"gemini-web": (1, 900.0)}, queues={"gemini-web": 5.0}, poll_s=0.02)
+
+        def req() -> InboundRequest:
+            return InboundRequest(path="/v1/messages", payload=prompt("r", stream=False), headers={}, body_bytes=30,
+                                  client_model="r", routing_model="r", stream=False)
+
+        # Busy: request 2 waits for request 1's slot instead of returning route_exhausted.
+        first_task = asyncio.create_task(runner.run(req()))
+        async with asyncio.timeout(5):
+            await in_first.wait()
+        second_task = asyncio.create_task(runner.run(req()))
+        await asyncio.sleep(0.1)
+        assert not second_task.done()
+        assert runner.source_gate.status()["channels"]["gemini-web"]["waiting"] == 1
+        proceed.set()
+        async with asyncio.timeout(5):
+            first, second = await asyncio.gather(first_task, second_task)
+        assert first.status == 200 and first.body["content"][0]["text"] == "first"
+        assert second.status == 200 and second.body["content"][0]["text"] == "call2"
+        assert runner.source_gate.status()["channels"]["gemini-web"]["waiting"] == 0
+        assert runner.health.cooldowns() == {}
+
+        # Queue seconds 0 keeps the old behaviour: exhausted at once.
+        assert runner.source_gate.acquire("gemini-web")
+        runner.source_gate._queues["gemini-web"] = 0.0
+        started = time.monotonic()
+        refused = await runner.run(req())
+        assert refused.status == 502 and time.monotonic() - started < 1.0
+        assert refused.body["error"]["attempts"][0]["skipped"] == "gemini-web_busy"
+        runner.source_gate.release("gemini-web")
+
+    _run(scenario())
+
+
+def test_wait_for_capacity_wakes_on_release_window_and_deadline() -> None:
+    from mpgateway.streams import SourceGate
+
+    async def scenario() -> None:
+        now = [0.0]
+        gate = SourceGate({"a": (1, 0.0), "b": (0, 0.0)}, {"b": 1}, clock=lambda: now[0], poll_s=5.0)
+        assert gate.acquire("a") and gate.acquire("b")
+        # A release wakes the waiter at once (well before the 5 s poll interval).
+        waiter = asyncio.create_task(gate.wait_for_capacity(["a"], time.monotonic() + 10))
+        await asyncio.sleep(0.05)
+        assert gate.status()["channels"]["a"]["waiting"] == 1
+        gate.release("a")
+        async with asyncio.timeout(1):
+            assert await waiter == "a"
+        # A draining window is re-checked when its oldest admission ages out (hint), not only at poll time.
+        now[0] = 59.95
+        async with asyncio.timeout(1.5):
+            freed = asyncio.create_task(gate.wait_for_capacity(["b"], time.monotonic() + 10))
+            await asyncio.sleep(0.02)
+            now[0] = 60.01
+            assert await freed == "b"
+        # Nothing frees: the deadline returns None and counts an expiry.
+        assert gate.acquire("a")
+        assert await gate.wait_for_capacity(["a"], time.monotonic() + 0.05) is None
+        assert gate.status()["channels"]["a"]["total_queue_expired"] == 1
+        assert gate.status()["channels"]["a"]["waiting"] == 0
+
+    _run(scenario())
+
+
+@pytest.mark.parametrize(("channel", "guarded"), [("gemini-web", True), ("vertex-api", False)])
+@pytest.mark.parametrize("dialect", ["anthropic", "openai"])
+def test_source_first_content_deadline_uses_candidate_channel(
+    tmp_path: Path, channel: str, guarded: bool, dialect: str,
+) -> None:
+    events = message_events({"type": "text", "text": "fixture answer"})
+    resume = asyncio.Event()
+
+    async def slow_content():
+        yield sse(events[:1])  # Headers and message_start do not satisfy the deadline.
+        await resume.wait()
+        yield sse(events[1:])
+
+    routes = f"routes:\n  main:\n    - {{upstream: {channel}/gemini-helium, provider: anthropic}}\n"
+    runner, loader, _, _ = _make_runner(
+        tmp_path, FakeTransport(slow_content()), routes,
+        settings=RouteSettings.from_env({"MPGATEWAY_GEMINI_WEB_FIRST_CONTENT_SECONDS": "0.03",
+                                         "MPGATEWAY_ROUTE_LIVE_PEEK_SECONDS": "0.03"}),
+    )
+    spec = loader.table().candidate_spec(f"{channel}/gemini-neon", f"{channel}/gemini-neon")
+    assert spec is not None and (spec.channel, spec.provider, spec.wire_dialect) == (channel, "anthropic", "passthrough")
+    payload = prompt(stream=True)
+
+    async def go():
+        request = InboundRequest(
+            path="/v1/messages" if dialect == "anthropic" else "/v1/chat/completions",
+            payload=payload, headers={}, body_bytes=30, client_model="main", routing_model="main", stream=True,
+            client_dialect=dialect, client_payload=payload,
+        )
+        outcome = await asyncio.wait_for(runner.run(request), timeout=2)
+        if guarded:
+            assert outcome.kind == "exhausted" and "queue_timeout" in json.dumps(outcome.body)
+            assert runner.source_gate.status()["total_queue_timeouts"] == {channel: 1}
+            assert runner.source_gate.status()["inflight"] == {}
+        else:
+            assert outcome.stream is not None
+            resume.set()
+            assert b"fixture answer" in b"".join([frame async for frame in outcome.stream])
+            assert runner.source_gate.status()["total_queue_timeouts"] == {}
+
+    _run(go())
+
+
 def test_g18_direct_alias_honors_species_cooldown(tmp_path: Path) -> None:
     """G-18: Cooling down a species key also skips its direct alias."""
     routes = """\
@@ -840,6 +1174,22 @@ def test_g19_health_schema_is_dict_and_reads_legacy_int(tmp_path: Path) -> None:
     reopened = HealthStore(path, clock=lambda: 1000.0)
     assert reopened.persistence_status()["read_error"] is False
     assert reopened.record("codex-a")["success_count"] == 3
+
+
+def test_lapsed_cooldown_stays_unproven_until_a_success(tmp_path: Path) -> None:
+    """A cooldown that runs out is not a recovery: failures since the last success stay reported until one lands."""
+    now = [1000.0]
+    store = HealthStore(tmp_path / "route_health.json", clock=lambda: now[0])
+    broke = from_http(400, error_body("invalid_request_error", "Your credit balance is too low to access the Anthropic API."))
+    store.mark_failure("api-a", from_http(503, error_body("api_error", "down")))
+    assert store.unproven() == {}, "soft and rate failures do not count as unproven"
+    store.mark_failure("api-a", broke)
+    store.mark_failure("api-a", broke)
+    assert store.unproven() == {"api-a": 2}
+    now[0] += 100_000
+    assert "api-a" not in store.cooldowns() and store.unproven() == {"api-a": 2}
+    store.mark_success("api-a")
+    assert store.unproven() == {}
 
 
 def test_g20_codecs_clamp_max_output_tokens_to_65536() -> None:
@@ -1257,3 +1607,220 @@ def test_g42_coalescing_json_writer_stop_returns_false_on_failed_final_write(tmp
     writer.changed()
     assert writer.stop(timeout=2.0) is False
     assert writer.status()["pending"] is True
+
+
+def _stalled_turn(req: Any):
+    """A bridge turn that commits headers, then reports its mapped 504 as an in-stream overloaded_error."""
+    async def gen():
+        yield sse(message_events()[:1])
+        yield sse([("error", {"type": "error", "error": {"type": "overloaded_error",
+                                                       "message": "no upstream event within 120s"}})])
+    return gen()
+
+
+@pytest.mark.parametrize(("channel", "bridge"), [("gemini-web", True), ("vertex-api", False)])
+def test_bridge_failures_take_the_short_told_cooldown_not_the_hard_ladder(
+    tmp_path: Path, channel: str, bridge: bool,
+) -> None:
+    routes = (f"routes:\n  main:\n    - {{upstream: {channel}/gemini-neon, provider: anthropic}}\n"
+              "    - {upstream: claude/claude-opus, provider: anthropic}\n")
+    answer = sse(message_events({"type": "text", "text": "fallback answer"}))
+    runner, loader, _, _ = _make_runner(
+        tmp_path, FakeTransport(_stalled_turn, (200, answer)), routes,
+        settings=RouteSettings.from_env({"MPGATEWAY_GEMINI_WEB_FIRST_CONTENT_SECONDS": "0"}),
+    )
+    spec = loader.table().candidate_spec(f"{channel}/gemini-neon", f"{channel}/gemini-neon")
+    assert spec is not None
+    outcome = _run(runner.run(InboundRequest(
+        path="/v1/messages", payload=prompt(), headers={}, body_bytes=30, client_model="main",
+        routing_model="main", stream=False, client_dialect="anthropic", client_payload=prompt(),
+    )))
+    assert b"fallback answer" in json.dumps(outcome.body).encode()  # The stall falls through to the next candidate.
+    first = runner.health.record(spec.id)
+    # A second stall on the same candidate: the bridge keeps its own short cooldown; others climb the ladder.
+    stalled = from_http(200, b'{"type":"error","error":{"type":"overloaded_error","message":"stall"}}', {})
+    assert stalled is not None and stalled.category == "hard"
+    runner._mark_failure(spec, stalled)
+    second = runner.health.record(spec.id)
+    ladder = [(first.get("cooldown_seconds"), int(first.get("fail_count") or 0)),
+              (second.get("cooldown_seconds"), int(second.get("fail_count") or 0))]
+    assert ladder == ([(120, 0), (120, 0)] if bridge else [(300, 1), (600, 2)])
+
+
+def test_as_bridge_failure_contract() -> None:
+    from mpgateway.failures import UpstreamFailure, as_bridge_failure
+
+    stalled = UpstreamFailure(http_status=200, error_type="overloaded_error", message="stall", phase="stream")
+    assert stalled.category == "hard"
+    out = as_bridge_failure(stalled, 120, now=1000.0)
+    assert (out.category, out.retry_at, out.retryable) == ("rate", 1120.0, False)
+    told = UpstreamFailure(http_status=429, error_type="rate_limit_error", retry_at=1045.0)
+    assert as_bridge_failure(told, 120, now=1000.0).retry_at == 1045.0
+    canned = UpstreamFailure(http_status=502, error_type="api_error")
+    assert as_bridge_failure(canned, 120, now=1000.0).category == "rate"
+    for unchanged in (
+        UpstreamFailure(http_status=400, error_type="invalid_request_error"),        # fatal stays fatal
+        UpstreamFailure(http_status=404, error_type="not_found_error"),              # missing model stays hard
+        local("connect_timeout", status=0, phase="transport"),                        # bridge down: local soft
+        UpstreamFailure(http_status=401, error_type="authentication_error"),
+    ):
+        assert as_bridge_failure(unchanged, 120, now=1000.0) is unchanged
+    assert as_bridge_failure(out, 120, now=2000.0) is out  # idempotent
+
+
+def test_bridge_failure_cooldown_setting() -> None:
+    assert RouteSettings.from_env({}).bridge_failure_cooldowns == {"gemini-web": 120.0}
+    assert RouteSettings.from_env({"MPGATEWAY_GEMINI_WEB_FAILURE_COOLDOWN_SECONDS": "90"}).bridge_failure_cooldowns == {
+        "gemini-web": 90.0}
+    assert RouteSettings.from_env({"MPGATEWAY_GEMINI_WEB_FAILURE_COOLDOWN_SECONDS": "0"}).bridge_failure_cooldowns == {
+        "gemini-web": 1.0}
+
+
+@pytest.mark.parametrize("dialect", ["anthropic", "openai"])
+def test_stream_closed_before_first_frame_releases_channel_slot_and_upstream(tmp_path: Path, dialect: str) -> None:
+    """A client that disconnects before the response starts must not leak gemini-web's single slot."""
+    routes = "routes:\n  main:\n    - {upstream: gemini-web/gemini-neon, provider: anthropic}\n"
+    answer = sse(message_events({"type": "text", "text": "never read"}))
+    transport = FakeTransport((200, answer), (200, answer))
+    runner, _, _, _ = _make_runner(
+        tmp_path, transport, routes,
+        settings=RouteSettings.from_env({"MPGATEWAY_GEMINI_WEB_FIRST_CONTENT_SECONDS": "0"}),
+    )
+    payload = prompt(stream=True)
+
+    async def go() -> None:
+        request = InboundRequest(
+            path="/v1/messages" if dialect == "anthropic" else "/v1/chat/completions",
+            payload=payload, headers={}, body_bytes=30, client_model="main", routing_model="main", stream=True,
+            client_dialect=dialect, client_payload=payload,
+        )
+        outcome = await runner.run(request)
+        assert outcome.stream is not None
+        assert runner.source_gate.status()["inflight"] == {"gemini-web": 1}
+        await outcome.stream.aclose()  # Never iterated: the response never started.
+        assert runner.source_gate.status()["inflight"] == {}
+        assert transport.closed == 1
+        # The slot is usable again: a second request is admitted instead of reported busy.
+        again = await runner.run(request)
+        assert again.stream is not None
+        assert b"never read" in b"".join([frame async for frame in again.stream])
+        assert runner.source_gate.status()["inflight"] == {}
+
+    _run(go())
+
+
+def test_deferred_retry_waits_for_the_told_retry_after(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A bridge 429 with a short Retry-After is retried only after that time, not after the fixed backoff."""
+    answer = sse(message_events({"type": "text", "text": "after the wait"}))
+
+    class _RateThenOk(FakeTransport):
+        async def send_stream(self, req: Any, timeout: float | None) -> UpstreamResponse:
+            if not self.calls:
+                self.calls.append(req)
+                return UpstreamResponse(429, {"content-type": "application/json", "retry-after": "4"},
+                                        body=error_body("rate_limit_error", "account cooling"))
+            return await super().send_stream(req, timeout)
+
+    routes = "routes:\n  main:\n    - {upstream: gemini-web/gemini-neon, provider: anthropic}\n"
+    runner, _, _, _ = _make_runner(tmp_path, _RateThenOk((200, answer)), routes)
+    slept: list[float] = []
+    real_sleep = asyncio.sleep
+
+    async def fake_sleep(delay: float, *args: Any, **kwargs: Any) -> Any:
+        slept.append(delay)
+        return await real_sleep(0)
+
+    monkeypatch.setattr("mpgateway.routing.asyncio.sleep", fake_sleep)
+    outcome = _run(runner.run(InboundRequest(
+        path="/v1/messages", payload=prompt(), headers={}, body_bytes=30, client_model="main",
+        routing_model="main", stream=False, client_dialect="anthropic", client_payload=prompt(),
+    )))
+    assert b"after the wait" in json.dumps(outcome.body).encode()
+    assert slept and max(slept) >= 3.0  # Not the 1.5 s default backoff.
+
+
+def test_vision_preprocess_respects_the_channel_gate(tmp_path: Path) -> None:
+    """A vision preprocess on a single-slot channel waits its turn instead of overlapping a running request."""
+    routes = """\
+vision:
+  preprocess_provider: anthropic
+  preprocess_model: gemini-web/gemini-helium
+routes:
+  main:
+    - upstream: codex/gamma-3
+      provider: openai
+      image: false
+"""
+    from mpgateway.streams import SourceGate
+
+    transport = FakeTransport((200, chat_sse("answered without the image")))
+    runner, _, _, _ = _make_runner(tmp_path, transport, routes)
+    runner.source_gate = SourceGate({"gemini-web": (1, 900.0)})  # A single-slot channel, whatever the default.
+    assert runner.source_gate.acquire("gemini-web")  # Another request holds the only slot.
+    req = InboundRequest(
+        path="/v1/messages",
+        payload={"model": "main", "max_tokens": 64, "messages": [{"role": "user", "content": [
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}},
+            {"type": "text", "text": "what is this?"},
+        ]}]},
+        headers={}, body_bytes=200, client_model="main", routing_model="main", stream=False,
+    )
+    _run(runner.run(req))
+    assert all("gemini-helium" not in json.dumps(getattr(call, "body", None) or {}, default=str)
+               for call in transport.calls)  # The busy vision model was never called.
+    assert runner.source_gate.status()["inflight"] == {"gemini-web": 1}  # Only the holder's slot remains.
+    runner.source_gate.release("gemini-web")
+
+
+def test_client_disconnect_before_response_cancels_the_upstream_attempt(tmp_path: Path) -> None:
+    """A client that leaves while the bridge is still silent frees the channel slot at once."""
+    from wave8_gateway_support import build
+
+    upstream_started = asyncio.Event()
+    upstream_cancelled = asyncio.Event()
+
+    class _Silent(FakeTransport):
+        async def send_stream(self, req: Any, timeout: float | None) -> UpstreamResponse:
+            upstream_started.set()
+            try:
+                await asyncio.sleep(3600)
+            except asyncio.CancelledError:
+                upstream_cancelled.set()
+                raise
+            raise AssertionError("unreachable")
+
+    routes = "routes:\n  main:\n    - {upstream: gemini-web/gemini-neon, provider: anthropic}\n"
+    app = build(tmp_path, _Silent(), routes=routes)
+    body = json.dumps(prompt(stream=True)).encode()
+    leave = asyncio.Event()
+    sent: list[dict[str, Any]] = []
+
+    async def receive() -> dict[str, Any]:
+        if not getattr(receive, "body_sent", False):
+            receive.body_sent = True  # type: ignore[attr-defined]
+            return {"type": "http.request", "body": body, "more_body": False}
+        await leave.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message: dict[str, Any]) -> None:
+        sent.append(message)
+
+    scope = {
+        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST", "scheme": "http",
+        "path": "/v1/messages", "raw_path": b"/v1/messages", "query_string": b"", "root_path": "",
+        "headers": [(b"host", b"127.0.0.1:9223"), (b"content-type", b"application/json"),
+                    (b"content-length", str(len(body)).encode())],
+        "client": ("127.0.0.1", 50000), "server": ("127.0.0.1", 9223),
+    }
+
+    async def go() -> None:
+        call = asyncio.ensure_future(app(scope, receive, send))
+        await asyncio.wait_for(upstream_started.wait(), 5)
+        runner = app.state.runner
+        assert runner.source_gate.status()["inflight"] == {"gemini-web": 1}
+        leave.set()
+        await asyncio.wait_for(call, 5)
+        await asyncio.wait_for(upstream_cancelled.wait(), 5)
+        assert runner.source_gate.status()["inflight"] == {}
+
+    _run(go())

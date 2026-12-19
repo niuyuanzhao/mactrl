@@ -13,6 +13,7 @@ from .compose import _succeeded as _ok
 
 DockerCall = Callable[[Sequence[str], float], ProcessResult]
 PROJECT_LABEL = "com.docker.compose.project"
+LOGIN_PROJECT_PREFIX = "gemini-web-login-"
 
 
 def _lines(result: ProcessResult) -> list[str]:
@@ -46,12 +47,12 @@ def compose_image_refs(project: str, model: Mapping[str, Any], *, built_only: bo
 
 
 def compose_projects(docker: DockerCall, context: str) -> set[str]:
-    """Compose project names that own at least one container (running or stopped)."""
+    """Managed project names with containers, excluding the transient login namespace."""
     result = docker(["docker", "--context", context, "ps", "--all", "--filter", f"label={PROJECT_LABEL}",
                      "--format", f'{{{{.Label "{PROJECT_LABEL}"}}}}'], 60)
     if not _ok(result):
         raise RuntimeError("Could not list Compose projects.")
-    return set(_lines(result))
+    return {project for project in _lines(result) if not project.startswith(LOGIN_PROJECT_PREFIX)}
 
 
 def project_containers(docker: DockerCall, context: str, project: str, *, running_only: bool = False) -> list[str]:

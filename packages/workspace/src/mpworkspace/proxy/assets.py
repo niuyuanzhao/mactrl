@@ -613,7 +613,7 @@ CODE_WORKBENCH_CONFIG_MARKER = b"vscode-workbench-web-configuration"
 # page reloads itself on the parent's 'ws-svc-reload' message. It also reports every
 # path/query change so the parent can restore the last route after an upstream error page.
 # Only messages from the parent window are honoured.
-SVC_RELOAD_NAMES = frozenset({"bifrost", "cpa", "a2a"})
+SVC_RELOAD_NAMES = frozenset({"bifrost", "cpa", "a2a", "gw", "gwlogin"})
 SVC_RELOAD_JS = b"""<script id="ws-svc-reload">
 (function () {
   if (window.parent === window) return;

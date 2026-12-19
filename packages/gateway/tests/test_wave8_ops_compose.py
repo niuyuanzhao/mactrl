@@ -13,7 +13,8 @@ _GATEWAY_DOCKERFILE = _PLATFORM / "packages" / "gateway" / "Dockerfile"
 _FRONTDOOR_DOCKERFILE = _PLATFORM / "native" / "frontdoor" / "Dockerfile"
 _SETTINGS_FILES = ("routes.yaml", "claude-baseline.json", "claude-code-features.json", "agy-features.json", "agy-safety-policy.json",
                    "codex-features.json", "model-context.json", "model-context-overrides.json", "compaction.json",
-                   "decision-policy.json", "subagent-policy.json", "pricing-aliases.json", "trusted-remote.json")
+                   "decision-policy.json", "subagent-policy.json", "bridge-catalogs.json", "pricing-aliases.json",
+                   "trusted-remote.json")
 _OPS_MODULES = ("perf_pg.py", "perf_api.py", "telemetry.py", "admission.py", "bifrost_logs.py", "pricing.py",
                 "hygiene.py", "release.py", "release_api.py")
 _FORBIDDEN = [re.compile("/" + "Users/"), re.compile(r"\.nosync\b"), re.compile(r"\.ts" + r"\.net\b"),

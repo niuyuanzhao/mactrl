@@ -339,6 +339,8 @@ export async function createWorkspaceShell({
   let sysLastPtyDead = false;
   let sysLastEvicted = false;
   let passiveLanding = params.getAll('passive').includes('1');
+  let pendingAlertOpen = params.get('service-alerts') === '1';
+  let serviceAlerts = null;
   let readModeActive = false;
   let activeOptionalPanel = null;
   let mainTermView = null;
@@ -635,6 +637,25 @@ export async function createWorkspaceShell({
     }
   }
 
+  function placeAlertTrigger(isNarrow) {
+    const trigger = query('service-alert-trigger');
+    if (!trigger || isDetachedSurface) return;
+    const paneHeader = isNarrow && ({
+      files: filesPreviewView?.elements?.filesBar,
+      preview: filesPreviewView?.elements?.previewHeader,
+      explain: mountedViews.get('explainer')?.view?.elements?.header,
+    })[mobilePane];
+    const header = paneHeader || doc.querySelector?.('.ws-term-bar');
+    if (!header) return;
+    // The shield leads the header's right-hand button group: right after its spacer, else at the end.
+    const spacer = [...(header.children || [])].find((child) => child.classList?.contains?.('grow'));
+    if (!spacer) {
+      if (header.lastElementChild !== trigger) header.appendChild(trigger);
+    } else if (spacer.nextElementSibling !== trigger) {
+      spacer.after(trigger);
+    }
+  }
+
   function syncPaneLayout() {
     const isNarrow = Boolean(narrow?.matches);
     const exPopped = !isDetachedSurface && poppedWindows.has('explain');
@@ -675,6 +696,7 @@ export async function createWorkspaceShell({
       if (name === 'explain') tab.hidden = !loadedModules.has('explainer') || exPopped;
     }
     syncFilesControlsPlacement(isNarrow);
+    placeAlertTrigger(isNarrow);
     syncCrumbLeft();
     syncCrumbRight();
     syncWinStripLayout();
@@ -2947,19 +2969,38 @@ export async function createWorkspaceShell({
     }
   }
 
-  function pullWindow(kind) {
+  function pullWindow(kind, view) {
     const peer = poppedWindows.get(kind);
     if (!peer || !panelBus) return false;
-    if (handoff?.kind === kind) return true;
-    handoff = { kind, claim: peer.claim };
+    if (handoff?.kind === kind) {
+      if (view) handoff.view = view;
+      return true;
+    }
+    handoff = { kind, claim: peer.claim, view };
     sendWindowState('pull', { kind, claim: peer.claim });
     scheduleTimer(() => {
       if (handoff?.claim !== peer.claim) return;
+      const nextView = handoff.view ?? peer.view;
       handoff = null;
       poppedWindows.delete(kind);
       paintWindowClaim(kind);
-      adoptWindow(kind, peer.view);
+      adoptWindow(kind, nextView);
     }, 4500);
+    return true;
+  }
+
+  function openServiceAlerts() {
+    pendingAlertOpen = !serviceAlerts;
+    if (!serviceAlerts) return;
+    serviceAlerts.open();
+  }
+
+  function openAlertPanel(tab) {
+    const panel = mountedViews.get('control-panel');
+    // The panel itself owns the tab ids; do not allow an unknown target to open a different tab.
+    if (!Array.from(panel?.root?.querySelectorAll('[role="tab"]') ?? []).some((el) => el.dataset.v === tab)) return false;
+    panel.code?.close?.();
+    if (!pullWindow('svc', tab)) adoptWindow('svc', tab);
     return true;
   }
 
@@ -2995,9 +3036,10 @@ export async function createWorkspaceShell({
           paintWindowClaim(m.kind);
         };
         if (handoff?.claim === m.claim) {
+          const nextView = handoff.view ?? m.view;
           settle();
           handoff = null;
-          adoptWindow(m.kind, m.view);
+          adoptWindow(m.kind, nextView);
         } else if (m.why === 'retired') {
           settle();
         } else {
@@ -3415,6 +3457,24 @@ export async function createWorkspaceShell({
     });
     cleanups.push(stopExit);
     const bundles = Array.isArray(caps?.bundles) ? caps.bundles : [];
+    const alertTrigger = query('service-alert-trigger');
+    if (!isDetachedSurface && mountedViews.has('control-panel') && alertTrigger?.querySelector('[data-alert-count]')) {
+      void import('../alerts/center.js').then(({ mountServiceAlerts }) => {
+        if (disposed) return;
+        serviceAlerts = mountServiceAlerts({
+          trigger: alertTrigger, document: doc, window: win, api, listen, position: positionStripMenu,
+          openPanel: openAlertPanel, notify: showToast, setTimer: scheduleTimer,
+          clearTimer: (id) => { clearTimeout(id); timers.delete(id); },
+        });
+        cleanups.push(serviceAlerts.dispose);
+        if (pendingAlertOpen) openServiceAlerts();
+        if (params.has('service-alerts')) {
+          const url = new URL(win.location.href);
+          url.searchParams.delete('service-alerts');
+          win.history?.replaceState(win.history.state, '', url);
+        }
+      }).catch((err) => showToast(`服务通知不可用：${err?.message ?? err}`));
+    }
     const pushButton = query('push-toggle');
     if (!isDetachedSurface && pushButton && bundles.includes('notifications')) {
       void import('../notifications/push.js').then((mod) => {
@@ -3425,9 +3485,10 @@ export async function createWorkspaceShell({
           button: pushButton,
           notify: showToast,
           watchFactory,
-          onNotificationClick: () => {
+          onNotificationClick: (payload) => {
             try { win.focus?.(); } catch {}
-            tmuxPoller?.kick?.();
+            if (payload?.source === 'service') openServiceAlerts();
+            else tmuxPoller?.kick?.();
           },
         });
         cleanups.push(() => push.dispose?.());
@@ -3495,6 +3556,11 @@ export async function createWorkspaceShell({
     // Open detached-window BroadcastChannel and bind #exback/#expop before async boot work so
     // any live detached window replies 'here' before the first syncPaneLayout() paints.
     openDetachedBus();
+    if (!isDetachedSurface) listen(win?.navigator?.serviceWorker, 'message', (event) => {
+      if (event?.data?.type !== 'notification_click') return;
+      passiveLanding = event.data.passive !== false;
+      if (event.data.source === 'service') openServiceAlerts();
+    });
     // Capabilities first: prefer SSR-inlined window.__CAPABILITIES__ to avoid a blocking round-trip.
     let resolvedCapabilities = capabilities ?? (win?.__CAPABILITIES__ && typeof win.__CAPABILITIES__ === 'object' ? win.__CAPABILITIES__ : null);
     if (!resolvedCapabilities) {
@@ -3525,13 +3591,6 @@ export async function createWorkspaceShell({
 
     const startCoreConnections = () => {
       if (disposed || isDetachedSurface) return;
-      if (win?.navigator?.serviceWorker && typeof win.navigator.serviceWorker.addEventListener === 'function') {
-        listen(win.navigator.serviceWorker, 'message', (event) => {
-          if (event?.data?.type === 'notification_click') {
-            passiveLanding = event.data.passive !== false;
-          }
-        });
-      }
       // A page loaded while hidden (e.g. woken by a push), via ?passive=1, or on a narrow
       // non-terminal pane must not evict an active desktop terminal lease.
       if (isVisible()) mainTerminal.connect({ passive: shouldConnectMainPassive() });

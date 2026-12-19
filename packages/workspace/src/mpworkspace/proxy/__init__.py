@@ -1,6 +1,8 @@
-"""Sub-port reverse proxies (Bifrost, CPA, code-server, AIStudio2API) and the code-server owner."""
+"""Sub-port reverse proxies (Bifrost, CPA, code-server, web-admin services) and the code-server owner."""
 
+from mpworkspace.proxy.admin_session import WebAdminProfile, WebAdminSession
 from mpworkspace.proxy.settings import (
+    AdminSessionCredentials,
     HeaderInjection,
     SubPortProxySpec,
     SubPortSettings,
@@ -9,7 +11,6 @@ from mpworkspace.proxy.settings import (
     load_subport_settings,
     missing_secret_warnings,
 )
-from mpworkspace.proxy.a2a import A2ASessionManager
 from mpworkspace.proxy.app import close_subport_proxy_app, create_subport_proxy_app
 from mpworkspace.proxy.code_owner import CodeOwnerService, migrate_legacy_owner_file, owner_query
 from mpworkspace.proxy.compression import SafeGZipContentEncoding
@@ -18,13 +19,15 @@ from mpworkspace.proxy.headers import _build_forwarded_headers, _connection_toke
 from mpworkspace.proxy.serve import SubPortStartup, start_subport_proxies
 
 __all__ = [
-    "A2ASessionManager",
+    "AdminSessionCredentials",
     "CodeOwnerService",
     "HeaderInjection",
     "SafeGZipContentEncoding",
     "SubPortProxySpec",
     "SubPortSettings",
     "SubPortStartup",
+    "WebAdminProfile",
+    "WebAdminSession",
     "_build_forwarded_headers",
     "_connection_tokens",
     "_is_loopback_ip",

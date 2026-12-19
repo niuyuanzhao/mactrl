@@ -22,7 +22,7 @@ export const KIT_STRINGS = Object.freeze({
 });
 
 /** Sub-port reverse proxies relative to the workspace port (legacy SVC_PROXIES offsets). */
-export const SERVICE_PROXY_OFFSETS = Object.freeze({ bifrost: 1, cpa: 2, code: 6, a2a: 7 });
+export const SERVICE_PROXY_OFFSETS = Object.freeze({ bifrost: 1, cpa: 2, code: 6, a2a: 7, gw: 8, gwlogin: 12 });
 
 /**
  * Base URL of a sub-port proxy computed from the page location (never a loopback literal):

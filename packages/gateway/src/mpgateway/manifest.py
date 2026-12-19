@@ -64,7 +64,7 @@ _CLI_COMMANDS: tuple[dict[str, Any], ...] = (
     {
         "name": "cpa-keys",
         "entrypoint": "mpgateway.commands:macctl_command",
-        "usage": "ucp-ctl [--profile PATH] cpa-keys {openai|claude|aistudio|vertex|wire-vertex-routes} [flags]",
+        "usage": "ucp-ctl [--profile PATH] cpa-keys {openai|claude|aistudio|gemini-web|vertex|wire-vertex-routes} [flags]",
     },
 )
 

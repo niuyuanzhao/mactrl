@@ -92,6 +92,16 @@ def _listener_origins(request: Any) -> frozenset[str]:
     return frozenset(origins)
 
 
+def _host_allowed(host: str, scheme: str, policy: IngressPolicy, *, serve_entrance: bool) -> bool:
+    """Compare the request authority to the configured and socket-derived origins."""
+    if not host or any(char.isspace() for char in host):
+        return False
+    allowed = {_normalize_origin(value) for value in policy.allowed_origins}
+    schemes = (scheme, "https") if serve_entrance else (scheme,)
+    return any((candidate := _normalize_origin(f"{kind}://{host}")) is not None and candidate in allowed
+               for kind in schemes)
+
+
 def _check_embed_only(site: str, mode: str, dest: str) -> tuple[bool, int, str] | None:
     """Admit iframe navigations, same-origin subresources, and clients without Fetch Metadata."""
     if not site and not mode and not dest:

@@ -1,0 +1,426 @@
+diff --git a/internal/gemini/client.go b/internal/gemini/client.go
+index 0ad3606..c305000 100644
+--- a/internal/gemini/client.go
++++ b/internal/gemini/client.go
+@@ -623,7 +623,7 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
+ 		chatMode = nil
+ 	}
+ 	tier, enterprise := c.headerTier(bootstrap)
+-	modelHeader := buildAccountModelHeader(c.features(), model, bootstrap.Language, chatMode, tier, enterprise, request.ThinkingLevel, c.clientID, bootstrap.BL, c.pageTiming())
++	headerValues := accountModelHeaderValues(c.features(), model, bootstrap.Language, chatMode, tier, enterprise, request.ThinkingLevel, c.clientID, bootstrap.BL, c.pageTiming())
+ 
+ 	retryUploadCache := func(err error) (bool, error) {
+ 		var cacheErr *ProtocolError
+@@ -663,27 +663,73 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
+ 	}
+ 	trace.SetStage("等待官网响应")
+ 	sendAt := time.Now()
+-	session, err := c.openChannel(streamCtx, c.channelHeaders(bootstrap, modelHeader, streamRequestID))
+-	if err != nil {
+-		return failed(err)
+-	}
+ 	pollCtx, stopPoll := context.WithCancelCause(streamCtx)
+ 	defer stopPoll(nil)
+-	go func() {
+-		err := session.send(streamCtx,
+-			[]any{[]any{[]any{1, model.Hash, bootstrap.Language, streamRequestID}, 0, nil, nil, nil, nil, nil, []any{nil, nil, nil, nil, []any{inner, nil, nil, 1}}}},
+-			[]any{nil, []any{1, nil, nil, nil, nil, nil, nil, nil, []any{request.Prompt}}},
+-		)
+-		if err == nil {
+-			c.emitTurnSendTelemetry(bootstrap, model, sendAt)
++	// session 为 nil 表示本次走经典 StreamGenerate：records 读其响应体，取消时只发 NkpXw 停止回答
++	var session *channel
++	var records func(yield func(streamRecord) error) error
++	streamGenerate := useStreamGenerate()
++	if streamGenerate {
++		trace.Progress("INFO", c.accountID, "生成通道", "通道", "StreamGenerate")
++	} else {
++		trace.Progress("INFO", c.accountID, "生成通道", "通道", "processSession")
++	}
++	if streamGenerate {
++		modelHeader, err := streamGenerateModelHeader(headerValues)
++		if err != nil {
++			return err
++		}
++		form, err := streamGenerateRequest(inner, request.Prompt)
++		if err != nil {
++			return err
+ 		}
+-		if err == nil && taskTerms {
+-			err = c.acceptTaskTerms(ctx, bootstrap, model, request.ThinkingLevel)
++		trace.SetStage("等待官网响应（经典生成接口）")
++		resp, err := c.openStreamGenerate(streamCtx, bootstrap, modelHeader, streamRequestID, form)
++		if err != nil {
++			return failed(err)
+ 		}
++		defer resp.Body.Close()
++		trace.UpstreamResponse(resp.StatusCode)
++		c.emitTurnSendTelemetry(bootstrap, model, sendAt)
++		if taskTerms {
++			if err := c.acceptTaskTerms(ctx, bootstrap, model, request.ThinkingLevel); err != nil {
++				return failed(err)
++			}
++		}
++		records = func(yield func(streamRecord) error) error {
++			return streamGenerateRecords(tracedReader{reader: resp.Body, trace: trace}, yield)
++		}
++	} else {
++		session, err = c.openChannel(streamCtx, c.channelHeaders(bootstrap, encodeJSPB(headerValues), streamRequestID))
+ 		if err != nil {
+-			stopPoll(err)
++			return failed(err)
+ 		}
+-	}()
++		go func() {
++			err := session.send(streamCtx,
++				[]any{[]any{[]any{1, model.Hash, bootstrap.Language, streamRequestID}, 0, nil, nil, nil, nil, nil, []any{nil, nil, nil, nil, []any{inner, nil, nil, 1}}}},
++				[]any{nil, []any{1, nil, nil, nil, nil, nil, nil, nil, []any{request.Prompt}}},
++			)
++			if err == nil {
++				c.emitTurnSendTelemetry(bootstrap, model, sendAt)
++			}
++			if err == nil && taskTerms {
++				err = c.acceptTaskTerms(ctx, bootstrap, model, request.ThinkingLevel)
++			}
++			if err != nil {
++				stopPoll(err)
++			}
++		}()
++		records = func(yield func(streamRecord) error) error {
++			return session.records(pollCtx, trace, yield)
++		}
++	}
++	cancelUpstream := func(snapshot ConversationSnapshot, token string) {
++		if session != nil {
++			go c.cancelGeneration(session, bootstrap, snapshot.CID, snapshot.RID, token, model, request.ThinkingLevel)
++			return
++		}
++		go c.stopGeneration(bootstrap, snapshot.CID, snapshot.RID, token, model, request.ThinkingLevel)
++	}
+ 	next := request.Conversation.Snapshot()
+ 	next.Turns++
+ 	next.Saved = !temporaryChat
+@@ -732,9 +778,7 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
+ 	decoder.awaitIncomplete = request.researchPlan != nil
+ 	prevRID := next.RID
+ 	receiptSent := false
+-	err = decoder.Decode(func(yield func(streamRecord) error) error {
+-		return session.records(pollCtx, trace, yield)
+-	}, decodeState, func(event Event) error {
++	err = decoder.Decode(records, decodeState, func(event Event) error {
+ 		progress(streamCtx)
+ 		if !receiptSent {
+ 			if rid := decodeState.Snapshot().RID; rid != "" && rid != prevRID {
+@@ -744,21 +788,21 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
+ 		}
+ 		return guard.Emit(event)
+ 	})
+-	if cause := context.Cause(pollCtx); cause != nil && streamCtx.Err() == nil {
++	if cause := context.Cause(pollCtx); cause != nil && streamCtx.Err() == nil && session != nil {
+ 		go session.terminate()
+ 		return failed(cause)
+ 	}
+ 	if idle := streamIdleError(streamCtx); idle != nil && ctx.Err() == nil {
+-		snapshot := decodeState.Snapshot()
+-		go c.cancelGeneration(session, bootstrap, snapshot.CID, snapshot.RID, decoder.metadata.ControlToken, model, request.ThinkingLevel)
++		cancelUpstream(decodeState.Snapshot(), decoder.metadata.ControlToken)
+ 		return idle
+ 	}
+ 	if ctx.Err() != nil {
+-		snapshot := decodeState.Snapshot()
+-		go c.cancelGeneration(session, bootstrap, snapshot.CID, snapshot.RID, decoder.metadata.ControlToken, model, request.ThinkingLevel)
++		cancelUpstream(decodeState.Snapshot(), decoder.metadata.ControlToken)
+ 		return ctx.Err()
+ 	}
+-	go session.close()
++	if session != nil {
++		go session.close()
++	}
+ 	if request.researchPlan != nil {
+ 		*request.researchPlan = decoder.researchConfirm
+ 	}
+diff --git a/internal/gemini/stream_generate.go b/internal/gemini/stream_generate.go
+new file mode 100644
+index 0000000..1043bd1
+--- /dev/null
++++ b/internal/gemini/stream_generate.go
+@@ -0,0 +1,139 @@
++package gemini
++
++import (
++	"context"
++	"encoding/json"
++	"fmt"
++	"io"
++	"os"
++	"slices"
++	"strings"
++	"sync/atomic"
++
++	http "github.com/bogdanfinn/fhttp"
++)
++
++// pathStreamGenerate 是官网经典生成接口：一次 XHR 发送整条 99 槽请求，响应为长度前缀的 wrb.fr 记录流
++const pathStreamGenerate = "/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate"
++
++// generateTransportEnv 选择生成传输：stream_generate 走经典 StreamGenerate，其余（含空）走 processSession 会话通道
++const generateTransportEnv = "GEMINI_GENERATE_TRANSPORT"
++
++// generateTurns 是 alternate 模式下已分配的生成次数，奇偶决定本次通道
++var generateTurns atomic.Uint64
++
++// useStreamGenerate 报告本次生成是否走经典 StreamGenerate：stream_generate 恒走经典接口，alternate 按生成次序交替（对照两种通道的诊断模式），其余走会话通道；每次读取环境变量，因为 .env 晚于包初始化装载
++func useStreamGenerate() bool {
++	switch strings.ToLower(strings.TrimSpace(os.Getenv(generateTransportEnv))) {
++	case "stream_generate":
++		return true
++	case "alternate":
++		return generateTurns.Add(1)%2 == 1
++	}
++	return false
++}
++
++// streamGenerateModelHeader 把会话通道模型头的同一 JSPB 数组编码为 StreamGenerate XHR 的 JSON 扩展头，功能列表按页面 XHR 写两遍
++func streamGenerateModelHeader(values []any) (string, error) {
++	header := slices.Clone(values)
++	if features, ok := header[8].([]int); ok {
++		header[8] = slices.Concat(features, features)
++	}
++	encoded, err := json.Marshal(header)
++	if err != nil {
++		return "", fmt.Errorf("encode model header: %w", err)
++	}
++	return string(encoded), nil
++}
++
++// streamGenerateRequest 把会话配置消息中的生成请求补上正文后编码为 f.req；会话通道把正文放在单独的输入消息里，经典接口放在第 0 槽消息的第 0 位。不修改传入的 inner
++func streamGenerateRequest(inner []any, prompt string) (string, error) {
++	request := slices.Clone(inner)
++	message, ok := request[0].([]any)
++	if !ok || len(message) == 0 {
++		return "", fmt.Errorf("generate payload has no message slot")
++	}
++	message = slices.Clone(message)
++	message[0] = prompt
++	request[0] = message
++	encodedInner, err := pageJSON(request)
++	if err != nil {
++		return "", fmt.Errorf("encode protocol envelope: %w", err)
++	}
++	outer, err := pageJSON([]any{nil, encodedInner})
++	if err != nil {
++		return "", fmt.Errorf("encode f.req: %w", err)
++	}
++	return outer, nil
++}
++
++// openStreamGenerate 发送经典 StreamGenerate 请求并返回 200 响应；非 200 时读取状态返回协议错误
++func (c *Client) openStreamGenerate(ctx context.Context, bootstrap Bootstrap, modelHeader string, requestID string, form string) (*http.Response, error) {
++	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.pageURL(pathStreamGenerate), strings.NewReader(protocolForm(form, bootstrap.SNlM0e)))
++	if err != nil {
++		return nil, err
++	}
++	req.URL.RawQuery = c.frontendQuery(bootstrap, bootstrap.Language)
++	c.applyXHRHeaders(req)
++	req.Header.Set("x-goog-ext-525001261-jspb", modelHeader)
++	requestHeader, _ := json.Marshal([]any{requestID, 1})
++	req.Header.Set("x-goog-ext-525005358-jspb", string(requestHeader))
++	req.Header.Set("x-goog-ext-73010989-jspb", "[0]")
++	req.Header.Set("x-goog-ext-73010990-jspb", "[0,0,0]")
++	resp, err := c.httpClient.Do(req)
++	if err != nil {
++		return nil, transportProtocolError("generate request", err)
++	}
++	if err := c.absorbResponseCookies(req.URL, resp); err != nil {
++		resp.Body.Close()
++		return nil, err
++	}
++	if resp.StatusCode != http.StatusOK {
++		defer resp.Body.Close()
++		return nil, responseStatusError(resp, "generate")
++	}
++	return resp, nil
++}
++
++// streamGenerateRecords 把经典接口的记录转为生成流记录：wrb.fr 带 BardErrorInfo 时为错误码，否则其第 2 位是生成载荷；er 为协议错误；e 为收尾
++func streamGenerateRecords(reader io.Reader, yield func(streamRecord) error) error {
++	return scanProtocolRecords(reader, func(record []any) error {
++		switch tag, _ := stringAt(record, 0); tag {
++		case "wrb.fr":
++			if code, ok := streamGenerateBardCode(record); ok {
++				return yield(streamRecord{bardCode: code})
++			}
++			encoded, _ := stringAt(record, 2)
++			if encoded == "" {
++				return nil
++			}
++			var payload []any
++			if err := json.Unmarshal([]byte(encoded), &payload); err != nil {
++				return fmt.Errorf("decode wrb.fr payload: %w", err)
++			}
++			return yield(streamRecord{payload: payload})
++		case "er":
++			code, _ := intAt(record, 5)
++			status := http.StatusBadGateway
++			if code == http.StatusUnauthorized || code == http.StatusForbidden || code == http.StatusTooManyRequests {
++				status = code
++			}
++			return yield(streamRecord{err: &ProtocolError{
++				HTTPStatus: status, Code: code, Retryable: code == 401 || code == 403 || code == 429 || code >= 500,
++				Message: fmt.Sprintf("经典生成接口返回错误码 %d", code),
++			}})
++		case "e":
++			return yield(streamRecord{end: true})
++		}
++		return nil
++	})
++}
++
++// streamGenerateBardCode 读取 wrb.fr 记录第 5 位 google.rpc.Status 中 BardErrorInfo 的错误码
++func streamGenerateBardCode(record []any) (int, bool) {
++	status, _ := arrayAt(record, 5)
++	details, _ := arrayAt(status, 2)
++	detail, _ := arrayAt(details, 0)
++	codes, _ := arrayAt(detail, 1)
++	return intAt(codes, 0)
++}
+diff --git a/internal/gemini/stream_generate_test.go b/internal/gemini/stream_generate_test.go
+new file mode 100644
+index 0000000..0989323
+--- /dev/null
++++ b/internal/gemini/stream_generate_test.go
+@@ -0,0 +1,104 @@
++package gemini
++
++import (
++	"encoding/json"
++	"strings"
++	"testing"
++)
++
++func TestStreamGenerateRequestPutsPromptInMessageSlot(t *testing.T) {
++	inner := []any{[]any{"", 0, nil, nil}, nil, []any{"c_1", "r_1"}}
++	form, err := streamGenerateRequest(inner, "hello")
++	if err != nil {
++		t.Fatal(err)
++	}
++	var outer []any
++	if err := json.Unmarshal([]byte(form), &outer); err != nil {
++		t.Fatal(err)
++	}
++	if len(outer) != 2 || outer[0] != nil {
++		t.Fatalf("f.req outer = %v", outer)
++	}
++	var decoded []any
++	if err := json.Unmarshal([]byte(outer[1].(string)), &decoded); err != nil {
++		t.Fatal(err)
++	}
++	if got := decoded[0].([]any)[0]; got != "hello" {
++		t.Fatalf("prompt slot = %v", got)
++	}
++	if got := decoded[2].([]any)[0]; got != "c_1" {
++		t.Fatalf("other slots changed: %v", decoded)
++	}
++	if inner[0].([]any)[0] != "" {
++		t.Fatal("caller's channel payload was mutated")
++	}
++}
++
++func TestStreamGenerateModelHeaderIsJSONWithDoubledFeatures(t *testing.T) {
++	values := accountModelHeaderValues([]int{5, 7}, Model{Hash: "h", Mode: 3}, "en", 0, 6, 0, ThinkingHigh, "cid", "bl", nil)
++	header, err := streamGenerateModelHeader(values)
++	if err != nil {
++		t.Fatal(err)
++	}
++	var decoded []any
++	if err := json.Unmarshal([]byte(header), &decoded); err != nil {
++		t.Fatalf("header is not JSON: %v", err)
++	}
++	if decoded[4] != "h" || decoded[14] != float64(3) || decoded[15] != float64(ThinkingHigh) {
++		t.Fatalf("header slots = %v", decoded)
++	}
++	features := decoded[8].([]any)
++	if len(features) != 4 || features[0] != float64(5) || features[2] != float64(5) {
++		t.Fatalf("features = %v", features)
++	}
++	if got := values[8].([]int); len(got) != 2 {
++		t.Fatalf("channel header values were mutated: %v", got)
++	}
++}
++
++func TestStreamGenerateRecords(t *testing.T) {
++	payload, _ := json.Marshal([]any{nil, []any{"c_1", "r_1"}})
++	wrb, _ := json.Marshal([][]any{{"wrb.fr", nil, string(payload)}})
++	bard, _ := json.Marshal([][]any{{"wrb.fr", nil, nil, nil, nil, []any{8, nil, []any{[]any{"type.googleapis.com/assistant.boq.bard.application.BardErrorInfo", []any{1037}}}}}})
++	er, _ := json.Marshal([][]any{{"er", nil, nil, nil, nil, 429}})
++	end, _ := json.Marshal([][]any{{"di", 120}, {"af.httprm", 120, "x", 1}, {"e", 4, nil, nil, 100}})
++	stream := ")]}'\n\n" + "40\n" + string(wrb) + "\n50\n" + string(bard) + "\n20\n" + string(er) + "\n60\n" + string(end) + "\n"
++	var got []streamRecord
++	if err := streamGenerateRecords(strings.NewReader(stream), func(record streamRecord) error {
++		got = append(got, record)
++		return nil
++	}); err != nil {
++		t.Fatal(err)
++	}
++	if len(got) != 4 {
++		t.Fatalf("records = %+v", got)
++	}
++	if cid, _ := stringAt(got[0].payload, 1, 0); cid != "c_1" {
++		t.Fatalf("payload record = %+v", got[0])
++	}
++	if got[1].bardCode != 1037 {
++		t.Fatalf("bard record = %+v", got[1])
++	}
++	if got[2].err == nil || got[2].err.HTTPStatus != 429 || !got[2].err.Retryable {
++		t.Fatalf("er record = %+v", got[2])
++	}
++	if !got[3].end {
++		t.Fatalf("end record = %+v", got[3])
++	}
++}
++
++func TestUseStreamGenerateReadsEnvEachCall(t *testing.T) {
++	t.Setenv(generateTransportEnv, "")
++	if useStreamGenerate() {
++		t.Fatal("default must stay on processSession")
++	}
++	t.Setenv(generateTransportEnv, " Stream_Generate ")
++	if !useStreamGenerate() {
++		t.Fatal("stream_generate not honoured")
++	}
++	t.Setenv(generateTransportEnv, "alternate")
++	first, second, third := useStreamGenerate(), useStreamGenerate(), useStreamGenerate()
++	if first == second || first != third {
++		t.Fatalf("alternate mode must flip every generation: %v %v %v", first, second, third)
++	}
++}
+diff --git a/internal/gemini/usage.go b/internal/gemini/usage.go
+index 7877903..303a1bf 100644
+--- a/internal/gemini/usage.go
++++ b/internal/gemini/usage.go
+@@ -64,6 +64,11 @@ func parseAccountTier(payload []any) AccountTier {
+ 
+ // buildAccountModelHeader 构造生成会话的模型扩展头 protobuf，企业非 Ultra 账号将企业层级写入第 12 槽，其余将账号层级写入第 11 槽
+ func buildAccountModelHeader(features []int, model Model, language string, chatMode any, tier int, enterpriseTier int, thinkingLevel ThinkingLevel, clientID string, buildLabel string, timing []any) []byte {
++	return encodeJSPB(accountModelHeaderValues(features, model, language, chatMode, tier, enterpriseTier, thinkingLevel, clientID, buildLabel, timing))
++}
++
++// accountModelHeaderValues 返回生成模型扩展头的 JSPB 数组，会话通道编码为 protobuf，经典 StreamGenerate 通道编码为 JSON
++func accountModelHeaderValues(features []int, model Model, language string, chatMode any, tier int, enterpriseTier int, thinkingLevel ThinkingLevel, clientID string, buildLabel string, timing []any) []any {
+ 	var tierSlot, enterpriseSlot, levelSlot any
+ 	if enterpriseTier != 0 && tier != 3 && tier != 6 {
+ 		enterpriseSlot = enterpriseTier
+@@ -73,11 +78,11 @@ func buildAccountModelHeader(features []int, model Model, language string, chatM
+ 	if thinkingLevel != 0 {
+ 		levelSlot = int(thinkingLevel)
+ 	}
+-	return encodeJSPB(withVariantAndTimezone([]any{
++	return withVariantAndTimezone([]any{
+ 		1, nil, nil, nil, model.Hash, nil, language, chatMode,
+ 		features, nil, nil, tierSlot, enterpriseSlot, nil, model.Mode, levelSlot, clientID,
+ 		[]string{buildLabel}, nil, timing,
+-	}, model.Variant))
++	}, model.Variant)
+ }
+ 
+ // Tier 返回当前账号的套餐名称，优先取用量接口，其次取模型目录 otAQ7b 推导出的层级；访客会话为空

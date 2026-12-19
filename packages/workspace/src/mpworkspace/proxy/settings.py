@@ -11,13 +11,11 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from mpcore.credentials import SecretRef
+from mpworkspace.proxy.admin_session import AISTUDIO_ADMIN, GEMINI_WEB_ADMIN, WebAdminProfile
 
 CPA_ADMIN_PREFIX = "/v0/management"
 BIFROST_ADMIN_PREFIX = "/api"
 BIFROST_TOKEN_HEADER = "X-Bifrost-Setup-Token"
-A2A_DEFAULT_USERNAME = "admin"
-A2A_ENV_USERNAME_KEY = "ADMIN_USERNAME"
-A2A_ENV_PASSWORD_KEY = "ADMIN_PASSWORD"
 PROXY_LOG_ENV = "WORKSPACE_PROXY_LOG"
 _SETTINGS_BUNDLE = "control-panel"
 _SETTINGS_KEY = "proxies"
@@ -33,6 +31,9 @@ class SubPortProxySpec(BaseModel):
     upstream_url: str = Field(min_length=1)
     embed_only: bool = False
     serve_offset: int = Field(default=3, ge=1, le=1000)
+    admin_profile: WebAdminProfile | None = None
+    admin_label: str = ""
+    transient: bool = False
     header_inject_secret_ref: SecretRef | None = None
     header_inject_name: str = "Authorization"
     header_inject_prefix: str = "Bearer "
@@ -60,38 +61,44 @@ def default_subport_specs(
 ) -> tuple[SubPortProxySpec, ...]:
     """Return canonical sub-port reverse proxy specs with verified port and serve offsets.
 
-    Port offsets match the browser's ``proxyBase(offset)`` arithmetic (main port + offset);
-    each serve entrance sits at proxy port + 3.
+    Port offsets match the browser's ``proxyBase(offset)`` arithmetic. Serve offsets
+    give each TLS mapping a separate loopback listener without port collisions.
     """
     overrides = {k.strip().lower(): v for k, v in (upstream_overrides or {}).items()}
-    base_specs = (
-        ("bifrost", 1, "http://127.0.0.1:19000", False, 4),
-        ("cpa", 2, "http://127.0.0.1:8317", True, 5),
-        ("code", 6, "http://127.0.0.1:19100", False, 9),
-        ("a2a", 7, "http://127.0.0.1:2048", True, 10),
-    )
     return tuple(
         SubPortProxySpec(
-            name=name,
-            port_offset=port_offset,
-            upstream_url=overrides.get(name, default_url),
-            embed_only=embed_only,
-            serve_offset=serve_offset,
+            name=name, port_offset=offset, upstream_url=overrides.get(name, url), serve_offset=serve,
+            **options,
         )
-        for name, port_offset, default_url, embed_only, serve_offset in base_specs
+        for name, offset, url, serve, options in (
+            ("bifrost", 1, "http://127.0.0.1:19000", 4, {}),
+            ("cpa", 2, "http://127.0.0.1:8317", 5, {"embed_only": True}),
+            ("code", 6, "http://127.0.0.1:19100", 9, {}),
+            ("a2a", 7, "http://127.0.0.1:2048", 10,
+             {"embed_only": True, "admin_profile": AISTUDIO_ADMIN, "admin_label": "AI Studio"}),
+            ("gw", 8, "http://127.0.0.1:8007", 11,
+             {"embed_only": True, "admin_profile": GEMINI_WEB_ADMIN, "admin_label": "Gemini Web"}),
+            ("gwlogin", 12, "http://127.0.0.1:12048", 13,
+             {"embed_only": True, "admin_profile": AISTUDIO_ADMIN, "admin_label": "Gemini Web login helper",
+              "transient": True}),
+        )
     )
+
+
+class AdminSessionCredentials(BaseModel):
+    """Optional credential references for an upstream admin session."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    username: SecretRef | None = None
+    password: SecretRef | None = None
 
 
 class SubPortSettings(BaseModel):
-    """Operator settings for the sub-port proxies (``bundle_settings["control-panel"]["proxies"]``).
+    """Operator settings for ``bundle_settings["control-panel"]["proxies"]``.
 
-    Secrets are SecretRef declarations only; values are resolved per request through
-    ``CredentialBroker``. An absent or empty secret disables the matching injection.
-    ``a2a_env_file`` names the AIStudio2API dotenv file (``ADMIN_USERNAME``/``ADMIN_PASSWORD``)
-    used when the explicit a2a SecretRefs are not declared. ``request_timeout_s`` bounds every
-    proxied exchange except the a2a event stream (``a2a_stream_max_seconds``). ``proxy_log``
-    overrides the ``WORKSPACE_PROXY_LOG`` diagnostics mode. ``legacy_code_owner_file`` is the
-    previous release's code-owner snapshot, imported once when the current state file is absent.
+    Credentials are SecretRef declarations resolved at runtime. Admin event streams use
+    a separate lifetime cap instead of the regular request timeout.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
@@ -99,25 +106,24 @@ class SubPortSettings(BaseModel):
     cpa_management_key: SecretRef | None = None
     cpa_auto_login: bool = True
     bifrost_setup_token: SecretRef | None = None
-    a2a_admin_username: SecretRef | None = None
-    a2a_admin_password: SecretRef | None = None
-    a2a_env_file: str | None = Field(default=None, min_length=1)
-    a2a_stream_max_seconds: float = Field(default=300.0, gt=0, le=3600, allow_inf_nan=False)
+    admin_sessions: Mapping[str, AdminSessionCredentials] = Field(default_factory=dict)
+    admin_stream_max_seconds: float = Field(default=300.0, gt=0, le=3600, allow_inf_nan=False)
     request_timeout_s: float = Field(default=60.0, gt=0, le=3600, allow_inf_nan=False)
     proxy_log: Literal["off", "key", "all"] | None = None
     legacy_code_owner_file: str | None = Field(default=None, min_length=1)
 
-    def a2a_credential_refs(self) -> tuple[SecretRef | None, SecretRef | None]:
-        """Return the (username, password) refs: explicit declarations first, else the a2a dotenv file."""
-        username, password = self.a2a_admin_username, self.a2a_admin_password
-        if self.a2a_env_file is not None:
-            if password is None:
-                password = SecretRef(name="a2a-admin-password", source="dotenv_key",
-                                     location=self.a2a_env_file, key=A2A_ENV_PASSWORD_KEY)
-            if username is None:
-                username = SecretRef(name="a2a-admin-username", source="dotenv_key",
-                                     location=self.a2a_env_file, key=A2A_ENV_USERNAME_KEY)
-        return username, password
+    @field_validator("admin_sessions")
+    @classmethod
+    def _validate_admin_sessions(cls, value: Mapping[str, AdminSessionCredentials]) -> Mapping[str, AdminSessionCredentials]:
+        allowed = {spec.name for spec in default_subport_specs() if spec.admin_profile is not None}
+        if value.keys() - allowed:
+            raise ValueError("admin_sessions keys must name configured admin proxies: " + ", ".join(sorted(allowed)))
+        return value
+
+    def admin_credential_refs(self, name: str) -> tuple[SecretRef | None, SecretRef | None]:
+        """Return the named proxy's username/password references, without reading them."""
+        credentials = self.admin_sessions.get(name)
+        return (credentials.username, credentials.password) if credentials else (None, None)
 
     def proxy_log_mode(self, env: Mapping[str, str] | None = None) -> str:
         """Return the diagnostics mode: the setting, else ``WORKSPACE_PROXY_LOG`` (unset=off, all, other=key)."""
@@ -129,16 +135,17 @@ class SubPortSettings(BaseModel):
         return "all" if raw == "all" else "key"
 
 
-def missing_secret_warnings(spec_name: str, settings: SubPortSettings, broker: Any) -> tuple[str, ...]:
+def missing_secret_warnings(spec: SubPortProxySpec, settings: SubPortSettings, broker: Any) -> tuple[str, ...]:
     """Describe each server-held secret this proxy needs that is undeclared, absent, or unreadable."""
+    spec_name = spec.name
     wanted: list[tuple[str, SecretRef | None, str]] = []
     if spec_name == "cpa":
         wanted.append(("CPA management key", settings.cpa_management_key, "cpa_management_key"))
     elif spec_name == "bifrost":
         wanted.append(("Bifrost setup token", settings.bifrost_setup_token, "bifrost_setup_token"))
-    elif spec_name == "a2a":
-        wanted.append(("AIStudio2API admin password", settings.a2a_credential_refs()[1],
-                       "a2a_admin_password or a2a_env_file"))
+    elif spec.admin_profile is not None and not spec.transient:
+        wanted.append((f"{spec.admin_label or spec_name} admin password", settings.admin_credential_refs(spec_name)[1],
+                       f"admin_sessions.{spec_name}.password"))
     out: list[str] = []
     for label, ref, key in wanted:
         if ref is None:

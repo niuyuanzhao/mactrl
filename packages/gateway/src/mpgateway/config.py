@@ -37,7 +37,8 @@ NATIVE_CLAUDE_SOURCES = frozenset({"claude", "claude-api"})
 LEGACY_PROVIDERS = ("anthropic", "gemini", "openai")
 DIRECT_PREFIX_PROVIDER = {
     "antigravity": "gemini", "claude": "anthropic", "claude-api": "anthropic", "aistudio": "anthropic",
-    "vertex-api": "anthropic", "codex": "openai", "openai-api": "openai", "opencode": "openai",
+    "gemini-web": "anthropic", "vertex-api": "anthropic", "codex": "openai", "openai-api": "openai",
+    "opencode": "openai",
 }
 _SUFFIX_RE = re.compile(r"\(([^()]*)\)\s*$")
 _SUFFIX_STRIP_RE = re.compile(r"\([^()]*\)\s*$")

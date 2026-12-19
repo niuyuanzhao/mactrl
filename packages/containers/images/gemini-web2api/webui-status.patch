@@ -1,0 +1,139 @@
+diff --git a/internal/app/router.go b/internal/app/router.go
+index 27ee77a..ea45467 100644
+--- a/internal/app/router.go
++++ b/internal/app/router.go
+@@ -136,6 +136,9 @@ func NewRouter(deps Deps) *gin.Engine {
+ 		case strings.HasPrefix(path, "/api/"):
+ 			admin.NotFound(c)
+ 		default:
++			// gin 进入 NoRoute 前已把状态记为 404，webui 解压 gzip 产物或回答 HEAD 时不显式写状态，会沿用 404；
++			// 复位为 200 后缺失的 assets、不允许的方法仍由 webui 自己写 404、405
++			c.Status(http.StatusOK)
+ 			webuiHandler.ServeHTTP(c.Writer, c.Request)
+ 		}
+ 	})
+diff --git a/internal/app/webui_status_test.go b/internal/app/webui_status_test.go
+new file mode 100644
+index 0000000..d99267d
+--- /dev/null
++++ b/internal/app/webui_status_test.go
+@@ -0,0 +1,119 @@
++package app
++
++import (
++	"bytes"
++	"compress/gzip"
++	"io"
++	"io/fs"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/Mag1cFall/Gemini-Web2API/internal/balancer"
++	"github.com/Mag1cFall/Gemini-Web2API/internal/requestdb"
++)
++
++// webuiDist 是 internal/webui 内嵌的前端构建目录，测试按其中实际存在的文件发请求
++const webuiDist = "../webui/dist"
++
++// builtWebUIFiles 返回内嵌构建目录中入口页以外的文件（相对路径），构建只留 gzip 产物时文件名带 .gz
++func builtWebUIFiles(t *testing.T) []string {
++	t.Helper()
++	var files []string
++	err := fs.WalkDir(os.DirFS(webuiDist), ".", func(name string, entry fs.DirEntry, err error) error {
++		if err != nil || entry.IsDir() || name == "index.html" {
++			return err
++		}
++		files = append(files, name)
++		return nil
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	for _, name := range files {
++		if strings.HasPrefix(name, "assets/") {
++			return files
++		}
++	}
++	t.Fatalf("%s 下没有 assets/ 构建产物：先构建前端，或放入占位资源（如 assets/index-fixture.js.gz）", webuiDist)
++	return nil
++}
++
++func serveRouter(t *testing.T, handler http.Handler, method, target string, header http.Header) *httptest.ResponseRecorder {
++	t.Helper()
++	request := httptest.NewRequest(method, target, nil)
++	for key, values := range header {
++		request.Header[key] = values
++	}
++	recorder := httptest.NewRecorder()
++	handler.ServeHTTP(recorder, request)
++	return recorder
++}
++
++// TestWebUIStatusThroughNoRoute 验证管理端经 NoRoute 交给 webui 时的状态码：gin 进入 NoRoute 前已把状态记为 404，
++// 已构建的资源（含只留 gzip 产物、需解压返回与 HEAD 的情形）必须 200 带完整正文，缺失的 assets 仍 404，页面路径回落入口页 200，
++// /api 与 /v1 的未知路径仍按各自格式 404
++func TestWebUIStatusThroughNoRoute(t *testing.T) {
++	store, err := requestdb.Open(filepath.Join(t.TempDir(), "requests.db"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = store.Close() })
++	router := NewRouter(Deps{Pool: balancer.NewAccountPool(time.Minute, time.Minute), Store: store, APIKey: func() string { return "" }})
++
++	for _, name := range builtWebUIFiles(t) {
++		raw, err := os.ReadFile(webuiDist + "/" + name)
++		if err != nil {
++			t.Fatal(err)
++		}
++		target := "/" + strings.TrimSuffix(name, ".gz")
++		plain := raw
++		if strings.HasSuffix(name, ".gz") {
++			reader, err := gzip.NewReader(bytes.NewReader(raw))
++			if err != nil {
++				t.Fatal(err)
++			}
++			if plain, err = io.ReadAll(reader); err != nil {
++				t.Fatal(err)
++			}
++		}
++		for _, accept := range []string{"", "gzip"} {
++			header := http.Header{}
++			want := plain
++			if accept != "" {
++				header.Set("Accept-Encoding", accept)
++				want = raw
++			}
++			got := serveRouter(t, router, http.MethodGet, target, header)
++			if got.Code != http.StatusOK || len(want) == 0 || !bytes.Equal(got.Body.Bytes(), want) {
++				t.Errorf("GET %s (Accept-Encoding %q) = %d with %d bytes, want 200 with the %d built bytes", target, accept, got.Code, got.Body.Len(), len(want))
++			}
++			if head := serveRouter(t, router, http.MethodHead, target, header); head.Code != http.StatusOK || head.Body.Len() != 0 {
++				t.Errorf("HEAD %s (Accept-Encoding %q) = %d with %d bytes, want 200 without body", target, accept, head.Code, head.Body.Len())
++			}
++		}
++	}
++
++	if got := serveRouter(t, router, http.MethodGet, "/assets/index-missing.js", nil); got.Code != http.StatusNotFound || strings.Contains(got.Body.String(), "<") {
++		t.Errorf("missing asset = %d %q, want a plain 404", got.Code, got.Body.String())
++	}
++	for _, page := range []string{"/", "/accounts", "/settings/models"} {
++		got := serveRouter(t, router, http.MethodGet, page, nil)
++		if got.Code != http.StatusOK || !strings.HasPrefix(got.Header().Get("Content-Type"), "text/html") || got.Body.Len() == 0 {
++			t.Errorf("SPA page %s = %d %q with %d bytes, want the 200 index page", page, got.Code, got.Header().Get("Content-Type"), got.Body.Len())
++		}
++	}
++	if got := serveRouter(t, router, http.MethodPost, "/accounts", nil); got.Code != http.StatusMethodNotAllowed {
++		t.Errorf("POST to SPA page = %d, want 405", got.Code)
++	}
++	if got := serveRouter(t, router, http.MethodGet, "/api/xxx", nil); got.Code != http.StatusNotFound {
++		t.Errorf("unknown /api path = %d %q, want 404", got.Code, got.Body.String())
++	}
++	if got := serveRouter(t, router, http.MethodGet, "/v1/xxx", nil); got.Code != http.StatusNotFound || !strings.Contains(got.Body.String(), "unknown_url") {
++		t.Errorf("unknown /v1 path = %d %q, want the OpenAI 404", got.Code, got.Body.String())
++	}
++}

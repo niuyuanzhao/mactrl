@@ -943,6 +943,10 @@ test('service frames: iframe created on first visit, runtime proxy URLs, unload 
   assert.match(frames.frame.getAttribute('src'), /^https:\/\/host\.example:8855\/management\.html\?_=\d+$/);
   frames.show('a2a');
   assert.equal(frames.frame.getAttribute('src'), 'https://host.example:8860/');
+  frames.show('gw');
+  assert.equal(frames.frame.getAttribute('src'), 'https://host.example:8861/');
+  frames.show('gwlogin');
+  assert.equal(frames.frame.getAttribute('src'), 'https://host.example:8865/');
   frames.hide();
   assert.equal(frames.frame.getAttribute('src'), null);
   assert.equal(frames.frame.hidden, true);
@@ -1144,7 +1148,9 @@ test('touch code layer invalidates a pending handover after reopening, even if c
 
 // ── Shell: mountControlPanel ─────────────────────────────────────────────
 
-function cpShellHarness({ onClose, coarse = false, onSuspendUnderlying, onResumeUnderlying } = {}) {
+function cpShellHarness({
+  onClose, coarse = false, onSuspendUnderlying, onResumeUnderlying, routes = {}, origin = 'https://host.example:8853',
+} = {}) {
   const h = cpHarness({
     'GET /api/ucp/routes': { body: cpRoutesDoc() },
     'GET /api/cpa/overrides': { body: null },
@@ -1152,7 +1158,8 @@ function cpShellHarness({ onClose, coarse = false, onSuspendUnderlying, onResume
     'GET /api/hosts/stats': { body: { hosts: [] } },
     'GET /api/vpnbox/status': { body: { tunnels: [] } },
     'GET /api/colab/status': { body: {} },
-  }, { origin: 'https://host.example:8853' });
+    ...routes,
+  }, { origin });
   if (coarse) h.win.matchMedia = () => ({ matches: true });
   const container = h.doc.createElement('section');
   h.doc.body.appendChild(container);
@@ -1257,6 +1264,181 @@ test('mountControlPanel: host sampling polls only while the hosts tab is open an
   h.panel.dispose();
 });
 
+const BRIDGES_PATH = '/api/web-bridges';
+const BRIDGE_LOGIN = `${BRIDGES_PATH}/gw/login`;
+const BRIDGE_CANCEL = `${BRIDGE_LOGIN}/cancel`;
+
+function cpBridgeReply(login, accounts = []) {
+  return { body: { bridges: [{ id: 'a2a', login_supported: false }, {
+    id: 'gw', label: 'Gemini Web', reachable: true, error: null, accounts, login_supported: true, login,
+  }] } };
+}
+
+test('Gemini Web tab shows account badges and polls only when the tab and document are visible', async () => {
+  const h = cpShellHarness({ origin: 'https://host.example:8850', routes: {
+    [`GET ${BRIDGES_PATH}`]: cpBridgeReply({ state: 'idle' }, [
+      { id: 'fake-1', label: 'Ready account', state: 'ready', needs_login: false },
+      { id: 'fake-2', label: 'Expired account', state: 'ready', needs_login: true, detail: 'Session has expired' },
+      { id: 'fake-3', label: 'Cooling account', state: 'cooldown', needs_login: false },
+    ]),
+  } });
+  const count = () => h.calls.filter((c) => c.url === BRIDGES_PATH).length;
+  h.panel.show('gw');
+  assert.equal(count(), 0);
+  h.panel.activate();
+  await cpSettle();
+  const tabs = cpByClass(h.container, 'cp-tabstrip')[0].children;
+  assert.equal(tabs.findIndex((tab) => tab.dataset.v === 'gw'), tabs.findIndex((tab) => tab.dataset.v === 'a2a') + 1);
+  assert.equal(h.panel.frames.frame.getAttribute('src'), 'https://host.example:8858/');
+  const strip = cpByClass(h.container, 'cp-web-bridge')[0];
+  assert.equal(strip.hidden, false);
+  assert.deepEqual(strip.parentNode.children, [strip, h.panel.frames.frame]);
+  const badges = cpByClass(strip, 'cp-bridge-badge');
+  assert.deepEqual(badges.map((node) => node.textContent), ['Ready account · 就绪', 'Expired account · 需重新登录', 'Cooling account · 冷却中']);
+  assert.deepEqual(badges.map((node) => ['ok', 'warn', 'half'].find((c) => node.classList.contains(c))), ['ok', 'warn', 'half']);
+  assert.match(badges[1].title, /Session has expired/);
+  assert.equal(cpButton(strip, '用 Camoufox 重新登录').disabled, false);
+  assert.equal(count(), 1);
+
+  let finish;
+  h.routes[`GET ${BRIDGES_PATH}`] = () => new Promise((resolve) => { finish = resolve; });
+  h.timers.advance(15_000);
+  await cpSettle();
+  assert.equal(count(), 2);
+  const pending = h.calls.at(-1).init.signal;
+  h.doc.visibilityState = 'hidden';
+  h.doc.dispatch('visibilitychange');
+  assert.equal(pending.aborted, true);
+  finish(cpBridgeReply({ state: 'running', phase: 'waiting_login', url_hint: 'gwlogin' }));
+  h.timers.advance(60_000);
+  await cpSettle();
+  assert.equal(count(), 2);
+  assert.equal(h.panel.frames.frame.getAttribute('src'), 'https://host.example:8858/', 'aborted response cannot switch iframe');
+
+  h.routes[`GET ${BRIDGES_PATH}`] = { status: 503, body: { error: 'bridge_unavailable', detail: 'Probe failed' } };
+  const last = h.calls.length;
+  h.doc.visibilityState = 'visible';
+  h.doc.dispatch('visibilitychange');
+  await cpSettle();
+  assert.equal(count(), 3);
+  assert.match(cpByClass(strip, 'cp-bridge-badge')[0].textContent, /Probe failed/);
+  assert.equal(h.calls[last].init.signal.aborted, false);
+  assert.equal(cpButton(strip, '用 Camoufox 重新登录').disabled, false, 'actions survive a failed refresh');
+  h.panel.show('a2a');
+  assert.equal(strip.hidden, true);
+  h.timers.advance(60_000);
+  await cpSettle();
+  assert.equal(count(), 3);
+  h.panel.dispose();
+  assert.equal(h.timers.pendingCount, 0);
+});
+
+test('Gemini Web status allows a slow probe and reopens from its cached controls without the helper frame', async () => {
+  let finish = null;
+  let reply = cpBridgeReply({ state: 'running', phase: 'waiting_login', url_hint: 'gwlogin', message: 'cached' });
+  const h = cpShellHarness({ origin: 'http://host.example:18850', routes: {
+    [`GET ${BRIDGES_PATH}`]: () => (finish ? new Promise((resolve) => { finish = resolve; }) : reply),
+  } });
+  h.panel.activate();
+  cpButton(h.container, 'Gemini Web').click();
+  await cpSettle();
+  assert.equal(h.panel.frames.frame.getAttribute('src'), 'http://host.example:18862/');
+  cpButton(h.container, 'AI Studio').click();
+  finish = () => {};
+  cpButton(h.container, 'Gemini Web').click();
+  await cpSettle();
+  const pending = h.calls.at(-1).init.signal;
+  const strip = cpByClass(h.container, 'cp-web-bridge')[0];
+  assert.equal(h.panel.frames.frame.getAttribute('src'), 'http://host.example:18858/', 'cached helper hints never route the iframe');
+  assert.equal(cpButton(strip, '取消登录').hidden, false);
+  assert.equal(cpByClass(strip, 'cp-bridge-hint')[0].hidden, true);
+  h.timers.advance(15_000);
+  await cpSettle();
+  assert.equal(pending.aborted, false, 'the backend probe budget exceeds the old default timeout');
+  h.timers.advance(5_000);
+  await cpSettle();
+  assert.equal(pending.aborted, true);
+  h.panel.dispose();
+});
+
+test('Gemini Web starts login, follows only a valid helper hint, and offers cancel retry', async () => {
+  let login = { state: 'idle' };
+  let failCancel = true;
+  const h = cpShellHarness({ origin: 'http://host.example:18850', routes: {
+    [`GET ${BRIDGES_PATH}`]: () => cpBridgeReply(login),
+    [`POST ${BRIDGE_LOGIN}`]: () => {
+      login = { state: 'running', phase: 'starting', message: '正在打开 Camoufox' };
+      return { status: 202, body: { login } };
+    },
+    [`POST ${BRIDGE_CANCEL}`]: () => {
+      login = { state: 'failed', message: failCancel ? '清理失败，可以重试' : '已取消', cleanup_pending: failCancel };
+      return { status: failCancel ? 503 : 200, body: { login, ...(failCancel ? { error: 'login_cancel_failed' } : {}) } };
+    },
+  } });
+  h.panel.activate();
+  cpButton(h.container, 'Gemini Web').click();
+  await cpSettle();
+  const start = cpButton(h.container, '用 Camoufox 重新登录');
+  const cancel = cpButton(h.container, '取消登录');
+  const status = cpByClass(h.container, 'cp-bridge-job')[0];
+  const hint = cpByClass(h.container, 'cp-bridge-hint')[0];
+  const frame = h.panel.frames.frame;
+  const expectGw = () => assert.equal(frame.getAttribute('src'), 'http://host.example:18858/');
+  const advance = async (ms = 2_000) => { h.timers.advance(ms); await cpSettle(); };
+
+  start.click();
+  start.click();
+  await cpSettle();
+  assert.equal(h.calls.filter((c) => c.method === 'POST' && c.url === BRIDGE_LOGIN).length, 1);
+  assert.equal(start.hidden, true);
+  assert.equal(cancel.hidden, false);
+  assert.match(status.textContent, /正在启动登录助手.*正在打开 Camoufox/);
+  expectGw();
+
+  login = { state: 'running', phase: 'helper_ready', message: '助手正在等候', url_hint: 'untrusted' };
+  await advance();
+  expectGw();
+  assert.equal(hint.hidden, true);
+  login = { ...login, url_hint: 'gwlogin' };
+  await advance();
+  assert.equal(frame.getAttribute('src'), 'http://host.example:18862/');
+  assert.match(status.textContent, /登录助手已就绪.*助手正在等候/);
+  assert.match(hint.textContent, /「账号」→「添加账号」→「浏览器登录」/);
+  assert.equal(hint.hidden, false);
+  login = { ...login, phase: 'waiting_login', message: '在助手中登录' };
+  await advance();
+  assert.equal(h.panel.frames.frame, frame);
+  assert.equal(frame.getAttribute('src'), 'http://host.example:18862/');
+  assert.match(status.textContent, /等待登录.*在助手中登录/);
+  login = { state: 'running', phase: 'importing', message: '正在读取新会话' };
+  await advance();
+  expectGw();
+  assert.equal(hint.hidden, true);
+  assert.match(status.textContent, /正在导入会话.*正在读取新会话/);
+
+  cancel.click();
+  await cpSettle();
+  assert.equal(cancel.hidden, false, 'failed cleanup keeps retry available even after the job ends');
+  assert.equal(start.hidden, true);
+  assert.match(status.textContent, /清理未完成.*清理失败，可以重试/);
+  cpButton(h.container, 'AI Studio').click();
+  cpButton(h.container, 'Gemini Web').click();
+  await cpSettle();
+  assert.equal(cancel.hidden, false, 'a new view gets the typed cleanup state from GET');
+  assert.equal(start.hidden, true);
+  assert.match(status.textContent, /清理未完成/);
+  assert.equal(status.classList.contains('warn'), true);
+  expectGw();
+  failCancel = false;
+  cancel.click();
+  await cpSettle();
+  assert.equal(h.calls.filter((c) => c.method === 'POST' && c.url === BRIDGE_CANCEL).length, 2);
+  assert.equal(cancel.hidden, true);
+  assert.equal(start.hidden, false);
+  assert.match(status.textContent, /已取消/);
+  h.panel.dispose();
+});
+
 test('mountControlPanel: overlay close buttons and Escape call onClose; Escape closes the code layer first', () => {
   let closed = 0;
   const h = cpShellHarness({ onClose: () => { closed++; } });
@@ -1270,7 +1452,7 @@ test('mountControlPanel: overlay close buttons and Escape call onClose; Escape c
   assert.equal(bar.children[bar.children.length - 2].classList.contains('cp-reload'), true, 'reload button pinned on right');
   assert.equal(bar.children[bar.children.length - 1].classList.contains('svcx'), true, 'right close button pinned last');
   const tabs = findAll(strip, (n) => n.getAttribute?.('role') === 'tab').map((n) => n.textContent);
-  assert.deepEqual(tabs, ['Bifrost', 'CPAMC', 'AI Studio', '模型', 'UCP 性能', '策略', '主机', 'Claude']);
+  assert.deepEqual(tabs, ['Bifrost', 'CPAMC', 'AI Studio', 'Gemini Web', '模型', 'UCP 性能', '策略', '主机', 'Claude']);
   h.panel.code.open();
   assert.equal(h.panel.code.isOpen, true);
   h.doc.dispatch('keydown', { key: 'Escape' });

@@ -30,6 +30,7 @@ from mpworkspace.proxy import (
     SubPortSettings,
     close_subport_proxy_app,
     create_subport_proxy_app,
+    default_subport_specs,
     frame_ancestors_policy,
     load_subport_settings,
     migrate_legacy_owner_file,
@@ -38,7 +39,8 @@ from mpworkspace.proxy import (
     start_subport_proxies,
 )
 from mpworkspace.proxy import assets, handlers, inject
-from mpworkspace.proxy.gate import login_redirect_url, trusted_origins
+from mpworkspace.proxy.admin_session import AISTUDIO_ADMIN, GEMINI_WEB_ADMIN, WebAdminProfile, needs_relogin
+from mpworkspace.proxy.gate import _host_allowed, login_redirect_url, trusted_origins
 
 _ORIGIN = "https://workspace.example.invalid:8850"
 _TIMEOUT = 5.0
@@ -46,7 +48,7 @@ _IFRAME_NAV = {"Sec-Fetch-Site": "same-site", "Sec-Fetch-Mode": "navigate", "Sec
 _SUBRESOURCE = {"Sec-Fetch-Site": "same-origin", "Sec-Fetch-Mode": "cors", "Sec-Fetch-Dest": "empty"}
 _CPA_KEY = "cpa-management-test-key"
 _BIFROST_TOKEN = "bifrost-setup-test-token"
-_A2A_PASSWORD = "a2a-admin-test-password"
+_ADMIN_PASSWORD = "fake-admin-password"
 _HTML = b"<!doctype html><html><head><title>svc</title></head><body><p>panel</p></body></html>"
 _JS = b"console.log('asset');\n"
 _WORKBENCH = (
@@ -174,11 +176,8 @@ async def _serve(app: web.Application, closer: Any = None):
 
 @asynccontextmanager
 async def _proxy_stack(config: WorkspaceConfig, name: str, upstream_app: web.Application, **kwargs: Any):
-    offsets = {"bifrost": (1, False), "cpa": (2, True), "code": (6, False), "a2a": (7, True)}
-    offset, embed = offsets[name]
     async with _serve(upstream_app) as (_, up_base, _):
-        spec = SubPortProxySpec(name=name, port_offset=offset, upstream_url=up_base, embed_only=embed,
-                                serve_offset=offset + 3)
+        spec = next(spec for spec in default_subport_specs({name: up_base}) if spec.name == name)
         app = create_subport_proxy_app(config, spec, main_origin=_ORIGIN, auth=SessionAuth(config), **kwargs)
         async with _serve(app, closer=close_subport_proxy_app) as (client, base, ws_base):
             yield client, base, ws_base, app
@@ -202,9 +201,21 @@ def test_settings_schema_forbids_extras_and_reads_bundle_settings(tmp_path: Path
                              "cpa_auto_login": False})
     settings = load_subport_settings(cfg)
     assert settings.cpa_management_key is not None and settings.cpa_management_key.name == "cpa-key"
-    assert settings.cpa_auto_login is False and settings.a2a_stream_max_seconds == 300.0
+    assert settings.cpa_auto_login is False and settings.admin_stream_max_seconds == 300.0
     assert _CPA_KEY not in settings.model_dump_json()
     assert load_subport_settings(_config(tmp_path)) == SubPortSettings()
+    assert settings.admin_credential_refs("unknown") == (None, None)
+    fake_ref = _dotenv_ref(tmp_path / "absent.env", "gw-password", "ADMIN_PASSWORD")
+    creds = SubPortSettings.model_validate({"admin_sessions": {"gw": {"password": fake_ref}}})
+    username, password = creds.admin_credential_refs("gw")
+    assert username is None and password is not None and password.name == "gw-password"
+    assert creds.admin_credential_refs("a2a") == (None, None)
+    for bad in ({"admin_sessions": {"unknown": {}}}, {"admin_sessions": {"cpa": {}}},
+                {"admin_sessions": {"gw": {"password": "plain"}}},
+                {"admin_sessions": {"gw": {"env_file": "old"}}}, {"a2a_env_file": "old"},
+                {"a2a_admin_password": fake_ref}, {"admin_stream_max_seconds": 0}):
+        with pytest.raises(ValueError):
+            SubPortSettings.model_validate(bad)
     with pytest.raises(ValueError):
         load_subport_settings(_config(tmp_path, {"cpa_management_key_literal": "x"}))
     with pytest.raises(ValueError):
@@ -430,7 +441,7 @@ def test_bifrost_injection_needs_no_build_pin_and_only_touches_bifrost_html() ->
     page = b"<html><head></head><body></body></html>"
     for status, ctype, encoding in ((404, "text/html", None), (200, "text/html", "gzip"), (200, "application/json", None)):
         assert assets.BIFROST_REFRESH_TOKEN not in inject.rewrite_body(req, status, ctype, encoding, page).body
-    for name in ("cpa", "a2a", "code"):
+    for name in ("cpa", "a2a", "gw", "gwlogin", "code"):
         other = inject.RewriteRequest(name=name, method="GET", path="/", uri="/")
         body = inject.rewrite_body(other, 200, "text/html", None, page).body
         assert assets.BIFROST_REFRESH_TOKEN not in body and b"ws-narrow-fix" not in body
@@ -479,7 +490,7 @@ def test_code_injection_idempotent_and_never_on_other_proxies(tmp_path: Path) ->
             assert up.ws[-1]["query"] == "reconnectionToken=r"
             assert "origin" not in up.ws[-1]["headers"]
 
-        for name in ("bifrost", "cpa", "a2a"):
+        for name in ("bifrost", "cpa", "a2a", "gw", "gwlogin"):
             other = _Upstream()
             async with _proxy_stack(config, name, other.app()) as (client, base, _, _):
                 resp = await _get(client, base + "/workbench", _cookie(config),
@@ -553,13 +564,14 @@ def test_code_owner_legacy_protocol_handover_snapshot_and_long_poll(tmp_path: Pa
     asyncio.run(run())
 
 
-# --- AIStudio2API ------------------------------------------------------------------------------------
+# --- Profile-driven admin proxies ------------------------------------------------------------------
 
 
-class _A2AUpstream:
-    """Fake AIStudio2API admin plane with login, revocation, SSE events, and a login-view socket."""
+class _AdminUpstream:
+    """Fake admin plane with login, revocation, SSE events, and a login-view socket."""
 
-    def __init__(self) -> None:
+    def __init__(self, cookie_name: str) -> None:
+        self.cookie_name = cookie_name
         self.logins: list[dict[str, Any]] = []
         self.valid: set[str] = set()
         self.reject_all = False
@@ -571,7 +583,7 @@ class _A2AUpstream:
         state = self
 
         def authed(handler: web.RequestHandler) -> bool:
-            tok = handler.get_cookie("aistudio_admin")
+            tok = handler.get_cookie(state.cookie_name)
             return not state.reject_all and tok in state.valid
 
         class Login(web.RequestHandler):
@@ -580,12 +592,12 @@ class _A2AUpstream:
                 state.logins.append({"headers": {k.lower(): v for k, v in self.request.headers.get_all()},
                                      "body": self.request.body})
                 body = json.loads(self.request.body)
-                if body.get("password") != _A2A_PASSWORD:
+                if body.get("password") != _ADMIN_PASSWORD:
                     self.set_status(401)
                     return
                 tok = f"tok{len(state.logins)}"
                 state.valid = {tok}
-                self.add_header("Set-Cookie", f"aistudio_admin={tok}; Path=/; HttpOnly")
+                self.add_header("Set-Cookie", f"{state.cookie_name}={tok}; Path=/; HttpOnly")
                 self.write({"ok": True})
 
         class Api(web.RequestHandler):
@@ -597,7 +609,13 @@ class _A2AUpstream:
                                    "headers": {k.lower(): v for k, v in self.request.headers.get_all()}})
                 if self.request.path == "/api/auth/session":
                     self.set_header("Content-Type", "application/json")
-                    self.write(b'{"authenticated":true}' if authed(self) else b'{"authenticated":false}')
+                    self.write(b'{"authenticated":true}' if authed(self) else b'{"authenticated": false}')
+                    return
+                if self.request.path == "/api/stalled-html":
+                    self.set_header("Content-Type", "text/html")
+                    self.write(b"<!doctype html><html><head>")
+                    await self.flush()
+                    await state.events_release.wait()
                     return
                 if self.request.path == "/api/events":
                     if not authed(self):
@@ -618,8 +636,8 @@ class _A2AUpstream:
                     self.set_status(401)
                     self.write({"error": "admin_login_required"})
                     return
-                self.add_header("Set-Cookie", "aistudio_admin=rotated; Path=/")
-                self.add_header("Set-Cookie", "theme=dark; Path=/")
+                self.add_header("Set-Cookie", f"{state.cookie_name}=rotated; Path=/")
+                self.add_header("Set-Cookie", f"theme={state.cookie_name}; Path=/")
                 self.write({"accounts": []})
 
             post = get
@@ -640,21 +658,29 @@ class _A2AUpstream:
         ])
 
 
-def _a2a_config(tmp_path: Path, **extra: Any) -> WorkspaceConfig:
-    env = _secret_file(tmp_path, "a2a.env", f'ADMIN_USERNAME=operator\nADMIN_PASSWORD="{_A2A_PASSWORD}"\n')
-    return _config(tmp_path, {"a2a_admin_username": _dotenv_ref(env, "a2a-user", "ADMIN_USERNAME"),
-                              "a2a_admin_password": _dotenv_ref(env, "a2a-password", "ADMIN_PASSWORD"), **extra})
+def _admin_refs(env: Path, name: str) -> dict[str, dict[str, Any]]:
+    return {"username": _dotenv_ref(env, f"{name}-user", "ADMIN_USERNAME"),
+            "password": _dotenv_ref(env, f"{name}-password", "ADMIN_PASSWORD")}
 
 
-def test_a2a_session_login_inject_relogin_and_cookie_isolation(tmp_path: Path) -> None:
-    """Legacy login request, shared login under concurrency, single re-login, cookies isolated both ways."""
-    config = _a2a_config(tmp_path)
-    up = _A2AUpstream()
+def _admin_config(tmp_path: Path, name: str, **extra: Any) -> WorkspaceConfig:
+    env = _secret_file(tmp_path, f"{name}.env", f'ADMIN_USERNAME=operator\nADMIN_PASSWORD="{_ADMIN_PASSWORD}"\n')
+    return _config(tmp_path, {"admin_sessions": {name: _admin_refs(env, name)}, **extra})
+
+
+_ADMIN_PROFILES = [("a2a", "aistudio_admin"), ("gw", "gw_admin")]
+
+
+@pytest.mark.parametrize(("name", "cookie_name"), _ADMIN_PROFILES)
+def test_admin_session_login_inject_relogin_and_cookie_isolation(tmp_path: Path, name: str, cookie_name: str) -> None:
+    """Login request, shared login under concurrency, single re-login, cookies isolated both ways."""
+    config = _admin_config(tmp_path, name)
+    up = _AdminUpstream(cookie_name)
 
     async def run() -> None:
-        async with _proxy_stack(config, "a2a", up.app()) as (client, base, _, _):
+        async with _proxy_stack(config, name, up.app()) as (client, base, _, _):
             cookie = _cookie(config)
-            hdrs = {**_SUBRESOURCE, "Cookie": f"{cookie}; aistudio_admin=forged"}
+            hdrs = {**_SUBRESOURCE, "Cookie": f"{cookie}; {cookie_name}=forged; browser_only=not-forwarded"}
             results = await asyncio.gather(*[
                 client.fetch(base + "/api/accounts", headers=hdrs, raise_error=False) for _ in range(5)])
             assert [r.code for r in results] == [200] * 5
@@ -664,14 +690,15 @@ def test_a2a_session_login_inject_relogin_and_cookie_isolation(tmp_path: Path) -
             up_host = login["headers"]["host"]
             assert login["headers"]["origin"] == f"http://{up_host}"
             assert login["headers"]["content-type"] == "application/json"
-            assert login["body"] == json.dumps({"username": "operator", "password": _A2A_PASSWORD,
-                                                "remember": False}).encode()
+            assert json.loads(login["body"]) == {"username": "operator", "password": _ADMIN_PASSWORD,
+                                                 "remember": False}
             got = up.seen[-1]["headers"]
-            assert got["cookie"] == "aistudio_admin=tok1" and got["host"] == host
+            assert got["cookie"] == f"{cookie_name}=tok1" and got["host"] == host
             set_cookies = results[0].headers.get_list("Set-Cookie")
-            assert set_cookies == ["theme=dark; Path=/"]
-            assert all(_A2A_PASSWORD.encode() not in r.body for r in results)
+            assert set_cookies == [f"theme={cookie_name}; Path=/"]
+            assert all(_ADMIN_PASSWORD.encode() not in r.body for r in results)
 
+            # Simulate the admin sessions invalidated when the upstream config changes.
             up.valid.clear()
             again = await client.fetch(base + "/api/accounts", headers=hdrs, raise_error=False)
             assert again.code == 200 and len(up.logins) == 2
@@ -697,13 +724,15 @@ def test_a2a_session_login_inject_relogin_and_cookie_isolation(tmp_path: Path) -
     asyncio.run(run())
 
 
-def test_a2a_sse_relays_incrementally_relogins_and_caps_duration(tmp_path: Path) -> None:
+@pytest.mark.parametrize(("name", "cookie_name"), _ADMIN_PROFILES)
+def test_admin_sse_relays_incrementally_relogins_and_caps_duration(tmp_path: Path, name: str, cookie_name: str) -> None:
     """Event stream re-logins on the first 401, relays the first event before upstream ends, honours the cap."""
-    config = _a2a_config(tmp_path, a2a_stream_max_seconds=1.0)
-    up = _A2AUpstream()
+    # The relogin fits the normal deadline; only the confirmed stream outlives it.
+    config = _admin_config(tmp_path, name, request_timeout_s=0.5, admin_stream_max_seconds=1.2)
+    up = _AdminUpstream(cookie_name)
 
     async def run() -> None:
-        async with _proxy_stack(config, "a2a", up.app()) as (client, base, ws_base, _):
+        async with _proxy_stack(config, name, up.app()) as (client, base, ws_base, _):
             cookie = _cookie(config)
             hdrs = {**_SUBRESOURCE, "Cookie": cookie, "Accept": "text/event-stream"}
             await client.fetch(base + "/api/auth/session", headers={**_SUBRESOURCE, "Cookie": cookie})
@@ -715,36 +744,50 @@ def test_a2a_sse_relays_incrementally_relogins_and_caps_duration(tmp_path: Path)
             assert b"data: 1" in chunk and len(up.logins) == 2
             t0 = time.monotonic()
             resp = await asyncio.wait_for(fut, _TIMEOUT)
-            assert resp.code == 200 and 0.3 <= time.monotonic() - t0 < 3.0  # closed by the 1 s cap
+            assert resp.code == 200 and 0.75 <= time.monotonic() - t0 < 3.0  # past the request deadline, capped at 1.2 s
             assert resp.headers.get("Cache-Control") == "no-store"
+            stalled = await client.fetch(HTTPRequest(base + "/api/stalled-html", headers=hdrs, request_timeout=_TIMEOUT),
+                                         raise_error=False)
+            assert stalled.code == 502 and "TimeoutError" in stalled.body.decode()
             up.events_release.set()
 
             sock = await websocket_connect(HTTPRequest(ws_base + "/api/login-view/probe",
                                                        headers={"Origin": _ORIGIN, "Cookie": cookie}))
             sock.close()
             await asyncio.sleep(0.05)
-            assert up.ws_cookies[-1] == "aistudio_admin=tok2"
+            assert up.ws_cookies[-1] == f"{cookie_name}=tok2"
             assert "origin" not in up.seen[-1]["headers"]
 
     asyncio.run(run())
 
 
-def test_a2a_missing_credentials_returns_503_explanation(tmp_path: Path) -> None:
-    """No password SecretRef (or an absent file) yields 503 naming the refs, never upstream content."""
-    up = _A2AUpstream()
+@pytest.mark.parametrize(("name", "cookie_name", "label"), [
+    ("a2a", "aistudio_admin", "AI Studio"), ("gw", "gw_admin", "Gemini Web"),
+])
+def test_admin_missing_credentials_returns_503_explanation(tmp_path: Path, name: str, cookie_name: str, label: str) -> None:
+    """No password SecretRef (or an absent file) yields 503 without contacting upstream."""
+    up = _AdminUpstream(cookie_name)
 
     async def run() -> None:
-        for proxies in ({}, {"a2a_admin_password": _dotenv_ref(tmp_path / "absent.env", "a2a-password",
-                                                               "ADMIN_PASSWORD")}):
+        absent = tmp_path / "absent.env"
+        for proxies, source in (({}, f"proxies.admin_sessions.{name}.password"),
+                                ({"admin_sessions": {name: _admin_refs(absent, name)}}, str(absent))):
             config = _config(tmp_path, proxies)
-            async with _proxy_stack(config, "a2a", up.app()) as (client, base, _, _):
-                resp = await client.fetch(base + "/api/accounts", headers={**_SUBRESOURCE, "Cookie": _cookie(config)},
-                                          raise_error=False)
-                assert resp.code == 503 and "工作台拿不到登录会话".encode() in resp.body
+            async with _proxy_stack(config, name, up.app()) as (client, base, _, _):
+                resp = await _get(client, base + "/api/accounts", _cookie(config))
+                assert resp.code == 503 and resp.body.startswith(label.encode())
+                assert "工作台拿不到登录会话".encode() in resp.body and source.encode() in resp.body
                 assert resp.headers.get("Content-Type", "").startswith("text/plain")
         assert up.logins == [] and up.seen == []
 
     asyncio.run(run())
+
+
+def test_admin_expiry_uses_profile_session_path() -> None:
+    profile = WebAdminProfile(cookie="fake", session_path="/auth/session")
+    assert needs_relogin("/auth/session", 200, b'{"authenticated": false}', profile=profile)
+    assert not needs_relogin("/api/auth/session", 200, b'{"authenticated": false}', profile=profile)
+    assert not needs_relogin("/auth/session", 401, b'{"error":"permission_denied"}', profile=profile)
 
 
 # --- legacy parity: code layer (C1) ----------------------------------------------------------------
@@ -886,19 +929,23 @@ def test_missing_server_held_secrets_are_logged_by_name(tmp_path: Path, caplog: 
     """Each undeclared, absent, or unreadable proxy secret gets one startup warning; entrances stay quiet."""
     broker = CredentialBroker()
     empty = SubPortSettings()
-    assert "CPA management key is not configured" in missing_secret_warnings("cpa", empty, broker)[0]
-    assert "Bifrost setup token is not configured" in missing_secret_warnings("bifrost", empty, broker)[0]
-    assert "AIStudio2API admin password is not configured" in missing_secret_warnings("a2a", empty, broker)[0]
-    assert missing_secret_warnings("code", empty, broker) == ()
+    specs = {spec.name: spec for spec in default_subport_specs()}
+    assert "CPA management key is not configured" in missing_secret_warnings(specs["cpa"], empty, broker)[0]
+    assert "Bifrost setup token is not configured" in missing_secret_warnings(specs["bifrost"], empty, broker)[0]
+    assert "AI Studio admin password is not configured" in missing_secret_warnings(specs["a2a"], empty, broker)[0]
+    assert missing_secret_warnings(specs["code"], empty, broker) == ()
     env = _secret_file(tmp_path, "cpa.env", f"CPA_MANAGEMENT_KEY={_CPA_KEY}\n")
     good = SubPortSettings.model_validate({"cpa_management_key": _dotenv_ref(env, "cpa-key", "CPA_MANAGEMENT_KEY")})
-    assert missing_secret_warnings("cpa", good, broker) == ()
+    assert missing_secret_warnings(specs["cpa"], good, broker) == ()
     absent = SubPortSettings.model_validate(
         {"cpa_management_key": _dotenv_ref(tmp_path / "absent.env", "cpa-key", "CPA_MANAGEMENT_KEY")})
-    assert "(cpa-key) is absent or empty" in missing_secret_warnings("cpa", absent, broker)[0]
+    assert "(cpa-key) is absent or empty" in missing_secret_warnings(specs["cpa"], absent, broker)[0]
     os.chmod(env, 0o644)
-    assert "(cpa-key) is unreadable" in missing_secret_warnings("cpa", good, broker)[0]
-    assert _CPA_KEY not in " ".join(missing_secret_warnings("cpa", good, broker))
+    assert "(cpa-key) is unreadable" in missing_secret_warnings(specs["cpa"], good, broker)[0]
+    assert _CPA_KEY not in " ".join(missing_secret_warnings(specs["cpa"], good, broker))
+
+    assert "Gemini Web admin password is not configured" in missing_secret_warnings(specs["gw"], empty, broker)[0]
+    assert missing_secret_warnings(specs["gwlogin"], empty, broker) == ()
 
     config = _config(tmp_path)
     spec = SubPortProxySpec(name="bifrost", port_offset=1, upstream_url="http://127.0.0.1:1")
@@ -917,23 +964,29 @@ def test_missing_server_held_secrets_are_logged_by_name(tmp_path: Path, caplog: 
     asyncio.run(run())
 
 
-def test_a2a_env_file_supplies_admin_credentials_and_names_itself(tmp_path: Path) -> None:
-    """proxies.a2a_env_file feeds ADMIN_USERNAME/ADMIN_PASSWORD; the 503 text names that file."""
-    env = _secret_file(tmp_path, "aistudio2api.env", f'ADMIN_USERNAME=envuser\nADMIN_PASSWORD="{_A2A_PASSWORD}"\n')
-    up = _A2AUpstream()
+def test_gwlogin_without_env_is_quiet_at_startup_and_recovers(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    """An absent helper env is normal; credentials appear at runtime without restarting its proxy."""
+    env = tmp_path / "helper.env"
+    config = _config(tmp_path, {"admin_sessions": {"gwlogin": _admin_refs(env, "gwlogin")}})
+    up = _AdminUpstream("aistudio_admin")
 
     async def run() -> None:
-        config = _config(tmp_path, {"a2a_env_file": str(env)})
-        async with _proxy_stack(config, "a2a", up.app()) as (client, base, _, _):
-            resp = await client.fetch(base + "/api/accounts", headers={**_SUBRESOURCE, "Cookie": _cookie(config)},
-                                      raise_error=False)
-            assert resp.code == 200
-            assert json.loads(up.logins[0]["body"])["username"] == "envuser"
-        missing = _config(tmp_path, {"a2a_env_file": str(tmp_path / "gone.env")})
-        async with _proxy_stack(missing, "a2a", up.app()) as (client, base, _, _):
-            resp = await client.fetch(base + "/api/accounts", headers={**_SUBRESOURCE, "Cookie": _cookie(missing)},
-                                      raise_error=False)
-            assert resp.code == 503 and str(tmp_path / "gone.env").encode() in resp.body
+        with caplog.at_level(logging.WARNING, logger="mpworkspace.proxy"):
+            async with _proxy_stack(config, "gwlogin", up.app()) as (client, base, ws_base, app):
+                assert not caplog.records
+                assert app.settings["subport"].admin_session.profile == AISTUDIO_ADMIN
+                cookie = _cookie(config)
+                missing = await _get(client, base + "/api/accounts", cookie)
+                assert missing.code == 503 and b"Gemini Web login helper" in missing.body
+                ws = await websocket_connect(HTTPRequest(ws_base + "/api/login-view/probe", headers={
+                    "Origin": _ORIGIN, "Cookie": cookie,
+                }))
+                assert await asyncio.wait_for(ws.read_message(), _TIMEOUT) is None and ws.close_code == 1011
+                assert up.logins == [] and up.ws_cookies == []
+                _secret_file(tmp_path, env.name, f"ADMIN_PASSWORD={_ADMIN_PASSWORD}\n")
+                ready = await _get(client, base + "/api/accounts", _cookie(config))
+                assert ready.code == 200 and len(up.logins) == 1
+                assert json.loads(up.logins[0]["body"])["username"] == "admin"
 
     asyncio.run(run())
 
@@ -941,7 +994,7 @@ def test_a2a_env_file_supplies_admin_credentials_and_names_itself(tmp_path: Path
 def test_subport_listeners_bind_every_host_and_warn_on_bind_failure(tmp_path: Path) -> None:
     """Main port + offset on each listen host, serve entrance on loopback; a failed bind only warns."""
     config = _config(tmp_path)
-    upstreams = {name: "http://127.0.0.1:1" for name in ("bifrost", "cpa", "code", "a2a")}
+    upstreams = {spec.name: "http://127.0.0.1:1" for spec in default_subport_specs()}
     calls: list[tuple[int, str]] = []
     warnings: list[str] = []
 
@@ -961,15 +1014,16 @@ def test_subport_listeners_bind_every_host_and_warn_on_bind_failure(tmp_path: Pa
             assert (20001, "127.0.0.1") in calls and (20001, "192.0.2.1") in calls
             assert (20004, "127.0.0.1") in calls and (20009, "127.0.0.1") in calls and (20010, "127.0.0.1") in calls
             labels = {label for label, _, _ in startup.announcements}
-            assert "proxy-cpa" not in labels and {"proxy-bifrost", "proxy-code", "proxy-a2a", "proxy-cpa-serve"} <= labels
+            assert "proxy-cpa" not in labels and {"proxy-bifrost", "proxy-code", "proxy-a2a", "proxy-cpa-serve",
+                                                  "proxy-gw", "proxy-gw-serve", "proxy-gwlogin", "proxy-gwlogin-serve"} <= labels
             assert any("20002" in w and "(proxy-cpa)" in w for w in warnings)
-            assert sum("192.0.2.1" in w for w in warnings) == 4
-            assert len(startup.apps) == 8 and len(startup.servers) == 7
-            entrance = next(app for _, app, _ in startup.servers if app.settings["serve_entrance"]
-                            and app.settings["subport_spec"].name == "a2a")
-            main_a2a = next(app for app in startup.apps if not app.settings["serve_entrance"]
-                            and app.settings["subport_spec"].name == "a2a")
-            assert entrance.settings["subport"].a2a is main_a2a.settings["subport"].a2a
+            assert sum("192.0.2.1" in w for w in warnings) == 6
+            assert len(startup.apps) == 12 and len(startup.servers) == 11
+            for name, profile in (("a2a", AISTUDIO_ADMIN), ("gw", GEMINI_WEB_ADMIN), ("gwlogin", AISTUDIO_ADMIN)):
+                main, entrance = [app for app in startup.apps if app.settings["subport_spec"].name == name]
+                assert entrance.settings["serve_entrance"] and not main.settings["serve_entrance"]
+                assert entrance.settings["subport"].admin_session is main.settings["subport"].admin_session
+                assert main.settings["subport"].admin_session.profile == profile
         finally:
             await startup.close()
         assert startup.apps == [] and startup.servers == []
@@ -1085,6 +1139,53 @@ def test_proxy_timeout_uri_cookie_cache_body_and_gzip_parity(tmp_path: Path) -> 
             resp = await client.fetch(base + "/", headers={"Sec-Fetch-Site": "same-origin", "Cookie": _cookie(config)},
                                       raise_error=False)
             assert resp.code == 502 and resp.body.decode() == "上游未启动或不可达（ConnectError）\n"
+
+    asyncio.run(run())
+
+
+def test_host_header_gate_blocks_rebinding_before_loopback_identity(tmp_path: Path) -> None:
+    """A loopback password-free request with a foreign Host never reaches an admin upstream."""
+    env = _secret_file(tmp_path, "gw.env", f"ADMIN_PASSWORD={_ADMIN_PASSWORD}\n")
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    config = WorkspaceConfig(docs_root=docs, state_dir=tmp_path / "state", cache_dir=tmp_path / "cache",
+                             allowed_origins={_ORIGIN}, require_password=False, cookie_secret="r" * 64,
+                             bundle_settings={"control-panel": {"proxies": {
+                                 "admin_sessions": {"gw": {"password": _dotenv_ref(env, "gw-password", "ADMIN_PASSWORD")}},
+                             }}})
+    up = _AdminUpstream("gw_admin")
+    policy = SimpleNamespace(allowed_origins={"http://localhost:18858", "https://phone.example.invalid:18858"})
+    assert _host_allowed("LOCALHOST:18858", "http", policy, serve_entrance=False)
+    assert _host_allowed("phone.example.invalid:18858", "http", policy, serve_entrance=True)
+    for host in ("phone.example.invalid:18858", "attacker.example:18858", "localhost:18859", "bad host"):
+        assert not _host_allowed(host, "http", policy, serve_entrance=False)
+
+    async def run() -> None:
+        async with _proxy_stack(config, "gw", up.app()) as (client, base, _, _):
+            hdrs = {**_SUBRESOURCE, "Sec-Fetch-Site": "same-origin"}
+            local = await client.fetch(base + "/api/accounts", headers=hdrs, raise_error=False)
+            assert local.code == 200 and len(up.logins) == 1
+            port = base.rsplit(":", 1)[1]
+            for host in (f"attacker.example:{port}", f"workspace.example.invalid:{port}"):
+                rebind = await client.fetch(base + "/api/accounts", headers={**hdrs, "Host": host}, raise_error=False)
+                assert rebind.code == 403 and rebind.body == b"forbidden\n"
+            assert len(up.logins) == 1 and len(up.seen) == 1
+
+    asyncio.run(run())
+
+
+def test_owned_proxy_client_ignores_proxy_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A process-wide HTTP proxy variable cannot redirect server-held admin credentials."""
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("ALL_PROXY", "http://127.0.0.1:9")
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    config = _admin_config(tmp_path, "gw")
+    up = _AdminUpstream("gw_admin")
+
+    async def run() -> None:
+        async with _proxy_stack(config, "gw", up.app()) as (client, base, _, _):
+            resp = await _get(client, base + "/api/accounts", _cookie(config))
+            assert resp.code == 200 and len(up.logins) == 1
 
     asyncio.run(run())
 

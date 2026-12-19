@@ -106,12 +106,14 @@ async def _serve_http_app(app: web.Application, *, closer=None):
 def test_default_subport_specs_and_code_owner_handover_lifecycle(tmp_path: Path) -> None:
     """Verify canonical sub-port offsets and CodeOwnerService claim/handover/release/waiter state machine."""
     specs = {s.name: s for s in default_subport_specs({"code": "http://127.0.0.1:29100"})}
-    assert set(specs.keys()) == {"bifrost", "cpa", "code", "a2a"}
+    assert set(specs.keys()) == {"bifrost", "cpa", "code", "a2a", "gw", "gwlogin"}
     assert (specs["bifrost"].port_offset, specs["bifrost"].serve_offset, specs["bifrost"].embed_only) == (1, 4, False)
     assert (specs["cpa"].port_offset, specs["cpa"].serve_offset, specs["cpa"].embed_only) == (2, 5, True)
     assert (specs["code"].port_offset, specs["code"].serve_offset, specs["code"].embed_only) == (6, 9, False)
     assert specs["code"].upstream_url == "http://127.0.0.1:29100"
     assert (specs["a2a"].port_offset, specs["a2a"].serve_offset, specs["a2a"].embed_only) == (7, 10, True)
+    assert (specs["gw"].port_offset, specs["gw"].serve_offset, specs["gw"].embed_only) == (8, 11, True)
+    assert (specs["gwlogin"].port_offset, specs["gwlogin"].serve_offset, specs["gwlogin"].embed_only) == (12, 13, True)
 
     now = [100.0]
     state_path = tmp_path / "code-owner.json"

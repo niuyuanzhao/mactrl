@@ -13,6 +13,7 @@ dependencies = [
     "mactrl-core>=0.2.0,<0.3.0",
     "pydantic>=2.0",
     "PyYAML>=6.0",
+    "tenacity>=8.2",
 ]
 
 [project.scripts]
@@ -29,6 +30,7 @@ packages = [
     "mpcontainers.assets.images",
     "mpcontainers.assets.images.aistudio2api",
     "mpcontainers.assets.images.bifrost-housekeeper",
+    "mpcontainers.assets.images.gemini-web2api",
     "mpcontainers.assets.images.graphiti",
     "mpcontainers.assets.images.graphiti.config",
 ]
@@ -43,5 +45,6 @@ mpcontainers = "src/mpcontainers"
 "mpcontainers.assets.images" = ["*"]
 "mpcontainers.assets.images.aistudio2api" = ["*"]
 "mpcontainers.assets.images.bifrost-housekeeper" = ["*"]
+"mpcontainers.assets.images.gemini-web2api" = ["*"]
 "mpcontainers.assets.images.graphiti" = ["*", ".dockerignore"]
 "mpcontainers.assets.images.graphiti.config" = ["*"]

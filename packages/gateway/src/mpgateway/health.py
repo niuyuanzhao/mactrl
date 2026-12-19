@@ -226,6 +226,12 @@ class HealthStore:
             return {k: int(_float(v.get("cooldown_until"))) for k, v in self._state.items()
                     if k not in META_KEYS and isinstance(v, dict) and _float(v.get("cooldown_until")) > now}
 
+    def unproven(self) -> dict[str, int]:
+        """Consecutive failures of candidates not yet proven healthy again (a lapsed cooldown is not a recovery)."""
+        with self._lock:
+            return {k: int(v.get("fail_count") or 0) for k, v in self._state.items()
+                    if k not in META_KEYS and isinstance(v, dict) and int(v.get("fail_count") or 0) > 0}
+
     # -- mutations ---------------------------------------------------------------------
     def _editable_locked(self, candidate: str) -> dict[str, Any]:
         entry = self._state.get(candidate)

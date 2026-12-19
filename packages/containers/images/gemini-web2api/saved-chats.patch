@@ -1,0 +1,151 @@
+diff --git a/internal/adapter/stream.go b/internal/adapter/stream.go
+index fa6cdd1..68f4cb1 100644
+--- a/internal/adapter/stream.go
++++ b/internal/adapter/stream.go
+@@ -893,7 +893,7 @@ func runGenerationWithClient(
+ 			continue
+ 		}
+ 		if !conversations.isTemporary(snapshot.CID) {
+-			if snapshot.CID == existingCID || !client.TemporaryChats() || len(bridge.Definitions) == 0 && !savedOnly {
++			if snapshot.CID == existingCID || !client.TemporaryChats() || len(bridge.Definitions) == 0 && !savedOnly && !gemini.PlainSavedChats() {
+ 				continue
+ 			}
+ 		}
+diff --git a/internal/gemini/client.go b/internal/gemini/client.go
+index 81f31f3..16cbe1c 100644
+--- a/internal/gemini/client.go
++++ b/internal/gemini/client.go
+@@ -476,7 +476,7 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
+ 	request.Gem = model.Gem
+ 	request.tools = bootstrap.Catalog.toolSelectionWith(request.Feature, request.AspectRatio, request.FormatOption, request.ImageCount)
+ 	request.personalIntelligence = bootstrap.Catalog.personalIntelligence
+-	temporaryChat := c.TemporaryChats() && !request.Feature.SavedChatOnly() && request.FormatOption == 0 && !request.ClientTools
++	temporaryChat := c.TemporaryChats() && !PlainSavedChats() && !request.Feature.SavedChatOnly() && request.FormatOption == 0 && !request.ClientTools
+ 	if request.Conversation.Snapshot().Saved {
+ 		temporaryChat = false
+ 	}
+@@ -618,6 +618,7 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
+ 	if temporaryChat {
+ 		chatMode = 1
+ 	}
++	logging.Debug(c.accountID, "会话类型", "模型", model.ID, "临时对话", temporaryChat, "思考强度", request.ThinkingLevel)
+ 	if request.researchConfirm {
+ 		chatMode = nil
+ 	}
+diff --git a/internal/gemini/model_guard.go b/internal/gemini/model_guard.go
+index 1c83a22..06d2e02 100644
+--- a/internal/gemini/model_guard.go
++++ b/internal/gemini/model_guard.go
+@@ -5,6 +5,8 @@ import (
+ 	"fmt"
+ 	"strings"
+ 	"time"
++
++	"github.com/Mag1cFall/Gemini-Web2API/internal/logging"
+ )
+ 
+ // ErrModelMismatch 表示上游实际回答的模型与请求的模型不同，常见于该模型额度用尽后的降级
+@@ -68,6 +70,7 @@ func (g *modelGuard) Emit(event Event) error {
+ 		return g.emit(event)
+ 	}
+ 	if !g.validated && event.Kind == EventMetadata && event.Metadata != nil && event.Metadata.ModelHash != "" {
++		logging.Info("guard", "上游实际模型", "请求", g.expected.ID, "上游", event.Metadata.ModelName, "hash", event.Metadata.ModelHash)
+ 		if !g.expected.ServedBy(*event.Metadata) {
+ 			err := modelMismatchError(g.expected, *event.Metadata)
+ 			if !g.expectsMedia() {
+@@ -221,16 +224,28 @@ func (m Model) ServedBy(metadata EventMetadataData) bool {
+ 		return true
+ 	}
+ 	if m.Variant == "" {
+-		return metadata.ModelHash == m.Hash
++		// hash 一致还要核对型号名：Temporary Chat 下官网回显请求模型的 hash，实际却由 3.5 Flash-Lite 回答；
++		// 生成媒体等其他官网工具的型号名另有来源，仍只核对 hash
++		if metadata.ModelHash != m.Hash {
++			return false
++		}
++		if metadata.ModelName == "" || m.Feature != 0 && m.Feature != FeatureTask && m.Feature != FeatureDeepResearch {
++			return true
++		}
+ 	}
+-	name := m.DisplayName
++	name := m.servedName()
++	return metadata.ModelName == name || strings.HasPrefix(metadata.ModelName, name+" ")
++}
++
++// servedName 返回上游回报的型号名前缀：Task 与 Deep Research 模型回报不带功能后缀的型号名
++func (m Model) servedName() string {
+ 	switch m.Feature {
+ 	case FeatureTask:
+-		name = strings.TrimSuffix(name, " Task")
++		return strings.TrimSuffix(m.DisplayName, " Task")
+ 	case FeatureDeepResearch:
+-		name = strings.TrimSuffix(name, " Deep Research")
++		return strings.TrimSuffix(m.DisplayName, " Deep Research")
+ 	}
+-	return metadata.ModelName == name || strings.HasPrefix(metadata.ModelName, name+" ")
++	return m.DisplayName
+ }
+ 
+ func modelMismatchError(expected Model, actual EventMetadataData) *ProtocolError {
+diff --git a/internal/gemini/saved_chats.go b/internal/gemini/saved_chats.go
+new file mode 100644
+index 0000000..232a1c8
+--- /dev/null
++++ b/internal/gemini/saved_chats.go
+@@ -0,0 +1,8 @@
++package gemini
++
++import "os"
++
++// PlainSavedChats 报告普通请求是否改以普通会话发送并在生成后删除（GEMINI_PLAIN_TEMPORARY_CHAT=false）：
++// 不写入网页历史的账号默认用 Temporary Chat 发送普通请求，而 Temporary Chat 下官网回显请求模型的 hash，
++// 实际却由 3.5 Flash-Lite 回答且不思考。每次读取环境变量，启动时从 .env 装载的取值同样生效。
++func PlainSavedChats() bool { return os.Getenv("GEMINI_PLAIN_TEMPORARY_CHAT") == "false" }
+diff --git a/internal/gemini/saved_chats_test.go b/internal/gemini/saved_chats_test.go
+new file mode 100644
+index 0000000..9982159
+--- /dev/null
++++ b/internal/gemini/saved_chats_test.go
+@@ -0,0 +1,42 @@
++package gemini
++
++import "testing"
++
++func TestServedByChecksPlainAndTaskModelNames(t *testing.T) {
++	neon := Model{ID: "gemini-neon", DisplayName: "Neon", Hash: "h-neon"}
++	task := Model{ID: "gemini-neon-task", DisplayName: "Neon Task", Hash: "h-neon", Feature: FeatureTask}
++	research := Model{ID: "gemini-neon-deep-research", DisplayName: "Neon Deep Research", Hash: "h-neon", Feature: FeatureDeepResearch}
++	video := Model{ID: "gemini-video", DisplayName: "Video", Hash: "h-video", Feature: FeatureVideo}
++	cases := []struct {
++		name  string
++		model Model
++		meta  EventMetadataData
++		want  bool
++	}{
++		{"plain low tier", neon, EventMetadataData{ModelHash: "h-neon", ModelName: "Neon"}, true},
++		{"plain high tier", neon, EventMetadataData{ModelHash: "h-neon", ModelName: "Neon High"}, true},
++		{"plain without name", neon, EventMetadataData{ModelHash: "h-neon"}, true},
++		{"temporary chat substitute", neon, EventMetadataData{ModelHash: "h-neon", ModelName: "3.5 Flash-Lite"}, false},
++		{"plain other hash", neon, EventMetadataData{ModelHash: "h-other", ModelName: "Neon"}, false},
++		{"task served by base name", task, EventMetadataData{ModelHash: "h-neon", ModelName: "Neon"}, true},
++		{"task substitute", task, EventMetadataData{ModelHash: "h-neon", ModelName: "3.5 Flash-Lite"}, false},
++		{"deep research base name", research, EventMetadataData{ModelHash: "h-neon", ModelName: "Neon High"}, true},
++		{"media tool keeps hash-only check", video, EventMetadataData{ModelHash: "h-video", ModelName: "Veo"}, true},
++	}
++	for _, tc := range cases {
++		if got := tc.model.ServedBy(tc.meta); got != tc.want {
++			t.Errorf("%s: ServedBy = %v, want %v", tc.name, got, tc.want)
++		}
++	}
++}
++
++func TestPlainSavedChatsReadsEnvironmentPerCall(t *testing.T) {
++	t.Setenv("GEMINI_PLAIN_TEMPORARY_CHAT", "false")
++	if !PlainSavedChats() {
++		t.Fatal("GEMINI_PLAIN_TEMPORARY_CHAT=false must select saved chats")
++	}
++	t.Setenv("GEMINI_PLAIN_TEMPORARY_CHAT", "")
++	if PlainSavedChats() {
++		t.Fatal("unset flag must keep upstream Temporary Chat behaviour")
++	}
++}

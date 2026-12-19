@@ -1,11 +1,11 @@
 """`mpclaude-cpa-keys`: manage CPA v8 API-key groups and Vertex route insertion without printing secrets.
 
-One engine handles all four groups, differing only in their provider, key pattern and rendered
-group fields:
+One engine manages the groups through their provider, key pattern and rendered fields:
 
 * ``openai``    (`api-keys.codex`, prefix ``openai-api``, ``disable-codex-cloaking: true`` on keys)
 * ``claude``    (`api-keys.claude`, prefix ``claude-api``, drops empty ``claude-1`` placeholder)
-* ``aistudio``  (`api-keys.claude`, prefix ``aistudio``, key from a 0600 ``.env`` file, models from spec)
+* ``aistudio`` and ``gemini-web`` (``api-keys.claude``, prefix matches group name,
+  key from a 0600 ``.env`` file, models from spec)
 * ``vertex``    (`api-keys.claude`, prefix ``vertex-api``, offline, key from stdin, models from spec)
 
 Plus ``wire-vertex-routes``, which prepends each declared ``vertex-api/<alias>`` candidate before
@@ -48,8 +48,21 @@ _ID_RE = re.compile(r"\A[a-z0-9][a-z0-9._-]{0,127}\Z")
 _UPSTREAM_RE = re.compile(r"\A[a-z0-9][a-z0-9._-]{0,63}/[a-z0-9][a-z0-9._-]{0,127}\Z")
 THINKING_LEVELS = frozenset({"low", "medium", "high", "xhigh", "max"})
 VERTEX_ROUTES = frozenset({"high-reasoning", "reasoning", "general-strong", "general-fast"})
-SPEC_FILENAMES = {"aistudio": "aistudio-group.json", "vertex": "vertex-api.json",
-                  "wire-vertex-routes": "vertex-api.json"}
+
+
+@dataclass(frozen=True)
+class _WebBridge:
+    spec_filename: str
+    env_subdir: str
+    env_override: str
+
+
+_WEB_BRIDGES = {
+    "aistudio": _WebBridge("aistudio-group.json", "aistudio2api", "AISTUDIO_ENVFILE"),
+    "gemini-web": _WebBridge("gemini-web-group.json", "gemini-web2api", "GEMINI_WEB_ENVFILE"),
+}
+SPEC_FILENAMES = {**{name: bridge.spec_filename for name, bridge in _WEB_BRIDGES.items()},
+                  "vertex": "vertex-api.json", "wire-vertex-routes": "vertex-api.json"}
 
 
 def key_fingerprint(key: str) -> str:
@@ -82,18 +95,23 @@ def _validate_base_url(value: Any, error_code: str) -> str:
     return value.rstrip("/")
 
 
-def validate_aistudio_spec(doc: Any) -> dict[str, Any]:
-    """Validate an AIStudio2API group declaration: ``{base_url, levels, models}``."""
+def validate_web_bridge_spec(doc: Any, *, group: str) -> dict[str, Any]:
+    """Validate a web-bridge group declaration: ``{base_url, levels, models}``."""
+    error_prefix = "invalid_" + group.replace("-", "_")
     if not isinstance(doc, dict) or set(doc) != {"base_url", "levels", "models"}:
-        raise CpaConfigError("invalid_aistudio_spec_fields")
-    _validate_base_url(doc["base_url"], "invalid_aistudio_base_url")
+        raise CpaConfigError(f"{error_prefix}_spec_fields")
+    _validate_base_url(doc["base_url"], f"{error_prefix}_base_url")
     levels = doc["levels"]
     if not isinstance(levels, list) or not levels or not all(isinstance(x, str) and x in THINKING_LEVELS for x in levels):
-        raise CpaConfigError("invalid_aistudio_levels")
+        raise CpaConfigError(f"{error_prefix}_levels")
     models = doc["models"]
     if not isinstance(models, list) or not models or not all(isinstance(m, str) and _ID_RE.fullmatch(m) for m in models):
-        raise CpaConfigError("invalid_aistudio_models")
+        raise CpaConfigError(f"{error_prefix}_models")
     return doc
+
+
+def validate_aistudio_spec(doc: Any) -> dict[str, Any]:
+    return validate_web_bridge_spec(doc, group="aistudio")
 
 
 def validate_vertex_spec(doc: Any) -> dict[str, Any]:
@@ -189,9 +207,13 @@ def _proxy_profile(
     )
 
 
+def _web_bridge_profile(spec: Mapping[str, Any], *, group: str) -> GroupProfile:
+    return _proxy_profile(validate_web_bridge_spec(spec, group=group), name=group,
+                          key_error="proxy_api_key_unexpected_format", model_fields=lambda name: {"name": name})
+
+
 def aistudio_profile(spec: Mapping[str, Any]) -> GroupProfile:
-    return _proxy_profile(validate_aistudio_spec(spec), name="aistudio", key_error="proxy_api_key_unexpected_format",
-                          model_fields=lambda name: {"name": name})
+    return _web_bridge_profile(spec, group="aistudio")
 
 
 def vertex_profile(spec: Mapping[str, Any]) -> GroupProfile:
@@ -404,14 +426,16 @@ def default_spec_path(
     return resolved.cpa_specs_dir / filename
 
 
-def default_aistudio_env_file(
+def default_web_bridge_env_file(
+    group: str,
     env: Mapping[str, str] | None = None,
     *,
     settings: CpaSettings | None = None,
 ) -> Path | None:
-    """Default AIStudio2API ``.env`` path: ``AISTUDIO_ENVFILE``, else ``<docker_data_root>/aistudio2api/.env``."""
+    """Resolve the registered bridge's dotenv path without opening the credentials file."""
+    bridge = _WEB_BRIDGES[group]
     source = os.environ if env is None else env
-    explicit = (source.get("AISTUDIO_ENVFILE") or "").strip()
+    explicit = (source.get(bridge.env_override) or "").strip()
     if explicit:
         return Path(explicit).expanduser()
     resolved = settings if settings is not None else resolve_cpa_settings(env=source)
@@ -419,7 +443,15 @@ def default_aistudio_env_file(
     if root is None:
         raw_root = (source.get("DOCKER_DATA_ROOT") or "").strip()
         root = Path(raw_root).expanduser() if raw_root else None
-    return (root / "aistudio2api" / ".env") if root is not None else None
+    return (root / bridge.env_subdir / ".env") if root is not None else None
+
+
+def default_aistudio_env_file(
+    env: Mapping[str, str] | None = None,
+    *,
+    settings: CpaSettings | None = None,
+) -> Path | None:
+    return default_web_bridge_env_file("aistudio", env, settings=settings)
 
 
 def _resolve_spec(args: argparse.Namespace, *, settings: CpaSettings | None = None) -> Path:
@@ -437,16 +469,12 @@ def _read_key_for(
 ) -> str | None:
     if args.status or args.clear:
         return None
-    if args.command == "aistudio":
-        env_file = (
-            args.env_file
-            if args.env_file is not None
-            else default_aistudio_env_file(settings=settings)
-        )
+    if args.command in _WEB_BRIDGES:
+        env_file = args.env_file or default_web_bridge_env_file(args.command, settings=settings)
         if env_file is None:
-            raise CpaConfigError("missing_aistudio_env_file")
+            raise CpaConfigError(f"missing_{args.command.replace('-', '_')}_env_file")
         secret = CredentialBroker().resolve(SecretRef(
-            name="aistudio-proxy-key", source="dotenv_key", location=str(env_file),
+            name=f"{args.command}-proxy-key", source="dotenv_key", location=str(env_file),
             key="PROXY_API_KEY", require_mode_0600=not args.allow_relaxed_mode))
         if secret is None:
             raise CpaConfigError("proxy_api_key_missing_in_env")
@@ -460,12 +488,13 @@ def _build_parser(*, default_conf: str | None = None) -> argparse.ArgumentParser
     conf_default = default_conf or DEFAULT_CONF
     parser = argparse.ArgumentParser(prog="mpclaude-cpa-keys", description="Manage CPA API-key groups and Vertex routes.")
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("openai", "claude", "aistudio", "vertex"):
+    for name in ("openai", "claude", *_WEB_BRIDGES, "vertex"):
+        bridge = _WEB_BRIDGES.get(name)
         cmd = sub.add_parser(name)
         mode = cmd.add_mutually_exclusive_group(required=(name == "vertex"))
         mode.add_argument("--status", action="store_true")
         mode.add_argument("--clear", action="store_true")
-        if name != "aistudio":
+        if bridge is None:
             mode.add_argument("--stdin", action="store_true")
         cmd.add_argument("--conf", default=conf_default if name != "vertex" else default_conf,
                          required=(name == "vertex" and default_conf is None))
@@ -473,12 +502,13 @@ def _build_parser(*, default_conf: str | None = None) -> argparse.ArgumentParser
         cmd.add_argument("--settle", type=float, default=0.0 if name == "vertex" else 12.0)
         cmd.add_argument("--offline", action="store_true", default=(name == "vertex"))
         cmd.add_argument("--json", action="store_true", default=(name == "vertex"))
-        if name in ("aistudio", "vertex"):
+        if name in SPEC_FILENAMES:
             cmd.add_argument("--spec", type=Path, default=None,
-                             help="group spec JSON (defaults to cpa/<name>.json next to integration.yaml)")
-        if name == "aistudio":
+                             help=f"group spec JSON (defaults to cpa/{SPEC_FILENAMES[name]})")
+        if bridge is not None:
             cmd.add_argument("--env-file", type=Path, default=None,
-                             help="0600 dotenv file holding PROXY_API_KEY (defaults to <docker_data_root>/aistudio2api/.env)")
+                             help=f"0600 dotenv file holding PROXY_API_KEY (defaults to {bridge.env_override} "
+                                  f"or <docker_data_root>/{bridge.env_subdir}/.env)")
             cmd.add_argument("--allow-relaxed-mode", action="store_true", help="tests only")
     wire = sub.add_parser("wire-vertex-routes")
     wire.add_argument("--spec", type=Path, default=None,
@@ -503,10 +533,13 @@ def main(argv: Sequence[str] | None = None, *, settings: CpaSettings | None = No
         profiles = {
             "openai": openai_profile,
             "claude": claude_profile,
-            "aistudio": lambda: aistudio_profile(_load_json_spec(_resolve_spec(args, settings=settings))),
             "vertex": lambda: vertex_profile(_load_json_spec(_resolve_spec(args, settings=settings))),
         }
-        profile = profiles[args.command]()
+        if args.command in _WEB_BRIDGES:
+            spec = _load_json_spec(_resolve_spec(args, settings=settings))
+            profile = _web_bridge_profile(spec, group=args.command)
+        else:
+            profile = profiles[args.command]()
         return _run_group(args, profile, api_key=_read_key_for(args, profile, settings=settings))
     except (OSError, ValueError, CpaConfigError) as exc:
         code = str(exc) if isinstance(exc, CpaConfigError) else type(exc).__name__

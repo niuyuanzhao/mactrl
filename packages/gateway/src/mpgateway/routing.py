@@ -47,15 +47,15 @@ from .context import (
 from .client_gate import ClientBaseline
 from .executor import AnthropicEvent, CandidateFailure, CandidateStream, GatewayExecutor, MessageAggregator, \
     UpstreamTransport
-from .failures import UpstreamFailure, classify_transport_error, coerce, from_event, from_http, local
+from .failures import UpstreamFailure, as_bridge_failure, classify_transport_error, coerce, from_event, from_http, local
 from .health import HealthStore
 from .dialects import AnthropicToChatStream, AnthropicToResponsesStream
 from .provenance import FallbackMarkers, ThinkingOrigin
 from .recovery import AttemptResult, CompactionRecovery, _compaction_directive_index, safe_cuts
 from .streams import SourceGate, _Peek, _settle, estimate_tokens, peek_until_commit
 from .providers import ProviderRequest, request_url
-from .responses import RouteOutcome, anthropic_sse, error_sse, exhausted_outcome, failure_details, failure_log, \
-    fatal_outcome
+from .responses import GuardedStream, RouteOutcome, anthropic_sse, error_sse, exhausted_outcome, failure_details, \
+    failure_log, fatal_outcome
 from .shaping import (
     _CREDENTIAL_HEADERS, REASONING_REFUSAL_CODE, copy_client_headers, demote_mid_system_for_chat,
     has_mid_system_messages, has_server_review, header_value, headers_for_native_claude, invalid_tool_uses,
@@ -77,6 +77,23 @@ _MAX_PENDING_FILTER_BYTES = 1024 * 1024
 _AGY_SKIP = "agy_fail_closed"
 _LOCAL_CANDIDATE_SKIPS = frozenset({_AGY_SKIP, "channel_breaker_open"})
 _PERF_SERVING_ROLES = frozenset({"main", "auxiliary", "subagent", "compaction"})
+# (max in-flight, first-content seconds) per channel; 0 disables either limit.
+# gemini-web uses a wide outer bound: the bridge buffers its reply while the web model runs code,
+# so client-visible content can lag minutes behind upstream progress. The bridge fails attempts
+# with no upstream event within its own FIRST_EVENT_TIMEOUT; holding the stream uncommitted until
+# content keeps that failure before commit, so the route still falls through. Different sessions
+# can run in parallel (the bridge serializes turns within one chat), up to the in-flight cap and
+# the hard per-minute admission cap below (above which the channel drains while in-flight work finishes).
+_SOURCE_GATE_DEFAULTS = {"aistudio": (1, 45.0), "gemini-web": (20, 900.0)}
+_SOURCE_RATE_DEFAULTS = {"gemini-web": 60}
+# Seconds a request may wait for a busy or draining channel when every other candidate already failed
+# or was skipped (0 = fail at once). While a later candidate can still serve, the channel is skipped.
+_SOURCE_QUEUE_DEFAULTS = {"aistudio": 300.0, "gemini-web": 300.0}
+# Web-session bridges whose upstream failures are mapped status codes: a stalled or canned-reply turn
+# (502/504, streamed as overloaded_error) or the bridge's own account cooldown (429 + Retry-After).
+# These cool the candidate for the told Retry-After, else this many seconds (the bridge's own
+# account cooldown), instead of climbing the hard exponential ladder.
+_BRIDGE_FAILURE_COOLDOWN_DEFAULTS = {"gemini-web": 120.0}
 
 
 def _env_int(environ: Mapping[str, str], keys: tuple[str, ...], default: int) -> int:
@@ -118,8 +135,8 @@ class RouteSettings:
     retry_backoff_s: float = 1.5
     live_peek_seconds: float = 20.0
     live_peek_bytes: int = 64 * 1024
-    aistudio_max_inflight: int = 1
-    aistudio_first_content_seconds: float = 45.0
+    aistudio_max_inflight: int = _SOURCE_GATE_DEFAULTS["aistudio"][0]
+    aistudio_first_content_seconds: float = _SOURCE_GATE_DEFAULTS["aistudio"][1]
     agy_content_block_seconds: int = 3600
     fabricated_turn_guard: bool = True
     effort_routing: bool = True
@@ -131,11 +148,56 @@ class RouteSettings:
     live_streaming: bool = True
     perf_enabled: bool = True
     classifier_default_budget_tokens: int = 500_000
+    source_gate_overrides: Mapping[str, tuple[int, float]] = field(default_factory=dict, kw_only=True)
+    source_rate_overrides: Mapping[str, int] = field(default_factory=dict, kw_only=True)
+    source_queue_overrides: Mapping[str, float] = field(default_factory=dict, kw_only=True)
+    bridge_failure_cooldowns: Mapping[str, float] = field(
+        default_factory=lambda: dict(_BRIDGE_FAILURE_COOLDOWN_DEFAULTS), kw_only=True)
+
+    @property
+    def source_gate_limits(self) -> dict[str, tuple[int, float]]:
+        """Effective channel policies, retaining the legacy AI Studio settings fields."""
+        return {**_SOURCE_GATE_DEFAULTS, "aistudio": (self.aistudio_max_inflight, self.aistudio_first_content_seconds),
+                **self.source_gate_overrides}
+
+    @property
+    def source_gate_rates(self) -> dict[str, int]:
+        """Effective per-channel hard admissions-per-minute caps (0 disables draining)."""
+        return {**_SOURCE_RATE_DEFAULTS, **self.source_rate_overrides}
+
+    @property
+    def source_gate_queues(self) -> dict[str, float]:
+        """Effective per-channel capacity queue seconds for requests with no other usable candidate."""
+        return {**_SOURCE_QUEUE_DEFAULTS, **self.source_queue_overrides}
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> RouteSettings:
         """Build route settings from ``MPGATEWAY_*`` env vars with legacy ``UNICLAUDE_*`` fallbacks."""
         env = os.environ if environ is None else environ
+        source_limits = {}
+        for channel, (default_cap, default_seconds) in _SOURCE_GATE_DEFAULTS.items():
+            prefix = channel.upper().replace("-", "_")
+            prefixes = (f"MPGATEWAY_{prefix}", "UNICLAUDE_AISTUDIO") if channel == "aistudio" else (f"MPGATEWAY_{prefix}",)
+            source_limits[channel] = (
+                max(0, _env_int(env, tuple(f"{key}_MAX_INFLIGHT" for key in prefixes), default_cap)),
+                max(0.0, _env_float(env, tuple(f"{key}_FIRST_CONTENT_SECONDS" for key in prefixes), default_seconds)),
+            )
+        aistudio_cap, aistudio_seconds = source_limits.pop("aistudio")
+        source_rates = {
+            channel: max(0, _env_int(env, (f"MPGATEWAY_{channel.upper().replace('-', '_')}_MAX_PER_MINUTE",),
+                                     _SOURCE_RATE_DEFAULTS.get(channel, 0)))
+            for channel in _SOURCE_GATE_DEFAULTS
+        }
+        source_queues = {
+            channel: max(0.0, _env_float(env, (f"MPGATEWAY_{channel.upper().replace('-', '_')}_QUEUE_SECONDS",),
+                                         _SOURCE_QUEUE_DEFAULTS.get(channel, 0.0)))
+            for channel in _SOURCE_GATE_DEFAULTS
+        }
+        bridge_cooldowns = {
+            channel: max(1.0, _env_float(
+                env, (f"MPGATEWAY_{channel.upper().replace('-', '_')}_FAILURE_COOLDOWN_SECONDS",), default))
+            for channel, default in _BRIDGE_FAILURE_COOLDOWN_DEFAULTS.items()
+        }
         return cls(
             max_attempts=max(1, _env_int(env, ("MPGATEWAY_ROUTE_MAX_ATTEMPTS", "UNICLAUDE_ROUTE_MAX_ATTEMPTS"), 20)),
             transient_retries=max(0, min(3, _env_int(
@@ -146,10 +208,12 @@ class RouteSettings:
                 env, ("MPGATEWAY_ROUTE_LIVE_PEEK_SECONDS", "UNICLAUDE_ROUTE_LIVE_PEEK_SECONDS"), 20.0)),
             live_peek_bytes=max(1024, _env_int(
                 env, ("MPGATEWAY_ROUTE_LIVE_PEEK_BYTES", "UNICLAUDE_ROUTE_LIVE_PEEK_BYTES"), 64 * 1024)),
-            aistudio_max_inflight=max(0, _env_int(
-                env, ("MPGATEWAY_AISTUDIO_MAX_INFLIGHT", "UNICLAUDE_AISTUDIO_MAX_INFLIGHT"), 1)),
-            aistudio_first_content_seconds=max(0.0, _env_float(
-                env, ("MPGATEWAY_AISTUDIO_FIRST_CONTENT_SECONDS", "UNICLAUDE_AISTUDIO_FIRST_CONTENT_SECONDS"), 45.0)),
+            aistudio_max_inflight=aistudio_cap,
+            aistudio_first_content_seconds=aistudio_seconds,
+            source_gate_overrides=source_limits,
+            source_rate_overrides=source_rates,
+            source_queue_overrides=source_queues,
+            bridge_failure_cooldowns=bridge_cooldowns,
             agy_content_block_seconds=max(0, _env_int(
                 env, ("MPGATEWAY_AGY_CONTENT_BLOCK_SECONDS", "UNICLAUDE_AGY_CONTENT_BLOCK_SECONDS"), 3600)),
             fabricated_turn_guard=_env_bool(
@@ -231,6 +295,11 @@ class _RunState:
     agy_rejected: bool = False
     deferred: dict[str, tuple[UpstreamFailure, CandidateSpec]] = field(default_factory=dict)
     retry_counts: dict[str, int] = field(default_factory=dict)
+    # Wall-clock time before which a deferred retry of a candidate must not run (its told Retry-After).
+    retry_not_before: dict[str, float] = field(default_factory=dict)
+    # Candidates skipped only because their channel was busy or draining: (route, candidate key).
+    capacity_skips: list[tuple[str, str]] = field(default_factory=list)
+    queue_deadline: float | None = None
     slots_used: int = 0
     primary_candidate_count: int = 0
     image_body: dict[str, Any] | None = None
@@ -276,7 +345,8 @@ class RouteRunner:
         self.log_sink = log_sink
         self.count_tokens = count_tokens
         self.pricing = pricing
-        self.source_gate = SourceGate({"aistudio": self.settings.aistudio_max_inflight})
+        self.source_gate = SourceGate(self.settings.source_gate_limits, self.settings.source_gate_rates,
+                                      queues=self.settings.source_gate_queues)
         self.request_classes: dict[str, int] = {}
         self.context_stats: dict[str, dict[str, int]] = {}
         self.mid_system = {"demoted": 0, "control_only_dropped": 0}
@@ -376,7 +446,13 @@ class RouteRunner:
             return "antigravity" if name.lower().startswith("antigravity-") else ""
         return self._channel_for(table, name)
 
+    def _bridge_failure(self, candidate: CandidateSpec, failure: UpstreamFailure) -> UpstreamFailure:
+        """Apply the channel's web-bridge failure semantics (told short cooldown, no hard ladder)."""
+        cooldown = self.settings.bridge_failure_cooldowns.get(candidate.channel)
+        return failure if cooldown is None else as_bridge_failure(failure, cooldown)
+
     def _mark_failure(self, candidate: CandidateSpec, failure: UpstreamFailure) -> None:
+        failure = self._bridge_failure(candidate, failure)
         self.health.mark_failure(
             candidate.id, failure, channel=candidate.channel,
             channel_members=lambda ch=candidate.channel: self._channel_members(ch),
@@ -752,8 +828,14 @@ class RouteRunner:
                         request_body, agy_doc=self._agy_doc(), coding=False)
                 request_body = self._compile_agy_messages(request_body)
             vision_started = time.monotonic()
+            # The vision call shares the candidate channel's admission and first-content limits.
+            refused = self.source_gate.admit(spec.channel)
+            if refused:
+                return None, local("vision_preprocess_unavailable", phase="preprocess", message=refused)
             try:
-                message, meta = await self._aggregate_call_meta(spec, request_body, {}, route_name="vision")
+                message, meta = await self._aggregate_call_meta(
+                    spec, request_body, {}, route_name="vision",
+                    content_deadline=self.source_gate.content_deadline(spec.channel))
             except CandidateFailure as exc:
                 self._emit_perf(state, kind="attempt", status="error", candidate=spec,
                                 http_status=exc.failure.http_status or None, started=vision_started,
@@ -761,6 +843,8 @@ class RouteRunner:
                 if exc.failure.local_code not in _LOCAL_CANDIDATE_SKIPS:
                     self._mark_failure(spec, exc.failure)
                 return None, exc.failure.at("preprocess")
+            finally:
+                self.source_gate.release(spec.channel)
             self._emit_perf(state, kind="attempt", status="success", candidate=spec, http_status=200,
                             started=vision_started, usage=message.get("usage"), role="vision",
                             headers_at=meta["headers_at"], first_content=meta["first_content_at"],
@@ -1473,7 +1557,20 @@ class RouteRunner:
                                         cut=None, started_leg=started_leg, attempt_no=attempt_no,
                                         timings=timings, upstream_stream=stream.upstream_stream)
 
-        return RouteOutcome(status=200, stream=relay(), headers={})
+        async def abandon() -> None:
+            finalize = getattr(runner.plugins, "finalize_stream_filter", None)
+            if callable(finalize) and tool_filter is not None:
+                finalize(tool_filter, commit=False, reason="client_cancelled")
+            runner._finish_live_cancelled(state, candidate, started_leg=started_leg, attempt_no=attempt_no,
+                                          timings=timings, upstream_stream=stream.upstream_stream)
+            try:
+                if peek.pending is not None and not peek.pending.done():
+                    await _settle(peek.pending)
+                await stream.aclose()
+            finally:
+                release()
+
+        return RouteOutcome(status=200, stream=GuardedStream(relay(), abandon), headers={})
 
     def _finish_live_success(self, state: _RunState, candidate: CandidateSpec, message: dict[str, Any], *,
                              session: str | None, effort_meta: Mapping[str, Any], cut: dict[str, Any] | None,
@@ -1696,7 +1793,7 @@ class RouteRunner:
         )
 
         index = 0
-        while index < len(specs):
+        while index < len(specs) or await self._await_capacity(state, specs, automode_deadline=automode_deadline):
             route_name, cand_key, is_retry = specs[index]
             current_index = index
             index += 1
@@ -1732,6 +1829,7 @@ class RouteRunner:
             if busy:
                 state.other_failure = True
                 state.errors.append({"model": candidate.id, "skipped": busy})
+                self._note_capacity_skip(state, route_name, cand_key)
                 continue
             if request.offload_retrim is not None:
                 cand_budget = self._effective_budget_for(request, cand_upstream, candidate=candidate)
@@ -1767,7 +1865,8 @@ class RouteRunner:
                     log["number_of_retries"] += 1
                     self._note_automode(request.automode_protocol, "retry", candidate.id)
                 else:
-                    await asyncio.sleep(self.settings.retry_backoff_s * retry_no)
+                    told_wait = state.retry_not_before.pop(candidate.id, 0.0) - time.time()
+                    await asyncio.sleep(max(self.settings.retry_backoff_s * retry_no, told_wait))
                     log["number_of_retries"] += 1
 
             candidate_body: dict[str, Any] = payload
@@ -1813,10 +1912,11 @@ class RouteRunner:
             attempt_started = time.monotonic()
             attempt_no = state.slots_used
             effort_meta: dict[str, Any] = {}
-            acquired = self.source_gate.acquire(candidate.channel)
-            if not acquired:
+            refused = self.source_gate.admit(candidate.channel)
+            if refused:
                 state.other_failure = True
-                state.errors.append({"model": candidate.id, "skipped": f"{candidate.channel}_busy"})
+                state.errors.append({"model": candidate.id, "skipped": refused})
+                self._note_capacity_skip(state, route_name, cand_key)
                 continue
             handed_off = False
             try:
@@ -1864,9 +1964,7 @@ class RouteRunner:
                                          mode="search_takeover", upstream_stream=False)
                 shaped, headers = self._upstream_headers(call_candidate, request, shaped, candidate_headers, cache,
                                                          native_search=native_search)
-                content_deadline = None
-                if candidate.channel == "aistudio" and self.settings.aistudio_first_content_seconds > 0:
-                    content_deadline = asyncio.get_running_loop().time() + self.settings.aistudio_first_content_seconds
+                content_deadline = self.source_gate.content_deadline(candidate.channel)
                 live = (self.settings.live_streaming and request.stream and request.path == "/v1/messages"
                         and not request.automode_protocol and not (state.recovering and not subscription_review))
                 force_stream = not (subscription_review and not request.stream)
@@ -2538,7 +2636,17 @@ class RouteRunner:
                                         cut=None, started_leg=started_leg, attempt_no=attempt_no,
                                         timings=timings, upstream_stream=True, mode="live")
 
-        return RouteOutcome(status=200, stream=relay(), kind="passthrough")
+        async def abandon() -> None:
+            runner._finish_live_cancelled(state, candidate, started_leg=started_leg, attempt_no=attempt_no,
+                                          timings={"headers_at": headers_at}, upstream_stream=True, mode="live")
+            close = getattr(response.stream, "aclose", None)
+            try:
+                if close is not None:
+                    await close()
+            finally:
+                runner.source_gate.release(candidate.channel)
+
+        return RouteOutcome(status=200, stream=GuardedStream(relay(), abandon), kind="passthrough")
 
     def _generic_live_outcome(self, state: _RunState, stream: CandidateStream, peek: _Peek,
                               candidate: CandidateSpec, effort_meta: Mapping[str, Any], *,
@@ -2614,7 +2722,17 @@ class RouteRunner:
                                         cut=None, started_leg=started_leg, attempt_no=attempt_no,
                                         timings=timings, upstream_stream=stream.upstream_stream, mode="live")
 
-        return RouteOutcome(status=200, stream=relay())
+        async def abandon() -> None:
+            runner._finish_live_cancelled(state, candidate, started_leg=started_leg, attempt_no=attempt_no,
+                                          timings=timings, upstream_stream=stream.upstream_stream, mode="live")
+            try:
+                if peek.pending is not None and not peek.pending.done():
+                    await _settle(peek.pending)
+                await stream.aclose()
+            finally:
+                release()
+
+        return RouteOutcome(status=200, stream=GuardedStream(relay(), abandon))
 
     async def _run_generic(self, request: InboundRequest) -> RouteOutcome:
         table = self.config_loader.table()
@@ -2632,7 +2750,11 @@ class RouteRunner:
         session = session_key(request.headers, request.payload)
         state.agy_rejected = self._agy_blocked_now(session)
         client_tier = client_effort_from_body(request.payload)
-        for route_name, cand_key in pairs:
+        specs: list[tuple[str, str, bool]] = [(route, cand, False) for route, cand in pairs]
+        index = 0
+        while index < len(specs) or await self._await_capacity(state, specs):
+            route_name, cand_key, _ = specs[index]
+            index += 1
             if state.slots_used >= self.settings.max_attempts:
                 break
             candidate = table.candidate_spec(route_name, cand_key)
@@ -2644,24 +2766,25 @@ class RouteRunner:
                 state.errors.append({"model": candidate.id, "skipped": "agy_content_rejected"})
                 continue
             sp_key = safe_name(candidate.species) if candidate.upstream else None
-            skip = (self.health.skip_reason(candidate.id, channel=candidate.channel, species_key=sp_key)
-                    or self.source_gate.busy(candidate.channel))
+            health_skip = self.health.skip_reason(candidate.id, channel=candidate.channel, species_key=sp_key)
+            skip = health_skip or self.source_gate.busy(candidate.channel)
             if skip:
-                if skip.endswith("_busy"):
+                if not health_skip:  # A busy or draining channel is a capacity skip, not a context verdict.
                     state.other_failure = True
+                    self._note_capacity_skip(state, route_name, cand_key)
                 state.errors.append({"model": candidate.id, "skipped": skip})
                 continue
-            if not self.source_gate.acquire(candidate.channel):
+            refused = self.source_gate.admit(candidate.channel)
+            if refused:
                 state.other_failure = True
-                state.errors.append({"model": candidate.id, "skipped": f"{candidate.channel}_busy"})
+                state.errors.append({"model": candidate.id, "skipped": refused})
+                self._note_capacity_skip(state, route_name, cand_key)
                 continue
             handed_off = False
             state.slots_used += 1
             attempt_started = time.monotonic()
             attempt_no = state.slots_used
-            content_deadline = None
-            if candidate.channel == "aistudio" and self.settings.aistudio_first_content_seconds > 0:
-                content_deadline = asyncio.get_running_loop().time() + self.settings.aistudio_first_content_seconds
+            content_deadline = self.source_gate.content_deadline(candidate.channel)
             try:
                 role_route = table.aliases.get(route_name, route_name) if route_name not in table.route_order else route_name
                 shaped, harness_binding = self._shape(candidate, dict(request.payload), role_route, request,
@@ -2805,6 +2928,7 @@ class RouteRunner:
                         session: str | None, compaction_cfg: Mapping[str, Any], next_index: int,
                         specs: list[tuple[str, str, bool]], *,
                         automode_deadline: float | None = None) -> RouteOutcome | None:
+        failure = self._bridge_failure(candidate, failure)
         request = state.request
         category = failure.category
         log = self._log_record(state)
@@ -2849,6 +2973,42 @@ class RouteRunner:
         state.errors.append({"model": candidate.id, "status": failure.http_status, "error": failure_details(failure)})
         return None
 
+    @staticmethod
+    def _note_capacity_skip(state: _RunState, route_name: str, cand_key: str) -> None:
+        if all(key != cand_key for _, key in state.capacity_skips):
+            state.capacity_skips.append((route_name, cand_key))
+
+    async def _await_capacity(self, state: _RunState, specs: list[tuple[str, str, bool]], *,
+                              automode_deadline: float | None = None) -> bool:
+        """With the chain otherwise spent, wait for a busy or draining candidate's channel and requeue it.
+
+        Returns True after appending the capacity-skipped candidates to ``specs`` (the route loop goes on),
+        False when there is nothing to wait for, no attempt budget left, or the queue deadline passed.
+        """
+        if not state.capacity_skips or state.slots_used >= self.settings.max_attempts:
+            return False
+        skips, state.capacity_skips = state.capacity_skips, []
+        channels = [self._channel_for(state.table, key) for _, key in skips]
+        if state.queue_deadline is None:
+            wait_s = max(self.source_gate.queue_seconds(channel) for channel in channels)
+            state.queue_deadline = time.monotonic() + wait_s
+            if automode_deadline is not None:
+                state.queue_deadline = min(state.queue_deadline, automode_deadline)
+        if state.queue_deadline <= time.monotonic():
+            return False
+        log = self._log_record(state)
+        waited_from = time.monotonic()
+        freed = await self.source_gate.wait_for_capacity(channels, state.queue_deadline)
+        waited = round(time.monotonic() - waited_from, 3)
+        if freed is None:
+            for channel in dict.fromkeys(channels):
+                state.errors.append({"model": channel, "skipped": f"{channel}_queue_expired", "waited_s": waited})
+            log["attempt_trail"].append(f"QUEUE EXPIRED {','.join(dict.fromkeys(channels))} after {waited}s")
+            return False
+        log["attempt_trail"].append(f"QUEUED {freed} {waited}s")
+        specs.extend((route, key, False) for route, key in skips)
+        return True
+
     def _defer_retry(self, state: _RunState, candidate: CandidateSpec, failure: UpstreamFailure, next_index: int,
                      specs: list[tuple[str, str, bool]], *, automode_deadline: float | None = None) -> bool:
         settings = self.settings
@@ -2880,6 +3040,8 @@ class RouteRunner:
         if state.slots_used + len(ahead) >= settings.max_attempts:
             return False
         state.retry_counts[candidate.id] = state.retry_counts.get(candidate.id, 0) + 1
+        if failure.category == "rate" and failure.retry_at is not None:
+            state.retry_not_before[candidate.id] = failure.retry_at
         insert_at = next((i for i in range(next_index, len(specs))
                           if self.health.skip_reason(specs[i][1], channel=self._channel_for(table, specs[i][1]),
                                                      species_key=self._species_key_for(table, specs[i][1]))),
@@ -2949,6 +3111,7 @@ class RouteRunner:
 
     def status(self) -> dict[str, Any]:
         """Counters for operator views (request classes, source gate, context verdicts, mid-system)."""
-        return {"request_classes": dict(self.request_classes),
-                "aistudio_queue_guard": self.source_gate.status(self.settings.aistudio_first_content_seconds),
-                "mid_system": dict(self.mid_system)}
+        queue_guard = self.source_gate.status()
+        channels = queue_guard.pop("channels")
+        return {"request_classes": dict(self.request_classes), "aistudio_queue_guard": queue_guard,
+                "source_queue_guard": channels, "mid_system": dict(self.mid_system)}

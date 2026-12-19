@@ -319,6 +319,31 @@ def test_file_lock_mutual_exclusion_and_symlink_rejection(tmp_path: Path) -> Non
     assert victim.read_bytes() == b"untouched"
 
 
+def test_file_lock_nonblocking_fails_fast_and_can_be_reacquired(tmp_path: Path) -> None:
+    lock = tmp_path / "mutex.lock"
+    released = threading.Event()
+    ready = threading.Event()
+
+    def holder() -> None:
+        with file_lock(lock):
+            ready.set()
+            released.wait(2)
+
+    thread = threading.Thread(target=holder)
+    thread.start()
+    try:
+        assert ready.wait(2)
+        with pytest.raises(BlockingIOError):
+            with file_lock(lock, blocking=False):
+                pytest.fail("A second owner entered the held lock.")
+    finally:
+        released.set()
+        thread.join(2)
+    assert not thread.is_alive()
+    with file_lock(lock, blocking=False):
+        assert lock.is_file()
+
+
 def test_write_file_locked_hardening_modes_symlinks_and_single_fd_rollback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -564,7 +564,7 @@ def test_serve_map_compute_apply_and_cli(tmp_path: Path) -> None:
     mappings = compute_serve_map(8850, default_subport_specs())
     assert [(m.name, m.public_port, m.local_port) for m in mappings] == [
         ("workspace", 8850, 8853), ("bifrost", 8851, 8854), ("cpa", 8852, 8855), ("code", 8856, 8859),
-        ("a2a", 8857, 8860)]
+        ("a2a", 8857, 8860), ("gw", 8858, 8861), ("gwlogin", 8862, 8863)]
     calls: list[list[str]] = []
     results = apply_serve_map(mappings, "/fake/tailscale", runner=lambda argv: (calls.append(list(argv)),
                                                                                 _proc_ok(argv))[1])
@@ -577,7 +577,9 @@ def test_serve_map_compute_apply_and_cli(tmp_path: Path) -> None:
     done = subprocess.run([sys.executable, "-m", "mpworkspace", "serve-map", "--port", "8850", "--apply",
                            "--tailscale-bin", str(fake)], capture_output=True, text=True, env=_env(), timeout=_TIMEOUT)
     assert done.returncode == 0, done.stderr
-    assert log.read_text().splitlines()[-1] == "serve --bg --https=8857 http://127.0.0.1:8860"
+    assert log.read_text().splitlines()[-2:] == [
+        "serve --bg --https=8858 http://127.0.0.1:8861", "serve --bg --https=8862 http://127.0.0.1:8863",
+    ]
     with pytest.raises(ValueError):
         compute_serve_map(8850, default_subport_specs(), serve_offset=1)  # collides with the bifrost port
 

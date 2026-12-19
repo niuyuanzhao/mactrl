@@ -80,6 +80,8 @@ def test_mpcli_external_command_reaches_docktend_list(tmp_path, monkeypatch):
         },
     }))
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    for name in ("MACTRL_PROFILE", "MACTRL_CONFIG_DIR"):  # outrank MACCTL_PROFILE; keep the host profile out
+        monkeypatch.delenv(name, raising=False)
     result = CliRunner().invoke(app, ["update", "docker", "list"], env={"MACCTL_PROFILE": str(machine)})
     assert result.exit_code == 0, result.output
     unknown = CliRunner().invoke(app, ["update", "docker", "frobnicate"], env={"MACCTL_PROFILE": str(machine)})

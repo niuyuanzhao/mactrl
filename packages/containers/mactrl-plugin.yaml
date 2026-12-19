@@ -108,7 +108,13 @@ inventory:
       - inventory
       - --json
     when_installed: mactrl-docker
-mcp_servers: {}
+mcp_servers:
+  gemini-web:
+    type: stdio
+    command: gemini-web-mcp
+    args: []
+    env: {}
+    purpose: Gemini Web search, Deep Research and media generation; outputs are saved as files and returned as paths.
 claude_settings_fragment: {}
 uninstall:
   - [mactrl-docker, --config, "{vars.docker_config}", uninstall]

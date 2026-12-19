@@ -68,7 +68,7 @@ services:
       - "--enable-proxies"
       - "--use-tmux"
       - "--tmux-socket=claude"
-      - "--claude-select={local_bin}/claude-select"
+      - "--claude-select=claude-select"
     environment_variables:
       HOME: "{home}"
       LANG: en_US.UTF-8

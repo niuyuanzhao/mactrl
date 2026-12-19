@@ -26,6 +26,8 @@ import tempfile
 import threading
 import time
 
+from _claude_select_bin import build_repo_claude_select, stage_assets_root
+
 if TYPE_CHECKING:
     from playwright.sync_api import BrowserContext, Page, Response, Route
 
@@ -295,8 +297,15 @@ class EdgeWorkspaceHarness:
         assert not re.search(r"\b(?:pbcopy|pbpaste|8850)\b", sanitized), "unsafe tmux fixture configuration"
         self._tmux_conf = self.root / "tmux.conf"
         self._tmux_conf.write_text(sanitized, encoding="utf-8")
-        self._env.update(TMUX_TMPDIR=str(self._socket_root), CLAUDE_SELECT_TMUX_BIN=self._tmux_bin,
-                         CLAUDE_SELECT_TMUX_CONF=str(self._tmux_conf))
+        self._claude_select_bin = build_repo_claude_select()
+        assets_root = stage_assets_root(self.root)
+        self._env.update(
+            TMUX_TMPDIR=str(self._socket_root),
+            CLAUDE_SELECT_BIN=str(self._claude_select_bin),
+            CLAUDE_SELECT_TMUX_BIN=self._tmux_bin,
+            CLAUDE_SELECT_TMUX_CONF=str(self._tmux_conf),
+            MACTRL_ASSETS_DIR=str(assets_root),
+        )
         self._resources.callback(self._cleanup, self._stop_tmux)
 
     def tmux(self, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -378,7 +387,7 @@ class EdgeWorkspaceHarness:
                "--docs-root", str(self.docs), "--state-dir", str(self.state), "--cache-dir", str(self.cache),
                "--sessions-root", str(self.home / ".claude" / "projects"), "--tmux-socket", self._socket_name]
         if self.use_tmux:
-            cmd += ["--use-tmux", "--claude-select", str(_ASSETS / "claude-select")]
+            cmd += ["--use-tmux", "--claude-select", str(self._claude_select_bin)]
         if self._password is not None:
             from mpworkspace.auth import encode_password_record, write_password_file
 

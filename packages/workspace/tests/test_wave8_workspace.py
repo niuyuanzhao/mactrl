@@ -680,6 +680,64 @@ def test_bundle_settings_reach_factories_and_bad_files_refuse_start(tmp_path: Pa
     toml_file = tmp_path / "bundles.toml"
     toml_file.write_text('[voice]\nmodel = "x"\n', encoding="utf-8")
     assert main_mod.load_bundle_settings(toml_file) == {"voice": {"model": "x"}}
+
+
+def test_open_menu_passes_popup_ctx_and_socket_to_claude_select(tmp_path: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    cs_bin = bin_dir / "claude-select"
+    cs_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    cs_bin.chmod(0o755)
+    calls: list[list[str]] = []
+
+    def fake_runner(argv: Sequence[str]):
+        calls.append(list(argv))
+        if "list-clients" in argv:
+            return _proc_ok(argv, b"/dev/ttys001\t1234\t/tmp/tmux-test/claude\tcode\t140\t40\t140\t38\t@1\t\n")
+        return _proc_ok(argv)
+
+    cfg = WorkspaceConfig(docs_root=tmp_path, state_dir=tmp_path, cache_dir=tmp_path / "c",
+                          claude_select=str(cs_bin), use_tmux=True)
+    ops = TmuxWorkspaceOps(cfg, None, runner=fake_runner, tmux_enabled=True)
+
+    status, reply = ops.open_menu()
+    assert (status, reply["ok"]) == (200, True)
+    cmd = calls[-1][-1]
+    assert "CLAUDE_SELECT_SOCKET_PATH=/tmp/tmux-test/claude" in cmd
+    assert "CS_POPUP_CTX='code|140|40|140|38|@1|'" in cmd
+    assert f"{cs_bin} --popup /dev/ttys001" in cmd
+
+
+def test_client_target_caches_kinship_and_invalidates_on_client_change(tmp_path: Path) -> None:
+    calls: list[list[str]] = []
+    client_row = {"val": b"500\t%12\n"}
+
+    def fake_runner(argv: Sequence[str]):
+        cmd = list(argv)
+        calls.append(cmd)
+        if cmd and cmd[0] == "/bin/ps":
+            return _proc_ok(cmd, b"100 1\n500 100\n600 100\n")
+        if "list-clients" in cmd:
+            return _proc_ok(cmd, client_row["val"])
+        return _proc_ok(cmd)
+
+    cfg = WorkspaceConfig(docs_root=tmp_path, state_dir=tmp_path, cache_dir=tmp_path / "c", use_tmux=True)
+    ops = TmuxWorkspaceOps(cfg, None, runner=fake_runner, tmux_enabled=True)
+
+    # First call queries /bin/ps + list-clients and caches (socket_args, client_pid=500).
+    assert ops.client_target(100) == (("-L", "claude"), "%12")
+    assert sum(1 for c in calls if c and c[0] == "/bin/ps") == 1
+
+    # Second call reuses cached client_pid without invoking /bin/ps, even if pane changes.
+    client_row["val"] = b"500\t%99\n"
+    assert ops.client_target(100) == (("-L", "claude"), "%99")
+    assert sum(1 for c in calls if c and c[0] == "/bin/ps") == 1
+
+    # When client_pid 500 disappears and 600 replaces it, cache invalidates and re-runs /bin/ps.
+    client_row["val"] = b"600\t%77\n"
+    assert ops.client_target(100) == (("-L", "claude"), "%77")
+    assert sum(1 for c in calls if c and c[0] == "/bin/ps") == 2
+
     bad = tmp_path / "bad.json"
     bad.write_text(json.dumps({"no-such-bundle": {}}), encoding="utf-8")
     refused = subprocess.run([sys.executable, "-m", "mpworkspace", *_base_args(tmp_path, "--no-pty",
@@ -1401,3 +1459,276 @@ def test_static_assets_reopens_root_fd_after_in_place_directory_replacement(tmp_
             assets.read("escape.txt")
     finally:
         assets.close()
+
+
+def test_tmux_watch_sse_auth_initial_sync_mutation_push_and_disconnect_cleanup(tmp_path: Path) -> None:
+    """/api/tmux/watch requires auth, streams watch_sync, pushes message on window mutations, cleans up subs."""
+    from mpcore.watch import SseParser
+
+    state = {"active": 1, "indices": [1, 3]}
+
+    def runner(argv):
+        cmd = list(argv)
+        if "list-windows" in cmd:
+            rows = []
+            for idx in state["indices"]:
+                act = "1" if idx == state["active"] else "0"
+                rows.append(f"{idx}\t{act}\t0\twin-{idx}\t\t\t\t/tmp/p{idx}")
+            return _proc_ok(cmd, ("\n".join(rows) + "\n").encode("utf-8"))
+        if "select-window" in cmd:
+            target = cmd[-1]
+            state["active"] = int(target.rsplit(":", 1)[1])
+            return _proc_ok(cmd)
+        if "move-window" in cmd:
+            state["indices"] = list(range(1, len(state["indices"]) + 1))
+            if state["active"] not in state["indices"]:
+                state["active"] = state["indices"][0]
+            return _proc_ok(cmd)
+        return _proc_ok(cmd)
+
+    # 1. Auth required when require_password=True.
+    auth_dir = tmp_path / "auth"
+    auth_dir.mkdir()
+    pw_record = encode_password_record("watch-pass")
+    auth_cfg = _make_config(
+        auth_dir,
+        use_tmux=True,
+        require_password=True,
+        password_record=pw_record,
+        cookie_secret="k" * 64,
+    )
+    auth_ops = TmuxWorkspaceOps(auth_cfg, TerminalService(auth_cfg), runner=runner)
+
+    async def check_auth() -> None:
+        async with _Serve(create_workspace_app(auth_cfg, tmux_ops=auth_ops)) as base:
+            unauth = await _fetch(base + "/api/tmux/watch", headers=_FETCH)
+            assert unauth.code == 401
+
+    asyncio.run(check_auth())
+
+    # 2. Authenticated SSE stream: watch_sync -> select_window -> compact_windows -> disconnect cleanup.
+    live_dir = tmp_path / "live"
+    live_dir.mkdir()
+    cfg = _make_config(live_dir, use_tmux=True)
+    ops = TmuxWorkspaceOps(cfg, TerminalService(cfg), runner=runner)
+
+    async def run() -> None:
+        app = create_workspace_app(cfg, tmux_ops=ops)
+        async with _Serve(app) as base:
+            port = int(base.rsplit(":", 1)[1])
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            parser = SseParser()
+            events: list[Any] = []
+
+            async def _read_next_event() -> Any:
+                while not events:
+                    chunk = await asyncio.wait_for(reader.read(4096), _TIMEOUT)
+                    assert chunk, "SSE stream closed prematurely"
+                    events.extend(parser.feed(chunk))
+                return events.pop(0)
+
+            try:
+                writer.write(
+                    b"GET /api/tmux/watch HTTP/1.1\r\n"
+                    b"Host: 127.0.0.1\r\n"
+                    b"Sec-Fetch-Site: same-origin\r\n"
+                    b"Connection: keep-alive\r\n\r\n"
+                )
+                await writer.drain()
+                header_buf = b""
+                while b"\r\n\r\n" not in header_buf:
+                    piece = await asyncio.wait_for(reader.read(4096), _TIMEOUT)
+                    assert piece
+                    header_buf += piece
+                head, rest = header_buf.split(b"\r\n\r\n", 1)
+                head_text = head.decode("latin1")
+                assert "200 OK" in head_text
+                assert "text/event-stream" in head_text.lower()
+                assert "cache-control: no-cache" in head_text.lower()
+
+                # Unchunk HTTP/1.1 chunked body if Transfer-Encoding: chunked is used.
+                is_chunked = "transfer-encoding: chunked" in head_text.lower()
+                raw_buf = bytearray(rest)
+
+                async def _read_sse_event() -> Any:
+                    while not events:
+                        if is_chunked:
+                            while b"\r\n" not in raw_buf:
+                                more = await asyncio.wait_for(reader.read(4096), _TIMEOUT)
+                                assert more
+                                raw_buf.extend(more)
+                            crlf = raw_buf.index(b"\r\n")
+                            size = int(raw_buf[:crlf].split(b";", 1)[0], 16)
+                            del raw_buf[:crlf + 2]
+                            while len(raw_buf) < size + 2:
+                                more = await asyncio.wait_for(reader.read(4096), _TIMEOUT)
+                                assert more
+                                raw_buf.extend(more)
+                            payload_bytes = bytes(raw_buf[:size])
+                            del raw_buf[:size + 2]
+                            events.extend(parser.feed(payload_bytes))
+                        else:
+                            if raw_buf:
+                                payload_bytes = bytes(raw_buf)
+                                raw_buf.clear()
+                            else:
+                                payload_bytes = await asyncio.wait_for(reader.read(4096), _TIMEOUT)
+                                assert payload_bytes
+                            events.extend(parser.feed(payload_bytes))
+                    return events.pop(0)
+
+                ev0 = await _read_sse_event()
+                assert ev0.event == "watch_sync"
+                d0 = json.loads(ev0.data)
+                assert d0["type"] == "windows" and d0["ok"] is True
+                assert [(w["i"], w["active"]) for w in d0["ws"]] == [(1, True), (3, False)]
+                assert ops._watch_subs == 1
+
+                # Select window 3 -> immediate `message` push.
+                r_sel = await _fetch(
+                    base + "/api/tmux/select",
+                    method="POST",
+                    headers={"Content-Type": "application/json", **_FETCH},
+                    body=json.dumps({"i": 3}).encode(),
+                )
+                assert r_sel.code == 200 and json.loads(r_sel.body) == {"ok": True}
+                ev1 = await _read_sse_event()
+                assert ev1.event == "message"
+                d1 = json.loads(ev1.data)
+                assert d1["type"] == "windows" and d1["ok"] is True
+                assert [(w["i"], w["active"]) for w in d1["ws"]] == [(1, False), (3, True)]
+
+                # Compact windows -> immediate `message` push with renumbered [1, 2].
+                r_cmp = await _fetch(base + "/api/tmux/compact", method="POST", headers=_FETCH, body=b"{}")
+                assert r_cmp.code == 200 and json.loads(r_cmp.body) == {"ok": True}
+                ev2 = await _read_sse_event()
+                assert ev2.event == "message"
+                d2 = json.loads(ev2.data)
+                assert d2["type"] == "windows" and d2["ok"] is True
+                assert [w["i"] for w in d2["ws"]] == [1, 2]
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+            # Server detects closed connection and decrements subscriber count to 0.
+            deadline = time.monotonic() + _TIMEOUT
+            while ops._watch_subs != 0 and time.monotonic() < deadline:
+                await asyncio.sleep(0.02)
+            assert ops._watch_subs == 0
+
+    asyncio.run(run())
+
+
+def test_isolated_tmux_wait_for_realtime_watch_latency_and_zero_orphans(tmp_path: Path) -> None:
+    """Real isolated tmux wait-for -S mp_ws_tmux wakes /api/tmux/watch in < 500ms and leaves zero orphans."""
+    import shutil
+    import tempfile
+    from mpcore.watch import SseParser
+
+    socket = f"mp-w-{secrets.token_hex(3)}"
+    # Keep TMUX_TMPDIR short so the Unix domain socket path stays under macOS's 104-byte sun_path limit.
+    tmux_tmpdir = Path(tempfile.mkdtemp(prefix="mpw-", dir="/tmp"))
+    tmux_env = {**os.environ, "TMUX_TMPDIR": str(tmux_tmpdir)}
+    tmux_env.pop("TMUX", None)
+
+    def _iso_tmux(*args: str) -> subprocess.CompletedProcess:
+        return subprocess.run([_TMUX, "-L", socket, *args], capture_output=True, text=True, timeout=10, env=tmux_env)
+
+    def _wait_for_pids() -> list[int]:
+        ps = subprocess.run(["/bin/ps", "-Ao", "pid=,command="], capture_output=True, text=True, timeout=5)
+        pids = []
+        for line in ps.stdout.splitlines():
+            if socket in line and "wait-for" in line and "mp_ws_tmux" in line:
+                tok = line.strip().split(None, 1)[0]
+                if tok.isdigit():
+                    pids.append(int(tok))
+        return pids
+
+    start = _iso_tmux("-f", "/dev/null", "new-session", "-d", "-s", "code", "-n", "win-a", "/bin/sh")
+    assert start.returncode == 0, start.stderr
+    try:
+        cfg = _make_config(tmp_path, use_tmux=True)
+        cfg = cfg.model_copy(update={"tmux_socket": socket})
+        ops = TmuxWorkspaceOps(cfg, TerminalService(cfg), tmux_bin=_TMUX, tmux_tmpdir=tmux_tmpdir)
+
+        async def run() -> None:
+            app = create_workspace_app(cfg, tmux_ops=ops)
+            async with _Serve(app) as base:
+                port = int(base.rsplit(":", 1)[1])
+                reader, writer = await asyncio.open_connection("127.0.0.1", port)
+                parser = SseParser()
+                events: list[Any] = []
+                try:
+                    writer.write(
+                        b"GET /api/tmux/watch HTTP/1.1\r\n"
+                        b"Host: 127.0.0.1\r\n"
+                        b"Sec-Fetch-Site: same-origin\r\n"
+                        b"Connection: keep-alive\r\n\r\n"
+                    )
+                    await writer.drain()
+                    header_buf = b""
+                    while b"\r\n\r\n" not in header_buf:
+                        header_buf += await asyncio.wait_for(reader.read(4096), _TIMEOUT)
+                    head, rest = header_buf.split(b"\r\n\r\n", 1)
+                    is_chunked = "transfer-encoding: chunked" in head.decode("latin1").lower()
+                    raw_buf = bytearray(rest)
+
+                    async def _next_event() -> Any:
+                        while not events:
+                            if is_chunked:
+                                while b"\r\n" not in raw_buf:
+                                    more = await asyncio.wait_for(reader.read(4096), _TIMEOUT)
+                                    assert more
+                                    raw_buf.extend(more)
+                                crlf = raw_buf.index(b"\r\n")
+                                size = int(raw_buf[:crlf].split(b";", 1)[0], 16)
+                                del raw_buf[:crlf + 2]
+                                while len(raw_buf) < size + 2:
+                                    more = await asyncio.wait_for(reader.read(4096), _TIMEOUT)
+                                    assert more
+                                    raw_buf.extend(more)
+                                chunk = bytes(raw_buf[:size])
+                                del raw_buf[:size + 2]
+                                events.extend(parser.feed(chunk))
+                            else:
+                                chunk = bytes(raw_buf) if raw_buf else await asyncio.wait_for(reader.read(4096), _TIMEOUT)
+                                raw_buf.clear()
+                                assert chunk
+                                events.extend(parser.feed(chunk))
+                        return events.pop(0)
+
+                    ev0 = await _next_event()
+                    assert ev0.event == "watch_sync"
+                    assert [w["name"] for w in json.loads(ev0.data)["ws"]] == ["win-a"]
+
+                    # Wait until the watcher's tmux wait-for subprocess is live.
+                    deadline = time.monotonic() + 3.0
+                    while not _wait_for_pids() and time.monotonic() < deadline:
+                        await asyncio.sleep(0.02)
+                    assert _wait_for_pids(), "watcher must spawn tmux wait-for mp_ws_tmux"
+
+                    # Mutate tmux directly and signal mp_ws_tmux (simulating tmux hook) -> measure end-to-end latency.
+                    assert _iso_tmux("new-window", "-t", "=code:", "-n", "win-b", "/bin/sh").returncode == 0
+                    t0 = time.monotonic()
+                    assert _iso_tmux("wait-for", "-S", "mp_ws_tmux").returncode == 0
+                    ev1 = await _next_event()
+                    elapsed_ms = (time.monotonic() - t0) * 1000.0
+                    assert ev1.event == "message"
+                    d1 = json.loads(ev1.data)
+                    assert d1["type"] == "windows" and d1["ok"] is True
+                    assert [w["name"] for w in d1["ws"]] == ["win-a", "win-b"]
+                    assert elapsed_ms < 500.0, f"wait-for wakeup took {elapsed_ms:.1f}ms (>= 500ms)"
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
+
+        asyncio.run(run())
+
+        # After close_workspace_app -> ops.close(), zero orphan tmux wait-for processes may remain.
+        deadline = time.monotonic() + 2.0
+        while _wait_for_pids() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert _wait_for_pids() == [], f"orphan wait-for processes remain: {_wait_for_pids()}"
+    finally:
+        _iso_tmux("kill-server")
+        shutil.rmtree(tmux_tmpdir, ignore_errors=True)

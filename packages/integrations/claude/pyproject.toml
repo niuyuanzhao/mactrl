@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "claude-code-kit"
 version = "0.2.0"
-description = "Claude Code managed settings, hooks, MCP registry, tmux session selector TUI, and session supervisor."
+description = "Claude Code managed settings, hooks, MCP registry, tmux assets, and session supervisor."
 license = { text = "MIT" }
 requires-python = ">=3.12"
 dependencies = [
@@ -14,12 +14,9 @@ dependencies = [
     "mactrl-transcripts>=0.2.0,<0.3.0",
     "pydantic>=2.0",
     "PyYAML>=6.0",
-    "rich>=13.0",
-    "textual>=0.80",
 ]
 
 [project.scripts]
-claude-select = "mpclaude.__main__:main"
 claude-session-supervisor = "mpclaude.session_supervisor:main"
 claude-status = "mpclaude.session_supervisor:status_main"
 mpclaude-setup = "mpclaude.claude_setup:main"

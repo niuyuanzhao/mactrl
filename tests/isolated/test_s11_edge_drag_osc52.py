@@ -46,11 +46,12 @@ from typing import Any
 
 import pytest
 
+from _claude_select_bin import build_repo_claude_select, stage_assets_root
+
 _PLATFORM_ROOT = Path(__file__).resolve().parents[2]
 _WEB_DIR = _PLATFORM_ROOT / "packages" / "web"
 _VENDOR_DIST = _WEB_DIR / "vendor" / "dist"
 _ASSETS = _PLATFORM_ROOT / "packages" / "integrations" / "claude" / "src" / "mpclaude" / "assets"
-_LAUNCHER = _ASSETS / "claude-select"
 _PACKAGED_CONF = _ASSETS / "tmux.conf"
 _EDGE_BIN = Path("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge")
 _TMUX_BIN = Path("/opt/homebrew/bin/tmux")
@@ -73,8 +74,12 @@ def _prerequisites() -> str:
         return f"{_TMUX_BIN} is not installed"
     if not (_VENDOR_DIST / "xterm.js").is_file():
         return f"vendor/dist/xterm.js missing under {_VENDOR_DIST}"
-    if not _LAUNCHER.is_file() or not _PACKAGED_CONF.is_file():
-        return f"packaged claude-select assets missing under {_ASSETS}"
+    if not _PACKAGED_CONF.is_file():
+        return f"packaged tmux.conf missing under {_ASSETS}"
+    try:
+        build_repo_claude_select()
+    except RuntimeError as exc:
+        return str(exc)
     try:
         import playwright.sync_api  # noqa: F401
     except ImportError:
@@ -263,9 +268,11 @@ class Harness:
             "PYTHONDONTWRITEBYTECODE": "1",
             "MP_PYTHON": sys.executable,
             "SHELL": "/bin/zsh",
+            "CLAUDE_SELECT_BIN": str(self._launcher),
             "CLAUDE_SELECT_TMUX_BIN": str(_TMUX_BIN),
             "CLAUDE_SELECT_TMUX_CONF": str(conf),
             "CLAUDE_SELECT_TEST_SHELL": "1",
+            "MACTRL_ASSETS_DIR": str(stage_assets_root(self.root)),
         })
         return env
 
@@ -276,10 +283,11 @@ class Harness:
         for sub in ("docs", "state", "cache", "projects", "home", "home/.config", "home/.claude", "edge-profile"):
             (self.root / sub).mkdir(parents=True, exist_ok=True)
         self.conf = self._write_conf()
+        self._launcher = build_repo_claude_select()
         cmd = [sys.executable, "-m", "mpworkspace", "--docs-root", str(self.root / "docs"),
                "--state-dir", str(self.root / "state"), "--cache-dir", str(self.root / "cache"),
                "--static-dir", str(_WEB_DIR), "--host", "127.0.0.1", "--port", "0", "--serve-offset", "0",
-               "--use-tmux", "--tmux-socket", self.socket_name, "--claude-select", str(_LAUNCHER),
+               "--use-tmux", "--tmux-socket", self.socket_name, "--claude-select", str(self._launcher),
                "--no-background", "--sessions-root", str(self.root / "projects")]
         self._log = open(self.log_path, "wb")
         self.proc = subprocess.Popen(cmd, env=self._server_env(self.conf, home), cwd=str(self.root),

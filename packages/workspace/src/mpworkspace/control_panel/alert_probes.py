@@ -89,7 +89,11 @@ def _chain_changes(routes: dict, fallbacks: dict, premium: tuple[str, ...], bloc
     """One condition per candidate out of a premium route chain (raised on moving out, noticed on moving back),
     plus a critical one per route left with no available candidate at all."""
     # Use the gateway's existing fallback expansion rather than a second route planner.
-    from mpgateway.config import CandidateSpec, RouteTable
+    try:
+        from mpgateway.config import CandidateSpec, RouteTable
+    except ImportError:
+        _LOG.warning("Premium route alerts require the optional gateway package.")
+        return AlertPoll(unobserved=(_ROUTE_PREFIX, _CHAIN_PREFIX))
 
     by_id = {}
     explicit = {}
@@ -202,11 +206,7 @@ class AlertProbes:
             return any(type(deadline) in (int, float) and math.isfinite(deadline) and deadline > now
                        for key in keys if (deadline := cooldowns.get(key)) is not None)
 
-        try:
-            chain = _chain_changes(routes, fallbacks, premium, blocked)
-        except ImportError:
-            _LOG.warning("Premium route alerts require the optional gateway package.")
-            return AlertPoll(locks, (_ROUTE_PREFIX, _CHAIN_PREFIX), observed)
+        chain = _chain_changes(routes, fallbacks, premium, blocked)
         return AlertPoll((*locks, *chain.conditions), chain.unobserved,
                          (*observed, *chain.observed), chain.inventories)
 

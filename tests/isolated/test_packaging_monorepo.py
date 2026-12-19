@@ -13,8 +13,8 @@ import tomllib
 import pytest
 import yaml
 
-_REWRITE_ROOT = Path(__file__).resolve().parents[3]
-_PLATFORM_ROOT = _REWRITE_ROOT / "platform"
+_PLATFORM_ROOT = Path(__file__).resolve().parents[2]
+_REWRITE_ROOT = _PLATFORM_ROOT.parent
 _PACKAGES_ROOT = _PLATFORM_ROOT / "packages"
 _TAP_ROOT = _REWRITE_ROOT / "homebrew-tap"
 _FORMULA_PATH = _TAP_ROOT / "Formula" / "mactrl.rb"
@@ -166,9 +166,8 @@ def test_p12_p19_p20_p23_p24_p27_p33_retired_generators_and_stale_paths_removed(
 
     vpn_manage = (_PACKAGES_ROOT / "integrations" / "vpnbox" / "src" / "vpnbox" / "manage.py").read_text(encoding="utf-8")
     assert "/opt/homebrew/opt/macos-platform" not in vpn_manage
-    claude_select = (_PACKAGES_ROOT / "integrations" / "claude" / "src" / "mpclaude" / "assets" / "claude-select").read_text(encoding="utf-8")
-    assert "/opt/homebrew/opt/macos-platform" not in claude_select
-    assert "${HOME:-}/.local/bin/python3" in claude_select
+    assert not (_PACKAGES_ROOT / "integrations" / "claude" / "src" / "mpclaude" / "assets" / "claude-select").exists()
+    assert (_PLATFORM_ROOT / "native" / "claude-select" / "Makefile").is_file()
 
 
 def test_p30_p31_single_monorepo_homebrew_tap_and_stamp_script(tmp_path: Path) -> None:
@@ -180,9 +179,13 @@ def test_p30_p31_single_monorepo_homebrew_tap_and_stamp_script(tmp_path: Path) -
 
     assert "<OWNER>" not in formula_text and "<OWNER>" not in readme_text
     assert 'resource "' not in formula_text
-    assert 'url "https://github.com/niuyuanzhao/mactrl/archive/refs/tags/v0.2.0.tar.gz"' in formula_text
+    assert re.search(
+        r'url "https://github\.com/[A-Za-z0-9-]+/mactrl/archive/refs/tags/v\d+\.\d+\.\d+\.tar\.gz"',
+        formula_text,
+    )
     assert 'depends_on :macos' in formula_text
     assert 'depends_on arch: :arm64' in formula_text
+    assert 'depends_on "go" => :build' in formula_text
     assert 'depends_on "uv"' in formula_text
     assert 'depends_on "python' not in formula_text
     assert "python@3.13" not in formula_text and "python@3.13" not in readme_text
@@ -190,9 +193,11 @@ def test_p30_p31_single_monorepo_homebrew_tap_and_stamp_script(tmp_path: Path) -
     assert "libexec/bin/python" not in formula_text
     assert "MACTRL_WHEELHOUSE" not in formula_text
 
-    # Builds native tcc-anchor and stages minimal core/host/cli sources into libexec/src.
+    # Builds native tcc-anchor and Go claude-select, and stages minimal core/host/cli sources into libexec/src.
     assert 'make", "-C", "native/tcc-anchor"' in formula_text
     assert 'libexec/"tcc-anchor"' in formula_text
+    assert 'make", "-C", "native/claude-select", "BUILD_DIR=#{bin}"' in formula_text
+    assert 'bin/"claude-select"' in formula_text
     assert "%w[core host cli].each" in formula_text
     assert 'libexec/"src/packages/#{pkg}"' in formula_text
     assert "packages/core[yaml-roundtrip]" in formula_text
@@ -202,6 +207,14 @@ def test_p30_p31_single_monorepo_homebrew_tap_and_stamp_script(tmp_path: Path) -
     assert "MACTRL_TCC_ANCHOR_BIN" in formula_text
     assert "MACTRL_HOMEBREW_SRC" in formula_text
     assert 'exec "${PY}" -I -B -m mpcli "$@"' in formula_text
+
+    # claude-code-kit ships zero Python claude-select/Textual code or deps.
+    claude_pyproject = tomllib.loads(
+        (_PACKAGES_ROOT / "integrations" / "claude" / "pyproject.toml").read_text(encoding="utf-8")
+    )
+    assert "claude-select" not in (claude_pyproject["project"].get("scripts") or {})
+    claude_deps = _dep_names(_PACKAGES_ROOT / "integrations" / "claude" / "pyproject.toml")
+    assert "textual" not in claude_deps and "rich" not in claude_deps
 
     if shutil.which("ruby"):
         proc = subprocess.run(["ruby", "-c", str(_FORMULA_PATH)], capture_output=True, text=True)

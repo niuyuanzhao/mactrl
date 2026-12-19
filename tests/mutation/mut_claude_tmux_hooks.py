@@ -48,23 +48,6 @@ MANIFEST = Manifest(
              "test_reconciler_writes_once_with_backups_and_stays_byte_identical",),
         ),
         MutationCase(
-            "tui_signal_exit_is_reported_as_success",
-            "packages/integrations/claude/src/mpclaude/tui.py",
-            "self.exit(return_code=128 + int(sig))",
-            "self.exit(return_code=0)",
-            ("packages/integrations/claude/tests/test_tui_parity.py::"
-             "test_signal_in_a_real_terminal_exits_with_signal_code_and_cleans_up",),
-        ),
-        MutationCase(
-            "picker_retries_detach_instead_of_exiting_on_failure",
-            "packages/integrations/claude/src/mpclaude/select_picker.py",
-            '            elif mode == "once" or not ctx.tmux.ok("detach-client"):\n                return 0',
-            '            elif mode == "once" or not (ctx.tmux.ok("detach-client") or ctx.tmux.ok("detach-client")):\n'
-            "                return 0",
-            ("packages/integrations/claude/tests/test_select_cli_parity.py::"
-             "test_run_picker_loop_exits_when_detach_fails",),
-        ),
-        MutationCase(
             "cpa_auth_policy_trusts_http_success_without_disk_readback",
             "packages/integrations/claude/src/mpclaude/cpa_auth_policy.py",
             "                ok = all(type(doc.get(k)) is type(v) and doc.get(k) == v for k, v in fields.items())",
@@ -109,13 +92,6 @@ MANIFEST = Manifest(
             "    if old is not catalog:",
             ("packages/integrations/claude/tests/test_claude_audit.py::"
              "test_first_run_only_creates_the_baseline_and_unchanged_runs_do_not_write",),
-        ),
-        MutationCase(
-            "standalone_shell_loses_its_second_status_row",
-            "packages/integrations/claude/src/mpclaude/web_shell.py",
-            '    ctx.tmux.ok("set-option", "-t", f"={shell}:", "status", "2")',
-            '    ctx.tmux.ok("set-option", "-t", f"={shell}:", "status", "1")',
-            ("packages/integrations/claude/tests/test_select_cli_parity.py::test_shell_toggle_back_and_exit_for_a_plain_client",),
         ),
         MutationCase(
             "keeper_boots_out_retired_anchor_with_live_tmux_descendants",

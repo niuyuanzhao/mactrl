@@ -50,6 +50,9 @@ trap 'exit 143' TERM
 
 if command -v go >/dev/null 2>&1; then
     (cd "$PLATFORM_DIR/native/frontdoor" && go vet ./... && go test -race -count=1 ./...)
+    if [ "$(uname -s)" = Darwin ]; then
+        (cd "$PLATFORM_DIR/native/claude-select" && CGO_ENABLED=0 go vet ./... && CGO_ENABLED=0 go test -race -count=1 ./...)
+    fi
 elif command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
     go_img="mp-frontdoor-test:$$"
     docker build --target build -t "$go_img" "$PLATFORM_DIR/native/frontdoor"

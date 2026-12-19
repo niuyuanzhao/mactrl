@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import stat
 import sys
 import time
@@ -124,8 +125,25 @@ def native_selection_config_path() -> Path:
 
 
 def launcher_script_path() -> Path:
-    """Return the version-agnostic path to the sibling ``claude-select`` launcher script."""
-    return assets_dir() / "claude-select"
+    """Return the ``claude-select`` binary: override, sibling asset, PATH, then ~/.local/bin or Homebrew."""
+    override = (os.environ.get("CLAUDE_SELECT_BIN") or "").strip()
+    if override:
+        return Path(override)
+    sibling = assets_dir() / "claude-select"
+    if sibling.is_file() and os.access(sibling, os.X_OK):
+        return sibling
+    found = shutil.which("claude-select")
+    if found:
+        return Path(found)
+    brew_prefix = (os.environ.get("HOMEBREW_PREFIX") or "").strip() or "/opt/homebrew"
+    for candidate in (
+        Path.home() / ".local" / "bin" / "claude-select",
+        Path(brew_prefix) / "bin" / "claude-select",
+        Path("/opt/homebrew/bin/claude-select"),
+    ):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    return Path(brew_prefix) / "bin" / "claude-select"
 
 
 def _recordable_python() -> str | None:

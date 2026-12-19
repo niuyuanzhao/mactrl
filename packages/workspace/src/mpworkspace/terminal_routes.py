@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from typing import Any
 
@@ -67,6 +68,39 @@ class TmuxMenuHandler(_OpsHandler):
 class TmuxCompactHandler(_OpsHandler):
     async def post(self) -> None:
         self._reply(await self._run(self.ops.compact_windows))
+
+
+class TmuxWatchHandler(_OpsHandler):
+    """SSE stream of real-time tmux window snapshots backed by ``TmuxWorkspaceOps``."""
+
+    _release: Any = None
+
+    async def get(self) -> None:
+        raw_id = self.request.headers.get("Last-Event-ID")
+        cursor = raw_id if raw_id is not None else self.get_query_argument("after", None)
+        try:
+            after = int(cursor) if cursor is not None else None
+        except ValueError:
+            raise web.HTTPError(400) from None
+        loop = asyncio.get_running_loop()
+        await self._run(self.ops.ensure_watch_snapshot)
+        try:
+            subscription, release = self.ops.subscribe_windows_watch(loop=loop, after_seq=after)
+        except RuntimeError:
+            raise web.HTTPError(503) from None
+        self._release = release
+        self.set_header("Cache-Control", "no-cache")
+        try:
+            await self._stream_watch(subscription)
+        finally:
+            release()
+            self._release = None
+
+    def on_connection_close(self) -> None:
+        if self._release is not None:
+            self._release()
+            self._release = None
+        super().on_connection_close()
 
 
 class SessionsListHandler(_OpsHandler):
@@ -216,6 +250,7 @@ def terminal_routes() -> list[tuple]:
     """Return the terminal HTTP and WebSocket route specs mounted by create_workspace_app."""
     return [
         (r"/api/tmux/windows/?", TmuxWindowsHandler),
+        (r"/api/tmux/watch/?", TmuxWatchHandler),
         (r"/api/tmux/select/?", TmuxSelectHandler),
         (r"/api/tmux/menu/?", TmuxMenuHandler),
         (r"/api/tmux/compact/?", TmuxCompactHandler),

@@ -18,7 +18,6 @@ from mpclaude import (
     phases,
     services,
 )
-from mpclaude.select_rows import read_tool_registry
 
 
 # ── Gap 1: respawn opt-outs, lsregister warning, retired subagent symlinks ──
@@ -143,10 +142,7 @@ def test_tools_file_syncs_from_integration_settings_and_parses_cleanly(tmp_path:
     assert phases.run_claude_md_phase(profile, dry_run=False)["status"] == "changed"
     assert dest.read_text() == src.read_text()
     assert phases.run_claude_md_phase(profile, dry_run=False)["status"] == "ok"
-
-    tools = read_tool_registry(dest, home=str(home))
-    assert [t.name for t in tools] == ["gemini", "ledger"]
-    assert all(not t.is_warning for t in tools)
+    # Registry parsing lives in the Go claude-select binary (native/claude-select TestReadToolRegistry).
 
 
 # ── Gap 5: explain_hook.key_path precedence ──
@@ -184,19 +180,6 @@ def test_explain_hook_key_path_precedence(tmp_path: Path) -> None:
 
 # ── Gap 6: CPA fingerprint & cpa_keys tests moved to packages/gateway/tests/test_cpa.py ──
 # ── Gap 7: Colab registry validation is tested in packages/integrations/colab/tests/ ──
-
-
-def test_excluded_project_cwds_covers_mactrl_cache_and_legacy_workspace(tmp_path: Path) -> None:
-    from mpclaude import select_rows
-
-    home = tmp_path / "home"
-    custom_cache = tmp_path / "mactrl-cache"
-    excluded = select_rows.excluded_project_cwds({"HOME": str(home), "MACTRL_CACHE_DIR": str(custom_cache)})
-    assert os.path.realpath(custom_cache / "workspace" / "explain-cwd") in excluded
-    assert os.path.realpath(home / "Library" / "Application Support" / "workspace" / "explain-cwd") in excluded
-
-    default_excluded = select_rows.excluded_project_cwds({"HOME": str(home)})
-    assert os.path.realpath(home / "Library" / "Caches" / "mactrl" / "workspace" / "explain-cwd") in default_excluded
 
 
 def test_paths_honor_mactrl_state_dir(tmp_path: Path) -> None:

@@ -163,7 +163,7 @@ def remove_retired_agent_symlinks(
 
 
 def default_tools_dest(env: Mapping[str, str] | None = None) -> Path:
-    """User-level ``claude-select-tools.txt`` path checked by ``mpclaude.select_model``."""
+    """User-level ``claude-select-tools.txt`` path read by the Go ``claude-select`` binary."""
     source = os.environ if env is None else env
     home = Path(source.get("HOME") or Path.home())
     config_home = Path(source.get("XDG_CONFIG_HOME") or home / ".config")

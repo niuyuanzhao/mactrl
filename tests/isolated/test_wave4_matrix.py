@@ -20,7 +20,6 @@ from mpcore.evidence import EvidenceStore
 from mpcore.process import ProcessResult
 from mpdocuments.translation import TranslationCacheStore
 from mpexplainer.handoff import ConceptHandoffCoordinator, HandoffWitness
-from mpclaude.titles import tail_title_pair
 from mpknowledge.vault import KnowledgeVault
 from mptranscripts.store import TranscriptStore
 from mpvoice.drafts import VoiceHub
@@ -167,8 +166,6 @@ def test_enabled_matrix_cross_package_composition_and_security_gates(tmp_path: P
     vault.sync_from_vault()
     tr_cache = TranslationCacheStore(real_tmp / "opt-state" / "translation.sqlite3")
     voice_hub = VoiceHub(evidence)
-
-    assert tail_title_pair(transcript_file) == ("Matrix Session", True)
 
     class _MatrixOptBundle:
         name = "wave4-matrix"

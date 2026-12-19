@@ -47,14 +47,6 @@ MANIFEST = Manifest(
             ("packages/workspace/tests/test_wave8_workspace.py::test_panel_envelope_matches_legacy_signer",),
         ),
         MutationCase(
-            "panel_delivery_requires_two_pages",
-            "packages/integrations/claude/src/mpclaude/web_shell.py",
-            "and isinstance(delivered, int) and delivered >= 1",
-            "and isinstance(delivered, int) and delivered >= 2",
-            ("packages/integrations/claude/tests/test_select_cli_parity.py::"
-             "test_web_panel_signs_for_workspace_and_requires_delivery",),
-        ),
-        MutationCase(
             "hook_reconcile_reports_unchanged_entry_as_changed",
             "packages/integrations/claude/src/mpclaude/settings.py",
             "        if mine == [want]:\n            continue\n",

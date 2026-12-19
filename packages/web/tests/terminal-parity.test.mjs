@@ -8,10 +8,11 @@ import {
 } from '../terminal/input-layer.js';
 import { createPasteController, pasteBelongsToField } from '../terminal/paste.js';
 import { createTmuxPoller } from '../terminal/tmux-poller.js';
+import { createTerminalControls } from '../terminal/controls.js';
 import { createOsc52Clipboard } from '../terminal/input.js';
 import { DEFAULT_XTERM_OPTIONS, mountXtermTerminal } from '../shared/render.js';
 import { mountTerminalView } from '../views/terminal-view.js';
-import { createFakeDocument, createFakeTimers, createFakeWebSocket, createFakeWindow, findAll, tick } from './helpers/fake-dom.mjs';
+import { createFakeDocument, createFakeEventSource, createFakeTimers, createFakeWebSocket, createFakeWindow, findAll, tick } from './helpers/fake-dom.mjs';
 
 test('wire codec speaks terminado framing and tolerates unframed output', () => {
   assert.equal(encodeStdin('ls\r'), '["stdin","ls\\r"]');
@@ -404,6 +405,108 @@ test('tmux poller: change-only publish, transient failure keeps list, two no-tmu
   assert.equal(poller.polling, true, 'window focus re-probes a stopped poller');
   poller.dispose();
   assert.equal(poller.polling, false);
+});
+
+test('tmux poller SSE watch mode pushes instantly, pauses 4s poll while open, falls back & reconnects on fatal close, and stops cleanly', async () => {
+  const timers = createFakeTimers();
+  const sources = [];
+  let fetchCount = 0;
+  let wanted = true;
+  const lists = [];
+  const poller = createTmuxPoller({
+    fetchWindows: async () => {
+      fetchCount += 1;
+      return { ok: true, data: { ok: true, ws: [{ i: 1, active: true, bell: false }] } };
+    },
+    onList: (l) => lists.push(l),
+    isWanted: () => wanted,
+    watchUrl: '/api/tmux/watch',
+    watchFactory: (url) => {
+      const es = createFakeEventSource(url);
+      sources.push(es);
+      return es;
+    },
+    setRepeat: timers.setInterval,
+    clearRepeat: timers.clearInterval,
+    setTimer: timers.setTimeout,
+    clearTimer: timers.clearTimeout,
+  });
+
+  poller.kick();
+  await tick();
+  assert.equal(sources.length, 1);
+  assert.equal(sources[0].url, '/api/tmux/watch');
+  assert.equal(fetchCount, 1);
+
+  // Opening SSE + pushing an update pauses the 4s fallback interval completely.
+  sources[0].emit('open');
+  assert.equal(poller.watching, true);
+  sources[0].emit('message', {
+    data: JSON.stringify({ type: 'windows', ok: true, ws: [{ i: 1, active: false, bell: true }] }),
+  });
+  assert.deepEqual(lists.at(-1), [{ i: 1, active: false, bell: true }]);
+  timers.advance(12000);
+  await tick();
+  assert.equal(fetchCount, 1, 'no 4s HTTP polling while SSE is open');
+
+  // ok:false over live SSE clears strip without tearing down SSE; subsequent ok:true restores immediately.
+  sources[0].emit('message', { data: JSON.stringify({ type: 'windows', ok: false, ws: [] }) });
+  assert.deepEqual(lists.at(-1), []);
+  assert.equal(sources[0].closed, false);
+  sources[0].emit('message', {
+    data: JSON.stringify({ type: 'windows', ok: true, ws: [{ i: 2, active: true, bell: false }] }),
+  });
+  assert.deepEqual(lists.at(-1), [{ i: 2, active: true, bell: false }]);
+
+  // Fatal SSE close (readyState=2 + error) falls back to 4s polling and schedules capped-doubling reconnect.
+  sources[0].readyState = 2;
+  sources[0].emit('error');
+  assert.equal(poller.watching, false);
+  assert.equal(poller.polling, true);
+  timers.advance(1500);
+  assert.equal(sources.length, 2, 'reconnects after 1500ms');
+  sources[1].emit('open');
+  assert.equal(poller.watching, true);
+
+  // Hidden page closes SSE cleanly without spawning ghost reconnect or polling timers.
+  wanted = false;
+  poller.kick();
+  assert.equal(sources[1].closed, true);
+  assert.equal(poller.watching, false);
+  assert.equal(poller.polling, false);
+  timers.advance(20000);
+  assert.equal(sources.length, 2, 'no reconnect while hidden');
+  assert.equal(fetchCount, 1, 'no fallback poll while hidden');
+
+  poller.dispose();
+});
+
+test('terminal controls wheel handler maps pointer coordinates into SGR cell coordinates', () => {
+  const doc = createFakeDocument();
+  const win = createFakeWindow({ document: doc });
+  const host = doc.createElement('div');
+  const screen = doc.createElement('div');
+  screen.className = 'xterm-screen';
+  screen.getBoundingClientRect = () => ({ left: 100, top: 50, width: 800, height: 240 });
+  host.appendChild(screen);
+  doc.body.appendChild(host);
+
+  const sent = [];
+  const controls = createTerminalControls({
+    document: doc,
+    window: win,
+    api: { requestJson: async () => ({ ok: true, data: { ok: true } }) },
+    sessions: { main: { send: (frame) => { sent.push(frame); return true; }, state: { status: 'open' } } },
+    getView: () => ({ size: () => ({ cols: 80, rows: 24 }), focus() {}, getInputTextareas: () => [] }),
+  });
+  controls.attachViewport('main', host);
+
+  const handler = controls.wheelHandlerFor('main');
+  // Pointer at x=300 (200px into 800px = col 20 -> 1-based col 21), y=170 (120px into 240px = row 12 -> 1-based row 13)
+  handler({ deltaY: 10, deltaMode: 0, clientX: 300, clientY: 170, preventDefault() {} });
+  assert.equal(sent.length, 1);
+  assert.match(sent[0], /\\u001b\[<65;21;13M/);
+  controls.dispose();
 });
 
 test('fallback terminal view reassembles an OSC 52 sequence split across frames', async () => {

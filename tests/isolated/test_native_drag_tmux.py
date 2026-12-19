@@ -45,10 +45,11 @@ import time
 
 import pytest
 
+from _claude_select_bin import build_repo_claude_select, stage_assets_root
+
 TMUX_BIN = "/opt/homebrew/bin/tmux"
 _PLATFORM = Path(__file__).resolve().parents[2]
 _ASSETS = _PLATFORM / "packages" / "integrations" / "claude" / "src" / "mpclaude" / "assets"
-_LAUNCHER = _ASSETS / "claude-select"
 _PACKAGED_CONF = _ASSETS / "tmux.conf"
 _PACKAGED_CLEAR = _ASSETS / "tmux-native-selection-clear.conf"
 _FORBIDDEN_PORTS = frozenset(range(8850, 8861)) | {9223}
@@ -299,9 +300,11 @@ class Harness:
             "PYTHONDONTWRITEBYTECODE": "1",
             "MP_PYTHON": sys.executable,
             "SHELL": "/bin/zsh",
+            "CLAUDE_SELECT_BIN": str(self._launcher),
             "CLAUDE_SELECT_TMUX_BIN": TMUX_BIN,
             "CLAUDE_SELECT_TMUX_CONF": str(conf),
             "CLAUDE_SELECT_TEST_SHELL": "1",
+            "MACTRL_ASSETS_DIR": str(stage_assets_root(self.root)),
         })
         return env
 
@@ -310,10 +313,11 @@ class Harness:
         for sub in ("docs", "state", "cache", "projects", "home", "home/.config", "home/.claude"):
             (self.root / sub).mkdir(parents=True, exist_ok=True)
         conf = self._write_conf()
+        self._launcher = build_repo_claude_select()
         cmd = [sys.executable, "-m", "mpworkspace", "--docs-root", str(self.root / "docs"),
                "--state-dir", str(self.root / "state"), "--cache-dir", str(self.root / "cache"),
                "--host", "127.0.0.1", "--port", "0", "--serve-offset", "0", "--use-tmux",
-               "--tmux-socket", self.socket_name, "--claude-select", str(_LAUNCHER), "--no-background",
+               "--tmux-socket", self.socket_name, "--claude-select", str(self._launcher), "--no-background",
                "--sessions-root", str(self.root / "projects")]
         self._log = open(self.log_path, "wb")
         self.proc = subprocess.Popen(cmd, env=self._server_env(conf, home), cwd=str(self.root),

@@ -9,12 +9,10 @@ import pytest
 
 import mpclaude.supervisor as supervisor_module
 from mpclaude import (
-    ClaudeSelectBackend, McpRegistryReconciler, NewSession, OpenShell,
-    PanelSpec, SessionSupervisor, tmux_context_is_live,
+    McpRegistryReconciler, SessionSupervisor,
 )
 from mpcore.fs import file_lock, write_file_locked
 from mpcore.process import ProcessResult
-from mpcore.tmux import TmuxClient, TmuxTarget
 
 
 def _result(argv, output=b"", code=0):
@@ -141,60 +139,6 @@ def test_mcp_write_failure_restores_previous_managed_registration(tmp_path, fail
     assert not report.verified and report.errors
     assert len(calls) == {"add": 3, "removed_but_failed": 2, "still_present": 1}[failure]
     assert json.loads(path.read_bytes())["mcpServers"] == {"owned": previous, "foreign": {"command": "user"}}
-
-
-def test_picker_shared_selection_and_typed_commands(tmp_path):
-    calls = []
-    rows = ["Zulu", "Alpha", "Beta"]
-    panels = [PanelSpec(name, lambda: rows, str, str) for name in ("running", "tools", "recent", "saved")]
-    picker = ClaudeSelectBackend(panels, start_session=lambda command: calls.append(("new", command)),
-                                 launch_shell=lambda command: calls.append(("shell", command)))
-    for panel in panels:
-        assert picker.render(panel.id).selected.id == "Zulu"
-        assert picker.move(panel.id, 1).selected.id == "Alpha"
-        assert picker.render(panel.id, "et").selected.id == "Beta"
-        assert picker.render(panel.id, "").selected.id == "Alpha"
-    rows.reverse()
-    assert picker.render("running").selected.id == "Alpha"
-    new, shell = NewSession(tmp_path, "Example"), OpenShell(tmp_path)
-    picker.new_session(new)
-    picker.open_shell(shell)
-    with pytest.raises(TypeError):
-        picker.new_session(shell)
-    assert calls == [("new", new), ("shell", shell)]
-
-
-@pytest.mark.parametrize("socket_ok,pane_ok,pid_ok,tty_ok,code", [
-    (True, True, True, True, 0), (True, True, True, False, 0), (False, True, True, True, 0),
-    (True, False, True, True, 0), (True, True, False, True, 0), (True, True, True, True, 1),
-])
-def test_tmux_context_requires_socket_pane_pid_and_tty(socket_ok, pane_ok, pid_ok, tty_ok, code):
-    good_socket, good_pane, good_tty = "/tmp/example/socket", "%7", "/dev/ttys007"
-    env = {"TMUX": f"{good_socket},31,0", "TMUX_PANE": good_pane, "TERM": "example"}
-
-    calls = []
-
-    def runner(argv):
-        calls.append(argv)
-        assert argv[1:3] == ["-L", "isolated"] and argv[-3:-1] == [good_pane, "--"]
-        assert "#{pid}\t#{pane_tty}" in argv[-1]
-        fields = (good_socket if socket_ok else "/tmp/example/other", good_pane if pane_ok else "%8",
-                  "31" if pid_ok else "32", good_tty if tty_ok else "/dev/ttys008")
-        return _result(argv, ("\t".join(fields) + "\n").encode(), code)
-
-    client = TmuxClient(TmuxTarget(socket="isolated", pane=good_pane), runner=runner)
-    expected = socket_ok and pane_ok and pid_ok and tty_ok and code == 0
-    assert tmux_context_is_live(env, good_tty, tmux_client=client) is expected
-    assert ("TMUX" in env, "TMUX_PANE" in env) == (expected, expected)
-    assert len(calls) == 1
-
-
-@pytest.mark.parametrize("pid", ["", "0", "00", "-1", "+31", " 31", "٣١"])
-def test_invalid_tmux_pid_is_stripped_without_query(pid):
-    env = {"TMUX": f"/tmp/example/socket,{pid},0", "TMUX_PANE": "%7", "TERM": "example"}
-    client = TmuxClient(TmuxTarget(socket="isolated", pane="%7"), runner=lambda argv: pytest.fail("Unexpected query"))
-    assert not tmux_context_is_live(env, "/dev/ttys007", tmux_client=client)
-    assert env == {"TERM": "example"}
 
 
 def test_supervisor_shared_pins_exclude_deletion(tmp_path):

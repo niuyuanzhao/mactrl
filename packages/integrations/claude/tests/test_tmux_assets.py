@@ -1,9 +1,9 @@
-"""Isolated tests for the packaged main tmux.conf, battery status script, and claude-select launcher.
+"""Isolated tests for the packaged main tmux.conf and battery status script.
 
 Every tmux server here runs on a private `-L mp-test-<random>` socket inside a private
-TMUX_TMPDIR with a throwaway HOME. MP_PYTHON and pbcopy are recorders, bell pushes go to
-an ephemeral loopback stub, and nothing touches a live tmux server, the macOS clipboard,
-or workspace ports.
+TMUX_TMPDIR with a throwaway HOME. The claude-select binary (CLAUDE_SELECT_BIN) and pbcopy
+are recorders, bell pushes go to an ephemeral loopback stub, and nothing touches a live tmux
+server, the macOS clipboard, or workspace ports.
 """
 
 from __future__ import annotations
@@ -26,6 +26,7 @@ import termios
 import threading
 import time
 from typing import Any
+import unicodedata
 import urllib.parse
 
 import pytest
@@ -35,7 +36,6 @@ from mpclaude.tmux_server import DEFAULT_TMUX_BIN
 
 ASSETS = PACKAGED_ASSETS
 CONF = ASSETS / "tmux.conf"
-SHIM = ASSETS / "claude-select"
 BATTERY = ASSETS / "tmux-status-battery.sh"
 PACKAGE_ROOT = ASSETS.parent.parent
 TMUX = shutil.which("tmux") or DEFAULT_TMUX_BIN
@@ -192,7 +192,7 @@ class Sandbox:
         self.records_dir = self.root / "records"
         for directory in (self.home, self.bin, self.records_dir):
             directory.mkdir()
-        self.python = _write_exec(self.bin / "fake-python", _RECORDER)
+        self.select_bin = _write_exec(self.bin / "claude-select", _RECORDER)
         _write_exec(self.bin / "pbcopy", _PBCOPY)
         self.clip = self.root / "clip.txt"
         self.servers: list[Server] = []
@@ -206,7 +206,7 @@ class Sandbox:
             "TERM": "xterm-256color",
             "TMPDIR": str(self.root),
             "TMUX_TMPDIR": str(self.root),
-            "MP_PYTHON": str(self.python),
+            "CLAUDE_SELECT_BIN": str(self.select_bin),
             "MP_TEST_RECORDS": str(self.records_dir),
             "MP_TEST_CLIP": str(self.clip),
         }
@@ -341,63 +341,6 @@ def _hooks(text: str) -> dict[str, str]:
     return hooks
 
 
-# --- claude-select launcher ---
-
-
-def test_launcher_passes_argv_through_and_prefixes_pythonpath(sandbox: Sandbox) -> None:
-    marker = sandbox.root / "injected"
-    args = ["--popup", "/dev/ttys001", "client name", "q\"'`", f"$(touch {marker})", "", "--watch", "123"]
-
-    result = subprocess.run(
-        [str(SHIM), *args],
-        env=dict(sandbox.env, PYTHONPATH="/opt/example/site"),
-        capture_output=True,
-        text=True,
-        timeout=10,
-    )
-    assert result.returncode == 0, result.stderr
-    (record,) = sandbox.take_records()
-    assert record["argv"] == ["-B", "-P", "-m", "mpclaude", *args]
-    assert record["pythonpath"] == f"{PACKAGE_ROOT}:/opt/example/site"
-    assert not marker.exists()
-
-    # exec semantics: the interpreter's exit status is the launcher's exit status,
-    # and without an inherited PYTHONPATH the package root is the whole value.
-    failed = subprocess.run(
-        [str(SHIM), "--close-popup"],
-        env=dict(sandbox.env, MP_TEST_EXIT="7"),
-        capture_output=True,
-        text=True,
-        timeout=10,
-    )
-    assert failed.returncode == 7
-    (record,) = sandbox.take_records()
-    assert record["argv"] == ["-B", "-P", "-m", "mpclaude", "--close-popup"]
-    assert record["pythonpath"] == str(PACKAGE_ROOT)
-
-
-def test_launcher_resolves_package_root_in_installed_layout_and_through_symlinks(sandbox: Sandbox) -> None:
-    # A source tree outside site-packages (for example a Homebrew libexec checkout).
-    libexec = sandbox.root / "libexec"
-    assets = libexec / "mpclaude" / "assets"
-    assets.mkdir(parents=True)
-    (libexec / "mpclaude" / "__init__.py").write_text("")
-    installed = assets / "claude-select"
-    shutil.copy2(SHIM, installed)
-    links = sandbox.root / "links"
-    links.mkdir()
-    (links / "absolute").symlink_to(installed)
-    (links / "relative").symlink_to(os.path.relpath(installed, links))
-    (links / "chained").symlink_to("relative")
-
-    for entry in (installed, links / "absolute", links / "relative", links / "chained"):
-        result = subprocess.run([str(entry), "--sync"], env=sandbox.env, capture_output=True, text=True, timeout=10)
-        assert result.returncode == 0, result.stderr
-        (record,) = sandbox.take_records()
-        assert record["argv"] == ["-B", "-P", "-m", "mpclaude", "--sync"]
-        assert record["pythonpath"] == str(libexec)
-
-
 def _versioned_install(root: Path) -> tuple[Path, Path]:
     """A uv-style versioned site-packages copy of the assets plus the version-agnostic link to it."""
     site = root / "uv" / "python" / "cpython-3.99.0-test" / "lib" / "python3.99" / "site-packages"
@@ -410,82 +353,46 @@ def _versioned_install(root: Path) -> tuple[Path, Path]:
     return site, link
 
 
-def test_launcher_exports_no_pythonpath_for_an_installed_package(sandbox: Sandbox) -> None:
-    site, link = _versioned_install(sandbox.root)
-    entries = (site / "mpclaude" / "assets" / "claude-select", link / "claude-select")
-    for entry in entries:
-        result = subprocess.run([str(entry), "--sync"], env=sandbox.env, capture_output=True, text=True, timeout=10)
-        assert result.returncode == 0, result.stderr
-        (record,) = sandbox.take_records()
-        assert record["argv"] == ["-B", "-P", "-m", "mpclaude", "--sync"]
-        assert record["pythonpath"] == "<unset>", entry
-        # An inherited PYTHONPATH passes through untouched; the site-packages root is never added.
-        inherited = subprocess.run([str(entry), "--sync"], env=dict(sandbox.env, PYTHONPATH="/opt/example/site"),
-                                   capture_output=True, text=True, timeout=10)
-        assert inherited.returncode == 0, inherited.stderr
-        (record,) = sandbox.take_records()
-        assert record["pythonpath"] == "/opt/example/site", entry
-
-    # Negative control: the same tree outside a site-packages directory is a source layout.
-    source = sandbox.root / "checkout"
-    site.rename(source)
-    result = subprocess.run([str(source / "mpclaude" / "assets" / "claude-select"), "--sync"], env=sandbox.env,
-                            capture_output=True, text=True, timeout=10)
-    assert result.returncode == 0, result.stderr
-    (record,) = sandbox.take_records()
-    assert record["pythonpath"] == str(source)
-
-    # A directory without the package marker is not a package root and is never exported.
-    bare = sandbox.root / "bare" / "mpclaude" / "assets"
-    bare.mkdir(parents=True)
-    shutil.copy2(SHIM, bare / "claude-select")
-    result = subprocess.run([str(bare / "claude-select"), "--sync"], env=sandbox.env, capture_output=True,
-                            text=True, timeout=10)
-    assert result.returncode == 0, result.stderr
-    (record,) = sandbox.take_records()
-    assert record["pythonpath"] == "<unset>"
+def _display_width(text: str) -> int:
+    total = 0
+    for ch in text:
+        if unicodedata.combining(ch):
+            continue
+        total += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+    return total
 
 
-def test_launcher_falls_back_to_python3_on_path_without_mp_python(sandbox: Sandbox) -> None:
-    fallback = sandbox.root / "fallback"
-    fallback.mkdir()
-    shutil.copy2(sandbox.python, fallback / "python3")
-    env = {key: value for key, value in sandbox.env.items() if key != "MP_PYTHON"}
-    env["PATH"] = f"{fallback}:{env['PATH']}"
-    env["MP_PLATFORM_PYTHON"] = str(sandbox.root / "no-such-platform-python")
-
-    result = subprocess.run([str(SHIM), "--toggle-shell", "c1"], env=env, capture_output=True, text=True, timeout=10)
-    assert result.returncode == 0, result.stderr
-    (record,) = sandbox.take_records()
-    assert record["argv"] == ["-B", "-P", "-m", "mpclaude", "--toggle-shell", "c1"]
-
-    # When the platform python exists and MP_PYTHON is unset, it wins over PATH python3.
-    platform_py = sandbox.root / "platform-python"
-    shutil.copy2(sandbox.python, platform_py)
-    env["MP_PLATFORM_PYTHON"] = str(platform_py)
-    env["PATH"] = "/usr/bin:/bin"
-    result = subprocess.run([str(SHIM), "--sync"], env=env, capture_output=True, text=True, timeout=10)
-    assert result.returncode == 0, result.stderr
-    (record,) = sandbox.take_records()
-    assert record["argv"] == ["-B", "-P", "-m", "mpclaude", "--sync"]
+def _take_cols(text: str, limit: int) -> tuple[str, str]:
+    out: list[str] = []
+    width = 0
+    for idx, ch in enumerate(text):
+        w = 0 if unicodedata.combining(ch) else (2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1)
+        if width + w > limit:
+            return "".join(out), text[idx:]
+        out.append(ch)
+        width += w
+    return "".join(out), ""
 
 
-    # Stale MP_PYTHON (deleted after a CPython upgrade) falls back to platform_py instead of failing ENOENT.
-    env["MP_PYTHON"] = str(sandbox.root / "deleted-old-cpython")
-    result = subprocess.run([str(SHIM), "--sync"], env=env, capture_output=True, text=True, timeout=10)
-    assert result.returncode == 0, result.stderr
-    (record,) = sandbox.take_records()
-    assert record["argv"] == ["-B", "-P", "-m", "mpclaude", "--sync"]
+def _split_halves(label: str) -> tuple[str, str, str, str]:
+    w = _display_width(label)
+    k = max(4, min(13, (w + 1) // 2))
+    a0, rest = _take_cols(label, k)
+    a1, _ = _take_cols(rest, k)
+    i0, irest = _take_cols(label, 4)
+    i1, _ = _take_cols(irest, 4)
+    pad = lambda s, cols: s + " " * max(0, cols - _display_width(s))  # noqa: E731
+    return pad(a0, k), pad(a1, k), pad(i0, 4), pad(i1, 4)
 
 
 def test_assets_are_executable_ascii_commented_and_free_of_personal_paths() -> None:
-    for script in (SHIM, BATTERY):
-        assert script.stat().st_mode & 0o777 == 0o755
-        text = script.read_text(encoding="utf-8")
-        assert text.startswith("#!/bin/sh\n")
-        assert text.isascii()
-    assert "/opt/homebrew/opt/macos-platform/" not in SHIM.read_text(encoding="utf-8")
-    for path in (CONF, SHIM, BATTERY):
+    # claude-select is a compiled Go binary installed by the formula; no launcher script ships here.
+    assert not (ASSETS / "claude-select").exists()
+    assert BATTERY.stat().st_mode & 0o777 == 0o755
+    battery = BATTERY.read_text(encoding="utf-8")
+    assert battery.startswith("#!/bin/sh\n")
+    assert battery.isascii()
+    for path in (CONF, BATTERY):
         text = path.read_text(encoding="utf-8")
         assert "/Users/" not in text
         assert "macosconfigs" not in text.lower()
@@ -566,6 +473,11 @@ def test_conf_sources_with_zero_output_and_is_idempotent(sandbox: Sandbox, tmp_p
         ]
 
     snapshot = state()
+    all_hooks = snapshot[3] + "\n" + snapshot[4]
+    assert "wait-for -S mp_ws_tmux" in all_hooks
+    for slot in ("window-linked[80]", "window-unlinked[80]", "alert-bell[80]",
+                 "session-window-changed[80]", "window-renamed[80]"):
+        assert slot in all_hooks, slot
     again = server.tmux("source-file", str(CONF), check=False)
     assert (again.returncode, again.stdout, again.stderr) == (0, "", "")
     assert state() == snapshot
@@ -600,7 +512,7 @@ def test_conf_options_hooks_and_bindings(sandbox: Sandbox) -> None:
         ("w", "window-status-bell-style"): "bg=colour196,fg=colour231,bold",
         ("w", "window-status-separator"): "",
         ("g", "base-index"): "1",
-        ("g", "@mcfg_select"): str(SHIM),
+        ("g", "@mcfg_select"): str(sandbox.select_bin),
     }
     for (scope, name), value in expected.items():
         assert server.out("show-options", flags[scope], name) == value, name
@@ -660,27 +572,45 @@ def test_conf_options_hooks_and_bindings(sandbox: Sandbox) -> None:
     assert sorted(name for name in hooks if name.startswith(("alert-bell[", "session-window-changed["))) == [
         "alert-bell[0]",
         "alert-bell[1]",
+        "alert-bell[80]",
         "session-window-changed[0]",
         "session-window-changed[1]",
+        "session-window-changed[80]",
     ]
+    for name in ("window-linked[80]", "window-unlinked[80]", "alert-bell[80]", "session-window-changed[80]"):
+        assert hooks[name] == 'if-shell -F "#{==:#{hook_session_name},code}" "wait-for -S mp_ws_tmux"', name
+    assert hooks["window-renamed[80]"] == (
+        'if-shell -F "#{m/r:(^|;)#{hook_window};,#{S:#{?#{==:#{session_name},code},#{W:#{window_id};},}}}" '
+        '"wait-for -S mp_ws_tmux"'
+    )
 
     def key(table: str, name: str) -> str:
         return server.out("list-keys", "-T", table, name)
 
     launcher = "CLAUDE_SELECT_SOCKET_PATH=#{q:socket_path} #{q:@mcfg_select}"
-    status_click = key("root", "MouseDown1Status")
-    for fragment in (
-        "#{==:#{mouse_status_range},menu}",
-        f"{launcher} --popup #{{q:client_name}}",
-        "#{==:#{mouse_status_range},back}",
-        f"{launcher} --shell-back #{{q:client_name}}",
-        "#{==:#{mouse_status_range},redraw}",
-        "refresh-client",
-        "select-window -t =",
-    ):
-        assert fragment in status_click
+    for event in ("MouseDown1Status", "SecondClick1Status", "TripleClick1Status"):
+        status_click = key("root", event)
+        for fragment in (
+            "#{==:#{mouse_status_range},menu}",
+            "#{==:#{@menu_pane},1}",
+            "kill-pane",
+            "CS_POPUP_CTX=",
+            "CS_POPUP_NO_MENU=",
+            f"{launcher} --popup #{{q:client_name}}",
+            "#{==:#{mouse_status_range},back}",
+            f"{launcher} --shell-back #{{q:client_name}}",
+            "#{==:#{mouse_status_range},redraw}",
+            "refresh-client",
+            "select-window -t =",
+        ):
+            assert fragment in status_click, (event, fragment)
+    # DoubleClick1Status must remain unbound so rapid second clicks only trigger
+    # once on SecondClick1Status (mousedown) rather than twice on release.
+    assert "DoubleClick1Status" not in server.out("list-keys", "-T", "root")
     assert "refresh-client" in key("prefix", "r") and "↻ print" in key("prefix", "r")
+    assert "#{==:#{@menu_pane},1}" in key("prefix", "p") and "kill-pane" in key("prefix", "p")
     assert f"{launcher} --popup #{{q:client_name}}" in key("prefix", "p")
+    assert "#{==:#{@menu_pane},1}" in key("prefix", "0") and "kill-pane" in key("prefix", "0")
     assert f"{launcher} --popup #{{q:client_name}}" in key("prefix", "0")
     assert f"{launcher} --toggle-shell #{{q:client_name}}" in key("prefix", "s")
 
@@ -776,19 +706,18 @@ def test_server_starts_one_watcher_and_cfgcheck_sockets_skip_it(sandbox: Sandbox
     socket_path = server.socket_path
 
     def is_watch(record: dict[str, Any]) -> bool:
-        return record["argv"][4:5] == ["--watch"]
+        return record["argv"][:1] == ["--watch"]
 
     (watch,) = sandbox.wait_record(is_watch, what="the title watcher")
-    assert watch["argv"] == ["-B", "-P", "-m", "mpclaude", "--watch", str(server.pid)]
+    assert watch["argv"] == ["--watch", str(server.pid)]
     assert watch["socket"] == socket_path
-    assert watch["pythonpath"] == str(PACKAGE_ROOT)
 
     check = sandbox.start(CONF, cfgcheck=True, shell=shell)
     check_path = check.socket_path
-    # Positive control through the same launcher: a window switch in code closes the popup.
+    # Positive control through the same binary: a window switch in code closes the popup.
     check.tmux("new-window", "-t", "code:", "sleep 600")
     sandbox.wait_record(
-        lambda r: r["argv"][4:] == ["--close-popup"] and r["socket"] == check_path,
+        lambda r: r["argv"] == ["--close-popup"] and r["socket"] == check_path,
         what="--close-popup from the cfgcheck server",
     )
     watchers = [r for r in sandbox.records() if is_watch(r)]
@@ -810,14 +739,14 @@ def test_resourcing_upgrades_an_existing_shell_session_in_place(sandbox: Sandbox
 
 @needs_tmux
 def test_attached_client_status_clicks_prefix_keys_and_battery_job(sandbox: Sandbox) -> None:
-    # A byte-identical copy of the conf and launcher next to a sentinel battery script
-    # proves the conf locates its siblings from its own path and that the #() job
-    # keeps a literal $MP_TMUX_DIR; job output with % is shown verbatim.
+    # A byte-identical copy of the conf next to a colocated claude-select recorder and sentinel
+    # battery script proves the conf locates its siblings from its own path and keeps a literal
+    # $MP_TMUX_DIR; job output with % is shown verbatim.
     assets = sandbox.root / "pkg" / "mpclaude" / "assets"
     assets.mkdir(parents=True)
     conf = assets / "tmux.conf"
     shutil.copy2(CONF, conf)
-    shutil.copy2(SHIM, assets / "claude-select")
+    shutil.copy2(sandbox.select_bin, assets / "claude-select")
     _write_exec(assets / "tmux-status-battery.sh", "#!/bin/sh\nprintf '%s' '#[bg=colour28] mp%H7z '\n")
 
     server = sandbox.start(conf, cfgcheck=True)
@@ -831,7 +760,7 @@ def test_attached_client_status_clicks_prefix_keys_and_battery_job(sandbox: Sand
 
     def launched(*argv: str, count: int = 1) -> None:
         sandbox.wait_record(
-            lambda r: r["argv"] == ["-B", "-P", "-m", "mpclaude", *argv] and r["socket"] == socket_path,
+            lambda r: r["argv"] == list(argv) and r["socket"] == socket_path,
             count=count,
             what=" ".join(argv),
         )
@@ -849,6 +778,27 @@ def test_attached_client_status_clicks_prefix_keys_and_battery_job(sandbox: Sand
     # Row 0 column 3 is the Menu button; row 1 column 12 is the first tab's bottom half.
     client.click(3, 29)
     launched("--popup", client.name, count=3)
+    # Rapid 2nd and 3rd clicks within tmux's multi-click window fire SecondClick1Status and
+    # TripleClick1Status (DoubleClick1Status stays unbound, so 2 rapid clicks = 2 launches).
+    client.click(3, 29)
+    client.click(3, 29)
+    launched("--popup", client.name, count=5)
+
+    # When a floating menu pane (@menu_pane=1) is active, clicking the Menu button closes it
+    # directly via kill-pane without launching any subprocess.
+    assert len([r for r in sandbox.take_records() if "--popup" in r["argv"]]) == 5
+    menu_pane = server.out(
+        "new-pane", "-t", "code:1", "-O", "-C", "-A", "-B", "none",
+        "-x", "60", "-y", "16", "-X", "4", "-Y", "2", "-P", "-F", "#{pane_id}", "--", "sleep", "60",
+    )
+    server.tmux("set-option", "-p", "-t", menu_pane, "@menu_pane", "1")
+    client.click(3, 29)
+    _wait_for(
+        lambda: menu_pane not in server.out("list-panes", "-s", "-t", "code", "-F", "#{pane_id}").splitlines(),
+        what="instant kill-pane on active @menu_pane=1",
+    )
+    assert [r for r in sandbox.take_records() if "--popup" in r["argv"]] == []
+
     server.tmux("select-window", "-t", "code:2")
     launched("--close-popup")
     client.click(12, 30)
@@ -872,7 +822,7 @@ def test_conf_hot_reload_updates_paths_from_current_file(sandbox: Sandbox) -> No
     old_conf.write_text("set -g @mcfg_select /old/claude-select\nset-environment -g MP_TMUX_DIR /old\n")
     new_conf = new_dir / "tmux.conf"
     shutil.copy2(CONF, new_conf)
-    shutil.copy2(SHIM, new_dir / "claude-select")
+    shutil.copy2(sandbox.select_bin, new_dir / "claude-select")
 
     server = sandbox.start(old_conf, cfgcheck=True)
     assert server.out("show-options", "-gv", "@mcfg_select") == "/old/claude-select"
@@ -893,7 +843,7 @@ def test_conf_and_native_fragment_loaded_through_asset_link_record_link_paths(sa
         "@cs_web_selection_forget": server.out("show-options", "-sv", "@cs_web_selection_forget"),
     }
     assert recorded == {
-        "@mcfg_select": str(link / "claude-select"),
+        "@mcfg_select": str(sandbox.select_bin),
         "MP_TMUX_DIR": str(link),
         "@cs_web_selection_clear": str(link / "tmux-native-selection-clear.conf"),
         "@cs_web_selection_forget": str(link / "tmux-native-selection-forget.conf"),
@@ -904,14 +854,12 @@ def test_conf_and_native_fragment_loaded_through_asset_link_record_link_paths(sa
     versioned = site / "mpclaude" / "assets"
     assert server.tmux("source-file", str(versioned / "tmux.conf")).stdout == ""
     assert server.tmux("source-file", str(versioned / "tmux-native-selection.conf")).stdout == ""
-    assert "cpython-3.99.0-test" in server.out("show-options", "-gv", "@mcfg_select")
+    assert "cpython-3.99.0-test" in server.out("show-environment", "-g", "MP_TMUX_DIR")
     assert "cpython-3.99.0-test" in server.out("show-options", "-sv", "@cs_web_selection_clear")
 
 
 @needs_tmux
 def test_status_bar_reflects_dual_claude_modes_and_clients_with_aligned_widths(sandbox: Sandbox) -> None:
-    from mpclaude.titles import display_width, split_halves
-
     server = sandbox.start(CONF, cfgcheck=True)
     # Seed windows for every mode: gateway Claude, direct Claude, Codex, AGY, registered tool, plain.
     specs = [
@@ -934,7 +882,7 @@ def test_status_bar_reflects_dual_claude_modes_and_clients_with_aligned_widths(s
             server.tmux("set-option", "-w", "-t", target, "@sid", sid)
         if tool:
             server.tmux("set-option", "-w", "-t", target, "@tool", tool)
-        a0, a1, i0, i1, _ = split_halves(name)
+        a0, a1, i0, i1 = _split_halves(name)
         for opt, val in (("@a0", a0), ("@a1", a1), ("@i0", i0), ("@i1", i1)):
             server.tmux("set-option", "-w", "-t", target, opt, val)
         targets.append((target, tool, want_badge))
@@ -946,15 +894,15 @@ def test_status_bar_reflects_dual_claude_modes_and_clients_with_aligned_widths(s
         ba = server.out("display-message", "-p", "-t", target, "#{E:@cs_tab_badge_a}")
         assert strip_style(bi) == want_badge, (target, bi)
         assert strip_style(ba) == want_badge, (target, ba)
-        assert display_width(strip_style(bi)) == 4
-        assert display_width(strip_style(ba)) == 4
+        assert _display_width(strip_style(bi)) == 4
+        assert _display_width(strip_style(ba)) == 4
         # Row 0 cell width and Row 1 cell width must be strictly equal for both active and inactive tabs.
         r0_i = strip_style(server.out("display-message", "-p", "-t", target, "#{T:window-status-format}"))
         r1_i = strip_style(server.out("display-message", "-p", "-t", target, "#{E:@cs_tab_badge_i}#{?#{@i1},#{@i1},#{p4:}} "))
         r0_a = strip_style(server.out("display-message", "-p", "-t", target, "#{T:window-status-current-format}"))
         r1_a = strip_style(server.out("display-message", "-p", "-t", target, "#{E:@cs_tab_badge_a}#{?#{@a1},#{@a1},#{p4:}} "))
-        assert display_width(r0_i) == display_width(r1_i), (target, r0_i, r1_i)
-        assert display_width(r0_a) == display_width(r1_a), (target, r0_a, r1_a)
+        assert _display_width(r0_i) == _display_width(r1_i), (target, r0_i, r1_i)
+        assert _display_width(r0_a) == _display_width(r1_a), (target, r0_a, r1_a)
         # Distinct tab styles between gateway Claude and direct Claude/Codex/AGY.
         sa = server.out("display-message", "-p", "-t", target, "#{E:@cs_tab_style_a}")
         si = server.out("display-message", "-p", "-t", target, "#{E:@cs_tab_style_i}")
@@ -980,7 +928,7 @@ def test_status_bar_reflects_dual_claude_modes_and_clients_with_aligned_widths(s
     )
     assert "bg=colour196" in server.out("display-message", "-p", "-t", ring_target, "#{E:@cs_tab_style_i}")
     bell_badge = strip_style(server.out("display-message", "-p", "-t", ring_target, "#{E:@cs_tab_badge_i}"))
-    assert bell_badge == "🔔  " and display_width(bell_badge) == 4
+    assert bell_badge == "🔔  " and _display_width(bell_badge) == 4
 
     # Live attached client renders every mode badge on the bottom bar.
     client = sandbox.attach(server, "code", cols=160)
@@ -988,4 +936,3 @@ def test_status_bar_reflects_dual_claude_modes_and_clients_with_aligned_widths(s
         lambda: all(token.encode() in client.output() for token in ("UCP", "DIR", "CDX", "AGY", "APP")),
         what="all client/mode badges on the live status bar",
     )
-

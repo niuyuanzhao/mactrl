@@ -1057,19 +1057,27 @@ def test_edge_term_math_preloads_open_windows_for_instant_switch(edge_workspace)
     win1_screen = "  第一窗把“去噪 $\\mathcal{O}$”反过来，变成“在干净 $\\mathcal{O}$ 下隔离去噪 $\\mathcal{U}$”。\n\n"
     win2_screen = "  第二窗把“切断 $\\mathcal{U}$”内部串供，直接去干净 $\\mathcal{O}_{\\text{prem}}$ 里寻址。\n\n"
     with edge_workspace(use_tmux=True) as ws:
-        page = _open(ws)
-        state = {"active": 1, "preloads": 0, "block_single_after_preload": False, "blocked_singles": 0}
+        state = {"active": 1, "preloads": 0, "block_single_after_preload": False, "blocked_singles": 0, "seq": 0}
+
+        def strip_payload():
+            return {
+                "ok": True,
+                "ws": [
+                    {"i": 1, "active": state["active"] == 1, "bell": False, "name": "win1", "title": "win1"},
+                    {"i": 2, "active": state["active"] == 2, "bell": False, "name": "win2", "title": "win2"},
+                ],
+            }
 
         def handle_windows(route):
+            route.fulfill(status=200, content_type="application/json", body=json.dumps(strip_payload()))
+
+        def handle_watch(route):
+            # The strip prefers the SSE watch: serve the current two-window snapshot as one event; the short
+            # retry makes EventSource reconnect at once, so later active-window changes arrive the same way.
+            state["seq"] += 1
             route.fulfill(
-                status=200, content_type="application/json",
-                body=json.dumps({
-                    "ok": True,
-                    "ws": [
-                        {"i": 1, "active": state["active"] == 1, "bell": False, "name": "win1", "title": "win1"},
-                        {"i": 2, "active": state["active"] == 2, "bell": False, "name": "win2", "title": "win2"},
-                    ],
-                }),
+                status=200, content_type="text/event-stream", headers={"Cache-Control": "no-cache"},
+                body=f"retry: 100\nid: {state['seq']}\ndata: {json.dumps(strip_payload())}\n\n",
             )
 
         def handle_math(route):
@@ -1107,9 +1115,14 @@ def test_edge_term_math_preloads_open_windows_for_instant_switch(edge_workspace)
                     body=json.dumps({"session": True, "sid": "s2", "stamp": "st2", "unchanged": False, "messages": [win2_md]}),
                 )
 
+        # Route the strip sources before the page loads: the watch stream opens during startup.
+        page = ws.open_page(path=None)
+        page.add_init_script(_TERMINAL_PROBE)
+        page.route("**/api/tmux/watch*", handle_watch)
         page.route("**/api/tmux/windows", handle_windows)
         page.route("**/api/term/math", handle_math)
-        page.evaluate("() => window.dispatchEvent(new Event('online'))")
+        page.goto(ws.url + "/", wait_until="domcontentloaded")
+        _connected(page)
         # Wait for the routed 2-window strip to arrive (which triggers background {all: true} preload)
         # and for tmux's initial resize paint to settle before writing our synthetic alternate-screen frames.
         deadline = time.monotonic() + 6.0

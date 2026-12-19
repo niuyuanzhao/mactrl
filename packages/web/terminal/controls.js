@@ -73,10 +73,23 @@ export function createTerminalControls({
   }) : null;
 
   const scrollers = new Map();
+  function cellAtFor(channel) {
+    return (clientX, clientY) => {
+      const host = viewports.get(channel);
+      const screen = host?.querySelector?.('.xterm-screen') ?? host;
+      const rect = screen?.getBoundingClientRect?.();
+      const size = getView(channel)?.size?.();
+      if (!rect || !(rect.width > 0) || !(rect.height > 0) || !size?.cols || !size?.rows) return null;
+      const col = Math.max(0, Math.min(size.cols - 1, Math.floor(((clientX - rect.left) / rect.width) * size.cols)));
+      const row = Math.max(0, Math.min(size.rows - 1, Math.floor(((clientY - rect.top) / rect.height) * size.rows)));
+      return { col, row };
+    };
+  }
   function scrollerFor(channel) {
     if (!scrollers.has(channel)) {
       scrollers.set(channel, createWheelScroller({
         send: (seq) => sendStdinTo(channel, seq),
+        cellAt: cellAtFor(channel),
         getSize: () => getView(channel)?.size?.() ?? { cols: 80, rows: 24 },
       }));
     }

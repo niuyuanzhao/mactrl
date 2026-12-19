@@ -432,6 +432,27 @@ def test_probe_baseline_is_independent_for_a_new_premium_route(tmp_path):
     asyncio.run(check())
 
 
+def test_route_alerts_stay_unobserved_without_the_gateway_package(tmp_path, monkeypatch):
+    """Without the optional gateway package, route and chain scopes are unobserved, never cleared; locks still report."""
+    async def sample():
+        upstream = _Upstreams()
+        _, bundle = upstream.bundle(tmp_path)
+        try:
+            return await bundle.service.alerts._probes._gateway_poll()
+        finally:
+            bundle.close()
+
+    scopes = ("gateway:route:", "gateway:chain:")
+    with_gateway = asyncio.run(sample())
+    assert not set(scopes) & set(with_gateway.unobserved)
+    assert any(c.id.startswith(scopes) for c in with_gateway.conditions)
+    monkeypatch.setitem(sys.modules, "mpgateway.config", None)
+    without = asyncio.run(sample())
+    assert set(scopes) <= set(without.unobserved) and without.inventories == ()
+    assert not any(c.id.startswith(scopes) for c in without.conditions)
+    assert [c.id for c in without.conditions] == ["gateway:channel:channel-one:locked"]
+
+
 def test_bridge_reads_are_concurrent_and_capped():
     async def check():
         hanging = {2048}

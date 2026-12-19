@@ -726,3 +726,67 @@ def test_edge_winstrip_compact_button_appears_on_gap_and_renumbers_live_tmux(edg
         expect(sessions_compact).to_be_hidden(timeout=10000)
         after = [line.strip() for line in ws.tmux("list-windows", "-t", "=code", "-F", "#{window_index}").stdout.splitlines() if line.strip()]
         assert after == ["1", "2", "3"]
+
+
+def test_edge_tmux_watch_realtime_red_green_latency(edge_workspace):
+    from playwright.sync_api import expect
+
+    with edge_workspace(use_tmux=True) as ws:
+        page = ws.open_page(path=None)
+        page.add_init_script("""(() => {
+            if (window === window.top) localStorage.setItem('filesoff', '1');
+            window.__tmuxHttpPolls = 0;
+            window.__tmuxWatchEvents = 0;
+            const origFetch = window.fetch.bind(window);
+            window.fetch = function (input, init) {
+                const url = typeof input === 'string' ? input : (input?.url || '');
+                if (new URL(url, location.href).pathname === '/api/tmux/windows') {
+                    window.__tmuxHttpPolls += 1;
+                }
+                return origFetch(input, init);
+            };
+            const OrigES = window.EventSource;
+            window.EventSource = class TrackedES extends OrigES {
+                constructor(url, cfg) {
+                    super(url, cfg);
+                    if (new URL(url, location.href).pathname === '/api/tmux/watch') {
+                        this.addEventListener('watch_sync', () => { window.__tmuxWatchEvents += 1; });
+                        this.addEventListener('message', () => { window.__tmuxWatchEvents += 1; });
+                    }
+                }
+            };
+        })();""")
+        page.goto(ws.url + "/", wait_until="domcontentloaded")
+        expect_terminal_connected(page)
+        ws.tmux("set", "-g", "base-index", "1")
+        ws.tmux("new-window", "-d", "-t", "=code:2", "-n", "win-alpha", "/bin/sh")
+        ws.tmux("new-window", "-d", "-t", "=code:3", "-n", "win-beta", "/bin/sh")
+        ws.tmux("kill-window", "-t", "=code:1")
+        ws.tmux("select-window", "-t", "=code:2")
+
+        strip = page.locator("#winstrip")
+        win2 = strip.locator("[data-win-index='2']")
+        win3 = strip.locator("[data-win-index='3']")
+        expect(win2).to_have_class(re.compile(r"\bis-active\b"), timeout=10000)
+        expect(win3).to_be_visible(timeout=10000)
+        page.wait_for_function("() => window.__tmuxWatchEvents >= 1", timeout=5000)
+
+        polls_before = page.evaluate("() => window.__tmuxHttpPolls")
+
+        # 1. Real-time green active switch via tmux wait-for [80] -> /api/tmux/watch SSE (far below 4s poll).
+        t0 = time.monotonic()
+        ws.tmux("select-window", "-t", "=code:3")
+        expect(win3).to_have_class(re.compile(r"\bis-active\b"), timeout=2000)
+        expect(win2).not_to_have_class(re.compile(r"\bis-active\b"), timeout=2000)
+        switch_ms = (time.monotonic() - t0) * 1000.0
+        assert switch_ms < 1000.0, f"expected real-time green switch <1000ms, got {switch_ms:.1f}ms"
+
+        # 2. Real-time red bell highlight on background window #2 via alert-bell[80] -> SSE.
+        t1 = time.monotonic()
+        ws.tmux("send-keys", "-t", "=code:2", "printf '\\a'", "Enter")
+        expect(win2).to_have_class(_ALERT, timeout=2000)
+        bell_ms = (time.monotonic() - t1) * 1000.0
+        assert bell_ms < 1000.0, f"expected real-time red bell <1000ms, got {bell_ms:.1f}ms"
+
+        # Zero fallback HTTP /api/tmux/windows polls fired while SSE was open.
+        assert page.evaluate("() => window.__tmuxHttpPolls") == polls_before

@@ -6,6 +6,7 @@ and status codes follow the legacy workspace server so the browser front end is 
 
 from __future__ import annotations
 
+import asyncio
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 import hashlib
@@ -17,6 +18,7 @@ import re
 import secrets
 import shlex
 import shutil
+import subprocess
 import threading
 import time
 from typing import Any
@@ -24,6 +26,7 @@ from typing import Any
 from mpcore.fs import iter_tail_lines_reverse, read_tail_lines, resolve_within_root, stat_passive, write_file_locked
 from mpcore.process import ProcessResult, run_argv
 from mpcore.tmux import RunnerFn, TmuxClient, TmuxTarget
+from mpcore.watch import WatchHub, WatchSubscription
 from mpworkspace.auth import LOCAL_IPS
 from mpworkspace.config import WorkspaceConfig
 from mpworkspace.selection import USER971_SEQ, USER972_SEQ, NativeSelectionBridge
@@ -48,6 +51,11 @@ _PANEL_DENY_HEADERS = frozenset(name.lower() for name in (
 ))
 _LOOPBACK_HOST_RE = re.compile(r"^(?:127\.0\.0\.1|localhost|\[::1\])(?::([0-9]{1,5}))?$", re.IGNORECASE)
 _PANEL_ACTIONS = frozenset({"open", "close", "toggle"})
+_WATCH_CHANNEL = "mp_ws_tmux"
+_WATCH_RECONCILE_S = 4.0
+_WATCH_ERROR_BACKOFF_MIN_S = 0.15
+_WATCH_ERROR_BACKOFF_MAX_S = 2.0
+_WATCH_SNAPSHOT_TTL_S = 0.25
 _PANEL_SKEW_SECONDS = 60
 _PANEL_REPLAY_SECONDS = 120.0
 _PANEL_REPLAY_CAP = 4096
@@ -307,6 +315,24 @@ class TmuxWorkspaceOps:
         self._panel_lock = threading.Lock()
         self._sid_cache: dict[str, tuple[Path | None, float]] = {}
         self._sid_lock = threading.Lock()
+        self._client_pid_cache: dict[int, tuple[tuple[str, ...], int]] = {}
+        self._client_pid_lock = threading.Lock()
+        self._watch_hub = WatchHub(
+            replay_capacity=16,
+            queue_capacity=16,
+            on_overflow="resync",
+            snapshot_fn=self._watch_snapshot,
+        )
+        self._watch_lock = threading.Lock()
+        self._watch_subs = 0
+        self._watch_loop: asyncio.AbstractEventLoop | None = None
+        self._watch_stop = threading.Event()
+        self._watch_wake = threading.Event()
+        self._watch_thread: threading.Thread | None = None
+        self._watch_proc: subprocess.Popen[bytes] | None = None
+        self._last_ws_key = ""
+        self._last_ws_payload: dict[str, Any] = {"type": "windows", "ok": False, "ws": []}
+        self._last_ws_at = 0.0
 
     @property
     def sessions_root(self) -> Path:
@@ -327,6 +353,9 @@ class TmuxWorkspaceOps:
         if not self._tmux_enabled:
             # A server without --use-tmux (bare-shell test instances) never touches any tmux server.
             return self._disabled_result(argv)
+        if self._tmux_tmpdir is not None and self._runner is _run_default:
+            env = {**os.environ, "TMUX_TMPDIR": str(self._tmux_tmpdir)}
+            return run_argv(argv, timeout=10.0, env=env)
         return self._runner(argv)
 
     def _claude_select_bin(self) -> str | None:
@@ -419,6 +448,7 @@ class TmuxWorkspaceOps:
             return 504, {"ok": False, "why": "timeout"}
         if res.returncode != 0:
             return 200, {"ok": False, "why": _why(res)}
+        self._notify_windows_changed()
         return 200, {"ok": True}
 
     def open_menu(self) -> Reply:
@@ -426,31 +456,57 @@ class TmuxWorkspaceOps:
         cs_bin = self._claude_select_bin()
         if cs_bin is None:
             return 503, {"ok": False, "why": ui_text("term.tmux.claude_select_missing")}
-        res = self._run_tmux("list-clients", "-t", f"={self._code_session}", "-F",
-                             "#{client_name}\t#{client_pid}\t#{socket_path}")
+        res = self._run_tmux(
+            "list-clients", "-t", f"={self._code_session}", "-F",
+            "#{client_name}\t#{client_pid}\t#{socket_path}\t#{session_name}\t"
+            "#{client_width}\t#{client_height}\t#{window_width}\t#{window_height}\t#{window_id}\t#{@launcher}",
+        )
         if res.timed_out:
             return 504, {"ok": False, "why": "timeout"}
         if res.returncode != 0:
             return 200, {"ok": False, "why": _why(res)}
-        clients: list[tuple[str, int, str]] = []
+        clients: list[tuple[str, int, str, str]] = []
         for line in _text(res).splitlines():
             parts = line.split("\t")
             if len(parts) >= 2 and parts[0].strip():
-                clients.append((parts[0].strip(), int(parts[1]) if parts[1].strip().isdigit() else 0,
-                                parts[2].strip() if len(parts) >= 3 else ""))
+                popup_ctx = ""
+                if len(parts) >= 10 and parts[3].strip():
+                    popup_ctx = "|".join(p.strip() for p in parts[3:10])
+                clients.append((
+                    parts[0].strip(),
+                    int(parts[1]) if parts[1].strip().isdigit() else 0,
+                    parts[2].strip() if len(parts) >= 3 else "",
+                    popup_ctx,
+                ))
         if not clients:
             return 200, {"ok": False, "why": ui_text("term.tmux.no_client")}
         chosen = clients[0]
         pty_pid = self._session_pid("main")
         if pty_pid is not None:
-            tree = process_descendants(pty_pid, self._runner)
-            chosen = next((item for item in clients if item[1] in tree), chosen)
-        name, _, sock_path = chosen
+            cached = None
+            with self._client_pid_lock:
+                cached = self._client_pid_cache.get(int(pty_pid))
+            if cached is not None:
+                matched = next((item for item in clients if item[1] == cached[1]), None)
+                if matched is not None:
+                    chosen = matched
+                else:
+                    cached = None
+            if cached is None:
+                tree = process_descendants(pty_pid, self._runner)
+                chosen = next((item for item in clients if item[1] in tree), chosen)
+                if chosen[1] in tree:
+                    with self._client_pid_lock:
+                        self._client_pid_cache[int(pty_pid)] = (("-L", self._socket), chosen[1])
+        name, _, sock_path, popup_ctx = chosen
         if not _is_safe_client_name(name):
             return 200, {"ok": False, "why": "invalid tmux client name"}
-        command = f"{shlex.quote(cs_bin)} --popup {shlex.quote(name)}"
+        prefixes: list[str] = []
         if sock_path:
-            command = f"CLAUDE_SELECT_SOCKET_PATH={shlex.quote(sock_path)} {command}"
+            prefixes.append(f"CLAUDE_SELECT_SOCKET_PATH={shlex.quote(sock_path)}")
+        if popup_ctx:
+            prefixes.append(f"CS_POPUP_CTX={shlex.quote(popup_ctx)}")
+        command = " ".join([*prefixes, shlex.quote(cs_bin), "--popup", shlex.quote(name)])
         step = self._run_tmux("run-shell", "-b", command)
         if step.timed_out:
             return 504, {"ok": False, "why": "timeout"}
@@ -467,6 +523,7 @@ class TmuxWorkspaceOps:
             return 504, {"ok": False, "why": "timeout"}
         if res.returncode != 0:
             return 200, {"ok": False, "why": _why(res)}
+        self._notify_windows_changed()
         return 200, {"ok": True}
 
     def refit_clients(self, before: Mapping[str, Any] | None = None, after: Mapping[str, Any] | None = None) -> Reply:
@@ -742,6 +799,7 @@ class TmuxWorkspaceOps:
                 parts = line.split("\t")
                 if len(parts) >= 2 and parts[1].strip() == "1" and re.fullmatch(r"@[0-9]+", parts[0].strip()):
                     self._run_tmux("kill-window", "-t", parts[0].strip())
+        self._notify_windows_changed()
         return 200, {"ok": True, "mode": "started" if new else "resumed", "i": idx}
 
     def start_session(self, rel: Any) -> Reply:
@@ -810,6 +868,7 @@ class TmuxWorkspaceOps:
             step = self._run_tmux("select-window", "-t", f"={self._code_session}:{target}")
             if step.timed_out or step.returncode != 0:
                 return 200, {"ok": False, "why": "timeout" if step.timed_out else _why(step)}
+            self._notify_windows_changed()
             return 200, {"ok": True, "mode": "switched", "i": target}
         if unsafe_tmux_project(str(project)):
             return 400, {"ok": False, "why": "unsafe_project"}
@@ -900,6 +959,22 @@ class TmuxWorkspaceOps:
         """Find (socket args, pane id) of the tmux client inside this PTY's process tree, by kinship."""
         if not self._tmux_enabled:
             return None
+        pid_key = int(pty_pid)
+        cached = None
+        with self._client_pid_lock:
+            cached = self._client_pid_cache.get(pid_key)
+        if cached is not None:
+            sock_args, cpid = cached
+            res = self._run_tmux("list-clients", "-F", "#{client_pid}\t#{pane_id}", socket_args=sock_args)
+            if not res.timed_out and res.returncode == 0:
+                for line in _text(res).splitlines():
+                    parts = line.split("\t")
+                    if (len(parts) == 2 and parts[0].isdigit() and int(parts[0]) == cpid
+                            and re.fullmatch(r"%[0-9]+", parts[1])):
+                        return sock_args, parts[1]
+            with self._client_pid_lock:
+                self._client_pid_cache.pop(pid_key, None)
+
         kin = process_descendants(pty_pid, self._runner)
         for socket_args in self._socket_candidates():
             res = self._run_tmux("list-clients", "-F", "#{client_pid}\t#{pane_id}", socket_args=socket_args)
@@ -909,6 +984,10 @@ class TmuxWorkspaceOps:
                 parts = line.split("\t")
                 if (len(parts) == 2 and parts[0].isdigit() and int(parts[0]) in kin
                         and re.fullmatch(r"%[0-9]+", parts[1])):
+                    with self._client_pid_lock:
+                        if len(self._client_pid_cache) >= 32:
+                            self._client_pid_cache.clear()
+                        self._client_pid_cache[pid_key] = (socket_args, int(parts[0]))
                     return socket_args, parts[1]
         return None
 
@@ -1108,3 +1187,270 @@ class TmuxWorkspaceOps:
                     "unchanged": False, "partial": False, "messages": [],
                 })
         return {"ok": True, "windows": windows}
+
+    # ── real-time tmux window watcher ────────────────────────────────────
+
+    def _watch_snapshot(self) -> dict[str, Any]:
+        with self._watch_lock:
+            return dict(self._last_ws_payload)
+
+    def _windows_watch_payload(self) -> dict[str, Any]:
+        _, body = self.list_windows()
+        if body.get("ok"):
+            return {"type": "windows", "ok": True, "ws": list(body.get("ws") or [])}
+        payload: dict[str, Any] = {"type": "windows", "ok": False, "ws": []}
+        if "why" in body:
+            payload["why"] = body["why"]
+        return payload
+
+    def _refresh_cached_windows_snapshot(self) -> dict[str, Any]:
+        payload = self._windows_watch_payload()
+        key = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        with self._watch_lock:
+            self._last_ws_payload = payload
+            self._last_ws_key = key
+            self._last_ws_at = time.monotonic()
+        return payload
+
+    def _terminate_watch_proc_locked(self) -> subprocess.Popen[bytes] | None:
+        proc = self._watch_proc
+        self._watch_proc = None
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        return proc
+
+    def _cleanup_proc(self, proc: subprocess.Popen[bytes] | None) -> None:
+        if proc is None:
+            return
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=0.5)
+                except subprocess.TimeoutExpired:
+                    pass
+        else:
+            try:
+                proc.wait(timeout=0.1)
+            except subprocess.TimeoutExpired:
+                pass
+
+    def _stop_watcher(self, *, join_timeout: float = 0.0) -> None:
+        with self._watch_lock:
+            self._watch_stop.set()
+            self._watch_wake.set()
+            proc = self._terminate_watch_proc_locked()
+            thread = self._watch_thread
+            self._watch_thread = None
+        if join_timeout > 0.0:
+            self._cleanup_proc(proc)
+            if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+                thread.join(timeout=join_timeout)
+        elif proc is not None:
+            # Non-blocking teardown (e.g. called from Tornado event loop): reap in background if needed.
+            threading.Thread(
+                target=self._cleanup_proc,
+                args=(proc,),
+                name=f"mpws-tmux-watch-reap-{self._socket}",
+                daemon=True,
+            ).start()
+
+    def _watch_worker(self, stop_event: threading.Event, wake_event: threading.Event) -> None:
+        cmd = [self._tmux_bin, "-L", self._socket, "wait-for", _WATCH_CHANNEL]
+        env = {**os.environ, "TMUX_TMPDIR": str(self._tmux_tmpdir)} if self._tmux_tmpdir is not None else None
+        backoff = _WATCH_ERROR_BACKOFF_MIN_S
+        while not stop_event.is_set():
+            with self._watch_lock:
+                if self._watch_subs <= 0 or stop_event.is_set():
+                    break
+                need_recovery_pub = not bool(self._last_ws_payload.get("ok"))
+            proc: subprocess.Popen[bytes] | None = None
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    env=env,
+                )
+            except OSError:
+                self.publish_windows_snapshot()
+                wake_event.wait(backoff)
+                wake_event.clear()
+                backoff = min(backoff * 2.0, _WATCH_ERROR_BACKOFF_MAX_S)
+                continue
+            with self._watch_lock:
+                if stop_event.is_set() or self._watch_subs <= 0:
+                    self._cleanup_proc(proc)
+                    break
+                self._watch_proc = proc
+            if need_recovery_pub:
+                # Transitioning from ok=False (e.g. cold boot before /ws started tmux): publish live windows
+                # immediately now that wait-for is already armed so clients do not wait for _WATCH_RECONCILE_S.
+                snap = self.publish_windows_snapshot()
+                if snap.get("ok"):
+                    backoff = _WATCH_ERROR_BACKOFF_MIN_S
+            rc: int | None = None
+            try:
+                while not stop_event.is_set():
+                    try:
+                        rc = proc.wait(timeout=_WATCH_RECONCILE_S)
+                        break
+                    except subprocess.TimeoutExpired:
+                        if stop_event.is_set():
+                            break
+                        self.publish_windows_snapshot()
+            finally:
+                with self._watch_lock:
+                    if self._watch_proc is proc:
+                        self._watch_proc = None
+                self._cleanup_proc(proc)
+            if stop_event.is_set():
+                break
+            self.publish_windows_snapshot()
+            if rc != 0:
+                wake_event.wait(backoff)
+                wake_event.clear()
+                backoff = min(backoff * 2.0, _WATCH_ERROR_BACKOFF_MAX_S)
+            else:
+                backoff = _WATCH_ERROR_BACKOFF_MIN_S
+
+    def _notify_windows_changed(self) -> None:
+        with self._watch_lock:
+            active = self._watch_subs > 0 and self._watch_loop is not None
+        if active:
+            self.publish_windows_snapshot()
+
+    def publish_windows_snapshot(self, *, force: bool = False) -> dict[str, Any]:
+        """Refresh the tmux window list and publish a ``message`` watch event when it changes."""
+        payload = self._windows_watch_payload()
+        key = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        with self._watch_lock:
+            changed = force or key != self._last_ws_key
+            self._last_ws_payload = payload
+            self._last_ws_key = key
+            self._last_ws_at = time.monotonic()
+            loop = self._watch_loop if self._watch_subs > 0 else None
+            if payload.get("ok"):
+                self._watch_wake.set()
+        if changed and loop is not None and not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(self._watch_hub.publish, "message", payload)
+            except RuntimeError:
+                pass
+        return payload
+
+    def ensure_watch_snapshot(self) -> dict[str, Any]:
+        """Refresh the cached watch snapshot if stale or empty (safe to run off the event loop)."""
+        with self._watch_lock:
+            stale = not self._last_ws_key or (time.monotonic() - self._last_ws_at) > _WATCH_SNAPSHOT_TTL_S
+            cached = dict(self._last_ws_payload)
+        if stale:
+            return self._refresh_cached_windows_snapshot()
+        return cached
+
+    def subscribe_windows_watch(
+        self,
+        *,
+        loop: asyncio.AbstractEventLoop,
+        after_seq: int | None = None,
+    ) -> tuple[WatchSubscription, Callable[[], None]]:
+        """Subscribe to real-time tmux window updates and start the wait-for worker on demand."""
+        self.ensure_watch_snapshot()
+        sub = self._watch_hub.subscribe(after_seq=after_seq)
+        with self._watch_lock:
+            self._watch_loop = loop
+            self._watch_subs += 1
+            if (
+                self._watch_subs == 1
+                and self._tmux_enabled
+                and self._runner is _run_default
+                and (self._watch_thread is None or not self._watch_thread.is_alive())
+            ):
+                stop_event = threading.Event()
+                wake_event = threading.Event()
+                self._watch_stop = stop_event
+                self._watch_wake = wake_event
+                self._watch_thread = threading.Thread(
+                    target=self._watch_worker,
+                    args=(stop_event, wake_event),
+                    name=f"mpws-tmux-watch-{self._socket}",
+                    daemon=True,
+                )
+                self._watch_thread.start()
+
+        released = False
+
+        def _release() -> None:
+            nonlocal released
+            should_stop = False
+            with self._watch_lock:
+                if released:
+                    return
+                released = True
+                if self._watch_subs > 0:
+                    self._watch_subs -= 1
+                if self._watch_subs == 0:
+                    should_stop = True
+            if loop is not None and not loop.is_closed():
+                try:
+                    running = asyncio.get_running_loop()
+                except RuntimeError:
+                    running = None
+                if running is loop:
+                    sub.close()
+                else:
+                    try:
+                        loop.call_soon_threadsafe(sub.close)
+                    except RuntimeError:
+                        sub.close()
+            else:
+                sub.close()
+            if should_stop:
+                try:
+                    running_loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    running_loop = None
+                self._stop_watcher(join_timeout=0.0 if running_loop is not None else 0.5)
+
+        return sub, _release
+
+    def close(self) -> None:
+        """Stop the tmux watcher thread and terminate any active ``tmux wait-for`` subprocess."""
+        with self._watch_lock:
+            self._watch_subs = 0
+            loop = self._watch_loop
+            self._watch_loop = None
+            subs = list(self._watch_hub._subscribers)
+        if subs:
+            def _close_all() -> None:
+                for sub in subs:
+                    sub.close()
+
+            if loop is not None and not loop.is_closed():
+                try:
+                    running = asyncio.get_running_loop()
+                except RuntimeError:
+                    running = None
+                if running is loop:
+                    _close_all()
+                else:
+                    try:
+                        loop.call_soon_threadsafe(_close_all)
+                    except RuntimeError:
+                        _close_all()
+            else:
+                _close_all()
+        self._stop_watcher(join_timeout=1.0)

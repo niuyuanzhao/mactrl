@@ -1580,14 +1580,21 @@ export async function createWorkspaceShell({
         if (!Number.isSafeInteger(idx) || idx < 0) return;
         windowStrip.closeMenu();
         mainTermView?.focus?.();
-        if (canRenderStrip && btn) {
-          for (const sibling of stripEl.querySelectorAll?.('button') ?? []) {
-            setClass(sibling, 'is-active', sibling === btn);
-            setClass(sibling, 'on', sibling === btn);
+        if (canRenderStrip) {
+          const targetBtn = btn ?? stripEl.querySelector?.(`button[data-win-index="${idx}"]`) ?? null;
+          if (targetBtn) {
+            for (const sibling of stripEl.querySelectorAll?.('button') ?? []) {
+              setClass(sibling, 'is-active', sibling === targetBtn);
+              setClass(sibling, 'on', sibling === targetBtn);
+            }
+            setClass(targetBtn, 'is-alert', false);
+            setClass(targetBtn, 'bell', false);
           }
-          setClass(btn, 'is-alert', false);
-          setClass(btn, 'bell', false);
         }
+        const optimisticItems = (windowStrip.state?.items ?? []).map((it) => (
+          it.index === idx ? { ...it, active: true, alert: false } : { ...it, active: false }
+        ));
+        paintWinTrigger(optimisticItems, false);
         mathOverlay?.selectWindow?.(idx);
         void api.postJson('/api/tmux/select', { i: idx }).then(() => {
           if (!disposed) void refreshTmuxWindows();
@@ -3601,11 +3608,19 @@ export async function createWorkspaceShell({
           fetchWindows: () => api.getJson('/api/tmux/windows', { cache: 'no-store' }),
           onList: (list) => applyTmuxWindowList(list),
           isWanted: () => !disposed && isVisible(),
+          watchUrl: '/api/tmux/watch',
+          watchFactory,
           setRepeat: (fn, ms) => {
             const id = setInterval(fn, ms);
             id?.unref?.();
             return id;
           },
+          setTimer: (fn, ms) => {
+            const id = setTimeout(fn, ms);
+            id?.unref?.();
+            return id;
+          },
+          clearTimer: (id) => clearTimeout(id),
         });
         tmuxPoller.kick();
         listen(doc, 'visibilitychange', () => tmuxPoller?.kick());

@@ -291,6 +291,7 @@ def close_workspace_app(app: web.Application) -> None:
             if first_error is None:
                 first_error = exc
     for key in (
+        "workspace_tmux_ops",
         "workspace_terminal",
         "workspace_reading",
         "workspace_files",

@@ -30,6 +30,8 @@ strictly opt-in feature bundles and integrations.
   `entries/worker-entry.js`, and audited `vendor/manifest.json`).
 - `native/tcc-anchor/` — Minimal signed POSIX C process supervisor preserving a
   stable responsible PID for macOS TCC across child upgrades.
+- `native/claude-select/` — Zero-dependency pure-Go (`CGO_ENABLED=0`) native CLI,
+  floating tmux workbench TUI, and background title watcher for `claude-select`.
 
 ### Optional Core (`OPT-CORE` — container & LLM gateway plane)
 

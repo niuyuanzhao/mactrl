@@ -232,13 +232,21 @@ def test_profile_templates_validate_and_base_formula_has_no_heavy_dependencies(t
     assert "`mactrl`" in tap_docs
     formula = (root / "homebrew-tap/Formula/mactrl.rb").read_text()
     declarations = re.findall(r"^\s*depends_on\b\s*(.+)", formula, re.M)
+    runtime_decls = [d for d in declarations if not re.search(r"=>\s*:build\b", d)]
+    build_decls = [d for d in declarations if re.search(r"=>\s*:build\b", d)]
     dependencies = {
         (quoted or symbol).rsplit("/", 1)[-1]
-        for declaration in declarations
+        for declaration in runtime_decls
         for quoted, symbol in re.findall(r'''["']([\w@.+/-]+)["']|:([\w@.+-]+)''', declaration)
+    }
+    build_deps = {
+        quoted.rsplit("/", 1)[-1]
+        for declaration in build_decls
+        for quoted in re.findall(r'''["']([\w@.+/-]+)["']''', declaration)
     }
     banned = {"docker", "orbstack", "go", "tesseract", "libreoffice", "mactex", "poppler", "qpdf", "graphiti", "rime", "xcode", "python"}
     assert "uv" in dependencies
+    assert build_deps <= {"go"}
     assert "python@3.13" not in dependencies
     assert 'resource "' not in formula
     assert '"venv"' not in formula

@@ -10,7 +10,7 @@ from mpcore.paths import state_dir as _core_state_dir
 
 ASSETS_PACKAGE = "mpclaude"
 PACKAGED_ASSETS = Path(__file__).resolve().parent / "assets"
-_REQUIRED_ASSETS: tuple[str, ...] = ("tmux.conf", "tmux-native-selection.conf", "claude-select")
+_REQUIRED_ASSETS: tuple[str, ...] = ("tmux.conf", "tmux-native-selection.conf")
 
 
 def state_dir(env: Mapping[str, str] | None = None, *, home: Path | str | None = None) -> Path:

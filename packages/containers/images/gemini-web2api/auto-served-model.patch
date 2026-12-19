@@ -1,0 +1,63 @@
+diff --git a/internal/gemini/auto_served_test.go b/internal/gemini/auto_served_test.go
+new file mode 100644
+index 0000000..a14d08f
+--- /dev/null
++++ b/internal/gemini/auto_served_test.go
+@@ -0,0 +1,27 @@
++package gemini
++
++import "testing"
++
++func TestAutoAcceptsWhicheverModelTheSitePicks(t *testing.T) {
++	auto := Model{ID: "gemini-auto", DisplayName: "Auto", Hash: "h-auto", Default: true}
++	research := Model{ID: "gemini-auto-deep-research", DisplayName: "Auto Deep Research", Hash: "h-auto", Feature: FeatureDeepResearch}
++	helium := Model{ID: "gemini-helium", DisplayName: "Helium", Hash: "h-he"}
++	cases := []struct {
++		name  string
++		model Model
++		meta  EventMetadataData
++		want  bool
++	}{
++		{"auto answered by flash-lite with the auto hash", auto, EventMetadataData{ModelHash: "h-auto", ModelName: "3.5 Flash-Lite"}, true},
++		{"auto answered by flash-lite with its own hash", auto, EventMetadataData{ModelHash: "h-lite", ModelName: "3.5 Flash-Lite"}, true},
++		{"auto answered by a localized model name", auto, EventMetadataData{ModelHash: "h-auto", ModelName: "氦"}, true},
++		{"auto deep research", research, EventMetadataData{ModelHash: "h-auto", ModelName: "3.5 Flash-Lite"}, true},
++		{"specific models stay guarded", helium, EventMetadataData{ModelHash: "h-he", ModelName: "3.5 Flash-Lite"}, false},
++		{"specific models reject another hash", helium, EventMetadataData{ModelHash: "h-auto", ModelName: "Helium"}, false},
++	}
++	for _, tc := range cases {
++		if got := tc.model.ServedBy(tc.meta); got != tc.want {
++			t.Errorf("%s: ServedBy = %v, want %v", tc.name, got, tc.want)
++		}
++	}
++}
+diff --git a/internal/gemini/model_guard.go b/internal/gemini/model_guard.go
+index 5e5639b..8af796e 100644
+--- a/internal/gemini/model_guard.go
++++ b/internal/gemini/model_guard.go
+@@ -223,6 +223,9 @@ func (m Model) ServedBy(metadata EventMetadataData) bool {
+ 	if isMediaGeneratorModel(metadata.ModelName) {
+ 		return true
+ 	}
++	if m.adaptive() {
++		return true
++	}
+ 	if m.Variant == "" {
+ 		// hash 一致还要核对型号名：Temporary Chat 下官网回显请求模型的 hash，实际却由 3.5 Flash-Lite 回答；
+ 		// 生成媒体等其他官网工具的型号名另有来源，仍只核对 hash
+@@ -236,6 +239,15 @@ func (m Model) ServedBy(metadata EventMetadataData) bool {
+ 	return servedAs(metadata.ModelName, m.servedName()) || m.LocalizedName != "" && servedAs(metadata.ModelName, m.LocalizedName)
+ }
+ 
++// autoModelName 是官网 Auto 条目的英文型号名（目录固定按英文读取）
++const autoModelName = "Auto"
++
++// adaptive 判断条目是否为官网 Auto（含其 Task 与 Deep Research）：Auto 由官网按请求挑选回答模型，
++// 3.5 Flash-Lite、Helium 等任何回报的型号都是 Auto 本身的选择，不算降级
++func (m Model) adaptive() bool {
++	return m.Variant == "" && m.servedName() == autoModelName
++}
++
+ // servedAs 判断上游回报的型号名是否为 name，或 name 后接空格与思考强度
+ func servedAs(served, name string) bool {
+ 	return served == name || strings.HasPrefix(served, name+" ")

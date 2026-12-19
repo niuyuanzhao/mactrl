@@ -149,3 +149,50 @@ def test_defaults_follow_the_state_dir_and_env_overrides(tmp_path):
     assert gw.upstream_url(env) == gw.DEFAULT_URL
     assert gw.output_root({gw.OUTPUT_DIR_ENV: str(tmp_path / "reports")}) == tmp_path / "reports"
     assert gw.upstream_url({gw.URL_ENV: "http://127.0.0.1:1/mcp"}) == "http://127.0.0.1:1/mcp"
+
+
+def test_local_reference_images_are_inlined_and_urls_pass_through(tmp_path, monkeypatch):
+    image = tmp_path / "ref one.png"
+    image.write_bytes(_PNG)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    data_url = "data:image/png;base64," + _b64(_PNG)
+    args = {"prompt": "/etc/hosts stays text", "image_urls": [str(image), image.as_uri(), "~/ref one.png",
+                                                               "https://example.com/a.png", "data:image/png;base64,AA=="]}
+    out = gw.inline_local_media(args)
+    assert out["image_urls"] == [data_url, data_url, data_url, "https://example.com/a.png", "data:image/png;base64,AA=="]
+    assert out["prompt"] == "/etc/hosts stays text" and args["image_urls"][0] == str(image)
+    assert gw.inline_local_media({"prompt": "p", "image_url": str(image)})["image_url"] == data_url
+    plain = {"query": "/tmp/x.png"}
+    assert gw.inline_local_media(plain) is plain and gw.inline_local_media(None) is None
+
+
+@pytest.mark.parametrize("case", ["missing", "not_image", "too_large"])
+def test_bad_local_reference_images_are_refused(tmp_path, case):
+    path = tmp_path / ("notes.txt" if case == "not_image" else "ref.png")
+    if case != "missing":
+        path.write_bytes(_PNG)
+    with pytest.raises(gw.LocalMediaError, match={"missing": "not found", "not_image": "Not an image",
+                                                   "too_large": "too large"}[case]):
+        gw.inline_local_media({"image_url": str(path)}, limit=8 if case == "too_large" else gw.LOCAL_MEDIA_LIMIT)
+
+
+def test_proxy_inlines_local_images_and_refuses_bad_paths_without_calling_the_bridge(tmp_path):
+    store = _store(tmp_path)
+    image = tmp_path / "ref.jpg"
+    image.write_bytes(b"\xff\xd8jpeg")
+    upstream = _FakeUpstream(types.CallToolResult(content=[types.TextContent(type="text", text="ok")]))
+    proxy = gw.GeminiWebProxy(upstream, store)
+    asyncio.run(proxy.call_tool("generate_image", {"prompt": "p", "image_urls": [str(image)]}))
+    assert upstream.calls == [("generate_image", {"prompt": "p", "image_urls": ["data:image/jpeg;base64," + _b64(b"\xff\xd8jpeg")]})]
+    refused = asyncio.run(proxy.call_tool("create_video_task", {"prompt": "p", "image_url": str(tmp_path / "gone.png")}))
+    assert refused.is_error and "not found" in refused.content[0].text and len(upstream.calls) == 1
+
+
+def test_reference_image_fields_note_local_paths(tmp_path):
+    schema = {"type": "object", "properties": {"prompt": {"type": "string"},
+                                               "image_urls": {"type": "array", "description": "Reference images."}}}
+    tool = types.Tool(name="generate_image", description="Generate.", input_schema=schema)
+    described, = gw.describe_tools([tool], tmp_path / "out")
+    props = described.input_schema["properties"]
+    assert props["image_urls"]["description"] == "Reference images." + gw.LOCAL_MEDIA_NOTE
+    assert props["prompt"] == {"type": "string"} and schema["properties"]["image_urls"]["description"] == "Reference images."

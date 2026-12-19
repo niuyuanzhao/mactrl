@@ -1,0 +1,53 @@
+diff --git a/internal/adapter/hedge.go b/internal/adapter/hedge.go
+index 4dac754..e530af9 100644
+--- a/internal/adapter/hedge.go
++++ b/internal/adapter/hedge.go
+@@ -328,7 +328,8 @@ func startAttempt(ctx context.Context, pool *balancer.AccountPool, gate *outputG
+ 	}
+ 	var late *firstEventTimeoutError
+ 	stopTimeout := func() {}
+-	if timeout := time.Duration(firstEventTimeout.Load()); timeout > 0 && !isBackgroundJob(ctx) {
++	// 生成媒体的官网工具首个内容事件就是成品，与后台任务一样不受首事件超时限制
++	if timeout := time.Duration(firstEventTimeout.Load()); timeout > 0 && !isBackgroundJob(ctx) && !gemini.GeneratesMedia(model) {
+ 		late = &firstEventTimeoutError{timeout: timeout}
+ 		var mu sync.Mutex
+ 		stopped := false
+diff --git a/internal/gemini/media_models.go b/internal/gemini/media_models.go
+new file mode 100644
+index 0000000..ebe5504
+--- /dev/null
++++ b/internal/gemini/media_models.go
+@@ -0,0 +1,13 @@
++package gemini
++
++// GeneratesMedia 报告公开模型 ID（可为别名）是否为生成图片、视频或音乐的官网工具：
++// 这类请求的首个内容事件就是成品，等待时间取决于生成本身，不适用首事件超时
++func GeneratesMedia(modelID string) bool {
++	id := CanonicalModelID(modelID)
++	for _, tool := range featureTools {
++		if tool.id == id {
++			return tool.feature == FeatureImage || tool.feature == FeatureVideo || tool.feature == FeatureMusic
++		}
++	}
++	return false
++}
+diff --git a/internal/gemini/media_models_test.go b/internal/gemini/media_models_test.go
+new file mode 100644
+index 0000000..5290614
+--- /dev/null
++++ b/internal/gemini/media_models_test.go
+@@ -0,0 +1,14 @@
++package gemini
++
++import "testing"
++
++func TestGeneratesMediaCoversImageVideoAndMusicTools(t *testing.T) {
++	for id, want := range map[string]bool{
++		ImageModelID: true, GIFModelID: true, "gemini-video": true, VideoGIFModelID: true, "gemini-music": true,
++		"gemini-canvas": false, "gemini-deep-research": false, "gemini-helium": false, "gemini-auto": false, "": false,
++	} {
++		if got := GeneratesMedia(id); got != want {
++			t.Errorf("GeneratesMedia(%q) = %v, want %v", id, got, want)
++		}
++	}
++}

@@ -263,13 +263,14 @@ def test_gemini_web2api_compose_builds_and_mounts_the_projected_entrypoint() -> 
 def test_gemini_web2api_image_pins_source_and_keeps_upstream_runtime() -> None:
     dockerfile = (_GEMINI_WEB2API / "Dockerfile").read_text(encoding="utf-8")
     for name in ("Dockerfile", "init-env.sh", "saved-chats.patch", "account-email.patch", "frame-trace.patch", "stream-generate.patch", "task-thinking.patch", "webui-status.patch",
-                 "localized-names.patch"):
+                 "localized-names.patch", "auto-served-model.patch",
+                 "media-first-event.patch"):
         text = (_GEMINI_WEB2API / name).read_text(encoding="utf-8")
         for pattern in _PERSONAL_PATTERNS:
             assert pattern.search(text) is None, (name, pattern.pattern)
     assert re.search(r"\bcommit=[0-9a-f]{40}\b", dockerfile)
     assert 'test "$(git rev-parse FETCH_HEAD)" = "$commit"' in dockerfile
-    assert "RUN git apply /tmp/saved-chats.patch /tmp/account-email.patch /tmp/frame-trace.patch /tmp/stream-generate.patch /tmp/task-thinking.patch /tmp/webui-status.patch /tmp/localized-names.patch" in dockerfile
+    assert "RUN git apply /tmp/saved-chats.patch /tmp/account-email.patch /tmp/frame-trace.patch /tmp/stream-generate.patch /tmp/task-thinking.patch /tmp/webui-status.patch /tmp/localized-names.patch /tmp/auto-served-model.patch /tmp/media-first-event.patch" in dockerfile
     assert "--uid 1000 --user-group --home-dir /data" in dockerfile
     assert "/readyz" in dockerfile
     assert 'CMD ["gemini-web2api", "--open-ui=false"]' in dockerfile

@@ -5,7 +5,9 @@ Research, and image, music and video generation. The bridge key is read per call
 bridge's 0600 ``.env`` and never echoed. Generated media and long text never enter the
 client's context: images, audio, video and any text longer than ``INLINE_TEXT_LIMIT`` are
 written under a standalone output directory and the result carries their paths (long text
-keeps a short head). Filing results into a knowledge base is left to whoever reads them.
+keeps a short head). Reference images may be given as local file paths, which the server
+inlines, so their bytes never pass through the client either. Filing results into a knowledge
+base is left to whoever reads them.
 """
 
 from __future__ import annotations
@@ -23,6 +25,7 @@ from pathlib import Path
 import re
 import sys
 from typing import Any, Final, Protocol
+from urllib.parse import unquote, urlsplit
 
 from mpcore.credentials import CredentialBroker, SecretRef
 from mpcore.paths import plugin_state_dir
@@ -43,6 +46,12 @@ INSTRUCTIONS: Final = (
 TOOL_NOTE: Final = (
     " In this server, attached media and text longer than {limit} characters are saved to local files "
     "under {root} and the result gives their paths instead of the content."
+)
+LOCAL_MEDIA_FIELDS: Final = ("image_url", "image_urls")
+LOCAL_MEDIA_LIMIT: Final = 20 * 1024 * 1024
+LOCAL_MEDIA_NOTE: Final = (
+    " An absolute local file path (or file:// URL) is also accepted, for example a file saved by this server;"
+    " the server inlines it."
 )
 _SLUG = re.compile(r"[^A-Za-z0-9_-]+")
 
@@ -152,9 +161,65 @@ def _saved_text(text: str, tool: str, store: OutputStore, types: Any) -> Any:
 
 
 def describe_tools(tools: list[Any], root: Path) -> list[Any]:
-    """Keep upstream names and schemas; append how this server returns media and long text."""
+    """Keep upstream names and schemas; append how this server returns media and long text, and note
+    that the reference-image fields also take local paths."""
     note = TOOL_NOTE.format(limit=INLINE_TEXT_LIMIT, root=root)
-    return [tool.model_copy(update={"description": (tool.description or "").rstrip() + note}) for tool in tools]
+    return [tool.model_copy(update={"description": (tool.description or "").rstrip() + note,
+                                    "input_schema": _note_local_media(tool.input_schema)}) for tool in tools]
+
+
+def _note_local_media(schema: dict[str, Any]) -> dict[str, Any]:
+    properties = schema.get("properties") if isinstance(schema, dict) else None
+    if not isinstance(properties, dict) or not any(field in properties for field in LOCAL_MEDIA_FIELDS):
+        return schema
+    updated = dict(properties)
+    for field in LOCAL_MEDIA_FIELDS:
+        if isinstance(updated.get(field), dict):
+            prop = dict(updated[field])
+            prop["description"] = (prop.get("description") or "").rstrip() + LOCAL_MEDIA_NOTE
+            updated[field] = prop
+    return {**schema, "properties": updated}
+
+
+class LocalMediaError(ValueError):
+    """A local path in a reference-image field cannot be inlined."""
+
+
+def inline_local_media(arguments: dict[str, Any] | None, *, limit: int = LOCAL_MEDIA_LIMIT) -> dict[str, Any] | None:
+    """Return the arguments with local paths in the reference-image fields replaced by ``data:`` URLs.
+
+    Only ``LOCAL_MEDIA_FIELDS`` are read; ``http(s)``/``data:`` URLs and every other argument pass
+    through unchanged. A path that is missing, not an image or larger than ``limit`` raises
+    ``LocalMediaError`` instead of being sent upstream.
+    """
+    if not arguments or not any(field in arguments for field in LOCAL_MEDIA_FIELDS):
+        return arguments
+    updated = dict(arguments)
+    for field in LOCAL_MEDIA_FIELDS:
+        value = updated.get(field)
+        if isinstance(value, str):
+            updated[field] = _inline_image(value, limit)
+        elif isinstance(value, list):
+            updated[field] = [_inline_image(item, limit) if isinstance(item, str) else item for item in value]
+    return updated
+
+
+def _inline_image(value: str, limit: int) -> str:
+    if value.startswith("file://"):
+        path = Path(unquote(urlsplit(value).path))
+    elif value.startswith(("/", "~")):
+        path = Path(os.path.expanduser(value))
+    else:
+        return value
+    if not path.is_file():
+        raise LocalMediaError(f"Local image not found: {path}")
+    size = path.stat().st_size
+    if size > limit:
+        raise LocalMediaError(f"Local image is too large ({size} bytes, limit {limit}): {path}")
+    mime_type = mimetypes.guess_type(path.name)[0] or ""
+    if not mime_type.startswith("image/"):
+        raise LocalMediaError(f"Not an image file: {path}")
+    return f"data:{mime_type};base64,{base64.b64encode(path.read_bytes()).decode('ascii')}"
 
 
 class Upstream(Protocol):
@@ -224,12 +289,14 @@ class GeminiWebProxy:
         return self._tools
 
     async def call_tool(self, name: str, arguments: dict[str, Any] | None) -> Any:
-        """Forward one call; media and long text come back as saved-file references."""
+        """Forward one call with local reference images inlined; media and long text come back as
+        saved-file references."""
         from mcp import types
 
         try:
-            result = await self.upstream.call_tool(name, arguments)
-        except BridgeError as exc:
+            forwarded = await asyncio.to_thread(inline_local_media, arguments)
+            result = await self.upstream.call_tool(name, forwarded)
+        except (BridgeError, LocalMediaError) as exc:
             return types.CallToolResult(content=[types.TextContent(type="text", text=str(exc))], is_error=True)
         return await asyncio.to_thread(localize_result, result, name, self.store)
 

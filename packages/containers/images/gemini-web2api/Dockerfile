@@ -20,6 +20,10 @@
 # The catalog is read in English, but answers report the name in the account language, so a Chinese-language
 # account sees Helium under its Chinese name. The client reads the catalog once more in that language and
 # matches rows by position key.
+# auto-served-model.patch: Auto lets the site pick the answering model (3.5 Flash-Lite, Helium and so on), so the
+# guard accepts any served model for Auto and its Task and Deep Research entries; named models stay guarded.
+# media-first-event.patch exempts image, video and music tools from FIRST_EVENT_TIMEOUT like background jobs: their
+# first content event is the finished media, so a music track that takes over two minutes is no longer cut off.
 # To upgrade, bump the commit and VERSION and re-check that all patches apply.
 
 FROM --platform=$BUILDPLATFORM golang:1.27-trixie AS source
@@ -29,8 +33,8 @@ RUN commit=6aff72e968ad8c3ca56d56286264b15eca31fdca \
     && git fetch -q --depth 1 https://github.com/Mag1cFall/Gemini-Web2API.git "$commit" \
     && test "$(git rev-parse FETCH_HEAD)" = "$commit" \
     && git checkout -q --detach FETCH_HEAD
-COPY saved-chats.patch account-email.patch frame-trace.patch stream-generate.patch task-thinking.patch webui-status.patch localized-names.patch /tmp/
-RUN git apply /tmp/saved-chats.patch /tmp/account-email.patch /tmp/frame-trace.patch /tmp/stream-generate.patch /tmp/task-thinking.patch /tmp/webui-status.patch /tmp/localized-names.patch
+COPY saved-chats.patch account-email.patch frame-trace.patch stream-generate.patch task-thinking.patch webui-status.patch localized-names.patch auto-served-model.patch media-first-event.patch /tmp/
+RUN git apply /tmp/saved-chats.patch /tmp/account-email.patch /tmp/frame-trace.patch /tmp/stream-generate.patch /tmp/task-thinking.patch /tmp/webui-status.patch /tmp/localized-names.patch /tmp/auto-served-model.patch /tmp/media-first-event.patch
 
 FROM --platform=$BUILDPLATFORM node:22-trixie-slim AS web
 WORKDIR /src/web

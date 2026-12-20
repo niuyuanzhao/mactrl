@@ -213,6 +213,20 @@ def merge_hooks(
             stale.append(event)
         hooks[event] = [json.loads(json.dumps(want)), *kept]
         changed = True
+    # Sweep retired events still holding our markers (for example a hook migrated to a new event
+    # name) while leaving foreign hooks on those events untouched.
+    for event in [name for name in list(hooks) if name not in wants]:
+        kept, mine = split_hook_entries(_event_entries(hooks, event), markers)
+        if not mine:
+            continue
+        found_any = True
+        if not uninstall:
+            stale.append(event)
+        if kept:
+            hooks[event] = kept
+        else:
+            hooks.pop(event, None)
+        changed = True
     if changed:
         if hooks:
             data["hooks"] = hooks

@@ -167,6 +167,40 @@ def test_notify_profile_uses_native_manual_postcompact_and_hardened_curl(tmp_pat
         assert metadata.keys() == notify.hooks.keys()
 
 
+def test_merge_hooks_sweeps_retired_notify_events_preserving_foreign_hooks(tmp_path):
+    ctx = _ctx(tmp_path)
+    notify = claude_profile.notify_declaration(ctx)
+    legacy_cmd = "curl -sS -m 8 -X POST --data-binary @- http://127.0.0.1:8850/api/push/notify >/dev/null 2>&1 || true"
+    legacy_entry = lambda matcher: {"matcher": matcher, "hooks": [{"type": "command", "command": legacy_cmd, "timeout": 12}]}
+    foreign_pre = {"matcher": ".*", "hooks": [{"type": "command", "command": "custom-precompact"}]}
+    path = tmp_path / "settings.json"
+    _write(path, {
+        "hooks": {
+            "Notification": [legacy_entry("permission_prompt")],
+            "PreCompact": [legacy_entry(".*"), foreign_pre],
+            "SessionStart": [legacy_entry("compact")],
+        }
+    })
+    reconciler = st.SettingsReconciler(path, (notify,))
+    report = reconciler.apply()
+    assert report.written and report.owners_changed == ("notify",)
+    assert set(report.stale_events["notify"]) == {"Notification", "PreCompact", "SessionStart"}
+    data = json.loads(path.read_bytes())
+    assert set(data["hooks"]) == {"Notification", "PostCompact", "PreCompact"}
+    assert data["hooks"]["PreCompact"] == [foreign_pre]
+    assert "SessionStart" not in data["hooks"]
+    assert data["hooks"]["PostCompact"] == [dict(notify.hooks["PostCompact"])]
+    again = reconciler.apply()
+    assert not again.changed and not again.written
+    # Uninstall also sweeps any stray retired event holding our markers.
+    data["hooks"]["SessionStart"] = [legacy_entry("compact")]
+    _write(path, data)
+    removed = reconciler.remove()
+    assert removed.written
+    after_remove = json.loads(path.read_bytes())
+    assert after_remove == {"hooks": {"PreCompact": [foreign_pre]}}
+
+
 def test_profile_hook_commands_match_the_legacy_wire_shape(tmp_path):
     ctx = _ctx(tmp_path)
     voice = claude_profile.voice_declaration(ctx).hooks

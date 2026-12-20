@@ -1,0 +1,422 @@
+diff --git a/internal/adapter/cache_usage_test.go b/internal/adapter/cache_usage_test.go
+new file mode 100644
+index 0000000..ad35c69
+--- /dev/null
++++ b/internal/adapter/cache_usage_test.go
+@@ -0,0 +1,81 @@
++package adapter
++
++import (
++	"testing"
++
++	"github.com/Mag1cFall/Gemini-Web2API/internal/gemini"
++	"github.com/gin-gonic/gin"
++)
++
++func TestEstimatedUsageTracksCachedTokens(t *testing.T) {
++	acc := NewEventAccumulator()
++	_ = acc.Apply(gemini.Event{Kind: gemini.EventText, Operation: gemini.SnapshotAppend, Delta: "hello world"})
++
++	cold := estimatedUsage(acc, 1000)
++	if cold.PromptTokens != 1000 || cold.CachedTokens != 0 || cold.UncachedPromptTokens() != 1000 {
++		t.Fatalf("cold usage = %+v", cold)
++	}
++
++	cont := estimatedUsage(acc, 51000, 50000)
++	if cont.PromptTokens != 51000 || cont.CachedTokens != 50000 || cont.UncachedPromptTokens() != 1000 {
++		t.Fatalf("continuation usage = %+v", cont)
++	}
++	if cont.TotalTokens != cont.PromptTokens+cont.CompletionTokens+cont.ThoughtTokens {
++		t.Fatalf("TotalTokens mismatch: %+v", cont)
++	}
++
++	clamped := estimatedUsage(acc, 500, 9999)
++	if clamped.CachedTokens != 500 || clamped.UncachedPromptTokens() != 0 {
++		t.Fatalf("clamped usage = %+v", clamped)
++	}
++}
++
++func TestOpenAIAndGeminiUsageExposeCachedTokens(t *testing.T) {
++	usage := &gemini.Usage{
++		PromptTokens:     51200,
++		CachedTokens:     50000,
++		CompletionTokens: 300,
++		ThoughtTokens:    100,
++		TotalTokens:      51600,
++	}
++
++	oai := openAIUsage(usage)
++	if oai["prompt_tokens"] != 51200 {
++		t.Fatalf("prompt_tokens = %v, want 51200", oai["prompt_tokens"])
++	}
++	details := oai["prompt_tokens_details"].(gin.H)
++	if details["cached_tokens"] != 50000 {
++		t.Fatalf("cached_tokens = %v, want 50000", details["cached_tokens"])
++	}
++
++	comp := compactionUsage(usage)
++	if comp["input_tokens_details"].(gin.H)["cached_tokens"] != 50000 {
++		t.Fatalf("compaction cached_tokens = %v, want 50000", comp["input_tokens_details"])
++	}
++
++	gem := geminiUsage(usage)
++	if gem["promptTokenCount"] != 51200 || gem["cachedContentTokenCount"] != 50000 {
++		t.Fatalf("geminiUsage = %v", gem)
++	}
++
++	gemCold := geminiUsage(&gemini.Usage{PromptTokens: 1200, CompletionTokens: 50})
++	if _, exists := gemCold["cachedContentTokenCount"]; exists {
++		t.Fatalf("unexpected cachedContentTokenCount on cold start: %v", gemCold)
++	}
++
++	sum := addUsage(usage, &gemini.Usage{PromptTokens: 1000, CachedTokens: 800, CompletionTokens: 10, TotalTokens: 1010})
++	if sum.CachedTokens != 50800 || sum.PromptTokens != 52200 {
++		t.Fatalf("addUsage = %+v", sum)
++	}
++}
++
++func TestClaudeContextIterationsSplitsCachedTokens(t *testing.T) {
++	res := claudeContextResult{compacting: true}
++	iters := res.iterations(&gemini.Usage{PromptTokens: 20500, CachedTokens: 20000, CompletionTokens: 100})
++	if len(iters) != 1 {
++		t.Fatalf("len(iters) = %d, want 1", len(iters))
++	}
++	if iters[0]["input_tokens"] != 500 || iters[0]["cache_read_input_tokens"] != 20000 {
++		t.Fatalf("iteration usage = %v", iters[0])
++	}
++}
+diff --git a/internal/adapter/claude_context.go b/internal/adapter/claude_context.go
+index 741ca53..de34dc1 100644
+--- a/internal/adapter/claude_context.go
++++ b/internal/adapter/claude_context.go
+@@ -340,7 +340,10 @@ func (result claudeContextResult) iterations(message *gemini.Usage) []map[string
+ 	iteration := func(kind string, value *gemini.Usage) gin.H {
+ 		entry := gin.H{"type": kind, "input_tokens": 0, "output_tokens": 0, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}
+ 		if value != nil {
+-			entry["input_tokens"], entry["output_tokens"] = value.PromptTokens, value.OutputTokens()
++			entry["input_tokens"], entry["output_tokens"] = value.UncachedPromptTokens(), value.OutputTokens()
++			if value.CachedTokens > 0 {
++				entry["cache_read_input_tokens"] = value.CachedTokens
++			}
+ 		}
+ 		return entry
+ 	}
+diff --git a/internal/adapter/claude_handler.go b/internal/adapter/claude_handler.go
+index e5cef52..2297e2f 100644
+--- a/internal/adapter/claude_handler.go
++++ b/internal/adapter/claude_handler.go
+@@ -322,10 +322,17 @@ func ClaudeMessagesHandler(pool *balancer.AccountPool) gin.HandlerFunc {
+ 		} else if result.Truncated {
+ 			stopReason = "max_tokens"
+ 		}
++		claudeUsage := &claude.Usage{
++			InputTokens:  result.Accumulator.Usage.UncachedPromptTokens(),
++			OutputTokens: result.Accumulator.Usage.OutputTokens(),
++		}
++		if cached := result.Accumulator.Usage.CachedTokens; cached > 0 {
++			claudeUsage.CacheReadInputTokens = &cached
++		}
+ 		response := claude.ClaudeResponse{
+ 			ID: responseID, Type: "message", Role: "assistant", Model: result.Model, Content: blocks,
+ 			StopReason: stopReason, StopSequence: stopSequence, ConversationID: result.ConversationID, ProviderModel: result.ProviderModel,
+-			Usage: &claude.Usage{InputTokens: result.Accumulator.Usage.PromptTokens, OutputTokens: result.Accumulator.Usage.OutputTokens()},
++			Usage: claudeUsage,
+ 		}
+ 		if searched || len(pages) > 0 {
+ 			response.Usage.ServerToolUse = &claude.ServerToolUse{WebFetchRequests: len(pages)}
+diff --git a/internal/adapter/gemini_handler.go b/internal/adapter/gemini_handler.go
+index a44a66e..7c1dc2f 100644
+--- a/internal/adapter/gemini_handler.go
++++ b/internal/adapter/gemini_handler.go
+@@ -1046,11 +1046,15 @@ func projectGeminiStreamTail(response gin.H, projection *streamProjection) gin.H
+ }
+ 
+ func geminiUsage(usage *gemini.Usage) gin.H {
+-	return gin.H{
++	result := gin.H{
+ 		"promptTokenCount": usage.PromptTokens, "candidatesTokenCount": usage.CompletionTokens,
+ 		"thoughtsTokenCount": usage.ThoughtTokens,
+ 		"totalTokenCount":    usage.PromptTokens + usage.CompletionTokens + usage.ThoughtTokens,
+ 	}
++	if usage.CachedTokens > 0 {
++		result["cachedContentTokenCount"] = usage.CachedTokens
++	}
++	return result
+ }
+ 
+ // mimeTypeToExt 返回附件文件名使用的扩展名，图片、PDF、文本、Office 文档与音视频之外的类型为 .bin
+diff --git a/internal/adapter/openai_chat.go b/internal/adapter/openai_chat.go
+index 2377aed..0df1d8c 100644
+--- a/internal/adapter/openai_chat.go
++++ b/internal/adapter/openai_chat.go
+@@ -333,7 +333,8 @@ func addUsage(total *gemini.Usage, usage *gemini.Usage) *gemini.Usage {
+ 		return usage
+ 	}
+ 	return &gemini.Usage{
+-		PromptTokens: total.PromptTokens + usage.PromptTokens, CompletionTokens: total.CompletionTokens + usage.CompletionTokens,
++		PromptTokens: total.PromptTokens + usage.PromptTokens, CachedTokens: total.CachedTokens + usage.CachedTokens,
++		CompletionTokens: total.CompletionTokens + usage.CompletionTokens,
+ 		ThoughtTokens: total.ThoughtTokens + usage.ThoughtTokens, TotalTokens: total.TotalTokens + usage.TotalTokens,
+ 	}
+ }
+@@ -854,6 +855,6 @@ func chatCustomFormat(raw json.RawMessage) json.RawMessage {
+ func openAIUsage(usage *gemini.Usage) gin.H {
+ 	return gin.H{
+ 		"prompt_tokens": usage.PromptTokens, "completion_tokens": usage.OutputTokens(), "total_tokens": usage.TotalTokens,
+-		"prompt_tokens_details": gin.H{"cached_tokens": 0}, "completion_tokens_details": gin.H{"reasoning_tokens": usage.ThoughtTokens},
++		"prompt_tokens_details": gin.H{"cached_tokens": usage.CachedTokens}, "completion_tokens_details": gin.H{"reasoning_tokens": usage.ThoughtTokens},
+ 	}
+ }
+diff --git a/internal/adapter/responses_compact.go b/internal/adapter/responses_compact.go
+index 7ca655b..97aadcd 100644
+--- a/internal/adapter/responses_compact.go
++++ b/internal/adapter/responses_compact.go
+@@ -350,6 +350,6 @@ func compactionUsage(usage *gemini.Usage) gin.H {
+ 	output := usage.OutputTokens()
+ 	return gin.H{
+ 		"input_tokens": usage.PromptTokens, "output_tokens": output, "total_tokens": usage.PromptTokens + output,
+-		"input_tokens_details": gin.H{"cached_tokens": 0}, "output_tokens_details": gin.H{"reasoning_tokens": usage.ThoughtTokens},
++		"input_tokens_details": gin.H{"cached_tokens": usage.CachedTokens}, "output_tokens_details": gin.H{"reasoning_tokens": usage.ThoughtTokens},
+ 	}
+ }
+diff --git a/internal/adapter/responses_handler.go b/internal/adapter/responses_handler.go
+index f11e1da..ffff0d5 100644
+--- a/internal/adapter/responses_handler.go
++++ b/internal/adapter/responses_handler.go
+@@ -632,7 +632,7 @@ func buildResponsesObject(id string, created int64, previousResponseID string, r
+ 	usage := result.Accumulator.Usage
+ 	response["usage"] = gin.H{
+ 		"input_tokens": usage.PromptTokens, "output_tokens": usage.OutputTokens(), "total_tokens": usage.PromptTokens + usage.OutputTokens(),
+-		"input_tokens_details": gin.H{"cached_tokens": 0}, "output_tokens_details": gin.H{"reasoning_tokens": usage.ThoughtTokens},
++		"input_tokens_details": gin.H{"cached_tokens": usage.CachedTokens}, "output_tokens_details": gin.H{"reasoning_tokens": usage.ThoughtTokens},
+ 	}
+ 	return response, nil
+ }
+diff --git a/internal/adapter/stream.go b/internal/adapter/stream.go
+index 68f4cb1..449c7b3 100644
+--- a/internal/adapter/stream.go
++++ b/internal/adapter/stream.go
+@@ -780,6 +780,10 @@ func runGenerationWithClient(
+ 	if bridge.Corrected {
+ 		prompt = correctedPrompt(prompt, bridge.toolCorrection())
+ 	}
++	cachedTokens := 0
++	if continuation && contextTokens > 0 {
++		cachedTokens = contextTokens
++	}
+ 	promptTokens := contextTokens + tokencount.Content(prompt) + mediaTokens(files)
+ 	if contextWindow := client.ContextWindow(); contextWindow > 0 && promptTokens > contextWindow {
+ 		contextErr := &accountContextError{err: &gemini.ProtocolError{
+@@ -804,7 +808,7 @@ func runGenerationWithClient(
+ 	streamCtx, stopStream := context.WithCancel(ctx)
+ 	defer stopStream()
+ 	if onEvent != nil {
+-		if err := onEvent(gemini.Event{Kind: gemini.EventMetadata, Usage: &gemini.Usage{PromptTokens: promptTokens, TotalTokens: promptTokens}}); err != nil {
++		if err := onEvent(gemini.Event{Kind: gemini.EventMetadata, Usage: &gemini.Usage{PromptTokens: promptTokens, CachedTokens: cachedTokens, TotalTokens: promptTokens}}); err != nil {
+ 			return generationResult{}, adapterEmitError{err: err}
+ 		}
+ 	}
+@@ -967,7 +971,9 @@ func runGenerationWithClient(
+ 		}
+ 	}
+ 	if accumulator.Usage == nil {
+-		accumulator.Usage = estimatedUsage(accumulator, promptTokens)
++		accumulator.Usage = estimatedUsage(accumulator, promptTokens, cachedTokens)
++	} else if accumulator.Usage.CachedTokens == 0 && cachedTokens > 0 {
++		accumulator.Usage.CachedTokens = min(cachedTokens, max(accumulator.Usage.PromptTokens, 0))
+ 	}
+ 	nextContextTokens := accumulator.Usage.PromptTokens + accumulator.Usage.CompletionTokens + 1
+ 
+@@ -1031,7 +1037,7 @@ func runGenerationWithClient(
+ }
+ 
+ // estimatedUsage 按已收到的正文、代码与思考的本地计数估算用量，生成图片按 Gemini API 图片模型的输出 token 数计入回答
+-func estimatedUsage(accumulator *EventAccumulator, promptTokens int) *gemini.Usage {
++func estimatedUsage(accumulator *EventAccumulator, promptTokens int, cachedTokens ...int) *gemini.Usage {
+ 	primary := accumulator.Primary()
+ 	completionTokens := tokencount.Text(primary.Text)
+ 	for _, code := range primary.Codes {
+@@ -1046,8 +1052,12 @@ func estimatedUsage(accumulator *EventAccumulator, promptTokens int) *gemini.Usa
+ 		}
+ 	}
+ 	thoughtTokens := tokencount.Text(primary.Thought)
++	cached := 0
++	if len(cachedTokens) > 0 && cachedTokens[0] > 0 {
++		cached = min(cachedTokens[0], max(promptTokens, 0))
++	}
+ 	return &gemini.Usage{
+-		PromptTokens: promptTokens, CompletionTokens: completionTokens, ThoughtTokens: thoughtTokens,
++		PromptTokens: promptTokens, CachedTokens: cached, CompletionTokens: completionTokens, ThoughtTokens: thoughtTokens,
+ 		TotalTokens: promptTokens + completionTokens + thoughtTokens,
+ 	}
+ }
+diff --git a/internal/claude/streaming.go b/internal/claude/streaming.go
+index 3ad6624..c86e021 100644
+--- a/internal/claude/streaming.go
++++ b/internal/claude/streaming.go
+@@ -337,7 +337,14 @@ func (p *StreamProcessor) ensureStarted() error {
+ 		"id": p.messageID, "type": "message", "role": "assistant", "model": p.model,
+ 		"content": []interface{}{}, "stop_reason": nil, "stop_sequence": nil,
+ 	}
+-	message["usage"] = map[string]int{"input_tokens": p.usage.PromptTokens, "output_tokens": 0}
++	usage := map[string]int{
++		"input_tokens":  p.usage.UncachedPromptTokens(),
++		"output_tokens": 0,
++	}
++	if p.usage.CachedTokens > 0 {
++		usage["cache_read_input_tokens"] = p.usage.CachedTokens
++	}
++	message["usage"] = usage
+ 	return p.emit("message_start", map[string]interface{}{"type": "message_start", "message": message})
+ }
+ 
+diff --git a/internal/claude/streaming_test.go b/internal/claude/streaming_test.go
+new file mode 100644
+index 0000000..4b36806
+--- /dev/null
++++ b/internal/claude/streaming_test.go
+@@ -0,0 +1,116 @@
++package claude
++
++import (
++	"bytes"
++	"encoding/json"
++	"strings"
++	"testing"
++
++	"github.com/Mag1cFall/Gemini-Web2API/internal/gemini"
++)
++
++func parseFirstSSEEvent(t *testing.T, raw string) (string, map[string]any) {
++	t.Helper()
++	var eventType, dataLine string
++	for _, line := range strings.Split(raw, "\n") {
++		if strings.HasPrefix(line, "event: ") {
++			eventType = strings.TrimPrefix(line, "event: ")
++		} else if strings.HasPrefix(line, "data: ") {
++			dataLine = strings.TrimPrefix(line, "data: ")
++			break
++		}
++	}
++	if eventType == "" || dataLine == "" {
++		t.Fatalf("missing SSE event/data in %q", raw)
++	}
++	var payload map[string]any
++	if err := json.Unmarshal([]byte(dataLine), &payload); err != nil {
++		t.Fatalf("unmarshal SSE data: %v", err)
++	}
++	return eventType, payload
++}
++
++func TestStreamProcessorMessageStartColdStartUsage(t *testing.T) {
++	var buf bytes.Buffer
++	proc := NewStreamProcessor("gemini-neon-task", &buf, "msg_cold")
++	err := proc.ProcessEvent(gemini.Event{
++		Kind: gemini.EventMetadata,
++		Usage: &gemini.Usage{
++			PromptTokens: 1200,
++			TotalTokens:  1200,
++		},
++	})
++	if err != nil {
++		t.Fatalf("ProcessEvent: %v", err)
++	}
++
++	evType, payload := parseFirstSSEEvent(t, buf.String())
++	if evType != "message_start" {
++		t.Fatalf("event = %q, want message_start", evType)
++	}
++	msg := payload["message"].(map[string]any)
++	usage := msg["usage"].(map[string]any)
++	if got := int(usage["input_tokens"].(float64)); got != 1200 {
++		t.Fatalf("input_tokens = %d, want 1200", got)
++	}
++	if _, exists := usage["cache_read_input_tokens"]; exists {
++		t.Fatalf("unexpected cache_read_input_tokens on cold start: %v", usage)
++	}
++}
++
++func TestStreamProcessorMessageStartContinuationCacheRead(t *testing.T) {
++	var buf bytes.Buffer
++	proc := NewStreamProcessor("gemini-neon-task", &buf, "msg_cont")
++	err := proc.ProcessEvent(gemini.Event{
++		Kind: gemini.EventMetadata,
++		Usage: &gemini.Usage{
++			PromptTokens: 51200,
++			CachedTokens: 50000,
++			TotalTokens:  51200,
++		},
++	})
++	if err != nil {
++		t.Fatalf("ProcessEvent: %v", err)
++	}
++
++	evType, payload := parseFirstSSEEvent(t, buf.String())
++	if evType != "message_start" {
++		t.Fatalf("event = %q, want message_start", evType)
++	}
++	msg := payload["message"].(map[string]any)
++	usage := msg["usage"].(map[string]any)
++	if got := int(usage["input_tokens"].(float64)); got != 1200 {
++		t.Fatalf("input_tokens = %d, want 1200", got)
++	}
++	if got := int(usage["cache_read_input_tokens"].(float64)); got != 50000 {
++		t.Fatalf("cache_read_input_tokens = %d, want 50000", got)
++	}
++	if got := int(usage["output_tokens"].(float64)); got != 0 {
++		t.Fatalf("output_tokens = %d, want 0", got)
++	}
++}
++
++func TestStreamProcessorMessageStartClampsUncachedToZero(t *testing.T) {
++	var buf bytes.Buffer
++	proc := NewStreamProcessor("gemini-neon-task", &buf, "msg_zero")
++	err := proc.ProcessEvent(gemini.Event{
++		Kind: gemini.EventMetadata,
++		Usage: &gemini.Usage{
++			PromptTokens: 50000,
++			CachedTokens: 50000,
++			TotalTokens:  50000,
++		},
++	})
++	if err != nil {
++		t.Fatalf("ProcessEvent: %v", err)
++	}
++
++	_, payload := parseFirstSSEEvent(t, buf.String())
++	usage := payload["message"].(map[string]any)["usage"].(map[string]any)
++	if got := int(usage["input_tokens"].(float64)); got != 0 {
++		t.Fatalf("input_tokens = %d, want 0", got)
++	}
++	if got := int(usage["cache_read_input_tokens"].(float64)); got != 50000 {
++		t.Fatalf("cache_read_input_tokens = %d, want 50000", got)
++	}
++}
+diff --git a/internal/gemini/event.go b/internal/gemini/event.go
+index ddf742e..0dc4357 100644
+--- a/internal/gemini/event.go
++++ b/internal/gemini/event.go
+@@ -48,11 +48,23 @@ const (
+ // Usage 表示上游提供的令牌用量
+ type Usage struct {
+ 	PromptTokens     int
++	CachedTokens     int
+ 	CompletionTokens int
+ 	ThoughtTokens    int
+ 	TotalTokens      int
+ }
+ 
++// UncachedPromptTokens 返回未命中会话缓存的新增输入 token 数
++func (u Usage) UncachedPromptTokens() int {
++	if u.CachedTokens <= 0 {
++		return u.PromptTokens
++	}
++	if u.CachedTokens >= u.PromptTokens {
++		return 0
++	}
++	return u.PromptTokens - u.CachedTokens
++}
++
+ // OutputTokens 返回包含可见思考的输出 token 数
+ func (u Usage) OutputTokens() int {
+ 	return u.CompletionTokens + u.ThoughtTokens

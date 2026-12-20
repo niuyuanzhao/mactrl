@@ -28,6 +28,9 @@
 # and puts the tool catalog before the current request. Drop when upstream preserves these boundaries.
 # safety-400.patch turns upstream failure replies (stream:flag) into HTTP 400 non-retryable errors
 # with a clear safety/filter message, surfacing them in client UI like Claude refusal codes instead of 502.
+# continuation-cache-usage.patch reports already-in-session context tokens as cached reads on continued
+# turns (cache_read_input_tokens on Claude, cached_tokens on OpenAI, cachedContentTokenCount on Gemini)
+# while keeping total context tracking unchanged, so downstream usage and pricing match API cache semantics.
 # To upgrade, bump the commit and VERSION and re-check that all patches apply.
 
 FROM --platform=$BUILDPLATFORM golang:1.27-trixie AS source
@@ -37,8 +40,8 @@ RUN commit=6aff72e968ad8c3ca56d56286264b15eca31fdca \
     && git fetch -q --depth 1 https://github.com/Mag1cFall/Gemini-Web2API.git "$commit" \
     && test "$(git rev-parse FETCH_HEAD)" = "$commit" \
     && git checkout -q --detach FETCH_HEAD
-COPY saved-chats.patch account-email.patch frame-trace.patch stream-generate.patch task-thinking.patch webui-status.patch localized-names.patch auto-served-model.patch media-first-event.patch claude-turn.patch safety-400.patch /tmp/
-RUN git apply /tmp/saved-chats.patch /tmp/account-email.patch /tmp/frame-trace.patch /tmp/stream-generate.patch /tmp/task-thinking.patch /tmp/webui-status.patch /tmp/localized-names.patch /tmp/auto-served-model.patch /tmp/media-first-event.patch /tmp/claude-turn.patch /tmp/safety-400.patch
+COPY saved-chats.patch account-email.patch frame-trace.patch stream-generate.patch task-thinking.patch webui-status.patch localized-names.patch auto-served-model.patch media-first-event.patch claude-turn.patch safety-400.patch continuation-cache-usage.patch /tmp/
+RUN git apply /tmp/saved-chats.patch /tmp/account-email.patch /tmp/frame-trace.patch /tmp/stream-generate.patch /tmp/task-thinking.patch /tmp/webui-status.patch /tmp/localized-names.patch /tmp/auto-served-model.patch /tmp/media-first-event.patch /tmp/claude-turn.patch /tmp/safety-400.patch /tmp/continuation-cache-usage.patch
 
 FROM --platform=$BUILDPLATFORM node:22-trixie-slim AS web
 WORKDIR /src/web

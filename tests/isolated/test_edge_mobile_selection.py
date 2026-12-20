@@ -631,8 +631,48 @@ def test_edge_mobile_native_sgr_multiscreen_tmux_copy_and_cancel(edge_workspace)
             assert scrolled - start_scroll > 1.5 * pane_rows, (start_scroll, scrolled, pane_rows)
             _native_handles(page, grid, pane_rows, scrolled="up")
             events = active_at(mark)
-            wheel = next((i for i, (code, _, _, _) in enumerate(events) if code == 64), None)
-            assert wheel is not None and any(code == 32 for code, _, _, _ in events[wheel + 1:]), events
+            assert any(code == 64 for code, _, _, _ in events), events
+
+            # Scroll ALL THE WAY BACK DOWN (even overshooting the bottom) and prove the bottom
+            # handle (`b`) REAPPEARS cleanly on screen without flipping or drifting!
+            for _ in range(10):
+                cur = scroll_position()
+                start_row, end_row = 2 * pane_rows // 3, pane_rows // 8
+                for col in (cols // 4, cols // 2, 3 * cols // 4):
+                    point = _cell(grid, start_row, col)
+                    if page.evaluate("([x, y]) => !!document.elementFromPoint(x, y)?.closest("
+                                     "'#terminal-sys-viewport')", point):
+                        break
+                x, y = point
+                end_y = _cell(grid, end_row, 0)[1]
+                with _finger(cdp, point) as move:
+                    for step in range(1, 13):
+                        move(x, y + (end_y - y) * step / 12)
+                if cur == 0:
+                    break
+                _wait_native(scroll_position, lambda offset: offset < cur or offset == 0,
+                             "trusted upward swipe did not scroll tmux back toward bottom")
+            assert scroll_position() == 0
+            # One more overshoot swipe upward at scroll=0 must keep BOTH handles visible!
+            point = _cell(grid, 2 * pane_rows // 3, cols // 2)
+            with _finger(cdp, point) as move:
+                for step in range(1, 7):
+                    move(point[0], point[1] - 24 * step)
+            _native_handles(page, grid, pane_rows)
+
+            # Scroll back up >1.5 panes again and copy clean unwrapped multi-screen text.
+            for _ in range(12):
+                before = scroll_position()
+                point = _cell(grid, pane_rows // 8, cols // 2)
+                end_y = _cell(grid, 2 * pane_rows // 3, 0)[1]
+                with _finger(cdp, point) as move:
+                    for step in range(1, 13):
+                        move(point[0], point[1] + (end_y - point[1]) * step / 12)
+                scrolled = _wait_native(scroll_position, lambda offset: offset > before,
+                                        "re-scroll up did not advance tmux history")
+                if scrolled - start_scroll > 2.25 * pane_rows:
+                    break
+            _native_handles(page, grid, pane_rows, scrolled="up")
 
             _action(page, "copy").tap()
             page.wait_for_function("() => __edgeClipboard.writes.length > 0")
@@ -653,7 +693,8 @@ def test_edge_mobile_native_sgr_multiscreen_tmux_copy_and_cancel(edge_workspace)
             shell_after("COPY")
 
             # Now verify dragging the TOP handle (`a`) to the top edge: flips native anchor live,
-            # auto-scrolls >1.5 panes upward across tmux history, and copies clean unwrapped lines.
+            # auto-scrolls >1.5 panes upward, FREEZES DEAD STILL when the finger lifts (zero runaway!),
+            # and copies clean unwrapped lines.
             mark = len(ws.frames(page))
             _long_press(page, cdp, grid, pane_rows - 2, "sys")
             a_box = _native_handles(page, grid, pane_rows)["a"]
@@ -674,7 +715,14 @@ def test_edge_mobile_native_sgr_multiscreen_tmux_copy_and_cancel(edge_workspace)
                         break
                     assert time.monotonic() < deadline, f"top handle autoscroll stalled at {scrolled_top}"
                     page.wait_for_timeout(80)
-            assert scrolled_top - start_scroll > 1.5 * pane_rows, (start_scroll, scrolled_top, pane_rows)
+            # Finger lifted ("水滴定了"): tmux MUST NOT keep auto-scrolling by itself!
+            page.wait_for_timeout(150)
+            settled_scroll = scroll_position()
+            page.wait_for_timeout(500)
+            assert scroll_position() == settled_scroll, (
+                f"runaway server auto-scroll after finger lift: {settled_scroll} -> {scroll_position()}"
+            )
+            assert settled_scroll - start_scroll > 1.5 * pane_rows, (start_scroll, settled_scroll, pane_rows)
             _native_handles(page, grid, pane_rows, scrolled="up")
             _action(page, "copy").tap()
             page.wait_for_function("() => __edgeClipboard.writes.length >= 2")

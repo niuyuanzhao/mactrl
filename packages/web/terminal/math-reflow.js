@@ -14,6 +14,9 @@
 // Every candidate is verified against both vertical and horizontal bounds and must actually render
 // every match it claims; if no valid layout exists, null is returned so the caller falls back cleanly.
 import { resolveTerminalRowLinks } from './links.js';
+import { isScreenFiller } from './math-source.js';
+
+const INPUT_BOX_SCAN_ROWS = 12;
 
 const TABLE_BORDER_RE = /[│┌┐└┘├┤┬┴┼─]/;
 const RULE_LINE_RE = /^(?:─{3,}|-{3,}|={3,})$/;
@@ -444,6 +447,62 @@ export function planReflowBands(metas, matches, triggerMatches, termCols, { hard
     bands.push(b);
   }
   return { bands, bandMatches, displayOwnedRows };
+}
+
+/**
+ * Locate the top row of a bottom input box (e.g., Claude Code's `──── / ❯ / ────` frame) within
+ * the bottom `scanRows` of a `rows`-tall pane, without letting standalone Markdown horizontal rules
+ * in conversation prose clip content below them.
+ */
+export function detectInputBoxEnd(rows, infoAt, scanRows = INPUT_BOX_SCAN_ROWS) {
+  const start = Math.max(0, rows - scanRows);
+  let promptRow = -1;
+  const frames = [];
+  let lastTitled = -1;
+  for (let r = start; r < rows; r++) {
+    const info = infoAt(r);
+    if (!info) continue;
+    if (info.prompt) promptRow = r;
+    if (info.frame) {
+      frames.push(r);
+      if (info.titled) lastTitled = r;
+    }
+  }
+  if (promptRow >= 0) {
+    for (let r = promptRow - 1; r >= Math.max(start, promptRow - 5); r--) {
+      if (infoAt(r)?.frame) return r;
+    }
+    return rows;
+  }
+  if (frames.length >= 2) {
+    const bot = frames[frames.length - 1];
+    const top = frames[frames.length - 2];
+    if (bot >= rows - 4 && bot - top <= 6) return top;
+  }
+  if (lastTitled >= 0) return lastTitled;
+  return rows;
+}
+
+/** Fast text-only input-box boundary detector shared by math overlay and native touch selection. */
+export function detectContentEndFromText(textAt, rows, cols, scanRows = INPUT_BOX_SCAN_ROWS) {
+  return detectInputBoxEnd(rows, (r) => {
+    const t = textAt(r);
+    let drawing = 0;
+    let rule = 0;
+    let nonDrawing = 0;
+    for (let i = 0; i < t.length; i++) {
+      const ch = t[i];
+      if (/\s/.test(ch)) continue;
+      if (isScreenFiller(ch)) {
+        drawing += 1;
+        if (ch === '─') rule += 1;
+      } else {
+        nonDrawing += 1;
+      }
+    }
+    const frame = rule > 0 && rule === drawing && rule * 2 >= cols;
+    return { frame, titled: frame && nonDrawing > 0, prompt: /^\s*❯/.test(t) };
+  }, scanRows);
 }
 
 /**

@@ -26,8 +26,8 @@
 import { isScreenFiller } from './math-source.js';
 import { screenIndex, locateFormulas, splitWrappedTex } from './math-locate.js';
 import {
-  classifyRows, detectScrollDelta, inlineWasteCols, matchNeedsReflow, planReflowBands,
-  buildBandDOM, fitBandVertically, rowLinksSignature, ROW_WASTE_COLS,
+  classifyRows, detectContentEndFromText, detectInputBoxEnd, detectScrollDelta, inlineWasteCols,
+  matchNeedsReflow, planReflowBands, buildBandDOM, fitBandVertically, rowLinksSignature, ROW_WASTE_COLS,
 } from './math-reflow.js';
 
 const STRINGS = Object.freeze({
@@ -614,41 +614,6 @@ export function createMathOverlay({
     return ink ? { sum, ink } : null;
   }
 
-  // Shared input-box boundary detector used by both paint() and onRender() so a standalone
-  // Markdown `---` horizontal rule in conversation prose never clips formulas below it:
-  //   1. When a `❯` prompt sits in the bottom INPUT_ROWS, take only the nearest frame directly
-  //      above it (never scanning higher past the input box into Markdown rules).
-  //   2. Otherwise, accept a paired bottom input box (`rTop < rBot` near the bottom edge) or a
-  //      titled box frame (`──── title ─`), while ignoring bare lone Markdown rules.
-  function detectInputBoxEnd(rows, infoAt) {
-    const start = Math.max(0, rows - INPUT_ROWS);
-    let promptRow = -1;
-    const frames = [];
-    let lastTitled = -1;
-    for (let r = start; r < rows; r++) {
-      const info = infoAt(r);
-      if (!info) continue;
-      if (info.prompt) promptRow = r;
-      if (info.frame) {
-        frames.push(r);
-        if (info.titled) lastTitled = r;
-      }
-    }
-    if (promptRow >= 0) {
-      for (let r = promptRow - 1; r >= Math.max(start, promptRow - 5); r--) {
-        if (infoAt(r)?.frame) return r;
-      }
-      return rows;
-    }
-    if (frames.length >= 2) {
-      const bot = frames[frames.length - 1];
-      const top = frames[frames.length - 2];
-      if (bot >= rows - 4 && bot - top <= 6) return top;
-    }
-    if (lastTitled >= 0) return lastTitled;
-    return rows;
-  }
-
   // Where the conversation ends: at the input box top border, or the bottom of the screen.
   function contentEnd(inkOf, textAt) {
     const rows = term.rows ?? 0;
@@ -660,30 +625,12 @@ export function createMathOverlay({
         titled: Boolean(ink?.titled),
         prompt: /^\s*❯/.test(t),
       };
-    });
+    }, INPUT_ROWS);
   }
 
   // Fast text-only equivalent of contentEnd for onRender (avoids building screenIndex).
   function contentEndFromText(textAt, rows) {
-    const cols = term.cols ?? 0;
-    return detectInputBoxEnd(rows, (r) => {
-      const t = textAt(r);
-      let drawing = 0;
-      let rule = 0;
-      let nonDrawing = 0;
-      for (let i = 0; i < t.length; i++) {
-        const ch = t[i];
-        if (/\s/.test(ch)) continue;
-        if (isScreenFiller(ch)) {
-          drawing += 1;
-          if (ch === '─') rule += 1;
-        } else {
-          nonDrawing += 1;
-        }
-      }
-      const frame = rule > 0 && rule === drawing && rule * 2 >= cols;
-      return { frame, titled: frame && nonDrawing > 0, prompt: /^\s*❯/.test(t) };
-    });
+    return detectContentEndFromText(textAt, rows, term.cols ?? 0, INPUT_ROWS);
   }
 
   // The text axis every display formula is centred on: the horizontal centre of mass of all the

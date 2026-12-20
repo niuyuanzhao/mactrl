@@ -3143,7 +3143,7 @@ test('touch selection reaches far-edge columns, keeps origin line on upward drag
   assert.equal(sel.active, false, 'terminal resize clears selection');
 });
 
-test('native touch selection clamps to the pane, holds through successive wheel bursts and copies one OSC 52 frame', async () => {
+test('native touch selection clamps to the pane, holds through batched wheel bursts and copies one OSC 52 frame', async () => {
   const { doc, term, keybar, sel, frames, timers, copied } = selectionRig({ native: true });
   keybar.hidden = false;
   assert.equal(sel.enter(239, 'sys', 270), true);
@@ -3158,16 +3158,20 @@ test('native touch selection clamps to the pane, holds through successive wheel 
   assert.equal(sel.handleOsc52('sys', 'unrelated while held'), false);
   assert.equal(sel.extendTo(389, 239, 'sys'), true);
   assert.equal(frames.length, 2, 'identical cells are not sent twice');
-  assert.equal(sel.scrollBy(19, 100, 239, 'sys'), true);
+  assert.equal(sel.scrollBy(9, 100, 239, 'sys'), true);
   assert.equal(frames.length, 2);
   assert.equal(sel.scrollBy(1, 100, 239, 'sys'), true);
   assert.deepEqual(frames.slice(-2), [['sys', '\x1b[<64;11;22M'], ['sys', '\x1b[<32;39;22M']]);
-  assert.equal(doc.querySelector('.ws-sel-a').style.visibility, 'hidden');
-  assert.equal(doc.querySelector('.ws-sel-b').style.visibility, '');
-  assert.equal(doc.querySelector('.ws-sel-connectors').children[0].style.visibility, 'hidden');
+  // Scrolling up moves the anchor below the viewport, so the bottom handle hides and the top focus handle stays.
+  assert.equal(doc.querySelector('.ws-sel-a').style.visibility, '');
+  assert.equal(doc.querySelector('.ws-sel-b').style.visibility, 'hidden');
+  assert.equal(doc.querySelector('.ws-sel-connectors').children[1].style.visibility, 'hidden');
   sel.scrollBy(1500, 100, 239, 'sys');
   sel.scrollBy(600, 100, 239, 'sys');
-  assert.equal(frames.filter(([, frame]) => frame.startsWith('\x1b[<64;')).length, 61, 'capped per burst, not per gesture');
+  const wheelCount = frames
+    .filter(([, frame]) => frame.startsWith('\x1b[<64;'))
+    .reduce((n, [, frame]) => n + (frame.match(/\x1b\[<64;/g)?.length ?? 0), 0);
+  assert.equal(wheelCount, 61, 'capped per burst (30), batched per swipe');
   assert.equal(frames.some(([, frame]) => frame.endsWith('m')), false, 'the original anchor is still held');
   const copy = sel.doCopy();
   assert.deepEqual(frames.at(-1), ['sys', '\x1b[<0;39;22m']);
@@ -3183,7 +3187,7 @@ test('native touch selection clamps to the pane, holds through successive wheel 
   assert.equal(sel.handleOsc52('sys', 'desktop after copy'), false);
 });
 
-test('native end handle autoscrolls only in the edge zone and cancellation suppresses the released OSC 52', () => {
+test('native end handle autoscrolls in top/bottom edge zones using caret position and cancellation suppresses OSC 52', () => {
   const { doc, win, sel, frames, timers } = selectionRig({ native: true });
   win.visualViewport = { width: 390, height: 240, offsetTop: 0, offsetLeft: 0 };
   sel.enter(85, 'main');
@@ -3192,20 +3196,22 @@ test('native end handle autoscrolls only in the edge zone and cancellation suppr
   const y = parseFloat(b.style.top);
   const point = (type, clientY) => b.dispatch(type, { clientX: x, clientY, pointerId: 7 });
   point('pointerdown', y);
-  point('pointermove', 4);
+  // Drag b up until the caret reaches row 0 even while the finger stays below the 36 px top band.
+  point('pointermove', 42);
   assert.equal(frames[1][1].startsWith('\x1b[<32;'), true, 'early motion replaces the delayed initial drag');
-  timers.advance(330);
-  assert.equal(frames.filter(([, frame]) => frame === '\x1b[<64;39;1M').length, 3);
+  timers.advance(270);
+  assert.equal(frames.filter(([, frame]) => frame === '\x1b[<64;39;1M\x1b[<64;39;1M').length, 3);
+  assert.equal(b.style.visibility, '', 'held handle stays visible after crossing upward and scrolling up');
   point('pointermove', 120);
   const before = frames.length;
-  timers.advance(440);
+  timers.advance(360);
   assert.equal(frames.length, before);
   point('pointermove', 235);
-  timers.advance(110);
-  assert.deepEqual(frames.slice(-2), [['main', '\x1b[<65;39;22M'], ['main', '\x1b[<32;39;22M']]);
+  timers.advance(90);
+  assert.deepEqual(frames.slice(-2), [['main', '\x1b[<65;39;22M\x1b[<65;39;22M'], ['main', '\x1b[<32;39;22M']]);
   point('pointerup', 235);
   const last = frames.length;
-  timers.advance(440);
+  timers.advance(360);
   assert.equal(frames.length, last);
   sel.exit('main');
   assert.deepEqual(frames.at(-1), ['main', '\x1b[<0;39;22m']);
@@ -3215,30 +3221,55 @@ test('native end handle autoscrolls only in the edge zone and cancellation suppr
   assert.equal(sel.handleOsc52('main', 'desktop again'), false);
 });
 
-test('native start handle reanchors once on release, orders crossing endpoints and quarantines old OSC 52', async () => {
-  const { doc, sel, frames, copied, timers } = selectionRig({ native: true });
-  sel.enter(45, 'sys');
+test('native start handle flips anchor live, autoscrolls upward across pages, and quarantines flip OSC 52', async () => {
+  const { doc, win, sel, frames, copied, timers } = selectionRig({ native: true });
+  win.visualViewport = { width: 390, height: 240, offsetTop: 0, offsetLeft: 0 };
+  sel.enter(155, 'sys');
   timers.advance(25);
   const a = doc.querySelector('.ws-sel-a');
+  const b = doc.querySelector('.ws-sel-b');
   const x = parseFloat(a.style.left);
   const y = parseFloat(a.style.top);
   a.dispatch('pointerdown', { clientX: x, clientY: y, pointerId: 11 });
-  a.dispatch('pointermove', { clientX: x + 100, clientY: y + 50, pointerId: 11 });
-  assert.equal(frames.length, 2, 'anchor preview has no PTY effects before release');
-  a.dispatch('pointerup', { clientX: x + 100, clientY: y + 50, pointerId: 11 });
+  // Flip happens immediately on grab: collapse old drag, exit copy-mode, press at bottom-right anchor.
   assert.deepEqual(frames.slice(2), [
-    ['sys', '\x1b[<0;39;5m'], ['sys', 'release'], ['sys', '\x1b[<0;39;5M'],
+    ['sys', '\x1b[<32;1;16M'], ['sys', '\x1b[<0;1;16m'], ['sys', 'release'], ['sys', '\x1b[<0;39;16M'],
   ]);
   assert.equal(sel.handleOsc52('sys', 'old range'), true);
+  // Drag top handle to the top edge: vertical catch-up reaches row 0 and autoscrolls upward while keeping handle a visible.
+  a.dispatch('pointermove', { clientX: x, clientY: 0, pointerId: 11 });
+  assert.equal(frames.at(-1)[1], '\x1b[<32;1;1M');
+  timers.advance(180);
+  assert.equal(frames.filter(([, frame]) => frame === '\x1b[<64;1;1M\x1b[<64;1;1M').length, 2);
+  assert.equal(a.style.visibility, '');
+  assert.equal(b.style.visibility, 'hidden');
+  a.dispatch('pointerup', { clientX: x, clientY: 6, pointerId: 11 });
   const text = sel.commitForText('sys');
   assert.equal(sel.handleOsc52('sys', 'late old range'), true);
-  timers.advance(400);
-  assert.deepEqual(frames.at(-1), ['sys', '\x1b[<0;11;10m']);
+  timers.advance(350);
+  assert.deepEqual(frames.at(-1), ['sys', '\x1b[<0;1;1m']);
   assert.equal(sel.handleOsc52('sys', '  exact indentation\nnext line'), true);
   assert.equal(await text, '  exact indentation\nnext line');
   assert.deepEqual(copied, [], 'Explain never writes to the clipboard');
   assert.deepEqual(frames.at(-1), ['sys', 'release']);
   assert.equal(sel.active, false);
+});
+
+test('native long-press drag flips upward cleanly, edge-scrolls while held, and stops on endExtend', () => {
+  const { win, sel, frames, timers } = selectionRig({ native: true });
+  win.visualViewport = { width: 390, height: 240, offsetTop: 0, offsetLeft: 0 };
+  sel.enter(155, 'main', 100);
+  timers.advance(25);
+  assert.equal(sel.extendTo(40, 6, 'main'), true);
+  // Moving above the origin row flips anchor to end-of-origin-line so the whole origin line stays selected.
+  assert.ok(frames.some(([, f]) => f === '\x1b[<0;39;16M'));
+  assert.equal(frames.at(-1)[1], '\x1b[<32;5;1M');
+  timers.advance(180);
+  assert.equal(frames.filter(([, f]) => f === '\x1b[<64;5;1M\x1b[<64;5;1M').length, 2);
+  sel.endExtend('main');
+  const countAfterLift = frames.length;
+  timers.advance(360);
+  assert.equal(frames.length, countAfterLift, 'lifting finger stops long-press edge autoscroll');
 });
 
 test('native Copy calls Clipboard.write synchronously with an unresolved ClipboardItem Promise', async () => {
@@ -3374,6 +3405,7 @@ test('touch input routes native body drags without confusing them with taps or t
     isSelecting: () => selecting,
     onEnterSelect(y, x) { selecting = true; events.push(['enter', y, x]); return true; },
     onExtendSelect(x, y) { events.push(['extend', x, y]); },
+    onEndExtendSelect() { events.push(['end-extend']); },
     onScrollSelect(dy, x, y) { events.push(['scroll', dy, x, y]); return true; },
     onExitSelect() { selecting = false; events.push(['exit']); },
     setTimer: timers.setTimeout, clearTimer: timers.clearTimeout, now: () => timers.now,
@@ -3388,7 +3420,7 @@ test('touch input routes native body drags without confusing them with taps or t
   touch('touchend', 80, 80);
   touch('touchstart', 80, 80);
   touch('touchend', 81, 83);
-  assert.deepEqual(events, [['enter', 140, 117], ['extend', 128, 173],
+  assert.deepEqual(events, [['enter', 140, 117], ['extend', 128, 173], ['end-extend'],
     ['scroll', 16, 83, 96], ['scroll', 71, 88, 167], ['exit']]);
   dispose();
 });

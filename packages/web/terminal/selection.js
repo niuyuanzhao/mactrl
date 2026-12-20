@@ -15,11 +15,34 @@ const BAR_MARGIN = 6;
 const BAR_HEIGHT = 54;
 const NATIVE_DRAG_DELAY = 25;
 const EDGE_SCROLL_ZONE = 36;
-const EDGE_SCROLL_INTERVAL = 110;
+const EDGE_SCROLL_INTERVAL = 90;
+const EDGE_SCROLL_STEPS = 2;
 const OSC52_TIMEOUT = 700;
-const NATIVE_SCROLL_PX_PER_STEP = 20;
+const NATIVE_SCROLL_PX_PER_STEP = 10;
 const NATIVE_SCROLL_MAX_STEP = 30;
 const clamp = (n, lo, hi) => Math.min(Math.max(n, lo), Math.max(lo, hi));
+const cmpCell = (a, b) => (a.row - b.row) || (a.col - b.col);
+
+/** Keep 1:1 tracking inside the terminal and catch up any inward handle offset near the far edge. */
+function applyEdgeRamp(coord, offset, lo, hi, guard) {
+  let out = coord - offset;
+  if (offset > 0) {
+    const rampStart = hi - guard;
+    if (coord > rampStart && hi > rampStart) {
+      const t = clamp((coord - rampStart) / (hi - rampStart), 0, 1);
+      const base = rampStart - offset;
+      out = base + t * (hi - base);
+    }
+  } else if (offset < 0) {
+    const rampStart = lo + guard;
+    if (coord < rampStart && rampStart > lo) {
+      const t = clamp((rampStart - coord) / (rampStart - lo), 0, 1);
+      const base = rampStart - offset;
+      out = base - t * (base - lo);
+    }
+  }
+  return out;
+}
 
 /** Place a floating bar above or below the selection, or against the edge with more space. */
 export function selBarTop(firstTop, lastBottom, barH, hostTop, hostBottom) {
@@ -170,9 +193,11 @@ function handleCenters(a, b, bounds, rx, ry) {
       y: clamp(y < top || y > bottom ? p.y - direction * distance : y, top, bottom),
     };
   };
-  const end = place(b, 1);
-  if (!a) return [null, end];
+  if (!a && !b) return null;
+  if (!a) return [null, place(b, 1)];
+  if (!b) return [place(a, -1), null];
   const start = place(a, -1);
+  const end = place(b, 1);
   const gapX = 2 * rx + 4;
   const gapY = 2 * ry + 4;
   if (Math.abs(end.y - start.y) < gapY && Math.abs(end.x - start.x) < gapX) {
@@ -276,7 +301,7 @@ export function createTerminalSelection({
   function dragNative(point, force = false) {
     if (!native?.downSent || native.releasing) return;
     stopInitialDrag();
-    native.end = point;
+    native.focus = point;
     if (force || point.col !== native.lastDrag?.col || point.row !== native.lastDrag?.row) {
       if (sendMouse(32, point)) native.lastDrag = point;
     }
@@ -285,11 +310,11 @@ export function createTerminalSelection({
 
   function holdNative() {
     const held = native;
-    held.downSent = sendMouse(0, held.start);
+    held.downSent = sendMouse(0, held.anchor);
     held.lastDrag = null;
     if (held.downSent) {
       held.dragTimer = setTimer(() => {
-        if (native === held) dragNative(held.end);
+        if (native === held) dragNative(held.focus);
       }, NATIVE_DRAG_DELAY);
     }
     return held.downSent;
@@ -298,7 +323,7 @@ export function createTerminalSelection({
   function releaseNative({ collapse = false, suppressFor = 0 } = {}) {
     if (!native?.downSent) return false;
     if (suppressFor) suppressOsc52.set(target, now() + suppressFor);
-    const point = collapse ? native.start : native.end;
+    const point = collapse ? native.anchor : native.focus;
     if (collapse && native.lastDrag) dragNative(point);
     const sent = sendMouse(0, point, 'm');
     if (sent) {
@@ -314,25 +339,37 @@ export function createTerminalSelection({
     if (ch === 'sys') releaseSelection?.(ch);
   }
 
-  function reanchorNative(start, end) {
+  function nativeOrder() {
+    if (!native) return null;
+    if (native.scrollDelta < 0) return { start: native.focus, end: native.anchor, focusIsEnd: false };
+    if (native.scrollDelta > 0) return { start: native.anchor, end: native.focus, focusIsEnd: true };
+    const forward = cmpCell(native.focus, native.anchor) >= 0;
+    return forward
+      ? { start: native.anchor, end: native.focus, focusIsEnd: true }
+      : { start: native.focus, end: native.anchor, focusIsEnd: false };
+  }
+
+  function reanchorNative(anchor, focus) {
     if (!native?.downSent || native.scrollDelta || native.releasing) return false;
     stopInitialDrag();
-    if (!releaseNative({ suppressFor: 400 })) return false;
+    if (!releaseNative({ collapse: true, suppressFor: 350 })) return false;
     releaseCopyMode(target);
-    if (start.row > end.row || (start.row === end.row && start.col > end.col)) [start, end] = [end, start];
-    Object.assign(native, { start, end });
+    Object.assign(native, { anchor, focus });
     if (!holdNative()) { exit(); return false; }
     paintSoon();
     return true;
   }
 
-  function wheelNative(dir, count, wheelAt, end) {
-    if (!native?.downSent || native.releasing) return;
-    for (let i = 0; i < count; i++) {
-      if (!sendMouse(dir < 0 ? 64 : 65, wheelAt)) break;
-      native.scrollDelta += dir;
-      dragNative(end, true);
-    }
+  function wheelNative(dir, count, wheelAt, focus) {
+    if (!native?.downSent || native.releasing || count <= 0) return;
+    const term = getTerminal(target);
+    const wCol = clamp(wheelAt.col, 0, (term?.cols ?? 1) - 1) + 1;
+    const wRow = clamp(wheelAt.row, 0, paneRows(term?.rows ?? 1) - 1) + 1;
+    // Batch the wheel burst in one write before refreshing the drag focus so full-screen apps
+    // like Claude Code scroll smoothly without per-step motion throttling.
+    if (!sendInput(target, `\x1b[<${dir < 0 ? 64 : 65};${wCol};${wRow}M`.repeat(count))) return;
+    native.scrollDelta += dir * count;
+    dragNative(focus, true);
   }
 
   function scrollBy(dy, x, y, ch = target) {
@@ -344,16 +381,37 @@ export function createTerminalSelection({
     const steps = Math.trunc(native.scrollPx / NATIVE_SCROLL_PX_PER_STEP);
     native.scrollPx -= steps * NATIVE_SCROLL_PX_PER_STEP;
     if (steps) {
-      const at = Number.isFinite(x) && Number.isFinite(y) ? cellAt(nativeGrid(g), x, y) : native.end;
-      wheelNative(-Math.sign(steps), Math.min(Math.abs(steps), NATIVE_SCROLL_MAX_STEP), at, native.end);
+      const at = Number.isFinite(x) && Number.isFinite(y) ? cellAt(nativeGrid(g), x, y) : native.focus;
+      wheelNative(-Math.sign(steps), Math.min(Math.abs(steps), NATIVE_SCROLL_MAX_STEP), at, native.focus);
     }
     return true;
   }
 
-  function updateEdgeScroll(g, y) {
+  function edgeZones(g) {
     const hostTop = visibleRect(getHost(target))?.top ?? g.rect.top;
+    const paneTop = Math.max(hostTop, g.rect.top);
     const paneBottom = g.rect.top + g.rows * g.rh;
-    const dir = y <= hostTop + EDGE_SCROLL_ZONE ? -1 : y >= paneBottom - EDGE_SCROLL_ZONE ? 1 : 0;
+    const zone = Math.max(EDGE_SCROLL_ZONE, Math.round(g.rh * 2.2));
+    return { hostTop, paneTop, paneBottom, zone };
+  }
+
+  function makeEdgeGuard(g, caretY, clientY) {
+    const { hostTop, paneTop, paneBottom, zone } = edgeZones(g);
+    const inTop = caretY <= paneTop + zone || clientY <= hostTop + zone;
+    const inBottom = caretY >= paneBottom - zone || clientY >= paneBottom - zone;
+    return { startY: clientY, armedUp: !inTop, armedDown: !inBottom };
+  }
+
+  function updateEdgeScroll(g, caretY, clientY, guard = null) {
+    const { hostTop, paneTop, paneBottom, zone } = edgeZones(g);
+    const inTop = caretY <= paneTop + zone || clientY <= hostTop + zone;
+    const inBottom = caretY >= paneBottom - zone || clientY >= paneBottom - zone;
+    if (guard) {
+      if (!inTop || clientY <= guard.startY - 6) guard.armedUp = true;
+      if (!inBottom || clientY >= guard.startY + 6) guard.armedDown = true;
+    }
+    const dir = inTop && (!guard || guard.armedUp) ? -1
+      : inBottom && (!guard || guard.armedDown) ? 1 : 0;
     if (dir === native.autoScrollDir) return;
     stopEdgeScroll();
     if (!dir) return;
@@ -363,8 +421,8 @@ export function createTerminalSelection({
       if (native !== held) return;
       const latest = grid(target);
       if (!latest) { exit(); return; }
-      const point = { col: held.end.col, row: dir < 0 ? 0 : nativeGrid(latest).rows - 1 };
-      wheelNative(dir, 1, point, point);
+      const point = { col: held.focus.col, row: dir < 0 ? 0 : nativeGrid(latest).rows - 1 };
+      wheelNative(dir, EDGE_SCROLL_STEPS, point, point);
     }, EDGE_SCROLL_INTERVAL);
   }
 
@@ -393,9 +451,9 @@ export function createTerminalSelection({
   function selectionEnds(g) {
     if (!native) return readEnds(g);
     const pane = nativeGrid(g);
-    const start = drag?.anchor ?? native.start;
+    const order = nativeOrder();
     const index = (point) => clamp(point.row, 0, pane.rows - 1) * g.cols + clamp(point.col, 0, g.cols - 1);
-    return [index(start), index(native.end) + 1];
+    return [index(order.start), index(order.end) + 1];
   }
 
   function caret(g, index, end) {
@@ -429,17 +487,13 @@ export function createTerminalSelection({
     paintSoon();
   }
 
-  function stopDrag(commit = false) {
+  function stopDrag() {
     const current = drag;
     drag = null;
     stopEdgeScroll();
     if (current?.offSecondary) current.offSecondary();
     if (current?.source === 'pointer' && current.handle.hasPointerCapture?.(current.id)) {
       current.handle.releasePointerCapture(current.id);
-    }
-    if (native && current?.anchor) {
-      if (commit) reanchorNative(current.anchor, native.end);
-      else paintSoon();
     }
   }
 
@@ -455,8 +509,17 @@ export function createTerminalSelection({
     if (drag || !ui || !target || native?.releasing) return false;
     const g = grid(target);
     const end = handle === ui.b;
+    const order = native ? nativeOrder() : null;
     const ends = g && selectionEnds(g);
-    if (!ends || (native?.scrollDelta && !end)) return false;
+    if (!ends) return false;
+    if (native) {
+      if (native.scrollDelta && end !== order.focusIsEnd) return false;
+      if (!native.scrollDelta && end !== order.focusIsEnd && cmpCell(native.anchor, native.focus) !== 0) {
+        // Flip the held anchor immediately so dragging either top or bottom handle updates the
+        // terminal highlight live and can auto-scroll across pages.
+        if (!reanchorNative(native.focus, native.anchor)) return false;
+      }
+    }
     const rawIdx = ends[Number(end)];
     // Never rebase an offscreen selection endpoint onto the visible screen edge.
     if (rawIdx < 0 || rawIdx > g.cols * g.rows) return false;
@@ -467,9 +530,10 @@ export function createTerminalSelection({
     const offSecondary = source === 'pointer' && typeof doc.addEventListener === 'function'
       ? (doc.addEventListener('pointerdown', onSecondary, true), () => doc.removeEventListener('pointerdown', onSecondary, true))
       : null;
+    const edgeGuard = native ? makeEdgeGuard(nativeGrid(g), p.y + (end ? -0.5 : 0.5) * g.rh, point.clientY) : null;
     drag = {
       handle, source, id, end, fromEnd: end, fixed: ends[Number(!end)],
-      dx: point.clientX - p.x, dy: point.clientY - p.y, offSecondary,
+      dx: point.clientX - p.x, dy: point.clientY - p.y, offSecondary, edgeGuard,
     };
     return true;
   }
@@ -477,37 +541,21 @@ export function createTerminalSelection({
   function moveDrag(point) {
     const g = grid(target);
     if (!g || !drag) return;
-    // Keep 1:1 tracking everywhere inside the terminal, and smoothly catch up any inward handle
-    // offset across the final 24px near the far edge so col 0 and col cols-1 stay reachable in one drag.
-    let caretX = point.clientX - drag.dx;
-    if (drag.dx > 0) {
-      const rampStart = g.rect.right - EDGE_GUARD;
-      if (point.clientX > rampStart && g.rect.right > rampStart) {
-        const t = clamp((point.clientX - rampStart) / (g.rect.right - rampStart), 0, 1);
-        const base = rampStart - drag.dx;
-        caretX = base + t * (g.rect.right - base);
-      }
-    } else if (drag.dx < 0) {
-      const rampStart = g.rect.left + EDGE_GUARD;
-      if (point.clientX < rampStart && rampStart > g.rect.left) {
-        const t = clamp((rampStart - point.clientX) / (rampStart - g.rect.left), 0, 1);
-        const base = rampStart - drag.dx;
-        caretX = base - t * (base - g.rect.left);
-      }
-    }
+    const pane = native ? nativeGrid(g) : g;
+    const caretX = applyEdgeRamp(point.clientX, drag.dx, g.rect.left, g.rect.right, EDGE_GUARD);
+    const paneBottom = g.rect.top + pane.rows * g.rh;
+    const caretEdgeY = applyEdgeRamp(point.clientY, drag.dy, g.rect.top, paneBottom, EDGE_GUARD);
     const x = (caretX - g.rect.left) / g.cw;
-    const y = (point.clientY - drag.dy - g.rect.top) / g.rh + (drag.fromEnd ? -0.5 : 0.5);
+    const caretY = caretEdgeY + (drag.fromEnd ? -0.5 : 0.5) * g.rh;
+    const y = (caretY - g.rect.top) / g.rh;
     if (native) {
-      const pane = nativeGrid(g);
       const cell = { col: clamp(Math.round(x) - Number(drag.fromEnd), 0, g.cols - 1),
         row: clamp(Math.floor(y), 0, pane.rows - 1) };
-      if (drag.fromEnd) {
-        dragNative(cell);
-        updateEdgeScroll(pane, point.clientY);
-      } else {
-        drag.anchor = cell.col !== native.start.col || cell.row !== native.start.row ? cell : null;
-        paintSoon();
+      dragNative(cell);
+      if (native.scrollDelta !== 0 || cmpCell(native.focus, native.anchor) !== 0) {
+        drag.end = nativeOrder().focusIsEnd;
       }
+      updateEdgeScroll(pane, caretY, point.clientY, drag.edgeGuard);
       return;
     }
     const row = clamp(Math.floor(y), 0, g.rows - 1);
@@ -578,12 +626,12 @@ export function createTerminalSelection({
     const held = native;
     if (!held || target !== ch || held.releasing) return Promise.resolve('');
     stopDrag();
-    if (!held.lastDrag) dragNative(held.end);
+    if (!held.lastDrag) dragNative(held.focus);
     held.releasing = true;
     const term = getTerminal(ch);
     const base = term?.buffer?.active?.viewportY ?? 0;
-    let [a, b] = [held.start, held.end];
-    if (a.row > b.row || (a.row === b.row && a.col > b.col)) [a, b] = [b, a];
+    let [a, b] = [held.anchor, held.focus];
+    if (cmpCell(a, b) > 0) [a, b] = [b, a];
     const fallback = held.scrollDelta ? '' : extractCleanLocalText(term, {
       start: { x: a.col, y: a.row + base }, end: { x: b.col + 1, y: b.row + base },
     });
@@ -786,12 +834,17 @@ export function createTerminalSelection({
       bottom: Math.min(hostRect.bottom, y + vh - inset('Bottom'), keybarRect?.top ?? Infinity, tabs?.top ?? Infinity,
         native ? g.rect.top + nativeGrid(g).rows * g.rh : Infinity),
     };
-    const a = native?.scrollDelta ? null : caret(g, start, false);
-    const b = caret(g, end, true);
+    const a = native?.scrollDelta > 0 ? null : caret(g, start, false);
+    const b = native?.scrollDelta < 0 ? null : caret(g, end, true);
     const rx = (ui.a.offsetWidth || 44) / 2;
     const ry = (ui.a.offsetHeight || 44) / 2;
     const centers = handleCenters(a, b, bounds, rx, ry);
-    if (!native && drag && (drag.handle === ui.a) === drag.end) [ui.a, ui.b] = [ui.b, ui.a];
+    if (drag) {
+      if (native && (native.scrollDelta !== 0 || cmpCell(native.focus, native.anchor) !== 0)) {
+        drag.end = nativeOrder().focusIsEnd;
+      }
+      if ((drag.handle === ui.a) === drag.end) [ui.a, ui.b] = [ui.b, ui.a];
+    }
     const boxes = [ui.a, ui.b].flatMap((handle, i) => {
       const center = centers?.[i];
       handle.style.visibility = center ? '' : 'hidden';
@@ -810,14 +863,15 @@ export function createTerminalSelection({
     ui.connectors.style.visibility = centers ? '' : 'hidden';
     if (!ui.dock) {
       const first = a ?? { x: g.rect.left, y: bounds.top };
-      const multi = !a || Math.abs(b.y - first.y) > g.rh + 0.01;
+      const last = b ?? { x: g.rect.right, y: bounds.bottom };
+      const multi = !a || !b || Math.abs(last.y - first.y) > g.rh + 0.01;
       const outerBounds = {
         left: x + inset('Left'), right: x + vw - inset('Right'),
         top: y + inset('Top'), bottom: Math.min(y + vh - inset('Bottom'), tabs?.top ?? Infinity),
       };
       paintFloatingBar(ui.bar, bounds, outerBounds, {
-        left: multi ? g.rect.left : Math.min(first.x, b.x), right: multi ? g.rect.right : Math.max(first.x, b.x),
-        top: Math.min(first.y, b.y), bottom: Math.max(first.y, b.y),
+        left: multi ? g.rect.left : Math.min(first.x, last.x), right: multi ? g.rect.right : Math.max(first.x, last.x),
+        top: Math.min(first.y, last.y), bottom: Math.max(first.y, last.y),
       }, boxes);
     } else {
       ui.bar.classList.remove('is-over-handles');
@@ -845,11 +899,13 @@ export function createTerminalSelection({
     const onResize = () => { exit(ch); };
     const mode = g.term.modes?.mouseTrackingMode;
     if (typeof sendInput === 'function' && (mode === 'drag' || mode === 'any') && resumeRelease(ch)) {
-      const paneRow = Math.min(row, nativeGrid(g, ch).rows - 1);
+      const pane = nativeGrid(g, ch);
+      const paneRow = Math.min(row, pane.rows - 1);
       native = {
-        start: { col: 0, row: paneRow }, end: { col: g.cols - 1, row: paneRow },
+        anchor: { col: 0, row: paneRow }, focus: { col: g.cols - 1, row: paneRow },
         scrollDelta: 0, scrollPx: 0, downSent: false, dragTimer: null,
         autoScrollTimer: null, autoScrollDir: 0, releasing: false,
+        extendGuard: makeEdgeGuard(pane, clientY, clientY), flippedOnExtend: false,
       };
       g.term.clearSelection?.();
       if (holdNative()) {
@@ -890,7 +946,13 @@ export function createTerminalSelection({
     if (!g) return false;
     if (native) {
       const pane = nativeGrid(g);
-      dragNative(cellAt(pane, clientX, clientY));
+      const cell = cellAt(pane, clientX, clientY);
+      if (native.scrollDelta === 0 && !native.flippedOnExtend && cell.row < native.anchor.row && native.anchor.col === 0) {
+        native.flippedOnExtend = true;
+        if (!reanchorNative({ col: g.cols - 1, row: native.anchor.row }, cell)) return false;
+      }
+      dragNative(cell);
+      updateEdgeScroll(pane, clientY, clientY, native.extendGuard);
       return true;
     }
     if (!readEnds(g)) return false;
@@ -901,6 +963,11 @@ export function createTerminalSelection({
     const fixed = forward ? origin * g.cols : (origin + 1) * g.cols;
     applySelection(g, fixed, row * g.cols + snapWide(g, row, edge, edge, forward));
     return true;
+  }
+
+  function endExtend(ch = target) {
+    if (!native || (ch != null && target !== ch)) return;
+    stopEdgeScroll();
   }
 
   function dismiss(ch) {
@@ -942,6 +1009,7 @@ export function createTerminalSelection({
     pxToCell,
     enter,
     extendTo,
+    endExtend,
     scrollBy,
     handleOsc52,
     commitForText,

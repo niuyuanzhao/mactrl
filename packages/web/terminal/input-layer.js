@@ -259,6 +259,7 @@ export function attachTouchScroll(el, scroller, {
   isSelecting = () => false,
   onEnterSelect = null,
   onExtendSelect = null,
+  onEndExtendSelect = null,
   onScrollSelect = null,
   onExitSelect = null,
   longPressMs = HOLD_MS,
@@ -294,6 +295,10 @@ export function attachTouchScroll(el, scroller, {
   };
   const selectionGesture = () => mode === 'select-tap' || mode === 'select-drag'
     || mode === 'select-scroll' || mode === 'blocked';
+  const blockSelection = () => {
+    if (mode === 'select-drag') onEndExtendSelect?.();
+    mode = 'blocked';
+  };
   const travel = (t) => Math.hypot(t.clientX - start.x, t.clientY - start.y);
   if (doc?.addEventListener) {
     // A second finger can land on a handle or action bar outside the terminal's event path.
@@ -301,10 +306,10 @@ export function attachTouchScroll(el, scroller, {
     on('touchstart', (e) => {
       if ((e.touches?.length ?? 0) <= 1) return;
       stopLongPress();
-      if (selectionGesture()) mode = 'blocked';
+      if (selectionGesture()) blockSelection();
     }, doc, capture);
     on('touchcancel', () => {
-      if (selectionGesture()) mode = 'blocked';
+      if (selectionGesture()) blockSelection();
     }, doc, capture);
   }
   on('touchstart', (e) => {
@@ -313,6 +318,7 @@ export function attachTouchScroll(el, scroller, {
     const selecting = isSelecting();
     if (touches.length >= 2) {
       scroller.cancel();
+      if (mode === 'select-drag') onEndExtendSelect?.();
       mode = selecting || selectionGesture() ? 'blocked' : 'multi';
       lastY = mode === 'multi' && touches.length === 2 ? midpointY(touches) : null;
       if (mode === 'multi' || isTerminalTarget(e.target ?? el)) e.preventDefault?.();
@@ -342,7 +348,7 @@ export function attachTouchScroll(el, scroller, {
     const touches = e.touches ?? [];
     if (selectionGesture()) {
       const t = touches[0];
-      if (touches.length !== 1 || t.identifier !== start?.id) mode = 'blocked';
+      if (touches.length !== 1 || t.identifier !== start?.id) blockSelection();
       if (mode === 'select-tap' && travel(t) >= TAP_SLOP_PX) {
         const vertical = Math.abs(t.clientY - start.y) >= Math.abs(t.clientX - start.x);
         mode = vertical && onScrollSelect ? 'select-scroll' : 'blocked';
@@ -387,7 +393,7 @@ export function attachTouchScroll(el, scroller, {
     const terminalTarget = (selecting || selectionGesture()) && isTerminalTarget(e.target ?? el);
     if (terminalTarget) e.preventDefault?.();
     if ((e.touches ?? []).length) {
-      if (selectionGesture()) mode = 'blocked';
+      if (selectionGesture()) blockSelection();
       lastY = null;
       return;
     }
@@ -403,13 +409,17 @@ export function attachTouchScroll(el, scroller, {
       exit = isTerminalTarget(hit);
     }
     const focus = !selecting && mode === 'single' && tap;
+    const endingExtend = mode === 'select-drag';
     reset();
+    if (endingExtend) onEndExtendSelect?.();
     if (exit) onExitSelect?.();
     else if (focus) onTap?.();
   });
   on('touchcancel', () => {
     scroller.cancel();
+    const endingExtend = mode === 'select-drag';
     reset();
+    if (endingExtend) onEndExtendSelect?.();
   });
   return () => {
     reset();

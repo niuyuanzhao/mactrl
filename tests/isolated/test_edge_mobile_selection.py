@@ -487,17 +487,24 @@ def _native_handles(page, grid, pane_rows, *, scrolled=False):
 
     expect(page.locator(f"{_HOST} {_BAR}")).to_be_visible()
     expect(page.locator(_KEYS)).to_be_hidden()
-    start = expect(page.locator(".ws-sel-a"))
-    if scrolled:
-        start.to_be_hidden()
+    # Scrolling up moves the bottom anchor off-screen, so handle `a` (top focus) stays visible and `b` hides.
+    if scrolled == "up":
+        expect(page.locator(".ws-sel-a")).to_be_visible()
+        expect(page.locator(".ws-sel-b")).to_be_hidden()
+        roles = ("a",)
+    elif scrolled == "down":
+        expect(page.locator(".ws-sel-a")).to_be_hidden()
+        expect(page.locator(".ws-sel-b")).to_be_visible()
+        roles = ("b",)
     else:
-        start.to_be_visible()
-    expect(page.locator(".ws-sel-b")).to_be_visible()
+        expect(page.locator(".ws-sel-a")).to_be_visible()
+        expect(page.locator(".ws-sel-b")).to_be_visible()
+        roles = ("a", "b")
     page.evaluate("async () => { for (let i = 0; i < 3; i++) await new Promise(requestAnimationFrame); }")
     assert page.evaluate(_GRID, "sys") == grid, "native selection moved or resized the terminal"
     layout = page.evaluate(_LAYOUT, "sys")
     assert layout["bar"]["top"] == layout["host"]["top"] >= layout["screen"]["bottom"], layout
-    for role in ("b",) if scrolled else ("a", "b"):
+    for role in roles:
         r = layout[role]
         assert r["width"] >= 44 and r["height"] >= 44 and all(r["hits"]), (role, layout)
         assert 24 <= r["left"] < r["right"] <= layout["width"] - 24, (role, layout)
@@ -622,7 +629,7 @@ def test_edge_mobile_native_sgr_multiscreen_tmux_copy_and_cancel(edge_workspace)
                 if scrolled - start_scroll > 2.25 * pane_rows:
                     break
             assert scrolled - start_scroll > 1.5 * pane_rows, (start_scroll, scrolled, pane_rows)
-            _native_handles(page, grid, pane_rows, scrolled=True)
+            _native_handles(page, grid, pane_rows, scrolled="up")
             events = active_at(mark)
             wheel = next((i for i, (code, _, _, _) in enumerate(events) if code == 64), None)
             assert wheel is not None and any(code == 32 for code, _, _, _ in events[wheel + 1:]), events
@@ -645,16 +652,52 @@ def test_edge_mobile_native_sgr_multiscreen_tmux_copy_and_cancel(edge_workspace)
             assert 2 * sum(line in wrapped for line in middle) > pane_rows, middle
             shell_after("COPY")
 
+            # Now verify dragging the TOP handle (`a`) to the top edge: flips native anchor live,
+            # auto-scrolls >1.5 panes upward across tmux history, and copies clean unwrapped lines.
+            mark = len(ws.frames(page))
+            _long_press(page, cdp, grid, pane_rows - 2, "sys")
+            a_box = _native_handles(page, grid, pane_rows)["a"]
+            _wait_native(lambda: pane_value("#{pane_mode}|#{selection_present}"),
+                         lambda state: state == "copy-mode|1", "top-handle precondition: no native selection")
+            ax, ay = (a_box["left"] + a_box["right"]) / 2, (a_box["top"] + a_box["bottom"]) / 2
+            top_y = grid[3] + 4
+            start_scroll = scroll_position()
+            with _finger(cdp, (ax, ay)) as move:
+                for step in range(1, 7):
+                    move(ax, ay + (top_y - ay) * step / 6)
+                # Flush Chromium's coalesced touchMove while the finger stays held in the top edge zone.
+                move(ax, top_y)
+                deadline = time.monotonic() + 8.0
+                while True:
+                    scrolled_top = scroll_position()
+                    if scrolled_top - start_scroll > 2.25 * pane_rows:
+                        break
+                    assert time.monotonic() < deadline, f"top handle autoscroll stalled at {scrolled_top}"
+                    page.wait_for_timeout(80)
+            assert scrolled_top - start_scroll > 1.5 * pane_rows, (start_scroll, scrolled_top, pane_rows)
+            _native_handles(page, grid, pane_rows, scrolled="up")
+            _action(page, "copy").tap()
+            page.wait_for_function("() => __edgeClipboard.writes.length >= 2")
+            copied_top = _writes(page)[-1]
+            top_lines = copied_top.splitlines()
+            assert len(top_lines) > pane_rows, top_lines
+            corpus_lines = [line for line in top_lines[1:] if line.startswith(("HISTORY-", "LINE-"))]
+            top_first = history.index(corpus_lines[0])
+            assert corpus_lines == history[top_first:top_first + len(corpus_lines)], corpus_lines
+            assert 2 * sum(line in wrapped for line in corpus_lines) > pane_rows, corpus_lines
+            shell_after("TOP_HANDLE_COPY")
+
+            writes_before_cancel = _writes(page)
             mark = len(ws.frames(page))
             _long_press(page, cdp, grid, pane_rows // 2, "sys")
             b = _native_handles(page, grid, pane_rows)["b"]
             x, y = (b["left"] + b["right"]) / 2, (b["top"] + b["bottom"]) / 2
             _wait_native(lambda: pane_value("#{pane_mode}|#{selection_present}"),
                          lambda state: state == "copy-mode|1", "Cancel precondition: no native selection")
-            before_drag = active_at(mark, (copied,))
+            before_drag = active_at(mark, writes_before_cancel)
             with _finger(cdp, (x, y)) as move:
                 move(x + (70 if x < _PHONE[0] / 2 else -70), y)
-            after_drag = active_at(mark, (copied,))
+            after_drag = active_at(mark, writes_before_cancel)
             assert any(code == 32 for code, _, _, _ in after_drag[len(before_drag):]), (
                 "dragging the end handle emitted no SGR motion", after_drag
             )
@@ -666,6 +709,6 @@ def test_edge_mobile_native_sgr_multiscreen_tmux_copy_and_cancel(edge_workspace)
             # Give any late OSC 52 generated by the release time to reach the
             # clipboard probe, even after the Cancel UI is gone and typing works.
             page.wait_for_timeout(300)
-            assert _writes(page) == [copied], "Cancel overwrote the clipboard"
+            assert _writes(page) == writes_before_cancel, "Cancel overwrote the clipboard"
         finally:
             cdp.detach()

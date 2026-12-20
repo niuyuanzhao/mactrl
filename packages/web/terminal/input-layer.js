@@ -259,6 +259,7 @@ export function attachTouchScroll(el, scroller, {
   isSelecting = () => false,
   onEnterSelect = null,
   onExtendSelect = null,
+  onScrollSelect = null,
   onExitSelect = null,
   longPressMs = HOLD_MS,
   setTimer = (fn, ms) => setTimeout(fn, ms),
@@ -291,7 +292,8 @@ export function attachTouchScroll(el, scroller, {
     return (node === el || el.contains?.(node))
       && !NON_TERMINAL_TOUCH_TARGETS.some((selector) => node?.closest?.(selector));
   };
-  const selectionGesture = () => mode === 'select-tap' || mode === 'select-drag' || mode === 'blocked';
+  const selectionGesture = () => mode === 'select-tap' || mode === 'select-drag'
+    || mode === 'select-scroll' || mode === 'blocked';
   const travel = (t) => Math.hypot(t.clientX - start.x, t.clientY - start.y);
   if (doc?.addEventListener) {
     // A second finger can land on a handle or action bar outside the terminal's event path.
@@ -332,7 +334,7 @@ export function attachTouchScroll(el, scroller, {
         lpTimer = null;
         if (isSelecting()) return;
         scroller.cancel();
-        if (onEnterSelect(t.clientY) !== false && isSelecting()) mode = 'select-drag';
+        if (onEnterSelect(t.clientY, t.clientX) !== false && isSelecting()) mode = 'select-drag';
       }, longPressMs);
     }
   });
@@ -341,10 +343,18 @@ export function attachTouchScroll(el, scroller, {
     if (selectionGesture()) {
       const t = touches[0];
       if (touches.length !== 1 || t.identifier !== start?.id) mode = 'blocked';
-      if (mode === 'select-tap' && travel(t) >= TAP_SLOP_PX) mode = 'blocked';
+      if (mode === 'select-tap' && travel(t) >= TAP_SLOP_PX) {
+        const vertical = Math.abs(t.clientY - start.y) >= Math.abs(t.clientX - start.x);
+        mode = vertical && onScrollSelect ? 'select-scroll' : 'blocked';
+        lastY = start.y;
+      }
       if (isTerminalTarget(e.target ?? el)) {
         e.preventDefault?.();
         if (mode === 'select-drag' && isSelecting()) onExtendSelect?.(t.clientX, t.clientY);
+        if (mode === 'select-scroll' && isSelecting()) {
+          if (onScrollSelect(t.clientY - lastY, t.clientX, t.clientY) !== true) mode = 'blocked';
+          lastY = t.clientY;
+        }
       }
       return;
     }

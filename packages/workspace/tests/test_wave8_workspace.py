@@ -960,6 +960,15 @@ def test_native_selection_bridge_legacy_protocol() -> None:
     rows["value"] = b"/dev/ttys009 4242\t/dev/ttys009 4242\t2\n"
     assert bridge.find_client(4242) is True
     assert bridge.observe_input(drag) == drag and bridge.phase == "drag"
+    # Multi-screen selection scrolls via SGR wheel while Button 1 stays held; keep drag phase alive.
+    wheel_up = "\x1b[<64;5;1M"
+    wheel_dn = "\x1b[<65;5;10M"
+    release = "\x1b[<0;5;1m"
+    assert bridge.observe_input(wheel_up + wheel_dn + drag) == wheel_up + wheel_dn + drag and bridge.phase == "drag"
+    assert bridge.observe_input(release) == release and bridge.phase == "released"
+    # Wheel after release still reclaims the retained selection.
+    assert bridge.observe_input(wheel_up) == USER971_SEQ + wheel_up and bridge.phase is None
+    assert bridge.observe_input(drag) == drag and bridge.phase == "drag"
     assert bridge.observe_input("x") == USER971_SEQ + "x" and bridge.phase is None
     bridge.observe_input(drag)
     assert bridge.needs_ack()

@@ -242,8 +242,8 @@ export function mountTerminalView({
   function handleOsc52(payload) {
     const parsed = parseOsc52(payload);
     if (disposed || !parsed.ok) return parsed;
+    if (onOsc52Copy?.(parsed.text) === true) return parsed;
     clipboard.copy(parsed.text);
-    onOsc52Copy?.(parsed.text);
     return parsed;
   }
 

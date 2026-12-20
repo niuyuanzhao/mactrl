@@ -107,7 +107,8 @@ class NativeSelectionBridge:
                 left = not (button & 195)
                 drag = left and bool(button & 32) and final == "M"
                 release = left and final == "m"
-                if phase and not (phase == "drag" and (drag or release)):
+                wheel = button in (64, 65) and final == "M"
+                if phase and not (phase == "drag" and (drag or release or wheel)):
                     parts.append(USER971_SEQ)
                     phase = None
                 if drag:

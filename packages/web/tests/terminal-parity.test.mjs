@@ -509,15 +509,68 @@ test('terminal controls wheel handler maps pointer coordinates into SGR cell coo
   controls.dispose();
 });
 
+test('terminal controls release native holds on target switch and blur, and retry a failed release only on reconnect', () => {
+  const { doc, win, host, term } = selectionRig();
+  term.modes = { mouseTrackingMode: 'any' };
+  let connected = true;
+  const frames = [];
+  const sender = (ch) => ({
+    send(frame) {
+      if (!connected) return false;
+      frames.push([ch, ...JSON.parse(frame)]);
+      return true;
+    },
+  });
+  const controls = createTerminalControls({
+    document: doc, window: win, api: { requestJson: async () => ({ ok: true }) },
+    sessions: { main: sender('main'), sys: sender('sys') }, getView: () => ({ xterm: term }), isSysOpen: () => true, getStatusRows: () => 2,
+  });
+  controls.attachViewport('main', host);
+  controls.attachViewport('sys', host);
+  const { selection } = controls;
+  controls.setTarget('sys');
+  selection.enter(235, 'sys');
+  controls.setTarget('main');
+  assert.deepEqual(frames.splice(0), [
+    ['sys', 'stdin', '\x1b[<0;1;22M'], ['sys', 'stdin', '\x1b[<0;1;22m'], ['sys', 'selection_release'],
+  ]);
+  selection.enter(235);
+  win.dispatch('blur');
+  assert.equal(selection.active, false);
+  assert.deepEqual(frames.splice(0), [['main', 'stdin', '\x1b[<0;1;22M'], ['main', 'stdin', '\x1b[<0;1;22m']]);
+
+  selection.enter(235);
+  connected = false;
+  controls.sessionStateChanged('main', { status: 'closed' });
+  assert.equal(selection.active, false);
+  connected = true;
+  controls.sessionStateChanged('sys', { status: 'open' });
+  assert.deepEqual(frames, [['main', 'stdin', '\x1b[<0;1;22M']]);
+  controls.sessionStateChanged('main', { status: 'open' });
+  controls.sessionStateChanged('main', { status: 'open' });
+  assert.deepEqual(frames.splice(0), [['main', 'stdin', '\x1b[<0;1;22M'], ['main', 'stdin', '\x1b[<0;1;22m']]);
+  assert.equal(selection.handleOsc52('main', 'stale range'), true);
+
+  selection.enter(235);
+  connected = false;
+  controls.sessionStateChanged('main', { status: 'evicted', termEvicted: true });
+  connected = true;
+  controls.sessionStateChanged('main', { status: 'open' });
+  assert.deepEqual(frames, [['main', 'stdin', '\x1b[<0;1;22M']], 'a replacement lease does not replay stale input');
+  controls.dispose();
+});
+
 test('fallback terminal view reassembles an OSC 52 sequence split across frames', async () => {
   const doc = createFakeDocument();
   const host = doc.createElement('div');
   const copied = [];
+  const offered = [];
   const view = mountTerminalView({
     container: host,
     document: doc,
     session: { connect() {}, state: { status: 'open' } },
     clipboardWriter: async (text) => { copied.push(text); },
+    onOsc52Copy: (text) => { offered.push(text); return text === 'intercepted'; },
     showToolbar: false,
   });
   const payload = Buffer.from('copied text').toString('base64');
@@ -527,6 +580,10 @@ test('fallback terminal view reassembles an OSC 52 sequence split across frames'
   await tick();
   assert.deepEqual(copied, ['copied text']);
   assert.equal(view.elements.preOutput.textContent, 'beforeafter');
+  view.writeOutput(`\x1b]52;c;${Buffer.from('intercepted').toString('base64')}\x07`);
+  await tick();
+  assert.deepEqual(offered, ['copied text', 'intercepted']);
+  assert.deepEqual(copied, ['copied text'], 'a consumed frame never falls through to desktop copy');
   view.dispose();
 });
 
@@ -2915,9 +2972,9 @@ test('attachVisualViewport updates --vtop/--vvh/--kb and detects keyboard toggle
   assert.equal(vvListeners.size, 0);
 });
 
-import { createTerminalSelection, selBarTop } from '../terminal/selection.js';
+import { createTerminalSelection, extractCleanLocalText, selBarTop } from '../terminal/selection.js';
 
-function selectionRig() {
+function selectionRig({ native = false, clipboardItem = false, statusRows = 2 } = {}) {
   const doc = createFakeDocument();
   const createElement = doc.createElement;
   doc.createElement = (...args) => {
@@ -2957,6 +3014,9 @@ function selectionRig() {
   };
   const notes = [];
   const copied = [];
+  const frames = [];
+  const timers = createFakeTimers();
+  if (native) term.modes = { mouseTrackingMode: 'drag' };
   const sel = createTerminalSelection({
     document: doc,
     window: win,
@@ -2964,10 +3024,18 @@ function selectionRig() {
     getHost: () => host,
     getActionBarHost: () => keybar,
     notify: (m) => notes.push(m),
-    writeClip: async (text) => { copied.push(text); return true; },
+    writeClip: clipboardItem ? null : async (text) => { copied.push(text); return true; },
+    sendInput: native ? (ch, frame) => { frames.push([ch, frame]); return true; } : null,
+    releaseSelection: (ch) => { frames.push([ch, 'release']); return true; },
+    getStatusRows: () => statusRows,
+    setTimer: timers.setTimeout,
+    clearTimer: timers.clearTimeout,
+    setRepeat: timers.setInterval,
+    clearRepeat: timers.clearInterval,
+    now: () => timers.now,
     raf: (fn) => fn(),
   });
-  return { doc, win, host, keybar, term, notes, copied, sel };
+  return { doc, win, host, keybar, term, notes, copied, sel, frames, timers };
 }
 
 test('touch selection docks without renderer rects and restores the keybar on copy or external clear', async () => {
@@ -3075,6 +3143,181 @@ test('touch selection reaches far-edge columns, keeps origin line on upward drag
   assert.equal(sel.active, false, 'terminal resize clears selection');
 });
 
+test('native touch selection clamps to the pane, holds through successive wheel bursts and copies one OSC 52 frame', async () => {
+  const { doc, term, keybar, sel, frames, timers, copied } = selectionRig({ native: true });
+  keybar.hidden = false;
+  assert.equal(sel.enter(239, 'sys', 270), true);
+  assert.equal(sel.mode, 'native');
+  assert.equal(term.getSelectionPosition(), null, 'native highlight is never a local xterm range');
+  assert.equal(doc.querySelector('.ws-sel-bar').parentNode, keybar);
+  assert.deepEqual(frames, [['sys', '\x1b[<0;1;22M']]);
+  timers.advance(24);
+  assert.equal(frames.length, 1);
+  timers.advance(1);
+  assert.deepEqual(frames.at(-1), ['sys', '\x1b[<32;39;22M']);
+  assert.equal(sel.handleOsc52('sys', 'unrelated while held'), false);
+  assert.equal(sel.extendTo(389, 239, 'sys'), true);
+  assert.equal(frames.length, 2, 'identical cells are not sent twice');
+  assert.equal(sel.scrollBy(19, 100, 239, 'sys'), true);
+  assert.equal(frames.length, 2);
+  assert.equal(sel.scrollBy(1, 100, 239, 'sys'), true);
+  assert.deepEqual(frames.slice(-2), [['sys', '\x1b[<64;11;22M'], ['sys', '\x1b[<32;39;22M']]);
+  assert.equal(doc.querySelector('.ws-sel-a').style.visibility, 'hidden');
+  assert.equal(doc.querySelector('.ws-sel-b').style.visibility, '');
+  assert.equal(doc.querySelector('.ws-sel-connectors').children[0].style.visibility, 'hidden');
+  sel.scrollBy(1500, 100, 239, 'sys');
+  sel.scrollBy(600, 100, 239, 'sys');
+  assert.equal(frames.filter(([, frame]) => frame.startsWith('\x1b[<64;')).length, 61, 'capped per burst, not per gesture');
+  assert.equal(frames.some(([, frame]) => frame.endsWith('m')), false, 'the original anchor is still held');
+  const copy = sel.doCopy();
+  assert.deepEqual(frames.at(-1), ['sys', '\x1b[<0;39;22m']);
+  assert.equal(sel.handleOsc52('main', 'desktop copy'), false);
+  const text = 'One long logical line without layout wrapping.\n    preserve code';
+  assert.equal(sel.handleOsc52('sys', text), true);
+  assert.equal(sel.handleOsc52('sys', 'duplicate'), true);
+  assert.equal(await copy, true);
+  assert.deepEqual(copied, [text]);
+  assert.deepEqual(frames.at(-1), ['sys', 'release']);
+  assert.equal(sel.active, false);
+  assert.equal(keybar.classList.contains('has-selection-bar'), false);
+  assert.equal(sel.handleOsc52('sys', 'desktop after copy'), false);
+});
+
+test('native end handle autoscrolls only in the edge zone and cancellation suppresses the released OSC 52', () => {
+  const { doc, win, sel, frames, timers } = selectionRig({ native: true });
+  win.visualViewport = { width: 390, height: 240, offsetTop: 0, offsetLeft: 0 };
+  sel.enter(85, 'main');
+  const b = doc.querySelector('.ws-sel-b');
+  const x = parseFloat(b.style.left);
+  const y = parseFloat(b.style.top);
+  const point = (type, clientY) => b.dispatch(type, { clientX: x, clientY, pointerId: 7 });
+  point('pointerdown', y);
+  point('pointermove', 4);
+  assert.equal(frames[1][1].startsWith('\x1b[<32;'), true, 'early motion replaces the delayed initial drag');
+  timers.advance(330);
+  assert.equal(frames.filter(([, frame]) => frame === '\x1b[<64;39;1M').length, 3);
+  point('pointermove', 120);
+  const before = frames.length;
+  timers.advance(440);
+  assert.equal(frames.length, before);
+  point('pointermove', 235);
+  timers.advance(110);
+  assert.deepEqual(frames.slice(-2), [['main', '\x1b[<65;39;22M'], ['main', '\x1b[<32;39;22M']]);
+  point('pointerup', 235);
+  const last = frames.length;
+  timers.advance(440);
+  assert.equal(frames.length, last);
+  sel.exit('main');
+  assert.deepEqual(frames.at(-1), ['main', '\x1b[<0;39;22m']);
+  assert.equal(sel.handleOsc52('main', 'discard'), true);
+  assert.equal(sel.handleOsc52('sys', 'separate channel'), false);
+  timers.advance(450);
+  assert.equal(sel.handleOsc52('main', 'desktop again'), false);
+});
+
+test('native start handle reanchors once on release, orders crossing endpoints and quarantines old OSC 52', async () => {
+  const { doc, sel, frames, copied, timers } = selectionRig({ native: true });
+  sel.enter(45, 'sys');
+  timers.advance(25);
+  const a = doc.querySelector('.ws-sel-a');
+  const x = parseFloat(a.style.left);
+  const y = parseFloat(a.style.top);
+  a.dispatch('pointerdown', { clientX: x, clientY: y, pointerId: 11 });
+  a.dispatch('pointermove', { clientX: x + 100, clientY: y + 50, pointerId: 11 });
+  assert.equal(frames.length, 2, 'anchor preview has no PTY effects before release');
+  a.dispatch('pointerup', { clientX: x + 100, clientY: y + 50, pointerId: 11 });
+  assert.deepEqual(frames.slice(2), [
+    ['sys', '\x1b[<0;39;5m'], ['sys', 'release'], ['sys', '\x1b[<0;39;5M'],
+  ]);
+  assert.equal(sel.handleOsc52('sys', 'old range'), true);
+  const text = sel.commitForText('sys');
+  assert.equal(sel.handleOsc52('sys', 'late old range'), true);
+  timers.advance(400);
+  assert.deepEqual(frames.at(-1), ['sys', '\x1b[<0;11;10m']);
+  assert.equal(sel.handleOsc52('sys', '  exact indentation\nnext line'), true);
+  assert.equal(await text, '  exact indentation\nnext line');
+  assert.deepEqual(copied, [], 'Explain never writes to the clipboard');
+  assert.deepEqual(frames.at(-1), ['sys', 'release']);
+  assert.equal(sel.active, false);
+});
+
+test('native Copy calls Clipboard.write synchronously with an unresolved ClipboardItem Promise', async () => {
+  const { win, sel, timers } = selectionRig({ native: true, clipboardItem: true, statusRows: 0 });
+  const copied = [];
+  win.ClipboardItem = class { constructor(data) { Object.assign(this, data); } };
+  Object.defineProperty(win.navigator, 'clipboard', { value: {
+    async write([item]) {
+      assert.equal(item['text/plain'] instanceof Promise, true);
+      activationCalls++;
+      copied.push(await (await item['text/plain']).text());
+    },
+    writeText() { assert.fail('must use the promised item first'); },
+  } });
+  let activationCalls = 0;
+  sel.enter(155, 'main');
+  timers.advance(25);
+  const result = sel.doCopy();
+  assert.equal(activationCalls, 1, 'called in the click stack, before OSC 52 has arrived');
+  assert.deepEqual(copied, []);
+  sel.handleOsc52('main', 'exact content');
+  assert.equal(await result, true);
+  assert.deepEqual(copied, ['exact content']);
+});
+
+function bufferLines(term, rows) {
+  term.buffer.active.getLine = (i) => {
+    const row = rows[i];
+    if (row === undefined) return null;
+    const [text, isWrapped] = Array.isArray(row) ? row : [row, false];
+    return {
+      isWrapped,
+      getCell: (x) => ({ getChars: () => text[x] || '' }),
+      translateToString: (trim, from, to) => {
+        const part = text.slice(from, to);
+        return trim ? part.trimEnd() : part;
+      },
+    };
+  };
+}
+
+test('local fallback unwraps real and drawn wraps without losing hard rows or code indentation', async () => {
+  const { term, sel, copied } = selectionRig();
+  const wrapped = '  A sentence that reaches the last cell';
+  assert.equal(wrapped.length, term.cols);
+  bufferLines(term, [wrapped, '      and continues right here.', '', '      const answer = 42;',
+    '  A second hard line.', '  - a list item', '  | A | B |']);
+  sel.enter(5);
+  term.selectLines(0, 6);
+  assert.equal(await sel.doCopy(), true);
+  assert.deepEqual(copied, ['A sentence that reaches the last cell and continues right here.\n\n'
+    + '    const answer = 42;\nA second hard line.\n- a list item\n| A | B |']);
+  const wrappedAtSpace = 'A line that wraps on a real blank cell ';
+  assert.equal(wrappedAtSpace.length, term.cols);
+  bufferLines(term, [wrappedAtSpace, ['continues here', true], 'ROW-00: hard line', 'ROW-01: another hard line']);
+  assert.equal(extractCleanLocalText(term, { start: { x: 0, y: 0 }, end: { x: 39, y: 3 } }),
+    `${wrappedAtSpace}continues here\nROW-00: hard line\nROW-01: another hard line`);
+});
+
+test('native timeout falls back to visible cells only if unscrolled and rejects late OSC 52', async () => {
+  const { term, sel, frames, timers, copied } = selectionRig({ native: true, statusRows: 0 });
+  bufferLines(term, Array.from({ length: term.rows }, () => 'local fallback'));
+  sel.enter(239);
+  const copy = sel.doCopy();
+  assert.deepEqual(frames.at(-1), ['main', '\x1b[<0;39;24m']);
+  timers.advance(700);
+  assert.equal(await copy, true);
+  assert.deepEqual(copied, ['local fallback']);
+  assert.equal(sel.handleOsc52('main', 'stale OSC 52'), true);
+  timers.advance(450);
+  sel.enter(239);
+  timers.advance(25);
+  sel.scrollBy(500, 10, 239);
+  const text = sel.commitForText();
+  timers.advance(700);
+  assert.equal(await text, '');
+  assert.equal(sel.active, false);
+});
+
 test('an active selection dismisses only on a confirmed single touch tap', () => {
   const doc = createFakeDocument();
   const host = doc.createElement('div');
@@ -3115,6 +3358,40 @@ test('an active selection dismisses only on a confirmed single touch tap', () =>
   dispose();
 });
 
+
+test('touch input routes native body drags without confusing them with taps or the initial long press', () => {
+  const doc = createFakeDocument();
+  const host = doc.createElement('div');
+  const timers = createFakeTimers();
+  const events = [];
+  let selecting = false;
+  const point = (x, y) => ({ identifier: 1, clientX: x, clientY: y, target: host });
+  const touch = (type, x, y) => {
+    const p = point(x, y);
+    host.dispatch(type, { touches: type === 'touchend' ? [] : [p], changedTouches: [p], target: host });
+  };
+  const dispose = attachTouchScroll(host, { cancel() {}, scroll() { assert.fail('native selection owns the gesture'); } }, {
+    isSelecting: () => selecting,
+    onEnterSelect(y, x) { selecting = true; events.push(['enter', y, x]); return true; },
+    onExtendSelect(x, y) { events.push(['extend', x, y]); },
+    onScrollSelect(dy, x, y) { events.push(['scroll', dy, x, y]); return true; },
+    onExitSelect() { selecting = false; events.push(['exit']); },
+    setTimer: timers.setTimeout, clearTimer: timers.clearTimeout, now: () => timers.now,
+  });
+  touch('touchstart', 117, 140);
+  timers.advance(450);
+  touch('touchmove', 128, 173);
+  touch('touchend', 128, 173);
+  touch('touchstart', 80, 80);
+  touch('touchmove', 83, 96);
+  touch('touchmove', 88, 167);
+  touch('touchend', 80, 80);
+  touch('touchstart', 80, 80);
+  touch('touchend', 81, 83);
+  assert.deepEqual(events, [['enter', 140, 117], ['extend', 128, 173],
+    ['scroll', 16, 83, 96], ['scroll', 71, 88, 167], ['exit']]);
+  dispose();
+});
 
 test('xterm defaults to tmux-owned scrollback, and only the fallback shows a composer', () => {
   const doc = createFakeDocument();

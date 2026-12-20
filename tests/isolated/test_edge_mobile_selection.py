@@ -5,10 +5,13 @@ API, and drive the UI with trusted touch input. Clipboard writes stay in memory.
 """
 from __future__ import annotations
 
+from base64 import b64decode
 from contextlib import contextmanager
 import json
+import re
 import shlex
 import sys
+import time
 from urllib.parse import urlsplit
 
 from _edge_harness import expect_terminal_connected
@@ -430,5 +433,239 @@ def test_edge_mobile_selection_repaints_and_floats_without_a_visible_keybar(edge
             expect(page.locator(f"{_HANDLE}, {_BAR}")).to_have_count(0)
             page.evaluate("() => document.querySelector('#keybar-host').style.removeProperty('display')")
             _inactive(page)
+        finally:
+            cdp.detach()
+
+
+_NATIVE_CLIPBOARD_PROBE = r"""(() => {
+    const clipboard = window.__edgeClipboard = {text: '', writes: []};
+    const writeText = async text => {
+        clipboard.text = String(text);
+        clipboard.writes.push(clipboard.text);
+    };
+    Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: {
+            readText: async () => clipboard.text,
+            writeText,
+            async write([item]) {
+                const blob = await item.getType('text/plain');
+                await writeText(await blob.text());
+            },
+        },
+    });
+})();"""
+_SGR_MOUSE = re.compile(r"\x1b\[<(\d+);(\d+);(\d+)([Mm])")
+_OSC52 = re.compile(r"\x1b\]52;[^;\x1b\x07]*;([A-Za-z0-9+/=]+)(?:\x07|\x1b\\)")
+
+
+def _wait_native(read, ready, description, *, timeout=6):
+    deadline = time.monotonic() + timeout
+    while True:
+        value = read()
+        if ready(value):
+            return value
+        assert time.monotonic() < deadline, f"{description}: last observed {value!r}"
+        time.sleep(0.05)
+
+
+def _native_stream(ws, page, start, direction, message):
+    return "".join(value[1] for frame in ws.frames(page)[start:]
+                   if frame["direction"] == direction and urlsplit(frame["url"]).path == "/ws/sys"
+                   if (value := json.loads(frame["data"]))[0] == message)
+
+
+def _native_mouse(ws, page, start, grid, pane_rows):
+    events = [(int(code), int(col), int(row), kind) for code, col, row, kind in
+              _SGR_MOUSE.findall(_native_stream(ws, page, start, "sent", "stdin"))]
+    assert all(1 <= col <= grid[1] and 1 <= row <= pane_rows for _, col, row, _ in events), events
+    return events
+
+
+def _native_handles(page, grid, pane_rows, *, scrolled=False):
+    from playwright.sync_api import expect
+
+    expect(page.locator(f"{_HOST} {_BAR}")).to_be_visible()
+    expect(page.locator(_KEYS)).to_be_hidden()
+    start = expect(page.locator(".ws-sel-a"))
+    if scrolled:
+        start.to_be_hidden()
+    else:
+        start.to_be_visible()
+    expect(page.locator(".ws-sel-b")).to_be_visible()
+    page.evaluate("async () => { for (let i = 0; i < 3; i++) await new Promise(requestAnimationFrame); }")
+    assert page.evaluate(_GRID, "sys") == grid, "native selection moved or resized the terminal"
+    layout = page.evaluate(_LAYOUT, "sys")
+    assert layout["bar"]["top"] == layout["host"]["top"] >= layout["screen"]["bottom"], layout
+    for role in ("b",) if scrolled else ("a", "b"):
+        r = layout[role]
+        assert r["width"] >= 44 and r["height"] >= 44 and all(r["hits"]), (role, layout)
+        assert 24 <= r["left"] < r["right"] <= layout["width"] - 24, (role, layout)
+        assert max(layout["header"]["bottom"], layout["stage"]["top"]) <= r["top"], (role, layout)
+        pane_bottom = grid[3] + grid[5] * pane_rows / grid[0]
+        assert r["bottom"] <= min(pane_bottom + 0.5, layout["host"]["top"], layout["stage"]["bottom"]), (role, layout)
+    return layout
+
+
+def test_edge_mobile_native_sgr_multiscreen_tmux_copy_and_cancel(edge_workspace):
+    with edge_workspace(use_tmux=True) as ws:
+        page = ws.open_mobile_page(viewport=_PHONE, path=None)
+        page.add_init_script(_TERMINAL_PROBE)
+        page.add_init_script(_NATIVE_CLIPBOARD_PROBE)
+        page.goto(ws.url, wait_until="domcontentloaded")
+        expect_terminal_connected(page)
+        assert page.evaluate("[innerWidth, innerHeight, matchMedia('(pointer: coarse)').matches]") == [*_PHONE, True]
+        page.locator("#sys-shell-toggle").tap()
+        page.locator(f"{_SYS} .xterm-screen").wait_for(state="visible")
+        page.wait_for_function("() => __suiteTerms.sys?.modes.mouseTrackingMode === 'drag'", timeout=12_000)
+        page.evaluate("() => document.fonts.ready.then(() => undefined)")
+
+        def tmux(*args):
+            return ws.tmux(*args).stdout.strip()
+
+        pane = tmux("display-message", "-t", "=shell:", "-p", "#{pane_id}")
+        assert pane.startswith("%"), pane
+
+        def pane_value(fmt):
+            return tmux("display-message", "-t", pane, "-p", fmt)
+
+        _wait_native(lambda: tmux("show-options", "-sqv", "@cs_web_selection_protocol"),
+                     lambda value: value == "2", "native shell selection fragment not loaded")
+        client = tmux("list-clients", "-t", "=shell", "-F", "#{client_tty} #{client_pid}")
+        assert client and client == tmux("show-options", "-sqv", "@cs_web_split")
+        assert pane_value("#{config_files}") == str(ws.root / "tmux.conf")
+        assert tmux("show-options", "-Av", "-t", "=shell:", "mouse") == "on"
+        assert tmux("show-options", "-sv", "set-clipboard") == "on"
+        assert tmux("show-options", "-Av", "-t", "=shell:", "history-limit") == "100000"
+        status_rows = int(tmux("show-options", "-v", "-t", "=shell:", "status"))
+        assert status_rows == 2
+        grid = page.evaluate(_GRID, "sys")
+        rows, cols, *_ = grid
+        pane_rows = rows - status_rows
+        _wait_native(lambda: pane_value("#{pane_height}x#{pane_width}"),
+                     lambda size: size == f"{pane_rows}x{cols}", "tmux did not adopt the mobile xterm dimensions")
+
+        # Each numbered line is >60 columns, exactly two visual rows, without splitting a CJK cell.
+        width = max(61, cols + 22)  # Leave the end token visibly intact on the second row.
+        assert width <= 2 * cols, grid
+        wrapped = []
+        for i in range(45):
+            prefix, suffix = f"LINE-{i:02d}: 测试中文 ", f" LongToken_{i:02d}_END"
+            filler = "abcdefghijklmnopqrstuvwxyz0123456789"
+            columns = width - len(prefix) - len("测试中文") - len(suffix)
+            wrapped.append(prefix + (filler * (columns // len(filler) + 1))[:columns] + suffix)
+        # A tall phone may display over half the 90 wrapped rows at once. Pad
+        # with older context so the last 45 logical lines remain the wrap oracle.
+        history = [f"HISTORY-{i:03d}" for i in range(3 * pane_rows)] + wrapped
+        fixture = ws.state / "native-selection.txt"
+        fixture.write_text("\n".join(history) + "\n", encoding="utf-8")
+        ws.tmux("send-keys", "-t", pane, "-l", f"/bin/cat {shlex.quote(str(fixture))}")
+        ws.tmux("send-keys", "-t", pane, "Enter")
+        page.wait_for_function("() => __suiteScreen('sys').includes('LongToken_44_END')")
+        assert int(pane_value("#{history_size}")) > 3 * pane_rows
+        captured = ws.tmux("capture-pane", "-p", "-J", "-S", "-", "-t", pane).stdout.splitlines()
+        assert [line for line in captured if line.startswith("LINE-")] == wrapped, (
+            "tmux did not seed the expected wrapped logical lines"
+        )
+        page.locator(f"{_SYS} .xterm-helper-textarea").focus()
+        assert _writes(page) == []
+
+        def active_at(mark, writes=()):
+            events = _native_mouse(ws, page, mark, grid, pane_rows)
+            assert [kind for code, _, _, kind in events if code == 0] == ["M"], events
+            assert any(code == 32 and kind == "M" for code, _, _, kind in events), events
+            assert _writes(page) == list(writes), "native drag overwrote the clipboard"
+            return events
+
+        def shell_after(action):
+            _inactive(page, grid, "sys")
+            _wait_native(lambda: pane_value("#{pane_in_mode}"), lambda mode: mode == "0",
+                         f"{action} left tmux in copy-mode")
+            # The typed command echo cannot be mistaken for the actual output.
+            page.keyboard.type(f"echo 'AFTER_'{action}_OK")
+            page.keyboard.press("Enter")
+            token = f"AFTER_{action}_OK"
+            page.wait_for_function(r"token => __suiteScreen('sys').split('\n').includes(token)", arg=token)
+
+        cdp = page.context.new_cdp_session(page)
+        try:
+            mark = len(ws.frames(page))
+            _long_press(page, cdp, grid, pane_rows - 2, "sys")
+            _native_handles(page, grid, pane_rows)
+            _wait_native(lambda: pane_value("#{pane_mode}|#{selection_present}"),
+                         lambda state: state == "copy-mode|1", "long-press did not select inside tmux")
+            active_at(mark)
+
+            def scroll_position():
+                return int(pane_value("#{scroll_position}") or 0)
+
+            # A downward finger drag reveals older history. Start on the body,
+            # away from the two handles, and measure tmux's real visual-row offset.
+            start_scroll = scroll_position()
+            for _ in range(8):
+                before = scroll_position()
+                start_row, end_row = pane_rows // 8, 2 * pane_rows // 3
+                for col in (cols // 4, cols // 2, 3 * cols // 4):
+                    point = _cell(grid, start_row, col)
+                    if page.evaluate("([x, y]) => !!document.elementFromPoint(x, y)?.closest("
+                                     "'#terminal-sys-viewport')", point):
+                        break
+                else:
+                    raise AssertionError("no terminal-body swipe start outside selection controls")
+                x, y = point
+                end_y = _cell(grid, end_row, 0)[1]
+                with _finger(cdp, point) as move:
+                    for step in range(1, 13):
+                        move(x, y + (end_y - y) * step / 12)
+                scrolled = _wait_native(scroll_position, lambda offset: offset > before,
+                                        "trusted body swipe did not scroll tmux history")
+                if scrolled - start_scroll > 2.25 * pane_rows:
+                    break
+            assert scrolled - start_scroll > 1.5 * pane_rows, (start_scroll, scrolled, pane_rows)
+            _native_handles(page, grid, pane_rows, scrolled=True)
+            events = active_at(mark)
+            wheel = next((i for i, (code, _, _, _) in enumerate(events) if code == 64), None)
+            assert wheel is not None and any(code == 32 for code, _, _, _ in events[wheel + 1:]), events
+
+            _action(page, "copy").tap()
+            page.wait_for_function("() => __edgeClipboard.writes.length > 0")
+            copied, = _writes(page)
+            events = _native_mouse(ws, page, mark, grid, pane_rows)
+            assert [kind for code, _, _, kind in events if code == 0] == ["M", "m"], events
+            output = _native_stream(ws, page, mark, "received", "stdout")
+            assert "\x1bPtmux;" not in output, "tmux OSC 52 must not be wrapped in passthrough"
+            assert [b64decode(encoded, validate=True).decode("utf-8") for encoded in _OSC52.findall(output)] == [copied]
+            copied_lines = copied.splitlines()
+            assert len(copied_lines) > pane_rows, copied_lines
+            # All interior lines, in order, must match the logical input. In
+            # particular, a fake newline at any soft wrap breaks the equality.
+            middle = copied_lines[1:-1]
+            first = history.index(middle[0])
+            assert middle == history[first:first + len(middle)], middle
+            assert 2 * sum(line in wrapped for line in middle) > pane_rows, middle
+            shell_after("COPY")
+
+            mark = len(ws.frames(page))
+            _long_press(page, cdp, grid, pane_rows // 2, "sys")
+            b = _native_handles(page, grid, pane_rows)["b"]
+            x, y = (b["left"] + b["right"]) / 2, (b["top"] + b["bottom"]) / 2
+            _wait_native(lambda: pane_value("#{pane_mode}|#{selection_present}"),
+                         lambda state: state == "copy-mode|1", "Cancel precondition: no native selection")
+            before_drag = active_at(mark, (copied,))
+            with _finger(cdp, (x, y)) as move:
+                move(x + (70 if x < _PHONE[0] / 2 else -70), y)
+            after_drag = active_at(mark, (copied,))
+            assert any(code == 32 for code, _, _, _ in after_drag[len(before_drag):]), (
+                "dragging the end handle emitted no SGR motion", after_drag
+            )
+            assert pane_value("#{pane_mode}|#{selection_present}") == "copy-mode|1"
+            _action(page, "cancel").tap()
+            shell_after("CANCEL")
+            events = _native_mouse(ws, page, mark, grid, pane_rows)
+            assert [kind for code, _, _, kind in events if code == 0] == ["M", "m"], events
+            # Give any late OSC 52 generated by the release time to reach the
+            # clipboard probe, even after the Cancel UI is gone and typing works.
+            page.wait_for_timeout(300)
+            assert _writes(page) == [copied], "Cancel overwrote the clipboard"
         finally:
             cdp.detach()

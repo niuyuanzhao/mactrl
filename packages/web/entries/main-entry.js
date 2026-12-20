@@ -1147,8 +1147,12 @@ export async function createWorkspaceShell({
     const sock = activeSockets.get(channel);
     if (!sock || typeof sock.send !== 'function') return false;
     if (sock.readyState !== undefined && sock.readyState !== 1) return false;
-    sock.send(payload);
-    return true;
+    try {
+      sock.send(payload);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   function renderStatusBadge() {
@@ -1781,6 +1785,8 @@ export async function createWorkspaceShell({
         alert: entry.bell === true || entry.bell === 1 || entry.alert === true,
       });
     }
+    // The window feed confirms the tmux client when capabilities omit the feature flag.
+    if (mapped.length > 0) tmuxEnabled = true;
     windowStrip.setItems(mapped);
     const nonLaunchers = mapped.filter((w) => !w.launcher);
     const openKey = nonLaunchers.map((w) => w.index).join(',');
@@ -1814,6 +1820,7 @@ export async function createWorkspaceShell({
   let lastTmuxActiveKey = '';
   let lastTmuxOpenKey = '';
   let lastTmuxBellKey = '';
+  let tmuxEnabled = false;
   let tmuxPoller = null;
   let stripTouch = null;
   let suppressStripClick = 0;
@@ -1946,7 +1953,8 @@ export async function createWorkspaceShell({
       if (mainTermView) mainTermView.writeOutput(chunk);
       else if (mainOutput && typeof chunk === 'string') mainOutput.textContent += chunk;
     },
-    onStateChange: () => {
+    onStateChange: (state) => {
+      terminalControls.sessionStateChanged('main', state);
       renderStatusBadge();
     },
   });
@@ -1983,6 +1991,7 @@ export async function createWorkspaceShell({
     },
     onStateChange: (next) => {
       const state = next ?? sysTerminal.state;
+      terminalControls.sessionStateChanged('sys', state);
       sysTermView?.render?.(state);
       if (sysResetting) return;
       if (state.status === 'connecting') {
@@ -2051,6 +2060,7 @@ export async function createWorkspaceShell({
     onAskSelection: askFromTerminalSelection,
     canAskSelection: () => canDeliverToExplainer(),
     onDismissSelection: dismissTerminalAsk,
+    getStatusRows: () => (tmuxEnabled ? 2 : 0),
     notify: (msg) => showToast(msg),
     isDetachedSurface,
   });
@@ -2232,30 +2242,36 @@ export async function createWorkspaceShell({
 
   async function askFromTerminalSelection(channel = terminalControls.target) {
     if (disposed || (channel !== 'main' && channel !== 'sys')) return false;
+    const selection = terminalControls.selection;
+    const native = selection?.mode === 'native' && selection.isSelecting(channel);
     const term = (channel === 'sys' ? sysTermView : mainTermView)?.xterm;
     const copied = lastTerminalCopy.get(channel);
-    const hasActiveSel = Boolean(term?.hasSelection?.());
-    const current = hasActiveSel ? String(term.getSelection() || '').trim() : '';
-    const selected = hasActiveSel
-      ? current
-      : (copied && Date.now() - copied.at <= COPY_FRESH_MS ? copied.text.trim() : '');
-    if (!selected) {
-      showToast(TERMINAL_ASK.empty);
-      return false;
-    }
-    if (!canDeliverToExplainer()) {
-      showToast(TERMINAL_ASK.unavailable);
-      return false;
-    }
-    let sid = '';
     const startEpoch = mainWindowEpoch;
     const startAskEpoch = terminalAskEpoch;
     const startPane = mobilePane;
+    const stale = () => disposed || startEpoch !== mainWindowEpoch || startAskEpoch !== terminalAskEpoch
+      || (narrow?.matches && mobilePane !== startPane);
     try {
+      if (native && !canDeliverToExplainer()) {
+        showToast(TERMINAL_ASK.unavailable);
+        return false;
+      }
+      const selected = native ? await selection.commitForText(channel)
+        : term?.hasSelection?.() ? String(term.getSelection() || '').trim()
+          : (copied && Date.now() - copied.at <= COPY_FRESH_MS ? copied.text.trim() : '');
+      if (stale()) return false;
+      if (!selected.trim()) {
+        showToast(TERMINAL_ASK.empty);
+        return false;
+      }
+      if (!canDeliverToExplainer()) {
+        showToast(TERMINAL_ASK.unavailable);
+        return false;
+      }
+      let sid = '';
       if (channel === 'main') {
         const res = await api.postJson('/api/term/math', {});
-        if (disposed || startEpoch !== mainWindowEpoch || startAskEpoch !== terminalAskEpoch
-            || (narrow?.matches && mobilePane !== startPane)) return false;
+        if (stale()) return false;
         if (res?.ok && typeof res.data?.sid === 'string') sid = res.data.sid;
       }
       if (disposed) return false;
@@ -2302,7 +2318,11 @@ export async function createWorkspaceShell({
       onSendResize: ({ rows, cols }) => sendTerminalFrame('sys', encodeResize(rows, cols)),
       keyHandler: terminalControls.keyHandlerFor('sys'),
       osc52Clipboard,
-      onOsc52Copy: (text) => { lastTerminalCopy.set('sys', { text, at: Date.now() }); },
+      onOsc52Copy: (text) => {
+        if (terminalControls.selection?.handleOsc52('sys', text) === true) return true;
+        lastTerminalCopy.set('sys', { text, at: Date.now() });
+        return false;
+      },
       linkAttacher: isDetachedSurface ? null : makeLinkAttacher(),
       wheelHandler: terminalControls.wheelHandlerFor('sys'),
       transformInput: terminalControls.transformInput,
@@ -2331,7 +2351,11 @@ export async function createWorkspaceShell({
         onSendResize: ({ rows, cols }) => sendTerminalFrame('main', encodeResize(rows, cols)),
         keyHandler: terminalControls.keyHandlerFor('main'),
         osc52Clipboard,
-        onOsc52Copy: (text) => { lastTerminalCopy.set('main', { text, at: Date.now() }); },
+        onOsc52Copy: (text) => {
+          if (terminalControls.selection?.handleOsc52('main', text) === true) return true;
+          lastTerminalCopy.set('main', { text, at: Date.now() });
+          return false;
+        },
         linkAttacher: isDetachedSurface ? null : makeLinkAttacher(),
         wheelHandler: terminalControls.wheelHandlerFor('main'),
         transformInput: terminalControls.transformInput,
@@ -3643,6 +3667,8 @@ export async function createWorkspaceShell({
       const capRes = await api.getJson('/api/capabilities', { cache: 'no-store' });
       resolvedCapabilities = capRes.ok && capRes.data && typeof capRes.data === 'object' ? capRes.data : { bundles: [] };
     }
+    const tmuxCapability = resolvedCapabilities?.tmux ?? resolvedCapabilities?.modules?.tmux;
+    tmuxEnabled = tmuxCapability === true;
     hydrateUiPrefs(resolvedCapabilities?.ui_prefs, resolvedCapabilities?.ui_prefs_rev, resolvedCapabilities?.ui_prefs_file);
     documentsBundleEnabled = Array.isArray(resolvedCapabilities?.bundles) && resolvedCapabilities.bundles.includes('documents');
     wireShellLayout();
@@ -3671,8 +3697,7 @@ export async function createWorkspaceShell({
       // non-terminal pane must not evict an active desktop terminal lease.
       if (isVisible()) mainTerminal.connect({ passive: shouldConnectMainPassive() });
       renderStatusBadge();
-      const tmuxDisabled = resolvedCapabilities?.tmux === false || resolvedCapabilities?.modules?.tmux === false;
-      if (!tmuxDisabled && (canMountInto(query('winstrip'), doc) || canMountInto(query('winstrip-menu'), doc))) {
+      if (tmuxCapability !== false && (canMountInto(query('winstrip'), doc) || canMountInto(query('winstrip-menu'), doc))) {
         tmuxPoller = createTmuxPoller({
           fetchWindows: () => api.getJson('/api/tmux/windows', { cache: 'no-store' }),
           onList: (list) => applyTmuxWindowList(list),

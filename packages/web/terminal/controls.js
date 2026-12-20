@@ -30,6 +30,7 @@ export function createTerminalControls({
   onAskSelection = null,
   canAskSelection = null,
   onDismissSelection = null,
+  getStatusRows = () => 0,
   notify = () => {},
   isDetachedSurface = false,
 } = {}) {
@@ -67,6 +68,9 @@ export function createTerminalControls({
     getTerminal: (ch) => getView(ch)?.xterm ?? null,
     getHost: (ch) => viewports.get(ch) ?? null,
     getActionBarHost: () => keybarHost,
+    sendInput: sendStdinTo,
+    releaseSelection: releaseSysSelection,
+    getStatusRows,
     onAsk: onAskSelection,
     canAsk: canAskSelection,
     onRestoreFocus: (ch) => {
@@ -121,10 +125,12 @@ export function createTerminalControls({
 
   function setTarget(channel, { collapsing = false } = {}) {
     const next = channel === 'sys' && isSysOpen() && sessions.sys ? 'sys' : 'main';
-    if (next === 'main' && (activeTarget === 'sys' || collapsing)) releaseSysSelection();
+    const exiting = selection?.active && (collapsing || selection.target !== next);
+    const releasesSys = exiting && selection.target === 'sys' && selection.mode === 'native';
+    if (exiting) selection.exit();
+    if (!releasesSys && next === 'main' && (activeTarget === 'sys' || collapsing)) releaseSysSelection();
     if (next !== activeTarget || collapsing) onDismissSelection?.();
     activeTarget = next;
-    if (selection?.active && (collapsing || selection.target !== next)) selection.exit();
   }
 
   function attachViewport(channel, el, focusRegion = el) {
@@ -143,7 +149,7 @@ export function createTerminalControls({
     if (channel === 'sys') {
       const desktopPointer = win?.matchMedia?.('(hover: hover) and (pointer: fine)');
       const releaseDesktopSelection = () => {
-        if (desktopPointer?.matches && target() === 'sys') releaseSysSelection();
+        if (desktopPointer?.matches && target() === 'sys' && selection?.mode !== 'native') releaseSysSelection();
       };
       const onPointerCancel = (event) => {
         if (event.pointerType === 'mouse' || event.pointerType === 'pen') releaseDesktopSelection();
@@ -172,15 +178,16 @@ export function createTerminalControls({
     offs.push(attachTouchScroll(el, scrollerFor(channel), {
       onTap: focusTerminal,
       isSelecting: () => Boolean(selection?.isSelecting(channel)),
-      onEnterSelect: selection ? (clientY) => (
+      onEnterSelect: selection ? (clientY, clientX) => (
         channel === target()
         && !windowBlurred
         && doc.visibilityState !== 'hidden'
         && !doc.activeElement?.closest?.('dialog, [role="dialog"]')
         && !doc.querySelector?.('dialog[open], [role="dialog"]:not([hidden])')
-        && selection.enter(clientY, channel)
+        && selection.enter(clientY, channel, clientX)
       ) : null,
       onExtendSelect: selection ? (x, y) => selection.extendTo(x, y, channel) : null,
+      onScrollSelect: selection ? (dy, x, y) => selection.scrollBy(dy, x, y, channel) : null,
       onExitSelect: selection ? () => selection.exit(channel) : null,
     }));
   }
@@ -271,6 +278,14 @@ export function createTerminalControls({
     selection,
     get target() { return target(); },
     setTarget,
+    sessionStateChanged(channel, state) {
+      if (state?.status === 'open') {
+        selection?.resumeRelease(channel);
+        return;
+      }
+      if (selection?.mode === 'native' && selection.exit(channel)) onDismissSelection?.();
+      if (state?.termEvicted || state?.ptyDead || state?.authExpired) selection?.forgetRelease(channel);
+    },
     transformInput: (data) => modifiers.transformInput(data),
     keyHandlerFor,
     wheelHandlerFor,

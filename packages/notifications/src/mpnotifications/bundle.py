@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict
 import ipaddress
@@ -10,8 +11,8 @@ import logging
 import os
 from pathlib import Path
 import re
-import asyncio
 import ssl
+import stat
 import sys
 import threading
 import time
@@ -22,17 +23,18 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from tornado import httputil, web
 
 from mpcore.credentials import CredentialBroker, SecretRef
-from mpcore.fs import resolve_within_root
+from mpcore.fs import _lock_path_for, file_lock, resolve_within_root, sha256_hex, write_file_locked
 from mpcore.http_guard import EgressPolicy, ResolverFn, check_fetch_metadata, is_loopback_host_header
 from mpcore.watch import WatchEvent, WatchHub
 from mpnotifications.desktop import DEFAULT_NOTIFIER, DEFAULT_PS, DesktopNotifier, PresenceFn, Runner
 from mpnotifications.messages import NotificationMessages, load_notification_messages
-from mpnotifications.notice import BellNoticeComposer, gateway_summarizer
+from mpnotifications.notice import DEFAULT_SUMMARY_TIMEOUT_S, BellNoticeComposer, compose_notice, gateway_summarizer
 from mpnotifications.router import (
     DEFAULT_EGRESS_POLICY,
     DeliveryReceipt,
     NotificationRouter,
     PushSender,
+    endpoint_host,
     subscription_client_id,
 )
 from mpnotifications.webpush import DEFAULT_TTL_SECONDS, WebPushSender, generate_vapid_key_file, load_vapid_key
@@ -47,6 +49,12 @@ BELL_DEBOUNCE_S = 20.0
 ASK_YIELD_S = 15.0
 PRECOMPACT_TTL_S = 900.0
 _MAX_BUCKETS = 256
+_LEDGER_MAX_BYTES = 512 * 1024
+_PUSH_RESPONSE_WAIT_S = 3.0
+_BELL_FIELDS = ("w", "p", "s", "wid", "pid")
+_UUID_RE = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE)
+_NOTIFICATION_ID_RE = re.compile(r"[0-9a-f]{32}")
+_SUB_ID_RE = re.compile(r"sub-[0-9a-f]{16}")
 _MAX_PRECOMPACT = 64
 _BELL_BUCKET = "bell"
 _ASK_BUCKET = "ask"
@@ -81,7 +89,7 @@ class _SummarySettings(BaseModel):
     url: str = DEFAULT_SUMMARY_URL
     model: str = DEFAULT_SUMMARY_MODEL
     client_label: str = "workspace"
-    timeout_s: float = Field(default=12.0, gt=0, le=60)
+    timeout_s: float = Field(default=DEFAULT_SUMMARY_TIMEOUT_S, gt=0, le=60)
 
 
 class _DesktopSettings(BaseModel):
@@ -148,25 +156,67 @@ def _default_sessions_root() -> Path:
 
 def push_result(receipt: DeliveryReceipt) -> dict[str, Any]:
     """Map a DeliveryReceipt to the legacy push response: ok means at least one push service accepted it."""
-    if receipt.status == "no_targets":
-        return {"ok": False, "sent": 0, "total": 0, "detail": "no subscriptions", "status": receipt.status}
-    sent = sum(1 for target in receipt.targets if target.status == "accepted")
+    total = len(receipt.targets)
+    sent = sum(_push_accepted(target.http_status) for target in receipt.targets)
+    failed = total - sent
     out: dict[str, Any] = {
         "ok": sent > 0,
         "sent": sent,
-        "total": len(receipt.targets),
+        "failed": failed,
+        "total": total,
+        "all_ok": total > 0 and failed == 0,
+        "partial": sent > 0 and failed > 0,
         "status": receipt.status,
         "notification_id": receipt.notification_id,
         "targets": [asdict(target) for target in receipt.targets],
     }
-    errors = [
-        f"{target.http_status if target.http_status is not None else target.status}:{target.detail[:60]}"
-        for target in receipt.targets
-        if target.status != "accepted"
-    ]
-    if errors:
-        out["errors"] = errors[:5]
+    if receipt.status == "no_targets":
+        out["detail"] = "no subscriptions"
+    if failed:
+        out["errors"] = [
+            f"{target.http_status if target.http_status is not None else target.status}:{target.detail[:60]}"
+            for target in receipt.targets if not _push_accepted(target.http_status)
+        ][:5]
     return out
+
+
+def _push_accepted(status: int | None) -> bool:
+    return status is not None and 200 <= status < 300
+
+
+def _trace_identity(*fields: str) -> str:
+    return sha256_hex(json.dumps(fields, separators=(",", ":")).encode())[:16]
+
+
+def _masked_client(client_id: str) -> str:
+    return client_id if _SUB_ID_RE.fullmatch(client_id) else f"client-{_trace_identity(client_id)}"
+
+
+def _append_push_event(path: Path, event: dict[str, Any]) -> None:
+    """Append a redacted record under the shared atomic writer lock; discard the oldest half on overflow."""
+    line = (json.dumps({"ts": time.time(), **event}, separators=(",", ":")) + "\n").encode()
+    if len(line) > _LEDGER_MAX_BYTES // 2:
+        _LOG.warning("Push ledger record exceeds the size limit id=%s.", event["notification_id"])
+        return
+    try:
+        with file_lock(_lock_path_for(path)):
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            except FileNotFoundError:
+                prior = b""
+            else:
+                with os.fdopen(fd, "rb") as current:
+                    info = os.fstat(current.fileno())
+                    if not stat.S_ISREG(info.st_mode):
+                        raise ValueError("Push ledger is not a regular file.")
+                    if info.st_size + len(line) > _LEDGER_MAX_BYTES:
+                        current.seek(max(0, info.st_size - _LEDGER_MAX_BYTES // 2))
+                        if current.tell():
+                            current.readline()
+                    prior = current.read(_LEDGER_MAX_BYTES - len(line))
+            write_file_locked(path, prior + line, file_mode=0o600, already_locked=True)
+    except (OSError, ValueError) as exc:
+        _LOG.warning("Push ledger unavailable id=%s (%s).", event["notification_id"], type(exc).__name__)
 
 
 def _has_forbidden_hook_header(headers: Any) -> bool:
@@ -196,14 +246,14 @@ def _parse_bell_body(body: bytes, headers: Any) -> dict[str, Any]:
             return {}
         return {
             key: values[-1].decode("utf-8", errors="replace")
-            for key in ("w", "p", "s")
+            for key in _BELL_FIELDS
             if (values := fields.get(key))
         }
     try:
         parsed = json.loads(body)
     except ValueError:
         return {}
-    return parsed if isinstance(parsed, dict) else {}
+    return {key: parsed[key] for key in _BELL_FIELDS if key in parsed} if isinstance(parsed, dict) else {}
 
 
 def _valid_push_key(value: Any) -> bool:
@@ -356,6 +406,7 @@ class _ParitySubRequest(BaseModel):
     remove: bool = False
     scope: str = DEFAULT_PUSH_SCOPE
     client_id: str | None = None
+    previous_endpoint: str | None = None
 
 
 class _AckRequest(BaseModel):
@@ -373,6 +424,8 @@ class _LegacyAckRequest(BaseModel):
     id: str | int | None = None
     shown: bool = True
     err: str | None = None
+    endpoint: str | None = None
+    client_id: str | None = None
 
 
 class _DispatchRequest(BaseModel):
@@ -391,46 +444,77 @@ class _TestPushRequest(BaseModel):
     title: str | None = None
     body: str | None = None
     mode: Literal["push", "live", "all"] = "push"
+    client_id: str | None = None
+    client_ids: list[str] | None = None
+    endpoint: str | None = None
 
 
 class _PushHookState:
-    """In-memory debounce, permission-prompt yield, and PreCompact trigger correlation."""
+    """Separate in-flight admission from marks backed by an actual channel handoff."""
 
     def __init__(self, *, clock: Callable[[], float] = time.time) -> None:
         self._clock = clock
         self._lock = threading.Lock()
-        self._last_bell: dict[tuple[str, str], float] = {}
+        self._last_bell: dict[tuple[str, str, str, str], float] = {}
+        self._inflight: set[tuple[str, str, str, str]] = set()
         self._precompact: dict[str, tuple[float, str]] = {}
-        self._seq = 0
 
-    def next_event_key(self, prefix: str, bucket_key: str) -> str:
-        with self._lock:
-            self._seq += 1
-            return f"{prefix}:{bucket_key}:{self._seq}"
+    @staticmethod
+    def _matches(key: tuple[str, str, str, str], other: tuple[str, str, str, str]) -> bool:
+        if key[:2] != other[:2]:
+            return False
+        sid, wid = key[2:]
+        other_sid, other_wid = other[2:]
+        if (sid and other_sid and sid != other_sid) or (wid and other_wid and wid != other_wid):
+            return False
+        # A fully anonymous event retains the legacy project bucket. Otherwise
+        # require a shared identity rather than guessing across different ID types.
+        return bool(not (sid or wid) or not (other_sid or other_wid)
+                    or (sid and sid == other_sid) or (wid and wid == other_wid))
 
-    def should_yield_bell_to_ask(self, base_key: str) -> bool:
+    def _recent(self, key: tuple[str, str, str, str], ttl: float) -> bool:
         now = self._clock()
+        return any(now - ts < ttl and self._matches(key, other) for other, ts in self._last_bell.items())
+
+    def should_yield_bell_to_ask(self, base_key: str, *, sid: str = "", wid: str = "") -> bool:
+        """Check the applicable permission-prompt bucket without changing admission state."""
         with self._lock:
-            last_ask = self._last_bell.get((base_key, _ASK_BUCKET))
-            return last_ask is not None and (now - last_ask) < ASK_YIELD_S
+            return self._recent((base_key, _ASK_BUCKET, sid, wid), ASK_YIELD_S)
+
+    def reserve(self, key: tuple[str, str, str, str]) -> str | None:
+        """Return the skip reason, or reserve this dispatch before the first await."""
+        base_key, bucket, sid, wid = key
+        with self._lock:
+            if bucket == _BELL_BUCKET and self._recent((base_key, _ASK_BUCKET, sid, wid), ASK_YIELD_S):
+                return "same-event"
+            return "debounced" if self._reserve_debounce_locked(key) else None
+
+    def _reserve_debounce_locked(self, key: tuple[str, str, str, str]) -> bool:
+        if self._recent(key, BELL_DEBOUNCE_S) or any(self._matches(key, other) for other in self._inflight):
+            return True
+        self._inflight.add(key)
+        return False
+
+    def finish(self, key: tuple[str, str, str, str], delivered: bool) -> None:
+        with self._lock:
+            self._inflight.discard(key)
+            if not delivered:
+                return
+            now = self._clock()
+            if len(self._last_bell) >= _MAX_BUCKETS:
+                self._last_bell = {k: ts for k, ts in self._last_bell.items() if now - ts < BELL_DEBOUNCE_S}
+                if len(self._last_bell) >= _MAX_BUCKETS:
+                    del self._last_bell[min(self._last_bell, key=self._last_bell.__getitem__)]
+            self._last_bell[key] = now
 
     def check_and_mark_debounce(self, base_key: str, bucket: str = _BELL_BUCKET) -> bool:
-        """Return True when (base_key, bucket) fired within BELL_DEBOUNCE_S; otherwise record now."""
-        bucket_key = (base_key, bucket or _BELL_BUCKET)
-        now = self._clock()
+        """Check and commit a legacy project bucket without requiring a channel handoff."""
+        key = (base_key, bucket or _BELL_BUCKET, "", "")
         with self._lock:
-            prev = self._last_bell.get(bucket_key)
-            if prev is not None and (now - prev) < BELL_DEBOUNCE_S:
+            if self._reserve_debounce_locked(key):
                 return True
-            if len(self._last_bell) >= _MAX_BUCKETS:
-                cutoff = now - BELL_DEBOUNCE_S
-                for key in [k for k, ts in self._last_bell.items() if ts <= cutoff]:
-                    del self._last_bell[key]
-                if len(self._last_bell) >= _MAX_BUCKETS:
-                    oldest = min(self._last_bell, key=lambda k: self._last_bell[k])
-                    del self._last_bell[oldest]
-            self._last_bell[bucket_key] = now
-            return False
+        self.finish(key, True)
+        return False
 
     def note_precompact(self, transcript_key: str, trigger: str) -> None:
         now = self._clock()
@@ -442,10 +526,10 @@ class _PushHookState:
                 del self._precompact[oldest]
             self._precompact[transcript_key] = (now, trigger)
 
-    def is_auto_precompact(self, transcript_key: str) -> bool:
+    def consume_auto_precompact(self, transcript_key: str) -> bool:
         now = self._clock()
         with self._lock:
-            rec = self._precompact.get(transcript_key)
+            rec = self._precompact.pop(transcript_key, None)
             if rec is None or (now - rec[0]) > PRECOMPACT_TTL_S:
                 return False
             return rec[1] == "auto"
@@ -465,12 +549,17 @@ class NotificationsBundle:
         default_scope: str = DEFAULT_PUSH_SCOPE,
         composer: BellNoticeComposer | None = None,
         desktop: DesktopNotifier | None = None,
+        composition_timeout_s: float = DEFAULT_SUMMARY_TIMEOUT_S,
         auto_generate_vapid: bool = False,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self._router = router
         self._desktop = desktop
-        self._desktop_tasks: set[asyncio.Future[Any]] = set()
+        self._desktop_tasks: set[asyncio.Task[bool]] = set()
+        self._push_tasks: set[asyncio.Task[DeliveryReceipt]] = set()
+        self._event_listeners: list[Callable[[], None]] = []
+        self._ledger_path = router._path.parent / "push-events.jsonl"
+        self._composition_timeout_s = composition_timeout_s
         self._service_tasks: set[asyncio.Task[None]] = set()
         self._vapid_public_key = vapid_public_key.strip() if isinstance(vapid_public_key, str) and vapid_public_key.strip() else None
         self._auto_generate_vapid = auto_generate_vapid
@@ -581,6 +670,9 @@ class NotificationsBundle:
             default_scope=settings.scope,
             composer=BellNoticeComposer(roots, messages, summarize, clock=clock),
             desktop=desktop,
+            # Give transcript parsing and HTTP timeout handling a small budget
+            # outside the configured model call timeout.
+            composition_timeout_s=settings.summary.timeout_s + 0.25,
             auto_generate_vapid=settings.auto_generate_vapid,
             clock=clock,
         )
@@ -606,35 +698,119 @@ class NotificationsBundle:
             raise RuntimeError("The desktop banner leg is not configured for this bundle.")
         self._desktop.set_terminal_presence(presence)
 
-    def _spawn_desktop(self, title: str, body: str) -> None:
+    async def _send_desktop(self, desktop: DesktopNotifier, payload: Mapping[str, str]) -> bool:
+        notification_id = payload["id"]
+        delivered = False
+        try:
+            result = await asyncio.to_thread(desktop.dispatch, payload["title"], payload["body"])
+            delivered = bool(result and result.get("delivered"))
+        except Exception as exc:
+            _LOG.warning("Desktop push id=%s failed (%s).", notification_id, type(exc).__name__)
+        _LOG.info("Desktop push event_id=%s notification_id=%s delivered=%s.", payload["event_id"], notification_id, delivered)
+        # The push receipt can complete first; report desktop completion independently.
+        await asyncio.to_thread(_append_push_event, self._ledger_path, {
+            "event_id": payload["event_id"], "notification_id": notification_id, "kind": "desktop",
+            "source": payload["source"], "desktop": "delivered" if delivered else "not_delivered",
+        })
+        return delivered
+
+    def _spawn_desktop(self, payload: Mapping[str, str]) -> asyncio.Task[bool] | None:
         if self._desktop is None or not self._desktop.enabled:
-            return
-        future = asyncio.get_running_loop().run_in_executor(None, self._desktop.dispatch, title, body)
-        self._desktop_tasks.add(future)
-        future.add_done_callback(self._desktop_tasks.discard)
+            return None
+        task = asyncio.create_task(self._send_desktop(self._desktop, payload))
+        self._desktop_tasks.add(task)
+        task.add_done_callback(self._desktop_tasks.discard)
+        return task
 
     def service_alert(self, *, key: str, title: str, body: str, severity: str) -> None:
         """Publish a service notice on the workspace loop, independently of session rings."""
-        loop = asyncio.get_running_loop()
-        event_key = f"svc:{uuid4().hex}"
+        notification_id = uuid4().hex
         payload = {"title": title, "body": body, "tag": f"svc:{key}", "source": "service",
-                   "key": key, "severity": severity}
-        self._publish_notice({**payload, "id": event_key})
-        task = loop.create_task(self._dispatch_service_alert(event_key, payload))
+                   "key": key, "severity": severity, "id": notification_id, "event_id": notification_id}
+        live_sent, desktop = self._publish_notice(payload)
+        task = asyncio.create_task(self._dispatch_service_alert(notification_id, payload, live_sent, desktop))
         self._service_tasks.add(task)
         task.add_done_callback(self._service_tasks.discard)
 
-    async def _dispatch_service_alert(self, event_key: str, payload: Mapping[str, str]) -> None:
+    async def _dispatch_service_alert(
+        self, event_key: str, payload: Mapping[str, str], live_sent: int, desktop: asyncio.Task[bool] | None,
+    ) -> None:
         try:
-            await asyncio.to_thread(self._router.dispatch_all, event_key, payload)
-        except Exception:
-            _LOG.exception("Service alert Web Push failed.")
+            receipts = await asyncio.to_thread(self._router.dispatch_all, event_key, payload, notification_id=payload["id"])
+        except Exception as exc:
+            _LOG.warning("Service alert push event_id=%s notification_id=%s failed (%s).",
+                         event_key, payload["id"], type(exc).__name__)
+            receipts = (DeliveryReceipt("error", payload["id"]),)
+        identity = _trace_identity(payload["key"])
+        for receipt in receipts or (DeliveryReceipt("no_targets", payload["id"]),):
+            await self._record_delivery(payload, identity, receipt, live_sent, desktop)
 
-    def _publish_notice(self, payload: Mapping[str, str]) -> None:
+    def _publish_notice(self, payload: Mapping[str, str]) -> tuple[int, asyncio.Task[bool] | None]:
+        live_sent = self.live_subscriber_count()
         self.publish_live_event(payload)
-        # Skip the local desktop leg when an attached local web client can already show the banner.
-        if self.live_subscriber_count("local") == 0:
-            self._spawn_desktop(payload["title"], payload["body"])
+        # Local SSE already shows a banner; a remote viewer does not replace the desktop leg.
+        desktop = self._spawn_desktop(payload) if self.live_subscriber_count("local") == 0 else None
+        _LOG.info("Push handoff event_id=%s notification_id=%s source=%s live_sent=%d desktop=%s.",
+                  payload["event_id"], payload["id"], payload["source"], live_sent, "scheduled" if desktop else "skipped")
+        return live_sent, desktop
+
+    async def _record_delivery(
+        self, payload: Mapping[str, str], identity: str, receipt: DeliveryReceipt,
+        live_sent: int, desktop: asyncio.Task[bool] | None,
+    ) -> None:
+        targets = [{"client_id": _masked_client(t.client_id), "host": t.host, "status": t.status,
+                    "http_status": t.http_status} for t in receipt.targets]
+        _LOG.info(
+            "Web Push event_id=%s notification_id=%s source=%s scope=%s outcome=%s targets=%s.",
+            payload["event_id"], payload["id"], payload["source"], _trace_identity(receipt.scope), receipt.status,
+            " ".join(f"{t['client_id']}@{t['host'] or '-'}={t['http_status'] or '-'}/{t['status']}" for t in targets) or "-",
+        )
+        await asyncio.to_thread(_append_push_event, self._ledger_path, {
+            "event_id": payload["event_id"], "notification_id": payload["id"], "kind": "delivery",
+            "source": payload["source"], "identity": identity, "outcome": receipt.status,
+            "targets": targets, "live_sent": live_sent,
+            "desktop": "skipped" if desktop is None else "scheduled",
+        })
+
+    async def _dispatch_push(
+        self, scope: str, payload: Mapping[str, str], identity: str, live_sent: int,
+        desktop: asyncio.Task[bool] | None, *, client_ids: list[str] | None = None,
+        on_result: Callable[[bool], None] | None = None,
+    ) -> DeliveryReceipt:
+        receipt = DeliveryReceipt("error", payload["id"], scope=scope)
+        try:
+            receipt = await asyncio.to_thread(
+                self._router.dispatch, scope, payload["event_id"], payload,
+                client_ids=client_ids, notification_id=payload["id"],
+            )
+        except Exception as exc:
+            _LOG.warning("Web Push event_id=%s notification_id=%s failed (%s).",
+                         payload["event_id"], payload["id"], type(exc).__name__)
+        finally:
+            if on_result is not None:
+                on_result(any(_push_accepted(t.http_status) for t in receipt.targets))
+        await self._record_delivery(payload, identity, receipt, live_sent, desktop)
+        return receipt
+
+    async def _await_push(
+        self, scope: str, payload: Mapping[str, str], identity: str, live_sent: int,
+        desktop: asyncio.Task[bool] | None, *, client_ids: list[str] | None = None,
+        on_result: Callable[[bool], None] | None = None,
+    ) -> DeliveryReceipt:
+        task = asyncio.create_task(self._dispatch_push(
+            scope, payload, identity, live_sent, desktop, client_ids=client_ids, on_result=on_result,
+        ))
+        self._push_tasks.add(task)
+        task.add_done_callback(self._push_tasks.discard)
+        try:
+            return await asyncio.wait_for(asyncio.shield(task), timeout=_PUSH_RESPONSE_WAIT_S)
+        except TimeoutError:
+            _LOG.info("Web Push still pending event_id=%s notification_id=%s.", payload["event_id"], payload["id"])
+            return DeliveryReceipt("pending", payload["id"], scope=scope)
+
+    def add_event_listener(self, listener: Callable[[], None]) -> None:
+        """Register a lightweight ingress observer; observers do not count as delivery channels."""
+        self._event_listeners.append(listener)
 
     def add_ring_listener(self, listener: RingListener) -> None:
         """Register a callback receiving {source, title, body, proj, win, sid} after each delivered bell."""
@@ -687,12 +863,16 @@ class NotificationsBundle:
         except ValueError as exc:
             raise LookupError(str(exc)) from None
 
-    def _notify_listeners(self, event: dict[str, str]) -> None:
+    def _notify_listeners(self, event: dict[str, str], notification_id: str) -> bool:
+        handed_off = False
         for listener in list(self._ring_listeners):
             try:
                 listener(event)
-            except Exception:
-                _LOG.exception("Push ring listener failed.")
+                handed_off = True
+            except Exception as exc:
+                _LOG.warning("Push ring listener id=%s failed (%s).", notification_id, type(exc).__name__)
+        _LOG.info("Ring handoff event_id=%s notification_id=%s listeners=%s.", notification_id, notification_id, handed_off)
+        return handed_off
 
     def routes(self, context: BundleContext) -> Sequence[tuple]:
         """Return authenticated Tornado routes subclassing context.base_handler."""
@@ -711,28 +891,68 @@ class NotificationsBundle:
             sid: str,
             bucket: str,
             source: str,
+            wid: str = "",
+            pid: str = "",
             transcript: Path | None = None,
             state: str | None = None,
         ) -> dict[str, Any]:
-            base_key = _clean_hook_field(proj or win or "-", 300) or "-"
-            if bucket == _BELL_BUCKET and hook_state.should_yield_bell_to_ask(base_key):
-                _LOG.info("Bell yields to the permission prompt pushed for %r.", base_key)
-                return {"ok": True, "skipped": "same-event", "key": base_key}
-            if hook_state.check_and_mark_debounce(base_key, bucket):
-                _LOG.info("Bell debounced for %r bucket %s.", base_key, bucket)
-                return {"ok": True, "skipped": "debounced", "key": base_key, "bucket": bucket}
-            title, body, tag = await handler._run(composer.compose, proj, win, transcript, state, sid)
-            payload = {"title": title, "body": body, "tag": tag, "source": source, "proj": proj, "win": win, "sid": sid}
-            event_key = hook_state.next_event_key(bucket, base_key)
-            receipt = await handler._run(lambda: router.dispatch(default_scope, event_key, payload))
-            result = push_result(receipt)
-            _LOG.info(
-                "Push tag=%s -> %s", tag,
-                " ".join(f"{t.http_status or t.status}@{t.client_id}" for t in receipt.targets) or "no subscriptions",
-            )
-            bundle._publish_notice({**payload, "id": receipt.notification_id or event_key})
-            bundle._notify_listeners({"source": source, "title": title, "body": body, "proj": proj, "win": win, "sid": sid})
-            return result
+            notification_id = uuid4().hex
+            base_key = proj or win or "-"
+            key = (base_key, bucket, sid, wid)
+            identity = _trace_identity(base_key, sid, wid, pid)
+            _LOG.info("Push ingress event_id=%s notification_id=%s source=%s identity=%s.",
+                      notification_id, notification_id, source, identity)
+            for listener in bundle._event_listeners:
+                try:
+                    listener()
+                    _LOG.info("Push watch refresh event_id=%s notification_id=%s queued.", notification_id, notification_id)
+                except Exception as exc:
+                    _LOG.warning("Push event listener id=%s failed (%s).", notification_id, type(exc).__name__)
+            skipped = hook_state.reserve(key)
+            if skipped:
+                _LOG.info("Push skipped event_id=%s notification_id=%s outcome=%s.", notification_id, notification_id, skipped)
+                return {"ok": True, "skipped": skipped, "key": base_key, "bucket": bucket}
+            try:
+                try:
+                    title, body, tag = await handler._run(
+                        composer.compose, proj, win, transcript, state, sid, timeout=bundle._composition_timeout_s,
+                    )
+                except Exception as exc:
+                    _LOG.warning("Push composition id=%s fell back to a plain notice (%s).", notification_id, type(exc).__name__)
+                    messages = composer.messages
+                    title, body, tag = compose_notice(proj, win, state or messages.state_waiting_reply, "", "", messages)
+                # The browser caps tags at 120 characters. Keep the distinguishing
+                # identity even when the project path itself is longer than that.
+                tag_sid = sid.lower() if _UUID_RE.fullmatch(sid) else ""
+                if tag_sid or wid:
+                    tag = ":".join(part for part in ("bell", _trace_identity(base_key), tag_sid, wid) if part)
+                event = {"source": source, "title": title, "body": body, "proj": proj, "win": win, "sid": sid}
+                payload = {**event, "tag": tag, "id": notification_id, "event_id": notification_id}
+                if wid:
+                    payload["wid"] = wid
+                if pid:
+                    payload["pid"] = pid
+                live_sent, desktop = bundle._publish_notice(payload)
+                handed_off = bundle._notify_listeners(event, notification_id)
+                pending_channels = 2 if desktop is not None else 1
+
+                def settled(delivered: bool) -> None:
+                    nonlocal pending_channels
+                    if not pending_channels:
+                        return
+                    pending_channels = 0 if delivered else pending_channels - 1
+                    if not pending_channels:
+                        hook_state.finish(key, delivered)
+
+                if live_sent or handed_off:
+                    settled(True)
+                elif desktop is not None:
+                    desktop.add_done_callback(lambda task: settled(not task.cancelled() and task.result()))
+            except BaseException:
+                hook_state.finish(key, False)
+                raise
+            receipt = await bundle._await_push(default_scope, payload, identity, live_sent, desktop, on_result=settled)
+            return {**push_result(receipt), "live_sent": live_sent}
 
         class _SubscribeHandler(context.base_handler):
             async def post(self) -> None:
@@ -766,24 +986,42 @@ class NotificationsBundle:
         class _AckHandler(context.base_handler):
             async def post(self) -> None:
                 raw = self._json() if self._body else {}
+                self.set_header("Cache-Control", "no-store")
                 if isinstance(raw, dict) and "notification_id" in raw:
                     try:
                         req = _AckRequest.model_validate(raw)
                     except ValidationError:
                         raise web.HTTPError(400) from None
-                    accepted = await self._run(lambda: router.ack(req.notification_id, req.client_id))
+                    accepted = await self._record_ack(req.notification_id, req.client_id, True)
                     self.write({"acked": accepted, "notification_id": req.notification_id, "client_id": req.client_id})
                     return
                 try:
                     legacy = _LegacyAckRequest.model_validate(raw if isinstance(raw, dict) else {})
                 except ValidationError:
                     legacy = _LegacyAckRequest()
-                _LOG.info(
-                    "Push receipt id=%s %s%s", str(legacy.id or "-")[:40], "shown" if legacy.shown else "NOT shown",
-                    f" {legacy.err[:80]}" if legacy.err else "",
+                endpoint = (legacy.endpoint or "").strip()
+                client_id = (legacy.client_id or "").strip() or (subscription_client_id(endpoint) if endpoint else "")
+                accepted = await self._record_ack(str(legacy.id) if legacy.id is not None else "", client_id, legacy.shown,
+                                                  host=endpoint_host(endpoint))
+                self.write({"ok": True, **({"acked": accepted} if client_id else {})})
+
+            async def _record_ack(self, notification_id: str, client_id: str, shown: bool, *, host: str = "") -> bool:
+                accepted = bool(shown and notification_id.strip() and client_id and
+                                await self._run(router.ack, notification_id, client_id))
+                trace_id = notification_id if _NOTIFICATION_ID_RE.fullmatch(notification_id) else (
+                    _trace_identity(notification_id) if notification_id else "-"
                 )
-                self.set_header("Cache-Control", "no-store")
-                self.write({"ok": True})
+                masked = _masked_client(client_id) if client_id else "-"
+                _LOG.info("Push receipt id=%s event_id=%s notification_id=%s client=%s shown=%s acked=%s.",
+                          trace_id, trace_id, trace_id, masked, shown, accepted)
+                await asyncio.to_thread(_append_push_event, bundle._ledger_path, {
+                    "event_id": trace_id, "notification_id": trace_id, "kind": "ack", "source": "ack",
+                    "identity": masked, "outcome": "acked" if accepted else "not_acked",
+                    "targets": [{"client_id": masked, "host": host, "status": "shown" if shown else "not_shown",
+                                 "http_status": None}] if client_id else [],
+                    "ack": {"shown": shown, "acked": accepted},
+                })
+                return accepted
 
         class _DispatchHandler(context.base_handler):
             async def post(self) -> None:
@@ -830,7 +1068,7 @@ class NotificationsBundle:
                 if req.remove:
                     removed = await self._run(lambda: router.unsubscribe(client_id, scope=req.scope))
                     count = await self._run(router.count, req.scope)
-                    _LOG.info("Push subscription removed %s; %d remain.", client_id, count)
+                    _LOG.info("Push subscription removed %s@%s; %d remain.", _masked_client(client_id), endpoint_host(endpoint), count)
                     self.write({"ok": True, "count": count, "removed": removed, "client_id": client_id, "scope": req.scope})
                     return
                 if (
@@ -839,18 +1077,16 @@ class NotificationsBundle:
                     or not _valid_push_key(req.sub.keys.auth)
                 ):
                     raise web.HTTPError(400)
-                await self._run(
-                    lambda: router.subscribe(
-                        client_id,
-                        endpoint,
-                        scope=req.scope,
-                        p256dh=req.sub.keys.p256dh,
-                        auth=req.sub.keys.auth,
-                    )
-                )
+                previous = (req.previous_endpoint or "").strip()
+                replaced = await self._run(lambda: router.replace_subscription(
+                    client_id, endpoint, scope=req.scope, p256dh=req.sub.keys.p256dh, auth=req.sub.keys.auth,
+                    previous_client_id=subscription_client_id(previous) if previous and previous != endpoint else None,
+                ))
                 count = await self._run(router.count, req.scope)
-                _LOG.info("Push subscription registered %s; %d total.", client_id, count)
-                self.write({"ok": True, "count": count, "subscribed": True, "client_id": client_id, "scope": req.scope})
+                _LOG.info("Push subscription registered %s@%s; %d total; replaced=%s.",
+                          _masked_client(client_id), endpoint_host(endpoint), count, replaced)
+                self.write({"ok": True, "count": count, "subscribed": True, "client_id": client_id,
+                            "scope": req.scope, "replaced": replaced})
 
         class _TestHandler(context.base_handler):
             async def post(self) -> None:
@@ -860,66 +1096,43 @@ class NotificationsBundle:
                 except ValidationError:
                     raise web.HTTPError(400) from None
                 scope = req.scope or default_scope
-                messages = composer.messages
-                title = req.title or messages.test_title
-                body = req.body or messages.test_body
+                notification_id = uuid4().hex
+                payload = {"title": req.title or composer.messages.test_title,
+                           "body": req.body or composer.messages.test_body,
+                           "tag": "workspace-test", "source": "test", "id": notification_id,
+                           "event_id": notification_id}
                 self.set_header("Cache-Control", "no-store")
+                live_sent = bundle.live_subscriber_count() if req.mode != "push" else 0
+                if live_sent:
+                    bundle.publish_live_event(payload)
+                _LOG.info("Push test event_id=%s notification_id=%s mode=%s live_sent=%d.",
+                          notification_id, notification_id, req.mode, live_sent)
+                identity = _trace_identity(scope)
                 if req.mode == "live":
-                    notification_id = uuid4().hex
-                    live_sent = bundle.live_subscriber_count()
-                    if live_sent > 0:
-                        bundle.publish_live_event({
-                            "id": notification_id,
-                            "title": title,
-                            "body": body,
-                            "tag": "workspace-test",
-                            "source": "test",
-                        })
-                        self.write({
-                            "ok": True,
-                            "sent": live_sent,
-                            "total": live_sent,
-                            "status": "dispatched",
-                            "mode": "live",
-                            "notification_id": notification_id,
-                        })
-                    else:
-                        self.write({
-                            "ok": False,
-                            "sent": 0,
-                            "total": 0,
-                            "status": "no_targets",
-                            "mode": "live",
-                            "detail": "no live listeners",
-                        })
-                    return
-                event_key = hook_state.next_event_key("test", scope)
-                payload = {"title": title, "body": body}
-                receipt = await self._run(lambda: router.dispatch(scope, event_key, payload))
+                    receipt = DeliveryReceipt("dispatched" if live_sent else "no_targets", notification_id, scope=scope)
+                    await bundle._record_delivery(payload, identity, receipt, live_sent, None)
+                else:
+                    endpoint = (req.endpoint or "").strip()
+                    client_id = (req.client_id or "").strip()
+                    target_ids = list(req.client_ids or ())
+                    if endpoint:
+                        target_ids.append(subscription_client_id(endpoint))
+                    if client_id:
+                        target_ids.append(client_id)
+                    selected = target_ids if req.client_ids is not None or req.endpoint is not None or req.client_id is not None else None
+                    receipt = await bundle._await_push(scope, payload, identity, live_sent, None, client_ids=selected)
                 out = push_result(receipt)
-                if req.mode == "all":
-                    live_sent = bundle.live_subscriber_count()
-                    notification_id = receipt.notification_id or uuid4().hex
-                    if live_sent > 0:
-                        bundle.publish_live_event({
-                            "id": notification_id,
-                            "title": title,
-                            "body": body,
-                            "tag": "workspace-test",
-                            "source": "test",
-                        })
-                    out = {
-                        **out,
-                        "mode": "all",
-                        "live_sent": live_sent,
-                        "sent": int(out.get("sent", 0)) + live_sent,
-                        "total": int(out.get("total", 0)) + live_sent,
-                        "ok": bool(out.get("ok")) or live_sent > 0,
-                    }
-                    if live_sent > 0 and out.get("status") == "no_targets":
+                if req.mode != "push":
+                    sent = out["sent"] + live_sent
+                    total = out["total"] + live_sent
+                    out.update(mode=req.mode, live_sent=live_sent, sent=sent, total=total, ok=sent > 0,
+                               all_ok=total > 0 and sent == total and receipt.status not in {"pending", "error"},
+                               partial=sent > 0 and out["failed"] > 0)
+                    if live_sent and receipt.status == "no_targets":
                         out["status"] = "dispatched"
-                        out["notification_id"] = notification_id
                         out.pop("detail", None)
+                    elif not live_sent and req.mode == "live":
+                        out["detail"] = "no live listeners"
                 self.write(out)
 
         class _EventsHandler(context.base_handler):
@@ -961,9 +1174,12 @@ class NotificationsBundle:
                 win = _clean_hook_field(self.get_query_argument("w", None) or raw.get("w"), 40)
                 proj = _clean_hook_field(self.get_query_argument("p", None) or raw.get("p"), 300)
                 sid = _clean_hook_field(self.get_query_argument("s", None) or raw.get("s"), 64)
-                _LOG.info("Bell (tmux): proj=%s win=%s sid=%s", proj or "-", win or "-", sid or "-")
+                wid = _clean_hook_field(self.get_query_argument("wid", None) or raw.get("wid"), 24)
+                pid = _clean_hook_field(self.get_query_argument("pid", None) or raw.get("pid"), 24)
                 self.set_header("Cache-Control", "no-store")
-                self.write(await _dispatch_ring(self, proj=proj, win=win, sid=sid, bucket=_BELL_BUCKET, source="bell"))
+                self.write(await _dispatch_ring(
+                    self, proj=proj, win=win, sid=sid, wid=wid, pid=pid, bucket=_BELL_BUCKET, source="bell",
+                ))
 
         class _NotifyHandler(context.base_handler):
             def prepare(self) -> None:
@@ -978,6 +1194,8 @@ class NotificationsBundle:
                     raise web.HTTPError(400)
 
                 event = str(hook.get("hook_event_name") or "")[:40]
+                if event not in {"", "Notification", "PreCompact", "SessionStart", "PostCompact"}:
+                    raise web.HTTPError(400)
                 raw_transcript = hook.get("transcript_path")
                 if raw_transcript is not None and raw_transcript != "":
                     validated_transcript = await self._run(validate_hook_transcript_path, raw_transcript, sessions_root)
@@ -987,42 +1205,55 @@ class NotificationsBundle:
                     validated_transcript = None
 
                 if event == "SessionStart":
-                    source = str(hook.get("source") or "")[:20]
+                    source = _clean_hook_field(hook.get("source"), 20)
                     if source != "compact":
                         self.write({"ok": True, "skipped": "source", "source": source})
                         return
-                elif event != "PreCompact":
-                    kind = str(hook.get("notification_type") or "")[:40]
+                elif event in {"", "Notification"}:
+                    kind = _clean_hook_field(hook.get("notification_type"), 40)
                     if kind not in _HOOK_NOTIFY_KINDS:
-                        _LOG.info("Hook notification not pushed: type=%s is not in %s.", kind or "(empty)", sorted(_HOOK_NOTIFY_KINDS))
+                        _LOG.info("Hook notification skipped: unsupported notification type.")
                         self.write({"ok": True, "skipped": "kind", "kind": kind})
                         return
 
-                fallback_proj = _clean_hook_field(hook.get("cwd"), 300)
-                proj = _clean_hook_field(await self._run(_read_first_cwd, validated_transcript, fallback_proj), 300)
-                transcript_key = str(validated_transcript) if validated_transcript is not None else ""
-
+                sid = _clean_hook_field(hook.get("session_id"), 64)
+                if not sid and validated_transcript is not None and _UUID_RE.fullmatch(validated_transcript.stem):
+                    sid = validated_transcript.stem
+                transcript_key = str(validated_transcript) if validated_transcript is not None else sid
+                trigger = str(hook.get("trigger") or "")[:16]
                 if event == "PreCompact":
-                    trigger = str(hook.get("trigger") or "")[:16]
                     if transcript_key:
                         hook_state.note_precompact(transcript_key, trigger)
                     self.write({"ok": True, "noted": trigger})
                     return
+                if event == "PostCompact":
+                    # A native post-hook takes precedence and must not leave stale pre-hook state behind.
+                    if transcript_key:
+                        hook_state.consume_auto_precompact(transcript_key)
+                    auto = trigger == "auto"
+                else:
+                    auto = (
+                        event == "SessionStart" and bool(transcript_key)
+                        and hook_state.consume_auto_precompact(transcript_key) and trigger != "manual"
+                    )
+                if auto:
+                    _LOG.info("Push compact skipped: automatic compaction (%s).", event)
+                    self.write({"ok": True, "skipped": "auto-compact"})
+                    return
 
-                if event == "SessionStart":
-                    if transcript_key and hook_state.is_auto_precompact(transcript_key):
-                        self.write({"ok": True, "skipped": "auto-compact"})
-                        return
+                fallback_proj = _clean_hook_field(hook.get("cwd"), 300)
+                proj = _clean_hook_field(await self._run(_read_first_cwd, validated_transcript, fallback_proj), 300)
+                if event in {"SessionStart", "PostCompact"}:
                     session_title = _clean_hook_field(hook.get("session_title"), 40)
                     self.write(await _dispatch_ring(
-                        self, proj=proj, win=session_title, sid="", bucket=_COMPACT_BUCKET, source="compact",
+                        self, proj=proj, win=session_title, sid=sid, bucket=_COMPACT_BUCKET, source="compact",
                         transcript=validated_transcript, state=composer.messages.state_compacted,
                     ))
                     return
 
                 self.write(await _dispatch_ring(
-                    self, proj=proj, win="", sid="", bucket=_ASK_BUCKET, source="permission_prompt",
-                    transcript=validated_transcript,
+                    self, proj=proj, win="", sid=sid, bucket=_ASK_BUCKET, source="permission_prompt",
+                    transcript=validated_transcript, state=composer.messages.state_waiting_approval,
                 ))
 
         return (

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Sequence
 from importlib.metadata import PackageNotFoundError, version
+import logging
 
 from tornado import httputil, web
 
@@ -26,6 +27,8 @@ from mpworkspace.terminal_ws import TerminalSocketHandler
 from mpworkspace.tmux_ops import TmuxWorkspaceOps
 from mpworkspace.ui_prefs import UiPrefsConflictError, UiPrefsStore
 from mpworkspace.ui_text import ui_text
+
+_LOG = logging.getLogger(__name__)
 
 __all__ = ["BaseHandler", "TerminalSocketHandler", "close_workspace_app", "create_workspace_app"]
 
@@ -254,7 +257,7 @@ def create_workspace_app(
                 )
             )
             mounted_bundles[bundle.name] = bundle
-        return web.Application(
+        app = web.Application(
             routes,
             transforms=[SafeGZipContentEncoding],
             default_handler_class=_NotFoundHandler,
@@ -275,6 +278,29 @@ def create_workspace_app(
             workspace_version=release,
             workspace_routes=list(routes),
         )
+        add_listener = getattr(mounted_bundles.get("notifications"), "add_event_listener", None)
+        refresh = getattr(resolved_tmux_ops, "_notify_windows_changed", None)
+        if callable(add_listener) and callable(refresh):
+            task: asyncio.Task[None] | None = None
+            dirty = False
+
+            async def refresh_windows() -> None:
+                nonlocal dirty
+                while dirty:
+                    dirty = False
+                    try:
+                        await app.settings["workspace_bg_pool"].submit(refresh, timeout=5.0)
+                    except Exception as exc:
+                        _LOG.warning("Could not refresh tmux windows after notification ingress (%s).", type(exc).__name__)
+
+            def on_ring_event() -> None:
+                nonlocal task, dirty
+                dirty = True
+                if task is None or task.done():
+                    task = asyncio.create_task(refresh_windows())
+
+            add_listener(on_ring_event)
+        return app
     except BaseException:
         if static_reader is not None:
             static_reader.close()

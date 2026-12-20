@@ -244,10 +244,15 @@ function midpointY(touches) {
   return (touches[0].clientY + touches[1].clientY) / 2;
 }
 
+const NON_TERMINAL_TOUCH_TARGETS = [
+  '.ws-sel-handle', '.ws-sel-bar', '.ws-keybar',
+  'button', 'input', 'select', 'textarea', 'label', 'a[href]', '[role="button"]', '[contenteditable="true"]',
+];
+
 /**
- * One-finger vertical drag and two-finger drag scroll the terminal through the wheel scroller;
- * a 450 ms stationary press enters selection mode (when hooks are supplied) and drags the focus
- * cell; a short stationary tap calls onTap (focus unless read mode). Returns a disposer.
+ * One-finger vertical drag and two-finger drag scroll the terminal through the wheel scroller.
+ * A stationary long press enters selection and can drag its focus. A short stationary tap focuses
+ * the terminal, or dismisses an existing selection on release without focusing. Returns a disposer.
  */
 export function attachTouchScroll(el, scroller, {
   onTap,
@@ -261,18 +266,16 @@ export function attachTouchScroll(el, scroller, {
   now = () => Date.now(),
 } = {}) {
   if (!el || typeof el.addEventListener !== 'function') return () => {};
+  const doc = el.ownerDocument;
   let start = null;
   let lastY = null;
-  let scrolling = false;
-  let multi = false;
+  // A blocked selection gesture remains ineligible to dismiss or scroll until the next gesture.
+  let mode = null;
   let lpTimer = null;
-  let lpDrag = false;
-  let consumed = false;
-  let cancelled = false;
   const offs = [];
-  const on = (type, fn) => {
-    el.addEventListener(type, fn, { passive: false });
-    offs.push(() => el.removeEventListener(type, fn, { passive: false }));
+  const on = (type, fn, target = el, options = { passive: false }) => {
+    target.addEventListener(type, fn, options);
+    offs.push(() => target.removeEventListener(type, fn, options));
   };
   const stopLongPress = () => {
     if (lpTimer !== null) { clearTimer(lpTimer); lpTimer = null; }
@@ -281,60 +284,72 @@ export function attachTouchScroll(el, scroller, {
     stopLongPress();
     start = null;
     lastY = null;
-    scrolling = false;
-    multi = false;
-    lpDrag = false;
-    consumed = false;
-    cancelled = false;
+    mode = null;
   };
+  const isTerminalTarget = (target) => {
+    const node = target?.nodeType === 3 ? target.parentNode : target;
+    return (node === el || el.contains?.(node))
+      && !NON_TERMINAL_TOUCH_TARGETS.some((selector) => node?.closest?.(selector));
+  };
+  const selectionGesture = () => mode === 'select-tap' || mode === 'select-drag' || mode === 'blocked';
+  const travel = (t) => Math.hypot(t.clientX - start.x, t.clientY - start.y);
+  if (doc?.addEventListener) {
+    // A second finger can land on a handle or action bar outside the terminal's event path.
+    const capture = { capture: true, passive: true };
+    on('touchstart', (e) => {
+      if ((e.touches?.length ?? 0) <= 1) return;
+      stopLongPress();
+      if (selectionGesture()) mode = 'blocked';
+    }, doc, capture);
+    on('touchcancel', () => {
+      if (selectionGesture()) mode = 'blocked';
+    }, doc, capture);
+  }
   on('touchstart', (e) => {
     stopLongPress();
-    lpDrag = false;
-    consumed = false;
     const touches = e.touches ?? [];
+    const selecting = isSelecting();
     if (touches.length >= 2) {
       scroller.cancel();
-      onExitSelect?.();
-      multi = true;
-      lastY = touches.length === 2 ? midpointY(touches) : null;
-      e.preventDefault?.();
+      mode = selecting || selectionGesture() ? 'blocked' : 'multi';
+      lastY = mode === 'multi' && touches.length === 2 ? midpointY(touches) : null;
+      if (mode === 'multi' || isTerminalTarget(e.target ?? el)) e.preventDefault?.();
       return;
     }
     if (touches.length !== 1) return;
     const t = touches[0];
     lastY = null;
-    scrolling = false;
-    multi = false;
-    cancelled = false;
     start = { id: t.identifier, x: t.clientX, y: t.clientY, at: now() };
-    if (isSelecting()) {
-      onExitSelect?.();
-      cancelled = true;
-      e.preventDefault?.();
+    if (selecting) {
+      const terminalTarget = isTerminalTarget(t.target ?? e.target ?? el);
+      mode = terminalTarget && Number.isInteger(t.identifier) ? 'select-tap' : 'blocked';
+      if (terminalTarget) e.preventDefault?.();
       return;
     }
+    mode = 'single';
     if (typeof onEnterSelect === 'function') {
       lpTimer = setTimer(() => {
         lpTimer = null;
+        if (isSelecting()) return;
         scroller.cancel();
-        if (onEnterSelect(t.clientY) !== false && isSelecting()) {
-          lpDrag = true;
-          consumed = true;
-        }
+        if (onEnterSelect(t.clientY) !== false && isSelecting()) mode = 'select-drag';
       }, longPressMs);
     }
   });
   on('touchmove', (e) => {
     const touches = e.touches ?? [];
-    if (isSelecting()) {
-      if (lpDrag && touches.length === 1 && touches[0].identifier === start?.id) {
+    if (selectionGesture()) {
+      const t = touches[0];
+      if (touches.length !== 1 || t.identifier !== start?.id) mode = 'blocked';
+      if (mode === 'select-tap' && travel(t) >= TAP_SLOP_PX) mode = 'blocked';
+      if (isTerminalTarget(e.target ?? el)) {
         e.preventDefault?.();
-        onExtendSelect?.(touches[0].clientX, touches[0].clientY);
+        if (mode === 'select-drag' && isSelecting()) onExtendSelect?.(t.clientX, t.clientY);
       }
       return;
     }
-    if (consumed) { e.preventDefault?.(); return; }
-    if (multi) {
+    if (isSelecting()) return;
+    if (mode === 'multi') {
       if (touches.length !== 2) return;
       e.preventDefault?.();
       const y = midpointY(touches);
@@ -343,15 +358,13 @@ export function attachTouchScroll(el, scroller, {
       lastY = y;
       return;
     }
-    if (cancelled || !start || touches.length !== 1 || touches[0].identifier !== start.id) return;
+    if (!start || touches.length !== 1 || touches[0].identifier !== start.id) return;
     const t = touches[0];
-    if (!scrolling) {
-      const dx = Math.abs(t.clientX - start.x);
-      const dy = Math.abs(t.clientY - start.y);
-      if (Math.hypot(dx, dy) < TAP_SLOP_PX) return;
+    if (mode !== 'scroll') {
+      if (travel(t) < TAP_SLOP_PX) return;
       stopLongPress();
-      if (dx > dy) return;
-      scrolling = true;
+      if (Math.abs(t.clientX - start.x) > Math.abs(t.clientY - start.y)) return;
+      mode = 'scroll';
       lastY = start.y;
     }
     e.preventDefault?.();
@@ -360,26 +373,36 @@ export function attachTouchScroll(el, scroller, {
   });
   on('touchend', (e) => {
     stopLongPress();
+    const selecting = isSelecting();
+    const terminalTarget = (selecting || selectionGesture()) && isTerminalTarget(e.target ?? el);
+    if (terminalTarget) e.preventDefault?.();
     if ((e.touches ?? []).length) {
+      if (selectionGesture()) mode = 'blocked';
       lastY = null;
       return;
     }
     const changed = e.changedTouches ?? [];
-    if (isSelecting() || cancelled || consumed) {
-      e.preventDefault?.();
-    } else if (!multi && !scrolling && start && changed.length === 1) {
-      const t = changed[0];
-      if (t.identifier === start.id && Math.hypot(t.clientX - start.x, t.clientY - start.y) < TAP_SLOP_PX
-          && now() - start.at < TAP_MS) onTap?.();
+    const t = changed[0];
+    const tap = start && changed.length === 1 && t.identifier === start.id
+      && travel(t) < TAP_SLOP_PX && now() - start.at < TAP_MS;
+    let exit = false;
+    if (mode === 'select-tap' && selecting && terminalTarget && tap) {
+      // TouchEvent.target stays at the origin even if the finger lifts over a control.
+      const hit = typeof doc?.elementFromPoint === 'function'
+        ? doc.elementFromPoint(t.clientX, t.clientY) : (t.target ?? e.target ?? el);
+      exit = isTerminalTarget(hit);
     }
+    const focus = !selecting && mode === 'single' && tap;
     reset();
+    if (exit) onExitSelect?.();
+    else if (focus) onTap?.();
   });
   on('touchcancel', () => {
     scroller.cancel();
     reset();
   });
   return () => {
-    stopLongPress();
+    reset();
     for (const off of offs.splice(0)) off();
   };
 }

@@ -22,6 +22,7 @@ const SEEN_ID_CAP = 64;
 const READY_TIMEOUT_MS = 4000;
 const RECONNECT_BASE_MS = 2000;
 const RECONNECT_MAX_MS = 30000;
+const PUSH_VERIFY_INTERVAL_MS = 5 * 60 * 1000;
 
 const STRINGS = Object.freeze({
   on: '🔔',
@@ -37,7 +38,10 @@ const STRINGS = Object.freeze({
   liveEnabledTested: '桌面在线通知已开启，测试通知已发送',
   liveFallbackTested: '已开启桌面在线通知（当前浏览器不支持后台推送，保持页面打开即可接收）',
   testFailed: (detail) => `订阅成功，但测试推送失败：${detail}`,
+  testPartial: (detail) => `测试推送部分失败：${detail}`,
   enableFailed: (why) => `开启通知失败：${why}`,
+  syncFailed: (detail) => `后台推送同步失败：${detail}。请检查网络后重试。`,
+  pushRevoked: '此设备的后台推送订阅已被撤销，请重新开启通知。',
 });
 
 export function base64UrlToBytes(b64) {
@@ -129,6 +133,13 @@ export function createPushController({
 } = {}) {
   let registration = null;
   let activeMode = null; // null | 'push' | 'live'
+  let trackPush = false;
+  let lastEndpoint = '';
+  let pushClientId = '';
+  let lastPushWake = -Infinity;
+  let lastPushVerified = -Infinity;
+  let pushVerification = null;
+  let busy = false;
   let liveClient = null;
   let liveReady = false;
   let reconnectTimer = null;
@@ -206,7 +217,7 @@ export function createPushController({
   function showLiveNotification(payload) {
     if (disposed || activeMode !== 'live' || !liveNotificationSupported(win)) return false;
     if (payload?.type && payload.type !== 'notification') return false;
-    const id = typeof payload?.id === 'string' || typeof payload?.id === 'number' ? String(payload.id).slice(0, 64) : '';
+    const id = typeof payload?.id === 'string' || typeof payload?.id === 'number' ? String(payload.id).trim().slice(0, 128) : '';
     if (id && rememberSeen(id)) return false;
     const title = typeof payload?.title === 'string' && payload.title.trim() ? payload.title.trim().slice(0, 120) : '工作台';
     const body = typeof payload?.body === 'string' && payload.body.trim() ? payload.body.trim().slice(0, 500) : '有任务待处理';
@@ -301,10 +312,18 @@ export function createPushController({
   function bindWakeListeners() {
     if (cleanups.length) return;
     const kick = () => {
-      if (disposed || activeMode !== 'live' || liveClient) return;
-      reconnectDelay = RECONNECT_BASE_MS;
-      clearReconnectTimer();
-      startLiveStream();
+      if (disposed) return;
+      if (activeMode === 'live') {
+        if (liveClient) return;
+        reconnectDelay = RECONNECT_BASE_MS;
+        clearReconnectTimer();
+        startLiveStream();
+      } else if (trackPush && !busy && !pushVerification) {
+        const time = now();
+        if (time - lastPushWake < PUSH_VERIFY_INTERVAL_MS) return;
+        lastPushWake = time;
+        pushVerification = verifyPush().finally(() => { pushVerification = null; });
+      }
     };
     if (typeof win?.addEventListener === 'function') {
       win.addEventListener('online', kick);
@@ -318,9 +337,49 @@ export function createPushController({
     }
   }
 
-  async function postSub(sub, remove = false) {
-    const body = remove ? { sub: sub.toJSON(), remove: true } : { sub: sub.toJSON() };
-    return api.postJson('/api/push/sub', body);
+  async function postSub(sub, { remove = false, previousEndpoint = '' } = {}) {
+    return api.postJson('/api/push/sub', {
+      sub: sub.toJSON(),
+      ...(remove ? { remove: true } : {}),
+      ...(previousEndpoint && previousEndpoint !== sub.endpoint ? { previous_endpoint: previousEndpoint } : {}),
+    });
+  }
+
+  async function syncPush(sub) {
+    const res = await postSub(sub, { previousEndpoint: lastEndpoint });
+    if (disposed) return false;
+    if (!res?.ok) throw new Error(res?.error || `HTTP ${res?.status ?? 0}`);
+    activeMode = 'push';
+    stopLiveStream();
+    safeStorageRemove(storage, LIVE_STORAGE_KEY);
+    lastEndpoint = res.data?.endpoint || sub.endpoint;
+    pushClientId = res.data?.client_id || '';
+    lastPushVerified = now();
+    trackPush = true;
+    bindWakeListeners();
+    paint(true, 'push');
+    return true;
+  }
+
+  async function verifyPush() {
+    try {
+      const current = await registration.pushManager.getSubscription();
+      if (disposed) return;
+      if (!current) {
+        trackPush = false;
+        activeMode = null;
+        paint(false, null);
+        notify(STRINGS.pushRevoked);
+      } else if (current.endpoint !== lastEndpoint || activeMode !== 'push' || now() - lastPushVerified >= PUSH_VERIFY_INTERVAL_MS) {
+        await syncPush(current);
+      }
+    } catch (err) {
+      if (disposed) return;
+      const wasActive = activeMode === 'push';
+      activeMode = null;
+      paint(false, null);
+      if (wasActive) notify(STRINGS.syncFailed(err?.message ?? String(err)));
+    }
   }
 
   async function enableLiveMode({ fallbackFromPush = false } = {}) {
@@ -357,20 +416,30 @@ export function createPushController({
       }
     }
     if (!registration && !canLive) return { ok: false, reason: 'unsupported' };
-    if (button) button.hidden = false;
 
-    const permission = await readNotificationPermission(win);
-    const granted = permission === 'granted';
-    if (registration) {
-      const current = await registration.pushManager.getSubscription();
-      if (current && granted) {
-        stopLiveStream();
-        safeStorageRemove(storage, LIVE_STORAGE_KEY);
-        activeMode = 'push';
-        paint(true, 'push');
-        const res = await postSub(current);
-        if (!res?.ok) notify(STRINGS.enableFailed(res?.error || `HTTP ${res?.status ?? 0}`));
-        return { ok: true, mode: 'push' };
+    const granted = await readNotificationPermission(win) === 'granted';
+    if (disposed) return { ok: false, mode: null, reason: 'disposed' };
+    if (button) button.hidden = false;
+    if (registration && granted) {
+      busy = true;
+      paint(false, null);
+      try {
+        const current = await registration.pushManager.getSubscription();
+        if (disposed) return { ok: false, mode: null, reason: 'disposed' };
+        if (current) {
+          trackPush = true;
+          bindWakeListeners();
+          if (await syncPush(current)) return { ok: true, mode: 'push' };
+          return { ok: false, mode: null, reason: 'disposed' };
+        }
+      } catch (err) {
+        if (disposed) return { ok: false, mode: null, reason: 'disposed' };
+        activeMode = null;
+        paint(false, null);
+        notify(STRINGS.syncFailed(err?.message ?? String(err)));
+        return { ok: false, mode: null, reason: 'sync_failed' };
+      } finally {
+        busy = false;
       }
     }
     if (canLive && granted && safeStorageGet(storage, LIVE_STORAGE_KEY) === '1') {
@@ -387,7 +456,8 @@ export function createPushController({
 
   async function toggle() {
     const canLive = liveNotificationSupported(win);
-    if (!registration && !canLive) return false;
+    if (disposed || busy || (!registration && !canLive)) return false;
+    busy = true;
     try {
       if (activeMode === 'live') {
         activeMode = null;
@@ -396,67 +466,91 @@ export function createPushController({
         paint(false, null);
         return false;
       }
-      if (registration) {
+
+      const turningOff = activeMode === 'push';
+      let permission = win.Notification.permission;
+      // Ask within the click handler, before waiting for any subscription work.
+      if (!turningOff && permission === 'default' && !isTauriShell(win)) {
+        permission = await win.Notification.requestPermission();
+      }
+      // An in-flight registration must settle before a removal can be sent.
+      if (pushVerification) await pushVerification;
+      if (disposed) return false;
+      if (registration && (turningOff || permission === 'granted')) {
         const existing = await registration.pushManager.getSubscription();
         if (existing) {
-          await postSub(existing, true);
+          await postSub(existing, { remove: true });
           await existing.unsubscribe();
+        }
+        if (existing || turningOff) {
+          trackPush = false;
+          lastEndpoint = '';
+          pushClientId = '';
           activeMode = null;
-          stopLiveStream();
-          safeStorageRemove(storage, LIVE_STORAGE_KEY);
           paint(false, null);
           return false;
         }
       }
 
-      // Permission must be requested synchronously in the click gesture on standard browsers.
-      let permission = win.Notification.permission;
       if (permission !== 'granted' && isTauriShell(win)) {
         permission = await readNotificationPermission(win);
-      }
-      if (permission !== 'granted') {
-        permission = await win.Notification.requestPermission();
+        if (permission !== 'granted') permission = await win.Notification.requestPermission();
       }
       if (permission !== 'granted') {
         notify(permission === 'denied' ? deniedCopy(win) : STRINGS.notGranted);
         return false;
       }
 
-      if (registration) {
-        try {
-          const keyRes = await api.getJson('/api/push/key', { cache: 'no-store' });
-          const key = keyRes?.data?.key;
-          if (!keyRes?.ok || typeof key !== 'string' || !key) {
-            throw new Error(keyRes?.error || 'no VAPID key');
-          }
-          const sub = await registration.pushManager.subscribe({
-            userVisibleOnly: true,
-            applicationServerKey: base64UrlToBytes(key),
-          });
-          const res = await postSub(sub);
-          if (!res?.ok) throw new Error(`subscription registration failed (${res?.status ?? 0})`);
-          stopLiveStream();
-          safeStorageRemove(storage, LIVE_STORAGE_KEY);
-          activeMode = 'push';
-          paint(true, 'push');
-          const test = await api.postJson('/api/push/test', {});
-          notify(test?.ok && test.data?.ok ? STRINGS.enabledTested : STRINGS.testFailed(JSON.stringify(test?.data ?? {}).slice(0, 80)));
-          return true;
-        } catch (pushErr) {
-          // Browsers without a reachable push service (e.g. Linux Brave / Ungoogled Chromium,
-          // private mode, or servers without VAPID) degrade seamlessly to live SSE notifications.
-          if (!canLive) throw pushErr;
-          return await enableLiveMode({ fallbackFromPush: true });
-        }
-      }
+      if (!registration) return await enableLiveMode();
 
-      return await enableLiveMode({ fallbackFromPush: false });
+      let sub;
+      try {
+        const keyRes = await api.getJson('/api/push/key', { cache: 'no-store' });
+        const key = keyRes?.data?.key;
+        if (!keyRes?.ok || typeof key !== 'string' || !key) {
+          throw new Error(keyRes?.error || 'no VAPID key');
+        }
+        if (disposed) return false;
+        sub = await registration.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: base64UrlToBytes(key),
+        });
+      } catch (pushErr) {
+        // A browser without a reachable Web Push service can still receive live SSE notifications.
+        if (!canLive || disposed) throw pushErr;
+        return await enableLiveMode({ fallbackFromPush: true });
+      }
+      if (disposed) return false;
+      trackPush = true;
+      bindWakeListeners();
+      if (!await syncPush(sub)) return false;
+
+      try {
+        const test = await api.postJson('/api/push/test', {
+          endpoint: sub.endpoint,
+          ...(pushClientId ? { client_id: pushClientId } : {}),
+        });
+        const rawDetail = test?.data?.errors ?? test?.data?.failed ?? test?.data?.detail ?? test?.error ?? test?.data ?? {};
+        const detail = (typeof rawDetail === 'string' ? rawDetail : JSON.stringify(rawDetail)).slice(0, 160);
+        if (!disposed) {
+          if (!test?.ok || !test.data?.ok) notify(STRINGS.testFailed(detail));
+          else if (test.data.partial) notify(STRINGS.testPartial(detail));
+          else notify(STRINGS.enabledTested);
+        }
+      } catch (err) {
+        if (!disposed) notify(STRINGS.testFailed(err?.message ?? String(err)));
+      }
+      return true;
     } catch (err) {
-      notify(STRINGS.enableFailed(err instanceof Error ? err.message : String(err)));
-      activeMode = null;
-      stopLiveStream();
-      paint(false, null);
+      if (!disposed) {
+        notify(STRINGS.enableFailed(err instanceof Error ? err.message : String(err)));
+        activeMode = null;
+        stopLiveStream();
+        paint(false, null);
+      }
       return false;
+    } finally {
+      busy = false;
     }
   }
 

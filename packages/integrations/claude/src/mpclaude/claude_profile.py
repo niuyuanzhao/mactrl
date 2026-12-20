@@ -169,23 +169,21 @@ def concept_explain_declaration(ctx: SetupContext) -> SettingsDeclaration:
 
 def notify_declaration(ctx: SetupContext) -> SettingsDeclaration:
     endpoint = ctx.workspace_url.rstrip("/") + "/api/push/notify"
-    command = f"curl -sS -m 8 -X POST --data-binary @- {endpoint} >/dev/null 2>&1 || true"
-    matchers = {"Notification": "permission_prompt", "PreCompact": ".*", "SessionStart": "compact"}
+    command = (
+        "umask 077; curl -q -fsS --noproxy '*' -m 8 -X POST -H 'Content-Type: application/json' "
+        f"--data-binary @- {shlex.quote(endpoint)} "
+        '>/dev/null 2>>"${TMPDIR:-/tmp}/workspace-notify-hook.err" || true'
+    )
+    matchers = {"Notification": "permission_prompt", "PostCompact": "manual"}
     return SettingsDeclaration(
         owner="notify", title="推送到手机（响铃覆盖不到的场景）",
         hooks={event: _hook(matcher, command, 12.0) for event, matcher in matchers.items()},
         markers=ctx.markers("notify", endpoint),
-        labels={"Notification": "等待批准 → 推送", "PreCompact": "即将压缩 → 记录",
-                "SessionStart": "压缩完成 → 推送"},
-        why={"Notification": "权限提示经由 gC() 发出，该出口只触发钩子、不写入 BEL；而常规空闲响铃的"
-                             "判断条件包含 !isDialogOnScreen()，权限提示框本身就是该 dialog。两条路径都不响铃。",
-             "PreCompact": "自动压缩不推送（Claude 会自行继续工作）；只有 PreCompact 的 trigger 能区分"
-                           "手动与自动压缩，因此需要两个钩子配合。",
-             "SessionStart": "source=compact 才对应「压缩完成」的时刻。实测 4 次压缩中，有 2 次"
-                             "在三分钟内没有任何推送。"},
-        risk_off={"Notification": "等待批准时手机不会收到任何通知，只能在屏幕上看到。",
-                  "PreCompact": "服务端无法区分手动与自动压缩，「压缩完成」通知也将不再推送。",
-                  "SessionStart": "压缩完成后不再推送（其他推送不受影响）。"},
+        labels={"Notification": "等待批准 → 推送", "PostCompact": "手动压缩完成 → 推送"},
+        why={"Notification": "权限提示不触发终端响铃，由 permission_prompt 钩子推送。",
+             "PostCompact": "仅在手动压缩完成后推送；自动压缩不推送。"},
+        risk_off={"Notification": "等待批准时不再推送，屏幕上的权限提示不受影响。",
+                  "PostCompact": "手动压缩完成后不再推送，其他推送不受影响。"},
     )
 
 

@@ -12,6 +12,7 @@ import argparse
 import asyncio
 from collections.abc import Mapping, Sequence
 from importlib import import_module
+import logging
 import os
 from pathlib import Path
 import resource
@@ -562,6 +563,11 @@ def build_config(args: argparse.Namespace) -> WorkspaceConfig:
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Run an administrative subcommand, or parse server flags and serve until interrupted."""
+    if not logging.getLogger().handlers:
+        logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s", stream=sys.stderr)
+        # HTTPX request logs include complete Web Push endpoint URLs. Keep only
+        # the application's masked per-target diagnostics at the default level.
+        logging.getLogger("httpx").setLevel(logging.WARNING)
     arguments = list(sys.argv[1:] if argv is None else argv)
     if arguments and arguments[0] in ADMIN_COMMANDS:
         return run_admin(arguments)

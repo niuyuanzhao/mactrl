@@ -147,12 +147,28 @@ def test_reader_rejects_symlinks_and_non_objects_without_writing(tmp_path):
     assert not absent.parent.exists()
 
 
+def test_notify_profile_uses_native_manual_postcompact_and_hardened_curl(tmp_path):
+    ctx = _ctx(tmp_path)
+    endpoint = ctx.workspace_url + "/api/push/notify"
+    notify = claude_profile.notify_declaration(ctx)
+    command = {
+        "type": "command", "timeout": 12.0,
+        "command": (
+            "umask 077; curl -q -fsS --noproxy '*' -m 8 -X POST -H 'Content-Type: application/json' "
+            f"--data-binary @- {endpoint} >/dev/null 2>>\"${{TMPDIR:-/tmp}}/workspace-notify-hook.err\" || true"
+        ),
+    }
+    assert notify.hooks == {
+        "Notification": {"matcher": "permission_prompt", "hooks": [command]},
+        "PostCompact": {"matcher": "manual", "hooks": [command]},
+    }
+    assert endpoint in notify.markers
+    for metadata in (notify.labels, notify.why, notify.risk_off):
+        assert metadata.keys() == notify.hooks.keys()
+
+
 def test_profile_hook_commands_match_the_legacy_wire_shape(tmp_path):
     ctx = _ctx(tmp_path)
-    notify = claude_profile.notify_declaration(ctx)
-    assert notify.hooks["Notification"] == {"matcher": "permission_prompt", "hooks": [{
-        "type": "command", "timeout": 12.0,
-        "command": "curl -sS -m 8 -X POST --data-binary @- http://127.0.0.1:8850/api/push/notify >/dev/null 2>&1 || true"}]}
     voice = claude_profile.voice_declaration(ctx).hooks
     assert voice["PermissionRequest"]["hooks"][0]["command"] == (
         "curl -fsS -m 118 -X POST --data-binary @- http://127.0.0.1:8850/api/voice/hook 2>/dev/null || true")
@@ -197,7 +213,7 @@ def test_installer_cli_applies_everything_idempotently_and_cleans_opt_out_artifa
     assert (home / ".local/bin/claude").is_symlink()
     assert _setup(tmp_path, "apply") == 0
     data = json.loads((claude_dir / "settings.json").read_bytes())
-    assert set(data["hooks"]) == {"PreToolUse", "PostToolUse", "Notification", "PreCompact", "SessionStart", "Stop",
+    assert set(data["hooks"]) == {"PreToolUse", "PostToolUse", "Notification", "PostCompact", "Stop",
                                   "SubagentStop", "StopFailure", "PermissionRequest"}
     pre = [entry["hooks"][0]["command"] for entry in data["hooks"]["PreToolUse"]]
     assert len(pre) == 4 and not any("kill_guard_hook.py" in command for command in pre)

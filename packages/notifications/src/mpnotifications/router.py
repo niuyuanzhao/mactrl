@@ -7,6 +7,7 @@ import time
 from collections.abc import Callable, Collection, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from threading import Lock
 from typing import Literal, TypedDict
@@ -35,7 +36,7 @@ class _BrowserSubscription(TypedDict):
 # The trusted adapter must pin the connection to supplied addresses, preserving
 # TLS authority and certificate checks, disable redirects and proxies, enforce
 # bounded timeouts, and never log secrets. Return the actual HTTP status, or a
-# (status, detail) pair carrying a short non-secret upstream rejection reason.
+# (status, detail) pair. Unknown rejection details are not exposed.
 PushSender = Callable[[_BrowserSubscription, bytes, SecretValue, tuple[str, ...]], "int | tuple[int, str]"]
 
 DEFAULT_EGRESS_POLICY = EgressPolicy(allowed_schemes=frozenset({"https"}))
@@ -43,6 +44,12 @@ _MAX_PARALLEL_SENDS = 8
 _ACK_PARTITION = "push_ack"
 _ACK_TTL_S = 86_400.0
 _ACK_CAPACITY = 4096
+# Only known reason codes may cross the transport boundary. Response bodies
+# can echo credentials or endpoint tokens even when truncated.
+_SAFE_PUSH_REASONS = frozenset({
+    "BadJwtToken", "BadTtl", "BadVapidPublicKey", "BadWebPushRequest", "InvalidPushSubscription",
+    "PayloadTooLarge", "TooManyRequests", "Unregistered", "VapidPkHashMismatch",
+})
 
 
 @dataclass(frozen=True)
@@ -57,20 +64,44 @@ class TargetDelivery:
     ]
     http_status: int | None = None
     detail: str = ""
+    host: str = ""
 
 
 @dataclass(frozen=True)
 class DeliveryReceipt:
     """Dispatch outcome and, for accepted events, the ID carried in the push payload."""
 
-    status: Literal["dispatched", "deduplicated", "no_targets"]
+    status: Literal["dispatched", "deduplicated", "no_targets", "pending", "error"]
     notification_id: str | None = None
     targets: tuple[TargetDelivery, ...] = ()
+    scope: str = ""
 
 
 def subscription_client_id(endpoint: str) -> str:
     """Derive the stable client ID used for browser subscriptions registered by endpoint alone."""
     return "sub-" + sha256_hex(endpoint.encode("utf-8"))[:16]
+
+
+def endpoint_host(endpoint: str) -> str:
+    """Return only the normalized host of an endpoint, never credentials or URL suffixes."""
+    try:
+        host = (urlsplit(endpoint).hostname or "").lower()
+    except ValueError:
+        return ""
+    return host if host.isascii() and all(c.isalnum() or c in ".-:" for c in host) else ""
+
+
+def _safe_rejection_detail(detail: str) -> str:
+    if detail in _SAFE_PUSH_REASONS:
+        return detail
+    try:
+        message = json.loads(detail[:200])
+    except (ValueError, RecursionError):
+        return ""
+    reason = message.get("reason") if isinstance(message, dict) else None
+    if isinstance(reason, str) and reason in _SAFE_PUSH_REASONS:
+        return json.dumps({"reason": reason}, separators=(",", ":"))
+    return ""
 
 
 def _validate_endpoint_syntax(endpoint: str, policy: EgressPolicy = DEFAULT_EGRESS_POLICY) -> bool:
@@ -181,6 +212,13 @@ class NotificationRouter:
 
     def subscribe(self, client_id: str, endpoint: str, *, scope: str, p256dh: str, auth: str) -> None:
         """Validate HTTPS egress and atomically replace this client's scoped registration."""
+        self.replace_subscription(client_id, endpoint, scope=scope, p256dh=p256dh, auth=auth)
+
+    def replace_subscription(
+        self, client_id: str, endpoint: str, *, scope: str, p256dh: str, auth: str,
+        previous_client_id: str | None = None,
+    ) -> bool:
+        """Register the new endpoint and remove a different previous client in the same transaction."""
         _check_nonempty_str(client_id, "client_id")
         _check_nonempty_str(scope, "scope")
         if not isinstance(endpoint, str) or _resolve_endpoint(endpoint, self._resolver, self._egress_policy) is None:
@@ -193,8 +231,13 @@ class NotificationRouter:
         )
         with file_lock(self._lock_path):
             registry = _read_registry(self._path)
-            registry.setdefault(scope, {})[client_id] = sub
+            scoped = registry.setdefault(scope, {})
+            replaced = False
+            if previous_client_id and previous_client_id != client_id:
+                replaced = scoped.pop(previous_client_id, None) is not None
+            scoped[client_id] = sub
             _write_registry(self._path, registry)
+            return replaced
 
     def count(self, scope: str) -> int:
         """Return the number of registered clients in one scope."""
@@ -258,6 +301,7 @@ class NotificationRouter:
         payload: Mapping[str, object],
         *,
         client_ids: Collection[str] | None = None,
+        notification_id: str | None = None,
     ) -> DeliveryReceipt:
         """Send JSON to registered clients in scope; reserve dedup before attempting delivery."""
         _check_nonempty_str(scope, "scope")
@@ -267,11 +311,13 @@ class NotificationRouter:
         scoped = _read_registry(self._path).get(scope, {})
         selected = tuple((client, sub) for client, sub in scoped.items() if client_ids is None or client in client_ids)
         if not selected:
-            return DeliveryReceipt("no_targets")
+            return DeliveryReceipt("no_targets", notification_id, scope=scope)
 
         if not isinstance(payload, Mapping):
             raise ValueError("Push payload must be a JSON object.")
-        notification_id = uuid4().hex
+        notification_id = (
+            uuid4().hex if notification_id is None else _check_nonempty_str(notification_id, "notification_id")
+        )
         try:
             body = json.dumps(
                 {**payload, "id": notification_id, "notification_id": notification_id, "scope": scope,
@@ -282,7 +328,7 @@ class NotificationRouter:
         except (TypeError, ValueError, RecursionError):
             raise ValueError("Push payload must be a JSON object.") from None
         if not self._reserve("events", json.dumps([scope, event_key]), self._dedup_window_s):
-            return DeliveryReceipt("deduplicated")
+            return DeliveryReceipt("deduplicated", scope=scope)
 
         if self._max_parallel > 1 and len(selected) > 1:
             with ThreadPoolExecutor(max_workers=min(len(selected), self._max_parallel)) as pool:
@@ -290,11 +336,16 @@ class NotificationRouter:
                 results = tuple(future.result() for future in futures)
         else:
             results = tuple(self._deliver(scope, client, sub, notification_id, body) for client, sub in selected)
-        return DeliveryReceipt("dispatched", notification_id, results)
+        return DeliveryReceipt("dispatched", notification_id, results, scope)
 
-    def dispatch_all(self, event_key: str, payload: Mapping[str, object]) -> tuple[DeliveryReceipt, ...]:
+    def dispatch_all(
+        self, event_key: str, payload: Mapping[str, object], *, notification_id: str | None = None,
+    ) -> tuple[DeliveryReceipt, ...]:
         """Dispatch an operator service notice to every registered scope using the regular delivery pipeline."""
-        return tuple(self.dispatch(scope, event_key, payload) for scope in _read_registry(self._path))
+        return tuple(
+            self.dispatch(scope, event_key, payload, notification_id=notification_id)
+            for scope in _read_registry(self._path)
+        )
 
     def ack(self, notification_id: str, client_id: str) -> bool:
         """Accept one ACK per notification and authenticated client.
@@ -338,24 +389,25 @@ class NotificationRouter:
     def _deliver(
         self, scope: str, client_id: str, sub: _Subscription, notification_id: str, body: bytes
     ) -> TargetDelivery:
+        delivery = partial(TargetDelivery, client_id, host=endpoint_host(sub.endpoint))
         if self._sender is None:
-            return TargetDelivery(client_id, "sender_unavailable")
+            return delivery("sender_unavailable")
         endpoint = _resolve_endpoint(sub.endpoint, self._resolver, self._egress_policy)
         if endpoint is None:
-            return TargetDelivery(client_id, "blocked_endpoint")
+            return delivery("blocked_endpoint")
         if self._vapid_ref is None:
-            return TargetDelivery(client_id, "credential_unavailable")
+            return delivery("credential_unavailable")
         try:
             private_key = self._broker.resolve(self._vapid_ref)
         except (OSError, ValueError):
-            return TargetDelivery(client_id, "credential_error")
+            return delivery("credential_error")
         if private_key is None:
-            return TargetDelivery(client_id, "credential_unavailable")
+            return delivery("credential_unavailable")
         # Use the canonical authority plus the untouched path/query suffix for spacing only.
         authority_end = sub.endpoint.index("://") + 3 + len(urlsplit(sub.endpoint).netloc)
         target = json.dumps([endpoint.scheme, endpoint.hostname, endpoint.port, sub.endpoint[authority_end:]])
         if not self._reserve("targets", sha256_hex(target.encode("utf-8")), self._target_cooldown_s):
-            return TargetDelivery(client_id, "cooldown")
+            return delivery("cooldown")
 
         browser_sub: _BrowserSubscription = {
             "endpoint": sub.endpoint, "keys": {"p256dh": sub.p256dh, "auth": sub.auth}
@@ -366,7 +418,7 @@ class NotificationRouter:
             if occupied >= _ACK_CAPACITY:
                 occupied -= self._acks.prune_partition(_ACK_PARTITION)
             if occupied >= _ACK_CAPACITY:
-                return TargetDelivery(client_id, "ack_unavailable")
+                return delivery("ack_unavailable")
             self._inflight_acks[ack_key] = False
         accepted = recorded = False
         detail = ""
@@ -374,10 +426,10 @@ class NotificationRouter:
             outcome = self._sender(browser_sub, body, private_key, endpoint.resolved_ips)
             status = outcome
             if type(outcome) is tuple and len(outcome) == 2 and isinstance(outcome[1], str):
-                status, detail = outcome[0], outcome[1][:200]
+                status, detail = outcome[0], _safe_rejection_detail(outcome[1])
             accepted = type(status) is int and 200 <= status < 300
         except Exception:
-            return TargetDelivery(client_id, "transport_error")
+            return delivery("transport_error")
         finally:
             with self._ack_lock:
                 early_ack = self._inflight_acks.pop(ack_key)
@@ -388,10 +440,10 @@ class NotificationRouter:
                     if recorded and early_ack:
                         recorded = self._acks.claim(_ACK_PARTITION, ack_key, True).status == "claimed"
         if accepted:
-            return TargetDelivery(client_id, "accepted" if recorded else "ack_unavailable", status)
+            return delivery("accepted" if recorded else "ack_unavailable", status)
         if type(status) is not int or not 100 <= status <= 599:
-            return TargetDelivery(client_id, "transport_error")
+            return delivery("transport_error")
         if status in self._retirement_codes:
             retired = self._remove(scope, client_id, generation=sub.generation)
-            return TargetDelivery(client_id, "retired" if retired else "stale_subscription", status, detail)
-        return TargetDelivery(client_id, "http_error", status, detail)
+            return delivery("retired" if retired else "stale_subscription", status, detail)
+        return delivery("http_error", status, detail)

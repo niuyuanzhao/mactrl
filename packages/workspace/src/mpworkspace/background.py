@@ -33,6 +33,7 @@ ARTIFACT_CACHE_CAPS: tuple[tuple[str, int], ...] = (
     ("figures", 512 * 1024 * 1024),
     ("furniture", 8 * 1024 * 1024),
 )
+_BELL_HOOKS = ("alert-bell[1]", "alert-bell[80]")
 _BELL_URL_RE = re.compile(r"^http://127[.]0[.]0[.]1:[0-9]+(/[A-Za-z0-9._/-]*)?$")
 
 
@@ -159,8 +160,9 @@ def assert_tmux_bell_url(
     *,
     tmux_bin: str = "tmux",
     runner: Callable[[Sequence[str]], ProcessResult] | None = None,
+    check_hooks: bool = False,
 ) -> bool:
-    """Point the tmux alert-bell hook at this server (``@mp_bell_url``) when the value differs."""
+    """Update ``@mp_bell_url`` if needed and optionally warn about missing global bell hooks."""
     if not _BELL_URL_RE.fullmatch(url):
         raise ValueError("Bell URL must be http://127.0.0.1:<port>[/path].")
     run = runner if runner is not None else (lambda argv: run_argv(argv, timeout=5.0))
@@ -169,13 +171,35 @@ def assert_tmux_bell_url(
         raise TimeoutError("tmux show-options timed out")
     if current.returncode != 0:
         raise RuntimeError("tmux server is not running on socket " + socket_name)
-    if current.stdout.decode("utf-8", "replace").strip() == url:
-        return False
-    applied = run([tmux_bin, "-L", socket_name, "set-option", "-g", "@mp_bell_url", url])
-    if applied.timed_out or applied.returncode != 0:
-        raise RuntimeError("tmux set-option @mp_bell_url failed: "
-                           + applied.stderr.decode("utf-8", "replace").strip())
-    return True
+    changed = current.stdout.decode("utf-8", "replace").strip() != url
+    if changed:
+        applied = run([tmux_bin, "-L", socket_name, "set-option", "-g", "@mp_bell_url", url])
+        if applied.timed_out or applied.returncode != 0:
+            raise RuntimeError("tmux set-option @mp_bell_url failed: "
+                               + applied.stderr.decode("utf-8", "replace").strip())
+    if check_hooks:
+        ok, missing = verify_tmux_bell_hooks(socket_name, tmux_bin=tmux_bin, runner=run)
+        if not ok:
+            _log(f"WARNING: missing tmux bell hooks on {socket_name}: {', '.join(missing)}")
+    return changed
+
+
+def verify_tmux_bell_hooks(
+    socket_name: str, *, tmux_bin: str = "tmux", runner: Callable[[Sequence[str]], ProcessResult] | None = None,
+) -> tuple[bool, list[str]]:
+    """Return whether both global ingress/watch hooks have commands, and list any missing hooks."""
+    run = runner if runner is not None else (lambda argv: run_argv(argv, timeout=5.0))
+    hooks = run([tmux_bin, "-L", socket_name, "show-hooks", "-g"])
+    if hooks.timed_out:
+        raise TimeoutError("tmux show-hooks timed out")
+    if hooks.returncode != 0:
+        raise RuntimeError("tmux show-hooks failed on socket " + socket_name)
+    present = {
+        parts[0] for line in hooks.stdout.decode("utf-8", "replace").splitlines()
+        if len(parts := line.split(maxsplit=1)) == 2 and parts[1] not in {"''", '""'}
+    }
+    missing = [hook for hook in _BELL_HOOKS if hook not in present]
+    return not missing, missing
 
 
 def core_background_jobs(
@@ -199,8 +223,8 @@ def core_background_jobs(
                                   initial_delay_s=CACHE_SWEEP_DELAY_SECONDS, timeout_s=600.0))
     if tmux_socket is not None and bell_url is not None:
         jobs.append(BackgroundJob(
-            "tmux-bell-url", lambda: assert_tmux_bell_url(tmux_socket, bell_url), interval_s=60.0, timeout_s=15.0,
-            retry_s=2.0,
+            "tmux-bell-url", lambda: assert_tmux_bell_url(tmux_socket, bell_url, check_hooks=True),
+            interval_s=60.0, timeout_s=20.0, retry_s=2.0,
         ))
     for bundle in bundles:
         provider = getattr(bundle, "background_jobs", None)

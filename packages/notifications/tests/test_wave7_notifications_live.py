@@ -5,19 +5,24 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager
 from http.cookies import SimpleCookie
+from functools import partial
 import json
 import os
 from pathlib import Path
+import re
+import stat
+import threading
 from typing import Any
 from urllib.parse import quote, urlencode
 
+import pytest
 from tornado.httpclient import AsyncHTTPClient
 from tornado.httpserver import HTTPServer
 from tornado.netutil import bind_sockets
 
 from mpcore.credentials import CredentialBroker, SecretRef
 from mpnotifications.bundle import NotificationsBundle, _PushHookState, _read_first_cwd
-from mpnotifications.router import NotificationRouter
+from mpnotifications.router import NotificationRouter, subscription_client_id
 from mpworkspace.app import close_workspace_app, create_workspace_app
 from mpworkspace.config import WorkspaceConfig, hash_password
 
@@ -52,9 +57,9 @@ def _make_config(tmp_path: Path, *, require_password: bool = True) -> WorkspaceC
 
 
 @asynccontextmanager
-async def _serve_notifications(tmp_path: Path, bundle: NotificationsBundle, *, require_password: bool = True):
+async def _serve_notifications(tmp_path: Path, bundle: NotificationsBundle, *, require_password: bool = True, tmux_ops=None):
     config = _make_config(tmp_path, require_password=require_password)
-    app = create_workspace_app(config, bundles=(bundle,))
+    app = create_workspace_app(config, bundles=(bundle,), tmux_ops=tmux_ops)
     server = HTTPServer(app)
     sockets = bind_sockets(0, "127.0.0.1")
     server.add_sockets(sockets)
@@ -69,7 +74,7 @@ async def _serve_notifications(tmp_path: Path, bundle: NotificationsBundle, *, r
         close_workspace_app(app)
 
 
-def _make_router(tmp_path: Path, sent: list[tuple[str, dict[str, Any]]], *, clock) -> NotificationRouter:
+def _make_router(tmp_path: Path, sent: list[tuple[str, dict[str, Any]]], *, clock, sender=None) -> NotificationRouter:
     key_file = tmp_path / "vapid-private.key"
     key_file.write_text(_VAPID_PRIV, encoding="utf-8")
     os.chmod(key_file, 0o600)
@@ -83,7 +88,8 @@ def _make_router(tmp_path: Path, sent: list[tuple[str, dict[str, Any]]], *, cloc
         CredentialBroker(env={}),
         dedup_window_s=0.0,
         target_cooldown_s=0.0,
-        sender=_sender,
+        sender=sender or _sender,
+        max_parallel_sends=8,
         resolver=lambda _host: ("93.184.216.34",),
         vapid_ref=SecretRef(name="vapid", source="plain_file", location=str(key_file)),
         clock=clock,
@@ -732,3 +738,293 @@ def test_push_sub_accepts_extra_browser_subscription_fields(tmp_path: Path) -> N
             assert resp.code == 200, (resp.code, resp.body)
 
     asyncio.run(run())
+
+
+async def _post_json(http, base, route, raw, *, headers=None):
+    result = await http.fetch(base + route, method="POST", body=json.dumps(raw).encode(),
+                              headers={"Content-Type": "application/json", **(headers or {})}, raise_error=False)
+    assert result.code == 200, (result.code, result.body)
+    return json.loads(result.body)
+
+
+def test_inflight_hook_reservation_excludes_only_the_same_identity():
+    state = _PushHookState(clock=lambda: 1000.0)
+    first = ("/work/project", "ask", "", "@1")
+    second = ("/work/project", "ask", "", "@2")
+    assert state.reserve(first) is None
+    assert state.reserve(first) == "debounced"
+    assert state.reserve(second) is None
+    assert not state.should_yield_bell_to_ask(first[0], wid="@1")
+    state.finish(first, True)
+    state.finish(second, False)
+    assert state.should_yield_bell_to_ask(first[0], wid="@1")
+    assert not state.should_yield_bell_to_ask(first[0], wid="@2")
+    assert state.reserve(second) is None
+
+
+def test_session_and_window_identity_controls_debounce_and_yield(tmp_path):
+    sent = []
+    router = _make_router(tmp_path, sent, clock=lambda: 1000.0)
+    router.subscribe("phone", _SUB_ENDPOINT, scope="workspace-bell", p256dh="stub", auth="stub")
+    bundle = NotificationsBundle(router)
+
+    async def check():
+        async with _serve_notifications(tmp_path, bundle) as (http, base, _):
+            post = partial(_post_json, http, base)
+            ask = {"hook_event_name": "Notification", "notification_type": "permission_prompt",
+                   "cwd": "/same/path", "session_id": "first-session"}
+            assert (await post("/api/push/notify", ask))["sent"] == 1
+            assert sent[-1][1]["sid"] == "first-session"
+            assert sent[-1][1]["title"].endswith(bundle._composer.messages.state_waiting_approval)
+            assert (await post("/api/push/bell", {"p": "/same/path", "s": "first-session"}))["skipped"] == "same-event"
+            assert (await post("/api/push/bell", {"p": "/same/path", "s": "second-session"}))["sent"] == 1
+            assert (await post("/api/push/bell", {"p": "/same/path", "s": "third-session"}))["sent"] == 1
+            for wid in ("@1", "@2"):
+                assert (await post("/api/push/bell?wid=" + quote(wid), {"p": "/other/path", "pid": "%1"}))["sent"] == 1
+                assert sent[-1][1]["wid"] == wid and sent[-1][1]["pid"] == "%1"
+            assert sent[-2][1]["tag"] != sent[-1][1]["tag"]
+            for sid in ("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeef"):
+                assert (await post("/api/push/bell", {"p": "/" + "x" * 149, "s": sid}))["sent"] == 1
+            assert sent[-2][1]["tag"][:120] != sent[-1][1]["tag"][:120]
+            assert (await post("/api/push/bell", {"p": "/other/path"}))["skipped"] == "debounced"
+
+    asyncio.run(check())
+
+
+def test_undelivered_permission_prompt_cannot_suppress_next_bell(tmp_path):
+    router = _make_router(tmp_path, [], clock=lambda: 1000.0)
+
+    class Desktop:
+        enabled = True
+
+        def dispatch(self, _title, _body):
+            return {"delivered": False}
+
+    bundle = NotificationsBundle(router, desktop=Desktop())
+    watch_refresh = threading.Event()
+
+    class TmuxOps:
+        def _notify_windows_changed(self):
+            watch_refresh.set()
+
+    async def check():
+        async with _serve_notifications(tmp_path, bundle, tmux_ops=TmuxOps()) as (http, base, _):
+            ask = await _post_json(http, base, "/api/push/notify", {
+                "notification_type": "permission_prompt", "cwd": "/work/project", "session_id": "session-A",
+            })
+            assert ask["total"] == ask["live_sent"] == 0
+            assert await asyncio.to_thread(watch_refresh.wait, 2)
+            await asyncio.gather(*bundle._desktop_tasks)
+            live = bundle._watch_hub.subscribe()
+            token = bundle._register_live_sub("local", live)
+            try:
+                bell = await _post_json(http, base, "/api/push/bell", {"p": "/work/project", "s": "session-A"})
+                assert bell["live_sent"] == 1 and "skipped" not in bell
+                assert (await live.get(timeout=2)).event == "watch_sync"
+                assert (await live.get(timeout=2)).data["source"] == "bell"
+            finally:
+                bundle._unregister_live_sub(token)
+                live.close()
+
+    asyncio.run(check())
+
+
+def test_post_compact_and_consumed_legacy_trigger_and_transcript_sid(tmp_path):
+    sent = []
+    router = _make_router(tmp_path, sent, clock=lambda: 1000.0)
+    router.subscribe("phone", _SUB_ENDPOINT, scope="workspace-bell", p256dh="stub", auth="stub")
+    root = tmp_path / "sessions"
+    root.mkdir()
+    sid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    transcript = root / f"{sid}.jsonl"
+    transcript.write_text(json.dumps({"cwd": "/work/repo"}) + "\n", encoding="utf-8")
+    bundle = NotificationsBundle(router, sessions_root=root)
+
+    async def check():
+        async with _serve_notifications(tmp_path, bundle) as (http, base, _):
+            post = partial(_post_json, http, base, "/api/push/notify")
+            legacy = {"hook_event_name": "SessionStart", "source": "compact", "transcript_path": str(transcript)}
+            assert (await post({**legacy, "hook_event_name": "PreCompact", "trigger": "auto"}))["noted"] == "auto"
+            assert (await post(legacy))["skipped"] == "auto-compact"
+            assert (await post(legacy))["sent"] == 1
+            assert sent[-1][1]["source"] == "compact" and sent[-1][1]["sid"] == sid
+            assert (await post({"hook_event_name": "PostCompact", "trigger": "auto"}))["skipped"] == "auto-compact"
+            assert (await post({"hook_event_name": "PostCompact", "trigger": "manual", "cwd": "/manual"}))["sent"] == 1
+            assert sent[-1][1]["source"] == "compact"
+            assert sent[-1][1]["title"].endswith(bundle._composer.messages.state_compacted)
+            assert (await post({"hook_event_name": "Notification", "notification_type": "permission_prompt",
+                                "transcript_path": str(transcript)}))["sent"] == 1
+            assert sent[-1][1]["sid"] == sid
+            assert sent[-1][1]["title"].endswith(bundle._composer.messages.state_waiting_approval)
+            invalid = await http.fetch(base + "/api/push/notify", method="POST",
+                                       body=b'{"hook_event_name":"Stop","notification_type":"permission_prompt"}',
+                                       raise_error=False)
+            assert invalid.code == 400
+
+    asyncio.run(check())
+
+
+def test_targeted_device_test_rotation_and_masked_ack_ledger(tmp_path, caplog):
+    caplog.set_level("INFO", logger="mpnotifications.bundle")
+    sent = []
+    windows = "https://wns2-ch1p.notify.windows.com/windows-endpoint-token"
+    old = "https://web.push.apple.com/expired-endpoint-token"
+    renewed = "https://web.push.apple.com/renewed-endpoint-token"
+    gone = "https://web.push.apple.com/gone-endpoint-token"
+
+    def send(sub, data, *_):
+        sent.append((sub["endpoint"], json.loads(data)))
+        return 410 if sub["endpoint"] in {old, gone} else 201
+
+    router = _make_router(tmp_path, sent, clock=lambda: 1000.0, sender=send)
+    bundle = NotificationsBundle(router)
+
+    async def check():
+        async with _serve_notifications(tmp_path, bundle) as (http, base, _):
+            auth = await _login_headers(http, base)
+            post = partial(_post_json, http, base, headers=auth)
+
+            async def register(endpoint, **extra):
+                return await post("/api/push/sub", {"sub": {"endpoint": endpoint,
+                                   "keys": {"p256dh": _VALID_P256DH, "auth": _VALID_AUTH}}, **extra})
+
+            await register(windows)
+            await register(old)
+            await register(gone)
+            targeted = await post("/api/push/test", {"endpoint": old})
+            assert targeted["ok"] is targeted["all_ok"] is targeted["partial"] is False
+            assert targeted["sent"] == 0 and targeted["failed"] == targeted["total"] == 1
+            assert targeted["targets"][0]["http_status"] == 410
+            assert targeted["targets"][0]["host"] == "web.push.apple.com"
+            assert [endpoint for endpoint, _ in sent] == [old]
+            rotation = await register(renewed, previous_endpoint=gone)
+            assert rotation["replaced"] is True and rotation["count"] == 2
+            assert (await post("/api/push/test", {"endpoint": gone}))["status"] == "no_targets"
+            await register(gone)
+            aggregate = await post("/api/push/test", {"endpoint": gone, "client_id": subscription_client_id(windows)})
+            assert aggregate["ok"] and aggregate["partial"] and not aggregate["all_ok"]
+            assert aggregate["failed"] == aggregate["sent"] == 1
+            assert {item["host"] for item in aggregate["targets"]} == {"web.push.apple.com", "wns2-ch1p.notify.windows.com"}
+
+            stream = bundle._watch_hub.subscribe()
+            token = bundle._register_live_sub("local", stream)
+            try:
+                assert (await stream.get(timeout=2)).event == "watch_sync"
+                bell = await _post_json(http, base, "/api/push/bell", {"p": "/" + "x" * 149, "s": "session-long"})
+                live = (await stream.get(timeout=2)).data
+            finally:
+                bundle._unregister_live_sub(token)
+                stream.close()
+            notification_id = bell["notification_id"]
+            assert re.fullmatch("[0-9a-f]{32}", notification_id)
+            assert live["id"] == live["event_id"] == notification_id
+            assert sent[-1][1]["id"] == sent[-1][1]["notification_id"] == sent[-1][1]["event_id"] == notification_id
+            ack = {"id": notification_id, "shown": True, "endpoint": renewed, "err": old}
+            assert (await post("/api/push/ack", ack))["acked"] is True
+            assert (await post("/api/push/ack", ack))["acked"] is False
+            ledger = bundle._ledger_path.read_text(encoding="utf-8")
+            assert stat.S_IMODE(bundle._ledger_path.stat().st_mode) == 0o600
+            records = [json.loads(line) for line in ledger.splitlines()]
+            assert records[-2]["ack"] == {"acked": True, "shown": True}
+            assert records[-2]["notification_id"] == records[-2]["event_id"] == notification_id
+            assert records[-2]["targets"][0]["client_id"] == subscription_client_id(renewed)
+            for secret in (windows, old, renewed, gone, _VALID_P256DH, _VALID_AUTH, _VAPID_PRIV,
+                           "windows-endpoint-token", "expired-endpoint-token", "renewed-endpoint-token", "gone-endpoint-token"):
+                assert secret not in ledger and secret not in caplog.text
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("unexpected_error", [False, True])
+def test_slow_or_failing_push_does_not_block_live_desktop_voice(tmp_path, monkeypatch, unexpected_error):
+    from mpnotifications import bundle as implementation
+
+    started, failed, desktop, apple = (threading.Event() for _ in range(4))
+    blocked_url = "https://wns2-ch1p.notify.windows.com/stub"
+    apple_url = "https://web.push.apple.com/stub"
+    monkeypatch.setattr(implementation, "_PUSH_RESPONSE_WAIT_S", 0.15)
+
+    def send(sub, *_):
+        if sub["endpoint"] == blocked_url:
+            started.set()
+            assert failed.wait(3)
+            raise OSError("unavailable endpoint")
+        apple.set()
+        return 201
+
+    class Desktop:
+        enabled = True
+
+        def dispatch(self, _title, _body):
+            desktop.set()
+            return {"delivered": True}
+
+    router = _make_router(tmp_path, [], clock=lambda: 1000.0, sender=send)
+    for client_id, endpoint in (("slow", blocked_url), ("apple", apple_url)):
+        router.subscribe(client_id, endpoint, scope="workspace-bell", p256dh="stub", auth="stub")
+    if unexpected_error:
+        def crash(*_args, **_kwargs):
+            raise RuntimeError("unexpected dispatch error")
+        monkeypatch.setattr(router, "dispatch", crash)
+    bundle = NotificationsBundle(router, desktop=Desktop())
+    heard = []
+    bundle.add_ring_listener(heard.append)
+
+    async def check():
+        async with _serve_notifications(tmp_path, bundle) as (http, base, _):
+            live = bundle._watch_hub.subscribe()
+            token = bundle._register_live_sub("serve", live)
+            try:
+                assert (await live.get(timeout=2)).event == "watch_sync"
+                request = asyncio.create_task(_post_json(http, base, "/api/push/bell", {"p": "/work/project"}))
+                assert (await live.get(timeout=2)).data["source"] == "bell"
+                assert await asyncio.to_thread(desktop.wait, 2)
+                assert len(heard) == 1 and heard[0]["source"] == "bell"
+                result = await asyncio.wait_for(request, 2)
+                assert result["live_sent"] == 1
+                if unexpected_error:
+                    assert result["status"] == "error"
+                else:
+                    assert started.is_set() and apple.is_set()
+                    assert result["status"] == "pending" and len(bundle._push_tasks) == 1
+                    failed.set()
+                    receipt, = await asyncio.wait_for(asyncio.gather(*bundle._push_tasks), 2)
+                    assert [target.status for target in receipt.targets] == ["transport_error", "accepted"]
+            finally:
+                failed.set()
+                bundle._unregister_live_sub(token)
+                live.close()
+
+    asyncio.run(check())
+
+
+def test_composer_deadline_falls_back_without_504(tmp_path):
+    from mpnotifications.messages import NotificationMessages
+
+    release = threading.Event()
+
+    class BlockingComposer:
+        messages = NotificationMessages()
+
+        def compose(self, *_args):
+            release.wait(3)
+            return "late title", "late body", "late tag"
+
+    sent = []
+    router = _make_router(tmp_path, sent, clock=lambda: 1000.0)
+    router.subscribe("device", _SUB_ENDPOINT, scope="workspace-bell", p256dh="stub", auth="stub")
+    bundle = NotificationsBundle(router, composer=BlockingComposer(), composition_timeout_s=0.05)
+
+    async def check():
+        async with _serve_notifications(tmp_path, bundle) as (http, base, _):
+            try:
+                result = await asyncio.wait_for(_post_json(http, base, "/api/push/notify", {
+                    "notification_type": "permission_prompt", "cwd": "/work/project",
+                }), 2)
+                assert result["sent"] == 1
+                assert sent[0][1]["title"] == "project · " + BlockingComposer.messages.state_waiting_approval
+                assert sent[0][1]["body"] == BlockingComposer.messages.fallback_body
+            finally:
+                release.set()
+
+    asyncio.run(check())

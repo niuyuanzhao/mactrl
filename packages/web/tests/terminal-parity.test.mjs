@@ -4,7 +4,7 @@ import { decodeServerFrame, encodePaste, encodeResize, encodeSelectionRelease, e
 import { attachTerminalLifecycle, createTerminalSession } from '../terminal/session.js';
 import {
   KEY_SEQUENCES, NEWLINE_SEQ, UNDO_SEQ,
-  createModifierState, createSysTerminalKeyHandler, createTerminalKeyHandler, createWheelScroller, mountKeyBar,
+  attachTouchScroll, createModifierState, createSysTerminalKeyHandler, createTerminalKeyHandler, createWheelScroller, mountKeyBar,
 } from '../terminal/input-layer.js';
 import { createPasteController, pasteBelongsToField } from '../terminal/paste.js';
 import { createTmuxPoller } from '../terminal/tmux-poller.js';
@@ -2917,30 +2917,43 @@ test('attachVisualViewport updates --vtop/--vvh/--kb and detects keyboard toggle
 
 import { createTerminalSelection, selBarTop } from '../terminal/selection.js';
 
-test('touch selection mode computes rects from cells (WebGL safe), clamps action bar, and copies text', async () => {
-  assert.equal(selBarTop(10, 30, 34, 0, 200), 38, 'too close to top flips below selection');
-  assert.equal(selBarTop(10, 190, 34, 0, 200), 160, 'bottom clamp keeps bar inside host');
-
+function selectionRig() {
   const doc = createFakeDocument();
+  const createElement = doc.createElement;
+  doc.createElement = (...args) => {
+    const el = createElement(...args);
+    for (const key of ['offsetWidth', 'offsetHeight']) {
+      Object.defineProperty(el, key, { get: () => el.classList.contains('ws-sel-handle') ? 44 : 0 });
+    }
+    return el;
+  };
   const win = createFakeWindow({ document: doc });
   const host = doc.createElement('div');
   const screen = doc.createElement('div');
   screen.className = 'xterm-screen';
-  screen.getBoundingClientRect = () => ({ left: 0, top: 0, width: 800, height: 240, right: 800, bottom: 240 });
+  host.getBoundingClientRect = screen.getBoundingClientRect = () => (
+    { left: 0, top: 0, width: 390, height: 240, right: 390, bottom: 240 });
   host.appendChild(screen);
   doc.body.appendChild(host);
+  const keybar = doc.createElement('div');
+  doc.body.appendChild(keybar);
+  keybar.hidden = true;
 
-  let selectedRange = null;
-  let cleared = 0;
+  let range = null;
+  let onChange;
+  const update = (start, end) => { range = { start, end }; onChange?.(); };
   const term = {
-    cols: 80,
-    rows: 24,
+    cols: 39, rows: 24, text: 'hello world',
     buffer: { active: { viewportY: 0 } },
-    selectLines(a, b) { selectedRange = { start: { x: 0, y: a }, end: { x: 80, y: b } }; },
-    select(col, row, len) { selectedRange = { start: { x: col, y: row }, end: { x: col + len, y: row } }; },
-    getSelectionPosition: () => selectedRange,
-    getSelection: () => 'hello world',
-    clearSelection() { cleared++; selectedRange = null; },
+    selectLines(a, b) { update({ x: 0, y: a }, { x: this.cols, y: b }); },
+    select(col, row, len) {
+      const wrap = Math.floor((col + len - 1) / this.cols);
+      update({ x: col, y: row }, { x: col + len - wrap * this.cols, y: row + wrap });
+    },
+    onSelectionChange(fn) { onChange = fn; return { dispose() { onChange = null; } }; },
+    getSelectionPosition: () => range,
+    getSelection() { return this.text; },
+    clearSelection() { range = null; onChange?.(); },
   };
   const notes = [];
   const copied = [];
@@ -2949,23 +2962,157 @@ test('touch selection mode computes rects from cells (WebGL safe), clamps action
     window: win,
     getTerminal: () => term,
     getHost: () => host,
+    getActionBarHost: () => keybar,
     notify: (m) => notes.push(m),
     writeClip: async (text) => { copied.push(text); return true; },
     raf: (fn) => fn(),
   });
+  return { doc, win, host, keybar, term, notes, copied, sel };
+}
+
+test('touch selection docks without renderer rects and restores the keybar on copy or external clear', async () => {
+  assert.equal(selBarTop(100, 120, 0, 0, 200), 38, 'the default 54px bar and 8px gap fit above');
+  assert.equal(selBarTop(10, 30, 54, 0, 200), 38, 'flips below when the measured height does not fit above');
+  assert.equal(selBarTop(10, 190, 54, 0, 200), 6, 'uses the edge with more free space if neither fits');
+  const { doc, host, keybar, term, notes, copied, sel } = selectionRig();
   assert.equal(sel.enter(25, 'main'), true);
-  assert.equal(sel.active, true);
+  assert.deepEqual(term.getSelectionPosition(), { start: { x: 0, y: 2 }, end: { x: 39, y: 2 } });
+  const bar = doc.querySelector('.ws-sel-bar');
+  assert.equal(bar.parentNode, doc.body, 'a hidden host uses a floating bar');
+  keybar.hidden = false;
+  sel.paintSoon();
+  assert.equal(bar.parentNode, keybar);
+  assert.equal(keybar.classList.contains('has-selection-bar'), true);
   assert.equal(host.classList.contains('term-selecting'), true);
   assert.equal(doc.querySelectorAll('.ws-sel-handle').length, 2);
-  const copyBtn = doc.querySelector('[data-sel-action="copy"]');
-  assert.ok(copyBtn, 'copy button mounted');
+  assert.equal(doc.querySelector('[data-sel-action="math"]'), null);
   assert.equal(sel.extendTo(150, 35, 'main'), true);
-  await sel.doCopy();
+  term.text = '';
+  assert.equal(await sel.doCopy(), false);
+  assert.equal(notes.at(-1), '没有可复制的选中内容');
+  assert.equal(sel.active, true);
+  term.text = 'hello world';
+  assert.equal(await sel.doCopy(), true);
   assert.deepEqual(copied, ['hello world']);
   assert.equal(notes.at(-1), '已复制 11 个字符');
   assert.equal(sel.active, false);
-  assert.equal(cleared >= 1, true);
+  assert.equal(keybar.classList.contains('has-selection-bar'), false);
   assert.equal(doc.querySelectorAll('.ws-sel-handle').length, 0);
+
+  sel.enter(25, 'main');
+  term.clearSelection();
+  assert.equal(sel.active, false, 'xterm clearing the range also removes the overlay');
+  assert.equal(keybar.classList.contains('has-selection-bar'), false);
+});
+
+test('touch selection preserves the grab point, snaps wide glyphs and keeps capture through crossing', () => {
+  const { doc, win, term, sel } = selectionRig();
+  win.visualViewport = { width: 390, height: 240, offsetTop: 0, offsetLeft: 0 };
+  term.buffer.active.getLine = () => ({ getCell: (x) => ({ getWidth: () => x === 5 ? 0 : 1 }) });
+  sel.enter(25, 'main');
+  term.select(0, 2, 8);
+  const a = doc.querySelector('.ws-sel-a');
+  const x = parseFloat(a.style.left) + 16;
+  const y = parseFloat(a.style.top) - 12;
+  let capture;
+  a.setPointerCapture = (id) => { capture = id; };
+  a.hasPointerCapture = (id) => capture === id;
+  a.releasePointerCapture = () => { capture = null; };
+  const pointer = (type, dx, id = 7) => a.dispatch(type, { pointerId: id, clientX: x + dx, clientY: y });
+  const range = () => [term.getSelectionPosition().start.x, term.getSelectionPosition().end.x];
+  pointer('pointerdown', 0);
+  assert.equal(capture, 7);
+  pointer('pointermove', 1);
+  pointer('pointermove', 30, 8);
+  assert.deepEqual(range(), [0, 8]);
+  pointer('pointermove', 50);
+  assert.deepEqual(range(), [4, 8], 'the start edge skips the wide glyph continuation');
+  pointer('pointermove', 90);
+  assert.deepEqual(range(), [8, 9]);
+  assert.equal(doc.querySelector('.ws-sel-b'), a, 'the captured element takes its new role');
+  pointer('pointermove', 100);
+  assert.deepEqual(range(), [8, 10]);
+  pointer('pointercancel', 100);
+  assert.equal(capture, null);
+  pointer('pointermove', 110);
+  assert.deepEqual(range(), [8, 10]);
+});
+
+test('touch selection reaches far-edge columns, keeps origin line on upward drag, and dismisses on resize or scrolled text change', () => {
+  const { doc, win, term, sel } = selectionRig();
+  let onResize;
+  let onScroll;
+  term.onResize = (fn) => { onResize = fn; return { dispose() { onResize = null; } }; };
+  term.onScroll = (fn) => { onScroll = fn; return { dispose() { onScroll = null; } }; };
+  term.hasSelection = () => term.getSelectionPosition() !== null;
+  win.visualViewport = { width: 390, height: 240, offsetTop: 0, offsetLeft: 0 };
+
+  // Upward extendTo from line 4 to line 2 keeps line 4 included (fixed at end of line 4).
+  sel.enter(45, 'main');
+  assert.deepEqual(term.getSelectionPosition(), { start: { x: 0, y: 4 }, end: { x: 39, y: 4 } });
+  sel.extendTo(50, 25, 'main');
+  assert.deepEqual(term.getSelectionPosition(), { start: { x: 5, y: 2 }, end: { x: 39, y: 4 } });
+
+  // Edge-shifted start handle A reaches far-right col 39 in a single drag to x=390.
+  term.select(0, 2, 8);
+  const a = doc.querySelector('.ws-sel-a');
+  const grabX = parseFloat(a.style.left) + 16;
+  const grabY = parseFloat(a.style.top);
+  a.dispatch('pointerdown', { pointerId: 9, clientX: grabX, clientY: grabY });
+  a.dispatch('pointermove', { pointerId: 9, clientX: 390, clientY: grabY });
+  assert.equal(term.getSelectionPosition().end.x, 39, 'far-right column is reachable from edge-shifted A');
+  a.dispatch('pointerup', { pointerId: 9, clientX: 390, clientY: grabY });
+
+  // Output scroll that shifts different text under fixed coordinates dismisses selection.
+  term.text = 'shifted line';
+  onScroll?.();
+  assert.equal(sel.active, false, 'output scroll changing selected text clears stale selection');
+
+  // Column/row resize dismisses selection cleanly instead of leaving stale row/col highlight.
+  sel.enter(25, 'main');
+  assert.equal(sel.active, true);
+  onResize?.();
+  assert.equal(sel.active, false, 'terminal resize clears selection');
+});
+
+test('an active selection dismisses only on a confirmed single touch tap', () => {
+  const doc = createFakeDocument();
+  const host = doc.createElement('div');
+  const control = doc.createElement('button');
+  host.appendChild(control);
+  const timers = createFakeTimers();
+  const point = (identifier, x = 24, target = host) => ({ identifier, clientX: x, clientY: 120, target });
+  const event = (name, touches, changedTouches = touches, target = host) =>
+    host.dispatch(name, { touches, changedTouches, target });
+  let dismissals = 0;
+  const dispose = attachTouchScroll(host, { cancel() {}, scroll() { assert.fail('selection must not scroll'); } }, {
+    isSelecting: () => true,
+    onExitSelect: () => dismissals++,
+    now: () => timers.now,
+  });
+  const t = point(1);
+  event('touchstart', [t]);
+  assert.equal(dismissals, 0, 'touchstart is not enough to dismiss');
+  event('touchmove', [point(1, 42)]);
+  event('touchend', [], [t]);
+  event('touchstart', [t]);
+  event('touchend', [], [point(2)]);
+  event('touchstart', [t]);
+  doc.dispatch('touchstart', { touches: [t, point(2, 24, control)] });
+  event('touchend', [], [t]);
+  event('touchstart', [t]);
+  event('touchcancel', [], [t]);
+  event('touchend', [], [t]);
+  event('touchstart', [point(1, 24, control)], undefined, control);
+  event('touchend', [], [point(1, 24, control)], control);
+  event('touchstart', [t]);
+  timers.advance(450);
+  event('touchend', [], [t]);
+  assert.equal(dismissals, 0);
+  event('touchstart', [t]);
+  event('touchend', [], [point(1, 25)]);
+  assert.equal(dismissals, 1);
+  dispose();
 });
 
 

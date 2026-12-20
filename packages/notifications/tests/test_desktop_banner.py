@@ -203,7 +203,10 @@ def test_bell_route_posts_banner_after_push_and_debounce_suppresses_it(tmp_path:
                 return json.loads(resp.body)
 
             first = await bell()
-            assert set(first) == {"ok", "sent", "total", "status", "notification_id", "targets"} and first["sent"] == 1
+            assert set(first) == {
+                "ok", "sent", "failed", "all_ok", "partial", "total", "live_sent",
+                "status", "notification_id", "targets",
+            } and first["sent"] == 1 and first["all_ok"] is True and first["failed"] == 0
             for _ in range(200):
                 if runner.banners():
                     break

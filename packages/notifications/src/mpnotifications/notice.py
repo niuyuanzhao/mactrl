@@ -23,6 +23,7 @@ PENDING_TAIL_CAP = 32 * 1024 * 1024
 CONTEXT_TAIL_CAP = 8 * 1024 * 1024
 HEAD_LINES = 500
 TRANSCRIPT_MAX_AGE_S = 300.0
+DEFAULT_SUMMARY_TIMEOUT_S = 4.0
 SUMMARY_LINE_CHARS = 40
 ACTION_WIDTH = 56
 _SESSION_ID = re.compile(r"[0-9A-Za-z-]{8,64}")
@@ -229,7 +230,7 @@ def compose_notice(
     return title, "\n".join(rows) or messages.fallback_body, "bell:" + (proj or win or "-")
 
 
-def gateway_summarizer(url: str, model: str, *, client_label: str, timeout_s: float = 12.0) -> Summarizer:
+def gateway_summarizer(url: str, model: str, *, client_label: str, timeout_s: float = DEFAULT_SUMMARY_TIMEOUT_S) -> Summarizer:
     """Return a prompt -> text function posting one user message to an Anthropic-compatible gateway."""
 
     def summarize(prompt: str) -> str:
@@ -323,7 +324,7 @@ class BellNoticeComposer:
         )
         try:
             state, line = parse_summary(self._summarize(prompt), self._messages)
-        except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+        except Exception as exc:
             _LOG.warning("Bell notice summary failed; using transcript facts only (%s).", type(exc).__name__)
             return "", ""
         if any(phrase.lower() in line.lower() for phrase in self._messages.dismissive_phrases):

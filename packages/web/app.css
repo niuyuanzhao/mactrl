@@ -1420,7 +1420,8 @@ body.files-left-of-term #gutter-files:is(:hover, .is-dragging),
   .ws-keybar-host { display: block; }
 }
 
-.ws-keybar {
+.ws-keybar,
+.ws-keybar-host > .ws-sel-bar.is-docked {
   display: flex;
   flex-wrap: nowrap;
   gap: 5px;
@@ -1433,6 +1434,14 @@ body.files-left-of-term #gutter-files:is(:hover, .is-dragging),
   -webkit-overflow-scrolling: touch;
   background-color: var(--keybar-bg);
   border-top: 1px solid var(--border);
+}
+
+.ws-keybar-host.has-selection-bar > .ws-keybar { display: none; }
+
+/* Keep transient copy feedback off the touch controls. */
+.ws-shell:has(.ws-keybar-host.has-selection-bar) > .ws-toast {
+  margin-bottom: calc(var(--ctl-lg-h) + 7px);
+  pointer-events: none;
 }
 
 .ws-keybar > button,
@@ -1693,58 +1702,94 @@ body.files-left-of-term #gutter-files:is(:hover, .is-dragging),
   font-weight: 600;
 }
 
+.ws-sel-insets {
+  position: fixed;
+  visibility: hidden;
+  pointer-events: none;
+  padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px)
+    env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px);
+}
+
+.ws-sel-connectors {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 65;
+  fill: none;
+  stroke: var(--status-active-accent);
+  stroke-width: 2px;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
 .ws-sel-handle {
   position: fixed;
   width: var(--ctl-lg-h);
   height: var(--ctl-lg-h);
-  margin: -22px 0 0 -22px;
-  z-index: 66;
+  transform: translate(-50%, -50%);
+  z-index: 67;
   touch-action: none;
+  cursor: grab;
 }
+
+.ws-sel-handle:active { cursor: grabbing; }
 
 .ws-sel-handle::before {
   content: '';
   position: absolute;
   left: 50%;
   top: 50%;
-  width: 14px;
-  height: 14px;
+  width: 17px;
+  height: 17px;
   transform: translate(-50%, -50%);
-  border-radius: 50%;
   background: var(--status-active-accent);
   border: 2px solid var(--surface);
+  pointer-events: none;
 }
 
-.ws-sel-handle::after {
-  content: "";
-  position: absolute;
-  left: calc(50% - 1px);
-  top: 6px;
-  width: 2px;
-  height: 12px;
-  background: var(--status-active-accent);
-}
+.ws-sel-a::before { border-radius: 80% 80% 80% 18%; }
+.ws-sel-b::before { border-radius: 80% 18% 80% 80%; }
 
-.ws-sel-bar {
+.ws-sel-bar:not(.is-docked) {
   position: fixed;
-  z-index: 67;
+  z-index: 66;
   display: flex;
   gap: 4px;
   padding: 4px;
   border-radius: var(--ctl-md-r);
   border: 1px solid var(--border);
   background: var(--surface-raised);
+  overflow-x: auto;
+  scrollbar-width: none;
+  touch-action: pan-x;
+}
+
+.ws-sel-bar:not(.is-docked).is-over-handles {
+  z-index: 68;
 }
 
 .ws-sel-bar > button {
-  min-width: 56px;
-  height: var(--ctl-lg-h);
+  flex: 0 0 auto;
+  min-width: var(--ctl-lg-h);
+  min-height: var(--ctl-lg-h);
   padding: 0 8px;
   border-radius: var(--ctl-lg-r);
   border: 0;
   background: var(--btn-bg);
   color: var(--text);
   font: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.ws-sel-bar.is-docked > button { flex: 1 0 auto; }
+
+.ws-sel-bar > [data-sel-action="copy"] {
+  background: var(--accent);
+  color: var(--accent-fg);
+  font-weight: 600;
 }
 
 .box-sel-ov { position: fixed; inset: 0; z-index: 96; cursor: crosshair; touch-action: none; }

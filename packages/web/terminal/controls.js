@@ -28,7 +28,8 @@ export function createTerminalControls({
   isReadMode = () => false,
   onToggleReadMode = null,
   onAskSelection = null,
-  onOpenMath = null,
+  canAskSelection = null,
+  onDismissSelection = null,
   notify = () => {},
   isDetachedSurface = false,
 } = {}) {
@@ -36,6 +37,8 @@ export function createTerminalControls({
   const offs = [];
   let activeTarget = 'main';
   let keyBar = null;
+  let keybarHost = null;
+  let windowBlurred = false;
 
   const target = () => (activeTarget === 'sys' && isSysOpen() && sessions.sys ? 'sys' : 'main');
   const sendStdinTo = (channel, data) => sessions[channel]?.send?.(encodeStdin(data)) ?? false;
@@ -63,11 +66,11 @@ export function createTerminalControls({
     window: win,
     getTerminal: (ch) => getView(ch)?.xterm ?? null,
     getHost: (ch) => viewports.get(ch) ?? null,
+    getActionBarHost: () => keybarHost,
     onAsk: onAskSelection,
-    onMath: onOpenMath,
+    canAsk: canAskSelection,
     onRestoreFocus: (ch) => {
-      setTarget(ch);
-      focusTerminal();
+      if (ch === target()) focusTerminal();
     },
     notify,
   }) : null;
@@ -119,14 +122,18 @@ export function createTerminalControls({
   function setTarget(channel, { collapsing = false } = {}) {
     const next = channel === 'sys' && isSysOpen() && sessions.sys ? 'sys' : 'main';
     if (next === 'main' && (activeTarget === 'sys' || collapsing)) releaseSysSelection();
+    if (next !== activeTarget || collapsing) onDismissSelection?.();
     activeTarget = next;
-    if (selection?.active && selection.target !== next) selection.exit();
+    if (selection?.active && (collapsing || selection.target !== next)) selection.exit();
   }
 
   function attachViewport(channel, el, focusRegion = el) {
     if (!el || typeof el.addEventListener !== 'function') return;
     viewports.set(channel, el);
-    const markActive = () => setTarget(channel);
+    const markActive = (event) => {
+      if (event?.isPrimary === false) return;
+      setTarget(channel);
+    };
     focusRegion.addEventListener('pointerdown', markActive, true);
     focusRegion.addEventListener('focusin', markActive);
     offs.push(() => {
@@ -165,7 +172,14 @@ export function createTerminalControls({
     offs.push(attachTouchScroll(el, scrollerFor(channel), {
       onTap: focusTerminal,
       isSelecting: () => Boolean(selection?.isSelecting(channel)),
-      onEnterSelect: selection ? (clientY) => selection.enter(clientY, channel) : null,
+      onEnterSelect: selection ? (clientY) => (
+        channel === target()
+        && !windowBlurred
+        && doc.visibilityState !== 'hidden'
+        && !doc.activeElement?.closest?.('dialog, [role="dialog"]')
+        && !doc.querySelector?.('dialog[open], [role="dialog"]:not([hidden])')
+        && selection.enter(clientY, channel)
+      ) : null,
       onExtendSelect: selection ? (x, y) => selection.extendTo(x, y, channel) : null,
       onExitSelect: selection ? () => selection.exit(channel) : null,
     }));
@@ -183,13 +197,47 @@ export function createTerminalControls({
       onPasteClipboard: () => { void paste.pasteFromClipboard(win?.navigator?.clipboard); },
       onPasteImageFile: (file) => { void paste.sendImage(file); },
     });
+    keybarHost = host;
+    if (selection?.active) selection.paintSoon();
     return keyBar;
   }
 
   if (!isDetachedSurface && doc && typeof doc.addEventListener === 'function') {
     const onPaste = (event) => paste.handlePasteEvent(event);
+    const dismissSelection = () => {
+      selection?.exit();
+      onDismissSelection?.();
+    };
+    const onVisibilityChange = () => { if (doc.visibilityState === 'hidden') dismissSelection(); };
+    const onDialogFocus = (event) => {
+      if (event.target?.closest?.('dialog, [role="dialog"]')) dismissSelection();
+    };
+    const onSelectionDismissKey = (event) => {
+      if (event.key !== 'Escape') return;
+      onDismissSelection?.();
+      if (selection?.exit()) event.preventDefault();
+    };
+    const onBlur = () => { windowBlurred = true; dismissSelection(); };
+    const onFocus = () => { windowBlurred = false; };
+    const repaintSelection = () => { if (selection?.active) selection.paintSoon(); };
     doc.addEventListener('paste', onPaste, true);
-    offs.push(() => doc.removeEventListener('paste', onPaste, true));
+    doc.addEventListener('visibilitychange', onVisibilityChange);
+    doc.addEventListener('focusin', onDialogFocus);
+    doc.addEventListener('keydown', onSelectionDismissKey, true);
+    win?.addEventListener?.('blur', onBlur);
+    win?.addEventListener?.('focus', onFocus);
+    win?.addEventListener?.('pagehide', dismissSelection);
+    win?.addEventListener?.('resize', repaintSelection);
+    offs.push(() => {
+      doc.removeEventListener('paste', onPaste, true);
+      doc.removeEventListener('visibilitychange', onVisibilityChange);
+      doc.removeEventListener('focusin', onDialogFocus);
+      doc.removeEventListener('keydown', onSelectionDismissKey, true);
+      win?.removeEventListener?.('blur', onBlur);
+      win?.removeEventListener?.('focus', onFocus);
+      win?.removeEventListener?.('pagehide', dismissSelection);
+      win?.removeEventListener?.('resize', repaintSelection);
+    });
     offs.push(attachTerminalLifecycle({
       window: win,
       document: doc,
@@ -205,11 +253,13 @@ export function createTerminalControls({
         if (isSysOpen()) getView('sys')?.fit?.({ resetGuard: true });
       },
       onViewportChange: () => {
+        repaintSelection();
         if (fitTimer !== null) clearTimeout(fitTimer);
         fitTimer = setTimeout(() => {
           fitTimer = null;
           getView('main')?.fit?.();
           if (isSysOpen()) getView('sys')?.fit?.();
+          repaintSelection();
         }, 120);
       },
     }));
@@ -235,6 +285,7 @@ export function createTerminalControls({
       for (const s of scrollers.values()) s.cancel();
       keyBar?.dispose();
       keyBar = null;
+      keybarHost = null;
     },
   };
 }

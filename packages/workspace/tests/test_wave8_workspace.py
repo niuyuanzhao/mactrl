@@ -44,6 +44,7 @@ from mpworkspace.background import (
     BackgroundLoops,
     assert_tmux_bell_url,
     core_background_jobs,
+    verify_tmux_bell_hooks,
     sweep_derivative_caches,
 )
 from mpworkspace.config import WorkspaceConfig
@@ -1732,3 +1733,22 @@ def test_isolated_tmux_wait_for_realtime_watch_latency_and_zero_orphans(tmp_path
     finally:
         _iso_tmux("kill-server")
         shutil.rmtree(tmux_tmpdir, ignore_errors=True)
+
+
+def test_tmux_bell_health_reports_missing_hooks_when_url_is_already_set(capsys):
+    url = "http://127.0.0.1:12345/api/push/bell"
+    calls = []
+    table = ["alert-bell[0] refresh-menubar\nalert-bell[80] wait-for -S mp_ws_tmux\n"]
+
+    def run(argv):
+        calls.append(argv)
+        text = url if argv[3] == "show-options" else table[0]
+        return ProcessResult(argv=argv, returncode=0, stdout=text.encode(), stderr=b"", timed_out=False, duration_ms=0.0)
+
+    assert verify_tmux_bell_hooks("isolated-test", runner=run) == (False, ["alert-bell[1]"])
+    assert assert_tmux_bell_url("isolated-test", url, runner=run, check_hooks=True) is False
+    assert "[workspace] WARNING: missing tmux bell hooks on isolated-test: alert-bell[1]" in capsys.readouterr().err
+    table[0] += "alert-bell[1] run-shell -b curl\n"
+    assert verify_tmux_bell_hooks("isolated-test", runner=run) == (True, [])
+    assert assert_tmux_bell_url("isolated-test", url, runner=run) is False
+    assert [argv[3] for argv in calls] == ["show-hooks", "show-options", "show-hooks", "show-hooks", "show-options"]

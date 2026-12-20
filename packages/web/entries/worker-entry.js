@@ -82,11 +82,16 @@ async function postAck(scope, body) {
   }
 }
 
+function decodeVapidKey(key) {
+  const bytes = atob(key.replace(/-/g, '+').replace(/_/g, '/'));
+  return Uint8Array.from(bytes, (byte) => byte.charCodeAt(0));
+}
+
 export function installNotificationHandlers(scope) {
   scope.addEventListener('push', (event) => {
     const { title, ...options } = buildPushPayload(event);
     const { payload, error: parseError } = parsePushJson(event);
-    const id = typeof payload.id === 'string' || typeof payload.id === 'number' ? String(payload.id).slice(0, 40) : '-';
+    const id = typeof payload.id === 'string' || typeof payload.id === 'number' ? String(payload.id).slice(0, 64) : '-';
     // Reduced retries for platforms rejecting rich options; a service alert keeps its click
     // destination (data first, then the svc: tag alone when data itself is unsupported).
     const reduced = options.data.source === 'service'
@@ -104,22 +109,46 @@ export function installNotificationHandlers(scope) {
           err ||= String(failure?.message ?? failure).slice(0, 80);
         }
       }
-      await postAck(scope, { id, shown, err: err || parseError || undefined });
+      let endpoint = '';
+      try { endpoint = (await scope.registration.pushManager?.getSubscription?.())?.endpoint || ''; } catch {}
+      await postAck(scope, {
+        id, shown,
+        ...(endpoint ? { endpoint } : {}),
+        ...(err || parseError ? { err: err || parseError } : {}),
+      });
     })());
   });
   scope.addEventListener('pushsubscriptionchange', (event) => {
     event.waitUntil((async () => {
+      if (typeof scope.fetch !== 'function') return;
       try {
-        const sub = event.newSubscription ?? await scope.registration.pushManager?.getSubscription?.();
-        if (!sub || typeof scope.fetch !== 'function') return;
-        await scope.fetch('/api/push/sub', {
-          method: 'POST',
-          credentials: 'include',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ sub: sub.toJSON() }),
+        const oldEndpoint = event.oldSubscription?.endpoint || '';
+        const manager = scope.registration.pushManager;
+        let sub = event.newSubscription ?? await manager?.getSubscription?.();
+        if (!sub && typeof manager?.subscribe === 'function') {
+          const resp = await scope.fetch('/api/push/key', { credentials: 'include', cache: 'no-store' });
+          if (!resp.ok) return;
+          const { key } = await resp.json();
+          if (typeof key !== 'string' || !key) return;
+          sub = await manager.subscribe({ userVisibleOnly: true, applicationServerKey: decodeVapidKey(key) });
+        }
+        if (!sub) return;
+        const body = JSON.stringify({
+          sub: sub.toJSON(),
+          ...(oldEndpoint && oldEndpoint !== sub.endpoint ? { previous_endpoint: oldEndpoint } : {}),
         });
+        for (let attempt = 0; attempt < 2; attempt++) {
+          try {
+            const resp = await scope.fetch('/api/push/sub', {
+              method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' }, body,
+            });
+            if (resp.ok) return;
+          } catch {
+            // A transient network error can be retried once, just like an HTTP failure.
+          }
+        }
       } catch {
-        // The page re-reports its subscription on every open.
+        // The page also re-reports its subscription on open and foreground wake.
       }
     })());
   });

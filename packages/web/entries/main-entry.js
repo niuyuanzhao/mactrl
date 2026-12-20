@@ -41,6 +41,14 @@ import {
 import { createLayoutStudio } from '../views/layout-studio.js';
 
 const SYS_HIDDEN_OUTPUT_LIMIT = 256 * 1024;
+const COPY_FRESH_MS = 10 * 60 * 1000;
+const TERMINAL_ASK = Object.freeze({
+  empty: '请先选择或复制终端内容',
+  unavailable: '讲解栏不可用',
+  failed: '未能发送到讲解栏，请重试',
+  main: '终端选区',
+  sys: '独立 Shell 选区',
+});
 
 const WIN_MODE_META = Object.freeze(Object.assign(Object.create(null), {
   'claude-gw': Object.freeze({ strip: 'UCP', menu: 'UCP', tip: 'Claude · UCP' }),
@@ -345,6 +353,10 @@ export async function createWorkspaceShell({
   let activeOptionalPanel = null;
   let mainTermView = null;
   let sysTermView = null;
+  const lastTerminalCopy = new Map();
+  let mainWindowEpoch = 0;
+  let terminalAskEpoch = 0;
+  let hideTerminalAsk = null;
   let filesPreviewView = null;
   let readingSurface = null;
   let documentsBundleEnabled = false;
@@ -455,6 +467,7 @@ export async function createWorkspaceShell({
     if (refit && sysShellOpen) {
       sysTermView?.fit?.({ resetGuard: true });
       mainTermView?.fit?.({ resetGuard: true });
+      if (terminalControls.selection?.active) terminalControls.selection.paintSoon();
     }
   }
 
@@ -658,6 +671,8 @@ export async function createWorkspaceShell({
 
   function syncPaneLayout() {
     const isNarrow = Boolean(narrow?.matches);
+    if (isNarrow && mobilePane !== 'term') exitTerminalSelection();
+    else if (terminalControls.selection?.active) terminalControls.selection.paintSoon();
     const exPopped = !isDetachedSurface && poppedWindows.has('explain');
     const exVisible = isExplainerWindow ? !retired
       : !isDetachedSurface && !exPopped && (isNarrow ? mobilePane === 'explain' : pref.explain);
@@ -955,7 +970,10 @@ export async function createWorkspaceShell({
       const studio = ensureLayoutStudio();
       if (!studio) return;
       if (studio.isOpen() && !studio.isPreviewing()) studio.close({ revert: true });
-      else studio.open();
+      else {
+        exitTerminalSelection();
+        studio.open();
+      }
     });
     const ChannelCtor = win?.BroadcastChannel ?? globalThis.BroadcastChannel;
     if (typeof ChannelCtor === 'function') {
@@ -977,6 +995,7 @@ export async function createWorkspaceShell({
     }
     listen(query('systermmax'), 'click', (event) => {
       const maximize = !terminal.classList.contains('sys-max');
+      exitTerminalSelection();
       setClass(terminal, 'sys-max', maximize);
       setClass(event.currentTarget, 'is-active', maximize);
       setClass(event.currentTarget, 'on', maximize);
@@ -1524,6 +1543,7 @@ export async function createWorkspaceShell({
 
     const onTmuxMenu = () => {
       if (disposed) return;
+      changeMainWindow();
       windowStrip.closeMenu();
       mainTermView?.focus?.();
       void api.postJson('/api/tmux/menu', {}).then(() => {
@@ -1578,6 +1598,7 @@ export async function createWorkspaceShell({
           return;
         }
         if (!Number.isSafeInteger(idx) || idx < 0) return;
+        if (idx !== lastTmuxActiveIdx) changeMainWindow();
         windowStrip.closeMenu();
         mainTermView?.focus?.();
         if (canRenderStrip) {
@@ -1766,14 +1787,19 @@ export async function createWorkspaceShell({
     const bellKey = nonLaunchers.filter((w) => w.alert).map((w) => w.index).join(',');
     const activeWin = nonLaunchers.find((w) => w.active);
     const activeIdx = activeWin ? activeWin.index : -1;
-    if (activeIdx >= 0 && lastTmuxActiveIdx >= 0 && activeIdx !== lastTmuxActiveIdx) {
-      mathOverlay?.selectWindow?.(activeIdx);
+    const activeKey = activeWin
+      ? `${activeWin.index}:${activeWin.name}:${activeWin.mode}`
+      : (mapped.some((w) => w.launcher && w.active) ? 'launcher' : '');
+    const activeChanged = lastTmuxActiveKey !== '' && activeKey !== lastTmuxActiveKey;
+    if (activeChanged) {
+      changeMainWindow();
+      if (activeIdx >= 0) mathOverlay?.selectWindow?.(activeIdx);
     }
     const openChanged = openKey !== lastTmuxOpenKey;
-    const activeChanged = lastTmuxActiveIdx >= 0 && activeIdx !== lastTmuxActiveIdx;
     const bellChanged = bellKey !== '' && bellKey !== lastTmuxBellKey;
     const hadOpen = lastTmuxOpenKey !== '';
     lastTmuxActiveIdx = activeIdx;
+    lastTmuxActiveKey = activeKey;
     lastTmuxOpenKey = openKey;
     lastTmuxBellKey = bellKey;
     if ((activeChanged || (openChanged && hadOpen)) && isFilesPaneVisible()) {
@@ -1785,6 +1811,7 @@ export async function createWorkspaceShell({
   }
 
   let lastTmuxActiveIdx = -1;
+  let lastTmuxActiveKey = '';
   let lastTmuxOpenKey = '';
   let lastTmuxBellKey = '';
   let tmuxPoller = null;
@@ -2021,8 +2048,9 @@ export async function createWorkspaceShell({
     isSysOpen: () => sysShellOpen,
     isReadMode: () => readModeActive,
     onToggleReadMode: () => toggleReadMode(),
-    onOpenMath: () => openMathPreview(),
-    onAskSelection: () => askFromTerminalSelection(),
+    onAskSelection: askFromTerminalSelection,
+    canAskSelection: () => canDeliverToExplainer(),
+    onDismissSelection: dismissTerminalAsk,
     notify: (msg) => showToast(msg),
     isDetachedSurface,
   });
@@ -2039,6 +2067,7 @@ export async function createWorkspaceShell({
     onSelect: (item) => {
       const idx = item?.index ?? item?.id;
       if (disposed || !Number.isSafeInteger(idx) || idx < 0) return;
+      if (idx !== lastTmuxActiveIdx) changeMainWindow();
       mathOverlay?.selectWindow?.(idx);
       void api.postJson('/api/tmux/select', { i: idx }).then(() => {
         if (!disposed) void refreshTmuxWindows();
@@ -2131,8 +2160,6 @@ export async function createWorkspaceShell({
     });
   }
 
-  const COPY_FRESH_MS = 10 * 60 * 1000;
-  let lastTerminalCopy = null;
   let mathOverlay = null;
   let sharedMathExtractor = null;
 
@@ -2186,23 +2213,59 @@ export async function createWorkspaceShell({
     });
   }
 
-  async function askFromTerminalSelection() {
-    const explainer = mountedViews.get('explainer');
-    if (typeof explainer?.sendContext !== 'function') return false;
-    const term = mainTermView?.xterm;
-    let selected = term?.hasSelection?.() ? String(term.getSelection() || '') : '';
-    if (!selected && lastTerminalCopy && Date.now() - lastTerminalCopy.at <= COPY_FRESH_MS) {
-      selected = lastTerminalCopy.text;
+  function dismissTerminalAsk() {
+    terminalAskEpoch += 1;
+    hideTerminalAsk?.();
+    hideTerminalAsk = null;
+  }
+
+  function exitTerminalSelection(channel) {
+    terminalControls.selection?.exit(channel);
+    if (channel !== 'sys') dismissTerminalAsk();
+  }
+
+  function changeMainWindow() {
+    mainWindowEpoch += 1;
+    lastTerminalCopy.delete('main');
+    exitTerminalSelection('main');
+  }
+
+  async function askFromTerminalSelection(channel = terminalControls.target) {
+    if (disposed || (channel !== 'main' && channel !== 'sys')) return false;
+    const term = (channel === 'sys' ? sysTermView : mainTermView)?.xterm;
+    const copied = lastTerminalCopy.get(channel);
+    const hasActiveSel = Boolean(term?.hasSelection?.());
+    const current = hasActiveSel ? String(term.getSelection() || '').trim() : '';
+    const selected = hasActiveSel
+      ? current
+      : (copied && Date.now() - copied.at <= COPY_FRESH_MS ? copied.text.trim() : '');
+    if (!selected) {
+      showToast(TERMINAL_ASK.empty);
+      return false;
     }
-    selected = selected.trim();
-    terminalControls.selection?.exit?.('main');
-    if (!selected) return false;
+    if (!canDeliverToExplainer()) {
+      showToast(TERMINAL_ASK.unavailable);
+      return false;
+    }
     let sid = '';
-    const res = await api.postJson('/api/term/math', {});
-    if (res.ok && typeof res.data?.sid === 'string') sid = res.data.sid;
-    return explainer.sendContext({
-      selected_text: selected, quoted_claim: selected, source_sid: sid, source_label: '终端选区',
-    }, { surface: 'terminal' }) === true;
+    const startEpoch = mainWindowEpoch;
+    const startAskEpoch = terminalAskEpoch;
+    const startPane = mobilePane;
+    try {
+      if (channel === 'main') {
+        const res = await api.postJson('/api/term/math', {});
+        if (disposed || startEpoch !== mainWindowEpoch || startAskEpoch !== terminalAskEpoch
+            || (narrow?.matches && mobilePane !== startPane)) return false;
+        if (res?.ok && typeof res.data?.sid === 'string') sid = res.data.sid;
+      }
+      if (disposed) return false;
+      return await routeToExplainer({
+        selected_text: selected, quoted_claim: selected, source_sid: sid, source_label: TERMINAL_ASK[channel],
+      }, { surface: 'terminal' });
+    } catch {
+      if (!disposed) showToast(TERMINAL_ASK.failed);
+      return false;
+    }
   }
 
   async function refitTerminal() {
@@ -2239,7 +2302,7 @@ export async function createWorkspaceShell({
       onSendResize: ({ rows, cols }) => sendTerminalFrame('sys', encodeResize(rows, cols)),
       keyHandler: terminalControls.keyHandlerFor('sys'),
       osc52Clipboard,
-      onOsc52Copy: (text) => { lastTerminalCopy = { text, at: Date.now() }; },
+      onOsc52Copy: (text) => { lastTerminalCopy.set('sys', { text, at: Date.now() }); },
       linkAttacher: isDetachedSurface ? null : makeLinkAttacher(),
       wheelHandler: terminalControls.wheelHandlerFor('sys'),
       transformInput: terminalControls.transformInput,
@@ -2268,7 +2331,7 @@ export async function createWorkspaceShell({
         onSendResize: ({ rows, cols }) => sendTerminalFrame('main', encodeResize(rows, cols)),
         keyHandler: terminalControls.keyHandlerFor('main'),
         osc52Clipboard,
-        onOsc52Copy: (text) => { lastTerminalCopy = { text, at: Date.now() }; },
+        onOsc52Copy: (text) => { lastTerminalCopy.set('main', { text, at: Date.now() }); },
         linkAttacher: isDetachedSurface ? null : makeLinkAttacher(),
         wheelHandler: terminalControls.wheelHandlerFor('main'),
         transformInput: terminalControls.transformInput,
@@ -2315,6 +2378,7 @@ export async function createWorkspaceShell({
         reload: (rel) => fileBrowser.loadDir(rel, { sort: fileBrowser.state.sort }),
         notify: showToast,
         onSessionCreated: () => {
+          changeMainWindow();
           tmuxPoller?.kick();
           mainTermView?.focus?.();
         },
@@ -2463,6 +2527,7 @@ export async function createWorkspaceShell({
 
   async function reattachSessionInMain(project) {
     await prepareSessionTerminal();
+    changeMainWindow();
     const res = await reattachSession(api, project);
     if (res.ok) {
       try { win?.focus?.(); } catch {}
@@ -2576,6 +2641,8 @@ export async function createWorkspaceShell({
   async function resetSysShell() {
     if (sysResetting || isDetachedSurface) return;
     sysResetting = true;
+    exitTerminalSelection();
+    lastTerminalCopy.delete('sys');
     terminalControls.setTarget('sys');
     sysSetStat('重启中…');
     setSysReconnectVisible(false);
@@ -2786,6 +2853,7 @@ export async function createWorkspaceShell({
 
   function setActiveOptionalPanel(panelName) {
     if (panelName !== null && !loadedModules.has(panelName)) return false;
+    if (panelName && panelName !== activeOptionalPanel) exitTerminalSelection();
     if (panelName === 'explainer') { togglePane('explain'); return true; }
     if (panelName === 'translate') {
       if (previewPopped) { void readingSurface?.pullBack(); return true; }
@@ -2846,6 +2914,7 @@ export async function createWorkspaceShell({
   function openCodeLayer() {
     const panel = mountedViews.get('control-panel');
     if (!panel?.code) return;
+    exitTerminalSelection();
     if (activeOptionalPanel !== 'control-panel') {
       const host = query('optional-panels');
       const pane = query('control-panel-pane');
@@ -2874,6 +2943,7 @@ export async function createWorkspaceShell({
     if (view) url.searchParams.set('v', view);
     const popup = win.open?.(beforeNavigate ? '' : 'about:blank', '_blank', 'popup,width=1200,height=900');
     if (!popup) { showToast('新窗口被浏览器拦截'); return false; }
+    exitTerminalSelection();
     windowRefs.set(kind, popup);
     const navigate = () => {
       if (disposed || popup.closed) return false;
@@ -2999,6 +3069,7 @@ export async function createWorkspaceShell({
   function openServiceAlerts() {
     pendingAlertOpen = !serviceAlerts;
     if (!serviceAlerts) return;
+    exitTerminalSelection();
     serviceAlerts.open();
   }
 
@@ -3312,6 +3383,7 @@ export async function createWorkspaceShell({
 
   function startBox(x, y) {
     if (!canDeliverToExplainer() || !doc?.body || !doc.createRange) return;
+    exitTerminalSelection();
     stopBox?.();
     boxSequence++;
     const overlay = doc.createElement('div');
@@ -3368,33 +3440,30 @@ export async function createWorkspaceShell({
     }, true);
     const pop = createAskPopover({ document: doc, window: win, notify: showToast });
     cleanups.push(() => pop.dispose());
-    const finePointer = () => win?.matchMedia?.('(hover: hover) and (pointer: fine)')?.matches === true;
-    const copyText = async (text) => {
-      if (typeof win?.navigator?.clipboard?.writeText !== 'function') return false;
-      await win.navigator.clipboard.writeText(text);
-      return true;
-    };
     const mainViewport = !isDetachedSurface ? query('terminal-main-viewport') : null;
-    listen(mainViewport, 'mouseup', (event) => {
-      const term = mainTermView?.xterm;
-      if (!finePointer() || !term?.hasSelection?.()) return;
-      const selected = String(term.getSelection() || '').trim();
-      if (selected.length < 2) return;
-      scheduleTimer(() => {
-        if (!term.hasSelection()) return;
-        pop.show(event.clientX, event.clientY, {
-          onAsk: async () => {
-            let sid = '';
-            const res = await api.postJson('/api/term/math', {});
-            if (res.ok && typeof res.data?.sid === 'string') sid = res.data.sid;
-            return routeToExplainer({
-              selected_text: selected, quoted_claim: selected, source_sid: sid, source_label: '终端选区',
-            }, { surface: 'terminal' });
-          },
-          onCopy: () => copyText(term.getSelection() || selected),
-        });
-      }, 10);
-    });
+    if (mainViewport) {
+      const finePointer = () => win?.matchMedia?.('(hover: hover) and (pointer: fine)')?.matches === true;
+      const selSub = mainTermView?.xterm?.onSelectionChange?.(() => {
+        if (!mainTermView?.xterm?.hasSelection?.()) dismissTerminalAsk();
+      });
+      if (selSub?.dispose) cleanups.push(() => selSub.dispose());
+      listen(mainViewport, 'mouseup', (event) => {
+        const term = mainTermView?.xterm;
+        if (!finePointer() || terminalControls.selection?.active || !term?.hasSelection?.()) return;
+        const selected = String(term.getSelection() || '').trim();
+        if (selected.length < 2) return;
+        const epoch = ++terminalAskEpoch;
+        scheduleTimer(() => {
+          if (epoch !== terminalAskEpoch || terminalControls.target !== 'main'
+              || !isVisible() || !term.hasSelection()) return;
+          const bar = pop.show(event.clientX, event.clientY, {
+            onAsk: () => askFromTerminalSelection('main'),
+            onCopy: () => (term.hasSelection() ? copyText(term.getSelection()) : false),
+          });
+          hideTerminalAsk = () => { if (pop.element === bar) pop.hide(); };
+        }, 10);
+      });
+    }
     const previewPane = query('preview-pane');
     listen(previewPane, 'mouseup', (event) => {
       if (event.target?.closest?.('input, textarea, select, button')) return;

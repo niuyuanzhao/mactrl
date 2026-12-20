@@ -18,6 +18,7 @@ from pathlib import Path
 import pty
 import re
 import secrets
+import shlex
 import shutil
 import struct
 import subprocess
@@ -40,12 +41,13 @@ BATTERY = ASSETS / "tmux-status-battery.sh"
 PACKAGE_ROOT = ASSETS.parent.parent
 TMUX = shutil.which("tmux") or DEFAULT_TMUX_BIN
 CFGCHECK_SUFFIX = "_mpcfgcheck"
-SHELLS = [shell for shell in ("/bin/sh", "/bin/zsh") if os.access(shell, os.X_OK)]
+SHELLS = [shell for shell in ("/bin/sh", "/bin/zsh", "/bin/bash") if os.access(shell, os.X_OK)]
 US = "\x1f"
 BATTERY_JOB = '#[range=user|redraw]#("$MP_TMUX_DIR/tmux-status-battery.sh")#[norange,default]'
-# Never reached: every test server points bell pushes at a closed discard port
-# before any window exists, so the built-in workspace default is never contacted.
-SAFE_BELL_URL = "http://127.0.0.1:9/api/push/bell"
+# An invalid override disables bell delivery unless the test supplies its loopback stub.
+DISABLED_BELL_URL = "disabled"
+BELL_HOOK = "set-hook -g alert-bell[1] "
+BELL_ERROR = "workspace-bell-hook.err"
 
 needs_tmux = pytest.mark.skipif(not os.access(TMUX, os.X_OK), reason="tmux executable not available")
 
@@ -226,7 +228,7 @@ class Sandbox:
         )
         assert (started.returncode, started.stdout, started.stderr) == (0, "", "")
         server.note_pid()
-        server.tmux("set-option", "-g", "@mp_bell_url", SAFE_BELL_URL)
+        server.tmux("set-option", "-g", "@mp_bell_url", DISABLED_BELL_URL)
         return server
 
     def attach(self, server: Server, session: str, *, rows: int = 30, cols: int = 120) -> PtyClient:
@@ -295,24 +297,31 @@ def sandbox() -> Iterator[Sandbox]:
 
 @dataclass
 class BellEndpoint:
-    port: int
-    requests: list[tuple[str, str, str, str]]
+    port: int = 0
+    status: int = 204
+    requests: list[tuple[str, str, str, str]] = field(default_factory=list)
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.port}/api/push/bell"
 
 
 @pytest.fixture
 def bell_endpoint() -> Iterator[BellEndpoint]:
-    requests: list[tuple[str, str, str, str]] = []
+    endpoint = BellEndpoint()
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_POST(self) -> None:
             length = int(self.headers.get("Content-Length") or 0)
             body = self.rfile.read(length).decode("utf-8")
-            requests.append((self.command, self.path, self.headers.get("Content-Type", ""), body))
-            self.send_response(204)
+            endpoint.requests.append((self.command, self.path, self.headers.get("Content-Type", ""), body))
+            self.send_response(endpoint.status)
             self.end_headers()
+            if endpoint.status == 500:
+                self.wfile.write(b"private response body")
 
         def do_GET(self) -> None:
-            requests.append((self.command, self.path, "", ""))
+            endpoint.requests.append((self.command, self.path, "", ""))
             self.send_response(405)
             self.end_headers()
 
@@ -320,12 +329,12 @@ def bell_endpoint() -> Iterator[BellEndpoint]:
             return
 
     httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    port = httpd.server_address[1]
-    assert not 8850 <= port <= 8860
+    endpoint.port = httpd.server_address[1]
+    assert not 8850 <= endpoint.port <= 8860
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
     try:
-        yield BellEndpoint(port, requests)
+        yield endpoint
     finally:
         httpd.shutdown()
         httpd.server_close()
@@ -482,6 +491,12 @@ def test_conf_sources_with_zero_output_and_is_idempotent(sandbox: Sandbox, tmp_p
     assert (again.returncode, again.stdout, again.stderr) == (0, "", "")
     assert state() == snapshot
 
+    # Source only the push hook twice, without resetting [0] or [80].
+    fragment = tmp_path / "bell.conf"
+    fragment.write_text(next(line for line in CONF.read_text().splitlines() if line.startswith(BELL_HOOK)) + "\n")
+    server.tmux("source-file", str(fragment), str(fragment))
+    assert state() == snapshot
+
     # Negative control: the same check reports a broken file.
     broken = tmp_path / "broken.conf"
     broken.write_text("set -g no-such-option on\n", encoding="utf-8")
@@ -563,7 +578,13 @@ def test_conf_options_hooks_and_bindings(sandbox: Sandbox) -> None:
     for fragment in (
         "#{==:#{hook_session_name},code}",
         "#{E:@mp_bell_url_ok}",
-        "curl -sS -m 12 -X POST --data-urlencode w=#{q:window_name} --data-urlencode p=#{q:@proj} --data-urlencode s=#{q:@sid} ",
+        "curl -q -fsS --noproxy ",
+        "-m 12 -X POST",
+        "--data-urlencode w=#{q:window_name}",
+        "--data-urlencode p=#{q:@proj}",
+        "--data-urlencode s=#{q:@sid}",
+        "--data-urlencode wid=#{q:window_id}",
+        "--data-urlencode pid=#{q:pane_id}",
         "http://127.0.0.1:8850/api/push/bell",
         "#{q:@mp_bell_url}",
     ):
@@ -638,55 +659,89 @@ def test_bell_url_override_accepts_only_loopback_http_targets(sandbox: Sandbox) 
         assert server.out("display-message", "-p", "#{E:@mp_bell_url_ok}") == ok, url
 
 
+def _ring(server: Server, session: str, name: str, **options: str) -> tuple[str, str]:
+    wid, pid = server.out(
+        "new-window", "-d", "-P", "-F", "#{window_id} #{pane_id}",
+        "-t", f"{session}:", "-n", name, "read line; printf '\\a'; sleep 600",
+    ).split()
+    for option, value in options.items():
+        server.tmux("set-option", "-w", "-t", wid, f"@{option}", value)
+    server.tmux("send-keys", "-t", pid, "Enter")
+    _wait_for(
+        lambda: server.out("display-message", "-p", "-t", pid, "#{window_bell_flag}") == "1",
+        what=f"bell on {wid}",
+    )
+    return wid, pid
+
+
 @needs_tmux
 @pytest.mark.parametrize("shell", SHELLS)
 def test_bell_push_posts_escaped_window_data_only_from_code_to_loopback(
     sandbox: Sandbox, bell_endpoint: BellEndpoint, shell: str
 ) -> None:
+    # If curl reads its rc or respects proxies, it will not reach the stub.
+    (sandbox.home / ".curlrc").write_text('request-target = "/curlrc-was-read"\n')
+    sandbox.env.update(http_proxy="http://127.0.0.1:1", no_proxy="")
     server = sandbox.start(CONF, cfgcheck=True, shell=shell)
     server.tmux("new-session", "-d", "-s", "shell", "-x", "120", "-y", "30", "sleep 600")
-    url = f"http://127.0.0.1:{bell_endpoint.port}/api/push/bell"
-
-    def ring(session: str, name: str, proj: str | None = None, sid: str | None = None) -> None:
-        target = server.out(
-            "new-window", "-d", "-P", "-F", "#{session_name}:#{window_index}",
-            "-t", f"{session}:", "-n", name, "read line; printf '\\a'; sleep 600",
-        )
-        if proj is not None:
-            server.tmux("set-option", "-w", "-t", target, "@proj", proj)
-        if sid is not None:
-            server.tmux("set-option", "-w", "-t", target, "@sid", sid)
-        server.tmux("send-keys", "-t", target, "Enter")
-        _wait_for(
-            lambda: server.out("display-message", "-p", "-t", target, "#{window_bell_flag}") == "1",
-            what=f"bell on {target}",
-        )
 
     # A userinfo trick that a loose check would deliver to the stub is refused.
     server.tmux("set-option", "-g", "@mp_bell_url", f"http://127.0.0.1:1@localhost:{bell_endpoint.port}/api/push/bell")
-    ring("code", "refused")
+    _ring(server, "code", "refused")
     # A valid target, but the standalone shell session never pushes.
-    server.tmux("set-option", "-g", "@mp_bell_url", url)
-    ring("shell", "shell-bell")
+    server.tmux("set-option", "-g", "@mp_bell_url", bell_endpoint.url)
+    _ring(server, "shell", "shell-bell")
 
     root = sandbox.root
-    name = f"win \"q\" 's' $(touch {root}/m1) 中文"
-    proj = f"{root}/proj a $(touch {root}/m2)"
-    sid = f"sid;`touch {root}/m3`"
-    ring("code", name, proj, sid)
+    name = f"win \"q\" 's'; $(touch {root}/m1) 中文"
+    proj = f"{root}/proj \"a\" 'b'; $(touch {root}/m2) 项目"
+    sid = f"sid \"c\" 'd'; $(touch {root}/m3) `touch {root}/m4` 会话"
+    wid, pid = _ring(server, "code", name, proj=proj, sid=sid)
 
     _wait_for(lambda: bell_endpoint.requests, what="the bell push")
-    time.sleep(0.5)  # anything the earlier bells had sent would have arrived by now
+    _wait_for(lambda: BELL_ERROR not in server.out("show-messages", "-J"), what="bell jobs to exit")
     assert len(bell_endpoint.requests) == 1
-    method, path, content_type, body = bell_endpoint.requests[0]
-    assert (method, path) == ("POST", "/api/push/bell")
-    assert content_type == "application/x-www-form-urlencoded"
-    assert urllib.parse.parse_qs(body, keep_blank_values=True, strict_parsing=True) == {
-        "w": [name],
-        "p": [proj],
-        "s": [sid],
-    }
-    assert not any((root / marker).exists() for marker in ("m1", "m2", "m3"))
+
+    # tmux uses /bin/sh for run-shell regardless of default-shell. Execute the
+    # actual format-expanded command explicitly for each shell in the matrix.
+    hook = _hooks(server.out("show-hooks", "-g"))["alert-bell[1]"]
+    command = shlex.split(hook)[-2]
+    expanded = server.out("display-message", "-p", "-t", pid, command)
+    result = subprocess.run([shell, "-c", expanded], env=server.env, capture_output=True, text=True, timeout=15)
+    assert (result.returncode, result.stdout, result.stderr) == (0, "", "")
+    assert len(bell_endpoint.requests) == 2
+    assert re.fullmatch(r"@\d+", wid) and re.fullmatch(r"%\d+", pid)
+    for method, path, content_type, body in bell_endpoint.requests:
+        assert (method, path) == ("POST", "/api/push/bell")
+        assert content_type == "application/x-www-form-urlencoded"
+        assert urllib.parse.parse_qs(body, keep_blank_values=True, strict_parsing=True) == {
+            "w": [name], "p": [proj], "s": [sid], "wid": [wid], "pid": [pid],
+        }
+    assert not (root / BELL_ERROR).exists()
+    assert not any((root / marker).exists() for marker in ("m1", "m2", "m3", "m4"))
+
+
+@needs_tmux
+def test_bell_push_logs_http_failure_without_entering_view_mode(sandbox: Sandbox, bell_endpoint: BellEndpoint) -> None:
+    bell_endpoint.status = 500
+    server = sandbox.start(CONF, cfgcheck=True)
+    server.tmux("set-option", "-g", "@mp_bell_url", bell_endpoint.url)
+    client = sandbox.attach(server, "code")
+    active = server.out("display-message", "-p", "-t", "code:", "#{pane_id}")
+    wid, pid = _ring(server, "code", "private window", proj="private project", sid="private session")
+    log = sandbox.root / BELL_ERROR
+    diagnostic = _wait_for(lambda: log.exists() and log.read_text(), what="the HTTP 500 diagnostic")
+    _wait_for(lambda: BELL_ERROR not in server.out("show-messages", "-J"), what="the failed job to exit")
+    assert len(bell_endpoint.requests) == 1
+    assert log.stat().st_mode & 0o777 == 0o600
+    assert len(diagnostic) < 300 and "private" not in diagnostic
+    assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z curl exit=22: curl: \(22\) [^\n]*500\n", diagnostic)
+    for pane in (active, pid):
+        assert server.out("display-message", "-p", "-t", pane, "#{pane_in_mode}") == "0"
+    assert b"curl:" not in client.output() and b"private response body" not in client.output()
+    assert client.proc.poll() is None
+    server.tmux("select-window", "-t", wid)
+    assert server.out("display-message", "-p", "-t", "code:", "#{window_id}") == wid
 
 
 @needs_tmux

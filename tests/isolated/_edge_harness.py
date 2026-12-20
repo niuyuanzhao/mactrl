@@ -292,7 +292,7 @@ class EdgeWorkspaceHarness:
         assert self._tmux_bin, "tmux is required for use_tmux=True"
         source = (_ASSETS / "tmux.conf").read_text(encoding="utf-8")
         lines = [line for line in source.splitlines() if not line.lstrip().startswith((
-            "#", "set-hook -g pane-set-clipboard ", "set-hook -ga alert-bell "))]
+            "#", "set-hook -g pane-set-clipboard ", "set-hook -ga alert-bell ", "set-hook -g alert-bell[1] "))]
         sanitized = "\n".join(lines) + "\n"
         assert not re.search(r"\b(?:pbcopy|pbpaste|8850)\b", sanitized), "unsafe tmux fixture configuration"
         self._tmux_conf = self.root / "tmux.conf"

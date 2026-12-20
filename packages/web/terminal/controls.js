@@ -189,7 +189,10 @@ export function createTerminalControls({
       onExtendSelect: selection ? (x, y) => selection.extendTo(x, y, channel) : null,
       onEndExtendSelect: selection ? () => selection.endExtend(channel) : null,
       onScrollSelect: selection ? (dy, x, y) => selection.scrollBy(dy, x, y, channel) : null,
-      onExitSelect: selection ? () => selection.exit(channel) : null,
+      onExitSelect: selection ? (x, y) => {
+        if (selection.isNearHandle?.(x, y)) return;
+        selection.exit(channel);
+      } : null,
     }));
   }
 

@@ -21,9 +21,25 @@ const OSC52_TIMEOUT = 700;
 const NATIVE_SCROLL_PX_ALT = 12;
 const NATIVE_SCROLL_PX_NORMAL = 22;
 const SPONTANEOUS_SCROLL_GRACE_MS = 280;
-const FOOTER_CHROME_RE = /^\s*(?:[●○◐]\s+\S.*\/effort\b|…\s*\+\d+\s+tasks?\b|[◼◻✔☐☒]\s)/;
+const SPLIT_FRAME_HOLD_MS = 120;
+const NEAR_HANDLE_MARGIN = 24;
+const EFFORT_CHROME_RE = /^\s*[●○◐]\s+\S.*\/effort\b/;
+const TASKS_SUMMARY_RE = /^\s*…\s*\+\d+\s+tasks?\b/;
+const TASK_ITEM_RE = /^\s*[◼◻]\s/;
+const TMUX_COPY_BADGE_RE = /\[\d+\/\d+\]\s*$/;
 const clamp = (n, lo, hi) => Math.min(Math.max(n, lo), Math.max(lo, hi));
 const cmpCell = (a, b) => (a.row - b.row) || (a.col - b.col);
+
+function cellBgKey(cell) {
+  if (!cell || typeof cell.isBgDefault !== 'function') return null;
+  if (cell.isInverse?.()) {
+    return `inv:${cell.isFgDefault?.() ? 'd' : (cell.isFgRGB?.() ? `r${cell.getFgColor?.()}` : `p${cell.getFgColor?.()}`)}`;
+  }
+  if (cell.isBgDefault()) return 'd';
+  if (cell.isBgRGB?.()) return `r${cell.getBgColor?.()}`;
+  if (cell.isBgPalette?.()) return `p${cell.getBgColor?.()}`;
+  return 'd';
+}
 
 /** Keep 1:1 tracking inside the terminal and catch up any inward handle offset near the far edge. */
 function applyEdgeRamp(coord, offset, lo, hi, guard) {
@@ -289,12 +305,82 @@ export function createTerminalSelection({
     };
   }
 
+  function readRowBgKeys(term, row, cols) {
+    const buf = term?.buffer?.active;
+    const line = buf?.getLine?.((buf?.viewportY ?? 0) + row);
+    if (!line?.getCell || cols <= 0) return null;
+    const out = new Array(cols);
+    let hasStyleApi = false;
+    for (let c = 0; c < cols; c++) {
+      const key = cellBgKey(line.getCell(c));
+      if (key !== null) hasStyleApi = true;
+      out[c] = key;
+    }
+    return hasStyleApi ? out : null;
+  }
+
+  function learnSelectionStyle(term, row, cols, preKeys, contentBottom, lines) {
+    if (!preKeys || row < 0 || row > contentBottom) return null;
+    const curKeys = readRowBgKeys(term, row, cols);
+    if (!curKeys) return null;
+    const counts = new Map();
+    for (let c = 0; c < cols; c++) {
+      const key = curKeys[c];
+      if (!key || key === 'd' || key === preKeys[c]) continue;
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    let bestKey = null;
+    let bestCount = 0;
+    for (const [key, count] of counts) {
+      if (count > bestCount) { bestKey = key; bestCount = count; }
+    }
+    if (!bestKey || bestCount < 3) return null;
+    // Reject a background color that already covers multiple unselected rows on screen.
+    let otherRows = 0;
+    for (let r = 0; r <= contentBottom; r++) {
+      if (r === row) continue;
+      const keys = readRowBgKeys(term, r, cols);
+      if (!keys) continue;
+      const limit = r === 0 ? badgeTrimCol(lines?.[0], cols) : cols;
+      let hits = 0;
+      for (let c = 0; c < limit; c++) if (keys[c] === bestKey) hits += 1;
+      if (hits >= 3) otherRows += 1;
+    }
+    return otherRows <= 1 ? bestKey : null;
+  }
+
+  function badgeTrimCol(row0Text, cols) {
+    const m = TMUX_COPY_BADGE_RE.exec(row0Text ?? '');
+    return m ? Math.max(0, cols - m[0].length - 1) : cols;
+  }
+
+  function scanSelectionSpan(term, cols, contentBottom, hlStyle, lines) {
+    if (!hlStyle) return null;
+    let first = null;
+    let last = null;
+    let count = 0;
+    for (let r = 0; r <= contentBottom; r++) {
+      const keys = readRowBgKeys(term, r, cols);
+      if (!keys) continue;
+      const limit = r === 0 ? badgeTrimCol(lines?.[0], cols) : cols;
+      for (let c = 0; c < limit; c++) {
+        if (keys[c] !== hlStyle) continue;
+        if (!first) first = { row: r, col: c };
+        last = { row: r, col: c };
+        count += 1;
+      }
+    }
+    return count ? { first, last, count } : null;
+  }
+
   function findUniqueAnchorRow(lines, fp) {
     if (!lines || !fp?.text) return -1;
     const matches = [];
+    const stickyTop = /^\s*❯/.test(lines[0] ?? '');
     for (let r = 0; r < lines.length; r++) {
       if ((lines[r]?.trim() ?? '') !== fp.text) continue;
-      const prevOk = fp.prev === null || r === 0 || (lines[r - 1]?.trim() ?? '') === fp.prev;
+      const prevOk = fp.prev === null || r === 0 || (r === 1 && stickyTop)
+        || (lines[r - 1]?.trim() ?? '') === fp.prev;
       const nextOk = fp.next === null || r + 1 >= lines.length || (lines[r + 1]?.trim() ?? '') === fp.next;
       if (prevOk && nextOk) matches.push(r);
     }
@@ -309,14 +395,17 @@ export function createTerminalSelection({
     let end = buf?.getLine ? detectContentEndFromText(textAt, pRows, g.cols) : pRows;
     const hasChrome = end < pRows;
     if (hasChrome) {
+      // Skip only pinned Claude Code footer chrome directly above the `────` input border:
+      // an `/effort` pill or a task drawer anchored by a `… +N tasks` summary line.
       let scan = end - 1;
       if (scan >= 0 && !textAt(scan).trim()) scan -= 1;
-      let skipped = false;
-      while (scan >= 0 && FOOTER_CHROME_RE.test(textAt(scan))) {
-        skipped = true;
+      if (scan >= 0 && EFFORT_CHROME_RE.test(textAt(scan))) {
+        end = scan;
+      } else if (scan >= 0 && TASKS_SUMMARY_RE.test(textAt(scan))) {
         scan -= 1;
+        while (scan >= 0 && TASK_ITEM_RE.test(textAt(scan))) scan -= 1;
+        end = scan + 1;
       }
-      if (skipped) end = scan + 1;
     }
     const contentBottom = Math.max(0, Math.min(pRows - 1, end - 1));
     // Both tmux copy-mode and Claude Code auto-scroll nonstop if Button 1 rests on row 0 or the
@@ -449,63 +538,130 @@ export function createTerminalSelection({
     const bounds = nativeBounds(g);
     const curLines = readContentLines(g.term, bounds.contentBottom + 1);
     if (!curLines) return;
+
+    // Learn the terminal's rendered selection highlight style once the initial drag paints.
+    if (!native.hlStyle && native.lastDrag && native.preBgKeys && native.anchor.row === native.focus.row) {
+      const learned = learnSelectionStyle(
+        g.term, native.anchor.row, g.cols, native.preBgKeys, bounds.contentBottom, curLines,
+      );
+      if (learned) {
+        native.hlStyle = learned;
+        native.preBgKeys = null;
+      }
+    }
+
     const prevLines = native.snapLines;
+    let changed = false;
+    let shift = 0;
     if (!prevLines) {
       native.snapLines = curLines;
-      return;
-    }
-    let same = prevLines.length === curLines.length;
-    if (same) {
-      for (let i = 0; i < curLines.length; i++) {
-        if (curLines[i] !== prevLines[i]) { same = false; break; }
-      }
-    }
-    if (same) return;
-
-    const minLen = Math.min(prevLines.length, curLines.length);
-    const skipTop = minLen >= 4 ? 1 : 0;
-    const pSlice = skipTop ? prevLines.slice(skipTop, minLen) : prevLines.slice(0, minLen);
-    const cSlice = skipTop ? curLines.slice(skipTop, minLen) : curLines.slice(0, minLen);
-    const where = new Map();
-    for (let r = 0; r < cSlice.length; r++) {
-      const t = cSlice[r];
-      if (!t || !t.trim()) continue;
-      const list = where.get(t);
-      if (list) list.push(r);
-      else where.set(t, [r]);
-    }
-    const shift = detectScrollDelta(pSlice, cSlice, where);
-    native.snapLines = curLines;
-
-    if (shift !== 0) {
-      native.anchor.row += shift;
-      native.stalledDir = 0;
-      native.stalledTicks = 0;
-      if (shift > 0) native.atBottom = false;
-      else native.atTop = false;
-      if (native.anchorFp) {
-        const exact = findUniqueAnchorRow(curLines, native.anchorFp);
-        if (exact >= 0 && Math.abs(exact - native.anchor.row) <= 6) native.anchor.row = exact;
-      }
-      // If the server scrolled spontaneously without our wheel, pull focus inward to stop it.
-      const recentWheel = native.autoScrollDir !== 0 || (now() - native.lastWheelAt <= SPONTANEOUS_SCROLL_GRACE_MS);
-      if (!recentWheel && native.downSent && !native.releasing) {
-        if (shift > 0 && native.focus.row <= bounds.safeTop) {
-          native.learnedSafeTop = clamp(native.focus.row + 1, 1, Math.max(1, Math.floor(bounds.contentBottom / 2)));
-          dragNative({ col: native.focus.col, row: native.learnedSafeTop }, true);
-        } else if (shift < 0 && native.focus.row >= bounds.safeBottom) {
-          native.learnedSafeBottom = clamp(native.focus.row - 1, bounds.safeTop, bounds.contentBottom);
-          dragNative({ col: native.focus.col, row: native.learnedSafeBottom }, true);
+    } else {
+      let same = prevLines.length === curLines.length;
+      if (same) {
+        for (let i = 0; i < curLines.length; i++) {
+          if (curLines[i] !== prevLines[i]) { same = false; break; }
         }
       }
-      paintSoon();
-    } else if (native.anchorFp) {
-      const exact = findUniqueAnchorRow(curLines, native.anchorFp);
-      if (exact >= 0 && (native.anchor.row < 0 || native.anchor.row > bounds.contentBottom)) {
-        native.anchor.row = exact;
-        paintSoon();
+      if (!same) {
+        const minLen = Math.min(prevLines.length, curLines.length);
+        const skipTop = minLen >= 4 ? 1 : 0;
+        const pSlice = skipTop ? prevLines.slice(skipTop, minLen) : prevLines.slice(0, minLen);
+        const cSlice = skipTop ? curLines.slice(skipTop, minLen) : curLines.slice(0, minLen);
+        const where = new Map();
+        for (let r = 0; r < cSlice.length; r++) {
+          const t = cSlice[r];
+          if (!t || !t.trim()) continue;
+          const list = where.get(t);
+          if (list) list.push(r);
+          else where.set(t, [r]);
+        }
+        shift = detectScrollDelta(pSlice, cSlice, where);
+        if (shift !== 0) {
+          native.snapLines = curLines;
+          native.pendingSnapAt = 0;
+          native.anchor.row += shift;
+          native.stalledDir = 0;
+          native.stalledTicks = 0;
+          if (shift > 0) native.atBottom = false;
+          else native.atTop = false;
+          changed = true;
+          // If the server scrolled spontaneously without our wheel, pull focus inward to stop it.
+          const recentWheel = native.autoScrollDir !== 0 || (now() - native.lastWheelAt <= SPONTANEOUS_SCROLL_GRACE_MS);
+          if (!recentWheel && native.downSent && !native.releasing) {
+            if (shift > 0 && native.focus.row <= bounds.safeTop) {
+              native.learnedSafeTop = clamp(native.focus.row + 1, 1, Math.max(1, Math.floor(bounds.contentBottom / 2)));
+              dragNative({ col: native.focus.col, row: native.learnedSafeTop }, true);
+            } else if (shift < 0 && native.focus.row >= bounds.safeBottom) {
+              native.learnedSafeBottom = clamp(native.focus.row - 1, bounds.safeTop, bounds.contentBottom);
+              dragNative({ col: native.focus.col, row: native.learnedSafeBottom }, true);
+            }
+          }
+        } else {
+          // Hold the pre-scroll snapshot briefly so a redraw split across two WS frames still votes
+          // cleanly once the second half arrives; commit after SPLIT_FRAME_HOLD_MS for in-place edits.
+          const t = now();
+          if (!native.pendingSnapAt) native.pendingSnapAt = t;
+          else if (t - native.pendingSnapAt >= SPLIT_FRAME_HOLD_MS) {
+            native.snapLines = curLines;
+            native.pendingSnapAt = 0;
+          }
+        }
       }
     }
+
+    // Ground-truth anchor sync from the rendered selection highlight: whenever a closed highlight
+    // edge sits visibly inside the viewport, lock the anchor handle directly onto that row.
+    const anchorOffscreen = native.anchor.row < 0 || native.anchor.row > bounds.contentBottom;
+    if (native.hlStyle && (!drag || anchorOffscreen)) {
+      const span = scanSelectionSpan(g.term, g.cols, bounds.contentBottom, native.hlStyle, curLines);
+      if (span) {
+        const stickyTop = /^\s*❯/.test(curLines[0] ?? '') ? 1 : 0;
+        let topClosed = false;
+        for (let r = stickyTop; r < span.first.row; r++) {
+          if ((curLines[r] ?? '').trim()) { topClosed = true; break; }
+        }
+        let botClosed = false;
+        for (let r = span.last.row + 1; r <= bounds.contentBottom; r++) {
+          if ((curLines[r] ?? '').trim()) { botClosed = true; break; }
+        }
+        let nextRow = null;
+        let nextCol = null;
+        if (topClosed && botClosed) {
+          if (span.first.row === span.last.row) {
+            nextRow = span.first.row;
+          } else if (Math.abs(native.focus.row - span.first.row) <= Math.abs(native.focus.row - span.last.row)) {
+            nextRow = span.last.row;
+            if (native.anchor.row !== nextRow) nextCol = span.last.col;
+          } else {
+            nextRow = span.first.row;
+            if (native.anchor.row !== nextRow) nextCol = span.first.col;
+          }
+        } else if (botClosed && !topClosed && native.focus.row <= span.first.row + 1 && span.last.row > native.focus.row) {
+          nextRow = span.last.row;
+          if (native.anchor.row !== nextRow) nextCol = span.last.col;
+        } else if (topClosed && !botClosed && native.focus.row >= span.last.row - 1 && span.first.row < native.focus.row) {
+          nextRow = span.first.row;
+          if (native.anchor.row !== nextRow) nextCol = span.first.col;
+        }
+        if (nextRow !== null && native.anchor.row !== nextRow) {
+          native.anchor.row = nextRow;
+          if (nextCol !== null) native.anchor.col = nextCol;
+          native.anchorFp = captureAnchorFp(curLines, nextRow) ?? native.anchorFp;
+          changed = true;
+        }
+      }
+    }
+
+    // Fallback text-fingerprint recovery (also covers terminals without distinct bg colors or edge rows).
+    if (native.anchorFp && (!drag || native.anchor.row < 0 || native.anchor.row > bounds.contentBottom)) {
+      const exact = findUniqueAnchorRow(curLines, native.anchorFp);
+      if (exact >= 0 && native.anchor.row !== exact) {
+        native.anchor.row = exact;
+        changed = true;
+      }
+    }
+
+    if (changed) paintSoon();
   }
 
   function scrollBy(dy, x, y, ch = target) {
@@ -1068,15 +1224,28 @@ export function createTerminalSelection({
     initialRow = row + g.base;
     restoreFocus = Boolean(g.term.textarea && g.term.textarea === doc.activeElement);
     getHost(ch)?.classList.add('term-selecting');
-    const onResize = () => { exit(ch); };
+    const onResize = () => {
+      if (!native) { exit(ch); return; }
+      const cur = grid(ch);
+      if (!cur || cur.cols !== native.cols) { exit(ch); return; }
+      // Row-only viewport jitter (iOS toolbar hide/show or split-base bounce) keeps native selection alive.
+      const b = nativeBounds(cur, ch);
+      native.snapLines = readContentLines(cur.term, b.contentBottom + 1);
+      native.pendingSnapAt = 0;
+      native.learnedSafeBottom = Math.min(native.learnedSafeBottom, b.contentBottom);
+      paintSoon();
+    };
     const mode = g.term.modes?.mouseTrackingMode;
     if (typeof sendInput === 'function' && (mode === 'drag' || mode === 'any') && resumeRelease(ch)) {
       const bounds = nativeBounds(g, ch);
       const paneRow = clamp(row, bounds.safeTop, bounds.safeBottom);
       const snapLines = readContentLines(g.term, bounds.contentBottom + 1);
+      const preBgKeys = readRowBgKeys(g.term, paneRow, g.cols);
       native = {
+        cols: g.cols,
         anchor: { col: 0, row: paneRow }, focus: { col: g.cols - 1, row: paneRow },
-        anchorFp: captureAnchorFp(snapLines, paneRow), snapLines,
+        anchorFp: captureAnchorFp(snapLines, paneRow), snapLines, pendingSnapAt: 0,
+        preBgKeys, hlStyle: null,
         scrollPx: 0, downSent: false, dragTimer: null,
         autoScrollTimer: null, autoScrollDir: 0, releasing: false,
         lastWheelAt: 0, stalledDir: 0, stalledTicks: 0,
@@ -1151,6 +1320,20 @@ export function createTerminalSelection({
     stopEdgeScroll();
   }
 
+  function isNearHandle(clientX, clientY, margin = NEAR_HANDLE_MARGIN) {
+    if (!ui || !Number.isFinite(clientX) || !Number.isFinite(clientY)) return false;
+    for (const handle of [ui.a, ui.b]) {
+      if (!handle || handle.style.visibility === 'hidden') continue;
+      const hx = parseFloat(handle.style.left);
+      const hy = parseFloat(handle.style.top);
+      const rx = (handle.offsetWidth || 44) / 2 + margin;
+      const ry = (handle.offsetHeight || 44) / 2 + margin;
+      if (Number.isFinite(hx) && Number.isFinite(hy)
+        && Math.abs(clientX - hx) <= rx && Math.abs(clientY - hy) <= ry) return true;
+    }
+    return false;
+  }
+
   function dismiss(ch) {
     const focus = restoreFocus;
     if (exit(ch) && focus) onRestoreFocus?.(ch);
@@ -1197,6 +1380,7 @@ export function createTerminalSelection({
     extendTo,
     endExtend,
     scrollBy,
+    isNearHandle,
     handleOsc52,
     commitForText,
     resumeRelease,

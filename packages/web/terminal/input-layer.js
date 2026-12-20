@@ -410,9 +410,11 @@ export function attachTouchScroll(el, scroller, {
     }
     const focus = !selecting && mode === 'single' && tap;
     const endingExtend = mode === 'select-drag';
+    const tapX = t?.clientX;
+    const tapY = t?.clientY;
     reset();
     if (endingExtend) onEndExtendSelect?.();
-    if (exit) onExitSelect?.();
+    if (exit) onExitSelect?.(tapX, tapY);
     else if (focus) onTap?.();
   });
   on('touchcancel', () => {

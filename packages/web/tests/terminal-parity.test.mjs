@@ -3333,6 +3333,108 @@ test('native long-press drag flips upward safely, edge-scrolls while held, stops
   assert.equal(frames.at(-1)[1], '\x1b[<32;5;3M', 'anti-runaway guard pulls focus inward to kill server timer');
 });
 
+test('native selection learns rendered highlight style, recovers handles across split/missed scrolls, survives row-only resize, and ignores near-handle taps', () => {
+  const { doc, win, term, sel, timers } = selectionRig({ native: true, alt: true });
+  win.visualViewport = { width: 390, height: 240, offsetTop: 0, offsetLeft: 0 };
+  const resizeListeners = [];
+  term.onResize = (fn) => {
+    resizeListeners.push(fn);
+    return { dispose() { const i = resizeListeners.indexOf(fn); if (i >= 0) resizeListeners.splice(i, 1); } };
+  };
+  // Buffer factory supporting per-row RGB highlight background (matching real Claude Code / tmux).
+  const setStyledScreen = (rows, hlRows = new Set(), hlRgb = 0x194c7f) => {
+    term.buffer.active.getLine = (i) => {
+      const text = rows[i];
+      if (text === undefined) return null;
+      const isHl = hlRows.has(i);
+      return {
+        isWrapped: false,
+        getCell: (x) => ({
+          getChars: () => text[x] || '',
+          isInverse: () => false,
+          isBgDefault: () => !isHl || x < 2 || x >= text.length,
+          isBgRGB: () => isHl && x >= 2 && x < text.length,
+          isBgPalette: () => false,
+          getBgColor: () => (isHl && x >= 2 && x < text.length ? hlRgb : 0),
+        }),
+        translateToString: (trim, from, to) => {
+          const part = text.slice(from, to);
+          return trim ? part.trimEnd() : part;
+        },
+      };
+    };
+    term.emitWriteParsed();
+  };
+
+  // Normal checklist items (`✔` / `☐`) above `────` must NOT shrink contentBottom.
+  const baseRows = [
+    ...Array.from({ length: 16 }, (_, i) => `  P-${String(i).padStart(2, '0')} conversation body line`),
+    '  ✔ checklist item in normal prose',
+    '  ☐ second checklist item in prose',
+    '───────────────────────────────────────',
+    '❯ ',
+    '───────────────────────────────────────',
+    '  ⏵⏵ auto mode on',
+    'st0', 'st1',
+  ];
+  setStyledScreen(baseRows);
+  sel.enter(175, 'main'); // row 17 = `☐ second checklist item` -> kept inside contentBottom (17)!
+  timers.advance(25);
+  // Paint initial blue highlight on row 17 so selection learns hlStyle = r1657983.
+  setStyledScreen(baseRows, new Set([17]));
+  assert.equal(doc.querySelector('.ws-sel-a').style.visibility, '');
+  assert.equal(doc.querySelector('.ws-sel-b').style.visibility, '');
+
+  // Row-only resize (iOS Safari toolbar / healSplitBase) must NOT destroy native selection.
+  term.rows = 25;
+  resizeListeners.forEach((fn) => fn());
+  assert.equal(sel.active, true, 'row-only resize keeps native selection alive');
+  term.rows = 24;
+  resizeListeners.forEach((fn) => fn());
+
+  // Near-handle tap (within 24px of handle `a`) must NOT dismiss; far tap DOES dismiss via controls guard.
+  const aEl = doc.querySelector('.ws-sel-a');
+  const ax = parseFloat(aEl.style.left);
+  const ay = parseFloat(aEl.style.top);
+  assert.equal(sel.isNearHandle(ax + 30, ay + 10), true, 'thumb near-miss within 24px margin is protected');
+  assert.equal(sel.isNearHandle(360, 10), false, 'far tap away from handles is allowed to dismiss');
+
+  // Split-frame scroll: half the rows update on write #1, rest on write #2 -> still detects full shift!
+  const shifted5 = [
+    '❯ sticky prompt',
+    '  OLD-01 above', '  OLD-02 above', '  OLD-03 above', '  OLD-04 above', '  OLD-05 above',
+    ...baseRows.slice(1, 13),
+    ...baseRows.slice(18),
+  ];
+  const halfFrame = [...shifted5.slice(0, 9), ...baseRows.slice(9)];
+  // Focus is at row 17 while anchor scrolled off-screen below (row 22), so only row 17 is highlighted.
+  setStyledScreen(halfFrame, new Set([17]));
+  setStyledScreen(shifted5, new Set([17]));
+  // Anchor moved off-screen below (17 + 5 = 22 > 17) -> bottom handle b hides (and bottom-clipped [17] does NOT falsely resurrect it)!
+  assert.equal(doc.querySelector('.ws-sel-b').style.visibility, 'hidden');
+
+  // Now simulate a disjoint/missed scroll-back where text is completely replaced (detectScrollDelta=0,
+  // anchorFp doesn't match), EXCEPT the rendered blue highlight visibly ends at row 12 with prose on 13..17!
+  const scrolledBack = [
+    '❯ sticky prompt',
+    ...Array.from({ length: 17 }, (_, i) => `  RECOVERED-${String(i).padStart(2, '0')} completely fresh line`),
+    ...baseRows.slice(18),
+  ];
+  // Move focus to row 1 first, then paint highlight [1..12] (closed at bottom: rows 13..17 are unselected prose).
+  const a = doc.querySelector('.ws-sel-a');
+  a.dispatch('pointerdown', { clientX: parseFloat(a.style.left), clientY: parseFloat(a.style.top), pointerId: 3 });
+  a.dispatch('pointermove', { clientX: parseFloat(a.style.left), clientY: 0, pointerId: 3 });
+  a.dispatch('pointerup', { clientX: parseFloat(a.style.left), clientY: 0, pointerId: 3 });
+  setStyledScreen(scrolledBack, new Set([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]));
+  assert.equal(doc.querySelector('.ws-sel-a').style.visibility, '', 'top handle stays visible');
+  assert.equal(doc.querySelector('.ws-sel-b').style.visibility, '', 'bottom handle REAPPEARS from rendered highlight even after missed scroll frames');
+
+  // Column-width resize (orientation change) DOES exit native selection cleanly.
+  term.cols = 60;
+  resizeListeners.forEach((fn) => fn());
+  assert.equal(sel.active, false, 'column resize exits native selection');
+});
+
 test('native Copy calls Clipboard.write synchronously with an unresolved ClipboardItem Promise', async () => {
   const { win, sel, timers } = selectionRig({ native: true, clipboardItem: true, statusRows: 0 });
   const copied = [];

@@ -1,0 +1,24 @@
+diff --git a/internal/gemini/failure_text.go b/internal/gemini/failure_text.go
+index 359956e..10462e5 100644
+--- a/internal/gemini/failure_text.go
++++ b/internal/gemini/failure_text.go
+@@ -245,15 +245,15 @@ func isFailureText(text string) bool {
+ }
+ 
+ func failureTextError(text string, source string) *ProtocolError {
+-	message := fmt.Sprintf("官网返回了固定的失败回复：%s", strings.TrimSpace(text))
++	message := fmt.Sprintf("官网触发安全拦截或内容过滤 (stream:flagged)：%s", strings.TrimSpace(text))
+ 	if errorCardPattern.MatchString(strings.TrimSpace(text)) {
+ 		message = "官网返回了“出错了，请重试”的错误卡片"
+ 	}
+ 	return &ProtocolError{
+-		HTTPStatus:    502,
+-		Code:          502,
++		HTTPStatus:    400,
++		Code:          400,
+ 		Message:       message,
+-		Retryable:     true,
++		Retryable:     false,
+ 		Cause:         ErrUpstreamFailureText,
+ 		FailureSource: source,
+ 	}

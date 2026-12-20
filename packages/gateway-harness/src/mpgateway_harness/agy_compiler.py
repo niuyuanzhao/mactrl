@@ -981,6 +981,10 @@ _OPAQUE_OPEN_RE = re.compile(r"<(agent-message|cross-session-message|task-notifi
 _REMINDER_OPEN_TAG = "<system-reminder"
 _REMINDER_OPEN_RE = re.compile(r'<system-reminder(?:\s+id="[^"]*")?>', re.IGNORECASE)
 _REMINDER_CLOSE_RE = re.compile(r'</system-reminder(?:\s+id="[^"]*")?>', re.IGNORECASE)
+_ORPHAN_REMINDER_LINE_RE = re.compile(
+    r'(?m)^[ \t]*</?system-reminder(?:\s+id="[^"]*")?>[ \t]*(?:\r?\n|\Z)',
+    re.IGNORECASE,
+)
 _FENCE_LINE_RE = re.compile(r" {0,3}(`{3,}|~{3,})([^\r\n]*)")
 
 _ATTACHED_AUTO_RE = re.compile(
@@ -1317,7 +1321,11 @@ def _rewrite_task_notification_xml(match: re.Match[str]) -> str:
     if "output-file" in fields:
         lines.append(f"Output file: {fields['output-file']}")
     if "result" in fields:
-        result_txt = re.sub(r"\bSubagentHandback\b", _wire_tool("SubagentHandback", "subagent_handback"), fields["result"])
+        result_txt = re.sub(
+            r"\bSubagentHandback\b",
+            _wire_tool("SubagentHandback", "subagent_handback", "send_message"),
+            fields["result"],
+        )
         lines.append(f"Result:\n{result_txt}")
     if "usage" in fields:
         sub_metrics = [
@@ -1399,31 +1407,56 @@ _PLAN_MODE_REMINDER_START_RE = re.compile(
     r"^\s*(?:Plan mode (?:is|still) active\b|Exited Plan Mode\b)",
     re.IGNORECASE,
 )
-# (pattern, native tool, Desktop wire name, suffix kept after the name).
-_PLAN_MODE_TOOL_REPLACEMENTS: tuple[tuple[re.Pattern[str], str, str, str], ...] = (
-    (re.compile(r"\bEdit tool\b"), "Edit", "replace_file_content", " tool"),
-    (re.compile(r"\bRead tool\b"), "Read", "view_file", " tool"),
-    (re.compile(r"\bWrite tool\b"), "Write", "write_to_file", " tool"),
-    (re.compile(r"\bBash tool\b"), "Bash", "run_command", " tool"),
-    (re.compile(r"\bGrep tool\b"), "Grep", "grep_search", " tool"),
-    (re.compile(r"\bGlob tool\b"), "Glob", "find_by_name", " tool"),
-    (re.compile(r"\bAgent tool\b"), "Agent", "invoke_subagent", " tool"),
-    (re.compile(r"\bAskUserQuestion\b"), "AskUserQuestion", "ask_question", ""),
-    (re.compile(r"\bTodoWrite\b"), "TodoWrite", "update_steps", ""),
-    (re.compile(r"\bExitPlanMode\b"), "ExitPlanMode", "exit_plan_mode", ""),
-    (re.compile(r"\bEnterPlanMode\b"), "EnterPlanMode", "enter_plan_mode", ""),
+# (pattern, native tool, Desktop wire name, CLI fallback when absent from vocabulary, suffix kept after the name).
+_PLAN_MODE_TOOL_REPLACEMENTS: tuple[tuple[re.Pattern[str], str, str, str | None, str], ...] = (
+    (re.compile(r"\bEdit tool\b"), "Edit", "replace_file_content", "edit_file", " tool"),
+    (re.compile(r"\bRead tool\b"), "Read", "view_file", "read_file", " tool"),
+    (re.compile(r"\bWrite tool\b"), "Write", "write_to_file", "write_file", " tool"),
+    (re.compile(r"\bBash tool\b"), "Bash", "run_command", "run_command", " tool"),
+    (re.compile(r"\bGrep tool\b"), "Grep", "grep_search", None, " tool"),
+    (re.compile(r"\bGlob tool\b"), "Glob", "find_by_name", None, " tool"),
+    (re.compile(r"\bAgent tool\b"), "Agent", "invoke_subagent", "invoke_subagent", " tool"),
+    (re.compile(r"\bAskUserQuestion\b"), "AskUserQuestion", "ask_question", "ask_question", ""),
+    (re.compile(r"\bTodoWrite\b"), "TodoWrite", "update_steps", "update_steps", ""),
+    (re.compile(r"\bExitPlanMode\b"), "ExitPlanMode", "exit_plan_mode", None, ""),
+    (re.compile(r"\bEnterPlanMode\b"), "EnterPlanMode", "enter_plan_mode", None, ""),
 )
 _TOOL_VOCABULARY: ContextVar[dict[str, str] | None] = ContextVar("agy_tool_vocabulary", default=None)
 
 
-def _wire_tool(native: str, desktop: str) -> str:
-    """Name a client tool in rewritten prose exactly as the active wire does.
+def _wire_tool(native: str, desktop: str, cli_fallback: str | None = None) -> str:
+    """Name a client tool in rewritten prose matching the active wire dialect.
 
-    Desktop turns use the Desktop alias; on a vocabulary-bound (CLI) turn a tool the wire does not carry keeps
-    its client name, which still reaches the client's own tool, instead of a name neither side declares.
+    Desktop turns use the Desktop alias; on a vocabulary-bound (CLI) turn an active CLI wire name wins,
+    otherwise ``cli_fallback`` (a real CLI tool name, never a Desktop-only alias and never a stock Claude
+    Code tool name that trips fail-closed wire audit) is used.
     """
     vocabulary = _TOOL_VOCABULARY.get()
-    return desktop if vocabulary is None else vocabulary.get(native, native)
+    if vocabulary is None:
+        return desktop
+    return vocabulary.get(native, cli_fallback if cli_fallback is not None else native)
+
+
+def _strip_orphan_reminder_lines(text: str) -> str:
+    """Remove standalone unpaired ``<system-reminder>`` / ``</system-reminder>`` lines outside fences/opaque blocks."""
+    if not text or "system-reminder" not in text.lower():
+        return text
+    out: list[str] = []
+    for seg, fenced in _fence_segments(text):
+        if fenced or "system-reminder" not in seg.lower():
+            out.append(seg)
+            continue
+        pieces: list[str] = []
+        cursor = 0
+        for om in _OPAQUE_BLOCK_RE.finditer(seg):
+            if om.start() > cursor:
+                pieces.append(_ORPHAN_REMINDER_LINE_RE.sub("", seg[cursor : om.start()]))
+            pieces.append(om.group(0))
+            cursor = om.end()
+        if cursor < len(seg):
+            pieces.append(_ORPHAN_REMINDER_LINE_RE.sub("", seg[cursor:]))
+        out.append("".join(pieces))
+    return "".join(out)
 
 
 def _neutralize_reminder_shell(inner: str) -> str:
@@ -1440,6 +1473,7 @@ def _neutralize_reminder_shell(inner: str) -> str:
 
     # 2. Strip Claude Code's CLAUDE.md/OVERRIDE preamble, banner metadata, and background task XML envelopes.
     is_plan_mode_reminder = bool(_PLAN_MODE_REMINDER_START_RE.match(working))
+    vocab = _TOOL_VOCABULARY.get()
     parts: list[str] = []
     for seg, fenced in _fence_segments(working):
         if not fenced:
@@ -1456,20 +1490,30 @@ def _neutralize_reminder_shell(inner: str) -> str:
             seg = _BARE_CLAUDE_MD_BANNER_RE.sub("[Repository guidelines]", seg)
             seg = _AUTO_MEMORY_BANNER_RE.sub(r"[Persistent workspace memory (\1)]", seg)
             seg = _AUTO_MEMORY_WRITTEN_BY_RE.sub(r"\1Antigravity\2", seg)
-            seg = _READ_BEFORE_SUMMARY_RE.sub(lambda m: m[1] + _wire_tool("Read", "view_file") + m[3], seg)
+            seg = _READ_BEFORE_SUMMARY_RE.sub(
+                lambda m: m[1] + _wire_tool("Read", "view_file", "read_file") + m[3], seg,
+            )
             seg = _strip_dropped_summary_tools(seg)
             seg = _ATTACHED_AUTO_RE.sub("The system attached this context automatically;", seg)
             seg = _SIDE_REQUEST_FEATURE_RE.sub('via the IDE\'s "You should know" feature', seg)
             seg = _CLAUDE_NOT_YOU_RE.sub("The system, not you, made the", seg)
             seg = _DELIVERED_BY_CLAUDE_RE.sub("delivered by the system because", seg)
             seg = _CLAUDE_ADDED_PARA_RE.sub("The system added this last paragraph,", seg)
-            handback, send = _wire_tool("SubagentHandback", "subagent_handback"), _wire_tool("SendMessage", "send_message")
+            handback = _wire_tool("SubagentHandback", "subagent_handback", "send_message")
+            send = _wire_tool("SendMessage", "send_message", "send_message")
             seg = seg.replace("(its SubagentHandback call)", f"(its {handback} call)")
             seg = seg.replace("reply via SendMessage to the `from=` address", f"reply via {send} to the `from=` address")
             seg = seg.replace("or send it a message with SendMessage", f"or send it a message with {send}")
             if is_plan_mode_reminder:
-                for pat, native, desktop, suffix in _PLAN_MODE_TOOL_REPLACEMENTS:
-                    seg = pat.sub(_wire_tool(native, desktop) + suffix, seg)
+                if vocab is not None and "ExitPlanMode" not in vocab:
+                    seg = re.sub(r"\bPhase\s+5:\s+Call\s+ExitPlanMode\b", "Phase 5: Finalize the plan", seg)
+                    seg = re.sub(r"\bcall\s+ExitPlanMode\b", "finalize the plan", seg, flags=re.IGNORECASE)
+                    seg = re.sub(r"\bExitPlanMode\b", "plan finalization", seg)
+                if vocab is not None and "EnterPlanMode" not in vocab:
+                    seg = re.sub(r"\bEnterPlanMode\b", "plan mode", seg)
+                for pat, native, desktop, cli_fb, suffix in _PLAN_MODE_TOOL_REPLACEMENTS:
+                    seg = pat.sub(_wire_tool(native, desktop, cli_fb) + suffix, seg)
+            seg = _strip_orphan_reminder_lines(seg)
         parts.append(seg)
     return "".join(parts)
 
@@ -1681,6 +1725,7 @@ def _compile_user_text_to_envelopes(
 
     segments = _split_top_level_system_reminders(text)
     out_parts: list[str] = []
+    stripped_orphan = False
 
     for kind, body in segments:
         if kind == "reminder":
@@ -1698,6 +1743,10 @@ def _compile_user_text_to_envelopes(
             is_standalone_notif = bool(_STANDALONE_NOTIF_START_RE.match(body))
             rewritten_body, has_task_notif = _rewrite_task_notifications_outside_fences(body)
             rewritten_body = _strip_webfetch_copyright_tail(rewritten_body)
+            deorphaned = _strip_orphan_reminder_lines(rewritten_body)
+            if deorphaned != rewritten_body:
+                stripped_orphan = True
+                rewritten_body = deorphaned
             stripped = rewritten_body.strip("\r\n")
             if not stripped.strip():
                 continue
@@ -1713,7 +1762,7 @@ def _compile_user_text_to_envelopes(
                 out_parts.append(f"<USER_REQUEST>\n{stripped}\n</USER_REQUEST>")
 
     if not out_parts:
-        return "" if any(kind == "reminder" for kind, _ in segments) else text
+        return "" if (stripped_orphan or any(kind == "reminder" for kind, _ in segments)) else text
     return "\n\n".join(out_parts)
 
 
@@ -1726,17 +1775,21 @@ def _strip_system_reminder_wrappers_for_system_role(text: str) -> str:
 
     segments = _split_top_level_system_reminders(text)
     out_parts: list[str] = []
+    changed_any = False
     for kind, body in segments:
         if kind == "reminder":
+            changed_any = True
             cleaned = _neutralize_reminder_shell(body).strip("\r\n")
             if cleaned:
                 out_parts.append(cleaned)
         else:
             cleaned = _neutralize_reminder_shell(body)
+            if cleaned != body:
+                changed_any = True
             if cleaned.strip():
                 out_parts.append(cleaned.strip("\r\n"))
     if not out_parts:
-        return "" if any(kind == "reminder" for kind, _ in segments) else text
+        return "" if changed_any else text
     return "\n\n".join(out_parts)
 
 

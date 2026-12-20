@@ -1050,23 +1050,47 @@ def test_colliding_cli_name_is_never_a_client_passthrough():
 
 
 def test_cli_prose_names_tools_as_the_cli_wire_does():
-    """Rewritten reminders must only name tools the CLI wire declares, or the client's own names, never Desktop aliases."""
+    """Rewritten reminders must use CLI wire names (never Desktop-only aliases) and pass strict wire audit."""
+    from mpgateway_harness import agy_compiler
+
     tr, request = _subagent_session(sampled=False, client_tools=())
     request["messages"] = [{"role": "user", "content": (
         "<system-reminder>\nPlan mode is active. Use the Read tool to inspect files, then call ExitPlanMode.\n"
+        "### Phase 5: Call ExitPlanMode\n"
         "</system-reminder>\n<system-reminder>\nNote: /p/a.txt was read before the last conversation was summarized. "
         "Its contents are not included here; use the Read tool if you need to access it.\n</system-reminder>\n"
+        "<system-reminder>\nBackground agent is still running; or send it a message with SendMessage.\n"
+        "After completing your task, reply via SendMessage to the `from=` address.\n</system-reminder>\n"
         "<task-notification><task-id>t1</task-id><status>completed</status><summary>done</summary>"
-        "<result>Its report arrived (its SubagentHandback call). Reply via SendMessage.</result></task-notification>\n"
+        "<result>This agent's report was delivered to you as a message from \"t1\" (its SubagentHandback call). "
+        "Read it there; it is not repeated here.</result></task-notification>\n"
         "Continue"
     )}]
-    cli_text = str(_prepare(tr, request).body["messages"])
-    assert "read_file tool" in cli_text and "ExitPlanMode" in cli_text and "SubagentHandback" in cli_text
+    cli_decision = _prepare(tr, request)
+    cli_text = str(cli_decision.body["messages"])
+    assert "read_file tool" in cli_text
+    assert "(its send_message call)" in cli_text
+    assert "or send it a message with send_message" in cli_text
+    assert "reply via send_message to the `from=` address" in cli_text
+    assert "Phase 5: Finalize the plan" in cli_text
+    assert "SubagentHandback" not in cli_text
+    assert "SendMessage" not in cli_text
+    assert "ExitPlanMode" not in cli_text
     for desktop in ("view_file", "exit_plan_mode", "subagent_handback"):
         assert desktop not in cli_text
+    audit = agy_compiler.audit_compiled_agy_request(cli_decision.body, strict=True)
+    cli_violations = cli_decision.binding.active_tools.wire_violations(cli_decision.body, audit.violations)
+    assert not cli_violations, f"CLI compiled reminder failed wire audit: {cli_violations}"
+
     desktop_request = deepcopy(request)
     desktop_request.pop("system")
     desktop = HarnessTranslator.claude_to_agy().prepare_request(desktop_request)
     assert desktop.action == "forward"
     desktop_text = str(desktop.body["messages"])
     assert "view_file tool" in desktop_text and "exit_plan_mode" in desktop_text and "subagent_handback" in desktop_text
+    desktop_audit = agy_compiler.audit_compiled_agy_request(
+        {"system": agy_compiler.live_agy_coding_full(), "messages": desktop.body["messages"]},
+        strict=True,
+        check_tools=False,
+    )
+    assert desktop_audit.ok, f"Desktop compiled reminder failed wire audit: {desktop_audit.violations}"

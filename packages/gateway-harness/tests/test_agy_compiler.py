@@ -1361,6 +1361,37 @@ class FourDefectsRegressionTests(unittest.TestCase):
         self.assertIn("shell_leak:stock_bg_send_message", kinds)
         self.assertIn("shell_leak:stock_plan_exit_plan_mode", kinds)
 
+    def test_orphan_unpaired_system_reminder_lines_stripped_and_pass_audit(self):
+        truncated_excerpt = (
+            "User: .../tasks/bdx11uq6z.output\n"
+            "</system-reminder>\n"
+            "Assistant: [calling run_command tail -n 100 /tmp/out]\n"
+            "<system-reminder>\n"
+            "Trailing truncated reminder without close\n"
+            "```xml\n"
+            "</system-reminder>\n"
+            "```\n"
+            "Inline mention fix <system-reminder> parsing stays intact."
+        )
+        compiled = agy_compiler.compile_messages_to_agy_envelopes(
+            [{"role": "user", "content": truncated_excerpt}]
+        )
+        text = compiled[0]["content"]
+        self.assertIn("```xml\n</system-reminder>\n```", text)
+        self.assertIn("Inline mention fix <system-reminder> parsing stays intact.", text)
+        self.assertIn("Assistant: [calling run_command tail -n 100 /tmp/out]", text)
+        res = agy_compiler.audit_compiled_agy_request(
+            {"system": agy_compiler.live_agy_coding_full(), "messages": compiled},
+            strict=True,
+        )
+        self.assertTrue(res.ok, res.violations)
+
+        # Standalone orphan tag-only message collapses to empty rather than returning raw tag.
+        only_orphan = agy_compiler.compile_messages_to_agy_envelopes(
+            [{"role": "user", "content": "</system-reminder>"}]
+        )
+        self.assertEqual(only_orphan[0]["content"], "")
+
     def test_mid_body_tool_result_known_reminders_compiled_and_pass_audit(self):
         truncated_stdout = (
             "Total hits: 2\n\n"

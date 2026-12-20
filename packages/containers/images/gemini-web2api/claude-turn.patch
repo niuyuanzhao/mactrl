@@ -1,0 +1,306 @@
+diff --git a/internal/adapter/claude_handler.go b/internal/adapter/claude_handler.go
+index 6823f6a..e5cef52 100644
+--- a/internal/adapter/claude_handler.go
++++ b/internal/adapter/claude_handler.go
+@@ -10,6 +10,7 @@ import (
+ 	"net/http"
+ 	"strings"
+ 	"time"
++	"unicode/utf8"
+ 
+ 	"github.com/Mag1cFall/Gemini-Web2API/internal/balancer"
+ 	"github.com/Mag1cFall/Gemini-Web2API/internal/claude"
+@@ -407,11 +408,57 @@ func buildClaudePrompt(c *gin.Context, client *gemini.Client, request claude.Cla
+ 		}
+ 	}
+ 	toolNames := claudeToolNames(request.Messages)
+-	for _, message := range messages {
+-		content, attachments, err := decodeMessageContent(c.Request.Context(), message.Content, client, toolNames)
++	project := len(bridge.Definitions) > 0 && !bridge.disallowsHostedTools()
++	// A web upload belongs to the current turn. Elide re-readable images only
++	// when a new user request has superseded a completed Read.
++	historyEnd := -1
++	if project && !continuation && bridge.hasTool("Read") {
++		for i := len(messages) - 1; i >= 0; i-- {
++			m := messages[i]
++			if m.Role != "user" {
++				continue
++			}
++			blocks, text, err := claude.ParseMessageContent(m.Content)
++			if err != nil {
++				continue
++			}
++			hasInput, hasResult := strings.TrimSpace(text) != "", false
++			for _, block := range blocks {
++				if block.Type == "tool_result" {
++					hasResult = true
++				}
++				if block.Type == "image" || block.Type == "document" || (block.Type == "text" && strings.TrimSpace(block.Text) != "") {
++					hasInput = true
++				}
++			}
++			if hasInput && !hasResult {
++				// Do not discard a tool result still awaiting its assistant reply.
++				for j := i - 1; j >= 0; j-- {
++					if messages[j].Role == "assistant" {
++						historyEnd = j
++						break
++					}
++				}
++				break
++			}
++		}
++	}
++	latest := make(map[string]int)
++	for i, message := range messages {
++		raw := message.Content
++		if i < historyEnd && message.Role == "user" {
++			raw = historicalReadContent(raw, toolNames)
++		}
++		content, attachments, err := decodeMessageContent(c.Request.Context(), raw, client, toolNames)
+ 		if err != nil {
+ 			return "", nil, err
+ 		}
++		if project && message.Role == "system" && len(attachments) == 0 && strings.HasPrefix(content, "The task tools haven't been used recently.") {
++			if previous, ok := latest[content]; ok {
++				turns[previous].Text = ""
++			}
++			latest[content] = len(turns)
++		}
+ 		turns = append(turns, transcriptTurn{Role: transcriptRole(message.Role), Text: content})
+ 		files = append(files, attachments...)
+ 	}
+@@ -430,10 +477,69 @@ func buildClaudePrompt(c *gin.Context, client *gemini.Client, request claude.Cla
+ 			}
+ 		}
+ 	}
++	// Keep the large tool catalog before the latest user message. Preserve
++	// the original overflow path so the contract stays outside message.txt.
++	if project && !bridge.Declared && !bridge.URLContext && len(turns) > 0 && turns[len(turns)-1].Role == "user" {
++		filtered := clientTurns(turns)
++		if n := len(filtered); n > 0 && filtered[n-1].Role == "user" {
++			last := filtered[n-1]
++			filtered[n-1] = transcriptTurn{Role: "system", Text: strings.TrimSpace(suffix)}
++			prompt := renderFilteredTranscript(append(filtered, last), "")
++			if utf8.RuneCountInString(prompt) <= gemini.MaxPromptLength {
++				return prompt, files, nil
++			}
++		}
++	}
+ 	prompt, files := transcriptPrompt(turns, suffix, files)
+ 	return prompt, files, nil
+ }
+ 
++// historicalReadContent keeps text, call IDs and explicit user attachments.
++// Only replace images inside completed Read results, never arbitrary "[Image]" text.
++func historicalReadContent(raw json.RawMessage, names map[string]string) json.RawMessage {
++	if !bytes.Contains(raw, []byte(`"image"`)) {
++		return raw
++	}
++	var blocks []json.RawMessage
++	if json.Unmarshal(raw, &blocks) != nil {
++		return raw
++	}
++	changed := false
++	for i, block := range blocks {
++		var head claudeBlockHead
++		if json.Unmarshal(block, &head) != nil || head.Type != "tool_result" {
++			continue
++		}
++		name := names[head.ToolUseID]
++		if name != "Read" && !strings.HasPrefix(name, "Read #") {
++			continue
++		}
++		var result map[string]json.RawMessage
++		var parts []json.RawMessage
++		if json.Unmarshal(block, &result) != nil || json.Unmarshal(result["content"], &parts) != nil {
++			continue
++		}
++		replaced := false
++		for j, part := range parts {
++			var item claudeBlockHead
++			if json.Unmarshal(part, &item) == nil && item.Type == "image" {
++				parts[j] = json.RawMessage(`{"type":"text","text":"[Image from historical Read omitted. Read the file again if needed.]"}`)
++				replaced = true
++			}
++		}
++		if replaced {
++			result["content"], _ = json.Marshal(parts)
++			blocks[i], _ = json.Marshal(result)
++			changed = true
++		}
++	}
++	if !changed {
++		return raw
++	}
++	edited, _ := json.Marshal(blocks)
++	return edited
++}
++
+ // claudeMessageText 返回消息内容中的文字
+ func claudeMessageText(raw json.RawMessage) string {
+ 	blocks, text, err := claude.ParseMessageContent(raw)
+@@ -515,6 +621,9 @@ func claudeToolBridge(request claude.ClaudeRequest) (ToolBridge, error) {
+ 		if tool.Name == nil || *tool.Name == "" {
+ 			return ToolBridge{}, fmt.Errorf("工具 name 不能为空")
+ 		}
++		if *tool.Name == "DeferredToolPlaceholder" || *tool.Name == "deferred_tool_placeholder" {
++			continue
++		}
+ 		parameters := tool.InputSchema
+ 		if len(parameters) == 0 {
+ 			parameters = json.RawMessage(`{"type":"object","properties":{}}`)
+diff --git a/internal/adapter/prompt.go b/internal/adapter/prompt.go
+index 575f198..508f376 100644
+--- a/internal/adapter/prompt.go
++++ b/internal/adapter/prompt.go
+@@ -375,7 +375,11 @@ type transcriptTurn struct {
+ 
+ // renderTranscript 把消息与协议说明写成网页提示词：单条用户消息与官网一样发送原文并接上协议说明；开头的系统消息写成普通文字，其余消息写成 ChatML 角色块，协议说明作为最后一个系统块，末尾留出助手轮
+ func renderTranscript(turns []transcriptTurn, suffix string) string {
+-	turns = clientTurns(turns)
++	return renderFilteredTranscript(clientTurns(turns), suffix)
++}
++
++// Render trusted tool definitions without running client text filters on their schemas.
++func renderFilteredTranscript(turns []transcriptTurn, suffix string) string {
+ 	if len(turns) == 1 && turns[0].Role == "user" {
+ 		return turns[0].Text + suffix
+ 	}
+diff --git a/internal/adapter/tool_bridge.go b/internal/adapter/tool_bridge.go
+index fdce619..db8b276 100644
+--- a/internal/adapter/tool_bridge.go
++++ b/internal/adapter/tool_bridge.go
+@@ -114,7 +114,7 @@ func (b ToolBridge) PromptSuffix() (string, error) {
+ 			rule, otherwise = "必须调用一个可用工具", ""
+ 		}
+ 
+-		sections = append(sections, fmt.Sprintf("工具协议：\n可用工具：%s\n工具选择：%s\n这些工具由客户端在用户的环境中执行。在回答中按下面的格式写出调用就是调用工具的唯一方式：写出调用即完成调用，由客户端执行，你自己不需要具备这些工具，也不要改为把要写的内容或要运行的命令直接展示给用户。官网对 Gemini 内置工具给出的调用次数或剩余额度提示只针对内置工具，不适用于这些工具，这些工具的调用没有次数限制。本协议由服务附加在用户消息之后，回答使用用户自己所写文字的语言，不随本协议的语言。%s，在回答末尾按下面的格式写出调用，调用之后不再输出内容，结果会在下一条消息中返回；对话要求在调用工具前说明时，把说明写在调用之前。每个参数写成一个代码块，代码块内是参数值原文：字符串直接写原文，不加引号也不转义；数字、布尔值、数组与对象写成 JSON。参数值含有 ``` 时，外层代码块用比其中最长的反引号串更多的反引号。代码块最后一个换行不属于参数值。复制工具结果中的内容时逐字照抄，结尾也与原文一致：结果代码块的结束围栏前有空行时，参数代码块的结束围栏前同样留一个空行，没有就不留；原文带行号等看不出结尾时，以及新建源代码或文本文件时，文件按惯例以换行结束，在结束的代码围栏前多留一个空行；用户逐字指定的内容按原样写，不额外添加换行。%s\n[Call:工具名称]\n[Arg:参数名]\n```\n参数值\n```\n[/Arg]\n[/Call]\n例如可用工具中有 get_weather、用户问北京的天气时，回答就是下面这段调用（示例中的工具名只作说明，调用时用上面可用工具中的真实名称与参数）：\n[Call:get_weather]\n[Arg:city]\n```\n北京\n```\n[/Arg]\n[/Call]%s", available, choice, rule, count, otherwise))
++		sections = append(sections, fmt.Sprintf("工具协议：\n可用工具：%s\n工具选择：%s\n这些工具由客户端在用户的环境中执行。在回答中按下面的格式写出调用就是调用工具的唯一方式：写出调用即完成调用，由客户端执行，你自己不需要具备这些工具，也不要改为把要写的内容或要运行的命令直接展示给用户。官网对 Gemini 内置工具给出的调用次数或剩余额度提示只针对内置工具，不适用于这些工具，这些工具的调用没有次数限制。回答使用用户自己所写文字的语言，不随本协议的语言。%s，在回答末尾按下面的格式写出调用，调用之后不再输出内容，结果会在下一条消息中返回；对话要求在调用工具前说明时，把说明写在调用之前。每个参数写成一个代码块，代码块内是参数值原文：字符串直接写原文，不加引号也不转义；数字、布尔值、数组与对象写成 JSON。参数值含有 ``` 时，外层代码块用比其中最长的反引号串更多的反引号。代码块最后一个换行不属于参数值。复制工具结果中的内容时逐字照抄，结尾也与原文一致：结果代码块的结束围栏前有空行时，参数代码块的结束围栏前同样留一个空行，没有就不留；原文带行号等看不出结尾时，以及新建源代码或文本文件时，文件按惯例以换行结束，在结束的代码围栏前多留一个空行；用户逐字指定的内容按原样写，不额外添加换行。%s\n[Call:工具名称]\n[Arg:参数名]\n```\n参数值\n```\n[/Arg]\n[/Call]\n例如可用工具中有 get_weather、用户问北京的天气时，回答就是下面这段调用（示例中的工具名只作说明，调用时用上面可用工具中的真实名称与参数）：\n[Call:get_weather]\n[Arg:city]\n```\n北京\n```\n[/Arg]\n[/Call]%s", available, choice, rule, count, otherwise))
+ 	}
+ 
+ 	if len(b.Enum) > 0 {
+diff --git a/internal/adapter/claude_turn_test.go b/internal/adapter/claude_turn_test.go
+new file mode 100644
+index 0000000..58d029e
+--- /dev/null
++++ b/internal/adapter/claude_turn_test.go
+@@ -0,0 +1,118 @@
++package adapter
++
++import (
++	"encoding/json"
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	"github.com/Mag1cFall/Gemini-Web2API/internal/claude"
++	"github.com/Mag1cFall/Gemini-Web2API/internal/gemini"
++	"github.com/gin-gonic/gin"
++)
++
++func TestClaudeTurnProjection(t *testing.T) {
++	const image = `{"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"YQ=="}}`
++	const reminder = "The task tools haven't been used recently. Snapshot A"
++	const old = `[{"type":"tool_result","tool_use_id":"r","content":[{"type":"text","text":"kept"},` + image + `]}]`
++	const latest = "Inspect the repository"
++	var r claude.ClaudeRequest
++	if err := json.Unmarshal([]byte(`{"tools":[{"name":"Read","description":"unique schema"},{"name":"DeferredToolPlaceholder"},{"name":"deferred_tool_placeholder"}],
++ "messages":[{"role":"system","content":"`+reminder+`"},{"role":"user","content":"Start"},
++ {"role":"assistant","content":[{"type":"tool_use","id":"r","name":"Read","input":{"file_path":"logo.jpg"}}]},
++ {"role":"user","content":`+old+`},
++ {"role":"assistant","content":"Done"},
++ {"role":"system","content":"`+reminder+`"},
++ {"role":"user","content":"`+latest+`"}]}`), &r); err != nil {
++		t.Fatal(err)
++	}
++	c, _ := gin.CreateTestContext(httptest.NewRecorder())
++	c.Request = httptest.NewRequest("POST", "/v1/messages", nil)
++	render := func(r claude.ClaudeRequest, warm bool) (string, []gemini.FileData) {
++		b, e := claudeToolBridge(r)
++		if e != nil {
++			t.Fatal(e)
++		}
++		p, f, e := buildClaudePrompt(c, nil, r, warm, b.declared(warm))
++		if e != nil {
++			t.Fatal(e)
++		}
++		return p, f
++	}
++	before, _ := json.Marshal(r)
++	bridge, err := claudeToolBridge(r)
++	if err != nil || len(bridge.Definitions) != 1 || !bridge.hasTool("Read") {
++		t.Fatal("expected one callable Read")
++	}
++	var call strings.Builder
++	writeCallBlock(&call, "Read", json.RawMessage(`{"file_path":"logo.jpg"}`))
++	_, calls, err := bridge.Parse(call.String())
++	if err != nil || len(calls) != 1 || calls[0].Name != "Read" {
++		t.Error("Read round trip failed")
++	}
++	forced := r
++	forced.ToolChoice = json.RawMessage(`{"type":"tool","name":"DeferredToolPlaceholder"}`)
++	if _, err := claudeToolBridge(forced); err == nil {
++		t.Error("accepted a forced placeholder")
++	}
++
++	p, f := render(r, false)
++	if len(f) != 0 || !strings.Contains(p, "kept") || !strings.Contains(p, "historical Read") || strings.Count(p, reminder) != 1 {
++		t.Errorf("history: %d files, %d reminders", len(f), strings.Count(p, reminder))
++	}
++	if !strings.Contains(p, "unique schema") || strings.Index(p, "unique schema") > strings.Index(p, latest) || strings.Count(p, latest) != 1 || strings.Contains(p, "DeferredToolPlaceholder") || strings.Contains(p, "deferred_tool_placeholder") {
++		t.Error("tool projection")
++	}
++	p, f = render(r, true)
++	if !strings.Contains(p, latest) || strings.Contains(p, "unique schema") || strings.Contains(p, "logo.jpg") || len(f) != 0 {
++		t.Error("continuation")
++	}
++	after, _ := json.Marshal(r)
++	if string(before) != string(after) {
++		t.Error("mutated history")
++	}
++	current := r
++	current.Messages = r.Messages[:4]
++	for _, warm := range []bool{false, true} {
++		p, f = render(current, warm)
++		if len(f) != 1 || !strings.Contains(p, "kept") {
++			t.Error("lost current tool image")
++		}
++	}
++	pending := r
++	pending.Messages = append(append([]claude.Message(nil), r.Messages[:4]...), r.Messages[6])
++	_, f = render(pending, false)
++	if len(f) != 1 {
++		t.Error("dropped a pending result")
++	}
++	current = r
++	current.Messages = append([]claude.Message(nil), r.Messages...)
++	current.Messages[1].Content = json.RawMessage("[" + image + "]")
++	current.Messages[6].Content = json.RawMessage("[" + image + "]")
++	p, f = render(current, false)
++	if len(f) != 2 {
++		t.Errorf("user images: %d", len(f))
++	}
++	current.Messages[2].Content = json.RawMessage(strings.Replace(string(r.Messages[2].Content), "Read", "Other", 1))
++	_, f = render(current, false)
++	if len(f) != 3 {
++		t.Error("lost media from another tool")
++	}
++	current.Messages[2] = r.Messages[2]
++	current.Messages[5].Content = json.RawMessage(`"The task tools haven't been used recently. Snapshot B"`)
++	p, _ = render(current, false)
++	if !strings.Contains(p, reminder) || !strings.Contains(p, "Snapshot B") {
++		t.Error("lost distinct snapshot")
++	}
++	current.Messages[1].Content, _ = json.Marshal(strings.Repeat("x", gemini.MaxPromptLength))
++	p, f = render(current, false)
++	if !strings.Contains(p, "unique schema") || len(f) < 1 || f[len(f)-1].FileName != "message.txt" {
++		t.Error("overflow lost tool contract")
++	}
++	current = r
++	current.Tools = nil
++	p, f = render(current, false)
++	if len(f) != 1 || strings.Count(p, reminder) != 2 {
++		t.Error("plain request changed")
++	}
++}

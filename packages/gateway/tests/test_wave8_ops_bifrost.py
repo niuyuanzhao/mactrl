@@ -384,6 +384,22 @@ def test_sink_skips_native_upstreams_omits_oversized_payloads_and_rejects_garbag
     assert sink.close(1)
 
 
+def test_bridge_alias_prices_direct_usage_without_renaming_or_crossing_sources(tmp_path: Path) -> None:
+    db = tmp_path / "config.db"
+    _pricing_db(db, [("gemini-4-neon", 3e-6, 15e-6, None, None), ("gemini-exact", 5e-6, 6e-6, None, None)])
+    table = PricingTable(db, aliases={"gemini-web/gemini-neon-task": "gemini-4-neon",
+                                     "gemini-web/gemini-exact": "gemini-4-neon"})
+    assert table.refresh()
+    served = "gemini-web/gemini-neon-task(high)"
+    record = _legacy_record(upstream_model_id=served, _log_upstream=served, cache_read_tokens=0,
+                            cache_creation_tokens=0, prompt_tokens=300000, completion_tokens=100)
+    row = dict(zip(COLUMNS, bifrost_log_row(priced(BifrostLogRecord.from_legacy(record), table))))
+    assert row["model"] == served and row["cost"] == pytest.approx(0.9015)
+    assert json.loads(row["metadata"])["priced_as"] == "gemini-4-neon"
+    assert table.effective_rate("gemini-web/gemini-exact")[1] == "gemini-exact"
+    assert table.effective_rate("other/gemini-neon-task") == (None, None)
+
+
 def test_sink_prices_rows_only_when_the_producer_left_cost_unset(tmp_path: Path) -> None:
     db_path = tmp_path / "config.db"
     _pricing_db(db_path, [("claude-x", 1e-6, 2e-6, 1e-7, None)])

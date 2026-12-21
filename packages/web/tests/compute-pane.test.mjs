@@ -2,7 +2,12 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { createApiClient } from '../shared/api.js';
-import { cursorLineCol, formatExplainHandoff, parseMatrixText, parseQuickDraft } from '../explainer/compute-pane.js';
+import { composeComputeMessage, cursorLineCol, formatExplainHandoff, insertMathIntoDraft, parseMatrixText, parseMixedMathSpans, parseQuickDraft } from '../explainer/compute-pane.js';
+import { compileSafeMathFn } from '../explainer/graph-canvas.js';
+import { tryParseComputeToolResult } from '../explainer/compute-pods.js';
+import { createExplainerController } from '../explainer/panel.js';
+import { createDomKit } from '../explainer/dom.js';
+import { createTranscriptRenderer } from '../explainer/transcript.js';
 import { mountExplainer } from '../views/explainer-view.js';
 import { createDetachedExplainerShell } from '../entries/detached-explainer-entry.js';
 import { createFakeDocument, createFakeEventSource, createFakeTimers, findAll, jsonResponse, tick } from './helpers/fake-dom.mjs';
@@ -28,17 +33,20 @@ function recordingApi(routes = {}) {
   };
 }
 
-function fixture(t, routes = {}, width = 390) {
+function fixture(t, routes = {}, width = 390, options = {}) {
   const doc = createFakeDocument();
   const panel = doc.createElement('section');
   panel.clientWidth = width;
   doc.body.appendChild(panel);
   const timers = createFakeTimers();
   const writes = [];
-  const rendered = [];
+  const rendered = [], mathRendered = [], watch = [];
   const win = { ...timers, requestAnimationFrame: (fn) => timers.setTimeout(fn, 16), cancelAnimationFrame: timers.clearTimeout,
     matchMedia: () => ({ matches: width <= 820 }),
-    navigator: { clipboard: { async writeText(value) { writes.push(value); } } } };
+    navigator: { clipboard: { async writeText(value) { writes.push(value); } } },
+    katex: { render(tex, element, options) { mathRendered.push({ tex, ...options });
+      const math = doc.createElement('span'); math.className = 'katex'; math.textContent = tex; element.appendChild(math); } },
+    ...options };
   const markdownDom = { toNodes(source) {
     rendered.push(source);
     return doc.createTextNode(source);
@@ -49,7 +57,8 @@ function fixture(t, routes = {}, width = 390) {
     ...routes,
   });
   const explainer = mountExplainer({ container: panel, api: net.api, document: doc, window: win, markdownDom,
-    watchFactory: createFakeEventSource });
+    watchFactory(path) { const source = createFakeEventSource(path); watch.push(source); return source; } });
+  explainer.view.elements.computePane.clientWidth = width;
   t.after(() => explainer.dispose());
   const find = (attr, name, root = panel) => root.querySelector(`[data-${attr}="${name}"]`);
   const required = (attr, name, root) => {
@@ -65,8 +74,8 @@ function fixture(t, routes = {}, width = 390) {
     node.dispatch(event);
     return node;
   };
-  return { ...net, doc, panel, timers, writes, rendered, explainer, find, act, role, set,
-    compute() { act('explainer-tab-compute'); }, mode(name) { act(`compute-mode-${name}`); } };
+  return { ...net, doc, panel, timers, writes, rendered, mathRendered, explainer, find, act, role, set, watch,
+    compute() { act('explainer-tab-compute'); } };
 }
 
 const emptyResult = { ok: true, normalized: '', latex: '', assumptions: [], diagnostics: [], counterexamples: [], runs: [], artifacts: [] };
@@ -75,15 +84,6 @@ const refuted = { ...emptyResult, kind: 'inequality', agreement: 'refuted', norm
   diagnostics: [branch], assumptions: [{ name: 'x', domain: 'unknown', inferred: true }], receipt_id: 'r-branch-021',
   counterexamples: [{ assignment: { x: -2 }, lhs_value: 2, rhs_value: -2, residual: 4, domain_note: 'real sample' }],
   runs: [{ engine: 'sympy', engine_version: '1.14', ok: true, elapsed_ms: 0, result: 'counterexample', stdout: 'done' }] };
-
-function inspect({ body }) {
-  return jsonResponse({ ok: true, expr: body.expr, rhs: body.rhs, relation: body.relation, normalized: 'Abs(x) <= x', latex: '|x| \\le x',
-    assumptions: body.assumptions.length ? body.assumptions : [{ name: 'x', domain: 'unknown', inferred: true }], diagnostics: [branch] });
-}
-
-function verifyPayload(assumptions = []) {
-  return { lhs: 'sqrt(x^2)', rhs: 'x', relation: '<=', assumptions, kind: 'inequality', variable: '', cross_check_sage: false, sage_algorithm: 'fricas' };
-}
 
 test('quick draft splits only top-level comparisons and does not rewrite source', () => {
   assert.deepEqual(parseQuickDraft('exp(A + B) = exp(A) * exp(B)'), { mode: 'verify', lhs: 'exp(A + B)', rhs: 'exp(A) * exp(B)', relation: '==' });
@@ -120,21 +120,97 @@ test('handoff includes the claim, assumptions, diagnostic, witness, engine and r
   assert.match(formatExplainHandoff({ input: '```\npayload\n```' }), /````\n```\npayload\n```\n````/);
 });
 
-test('Explainer mounts Compute lazily between chat and Knowledge, restoring chat state and mobile controls', async (t) => {
+test('safe grapher parses operator precedence, right-associative powers, constants and whitelisted functions', () => {
+  const cases = [['2+3*x', 2, 8], ['-2^2 + 2^-2 + 2^3^2', 0, 508.25], ['(x+1)**2 / .5', 2, 18],
+    ['abs(-4)+sqrt(x)+sin(pi/2)+cos(2*pi)+tan(0)', 9, 9],
+    ['asin(1)+acos(0)+atan(1)', 0, Math.PI * 1.25], ['sinh(0)+cosh(0)+tanh(0)', 0, 1],
+    ['exp(0)+ln(e)+log(e)+floor(2.8)+ceil(-.8)+sign(-9)+2e-2', 0, 4.02]];
+  for (const [expr, x, expected] of cases) assert.ok(Math.abs(compileSafeMathFn(expr)(x) - expected) < 1e-10, expr);
+  assert.ok(Number.isNaN(compileSafeMathFn('sqrt(x)')(-1)));
+  for (const expr of ['', 'y', 'constructor', 'Infinity', 'x.constructor', 'sin[x]', 'x = 1', '1; alert(1)', 'Math.sin(x)',
+    'globalThis', 'x=>x', 'x/*comment*/', 'x,1', '`x`', 'sin(x,1)', 'x+x)', '1e1000', 'x'.repeat(1025)]) {
+    assert.throws(() => compileSafeMathFn(expr), SyntaxError, expr);
+  }
+});
+
+test('hybrid question preserves LaTeX/prose, keeps /compact native and accepts either field', () => {
+  assert.equal(composeComputeMessage('  ', ' 请画图 '), '请画图');
+  assert.equal(composeComputeMessage('', ''), '');
+  assert.equal(composeComputeMessage('x', '/compact'), '/compact');
+  assert.equal(composeComputeMessage(String.raw`\frac12`, '用 SymPy'), '$$\n\\frac12\n$$\n\n用 SymPy');
+  assert.match(composeComputeMessage('x^2'), /\$\$\nx\^2\n\$\$.*请计算/s);
+});
+
+const emit = (src, type, data) => src.emit('message', { data: JSON.stringify({ type, ...data }) });
+const sampleGraph = { xMin: -4, xMax: 4, yMin: -3, yMax: 4, curves: [
+  { label: '|x|', short: 'f', expr: 'abs(x)', color: '#20b568' }, { label: 'x', short: 'g', expr: 'x', color: '#648bef', dash: [6, 4] },
+], witness: { x: -2, y1: 2, y2: -2 } };
+
+test('main and compute controllers isolate named/unnamed SSE events while sharing config and transport resync', async (t) => {
+  const { api, calls } = recordingApi();
+  const transport = [];
+  const watchFactory = (path) => { const src = createFakeEventSource(path); transport.push(src); return src; };
+  const timers = createFakeTimers();
+  const main = createExplainerController({ api, watchFactory, timers });
+  const compute = createExplainerController({ api, watchFactory, timers, eid: 'compute' });
+  t.after(() => { main.close(); compute.close(); });
+  await Promise.all([main.refresh(), compute.refresh()]);
+  assert.deepEqual(calls('GET', '/api/explain/session').map((call) => new URLSearchParams(call.path.split('?')[1]).get('eid')).sort(), ['compute', 'main']);
+  for (const source of transport) {
+    source.emit('open');
+    emit(source, 'explain_update', { new_event: { id: 'm' } });
+    emit(source, 'explain_update', { eid: 'compute', new_event: { id: 'c' } });
+    emit(source, 'explain_runtime_status', { eid: 'main', status: { busy: true, phase_label: 'main-phase' } });
+    emit(source, 'explain_runtime_status', { eid: 'compute', status: { busy: true, phase_label: 'compute-phase' } });
+    source.emit('explain_live_delta', { data: JSON.stringify({ eid: 'compute', blocks: [{ text: 'compute-delta' }] }) });
+    emit(source, 'explain_live_delta', { blocks: [{ text: 'main-delta' }] });
+    emit(source, 'explain_context_warning', { eid: 'compute', message: 'compute-warning' });
+    emit(source, 'explain_context_warning', { message: 'main-warning' });
+    emit(source, 'explain_job', { eid: 'compute', job_id: 'cj', status: 'running' });
+    emit(source, 'explain_job', { eid: 'main', job_id: 'mj', status: 'running' });
+    emit(source, 'explain_progress', { eid: 'compute', job_id: 'cj', workers: [{ label: 'compute-worker' }] });
+    emit(source, 'explain_progress', { eid: 'main', job_id: 'mj', workers: [{ label: 'main-worker' }] });
+    emit(source, 'explain_context', { eid: 'compute', context_turn_id: 'c', event_ids: ['c'], excluded: true });
+    emit(source, 'explain_config', { eid: 'compute', main_effort: 'xhigh' });
+  }
+  for (const [ctrl, label, ev] of [[main, 'main', 'm'], [compute, 'compute', 'c']]) {
+    const s = ctrl.state;
+    assert.deepEqual(s.events.map((item) => item.id), [ev]);
+    assert.equal(s.events[0].context_excluded, ev === 'c' ? true : undefined);
+    assert.equal(s.runtime.phase_label, `${label}-phase`);
+    assert.equal(s.liveBlocks[0].text, `${label}-delta`);
+    assert.equal(s.contextWarning, `${label}-warning`);
+    assert.deepEqual(s.workers.map((item) => item.label), [`${label}-worker`]);
+    assert.deepEqual(s.jobs.map((item) => item.eid), [label]);
+    assert.equal(s.config.main_effort, 'xhigh');
+  }
+  for (const source of transport) {
+    emit(source, 'explain_event_deleted', { eid: 'compute' });
+    emit(source, 'explain_compact', { eid: 'compute' });
+    emit(source, 'explain_stream_refresh', { eid: 'compute', reason: 'watch_sync' });
+  }
+  await tick();
+  const sessionEids = () => calls('GET', '/api/explain/session').map((call) => new URLSearchParams(call.path.split('?')[1]).get('eid'));
+  assert.deepEqual(sessionEids(), ['main', 'compute', 'compute', 'compute', 'compute']);
+  for (const source of transport) emit(source, 'explain_stream_refresh', { reason: 'watch_sync' });
+  await tick();
+  assert.deepEqual(sessionEids().slice(-2), ['main', 'compute']);
+});
+
+test('Compute mounts lazily between Explain and Knowledge, offers only header artifact toggle and keeps both drafts', async (t) => {
   const f = fixture(t, { 'GET /api/kb/notes': { notes: [] } });
   await f.explainer.activate();
   const { view, controller, scroller } = f.explainer;
   const { header, promptInput, stream } = view.elements;
-  const tabs = header.children.filter((node) => node.dataset.action?.startsWith('explainer-tab-'));
-  assert.deepEqual(tabs.map((node) => node.textContent), ['讲解', '计算', '知识库']);
-  assert.equal(f.find('role', 'compute-pane'), null);
+  assert.deepEqual(header.children.filter((node) => node.dataset.action?.startsWith('explainer-tab-')).map((node) => node.textContent), ['讲解', '计算', '知识库']);
+  assert.equal(view.computeController, null);
+  assert.equal(view.elements.libraryBtn.hidden, true);
   assert.equal(f.calls('GET', '/api/compute/status').length, 0);
+  assert.equal(f.watch.length, 1);
   const route = f.find('action', 'route-menu');
   const peer = f.find('action', 'peer-inquiry');
   assert.equal(route.parentNode, header);
-  assert.equal(peer.parentNode, header);
-  assert.equal(route.hidden, false);
-  controller.setDraft('unfinished chat draft');
+  controller.setDraft('unfinished Explain');
   stream.scrollHeight = 900;
   stream.scrollTop = 152;
   stream.dispatch('wheel', { deltaY: -60 });
@@ -142,33 +218,33 @@ test('Explainer mounts Compute lazily between chat and Knowledge, restoring chat
   f.compute();
   await tick();
   assert.equal(view.tab, 'compute');
-  assert.equal(tabs[1].getAttribute('aria-pressed'), 'true');
-  assert.equal(route.hidden, true);
+  assert.equal(view.computeController.state.eid, 'compute');
+  assert.equal(f.watch.length, 2);
+  assert.equal(f.calls('GET', '/api/explain/session').filter((call) => call.path.includes('eid=compute')).length, 1);
+  assert.equal(route.hidden, false);
   assert.equal(peer.hidden, true);
-  assert.equal(f.calls('GET', '/api/compute/status').length, 1);
-  const compute = f.role('pane');
-  const statuses = findAll(compute, (node) => node.classList?.contains('cp-pill'));
-  assert.deepEqual(statuses.map((node) => node.textContent), ['SymPy', 'Sage+FriCAS', 'Lean 4']);
-  assert.deepEqual(statuses.map((node) => node.getAttribute('aria-label')), ['SymPy: 可用', 'Sage+FriCAS: FriCAS 不可用', 'Lean 4: 不可用']);
-  f.set('quick-draft', 'kept in Compute');
+  assert.equal(view.elements.libraryBtn.hidden, false);
+  assert.equal(view.elements.libraryBtn.querySelector('.cp-engine-dot').getAttribute('data-health'), 'warn');
+  assert.match(view.elements.libraryBtn.title, /SymPy 1\.14.*SageMath.*Lean 4.*FriCAS/);
+  assert.equal(f.panel.querySelector('[data-action^="compute-mode-"]'), null);
+  assert.equal(f.panel.querySelector('[data-action="compute-quick-plot"]'), null);
+  assert.equal(f.role('instant-strip').hidden, true);
+  assert.equal(f.role('math-fallback').tagName, 'INPUT');
+  f.set('math-fallback', 'x^2');
+  f.set('nl-input', 'unfinished Compute');
   f.act('explainer-tab-kb');
-  await tick();
-  assert.equal(view.tab, 'kb');
+  assert.equal(route.hidden, true);
+  assert.equal(view.elements.libraryBtn.hidden, true);
   assert.ok(f.find('role', 'kb-browser'));
-  assert.equal(f.calls('GET', '/api/kb/notes').length, 1);
   stream.scrollTop = 0;
   f.act('explainer-tab-chat');
   f.timers.advance(32);
-  assert.equal(view.tab, 'chat');
-  assert.equal(route.hidden, false);
-  assert.equal(peer.hidden, false);
-  assert.equal(promptInput.value, 'unfinished chat draft');
+  assert.equal(promptInput.value, 'unfinished Explain');
   assert.equal(stream.scrollTop, 152);
   f.compute();
-  await tick();
-  assert.equal(f.role('pane'), compute);
-  assert.equal(f.role('quick-draft').value, 'kept in Compute');
-  assert.equal(f.calls('GET', '/api/compute/status').length, 2);
+  assert.equal(f.role('math-fallback').value, 'x^2');
+  assert.equal(f.role('nl-input').value, 'unfinished Compute');
+  assert.equal(f.watch.length, 2);
 });
 
 test('detached Explainer uses the same lazy Compute tab and keeps the dock control', async (t) => {
@@ -180,222 +256,373 @@ test('detached Explainer uses the same lazy Compute tab and keeps the dock contr
     watchFactory: createFakeEventSource, loadRenderers: false });
   t.after(() => shell.dispose());
   assert.equal(doc.body.classList.contains('win-explain'), true);
-  const dock = panel.querySelector('#exdock');
-  assert.ok(dock);
-  assert.equal(calls('GET', '/api/compute/status').length, 0);
+  assert.ok(panel.querySelector('#exdock'));
   panel.querySelector('[data-action="explainer-tab-compute"]').click();
   await tick();
   assert.equal(shell.explainer.view.tab, 'compute');
   assert.equal(calls('GET', '/api/compute/status').length, 1);
-  assert.equal(dock.hidden, false);
+  assert.equal(panel.querySelector('#exdock').hidden, false);
 });
 
-test('debounced audit shows assumptions and diagnostics; refutation hands off to chat with the receipt', async (t) => {
-  const f = fixture(t, { 'POST /api/compute/inspect': inspect, 'POST /api/compute/verify': refuted });
+test('debounced preview ignores stale results; quick verify renders a graph/witness, repairs domain and hands off only a draft', async (t) => {
+  let release;
+  const f = fixture(t, {
+    'POST /api/compute/inspect': ({ body }) => body.expr === 'first' ? new Promise((resolve) => { release = resolve; })
+      : jsonResponse({ ok: true, preview_kind: 'claim', diagnostics: [branch] }),
+    'POST /api/compute/quick': ({ body }) => jsonResponse(body.assumptions.length
+      ? { ...refuted, agreement: 'agreed', counterexamples: [], assumptions: body.assumptions, graph: sampleGraph }
+      : { ...refuted, graph: sampleGraph, artifact_urls: ['/api/compute/output/ok.png', 'https://test.invalid/evil.png', '/api/compute/output/../evil.png'] }),
+  });
   f.compute();
-  f.set('quick-draft', 'sqrt(y^2) <= y');
-  f.timers.advance(250);
-  f.set('quick-draft', 'sqrt(x^2) <= x');
+  f.set('math-fallback', 'first');
   f.timers.advance(299);
   assert.equal(f.calls('POST', '/api/compute/inspect').length, 0);
   f.timers.advance(1);
   await tick();
-  const audit = f.role('audit');
-  assert.match(audit.textContent, /branch_cut_assumption/);
-  assert.ok(audit.textContent.includes(branch.suggestion));
-  assert.deepEqual(f.calls('POST', '/api/compute/inspect')[0].body, { expr: 'sqrt(x^2)', rhs: 'x', relation: '<=', assumptions: [] });
-  assert.ok(f.rendered.includes('$$|x| \\le x$$'));
-  const assumption = f.role('assumption', audit);
-  assert.equal(assumption.getAttribute('data-symbol'), 'x');
-  assert.equal(assumption.value, 'unknown');
-  f.act('compute-verify');
+  assert.equal(typeof release, 'function');
+  const tex = String.raw`\sqrt{x^2} \le x`;
+  f.set('math-fallback', tex);
+  f.timers.advance(300);
   await tick();
-  assert.deepEqual(f.calls('POST', '/api/compute/verify')[0].body, verifyPayload());
+  release(jsonResponse({ ok: true, preview_value: 'late reply' }));
+  await tick();
+  assert.equal(f.role('instant-strip').hidden, false);
+  assert.match(f.role('instant-strip').textContent, /principal branch/);
+  assert.doesNotMatch(f.role('instant-strip').textContent, /late reply/);
+  assert.deepEqual(f.calls('POST', '/api/compute/inspect').at(-1).body, { expr: tex, rhs: '', relation: '==', assumptions: [] });
+  f.act('compute-fast-eval');
+  await tick();
+  assert.deepEqual(f.calls('POST', '/api/compute/quick')[0].body, { latex: tex, ascii: '', assumptions: [], timeout_s: 20 });
+  assert.match(f.role('tape').textContent, /In\[1\].*Out\[1\]/s);
   assert.equal(f.role('verdict').textContent, '已反驳 · 有反例');
-  const witness = f.role('counterexample');
-  assert.match(witness.textContent, /x = -2/);
-  assert.match(witness.textContent, /real sample/);
-  assert.ok(f.find('action', 'compute-fix-assumption', witness));
+  assert.match(f.role('counterexample').textContent, /x = -2.*左侧2.*右侧-2.*残差4/);
+  assert.ok(f.role('graph').querySelector('canvas'));
+  assert.equal(f.role('result').querySelectorAll('img').length, 1);
+  f.act('compute-zoom-plot');
+  assert.equal(f.panel.querySelector('.ex-imgov img').src, '/api/compute/output/ok.png');
+  f.act('compute-fix-assumption');
+  await tick();
+  assert.deepEqual(f.calls('POST', '/api/compute/quick').at(-1).body.assumptions, [{ name: 'x', domain: 'positive' }]);
+  assert.match(f.role('tape').textContent, /In\[2\].*Out\[2\].*多引擎一致/s);
   f.act('compute-copy-receipt');
   await tick();
   assert.deepEqual(f.writes, ['r-branch-021']);
-  f.set('assumption', 'positive', 'change', audit);
-  await tick();
-  assert.deepEqual(f.calls('POST', '/api/compute/inspect').at(-1).body.assumptions, [{ name: 'x', domain: 'positive' }]);
-  assert.deepEqual(f.calls('POST', '/api/compute/verify').at(-1).body, verifyPayload([{ name: 'x', domain: 'positive' }]));
   f.act('compute-send-explain');
   assert.equal(f.explainer.view.tab, 'chat');
-  const prompt = f.explainer.view.elements.promptInput;
-  assert.equal(f.doc.activeElement, prompt);
-  for (const evidence of ['sqrt(x^2) <= x', 'x = -2', 'r-branch-021']) assert.ok(prompt.value.includes(evidence), evidence);
-  assert.equal(f.calls('POST', '/api/explain/ask').length, 0, 'handoff is a draft, not a submission');
+  for (const piece of [tex, 'x = -2', 'r-branch-021']) assert.ok(f.explainer.view.elements.promptInput.value.includes(piece));
+  assert.equal(f.calls('POST', '/api/explain/ask').length, 0);
 });
 
-test('stale inspection replies are not painted after a new draft', async (t) => {
-  let release;
-  const f = fixture(t, { 'POST /api/compute/inspect': ({ body }) => body.expr === 'first'
-    ? new Promise((resolve) => { release = resolve; }) : jsonResponse({ ok: true, normalized: body.expr }) });
+test('matrix quick result uses KaTeX KPIs and tiles, and keypad inserts, switches, types, clears', async (t) => {
+  const inverse = String.raw`\begin{bmatrix}\frac23&-\frac13\\-\frac13&\frac23\end{bmatrix}`;
+  const f = fixture(t, { 'POST /api/compute/quick': { ...emptyResult, kind: 'matrix', agreement: 'agreed',
+    normalized: 'Matrix([[2, 1], [1, 2]])', matrix_summary: {
+      shape: [2, 2], rank: 2, det_latex: '3', trace_latex: '4', cond: 3,
+      eigvals_latex: ['3', '1'], inverse_latex: inverse,
+    }, runs: [{ engine: 'sympy', ok: true, result: 'Matrix([[2, 1], [1, 2]])' }] } }, 900);
   f.compute();
-  f.set('quick-draft', 'first');
-  f.timers.advance(300);
+  const keypad = f.role('keypad');
+  assert.equal(keypad.hidden, true);
+  f.act('compute-keypad-toggle');
+  assert.equal(keypad.hidden, false);
+  assert.equal(keypad.querySelectorAll('[data-action="compute-key"]').length, 35);
+  assert.deepEqual(keypad.querySelectorAll('[data-kp]').map((n) => n.dataset.kp), ['calc', 'func', 'matrix', 'cas', 'greek', 'sym']);
+  keypad.querySelector('[data-kp="matrix"]').click();
+  assert.equal(keypad.querySelector('[data-kp="matrix"]').getAttribute('aria-pressed'), 'true');
+  keypad.querySelector('[data-action="compute-key"]').click();
+  assert.equal(f.role('math-fallback').value, String.raw`\begin{bmatrix}&\\&\end{bmatrix}`);
+  keypad.querySelector('[data-cmd="clearAll"]').click();
+  keypad.querySelector('[data-kp="calc"]').click();
+  for (const key of ['7', '+', '2']) keypad.querySelector(`[data-ins="${key}"]`).click();
+  assert.equal(f.role('math-fallback').value, '7+2');
+  keypad.querySelector('[data-cmd="clearAll"]').click();
+  assert.equal(f.role('instant-strip').hidden, true);
+  f.set('math-fallback', String.raw`\begin{bmatrix}2&1\\1&2\end{bmatrix}`);
+  f.act('compute-fast-eval');
   await tick();
-  assert.equal(typeof release, 'function');
-  f.set('quick-draft', 'second');
-  f.timers.advance(300);
-  await tick();
-  release(jsonResponse({ ok: true, normalized: 'late content' }));
-  await tick();
-  assert.match(f.role('audit').textContent, /second/);
-  assert.doesNotMatch(f.role('audit').textContent, /late content/);
+  const pod = f.role('result');
+  assert.match(f.role('matrix-summary').textContent, /维度2 × 2秩2行列式3迹4条件数 κ₂3/);
+  assert.ok(pod.querySelectorAll('.katex').length >= 4);
+  assert.ok(f.mathRendered.some((item) => item.tex === inverse && item.displayMode && item.trust === false));
+  assert.doesNotMatch(pod.textContent, /Matrix\(\[|matrix_summary|"rank"/);
 });
 
-test('Python preserves code, uses shared plot zoom and rejects URLs outside compute output', async (t) => {
-  const path = '/api/compute/output/example.png';
-  const f = fixture(t, { 'POST /api/compute/eval': { ...emptyResult, kind: 'eval', agreement: 'single_engine', receipt_id: 'r-eval',
-    artifact_urls: [path, 'https://example.test/plot.png', '/api/compute/output/../../explain/asset/x'] } });
-  f.compute();
-  const code = 'def f(x):\n    return x ^ 2\nresult = f(3)';
-  f.set('quick-draft', code);
-  f.timers.advance(300);
-  assert.equal(f.calls('POST', '/api/compute/inspect').length, 0);
-  f.act('compute-eval');
-  await tick();
-  assert.deepEqual(f.calls('POST', '/api/compute/eval')[0].body, { code, inputs: {}, timeout_s: 20, save_plots: true });
-  assert.equal(f.role('result').querySelectorAll('img').length, 1);
-  f.act('compute-zoom-plot');
-  assert.equal(f.panel.querySelector('.ex-imgov img').src, path);
-});
-
-test('matrix prints exact and numeric fields and submits only rectangular matrices', async (t) => {
-  const f = fixture(t, { 'POST /api/compute/matrix': { ...emptyResult, kind: 'matrix', agreement: 'agreed',
-    runs: [{ engine: 'sympy', ok: true, details: { shape: [2, 2], rank: 1, det: '0', trace: '5', eigenvalues: { 0: 1, 5: 1 } } },
-      { engine: 'scipy', ok: true, details: { condition_number: 'infinity', pinv: [[0.04, 0.08], [0.08, 0.16]] } }] } });
-  f.compute();
-  f.mode('matrix');
-  f.set('matrix-text', '1; 2 3');
-  f.act('compute-matrix-run');
-  assert.equal(f.calls('POST', '/api/compute/matrix').length, 0);
-  f.set('matrix-text', '[[1,2],[2,4]]');
-  f.act('compute-matrix-run');
-  await tick();
-  assert.deepEqual(f.calls('POST', '/api/compute/matrix')[0].body, { matrix: [[1, 2], [2, 4]] });
-  for (const field of ['SymPy', 'SciPy', '形状', '秩', '行列式', '迹', '特征值', '条件数', '伪逆', '0.16']) assert.ok(f.role('result').textContent.includes(field), field);
-});
-
-test('Sage run preserves preparse and Lean compile/goal send distinct exact bodies', async (t) => {
+test('Claude Compute turn uses native submit, attachments/context, live tool pods and stop dock', async (t) => {
   const f = fixture(t, {
-    'POST /api/compute/sage': { ...emptyResult, kind: 'sage', agreement: 'single_engine', latex: '4', receipt_id: 'r-sage', runs: [{ engine: 'sage', ok: true, stdout: 'sage stdout' }] },
-    'POST /api/compute/lean/verify': { verified: false, status: 'custom_axioms', version: '4.14', elapsed_ms: 42,
-      axioms: ['foo'], custom_axioms: ['foo'], sorry_count: 1, diagnostics: 'compile diagnostic', receipt_id: 'r-lean' },
-    'POST /api/compute/lean/goal': { ok: true, goals: ['n : Nat\n⊢ n = n'], term_goal: 'n = n', diagnostics: [{ severity: 2, message: 'LSP diagnostic' }] },
+    'POST /api/explain/ask': { job: { eid: 'compute', job_id: 'job1', status: 'running', stage: 'running', cancellable: true } },
+    'POST /api/explain/job/cancel': { job: { eid: 'compute', job_id: 'job1', status: 'canceled' } },
+    'GET /api/explain/context-picker': { sessions: [] },
   });
   f.compute();
-  f.mode('cas');
-  f.set('sage-code', '2^2');
-  assert.equal(f.role('sage-preparse').checked, true);
-  f.act('compute-sage-run');
   await tick();
-  assert.deepEqual(f.calls('POST', '/api/compute/sage')[0].body, { code: '2^2', preparse: true, inputs: {} });
-  assert.match(f.role('sage-output').textContent, /sage stdout.*r-sage|r-sage.*sage stdout/);
-  f.act('compute-engine-lean');
-  const code = 'example (n : Nat) : n = n := by\n  rfl\n';
-  const leanCode = f.set('lean-code', code);
-  f.set('lean-goal-note', 'reflexivity');
-  leanCode.selectionStart = code.indexOf('rfl') + 1;
-  f.act('compute-lean-verify');
-  f.act('compute-lean-goal');
+  const ctrl = f.explainer.view.computeController;
+  const [src] = f.watch;
+  src.emit('open');
+  f.act('compute-context-picker', f.role('pane'));
+  const dir = f.role('pane').querySelector('[data-role="context-dir"]');
+  dir.value = 'examples';
+  f.act('context-add-dir', f.role('pane'));
+  ctrl.addTextFile({ name: 'matrix.txt', text: '2 1; 1 2' });
+  const latex = String.raw`\sqrt{x^2}=x`, prose = '这个式子什么时候成立？';
+  f.set('math-fallback', latex);
+  const nl = f.set('nl-input', prose);
+  nl.dispatch('keydown', { key: 'Enter', isComposing: true });
+  assert.equal(f.calls('POST', '/api/explain/ask').length, 0);
+  nl.dispatch('keydown', { key: 'Enter' });
   await tick();
-  assert.deepEqual(f.calls('POST', '/api/compute/lean/verify')[0].body, { code, goal: 'reflexivity' });
-  assert.deepEqual(f.calls('POST', '/api/compute/lean/goal')[0].body, { code, line: 1, character: 3 });
-  const compiled = f.role('lean-result');
-  for (const evidence of ['1 个 sorry', '自定义公理', 'compile diagnostic', 'r-lean']) assert.ok(compiled.textContent.includes(evidence));
-  assert.doesNotMatch(compiled.textContent, /Lean 已证/);
-  assert.match(f.role('lean-goal-result').textContent, /⊢ n = n/);
-  assert.match(f.role('lean-goal-result').textContent, /LSP diagnostic/);
+  const body = f.calls('POST', '/api/explain/ask')[0].body;
+  assert.equal(body.eid, 'compute');
+  assert.equal(body.question, composeComputeMessage(latex, prose));
+  assert.match(body.selected_text, /matrix.txt/);
+  assert.deepEqual(body.context_refs, [{ kind: 'dir', rel_path: 'examples', label: 'examples' }]);
+  assert.equal(f.role('status-dock').hidden, false);
+  const eid = 'compute', turnId = 'tx';
+  emit(src, 'explain_update', { eid, new_event: { id: 'tx:u', turn_id: turnId, role: 'user', text: body.question, ts: 1 } });
+  const toolBlocks = [{ type: 'tool_use', id: 'tool1', name: 'mcp__compute__compute_verify', input: { lhs: 'sqrt(x^2)', rhs: 'x' } },
+    { type: 'tool_result', tool_use_id: 'tool1', text: JSON.stringify({ ...refuted, graph: sampleGraph }) }];
+  emit(src, 'explain_runtime_status', { eid, status: { busy: true, phase_label: '调用工具', elapsed_s: 8, active_turn_id: turnId,
+    activities: [{ label: 'compute_verify', status: 'running' }], live_blocks: toolBlocks } });
+  f.timers.advance(16);
+  assert.match(f.role('status-dock').textContent, /调用工具.*compute_verify.*8s.*停止/);
+  assert.ok(f.role('graph'));
+  assert.match(f.role('tape').textContent, /In\[1\].*Out\[1\].*已反驳/s);
+  assert.doesNotMatch(f.role('tape').textContent, /"counterexamples"/);
+  f.act('compute-stop');
+  await tick();
+  assert.deepEqual(f.calls('POST', '/api/explain/job/cancel')[0].body, { job_id: 'job1' });
+  emit(src, 'explain_runtime_status', { eid, status: { busy: false } });
+  assert.equal(f.role('status-dock').hidden, true);
+  emit(src, 'explain_update', { eid, new_event: { id: 'tx:a', turn_id: turnId, role: 'assistant', ts: 2,
+    blocks: [{ type: 'text', text: '前言\n```compute-graph\n' + JSON.stringify(sampleGraph) + '\n```\n结论' }] } });
+  assert.equal(f.role('tape').querySelectorAll('[data-role="compute-graph"]').length, 1);
+  assert.match(f.role('tape').textContent, /前言.*结论/s);
+  assert.doesNotMatch(f.role('tape').textContent, /"xMin"/);
 });
 
-test('artifact library uses filters, invokes and registers with exact JSON, and inspects a receipt', async (t) => {
-  const artifact = { id: 'example-square', title: 'Square', category: 'algebra', engine: 'python', math_spec: 'x^2', latest_verification: { passed: true } };
+test('native tool results handle inline, separate and structured results for all supported tools', () => {
+  const doc = createFakeDocument();
+  const kit = createDomKit(doc);
+  const renderer = createTranscriptRenderer({ kit, md: { render: (el, text) => { el.textContent = text; } } });
+  for (const tool of ['compute_verify', 'compute_matrix', 'compute_eval', 'compute_sage', 'lean_verify', 'lean_goal', 'library_call']) {
+    const name = `mcp__compute__${tool}`;
+    assert.ok(tryParseComputeToolResult(name, { structuredContent: { ok: true } }));
+    const nodes = renderer.renderBlock({ type: 'tool_use', name, result: { content: [{ type: 'text', text: JSON.stringify({ ok: true, normalized: '12' }) }] } });
+    assert.equal(nodes[1].getAttribute('data-role'), 'compute-result');
+  }
+  assert.equal(tryParseComputeToolResult('Bash', { text: '{"ok": true}' }), null);
+  assert.equal(tryParseComputeToolResult('mcp__compute__compute_matrix', { text: 'not JSON' }), null);
+  const lean = renderer.renderBlock({ type: 'tool_use', name: 'mcp__compute__lean_verify', result: { text: JSON.stringify({
+    ok: false, verified: true, custom_axioms: ['not_valid'], sorry_count: 1 }) } });
+  assert.match(lean[1].textContent, /Lean 未核实.*1 个 sorry.*not_valid/);
+});
+
+test('GoSFAP drawer searches and inserts math, calls with JSON, and opens recent receipts', async (t) => {
+  const artifact = { id: 'sum-squares', spec: { title: '平方和', engine: 'python', math_spec: 'x^2' }, latest_verification: { passed: true } };
+  const output = { ...emptyResult, kind: 'library_call', normalized: '9', latex: '9', agreement: 'single_engine', receipt_id: 'rcpt_9' };
   const f = fixture(t, {
-    'GET /api/compute/library': { ok: true, count: 1, artifacts: [artifact] },
-    'GET /api/compute/library/example-square': { id: 'example-square', spec: { ...artifact, entrypoint: 'run', code: 'def run(x): return x*x' }, latest_verification: { passed: true } },
-    'POST /api/compute/library/call': { ...emptyResult, kind: 'library_call', agreement: 'single_engine', normalized: '9', receipt_id: 'r-library' },
-    'POST /api/compute/library/verify': { ok: false, checked: 1, results: [{ id: artifact.id, passed: false, summary: '0/1 cases passed' }] },
-    'POST /api/compute/library/register': { ok: true, registered: true, artifact, verification: { passed: true, summary: '1/1 cases passed' } },
-    'GET /api/compute/receipts': { ok: true, receipts: [{ receipt_id: 'r-library', kind: 'library_call' }] },
-    'GET /api/compute/receipts/r-library': { ok: true, receipt: { receipt_id: 'r-library', request: { x: 3 }, result: { ...emptyResult, kind: 'library_call', agreement: 'single_engine', normalized: '9' } } },
+    'GET /api/compute/library': { ok: true, artifacts: [artifact] },
+    'POST /api/compute/library/call': output,
+    'GET /api/compute/receipts': { ok: true, receipts: [{ kind: 'library_call', receipt_id: 'rcpt_9' }] },
+    'GET /api/compute/receipts/rcpt_9': { ok: true, receipt: { kind: 'library_call', receipt_id: 'rcpt_9', result: output } },
   });
   f.compute();
   assert.equal(f.calls('GET', '/api/compute/library').length, 0);
-  f.mode('library');
+  f.act('compute-library-toggle');
   await tick();
-  f.set('library-search', 'square & 矩阵');
-  f.set('library-category', 'algebra');
-  f.set('library-engine', 'python', 'change');
-  f.set('library-tag', 'core');
-  f.act('compute-library-refresh');
+  f.set('library-search', '平方 & x^2');
+  f.timers.advance(180);
   await tick();
-  const { searchParams } = new URL(f.calls('GET', '/api/compute/library').at(-1).path, 'https://workspace.test');
-  assert.deepEqual(Object.fromEntries(searchParams), { q: 'square & 矩阵', category: 'algebra', engine: 'python', tag: 'core', limit: '20' });
-  const card = f.role('artifact');
-  assert.match(card.textContent, /Square.*验证通过/);
-  assert.ok(f.rendered.includes('$$x^2$$'));
-  const details = f.role('artifact-details', card);
-  details.open = true;
-  details.dispatch('toggle');
+  const query = new URL(f.calls('GET', '/api/compute/library').at(-1).path, 'https://workspace.test').searchParams;
+  assert.equal(query.get('q'), '平方 & x^2');
+  assert.match(f.role('artifact').textContent, /平方和.*验证通过/);
+  assert.ok(f.mathRendered.some(({ tex, displayMode }) => tex === 'x^2' && displayMode));
+  f.act('compute-library-insert');
+  assert.equal(f.role('library-drawer').hidden, true);
+  assert.equal(f.role('math-fallback').value, 'x^2');
+  assert.match(f.role('nl-input').value, /sum-squares/);
+  f.act('compute-library-toggle');
   await tick();
-  assert.match(details.textContent, /def run/);
+  f.act('compute-library-call');
   f.set('artifact-inputs', '[]');
-  f.act('compute-library-call', card);
+  f.act('compute-library-run');
   assert.equal(f.calls('POST', '/api/compute/library/call').length, 0);
-  f.set('artifact-inputs', '{"x":3}');
-  f.act('compute-library-call', card);
-  f.act('compute-library-verify', card);
+  f.set('artifact-inputs', '{"n":3}');
+  f.act('compute-library-run');
   await tick();
-  assert.deepEqual(f.calls('POST', '/api/compute/library/call')[0].body, { artifact_id: artifact.id, inputs: { x: 3 } });
-  assert.deepEqual(f.calls('POST', '/api/compute/library/verify')[0].body, { artifact_id: artifact.id });
-  assert.match(card.textContent, /验证失败/);
-  assert.match(f.role('artifact-output').textContent, /r-library/);
-  const reg = f.role('registration');
-  reg.open = true;
-  f.set('register-artifact-id', 'square-v2');
-  f.set('register-title', 'Square v2');
-  const code = 'def run(x): return x*x';
-  f.set('register-code', code);
-  f.set('register-math-spec', 'x^2');
-  f.set('register-tags', 'algebra, math');
-  f.set('register-cases', '[{"inputs":{"x":3},"expected":9}]');
-  f.act('compute-library-register');
+  assert.deepEqual(f.calls('POST', '/api/compute/library/call')[0].body, { artifact_id: 'sum-squares', inputs: { n: 3 } });
+  assert.match(f.role('tape').textContent, /Out\[1\].*rcpt_9/s);
+  f.act('compute-library-toggle');
   await tick();
-  assert.deepEqual(f.calls('POST', '/api/compute/library/register')[0].body, { artifact_id: 'square-v2', title: 'Square v2',
-    category: 'general', summary: '', math_spec: 'x^2', engine: 'python', entrypoint: 'run', code,
-    cases: [{ inputs: { x: 3 }, expected: 9 }], lean_code: '', tags: ['algebra', 'math'], require_verified: true });
-  assert.match(f.role('register-output').textContent, /制品已注册/);
-  const recent = f.role('receipts');
-  recent.open = true;
-  recent.dispatch('toggle');
+  f.act('compute-library-receipts');
   await tick();
-  assert.equal(f.calls('GET', '/api/compute/receipts')[0].path, '/api/compute/receipts?limit=20');
   f.act('compute-receipt-open');
   await tick();
-  assert.equal(f.calls('GET', '/api/compute/receipts/r-library').length, 1);
-  assert.match(f.role('receipt-record').textContent, /"x": 3/);
-  f.act('compute-copy-receipt-detail');
-  await tick();
-  assert.equal(JSON.parse(f.writes.at(-1)).receipt_id, 'r-library');
+  assert.match(f.role('library-list').textContent, /rcpt_9/);
+  f.act('compute-ask-register');
+  assert.match(f.role('nl-input').value, /登记到 ГосФАП/);
+  assert.equal(f.calls('POST', '/api/explain/ask').length, 0);
 });
 
-test('compute-pane uses no HTML assignment; suspicious backend diagnostics stay text', async (t) => {
-  const source = readFileSync(new URL('../explainer/compute-pane.js', import.meta.url), 'utf8');
-  assert.doesNotMatch(source, /\binnerHTML\b/);
-  const untrusted = '<img src=x onerror="alert(1)">';
-  const f = fixture(t, { 'POST /api/compute/verify': { ...refuted, diagnostics: [{ severity: 'error', code: 'unparsed_syntax', message: untrusted }] } });
+test('native MathLive configuration, insert and commands work when custom element is available', async (t) => {
+  class MathfieldElement {}
+  const f = fixture(t, {}, 450, { customElements: { get: (name) => name === 'math-field' ? MathfieldElement : undefined } });
   f.compute();
-  f.set('quick-draft', 'sqrt(x^2) <= x');
-  f.act('compute-verify');
   await tick();
-  const result = f.role('result');
-  assert.ok(result.textContent.includes(untrusted));
-  assert.equal(result.querySelector('img'), null);
-  assert.equal(findAll(result, (node) => node.innerHTMLWrites > 0).length, 0);
+  const mf = f.role('math-field');
+  assert.equal(mf.tagName, 'MATH-FIELD');
+  assert.equal(mf.smartFence, true);
+  assert.equal(mf.smartSuperscript, true);
+  assert.equal(mf.mathVirtualKeyboardPolicy, 'manual');
+  assert.equal(MathfieldElement.fontsDirectory, '/static/vendor/dist/fonts');
+  assert.equal(MathfieldElement.soundsDirectory, null);
+  const calls = [];
+  mf.insert = (...args) => calls.push(args);
+  mf.executeCommand = (...args) => calls.push(args);
+  f.act('compute-math-toggle');
+  f.role('keypad').querySelector('[data-kp="matrix"]').click();
+  f.role('keypad').querySelector('[data-action="compute-key"]').click();
+  assert.equal(calls[0][0], String.raw`\begin{bmatrix}#?&#?\\#?&#?\end{bmatrix}`);
+  assert.equal(calls[0][1].selectionMode, 'placeholder');
+  f.role('keypad').querySelector('[data-cmd="addRowAfter"]').click();
+  assert.deepEqual(calls[1], ['addRowAfter']);
+});
+
+test('Compute has no HTML assignment; diagnostic strings are text, not browser nodes', async (t) => {
+  for (const path of ['../explainer/graph-canvas.js', '../explainer/compute-pods.js', '../explainer/compute-pane.js',
+    '../explainer/transcript.js', '../views/explainer-view.js']) {
+    assert.doesNotMatch(readFileSync(new URL(path, import.meta.url), 'utf8'), /\binnerHTML\b/, path);
+  }
+  const untrusted = '<img src=x onerror="alert(1)">';
+  const f = fixture(t, { 'POST /api/compute/quick': { ...refuted, diagnostics: [{ severity: 'error', message: untrusted }] } });
+  f.compute();
+  f.set('math-fallback', 'x^2');
+  f.act('compute-fast-eval');
+  await tick();
+  const pod = f.role('result');
+  assert.ok(pod.textContent.includes(untrusted));
+  assert.equal(pod.querySelector('img'), null);
+  assert.equal(findAll(pod, (node) => node.innerHTMLWrites > 0).length, 0);
+});
+
+test('Lean action sends the original formula and assumptions without consuming another draft', async (t) => {
+  const f = fixture(t, { 'POST /api/compute/quick': { ...refuted, assumptions: [{ name: 'x', domain: 'positive' }] },
+    'POST /api/explain/ask': { job: { eid: 'compute', job_id: 'lean', status: 'running' } } });
+  f.compute();
+  const tex = String.raw`\sqrt{x^2}=x`;
+  f.set('math-fallback', tex);
+  f.act('compute-fast-eval');
+  await tick();
+  f.set('nl-input', '还没写完');
+  f.act('compute-lean-proof');
+  assert.equal(f.calls('POST', '/api/explain/ask').length, 0);
+  assert.equal(f.role('nl-input').value, '还没写完');
+  f.set('nl-input', '');
+  f.act('compute-lean-proof');
+  await tick();
+  const { eid, question } = f.calls('POST', '/api/explain/ask')[0].body;
+  assert.equal(eid, 'compute');
+  assert.ok(question.includes(tex));
+  assert.match(question, /Lean 4.*x ∈ positive/s);
+});
+
+test('a rejected Compute request parks the old formula if new math-only input has already been entered', async (t) => {
+  let reject;
+  const f = fixture(t, { 'POST /api/explain/ask': () => new Promise((resolve) => { reject = resolve; }) });
+  f.compute();
+  f.set('math-fallback', 'x^2');
+  f.act('compute-send');
+  await tick();
+  assert.equal(f.role('math-fallback').value, '');
+  f.set('math-fallback', 'x^3');
+  reject(jsonResponse({ detail: 'rejected' }, 409));
+  await tick();
+  assert.equal(f.role('math-fallback').value, 'x^3');
+  assert.match(f.explainer.view.computeController.state.recovered[0].text, /x\^2/);
+});
+
+test('preview shows server numeric values, with a safe arithmetic fallback for older inspect responses', async (t) => {
+  const f = fixture(t, { 'POST /api/compute/inspect': ({ body }) => jsonResponse(body.expr === '7+2'
+    ? { ok: true, kind: 'eval', normalized: '2 + 7' }
+    : { ok: true, preview_kind: 'expression', preview_value: '0' }) });
+  f.compute();
+  f.set('math-fallback', '7+2');
+  f.timers.advance(300);
+  await tick();
+  assert.match(f.role('instant-strip').textContent, /= 9/);
+  f.set('math-fallback', '1-1');
+  f.timers.advance(300);
+  await tick();
+  assert.equal(f.role('instant-strip').textContent, '0');
+});
+
+test('parseMixedMathSpans and insertMathIntoDraft mix natural prose, inline math, display matrices and guard currency', () => {
+  const mixed = '我觉得 $\\sqrt{x^2}=x$ 和\n$$\n\\begin{bmatrix}2&1\\\\1&2\\end{bmatrix}\n$$\n有关';
+  const spans = parseMixedMathSpans(mixed);
+  assert.deepEqual(spans.map((s) => [s.type, s.display ?? false]), [
+    ['text', false], ['math', false], ['text', false], ['math', true], ['text', false],
+  ]);
+  assert.equal(spans[1].value, '\\sqrt{x^2}=x');
+  assert.equal(spans[3].value, '\\begin{bmatrix}2&1\\\\1&2\\end{bmatrix}');
+  const currency = parseMixedMathSpans('price is $5 and $10 or \\$x\\$');
+  assert.equal(currency.every((s) => s.type === 'text'), true);
+  const currencyThenMath = parseMixedMathSpans('cost $5 plus $x^2$');
+  assert.deepEqual(currencyThenMath.map((s) => [s.type, s.value]), [['text', 'cost $5 plus '], ['math', 'x^2']]);
+
+  const inline = insertMathIntoDraft('帮我算的值', 3, 3, 'x^2 + 1');
+  assert.equal(inline.value, '帮我算 $x^2 + 1$ 的值');
+  const mat = insertMathIntoDraft('检查矩阵', 4, 4, '\\begin{bmatrix}1&0\\\\0&1\\end{bmatrix}');
+  assert.equal(mat.value, '检查矩阵\n$$\n\\begin{bmatrix}1&0\\\\0&1\\end{bmatrix}\n$$');
+  const edited = insertMathIntoDraft(mixed, 0, 0, '|x| = x', { editSpan: spans[1] });
+  assert.ok(edited.value.includes('$|x| = x$') && !edited.value.includes('\\sqrt{x^2}=x'));
+});
+
+test('conversation-first composer hides keypad by default on mobile, edits inline math spans and forwards quick-calc prior_context', async (t) => {
+  const f = fixture(t, {
+    'POST /api/compute/quick': { ...refuted, graph: sampleGraph },
+    'POST /api/explain/ask': { job: { eid: 'compute', job_id: 'job2', status: 'running' } },
+  }, 390);
+  f.compute();
+  await tick();
+  // Conversation-first: both math dock and keypad start hidden even on 390px mobile.
+  assert.equal(f.role('math-dock').hidden, true);
+  assert.equal(f.role('keypad').hidden, true);
+  assert.equal(f.role('mixed-preview').hidden, true);
+
+  // Typing mixed Chinese + inline math renders live KaTeX preview inside the composer box.
+  f.set('nl-input', '为什么 $\\sqrt{x^2}=x$ 不成立？');
+  assert.equal(f.role('mixed-preview').hidden, false);
+  assert.equal(f.role('instant-strip').hidden, true);
+  const chip = f.role('mixed-preview').querySelector('[data-action="compute-edit-math-span"]');
+  assert.ok(chip);
+  chip.click();
+  assert.equal(f.role('math-dock').hidden, false);
+  assert.equal(f.role('math-fallback').value, '\\sqrt{x^2}=x');
+
+  // Updating the clicked formula updates only that span in place and closes the dock.
+  f.set('math-fallback', '\\sqrt{x^2} \\ge 0');
+  f.act('compute-insert-math');
+  assert.equal(f.role('math-dock').hidden, true);
+  assert.equal(f.role('nl-input').value, '为什么 $\\sqrt{x^2} \\ge 0$ 不成立？');
+
+  // Pure formula typed straight into the main box triggers quick-calc, and the next Claude turn inherits its prior_context.
+  f.set('nl-input', '\\sqrt{x^2} = x');
+  f.act('compute-fast-eval');
+  await tick();
+  assert.equal(f.calls('POST', '/api/compute/quick').length, 1);
+
+  f.set('nl-input', '为什么刚才的反例会这样？帮我换 $x > 0$ 解释一下');
+  f.act('compute-send');
+  await tick();
+  const askBody = f.calls('POST', '/api/explain/ask')[0].body;
+  assert.equal(askBody.eid, 'compute');
+  assert.match(askBody.prior_context, /r-branch-021/);
+  assert.match(askBody.prior_context, /refuted/);
+
+  // Sent mixed user turn renders KaTeX inside In[n] instead of raw literal $...$.
+  const [src] = f.watch;
+  src.emit('open');
+  emit(src, 'explain_update', { eid: 'compute', new_event: { id: 'm1:u', turn_id: 'm1', role: 'user',
+    text: '为什么 $x > 0$ 就成立？', ts: 99 } });
+  const cell = f.panel.querySelector('[data-compute-cell="m1"]');
+  assert.ok(cell.querySelector('.cp-cell-inline-math .katex'));
 });

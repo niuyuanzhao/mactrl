@@ -1,10 +1,13 @@
-"""Real Edge E2E verification for the hybrid Compute pane and shared single-instance ComputeBundle."""
+"""Real Edge E2E verification for the redesigned Compute notebook, MathLive, 2D grapher, and shared /mcp/compute."""
 
 from __future__ import annotations
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import json
+import os
+from pathlib import Path
+from urllib.request import Request, urlopen
 
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
@@ -17,12 +20,42 @@ def _compute_tab(pane):
     return pane.locator('[data-action="explainer-tab-compute"]')
 
 
+def _set_math_input(page, tex: str) -> None:
+    page.evaluate(
+        """(val) => {
+            const el = document.querySelector('[data-role="compute-math-field"], [data-role="compute-math-fallback"]');
+            if (!el) throw new Error('missing math input');
+            el.value = val;
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+        }""",
+        tex,
+    )
+
+
+def _post_json(url: str, payload: dict) -> dict:
+    req = Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urlopen(req, timeout=20) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
 def test_edge_compute_pane_desktop_mobile_and_shared_http_mcp(edge_workspace):
     from playwright.sync_api import expect
 
+    shots_dir = Path(os.environ["COMPUTE_SHOTS_DIR"]) if os.environ.get("COMPUTE_SHOTS_DIR") else None
+    if shots_dir is not None:
+        shots_dir.mkdir(parents=True, exist_ok=True)
+
     with edge_workspace(enable=("compute", "explainer")) as ws:
-        # 1. Desktop E2E: live inspect -> refute -> 1-click domain repair -> send to explainer -> matrix -> library.
+        # 1. Desktop E2E: MathLive upgrade -> live inspect -> refuted graph + 1-click repair -> send to Explain ->
+        #    matrix KaTeX KPI -> integral -> keypad -> GoSFAP slide-over drawer + receipts.
         page = ws.open_page(path=None)
+        page_errors: list[str] = []
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
         page.goto(ws.url)
         expect_terminal_connected(page)
         pane = _open_explainer(page)
@@ -34,68 +67,130 @@ def test_edge_compute_pane_desktop_mobile_and_shared_http_mcp(edge_workspace):
         _compute_tab(pane).click()
         cp = pane.locator('[data-role="compute-pane"]')
         expect(cp).to_be_visible()
-        expect(cp.locator(".cp-status")).to_contain_text("SymPy", timeout=10_000)
+        lib_toggle = pane.locator('[data-action="compute-library-toggle"]')
+        expect(lib_toggle).to_be_visible()
 
-        # Live debounced inspect of branch-cut sensitive claim.
-        draft = cp.locator('[data-role="compute-quick-draft"]')
-        draft.fill("sqrt(x**2) = x")
-        expect(cp.locator('[data-role="compute-audit"]')).to_contain_text("branch_cut_assumption", timeout=10_000)
-        expect(cp.locator('[data-role="compute-audit-preview"] .katex')).to_be_visible(timeout=10_000)
-        expect(cp.locator('[data-role="compute-assumption"][data-symbol="x"]')).to_be_visible()
+        # Conversation-first default: math dock & keypad stay collapsed until requested.
+        expect(cp.locator('[data-role="compute-math-dock"]')).to_be_hidden()
+        expect(cp.locator('[data-role="compute-keypad"]')).to_be_hidden()
+        nl = cp.locator('[data-role="compute-nl-input"]')
+        expect(nl).to_be_visible()
 
-        # Verify -> refuted with concrete counterexample and 1-click fix button.
-        cp.locator('[data-action="compute-verify"]').click()
-        out = cp.locator('[data-role="compute-quick-output"]')
-        expect(out.locator('[data-role="compute-verdict"]')).to_contain_text("已反驳", timeout=15_000)
-        expect(out.locator('[data-role="compute-counterexample"]')).to_be_visible()
-        fix_btn = out.locator('[data-action="compute-fix-assumption"]').first
+        # Mixed prose + inline formula + display matrix renders live inside the composer box and is click-to-edit.
+        nl.fill(r"帮我看看 $\sqrt{x^{2}} = x$ 和矩阵 $$\begin{bmatrix} 2 & 1 \\ 1 & 2 \end{bmatrix}$$ 的关系")
+        mixed = cp.locator('[data-role="compute-mixed-preview"]')
+        expect(mixed).to_be_visible()
+        expect(mixed.locator('[data-action="compute-edit-math-span"]')).to_have_count(2)
+        mixed.locator('[data-action="compute-edit-math-span"]').first.click()
+        expect(cp.locator('[data-role="compute-math-dock"]')).to_be_visible()
+
+        # Verify native MathLive <math-field> lazy-loads with manual virtual keyboard policy.
+        mf = cp.locator('[data-role="compute-math-field"]')
+        expect(mf).to_be_visible(timeout=15_000)
+        mf_policy = page.evaluate("""() => {
+            const el = document.querySelector('[data-role="compute-math-field"]');
+            return el ? { tag: el.tagName.toLowerCase(), policy: el.mathVirtualKeyboardPolicy } : null;
+        }""")
+        assert mf_policy == {"tag": "math-field", "policy": "manual"}, mf_policy
+        cp.locator('[data-action="compute-math-close"]').click()
+        expect(cp.locator('[data-role="compute-math-dock"]')).to_be_hidden()
+        nl.fill("")
+
+        # Open MathLive dock -> live debounced inspect of branch-cut sensitive LaTeX claim.
+        cp.locator('[data-action="compute-math-toggle"]').click()
+        expect(cp.locator('[data-role="compute-math-dock"]')).to_be_visible()
+        _set_math_input(page, r"\sqrt{x^{2}} = x")
+        strip = cp.locator('[data-role="compute-instant-strip"]')
+        expect(strip).to_be_visible()
+        expect(strip).to_contain_text("sign", timeout=10_000)
+
+        # Quick verify -> refuted with witness, interactive 2D graph canvas, and 1-click domain repair.
+        cp.locator('[data-action="compute-fast-eval"]').click()
+        cell1 = cp.locator('[data-compute-cell="local:1"]')
+        expect(cell1.locator('[data-role="compute-verdict"]')).to_contain_text("已反驳", timeout=15_000)
+        expect(cell1.locator('[data-role="compute-counterexample"]')).to_be_visible()
+        expect(cell1.locator('[data-role="compute-graph"] canvas')).to_be_visible()
+        canvas_box = cell1.locator('[data-role="compute-graph"] canvas').bounding_box()
+        assert canvas_box is not None and canvas_box["width"] > 120 and canvas_box["height"] > 80, canvas_box
+
+        # 1-click positive assumption repair -> Out[2] flips to multi-engine agreed + receipt_id.
+        fix_btn = cell1.locator('[data-action="compute-fix-assumption"]').first
         expect(fix_btn).to_be_visible()
-
-        # 1-click positive assumption repair -> flips to agreed.
         fix_btn.click()
-        expect(out.locator('[data-role="compute-verdict"]')).to_contain_text("多引擎一致", timeout=15_000)
-        receipt_btn = out.locator('[data-action="compute-copy-receipt"]')
+        cell2 = cp.locator('[data-compute-cell="local:2"]')
+        expect(cell2.locator('[data-role="compute-verdict"]')).to_contain_text("多引擎一致", timeout=15_000)
+        receipt_btn = cell2.locator('[data-action="compute-copy-receipt"]')
         expect(receipt_btn).to_be_visible()
-        receipt_text = receipt_btn.inner_text()
-        assert "rcpt_" in receipt_text, receipt_text
+        assert "rcpt_" in receipt_btn.inner_text()
 
-        # Send to explainer chat -> switches back to chat tab and populates draft without auto-submitting.
-        cp.locator('[data-action="compute-send-explain"]').click()
+        # Send to Explainer chat -> switches to chat tab and prefills draft without auto-submitting.
+        cell2.locator('[data-action="compute-send-explain"]').click()
         explain_draft = pane.locator('[data-role="explainer-draft"]')
         expect(explain_draft).to_be_visible()
         draft_val = explain_draft.input_value()
-        assert "sqrt(x**2)" in draft_val and "rcpt_" in draft_val, draft_val
+        assert "sqrt" in draft_val and "rcpt_" in draft_val, draft_val
 
-        # Switch back to compute -> Matrix submode (real SymPy + SciPy on singular matrix).
+        # Switch back to Compute -> Matrix KaTeX KPI + Definite Integral + Tactile Keypad.
         _compute_tab(pane).click()
-        cp.locator('[data-action="compute-mode-matrix"]').click()
-        cp.locator('[data-action="compute-matrix-preset"]').nth(1).click()
-        cp.locator('[data-action="compute-matrix-run"]').click()
-        mat_out = cp.locator('[data-role="compute-matrix-output"]')
-        expect(mat_out.locator('[data-role="compute-verdict"]')).to_contain_text("多引擎一致", timeout=15_000)
-        expect(mat_out).to_contain_text("伪逆")
+        _set_math_input(page, r"\begin{bmatrix} 2 & 1 \\ 1 & 2 \end{bmatrix}")
+        cp.locator('[data-action="compute-fast-eval"]').click()
+        cell3 = cp.locator('[data-compute-cell="local:3"]')
+        expect(cell3.locator('[data-role="compute-verdict"]')).to_contain_text("多引擎一致", timeout=15_000)
+        expect(cell3.locator('[data-role="compute-matrix-summary"]')).to_be_visible()
+        expect(cell3.locator('[data-role="compute-matrix-summary"]')).to_contain_text("3")
 
-        # Library submode: register a verified GoSFAP artifact from UI and call it.
-        cp.locator('[data-action="compute-mode-library"]').click()
-        reg_fold = cp.locator('[data-role="compute-registration"]')
-        reg_fold.locator("summary").click()
-        cp.locator('[data-role="compute-register-artifact-id"]').fill("edge-square-sum")
-        cp.locator('[data-role="compute-register-title"]').fill("Edge Sum of Squares")
-        cp.locator('[data-role="compute-register-category"]').fill("combinatorics")
-        cp.locator('[data-role="compute-register-math-spec"]').fill(r"\sum_{k=1}^n k^2")
-        cp.locator('[data-role="compute-register-code"]').fill("def run(n):\n    return int(n) * (int(n) + 1) * (2 * int(n) + 1) // 6\n")
-        cp.locator('[data-role="compute-register-cases"]').fill(json.dumps([{"inputs": {"n": 3}, "expected": 14}]))
-        cp.locator('[data-action="compute-library-register"]').click()
-        expect(cp.locator('[data-role="compute-register-output"]')).to_contain_text("制品已注册", timeout=15_000)
-        expect(cp.locator('[data-role="compute-register-output"]')).to_contain_text("1/1 cases passed", timeout=15_000)
+        _set_math_input(page, r"\int_{0}^{\pi} x^{2}\sin(x)\,dx")
+        cp.locator('[data-action="compute-fast-eval"]').click()
+        cell4 = cp.locator('[data-compute-cell="local:4"]')
+        expect(cell4).to_contain_text("5.8696", timeout=15_000)
+        expect(cell4.locator('[data-role="compute-graph"] canvas')).to_be_visible()
 
-        card = cp.locator('[data-role="compute-artifact"][data-artifact-id="edge-square-sum"]')
+        # Open tactile keypad and verify tab switching + key insertion.
+        if cp.locator('[data-role="compute-math-dock"]').is_hidden():
+            cp.locator('[data-action="compute-math-toggle"]').click()
+        expect(cp.locator('[data-role="compute-keypad"]')).to_be_visible()
+        cp.locator('[data-action="compute-keypad-tab"][data-kp="matrix"]').click()
+        if shots_dir is not None:
+            page.screenshot(path=str(shots_dir / "01-desktop-compute-notebook.png"))
+
+        # Register a verified GoSFAP artifact via HTTP API, then run it from the slide-over drawer.
+        reg = _post_json(
+            f"{ws.url.rstrip('/')}/api/compute/library/register",
+            {
+                "id": "edge-square-sum",
+                "title": "Edge Sum of Squares",
+                "category": "combinatorics",
+                "math_spec": r"\sum_{k=1}^{n} k^{2}",
+                "engine": "python",
+                "code": "def run(n):\n    return int(n) * (int(n) + 1) * (2 * int(n) + 1) // 6\n",
+                "cases": [{"inputs": {"n": 3}, "expected": 14}],
+            },
+        )
+        assert reg["registered"] and reg["verification"]["passed"], reg
+
+        lib_toggle.click()
+        drawer = cp.locator('[data-role="compute-library-drawer"]')
+        expect(drawer).to_be_visible()
+        card = drawer.locator('[data-role="compute-artifact"][data-artifact-id="edge-square-sum"]')
         expect(card).to_be_visible(timeout=10_000)
-        card.locator('[data-role="compute-artifact-inputs"]').fill('{"n": 5}')
+        if shots_dir is not None:
+            page.screenshot(path=str(shots_dir / "02-desktop-library-drawer.png"))
         card.locator('[data-action="compute-library-call"]').click()
-        expect(card.locator('[data-role="compute-artifact-output"]')).to_contain_text("55", timeout=15_000)
+        card.locator('[data-role="compute-artifact-inputs"]').fill('{"n": 5}')
+        card.locator('[data-action="compute-library-run"]').click()
+        expect(drawer).to_be_hidden()
+        cell5 = cp.locator('[data-compute-cell="local:5"]')
+        expect(cell5).to_contain_text("55", timeout=15_000)
 
-        # 2. Same single-instance workspace serves /mcp/compute over Streamable HTTP and sees the UI-registered artifact!
+        # Open drawer -> Receipts tab shows persisted receipts.
+        lib_toggle.click()
+        expect(drawer).to_be_visible()
+        drawer.locator('[data-action="compute-library-receipts"]').click()
+        expect(drawer.locator('[data-role="compute-library-list"]')).to_contain_text("rcpt_", timeout=10_000)
+        drawer.locator('[data-action="compute-library-close"]').click()
+        expect(drawer).to_be_hidden()
+
+        # 2. Same single-instance workspace serves /mcp/compute over Streamable HTTP and sees the artifact + matrix_summary.
         mcp_url = f"{ws.url.rstrip('/')}/mcp/compute"
 
         async def probe_mcp() -> None:
@@ -108,25 +203,65 @@ def test_edge_compute_pane_desktop_mobile_and_shared_http_mcp(edge_workspace):
                     assert called.is_error is False
                     payload = called.structured_content
                     assert payload["ok"] is True and payload["normalized"] == "30", payload
+                    mat = await session.call_tool("compute_matrix", {"matrix": [[2, 1], [1, 2]]})
+                    assert mat.is_error is False and mat.structured_content["matrix_summary"]["det_latex"] == "3"
 
         with ThreadPoolExecutor(max_workers=1) as pool:
             pool.submit(lambda: asyncio.run(probe_mcp())).result(timeout=30)
 
-        # 3. Mobile 390x844 layout check: zero horizontal overflow and narrow header controls stay tidy.
+        # 3. Mobile 390x844 layout check: conversation-first default (keypad hidden), mixed inline math preview,
+        #    on-demand MathLive+keypad dock, and zero horizontal overflow.
         mobile = ws.open_mobile_page(viewport=(390, 844), has_touch=True, path=None)
+        mobile_errors: list[str] = []
+        mobile.on("pageerror", lambda err: mobile_errors.append(str(err)))
         mobile.goto(ws.url)
         expect_terminal_connected(mobile)
         mobile_pane = _open_explainer(mobile)
+        if shots_dir is not None:
+            mobile.screenshot(path=str(shots_dir / "03a-mobile-390-explain-baseline.png"))
         _compute_tab(mobile_pane).click()
         mobile_cp = mobile_pane.locator('[data-role="compute-pane"]')
         expect(mobile_cp).to_be_visible()
-        expect(mobile_cp.locator(".cp-status")).to_contain_text("SymPy", timeout=10_000)
+        # Narrow mobile shares the top-header route pill on Compute, hiding the duplicate in bottom bar.
+        expect(mobile_pane.locator('.ex-bar > [data-action="route-menu"]')).to_be_visible()
+        expect(mobile_cp.locator('[data-role="compute-math-dock"]')).to_be_hidden()
+        expect(mobile_cp.locator('[data-role="compute-keypad"]')).to_be_hidden()
+        if shots_dir is not None:
+            mobile.screenshot(path=str(shots_dir / "03b-mobile-390-compute-default.png"))
+
+        # Mixed Chinese prose + inline formula + matrix live preview right inside the composer box.
+        m_nl = mobile_cp.locator('[data-role="compute-nl-input"]')
+        m_nl.fill(r"我觉得 $\sqrt{x^{2}} = x$ 在负数不对，顺便看下这个矩阵 $$\begin{bmatrix} 2 & 1 \\ 1 & 2 \end{bmatrix}$$ 的特征值")
+        expect(mobile_cp.locator('[data-role="compute-mixed-preview"] .katex').first).to_be_visible()
+        if shots_dir is not None:
+            mobile.screenshot(path=str(shots_dir / "04-mobile-390-mixed-math.png"))
+
+        # Clicking a rendered formula chip opens the MathLive + keypad dock to edit in place.
+        mobile_cp.locator('[data-action="compute-edit-math-span"]').first.click()
+        expect(mobile_cp.locator('[data-role="compute-math-dock"]')).to_be_visible()
+        expect(mobile_cp.locator('[data-role="compute-math-field"]')).to_be_visible(timeout=15_000)
+        expect(mobile_cp.locator('[data-role="compute-keypad"]')).to_be_visible()
+        mobile_cp.locator('[data-action="compute-fast-eval"]').click()
+        expect(mobile_cp.locator('[data-role="compute-graph"] canvas')).to_be_visible(timeout=15_000)
+        if shots_dir is not None:
+            mobile.screenshot(path=str(shots_dir / "05-mobile-390-math-dock.png"))
         overflow = mobile.evaluate("""() => {
-            const root = document.querySelector('[data-role="compute-pane"]');
+            const pick = (sel) => {
+                const el = document.querySelector(sel);
+                return el ? el.scrollWidth - el.clientWidth : -1;
+            };
             return {
-                docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
-                paneOverflow: root ? root.scrollWidth - root.clientWidth : -1,
+                doc: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+                pane: pick('[data-role="compute-pane"]'),
+                tape: pick('[data-role="compute-tape"]'),
+                keypad: pick('[data-role="compute-keypad"]'),
+                bar: pick('[data-role="compute-pane"] .ex-comp-bar'),
             };
         }""")
-        assert overflow["docOverflow"] <= 1, overflow
-        assert overflow["paneOverflow"] <= 1, overflow
+        assert overflow["doc"] <= 1, overflow
+        assert overflow["pane"] <= 1, overflow
+        assert overflow["tape"] <= 1, overflow
+        assert overflow["keypad"] <= 1, overflow
+        assert overflow["bar"] <= 1, overflow
+        assert not page_errors, page_errors
+        assert not mobile_errors, mobile_errors

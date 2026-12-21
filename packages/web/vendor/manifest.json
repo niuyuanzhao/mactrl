@@ -490,6 +490,20 @@
       "source": "https://github.com/be5invis/Sarasa-Gothic/releases/download/v1.0.44/SarasaTermSC-TTF-1.0.44.7z",
       "archiveSha256": "6dd68512cd2d3db5be36e708976ff870578d7a7298a5b8011d86176606f8570c",
       "note": "SarasaTermSC-Bold.ttf hinted WOFF2 slice: remaining BMP CJK Unified Ideographs (U+4E00-U+9FFF)"
+    },
+    "mathlive.min.mjs": {
+      "package": "mathlive",
+      "version": "0.111.4",
+      "license": "MIT",
+      "bytes": 846701,
+      "sha256": "d2baa5ce0b8b6f75f3dc337085d5fbe0e376671768e982134ceb52fde760aa60"
+    },
+    "mathlive.LICENSE": {
+      "package": "mathlive",
+      "version": "0.111.4",
+      "license": "MIT",
+      "bytes": 1099,
+      "sha256": "3caebd18611959ca725ab976a004d408017eb1d7093d6c9b9b09c5a4790eaff8"
     }
   }
 }

@@ -24,6 +24,7 @@ from sympy.parsing.sympy_parser import auto_number, parse_expr, rationalize
 from mpcore import process as _process_helpers
 from mpcore.process import _leader_is_running, _terminate_process_group, _validate_positive_timeout
 
+from .latex import build_graph_spec, latex_to_compute, parse_latex_matrix, split_top_level_relation
 from .models import Assumption, ComputeResult, Counterexample, DiagnosticNote, EngineRun
 
 _MATRIX_DOMAINS = {"matrix_real", "matrix_complex", "symmetric", "hermitian", "invertible"}
@@ -39,7 +40,7 @@ _FUNCTIONS = {name: getattr(sp, name) for name in (
     "sinh", "cosh", "tanh", "asinh", "acosh", "atanh", "exp", "log", "sqrt",
     "Abs", "sign", "re", "im", "conjugate", "floor", "ceiling", "Min", "Max",
     "factorial", "binomial", "gamma", "erf", "erfi", "zeta",
-    "Sum", "Product", "Integral", "Derivative", "diff", "Eq", "Ne", "Piecewise", "And", "Or",
+    "Sum", "Product", "Integral", "Derivative", "Limit", "diff", "Eq", "Ne", "Piecewise", "And", "Or",
 )}
 _FUNCTIONS.update(ln=sp.log, log2=lambda x: sp.log(x, 2), log10=lambda x: sp.log(x, 10))
 _PARSE_GLOBALS = {name: getattr(sp, name) for name in (
@@ -663,6 +664,16 @@ def _verify(request: dict[str, Any]) -> ComputeResult:
         result.agreement = "agreed"
     elif result.ok:
         result.agreement = "single_engine"
+    if len(symbols) == 1:
+        var = symbols[0]
+        ce = result.counterexamples[0] if result.counterexamples else None
+        result.graph = build_graph_spec(
+            [(left, lhs[:36], False), (right, rhs[:36], True)],
+            var=var,
+            title=f"{lhs} {relation} {rhs}",
+            assumptions=domains,
+            counterexample=ce,
+        )
     return result
 
 
@@ -700,34 +711,65 @@ def _analyze_matrix(data: Sequence[Sequence[str | int | float]]) -> ComputeResul
     square = rows == columns
     exact: dict[str, Any] = {"shape": [rows, columns], "rank": matrix.rank(), "square": square}
     eigenvalues = {}
+    det_latex = ""
+    trace_latex = ""
+    charpoly_latex = ""
+    eigvals_latex: list[str] = []
+    inverse_latex = ""
+    pinv_latex = ""
     if square:
         det = matrix.det()
-        exact.update(det=str(det), trace=str(matrix.trace()), charpoly=str(matrix.charpoly().as_expr()),
+        trace = matrix.trace()
+        charpoly_expr = matrix.charpoly().as_expr()
+        exact.update(det=str(det), trace=str(trace), charpoly=str(charpoly_expr),
                      symmetric=matrix.is_symmetric(), hermitian=matrix.is_hermitian)
+        det_latex = sp.latex(det)
+        trace_latex = sp.latex(trace)
+        charpoly_latex = sp.latex(charpoly_expr)
         eigenvalues = matrix.eigenvals(error_when_incomplete=False)
         exact["eigenvalues"] = {str(value): multiplicity for value, multiplicity in eigenvalues.items()}
+        eigvals_latex = [
+            f"{sp.latex(value)}" + (rf"\;(\times {multiplicity})" if multiplicity > 1 else "")
+            for value, multiplicity in eigenvalues.items()
+        ]
         if det.is_zero is False:
-            exact["inverse"] = str(matrix.inv())
+            inv_mat = matrix.inv()
+            exact["inverse"] = str(inv_mat)
+            inverse_latex = sp.latex(inv_mat)
     singular = square and exact["rank"] < rows
     if singular:
         result.diagnostics.append(DiagnosticNote(severity="warning", code="singular_matrix",
                                                  message="The exact determinant is zero; no inverse exists."))
+    if (singular or exact["rank"] < min(rows, columns)) and max(rows, columns) <= 6:
+        try:
+            pinv_latex = sp.latex(sp.simplify(matrix.pinv()))
+        except Exception:
+            pinv_latex = ""
     result.normalized, result.latex = str(matrix), sp.latex(matrix)
     result.runs.append(EngineRun(engine="sympy", engine_version=sp.__version__, ok=True,
                                  result=result.normalized, latex=result.latex, details=exact))
     result.ok, result.agreement = True, "single_engine"
+    cond_out: Any = None
+    pos_def: bool | None = None
     try:
         array = np.array(matrix.tolist(), dtype=complex)
         singular_values = linalg.svdvals(array)
         rank = int(np.linalg.matrix_rank(array))
         cond = float(singular_values[0]/singular_values[-1]) if singular_values[-1] and not singular else math.inf
+        cond_out = round(cond, 6) if math.isfinite(cond) else "infinity"
         numeric: dict[str, Any] = dict(shape=list(array.shape), rank=rank, singular_values=singular_values.tolist(),
                                        condition_number=cond if math.isfinite(cond) else "infinity")
         agrees = rank == exact["rank"]
         if square:
             eigen = linalg.eigvals(array)
             numeric["eigenvalues"] = [str(v.item()) for v in eigen]
-            numeric["positive_definite"] = bool(exact["hermitian"] and np.all(linalg.eigvalsh(array) > 0))
+            pos_def = bool(exact["hermitian"] and np.all(linalg.eigvalsh(array) > 0))
+            numeric["positive_definite"] = pos_def
+            if not eigvals_latex:
+                eigvals_latex = [
+                    f"{v.real:.4g}" if abs(v.imag) < 1e-9 else f"{v.real:.4g}{v.imag:+.4g}i"
+                    for v in eigen
+                ]
             reference = np.array([complex(v.evalf()) for v, count in eigenvalues.items() for _ in range(count)])
             if len(reference) == len(eigen):
                 r, c = linear_sum_assignment(abs(reference[:, None] - eigen))
@@ -736,8 +778,18 @@ def _analyze_matrix(data: Sequence[Sequence[str | int | float]]) -> ComputeResul
                 result.diagnostics.append(DiagnosticNote(severity="info", code="exact_eigenvalues_incomplete",
                                                          message="SymPy did not supply a complete exact spectrum."))
         if singular or rank < min(rows, columns):
+            pinv_arr = linalg.pinv(array)
             numeric["pinv"] = [[str(v.item()) if v.imag else float(v.real) for v in row]
-                               for row in linalg.pinv(array)]
+                               for row in pinv_arr]
+            if not pinv_latex:
+                rows_tex = " \\\\ ".join(
+                    " & ".join(
+                        f"{v.real:.4g}" if abs(v.imag) < 1e-9 else f"{v.real:.4g}{v.imag:+.4g}i"
+                        for v in row
+                    )
+                    for row in pinv_arr
+                )
+                pinv_latex = r"\begin{bmatrix}" + rows_tex + r"\end{bmatrix}"
         if cond > 1e10 and not singular:
             result.diagnostics.append(DiagnosticNote(severity="warning", code="ill_conditioned_matrix",
                                                      message=f"The 2-norm condition number exceeds 1e10 ({cond:.3g})."))
@@ -748,6 +800,373 @@ def _analyze_matrix(data: Sequence[Sequence[str | int | float]]) -> ComputeResul
                                                      message="The exact and numerical rank or spectrum disagree."))
     except (TypeError, ValueError, ArithmeticError, np.linalg.LinAlgError) as exc:
         result.runs.append(EngineRun(engine="scipy", engine_version=scipy.__version__, ok=False, error=str(exc)))
+    matrix_summary: dict[str, Any] = {
+        "shape": [rows, columns],
+        "rank": exact["rank"],
+        "is_square": square,
+        "is_singular": singular,
+        "is_symmetric": bool(exact.get("symmetric")) if square else False,
+        "is_hermitian": bool(exact.get("hermitian")) if square else False,
+        "positive_definite": pos_def,
+        "det_latex": det_latex,
+        "trace_latex": trace_latex,
+        "charpoly_latex": charpoly_latex,
+        "eigvals_latex": eigvals_latex,
+        "cond": cond_out,
+        "inverse_latex": inverse_latex,
+        "pinv_latex": pinv_latex,
+    }
+    exact["matrix_summary"] = matrix_summary
+    result.matrix_summary = matrix_summary
+    return result
+
+
+def _format_numeric_approx(expr: sp.Basic) -> str:
+    if not isinstance(expr, sp.Expr) or expr.free_symbols:
+        return ""
+    try:
+        val = expr.evalf(15)
+        if val.is_real:
+            f = float(val)
+            if not math.isfinite(f):
+                return ""
+            return f"{f:.12g}"
+        re_p, im_p = val.as_real_imag()
+        rf, imf = float(re_p), float(im_p)
+        if math.isfinite(rf) and math.isfinite(imf):
+            if abs(imf) < 1e-13:
+                return f"{rf:.12g}"
+            return f"{rf:.10g}{imf:+.10g}i"
+    except Exception:
+        return ""
+    return ""
+
+
+def _quick_eval(request: dict[str, Any]) -> ComputeResult:
+    expr_text = str(request["expr"])
+    supplied = [Assumption.model_validate(item) for item in request["assumptions"]]
+    assumptions, diagnostics = inspect_expression(expr_text, supplied)
+    result = ComputeResult(ok=False, kind="eval", assumptions=assumptions, diagnostics=diagnostics,
+                           normalized=expr_text, agreement="failed")
+    if any(note.severity == "error" for note in diagnostics):
+        return result
+    domains = {item.name: item.domain for item in assumptions}
+    try:
+        parsed, _ = _read_math(expr_text, domains, evaluate=False)
+        if not isinstance(parsed, sp.Expr):
+            raise ValueError("Expected a mathematical expression.")
+        is_calculus = bool(parsed.atoms(sp.Integral, sp.Derivative, sp.Sum, sp.Product, sp.Limit))
+        result.kind = "calculus" if is_calculus else "eval"
+        evaluated = parsed.doit()
+        try:
+            simplified = sp.simplify(evaluated)
+        except Exception:
+            simplified = evaluated
+        if isinstance(simplified, sp.Integral) or isinstance(simplified, sp.Sum) or isinstance(simplified, sp.Limit):
+            simplified = evaluated
+        numeric = _format_numeric_approx(simplified)
+        res_latex = sp.latex(simplified)
+        input_latex = sp.latex(parsed)
+        graph = None
+        if isinstance(parsed, sp.Integral) and len(parsed.limits) == 1:
+            lim = parsed.limits[0]
+            var = lim[0]
+            if isinstance(var, sp.Symbol) and not (parsed.function.free_symbols - {var}):
+                x_bounds = None
+                if len(lim) == 3:
+                    try:
+                        lo_f, hi_f = float(lim[1].evalf()), float(lim[2].evalf())
+                        if math.isfinite(lo_f) and math.isfinite(hi_f) and hi_f > lo_f:
+                            x_bounds = (lo_f, hi_f)
+                    except Exception:
+                        x_bounds = None
+                graph = build_graph_spec(
+                    [(parsed.function, str(parsed.function)[:32], False)],
+                    var=var,
+                    title=str(parsed.function),
+                    assumptions=domains,
+                    x_bounds=x_bounds,
+                )
+        elif isinstance(parsed, sp.Derivative) and len(parsed.variables) >= 1:
+            var = parsed.variables[0]
+            if isinstance(var, sp.Symbol) and not (parsed.expr.free_symbols - {var}) and not (simplified.free_symbols - {var}):
+                graph = build_graph_spec(
+                    [(simplified, "f'(x)", False), (parsed.expr, "f(x)", True)],
+                    var=var,
+                    title=f"d/d{var} ({parsed.expr})",
+                    assumptions=domains,
+                )
+        elif len(simplified.free_symbols) == 1:
+            var = next(iter(simplified.free_symbols))
+            if isinstance(var, sp.Symbol):
+                graph = build_graph_spec(
+                    [(simplified, str(simplified)[:32], False)],
+                    var=var,
+                    title=str(simplified),
+                    assumptions=domains,
+                )
+        result.ok = True
+        result.normalized = str(simplified)
+        result.latex = res_latex
+        result.agreement = "single_engine"
+        result.graph = graph
+        result.runs.append(EngineRun(
+            engine="sympy",
+            engine_version=sp.__version__,
+            ok=True,
+            result=str(simplified),
+            latex=res_latex,
+            details={
+                "exact": str(simplified),
+                "numeric": numeric,
+                "input_latex": input_latex,
+            },
+        ))
+    except (TypeError, ValueError, ArithmeticError, NotImplementedError, AttributeError) as exc:
+        result.diagnostics.append(DiagnosticNote(severity="error", code="eval_error", message=str(exc)))
+    return result
+
+
+def _quick_plot(request: dict[str, Any]) -> ComputeResult:
+    exprs_raw = [str(item) for item in request["exprs"]]
+    supplied = [Assumption.model_validate(item) for item in request["assumptions"]]
+    all_domains: list[Assumption] = list(supplied)
+    all_notes: list[DiagnosticNote] = []
+    for raw in exprs_raw:
+        doms, notes = inspect_expression(raw, all_domains)
+        all_domains = list({item.name: item for item in (*all_domains, *doms)}.values())
+        all_notes = list({(n.code, n.message): n for n in (*all_notes, *notes)}.values())
+    result = ComputeResult(ok=False, kind="plot", assumptions=all_domains, diagnostics=all_notes,
+                           normalized=f"plot({', '.join(exprs_raw)})", agreement="failed")
+    if any(n.severity == "error" for n in all_notes):
+        return result
+    domains = {item.name: item.domain for item in all_domains}
+    parsed_list: list[tuple[sp.Expr, str]] = []
+    free_vars: set[sp.Symbol] = set()
+    try:
+        for raw in exprs_raw:
+            parsed, _ = _read_math(raw, domains, evaluate=False)
+            if not isinstance(parsed, sp.Expr):
+                raise ValueError("plot() expects real mathematical expressions.")
+            evaluated = parsed.doit()
+            parsed_list.append((evaluated, raw))
+            free_vars.update(s for s in evaluated.free_symbols if isinstance(s, sp.Symbol))
+        if len(free_vars) > 1:
+            raise ValueError("2D plot supports at most one real variable.")
+        var = next(iter(free_vars)) if free_vars else sp.Symbol("x")
+        curves = [(expr, label[:36], idx > 0) for idx, (expr, label) in enumerate(parsed_list)]
+        graph = build_graph_spec(curves, var=var, title=", ".join(exprs_raw), assumptions=domains)
+        if graph is None:
+            raise ValueError("Expression could not be plotted as a real 1-variable function.")
+        result.ok = True
+        result.latex = ",\\; ".join(sp.latex(e) for e, _ in parsed_list)
+        result.graph = graph
+        result.agreement = "single_engine"
+        result.runs.append(EngineRun(engine="sympy", engine_version=sp.__version__, ok=True,
+                                     result=result.normalized, latex=result.latex,
+                                     details={"curves": len(parsed_list)}))
+    except (TypeError, ValueError, ArithmeticError, NotImplementedError, AttributeError) as exc:
+        result.diagnostics.append(DiagnosticNote(severity="error", code="plot_error", message=str(exc)))
+    return result
+
+
+def _pick_var(expr: sp.Expr, explicit: str = "") -> sp.Symbol:
+    by_name = {s.name: s for s in expr.free_symbols if isinstance(s, sp.Symbol)}
+    if explicit:
+        return by_name.get(explicit.strip(), sp.Symbol(explicit.strip()))
+    if "x" in by_name:
+        return by_name["x"]
+    if len(by_name) == 1:
+        return next(iter(by_name.values()))
+    return sp.Symbol("x")
+
+
+def _quick_cas(request: dict[str, Any]) -> ComputeResult:
+    cmd = str(request["command"]).lower()
+    raw_args = [str(a) for a in request["args"]]
+    supplied = [Assumption.model_validate(item) for item in request["assumptions"]]
+    domains = {item.name: item.domain for item in supplied}
+    result = ComputeResult(ok=False, kind=cmd, assumptions=list(supplied),
+                           normalized=f"{cmd}({', '.join(raw_args)})", agreement="failed")
+
+    def _parse_expr_arg(raw: str) -> sp.Expr:
+        norm = latex_to_compute(raw)
+        val, _ = _read_math(norm, domains, evaluate=False)
+        if not isinstance(val, sp.Expr):
+            raise ValueError(f"Expected a mathematical expression in {cmd}(...): {raw!r}")
+        return val.doit()
+
+    try:
+        if cmd in {"rref", "det", "inv", "eig"}:
+            mat_rows = parse_latex_matrix(raw_args[0])
+            if mat_rows is None:
+                raise ValueError(f"{cmd}(...) expects a matrix, e.g. {cmd}([[1,2],[3,4]]).")
+            mat = _matrix_input(mat_rows)
+            if cmd == "rref":
+                rref_mat, pivots = mat.rref()
+                res_str = f"RREF = {rref_mat}, pivots = {list(pivots)}"
+                res_tex = sp.latex(rref_mat) + rf",\quad \text{{pivots}} = {list(pivots)}"
+            elif cmd == "det":
+                if mat.rows != mat.cols:
+                    raise ValueError("Determinant requires a square matrix.")
+                val = sp.simplify(mat.det())
+                res_str, res_tex = str(val), sp.latex(val)
+            elif cmd == "inv":
+                if mat.rows != mat.cols:
+                    raise ValueError("Inverse requires a square matrix.")
+                if mat.det().is_zero:
+                    pinv = sp.simplify(mat.pinv())
+                    result.diagnostics.append(DiagnosticNote(severity="warning", code="singular_matrix",
+                                                             message="Matrix is singular; showing Moore-Penrose pseudoinverse."))
+                    res_str, res_tex = str(pinv), sp.latex(pinv)
+                else:
+                    inv_m = sp.simplify(mat.inv())
+                    res_str, res_tex = str(inv_m), sp.latex(inv_m)
+            else:
+                if mat.rows != mat.cols:
+                    raise ValueError("Eigenvalues require a square matrix.")
+                eigs = mat.eigenvals(error_when_incomplete=False)
+                res_str = str({str(k): v for k, v in eigs.items()})
+                res_tex = r",\quad ".join(
+                    f"\\lambda = {sp.latex(k)}" + (rf"\;(\times {v})" if v > 1 else "")
+                    for k, v in eigs.items()
+                )
+            result.ok = True
+            result.normalized = res_str
+            result.latex = res_tex
+            result.agreement = "single_engine"
+            result.runs.append(EngineRun(engine="sympy", engine_version=sp.__version__, ok=True,
+                                         result=res_str, latex=res_tex, details={"exact": res_str}))
+            return result
+
+        if cmd == "solve":
+            rel = split_top_level_relation(raw_args[0])
+            if rel is not None and rel[1] == "==":
+                lhs_e, rhs_e = _parse_expr_arg(rel[0]), _parse_expr_arg(rel[2])
+                target = lhs_e - rhs_e
+            else:
+                lhs_e, rhs_e = _parse_expr_arg(raw_args[0]), sp.S.Zero
+                target = lhs_e
+            var = _pick_var(target, raw_args[1] if len(raw_args) >= 2 else "")
+            sols = sp.solve(target, var)
+            if isinstance(sols, list):
+                res_str = f"[{', '.join(str(s) for s in sols)}]"
+                if not sols:
+                    res_tex = rf"{sp.latex(var)} \in \varnothing"
+                elif len(sols) == 1:
+                    res_tex = f"{sp.latex(var)} = {sp.latex(sols[0])}"
+                else:
+                    res_tex = rf"{sp.latex(var)} \in \left\{{ {', '.join(sp.latex(s) for s in sols)} \right\}}"
+            else:
+                res_str, res_tex = str(sols), sp.latex(sols)
+            numeric = ", ".join(_format_numeric_approx(s) for s in sols if _format_numeric_approx(s)) if isinstance(sols, list) else ""
+            graph = None
+            if not ((lhs_e.free_symbols | rhs_e.free_symbols) - {var}):
+                curves = [(lhs_e, str(lhs_e)[:32], False)]
+                if rhs_e != 0:
+                    curves.append((rhs_e, str(rhs_e)[:32], True))
+                graph = build_graph_spec(curves, var=var, title=f"solve({raw_args[0]})", assumptions=domains)
+            result.ok = True
+            result.normalized = res_str
+            result.latex = res_tex
+            result.graph = graph
+            result.agreement = "single_engine"
+            result.runs.append(EngineRun(engine="sympy", engine_version=sp.__version__, ok=True,
+                                         result=res_str, latex=res_tex, details={"exact": res_str, "numeric": numeric}))
+            return result
+
+        expr = _parse_expr_arg(raw_args[0])
+        if cmd in {"factor", "expand", "simplify"}:
+            if cmd == "factor":
+                out_expr = sp.factor(expr)
+            elif cmd == "expand":
+                out_expr = sp.expand(expr)
+            else:
+                out_expr = sp.simplify(expr)
+            numeric = _format_numeric_approx(out_expr)
+            graph = None
+            if len(out_expr.free_symbols) == 1:
+                var = next(iter(out_expr.free_symbols))
+                if isinstance(var, sp.Symbol):
+                    graph = build_graph_spec([(out_expr, str(out_expr)[:32], False)], var=var, title=str(out_expr), assumptions=domains)
+            res_str, res_tex = str(out_expr), sp.latex(out_expr)
+        elif cmd == "series":
+            var = _pick_var(expr, raw_args[1] if len(raw_args) >= 2 else "")
+            x0 = _parse_expr_arg(raw_args[2]) if len(raw_args) >= 3 else sp.S.Zero
+            order = max(1, min(int(_parse_expr_arg(raw_args[3])), 16)) if len(raw_args) >= 4 else 6
+            ser = sp.series(expr, var, x0, order)
+            poly = ser.removeO()
+            res_str, res_tex, numeric = str(ser), sp.latex(ser), ""
+            graph = None
+            if not ((expr.free_symbols | poly.free_symbols) - {var}):
+                graph = build_graph_spec(
+                    [(expr, str(expr)[:28], False), (poly, f"T_{order - 1}({var})", True)],
+                    var=var,
+                    title=f"series({expr}, {var}={x0})",
+                    assumptions=domains,
+                )
+        elif cmd == "diff":
+            var = _pick_var(expr, raw_args[1] if len(raw_args) >= 2 else "")
+            order = max(1, min(int(_parse_expr_arg(raw_args[2])), 8)) if len(raw_args) >= 3 else 1
+            out_expr = sp.simplify(sp.diff(expr, var, order))
+            res_str, res_tex, numeric = str(out_expr), sp.latex(out_expr), _format_numeric_approx(out_expr)
+            graph = None
+            if not ((expr.free_symbols | out_expr.free_symbols) - {var}):
+                graph = build_graph_spec(
+                    [(out_expr, f"d^{order}/d{var}^{order}" if order > 1 else f"f'({var})", False), (expr, f"f({var})", True)],
+                    var=var,
+                    title=f"diff({expr}, {var})",
+                    assumptions=domains,
+                )
+        elif cmd == "integrate":
+            var = _pick_var(expr, raw_args[1] if len(raw_args) >= 2 else "")
+            x_bounds = None
+            if len(raw_args) >= 4:
+                lo, hi = _parse_expr_arg(raw_args[2]), _parse_expr_arg(raw_args[3])
+                out_expr = sp.simplify(sp.integrate(expr, (var, lo, hi)))
+                try:
+                    lo_f, hi_f = float(lo.evalf()), float(hi.evalf())
+                    if math.isfinite(lo_f) and math.isfinite(hi_f) and hi_f > lo_f:
+                        x_bounds = (lo_f, hi_f)
+                except Exception:
+                    x_bounds = None
+            else:
+                out_expr = sp.simplify(sp.integrate(expr, var))
+            res_str, res_tex, numeric = str(out_expr), sp.latex(out_expr), _format_numeric_approx(out_expr)
+            graph = None
+            if not (expr.free_symbols - {var}):
+                graph = build_graph_spec([(expr, str(expr)[:32], False)], var=var, title=f"integrate({expr})",
+                                         assumptions=domains, x_bounds=x_bounds)
+        elif cmd == "limit":
+            var = _pick_var(expr, raw_args[1] if len(raw_args) >= 2 else "")
+            pt = _parse_expr_arg(raw_args[2]) if len(raw_args) >= 3 else sp.S.Zero
+            direction = raw_args[3].strip().strip("'\"") if len(raw_args) >= 4 else "+"
+            if direction not in {"+", "-", "+-"}:
+                direction = "+"
+            out_expr = sp.limit(expr, var, pt, dir=direction)
+            res_str, res_tex, numeric = str(out_expr), sp.latex(out_expr), _format_numeric_approx(out_expr)
+            graph = None
+            if not (expr.free_symbols - {var}):
+                x_bounds = None
+                try:
+                    pf = float(pt.evalf())
+                    if math.isfinite(pf):
+                        x_bounds = (pf - 3.0, pf + 3.0)
+                except Exception:
+                    x_bounds = None
+                graph = build_graph_spec([(expr, str(expr)[:32], False)], var=var, title=f"limit({expr}, {var}->{pt})",
+                                         assumptions=domains, x_bounds=x_bounds)
+        else:
+            raise ValueError(f"Unsupported CAS command: {cmd}")
+        result.ok = True
+        result.normalized = res_str
+        result.latex = res_tex
+        result.graph = graph
+        result.agreement = "single_engine"
+        result.runs.append(EngineRun(engine="sympy", engine_version=sp.__version__, ok=True,
+                                     result=res_str, latex=res_tex, details={"exact": res_str, "numeric": numeric}))
+    except (TypeError, ValueError, ArithmeticError, NotImplementedError, AttributeError) as exc:
+        result.diagnostics.append(DiagnosticNote(severity="error", code="cas_error", message=str(exc)))
     return result
 
 
@@ -759,6 +1178,12 @@ def _dispatch_python(request: dict[str, Any], evaluate_code: Any) -> dict[str, A
             result = _verify(request)
         case "matrix":
             result = _analyze_matrix(request["data"])
+        case "quick_eval":
+            result = _quick_eval(request)
+        case "quick_plot":
+            result = _quick_plot(request)
+        case "quick_cas":
+            result = _quick_cas(request)
         case _:
             raise ValueError("Unknown Python worker operation.")
     return {"details": {"compute_result": result.model_dump(mode="json")}}
@@ -811,6 +1236,34 @@ class PythonComputeWorker(_JsonLineWorker):
         if run.ok:
             return ComputeResult.model_validate(run.details["compute_result"])
         return ComputeResult(ok=False, kind="matrix", runs=[run], agreement="failed",
+                             diagnostics=[DiagnosticNote(severity="error", code="worker_error", message=run.error)])
+
+    def quick_eval(self, expr: str, *, assumptions: Sequence[Assumption] = (), timeout_s: float = 20.0) -> ComputeResult:
+        """Safely parse and evaluate a normalized mathematical expression or calculus form."""
+        run = self._python_request(dict(operation="quick_eval", expr=expr,
+                                        assumptions=[item.model_dump() for item in assumptions]), timeout_s)
+        if run.ok:
+            return ComputeResult.model_validate(run.details["compute_result"])
+        return ComputeResult(ok=False, kind="eval", assumptions=list(assumptions), runs=[run], agreement="failed",
+                             diagnostics=[DiagnosticNote(severity="error", code="worker_error", message=run.error)])
+
+    def quick_plot(self, exprs: Sequence[str], *, assumptions: Sequence[Assumption] = (), timeout_s: float = 20.0) -> ComputeResult:
+        """Build an interactive 2D graph spec for one or more 1-variable real expressions."""
+        run = self._python_request(dict(operation="quick_plot", exprs=list(exprs),
+                                        assumptions=[item.model_dump() for item in assumptions]), timeout_s)
+        if run.ok:
+            return ComputeResult.model_validate(run.details["compute_result"])
+        return ComputeResult(ok=False, kind="plot", assumptions=list(assumptions), runs=[run], agreement="failed",
+                             diagnostics=[DiagnosticNote(severity="error", code="worker_error", message=run.error)])
+
+    def quick_cas(self, command: str, args: Sequence[str], *, assumptions: Sequence[Assumption] = (),
+                  timeout_s: float = 20.0) -> ComputeResult:
+        """Run a direct deterministic CAS command (solve, factor, expand, simplify, series, diff, integrate, limit, rref/det/inv/eig)."""
+        run = self._python_request(dict(operation="quick_cas", command=command, args=list(args),
+                                        assumptions=[item.model_dump() for item in assumptions]), timeout_s)
+        if run.ok:
+            return ComputeResult.model_validate(run.details["compute_result"])
+        return ComputeResult(ok=False, kind=command, assumptions=list(assumptions), runs=[run], agreement="failed",
                              diagnostics=[DiagnosticNote(severity="error", code="worker_error", message=run.error)])
 
 

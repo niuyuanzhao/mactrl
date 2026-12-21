@@ -241,6 +241,101 @@ def test_compute_http_rejects_invalid_inputs(tmp_path: Path) -> None:
     asyncio.run(exercise())
 
 
+def test_compute_quick_latex_matrix_summary_and_graph_spec(tmp_path: Path) -> None:
+    async def exercise() -> None:
+        async with _serve(tmp_path) as (http, url, _):
+            # 1. Definite LaTeX integral -> exact pi^2 - 4, numeric approx, and integrand graph.
+            integral = await _post(http, "quick", latex=r"\int_{0}^{\pi} x^{2}\sin(x)\,dx")
+            assert integral["ok"] and integral["kind"] == "calculus", integral
+            assert integral["exact_result"] in {"pi**2 - 4", "-4 + pi**2"}
+            assert r"\pi" in integral["result_latex"]
+            assert integral["numeric"] == integral["numeric_approx"]
+            assert abs(float(integral["numeric_approx"]) - 5.869604401089) < 1e-6
+            assert integral["graph"] is not None and len(integral["graph"]["curves"]) == 1
+            assert integral["receipt_id"].startswith("rcpt_")
+
+            # 1b. Infinite sum, limit & direct plot(...) call in LaTeX/ASCII.
+            series = await _post(http, "quick", latex=r"\sum_{n=1}^{\infty} \frac{1}{n^{2}}")
+            assert series["ok"] and series["exact_result"] == "pi**2/6", series
+            lim = await _post(http, "quick", latex=r"\lim_{x \to 0} \frac{\sin(x)}{x}")
+            assert lim["ok"] and lim["exact_result"] == "1", lim
+            plotted = await _post(http, "quick", latex=r"plot(\sin(x), \cos(x))")
+            assert plotted["ok"] and plotted["kind"] == "plot", plotted
+            assert plotted["graph"] is not None and len(plotted["graph"]["curves"]) == 2
+
+            # 1c. Thick CAS commands: solve, factor, expand, simplify, series, diff, integrate, limit, rref/det/inv/eig, binom/factorial.
+            solved = await _post(http, "quick", latex=r"\operatorname{solve}\left(x^{2} - 5x + 6 = 0, x\right)")
+            assert solved["ok"] and solved["kind"] == "solve" and "2" in solved["exact_result"] and "3" in solved["exact_result"], solved
+            factored = await _post(http, "quick", latex=r"factor(x^4 - 1)")
+            assert factored["ok"] and "(x - 1)" in factored["exact_result"], factored
+            expanded = await _post(http, "quick", latex=r"expand((x + 1)^3)")
+            assert expanded["ok"] and "3*x**2" in expanded["exact_result"], expanded
+            ser = await _post(http, "quick", latex=r"series(\sin(x), x, 0, 6)")
+            assert ser["ok"] and "x**3/6" in ser["exact_result"] and ser["graph"] is not None, ser
+            rref = await _post(http, "quick", latex=r"rref(\begin{bmatrix}1&2&3\\2&4&6\end{bmatrix})")
+            assert rref["ok"] and rref["kind"] == "rref" and "pivots = [0]" in rref["exact_result"], rref
+            comb = await _post(http, "quick", latex=r"\binom{5}{2} + 4!")
+            assert comb["ok"] and comb["exact_result"] == "34", comb
+
+            # 2. LaTeX derivative -> plots both f'(x) and f(x).
+            deriv = await _post(http, "quick", latex=r"\frac{d}{dx}\left(x^{3}\right)")
+            assert deriv["ok"] and deriv["exact_result"] == "3*x**2", deriv
+            assert deriv["graph"] is not None and len(deriv["graph"]["curves"]) == 2
+
+            # 3. LaTeX claim refutation -> branch-cut warning, negative witness, shaded x>=0 graph.
+            claim = await _post(http, "quick", latex=r"\sqrt{x^{2}} = x")
+            assert claim["ok"] and claim["agreement"] == "refuted", claim
+            assert claim["counterexamples"][0]["assignment"] == {"x": "-2"}
+            assert claim["graph"] is not None
+            assert claim["graph"]["shadeFromX"] == 0.0
+            assert claim["graph"]["witness"]["x"] == -2.0
+            assert len(claim["graph"]["curves"]) == 2
+
+            # 4. LaTeX matrix -> exact & SciPy cross-check + KaTeX matrix_summary.
+            mat = await _post(http, "quick", latex=r"\begin{bmatrix} 2 & 1 \\ 1 & 2 \end{bmatrix}")
+            assert mat["ok"] and mat["kind"] == "matrix" and mat["agreement"] == "agreed", mat
+            ms = mat["matrix_summary"]
+            assert ms is not None and ms["shape"] == [2, 2] and ms["rank"] == 2
+            assert ms["is_square"] and not ms["is_singular"] and ms["is_symmetric"] and ms["positive_definite"]
+            assert ms["det_latex"] == "3" and ms["trace_latex"] == "4"
+            assert ms["inverse_latex"] and ms["eigvals_latex"]
+
+            # 5. Singular matrix -> pinv_latex populated.
+            sing = await _post(http, "quick", latex=r"\begin{bmatrix} 1 & 2 \\ 2 & 4 \end{bmatrix}")
+            assert sing["ok"] and sing["matrix_summary"]["is_singular"] is True
+            assert sing["matrix_summary"]["pinv_latex"]
+
+            # 6. LaTeX-aware inspect endpoint handles equation, matrix, integral & instant numeric preview without spawning worker.
+            insp_eq = await _post(http, "inspect", expr=r"\sqrt{x^{2}} = x")
+            assert insp_eq["ok"] and insp_eq["kind"] == "claim" and insp_eq["preview_kind"] == "claim"
+            assert any(d["code"] == "branch_cut_assumption" for d in insp_eq["diagnostics"])
+            insp_mat = await _post(http, "inspect", expr=r"\begin{bmatrix} 1 & 0 \\ 0 & 1 \end{bmatrix}")
+            assert insp_mat["ok"] and insp_mat["kind"] == "matrix" and insp_mat["preview_kind"] == "matrix" and insp_mat["shape"] == [2, 2]
+            insp_num = await _post(http, "inspect", expr=r"7 + 2")
+            assert insp_num["ok"] and insp_num["preview_value"] == "= 9", insp_num
+            insp_int = await _post(http, "inspect", expr=r"\int_{0}^{\pi} \sin(x)\,dx")
+            assert insp_int["ok"] and insp_int["preview_kind"] == "integral", insp_int
+
+            # 7. MCP tools compute_matrix and compute_verify also return matrix_summary and graph.
+            async with streamable_http_client(url + _MCP) as streams:
+                async with ClientSession(*streams[:2]) as session:
+                    await session.initialize()
+                    m_res = await session.call_tool("compute_matrix", {"matrix": [[2, 1], [1, 2]]})
+                    assert not m_res.is_error and m_res.structured_content is not None
+                    assert m_res.structured_content["matrix_summary"]["det_latex"] == "3"
+                    v_res = await session.call_tool("compute_verify", {"lhs": r"\sqrt{x^2}", "rhs": "x"})
+                    assert not v_res.is_error and v_res.structured_content is not None
+                    assert v_res.structured_content["agreement"] == "refuted"
+                    assert v_res.structured_content["graph"]["witness"]["x"] == -2.0
+
+            # 8. Empty quick input fails cleanly without HTTP 500.
+            empty = await _post(http, "quick", latex="   ")
+            assert empty["ok"] is False and empty["diagnostics"][0]["code"] == "empty_input"
+
+    asyncio.run(asyncio.wait_for(exercise(), timeout=60.0))
+
+
+
 def test_compute_real_streamable_http_mcp_client(tmp_path: Path) -> None:
     async def exercise() -> None:
         async with _serve(tmp_path) as (http, url, _):
@@ -347,3 +442,98 @@ def test_compute_inherits_workspace_auth(tmp_path: Path, require_password: bool)
             assert bundle.service._python._process is None
 
     asyncio.run(exercise())
+
+
+def test_compute_quick_latex_matrix_summary_and_graph_spec(tmp_path: Path) -> None:
+    async def exercise() -> None:
+        async with _serve(tmp_path) as (http, url, _):
+            # 1. Definite LaTeX integral -> exact pi^2 - 4, numeric approx, and integrand graph.
+            integral = await _post(http, "quick", latex=r"\int_{0}^{\pi} x^{2}\sin(x)\,dx")
+            assert integral["ok"] and integral["kind"] == "calculus", integral
+            assert integral["exact_result"] in {"pi**2 - 4", "-4 + pi**2"}
+            assert r"\pi" in integral["result_latex"]
+            assert integral["numeric"] == integral["numeric_approx"]
+            assert abs(float(integral["numeric_approx"]) - 5.869604401089) < 1e-6
+            assert integral["graph"] is not None and len(integral["graph"]["curves"]) == 1
+            assert integral["receipt_id"].startswith("rcpt_")
+
+            # 1b. Infinite sum, limit & direct plot(...) call in LaTeX/ASCII.
+            series = await _post(http, "quick", latex=r"\sum_{n=1}^{\infty} \frac{1}{n^{2}}")
+            assert series["ok"] and series["exact_result"] == "pi**2/6", series
+            lim = await _post(http, "quick", latex=r"\lim_{x \to 0} \frac{\sin(x)}{x}")
+            assert lim["ok"] and lim["exact_result"] == "1", lim
+            plotted = await _post(http, "quick", latex=r"plot(\sin(x), \cos(x))")
+            assert plotted["ok"] and plotted["kind"] == "plot", plotted
+            assert plotted["graph"] is not None and len(plotted["graph"]["curves"]) == 2
+
+            # 1c. Thick CAS commands: solve, factor, expand, simplify, series, diff, integrate, limit, rref/det/inv/eig, binom/factorial.
+            solved = await _post(http, "quick", latex=r"\operatorname{solve}\left(x^{2} - 5x + 6 = 0, x\right)")
+            assert solved["ok"] and solved["kind"] == "solve" and "2" in solved["exact_result"] and "3" in solved["exact_result"], solved
+            factored = await _post(http, "quick", latex=r"factor(x^4 - 1)")
+            assert factored["ok"] and "(x - 1)" in factored["exact_result"], factored
+            expanded = await _post(http, "quick", latex=r"expand((x + 1)^3)")
+            assert expanded["ok"] and "3*x**2" in expanded["exact_result"], expanded
+            ser = await _post(http, "quick", latex=r"series(\sin(x), x, 0, 6)")
+            assert ser["ok"] and "x**3/6" in ser["exact_result"] and ser["graph"] is not None, ser
+            rref = await _post(http, "quick", latex=r"rref(\begin{bmatrix}1&2&3\\2&4&6\end{bmatrix})")
+            assert rref["ok"] and rref["kind"] == "rref" and "pivots = [0]" in rref["exact_result"], rref
+            comb = await _post(http, "quick", latex=r"\binom{5}{2} + 4!")
+            assert comb["ok"] and comb["exact_result"] == "34", comb
+
+            # 2. LaTeX derivative -> plots both f'(x) and f(x).
+            deriv = await _post(http, "quick", latex=r"\frac{d}{dx}\left(x^{3}\right)")
+            assert deriv["ok"] and deriv["exact_result"] == "3*x**2", deriv
+            assert deriv["graph"] is not None and len(deriv["graph"]["curves"]) == 2
+
+            # 3. LaTeX claim refutation -> branch-cut warning, negative witness, shaded x>=0 graph.
+            claim = await _post(http, "quick", latex=r"\sqrt{x^{2}} = x")
+            assert claim["ok"] and claim["agreement"] == "refuted", claim
+            assert claim["counterexamples"][0]["assignment"] == {"x": "-2"}
+            assert claim["graph"] is not None
+            assert claim["graph"]["shadeFromX"] == 0.0
+            assert claim["graph"]["witness"]["x"] == -2.0
+            assert len(claim["graph"]["curves"]) == 2
+
+            # 4. LaTeX matrix -> exact & SciPy cross-check + KaTeX matrix_summary.
+            mat = await _post(http, "quick", latex=r"\begin{bmatrix} 2 & 1 \\ 1 & 2 \end{bmatrix}")
+            assert mat["ok"] and mat["kind"] == "matrix" and mat["agreement"] == "agreed", mat
+            ms = mat["matrix_summary"]
+            assert ms is not None and ms["shape"] == [2, 2] and ms["rank"] == 2
+            assert ms["is_square"] and not ms["is_singular"] and ms["is_symmetric"] and ms["positive_definite"]
+            assert ms["det_latex"] == "3" and ms["trace_latex"] == "4"
+            assert ms["inverse_latex"] and ms["eigvals_latex"]
+
+            # 5. Singular matrix -> pinv_latex populated.
+            sing = await _post(http, "quick", latex=r"\begin{bmatrix} 1 & 2 \\ 2 & 4 \end{bmatrix}")
+            assert sing["ok"] and sing["matrix_summary"]["is_singular"] is True
+            assert sing["matrix_summary"]["pinv_latex"]
+
+            # 6. LaTeX-aware inspect endpoint handles equation, matrix, integral & instant numeric preview without spawning worker.
+            insp_eq = await _post(http, "inspect", expr=r"\sqrt{x^{2}} = x")
+            assert insp_eq["ok"] and insp_eq["kind"] == "claim" and insp_eq["preview_kind"] == "claim"
+            assert any(d["code"] == "branch_cut_assumption" for d in insp_eq["diagnostics"])
+            insp_mat = await _post(http, "inspect", expr=r"\begin{bmatrix} 1 & 0 \\ 0 & 1 \end{bmatrix}")
+            assert insp_mat["ok"] and insp_mat["kind"] == "matrix" and insp_mat["preview_kind"] == "matrix" and insp_mat["shape"] == [2, 2]
+            insp_num = await _post(http, "inspect", expr=r"7 + 2")
+            assert insp_num["ok"] and insp_num["preview_value"] == "= 9", insp_num
+            insp_int = await _post(http, "inspect", expr=r"\int_{0}^{\pi} \sin(x)\,dx")
+            assert insp_int["ok"] and insp_int["preview_kind"] == "integral", insp_int
+
+            # 7. MCP tools compute_matrix and compute_verify also return matrix_summary and graph.
+            async with streamable_http_client(url + _MCP) as streams:
+                async with ClientSession(*streams[:2]) as session:
+                    await session.initialize()
+                    m_res = await session.call_tool("compute_matrix", {"matrix": [[2, 1], [1, 2]]})
+                    assert not m_res.is_error and m_res.structured_content is not None
+                    assert m_res.structured_content["matrix_summary"]["det_latex"] == "3"
+                    v_res = await session.call_tool("compute_verify", {"lhs": r"\sqrt{x^2}", "rhs": "x"})
+                    assert not v_res.is_error and v_res.structured_content is not None
+                    assert v_res.structured_content["agreement"] == "refuted"
+                    assert v_res.structured_content["graph"]["witness"]["x"] == -2.0
+
+            # 8. Empty quick input fails cleanly without HTTP 500.
+            empty = await _post(http, "quick", latex="   ")
+            assert empty["ok"] is False and empty["diagnostics"][0]["code"] == "empty_input"
+
+    asyncio.run(asyncio.wait_for(exercise(), timeout=60.0))
+

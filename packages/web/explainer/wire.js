@@ -3,6 +3,7 @@
 import { T } from './strings.js';
 
 export const MAIN_EID = 'main';
+export const COMPUTE_EID = 'compute';
 export const PAGE_SIZE = 30;
 export const MAX_CONTEXT_REFS = 12;
 const MAX_QUOTE_CHARS = 1000;
@@ -47,6 +48,7 @@ export const explainRoutes = Object.freeze({
 export const computeRoutes = Object.freeze({
   status: '/api/compute/status',
   inspect: '/api/compute/inspect',
+  quick: '/api/compute/quick',
   eval: '/api/compute/eval',
   verify: '/api/compute/verify',
   matrix: '/api/compute/matrix',
@@ -232,7 +234,7 @@ export function pendingContextIsEmpty(ctx) {
 
 // Build the exact legacy /api/explain/ask body. Text attachments are merged into selected_text;
 // the explicit quote (peer_quote) excludes them.
-export function buildAskBody(rawText, ctxIn, { eid = MAIN_EID, compactOnly = false } = {}) {
+export function buildAskBody(rawText, ctxIn, { eid = MAIN_EID, compactOnly = false, priorContext = '' } = {}) {
   const question = text(rawText).trim();
   const ctx = compactOnly ? {} : (ctxIn || {});
   const previewRef = ctx.preview_ref && typeof ctx.preview_ref === 'object' ? ctx.preview_ref : null;
@@ -264,6 +266,8 @@ export function buildAskBody(rawText, ctxIn, { eid = MAIN_EID, compactOnly = fal
     if (ctx.previewLookup && ctx.previewLookup.sid !== undefined) body.preview_candidate_sid = ctx.previewLookup.sid;
   }
   body.peer_quote = quote;
+  const prior = compactOnly ? '' : text(priorContext).trim();
+  if (prior) body.prior_context = prior;
   body.trigger_source = 'webui';
   body.background = true;
   return { ok: true, body };

@@ -219,3 +219,58 @@ def test_explainer_bundle_borrows_shared_compute_service_and_auto_attaches_http_
         assert "compute" not in bundle2.runtime.config.external_mcp_allowlist
     finally:
         bundle2.close()
+
+
+def test_explainer_bundle_lazy_dedicated_compute_runtime_isolates_prompt_and_files(tmp_path):
+    from mpcompute.service import ComputeService
+    from mpexplainer.bundle import ExplainerBundle
+    from mpworkspace.config import WorkspaceConfig
+
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    ws_cfg = WorkspaceConfig(docs_root=docs, state_dir=tmp_path / "state", cache_dir=tmp_path / "cache")
+    compute_svc = ComputeService(root=tmp_path / "compute-state")
+    bundle = ExplainerBundle.from_workspace_config(
+        ws_cfg,
+        compute_service=compute_svc,
+        compute_mcp_url="http://127.0.0.1:8850/mcp/compute",
+    )
+    try:
+        # Compute runtime is lazy until requested with create=True.
+        assert bundle.runtime is not None
+        assert bundle.compute_runtime is None
+        assert bundle._runtime_for("compute", create=False) is None
+
+        # Update main config before creating compute runtime; lazy creation inherits latest settings.
+        bundle._ui_config["model_alias"] = "sonnet"
+        bundle._ui_config["main_effort"] = "medium"
+        bundle.runtime.update_config({"model_alias": "sonnet", "effort": "medium"})
+
+        comp_rt = bundle._runtime_for("compute", create=True)
+        assert comp_rt is not None and comp_rt is not bundle.runtime
+        assert bundle.compute_runtime is comp_rt
+        assert comp_rt.config.model_alias == "sonnet"
+        assert comp_rt.config.effort == "medium"
+        assert comp_rt.status_snapshot()["eid"] == "compute"
+        assert bundle.runtime.status_snapshot()["eid"] == "main"
+
+        main_mcp = bundle.runtime._prepare_runtime_files()
+        comp_mcp = comp_rt._prepare_runtime_files()
+        assert main_mcp is not None and comp_mcp is not None
+        assert main_mcp.parent != comp_mcp.parent
+        assert comp_mcp.parent.name == "compute"
+        assert "compute-graph" in comp_rt._sys_prompt_file.read_text(encoding="utf-8")
+        assert "compute-graph" not in bundle.runtime._sys_prompt_file.read_text(encoding="utf-8")
+        assert json.loads(comp_mcp.read_text(encoding="utf-8"))["mcpServers"]["compute"]["url"] == "http://127.0.0.1:8850/mcp/compute"
+
+        # Session keys for main and compute do not evict each other.
+        bundle._set_session_key("main", ("main", "rev1"))
+        bundle._set_session_key("compute", ("compute", "rev2"))
+        assert bundle._get_session_key("main") == ("main", "rev1")
+        assert bundle._get_session_key("compute") == ("compute", "rev2")
+        bundle._set_session_key("compute", None)
+        assert bundle._get_session_key("main") == ("main", "rev1")
+    finally:
+        bundle.close()
+        compute_svc.close()
+

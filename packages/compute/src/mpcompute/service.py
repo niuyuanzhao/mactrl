@@ -14,6 +14,7 @@ import sympy
 
 from mpcore.paths import plugin_state_dir
 
+from mpcompute.latex import latex_to_compute, parse_cas_command, parse_latex_matrix, split_top_level_relation
 from mpcompute.lean import LeanSnippetVerifier
 from mpcompute.library import ComputeLibrary, default_compute_root
 from mpcompute.models import (
@@ -27,6 +28,49 @@ from mpcompute.models import (
 )
 from mpcompute.python_engine import PythonComputeWorker, _read_math, inspect_expression
 from mpcompute.sage_engine import SageComputeWorker
+
+
+_LATEX_HINT_CHARS = frozenset("\\$−–×·÷≤≥≠π∞√")
+
+
+def _maybe_latex(text: str) -> str:
+    s = text.strip()
+    if not s:
+        return ""
+    if any(ch in _LATEX_HINT_CHARS for ch in s) or "^{" in s or "_{" in s:
+        return latex_to_compute(s)
+    return s
+
+
+def _safe_preview_value(expr: Any) -> str:
+    """Safely evaluate small constant expressions for live instant-bar previews without spawning a worker."""
+    if not isinstance(expr, sympy.Expr) or expr.free_symbols:
+        return ""
+    if expr.atoms(sympy.Integral, sympy.Derivative, sympy.Sum, sympy.Product, sympy.Limit):
+        return ""
+    try:
+        for p in expr.atoms(sympy.Pow):
+            if p.exp.is_number:
+                if abs(complex(p.exp.evalf())) > 200:
+                    return ""
+        for f in expr.atoms(sympy.factorial):
+            if f.args[0].is_number and abs(complex(f.args[0].evalf())) > 100:
+                return ""
+        val = expr.doit()
+        num = val.evalf(12)
+        if num.is_real:
+            fv = float(num)
+            if not math.isfinite(fv):
+                return ""
+            num_str = f"{fv:.10g}"
+            if val.is_Integer:
+                return f"= {int(val)}"
+            if val.is_Rational:
+                return f"= {val} ≈ {num_str}"
+            return f"≈ {num_str}" if str(val) != num_str else f"= {num_str}"
+    except Exception:
+        return ""
+    return ""
 
 
 def _parse_assumptions(raw: Sequence[Assumption | Mapping[str, Any]] | None) -> list[Assumption]:
@@ -123,10 +167,48 @@ class ComputeService:
         relation: str = "==",
         assumptions: Sequence[Assumption | Mapping[str, Any]] = (),
     ) -> dict[str, Any]:
-        """Parse and audit one expression (or an LHS/RHS claim) without executing arbitrary code."""
+        """Parse and audit one expression, LaTeX matrix, or LHS/RHS claim without executing arbitrary code."""
         parsed = _parse_assumptions(assumptions)
-        left_text = expr.strip()
-        right_text = rhs.strip()
+        raw_left = expr.strip()
+        raw_right = rhs.strip()
+        if not raw_right:
+            cas = parse_cas_command(raw_left)
+            if cas is not None:
+                cmd, cas_args = cas
+                return {
+                    "ok": True,
+                    "kind": "plot" if cmd == "plot" else "cas",
+                    "preview_kind": "plot" if cmd == "plot" else "cas",
+                    "preview_value": "",
+                    "expr": raw_left,
+                    "rhs": "",
+                    "relation": "",
+                    "normalized": f"{cmd}({', '.join(cas_args)})",
+                    "latex": raw_left,
+                    "assumptions": [],
+                    "diagnostics": [],
+                }
+            mat_rows = parse_latex_matrix(raw_left)
+            if mat_rows is not None:
+                return {
+                    "ok": True,
+                    "kind": "matrix",
+                    "preview_kind": "matrix",
+                    "preview_value": "",
+                    "expr": raw_left,
+                    "rhs": "",
+                    "relation": "",
+                    "normalized": str(mat_rows),
+                    "latex": raw_left,
+                    "shape": [len(mat_rows), len(mat_rows[0])],
+                    "assumptions": [],
+                    "diagnostics": [],
+                }
+            split = split_top_level_relation(raw_left)
+            if split is not None:
+                raw_left, relation, raw_right = split
+        left_text = _maybe_latex(raw_left)
+        right_text = _maybe_latex(raw_right)
         left_domains, left_notes = inspect_expression(left_text, parsed)
         all_domains = list(left_domains)
         all_notes = list(left_notes)
@@ -137,6 +219,8 @@ class ComputeService:
         ok = not any(note.severity == "error" for note in all_notes)
         normalized = ""
         latex = ""
+        preview_kind = "claim" if right_text else "eval"
+        preview_value = ""
         if ok:
             domain_map = {item.name: item.domain for item in all_domains}
             try:
@@ -156,10 +240,17 @@ class ComputeService:
                 else:
                     normalized = str(l_expr)
                     latex = sympy.latex(l_expr)
+                    if isinstance(l_expr, sympy.Expr) and l_expr.atoms(sympy.Integral):
+                        preview_kind = "integral"
+                    elif len(left_text) <= 256:
+                        preview_value = _safe_preview_value(l_expr)
             except Exception:
                 normalized = f"{left_text} {relation} {right_text}".strip() if right_text else left_text
         return {
             "ok": ok,
+            "kind": "claim" if right_text else "eval",
+            "preview_kind": preview_kind,
+            "preview_value": preview_value,
             "expr": left_text,
             "rhs": right_text,
             "relation": relation,
@@ -168,6 +259,162 @@ class ComputeService:
             "assumptions": [item.model_dump(mode="json") for item in all_domains],
             "diagnostics": [note.model_dump(mode="json") for note in all_notes],
         }
+
+    def quick_compute(
+        self,
+        *,
+        latex: str = "",
+        ascii: str = "",
+        expr: str = "",
+        mode: str = "auto",
+        assumptions: Sequence[Assumption | Mapping[str, Any]] = (),
+        variable: str = "",
+        timeout_s: float = 20.0,
+        record: bool = True,
+    ) -> dict[str, Any]:
+        """Smart deterministic fast-path accepting MathLive LaTeX or ASCII math (matrix, claim, calculus, eval, plot)."""
+        raw = (latex or ascii or expr).strip()
+        if not raw:
+            return {
+                "ok": False,
+                "kind": "eval",
+                "input_latex": "",
+                "normalized": "",
+                "latex": "",
+                "result_latex": "",
+                "exact_result": "",
+                "numeric": "",
+                "numeric_approx": "",
+                "assumptions": [],
+                "diagnostics": [DiagnosticNote(severity="error", code="empty_input", message="Expression is empty.").model_dump(mode="json")],
+                "runs": [],
+                "counterexamples": [],
+                "agreement": "failed",
+                "artifacts": [],
+                "receipt_id": "",
+                "matrix_summary": None,
+                "graph": None,
+            }
+        parsed_assumptions = _parse_assumptions(assumptions)
+        input_latex = latex.strip() or raw
+
+        cas = parse_cas_command(raw)
+        if cas is not None:
+            cmd, cas_args = cas
+            if cmd == "plot":
+                plot_exprs = [latex_to_compute(a) for a in cas_args]
+                res = self._python.quick_plot(plot_exprs, assumptions=parsed_assumptions, timeout_s=timeout_s)
+            else:
+                res = self._python.quick_cas(cmd, cas_args, assumptions=parsed_assumptions, timeout_s=timeout_s)
+            if record:
+                rid = self.library.record_receipt(
+                    kind="quick",
+                    request={"latex": latex, "ascii": ascii, "expr": expr, "command": cmd, "args": cas_args},
+                    result=res,
+                )
+                res = res.model_copy(update={"receipt_id": rid})
+            run_details = res.runs[0].details if res.runs else {}
+            numeric = str(run_details.get("numeric") or "")
+            payload = res.model_dump(mode="json")
+            payload.update(
+                input_latex=input_latex,
+                result_latex=res.latex,
+                exact_result=res.normalized,
+                numeric=numeric,
+                numeric_approx=numeric,
+            )
+            return payload
+
+        mat_rows = parse_latex_matrix(raw)
+        if mat_rows is not None or mode == "matrix":
+            if mat_rows is None:
+                return {
+                    "ok": False,
+                    "kind": "matrix",
+                    "input_latex": input_latex,
+                    "normalized": raw,
+                    "latex": "",
+                    "result_latex": "",
+                    "exact_result": "",
+                    "numeric": "",
+                    "numeric_approx": "",
+                    "assumptions": [],
+                    "diagnostics": [DiagnosticNote(severity="error", code="matrix_input", message="Could not parse matrix syntax.").model_dump(mode="json")],
+                    "runs": [],
+                    "counterexamples": [],
+                    "agreement": "failed",
+                    "artifacts": [],
+                    "receipt_id": "",
+                    "matrix_summary": None,
+                    "graph": None,
+                }
+            res = self.analyze_matrix(mat_rows, timeout_s=timeout_s, record=record)
+            payload = res.model_dump(mode="json")
+            payload.update(
+                input_latex=res.latex or input_latex,
+                result_latex=res.latex,
+                exact_result=res.normalized,
+                numeric="",
+                numeric_approx="",
+            )
+            return payload
+
+        rel_split = split_top_level_relation(raw)
+        if rel_split is not None or mode == "verify":
+            if rel_split is None:
+                lhs_norm, rel, rhs_norm = latex_to_compute(raw), "==", "0"
+            else:
+                lhs_raw, rel, rhs_raw = rel_split
+                lhs_norm, rhs_norm = latex_to_compute(lhs_raw), latex_to_compute(rhs_raw)
+            res = self.verify_claim(
+                lhs_norm,
+                rhs_norm,
+                relation=rel,
+                assumptions=parsed_assumptions,
+                variable=variable,
+                timeout_s=timeout_s,
+                record=record,
+            )
+            payload = res.model_dump(mode="json")
+            payload.update(
+                input_latex=input_latex,
+                result_latex=res.latex,
+                exact_result=res.normalized,
+                numeric="",
+                numeric_approx="",
+            )
+            return payload
+
+        norm = latex_to_compute(raw)
+        res = self._python.quick_eval(norm, assumptions=parsed_assumptions, timeout_s=timeout_s)
+        if mode == "plot" and res.ok:
+            res = res.model_copy(update={"kind": "plot"})
+        if record:
+            rid = self.library.record_receipt(
+                kind="quick",
+                request={
+                    "latex": latex,
+                    "ascii": ascii,
+                    "expr": expr,
+                    "normalized_input": norm,
+                    "mode": mode,
+                    "assumptions": [a.model_dump(mode="json") for a in parsed_assumptions],
+                },
+                result=res,
+            )
+            res = res.model_copy(update={"receipt_id": rid})
+        run_details = res.runs[0].details if res.runs else {}
+        numeric = str(run_details.get("numeric") or "")
+        in_tex = latex.strip() or str(run_details.get("input_latex") or raw)
+        payload = res.model_dump(mode="json")
+        payload.update(
+            input_latex=in_tex,
+            result_latex=res.latex,
+            exact_result=res.normalized,
+            numeric=numeric,
+            numeric_approx=numeric,
+        )
+        return payload
 
     def close(self) -> None:
         """Cleanly terminate all lazy engine workers and close the local SQLite library."""
@@ -245,9 +492,11 @@ class ComputeService:
     ) -> ComputeResult:
         """Audit assumptions, probe multi-domain counterexamples, and optionally cross-check with Sage/FriCAS."""
         parsed_assumptions = _parse_assumptions(assumptions)
+        lhs_norm = _maybe_latex(lhs)
+        rhs_norm = _maybe_latex(rhs)
         result = self._python.verify_claim(
-            lhs,
-            rhs,
+            lhs_norm,
+            rhs_norm,
             relation=relation,
             assumptions=parsed_assumptions,
             kind=kind,
@@ -256,7 +505,7 @@ class ComputeService:
         )
         if cross_check_sage and (kind == "antiderivative" or relation == "antiderivative") and variable:
             sage_run = self._sage.cross_check_integral(
-                lhs,
+                lhs_norm,
                 var=variable,
                 algorithm=sage_algorithm,
                 timeout_s=timeout_s,

@@ -11,8 +11,8 @@ import { createContextPicker } from '../explainer/context-picker.js';
 import { createComposer } from '../explainer/composer.js';
 import { createStreamView } from '../explainer/stream.js';
 import { mountKbBrowser } from '../explainer/kb-browser.js';
-import { mountComputePane } from '../explainer/compute-pane.js';
-import { formatTokens } from '../explainer/wire.js';
+import { formatExplainHandoff, mountComputePane } from '../explainer/compute-pane.js';
+import { COMPUTE_EID, formatTokens } from '../explainer/wire.js';
 import { resolveStaticAssetUrl } from '../shared/render.js';
 
 const STYLESHEET_HREF = '/static/explainer/explainer.css';
@@ -54,6 +54,7 @@ export function mountExplainerView({
   document: doc = container?.ownerDocument ?? globalThis.document ?? null,
   window: win = doc?.defaultView ?? globalThis.window ?? null,
   onRequestVisible = null,
+  watchFactory, socketFactory, onAuthExpired,
 } = {}) {
   if (!container || !doc || typeof doc.createElement !== 'function') throw new TypeError('Expected a DOM container and document.');
   if (!controller || typeof controller.submitAsk !== 'function' || typeof controller.setDraft !== 'function') {
@@ -74,6 +75,7 @@ export function mountExplainerView({
   let lastPointerInside = false;
   let kb = null;
   let compute = null;
+  let computeController = null;
   let state = controller.state;
 
   function listen(target, type, fn, options) {
@@ -96,6 +98,7 @@ export function mountExplainerView({
     api: client, kit, md, onImage: showImage,
     onNotice: (text, tone) => controller.setNotice(text, tone),
     onEventPatched: (id, patch) => controller.patchEvent(id, patch),
+    compute: { window: win, copy, onExplain: (context) => sendToExplain(formatExplainHandoff(context)) },
   });
   const openKbNote = (rel) => {
     switchTab('kb');
@@ -125,12 +128,19 @@ export function mountExplainerView({
   kbTab.setAttribute('aria-pressed', 'false');
   const cfgBtn = kit.iconButton(explainerIcons.gear, 'ctl-sm', T.settings, () => {
     cfgOpen = !cfgOpen;
-    if (cfgOpen) composer.closeMenus();
+    if (cfgOpen) { composer.closeMenus(); compute?.closeMenus(); }
     paintConfig();
     if (cfgOpen) void controller.refreshConfig();
   });
   cfgBtn.setAttribute('data-action', 'explainer-settings');
-  header.append(chatTab, computeTab, kbTab, kit.el('span', 'grow'), cfgBtn);
+  const engineDot = kit.el('span', 'cp-engine-dot');
+  engineDot.setAttribute('aria-hidden', 'true');
+  const libraryBtn = kit.button('', 'ctl-sm cp-library-button', T.compute.libraryTitle, () => compute?.toggleDrawer());
+  libraryBtn.setAttribute('data-action', 'compute-library-toggle');
+  libraryBtn.setAttribute('aria-expanded', 'false');
+  libraryBtn.append(engineDot, kit.el('span', '', T.compute.library));
+  libraryBtn.hidden = true;
+  header.append(chatTab, computeTab, kbTab, kit.el('span', 'grow'), libraryBtn, cfgBtn);
   const cfgSlot = kit.el('div', 'ex-slot ex-cfg-slot');
   cfgSlot.hidden = true;
 
@@ -209,13 +219,13 @@ export function mountExplainerView({
     if (!routePill || !peerToggle || !routeSlot || !bar) return;
     if (toTop) {
       if (typeof header.insertBefore === 'function') {
-        if (routePill.parentNode !== header) header.insertBefore(routePill, cfgBtn);
-        if (peerToggle.parentNode !== header) header.insertBefore(peerToggle, cfgBtn);
+        if (routePill.parentNode !== header) header.insertBefore(routePill, libraryBtn);
+        if (peerToggle.parentNode !== header) header.insertBefore(peerToggle, libraryBtn);
       }
       if (typeof root.insertBefore === 'function' && routeSlot.parentNode !== root) {
         root.insertBefore(routeSlot, chatPane);
       }
-      routePill.hidden = tab !== 'chat';
+      routePill.hidden = tab === 'kb';
       peerToggle.hidden = tab !== 'chat';
     } else {
       routePill.hidden = false;
@@ -265,7 +275,10 @@ export function mountExplainerView({
       savedSnapshot = activeScroller.beforeHide?.() ?? null;
       composer.closeMenus();
     }
+    if (tab === 'compute') { compute?.setDrawer(false); compute?.closeMenus(); }
     tab = target;
+    root.classList.toggle('ex-compute-active', tab === 'compute');
+    libraryBtn.hidden = tab !== 'compute';
     for (const [name, button, pane] of [['chat', chatTab, chatPane], ['compute', computeTab, computePane], ['kb', kbTab, kbPane]]) {
       const active = tab === name;
       pane.hidden = !active;
@@ -275,12 +288,33 @@ export function mountExplainerView({
     syncMobileHeaderControls();
     if (tab === 'compute') {
       if (!compute) {
+        const timers = typeof win?.setTimeout === 'function' ? win : globalThis;
+        computeController = createExplainerController({
+          api: client, eid: COMPUTE_EID, connectOnInit: false, timers, socketFactory, onAuthExpired,
+          ...(typeof watchFactory === 'function' ? { watchFactory } : typeof win?.EventSource === 'function' ? { watchFactory: (url) => new win.EventSource(url) } : {}),
+          isVisible: () => tab === 'compute' && !container?.closest?.('[hidden]'),
+          onStateChange: (next) => compute?.render(next),
+        });
         compute = mountComputePane({
-          api: client, kit, md, copy, onImage: showImage, onSendToExplain: sendToExplain,
-          notify: (text, tone) => controller.setNotice(text, tone),
-          timers: typeof win?.setTimeout === 'function' ? win : globalThis,
+          api: client, controller: computeController, kit, md, copy, onImage: showImage, onSendToExplain: sendToExplain,
+          notify: (text, tone) => controller.setNotice(text, tone), timers, window: win,
+          narrow: (computePane.clientWidth || root.clientWidth || container.clientWidth || win?.innerWidth || 0) <= 640,
+          onHealth: ({ tone, title }) => {
+            engineDot.setAttribute('data-health', tone);
+            libraryBtn.title = title;
+            libraryBtn.setAttribute('aria-label', [T.compute.library, title].join(' · '));
+          },
+          onDrawerChange: (open, focus) => {
+            libraryBtn.classList.toggle('is-active', open);
+            libraryBtn.setAttribute('aria-expanded', String(open));
+            if (focus) libraryBtn.focus?.();
+          },
         });
         computePane.appendChild(compute.element);
+        if (typeof socketFactory === 'function' || typeof watchFactory === 'function' || typeof (win?.EventSource ?? globalThis.EventSource) === 'function') {
+          computeController.connectWatch();
+        }
+        void computeController.refresh({ absorbInitialWatchSync: true });
       }
       void compute.refreshStatus();
     } else if (tab === 'kb') {
@@ -353,9 +387,12 @@ export function mountExplainerView({
     actRow.appendChild(kit.button(T.compact, 'ctl-sm', T.compactHistoryTitle, () => {
       cfgOpen = false;
       paintConfig();
-      controller.setDraft('/compact');
-      switchTab('chat');
-      composer.textarea.focus?.();
+      if (tab === 'compute') compute?.setDraft('/compact');
+      else {
+        controller.setDraft('/compact');
+        switchTab('chat');
+        composer.textarea.focus?.();
+      }
     }));
     box.appendChild(actRow);
     const lean = cfg.lean_status || {};
@@ -503,8 +540,8 @@ export function mountExplainerView({
     event.preventDefault();
     dragDepth = 0;
     root.classList.remove('ex-drop');
-    switchTab('chat');
-    void composer.ingestFiles(event.dataTransfer.files);
+    if (tab === 'compute') void compute?.ingestFiles(event.dataTransfer.files);
+    else { switchTab('chat'); void composer.ingestFiles(event.dataTransfer.files); }
   });
   // Capture phase on the document so a paste aimed at the panel (or at the body right after a
   // click inside it) is claimed here before any global terminal paste handler.
@@ -520,11 +557,11 @@ export function mountExplainerView({
     if (files.length) {
       event.preventDefault();
       event.stopImmediatePropagation?.();
-      switchTab('chat');
-      void composer.ingestFiles(files);
+      if (tab === 'compute') void compute?.ingestFiles(files);
+      else { switchTab('chat'); void composer.ingestFiles(files); }
       return;
     }
-    const isField = Boolean(target && target.nodeType === 1 && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName)));
+    const isField = Boolean(target && target.nodeType === 1 && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT|MATH-FIELD)$/.test(target.tagName)));
     if (isField) return;
     let text = '';
     try {
@@ -535,9 +572,12 @@ export function mountExplainerView({
     if (!text) return;
     event.preventDefault();
     event.stopImmediatePropagation?.();
-    switchTab('chat');
-    controller.appendDraft(text);
-    composer.textarea.focus?.();
+    if (tab === 'compute') compute?.appendDraft(text);
+    else {
+      switchTab('chat');
+      controller.appendDraft(text);
+      composer.textarea.focus?.();
+    }
   }, true);
   listen(root, 'click', (event) => {
     if (event.target?.closest?.('.ex-retry-wrap')) return;
@@ -623,15 +663,17 @@ export function mountExplainerView({
     if (noticeTimer) (win ?? globalThis).clearTimeout(noticeTimer);
     kb?.dispose();
     compute?.dispose();
+    computeController?.close();
     root.remove?.();
   }
 
   return {
     get disposed() { return disposed; },
     get tab() { return tab; },
+    get computeController() { return computeController; },
     root,
     elements: {
-      header, chatTab, computeTab, kbTab, cfgBtn, cfgSlot, searchInput: searchIn, stream: stream.flow, inner: stream.inner, jumpBtn,
+      header, chatTab, computeTab, kbTab, libraryBtn, cfgBtn, cfgSlot, searchInput: searchIn, stream: stream.flow, inner: stream.inner, jumpBtn,
       statusDock: dock, stopBtn, warnBar, composer: composer.element, promptInput: composer.textarea, startBtn: composer.sendBtn,
       computePane, kbPane, toast,
     },
@@ -670,7 +712,7 @@ export function mountExplainer({
   const scroller = createExplainScroller({
     requestFrame: typeof win?.requestAnimationFrame === 'function' ? (fn) => win.requestAnimationFrame(fn) : undefined,
   });
-  view = mountExplainerView({ container, controller, scroller, markdownDom, api, document: doc, window: win, onRequestVisible });
+  view = mountExplainerView({ container, controller, scroller, markdownDom, api, document: doc, window: win, onRequestVisible, watchFactory, socketFactory, onAuthExpired });
   let activated = false;
   return {
     view,

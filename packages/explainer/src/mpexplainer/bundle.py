@@ -32,6 +32,7 @@ from mpexplainer.composition import (
     ROUTE_ALIASES,
     ReleaseLeaseFactory,
     build_runtime,
+    compute_system_prompt_for,
     default_release_lease_factory,
     ensure_hook_key,
     load_ui_config,
@@ -376,6 +377,8 @@ class ExplainerBundle(ExplainTurnsMixin):
         owns_engine: bool = True,
         runtime_config: ExplainRuntimeConfig | None = None,
         runtime: ClaudeExplainRuntime | None = None,
+        compute_runtime: ClaudeExplainRuntime | None = None,
+        compute_runtime_factory: Callable[[], ClaudeExplainRuntime] | None = None,
         turn_runner: TurnRunner | None = None,
         knowledge_vault: Any | None = None,
         asset_root: Path | None = None,
@@ -422,6 +425,8 @@ class ExplainerBundle(ExplainTurnsMixin):
         self._owns_engine = owns_engine
         self._runtime_config = runtime_config.model_copy(deep=True) if runtime_config is not None else None
         self._runtime = runtime
+        self._compute_runtime = compute_runtime
+        self._compute_runtime_factory = compute_runtime_factory
         self._turn_runner = turn_runner
         self._knowledge_vault = knowledge_vault
         self._asset_root = asset_root
@@ -441,6 +446,7 @@ class ExplainerBundle(ExplainTurnsMixin):
         self._runtime_state: dict[str, dict[str, Any]] = {}
         self._attest_tickets: dict[str, tuple[HandoffTicket, float]] = {}
         self._runtime_session_key: tuple[str, str] | None = None
+        self._compute_session_key: tuple[str, str] | None = None
         self._eid_locks: dict[str, asyncio.Lock] = {}
         self._active_attempt_by_eid: dict[str, str] = {}
         self._ws_keepalive_s = 25.0
@@ -450,7 +456,9 @@ class ExplainerBundle(ExplainTurnsMixin):
             updates = runtime_updates_from_ui(self._ui_config)
             if self._runtime is not None:
                 self._runtime.update_config(updates)
-            elif self._runtime_config is not None:
+            if self._compute_runtime is not None:
+                self._compute_runtime.update_config(updates)
+            if self._runtime is None and self._runtime_config is not None:
                 self._runtime_config = self._runtime_config.model_copy(update=updates)
 
     @classmethod
@@ -463,6 +471,8 @@ class ExplainerBundle(ExplainTurnsMixin):
         lean_checker: LeanChecker | None = None,
         runtime_config: ExplainRuntimeConfig | None = None,
         runtime: ClaudeExplainRuntime | None = None,
+        compute_runtime: ClaudeExplainRuntime | None = None,
+        compute_runtime_factory: Callable[[], ClaudeExplainRuntime] | None = None,
         turn_runner: TurnRunner | None = None,
         knowledge_vault: Any | None = None,
         asset_root: Path | None = None,
@@ -582,6 +592,7 @@ class ExplainerBundle(ExplainTurnsMixin):
                     "vault_dir", "embed_url", "rerank_url", "embed_backend", "graphiti_url"
                 ) and v != ""}
         holder: list[ExplainerBundle] = []
+        compute_runtime_factory: Callable[[], ClaudeExplainRuntime] | None = None
         if runtime is None and turn_runner is None:
             tools_config = ExplainToolsConfig(
                 workspace_root=config.docs_root,
@@ -600,13 +611,30 @@ class ExplainerBundle(ExplainTurnsMixin):
             )
             runtime = build_runtime(
                 effective_settings, resolved_rt_cfg, tools_config=tools_config,
-                on_event=lambda ev: holder[0]._on_runtime_event(ev) if holder else None,
+                eid="main",
+                on_event=lambda ev: holder[0]._on_runtime_event(ev, eid="main") if holder else None,
                 broker=CredentialBroker(),
                 pin_root=config.state_dir / "explain-pinned",
                 icloud_materializer=icloud_materializer,
                 icloud_context_formatter=icloud_context_formatter,
                 release_lease_factory=lease_factory,
             )
+
+            def _build_compute_runtime() -> ClaudeExplainRuntime:
+                base_cfg = holder[0]._runtime.config if (holder and holder[0]._runtime is not None) else resolved_rt_cfg
+                return build_runtime(
+                    effective_settings, base_cfg.model_copy(deep=True), tools_config=tools_config,
+                    eid="compute",
+                    system_prompt=compute_system_prompt_for(effective_settings),
+                    on_event=lambda ev: holder[0]._on_runtime_event(ev, eid="compute") if holder else None,
+                    broker=CredentialBroker(),
+                    pin_root=config.state_dir / "explain-pinned",
+                    icloud_materializer=icloud_materializer,
+                    icloud_context_formatter=icloud_context_formatter,
+                    release_lease_factory=lease_factory,
+                )
+
+            compute_runtime_factory = _build_compute_runtime
         bundle = cls(
             ExplainerEngine(resolved_db),
             transcript_port=transcript_port,
@@ -615,6 +643,7 @@ class ExplainerBundle(ExplainTurnsMixin):
             owns_engine=True,
             runtime_config=resolved_rt_cfg,
             runtime=runtime,
+            compute_runtime_factory=compute_runtime_factory,
             turn_runner=turn_runner,
             knowledge_vault=knowledge_vault,
             asset_root=resolved_assets,
@@ -633,9 +662,13 @@ class ExplainerBundle(ExplainTurnsMixin):
         holder.append(bundle)
         return bundle
 
-    def _on_runtime_event(self, event: dict[str, Any]) -> None:
+    def _on_runtime_event(self, event: dict[str, Any], *, eid: str = "main") -> None:
         kind = str(event.get("type") or "")
         data = {k: v for k, v in event.items() if k != "type"}
+        event_eid = str(data.get("eid") or eid or "main").strip() or "main"
+        data["eid"] = event_eid
+        if kind == "explain_runtime_status" and isinstance(data.get("status"), dict):
+            data["status"] = {**data["status"], "eid": str(data["status"].get("eid") or event_eid)}
         peer_turn = str(event.get("turn_id") or "").startswith("peer-")
         if kind in ("explain_runtime_status", "explain_peer_reply_arrived", "explain_compact") or (
             kind == "explain_live_delta" and peer_turn
@@ -691,8 +724,53 @@ class ExplainerBundle(ExplainTurnsMixin):
 
     @property
     def runtime(self) -> ClaudeExplainRuntime | None:
-        """Return the attached ClaudeExplainRuntime instance, if any."""
+        """Return the attached main ClaudeExplainRuntime instance, if any."""
         return self._runtime
+
+    @property
+    def compute_runtime(self) -> ClaudeExplainRuntime | None:
+        """Return the lazily created dedicated compute ClaudeExplainRuntime, if instantiated."""
+        return self._compute_runtime
+
+    def _uses_compute_runtime(self, eid: str) -> bool:
+        return eid == "compute" and (
+            self._compute_runtime is not None or self._compute_runtime_factory is not None
+        )
+
+    def _runtime_for(self, eid: str, *, create: bool = False) -> ClaudeExplainRuntime | None:
+        if eid == "compute":
+            if self._compute_runtime is not None:
+                return self._compute_runtime
+            if self._compute_runtime_factory is not None:
+                if not create:
+                    return None
+                rt = self._compute_runtime_factory()
+                updates = runtime_updates_from_ui(self._ui_config)
+                if self._runtime is not None:
+                    updates["idle_timeout_s"] = self._runtime.config.idle_timeout_s
+                elif self._runtime_config is not None:
+                    updates["idle_timeout_s"] = self._runtime_config.idle_timeout_s
+                rt.update_config(updates)
+                self._compute_runtime = rt
+                return rt
+        return self._runtime
+
+    def _all_runtimes(self) -> list[ClaudeExplainRuntime]:
+        runtimes: list[ClaudeExplainRuntime] = []
+        if self._runtime is not None:
+            runtimes.append(self._runtime)
+        if self._compute_runtime is not None and self._compute_runtime is not self._runtime:
+            runtimes.append(self._compute_runtime)
+        return runtimes
+
+    def _get_session_key(self, eid: str) -> tuple[str, str] | None:
+        return self._compute_session_key if self._uses_compute_runtime(eid) else self._runtime_session_key
+
+    def _set_session_key(self, eid: str, value: tuple[str, str] | None) -> None:
+        if self._uses_compute_runtime(eid):
+            self._compute_session_key = value
+        else:
+            self._runtime_session_key = value
 
     def register_note_draft(
         self,
@@ -877,9 +955,9 @@ class ExplainerBundle(ExplainTurnsMixin):
     def _claim_runtime_session(self, eid: str) -> tuple[bool, str | None]:
         """Rotate the live CLI session whenever the eid or its exclusion/deletion revision changed."""
         key = (eid, self._context_revision(eid))
-        if self._runtime_session_key == key:
+        if self._get_session_key(eid) == key:
             return False, None
-        self._runtime_session_key = key
+        self._set_session_key(eid, key)
         return True, uuid4().hex
 
     def _prune_attest_tickets(self, now: float) -> None:
@@ -1178,12 +1256,14 @@ class ExplainerBundle(ExplainTurnsMixin):
                                             event=None,
                                             data=json.dumps({"type": "explain_job", **j_snap}, ensure_ascii=False),
                                         )))
-                            if bundle._runtime is not None:
+                            for rt in bundle._all_runtimes():
+                                snap = rt.status_snapshot()
                                 self.write(SseFramer.encode(SseEvent(
                                     event=None,
                                     data=json.dumps({
                                         "type": "explain_runtime_status",
-                                        "status": bundle._runtime.status_snapshot(),
+                                        "eid": snap.get("eid", "main"),
+                                        "status": snap,
                                     }, ensure_ascii=False),
                                 )))
                         await self.flush()
@@ -1293,12 +1373,14 @@ class ExplainerBundle(ExplainTurnsMixin):
                 if bundle._ui_config_file is not None:
                     await self._run(save_ui_config, bundle._ui_config_file, ui)
                 bundle._ui_config = ui
-                if bundle._runtime is not None:
-                    if alias is not None and bundle._runtime.is_running():
-                        await bundle._runtime.set_model(validated.model_alias)
-                    if effort is not None and bundle._runtime.is_running():
-                        await bundle._runtime.apply_flag_settings({"effortLevel": validated.effort})
-                    bundle._runtime.update_config(rt_updates)
+                runtimes = bundle._all_runtimes()
+                if runtimes:
+                    for rt in runtimes:
+                        if alias is not None and rt.is_running():
+                            await rt.set_model(validated.model_alias)
+                        if effort is not None and rt.is_running():
+                            await rt.apply_flag_settings({"effortLevel": validated.effort})
+                        rt.update_config(rt_updates)
                 else:
                     bundle._runtime_config = validated
                 if "knowledge_mcp" in updates:
@@ -1322,9 +1404,10 @@ class ExplainerBundle(ExplainTurnsMixin):
                 events_snap = json.loads(json.dumps(bundle._sessions.get(eid, [])))
                 excluded_snap = set(bundle._excluded_turns.get(eid, set()))
                 deleted_snap = set(bundle._deleted_turns.get(eid, set()))
+                rt_obj = bundle._runtime_for(eid, create=False)
                 rt_snap = (
-                    bundle._runtime.status_snapshot()
-                    if bundle._runtime is not None
+                    {**rt_obj.status_snapshot(), "eid": eid}
+                    if rt_obj is not None
                     else {
                         "eid": eid,
                         "running": False,
@@ -1603,7 +1686,8 @@ class ExplainerBundle(ExplainTurnsMixin):
                 if not tid:
                     raise web.HTTPError(400)
                 eid = req.eid.strip() or "main"
-                if (bundle._runtime is not None and bundle._runtime.is_busy()) or any(
+                rt_obj = bundle._runtime_for(eid, create=False)
+                if (rt_obj is not None and rt_obj.is_busy()) or any(
                     entry[1] == eid for entry in bundle._running.values()
                 ):
                     self.set_status(409)
@@ -1887,7 +1971,11 @@ class ExplainerBundle(ExplainTurnsMixin):
                     raise web.HTTPError(400) from None
                 if not req.task_id.strip():
                     raise web.HTTPError(400)
-                stopped = await bundle._runtime.stop_task(req.task_id) if bundle._runtime is not None else False
+                stopped = False
+                for rt in bundle._all_runtimes():
+                    if await rt.stop_task(req.task_id):
+                        stopped = True
+                        break
                 self.write({"ok": stopped, "task_id": req.task_id.strip()})
 
         class _LoopbackControlHandler(context.base_handler):
@@ -1918,12 +2006,20 @@ class ExplainerBundle(ExplainTurnsMixin):
                             raise web.HTTPError(400)
                         wait_seconds = min(float(raw_wait), 120.0)
                 self.set_header("Cache-Control", "no-store")
-                if bundle._runtime is None:
+                runtimes = bundle._all_runtimes()
+                if not runtimes:
                     self.write({"ok": True, "recycled_count": 0, "runtimes": [], "recycled": False})
                     return
-                res = await bundle._runtime.recycle(wait_seconds=wait_seconds)
-                recycled = bool(res.get("recycled"))
-                self.write({"ok": True, "recycled_count": int(recycled), "runtimes": [res], **res})
+                results = [await rt.recycle(wait_seconds=wait_seconds) for rt in runtimes]
+                recycled_count = sum(1 for item in results if item.get("recycled"))
+                primary = results[0]
+                self.write({
+                    "ok": True,
+                    "recycled_count": recycled_count,
+                    "runtimes": results,
+                    **primary,
+                    "recycled": recycled_count > 0,
+                })
 
         class _HandoffAttestHandler(_LoopbackControlHandler):
             async def post(self) -> None:
@@ -2470,10 +2566,12 @@ class ExplainerBundle(ExplainTurnsMixin):
                             for job in jobs:
                                 j_snap = bundle._enrich_job(job)
                                 await self.write_message(json.dumps({"type": "explain_job", **j_snap}, ensure_ascii=False))
-                            if bundle._runtime is not None:
+                            for rt in bundle._all_runtimes():
+                                snap = rt.status_snapshot()
                                 await self.write_message(json.dumps({
                                     "type": "explain_runtime_status",
-                                    "status": bundle._runtime.status_snapshot(),
+                                    "eid": snap.get("eid", "main"),
+                                    "status": snap,
                                 }, ensure_ascii=False))
                 except (StopAsyncIteration, asyncio.CancelledError, websocket.WebSocketClosedError):
                     return
@@ -2529,8 +2627,8 @@ class ExplainerBundle(ExplainTurnsMixin):
             if not task.done():
                 task.cancel()
         self._bg_tasks.clear()
-        if self._runtime is not None:
-            self._runtime.close_sync()
+        for rt in self._all_runtimes():
+            rt.close_sync()
         if self._owns_snippet and self._snippet is not None and hasattr(self._snippet, "close"):
             self._snippet.close()
         if self._asset_fd is not None:

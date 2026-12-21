@@ -357,7 +357,7 @@ test('push fallback stays visible and click dispatch carries passive intent on b
 test('vendor manifest records every audited digest, replayable IME patch, and WebGL removal gate', () => {
   const { schemaVersion, assets } = JSON.parse(readFileSync(new URL('../vendor/manifest.json', import.meta.url), 'utf8'));
   assert.equal(schemaVersion, 1);
-  assert.equal(Object.keys(assets).length, 47);
+  assert.equal(Object.keys(assets).length, 49);
   for (const asset of Object.values(assets)) {
     assert.match(asset.sha256, /^[0-9a-f]{64}$/);
     assert.ok(Number.isSafeInteger(asset.bytes) && asset.bytes > 0);
@@ -378,8 +378,10 @@ test('vendor manifest records every audited digest, replayable IME patch, and We
   assert.equal(webgl.version, '0.20.0-beta.300');
   assert.equal(webgl.upstream.pullRequest, 5883);
   assert.match(webgl.removeWhen.device, /actual atlas merges/);
-  assert.deepEqual(['pdf.mjs', 'markdown-it.min.js', 'katex.min.js', 'mermaid.min.js', 'unified-latex.min.js', 'mathsplit.min.js']
-    .map((name) => assets[name].version), ['4.10.38', '15.0.2', '0.18.1', '12.3.0', '1.8.4', '0.18.1']);
+  assert.deepEqual(['pdf.mjs', 'markdown-it.min.js', 'katex.min.js', 'mermaid.min.js', 'unified-latex.min.js', 'mathsplit.min.js', 'mathlive.min.mjs']
+    .map((name) => assets[name].version), ['4.10.38', '15.0.2', '0.18.1', '12.3.0', '1.8.4', '0.18.1', '0.111.4']);
+  assert.equal(assets['mathlive.min.mjs'].sha256, 'd2baa5ce0b8b6f75f3dc337085d5fbe0e376671768e982134ceb52fde760aa60');
+  assert.equal(assets['mathlive.LICENSE'].sha256, '3caebd18611959ca725ab976a004d408017eb1d7093d6c9b9b09c5a4790eaff8');
   for (const key of [
     'terminal-fonts.css',
     'fonts/SarasaTermSC.LICENSE',

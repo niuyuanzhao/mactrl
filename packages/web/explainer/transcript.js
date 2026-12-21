@@ -1,6 +1,7 @@
 // Native Claude Code transcript-turn renderer (shared between live stream blocks, stored assistant
 // blocks, expanded source conversation context and inline subagent trees) plus Lean 4 check blocks.
 import { T } from './strings.js';
+import { renderComputePod, tryParseComputeToolResult } from './compute-pods.js';
 import { explainRoutes, firstLine, normalizeNativeBlocks, resultDetail, stripAnsi } from './wire.js';
 
 const LEAN_FENCE_RE = /```lean4?\s*\n([\s\S]*?)```/g;
@@ -26,7 +27,9 @@ export function mountLazyDetails(details, buildFn) {
   details.addEventListener('toggle', ensure);
 }
 
-export function createTranscriptRenderer({ api, kit, md, onImage, onNotice, onEventPatched }) {
+export function createTranscriptRenderer({ api, kit, md, onImage, onNotice, onEventPatched, compute = {} }) {
+  const computeCalls = new Map();
+  const pod = (result, extra) => renderComputePod({ kit, md, onImage, ...compute, ...extra, result });
   const sourceCache = new Map();
   const subagentCache = new Map();
 
@@ -122,12 +125,28 @@ export function createTranscriptRenderer({ api, kit, md, onImage, onNotice, onEv
 
   function renderBlock(block, sid) {
     if (block?.type === 'text' && block.text) {
-      const row = kit.el('div', 'cc-body');
-      row.appendChild(kit.el('span', 'cc-dot', '⏺'));
-      const body = kit.el('div', 'ex-md');
-      md.render(body, block.text);
-      row.appendChild(body);
-      return [row];
+      const nodes = [];
+      const renderText = (text) => {
+        if (!text.trim()) return;
+        const row = kit.el('div', 'cc-body');
+        row.appendChild(kit.el('span', 'cc-dot', '⏺'));
+        const body = kit.el('div', 'ex-md');
+        md.render(body, text);
+        row.appendChild(body);
+        nodes.push(row);
+      };
+      const fence = /^ {0,3}```compute-graph[ \t]*\r?\n([\s\S]*?)\r?\n {0,3}```[ \t]*$/gm;
+      let offset = 0;
+      for (const match of block.text.matchAll(fence)) {
+        let graph;
+        try { graph = JSON.parse(match[1]); } catch { continue; }
+        if (!Array.isArray(graph?.curves)) continue;
+        renderText(block.text.slice(offset, match.index));
+        nodes.push(pod({ kind: 'graph', graph }));
+        offset = match.index + match[0].length;
+      }
+      renderText(block.text.slice(offset));
+      return nodes;
     }
     if (block?.type === 'thinking' && block.text) {
       const det = kit.el('details', 'cc-step-d');
@@ -143,6 +162,10 @@ export function createTranscriptRenderer({ api, kit, md, onImage, onNotice, onEv
     if (block?.type === 'tool_use') {
       const input = block.input && typeof block.input === 'object' ? block.input : {};
       const name = block.name || 'tool';
+      if (String(name).startsWith('mcp__compute__') && block.id) {
+        computeCalls.set(block.id, { name, input });
+        if (computeCalls.size > 1000) computeCalls.delete(computeCalls.keys().next().value);
+      }
       const row = kit.el('div', 'cc-tool');
       row.appendChild(kit.el('span', `cc-dot${block.result?.is_error ? ' bad' : ''}`, '⏺'));
       const call = kit.el('span', 'cc-call');
@@ -155,12 +178,17 @@ export function createTranscriptRenderer({ api, kit, md, onImage, onNotice, onEv
         det.appendChild(renderEditDiff(input.old_string, input.new_string));
         nodes.push(det);
       } else if (block.result) {
-        nodes.push(renderToolResult(block.result));
+        const result = tryParseComputeToolResult(name, block.result);
+        nodes.push(result ? pod(result, { input, tool: name.split('__').at(-1) }) : renderToolResult(block.result));
       }
       if (block.subagent?.agent_id) nodes.push(renderSubagent(sid, block.subagent));
       return nodes;
     }
-    if (block?.type === 'tool_result') return [renderToolResult(block)];
+    if (block?.type === 'tool_result') {
+      const call = computeCalls.get(block.tool_use_id) || { name: block.name || block.tool_name, input: block.input };
+      const result = tryParseComputeToolResult(call.name, block);
+      return [result ? pod(result, { input: call.input, tool: call.name.split('__').at(-1) }) : renderToolResult(block)];
+    }
     if (block?.type === 'subagent_ref' && block.agent_id) return [renderSubagent(sid, block)];
     return [];
   }

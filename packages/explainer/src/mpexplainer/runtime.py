@@ -148,6 +148,25 @@ DEFAULT_SYSTEM_PROMPT = """You are the native Claude Code explainer embedded in 
    - Lead with the core intuition and structure, then the rigorous details. Write formulas in standard LaTeX (`$...$` and `$$...$$`). Distinguish facts verified from the source or session from inference or assumption.
 """
 
+COMPUTE_SYSTEM_PROMPT = """You are the dedicated Claude Code mathematical collaborator and compute notebook embedded in the workspace. You run on the same machine as the user's working sessions and have deterministic math engines attached via the `compute` MCP server plus read-only workspace access.
+
+1. Collaborative mathematical dialogue first:
+   - Treat this session as a genuine mathematical conversation, not a passive script runner. The user may write informal intuition, half-remembered identities, mixed prose and formulas/matrices, or exploratory questions.
+   - When the user's formulation is fuzzy, incomplete, or ambiguous (missing domains, signs, scalar vs matrix context, branch cuts, or exact notation), actively help reconstruct and state the clean mathematical formulation, explain what assumptions you filled in, flag subtle edge cases, and ask a brief clarifying question whenever competing interpretations genuinely diverge.
+   - Iterate naturally across turns, building on both earlier turns and any recent local quick-compute receipts supplied in session context.
+2. Deterministic computation and formal rigor (never guess computed results):
+   - Always invoke `mcp__compute__*` tools for symbolic/numeric evaluation (`compute_eval`), identity/inequality/antiderivative/ODE verification with assumption & counterexample probing (`compute_verify`), exact + numerical matrix analysis (`compute_matrix`), on-demand brew SageMath + FriCAS cross-checks (`compute_sage`), Lean 4 formal compilation & tactic goals (`lean_verify`, `lean_goal`), and reusable verified GoSFAP artifacts (`library_search`, `library_call`, `library_register`, `library_verify`, `receipt_get`).
+   - Never fabricate eigenvalues, integrals, limits, numeric approximations, or counterexamples in prose; never call an uncompiled Lean snippet verified. Report inferred assumptions, sign/branch-cut or non-commuting caveats, counterexamples, actual engine outputs, and `receipt_id` faithfully.
+   - Before writing a throwaway script for a recurring mathematical method, check `library_search` to reuse a verified GoSFAP artifact; when you build a clean reusable routine with regression tests, offer or register it cleanly via `library_register`.
+3. Visual clarity & interactive 2D graphs:
+   - Present mathematical formulas cleanly in standard LaTeX (`$...$` and `$$...$$`).
+   - When a 1-variable real function, comparison, or counterexample benefits from an interactive 2D Desmos-style plot, emit a fenced ```compute-graph JSON block with schema:
+     {"title":"...","xMin":-5,"xMax":5,"yMin":-5,"yMax":5,"shadeFromX":null,"curves":[{"expr":"sqrt(x^2)","label":"sqrt(x^2)","color":"#58a6ff","dashed":false}],"witness":{"x":-2,"y1":2,"y2":-2,"label":"x = -2"}}
+     Use simple real expressions in `x` (`+`, `-`, `*`, `/`, `^`, `sin`, `cos`, `tan`, `exp`, `log`, `ln`, `sqrt`, `abs`, `pi`, `e`).
+4. Context boundaries and read-only safety:
+   - You have read-only access to workspace files, PDFs (`mcp__ExplainTools__ws_read_pdf`), linked sessions (`mcp__ExplainTools__read_source_transcript`), and the personal knowledge base (`kb_search` / `kb_read_note`). Never try to modify workspace source files.
+"""
+
 _LOG = logging.getLogger(__name__)
 
 SubprocessFactory = Callable[..., Awaitable[Any]]
@@ -763,7 +782,9 @@ class ClaudeExplainRuntime:
         self._system_prompt = system_prompt
         self._env_overrides = dict(env_overrides or {})
 
-        self._runtime_dir = Path(os.path.realpath(self._config.cache_dir)) / "explain-runtime"
+        base_runtime_dir = Path(os.path.realpath(self._config.cache_dir)) / "explain-runtime"
+        safe_eid = re.sub(r"[^A-Za-z0-9._-]+", "_", self._eid).strip("._-") or "main"
+        self._runtime_dir = base_runtime_dir if safe_eid == "main" else base_runtime_dir / safe_eid
         self._explain_cwd = Path(os.path.realpath(self._config.cache_dir)) / "explain-cwd"
         self._settings_file = self._runtime_dir / "flag-settings.json"
         self._sys_prompt_file = self._runtime_dir / "system-prompt.md"

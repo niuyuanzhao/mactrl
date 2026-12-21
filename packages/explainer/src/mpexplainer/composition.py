@@ -14,7 +14,8 @@ import uuid
 from mpcore.credentials import CredentialBroker
 from mpcore.fs import write_file_locked
 from mpexplainer.runtime import (
-    DEFAULT_SYSTEM_PROMPT, ClaudeExplainRuntime, ExplainRuntimeConfig, IcloudContextFormatter, IcloudMaterializer,
+    COMPUTE_SYSTEM_PROMPT, DEFAULT_SYSTEM_PROMPT, ClaudeExplainRuntime, ExplainRuntimeConfig,
+    IcloudContextFormatter, IcloudMaterializer,
 )
 from mpexplainer.settings import (
     EXPLAIN_TOOLS_SERVER_NAME, NATIVE_EFFORT_LEVELS, NATIVE_MODEL_ALIASES, ExplainerSettings,
@@ -124,6 +125,14 @@ def system_prompt_for(settings: ExplainerSettings) -> str:
     return prompt
 
 
+def compute_system_prompt_for(settings: ExplainerSettings) -> str:
+    """Return the dedicated compute notebook system prompt with the optional reply-language rule."""
+    prompt = COMPUTE_SYSTEM_PROMPT
+    if settings.reply_language.strip():
+        prompt += f"\n4. Reply in {settings.reply_language.strip()} unless the user writes in another language.\n"
+    return prompt
+
+
 def _package_roots() -> list[str]:
     import mpcompute
     import mpcore
@@ -217,6 +226,8 @@ def build_runtime(
     *,
     tools_config: ExplainToolsConfig | None,
     on_event: EventCallback | None,
+    eid: str = "main",
+    system_prompt: str | None = None,
     broker: CredentialBroker | None = None,
     pin_root: Path | None = None,
     icloud_materializer: IcloudMaterializer | None = None,
@@ -243,9 +254,10 @@ def build_runtime(
         )
     return ClaudeExplainRuntime(
         runtime_config,
+        eid=eid,
         on_event=on_event,
         mcp_servers=mcp_servers,
-        system_prompt=system_prompt_for(settings),
+        system_prompt=system_prompt if system_prompt is not None else system_prompt_for(settings),
         env_overrides=settings.env,
         secret_env=settings.secret_env,
         broker=broker,

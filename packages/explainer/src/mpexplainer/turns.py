@@ -403,19 +403,21 @@ class ExplainTurnsMixin:
         parts.append(f"Question: {req.question}")
         return "\n\n".join(parts)
 
-    async def _align_runtime_model(self, model_alias: str, effort: str) -> None:
-        runtime = self._runtime
-        if runtime is None:
+    async def _align_runtime_model(
+        self, model_alias: str, effort: str, *, runtime: Any | None = None,
+    ) -> None:
+        rt = runtime if runtime is not None else self._runtime
+        if rt is None:
             return
-        current = runtime.config
+        current = rt.config
         if current.model_alias != model_alias:
-            if runtime.is_running():
-                await runtime.set_model(model_alias)
-            runtime.update_config({"model_alias": model_alias})
+            if rt.is_running():
+                await rt.set_model(model_alias)
+            rt.update_config({"model_alias": model_alias})
         if current.effort != effort:
-            if runtime.is_running():
-                await runtime.apply_flag_settings({"effortLevel": effort})
-            runtime.update_config({"effort": effort})
+            if rt.is_running():
+                await rt.apply_flag_settings({"effortLevel": effort})
+            rt.update_config({"effort": effort})
 
     async def _settle_proposals(self, eid: str, turn_id: str, *, keep: bool) -> None:
         """Read queued proposals off the loop, then stage them as draft cards on the loop."""
@@ -483,7 +485,8 @@ class ExplainTurnsMixin:
         """Choose live reuse, native resume/fork, JSONL materialization, or fresh session."""
         rev = self._context_revision(eid)
         rt_state = self._runtime_state.get(eid) or {}
-        live_sid = self._runtime.session_id if (self._runtime is not None and self._runtime.is_running()) else ""
+        rt_obj = self._runtime_for(eid, create=False)
+        live_sid = rt_obj.session_id if (rt_obj is not None and rt_obj.is_running()) else ""
         cur_sid = live_sid or str(rt_state.get("active_session_id") or "")
         sess_root = self._sess_root_path()
         explain_cwd = self._explain_cwd_real()
@@ -515,7 +518,7 @@ class ExplainTurnsMixin:
         base_context_turns = list(ctx_plan.get("context_turns") or [])
 
         if kind == "retry":
-            self._runtime_session_key = None
+            self._set_session_key(eid, None)
             attempts = event_record.get("attempts") or []
             prior_attempts = [a for a in attempts if a.get("status") != "running"]
             if ctx_plan.get("can_native_fork") and origin_sid and anchor_uuid:
@@ -559,8 +562,8 @@ class ExplainTurnsMixin:
         # Ask path:
         # 1) Live session reuse when eid & context revision unchanged and live process is running.
         live_reuse = (
-            self._runtime_session_key == (eid, rev)
-            and (self._runtime is None or self._runtime.is_running())
+            self._get_session_key(eid) == (eid, rev)
+            and (rt_obj is None or rt_obj.is_running())
             and not bool(rt_state.get("context_dirty"))
         )
         if live_reuse:
@@ -577,7 +580,7 @@ class ExplainTurnsMixin:
 
         # 2) On-disk native session resume or materialized derived session (e.g. after restart or exclusion).
         if ctx_plan.get("resume") and origin_sid:
-            self._runtime_session_key = (eid, rev)
+            self._set_session_key(eid, (eid, rev))
             return {
                 "force_restart": bool(ctx_plan.get("materialized")) or (bool(live_sid) and live_sid != origin_sid),
                 "session_id": origin_sid,
@@ -682,6 +685,7 @@ class ExplainTurnsMixin:
                 })
 
             self._active_attempt_by_eid[eid] = job.attempt_id
+            active_runtime: Any | None = None
             try:
                 if self._turn_runner is not None:
                     res = await self._turn_runner(
@@ -698,10 +702,13 @@ class ExplainTurnsMixin:
                             "on_delta": on_delta,
                         },
                     )
-                elif self._runtime is not None:
-                    await self._align_runtime_model(model_alias, effort)
+                else:
+                    active_runtime = self._runtime_for(eid, create=True)
+                    if active_runtime is None:
+                        raise RuntimeError("explainer_runtime_unavailable")
+                    await self._align_runtime_model(model_alias, effort, runtime=active_runtime)
                     peers = await asyncio.to_thread(self._peer_targets, allowed_sids, event_record)
-                    res = await self._runtime.run_turn(
+                    res = await active_runtime.run_turn(
                         resolved_prompt,
                         turn_id=turn_id,
                         session_id=plan["session_id"],
@@ -715,16 +722,14 @@ class ExplainTurnsMixin:
                         on_delta=on_delta,
                         timeout=timeout,
                     )
-                else:
-                    raise RuntimeError("explainer_runtime_unavailable")
             except asyncio.CancelledError:
-                self._runtime_session_key = None
+                self._set_session_key(eid, None)
                 self._mark_runtime_dirty(eid)
                 await asyncio.to_thread(engine.cancel_job, job.attempt_id, job.generation)
                 await self._settle_proposals(eid, turn_id, keep=False)
                 raise
             except Exception as exc:
-                self._runtime_session_key = None
+                self._set_session_key(eid, None)
                 self._mark_runtime_dirty(eid)
                 res = {"ok": False, "error": f"{type(exc).__name__}: {exc}", "result": "", "blocks": []}
             finally:
@@ -749,7 +754,7 @@ class ExplainTurnsMixin:
                     current = await asyncio.to_thread(engine.get_turn_state, turn_id)
                     if current is not None and current.attempt_id != job.attempt_id:
                         await asyncio.to_thread(engine.switch_attempt, turn_id, job.attempt_id, expected_rev=current.rev)
-                sid_out = str(res.get("session_id") or (self._runtime.session_id if self._runtime is not None else ""))
+                sid_out = str(res.get("session_id") or (active_runtime.session_id if active_runtime is not None else ""))
                 new_ctx_turns = [*active_context_turns, [turn_id, job.attempt_id]]
                 self._runtime_state[eid] = {
                     "active_session_id": sid_out,
@@ -757,12 +762,12 @@ class ExplainTurnsMixin:
                     "context_dirty": False,
                     "updated_at": time.time(),
                 }
-                self._runtime_session_key = (eid, self._context_revision(eid))
+                self._set_session_key(eid, (eid, self._context_revision(eid)))
                 await self._settle_proposals(eid, turn_id, keep=True)
                 self._post_turn_memory(eid, turn_id, str(event_record.get("question") or ""), answer)
                 status = "completed"
             else:
-                self._runtime_session_key = None
+                self._set_session_key(eid, None)
                 self._mark_runtime_dirty(eid)
                 if canceled:
                     finished = await asyncio.to_thread(engine.cancel_job, job.attempt_id, job.generation)
@@ -837,7 +842,7 @@ class ExplainTurnsMixin:
             await asyncio.to_thread(self._engine.fail_job, job.attempt_id, job.generation)
             record.update({"status": "failed", "error": error[:500]})
             self._close_attempt(record, job.attempt_id, payload, "failed", error)
-            self._runtime_session_key = None
+            self._set_session_key(eid, None)
             self._mark_runtime_dirty(eid)
         await self._settle_proposals(eid, turn_id, keep=ok)
         await asyncio.to_thread(self._write_state_bytes, self._state_payload_bytes())
@@ -886,7 +891,7 @@ class ExplainTurnsMixin:
         task, eid, _generation = entry
         self._cancel_requested.add(attempt_id)
         owns_runtime = self._active_attempt_by_eid.get(eid) == attempt_id
-        runtime = self._runtime
+        runtime = self._runtime_for(eid, create=False)
         if owns_runtime and runtime is not None and runtime.is_busy():
             try:
                 if await runtime.interrupt():

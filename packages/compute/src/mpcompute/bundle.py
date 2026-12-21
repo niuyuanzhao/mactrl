@@ -61,6 +61,16 @@ class _Inspect(_Body):
     assumptions: list[Assumption] = Field(default_factory=list)
 
 
+class _Quick(_Body):
+    latex: str = ""
+    ascii: str = ""
+    expr: str = ""
+    mode: str = "auto"
+    assumptions: list[Assumption] = Field(default_factory=list)
+    variable: str = ""
+    timeout_s: _TIMEOUT = 20.0
+
+
 class _Eval(_Body):
     code: str
     inputs: dict[str, Any] | None = None
@@ -141,14 +151,24 @@ def _read_output(root: Path, filename: str) -> bytes:
     return data
 
 
-def _eval_result(service: ComputeService, **kwargs: Any) -> dict[str, Any]:
-    result = service.evaluate(**kwargs).model_dump(mode="json")
-    result["artifact_urls"] = [
+def _with_artifact_urls(service: ComputeService, result: ComputeResult, *, always: bool = False) -> dict[str, Any]:
+    payload = result.model_dump(mode="json")
+    urls = [
         _OUTPUT_URL + path.name
-        for item in result["artifacts"]
+        for item in payload["artifacts"]
         if (path := Path(item)).parent == service.outputs_dir and _FILENAME.fullmatch(path.name)
     ]
-    return result
+    if always or urls:
+        payload["artifact_urls"] = urls
+    return payload
+
+
+def _eval_result(service: ComputeService, **kwargs: Any) -> dict[str, Any]:
+    return _with_artifact_urls(service, service.evaluate(**kwargs), always=True)
+
+
+def _library_call_result(service: ComputeService, **kwargs: Any) -> dict[str, Any]:
+    return _with_artifact_urls(service, service.library_call(**kwargs), always=False)
 
 
 def _register(service: ComputeService, **kwargs: Any) -> dict[str, Any]:
@@ -406,11 +426,12 @@ class ComputeBundle:
 
         library_actions = {
             "register": (_Register, lambda **kwargs: _register(service, **kwargs)),
-            "call": (_LibraryCall, service.library_call),
+            "call": (_LibraryCall, lambda **kwargs: _library_call_result(service, **kwargs)),
             "verify": (_LibraryVerify, service.library_verify),
         }
         posts = (
             ("inspect", _Inspect, service.inspect),
+            ("quick", _Quick, service.quick_compute),
             ("eval", _Eval, lambda **kwargs: _eval_result(service, **kwargs)),
             ("verify", _Verify, service.verify_claim),
             ("matrix", _Matrix, service.analyze_matrix),

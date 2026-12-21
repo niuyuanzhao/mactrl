@@ -119,6 +119,8 @@ class ComputeResult(BaseModel):
     agreement: AgreementStatus = "single_engine"
     artifacts: list[str] = Field(default_factory=list)
     receipt_id: str = ""
+    matrix_summary: dict[str, Any] | None = None
+    graph: dict[str, Any] | None = None
 
 
 class ArtifactCase(BaseModel):

@@ -1,16 +1,15 @@
-// Compute pane: parse input for display/routing only; all computation and audit stay on the server.
+// Compute notebook: hybrid composer, unified calculation tape, and executable artifact drawer.
 import { T } from './strings.js';
-import { computeRoutes, resultDetail } from './wire.js';
+import { explainerIcons } from './dom.js';
+import { computeRoutes, explainRoutes, explainAssetUrl, resultDetail } from './wire.js';
+import { createComposer } from './composer.js';
+import { createContextPicker } from './context-picker.js';
+import { createTranscriptRenderer } from './transcript.js';
+import { renderComputePod, renderMath } from './compute-pods.js';
+import { compileSafeMathFn } from './graph-canvas.js';
+import { resolveStaticAssetUrl } from '../shared/render.js';
 
 const C = T.compute;
-const FORM_RELATIONS = ['==', '<=', '>=', '<', '>', 'antiderivative'];
-const DOMAINS = ['unknown', 'real', 'positive', 'nonnegative', 'integer', 'natural', 'complex',
-  'matrix', 'symmetric_matrix', 'invertible_matrix', 'matrix_complex', 'hermitian'];
-const DOMAIN_ALIAS = Object.freeze({ matrix_real: 'matrix', symmetric: 'symmetric_matrix', invertible: 'invertible_matrix' });
-const WIRE_DOMAIN = Object.freeze({ matrix: 'matrix_real', symmetric_matrix: 'symmetric', invertible_matrix: 'invertible' });
-const ARTIFACT_ENGINES = [['python', 'Python'], ['sage', 'SageMath'], ['lean', 'Lean 4']];
-const RUN_ENGINES = Object.freeze({ sympy: 'SymPy', scipy: 'SciPy', sage: 'SageMath', lean4: 'Lean 4', python: 'Python' });
-const MATRIX_PRESETS = [[C.matrixSymmetric, '2 1; 1 2'], [C.matrixSingular, '1 2; 2 4'], [C.matrix3, '2 1 0; 1 2 1; 0 1 2']];
 const asArray = (x) => Array.isArray(x) ? x : [];
 const display = (x) => typeof x === 'object' && x !== null ? JSON.stringify(x, null, 2) : String(x ?? '');
 const hasValue = (x) => x !== undefined && x !== null && x !== '';
@@ -127,745 +126,1053 @@ export function formatExplainHandoff(context = {}) {
   return chunks.join('\n\n');
 }
 
-export function mountComputePane({ api, kit, md, notify, copy, onImage, onSendToExplain, timers = globalThis }) {
-  const element = kit.el('section', 'cp');
-  element.setAttribute('data-role', 'compute-pane');
-  const bar = kit.el('div', 'cp-bar');
-  const modeRow = kit.el('div', 'cp-modes');
-  const status = kit.el('div', 'cp-status');
-  status.setAttribute('aria-label', C.statusLabel);
-  status.setAttribute('role', 'status');
-  const body = kit.el('div', 'cp-scroll');
-  const content = kit.el('div', 'cp-content');
-  body.appendChild(content);
-  bar.append(modeRow, status);
-  element.append(bar, body);
-  let disposed = false;
-  const activeRequests = new Map();
-  const listeners = [];
-  const panels = new Map();
-  let mode;
+export function composeComputeMessage(latex, prose) {
+  const tex = String(latex ?? '').trim(), question = String(prose ?? '').trim();
+  if (/^\/compact(?:\s|$)/.test(question)) return question;
+  if (!tex) return question;
+  const formula = /^\$\$$/m.test(tex) ? markdownLiteral(tex) : `$$\n${tex}\n$$`;
+  return `${formula}\n\n${question || C.formulaOnly}`;
+}
 
+const _BARE_LATEX_RE = /^\\(?:begin\{|int\b|sum\b|prod\b|lim\b|frac\b|dfrac\b|sqrt\b)/;
+
+export function parseMixedMathSpans(raw) {
+  const text = String(raw ?? '');
+  if (!text) return [];
+  const spans = [];
+  let cursor = 0, i = 0;
+  const pushText = (end) => {
+    if (end > cursor) spans.push({ type: 'text', value: text.slice(cursor, end), start: cursor, end });
+  };
+  while (i < text.length) {
+    if (text[i] === '\\' && text[i + 1] === '$') { i += 2; continue; }
+    if (text[i] === '$' && text[i + 1] === '$') {
+      let end = text.indexOf('$$', i + 2);
+      while (end > 0 && text[end - 1] === '\\') end = text.indexOf('$$', end + 2);
+      if (end > i + 2) {
+        const inner = text.slice(i + 2, end).trim();
+        if (inner) {
+          pushText(i);
+          spans.push({ type: 'math', value: inner, display: true, start: i, end: end + 2 });
+          cursor = i = end + 2;
+          continue;
+        }
+      }
+      i += 2;
+      continue;
+    }
+    if (text[i] === '$' && text[i + 1] && !/\s/.test(text[i + 1])) {
+      let j = i + 1, found = -1;
+      while (j < text.length) {
+        if (text[j] === '\\' && j + 1 < text.length) { j += 2; continue; }
+        if (text[j] === '\n' && text[j + 1] === '\n') break;
+        if (text[j] === '$') {
+          if (text[j + 1] !== '$' && !/\s/.test(text[j - 1]) && !/\d/.test(text[j + 1] || '')) found = j;
+          break;
+        }
+        j += 1;
+      }
+      if (found > i + 1) {
+        const inner = text.slice(i + 1, found).trim();
+        if (inner) {
+          pushText(i);
+          spans.push({ type: 'math', value: inner, display: false, start: i, end: found + 1 });
+          cursor = i = found + 1;
+          continue;
+        }
+      }
+    }
+    i += 1;
+  }
+  if (spans.length) {
+    pushText(text.length);
+    return spans;
+  }
+  const trimmed = text.trim();
+  if (trimmed && !/[\u4e00-\u9fff]/.test(trimmed) && _BARE_LATEX_RE.test(trimmed)) {
+    return [{ type: 'math', value: trimmed, display: true, start: 0, end: text.length, bare: true }];
+  }
+  return [{ type: 'text', value: text, start: 0, end: text.length }];
+}
+
+export function insertMathIntoDraft(draft, start, end, latex, { editSpan = null } = {}) {
+  const source = String(draft ?? ''), tex = String(latex ?? '').trim();
+  const safeStart = Math.max(0, Math.min(source.length, Number.isFinite(start) ? start : source.length));
+  const safeEnd = Math.max(safeStart, Math.min(source.length, Number.isFinite(end) ? end : safeStart));
+  if (!tex) return { value: source, cursor: safeStart };
+  if (editSpan && Number.isInteger(editSpan.start) && Number.isInteger(editSpan.end)
+    && editSpan.start >= 0 && editSpan.end <= source.length && editSpan.start <= editSpan.end) {
+    const isBlock = editSpan.display || /\\begin\{|\n/.test(tex);
+    const wrapped = editSpan.bare ? tex : isBlock ? `$$\n${tex}\n$$` : `$${tex}$`;
+    const value = source.slice(0, editSpan.start) + wrapped + source.slice(editSpan.end);
+    return { value, cursor: editSpan.start + wrapped.length };
+  }
+  const before = source.slice(0, safeStart), after = source.slice(safeEnd);
+  const isBlock = /\\begin\{|\\int\b|\\sum\b|\\prod\b|\n/.test(tex);
+  let inserted;
+  if (isBlock) {
+    const pre = before && !before.endsWith('\n') ? '\n' : '';
+    const post = after && !after.startsWith('\n') ? '\n' : '';
+    inserted = `${pre}$$\n${tex}\n$$${post}`;
+  } else {
+    const pre = before && !/[\s(\[{（【]$/.test(before) ? ' ' : '';
+    const post = after && !/^[\s)\]}）】,.，。！？;；:]/.test(after) ? ' ' : '';
+    inserted = `${pre}$${tex}$${post}`;
+  }
+  return { value: before + inserted + after, cursor: before.length + inserted.length };
+}
+
+function extractPureFormula(raw) {
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed || /^\/compact(?:\s|$)/.test(trimmed)) return '';
+  const spans = parseMixedMathSpans(trimmed);
+  const maths = spans.filter((s) => s.type === 'math');
+  const nonEmptyText = spans.some((s) => s.type === 'text' && s.value.trim());
+  if (maths.length === 1 && !nonEmptyText) return maths[0].value;
+  if (maths.length > 0) return '';
+  if (/[\u4e00-\u9fff]/.test(trimmed)) return '';
+  if (trimmed.includes('\n') && !trimmed.startsWith('\\begin{')) return '';
+  if (/^[0-9A-Za-z_\\()[\]{}+\-*/^=<>.,\s|!]+$/.test(trimmed) && /[0-9=+\-*/^\\<>]/.test(trimmed)) return trimmed;
+  return '';
+}
+
+function summarizeQuickRun(item) {
+  const res = item?.output;
+  if (!res || typeof res !== 'object') return '';
+  const input = typeof item.input === 'string' ? item.input : item.tex || item.prose || '';
+  const parts = [`[Local compute ${item.tool || 'quick'}]`, input && `input: ${input}`];
+  if (res.agreement) parts.push(`agreement: ${res.agreement}`);
+  if (res.exact_result || res.normalized) parts.push(`result: ${res.exact_result || res.normalized}`);
+  if (res.numeric_approx) parts.push(`numeric: ${res.numeric_approx}`);
+  const ce = asArray(res.counterexamples)[0];
+  if (ce?.assignment) parts.push(`counterexample: ${JSON.stringify(ce.assignment)}`);
+  if (res.receipt_id) parts.push(`receipt_id: ${res.receipt_id}`);
+  return parts.filter(Boolean).join(' | ');
+}
+
+function splitMessage(value) {
+  const text = String(value ?? '');
+  const formula = /^(\$\$|`{3,})\n([\s\S]*?)\n\1\n\n([\s\S]*)$/.exec(text);
+  return formula ? { math: formula[2], prose: formula[3] === C.formulaOnly ? '' : formula[3] } : { math: '', prose: text };
+}
+
+const MATRIX = (rows, cols, env = 'bmatrix') => `\\begin{${env}}${Array.from({ length: rows }, () => Array(cols).fill('#?').join('&')).join('\\\\')}\\end{${env}}`;
+const NAV = [['←', 'moveToPreviousChar', '光标左移'], ['→', 'moveToNextChar', '光标右移'], ['⌫', 'deleteBackward', '退格'], ['C', 'clearAll', '清空公式']];
+const FUNC_CALL = (name) => [name, `\\${name}\\left(#?\\right)`];
+const OP_CALL = (name, args = '#?', label = `${name}( )`) => [label, `\\operatorname{${name}}\\left(${args}\\right)`, 'op'];
+const KEYS = {
+  calc: [
+    [['x'], ['y'], ['z'], ['a/b', '\\frac{#@}{#?}'], ['x²', '#@^2'], ['xⁿ', '#@^{#?}'],
+      ['xₙ', '#@_{#?}'], ['√', '\\sqrt{#0}'], ['ⁿ√', '\\sqrt[#?]{#0}'],
+      ['|x|', '\\left|#0\\right|'], ['( )', '\\left(#0\\right)'], ['[ ]', '\\left[#0\\right]'],
+      ['π', '\\pi'], ['e'], [',', ',']],
+    [['7'], ['8'], ['9'], ['÷', '\\div', 'op'],
+      ['4'], ['5'], ['6'], ['×', '\\cdot', 'op'],
+      ['1'], ['2'], ['3'], ['−', '-', 'op'],
+      ['0'], ['.'], ['='], ['+', '+', 'op'],
+      ['<', '<'], ['≤', '\\le'], ['≥', '\\ge'], ['>', '>']],
+  ],
+  func: [[
+    ['∫', '\\int #?\\,dx', 'op'], ['∫ₐᵇ', '\\int_{#?}^{#?} #?\\,dx', 'op'],
+    ['d/dx', '\\frac{d}{dx}\\left(#?\\right)', 'op'], ['d²/dx²', '\\frac{d^2}{dx^2}\\left(#?\\right)', 'op'],
+    ['∂/∂x', '\\frac{\\partial}{\\partial x}', 'op'],
+    ['∑', '\\sum_{#?=#?}^{#?}', 'op'], ['∏', '\\prod_{#?=#?}^{#?}', 'op'],
+    ['lim', '\\lim_{x \\to #?}', 'op'], ['∇', '\\nabla', 'op'], ['|ₐᵇ', '\\Big|_{#?}^{#?}', 'op'],
+    ...['sin', 'cos', 'tan', 'ln', 'exp'].map(FUNC_CALL),
+    ['asin', '\\arcsin\\left(#?\\right)'], ['acos', '\\arccos\\left(#?\\right)'], ['atan', '\\arctan\\left(#?\\right)'],
+    FUNC_CALL('sinh'), FUNC_CALL('cosh'),
+    ['logₐ', '\\log_{#?}\\left(#?\\right)'], ['C(n,k)', '\\binom{#?}{#?}'], ['n!', '!'],
+    ['分段', '\\begin{cases}#? & #?\\\\#? & #?\\end{cases}'], ['∞', '\\infty'],
+  ]],
+  matrix: [[
+    ['2×2', MATRIX(2, 2), 'accent'], ['3×3', MATRIX(3, 3), 'accent'], ['2×3', MATRIX(2, 3)],
+    ['列向量', MATRIX(3, 1)], ['( )矩阵', MATRIX(2, 2, 'pmatrix')],
+    ['+行', null, 'op', 'addRowAfter'], ['+列', null, 'op', 'addColumnAfter'],
+    ['−行', null, '', 'removeRow'], ['−列', null, '', 'removeColumn'],
+    ['下格 ⇥', null, '', 'moveToNextPlaceholder'],
+    ['det', '\\det\\left(#?\\right)'], ['tr', '\\operatorname{tr}\\left(#?\\right)'],
+    ['A⁻¹', '#@^{-1}'], ['Aᵀ', '#@^{\\top}'], ['Aᴴ', '#@^{\\mathsf{H}}'],
+    ['‖·‖', '\\left\\|#?\\right\\|'], ['⟨·,·⟩', '\\left\\langle #?, #? \\right\\rangle'],
+    ['⊗', '\\otimes'], ['⊕', '\\oplus'], ['vec', '\\vec{#0}'],
+    ['x̂', '\\hat{#0}'], ['x̄', '\\bar{#0}'], ['x̃', '\\tilde{#0}'],
+    ['Iₙ', 'I_n'], ['diag', '\\operatorname{diag}\\left(#?\\right)'],
+  ]],
+  cas: [[
+    OP_CALL('solve', '#?, x'), OP_CALL('factor'), OP_CALL('expand'), OP_CALL('simplify'),
+    OP_CALL('series', '#?, x, 0, 6'), OP_CALL('diff', '#?, x'), OP_CALL('integrate', '#?, x'), OP_CALL('limit', '#?, x, 0'),
+    OP_CALL('rref'), OP_CALL('det'), OP_CALL('inv'), OP_CALL('eig'),
+    OP_CALL('plot'), OP_CALL('plot', '#?, #?', 'plot(f,g)'), ['{ }', '\\left\\{#0\\right\\}'], [',', ','],
+  ]],
+  greek: [[
+    ['α', '\\alpha'], ['β', '\\beta'], ['γ', '\\gamma'], ['δ', '\\delta'], ['ε', '\\varepsilon'], ['ζ', '\\zeta'], ['η', '\\eta'],
+    ['θ', '\\theta'], ['ι', '\\iota'], ['κ', '\\kappa'], ['λ', '\\lambda'], ['μ', '\\mu'], ['ν', '\\nu'], ['ξ', '\\xi'],
+    ['π', '\\pi'], ['ρ', '\\rho'], ['σ', '\\sigma'], ['τ', '\\tau'], ['φ', '\\varphi'], ['χ', '\\chi'], ['ψ', '\\psi'],
+    ['ω', '\\omega'], ['ϵ', '\\epsilon'], ['ϕ', '\\phi'], ['ϑ', '\\vartheta'], ['Γ', '\\Gamma'], ['Δ', '\\Delta'], ['Θ', '\\Theta'],
+    ['Λ', '\\Lambda'], ['Ξ', '\\Xi'], ['Π', '\\Pi'], ['Σ', '\\Sigma'], ['Φ', '\\Phi'], ['Ψ', '\\Psi'], ['Ω', '\\Omega'],
+  ]],
+  sym: [[
+    ['≠', '\\neq'], ['≈', '\\approx'], ['≡', '\\equiv'], ['≃', '\\simeq'], ['≅', '\\cong'], ['±', '\\pm'], ['⊢', '\\vdash'],
+    ['≪', '\\ll'], ['≫', '\\gg'], ['→', '\\to'], ['←', '\\leftarrow'], ['↦', '\\mapsto'], ['⇒', '\\implies'], ['⇔', '\\iff'],
+    ['∀', '\\forall'], ['∃', '\\exists'], ['∧', '\\land'], ['∨', '\\lor'], ['¬', '\\lnot'], ['⊤', '\\top'], ['⊥', '\\bot'],
+    ['∈', '\\in'], ['∉', '\\notin'], ['⊆', '\\subseteq'], ['∖', '\\setminus'], ['∪', '\\cup'], ['∩', '\\cap'], ['∅', '\\emptyset'],
+    ['ℝ', '\\mathbb{R}'], ['ℂ', '\\mathbb{C}'], ['ℤ', '\\mathbb{Z}'], ['ℕ', '\\mathbb{N}'], ['ℚ', '\\mathbb{Q}'], ['𝔼', '\\mathbb{E}'], ['ℙ', '\\mathbb{P}'],
+  ]],
+};
+const KEY_COLS = { calc: [3, 4], func: [5], matrix: [5], cas: [4], greek: [7], sym: [7] };
+
+export function mountComputePane({ api, controller, kit, md, notify, copy, onImage, onSendToExplain, onHealth, onDrawerChange,
+  window: win = kit.doc.defaultView, narrow = false, timers = globalThis } = {}) {
+  const element = kit.el('section', 'cp');
   const role = (node, name) => { node.setAttribute('data-role', `compute-${name}`); return node; };
-  const button = (label, action, callback, title = '') => {
-    const node = kit.button(label, 'ctl-sm', title, callback);
+  const button = (label, action, callback, title = '', cls = 'cp-chip') => {
+    const node = kit.button(label, cls, title, callback);
     node.setAttribute('data-action', `compute-${action}`);
     return node;
   };
-  const row = () => kit.el('div', 'cp-row');
-  const grid = () => kit.el('div', 'cp-grid');
-  const card = (name) => role(kit.el('section', 'cp-card'), name);
-  const heading = (label) => kit.el('h3', 'cp-heading', label);
-  const message = (text, tone = '') => kit.el('div', `cp-message${tone ? ` ${tone}` : ''}`, text);
-  const actions = (...items) => { const box = row(); box.append(...items); return box; };
-  const resultSlot = (name) => {
-    const node = role(kit.el('div', 'cp-output'), name);
-    node.setAttribute('aria-live', 'polite');
-    return node;
-  };
-  function input(name, value = '', placeholder = '', type = 'text') {
-    const node = role(kit.el('input', 'ws-input ctl-sm'), name);
-    node.type = type;
-    node.value = value;
-    node.placeholder = placeholder;
-    return node;
-  }
-  function editor(name, placeholder = '', value = '', rows = 4) {
-    const node = role(kit.el('textarea', 'ex-note-edit cp-editor'), name);
-    node.rows = rows;
-    node.value = value;
-    node.placeholder = placeholder;
-    node.spellcheck = false;
-    return node;
-  }
-  function select(name, choices, value = choices[0]?.[0]) {
-    const node = role(kit.el('select', 'ws-input ctl-sm'), name);
-    node.append(...choices.map(([val, label]) => kit.option(val, label)));
-    node.value = value;
-    return node;
-  }
-  function field(label, node) {
-    const wrapper = kit.el('label', 'cp-field');
-    wrapper.append(kit.el('span', '', label), node);
-    return wrapper;
-  }
-  function checkbox(name, label, checked = false) {
-    const node = role(kit.el('input'), name);
-    node.type = 'checkbox';
-    node.checked = checked;
-    const wrapper = kit.el('label', 'cp-check');
-    wrapper.append(node, kit.doc.createTextNode(label));
-    return { node, wrapper };
-  }
-  function details(label, name, onOpen) {
-    const node = role(kit.el('details', 'cp-card cp-fold'), name);
-    node.appendChild(kit.el('summary', '', label));
-    const inner = kit.el('div', 'cp-output');
-    node.appendChild(inner);
-    if (onOpen) node.addEventListener('toggle', () => { if (node.open) onOpen(inner); });
-    return { node, inner };
-  }
-  function pill(label, tone = '', title = '') {
-    const span = kit.el('span', `cp-pill${tone ? ` ${tone}` : ''}`, label);
-    if (title) span.title = title;
-    return span;
-  }
-  function showValue(parent, label, value) {
-    if (!hasValue(value)) return;
-    const line = kit.el('div', 'cp-value');
-    line.append(kit.el('span', 'cp-key', label), kit.el('pre', '', display(value)));
-    parent.appendChild(line);
-  }
-  function renderLatex(parent, value, withCopy = true) {
-    if (typeof value !== 'string' || !value.trim()) return;
-    const tex = value.trim().replace(/^\$\$([\s\S]*)\$\$$/, '$1');
-    const formula = kit.el('div', 'ex-md cp-math');
-    // A math value cannot terminate the display-math wrapper and introduce Markdown content.
-    if (tex.includes('$$')) formula.textContent = value;
-    else md.render(formula, `$$${tex}$$`);
-    parent.appendChild(formula);
-    if (withCopy && copy) parent.appendChild(button(C.copyLatex, 'copy-latex', () => void copy(value)));
-  }
-  function diagnostics(parent, notes) {
-    if (!hasValue(notes) || (Array.isArray(notes) && !notes.length)) return;
-    const group = role(kit.el('div', 'cp-diagnostics'), 'diagnostics');
-    for (const note of Array.isArray(notes) ? notes : [notes]) {
-      const severity = note?.severity;
-      const tone = severity === 'error' || severity === 1 ? 'is-bad' : severity === 'warning' || severity === 2 ? 'is-warn' : '';
-      const node = kit.el('div', `cp-diagnostic ${tone}`);
-      if (tone) node.setAttribute('role', 'alert');
-      const label = [own(C.severities, severity), note?.code].filter(Boolean).join(' · ');
-      if (label) node.appendChild(kit.el('strong', '', label));
-      node.appendChild(kit.el('div', '', display(note?.message ?? note)));
-      if (note?.suggestion) node.appendChild(kit.el('div', 'cp-message', note.suggestion));
-      group.appendChild(node);
-    }
-    parent.appendChild(group);
-  }
-  function receiptButton(id) {
-    const node = button(`${C.receipt}: ${id}`, 'copy-receipt', () => void copy?.(id), C.copyReceipt);
-    node.classList.add('cp-receipt');
-    return node;
-  }
-  function explainButton(context) {
-    return button(C.explain, 'send-explain', () => onSendToExplain?.(formatExplainHandoff(context())));
-  }
+  role(element, 'pane');
+  const tape = role(kit.el('div', 'cp-tape'), 'tape');
+  tape.setAttribute('role', 'log');
+  tape.setAttribute('aria-label', '计算记录');
+  const cells = kit.el('div', 'cp-cells');
+  const earlier = button('↑ 更早的计算', 'earlier', () => void controller.loadOlder());
+  const empty = kit.el('p', 'cp-empty', C.empty);
+  const dock = role(kit.el('div', 'ex-status-dock cp-status-dock'), 'status-dock');
+  dock.hidden = true;
+  dock.setAttribute('role', 'status');
+  const dockBar = kit.el('div', 'ex-status-bar');
+  const phase = kit.el('span', 'ex-status-phase');
+  const detail = kit.el('span', 'ex-status-detail');
+  const elapsed = kit.el('span', 'ex-status-meta');
+  const stop = button(T.stop, 'stop', () => void controller.interrupt(), T.stopTurnTitle);
+  dockBar.append(kit.el('span', 'ex-pulse'), phase, detail, elapsed, stop);
+  dock.appendChild(dockBar);
+  const warning = kit.el('div', 'ex-ctx-warn is-alert');
+  const warningText = kit.el('span', 'ex-ctx-warn-text');
+  warning.append(warningText, button('×', 'dismiss-warning', () => controller.dismissContextWarning(), T.dismissWarning));
+  const composerDock = kit.el('section', 'cp-composer');
+  const strip = role(kit.el('div', 'cp-math-hint'), 'instant-strip');
+  const inspectText = kit.el('span', 'cp-instant-text');
+  strip.append(inspectText);
+  const picker = createContextPicker({ api, controller, kit });
+  // Reuse Explain's exact composer frame (.ex-comp-wrap > .ex-comp > .ex-comp-bar) for visual unity.
+  const composer = createComposer({ controller, kit, picker, window: win });
+  const existingInput = composer.textarea.parentNode;
+  composer.routePill.setAttribute('data-action', 'compute-route-menu');
+  const attachBtn = composer.bar.querySelector('[data-action="attach"]');
+  attachBtn.setAttribute('data-action', 'compute-attach');
+  attachBtn.replaceChildren(kit.icon(explainerIcons.paperclip));
+  composer.bar.querySelector('[data-action="context-picker"]').setAttribute('data-action', 'compute-context-picker');
+  composer.peerToggle.remove();
+  composer.bar.querySelector('.ex-ctx-meter').remove();
+  composer.bar.querySelector('[data-action="compact"]').remove();
+  composer.sendBtn.remove();
 
-  function cancel(key) {
-    activeRequests.get(key)?.abort();
-    activeRequests.delete(key);
-  }
-  async function request(key, path, { payload, timeoutMs, slot, failure = C.error, render, onError }) {
-    if (disposed) return;
-    cancel(key);
-    const flight = new AbortController();
-    activeRequests.set(key, flight);
-    slot?.setAttribute('aria-busy', 'true');
-    const options = { signal: flight.signal, ...(timeoutMs ? { timeoutMs } : {}) };
-    let res;
-    try {
-      res = payload === undefined ? await api.getJson(path, { ...options, cache: 'no-store' })
-        : await api.postJson(path, payload, options);
-    } catch (error) {
-      res = { ok: false, error: error?.message };
-    }
-    if (disposed || activeRequests.get(key) !== flight) return;
-    activeRequests.delete(key);
-    slot?.removeAttribute('aria-busy');
-    if (!res?.data || typeof res.data !== 'object') {
-      const reason = resultDetail(res, res?.data?.error || res?.error || failure);
-      onError?.();
-      if (slot) slot.replaceChildren(message(reason, 'is-bad'));
-      else notify?.(reason, 'alert');
-      return;
-    }
-    if (!res.ok) {
-      const reason = resultDetail(res, res?.data?.error || res?.error || failure);
-      onError?.();
-      if (slot) slot.replaceChildren(message(reason, 'is-bad'));
-      else notify?.(reason, 'alert');
-      // Structured negative verification results still carry diagnostics and witness data.
-      if (!res.data.agreement && !res.data.diagnostics && !res.data.verification) return;
-    }
-    return render(res.data);
-  }
+  const mathRow = kit.el('div', 'cp-math-row');
+  const fieldSlot = kit.el('div', 'cp-field-slot');
+  const fallback = role(kit.el('input', 'cp-math-input'), 'math-fallback');
+  fallback.type = 'text'; fallback.placeholder = C.mathPlaceholder; fallback.autocomplete = 'off'; fallback.spellcheck = false;
+  fallback.setAttribute('aria-label', C.mathLabel);
+  let field = fallback;
+  fieldSlot.appendChild(fallback);
+  const insertMathBtn = button(C.insertMath, 'insert-math', () => commitMathIntoProse(), C.insertMathTitle, 'ctl-sm cp-primary-btn');
+  const fast = button(C.fast, 'fast-eval', () => void fastCurrent(false), C.fastTitle, 'ctl-sm');
+  const keypadToggle = button(C.keypad, 'keypad-toggle', () => setKeypad(keypad.hidden), C.keypadTitle, 'ctl-sm');
+  const closeMathBtn = button('×', 'math-close', () => setMathDock(false, { focusProse: true }), T.close, 'ctl-sm');
+  for (const ctl of [insertMathBtn, fast, keypadToggle, closeMathBtn]) ctl.addEventListener('mousedown', (event) => event.preventDefault());
+  mathRow.append(kit.el('span', 'cp-fx', 'ƒ(x)'), fieldSlot, insertMathBtn, fast, keypadToggle, closeMathBtn);
 
-  function refreshStatus() {
-    return request('status', computeRoutes.status, { failure: C.unavailable, onError: paintStatus, render: (data) => {
-      if (data.ok === true) paintStatus(data);
-      else { paintStatus(); notify?.(data.error || C.unavailable, 'alert'); }
-    } });
+  const mixedPreview = role(kit.el('div', 'cp-mixed-preview'), 'mixed-preview');
+  mixedPreview.hidden = true;
+  const prose = role(kit.el('textarea', 'ex-input cp-prose-input'), 'nl-input');
+  prose.rows = 2;
+  prose.placeholder = C.promptPlaceholder;
+  prose.setAttribute('aria-label', C.promptLabel);
+  existingInput.replaceChildren(mixedPreview, prose);
+
+  const mathToggle = button(C.mathToggle, 'math-toggle', () => setMathDock(mathDock.hidden, { withKeypad: true }), C.mathToggleTitle, 'ctl-sm');
+  mathToggle.addEventListener('mousedown', (event) => event.preventDefault());
+  const send = button(C.send, 'send', () => void submit(), T.sendTitle, 'ctl-sm ex-send-btn');
+  send.setAttribute('aria-label', T.send);
+  composer.bar.insertBefore(mathToggle, composer.bar.querySelector('.grow'));
+  composer.bar.appendChild(send);
+
+  const keypad = role(kit.el('div', 'cp-keypad'), 'keypad');
+  const keyTabs = kit.el('div', 'cp-key-tabs');
+  const navKeys = kit.el('div', 'cp-nav-keys');
+  for (const [label, cmd, title] of NAV) {
+    const key = button(label, 'key-cmd', () => command(cmd), title, 'cp-key cp-nav-key');
+    key.setAttribute('data-cmd', cmd);
+    key.setAttribute('aria-label', title);
+    key.addEventListener('mousedown', (event) => event.preventDefault());
+    navKeys.appendChild(key);
   }
-  function paintStatus(data = {}) {
-    const engines = [
-      ['SymPy', data.python?.available, data.python?.sympy],
-      ['Sage+FriCAS', data.sage?.available === true && data.sage?.fricas_available === false ? 'partial' : data.sage?.available,
-        [data.sage?.fricas_available === false && C.fricasUnavailable, data.sage?.running === true && C.runningEngine].filter(Boolean).join(' · ')],
-      ['Lean 4', data.lean?.available, [data.lean?.version, data.lean?.has_mathlib === false && C.mathlibUnavailable].filter(Boolean).join(' · ')],
-    ];
-    status.replaceChildren(...engines.map(([label, availability, detail]) => {
-      const state = availability === true ? C.available : availability === false ? C.unavailable
-        : availability === 'partial' ? C.fricasUnavailable : C.unknownStatus;
-      const node = pill(label, availability === true ? 'is-good' : availability === undefined ? '' : 'is-warn',
-        [...new Set([state, detail].filter(Boolean))].join(' · '));
-      node.setAttribute('aria-label', `${label}: ${state}`);
-      return node;
-    }));
+  const grid = kit.el('div');
+  const tabButtons = new Map();
+  const keyTabBar = kit.el('div', 'cp-key-tabbar');
+  for (const [name, label] of Object.entries(C.keypadTabs)) {
+    const btn = button(label, 'keypad-tab', () => showKeyTab(name), '', 'cp-key-tab');
+    btn.setAttribute('data-kp', name);
+    btn.addEventListener('mousedown', (event) => event.preventDefault());
+    tabButtons.set(name, btn);
+    keyTabBar.appendChild(btn);
   }
+  keyTabs.append(keyTabBar, navKeys);
+  keypad.append(keyTabs, grid);
+  const mathDock = role(kit.el('div', 'cp-math-dock'), 'math-dock');
+  mathDock.hidden = true;
+  mathDock.append(mathRow, strip, keypad);
+  composerDock.append(composer.element, mathDock);
+  tape.append(earlier, empty, cells);
+  element.append(tape, dock, warning, composerDock);
 
-  function showComputeResult(out, result, { input: source, fixAssumption, includeExplain = true } = {}) {
-    const box = card('result');
-    const verdict = own(C.verdicts, result.agreement);
-    const tone = ['proved', 'agreed'].includes(result.agreement) ? 'is-good' : ['failed', 'refuted'].includes(result.agreement)
-      ? 'is-bad' : result.agreement === 'disagreed' ? 'is-warn' : '';
-    const top = row();
-    top.appendChild(heading(C.result));
-    if (verdict) top.appendChild(role(pill(verdict, tone), 'verdict'));
-    if (result.receipt_id) top.appendChild(receiptButton(result.receipt_id));
-    box.appendChild(top);
-    if (result.error) box.appendChild(message(display(result.error), 'is-bad'));
-    diagnostics(box, result.diagnostics);
-    for (const witness of asArray(result.counterexamples)) {
-      const block = role(kit.el('section', 'cp-witness'), 'counterexample');
-      block.appendChild(heading(C.witness));
-      for (const [label, value] of witnessFields(witness)) showValue(block, label, value);
-      if (fixAssumption && asArray(result.diagnostics).some((note) => note.code === 'branch_cut_assumption')) {
-        for (const name of Object.keys(witness.assignment ?? {})) {
-          const domain = asArray(result.assumptions).find((x) => x.name === name)?.domain;
-          if (['positive', 'complex', 'matrix', 'matrix_real', 'matrix_complex', 'symmetric', 'symmetric_matrix', 'invertible', 'invertible_matrix', 'hermitian'].includes(domain)) continue;
-          block.appendChild(button(C.setPositive(name), 'fix-assumption', () => fixAssumption(name, 'positive')));
-        }
-      }
-      box.appendChild(block);
-    }
-    renderLatex(box, result.latex);
-    showValue(box, C.normalized, result.normalized);
-    const runs = grid();
-    for (const run of asArray(result.runs)) {
-      const engine = run.engine;
-      const variant = result.kind === 'matrix' && (engine === 'sympy' ? C.exact : engine === 'scipy' ? C.numeric : '');
-      const section = role(kit.el('section', 'cp-run'), 'run');
-      const runHead = row();
-      runHead.appendChild(heading([own(RUN_ENGINES, engine) ?? engine, variant, run.engine_version].filter(Boolean).join(' · ')));
-      if (typeof run.ok === 'boolean') runHead.appendChild(pill(run.ok ? C.runOk : C.runError, run.ok ? 'is-good' : 'is-bad'));
-      if (hasValue(run.elapsed_ms)) runHead.appendChild(message(C.elapsed(run.elapsed_ms)));
-      section.appendChild(runHead);
-      if (result.kind === 'matrix' && run.details) {
-        for (const [name, label] of Object.entries(C.matrixFields)) {
-          const value = run.details[name] ?? (name === 'det' ? run.details.determinant : name === 'pinv' ? run.details.pseudoinverse : undefined);
-          if (name === 'pinv' && hasValue(value)) section.appendChild(message(C.pinvWarning, 'is-warn'));
-          showValue(section, label, name === 'shape' && Array.isArray(value) ? value.join(' × ') : value);
-        }
-      }
-      if (run.latex !== result.latex) renderLatex(section, run.latex);
-      if (run.result !== result.normalized) showValue(section, C.result, run.result);
-      showValue(section, 'stdout', run.stdout);
-      showValue(section, T.errorWord, run.error);
-      runs.appendChild(section);
-    }
-    if (runs.children.length) box.appendChild(runs);
-    asArray(result.artifact_urls).forEach((url, i) => {
-      if (typeof url !== 'string' || !url.startsWith('/api/compute/output/')) return;
-      const parsed = new URL(url, 'https://compute.invalid');
-      if (parsed.origin !== 'https://compute.invalid' || !parsed.pathname.startsWith('/api/compute/output/')) return;
-      const alt = C.plot(i + 1);
-      const zoom = button('', 'zoom-plot', () => onImage?.(url, alt), alt);
-      zoom.classList.add('cp-plot');
-      zoom.setAttribute('aria-label', alt);
-      const image = kit.el('img');
-      image.src = url;
-      image.alt = alt;
-      image.loading = 'lazy';
-      zoom.appendChild(image);
-      box.appendChild(zoom);
-    });
-    if (includeExplain) box.appendChild(explainButton(() => ({ input: source, result })));
-    out.replaceChildren(box);
+  let disposed = false, previewTimer, drawerTimer, lastDraft = '', lastMath = '', localSeq = 0, lastNotice = 0;
+  let watchFrame = null, live = null, drawerTab = 'library', editingSpan = null;
+  const local = [], unseenQuick = [], rows = new Map(), requests = new Map();
+  const mathText = () => String(field.value ?? '').trim();
+  const activeFormula = () => mathText() || extractPureFormula(prose.value);
+  const podOptions = { kit, md, window: win, copy, onImage, onReverify: reverify,
+    onLean: requestLean,
+    onExplain: (context) => onSendToExplain?.(formatExplainHandoff(context)) };
+  let renderCleanups = null;
+  const transcript = createTranscriptRenderer({ api, kit, md, onImage,
+    onNotice: notify, onEventPatched: (id, patch) => controller.patchEvent(id, patch),
+    compute: { ...podOptions, registerCleanup: (fn) => renderCleanups?.push(fn) } });
+  const clean = (fns = []) => { for (const fn of fns) fn(); };
+
+  function setKeypad(open) {
+    keypad.hidden = !open;
+    keypadToggle.setAttribute('aria-expanded', String(open));
+    keypadToggle.classList.toggle('is-active', open);
   }
-
-  function runCompute(out, path, payload, source, options = {}) {
-    out.replaceChildren(message(C.running));
-    return request(out, path, { payload, timeoutMs: options.timeoutMs ?? 60_000, slot: out,
-      render: (result) => {
-        options.onResult?.(result);
-        showComputeResult(out, result, { input: source, ...options });
-      } });
+  function syncInsertLabel() {
+    insertMathBtn.textContent = editingSpan ? C.updateMath : C.insertMath;
+    insertMathBtn.title = editingSpan ? C.updateMathTitle : C.insertMathTitle;
   }
-
-  function verificationPane() {
-    const form = card('verification');
-    const draft = editor('quick-draft', C.quickPlaceholder);
-    const relation = select('relation', [['', C.auto], ...FORM_RELATIONS.map((val) => [val, val === 'antiderivative' ? C.antiderivative : val])]);
-    const kind = select('kind', [['', C.auto], ...Object.entries(C.kinds)]);
-    const variable = input('variable', '', 'x');
-    const rhs = input('rhs');
-    const rhsField = field(C.rhs, rhs);
-    const crossCheck = checkbox('cross-check-sage', C.crossCheck);
-    crossCheck.wrapper.title = C.crossCheckHint;
-    const options = grid();
-    options.append(field(C.relation, relation), field(C.kind, kind), field(C.variable, variable), rhsField, crossCheck.wrapper);
-    const audit = card('audit');
-    const auditBody = resultSlot('audit-preview');
-    const assumptionsRow = row();
-    audit.append(heading(C.audit), auditBody, assumptionsRow);
-    const out = resultSlot('quick-output');
-    const overrides = new Map();
-    const selectors = new Map();
-    let auditTimer = null;
-    let auditResult = null;
-    let verified = false;
-    let latestResult = null;
-    let resultInput = '';
-    let currentDraft = [draft.value, rhs.value];
-
-    function clearAuditTimer() {
-      if (auditTimer !== null) timers.clearTimeout(auditTimer);
-      auditTimer = null;
+  function setMathDock(open, { withKeypad = false, focusProse = false } = {}) {
+    mathDock.hidden = !open;
+    mathToggle.setAttribute('aria-expanded', String(open));
+    mathToggle.classList.toggle('is-active', open);
+    if (open) {
+      if (withKeypad) setKeypad(true);
+      field.focus?.();
+    } else {
+      editingSpan = null;
+      syncInsertLabel();
+      if (focusProse) prose.focus?.();
     }
-    listeners.push(clearAuditTimer);
-
-    function readClaim() {
-      const source = String(draft.value ?? '');
-      const quick = parseQuickDraft(source);
-      const right = String(rhs.value ?? '').trim();
-      const lhs = quick.lhs;
-      const rhsText = right || quick.rhs;
-      const rel = relation.value || (kind.value === 'antiderivative' ? 'antiderivative' : quick.relation) || '==';
-      const assumptionValues = Array.from(overrides, ([name, domain]) => ({ name, domain: own(WIRE_DOMAIN, domain) ?? domain }));
-      const inferredKind = rel === 'antiderivative' ? 'antiderivative' : rel !== '==' ? 'inequality' : 'identity';
-      const isMath = !isCode(source.trim());
-      return { source, isMath, body: { lhs, rhs: rhsText, relation: rel, assumptions: assumptionValues,
-        kind: kind.value || inferredKind, variable: String(variable.value ?? '').trim(), cross_check_sage: crossCheck.node.checked,
-        sage_algorithm: 'fricas' } };
-    }
-    function describeClaim(body) {
-      return [body.lhs, body.relation, body.rhs].join(' ');
-    }
-    function paintAssumptions(items) {
-      const names = new Set();
-      for (const item of asArray(items)) {
-        if (!item.name || names.has(item.name)) continue;
-        names.add(item.name);
-        const domain = overrides.get(item.name) ?? own(DOMAIN_ALIAS, item.domain) ?? item.domain;
-        let entry = selectors.get(item.name);
-        if (!entry) {
-          const choices = (DOMAINS.includes(domain) || !domain ? DOMAINS : [...DOMAINS, domain]).map((d) => [d, d]);
-          const node = select('assumption', choices, domain || 'unknown');
-          node.setAttribute('data-symbol', item.name);
-          const wrapper = kit.el('label', 'cp-assumption');
-          const label = kit.el('span', '', item.name);
-          wrapper.append(label, node);
-          entry = { label, node, wrapper };
-          selectors.set(item.name, entry);
-          assumptionsRow.appendChild(wrapper);
-          node.addEventListener('change', () => updateAssumption(item.name, node.value));
-        }
-        entry.label.textContent = `${item.name}:`;
-        entry.wrapper.title = item.inferred && !overrides.has(item.name) ? C.inferred : C.assumptions;
-        entry.node.value = domain || 'unknown';
-      }
-      for (const [name, entry] of selectors) if (!names.has(name)) {
-        entry.wrapper.remove();
-        selectors.delete(name);
-      }
-    }
-    function runAudit() {
-      clearAuditTimer();
-      const { isMath, body: { lhs, rhs: right, relation: rel, assumptions } } = readClaim();
-      if (!lhs || !isMath) return;
-      return request(audit, computeRoutes.inspect, { slot: auditBody, failure: C.auditFailed,
-        payload: { expr: lhs, rhs: right, relation: rel, assumptions }, render: (result) => {
-          auditResult = result;
-          auditBody.replaceChildren();
-          renderLatex(auditBody, result.latex);
-          showValue(auditBody, C.normalized, result.normalized);
-          diagnostics(auditBody, result.diagnostics);
-          if (result.error) auditBody.appendChild(message(display(result.error), 'is-bad'));
-          else if (result.ok === true && !asArray(result.diagnostics).length) auditBody.appendChild(message(C.auditClear));
-          paintAssumptions(result.assumptions);
-        } });
-    }
-    function queueAudit(immediate = false) {
-      clearAuditTimer();
-      cancel(audit);
-      auditBody.removeAttribute('aria-busy');
-      auditResult = null;
-      const { isMath, body: { lhs } } = readClaim();
-      audit.hidden = !lhs;
-      if (!lhs || !isMath) {
-        auditBody.replaceChildren(...(!isMath && lhs ? [message(C.codeNotInspected)] : []));
-        paintAssumptions([]);
+    updatePreview();
+  }
+  function renderMixedNodes(container, text, { interactive = false } = {}) {
+    const spans = parseMixedMathSpans(text);
+    const hasMath = spans.some((s) => s.type === 'math');
+    container.replaceChildren();
+    if (!hasMath) return false;
+    spans.forEach((span, idx) => {
+      if (span.type === 'text') {
+        if (span.value) container.appendChild(kit.doc.createTextNode(span.value));
         return;
       }
-      auditBody.replaceChildren(message(C.auditing));
-      if (immediate) void runAudit();
-      else auditTimer = timers.setTimeout(runAudit, 300);
-    }
-    function updateAssumption(name, domain) {
-      overrides.set(name, domain);
-      queueAudit(true);
-      if (verified) void submitVerify();
-    }
-    function changed() {
-      const nextDraft = [draft.value, rhs.value];
-      if (nextDraft.some((value, i) => value !== currentDraft[i])) {
-        currentDraft = nextDraft;
-        overrides.clear();
-        paintAssumptions([]);
+      if (interactive) {
+        const chip = kit.button('', `cp-inline-math${span.display ? ' is-block' : ''}`, C.editMathHint, () => {
+          editingSpan = { start: span.start, end: span.end, display: span.display, bare: Boolean(span.bare) };
+          syncInsertLabel();
+          field.value = span.value;
+          setMathDock(true, { withKeypad: true });
+          if (span.value.includes('\\begin{')) showKeyTab('matrix');
+          mathChanged();
+        });
+        chip.setAttribute('data-action', 'compute-edit-math-span');
+        chip.setAttribute('data-span-index', String(idx));
+        renderMath(chip, span.value, span.display, { md, katex: win?.katex });
+        container.appendChild(chip);
+      } else {
+        const box = kit.el(span.display ? 'div' : 'span', span.display ? 'cp-cell-math' : 'cp-cell-inline-math');
+        renderMath(box, span.value, span.display, { md, katex: win?.katex });
+        container.appendChild(box);
       }
-      verified = false;
-      latestResult = null;
-      resultInput = '';
-      cancel(out);
-      out.removeAttribute('aria-busy');
-      out.replaceChildren();
-      queueAudit();
-    }
-    function submitVerify() {
-      const { isMath, body } = readClaim();
-      if (!isMath || !body.lhs || !body.rhs) { notify?.(C.relationRequired, 'alert'); return; }
-      verified = true;
-      latestResult = null;
-      resultInput = describeClaim(body);
-      return runCompute(out, computeRoutes.verify, body, resultInput, {
-        fixAssumption: updateAssumption, onResult: (result) => { latestResult = result; }, includeExplain: false,
-      });
-    }
-    function submitEval() {
-      const code = String(draft.value ?? '');
-      if (!code.trim()) { notify?.(C.inputRequired, 'alert'); return; }
-      verified = false;
-      latestResult = null;
-      resultInput = code;
-      return runCompute(out, computeRoutes.eval, { code, inputs: {}, timeout_s: 20, save_plots: true }, code,
-        { onResult: (result) => { latestResult = result; }, includeExplain: false });
-    }
-    const send = explainButton(() => {
-      const { source, body } = readClaim();
-      return { input: resultInput || (body.rhs ? describeClaim(body) : source), result: latestResult ?? auditResult,
-        ...(latestResult?.assumptions?.length ? {} : { assumptions: auditResult?.assumptions?.length ? auditResult.assumptions : body.assumptions }),
-        diagnostics: [...new Map([...asArray(auditResult?.diagnostics), ...asArray(latestResult?.diagnostics)]
-          .map((item) => [JSON.stringify(item), item])).values()],
-      };
     });
-    audit.hidden = true;
-    rhsField.hidden = true;
-    function changeClaim() {
-      rhsField.hidden = !relation.value && !kind.value;
-      changed();
-    }
-    for (const node of [draft, rhs]) node.addEventListener('input', changed);
-    for (const node of [relation, kind]) node.addEventListener('change', changeClaim);
-    variable.addEventListener('input', changed);
-    crossCheck.node.addEventListener('change', changed);
-    const verify = button(C.verify, 'verify', () => void submitVerify());
-    verify.classList.add('cp-primary');
-    form.append(field(C.quick, draft), options, audit, actions(verify, button(C.evaluate, 'eval', () => void submitEval()), send), out);
-    return form;
+    return true;
   }
-
-  function matrixPane() {
-    const form = card('matrix');
-    const matrix = editor('matrix-text', C.matrixPlaceholder);
-    const out = resultSlot('matrix-output');
-    const presets = row();
-    for (const [label, value] of MATRIX_PRESETS) presets.appendChild(button(label, 'matrix-preset', () => {
-      matrix.value = value;
-      matrix.focus?.();
+  function paintMixedPreview() {
+    const hasMath = renderMixedNodes(mixedPreview, prose.value, { interactive: true });
+    mixedPreview.hidden = !hasMath;
+  }
+  function commitMathIntoProse() {
+    const tex = mathText();
+    if (!tex) { setMathDock(false, { focusProse: true }); return; }
+    const start = prose.selectionStart ?? prose.value.length;
+    const end = prose.selectionEnd ?? start;
+    const next = insertMathIntoDraft(prose.value, start, end, tex, { editSpan: editingSpan });
+    prose.value = next.value;
+    prose.setSelectionRange?.(next.cursor, next.cursor);
+    editingSpan = null;
+    syncInsertLabel();
+    field.value = '';
+    paintMixedPreview();
+    syncDraft();
+    setMathDock(false, { focusProse: true });
+  }
+  function showKeyTab(name) {
+    for (const [key, btn] of tabButtons) btn.setAttribute('aria-pressed', String(key === name));
+    grid.className = name === 'calc' ? 'cp-key-split' : '';
+    const cols = KEY_COLS[name] || [5];
+    grid.replaceChildren(...KEYS[name].map((group, i) => {
+      const block = kit.el('div', `cp-key-grid cols-${cols[i] || 5}`);
+      for (const [label, tex = label, tone = /^[0-9.]$/.test(label) ? 'num' : '', cmd] of group) {
+        const key = button(label, cmd ? 'key-cmd' : 'key', () => cmd ? command(cmd) : insert(tex), '', `cp-key ${tone}`);
+        key.setAttribute(cmd ? 'data-cmd' : 'data-ins', cmd || tex);
+        key.addEventListener('mousedown', (event) => event.preventDefault());
+        block.appendChild(key);
+      }
+      return block;
     }));
-    function submit() {
-      let data;
-      try { data = parseMatrixText(matrix.value); }
-      catch { notify?.(C.matrixInvalid, 'alert'); return; }
-      void runCompute(out, computeRoutes.matrix, { matrix: data }, String(matrix.value ?? ''));
-    }
-    form.append(field(C.matrixInput, matrix), presets, actions(button(C.matrixRun, 'matrix-run', submit)), out);
-    return form;
   }
-
-  function renderLean(out, result, isGoal, source) {
-    const box = card(isGoal ? 'lean-goal-result' : 'lean-result');
-    const head = row();
-    const custom = asArray(result.custom_axioms);
-    const verified = result.verified === true && !custom.length && !(result.sorry_count > 0);
-    head.appendChild(heading(isGoal ? C.leanGoals : 'Lean 4'));
-    if (!isGoal) head.appendChild(pill(verified ? C.leanVerified : C.leanNotVerified, verified ? 'is-good' : 'is-warn'));
-    if (result.status) head.appendChild(pill(result.status));
-    if (result.version) head.appendChild(message(result.version));
-    if (hasValue(result.elapsed_ms)) head.appendChild(message(C.elapsed(result.elapsed_ms)));
-    if (result.receipt_id) head.appendChild(receiptButton(result.receipt_id));
-    box.appendChild(head);
-    if (!isGoal) {
-      if (hasValue(result.sorry_count)) box.appendChild(message(C.leanSorry(result.sorry_count), result.sorry_count ? 'is-warn' : ''));
-      showValue(box, C.leanAxioms, asArray(result.axioms).join('\n'));
-      if (custom.length) box.appendChild(message(`${C.leanCustomAxioms}: ${custom.join(', ')}`, 'is-warn'));
-    } else {
-      for (const goal of asArray(result.goals)) box.appendChild(kit.el('pre', 'cp-goal', display(goal)));
-      if (result.ok === true && !asArray(result.goals).length) box.appendChild(message(C.leanNoGoals));
-      showValue(box, C.leanTermGoal, result.term_goal);
-    }
-    diagnostics(box, result.diagnostics);
-    if (result.error) box.appendChild(message(display(result.error), 'is-bad'));
-    box.appendChild(explainButton(() => ({ input: source, result: { ...result,
-      agreement: isGoal ? undefined : verified ? 'proved' : 'failed',
-      runs: [{ engine: 'Lean 4', engine_version: result.version, elapsed_ms: result.elapsed_ms,
-        ok: isGoal ? result.ok : verified, error: result.error,
-        result: isGoal ? [display(result.goals), result.term_goal].filter(Boolean).join('\n') : result.status }],
-    } })));
-    out.replaceChildren(box);
+  function editFallback(tex) {
+    const value = String(field.value ?? ''), start = field.selectionStart ?? value.length, end = field.selectionEnd ?? start;
+    const selected = value.slice(start, end);
+    const insertText = tex.replace(/#[@0]/g, selected);
+    const mark = insertText.indexOf('#?');
+    const replacement = insertText.replaceAll('#?', '');
+    field.value = value.slice(0, start) + replacement + value.slice(end);
+    const cursor = start + (mark < 0 ? replacement.length : mark);
+    field.setSelectionRange?.(cursor, cursor);
   }
-
-  function casPane() {
-    const form = card('cas');
-    const sage = kit.el('div', 'cp-output');
-    const lean = kit.el('div', 'cp-output');
-    const sageCode = editor('sage-code', '', '', 6);
-    const preparse = checkbox('sage-preparse', C.sagePreparse, true);
-    const sageOut = resultSlot('sage-output');
-    const leanCode = editor('lean-code', '', '', 8);
-    const goal = input('lean-goal-note');
-    const leanOut = resultSlot('lean-output');
-    const goalOut = resultSlot('lean-goal-output');
-    const sageTab = button('SageMath (+FriCAS)', 'engine-sage', () => setEngine(false));
-    const leanTab = button('Lean 4', 'engine-lean', () => setEngine(true));
-    function setEngine(useLean) {
-      lean.hidden = !useLean;
-      sage.hidden = useLean;
-      leanTab.setAttribute('aria-pressed', String(useLean));
-      sageTab.setAttribute('aria-pressed', String(!useLean));
-    }
-    function submitSage() {
-      const code = String(sageCode.value ?? '');
-      if (!code.trim()) { notify?.(C.inputRequired, 'alert'); return; }
-      void runCompute(sageOut, computeRoutes.sage, { code, preparse: preparse.node.checked, inputs: {} }, code);
-    }
-    function submitLean(isGoal) {
-      const code = String(leanCode.value ?? '');
-      if (!code.trim()) { notify?.(C.inputRequired, 'alert'); return; }
-      const slot = isGoal ? goalOut : leanOut;
-      const payload = isGoal ? { code, ...cursorLineCol(code, leanCode.selectionStart) } : { code, goal: String(goal.value ?? '').trim() };
-      slot.replaceChildren(message(C.running));
-      void request(slot, isGoal ? computeRoutes.leanGoal : computeRoutes.leanVerify, {
-        payload, timeoutMs: isGoal ? 45_000 : 175_000, slot,
-        render: (result) => renderLean(slot, result, isGoal, code),
-      });
-    }
-    sage.append(field(C.sageCode, sageCode), actions(preparse.wrapper, button(C.sageRun, 'sage-run', submitSage)), sageOut);
-    lean.append(field(C.leanCode, leanCode), field(C.leanGoalInput, goal),
-      actions(button(C.leanVerify, 'lean-verify', () => submitLean(false)), button(C.leanGoal, 'lean-goal', () => submitLean(true))), leanOut, goalOut);
-    form.append(actions(sageTab, leanTab), sage, lean);
-    setEngine(false);
-    return form;
+  function insert(tex) {
+    field.focus?.();
+    if (typeof field.insert === 'function') field.insert(tex, { insertionMode: 'replaceSelection', selectionMode: 'placeholder', format: 'latex' });
+    else editFallback(tex);
+    mathChanged();
   }
-
-  function artifactBadge(record) {
-    const verdict = record?.latest_verification ?? record?.verification_history?.[0];
-    const status = verdict?.status ?? (typeof verdict === 'string' ? verdict : undefined);
-    const passed = typeof verdict?.passed === 'boolean' ? verdict.passed : typeof record?.last_verified_ok === 'boolean'
-      ? record.last_verified_ok : status === 'passed' ? true : status === 'failed' ? false : undefined;
-    return pill(passed === true ? C.passed : passed === false ? C.notPassed : C.notChecked,
-      passed === true ? 'is-good' : passed === false ? 'is-bad' : '', verdict?.summary ?? record?.last_verified_summary);
-  }
-
-  function libraryPane() {
-    const section = kit.el('section', 'cp-output');
-    const filters = card('library-filters');
-    const search = input('library-search', '', '', 'search');
-    const category = input('library-category');
-    const engine = select('library-engine', [['', C.anyEngine], ...ARTIFACT_ENGINES]);
-    const tag = input('library-tag');
-    const fields = grid();
-    fields.append(field(C.search, search), field(C.category, category), field(C.engine, engine), field(C.tag, tag));
-    const list = resultSlot('artifacts');
-    const inputDrafts = new Map();
-    filters.append(fields, actions(button(C.refresh, 'library-refresh', () => void refresh())));
-    for (const node of [search, category, tag]) node.addEventListener('keydown', (evt) => { if (evt.key === 'Enter') void refresh(); });
-    engine.addEventListener('change', () => void refresh());
-
-    function refresh() {
-      const query = new URLSearchParams({ q: search.value.trim(), category: category.value.trim(), engine: engine.value, tag: tag.value.trim(), limit: '20' });
-      return request(list, `${computeRoutes.library}?${query}`, { slot: list, render: (data) => {
-        if (data.ok === false) { list.replaceChildren(message(data.error || T.loadFailed, 'is-bad')); return; }
-        const items = asArray(data.artifacts);
-        const cards = grid();
-        for (const artifact of items) if (artifact?.id || artifact?.artifact_id) cards.appendChild(artifactCard(artifact));
-        list.replaceChildren(message(items.length ? C.artifactCount(data.count ?? items.length) : C.libraryEmpty), cards);
-      } });
-    }
-    function parseJson(node, validate, hint) {
-      try {
-        const value = JSON.parse(node.value);
-        if (validate(value)) return value;
-      } catch { /* Use the same localized diagnostic for syntax and shape errors. */ }
-      notify?.(hint, 'alert');
-      node.focus?.();
-      return null;
-    }
-    const isObject = (data) => data !== null && typeof data === 'object' && !Array.isArray(data);
-    function artifactCard(artifact) {
-      const spec = artifact.spec ?? artifact;
-      const id = artifact.id ?? artifact.artifact_id;
-      const box = card('artifact');
-      box.setAttribute('data-artifact-id', id);
-      const header = row();
-      let badge = artifactBadge(artifact);
-      const replaceBadge = (record) => {
-        const next = artifactBadge(record);
-        badge.replaceWith(next);
-        badge = next;
-      };
-      header.append(heading(spec.title || id), badge);
-      box.append(header, message([spec.category, spec.engine, ...asArray(spec.tags)].filter(Boolean).join(' · ')));
-      if (spec.summary) box.appendChild(message(spec.summary));
-      renderLatex(box, spec.math_spec);
-      const inputs = editor('artifact-inputs', '', inputDrafts.get(id) ?? '{}', 2);
-      inputs.addEventListener('input', () => inputDrafts.set(id, inputs.value));
-      const out = resultSlot('artifact-output');
-      const rerunOut = resultSlot('artifact-verification');
-      const full = details(C.artifactDetails, 'artifact-details', (slot) => {
-        void request(slot, `${computeRoutes.libraryItem}${encodeURIComponent(id)}`, { slot, render: (record) => {
-          slot.replaceChildren();
-          if (record.ok === false) { slot.appendChild(message(record.error || T.loadFailed, 'is-bad')); return; }
-          replaceBadge(record);
-          showValue(slot, C.entrypoint, record.spec?.entrypoint);
-          showValue(slot, C.artifactCode, record.spec?.code);
-          showValue(slot, C.cases, record.spec?.cases);
-          showValue(slot, C.diagnostics, record.latest_verification ?? record.verification_history?.[0]);
-        } });
-      });
-      const call = button(C.call, 'library-call', () => {
-        const data = parseJson(inputs, isObject, C.invalidObject);
-        if (data) void runCompute(out, computeRoutes.libraryCall, { artifact_id: id, inputs: data }, { artifact_id: id, inputs: data });
-      });
-      const rerun = button(C.rerun, 'library-verify', () => {
-        rerunOut.replaceChildren(message(C.running));
-        void request(rerunOut, computeRoutes.libraryVerify, { payload: { artifact_id: id }, timeoutMs: 175_000, slot: rerunOut,
-          render: (data) => {
-            rerunOut.replaceChildren();
-            const report = asArray(data.results).find((x) => (x.id ?? x.artifact_id) === id);
-            if (report && typeof report.passed === 'boolean') replaceBadge({ latest_verification: report });
-            if (data.error) rerunOut.appendChild(message(data.error, 'is-bad'));
-            else showValue(rerunOut, report?.passed === true ? C.passed : C.notPassed, report?.summary || data.checked);
-            if (report?.details) showValue(rerunOut, C.diagnostics, report.details);
-          } });
-      });
-      box.append(field(C.inputs, inputs), actions(call, rerun), out, rerunOut, full.node);
-      return box;
-    }
-
-    const reg = details(C.register, 'registration');
-    const id = input('register-artifact-id');
-    const title = input('register-title');
-    const regCategory = input('register-category', 'general');
-    const regEngine = select('register-engine', ARTIFACT_ENGINES);
-    const entry = input('register-entrypoint', 'run');
-    const tags = input('register-tags');
-    const summary = input('register-summary');
-    const math = editor('register-math-spec', '', '', 2);
-    const code = editor('register-code');
-    const cases = editor('register-cases', '', '[]', 3);
-    const proof = editor('register-lean-code');
-    const regOut = resultSlot('register-output');
-    const regFields = grid();
-    regFields.append(field(C.artifactId, id), field(C.title, title), field(C.category, regCategory), field(C.engine, regEngine),
-      field(C.entrypoint, entry), field(C.tags, tags), field(C.summary, summary), field(C.mathSpec, math),
-      field(C.artifactCode, code), field(C.cases, cases), field(C.leanProof, proof));
-    const register = button(C.registerAction, 'library-register', () => {
-      if (register.disabled) return;
-      if (![id, title, code].every((node) => node.value.trim())) { notify?.(C.registrationRequired, 'alert'); return; }
-      const examples = parseJson(cases, (data) => Array.isArray(data) && data.every(isObject), C.invalidCases);
-      if (!examples) return;
-      if (!examples.length && !proof.value.trim() && regEngine.value !== 'lean') { notify?.(C.registrationEvidence, 'alert'); return; }
-      const payload = { artifact_id: id.value.trim(), title: title.value.trim(), category: regCategory.value.trim(),
-        summary: summary.value.trim(), math_spec: math.value.trim(), engine: regEngine.value, entrypoint: entry.value.trim(),
-        code: code.value, cases: examples, lean_code: proof.value, tags: tags.value.split(/[,，]/).map((x) => x.trim()).filter(Boolean),
-        require_verified: true };
-      register.disabled = true;
-      regOut.replaceChildren(message(C.running));
-      void request(regOut, computeRoutes.libraryRegister, { payload, timeoutMs: 175_000, slot: regOut, render: (data) => {
-        const done = data.ok === true && data.registered === true;
-        const state = done ? C.registered : data.error || C.registrationFailed;
-        regOut.replaceChildren(message(state, done ? 'is-good' : 'is-bad'));
-        showValue(regOut, C.diagnostics, data.verification?.summary ?? data.verification);
-        if (done) void refresh();
-      } }).finally(() => { register.disabled = false; });
-    });
-    reg.inner.append(regFields, actions(register), regOut);
-
-    const recent = details(C.receipts, 'receipts', (slot) => {
-      const receiptList = resultSlot('receipt-list');
-      const receiptInfo = resultSlot('receipt-details');
-      slot.replaceChildren(receiptList, receiptInfo);
-      void request(recent.node, `${computeRoutes.receipts}?limit=20`, { slot: receiptList, render: (data) => {
-        const entries = asArray(data.receipts);
-        if (data.ok === false) { receiptList.replaceChildren(message(data.error || T.loadFailed, 'is-bad')); return; }
-        if (!entries.length) { receiptList.replaceChildren(message(C.receiptsEmpty)); return; }
-        const items = row();
-        for (const entry of entries) {
-          const id = entry.receipt_id ?? entry.id;
-          if (!id) continue;
-          items.appendChild(button([id, entry.kind].filter(Boolean).join(' · '), 'receipt-open', () => {
-            receiptInfo.replaceChildren(message(T.loading));
-            void request(receiptInfo, `${computeRoutes.receiptItem}${encodeURIComponent(id)}`, { slot: receiptInfo, render: ({ receipt, error }) => {
-              receiptInfo.replaceChildren();
-              if (!receipt) { receiptInfo.appendChild(message(error || C.receiptMissing, 'is-bad')); return; }
-              const record = card('receipt-record');
-              record.append(heading(C.receiptDetails), actions(receiptButton(receipt.receipt_id ?? id),
-                button(T.copy, 'copy-receipt-detail', () => void copy?.(display(receipt)))));
-              showValue(record, C.handoffInput, receipt.request);
-              if (receipt.result) {
-                const out = resultSlot('receipt-result');
-                showComputeResult(out, receipt.result, { input: receipt.request });
-                record.appendChild(out);
-              } else showValue(record, C.receipt, receipt);
-              receiptInfo.appendChild(record);
-            } });
-          }));
-        }
-        receiptList.replaceChildren(items);
-      } });
-    });
-    section.append(filters, list, reg.node, recent.node);
-    return { section, refresh };
-  }
-
-  function setMode(next) {
-    if (disposed) return;
-    if (mode) panels.get(mode).scrollTop = body.scrollTop;
-    mode = next;
-    for (const [name, panel] of panels) {
-      const active = next === name;
-      panel.tab.setAttribute('aria-pressed', String(active));
-      if (active && !panel.element) {
-        const built = panel.build();
-        panel.element = built.section ?? built;
-        panel.activate = built.refresh;
-        content.appendChild(panel.element);
+  function command(cmd) {
+    field.focus?.();
+    if (cmd === 'clearAll') field.value = '';
+    else if (typeof field.executeCommand === 'function') field.executeCommand(cmd);
+    else {
+      const value = String(field.value ?? ''), start = field.selectionStart ?? value.length, end = field.selectionEnd ?? start;
+      if (cmd === 'deleteBackward') {
+        const at = end > start ? start : Math.max(0, start - 1);
+        field.value = value.slice(0, at) + value.slice(end);
+        field.setSelectionRange?.(at, at);
+      } else if (cmd === 'moveToNextChar' || cmd === 'moveToPreviousChar') {
+        const at = Math.max(0, Math.min(value.length, start + (cmd === 'moveToNextChar' ? 1 : -1)));
+        field.setSelectionRange?.(at, at);
       }
-      if (panel.element) panel.element.hidden = !active;
     }
-    body.scrollTop = panels.get(next).scrollTop ?? 0;
-    const current = panels.get(next);
-    if (!current.activated) {
-      current.activated = true;
-      void current.activate?.();
+    mathChanged();
+  }
+  const enterProse = (e) => {
+    if (e.key !== 'Enter' || e.shiftKey || e.altKey || e.ctrlKey || e.metaKey || e.isComposing || e.keyCode === 229) return;
+    e.preventDefault();
+    void submit();
+  };
+  const enterMath = (e) => {
+    if (e.key !== 'Enter' || e.shiftKey || e.altKey || e.ctrlKey || e.metaKey || e.isComposing || e.keyCode === 229) return;
+    e.preventDefault();
+    if (editingSpan || String(prose.value ?? '').trim()) commitMathIntoProse();
+    else void submit();
+  };
+  function wireMath(fieldNode) {
+    fieldNode.addEventListener('input', mathChanged);
+    fieldNode.addEventListener('keydown', enterMath);
+  }
+  wireMath(fallback);
+  prose.addEventListener('keydown', enterProse);
+  prose.addEventListener('input', () => {
+    editingSpan = null;
+    syncInsertLabel();
+    paintMixedPreview();
+    syncDraft();
+    updatePreview();
+  });
+  const registry = win?.customElements ?? kit.doc.defaultView?.customElements;
+  if (registry) {
+    const url = resolveStaticAssetUrl('/static/vendor/dist/mathlive.min.mjs', win);
+    const load = registry.get('math-field') ? Promise.resolve({}) : import(url);
+    void load.then(({ MathfieldElement = registry.get('math-field') }) => {
+      if (disposed || !MathfieldElement || !registry.get('math-field')) return;
+      MathfieldElement.fontsDirectory = resolveStaticAssetUrl('/static/vendor/dist/fonts', win);
+      MathfieldElement.soundsDirectory = null;
+      const mf = role(kit.el('math-field', 'cp-math-input'), 'math-field');
+      mf.setAttribute('aria-label', C.mathLabel);
+      mf.setAttribute('placeholder', '\\text{' + C.mathPlaceholder + '}');
+      mf.mathVirtualKeyboardPolicy = 'manual'; mf.smartFence = true; mf.smartSuperscript = true;
+      const active = kit.doc.activeElement === fallback;
+      mf.value = fallback.value;
+      field = mf;
+      wireMath(mf);
+      fieldSlot.replaceChildren(mf);
+      if (active) mf.focus?.();
+    }).catch(() => { /* The visible text input is already usable. */ });
+  }
+
+  function abort(key) {
+    requests.get(key)?.abort();
+    requests.delete(key);
+  }
+  async function request(key, url, body, timeoutMs) {
+    abort(key);
+    if (disposed) return null;
+    const flight = new AbortController();
+    requests.set(key, flight);
+    const opts = { signal: flight.signal, ...(timeoutMs ? { timeoutMs } : {}) };
+    let res;
+    try {
+      res = body === undefined ? await api.getJson(url, { ...opts, cache: 'no-store' }) : await api.postJson(url, body, opts);
+    } catch (error) { res = { ok: false, error: error?.message }; }
+    if (disposed || requests.get(key) !== flight) return null;
+    requests.delete(key);
+    return res;
+  }
+  const err = (res, label = C.error) => resultDetail(res, res?.data?.error || res?.error || label);
+
+  function updatePreview() {
+    const tex = activeFormula();
+    if (tex === lastMath && !strip.hidden && tex) return;
+    lastMath = tex;
+    if (previewTimer !== undefined) timers.clearTimeout(previewTimer);
+    previewTimer = undefined;
+    abort('inspect');
+    strip.hidden = !tex;
+    if (!tex) return;
+    inspectText.textContent = C.preview;
+    inspectText.classList.remove('warn');
+    previewTimer = timers.setTimeout(async () => {
+      previewTimer = undefined;
+      const res = await request('inspect', computeRoutes.inspect, { expr: tex, rhs: '', relation: '==', assumptions: [] });
+      if (!res) return;
+      const result = res.data || {};
+      const note = asArray(result.diagnostics).find((item) => ['error', 'warning'].includes(item?.severity));
+      inspectText.classList.toggle('warn', Boolean(note) || !res.ok || result.ok === false);
+      const preview = note?.message || (!res.ok || result.ok === false ? err(res, C.previewError) : '');
+      inspectText.textContent = '';
+      if (preview) inspectText.textContent = preview;
+      else if (result.preview_value !== undefined && result.preview_value !== '') inspectText.textContent = String(result.preview_value);
+      else {
+        const kind = result.preview_kind || result.kind;
+        let numeric;
+        if (['expression', 'eval'].includes(kind) && !asArray(result.assumptions).length) {
+          try { numeric = compileSafeMathFn(result.normalized)(NaN); } catch { /* Unsupported in the grapher grammar. */ }
+        }
+        if (own(C.previewKinds, kind)) inspectText.textContent = C.previewKinds[kind];
+        else if (Number.isFinite(numeric)) inspectText.textContent = `= ${Number(numeric.toPrecision(12))}`;
+        else if (result.latex) renderMath(inspectText, result.latex, false, { md, katex: win?.katex });
+        else inspectText.textContent = result.normalized || C.previewReady;
+      }
+      inspectText.title = inspectText.textContent;
+    }, 300);
+  }
+  function syncDraft() {
+    lastDraft = composeComputeMessage(mathText(), prose.value);
+    controller.setDraft(lastDraft, { silent: true });
+  }
+  function mathChanged() {
+    syncDraft();
+    updatePreview();
+  }
+  function prefill(tex, text) {
+    if (tex !== undefined) {
+      field.value = tex;
+      if (tex) setMathDock(true, { withKeypad: false });
+    }
+    controller.setDraft(composeComputeMessage(mathText(), text));
+    paintMixedPreview();
+    updatePreview();
+    prose.focus?.();
+  }
+  const visibleInput = () => ({ tex: mathText(), prose: String(prose.value ?? '').trim() });
+  async function submit() {
+    const state = controller.state;
+    if (state.submitting || state.activeJob || state.peerSaving || state.runtime?.busy) return;
+    const draft = visibleInput();
+    let question;
+    if (editingSpan && draft.tex) {
+      question = insertMathIntoDraft(prose.value, prose.value.length, prose.value.length, draft.tex, { editSpan: editingSpan }).value.trim();
+    } else {
+      question = composeComputeMessage(draft.tex, draft.prose);
+    }
+    if (!question && !state.pending) { notify?.(C.inputRequired, 'alert'); return; }
+    composer.closeMenus();
+    const compactOnly = draft.prose === '/compact';
+    const priorContext = compactOnly || !unseenQuick.length ? '' : unseenQuick.slice(-4).join('\n');
+    // Keep the formula until the controller has accepted the draft. New typing must survive failure recovery.
+    const sending = controller.submitAsk(question, { compactOnly, priorContext });
+    if (controller.state.submitting) {
+      if (compactOnly) controller.setDraft('');
+      else {
+        unseenQuick.length = 0;
+        editingSpan = null;
+        syncInsertLabel();
+        field.value = '';
+        prose.value = '';
+        paintMixedPreview();
+        setMathDock(false);
+        updatePreview();
+      }
+    }
+    await sending;
+  }
+  function inputLatex(input, result) {
+    if (typeof input === 'string' && input.trim()) return input.trim();
+    if (input?.lhs && input?.rhs && ['=', '==', '<', '<=', '>', '>='].includes(input.relation ?? '==')) {
+      return `${input.lhs} ${input.relation ?? '=='} ${input.rhs}`;
+    }
+    return input?.latex || input?.ascii || input?.expr || result?.input_latex || '';
+  }
+  function requestLean(context) {
+    const draft = visibleInput(), state = controller.state;
+    const formula = inputLatex(context.input, context.result);
+    if (state.submitting || state.activeJob || state.runtime?.busy || state.peerSaving) {
+      notify?.(C.finishTurnFirst, 'alert');
+      return;
+    }
+    if (draft.prose || state.pending || (draft.tex && draft.tex !== formula)) {
+      notify?.(C.keepDraft, 'alert');
+      return;
+    }
+    const assumptions = asArray(context.result.assumptions).filter((a) => a?.name && a.domain && a.domain !== 'unknown')
+      .map((a) => C.assume(a.name, a.domain)).join('；');
+    const prompt = [C.leanPrompt, assumptions && C.assumptions + '：' + assumptions,
+      !formula && formatExplainHandoff(context)].filter(Boolean).join('\n\n');
+    prefill(formula, prompt);
+    void submit();
+  }
+  function reverify({ input, result }, name, domain) {
+    const tex = inputLatex(input, result);
+    const assumptions = asArray(result.assumptions).filter((a) => typeof a?.name === 'string' && a.name !== name)
+      .map(({ name: symbol, domain: value }) => ({ name: symbol, domain: value }));
+    if (domain !== 'unknown') assumptions.push({ name, domain });
+    if (tex) void runQuick(tex, assumptions, false, domain === 'positive' ? C.setPositive(name) : C.assume(name, domain));
+    else if (input?.lhs && input?.rhs) {
+      const draft = { ...input, assumptions };
+      void runLocal(computeRoutes.verify, draft, { prose: [draft.lhs, draft.relation, draft.rhs].filter(Boolean).join(' '), input: draft, tool: 'compute_verify' });
     }
   }
-  for (const [name, build] of Object.entries({ verify: verificationPane, matrix: matrixPane, cas: casPane, library: libraryPane })) {
-    const tab = button(C.modes[name], `mode-${name}`, () => setMode(name));
-    modeRow.appendChild(tab);
-    panels.set(name, { tab, build });
+  function runQuick(tex, assumptions = [], preferGraph = false, label = '') {
+    return runLocal(computeRoutes.quick, { latex: tex, ascii: '', assumptions, timeout_s: 20 },
+      { tex, prose: label, input: tex, tool: preferGraph ? 'plot' : 'quick', preferGraph });
   }
-  paintStatus();
-  setMode('verify');
+  function fastCurrent(drawing) {
+    const tex = activeFormula();
+    if (!tex) return;
+    return runQuick(tex, [], drawing);
+  }
+  async function runLocal(url, payload, cell) {
+    const item = { ...cell, key: `local:${++localSeq}`, ts: Date.now() / 1000, output: null };
+    local.push(item);
+    paintTape(controller.state, { stick: true });
+    const res = await request(item.key, url, payload, url === computeRoutes.libraryCall ? 75_000 : 25_000);
+    if (!res) return;
+    item.output = res.data?.kind || res.data?.agreement || res.data?.diagnostics ? res.data
+      : { ok: false, agreement: 'failed', error: err(res) };
+    const summary = summarizeQuickRun(item);
+    if (summary) unseenQuick.push(summary);
+    paintTape(controller.state);
+  }
+
+  function turnCells(state) {
+    const byKey = new Map(), byEvent = new Map(), sequence = [];
+    for (const ev of state.events) {
+      if (!ev) continue;
+      const key = ev.turn_id || byEvent.get(ev.reply_to_event_id) || ev.id;
+      if (!key) continue;
+      if (!byKey.has(key)) {
+        const item = { key, ts: Number(ev.ts) || 0 };
+        byKey.set(key, item);
+        sequence.push(item);
+      }
+      if (ev.id) byEvent.set(ev.id, key);
+      const item = byKey.get(key);
+      if (ev.role === 'user') { item.user = ev; item.ts = Number(ev.ts) || item.ts; }
+      else if (ev.role === 'assistant' || ev.role === 'system_error') item.answer = ev;
+      else item.note = ev;
+    }
+    return { byKey, sequence };
+  }
+  function cellPair(key) {
+    const pair = kit.el('div', 'cp-pair');
+    pair.setAttribute('data-compute-cell', key);
+    const input = kit.el('div', 'cp-cell-in'), output = kit.el('div', 'cp-cell-out');
+    const inIndex = kit.el('span', 'cp-cell-idx'), outIndex = kit.el('span', 'cp-cell-idx');
+    const inBody = kit.el('div', 'cp-cell-input'), outBody = kit.el('div', 'cp-cell-output');
+    input.append(inIndex, inBody); output.append(outIndex, outBody); pair.append(input, output);
+    return { pair, input, output, inBody, outBody, inIndex, outIndex, cleanups: [] };
+  }
+  function paintInput(item, entry) {
+    const bare = item.user ? splitMessage(item.user.text) : { math: item.tex, prose: item.prose };
+    entry.inBody.replaceChildren();
+    if (bare.prose) {
+      const proseBox = kit.el('div', 'cp-cell-prose');
+      if (!renderMixedNodes(proseBox, bare.prose, { interactive: false })) proseBox.textContent = bare.prose;
+      entry.inBody.appendChild(proseBox);
+    }
+    if (bare.math) {
+      const math = kit.el('div', 'cp-cell-math');
+      renderMath(math, bare.math, false, { md, katex: win?.katex });
+      entry.inBody.appendChild(math);
+    }
+    const ev = item.user;
+    if (ev?.quoted) entry.inBody.appendChild(kit.el('blockquote', 'cc-quote', String(ev.quoted).slice(0, 800)));
+    for (const asset of asArray(ev?.assets)) {
+      const url = typeof asset === 'string' ? explainAssetUrl(asset) : asset?.asset ? explainAssetUrl(asset.asset) : asset?.url;
+      if (typeof url !== 'string' || !url.startsWith(explainRoutes.explainAsset)) continue;
+      const image = kit.el('img', 'cp-cell-attachment');
+      image.src = url; image.alt = asset?.filename || T.imageOnly; image.loading = 'lazy';
+      image.addEventListener('click', () => onImage?.(url, image.alt));
+      entry.inBody.appendChild(image);
+    }
+    entry.input.hidden = !entry.inBody.children.length;
+  }
+  function historyControls(answer, busy) {
+    if (!answer?.id || answer.role !== 'assistant') return null;
+    const footer = kit.el('div', 'cp-turn-actions');
+    const turnId = answer.turn_id || answer.reply_to_event_id || answer.id;
+    const retry = button(T.retrySame, 'retry', () => void controller.retryTurn(turnId));
+    retry.setAttribute('data-cp-turn-control', '');
+    retry.disabled = busy;
+    footer.appendChild(retry);
+    if (answer.attempts_count > 1) {
+      const version = Number(answer.active_version) || 1;
+      const prev = button('‹', 'attempt-prev', () => void controller.switchAttempt(turnId, version - 1), T.previousVersion);
+      const next = button('›', 'attempt-next', () => void controller.switchAttempt(turnId, version + 1), T.nextVersion);
+      for (const [control, boundary] of [[prev, version <= 1], [next, version >= answer.attempts_count]]) {
+        control.setAttribute('data-cp-turn-control', '');
+        if (boundary) control.setAttribute('data-cp-turn-boundary', '');
+        control.disabled = busy || boundary;
+      }
+      footer.append(prev, kit.el('span', '', `${version} / ${answer.attempts_count}`), next);
+    }
+    if (answer.context_excludable) {
+      footer.appendChild(button(answer.context_excluded ? T.contextRestore : T.contextExclude, 'turn-context', async () => {
+        const res = await api.postJson(explainRoutes.eventContext, { eid: controller.state.eid, event_id: answer.id, excluded: !answer.context_excluded });
+        if (res.ok && res.data) controller.applyContextUpdate(res.data);
+        else notify?.(err(res, T.contextUpdateFailed), 'alert');
+      }));
+    }
+    if (answer.status === 'failed' || answer.failed_turn_id) {
+      const fold = kit.el('details', 'cp-delete-check');
+      fold.append(kit.el('summary', '', T.delete), button(T.confirm, 'turn-delete', async () => {
+        const res = await api.postJson(explainRoutes.eventDelete, { eid: controller.state.eid, event_id: answer.id });
+        if (res.ok && res.data) controller.applyRemovedEvents(res.data);
+        else notify?.(err(res, T.deleteFailed), 'alert');
+      }, T.deleteFailedConfirm));
+      footer.appendChild(fold);
+    }
+    return footer;
+  }
+  function paintOutput(item, row, busy) {
+    clean(row.cleanups);
+    row.cleanups = [];
+    row.outBody.replaceChildren();
+    renderCleanups = row.cleanups;
+    try {
+      if (item.output) row.outBody.appendChild(renderComputePod({ ...podOptions, result: item.output, input: item.input,
+        tool: item.tool, preferGraph: item.preferGraph, registerCleanup: (fn) => row.cleanups.push(fn) }));
+      else if (item.tool) row.outBody.appendChild(kit.el('div', 'cp-pending', C.running));
+      else if (item.answer) {
+        const ev = item.answer;
+        const content = () => {
+          const nodes = [];
+          const blocks = asArray(ev.blocks);
+          if (blocks.length || (ev.text && !ev.error_text)) nodes.push(transcript.renderTurn({ role: 'assistant',
+            blocks: blocks.length ? blocks : [{ type: 'text', text: ev.text }] }, ev.source_sid, false));
+          if (ev.error_text) nodes.push(kit.el('div', 'cp-warning bad', ev.error_text));
+          return nodes;
+        };
+        if (ev.context_excluded) {
+          const fold = kit.el('details', 'cp-excluded');
+          fold.append(kit.el('summary', '', T.excludedPair), ...content());
+          row.outBody.appendChild(fold);
+        } else row.outBody.append(...content());
+        transcript.renderLeanChecks(row.outBody, ev);
+        const controls = historyControls(ev, busy);
+        if (controls) row.outBody.appendChild(controls);
+      } else if (item.note) row.outBody.appendChild(kit.el('p', 'cp-pod-text', item.note.text || item.note.summary || ''));
+    } finally { renderCleanups = null; }
+    row.output.hidden = !row.outBody.children.length;
+  }
+  function paintLive(blocks, turnId, row) {
+    if (!live || live.key !== turnId || live.row !== row || blocks.length < live.entries.length) {
+      if (live) {
+        clean(live.entries.flatMap((entry) => entry.cleanups));
+        live.box.remove();
+        live.row.output.hidden = !live.row.outBody.children.length;
+      }
+      live = null;
+    }
+    if (!row || !blocks.length) return;
+    if (!live) {
+      const box = kit.el('div', 'cp-live');
+      row.outBody.appendChild(box);
+      live = { key: turnId, row, box, entries: [] };
+    } else if (!live.box.parentNode) row.outBody.appendChild(live.box);
+    row.output.hidden = false;
+    for (let i = 0; i < blocks.length; i++) {
+      const fingerprint = JSON.stringify(blocks[i]);
+      const previous = live.entries[i];
+      if (previous?.fingerprint === fingerprint) continue;
+      const part = kit.el('div', 'cp-live-block'), cleanups = [];
+      renderCleanups = cleanups;
+      try { part.append(...transcript.renderBlock(blocks[i], '')); } finally { renderCleanups = null; }
+      if (previous) {
+        clean(previous.cleanups);
+        live.box.insertBefore(part, previous.part);
+        previous.part.remove();
+      } else live.box.appendChild(part);
+      live.entries[i] = { fingerprint, cleanups, part };
+    }
+  }
+  function paintTape(state, change = {}) {
+    const oldHeight = tape.scrollHeight || 0, oldTop = tape.scrollTop || 0;
+    const stick = change.stick === true || change.stick === 'bottom' || oldHeight - oldTop - (tape.clientHeight || 0) < 80;
+    const { byKey, sequence } = turnCells(state);
+    const blocks = asArray(state.liveBlocks);
+    const liveKey = state.liveTurnId || state.runtime?.active_turn_id || sequence.at(-1)?.key || 'live';
+    if (blocks.length && !byKey.has(liveKey)) sequence.push({ key: liveKey, ts: Date.now() / 1000 });
+    const all = [...sequence, ...local].sort((a, b) => a.ts - b.ts);
+    const keys = new Set(all.map((item) => item.key));
+    for (const [key, row] of rows) if (!keys.has(key)) {
+      clean(row.cleanups);
+      row.pair.remove();
+      rows.delete(key);
+    }
+    const busy = Boolean(state.activeJob || state.runtime?.busy || state.submitting);
+    const olderTurns = Math.floor((state.offset || 0) / 2);
+    let nextNode = cells.firstChild;
+    all.forEach((item, i) => {
+      const row = rows.get(item.key) || cellPair(item.key);
+      rows.set(item.key, row);
+      const number = olderTurns + i + 1;
+      row.inIndex.textContent = `In[${number}]`;
+      row.outIndex.textContent = `Out[${number}]`;
+      const input = JSON.stringify(item.user || [item.tex, item.prose]);
+      if (row.inputKey !== input) { row.inputKey = input; paintInput(item, row); }
+      const output = item.tool ? item.output : JSON.stringify([item.answer, item.note]);
+      if (row.outputKey !== output) { row.outputKey = output; paintOutput(item, row, busy); }
+      if (row.busy !== busy) {
+        row.busy = busy;
+        for (const control of row.outBody.querySelectorAll('[data-cp-turn-control]')) {
+          control.disabled = busy || control.hasAttribute('data-cp-turn-boundary');
+        }
+      }
+      if (row.pair !== nextNode) cells.insertBefore(row.pair, nextNode ?? null);
+      nextNode = row.pair.nextSibling;
+    });
+    const liveRow = blocks.length && !byKey.get(liveKey)?.answer ? rows.get(liveKey) : null;
+    paintLive(liveRow ? blocks : [], liveKey, liveRow);
+    earlier.hidden = !state.hasMoreBefore;
+    empty.hidden = all.length > 0;
+    if (change.prepend) tape.scrollTop = oldTop + (tape.scrollHeight || 0) - oldHeight;
+    else if (stick) tape.scrollTop = tape.scrollHeight;
+  }
+  function paintRuntime(state) {
+    const rt = state.runtime || {}, job = state.activeJob;
+    const busy = Boolean(rt.busy || job || state.submitting);
+    dock.hidden = !busy;
+    dock.classList.toggle('busy', busy);
+    const activity = asArray(rt.activities).findLast((x) => x?.status === 'running') || asArray(state.workers).at(-1);
+    phase.textContent = rt.phase_label || (job?.stage ? T.jobStage(job.stage) : T.thinking);
+    detail.textContent = activity ? [activity.label, activity.detail].filter(Boolean).join(' · ') : rt.phase_detail || '';
+    elapsed.textContent = rt.elapsed_s != null ? `${rt.elapsed_s}s` : '';
+    stop.disabled = state.submitting || (Boolean(job) && (!job.cancellable || state.cancelling.includes(job.job_id)));
+    send.disabled = busy || state.peerSaving;
+    warning.hidden = !state.contextWarning;
+    warningText.textContent = state.contextWarning || '';
+  }
+  function render(state) {
+    if (disposed) return;
+    const kind = state.change?.kind;
+    if (state.draft !== lastDraft) {
+      lastDraft = state.draft;
+      const recovered = splitMessage(state.draft);
+      prose.value = recovered.prose;
+      if (recovered.math) { field.value = recovered.math; }
+      paintMixedPreview();
+      updatePreview();
+    }
+    if (state.notice && state.notice.seq !== lastNotice) {
+      lastNotice = state.notice.seq;
+      notify?.(state.notice.text, state.notice.tone);
+    }
+    if (!['live', 'workers', 'watch'].includes(kind)) composer.render(state);
+    paintRuntime(state);
+    if (kind === 'live' && typeof win?.requestAnimationFrame === 'function') {
+      if (watchFrame === null) watchFrame = win.requestAnimationFrame(() => {
+        watchFrame = null;
+        if (!disposed) paintTape(controller.state);
+      });
+    } else if (!['config', 'notice', 'warning', 'watch', 'workers'].includes(kind)) paintTape(state, state.change);
+  }
+
+  const backdrop = role(kit.el('div', 'cp-drawer-backdrop'), 'library-drawer');
+  backdrop.hidden = true;
+  const drawer = kit.el('aside', 'cp-drawer');
+  drawer.setAttribute('role', 'dialog');
+  drawer.setAttribute('aria-label', C.libraryTitle);
+  const closeDrawer = button('×', 'library-close', () => setDrawer(false, { focus: true }), T.close);
+  const drawerHead = kit.el('div', 'cp-drawer-head');
+  drawerHead.append(kit.el('h2', '', C.libraryTitle), closeDrawer);
+  const drawerTabs = kit.el('div', 'cp-drawer-tabs');
+  const artifacts = button(C.library, 'library-artifacts', () => selectDrawer('library'));
+  const receipts = button(C.receipts, 'library-receipts', () => selectDrawer('receipts'));
+  drawerTabs.append(artifacts, receipts);
+  const searchWrap = kit.el('div', 'cp-drawer-search');
+  const search = role(kit.el('input', 'ws-input cp-search'), 'library-search');
+  search.type = 'search'; search.placeholder = C.librarySearch; search.setAttribute('aria-label', C.librarySearch);
+  searchWrap.appendChild(search);
+  const list = role(kit.el('div', 'cp-drawer-list'), 'library-list');
+  const drawerFoot = kit.el('div', 'cp-drawer-foot');
+  drawerFoot.append(kit.el('span', '', C.libraryLocal), button(C.register, 'ask-register', () => {
+    setDrawer(false); prefill(undefined, C.registerPrompt);
+  }, '', 'cp-chip primary'));
+  drawer.append(drawerHead, drawerTabs, searchWrap, list, drawerFoot);
+  backdrop.appendChild(drawer); element.appendChild(backdrop);
+  const inputsById = new Map();
+  let drawerCleanups = [];
+  backdrop.addEventListener('click', (e) => { if (e.target === backdrop) setDrawer(false, { focus: true }); });
+  backdrop.addEventListener('keydown', (e) => { if (e.key === 'Escape') { e.stopPropagation?.(); setDrawer(false, { focus: true }); } });
+  search.addEventListener('input', () => {
+    if (drawerTimer !== undefined) timers.clearTimeout(drawerTimer);
+    abort('drawer');
+    drawerTimer = timers.setTimeout(() => { drawerTimer = undefined; void refreshDrawer(); }, 180);
+  });
+  search.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' || e.isComposing) return;
+    e.preventDefault();
+    if (drawerTimer !== undefined) timers.clearTimeout(drawerTimer);
+    drawerTimer = undefined;
+    void refreshDrawer();
+  });
+  function selectDrawer(which, focus = false) {
+    drawerTab = which;
+    artifacts.setAttribute('aria-pressed', String(which === 'library'));
+    receipts.setAttribute('aria-pressed', String(which === 'receipts'));
+    searchWrap.hidden = which !== 'library';
+    if (focus) (which === 'library' ? search : receipts).focus?.();
+    void refreshDrawer();
+  }
+  function setDrawer(open, { focus = false } = {}) {
+    if (backdrop.hidden === !open) return;
+    backdrop.hidden = !open;
+    tape.inert = composerDock.inert = open;
+    onDrawerChange?.(open, focus);
+    if (open) selectDrawer(drawerTab, true);
+    else {
+      if (drawerTimer !== undefined) timers.clearTimeout(drawerTimer);
+      drawerTimer = undefined;
+      abort('drawer');
+      abort('receipt');
+      clean(drawerCleanups); drawerCleanups = [];
+      list.replaceChildren();
+    }
+  }
+  function renderArtifact(artifact) {
+    const spec = artifact.spec || artifact, id = artifact.id || artifact.artifact_id || spec.id;
+    if (typeof id !== 'string' || !id) return null;
+    const card = role(kit.el('article', 'cp-artifact'), 'artifact');
+    card.setAttribute('data-artifact-id', id);
+    const title = kit.el('div', 'cp-artifact-title'), status = artifact.latest_verification || asArray(artifact.verification_history)[0];
+    const passed = typeof status?.passed === 'boolean' ? status.passed : artifact.last_verified_ok;
+    const badge = kit.el('span', `cp-badge ${passed === true ? 'good' : passed === false ? 'bad' : 'info'}`,
+      passed === true ? C.passed : passed === false ? C.notPassed : C.notChecked);
+    badge.title = status?.summary || artifact.last_verified_summary || '';
+    title.append(kit.el('strong', '', spec.title || id), badge);
+    card.appendChild(title);
+    if (spec.math_spec) {
+      const math = kit.el('div', 'cp-artifact-math');
+      renderMath(math, spec.math_spec, true, { md, katex: win?.katex });
+      card.appendChild(math);
+    }
+    const meta = [spec.category, spec.engine, ...asArray(spec.tags)].filter(Boolean).join(' · ');
+    if (meta) card.appendChild(kit.el('div', 'cp-artifact-meta', meta));
+    if (spec.summary) card.appendChild(kit.el('div', 'cp-artifact-summary', spec.summary));
+    const actions = kit.el('div', 'cp-pod-actions');
+    const inputs = role(kit.el('textarea', 'ws-input ex-note-edit cp-artifact-inputs'), 'artifact-inputs');
+    inputs.rows = 2; inputs.value = inputsById.get(id) || '{}'; inputs.setAttribute('aria-label', C.inputs);
+    inputs.addEventListener('input', () => inputsById.set(id, inputs.value));
+    const inputBox = kit.el('div', 'cp-artifact-form'); inputBox.hidden = true;
+    const toggle = button(C.libraryCall, 'library-call', () => {
+      inputBox.hidden = !inputBox.hidden;
+      toggle.setAttribute('aria-expanded', String(!inputBox.hidden));
+      if (!inputBox.hidden) inputs.focus?.();
+    });
+    toggle.setAttribute('aria-expanded', 'false');
+    const run = button(C.libraryRun, 'library-run', () => {
+      let parsed;
+      try { parsed = JSON.parse(inputs.value); } catch { /* Show the localized error below. */ }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) { notify?.(C.invalidObject, 'alert'); inputs.focus?.(); return; }
+      setDrawer(false, { focus: true });
+      void runLocal(computeRoutes.libraryCall, { artifact_id: id, inputs: parsed },
+        { tex: spec.math_spec, prose: `${spec.title || id} · ${C.libraryCall}`, input: { artifact_id: id, inputs: parsed }, tool: 'library_call' });
+    });
+    inputBox.append(inputs, run);
+    actions.append(button(C.libraryInsert, 'library-insert', () => {
+      setDrawer(false); prefill(spec.math_spec || undefined, C.libraryHint(id));
+    }, '', 'cp-chip primary'), toggle);
+    card.append(actions, inputBox);
+    return card;
+  }
+  async function openReceipt(id) {
+    const res = await request('receipt', `${computeRoutes.receiptItem}${encodeURIComponent(id)}`);
+    if (!res || backdrop.hidden || drawerTab !== 'receipts') return;
+    clean(drawerCleanups); drawerCleanups = [];
+    const receipt = res.data?.receipt;
+    const back = button(T.back, 'receipt-back', () => void refreshDrawer());
+    if (!receipt) { list.replaceChildren(back, kit.el('div', 'cp-warning bad', err(res, C.receiptMissing))); return; }
+    const pod = renderComputePod({ ...podOptions, input: receipt.request, result: { ...receipt.result, receipt_id: receipt.receipt_id || id },
+      tool: receipt.kind, registerCleanup: (fn) => drawerCleanups.push(fn) });
+    list.replaceChildren(back, pod);
+  }
+  async function refreshDrawer() {
+    if (backdrop.hidden) return;
+    clean(drawerCleanups); drawerCleanups = [];
+    const searching = drawerTab === 'library';
+    list.replaceChildren(kit.el('p', 'cp-empty', T.loading));
+    abort('receipt');
+    const url = searching ? `${computeRoutes.library}?${new URLSearchParams({ q: search.value.trim(), limit: '20' })}` : `${computeRoutes.receipts}?limit=20`;
+    const res = await request('drawer', url);
+    if (!res) return;
+    if (!res.ok || res.data?.ok === false) { list.replaceChildren(kit.el('p', 'cp-warning bad', err(res, T.loadFailed))); return; }
+    const nodes = searching ? asArray(res.data?.artifacts).map(renderArtifact).filter(Boolean) : asArray(res.data?.receipts).flatMap((item) => {
+      const id = item.receipt_id || item.id;
+      return typeof id === 'string' ? [button([id, item.kind].filter(Boolean).join(' · '), 'receipt-open', () => void openReceipt(id))] : [];
+    });
+    list.replaceChildren(...(nodes.length ? nodes : [kit.el('p', 'cp-empty', searching ? C.libraryEmpty : C.receiptsEmpty)]));
+  }
+  async function refreshStatus() {
+    const res = await request('status', computeRoutes.status);
+    if (!res) return;
+    const data = res.data || {}, py = data.python || {}, sage = data.sage || {}, lean = data.lean || {};
+    const engines = [[`SymPy ${py.sympy || ''}`.trim(), py.available], [`SageMath ${sage.version || ''}`.trim(), sage.available],
+      [`Lean 4 ${lean.version || ''}`.trim(), lean.available]];
+    const ready = engines.filter(([, ok]) => ok === true).length;
+    const tone = !res.ok || data.ok === false || !ready ? 'bad' : ready === engines.length && sage.fricas_available !== false && lean.has_mathlib !== false ? 'good' : 'warn';
+    const tooltip = engines.map(([name, ok]) => `${name}：${ok === true ? C.available : ok === false ? C.unavailable : C.unknownStatus}`);
+    if (sage.fricas_available === false) tooltip.push(C.fricasUnavailable);
+    if (lean.has_mathlib === false) tooltip.push(C.mathlibUnavailable);
+    if (sage.fricas_version) tooltip.push(`FriCAS ${sage.fricas_version}`);
+    onHealth?.({ tone, title: tooltip.join(' · ') });
+  }
+  showKeyTab('calc');
+  setKeypad(false);
+  setMathDock(false);
+  paintMixedPreview();
+  updatePreview();
+  render(controller.state);
   return {
-    element,
-    refreshStatus,
+    element, controller, refreshStatus, render, setDrawer, toggleDrawer: () => setDrawer(backdrop.hidden),
+    closeMenus: composer.closeMenus, ingestFiles: composer.ingestFiles,
+    appendDraft(text) { prefill(undefined, String(prose.value ?? '') + text); },
+    setDraft(text) { controller.setDraft(text); prose.focus?.(); },
     dispose() {
       disposed = true;
-      for (const cleanup of listeners) cleanup();
-      for (const flight of activeRequests.values()) flight.abort();
-      activeRequests.clear();
+      if (previewTimer !== undefined) timers.clearTimeout(previewTimer);
+      if (drawerTimer !== undefined) timers.clearTimeout(drawerTimer);
+      if (watchFrame !== null) win?.cancelAnimationFrame?.(watchFrame);
+      for (const request of requests.values()) request.abort();
+      requests.clear();
+      clean(drawerCleanups);
+      for (const row of rows.values()) clean(row.cleanups);
+      if (live) clean(live.entries.flatMap((entry) => entry.cleanups));
       element.remove();
     },
   };

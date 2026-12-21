@@ -57,6 +57,7 @@ LAZY_ASSET_NAMES = (
     "markdown-it.min.js",
     "katex.min.js",
     "katex.min.css",
+    "mathlive.min.mjs",
     "mathsplit.js",
     "mathsplit.min.js",
     "pdf_viewer.css",

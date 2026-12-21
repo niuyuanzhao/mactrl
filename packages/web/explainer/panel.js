@@ -1,4 +1,4 @@
-// Explainer controller: the single continuous explain stream (eid 'main') against the legacy wire
+// Explainer controller: a continuous explain or compute stream against the legacy wire
 // protocol: history paging, search, live watch deltas, background jobs, composer drafts with
 // failure recovery, configuration and selection hand-off. DOM-free; the view renders snapshots.
 import { createWatchClient } from '../shared/events.js';
@@ -19,6 +19,7 @@ const WATCH_RETRY_MAX_MS = 15000;
 
 export function createExplainerController({
   api,
+  eid = MAIN_EID,
   watchFactory = (url) => new EventSource(url),
   watchUrl = explainRoutes.watch,
   socketFactory = null,
@@ -31,7 +32,6 @@ export function createExplainerController({
   if (!api || typeof api.getJson !== 'function' || typeof api.postJson !== 'function') {
     throw new TypeError('Expected an api client with getJson and postJson.');
   }
-  const eid = MAIN_EID;
   const jobs = new Map();
   const cancelling = new Set();
   const workersByJob = new Map();
@@ -326,7 +326,7 @@ export function createExplainerController({
   }
 
   function applyContextUpdate(data) {
-    if (!data || data.eid !== eid || !Array.isArray(data.event_ids)) return false;
+    if (!data || (data.eid || MAIN_EID) !== eid || !Array.isArray(data.event_ids)) return false;
     const turnId = data.context_turn_id || data.event_ids[1];
     if (!turnId) return false;
     const ids = new Set(data.event_ids);
@@ -367,7 +367,8 @@ export function createExplainerController({
 
   // Jobs
   function updateJob(job, paint = true) {
-    if (!job || !job.job_id) return false;
+    if (!job?.job_id || (job.eid || MAIN_EID) !== eid) return false;
+    if (!job.eid) job = { ...job, eid };
     const previous = jobs.get(job.job_id);
     if (previous && (previous.updated_at > job.updated_at ||
         (previous.updated_at === job.updated_at && previous.status === job.status && previous.stage === job.stage))) return false;
@@ -481,10 +482,10 @@ export function createExplainerController({
   }
 
   // Composer
-  async function submitAsk(rawText, { compactOnly = false } = {}) {
+  async function submitAsk(rawText, { compactOnly = false, priorContext = '' } = {}) {
     if (closed) return { ok: false, reason: 'closed' };
     if (submitting || activeJob() || (!compactOnly && peerSaving)) return { ok: false, reason: 'busy' };
-    const built = buildAskBody(rawText, composer.pending, { eid, compactOnly });
+    const built = buildAskBody(rawText, composer.pending, { eid, compactOnly, priorContext });
     if (!built.ok) {
       setNotice(built.hasContextRefs ? T.askNeedsQuestion : T.askNeedsInput, 'alert');
       return { ok: false, reason: 'empty' };
@@ -618,6 +619,7 @@ export function createExplainerController({
 
   function handleWatchEvent(msg) {
     if (closed || !msg || !msg.type || msg.type === 'ping') return;
+    if (msg.type !== 'explain_config' && (msg.eid || MAIN_EID) !== eid) return;
     if (observeEpoch(msg)) {
       watch?.reconnectWithCursor(null);
       handleResync({ force: true });
@@ -639,11 +641,11 @@ export function createExplainerController({
         const key = msg.job_id || msg.eid || MAIN_EID;
         if ((msg.workers || []).length) workersByJob.set(key, msg);
         else workersByJob.delete(key);
-        if ((msg.eid || MAIN_EID) === eid) notify({ kind: 'workers' });
+        notify({ kind: 'workers' });
         break;
       }
       case 'explain_runtime_status': {
-        if (!msg.status || (msg.eid || msg.status.eid || MAIN_EID) !== eid) return;
+        if (!msg.status) return;
         runtime = msg.status;
         if (Array.isArray(msg.status.live_blocks) && msg.status.busy) {
           liveTurnId = msg.status.active_turn_id || liveTurnId;
@@ -655,7 +657,6 @@ export function createExplainerController({
         break;
       }
       case 'explain_live_delta':
-        if ((msg.eid || MAIN_EID) !== eid) return;
         liveTurnId = msg.turn_id || liveTurnId;
         liveBlocks = Array.isArray(msg.blocks) ? msg.blocks : [];
         notify({ kind: 'live' });
@@ -774,7 +775,8 @@ export function createExplainerController({
       },
       onEvent: handleWatchEvent,
       onResync: (data) => {
-        if (closed) return;
+        // An unscoped watch handshake resynchronizes the transport, not a particular notebook.
+        if (closed || (data?.eid && data.eid !== eid)) return;
         const epochChanged = observeEpoch(data);
         handleResync({ force: epochChanged });
       },

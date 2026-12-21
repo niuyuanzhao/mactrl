@@ -16,7 +16,10 @@ from mpcore.fs import write_file_locked
 from mpexplainer.runtime import (
     DEFAULT_SYSTEM_PROMPT, ClaudeExplainRuntime, ExplainRuntimeConfig, IcloudContextFormatter, IcloudMaterializer,
 )
-from mpexplainer.settings import NATIVE_EFFORT_LEVELS, NATIVE_MODEL_ALIASES, ExplainerSettings, default_tools_python
+from mpexplainer.settings import (
+    EXPLAIN_TOOLS_SERVER_NAME, NATIVE_EFFORT_LEVELS, NATIVE_MODEL_ALIASES, ExplainerSettings,
+    default_tools_python, resolve_secret_env,
+)
 from mpexplainer.tools_mcp import ExplainToolsConfig
 
 EventCallback = Callable[[dict[str, Any]], None]
@@ -122,13 +125,14 @@ def system_prompt_for(settings: ExplainerSettings) -> str:
 
 
 def _package_roots() -> list[str]:
+    import mpcompute
     import mpcore
     import mpexplainer
     import mpknowledge
     import mptranscripts
 
     roots: list[str] = []
-    for module in (mpcore, mpexplainer, mptranscripts, mpknowledge):
+    for module in (mpcore, mpexplainer, mptranscripts, mpknowledge, mpcompute):
         root = str(Path(module.__file__).resolve().parent.parent)
         if root not in roots:
             roots.append(root)
@@ -142,6 +146,30 @@ def tools_server_entry(settings: ExplainerSettings, config_file: Path) -> dict[s
         "args": ["-m", "mpexplainer.tools_mcp", "--config", str(config_file)],
         "env": {"PYTHONPATH": os.pathsep.join(_package_roots())},
     }
+
+
+def build_external_mcp_servers(
+    settings: ExplainerSettings, broker: CredentialBroker | None = None,
+) -> tuple[dict[str, dict[str, Any]], dict[str, tuple[str, ...]]]:
+    """Project enabled declarations into native MCP config and tool rules without starting servers."""
+    servers: dict[str, dict[str, Any]] = {}
+    allowlist: dict[str, tuple[str, ...]] = {}
+    for name, server in settings.external_mcp_servers.items():
+        if not server.enabled:
+            continue
+        entry: dict[str, Any] = {"type": server.type}
+        if server.type == "stdio":
+            entry.update(command=server.command, args=list(server.args))
+            env = dict(server.env)
+            if broker is not None:
+                env.update(resolve_secret_env(server.secret_env, broker))
+            if env:
+                entry["env"] = env
+        else:
+            entry["url"] = server.url
+        servers[name] = entry
+        allowlist[name] = tuple(sorted({tool.strip() for tool in server.allowed_tools if tool.strip()}))
+    return servers, allowlist
 
 
 def write_tools_config(path: Path, tools_config: ExplainToolsConfig) -> None:
@@ -195,12 +223,16 @@ def build_runtime(
     icloud_context_formatter: IcloudContextFormatter | None = None,
     release_lease_factory: ReleaseLeaseFactory | None = None,
 ) -> ClaudeExplainRuntime:
-    """Construct the persistent native Claude CLI runtime with the ExplainTools MCP server attached."""
-    mcp_servers = None
+    """Construct the persistent native Claude CLI runtime with the configured MCP servers attached."""
+    external_servers, allowlist = build_external_mcp_servers(settings, broker)
+    if allowlist and "external_mcp_allowlist" not in runtime_config.model_fields_set:
+        runtime_config = runtime_config.model_copy(update={"external_mcp_allowlist": allowlist})
+    mcp_servers = {}
     if settings.tools_mcp and tools_config is not None:
         config_file = Path(os.path.realpath(runtime_config.cache_dir)) / "explain-runtime" / "tools-config.json"
         write_tools_config(config_file, tools_config)
-        mcp_servers = {"ExplainTools": tools_server_entry(settings, config_file)}
+        mcp_servers[EXPLAIN_TOOLS_SERVER_NAME] = tools_server_entry(settings, config_file)
+    mcp_servers.update(external_servers)
     lease, unavailable = None, ""
     if settings.pin_binary and pin_root is not None:
         lease, unavailable = make_release_lease(

@@ -56,6 +56,7 @@ ALLOWED_DEPS: dict[str, set[str]] = {
         "mptranscripts",
         "mpdocuments",
         "mpknowledge",
+        "mpcompute",
         "mpexplainer",
         "mpvoice",
         "mpnotifications",
@@ -63,7 +64,8 @@ ALLOWED_DEPS: dict[str, set[str]] = {
     "mpdocuments": {"mpcore", "mpworkspace"},
     "mptranscripts": {"mpcore"},
     "mpknowledge": {"mpcore", "mpworkspace"},
-    "mpexplainer": {"mpcore", "mpworkspace", "mpknowledge", "mptranscripts", "mpclaude"},
+    "mpcompute": {"mpcore"},
+    "mpexplainer": {"mpcore", "mpworkspace", "mpknowledge", "mptranscripts", "mpclaude", "mpcompute"},
     "mpvoice": {"mpcore", "mpworkspace", "mptranscripts"},
     "mpnotifications": {"mpcore", "mpworkspace"},
     "mpclaude": {"mpcore", "mptranscripts"},
@@ -80,6 +82,7 @@ ALLOWED_DEPS: dict[str, set[str]] = {
 WORKSPACE_BUNDLES: frozenset[str] = frozenset({
     "mpdocuments",
     "mpknowledge",
+    "mpcompute",
     "mpexplainer",
     "mpvoice",
     "mpnotifications",
@@ -111,6 +114,7 @@ PRODUCT_PACKAGES: frozenset[str] = frozenset({
     "mpdocuments",
     "mptranscripts",
     "mpknowledge",
+    "mpcompute",
     "mpexplainer",
     "mpvoice",
     "mpnotifications",
@@ -581,7 +585,7 @@ def test_optional_leaf_tools_are_strictly_isolated() -> None:
 def test_every_package_has_complete_pyproject_toml() -> None:
     """Every Python package under platform/packages/ owns a complete, version-aligned pyproject.toml."""
     pkgs = _discover_packages()
-    assert len(pkgs) == 22, f"Expected 22 Python packages, found {len(pkgs)}: {sorted(pkgs)}"
+    assert len(pkgs) == 23, f"Expected 23 Python packages, found {len(pkgs)}: {sorted(pkgs)}"
 
     internal_dists: set[str] = set()
     pyproject_data: dict[str, tuple[Path, dict]] = {}

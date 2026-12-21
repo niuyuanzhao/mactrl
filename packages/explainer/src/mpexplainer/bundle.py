@@ -55,12 +55,13 @@ from mpexplainer.runtime import (
 )
 from mpexplainer.settings import (
     NATIVE_EFFORT_LEVELS,
-    resolve_secret_env,
     ExplainerSettings,
+    ExternalMcpServer,
     alias_route,
     load_explainer_settings,
     native_model_catalog,
     read_managed_settings_env,
+    resolve_secret_env,
 )
 from mpexplainer.stream import blocks_plain_text, note_event, project_stream, remediation_proposal
 from mpexplainer.tools_mcp import ExplainToolsConfig
@@ -384,6 +385,7 @@ class ExplainerBundle(ExplainTurnsMixin):
         evidence_store: EvidenceStore | None = None,
         settings: ExplainerSettings | None = None,
         snippet_verifier: LeanSnippetVerifier | None = None,
+        owns_snippet: bool = True,
         knowledge_services: Any | None = None,
         ui_config_file: Path | None = None,
         proposals: ProposalQueue | None = None,
@@ -393,6 +395,7 @@ class ExplainerBundle(ExplainTurnsMixin):
         self._engine = engine
         self._settings = settings if settings is not None else ExplainerSettings()
         self._snippet = snippet_verifier
+        self._owns_snippet = owns_snippet
         self._knowledge_services = knowledge_services
         self._owns_knowledge = owns_knowledge
         self._ui_config_file = ui_config_file
@@ -466,6 +469,8 @@ class ExplainerBundle(ExplainTurnsMixin):
         attest_secret: str | None = None,
         remediate_sender: RemediateSender | None = None,
         knowledge_services: Any | None = None,
+        compute_service: Any | None = None,
+        compute_mcp_url: str | None = None,
         icloud_materializer: IcloudMaterializer | None = None,
         icloud_context_formatter: IcloudContextFormatter | None = None,
         release_lease_factory: ReleaseLeaseFactory | None = None,
@@ -515,9 +520,27 @@ class ExplainerBundle(ExplainTurnsMixin):
             state_sandbox = config.state_dir / "lean-sandbox"
             cache_sandbox = config.cache_dir / "lean-sandbox"
             lean_sandbox = cache_sandbox if (not state_sandbox.exists() and cache_sandbox.exists()) else state_sandbox
-        snippet = LeanSnippetVerifier(
+        shared_lean = getattr(compute_service, "lean", None) if compute_service is not None else None
+        owns_snippet = shared_lean is None
+        snippet = shared_lean if shared_lean is not None else LeanSnippetVerifier(
             lean_sandbox, executable=settings.lean.executable, project_roots=settings.lean.project_roots,
         )
+        effective_settings = settings
+        clean_compute_url = str(compute_mcp_url or "").strip()
+        if clean_compute_url and not any(name.casefold() == "compute" for name in settings.external_mcp_servers):
+            effective_settings = settings.model_copy(
+                update={
+                    "external_mcp_servers": {
+                        **settings.external_mcp_servers,
+                        "compute": ExternalMcpServer(
+                            type="http",
+                            url=clean_compute_url,
+                            allowed_tools=["*"],
+                            enabled=True,
+                        ),
+                    }
+                }
+            )
         if attest_secret is None:
             if settings.concept_hook_key_file is not None:
                 hook_key = settings.concept_hook_key_file.expanduser()
@@ -576,8 +599,9 @@ class ExplainerBundle(ExplainTurnsMixin):
                 release_lease_factory if release_lease_factory is not None else default_release_lease_factory()
             )
             runtime = build_runtime(
-                settings, resolved_rt_cfg, tools_config=tools_config,
+                effective_settings, resolved_rt_cfg, tools_config=tools_config,
                 on_event=lambda ev: holder[0]._on_runtime_event(ev) if holder else None,
+                broker=CredentialBroker(),
                 pin_root=config.state_dir / "explain-pinned",
                 icloud_materializer=icloud_materializer,
                 icloud_context_formatter=icloud_context_formatter,
@@ -597,8 +621,9 @@ class ExplainerBundle(ExplainTurnsMixin):
             state_file=resolved_state,
             attest_secret=attest_secret,
             remediate_sender=remediate_sender,
-            settings=settings,
+            settings=effective_settings,
             snippet_verifier=snippet,
+            owns_snippet=owns_snippet,
             knowledge_services=knowledge_services,
             ui_config_file=config.state_dir / "explain-config.json",
             proposals=ProposalQueue(config.cache_dir),
@@ -2506,6 +2531,8 @@ class ExplainerBundle(ExplainTurnsMixin):
         self._bg_tasks.clear()
         if self._runtime is not None:
             self._runtime.close_sync()
+        if self._owns_snippet and self._snippet is not None and hasattr(self._snippet, "close"):
+            self._snippet.close()
         if self._asset_fd is not None:
             os.close(self._asset_fd)
             self._asset_fd = None

@@ -20,6 +20,7 @@ requires:
     - libreoffice
   python:
     - "claude-workspace>=0.2.0,<0.3.0"
+    - "mactrl-compute>=0.2.0,<0.3.0"
     - cryptography
     - nbconvert
     - nbformat
@@ -60,6 +61,7 @@ services:
       - "--ui-prefs-file={vars.workspace_ui_prefs}"
       - "--enable=documents"
       - "--enable=transcripts"
+      - "--enable=compute"
       - "--enable=explainer"
       - "--enable=knowledge"
       - "--enable=voice"
@@ -157,6 +159,10 @@ mcp_servers:
     args: []
     env: {}
     purpose: Concept explanation handoff for the current turn, verified by the host.
+  compute:
+    type: http
+    url: http://127.0.0.1:8850/mcp/compute
+    purpose: Deterministic multi-engine math computation (SymPy/SciPy, SageMath+FriCAS, Lean 4 verify/goal) and GoSFAP executable artifact library.
 claude_settings_fragment: {}
 uninstall:
   - [workspace-ctl, codeserver, uninstall, --profile, "{profile}"]

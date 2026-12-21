@@ -46,13 +46,14 @@ from mpworkspace.tmux_ops import NativeSelectionBridge, ensure_systerm_key
 _BUNDLE_FACTORIES: dict[str, tuple[str, str]] = {
     "transcripts": ("mptranscripts.bundle", "TranscriptsBundle"),
     "knowledge": ("mpknowledge.bundle", "KnowledgeBundle"),
+    "compute": ("mpcompute.bundle", "ComputeBundle"),
     "explainer": ("mpexplainer.bundle", "ExplainerBundle"),
     "documents": ("mpdocuments.bundle", "DocumentsBundle"),
     "voice": ("mpvoice.bundle", "VoiceBundle"),
     "notifications": ("mpnotifications.bundle", "NotificationsBundle"),
     "control-panel": ("mpworkspace.control_panel", "ControlPanelBundle"),
 }
-_PROVIDER_ORDER = ("transcripts", "knowledge", "documents")
+_PROVIDER_ORDER = ("transcripts", "knowledge", "documents", "compute")
 _SETTINGS_CODECS = {".yaml": "yaml", ".yml": "yaml", ".toml": "toml", ".json": "json"}
 _UPLOAD_MAX_BODY = 2 * 1024**3 + 1024**2
 _MAX_BUFFER = 64 * 1024**2
@@ -144,7 +145,7 @@ def load_optional_bundles(
         seen.add(name)
         ordered.append(name)
 
-    # Providers first: the explainer borrows transcript, knowledge, and iCloud services.
+    # Providers first: the explainer borrows transcript, knowledge, iCloud, and compute services.
     ordered = [n for n in _PROVIDER_ORDER if n in seen] + [n for n in ordered if n not in _PROVIDER_ORDER]
 
     loaded: list[OptionalBundle] = []
@@ -158,6 +159,7 @@ def load_optional_bundles(
                 store = getattr(by_name.get("transcripts"), "store", None)
                 services = getattr(by_name.get("knowledge"), "services", None)
                 documents = by_name.get("documents")
+                compute = by_name.get("compute")
                 if store is not None:
                     kwargs["transcript_port"] = store
                 if services is not None:
@@ -169,6 +171,13 @@ def load_optional_bundles(
                         kwargs["icloud_materializer"] = fetcher
                     if callable(formatter):
                         kwargs["icloud_context_formatter"] = formatter
+                if compute is not None:
+                    compute_svc = getattr(compute, "service", None)
+                    if compute_svc is not None:
+                        kwargs["compute_service"] = compute_svc
+                    port = getattr(config, "public_port", None)
+                    if isinstance(port, int) and port > 0:
+                        kwargs["compute_mcp_url"] = f"http://127.0.0.1:{port}/mcp/compute"
             bundle = bundle_cls.from_workspace_config(config, **kwargs)
             loaded.append(bundle)
             by_name[name] = bundle

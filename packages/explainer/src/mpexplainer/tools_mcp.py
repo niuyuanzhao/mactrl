@@ -1,9 +1,10 @@
-"""ExplainTools: the stdio MCP server the native explainer CLI child uses for read-only tools.
+"""ExplainTools: the stdio MCP server the native explainer CLI child uses for host-coupled read-only tools.
 
-Nine tools: workspace PDF pages, linked source transcripts, the explain stream's own
-history, Lean snippet verification, knowledge search/list/read, and two proposal tools
-that only append to a per-stream event queue. The host drains that queue after a turn
-succeeds and discards it after a failure, so drafts never bypass user approval.
+Eight tools: workspace PDF pages, linked source transcripts, the explain stream's own
+history, knowledge search/list/read, and two proposal tools that only append to a
+per-stream event queue. The host drains that queue after a turn succeeds and discards
+it after a failure, so drafts never bypass user approval. Mathematical computation and
+Lean 4 verification/LSP goals live in the shared ``compute`` MCP server.
 """
 
 from __future__ import annotations
@@ -23,7 +24,6 @@ from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, ConfigDict, Field
 
-from mpexplainer.lean_snippet import LeanSnippetVerifier
 from mpexplainer.runtime import _validate_workspace_read_path
 from mpexplainer.settings import LeanSettings
 
@@ -90,18 +90,16 @@ def _format_turn(turn: dict[str, Any]) -> dict[str, Any]:
 class ExplainTools:
     """Implementation of the ExplainTools tool set (directly callable in tests)."""
 
-    def __init__(self, config: ExplainToolsConfig, *, knowledge: Any | None = None, view: Any | None = None,
-                 lean: LeanSnippetVerifier | None = None) -> None:
+    def __init__(self, config: ExplainToolsConfig, *, knowledge: Any | None = None, view: Any | None = None) -> None:
         self._config = config
         self._workspace_root = Path(os.path.realpath(config.workspace_root))
         self._events_file = mcp_events_file(config.cache_dir, config.eid)
         self._knowledge = knowledge
         self._view = view
-        self._lean = lean
 
     @classmethod
     def from_config(cls, config: ExplainToolsConfig) -> ExplainTools:
-        """Build the tool set with transcript view, knowledge services and Lean verifier from config."""
+        """Build the tool set with transcript view and knowledge services from config."""
         view = None
         if config.sessions_root is not None or config.claude_config_dir is not None:
             from mptranscripts.sessions import SessionLocator
@@ -124,9 +122,7 @@ class ExplainTools:
                 state_dir=config.state_dir,
                 cache_dir=config.cache_dir,
             )
-        sandbox = config.lean.sandbox_dir or config.cache_dir / "lean-sandbox"
-        lean = LeanSnippetVerifier(sandbox, executable=config.lean.executable, project_roots=config.lean.project_roots)
-        return cls(config, knowledge=knowledge, view=view, lean=lean)
+        return cls(config, knowledge=knowledge, view=view)
 
     def close(self) -> None:
         """Release knowledge resources owned by the tool set."""
@@ -275,14 +271,6 @@ class ExplainTools:
             out["hits"] = hits
         return out
 
-    def lean_verify(self, code: str, goal: str = "") -> dict[str, Any]:
-        """Compile a Lean 4 snippet with the local toolchain; verified only on a complete clean result."""
-        if self._lean is None:
-            return _error("Lean verification is not configured.")
-        result = self._lean.verify(str(code or ""))
-        result["goal"] = str(goal or "").strip()
-        return result
-
     def kb_search(self, query: str, top_k: int = 8) -> dict[str, Any]:
         """Hybrid RAG search over vault notes and memories plus a compact learner profile."""
         if self._knowledge is None:
@@ -386,13 +374,12 @@ class ExplainTools:
 
 
 def create_explain_tools_server(tools: ExplainTools) -> MCPServer:
-    """Register the nine ExplainTools tools on an MCP SDK server."""
+    """Register the eight ExplainTools tools on an MCP SDK server."""
     server = MCPServer(name=SERVER_NAME, instructions="Read-only explainer tools; proposals need user approval.")
     read_only = (
         ("ws_read_pdf", tools.ws_read_pdf),
         ("read_source_transcript", tools.read_source_transcript),
         ("read_explain_history", tools.read_explain_history),
-        ("lean_verify", tools.lean_verify),
         ("kb_search", tools.kb_search),
         ("kb_list_notes", tools.kb_list_notes),
         ("kb_read_note", tools.kb_read_note),

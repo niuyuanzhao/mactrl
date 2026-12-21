@@ -485,7 +485,7 @@ def test_lean_snippet_without_toolchain_or_mathlib_is_unavailable(tmp_path: Path
     assert result["status"] == "unavailable" and result["needs_mathlib"] is True
 
 
-def test_explain_tools_server_lists_nine_tools_and_reads_linked_transcripts(tmp_path: Path) -> None:
+def test_explain_tools_server_lists_eight_tools_and_reads_linked_transcripts(tmp_path: Path) -> None:
     tmp = tmp_path.resolve()
     claude_dir = tmp / "claude"
     _transcript_fixture(claude_dir)
@@ -498,8 +498,8 @@ def test_explain_tools_server_lists_nine_tools_and_reads_linked_transcripts(tmp_
     async def exercise() -> None:
         names = sorted(t.name for t in await server.list_tools())
         assert names == sorted([
-            "ws_read_pdf", "read_source_transcript", "read_explain_history", "lean_verify", "kb_search",
-            "kb_list_notes", "kb_read_note", "propose_note_draft", "propose_remediation_draft",
+            "ws_read_pdf", "read_source_transcript", "read_explain_history",
+            "kb_search", "kb_list_notes", "kb_read_note", "propose_note_draft", "propose_remediation_draft",
         ])
         page = (await server.call_tool("read_source_transcript", {"sid": _SID})).structured_content
         assert page["ok"] is True and [t["role"] for t in page["turns"]] == ["user", "assistant"]
@@ -1030,10 +1030,15 @@ def test_pin_failure_falls_back_to_the_unpinned_source_visibly(tmp_path: Path) -
 
 
 
-def test_pre_tool_hook_allows_all_nine_explain_tools_and_enforces_gates(tmp_path: Path) -> None:
+def test_pre_tool_hook_allows_explain_tools_and_gates_external_lean(tmp_path: Path) -> None:
     from mpexplainer.runtime import ExplainRuntimeConfig, evaluate_pre_tool_hook
 
-    cfg = ExplainRuntimeConfig(workspace_root=tmp_path, cache_dir=tmp_path / "cache", lean_auto="auto")
+    cfg = ExplainRuntimeConfig(
+        workspace_root=tmp_path,
+        cache_dir=tmp_path / "cache",
+        lean_auto="auto",
+        external_mcp_allowlist={"compute": ("*",)},
+    )
     always_allowed = (
         "mcp__ExplainTools__ws_read_pdf",
         "mcp__ExplainTools__read_explain_history",
@@ -1046,11 +1051,17 @@ def test_pre_tool_hook_allows_all_nine_explain_tools_and_enforces_gates(tmp_path
     for tool_name in always_allowed:
         res = evaluate_pre_tool_hook(tool_name, {}, config=cfg)
         assert res["permissionDecision"] == "allow", (tool_name, res)
-    # 8th tool: lean_verify gated on lean_auto != "off"
-    assert evaluate_pre_tool_hook("mcp__ExplainTools__lean_verify", {"code": ""}, config=cfg)["permissionDecision"] == "allow"
+    # Lean tools now live on the shared external compute MCP and respect lean_auto != "off".
+    assert evaluate_pre_tool_hook("mcp__compute__lean_verify", {"code": ""}, config=cfg)["permissionDecision"] == "allow"
+    assert evaluate_pre_tool_hook("mcp__compute__lean_goal", {"code": ""}, config=cfg)["permissionDecision"] == "allow"
+    assert evaluate_pre_tool_hook("mcp__compute__compute_verify", {}, config=cfg)["permissionDecision"] == "allow"
     off_cfg = cfg.model_copy(update={"lean_auto": "off"})
-    assert evaluate_pre_tool_hook("mcp__ExplainTools__lean_verify", {"code": ""}, config=off_cfg)["permissionDecision"] == "deny"
-    # 9th tool: read_source_transcript gated on allowed_transcript_sids
+    assert evaluate_pre_tool_hook("mcp__compute__lean_verify", {"code": ""}, config=off_cfg)["permissionDecision"] == "deny"
+    assert evaluate_pre_tool_hook("mcp__compute__lean_goal", {"code": ""}, config=off_cfg)["permissionDecision"] == "deny"
+    assert evaluate_pre_tool_hook("mcp__compute__compute_verify", {}, config=off_cfg)["permissionDecision"] == "allow"
+    # Removed ExplainTools lean tools stay denied (fail-closed)
+    assert evaluate_pre_tool_hook("mcp__ExplainTools__lean_verify", {"code": ""}, config=cfg)["permissionDecision"] == "deny"
+    # 8th ExplainTools tool: read_source_transcript gated on allowed_transcript_sids
     assert evaluate_pre_tool_hook(
         "mcp__ExplainTools__read_source_transcript", {"sid": _SID}, config=cfg,
         allowed_transcript_sids=frozenset({_SID}),

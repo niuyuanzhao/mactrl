@@ -41,12 +41,14 @@ MANAGED_SERVERS: dict[str, dict[str, Any]] = {
     "canvas": {"type": "stdio", "command": "canvas-mcp", "args": [], "env": {}},
     "ConceptKnowledge": {"type": "stdio", "command": "kb-mcp-server", "args": [], "env": {}},
     "ConceptExplain": {"type": "stdio", "command": "explain-mcp-server", "args": [], "env": {}},
+    "compute": {"type": "http", "url": "http://127.0.0.1:8850/mcp/compute"},
 }
 MANAGED_PURPOSE = {
     "colab": "Google Colab 远程 GPU/TPU 算力与代码执行代理",
     "canvas": "Canvas LMS 统一托管 API（密钥隔离在 ~/.config/canvas-api，读写分级审批）",
     "ConceptKnowledge": "个人知识库：仅在用户明确要求时读取或写入当前任务相关内容",
     "ConceptExplain": "概念讲解候选：提交当前轮的明确概念理解请求，由宿主验证后受理",
+    "compute": "确定性多引擎数学计算（SymPy/SciPy、SageMath+FriCAS、Lean 4 编译与交互 Goal）与可执行制品库",
 }
 _ALLOWED_SPEC_FIELDS = frozenset({"type", "command", "args", "env", "headers", "url"})
 

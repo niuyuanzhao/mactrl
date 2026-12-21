@@ -466,8 +466,8 @@ def test_real_slimmed_workstation_yaml_resolves_all_13_services_and_55_phases(
     ext_id_idx = by_phase["inkscape"].argv.index("--extension-id")
     assert by_phase["inkscape"].argv[ext_id_idx + 1].endswith(".output.fast_pdf")
 
-    # All 4 MCP servers are owned by their respective enabled plugins.
-    assert set(resolved.mcp_servers) == {"canvas", "colab", "ConceptKnowledge", "ConceptExplain"}
+    # All 5 MCP servers are owned by their respective enabled plugins.
+    assert set(resolved.mcp_servers) == {"canvas", "colab", "ConceptKnowledge", "ConceptExplain", "compute"}
 
     # P-21: platform/examples/profile.yaml has zero unreplaced owner placeholders.
     example_text = (PLATFORM_ROOT / "examples" / "profile.yaml").read_text(encoding="utf-8")

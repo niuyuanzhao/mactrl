@@ -116,7 +116,7 @@ def test_claude_md_and_mcp_phases(machine):
     assert phases.run_mcp_phase(machine.profile, dry_run=True)["status"] == "changed"
     assert phases.run_mcp_phase(machine.profile, dry_run=False)["status"] == "ok"
     registry = json.loads((machine.home / ".claude.json").read_text())["mcpServers"]
-    assert set(registry) == {"colab", "canvas", "ConceptKnowledge", "ConceptExplain"}
+    assert set(registry) == {"colab", "canvas", "ConceptKnowledge", "ConceptExplain", "compute"}
     assert phases.run_mcp_phase(machine.profile, dry_run=True)["status"] == "ok"
 
 

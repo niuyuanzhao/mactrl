@@ -64,6 +64,17 @@ def test_explainer_receives_knowledge_services_and_transcript_store_only_when_en
     assert [b.name for b in loaded] == ["transcripts", "knowledge", "explainer"], "providers load first"
     assert _Fake.created["explainer"] == {"transcript_port": store, "knowledge_services": services}
     _Fake.created.clear()
+    compute_svc = object()
+    _install(monkeypatch, Compute=_Fake.make("compute", service=compute_svc), Explainer=_Fake.make("explainer"))
+    cfg_with_port = _config(tmp_path)
+    cfg_with_port.public_port = 8850
+    loaded_cmp = main_mod.load_optional_bundles(["explainer", "compute"], cfg_with_port)
+    assert [b.name for b in loaded_cmp] == ["compute", "explainer"], "compute provider loads first"
+    assert _Fake.created["explainer"] == {
+        "compute_service": compute_svc,
+        "compute_mcp_url": "http://127.0.0.1:8850/mcp/compute",
+    }
+    _Fake.created.clear()
     main_mod.load_optional_bundles(["explainer"], _config(tmp_path))
     assert _Fake.created["explainer"] == {}, "disabled providers are skipped, not passed as None"
     # The real classes still expose the hooks this wiring relies on.

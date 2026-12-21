@@ -9,7 +9,7 @@ from pathlib import Path
 import re
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from mpcore.credentials import CredentialBroker, SecretRef
 
@@ -43,40 +43,16 @@ NATIVE_EFFORT_LEVELS: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max"
 _DEFAULT_ROUTES = {"fable": "high-reasoning", "opus": "reasoning", "sonnet": "general-strong", "haiku": "general-fast"}
 _ENV_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,127}$")
 _SECRET_SHAPED_RE = re.compile(r"(TOKEN|SECRET|KEY|PASSWORD|PASSWD|COOKIE|CREDENTIAL)", re.I)
+EXTERNAL_MCP_SERVER_NAME_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+EXTERNAL_MCP_TOOL_NAME_RE = re.compile(r"[A-Za-z0-9_.-]+")
+EXPLAIN_TOOLS_SERVER_NAME = "ExplainTools"
 
 
-class LeanSettings(BaseModel):
-    """Lean toolchain used by snippet verification."""
+class _ChildEnvSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
-    model_config = ConfigDict(extra="forbid")
-
-    executable: str = "lean"
-    sandbox_dir: Path | None = None
-    project_roots: list[Path] = Field(default_factory=list)
-
-
-class ExplainerSettings(BaseModel):
-    """Typed ``bundle_settings.explainer`` section; secrets appear only as SecretRef declarations."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    claude_bin: str = "claude"
-    claude_config_dir: Path | None = None
-    claude_settings_file: Path | None = None
-    secret_env: dict[str, SecretRef] = Field(default_factory=dict)
     env: dict[str, str] = Field(default_factory=dict)
-    model_alias: Literal["fable", "opus", "sonnet", "haiku"] = "opus"
-    effort: EffortLevel = "xhigh"
-    idle_timeout_s: float = Field(default=1800.0, gt=0, allow_inf_nan=False)
-    turn_timeout_s: float = Field(default=1800.0, gt=0, allow_inf_nan=False)
-    tools_mcp: bool = True
-    tools_python: str | None = None
-    system_prompt_file: Path | None = None
-    reply_language: str = ""
-    concept_hook_key_file: Path | None = None
-    concept_classifier_url: str = ""
-    pin_binary: bool = True
-    lean: LeanSettings = Field(default_factory=LeanSettings)
+    secret_env: dict[str, SecretRef] = Field(default_factory=dict)
 
     @field_validator("secret_env", "env")
     @classmethod
@@ -92,6 +68,84 @@ class ExplainerSettings(BaseModel):
         for name in value:
             if _SECRET_SHAPED_RE.search(name):
                 raise ValueError(f"{name} looks like a secret; declare it under secret_env as a SecretRef.")
+        return value
+
+
+class ExternalMcpServer(_ChildEnvSettings):
+    """An opt-in MCP server; environment overrides and references apply only to stdio."""
+
+    type: Literal["stdio", "http", "sse"] = "stdio"
+    command: str = ""
+    args: list[str] = Field(default_factory=list)
+    url: str = ""
+    allowed_tools: list[str] = Field(default_factory=lambda: ["*"], min_length=1)
+    enabled: bool = True
+
+    @field_validator("allowed_tools")
+    @classmethod
+    def _tool_names(cls, value: list[str]) -> list[str]:
+        if any(tool != "*" and not EXTERNAL_MCP_TOOL_NAME_RE.fullmatch(tool) for tool in value):
+            raise ValueError("allowed_tools must contain only '*' or MCP tool identifiers.")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_transport(self) -> ExternalMcpServer:
+        if self.type == "stdio":
+            if not self.command.strip():
+                raise ValueError("stdio MCP servers require a non-empty command.")
+        else:
+            try:
+                if not self.url.startswith(("http://", "https://")):
+                    raise ValueError
+                AnyHttpUrl(self.url)
+            except ValueError:
+                raise ValueError("HTTP and SSE MCP servers require a valid http:// or https:// URL.") from None
+            if self.env or self.secret_env:
+                raise ValueError("env and secret_env are only supported for stdio MCP servers.")
+        return self
+
+
+class LeanSettings(BaseModel):
+    """Lean toolchain used by snippet verification."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    executable: str = "lean"
+    sandbox_dir: Path | None = None
+    project_roots: list[Path] = Field(default_factory=list)
+
+
+class ExplainerSettings(_ChildEnvSettings):
+    """Typed ``bundle_settings.explainer`` section; secrets appear only as SecretRef declarations."""
+
+    claude_bin: str = "claude"
+    claude_config_dir: Path | None = None
+    claude_settings_file: Path | None = None
+    model_alias: Literal["fable", "opus", "sonnet", "haiku"] = "opus"
+    effort: EffortLevel = "xhigh"
+    idle_timeout_s: float = Field(default=1800.0, gt=0, allow_inf_nan=False)
+    turn_timeout_s: float = Field(default=1800.0, gt=0, allow_inf_nan=False)
+    tools_mcp: bool = True
+    tools_python: str | None = None
+    system_prompt_file: Path | None = None
+    reply_language: str = ""
+    concept_hook_key_file: Path | None = None
+    concept_classifier_url: str = ""
+    pin_binary: bool = True
+    lean: LeanSettings = Field(default_factory=LeanSettings)
+    external_mcp_servers: dict[str, ExternalMcpServer] = Field(default_factory=dict)
+
+    @field_validator("external_mcp_servers")
+    @classmethod
+    def _mcp_server_names(cls, value: dict[str, ExternalMcpServer]) -> dict[str, ExternalMcpServer]:
+        names = {EXPLAIN_TOOLS_SERVER_NAME.casefold()}
+        for name in value:
+            if not EXTERNAL_MCP_SERVER_NAME_RE.fullmatch(name):
+                raise ValueError(f"Invalid external MCP server name: {name!r}")
+            folded = name.casefold()
+            if folded in names:
+                raise ValueError(f"Reserved or duplicate external MCP server name: {name!r}")
+            names.add(folded)
         return value
 
 

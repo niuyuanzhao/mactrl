@@ -20,7 +20,10 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from mpcore.credentials import CredentialBroker, SecretRef
 from mpcore.fs import resolve_within_root, write_file_locked
-from mpexplainer.settings import read_managed_settings_env, resolve_secret_env
+from mpexplainer.settings import (
+    EXPLAIN_TOOLS_SERVER_NAME, EXTERNAL_MCP_SERVER_NAME_RE, EXTERNAL_MCP_TOOL_NAME_RE,
+    read_managed_settings_env, resolve_secret_env,
+)
 
 EffortLevel = Literal["low", "medium", "high", "xhigh", "max"]
 DEFAULT_MODEL_ALIAS = "opus"
@@ -30,6 +33,7 @@ LeanAutoMode = Literal["auto", "always", "off"]
 ALLOWED_BUILTIN_TOOLS = "Read,Grep,Glob,Agent,WebSearch,WebFetch,ListAgents,SendMessage"
 DISALLOWED_BUILTIN_TOOLS = "Edit,Write,NotebookEdit,Bash,PowerShell"
 PRE_TOOL_HOOK_MATCHER = ".*"
+_MCP_CONFIG_FILENAME = "mcp-config.json"
 
 _MUTATING_TOOLS_LOW = frozenset({
     "edit",
@@ -62,6 +66,7 @@ _KNOWLEDGE_READ_MCP_TOOLS_LOW = frozenset({
     "mcp__conceptknowledge__kb_get_note",
     "mcp__conceptknowledge__kb_get_profile",
 })
+_LEAN_GATED_MCP_TOOL_NAMES_LOW = frozenset({"lean_verify", "lean_goal"})
 _STRIPPED_CHILD_ENV = frozenset({
     "CLAUDECODE",
     "CLAUDE_CODE_CHILD_SESSION",
@@ -116,6 +121,7 @@ _SENSITIVE_NAME_PATTERNS = (
     ".netrc",
     ".npmrc",
     ".pypirc",
+    _MCP_CONFIG_FILENAME,
     "id_rsa",
     "id_ed25519",
     "id_ecdsa",
@@ -134,7 +140,7 @@ DEFAULT_SYSTEM_PROMPT = """You are the native Claude Code explainer embedded in 
 2. Read-only and rigor:
    - You only have read access to the workspace. Never try to modify files or ask the source session to change code.
    - `SendMessage` to a source session is governed by the host's live peer-inquiry switch and allow-list: only sessions linked or attached in this turn, only for brief read-only evidence requests after reading the source and its transcript. If no session is bound or the hook blocks the call, answer from the available evidence or ask the user.
-   - For important mathematical claims, derivation boundaries or counterexamples you may call `mcp__ExplainTools__lean_verify` for a real Lean 4 compilation. Report the compiler result faithfully and never call an uncompiled draft verified.
+   - When computational MCP tools (such as the shared `compute` server) are attached, prefer calling them for symbolic/numeric verification, assumption and counterexample probing, matrix analysis, SageMath/FriCAS cross-checks, Lean 4 compilation (`lean_verify`) and interactive goal inspection (`lean_goal`), and reusable GoSFAP library artifacts. Never call an uncompiled Lean draft verified; report inferred assumptions, counterexamples, actual engine outputs, and `receipt_id` faithfully.
 3. Knowledge base and drafts awaiting approval:
    - Use `mcp__ExplainTools__kb_search` / `kb_list_notes` / `kb_read_note` progressively to align with the user's notes and learning profile.
    - To save a note or suggest a fix to the source session, only call `mcp__ExplainTools__propose_note_draft` / `propose_remediation_draft`; the user approves drafts in the interface.
@@ -200,6 +206,7 @@ class ExplainRuntimeConfig(BaseModel):
     lean_auto: LeanAutoMode = "auto"
     knowledge_mcp: bool = False
     peer_inquiry_enabled: bool = False
+    external_mcp_allowlist: dict[str, tuple[str, ...]] = Field(default_factory=dict)
     idle_timeout_s: float = Field(default=1800.0, gt=0.0, allow_inf_nan=False)
 
     @field_validator("claude_bin", "model_alias")
@@ -484,9 +491,12 @@ def build_explain_cli_argv(
     if drop_turn_uuid is not None and (not drop_turn_uuid.strip() or "\x00" in drop_turn_uuid):
         raise ValueError("drop_turn_uuid must be a non-empty string without NUL bytes.")
 
-    allowed = ALLOWED_BUILTIN_TOOLS
+    allowed = [ALLOWED_BUILTIN_TOOLS]
     if mcp_config_file is not None:
-        allowed = allowed + ",mcp__ExplainTools__*"
+        allowed.append(f"mcp__{EXPLAIN_TOOLS_SERVER_NAME}__*")
+        for server_name, patterns in sorted(config.external_mcp_allowlist.items()):
+            tools = ("*",) if "*" in patterns else patterns
+            allowed.extend(f"mcp__{server_name}__{tool}" for tool in tools)
     argv = [
         config.claude_bin,
         "-p",
@@ -506,7 +516,7 @@ def build_explain_cli_argv(
         "--tools", ALLOWED_BUILTIN_TOOLS,
         "--disallowedTools", DISALLOWED_BUILTIN_TOOLS,
         "--permission-mode", "dontAsk",
-        "--allowedTools", allowed,
+        "--allowedTools", ",".join(allowed),
         "--add-dir", str(Path(os.path.realpath(config.workspace_root))),
         "--append-system-prompt-file", str(system_prompt_file),
     ]
@@ -609,14 +619,6 @@ def evaluate_pre_tool_hook(
     if name_low in _EXPLAIN_TOOLS_ALWAYS_ALLOWED_LOW:
         return {"permissionDecision": "allow", "permissionDecisionReason": f"explain tool allowed: {name}"}
 
-    if name_low == "mcp__explaintools__lean_verify":
-        if config.lean_auto == "off":
-            return {
-                "permissionDecision": "deny",
-                "permissionDecisionReason": "automatic Lean verification disabled by runtime config",
-            }
-        return {"permissionDecision": "allow", "permissionDecisionReason": "lean_verify allowed"}
-
     if name_low == "mcp__explaintools__read_source_transcript":
         raw_sid = payload.get("session_id") or payload.get("sid") or ""
         sid = str(raw_sid).strip().lower()
@@ -685,6 +687,29 @@ def evaluate_pre_tool_hook(
                     }
         return {"permissionDecision": "allow", "permissionDecisionReason": path_reason}
 
+    parts = name.split("__")
+    if len(parts) == 3 and parts[0].casefold() == "mcp":
+        _, server, tool = parts
+        server_low = server.casefold()
+        tool_low = tool.casefold()
+        if (EXTERNAL_MCP_SERVER_NAME_RE.fullmatch(server)
+                and EXTERNAL_MCP_TOOL_NAME_RE.fullmatch(tool)
+                and server_low != EXPLAIN_TOOLS_SERVER_NAME.casefold()):
+            for configured_server, patterns in config.external_mcp_allowlist.items():
+                if configured_server.casefold() == server_low:
+                    allowed = {pattern.casefold() for pattern in patterns}
+                    if "*" in allowed or tool_low in allowed:
+                        if tool_low in _LEAN_GATED_MCP_TOOL_NAMES_LOW and config.lean_auto == "off":
+                            return {
+                                "permissionDecision": "deny",
+                                "permissionDecisionReason": "automatic Lean verification disabled by runtime config",
+                            }
+                        return {
+                            "permissionDecision": "allow",
+                            "permissionDecisionReason": f"allowlisted external MCP tool: {name}",
+                        }
+                    break
+
     return {
         "permissionDecision": "deny",
         "permissionDecisionReason": f"unknown or disallowed tool: {name}",
@@ -742,7 +767,7 @@ class ClaudeExplainRuntime:
         self._explain_cwd = Path(os.path.realpath(self._config.cache_dir)) / "explain-cwd"
         self._settings_file = self._runtime_dir / "flag-settings.json"
         self._sys_prompt_file = self._runtime_dir / "system-prompt.md"
-        self._mcp_config_file = self._runtime_dir / "mcp-config.json"
+        self._mcp_config_file = self._runtime_dir / _MCP_CONFIG_FILENAME
 
         self._proc: Any = None
         self._proc_pgid: int | None = None

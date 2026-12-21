@@ -1,4 +1,4 @@
-// Explainer panel view: Explain/Knowledge tabs, settings popover, the continuous stream with its
+// Explainer panel view: Explain/Compute/Knowledge tabs, settings popover, the continuous stream with its
 // status dock and context-gap warning, the composer, attachments by picker/drop/paste, and the
 // selection hand-off entry point. Styles load from /static/explainer/explainer.css on first mount.
 import { createExplainerController, createExplainScroller } from '../explainer/panel.js';
@@ -11,6 +11,7 @@ import { createContextPicker } from '../explainer/context-picker.js';
 import { createComposer } from '../explainer/composer.js';
 import { createStreamView } from '../explainer/stream.js';
 import { mountKbBrowser } from '../explainer/kb-browser.js';
+import { mountComputePane } from '../explainer/compute-pane.js';
 import { formatTokens } from '../explainer/wire.js';
 import { resolveStaticAssetUrl } from '../shared/render.js';
 
@@ -72,6 +73,7 @@ export function mountExplainerView({
   let noticeTimer = 0;
   let lastPointerInside = false;
   let kb = null;
+  let compute = null;
   let state = controller.state;
 
   function listen(target, type, fn, options) {
@@ -114,6 +116,9 @@ export function mountExplainerView({
   const header = kit.el('header', 'ws-pane-header ex-bar');
   const chatTab = kit.button(T.tabExplain, 'ctl-sm is-active', T.tabExplainTitle, () => switchTab('chat'));
   chatTab.setAttribute('data-action', 'explainer-tab-chat');
+  const computeTab = kit.button(T.tabCompute, 'ctl-sm', T.tabComputeTitle, () => switchTab('compute'));
+  computeTab.setAttribute('data-action', 'explainer-tab-compute');
+  computeTab.setAttribute('aria-pressed', 'false');
   const kbTab = kit.button(T.tabKnowledge, 'ctl-sm', T.tabKnowledgeTitle, () => switchTab('kb'));
   kbTab.setAttribute('data-action', 'explainer-tab-kb');
   chatTab.setAttribute('aria-pressed', 'true');
@@ -125,7 +130,7 @@ export function mountExplainerView({
     if (cfgOpen) void controller.refreshConfig();
   });
   cfgBtn.setAttribute('data-action', 'explainer-settings');
-  header.append(chatTab, kbTab, kit.el('span', 'grow'), cfgBtn);
+  header.append(chatTab, computeTab, kbTab, kit.el('span', 'grow'), cfgBtn);
   const cfgSlot = kit.el('div', 'ex-slot ex-cfg-slot');
   cfgSlot.hidden = true;
 
@@ -181,13 +186,15 @@ export function mountExplainerView({
   warnBar.append(warnText, warnClose);
 
   chatPane.append(subbar, flowWrap, dock, warnBar, composer.element);
+  const computePane = kit.el('div', 'ex-compute');
+  computePane.hidden = true;
   const kbPane = kit.el('div', 'ex-kb');
   kbPane.hidden = true;
   const toast = kit.el('div', 'ex-toast');
   toast.setAttribute('role', 'status');
   toast.setAttribute('aria-live', 'polite');
   toast.hidden = true;
-  root.append(header, cfgSlot, chatPane, kbPane, toast);
+  root.append(header, cfgSlot, chatPane, computePane, kbPane, toast);
   container.appendChild(root);
 
   const mobileMedia = win?.matchMedia?.('(max-width: 820px), (pointer: coarse)') ?? null;
@@ -208,9 +215,8 @@ export function mountExplainerView({
       if (typeof root.insertBefore === 'function' && routeSlot.parentNode !== root) {
         root.insertBefore(routeSlot, chatPane);
       }
-      const hideInKb = tab !== 'chat';
-      routePill.hidden = hideInKb;
-      peerToggle.hidden = hideInKb;
+      routePill.hidden = tab !== 'chat';
+      peerToggle.hidden = tab !== 'chat';
     } else {
       routePill.hidden = false;
       peerToggle.hidden = false;
@@ -241,10 +247,18 @@ export function mountExplainerView({
     })
     : null;
 
+  function sendToExplain(draftText) {
+    controller.setDraft(draftText);
+    switchTab('chat');
+    composer.textarea.focus?.();
+  }
+
   function switchTab(next) {
-    const target = next === 'kb' ? 'kb' : 'chat';
+    if (disposed) return;
+    const target = next === 'kb' || next === 'compute' ? next : 'chat';
     if (target === tab) {
       if (target === 'kb') void kb?.refreshNotes();
+      if (target === 'compute') void compute?.refreshStatus();
       return;
     }
     if (tab === 'chat') {
@@ -252,14 +266,24 @@ export function mountExplainerView({
       composer.closeMenus();
     }
     tab = target;
-    chatPane.hidden = tab !== 'chat';
-    kbPane.hidden = tab !== 'kb';
-    chatTab.classList.toggle('is-active', tab === 'chat');
-    kbTab.classList.toggle('is-active', tab === 'kb');
-    chatTab.setAttribute('aria-pressed', String(tab === 'chat'));
-    kbTab.setAttribute('aria-pressed', String(tab === 'kb'));
+    for (const [name, button, pane] of [['chat', chatTab, chatPane], ['compute', computeTab, computePane], ['kb', kbTab, kbPane]]) {
+      const active = tab === name;
+      pane.hidden = !active;
+      button.classList.toggle('is-active', active);
+      button.setAttribute('aria-pressed', String(active));
+    }
     syncMobileHeaderControls();
-    if (tab === 'kb') {
+    if (tab === 'compute') {
+      if (!compute) {
+        compute = mountComputePane({
+          api: client, kit, md, copy, onImage: showImage, onSendToExplain: sendToExplain,
+          notify: (text, tone) => controller.setNotice(text, tone),
+          timers: typeof win?.setTimeout === 'function' ? win : globalThis,
+        });
+        computePane.appendChild(compute.element);
+      }
+      void compute.refreshStatus();
+    } else if (tab === 'kb') {
       if (!kb) {
         kb = mountKbBrowser({
           api: client, kit, md, confirm, notify: (text, tone) => controller.setNotice(text, tone),
@@ -277,6 +301,7 @@ export function mountExplainerView({
       activeScroller.afterShow?.(savedSnapshot);
       savedSnapshot = null;
     }
+    queueMathFit();
   }
 
   function toggleRow(label, on, title, patch, ariaLabel) {
@@ -522,7 +547,8 @@ export function mountExplainerView({
   // gets its own scroller; wrapping every formula would change line breaks and baselines.
   let mathFrame = null;
   function visibleMathScopes() {
-    if (tab === 'kb') return kbPane.hidden ? [] : [kbPane];
+    if (tab === 'kb') return [kbPane];
+    if (tab === 'compute') return [computePane];
     const flowRect = stream.flow.getBoundingClientRect?.();
     if (!flowRect || flowRect.height <= 0) return [];
     const top = flowRect.top - 400;
@@ -558,6 +584,7 @@ export function mountExplainerView({
   const mathObserver = typeof win?.MutationObserver === 'function' ? new win.MutationObserver(queueMathFit) : null;
   mathObserver?.observe(stream.inner, { childList: true, subtree: true });
   mathObserver?.observe(kbPane, { childList: true, subtree: true });
+  mathObserver?.observe(computePane, { childList: true, subtree: true });
   listen(stream.flow, 'scroll', queueMathFit, { passive: true });
   listen(doc.fonts, 'loadingdone', queueMathFit);
   const RO = win?.ResizeObserver ?? globalThis.ResizeObserver ?? null;
@@ -569,6 +596,7 @@ export function mountExplainerView({
   panelObserver?.observe?.(root);
   panelObserver?.observe?.(stream.flow);
   panelObserver?.observe?.(kbPane);
+  panelObserver?.observe?.(computePane);
 
   function sendContext(ctx, opts = {}) {
     if (disposed) return false;
@@ -594,6 +622,7 @@ export function mountExplainerView({
     detachScroller?.();
     if (noticeTimer) (win ?? globalThis).clearTimeout(noticeTimer);
     kb?.dispose();
+    compute?.dispose();
     root.remove?.();
   }
 
@@ -602,9 +631,9 @@ export function mountExplainerView({
     get tab() { return tab; },
     root,
     elements: {
-      header, chatTab, kbTab, cfgBtn, cfgSlot, searchInput: searchIn, stream: stream.flow, inner: stream.inner, jumpBtn,
+      header, chatTab, computeTab, kbTab, cfgBtn, cfgSlot, searchInput: searchIn, stream: stream.flow, inner: stream.inner, jumpBtn,
       statusDock: dock, stopBtn, warnBar, composer: composer.element, promptInput: composer.textarea, startBtn: composer.sendBtn,
-      kbPane, toast,
+      computePane, kbPane, toast,
     },
     render,
     switchTab,

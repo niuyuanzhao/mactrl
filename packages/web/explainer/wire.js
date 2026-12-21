@@ -44,6 +44,24 @@ export const explainRoutes = Object.freeze({
   leanVerify: '/api/lean/verify',
 });
 
+export const computeRoutes = Object.freeze({
+  status: '/api/compute/status',
+  inspect: '/api/compute/inspect',
+  eval: '/api/compute/eval',
+  verify: '/api/compute/verify',
+  matrix: '/api/compute/matrix',
+  sage: '/api/compute/sage',
+  leanVerify: '/api/compute/lean/verify',
+  leanGoal: '/api/compute/lean/goal',
+  library: '/api/compute/library',
+  libraryItem: '/api/compute/library/',
+  libraryRegister: '/api/compute/library/register',
+  libraryCall: '/api/compute/library/call',
+  libraryVerify: '/api/compute/library/verify',
+  receipts: '/api/compute/receipts',
+  receiptItem: '/api/compute/receipts/',
+});
+
 // Legacy watch messages arrive as unnamed `data:` frames carrying `type`; some servers frame the
 // same payloads as named SSE events. The controller listens for every name below.
 export const explainMessageTypes = Object.freeze([

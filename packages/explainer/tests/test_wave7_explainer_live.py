@@ -1044,7 +1044,10 @@ def test_pre_tool_hook_strict_fail_closed_case_insensitive_and_grep_glob_symlink
     for tool in ("Read", "READ", "read"):
         assert decide(tool, {"file_path": "paper.tex"})["permissionDecision"] == "allow", tool
     assert decide("websearch", {"query": "x"})["permissionDecision"] == "allow"
-    assert decide("MCP__EXPLAINTOOLS__LEAN_VERIFY", {})["permissionDecision"] == "allow"
+    assert decide("MCP__EXPLAINTOOLS__KB_SEARCH", {})["permissionDecision"] == "allow"
+    compute_cfg = cfg.model_copy(update={"external_mcp_allowlist": {"compute": ("*",)}})
+    assert decide("MCP__COMPUTE__LEAN_VERIFY", {}, compute_cfg)["permissionDecision"] == "allow"
+    assert decide("MCP__COMPUTE__LEAN_GOAL", {}, compute_cfg.model_copy(update={"lean_auto": "off"}))["permissionDecision"] == "deny"
 
     # Knowledge MCP read tools follow the knowledge_mcp switch.
     kb_tool = "mcp__ConceptKnowledge__kb_get_note"

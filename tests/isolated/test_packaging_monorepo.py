@@ -31,6 +31,7 @@ EXPECTED_DIST_NAMES: dict[str, str] = {
     "gateway-offload": "mactrl-gateway-offload",
     "workspace": "claude-workspace",
     "documents": "mactrl-documents",
+    "compute": "mactrl-compute",
     "explainer": "mactrl-explainer",
     "knowledge": "mactrl-knowledge",
     "notifications": "mactrl-notifications",
@@ -110,6 +111,7 @@ def test_p10_p14_p15_p16_p17_p18_truthful_runtime_dependencies() -> None:
         "nbconvert",
         "nbformat",
         "ptyprocess",
+        "mactrl-compute",
         "mactrl-documents",
         "mactrl-explainer",
         "mactrl-knowledge",
@@ -338,6 +340,7 @@ def test_p04_p05_non_editable_wheel_builds_bundle_assets_and_run_isolated(tmp_pa
 
     target_pkgs = (
         "core",
+        "compute",
         "containers",
         "workspace",
         "gateway-harness",
@@ -370,6 +373,7 @@ def test_p04_p05_non_editable_wheel_builds_bundle_assets_and_run_isolated(tmp_pa
     built_wheels = {p.name.split("-", 1)[0]: p for p in sorted(wheel_dir.glob("*.whl"))}
     assert {
         "mactrl_core",
+        "mactrl_compute",
         "mactrl_docker",
         "claude_workspace",
         "mactrl_gateway_harness",
@@ -409,9 +413,11 @@ import mpcontainers.catalog as cat
 import mpworkspace.__main__ as ws_main
 import mpgateway.features.agy_gate as agy_gate
 import mpgateway_harness
+import mpcompute.bundle as cmp_bundle
+import mpcompute.mcp_server as cmp_mcp
 import mpexplainer.mcp_server as exp_mcp
 
-for mod in (cat, ws_main, agy_gate, mpgateway_harness, exp_mcp):
+for mod in (cat, ws_main, agy_gate, mpgateway_harness, cmp_bundle, cmp_mcp, exp_mcp):
     mf = pathlib.Path(mod.__file__).resolve()
     assert mf.is_relative_to(wheel_site), f"{mod.__name__} loaded from {mf}, not {wheel_site}"
 
@@ -428,8 +434,13 @@ assert (static_dir / "index.html").is_file()
 assert (static_dir / "entries" / "main-entry.js").is_file()
 
 assert callable(agy_gate.run_gate)
+assert callable(cmp_mcp.main)
 assert callable(exp_mcp.explain_main)
 assert callable(exp_mcp.knowledge_main)
+try:
+    cmp_mcp.main(["--help"])
+except SystemExit as exc:
+    assert exc.code == 0
 assert exp_mcp.explain_main(["--help"]) == 0
 assert exp_mcp.knowledge_main(["--help"]) == 0
 

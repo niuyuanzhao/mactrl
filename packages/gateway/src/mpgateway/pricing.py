@@ -7,6 +7,7 @@ here; an unpriced model yields ``None`` rather than a fabricated zero.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import re
@@ -154,48 +155,42 @@ class PricingTable:
     def _read(self, uri: str) -> dict[str, PricingRate]:
         rows: dict[str, PricingRate] = {}
         best_priority: dict[str, tuple[int, int]] = {}
-        conn = sqlite3.connect(uri, uri=True, timeout=2.0)
-        try:
+        with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=2.0)) as conn:
             cols = {row[1] for row in conn.execute("PRAGMA table_info(governance_model_pricing)")}
             select_cols: list[str] = list(_BASE_COLUMNS)
-            provider_idx: int | None = None
-            if "provider" in cols:
-                provider_idx = len(select_cols)
-                select_cols.append("provider")
-            tier_specs: list[tuple[int, tuple[int | None, int | None, int | None, int | None]]] = []
-            for threshold, suffix in _TIER_THRESHOLDS:
-                indices: list[int | None] = []
-                for prefix in _TIER_PREFIXES:
-                    col = f"{prefix}_{suffix}"
-                    if col in cols:
-                        indices.append(len(select_cols))
-                        select_cols.append(col)
-                    else:
-                        indices.append(None)
-                if any(idx is not None for idx in indices):
-                    tier_specs.append((threshold, (indices[0], indices[1], indices[2], indices[3])))
+
+            def add_col(name: str) -> int | None:
+                if name not in cols:
+                    return None
+                idx = len(select_cols)
+                select_cols.append(name)
+                return idx
+
+            provider_idx = add_col("provider")
+            tier_specs = [
+                (threshold, indices)
+                for threshold, suffix in _TIER_THRESHOLDS
+                if any((indices := tuple(add_col(f"{p}_{suffix}") for p in _TIER_PREFIXES)))
+            ]
             query = (
                 f"SELECT {', '.join(select_cols)} "
                 "FROM governance_model_pricing WHERE input_cost_per_token IS NOT NULL"
             )
             for raw in conn.execute(query):
-                model, ci, co, cr, cc = raw[0], raw[1], raw[2], raw[3], raw[4]
-                if not model:
+                model, ci, co, cr, cc = raw[:5]
+                if not model or (provider_idx is None and model in rows):
                     continue
-                if provider_idx is None and model in rows:
-                    continue
-                tiers: list[PricingTier] = []
-                for threshold, (i_idx, o_idx, cr_idx, cc_idx) in tier_specs:
-                    ti = float(raw[i_idx]) if i_idx is not None and raw[i_idx] is not None else None
-                    to = float(raw[o_idx]) if o_idx is not None and raw[o_idx] is not None else None
-                    tcr = float(raw[cr_idx]) if cr_idx is not None and raw[cr_idx] is not None else None
-                    tcc = float(raw[cc_idx]) if cc_idx is not None and raw[cc_idx] is not None else None
-                    if ti is not None or to is not None or tcr is not None or tcc is not None:
-                        tiers.append(PricingTier(threshold, ti, to, tcr, tcc))
+                tiers = tuple(
+                    PricingTier(threshold, *vals)
+                    for threshold, indices in tier_specs
+                    if (vals := tuple(
+                        float(raw[i]) if i is not None and raw[i] is not None else None for i in indices
+                    )) and any(v is not None for v in vals)
+                )
                 rate = PricingRate(
                     float(ci or 0.0), float(co or 0.0),
                     float(cr) if cr is not None else None, float(cc) if cc is not None else None,
-                    tuple(tiers),
+                    tiers,
                 )
                 if provider_idx is None:
                     rows[model] = rate
@@ -204,8 +199,6 @@ class PricingTable:
                     if model not in rows or priority < best_priority[model]:
                         rows[model] = rate
                         best_priority[model] = priority
-        finally:
-            conn.close()
         return rows
 
     def refresh(self) -> bool:
@@ -245,48 +238,48 @@ class PricingTable:
     def candidates(self, model: str) -> list[str]:
         return pricing_candidates(model, aliases=self._aliases, tier_words=self._tier_words)
 
-    def effective_rate(self, model: str, context_tokens: int = 0) -> tuple[PricingRate | None, str | None]:
-        """Return (effective_rate, matched_key) for ``model`` at ``context_tokens``, or (None, None)."""
-        table = self.rates()
-        if not table:
+    def lookup_rate(self, snapshot: Mapping[str, PricingRate], model: str) -> tuple[PricingRate | None, str | None]:
+        """Resolve ``model`` in canonical alias order against ``snapshot``; return ``(rate, matched_key)``."""
+        if not snapshot:
             return None, None
         for key in self.candidates(model):
-            rate = table.get(key)
-            if rate is None:
-                continue
-            applicable = [tier for tier in rate.tiers if context_tokens > tier.threshold]
-            if applicable:
-                tier = max(applicable, key=lambda item: item.threshold)
-                return PricingRate(
-                    tier.input if tier.input is not None else rate.input,
-                    tier.output if tier.output is not None else rate.output,
-                    tier.cache_read if tier.cache_read is not None else rate.cache_read,
-                    tier.cache_creation if tier.cache_creation is not None else rate.cache_creation,
-                    rate.tiers,
-                ), key
-            return rate, key
+            rate = snapshot.get(key)
+            if rate is not None:
+                return rate, key
         return None, None
+
+    def effective_rate(self, model: str, context_tokens: int = 0) -> tuple[PricingRate | None, str | None]:
+        """Return (effective_rate, matched_key) for ``model`` at ``context_tokens``, or (None, None)."""
+        rate, key = self.lookup_rate(self.rates(), model)
+        if rate is None:
+            return None, None
+        applicable = [tier for tier in rate.tiers if context_tokens > tier.threshold]
+        if not applicable:
+            return rate, key
+        tier = max(applicable, key=lambda item: item.threshold)
+        return PricingRate(
+            tier.input if tier.input is not None else rate.input,
+            tier.output if tier.output is not None else rate.output,
+            tier.cache_read if tier.cache_read is not None else rate.cache_read,
+            tier.cache_creation if tier.cache_creation is not None else rate.cache_creation,
+            rate.tiers,
+        ), key
 
     def low_tier_threshold(self, model: str) -> int | None:
         """Return the lowest context-token threshold at which per-token pricing steps up, or ``None``."""
-        table = self.rates()
-        if not table:
+        rate, _ = self.lookup_rate(self.rates(), model)
+        if rate is None:
             return None
-        for key in self.candidates(model):
-            rate = table.get(key)
-            if rate is None:
-                continue
-            base_cr = rate.cache_read if rate.cache_read is not None else rate.input
-            base_cc = rate.cache_creation if rate.cache_creation is not None else rate.input
-            step_ups = [
-                tier.threshold for tier in rate.tiers
-                if (tier.input is not None and tier.input > rate.input)
-                or (tier.output is not None and tier.output > rate.output)
-                or (tier.cache_read is not None and tier.cache_read > base_cr)
-                or (tier.cache_creation is not None and tier.cache_creation > base_cc)
-            ]
-            return min(step_ups) if step_ups else None
-        return None
+        bases = (
+            rate.input, rate.output,
+            rate.cache_read if rate.cache_read is not None else rate.input,
+            rate.cache_creation if rate.cache_creation is not None else rate.input,
+        )
+        step_ups = [
+            tier.threshold for tier in rate.tiers
+            if any(v is not None and v > base for v, base in zip(tier[1:], bases))
+        ]
+        return min(step_ups) if step_ups else None
 
     def compute_cost(self, usage: Mapping[str, int], model: str) -> tuple[float | None, str | None]:
         """Return (cost_usd, priced_as) for ``usage.structured_usage`` buckets, or (None, None) when unpriced.

@@ -710,7 +710,8 @@ def _load_aliases_file(path: str | None) -> dict[str, ForwardTarget]:
     return aliases
 
 
-def _build_parser() -> argparse.ArgumentParser:
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entrypoint for `python -m tailscale_lanproxy.socks_forward`."""
     parser = argparse.ArgumentParser(
         prog="tailscale_lanproxy.socks_forward",
         description="Serve loopback *.localhost HTTP/WebSocket forwarding through a local SOCKS5 proxy.",
@@ -720,12 +721,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--socks-port", type=int, default=1055, help="Loopback SOCKS5 proxy port.")
     parser.add_argument("--aliases-file", default=None, help="Optional JSON file mapping alias labels to targets.")
     parser.add_argument("--dry-run", action="store_true", help="Validate configuration and exit without binding.")
-    return parser
-
-
-def main(argv: Sequence[str] | None = None) -> int:
-    """CLI entrypoint for `python -m tailscale_lanproxy.socks_forward`."""
-    args = _build_parser().parse_args(list(argv) if argv is not None else sys.argv[1:])
+    args = parser.parse_args(list(argv) if argv is not None else sys.argv[1:])
     aliases = _load_aliases_file(args.aliases_file)
     _validate_loopback_proxy(args.socks_host, args.socks_port)
     if args.dry_run:

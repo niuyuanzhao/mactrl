@@ -109,14 +109,6 @@ class AdmissionBarrier:
         if not self._rollout.verify(owner, generation):
             raise LeaseRejectedError(409, "invalid rollout fence")
 
-    def _hold(self, owner: str) -> LeaseGrant:
-        with self._lock:
-            return self._hold_locked(owner)
-
-    def _drain_held(self, owner: str, generation: int) -> AdmissionSnapshot:
-        with self._lock:
-            return self._drain_locked(owner, generation)
-
     def _hold_locked(self, owner: str) -> LeaseGrant:
         grant, _ = self._rollout.acquire(owner, passive=True)
         return grant
@@ -171,20 +163,12 @@ TERMINAL_PHASES = frozenset({"completed", "cancelled", "rolled_back", "verified"
 
 
 class ReleaseStateMachine:
-    """The single release phase machine: a validated transition table plus optional persistence.
-
-    In-process callers drive a local AdmissionBarrier through ``hold``,
-    ``drain``, ``switch``, ``verify`` and ``rollback``. Out-of-process
-    coordinators (frontdoor plus worker) drive the same table with ``advance``
-    and persist every phase through ``persist`` before acting on it.
-    """
+    """Validate and optionally persist the coordinator's release phases."""
 
     def __init__(
-        self, barrier: AdmissionBarrier | None = None, *,
-        transitions: Mapping[str, frozenset[str]] = RELEASE_TRANSITIONS,
+        self, transitions: Mapping[str, frozenset[str]] = RELEASE_TRANSITIONS,
         record: Mapping[str, Any] | None = None, persist: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
-        self._barrier = barrier
         self._transitions = transitions
         self._persist = persist
         self._lock = threading.Lock()
@@ -192,16 +176,6 @@ class ReleaseStateMachine:
         phase = self._record.get("phase")
         if phase not in transitions and phase not in TERMINAL_PHASES:
             raise ValueError("release record has an unknown phase")
-        self._target: str | None = None
-
-    @property
-    def state(self) -> str:
-        with self._lock:
-            return self._record["phase"]
-
-    @property
-    def terminal(self) -> bool:
-        return self.state in TERMINAL_PHASES
 
     @property
     def record(self) -> dict[str, Any]:
@@ -219,66 +193,3 @@ class ReleaseStateMachine:
                 self._persist(dict(updated))
             self._record = updated
             return dict(updated)
-
-    def hold(self, owner: str, target_worker_generation: str) -> LeaseGrant:
-        barrier = self._local()
-        with self._lock:
-            self._require_phase("idle")
-            if not target_worker_generation or target_worker_generation == barrier.snapshot().worker_generation:
-                raise ValueError("target must identify a new worker generation")
-            grant = barrier._hold(owner)
-            self._target = target_worker_generation
-            self._move_locked("holding")
-            return grant
-
-    def drain(self, owner: str, generation: int) -> AdmissionSnapshot:
-        barrier = self._local()
-        with self._lock:
-            self._require_phase("holding")
-            snapshot = barrier._drain_held(owner, generation)
-            self._move_locked("draining")
-            return snapshot
-
-    def switch(self, owner: str, generation: int) -> AdmissionSnapshot:
-        barrier = self._local()
-        with self._lock:
-            self._require_phase("draining")
-            snapshot = barrier.seal(owner, generation)
-            self._move_locked("switching")
-            return snapshot
-
-    def verify(self, owner: str, generation: int, observed_worker_generation: str) -> AdmissionSnapshot:
-        barrier = self._local()
-        with self._lock:
-            self._require_phase("switching")
-            if observed_worker_generation != self._target:
-                raise RuntimeError("observed worker generation does not match target")
-            snapshot = barrier.seal(owner, generation)
-            self._move_locked("verified")
-            return snapshot
-
-    def rollback(self, owner: str, generation: int) -> AdmissionSnapshot:
-        barrier = self._local()
-        with self._lock:
-            self._require_phase("holding", "draining", "switching")
-            snapshot = barrier.resume(owner, generation)
-            self._move_locked("rolled_back")
-            return snapshot
-
-    def _local(self) -> AdmissionBarrier:
-        if self._barrier is None:
-            raise RuntimeError("this release machine has no local admission barrier")
-        return self._barrier
-
-    def _move_locked(self, phase: str) -> None:
-        current = self._record["phase"]
-        if phase not in self._transitions.get(current, frozenset()):
-            raise RuntimeError(f"release cannot transition from {current} to {phase}")
-        updated = {**self._record, "phase": phase}
-        if self._persist is not None:
-            self._persist(dict(updated))
-        self._record = updated
-
-    def _require_phase(self, *allowed: str) -> None:
-        if self._record["phase"] not in allowed:
-            raise RuntimeError(f"release cannot transition from {self._record['phase']}")

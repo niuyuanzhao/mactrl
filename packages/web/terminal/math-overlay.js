@@ -27,8 +27,9 @@ import { isScreenFiller } from './math-source.js';
 import { screenIndex, locateFormulas, splitWrappedTex } from './math-locate.js';
 import {
   classifyRows, detectContentEndFromText, detectInputBoxEnd, detectScrollDelta, inlineWasteCols,
-  matchNeedsReflow, planReflowBands, buildBandDOM, fitBandVertically, rowLinksSignature, ROW_WASTE_COLS,
+  matchNeedsReflow, measureBandCandidate, planReflowBands, buildBandDOM, rowLinksSignature, ROW_WASTE_COLS,
 } from './math-reflow.js';
+import { attachGestureSurface, getSharedScreenSnapshot, invalidateScreenSnapshot } from './surface.js';
 
 const STRINGS = Object.freeze({
   copy: '复制 LaTeX',
@@ -155,7 +156,7 @@ export function createMathOverlay({
   let drawn = new Map();
   const overscan = new Map(); // `${sid}\u0003${key}` -> entry, preserved across scrolls & window switches
   let virtualTop = 0; // cumulative virtual row of screen row 0 across scrolls
-  let lastScreen = { rows: [], endRow: 0 };
+  let lastScreen = [];
   let liveEndRow = 0;
   let scrollRaf = null;
   let prewarmTimer = null;
@@ -209,8 +210,8 @@ export function createMathOverlay({
     poolCount = 0;
   }
 
-  function clearOverscan(recycle = false) {
-    for (const entry of overscan.values()) dropNodes(entry, recycle && !entry.isReflow);
+  function clearOverscan() {
+    for (const entry of overscan.values()) dropNodes(entry);
     overscan.clear();
   }
 
@@ -248,34 +249,33 @@ export function createMathOverlay({
     return entry;
   }
 
-  function parkAllDrawnToOverscan(sid) {
-    if (!drawn.size) return;
-    const ownerSid = sid ?? source.sid ?? '';
+  // A session switch parks reusable drawings; geometry changes discard incompatible caches.
+  function clearDrawn(parkForSid = null) {
+    const parked = parkForSid !== null;
     for (const d of drawn.values()) {
-      if (d.fontStale || d.noFit) {
-        dropNodes(d, !d.isReflow);
-        continue;
-      }
-      if (!d.isReflow && !d.cover && !d.pieces?.length) {
-        dropNodes(d, false);
-        continue;
-      }
-      parkOverscan(d, null, ownerSid);
+      if (parked) parkOverscan(d, null, parkForSid);
+      else dropNodes(d);
     }
-    drawn = new Map();
-    hideCard();
+    if (drawn.size) hideCard();
+    drawn.clear();
+    if (!parked) {
+      clearOverscan();
+      clearPool();
+    }
+    virtualTop = 0;
+    lastScreen = [];
   }
 
   function switchActiveSession(nextEntry, { parkCurrent = true } = {}) {
     const prevSid = source.sid ?? '';
     const nextSid = nextEntry?.sid ?? '';
-    if (parkCurrent && prevSid !== nextSid && drawn.size) {
-      parkAllDrawnToOverscan(prevSid);
+    if (parkCurrent && prevSid !== nextSid) clearDrawn(prevSid);
+    else {
+      virtualTop = 0;
+      lastScreen = [];
     }
     sourceEpoch += 1;
     source = nextEntry ?? { sid: '', stamp: '', messages: [], partial: false };
-    virtualTop = 0;
-    lastScreen = { rows: [], endRow: 0 };
     lastMatchedMsgs = new Set();
     if (pendingWindowSid && pendingWindowSid === nextSid) pendingWindowSid = null;
     if (nextSid && axisBySid.has(nextSid) && axisBySid.get(nextSid).cols === term.cols) {
@@ -293,21 +293,8 @@ export function createMathOverlay({
     layer = node('div', 'ws-math-layer');
     layer.setAttribute('aria-hidden', 'true');
     screen.appendChild(layer);
-    drawn = new Map();
-    clearOverscan(false);
-    clearPool();
-    virtualTop = 0;
-    lastScreen = { rows: [], endRow: 0 };
+    clearDrawn();
     return layer;
-  }
-
-  function clearDrawn() {
-    for (const entry of drawn.values()) for (const n of entry.nodes ?? []) n.remove();
-    drawn = new Map();
-    clearOverscan(false);
-    clearPool();
-    virtualTop = 0;
-    lastScreen = { rows: [], endRow: 0 };
   }
 
   function syncLayerClip(endRow, ch) {
@@ -676,25 +663,24 @@ export function createMathOverlay({
   // blank rows inside a block, after a line it took for a heading underline), plus the blank row
   // above and below, used only when the formula is taller than its own rows, and never the one blank
   // row that separates it from another display block (`covered`: the rows display blocks span).
-  function displayArea(match, covered, textAt, endRow = term.rows ?? 0) {
-    const top = match.segments[0].row;
-    const bottom = match.segments[match.segments.length - 1].row;
-    return {
-      top, bottom,
-      above: rowBlank(top - 1, textAt, endRow) && !covered.has(top - 2),
-      below: rowBlank(bottom + 1, textAt, endRow) && !covered.has(bottom + 2),
-    };
+  function displayFit(match, size, { covered, textAt, endRow, cw, ch }) {
+    const segs = match.segments;
+    let top = segs[0].row;
+    let bottom = segs[segs.length - 1].row;
+    if (size.h * NATURAL_SCALE > (bottom - top + 1) * ch) {
+      if (rowBlank(top - 1, textAt, endRow) && !covered.has(top - 2)) top -= 1;
+      if (rowBlank(bottom + 1, textAt, endRow) && !covered.has(bottom + 2)) bottom += 1;
+    }
+    const col0 = Math.min(...segs.map((s) => s.col0));
+    const w = Math.max(1, term.cols - col0) * cw;
+    const h = (bottom - top + 1) * ch;
+    return { top, bottom, x: col0 * cw, y: top * ch, w, h, scale: fitScale(w, h, size.w, size.h, NATURAL_SCALE) };
   }
 
   function rowRange(top, bottom) {
     const rows = [];
     for (let r = top; r <= bottom; r++) rows.push(r);
     return rows;
-  }
-
-  function rowText(row) {
-    const buffer = term.buffer?.active;
-    return buffer?.getLine?.((buffer.viewportY ?? 0) + row)?.translateToString?.(true) ?? '';
   }
 
   // The text of the rows a drawing covers: a repaint that changes them either moved the drawing
@@ -904,17 +890,11 @@ export function createMathOverlay({
     let w;
     let h;
     let rows;
+    let scale;
     if (display) {
-      const area = displayArea(match, g.covered, textAt, g.endRow);
-      let { top, bottom } = area;
-      const col0 = Math.min(...segs.map((s) => s.col0));
-      if (d.size.h * NATURAL_SCALE > (bottom - top + 1) * ch) {
-        // Taller than its rows at its natural size: borrow the blank row above and below.
-        if (area.above) top -= 1;
-        if (area.below) bottom += 1;
-      }
-      [x, y, w, h] = [col0 * cw, top * ch, Math.max(1, term.cols - col0) * cw, (bottom - top + 1) * ch];
-      rows = rowRange(top, bottom);
+      const fit = displayFit(match, d.size, g);
+      ({ x, y, w, h, scale } = fit);
+      rows = rowRange(fit.top, fit.bottom);
     } else {
       if (!forcedHost) {
         const allowFree = plan === 'render-wrapped';
@@ -923,8 +903,8 @@ export function createMathOverlay({
       w = inlineBoxWidth(host, d.size, g, plan === 'render-wrapped');
       [x, y, h] = [host.col0 * cw, host.row * ch, ch];
       rows = segs.map((s) => s.row);
+      scale = fitScale(w, h, d.size.w, d.size.h, NATURAL_SCALE);
     }
-    const scale = fitScale(w, h, d.size.w, d.size.h, NATURAL_SCALE);
     if (scale < (display ? DISPLAY_MIN_SCALE : INLINE_MIN_SCALE)) return false;
     if (display) {
       const colors = colorsAt(host.row, host.col0, g.theme);
@@ -980,21 +960,19 @@ export function createMathOverlay({
   const shapeOf = (match) => match.segments.map((s) => `${s.row - match.segments[0].row}:${s.col1 - s.col0}`).join(',');
   const firstRow = (d) => Math.min(...d.rows.keys());
 
-  // A drawing the locator did not find again (its message's prose scrolled away, or part of the
-  // block did) stays while every one of its rows still on screen holds the text it covered.
-  function stillThere(d, textAt, endRow = term.rows ?? 0) {
-    let seen = 0;
-    for (const [r, text] of d.rows) {
-      if (r < 0 || r >= endRow) continue;
-      if (textAt(r) !== text) return false;
-      if (text.trim()) seen += 1;
+  // A row signature already has a key in `rowLinkSigs`; omit its absolute row prefix so
+  // moving the drawing (and the map keys) one row does not invalidate unchanged links.
+  const linkSignatureAt = (r) => rowLinksSignature(term, [r]).slice(`${r}:`.length);
+
+  function linksIntact(d, endRow, shift = 0) {
+    for (const [r, sig] of d.rowLinkSigs ?? []) {
+      const at = r + shift;
+      if (at >= 0 && at < endRow && linkSignatureAt(at) !== sig) return false;
     }
-    return seen > 0;
+    return true;
   }
 
-  // Verify whether a mounted reflow block can stay untouched (0 DOM churn), including while
-  // partially scrolled past the top edge or the input-box boundary `endRow`. Verifies both row
-  // text and link targets so same-label URI changes never reuse stale links.
+  // Verify that a mounted block can stay untouched even when some rows are clipped.
   function reflowIntact(d, textAt, endRow, matches) {
     if (d.fontStale || d.stale) return null;
     let seenNonBlank = 0;
@@ -1005,10 +983,9 @@ export function createMathOverlay({
         continue;
       }
       if (textAt(r) !== txt) return null;
-      if (d.rowLinkSigs && rowLinksSignature(term, [r]) !== (d.rowLinkSigs.get(r) ?? '')) return null;
       if (txt.trim()) seenNonBlank += 1;
     }
-    if (!seenNonBlank) return null;
+    if (!seenNonBlank || !linksIntact(d, endRow)) return null;
     const matchedHere = [];
     for (const m of matches) {
       if (!m.segments.some((s) => d.rows.has(s.row))) continue;
@@ -1029,12 +1006,8 @@ export function createMathOverlay({
   }
 
   function parkOverscan(d, syncedTop, sid = source.sid ?? '') {
-    if (!d || d.fontStale || d.noFit) {
-      if (d) dropNodes(d, !d.isReflow);
-      return;
-    }
-    if (!d.isReflow && !d.cover && !d.pieces?.length) {
-      dropNodes(d, false);
+    if (d.fontStale || d.noFit || (!d.isReflow && !d.cover && !d.pieces?.length)) {
+      dropNodes(d, !d.isReflow);
       return;
     }
     for (const n of d.nodes ?? []) {
@@ -1072,7 +1045,7 @@ export function createMathOverlay({
     };
   }
 
-  function paint(matches, index) {
+  function paint(matches, index, snap = getSharedScreenSnapshot(term)) {
     const rect = screenEl.getBoundingClientRect();
     screenRect = rect;
     const cw = rect.width / term.cols;
@@ -1086,8 +1059,7 @@ export function createMathOverlay({
     }
     cell = { cw, ch };
     const rowCount = term.rows ?? 0;
-    const rowCache = new Array(rowCount);
-    const textAt = (r) => (r >= 0 && r < rowCount ? (rowCache[r] ??= rowText(r)) : '');
+    const textAt = (r) => snap.textAt(r);
     // Rows display formulas cover hold raw TeX, not text that sets the axis.
     const covered = new Set();
     for (const match of matches) {
@@ -1242,20 +1214,11 @@ export function createMathOverlay({
         const sz = item.built?.size ?? item.d?.size ?? sizes.get(key);
         if (plan === 'render-display') {
           if (sz && sz.w > 0 && sz.h > 0) {
-            const area = displayArea(match, covered, textAt, endRow);
-            let { top, bottom } = area;
-            if (sz.h * NATURAL_SCALE > (bottom - top + 1) * ch) {
-              if (area.above) top -= 1;
-              if (area.below) bottom += 1;
-            }
-            const col0 = Math.min(...match.segments.map((s) => s.col0));
-            const dw = Math.max(1, term.cols - col0) * cw;
-            const dh = (bottom - top + 1) * ch;
-            const sc = fitScale(dw, dh, sz.w, sz.h, NATURAL_SCALE);
-            if (sc < DISPLAY_MIN_SCALE) {
+            const { top, bottom, scale } = displayFit(match, sz, g);
+            if (scale < DISPLAY_MIN_SCALE) {
               triggerMatches.add(match);
               hardFailMatches.add(match);
-            } else if (sc < 1) {
+            } else if (scale < 1) {
               // Readable but noticeably shrunk below 1x: try full-page blank borrowing to upgrade
               // to full \displaystyle without allowing \textstyle downgrade if no blanks exist.
               triggerMatches.add(match);
@@ -1304,23 +1267,23 @@ export function createMathOverlay({
           const needB = (b.items.some((it) => it.kind === 'display') || b.matches.some((m) => hardFailMatches.has(m))) ? 0 : 1;
           return needA - needB || a.r0 - b.r0;
         });
-        const reservedRows = new Set();
-        const rebuildOwnership = () => {
-          reservedRows.clear();
-          claimedRows.clear();
-          claimedByReflow.clear();
-          for (const r of nonReflowDisplayRows) reservedRows.add(r);
-          for (const lr of liveReflows) {
-            for (const r of lr.rows.keys()) {
-              if (r >= 0 && r < endRow) {
-                reservedRows.add(r);
-                claimedRows.add(r);
-              }
-            }
-            for (const m of lr.matches ?? []) claimedByReflow.add(m);
-          }
+        // Incremental per-row ownership (Map<row, owner>) avoids re-walking all liveReflows after
+        // each accepted band; nonReflowDisplayRows are reserved as sentinel `'display'`.
+        const rowOwners = new Map();
+        const reservedRows = {
+          has: (r) => rowOwners.has(r),
+          [Symbol.iterator]: () => rowOwners.keys(),
         };
-        rebuildOwnership();
+        for (const r of nonReflowDisplayRows) rowOwners.set(r, 'display');
+        for (const lr of liveReflows) {
+          for (const r of lr.rows.keys()) {
+            if (r >= 0 && r < endRow) {
+              rowOwners.set(r, lr);
+              claimedRows.add(r);
+            }
+          }
+          for (const m of lr.matches ?? []) claimedByReflow.add(m);
+        }
         const hasRealWidth = typeof probeEl.scrollWidth === 'number';
         const measureWidth = hasRealWidth
           ? (el) => Math.max(el.scrollWidth || 0, el.getBoundingClientRect().width || 0)
@@ -1333,22 +1296,50 @@ export function createMathOverlay({
           el.className = display ? 'ws-math-disp-body' : 'ws-math-inline-katex';
           return el;
         };
-        const commitFittedBand = (band, fitted) => {
+        const buildOpts = (b, extra) => buildBandDOM({
+          doc, term, band: b, theme: g.theme, cw, ch, fontPx,
+          readColors: colorsAt, renderMath, axisCol: g.axis, ...extra,
+        });
+        const commitBand = (fitted, { replaces = false } = {}) => {
           const { top, bottom, availH, built: doneBuilt } = fitted;
           const renderedMatches = doneBuilt.renderedMatches ?? doneBuilt.matchEls.map((e) => e.match);
           const rows = rowRange(top, bottom);
-          if (!renderedMatches.length || rows.some((r) => reservedRows.has(r))) {
+          if (!renderedMatches.length || (!replaces && rows.some((r) => rowOwners.has(r)))) {
             doneBuilt.block.remove();
-            return false;
+            return { committed: false, droppedUnabsorbed: false };
+          }
+          let droppedUnabsorbed = false;
+          if (replaces) {
+            const renderedSet = new Set(renderedMatches);
+            const droppedOwners = new Set();
+            for (const r of rows) {
+              const prev = rowOwners.get(r);
+              if (prev && prev !== 'display') droppedOwners.add(prev);
+              nonReflowDisplayRows.delete(r);
+              rowOwners.delete(r);
+            }
+            for (const old of droppedOwners) {
+              const idx = liveReflows.indexOf(old);
+              if (idx >= 0) liveReflows.splice(idx, 1);
+              for (const r of old.rows.keys()) {
+                if (rowOwners.get(r) === old) rowOwners.delete(r);
+                claimedRows.delete(r);
+              }
+              for (const m of old.matches ?? []) {
+                claimedByReflow.delete(m);
+                if (!renderedSet.has(m)) droppedUnabsorbed = true;
+              }
+              dropNodes(old, false);
+            }
           }
           const blockW = term.cols * cw;
           place(doneBuilt.block, 0, top * ch, blockW, availH);
           setStyle(doneBuilt.block, 'visibility', '');
           const matchSig = sigOfMatches(renderedMatches);
-          const rowLinkSigs = new Map(rows.map((r) => [r, rowLinksSignature(term, [r])]));
-          const linkSig = [...rowLinkSigs.values()].filter(Boolean).join('|');
+          const rowLinkSigs = new Map(rows.map((r) => [r, linkSignatureAt(r)]));
+          const linkSig = [...rowLinkSigs.values()].join('|');
           const reflowKey = `${rows.map(textAt).join('\n')}\u0002${matchSig}\u0002${linkSig}`;
-          liveReflows.push({
+          const entry = {
             isReflow: true,
             ident: `R|${matchSig.slice(0, 64)}`,
             reflowKey,
@@ -1363,48 +1354,37 @@ export function createMathOverlay({
             linkEls: doneBuilt.linkEls ?? [],
             stale: false,
             fontStale: false,
-          });
-          rebuildOwnership();
-          return true;
+          };
+          liveReflows.push(entry);
+          for (const r of rows) {
+            if (r >= 0 && r < endRow) {
+              rowOwners.set(r, entry);
+              claimedRows.add(r);
+            }
+          }
+          for (const m of renderedMatches) claimedByReflow.add(m);
+          return { committed: true, droppedUnabsorbed };
         };
 
         const bandOverlapsReserved = (b) => {
-          for (let r = b.r0; r <= b.r1; r++) if (reservedRows.has(r)) return true;
+          for (let r = b.r0; r <= b.r1; r++) if (rowOwners.has(r)) return true;
           return false;
         };
 
         const failedNeedy = [];
         for (const band of bands) {
           if (bandOverlapsReserved(band)) continue;
-          const buildOpts = (b, extra) => buildBandDOM({
-            doc, term, band: b, theme: g.theme, cw, ch, fontPx,
-            readColors: colorsAt, renderMath, axisCol: g.axis, ...extra,
-          });
           const hasHardFail = band.matches.some((m) => hardFailMatches.has(m));
           const allowCompact = hasHardFail || !band.items.some((it) => it.kind === 'display');
           const origItems = band.items.slice();
           const origMatches = band.matches.slice();
-          const initial = buildOpts(band, {});
-          if (!initial) continue;
-          setStyle(initial.block, 'visibility', 'hidden');
-          layer.appendChild(initial.block);
-          const fitted = fitBandVertically({
-            band,
-            built: initial,
-            layer,
-            metas,
-            ch,
-            fontPx,
-            claimedRows: reservedRows,
-            measureHeight: (el) => el.getBoundingClientRect().height,
-            measureWidth,
-            maxWidth: maxBlockW,
-            protectedRows: displayOwnedRows,
-            rebuild: (b, opts) => buildOpts(b, opts),
-            allowCompact,
+          const fitted = measureBandCandidate({
+            band, buildOpts, layer, metas, ch, fontPx,
+            claimedRows: reservedRows, protectedRows: displayOwnedRows,
+            measureWidth, maxWidth: maxBlockW, allowCompact,
           });
           if (fitted) {
-            commitFittedBand(band, fitted);
+            commitBand(fitted);
           } else if (hasHardFail) {
             band.items = origItems;
             band.matches = origMatches;
@@ -1438,12 +1418,10 @@ export function createMathOverlay({
           let hasRegionWall = false;
           for (let r = regTop; r <= regBot; r++) {
             if (metas[r].blank && !metas[r].coloredBlank) hasBlockedBlank = true;
-            if (reservedRows.has(r)) hasRegionWall = true;
+            if (rowOwners.has(r)) hasRegionWall = true;
           }
           if (!hasBlockedBlank || !hasRegionWall) continue;
-          // Re-build region-wide items/matches including any formulas inside liveReflows in [regTop..regBot],
-          // keeping rows already co-solved by an earlier failedNeedy protected.
-          const regionReserved = new Set([...reservedRows].filter((r) => r < regTop || r > regBot || coSolvedRows.has(r)));
+          const regionReserved = new Set([...rowOwners.keys()].filter((r) => r < regTop || r > regBot || coSolvedRows.has(r)));
           const regionAllMatches = matches.filter((m) => m.segments.every((s) => s.row >= regTop && s.row <= regBot));
           const fullPlan = planReflowBands(metas, regionAllMatches, new Set(fb.matches), term.cols, { hardFailMatches });
           const retryBand = {
@@ -1454,47 +1432,14 @@ export function createMathOverlay({
             allMatches: regionAllMatches,
             displayOwnedRows: fullPlan.displayOwnedRows,
           };
-          const buildOpts = (b, extra) => buildBandDOM({
-            doc, term, band: b, theme: g.theme, cw, ch, fontPx,
-            readColors: colorsAt, renderMath, axisCol: g.axis, ...extra,
-          });
-          const initial = buildOpts(retryBand, {});
-          if (!initial) continue;
-          setStyle(initial.block, 'visibility', 'hidden');
-          layer.appendChild(initial.block);
-          const fitted = fitBandVertically({
-            band: retryBand,
-            built: initial,
-            layer,
-            metas,
-            ch,
-            fontPx,
-            claimedRows: regionReserved,
-            measureHeight: (el) => el.getBoundingClientRect().height,
-            measureWidth,
-            maxWidth: maxBlockW,
-            protectedRows: fullPlan.displayOwnedRows,
-            rebuild: (b, opts) => buildOpts(b, opts),
-            allowCompact: true,
+          const fitted = measureBandCandidate({
+            band: retryBand, buildOpts, layer, metas, ch, fontPx,
+            claimedRows: regionReserved, protectedRows: fullPlan.displayOwnedRows,
+            measureWidth, maxWidth: maxBlockW, allowCompact: true,
           });
           if (!fitted) continue;
-          const renderedSet = new Set(fitted.built.renderedMatches ?? fitted.built.matchEls.map((e) => e.match));
-          // Atomically drop previously mounted liveReflows overlapped by [fitted.top..fitted.bottom],
-          // then rebuild all ownership sets from the authoritative liveReflows list.
-          let droppedUnabsorbed = false;
-          for (let i = liveReflows.length - 1; i >= 0; i--) {
-            const old = liveReflows[i];
-            if ([...old.rows.keys()].some((r) => r >= fitted.top && r <= fitted.bottom)) {
-              liveReflows.splice(i, 1);
-              for (const m of old.matches ?? []) {
-                if (!renderedSet.has(m)) droppedUnabsorbed = true;
-              }
-              dropNodes(old, false);
-            }
-          }
-          for (let r = fitted.top; r <= fitted.bottom; r++) nonReflowDisplayRows.delete(r);
-          rebuildOwnership();
-          if (commitFittedBand(retryBand, fitted)) {
+          const { committed, droppedUnabsorbed } = commitBand(fitted, { replaces: true });
+          if (committed) {
             for (let r = fitted.top; r <= fitted.bottom; r++) coSolvedRows.add(r);
             if (droppedUnabsorbed) schedule(0);
           }
@@ -1591,26 +1536,22 @@ export function createMathOverlay({
     for (const list of pool.values()) {
       for (const d of list) {
         const overlapsReflow = [...d.rows.keys()].some((r) => claimedRows.has(r));
-        if (stillThere(d, textAt, endRow)) {
+        if (fitsAt(d, 0, textAt, endRow)) {
           if (!d.stale && !overlapsReflow && source.messages.length) fresh.push(d);
           else dropNodes(d, true);
-        } else if (!d.noFit && !d.fontStale && (d.cover || d.pieces?.length)) {
-          parkOverscan(d, null);
         } else {
-          dropNodes(d, true);
+          parkOverscan(d, null);
         }
       }
     }
     for (const list of reflowPool.values()) {
       for (const d of list) {
         const overlapsAny = [...d.rows.keys()].some((r) => claimedRows.has(r) || workRows.has(r));
-        if (stillThere(d, textAt, endRow)) {
-          if (!d.stale && !d.fontStale && !overlapsAny && source.messages.length) fresh.push(d);
+        if (fitsAt(d, 0, textAt, endRow)) {
+          if (!d.stale && !d.fontStale && !overlapsAny && source.messages.length && linksIntact(d, endRow)) fresh.push(d);
           else dropNodes(d, false);
-        } else if (!d.fontStale) {
-          parkOverscan(d, null);
         } else {
-          dropNodes(d, false);
+          parkOverscan(d, null);
         }
       }
     }
@@ -1790,21 +1731,26 @@ export function createMathOverlay({
     return located;
   }
 
+  function paintCurrentFrame(extractor) {
+    invalidateScreenSnapshot(term, { text: true, style: true, links: true });
+    const snap = getSharedScreenSnapshot(term);
+    const index = screenIndex(term.buffer?.active, term.rows, term.cols);
+    const matched = new Set();
+    paint(locateForCurrentScreen(index, extractor, matched), index, snap);
+    if (matched.size) {
+      lastMatchedMsgs = matched;
+      schedulePrewarm(Number(term?.options?.fontSize) || 12);
+    }
+    setHeld(false);
+  }
+
   function paintCached() {
     if (disposed || running || hidden() || blocked()) return;
     if (term?.modes?.synchronizedOutputMode === true) return;
     if (!source.messages.length && !sessions.size) return;
     const extractor = getExtractor?.();
     if (!extractor || !ensureLayer()) return;
-    const buffer = term.buffer?.active;
-    const index = screenIndex(buffer, term.rows, term.cols);
-    const matched = new Set();
-    paint(locateForCurrentScreen(index, extractor, matched), index);
-    if (matched.size) {
-      lastMatchedMsgs = matched;
-      schedulePrewarm(Number(term?.options?.fontSize) || 12);
-    }
-    setHeld(false);
+    paintCurrentFrame(extractor);
   }
 
   function scheduleScrollPaint() {
@@ -1852,15 +1798,7 @@ export function createMathOverlay({
         if (!press && !selecting) schedule(Math.max(0, heldUntil - now()));
         return;
       }
-      const buffer = term.buffer?.active;
-      const index = screenIndex(buffer, term.rows, term.cols);
-      const matched = new Set();
-      paint(locateForCurrentScreen(index, extractor, matched), index);
-      if (matched.size) {
-        lastMatchedMsgs = matched;
-        schedulePrewarm(Number(term?.options?.fontSize) || 12);
-      }
-      setHeld(false);
+      paintCurrentFrame(extractor);
     } finally {
       running = false;
       if (rerun) {
@@ -1942,10 +1880,10 @@ export function createMathOverlay({
     if (p.fontStale) return null;
     if (p.parkedAtTop !== null && p.parkedAtTop !== undefined) {
       const exactK = p.parkedAtTop - virtualTop;
-      if (fitsAt(p, exactK, textAt, endRow)) return exactK;
+      if (fitsAt(p, exactK, textAt, endRow) && linksIntact(p, endRow, exactK)) return exactK;
     }
     const cand = shiftOf(p, textAt, where, endRow, true);
-    if (cand === null) return null;
+    if (cand === null || !linksIntact(p, endRow, cand)) return null;
     let totalNonBlank = 0;
     let seenNonBlank = 0;
     let anyUnique = false;
@@ -2042,13 +1980,13 @@ export function createMathOverlay({
   // Shared by both onRender (0 ms same-frame scroll tracking) and paint (when a timer beats xterm's
   // onRender frame), so drawings never lose track of a scroll regardless of event order.
   function syncDrawingsToScreen(textAt, curLines, curEnd, { hideMismatched, rangeStart, rangeEnd, allowRestore }) {
-    const prevRows = lastScreen.rows;
+    const prevRows = lastScreen;
     const where = makeRowWhere((r) => curLines[r], curEnd);
     const scrollDelta = prevRows.length
       ? detectScrollDelta(prevRows, curLines, where())
       : 0;
     if (scrollDelta) virtualTop -= scrollDelta;
-    lastScreen = { rows: curLines, endRow: curEnd };
+    lastScreen = curLines;
 
     const curSid = source.sid ?? '';
     let changed = false;
@@ -2072,7 +2010,7 @@ export function createMathOverlay({
           if (nextRow >= 0 && nextRow < curEnd) touched = true;
         }
       }
-      if (!touched && !stillThere(d, textAt, curEnd)) {
+      if (!touched && !fitsAt(d, 0, textAt, curEnd)) {
         touched = true;
         hasMismatch = true;
       }
@@ -2182,9 +2120,10 @@ export function createMathOverlay({
     // Typing inside the bottom input box (below liveEndRow) never moves conversation rows.
     if (liveEndRow > 0 && liveEndRow < rows && start >= liveEndRow && end - start < 2) return;
 
-    const textCache = new Array(rows);
-    const textAt = (r) => (r >= 0 && r < rows ? (textCache[r] ??= rowText(r)) : '');
-    if (end === start && start < lastScreen.rows.length && textAt(start) === lastScreen.rows[start]) {
+    invalidateScreenSnapshot(term, { text: true, style: true, links: true, start, end });
+    const snap = getSharedScreenSnapshot(term);
+    const textAt = (r) => snap.textAt(r);
+    if (end === start && start < lastScreen.length && textAt(start) === lastScreen[start]) {
       let anyStale = false;
       for (const d of drawn.values()) if (d.stale) { anyStale = true; break; }
       if (!anyStale) return;
@@ -2315,6 +2254,8 @@ export function createMathOverlay({
     for (const [id, entry] of drawn) {
       if (!entry.isReflow || entry.stale) continue;
       if (!entry.rects.some((b) => x >= b.x0 && x < b.x1 && y >= b.y0 && y < b.y1)) continue;
+      // OSC 8 can change without changing the row text or waking the settled paint.
+      // Never fall through to the xterm cells under a still-mounted reflow block.
       for (let i = 0; i < (entry.linkEls?.length ?? 0); i++) {
         const item = entry.linkEls[i];
         const rawRects = typeof item.el?.getClientRects === 'function' ? [...item.el.getClientRects()] : null;
@@ -2326,6 +2267,11 @@ export function createMathOverlay({
           && clientX >= lr.left && clientX <= lr.right && clientY >= lr.top && clientY <= lr.bottom
         ));
         if (hitFrag) {
+          if (term?.modes?.synchronizedOutputMode === true) return null;
+          if (!linksIntact(entry, liveEndRow)) {
+            onActivity();
+            return null;
+          }
           return { text: item.text, range: { reflow: id, linkId: item.linkId || item.text } };
         }
       }
@@ -2370,43 +2316,8 @@ export function createMathOverlay({
   // A primary press hides nothing yet: a mouse drag past DRAG_PX or a touch held still for
   // LONG_PRESS_MS starts a tmux, Claude or xterm selection, and only then does the layer get out of
   // the way. A touch swipe scrolls, and the drawings move with the text.
-  function onPointerDown(e) {
-    if (Number.isInteger(e?.button) && e.button !== 0) return; // a right click opens a menu
-    clearTimer(press?.timer);
-    press = { at: now(), x: e?.clientX ?? 0, y: e?.clientY ?? 0, touch: e?.pointerType === 'touch', moved: false, timer: null };
-    selecting = false;
-    hideCard();
-    if (press.touch) {
-      const p = press;
-      p.timer = setTimer(() => { if (press === p && !p.moved) setHeld(true); }, LONG_PRESS_MS);
-    }
-  }
-
-  function onPointerMove(e) {
-    if (!press || press.moved) return;
-    if (Math.abs((e?.clientX ?? 0) - press.x) <= DRAG_PX && Math.abs((e?.clientY ?? 0) - press.y) <= DRAG_PX) return;
-    press.moved = true;
-    if (!press.touch) setHeld(true); // a mouse drag selects
-  }
-
-  // A mouse drag or double click, or a touch long press, leaves a selection on screen; a touch
-  // swipe only scrolls. The layer stays away from a selection until the next plain click or key.
-  function onPointerUp(e) {
-    if (!press) return;
-    const p = press;
-    press = null;
-    clearTimer(p.timer);
-    selecting = p.touch
-      ? !p.moved && now() - p.at >= LONG_PRESS_MS
-      : p.moved || (e?.detail ?? 0) >= 2;
-    if (selecting) setHeld(true);
-    else schedule(RELEASE_MS);
-  }
-
-  // The button went up where we cannot see it (blur, a context menu, a hidden page).
   function releasePress() {
     if (!press) return;
-    clearTimer(press.timer);
     press = null;
     schedule(RELEASE_MS);
   }
@@ -2463,13 +2374,21 @@ export function createMathOverlay({
   subscribe(term?.onKey, endSelection);
   listen(term?.element, 'mousemove', onMouseMove, { passive: true });
   listen(term?.element, 'mouseleave', onMouseLeave, { passive: true });
-  listen(term?.element, 'pointerdown', onPointerDown, { passive: true, capture: true });
+  disposers.push(attachGestureSurface(term?.element, {
+    document: doc, window: win, holdMs: LONG_PRESS_MS, slopPx: DRAG_PX,
+    captureDown: true, passive: true, moveOnDoc: true, setTimer, clearTimer, now,
+    onStart(contact) { press = contact; selecting = false; hideCard(); },
+    onHold() { setHeld(true); },
+    onMove(contact) { if (contact.moved && !contact.touch) setHeld(true); },
+    onEnd(contact, e) {
+      press = null;
+      selecting = contact.touch ? !contact.moved && now() - contact.at >= LONG_PRESS_MS : contact.moved || (e?.detail ?? 0) >= 2;
+      if (selecting) setHeld(true); else schedule(RELEASE_MS);
+    },
+    onCancel() { releasePress(); },
+  }));
   listen(term?.element, 'contextmenu', releasePress, { passive: true });
-  listen(doc, 'pointermove', onPointerMove, { passive: true, capture: true });
-  listen(doc, 'pointerup', onPointerUp, { passive: true, capture: true });
-  listen(doc, 'pointercancel', releasePress, { passive: true, capture: true });
   listen(doc, 'visibilitychange', onVisibility);
-  listen(win, 'blur', releasePress);
   listen(win, 'resize', invalidateRect, { passive: true });
   listen(win, 'scroll', invalidateRect, { passive: true, capture: true });
   // KaTeX fonts load on first use, so the first fit is measured in a fallback face: measure again,
@@ -2483,7 +2402,7 @@ export function createMathOverlay({
     prewarmQueue = [];
     sizes.clear();
     warmedMsgs.clear();
-    clearOverscan(false);
+    clearOverscan();
     for (const d of drawn.values()) {
       d.noFit = false; // what did not fit in the fallback face may now
       if (d.isReflow) d.fontStale = true;
@@ -2531,17 +2450,15 @@ export function createMathOverlay({
       for (const off of disposers.splice(0)) {
         try { off(); } catch {}
       }
+      clearDrawn();
       layer?.remove?.();
       layer = null;
       screenRect = null;
-      drawn = new Map();
       sessions.clear();
       windowSid.clear();
       axisBySid.clear();
       warmedMsgs.clear();
       prewarmQueue = [];
-      clearOverscan(false);
-      clearPool();
     },
   };
 }

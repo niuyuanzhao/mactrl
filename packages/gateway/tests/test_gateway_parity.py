@@ -714,6 +714,34 @@ def test_default_provider_registry_dispatch_and_lossless_claude_native() -> None
     assert gem_stream_req.url == "https://gemini.example.invalid/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
 
 
+def test_provider_descriptor_preserves_same_wire_and_bridge_policy() -> None:
+    """Wire selection precedes provider fallback without altering same-wire fields."""
+    registry = build_default_provider_registry()
+    candidate = CandidateSpec(
+        id="bridge", provider="gemini", model="models/test-model", effort="high",
+        wire_dialect="openai_chat", base_url="https://api.example.invalid/v1?alt=sse&keep=1",
+    )
+    payload = {"tool_choice": "auto", "messages": [{"role": "user", "content": "hello"}]}
+    assert "tool_choice" not in registry.prepare(candidate, "anthropic", payload).body
+    chat = registry.resolve_adapter(candidate)
+    same_chat = chat.prepare_request(candidate, "openai", payload)
+    assert same_chat.body == {**payload, "model": "models/test-model", "reasoning_effort": "high"}
+    assert same_chat.body["messages"] is not payload["messages"]
+    assert chat.decode_json("openai", {"error": "opaque"}, "alias") == {"error": "opaque"}
+    assert chat.create_stream_translator("openai", "alias") is None
+    assert isinstance(chat.create_stream_translator("anthropic", "alias"), OpenAIChatSseToAnthropic)
+
+    fallback = candidate.model_copy(update={"wire_dialect": "passthrough"})
+    gemini = registry.resolve_adapter(fallback)
+    assert isinstance(gemini, GeminiAdapter)
+    assert not isinstance(chat, PassthroughAdapter) and not isinstance(gemini, PassthroughAdapter)
+    raw = {"contents": [{"parts": [{"text": "hello"}]}], "model": "keep-me", "stream": False}
+    same_gemini = registry.prepare(fallback, "gemini", raw)
+    assert same_gemini.url == "https://api.example.invalid/v1/models/test-model:generateContent?keep=1"
+    assert same_gemini.body == raw
+    assert same_gemini.body["contents"] is not raw["contents"]
+
+
 # ---------------------------------------------------------------------------
 # 5. PostgreSQL ucp_perf Store (Strict PEP-249 Fake DB Verification)
 # ---------------------------------------------------------------------------
@@ -1200,6 +1228,98 @@ def test_c3_openai_chat_sse_split_id_name_and_interleaved_tool_slots() -> None:
     # M4: updated input_tokens and cache_read_input_tokens propagate into message_delta.usage.
     msg_delta = next(ev for ev in events if ev["type"] == "message_delta")
     assert msg_delta["usage"] == {"output_tokens": 22, "input_tokens": 10, "cache_read_input_tokens": 5}
+
+
+def test_chat_codec_replays_late_arguments_only_in_new_blocks() -> None:
+    """A closed Chat slot replays late chunks at sorted flush, never on its old index."""
+    codec = OpenAIChatSseToAnthropic(model="test-model")
+    packets = [
+        {"tool_calls": [{"index": 2, "id": "invalid/source-id", "function": {"name": "look"}}]},
+        {"tool_calls": [{"index": 2, "function": {"name": "up", "arguments": "{}"}}]},
+        {"content": "between"},
+        {"tool_calls": [
+            {"index": 1, "id": "call_lower", "function": {"name": "second"}},
+            {"index": 2, "function": {"arguments": '{"late":true}'}},
+        ]},
+    ]
+    for i, delta in enumerate(packets):
+        events = codec.feed_event({"choices": [{"delta": delta}]})
+        if i in (0, 3):
+            assert all(event["type"] != "content_block_start" for event in events)
+        elif i == 1:
+            first = events[0]["content_block"]
+            assert first["id"] != "invalid/source-id" and first["name"] == "lookup"
+        elif i == 2:
+            assert events[0] == {"type": "content_block_stop", "index": 0}
+    flush = codec.finish()
+    assert flush[0] == {"type": "content_block_stop", "index": 1}
+    assert flush[1]["content_block"]["id"] == "call_lower"
+    assert flush[2] == {"type": "content_block_stop", "index": 2}
+    assert flush[3] == {"type": "content_block_start", "index": 3, "content_block": first}
+    assert flush[4] == {"type": "content_block_delta", "index": 3,
+                        "delta": {"type": "input_json_delta", "partial_json": '{"late":true}'}}
+    assert flush[5] == {"type": "content_block_stop", "index": 3}
+    assert flush[-2]["delta"]["stop_reason"] == "tool_use"
+    assert codec.finish() == []
+
+
+def test_responses_codec_preserves_item_order_and_close_boundary() -> None:
+    """Responses closes on item-done and flushes unseen slots in insertion order."""
+    codec = OpenAIResponsesSseToAnthropic(model="test-model")
+    item = {"type": "function_call", "id": "item-A", "call_id": "source/A", "name": "first"}
+    initial = codec.feed_event({"type": "response.output_item.added", "item": item})
+    assert initial[-1]["content_block"]["id"] == "source/A"
+    for key, args in (("z", "{"), ("b", "[]"), ("z", "}")):
+        assert codec.feed_event({
+            "type": "response.function_call_arguments.delta", "item_id": key, "delta": args,
+        }) == []
+    assert codec.feed_event({"type": "response.output_item.done", "item": item}) == [
+        {"type": "content_block_stop", "index": 0},
+    ]
+    assert codec.feed_event({
+        "type": "response.function_call_arguments.delta", "item_id": "item-A", "delta": "ignore late",
+    }) == []
+    terminal = codec.feed_event({
+        "type": "response.incomplete", "response": {"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}},
+    })
+    assert [e["index"] for e in terminal if e["type"] == "content_block_start"] == [1, 2]
+    assert [(e["index"], e["delta"]["partial_json"]) for e in terminal if e["type"] == "content_block_delta"] == [
+        (1, "{"), (1, "}"), (2, "[]"),
+    ]
+    assert terminal[-2]["delta"]["stop_reason"] == "max_tokens"
+    assert terminal[-1] == {"type": "message_stop"}
+    assert codec.finish() == []
+
+
+def test_request_codecs_keep_failed_tool_images_in_ordered_error_result() -> None:
+    """Detach only successfully converted images without changing error text or field omissions."""
+    bad = {"type": "image", "source": {"type": "url", "url": ""}}
+    good = {"type": "image", "source": {"type": "url", "url": "https://img.example.invalid/a.png"}}
+    payload = {
+        "messages": [{"role": "user", "content": [{
+            "type": "tool_result", "tool_use_id": "t1", "is_error": True,
+            "content": ["before", good, bad, {"type": "text", "text": "after"}],
+        }]}],
+        "max_tokens": 100_000, "temperature": 1, "top_p": 0.5, "stop_sequences": ["stop"], "stream": True,
+    }
+    expected = f"before\n{json.dumps(bad)}\nafter"
+    responses = anthropic_to_openai_responses(payload, model="test-model")
+    output, image = responses["input"]
+    assert json.loads(output["output"]) == {"is_error": True, "content": expected}
+    assert image["content"] == [{"type": "input_image", "image_url": good["source"]["url"]}]
+    assert responses["max_output_tokens"] == 65_536
+    assert responses["stream"] is True and {"stop", "stream_options"}.isdisjoint(responses)
+    gemini = anthropic_to_gemini(payload, model="test-model")
+    error, media = gemini["contents"][0]["parts"]
+    assert error["functionResponse"]["response"] == {"error": expected}
+    assert media == {"fileData": {"fileUri": good["source"]["url"]}}
+    assert gemini["generationConfig"] == {
+        "maxOutputTokens": 100_000, "temperature": 1.0, "topP": 0.5, "stopSequences": ["stop"],
+    }
+    assert {"stream", "stream_options", "model"}.isdisjoint(gemini)
+    chat = anthropic_to_openai_chat(payload, model="test-model")
+    assert chat["max_tokens"] == 65_536 and chat["stop"] == ["stop"]
+    assert chat["stream_options"] == {"include_usage": True}
 
 
 def test_h1_h2_images_tool_error_ordering_and_gemini_role_merging() -> None:

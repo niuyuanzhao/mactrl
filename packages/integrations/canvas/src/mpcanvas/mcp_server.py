@@ -10,6 +10,9 @@ and sessionless launch URLs (one-time credentials).
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from functools import wraps
+import inspect
 import json
 import os
 from pathlib import Path
@@ -21,13 +24,10 @@ from mcp.types import ToolAnnotations
 from mpcore.paths import plugin_state_dir
 
 from .client import CanvasClient, CanvasError
+from .manifest import MCP_SERVER_NAME, READ_TOOL_RULES, READ_TOOLS, WRITE_TOOL_RULES, WRITE_TOOLS
 
-SERVER_NAME: Final = "canvas"
+SERVER_NAME: Final = MCP_SERVER_NAME
 DOWNLOAD_DIR_ENV: Final = "CANVAS_API_DOWNLOAD_DIR"
-READ_TOOLS: Final = ("canvas_status", "canvas_get", "canvas_download_file")
-WRITE_TOOLS: Final = ("canvas_write", "canvas_upload_file", "canvas_graphql")
-READ_TOOL_RULES: Final = tuple(f"mcp__{SERVER_NAME}__{tool}" for tool in READ_TOOLS)
-WRITE_TOOL_RULES: Final = tuple(f"mcp__{SERVER_NAME}__{tool}" for tool in WRITE_TOOLS)
 INSTRUCTIONS: Final = (
     "Managed Canvas LMS API. The API token is held privately outside chat and iCloud. "
     "Never ask the user to paste a Canvas token into chat, never read the token directory, "
@@ -52,17 +52,34 @@ def default_download_root() -> Path:
     return plugin_state_dir("canvas-api/downloads")
 
 
-def _dump(payload: dict[str, Any]) -> str:
-    return json.dumps(payload, ensure_ascii=False, indent=2)
-
-
-def _err(exc: Exception) -> str:
+def error_payload(exc: Exception) -> dict[str, Any]:
+    """Project an exception into Canvas's structured ``{"ok": False, "code", "error"}`` payload."""
     if isinstance(exc, CanvasError):
         out: dict[str, Any] = {"ok": False, "code": exc.code, "error": str(exc)}
         if exc.status is not None:
             out["status"] = exc.status
-        return _dump(out)
-    return _dump({"ok": False, "code": "unexpected_error", "error": f"{type(exc).__name__}: {exc}"})
+        return out
+    return {"ok": False, "code": "unexpected_error", "error": f"{type(exc).__name__}: {exc}"}
+
+
+def _dump(payload: dict[str, Any]) -> str:
+    return json.dumps(payload, ensure_ascii=False, indent=2)
+
+
+def _json_tool(server: MCPServer, annotations: ToolAnnotations) -> Callable[[Callable[..., dict[str, Any]]], Callable[..., str]]:
+    def decorate(fn: Callable[..., dict[str, Any]]) -> Callable[..., str]:
+        @wraps(fn)
+        def wrapped(*args: Any, **kwargs: Any) -> str:
+            try:
+                return _dump(fn(*args, **kwargs))
+            except Exception as exc:
+                return _dump(error_payload(exc))
+
+        wrapped.__annotations__ = {**getattr(fn, "__annotations__", {}), "return": str}
+        wrapped.__signature__ = inspect.signature(fn).replace(return_annotation=str)
+        return server.tool(annotations=annotations)(wrapped)
+
+    return decorate
 
 
 def create_canvas_mcp_server(
@@ -73,94 +90,81 @@ def create_canvas_mcp_server(
     root_override = download_root
     server = MCPServer(name=name, instructions=INSTRUCTIONS)
 
-    @server.tool(annotations=_READ_ONLY)
-    def canvas_status(verify: bool = False) -> str:
+    @_json_tool(server, _READ_ONLY)
+    def canvas_status(verify: bool = False) -> dict[str, Any]:
         """Show Canvas API configuration and token fingerprint. Never reveals the token.
 
         verify=True additionally calls GET /api/v1/users/self to confirm the token still works.
         """
-        try:
-            return _dump(canvas.status(verify=bool(verify)))
-        except Exception as exc:
-            return _err(exc)
+        return canvas.status(verify=bool(verify))
 
-    @server.tool(annotations=_READ_ONLY)
-    def canvas_get(path: str, params: dict[str, Any] | None = None, paginate: bool = False, max_pages: int = 20) -> str:
+    @_json_tool(server, _READ_ONLY)
+    def canvas_get(
+        path: str, params: dict[str, Any] | None = None, paginate: bool = False, max_pages: int = 20,
+    ) -> dict[str, Any]:
         """Read-only GET to the Canvas REST API. path must start with /api/v1/.
 
         params: query parameters (lists become repeated params, e.g. {"include[]": ["submission"]}).
         paginate: follow Canvas Link rel="next" pages, up to max_pages.
         """
-        try:
-            return _dump(canvas.request("GET", path, params=params, paginate=bool(paginate), max_pages=int(max_pages)))
-        except Exception as exc:
-            return _err(exc)
+        return canvas.request("GET", path, params=params, paginate=bool(paginate), max_pages=int(max_pages))
 
-    @server.tool(annotations=_LOCAL_WRITE)
+    @_json_tool(server, _LOCAL_WRITE)
     def canvas_download_file(
         dest_name: str, file_id: int | None = None, course_id: int | None = None, url: str | None = None,
-    ) -> str:
+    ) -> dict[str, Any]:
         """Download a Canvas file or submission attachment into the canvas-api downloads folder.
 
         dest_name: a plain file name or a relative sub-path (no leading slash, no "..").
         Provide either file_id (optionally with course_id) or a Canvas download url.
         Refuses to overwrite an existing file. Returns the saved path and sha256 only.
         """
-        try:
-            root = root_override if root_override is not None else default_download_root()
-            return _dump(canvas.download_file(dest_name, file_id=file_id, course_id=course_id, url=url,
-                                              overwrite=False, within=root))
-        except Exception as exc:
-            return _err(exc)
+        root = root_override if root_override is not None else default_download_root()
+        return canvas.download_file(
+            dest_name, file_id=file_id, course_id=course_id, url=url, overwrite=False, within=root,
+        )
 
-    @server.tool(annotations=_REMOTE_WRITE)
+    @_json_tool(server, _REMOTE_WRITE)
     def canvas_write(
         method: str, path: str, body: dict[str, Any] | None = None, body_format: str = "json",
         params: dict[str, Any] | None = None,
-    ) -> str:
+    ) -> dict[str, Any]:
         """POST, PUT, PATCH or DELETE to the Canvas REST API (path starts with /api/v1/). Needs user approval.
 
         body_format: "json" (default) or "form" (for bracketed fields such as submission[posted_grade]).
         """
-        try:
-            verb = (method or "").strip().upper()
-            if verb not in ("POST", "PUT", "PATCH", "DELETE"):
-                raise CanvasError("canvas_write accepts only POST, PUT, PATCH or DELETE", code="bad_method")
-            fmt = (body_format or "json").strip().lower()
-            if fmt not in ("json", "form"):
-                raise CanvasError("body_format must be 'json' or 'form'", code="bad_request")
-            return _dump(canvas.request(
-                verb, path, params=params,
-                json_body=body if fmt == "json" and body is not None else None,
-                form_body=body if fmt == "form" and body is not None else None,
-            ))
-        except Exception as exc:
-            return _err(exc)
+        verb = (method or "").strip().upper()
+        if verb not in ("POST", "PUT", "PATCH", "DELETE"):
+            raise CanvasError("canvas_write accepts only POST, PUT, PATCH or DELETE", code="bad_method")
+        fmt = (body_format or "json").strip().lower()
+        if fmt not in ("json", "form"):
+            raise CanvasError("body_format must be 'json' or 'form'", code="bad_request")
+        return canvas.request(
+            verb, path, params=params,
+            json_body=body if fmt == "json" and body is not None else None,
+            form_body=body if fmt == "form" and body is not None else None,
+        )
 
-    @server.tool(annotations=_REMOTE_WRITE)
+    @_json_tool(server, _REMOTE_WRITE)
     def canvas_upload_file(
         endpoint: str, local_path: str, name: str | None = None, content_type: str | None = None,
         on_duplicate: str | None = None, parent_folder_id: int | None = None,
-    ) -> str:
+    ) -> dict[str, Any]:
         """Canvas three-step file upload (initiate, S3 multipart, confirm). Needs user approval.
 
         endpoint: an upload initiation path ending in /files, e.g. /api/v1/courses/{id}/files,
         /api/v1/folders/{id}/files, or .../assignments/{id}/submissions/self/files.
         on_duplicate: optional "overwrite" or "rename".
         """
-        try:
-            return _dump(canvas.upload_file(endpoint, local_path, name=name, content_type=content_type,
-                                            on_duplicate=on_duplicate, parent_folder_id=parent_folder_id))
-        except Exception as exc:
-            return _err(exc)
+        return canvas.upload_file(
+            endpoint, local_path, name=name, content_type=content_type,
+            on_duplicate=on_duplicate, parent_folder_id=parent_folder_id,
+        )
 
-    @server.tool(annotations=_REMOTE_WRITE)
-    def canvas_graphql(query: str, variables: dict[str, Any] | None = None) -> str:
+    @_json_tool(server, _REMOTE_WRITE)
+    def canvas_graphql(query: str, variables: dict[str, Any] | None = None) -> dict[str, Any]:
         """POST a GraphQL query or mutation to /api/graphql (e.g. postAssignmentGrades). Needs user approval."""
-        try:
-            return _dump(canvas.graphql(query, variables=variables))
-        except Exception as exc:
-            return _err(exc)
+        return canvas.graphql(query, variables=variables)
 
     return server
 

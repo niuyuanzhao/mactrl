@@ -336,9 +336,18 @@ class TranscriptView:
             "images": images,
         }
 
-    def _refresh(
-        self, key: str, path: Path, *, sidechain_ok: bool,
-    ) -> tuple[str, list[dict[str, Any]], str, str, str]:
+    def _select_page(
+        self,
+        key: str,
+        path: Path,
+        *,
+        sidechain_ok: bool,
+        offset: int | None,
+        limit: int,
+        around_uuid: str | None,
+        query: str | None,
+    ) -> tuple[str, list[dict[str, Any]], int, int, str, str, str]:
+        """Catch up the session index and select one page slice under ``index.lock`` without copying all rows."""
         source = str(path)
         with self._lock:
             index = self._sessions.get(key)
@@ -355,13 +364,31 @@ class TranscriptView:
                 )
                 if result.reset:
                     index.rows.clear()
+                    index.title = ""
+                    index.custom_title = ""
+                    index.project_cwd = ""
                 for record, (start, length, _digest) in zip(result.records, result._spans, strict=True):
                     self._absorb(index, record, start, length, sidechain_ok=sidechain_ok)
                 progressed = index.cursor is None or result.next_offset != index.cursor.next_offset or result.reset
                 index.cursor = result
                 if result.next_offset >= result.incarnation[2] or not progressed:
                     break
-            return index.path, list(index.rows), index.title, index.custom_title, index.project_cwd
+            rows = index.rows
+            total = len(rows)
+            if query and query.strip():
+                needle = query.strip().lower()
+                selected = [row for row in rows if needle in row["preview"].lower()][-limit:]
+                actual_offset = 0
+            else:
+                if around_uuid:
+                    hit = next((row["idx"] for row in rows if row["uuid"] == around_uuid), None)
+                    actual_offset = max(0, hit - limit // 2) if hit is not None else max(0, total - limit)
+                elif offset is None:
+                    actual_offset = max(0, total - limit)
+                else:
+                    actual_offset = max(0, min(int(offset), total))
+                selected = rows[actual_offset : actual_offset + limit]
+            return index.path, selected, total, actual_offset, index.title, index.custom_title, index.project_cwd
 
     @staticmethod
     def _absorb(index: _SessionIndex, record: dict[str, Any], start: int, length: int, *, sidechain_ok: bool) -> None:
@@ -458,30 +485,19 @@ class TranscriptView:
         if path is None:
             return None
         key = f"{sid}:{agent_id}" if agent_id else sid
+        limit = max(1, min(int(limit or 30), _MAX_PAGE))
         try:
             info = path.stat()
-            index_path, rows, index_title, index_custom_title, index_project_cwd = self._refresh(
-                key, path, sidechain_ok=bool(agent_id),
+            index_path, selected, total, actual_offset, index_title, index_custom_title, index_project_cwd = (
+                self._select_page(
+                    key, path, sidechain_ok=bool(agent_id),
+                    offset=offset, limit=limit, around_uuid=around_uuid, query=query,
+                )
             )
         except OSError as exc:
             if exc.errno in _UNAVAILABLE_ERRNOS:
                 return None
             raise
-        total = len(rows)
-        limit = max(1, min(int(limit or 30), _MAX_PAGE))
-        if query and query.strip():
-            needle = query.strip().lower()
-            selected = [row for row in rows if needle in row["preview"].lower()][-limit:]
-            actual_offset = 0
-        else:
-            if around_uuid:
-                hit = next((row["idx"] for row in rows if row["uuid"] == around_uuid), None)
-                actual_offset = max(0, hit - limit // 2) if hit is not None else max(0, total - limit)
-            elif offset is None:
-                actual_offset = max(0, total - limit)
-            else:
-                actual_offset = max(0, min(int(offset), total))
-            selected = rows[actual_offset : actual_offset + limit]
         turns_out = self._load_rows(index_path, selected)
         if turns_out is None:
             return None

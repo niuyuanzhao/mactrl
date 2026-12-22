@@ -5,6 +5,7 @@ When every tier is cooling or failing the caller keeps its incoming order; keys 
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -14,10 +15,10 @@ from typing import Any
 
 import httpx
 
-from mpcore.attempts import CooldownLedger
+from mpcore.attempts import AttemptContext, CooldownLedger
 
-from .grounding import cooldown_reason, remaining_cooldowns
-from .keys import BridgeKeys
+from .grounding import TierAttemptError, cooldown_reason, remaining_cooldowns, run_tier_attempts
+from .keys import BridgeKeys, KeySnapshot
 from .policy import PolicyStore
 
 _LOG = logging.getLogger("mpsearchrag.rerank")
@@ -81,24 +82,21 @@ class RerankService:
         self._keys = keys
         self._env = dict(environ)
         self._client_factory = client_factory
+        self._clock = clock
         self.ledger = CooldownLedger(clock=clock)
 
-    def _cooling(self, scope: str, key: str) -> str:
-        return cooldown_reason(self.ledger, scope, key)
-
-    def _record_error(self, tier: str, model: str, status: int, body: str, err_cd: float, quota_cd: float) -> str:
+    @staticmethod
+    def _classify_http_status(tier: str, model: str, status: int, body: str, err_cd: float, quota_cd: float) -> TierAttemptError:
         if status in (401, 403):
             reason = "vk_inactive" if "inactive" in body.lower() else f"http_{status}"
-            self.ledger.record_failure(_TIER_SCOPE, tier, reason=reason, ttl_seconds=min(err_cd, 120.0))
-            return f"{model}:{reason}"
+            return TierAttemptError(f"{model}:{reason}", disposition="terminal_error", reason=reason,
+                                    tier_cooldown=(_TIER_SCOPE, tier, min(err_cd, 120.0), reason))
         if status == 429:
             low = body.lower()
             daily = "daily limit" in low or "per day" in low or "quota" in low
-            self.ledger.record_failure(_MODEL_SCOPE, f"{tier}:{model}", reason="quota_429" if daily else "rate_429",
-                                       ttl_seconds=quota_cd if daily else err_cd)
-            return f"{model}:429"
-        self.ledger.record_failure(_MODEL_SCOPE, f"{tier}:{model}", reason=f"http_{status}", ttl_seconds=err_cd)
-        return f"{model}:http_{status}"
+            return TierAttemptError(f"{model}:429", reason="quota_429" if daily else "rate_429",
+                                    cooldown_ttl=quota_cd if daily else err_cd)
+        return TierAttemptError(f"{model}:http_{status}", reason=f"http_{status}", cooldown_ttl=err_cd)
 
     @staticmethod
     async def _gemini(client: httpx.AsyncClient, url: str, headers: dict[str, str], prompt: str, timeout: float,
@@ -135,12 +133,19 @@ class RerankService:
         return 200, "".join(str(b.get("text") or "") for b in blocks
                             if isinstance(b, dict) and b.get("type") == "text").strip(), ""
 
-    def _tier_plan(self, tier: str, policy: Mapping[str, Any], model_override: str | None,
-                   errors: list[str]) -> tuple[list[str], Callable[..., Any]] | None:
+    async def _tier_plan(
+        self,
+        tier: str,
+        policy: Mapping[str, Any],
+        model_override: str | None,
+        errors: list[str],
+        *,
+        key_snapshot: KeySnapshot | None = None,
+    ) -> tuple[list[str], Callable[..., Any]] | None:
         models = [model_override] if model_override else list(policy.get(f"{tier}_models") or [])
         if tier == "aistudio":
             base = (self._env.get("AISTUDIO_BASE") or "http://host.docker.internal:2048").strip().rstrip("/")
-            key = self._keys.aistudio_key()
+            key = key_snapshot.aistudio_key if key_snapshot is not None else await asyncio.to_thread(self._keys.aistudio_key)
             if not base or not key:
                 errors.append("aistudio:no_key")
                 return None
@@ -149,7 +154,7 @@ class RerankService:
                 client, f"{base}/v1beta/models/{model}:generateContent", headers, prompt, timeout, True)
         if tier == "antigravity":
             base = (self._env.get("CPA_API_BASE") or "http://host.docker.internal:8317/v1").strip().rstrip("/")
-            key = self._keys.cpa_key()
+            key = key_snapshot.cpa_key if key_snapshot is not None else await asyncio.to_thread(self._keys.cpa_key)
             if not base or not key:
                 errors.append("antigravity:no_cpa_key")
                 return None
@@ -159,7 +164,7 @@ class RerankService:
         if tier == "gcp":
             base = (self._env.get("BIFROST_BASE") or "http://bifrost-gateway:8080").strip().rstrip("/")
             require = (self._env.get("GCP_REQUIRE_VK") or "1").strip().lower() not in ("0", "false", "no", "")
-            vk = self._keys.vertex_vk()
+            vk = key_snapshot.vertex_vk if key_snapshot is not None else await asyncio.to_thread(self._keys.vertex_vk)
             if not base:
                 errors.append("gcp:no_bifrost_base")
                 return None
@@ -172,10 +177,19 @@ class RerankService:
         errors.append(f"{tier}:unknown_tier")
         return None
 
-    async def rerank(self, query: str, docs: list[str], *, tier_override: str | None = None,
-                     model_override: str | None = None) -> dict[str, Any]:
+    async def rerank(
+        self,
+        query: str,
+        docs: list[str],
+        *,
+        tier_override: str | None = None,
+        model_override: str | None = None,
+        policy_doc: Mapping[str, Any] | None = None,
+        key_snapshot: KeySnapshot | None = None,
+    ) -> dict[str, Any]:
         """{"ok", "scores" aligned with docs in 0..1 or None, "tier", "model", "errors"}."""
-        policy = self._policy.get().get("rerank") or {}
+        resolved_policy = policy_doc if policy_doc is not None else await asyncio.to_thread(self._policy.get)
+        policy = resolved_policy.get("rerank") or {}
         if not policy.get("enabled", True):
             return {"ok": False, "scores": None, "tier": "disabled", "model": "", "errors": ["rerank_disabled"]}
         if len(docs) <= 1:
@@ -188,47 +202,57 @@ class RerankService:
         errors: list[str] = []
         async with self._client_factory() as client:
             for tier in order:
-                cooling = self._cooling(_TIER_SCOPE, tier)
+                cooling = cooldown_reason(self.ledger, _TIER_SCOPE, tier)
                 if cooling:
                     errors.append(f"{tier}:cooldown({cooling})")
                     continue
-                plan = self._tier_plan(tier, policy, model_override, errors)
+                plan = await self._tier_plan(tier, policy, model_override, errors, key_snapshot=key_snapshot)
                 if plan is None:
                     continue
                 models, call = plan
                 if not models:
                     errors.append(f"{tier}:no_models")
-                for model in models:
-                    cooling = self._cooling(_MODEL_SCOPE, f"{tier}:{model}")
-                    if cooling:
-                        errors.append(f"{model}:cooldown({cooling})")
-                        continue
+                    continue
+
+                async def _execute_model(model: str, ctx: AttemptContext, _tier: str = tier, _call: Callable[..., Any] = call) -> list[float]:
                     try:
-                        code, text, error_text = await call(client, model, prompt, timeout)
+                        code, text, error_text = await _call(client, model, prompt, timeout)
                     except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
-                        self.ledger.record_failure(_TIER_SCOPE, tier, reason=type(exc).__name__, ttl_seconds=30.0)
-                        errors.append(f"{model}:connect_err")
-                        break
+                        name = type(exc).__name__
+                        raise TierAttemptError(f"{model}:connect_err", disposition="terminal_error", reason=name,
+                                               tier_cooldown=(_TIER_SCOPE, _tier, 30.0, name)) from exc
                     except httpx.HTTPError as exc:
-                        self.ledger.record_failure(_MODEL_SCOPE, f"{tier}:{model}", reason=type(exc).__name__,
-                                                   ttl_seconds=err_cd)
-                        errors.append(f"{model}:{type(exc).__name__}")
-                        continue
+                        name = type(exc).__name__
+                        raise TierAttemptError(f"{model}:{name}", reason=name, cooldown_ttl=err_cd) from exc
                     if code != 200:
-                        errors.append(self._record_error(tier, model, code, error_text, err_cd, quota_cd))
-                        if code in (401, 403):
-                            break
-                        continue
+                        raise self._classify_http_status(_tier, model, code, error_text, err_cd, quota_cd)
                     scores = parse_scores(text, len(docs))
                     if scores is None:
-                        errors.append(f"{model}:bad_scores_json")
-                        continue
-                    return {"ok": True, "scores": scores, "tier": tier, "model": model, "errors": errors}
+                        raise TierAttemptError(f"{model}:bad_scores_json", reason="bad_scores_json")
+                    ctx.commit()
+                    return scores
+
+                outcome = await run_tier_attempts(models=models, model_scope=_MODEL_SCOPE,
+                                                  model_key=lambda m, _tier=tier: f"{_tier}:{m}",
+                                                  ledger=self.ledger, execute_model=_execute_model, clock=self._clock)
+                errors.extend(outcome.errors)
+                if outcome.ok:
+                    return {"ok": True, "scores": outcome.value, "tier": tier, "model": outcome.model, "errors": errors}
         _LOG.info("rerank miss (%s)", ",".join(errors))
         return {"ok": False, "scores": None, "tier": "none", "model": "", "errors": errors}
 
-    def status(self) -> dict[str, Any]:
-        policy = self._policy.get().get("rerank") or {}
+    def status(
+        self,
+        *,
+        policy_doc: Mapping[str, Any] | None = None,
+        key_snapshot: KeySnapshot | None = None,
+    ) -> dict[str, Any]:
+        """Return reranker tier configuration, credential availability, and active cooldowns."""
+        resolved_policy = policy_doc if policy_doc is not None else self._policy.get()
+        policy = resolved_policy.get("rerank") or {}
+        has_aistudio = bool(key_snapshot.aistudio_key if key_snapshot is not None else self._keys.aistudio_key())
+        has_cpa = bool(key_snapshot.cpa_key if key_snapshot is not None else self._keys.cpa_key())
+        has_vk = bool(key_snapshot.vertex_vk if key_snapshot is not None else self._keys.vertex_vk())
         tiers = self.ledger.snapshot(_TIER_SCOPE)
 
         def remaining(tier: str) -> float:
@@ -238,12 +262,12 @@ class RerankService:
             "enabled": bool(policy.get("enabled", True)),
             "provider": str(policy.get("provider") or "google"),
             "order": list(policy.get("order") or ["aistudio", "antigravity", "gcp"]),
-            "aistudio": {"has_key": bool(self._keys.aistudio_key()), "models": list(policy.get("aistudio_models") or []),
+            "aistudio": {"has_key": has_aistudio, "models": list(policy.get("aistudio_models") or []),
                          "cooldown_s": remaining("aistudio")},
-            "antigravity": {"has_key": bool(self._keys.cpa_key()),
+            "antigravity": {"has_key": has_cpa,
                             "models": list(policy.get("antigravity_models") or []),
                             "cooldown_s": remaining("antigravity")},
-            "gcp": {"has_vk": bool(self._keys.vertex_vk()), "models": list(policy.get("gcp_models") or []),
+            "gcp": {"has_vk": has_vk, "models": list(policy.get("gcp_models") or []),
                     "cooldown_s": remaining("gcp")},
             "model_cooldowns_s": remaining_cooldowns(self.ledger, _MODEL_SCOPE),
         }

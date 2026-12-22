@@ -98,12 +98,18 @@ export const CARD_STRINGS = Object.freeze({
   sourceWorkspace: '工作台',
 });
 
+/** Create the context-window detail and CPA override cards for the UCP models page. */
 export function createModelCards(kit, st, { repaint, load, isShown }) {
   const { el, button } = kit;
   const fmt = formatCompactTokens;
   const num = (n) => Number(n).toLocaleString(LOCALE);
   const line = (cls, text) => el('div', cls, text);
-  let cpaPoll = null;
+  const cpaFollow = kit.createFollow({
+    firstMs: CPA_FOLLOW_FIRST_MS, intervalMs: CPA_FOLLOW_EVERY_MS, max: CPA_FOLLOW_MAX,
+    active: () => isShown() && Boolean(st.cpaSaved),
+    read: () => load(),
+    onSample: () => st.cpa?.status?.declaration_sha256 === st.cpaSaved,
+  });
 
   async function saveCtx(upstream, value, source, note, btn, route = null) {
     const body = route
@@ -326,127 +332,67 @@ export function createModelCards(kit, st, { repaint, load, isShown }) {
   }
 
   function cpaEditor(name, entry) {
-    const cpa = st.cpa;
-    const wrap = el('div');
-    const isNew = !name;
-    const channels = cpa.channels || {};
+    const cpa = st.cpa, wrap = el('div'), isNew = !name, channels = cpa.channels || {};
     const chName = isNew ? Object.keys(channels)[0] : entry.channel;
     const ch = channels[chName] || { prefix: chName, headers: [] };
-    let alias = null;
-    if (isNew) {
-      alias = el('input', 'cw-in cpa-alias');
-      alias.placeholder = CARD_STRINGS.aliasPlaceholder(ch.prefix);
-      wrap.appendChild(alias);
-    }
-    const model = el('input', 'cw-in cpa-model');
-    model.placeholder = CARD_STRINGS.modelPlaceholder;
-    model.value = entry ? entry.upstream_model : '';
-    wrap.appendChild(model);
-
+    const mkInput = (cls, ph, val = '') => { const i = el('input', cls); i.placeholder = ph; i.value = val; wrap.appendChild(i); return i; };
+    const alias = isNew ? mkInput('cw-in cpa-alias', CARD_STRINGS.aliasPlaceholder(ch.prefix)) : null;
+    const model = mkInput('cw-in cpa-model', CARD_STRINGS.modelPlaceholder, entry?.upstream_model || '');
     wrap.appendChild(line('cw-h', CARD_STRINGS.plansHead));
     const knownPlans = Object.keys(((cpa.status || {}).plan_types || {})[chName] || {});
     const chosen = new Set(entry ? entry.accounts.plan_type : []);
     const plans = el('div', 'svc-pick cpa-plans');
     Array.from(new Set([...knownPlans, ...chosen])).sort().forEach((p) => {
-      const b = button(p);
-      b.classList.toggle('cur', chosen.has(p));
-      b.addEventListener('click', () => {
-        if (chosen.has(p)) chosen.delete(p);
-        else chosen.add(p);
+      const b = button(p, chosen.has(p) ? 'cur' : '', '', () => {
+        if (chosen.has(p)) chosen.delete(p); else chosen.add(p);
         b.classList.toggle('cur', chosen.has(p));
       });
       plans.appendChild(b);
     });
     if (!plans.childNodes.length) plans.appendChild(line('cw-ref', CARD_STRINGS.plansNone));
     wrap.appendChild(plans);
-
-    const heads = {};
-    (ch.headers || []).forEach((h) => {
-      const inp = el('input', 'cw-in cpa-head');
-      inp.placeholder = CARD_STRINGS.headerPlaceholder(h);
-      inp.value = (entry && entry.headers && entry.headers[h]) || '';
-      heads[h] = inp;
-      wrap.appendChild(inp);
-    });
-    const note = el('input', 'cw-in cw-note-in');
-    note.placeholder = CARD_STRINGS.cpaNotePlaceholder;
-    note.value = (entry && entry.note) || '';
-    wrap.appendChild(note);
-
+    const heads = Object.fromEntries((ch.headers || []).map((h) => [h, mkInput('cw-in cpa-head', CARD_STRINGS.headerPlaceholder(h), entry?.headers?.[h] || '')]));
+    const note = mkInput('cw-in cw-note-in', CARD_STRINGS.cpaNotePlaceholder, entry?.note || '');
     const act = el('div', 'svc-pick');
-    const cancel = button(CARD_STRINGS.cancel, '', '', () => {
-      st.cpaOpen = null;
-      repaint();
-    });
-    const save = button(CARD_STRINGS.save, 'cw-put cpa-save', '', () => {
-      const headers = {};
-      Object.entries(heads).forEach(([h, inp]) => {
-        if (inp.value.trim()) headers[h] = inp.value.trim();
-      });
-      saveCpa({
-        name: isNew ? `${ch.prefix}/${alias.value.trim()}` : name,
-        entry: {
-          upstream_model: model.value.trim(),
-          plan_type: Array.from(chosen).sort(),
-          headers,
-          enabled: entry ? entry.enabled : true,
-          note: note.value,
-          source: (entry && entry.source) || CARD_STRINGS.sourceWorkspace,
-        },
-      }, save);
-    });
-    act.append(cancel, save);
+    const save = button(CARD_STRINGS.save, 'cw-put cpa-save', '', () => saveCpa({
+      name: isNew ? `${ch.prefix}/${alias.value.trim()}` : name,
+      entry: {
+        upstream_model: model.value.trim(), plan_type: Array.from(chosen).sort(),
+        headers: Object.fromEntries(Object.entries(heads).map(([h, i]) => [h, i.value.trim()]).filter(([, v]) => v)),
+        enabled: entry ? entry.enabled : true, note: note.value, source: entry?.source || CARD_STRINGS.sourceWorkspace,
+      },
+    }, save));
+    act.append(button(CARD_STRINGS.cancel, '', '', () => { st.cpaOpen = null; repaint(); }), save);
     wrap.appendChild(act);
     return wrap;
   }
 
   function cpaCard() {
-    const cpa = st.cpa;
-    const sec = el('section', 'svc-rt cpa-card');
-    const h = el('div', 'rt-hd');
-    h.appendChild(kit.clipped('span', 'rt-nm', CARD_STRINGS.cpaTitle));
+    const cpa = st.cpa, entries = Object.entries(cpa.declaration?.overrides || {});
+    const addBtn = cpa.declaration ? button(CARD_STRINGS.cpaAdd, '', CARD_STRINGS.cpaAddTitle, () => {
+      st.cpaOpen = st.cpaOpen === '+' ? null : '+'; repaint();
+    }) : null;
+    const { node: sec } = kit.card({ title: CARD_STRINGS.cpaTitle, className: 'svc-rt cpa-card', headerExtras: [addBtn] });
     const wrap = el('div', 'cwd');
-    const entries = Object.entries((cpa.declaration && cpa.declaration.overrides) || {});
-    if (cpa.declaration) {
-      h.appendChild(button(CARD_STRINGS.cpaAdd, '', CARD_STRINGS.cpaAddTitle, () => {
-        st.cpaOpen = st.cpaOpen === '+' ? null : '+';
-        repaint();
-      }));
-    }
-    sec.append(h, wrap);
+    sec.appendChild(wrap);
     if (cpa.declaration_error) wrap.appendChild(line('cw-ref warn', CARD_STRINGS.cpaParseError(cpa.declaration_error)));
     if (!entries.length && cpa.declaration) wrap.appendChild(line('cw-ref', CARD_STRINGS.cpaNone));
     entries.forEach(([name, entry]) => {
-      const [label, warn] = cpaState(name, entry);
-      wrap.appendChild(line('cw-now cpa-item', `${name} → ${entry.upstream_model}`));
-      wrap.appendChild(line(`cw-ref cpa-override-status${warn ? ' warn' : ''}`, label));
-      const accts = cpaAccounts(name);
+      const [label, warn] = cpaState(name, entry), accts = cpaAccounts(name);
+      wrap.append(line('cw-now cpa-item', `${name} → ${entry.upstream_model}`), line(`cw-ref cpa-override-status${warn ? ' warn' : ''}`, label));
       if (accts) wrap.appendChild(line('cw-ref cpa-accts', accts));
       if (entry.note) wrap.appendChild(line('cw-note', entry.note));
       const act = el('div', 'svc-pick');
       const tog = button(entry.enabled ? CARD_STRINGS.cpaDisable : CARD_STRINGS.cpaEnable, 'cpa-toggle', '', () => saveCpa({
-        name,
-        entry: {
-          upstream_model: entry.upstream_model, plan_type: entry.accounts.plan_type, headers: entry.headers || {},
-          enabled: !entry.enabled, note: entry.note || '', source: entry.source || '',
-        },
+        name, entry: { upstream_model: entry.upstream_model, plan_type: entry.accounts.plan_type, headers: entry.headers || {}, enabled: !entry.enabled, note: entry.note || '', source: entry.source || '' },
       }, tog));
-      const ed = button(st.cpaOpen === name ? CARD_STRINGS.cpaCollapse : CARD_STRINGS.cpaEdit, '', '', () => {
-        st.cpaOpen = st.cpaOpen === name ? null : name;
-        repaint();
-      });
-      const del = button(CARD_STRINGS.cpaDelete, 'cpa-del', '', async () => {
-        if (!await kit.askInline(del, CARD_STRINGS.cpaDeleteAsk(name))) return;
-        saveCpa({ name, delete: true }, del);
-      });
+      const ed = button(st.cpaOpen === name ? CARD_STRINGS.cpaCollapse : CARD_STRINGS.cpaEdit, '', '', () => { st.cpaOpen = st.cpaOpen === name ? null : name; repaint(); });
+      const del = button(CARD_STRINGS.cpaDelete, 'cpa-del', '', async () => { if (await kit.askInline(del, CARD_STRINGS.cpaDeleteAsk(name))) saveCpa({ name, delete: true }, del); });
       act.append(tog, ed, del);
       wrap.appendChild(act);
       if (st.cpaOpen === name) wrap.appendChild(cpaEditor(name, entry));
     });
-    if (st.cpaOpen === '+') {
-      wrap.appendChild(line('cw-h', CARD_STRINGS.cpaAddHead));
-      wrap.appendChild(cpaEditor(null, null));
-    }
+    if (st.cpaOpen === '+') wrap.append(line('cw-h', CARD_STRINGS.cpaAddHead), cpaEditor(null, null));
     const status = cpa.status;
     if (!status) wrap.appendChild(line('cw-ref warn', CARD_STRINGS.cpaNoStatus));
     else if (status.error) wrap.appendChild(line('cw-ref warn', CARD_STRINGS.cpaRenderError(status.error)));
@@ -457,32 +403,13 @@ export function createModelCards(kit, st, { repaint, load, isShown }) {
     return sec;
   }
 
-  function stopFollow() {
-    kit.cancel(cpaPoll);
-    cpaPoll = null;
-  }
-
-  // Rendering is asynchronous: follow briefly after a save and stop once it caught up (no standing poll).
-  function cpaFollow() {
-    stopFollow();
-    let n = 0;
-    const step = async () => {
-      cpaPoll = null;
-      if (++n > CPA_FOLLOW_MAX || !isShown()) return;
-      await load();
-      if (st.cpa && st.cpa.status && st.cpa.status.declaration_sha256 === st.cpaSaved) return;
-      if (isShown()) cpaPoll = kit.later(step, CPA_FOLLOW_EVERY_MS);
-    };
-    cpaPoll = kit.later(step, CPA_FOLLOW_FIRST_MS);
-  }
-
   async function saveCpa(body, btn) {
     const data = await kit.postAction('/api/cpa/overrides', body, btn);
     if (!data) return;
     st.cpaSaved = data.sha256 || null;
     st.cpaOpen = null;
     await load();
-    cpaFollow();
+    cpaFollow.start();
   }
 
   function applyOvrBadge(nm, modelName, isOvr) {
@@ -496,5 +423,5 @@ export function createModelCards(kit, st, { repaint, load, isShown }) {
     }
   }
 
-  return { ctxChip, ctxDetail, cpaNames, cpaCard, applyOvrBadge, stopFollow };
+  return { ctxChip, ctxDetail, cpaNames, cpaCard, applyOvrBadge, stopFollow: cpaFollow.stop, dispose: cpaFollow.dispose };
 }

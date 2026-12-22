@@ -17,6 +17,7 @@ import {
 import { createPasteController } from './paste.js';
 import { attachVisualViewport } from './fit-guard.js';
 import { createTerminalSelection } from './selection.js';
+import { terminalGrid } from './surface.js';
 
 export function createTerminalControls({
   document: doc,
@@ -84,12 +85,9 @@ export function createTerminalControls({
     return (clientX, clientY) => {
       const host = viewports.get(channel);
       const screen = host?.querySelector?.('.xterm-screen') ?? host;
-      const rect = screen?.getBoundingClientRect?.();
-      const size = getView(channel)?.size?.();
-      if (!rect || !(rect.width > 0) || !(rect.height > 0) || !size?.cols || !size?.rows) return null;
-      const col = Math.max(0, Math.min(size.cols - 1, Math.floor(((clientX - rect.left) / rect.width) * size.cols)));
-      const row = Math.max(0, Math.min(size.rows - 1, Math.floor(((clientY - rect.top) / rect.height) * size.rows)));
-      return { col, row };
+      const view = getView(channel);
+      const grid = terminalGrid(view?.size?.() ?? view?.xterm, screen?.getBoundingClientRect?.());
+      return grid?.cellAt(clientX, clientY) ?? null;
     };
   }
   function scrollerFor(channel) {

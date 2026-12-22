@@ -16,15 +16,7 @@ from mpcore.resource import ManifestError
 from mpgateway.config import CandidateSpec, GatewayConfigLoader
 
 from mpgateway.integrity import LoneSurrogateMiddleware, sanitize_lone_surrogates
-from mpgateway.providers import (
-    PassthroughAdapter,
-    PromptClauseSpec,
-    ProviderRegistry,
-    contains_casefold,
-    extract_text_blocks,
-    first_nonblank_startswith,
-    load_prompt_clause,
-)
+from mpgateway.providers import PassthroughAdapter, ProviderRegistry
 
 
 @pytest.mark.parametrize("suffix", ["yaml", "json"])
@@ -39,14 +31,13 @@ def test_gateway_config_snapshot(tmp_path: Path, suffix: str) -> None:
     current = loader.load()
     assert current.status == "current"
     assert current.rev == current.digest == sha256_hex(raw)
-    route = loader.get_route("main")
-    assert route is not None
-    assert route.candidates[0].id == "alpha"
-    assert route.candidates[0].channel == "default"
-    assert route.default_timeout_seconds is None
-    assert loader.get_route("missing") is None
-    # Mutating one returned object does not mutate the loader's last published value.
-    route.candidates[0].id = "replacement"
+    table = loader.table()
+    assert table.route_candidate_ids("main") == ["alpha"]
+    spec = table.candidate_spec("main", "alpha")
+    assert spec is not None and spec.id == "alpha" and spec.channel == "default"
+    assert not table.is_route("missing")
+    # Mutating one loaded revision does not mutate the last published value.
+    current.value.explicit.routes["main"].candidates[0].id = "replacement"
     assert loader.load().value.explicit.routes["main"].candidates[0].id == "alpha"
     assert path.read_bytes() == raw
     assert list(tmp_path.iterdir()) == [path]
@@ -76,16 +67,92 @@ def test_config_fails_closed_and_last_good_is_explicit(tmp_path: Path, route_doc
     revision = eventual.load()
     path.write_bytes(b"")
     with pytest.raises(ManifestError):
-        strict.get_route("main")
+        strict.table()
     degraded = eventual.load()
     assert degraded.status == "last_good_degraded"
-    assert degraded.error and "zero-byte" in degraded.error
+    assert degraded.error == "invalid"
     assert degraded.rev == revision.rev
     assert degraded.value == revision.value
     route_document["routes"]["main"]["candidates"][0]["model"] = "new-model"
     path.write_text(json.dumps(route_document))
     recovered = eventual.load()
     assert recovered.status == "current" and recovered.rev != revision.rev and recovered.error is None
+
+
+def test_atomic_snapshot_background_cold_unavailable_and_route_hot_path(
+    tmp_path: Path, route_document: dict, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Row #9 + config hot-path: cold background mode never reads disk, ClientBaseline drops stale refusal, ordered calls is_cooling once."""
+    from mpgateway.client_gate import ClientBaseline
+    from mpgateway.context import compaction_document
+
+    # 1) GatewayConfigLoader in background mode raises ManifestError when cold unavailable without reading disk.
+    routes_path = tmp_path / "routes.json"
+    routes_path.write_text(json.dumps(route_document), encoding="utf-8")
+    loader = GatewayConfigLoader(routes_path, reload_policy="last_good")
+    loader.set_background_mode(True)
+    real_open = open
+    opened: list[str] = []
+
+    def trap_open(file, *args, **kwargs):
+        if Path(str(file)) == routes_path:
+            opened.append(str(file))
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", trap_open)
+    with pytest.raises(ManifestError):
+        loader.load()
+    with pytest.raises(ManifestError):
+        loader.table()
+    assert opened == []
+    monkeypatch.setattr("builtins.open", real_open)
+
+    # 2) HotDocument optional absence clears prior epoch; background mode never touches disk when cold.
+    comp_path = tmp_path / "compaction.json"
+    hot = compaction_document(comp_path)
+    hot.set_background_mode(True)
+    assert hot.get() is None
+    comp_path.write_text(json.dumps({"proactive": {"enabled": True, "trigger_tokens": 500_000}}), encoding="utf-8")
+    assert hot.get() is None  # Still cold until refresh()
+    assert hot.refresh() is not None
+    assert hot.get() is not None and hot.status()["status"] == "current"
+    comp_path.unlink()
+    assert hot.refresh() is None
+    assert hot.get() is None and hot.status()["status"] == "missing_optional"
+
+    # 3) ClientBaseline drops stale refusal authority when baseline becomes unreadable/invalid/missing.
+    base_path = tmp_path / "claude-baseline.json"
+    base_path.write_text(json.dumps({"user_agent": "claude-cli/2.1.300 (external, cli)"}), encoding="utf-8")
+    gate = ClientBaseline(base_path)
+    assert gate.refusal("claude-cli/2.1.100 (external, cli)", ["claude"]) is not None
+    assert gate.refusal("unknown-client/1.0", ["claude"]) is None  # Unknown UA passes through.
+    base_path.write_text("{corrupt", encoding="utf-8")
+    assert gate.refusal("claude-cli/2.1.100 (external, cli)", ["claude"]) is None
+    assert gate.broken is True and gate.usable() is False
+
+    # 4) RouteTable.ordered evaluates is_cooling exactly once per candidate (no double-evaluation split).
+    rt_path = tmp_path / "rt.yaml"
+    rt_path.write_text(
+        "routes:\n"
+        "  main:\n"
+        "    - {upstream: claude-api/a, provider: anthropic}\n"
+        "    - {upstream: codex/b, provider: openai}\n"
+        "  fb:\n"
+        "    - {upstream: seer/c, provider: gemini}\n"
+        "fallbacks:\n"
+        "  main: [fb]\n",
+        encoding="utf-8",
+    )
+    table = GatewayConfigLoader(rt_path, upstream_base_url="http://127.0.0.1:8317/v1").table()
+    calls: list[str] = []
+
+    def flipping_cooling(cid: str) -> bool:
+        calls.append(cid)
+        return cid == "claude-api-a"
+
+    ordered = table.ordered("main", flipping_cooling)
+    assert calls == ["claude-api-a", "codex-b", "seer-c"]
+    assert [cid for _, cid in ordered] == ["codex-b", "seer-c", "claude-api-a"]
 
 
 @pytest.mark.parametrize("invalid", ["duplicate", "no_candidates", "name_mismatch", "no_routes", "extra", "negative_retry"])
@@ -205,39 +272,6 @@ def test_asgi_surrogate_middleware_binds_total_not_each_chunk() -> None:
 
 
 
-
-
-def test_text_dialect_and_first_nonblank_control() -> None:
-    blocks = [
-        {"type": "tool_result", "text": "OnlyTool"}, {"type": "text", "text": "   \n"},
-        {"type": "input_text", "text": "  first permissive"}, {"text": "untyped"},
-        {"type": "text", "text": "  Straße"}, {"type": "text", "text": "  Prefix"},
-        {"type": "text", "text": 42},
-    ]
-    assert extract_text_blocks(blocks) == ["   \n", "  Straße", "  Prefix"]
-    assert extract_text_blocks(blocks, dialect="permissive_text") == ["   \n", "  first permissive", "untyped", "  Straße", "  Prefix"]
-    assert contains_casefold(blocks, "STRASSE") and contains_casefold(None, "")
-    assert not contains_casefold(blocks, "OnlyTool", dialect="permissive_text")
-    assert not contains_casefold(blocks, "untyped")
-    assert not first_nonblank_startswith(blocks, "Prefix")
-    assert first_nonblank_startswith(blocks, "Straße")
-    assert not first_nonblank_startswith(blocks, "Straße", dialect="permissive_text")
-    assert first_nonblank_startswith(blocks, "first", dialect="permissive_text")
-    assert first_nonblank_startswith("  Prefix", "Prefix")
-    assert not first_nonblank_startswith([{"type": "text", "text": "    "}], "")
-
-
-def test_prompt_clause_uses_ordered_aliases_same_section_priority_and_explicit_fallback() -> None:
-    spec = PromptClauseSpec(
-        section="identity", section_aliases=["legacy"], field="body", field_aliases=["opener"],
-        priority_field="priority", priority_field_aliases=["request_priority"], fallback="fallback clause",
-    )
-    current = {"identity": {"body": "current", "opener": "not selected", "priority": "preferred"}}
-    legacy = {"legacy": {"opener": "  original spacing", "request_priority": "priority line"}}
-    assert load_prompt_clause(spec, current | legacy) == "current\npreferred"
-    assert load_prompt_clause(spec, {"identity": {"priority": "not cross-joined"}} | legacy) == "  original spacing\npriority line"
-    assert load_prompt_clause(spec, {"identity": {"body": "current"}} | legacy) == "current"
-    assert load_prompt_clause(spec, {"identity": {"body": "   "}, "legacy": []}) == "fallback clause"
 
 
 def test_registry_passthrough_preserves_nested_payload_and_delegates(candidate: CandidateSpec) -> None:

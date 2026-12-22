@@ -28,6 +28,29 @@ from mpclaude.session_supervisor_status import close_message
 from test_session_supervisor_fakes import NEW, OLD, UNATTESTED, UNKNOWN, Harness, h  # noqa: F401  (fixture)
 
 
+def test_read_object_distinguishes_absent_invalid_and_unreadable(tmp_path, monkeypatch):
+    path = tmp_path / "state.json"
+    assert read_object(path) is None
+    for data, reason in [(b"{", "state_unreadable"), (b"\xff", "state_unreadable"),
+                         (b"[]", "state_invalid"), (b"null", "state_invalid")]:
+        path.write_bytes(data)
+        with pytest.raises(SessionError, match=f"^{reason}$"):
+            read_object(path)
+    path.write_text('{"ready": true}')
+    assert read_object(path) == {"ready": True}
+    link = tmp_path / "link.json"
+    link.symlink_to(path)
+    with pytest.raises(SessionError, match="^state_symlink_refused$"):
+        read_object(link)
+
+    def denied(*args, **kwargs):
+        raise PermissionError("private error detail")
+
+    monkeypatch.setattr(Path, "read_text", denied)
+    with pytest.raises(SessionError, match="^state_unreadable$"):
+        read_object(path)
+
+
 # Entry ---------------------------------------------------------------------------------
 
 def test_new_uses_official_id_not_requested_uuid(h: Harness) -> None:

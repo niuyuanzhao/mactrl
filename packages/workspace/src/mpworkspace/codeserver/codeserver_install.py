@@ -187,14 +187,6 @@ def safe_extract(archive: Path, destination: Path) -> Path:
     return tops[0]
 
 
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1 << 20), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def flip_current(dist_root: Path, version: str) -> bool:
     """Atomically point `current` at `<dist_root>/<version>`; False when it already does."""
     current = dist_root / "current"
@@ -285,7 +277,8 @@ def _download_verified(release: Release, dist_root: Path, cache: Path, download:
     archive = cache / f"code-server-{release.version}.tar.gz"
     partial = archive.with_suffix(".part")
     download(release.url or "", partial)
-    got = _sha256_file(partial)
+    with partial.open("rb") as handle:
+        got = hashlib.file_digest(handle, "sha256").hexdigest()
     if got != release.sha256:
         partial.unlink(missing_ok=True)
         raise ValueError(f"checksum mismatch for {release.version}: expected {release.sha256}, got {got}")

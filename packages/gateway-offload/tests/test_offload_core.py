@@ -94,10 +94,36 @@ def test_unsupported_blocks_and_media_hiding_attachments() -> None:
     assert hidden["messages"][4]["content"][0]["content"][0]["source"]["type"] == "omitted"
     assert len(E.attachments(hidden, originals)) == 1
 
-    # Eliding the message removes its attachment.
+    # Eliding the message removes its attachment without deep-copying the request.
     elided_copy = copy.deepcopy(hidden)
     elided_copy["messages"][4] = {"role": "user", "content": T.ELISION % 100}
     assert E.attachments(elided_copy, originals) == []
+    # attachments() must not deepcopy trimmed (read-only walk over original blocks).
+    sentinel = object()
+    hidden_probe = copy.deepcopy(hidden)
+    hidden_probe["opaque"] = sentinel
+    assert len(E.attachments(hidden_probe, originals)) == 1
+    assert hidden_probe["opaque"] is sentinel
+    # Untouched signatures / cache metadata remain exact across validate_request & hide_media_data.
+    sig_req = _request()
+    sig_req["system"][0]["cache_control"] = {"type": "ephemeral"}
+    sig_req["messages"][1]["content"] = [
+        {"type": "thinking", "thinking": "chain", "signature": "sig_opaque_123"},
+        {"type": "text", "text": "Recorded."},
+    ]
+    E.validate_request(sig_req)
+    sig_hidden, _, _ = E.hide_media_data(sig_req)
+    assert sig_hidden["system"][0]["cache_control"] == {"type": "ephemeral"}
+    assert sig_hidden["messages"][1]["content"][0]["signature"] == "sig_opaque_123"
+    # Malformed strict input is still rejected with bounded Invalid codes.
+    bad_role = _request()
+    bad_role["messages"][0]["role"] = "tool"
+    with pytest.raises(E.Invalid, match="invalid_message"):
+        E.validate_request(bad_role)
+    bad_text = _request()
+    bad_text["messages"][0]["content"] = [{"type": "text", "text": 123}]
+    with pytest.raises(E.Invalid, match="invalid_text"):
+        E.validate_request(bad_text)
 
     # Unsupported blocks named from closed KNOWN_BLOCKS; unknown strings map to "other".
     bad = _request()

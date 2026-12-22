@@ -3,7 +3,8 @@ import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { createApiClient } from '../shared/api.js';
 import { createExplainerController, createExplainScroller } from '../explainer/panel.js';
-import { createWorkspaceShell, resolveOptionalModules } from '../entries/main-entry.js';
+import { resolveOptionalModules } from '../entries/app-lifecycle.js';
+import { createWorkspaceShell } from '../entries/main-entry.js';
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 const jsonResponse = (body, status = 200) => new Response(JSON.stringify(body), { status });
@@ -631,12 +632,12 @@ test('createWorkspaceShell respects detached surface, eviction badge, and real d
   });
 
   // Detached surface never opens terminal sockets.
+  win.location.search = '?pop=1';
   const detached = await createWorkspaceShell({
     document: doc,
     window: win,
     api,
     capabilities: { bundles: [] },
-    isDetachedSurface: true,
     socketFactory(url) {
       const sock = { url, closed: false, close() { this.closed = true; } };
       sockets.push(sock);
@@ -652,6 +653,7 @@ test('createWorkspaceShell respects detached surface, eviction badge, and real d
   detached.dispose();
 
   // Default moduleLoader dynamically imports real ES modules only for enabled capabilities.
+  win.location.search = '';
   const live = await createWorkspaceShell({
     document: doc,
     window: win,
@@ -1012,6 +1014,7 @@ test('system shell opens passively when hidden, keeps its connection on collapse
 
 test('createWorkspaceShell never queries optional Wave 7 endpoints when disabled and never queries tmux when detached', async () => {
   const { doc, win } = createFakeDom();
+  win.location.search = '?pop=1';
   const seenPaths = [];
   const sockets = [];
   const watches = [];
@@ -1028,7 +1031,6 @@ test('createWorkspaceShell never queries optional Wave 7 endpoints when disabled
     document: doc,
     window: win,
     api,
-    isDetachedSurface: true,
     socketFactory(url) {
       const sock = { url, closed: false, close() { this.closed = true; } };
       sockets.push(sock);
@@ -1053,16 +1055,14 @@ test('createWorkspaceShell never queries optional Wave 7 endpoints when disabled
 
 test('createWorkspaceShell skips boot /api/tmux/windows when capabilities disable tmux and sends { i: idx } on windowStrip select', async () => {
   const { doc, win } = createFakeDom();
-  const winstripEl = createFakeElement('winstrip');
-  winstripEl.children = [];
-  winstripEl.appendChild = (child) => { winstripEl.children.push(child); return child; };
-  winstripEl.replaceChildren = () => { winstripEl.children.length = 0; };
+  const { createFakeDocument } = await import('./helpers/fake-dom.mjs');
+  const tree = createFakeDocument();
+  tree.register('winstrip', 'nav');
+  tree.register('winstrip-trigger', 'button');
+  tree.register('winstrip-menu', 'div', { hidden: true });
   const origGet = doc.getElementById;
-  doc.getElementById = (id) => (id === 'winstrip' ? winstripEl : origGet(id));
-  doc.createElement = (tag) => ({
-    ...createFakeElement(tag),
-    tagName: tag.toUpperCase(),
-  });
+  doc.getElementById = (id) => tree.getElementById(id) ?? origGet(id);
+  doc.createElement = tree.createElement;
 
   const calls = [];
   const api = createApiClient({
@@ -1087,10 +1087,9 @@ test('createWorkspaceShell skips boot /api/tmux/windows when capabilities disabl
   await tick();
   assert.equal(calls.some((c) => c.path === '/api/tmux/windows'), false);
 
-  // Selecting via windowStrip sends canonical legacy { i: idx } wire contract
+  // Clicking a rendered window button sends the canonical { i: idx } wire contract.
   shellA.windowStrip.setItems([{ id: 3, index: 3, name: 'dev', label: '3: dev', active: false }]);
-  shellA.windowStrip.openMenu();
-  shellA.windowStrip.selectFocused();
+  tree.getElementById('winstrip').querySelector('button[data-win-index="3"]').click();
   await tick();
   assert.deepEqual(
     calls.filter((c) => c.path === '/api/tmux/select').map((c) => c.body),
@@ -1467,9 +1466,7 @@ test('P1-16 (S-29 & S-30): box-capture keeps wide thin inline <svg> formulas (20
       if (name === 'explainer') {
         return {
           mountExplainer: () => ({
-            activate() {},
-            afterShow() {},
-            beforeHide() {},
+            setVisible() {},
             dispose() {},
             sendContext(ctx) { capturedImages = ctx.images; return true; },
           }),

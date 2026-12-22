@@ -397,7 +397,7 @@ def test_remediation_is_delivered_into_the_verified_session_inbox(tmp_path: Path
     claude_dir = (tmp_path / "claude").resolve()
     thread, received, server, sock_path = _live_receiver(claude_dir, tmp_path)
     transcripts, bundle = _bundles(config)
-    bundle.register_remediation_draft("fix-1", command="re-run the proof check", target_sid=_SID)
+    bundle._stage_remediation_draft("fix-1", command="re-run the proof check", target_sid=_SID)
 
     async def exercise() -> None:
         async with _serve(config, (transcripts, bundle)) as (http, base):
@@ -424,7 +424,7 @@ def test_remediation_refuses_a_receiver_with_a_changed_process_identity(tmp_path
     claude_dir = (tmp_path / "claude").resolve()
     thread, received, server, sock_path = _live_receiver(claude_dir, tmp_path)
     transcripts, bundle = _bundles(config)
-    bundle.register_remediation_draft("fix-2", command="x", target_sid=_SID,
+    bundle._stage_remediation_draft("fix-2", command="x", target_sid=_SID,
                                       expected_pid=os.getpid(), expected_proc_start="Mon Jan  1 00:00:00 2001")
 
     async def exercise() -> None:
@@ -525,76 +525,6 @@ CREATE TABLE proposals (proposal_id TEXT PRIMARY KEY, eid TEXT NOT NULL, turn_id
     payload_json TEXT NOT NULL DEFAULT '{}', version INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL DEFAULT 'pending',
     skipped INTEGER NOT NULL DEFAULT 0, created_at REAL NOT NULL, updated_at REAL NOT NULL);
 """
-
-
-def test_import_legacy_explain_history(tmp_path: Path) -> None:
-    import sqlite3
-
-    from mpexplainer.engine import ExplainerEngine
-    from mpexplainer.migrate import import_legacy_explain_history, main
-
-    kb = tmp_path / "legacy-kb"
-    kb.mkdir()
-    conn = sqlite3.connect(kb / "explain_turns.sqlite")
-    conn.executescript(_LEGACY_SCHEMA)
-    snap = json.dumps({"question": "Why is the bound tight?", "source_sid": _SID, "model_alias": "opus", "effort": "xhigh"})
-    conn.execute("INSERT INTO turns VALUES ('t1', 'main', 1, 1.0, 'a2', 0, ?)", (snap,))
-    conn.execute("INSERT INTO turns VALUES ('t2', 'main', 2, 2.0, 'b1', 1, ?)", (json.dumps({"question": "q2"}),))
-    text = json.dumps([{"type": "thinking", "thinking": "x"}, {"type": "text", "text": "Because of convexity."}])
-    conn.execute("INSERT INTO attempts (attempt_id, turn_id, version_num, status, blocks_json, created_at) "
-                 "VALUES ('a1', 't1', 1, 'failed', '[]', 1.0)")
-    conn.execute("INSERT INTO attempts (attempt_id, turn_id, version_num, status, blocks_json, created_at) "
-                 "VALUES ('a2', 't1', 2, 'done', ?, 1.5)", (text,))
-    conn.execute("INSERT INTO attempts (attempt_id, turn_id, version_num, status, blocks_json, created_at) "
-                 "VALUES ('b1', 't2', 1, 'done', ?, 2.0)", (json.dumps([{"type": "text", "text": "A2"}]),))
-    conn.execute("INSERT INTO proposals VALUES ('p1', 'main', 't1', 'remediation_draft', ?, 1, 'sent', 0, 1, 1)",
-                 (json.dumps({"target_sid": _SID, "command": "fix it", "summary": "s"}),))
-    conn.commit()
-    conn.close()
-    (kb / "explain_config.json").write_text(json.dumps({"main_route": "reasoning", "peer_inquiry_enabled": True}))
-    state = tmp_path / "state"
-
-    counts = import_legacy_explain_history(kb, state)
-    assert counts == {"turns": 2, "attempts": 3, "note_drafts": 0, "remediation_drafts": 1, "config": 1}
-    data = json.loads((state / "explainer-state.json").read_text())
-    events = data["sessions"]["main"]
-    assert [e["question"] for e in events] == ["Why is the bound tight?", "q2"]
-    assert events[0]["answer"] == "Because of convexity." and events[0]["status"] == "completed"
-    assert data["excluded_turns"] == {"main": ["t2"]}
-    assert data["remediation_drafts"]["p1"]["sent"] is True
-    assert [a["status"] for a in events[0]["attempts"]] == ["failed", "done"]
-    assert events[0]["attempts"][1]["blocks"][1]["text"] == "Because of convexity."
-    from mpexplainer.stream import project_stream
-
-    stream = project_stream("main", events, excluded={"t2"}, deleted=set(), note_drafts=[],
-                            remediation_drafts=list(data["remediation_drafts"].values()), offset=None, limit=30)
-    assert stream["events"][1]["active_version"] == 2 and stream["events"][1]["proposals"][0]["status"] == "sent"
-    assert stream["events"][3]["excluded"] is True
-    engine = ExplainerEngine(state / "explainer.sqlite3")
-    try:
-        selected = engine.get_turn_state("t1").attempt_id
-        assert engine.get_job(selected).generation == 2 and engine.get_job(selected).result == "Because of convexity."
-    finally:
-        engine.close()
-    config = json.loads((state / "explain-config.json").read_text())
-    assert config["model_alias"] == "opus" and config["peer_inquiry_enabled"] is True
-    # A second run refuses to clobber the imported history.
-    with pytest.raises(FileExistsError):
-        import_legacy_explain_history(kb, state)
-    assert main(["--legacy-kb-dir", str(kb), "--state-dir", str(state), "--replace"]) == 0
-
-
-@pytest.mark.skipif(not os.environ.get("MP_PARITY_LEGACY_ROOT"), reason="parity probe needs MP_PARITY_LEGACY_ROOT")
-def test_parity_probe_imports_the_live_legacy_explain_history_read_only(tmp_path: Path) -> None:
-    from mpexplainer.migrate import import_legacy_explain_history
-
-    legacy_kb = Path("~/Library/Application Support/workspace/kb").expanduser()
-    if not (legacy_kb / "explain_turns.sqlite").is_file():
-        pytest.skip("no legacy explain history on this machine")
-    before = (legacy_kb / "explain_turns.sqlite").stat().st_mtime_ns
-    counts = import_legacy_explain_history(legacy_kb, tmp_path / "state")
-    assert counts["turns"] >= 1
-    assert (legacy_kb / "explain_turns.sqlite").stat().st_mtime_ns == before
 
 
 def test_knowledge_settings_feed_note_approval_and_the_tools_server(tmp_path: Path) -> None:

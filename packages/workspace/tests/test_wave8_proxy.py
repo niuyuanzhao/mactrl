@@ -1103,10 +1103,10 @@ def test_proxy_timeout_uri_cookie_cache_body_and_gzip_parity(tmp_path: Path) -> 
             sock.close()
             assert up.seen[-1]["method"] == "WS" and up.seen[-1]["path"] == "//x/ws"
 
-            # Bodies are forwarded only for POST/PUT/PATCH (legacy).
+            # Bodies are forwarded for POST/PUT/PATCH/DELETE (CPA v8 deletes credentials with JSON body).
             await client.fetch(base + "/echo", method="DELETE", body=b"zzz", headers=hdrs,
                                allow_nonstandard_methods=True, raise_error=False)
-            assert up.seen[-1]["method"] == "DELETE" and up.seen[-1]["body"] == b""
+            assert up.seen[-1]["method"] == "DELETE" and up.seen[-1]["body"] == b"zzz"
             await client.fetch(base + "/echo", method="POST", body=b"zzz", headers=hdrs, raise_error=False)
             assert up.seen[-1]["body"] == b"zzz"
 
@@ -1263,5 +1263,58 @@ def test_proxy_diagnostics_ws_close_codes_basic_auth_login_redirect_and_origins(
             await main_loopback.write_message("o")
             assert await asyncio.wait_for(main_loopback.read_message(), _TIMEOUT) == "echo:o"
             main_loopback.close()
+
+    asyncio.run(run())
+
+
+def test_cpa_proxy_forwards_delete_json_body_and_v8_management_auth(tmp_path: Path) -> None:
+    """CPA sub-port proxy preserves JSON request bodies on DELETE and injects auth on /v8/management."""
+    secret_file = tmp_path / "cpa.key"
+    secret_file.write_text("cpa-mgmt-secret\n", encoding="utf-8")
+    os.chmod(secret_file, 0o600)
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    config = WorkspaceConfig(
+        docs_root=docs, state_dir=tmp_path / "state", cache_dir=tmp_path / "cache",
+        allowed_origins={_ORIGIN}, require_password=False, cookie_secret="c" * 64,
+        bundle_settings={
+            "control-panel": {
+                "proxies": {
+                    "cpa_management_key": {"name": "cpa-key", "source": "plain_file", "location": str(secret_file)},
+                }
+            }
+        },
+    )
+    seen: list[dict[str, Any]] = []
+
+    class _DeleteEcho(web.RequestHandler):
+        SUPPORTED_METHODS = ("DELETE",)
+
+        def delete(self) -> None:
+            seen.append({
+                "path": self.request.path,
+                "auth": self.request.headers.get("Authorization"),
+                "body": self.request.body.decode("utf-8"),
+            })
+            self.set_header("Content-Type", "application/json")
+            self.write(json.dumps({"status": "ok"}))
+
+    async def run() -> None:
+        async with _proxy_stack(config, "cpa", web.Application([(r"/.*", _DeleteEcho)])) as (client, base, _, _):
+            payload = json.dumps({"names": ["codex-expired.json"]})
+            req = HTTPRequest(
+                base + "/v8/management/credentials",
+                method="DELETE",
+                headers={"Sec-Fetch-Site": "same-origin", "Content-Type": "application/json"},
+                body=payload,
+                allow_nonstandard_methods=True,
+            )
+            resp = await client.fetch(req)
+            assert resp.code == 200
+            assert seen == [{
+                "path": "/v8/management/credentials",
+                "auth": "Bearer cpa-mgmt-secret",
+                "body": payload,
+            }]
 
     asyncio.run(run())

@@ -23,9 +23,17 @@ import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 
-from .documents import LEXICAL_EMBED_MODEL, Chunk, EmbeddingUnavailable, RagPipeline, RagSettings, cosine_topk
+from .documents import (
+    LEXICAL_EMBED_MODEL,
+    Chunk,
+    EmbeddingUnavailable,
+    RagPipeline,
+    RagSettings,
+    bind_dataclass_env,
+    cosine_topk,
+)
 from .grounding import GroundingResult, GroundingService
-from .keys import BridgeKeys
+from .keys import BridgeKeys, KeySnapshot
 from .policy import PolicyStore
 from .rerank import RerankService
 
@@ -59,8 +67,22 @@ def ensure_log_handler(stream: TextIO | None = None) -> logging.Handler | None:
     return handler
 
 
+_BRIDGE_ENV_SPEC: dict[str, str | tuple[str, Callable[[str | None, Any], Any]]] = {
+    "searxng_upstream": ("SEARXNG_UPSTREAM", lambda raw, default: (raw or default).rstrip("/")),
+    "top_k": "TOP_K",
+    "fetch_top_n": "FETCH_TOP_N",
+    "pipeline_timeout_s": "PIPELINE_TIMEOUT_S",
+    "max_chunks_per_doc": "MAX_CHUNKS_PER_DOC",
+    "max_total_chunks": "MAX_TOTAL_CHUNKS",
+    "max_chunks_per_source": "MAX_CHUNKS_PER_SOURCE",
+    "policy_file": ("SEARXNG_RAG_POLICY_FILE", lambda raw, default: Path((raw or str(default)).strip())),
+}
+
+
 @dataclass(frozen=True)
 class BridgeConfig:
+    """Process-level bridge server limits and upstream paths."""
+
     searxng_upstream: str = "http://searxng:8080"
     top_k: int = 6
     fetch_top_n: int = 10
@@ -72,16 +94,8 @@ class BridgeConfig:
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> BridgeConfig:
-        return cls(
-            searxng_upstream=(env.get("SEARXNG_UPSTREAM") or "http://searxng:8080").rstrip("/"),
-            top_k=int(env.get("TOP_K") or 6),
-            fetch_top_n=int(env.get("FETCH_TOP_N") or 10),
-            pipeline_timeout_s=float(env.get("PIPELINE_TIMEOUT_S") or 45),
-            max_chunks_per_doc=int(env.get("MAX_CHUNKS_PER_DOC") or 8),
-            max_total_chunks=int(env.get("MAX_TOTAL_CHUNKS") or 60),
-            max_chunks_per_source=int(env.get("MAX_CHUNKS_PER_SOURCE") or 2),
-            policy_file=Path((env.get("SEARXNG_RAG_POLICY_FILE") or "/etc/searxng-rag/policy.json").strip()),
-        )
+        """Bind environment variables onto BridgeConfig using dataclass field defaults."""
+        return bind_dataclass_env(cls, env, _BRIDGE_ENV_SPEC)
 
 
 def normalize_url(url: str) -> str:
@@ -155,18 +169,53 @@ def interleave_cap(documents: list[list[Chunk]], max_total: int) -> list[Chunk]:
     return out
 
 
+def _encode_result(
+    url: str,
+    title: str,
+    content: str,
+    engine: str,
+    *,
+    ranked: bool = False,
+    chunk_index: int = 0,
+) -> dict[str, Any]:
+    """Encode a ranked chunk or unranked fallback candidate into a SearXNG-protocol result dict."""
+    if ranked:
+        if chunk_index > 0:
+            title = f"{title} (#{chunk_index})"
+        label = ("google-grounding(aistudio)+rag" if engine.startswith("google-grounding:aistudio") else
+                 "google-grounding(gcp)+rag" if engine.startswith("google-grounding:gcp") else "searxng-rag")
+        body = truncate_for_display(content)
+    else:
+        label = engine or "searxng"
+        body = content
+    return {"url": url, "title": title, "content": body, "engine": label, "category": "general"}
+
+
 def merge_candidates(grounded: GroundingResult | None, raw: dict[str, Any] | None, limit: int) -> list[Candidate]:
     """Grounded URLs first, then SearXNG results, deduplicated by normalized URL, up to limit."""
     merged: list[Candidate] = []
     positions: dict[str, int] = {}
+
+    def _add(url: str, title: str, snippet: str, engine: str, *, enrich: bool) -> bool:
+        key = normalize_url(url)
+        existing = positions.get(key)
+        if existing is not None:
+            if enrich:
+                prior_url, prior_title, prior_snippet, prior_engine = merged[existing]
+                better_title = title if (looks_like_domain_only(prior_title) and title
+                                         and not looks_like_domain_only(title)) else prior_title
+                better_snippet = prior_snippet if len(prior_snippet) >= len(snippet) else snippet
+                merged[existing] = (prior_url, better_title, better_snippet, prior_engine)
+            return False
+        positions[key] = len(merged)
+        merged.append((url, title, snippet, engine))
+        return len(merged) >= limit
+
     if grounded and grounded.ok:
         for candidate in grounded.candidates:
             url = (candidate.url or "").strip()
-            if not url or normalize_url(url) in positions:
-                continue
-            positions[normalize_url(url)] = len(merged)
-            merged.append((url, (candidate.title or url).strip(), (candidate.snippet or "").strip(), candidate.engine))
-            if len(merged) >= limit:
+            if url and _add(url, (candidate.title or url).strip(), (candidate.snippet or "").strip(),
+                            candidate.engine, enrich=False):
                 return merged
     for result in (raw or {}).get("results") or []:
         if not isinstance(result, dict):
@@ -174,33 +223,21 @@ def merge_candidates(grounded: GroundingResult | None, raw: dict[str, Any] | Non
         url = str(result.get("url") or "").strip()
         if not url:
             continue
-        key = normalize_url(url)
-        title = str(result.get("title") or url).strip()
-        snippet = str(result.get("content") or "").strip()
-        engine = str(result.get("engine") or "searxng").strip()
-        if key in positions:
-            prior_url, prior_title, prior_snippet, prior_engine = merged[positions[key]]
-            better_title = title if (looks_like_domain_only(prior_title) and title
-                                     and not looks_like_domain_only(title)) else prior_title
-            better_snippet = prior_snippet if len(prior_snippet) >= len(snippet) else snippet
-            merged[positions[key]] = (prior_url, better_title, better_snippet, prior_engine)
-            continue
-        positions[key] = len(merged)
-        merged.append((url, title, snippet, engine))
-        if len(merged) >= limit:
+        if _add(url, str(result.get("title") or url).strip(), str(result.get("content") or "").strip(),
+                str(result.get("engine") or "searxng").strip(), enrich=True):
             break
     return merged
 
 
 def fallback_results(candidates: list[Candidate], top_k: int) -> list[dict[str, Any]]:
+    """Encode unranked candidates with raw snippets, deduplicated by URL up to ``top_k``."""
     out: list[dict[str, Any]] = []
     seen: set[str] = set()
     for url, title, snippet, engine in candidates:
         if not url or url in seen:
             continue
         seen.add(url)
-        out.append({"url": url, "title": title, "content": snippet, "engine": engine or "searxng",
-                    "category": "general"})
+        out.append(_encode_result(url, title, snippet, engine, ranked=False))
         if len(out) >= top_k:
             break
     return out
@@ -216,11 +253,19 @@ class Bridge:
         self.config = BridgeConfig.from_env(self.env)
         self.client_factory = client_factory
         self.policy = PolicyStore(self.config.policy_file)
-        keys = BridgeKeys(self.env)
-        self.grounding = GroundingService(self.policy, keys, environ=self.env, client_factory=client_factory)
-        self.reranker = RerankService(self.policy, keys, environ=self.env, client_factory=client_factory)
+        self.keys = BridgeKeys(self.env)
+        self.grounding = GroundingService(self.policy, self.keys, environ=self.env, client_factory=client_factory)
+        self.reranker = RerankService(self.policy, self.keys, environ=self.env, client_factory=client_factory)
         self.pipeline = RagPipeline(RagSettings.from_env(self.env), self.policy, self.reranker, env=self.env,
                                     **dict(pipeline_options or {}))
+
+    def _snapshot_state_sync(self) -> tuple[dict[str, Any], dict[str, Any], KeySnapshot]:
+        policy_doc, policy_status = self.policy.snapshot()
+        return policy_doc, policy_status, self.keys.snapshot()
+
+    async def snapshot_state(self) -> tuple[dict[str, Any], dict[str, Any], KeySnapshot]:
+        """Observe policy, policy status, and credentials once off the event loop."""
+        return await asyncio.to_thread(self._snapshot_state_sync)
 
     async def upstream_search(self, query: str, pageno: int, language: str | None,
                               categories: str | None) -> dict[str, Any]:
@@ -235,11 +280,22 @@ class Bridge:
         response.raise_for_status()
         return response.json()
 
-    async def build_rag_results(self, query: str, candidates: list[Candidate]) -> list[dict[str, Any]]:
+    async def build_rag_results(
+        self,
+        query: str,
+        candidates: list[Candidate],
+        *,
+        policy_doc: Mapping[str, Any] | None = None,
+        key_snapshot: KeySnapshot | None = None,
+    ) -> list[dict[str, Any]]:
         """Fetch, chunk, embed, cosine-preselect, rerank and diversify candidate documents."""
         if not candidates:
             return []
         config = self.config
+        if policy_doc is None or key_snapshot is None:
+            snap_policy, _, snap_keys = await self.snapshot_state()
+            policy_doc = snap_policy if policy_doc is None else policy_doc
+            key_snapshot = snap_keys if key_snapshot is None else key_snapshot
         started = time.monotonic()
         fetched = await self.pipeline.fetch_many((url, title) for url, title, _, _ in candidates)
         by_url = {url: (title, markdown, kind) for url, title, markdown, kind in fetched}
@@ -269,29 +325,31 @@ class Bridge:
             return []
         started = time.monotonic()
         async with self.client_factory() as client:
-            vectors, model = await self.pipeline.embed_texts(client, [query] + [chunk.text for chunk in pool])
+            vectors, model = await self.pipeline.embed_texts(client, [query] + [chunk.text for chunk in pool],
+                                                             policy_doc=policy_doc)
         _LOG.info("embedded %d via %s (chunks=%d, snippets=%d) in %.1fs", len(pool) + 1, model, len(capped),
                   len(snippets), time.monotonic() - started)
         for chunk, vector in zip(pool, vectors[1:]):
             chunk.embedding = vector
         started = time.monotonic()
-        limit = int(self.policy.get().get("rerank", {}).get("max_candidates") or 25)
+        limit = int((policy_doc.get("rerank") or {}).get("max_candidates") or 25)
         candidates_pool = cosine_topk(vectors[0], pool, limit)
-        reranked = await self.pipeline.rerank_chunks(query, candidates_pool)
+        reranked = await self.pipeline.rerank_chunks(query, candidates_pool, policy_doc=policy_doc,
+                                                     key_snapshot=key_snapshot)
         top = diversify_by_source(reranked, config.max_chunks_per_source, config.top_k)
         _LOG.info("reranked %d -> diversified %d (<=%d/src) in %.1fs", len(candidates_pool), len(top),
                   config.max_chunks_per_source, time.monotonic() - started)
-        results = []
-        for chunk in top:
-            title = titles.get(chunk.source_url, chunk.source_title)
-            if chunk.chunk_index > 0:
-                title = f"{title} (#{chunk.chunk_index})"
-            engine = engines.get(chunk.source_url, "searxng")
-            label = ("google-grounding(aistudio)+rag" if engine.startswith("google-grounding:aistudio") else
-                     "google-grounding(gcp)+rag" if engine.startswith("google-grounding:gcp") else "searxng-rag")
-            results.append({"url": chunk.source_url, "title": title, "content": truncate_for_display(chunk.text),
-                            "engine": label, "category": "general"})
-        return results
+        return [
+            _encode_result(
+                chunk.source_url,
+                titles.get(chunk.source_url, chunk.source_title),
+                chunk.text,
+                engines.get(chunk.source_url, "searxng"),
+                ranked=True,
+                chunk_index=chunk.chunk_index,
+            )
+            for chunk in top
+        ]
 
 
 def create_app(env: Mapping[str, str] | None = None, *,
@@ -336,12 +394,15 @@ def create_app(env: Mapping[str, str] | None = None, *,
         if pageno > 1 or (categories and categories.lower() not in ("general", "it", "science")):
             mode = "searxng"
         started = time.monotonic()
+        policy_doc, _, key_snapshot = await bridge.snapshot_state()
         run_grounding, run_searxng = mode != "searxng", mode in ("auto", "searxng")
         labels, jobs = [], []
         if run_grounding:
             labels.append("grounding")
-            jobs.append(asyncio.wait_for(bridge.grounding.search(query, language=language, source_mode=mode),
-                                         timeout=config.pipeline_timeout_s))
+            jobs.append(asyncio.wait_for(
+                bridge.grounding.search(query, language=language, source_mode=mode,
+                                        policy_doc=policy_doc, key_snapshot=key_snapshot),
+                timeout=config.pipeline_timeout_s))
         if run_searxng:
             labels.append("searxng")
             jobs.append(asyncio.wait_for(bridge.upstream_search(query, pageno, language, categories),
@@ -368,8 +429,9 @@ def create_app(env: Mapping[str, str] | None = None, *,
                                 status_code=502)
         candidates = merge_candidates(grounded, raw, config.fetch_top_n)
         try:
-            results = await asyncio.wait_for(bridge.build_rag_results(query, candidates),
-                                             timeout=config.pipeline_timeout_s)
+            results = await asyncio.wait_for(
+                bridge.build_rag_results(query, candidates, policy_doc=policy_doc, key_snapshot=key_snapshot),
+                timeout=config.pipeline_timeout_s)
         except TimeoutError:
             _LOG.warning("rag pipeline timeout")
             results = []
@@ -404,10 +466,16 @@ def create_app(env: Mapping[str, str] | None = None, *,
 
     @app.get("/search/status")
     async def search_status() -> dict[str, Any]:
-        return {"status": "ok", "grounding": bridge.grounding.status(), "reranker": bridge.reranker.status(),
-                "policy": bridge.policy.get(), "policy_status": bridge.policy.status(),
-                "searxng": {"upstream": config.searxng_upstream},
-                "rag": {"top_k": config.top_k, "fetch_top_n": config.fetch_top_n}}
+        policy_doc, policy_status, key_snapshot = await bridge.snapshot_state()
+        return {
+            "status": "ok",
+            "grounding": bridge.grounding.status(policy_doc=policy_doc, key_snapshot=key_snapshot),
+            "reranker": bridge.reranker.status(policy_doc=policy_doc, key_snapshot=key_snapshot),
+            "policy": policy_doc,
+            "policy_status": policy_status,
+            "searxng": {"upstream": config.searxng_upstream},
+            "rag": {"top_k": config.top_k, "fetch_top_n": config.fetch_top_n},
+        }
 
     @app.post("/v1/embeddings")
     async def embeddings(request: Request) -> JSONResponse:
@@ -431,8 +499,9 @@ def create_app(env: Mapping[str, str] | None = None, *,
             return JSONResponse({"object": "list", "data": [], "model": str(payload.get("model") or ""),
                                  "usage": {"prompt_tokens": 0, "total_tokens": 0}})
         try:
+            policy_doc = await asyncio.to_thread(bridge.policy.get)
             async with bridge.client_factory() as client:
-                vectors, model = await bridge.pipeline.embed_texts(client, inputs)
+                vectors, model = await bridge.pipeline.embed_texts(client, inputs, policy_doc=policy_doc)
         except EmbeddingUnavailable as exc:
             _LOG.info("/v1/embeddings unavailable: %s", exc)
             return JSONResponse({"error": {"message": str(exc), "type": "embedding_unavailable"}}, status_code=503)
@@ -464,9 +533,11 @@ def create_app(env: Mapping[str, str] | None = None, *,
             return JSONResponse({"model": "google-listwise-reranker", "results": []})
         top_n = payload.get("top_n")
         top_n = min(top_n if isinstance(top_n, int) and top_n > 0 else len(docs), len(docs))
+        policy_doc, _, key_snapshot = await bridge.snapshot_state()
         found = await bridge.reranker.rerank(query.strip(), docs[:50],
                                              tier_override=str(payload.get("tier") or "").strip() or None,
-                                             model_override=str(payload.get("model") or "").strip() or None)
+                                             model_override=str(payload.get("model") or "").strip() or None,
+                                             policy_doc=policy_doc, key_snapshot=key_snapshot)
         scores = found.get("scores")
         model = f"google:{found.get('tier')}:{found.get('model')}" if found.get("model") else "google-listwise-reranker"
         if not scores or len(scores) != min(len(docs), 50):
@@ -480,7 +551,7 @@ def create_app(env: Mapping[str, str] | None = None, *,
 
     @app.get("/v1/models")
     async def list_models() -> dict[str, Any]:
-        policy = bridge.policy.get()
+        policy = await asyncio.to_thread(bridge.policy.get)
         embed = list(policy.get("embed", {}).get("online_models") or [])
         rerank_models = [model for tier in ("aistudio", "antigravity", "gcp")
                          for model in policy.get("rerank", {}).get(f"{tier}_models") or []]

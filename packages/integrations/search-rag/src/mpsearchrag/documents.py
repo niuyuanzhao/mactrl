@@ -13,9 +13,9 @@ import ssl
 import tempfile
 import time
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 import httpcore
 import httpx
@@ -55,12 +55,79 @@ class _ProbeFailed(RuntimeError):
     """The pre-flight embedding request of one model failed."""
 
 
-def _env_float(env: Mapping[str, str], name: str, default: float) -> float:
-    return float(env.get(name) or default)
+_T = TypeVar("_T")
 
 
-def _env_int(env: Mapping[str, str], name: str, default: int) -> int:
-    return int(env.get(name) or default)
+def bind_dataclass_env(
+    cls: type[_T],
+    env: Mapping[str, str],
+    spec: Mapping[str, str | tuple[str, Callable[[str | None, Any], Any]]],
+) -> _T:
+    """Construct dataclass ``cls`` from ``env`` using field defaults as the single source of truth.
+
+    Only fields named in ``spec`` read from ``env``; non-env fields keep their dataclass defaults.
+    Each ``spec`` entry is either an env variable name (parsed via the default's type) or a
+    ``(env_name, parser)`` pair where ``parser(raw, default)`` handles field-specific grammar.
+    """
+    defaults = {f.name: f.default for f in fields(cls)}  # type: ignore[arg-type]
+    kwargs: dict[str, Any] = {}
+    for field_name, binding in spec.items():
+        default = defaults[field_name]
+        if isinstance(binding, tuple):
+            env_name, parser = binding
+            kwargs[field_name] = parser(env.get(env_name), default)
+        else:
+            raw = env.get(binding)
+            if isinstance(default, Path):
+                kwargs[field_name] = Path(raw or default)
+            elif isinstance(default, int) and not isinstance(default, bool):
+                kwargs[field_name] = int(raw or default)
+            elif isinstance(default, float):
+                kwargs[field_name] = float(raw or default)
+            else:
+                kwargs[field_name] = raw or default
+    return cls(**kwargs)
+
+
+def _strip_slash(raw: str | None, default: str) -> str:
+    return (raw or default).rstrip("/")
+
+
+def _allow_private_flag(raw: str | None, _default: bool) -> bool:
+    return (raw or "").strip().lower() in ("1", "true", "yes")
+
+
+def _ocr_enabled_flag(raw: str | None, _default: bool) -> bool:
+    return (raw or "1").strip().lower() not in ("0", "false", "no", "")
+
+
+_RAG_ENV_SPEC: dict[str, str | tuple[str, Callable[[str | None, Any], Any]]] = {
+    "cache_dir": "CACHE_DIR",
+    "embed_cache_ttl_s": "EMBED_CACHE_TTL_S",
+    "pdf_cache_ttl_s": "PDF_CACHE_TTL_S",
+    "html_cache_file_ttl_s": "HTML_CACHE_FILE_TTL_S",
+    "sweep_interval_s": "CACHE_SWEEP_INTERVAL_S",
+    "fetch_timeout_s": "FETCH_TIMEOUT_S",
+    "fetch_concurrency": "FETCH_CONCURRENCY",
+    "fetch_max_bytes": "FETCH_MAX_BYTES",
+    "fetch_hard_deadline_s": "FETCH_HARD_DEADLINE_S",
+    "domain_cooldown_s": "DOMAIN_COOLDOWN_S",
+    "allow_private": ("FETCH_ALLOW_PRIVATE", _allow_private_flag),
+    "chunk_size": "CHUNK_SIZE",
+    "chunk_overlap": "CHUNK_OVERLAP",
+    "bifrost_base": ("BIFROST_BASE", _strip_slash),
+    "embed_batch_size": "EMBED_BATCH_SIZE",
+    "embed_timeout_s": "EMBED_TIMEOUT_S",
+    "probe_timeout_s": "ONLINE_PROBE_TIMEOUT_S",
+    "online_cooldown_s": "ONLINE_COOLDOWN_S",
+    "ocr_enabled": ("OCR_ENABLED", _ocr_enabled_flag),
+    "ocr_lang": "OCR_LANG",
+    "ocr_dpi": "OCR_DPI",
+    "ocr_max_pages": "OCR_MAX_PAGES",
+    "ocr_concurrency": "OCR_CONCURRENCY",
+    "ocr_min_text_chars": "OCR_MIN_TEXT_CHARS",
+    "ocr_garble_ratio": "OCR_GARBLE_RATIO",
+}
 
 
 @dataclass(frozen=True)
@@ -96,35 +163,8 @@ class RagSettings:
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> RagSettings:
-        flag = (env.get("FETCH_ALLOW_PRIVATE") or "").strip().lower() in ("1", "true", "yes")
-        ocr = (env.get("OCR_ENABLED") or "1").strip().lower() not in ("0", "false", "no", "")
-        return cls(
-            cache_dir=Path(env.get("CACHE_DIR") or "/data/cache"),
-            embed_cache_ttl_s=_env_float(env, "EMBED_CACHE_TTL_S", 14 * 86400),
-            pdf_cache_ttl_s=_env_float(env, "PDF_CACHE_TTL_S", 30 * 86400),
-            html_cache_file_ttl_s=_env_float(env, "HTML_CACHE_FILE_TTL_S", 2 * 86400),
-            sweep_interval_s=_env_float(env, "CACHE_SWEEP_INTERVAL_S", 6 * 3600),
-            fetch_timeout_s=_env_float(env, "FETCH_TIMEOUT_S", 10.0),
-            fetch_concurrency=_env_int(env, "FETCH_CONCURRENCY", 12),
-            fetch_max_bytes=_env_int(env, "FETCH_MAX_BYTES", 2 * 1024 * 1024),
-            fetch_hard_deadline_s=_env_float(env, "FETCH_HARD_DEADLINE_S", 12.0),
-            domain_cooldown_s=_env_float(env, "DOMAIN_COOLDOWN_S", 300.0),
-            allow_private=flag,
-            chunk_size=_env_int(env, "CHUNK_SIZE", 800),
-            chunk_overlap=_env_int(env, "CHUNK_OVERLAP", 120),
-            bifrost_base=(env.get("BIFROST_BASE") or "http://bifrost-gateway:8080").rstrip("/"),
-            embed_batch_size=_env_int(env, "EMBED_BATCH_SIZE", 32),
-            embed_timeout_s=_env_float(env, "EMBED_TIMEOUT_S", 25.0),
-            probe_timeout_s=_env_float(env, "ONLINE_PROBE_TIMEOUT_S", 3.0),
-            online_cooldown_s=_env_float(env, "ONLINE_COOLDOWN_S", 300.0),
-            ocr_enabled=ocr,
-            ocr_lang=env.get("OCR_LANG") or "chi_sim+chi_tra+eng",
-            ocr_dpi=_env_int(env, "OCR_DPI", 200),
-            ocr_max_pages=_env_int(env, "OCR_MAX_PAGES", 6),
-            ocr_concurrency=_env_int(env, "OCR_CONCURRENCY", 2),
-            ocr_min_text_chars=_env_int(env, "OCR_MIN_TEXT_CHARS", 24),
-            ocr_garble_ratio=_env_float(env, "OCR_GARBLE_RATIO", 0.10),
-        )
+        """Bind environment variables onto RagSettings using dataclass field defaults."""
+        return bind_dataclass_env(cls, env, _RAG_ENV_SPEC)
 
 
 @dataclass
@@ -672,11 +712,13 @@ class RagPipeline:
             raise RuntimeError("embedding vectors have mixed dimensions")
         return vectors
 
-    async def embed_texts(self, client: httpx.AsyncClient, texts: list[str]) -> tuple[list[np.ndarray], str]:
+    async def embed_texts(self, client: httpx.AsyncClient, texts: list[str], *,
+                          policy_doc: Mapping[str, Any] | None = None) -> tuple[list[np.ndarray], str]:
         """Vectors from exactly one policy model (cached per model), else lexical vectors if the policy allows."""
         if not texts:
             return [], ""
-        policy = self._policy.get().get("embed") or {}
+        resolved_policy = policy_doc if policy_doc is not None else await asyncio.to_thread(self._policy.get)
+        policy = resolved_policy.get("embed") or {}
         models = list(policy.get("online_models") or [])
         batch_size = int(policy.get("batch_size") or self.settings.embed_batch_size)
         fallback = policy.get("fallback_lexical", True)
@@ -705,11 +747,14 @@ class RagPipeline:
         _LOG.info("using lexical fallback vectors (%s)", reason)
         return [lexical_vector(text) for text in texts], LEXICAL_EMBED_MODEL
 
-    async def rerank_chunks(self, query: str, chunks: list[Chunk]) -> list[Chunk]:
+    async def rerank_chunks(self, query: str, chunks: list[Chunk], *,
+                            policy_doc: Mapping[str, Any] | None = None,
+                            key_snapshot: Any = None) -> list[Chunk]:
         """Listwise rerank; keeps the cosine order unless scores align exactly with the chunks."""
         if len(chunks) <= 1:
             return chunks
-        found = await self._reranker.rerank(query, [chunk.text for chunk in chunks])
+        found = await self._reranker.rerank(query, [chunk.text for chunk in chunks],
+                                            policy_doc=policy_doc, key_snapshot=key_snapshot)
         scores = found.get("scores")
         if not scores or len(scores) != len(chunks) or not all(math.isfinite(s) for s in scores):
             _LOG.info("rerank fallback to cosine order (errors: %s)", found.get("errors"))

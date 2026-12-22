@@ -110,34 +110,34 @@ export function createCloudCards(kit, host) {
   let vpnTunnels = null; // /api/vpnbox/status tunnels; null until a round brought them
   let colabStatus = null; // /api/colab/status snapshot; null until a round brought it
   let colabRange = '24h';
-  let rangeCtl = null; // AbortController of the trend range switch
+  const RANGE_OBS_KEY = 'hosts:colab-range';
   const vpnRefs = new WeakMap();
   const colabRefs = new WeakMap();
   const trendRefs = new WeakMap();
 
-  // POST behind a confirmed card button. The button stays disabled with a busy label; a failure
-  // shows a short label (the server's reason in the title) for FAIL_SHOW_MS, then the button
-  // returns to its live label and the page repaints from the latest round.
+  // POST behind a confirmed card button.
   async function cardAction(btn, { path, body, busy, busyCodes, busyLabel, onReply, liveLabel }) {
-    btn.disabled = true;
-    btn.textContent = busy;
-    const res = await kit.api.postJson(path, body, { timeoutMs: SLOW_REQUEST_MS });
-    if (kit.isAuth(res)) return;
-    const data = isObject(res.data) ? res.data : {};
-    onReply(res.ok, data);
-    const restore = () => {
-      btn.disabled = false;
-      btn.title = '';
-      btn.textContent = liveLabel();
-      host.repaint();
-    };
-    if (res.ok) {
-      restore();
-      return;
-    }
-    btn.textContent = busyCodes.includes(data.error) ? busyLabel : STRINGS.failed;
-    btn.title = kit.replyText(res, '');
-    kit.later(restore, FAIL_SHOW_MS);
+    await kit.postAction(path, body, btn, {
+      timeoutMs: SLOW_REQUEST_MS, busy,
+      interpret(res, target) {
+        const data = isObject(res.data) ? res.data : {};
+        onReply(res.ok, data);
+        const restore = () => {
+          target.disabled = false;
+          target.title = '';
+          target.textContent = liveLabel();
+          host.repaint();
+        };
+        if (res.ok) {
+          restore();
+          return { handled: true, value: data };
+        }
+        target.textContent = busyCodes.includes(data.error) ? busyLabel : STRINGS.failed;
+        target.title = kit.replyText(res, '');
+        kit.later(restore, FAIL_SHOW_MS);
+        return { handled: true, value: null };
+      },
+    });
   }
 
   // ── VPN ────────────────────────────────────────────────────────────────────────────────
@@ -445,24 +445,17 @@ export function createCloudCards(kit, host) {
     return colabRange === '24h' ? time : `${d.getMonth() + 1}/${d.getDate()} ${time}`;
   }
 
-  // The range switch has its own AbortController: a newer switch or stopping the page aborts it.
+  // The range switch has its own observation key: a newer switch or stopping the page aborts it.
   async function switchRange(rk) {
     if (colabRange === rk) return;
     colabRange = rk;
     host.invalidate();
-    rangeCtl?.abort();
-    const ctl = new AbortController();
-    rangeCtl = ctl;
-    try {
-      const res = await kit.api.getJson(`/api/colab/status?range=${encodeURIComponent(rk)}`,
-        { signal: ctl.signal, timeoutMs: SLOW_REQUEST_MS });
-      if (ctl.signal.aborted || rangeCtl !== ctl) return;
+    await kit.observe(RANGE_OBS_KEY, ({ signal }) => kit.api.getJson(`/api/colab/status?range=${encodeURIComponent(rk)}`,
+      { signal, timeoutMs: SLOW_REQUEST_MS }), (res) => {
       if (kit.isAuth(res)) return;
       if (res.ok && isObject(res.data)) colabStatus = res.data;
-    } finally {
-      if (rangeCtl === ctl) rangeCtl = null;
-    }
-    host.repaint();
+      host.repaint();
+    });
   }
 
   // SVG line + area over a 280x56 box stretched to the card width (the legacy canvas did the same).
@@ -638,23 +631,25 @@ export function createCloudCards(kit, host) {
     render(prev) {
       const vpnMap = new Map();
       const nodes = [];
+      const entries = [];
       for (const t of vpnTunnels || []) {
         const old = prev?.vpnMap.get(t.name);
         const card = old ? updateVpnCard(old, t) : vpnCard(t);
         vpnMap.set(t.name, card);
         nodes.push(card);
+        entries.push({ id: `vpn:${t.name}:${vpnShapeSig(t)}`, node: card });
       }
       let colabEl = null;
       if (colabStatus) {
         colabEl = prev?.colabEl ? updateColabCard(prev.colabEl, colabStatus) : colabCard(colabStatus);
         nodes.push(colabEl);
+        entries.push({ id: `colab:${colabShapeSig(colabStatus)}`, node: colabEl });
       }
-      return { vpnMap, colabEl, nodes };
+      return { vpnMap, colabEl, nodes, entries };
     },
     /** Abort an in-flight range switch. */
     abort() {
-      rangeCtl?.abort();
-      rangeCtl = null;
+      kit.cancelObservation(RANGE_OBS_KEY);
     },
   };
 }

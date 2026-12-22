@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 from pathlib import Path
 import re
 from typing import Any, TypeVar
@@ -135,6 +136,15 @@ def machine_context(profile: Any, *, runner: Runner | None = None, dry_run: bool
         runner=system_runner if runner is None else runner,
         dry_run=dry_run,
     )
+
+
+def offline_requested(profile: Any, offline: bool | None = None) -> bool:
+    """Resolve offline precedence: explicit override > ``profile.offline`` > ``MACTRL_OFFLINE=1``."""
+    if offline is not None:
+        return bool(offline)
+    if getattr(profile, "offline", False):
+        return True
+    return os.environ.get("MACTRL_OFFLINE") == "1"
 
 
 def update_lock_path(profile: Any) -> Path:

@@ -2,20 +2,26 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import os
 import sys
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from documents_testkit import FETCH, make_config, serve_app
+from mpcore import fs
 from mpcore.process import ProcessResult
 from mpdocuments import conversion
+from mpdocuments.bundle import DocumentsBundle
 from mpdocuments.conversion import ConversionError, DocumentConverter, epub_to_markdown, xhtml_to_markdown
 from mpdocuments.figures import FigureCache
 from mpdocuments.icloud import ICloudFetcher
 from mpdocuments.preview import DocumentPreview, PreviewError, doc_version
+from mpworkspace.app import create_workspace_app
 
 _PDF = b"%PDF-1.7\n1 0 obj<<>>endobj\n%%EOF\n"
 
@@ -139,44 +145,52 @@ def test_mhtml_inlines_archived_parts_and_keeps_unarchived_references(tmp_path: 
     assert 'src="https://cdn.example/remote.png"' in html
 
 
-class _Fetcher(ICloudFetcher):
-    """Fake fetcher recording which paths were materialized and when."""
-
-    def __init__(self, dataless: set[Path], events: list[str]) -> None:
-        super().__init__(initializer=None)
-        self.dataless = {p.resolve() for p in dataless}
-        self.events = events
-
-    def ensure_local(self, path, *, timeout: float = 45.0):
-        resolved = Path(path).resolve()
-        if resolved in self.dataless:
-            self.events.append(f"materialize:{resolved.name}")
-            self.dataless.discard(resolved)
-        return None
-
-
-def test_dataless_office_document_is_materialized_before_conversion(tmp_path: Path) -> None:
-    docs = tmp_path / "docs"
-    docs.mkdir()
-    (docs / "memo.docx").write_bytes(b"docx")
+def test_dataless_office_document_is_materialized_before_conversion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = make_config(tmp_path.resolve(), bundle_settings={"documents": {"soffice": "/opt/soffice"}})
+    memo = config.docs_root / "memo.docx"
+    memo.write_bytes(b"docx")
     events: list[str] = []
+    stat_passive = fs.stat_passive
+
+    def passive(path):
+        if Path(path) == memo and not events:
+            return SimpleNamespace(status="dataless")
+        return stat_passive(path)
+
+    class Fetcher(ICloudFetcher):
+        def fetch_raw_error(self, path):
+            events.append(f"materialize:{Path(path).name}")
+            return None
 
     def runner(argv, *, cwd, timeout):
         events.append("convert")
         (Path(argv[argv.index("--outdir") + 1]) / "input.pdf").write_bytes(_PDF)
         return _ok(argv)
 
-    converter = DocumentConverter(docs, tmp_path / "cache", runner=runner, soffice="/opt/soffice", sandbox=False)
-    fetcher = _Fetcher({docs / "memo.docx"}, events)
-    preview = DocumentPreview(docs, tmp_path / "cache", converter=converter, fetcher=fetcher,
-                              figure_cache=FigureCache(docs.resolve(), tmp_path / "cache"))
-    source = preview.pdf_source("memo.docx")
-    assert events == ["materialize:memo.docx", "convert"]
-    assert (source.figure_cache.root / source.source).read_bytes() == _PDF
-    variant = preview.file_variant("memo.docx", as_pdf=True)
-    assert variant is not None and variant.content_type == "application/pdf"
-    assert variant.headers["X-Doc-Ver"] == doc_version(docs / "memo.docx")
-    assert variant.path is not None and variant.path.read_bytes() == _PDF
+    monkeypatch.setattr(fs, "stat_passive", passive)
+
+    async def exercise() -> None:
+        fetcher = Fetcher(initializer=None)
+        try:
+            bundle = DocumentsBundle.from_workspace_config(config, runner=runner, fetcher=fetcher)
+            app = create_workspace_app(config, bundles=(bundle,))
+            async with serve_app(app) as (http, base):
+                url = base + "/api/file?path=memo.docx&as=pdf"
+                full = await http.fetch(url, headers=FETCH)
+                assert events == ["materialize:memo.docx", "convert"]
+                assert full.body == _PDF and full.headers["Content-Type"] == "application/pdf"
+                assert full.headers["Content-Disposition"] == "inline"
+                assert full.headers["X-Doc-Ver"] == doc_version(memo) and full.headers["X-Doc-Meta"]
+                ranged = await http.fetch(url, headers={**FETCH, "Range": "bytes=0-4"})
+                assert (ranged.code, ranged.body) == (206, b"%PDF-")
+                assert ranged.headers["Content-Range"] == f"bytes 0-4/{len(_PDF)}"
+                assert events == ["materialize:memo.docx", "convert"]
+        finally:
+            fetcher.close()
+
+    asyncio.run(exercise())
 
 
 def test_pdf_source_status_codes(tmp_path: Path) -> None:
@@ -205,20 +219,28 @@ def test_pdf_source_status_codes(tmp_path: Path) -> None:
     assert preview.pdf_source("paper.pdf", want_ver=doc_version(docs / "paper.pdf")).source == "paper.pdf"
 
 
-def test_file_variant_epub_and_svg_headers(tmp_path: Path) -> None:
-    docs = tmp_path / "docs"
-    docs.mkdir()
+def test_file_route_epub_and_svg_headers(tmp_path: Path) -> None:
+    config = make_config(tmp_path.resolve())
+    docs = config.docs_root
     (docs / "book.epub").write_bytes(_epub([("a.xhtml", "<body><p>Hello</p></body>")]))
     (docs / "art.svg").write_text("<svg/>", encoding="utf-8")
     (docs / "broken.epub").write_bytes(b"PK broken")
-    preview = DocumentPreview(docs, tmp_path / "cache", converter=DocumentConverter(docs, tmp_path / "cache"),
-                              fetcher=ICloudFetcher(initializer=None),
-                              figure_cache=FigureCache(docs.resolve(), tmp_path / "cache"))
-    epub = preview.file_variant("book.epub", as_pdf=False)
-    assert epub is not None and epub.body == b"Hello" and epub.content_type == "text/plain; charset=utf-8"
-    svg = preview.file_variant("art.svg", as_pdf=False)
-    assert svg is not None and svg.headers["Content-Security-Policy"].startswith("sandbox;")
-    assert preview.file_variant("missing.txt", as_pdf=False) is None
-    with pytest.raises(PreviewError) as caught:
-        preview.file_variant("broken.epub", as_pdf=False)
-    assert caught.value.status == 415
+
+    async def exercise() -> None:
+        app = create_workspace_app(config, bundles=(DocumentsBundle.from_workspace_config(config),))
+        async with serve_app(app) as (http, base):
+            url = base + "/api/file?path="
+            epub = await http.fetch(url + "book.epub", headers=FETCH)
+            assert epub.body == b"Hello" and epub.headers["Content-Type"] == "text/markdown; charset=utf-8"
+            assert epub.headers["X-Doc-Ver"] == doc_version(docs / "book.epub") and epub.headers["X-Doc-Meta"]
+            svg = await http.fetch(url + "art.svg", headers=FETCH)
+            assert svg.body == b"<svg/>" and svg.headers["Content-Type"] == "image/svg+xml"
+            assert svg.headers["X-Content-Type-Options"] == "nosniff"
+            assert svg.headers["Content-Security-Policy"] == "sandbox; default-src 'none'; img-src data:; style-src 'unsafe-inline'"
+            missing = await http.fetch(url + "missing.txt", headers=FETCH, raise_error=False)
+            assert missing.code == 403
+            broken = await http.fetch(url + "broken.epub", headers=FETCH, raise_error=False)
+            assert broken.code == 415 and broken.headers["Content-Type"] == "text/plain; charset=utf-8"
+            assert broken.body.decode() == "此书尚未从 iCloud 下载完成，请稍后再试\n"
+
+    asyncio.run(exercise())

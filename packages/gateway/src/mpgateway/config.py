@@ -19,15 +19,23 @@ from __future__ import annotations
 
 import re
 import threading
+from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, TypeVar
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from mpcore.resource import ReloadPolicy, ResourceRevision, ResourceSpec, SnapshotLoader
+from mpcore.resource import (
+    ManifestError,
+    ProjectedSnapshot,
+    ProjectedSnapshotLoader,
+    ReloadPolicy,
+    ResourceRevision,
+    ResourceSpec,
+)
 
 CLIENT_EFFORT_TIERS = ("low", "medium", "high", "xhigh", "max")
 EFFORT_DEFAULT_TIER = "high"
@@ -151,6 +159,20 @@ def client_effort_raw(body: Any) -> str | None:
     if isinstance(reasoning, str) and reasoning.strip():
         return reasoning.strip().lower()
     return None
+
+
+_EnvNumber = TypeVar("_EnvNumber", int, float)
+
+
+def _env_number(environ: Mapping[str, str], keys: tuple[str, ...], default: _EnvNumber) -> _EnvNumber:
+    for key in keys:
+        raw = environ.get(key)
+        if raw is not None and str(raw).strip():
+            try:
+                return type(default)(str(raw).strip())
+            except ValueError:
+                continue
+    return default
 
 
 def bool_setting(value: Any, default: bool) -> bool:
@@ -382,22 +404,23 @@ class RouteTable:
                     out.append((route_name, candidate))
 
         add_route(model)
-        queue = list(self.fallbacks.get(model) or [])
+        queue: deque[str] = deque(str(r) for r in (self.fallbacks.get(model) or ()))
         visited = {model}
         while queue:
-            route_name = str(queue.pop(0))
+            route_name = queue.popleft()
             if route_name in visited:
                 continue
             visited.add(route_name)
             add_route(route_name)
-            queue.extend(self.fallbacks.get(route_name) or [])
+            queue.extend(str(r) for r in (self.fallbacks.get(route_name) or ()))
         return out
 
     def ordered(self, model: str, is_cooling: Callable[[str], bool]) -> list[tuple[str, str]]:
         """Declaration order with cooling candidates moved after every healthy one."""
-        pairs = self.expand(model)
-        healthy = [pair for pair in pairs if not is_cooling(pair[1])]
-        cooled = [pair for pair in pairs if is_cooling(pair[1])]
+        healthy: list[tuple[str, str]] = []
+        cooled: list[tuple[str, str]] = []
+        for pair in self.expand(model):
+            (cooled if is_cooling(pair[1]) else healthy).append(pair)
         return healthy + cooled
 
     def all_route_candidates(self) -> set[str]:
@@ -472,33 +495,30 @@ class RouteTable:
 
     def visible_models(self) -> list[str]:
         """Model names exposed by ``/v1/models``: species keys, then routes and aliases, then direct keys."""
-        seen: list[str] = []
+        out: list[str] = []
+        seen: set[str] = set()
+
+        def add(name: str) -> None:
+            if name not in seen:
+                seen.add(name)
+                out.append(name)
+
         for route in self.route_order:
             for candidate in self.route_candidate_ids(route):
-                if candidate not in seen:
-                    seen.append(candidate)
+                add(candidate)
         preprocess = self.vision.get("preprocess_model")
         if preprocess:
-            key = safe_name(species_of(str(preprocess)))
-            if key not in seen:
-                seen.append(key)
+            add(safe_name(species_of(str(preprocess))))
         for name in self.route_names():
-            if name not in seen:
-                seen.append(name)
+            add(name)
         for name in self.direct:
-            if name not in seen:
-                seen.append(name)
-        return seen
+            add(name)
+        return out
 
     def search_route(self) -> str | None:
         """The ``search.route`` name when it names a declared route."""
         name = str(self.search.get("route") or "").strip()
         return name if name and self.is_route(name) else None
-
-    def vision_candidate(self) -> str | None:
-        """Candidate key of the vision preprocessing model, if configured."""
-        model = self.vision.get("preprocess_model")
-        return safe_name(str(model)) if model else None
 
 
 def _cook_index(doc: RoutesDocument) -> dict[str, ResolvedCandidate]:
@@ -590,7 +610,7 @@ def build_route_table(parsed: RoutesFile, *, base_url: str | None, secret_ref_na
 
 
 class GatewayConfigLoader:
-    """Read and validate route revisions (never writing them) and publish one RouteTable per digest."""
+    """Read and validate route revisions (never writing them) and atomically publish one RouteTable per digest."""
 
     def __init__(
         self,
@@ -604,13 +624,14 @@ class GatewayConfigLoader:
         self._path = Path(path)
         if codec is None:
             codec = "json" if self._path.suffix.lower() == ".json" else "yaml"
-        self._loader = SnapshotLoader(
-            ResourceSpec(path=self._path, codec=codec, schema=RoutesFile, reload_policy=reload_policy)
-        )
         self._base_url = upstream_base_url
         self._secret_ref_name = upstream_secret_ref_name
+        self._spec = ResourceSpec(path=self._path, codec=codec, schema=RoutesFile, reload_policy=reload_policy)
+        self._loader: ProjectedSnapshotLoader[RouteTable] = ProjectedSnapshotLoader(
+            self._spec,
+            lambda rev: build_route_table(rev.value, base_url=self._base_url, secret_ref_name=self._secret_ref_name),
+        )
         self._lock = threading.Lock()
-        self._cached: tuple[str, RouteTable] | None = None
         self._background_active = False
 
     @property
@@ -623,50 +644,31 @@ class GatewayConfigLoader:
         with self._lock:
             self._background_active = bool(enabled)
 
+    def _require(self, *, force_refresh: bool = False) -> tuple[ResourceRevision, RouteTable]:
+        if force_refresh:
+            snapshot = self._loader.refresh()
+        else:
+            with self._lock:
+                bg = self._background_active
+            snapshot = self._loader.load(cached_only=bg)
+        if snapshot.revision is not None and snapshot.view is not None:
+            return snapshot.revision, snapshot.view
+        code = snapshot.error or snapshot.status
+        msg = (f"Schema validation failed for {self._path}: invalid route document."
+               if code == "invalid" else f"Route configuration unavailable for {self._path}: {code}.")
+        raise ManifestError(msg)
+
     def refresh(self) -> ResourceRevision:
-        """Reload from disk (intended for off-loop threads) and publish the latest RouteTable."""
-        revision = self._loader.refresh()
-        with self._lock:
-            if self._cached is None or self._cached[0] != revision.digest:
-                table = build_route_table(revision.value, base_url=self._base_url,
-                                          secret_ref_name=self._secret_ref_name)
-                self._cached = (revision.digest, table)
-        return revision
+        """Reload from disk (intended for off-loop threads) and atomically publish the latest RouteTable."""
+        return self._require(force_refresh=True)[0]
 
     def load(self) -> ResourceRevision:
         """Return the published revision in background mode, or read and validate from disk."""
-        with self._lock:
-            bg = self._background_active
-        if bg:
-            cached = self._loader.cached()
-            if cached is not None:
-                return cached
-        return self._loader.load()
+        return self._require()[0]
 
     def table(self) -> RouteTable:
-        """Return the RouteTable of the current (or last-good) revision, rebuilt only on digest change."""
-        with self._lock:
-            if self._background_active and self._cached is not None:
-                return self._cached[1]
-        revision = self.load()
-        with self._lock:
-            if self._cached is not None and self._cached[0] == revision.digest:
-                return self._cached[1]
-            table = build_route_table(revision.value, base_url=self._base_url, secret_ref_name=self._secret_ref_name)
-            self._cached = (revision.digest, table)
-            return table
-
-    def get_route(self, name: str) -> RouteSpec | None:
-        """Return one route's own candidates (no fallback expansion) as a RouteSpec."""
-        parsed = self.load().value
-        if parsed.explicit is not None:
-            return parsed.explicit.routes.get(name)
-        table = self.table()
-        if not table.is_route(name):
-            return None
-        candidates = [spec for cid in table.route_candidate_ids(name)
-                      if (spec := table.candidate_spec(name, cid)) is not None]
-        return RouteSpec(name=name, candidates=candidates) if candidates else None
+        """Return the RouteTable of the current (or last-good) epoch, rebuilt only on digest change."""
+        return self._require()[1]
 
     def secret_ref_names(self) -> set[str]:
         """Every credential reference name used by the current route table."""

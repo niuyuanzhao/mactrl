@@ -25,6 +25,7 @@ from urllib.parse import unquote, urljoin, urlsplit
 
 import httpx
 
+from mpcore.cache import EvictionEntry, select_evictions_under_budget
 from mpcore.http_guard import EgressPolicy, create_pinned_transport, resolve_egress_url
 from mpworkspace.ui_text import ui_text
 
@@ -96,7 +97,7 @@ def sweep_flat_cache(directory: Path, max_bytes: int, *, tmp_max_age_s: float = 
     if not directory.is_dir() or directory.is_symlink():
         return 0
     current = time.time() if now is None else now
-    files: list[tuple[float, int, Path]] = []
+    entries: list[EvictionEntry] = []
     removed = 0
     for child in directory.iterdir():
         try:
@@ -111,16 +112,12 @@ def sweep_flat_cache(directory: Path, max_bytes: int, *, tmp_max_age_s: float = 
                     child.unlink(missing_ok=True)
                 removed += 1
             continue
-        files.append((max(info.st_atime, info.st_mtime), info.st_size, child))
-    total = sum(size for _, size, _ in files)
-    for _, size, child in sorted(files):
-        if total <= max_bytes:
-            break
+        entries.append(EvictionEntry(path=child, size=info.st_size, last_used=max(info.st_atime, info.st_mtime)))
+    for victim in select_evictions_under_budget(entries, max_bytes=max_bytes, now=current):
         try:
-            child.unlink()
+            victim.path.unlink()
         except OSError:
             continue
-        total -= size
         removed += 1
     return removed
 

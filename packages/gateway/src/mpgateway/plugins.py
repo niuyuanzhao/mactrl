@@ -270,16 +270,6 @@ class GatewayPluginBundle:
         value = self.decision_policy.get() if self.decision_policy is not None else None
         return value.to_config() if value is not None else copy.deepcopy(self._decisions_mod.DEFAULT_DECISION_POLICY)
 
-    @property
-    def subagent_policy_loader(self) -> Any:
-        """The hot ``SnapshotLoader`` behind ``subagent-policy.json`` (``load()`` raises when invalid)."""
-        return getattr(self.subagent_policy, "loader", None)
-
-    @property
-    def decision_policy_loader(self) -> Any:
-        """The hot ``SnapshotLoader`` behind ``decision-policy.json`` (``load()`` raises when invalid)."""
-        return getattr(self.decision_policy, "loader", None)
-
     def _doc_with_freshness(self, document: HotDocument | None) -> tuple[dict[str, Any] | None, bool, str | None]:
         if document is None:
             return None, False, None
@@ -543,11 +533,7 @@ class GatewayPluginBundle:
                                 "subagent_action": action}
 
     # -- per-candidate shaping -----------------------------------------------------------
-    def _count(self, key: str, amount: int = 1) -> None:
-        if amount:
-            self.shaping_counts[key] = self.shaping_counts.get(key, 0) + amount
-
-    def prepare_candidate_with_harness(
+    def prepare_candidate_payload(
         self, candidate: CandidateSpec, payload: Mapping[str, Any], *,
         route_name: str = "", is_search_dialog: bool = False, internal_classifier: bool = False,
         native_search: bool = False,
@@ -570,7 +556,8 @@ class GatewayPluginBundle:
                 antigravity_identity=self._identity_mod.antigravity_coding_identity(self._doc(self.agy_features)),
                 is_image=is_image_block)
             for key, amount in stats.items():
-                self._count(key, amount)
+                if amount:
+                    self.shaping_counts[key] = self.shaping_counts.get(key, 0) + amount
         if isinstance(protocol, str) and protocol and candidate.channel == "codex":
             try:
                 codex_doc, _ = self._codex_record()
@@ -582,11 +569,6 @@ class GatewayPluginBundle:
                 self._codex_last_error = f"{type(exc).__name__}: {exc}"
                 self.counters.note_codex_error()
         return prepared, binding
-
-    def prepare_candidate_payload(self, candidate: CandidateSpec, payload: Mapping[str, Any]) -> dict[str, Any]:
-        """Candidate-local copy with internal metadata removed and channel shaping applied."""
-        prepared, _ = self.prepare_candidate_with_harness(candidate, payload)
-        return prepared
 
     def rewrite_json_response_tools(self, data: Mapping[str, Any], *, dialect: str,
                                     binding: Any = None) -> dict[str, Any]:
@@ -720,14 +702,6 @@ _POLICY_VALIDATORS = {
     "subagent_policy": ("mpgateway_offload.subagent", "validate_subagent_policy"),
     "decision_policy": ("mpgateway_offload.decisions", "validate_decision_policy"),
 }
-
-
-def validate_policy_document(kind: str, doc: Any) -> dict[str, Any]:
-    """Validate a parsed ``subagent_policy`` or ``decision_policy`` document; raises ``ValueError`` when invalid."""
-    if kind not in _POLICY_VALIDATORS:
-        raise LookupError(f"unknown plugin policy kind {kind!r}")
-    module, name = _POLICY_VALIDATORS[kind]
-    return getattr(importlib.import_module(module), name)(doc)
 
 
 def load_plugin_bundle(

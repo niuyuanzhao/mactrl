@@ -502,7 +502,7 @@ def test_p1_24_round3_subcommands_precedence_and_profiles_dir_layout(tmp_path: P
     )
     assert resolve_profile_from_config_dir(single_yaml_dir) == single_yaml
 
-    # Bug A: subcommands formerly bound to required ProfilePath MUST accept MACTRL_CONFIG_DIR & --config without rc=2.
+    # Subcommands must accept MACTRL_CONFIG_DIR and --config without requiring --profile.
     runner = CliRunner()
     monkeypatch.setenv("MACTRL_CONFIG_DIR", str(profiles_only))
     for argv in (

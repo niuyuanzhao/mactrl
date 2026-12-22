@@ -6,7 +6,7 @@ Integration contract (3 calls total):
         # Unmitigable upstream update broke a core contract -> circuit-broken & notified!
         # Surface decision.halt_notice cleanly (fail-closed) until updated & reset.
     elif decision.action == "intercept":
-        # Return decision.intercept.sse_bytes() (streaming) or
+        # Return format_sse_bytes(decision.intercept.sse_events) (streaming) or
         # decision.intercept.synthetic_message (non-streaming) locally without calling upstream.
     else:
         # Send decision.body upstream.
@@ -21,8 +21,6 @@ guaranteeing strict behavioral parity.
 from __future__ import annotations
 
 from collections.abc import Mapping
-import contextlib
-import contextvars
 from copy import deepcopy
 from dataclasses import dataclass
 import functools
@@ -31,20 +29,24 @@ import logging
 from pathlib import Path
 import re
 import time
-from typing import Any, Callable, Iterator, Literal
+from typing import Any, Callable, Literal
+
+from mpcore.cache import CoalescedWriter
+from mpcore.structured import walk_envelope_blocks
 
 from .agy_compiler import (
     _READ_BEFORE_SUMMARY_RE,
     _TOOLS_USED_BEFORE_SUMMARY_RE,
     compile_messages_to_agy_envelopes,
     compile_system_to_agy_xml,
+    reminder_spans,
+    schema_nodes,
 )
 from .cli_codec import (
     CALLER_ID_PLACEHOLDER,
     CliToolMap,
     cli_caller_id,
     project_cli_request,
-    record_cli_call_origin,
     select_cli_profile,
     select_cli_subagent,
 )
@@ -53,9 +55,6 @@ from .commit_gate import CommitGatePolicy
 from .continuation import (
     ContinuationEngine,
     InterceptDecision,
-    OptimisticCallRecord,
-    step1_id,
-    try_downgrade_plan_from_reads,
 )
 from .drift_guard import DriftGuard, DriftVerdict, HaltNotice
 from .dynamic_tier import RecentReadIndex
@@ -74,7 +73,9 @@ from .stream_buffer import (
     _early_start_native_name,
     _fallback_tool_name,
     _new_tool_call_id,
-    _non_object_input_failure,
+    _decode_call_name,
+    _TurnEffects,
+    project_call,
 )
 from .tool_algebra import (
     _BUILTIN_ALIAS_MAP,
@@ -82,17 +83,13 @@ from .tool_algebra import (
     _NATIVE_DECLARATION_MAP,
     ActiveToolMap,
     CodecFailure,
-    ContinuationPlan,
-    DirectCall,
-    FanoutCalls,
-    PassthroughCall,
+    HistoryView,
     ToolAlgebra,
     _auto_snake_alias,
-    fanout_child_id,
 )
 
 _NATIVE_PRIMARY_DEFAULTS: dict[str, str] = {
-    native: primary for native, (primary, _, _) in _NATIVE_DECLARATION_MAP.items()
+    native: spec.wire for native, spec in _NATIVE_DECLARATION_MAP.items()
 }
 
 _UNMAPPED_DESC_REPLACEMENTS: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -178,20 +175,6 @@ class ClaudeProtocolOverlay:
     agent_guide_names: tuple[str, ...] = ()
 
 
-_ACTIVE_PROTOCOL_OVERLAY: contextvars.ContextVar[ClaudeProtocolOverlay | None] = (
-    contextvars.ContextVar("ucp_claude_protocol_overlay", default=None)
-)
-
-
-@contextlib.contextmanager
-def use_claude_protocol_overlay(overlay: ClaudeProtocolOverlay | None) -> Iterator[None]:
-    """Bind live Claude Code protocol definitions for the duration of a translation call."""
-    token = _ACTIVE_PROTOCOL_OVERLAY.set(overlay)
-    try:
-        yield
-    finally:
-        _ACTIVE_PROTOCOL_OVERLAY.reset(token)
-
 
 def _merge_unique_strings(primary: tuple[str, ...], secondary: tuple[str, ...]) -> tuple[str, ...]:
     if not primary:
@@ -235,10 +218,6 @@ _CALLED_TOOL_HEADER_RE = re.compile(
 _RESULT_TOOL_HEADER_RE = re.compile(
     r"(Result of calling the )([A-Za-z][A-Za-z0-9_]*)( tool:)(?=[ \t\r\n]|\Z)"
 )
-_SYSTEM_REMINDER_RE = re.compile(
-    r'(<system-reminder(?:\s+id="[^"]*")?>)([\s\S]*?)(</system-reminder(?:\s+id="[^"]*")?>)',
-    re.IGNORECASE,
-)
 _PEER_ENVELOPE_RE = re.compile(
     r"<(agent-message|cross-session-message)\b[^>]*>[\s\S]*?</\1>"
 )
@@ -253,51 +232,12 @@ def _scrub_description_text(text: str, tool_renames: dict[str, str]) -> str:
     return out
 
 
-_MAX_SCHEMA_SCRUB_DEPTH = 32
-
-
-def _scrub_schema_descriptions(
-    schema: Any,
-    renames: dict[str, str],
-    *,
-    _depth: int = 0,
-) -> None:
-    """Recursively scrub ``description`` fields inside JSON Schema nodes only.
-
-    Never alters property keys, types, enums, consts, patterns, defaults, or ``required``.
-    """
-    if _depth > _MAX_SCHEMA_SCRUB_DEPTH or not isinstance(schema, dict):
-        return
-    desc = schema.get("description")
-    if isinstance(desc, str) and desc:
-        schema["description"] = _scrub_description_text(desc, renames)
-
-    for map_key in ("properties", "$defs", "definitions", "patternProperties", "dependentSchemas"):
-        sub_map = schema.get(map_key)
-        if isinstance(sub_map, dict):
-            for sub in sub_map.values():
-                if isinstance(sub, dict):
-                    _scrub_schema_descriptions(sub, renames, _depth=_depth + 1)
-
-    for single_key in ("additionalProperties", "not", "if", "then", "else", "contains"):
-        sub = schema.get(single_key)
-        if isinstance(sub, dict):
-            _scrub_schema_descriptions(sub, renames, _depth=_depth + 1)
-
-    items = schema.get("items")
-    if isinstance(items, dict):
-        _scrub_schema_descriptions(items, renames, _depth=_depth + 1)
-    elif isinstance(items, list):
-        for sub in items:
-            if isinstance(sub, dict):
-                _scrub_schema_descriptions(sub, renames, _depth=_depth + 1)
-
-    for list_key in ("anyOf", "oneOf", "allOf", "prefixItems"):
-        branches = schema.get(list_key)
-        if isinstance(branches, list):
-            for sub in branches:
-                if isinstance(sub, dict):
-                    _scrub_schema_descriptions(sub, renames, _depth=_depth + 1)
+def _scrub_schema_descriptions(schema: Any, renames: dict[str, str]) -> None:
+    """Scrub only descriptions, leaving all schema constraints untouched."""
+    for _, node in schema_nodes(schema):
+        desc = node.get("description")
+        if isinstance(desc, str) and desc:
+            node["description"] = _scrub_description_text(desc, renames)
 
 
 def _scrub_unmapped_tool_descriptions(
@@ -951,202 +891,124 @@ def _collect_deferred_tool_names(
         for seg, fenced in _fence_segments(text):
             if not fenced and "<system-reminder" in seg.lower():
                 def _on_live(part: str) -> str:
-                    for rm in _SYSTEM_REMINDER_RE.finditer(part):
-                        _collect_deferred_from_text_chunk(rm.group(2), _add_mcp, _add_select_tok, header_re=header_re)
+                    for span in reminder_spans(part, surface="user", include_unclosed_fences=False,
+                                               skip_opaque=False, skip_backticks=False):
+                        _collect_deferred_from_text_chunk(
+                            part[span.body_start:span.body_end], _add_mcp, _add_select_tok, header_re=header_re,
+                        )
                     return part
                 _apply_outside_peer_envelopes(seg, _on_live)
 
-    for msg in messages:
-        if not isinstance(msg, dict):
+    for ref in walk_envelope_blocks({"messages": messages}, dialect="anthropic"):
+        path = ref.path
+        if len(path) < 3 or path[0] != "messages" or path[2] != "content":
             continue
-        role = str(msg.get("role") or "").lower()
-        content = msg.get("content")
+        role = ref.role.lower()
         if role in ("system", "developer"):
-            if isinstance(content, str):
-                _scan_system_text(content)
-            elif isinstance(content, list):
-                for blk in content:
-                    if isinstance(blk, dict) and blk.get("type") in (None, "text", "input_text") and isinstance(blk.get("text"), str):
-                        _scan_system_text(blk["text"])
+            if len(path) in (3, 4) and ref.text is not None and ref.kind in ("text", "input_text") and not (len(path) == 4 and isinstance(ref.block, str)):
+                _scan_system_text(ref.text)
         elif role == "user":
-            if isinstance(content, str):
-                _scan_user_text(content)
-            elif isinstance(content, list):
-                for blk in content:
-                    if not isinstance(blk, dict):
-                        continue
-                    btype = blk.get("type")
-                    if btype == "tool_result" and isinstance(blk.get("content"), list):
-                        for item in blk["content"]:
-                            if isinstance(item, dict) and item.get("type") == "tool_reference":
-                                tname = item.get("tool_name")
-                                if isinstance(tname, str):
-                                    _add_select_tok(tname)
-                    elif btype in (None, "text", "input_text") and isinstance(blk.get("text"), str):
-                        _scan_user_text(blk["text"])
-        elif role == "assistant" and isinstance(content, list):
-            for blk in content:
-                if not isinstance(blk, dict) or blk.get("type") != "tool_use":
-                    continue
-                tname = blk.get("name")
+            if len(path) == 6 and path[4] == "content" and ref.kind == "tool_reference" and isinstance(ref.block, Mapping):
+                tname = ref.block.get("tool_name")
                 if isinstance(tname, str):
-                    _add_mcp(tname)
-                if tname == "ToolSearch" and isinstance(blk.get("input"), dict):
-                    q = blk["input"].get("query")
-                    if isinstance(q, str) and q.startswith("select:"):
-                        for part in q[len("select:"):].split(","):
-                            tok = part.strip()
-                            if tok:
-                                _add_select_tok(tok)
+                    _add_select_tok(tname)
+            elif len(path) in (3, 4) and ref.text is not None and ref.kind in ("text", "input_text") and not (len(path) == 4 and isinstance(ref.block, str)):
+                _scan_user_text(ref.text)
+        elif role == "assistant" and len(path) == 4 and ref.kind == "tool_use" and isinstance(ref.block, Mapping):
+            tname = ref.block.get("name")
+            if isinstance(tname, str):
+                _add_mcp(tname)
+            if tname == "ToolSearch" and isinstance(ref.block.get("input"), dict):
+                q = ref.block["input"].get("query")
+                if isinstance(q, str) and q.startswith("select:"):
+                    for part in q[len("select:"):].split(","):
+                        tok = part.strip()
+                        if tok:
+                            _add_select_tok(tok)
     return mcp_out, builtin_out
 
 
+def _apply_listing_scrubs(
+    chunk: str, active: ActiveToolMap, *, extra_agent_headers: tuple[str, ...],
+    extra_skill_headers: tuple[str, ...], extra_deferred_headers: tuple[str, ...],
+    extra_agent_guide_names: tuple[str, ...], stop_re: re.Pattern[str], rename_tools: bool,
+) -> str:
+    chunk = _scrub_deferred_tools_listing(chunk, active, extra_headers=extra_deferred_headers, rename_tools=rename_tools)
+    chunk = _scrub_skill_listing(chunk, active, extra_headers=extra_skill_headers, stop_re=stop_re, rename_tools=rename_tools)
+    chunk = _scrub_agent_types_listing(
+        chunk, active, extra_headers=extra_agent_headers, extra_guide_names=extra_agent_guide_names,
+        stop_re=stop_re, rename_tools=rename_tools,
+    )
+    return _scrub_inline_tool_reminders(chunk, active) if rename_tools else chunk
+
+
 def _scrub_reminder_inner(
-    inner: str,
-    active: ActiveToolMap,
-    *,
-    extra_agent_headers: tuple[str, ...] = (),
-    extra_skill_headers: tuple[str, ...] = (),
-    extra_deferred_headers: tuple[str, ...] = (),
-    extra_agent_guide_names: tuple[str, ...] = (),
-    rename_tools: bool = True,
+    inner: str, active: ActiveToolMap, *, extra_agent_headers: tuple[str, ...] = (),
+    extra_skill_headers: tuple[str, ...] = (), extra_deferred_headers: tuple[str, ...] = (),
+    extra_agent_guide_names: tuple[str, ...] = (), rename_tools: bool = True,
 ) -> str:
-    if rename_tools:
-        header_only = _scrub_tool_call_envelope_headers(inner, active)
-        if header_only is not None:
-            return header_only
-
-    all_extra = _normalize_extra_headers(
-        (*extra_agent_headers, *extra_skill_headers, *extra_deferred_headers)
+    if rename_tools and (header_only := _scrub_tool_call_envelope_headers(inner, active)) is not None:
+        return header_only
+    stop_re = _listing_pattern("stop", _normalize_extra_headers(
+        (*extra_agent_headers, *extra_skill_headers, *extra_deferred_headers),
+    ))
+    scrub = lambda seg: _apply_listing_scrubs(
+        seg, active, extra_agent_headers=extra_agent_headers, extra_skill_headers=extra_skill_headers,
+        extra_deferred_headers=extra_deferred_headers, extra_agent_guide_names=extra_agent_guide_names,
+        stop_re=stop_re, rename_tools=rename_tools,
     )
-    stop_re = _listing_pattern("stop", all_extra)
-
-    def _scrub_live(part: str) -> str:
-        out_segs: list[str] = []
-        for seg, fenced in _fence_segments(part):
-            if not fenced:
-                seg = _scrub_deferred_tools_listing(
-                    seg, active, extra_headers=extra_deferred_headers, rename_tools=rename_tools,
-                )
-                seg = _scrub_skill_listing(
-                    seg, active, extra_headers=extra_skill_headers, stop_re=stop_re, rename_tools=rename_tools,
-                )
-                seg = _scrub_agent_types_listing(
-                    seg,
-                    active,
-                    extra_headers=extra_agent_headers,
-                    extra_guide_names=extra_agent_guide_names,
-                    stop_re=stop_re,
-                    rename_tools=rename_tools,
-                )
-                if rename_tools:
-                    seg = _scrub_inline_tool_reminders(seg, active)
-            out_segs.append(seg)
-        return "".join(out_segs)
-
-    return _apply_outside_peer_envelopes(inner, _scrub_live)
+    return _apply_outside_peer_envelopes(
+        inner, lambda part: "".join(seg if fenced else scrub(seg) for seg, fenced in _fence_segments(part)),
+    )
 
 
-def _scrub_user_message_text(
-    text: str,
-    active: ActiveToolMap,
-    *,
-    extra_agent_headers: tuple[str, ...] = (),
-    extra_skill_headers: tuple[str, ...] = (),
-    extra_deferred_headers: tuple[str, ...] = (),
-    extra_agent_guide_names: tuple[str, ...] = (),
+def _scrub_message_listings(
+    text: str, active: ActiveToolMap, *, surface: Literal["user", "system"],
+    extra_agent_headers: tuple[str, ...] = (), extra_skill_headers: tuple[str, ...] = (),
+    extra_deferred_headers: tuple[str, ...] = (), extra_agent_guide_names: tuple[str, ...] = (),
     rename_tools: bool = True,
 ) -> str:
-    if "<system-reminder" not in text.lower():
+    if surface == "user" and "<system-reminder" not in text.lower():
         return text
-
-    def _scrub_live(part: str) -> str:
-        return _SYSTEM_REMINDER_RE.sub(
-            lambda m: (
-                f"{m.group(1)}"
-                f"{_scrub_reminder_inner(m.group(2), active, extra_agent_headers=extra_agent_headers, extra_skill_headers=extra_skill_headers, extra_deferred_headers=extra_deferred_headers, extra_agent_guide_names=extra_agent_guide_names, rename_tools=rename_tools)}"
-                f"{m.group(3)}"
-            ),
-            part,
-        )
-
-    out_segments: list[str] = []
-    for seg, fenced in _fence_segments(text):
-        if not fenced and "<system-reminder" in seg.lower():
-            seg = _apply_outside_peer_envelopes(seg, _scrub_live)
-        out_segments.append(seg)
-    return "".join(out_segments)
-
-
-def _scrub_system_message_text(
-    text: str,
-    active: ActiveToolMap,
-    *,
-    extra_agent_headers: tuple[str, ...] = (),
-    extra_skill_headers: tuple[str, ...] = (),
-    extra_deferred_headers: tuple[str, ...] = (),
-    extra_agent_guide_names: tuple[str, ...] = (),
-    rename_tools: bool = True,
-) -> str:
-    if rename_tools:
-        header_only = _scrub_tool_call_envelope_headers(text, active)
-        if header_only is not None:
+    if surface == "system" and rename_tools:
+        if (header_only := _scrub_tool_call_envelope_headers(text, active)) is not None:
             return header_only
-
-    all_extra = _normalize_extra_headers(
-        (*extra_agent_headers, *extra_skill_headers, *extra_deferred_headers)
+    stop_re = _listing_pattern("stop", _normalize_extra_headers(
+        (*extra_agent_headers, *extra_skill_headers, *extra_deferred_headers),
+    ))
+    scrub = lambda seg: _apply_listing_scrubs(
+        seg, active, extra_agent_headers=extra_agent_headers, extra_skill_headers=extra_skill_headers,
+        extra_deferred_headers=extra_deferred_headers, extra_agent_guide_names=extra_agent_guide_names,
+        stop_re=stop_re, rename_tools=rename_tools,
     )
-    stop_re = _listing_pattern("stop", all_extra)
-
-    def _scrub_chunk(chunk: str) -> str:
-        chunk = _scrub_deferred_tools_listing(
-            chunk,
-            active,
-            extra_headers=extra_deferred_headers,
-            rename_tools=rename_tools,
-        )
-        chunk = _scrub_skill_listing(
-            chunk,
-            active,
-            extra_headers=extra_skill_headers,
-            stop_re=stop_re,
-            rename_tools=rename_tools,
-        )
-        chunk = _scrub_agent_types_listing(
-            chunk,
-            active,
-            extra_headers=extra_agent_headers,
-            extra_guide_names=extra_agent_guide_names,
-            stop_re=stop_re,
-            rename_tools=rename_tools,
-        )
-        if rename_tools:
-            chunk = _scrub_inline_tool_reminders(chunk, active)
-        return chunk
+    opts = dict(extra_agent_headers=extra_agent_headers, extra_skill_headers=extra_skill_headers,
+                extra_deferred_headers=extra_deferred_headers, extra_agent_guide_names=extra_agent_guide_names,
+                rename_tools=rename_tools)
 
     def _scrub_live(part: str) -> str:
-        if "<system-reminder" not in part.lower():
-            return _scrub_chunk(part)
-        pieces: list[str] = []
-        cursor = 0
-        for rm in _SYSTEM_REMINDER_RE.finditer(part):
-            if rm.start() > cursor:
-                pieces.append(_scrub_chunk(part[cursor:rm.start()]))
-            inner = rm.group(2)
-            hdr = _scrub_tool_call_envelope_headers(inner, active) if rename_tools else None
-            pieces.append(f"{rm.group(1)}{hdr if hdr is not None else _scrub_chunk(inner)}{rm.group(3)}")
-            cursor = rm.end()
+        spans = reminder_spans(part, surface="user", include_unclosed_fences=False,
+                               skip_opaque=False, skip_backticks=False)
+        if not spans:
+            return part if surface == "user" else scrub(part)
+        pieces, cursor = [], 0
+        for span in spans:
+            if span.start > cursor:
+                pieces.append(part[cursor:span.start] if surface == "user" else scrub(part[cursor:span.start]))
+            inner = part[span.body_start:span.body_end]
+            body = (_scrub_reminder_inner(inner, active, **opts) if surface == "user" else
+                    (hdr if rename_tools and (hdr := _scrub_tool_call_envelope_headers(inner, active)) is not None
+                     else scrub(inner)))
+            pieces.append(f"{part[span.start:span.body_start]}{body}{part[span.body_end:span.end]}")
+            cursor = span.end
         if cursor < len(part):
-            pieces.append(_scrub_chunk(part[cursor:]))
+            pieces.append(part[cursor:] if surface == "user" else scrub(part[cursor:]))
         return "".join(pieces)
 
-    # A truncated excerpt in a system turn can leave a fence open before a live runtime listing.
-    out_segments: list[str] = []
-    for seg, fenced in _fence_segments(text, include_unclosed=False):
-        if not fenced:
-            seg = _apply_outside_peer_envelopes(seg, _scrub_live)
-        out_segments.append(seg)
-    return "".join(out_segments)
+    return "".join(
+        seg if fenced or (surface == "user" and "<system-reminder" not in seg.lower())
+        else _apply_outside_peer_envelopes(seg, _scrub_live)
+        for seg, fenced in _fence_segments(text, include_unclosed=(surface == "user"))
+    )
 
 
 def _scrub_runtime_listings(
@@ -1169,31 +1031,25 @@ def _scrub_runtime_listings(
         rename_tools=rename_tools,
     )
     changed = False
-    for msg in messages:
-        if not isinstance(msg, dict):
+    for ref in walk_envelope_blocks({"messages": messages}, dialect="anthropic"):
+        path = ref.path
+        if len(path) not in (3, 4) or path[0] != "messages" or path[2] != "content" or ref.text is None:
             continue
-        role = msg.get("role") if rename_tools else str(msg.get("role") or "").lower()
-        if role == "system":
-            scrub = _scrub_system_message_text
-        elif role == "user":
-            scrub = _scrub_user_message_text
-        else:
+        role = ref.role if rename_tools else ref.role.lower()
+        if role not in ("system", "user"):
             continue
-        content = msg.get("content")
-        if isinstance(content, str):
-            text = scrub(content, active, **options)
-            if text != content:
-                msg["content"] = text
+        if len(path) == 3:
+            text = _scrub_message_listings(ref.text, active, surface=role, **options)
+            if text != ref.text:
+                messages[int(path[1])]["content"] = text
                 changed = True
-        elif isinstance(content, list):
-            block_types = ("text",) if rename_tools else (None, "text", "input_text")
-            for block in content:
-                if (isinstance(block, dict) and block.get("type") in block_types
-                        and isinstance(original := block.get("text"), str)):
-                    text = scrub(original, active, **options)
-                    if text != original:
-                        block["text"] = text
-                        changed = True
+        elif isinstance(ref.block, dict):
+            btype = ref.block.get("type")
+            if btype in (("text",) if rename_tools else (None, "text", "input_text")):
+                text = _scrub_message_listings(ref.text, active, surface=role, **options)
+                if text != ref.text:
+                    ref.block["text"] = text
+                    changed = True
     return changed
 
 
@@ -1302,7 +1158,7 @@ class HarnessTranslator:
         critical_prompt_slots: frozenset[str] = frozenset({"identity_opener"}),
         compile_agy_xml: bool = True,
         coding_opener_provider: Callable[[], str] | None = None,
-        state_writer_factory: Callable[[Path, Callable[[], Any]], Any] | None = None,
+        state_writer_factory: Callable[[Path, Callable[[], Any]], CoalescedWriter] | None = None,
         agy_features: Callable[[], Mapping[str, Any] | None] | None = None,
         claude_features: Callable[[], Mapping[str, Any] | None] | None = None,
         claude_protocol_overlay: ClaudeProtocolOverlay | None = None,
@@ -1349,6 +1205,19 @@ class HarnessTranslator:
         """Read-only status snapshot suitable for the gateway /__routes harness view."""
         return self._drift_guard.inspect_health()
 
+    def _fold_owned_messages(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        fold = getattr(self._continuations, "_fold_history_owned", self._continuations.fold_history)
+        return fold(messages)
+
+    def _finalize_owned_messages(
+        self, messages: list[dict[str, Any]], active: ActiveToolMap, *,
+        agy_doc: Mapping[str, Any] | None, vocabulary: Mapping[str, str] | None, listing_opts: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        _scrub_runtime_listings(messages, active, rename_tools=True, **listing_opts)
+        if self._compile_agy_xml:
+            return compile_messages_to_agy_envelopes(messages, active, agy_doc=agy_doc, vocabulary=vocabulary, _owned=True)
+        return messages
+
     def prepare_request(
         self,
         request: dict[str, Any],
@@ -1385,7 +1254,6 @@ class HarnessTranslator:
         if claude_doc is None:
             claude_doc = _read_feature_doc(self._claude_features)
         overlays = tuple(filter(None, (
-            _ACTIVE_PROTOCOL_OVERLAY.get(),
             identity._claude_protocol_overlay(claude_doc) if claude_doc is not None else None,
             self._claude_protocol_overlay,
         )))
@@ -1396,13 +1264,17 @@ class HarnessTranslator:
 
         eff_subagent = effective(extra_subagent_openers, "subagent_openers")
         eff_env = effective(extra_env_bullet_prefixes, "env_bullet_prefixes")
-        eff_agent_hdrs = effective(extra_agent_headers, "agent_headers")
-        eff_skill_hdrs = effective(extra_skill_headers, "skill_headers")
         eff_deferred_hdrs = effective(extra_deferred_headers, "deferred_headers")
-        eff_guide_names = effective(extra_agent_guide_names, "agent_guide_names")
+        listing_opts = dict(
+            extra_agent_headers=effective(extra_agent_headers, "agent_headers"),
+            extra_skill_headers=effective(extra_skill_headers, "skill_headers"),
+            extra_deferred_headers=eff_deferred_hdrs,
+            extra_agent_guide_names=effective(extra_agent_guide_names, "agent_guide_names"),
+        )
         if agy_identity_openers is None and claude_doc is not None:
             agy_identity_openers = tuple(identity.cli_opener_sentences(identity.extracted_cli_prefixes(claude_doc)))
 
+        # Single owned copy of the request for the entire request preparation pipeline.
         body = deepcopy(request)
 
         selected = select_cli_profile(agy_doc, target_model or str(body.get("model") or ""))
@@ -1410,35 +1282,21 @@ class HarnessTranslator:
             profile, template = selected
             subagent = select_cli_subagent(agy_doc, target_model or str(body.get("model") or ""))
             deferred_mcp: tuple[str, ...] = ()
+            history_view: HistoryView | None = None
             if isinstance(body.get("messages"), list):
-                body["messages"] = self._continuations.fold_history(body["messages"])
-                deferred_mcp, _ = _collect_deferred_tool_names(
-                    body["messages"], extra_deferred_headers=eff_deferred_hdrs,
-                )
+                body["messages"] = self._fold_owned_messages(body["messages"])
+                history_view = HistoryView(body["messages"])
+                deferred_mcp, _ = _collect_deferred_tool_names(body["messages"], extra_deferred_headers=eff_deferred_hdrs)
+            cli_origin_keys = {f"cli:{cid}" for cid in history_view.call_ids} if history_view is not None else set()
             active = project_cli_request(
-                body,
-                profile,
-                self._continuations.get_call_origins(),
-                self._tool_algebra,
-                deferred_mcp_names=deferred_mcp,
-                scrub_tools=_scrub_unmapped_tool_descriptions,
-                subagent=subagent,
-                caller_id=cli_caller_id(request) if subagent else "",
+                body, profile, self._continuations.get_meta("origins", cli_origin_keys) if cli_origin_keys else {}, self._tool_algebra,
+                deferred_mcp_names=deferred_mcp, scrub_tools=_scrub_unmapped_tool_descriptions,
+                subagent=subagent, caller_id=cli_caller_id(request) if subagent else "", history_view=history_view,
             )
             if isinstance(body.get("messages"), list):
-                _scrub_runtime_listings(
-                    body["messages"],
-                    active,
-                    rename_tools=True,
-                    extra_agent_headers=eff_agent_hdrs,
-                    extra_skill_headers=eff_skill_hdrs,
-                    extra_deferred_headers=eff_deferred_hdrs,
-                    extra_agent_guide_names=eff_guide_names,
+                body["messages"] = self._finalize_owned_messages(
+                    body["messages"], active, agy_doc=agy_doc, vocabulary=active.native_to_primary, listing_opts=listing_opts,
                 )
-                if self._compile_agy_xml:
-                    body["messages"] = compile_messages_to_agy_envelopes(
-                        body["messages"], active, agy_doc=agy_doc, vocabulary=active.native_to_primary,
-                    )
             body["system"] = project_cli_system(
                 body.get("system", ""),
                 template,
@@ -1532,7 +1390,8 @@ class HarnessTranslator:
         # 6. Fold completed continuations/recoveries, index recent Reads, project & compile messages.
         recent_reads = RecentReadIndex()
         if isinstance(body.get("messages"), list):
-            folded = self._continuations.fold_history(body["messages"])
+            folded = self._fold_owned_messages(body["messages"])
+            history_view = HistoryView(folded)
             if self._enable_dynamic_downgrade:
                 recent_reads = RecentReadIndex.from_messages(folded)
             deferred_mcp, deferred_builtins = _collect_deferred_tool_names(
@@ -1543,9 +1402,16 @@ class HarnessTranslator:
             if deferred_builtins and self._tool_algebra._map_builtin_aliases:
                 active = active.with_deferred_builtin_names(deferred_builtins)
             project_messages = self._tool_algebra.project_messages
-            projection_kwargs = {"fanout_meta": self._continuations.get_fanout_meta()}
-            get_origins = getattr(self._continuations, "get_call_origins", None)
-            if callable(get_origins):
+            is_custom_project = type(self._tool_algebra).project_messages is not ToolAlgebra.project_messages
+            fanout_keys = None if is_custom_project else history_view.fanout_parent_ids
+            projection_kwargs: dict[str, Any] = {
+                "fanout_meta": self._continuations.get_meta("fanout", fanout_keys) if fanout_keys or is_custom_project else {},
+            }
+            if not is_custom_project:
+                origin_keys = history_view.call_ids
+                if origin_keys:
+                    projection_kwargs["call_origins"] = self._continuations.get_meta("origins", origin_keys)
+            else:
                 try:
                     parameters = inspect.signature(project_messages).parameters
                 except (TypeError, ValueError):
@@ -1555,19 +1421,14 @@ class HarnessTranslator:
                     origin_param is not None
                     and origin_param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
                 ) or any(param.kind == inspect.Parameter.VAR_KEYWORD for param in parameters.values()):
-                    projection_kwargs["call_origins"] = get_origins()
-            body["messages"] = project_messages(folded, active, **projection_kwargs)
-            _scrub_runtime_listings(
-                body["messages"],
-                active,
-                rename_tools=True,
-                extra_agent_headers=eff_agent_hdrs,
-                extra_skill_headers=eff_skill_hdrs,
-                extra_deferred_headers=eff_deferred_hdrs,
-                extra_agent_guide_names=eff_guide_names,
+                    projection_kwargs["call_origins"] = self._continuations.get_meta("origins")
+            if is_custom_project:
+                body["messages"] = project_messages(folded, active, **projection_kwargs)
+            else:
+                body["messages"] = self._tool_algebra._project_messages_owned(history_view, active, **projection_kwargs)
+            body["messages"] = self._finalize_owned_messages(
+                body["messages"], active, agy_doc=agy_doc, vocabulary=None, listing_opts=listing_opts,
             )
-            if self._compile_agy_xml:
-                body["messages"] = compile_messages_to_agy_envelopes(body["messages"], active, agy_doc=agy_doc)
 
         binding = TurnBinding(
             active_tools=active,
@@ -1608,138 +1469,40 @@ class HarnessTranslator:
             return out
 
         new_content: list[Any] = []
-        turn_plans: dict[str, ContinuationPlan] = {}
-        turn_step1_ids: dict[str, str] = {}
-        optimistic_calls: list[OptimisticCallRecord] = []
-        call_origins: list[tuple[str, str, dict[str, Any]]] = []
-        fanout_meta: list[tuple[str, str, dict[str, Any]]] = []
+        effects = _TurnEffects()
         emitted_tool = False
-        msg_model = str(out.get("model") or binding.model)
-
+        model = str(out.get("model") or binding.model)
+        active = binding.active_tools
+        cli = isinstance(active, CliToolMap)
+        recent_reads = binding.recent_reads if self._enable_dynamic_downgrade else None
         for block in out["content"]:
             if not isinstance(block, dict) or block.get("type") != "tool_use":
                 new_content.append(block)
                 continue
-
-            name = block.get("name")
-            args = block.get("input", {})
             if not block.get("id"):
                 block["id"] = _new_tool_call_id()
-            call_id = str(block["id"])
-            cli_tools = binding.active_tools if isinstance(binding.active_tools, CliToolMap) else None
-            if cli_tools is not None and not isinstance(name, str):
+            name, call_id = block.get("name"), str(block["id"])
+            if cli and not isinstance(name, str):
                 return _codec_error_payload("Invalid CLI tool name")
-            if not isinstance(name, str) or (
-                not binding.active_tools.is_mapped_upstream(name)
-                and not (cli_tools is not None and name not in cli_tools.allowed_mcp)
-            ):
-                emitted_tool = True
+            emitted_tool = True
+            if not isinstance(name, str) or not _decode_call_name(active, name):
                 new_content.append(block)
                 continue
-
-            arg_dict = args if isinstance(args, dict) else {}
-            if not isinstance(args, dict) and binding.active_tools.alias_native_name(name) is None:
-                outcome = _non_object_input_failure(name)
-            else:
-                outcome = binding.active_tools.reverse_call(name, arg_dict)
-
-            # Dynamic Downgrade (Tier 3 -> Tier 1) via RecentReadIndex — identical to stream path!
-            if isinstance(outcome, ContinuationPlan) and self._enable_dynamic_downgrade:
-                downgraded = try_downgrade_plan_from_reads(outcome, binding.recent_reads)
-                if downgraded is not None:
-                    emitted_tool = True
-                    call_origins.append((call_id, outcome.orig_name, deepcopy(outcome.orig_input)))
-                    if (
-                        downgraded.name == "Edit"
-                        and self._enable_optimistic_recovery
-                        and binding.active_tools.can_continue_with_read
-                    ):
-                        optimistic_calls.append(OptimisticCallRecord(
-                            call_id=call_id,
-                            model=msg_model,
-                            orig_name=outcome.orig_name,
-                            orig_input=deepcopy(outcome.orig_input),
-                            emitted_call=downgraded,
-                        ))
-                    new_content.append({
-                        **block,
-                        "id": call_id,
-                        "name": downgraded.name,
-                        "input": downgraded.input,
-                    })
-                    continue
-
-            if isinstance(outcome, DirectCall):
-                emitted_tool = True
-                if isinstance(binding.active_tools, CliToolMap):
-                    if origin := record_cli_call_origin(call_id, name, arg_dict, outcome):
-                        call_origins.append(origin)
-                elif (
-                    outcome.name == "Edit"
-                    and self._enable_optimistic_recovery
-                    and binding.active_tools.can_continue_with_read
-                ):
-                    optimistic_calls.append(OptimisticCallRecord(
-                        call_id=call_id,
-                        model=msg_model,
-                        orig_name=name,
-                        orig_input=deepcopy(arg_dict),
-                        emitted_call=outcome,
-                    ))
-                new_content.append({
-                    **block,
-                    "id": call_id,
-                    "name": outcome.name,
-                    "input": outcome.input,
-                })
-            elif isinstance(outcome, FanoutCalls):
-                emitted_tool = True
-                fanout_meta.append((call_id, outcome.orig_name, outcome.orig_input))
-                for sub_i, child in enumerate(outcome.calls):
-                    new_content.append({
-                        "type": "tool_use",
-                        "id": fanout_child_id(call_id, sub_i),
-                        "name": child.name,
-                        "input": child.input,
-                    })
-            elif isinstance(outcome, ContinuationPlan):
-                emitted_tool = True
-                turn_plans[call_id] = outcome
-                s1_id = self._continuations._allocate_step1_id(call_id, set(turn_step1_ids.values()))
-                turn_step1_ids[call_id] = s1_id
-                new_content.append({
-                    "type": "tool_use",
-                    "id": s1_id,
-                    "name": outcome.step1.name,
-                    "input": outcome.step1.input,
-                })
-            elif isinstance(outcome, PassthroughCall):
-                emitted_tool = True
-                new_content.append({**block, "id": call_id, "name": outcome.name, "input": outcome.input})
-            else:
-                assert isinstance(outcome, CodecFailure)
+            result = project_call(call_id, name, block.get("input", {}), active, effects,
+                                  engine=self._continuations, recent_reads=recent_reads, model=model,
+                                  optimistic=self._enable_optimistic_recovery)
+            if isinstance(result, CodecFailure):
                 policy = self._buffer_limits.failure_policy
-                if policy == "error_event" or isinstance(binding.active_tools, CliToolMap):
-                    # An aggregate response has no event channel: return the same
-                    # Anthropic error envelope instead of a partial assistant message.
-                    return _codec_error_payload(outcome.reason)
-                emitted_tool = True
-                early_native_name = _early_start_native_name(self._buffer_limits, name)
-                fallback_name = _fallback_tool_name(binding.active_tools, name, policy, early_native_name)
-                raw_input = outcome.raw_input if isinstance(outcome.raw_input, dict) else {}
-                new_content.append({**block, "id": call_id, "name": fallback_name, "input": raw_input})
-
-        for cid, orig_name, orig_input in fanout_meta:
-            self._continuations.record_fanout_meta(cid, orig_name, orig_input)
-        if call_origins:
-            record_origin = getattr(self._continuations, "record_call_origin", None)
-            if callable(record_origin):
-                for cid, orig_name, orig_input in call_origins:
-                    record_origin(cid, orig_name, orig_input)
-        if optimistic_calls:
-            self._continuations.register_optimistic_calls(optimistic_calls)
-        if turn_plans:
-            self._continuations.register_turn_plans(model=msg_model, plans=turn_plans, step1_ids=turn_step1_ids)
+                if policy == "error_event" or cli:
+                    return _codec_error_payload(result.reason)
+                early = _early_start_native_name(self._buffer_limits, active, name)
+                fallback = _fallback_tool_name(active, name, policy, early)
+                raw = result.raw_input if isinstance(result.raw_input, dict) else {}
+                new_content.append({**block, "id": call_id, "name": fallback, "input": raw})
+                continue
+            base = {"type": "tool_use"} if result.kind in ("continuation", "fanout") else block
+            new_content.extend({**base, "id": cid, "name": call.name, "input": call.input} for cid, call in result.calls)
+        effects._publish(self._continuations, model, complete=True)
 
         out["content"] = new_content
         if emitted_tool and not out.get("stop_reason"):

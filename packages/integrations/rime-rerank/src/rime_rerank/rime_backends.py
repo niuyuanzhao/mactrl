@@ -233,46 +233,29 @@ def _squash(text: str) -> str:
     return "".join(ch for ch in text if not ch.isspace())
 
 
-def _variants(preedit_variants: Sequence[str]) -> list[str]:
-    return sorted({v for v in preedit_variants if v}, key=len, reverse=True)
-
-
-def strip_preedit_suffix(context_before: str, preedit_variants: Sequence[str]) -> str:
-    """Remove a trailing preedit echo (pinyin or preview) from before-context, ignoring whitespace."""
-    if not context_before or not preedit_variants:
-        return context_before
-    squashed = _squash(context_before)
-    for variant in _variants(preedit_variants):
-        if context_before.endswith(variant):
-            return context_before[: -len(variant)].rstrip()
+def _strip_preedit_edge(text: str, preedit_variants: Sequence[str], *, from_end: bool) -> str:
+    """Strip a matching preedit variant from either edge, trying exact before whitespace-insensitive match."""
+    if not text or not preedit_variants:
+        return text
+    squashed = _squash(text)
+    trim = str.rstrip if from_end else str.lstrip
+    for variant in sorted({v for v in preedit_variants if v}, key=len, reverse=True):
+        matched = text.endswith(variant) if from_end else text.startswith(variant)
+        if matched:
+            return trim(text[: -len(variant)] if from_end else text[len(variant):])
         target = _squash(variant)
-        if target and squashed.endswith(target):
-            keep, remaining = len(context_before), len(target)
-            while keep > 0 and remaining > 0:
-                keep -= 1
-                if not context_before[keep].isspace():
+        if target and (squashed.endswith(target) if from_end else squashed.startswith(target)):
+            remaining = len(target)
+            pos = len(text) if from_end else 0
+            while remaining > 0 and (pos > 0 if from_end else pos < len(text)):
+                if from_end:
+                    pos -= 1
+                if not text[pos].isspace():
                     remaining -= 1
-            return context_before[:keep].rstrip()
-    return context_before
-
-
-def strip_preedit_prefix(context_after: str, preedit_variants: Sequence[str]) -> str:
-    """Mirror of ``strip_preedit_suffix`` for after-context."""
-    if not context_after or not preedit_variants:
-        return context_after
-    squashed = _squash(context_after)
-    for variant in _variants(preedit_variants):
-        if context_after.startswith(variant):
-            return context_after[len(variant):].lstrip()
-        target = _squash(variant)
-        if target and squashed.startswith(target):
-            consume, remaining = 0, len(target)
-            while consume < len(context_after) and remaining > 0:
-                if not context_after[consume].isspace():
-                    remaining -= 1
-                consume += 1
-            return context_after[consume:].lstrip()
-    return context_after
+                if not from_end:
+                    pos += 1
+            return trim(text[:pos] if from_end else text[pos:])
+    return text
 
 
 def probe_ax(binary: str | None, timeout_s: float, *, runner: Runner = run_argv) -> AXContext | None:
@@ -314,8 +297,8 @@ def resolve_context(
         if result is not None:
             info["ax_error"] = result.error
         return fallback_before, fallback_after, info
-    before = strip_preedit_suffix(result.context_before, preedit_variants)[-settings.max_chars:]
-    after = strip_preedit_prefix(result.context_after, preedit_variants)[: settings.max_chars]
+    before = _strip_preedit_edge(result.context_before, preedit_variants, from_end=True)[-settings.max_chars:]
+    after = _strip_preedit_edge(result.context_after, preedit_variants, from_end=False)[: settings.max_chars]
     if not before and not after:
         return fallback_before, fallback_after, info
     info.update({

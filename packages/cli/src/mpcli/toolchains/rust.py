@@ -8,9 +8,9 @@ import re
 from typing import Any
 
 from mpcli.machine import MachineContext, machine_context
-from mpcli.manifest import active_packages
+from mpcli.manifest import active_packages, inspect_managed_packages
 from mpcli.phases import PhaseResult
-from mpcli.runner import Runner, describe_failure, succeeded
+from mpcli.runner import Runner, checked_run, describe_failure, succeeded
 from mpcli.toolchains import ToolchainError, ensure_formula, find_tool, replace_symlink
 
 SHIMS = ("cargo", "rustc", "rustup", "rustdoc")
@@ -39,18 +39,19 @@ def _rustup_bin_dir(ctx: MachineContext) -> Path | None:
 
 def installed_crates(ctx: MachineContext) -> set[str]:
     """Crates installed under the managed CARGO_HOME root."""
-    cargo = ctx.local_bin / "cargo"
-    root = ctx.rust_root / "cargo"
-    if not os.access(cargo, os.X_OK) or not root.is_dir():
-        return set()
-    result = ctx.runner([str(cargo), "install", "--root", str(root), "--list"], env=_env(ctx), capture=True, timeout=120)
-    return parse_cargo_list(result.stdout.decode("utf-8", errors="replace")) if succeeded(result) else set()
+    return inspect_managed_packages(
+        "cargo",
+        ctx.rust_root / "cargo",
+        binary=ctx.local_bin / "cargo",
+        runner=lambda argv: ctx.runner(list(argv), env=_env(ctx), capture=True, timeout=120),
+        strict=False,
+    )
 
 
 def _run(ctx: MachineContext, argv: list[str], *, capture: bool = True) -> None:
-    result = ctx.runner(argv, env=_env(ctx), capture=capture, timeout=1800 if capture else None)
-    if not succeeded(result):
-        raise ToolchainError(describe_failure(result))
+    checked_run(
+        ctx.runner, argv, env=_env(ctx), capture=capture, timeout=1800 if capture else None, error_cls=ToolchainError
+    )
 
 
 def run_phase(profile: Any, *, dry_run: bool, runner: Runner | None = None) -> PhaseResult:
@@ -95,6 +96,6 @@ def run_phase(profile: Any, *, dry_run: bool, runner: Runner | None = None) -> P
                        message=f"CARGO_HOME={ctx.rust_root / 'cargo'}")
 
 
-def cargo_inventory(profile: Any, ctx: MachineContext) -> tuple[set[str], set[str]]:
+def cargo_inventory(profile: Any, ctx: MachineContext, *, resolved: Any | None = None) -> tuple[set[str], set[str]]:
     """Declared crates and crates installed under the managed root (read-only)."""
-    return set(active_packages(profile, "cargo")), installed_crates(ctx)
+    return set(active_packages(profile, "cargo", resolved=resolved)), installed_crates(ctx)

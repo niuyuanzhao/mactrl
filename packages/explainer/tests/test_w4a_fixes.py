@@ -21,7 +21,6 @@ from mpcore.watch import SseParser
 from mpexplainer.bundle import ExplainerBundle
 from mpexplainer.engine import ExplainerEngine
 from mpexplainer.lean_snippet import LeanSnippetVerifier
-from mpexplainer.migrate import import_legacy_explain_history
 from mpexplainer.native_jsonl import project_native_jsonl, session_jsonl_path
 from mpexplainer.runtime import (
     ClaudeExplainRuntime,
@@ -736,71 +735,6 @@ def test_s12_sensitive_path_blocks_all_14_legacy_patterns(tmp_path: Path, rel_pa
 
 
 # ── S-17 ────────────────────────────────────────────────────────────────────
-
-
-def test_s17_migrate_copies_assets_preserves_approved_versions_and_failed_status(tmp_path: Path) -> None:
-    """S-17: migrate copies .kb-sync/assets/*, preserves archived_versions on approved notes, and keeps failed status."""
-    kb_dir = tmp_path / "legacy-kb"
-    kb_dir.mkdir()
-    vault_dir = tmp_path / "LegacyVault"
-    assets_src = vault_dir / ".kb-sync" / "assets"
-    assets_src.mkdir(parents=True)
-    (assets_src / "fig1.png").write_bytes(b"\x89PNGfake")
-    (kb_dir / "explain_config.json").write_text(json.dumps({"vault_dir": str(vault_dir)}), encoding="utf-8")
-
-    conn = sqlite3.connect(kb_dir / "explain_turns.sqlite")
-    conn.executescript("""
-        CREATE TABLE turns (turn_id TEXT PRIMARY KEY, eid TEXT NOT NULL, seq INTEGER NOT NULL, created_at REAL NOT NULL,
-            active_attempt_id TEXT NOT NULL DEFAULT '', excluded INTEGER NOT NULL DEFAULT 0,
-            request_snapshot_json TEXT NOT NULL DEFAULT '{}');
-        CREATE TABLE attempts (attempt_id TEXT PRIMARY KEY, turn_id TEXT NOT NULL, version_num INTEGER NOT NULL,
-            session_id TEXT NOT NULL DEFAULT '', resume_anchor_uuid TEXT NOT NULL DEFAULT '',
-            user_entry_uuid TEXT NOT NULL DEFAULT '', assistant_entry_uuid TEXT NOT NULL DEFAULT '',
-            model_alias TEXT NOT NULL DEFAULT '', effort TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'running',
-            error_text TEXT NOT NULL DEFAULT '', blocks_json TEXT NOT NULL DEFAULT '[]', usage_json TEXT NOT NULL DEFAULT '{}',
-            context_before_json TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL, finished_at REAL NOT NULL DEFAULT 0);
-        CREATE TABLE proposals (proposal_id TEXT PRIMARY KEY, eid TEXT NOT NULL, turn_id TEXT NOT NULL, kind TEXT NOT NULL,
-            payload_json TEXT NOT NULL DEFAULT '{}', version INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL DEFAULT 'pending',
-            skipped INTEGER NOT NULL DEFAULT 0, created_at REAL NOT NULL, updated_at REAL NOT NULL);
-    """)
-    conn.execute("INSERT INTO turns VALUES ('t-fail', 'main', 1, 1.0, 'a-fail', 0, ?)", (json.dumps({"question": "q1"}),))
-    conn.execute("INSERT INTO attempts (attempt_id, turn_id, version_num, status, error_text, blocks_json, created_at) "
-                 "VALUES ('a-fail', 't-fail', 1, 'failed', 'upstream 500', '[]', 1.0)")
-    approved_payload = {
-        "draft": None,
-        "approved_rel": "Math/Spectral.md",
-        "archived_versions": [
-            {"v": 1, "rel_path": "Math/Spectral.md", "title": "Spectral", "content": "# Spectral\nRadius."},
-        ],
-    }
-    conn.execute(
-        "INSERT INTO proposals VALUES ('p-approved', 'main', 't-fail', 'note_proposal', ?, 1, 'approved', 0, 1.0, 2.0)",
-        (json.dumps(approved_payload),),
-    )
-    conn.commit()
-    conn.close()
-
-    state_dir = tmp_path / "state"
-    counts = import_legacy_explain_history(kb_dir, state_dir)
-    assert counts["assets"] == 1
-    assert (state_dir / "explainer-assets" / "fig1.png").read_bytes() == b"\x89PNGfake"
-
-    # Approved note_proposal retains non-blank archived version and approved_rel.
-    state = json.loads((state_dir / "explainer-state.json").read_text(encoding="utf-8"))
-    note = state["note_drafts"]["p-approved"]
-    assert note["approved_rel"] == "Math/Spectral.md"
-    assert note["versions"][0]["rel_path"] == "Math/Spectral.md"
-    assert note["versions"][0]["title"] == "Spectral"
-    assert "# Spectral" in note["versions"][0]["content"]
-
-    # Failed status preserved in both SQLite engine and JSON state.
-    engine = ExplainerEngine(state_dir / "explainer.sqlite3")
-    try:
-        job = engine.list_turn_attempts("t-fail")[0]
-        assert job.status == "failed"
-    finally:
-        engine.close()
-    assert state["sessions"]["main"][0]["status"] == "failed"
 
 
 # ── S-38 ────────────────────────────────────────────────────────────────────

@@ -33,9 +33,11 @@ def settings_from_env(env: Mapping[str, str] | None = None) -> RoundSettings:
 
 
 def _resolve_profile(profile_arg: str | None, plist_dir: Path | None) -> Any:
-    from .phases import default_keepalive_profile, load_profile_from_yaml
+    from mpcore.plugin_manifest import load_service_profile_yaml
 
-    loaded = load_profile_from_yaml(profile_arg)
+    from .phases import default_keepalive_profile
+
+    loaded = load_service_profile_yaml(profile_arg)
     if loaded is not None:
         from .manifest import KEEPALIVE_SERVICE_SUFFIX
         if any(getattr(s, "label", "").endswith(KEEPALIVE_SERVICE_SUFFIX) for s in getattr(loaded, "services", ()) or ()):
@@ -65,20 +67,11 @@ def _run_agent_cmd(
         return 0
 
     profile = _resolve_profile(profile_arg, plist_dir)
-    if action == "uninstall":
-        if readonly:
-            from .manifest import KEEPALIVE_DEFAULT_LABEL
-            target = plist_dir or (Path.home() / "Library" / "LaunchAgents")
-            exists = (target / f"{KEEPALIVE_DEFAULT_LABEL}.plist").is_file()
-            status = "changed" if exists else "ok"
-            message = f"{KEEPALIVE_DEFAULT_LABEL} would be removed" if exists else f"{KEEPALIVE_DEFAULT_LABEL} is not installed"
-        else:
-            status, message = uninstall_keepalive_service(profile, runner=runner, plist_dir=plist_dir)
-    else:
-        try:
-            status, message = install_keepalive_service(profile, check=readonly, runner=runner, plist_dir=plist_dir)
-        except LookupError as exc:
-            status, message = "failed", str(exc)
+    try:
+        fn = uninstall_keepalive_service if action == "uninstall" else install_keepalive_service
+        status, message = fn(profile, check=readonly, runner=runner, plist_dir=plist_dir)
+    except LookupError as exc:
+        status, message = "failed", str(exc)
 
     if emit_json:
         print(json.dumps({
@@ -106,36 +99,28 @@ class _UsageParser(argparse.ArgumentParser):
         raise SystemExit(2)
 
 
-def _build_parser() -> argparse.ArgumentParser:
-    parser = _UsageParser(prog="colab-keepalive", description=__doc__.splitlines()[0])
-    parser.add_argument("--check", action="store_true", help="Alias for `colab-keepalive sync --check`")
-    sub = parser.add_subparsers(dest="command", required=False)
-    sub.add_parser("run", help="Perform one keepalive round for every registry account")
-
-    st = sub.add_parser("status", help="Show keepalive status per slot (or LaunchAgent status with --check/--json)")
-    st.add_argument("--profile", default=None)
-    st.add_argument("--plist-dir", type=Path, default=None)
-    st.add_argument("--check", action="store_true")
-    st.add_argument("--dry-run", action="store_true")
-    st.add_argument("--json", action="store_true")
-
-    for name in ("sync", "install", "uninstall"):
-        cmd = sub.add_parser(name, help=f"{name.capitalize()} the colab-keepalive LaunchAgent")
-        cmd.add_argument("--profile", default=None)
-        cmd.add_argument("--plist-dir", type=Path, default=None)
-        cmd.add_argument("--dry-run", action="store_true")
-        cmd.add_argument("--check", action="store_true")
-        cmd.add_argument("--json", action="store_true")
-    return parser
-
-
 def main(argv: list[str] | None = None, *, runner: Any = None) -> int:
     raw = list(sys.argv[1:] if argv is None else argv)
     if not raw:
         command = "run"
         ns = argparse.Namespace(command="run", profile=None, plist_dir=None, dry_run=False, check=False, json=False)
     else:
-        parser = _build_parser()
+        parser = _UsageParser(prog="colab-keepalive", description=__doc__.splitlines()[0])
+        parser.add_argument("--check", action="store_true", help="Alias for `colab-keepalive sync --check`")
+        sub = parser.add_subparsers(dest="command", required=False)
+        sub.add_parser("run", help="Perform one keepalive round for every registry account")
+        for name, help_text in (
+            ("status", "Show keepalive status per slot (or LaunchAgent status with --check/--json)"),
+            ("sync", "Sync the colab-keepalive LaunchAgent"),
+            ("install", "Install the colab-keepalive LaunchAgent"),
+            ("uninstall", "Uninstall the colab-keepalive LaunchAgent"),
+        ):
+            cmd = sub.add_parser(name, help=help_text)
+            cmd.add_argument("--profile", default=None)
+            cmd.add_argument("--plist-dir", type=Path, default=None)
+            cmd.add_argument("--dry-run", action="store_true")
+            cmd.add_argument("--check", action="store_true")
+            cmd.add_argument("--json", action="store_true")
         try:
             ns = parser.parse_args(raw)
         except SystemExit as exc:
@@ -148,24 +133,15 @@ def main(argv: list[str] | None = None, *, runner: Any = None) -> int:
                 return 2
         command = ns.command
 
-    if command in ("sync", "install", "uninstall"):
+    if command in ("sync", "install", "uninstall") or (
+        command == "status" and (ns.check or ns.dry_run or ns.json or ns.profile or ns.plist_dir)
+    ):
         return _run_agent_cmd(
-            command,
+            "sync" if command == "status" else command,
             profile_arg=ns.profile,
             plist_dir=ns.plist_dir,
             dry_run=ns.dry_run,
-            check=ns.check,
-            emit_json=ns.json,
-            runner=runner,
-        )
-
-    if command == "status" and (ns.check or ns.dry_run or ns.json or ns.profile or ns.plist_dir):
-        return _run_agent_cmd(
-            "sync",
-            profile_arg=ns.profile,
-            plist_dir=ns.plist_dir,
-            dry_run=ns.dry_run,
-            check=ns.check or True,
+            check=True if command == "status" else ns.check,
             emit_json=ns.json,
             runner=runner,
         )

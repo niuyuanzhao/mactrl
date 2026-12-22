@@ -2,25 +2,174 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable, Mapping
+from inspect import isawaitable
 import json
 import math
+from typing import Any, Literal, TypeVar
 from urllib.parse import urlencode
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, ValidationError
 from tornado import iostream, web
 
-from mpcore.http_guard import check_fetch_metadata, check_safe_next_url, check_ws_origin
+from mpcore.http_guard import IngressPolicy, check_fetch_metadata, check_safe_next_url, check_ws_origin
 from mpcore.watch import SseEvent, SseFramer
 from mpworkspace.ui_text import ui_text
 
 WORK_TIMEOUT = 15
 BODY_LIMIT = 16 * 1024**2
+_ModelT = TypeVar("_ModelT", bound=BaseModel)
 
 
 class StrictRequest(BaseModel):
     """Base for strict JSON request bodies: no extra keys, no type coercion."""
 
     model_config = ConfigDict(extra="forbid", strict=True)
+
+
+def check_browser_ingress(
+    method: str, headers: Mapping[str, str], *, is_navigation: bool, policy: IngressPolicy,
+) -> tuple[bool, int, str]:
+    """Enforce Fetch Metadata or older allowlisted-Origin admission, returning ``(allowed, status, reason)``."""
+    try:
+        if not headers.get("Sec-Fetch-Site") and headers.get("Origin") is not None:
+            decision = check_ws_origin(headers, policy.allowed_origins)
+        else:
+            decision = check_fetch_metadata(
+                method, headers, is_navigation=is_navigation, allow_missing_non_browser=True, policy=policy,
+            )
+    except ValueError:
+        return False, 403, "invalid_origin"
+    return decision.allowed, decision.status_code, decision.reason
+
+
+def is_navigation_request(request: Any, *, default: bool = False) -> bool:
+    """Classify GET/HEAD requests as document navigations via Sec-Fetch-Mode or Accept."""
+    if request.method not in ("GET", "HEAD"):
+        return False
+    mode = request.headers.get("Sec-Fetch-Mode")
+    if mode:
+        return mode == "navigate"
+    accept = request.headers.get("Accept")
+    return default if accept is None else "text/html" in accept
+
+
+async def identify_with_basic(
+    handler: web.RequestHandler, auth: Any, verify_async: Callable[[Callable[[str], bool], str], Awaitable[bool]],
+) -> bytes | None:
+    """Resolve session identity first, then fall back to HTTP Basic credentials with failure delay."""
+    identity = (getattr(auth, "identify", None) or getattr(auth, "authenticate"))(handler)
+    if identity:
+        return identity if isinstance(identity, bytes) else b"ok"
+    basic = getattr(auth, "basic_password", None)
+    password = basic(handler) if callable(basic) else None
+    if password is None:
+        return None
+    if await verify_async(auth.verify_password, password):
+        auth.set_session_cookie(handler)
+        return b"ok"
+    await auth.delay_failure()
+    return None
+
+
+def prepare_bounded_body(request: Any, limit: int) -> bytearray:
+    """Validate Content-Length against ``limit`` and configure connection headroom for chunked 413."""
+    if request.connection is not None:
+        request.connection.set_max_body_size(limit + 1024 * 1024)
+    length = request.headers.get("Content-Length")
+    if length is not None:
+        digits = length.strip()
+        if not digits.isdigit():
+            raise web.HTTPError(400)
+        if int(digits) > limit:
+            raise web.HTTPError(413)
+    return bytearray()
+
+
+def check_ws_origin_allowed(headers: Mapping[str, str], allowed_origins: frozenset[str] | set[str]) -> bool:
+    """Return True when the WebSocket headers carry an allowlisted, non-opaque Origin."""
+    try:
+        return check_ws_origin(headers, allowed_origins).allowed
+    except ValueError:
+        return False
+
+
+def parse_sse_cursor(handler: web.RequestHandler, *, reject_negative: bool = False) -> int | None:
+    """Parse ``Last-Event-ID`` (precedence) or ``?after=`` integer cursor, raising HTTP 400 on bad input."""
+    raw_id = handler.request.headers.get("Last-Event-ID")
+    cursor = raw_id if raw_id is not None else handler.get_query_argument("after", None)
+    if cursor is None:
+        return None
+    try:
+        value = int(cursor)
+    except ValueError:
+        raise web.HTTPError(400) from None
+    if reject_negative and value < 0:
+        raise web.HTTPError(400)
+    return value
+
+
+def plan_byte_response(
+    size: int, etag: str | None, headers: Mapping[str, str], *, weak_etag: bool = False,
+) -> tuple[int, dict[str, str], tuple[int, int] | None]:
+    """Plan status, validator/range headers, and inclusive slice for a single-range GET/HEAD response."""
+    from mpworkspace.files import parse_byte_range
+
+    out: dict[str, str] = {"Accept-Ranges": "bytes"}
+    if etag:
+        out["ETag"] = etag
+        if "Range" not in headers:
+            tags = [tag.strip() for tag in (headers.get("If-None-Match") or "").split(",") if tag.strip()]
+            if (any(t in ("*", etag, "W/" + etag) for t in tags) if weak_etag else (etag in tags)):
+                return 304, out, None
+    byte_range = parse_byte_range(headers.get("Range"), size)
+    if byte_range == "invalid":
+        return 416, {**out, "Content-Range": f"bytes */{size}"}, None
+    if byte_range is not None:
+        start, end = byte_range
+        length = end - start + 1
+        return 206, {**out, "Content-Range": f"bytes {start}-{end}/{size}", "Content-Length": str(length)}, (start, length)
+    return 200, {**out, "Content-Length": str(size)}, (0, size)
+
+
+def json_route(
+    base_handler: type[web.RequestHandler], *, get: Callable[..., Any] | None = None,
+    post: Callable[..., Any] | None = None, delete: Callable[..., Any] | None = None,
+    body_limit: int | None = None, json_errors: bool = False, name: str = "RouteHandler",
+) -> type[web.RequestHandler]:
+    """Build a Tornado handler delegating to synchronous or asynchronous callbacks."""
+    def _finish_result(handler: web.RequestHandler, result: Any) -> None:
+        if result is None or handler._finished:
+            return
+        status, body, headers = (
+            (result[0], result[1], result[2] if len(result) == 3 else None)
+            if isinstance(result, tuple) and len(result) in (2, 3) and type(result[0]) is int
+            else (200, result, None)
+        )
+        if status != 200:
+            handler.set_status(status)
+        for k, v in (headers or {}).items():
+            handler.set_header(k, v)
+        if status == 204:
+            handler.finish()
+        elif body is None:
+            handler.set_header("Content-Type", "application/json; charset=UTF-8")
+            handler.finish("null")
+        else:
+            handler.finish(body)
+
+    attrs: dict[str, Any] = {}
+    if body_limit is not None:
+        attrs["_body_limit"] = body_limit
+    if json_errors:
+        attrs["_json_errors"] = True
+    for verb, fn in (("get", get), ("post", post), ("delete", delete)):
+        if fn is not None:
+            async def _op(self, *args: Any, _fn: Any = fn, **kwargs: Any) -> None:
+                result = _fn(self, *args, **kwargs)
+                _finish_result(self, await result if isawaitable(result) else result)
+            attrs[verb] = _op
+    return type(name, (base_handler,), attrs)
 
 
 @web.stream_request_body
@@ -47,44 +196,18 @@ class BaseHandler(web.RequestHandler):
         self._prepare_body_buffer()
 
     def _is_navigation_request(self) -> bool:
-        if self.request.method not in {"GET", "HEAD"}:
-            return False
-        mode = self.request.headers.get("Sec-Fetch-Mode")
-        if mode:
-            return mode == "navigate"
-        accept = self.request.headers.get("Accept")
-        if accept is None:
-            return self._navigation
-        return "text/html" in accept
+        return is_navigation_request(self.request, default=self._navigation)
 
     def _check_ingress(self) -> None:
-        """Apply the Fetch Metadata / Origin gate.
-
-        Non-browser clients (no Origin, no Sec-Fetch-*) pass. A browser that sends an allowlisted
-        Origin but no Sec-Fetch-Site (older Safari) passes too, as in the legacy gate; a foreign or
-        opaque Origin without Sec-Fetch-Site is refused.
-        """
-        headers = self.request.headers
-        if not headers.get("Sec-Fetch-Site") and headers.get("Origin") is not None:
-            try:
-                allowed = check_ws_origin(headers, self.settings["workspace_ingress"].allowed_origins).allowed
-            except ValueError:
-                allowed = False
-            if not allowed:
-                raise web.HTTPError(403)
-            return
-        try:
-            decision = check_fetch_metadata(
-                self.request.method,
-                self.request.headers,
-                is_navigation=self._navigation,
-                allow_missing_non_browser=True,
-                policy=self.settings["workspace_ingress"],
-            )
-        except ValueError:
-            raise web.HTTPError(403) from None
-        if not decision.allowed:
-            raise web.HTTPError(decision.status_code)
+        """Apply the Fetch Metadata / Origin gate."""
+        allowed, status, _ = check_browser_ingress(
+            self.request.method,
+            self.request.headers,
+            is_navigation=self._navigation,
+            policy=self.settings["workspace_ingress"],
+        )
+        if not allowed:
+            raise web.HTTPError(status)
 
     async def _admit(self) -> bool:
         """Run the ingress, transport, and identity gates; False once a response was finished."""
@@ -92,16 +215,11 @@ class BaseHandler(web.RequestHandler):
         self._check_transport()
         if self._public:
             return True
-        auth = self.settings["workspace_auth"]
-        identity = auth.identify(self)
-        if not identity:
-            password = auth.basic_password(self)
-            if password is not None:
-                if await self._run(auth.verify_password, password):
-                    auth.set_session_cookie(self)
-                    identity = b"ok"
-                else:
-                    await auth.delay_failure()
+        identity = await identify_with_basic(
+            self,
+            self.settings["workspace_auth"],
+            lambda fn, pw: self._run(fn, pw),
+        )
         if identity:
             self.current_user = identity
             return True
@@ -116,17 +234,7 @@ class BaseHandler(web.RequestHandler):
         return auth.identify(self) if auth is not None else None
 
     def _prepare_body_buffer(self) -> None:
-        self._body = bytearray()
-        if self.request.connection is not None:
-            # Leave headroom above _body_limit so data_received emits JSON 413 on chunked overflow.
-            self.request.connection.set_max_body_size(self._body_limit + 1024 * 1024)
-        length = self.request.headers.get("Content-Length")
-        if length is not None:
-            try:
-                if int(length) > self._body_limit:
-                    raise web.HTTPError(413)
-            except ValueError:
-                raise web.HTTPError(400) from None
+        self._body = prepare_bounded_body(self.request, self._body_limit)
 
     def _check_transport(self) -> None:
         """Apply any protocol-specific headers gate before authentication."""
@@ -159,6 +267,14 @@ class BaseHandler(web.RequestHandler):
         except (ValueError, RecursionError):
             raise web.HTTPError(400) from None
 
+    def _validated_json(self, model: type[_ModelT], *, allow_empty: bool = False) -> _ModelT:
+        """Parse the buffered JSON body and strictly validate it against ``model`` (HTTP 400 on failure)."""
+        raw = self._json() if (not allow_empty or getattr(self, "_body", b"")) else {}
+        try:
+            return model.model_validate(raw)
+        except ValidationError:
+            raise web.HTTPError(400) from None
+
     def _query_path(self, default: str | None = None) -> str:
         path = self.get_query_argument("rel", None, strip=False)
         if path is None:
@@ -167,28 +283,58 @@ class BaseHandler(web.RequestHandler):
             raise web.MissingArgumentError("rel")
         return path
 
-    async def _stream_watch(self, subscription) -> None:
+    async def _stream_watch(
+        self,
+        subscription,
+        *,
+        heartbeat: float = 15.0,
+        content_type: str = "text/event-stream; charset=UTF-8",
+        cache_control: str | None = None,
+        initial_frame: bytes | None = SseFramer.encode_comment("connected"),
+        encode_event: Callable[[Any], bytes] | None = None,
+        release: Callable[[], None] | None = None,
+    ) -> None:
+        """Stream WatchHub events over SSE with configurable framing, heartbeat, and idempotent release."""
         self._subscription = subscription
-        self.set_header("Content-Type", "text/event-stream; charset=UTF-8")
+        self._sse_release = release
+        self.set_header("Content-Type", content_type)
         self.set_header("X-Accel-Buffering", "no")
+        if cache_control is not None:
+            self.set_header("Cache-Control", cache_control)
+        encoder = encode_event or (
+            lambda ev: SseFramer.encode(SseEvent(id=str(ev.seq), event=ev.event, data=json.dumps(ev.data)))
+        )
         try:
-            frame = SseFramer.encode_comment("connected")
+            if initial_frame is not None:
+                self.write(initial_frame)
+            await self.flush()
             while True:
-                self.write(frame)
-                await self.flush()
                 try:
-                    event = await subscription.get(timeout=15)
+                    event = await subscription.get(timeout=heartbeat)
                 except TimeoutError:
-                    frame = SseFramer.encode_comment()
+                    self.write(SseFramer.encode_comment())
                 else:
-                    frame = SseFramer.encode(
-                        SseEvent(id=str(event.seq), event=event.event, data=json.dumps(event.data))
-                    )
+                    self.write(encoder(event))
+                await self.flush()
         except (StopAsyncIteration, iostream.StreamClosedError):
             return
         finally:
-            subscription.close()
-            self._subscription = None
+            self._close_sse_subscription()
+
+    def _close_sse_subscription(self) -> None:
+        release = getattr(self, "_sse_release", None)
+        sub = getattr(self, "_subscription", None)
+        self._sse_release = None
+        self._subscription = None
+        if release is not None:
+            release()
+        elif sub is not None:
+            sub.close()
+
+    def on_connection_close(self) -> None:
+        """Close any active SSE watch subscription when the client disconnects."""
+        self._close_sse_subscription()
+        super().on_connection_close()
 
     async def _run(self, operation, *args, timeout: float = WORK_TIMEOUT):
         if (

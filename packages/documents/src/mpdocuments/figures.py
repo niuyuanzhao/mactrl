@@ -16,7 +16,7 @@ from mpcore.process import run_argv
 
 from ._artifacts import (
     _Runner, _artifact_cache, _check_result, _copy_source, _key, _read_product, _regular_source, _require_unchanged,
-    _source_stamp,
+    _source_stamp, _stage_and_publish,
 )
 
 
@@ -106,22 +106,19 @@ class FigureCache:
             stamp = _source_stamp(handle)
             digest = self._digest(handle, stamp)
             _require_unchanged(self._root, source, handle, stamp)
-            key = _key(kind, version, digest, variant)
 
-            def build() -> bytes:
-                with TemporaryDirectory(prefix="mpfigures-") as scratch:
-                    path = Path(scratch).resolve() / "input.pdf"
-                    _copy_source(handle, path)
-                    _require_unchanged(self._root, source, handle, stamp)
-                    data = producer(path)
-                    if not isinstance(data, bytes) or not data:
-                        raise ValueError("Figure producer must return nonempty bytes.")
-                    _require_unchanged(self._root, source, handle, stamp)
-                    return data
+            def produce(directory: Path, input_name: str) -> bytes:
+                data = producer(directory / input_name)
+                if not isinstance(data, bytes) or not data:
+                    raise ValueError("Figure producer must return nonempty bytes.")
+                return data
 
-            entry = self._store_for(kind).publish(key, build, meta={"kind": kind, "sha256": digest})
-            _require_unchanged(self._root, source, handle, stamp)
-            return entry
+            return _stage_and_publish(
+                self._store_for(kind), self._root, source, handle, stamp,
+                key=_key(kind, version, digest, variant),
+                meta={"kind": kind, "sha256": digest},
+                scratch_prefix="mpfigures-", input_name="input.pdf", produce=produce,
+            )
 
     def crop(
         self, source: str, *, page: int, box: tuple[int, int, int, int], dpi: int = 144

@@ -3,17 +3,17 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-import ipaddress
 import os
 from pathlib import Path
+from functools import partial
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field
 from tornado import web
 
 from mpcore.credentials import CredentialBroker, SecretRef
 from mpcore.evidence import EvidenceStore
-from mpcore.http_guard import is_loopback_host_header
+from mpcore.http_guard import DirectLoopbackPolicy, direct_loopback
 from mpvoice.backends import GatewayClient, SecretSource, SpeechBackend
 from mpvoice.budget import RealtimeBudgetTracker, RealtimeQuota
 from mpvoice.classify import classify_permission_request
@@ -37,36 +37,7 @@ DEFAULT_A2A_URL = "http://127.0.0.1:2048"
 DEFAULT_REALTIME_URL = "ws://127.0.0.1:8317/v1/realtime"
 DEFAULT_GATEWAY_URL = "http://127.0.0.1:9223/v1/messages"
 
-_LOOPBACK_FORBIDDEN_HEADERS = frozenset({
-    "origin",
-    "referer",
-    "forwarded",
-    "via",
-    "x-real-ip",
-    "tailscale-user-login",
-})
-_LOOPBACK_FORBIDDEN_PREFIXES = ("x-forwarded-", "sec-fetch-")
-
-
-def _is_loopback_ip(remote_ip: str | None) -> bool:
-    """Return True only when remote_ip parses as an IPv4/IPv6 loopback address."""
-    cleaned = (remote_ip or "").strip().strip("[]").split("%", 1)[0]
-    if not cleaned:
-        return False
-    try:
-        ip_obj = ipaddress.ip_address(cleaned)
-    except ValueError:
-        return False
-    return ip_obj.ipv4_mapped.is_loopback if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped else ip_obj.is_loopback
-
-
-def _has_forbidden_loopback_header(headers: Any) -> bool:
-    """Detect any presence (even empty) of proxy, browser, or Fetch-Metadata headers."""
-    for name in headers.keys():
-        low = str(name).lower()
-        if low in _LOOPBACK_FORBIDDEN_HEADERS or low.startswith(_LOOPBACK_FORBIDDEN_PREFIXES):
-            return True
-    return False
+_VOICE_LOOPBACK_POLICY = DirectLoopbackPolicy.voice()
 
 
 class _SpeechSettings(BaseModel):
@@ -127,10 +98,6 @@ class VoiceSettings(BaseModel):
     locale: Literal["en", "zh-Hans"] = "en"
     messages: dict[str, Any] = Field(default_factory=dict)
     expose_http_actions: bool = False
-
-
-def _default_claude_dir() -> Path:
-    return Path(os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude").expanduser()
 
 
 def build_copilot(
@@ -277,7 +244,7 @@ class VoiceBundle:
         tmux_socket = settings.tmux_socket or getattr(config, "tmux_socket", None) or "claude"
         copilot = build_copilot(
             hub,
-            claude_dir=settings.claude_dir or _default_claude_dir(),
+            claude_dir=settings.claude_dir or Path(os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude").expanduser(),
             workspace_root=settings.workspace_root or config.docs_root,
             tmux_socket=tmux_socket,
             messages=messages,
@@ -340,146 +307,102 @@ class VoiceBundle:
                 return 409
             return 400
 
-        class _StatusHandler(context.base_handler):
-            def get(self) -> None:
-                quota = controller.quota.status_dict()
-                self.write({
-                    "allowed": quota["within_budget"],
-                    "realtime_budget": quota,
-                    "pending_drafts": len(hub.snapshot()["drafts"]),
-                    "connected_clients": controller.client_count,
-                })
+        def _get_status(self) -> None:
+            quota = controller.quota.status_dict()
+            self.write({
+                "allowed": quota["within_budget"],
+                "realtime_budget": quota,
+                "pending_drafts": len(hub.snapshot()["drafts"]),
+                "connected_clients": controller.client_count,
+            })
 
-        class _StateHandler(context.base_handler):
-            async def get(self) -> None:
-                self.set_header("Cache-Control", "no-store")
-                self.write({"ok": True, **await self._run(controller.state_snapshot)})
+        async def _get_state(self) -> None:
+            self.set_header("Cache-Control", "no-store")
+            self.write({"ok": True, **await self._run(controller.state_snapshot)})
 
-        class _RecapHandler(context.base_handler):
-            async def post(self) -> None:
-                self.set_header("Cache-Control", "no-store")
-                body = _body(self)
-                target = str(body.get("session") or body.get("sid") or "").strip()
-                result = await self._run(lambda: controller.build_recap(
-                    target, question=str(body.get("question") or ""),
-                    depth="detail" if str(body.get("depth") or "") == "detail" else "brief",
-                    use_llm=body.get("use_llm", True) is not False,
-                ))
-                if not result.get("ok"):
-                    self.set_status(404)
-                self.write(result)
+        async def _post_recap(self):
+            self.set_header("Cache-Control", "no-store")
+            body = _body(self)
+            target = str(body.get("session") or body.get("sid") or "").strip()
+            result = await self._run(lambda: controller.build_recap(
+                target, question=str(body.get("question") or ""),
+                depth="detail" if str(body.get("depth") or "") == "detail" else "brief",
+                use_llm=body.get("use_llm", True) is not False,
+            ))
+            return (200 if result.get("ok") else 404), result
 
-        class _ActionStageHandler(context.base_handler):
-            async def post(self) -> None:
-                self.set_header("Cache-Control", "no-store")
-                body = _body(self)
-                kind = str(body.get("kind") or "message").strip()
-                client_key = str(body.get("client_key") or "default").strip() or "default"
-                if kind == "message":
-                    result = await self._run(lambda: copilot.stage_message(
-                        str(body.get("session") or ""), str(body.get("text") or ""), client_key=client_key))
-                elif kind == "tier1_approval":
-                    result = copilot.stage_tier1_approval(
-                        str(body.get("approval_id") or ""), str(body.get("decision") or ""),
-                        deny_message=str(body.get("deny_message") or ""), client_key=client_key)
-                elif kind == "ask_user_answer":
-                    answers = body.get("answers") if isinstance(body.get("answers"), dict) else {}
-                    result = copilot.stage_answer(str(body.get("approval_id") or ""), answers, client_key=client_key)
-                else:
-                    result = {"ok": False, "error": f"unsupported kind: {kind}"}
-                if not result.get("ok"):
-                    self.set_status(400)
-                self.write(result)
+        async def _stage_action(self):
+            self.set_header("Cache-Control", "no-store")
+            body = _body(self)
+            kind = str(body.get("kind") or "message").strip()
+            client_key = str(body.get("client_key") or "default").strip() or "default"
+            if kind == "message":
+                result = await self._run(lambda: copilot.stage_message(
+                    str(body.get("session") or ""), str(body.get("text") or ""), client_key=client_key))
+            elif kind == "tier1_approval":
+                result = copilot.stage_tier1_approval(
+                    str(body.get("approval_id") or ""), str(body.get("decision") or ""),
+                    deny_message=str(body.get("deny_message") or ""), client_key=client_key)
+            elif kind == "ask_user_answer":
+                answers = body.get("answers") if isinstance(body.get("answers"), dict) else {}
+                result = copilot.stage_answer(str(body.get("approval_id") or ""), answers, client_key=client_key)
+            else:
+                result = {"ok": False, "error": f"unsupported kind: {kind}"}
+            return (200 if result.get("ok") else 400), result
 
-        class _ActionCommitHandler(context.base_handler):
-            async def post(self) -> None:
-                self.set_header("Cache-Control", "no-store")
-                body = _body(self)
-                client_key = str(body.get("client_key") or "default").strip() or "default"
-                result = await copilot.commit_action(str(body.get("draft_id") or "").strip(), client_key=client_key)
-                if not result.get("ok"):
-                    self.set_status(400)
-                self.write(result)
+        async def _resolve_action(self, *, cancel: bool = False):
+            self.set_header("Cache-Control", "no-store")
+            body = _body(self)
+            client_key = str(body.get("client_key") or "default").strip() or "default"
+            draft_id = str(body.get("draft_id") or "").strip()
+            result = (copilot.cancel_action(draft_id, client_key=client_key) if cancel else
+                      await copilot.commit_action(draft_id, client_key=client_key))
+            return (200 if result.get("ok") else 400), result
 
-        class _ActionCancelHandler(context.base_handler):
-            def post(self) -> None:
-                self.set_header("Cache-Control", "no-store")
-                body = _body(self)
-                client_key = str(body.get("client_key") or "default").strip() or "default"
-                result = copilot.cancel_action(str(body.get("draft_id") or "").strip(), client_key=client_key)
-                if not result.get("ok"):
-                    self.set_status(400)
-                self.write(result)
+        def _stage_draft(self):
+            req = self._validated_json(_GenericStageRequest)
+            if isinstance(req.ttl_seconds, bool):
+                raise web.HTTPError(400)
+            try:
+                draft_id, readback = controller.stage_action(
+                    req.kind, req.target_ref, req.summary, req.payload, ttl_seconds=req.ttl_seconds,
+                    approval_id=req.approval_id, approval_decision=req.decision, deny_message=req.deny_message,
+                )
+            except ValueError:
+                raise web.HTTPError(400) from None
+            except PermissionError:
+                raise web.HTTPError(403) from None
+            except RuntimeError:
+                raise web.HTTPError(409) from None
+            return 201, {"draft_id": draft_id, "readback": readback}
 
-        class _DraftsHandler(context.base_handler):
-            def get(self) -> None:
-                self.write(hub.snapshot())
+        async def _confirm_draft(self) -> None:
+            req = self._validated_json(_GenericConfirmRequest)
+            if not req.draft_id.strip() or not req.fresh_target_ref.strip():
+                raise web.HTTPError(400)
+            result = await controller.commit_action(req.draft_id, fresh_target_ref=req.fresh_target_ref, run_offloop=self._run)
+            if not result.get("ok"):
+                raise web.HTTPError(_commit_error_status(result))
+            self.write({"confirmed": True, "draft_id": result["draft_id"], "kind": result["kind"], "result": result["result"]})
 
-            def post(self) -> None:
-                try:
-                    req = _GenericStageRequest.model_validate(self._json())
-                except ValidationError:
-                    raise web.HTTPError(400) from None
-                if isinstance(req.ttl_seconds, bool):
-                    raise web.HTTPError(400)
-                try:
-                    draft_id, readback = controller.stage_action(
-                        req.kind, req.target_ref, req.summary, req.payload, ttl_seconds=req.ttl_seconds,
-                        approval_id=req.approval_id, approval_decision=req.decision, deny_message=req.deny_message,
-                    )
-                except ValueError:
-                    raise web.HTTPError(400) from None
-                except PermissionError:
-                    raise web.HTTPError(403) from None
-                except RuntimeError:
-                    raise web.HTTPError(409) from None
-                self.set_status(201)
-                self.write({"draft_id": draft_id, "readback": readback})
+        def _cancel_draft(self):
+            req = self._validated_json(_GenericCancelRequest)
+            canceled = controller.cancel_action(req.draft_id)["canceled"]
+            return (200 if canceled else 409), {"canceled": canceled, "draft_id": req.draft_id}
 
-        class _ConfirmHandler(context.base_handler):
-            async def post(self) -> None:
-                try:
-                    req = _GenericConfirmRequest.model_validate(self._json())
-                except ValidationError:
-                    raise web.HTTPError(400) from None
-                if not req.draft_id.strip() or not req.fresh_target_ref.strip():
-                    raise web.HTTPError(400)
-                result = await controller.commit_action(req.draft_id, fresh_target_ref=req.fresh_target_ref, run_offloop=self._run)
-                if not result.get("ok"):
-                    raise web.HTTPError(_commit_error_status(result))
-                self.write({"confirmed": True, "draft_id": result["draft_id"], "kind": result["kind"], "result": result["result"]})
-
-        class _CancelHandler(context.base_handler):
-            def post(self) -> None:
-                try:
-                    req = _GenericCancelRequest.model_validate(self._json())
-                except ValidationError:
-                    raise web.HTTPError(400) from None
-                canceled = controller.cancel_action(req.draft_id)["canceled"]
-                if not canceled:
-                    self.set_status(409)
-                self.write({"canceled": canceled, "draft_id": req.draft_id})
 
         class _VoiceHookHandler(context.base_handler):
             def prepare(self) -> None:
                 # Loopback-only hook gate: refuse proxied, browser, or DNS-rebinding requests before reading the body.
-                if self.settings.get("serve_entrance") or not _is_loopback_ip(self.request.remote_ip):
-                    raise web.HTTPError(403)
-                if not is_loopback_host_header(self.request.headers.get("Host")):
-                    raise web.HTTPError(403)
-                if _has_forbidden_loopback_header(self.request.headers):
-                    raise web.HTTPError(403)
-                self._body = bytearray()
-                if self.request.connection is not None:
-                    self.request.connection.set_max_body_size(self._body_limit + 1024 * 1024)
-                length_hdr = self.request.headers.get("Content-Length")
-                if length_hdr is not None:
-                    try:
-                        parsed_len = int(length_hdr)
-                    except ValueError:
-                        raise web.HTTPError(400) from None
-                    if parsed_len > self._body_limit:
-                        raise web.HTTPError(413)
+                decision = direct_loopback(
+                    self.request.remote_ip,
+                    list(self.request.headers.get_all()),
+                    serve_entrance=bool(self.settings.get("serve_entrance")),
+                    policy=_VOICE_LOOPBACK_POLICY,
+                )
+                if not decision.allowed:
+                    raise web.HTTPError(decision.status_code)
+                self._prepare_body_buffer()
 
             async def post(self) -> None:
                 self.set_header("Cache-Control", "no-store")
@@ -487,21 +410,22 @@ class VoiceBundle:
                 result = await controller.ingest_hook(payload) if payload else {}
                 self.write(result if isinstance(result, dict) else {})
 
+        route, base = context.route_factory, context.base_handler
         routes: list[tuple] = [
             (r"/ws/voice/?", build_voice_socket_handler(context.base_handler, controller)),
             (r"/api/voice/hook/?", _VoiceHookHandler),
-            (r"/api/voice/status/?", _StatusHandler),
+            (r"/api/voice/status/?", route(base, get=_get_status)),
         ]
         if self._expose_http_actions:
             routes += [
-                (r"/api/voice/state/?", _StateHandler),
-                (r"/api/voice/recap/?", _RecapHandler),
-                (r"/api/voice/action/stage/?", _ActionStageHandler),
-                (r"/api/voice/action/commit/?", _ActionCommitHandler),
-                (r"/api/voice/action/cancel/?", _ActionCancelHandler),
-                (r"/api/voice/drafts/?", _DraftsHandler),
-                (r"/api/voice/confirm/?", _ConfirmHandler),
-                (r"/api/voice/cancel/?", _CancelHandler),
+                (r"/api/voice/state/?", route(base, get=_get_state)),
+                (r"/api/voice/recap/?", route(base, post=_post_recap)),
+                (r"/api/voice/action/stage/?", route(base, post=_stage_action)),
+                (r"/api/voice/action/commit/?", route(base, post=_resolve_action)),
+                (r"/api/voice/action/cancel/?", route(base, post=partial(_resolve_action, cancel=True))),
+                (r"/api/voice/drafts/?", route(base, get=lambda _h: hub.snapshot(), post=_stage_draft)),
+                (r"/api/voice/confirm/?", route(base, post=_confirm_draft)),
+                (r"/api/voice/cancel/?", route(base, post=_cancel_draft)),
             ]
         return tuple(routes)
 

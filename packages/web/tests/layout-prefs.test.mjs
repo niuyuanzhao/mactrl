@@ -14,7 +14,6 @@ import {
   normalizeUiPrefs,
   reorderItem,
   resolveMobileTabOrder,
-  uiPrefsEqual,
 } from '../shared/layout-prefs.js';
 import { createLayoutStudio } from '../views/layout-studio.js';
 import { createFakeDocument, createFakeWindow, findAll, tick } from './helpers/fake-dom.mjs';
@@ -194,7 +193,7 @@ test('computePopGridPlan, computeBothPlan, resolveMobileTabOrder and reorderItem
   assert.deepEqual(src, ['a', 'b', 'c', 'd']);
 });
 
-test('normalizeUiPrefs recovers from malformed inputs and uiPrefsEqual checks deep structural equality', () => {
+test('normalizeUiPrefs recovers from malformed inputs', () => {
   assert.deepEqual(normalizeUiPrefs(null), cloneUiPrefs(DEFAULT_UI_PREFS));
   assert.deepEqual(normalizeUiPrefs('garbage'), cloneUiPrefs(DEFAULT_UI_PREFS));
 
@@ -233,13 +232,6 @@ test('normalizeUiPrefs recovers from malformed inputs and uiPrefsEqual checks de
     },
   });
 
-  assert.equal(uiPrefsEqual(recovered, cloneUiPrefs(recovered)), true);
-  const mutated = cloneUiPrefs(recovered);
-  mutated.layout.default_open.explain = false;
-  assert.equal(uiPrefsEqual(recovered, mutated), false);
-  const dockMutated = cloneUiPrefs(recovered);
-  dockMutated.layout.sys_shell_dock = 'left';
-  assert.equal(uiPrefsEqual(recovered, dockMutated), false);
 
   // Notes reflect real layout properties
   const defaultNotes = describeLayoutNotes(DEFAULT_UI_PREFS);
@@ -269,6 +261,7 @@ test('normalizeUiPrefs recovers from malformed inputs and uiPrefsEqual checks de
 test('createLayoutStudio end-to-end state machine, isolated drag, preview, save, error handling, and dispose', async () => {
   const doc = createFakeDocument();
   const win = createFakeWindow({ document: doc });
+  doc.defaultView = win;
 
   let savedState = {
     prefs: cloneUiPrefs(DEFAULT_UI_PREFS),
@@ -352,12 +345,11 @@ test('createLayoutStudio end-to-end state machine, isolated drag, preview, save,
     });
   };
   attachRects(mainStage);
-  mainStage.children[0].dispatch('pointerdown', { button: 0, pointerId: 1, clientX: 50 });
-  assert.equal(mainStage.children[0].classList.contains('is-dragging'), true);
-  attachRects(mainStage);
+  mainStage.dispatch('pointerdown', { target: mainStage.children[0].querySelector('.ls-grip'), button: 0, pointerId: 1, clientX: 50 });
   win.dispatch('pointermove', { pointerId: 1, clientX: 260 });
+  assert.equal(mainCard('preview').classList.contains('is-dragging'), true);
   assert.deepEqual(studio.getDraft().layout.main_order, ['files', 'term', 'preview', 'explain']);
-  win.dispatch('pointerup', { pointerId: 1 });
+  win.dispatch('pointerup', { pointerId: 1, clientX: 260 });
   assert.equal(mainStage.children.some((c) => c.classList.contains('is-dragging')), false);
   assert.equal(previewApplies.length, 0);
 

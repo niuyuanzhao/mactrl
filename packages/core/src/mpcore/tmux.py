@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+import os
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 
 from mpcore.process import ProcessResult, run_argv
 
 RunnerFn = Callable[[Sequence[str]], ProcessResult]
-OptionScope = Literal["session", "window", "pane"]
 
 
 def _check_no_nul(value: str, field: str) -> str:
@@ -31,18 +32,20 @@ class TmuxTarget(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
-    socket: str
+    socket: str | None = None
     session: str | None = None
     window: str | None = None
     pane: str | None = None
     client: str | None = None
+    socket_path: str | None = None
 
-    @field_validator("socket")
-    @classmethod
-    def _validate_socket(cls, value: str) -> str:
-        return _check_non_empty(value, "socket")
+    @model_validator(mode="after")
+    def _validate_address(self) -> TmuxTarget:
+        if self.socket is None and self.socket_path is None:
+            raise ValueError("Specify a tmux socket name or path")
+        return self
 
-    @field_validator("session", "window", "pane", "client")
+    @field_validator("socket", "socket_path", "session", "window", "pane", "client")
     @classmethod
     def _validate_optional(cls, value: str | None) -> str | None:
         if value is not None:
@@ -92,75 +95,35 @@ class TmuxClient:
         *,
         runner: RunnerFn | None = None,
         tmux_bin: str = "tmux",
+        timeout: float = 30.0,
+        env: Mapping[str, str] | None = None,
     ) -> None:
         self._target = target
-        self._runner: RunnerFn = runner if runner is not None else run_argv
+        self._runner = runner
         self._tmux_bin = _check_non_empty(tmux_bin, "tmux_bin")
+        self._timeout = timeout
+        self._env = dict(env) if env is not None else None
 
     @property
     def target(self) -> TmuxTarget:
+        """Return this client's immutable target."""
         return self._target
 
     def _base_argv(self) -> list[str]:
+        if self._target.socket_path is not None:
+            return [self._tmux_bin, "-S", self._target.socket_path]
+        assert self._target.socket is not None
         return [self._tmux_bin, "-L", self._target.socket]
 
-    def _option_scope_args(self, scope: OptionScope) -> list[str]:
-        if scope == "session":
-            if self._target.session is None:
-                raise ValueError("session option requires TmuxTarget.session")
-            return ["-t", _normalize_session_target(self._target.session)]
-        if scope == "window":
-            win_ref = _resolve_window_target(self._target)
-            if win_ref is None:
-                raise ValueError("window option requires TmuxTarget.window")
-            return ["-w", "-t", win_ref]
-        if scope == "pane":
-            pane_ref = _resolve_pane_target(self._target)
-            if pane_ref is None:
-                raise ValueError("pane option requires TmuxTarget.pane")
-            return ["-p", "-t", pane_ref]
-        raise ValueError(f"unsupported option scope: {scope!r}")
-
-    def list_windows(self, *, fmt: str | None = None) -> ProcessResult:
-        argv = self._base_argv() + ["list-windows"]
-        if self._target.session is not None:
-            argv.extend(["-t", _normalize_session_target(self._target.session)])
-        if fmt is not None:
-            argv.extend(["-F", _escape_tmux_arg(fmt, "fmt", allow_empty=False)])
-        return self._runner(argv)
-
-    def list_panes(self, *, fmt: str | None = None) -> ProcessResult:
-        argv = self._base_argv() + ["list-panes"]
-        win_ref = _resolve_window_target(self._target)
-        if win_ref is not None:
-            argv.extend(["-t", win_ref])
-        elif self._target.session is not None:
-            argv.extend(["-t", _normalize_session_target(self._target.session)])
-        if fmt is not None:
-            argv.extend(["-F", _escape_tmux_arg(fmt, "fmt", allow_empty=False)])
-        return self._runner(argv)
-
-    def get_option(self, option: str, *, scope: OptionScope = "session") -> ProcessResult:
-        opt = _escape_tmux_arg(option, "option", allow_empty=False)
-        argv = self._base_argv() + ["show-option", "-v", *self._option_scope_args(scope), opt]
-        return self._runner(argv)
-
-    def set_option(
-        self,
-        option: str,
-        value: str,
-        *,
-        scope: OptionScope = "session",
-    ) -> ProcessResult:
-        opt = _escape_tmux_arg(option, "option", allow_empty=False)
-        val = _escape_tmux_arg(value, "value", allow_empty=True)
-        argv = self._base_argv() + [
-            "set-option",
-            *self._option_scope_args(scope),
-            opt,
-            val,
-        ]
-        return self._runner(argv)
+    def _run(self, argv: Sequence[str], *, server_only: bool = False) -> ProcessResult:
+        if self._runner is not None:
+            return self._runner(argv)
+        env = self._env
+        if server_only:
+            env = dict(os.environ if env is None else env)
+            env.pop("TMUX", None)
+            env.pop("TMUX_PANE", None)
+        return run_argv(argv, timeout=self._timeout, env=env)
 
     def send_keys(self, *keys: str, literal: bool = False) -> ProcessResult:
         if not keys:
@@ -174,17 +137,47 @@ class TmuxClient:
         argv.append("--")
         for key in keys:
             argv.append(_escape_tmux_arg(key, "key", allow_empty=True))
-        return self._runner(argv)
+        return self._run(argv)
 
-    def display_message(self, fmt: str) -> ProcessResult:
+    def display_message(self, fmt: str, *, server_only: bool = False) -> ProcessResult:
+        """Render a tmux format, optionally ignoring pane and client context for server probes."""
         text = _escape_tmux_arg(fmt, "fmt", allow_empty=False)
         argv = self._base_argv() + ["display-message", "-p"]
-        if self._target.client is not None:
-            argv.extend(["-c", self._target.client])
-        target_ref = _resolve_pane_target(self._target) or _resolve_window_target(self._target)
-        if target_ref is None and self._target.session is not None:
-            target_ref = _normalize_session_target(self._target.session)
-        if target_ref is not None:
-            argv.extend(["-t", target_ref])
+        if not server_only:
+            if self._target.client is not None:
+                argv.extend(["-c", _escape_tmux_arg(self._target.client, "client")])
+            target_ref = _resolve_pane_target(self._target) or _resolve_window_target(self._target)
+            if target_ref is None and self._target.session is not None:
+                target_ref = _normalize_session_target(self._target.session)
+            if target_ref is not None:
+                argv.extend(["-t", _escape_tmux_arg(target_ref, "target")])
         argv.extend(["--", text])
-        return self._runner(argv)
+        return self._run(argv, server_only=server_only)
+
+    def probe_server_pid(self) -> TmuxServerProbe:
+        """Observe whether this socket answers, even if the server has no sessions."""
+        result = self.display_message("#{pid}", server_only=True)
+        if result.timed_out:
+            return TmuxServerProbe("timeout", None, result)
+        if result.returncode != 0:
+            return TmuxServerProbe("absent", None, result)
+        raw = result.stdout.strip()
+        pid = int(raw) if raw.isdigit() and len(raw) <= 10 else 0
+        return TmuxServerProbe("alive", pid if 0 < pid <= 2**31 - 1 else None, result)
+
+
+@dataclass(frozen=True)
+class TmuxServerProbe:
+    """Server answer, absence, or timeout; an invalid PID is never published."""
+
+    status: Literal["alive", "absent", "timeout"]
+    pid: int | None
+    result: ProcessResult
+
+
+def probe_server_pid(
+    target: TmuxTarget, *, runner: RunnerFn | None = None, tmux_bin: str = "tmux",
+    timeout: float = 2.0, env: Mapping[str, str] | None = None,
+) -> TmuxServerProbe:
+    """Probe the addressed server without using the ambient tmux client or pane."""
+    return TmuxClient(target, runner=runner, tmux_bin=tmux_bin, timeout=timeout, env=env).probe_server_pid()

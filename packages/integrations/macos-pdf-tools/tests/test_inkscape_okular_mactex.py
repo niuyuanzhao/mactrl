@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from io import BytesIO
 import json
 import math
 import os
@@ -10,12 +11,13 @@ import plistlib
 
 from lxml import etree
 import pytest
+from pypdf import PdfWriter
 
 import mpcore
 from mpcore.paths import stable_path
 from mpcore.process import ProcessResult
 from mpcli.installers import mactex
-from macos_pdf_tools import inkscape_install, okular
+from macos_pdf_tools import _paths, inkscape_install, okular
 from mpcore.paths import in_versioned_interpreter
 from macos_pdf_tools.inkscape import find_redundant_clips, fold_svg_safe, risky_features
 
@@ -240,7 +242,16 @@ def _gs(tmp_path) -> str:
     return str(gs)
 
 
-def test_postscript_jobs_are_converted_and_options_forwarded(tmp_path):
+@pytest.fixture
+def valid_pdf():
+    writer = PdfWriter()
+    writer.add_blank_page(width=72, height=72)
+    output = BytesIO()
+    writer.write(output)
+    return output.getvalue()
+
+
+def test_postscript_jobs_are_converted_and_options_forwarded(tmp_path, valid_pdf):
     job = tmp_path / "job.ps"
     job.write_bytes(b"%!PS-Adobe-3.0\n")
     calls = []
@@ -248,7 +259,7 @@ def test_postscript_jobs_are_converted_and_options_forwarded(tmp_path):
     def run(argv, *, quiet):
         calls.append((list(argv), quiet))
         if argv[0].endswith("gs"):
-            Path(next(a for a in argv if a.startswith("-sOutputFile=")).split("=", 1)[1]).write_bytes(b"%PDF-1.7")
+            Path(next(a for a in argv if a.startswith("-sOutputFile=")).split("=", 1)[1]).write_bytes(valid_pdf)
         return 0
 
     code = okular.lpr_shim(["-P", "q", "-#", "2", "-r", str(job)], ghostscript=_gs(tmp_path), run=run,
@@ -281,7 +292,27 @@ def test_conversion_failure_or_missing_ghostscript_submits_nothing(tmp_path):
     assert job.exists()
 
 
-def test_signal_killed_lpr_maps_to_shell_status_and_cleans_up(tmp_path):
+@pytest.mark.parametrize("invalid_pdf", [b"%PDF-1.4\n", b"%PDF-1.4\nstartxref\n9\n%%EOF\n"])
+def test_truncated_converted_pdf_is_not_submitted(tmp_path, invalid_pdf):
+    job = tmp_path / "job.ps"
+    original = b"%!PS-Adobe-3.0\n"
+    job.write_bytes(original)
+    gs = _gs(tmp_path)
+    staged = []
+
+    def run(argv, *, quiet):
+        assert argv[0] == gs and quiet, "CUPS must not receive the truncated output"
+        out = Path(next(a.split("=", 1)[1] for a in argv if a.startswith("-sOutputFile=")))
+        out.write_bytes(invalid_pdf)
+        staged.append(out)
+        return 0  # A successful Ghostscript exit alone must not allow submission.
+
+    assert okular.lpr_shim(["-r", str(job)], ghostscript=gs, run=run) == 70
+    assert staged and not staged[0].exists()
+    assert job.read_bytes() == original
+
+
+def test_signal_killed_lpr_maps_to_shell_status_and_cleans_up(tmp_path, valid_pdf):
     job = tmp_path / "job.ps"
     job.write_bytes(b"%!PS\n")
     staged = []
@@ -289,7 +320,7 @@ def test_signal_killed_lpr_maps_to_shell_status_and_cleans_up(tmp_path):
     def run(argv, *, quiet):
         if quiet:
             out = Path(next(a for a in argv if a.startswith("-sOutputFile=")).split("=", 1)[1])
-            out.write_bytes(b"%PDF-1.7")
+            out.write_bytes(valid_pdf)
             staged.append(out)
             return 0
         return -15
@@ -728,12 +759,10 @@ def test_uv_python_path_stabilization_and_site_packages_omission(tmp_path, monke
     assert in_versioned_interpreter(tmp_path / "src") is False
 
     monkeypatch.setattr(mpcore, "__file__", str(uv_core_file))
-    for mod, pkg_file in ((okular, uv_pkg_file), (inkscape_install, uv_ink_file)):
-        monkeypatch.setattr(mod, "__file__", str(pkg_file))
-        assert mod._standalone_import_roots() == []
+    for pkg_file in (uv_pkg_file, uv_ink_file):
+        assert _paths._standalone_import_roots_for(pkg_file) == []
 
-    # Okular shim omits PYTHONPATH when _standalone_import_roots() is empty.
-    shim = okular._shim_script(str(stable_bin), []).decode("utf-8")
+    shim = okular._shim_script(str(stable_bin), _paths._standalone_import_roots_for(uv_pkg_file)).decode("utf-8")
     assert "PYTHONPATH=" not in shim
     assert f"exec '{stable_bin}' -P -B -m macos_pdf_tools.okular" in shim
 

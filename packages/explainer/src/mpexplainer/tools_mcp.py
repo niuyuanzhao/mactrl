@@ -24,6 +24,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, ConfigDict, Field
 
+from mpcore.fs import load_json_object
 from mpexplainer.runtime import _validate_workspace_read_path
 from mpexplainer.settings import LeanSettings
 
@@ -218,19 +219,34 @@ class ExplainTools:
         if path is None:
             return []
         try:
-            raw = json.loads(Path(path).read_text(encoding="utf-8"))
+            st = Path(path).stat()
+            stamp = (st.st_mtime_ns, st.st_size, st.st_ino)
+            cached = getattr(self, "_history_cache", None)
+            if cached is not None and cached[0] == stamp:
+                return cached[1]
+            raw = load_json_object(Path(path), missing=None, on_invalid="raise")
         except FileNotFoundError:
             return []
         except (OSError, ValueError) as exc:
             raise ValueError(f"Explain history is unreadable: {type(exc).__name__}") from None
+        if raw is None:
+            return []
         eid = self._config.eid
-        excluded = set((raw.get("excluded_turns") or {}).get(eid) or ())
-        deleted = set((raw.get("deleted_turns") or {}).get(eid) or ())
-        events = [ev for ev in (raw.get("sessions") or {}).get(eid) or [] if isinstance(ev, dict)]
-        return [
-            ev for ev in events
-            if str(ev.get("turn_id") or "") not in excluded and str(ev.get("turn_id") or "") not in deleted
+        hidden: set[str] = set()
+        for field in ("excluded_turns", "deleted_turns"):
+            table = raw.get(field)
+            if table is not None and not isinstance(table, dict):
+                raise ValueError(f"Explain history is unreadable: malformed {field}")
+            entries = (table or {}).get(eid)
+            if entries is not None and not isinstance(entries, list):
+                raise ValueError(f"Explain history is unreadable: malformed {field}")
+            hidden.update(entries or ())
+        filtered = [
+            ev for ev in (raw.get("sessions") or {}).get(eid) or []
+            if isinstance(ev, dict) and str(ev.get("turn_id") or "") not in hidden
         ]
+        self._history_cache = (stamp, filtered)
+        return filtered
 
     def read_explain_history(self, offset: int | None = None, limit: int = 20, query: str = "",
                              around_event_id: str = "") -> dict[str, Any]:

@@ -57,13 +57,19 @@ public final class VoiceCopilotCoordinator {
         VoiceEndpointURL.resolve(from: endpointURLString) != nil
     }
 
+    private enum FollowUpState: Equatable {
+        case none
+        case awaitingDrain
+        case open(deadline: Date)
+    }
+
     @ObservationIgnored private let preferences: any VoiceKeyValueStore
     @ObservationIgnored private let sleep: VoiceSleep
     @ObservationIgnored private let now: @MainActor () -> Date
-    @ObservationIgnored private var followUpCountdownTask: Task<Void, Never>?
-    @ObservationIgnored private var followUpExpiryTask: Task<Void, Never>?
-    /// Each "open the follow-up window after playback drains" request takes a token; user actions retire it.
-    @ObservationIgnored private var followUpArmToken: UInt64 = 0
+    @ObservationIgnored private var followUpState: FollowUpState = .none
+    @ObservationIgnored private var followUpTask: Task<Void, Never>?
+    /// Monotonic generation fencing both drain waiters and the active deadline task.
+    @ObservationIgnored private var followUpGeneration: UInt64 = 0
     @ObservationIgnored private var nowPlayingRefreshTask: Task<Void, Never>?
     /// Explicit capture intent independent of `AudioSessionManager`'s async engine-queue publish latency.
     @ObservationIgnored private var micCaptureWanted = false
@@ -97,7 +103,10 @@ public final class VoiceCopilotCoordinator {
         #if os(iOS)
         remoteControl.install { [weak self] intent in self?.handleRemoteIntent(intent) }
         #endif
-        startNowPlayingRefreshLoop()
+        nowPlayingRefreshTask = scheduleOnMainActor(every: .seconds(Self.nowPlayingRefreshSeconds), sleep: sleep) { [weak self] in
+            self?.refreshNowPlaying()
+            return self != nil
+        }
     }
 
     // MARK: - Connection
@@ -200,15 +209,6 @@ public final class VoiceCopilotCoordinator {
         refreshNowPlaying()
     }
 
-    /// Lock-screen or accessory Pause: close the mic or stop the announcement, never open the mic.
-    public func handleRemotePause() {
-        if micCaptureWanted || audio.isMicCapturing {
-            stopMic()
-        } else if isServerSpeaking || audio.isPlayingRemoteAudio {
-            triggerBargeIn(andStartMic: false)
-        }
-    }
-
     /// Map a media-key intent to the matching action and log it.
     public func handleRemoteIntent(_ intent: RemoteCommandIntent) {
         appendEvent(VoiceEvent(kind: "remote", message: intent.logText))
@@ -216,7 +216,12 @@ public final class VoiceCopilotCoordinator {
         switch intent {
         case .toggleMic: toggleMic()
         case .startMic: if !micCaptureWanted && !audio.isMicCapturing { startMic() }
-        case .pause: handleRemotePause()
+        case .pause:
+            if micCaptureWanted || audio.isMicCapturing {
+                stopMic()
+            } else if isServerSpeaking || audio.isPlayingRemoteAudio {
+                triggerBargeIn(andStartMic: false)
+            }
         case .bargeIn: triggerBargeIn(andStartMic: false)
         }
     }
@@ -253,23 +258,28 @@ public final class VoiceCopilotCoordinator {
 
     // MARK: - Drafts and alerts
 
-    /// Explicit human confirmation of the server read-back draft.
-    public func commitPendingDraft() {
-        guard let draft = pendingDraft else { return }
-        guard draft.canCommit else {
-            lastBannerMessage = VoiceL10n.string("This draft has no server read-back text and cannot be confirmed; ask the copilot to read it back again.")
-            return
-        }
-        socket.send(.commitDraft(id: draft.id))
-        appendEvent(VoiceEvent(kind: "commit_draft", sessionId: draft.sessionId, message: VoiceL10n.string("Confirmed: %@ (%@)", draft.actionTitle, draft.sessionName)))
-        pendingDraft = nil
-        refreshNowPlaying()
-    }
+    public enum DraftResolution { case commit, cancel }
 
-    public func cancelPendingDraft() {
+    /// Resolve a pending draft; confirmation requires the server's read-back text.
+    public func resolvePendingDraft(_ resolution: DraftResolution) {
         guard let draft = pendingDraft else { return }
-        socket.send(.cancelDraft(id: draft.id))
-        appendEvent(VoiceEvent(kind: "cancel_draft", sessionId: draft.sessionId, message: VoiceL10n.string("Cancelled: %@ (%@)", draft.actionTitle, draft.sessionName)))
+        let kind: String
+        let message: String
+        switch resolution {
+        case .commit:
+            guard draft.canCommit else {
+                lastBannerMessage = VoiceL10n.string("This draft has no server read-back text and cannot be confirmed; ask the copilot to read it back again.")
+                return
+            }
+            socket.send(.commitDraft(id: draft.id))
+            kind = "commit_draft"
+            message = VoiceL10n.string("Confirmed: %@ (%@)", draft.actionTitle, draft.sessionName)
+        case .cancel:
+            socket.send(.cancelDraft(id: draft.id))
+            kind = "cancel_draft"
+            message = VoiceL10n.string("Cancelled: %@ (%@)", draft.actionTitle, draft.sessionName)
+        }
+        appendEvent(VoiceEvent(kind: kind, sessionId: draft.sessionId, message: message))
         pendingDraft = nil
         refreshNowPlaying()
     }
@@ -315,12 +325,14 @@ public final class VoiceCopilotCoordinator {
             audio.clearPlayback()
             isServerSpeaking = false
             // Retire only a window still waiting for drain; an open window's own mic_start also yields clear_audio.
-            followUpArmToken &+= 1
+            if followUpState == .awaitingDrain {
+                cancelFollowUpWindow()
+            }
             refreshNowPlaying()
         case let .transcript(speaker, text):
-            transcriptLog.applyFinal(speaker: speaker, text: text)
+            transcriptLog.apply(speaker: speaker, text: text, isFinal: true)
         case let .transcriptDelta(speaker, delta):
-            transcriptLog.applyDelta(speaker: speaker, delta: delta)
+            transcriptLog.apply(speaker: speaker, text: delta, isFinal: false)
         case let .draftChanged(card, reason):
             // Draft frames are broadcast without a client key; the real draft comes from this client's state.
             if let card {
@@ -422,6 +434,7 @@ public final class VoiceCopilotCoordinator {
         }
         socket.onDisconnected = { [weak self] reason in
             guard let self else { return }
+            self.cancelFollowUpWindow()
             self.micStartSentForCurrentConnection = false
             self.isServerSpeaking = false
             self.transcriptLog.sealOpenItems()
@@ -477,10 +490,11 @@ public final class VoiceCopilotCoordinator {
     }
 
     private func armFollowUpAfterPlayback(seconds: Double) {
-        followUpArmToken &+= 1
-        let token = followUpArmToken
+        cancelFollowUpWindow()
+        followUpState = .awaitingDrain
+        let generation = followUpGeneration
         audio.notifyWhenPlaybackDrained { [weak self] in
-            guard let self, self.followUpArmToken == token else { return }
+            guard let self, self.followUpGeneration == generation, self.followUpState == .awaitingDrain else { return }
             self.startFollowUpWindow(seconds: seconds)
         }
     }
@@ -495,26 +509,43 @@ public final class VoiceCopilotCoordinator {
             micStartSentForCurrentConnection = true
             socket.send(.micStart)
         }
-        let totalSeconds = max(2, Int(seconds.rounded()))
-        followUpRemainingSeconds = totalSeconds
-        serverStatusText = VoiceL10n.string("Follow-up window (%llds)...", Int64(totalSeconds))
-        followUpCountdownTask = scheduleOnMainActor(every: .seconds(1), sleep: sleep) { [weak self] in
-            guard let self else { return false }
-            self.followUpRemainingSeconds = max(0, self.followUpRemainingSeconds - 1)
-            return self.followUpRemainingSeconds > 0
-        }
-        followUpExpiryTask = scheduleOnMainActor(every: .milliseconds(Int64(seconds * 1000)), sleep: sleep) { [weak self] in
-            self?.closeFollowUpWindow()
-            return false
+        let durationSeconds = max(0, seconds)
+        let deadline = now().addingTimeInterval(durationSeconds)
+        let generation = followUpGeneration
+        followUpState = .open(deadline: deadline)
+        let displayTotal = max(2, Int(durationSeconds.rounded()))
+        followUpRemainingSeconds = displayTotal
+        serverStatusText = VoiceL10n.string("Follow-up window (%llds)...", Int64(displayTotal))
+        followUpTask = Task { @MainActor [weak self] in
+            var remainingExact = durationSeconds
+            while let self, !Task.isCancelled, self.followUpGeneration == generation,
+                  case let .open(activeDeadline) = self.followUpState {
+                let remaining = min(remainingExact, max(0, activeDeadline.timeIntervalSince(self.now())))
+                if remaining <= 0 { self.cancelFollowUpWindow(expiring: generation); return }
+                let step = min(1.0, remaining)
+                let dur: Duration = step == 1.0 ? .seconds(1) : .milliseconds(max(1, Int64((step * 1000).rounded())))
+                if (try? await self.sleep(dur)) == nil { return }
+                guard !Task.isCancelled, self.followUpGeneration == generation,
+                      case let .open(latestDeadline) = self.followUpState else { return }
+                remainingExact = max(0, remainingExact - step)
+                let after = min(remainingExact, max(0, latestDeadline.timeIntervalSince(self.now())))
+                if after <= 0 { self.cancelFollowUpWindow(expiring: generation); return }
+                self.followUpRemainingSeconds = min(max(0, self.followUpRemainingSeconds - 1), max(1, Int(after.rounded(.up))))
+            }
         }
     }
 
-    /// The follow-up window expired: close the mic unless the user kept talking over a reply.
-    private func closeFollowUpWindow() {
-        followUpCountdownTask?.cancel()
-        followUpCountdownTask = nil
+    private func cancelFollowUpWindow(expiring generation: UInt64? = nil) {
+        if let generation {
+            guard followUpGeneration == generation, case .open = followUpState else { return }
+        }
+        followUpGeneration &+= 1
+        followUpState = .none
+        followUpTask?.cancel()
+        followUpTask = nil
         followUpRemainingSeconds = 0
-        guard (micCaptureWanted || audio.isMicCapturing) && !isServerSpeaking else { return }
+        // Expiry closes the mic unless the user kept talking over a reply.
+        guard generation != nil, (micCaptureWanted || audio.isMicCapturing), !isServerSpeaking else { return }
         micCaptureWanted = false
         micStartSentForCurrentConnection = false
         audio.setMicCaptureEnabled(false)
@@ -523,23 +554,7 @@ public final class VoiceCopilotCoordinator {
         refreshNowPlaying()
     }
 
-    private func cancelFollowUpWindow() {
-        followUpArmToken &+= 1
-        followUpExpiryTask?.cancel()
-        followUpExpiryTask = nil
-        followUpCountdownTask?.cancel()
-        followUpCountdownTask = nil
-        followUpRemainingSeconds = 0
-    }
-
     private func appendEvent(_ event: VoiceEvent) {
         recentEvents.appendBounded(event, capacity: Self.eventLogCapacity)
-    }
-
-    private func startNowPlayingRefreshLoop() {
-        nowPlayingRefreshTask = scheduleOnMainActor(every: .seconds(Self.nowPlayingRefreshSeconds), sleep: sleep) { [weak self] in
-            self?.refreshNowPlaying()
-            return self != nil
-        }
     }
 }

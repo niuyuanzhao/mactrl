@@ -13,7 +13,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.responses import StreamingResponse
-from mpgateway.hygiene import DataDirSweeper, LogTrimRule, MallocTrimMiddleware, PeriodicJob, scrub_secret_assignments
+from mpgateway.hygiene import DataDirSweeper, MallocTrimMiddleware, PeriodicJob
 from mpgateway.telemetry import BoundedTelemetrySink
 
 _QUEUE_KEYS = {"state", "queued", "in_flight", "outstanding", "retained_bytes", "max_items", "max_bytes",
@@ -186,33 +186,18 @@ def test_sweeper_removes_only_stale_matching_regular_files(tmp_path: Path) -> No
     os.utime(other, (now - 10 * 86400, now - 10 * 86400))
     target = tmp_path / "target.txt"
     target.write_text("t")
+    os.utime(target, (now - 10 * 86400, now - 10 * 86400))
     link = tmp_path / "last_stream_failed_link"
     link.symlink_to(target)
     os.utime(link, (now - 10 * 86400, now - 10 * 86400), follow_symlinks=False)
+    directory = tmp_path / "last_stream_failed_dir"
+    directory.mkdir()
+    os.utime(directory, (now - 10 * 86400, now - 10 * 86400))
     sweeper = DataDirSweeper(tmp_path, patterns=("last_stream_failed_*",), max_age_s=7 * 86400, clock=lambda: now)
     result = sweeper.sweep()
     assert result.files == 1 and result.bytes == 10
-    assert not old.exists() and young.exists() and other.exists() and link.is_symlink() and target.exists()
+    assert not old.exists() and young.exists() and other.exists()
+    assert link.is_symlink() and target.read_text() == "t" and directory.is_dir()
     for bad in ("../escape*", "sub/dir*", ".."):
         with pytest.raises(ValueError):
             DataDirSweeper(tmp_path, patterns=(bad,))
-    with pytest.raises(ValueError):
-        DataDirSweeper(tmp_path, log_rules=(LogTrimRule("../outside.jsonl", 10, 1),))
-
-
-def test_log_trim_masks_credentials_keeps_tail_and_skips_unchanged(tmp_path: Path) -> None:
-    log = tmp_path / ".yolonot" / "decisions.jsonl"
-    log.parent.mkdir()
-    lines = [f'{{"n":{i},"command":"echo ok"}}\n'.encode() for i in range(20)]
-    lines.append(b'{"command":"export SSHPW=\'hunter22\' && run"}\n')
-    log.write_bytes(b"".join(lines))
-    sweeper = DataDirSweeper(tmp_path, log_rules=(LogTrimRule(".yolonot/decisions.jsonl", max_bytes=100, keep_lines=5),))
-    result = sweeper.sweep()
-    kept = log.read_bytes().splitlines()
-    assert result.files == 1 and len(kept) == 5 and b"hunter22" not in log.read_bytes()
-    assert b"SSHPW='***'" in kept[-1]
-    before = log.stat().st_mtime_ns
-    time.sleep(0.01)
-    assert sweeper.sweep().files == 0 and log.stat().st_mtime_ns == before
-    assert scrub_secret_assignments(b'{"password": "kept-json"}') == b'{"password": "kept-json"}'
-    assert scrub_secret_assignments(b"API_KEY=abcdef") == b"API_KEY=***"

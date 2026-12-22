@@ -207,51 +207,26 @@ class RoutesFile:
             return None, MSG.message("routes.names_missing_block")
         return list(routes), ""
 
-    def set_candidates(self, route: str, cands: Sequence[Mapping[str, Any]]) -> tuple[bool, str]:
-        """Replace one route's candidate list in place; return `(ok, detail)` and never write an invalid file.
-
-        Only the target route's candidate lines change: comments, quoting and every other line keep
-        their exact bytes, and the result must parse to the original document with only that route
-        replaced before the gateway validator and the digest-guarded in-place write run.
-        """
-        if self._path is None:
-            return False, "routes file is not configured"
-        return self._rewrite_route(read_locked(self._path), route, cands)
-
-    def set_enabled(self, route: str, matches: Callable[[str], bool], enabled: bool) -> tuple[bool, str, int]:
-        """Turn the route's candidates whose upstream `matches` off (`enabled: false`) or back on, in place.
-
-        A surgical line edit: turning off inserts one `enabled: false` line at the end of each matching
-        candidate (or rewrites its existing `enabled:` line), turning on removes that line. No other
-        byte of the file moves; the result must parse to the original document with only those
-        `enabled` keys changed before the gateway validator and the digest-guarded write run.
-        Returns `(ok, detail, matched_count)`.
-        """
+    def _apply_checked_edit(
+        self,
+        route: str,
+        edit: Callable[[str], tuple[str, int, Callable[[str, str], str | None]]],
+    ) -> tuple[bool, str, int]:
         if self._path is None:
             return False, "routes file is not configured", 0
         raw = read_locked(self._path)
         text = raw.decode("utf-8")
         try:
-            rendered, matched = toggle_enabled_lines(text, route, matches, enabled)
+            rendered, count, check_delta = edit(text)
         except KeyError:
             return False, MSG.message("routes.unknown_route", route=route), 0
         except RouteEditRefused as exc:
             return False, str(exc), 0
-        if not matched:
-            return False, "candidate is not in this route", 0
         if rendered == text:
-            return True, "", matched
-        try:
-            old, new = yaml.safe_load(text), yaml.safe_load(rendered)
-        except yaml.YAMLError as exc:
-            return False, MSG.message("routes.render_unparsable", exc=exc)[:200], 0
-        for item in old["routes"][route]:
-            if isinstance(item, dict) and isinstance(item.get("upstream"), str) and matches(item["upstream"]):
-                item.pop("enabled", None)
-                if not enabled:
-                    item["enabled"] = False
-        if new != old:
-            return False, f"the edit of {route} would change routes.yaml beyond the enabled flag; nothing written", 0
+            return True, "", count
+        drift = check_delta(text, rendered)
+        if drift:
+            return False, drift, 0
         data = rendered.encode("utf-8")
         try:
             self._validate(data)
@@ -263,40 +238,47 @@ class RoutesFile:
             return False, "routes.yaml changed while it was being edited; nothing written", 0
         except ReadbackRestored as exc:
             return False, str(exc), 0
-        return True, "", matched
+        return True, "", count
 
-    def _rewrite_route(self, raw: bytes, route: str, cands: Sequence[Mapping[str, Any]]) -> tuple[bool, str]:
-        assert self._path is not None
-        text = raw.decode("utf-8")
-        try:
-            rendered = replace_route_candidates(text, route, cands)
-        except KeyError:
-            return False, MSG.message("routes.unknown_route", route=route)
-        except RouteEditRefused as exc:
-            return False, str(exc)
-        try:
-            doc = yaml.safe_load(rendered)
-        except yaml.YAMLError as exc:
-            return False, MSG.message("routes.render_unparsable", exc=exc)[:200]
-        if not (isinstance(doc, dict) and doc.get("routes")):
-            return False, MSG.message("routes.render_empty")
-        if route not in doc["routes"] or not doc["routes"][route]:
-            return False, MSG.message("routes.render_no_candidates", route=route)
-        drift = _outside_edit_drift(text, rendered, route, cands)
-        if drift:
-            return False, drift
-        data = rendered.encode("utf-8")
-        try:
-            self._validate(data)
-        except PolicyInvalid as exc:
-            return False, f"the gateway rejects the generated routes document: {exc}"[:300]
-        try:
-            write_inplace_verified(self._path, data, raw, "policy.readback_restored")
-        except StaleDocument:
-            return False, "routes.yaml changed while it was being edited; nothing written"
-        except ReadbackRestored as exc:
-            return False, str(exc)
-        return True, ""
+    def set_candidates(self, route: str, cands: Sequence[Mapping[str, Any]]) -> tuple[bool, str]:
+        """Replace one route's candidate list in place; return `(ok, detail)` and never write an invalid file."""
+        def _check(text: str, rendered: str) -> str | None:
+            try:
+                doc = yaml.safe_load(rendered)
+            except yaml.YAMLError as exc:
+                return MSG.message("routes.render_unparsable", exc=exc)[:200]
+            if not (isinstance(doc, dict) and doc.get("routes")):
+                return MSG.message("routes.render_empty")
+            if route not in doc["routes"] or not doc["routes"][route]:
+                return MSG.message("routes.render_no_candidates", route=route)
+            return _outside_edit_drift(text, rendered, route, cands)
+
+        ok, detail, _ = self._apply_checked_edit(route, lambda t: (replace_route_candidates(t, route, cands), 1, _check))
+        return ok, detail
+
+    def set_enabled(self, route: str, matches: Callable[[str], bool], enabled: bool) -> tuple[bool, str, int]:
+        """Toggle ``enabled: false`` on matching candidates in place; return ``(ok, detail, matched_count)``."""
+        def _check(orig_text: str, new_text: str) -> str | None:
+            try:
+                old, new = yaml.safe_load(orig_text), yaml.safe_load(new_text)
+            except yaml.YAMLError as exc:
+                return MSG.message("routes.render_unparsable", exc=exc)[:200]
+            for item in old["routes"][route]:
+                if isinstance(item, dict) and isinstance(item.get("upstream"), str) and matches(item["upstream"]):
+                    item.pop("enabled", None)
+                    if not enabled:
+                        item["enabled"] = False
+            if new != old:
+                return f"the edit of {route} would change routes.yaml beyond the enabled flag; nothing written"
+            return None
+
+        def _edit(text: str) -> tuple[str, int, Callable[[str, str], str | None]]:
+            rendered, matched = toggle_enabled_lines(text, route, matches, enabled)
+            if not matched:
+                raise RouteEditRefused("candidate is not in this route")
+            return rendered, matched, _check
+
+        return self._apply_checked_edit(route, _edit)
 
 
 class RouteEditRefused(RuntimeError):

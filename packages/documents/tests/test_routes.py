@@ -70,6 +70,9 @@ def test_view_and_raw_isolation_headers_helper_and_confinement(tmp_path: Path) -
         assert csp.startswith(RAW_SANDBOX_CSP + "; frame-ancestors 'self' http://127.0.0.1:8850 https://127.0.0.1:8850")
         assert "allow-same-origin" not in csp and entry.headers["Cache-Control"] == "no-store"
         assert b"<script>window.__helper=1;</script></head>" in entry.body
+        head = await http.fetch(base + data["url"], method="HEAD", raise_error=False)
+        assert (head.code, head.body, head.headers["Content-Length"]) == (200, b"", str(len(entry.body)))
+        assert head.headers["Content-Security-Policy"] == csp
         token = data["url"].split("/")[3]
         css = await http.fetch(f"{base}/api/raw/{token}/page_files/style.css", raise_error=False)
         assert css.code == 200 and css.headers["Access-Control-Allow-Origin"] == "null"
@@ -215,6 +218,7 @@ def test_export_zip_legacy_entry_rules_and_one_time_download(tmp_path: Path) -> 
         assert resp.code == 200 and data["ok"] is True and data["url"].startswith("/api/export/get?t=")
         got = await http.fetch(base + data["url"], headers=FETCH, raise_error=False)
         assert got.code == 200 and got.headers["Content-Type"] == "application/zip"
+        assert got.headers["Content-Length"] == str(len(got.body))
         assert "filename*=UTF-8''%E8%AE%BA%E6%96%87%20%E8%AF%91%E6%96%87.zip" in got.headers["Content-Disposition"]
         with zipfile.ZipFile(io.BytesIO(got.body)) as archive:
             assert sorted(archive.namelist()) == ["assets/fig.png", "paper.md"]
@@ -339,6 +343,11 @@ def test_icloud_hook_gate_and_materialization(tmp_path: Path) -> None:
         data = json.loads(resp.body)
         assert resp.code == 200 and data["hookSpecificOutput"]["additionalContext"] == "注意：自动从 iCloud 拉取 `notes.md` 失败：offline"
         assert fetcher.seen == [str(target)]
+        get = await http.fetch(base + "/api/icloud/hook", raise_error=False)
+        assert get.code == 405
+        oversized = await http.fetch(base + "/api/icloud/hook", method="POST", body=b" " * (256 * 1024 + 1),
+                                     raise_error=False)
+        assert oversized.code == 413
         for header in ({"Origin": "https://evil.example"}, {"Sec-Fetch-Site": "cross-site"},
                        {"X-Forwarded-For": "1.2.3.4"}, {"Tailscale-User-Login": "someone"}):
             gated = await http.fetch(base + "/api/icloud/hook", method="POST", body=b"{}", headers=header,

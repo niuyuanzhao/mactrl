@@ -54,7 +54,7 @@ def test_list_keychain_slot_and_unauthorized_adc_slot_without_authenticating(tmp
                        OFFLINE_CLI, slot=1)
     write_registry(registry, (keychain, unauthorized_slot(tmp_path, 2)), "slot-2", "legacy")
     data = load_registry(registry)
-    assert data.account_ids() == ("legacy", "slot-2")
+    assert tuple(account.account_id for account in data.accounts) == ("legacy", "slot-2")
     assert data.default_account == "slot-2" and data.legacy_account == "legacy"
     capsys.readouterr()
     expected = {"slots": [{"slot": 1, "auth": "oauth2", "connected": True},

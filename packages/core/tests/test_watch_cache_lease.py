@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from mpcore.cache import ArtifactCache, CoalescedWriter, KeyedQueue, ObservedSource, WorkPool
+from mpcore.cache import ArtifactCache, CoalescedWriter, ObservedSource, WorkPool
 from mpcore.lease import ExclusiveLease, LeaseGrant, LeaseRejectedError
 from mpcore.watch import SseEvent, SseFramer, SseParser, WatchHub
 
@@ -759,138 +759,101 @@ def test_coalesced_writer_max_wait_and_retry_after_failure():
         retry_writer.close(timeout=1.0)
 
 
-# --- KeyedQueue ---
+@pytest.mark.parametrize("strict", [False, True])
+def test_coalesced_writer_inline_failure_and_retry(strict: bool):
+    written = []
+    attempts = 0
+
+    def flush(version, snapshot):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise PermissionError("private path")
+        written.append((version, snapshot))
+
+    writer = CoalescedWriter(flush, snapshot=lambda: {"lazy": True})
+    try:
+        if strict:
+            with pytest.raises(PermissionError, match="private path"):
+                writer.mark_dirty(1, strict=True)
+        else:
+            writer.mark_dirty(1)
+        assert writer.last_error == writer.stats()["last_error"] == "PermissionError"
+        assert not writer.stats()["running"] and not writer.wait_for(1, timeout=0)
+        assert writer.drain() and written == [(1, {"lazy": True})]
+        assert writer.last_error is None
+        writer.mark_dirty(2, {"explicit": True})
+        assert written[-1] == (2, {"explicit": True})
+    finally:
+        writer.close()
 
 
-def test_keyed_queue_serializes_same_key_parallelizes_others_and_isolates_errors():
-    async def run() -> None:
-        q = KeyedQueue()
-        events: list[str] = []
-        a_started = asyncio.Event()
-        b_started = asyncio.Event()
+def test_coalesced_writer_stop_timeout_keeps_single_worker_and_can_restart():
+    entered = threading.Event()
+    release = threading.Event()
+    threads = []
+    written = []
+    owner = threading.current_thread()
 
-        async def a1() -> str:
-            events.append("a1:start")
-            a_started.set()
-            await asyncio.sleep(0.05)
-            events.append("a1:end")
-            return "a1"
+    def flush(version, snapshot):
+        threads.append(threading.current_thread())
+        if version == 2:
+            entered.set()
+            assert release.wait(3.0)
+        written.append((version, snapshot))
 
-        async def a2() -> str:
-            events.append("a2:start")
-            events.append("a2:end")
-            return "a2"
-
-        async def b1() -> str:
-            await a_started.wait()
-            events.append("b1:start")
-            b_started.set()
-            events.append("b1:end")
-            return "b1"
-
-        f_a1 = q.enqueue("doc-a", a1)
-        f_a2 = q.enqueue("doc-a", a2)
-        f_b1 = q.enqueue("doc-b", b1)
-
-        await b_started.wait()
-        # b1 ran while a1 was still sleeping; a2 did not start before a1 ended.
-        assert await f_b1 == "b1"
-        assert await f_a1 == "a1"
-        assert await f_a2 == "a2"
-        assert events.index("a1:end") < events.index("a2:start")
-        assert events.index("b1:start") < events.index("a1:end")
-
-        # Error in item 1 must propagate without poisoning item 2 on the same key.
-        async def fail() -> None:
-            raise ValueError("boom")
-
-        async def recover() -> str:
-            return "ok"
-
-        f_err = q.enqueue("doc-c", fail)
-        f_ok = q.enqueue("doc-c", recover)
-        with pytest.raises(ValueError, match="boom"):
-            await f_err
-        assert await f_ok == "ok"
-
-        await q.drain()
-        # Drain waits even when another key has pending work.
-        done = False
-
-        async def tail() -> None:
-            nonlocal done
-            await asyncio.sleep(0.02)
-            done = True
-
-        q.enqueue("doc-d", tail)
-        await q.drain()
-        assert done is True
-
-    asyncio.run(run())
+    writer = CoalescedWriter(flush, snapshot=lambda: dict(writer.stats()), debounce_seconds=0.01)
+    try:
+        writer.mark_dirty(1)
+        assert threads == [owner] and written[0][1]["latest_version"] == 1
+        assert writer.start()
+        writer.mark_dirty(2)
+        assert entered.wait(2.0)
+        assert not writer.stop(timeout=0)
+        assert not writer.start()
+        writer.mark_dirty(3)
+        assert len(threads) == 2
+        release.set()
+        assert writer.stop(timeout=2.0)
+        assert [version for version, _ in written] == [1, 2, 3]
+        assert threads[1] is threads[2] and not threads[1].is_alive()
+        writer.mark_dirty(4)
+        assert threads[-1] is owner
+        assert writer.start()
+        writer.mark_dirty(5)
+        assert writer.stop(timeout=2.0)
+        assert written[-1][0] == 5 and threads[-1] not in (owner, threads[1])
+    finally:
+        release.set()
+        writer.close(timeout=3.0)
+    assert not writer.start()
+    with pytest.raises(RuntimeError, match="closed"):
+        writer.mark_dirty(6)
 
 
-def test_keyed_queue_eager_reentrancy_self_drain_guard_and_close():
-    async def run() -> None:
-        loop = asyncio.get_running_loop()
-        loop.set_task_factory(asyncio.eager_task_factory)
+def test_coalesced_writer_stop_reports_failed_final_write_and_retries_after_restart():
+    written = []
+    blocked = True
 
-        q = KeyedQueue()
-        order: list[str] = []
-        inner_future: list[asyncio.Future[str]] = []
+    def flush(version, snapshot):
+        if blocked:
+            raise OSError("cannot write snapshot")
+        written.append((version, snapshot))
 
-        async def first() -> str:
-            order.append("first:start")
-            # Re-entrant enqueue on the same key under eager_task_factory must queue strictly after first.
-            inner_future.append(q.enqueue("k", second))
-            await asyncio.sleep(0.01)
-            order.append("first:end")
-            return "first"
-
-        async def second() -> str:
-            order.append("second:start")
-            order.append("second:end")
-            return "second"
-
-        f1 = q.enqueue("k", first)
-        assert await f1 == "first"
-        assert len(inner_future) == 1
-        assert await inner_future[0] == "second"
-        assert order == ["first:start", "first:end", "second:start", "second:end"]
-
-        # Calling drain() from inside a running task on the same lane must raise RuntimeError instead of deadlocking.
-        async def bad_drain_same() -> None:
-            await q.drain("self-key")
-
-        async def bad_drain_all() -> None:
-            await q.drain()
-
-        with pytest.raises(RuntimeError, match="cannot drain KeyedQueue from inside its own lane"):
-            await q.enqueue("self-key", bad_drain_same)
-        with pytest.raises(RuntimeError, match="cannot drain KeyedQueue from inside its own lane"):
-            await q.enqueue("any-key", bad_drain_all)
-
-        # close() cancels running and queued items cleanly and rejects further enqueues.
-        started = asyncio.Event()
-        never_finish = asyncio.Event()
-
-        async def blocked() -> str:
-            started.set()
-            await never_finish.wait()
-            return "never"
-
-        async def queued_item() -> str:
-            return "queued"
-
-        f_run = q.enqueue("close-key", blocked)
-        f_queued = q.enqueue("close-key", queued_item)
-        await started.wait()
-        await q.close()
-        assert f_run.cancelled()
-        assert f_queued.cancelled()
-        with pytest.raises(RuntimeError, match="closed"):
-            q.enqueue("close-key", queued_item)
-
-    asyncio.run(run())
+    writer = CoalescedWriter(flush, snapshot=lambda: {"latest": True}, debounce_seconds=60)
+    try:
+        assert writer.start()
+        writer.mark_dirty(1)
+        assert not writer.stop(timeout=2.0)
+        assert writer.last_error == "OSError" and not writer.stats()["running"]
+        blocked = False
+        assert writer.start()
+        assert writer.stop(timeout=2.0)
+        assert written == [(1, {"latest": True})]
+    finally:
+        blocked = False
+        writer.drain()
+        writer.close()
 
 
 # --- ExclusiveLease ---

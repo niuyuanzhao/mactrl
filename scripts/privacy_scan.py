@@ -110,19 +110,13 @@ def _is_cjk_allowed(rel_posix: str) -> bool:
     return any(seg in padded for seg in _CJK_ALLOWED_SEGMENTS)
 
 
-def _compile_custom_identifier_patterns(identifiers: Sequence[str] = ()) -> tuple[re.Pattern[str], ...]:
-    raw = [tok.strip() for tok in identifiers if tok and tok.strip()]
-    if not raw:
-        return ()
-    return tuple(re.compile(re.escape(tok), re.IGNORECASE) for tok in raw)
+def _compile_custom_patterns(identifiers: Sequence[str]) -> tuple[re.Pattern[str], ...]:
+    return tuple(re.compile(re.escape(tok.strip()), re.IGNORECASE) for tok in identifiers if tok and tok.strip())
 
 
 def scan_file(
-    path: Path,
-    *,
-    root: Path,
-    check_cjk: bool = True,
-    forbid_identifiers: Sequence[str] = (),
+    path: Path, *, root: Path, check_cjk: bool = True, forbid_identifiers: Sequence[str] = (),
+    _compiled_custom: Sequence[re.Pattern[str]] | None = None,
 ) -> list[Finding]:
     """Scan one text file for PII, secrets, placeholder leaks, disallowed CJK, and custom identifiers."""
     if path.suffix.lower() in _BINARY_SUFFIXES:
@@ -133,52 +127,51 @@ def scan_file(
         return []
     if b"\x00" in raw[:4096]:
         return []
-    text = raw.decode("utf-8", errors="replace")
     rel = path.relative_to(root).as_posix()
     findings: list[Finding] = []
     allow_cjk = (not check_cjk) or _is_cjk_allowed(rel) or _is_cjk_allowed(path.as_posix())
-    custom_patterns = _compile_custom_identifier_patterns(forbid_identifiers)
-    for lineno, line in enumerate(text.splitlines(), 1):
+    custom_patterns = _compile_custom_patterns(forbid_identifiers) if _compiled_custom is None else _compiled_custom
+    for lineno, line in enumerate(raw.decode("utf-8", errors="replace").splitlines(), 1):
+        excerpt = line.strip()[:120]
         for rule_name, pattern in _SECRET_AND_PII_RULES:
             if pattern.search(line):
-                findings.append(Finding(path=rel, lineno=lineno, rule=rule_name, excerpt=line.strip()[:120]))
+                findings.append(Finding(rel, lineno, rule_name, excerpt))
         for custom in custom_patterns:
             if custom.search(line):
-                findings.append(Finding(path=rel, lineno=lineno, rule="personal_identifier", excerpt=line.strip()[:120]))
+                findings.append(Finding(rel, lineno, "personal_identifier", excerpt))
         if not allow_cjk and _CJK_RE.search(line):
-            findings.append(Finding(path=rel, lineno=lineno, rule="unexpected_cjk", excerpt=line.strip()[:120]))
+            findings.append(Finding(rel, lineno, "unexpected_cjk", excerpt))
     return findings
 
 
 def _iter_target_files(root: Path, *, ignore_paths: Iterable[str] = ()) -> Iterable[Path]:
     ignored = {p.strip("/") for p in ignore_paths if p.strip("/")}
-    for entry in sorted(root.rglob("*")):
-        if not entry.is_file() or entry.is_symlink():
-            continue
-        rel_parts = entry.relative_to(root).parts
-        if any(part in _SKIP_DIRS for part in rel_parts):
-            continue
-        rel_posix = entry.relative_to(root).as_posix()
-        if any(rel_posix == ig or rel_posix.startswith(ig + "/") for ig in ignored):
-            continue
-        yield entry
+    is_ignored = lambda rel: any(rel == ig or rel.startswith(ig + "/") for ig in ignored)  # noqa: E731
+    for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+        current = Path(dirpath)
+        rel_dir = current.relative_to(root)
+        prefix = "" if rel_dir == Path(".") else f"{rel_dir.as_posix()}/"
+        dirnames[:] = [
+            name for name in sorted(dirnames)
+            if name not in _SKIP_DIRS and not (current / name).is_symlink() and not is_ignored(prefix + name)
+        ]
+        for name in sorted(filenames):
+            entry = current / name
+            if not entry.is_symlink() and entry.is_file() and not is_ignored(prefix + name):
+                yield entry
 
 
 def scan_tree(
-    root: Path,
-    *,
-    check_cjk: bool = True,
-    ignore_paths: Sequence[str] = (),
-    forbid_identifiers: Sequence[str] = (),
+    root: Path, *, check_cjk: bool = True, ignore_paths: Sequence[str] = (), forbid_identifiers: Sequence[str] = (),
 ) -> list[Finding]:
     """Recursively scan ``root`` and return all privacy/secret findings."""
     resolved = root.resolve()
-    findings: list[Finding] = []
-    for path in _iter_target_files(resolved, ignore_paths=ignore_paths):
-        findings.extend(
-            scan_file(path, root=resolved, check_cjk=check_cjk, forbid_identifiers=forbid_identifiers)
-        )
-    return findings
+    compiled = _compile_custom_patterns(forbid_identifiers)
+    return [
+        finding
+        for path in _iter_target_files(resolved, ignore_paths=ignore_paths)
+        for finding in scan_file(path, root=resolved, check_cjk=check_cjk, _compiled_custom=compiled)
+    ]
 
 
 def main(argv: Sequence[str] | None = None) -> int:

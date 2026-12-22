@@ -6,11 +6,7 @@
 import { createMarkdownHooks } from '../preview/doc-view.js';
 import { READING_ANCHOR } from '../preview/reading-geometry.js';
 import { createPdfCanvasRenderer } from '../translate/pipeline.js';
-import { TRANSLATE_TARGET, createTranslationCacheClient, packEnv } from '../translate/cache.js';
-import {
-  CONT_ANY, CTX_CHARS, checkPageProse, ctxClean, foldCont, pageBlocks, parseZhBlocks, proseSendIds,
-  referenceMask, s1Ctx, seamTailIdx, slotOf, zhStream,
-} from '../translate/stages.js';
+import { createTranslationCacheClient, packEnv } from '../translate/cache.js';
 import { buildPdfUnits, extractMarkdown, extractText, probeSource, sourceKindFor } from '../translate/units.js';
 import { createTranslationQueue, unitCacheKey } from '../translate/queue.js';
 import { anchorUnitIndex, createWindowThrottle, planWindow } from '../translate/window.js';
@@ -25,6 +21,7 @@ import { createTexBuildController } from '../translate/tex-build.js';
 import { createDocUnitSource } from '../translate/doc-units.js';
 import { exportZip as runExportZip } from '../translate/export.js';
 import { resolveStaticAssetUrl } from '../shared/render.js';
+import { placeWhenReady } from '../shared/ui.js';
 
 const STYLESHEET_HREF = '/static/translate/translate.css';
 const STAGE1_IMAGE_WIDTH = 1600;
@@ -113,10 +110,11 @@ export function mountTranslateView({
   let fontSize = 0;
   let refreshPending = false;
   let tableFramePending = false;
+  let activeAnchorAttempt = null;
   const stateListeners = new Set();
   try { fontSize = Number(storage?.getItem(FONT_KEY)) || 0; } catch { /* storage may be disabled */ }
 
-  const renderer = createPdfCanvasRenderer({ renderPage: renderStageOnePage });
+  const renderer = createPdfCanvasRenderer({ document: doc });
   const defaultTexSource = createTexUnitSource({
     document: doc, window: win, fetch: fetchImpl,
     ...(typeof loadScript === 'function' ? { loadScript } : {}),
@@ -135,7 +133,7 @@ export function mountTranslateView({
   let mirrors;
   let find;
   const figures = createFigureController({
-    document: doc, window: win, fetch: fetchImpl, api, pdfLibrary,
+    document: doc, window: win, fetch: fetchImpl, api, pdfLibrary, pdfRenderer: renderer,
     pageImage, mirrorSourceFor: (slot) => mirrors?.sourceFor(slot), setTimer, clearTimer, requestFrame,
     DOMParser: ParserCtor, IntersectionObserver: ObserverCtor,
     getState: () => ({
@@ -207,8 +205,7 @@ export function mountTranslateView({
   }
 
   function progressNow() {
-    let done = 0;
-    let total = 0;
+    let done = 0, total = 0;
     for (const u of units) {
       if (!u.ckey) continue;
       total++;
@@ -265,21 +262,14 @@ export function mountTranslateView({
     for (const listener of stateListeners) listener(state);
   }
 
-  async function renderStageOnePage({ document: pdfDoc, pageNumber, width }) {
-    const page = await pdfDoc.getPage(pageNumber);
-    const v1 = page.getViewport({ scale: 1 });
-    const vp = page.getViewport({ scale: width / v1.width });
-    const canvas = doc.createElement('canvas');
-    canvas.width = Math.round(vp.width);
-    canvas.height = Math.round(vp.height);
-    await page.render({ canvasContext: canvas.getContext('2d'), viewport: vp }).promise;
-    return canvas;
-  }
-
   // Stage-1 input: a fixed 1600 px JPEG, independent of the on-screen zoom (the result is cached).
   async function pageImage(pn) {
     try {
-      const canvas = await renderer.renderPageCanvas(pn, { width: STAGE1_IMAGE_WIDTH });
+      const canvas = await renderer.renderPageCanvas(pn, {
+        width: STAGE1_IMAGE_WIDTH,
+        renderText: true,
+        profile: 'stage1',
+      });
       if (!canvas) return null;
       const url = canvas.toDataURL('image/jpeg', STAGE1_JPEG_QUALITY);
       canvas.width = 0;
@@ -314,6 +304,42 @@ export function mountTranslateView({
       },
       onProgress: () => { if (my === task) emit(); },
     });
+  }
+
+  function installRun({ docGen, nextUnits, reason }) {
+    units = nextUnits;
+    pages = units.filter((u) => u.kind === 'page');
+    queue?.cancel();
+    stream.render(units, { srcKind, pageRatio: pageRatioOf(artifact) });
+    find.update();
+    if (srcKind === 'pdf') figures.fillAssets();
+    if (srcKind === 'tex') {
+      texBuilder.decorateAll(units);
+      if (reason === 'start' && rel) void texBuilder.build(docGen, { units, srcPath: rel });
+    }
+    if (reason === 'start') {
+      const keys = units.filter((u) => u.ckey).map(unitCacheKey);
+      if (rel && keys.length) {
+        const c = cacheClient();
+        void c.reconcile(rel, keys, { complete: true, sourceGen: c.sourceGeneration });
+      }
+    }
+    queue = newQueue(docGen);
+    emit();
+    stepDemand('install');
+  }
+
+  function stepDemand(event) {
+    if (event === 'pause' || event === 'deactivate') {
+      throttle.cancel();
+      holdUntranslated();
+      emit();
+      return;
+    }
+    if (event === 'resume' || event === 'activate') {
+      mirrors.refresh();
+    }
+    applyWindow();
   }
 
   async function buildUnits(my) {
@@ -357,23 +383,7 @@ export function mountTranslateView({
     emit();
     const built = await buildUnits(my);
     if (my !== task || disposed || !built) return;
-    units = built;
-    pages = units.filter((u) => u.kind === 'page');
-    stream.render(units, { srcKind, pageRatio: pageRatioOf(artifact) });
-    find.update();
-    if (srcKind === 'pdf') figures.fillAssets();
-    if (srcKind === 'tex') {
-      texBuilder.decorateAll(units);
-      if (rel) void texBuilder.build(my, { units, srcPath: rel });
-    }
-    const keys = units.filter((u) => u.ckey).map(unitCacheKey);
-    if (rel && keys.length) {
-      const c = cacheClient();
-      void c.reconcile(rel, keys, { complete: true, sourceGen: c.sourceGeneration });
-    }
-    queue = newQueue(my);
-    emit();
-    applyWindow();
+    installRun({ docGen: my, nextUnits: built, reason: 'start' });
   }
 
   function turnOn(mode = 'zh') {
@@ -405,9 +415,7 @@ export function mountTranslateView({
 
   function togglePause() {
     paused = !paused;
-    if (paused) holdUntranslated();
-    else { mirrors.refresh(); applyWindow(); }
-    emit();
+    stepDemand(paused ? 'pause' : 'resume');
   }
 
   function retryUnit(u, { dropCache = false } = {}) {
@@ -436,57 +444,22 @@ export function mountTranslateView({
 
   // Re-translate one fallback block: resend exactly the sent unit that carries it.
   async function retryBlock(u, origIdx, btn) {
-    if (!u || !u.en || !btn || btn.disabled) return;
-    const fail = () => { btn.disabled = false; btn.textContent = STREAM_STRINGS.retryBlockFailed; btn.classList.add('err'); };
-    if (!queue) { fail(); return; }
+    if (btn.disabled) return;
+    const q = queue;
     btn.disabled = true;
     btn.classList.remove('err');
     btn.textContent = STREAM_STRINGS.retryingBlock;
-    const q = queue;
-    try {
-      const blocks = pageBlocks(u);
-      if (!blocks.length) throw new Error('no_blocks');
-      const keep = Array.isArray(u.refplan) ? new Set(u.refplan) : referenceMask(pages, u, blocks);
-      const { send, plan } = foldCont(blocks, keep);
-      const entry = slotOf(plan, origIdx);
-      if (!entry) throw new Error('no_plan_entry');
-      const { sendIdx } = entry;
-      let sendText = send[sendIdx];
-      const tail = seamTailIdx(blocks, keep);
-      if (u.ovText && tail >= 0 && slotOf(plan, tail) === entry) sendText = `${sendText} ${u.ovText}`;
-      const pageCtx = s1Ctx(pages, u);
-      const held = entry.kind === 'plain' && keep.has(entry.i);
-      const near = (k) => ctxClean(send[k].replace(CONT_ANY, ''));
-      const ctxBefore = sendIdx > 0 ? near(sendIdx - 1).slice(-CTX_CHARS) : (held ? '' : pageCtx.before);
-      const ctxAfter = sendIdx + 1 < send.length ? near(sendIdx + 1).slice(0, CTX_CHARS) : (held ? '' : pageCtx.after);
-      const r2 = await q.post({ stage: 2, blocks: [sendText], target: TRANSLATE_TARGET, ctx_before: ctxBefore, ctx_after: ctxAfter });
-      if (q.signal.aborted) return;
-      if (r2.dead || !r2.res || !r2.res.ok) throw new Error(r2.res?.error || 's2_fail');
-      const piece = parseZhBlocks(r2.res.text).get(1);
-      if (!piece) throw new Error('empty_zh');
-      const curMap = parseZhBlocks(u.zh || '');
-      curMap.set(sendIdx + 1, piece);
-      const refPlan = Array.isArray(u.refplan) ? u.refplan : [...keep];
-      const check = checkPageProse(pages, u, blocks, curMap, refPlan);
-      const badIds = proseSendIds(check, check.echoed);
-      if (badIds.includes(sendIdx + 1)) throw new Error('untranslated');
-      for (const id of badIds) curMap.delete(id);
-      const newZh = zhStream(curMap);
-      u.refplan = refPlan;
-      u.zh = newZh;
-      void cacheClient().putPage(unitCacheKey(u), packEnv({ en: u.en, zh: newZh, ov: u.ovLen, ovt: u.ovText, refplan: refPlan }),
-        { src: rel });
-      u.ovTaken = false;
-      stream.paintPage(u, { ok: true, en: u.en, zh: newZh });
-      emit();
-    } catch {
-      if (!q.signal.aborted) fail();
-    }
+    if (await q?.retryBlock(u, origIdx) || q !== queue || !btn.isConnected) return;
+    btn.disabled = false;
+    btn.textContent = STREAM_STRINGS.retryBlockFailed;
+    btn.classList.add('err');
   }
 
   /** Stop all work for the current document (legacy cancel): requests, timers, units, DOM. */
   function cancel() {
     task++;
+    activeAnchorAttempt?.cancel?.();
+    activeAnchorAttempt = null;
     queue?.cancel();
     queue = null;
     throttle.cancel();
@@ -533,7 +506,7 @@ export function mountTranslateView({
       return false;
     }
     if (!on) turnOn();
-    else { mirrors.refresh(); applyWindow(); }
+    else stepDemand('activate');
     return true;
   }
 
@@ -541,9 +514,7 @@ export function mountTranslateView({
     active = false;
     find.close();
     mirrors.refresh();
-    throttle.cancel();
-    holdUntranslated();
-    emit();
+    stepDemand('deactivate');
   }
 
   /** Clear this file's translations on both cache tiers and translate again (after confirmation). */
@@ -576,13 +547,7 @@ export function mountTranslateView({
       Object.assign(u, { zh: '', en: '', cut: null, hit: false, enqueued: false, cont: false, contIdx: -1, tailIdx: -1, ovLen: 0, ovText: '',
         ovSplit: '', ovTaken: false, ovOpen: false, ovOpenDone: false });
     }
-    queue?.cancel();
-    stream.render(units, { srcKind, pageRatio: pageRatioOf(artifact) });
-    find.update();
-    if (srcKind === 'pdf') figures.fillAssets();
-    if (srcKind === 'tex') texBuilder.decorateAll(units);
-    queue = newQueue(my);
-    applyWindow();
+    installRun({ docGen: my, nextUnits: units, reason: 'purge' });
     notify(T.purged);
     return true;
   }
@@ -648,7 +613,7 @@ export function mountTranslateView({
     requestFrame(step);
   }
 
-  // Place a mark; the active form waits for the stream to exist and re-applies while layout grows.
+  // Place a mark; active form waits via placeWhenReady and re-applies while layout grows.
   async function restoreAnchor(mark, light, stillValid) {
     if (!on || fullShow === 'src' || !mark || (stillValid && !stillValid())) return false;
     const my = task;
@@ -656,25 +621,31 @@ export function mountTranslateView({
     const request = light ? anchorRequest : ++anchorRequest;
     const valid = () => on && task === my && fullShow === mode && anchorRequest === request && (!stillValid || stillValid());
     let provisional = false;
-    for (let i = 0; valid(); i++) {
-      if (stream.flow.clientHeight && units.some((u) => u.el)) {
-        if (applyMarkToFlow(units, stream.flow, mark, { exact: !light })) {
-          if (light) anchorRequest++;
-          else settle(mark, valid);
-          throttle.schedule();
-          return true;
-        }
-        if (!mark.paragraph) break;
-        if (!provisional && applyMarkToFlow(units, stream.flow, mark)) {
-          provisional = true;
-          // Move the translation window immediately so this page's paragraph can be painted.
-          applyWindow();
-        }
+    const tryPlace = () => {
+      if (!stream.flow.clientHeight || !units.some((u) => u.el)) return 'wait';
+      if (applyMarkToFlow(units, stream.flow, mark, { exact: !light })) {
+        if (light) anchorRequest++; else settle(mark, valid);
+        throttle.schedule();
+        return 'placed';
       }
-      if (light || i >= READY_POLLS) break;
-      await new Promise((resolve) => setTimer(resolve, READY_POLL_MS));
-    }
-    return false;
+      if (!mark.paragraph) return 'giveup';
+      if (!provisional && applyMarkToFlow(units, stream.flow, mark)) { provisional = true; applyWindow(); }
+      return 'wait';
+    };
+    const first = tryPlace();
+    if (light || first !== 'wait') return first === 'placed';
+    activeAnchorAttempt?.cancel?.();
+    const attempt = placeWhenReady({
+      valid, clock: { setTimeout: setTimer, clearTimeout: clearTimer },
+      pollMs: READY_POLL_MS, fallbackMs: READY_POLLS * READY_POLL_MS,
+      place() {
+        const res = tryPlace();
+        if (res === 'giveup') attempt.cancel();
+        return res === 'placed';
+      },
+    });
+    activeAnchorAttempt = attempt;
+    try { return Boolean(await attempt); } finally { if (activeAnchorAttempt === attempt) activeAnchorAttempt = null; }
   }
 
   async function applyState(st, opts = {}) {

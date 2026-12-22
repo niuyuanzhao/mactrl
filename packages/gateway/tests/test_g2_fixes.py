@@ -484,7 +484,7 @@ def test_g32_codex_isolation_status_and_locate_binary(tmp_path: Path, monkeypatc
     monkeypatch.setattr(bundle._automode_mod, "adapt_for_codex", lambda *a, **k: (_ for _ in ()).throw(ValueError("boom")))
     cand = CandidateSpec(id="codex-x", provider="openai", model="m", base_url="http://u.invalid", channel="codex", upstream="codex/m")
     body = {"system": "rules", "messages": [{"role": "user", "content": "hi"}], "metadata": {"mp_automode_protocol": "block"}}
-    out = bundle.prepare_candidate_payload(cand, body)
+    out, _ = bundle.prepare_candidate_payload(cand, body)
     assert out["system"] == "rules"
     cview = bundle.routes_views()["automode"]["providers"]["codex_guardian"]
     assert cview["version"] == "codex-guardian-v1"
@@ -1028,10 +1028,23 @@ def test_r2_g42_max_inflight_one_and_harness_persistence_probe_and_hot_doc_isola
             tr = hw._get_translator()
             writer = tr.continuations._writer
             assert writer is not None
-            with writer._cond:
-                writer._version += 1  # Dirty unpersisted state
-            st = (await c.get("/__lifecycle/status")).json()
-            hw.stop(1.0)
+            flushing, release = threading.Event(), threading.Event()
+            flush = writer._flush_fn
+
+            def block_flush(version, snapshot):
+                flushing.set()
+                if not release.wait(5.0):
+                    raise TimeoutError("test did not release the flush")
+                flush(version, snapshot)
+
+            monkeypatch.setattr(writer, "_flush_fn", block_flush)
+            try:
+                tr.continuations.remember_meta("origins", "call", "read_file", {"Path": "/example"})
+                assert await asyncio.to_thread(flushing.wait, 2.0)
+                st = (await c.get("/__lifecycle/status")).json()
+            finally:
+                release.set()
+                assert hw.stop(2.0)
             return cnt, emb, st
 
     cnt_resp, emb_resp, lifecycle_st = asyncio.run(exercise())

@@ -17,20 +17,13 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import ValidationError
 
 from .client import CanvasClient, CanvasError, clear_token, save_token
+from .mcp_server import error_payload
+from .phases import SiteDeclaration, load_site_declaration
 
 TOKEN_PROMPT = "Enter the new Canvas API Token (no echo, press Enter to confirm): "
-
-
-class SiteDeclaration(BaseModel):
-    """Non-secret Canvas site declaration accepted by ``set-token --site``."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    base_url: str
-    allowed_hosts: list[str] = []
 
 
 def _parse_kv(items: list[str] | None) -> dict[str, Any]:
@@ -64,8 +57,8 @@ def _load_site(path: str | None) -> SiteDeclaration | None:
     if not path:
         return None
     try:
-        return SiteDeclaration.model_validate_json(Path(os.path.expanduser(path)).read_text(encoding="utf-8"))
-    except (OSError, ValidationError) as exc:
+        return load_site_declaration(path, strict=True, materialize=False)
+    except (OSError, ValueError, ValidationError) as exc:
         raise CanvasError(f"cannot load site declaration {path}: {exc}", code="bad_config") from None
 
 
@@ -164,7 +157,6 @@ def _run_sync(args: argparse.Namespace) -> int:
     from .phases import (
         apply_site_config,
         resolve_guard_command,
-        resolve_mcp_command,
         sync_claude_settings,
         sync_mcp_entry,
     )
@@ -338,14 +330,10 @@ def main(argv: list[str] | None = None) -> int:
             return _run_sync(args)
         return _run(args, CanvasClient())
     except CanvasError as exc:
-        err: dict[str, Any] = {"ok": False, "code": exc.code, "error": str(exc)}
-        if exc.status is not None:
-            err["status"] = exc.status
-        print(json.dumps(err, ensure_ascii=False, indent=2), file=sys.stderr)
+        print(json.dumps(error_payload(exc), ensure_ascii=False, indent=2), file=sys.stderr)
         return 1
     except Exception as exc:
-        print(json.dumps({"ok": False, "code": "unexpected_error", "error": f"{type(exc).__name__}: {exc}"},
-                         ensure_ascii=False), file=sys.stderr)
+        print(json.dumps(error_payload(exc), ensure_ascii=False), file=sys.stderr)
         return 1
 
 

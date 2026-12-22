@@ -7,18 +7,17 @@ import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Self
+from typing import Annotated, Any
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator
 
-from mpcore.resource import ManifestError, ResourceSpec, SnapshotLoader
+from mpcore.plugin_manifest import expand_templates
 
 from .catalog import CATALOG_BY_NAME, CATALOG, build_default_stack_catalog, default_compose_dir
 from .specs import (FileProjection, SecretProjection, StackPolicy, StackSpec, _SELECTOR, positive_finite,
                     validate_env_mapping, validate_relative_dir)
 
 MODULE_NAME = "containers"
-_PROFILE_CODECS = {".yaml": "yaml", ".yml": "yaml", ".json": "json", ".toml": "toml"}
 _OWNER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 _TEMPLATE_PREFIXES = ("{home}", "{config_dir}", "{state_dir}", "{cache_dir}", "{local_bin}")
 _TEMPLATE_TOKEN = re.compile(r"\{(home|config_dir|state_dir|cache_dir|local_bin)\}")
@@ -32,11 +31,8 @@ def _home_path(value: str) -> str:
     raise ValueError("Path must be absolute, start with '~/', or start with a path template variable and contain no NUL.")
 
 
-def expand_template(value: str, variables: Mapping[str, str]) -> str:
-    """Replace supported ``{home}``, ``{config_dir}``, ``{state_dir}``, ``{cache_dir}``, ``{local_bin}`` placeholders."""
-    if "{" not in value:
-        return value
-    return _TEMPLATE_TOKEN.sub(lambda match: variables.get(match.group(1), match.group(0)), value)
+_HomePath = Annotated[str, AfterValidator(_home_path)]
+_EnvMapping = Annotated[dict[str, str], AfterValidator(validate_env_mapping)]
 
 
 def template_variables(
@@ -51,8 +47,8 @@ def template_variables(
     local_bin = str(home / ".local" / "bin")
     cfg_dir = str(config_dir) if config_dir is not None else home_str
     base = {"home": home_str, "local_bin": local_bin, "config_dir": cfg_dir}
-    resolved_state = str(_expand(expand_template(state_dir, base), home))
-    resolved_cache = str(_expand(expand_template(cache_dir, base), home))
+    resolved_state = str(_expand(expand_templates(state_dir, base, pattern=_TEMPLATE_TOKEN), home))
+    resolved_cache = str(_expand(expand_templates(cache_dir, base, pattern=_TEMPLATE_TOKEN), home))
     return {
         "home": home_str,
         "config_dir": cfg_dir,
@@ -70,23 +66,13 @@ class StackOverride(BaseModel):
     enabled: bool = False
     module: str | None = None
     policy: StackPolicy | None = None
-    compose_file: str | None = None
-    env_file: str | None = None
+    compose_file: _HomePath | None = None
+    env_file: _HomePath | None = None
     deploy_hook: list[str] = Field(default_factory=list)
     health_url: str | None = None
-    env: dict[str, str] = Field(default_factory=dict)
+    env: _EnvMapping = Field(default_factory=dict)
     secret_projections: list[SecretProjection] = Field(default_factory=list)
     file_projections: list[FileProjection] = Field(default_factory=list)
-
-    @field_validator("env")
-    @classmethod
-    def _env(cls, value: dict[str, str]) -> dict[str, str]:
-        return validate_env_mapping(value)
-
-    @field_validator("compose_file", "env_file")
-    @classmethod
-    def _compose(cls, value: str | None) -> str | None:
-        return None if value is None else _home_path(value)
 
 
 class StandaloneImage(BaseModel):
@@ -96,22 +82,12 @@ class StandaloneImage(BaseModel):
 
     enabled: bool = False
     module: str | None = None
-    context: str
+    context: _HomePath
     tag: str = Field(pattern=r"^[a-z0-9][a-z0-9._/-]*(?::[A-Za-z0-9_][A-Za-z0-9._-]{0,127})?$")
-    dockerfile: str = "Dockerfile"
+    dockerfile: Annotated[str, AfterValidator(validate_relative_dir)] = "Dockerfile"
     owner: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
     input_files: list[str] = Field(default_factory=list)
     build_command: list[str] = Field(default_factory=list)
-
-    @field_validator("context")
-    @classmethod
-    def _context(cls, value: str) -> str:
-        return _home_path(value)
-
-    @field_validator("dockerfile")
-    @classmethod
-    def _dockerfile(cls, value: str) -> str:
-        return validate_relative_dir(value)
 
     @field_validator("input_files")
     @classmethod
@@ -140,53 +116,25 @@ class ResolvedImage:
     enabled: bool
 
 
-class LegacyMove(BaseModel):
-    """Move one legacy data directory (relative to the legacy root) to a data-root-relative target."""
-
-    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True, populate_by_name=True, frozen=True)
-
-    source: str = Field(alias="from")
-    target: str = Field(alias="to")
-
-    @field_validator("source", "target")
-    @classmethod
-    def _relative(cls, value: str) -> str:
-        return validate_relative_dir(value)
-
-
 def _label_keys(value: list[str]) -> list[str]:
     if any(not label or any(c in label for c in "\"{}\0 \t\n") for label in value):
         raise ValueError("Owner labels must be plain label keys.")
     return value
 
 
-class LegacySettings(BaseModel):
-    """Cutover-only inputs of the previous installation.
+_LabelKeys = Annotated[list[str], AfterValidator(_label_keys)]
 
-    The old data root and its directory mapping, the old Compose project prefix, the old image ownership labels
-    with the owners already rebuilt under the current labels, and the old update commands that recovery agents
-    must not interrupt.
-    """
+
+class LegacySettings(BaseModel):
+    """Protect legacy project images and update processes during cleanup and recovery."""
 
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
-    data_root: str | None = None
     project_prefix: str | None = None
-    moves: list[LegacyMove] = Field(default_factory=list)
-    owner_labels: list[str] = Field(default_factory=list)
+    owner_labels: _LabelKeys = Field(default_factory=list)
     migrated_owners: list[str] = Field(default_factory=list)
     keep_project_images: bool = True
     update_processes: list[str] = Field(default_factory=list)
-
-    @field_validator("data_root")
-    @classmethod
-    def _root(cls, value: str | None) -> str | None:
-        return None if value is None else _home_path(value)
-
-    @field_validator("owner_labels")
-    @classmethod
-    def _owner_labels(cls, value: list[str]) -> list[str]:
-        return _label_keys(value)
 
     @field_validator("migrated_owners")
     @classmethod
@@ -207,26 +155,14 @@ class LegacySettings(BaseModel):
             raise ValueError("Legacy project prefix must be a Compose project name prefix.")
         return value
 
-    @model_validator(mode="after")
-    def _disjoint(self) -> Self:
-        def overlaps(paths: list[str]) -> bool:
-            ordered = sorted(paths)
-            return len(set(ordered)) != len(ordered) or any(
-                b.startswith(a + "/") for a, b in zip(ordered, ordered[1:])
-            )
-
-        if overlaps([move.source for move in self.moves]) or overlaps([move.target for move in self.moves]):
-            raise ValueError("Legacy moves must have distinct, non-nested sources and targets.")
-        return self
-
 
 class ContainersSettings(BaseModel):
     """The `containers` profile section: data root, runtime policy and per-stack opt-in."""
 
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
-    data_root: str | None = None
-    compose_dir: str | None = None
+    data_root: _HomePath | None = None
+    compose_dir: _HomePath | None = None
     docker_context: str = "orbstack"
     orbstack_app: str = "/Applications/OrbStack.app"
     orbstack_cli_fallback: bool = True
@@ -235,21 +171,16 @@ class ContainersSettings(BaseModel):
     ready_timeout_seconds: float = 90.0
     build_max_age_days: int = Field(default=14, ge=1)
     project_prefix: str = "mactrl-"
-    owner_labels: list[str] = Field(default_factory=lambda: ["org.macos-platform.owner"])
+    owner_labels: _LabelKeys = Field(default_factory=lambda: ["org.macos-platform.owner"])
     keep_images: list[str] = Field(default_factory=list)
     host_tz: str | None = None
-    completions_dir: str | None = None
+    completions_dir: _HomePath | None = None
     daemon_config: dict[str, Any] = Field(default_factory=lambda: {"features": {"buildkit": True}})
     cli_config_patch: dict[str, Any] = Field(default_factory=dict)
-    env: dict[str, str] = Field(default_factory=dict)
+    env: _EnvMapping = Field(default_factory=dict)
     stacks: dict[str, StackOverride] = Field(default_factory=dict)
     images: dict[str, StandaloneImage] = Field(default_factory=dict)
     legacy: LegacySettings = Field(default_factory=LegacySettings)
-
-    @field_validator("data_root", "compose_dir", "completions_dir")
-    @classmethod
-    def _paths(cls, value: str | None) -> str | None:
-        return None if value is None else _home_path(value)
 
     @field_validator("orbstack_app")
     @classmethod
@@ -270,11 +201,6 @@ class ContainersSettings(BaseModel):
             raise ValueError("Invalid Docker context or Compose project prefix.")
         return value
 
-    @field_validator("owner_labels")
-    @classmethod
-    def _labels(cls, value: list[str]) -> list[str]:
-        return _label_keys(value)
-
     @field_validator("keep_images")
     @classmethod
     def _keep_images(cls, value: list[str]) -> list[str]:
@@ -284,11 +210,6 @@ class ContainersSettings(BaseModel):
                 raise ValueError("keep_images entries must be nonempty strings without NUL.")
             cleaned.append(item.strip())
         return cleaned
-
-    @field_validator("env")
-    @classmethod
-    def _env(cls, value: dict[str, str]) -> dict[str, str]:
-        return validate_env_mapping(value)
 
     @field_validator("images")
     @classmethod
@@ -332,7 +253,6 @@ class ResolvedContainers:
     stacks: tuple[StackSpec, ...]
     images: tuple[ResolvedImage, ...] = ()
     config_dir: Path | None = None
-    legacy_root: Path | None = None
 
     @property
     def enabled_stacks(self) -> tuple[StackSpec, ...]:
@@ -386,33 +306,27 @@ def _expand(value: str, home: Path) -> Path:
 
 
 def _expand_path_template(value: str, home: Path, variables: Mapping[str, str]) -> Path:
-    return _expand(expand_template(value, variables), home)
+    return _expand(expand_templates(value, variables, pattern=_TEMPLATE_TOKEN), home)
 
 
 def _expand_secret_projection(proj: SecretProjection, variables: Mapping[str, str]) -> SecretProjection:
     updates: dict[str, Any] = {}
-    new_target = expand_template(proj.target_dir, variables)
+    new_target = expand_templates(proj.target_dir, variables, pattern=_TEMPLATE_TOKEN)
     if new_target != proj.target_dir:
         updates["target_dir"] = new_target
     if proj.secret is not None:
-        new_loc = expand_template(proj.secret.location, variables)
+        new_loc = expand_templates(proj.secret.location, variables, pattern=_TEMPLATE_TOKEN)
         if new_loc != proj.secret.location:
             updates["secret"] = proj.secret.model_copy(update={"location": new_loc})
     return proj.model_copy(update=updates) if updates else proj
 
 
 def _expand_file_projection(proj: FileProjection, variables: Mapping[str, str]) -> FileProjection:
-    new_source = expand_template(proj.source, variables)
-    new_target = expand_template(proj.target_rel, variables)
+    new_source = expand_templates(proj.source, variables, pattern=_TEMPLATE_TOKEN)
+    new_target = expand_templates(proj.target_rel, variables, pattern=_TEMPLATE_TOKEN)
     if new_source != proj.source or new_target != proj.target_rel:
         return proj.model_copy(update={"source": new_source, "target_rel": new_target})
     return proj
-
-
-def _real_compose_path(path: Path) -> Path:
-    # Compose resolves relative build contexts lexically from the file's directory; a symlinked directory
-    # (for example a Homebrew opt/ or share/ alias) would point them outside the source tree.
-    return Path(os.path.realpath(path.parent)) / path.name
 
 
 def module_enabled(view: ProfileView) -> bool:
@@ -443,12 +357,7 @@ def resolve_profile(
         if settings.compose_dir
         else default_compose_dir()
     )
-    legacy_root = (
-        _expand_path_template(settings.legacy.data_root, home_dir, variables)
-        if settings.legacy.data_root
-        else None
-    )
-    shared_env = {k: expand_template(v, variables) for k, v in settings.env.items()}
+    shared_env = expand_templates(settings.env, variables, pattern=_TEMPLATE_TOKEN)
     modules = set(view.enabled_modules)
     enabled = frozenset(
         name for name, item in settings.stacks.items()
@@ -456,20 +365,20 @@ def resolve_profile(
     )
     overrides: dict[str, dict[str, object]] = {}
     for name, item in settings.stacks.items():
-        stack_env = {**shared_env, **{k: expand_template(v, variables) for k, v in item.env.items()}}
+        stack_env = {**shared_env, **expand_templates(item.env, variables, pattern=_TEMPLATE_TOKEN)}
         fields: dict[str, object] = {
             "env": stack_env,
             "secret_projections": [_expand_secret_projection(p, variables) for p in item.secret_projections],
-            "deploy_hook": [expand_template(arg, variables) for arg in item.deploy_hook],
+            "deploy_hook": expand_templates(item.deploy_hook, variables, pattern=_TEMPLATE_TOKEN),
         }
         if item.file_projections:
             fields["file_projections"] = [_expand_file_projection(p, variables) for p in item.file_projections]
         if item.policy is not None:
             fields["policy"] = item.policy
         if item.compose_file is not None:
-            fields["compose_file"] = _real_compose_path(
-                _expand_path_template(item.compose_file, home_dir, variables)
-            )
+            # Compose resolves build contexts from the file's directory, so dereference the parent only.
+            path = _expand_path_template(item.compose_file, home_dir, variables)
+            fields["compose_file"] = Path(os.path.realpath(path.parent)) / path.name
         if item.env_file is not None:
             fields["env_file"] = _expand_path_template(item.env_file, home_dir, variables)
         if item.health_url is not None:
@@ -487,7 +396,7 @@ def resolve_profile(
             dockerfile=item.dockerfile,
             owner=item.owner,
             input_files=tuple(item.input_files),
-            build_command=tuple(expand_template(arg, variables) for arg in item.build_command),
+            build_command=tuple(expand_templates(item.build_command, variables, pattern=_TEMPLATE_TOKEN)),
             enabled=item.enabled and (item.module is None or item.module in modules),
         )
         for name, item in settings.images.items()
@@ -497,13 +406,8 @@ def resolve_profile(
         if settings.completions_dir
         else None
     )
-    expanded_update_procs = [expand_template(p, variables) for p in settings.legacy.update_processes]
-    effective_legacy = settings.legacy.model_copy(
-        update={
-            "data_root": str(legacy_root) if legacy_root is not None else None,
-            "update_processes": expanded_update_procs,
-        }
-    )
+    expanded_update_procs = expand_templates(settings.legacy.update_processes, variables, pattern=_TEMPLATE_TOKEN)
+    effective_legacy = settings.legacy.model_copy(update={"update_processes": expanded_update_procs})
     effective_settings = settings.model_copy(
         update={
             "data_root": str(data_root) if settings.data_root else None,
@@ -516,7 +420,7 @@ def resolve_profile(
         settings=effective_settings, home=home_dir, data_root=data_root,
         cache_dir=Path(variables["cache_dir"]) / "containers", compose_dir=compose_dir,
         host_tz=detect_host_tz(settings.host_tz, environ=environ, readlink=readlink), stacks=tuple(stacks),
-        images=images, config_dir=cfg_dir, legacy_root=legacy_root,
+        images=images, config_dir=cfg_dir,
     )
 
 
@@ -532,15 +436,3 @@ def profile_view(profile: object) -> ProfileView:
     if isinstance(containers, BaseModel) and not isinstance(containers, ContainersSettings):
         fields["containers"] = containers.model_dump(by_alias=True)
     return ProfileView.model_validate(fields)
-
-
-def load_profile_view(path: Path) -> ProfileView:
-    """Read the module's fields from a YAML, JSON or TOML profile through the core snapshot loader."""
-    target = Path(path).expanduser()
-    codec = _PROFILE_CODECS.get(target.suffix.lower())
-    if codec is None:
-        raise ManifestError("Expected a .yaml, .yml, .json, or .toml profile.")
-    view = SnapshotLoader(ResourceSpec(path=target, codec=codec, schema=ProfileView)).load().value
-    if view.config_dir is None:
-        view = view.model_copy(update={"config_dir": str(target.resolve().parent)})
-    return view

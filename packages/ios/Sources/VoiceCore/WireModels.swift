@@ -232,12 +232,18 @@ public struct ServerStatus: Equatable, Sendable {
 }
 
 /// Payload of an `action_result` frame (result of `commit_draft` or `cancel_draft`).
-public struct ServerActionResult: Equatable, Sendable {
+public struct ServerActionResult: Decodable, Equatable, Sendable {
     public let ok: Bool
     public let spokenResult: String?
     public let error: String?
     public let cancelled: Bool?
     public let detail: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case ok
+        case spokenResult = "spoken_result"
+        case error, cancelled, detail
+    }
 
     public init(ok: Bool, spokenResult: String?, error: String?, cancelled: Bool?, detail: String?) {
         self.ok = ok
@@ -245,6 +251,15 @@ public struct ServerActionResult: Equatable, Sendable {
         self.error = error
         self.cancelled = cancelled
         self.detail = detail
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = (try? c.decodeIfPresent(Bool.self, forKey: .ok)) ?? false
+        spokenResult = try? c.decodeIfPresent(String.self, forKey: .spokenResult)
+        error = try? c.decodeIfPresent(String.self, forKey: .error)
+        cancelled = try? c.decodeIfPresent(Bool.self, forKey: .cancelled)
+        detail = try? c.decodeIfPresent(String.self, forKey: .detail)
     }
 
     public var displayText: String {

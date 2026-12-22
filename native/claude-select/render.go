@@ -561,128 +561,23 @@ func renderDirectSessionRow(item DirectSessionInfo) ListRow {
 	}
 }
 
-func buildRunningRows(windows []WindowInfo, query string) []ListRow {
+func projectListRows[T any](items []T, terms []string, emptyKey, emptyMsg, filterKey, filterMsg, errKey, errMsg string, keep func(T) bool, render func(T) ListRow) []ListRow {
 	var out []ListRow
-	for _, w := range windows {
-		if matchesQuery(query, w.Title, w.Name, w.Proj, w.Index, w.SID, modeSearchTerms(w.clientMode())) {
-			out = append(out, renderWindowRow(w))
+	for _, item := range items {
+		if keep(item) {
+			out = append(out, render(item))
 		}
 	}
 	if len(out) > 0 {
 		return out
 	}
-	if len(windows) > 0 && strings.TrimSpace(query) != "" {
-		return []ListRow{renderEmptyRow(ui("empty.running_filter"), "empty:running:filter")}
+	if errMsg != "" {
+		return []ListRow{renderEmptyRow(errMsg, errKey)}
 	}
-	return []ListRow{renderEmptyRow(ui("empty.running"), "empty:running")}
-}
-
-func buildToolRows(tools []ToolInfo, query string) []ListRow {
-	unfiltered := strings.TrimSpace(query) == ""
-	var out []ListRow
-	for _, t := range tools {
-		if (t.IsWarning && unfiltered) || matchesQuery(query, t.Label, t.Name) {
-			out = append(out, renderToolRow(t))
-		}
+	if len(terms) > 0 && (len(items) > 0 || errKey != "") {
+		return []ListRow{renderEmptyRow(filterMsg, filterKey)}
 	}
-	if len(out) > 0 {
-		return out
-	}
-	if len(tools) > 0 && !unfiltered {
-		return []ListRow{renderEmptyRow(ui("empty.tools_filter"), "empty:tools:filter")}
-	}
-	return []ListRow{renderEmptyRow(ui("empty.tools"), "empty:tools")}
-}
-
-func buildRecentRows(projects []ProjectInfo, query string) []ListRow {
-	counts := make(map[string]int, len(projects))
-	for _, p := range projects {
-		base := pathBasename(p.CWD)
-		if base == "" {
-			base = p.CWD
-		}
-		counts[base]++
-	}
-	dupNames := make(map[string]bool)
-	for k, v := range counts {
-		if v > 1 {
-			dupNames[k] = true
-		}
-	}
-
-	var out []ListRow
-	for _, p := range projects {
-		var openParts []string
-		for _, w := range p.OpenWindows {
-			openParts = append(openParts, "#"+w.Index+" "+modeSearchTerms(w.Mode))
-		}
-		var clientParts []string
-		for _, m := range p.Clients {
-			clientParts = append(clientParts, modeSearchTerms(m))
-		}
-		openWinTag := ""
-		if p.OpenWin != "" {
-			openWinTag = "#" + p.OpenWin
-		}
-		if matchesQuery(query, pathBasename(p.CWD), p.CWD, p.Meta, openWinTag, strings.Join(openParts, " "), strings.Join(clientParts, " ")) {
-			out = append(out, renderProjectRow(p, dupNames))
-		}
-	}
-	if len(out) > 0 {
-		return out
-	}
-	if len(projects) > 0 && strings.TrimSpace(query) != "" {
-		return []ListRow{renderEmptyRow(ui("empty.recent_filter"), "empty:recent:filter")}
-	}
-	return []ListRow{renderEmptyRow(ui("empty.recent"), "empty:recent")}
-}
-
-func buildDirRows(entries []DirEntryInfo, errStr, query string) []ListRow {
-	filtering := strings.TrimSpace(query) != ""
-	var out []ListRow
-	for _, e := range entries {
-		if !filtering || (!e.IsParent && matchesQuery(query, e.Name, e.Path)) {
-			out = append(out, renderDirRow(e))
-		}
-	}
-	if len(out) > 0 {
-		return out
-	}
-	if errStr != "" {
-		return []ListRow{renderEmptyRow(ui("empty.dirs_error", "error", errStr), "empty:dirs:err")}
-	}
-	if filtering {
-		return []ListRow{renderEmptyRow(ui("empty.dirs_filter"), "empty:dirs:filter")}
-	}
-	return []ListRow{renderEmptyRow(ui("empty.dirs"), "empty:dirs")}
-}
-
-func buildSessionRows(sessions []SessionInfo, query string) []ListRow {
-	var out []ListRow
-	for _, s := range sessions {
-		mode := s.Mode
-		if mode == "" {
-			mode = s.Provider
-		}
-		if matchesQuery(query, s.Title, s.Meta, s.SID, s.WinIndex, modeSearchTerms(mode)) {
-			out = append(out, renderSessionRow(s))
-		}
-	}
-	if len(out) > 0 {
-		return out
-	}
-	if len(sessions) > 0 && strings.TrimSpace(query) != "" {
-		return []ListRow{renderEmptyRow(ui("empty.sessions_filter"), "empty:sess:filter")}
-	}
-	return []ListRow{renderEmptyRow(ui("empty.sessions"), "empty:sess")}
-}
-
-func buildDirectSessionRows(sessions []DirectSessionInfo) []ListRow {
-	out := make([]ListRow, 0, len(sessions))
-	for _, s := range sessions {
-		out = append(out, renderDirectSessionRow(s))
-	}
-	return out
+	return []ListRow{renderEmptyRow(emptyMsg, emptyKey)}
 }
 
 // ── Cell-grid Canvas & Truecolor ANSI Serializer ─────────────────────────────
@@ -1080,7 +975,12 @@ func (fb *frameBuilder) listState(name string) *ListViewState {
 	return &ListViewState{Index: -1}
 }
 
-func (fb *frameBuilder) drawButton(x, y, maxX int, id, label, fg, bg string, bold bool, kind HitKind) int {
+type modalActionSpec struct {
+	id, label, fg, bg string
+	bold              bool
+}
+
+func (fb *frameBuilder) drawAdornment(x, y, maxX int, label, fg, bg string, bold, skipNarrow bool, kind HitKind, id string) int {
 	if x >= maxX {
 		return x
 	}
@@ -1088,7 +988,7 @@ func (fb *frameBuilder) drawButton(x, y, maxX int, id, label, fg, bg string, bol
 	w := displayWidth(padded)
 	if x+w > maxX {
 		avail := maxX - x
-		if avail <= 0 {
+		if avail <= 0 || (skipNarrow && avail < 3) {
 			return x
 		}
 		if avail >= 3 {
@@ -1100,27 +1000,38 @@ func (fb *frameBuilder) drawButton(x, y, maxX int, id, label, fg, bg string, bol
 	}
 	fb.c.fillRect(x, y, x+w, y+1, bg)
 	fb.c.drawText(x, y, x+w, padded, cellStyle{fg: fg, bg: bg, bold: bold})
-	fb.addHit(HitRect{X0: x, Y0: y, X1: x + w, Y1: y + 1, Kind: kind, ID: id})
+	if kind != HitNone {
+		fb.addHit(HitRect{X0: x, Y0: y, X1: x + w, Y1: y + 1, Kind: kind, ID: id})
+	}
 	return x + w
 }
 
+func (fb *frameBuilder) drawButton(x, y, maxX int, id, label, fg, bg string, bold bool, kind HitKind) int {
+	return fb.drawAdornment(x, y, maxX, label, fg, bg, bold, false, kind, id)
+}
+
 func (fb *frameBuilder) drawPill(x, y, maxX int, label, fg, bg string, bold bool) int {
-	if x >= maxX {
-		return x
-	}
-	padded := " " + label + " "
-	w := displayWidth(padded)
-	if x+w > maxX {
-		avail := maxX - x
-		if avail < 3 {
-			return x
+	return fb.drawAdornment(x, y, maxX, label, fg, bg, bold, true, HitNone, "")
+}
+
+func (fb *frameBuilder) drawModalActions(ix0, ix1, y int, actions ...modalActionSpec) {
+	rightX := ix1
+	for i := len(actions) - 1; i >= 0; i-- {
+		a := actions[i]
+		bx0 := rightX - displayWidth("  "+a.label+"  ")
+		if i == 0 && bx0 < ix0 {
+			bx0 = ix0
 		}
-		padded = " " + truncateText(label, avail-2) + " "
-		w = displayWidth(padded)
+		fb.drawButton(bx0, y, rightX, a.id, " "+a.label+" ", a.fg, a.bg, a.bold, HitModalButton)
+		rightX = bx0 - 2
 	}
-	fb.c.fillRect(x, y, x+w, y+1, bg)
-	fb.c.drawText(x, y, x+w, padded, cellStyle{fg: fg, bg: bg, bold: bold})
-	return x + w
+}
+
+func modalButtonSpec(id, label, fg, bg, focBG string, focused bool) modalActionSpec {
+	if focused {
+		return modalActionSpec{id, label, "#ffffff", focBG, true}
+	}
+	return modalActionSpec{id, label, fg, bg, false}
 }
 
 func (fb *frameBuilder) drawInputBox(x0, y, x1 int, value, placeholder string, cursorRune int, focused bool, bg, focusBG string, hitKind HitKind, hitID string) {
@@ -1345,10 +1256,10 @@ func (fb *frameBuilder) renderWide(width, height int) {
 		toolsY0 = bodyY0 + 2
 	}
 
-	fb.renderRunningPane(ix0, bodyY0, divX, toolsY0, false)
+	fb.renderSectionPane("running", ix0, bodyY0, divX, toolsY0, false)
 	if toolsY0 < bodyY1 {
 		fb.c.drawHLine(ix0, divX, toolsY0, colDivider, colFrameBG)
-		fb.renderToolsPane(ix0, toolsY0+1, divX, bodyY1, false)
+		fb.renderSectionPane("tools", ix0, toolsY0+1, divX, bodyY1, false)
 	}
 
 	// Right column: sessions subview OR recent (top ~46%) + dirs (bottom).
@@ -1363,7 +1274,7 @@ func (fb *frameBuilder) renderWide(width, height int) {
 			recentH = bodyH / 2
 		}
 		dirsY0 := bodyY0 + recentH
-		fb.renderRecentPane(rightX0, bodyY0, ix1, dirsY0, false)
+		fb.renderSectionPane("recent", rightX0, bodyY0, ix1, dirsY0, false)
 		if dirsY0 < bodyY1 {
 			fb.c.drawHLine(rightX0, ix1, dirsY0, colDivider, colFrameBG)
 			fb.renderDirsPane(rightX0, dirsY0+1, ix1, bodyY1, false)
@@ -1495,13 +1406,13 @@ func (fb *frameBuilder) renderNarrow(width, height int) {
 	case "sessions":
 		fb.renderSessionsPane(px0, py0, px1, py1, true)
 	case "recent":
-		fb.renderRecentPane(px0, py0, px1, py1, true)
+		fb.renderSectionPane("recent", px0, py0, px1, py1, true)
 	case "dirs":
 		fb.renderDirsPane(px0, py0, px1, py1, true)
 	case "tools":
-		fb.renderToolsPane(px0, py0, px1, py1, true)
+		fb.renderSectionPane("tools", px0, py0, px1, py1, true)
 	default:
-		fb.renderRunningPane(px0, py0, px1, py1, true)
+		fb.renderSectionPane("running", px0, py0, px1, py1, true)
 	}
 }
 
@@ -1603,39 +1514,27 @@ func (fb *frameBuilder) renderPaneHeader(x0, y, x1 int, title, hint string, focu
 	}
 }
 
-func (fb *frameBuilder) renderRunningPane(x0, y0, x1, y1 int, narrow bool) {
+func (fb *frameBuilder) renderSectionPane(section string, x0, y0, x1, y1 int, narrow bool) {
 	if y1 <= y0 {
 		return
 	}
-	focused := fb.st.FocusedArea == "running"
-	title := ui("pane.running_title_count", "count", strconv.Itoa(len(fb.st.Windows)))
-	hint := ui("pane.running_hint")
-	compactID, compactLabel := "", ""
-	if hasWindowIndexGap(fb.st.Windows) {
-		compactID = "btn-compact"
-		compactLabel = ui("button.compact_windows")
+	var title, hint, buttonID, buttonLabel string
+	switch section {
+	case "running":
+		title = ui("pane.running_title_count", "count", strconv.Itoa(len(fb.st.Windows)))
+		hint = ui("pane.running_hint")
+		if hasWindowIndexGap(fb.st.Windows) {
+			buttonID, buttonLabel = "btn-compact", ui("button.compact_windows")
+		}
+	case "tools":
+		title, hint = ui("pane.tools_title"), ui("pane.tools_hint")
+	case "recent":
+		title = ui("pane.recent_title_count", "count", strconv.Itoa(len(fb.st.Projects)))
+		hint = ui("pane.recent_hint")
 	}
-	fb.renderPaneHeader(x0, y0, x1, title, hint, focused, narrow, compactID, compactLabel)
-	fb.renderList("running", x0, y0+1, x1, y1, focused, narrow, narrow)
-}
-
-func (fb *frameBuilder) renderToolsPane(x0, y0, x1, y1 int, narrow bool) {
-	if y1 <= y0 {
-		return
-	}
-	focused := fb.st.FocusedArea == "tools"
-	fb.renderPaneHeader(x0, y0, x1, ui("pane.tools_title"), ui("pane.tools_hint"), focused, narrow, "", "")
-	fb.renderList("tools", x0, y0+1, x1, y1, focused, narrow, false)
-}
-
-func (fb *frameBuilder) renderRecentPane(x0, y0, x1, y1 int, narrow bool) {
-	if y1 <= y0 {
-		return
-	}
-	focused := fb.st.FocusedArea == "recent"
-	title := ui("pane.recent_title_count", "count", strconv.Itoa(len(fb.st.Projects)))
-	fb.renderPaneHeader(x0, y0, x1, title, ui("pane.recent_hint"), focused, narrow, "", "")
-	fb.renderList("recent", x0, y0+1, x1, y1, focused, narrow, false)
+	focused := fb.st.FocusedArea == section
+	fb.renderPaneHeader(x0, y0, x1, title, hint, focused, narrow, buttonID, buttonLabel)
+	fb.renderList(section, x0, y0+1, x1, y1, focused, narrow, narrow && section == "running")
 }
 
 func (fb *frameBuilder) renderDirsPane(x0, y0, x1, y1 int, narrow bool) {
@@ -1740,7 +1639,7 @@ func (fb *frameBuilder) renderSessionsPane(x0, y0, x1, y1 int, narrow bool) {
 	fb.renderList("sessions", x0, listY0, x1, y1, focused, narrow, narrow)
 }
 
-func (fb *frameBuilder) renderList(section string, x0, y0, x1, y1 int, focused, narrow, twoLine bool) {
+func (fb *frameBuilder) renderList(section string, x0, y0, x1, y1 int, focused, narrow, twoLine bool, modalList ...*ListViewState) {
 	if y1 <= y0 || x1 <= x0 {
 		fb.listRects[section] = [4]int{x0, y0, x1, y1}
 		fb.listHeight[section] = 0
@@ -1748,84 +1647,61 @@ func (fb *frameBuilder) renderList(section string, x0, y0, x1, y1 int, focused, 
 	}
 	fb.listRects[section] = [4]int{x0, y0, x1, y1}
 
+	modal := len(modalList) > 0 && modalList[0] != nil
 	rowLines := 1
-	if twoLine {
+	if twoLine && !modal {
 		rowLines = 2
 	}
 	availH := y1 - y0
 	visibleRows := availH / rowLines
 	if visibleRows < 1 {
-		visibleRows = 1
-		rowLines = 1
+		visibleRows, rowLines = 1, 1
 	}
 	fb.listHeight[section] = visibleRows
 
 	lv := fb.listState(section)
+	baseBG, focusBG, focusAcc, padLeft, padRight, maxAuxPct, hitKind, hitID := colFrameBG, colRowFocusBG, colRowFocusAccent, 1, 1, 52, HitListRow, ""
+	if modal {
+		lv = modalList[0]
+		baseBG, focusBG, focusAcc, padLeft, padRight, maxAuxPct, hitKind, hitID = colDirectListBG, colModalDirectFoc, "#f0b754", 0, 0, 50, HitModalListRow, section
+		fb.c.fillRect(x0, y0, x1, y1, baseBG)
+	} else if narrow {
+		baseBG, padLeft = colNarrowPaneBG, 0
+	}
 	rows := lv.Rows
 	if len(rows) == 0 {
 		return
 	}
 
-	scroll := lv.Scroll
-	if scroll < 0 {
-		scroll = 0
-	}
-	if scroll >= len(rows) {
-		scroll = len(rows) - 1
-	}
-
-	baseBG := colFrameBG
-	if narrow {
-		baseBG = colNarrowPaneBG
-	}
-
-	// Reserve 1 right column for subtle scrollbar when overflowing.
-	hasScrollbar := len(rows) > visibleRows && (x1-x0) > 10
-	contentX1 := x1 - 1
+	scroll := min(max(lv.Scroll, 0), len(rows)-1)
+	hasScrollbar := !modal && len(rows) > visibleRows && (x1-x0) > 10
+	contentX0, contentX1 := x0+padLeft, x1-padRight
 	if hasScrollbar {
 		contentX1 = x1 - 2
 	}
-	contentX0 := x0 + 1
-	if narrow {
-		contentX0 = x0
-	}
 	if contentX1 <= contentX0 {
-		contentX0 = x0
-		contentX1 = x1
+		contentX0, contentX1 = x0, x1
 	}
 
-	y := y0
-	for i := scroll; i < len(rows) && y < y1; i++ {
+	for i, y := scroll, y0; i < len(rows) && y < y1; i++ {
 		row := rows[i]
 		linesForThis := rowLines
-		if row.Kind == "EMPTY" || row.Kind == "WARN" || len(row.Aux) == 0 {
+		if !modal && (row.Kind == "EMPTY" || row.Kind == "WARN" || len(row.Aux) == 0) {
 			linesForThis = 1
 		}
-		if y+linesForThis > y1 {
-			linesForThis = y1 - y
-		}
+		linesForThis = min(linesForThis, y1-y)
 
-		highlighted := i == lv.Index && row.Selectable
-		rowBG := baseBG
-		accentChar := " "
-		accentFG := ""
+		highlighted := i == lv.Index && (modal || row.Selectable)
+		rowBG, accentChar, accentFG := baseBG, " ", ""
 		switch {
-		case row.Bell && highlighted && focused:
-			rowBG = colRowBellFocusBG
-			accentChar = "▎"
-			accentFG = colRowBellFocusAcc
-		case row.Bell:
-			rowBG = colRowBellBG
-			accentChar = "▎"
-			accentFG = colRowBellAcc
+		case !modal && row.Bell && highlighted && focused:
+			rowBG, accentChar, accentFG = colRowBellFocusBG, "▎", colRowBellFocusAcc
+		case !modal && row.Bell:
+			rowBG, accentChar, accentFG = colRowBellBG, "▎", colRowBellAcc
 		case highlighted && focused:
-			rowBG = colRowFocusBG
-			accentChar = "▎"
-			accentFG = colRowFocusAccent
-		case highlighted && !focused:
-			rowBG = colRowUnfocusBG
-			accentChar = "▎"
-			accentFG = colRowUnfocusAcc
+			rowBG, accentChar, accentFG = focusBG, "▎", focusAcc
+		case highlighted:
+			rowBG, accentChar, accentFG = colRowUnfocusBG, "▎", colRowUnfocusAcc
 		}
 
 		fb.c.fillRect(contentX0, y, contentX1, y+linesForThis, rowBG)
@@ -1833,28 +1709,22 @@ func (fb *frameBuilder) renderList(section string, x0, y0, x1, y1 int, focused, 
 			fb.c.setSingle(contentX0, y+ly, accentChar, cellStyle{fg: accentFG, bg: rowBG})
 		}
 
-		textX0 := contentX0 + 1
-		textX1 := contentX1 - 1
+		textX0, textX1 := contentX0+1, contentX1-1
 		if textX1 <= textX0 {
 			textX1 = contentX1
 		}
-
 		if linesForThis >= 2 && len(row.Aux) > 0 {
 			fb.c.drawSpans(textX0, y, textX1, row.Main, rowBG, true)
 			fb.c.drawSpans(textX0+2, y+1, textX1, row.Aux, rowBG, true)
 		} else if len(row.Aux) > 0 {
 			avail := textX1 - textX0
-			auxW := spansWidth(row.Aux)
-			maxAux := avail * 52 / 100
-			if maxAux < 6 {
+			maxAux := avail * maxAuxPct / 100
+			if !modal && maxAux < 6 {
 				maxAux = avail / 2
 			}
-			if auxW > maxAux {
-				auxW = maxAux
-			}
+			auxW := min(spansWidth(row.Aux), maxAux)
 			if auxW > 0 && avail > auxW+6 {
-				mainEnd := textX1 - auxW - 2
-				fb.c.drawSpans(textX0, y, mainEnd, row.Main, rowBG, true)
+				fb.c.drawSpans(textX0, y, textX1-auxW-2, row.Main, rowBG, true)
 				fb.c.drawSpans(textX1-auxW, y, textX1, row.Aux, rowBG, true)
 			} else {
 				fb.c.drawSpans(textX0, y, textX1, row.Main, rowBG, true)
@@ -1863,42 +1733,24 @@ func (fb *frameBuilder) renderList(section string, x0, y0, x1, y1 int, focused, 
 			fb.c.drawSpans(textX0, y, textX1, row.Main, rowBG, true)
 		}
 
-		if row.Selectable {
-			fb.addHit(HitRect{
-				X0:      contentX0,
-				Y0:      y,
-				X1:      contentX1,
-				Y1:      y + linesForThis,
-				Kind:    HitListRow,
-				Section: section,
-				RowIdx:  i,
-			})
+		if modal || row.Selectable {
+			fb.addHit(HitRect{X0: contentX0, Y0: y, X1: contentX1, Y1: y + linesForThis, Kind: hitKind, ID: hitID, Section: section, RowIdx: i})
 		}
 		y += linesForThis
 	}
 
 	if hasScrollbar && availH > 0 {
-		sbX := x1 - 1
-		thumbH := availH * visibleRows / len(rows)
-		if thumbH < 1 {
-			thumbH = 1
-		}
-		if thumbH > availH {
-			thumbH = availH
-		}
-		maxScroll := len(rows) - visibleRows
+		thumbH := min(max(availH*visibleRows/len(rows), 1), availH)
 		thumbTop := 0
-		if maxScroll > 0 {
+		if maxScroll := len(rows) - visibleRows; maxScroll > 0 {
 			thumbTop = scroll * (availH - thumbH) / maxScroll
 		}
 		for sy := 0; sy < availH; sy++ {
-			ch := "│"
-			fg := "#232a36"
+			ch, fg := "│", "#232a36"
 			if sy >= thumbTop && sy < thumbTop+thumbH {
-				ch = "┃"
-				fg = "#485468"
+				ch, fg = "┃", "#485468"
 			}
-			fb.c.setSingle(sbX, y0+sy, ch, cellStyle{fg: fg, bg: baseBG})
+			fb.c.setSingle(x1-1, y0+sy, ch, cellStyle{fg: fg, bg: baseBG})
 		}
 	}
 }
@@ -2057,34 +1909,14 @@ func (fb *frameBuilder) renderConfirmModal(width, height int) {
 		y++
 	}
 
-	btnY := y1 - 2
 	confirmLabel := m.ConfirmLabel
 	if confirmLabel == "" {
 		confirmLabel = ui("button.confirm")
 	}
-	cancelLabel := ui("button.cancel")
-
-	confirmW := displayWidth("  " + confirmLabel + "  ")
-	cancelW := displayWidth("  " + cancelLabel + "  ")
-	cx1 := ix1
-	cx0 := cx1 - confirmW
-	kx1 := cx0 - 2
-	kx0 := kx1 - cancelW
-	if kx0 < ix0 {
-		kx0 = ix0
-	}
-
-	cancelBG, cancelFG, cancelBold := colModalBtnBG, colTextFG, false
-	if m.FocusIdx == 0 {
-		cancelBG, cancelFG, cancelBold = colModalBtnFocusBG, "#ffffff", true
-	}
-	confirmBG, confirmFG, confirmBold := colModalDangerBG, colModalDangerFG, false
-	if m.FocusIdx == 1 {
-		confirmBG, confirmFG, confirmBold = colModalDangerFoc, "#ffffff", true
-	}
-
-	fb.drawButton(kx0, btnY, kx1, "modal-cancel", " "+cancelLabel+" ", cancelFG, cancelBG, cancelBold, HitModalButton)
-	fb.drawButton(cx0, btnY, cx1, "modal-confirm", " "+confirmLabel+" ", confirmFG, confirmBG, confirmBold, HitModalButton)
+	fb.drawModalActions(ix0, ix1, y1-2,
+		modalButtonSpec("modal-cancel", ui("button.cancel"), colTextFG, colModalBtnBG, colModalBtnFocusBG, m.FocusIdx == 0),
+		modalButtonSpec("modal-confirm", confirmLabel, colModalDangerFG, colModalDangerBG, colModalDangerFoc, m.FocusIdx == 1),
+	)
 }
 
 func (fb *frameBuilder) renderMkdirModal(width, height int) {
@@ -2121,39 +1953,16 @@ func (fb *frameBuilder) renderMkdirModal(width, height int) {
 		fb.c.drawText(ix0, y, ix1, truncateText(m.Error, avail), cellStyle{fg: "#f85149", bg: colModalBG})
 	}
 
-	btnY := y1 - 2
-	createLabel := ui("button.create")
-	cancelLabel := ui("button.cancel")
-	createW := displayWidth("  " + createLabel + "  ")
-	cancelW := displayWidth("  " + cancelLabel + "  ")
-	cx1 := ix1
-	cx0 := cx1 - createW
-	kx1 := cx0 - 2
-	kx0 := kx1 - cancelW
-	if kx0 < ix0 {
-		kx0 = ix0
-	}
-
-	cancelBG, cancelFG, cancelBold := colModalBtnBG, colTextFG, false
-	if m.FocusIdx == 1 {
-		cancelBG, cancelFG, cancelBold = colModalBtnFocusBG, "#ffffff", true
-	}
-	createBG, createFG, createBold := colModalCreateBG, colModalCreateFG, false
-	if m.FocusIdx == 2 {
-		createBG, createFG, createBold = colModalCreateFoc, "#ffffff", true
-	}
-
-	fb.drawButton(kx0, btnY, kx1, "modal-cancel", " "+cancelLabel+" ", cancelFG, cancelBG, cancelBold, HitModalButton)
-	fb.drawButton(cx0, btnY, cx1, "modal-create", " "+createLabel+" ", createFG, createBG, createBold, HitModalButton)
+	fb.drawModalActions(ix0, ix1, y1-2,
+		modalButtonSpec("modal-cancel", ui("button.cancel"), colTextFG, colModalBtnBG, colModalBtnFocusBG, m.FocusIdx == 1),
+		modalButtonSpec("modal-create", ui("button.create"), colModalCreateFG, colModalCreateBG, colModalCreateFoc, m.FocusIdx == 2),
+	)
 }
 
 func (fb *frameBuilder) renderDirectModal(width, height int) {
 	m := fb.st.Direct
-	hasHistory := len(m.Sessions) > 0 || len(m.List.Rows) > 0
 	histRows := m.List.Rows
-	if len(histRows) == 0 && len(m.Sessions) > 0 {
-		histRows = buildDirectSessionRows(m.Sessions)
-	}
+	hasHistory := len(histRows) > 0
 	wantH := 13
 	if hasHistory {
 		extra := len(histRows)
@@ -2188,22 +1997,7 @@ func (fb *frameBuilder) renderDirectModal(width, height int) {
 		y += 2
 	}
 
-	claudeLabel := ui("direct.claude_new")
-	if m.ResumeSID != "" {
-		claudeLabel = ui("direct.claude_resume")
-	}
-	choices := []struct {
-		id    string
-		label string
-	}{
-		{"direct-0", "1  " + claudeLabel},
-		{"direct-1", "2  ⚡ " + ui("direct.codex_tool")},
-		{"direct-2", "3  ⚡ " + ui("direct.agy_tool")},
-		{"direct-3", "4  ↻ " + ui("direct.agy_continue_tool")},
-		{"direct-4", "5  ↻ " + ui("direct.codex_resume_tool")},
-	}
-
-	for idx, ch := range choices {
+	for idx, ch := range directPickerChoices {
 		if y >= y1-2 {
 			break
 		}
@@ -2211,9 +2005,13 @@ func (fb *frameBuilder) renderDirectModal(width, height int) {
 		if m.FocusIdx == idx {
 			bg, fg, bold = colModalDirectFoc, "#ffffff", true
 		}
+		key := ch.ModalLabelKey
+		if ch.UsesResumeSID && m.ResumeSID != "" {
+			key = ch.ResumeLabelKey
+		}
 		fb.c.fillRect(ix0, y, ix1, y+1, bg)
-		fb.c.drawText(ix0+1, y, ix1-1, truncateText(ch.label, avail-2), cellStyle{fg: fg, bg: bg, bold: bold})
-		fb.addHit(HitRect{X0: ix0, Y0: y, X1: ix1, Y1: y + 1, Kind: HitModalButton, ID: ch.id})
+		fb.c.drawText(ix0+1, y, ix1-1, truncateText(string(ch.Hotkey)+"  "+ch.ModalIcon+ui(key), avail-2), cellStyle{fg: fg, bg: bg, bold: bold})
+		fb.addHit(HitRect{X0: ix0, Y0: y, X1: ix1, Y1: y + 1, Kind: HitModalButton, ID: ch.HitID})
 		y++
 	}
 
@@ -2222,74 +2020,14 @@ func (fb *frameBuilder) renderDirectModal(width, height int) {
 		y++
 		fb.c.drawText(ix0, y, ix1, truncateText(ui("direct.history_heading"), avail), cellStyle{fg: "#d29922", bg: colModalBG, bold: true})
 		y++
-		listY0 := y
-		listY1 := btnY - 1
-		if listY1 > listY0 {
-			fb.c.fillRect(ix0, listY0, ix1, listY1, colDirectListBG)
-			listFocused := m.FocusIdx == 5
-			scroll := m.List.Scroll
-			if scroll < 0 {
-				scroll = 0
-			}
-			if scroll >= len(histRows) {
-				scroll = len(histRows) - 1
-			}
-			fb.listRects["direct-history"] = [4]int{ix0, listY0, ix1, listY1}
-			fb.listHeight["direct-history"] = listY1 - listY0
-
-			for rowY, i := listY0, scroll; rowY < listY1 && i < len(histRows); rowY, i = rowY+1, i+1 {
-				row := histRows[i]
-				highlighted := i == m.List.Index
-				rbg := colDirectListBG
-				acc := " "
-				accFG := ""
-				if highlighted && listFocused {
-					rbg = colModalDirectFoc
-					acc = "▎"
-					accFG = "#f0b754"
-				} else if highlighted {
-					rbg = colRowUnfocusBG
-					acc = "▎"
-					accFG = "#41587a"
-				}
-				fb.c.fillRect(ix0, rowY, ix1, rowY+1, rbg)
-				fb.c.setSingle(ix0, rowY, acc, cellStyle{fg: accFG, bg: rbg})
-				tx0, tx1 := ix0+1, ix1-1
-				rowAvail := tx1 - tx0
-				auxW := spansWidth(row.Aux)
-				if auxW > rowAvail/2 {
-					auxW = rowAvail / 2
-				}
-				if auxW > 0 && rowAvail > auxW+6 {
-					fb.c.drawSpans(tx0, rowY, tx1-auxW-2, row.Main, rbg, true)
-					fb.c.drawSpans(tx1-auxW, rowY, tx1, row.Aux, rbg, true)
-				} else {
-					fb.c.drawSpans(tx0, rowY, tx1, row.Main, rbg, true)
-				}
-				fb.addHit(HitRect{
-					X0:      ix0,
-					Y0:      rowY,
-					X1:      ix1,
-					Y1:      rowY + 1,
-					Kind:    HitModalListRow,
-					ID:      "direct-history",
-					Section: "direct-history",
-					RowIdx:  i,
-				})
-			}
+		if listY1 := btnY - 1; listY1 > y {
+			histView := m.List
+			histView.Rows = histRows
+			fb.renderList("direct-history", ix0, y, ix1, listY1, m.FocusIdx == 5, false, false, &histView)
 		}
 	}
 
-	cancelLabel := ui("button.cancel")
-	cancelW := displayWidth("  " + cancelLabel + "  ")
-	kx1 := ix1
-	kx0 := kx1 - cancelW
-	if kx0 < ix0 {
-		kx0 = ix0
-	}
-	cancelBG, cancelFG, cancelBold := colModalBtnBG, colTextFG, false
-	if m.FocusIdx == 6 {
-		cancelBG, cancelFG, cancelBold = colModalBtnFocusBG, "#ffffff", true
-	}
-	fb.drawButton(kx0, btnY, kx1, "direct-cancel", " "+cancelLabel+" ", cancelFG, cancelBG, cancelBold, HitModalButton)
+	fb.drawModalActions(ix0, ix1, btnY,
+		modalButtonSpec("direct-cancel", ui("button.cancel"), colTextFG, colModalBtnBG, colModalBtnFocusBG, m.FocusIdx == 6),
+	)
 }

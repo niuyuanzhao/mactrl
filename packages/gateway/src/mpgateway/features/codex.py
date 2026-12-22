@@ -18,7 +18,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from .record import SyncOutcome, read_record, write_record_inplace
+from .record import SyncOutcome, load_revision, publish_record
 
 FEATURES = ("auto_review_policy", "guardian_v2_async", "guardian_json_contract")
 DEFAULT_CANDIDATES = (
@@ -217,14 +217,16 @@ def validate_definitions(config: Any) -> dict[str, Any]:
 def sync(path: Path, *, binary: Path | str | None = None, check: bool = False, today: str | None = None,
          candidates: Sequence[Path] = DEFAULT_CANDIDATES) -> SyncOutcome:
     """Re-extract into ``path``; ``check`` reports without writing."""
-    if path.exists():
-        try:
-            config = validate_definitions(read_record(path))
-        except (OSError, ValueError) as exc:
-            return SyncOutcome("failed", False, f"codex definitions unreadable ({type(exc).__name__}); nothing changed",
-                               exit_code=1)
-    else:
-        config = {"client": "codex", "_comment": DEFAULT_COMMENT, "extracted": {}}
+    prior, err = load_revision(
+        path,
+        validate_definitions,
+        label="codex definitions",
+        default=lambda: {"client": "codex", "_comment": DEFAULT_COMMENT, "extracted": {}},
+    )
+    if err is not None:
+        return err
+    assert prior is not None
+    config = prior.doc
     try:
         report = extract(binary, candidates)
     except BinaryNotFound:
@@ -240,11 +242,9 @@ def sync(path: Path, *, binary: Path | str | None = None, check: bool = False, t
     if unchanged:
         return (SyncOutcome("failed", False, f"anchors failing: {sorted(broken)}", exit_code=1) if broken
                 else SyncOutcome("ok", True))
-    if not check:
-        try:
-            write_record_inplace(path, {**config, "extracted": block}, validate_definitions)
-        except (OSError, ValueError) as exc:
-            return SyncOutcome("failed", False, f"write failed and was restored ({type(exc).__name__})", exit_code=1)
+    write_err = publish_record(prior, {**config, "extracted": block}, validate_definitions, check=check)
+    if write_err is not None:
+        return write_err
     verified = sum(1 for spec in block["features"].values() if spec.get("verified") is True)
     message = f"codex={block['binary'].get('version') or 'unknown'} verified={verified}/{len(block['features'])}"
     if broken:

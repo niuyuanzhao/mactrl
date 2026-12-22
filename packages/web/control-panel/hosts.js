@@ -133,18 +133,16 @@ export function createHostsPage(kit) {
 
   let isOpen = false; // the shell shows this page
   let disposed = false;
-  let on = false; // sampling loop wanted; independent of timer (null while a round is in flight)
-  let timer = null; // pending next-round timer, null when none is pending
-  let busy = false; // re-entrancy lock: one round at a time
-  let gen = 0; // generation: stop/close and Colab actions drop late rounds
-  let ctl = null; // AbortController of the in-flight round
-  let listCtl = null; // AbortController of the in-flight /api/hosts read
+  let on = false; // sampling is wanted while the page is visible
+  let reading = false;
+  const LIST_OBS_KEY = 'hosts:list';
   let rows = []; // last sampled hosts
   let list = null; // /api/hosts inventory with resolution pre-checks
   let hist = {}; // alias -> [{cpu, gpus}] for sparklines
   let editing = false;
   let draft = null;
   let dom = null; // patchable layout of the card view; null forces a full rebuild
+  let keyedCollection = null;
 
   const metricRefs = new WeakMap();
   const hostRefs = new WeakMap();
@@ -209,7 +207,10 @@ export function createHostsPage(kit) {
     formatUptime,
     stateMeta,
     repaint: () => { if (isOpen) paint(); },
-    invalidate: () => { gen += 1; },
+    invalidate: () => {
+      observer.invalidate();
+      if (reading && on && !editing) observer.wake();
+    },
   });
 
   // ── Host card ──────────────────────────────────────────────────────────────────────────
@@ -336,9 +337,11 @@ export function createHostsPage(kit) {
     return ft;
   }
 
-  // Cards are patched in place by key so sparklines and an active Colab hover survive a round.
+  // Cards are patched in place by key via shared reconcileKeyed so sparklines and active Colab hover survive a round.
   function paint() {
     if (editing) {
+      keyedCollection?.dispose();
+      keyedCollection = null;
       dom = null;
       root.textContent = '';
       paintEditor();
@@ -352,44 +355,40 @@ export function createHostsPage(kit) {
       : (list || []).map((h) => ({ alias: h.alias, label: h.label, state: 'sampling' }));
 
     if (!dom || dom.hd.parentNode !== root) {
+      keyedCollection?.dispose();
+      keyedCollection = null;
       root.textContent = '';
       dom = { hd: kit.el('div', 'svc-hd'), errEl: null, cloud: null, hostMap: new Map(), ft: footer() };
     }
     dom.hd.textContent = rows.length ? STRINGS.hostCount(rows.length, bad) : STRINGS.sampling;
-    const desired = [dom.hd];
+    const entries = [{ id: '__hd__', node: dom.hd }];
     if (errText) {
       dom.errEl = dom.errEl || kit.el('div', 'err');
       dom.errEl.textContent = errText;
-      desired.push(dom.errEl);
+      entries.push({ id: '__err__', node: dom.errEl });
     } else {
       dom.errEl = null;
     }
     dom.cloud = cloud.render(dom.cloud);
-    desired.push(...dom.cloud.nodes);
+    for (const item of dom.cloud.entries) entries.push(item);
     const nextHost = new Map();
     for (const h of rowsToDraw) {
       const prev = dom.hostMap.get(h.alias);
       const card = prev ? updateHostCard(prev, h) : hostCard(h);
       nextHost.set(h.alias, card);
-      desired.push(card);
+      entries.push({ id: `host:${h.alias}:${hostShapeSig(h)}`, node: card });
     }
     dom.hostMap = nextHost;
-    desired.push(dom.ft);
-
-    const keep = new Set(desired);
-    for (let ch = root.firstChild; ch;) {
-      const next = ch.nextSibling;
-      if (!keep.has(ch)) ch.remove();
-      ch = next;
-    }
-    let cursor = root.firstChild;
-    for (const node of desired) {
-      if (cursor === node) cursor = cursor.nextSibling;
-      else root.insertBefore(node, cursor);
-    }
+    entries.push({ id: '__ft__', node: dom.ft });
+    keyedCollection = kit.reconcileKeyed(root, entries, {
+      create: (entry) => entry.node,
+      patch: () => {},
+    });
   }
 
   function failHosts(message) {
+    keyedCollection?.dispose();
+    keyedCollection = null;
     dom = null;
     kit.failIn(root, message);
   }
@@ -398,10 +397,7 @@ export function createHostsPage(kit) {
   function startEdit() {
     draft = (list || []).map((h) => ({ alias: h.alias, label: h.label }));
     editing = true;
-    kit.cancel(timer);
-    timer = null;
-    ctl?.abort();
-    ctl = null;
+    observer.suspend();
     paint();
   }
 
@@ -415,50 +411,29 @@ export function createHostsPage(kit) {
 
   // Aliases and labels only: HostName/Port/User stay in ~/.ssh/config, the single source of truth.
   function paintEditor() {
-    root.appendChild(kit.el('div', 'svc-hd', STRINGS.editHint));
-    const sec = kit.el('section', 'svc-rt');
-    const ul = kit.el('ul');
-    draft.forEach((h, i) => {
-      const li = kit.el('li');
-      const r = kit.el('div', 'r1 r1h');
-      const up = kit.button(STRINGS.moveUp, '', '', () => {
-        draft.splice(i - 1, 0, draft.splice(i, 1)[0]);
-        paint();
-      });
-      up.disabled = i === 0;
-      r.append(
-        textInput(h.alias, STRINGS.aliasPlaceholder, (v) => { h.alias = v.trim(); }),
-        textInput(h.label || '', STRINGS.labelPlaceholder, (v) => { h.label = v; }),
-        up,
-        kit.button(STRINGS.remove, '', STRINGS.removeTitle, () => {
-          draft.splice(i, 1);
-          paint();
-        }),
-      );
-      li.appendChild(r);
-      ul.appendChild(li);
-    });
-    sec.appendChild(ul);
-    const add = kit.el('div', 'svc-pick');
-    const addBtn = kit.button(STRINGS.addHost, '', '', () => {
-      draft.push({ alias: '', label: '' });
-      paint();
-    });
-    addBtn.setAttribute('aria-label', STRINGS.addHostLabel);
-    add.appendChild(addBtn);
-    sec.appendChild(add);
-    root.appendChild(sec);
-
-    const ft = kit.el('div', 'svc-ft');
-    const save = kit.button(STRINGS.save, '', '', () => saveHosts(save));
-    const cancel = kit.button(STRINGS.cancel, 'ghost', '', () => {
-      editing = false;
-      draft = null;
-      paint();
-      if (on && !busy && timer === null) tick();
-    });
-    ft.append(save, cancel);
-    root.appendChild(ft);
+    root.appendChild(kit.listEditor({
+      hint: STRINGS.editHint,
+      items: draft,
+      renderRow(h, i) {
+        const r = kit.el('div', 'r1 r1h');
+        const up = kit.button(STRINGS.moveUp, '', '', () => { draft.splice(i - 1, 0, draft.splice(i, 1)[0]); paint(); });
+        up.disabled = i === 0;
+        r.append(
+          textInput(h.alias, STRINGS.aliasPlaceholder, (v) => { h.alias = v.trim(); }),
+          textInput(h.label || '', STRINGS.labelPlaceholder, (v) => { h.label = v; }),
+          up,
+          kit.button(STRINGS.remove, '', STRINGS.removeTitle, () => { draft.splice(i, 1); paint(); }),
+        );
+        return r;
+      },
+      createEmpty: () => { draft.push({ alias: '', label: '' }); paint(); },
+      addLabel: STRINGS.addHost,
+      addAriaLabel: STRINGS.addHostLabel,
+      saveLabel: STRINGS.save,
+      cancelLabel: STRINGS.cancel,
+      onSave: (save) => saveHosts(save),
+      onCancel: () => { editing = false; draft = null; paint(); if (on) observer.wake(); },
+    }));
   }
 
   // No optimistic UI: after a successful save the list is re-read from the server.
@@ -474,25 +449,23 @@ export function createHostsPage(kit) {
     btn.textContent = STRINGS.saved;
     await loadHostList();
     if (isOpen) paint();
-    if (on && !busy && timer === null) tick();
+    if (on) observer.wake();
   }
 
-  // ── Sampling loop: a self-rescheduling timer, never an interval, so rounds cannot overlap ──
-  async function tick() {
-    if (busy || editing) return;
-    busy = true;
-    const myGen = gen;
-    const round = new AbortController();
-    ctl = round;
-    const opts = { signal: round.signal, timeoutMs: SLOW_REQUEST_MS };
-    try {
-      // VPN and Colab ride the same round; their failures never break the host view.
-      const [r, rv, rc] = await Promise.all([
-        kit.api.getJson('/api/hosts/stats', opts),
-        kit.api.getJson('/api/vpnbox/status', opts),
-        kit.api.getJson(`/api/colab/status?range=${encodeURIComponent(cloud.range)}`, opts),
-      ]);
-      if (round.signal.aborted || myGen !== gen) return;
+  const observer = kit.pollSnapshot({
+    want: () => on && !editing, intervalMs: HOST_EVERY_MS,
+    async read({ signal }) {
+      reading = true;
+      const opts = { signal, timeoutMs: SLOW_REQUEST_MS };
+      try {
+        return await Promise.all([
+          kit.api.getJson('/api/hosts/stats', opts),
+          kit.api.getJson('/api/vpnbox/status', opts),
+          kit.api.getJson(`/api/colab/status?range=${encodeURIComponent(cloud.range)}`, opts),
+        ]);
+      } finally { reading = false; }
+    },
+    accept([r, rv, rc]) {
       if (kit.isAuth(r)) return;
       if (!r.ok) throw new Error(kit.replyText(r, `HTTP ${r.status}`));
       if (!isObject(r.data)) throw new Error(STRINGS.invalidReply);
@@ -500,68 +473,41 @@ export function createHostsPage(kit) {
       rows = Array.isArray(r.data.hosts) ? r.data.hosts : [];
       for (const h of rows) {
         const series = hist[h.alias] || (hist[h.alias] = []);
-        series.push({
-          cpu: num(h.cpu) ? h.cpu : null,
-          gpus: (h.gpus || []).map((g) => (num(g.util) ? g.util : null)),
-        });
+        series.push({ cpu: num(h.cpu) ? h.cpu : null, gpus: (h.gpus || []).map((g) => (num(g.util) ? g.util : null)) });
         if (series.length > HOST_KEEP) series.shift();
       }
-      // An open editor or inline confirmation must not be wiped by a repaint.
-      if (!editing && !root.querySelector('.svc-ask')) paint();
-    } catch (e) {
-      if (!round.signal.aborted && myGen === gen && !editing && !rows.length) failHosts(STRINGS.sampleFailed(e.message));
-    } finally {
-      if (ctl === round) ctl = null;
-      busy = false;
-      // A stale round must not schedule the next one, but if a restart happened while it was in
-      // flight (its tick bounced off the lock) the loop is resumed here instead of left dead.
-      if (on && !editing && myGen === gen) {
-        timer = kit.later(() => {
-          timer = null;
-          tick();
-        }, HOST_EVERY_MS);
-      } else if (on && !editing && timer === null) {
-        tick();
-      }
-    }
-  }
+      if (!root.querySelector('.svc-ask')) paint();
+    },
+    onError(e) { if (!rows.length) failHosts(STRINGS.sampleFailed(e.message)); },
+  });
 
   function start() {
     if (on) return;
     on = true;
     // Paint before the first round: sampling takes seconds and a blank page reads as broken.
     paint();
-    if (!editing) tick();
+    if (!editing) observer.wake();
   }
 
   function stop() {
     on = false;
-    kit.cancel(timer);
-    timer = null;
-    gen += 1;
-    ctl?.abort();
-    ctl = null;
+    observer.suspend();
     cloud.abort();
   }
 
   async function loadHostList() {
-    listCtl?.abort();
-    const read = new AbortController();
-    listCtl = read;
-    const res = await kit.api.getJson('/api/hosts', { signal: read.signal, timeoutMs: SLOW_REQUEST_MS });
-    if (listCtl === read) listCtl = null;
-    if (read.signal.aborted || !isOpen) return;
-    if (!res.ok || !isObject(res.data)) return; // the inventory is optional for reading samples
-    list = Array.isArray(res.data.hosts) ? res.data.hosts : [];
-    // The list usually lands before the first round: repaint so the skeleton cards appear.
-    if (!editing && !rows.length) paint();
+    await kit.observe(LIST_OBS_KEY, ({ signal }) => kit.api.getJson('/api/hosts', { signal, timeoutMs: SLOW_REQUEST_MS }), (res) => {
+      if (!isOpen || !res?.ok || !isObject(res.data)) return; // the inventory is optional for reading samples
+      list = Array.isArray(res.data.hosts) ? res.data.hosts : [];
+      // The list usually lands before the first round: repaint so the skeleton cards appear.
+      if (!editing && !rows.length) paint();
+    });
   }
 
   function close() {
     isOpen = false;
     stop();
-    listCtl?.abort();
-    listCtl = null;
+    kit.cancelObservation(LIST_OBS_KEY);
   }
 
   return {
@@ -586,6 +532,7 @@ export function createHostsPage(kit) {
     },
     dispose() {
       close();
+      observer.dispose();
       disposed = true;
       dom = null;
     },

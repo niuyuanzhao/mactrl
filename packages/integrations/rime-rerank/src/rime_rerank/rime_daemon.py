@@ -5,12 +5,10 @@ from __future__ import annotations
 import argparse
 from collections.abc import Callable, Mapping, Sequence
 import errno
-import fcntl
 import json
 import math
 import os
 from pathlib import Path
-import secrets
 import select
 import stat
 import sys
@@ -18,6 +16,7 @@ import time
 from typing import Any
 
 from mpcore.launchd import ServiceSpec
+from mpcore.scoped_fs import file_snapshot, open_scoped_regular, stage_and_publish_pinned
 
 from .rime_backends import (
     DEFAULT_GATEWAY_URL,
@@ -36,10 +35,7 @@ DEFAULT_REQUEST_PATH = "/private/tmp/rime_context_rerank.in"
 DEFAULT_RESPONSE_PATH = "/private/tmp/rime_context_rerank.out"
 DEFAULT_BACKEND = "gen:im-model"
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-_READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
 _EVENT_FLAGS = getattr(os, "O_EVTONLY", os.O_RDONLY) | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
-_LOCK_FLAGS = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
-_TMP_WRITE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
 _FileSignature = tuple[int, int, int, int, int]
 _DEFAULT_LAUNCHD_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
@@ -91,41 +87,23 @@ def _open_parent_dir_fd(parent: Path, field: str) -> int:
         raise
 
 
-def _write_all_fd(fd: int, data: bytes) -> None:
-    view = memoryview(data)
-    written = 0
-    while written < len(view):
-        step = os.write(fd, view[written:])
-        if step <= 0:
-            raise OSError("Short write while publishing rerank response.")
-        written += step
-
-
-def _fsync_dir_fd(dir_fd: int) -> None:
-    try:
-        os.fsync(dir_fd)
-    except OSError as exc:
-        if exc.errno not in (errno.EINVAL, errno.EBADF, errno.EPERM):
-            raise
-
-
 def _read_bounded_regular_file(path: Path | str, *, max_bytes: int = MAX_RERANK_REQUEST_BYTES) -> bytes:
     """Open path anchored at a non-symlink parent dir_fd without following symlinks or blocking on FIFOs."""
     parent, leaf = _validate_file_path(path, "Rerank input path")
     parent_fd = _open_parent_dir_fd(parent, "Rerank input path")
     try:
         try:
-            fd = os.open(leaf, _READ_FLAGS, dir_fd=parent_fd)
+            fd = open_scoped_regular(leaf, dir_fd=parent_fd)
         except OSError as exc:
             if exc.errno == errno.ELOOP:
                 raise ValueError("Rerank input path must not be a symlink.") from exc
             if exc.errno == errno.EISDIR:
                 raise ValueError("Rerank input path must be a regular file.") from exc
             raise
+        except ValueError as exc:
+            raise ValueError("Rerank input path must be a regular file.") from exc
         try:
             st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
-                raise ValueError("Rerank input path must be a regular file.")
             if st.st_size > max_bytes:
                 raise ValueError(f"Rerank input exceeds {max_bytes} bytes.")
             chunks = bytearray()
@@ -148,63 +126,21 @@ def _write_atomic_pinned(output_path: Path | str, data: bytes) -> None:
     parent, leaf = _validate_file_path(output_path, "Rerank output path")
     parent_fd = _open_parent_dir_fd(parent, "Rerank output path")
     try:
-        lock_name = f".{leaf}.lock"
         try:
-            lock_fd = os.open(lock_name, _LOCK_FLAGS, 0o600, dir_fd=parent_fd)
+            existing = os.lstat(leaf, dir_fd=parent_fd)
+        except FileNotFoundError:
+            existing = None
+        if existing is not None:
+            if stat.S_ISLNK(existing.st_mode):
+                raise ValueError("Rerank output path must not be a symlink.")
+            if not stat.S_ISREG(existing.st_mode):
+                raise ValueError("Rerank output path must be a regular file.")
+        try:
+            stage_and_publish_pinned(parent_fd, leaf, data, file_mode=0o600)
         except OSError as exc:
             if exc.errno == errno.ELOOP:
                 raise ValueError("Rerank output lock path must not be a symlink.") from exc
             raise
-        try:
-            lock_st = os.fstat(lock_fd)
-            if not stat.S_ISREG(lock_st.st_mode):
-                raise ValueError("Rerank output lock path must be a regular file.")
-            fcntl.flock(lock_fd, fcntl.LOCK_EX)
-            try:
-                try:
-                    existing = os.lstat(leaf, dir_fd=parent_fd)
-                except FileNotFoundError:
-                    existing = None
-                if existing is not None:
-                    if stat.S_ISLNK(existing.st_mode):
-                        raise ValueError("Rerank output path must not be a symlink.")
-                    if not stat.S_ISREG(existing.st_mode):
-                        raise ValueError("Rerank output path must be a regular file.")
-
-                tmp_name: str | None = None
-                tmp_fd: int | None = None
-                for _ in range(32):
-                    candidate = f".{leaf}.{secrets.token_hex(8)}.tmp"
-                    try:
-                        tmp_fd = os.open(candidate, _TMP_WRITE_FLAGS, 0o600, dir_fd=parent_fd)
-                        tmp_name = candidate
-                        break
-                    except FileExistsError:
-                        continue
-                if tmp_fd is None or tmp_name is None:
-                    raise OSError("Unable to allocate unique temporary output file.")
-
-                replaced = False
-                try:
-                    try:
-                        _write_all_fd(tmp_fd, data)
-                        os.fchmod(tmp_fd, 0o600)
-                        os.fsync(tmp_fd)
-                    finally:
-                        os.close(tmp_fd)
-                    os.replace(tmp_name, leaf, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
-                    replaced = True
-                    _fsync_dir_fd(parent_fd)
-                finally:
-                    if not replaced:
-                        try:
-                            os.unlink(tmp_name, dir_fd=parent_fd)
-                        except OSError:
-                            pass
-            finally:
-                fcntl.flock(lock_fd, fcntl.LOCK_UN)
-        finally:
-            os.close(lock_fd)
     finally:
         os.close(parent_fd)
 
@@ -265,7 +201,7 @@ def _input_signature(path: Path | str) -> _FileSignature | None:
             return None
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
             return None
-        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+        return file_snapshot(st)
     finally:
         os.close(parent_fd)
 
@@ -546,7 +482,29 @@ def _env_help(dest: str, text: str) -> str:
     return f"{text} Default: ${name}, else {default!r}."
 
 
-def _build_parser() -> argparse.ArgumentParser:
+def _apply_env_defaults(
+    args: argparse.Namespace, environ: Mapping[str, str], parser: argparse.ArgumentParser,
+) -> None:
+    """Fill options not given on the command line from RIME_CONTEXT_RERANK_*, else the built-in default.
+
+    Only consulted variables are parsed, so a bad value under an explicit flag is ignored; a bad
+    consulted value is a usage error (exit 2) naming the variable.
+    """
+    for dest, (name, parse, default) in _ENV_DEFAULTS.items():
+        if getattr(args, dest) is not None:
+            continue
+        raw = environ.get(name, "")
+        if raw == "":
+            setattr(args, dest, default)
+            continue
+        try:
+            setattr(args, dest, parse(raw))
+        except argparse.ArgumentTypeError as exc:
+            parser.error(f"{name} {exc}")
+
+
+def main(argv: Sequence[str] | None = None, environ: Mapping[str, str] | None = None) -> int:
+    """CLI entrypoint for ``python -m rime_rerank.rime_daemon``; ``environ`` defaults to ``os.environ``."""
     parser = argparse.ArgumentParser(
         prog="rime-rerank-daemon", description="Rime rerank and generative helper over file IPC.")
     # Environment-backed options default to None; _apply_env_defaults fills them after parsing.
@@ -574,33 +532,6 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--verbose", action=argparse.BooleanOptionalAction, default=None,
                         help=_env_help("verbose", "Log one ranking summary line per request to stderr."))
     parser.add_argument("--json", dest="emit_json", action="store_true", help="Emit a JSON result on stdout.")
-    return parser
-
-
-def _apply_env_defaults(
-    args: argparse.Namespace, environ: Mapping[str, str], parser: argparse.ArgumentParser,
-) -> None:
-    """Fill options not given on the command line from RIME_CONTEXT_RERANK_*, else the built-in default.
-
-    Only consulted variables are parsed, so a bad value under an explicit flag is ignored; a bad
-    consulted value is a usage error (exit 2) naming the variable.
-    """
-    for dest, (name, parse, default) in _ENV_DEFAULTS.items():
-        if getattr(args, dest) is not None:
-            continue
-        raw = environ.get(name, "")
-        if raw == "":
-            setattr(args, dest, default)
-            continue
-        try:
-            setattr(args, dest, parse(raw))
-        except argparse.ArgumentTypeError as exc:
-            parser.error(f"{name} {exc}")
-
-
-def main(argv: Sequence[str] | None = None, environ: Mapping[str, str] | None = None) -> int:
-    """CLI entrypoint for ``python -m rime_rerank.rime_daemon``; ``environ`` defaults to ``os.environ``."""
-    parser = _build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
     _apply_env_defaults(args, os.environ if environ is None else environ, parser)
     waker: KqueueWaker | None = None

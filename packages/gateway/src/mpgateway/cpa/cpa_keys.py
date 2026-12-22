@@ -33,13 +33,22 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
+import yaml
 
 from mpcore.credentials import CredentialBroker, SecretRef
 from mpcore.fs import sha256_hex, write_file_locked
+from mpcore.resource import ManifestError, owned_yaml_edit
 
 from . import CpaSettings, resolve_cpa_settings
-from .cpa_config import CpaConfigError, is_v8, read_provider_groups, splice_provider_groups, write_config
-from .cpa_sync import DEFAULT_CONF, DEFAULT_CPA_BASE, cpa_models
+from .cpa_config import (
+    CpaConfigError,
+    _node_data,
+    is_v8,
+    read_provider_groups,
+    splice_provider_groups,
+    write_config,
+)
+from .cpa_sync import DEFAULT_CONF, DEFAULT_CPA_BASE, cpa_models, observed_models
 
 OPENAI_KEY_RE = re.compile(r"\Ask-(?!ant-)[A-Za-z0-9_-]{20,512}\Z")
 CLAUDE_KEY_RE = re.compile(r"\Ask-ant-[A-Za-z0-9_-]{16,512}\Z")
@@ -250,88 +259,79 @@ def apply_group(text: str, profile: GroupProfile, api_key: str | None) -> str:
     )
 
 
-def prefixed_models(text: str, base: str, prefix: str, *,
-                    transport: httpx.BaseTransport | None = None) -> list[str] | None:
-    ids = cpa_models(text, base, transport=transport)
+def _filter_prefixed(ids: set[str] | None, prefix: str) -> list[str] | None:
     return None if ids is None else sorted(name for name in ids if isinstance(name, str) and name.startswith(prefix + "/"))
 
 
-# ── Vertex route wiring (routes.yaml line edit) ─────────────────────────
+def prefixed_models(text: str, base: str, prefix: str, *,
+                    transport: httpx.BaseTransport | None = None) -> list[str] | None:
+    """Return sorted CPA model ids with ``prefix/``, or None when CPA is unreachable."""
+    return _filter_prefixed(cpa_models(text, base, transport=transport), prefix)
 
-_ROUTE_KEY_RE = re.compile(r"^(\s*)([A-Za-z_][\w.-]*):\s*$")
-_CAND_ITEM_RE = re.compile(r"^(\s*)-\s+upstream:\s*(.+?)\s*$")
-_CAND_ATTR_RE = re.compile(r"^(\s*)(provider|image|efforts):\s*(.+?)\s*$")
 
-
-def _route_candidates(lines: Sequence[str], route_name: str) -> list[dict[str, Any]]:
-    start = next((i + 1 for i, line in enumerate(lines) if re.match(r"^routes:\s*$", line)), None)
-    if start is None:
-        raise CpaConfigError("missing_routes_block")
-    end = next((i for i in range(start, len(lines)) if lines[i].strip() and not lines[i].lstrip().startswith("#")
-                and not lines[i][:1].isspace()), len(lines))
-    base = next((len(m.group(1)) for i in range(start, end) if (m := _ROUTE_KEY_RE.match(lines[i]))), 2)
-    r_start = next((i + 1 for i in range(start, end)
-                    if (m := _ROUTE_KEY_RE.match(lines[i])) and len(m.group(1)) == base and m.group(2) == route_name),
-                   None)
-    if r_start is None:
-        raise CpaConfigError("missing_route:" + route_name)
-    r_end = next((i for i in range(r_start, end)
-                  if (m := _ROUTE_KEY_RE.match(lines[i])) and len(m.group(1)) == base), end)
-    out: list[dict[str, Any]] = []
-    current: dict[str, Any] | None = None
-    for i in range(r_start, r_end):
-        line = lines[i]
-        match = _CAND_ITEM_RE.match(line)
-        if match:
-            if current is not None:
-                out.append(current)
-            current = {"upstream": match.group(2), "provider": None, "image": None, "efforts": None,
-                       "lo": i, "indent": len(match.group(1))}
-            continue
-        if current is None:
-            continue
-        attr = _CAND_ATTR_RE.match(line)
-        if attr and len(attr.group(1)) > current["indent"]:
-            current[attr.group(2)] = (attr.group(3).strip().lower() in ("true", "yes", "on", "1")
-                                      if attr.group(2) == "image" else attr.group(3))
-        elif line.strip() and not line.lstrip().startswith("#"):
-            out.append(current)
-            current = None
-    if current is not None:
-        out.append(current)
-    return out
-
+# ── Vertex route wiring (routes.yaml owned YAML edit) ───────────────────
 
 def render_vertex_routes(text: str, spec: Mapping[str, Any]) -> str:
     """Prepend ``vertex-api/<alias>`` ahead of each route's same-model source candidate; idempotent."""
     validated = validate_vertex_spec(spec)
     models = {m["alias"]: m for m in validated["models"]}
-    lines = text.split("\n")
-    inserts: list[tuple[int, list[str]]] = []
+    try:
+        doc = yaml.safe_load(text)
+    except yaml.YAMLError:
+        raise CpaConfigError("routes_not_yaml") from None
+    if not isinstance(doc, Mapping) or not isinstance(doc.get("routes"), Mapping):
+        raise CpaConfigError("missing_routes_block")
+    updated = text
     for route, alias in validated["routes"].items():
+        if route not in doc["routes"]:
+            raise CpaConfigError("missing_route:" + route)
         model = models[alias]
-        members = _route_candidates(lines, route)
-        source = next((m for m in members if m["upstream"] in model["sources"]), None)
-        if source is None:
-            raise CpaConfigError("missing_same_model_source:" + route)
-        if source["image"] is None or source["efforts"] is None:
-            raise CpaConfigError("source_missing_image_or_efforts:" + route)
-        added = {"upstream": "vertex-api/" + alias, "provider": "anthropic",
-                 "image": source["image"], "efforts": source["efforts"]}
-        existing = [m for m in members if m["upstream"].startswith("vertex-api/")]
-        if existing:
-            if (len(existing) != 1 or any(existing[0][k] != v for k, v in added.items())
-                    or members.index(existing[0]) != members.index(source) - 1):
-                raise CpaConfigError("conflicting_vertex_candidate:" + route)
-            continue
-        pad = " " * source["indent"]
-        sub = " " * (source["indent"] + 2)
-        block = [f"{pad}- upstream: {added['upstream']}", f"{sub}provider: {added['provider']}",
-                 f"{sub}image: {'true' if added['image'] else 'false'}", f"{sub}efforts: {added['efforts']}"]
-        inserts.append((source["lo"], block))
-    for at, block in sorted(inserts, reverse=True):
-        lines[at:at] = block
-    return "\n".join(lines)
+
+        def _patch_route(node: Any, start: int, end: int, cur: str = updated,
+                         r_name: str = route, r_alias: str = alias, r_model: Mapping[str, Any] = model) -> str:
+            if not isinstance(node, yaml.SequenceNode) or node.flow_style:
+                raise CpaConfigError("missing_same_model_source:" + r_name)
+            members = _node_data(node)
+            source_idx = next(
+                (i for i, m in enumerate(members) if isinstance(m, Mapping) and m.get("upstream") in r_model["sources"]),
+                None,
+            )
+            if source_idx is None:
+                raise CpaConfigError("missing_same_model_source:" + r_name)
+            source = members[source_idx]
+            image, efforts = source.get("image"), source.get("efforts")
+            if not isinstance(image, bool) or not isinstance(efforts, Mapping) or not efforts:
+                raise CpaConfigError("source_missing_image_or_efforts:" + r_name)
+            added = {"upstream": "vertex-api/" + r_alias, "provider": "anthropic", "image": image, "efforts": dict(efforts)}
+            existing = [
+                (i, m) for i, m in enumerate(members)
+                if isinstance(m, Mapping) and isinstance(m.get("upstream"), str) and m["upstream"].startswith("vertex-api/")
+            ]
+            if existing:
+                if len(existing) != 1 or existing[0][0] != source_idx - 1 or any(existing[0][1].get(k) != v for k, v in added.items()):
+                    raise CpaConfigError("conflicting_vertex_candidate:" + r_name)
+                return cur[start:end]
+            src_node = node.value[source_idx]
+            eff_node = next(v for k, v in src_node.value if isinstance(k, yaml.ScalarNode) and k.value == "efforts")
+            efforts_text = (
+                "{" + ", ".join(f"{k}: {v}" for k, v in efforts.items()) + "}"
+                if isinstance(eff_node, yaml.MappingNode) and not eff_node.flow_style
+                else cur[eff_node.start_mark.index:eff_node.end_mark.index].strip()
+            )
+            dash = node.start_mark.column
+            pad, sub = " " * dash, " " * (dash + 2)
+            block = (
+                f"{pad}- upstream: {added['upstream']}\n{sub}provider: anthropic\n"
+                f"{sub}image: {'true' if image else 'false'}\n{sub}efforts: {efforts_text}\n"
+            )
+            s_line = cur.rfind("\n", 0, src_node.start_mark.index) + 1
+            return (block[dash:] + pad + cur[start:end]) if s_line < start else (cur[start:s_line] + block + cur[s_line:end])
+
+        try:
+            updated = owned_yaml_edit(updated, key_path=("routes", route), patch_fn=_patch_route).text
+        except ManifestError:
+            raise CpaConfigError("routes_edit_rejected:" + route) from None
+    return updated
 
 
 def write_vertex_routes(path: Path, spec: Mapping[str, Any]) -> bool:
@@ -395,15 +395,16 @@ def _run_group(
         print(f"Wrote {profile.group_name} (keys={state['key_count']}, sha256_8={state['fingerprints']}, mode=0600).")
     settle = 0.0 if args.offline else args.settle
     if settle > 0:
-        deadline = time.monotonic() + settle
         want_nonempty = api_key is not None
-        models = None
-        while time.monotonic() < deadline:
-            models = prefixed_models(after, args.cpa_base, profile.prefix, transport=transport)
-            if models is not None and (bool(models) == want_nonempty):
-                print(f"CPA hot reload ready: {len(models)} {profile.prefix}/* models.")
-                return 0
-            sleep(0.5)
+        ids, ok = observed_models(
+            after, args.cpa_base,
+            accept=lambda obs: (m := _filter_prefixed(obs, profile.prefix)) is not None and bool(m) == want_nonempty,
+            settle_s=settle, transport=transport, sleep=sleep,
+        )
+        models = _filter_prefixed(ids, profile.prefix)
+        if ok and models is not None:
+            print(f"CPA hot reload ready: {len(models)} {profile.prefix}/* models.")
+            return 0
         detail = "unreachable" if models is None else f"{len(models)} {profile.prefix}/* models"
         print(f"CPA hot reload not confirmed within {settle:g}s (last: {detail}).", file=sys.stderr)
         return 3
@@ -444,14 +445,6 @@ def default_web_bridge_env_file(
         raw_root = (source.get("DOCKER_DATA_ROOT") or "").strip()
         root = Path(raw_root).expanduser() if raw_root else None
     return (root / bridge.env_subdir / ".env") if root is not None else None
-
-
-def default_aistudio_env_file(
-    env: Mapping[str, str] | None = None,
-    *,
-    settings: CpaSettings | None = None,
-) -> Path | None:
-    return default_web_bridge_env_file("aistudio", env, settings=settings)
 
 
 def _resolve_spec(args: argparse.Namespace, *, settings: CpaSettings | None = None) -> Path:

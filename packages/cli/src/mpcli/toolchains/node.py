@@ -11,9 +11,9 @@ from typing import Any
 from packaging.version import InvalidVersion, Version
 
 from mpcli.machine import MachineContext, machine_context
-from mpcli.manifest import active_packages
+from mpcli.manifest import active_packages, inspect_managed_packages
 from mpcli.phases import PhaseResult
-from mpcli.runner import Runner, describe_failure, succeeded
+from mpcli.runner import Runner, checked_run, describe_failure, succeeded
 from mpcli.toolchains import ToolchainError, ensure_formula, replace_symlink
 
 _VERSION = re.compile(r"v\d+(?:\.\d+)*")
@@ -59,50 +59,22 @@ def parse_npm_outdated(text: str) -> list[tuple[str, str, str]]:
     return rows
 
 
-def parse_npm_ls(text: str) -> set[str]:
-    """Package names from `npm ls -g --depth=0 --parseable` (the first line is the prefix itself)."""
-    names = set()
-    for line in text.splitlines()[1:]:
-        _, sep, name = line.rpartition("/node_modules/")
-        if sep and name:
-            names.add(name)
-    return names
-
-
-def _scan_globals(modules: Path) -> set[str]:
-    names: set[str] = set()
-    if not modules.is_dir():
-        return names
-    for entry in modules.iterdir():
-        if entry.name.startswith("."):
-            continue
-        if entry.name.startswith("@") and entry.is_dir():
-            names.update(f"{entry.name}/{child.name}" for child in entry.iterdir()
-                         if (child / "package.json").is_file())
-        elif (entry / "package.json").is_file():
-            names.add(entry.name)
-    return names
-
-
 def installed_globals(ctx: MachineContext) -> set[str]:
     """Globals in the user npm prefix via `npm ls` (as before); a directory scan when npm is absent.
 
     One malformed package.json never hides the other packages.
     """
-    npm = ctx.local_bin / "npm"
-    if os.access(npm, os.X_OK):
-        result = ctx.runner([str(npm), "--prefix", str(ctx.npm_prefix), "ls", "-g", "--depth=0", "--parseable"],
-                            env=_env(ctx), capture=True, timeout=120)
-        if result.stdout.strip():
-            return parse_npm_ls(result.stdout.decode("utf-8", errors="replace"))
-    return _scan_globals(ctx.npm_prefix / "lib" / "node_modules")
+    return inspect_managed_packages(
+        "npm",
+        ctx.npm_prefix,
+        binary=ctx.local_bin / "npm",
+        runner=lambda argv: ctx.runner(list(argv), env=_env(ctx), capture=True, timeout=120),
+        strict=False,
+    )
 
 
 def _run(ctx: MachineContext, argv: Sequence[str], *, capture: bool = False) -> bytes:
-    result = ctx.runner(list(argv), env=_env(ctx), capture=capture, timeout=600 if capture else None)
-    if not succeeded(result):
-        raise ToolchainError(describe_failure(result))
-    return result.stdout
+    return checked_run(ctx.runner, argv, env=_env(ctx), capture=capture, error_cls=ToolchainError).stdout
 
 
 def _node_binary(ctx: MachineContext, fnm: str, version: str) -> Path:
@@ -176,15 +148,20 @@ def _previously_owned_npm(profile: Any) -> list[str]:
 
 def run_phase(profile: Any, *, dry_run: bool, runner: Runner | None = None) -> PhaseResult:
     """fnm latest LTS, node/npm/npx links, prune other versions, then npm globals."""
+    from mpcli.plugins import clear_pending_pruned_ownership, resolve_profile_plugins
+
     ctx = machine_context(profile, runner=runner, dry_run=dry_run)
     actions: list[str] = []
     warnings: list[str] = []
     prior_npm = _previously_owned_npm(profile)
+    resolved_plugins = resolve_profile_plugins(profile)
     try:
         fnm = ensure_formula(profile, ctx, "fnm", "fnm")
         if dry_run:
             actions += ["fnm install --lts", "link node, npm, npx into ~/.local/bin", "uninstall non-LTS Node versions"]
-            sync_npm_globals(ctx, active_packages(profile, "npm"), actions, warnings, previously_owned=prior_npm)
+            sync_npm_globals(
+                ctx, active_packages(profile, "npm", resolved=resolved_plugins), actions, warnings, previously_owned=prior_npm
+            )
             return PhaseResult(name="node", status="changed", actions=tuple(actions), warnings=tuple(warnings))
         for directory in (ctx.local_bin, ctx.node_root, ctx.npm_prefix):
             directory.mkdir(parents=True, exist_ok=True)
@@ -207,11 +184,11 @@ def run_phase(profile: Any, *, dry_run: bool, runner: Runner | None = None) -> P
             result = ctx.runner([fnm, "uninstall", version], env=_env(ctx), capture=True, timeout=300)
             if not succeeded(result):
                 warnings.append(f"fnm uninstall {version} failed: {describe_failure(result)}")
-        sync_npm_globals(ctx, active_packages(profile, "npm"), actions, warnings, previously_owned=prior_npm)
+        sync_npm_globals(
+            ctx, active_packages(profile, "npm", resolved=resolved_plugins), actions, warnings, previously_owned=prior_npm
+        )
         if not dry_run and getattr(profile, "state_dir", None):
-            from mpcli.plugins import clear_pending_pruned_ownership, resolve_profile_plugins
-
-            active_names = [p.name for p in resolve_profile_plugins(profile).plugins if p.active]
+            active_names = [p.name for p in resolved_plugins.plugins if p.active]
             clear_pending_pruned_ownership(Path(str(profile.state_dir)).expanduser(), "npm", active_plugins=active_names)
     except (ToolchainError, OSError, RuntimeError) as exc:
         return PhaseResult(name="node", status="failed", message=str(exc), actions=tuple(actions),
@@ -220,6 +197,6 @@ def run_phase(profile: Any, *, dry_run: bool, runner: Runner | None = None) -> P
                        message=f"Node {lts}; npm prefix {ctx.npm_prefix}.")
 
 
-def npm_inventory(profile: Any, ctx: MachineContext) -> tuple[set[str], set[str]]:
+def npm_inventory(profile: Any, ctx: MachineContext, *, resolved: Any | None = None) -> tuple[set[str], set[str]]:
     """Declared npm globals and those installed in the user prefix (read-only)."""
-    return set(active_packages(profile, "npm")), installed_globals(ctx)
+    return set(active_packages(profile, "npm", resolved=resolved)), installed_globals(ctx)

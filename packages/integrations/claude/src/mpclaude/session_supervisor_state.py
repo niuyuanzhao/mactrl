@@ -9,20 +9,18 @@ Every unknown state defers.
 
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 import re
-import stat
 import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from mpcore.fs import write_file_locked
+from mpcore.fs import file_lock, load_json_object, write_file_locked
 from mptranscripts.tail import scan_tail_jsonl
 
 from . import handoff_recovery as recovery
@@ -104,30 +102,21 @@ def job_id(value: Any) -> str:
 @contextmanager
 def bounded_flock(path: Path, wait: float, *, clock: Callable[[], float] = time.monotonic,
                   sleep: Callable[[float], None] = time.sleep) -> Iterator[bool]:
-    """Hold an exclusive flock on a private lock file; yield False when ``wait`` runs out first.
-
-    ``mpcore.fs.file_lock`` blocks without a bound; controllers must give up instead.
-    """
-    # Closing the descriptor releases the lock.
-    with os.fdopen(os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600), "r+b") as handle:
-        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
-            raise SessionError("lock_path_invalid")
-        os.fchmod(handle.fileno(), 0o600)
-        deadline = clock() + wait
-        while not _try_exclusive(handle.fileno()):
-            if clock() >= deadline:
-                yield False
-                return
-            sleep(.1)
+    """Hold an exclusive flock on a private lock file; yield False when ``wait`` runs out first."""
+    deadline = clock() + wait
+    with ExitStack() as stack:
+        while True:
+            try:
+                stack.enter_context(file_lock(path, blocking=False))
+                break
+            except BlockingIOError:
+                if clock() >= deadline:
+                    yield False
+                    return
+                sleep(.1)
+            except ValueError:
+                raise SessionError("lock_path_invalid") from None
         yield True
-
-
-def _try_exclusive(fd: int) -> bool:
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        return False
-    return True
 
 
 def pid_alive(pid: Any) -> bool:
@@ -158,14 +147,13 @@ def read_object(path: Path) -> dict[str, Any] | None:
     try:
         if path.stat().st_size > _STATE_MAX_BYTES:
             raise SessionError("state_too_large")
-        value = json.loads(path.read_text())
+        return load_json_object(path, missing=None)
     except FileNotFoundError:
         return None
-    except (ValueError, OSError):
-        raise SessionError("state_unreadable") from None
-    if not isinstance(value, dict):
-        raise SessionError("state_invalid")
-    return value
+    except (ValueError, OSError) as exc:
+        # The shared loader raises a plain ValueError for decoded non-objects.
+        reason = "state_invalid" if type(exc) is ValueError and exc.args == ("Expected a JSON object.",) else "state_unreadable"
+        raise SessionError(reason) from None
 
 
 def attested_versions(base: Path) -> frozenset[tuple[int, int, int]]:

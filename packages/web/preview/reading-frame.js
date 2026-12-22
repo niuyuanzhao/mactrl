@@ -1,6 +1,7 @@
 // Parent side of the isolated-view frame helper (framehelper.js): validates and dispatches the frame's
 // messages for the current document generation, tracks the reported reading anchor, and drives
 // navigate-to-block requests with acknowledgement.
+import { WaiterRegistry } from '../shared/events.js';
 import { validateFrameMessage } from './reload.js';
 import { mdResolve } from './doc-view.js';
 
@@ -36,18 +37,14 @@ export function createFrameChannel({
   let seq = 0;
   let lastOpenAt = -Infinity;
   let disposed = false;
-  const waiters = new Map();
-
-  function finishAll() {
-    for (const finish of [...waiters.values()]) finish(false);
-  }
+  const waiters = new WaiterRegistry({ timers });
 
   function bind(generation) {
     if (generation === boundGeneration) return;
     boundGeneration = generation;
     readyGeneration = null;
     position = null;
-    finishAll();
+    waiters.clear();
   }
 
   function post(message) {
@@ -89,7 +86,7 @@ export function createFrameChannel({
         onGesture?.();
         break;
       case 'goto_ack':
-        waiters.get(message.id)?.(message.ok);
+        waiters.resolve(message);
         break;
       case 'ext':
         onExternal?.(message.url);
@@ -110,31 +107,31 @@ export function createFrameChannel({
   }
 
   /** Ask the frame to scroll to `{b, rel}` or `{sig, rel}`; resolves true only on a positive ack. */
-  function goto(anchor) {
-    if (!isReady() || !anchor || typeof anchor !== 'object') return Promise.resolve(false);
+  async function goto(anchor) {
+    if (!isReady() || !anchor || typeof anchor !== 'object') return false;
     const request = Number.isSafeInteger(anchor.b) && anchor.b >= 0
       ? { b: anchor.b, rel: Number(anchor.rel) || 0 }
       : typeof anchor.sig === 'string' && anchor.sig ? { sig: anchor.sig.slice(0, GOTO_SIG_LIMIT), rel: Number(anchor.rel) || 0 }
         : null;
-    if (!request) return Promise.resolve(false);
-    return new Promise((resolve) => {
-      const id = ++seq;
-      const finish = (ok) => {
-        timers.clearTimeout(timer);
-        waiters.delete(id);
-        resolve(ok === true);
-      };
-      const timer = timers.setTimeout(() => finish(false), GOTO_TIMEOUT_MS);
-      waiters.set(id, finish);
-      if (!post({ t: 'goto', id, ...request })) finish(false);
-    });
+    if (!request) return false;
+    const id = ++seq;
+    let posted = true;
+    const wait = waiters.sendAndWait(id, (reqId) => {
+      if (!post({ t: 'goto', id: reqId, ...request })) posted = false;
+    }, { timeoutMs: GOTO_TIMEOUT_MS });
+    if (!posted) {
+      wait.cancel();
+      return false;
+    }
+    const ack = await wait;
+    return ack?.ok === true;
   }
 
   function reset() {
     boundGeneration = null;
     readyGeneration = null;
     position = null;
-    finishAll();
+    waiters.clear();
   }
 
   function dispose() {

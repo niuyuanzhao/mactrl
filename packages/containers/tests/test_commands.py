@@ -1,4 +1,4 @@
-"""The macctl docker subcommands, the inventory groups and standalone images, through the fake runner."""
+"""Test mactrl-docker subcommands, inventory, and standalone images with a fake runner."""
 
 from __future__ import annotations
 
@@ -6,10 +6,10 @@ import io
 import json
 
 from mpcontainers.buildpolicy import BuildRecord, BuildRecordStore
-from mpcontainers.commands import macctl_command
+from mpcontainers.cli import main
 from mpcontainers.fingerprint import BuildFingerprintResult
 from mpcontainers.lifecycle import ContainerManager, Ports, inputs_digest
-from mpcontainers.phases import list_inventory, run_docker_phase
+from mpcontainers.phases import list_inventory
 
 from test_lifecycle import FP, GATEWAY, HOOK, IMAGE_ID, NOW, FakeDocker, fixed_fingerprint, responder
 
@@ -25,30 +25,30 @@ def profile(tmp_path, stacks, images=None):
                            "stacks": stacks, "images": images or {}}}
 
 
-def run(tmp_path, prof, name, argv, fake, **kwargs):
-    """Call the plug-in exactly as mpcli does: (profile, plug-in name, [subcommand, *args])."""
+def run(tmp_path, prof, argv, fake, **kwargs):
+    config = tmp_path / "stacks.json"
+    if prof is not None:
+        config.write_text(json.dumps(prof))
     out, err = io.StringIO(), io.StringIO()
     ports = Ports(run=fake, environ={"PATH": "/usr/bin:/bin"}, clock=lambda: NOW, sleep=lambda s: None,
                   host=lambda: "host-a", http_status=lambda url, timeout: 200)
-    code = macctl_command(prof, "docker", [name, *argv], ports=ports, home=tmp_path / "home", out=out, err=err,
-                          **kwargs)
+    code = main(["--config", str(config), *argv], ports=ports, home=tmp_path / "home", out=out, err=err,
+                **kwargs)
     return code, out.getvalue(), err.getvalue()
 
 
 def test_usage_errors_and_unknown_commands(tmp_path):
     prof = profile(tmp_path, GATEWAY)
     fake = FakeDocker(responder(tmp_path / "state" / "containers"))
-    assert run(tmp_path, prof, "frobnicate", [], fake)[0] == 2
-    assert run(tmp_path, prof, "unlock", [], fake)[0] == 2
-    assert run(tmp_path, prof, "logs", [], fake)[0] == 2
-    assert run(tmp_path, prof, "bootstrap", ["gateway"], fake)[0] == 2
-    err = io.StringIO()
-    assert macctl_command(prof, "docker", [], err=err) == 2 and "A docker command is required" in err.getvalue()
-    err = io.StringIO()
-    # The subcommand is never taken from the plug-in name slot.
-    assert macctl_command(prof, "list", [], err=err) == 2 and "macctl docker" in err.getvalue()
+    code, _, err = run(tmp_path, None, [], fake)
+    assert code == 2 and "usage: mactrl-docker" in err
+    code, _, err = run(tmp_path, None, ["frobnicate"], fake)
+    assert code == 2 and "Unknown mactrl-docker command: frobnicate" in err
+    for cmd, args in (("unlock", []), ("logs", []), ("bootstrap", ["gateway"])):
+        code, _, err = run(tmp_path, prof, [cmd, *args], fake)
+        assert code == 2 and err.startswith(f"mactrl-docker {cmd}:")
     disabled = dict(prof, enabled_modules=[])
-    code, _, err = run(tmp_path, disabled, "list", [], fake)
+    code, _, err = run(tmp_path, disabled, ["list"], fake)
     assert code == 1 and "not enabled" in err and fake.calls == []
 
 
@@ -91,12 +91,12 @@ def test_mpcli_external_command_reaches_docktend_list(tmp_path, monkeypatch):
 def test_list_doctor_locks_and_unlock(tmp_path):
     prof = profile(tmp_path, GATEWAY)
     fake = FakeDocker(responder(tmp_path / "state" / "containers"))
-    code, out, _ = run(tmp_path, prof, "list", [], fake)
+    code, out, _ = run(tmp_path, prof, ["list"], fake)
     assert code == 0 and "gateway" in out and "enabled" in out and "disabled" in out
-    assert run(tmp_path, prof, "locks", [], fake)[1] == "No reservations.\n"
-    code, out, _ = run(tmp_path, prof, "doctor", [], fake)
+    assert run(tmp_path, prof, ["locks"], fake)[1] == "No reservations.\n"
+    code, out, _ = run(tmp_path, prof, ["doctor"], fake)
     assert code == 0 and "host_tz:" in out and "data_root:" in out
-    code, out, _ = run(tmp_path, prof, "unlock", ["gateway"], fake)
+    code, out, _ = run(tmp_path, prof, ["unlock", "gateway"], fake)
     assert code == 0 and "[ok] unlock:gateway: no reservation" in out
 
 
@@ -104,7 +104,7 @@ def test_logs_hands_the_terminal_to_compose(tmp_path):
     prof = profile(tmp_path, GATEWAY)
     calls = []
     fake = FakeDocker(responder(tmp_path / "state" / "containers"))
-    code, _, _ = run(tmp_path, prof, "logs", ["gateway", "--tail", "50"], fake,
+    code, _, _ = run(tmp_path, prof, ["logs", "gateway", "--tail", "50"], fake,
                      exec_fn=lambda file, argv, env: calls.append((file, argv, env)))
     assert code == 0
     file, argv, env = calls[0]
@@ -115,40 +115,39 @@ def test_logs_hands_the_terminal_to_compose(tmp_path):
 def test_deploy_commands_map_to_controller_actions_and_failures_return_one(tmp_path):
     prof = profile(tmp_path, GATEWAY)
     fake = FakeDocker(responder(tmp_path / "state" / "containers"))
-    assert run(tmp_path, prof, "deploy-status", ["gateway"], fake)[0] == 0
-    assert run(tmp_path, prof, "deploy-continue", ["gateway"], fake)[0] == 0
-    assert run(tmp_path, prof, "bootstrap", ["gateway", "--incumbent", "old-front"], fake)[0] == 0
-    assert run(tmp_path, prof, "bootstrap", ["gateway", "--fresh"], fake)[0] == 0
+    assert run(tmp_path, prof, ["deploy-status", "gateway"], fake)[0] == 0
+    assert run(tmp_path, prof, ["deploy-continue", "gateway"], fake)[0] == 0
+    assert run(tmp_path, prof, ["bootstrap", "gateway", "--incumbent", "old-front"], fake)[0] == 0
+    assert run(tmp_path, prof, ["bootstrap", "gateway", "--fresh"], fake)[0] == 0
     hooks = fake.matching(lambda a: a[0] == HOOK)
     assert [argv[1] for argv in hooks] == ["status", "continue", "bootstrap", "bootstrap"]
     assert "--incumbent" in hooks[2] and "--fresh" in hooks[3]
-    assert run(tmp_path, prof, "bootstrap", ["gateway", "--fresh", "--incumbent", "old-front"], fake)[0] == 2
-    code, _, err = run(tmp_path, prof, "deploy-status", ["search-rag"], fake)
+    assert run(tmp_path, prof, ["bootstrap", "gateway", "--fresh", "--incumbent", "old-front"], fake)[0] == 2
+    code, _, err = run(tmp_path, prof, ["deploy-status", "search-rag"], fake)
     assert code == 1 and "not enabled" in err
 
 
-def test_macctl_docker_help_exits_zero_with_zero_side_effects(tmp_path):
-    prof = profile(tmp_path, GATEWAY)
+def test_mactrl_docker_help_exits_zero_with_zero_side_effects(tmp_path):
     fake = FakeDocker(responder(tmp_path / "state" / "containers"))
-    out, err = io.StringIO(), io.StringIO()
-    assert macctl_command(prof, "docker", ["--help"], out=out, err=err) == 0
-    assert not err.getvalue() and "usage: macctl docker" in out.getvalue()
-    for cmd, extra in (("bootstrap", ["-h"]), ("down", ["gateway", "--help"])):
-        code, out_text, err_text = run(tmp_path, prof, cmd, extra, fake)
-        assert code == 0 and not err_text and f"usage: macctl docker {cmd}" in out_text
+    code, out, err = run(tmp_path, None, ["--help"], fake)
+    assert code == 0 and not err and "usage: mactrl-docker" in out
+    for cmd, extra in (("bootstrap", ["-h"]), ("down", ["gateway", "--help"]), ("upgrade", ["--help"])):
+        code, out, err = run(tmp_path, None, [cmd, *extra], fake)
+        assert code == 0 and not err and f"usage: mactrl-docker {cmd}" in out
     assert fake.calls == []
 
 
-def test_upgrade_command_and_phase_status(tmp_path, monkeypatch):
+def test_upgrade_command_and_disabled_skip(tmp_path, monkeypatch):
     prof = profile(tmp_path, {"aistudio2api": {"enabled": True}})
     fake = FakeDocker(responder(tmp_path / "state" / "containers"))
     fingerprints = fixed_fingerprint(monkeypatch)
-    code, out, _ = run(tmp_path, prof, "upgrade", ["--dry-run"], fake)
-    # OrbStack is not installed in the fixture: reported as a warning, like the legacy `|| true` link step.
+    code, out, _ = run(tmp_path, prof, ["upgrade", "--dry-run"], fake)
     assert code == 0 and "[warning] orbstack-cli: OrbStack is not installed" in out
     assert "[planned] build:aistudio2api" in out and fingerprints == ["aistudio2api"]
-    result = run_docker_phase(dict(prof, enabled_modules=[]), runner=fake)
-    assert result.status == "skipped" and result.ok
+    disabled_fake = FakeDocker()
+    code, out, err = run(tmp_path, dict(prof, enabled_modules=[]), ["upgrade", "--dry-run"], disabled_fake)
+    assert code == 0 and out == "[skipped] containers: disabled\n" and not err
+    assert disabled_fake.calls == []
 
 
 def test_inventory_reports_selection_pending_deletion_and_missing(tmp_path, monkeypatch):
@@ -181,8 +180,9 @@ def test_standalone_image_follows_the_build_policy_with_owner_and_inputs_labels(
     view = profile_view(profile(tmp_path, {}, images))
     resolved = resolve_profile(view, home=tmp_path / "home", environ={}, readlink=lambda p: "/x")
     fake = FakeDocker(responder(resolved.data_root))
-    monkeypatch.setattr(ContainerManager, "image_fingerprint", lambda self, image: BuildFingerprintResult(
-        stack=image.name, digest=FP, status="verified", inputs={}, unresolved=[]))
+    monkeypatch.setattr("mpcontainers.lifecycle.BuildFingerprintPlanner.compute_build",
+                        lambda self, name, context, dockerfile: BuildFingerprintResult(
+                            stack=name, digest=FP, status="verified", inputs={}, unresolved=[]))
     image = resolved.enabled_images[0]
     with ContainerManager(resolved, Ports(run=fake, environ={"PATH": "/usr/bin"}, clock=lambda: NOW)) as manager:
         built = manager.build_image_if_needed(image)

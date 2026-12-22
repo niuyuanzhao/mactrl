@@ -19,9 +19,9 @@ _RELATIVE_DIR = re.compile(r"[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*")
 StackPolicy = Literal["build", "pull", "none", "manual-build"]
 
 
-def _validate_path(value: object, *, required: bool = False) -> object:
+def _validate_path(value: object) -> object:
     raw = os.fspath(value) if isinstance(value, os.PathLike) else value
-    if isinstance(raw, str) and ("\0" in raw or (required and not raw)):
+    if isinstance(raw, str) and "\0" in raw:
         raise ValueError("Path must be nonempty and contain no NUL.")
     return value
 
@@ -46,26 +46,6 @@ def validate_relative_dir(value: str) -> str:
     if not _RELATIVE_DIR.fullmatch(value) or any(part in (".", "..") for part in value.split("/")):
         raise ValueError("Expected a normalized relative directory without '.' or '..' components.")
     return value
-
-
-class BindMountSpec(BaseModel):
-    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True, validate_assignment=True)
-
-    target: Path
-    format: Literal["json", "yaml", "text"] = "json"
-    file_mode: int | None = None
-
-    @field_validator("target", mode="before")
-    @classmethod
-    def _validate_target(cls, value: object) -> object:
-        return _validate_path(value, required=True)
-
-    @field_validator("file_mode", mode="before")
-    @classmethod
-    def _validate_file_mode(cls, value: object) -> object:
-        if value is not None and not (type(value) is int and 0 <= value <= 0o777):
-            raise ValueError("File mode must be an integer in 0..0o777.")
-        return value
 
 
 class SecretProjection(BaseModel):
@@ -127,9 +107,6 @@ class FileProjection(BaseModel):
         return value
 
 
-FileProjectionSpec = FileProjection
-
-
 class StackSpec(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True, validate_assignment=True)
 
@@ -139,7 +116,6 @@ class StackSpec(BaseModel):
     docker_context: str | None = None
     env_file: Path | None = None
     services: list[str] = Field(default_factory=list)
-    bind_mount_files: list[BindMountSpec] = Field(default_factory=list)
     optional: bool = Field(default=False, frozen=True)
     enabled: bool | None = Field(default=None, strict=True)
     policy: StackPolicy = "none"
@@ -198,15 +174,11 @@ class StackSpec(BaseModel):
 
 
 class OrbStackStatus(BaseModel):
+    """Typed observation of OrbStack VM state and its bound Docker engine readiness."""
+
     app_running: bool
     docker_ready: bool
+    app_state: Literal["running", "stopped", "starting", "cold", "unknown"] = "unknown"
     status_unknown: bool = False
     vm_owner: str | None = None
     detail: str = ""
-
-
-class ContainerObservation(BaseModel):
-    stack: str
-    running_services: list[str]
-    image_digests: dict[str, str]
-    healthy: bool

@@ -25,7 +25,7 @@ from starlette.concurrency import run_in_threadpool
 
 from .agy_safety_sentinel import GUARDED_CHANNEL
 from .catalog_sources import BridgeCatalogs, CatalogFetchError, ClientFactory, get_json
-from .config import CLIENT_EFFORT_TIERS, DIRECT_PREFIX_PROVIDER, GatewayConfigLoader, member_enabled, species_of
+from .config import CLIENT_EFFORT_TIERS, DIRECT_PREFIX_PROVIDER, GatewayConfigLoader, member_enabled, safe_name, species_of
 from .context import COMPACTION_DEFAULTS, context_references, context_species
 from .health import META_KEYS, SCHEMA_VERSION, HealthStateError, HealthStore
 from .routing import RouteRunner
@@ -135,6 +135,77 @@ def _normalize_model_key(model: str, channel: str) -> str:
     return species_of(model).casefold().removeprefix(f"{channel.casefold()}/").strip()
 
 
+def declared_rows(
+    table: Any,
+    runner: RouteRunner,
+    *,
+    overrides: Mapping[str, Any] | None = None,
+    record: Any = None,
+    classifier_route: str = "",
+) -> tuple[dict[str, list[dict[str, Any]]], dict[str, dict[str, Any]], dict[str, dict[str, dict[str, Any]]]]:
+    """Project one route table snapshot into displayed routes, context candidates, and per-route budgets."""
+    routes: dict[str, list[dict[str, Any]]] = {}
+    by_route: dict[str, dict[str, dict[str, Any]]] = {}
+    candidates: dict[str, dict[str, Any]] = {}
+    override_map = (overrides or {}).get("overrides") or {}
+
+    def resolved_upstream(candidate: str) -> str:
+        resolved = table.resolve(candidate)
+        return resolved.upstream if resolved is not None else ""
+
+    def add_candidate(raw_upstream: str, key: str) -> None:
+        if key in candidates:
+            return
+        ckey = context_species(raw_upstream)
+        ov = override_map.get(ckey)
+        candidates[key] = {
+            "upstream": ckey, "budget": ov.get("input_budget") if isinstance(ov, Mapping) else None,
+            "override": ov if isinstance(ov, Mapping) else None,
+            "refs": context_references(record, ckey), "stats": dict(runner.context_stats.get(ckey) or {}),
+        }
+
+    def budget_row(upstream: str, spec: Any, is_cls: bool) -> dict[str, Any]:
+        binfo = runner.describe_effective_budget(upstream, candidate=spec, internal_classifier=is_cls)
+        return {
+            "route_input_budget": binfo["route_budget"], "effective_budget": binfo["effective_budget"],
+            "effective_source": binfo["effective_source"], "low_tier_threshold": binfo["low_tier_threshold"],
+            "low_tier_cap": binfo["low_tier_cap"], "classifier_default": binfo["classifier_default"],
+        }
+
+    for rname in table.route_order:
+        is_cls = bool(classifier_route and rname == classifier_route)
+        entries: list[dict[str, Any]] = []
+        rmap: dict[str, dict[str, Any]] = {}
+        for order, member in enumerate(table.members.get(rname, []), start=1):
+            raw_upstream = str(member["upstream"])
+            key = safe_name(species_of(raw_upstream))
+            global_up = resolved_upstream(key)
+            entries.append({"model": key, "provider": str(member["provider"]), "order": order,
+                            "channel": runner._channel_for(table, key), "upstream": global_up,
+                            "enabled": member_enabled(member)})
+            spec = table.candidate_spec(rname, key)
+            rmap[key] = budget_row((spec.upstream or spec.model) if spec is not None else global_up, spec, is_cls)
+            add_candidate(raw_upstream, key)
+        for order, spec in enumerate(table.explicit.get(rname, []), start=1):
+            up = spec.upstream or spec.model
+            entries.append({"model": spec.id, "provider": spec.provider, "order": order,
+                            "channel": spec.channel, "upstream": up, "enabled": spec.enabled})
+            rmap[spec.id] = budget_row(up, spec, is_cls)
+        routes[rname] = entries
+        if rmap:
+            by_route[rname] = rmap
+    for members in table.members.values():
+        for member in members:
+            raw_upstream = str(member["upstream"])
+            add_candidate(raw_upstream, safe_name(species_of(raw_upstream)))
+    for alias, target in table.aliases.items():
+        if alias not in routes and target in routes:
+            routes[alias] = list(routes[target])
+        if alias not in by_route and target in by_route:
+            by_route[alias] = dict(by_route[target])
+    return routes, candidates, by_route
+
+
 def build_admin_router(
     *, runner: RouteRunner, config_loader: GatewayConfigLoader, health: HealthStore,
     upstream: UpstreamManagement | None = None, plugins: Any = None, record_document: Any = None,
@@ -144,66 +215,6 @@ def build_admin_router(
 ) -> APIRouter:
     """Router with ``/__routes``, ``/__routes/clear``, ``/__catalog``, ``/__cpa/cooldowns`` and ``/v1/models``."""
     router = APIRouter()
-
-    def channel_of(candidate: str) -> str:
-        return runner._channel_for(config_loader.table(), candidate)
-
-    def upstream_of(candidate: str) -> str:
-        resolved = config_loader.table().resolve(candidate)
-        return resolved.upstream if resolved is not None else ""
-
-    def context_view(classifier_route: str = "") -> dict[str, Any]:
-        table = config_loader.table()
-        overrides = runner.overrides.get() if runner.overrides is not None else None
-        record = record_document.get() if record_document is not None else None
-        out: dict[str, Any] = {}
-        for members in table.members.values():
-            for member in members:
-                upstream = str(member["upstream"])
-                name = species_of(upstream).replace("/", "-").replace("(", "-").replace(")", "").strip("-")
-                if name in out:
-                    continue
-                key = context_species(upstream)
-                spec = ((overrides or {}).get("overrides") or {}).get(key)
-                out[name] = {"upstream": key, "budget": spec.get("input_budget") if isinstance(spec, Mapping) else None,
-                             "override": spec if isinstance(spec, Mapping) else None,
-                             "refs": context_references(record, key), "stats": dict(runner.context_stats.get(key) or {})}
-        by_route: dict[str, dict[str, dict[str, Any]]] = {}
-        for rname in table.route_order:
-            is_cls_route = bool(classifier_route and rname == classifier_route)
-            rmap: dict[str, dict[str, Any]] = {}
-            for member in table.members.get(rname, []):
-                key = species_of(str(member["upstream"])).replace("/", "-").replace("(", "-").replace(")", "").strip("-")
-                spec = table.candidate_spec(rname, key)
-                up = (spec.upstream or spec.model) if spec is not None else upstream_of(key)
-                binfo = runner.describe_effective_budget(up, candidate=spec, internal_classifier=is_cls_route)
-                rmap[key] = {
-                    "route_input_budget": binfo["route_budget"],
-                    "effective_budget": binfo["effective_budget"],
-                    "effective_source": binfo["effective_source"],
-                    "low_tier_threshold": binfo["low_tier_threshold"],
-                    "low_tier_cap": binfo["low_tier_cap"],
-                    "classifier_default": binfo["classifier_default"],
-                }
-            for spec in table.explicit.get(rname, []):
-                up = spec.upstream or spec.model
-                binfo = runner.describe_effective_budget(up, candidate=spec, internal_classifier=is_cls_route)
-                rmap[spec.id] = {
-                    "route_input_budget": binfo["route_budget"],
-                    "effective_budget": binfo["effective_budget"],
-                    "effective_source": binfo["effective_source"],
-                    "low_tier_threshold": binfo["low_tier_threshold"],
-                    "low_tier_cap": binfo["low_tier_cap"],
-                    "classifier_default": binfo["classifier_default"],
-                }
-            if rmap:
-                by_route[rname] = rmap
-        for alias, target in table.aliases.items():
-            if alias not in by_route and target in by_route:
-                by_route[alias] = dict(by_route[target])
-        files = {"overrides": runner.overrides.status() if runner.overrides is not None else {"configured": False},
-                 "record": record_document.status() if record_document is not None else {"configured": False}}
-        return {"files": files, "candidates": out, "by_route": by_route}
 
     def compaction_view() -> dict[str, Any]:
         config = runner.compaction_config()
@@ -217,21 +228,15 @@ def build_admin_router(
         table = config_loader.table()
         extra = dict(extra_views()) if extra_views is not None else {}
         classifier_route = str((extra.get("offload") or {}).get("classifier_route") or "").strip()
-        routes: dict[str, list[dict[str, Any]]] = {}
-        for name in table.route_order:
-            entries = []
-            for order, member in enumerate(table.members.get(name, []), start=1):
-                key = species_of(str(member["upstream"])).replace("/", "-").replace("(", "-").replace(")", "").strip("-")
-                entries.append({"model": key, "provider": str(member["provider"]), "order": order,
-                                "channel": channel_of(key), "upstream": upstream_of(key),
-                                "enabled": member_enabled(member)})
-            for order, spec in enumerate(table.explicit.get(name, []), start=1):
-                entries.append({"model": spec.id, "provider": spec.provider, "order": order, "channel": spec.channel,
-                                "upstream": spec.upstream or spec.model, "enabled": spec.enabled})
-            routes[name] = entries
-        for alias, target in table.aliases.items():
-            if alias not in routes and target in routes:
-                routes[alias] = list(routes[target])
+        overrides = runner.overrides.get() if runner.overrides is not None else None
+        record = record_document.get() if record_document is not None else None
+        routes, candidates, by_route = declared_rows(
+            table, runner, overrides=overrides, record=record, classifier_route=classifier_route,
+        )
+        context_files = {
+            "overrides": runner.overrides.status() if runner.overrides is not None else {"configured": False},
+            "record": record_document.status() if record_document is not None else {"configured": False},
+        }
         settings = health.settings
         runner_status = runner.status()
         view: dict[str, Any] = {
@@ -247,7 +252,8 @@ def build_admin_router(
             "fabricated_turn_markers": len(MARKERS), "effort_routing": runner.settings.effort_routing,
             "effort_tiers": list(CLIENT_EFFORT_TIERS), "health_schema_version": SCHEMA_VERSION,
             "registry_models": len(table.index), "registry_covers_efforts": True, "registry_missing": [],
-            "context": context_view(classifier_route), "compaction": compaction_view(),
+            "context": {"files": context_files, "candidates": candidates, "by_route": by_route},
+            "compaction": compaction_view(),
             "fallback_markers": runner.markers.status(), "thinking_origin": runner.thinking.status(),
             "mid_system": dict(runner.mid_system), "health_persistence": health.persistence_status(),
             "agy_fail_closed": runner.settings.agy_fail_closed,
@@ -337,7 +343,8 @@ def build_admin_router(
         breakers = health.channel_breakers()
         return JSONResponse({"ok": True, "scope": {kind: value}, **result, "cooldowns": health.cooldowns(),
                              "channel_breakers": breakers,
-                             "still_channel_blocked": [c for c in result["cleared"] if channel_of(c) in breakers]})
+                             "still_channel_blocked": [c for c in result["cleared"]
+                                                       if runner._channel_for(table, c) in breakers]})
 
     async def management_json(endpoint: str) -> Any:
         assert upstream is not None
@@ -511,9 +518,11 @@ def build_admin_router(
         table = config_loader.table()
         by_channel: dict[str, dict[str, str]] = {}
         for candidate in sorted(table.all_route_candidates()):
-            channel = channel_of(candidate)
+            channel = runner._channel_for(table, candidate)
             if channel:
-                by_channel.setdefault(channel, {})[candidate] = _normalize_model_key(upstream_of(candidate), channel)
+                resolved = table.resolve(candidate)
+                up = resolved.upstream if resolved is not None else ""
+                by_channel.setdefault(channel, {})[candidate] = _normalize_model_key(up, channel)
         credentials: list[dict[str, Any]] = []
         by_candidate: dict[str, list[dict[str, Any]]] = {}
         unknown: set[str] = set()

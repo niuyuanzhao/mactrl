@@ -1,8 +1,10 @@
 import { pvShortDir } from '../preview/open-files.js';
-import { createPreviewPane, previewModes } from '../preview/pane.js';
+import { createPreviewPane } from '../preview/pane.js';
 import { fileDownloadUrl } from '../files/actions.js';
 import { formatRelativeTime } from '../files/sessions.js';
+import { observeSnapshot } from '../shared/events.js';
 import { createSvgIcon, sanitizeHtmlMarkup } from '../shared/render.js';
+import { reconcileKeyed } from '../shared/ui.js';
 
 const PREVIEW_STAT_INTERVAL_MS = 4000;
 const DIRECTORY_INTERVAL_MS = 5000;
@@ -35,8 +37,6 @@ const copy = Object.freeze({
   hideFilesTitle: '收起文件栏',
   showFilesTitle: '展开文件栏',
   mdSourceTitle: '显示 Markdown 源码',
-  previewMode: '预览模式',
-  modeLabels: Object.freeze({ source: '源码', rendered: '渲染', frame: '原页' }),
   frameTitle: '预览原页',
   reload: '↺',
   reloadTitle: '重新读取原文（保留译文缓存）',
@@ -62,7 +62,6 @@ const copy = Object.freeze({
   syncReconnecting: '重连中…',
 });
 
-const SVG_NS = 'http://www.w3.org/2000/svg';
 const ICONS = Object.freeze({
   mdSource: Object.freeze(['M5 4.5L1.5 8 5 11.5M11 4.5l3.5 3.5-3.5 3.5M9.5 2.5l-3 11']),
   translate: Object.freeze([
@@ -71,10 +70,6 @@ const ICONS = Object.freeze({
   ]),
   crop: Object.freeze(['M4 1.5v9A1.5 1.5 0 0 0 5.5 12h9M1.5 4h9A1.5 1.5 0 0 1 12 5.5v9']),
 });
-
-function makeSvgIcon(doc, paths) {
-  return createSvgIcon(doc, paths);
-}
 
 function clearNode(node) {
   if (!node) return;
@@ -85,18 +80,16 @@ function clearNode(node) {
   while (node.firstChild) node.removeChild(node.firstChild);
 }
 
-function makeNode(doc, tag, className, text) {
+function makeNode(doc, tag, className, text, attrs) {
   const node = doc.createElement(tag);
   if (className) node.className = className;
   if (text !== undefined) node.textContent = text;
+  if (attrs) for (const [k, v] of Object.entries(attrs)) if (v !== undefined) node.setAttribute(k, String(v));
   return node;
 }
 
-function makeButton(doc, label, action, className = 'ws-btn ctl-xs') {
-  const btn = makeNode(doc, 'button', className, label);
-  btn.setAttribute('type', 'button');
-  if (action) btn.setAttribute('data-action', action);
-  return btn;
+function makeButton(doc, label, action, className = 'ws-btn ctl-xs', attrs) {
+  return makeNode(doc, 'button', className, label, { type: 'button', ...(action ? { 'data-action': action } : null), ...attrs });
 }
 
 function joinRelPath(baseRel, entryName) {
@@ -140,14 +133,6 @@ export function renderSanitizedMarkdown(target, text, renderer, { allowMath = tr
   return false;
 }
 
-export function applyPressedModeButtons(modeButtons, activeMode) {
-  for (const [key, btn] of modeButtons.entries()) {
-    const pressed = key === activeMode;
-    btn.setAttribute('aria-pressed', String(pressed));
-    btn.classList?.toggle?.('is-active', pressed);
-  }
-}
-
 export function mountFilesPreviewView({
   filesContainer,
   filesHeaderContainer = null,
@@ -183,13 +168,11 @@ export function mountFilesPreviewView({
 
   const disposers = [];
   const filesRenderDisposers = [];
-  const openStripRenderDisposers = [];
+  const lifetime = new AbortController();
   let disposed = false;
   let currentDoc = null;
   let currentItemId = null;
-  let loadSeq = 0;
   let reloading = null;
-  let statTimer = null;
   let directoryTimer = null;
   let statLoading = null;
   let translate = null;
@@ -204,15 +187,10 @@ export function mountFilesPreviewView({
   let renderedItems = null;
   let selectedPath = null;
   let timeLabels = [];
+  const openStripCollections = new Map();
   const directoryListeners = new Set();
   try { splitValue = Number(storage?.getItem(SPLIT_KEY)) || 50; } catch { /* storage may be disabled */ }
   let openInterceptor = null;
-  let documentClosed = false;
-
-  // A closed document must not fall back to the reload controller's last committed artifact.
-  function shownArtifact() {
-    return documentClosed ? null : currentDoc ?? reloader.active ?? null;
-  }
 
   function on(target, type, handler, options, bucket = disposers) {
     if (!target || typeof target.addEventListener !== 'function') return;
@@ -228,198 +206,104 @@ export function mountFilesPreviewView({
 
   // --- Files Browser DOM ---
   const filesRoot = makeNode(doc, 'div', 'ws-files-view');
-  const filesBar = makeNode(doc, 'header', 'ws-pane-header ws-files-bar');
-  filesBar.setAttribute('id', 'filesbar');
-  const upBtn = makeButton(doc, '↑', 'files-up', 'ws-btn ctl-sm ws-icon-btn');
-  upBtn.setAttribute('id', 'files-up');
-  upBtn.setAttribute('title', copy.up);
-  upBtn.setAttribute('aria-label', copy.up);
+  const filesBar = makeNode(doc, 'header', 'ws-pane-header ws-files-bar', undefined, { id: 'filesbar' });
+  const upBtn = makeButton(doc, '↑', 'files-up', 'ws-btn ctl-sm ws-icon-btn', { id: 'files-up', title: copy.up, 'aria-label': copy.up });
   upBtn.disabled = true;
-  const breadcrumbNav = makeNode(doc, 'nav', 'ws-breadcrumb');
-  breadcrumbNav.setAttribute('id', 'crumbs');
-  breadcrumbNav.setAttribute('aria-label', copy.breadcrumb);
+  const breadcrumbNav = makeNode(doc, 'nav', 'ws-breadcrumb', undefined, { id: 'crumbs', 'aria-label': copy.breadcrumb });
   const sortOrder = copy.sortOptions.map(([val]) => val);
   const sortLabelFor = (val) => (copy.sortOptions.find(([key]) => key === val) || copy.sortOptions[0])[1];
   let currentSort = sortOrder.includes(browser.state?.sort) ? browser.state.sort : 'mtime';
-  const sortSelect = makeButton(doc, sortLabelFor(currentSort), 'files-sort', 'ws-btn ctl-sm ws-sort-btn');
-  sortSelect.setAttribute('id', 'files-sort-btn');
-  sortSelect.setAttribute('aria-label', copy.sort);
-  sortSelect.setAttribute('title', copy.sort);
-  sortSelect.setAttribute('data-role', 'files-sort');
-  sortSelect.setAttribute('data-sort', currentSort);
+  const sortSelect = makeButton(doc, sortLabelFor(currentSort), 'files-sort', 'ws-btn ctl-sm ws-sort-btn', {
+    id: 'files-sort-btn', 'aria-label': copy.sort, title: copy.sort, 'data-role': 'files-sort', 'data-sort': currentSort,
+  });
   function syncSortButton(nextSort) {
-    const valid = sortOrder.includes(nextSort) ? nextSort : 'mtime';
-    currentSort = valid;
-    sortSelect.textContent = sortLabelFor(valid);
-    sortSelect.setAttribute('data-sort', valid);
-    sortSelect.value = valid;
+    currentSort = sortOrder.includes(nextSort) ? nextSort : 'mtime';
+    sortSelect.textContent = sortLabelFor(currentSort);
+    sortSelect.setAttribute('data-sort', currentSort);
+    sortSelect.value = currentSort;
   }
   syncSortButton(currentSort);
   const refreshBtn = makeButton(doc, copy.refresh, 'files-refresh');
-  const filesStatus = makeNode(doc, 'div', 'ws-pane-meta ws-files-status');
-  filesStatus.setAttribute('role', 'status');
-  filesStatus.setAttribute('aria-live', 'polite');
+  const filesStatus = makeNode(doc, 'div', 'ws-pane-meta ws-files-status', undefined, { role: 'status', 'aria-live': 'polite' });
   filesStatus.hidden = true;
-  const filesList = makeNode(doc, 'ul', 'ws-list');
-  filesList.setAttribute('id', 'tree');
-  filesList.setAttribute('role', 'listbox');
-  filesList.setAttribute('aria-label', copy.entries);
-  const hideFilesBtn = makeButton(doc, copy.close, 'pop-files-hide', 'ws-btn ctl-sm ws-icon-btn');
-  hideFilesBtn.setAttribute('id', 'fileshide');
-  hideFilesBtn.setAttribute('title', copy.hideFilesTitle);
-  hideFilesBtn.setAttribute('aria-label', copy.hideFilesTitle);
+  const filesList = makeNode(doc, 'ul', 'ws-list', undefined, { id: 'tree', role: 'listbox', 'aria-label': copy.entries });
+  const hideFilesBtn = makeButton(doc, copy.close, 'pop-files-hide', 'ws-btn ctl-sm ws-icon-btn', { id: 'fileshide', title: copy.hideFilesTitle, 'aria-label': copy.hideFilesTitle });
   filesBar.append(upBtn, sortSelect, breadcrumbNav, hideFilesBtn);
-  if (filesHeaderContainer) {
-    filesHeaderContainer.appendChild(filesBar);
-  } else {
-    filesRoot.appendChild(filesBar);
-  }
+  (filesHeaderContainer ?? filesRoot).appendChild(filesBar);
   filesRoot.append(filesStatus, filesList);
   (filesTreeContainer ?? filesContainer).appendChild(filesRoot);
 
   // --- Preview Stage DOM ---
   const previewRoot = makeNode(doc, 'div', 'ws-preview-view');
-  const previewHeader = makeNode(doc, 'header', 'ws-pane-header ws-preview-bar');
-  previewHeader.setAttribute('id', 'pvbar');
-  const showFilesBtn = makeButton(doc, '▤', 'pop-files-show', 'ws-btn ctl-sm ws-icon-btn');
-  showFilesBtn.setAttribute('id', 'filesshow');
-  showFilesBtn.setAttribute('title', copy.showFilesTitle);
-  showFilesBtn.setAttribute('aria-label', copy.showFilesTitle);
-  const fileTriggerBtn = makeButton(doc, undefined, 'preview-files', 'ws-btn ctl-sm pv-files-btn pv-empty');
-  if (!doc.getElementById?.('pvstrip-trigger')) fileTriggerBtn.setAttribute('id', 'pvstrip-trigger');
-  fileTriggerBtn.setAttribute('aria-expanded', 'false');
-  fileTriggerBtn.setAttribute('aria-controls', 'pvstrip-menu');
-  fileTriggerBtn.setAttribute('aria-label', copy.openFilesLabel);
-  fileTriggerBtn.setAttribute('title', copy.openFilesLabel);
-  const previewTitle = makeNode(doc, 'span', 'pv-name', copy.noDocument);
-  previewTitle.setAttribute('data-role', 'preview-title');
-  const openCountBadge = makeNode(doc, 'span', 'pv-count', '');
-  openCountBadge.setAttribute('data-role', 'preview-count');
+  const previewHeader = makeNode(doc, 'header', 'ws-pane-header ws-preview-bar', undefined, { id: 'pvbar' });
+  const showFilesBtn = makeButton(doc, '▤', 'pop-files-show', 'ws-btn ctl-sm ws-icon-btn', { id: 'filesshow', title: copy.showFilesTitle, 'aria-label': copy.showFilesTitle });
+  const fileTriggerBtn = makeButton(doc, undefined, 'preview-files', 'ws-btn ctl-sm pv-files-btn pv-empty', {
+    ...(doc.getElementById?.('pvstrip-trigger') ? null : { id: 'pvstrip-trigger' }),
+    'aria-expanded': 'false', 'aria-controls': 'pvstrip-menu', 'aria-label': copy.openFilesLabel, title: copy.openFilesLabel,
+  });
+  const previewTitle = makeNode(doc, 'span', 'pv-name', copy.noDocument, { 'data-role': 'preview-title' });
+  const openCountBadge = makeNode(doc, 'span', 'pv-count', '', { 'data-role': 'preview-count' });
   openCountBadge.hidden = true;
-  const openCaret = makeNode(doc, 'span', 'pv-caret', '▾');
-  openCaret.setAttribute('aria-hidden', 'true');
+  const openCaret = makeNode(doc, 'span', 'pv-caret', '▾', { 'aria-hidden': 'true' });
   openCaret.hidden = true;
   fileTriggerBtn.append(previewTitle, openCountBadge, openCaret);
-  const closeFileBtn = makeButton(doc, copy.close, 'preview-close-file', 'ws-btn ctl-sm ws-icon-btn pv-close-cur');
-  closeFileBtn.setAttribute('id', 'pvx');
-  closeFileBtn.setAttribute('title', copy.closeFileTitle);
-  closeFileBtn.setAttribute('aria-label', copy.closeFileTitle);
+  const closeFileBtn = makeButton(doc, copy.close, 'preview-close-file', 'ws-btn ctl-sm ws-icon-btn pv-close-cur', { id: 'pvx', title: copy.closeFileTitle, 'aria-label': copy.closeFileTitle });
   closeFileBtn.hidden = true;
   const headerSpacer = makeNode(doc, 'span', 'grow');
-  const translateProg = makeNode(doc, 'span', 'pg pv-prog', '');
-  translateProg.setAttribute('id', 'pvprog');
-  translateProg.setAttribute('data-role', 'translate-progress');
+  const translateProg = makeNode(doc, 'span', 'pg pv-prog', '', { id: 'pvprog', 'data-role': 'translate-progress' });
   translateProg.hidden = true;
-  const modeGroup = makeNode(doc, 'div', 'ws-mode-switch');
-  modeGroup.setAttribute('role', 'group');
-  modeGroup.setAttribute('aria-label', copy.previewMode);
-  modeGroup.hidden = true;
-  const modeButtons = new Map();
-  for (const candidate of previewModes) {
-    const btn = makeButton(doc, copy.modeLabels[candidate]);
-    btn.setAttribute('data-preview-mode', candidate);
-    btn.setAttribute('aria-pressed', 'false');
-    on(btn, 'click', () => { setPreviewMode(candidate); });
-    modeButtons.set(candidate, btn);
-    modeGroup.appendChild(btn);
-  }
-  const mdSourceBtn = makeButton(doc, undefined, 'preview-md-source', 'ws-btn ctl-sm ws-icon-btn');
-  mdSourceBtn.setAttribute('id', 'pvsrc');
-  mdSourceBtn.setAttribute('title', copy.mdSourceTitle);
-  mdSourceBtn.setAttribute('aria-label', copy.mdSourceTitle);
-  mdSourceBtn.setAttribute('aria-pressed', 'false');
-  mdSourceBtn.appendChild(makeSvgIcon(doc, ICONS.mdSource));
+  const mdSourceBtn = makeButton(doc, undefined, 'preview-md-source', 'ws-btn ctl-sm ws-icon-btn', { id: 'pvsrc', title: copy.mdSourceTitle, 'aria-label': copy.mdSourceTitle, 'aria-pressed': 'false' });
+  mdSourceBtn.appendChild(createSvgIcon(doc, ICONS.mdSource));
   mdSourceBtn.hidden = true;
-  on(mdSourceBtn, 'click', () => {
-    setPreviewMode(pane.mode === 'source' ? 'rendered' : 'source');
-  });
-  const pageLabel = makeNode(doc, 'span', 'pg pv-pages-label');
-  pageLabel.setAttribute('id', 'pvpage');
-  pageLabel.setAttribute('data-role', 'preview-pages');
+  on(mdSourceBtn, 'click', () => { setPreviewMode(pane.mode === 'source' ? 'rendered' : 'source'); });
+  const pageLabel = makeNode(doc, 'span', 'pg pv-pages-label', undefined, { id: 'pvpage', 'data-role': 'preview-pages' });
   pageLabel.hidden = true;
   const zoomOutBtn = makeButton(doc, copy.zoomOut, 'preview-zoom-out', 'ws-btn ctl-sm ws-icon-btn');
-  const zoomLabel = makeNode(doc, 'span', 'pg pv-zoom-label', '100%');
-  zoomLabel.setAttribute('data-role', 'preview-zoom');
+  const zoomLabel = makeNode(doc, 'span', 'pg pv-zoom-label', '100%', { 'data-role': 'preview-zoom' });
   const zoomInBtn = makeButton(doc, copy.zoomIn, 'preview-zoom-in', 'ws-btn ctl-sm ws-icon-btn');
-  const cropBtn = makeButton(doc, undefined, 'preview-crop', 'ws-btn ctl-sm ws-icon-btn');
-  cropBtn.setAttribute('id', 'pvcrop');
-  cropBtn.setAttribute('title', copy.cropTitle);
-  cropBtn.setAttribute('aria-label', copy.cropTitle);
-  cropBtn.appendChild(makeSvgIcon(doc, ICONS.crop));
-  const reloadBtn = makeButton(doc, copy.reload, 'preview-reload', 'ws-btn ctl-sm ws-icon-btn');
-  reloadBtn.setAttribute('id', 'pvreload');
-  reloadBtn.setAttribute('title', copy.reloadTitle);
-  const translateBtn = makeButton(doc, undefined, 'preview-translate', 'ws-btn ctl-sm ws-icon-btn pv-tr-btn');
-  translateBtn.setAttribute('id', 'pvtr');
-  translateBtn.setAttribute('title', copy.translateTitle);
-  translateBtn.setAttribute('aria-label', copy.translate);
-  translateBtn.appendChild(makeSvgIcon(doc, ICONS.translate));
-  const refreshTranslateBtn = makeButton(doc, '↻', 'preview-translate-refresh', 'ws-btn ctl-sm ws-icon-btn');
-  refreshTranslateBtn.setAttribute('id', 'pvfresh');
-  refreshTranslateBtn.setAttribute('title', copy.translateRefresh);
-  refreshTranslateBtn.setAttribute('aria-label', copy.translateRefresh);
-  const translateLayout = makeNode(doc, 'div', 'ws-mode-switch');
-  translateLayout.setAttribute('id', 'pvlay');
-  translateLayout.setAttribute('role', 'group');
-  translateLayout.setAttribute('aria-label', copy.translateLayout);
+  const cropBtn = makeButton(doc, undefined, 'preview-crop', 'ws-btn ctl-sm ws-icon-btn', { id: 'pvcrop', title: copy.cropTitle, 'aria-label': copy.cropTitle });
+  cropBtn.appendChild(createSvgIcon(doc, ICONS.crop));
+  const reloadBtn = makeButton(doc, copy.reload, 'preview-reload', 'ws-btn ctl-sm ws-icon-btn', { id: 'pvreload', title: copy.reloadTitle });
+  const translateBtn = makeButton(doc, undefined, 'preview-translate', 'ws-btn ctl-sm ws-icon-btn pv-tr-btn', { id: 'pvtr', title: copy.translateTitle, 'aria-label': copy.translate });
+  translateBtn.appendChild(createSvgIcon(doc, ICONS.translate));
+  const refreshTranslateBtn = makeButton(doc, '↻', 'preview-translate-refresh', 'ws-btn ctl-sm ws-icon-btn', { id: 'pvfresh', title: copy.translateRefresh, 'aria-label': copy.translateRefresh });
+  const translateLayout = makeNode(doc, 'div', 'ws-mode-switch', undefined, { id: 'pvlay', role: 'group', 'aria-label': copy.translateLayout });
   const layoutButtons = new Map();
   for (const [mode, label] of Object.entries(copy.translateLayouts)) {
-    const button = makeButton(doc, label, undefined, 'ws-btn ctl-sm');
-    button.setAttribute('data-v', mode);
+    const button = makeButton(doc, label, undefined, 'ws-btn ctl-sm', { 'data-v': mode });
     on(button, 'click', () => changeTranslateLayout(mode));
     layoutButtons.set(mode, button);
     translateLayout.appendChild(button);
   }
-  const downloadLink = makeNode(doc, 'a', 'ws-btn ctl-sm ws-icon-btn pv-download', copy.download);
-  downloadLink.setAttribute('id', 'pvdl');
-  downloadLink.setAttribute('data-role', 'preview-download');
-  downloadLink.setAttribute('title', copy.downloadTitle);
-  downloadLink.setAttribute('aria-label', copy.downloadTitle);
-  downloadLink.setAttribute('download', '');
+  const downloadLink = makeNode(doc, 'a', 'ws-btn ctl-sm ws-icon-btn pv-download', copy.download, { id: 'pvdl', 'data-role': 'preview-download', title: copy.downloadTitle, 'aria-label': copy.downloadTitle, download: '' });
   downloadLink.hidden = true;
-  const progressBadge = makeNode(doc, 'span', 'ws-status ctl-xs pv-sync-badge', copy.progressNone);
-  progressBadge.setAttribute('data-role', 'reading-progress');
+  const progressBadge = makeNode(doc, 'span', 'ws-status ctl-xs pv-sync-badge', copy.progressNone, { 'data-role': 'reading-progress' });
   progressBadge.hidden = true;
   const hidePreviewBtn = typeof onHidePreview === 'function'
-    ? makeButton(doc, copy.close, 'preview-hide', 'ws-btn ctl-sm ws-icon-btn ws-desktop-only pv-hide-btn')
+    ? makeButton(doc, copy.close, 'preview-hide', 'ws-btn ctl-sm ws-icon-btn ws-desktop-only pv-hide-btn', { id: 'pvhide', title: copy.hidePreviewTitle, 'aria-label': copy.hidePreviewTitle })
     : null;
-  if (hidePreviewBtn) {
-    hidePreviewBtn.setAttribute('id', 'pvhide');
-    hidePreviewBtn.setAttribute('title', copy.hidePreviewTitle);
-    hidePreviewBtn.setAttribute('aria-label', copy.hidePreviewTitle);
-    on(hidePreviewBtn, 'click', () => onHidePreview());
-  }
+  if (hidePreviewBtn) on(hidePreviewBtn, 'click', () => onHidePreview());
   for (const node of [
     showFilesBtn, fileTriggerBtn, closeFileBtn, headerSpacer,
     translateProg, pageLabel, progressBadge,
-    modeGroup, mdSourceBtn, translateBtn, translateLayout,
+    mdSourceBtn, translateBtn, translateLayout,
     cropBtn, zoomOutBtn, zoomLabel, zoomInBtn,
     reloadBtn, refreshTranslateBtn, downloadLink,
     ...(hidePreviewBtn ? [hidePreviewBtn] : []),
   ]) previewHeader.appendChild(node);
 
-  const previewBody = makeNode(doc, 'div', 'ws-preview-body pv-body');
-  previewBody.setAttribute('id', 'pvbody');
+  const previewBody = makeNode(doc, 'div', 'ws-preview-body pv-body', undefined, { id: 'pvbody' });
   const previewOriginal = makeNode(doc, 'div', 'ws-preview-original');
-  const translateHost = makeNode(doc, 'div', 'ws-translate-host');
-  translateHost.setAttribute('id', 'tp-host');
+  const translateHost = makeNode(doc, 'div', 'ws-translate-host', undefined, { id: 'tp-host' });
   translateHost.hidden = true;
-  const translateSplit = makeNode(doc, 'div', 'ws-translate-split');
-  translateSplit.setAttribute('id', 'tpsplit');
-  translateSplit.setAttribute('role', 'separator');
-  translateSplit.setAttribute('aria-orientation', 'vertical');
-  translateSplit.setAttribute('aria-label', copy.translateLayout);
+  const translateSplit = makeNode(doc, 'div', 'ws-translate-split', undefined, { id: 'tpsplit', role: 'separator', 'aria-orientation': 'vertical', 'aria-label': copy.translateLayout });
   translateSplit.tabIndex = 0;
   translateSplit.hidden = true;
   setSplit(splitValue);
-  const previewStatus = makeNode(doc, 'div', 'ws-pane-meta pv-status');
-  previewStatus.setAttribute('data-role', 'preview-status');
-  previewStatus.setAttribute('role', 'status');
+  const previewStatus = makeNode(doc, 'div', 'ws-pane-meta pv-status', undefined, { 'data-role': 'preview-status', role: 'status' });
   previewStatus.hidden = true;
-  const sourcePre = makeNode(doc, 'pre', 'ws-preview-source');
-  sourcePre.setAttribute('data-role', 'preview-source');
-  const renderedPane = makeNode(doc, 'div', 'ws-preview-rendered');
-  renderedPane.setAttribute('data-role', 'preview-rendered');
+  const sourcePre = makeNode(doc, 'pre', 'ws-preview-source', undefined, { 'data-role': 'preview-source' });
+  const renderedPane = makeNode(doc, 'div', 'ws-preview-rendered', undefined, { 'data-role': 'preview-rendered' });
   renderedPane.hidden = true;
 
   // Adopt the pre-existing sandboxed #preview-frame so exactly one iframe exists.
@@ -489,6 +373,14 @@ export function mountFilesPreviewView({
 
   const pollStatBatch = (batch) => browser.statBatch(batch);
 
+  const statObserver = observeSnapshot({
+    want: () => previewVisible() && typeof openFiles.checkUpdates === 'function' && typeof browser.statBatch === 'function',
+    intervalMs: PREVIEW_STAT_INTERVAL_MS,
+    timers: { setTimeout(fn, ms) { const id = setTimeout(fn, ms); id?.unref?.(); return id; }, clearTimeout },
+    read: () => checkPreviewUpdate(),
+    accept: () => {},
+  });
+
   function checkPreviewUpdate() {
     if (!previewVisible() || typeof openFiles.checkUpdates !== 'function' || typeof browser.statBatch !== 'function') return null;
     const loadingId = () => statLoading?.id ?? openFiles.state?.items?.find((item) =>
@@ -496,12 +388,7 @@ export function mountFilesPreviewView({
     return Promise.resolve(openFiles.checkUpdates(pollStatBatch, { loadingId })).catch(() => null);
   }
 
-  function startStatPolling() {
-    if (statTimer !== null || disposed) return;
-    statTimer = setInterval(checkPreviewUpdate, PREVIEW_STAT_INTERVAL_MS);
-    // Non-browser hosts (tests) must not be kept alive by the poll; browsers return a number.
-    statTimer?.unref?.();
-  }
+  const syncStatPolling = () => (previewVisible() ? statObserver.wake() : statObserver.suspend());
 
   function tickTimes() {
     if (doc.visibilityState === 'hidden') return;
@@ -540,134 +427,117 @@ export function mountFilesPreviewView({
     reloadBtn.classList?.toggle?.('is-alert', isStale);
     reloadBtn.setAttribute('title', isStale ? copy.reloadStale : copy.reloadTitle);
     reloadBtn.setAttribute('aria-label', isStale ? copy.reloadStale : copy.reloadTitle);
-    reloadBtn.hidden = !shownArtifact();
+    reloadBtn.hidden = !currentDoc;
   }
 
-  async function loadIntoPane(relPath, displayName, { transactional, openResult = null, cloud = false }) {
-    const token = `load:${++loadSeq}`;
-    let staged = null;
-    const pendingStat = { id: currentItemId, rel: relPath };
-    statLoading = pendingStat;
-    pane.setLoading(true, { cloud });
-    let outcome;
+  async function loadIntoPane(rel, name, { pos = null, mapPos = null, cloud = false, reload = false, pointerOnly = false, restore } = {}) {
+    const pending = { id: reload || pointerOnly ? currentItemId : null, rel };
+    statLoading = pending;
+    pane.setLoading(!pointerOnly, { cloud });
+    let item, opened;
     try {
-      outcome = await reloader.reload({
-        version: token,
-        metadata: token,
-        async prepare({ generation, signal }) {
-          const artifact = await pane.prepare({ rel: relPath, name: displayName, signal, transactional });
-          staged = artifact;
-          const ver = artifact.ver || openResult?.data?.ver || openResult?.data?.item?.ver || null;
-          const meta = artifact.meta || openResult?.data?.meta || openResult?.data?.item?.meta || null;
-          return Object.assign(artifact, {
-            version: token, metadata: token, generation,
+      const outcome = await reloader.reload({
+        version: rel, metadata: rel, signal: lifetime.signal,
+        async beforePrepare({ isCurrent }) {
+          if (reload) return;
+          if (!pointerOnly) await readingSync?.flush?.();
+          if (!isCurrent()) return false;
+          opened = await openFiles.open(rel, { name, doc_key: rel });
+          if (!isCurrent()) return false;
+          const id = opened?.item?.id ?? opened?.data?.last_active_id ?? null;
+          item = id ? { id, rel, name, rev: opened?.item?.rev ?? null } : null;
+          pending.id = id;
+          return !pointerOnly;
+        },
+        async prepare({ generation, signal, stage }) {
+          const artifact = stage(await pane.prepare({ rel, name, signal, transactional: reload }));
+          const ver = artifact.ver || opened?.data?.ver || opened?.data?.item?.ver;
+          const meta = artifact.meta || opened?.data?.meta || opened?.data?.item?.meta;
+          return Object.assign(artifact, { generation, version: rel, metadata: rel,
             authoritativeVer: typeof ver === 'string' && ver ? ver : null,
-            authoritativeMeta: typeof meta === 'string' && meta ? meta : null,
-          });
+            authoritativeMeta: typeof meta === 'string' && meta ? meta : null });
+        },
+        commit(artifact) {
+          const restoration = commitLoaded(artifact, { rel, item, pos, mapPos, reload });
+          if (!disposed) restore?.(restoration);
         },
       });
+      if (!disposed && statLoading === pending) {
+        if (pointerOnly && outcome.status === 'superseded' && item) {
+          currentItemId = item.id;
+          openFiles.setCurrent?.(item);
+        } else if (outcome.status === 'failed' && !pointerOnly) {
+          if (reload) {
+            pane.markStale(true);
+            notify?.(copy.reloadFailed(outcome.error?.message || copy.loadFailed));
+          } else {
+            commitLoaded({ kind: 'error', rel, name, text: '', message: outcome.error?.message || copy.loadFailed }, { rel, item });
+          }
+        }
+      }
+      return pointerOnly ? null : outcome;
     } finally {
-      if (statLoading === pendingStat) statLoading = null;
-      if (token === `load:${loadSeq}`) pane.setLoading(false);
+      if (statLoading === pending) {
+        statLoading = null;
+        if (!disposed) pane.setLoading(false);
+      }
     }
-    if (outcome.status !== 'committed') staged?.dispose?.();
-    return outcome;
   }
 
-  function commitLoaded(outcome, relPath, { pos = null, mapPos = null, reload = false } = {}) {
-    if (currentDoc?.rel !== relPath) { handLayout = null; splitDriver = 'pdf'; }
+  function commitLoaded(artifact, { rel, item, pos, mapPos, reload }) {
+    if (currentDoc?.rel !== rel) { handLayout = null; splitDriver = 'pdf'; }
     if (pos?.tp?.mark && pos.tp.mode !== 'src') setSplitDriver('tp');
-    currentDoc = outcome.value;
-    selectFile(relPath);
-    documentClosed = false;
-    const itemId = currentItemId;
-    if (itemId && (currentDoc.authoritativeVer || currentDoc.authoritativeMeta)) {
-      openFiles.setLoadedMetadata?.(itemId, { ver: currentDoc.authoritativeVer, meta: currentDoc.authoritativeMeta });
-    }
-    translate?.setDocument(currentDoc, { autoActivate: false });
+    currentDoc = artifact;
+    if (!reload) currentItemId = item?.id ?? null;
+    const { name, authoritativeVer: ver, authoritativeMeta: meta, kind } = artifact;
+    selectFile(rel);
     renderPreviewContent();
-    onDocumentLoaded?.(currentDoc);
-    let restoration;
-    if (readingSync && typeof readingSync.loadDocument === 'function') {
-      const loadPromise = readingSync.loadDocument(relPath, {
-        name: currentDoc.name, id: itemId, ver: currentDoc.authoritativeVer || '', meta: currentDoc.authoritativeMeta || '',
-        pos, mapPos, reload,
-      });
-      restoration = Promise.resolve(loadPromise).finally(() => { if (!disposed) renderProgress(); });
-    } else if (pos?.tp) restoration = translate?.applyState(pos.tp);
+    translate?.setDocument(kind === 'error' ? null : artifact, { autoActivate: false });
+    if (!reload) openFiles.setCurrent?.(item ?? null);
+    if (currentItemId && (ver || meta)) openFiles.setLoadedMetadata?.(currentItemId, { ver, meta });
+    if (kind === 'error') {
+      readingSync?.closeDocument?.(true);
+      return;
+    }
+    const restoration = typeof readingSync?.loadDocument === 'function'
+      ? readingSync.loadDocument(rel, { name, id: currentItemId, ver: ver || '', meta: meta || '', pos, mapPos, reload })
+      : pos?.tp && translate?.applyState(pos.tp);
     renderProgress();
-    startStatPolling();
-    void checkPreviewUpdate();
+    syncStatPolling();
+    onDocumentLoaded?.(artifact);
     return restoration;
   }
 
   function sameOpenDocument(relPath) {
-    return Boolean(currentDoc && currentDoc.rel === relPath && currentDoc.kind !== 'error' && currentItemId);
+    return currentDoc?.rel === relPath && currentDoc.kind !== 'error' && Boolean(currentItemId);
   }
 
-  /**
-   * Open a document in this window (legacy preview()): `opts.pos` places a handed-over position
-   * instead of the shared one and `opts.mapPos` rewrites the fetched position. Selecting the file
-   * already on screen is not a reload; a remotely closed current file is only re-registered.
-   */
-  async function openAndReloadDocument(relPath, name, opts = {}) {
-    if (disposed || typeof relPath !== 'string' || !relPath) return null;
-    const displayName = typeof name === 'string' && name ? name : relPath.split('/').at(-1) || relPath;
-    const redirected = openInterceptor?.(relPath, displayName, opts ?? {});
+  /** Open a replacement, or re-register the current document without reloading it. */
+  async function openAndReloadDocument(rel, name, opts) {
+    if (disposed || typeof rel !== 'string' || !rel) return null;
+    const displayName = typeof name === 'string' && name ? name : rel.split('/').at(-1) || rel;
+    const redirected = openInterceptor?.(rel, displayName, opts ?? {});
     if (redirected) return redirected === true ? null : redirected;
-    const { pos = null, mapPos = null, cloud = false } = opts ?? {};
-    if (sameOpenDocument(relPath) && !pos && !mapPos) {
-      if (!openFiles.state?.remoteClosed?.has?.(currentItemId)) return null;
-      const again = await openFiles.open(relPath, { name: displayName, doc_key: relPath });
-      if (!disposed && again?.item?.id && currentDoc?.rel === relPath) {
-        currentItemId = again.item.id;
-        openFiles.setCurrent?.({ ...again.item, rel: relPath });
-      }
+    const same = sameOpenDocument(rel) && !opts?.pos && !opts?.mapPos;
+    if (same && !openFiles.state?.remoteClosed?.has?.(currentItemId)) {
+      if (statLoading?.rel !== rel) reloader.cancel?.();
       return null;
     }
-    if (readingSync?.beginDocument && !(await readingSync.beginDocument(relPath, displayName))) return null;
-    if (disposed) return null;
-    const pendingStat = { rel: relPath };
-    statLoading = pendingStat;
-    let openResult;
-    try {
-      openResult = await openFiles.open(relPath, { name: displayName, doc_key: relPath });
-    } finally {
-      if (statLoading === pendingStat) statLoading = null;
-    }
-    if (disposed) return null;
-    const item = openResult?.item ?? null;
-    currentItemId = item?.id ?? openResult?.data?.last_active_id ?? null;
-    if (currentItemId) openFiles.setCurrent?.({ id: currentItemId, rel: relPath, name: displayName, rev: item?.rev ?? null });
-    const outcome = await loadIntoPane(relPath, displayName, { transactional: false, openResult, cloud });
-    if (disposed) return outcome;
-    if (outcome.status === 'committed') {
-      commitLoaded(outcome, relPath, { pos, mapPos });
-    } else if (outcome.status === 'failed') {
-      documentClosed = false;
-      currentDoc = {
-        kind: 'error', rel: relPath, name: displayName, text: '',
-        message: outcome.error?.message || copy.loadFailed, dispose() {},
-      };
-      translate?.setDocument(null, { autoActivate: false });
-      renderPreviewContent();
-      readingSync?.failDocument?.();
-    }
-    return outcome;
+    return loadIntoPane(rel, displayName, { pos: opts?.pos, mapPos: opts?.mapPos, cloud: opts?.cloud, pointerOnly: same });
   }
 
   /** Close the document on screen (legacy closeFile); `keepPointer` keeps the server's last-opened pointer. */
   function closeDocument({ keepPointer = false } = {}) {
     if (disposed) return;
-    readingSync?.closeDocument?.(keepPointer);
     reloader.cancel?.();
-    documentClosed = true;
+    statLoading = null;
+    pane.setLoading(false);
+    readingSync?.closeDocument?.(keepPointer);
     currentDoc = null;
     currentItemId = null;
     openFiles.setCurrent?.(null);
     selectFile(null);
     translate?.setDocument(null, { autoActivate: false });
-    pane.show(null);
     renderPreviewContent();
     renderProgress();
   }
@@ -689,34 +559,109 @@ export function mountFilesPreviewView({
   }
 
   async function reloadPreview() {
-    const active = shownArtifact();
+    const active = currentDoc;
     if (disposed || !active?.rel || reloading) return null;
     if (active.kind === 'error') return openAndReloadDocument(active.rel, active.name);
     const anchor = pane.captureAnchor();
     const tp = translate ? { on: translate.on, mode: translate.mode, mark: translate.captureAnchor() } : null;
     const captured = readingSync?.snapshot?.() ?? null;
-    const position = tp ? { ...(captured ?? { v: 1, view: tp.on && tp.mode !== 'src' ? 'tp' : null }), tp } : captured;
-    reloading = loadIntoPane(active.rel, active.name, { transactional: true });
+    const pos = tp ? { ...(captured ?? { v: 1, view: tp.on && tp.mode !== 'src' ? 'tp' : null }), tp } : captured;
+    let restoring, originalPlaced;
+    reloading = loadIntoPane(active.rel, active.name, { pos, reload: true, restore(restoration) {
+      restoring = restoration;
+      originalPlaced = pane.restoreAnchor(anchor);
+    } });
     let outcome;
-    try {
-      outcome = await reloading;
-    } finally {
-      reloading = null;
-    }
-    if (disposed) return outcome;
+    try { outcome = await reloading; } finally { reloading = null; }
     if (outcome.status === 'committed') {
-      const restoring = commitLoaded(outcome, active.rel, { pos: position, reload: true });
-      const originalPlaced = pane.restoreAnchor(anchor);
       const restored = await restoring;
       if (!disposed && currentDoc === outcome.value) {
         const placed = tp?.mark ? (restored?.placed ?? restored?.back) : (originalPlaced || !anchor);
         notify?.(placed ? copy.reloaded : copy.reloadedUnplaced);
       }
-    } else if (outcome.status === 'failed') {
-      pane.markStale(true);
-      notify?.(copy.reloadFailed(outcome.error?.message || copy.loadFailed));
     }
     return outcome;
+  }
+
+  const filesListCollections = new Map();
+  const fileRowSlots = new WeakMap();
+
+  function createFileRow() {
+    const li = makeNode(doc, 'li', 'ws-file-row');
+    li.setAttribute('role', 'option');
+    const rowBtn = makeNode(doc, 'button', 'ws-btn ctl-sm ws-list-item');
+    rowBtn.setAttribute('type', 'button');
+    const icon = makeNode(doc, 'span', 'ws-file-icon', '');
+    icon.setAttribute('aria-hidden', 'true');
+    const nameSpan = makeNode(doc, 'span', 'ws-file-name', '');
+    rowBtn.append(icon, nameSpan);
+    li.appendChild(rowBtn);
+    const s = { rowBtn, icon, nameSpan, subEl: null, dlEl: null, entry: null };
+    const onSelect = () => {
+      const e = s.entry;
+      if (!e) return;
+      if (e.isDir) { void browser.loadDir(e.itemRel); return; }
+      const cloud = e.item.cloud === true;
+      void openAndReloadDocument(e.itemRel, e.item.name, cloud ? { cloud } : undefined).then(() => {
+        if (cloud && !disposed) return browser.recheckCloud?.(e.baseRel, e.item.name);
+      });
+    };
+    rowBtn.addEventListener('click', onSelect);
+    s.cleanup = () => { rowBtn.removeEventListener('click', onSelect); if (s.dlEl) s.dlEl.removeEventListener('click', s.onDl); };
+    fileRowSlots.set(li, s);
+    return li;
+  }
+
+  function patchFileRow(li, entry) {
+    const s = fileRowSlots.get(li);
+    const { item, isDir, parent, itemRel, sort } = entry;
+    const cloud = !isDir && item.cloud === true;
+    const selected = !isDir && itemRel === selectedPath;
+    li.classList.toggle('up', parent);
+    li.classList.toggle('sel', selected);
+    li.setAttribute('aria-selected', String(selected));
+    s.rowBtn.setAttribute('data-rel', itemRel);
+    s.rowBtn.setAttribute('data-kind', isDir ? 'dir' : 'file');
+    if (parent) s.rowBtn.setAttribute('aria-label', copy.parent); else s.rowBtn.removeAttribute?.('aria-label');
+    s.icon.textContent = isDir ? '📁' : cloud ? '☁️' : '📄';
+    s.nameSpan.textContent = item.name;
+    s.nameSpan.setAttribute('title', item.name);
+    s.subEl?.remove(); s.subEl = null;
+    const ts = item.mtime ?? (item.mtime_ns / 1e9);
+    const date = new Date(ts * 1000);
+    if (sort === 'mtime' && Number.isFinite(ts) && ts > 0 && Number.isFinite(date.getTime())) {
+      s.subEl = makeNode(doc, 'time', 'ws-menu-sub ws-file-time', formatRelativeTime(ts));
+      s.subEl.setAttribute('datetime', date.toISOString());
+      s.subEl.setAttribute('title', date.toLocaleString());
+      timeLabels.push([s.subEl, ts]);
+      s.rowBtn.appendChild(s.subEl);
+    } else if (!isDir && Number.isFinite(item.size)) {
+      s.subEl = makeNode(doc, 'span', 'ws-menu-sub', `${item.size} B`);
+      s.rowBtn.appendChild(s.subEl);
+    }
+    if (!isDir) {
+      if (!s.dlEl) {
+        s.dlEl = makeNode(doc, 'a', 'ws-file-download', '⤓');
+        s.dlEl.setAttribute('download', '');
+        s.dlEl.setAttribute('title', copy.download);
+        s.onDl = (ev) => ev.stopPropagation?.();
+        s.dlEl.addEventListener('click', s.onDl);
+        li.appendChild(s.dlEl);
+      }
+      s.dlEl.setAttribute('href', fileDownloadUrl(itemRel));
+      s.dlEl.setAttribute('aria-label', copy.downloadName(item.name));
+    } else if (s.dlEl) { s.dlEl.removeEventListener('click', s.onDl); s.dlEl.remove(); s.dlEl = null; }
+    s.entry = entry;
+  }
+
+  function renderKeyedList(target, collections, slots, entries, spec) {
+    if (typeof target.insertBefore === 'function' && typeof target.contains === 'function') {
+      collections.set(target, reconcileKeyed(target, entries, { ...spec, remove: (n) => slots.get(n)?.cleanup?.() }));
+      return;
+    }
+    for (const c of [...(target.children ?? [])]) slots.get(c)?.cleanup?.();
+    clearNode(target);
+    for (const e of entries) { const node = spec.create(e); spec.patch(node, e); target.appendChild(node); }
   }
 
   function renderFiles(state = browser.state) {
@@ -727,8 +672,7 @@ export function mountFilesPreviewView({
     const prevScroll = changedDirectory ? 0 : filesList.scrollTop;
     if (changedDirectory) renderedDirectory = current.relPath;
     if (current.sort && currentSort !== current.sort) syncSortButton(current.sort);
-    filesStatus.textContent = current.loading ? copy.loading
-      : current.error ? String(current.error) : copy.items((current.items ?? []).length);
+    filesStatus.textContent = current.loading ? copy.loading : current.error ? String(current.error) : copy.items((current.items ?? []).length);
     filesStatus.classList?.toggle?.('is-alert', Boolean(current.error));
     filesStatus.hidden = !current.error;
     upBtn.disabled = !rel;
@@ -736,63 +680,19 @@ export function mountFilesPreviewView({
     renderedItems = current.items;
     flushBucket(filesRenderDisposers);
     renderBreadcrumb(rel);
-    clearNode(filesList);
     timeLabels = [];
     const parentRel = rel.split('/').slice(0, -1).join('/');
     const items = current.items ?? [];
     const rows = rel && !items.some((item) => item.name === '..') ? [{ name: '..', dir: true }, ...items] : items;
-    for (const item of rows) {
-      const li = makeNode(doc, 'li', 'ws-file-row');
-      li.setAttribute('role', 'option');
+    const entries = rows.map((item) => {
       const isDir = item.dir === true;
       const parent = isDir && item.name === '..';
       const itemRel = parent ? parentRel : joinRelPath(rel, item.name);
-      li.classList.toggle('up', parent);
-      li.classList.toggle('sel', !isDir && itemRel === selectedPath);
-      li.setAttribute('aria-selected', String(!isDir && itemRel === selectedPath));
-      const rowBtn = makeNode(doc, 'button', 'ws-btn ctl-sm ws-list-item');
-      rowBtn.setAttribute('type', 'button');
-      rowBtn.setAttribute('data-rel', itemRel);
-      rowBtn.setAttribute('data-kind', isDir ? 'dir' : 'file');
-      const nameSpan = makeNode(doc, 'span', 'ws-file-name', item.name);
-      nameSpan.setAttribute('title', item.name);
-      if (parent) rowBtn.setAttribute('aria-label', copy.parent);
-      const metaLabel = !isDir && Number.isFinite(item.size) ? `${item.size} B` : '';
-      const cloud = !isDir && item.cloud === true;
-      const icon = makeNode(doc, 'span', 'ws-file-icon', isDir ? '📁' : cloud ? '☁️' : '📄');
-      icon.setAttribute('aria-hidden', 'true');
-      rowBtn.append(icon, nameSpan);
-      const ts = item.mtime ?? (item.mtime_ns / 1e9);
-      const date = new Date(ts * 1000);
-      if (current.sort === 'mtime' && Number.isFinite(ts) && ts > 0 && Number.isFinite(date.getTime())) {
-        const label = makeNode(doc, 'time', 'ws-menu-sub ws-file-time', formatRelativeTime(ts));
-        label.setAttribute('datetime', date.toISOString());
-        label.setAttribute('title', date.toLocaleString());
-        timeLabels.push([label, ts]);
-        rowBtn.appendChild(label);
-      } else if (metaLabel) rowBtn.appendChild(makeNode(doc, 'span', 'ws-menu-sub', metaLabel));
-      on(rowBtn, 'click', async () => {
-        if (isDir) { await browser.loadDir(itemRel); return; }
-        selectFile(itemRel);
-        await openAndReloadDocument(itemRel, item.name, cloud ? { cloud } : undefined);
-        if (cloud && !disposed) await browser.recheckCloud?.(current.relPath ?? '', item.name);
-      }, undefined, filesRenderDisposers);
-      li.appendChild(rowBtn);
-      if (!isDir) {
-        const dl = makeNode(doc, 'a', 'ws-file-download', '⤓');
-        dl.setAttribute('href', fileDownloadUrl(itemRel));
-        dl.setAttribute('download', '');
-        dl.setAttribute('title', copy.download);
-        dl.setAttribute('aria-label', copy.downloadName(item.name));
-        on(dl, 'click', (ev) => ev.stopPropagation?.(), undefined, filesRenderDisposers);
-        li.appendChild(dl);
-      }
-      filesList.appendChild(li);
-    }
+      return { key: `${isDir ? 'd' : 'f'}:${itemRel}`, item, isDir, parent, itemRel, sort: current.sort, baseRel: rel };
+    });
+    renderKeyedList(filesList, filesListCollections, fileRowSlots, entries, { key: (e) => e.key, create: createFileRow, patch: patchFileRow });
     if (Number.isFinite(prevScroll)) filesList.scrollTop = prevScroll;
-    if (changedDirectory && !current.loading && !current.error) {
-      for (const fn of directoryListeners) fn(current);
-    }
+    if (changedDirectory && !current.loading && !current.error) for (const fn of directoryListeners) fn(current);
   }
 
   function selectFile(rel) {
@@ -805,49 +705,77 @@ export function mountFilesPreviewView({
     }
   }
 
+  const openRowHandlers = new WeakMap();
+
+  function createOpenRow(isMenu) {
+    const row = makeNode(doc, 'div', 'ws-open-row');
+    row.setAttribute('role', 'menuitem');
+    const selectBtn = makeButton(doc, undefined, 'select-open-file', 'ws-menu-item');
+    const nameEl = makeNode(doc, 'span', 'ws-open-name', '');
+    const tagEl = makeNode(doc, 'span', 'ws-menu-sub pv-tag', '');
+    const dirEl = makeNode(doc, 'span', 'ws-menu-sub', '');
+    selectBtn.append(nameEl, dirEl);
+    const closeBtn = makeButton(doc, copy.close, 'close-open-file');
+    row.append(selectBtn, closeBtn);
+    const slot = { isMenu, selectBtn, nameEl, tagEl, dirEl, closeBtn, entry: null };
+    const onSel = () => { if (slot.entry) onOpenRowAction('select-open-file', slot.entry); };
+    const onCls = () => { if (slot.entry) onOpenRowAction('close-open-file', slot.entry); };
+    selectBtn.addEventListener('click', onSel);
+    closeBtn.addEventListener('click', onCls);
+    slot.cleanup = () => { selectBtn.removeEventListener('click', onSel); closeBtn.removeEventListener('click', onCls); };
+    openRowHandlers.set(row, slot);
+    return row;
+  }
+
+  function patchOpenRow(row, entry) {
+    const s = openRowHandlers.get(row);
+    if (!s) return;
+    const { item, isActive, isStale } = entry;
+    s.entry = entry;
+    row.setAttribute('data-file-id', item.id);
+    for (const [cls, flag] of [['is-active', isActive], ['is-alert', isStale], ['active', isActive], ['stale', isStale]]) row.classList?.toggle?.(cls, flag);
+    s.nameEl.textContent = s.isMenu ? item.name : (item.label || item.name);
+    if (item.tag) {
+      s.tagEl.textContent = item.tag;
+      if (s.tagEl.parentNode !== s.selectBtn) (s.selectBtn.insertBefore ? s.selectBtn.insertBefore(s.tagEl, s.dirEl) : s.selectBtn.appendChild(s.tagEl));
+    } else if (s.tagEl.parentNode === s.selectBtn) s.tagEl.remove();
+    s.dirEl.textContent = item.shortDir || pvShortDir(item.fullPath || item.rel || item.name);
+    s.selectBtn.setAttribute('title', [item.fullPath, item.tag, item.staleTitle].filter(Boolean).join(' · '));
+    if (isActive) s.selectBtn.setAttribute('aria-current', 'true'); else s.selectBtn.removeAttribute?.('aria-current');
+    s.closeBtn.setAttribute('aria-label', copy.closeName(item.label || item.name));
+    s.closeBtn.disabled = item.closing === true;
+  }
+
+  function onOpenRowAction(action, { item, isActive }) {
+    if (action === 'select-open-file') {
+      openFiles.menu?.closeMenu?.();
+      const targetRel = item.fullPath || item.rel || item.id;
+      if (isActive && !item.remoteClosed && sameOpenDocument(targetRel)) return;
+      void openAndReloadDocument(targetRel, item.name);
+    } else if (action === 'close-open-file') {
+      void closeOpenItem(item);
+    }
+  }
+
   function renderOpenStrip(state = openFiles.state) {
     if (disposed) return;
-    flushBucket(openStripRenderDisposers);
     const current = state ?? openFiles.state ?? {};
+    const entries = (current.items ?? []).map((item) => ({
+      id: item.id, item, isActive: item.active === true,
+      isStale: item.alert === true || Boolean(current.staleIds?.has?.(item.id)),
+    }));
     for (const target of [openStripContainer, openMenuContainer].filter(Boolean)) {
-      clearNode(target);
-      for (const item of current.items ?? []) {
-        const isActive = item.active === true;
-        const isStale = item.alert === true || Boolean(current.staleIds?.has?.(item.id));
-        const row = makeNode(doc, 'div', 'ws-open-row');
-        row.setAttribute('role', 'menuitem');
-        row.setAttribute('data-file-id', item.id);
-        for (const [cls, flag] of [['is-active', isActive], ['is-alert', isStale], ['active', isActive], ['stale', isStale]]) {
-          row.classList?.toggle?.(cls, flag);
-        }
-        const isMenu = target === openMenuContainer;
-        const selectBtn = makeButton(doc, undefined, 'select-open-file', 'ws-menu-item');
-        selectBtn.appendChild(makeNode(doc, 'span', 'ws-open-name', isMenu ? item.name : (item.label || item.name)));
-        if (item.tag) selectBtn.appendChild(makeNode(doc, 'span', 'ws-menu-sub pv-tag', item.tag));
-        selectBtn.appendChild(makeNode(doc, 'span', 'ws-menu-sub', item.shortDir || pvShortDir(item.fullPath || item.rel || item.name)));
-        selectBtn.setAttribute('title', [item.fullPath, item.tag, item.staleTitle].filter(Boolean).join(' · '));
-        if (isActive) selectBtn.setAttribute('aria-current', 'true');
-        on(selectBtn, 'click', () => {
-          openFiles.menu?.closeMenu?.();
-          const targetRel = item.fullPath || item.rel || item.id;
-          if (isActive && !item.remoteClosed && sameOpenDocument(targetRel)) return;
-          void openAndReloadDocument(targetRel, item.name);
-        }, undefined, openStripRenderDisposers);
-        const closeBtn = makeButton(doc, copy.close, 'close-open-file');
-        closeBtn.setAttribute('aria-label', copy.closeName(item.label || item.name));
-        closeBtn.disabled = item.closing === true;
-        on(closeBtn, 'click', () => { void closeOpenItem(item); }, undefined, openStripRenderDisposers);
-        row.appendChild(selectBtn);
-        row.appendChild(closeBtn);
-        target.appendChild(row);
-      }
+      const isMenu = target === openMenuContainer;
+      renderKeyedList(target, openStripCollections, openRowHandlers, entries, {
+        key: (e) => e.id, create: () => createOpenRow(isMenu), patch: patchOpenRow,
+      });
     }
     syncFileTrigger(current);
     renderReloadState();
   }
 
   function syncFileTrigger(openState = openFiles.state) {
-    const active = shownArtifact();
+    const active = currentDoc;
     const list = openState?.items ?? [];
     const openCount = list.length;
     const anyStale = Boolean(
@@ -895,17 +823,16 @@ export function mountFilesPreviewView({
       btn.classList.toggle('is-active', selected);
       btn.setAttribute('aria-pressed', String(selected));
     }
-    modeGroup.hidden = true;
     const allowed = pane.allowedModes();
-    const canToggleMdSource = !zh && allowed.includes('source') && allowed.includes('rendered');
-    mdSourceBtn.hidden = !canToggleMdSource;
-    mdSourceBtn.classList?.toggle?.('is-active', canToggleMdSource && pane.mode === 'source');
-    mdSourceBtn.setAttribute('aria-pressed', String(canToggleMdSource && pane.mode === 'source'));
+    mdSourceBtn.hidden = zh || !allowed.includes('source') || !allowed.includes('rendered');
+    const sourcePressed = !mdSourceBtn.hidden && pane.mode === 'source';
+    mdSourceBtn.classList?.toggle?.('is-active', sourcePressed);
+    mdSourceBtn.setAttribute('aria-pressed', String(sourcePressed));
     const prog = translate?.progress?.();
     const progText = translate?.on && prog?.total ? `译 ${prog.done}/${prog.total}` : '';
     translateProg.textContent = progText;
     translateProg.hidden = !progText;
-    const artifact = shownArtifact();
+    const artifact = currentDoc;
     const originalZoom = pane.pdfView || (artifact?.kind === 'text' && pane.mode !== 'frame');
     zoomOutBtn.hidden = zoomInBtn.hidden = zoomLabel.hidden = !shown && !originalZoom;
     if (shown) zoomLabel.textContent = `${translate.fontSize}px`;
@@ -916,7 +843,7 @@ export function mountFilesPreviewView({
   function updateTranslateWidth() {
     if (!translate) { renderTranslateControls(); return; }
     const width = previewRoot.clientWidth;
-    const pdf = shownArtifact()?.kind === 'pdf';
+    const pdf = currentDoc?.kind === 'pdf';
     // Hidden panes have no layout box; retain the last meaningful width.
     if (width || !pdf) bothAllowed = pdf && width >= BOTH_MIN_WIDTH;
     translate.allowBoth(bothAllowed);
@@ -1046,7 +973,7 @@ export function mountFilesPreviewView({
     translate = controller ?? null;
     if (translate) {
       unsubscribeTranslate = translate.subscribeState(updateTranslateWidth);
-      translate.setDocument(shownArtifact(), { autoActivate: false });
+      translate.setDocument(currentDoc, { autoActivate: false });
       bindSplitDriver(renderedPane, 'pdf');
       bindSplitDriver(translate.flow, 'tp');
       if (bridgeObserver) {
@@ -1066,29 +993,14 @@ export function mountFilesPreviewView({
     updateTranslateWidth();
   }
 
-  function renderModeButtons() {
-    const allowed = pane.allowedModes();
-    applyPressedModeButtons(modeButtons, pane.mode);
-    for (const [key, btn] of modeButtons.entries()) btn.disabled = !allowed.includes(key);
-    const canToggleMdSource = !translationShown() && allowed.includes('source') && allowed.includes('rendered');
-    mdSourceBtn.hidden = !canToggleMdSource;
-    mdSourceBtn.classList?.toggle?.('is-active', canToggleMdSource && pane.mode === 'source');
-    mdSourceBtn.setAttribute('aria-pressed', String(canToggleMdSource && pane.mode === 'source'));
-  }
-
   function setPreviewMode(nextMode) {
-    const ok = pane.setMode(nextMode);
-    renderModeButtons();
-    return ok;
+    return !disposed && pane.setMode(nextMode);
   }
 
   function renderPreviewContent() {
-    if (disposed) return;
-    const active = shownArtifact();
+    if (disposed || pane.active === currentDoc) return;
     syncFileTrigger();
-    pane.show(active && typeof active.kind === 'string' ? active : null);
-    renderModeButtons();
-    renderReloadState();
+    pane.show(currentDoc);
     updateTranslateWidth();
   }
 
@@ -1145,16 +1057,16 @@ export function mountFilesPreviewView({
     syncSortButton(nextSort);
     reloadDir(nextSort);
   });
-  on(refreshBtn, 'click', () => { reloadDir(); void checkPreviewUpdate(); });
+  on(refreshBtn, 'click', () => { reloadDir(); syncStatPolling(); });
   on(reloadBtn, 'click', () => { void reloadPreview(); });
   on(zoomOutBtn, 'click', () => zoomPreview(-1));
   on(zoomInBtn, 'click', () => zoomPreview(1));
   on(translateBtn, 'click', () => changeTranslateLayout());
   on(refreshTranslateBtn, 'click', () => { void translate?.refresh(); });
-  on(doc, 'visibilitychange', () => { void refreshDir(); void checkPreviewUpdate(); });
-  const offWatchPoll = openFiles.onStatNeeded?.(() => { void checkPreviewUpdate(); });
+  on(doc, 'visibilitychange', () => { void refreshDir(); syncStatPolling(); });
+  const offWatchPoll = openFiles.onStatNeeded?.(() => { syncStatPolling(); });
   if (offWatchPoll) disposers.push(offWatchPoll);
-  startStatPolling();
+  syncStatPolling();
   directoryTimer = setInterval(refreshDir, DIRECTORY_INTERVAL_MS);
   directoryTimer?.unref?.();
   on(cropBtn, 'click', () => { void pane.toggleCrop(); });
@@ -1163,13 +1075,17 @@ export function mountFilesPreviewView({
     renderFiles();
     renderOpenStrip();
     renderPreviewContent();
+    renderTranslateControls();
     renderProgress();
   }
 
   function dispose() {
     if (disposed) return;
     disposed = true;
-    if (statTimer !== null) clearInterval(statTimer);
+    lifetime.abort();
+    statLoading = null;
+    currentDoc = currentItemId = null;
+    statObserver.dispose();
     if (directoryTimer !== null) clearInterval(directoryTimer);
     unsubscribeTranslate?.();
     disconnectSplitObserver();
@@ -1180,9 +1096,16 @@ export function mountFilesPreviewView({
     }
     flushBucket(flowDisposers);
     directoryListeners.clear();
-    statTimer = directoryTimer = null;
+    directoryTimer = null;
     flushBucket(filesRenderDisposers);
-    flushBucket(openStripRenderDisposers);
+    for (const ownership of filesListCollections.values()) ownership.dispose();
+    filesListCollections.clear();
+    for (const c of [...(filesList.children ?? [])]) fileRowSlots.get(c)?.cleanup?.();
+    for (const ownership of openStripCollections.values()) ownership.dispose();
+    openStripCollections.clear();
+    for (const target of [openStripContainer, openMenuContainer].filter(Boolean)) {
+      for (const child of [...(target.children ?? [])]) openRowHandlers.get(child)?.cleanup?.();
+    }
     flushBucket(disposers);
     pane.dispose();
     if (adoptedFrame && adoptedFrame.parentNode === previewOriginal) {
@@ -1211,7 +1134,7 @@ export function mountFilesPreviewView({
     elements: {
       filesRoot, filesBar, upBtn, breadcrumbNav, sortSelect, refreshBtn, filesStatus, filesList, hideFilesBtn,
       previewRoot, previewHeader, showFilesBtn, fileTriggerBtn, closeFileBtn, previewBody, previewTitle,
-      modeGroup, mdSourceBtn, translateProg, pageLabel, zoomOutBtn, zoomLabel, zoomInBtn,
+      mdSourceBtn, translateProg, pageLabel, zoomOutBtn, zoomLabel, zoomInBtn,
       cropBtn, reloadBtn, downloadLink, progressBadge, hidePreviewBtn,
       previewStatus, sourcePre, renderedPane, previewFrame,
       previewOriginal, translateHost, translateSplit, translateBtn, translateLayout, refreshTranslateBtn,

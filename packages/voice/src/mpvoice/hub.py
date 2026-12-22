@@ -22,7 +22,7 @@ import time
 from typing import Any, Literal
 import uuid
 
-from mpvoice.classify import normalize_question_answers
+from mpvoice.classify import _TIER1_QUESTION_TOOLS, normalize_question_answers
 from mpvoice.drafts import VoiceHub
 from mpvoice.messages import VoiceMessages
 from mpvoice.sessions import SessionSnapshotter
@@ -46,6 +46,71 @@ Sanitizer = Callable[..., str]
 DeliveryMode = Literal["inbox", "tmux", "auto"]
 _DRAFT_KINDS = {"message": "message", "tier1_allow": "tier1_approval", "tier1_deny": "tier1_approval",
                 "ask_user_answer": "answer"}
+
+
+@dataclass(frozen=True, slots=True)
+class ApprovalIntent:
+    """Typed approval staging request shared by Copilot WS and generic HTTP callers."""
+
+    kind: Literal["tier1_approval", "answer"]
+    approval_id: str; decision: str = ""; deny_message: str = ""; answers: Any = None
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedApproval:
+    """Validated approval binding ready to stage and settle once."""
+
+    approval_id: str; kind: Literal["tier1_approval", "answer"]
+    action_kind: Literal["tier1_allow", "tier1_deny", "ask_user_answer"]
+    decision: str; deny_message: str = ""
+    updated_input: dict[str, Any] | None = None; answers: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ApprovalReject:
+    """Typed rejection produced by ``prepare_approval`` for transport-specific error presentation."""
+
+    code: str; detail: str
+
+
+@dataclass(frozen=True, slots=True)
+class DraftCommitOutcome:
+    """Result of claiming a ledger draft and applying its effect."""
+
+    ok: bool; draft_id: str; kind: str = ""; target_ref: str = ""
+    error_code: str = ""; detail: str = ""; value: Any = None
+
+
+def prepare_approval(intent: ApprovalIntent, pending: PendingApproval | None) -> PreparedApproval | ApprovalReject:
+    """Validate an approval or AskUserQuestion intent against a pending approval without mutating state."""
+    ap_id = str(intent.approval_id or "").strip()
+    if intent.kind == "tier1_approval":
+        verdict = str(intent.decision or "").strip().lower()
+        if verdict not in ("allow", "deny"):
+            return ApprovalReject("invalid_decision", "tier1_approval requires explicit approval_decision ('allow' or 'deny').")
+        if pending is None or pending.resolved:
+            return ApprovalReject("approval_gone", "Tier-2 or unknown approvals cannot be staged by voice.")
+        if pending.tier != 1:
+            return ApprovalReject("tier2_forbidden", "Tier-2 or unknown approvals cannot be staged by voice.")
+        if pending.tool_name in _TIER1_QUESTION_TOOLS and verdict == "allow":
+            return ApprovalReject("question_cannot_allow", "AskUserQuestion cannot be allowed via tier1_approval; use kind='answer' with answers.")
+        return PreparedApproval(ap_id or pending.approval_id, "tier1_approval",
+                                "tier1_allow" if verdict == "allow" else "tier1_deny",
+                                verdict, str(intent.deny_message or "").strip()[:200])
+    if pending is None or pending.resolved:
+        return ApprovalReject("approval_gone", "Target approval is not an active Tier-1 AskUserQuestion.")
+    if pending.tier != 1 or pending.tool_name not in _TIER1_QUESTION_TOOLS:
+        return ApprovalReject("not_question", "Target approval is not an active Tier-1 AskUserQuestion.")
+    if not isinstance(intent.answers, dict) or not intent.answers:
+        return ApprovalReject("invalid_answers_shape", "AskUserQuestion answers must be a non-empty mapping.")
+    if not isinstance(pending.tool_input.get("questions"), list) or not pending.tool_input["questions"]:
+        return ApprovalReject("questions_missing", "Pending AskUserQuestion is missing valid questions.")
+    try:
+        normalized = normalize_question_answers(pending.tool_input, intent.answers)
+    except ValueError as exc:
+        return ApprovalReject("answers_unmatched", str(exc))
+    return PreparedApproval(ap_id or pending.approval_id, "answer", "ask_user_answer", "allow",
+                            updated_input={**pending.tool_input, "answers": normalized}, answers=normalized)
 
 
 @dataclass
@@ -223,6 +288,8 @@ class CopilotHub:
         self._dedupe: dict[str, float] = {}
         self.approvals: dict[str, PendingApproval] = {}
         self._staged: dict[str, StagedAction] = {}
+        self._scoped_targets: dict[tuple[str, str], str] = {}
+        self._approval_bindings: dict[tuple[str, str], PreparedApproval] = {}
         self._commit_lock = asyncio.Lock()
         self.focused_sid = ""
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -312,14 +379,117 @@ class CopilotHub:
 
     # -- snapshots -------------------------------------------------------------
 
+    def _clear_staged_slot(self, client_key: str, expected_draft_id: str) -> None:
+        current = self._staged.get(client_key)
+        if current is not None and current.draft_id == expected_draft_id:
+            self._staged.pop(client_key, None)
+
+    def _clear_private_draft_state(self, scope: str, draft_id: str) -> None:
+        key = (scope, draft_id)
+        self._scoped_targets.pop(key, None)
+        self._approval_bindings.pop(key, None)
+
+    def _draft_is_pending(self, draft_id: str) -> bool:
+        return any(item["draft_id"] == draft_id for item in self.drafts.snapshot()["drafts"])
+
+    def _approval_reject_message(self, kind: Literal["tier1_approval", "answer"], reject: ApprovalReject) -> str:
+        msg = self._msg
+        table = {
+            "invalid_decision": msg.error_decision,
+            "approval_gone": msg.error_question_gone if kind == "answer" else msg.error_approval_gone,
+            "tier2_forbidden": msg.error_tier2_stage,
+            "question_cannot_allow": msg.error_question_allow,
+            "not_question": msg.error_not_question,
+            "invalid_answers_shape": msg.error_answers_shape,
+            "questions_missing": msg.error_questions_missing,
+        }
+        return table.get(reject.code, msg.error_answers_unmatched)
+
+    def stage_scoped_draft(
+        self, scope: str, kind: Literal["message", "tier1_approval", "answer"], target_ref: str,
+        summary: str, payload: Any, *, ttl_seconds: float = 60.0, binding: PreparedApproval | None = None,
+    ) -> tuple[str, dict[str, Any]]:
+        """Stage a draft in ``self.drafts`` and attach private scope target/approval metadata."""
+        effective_ttl = ttl_seconds
+        if binding is not None and (pending := self.approvals.get(binding.approval_id)) is not None:
+            effective_ttl = min(effective_ttl, max(0.001, pending.expires_at - self._clock()))
+        draft_id, readback = self.drafts.stage_draft(kind, target_ref, summary, payload, ttl_seconds=effective_ttl)
+        self._scoped_targets[(scope, draft_id)] = target_ref
+        if binding is not None:
+            self._approval_bindings[(scope, draft_id)] = binding
+        return draft_id, readback
+
+    def cancel_scoped_draft(self, scope: str, draft_id: str) -> bool:
+        """Cancel a scoped draft in ``self.drafts`` and retire its private metadata."""
+        did = str(draft_id or "").strip()
+        canceled = self.drafts.cancel_draft(did)
+        if canceled or not self._draft_is_pending(did):
+            self._clear_private_draft_state(scope, did)
+        return canceled
+
+    def settle_approval(
+        self, binding: PreparedApproval, *, dismiss_reason: str | None = None,
+        resolution: str | None = None, include_deny_interrupt: bool = True,
+    ) -> tuple[bool, str, PendingApproval | None]:
+        """Revalidate and resolve a Tier-1 PendingApproval future at most once, then broadcast dismissal."""
+        item = self.approvals.get(binding.approval_id)
+        if item is None or item.resolved or item.future.done():
+            return False, "approval_handled", None
+        if item.tier != 1:
+            return False, "tier2_commit", None
+        if binding.action_kind == "ask_user_answer":
+            if not isinstance(binding.updated_input, dict) or not binding.updated_input.get("answers"):
+                return False, "answers_missing", None
+            decision: dict[str, Any] = {"behavior": "allow", "updatedInput": binding.updated_input}
+        elif binding.action_kind == "tier1_allow":
+            if item.tool_name in _TIER1_QUESTION_TOOLS:
+                return False, "question_needs_answers", None
+            decision = {"behavior": "allow"}
+        elif binding.action_kind == "tier1_deny":
+            decision = {"behavior": "deny", "message": binding.deny_message or self._msg.default_deny_message}
+            if include_deny_interrupt:
+                decision["interrupt"] = False
+        else:
+            return False, "unsupported_approval", None
+        item.resolved, item.resolution = True, (resolution if resolution is not None else binding.action_kind)
+        item.future.set_result({"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": decision}})
+        self.broadcast({"type": "approval_dismissed", "approval_ids": [item.approval_id],
+                        "reason": dismiss_reason if dismiss_reason is not None else binding.action_kind})
+        return True, "", item
+
+    async def commit_draft(
+        self, scope: str, draft_id: str, fresh_target: str | None,
+        effect: Callable[[str, str, Any, PreparedApproval | None], Awaitable[DraftCommitOutcome] | DraftCommitOutcome],
+    ) -> DraftCommitOutcome:
+        """Atomically claim a scoped draft in ``self.drafts`` once and run ``effect`` outside the ledger lock."""
+        did = str(draft_id or "").strip()
+        if not did:
+            return DraftCommitOutcome(ok=False, draft_id="", error_code="missing_draft_id")
+        key = (scope, did)
+        stored_target = self._scoped_targets.get(key)
+        expected = fresh_target if fresh_target is not None else stored_target
+        if expected is None or (stored_target is not None and (type(expected) is not str or stored_target != expected)):
+            if not self._draft_is_pending(did):
+                self._clear_private_draft_state(scope, did)
+            return DraftCommitOutcome(ok=False, draft_id=did, error_code="draft_unavailable_or_target_mismatch")
+        try:
+            kind, target_ref, payload = self.drafts.claim_draft(did, fresh_target_ref=expected)
+        except PermissionError:
+            if not self._draft_is_pending(did):
+                self._clear_private_draft_state(scope, did)
+            return DraftCommitOutcome(ok=False, draft_id=did, error_code="draft_unavailable_or_target_mismatch")
+        self._scoped_targets.pop(key, None)
+        result = effect(kind, target_ref, payload, self._approval_bindings.pop(key, None))
+        return await result if asyncio.iscoroutine(result) else result
+
     def expire_stale_drafts(self) -> None:
         """Drop expired readback drafts (consuming their authority) and broadcast ``draft: null``."""
         now = self._clock()
         for key, draft in list(self._staged.items()):
             if draft.status == "pending" and now >= draft.expires_at:
                 draft.status = "expired"
-                self._staged.pop(key, None)
-                self.drafts.cancel_draft(draft.draft_id)
+                self._clear_staged_slot(key, draft.draft_id)
+                self.cancel_scoped_draft(f"copilot:{key}", draft.draft_id)
                 self.broadcast({"type": "draft", "draft": None, "reason": "expired"})
 
     def get_state_snapshot(self, *, client_key: str = "default") -> dict[str, Any]:
@@ -516,14 +686,27 @@ class CopilotHub:
 
     # -- staging ---------------------------------------------------------------
 
-    def _store(self, client_key: str, draft: StagedAction, target_ref: str) -> dict[str, Any]:
+    def _store(
+        self,
+        client_key: str,
+        draft: StagedAction,
+        target_ref: str,
+        *,
+        binding: PreparedApproval | None = None,
+    ) -> dict[str, Any]:
+        scope = f"copilot:{client_key}"
         previous = self._staged.pop(client_key, None)
         if previous is not None and previous.status == "pending":
-            self.drafts.cancel_draft(previous.draft_id)
+            self.cancel_scoped_draft(scope, previous.draft_id)
         ttl = max(0.001, draft.expires_at - draft.created_at)
-        draft_id, _ = self.drafts.stage_draft(
-            _DRAFT_KINDS[draft.action_kind], target_ref, draft.readback_text,
-            {"action_kind": draft.action_kind, **draft.payload}, ttl_seconds=ttl,
+        draft_id, _ = self.stage_scoped_draft(
+            scope,
+            _DRAFT_KINDS[draft.action_kind],
+            target_ref,
+            draft.readback_text,
+            {"action_kind": draft.action_kind, **draft.payload},
+            ttl_seconds=ttl,
+            binding=binding,
         )
         draft.draft_id = draft_id
         self._staged[client_key] = draft
@@ -568,53 +751,45 @@ class CopilotHub:
         """Stage 1 for a Tier 1 permission decision; Tier 2 and unknown IDs are refused."""
         msg = self._msg
         self.expire_stale_drafts()
-        verdict = str(decision or "").strip().lower()
-        if verdict not in ("allow", "deny"):
-            return {"ok": False, "error": msg.error_decision}
         item = self.approvals.get(approval_id)
-        if item is None or item.resolved:
-            return {"ok": False, "error": msg.error_approval_gone}
-        if item.tier != 1:
-            return {"ok": False, "error": msg.error_tier2_stage}
-        if item.tool_name == "AskUserQuestion" and verdict == "allow":
-            return {"ok": False, "error": msg.error_question_allow}
-        verb = msg.verb_allow if verdict == "allow" else msg.verb_deny
+        prepared = prepare_approval(
+            ApprovalIntent(kind="tier1_approval", approval_id=approval_id, decision=decision, deny_message=deny_message),
+            item,
+        )
+        if isinstance(prepared, ApprovalReject):
+            return {"ok": False, "error": self._approval_reject_message("tier1_approval", prepared)}
+        assert item is not None
+        verb = msg.verb_allow if prepared.decision == "allow" else msg.verb_deny
         readback = self._sanitize(msg.readback_approval.format(verb=verb, session=item.session_name, summary=item.summary), max_chars=260)
         now = self._clock()
         draft = StagedAction(
-            "", "tier1_allow" if verdict == "allow" else "tier1_deny", item.sid, item.session_name, readback,
-            {"decision": verdict, "deny_message": deny_message.strip()[:200]}, now,
+            "", prepared.action_kind, item.sid, item.session_name, readback,
+            {"decision": prepared.decision, "deny_message": prepared.deny_message}, now,
             min(item.expires_at, now + self.draft_ttl_s), approval_id=approval_id,
         )
-        return self._store(client_key, draft, approval_id)
+        return self._store(client_key, draft, approval_id, binding=prepared)
 
     def stage_answer(self, approval_id: str, answers: dict[str, Any], *, client_key: str = "default") -> dict[str, Any]:
         """Stage 1 for an AskUserQuestion answer with a valid ``updatedInput.answers``."""
         msg = self._msg
         self.expire_stale_drafts()
         item = self.approvals.get(approval_id)
-        if item is None or item.resolved:
-            return {"ok": False, "error": msg.error_question_gone}
-        if item.tier != 1 or item.tool_name != "AskUserQuestion":
-            return {"ok": False, "error": msg.error_not_question}
-        if not isinstance(answers, dict) or not answers:
-            return {"ok": False, "error": msg.error_answers_shape}
-        questions = item.tool_input.get("questions")
-        if not isinstance(questions, list) or not questions:
-            return {"ok": False, "error": msg.error_questions_missing}
-        try:
-            normalized = normalize_question_answers(item.tool_input, answers)
-        except ValueError:
-            return {"ok": False, "error": msg.error_answers_unmatched}
-        pairs = msg.answer_pair_separator.join(msg.answer_pair.format(question=k[:30], answer=v) for k, v in normalized.items())
+        prepared = prepare_approval(
+            ApprovalIntent(kind="answer", approval_id=approval_id, answers=answers),
+            item,
+        )
+        if isinstance(prepared, ApprovalReject):
+            return {"ok": False, "error": self._approval_reject_message("answer", prepared)}
+        assert item is not None and prepared.answers is not None and prepared.updated_input is not None
+        pairs = msg.answer_pair_separator.join(msg.answer_pair.format(question=k[:30], answer=v) for k, v in prepared.answers.items())
         readback = self._sanitize(msg.readback_answer.format(session=item.session_name, pairs=pairs), max_chars=300)
         now = self._clock()
         draft = StagedAction(
             "", "ask_user_answer", item.sid, item.session_name, readback,
-            {"updated_input": {**item.tool_input, "answers": normalized}, "answers": normalized}, now,
+            {"updated_input": prepared.updated_input, "answers": prepared.answers}, now,
             min(item.expires_at, now + self.draft_ttl_s), approval_id=approval_id,
         )
-        return self._store(client_key, draft, approval_id)
+        return self._store(client_key, draft, approval_id, binding=prepared)
 
     def cancel_action(self, draft_id: str = "", *, client_key: str = "default") -> dict[str, Any]:
         """Cancel the client's pending draft (optionally only if ``draft_id`` matches)."""
@@ -624,14 +799,15 @@ class CopilotHub:
         if draft_id and draft.draft_id != draft_id:
             return {"ok": False, "error": self._msg.error_draft_mismatch}
         draft.status = "cancelled"
-        self._staged.pop(client_key, None)
-        self.drafts.cancel_draft(draft.draft_id)
+        self._clear_staged_slot(client_key, draft.draft_id)
+        self.cancel_scoped_draft(f"copilot:{client_key}", draft.draft_id)
         self.broadcast({"type": "draft", "draft": None, "reason": "cancelled"})
         return {"ok": True, "cancelled": True, "draft_id": draft.draft_id}
 
     async def commit_action(self, draft_id: str, *, client_key: str = "default") -> dict[str, Any]:
         """Stage 2: consume the frozen draft exactly once, re-verify the target, then deliver or decide."""
         msg = self._msg
+        scope = f"copilot:{client_key}"
         async with self._commit_lock:
             self.expire_stale_drafts()
             if not draft_id:
@@ -643,34 +819,38 @@ class CopilotHub:
                 return {"ok": False, "error": msg.error_draft_state.format(status=draft.status)}
             if self._clock() >= draft.expires_at:
                 draft.status = "expired"
-                self._staged.pop(client_key, None)
-                self.drafts.cancel_draft(draft.draft_id)
+                self._clear_staged_slot(client_key, draft.draft_id)
+                self.cancel_scoped_draft(scope, draft.draft_id)
                 self.broadcast({"type": "draft", "draft": None, "reason": "expired"})
                 return {"ok": False, "error": msg.error_draft_expired}
             target_ref = draft.sid if draft.action_kind == "message" else draft.approval_id
-            try:
-                self.drafts.claim_draft(draft_id, fresh_target_ref=target_ref)
-            except PermissionError:
-                self._staged.pop(client_key, None)
+
+            async def _apply(_kind: str, _target: str, _payload: Any, binding: PreparedApproval | None) -> DraftCommitOutcome:
+                draft.status = "sending"
+                try:
+                    if draft.action_kind == "message":
+                        res = await self._commit_message(draft)
+                    elif draft.action_kind in ("tier1_allow", "tier1_deny", "ask_user_answer"):
+                        res = self._commit_approval(draft, binding=binding)
+                    else:
+                        res = {"ok": False, "error": msg.error_unknown_action.format(kind=draft.action_kind)}
+                except Exception as exc:
+                    _LOG.warning("Voice draft delivery failed: %s", type(exc).__name__)
+                    return DraftCommitOutcome(False, draft_id, _kind, _target, "delivery_exception", str(exc),
+                                              {"ok": False, "error": msg.error_delivery.format(error=exc)})
+                return DraftCommitOutcome(bool(res.get("ok")), draft_id, _kind, _target,
+                                          detail="" if res.get("ok") else str(res.get("error") or ""), value=res)
+
+            outcome = await self.commit_draft(scope, draft_id, target_ref, _apply)
+            if outcome.error_code in ("draft_unavailable_or_target_mismatch", "delivery_exception"):
+                if outcome.error_code == "delivery_exception":
+                    draft.status, draft.error = "failed", outcome.detail
+                self._clear_staged_slot(client_key, draft.draft_id)
                 self.broadcast({"type": "draft", "draft": None, "reason": "failed"})
-                return {"ok": False, "error": msg.error_draft_replayed}
-            draft.status = "sending"
-            try:
-                if draft.action_kind == "message":
-                    result = await self._commit_message(draft)
-                elif draft.action_kind in ("tier1_allow", "tier1_deny", "ask_user_answer"):
-                    result = self._commit_approval(draft)
-                else:
-                    result = {"ok": False, "error": msg.error_unknown_action.format(kind=draft.action_kind)}
-            except Exception as exc:
-                _LOG.warning("Voice draft delivery failed: %s", type(exc).__name__)
-                draft.status, draft.error = "failed", str(exc)
-                self._staged.pop(client_key, None)
-                self.broadcast({"type": "draft", "draft": None, "reason": "failed"})
-                return {"ok": False, "error": msg.error_delivery.format(error=exc)}
-            draft.status = "sent" if result.get("ok") else "failed"
-            draft.error = "" if result.get("ok") else str(result.get("error") or "")
-            self._staged.pop(client_key, None)
+                return outcome.value if outcome.error_code == "delivery_exception" else {"ok": False, "error": msg.error_draft_replayed}
+            result = outcome.value
+            draft.status, draft.error = ("sent", "") if result.get("ok") else ("failed", str(result.get("error") or ""))
+            self._clear_staged_slot(client_key, draft.draft_id)
             self.broadcast({"type": "draft", "draft": None, "reason": draft.status})
             return result
 
@@ -697,38 +877,27 @@ class CopilotHub:
             "spoken_result": msg.spoken_sent.format(session=draft.session_name),
         }
 
-    def _commit_approval(self, draft: StagedAction) -> dict[str, Any]:
+    def _commit_approval(self, draft: StagedAction, *, binding: PreparedApproval | None = None) -> dict[str, Any]:
         msg = self._msg
-        item = self.approvals.get(draft.approval_id)
-        if item is None or item.resolved or item.future.done():
-            return {"ok": False, "error": msg.error_approval_handled}
-        if item.tier != 1:
-            return {"ok": False, "error": msg.error_tier2_commit}
-        if draft.action_kind == "ask_user_answer":
-            updated = draft.payload.get("updated_input")
-            if not isinstance(updated, dict) or not updated.get("answers"):
-                return {"ok": False, "error": msg.error_answers_missing}
-            decision: dict[str, Any] = {"behavior": "allow", "updatedInput": updated}
-            spoken = msg.spoken_answer.format(session=item.session_name)
-        elif draft.action_kind == "tier1_allow":
-            if item.tool_name == "AskUserQuestion":
-                return {"ok": False, "error": msg.error_question_needs_answers}
-            decision = {"behavior": "allow"}
-            spoken = msg.spoken_allowed.format(session=item.session_name)
-        elif draft.action_kind == "tier1_deny":
-            decision = {"behavior": "deny", "message": str(draft.payload.get("deny_message") or msg.default_deny_message),
-                        "interrupt": False}
-            spoken = msg.spoken_denied.format(session=item.session_name)
-        else:
-            return {"ok": False, "error": msg.error_unsupported_approval.format(kind=draft.action_kind)}
-        item.resolved = True
-        item.resolution = draft.action_kind
-        item.future.set_result({"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": decision}})
-        self.broadcast({"type": "approval_dismissed", "approval_ids": [item.approval_id], "reason": draft.action_kind})
-        return {
-            "ok": True, "action_kind": draft.action_kind, "approval_id": item.approval_id, "sid": item.sid,
-            "session_name": item.session_name, "spoken_result": spoken,
-        }
+        if binding is None:
+            if draft.action_kind == "ask_user_answer":
+                upd = draft.payload.get("updated_input")
+                binding = PreparedApproval(draft.approval_id, "answer", "ask_user_answer", "allow",
+                                           updated_input=upd if isinstance(upd, dict) else None)
+            elif draft.action_kind in ("tier1_allow", "tier1_deny"):
+                binding = PreparedApproval(draft.approval_id, "tier1_approval", draft.action_kind,
+                                           "allow" if draft.action_kind == "tier1_allow" else "deny",
+                                           deny_message=str(draft.payload.get("deny_message") or ""))
+            else:
+                return {"ok": False, "error": msg.error_unsupported_approval.format(kind=draft.action_kind)}
+        ok, err_code, item = self.settle_approval(binding, include_deny_interrupt=True)
+        if not ok or item is None:
+            err_map = {"approval_handled": msg.error_approval_handled, "tier2_commit": msg.error_tier2_commit,
+                       "answers_missing": msg.error_answers_missing, "question_needs_answers": msg.error_question_needs_answers}
+            return {"ok": False, "error": err_map.get(err_code, msg.error_unsupported_approval.format(kind=draft.action_kind))}
+        spoken_map = {"ask_user_answer": msg.spoken_answer, "tier1_allow": msg.spoken_allowed, "tier1_deny": msg.spoken_denied}
+        return {"ok": True, "action_kind": draft.action_kind, "approval_id": item.approval_id, "sid": item.sid,
+                "session_name": item.session_name, "spoken_result": spoken_map[binding.action_kind].format(session=item.session_name)}
 
     def release_all(self, reason: str) -> None:
         """Resolve every waiting approval with ``{}`` (terminal keeps its prompt) on shutdown."""

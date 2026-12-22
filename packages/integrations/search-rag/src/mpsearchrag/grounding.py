@@ -11,16 +11,22 @@ import ipaddress
 import logging
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
 
-from mpcore.attempts import CooldownLedger
+from mpcore.attempts import (
+    AttemptCandidate,
+    AttemptContext,
+    AttemptDecision,
+    AttemptExecutor,
+    CooldownLedger,
+)
 
-from .keys import BridgeKeys
+from .keys import BridgeKeys, KeySnapshot
 from .policy import PolicyStore
 
 _LOG = logging.getLogger("mpsearchrag.grounding")
@@ -50,6 +56,79 @@ def remaining_cooldowns(ledger: CooldownLedger, scope: str) -> dict[str, float]:
     """Seconds left per cooling key in a scope, rounded to 0.1 s."""
     return {key: round(entry["remaining_seconds"], 1) for key, entry in ledger.snapshot(scope).items()
             if entry["remaining_seconds"] > 0}
+
+
+class TierAttemptError(Exception):
+    """Structured non-accepted outcome from a provider attempt inside ``run_tier_attempts``."""
+
+    def __init__(self, error_entry: str, *, disposition: str = "next_candidate", reason: str | None = None,
+                 cooldown_ttl: float | None = None, tier_cooldown: tuple[str, str, float, str] | None = None) -> None:
+        super().__init__(error_entry)
+        self.error_entry, self.disposition = error_entry, disposition
+        self.reason, self.cooldown_ttl, self.tier_cooldown = reason or error_entry, cooldown_ttl, tier_cooldown
+
+
+@dataclass(frozen=True)
+class TierAttemptOutcome:
+    """Outcome of running ordered models in one provider tier over ``AttemptExecutor``."""
+
+    ok: bool
+    value: Any = None
+    model: str = ""
+    errors: list[str] = field(default_factory=list)
+
+
+async def run_tier_attempts(
+    *, models: Sequence[str], model_scope: str, model_key: Callable[[str], str], ledger: CooldownLedger,
+    execute_model: Callable[[str, AttemptContext], Awaitable[Any]], max_dispatches: int | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> TierAttemptOutcome:
+    """Run one provider tier's models over ``AttemptExecutor`` with generation-fenced cooldowns."""
+    errors: list[str] = []
+    dispatched = 0
+    model_by_id: dict[str, str] = {}
+    candidates: list[AttemptCandidate] = []
+    for model in models:
+        cand_id = model_key(model)
+        if cand_id in model_by_id:
+            continue
+        model_by_id[cand_id] = model
+
+        async def _run_one(ctx: AttemptContext, _model: str = model) -> Any:
+            nonlocal dispatched
+            if max_dispatches is not None and dispatched >= max_dispatches:
+                raise TierAttemptError("", disposition="terminal_error", reason="dispatch_cap")
+            dispatched += 1
+            return await execute_model(_model, ctx)
+
+        candidates.append(AttemptCandidate(id=cand_id, scope=model_scope, execute=_run_one))
+
+    def _classify(exc: Exception, _cand: AttemptCandidate, _ctx: AttemptContext) -> AttemptDecision:
+        if not isinstance(exc, TierAttemptError):
+            raise exc
+        if exc.error_entry:
+            errors.append(exc.error_entry)
+        if exc.tier_cooldown is not None:
+            t_scope, t_key, t_ttl, t_reason = exc.tier_cooldown
+            ledger.record_failure(t_scope, t_key, reason=t_reason, ttl_seconds=t_ttl)
+        record_cd = exc.cooldown_ttl is not None and exc.cooldown_ttl > 0.0
+        return AttemptDecision(disposition=exc.disposition, reason=exc.reason,  # type: ignore[arg-type]
+                               cooldown_ttl=exc.cooldown_ttl if record_cd else None, record_cooldown=record_cd)
+
+    outcome = await AttemptExecutor().execute(candidates, classify_error=_classify, ledger=ledger, clock=clock)
+    ordered_errors: list[str] = []
+    failed_iter = iter(errors)
+    for rec in outcome.records:
+        model_name = model_by_id.get(rec.candidate_id, rec.candidate_id)
+        if rec.status == "skipped_cooldown":
+            ordered_errors.append(f"{model_name}:cooldown({rec.reason or 'cooldown'})")
+        elif rec.status == "failed" and rec.reason != "dispatch_cap":
+            if entry := next(failed_iter, ""):
+                ordered_errors.append(entry)
+    ordered_errors.extend(failed_iter)
+    if outcome.ok and outcome.winning_candidate is not None:
+        return TierAttemptOutcome(True, outcome.value, model_by_id.get(outcome.winning_candidate, outcome.winning_candidate), ordered_errors)
+    return TierAttemptOutcome(False, errors=ordered_errors)
 
 
 def env_flag(environ: Mapping[str, str], name: str, default: bool) -> bool:
@@ -161,6 +240,10 @@ class GroundingService:
         self._policy = policy
         self._keys = keys
         self._env = dict(environ)
+        self._tier_bases = {
+            "aistudio": (self._env.get("AISTUDIO_BASE") or "http://host.docker.internal:2048").strip(),
+            "gcp": (self._env.get("BIFROST_BASE") or "http://bifrost-gateway:8080").strip(),
+        }
         self._client_factory = client_factory
         self._clock = clock
         self.ledger = CooldownLedger(clock=clock)
@@ -170,17 +253,8 @@ class GroundingService:
     def _allow_private(self) -> bool:
         return env_flag(self._env, "GROUNDING_ALLOW_PRIVATE", False)
 
-    def _aistudio_base(self) -> str:
-        return (self._env.get("AISTUDIO_BASE") or "http://host.docker.internal:2048").strip().rstrip("/")
-
-    def _bifrost_base(self) -> str:
-        return (self._env.get("BIFROST_BASE") or "http://bifrost-gateway:8080").strip().rstrip("/")
-
     def _require_vk(self) -> bool:
         return (self._env.get("GCP_REQUIRE_VK") or "1").strip().lower() not in ("0", "false", "no", "")
-
-    def _cooling(self, scope: str, key: str) -> str:
-        return cooldown_reason(self.ledger, scope, key)
 
     def _cool(self, scope: str, key: str, seconds: float, reason: str) -> None:
         self.ledger.record_failure(scope, key, reason=reason, ttl_seconds=seconds)
@@ -275,145 +349,130 @@ class GroundingService:
         return found
 
     async def _accept(self, client: httpx.AsyncClient, response: httpx.Response, model: str, tier: str,
-                      redirect_timeout: float, errors: list[str]) -> GroundingResult | None:
+                      redirect_timeout: float) -> tuple[GroundingResult | None, str]:
         try:
             data = response.json()
         except ValueError:
-            errors.append(f"{model}:bad_json")
-            return None
+            return None, f"{model}:bad_json"
         queries, chunks, supports, summary = extract_grounding_parts(data if isinstance(data, dict) else {})
         if not any(uri for uri, _ in chunks):
-            errors.append(f"{model}:no_grounding_chunks")
-            return None
+            return None, f"{model}:no_grounding_chunks"
         candidates = await self.resolve_chunk_urls(client, chunks, supports, engine=f"google-grounding:{tier}:{model}",
                                                    summary=summary, timeout=redirect_timeout)
         if not candidates:
-            errors.append(f"{model}:no_resolvable_urls")
-            return None
+            return None, f"{model}:no_resolvable_urls"
         return GroundingResult(ok=True, tier=tier, model=model, queries=queries, summary=summary,
-                               candidates=candidates, errors=errors)
+                               candidates=candidates, errors=[]), ""
 
-    async def search_aistudio(self, client: httpx.AsyncClient, query: str, language: str | None) -> GroundingResult:
-        policy = self._policy.get().get("grounding") or {}
-        base, key = self._aistudio_base(), self._keys.aistudio_key()
-        if not base:
-            return GroundingResult(ok=False, errors=["aistudio_no_base"])
-        if not key:
-            return GroundingResult(ok=False, errors=["aistudio_no_key"])
-        reason = self._cooling(_AISTUDIO_CONN, _TIER_KEY)
-        if reason:
-            return GroundingResult(ok=False, errors=[f"aistudio_cooldown:{reason}"])
-        models = list(policy.get("aistudio_models") or [])
-        if not models:
-            return GroundingResult(ok=False, errors=["aistudio_no_models"])
-        max_attempts = int(policy.get("aistudio_max_attempts") or 3)
-        timeout = float(policy.get("aistudio_timeout_s") or 15.0)
+    async def _search_tier(self, client: httpx.AsyncClient, tier: str, query: str, language: str | None, *,
+                           policy_doc: Mapping[str, Any] | None = None, key_snapshot: KeySnapshot | None = None) -> GroundingResult:
+        policy = (policy_doc if policy_doc is not None else await asyncio.to_thread(self._policy.get)).get("grounding") or {}
+        base = self._tier_bases[tier].rstrip("/")
+        if tier == "aistudio":
+            key = key_snapshot.aistudio_key if key_snapshot is not None else await asyncio.to_thread(self._keys.aistudio_key)
+            if not base or not key:
+                return GroundingResult(ok=False, errors=["aistudio_no_base" if not base else "aistudio_no_key"])
+            if reason := cooldown_reason(self.ledger, _AISTUDIO_CONN, _TIER_KEY):
+                return GroundingResult(ok=False, errors=[f"aistudio_cooldown:{reason}"])
+            models = list(policy.get("aistudio_models") or [])
+            if not models:
+                return GroundingResult(ok=False, errors=["aistudio_no_models"])
+            max_attempts: int | None = int(policy.get("aistudio_max_attempts") or 3)
+            timeout = float(policy.get("aistudio_timeout_s") or 15.0)
+            headers = {"Content-Type": "application/json", "Authorization": f"Bearer {key}", "x-goog-api-key": key}
+            url_tpl = f"{base}/v1beta/models/{{model}}:generateContent"
+            model_scope, tier_scope, err_cd = _AISTUDIO_MODEL, _AISTUDIO_CONN, 180.0
+        else:
+            vk = key_snapshot.vertex_vk if key_snapshot is not None else await asyncio.to_thread(self._keys.vertex_vk)
+            if reason := cooldown_reason(self.ledger, _GCP_TIER, _TIER_KEY):
+                return GroundingResult(ok=False, errors=[f"gcp_cooldown:{reason}"])
+            if not base or (self._require_vk() and not vk):
+                return GroundingResult(ok=False, errors=["gcp_no_bifrost_base" if not base else "gcp_no_virtual_key"])
+            models = list(policy.get("gcp_models") or [])
+            if not models:
+                return GroundingResult(ok=False, errors=["gcp_no_models"])
+            max_attempts, timeout = None, float(policy.get("gcp_timeout_s") or 20.0)
+            headers = {"Content-Type": "application/json", **({"x-bf-vk": vk} if vk else {})}
+            url_tpl = f"{base}/genai/v1beta/models/{{model}}:generateContent"
+            model_scope, tier_scope, err_cd = _GCP_MODEL, _GCP_TIER, 120.0
+
         redirect_timeout = float(policy.get("redirect_timeout_s") or 5.0)
-        headers = {"Content-Type": "application/json", "Authorization": f"Bearer {key}", "x-goog-api-key": key}
         payload = build_grounding_payload(query, language)
-        errors: list[str] = []
-        attempts = 0
-        for model in models:
-            cooling = self._cooling(_AISTUDIO_MODEL, model)
-            if cooling:
-                errors.append(f"{model}:cooldown({cooling})")
-                continue
-            if attempts >= max_attempts:
-                break
-            attempts += 1
-            try:
-                response = await client.post(f"{base}/v1beta/models/{model}:generateContent", json=payload,
-                                             headers=headers, timeout=timeout)
-            except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
-                self._cool(_AISTUDIO_CONN, _TIER_KEY, 30.0, type(exc).__name__)
-                errors.append(f"{model}:connect_err({type(exc).__name__})")
-                break
-            except httpx.HTTPError as exc:
-                self._cool(_AISTUDIO_MODEL, model, 180.0, type(exc).__name__)
-                errors.append(f"{model}:{type(exc).__name__}")
-                continue
-            if response.status_code in (401, 403):
-                self._cool(_AISTUDIO_CONN, _TIER_KEY, 60.0, f"http_{response.status_code}")
-                errors.append(f"{model}:http_{response.status_code}")
-                break
-            if response.status_code == 429:
-                body = response.text[:400].lower()
-                daily = "daily limit" in body or "per day" in body or "quota" in body
-                self._cool(_AISTUDIO_MODEL, model, 1800.0 if daily else 180.0, "quota_429" if daily else "rate_429")
-                errors.append(f"{model}:429")
-                continue
-            if response.status_code >= 400:
-                self._cool(_AISTUDIO_MODEL, model, 180.0, f"http_{response.status_code}")
-                errors.append(f"{model}:http_{response.status_code}")
-                continue
-            accepted = await self._accept(client, response, model, "aistudio", redirect_timeout, errors)
-            if accepted is not None:
-                return accepted
-        return GroundingResult(ok=False, tier="none", errors=errors)
 
-    async def search_gcp(self, client: httpx.AsyncClient, query: str, language: str | None) -> GroundingResult:
-        policy = self._policy.get().get("grounding") or {}
-        base, vk = self._bifrost_base(), self._keys.vertex_vk()
-        reason = self._cooling(_GCP_TIER, _TIER_KEY)
-        if reason:
-            return GroundingResult(ok=False, errors=[f"gcp_cooldown:{reason}"])
-        if not base:
-            return GroundingResult(ok=False, errors=["gcp_no_bifrost_base"])
-        if self._require_vk() and not vk:
-            return GroundingResult(ok=False, errors=["gcp_no_virtual_key"])
-        models = list(policy.get("gcp_models") or [])
-        if not models:
-            return GroundingResult(ok=False, errors=["gcp_no_models"])
-        timeout = float(policy.get("gcp_timeout_s") or 20.0)
-        redirect_timeout = float(policy.get("redirect_timeout_s") or 5.0)
-        headers = {"Content-Type": "application/json", **({"x-bf-vk": vk} if vk else {})}
-        payload = build_grounding_payload(query, language)
-        errors: list[str] = []
-        for model in models:
-            cooling = self._cooling(_GCP_MODEL, model)
-            if cooling:
-                errors.append(f"{model}:cooldown({cooling})")
-                continue
+        async def _execute_model(model: str, ctx: AttemptContext) -> GroundingResult:
             try:
-                response = await client.post(f"{base}/genai/v1beta/models/{model}:generateContent", json=payload,
-                                             headers=headers, timeout=timeout)
+                response = await client.post(url_tpl.format(model=model), json=payload, headers=headers, timeout=timeout)
             except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
-                self._cool(_GCP_TIER, _TIER_KEY, 30.0, type(exc).__name__)
-                errors.append(f"{model}:connect_err({type(exc).__name__})")
-                break
+                name = type(exc).__name__
+                raise TierAttemptError(f"{model}:connect_err({name})", disposition="terminal_error", reason=name,
+                                       tier_cooldown=(tier_scope, _TIER_KEY, 30.0, name)) from exc
             except httpx.HTTPError as exc:
-                self._cool(_GCP_MODEL, model, 120.0, type(exc).__name__)
-                errors.append(f"{model}:{type(exc).__name__}")
-                continue
-            if response.status_code == 403:
-                reason = "vk_inactive" if "inactive" in response.text[:300].lower() else "http_403"
-                self._cool(_GCP_TIER, _TIER_KEY, 120.0, reason)
-                errors.append(f"{model}:{reason}")
-                break
+                name = type(exc).__name__
+                raise TierAttemptError(f"{model}:{name}", reason=name, cooldown_ttl=err_cd) from exc
+            if tier == "aistudio" and response.status_code in (401, 403):
+                code = f"http_{response.status_code}"
+                raise TierAttemptError(f"{model}:{code}", disposition="terminal_error", reason=code,
+                                       tier_cooldown=(tier_scope, _TIER_KEY, 60.0, code))
+            if tier == "gcp" and response.status_code == 403:
+                code = "vk_inactive" if "inactive" in response.text[:300].lower() else "http_403"
+                raise TierAttemptError(f"{model}:{code}", disposition="terminal_error", reason=code,
+                                       tier_cooldown=(tier_scope, _TIER_KEY, 120.0, code))
             if response.status_code == 429:
-                self._cool(_GCP_MODEL, model, 120.0, "quota_429")
-                errors.append(f"{model}:429")
-                continue
+                if tier == "aistudio":
+                    body = response.text[:400].lower()
+                    daily = "daily limit" in body or "per day" in body or "quota" in body
+                    ttl, cd_reason = (1800.0, "quota_429") if daily else (180.0, "rate_429")
+                else:
+                    ttl, cd_reason = 120.0, "quota_429"
+                raise TierAttemptError(f"{model}:429", reason=cd_reason, cooldown_ttl=ttl)
             if response.status_code >= 400:
-                self._cool(_GCP_MODEL, model, 120.0, f"http_{response.status_code}")
-                errors.append(f"{model}:http_{response.status_code}")
-                continue
-            accepted = await self._accept(client, response, model, "gcp", redirect_timeout, errors)
-            if accepted is not None:
-                return accepted
-        return GroundingResult(ok=False, tier="none", errors=errors)
+                code = f"http_{response.status_code}"
+                raise TierAttemptError(f"{model}:{code}", reason=code, cooldown_ttl=err_cd)
+            accepted, reject_err = await self._accept(client, response, model, tier, redirect_timeout)
+            if accepted is None:
+                raise TierAttemptError(reject_err, reason=reject_err)
+            ctx.commit()
+            return accepted
 
-    async def search(self, query: str, *, language: str | None = None, source_mode: str = "auto") -> GroundingResult:
+        outcome = await run_tier_attempts(models=models, model_scope=model_scope, model_key=lambda m: m,
+                                          ledger=self.ledger, execute_model=_execute_model,
+                                          max_dispatches=max_attempts, clock=self._clock)
+        if outcome.ok and isinstance(outcome.value, GroundingResult):
+            outcome.value.errors = outcome.errors
+            return outcome.value
+        return GroundingResult(ok=False, tier="none", errors=outcome.errors)
+
+    async def search_aistudio(self, client: httpx.AsyncClient, query: str, language: str | None, *,
+                              policy_doc: Mapping[str, Any] | None = None, key_snapshot: KeySnapshot | None = None) -> GroundingResult:
+        """Run Google Search grounding against the AI Studio playground tier."""
+        return await self._search_tier(client, "aistudio", query, language, policy_doc=policy_doc, key_snapshot=key_snapshot)
+
+    async def search_gcp(self, client: httpx.AsyncClient, query: str, language: str | None, *,
+                         policy_doc: Mapping[str, Any] | None = None, key_snapshot: KeySnapshot | None = None) -> GroundingResult:
+        """Run Google Search grounding against the Vertex/Bifrost GCP tier."""
+        return await self._search_tier(client, "gcp", query, language, policy_doc=policy_doc, key_snapshot=key_snapshot)
+
+    async def search(
+        self,
+        query: str,
+        *,
+        language: str | None = None,
+        source_mode: str = "auto",
+        policy_doc: Mapping[str, Any] | None = None,
+        key_snapshot: KeySnapshot | None = None,
+    ) -> GroundingResult:
         """Try tiers in policy order for the requested source mode; the first grounded hit wins."""
         mode = (source_mode or "auto").strip().lower()
         if mode == "searxng":
             return GroundingResult(ok=False, tier="skipped", errors=["skipped_by_mode"])
-        order = list(self._policy.get().get("grounding", {}).get("order") or ["aistudio", "gcp"])
+        resolved_policy = policy_doc if policy_doc is not None else await asyncio.to_thread(self._policy.get)
+        order = list((resolved_policy.get("grounding") or {}).get("order") or ["aistudio", "gcp"])
         errors: list[str] = []
         async with self._client_factory() as client:
             for tier in order:
                 if tier == "aistudio" and mode in ("auto", "grounding", "aistudio"):
-                    found = await self.search_aistudio(client, query, language)
+                    found = await self.search_aistudio(client, query, language, policy_doc=resolved_policy,
+                                                       key_snapshot=key_snapshot)
                     if found.ok:
                         _LOG.info("aistudio hit model=%s urls=%d", found.model, len(found.candidates))
                         return found
@@ -421,7 +480,8 @@ class GroundingService:
                     if mode == "aistudio":
                         return GroundingResult(ok=False, tier="none", errors=errors)
                 elif tier == "gcp" and mode in ("auto", "grounding", "gcp"):
-                    found = await self.search_gcp(client, query, language)
+                    found = await self.search_gcp(client, query, language, policy_doc=resolved_policy,
+                                                  key_snapshot=key_snapshot)
                     if found.ok:
                         _LOG.info("gcp hit model=%s urls=%d", found.model, len(found.candidates))
                         found.errors = errors + found.errors
@@ -433,21 +493,30 @@ class GroundingService:
     def _remaining(self, scope: str) -> dict[str, float]:
         return remaining_cooldowns(self.ledger, scope)
 
-    def status(self) -> dict[str, Any]:
-        policy = self._policy.get().get("grounding") or {}
+    def status(
+        self,
+        *,
+        policy_doc: Mapping[str, Any] | None = None,
+        key_snapshot: KeySnapshot | None = None,
+    ) -> dict[str, Any]:
+        """Return grounding tier configuration, credential availability, and active cooldowns."""
+        resolved_policy = policy_doc if policy_doc is not None else self._policy.get()
+        policy = resolved_policy.get("grounding") or {}
+        has_aistudio = bool(key_snapshot.aistudio_key if key_snapshot is not None else self._keys.aistudio_key())
+        has_vk = bool(key_snapshot.vertex_vk if key_snapshot is not None else self._keys.vertex_vk())
         gcp_tier = self.ledger.snapshot(_GCP_TIER).get(_TIER_KEY, {})
         return {
             "order": list(policy.get("order") or ["aistudio", "gcp", "searxng"]),
             "aistudio": {
-                "base": (self._env.get("AISTUDIO_BASE") or "http://host.docker.internal:2048").strip(),
-                "has_key": bool(self._keys.aistudio_key()),
+                "base": self._tier_bases["aistudio"],
+                "has_key": has_aistudio,
                 "models": list(policy.get("aistudio_models") or []),
                 "conn_cooldown_s": self._remaining(_AISTUDIO_CONN).get(_TIER_KEY, 0.0),
                 "model_cooldowns_s": self._remaining(_AISTUDIO_MODEL),
             },
             "gcp": {
-                "base": (self._env.get("BIFROST_BASE") or "http://bifrost-gateway:8080").strip(),
-                "has_vk": bool(self._keys.vertex_vk()),
+                "base": self._tier_bases["gcp"],
+                "has_vk": has_vk,
                 "require_vk": self._require_vk(),
                 "models": list(policy.get("gcp_models") or []),
                 "cooldown_s": self._remaining(_GCP_TIER).get(_TIER_KEY, 0.0),

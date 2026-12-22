@@ -5,7 +5,7 @@ from copy import deepcopy
 import unittest
 from unittest.mock import patch
 
-from mpgateway_harness import HarnessTranslator, identity
+from mpgateway_harness import ClaudeProtocolOverlay, HarnessTranslator, identity
 from mpgateway_harness.prompt_slots import rewrite_agy_stock_system
 
 # From Claude Code 2.1.334 req00: literal stock prefix, environment and append.
@@ -478,7 +478,7 @@ Respond in Claude-voice."""
         self.features_doc = None
         self.assertEqual(self.rewrite(body, allow_harness=False), (body, False, None))
 
-    def test_protocol_overlay_context_order_and_restoration(self):
+    def test_explicit_protocol_overlay_does_not_leak_between_translators(self):
         header = "Current Claude helpers available:"
         doc = {"extracted": {"protocols": {
             "subagent_prompts": {"texts": [" first ", "first", None, "second"]},
@@ -497,11 +497,21 @@ Respond in Claude-voice."""
                    "messages": [{"role": "system", "content": raw}]}
         tr = HarnessTranslator.claude_to_agy()
         self.assertEqual(tr.prepare_request(request).body["messages"][0]["content"], raw)
-        with identity.active_claude_protocol_overlay(doc):
-            with identity.active_claude_protocol_overlay(None):
-                self.assertEqual(tr.prepare_request(request).body["messages"][0]["content"], raw)
-            self.assertNotIn("Claude", tr.prepare_request(request).body["messages"][0]["content"])
+        overlay = ClaudeProtocolOverlay(**identity.extracted_runtime_listings(doc))
+        bound = HarnessTranslator.claude_to_agy(claude_protocol_overlay=overlay)
+        rewritten = bound.prepare_request(request).body["messages"][0]["content"]
+        self.assertNotIn("Claude", rewritten)
         self.assertEqual(tr.prepare_request(request).body["messages"][0]["content"], raw)
+        self.assertEqual(tr.prepare_request(request, claude_doc=doc).body["messages"][0]["content"], rewritten)
+
+        bound = HarnessTranslator.claude_to_agy(claude_protocol_overlay=ClaudeProtocolOverlay(
+            agent_headers=("constructor", "explicit"),
+        ))
+        original = bound._finalize_owned_messages
+        with patch.object(bound, "_finalize_owned_messages", wraps=original) as finalize:
+            bound.prepare_request(request, claude_doc=doc, extra_agent_headers=("explicit", header))
+        self.assertEqual(finalize.call_args.kwargs["listing_opts"]["extra_agent_headers"],
+                         ("explicit", header, "constructor"))
 
 
     def test_automode_system_scrubs_branding_but_preserves_inline_code(self):

@@ -8,11 +8,13 @@ plain ``text`` blocks) and exact first-visible-content / error semantics.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections import defaultdict
+from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
+from dataclasses import dataclass, field
 import json
 import math
-from typing import Any
+from typing import Any, Literal
 
 from .shaping import legal_tool_id
 from .thought_signatures import is_antigravity_model
@@ -267,49 +269,104 @@ def _nonneg_int(value: Any, default: int = 0) -> int:
     return value if type(value) is int and value >= 0 else default
 
 
-def _map_anthropic_tool_choice(tool_choice: Any, *, nested_function: bool) -> Any:
-    if isinstance(tool_choice, str):
-        if tool_choice == "any":
-            return "required"
-        return tool_choice
-    if not isinstance(tool_choice, Mapping):
-        return None
-    kind = tool_choice.get("type")
-    if kind == "auto":
-        return "auto"
-    if kind == "any":
-        return "required"
-    if kind == "none":
-        return "none"
-    if kind == "tool" and isinstance(tool_choice.get("name"), str) and tool_choice["name"]:
-        if nested_function:
-            return {"type": "function", "function": {"name": tool_choice["name"]}}
-        return {"type": "function", "name": tool_choice["name"]}
-    return None
+_ProjectionDialect = Literal["openai", "responses", "gemini"]
+_GENERATION_KEYS = {
+    "openai": ("max_tokens", "top_p", "stop"),
+    "responses": ("max_output_tokens", "top_p", None),
+    "gemini": ("maxOutputTokens", "topP", "stopSequences"),
+}
 
 
-def _map_gemini_tool_config(tool_choice: Any) -> dict[str, Any] | None:
-    if isinstance(tool_choice, str):
-        mapping = {"auto": "AUTO", "any": "ANY", "required": "ANY", "none": "NONE"}
-        mode = mapping.get(tool_choice)
-        return {"functionCallingConfig": {"mode": mode}} if mode is not None else None
-    if not isinstance(tool_choice, Mapping):
-        return None
-    kind = tool_choice.get("type")
-    if kind == "auto":
-        return {"functionCallingConfig": {"mode": "AUTO"}}
-    if kind == "any":
-        return {"functionCallingConfig": {"mode": "ANY"}}
-    if kind == "none":
-        return {"functionCallingConfig": {"mode": "NONE"}}
-    if kind == "tool" and isinstance(tool_choice.get("name"), str) and tool_choice["name"]:
-        return {
-            "functionCallingConfig": {
-                "mode": "ANY",
-                "allowedFunctionNames": [tool_choice["name"]],
+def _generation_fields(payload: Mapping[str, Any], dialect: _ProjectionDialect) -> dict[str, Any]:
+    max_key, top_key, stop_key = _GENERATION_KEYS[dialect]
+    fields: dict[str, Any] = {}
+    max_tokens = payload.get("max_tokens")
+    if type(max_tokens) is int and max_tokens > 0:
+        fields[max_key] = max_tokens if dialect == "gemini" else min(max_tokens, DEFAULT_MAX_OUTPUT_TOKENS)
+    for key, target in (("temperature", "temperature"), ("top_p", top_key)):
+        if (value := payload.get(key)) is not None:
+            fields[target] = _finite_float(value, key)
+    if stop_key is not None:
+        stop = payload.get("stop_sequences")
+        if isinstance(stop, Sequence) and not isinstance(stop, (str, bytes, bytearray)) and stop:
+            fields[stop_key] = [str(s) for s in stop]
+    if dialect == "gemini":
+        return {"generationConfig": fields} if fields else {}
+    if isinstance(stream := payload.get("stream"), bool):
+        fields["stream"] = stream
+        if stream and dialect == "openai":
+            fields["stream_options"] = {"include_usage": True}
+    return fields
+
+
+def _function_entry(fields: dict[str, Any], dialect: _ProjectionDialect) -> dict[str, Any]:
+    if dialect == "openai":
+        return {"type": "function", "function": fields}
+    return {"type": "function", **fields}
+
+
+def _tool_choice_fields(choice: Any, dialect: _ProjectionDialect) -> dict[str, Any]:
+    gemini = dialect == "gemini"
+    name = None
+    if isinstance(choice, str):
+        mode = "required" if choice == "any" else choice
+    elif isinstance(choice, Mapping):
+        kind = choice.get("type")
+        if kind == "tool" and isinstance(choice.get("name"), str) and choice["name"]:
+            name = choice["name"]
+            mode = "required"
+        elif kind in ("auto", "any", "none"):
+            mode = "required" if kind == "any" else kind
+        else:
+            return {}
+    else:
+        return {}
+    if not gemini:
+        return {"tool_choice": _function_entry({"name": name}, dialect) if name else mode}
+    if mode not in ("auto", "required", "none"):
+        return {}
+    config: dict[str, Any] = {"mode": "ANY" if mode == "required" else mode.upper()}
+    if name:
+        config["allowedFunctionNames"] = [name]
+    return {"toolConfig": {"functionCallingConfig": config}}
+
+
+def _tool_fields(payload: Mapping[str, Any], dialect: _ProjectionDialect) -> dict[str, Any]:
+    gemini = dialect == "gemini"
+    schema_transform = _strip_gemini_schema if gemini else dict
+    tools: list[dict[str, Any]] = []
+    raw_tools = payload.get("tools")
+    if isinstance(raw_tools, Sequence) and not isinstance(raw_tools, (str, bytes, bytearray)):
+        for tool in raw_tools:
+            if not isinstance(tool, Mapping) or not isinstance(name := tool.get("name"), str) or not name:
+                continue
+            schema = tool.get("input_schema")
+            decl = {
+                "name": name,
+                "parameters": schema_transform(schema) if isinstance(schema, Mapping) else {"type": "object", "properties": {}},
             }
-        }
-    return None
+            if isinstance(desc := tool.get("description"), str) and desc:
+                decl["description"] = desc
+            tools.append(decl if gemini else _function_entry(decl, dialect))
+    fields = {"tools": [{"functionDeclarations": tools}] if gemini else tools} if tools else {}
+    fields.update(_tool_choice_fields(payload.get("tool_choice"), dialect))
+    return fields
+
+
+def _partition_result_media(
+    content: Any, converter: Callable[[Mapping[str, Any]], dict[str, Any] | None],
+) -> tuple[Any, list[dict[str, Any]]]:
+    """Detach converted images, leaving unconvertible parts in the original result."""
+    if not isinstance(content, Sequence) or isinstance(content, (str, bytes, bytearray)):
+        return content, []
+    remainder: list[Any] = []
+    images: list[dict[str, Any]] = []
+    for part in content:
+        if isinstance(part, Mapping) and part.get("type") == "image" and (image := converter(part)) is not None:
+            images.append(image)
+        else:
+            remainder.append(part)
+    return (remainder if images else content), images
 
 
 def _extract_effort(payload: Mapping[str, Any], explicit_effort: str | None) -> str | None:
@@ -436,51 +493,8 @@ def anthropic_to_openai_chat(
 
     out: dict[str, Any] = {"model": model, "messages": messages}
 
-    max_tokens = payload.get("max_tokens")
-    if type(max_tokens) is int and max_tokens > 0:
-        out["max_tokens"] = min(max_tokens, DEFAULT_MAX_OUTPUT_TOKENS)
-
-    temperature = payload.get("temperature")
-    if temperature is not None:
-        out["temperature"] = _finite_float(temperature, "temperature")
-
-    top_p = payload.get("top_p")
-    if top_p is not None:
-        out["top_p"] = _finite_float(top_p, "top_p")
-
-    stop_seqs = payload.get("stop_sequences")
-    if isinstance(stop_seqs, Sequence) and not isinstance(stop_seqs, (str, bytes, bytearray)) and stop_seqs:
-        out["stop"] = [str(s) for s in stop_seqs]
-
-    stream = payload.get("stream")
-    if isinstance(stream, bool):
-        out["stream"] = stream
-        if stream:
-            out.setdefault("stream_options", {"include_usage": True})
-
-    raw_tools = payload.get("tools")
-    if isinstance(raw_tools, Sequence) and not isinstance(raw_tools, (str, bytes, bytearray)):
-        converted_tools: list[dict[str, Any]] = []
-        for tool in raw_tools:
-            if not isinstance(tool, Mapping):
-                continue
-            name = tool.get("name")
-            if not isinstance(name, str) or not name:
-                continue
-            fn: dict[str, Any] = {
-                "name": name,
-                "parameters": dict(tool["input_schema"]) if isinstance(tool.get("input_schema"), Mapping) else {"type": "object", "properties": {}},
-            }
-            desc = tool.get("description")
-            if isinstance(desc, str) and desc:
-                fn["description"] = desc
-            converted_tools.append({"type": "function", "function": fn})
-        if converted_tools:
-            out["tools"] = converted_tools
-
-    mapped_choice = _map_anthropic_tool_choice(payload.get("tool_choice"), nested_function=True)
-    if mapped_choice is not None:
-        out["tool_choice"] = mapped_choice
+    out.update(_generation_fields(payload, "openai"))
+    out.update(_tool_fields(payload, "openai"))
 
     resolved_effort = _extract_effort(payload, effort)
     if resolved_effort is not None:
@@ -608,20 +622,10 @@ def anthropic_to_openai_responses(
                     })
                 elif btype == "tool_result":
                     _flush_message()
-                    raw_content = block.get("content")
-                    result_images: list[dict[str, Any]] = []
-                    if isinstance(raw_content, Sequence) and not isinstance(raw_content, (str, bytes, bytearray)):
-                        non_img: list[Any] = []
-                        for part in raw_content:
-                            if isinstance(part, Mapping) and part.get("type") == "image":
-                                img_part = _anthropic_image_to_openai_responses_part(part)
-                                if img_part is not None:
-                                    result_images.append(img_part)
-                                    continue
-                            non_img.append(part)
-                        text_block = {**block, "content": non_img} if result_images else block
-                    else:
-                        text_block = block
+                    remainder, result_images = _partition_result_media(
+                        block.get("content"), _anthropic_image_to_openai_responses_part,
+                    )
+                    text_block = {**block, "content": remainder} if result_images else block
                     items.append({
                         "type": "function_call_output",
                         "call_id": str(block.get("tool_use_id") or ""),
@@ -632,46 +636,8 @@ def anthropic_to_openai_responses(
             _flush_message()
     out["input"] = items
 
-    max_tokens = payload.get("max_tokens")
-    if type(max_tokens) is int and max_tokens > 0:
-        out["max_output_tokens"] = min(max_tokens, DEFAULT_MAX_OUTPUT_TOKENS)
-
-    temperature = payload.get("temperature")
-    if temperature is not None:
-        out["temperature"] = _finite_float(temperature, "temperature")
-
-    top_p = payload.get("top_p")
-    if top_p is not None:
-        out["top_p"] = _finite_float(top_p, "top_p")
-
-    stream = payload.get("stream")
-    if isinstance(stream, bool):
-        out["stream"] = stream
-
-    raw_tools = payload.get("tools")
-    if isinstance(raw_tools, Sequence) and not isinstance(raw_tools, (str, bytes, bytearray)):
-        converted_tools: list[dict[str, Any]] = []
-        for tool in raw_tools:
-            if not isinstance(tool, Mapping):
-                continue
-            name = tool.get("name")
-            if not isinstance(name, str) or not name:
-                continue
-            entry: dict[str, Any] = {
-                "type": "function",
-                "name": name,
-                "parameters": dict(tool["input_schema"]) if isinstance(tool.get("input_schema"), Mapping) else {"type": "object", "properties": {}},
-            }
-            desc = tool.get("description")
-            if isinstance(desc, str) and desc:
-                entry["description"] = desc
-            converted_tools.append(entry)
-        if converted_tools:
-            out["tools"] = converted_tools
-
-    mapped_choice = _map_anthropic_tool_choice(payload.get("tool_choice"), nested_function=False)
-    if mapped_choice is not None:
-        out["tool_choice"] = mapped_choice
+    out.update(_generation_fields(payload, "responses"))
+    out.update(_tool_fields(payload, "responses"))
 
     resolved_effort = _extract_effort(payload, effort)
     if resolved_effort is not None:
@@ -829,20 +795,10 @@ def anthropic_to_gemini(payload: Mapping[str, Any], *, model: str) -> dict[str, 
                 elif btype == "tool_result":
                     tool_use_id = str(block.get("tool_use_id") or "")
                     fn_name = str(block.get("name") or tool_id_to_name.get(tool_use_id) or tool_use_id or "tool")
-                    raw_content = block.get("content")
-                    result_images: list[dict[str, Any]] = []
-                    if isinstance(raw_content, Sequence) and not isinstance(raw_content, (str, bytes, bytearray)):
-                        non_img = []
-                        for part in raw_content:
-                            if isinstance(part, Mapping) and part.get("type") == "image":
-                                img_part = _anthropic_image_to_gemini_part(part)
-                                if img_part is not None:
-                                    result_images.append(img_part)
-                                    continue
-                            non_img.append(part)
-                        result_text = _stringify_tool_result(non_img) if result_images else _stringify_tool_result(raw_content)
-                    else:
-                        result_text = _stringify_tool_result(raw_content)
+                    remainder, result_images = _partition_result_media(
+                        block.get("content"), _anthropic_image_to_gemini_part,
+                    )
+                    result_text = _stringify_tool_result(remainder)
                     resp_obj: dict[str, Any] = (
                         {"error": result_text} if block.get("is_error") is True else {"content": result_text}
                     )
@@ -860,51 +816,8 @@ def anthropic_to_gemini(payload: Mapping[str, Any], *, model: str) -> dict[str, 
                     contents.append({"role": role, "parts": parts})
     out["contents"] = contents
 
-    raw_tools = payload.get("tools")
-    if isinstance(raw_tools, Sequence) and not isinstance(raw_tools, (str, bytes, bytearray)):
-        declarations: list[dict[str, Any]] = []
-        for tool in raw_tools:
-            if not isinstance(tool, Mapping):
-                continue
-            name = tool.get("name")
-            if not isinstance(name, str) or not name:
-                continue
-            raw_schema = tool.get("input_schema")
-            parameters = (
-                _strip_gemini_schema(raw_schema)
-                if isinstance(raw_schema, Mapping)
-                else {"type": "object", "properties": {}}
-            )
-            decl: dict[str, Any] = {
-                "name": name,
-                "parameters": parameters,
-            }
-            desc = tool.get("description")
-            if isinstance(desc, str) and desc:
-                decl["description"] = desc
-            declarations.append(decl)
-        if declarations:
-            out["tools"] = [{"functionDeclarations": declarations}]
-
-    tool_cfg = _map_gemini_tool_config(payload.get("tool_choice"))
-    if tool_cfg is not None:
-        out["toolConfig"] = tool_cfg
-
-    gen_cfg: dict[str, Any] = {}
-    max_tokens = payload.get("max_tokens")
-    if type(max_tokens) is int and max_tokens > 0:
-        gen_cfg["maxOutputTokens"] = max_tokens
-    temperature = payload.get("temperature")
-    if temperature is not None:
-        gen_cfg["temperature"] = _finite_float(temperature, "temperature")
-    top_p = payload.get("top_p")
-    if top_p is not None:
-        gen_cfg["topP"] = _finite_float(top_p, "top_p")
-    stop_seqs = payload.get("stop_sequences")
-    if isinstance(stop_seqs, Sequence) and not isinstance(stop_seqs, (str, bytes, bytearray)) and stop_seqs:
-        gen_cfg["stopSequences"] = [str(s) for s in stop_seqs]
-    if gen_cfg:
-        out["generationConfig"] = gen_cfg
+    out.update(_tool_fields(payload, "gemini"))
+    out.update(_generation_fields(payload, "gemini"))
 
     # Carry model only as caller metadata via URL; keep payload strictly Gemini-valid.
     _ = model
@@ -1020,10 +933,20 @@ def gemini_to_anthropic(response: Mapping[str, Any], *, model: str) -> dict[str,
     }
 
 
+@dataclass(slots=True)
+class _BufferedSlot:
+    """Tool identity and pending argument fragments across provider events."""
+
+    call_id: str | None = None
+    name: str = ""
+    arg_chunks: list[str] = field(default_factory=list)
+    phase: Literal["waiting", "open", "closed"] = "waiting"
+
+
 class _AnthropicStreamBuilder:
     """Shared incremental Anthropic SSE emitter enforcing block lifecycle and error stops."""
 
-    def __init__(self, *, model: str, default_id: str) -> None:
+    def __init__(self, *, model: str, default_id: str, chat: bool = False) -> None:
         self._model = model
         self._default_id = default_id
         self._started = False
@@ -1033,7 +956,9 @@ class _AnthropicStreamBuilder:
         self._next_block_index = 0
         self._open_index: int | None = None
         self._open_kind: str | None = None
-        self._closed_blocks: set[int] = set()
+        self._active_slot: _BufferedSlot | None = None
+        self._tool_slots: defaultdict[int | str, _BufferedSlot] = defaultdict(_BufferedSlot)
+        self._chat = chat
         self._has_visible_content = False
         self._has_tool_use = False
         self._stop_reason: str | None = None
@@ -1086,100 +1011,96 @@ class _AnthropicStreamBuilder:
     def _close_open_block(self, events: list[dict[str, Any]]) -> None:
         if self._open_index is not None:
             events.append({"type": "content_block_stop", "index": self._open_index})
-            self._closed_blocks.add(self._open_index)
             self._open_index = None
             self._open_kind = None
+        if self._active_slot is not None:
+            self._active_slot.phase = "closed"
+            self._active_slot = None
+
+    def _open_block(self, events: list[dict[str, Any]], kind: str, **fields: Any) -> None:
+        self._close_open_block(events)
+        self._open_index = self._next_block_index
+        self._next_block_index += 1
+        self._open_kind = kind
+        events.append({
+            "type": "content_block_start", "index": self._open_index,
+            "content_block": {"type": kind, **fields},
+        })
+
+    def _block_delta(self, events: list[dict[str, Any]], kind: str, **fields: str) -> None:
+        assert self._open_index is not None
+        events.append({
+            "type": "content_block_delta", "index": self._open_index,
+            "delta": {"type": kind, **fields},
+        })
 
     def _emit_thinking_delta(
-        self,
-        events: list[dict[str, Any]],
-        text: str,
-        *,
-        signature: str | None = None,
+        self, events: list[dict[str, Any]], text: str, *, signature: str | None = None,
     ) -> None:
         if not text and not signature:
             return
         if self._open_kind != "thinking":
-            self._close_open_block(events)
-            idx = self._next_block_index
-            self._next_block_index += 1
-            self._open_index = idx
-            self._open_kind = "thinking"
-            events.append({
-                "type": "content_block_start",
-                "index": idx,
-                "content_block": {"type": "thinking", "thinking": ""},
-            })
-        assert self._open_index is not None
-        assert self._open_index not in self._closed_blocks
+            self._open_block(events, "thinking", thinking="")
         if text:
-            events.append({
-                "type": "content_block_delta",
-                "index": self._open_index,
-                "delta": {"type": "thinking_delta", "thinking": text},
-            })
+            self._block_delta(events, "thinking_delta", thinking=text)
         if signature:
-            events.append({
-                "type": "content_block_delta",
-                "index": self._open_index,
-                "delta": {"type": "signature_delta", "signature": signature},
-            })
+            self._block_delta(events, "signature_delta", signature=signature)
 
     def _emit_text_delta(self, events: list[dict[str, Any]], text: str) -> None:
         if not text:
             return
         if self._open_kind != "text":
-            self._close_open_block(events)
-            idx = self._next_block_index
-            self._next_block_index += 1
-            self._open_index = idx
-            self._open_kind = "text"
-            events.append({
-                "type": "content_block_start",
-                "index": idx,
-                "content_block": {"type": "text", "text": ""},
-            })
-        assert self._open_index is not None
-        assert self._open_index not in self._closed_blocks
+            self._open_block(events, "text", text="")
         self._has_visible_content = True
-        events.append({
-            "type": "content_block_delta",
-            "index": self._open_index,
-            "delta": {"type": "text_delta", "text": text},
-        })
+        self._block_delta(events, "text_delta", text=text)
 
-    def _emit_complete_tool_block(
-        self,
-        events: list[dict[str, Any]],
-        *,
-        call_id: str,
-        name: str,
-        arguments_chunks: Sequence[str],
+    def _open_tool_slot(
+        self, events: list[dict[str, Any]], slot: _BufferedSlot, *, normalize_id: bool = False,
     ) -> None:
-        self._close_open_block(events)
-        idx = self._next_block_index
-        self._next_block_index += 1
-        self._has_tool_use = True
-        self._has_visible_content = True
-        events.append({
-            "type": "content_block_start",
-            "index": idx,
-            "content_block": {
-                "type": "tool_use",
-                "id": call_id,
-                "name": name,
-                "input": {},
-            },
-        })
-        for chunk in arguments_chunks:
-            if chunk:
-                events.append({
-                    "type": "content_block_delta",
-                    "index": idx,
-                    "delta": {"type": "input_json_delta", "partial_json": chunk},
-                })
-        events.append({"type": "content_block_stop", "index": idx})
-        self._closed_blocks.add(idx)
+        call_id = slot.call_id or f"toolu_{self._next_block_index}"
+        self._open_block(events, "tool_use", id=legal_tool_id(call_id) if normalize_id else call_id,
+                         name=slot.name, input={})
+        self._active_slot = slot
+        slot.phase = "open"
+        self._has_tool_use = self._has_visible_content = True
+        for chunk in slot.arg_chunks:
+            self._block_delta(events, "input_json_delta", partial_json=chunk)
+        slot.arg_chunks.clear()
+
+    def _tool_arguments(self, events: list[dict[str, Any]], slot: _BufferedSlot, delta: str) -> None:
+        self._has_tool_use = self._has_visible_content = True
+        if slot is self._active_slot:
+            self._block_delta(events, "input_json_delta", partial_json=delta)
+        else:
+            slot.arg_chunks.append(delta)
+
+    def _flush_tool_slots(self, events: list[dict[str, Any]]) -> None:
+        if self._active_slot is not None:
+            self._close_open_block(events)
+        keys = sorted(self._tool_slots, key=int) if self._chat else self._tool_slots
+        for key in keys:
+            slot = self._tool_slots[key]
+            # Chat preserves fragments after a block has closed in a new block; Responses does not.
+            if slot.phase == "waiting" or (self._chat and slot.arg_chunks):
+                self._open_tool_slot(events, slot, normalize_id=self._chat)
+                self._close_open_block(events)
+
+    def _update_usage(self, raw_usage: Any) -> None:
+        if not isinstance(raw_usage, Mapping):
+            return
+        in_tok = _nonneg_int(raw_usage.get("prompt_tokens") if self._chat else
+                             raw_usage.get("input_tokens", raw_usage.get("prompt_tokens")), -1)
+        out_tok = _nonneg_int(raw_usage.get("completion_tokens") if self._chat else
+                              raw_usage.get("output_tokens", raw_usage.get("completion_tokens")), -1)
+        if in_tok >= 0:
+            self._input_tokens = in_tok
+        if out_tok >= 0:
+            self._output_tokens = out_tok
+        details = raw_usage.get("prompt_tokens_details" if self._chat else "input_tokens_details")
+        if isinstance(details, Mapping):
+            cached = _nonneg_int(details.get("cached_tokens"), -1)
+            if cached >= 0:
+                self._cache_read_input_tokens = cached
 
     def _emit_error(self, error_obj: Any) -> list[dict[str, Any]]:
         self._failed = True
@@ -1193,9 +1114,6 @@ class _AnthropicStreamBuilder:
             err_msg = str(error_obj)
         return [{"type": "error", "error": {"type": err_type, "message": err_msg}}]
 
-    def _before_finish(self, events: list[dict[str, Any]]) -> None:
-        return None
-
     def finish(self) -> list[dict[str, Any]]:
         """Close any open block and emit ``message_delta`` + ``message_stop`` unless an error occurred."""
         if self._failed or self._finished:
@@ -1203,7 +1121,7 @@ class _AnthropicStreamBuilder:
         self._finished = True
         events: list[dict[str, Any]] = []
         self._ensure_started(events)
-        self._before_finish(events)
+        self._flush_tool_slots(events)
         self._close_open_block(events)
         stop_reason = self._stop_reason or ("tool_use" if self._has_tool_use else "end_turn")
         usage: dict[str, int] = {"output_tokens": self._output_tokens}
@@ -1220,95 +1138,11 @@ class _AnthropicStreamBuilder:
         return events
 
 
-class _BufferedToolSlot:
-    __slots__ = ("call_id", "name", "arg_chunks", "block_index", "emitted_start", "closed")
-
-    def __init__(self) -> None:
-        self.call_id: str | None = None
-        self.name: str = ""
-        self.arg_chunks: list[str] = []
-        self.block_index: int | None = None
-        self.emitted_start: bool = False
-        self.closed: bool = False
-
-
 class OpenAIChatSseToAnthropic(_AnthropicStreamBuilder):
-    """Incremental translator from OpenAI Chat Completions SSE chunks to Anthropic SSE events.
-
-    Buffers split ``id``/``name`` deltas before emitting ``content_block_start`` and keeps
-    interleaved tool slots contiguous so deltas are never written to closed block indices.
-    """
+    """Translate Chat SSE deltas, buffering split names and keeping tool blocks contiguous."""
 
     def __init__(self, *, model: str) -> None:
-        super().__init__(model=model, default_id="msg_openai_stream")
-        self._tool_slots: dict[int, _BufferedToolSlot] = {}
-        self._active_tool_slot: int | None = None
-
-    def _close_open_block(self, events: list[dict[str, Any]]) -> None:
-        if self._open_index is not None and self._active_tool_slot is not None:
-            active_state = self._tool_slots.get(self._active_tool_slot)
-            if active_state is not None and active_state.block_index == self._open_index:
-                active_state.closed = True
-            self._active_tool_slot = None
-        super()._close_open_block(events)
-
-    def _start_active_tool_slot(self, slot: int, state: _BufferedToolSlot, events: list[dict[str, Any]]) -> None:
-        self._close_open_block(events)
-        block_idx = self._next_block_index
-        self._next_block_index += 1
-        state.block_index = block_idx
-        state.emitted_start = True
-        self._open_index = block_idx
-        self._open_kind = f"tool_use:{slot}"
-        self._active_tool_slot = slot
-        self._has_tool_use = True
-        self._has_visible_content = True
-        events.append({
-            "type": "content_block_start",
-            "index": block_idx,
-            "content_block": {
-                "type": "tool_use",
-                "id": legal_tool_id(state.call_id or f"toolu_{block_idx}"),
-                "name": state.name,
-                "input": {},
-            },
-        })
-        if state.arg_chunks:
-            for chunk in state.arg_chunks:
-                if chunk:
-                    events.append({
-                        "type": "content_block_delta",
-                        "index": block_idx,
-                        "delta": {"type": "input_json_delta", "partial_json": chunk},
-                    })
-            state.arg_chunks.clear()
-
-    def _flush_buffered_tool_slots(self, events: list[dict[str, Any]]) -> None:
-        if self._active_tool_slot is not None:
-            self._close_open_block(events)
-        for slot in sorted(self._tool_slots):
-            state = self._tool_slots[slot]
-            if not state.emitted_start:
-                self._emit_complete_tool_block(
-                    events,
-                    call_id=legal_tool_id(state.call_id or f"toolu_{self._next_block_index}"),
-                    name=state.name,
-                    arguments_chunks=state.arg_chunks,
-                )
-                state.emitted_start = True
-                state.closed = True
-                state.arg_chunks.clear()
-            elif state.arg_chunks:
-                self._emit_complete_tool_block(
-                    events,
-                    call_id=legal_tool_id(state.call_id or f"toolu_{self._next_block_index}"),
-                    name=state.name,
-                    arguments_chunks=state.arg_chunks,
-                )
-                state.arg_chunks.clear()
-
-    def _before_finish(self, events: list[dict[str, Any]]) -> None:
-        self._flush_buffered_tool_slots(events)
+        super().__init__(model=model, default_id="msg_openai_stream", chat=True)
 
     def feed_event(self, data: Mapping[str, Any]) -> list[dict[str, Any]]:
         """Consume one parsed OpenAI chat chunk JSON object and return ordered Anthropic SSE events."""
@@ -1318,19 +1152,7 @@ class OpenAIChatSseToAnthropic(_AnthropicStreamBuilder):
             return self._emit_error(data["error"])
 
         events: list[dict[str, Any]] = []
-        raw_usage = data.get("usage")
-        if isinstance(raw_usage, Mapping):
-            prompt_tokens = _nonneg_int(raw_usage.get("prompt_tokens"), -1)
-            completion_tokens = _nonneg_int(raw_usage.get("completion_tokens"), -1)
-            if prompt_tokens >= 0:
-                self._input_tokens = prompt_tokens
-            if completion_tokens >= 0:
-                self._output_tokens = completion_tokens
-            prompt_details = raw_usage.get("prompt_tokens_details")
-            if isinstance(prompt_details, Mapping):
-                cached = _nonneg_int(prompt_details.get("cached_tokens"), -1)
-                if cached >= 0:
-                    self._cache_read_input_tokens = cached
+        self._update_usage(data.get("usage"))
 
         if data.get("type") == "ping":
             return [{"type": "ping"}]
@@ -1366,57 +1188,27 @@ class OpenAIChatSseToAnthropic(_AnthropicStreamBuilder):
                 tc_slot = raw_call.get("index")
                 slot = tc_slot if type(tc_slot) is int and tc_slot >= 0 else 0
                 fn = raw_call.get("function") if isinstance(raw_call.get("function"), Mapping) else {}
-                state = self._tool_slots.get(slot)
-                if state is None:
-                    state = _BufferedToolSlot()
-                    self._tool_slots[slot] = state
-
+                state = self._tool_slots[slot]
                 call_id = raw_call.get("id")
                 if isinstance(call_id, str) and call_id and state.call_id is None:
                     state.call_id = call_id
                 fn_name = fn.get("name")
-                if isinstance(fn_name, str) and fn_name and not state.emitted_start:
+                if isinstance(fn_name, str) and fn_name and state.phase == "waiting":
                     state.name += fn_name
-                args_delta = fn.get("arguments")
-                has_args = isinstance(args_delta, str) and bool(args_delta)
-
-                if state.emitted_start and not state.closed and self._active_tool_slot == slot:
-                    assert state.block_index is not None and state.block_index not in self._closed_blocks
-                    if has_args:
-                        self._has_visible_content = True
-                        events.append({
-                            "type": "content_block_delta",
-                            "index": state.block_index,
-                            "delta": {"type": "input_json_delta", "partial_json": args_delta},
-                        })
-                    continue
-
-                if has_args:
-                    state.arg_chunks.append(args_delta)
-                    self._has_tool_use = True
-                    self._has_visible_content = True
+                args = fn.get("arguments")
+                if isinstance(args, str) and args:
+                    self._tool_arguments(events, state, args)
+                    # Subsequent slots wait for sorted flush to avoid interleaving blocks.
+                    if state.phase == "waiting" and state.name and len(self._tool_slots) == 1:
+                        self._open_tool_slot(events, state, normalize_id=True)
                 elif state.name:
-                    self._has_tool_use = True
-                    self._has_visible_content = True
-
-                # Buffer split id/name chunks until arguments arrive (or flush/finish) so a
-                # split name never emits prematurely, and buffer secondary slots so interleaved
-                # multi-tool deltas never write to closed block indices.
-                if (
-                    not state.emitted_start
-                    and not state.closed
-                    and state.name
-                    and has_args
-                    and self._active_tool_slot is None
-                    and len(self._tool_slots) == 1
-                ):
-                    self._start_active_tool_slot(slot, state, events)
+                    self._has_tool_use = self._has_visible_content = True
 
         finish_reason = choice.get("finish_reason")
         if isinstance(finish_reason, str) and finish_reason:
             if self._stop_reason != "refusal":
                 self._stop_reason = _CHAT_FINISH_TO_ANTHROPIC.get(finish_reason, "end_turn")
-            self._flush_buffered_tool_slots(events)
+            self._flush_tool_slots(events)
         elif not delta:
             events.append({"type": "ping"})
         return events
@@ -1427,77 +1219,6 @@ class OpenAIResponsesSseToAnthropic(_AnthropicStreamBuilder):
 
     def __init__(self, *, model: str) -> None:
         super().__init__(model=model, default_id="msg_responses_stream")
-        self._tool_blocks: dict[str, _BufferedToolSlot] = {}
-        self._active_tool_key: str | None = None
-
-    def _close_open_block(self, events: list[dict[str, Any]]) -> None:
-        if self._open_index is not None and self._active_tool_key is not None:
-            slot = self._tool_blocks.get(self._active_tool_key)
-            if slot is not None and slot.block_index == self._open_index:
-                slot.closed = True
-            self._active_tool_key = None
-        super()._close_open_block(events)
-
-    def _update_usage(self, raw_usage: Any) -> None:
-        if not isinstance(raw_usage, Mapping):
-            return
-        in_tok = _nonneg_int(raw_usage.get("input_tokens", raw_usage.get("prompt_tokens")), -1)
-        out_tok = _nonneg_int(raw_usage.get("output_tokens", raw_usage.get("completion_tokens")), -1)
-        if in_tok >= 0:
-            self._input_tokens = in_tok
-        if out_tok >= 0:
-            self._output_tokens = out_tok
-        input_details = raw_usage.get("input_tokens_details")
-        if isinstance(input_details, Mapping):
-            cached = _nonneg_int(input_details.get("cached_tokens"), -1)
-            if cached >= 0:
-                self._cache_read_input_tokens = cached
-
-    def _start_tool_slot(self, key: str, state: _BufferedToolSlot, events: list[dict[str, Any]]) -> None:
-        self._close_open_block(events)
-        block_idx = self._next_block_index
-        self._next_block_index += 1
-        state.block_index = block_idx
-        state.emitted_start = True
-        self._open_index = block_idx
-        self._open_kind = f"tool_use:{key}"
-        self._active_tool_key = key
-        self._has_tool_use = True
-        self._has_visible_content = True
-        events.append({
-            "type": "content_block_start",
-            "index": block_idx,
-            "content_block": {
-                "type": "tool_use",
-                "id": state.call_id or f"toolu_{block_idx}",
-                "name": state.name,
-                "input": {},
-            },
-        })
-        if state.arg_chunks:
-            for chunk in state.arg_chunks:
-                if chunk:
-                    events.append({
-                        "type": "content_block_delta",
-                        "index": block_idx,
-                        "delta": {"type": "input_json_delta", "partial_json": chunk},
-                    })
-            state.arg_chunks.clear()
-
-    def _before_finish(self, events: list[dict[str, Any]]) -> None:
-        if self._active_tool_key is not None:
-            self._close_open_block(events)
-        for state in self._tool_blocks.values():
-            if not state.emitted_start:
-                self._emit_complete_tool_block(
-                    events,
-                    call_id=state.call_id or f"toolu_{self._next_block_index}",
-                    name=state.name,
-                    arguments_chunks=state.arg_chunks,
-                )
-                state.emitted_start = True
-                state.closed = True
-                state.arg_chunks.clear()
 
     def feed_event(self, data: Mapping[str, Any]) -> list[dict[str, Any]]:
         """Consume one parsed OpenAI Responses SSE JSON event and return Anthropic SSE events."""
@@ -1549,8 +1270,8 @@ class OpenAIResponsesSseToAnthropic(_AnthropicStreamBuilder):
         if etype == "response.output_item.added":
             item = data.get("item")
             if isinstance(item, Mapping) and item.get("type") == "function_call":
-                key = str(item.get("id") or item.get("call_id") or data.get("output_index") or len(self._tool_blocks))
-                state = self._tool_blocks.setdefault(key, _BufferedToolSlot())
+                key = str(item.get("id") or item.get("call_id") or data.get("output_index") or len(self._tool_slots))
+                state = self._tool_slots[key]
                 call_id = item.get("call_id") or item.get("id")
                 if isinstance(call_id, str) and call_id:
                     state.call_id = call_id
@@ -1560,35 +1281,24 @@ class OpenAIResponsesSseToAnthropic(_AnthropicStreamBuilder):
                 args = item.get("arguments")
                 if isinstance(args, str) and args:
                     state.arg_chunks.append(args)
-                if state.name and not state.emitted_start and self._active_tool_key is None:
-                    self._start_tool_slot(key, state, events)
+                if state.name and state.phase == "waiting" and self._active_slot is None:
+                    self._open_tool_slot(events, state)
             return events
 
         if etype == "response.function_call_arguments.delta":
             key = str(data.get("item_id") or data.get("output_index") or "0")
-            state = self._tool_blocks.setdefault(key, _BufferedToolSlot())
+            state = self._tool_slots[key]
             delta = data.get("delta")
             if isinstance(delta, str) and delta:
-                if state.emitted_start and not state.closed and self._active_tool_key == key:
-                    assert state.block_index is not None and state.block_index not in self._closed_blocks
-                    self._has_visible_content = True
-                    events.append({
-                        "type": "content_block_delta",
-                        "index": state.block_index,
-                        "delta": {"type": "input_json_delta", "partial_json": delta},
-                    })
-                else:
-                    state.arg_chunks.append(delta)
-                    self._has_tool_use = True
-                    self._has_visible_content = True
+                self._tool_arguments(events, state, delta)
             return events
 
         if etype == "response.output_item.done":
             item = data.get("item")
             if isinstance(item, Mapping) and item.get("type") == "function_call":
                 key = str(item.get("id") or item.get("call_id") or data.get("output_index") or "0")
-                state = self._tool_blocks.get(key)
-                if state is not None and self._active_tool_key == key:
+                state = self._tool_slots.get(key)
+                if state is not None and state is self._active_slot:
                     self._close_open_block(events)
             return events
 
@@ -1683,12 +1393,12 @@ class GeminiSseToAnthropic(_AnthropicStreamBuilder):
                 fc = part["functionCall"]
                 self._call_counter += 1
                 args_json = _encode_json_arguments(fc.get("args", {}))
-                self._emit_complete_tool_block(
-                    events,
+                self._open_tool_slot(events, _BufferedSlot(
                     call_id=str(fc.get("id") or f"toolu_gemini_{self._call_counter}"),
                     name=str(fc.get("name") or ""),
-                    arguments_chunks=(args_json,),
-                )
+                    arg_chunks=[args_json] if args_json else [],
+                ))
+                self._close_open_block(events)
                 continue
 
             text = part.get("text")

@@ -1,28 +1,24 @@
-// Recent Claude sessions per project folder (GET /api/sessions). Each row jumps the file browser to
-// the project; a session with a live tmux window shows "#N" (switch), otherwise "Resume" reattaches
-// it through POST /api/sessions/reattach. Polls every 5 s while visible; the DOM is rebuilt only
-// when the list changes so the scroll position survives.
+// Recent Claude sessions per project folder (GET /api/sessions). Keyed DOM projection preserves
+// scroll position and controls while patching aging timestamps in place.
+
+import { observeSnapshot } from '../shared/events.js';
+import { reconcileKeyed } from '../shared/ui.js';
 
 const POLL_MS = 5000;
-
 const STRINGS = Object.freeze({
-  title: '最近会话',
-  empty: '没有会话记录',
-  resume: '恢复',
-  compact: '⇄ 压紧',
-  compactDone: '已压紧窗口序号',
-  compactTitle: (indices) => `压紧窗口序号（${indices.join(',')} → 1..${indices.length}）`,
+  title: '最近会话', empty: '没有会话记录', resume: '恢复', compact: '⇄ 压紧',
+  compactDone: '已压紧窗口序号', noTmux: 'tmux 未运行',
+  compactTitle: (i) => `压紧窗口序号（${i.join(',')} → 1..${i.length}）`,
   resumeTitle: (sid) => `在终端中恢复并接入此会话（${sid}）`,
-  switchTitle: (win) => `正在终端窗口 #${win} 中运行 · 切换到该窗口`,
-  activeTitle: (win) => `当前终端窗口 #${win}`,
+  switchTitle: (w) => `正在终端窗口 #${w} 中运行 · 切换到该窗口`,
+  activeTitle: (w) => `当前终端窗口 #${w}`,
   lastActive: (when) => `最近活动：${when}`,
   switched: (i, name) => `已切换到终端 #${i} · ${name}`,
   resumed: (name) => `已在终端中恢复 · ${name}`,
   failed: (why) => `未能接入终端：${why}`,
-  noTmux: 'tmux 未运行',
 });
 
-/** Compact relative time like the file list ("now", "5m", "3h", "2d", then a date). */
+/** Compact relative time ("1分钟前", "3小时前", "2天前", or YYYY-MM-DD). */
 export function formatRelativeTime(ts, now = Date.now()) {
   const t = Number(ts);
   if (!Number.isFinite(t) || t <= 0) return '';
@@ -35,215 +31,149 @@ export function formatRelativeTime(ts, now = Date.now()) {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
+/** Switch to a live tmux window or reattach a recent Claude session on the server. */
 export async function reattachSession(api, project) {
   const live = project?.win !== null && project?.win !== undefined;
-  if (!project?.sid && live) {
-    const res = await api.postJson('/api/tmux/select', { i: project.win });
-    const data = res?.data && typeof res.data === 'object' ? res.data : {};
-    if (res?.ok && data.ok) {
-      return {
-        ok: true,
-        mode: 'switched',
-        index: project.win,
-        message: STRINGS.switched(project.win, project.name),
-      };
-    }
-    return { ok: false, message: STRINGS.failed(data.why || res?.error || STRINGS.noTmux) };
-  }
-  const res = await api.postJson('/api/sessions/reattach', { rel: project.rel, sid: project.sid });
+  const route = !project?.sid && live ? ['/api/tmux/select', { i: project.win }] : ['/api/sessions/reattach', { rel: project.rel, sid: project.sid }];
+  const res = await api.postJson(route[0], route[1]);
   const data = res?.data && typeof res.data === 'object' ? res.data : {};
-  if (res?.ok && data.ok) {
-    return {
-      ok: true,
-      mode: data.mode,
-      index: data.i ?? null,
-      message: data.mode === 'switched' ? STRINGS.switched(data.i, project.name) : STRINGS.resumed(project.name),
-    };
-  }
-  return { ok: false, message: STRINGS.failed(data.why || res?.error || STRINGS.noTmux) };
+  if (!res?.ok || !data.ok) return { ok: false, message: STRINGS.failed(data.why || res?.error || STRINGS.noTmux) };
+  const mode = !project?.sid && live ? 'switched' : data.mode;
+  const index = !project?.sid && live ? project.win : (data.i ?? null);
+  return { ok: true, mode, index, message: mode === 'switched' ? STRINGS.switched(index, project.name) : STRINGS.resumed(project.name) };
 }
 
+/** Mount the recent sessions list with keyed DOM projection and single-flight polling. */
 export function mountSessionsList({
-  container,
-  document: doc = container?.ownerDocument ?? globalThis.document,
-  api,
-  reattach = (project) => reattachSession(api, project),
-  onOpenProject,
-  onAttached,
-  notify = () => {},
-  isWanted = () => true,
-  setRepeat = (fn, ms) => setInterval(fn, ms),
-  clearRepeat = (id) => clearInterval(id),
+  container, document: doc = container?.ownerDocument ?? globalThis.document, api,
+  reattach = (p) => reattachSession(api, p), onOpenProject, onAttached, notify = () => {},
+  isWanted = () => true, setRepeat = (fn, ms) => setInterval(fn, ms), clearRepeat = (id) => clearInterval(id),
   now = () => Date.now(),
 } = {}) {
   if (!container || !doc || !api) throw new TypeError('Expected container, document and api.');
-  const root = doc.createElement('section');
-  root.className = 'ws-sessions';
-  const heading = doc.createElement('div');
-  heading.className = 'ws-sessions-hd';
-  const clock = doc.createElement('span');
-  clock.className = 'ws-sessions-ic';
+  const el = (tag, cls, text = '') => Object.assign(doc.createElement(tag), { className: cls, ...(text ? { textContent: text } : {}) });
+  const root = el('section', 'ws-sessions');
+  const heading = el('div', 'ws-sessions-hd');
+  const clock = el('span', 'ws-sessions-ic', '◷');
   clock.setAttribute('aria-hidden', 'true');
-  clock.textContent = '◷';
-  const headingText = doc.createElement('span');
-  headingText.className = 'ws-sessions-hd-title';
-  headingText.textContent = STRINGS.title;
-  const compactBtn = doc.createElement('button');
+  const compactBtn = Object.assign(el('button', 'ws-btn ctl-xs ws-sessions-compact', STRINGS.compact), { hidden: true });
   compactBtn.setAttribute('type', 'button');
-  compactBtn.className = 'ws-btn ctl-xs ws-sessions-compact';
   compactBtn.setAttribute('data-action', 'tmux-compact');
-  compactBtn.textContent = STRINGS.compact;
-  compactBtn.hidden = true;
-  heading.append(clock, headingText, compactBtn);
-  const list = doc.createElement('ul');
-  list.className = 'ws-sessions-list';
+  heading.append(clock, el('span', 'ws-sessions-hd-title', STRINGS.title), compactBtn);
+  const list = el('ul', 'ws-sessions-list');
   list.setAttribute('data-role', 'sessions-list');
   root.append(heading, list);
   container.appendChild(root);
-  let key = '';
-  let generation = 0;
-  let timer = null;
-  let disposed = false;
-  const rowOffs = [];
 
-  const onCompactClick = async (event) => {
-    event?.stopPropagation?.();
+  let timer = null, disposed = false, collection = null, emptyNode = null;
+  const slots = new WeakMap();
+
+  const onCompactClick = async (e) => {
+    e?.stopPropagation?.();
     const res = await api.postJson('/api/tmux/compact', {});
-    if (res?.ok && res.data?.ok) {
-      notify(STRINGS.compactDone);
-      onAttached?.({ ok: true, mode: 'compacted' });
-      void refresh();
-    } else {
-      notify(STRINGS.failed(res?.data?.why || res?.error || STRINGS.noTmux));
-    }
+    if (res?.ok && res.data?.ok) { notify(STRINGS.compactDone); onAttached?.({ ok: true, mode: 'compacted' }); void refresh(); }
+    else notify(STRINGS.failed(res?.data?.why || res?.error || STRINGS.noTmux));
   };
   compactBtn.addEventListener('click', onCompactClick);
 
-  function syncCompactButton(data) {
-    const canCompact = data?.can_compact === true;
-    const indices = Array.isArray(data?.win_indices)
-      ? data.win_indices.filter((n) => Number.isSafeInteger(n) && n >= 1)
-      : [];
-    compactBtn.hidden = !canCompact;
-    if (canCompact) {
-      const tip = indices.length ? STRINGS.compactTitle(indices) : STRINGS.compact;
-      compactBtn.setAttribute('title', tip);
-      compactBtn.setAttribute('aria-label', tip);
-    }
+  function createRow(entry) {
+    const li = doc.createElement('li');
+    const row = el('div', 'ws-sessions-row');
+    const name = el('span', 'ws-sessions-name');
+    const time = el('span', 'ws-sessions-time');
+    row.append(name, time);
+    li.appendChild(row);
+    const s = { row, name, time, go: null, title: null, project: entry.project };
+    li.addEventListener('click', () => onOpenProject?.(s.project.rel));
+    slots.set(li, s);
+    return li;
   }
 
-  function clearRows() {
-    for (const off of rowOffs.splice(0)) off();
-    list.replaceChildren();
-  }
-
-  function bind(node, type, fn) {
-    node.addEventListener(type, fn);
-    rowOffs.push(() => node.removeEventListener(type, fn));
+  function patchRow(li, { project }) {
+    const s = slots.get(li);
+    s.project = project;
+    const live = project.win !== null && project.win !== undefined;
+    const active = live && project.active === true;
+    const cls = `ws-sessions-item${live ? ' is-open' : ''}${active ? ' is-active' : ''}`;
+    if (li.className !== cls) li.className = cls;
+    const rel = String(project.rel ?? '');
+    li.setAttribute('title', rel); li.setAttribute('data-rel', rel);
+    if (active) li.setAttribute('aria-current', 'true'); else li.removeAttribute('aria-current');
+    const nameText = String(project.name ?? project.rel ?? '');
+    if (s.name.textContent !== nameText) s.name.textContent = nameText;
+    s.time.setAttribute('data-ts', String(project.mtime ?? ''));
+    const relTime = formatRelativeTime(project.mtime, now());
+    if (s.time.textContent !== relTime) s.time.textContent = relTime;
+    if (project.mtime) s.time.setAttribute('title', STRINGS.lastActive(new Date(Number(project.mtime) * (project.mtime < 1e12 ? 1000 : 1)).toLocaleString()));
+    else s.time.removeAttribute('title');
+    if (project.sid || live) {
+      if (!s.go) {
+        const go = doc.createElement('button');
+        go.setAttribute('type', 'button'); go.setAttribute('data-action', 'session-attach');
+        go.addEventListener('click', async (e) => {
+          e?.stopPropagation?.();
+          const res = await reattach(s.project);
+          if (res?.message) notify(res.message);
+          if (res?.ok) { onAttached?.(res); void refresh(); }
+        });
+        s.go = go; s.row.appendChild(go);
+      }
+      const gCls = `ws-btn ctl-xs ws-session-go${live ? ' is-live' : ''}${active ? ' is-active' : ''}`;
+      if (s.go.className !== gCls) s.go.className = gCls;
+      const gTxt = live ? `#${project.win}` : STRINGS.resume;
+      if (s.go.textContent !== gTxt) s.go.textContent = gTxt;
+      s.go.setAttribute('title', active ? STRINGS.activeTitle(project.win) : (live ? STRINGS.switchTitle(project.win) : STRINGS.resumeTitle(String(project.sid).slice(0, 8))));
+    } else if (s.go) { s.go.remove(); s.go = null; }
+    if (project.title) {
+      const txt = String(project.title);
+      if (!s.title) { s.title = el('div', 'ws-sessions-title'); li.appendChild(s.title); }
+      if (s.title.textContent !== txt) s.title.textContent = txt;
+      s.title.setAttribute('title', txt);
+    } else if (s.title) { s.title.remove(); s.title = null; }
   }
 
   function render(projects, meta = null) {
-    syncCompactButton(meta);
-    const prevScroll = list.scrollTop;
-    clearRows();
+    const canCompact = meta?.can_compact === true;
+    const indices = Array.isArray(meta?.win_indices) ? meta.win_indices.filter((n) => Number.isSafeInteger(n) && n >= 1) : [];
+    compactBtn.hidden = !canCompact;
+    if (canCompact) { const tip = indices.length ? STRINGS.compactTitle(indices) : STRINGS.compact; compactBtn.setAttribute('title', tip); compactBtn.setAttribute('aria-label', tip); }
     if (!projects.length) {
-      const li = doc.createElement('li');
-      li.className = 'ws-sessions-empty';
-      li.textContent = STRINGS.empty;
-      list.appendChild(li);
+      collection?.dispose(); collection = null;
+      if (!emptyNode) { emptyNode = el('li', 'ws-sessions-empty', STRINGS.empty); list.appendChild(emptyNode); }
       return;
     }
-    for (const project of projects) {
-      const live = project.win !== null && project.win !== undefined;
-      const active = live && project.active === true;
-      const li = doc.createElement('li');
-      li.className = `ws-sessions-item${live ? ' is-open' : ''}${active ? ' is-active' : ''}`;
-      li.setAttribute('title', String(project.rel ?? ''));
-      li.setAttribute('data-rel', String(project.rel ?? ''));
-      if (active) li.setAttribute('aria-current', 'true');
-      const row = doc.createElement('div');
-      row.className = 'ws-sessions-row';
-      const name = doc.createElement('span');
-      name.className = 'ws-sessions-name';
-      name.textContent = String(project.name ?? project.rel ?? '');
-      const time = doc.createElement('span');
-      time.className = 'ws-sessions-time';
-      time.setAttribute('data-ts', String(project.mtime ?? ''));
-      time.textContent = formatRelativeTime(project.mtime, now());
-      if (project.mtime) time.setAttribute('title', STRINGS.lastActive(new Date(Number(project.mtime) * (project.mtime < 1e12 ? 1000 : 1)).toLocaleString()));
-      row.append(name, time);
-      if (project.sid || live) {
-        const go = doc.createElement('button');
-        go.setAttribute('type', 'button');
-        go.className = `ws-btn ctl-xs ws-session-go${live ? ' is-live' : ''}${active ? ' is-active' : ''}`;
-        go.setAttribute('data-action', 'session-attach');
-        go.textContent = live ? `#${project.win}` : STRINGS.resume;
-        go.setAttribute('title', active ? STRINGS.activeTitle(project.win) : (live ? STRINGS.switchTitle(project.win) : STRINGS.resumeTitle(String(project.sid).slice(0, 8))));
-        bind(go, 'click', async (event) => {
-          event?.stopPropagation?.();
-          const res = await reattach(project);
-          if (res?.message) notify(res.message);
-          if (res?.ok) {
-            onAttached?.(res);
-            void refresh();
-          }
-        });
-        row.appendChild(go);
-      }
-      li.appendChild(row);
-      if (project.title) {
-        const title = doc.createElement('div');
-        title.className = 'ws-sessions-title';
-        title.textContent = String(project.title);
-        title.setAttribute('title', String(project.title));
-        li.appendChild(title);
-      }
-      bind(li, 'click', () => onOpenProject?.(project.rel));
-      list.appendChild(li);
-    }
-    if (prevScroll) list.scrollTop = prevScroll;
+    emptyNode?.remove(); emptyNode = null;
+    const seen = new Map();
+    const entries = projects.map((project) => {
+      const base = `${project.rel ?? ''}\0${project.sid ?? ''}\0${project.win ?? ''}`;
+      const n = seen.get(base) ?? 0; seen.set(base, n + 1);
+      return { id: n ? `${base}#${n}` : base, project };
+    });
+    collection = reconcileKeyed(list, entries, { create: createRow, patch: patchRow });
   }
 
-  async function refresh() {
-    if (disposed) return null;
-    const gen = ++generation;
-    const res = await api.getJson('/api/sessions', { cache: 'no-store' });
-    if (disposed || gen !== generation || !res?.ok || !res.data) return res ?? null;
-    const projects = Array.isArray(res.data.projects) ? res.data.projects : [];
-    const next = JSON.stringify({ projects, can_compact: res.data.can_compact === true, win_indices: res.data.win_indices ?? null });
-    if (next === key && list.children.length) {
-      for (const time of list.querySelectorAll('[data-ts]')) {
-        time.textContent = formatRelativeTime(time.getAttribute('data-ts'), now());
-      }
-      return res;
-    }
-    key = next;
-    render(projects, res.data);
-    return res;
-  }
+  const observer = observeSnapshot({
+    want: () => !disposed,
+    read: ({ signal }) => api.getJson('/api/sessions', { cache: 'no-store', signal }),
+    accept: (res) => { if (!disposed && res?.ok && res.data) render(Array.isArray(res.data.projects) ? res.data.projects : [], res.data); },
+  });
+
+  const refresh = () => observer.wake({ join: true });
 
   function kick({ skipFirst = false } = {}) {
     if (disposed) return;
-    if (!isWanted()) {
-      if (timer !== null) clearRepeat(timer);
-      timer = null;
-      return;
-    }
+    if (!isWanted()) { if (timer !== null) clearRepeat(timer); timer = null; observer.suspend(); return; }
     if (timer === null) timer = setRepeat(() => { void refresh(); }, POLL_MS);
     if (!skipFirst) void refresh();
   }
 
   return {
-    root,
-    refresh,
-    kick,
+    root, refresh, kick,
     dispose() {
       disposed = true;
       if (timer !== null) clearRepeat(timer);
-      timer = null;
-      clearRows();
-      compactBtn.removeEventListener('click', onCompactClick);
-      root.remove?.();
+      timer = null; observer.dispose(); collection?.dispose(); collection = null;
+      emptyNode?.remove(); emptyNode = null; compactBtn.removeEventListener('click', onCompactClick); root.remove?.();
     },
   };
 }

@@ -7,13 +7,12 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 import json
 import os
-import signal
 import subprocess
 import time
 from typing import Any
 
 from mpcore.credentials import CredentialBroker, SecretRef
-from mpcore.process import ProcessResult, run_argv
+from mpcore.process import ProcessResult, run_argv, stream_async_process_lines, terminate_async_child
 from mpworkspace.control_panel.common import MSG, PanelReply, fail, ok
 from mpworkspace.control_panel.upstream import AdminClient, ClientFactory
 from mpworkspace.proxy.admin_session import WebAdminProfile, WebAdminSession, needs_relogin
@@ -237,15 +236,17 @@ class BridgeLogin:
             )
             spawned = True
             self._spawned.set()
-            async with asyncio.timeout(self._timeout + _STOP_GRACE_S):
-                assert self._child.stdout is not None
-                while line := await self._child.stdout.readline():
-                    event = _decode_event(line)
-                    if event.get("event") == "result":
-                        result = event
-                    elif event.get("event") == "phase" and self._canceller is None:
-                        self._phase(event)
-                code = await self._child.wait()
+            deadline = time.monotonic() + self._timeout + _STOP_GRACE_S
+            async for line in stream_async_process_lines(
+                self._child, deadline=deadline, max_line_bytes=_LINE_LIMIT,
+            ):
+                event = _decode_event(line)
+                if event.get("event") == "result":
+                    result = event
+                elif event.get("event") == "phase" and self._canceller is None:
+                    self._phase(event)
+            remaining = max(0.01, deadline - time.monotonic())
+            code = await asyncio.wait_for(self._child.wait(), remaining)
         except TimeoutError:
             fallback = "web_bridges.login.timeout"
         except (OSError, ValueError):
@@ -280,16 +281,8 @@ class BridgeLogin:
             return  # The recorded child exited between the check and the signal.
 
     async def _stop_child(self, child: asyncio.subprocess.Process) -> None:
-        # SIGTERM lets the CLI run its own teardown; its dedicated process group is killed only on overrun.
-        self._terminate(child)
-        try:
-            await asyncio.wait_for(child.wait(), _STOP_GRACE_S)
-        except TimeoutError:
-            try:
-                os.killpg(child.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass  # The recorded process group exited at the timeout boundary.
-            await asyncio.wait_for(child.wait(), _REAP_S)
+        # TERM then KILL the dedicated child process group via mpcore.process.terminate_async_child.
+        await terminate_async_child(child, pgid=child.pid, grace=_STOP_GRACE_S)
 
     def close(self) -> None:
         """Fence new jobs and request graceful teardown of the owned child only."""

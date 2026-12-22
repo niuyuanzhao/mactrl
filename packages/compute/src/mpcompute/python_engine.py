@@ -8,10 +8,8 @@ import math
 import operator
 import os
 import re
-import select
-import subprocess
+import selectors
 import sys
-import threading
 import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -22,7 +20,7 @@ from sympy.core.function import AppliedUndef
 from sympy.parsing.sympy_parser import auto_number, parse_expr, rationalize
 
 from mpcore import process as _process_helpers
-from mpcore.process import _leader_is_running, _terminate_process_group, _validate_positive_timeout
+from mpcore.process import ResidentChild, ResidentProcess, _validate_positive_timeout
 
 from .latex import build_graph_spec, latex_to_compute, parse_latex_matrix, split_top_level_relation
 from .models import Assumption, ComputeResult, Counterexample, DiagnosticNote, EngineRun
@@ -45,7 +43,7 @@ _FUNCTIONS = {name: getattr(sp, name) for name in (
 _FUNCTIONS.update(ln=sp.log, log2=lambda x: sp.log(x, 2), log10=lambda x: sp.log(x, 10))
 _PARSE_GLOBALS = {name: getattr(sp, name) for name in (
     "Integer", "Float", "Rational", "Add", "Mul", "Pow", "Eq", "Ne", "Lt", "Le", "Gt", "Ge",
-)} | {"__builtins__": {}}
+)} | {"__builtins__": {"isinstance": isinstance}}  # Required by SymPy's unevaluated division transform.
 _OPERATORS = {
     ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Pow, ast.Mod, ast.UAdd, ast.USub,
     ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE,
@@ -239,75 +237,71 @@ _MAX_FRAME = 8 * 1024 * 1024
 
 
 class _JsonLineWorker:
-    """One lazy, lock-serialized request stream with a dedicated process group."""
+    """One lazy, lock-serialized NDJSON worker backed by ``mpcore.process.ResidentProcess``."""
 
     def __init__(self, engine: str, idle_timeout_s: float):
         self._engine = engine
         self._idle_timeout = _validate_positive_timeout(idle_timeout_s, "idle_timeout_s")
-        self._lock = threading.Lock()
-        self._process: subprocess.Popen[bytes] | None = None
-        self._timer: threading.Timer | None = None
+        self._resident = ResidentProcess(idle_seconds=self._idle_timeout, stderr_limit=4096, grace=0.2)
 
-    def _cancel_idle(self) -> None:
-        if self._timer is not None:
-            self._timer.cancel()
-            self._timer = None
+    @property
+    def _process(self) -> Any:
+        """Return the currently owned subprocess handle, if any, without spawning."""
+        with self._resident._lock:
+            child = self._resident._child
+            return None if child is None else child.process
 
-    def _stop(self) -> None:
-        self._cancel_idle()
-        proc, self._process = self._process, None
-        if proc is None:
-            return
-        try:
-            # Do not poll/reap the leader before signaling any surviving group members.
-            _terminate_process_group(proc, proc.pid, grace_seconds=0.2)
-        finally:
-            for stream in (proc.stdin, proc.stdout, proc.stderr):
-                if stream is not None:
-                    stream.close()
+    def is_running(self) -> bool:
+        """Observe whether a resident worker process is currently alive without spawning."""
+        return bool(self._resident.status()["running"])
 
-    def _idle(self) -> None:
-        with self._lock:
-            # A previously canceled callback may have been waiting for the lock.
-            if self._timer is threading.current_thread():
-                self._stop()
-
-    def _transfer(self, proc: subprocess.Popen[bytes], payload: bytes, deadline: float,
-                  stderr: bytearray) -> dict[str, Any]:
-        assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
-        stdin, stdout, err = (stream.fileno() for stream in (proc.stdin, proc.stdout, proc.stderr))
+    @staticmethod
+    def _transfer(child: ResidentChild, payload: bytes, deadline: float) -> dict[str, Any]:
+        proc = child.process
+        assert proc.stdin is not None and proc.stdout is not None
+        stdin_fd = proc.stdin.fileno()
+        stdout_fd = proc.stdout.fileno()
+        os.set_blocking(stdin_fd, False)
+        os.set_blocking(stdout_fd, False)
+        view = memoryview(payload)
         pos = 0
         reply = bytearray()
-        readers = [stdout, err]
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError
-            ready, writable, _ = select.select(readers, [stdin] if pos < len(payload) else [], [], remaining)
-            if stdin in writable:
-                try:
-                    pos += os.write(stdin, payload[pos:pos + 65_536])
-                except BlockingIOError:
-                    # Readiness can race with a short write on a nonblocking pipe.
-                    pass
-            if err in ready:
-                chunk = os.read(err, 65_536)
-                if not chunk:
-                    readers.remove(err)
-                stderr.extend(chunk)
-                del stderr[:-4096]
-            if stdout in ready:
-                chunk = os.read(stdout, 65_536)
-                if not chunk:
-                    raise EOFError("Worker exited without a response.")
-                reply.extend(chunk)
-                if len(reply) > _MAX_FRAME:
-                    raise ValueError("Worker response exceeds the size limit.")
-                if reply.endswith(b"\n"):
-                    return json.loads(reply)
+        with selectors.DefaultSelector() as sel:
+            sel.register(stdout_fd, selectors.EVENT_READ, "stdout")
+            if pos < len(view):
+                sel.register(stdin_fd, selectors.EVENT_WRITE, "stdin")
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError
+                events = sel.select(timeout=min(remaining, 0.1))
+                if not events:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError
+                    continue
+                for key, _ in events:
+                    if key.data == "stdin":
+                        try:
+                            pos += os.write(stdin_fd, view[pos:pos + 65_536])
+                        except BlockingIOError:
+                            continue
+                        if pos >= len(view):
+                            sel.unregister(stdin_fd)
+                    else:
+                        try:
+                            chunk = os.read(stdout_fd, 65_536)
+                        except BlockingIOError:
+                            continue
+                        if not chunk:
+                            raise EOFError("Worker exited without a response.")
+                        reply.extend(chunk)
+                        if len(reply) > _MAX_FRAME:
+                            raise ValueError("Worker response exceeds the size limit.")
+                        if reply.endswith(b"\n"):
+                            return json.loads(reply)
 
     def _request(self, argv: Sequence[str], request: Mapping[str, Any], *, timeout_s: float,
-                 env: Mapping[str, str] | None = None) -> EngineRun:
+                 env: Mapping[str, str] | None = None, key: Any = None) -> EngineRun:
         timeout = _validate_positive_timeout(timeout_s, "timeout_s")
         deadline = time.monotonic() + timeout
         try:
@@ -316,43 +310,33 @@ class _JsonLineWorker:
                 raise ValueError("Worker request exceeds the size limit.")
         except (TypeError, ValueError) as exc:
             return EngineRun(engine=self._engine, ok=False, error=f"Invalid worker request: {exc}")
-        if not self._lock.acquire(timeout=max(0, min(threading.TIMEOUT_MAX, deadline - time.monotonic()))):
-            return EngineRun(engine=self._engine, ok=False, error=f"Timed out waiting for worker ({timeout:g}s).")
-        stderr = bytearray()
+        child_ref: list[ResidentChild] = []
+
+        def exchange(child: ResidentChild, exchange_deadline: float) -> EngineRun:
+            child_ref.append(child)
+            response = self._transfer(child, payload, exchange_deadline)
+            return EngineRun(engine=self._engine, **response)
+
         try:
-            if time.monotonic() >= deadline:
+            return self._resident.use(
+                tuple(argv) if key is None else key,
+                argv,
+                env,
+                deadline,
+                exchange,
+            )
+        except TimeoutError as exc:
+            if "ownership" in str(exc):
                 return EngineRun(engine=self._engine, ok=False, error=f"Timed out waiting for worker ({timeout:g}s).")
-            self._cancel_idle()
-            if self._process is not None and not _leader_is_running(self._process):
-                self._stop()
-            if self._process is None:
-                self._process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                                 stderr=subprocess.PIPE, start_new_session=True, env=env)
-                assert self._process.stdin is not None
-                os.set_blocking(self._process.stdin.fileno(), False)
-            response = self._transfer(self._process, payload, deadline, stderr)
-            run = EngineRun(engine=self._engine, **response)
-            self._timer = threading.Timer(self._idle_timeout, self._idle)
-            self._timer.daemon = True
-            self._timer.start()
-            return run
-        except TimeoutError:
-            self._stop()
             return EngineRun(engine=self._engine, ok=False, error=f"Worker timed out after {timeout:g}s.")
         except (OSError, EOFError, TypeError, ValueError) as exc:
-            self._stop()
-            context = stderr.decode(errors="replace").strip()
+            tail = child_ref[0].stderr_tail if child_ref else b""
+            context = tail.decode(errors="replace").strip()
             return EngineRun(engine=self._engine, ok=False, error=f"{exc}\n{context}".strip())
-        except BaseException:
-            self._stop()
-            raise
-        finally:
-            self._lock.release()
 
     def close(self) -> None:
         """Terminate and reap the current worker; the next call can start another."""
-        with self._lock:
-            self._stop()
+        self._resident.close()
 
 
 def _eval_python(request: dict[str, Any], evaluate_code: Any) -> dict[str, Any]:
@@ -720,7 +704,7 @@ def _analyze_matrix(data: Sequence[Sequence[str | int | float]]) -> ComputeResul
     if square:
         det = matrix.det()
         trace = matrix.trace()
-        charpoly_expr = matrix.charpoly().as_expr()
+        charpoly_expr = matrix.charpoly("lambda").as_expr()
         exact.update(det=str(det), trace=str(trace), charpoly=str(charpoly_expr),
                      symmetric=matrix.is_symmetric(), hermitian=matrix.is_hermitian)
         det_latex = sp.latex(det)
@@ -981,6 +965,19 @@ def _pick_var(expr: sp.Expr, explicit: str = "") -> sp.Symbol:
     return sp.Symbol("x")
 
 
+def _finish_cas(
+    result: ComputeResult, exact: str, tex: str, numeric: str | None = None, graph: dict[str, Any] | None = None,
+) -> ComputeResult:
+    details: dict[str, Any] = {"exact": exact}
+    if numeric is not None:
+        details["numeric"] = numeric
+    result.ok, result.normalized, result.latex, result.agreement = True, exact, tex, "single_engine"
+    if graph is not None:
+        result.graph = graph
+    result.runs.append(EngineRun(engine="sympy", engine_version=sp.__version__, ok=True, result=exact, latex=tex, details=details))
+    return result
+
+
 def _quick_cas(request: dict[str, Any]) -> ComputeResult:
     cmd = str(request["command"]).lower()
     raw_args = [str(a) for a in request["args"]]
@@ -1031,13 +1028,7 @@ def _quick_cas(request: dict[str, Any]) -> ComputeResult:
                     f"\\lambda = {sp.latex(k)}" + (rf"\;(\times {v})" if v > 1 else "")
                     for k, v in eigs.items()
                 )
-            result.ok = True
-            result.normalized = res_str
-            result.latex = res_tex
-            result.agreement = "single_engine"
-            result.runs.append(EngineRun(engine="sympy", engine_version=sp.__version__, ok=True,
-                                         result=res_str, latex=res_tex, details={"exact": res_str}))
-            return result
+            return _finish_cas(result, res_str, res_tex)
 
         if cmd == "solve":
             rel = split_top_level_relation(raw_args[0])
@@ -1066,14 +1057,7 @@ def _quick_cas(request: dict[str, Any]) -> ComputeResult:
                 if rhs_e != 0:
                     curves.append((rhs_e, str(rhs_e)[:32], True))
                 graph = build_graph_spec(curves, var=var, title=f"solve({raw_args[0]})", assumptions=domains)
-            result.ok = True
-            result.normalized = res_str
-            result.latex = res_tex
-            result.graph = graph
-            result.agreement = "single_engine"
-            result.runs.append(EngineRun(engine="sympy", engine_version=sp.__version__, ok=True,
-                                         result=res_str, latex=res_tex, details={"exact": res_str, "numeric": numeric}))
-            return result
+            return _finish_cas(result, res_str, res_tex, numeric=numeric, graph=graph)
 
         expr = _parse_expr_arg(raw_args[0])
         if cmd in {"factor", "expand", "simplify"}:
@@ -1158,13 +1142,7 @@ def _quick_cas(request: dict[str, Any]) -> ComputeResult:
                                          assumptions=domains, x_bounds=x_bounds)
         else:
             raise ValueError(f"Unsupported CAS command: {cmd}")
-        result.ok = True
-        result.normalized = res_str
-        result.latex = res_tex
-        result.graph = graph
-        result.agreement = "single_engine"
-        result.runs.append(EngineRun(engine="sympy", engine_version=sp.__version__, ok=True,
-                                     result=res_str, latex=res_tex, details={"exact": res_str, "numeric": numeric}))
+        _finish_cas(result, res_str, res_tex, numeric=numeric, graph=graph)
     except (TypeError, ValueError, ArithmeticError, NotImplementedError, AttributeError) as exc:
         result.diagnostics.append(DiagnosticNote(severity="error", code="cas_error", message=str(exc)))
     return result

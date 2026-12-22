@@ -15,7 +15,7 @@ import { createMarkdownRenderer } from '../explainer/markdown.js';
 import { createStreamView } from '../explainer/stream.js';
 import { createTranscriptRenderer } from '../explainer/transcript.js';
 import { ensureExplainerStyles, mountExplainer, mountExplainerView } from '../views/explainer-view.js';
-import { createFakeDocument, createFakeEventSource, findAll, jsonResponse, tick } from './helpers/fake-dom.mjs';
+import { createFakeDocument, createFakeEventSource, createFakeTimers, findAll, jsonResponse, tick } from './helpers/fake-dom.mjs';
 
 const settle = async (n = 4) => { for (let i = 0; i < n; i++) await tick(); };
 
@@ -233,6 +233,14 @@ test('watch deltas: new/updated/removed events, jobs, live blocks, named frames 
   src.emit('message', frame({ type: 'explain_live_delta', eid: 'main', turn_id: 't9', blocks: [{ type: 'text', text: 'partial' }] }));
   assert.equal(ctrl.state.liveTurnId, 't9');
   assert.equal(ctrl.state.liveBlocks.length, 1);
+  src.emit('explain_runtime_status', frame({ eid: 'main', status: { busy: true, live_blocks: [{ type: 'text', text: 'runtime snapshot' }] } }));
+  assert.equal(ctrl.state.liveTurnId, 't9', 'watch status can omit the turn already given by a live delta');
+  assert.equal(ctrl.state.liveBlocks[0].text, 'runtime snapshot');
+  src.emit('explain_runtime_status', frame({ eid: 'main', status: { busy: true } }));
+  assert.equal(ctrl.state.liveBlocks[0].text, 'runtime snapshot', 'status without blocks does not clear a busy turn');
+  src.emit('explain_runtime_status', frame({ eid: 'main', status: { busy: false } }));
+  assert.equal(ctrl.state.liveTurnId, '');
+  assert.deepEqual(ctrl.state.liveBlocks, []);
   src.emit('message', frame({ type: 'explain_progress', eid: 'main', job_id: 'job_2', workers: [{ role: 'fact_check', status: 'running' }] }));
   assert.equal(ctrl.state.workers.length, 1);
   src.emit('message', frame({ type: 'explain_context_warning', eid: 'main', message: 'gap detected' }));
@@ -350,6 +358,69 @@ test('watch reconnects after a fatal close with capped backoff and polls jobs me
   ctrl.close();
 });
 
+test('fallback jobs poll owns one delayed timer, renews after settlement, and stops on watch or hide', async (t) => {
+  const watch = watchRecorder();
+  const timers = createFakeTimers();
+  const running = job('poll-job', 'running');
+  const { api, requests } = recordingApi({ '/api/explain/job': { jobs: [running] } });
+  const ctrl = createExplainerController({ api, watchFactory: watch.factory, timers });
+  t.after(() => ctrl.close());
+  const jobReads = () => requests.filter(({ path }) => path.startsWith('/api/explain/job?')).length;
+  const [src] = watch.sources;
+  src.emit('open');
+  src.readyState = 0;
+  src.emit('error');
+  src.emit('message', frame({ type: 'explain_job', ...running }));
+  assert.equal(timers.pendingCount, 1);
+  timers.advance(1499);
+  assert.equal(jobReads(), 0);
+  timers.advance(1);
+  await settle();
+  assert.equal(jobReads(), 1);
+  assert.equal(timers.pendingCount, 1);
+  timers.advance(1500);
+  await settle();
+  assert.equal(jobReads(), 2);
+  src.emit('open');
+  assert.equal(timers.pendingCount, 0);
+  src.emit('error');
+  ctrl.suspend();
+  timers.advance(3000);
+  assert.equal(timers.pendingCount, 0);
+  assert.equal(jobReads(), 2);
+});
+
+test('live context counts update the composer without replacing its open route menu', async () => {
+  const watch = watchRecorder();
+  const { api } = recordingApi();
+  const doc = createFakeDocument();
+  const container = doc.createElement('div');
+  doc.body.appendChild(container);
+  let view;
+  const ctrl = createExplainerController({ api, watchFactory: watch.factory, onStateChange: (s) => view?.render(s) });
+  view = mountExplainerView({ container, controller: ctrl, document: doc, window: null });
+  try {
+    await ctrl.refresh();
+    watch.sources[0].emit('open');
+    container.querySelector('.ex-route-pill').click();
+    const menu = container.querySelector('.ex-route-menu');
+    const meter = container.querySelector('.ex-ctx-meter');
+    assert.ok(menu);
+    assert.equal(meter.textContent, T.contextMeterEmpty);
+    const status = (tokens) => watch.sources[0].emit('message', frame({
+      type: 'explain_runtime_status', eid: 'main', status: { context_tokens: tokens, context_limit: 850000 },
+    }));
+    status(123456);
+    assert.equal(meter.textContent, T.contextMeter('123K'));
+    status(0);
+    assert.equal(meter.textContent, T.contextMeterEmpty);
+    assert.equal(container.querySelector('.ex-route-menu'), menu);
+  } finally {
+    view.dispose();
+    ctrl.close();
+  }
+});
+
 test('paging prepends older history without duplicates and the view keeps the reading anchor', async () => {
   const pages = {
     full: { events: [{ id: 'e31', role: 'user', text: 'q31' }, { id: 'e32', role: 'assistant', text: 'a32', turn_id: 't32' }], total: 32, offset: 30, has_more_before: true },
@@ -368,10 +439,18 @@ test('paging prepends older history without duplicates and the view keeps the re
   const more = findAll(view.elements.stream, (n) => n.getAttribute?.('data-action') === 'load-older')[0];
   assert.ok(more);
   assert.equal(more.textContent, T.earlier(30));
+  const answer = view.elements.stream.querySelector('[data-ev-id="e32"]');
+  const retry = answer.querySelector('button');
+  retry.focus();
   more.click();
   await settle();
   assert.ok(requests.some((r) => r.path === '/api/explain/session?eid=main&limit=30&offset=0'));
   assert.deepEqual(ctrl.state.events.map((e) => e.id), ['e1', 'e31', 'e32']);
+  assert.equal(view.elements.stream.querySelector('[data-ev-id="e32"]'), answer);
+  assert.equal(doc.activeElement, retry, 'prepend preserves focus in the retained row');
+  ctrl.patchEvent('e32', { text: 'new version' });
+  assert.notEqual(view.elements.stream.querySelector('[data-ev-id="e32"]'), answer);
+  assert.match(view.elements.stream.querySelector('[data-ev-id="e32"]').textContent, /new version/);
   assert.equal(ctrl.state.hasMoreBefore, false);
   assert.equal(findAll(view.elements.stream, (n) => n.getAttribute?.('data-action') === 'load-older').length, 0);
   view.dispose();
@@ -471,10 +550,17 @@ test('mountExplainer: activation loads legacy endpoints, the start button posts 
   const { api, requests } = recordingApi({ 'POST /api/explain/ask': { ok: true, job: job('job_e2e', 'running') } });
   const explainer = mountExplainer({ container: panel, api, watchFactory: watch.factory, document: doc, window: null });
   assert.equal(findAll(doc.head, (n) => n.getAttribute?.('href') === '/static/explainer/explainer.css').length, 1);
+  explainer.setVisible(false);
   assert.equal(watch.sources.length, 0, 'nothing connects before activation');
-  await explainer.activate();
+  const activated = explainer.setVisible(true);
+  assert.equal(explainer.setVisible(true), activated, 'concurrent visibility reports share activation');
+  await activated;
   await settle();
   assert.equal(watch.sources.length, 1);
+  explainer.setVisible(false);
+  await explainer.setVisible(true);
+  assert.equal(requests.filter((r) => r.path === '/api/explain/session?eid=main&limit=30').length, 1);
+  assert.equal(watch.sources[0].closed, false, 'ordinary hide keeps the watch');
   assert.ok(requests.some((r) => r.path === '/api/explain/config'));
   assert.ok(requests.some((r) => r.path === '/api/explain/session?eid=main&limit=30'));
   assert.ok(requests.some((r) => r.path === '/api/explain/job?eid=main'));
@@ -556,7 +642,7 @@ test('note drafts: approve writes via /api/explain/note/approve and dismiss fold
   const container = doc.createElement('div');
   doc.body.appendChild(container);
   const explainer = mountExplainer({ container, api, watchFactory: watchRecorder().factory, document: doc, window: null });
-  await explainer.activate();
+  await explainer.setVisible(true);
   await settle();
   const versionBtn = findAll(container, (n) => n.getAttribute?.('data-version') === '1')[0];
   versionBtn.click();
@@ -597,7 +683,7 @@ test('event actions: failed-turn delete requires confirmation and context exclus
   const container = doc.createElement('div');
   doc.body.appendChild(container);
   const explainer = mountExplainer({ container, api, watchFactory: watchRecorder().factory, document: doc, window: null });
-  await explainer.activate();
+  await explainer.setVisible(true);
   await settle();
   const failed = container.querySelector('[data-failed-turn-id="u1"]');
   assert.equal(failed.getAttribute('data-turn-id'), 'tf');
@@ -747,7 +833,7 @@ test('XSS negative controls: stream text, quotes, tool output and source labels 
   const container = doc.createElement('div');
   doc.body.appendChild(container);
   const explainer = mountExplainer({ container, api, watchFactory: watchRecorder().factory, document: doc, window: null });
-  await explainer.activate();
+  await explainer.setVisible(true);
   await settle();
   const stream = explainer.view.elements.stream;
   assert.match(stream.textContent, /<img src=x onerror=/);
@@ -786,7 +872,7 @@ test('composer: typing survives menu toggles and context picker refs reach the a
   doc.body.appendChild(container);
   const watch = watchRecorder();
   const explainer = mountExplainer({ container, api, watchFactory: watch.factory, document: doc, window: null });
-  await explainer.activate();
+  await explainer.setVisible(true);
   await settle();
   watch.sources[0].emit('open');
   await settle();
@@ -852,7 +938,7 @@ test('native remediation_draft proposals render, fold/unfold, snapshot command b
   const watch = watchRecorder();
   const explainer = mountExplainer({ container, api, watchFactory: watch.factory, document: doc, window: null });
   try {
-    await explainer.activate();
+    await explainer.setVisible(true);
     await settle();
     watch.sources[0].emit('open');
     await settle();
@@ -954,7 +1040,7 @@ test('native remediation_draft proposals render, fold/unfold, snapshot command b
   }
 });
 
-test('S-07: legacyEventSource receives all backend-emitted named SSE events and updates controller', async () => {
+test('S-07: shared watch receives all backend-emitted named SSE events and updates controller', async () => {
   const sessionCalls = [];
   const { api } = recordingApi({
     '/api/explain/session': () => {
@@ -1080,7 +1166,7 @@ test('initial activation absorbs in-flight watch_sync without duplicate session/
   assert.equal(ctrl.state.events[0].text, 'ok-2');
   ctrl.close();
 
-  // With absorbInitialWatchSync (used by mountExplainer().activate()), even a handshake watch_sync
+  // With absorbInitialWatchSync (used by mountExplainer().setVisible(true)), even a handshake watch_sync
   // arriving right after initial refresh() finishes is absorbed once; the next watch_sync reloads.
   const watch2 = watchRecorder();
   let s2 = 0;

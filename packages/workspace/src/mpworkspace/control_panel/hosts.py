@@ -582,25 +582,17 @@ class HostsService:
             return self.sample_local()
         return self._sample_remote(host["alias"])
 
-    async def _sample_static_hosts(self) -> list[dict[str, Any]]:
-        hosts: list[dict[str, Any]] = list(await asyncio.to_thread(self.load_hosts))
-        if not hosts:
-            return []
+    async def _sample_hosts(self, rows: Awaitable[Sequence[Mapping[str, Any]]]) -> list[dict[str, Any]]:
+        hosts = list(await rows or ())
         results = await asyncio.gather(*(self._sample_row(host) for host in hosts), return_exceptions=True)
         return [self._format_sample_row(host, data) for host, data in zip(hosts, results, strict=True)]
 
-    async def _sample_colab_hosts(self) -> list[dict[str, Any]]:
-        if self._colab_rows is None:
-            return []
-        colab = await self._colab_rows()
-        if not colab:
-            return []
-        results = await asyncio.gather(*(self._sample_row(host) for host in colab), return_exceptions=True)
-        return [self._format_sample_row(host, data) for host, data in zip(colab, results, strict=True)]
-
     async def _sample_all(self) -> dict[str, Any]:
-        static_out, colab_out = await asyncio.gather(self._sample_static_hosts(), self._sample_colab_hosts())
-        return {"t": self._clock(), "hosts": static_out + colab_out}
+        sources = [asyncio.to_thread(self.load_hosts)]
+        if self._colab_rows is not None:
+            sources.append(self._colab_rows())
+        rows = await asyncio.gather(*(self._sample_hosts(source) for source in sources))
+        return {"t": self._clock(), "hosts": [row for source in rows for row in source]}
 
     async def stats(self, query: Mapping[str, Any]) -> PanelReply:
         """Sample every host in parallel; concurrent callers share one in-flight sampling run."""

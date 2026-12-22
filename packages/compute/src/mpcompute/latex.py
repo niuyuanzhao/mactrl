@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 import math
 import re
-from typing import Any
+from typing import Any, Literal
 
 import sympy as sp
 
@@ -573,12 +574,8 @@ def _split_top_level_commas(text: str) -> list[str]:
     return parts
 
 
-def split_top_level_relation(text: str) -> tuple[str, str, str] | None:
-    """Split a top-level equation or inequality into `(lhs, relation, rhs)` without breaking subscripts."""
-    s = _strip_outer_math(text)
-    if not s or parse_latex_matrix(s) is not None:
-        return None
-    if re.match(r"^\\(?:sum|prod|lim|int)(?![A-Za-z])", s):
+def _split_top_level_relation_no_matrix(s: str) -> tuple[str, str, str] | None:
+    if not s or re.match(r"^\\(?:sum|prod|lim|int)(?![A-Za-z])", s):
         return None
     depth_paren = 0
     depth_brace = 0
@@ -627,6 +624,52 @@ def split_top_level_relation(text: str) -> tuple[str, str, str] | None:
                         return lhs, norm_rel, rhs
         i += 1
     return None
+
+
+def split_top_level_relation(text: str) -> tuple[str, str, str] | None:
+    """Split a top-level equation or inequality into `(lhs, relation, rhs)` without breaking subscripts."""
+    s = _strip_outer_math(text)
+    if not s or parse_latex_matrix(s) is not None:
+        return None
+    return _split_top_level_relation_no_matrix(s)
+
+
+ParsedIntentKind = Literal["empty", "cas", "plot", "matrix", "relation", "eval"]
+
+
+@dataclass(frozen=True, slots=True)
+class ParsedComputeInput:
+    """Typed classification of a raw MathLive/LaTeX/ASCII input for ``inspect`` and ``quick_compute``."""
+
+    kind: ParsedIntentKind
+    raw: str
+    mode: str = "auto"
+    command: str = ""
+    args: tuple[str, ...] = ()
+    matrix: tuple[tuple[str, ...], ...] | None = None
+    lhs: str = ""
+    relation: str = ""
+    rhs: str = ""
+
+
+def parse_input(raw: str, rhs: str | None = None, mode: str = "auto", *, relation: str = "==") -> ParsedComputeInput:
+    """Classify raw math input once with precedence ``CAS > matrix > top-level relation > eval``."""
+    left, right = (raw or "").strip(), (rhs or "").strip() if rhs is not None else ""
+    if not left:
+        return ParsedComputeInput("empty", "", mode)
+    if right:
+        return ParsedComputeInput("relation", left, mode, lhs=left, relation=relation or "==", rhs=right)
+    if (cas := parse_cas_command(left)) is not None:
+        return ParsedComputeInput("plot" if cas[0] == "plot" else "cas", left, mode, command=cas[0], args=tuple(cas[1]))
+    if (mat := parse_latex_matrix(left)) is not None:
+        return ParsedComputeInput("matrix", left, mode, matrix=tuple(tuple(r) for r in mat))
+    if mode == "matrix":
+        return ParsedComputeInput("matrix", left, mode)
+    if (split := _split_top_level_relation_no_matrix(_strip_outer_math(left))) is not None:
+        return ParsedComputeInput("relation", left, mode, lhs=split[0], relation=split[1], rhs=split[2])
+    if mode == "verify":
+        return ParsedComputeInput("relation", left, mode, lhs=left, relation="==", rhs="0")
+    return ParsedComputeInput("eval", left, mode, lhs=left)
 
 
 def expr_to_js_math(expr: sp.Expr, var: sp.Symbol) -> str | None:
@@ -841,10 +884,13 @@ def build_graph_spec(
 
 
 __all__ = [
+    "ParsedComputeInput",
+    "ParsedIntentKind",
     "build_graph_spec",
     "expr_to_js_math",
     "latex_to_compute",
     "parse_cas_command",
+    "parse_input",
     "parse_latex_matrix",
     "split_top_level_relation",
 ]

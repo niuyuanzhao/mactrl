@@ -1,7 +1,6 @@
 """mactrl ``rime`` and its aliases ``input-method``, ``context-pinyin``, ``squirrel``.
 
-Plug-in entry ``macctl_command(profile, name, argv) -> int`` with the legacy
-``update.sh rime ...`` / ``context-pinyinctl.sh <command> [--dry-run] [--root PATH]`` grammar:
+Standalone entry point implementing the legacy Rime command grammar:
 no arguments run ``update``; ``help``, ``-h`` and ``--help`` print the usage; an unknown
 command or option exits 2; ``--root`` without a path exits 1. ``--json`` prints the result.
 """
@@ -19,7 +18,7 @@ from typing import Any, TextIO
 import httpx
 
 from mpcore.http_guard import ResolverFn
-from mpcore.plugin_manifest import build_wrapper_manifest
+from mpcore.plugin_manifest import load_packaged_plugin_yaml, project_wrapper_manifest
 from mpcore.process import run_argv
 from mpcore.resource import ResourceError
 
@@ -142,73 +141,36 @@ def parse_argv(argv: Sequence[str]) -> RimeInvocation:
     return RimeInvocation(command=command, dry_run=dry_run, root=root, config=config, json_output=json_output)
 
 
-_MANIFEST_REQUIRES: dict[str, list[str]] = {
-    "brew_formulae": ["librime", "opencc"],
-    "brew_casks": ["squirrel-app"],
-    "python": ["rime-context-rerank>=0.1.0"],
-}
-
-_MANIFEST_PHASES: tuple[dict[str, Any], ...] = (
-    {
-        "name": "rime",
-        "entrypoint": "rime_rerank.rime:run_phase",
-        "kind": "step",
-        "title": "Squirrel and Rime assets",
-        "description": "Squirrel and Rime assets and rerank helper",
-        "argv": ["rime-rerank", "update", "--config", "{rime_config}"],
-        "when_installed": "rime-rerank",
-        "after": ["host", "python", "codeserver"],
-        "before": ["services", "restart-stale"],
-        "dry_run_args": ["--dry-run"],
-        "json_args": ["--json"],
-    },
-)
-
-_MANIFEST_WRAPPER_COMMANDS: dict[str, dict[str, Any]] = {
-    name: {
-        "argv": ["rime-rerank", "--config", "{rime_config}"],
-        "when_installed": "rime-rerank",
-        "description": "Squirrel/Rime input-method asset pipeline and context-rerank helper",
-    }
-    for name in NAMES
-}
-
-_MANIFEST_LAUNCH_AGENTS: tuple[dict[str, Any], ...] = (
-    {
-        "label": "org.macos-platform.rime-rerank",
-        "domain": "gui",
-        "module": "rime_rerank.rime_daemon",
-    },
-)
-
-
-_MANIFEST_SPEC: dict[str, Any] = {
+_WRAPPER_EXTRAS: dict[str, Any] = {
     "name": "rime",
-    "package": "rime_rerank.rime",
-    "description": "Squirrel/Rime input-method asset pipeline, overlay deployer, and context-rerank helper daemon.",
-    "binary": "rime-ctl",
-    "module": "rime_rerank.rime_commands",
-    "phases": _MANIFEST_PHASES,
-    "wrapper_commands": _MANIFEST_WRAPPER_COMMANDS,
-    "requires": _MANIFEST_REQUIRES,
+    "cli_commands": {
+        "rime": {
+            "aliases": list(NAMES[1:]),
+            "usage": "rime [<command>] [--config PATH] [--dry-run] [--root PATH] [--json] [--wrapper-manifest]",
+        },
+    },
+    "phases": {
+        "rime": {"argv": ["rime-rerank", "update", "--config", "{rime_config}"]},
+    },
+    "commands": {
+        name: {"argv": ["rime-rerank", "--config", "{rime_config}"]}
+        for name in ("rime", "squirrel", "input-method")
+    },
+    "command_aliases": {"context-pinyin": "rime"},
+    "requires": {"python": ["rime-context-rerank>=0.1.0"]},
+    "launch_agents": (
+        {
+            "label": "org.macos-platform.rime-rerank",
+            "domain": "gui",
+            "module": "rime_rerank.rime_daemon",
+        },
+    ),
 }
 
 
 def wrapper_manifest() -> dict[str, Any]:
-    """Return Rime Context-Rerank's declarative standalone wrapper manifest (pure data, no I/O)."""
-    cli_commands = (
-        {
-            "name": "rime",
-            "aliases": list(NAMES[1:]),
-            "entrypoint": "rime_rerank.rime_commands:main",
-            "usage": "rime [<command>] [--config PATH] [--dry-run] [--root PATH] [--json] [--wrapper-manifest]",
-        },
-    )
-    return build_wrapper_manifest(
-        **_MANIFEST_SPEC,
-        cli_commands=cli_commands,
-        extra={"launch_agents": [dict(agent) for agent in _MANIFEST_LAUNCH_AGENTS]},
-    )
+    """Return Rime Context-Rerank's declarative standalone wrapper manifest projected from v2 YAML."""
+    return project_wrapper_manifest(load_packaged_plugin_yaml("rime_rerank"), extras=_WRAPPER_EXTRAS)
 
 
 def _log_lines(environ: Mapping[str, str]) -> int | None:
@@ -234,21 +196,21 @@ def render(result: Mapping[str, Any], failures: Sequence[str], *, dry_run: bool,
         print(f"ERROR: {failure}", file=err)
 
 
-def macctl_command(
-    profile: Any, name: str, argv: Sequence[str], *, runner: Runner | None = None,
+def main(
+    argv: Sequence[str] | None = None, *, profile: Any = None, name: str = "rime", runner: Runner | None = None,
     installer: rime_phase.Installer | None = None, brew: Callable[[], str | None] = rime_phase.default_brew,
     signal_fn: SignalFn = os.kill, sleep: Callable[[float], None] = time.sleep, spawn: Spawn = spawn_detached,
     transport: httpx.BaseTransport | None = None, resolver: ResolverFn | None = None, uid: int | None = None,
     environ: Mapping[str, str] | None = None, out: TextIO | None = None, err: TextIO | None = None,
 ) -> int:
-    """Run one legacy Rime command for ``profile`` and return its exit status."""
+    """Run one Rime command and return its exit status."""
     out, err = out or sys.stdout, err or sys.stderr
     environ = os.environ if environ is None else environ
     if name not in NAMES:
         print(f"unknown Rime command group: {name}", file=err)
         return 2
     try:
-        invocation = parse_argv(argv)
+        invocation = parse_argv(sys.argv[1:] if argv is None else argv)
         log_lines = _log_lines(environ) if invocation.command == "logs" else None
     except UsageError as exc:
         print(str(exc), file=err)
@@ -283,42 +245,6 @@ def macctl_command(
                                     or invocation.command == "status")
     render(result, log.failures, dry_run=would, json_output=invocation.json_output, out=out, err=err)
     return int(result["exit_code"])
-
-
-def main(
-    argv: Sequence[str] | None = None,
-    *,
-    runner: Runner | None = None,
-    installer: rime_phase.Installer | None = None,
-    brew: Callable[[], str | None] = rime_phase.default_brew,
-    signal_fn: SignalFn = os.kill,
-    sleep: Callable[[float], None] = time.sleep,
-    spawn: Spawn = spawn_detached,
-    transport: httpx.BaseTransport | None = None,
-    resolver: ResolverFn | None = None,
-    uid: int | None = None,
-    environ: Mapping[str, str] | None = None,
-    out: TextIO | None = None,
-    err: TextIO | None = None,
-) -> int:
-    """Standalone CLI entry point: ``python -m rime_rerank.rime_commands [--config PATH] [<command>] [...]``."""
-    return macctl_command(
-        None,
-        "rime",
-        sys.argv[1:] if argv is None else argv,
-        runner=runner,
-        installer=installer,
-        brew=brew,
-        signal_fn=signal_fn,
-        sleep=sleep,
-        spawn=spawn,
-        transport=transport,
-        resolver=resolver,
-        uid=uid,
-        environ=environ,
-        out=out,
-        err=err,
-    )
 
 
 if __name__ == "__main__":

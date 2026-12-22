@@ -9,11 +9,14 @@ transport error or an EOF before the terminal event raises ``CandidateFailure``.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
-from collections.abc import AsyncIterator, Mapping
+from collections import deque
+from collections.abc import AsyncIterator, Iterator, Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from mpcore.watch import SseEvent, SseFramer, SseParser
 
@@ -35,6 +38,7 @@ class UpstreamResponse:
     headers: dict[str, str]
     body: bytes = b""
     stream: AsyncIterator[bytes] | None = None
+    max_body_bytes: int = _MAX_FRAME_BYTES
 
 
 class UpstreamTransport(Protocol):
@@ -160,11 +164,10 @@ class CandidateStream:
         self._signature_capture = signature_capture
         self._upstream_dialect = req.dialect
         self._parser = SseParser(max_frame_bytes=_MAX_FRAME_BYTES)
-        self._pending: list[AnthropicEvent] = []
+        self._pending: deque[AnthropicEvent] = deque()
         self._ended = False
         self.terminal = False
         self.saw_content = False
-        self.first_byte_at: float | None = None
         self.headers_at: float = time.monotonic()
         self.upstream_stream: bool = bool(req.body.get("stream", True))
 
@@ -176,7 +179,7 @@ class CandidateStream:
             if self._ended:
                 raise StopAsyncIteration
             await self._fill()
-        event = self._pending.pop(0)
+        event = self._pending.popleft()
         if event.name == "message_stop":
             self.terminal = True
         return event
@@ -198,8 +201,6 @@ class CandidateStream:
             raise
         except Exception as exc:
             raise self._fail(classify_transport_error(exc, phase="stream")) from None
-        if self.first_byte_at is None and chunk:
-            self.first_byte_at = time.monotonic()
         try:
             frames = self._parser.feed_raw(chunk)
         except ValueError:
@@ -291,8 +292,13 @@ class CandidateStream:
                 return
 
 
-async def _single(frames: bytes) -> AsyncIterator[bytes]:
-    yield frames
+async def _replay(frames: Iterator[bytes]) -> AsyncIterator[bytes]:
+    for frame in frames:
+        yield frame
+
+
+def _header_timeout() -> CandidateFailure:
+    return CandidateFailure(local("queue_timeout", phase="pre_stream", message="queue_timeout waiting for headers"))
 
 
 class GatewayExecutor:
@@ -301,12 +307,25 @@ class GatewayExecutor:
     async def _json_as_stream(self, candidate: CandidateSpec, req: ProviderRequest, response: UpstreamResponse,
                               adapter: Any) -> CandidateStream:
         """An upstream that answered a streaming request with one JSON body: replay it as Anthropic events."""
-        assert response.stream is not None
-        body = b"".join([chunk async for chunk in response.stream])
-        failure = from_http(response.status_code, body, response.headers)
+        body = bytearray(response.body)
+        if response.stream is not None:
+            try:
+                async for chunk in response.stream:
+                    if len(body) + len(chunk) > response.max_body_bytes:
+                        raise CandidateFailure(local("invalid_response_envelope", phase="aggregate"))
+                    body.extend(chunk)
+            finally:
+                close = getattr(response.stream, "aclose", None)
+                if close is not None:
+                    await close()
+        failure = from_http(response.status_code, bytes(body), response.headers)
         if failure is not None:
             raise CandidateFailure(failure)
-        data = json.loads(body)
+        try:
+            data = json.loads(body)
+        except (ValueError, RecursionError):
+            raise CandidateFailure(local("non_sse_invalid_json", status=response.status_code,
+                                         phase="aggregate")) from None
         self.capture_chat_json(req, data)
         if req.dialect != "anthropic":
             decode = getattr(adapter, "decode_json", None)
@@ -317,8 +336,8 @@ class GatewayExecutor:
                     "type": "error", "error": {"type": exc.code, "message": str(exc)}}
                 raise CandidateFailure(classify_http_failure(200, {}, payload)) from None
         has_safeguard = isinstance(data, Mapping) and "safeguard_results" in data
-        frames = b"".join(anthropic_sse(data, safeguard_updates=([] if has_safeguard else None)))
-        replay = UpstreamResponse(200, {"content-type": "text/event-stream"}, stream=_single(frames))
+        frames = anthropic_sse(data, safeguard_updates=[] if has_safeguard else None)
+        replay = UpstreamResponse(200, {"content-type": "text/event-stream"}, stream=_replay(frames))
         stream = CandidateStream(replay, req.model_copy(update={"dialect": "anthropic"}), None)
         stream.upstream_stream = False
         return stream
@@ -389,34 +408,75 @@ class GatewayExecutor:
         self.inject_chat_signatures(req, candidate)
         return req
 
+    async def dispatch(self, req: ProviderRequest, transport: UpstreamTransport, *,
+                       scope: tuple[str, CandidateSpec], deadline: float | None = None,
+                       error_policy: Literal["translated", "raw", "json"]) -> UpstreamResponse | CandidateStream:
+        """Send a prepared request in its attempt scope under one absolute deadline."""
+        route_name, candidate = scope
+        bind = getattr(transport, "candidate_scope", None)
+        timeout = None if deadline is None else deadline - asyncio.get_running_loop().time()
+        if timeout is not None and timeout <= 0:
+            raise _header_timeout()
+        send = transport.send_json if error_policy == "json" else transport.send_stream
+        try:
+            async with asyncio.timeout_at(deadline):
+                try:
+                    with bind(route_name, candidate) if bind is not None else nullcontext():
+                        response = await send(req, timeout)
+                except TimeoutError as exc:
+                    if error_policy == "raw" or (error_policy == "json" and deadline is not None):
+                        raise _header_timeout() from None
+                    raise self._dispatch_failure(exc, error_policy) from None
+                except Exception as exc:
+                    raise self._dispatch_failure(exc, error_policy) from None
+                if error_policy == "translated":
+                    return await self._translated_response(candidate, req, response)
+                return response
+        except TimeoutError:
+            raise _header_timeout() from None
+        except CandidateFailure as exc:
+            if deadline is not None and exc.failure.local_code in ("idle_timeout", "connect_timeout", "pool_timeout"):
+                raise _header_timeout() from None
+            raise
+
+    @staticmethod
+    def _dispatch_failure(exc: Exception, policy: str) -> CandidateFailure:
+        if policy == "translated":
+            if isinstance(exc, PermissionError):
+                code = "credential_unavailable" if getattr(exc, "credential_unavailable", False) else "egress_denied"
+                return CandidateFailure(local(code, phase="headers", message=code))
+            if getattr(exc, "retryable", True) is False:
+                return CandidateFailure(local("upstream_refused", phase="headers", message=type(exc).__name__))
+        return CandidateFailure(classify_transport_error(exc, phase="transport" if policy == "json" else "headers"))
+
     async def open(self, candidate: CandidateSpec, req: ProviderRequest, transport: UpstreamTransport, *,
                    route_name: str, timeout: float | None = None) -> CandidateStream:
-        """Dispatch a prepared request and return its event stream (non-2xx raises CandidateFailure)."""
-        bind = getattr(transport, "candidate_scope", None)
-        try:
-            if bind is not None:
-                with bind(route_name, candidate):
-                    response = await transport.send_stream(req, timeout)
-            else:
-                response = await transport.send_stream(req, timeout)
-        except PermissionError as exc:
-            code = "credential_unavailable" if getattr(exc, "credential_unavailable", False) else "egress_denied"
-            raise CandidateFailure(local(code, phase="headers", message=code)) from None
-        except Exception as exc:
-            if getattr(exc, "retryable", True) is False:
-                raise CandidateFailure(local("upstream_refused", phase="headers", message=type(exc).__name__)) from None
-            raise CandidateFailure(classify_transport_error(exc, phase="headers")) from None
+        """Dispatch a prepared request and return its translated event stream."""
+        deadline = None if timeout is None else asyncio.get_running_loop().time() + timeout
+        stream = await self.dispatch(req, transport, scope=(route_name, candidate), deadline=deadline,
+                                     error_policy="translated")
+        assert isinstance(stream, CandidateStream)
+        return stream
+
+    async def _translated_response(self, candidate: CandidateSpec, req: ProviderRequest,
+                                   response: UpstreamResponse) -> CandidateStream:
         if not 200 <= response.status_code < 300:
+            close = getattr(response.stream, "aclose", None)
+            if close is not None:
+                await close()
             raise CandidateFailure(classify_http_failure(response.status_code, response.headers, response.body))
         content_type = str(response.headers.get("content-type") or "")
         adapter = self._registry.resolve_adapter(candidate)
-        if response.stream is None:
-            if not response.body:
-                raise CandidateFailure(local("non_sse_invalid_json", status=response.status_code))
-            response = UpstreamResponse(response.status_code, response.headers, stream=_single(response.body))
+        if response.stream is None and not response.body:
+            raise CandidateFailure(local("non_sse_invalid_json", status=response.status_code))
+        if response.stream is None or ("event-stream" not in content_type and "json" in content_type):
             return await self._json_as_stream(candidate, req, response, adapter)
-        if content_type and "event-stream" not in content_type and "json" in content_type:
-            return await self._json_as_stream(candidate, req, response, adapter)
-        create = getattr(adapter, "create_stream_translator", None)
-        translator = create("anthropic", candidate.model) if req.dialect != "anthropic" and callable(create) else None
-        return CandidateStream(response, req, translator, self.chat_sse_capture(req))
+        try:
+            create = getattr(adapter, "create_stream_translator", None)
+            translator = create("anthropic", candidate.model) if req.dialect != "anthropic" and callable(create) else None
+            return CandidateStream(response, req, translator, self.chat_sse_capture(req))
+        except BaseException:
+            close = getattr(response.stream, "aclose", None)
+            if close is not None:
+                await close()
+            raise

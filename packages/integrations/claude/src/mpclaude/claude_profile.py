@@ -9,14 +9,18 @@ requiring ``mpclaude`` to import any external package.
 
 from __future__ import annotations
 
-import json
 import shlex
 import shutil
-import tomllib
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+from mpcore.claude_settings import (
+    compile_settings_fragment,
+    load_fragment_file,
+    load_fragments_from_dirs,
+)
 
 from . import explain_hook, kill_guard
 from .settings import (
@@ -37,12 +41,6 @@ DEFAULT_BIN_DIR = Path.home() / ".local" / "bin"
 DEFAULT_SYSTEM_PYTHON = "/usr/bin/python3"
 KILL_GUARD_COMMAND = "mpclaude-kill-guard"
 EXPLAIN_HOOK_COMMAND = "mpclaude-explain-hook"
-
-_FRAGMENT_SUFFIXES = (".json", ".toml")
-_FRAGMENT_ACCEPTS: dict[str, Callable[[Any], bool]] = {
-    "truthy_string": truthy_string,
-    "falsy_string": falsy_string,
-}
 
 
 @dataclass(frozen=True)
@@ -290,151 +288,14 @@ def env_optout_declarations(ctx: SetupContext) -> list[SettingsDeclaration]:
     ]
 
 
-def _resolve_hook_command(entry: Mapping[str, Any], ctx: SetupContext) -> str:
-    raw = entry.get("command")
-    if not isinstance(raw, str) or not raw.strip():
-        raise ValueError("Fragment hook entry must specify a nonempty 'command' string.")
-    args = entry.get("args", ())
-    if not isinstance(args, (list, tuple)) or any(not isinstance(a, str) for a in args):
-        raise ValueError("Fragment hook 'args' must be a list of strings.")
-    if Path(raw).is_absolute() or " " in raw:
-        if args:
-            return " ".join((raw, *(shlex.quote(a) for a in args)))
-        return raw
-    return ctx.command(raw, *args)
-
-
-def _fragment_hook(event: str, spec: Any, ctx: SetupContext) -> dict[str, object]:
-    if not isinstance(spec, Mapping):
-        raise ValueError(f"Fragment hook for {event!r} must be a mapping.")
-    if "hooks" in spec and isinstance(spec["hooks"], list):
-        matcher = spec.get("matcher")
-        if matcher is not None and not isinstance(matcher, str):
-            raise ValueError(f"Fragment hook matcher for {event!r} must be a string or null.")
-        normalized = []
-        for item in spec["hooks"]:
-            if not isinstance(item, Mapping):
-                raise ValueError(f"Fragment hook command item for {event!r} must be a mapping.")
-            cmd = _resolve_hook_command(item, ctx)
-            timeout = float(item.get("timeout", 10.0))
-            normalized.append({"type": str(item.get("type", "command")), "command": cmd, "timeout": timeout})
-        return {"matcher": matcher, "hooks": normalized}
-    matcher = spec.get("matcher")
-    if matcher is not None and not isinstance(matcher, str):
-        raise ValueError(f"Fragment hook matcher for {event!r} must be a string or null.")
-    cmd = _resolve_hook_command(spec, ctx)
-    timeout = float(spec.get("timeout", 10.0))
-    return _hook(matcher, cmd, timeout)
-
-
-def _fragment_values(raw_values: Any) -> tuple[ValueRule, ...]:
-    if raw_values is None:
-        return ()
-    if not isinstance(raw_values, (list, tuple)):
-        raise ValueError("Fragment 'values' must be a list.")
-    rules: list[ValueRule] = []
-    for item in raw_values:
-        if not isinstance(item, Mapping):
-            raise ValueError("Each fragment value rule must be a mapping.")
-        path = item.get("path")
-        if isinstance(path, str):
-            parts = tuple(p for p in path.split(".") if p)
-        elif isinstance(path, (list, tuple)) and all(isinstance(p, str) and p for p in path):
-            parts = tuple(path)
-        else:
-            raise ValueError("Fragment value rule 'path' must be a non-empty list of strings.")
-        if not parts:
-            raise ValueError("Fragment value rule 'path' cannot be empty.")
-        if "want" not in item:
-            raise ValueError("Fragment value rule requires 'want'.")
-        accepts_name = item.get("accepts")
-        accepts: Callable[[Any], bool] | None = None
-        if accepts_name is not None:
-            if accepts_name not in _FRAGMENT_ACCEPTS:
-                raise ValueError(f"Unsupported fragment accepts predicate: {accepts_name!r}")
-            accepts = _FRAGMENT_ACCEPTS[accepts_name]
-        remove_on_uninstall = bool(item.get("remove_on_uninstall", True))
-        rules.append(ValueRule(parts, item["want"], accepts, remove_on_uninstall))
-    return tuple(rules)
-
-
 def declaration_from_fragment(data: Mapping[str, Any], ctx: SetupContext) -> SettingsDeclaration:
     """Convert a declarative external JSON/TOML settings fragment mapping into a SettingsDeclaration."""
-    if not isinstance(data, Mapping):
-        raise ValueError("Settings fragment must be a mapping.")
-    owner = data.get("owner")
-    if not isinstance(owner, str) or not owner.strip():
-        raise ValueError("Settings fragment requires a nonempty string 'owner'.")
-    title = str(data.get("title") or "")
-    raw_hooks = data.get("hooks") or {}
-    if not isinstance(raw_hooks, Mapping):
-        raise ValueError("Settings fragment 'hooks' must be a mapping.")
-    hooks = {str(event): _fragment_hook(str(event), spec, ctx) for event, spec in raw_hooks.items()}
-
-    raw_markers = data.get("markers") or ()
-    if not isinstance(raw_markers, (list, tuple)) or any(not isinstance(m, str) or not m for m in raw_markers):
-        raise ValueError("Settings fragment 'markers' must be a list of nonempty strings.")
-    markers = ctx.markers(owner, *raw_markers) if (raw_markers or owner in ctx.extra_markers) else ()
-
-    raw_perms = data.get("permissions") or {}
-    if not isinstance(raw_perms, Mapping):
-        raise ValueError("Settings fragment 'permissions' must be a mapping.")
-    perm_lists: dict[str, tuple[str, ...]] = {}
-    for key in ("allow", "ask", "deny"):
-        vals = raw_perms.get(key) or ()
-        if not isinstance(vals, (list, tuple)) or any(not isinstance(r, str) for r in vals):
-            raise ValueError(f"Settings fragment 'permissions.{key}' must be a list of strings.")
-        perm_lists[key] = tuple(vals)
-
-    values = _fragment_values(data.get("values"))
-
-    def _str_map(field_name: str) -> dict[str, str]:
-        raw = data.get(field_name) or {}
-        if not isinstance(raw, Mapping):
-            raise ValueError(f"Settings fragment {field_name!r} must be a mapping.")
-        return {str(k): str(v) for k, v in raw.items()}
-
-    return SettingsDeclaration(
-        owner=owner,
-        title=title,
-        hooks=hooks,
-        markers=markers,
-        values=values,
-        permissions=PermissionRules(**perm_lists),
-        labels=_str_map("labels"),
-        why=_str_map("why"),
-        risk_off=_str_map("risk_off"),
-        confirm_off=bool(data.get("confirm_off", False)),
+    return compile_settings_fragment(
+        data,
+        bin_dir=ctx.bin_dir,
+        extra_markers=ctx.extra_markers,
+        command_resolver=lambda name, args: ctx.command(name, *args),
     )
-
-
-def load_fragment_file(path: Path) -> dict[str, Any]:
-    """Load one declarative settings fragment from a ``.json`` or ``.toml`` file."""
-    target = Path(path)
-    suffix = target.suffix.lower()
-    raw = target.read_bytes()
-    if suffix == ".json":
-        parsed = json.loads(raw.decode("utf-8"))
-    elif suffix == ".toml":
-        parsed = tomllib.loads(raw.decode("utf-8"))
-    else:
-        raise ValueError(f"Unsupported fragment file suffix {suffix!r}; expected .json or .toml.")
-    if not isinstance(parsed, dict):
-        raise ValueError(f"Fragment file {target} must contain an object/table.")
-    return parsed
-
-
-def load_fragments_from_dirs(dirs: Sequence[Path]) -> list[dict[str, Any]]:
-    """Load every ``*.json`` / ``*.toml`` settings fragment from ``dirs`` in deterministic sorted order."""
-    out: list[dict[str, Any]] = []
-    for directory in dirs:
-        base = Path(directory)
-        if not base.is_dir():
-            continue
-        for entry in sorted(base.iterdir()):
-            if entry.is_file() and entry.suffix.lower() in _FRAGMENT_SUFFIXES:
-                out.append(load_fragment_file(entry))
-    return out
 
 
 DeclarationFactory = Callable[[SetupContext], SettingsDeclaration]

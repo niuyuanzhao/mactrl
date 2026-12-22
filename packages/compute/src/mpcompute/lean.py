@@ -20,16 +20,14 @@ import os
 from pathlib import Path
 import re
 import secrets
-import select
+import selectors
 import shutil
-import signal
 import stat
-import subprocess
 import threading
 import time
 from typing import Any
 
-from mpcore.process import ProcessResult, run_argv
+from mpcore.process import ProcessResult, ResidentChild, ResidentProcess, run_argv
 
 STANDARD_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
 _ALLOWED_AXIOMS = STANDARD_AXIOMS
@@ -40,6 +38,7 @@ _STATUS_TTL_S = 120.0
 _MAX_BUDGET_S = 180.0
 _LSP_IDLE_TIMEOUT_S = 300.0
 _LSP_MAX_FRAME_BYTES = 8 * 1024 * 1024
+MAX_LSP_HEADER_BYTES = 16 * 1024
 _SF_DATALESS = 0x40000000
 
 # Lean's bare identifier character classes (Init.Meta.Defs.isIdFirst/isIdRest).
@@ -391,152 +390,151 @@ def _result(status: str, *, error: str = "", sorry: int = 0, axioms: Sequence[st
     return out
 
 
-def _terminate_proc_group(proc: subprocess.Popen[bytes] | None) -> None:
-    if proc is None:
-        return
-    try:
-        if proc.poll() is None:
-            try:
-                os.killpg(proc.pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-            try:
-                proc.wait(timeout=1.5)
-            except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                try:
-                    proc.wait(timeout=1.5)
-                except subprocess.TimeoutExpired:
-                    pass
-    finally:
-        for stream in (proc.stdin, proc.stdout, proc.stderr):
-            if stream is not None:
-                try:
-                    stream.close()
-                except OSError:
-                    pass
+def diagnostics_for(uri: str, frame: dict[str, Any]) -> list[dict[str, Any]] | None:
+    """Extract normalized per-URI diagnostic records from a ``textDocument/publishDiagnostics`` frame."""
+    if frame.get("method") != "textDocument/publishDiagnostics":
+        return None
+    params = frame.get("params")
+    if not isinstance(params, dict) or params.get("uri") != uri or not isinstance(params.get("diagnostics"), list):
+        return None
+    return [
+        {"severity": d.get("severity"), "line": (d.get("range") or {}).get("start", {}).get("line"),
+         "character": (d.get("range") or {}).get("start", {}).get("character"), "message": str(d.get("message") or "")}
+        for d in params["diagnostics"] if isinstance(d, dict)
+    ]
+
+
+def goal_failure(
+    status: str, reason: str, diagnostics: list[dict[str, Any]], location: tuple[int, int], elapsed_ms: int,
+) -> dict[str, Any]:
+    """Build the standardized failure payload for ``LeanLspClient.inspect_goal``."""
+    return {"ok": False, "status": status, "error": reason, "goals": [], "rendered": "", "term_goal": "",
+            "diagnostics": diagnostics, "line": location[0], "character": location[1], "elapsed_ms": elapsed_ms}
 
 
 class LeanLspClient:
     """On-demand ``lean --server`` JSON-RPC client for interactive tactic goal inspection."""
 
     def __init__(self, *, idle_timeout_s: float = _LSP_IDLE_TIMEOUT_S) -> None:
-        self._idle_timeout_s = max(1.0, float(idle_timeout_s))
-        self._lock = threading.Lock()
-        self._proc: subprocess.Popen[bytes] | None = None
-        self._proc_key: tuple[str, str, str] | None = None
-        self._buf = bytearray()
-        self._next_id = 1
-        self._idle_timer: threading.Timer | None = None
-
-    def _cancel_idle(self) -> None:
-        if self._idle_timer is not None:
-            self._idle_timer.cancel()
-            self._idle_timer = None
-
-    def _arm_idle(self) -> None:
-        self._cancel_idle()
-        timer = threading.Timer(self._idle_timeout_s, self.close)
-        timer.daemon = True
-        timer.start()
-        self._idle_timer = timer
-
-    def _kill_unlocked(self) -> None:
-        self._cancel_idle()
-        proc, self._proc = self._proc, None
-        self._proc_key = None
-        self._buf.clear()
-        _terminate_proc_group(proc)
+        self._idle_timeout_s = max(0.05, float(idle_timeout_s))
+        self._resident = ResidentProcess(idle_seconds=self._idle_timeout_s, stderr_limit=4096, grace=1.5)
 
     def close(self) -> None:
         """Terminate any live ``lean --server`` process group cleanly."""
-        with self._lock:
-            self._kill_unlocked()
+        self._resident.close()
 
-    def _send(self, payload: dict[str, Any]) -> None:
-        proc = self._proc
-        if proc is None or proc.stdin is None:
+    def status(self) -> dict[str, Any]:
+        """Observe the resident ``lean --server`` child without spawning or altering its idle timer."""
+        return self._resident.status()
+
+    @staticmethod
+    def _send_frame(child: ResidentChild, payload: dict[str, Any], deadline: float) -> None:
+        proc = child.process
+        if proc.stdin is None:
             raise OSError("Lean LSP server is not running.")
         body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
         frame = f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body
-        proc.stdin.write(frame)
-        proc.stdin.flush()
+        fd = proc.stdin.fileno()
+        os.set_blocking(fd, False)
+        view = memoryview(frame)
+        offset = 0
+        with selectors.DefaultSelector() as sel:
+            sel.register(fd, selectors.EVENT_WRITE)
+            while offset < len(view):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Lean LSP server timed out.")
+                if not sel.select(timeout=min(0.1, remaining)):
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("Lean LSP server timed out.")
+                    continue
+                try:
+                    written = os.write(fd, view[offset:offset + 65536])
+                except BlockingIOError:
+                    continue
+                if written == 0:
+                    raise OSError("Lean LSP stdin closed unexpectedly.")
+                offset += written
 
-    def _read_message(self, deadline: float) -> dict[str, Any] | None:
-        proc = self._proc
-        if proc is None or proc.stdout is None:
+    @staticmethod
+    def _read_frame(child: ResidentChild, deadline: float) -> dict[str, Any] | None:
+        proc = child.process
+        if proc.stdout is None:
             return None
+        buf: bytearray = child.state.setdefault("buf", bytearray())
         fd = proc.stdout.fileno()
-        while True:
-            sep = self._buf.find(b"\r\n\r\n")
-            if sep >= 0:
-                header = self._buf[:sep].decode("ascii", errors="replace")
-                content_length = -1
-                for line in header.split("\r\n"):
-                    if line.lower().startswith("content-length:"):
-                        try:
-                            content_length = int(line.split(":", 1)[1].strip())
-                        except ValueError:
-                            content_length = -1
-                if content_length < 0 or content_length > _LSP_MAX_FRAME_BYTES:
-                    raise ValueError(f"Invalid Lean LSP Content-Length: {content_length}")
-                total = sep + 4 + content_length
-                if len(self._buf) >= total:
-                    raw = bytes(self._buf[sep + 4:total])
-                    del self._buf[:total]
-                    obj = json.loads(raw.decode("utf-8"))
-                    return obj if isinstance(obj, dict) else None
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("Lean LSP server timed out.")
-            ready, _, _ = select.select([fd], [], [], min(0.1, remaining))
-            if not ready:
-                if proc.poll() is not None:
+        os.set_blocking(fd, False)
+        with selectors.DefaultSelector() as sel:
+            sel.register(fd, selectors.EVENT_READ)
+            while True:
+                sep = buf.find(b"\r\n\r\n")
+                if sep >= 0:
+                    if sep > MAX_LSP_HEADER_BYTES:
+                        raise ValueError(f"Lean LSP header exceeded {MAX_LSP_HEADER_BYTES} bytes.")
+                    header = buf[:sep].decode("ascii", errors="replace")
+                    content_length = LeanLspClient._parse_content_length(header)
+                    total = sep + 4 + content_length
+                    if len(buf) >= total:
+                        raw = bytes(buf[sep + 4:total])
+                        del buf[:total]
+                        obj = json.loads(raw.decode("utf-8"))
+                        return obj if isinstance(obj, dict) else None
+                elif len(buf) > MAX_LSP_HEADER_BYTES:
+                    raise ValueError(f"Lean LSP header exceeded {MAX_LSP_HEADER_BYTES} bytes without terminator.")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Lean LSP server timed out.")
+                if not sel.select(timeout=min(0.1, remaining)):
+                    if proc.poll() is not None:
+                        return None
+                    continue
+                try:
+                    chunk = os.read(fd, 65536)
+                except BlockingIOError:
+                    continue
+                if not chunk:
                     return None
-                continue
-            chunk = os.read(fd, 65536)
-            if not chunk:
-                return None
-            self._buf.extend(chunk)
+                buf.extend(chunk)
 
-    def _ensure_started(self, binary: str, cwd: Path, env: dict[str, str], deadline: float) -> None:
-        key = (binary, os.fspath(cwd), env.get("LEAN_PATH", ""))
-        if self._proc is not None and self._proc.poll() is None and self._proc_key == key:
+    @classmethod
+    def _ensure_initialized(cls, child: ResidentChild, cwd: Path, deadline: float) -> None:
+        if child.state.get("initialized"):
             return
-        self._kill_unlocked()
-        cwd.mkdir(parents=True, exist_ok=True)
-        os.chmod(cwd, stat.S_IRWXU)
-        self._proc = subprocess.Popen(
-            [binary, "--server"],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            cwd=cwd,
-            env=env,
-            start_new_session=True,
+        init_id = int(child.state.get("next_id", 1))
+        child.state["next_id"] = init_id + 1
+        cls._send_frame(
+            child,
+            {
+                "jsonrpc": "2.0",
+                "id": init_id,
+                "method": "initialize",
+                "params": {"processId": os.getpid(), "rootUri": cwd.resolve().as_uri(), "capabilities": {}},
+            },
+            deadline,
         )
-        self._proc_key = key
-        self._buf.clear()
-        init_id = self._next_id
-        self._next_id += 1
-        self._send({
-            "jsonrpc": "2.0",
-            "id": init_id,
-            "method": "initialize",
-            "params": {"processId": os.getpid(), "rootUri": cwd.resolve().as_uri(), "capabilities": {}},
-        })
         while True:
-            msg = self._read_message(deadline)
+            msg = cls._read_frame(child, deadline)
             if msg is None:
                 raise OSError("Lean LSP server exited during initialize.")
             if msg.get("id") == init_id:
                 if "error" in msg:
                     raise OSError(f"Lean LSP initialize error: {msg['error']}")
                 break
-        self._send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
+        cls._send_frame(child, {"jsonrpc": "2.0", "method": "initialized", "params": {}}, deadline)
+        child.state["initialized"] = True
+
+    @staticmethod
+    def _parse_content_length(header: str) -> int:
+        content_length = -1
+        for line in header.split("\r\n"):
+            if line.lower().startswith("content-length:"):
+                try:
+                    content_length = int(line.split(":", 1)[1].strip())
+                except ValueError:
+                    content_length = -1
+        if content_length < 0 or content_length > _LSP_MAX_FRAME_BYTES:
+            raise ValueError(f"Invalid Lean LSP Content-Length: {content_length}")
+        return content_length
 
     def inspect_goal(
         self,
@@ -553,121 +551,62 @@ class LeanLspClient:
         if type(line) is not int or line < 0 or type(character) is not int or character < 0:
             return {"ok": False, "status": "failed", "error": "line and character must be non-negative integers."}
         started = time.monotonic()
-        budget = max(2.0, min(float(timeout_s), _MAX_BUDGET_S))
+        budget = max(0.05, min(float(timeout_s), _MAX_BUDGET_S))
         deadline = started + budget
+        cwd.mkdir(parents=True, exist_ok=True)
+        os.chmod(cwd, stat.S_IRWXU)
         uri = (cwd.resolve() / f"_goal_{secrets.token_hex(8)}.lean").as_uri()
         diagnostics: list[dict[str, Any]] = []
-        with self._lock:
-            self._cancel_idle()
-            try:
-                self._ensure_started(binary, cwd, env, deadline)
-                self._send({
-                    "jsonrpc": "2.0",
-                    "method": "textDocument/didOpen",
-                    "params": {
-                        "textDocument": {
-                            "uri": uri,
-                            "languageId": "lean4",
-                            "version": 1,
-                            "text": code,
-                        },
-                    },
-                })
-                # Wait until Lean finishes elaborating the document (empty $/lean/fileProgress processing).
-                while True:
-                    msg = self._read_message(deadline)
-                    if msg is None:
-                        raise OSError("Lean LSP server exited while elaborating snippet.")
-                    method = msg.get("method")
-                    params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
-                    if method == "textDocument/publishDiagnostics" and params.get("uri") == uri:
-                        raw_diags = params.get("diagnostics")
-                        if isinstance(raw_diags, list):
-                            diagnostics = [
-                                {
-                                    "severity": d.get("severity"),
-                                    "line": (d.get("range") or {}).get("start", {}).get("line"),
-                                    "character": (d.get("range") or {}).get("start", {}).get("character"),
-                                    "message": str(d.get("message") or ""),
-                                }
-                                for d in raw_diags
-                                if isinstance(d, dict)
-                            ]
-                    elif method == "$/lean/fileProgress":
-                        td = params.get("textDocument") if isinstance(params.get("textDocument"), dict) else {}
-                        if td.get("uri") == uri and not params.get("processing"):
-                            break
+        key = (binary, os.fspath(cwd), env.get("LEAN_PATH", ""))
 
-                goal_id = self._next_id
-                term_id = self._next_id + 1
-                self._next_id += 2
-                pos = {"line": line, "character": character}
-                self._send({
-                    "jsonrpc": "2.0",
-                    "id": goal_id,
-                    "method": "$/lean/plainGoal",
-                    "params": {"textDocument": {"uri": uri}, "position": pos},
-                })
-                self._send({
-                    "jsonrpc": "2.0",
-                    "id": term_id,
-                    "method": "$/lean/plainTermGoal",
-                    "params": {"textDocument": {"uri": uri}, "position": pos},
-                })
-                responses: dict[int, dict[str, Any]] = {}
-                while len(responses) < 2:
-                    msg = self._read_message(deadline)
-                    if msg is None:
-                        raise OSError("Lean LSP server exited before replying to goal query.")
-                    msg_id = msg.get("id")
-                    if msg_id in (goal_id, term_id):
-                        responses[int(msg_id)] = msg
-                    elif msg.get("method") == "textDocument/publishDiagnostics":
-                        params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
-                        if params.get("uri") == uri and isinstance(params.get("diagnostics"), list):
-                            diagnostics = [
-                                {
-                                    "severity": d.get("severity"),
-                                    "line": (d.get("range") or {}).get("start", {}).get("line"),
-                                    "character": (d.get("range") or {}).get("start", {}).get("character"),
-                                    "message": str(d.get("message") or ""),
-                                }
-                                for d in params["diagnostics"]
-                                if isinstance(d, dict)
-                            ]
-                try:
-                    self._send({"jsonrpc": "2.0", "method": "textDocument/didClose", "params": {"textDocument": {"uri": uri}}})
-                except OSError:
-                    pass
-                self._arm_idle()
-            except TimeoutError:
-                self._kill_unlocked()
-                return {
-                    "ok": False,
-                    "status": "timeout",
-                    "error": f"Lean LSP exceeded the {budget:.0f}s limit.",
-                    "goals": [],
-                    "rendered": "",
-                    "term_goal": "",
-                    "diagnostics": diagnostics,
-                    "line": line,
-                    "character": character,
-                    "elapsed_ms": int((time.monotonic() - started) * 1000),
-                }
-            except (OSError, ValueError) as exc:
-                self._kill_unlocked()
-                return {
-                    "ok": False,
-                    "status": "failed",
-                    "error": str(exc),
-                    "goals": [],
-                    "rendered": "",
-                    "term_goal": "",
-                    "diagnostics": diagnostics,
-                    "line": line,
-                    "character": character,
-                    "elapsed_ms": int((time.monotonic() - started) * 1000),
-                }
+        def exchange(child: ResidentChild, exchange_deadline: float) -> tuple[int, int, dict[int, dict[str, Any]]]:
+            nonlocal diagnostics
+            self._ensure_initialized(child, cwd, exchange_deadline)
+            self._send_frame(child, {
+                "jsonrpc": "2.0", "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": uri, "languageId": "lean4", "version": 1, "text": code}},
+            }, exchange_deadline)
+            while True:
+                msg = self._read_frame(child, exchange_deadline)
+                if msg is None:
+                    raise OSError("Lean LSP server exited while elaborating snippet.")
+                if (updated := diagnostics_for(uri, msg)) is not None:
+                    diagnostics = updated
+                elif msg.get("method") == "$/lean/fileProgress":
+                    params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+                    td = params.get("textDocument") if isinstance(params.get("textDocument"), dict) else {}
+                    if td.get("uri") == uri and not params.get("processing"):
+                        break
+
+            goal_id = int(child.state.get("next_id", 1))
+            term_id = goal_id + 1
+            child.state["next_id"] = goal_id + 2
+            req_params = {"textDocument": {"uri": uri}, "position": {"line": line, "character": character}}
+            self._send_frame(child, {"jsonrpc": "2.0", "id": goal_id, "method": "$/lean/plainGoal", "params": req_params}, exchange_deadline)
+            self._send_frame(child, {"jsonrpc": "2.0", "id": term_id, "method": "$/lean/plainTermGoal", "params": req_params}, exchange_deadline)
+            responses: dict[int, dict[str, Any]] = {}
+            while len(responses) < 2:
+                msg = self._read_frame(child, exchange_deadline)
+                if msg is None:
+                    raise OSError("Lean LSP server exited before replying to goal query.")
+                if (msg_id := msg.get("id")) in (goal_id, term_id):
+                    responses[int(msg_id)] = msg
+                elif (updated := diagnostics_for(uri, msg)) is not None:
+                    diagnostics = updated
+            try:
+                self._send_frame(child, {"jsonrpc": "2.0", "method": "textDocument/didClose",
+                                         "params": {"textDocument": {"uri": uri}}}, exchange_deadline)
+            except OSError:
+                pass
+            return goal_id, term_id, responses
+
+        try:
+            goal_id, term_id, responses = self._resident.use(key, [binary, "--server"], env, deadline, exchange)
+        except TimeoutError:
+            return goal_failure("timeout", f"Lean LSP exceeded the {budget:.0f}s limit.",
+                                diagnostics, (line, character), int((time.monotonic() - started) * 1000))
+        except (OSError, ValueError) as exc:
+            return goal_failure("failed", str(exc), diagnostics, (line, character), int((time.monotonic() - started) * 1000))
 
         goal_res = responses.get(goal_id, {}).get("result")
         term_res = responses.get(term_id, {}).get("result")
@@ -765,8 +704,13 @@ class LeanSnippetVerifier:
             self._cache.fingerprint = self._fingerprint(binary)
         return {**value, "lean_paths": list(value["lean_paths"])}
 
-    def status(self, *, force: bool = False, non_blocking: bool = False) -> dict[str, Any]:
-        """Return toolchain availability, version, Mathlib presence and library paths (cached)."""
+    def status(self, *, force: bool = False, non_blocking: bool = False, probe: bool | None = None) -> dict[str, Any]:
+        """Return toolchain availability, version, Mathlib presence and library paths.
+
+        When ``probe=False`` (passive metadata mode), returns fresh cached status or filesystem-only
+        metadata without spawning ``lean --version`` or starting a background warm thread.
+        """
+        should_probe = True if probe is None else bool(probe)
         binary = find_lean_executable(self._executable, elan_home=self._elan_home)
         with self._lock:
             fingerprint = self._fingerprint(binary)
@@ -777,6 +721,13 @@ class LeanSnippetVerifier:
                 and cached.fingerprint == fingerprint
             ):
                 return {**cached.value, "lean_paths": list(cached.value["lean_paths"])}
+            if not should_probe and not force:
+                stale = (
+                    {**cached.value, "lean_paths": list(cached.value["lean_paths"])}
+                    if cached.value is not None and cached.value.get("binary") == (binary or "")
+                    else None
+                )
+                return stale if stale is not None else self._fast_status(binary)
             if non_blocking:
                 stale = (
                     {**cached.value, "lean_paths": list(cached.value["lean_paths"])}

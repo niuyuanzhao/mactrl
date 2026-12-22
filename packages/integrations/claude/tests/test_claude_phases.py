@@ -55,6 +55,8 @@ def machine(tmp_path, monkeypatch):
     monkeypatch.setenv("CANVAS_API_CONFIG_DIR", str(tmp_path / "canvas-store"))
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
     monkeypatch.delenv("COLAB_ACCOUNTS_FILE", raising=False)
+    monkeypatch.delenv("EXPLAIN_HOOK_KEY_FILE", raising=False)
+    monkeypatch.delenv("WORKSPACE_CACHE_DIR", raising=False)
     return SimpleNamespace(home=home, conf=conf, global_md=global_md, tmp=tmp_path,
                            profile=SimpleNamespace(services=[], machine=None))
 

@@ -78,36 +78,48 @@ class RolloutMixin:
                 return stale
             self.sleep(max(self.poll, .5))
 
+    def _handoff_retry_or_fail(
+        self,
+        key: str,
+        short: str,
+        reason: str,
+        attempts: dict[str, int],
+        *,
+        retryable: frozenset[str],
+        force: bool = False,
+        kind: str | None = None,
+    ) -> tuple[bool, dict[str, Any]]:
+        """Classify a failed bump attempt into ``(should_retry, item)``."""
+        attempts[key] = attempts.get(key, 0) + (reason not in WAITS)
+        base = {"job_id": short, "reason": reason, **({"kind": kind} if kind else {})}
+        if (reason in retryable and attempts[key] < _MAX_ATTEMPTS) or (force and reason in FORCEABLE):
+            return True, {"result": "deferred", **base}
+        return False, {"result": "failed", "job_id": short, "reason": reason}
+
     def _rollout(self, deadline: float, outcome: dict[str, Any], attempts: dict[str, int], *,
                  force: bool) -> dict[str, Any]:
         while True:
             pending: dict[str, Any] = {}
-            caller_jobs = self.caller_session_job_ids()
-            for row in self.inspect():
+            roster = self.cli.sessions()
+            caller_jobs = self.caller_session_job_ids(roster)
+            for row in self.inspect(rows_snapshot=roster):
                 short = row.get("job_id")
                 key = short or row.get("session_id")
                 if key in outcome:
                     continue
                 if short and short in caller_jobs:
                     if row["decision"] in ("eligible_for_explicit_handoff", "defer"):
-                        outcome[key] = {
-                            "result": "deferred",
-                            "job_id": short,
-                            "reason": "deferred: would kill caller",
-                            "kind": "background",
-                        }
+                        outcome[key] = {"result": "deferred", "job_id": short,
+                                        "reason": "deferred: would kill caller", "kind": "background"}
                     continue
                 if row["decision"] == "eligible_for_explicit_handoff":
                     try:
                         outcome[key] = _replaced(self.bump(short), short)
                     except SessionError as exc:
-                        reason = str(exc)
-                        attempts[key] = attempts.get(key, 0) + (reason not in WAITS)
-                        item = {"result": "deferred", "job_id": short, "reason": reason, "kind": "background"}
-                        if (reason in RETRYABLE and attempts[key] < _MAX_ATTEMPTS) or (force and reason in FORCEABLE):
-                            pending[key] = item
-                        else:
-                            outcome[key] = {"result": "failed", "job_id": short, "reason": reason}
+                        retry, item = self._handoff_retry_or_fail(
+                            key, short, str(exc), attempts, retryable=RETRYABLE, force=force, kind="background",
+                        )
+                        (pending if retry else outcome)[key] = item
                 elif row["decision"] == "defer":
                     item = {"result": "deferred", "job_id": short, "reason": row.get("reason"),
                             "kind": "background" if short else "interactive"}
@@ -121,18 +133,13 @@ class RolloutMixin:
                 if not force:
                     outcome.update(pending)
                     return outcome
-                # The wait ended: force-hand off every remaining session whose deferral is
-                # work or state inside the session; an older binary would be gated.
+                # Re-verify caller identity immediately before forced side effects.
                 caller_jobs = self.caller_session_job_ids()
                 for key, item in pending.items():
                     short = item.get("job_id")
                     if short and short in caller_jobs:
-                        outcome[key] = {
-                            "result": "deferred",
-                            "job_id": short,
-                            "reason": "deferred: would kill caller",
-                            "kind": "background",
-                        }
+                        outcome[key] = {"result": "deferred", "job_id": short,
+                                        "reason": "deferred: would kill caller", "kind": "background"}
                         continue
                     forced = self._force(item, key, attempts)
                     if forced is not None:
@@ -173,11 +180,8 @@ class RolloutMixin:
         daemon = self.cli.daemon()
         newer = self.newer_supervisor_binary(daemon)
         if newer is not None:
-            # Re-anchoring is not a version move: with the installed binary older than the
-            # running daemon every respawn would be refused as a downgrade.
             self.cli = newer
         if daemon is not None and daemon.get("pid") and self.host.responsible_pid(int(daemon["pid"])) != target:
-            # A daemon charged elsewhere would spawn new workers there; workers are kept.
             self.cli.run(["daemon", "stop", "--any", "--keep-workers"], timeout=45)
         deadline = self.clock() + max(0, wait)
         outcome: dict[str, Any] = {}
@@ -194,22 +198,16 @@ class RolloutMixin:
                 if type(pid) is not int or pid <= 0 or self.host.responsible_pid(pid) == target:
                     continue
                 if short in caller_jobs:
-                    outcome[short] = {
-                        "result": "deferred",
-                        "job_id": short,
-                        "reason": "deferred: would kill caller",
-                    }
+                    outcome[short] = {"result": "deferred", "job_id": short, "reason": "deferred: would kill caller"}
                     continue
                 try:
                     self.bump(short, reanchor_to=target)
                     outcome[short] = {"result": "reanchored", "job_id": short}
                 except SessionError as exc:
-                    reason = str(exc)
-                    attempts[short] = attempts.get(short, 0) + (reason not in WAITS)
-                    if reason in RETRYABLE | {"worker_not_on_anchor"} and attempts[short] < _MAX_ATTEMPTS:
-                        pending[short] = {"result": "deferred", "job_id": short, "reason": reason}
-                    else:
-                        outcome[short] = {"result": "failed", "job_id": short, "reason": reason}
+                    retry, item = self._handoff_retry_or_fail(
+                        short, short, str(exc), attempts, retryable=RETRYABLE | {"worker_not_on_anchor"},
+                    )
+                    (pending if retry else outcome)[short] = item
             if not pending or self.clock() >= deadline:
                 outcome.update(pending)
                 stragglers = self.charged_elsewhere(target)

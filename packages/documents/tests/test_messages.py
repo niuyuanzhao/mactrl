@@ -20,10 +20,9 @@ from mpdocuments import icloud
 from mpdocuments.bundle import DocumentsBundle
 from mpdocuments.catalog import message
 from mpdocuments.conversion import ConversionError, DocumentConverter
-from mpdocuments.figures import FigureCache
 from mpdocuments.live_ops import ExportZipStore, LiveOpError
 from mpdocuments.paste import ClipboardImagePaster, validate_paste
-from mpdocuments.preview import DocumentPreview, PreviewError
+from mpdocuments.preview import PreviewError
 from mpworkspace.app import create_workspace_app
 
 
@@ -125,18 +124,21 @@ def test_conversion_and_epub_messages_are_legacy_text(tmp_path: Path) -> None:
     with pytest.raises(ConversionError, match="^MHTML 中没有 HTML 部分$"):
         DocumentConverter(tmp_path, tmp_path / "c4").convert("p.mhtml", "mhtml_html")
 
-    docs = tmp_path / "docs"
-    docs.mkdir()
+    config = make_config(tmp_path.resolve())
+    docs = config.docs_root
     (docs / "cloud.epub").write_bytes(b"PK not really")
     with zipfile.ZipFile(docs / "empty.epub", "w") as archive:
         archive.writestr("x.txt", "no package")
-    preview = DocumentPreview(docs, tmp_path / "c5", converter=DocumentConverter(docs, tmp_path / "c5"),
-                              fetcher=icloud.ICloudFetcher(initializer=None),
-                              figure_cache=FigureCache(docs.resolve(), tmp_path / "c5"))
-    for name, text in (("cloud.epub", "此书尚未从 iCloud 下载完成，请稍后再试\n"), ("empty.epub", "EPUB 解析失败：ValueError\n")):
-        with pytest.raises(PreviewError) as error:
-            preview.file_variant(name, as_pdf=False)
-        assert (error.value.status, error.value.reason) == (415, text)
+    bundle = DocumentsBundle.from_workspace_config(config)
+    try:
+        epub = bundle.preview_converters(config)[".epub"]
+        for name, text in (("cloud.epub", "此书尚未从 iCloud 下载完成，请稍后再试\n"),
+                           ("empty.epub", "EPUB 解析失败：ValueError\n")):
+            with pytest.raises(PreviewError) as error:
+                epub(docs / name)
+            assert (error.value.status, error.value.reason) == (415, text)
+    finally:
+        bundle.close()
 
 
 def test_paste_and_export_messages_are_legacy_text(tmp_path: Path) -> None:

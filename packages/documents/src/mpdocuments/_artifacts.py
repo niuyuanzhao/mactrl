@@ -7,14 +7,16 @@ import json
 import os
 import shutil
 import stat
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import BinaryIO, Protocol
+from tempfile import TemporaryDirectory
+from typing import Any, BinaryIO, Protocol
 
-from mpcore.cache import ArtifactCache
+from mpcore.cache import ArtifactCache, ArtifactEntry
 from mpcore.fs import resolve_within_root
 from mpcore.process import ProcessResult
+from mpcore.scoped_fs import file_snapshot, open_beneath_root
 
 _MAX_PRODUCT_BYTES = 64 * 1024 * 1024
 
@@ -35,8 +37,6 @@ def _key(*parts: str | int) -> str:
     return json.dumps(parts, separators=(",", ":"))
 
 
-_DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-_LEAF_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 _SourceStamp = tuple[int, int, int, int, int]
 
 
@@ -47,28 +47,18 @@ def _regular_source(root: Path, relative: str) -> Iterator[BinaryIO]:
     parts = relative.split("/")
     if any(part in ("", ".", "..") for part in parts):
         raise ValueError("Expected a relative document path without traversal.")
-    directory = os.open(root.anchor, _DIRECTORY_FLAGS)
     try:
-        for part in (*root.parts[1:], *parts[:-1]):
-            child = os.open(part, _DIRECTORY_FLAGS, dir_fd=directory)
-            os.close(directory)
-            directory = child
-        fd = os.open(parts[-1], _LEAF_FLAGS, dir_fd=directory)
+        with open_beneath_root(root, parts) as fd:
+            with os.fdopen(os.dup(fd), "rb") as handle:
+                yield handle
     except OSError as exc:
         if exc.errno in (errno.ELOOP, errno.ENOTDIR):
             raise ValueError("Document paths must not traverse symlinks or non-directories.") from exc
         raise
-    finally:
-        os.close(directory)
-    with os.fdopen(fd, "rb") as handle:
-        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
-            raise ValueError("Document source must be a regular file.")
-        yield handle
 
 
 def _source_stamp(source: BinaryIO) -> _SourceStamp:
-    st = os.fstat(source.fileno())
-    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+    return file_snapshot(os.fstat(source.fileno()))
 
 
 def _copy_source(source: BinaryIO, output: Path) -> None:
@@ -82,6 +72,34 @@ def _require_unchanged(root: Path, relative: str, source: BinaryIO, original: _S
         if _source_stamp(source) == _source_stamp(current) == original:
             return
     raise RuntimeError("Document source changed while preparing the artifact.")
+
+
+def _stage_and_publish(
+    cache: ArtifactCache,
+    root: Path,
+    relative: str,
+    handle: BinaryIO,
+    stamp: _SourceStamp,
+    *,
+    key: str,
+    meta: dict[str, Any],
+    scratch_prefix: str,
+    input_name: str,
+    produce: Callable[[Path, str], bytes],
+) -> ArtifactEntry:
+    """Stage an unchanged copy into a scratch dir, invoke producer, recheck source, and publish."""
+    def build() -> bytes:
+        with TemporaryDirectory(prefix=scratch_prefix) as scratch:
+            directory = Path(scratch).resolve()
+            _copy_source(handle, directory / input_name)
+            _require_unchanged(root, relative, handle, stamp)
+            data = produce(directory, input_name)
+            _require_unchanged(root, relative, handle, stamp)
+            return data
+
+    entry = cache.publish(key, build, meta=meta)
+    _require_unchanged(root, relative, handle, stamp)
+    return entry
 
 
 def _check_result(result: ProcessResult, operation: str) -> None:

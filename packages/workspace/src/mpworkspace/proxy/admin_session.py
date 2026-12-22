@@ -91,11 +91,6 @@ class WebAdminSession:
         self._token = ""
         self._lock: asyncio.Lock | None = None
 
-    def describe_credentials(self) -> str:
-        """Name the configured credential references (never their values) for operator messages."""
-        names = [ref.name for ref in (self._username_ref, self._password_ref) if ref is not None]
-        return ", ".join(names) if names else "none configured"
-
     def _read_credentials(self) -> tuple[str, str] | None:
         if self._password_ref is None:
             return None

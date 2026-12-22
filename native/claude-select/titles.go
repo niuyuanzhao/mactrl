@@ -255,19 +255,6 @@ func anyToString(v any) string {
 	}
 }
 
-func jsonStringField(line []byte, key string) (string, bool) {
-	var record map[string]any
-	if err := json.Unmarshal(line, &record); err != nil || record == nil {
-		return "", false
-	}
-	raw, ok := record[key]
-	if !ok {
-		return "", false
-	}
-	s, ok := raw.(string)
-	return s, ok
-}
-
 // tailTitlePair tail-reads a transcript in doubling blocks for (effective title, isCustom).
 // The newest non-empty customTitle wins; a cleared customTitle ("") falls back to the newest aiTitle.
 func tailTitlePair(path string) (string, bool) {
@@ -329,20 +316,24 @@ func tailTitlePair(path string) (string, bool) {
 		aiAtFront := false
 		for idx := len(candidates) - 1; idx >= 0; idx-- {
 			line := candidates[idx]
-			if !hasCT && bytes.Contains(line, ctNeedle) {
-				if custom, ok := jsonStringField(line, "customTitle"); ok {
-					hasCT = true
-					lastCT = strings.TrimSpace(custom)
-				}
+			readCustom := !hasCT && bytes.Contains(line, ctNeedle)
+			readAI := !hasAI && bytes.Contains(line, aiNeedle)
+			if !readCustom && !readAI {
+				continue
 			}
-			if !hasAI && bytes.Contains(line, aiNeedle) {
-				if generated, ok := jsonStringField(line, "aiTitle"); ok {
-					trimmed := strings.TrimSpace(generated)
-					if trimmed != "" {
-						hasAI = true
-						lastAI = trimmed
-						aiAtFront = idx == 0 && start > 0
-					}
+			var record map[string]any
+			if json.Unmarshal(line, &record) != nil {
+				continue
+			}
+			if custom, ok := record["customTitle"].(string); readCustom && ok {
+				hasCT = true
+				lastCT = strings.TrimSpace(custom)
+			}
+			if generated, _ := record["aiTitle"].(string); readAI {
+				if generated = strings.TrimSpace(generated); generated != "" {
+					hasAI = true
+					lastAI = generated
+					aiAtFront = idx == 0 && start > 0
 				}
 			}
 			if hasCT && lastCT != "" {

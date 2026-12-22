@@ -33,26 +33,27 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 from .config import (
     CandidateSpec, GatewayConfigLoader, RouteTable, client_effort_from_body, client_effort_raw,
-    bool_setting, EFFORT_DIRECT_VOCAB, resolve_effort, safe_name, species_of, suffix_of, CPA_EFFORT_LEVELS,
+    _env_number, bool_setting, EFFORT_DIRECT_VOCAB, resolve_effort, safe_name, species_of, suffix_of, CPA_EFFORT_LEVELS,
 )
 from .context import (
     CompactionLedger, ContextProbe, HotDocument, client_window, context_budget, effective_compaction,
     over_client_window, tokenizer_family, too_long_message, validate_compaction,
 )
 from .client_gate import ClientBaseline
-from .executor import AnthropicEvent, CandidateFailure, CandidateStream, GatewayExecutor, MessageAggregator, \
+from .executor import AnthropicEvent, CandidateFailure, CandidateStream, GatewayExecutor, MessageAggregator, UpstreamResponse, \
     UpstreamTransport
-from .failures import UpstreamFailure, as_bridge_failure, classify_transport_error, coerce, from_event, from_http, local
+from .failures import UpstreamFailure, as_bridge_failure, classify_transport_error, coerce, from_http, local
 from .health import HealthStore
 from .dialects import AnthropicToChatStream, AnthropicToResponsesStream
 from .provenance import FallbackMarkers, ThinkingOrigin
 from .recovery import AttemptResult, CompactionRecovery, _compaction_directive_index, safe_cuts
-from .streams import SourceGate, _Peek, _settle, estimate_tokens, peek_until_commit
+from .streams import SourceGate, _Peek, _RawFold, _RawSource, estimate_tokens, peek_until_commit
 from .providers import ProviderRequest, request_url
 from .responses import GuardedStream, RouteOutcome, anthropic_sse, error_sse, exhausted_outcome, failure_details, \
     failure_log, fatal_outcome
@@ -94,28 +95,6 @@ _SOURCE_QUEUE_DEFAULTS = {"aistudio": 300.0, "gemini-web": 300.0}
 # These cool the candidate for the told Retry-After, else this many seconds (the bridge's own
 # account cooldown), instead of climbing the hard exponential ladder.
 _BRIDGE_FAILURE_COOLDOWN_DEFAULTS = {"gemini-web": 120.0}
-
-
-def _env_int(environ: Mapping[str, str], keys: tuple[str, ...], default: int) -> int:
-    for key in keys:
-        raw = environ.get(key)
-        if raw is not None and str(raw).strip():
-            try:
-                return int(str(raw).strip())
-            except ValueError:
-                pass
-    return default
-
-
-def _env_float(environ: Mapping[str, str], keys: tuple[str, ...], default: float) -> float:
-    for key in keys:
-        raw = environ.get(key)
-        if raw is not None and str(raw).strip():
-            try:
-                return float(str(raw).strip())
-            except ValueError:
-                pass
-    return default
 
 
 def _env_bool(environ: Mapping[str, str], keys: tuple[str, ...], default: bool) -> bool:
@@ -179,34 +158,34 @@ class RouteSettings:
             prefix = channel.upper().replace("-", "_")
             prefixes = (f"MPGATEWAY_{prefix}", "UNICLAUDE_AISTUDIO") if channel == "aistudio" else (f"MPGATEWAY_{prefix}",)
             source_limits[channel] = (
-                max(0, _env_int(env, tuple(f"{key}_MAX_INFLIGHT" for key in prefixes), default_cap)),
-                max(0.0, _env_float(env, tuple(f"{key}_FIRST_CONTENT_SECONDS" for key in prefixes), default_seconds)),
+                max(0, _env_number(env, tuple(f"{key}_MAX_INFLIGHT" for key in prefixes), default_cap)),
+                max(0.0, _env_number(env, tuple(f"{key}_FIRST_CONTENT_SECONDS" for key in prefixes), default_seconds)),
             )
         aistudio_cap, aistudio_seconds = source_limits.pop("aistudio")
         source_rates = {
-            channel: max(0, _env_int(env, (f"MPGATEWAY_{channel.upper().replace('-', '_')}_MAX_PER_MINUTE",),
+            channel: max(0, _env_number(env, (f"MPGATEWAY_{channel.upper().replace('-', '_')}_MAX_PER_MINUTE",),
                                      _SOURCE_RATE_DEFAULTS.get(channel, 0)))
             for channel in _SOURCE_GATE_DEFAULTS
         }
         source_queues = {
-            channel: max(0.0, _env_float(env, (f"MPGATEWAY_{channel.upper().replace('-', '_')}_QUEUE_SECONDS",),
+            channel: max(0.0, _env_number(env, (f"MPGATEWAY_{channel.upper().replace('-', '_')}_QUEUE_SECONDS",),
                                          _SOURCE_QUEUE_DEFAULTS.get(channel, 0.0)))
             for channel in _SOURCE_GATE_DEFAULTS
         }
         bridge_cooldowns = {
-            channel: max(1.0, _env_float(
+            channel: max(1.0, _env_number(
                 env, (f"MPGATEWAY_{channel.upper().replace('-', '_')}_FAILURE_COOLDOWN_SECONDS",), default))
             for channel, default in _BRIDGE_FAILURE_COOLDOWN_DEFAULTS.items()
         }
         return cls(
-            max_attempts=max(1, _env_int(env, ("MPGATEWAY_ROUTE_MAX_ATTEMPTS", "UNICLAUDE_ROUTE_MAX_ATTEMPTS"), 20)),
-            transient_retries=max(0, min(3, _env_int(
+            max_attempts=max(1, _env_number(env, ("MPGATEWAY_ROUTE_MAX_ATTEMPTS", "UNICLAUDE_ROUTE_MAX_ATTEMPTS"), 20)),
+            transient_retries=max(0, min(3, _env_number(
                 env, ("MPGATEWAY_ROUTE_TRANSIENT_RETRIES", "UNICLAUDE_ROUTE_TRANSIENT_RETRIES"), 1))),
-            retry_backoff_s=max(0.0, _env_float(
+            retry_backoff_s=max(0.0, _env_number(
                 env, ("MPGATEWAY_ROUTE_RETRY_BACKOFF_S", "UNICLAUDE_ROUTE_RETRY_BACKOFF_S"), 1.5)),
-            live_peek_seconds=max(0.0, _env_float(
+            live_peek_seconds=max(0.0, _env_number(
                 env, ("MPGATEWAY_ROUTE_LIVE_PEEK_SECONDS", "UNICLAUDE_ROUTE_LIVE_PEEK_SECONDS"), 20.0)),
-            live_peek_bytes=max(1024, _env_int(
+            live_peek_bytes=max(1024, _env_number(
                 env, ("MPGATEWAY_ROUTE_LIVE_PEEK_BYTES", "UNICLAUDE_ROUTE_LIVE_PEEK_BYTES"), 64 * 1024)),
             aistudio_max_inflight=aistudio_cap,
             aistudio_first_content_seconds=aistudio_seconds,
@@ -214,7 +193,7 @@ class RouteSettings:
             source_rate_overrides=source_rates,
             source_queue_overrides=source_queues,
             bridge_failure_cooldowns=bridge_cooldowns,
-            agy_content_block_seconds=max(0, _env_int(
+            agy_content_block_seconds=max(0, _env_number(
                 env, ("MPGATEWAY_AGY_CONTENT_BLOCK_SECONDS", "UNICLAUDE_AGY_CONTENT_BLOCK_SECONDS"), 3600)),
             fabricated_turn_guard=_env_bool(
                 env, ("MPGATEWAY_FABRICATED_TURN_GUARD", "UNICLAUDE_FABRICATED_TURN_GUARD"), True),
@@ -222,16 +201,16 @@ class RouteSettings:
                 env, ("MPGATEWAY_EFFORT_ROUTING", "UNICLAUDE_EFFORT_ROUTING"), True),
             agy_fail_closed=_env_bool(
                 env, ("MPGATEWAY_AGY_FAIL_CLOSED", "UNICLAUDE_AGY_FAIL_CLOSED", "AGY_FAIL_CLOSED"), True),
-            automode_retries=max(0, min(3, _env_int(env, ("MPGATEWAY_AUTO_MODE_RETRIES", "AUTO_MODE_RETRIES"), 1))),
-            automode_share_divisor_cap=max(1, _env_int(
+            automode_retries=max(0, min(3, _env_number(env, ("MPGATEWAY_AUTO_MODE_RETRIES", "AUTO_MODE_RETRIES"), 1))),
+            automode_share_divisor_cap=max(1, _env_number(
                 env, ("MPGATEWAY_AUTO_MODE_SHARE_DIVISOR_CAP", "AUTO_MODE_SHARE_DIVISOR_CAP"), 3)),
-            automode_timeout_s=max(1.0, _env_float(
+            automode_timeout_s=max(1.0, _env_number(
                 env, ("MPGATEWAY_AUTO_MODE_LLM_TIMEOUT", "MPGATEWAY_AUTOMODE_TIMEOUT_S", "AUTO_MODE_LLM_TIMEOUT"), 90.0)),
             live_streaming=_env_bool(
                 env, ("MPGATEWAY_ROUTE_LIVE_STREAMING", "UNICLAUDE_ROUTE_LIVE_STREAMING"), True),
             perf_enabled=_env_bool(
                 env, ("MPGATEWAY_PERF_ENABLED", "UNICLAUDE_PERF_ENABLED"), True),
-            classifier_default_budget_tokens=max(0, _env_int(
+            classifier_default_budget_tokens=max(0, _env_number(
                 env, ("MPGATEWAY_CLASSIFIER_DEFAULT_BUDGET_TOKENS", "OFFLOAD_CLASSIFIER_DEFAULT_BUDGET_TOKENS"),
                 500_000)),
         )
@@ -655,14 +634,9 @@ class RouteRunner:
             body, _ = self.thinking.without_unframed(body)
         binding = None
         if self.plugins is not None:
-            prep_harness = getattr(self.plugins, "prepare_candidate_with_harness", None)
-            if callable(prep_harness):
-                body, binding = prep_harness(candidate, body, route_name=route_name,
-                                             is_search_dialog=search_kind is not None,
-                                             internal_classifier=request.internal_classifier,
-                                             **({"native_search": True} if native_search else {}))
-            else:
-                body = self.plugins.prepare_candidate_payload(candidate, body)
+            body, binding = self.plugins.prepare_candidate_payload(
+                candidate, body, route_name=route_name, is_search_dialog=search_kind is not None,
+                internal_classifier=request.internal_classifier, native_search=native_search)
         if self._is_agy(candidate) and getattr(self.plugins, "harness", None) is None:
             try:
                 from mpgateway_harness.identity import prepend_antigravity_identity_if_missing
@@ -684,7 +658,7 @@ class RouteRunner:
             body, _ = self.thinking.for_signed_source(body, candidate.channel)
         if candidate.uses_antigravity_gemini and not takeover:
             compiler = self._agy_compiler()
-            live_preamble = getattr(compiler, "live_system_message_preamble", None)
+            live_preamble = getattr(compiler, "antigravity_system_message_preamble", None)
             body, demoted, dropped = demote_mid_system_for_chat(
                 body, antigravity_format=True,
                 preamble=live_preamble(self._agy_doc()) if callable(live_preamble) else None)
@@ -786,7 +760,8 @@ class RouteRunner:
     async def _images_to_text(self, state: _RunState, body: dict[str, Any]) -> tuple[dict[str, Any] | None,
                                                                                      UpstreamFailure | None]:
         table = state.table
-        candidate_key = table.vision_candidate()
+        model = table.vision.get("preprocess_model")
+        candidate_key = safe_name(str(model)) if model else None
         if not candidate_key:
             return None, local("vision_preprocess_failed", phase="preprocess",
                                message="vision.preprocess_model is not configured")
@@ -817,7 +792,7 @@ class RouteRunner:
                 if harness is not None:
                     request_body = harness.ensure_bare_identity(request_body, candidate=spec)
                 else:
-                    request_body = self.plugins.prepare_candidate_payload(spec, request_body)
+                    request_body, _ = self.plugins.prepare_candidate_payload(spec, request_body)
             if self._is_agy(spec):
                 try:
                     from mpgateway_harness.identity import prepend_antigravity_identity_if_missing
@@ -885,28 +860,47 @@ class RouteRunner:
         else:
             self._audit_agy(candidate, req.body, binding=binding, original=original)
         self._require_open_channel(candidate)
-        timeout: float | None = None
-        if content_deadline is not None:
-            remaining = content_deadline - asyncio.get_running_loop().time()
-            if remaining <= 0:
-                raise CandidateFailure(local("queue_timeout", phase="pre_stream",
-                                             message="queue_timeout waiting for headers"))
-            timeout = remaining
+        stream = await self.executor.dispatch(req, self.transport, scope=(route_name, candidate),
+                                              deadline=content_deadline, error_policy="translated")
+        assert isinstance(stream, CandidateStream)
+        return stream
+
+    async def _open_and_peek(self, candidate: CandidateSpec, body: dict[str, Any], headers: dict[str, str], *,
+                             route_name: str, content_deadline: float | None,
+                             render: Callable[[_Peek[AnthropicEvent]], RouteOutcome], binding: Any = None,
+                             original: Mapping[str, Any] | None = None, require_text: bool = False,
+                             hold_refusal: Callable[[dict[str, Any], UpstreamFailure], None] | None = None,
+                             ) -> RouteOutcome | None:
+        stream = await self._open(candidate, body, headers, route_name=route_name, binding=binding,
+                                  original=original, content_deadline=content_deadline)
+        peek = await peek_until_commit(stream, peek_seconds=self.settings.live_peek_seconds,
+                                       peek_bytes=self.settings.live_peek_bytes, content_deadline=content_deadline,
+                                       detect_refusal=hold_refusal is not None, require_text=require_text)
+        if peek.failure is not None:
+            if hold_refusal is not None and peek.failure.local_code == REASONING_REFUSAL_CODE:
+                aggregator = MessageAggregator(model=candidate.model)
+                for event in peek.prefix:
+                    aggregator.feed(event)
+                hold_refusal(aggregator.result(), peek.failure)
+                return None
+            raise CandidateFailure(peek.failure)
         try:
-            if timeout is not None:
-                return await asyncio.wait_for(
-                    self.executor.open(candidate, req, self.transport, route_name=route_name, timeout=timeout),
-                    timeout=timeout,
-                )
-            return await self.executor.open(candidate, req, self.transport, route_name=route_name)
-        except (TimeoutError, asyncio.TimeoutError):
-            raise CandidateFailure(local("queue_timeout", phase="pre_stream",
-                                         message="queue_timeout waiting for headers")) from None
-        except CandidateFailure as exc:
-            if content_deadline is not None and exc.failure.local_code in ("idle_timeout", "connect_timeout", "pool_timeout"):
-                raise CandidateFailure(local("queue_timeout", phase="pre_stream",
-                                             message="queue_timeout waiting for headers")) from None
+            return render(peek)
+        except BaseException:
+            await peek._close()
             raise
+
+    @staticmethod
+    def _timings(headers_at: float) -> dict[str, Any]:
+        return dict(headers_at=headers_at, first_content_at=None, first_text_at=None,
+                    last_content_at=None, terminal_at=None)
+
+    @staticmethod
+    def _observed(timings: Mapping[str, Any] | None) -> dict[str, Any]:
+        t = timings or {}
+        return dict(headers_at=t.get("headers_at"), first_content=t.get("first_content_at"),
+                    first_text=t.get("first_text_at"), last_content=t.get("last_content_at"),
+                    terminal_at=t.get("terminal_at"))
 
     @staticmethod
     def _note_event_timing(event: AnthropicEvent, timings: dict[str, Any]) -> None:
@@ -931,36 +925,18 @@ class RouteRunner:
         stream = await self._open(candidate, body, headers, route_name=route_name, binding=binding,
                                   original=original, content_deadline=content_deadline, force_stream=force_stream)
         aggregator = MessageAggregator(model=candidate.model)
-        timings: dict[str, Any] = {
-            "headers_at": stream.headers_at,
-            "first_content_at": None,
-            "first_text_at": None,
-            "last_content_at": None,
-            "terminal_at": None,
-            "upstream_stream": stream.upstream_stream,
-            "safeguard_updates": aggregator.safeguard_updates,
-        }
+        timings = self._timings(stream.headers_at)
+        timings.update(upstream_stream=stream.upstream_stream, safeguard_updates=aggregator.safeguard_updates)
+        peek = (_Peek(stream) if content_deadline is None else await peek_until_commit(
+            stream, peek_seconds=0, peek_bytes=self.settings.live_peek_bytes, content_deadline=content_deadline))
+        if peek.failure is not None:
+            raise CandidateFailure(peek.failure)
         try:
-            if content_deadline is not None:
-                peek = await peek_until_commit(stream, peek_seconds=0, peek_bytes=self.settings.live_peek_bytes,
-                                               content_deadline=content_deadline)
-                if peek.failure is not None:
-                    raise CandidateFailure(peek.failure)
-                for event in peek.prefix:
-                    self._note_event_timing(event, timings)
-                    aggregator.feed(event)
-                if peek.pending is not None:
-                    try:
-                        event = await peek.pending
-                        self._note_event_timing(event, timings)
-                        aggregator.feed(event)
-                    except StopAsyncIteration:
-                        pass
-            async for event in stream:
+            async for event in peek._items():
                 self._note_event_timing(event, timings)
                 aggregator.feed(event)
         finally:
-            await stream.aclose()
+            await peek._close()
         if not aggregator.terminal:
             raise CandidateFailure(local("stream_closed_before_terminal_event", phase="stream"))
         return aggregator.result(), timings
@@ -1041,19 +1017,13 @@ class RouteRunner:
             raise CandidateFailure(local("invalid_response_envelope", phase="aggregate",
                                          message=f"parse failed: {type(exc).__name__}: {exc}")) from None
 
-    async def _send_json(self, candidate: CandidateSpec, req: Any, *, route_name: str,
-                         timeout: float | None = None) -> dict[str, Any]:
+    async def _send_json(self, candidate: CandidateSpec, req: ProviderRequest, *, route_name: str,
+                         deadline: float | None = None) -> dict[str, Any]:
         self._audit_agy(candidate, req.body)
         self._require_open_channel(candidate)
-        bind = getattr(self.transport, "candidate_scope", None)
-        try:
-            if bind is not None:
-                with bind(route_name, candidate):
-                    response = await self.transport.send_json(req, timeout)
-            else:
-                response = await self.transport.send_json(req, timeout)
-        except Exception as exc:
-            raise CandidateFailure(classify_transport_error(exc)) from None
+        response = await self.executor.dispatch(req, self.transport, scope=(route_name, candidate),
+                                                deadline=deadline, error_policy="json")
+        assert isinstance(response, UpstreamResponse)
         failure = from_http(response.status_code, response.body, response.headers)
         if failure is not None:
             raise CandidateFailure(failure)
@@ -1247,7 +1217,7 @@ class RouteRunner:
         record = self._success_record(state, candidate, message, live=False, effort_meta=effort_meta)
         if refusal:
             record["metadata"]["claude_reasoning_refusal"] = True
-        t = timings or {}
+        observed = self._observed(timings)
         if self.settings.fabricated_turn_guard:
             message, cut = strip_fabricated_turn(message)
             if cut:
@@ -1258,19 +1228,15 @@ class RouteRunner:
                     self._log_error(state, outcome, "review_stream_cut")
                     self._emit_perf(state, kind="request", status="error", candidate=candidate,
                                     http_status=outcome.status, started=state.started,
-                                    headers_at=t.get("headers_at"), first_content=t.get("first_content_at"),
-                                    first_text=t.get("first_text_at"), last_content=t.get("last_content_at"),
-                                    terminal_at=t.get("terminal_at"), mode=mode,
-                                    transport=self._transport_label(candidate), upstream_stream=upstream_stream)
+                                    mode=mode, transport=self._transport_label(candidate),
+                                    upstream_stream=upstream_stream, **observed)
                     return outcome
                 record["metadata"]["fabricated_turn_cut"] = cut
         self._dispatch_log(state, record)
         self._emit_perf(state, kind="request", status="success", candidate=candidate, http_status=200,
                         started=state.started, usage=message.get("usage"),
-                        headers_at=t.get("headers_at"), first_content=t.get("first_content_at"),
-                        first_text=t.get("first_text_at"), last_content=t.get("last_content_at"),
-                        terminal_at=t.get("terminal_at"), mode=mode,
-                        transport=self._transport_label(candidate), upstream_stream=upstream_stream)
+                        mode=mode, transport=self._transport_label(candidate),
+                        upstream_stream=upstream_stream, **observed)
         if request.stream and request.path == "/v1/messages":
             return RouteOutcome(status=200, body=message,
                                 sse=anthropic_sse(message, safeguard_updates=safeguard_updates))
@@ -1348,15 +1314,14 @@ class RouteRunner:
             out.append(frame)
         return out
 
-    def _live_outcome(self, state: _RunState, stream: CandidateStream, peek: _Peek, candidate: CandidateSpec, *,
+    def _live_outcome(self, state: _RunState, peek: _Peek[AnthropicEvent], candidate: CandidateSpec, *,
                       session: str | None, effort_meta: Mapping[str, Any], single_turn: bool,
                       release: Callable[[], None], binding: Any = None,
                       subscription_review: bool = False, needs_safeguard: bool = False,
                       attempt_started: float | None = None, attempt_no: int | None = None) -> RouteOutcome:
-        runner = self
         request = state.request
-        synth_fn = (getattr(runner.plugins, "synthesize_safeguard_results", None)
-                    if needs_safeguard and runner.plugins is not None else None)
+        synth_fn = (getattr(self.plugins, "synthesize_safeguard_results", None)
+                    if needs_safeguard and self.plugins is not None else None)
         hold_terminal = callable(synth_fn)
         if self.plugins is not None:
             try:
@@ -1375,17 +1340,15 @@ class RouteRunner:
         )
         aggregator = MessageAggregator(model=candidate.model)
         started_leg = attempt_started if attempt_started is not None else state.started
-        timings: dict[str, Any] = {
-            "headers_at": stream.headers_at,
-            "first_content_at": None,
-            "first_text_at": None,
-            "last_content_at": None,
-            "terminal_at": None,
-        }
+        stream = peek.source
+        timings = self._timings(stream.headers_at)
         self._settle_deferred(state, candidate.id)
+        settle = partial(self._settle, state, candidate, started_leg=started_leg, attempt_no=attempt_no,
+                         timings=timings, upstream_stream=stream.upstream_stream)
+        finalize = getattr(self.plugins, "finalize_stream_filter", None)
 
         def emit_event(ev: AnthropicEvent) -> list[bytes]:
-            runner._note_event_timing(ev, timings)
+            self._note_event_timing(ev, timings)
             aggregator.feed(ev)
             return list(event_filter.feed(ev.name, ev.data, ev.frame))
 
@@ -1397,7 +1360,7 @@ class RouteRunner:
                 raise CandidateFailure(local("invalid_response_envelope", phase="stream", streamed_content=True))
             out: list[bytes] = []
             for frame in filtered:
-                parsed = runner._parse_frame_event(frame)
+                parsed = self._parse_frame_event(frame)
                 if parsed is not None:
                     out.extend(emit_event(parsed))
                 elif not event_filter.finished:
@@ -1415,7 +1378,7 @@ class RouteRunner:
                 return []
             out: list[bytes] = []
             for frame in tail:
-                parsed = runner._parse_frame_event(frame)
+                parsed = self._parse_frame_event(frame)
                 if parsed is not None:
                     if parsed.name != "error":
                         out.extend(emit_event(parsed))
@@ -1423,118 +1386,70 @@ class RouteRunner:
                     out.append(frame)
             return out
 
+        def cancelled() -> None:
+            if callable(finalize) and tool_filter is not None:
+                finalize(tool_filter, commit=False, reason="client_cancelled")
+            settle()
+
         async def relay() -> AsyncIterator[bytes]:
             failure: UpstreamFailure | None = None
-            committed_tool_filter = False
-            finished_tool_filter = False
-            cancelled = False
+            committed_tool_filter = finished_tool_filter = False
             pending_terminal: list[bytes] = []
 
             def maybe_hold(frame: bytes) -> bytes | None:
-                if hold_terminal and runner._is_terminal_sse_frame(frame):
+                if hold_terminal and self._is_terminal_sse_frame(frame):
                     pending_terminal.append(frame)
                     return None
                 return frame
 
-            try:
-                for event in peek.prefix:
-                    for frame in frames_for(event):
-                        out_frame = maybe_hold(frame)
-                        if out_frame is not None:
-                            yield out_frame
-                            if tool_filter is not None and not committed_tool_filter:
-                                tool_filter.commit()
-                                committed_tool_filter = True
-                    if event_filter.finished:
-                        break
-                if peek.pending is not None and not event_filter.finished:
-                    try:
-                        event = await peek.pending
-                    except StopAsyncIteration:
-                        event = None
-                    if event is not None:
-                        for frame in frames_for(event):
-                            out_frame = maybe_hold(frame)
-                            if out_frame is not None:
-                                yield out_frame
-                                if tool_filter is not None and not committed_tool_filter:
-                                    tool_filter.commit()
-                                    committed_tool_filter = True
-                if not peek.complete:
-                    while not event_filter.finished:
-                        try:
-                            event = await stream.__anext__()
-                        except StopAsyncIteration:
-                            break
-                        for frame in frames_for(event):
-                            out_frame = maybe_hold(frame)
-                            if out_frame is not None:
-                                yield out_frame
-                                if tool_filter is not None and not committed_tool_filter:
-                                    tool_filter.commit()
-                                    committed_tool_filter = True
-                if not aggregator.terminal and not event_filter.finished:
-                    failure = local("stream_closed_before_terminal_event", phase="stream", streamed_content=True)
-                elif tool_filter is not None and not event_filter.finished:
-                    finished_tool_filter = True
-                    for frame in flush_tool_filter_closures(commit=True):
-                        out_frame = maybe_hold(frame)
-                        if out_frame is not None:
-                            yield out_frame
-            except asyncio.CancelledError:
-                cancelled = True
-                finalize = getattr(runner.plugins, "finalize_stream_filter", None)
-                if callable(finalize) and tool_filter is not None:
-                    finalize(tool_filter, commit=False, reason="client_cancelled")
-                runner._finish_live_cancelled(state, candidate, started_leg=started_leg, attempt_no=attempt_no,
-                                              timings=timings, upstream_stream=stream.upstream_stream)
-                raise
-            except CandidateFailure as exc:
-                failure = exc.failure.at("stream", streamed_content=True)
-            finally:
-                if peek.pending is not None and not peek.pending.done():
-                    await _settle(peek.pending)
+            async with guarded.upstream():
                 try:
-                    await stream.aclose()
-                finally:
-                    release()
-            if cancelled:
-                return
-            finalize = getattr(runner.plugins, "finalize_stream_filter", None)
+                    async for event in peek._items():
+                        for frame in frames_for(event):
+                            if (out := maybe_hold(frame)) is not None:
+                                yield out
+                                if tool_filter is not None and not committed_tool_filter:
+                                    tool_filter.commit()
+                                    committed_tool_filter = True
+                        if event_filter.finished:
+                            break
+                    if not aggregator.terminal and not event_filter.finished:
+                        failure = local("stream_closed_before_terminal_event", phase="stream", streamed_content=True)
+                    elif tool_filter is not None and not event_filter.finished:
+                        finished_tool_filter = True
+                        for frame in flush_tool_filter_closures(commit=True):
+                            if (out := maybe_hold(frame)) is not None:
+                                yield out
+                except CandidateFailure as exc:
+                    failure = exc.failure.at("stream", streamed_content=True)
             if event_filter.cut is not None:
                 if subscription_review or (hold_terminal and event_filter._seen_tool):
                     if callable(finalize) and tool_filter is not None:
                         finalize(tool_filter, commit=False, reason="review_stream_cut")
                     reason = local("review_stream_cut", status=200, phase="stream", streamed_content=True,
                                    message="Upstream stream was cut before review completed")
-                    runner._finish_live_failure(state, candidate, reason, started_leg=started_leg,
-                                                attempt_no=attempt_no, timings=timings,
-                                                upstream_stream=stream.upstream_stream)
+                    settle(failure=reason)
                     for frame in error_sse(reason.public(), request.path):
                         yield frame
                     return
                 if hold_terminal and pending_terminal:
                     empty_sg = [{"type": "dangerous_tool_use", "status": {"type": "available", "tool_uses": {}}}]
-                    for frame in runner._inject_safeguard_into_terminal_frames(pending_terminal, empty_sg):
+                    for frame in self._inject_safeguard_into_terminal_frames(pending_terminal, empty_sg):
                         yield frame
                 if callable(finalize) and tool_filter is not None:
                     finalize(tool_filter, commit=bool(event_filter._seen_tool), reason="fab_cut")
                 message = aggregator.result()
-                runner._finish_live_success(state, candidate, message, session=session, effort_meta=effort_meta,
-                                            cut=event_filter.cut, started_leg=started_leg, attempt_no=attempt_no,
-                                            timings=timings, upstream_stream=stream.upstream_stream)
+                settle(message=message, session=session, effort_meta=effort_meta, cut=event_filter.cut)
                 return
             if failure is not None:
                 if tool_filter is not None and not finished_tool_filter:
                     finished_tool_filter = True
                     for frame in flush_tool_filter_closures(commit=False):
-                        if not (hold_terminal and runner._is_terminal_sse_frame(frame)):
+                        if not (hold_terminal and self._is_terminal_sse_frame(frame)):
                             yield frame
                 if callable(finalize) and tool_filter is not None:
                     finalize(tool_filter, commit=False, reason="stream_error")
-                runner._finish_live_failure(state, candidate, failure, started_leg=started_leg,
-                                            attempt_no=attempt_no, timings=timings,
-                                            upstream_stream=stream.upstream_stream)
+                settle(failure=failure)
                 for frame in error_sse(failure.public(), request.path):
                     yield frame
                 return
@@ -1551,139 +1466,67 @@ class RouteRunner:
                         request_payload=request.payload, response_message=message,
                         headers=request.headers, candidate_channel=candidate.channel, reason_tag=reason_tag,
                     )
-                    for frame in runner._inject_safeguard_into_terminal_frames(pending_terminal, synthesized):
+                    for frame in self._inject_safeguard_into_terminal_frames(pending_terminal, synthesized):
                         yield frame
-            runner._finish_live_success(state, candidate, message, session=session, effort_meta=effort_meta,
-                                        cut=None, started_leg=started_leg, attempt_no=attempt_no,
-                                        timings=timings, upstream_stream=stream.upstream_stream)
+            settle(message=message, session=session, effort_meta=effort_meta)
 
-        async def abandon() -> None:
-            finalize = getattr(runner.plugins, "finalize_stream_filter", None)
-            if callable(finalize) and tool_filter is not None:
-                finalize(tool_filter, commit=False, reason="client_cancelled")
-            runner._finish_live_cancelled(state, candidate, started_leg=started_leg, attempt_no=attempt_no,
-                                          timings=timings, upstream_stream=stream.upstream_stream)
-            try:
-                if peek.pending is not None and not peek.pending.done():
-                    await _settle(peek.pending)
-                await stream.aclose()
-            finally:
-                release()
+        guarded = GuardedStream(relay(), peek._close, release, cancelled)
+        return RouteOutcome(status=200, stream=guarded)
 
-        return RouteOutcome(status=200, stream=GuardedStream(relay(), abandon), headers={})
-
-    def _finish_live_success(self, state: _RunState, candidate: CandidateSpec, message: dict[str, Any], *,
-                             session: str | None, effort_meta: Mapping[str, Any], cut: dict[str, Any] | None,
-                             started_leg: float | None = None, attempt_no: int | None = None,
-                             timings: Mapping[str, Any] | None = None, upstream_stream: bool = True,
-                             mode: str = "live") -> None:
-        self.health.mark_success(candidate.id)
-        self._remember(message, candidate)
-        if message.get("stop_reason") != "refusal":
-            self._ledger_success(state, message.get("usage") or {}, candidate, session)
-        t = timings or {}
+    def _settle(self, state: _RunState, candidate: CandidateSpec, *,
+                message: Mapping[str, Any] | None = None, failure: UpstreamFailure | None = None,
+                session: str | None = None, effort_meta: Mapping[str, Any] | None = None,
+                cut: Mapping[str, Any] | None = None, started_leg: float | None = None,
+                attempt_no: int | None = None, timings: Mapping[str, Any] | None = None,
+                upstream_stream: bool = True, mode: str = "live", transport: str | None = None,
+                precommit: bool = False, shaped: Mapping[str, Any] | None = None) -> None:
         leg_start = started_leg if started_leg is not None else state.started
-        perf_status = "partial" if cut else "success"
-        transport_lbl = self._transport_label(candidate)
-        self._emit_perf(state, kind="attempt", status=perf_status, candidate=candidate, http_status=200,
-                        started=leg_start, usage=message.get("usage"),
-                        headers_at=t.get("headers_at"), first_content=t.get("first_content_at"),
-                        first_text=t.get("first_text_at"), last_content=t.get("last_content_at"),
-                        terminal_at=t.get("terminal_at"), mode=mode, transport=transport_lbl,
-                        attempt_no=attempt_no or state.slots_used, upstream_stream=upstream_stream)
-        record = self._success_record(state, candidate, message, live=True, effort_meta=effort_meta)
-        if cut:
-            record["metadata"]["fabricated_turn_cut"] = cut
+        observed = self._observed(timings)
+        perf = dict(candidate=candidate, http_status=499 if precommit else 200, mode=mode,
+                    transport=transport if transport is not None else self._transport_label(candidate),
+                    upstream_stream=upstream_stream, **observed)
+        if message is not None:
+            attempt_status = request_status = "partial" if cut else "success"
+            perf["usage"] = message.get("usage")
+            self.health.mark_success(candidate.id)
+            self._remember(message, candidate)
+            if message.get("stop_reason") != "refusal":
+                self._ledger_success(state, message.get("usage") or {}, candidate, session)
+        elif failure is not None:
+            attempt_status, request_status = "error", "partial"
+            if failure.cools_down:
+                self._mark_failure(candidate, failure)
+        else:
+            attempt_status = request_status = "cancelled"
+        self._emit_perf(state, kind="attempt", status=attempt_status, started=leg_start,
+                        attempt_no=attempt_no or state.slots_used, **perf)
+        if precommit:
+            self._emit_perf(state, kind="request", status=request_status, started=state.started, **perf)
+        if message is not None:
+            record = self._success_record(state, candidate, message, live=True, effort_meta=effort_meta)
+            if cut:
+                record["metadata"]["fabricated_turn_cut"] = cut
+        else:
+            upstream_id = candidate.upstream or candidate.model
+            record = self._log_record(state)
+            record.update(status=attempt_status, stream=state.request.stream if precommit else True,
+                          upstream_model=candidate.id, upstream_model_id=upstream_id, _log_upstream=upstream_id,
+                          _log_request=state.request.client_payload or state.request.payload,
+                          _log_path=state.request.path)
+            if failure is not None:
+                record["error_details"] = str(failure)
+                record["metadata"]["upstream_failure"] = failure.metadata()
+            elif precommit:
+                record.update(error_details="request_cancelled_in_flight", cost=None)
+                record["metadata"].update(
+                    cancelled_in_flight=True, estimated_input_tokens=estimate_tokens(shaped) if shaped is not None else None,
+                    elapsed_ms=round(max(0.0, (time.monotonic() - leg_start) * 1000.0), 1))
+            else:
+                record["error_details"] = "client_cancelled_live_stream"
         self._dispatch_log(state, record)
-        self._emit_perf(state, kind="request", status=perf_status, candidate=candidate, http_status=200,
-                        started=state.started, usage=message.get("usage"),
-                        headers_at=t.get("headers_at"), first_content=t.get("first_content_at"),
-                        first_text=t.get("first_text_at"), last_content=t.get("last_content_at"),
-                        terminal_at=t.get("terminal_at"), mode=mode, transport=transport_lbl,
-                        upstream_stream=upstream_stream)
+        if not precommit:
+            self._emit_perf(state, kind="request", status=request_status, started=state.started, **perf)
 
-    def _finish_live_failure(self, state: _RunState, candidate: CandidateSpec, failure: UpstreamFailure, *,
-                             started_leg: float | None = None, attempt_no: int | None = None,
-                             timings: Mapping[str, Any] | None = None, upstream_stream: bool = True,
-                             mode: str = "live") -> None:
-        if failure.cools_down:
-            self._mark_failure(candidate, failure)
-        t = timings or {}
-        leg_start = started_leg if started_leg is not None else state.started
-        transport_lbl = self._transport_label(candidate)
-        self._emit_perf(state, kind="attempt", status="error", candidate=candidate, http_status=200,
-                        started=leg_start, headers_at=t.get("headers_at"),
-                        first_content=t.get("first_content_at"), first_text=t.get("first_text_at"),
-                        last_content=t.get("last_content_at"), terminal_at=t.get("terminal_at"),
-                        mode=mode, transport=transport_lbl, attempt_no=attempt_no or state.slots_used,
-                        upstream_stream=upstream_stream)
-        upstream_id = candidate.upstream or candidate.model
-        record = self._log_record(state)
-        record.update(status="error", error_details=str(failure), stream=True, upstream_model=candidate.id,
-                      upstream_model_id=upstream_id, _log_upstream=upstream_id,
-                      _log_request=state.request.client_payload or state.request.payload, _log_path=state.request.path)
-        record["metadata"]["upstream_failure"] = failure.metadata()
-        self._dispatch_log(state, record)
-        self._emit_perf(state, kind="request", status="partial", candidate=candidate, http_status=200,
-                        started=state.started, headers_at=t.get("headers_at"),
-                        first_content=t.get("first_content_at"), first_text=t.get("first_text_at"),
-                        last_content=t.get("last_content_at"), terminal_at=t.get("terminal_at"),
-                        mode=mode, transport=transport_lbl, upstream_stream=upstream_stream)
-
-    def _finish_live_cancelled(self, state: _RunState, candidate: CandidateSpec, *,
-                               started_leg: float | None = None, attempt_no: int | None = None,
-                               timings: Mapping[str, Any] | None = None, upstream_stream: bool = True,
-                               mode: str = "live") -> None:
-        t = timings or {}
-        leg_start = started_leg if started_leg is not None else state.started
-        transport_lbl = self._transport_label(candidate)
-        self._emit_perf(state, kind="attempt", status="cancelled", candidate=candidate, http_status=200,
-                        started=leg_start, headers_at=t.get("headers_at"),
-                        first_content=t.get("first_content_at"), first_text=t.get("first_text_at"),
-                        last_content=t.get("last_content_at"), terminal_at=t.get("terminal_at"),
-                        mode=mode, transport=transport_lbl, attempt_no=attempt_no or state.slots_used,
-                        upstream_stream=upstream_stream)
-        upstream_id = candidate.upstream or candidate.model
-        record = self._log_record(state)
-        record.update(status="cancelled", error_details="client_cancelled_live_stream", stream=True,
-                      upstream_model=candidate.id, upstream_model_id=upstream_id, _log_upstream=upstream_id,
-                      _log_request=state.request.client_payload or state.request.payload, _log_path=state.request.path)
-        self._dispatch_log(state, record)
-        self._emit_perf(state, kind="request", status="cancelled", candidate=candidate, http_status=200,
-                        started=state.started, headers_at=t.get("headers_at"),
-                        first_content=t.get("first_content_at"), first_text=t.get("first_text_at"),
-                        last_content=t.get("last_content_at"), terminal_at=t.get("terminal_at"),
-                        mode=mode, transport=transport_lbl, upstream_stream=upstream_stream)
-
-    def _finish_attempt_cancelled(self, state: _RunState, candidate: CandidateSpec, *,
-                                  shaped: Mapping[str, Any] | None = None,
-                                  started_leg: float | None = None, attempt_no: int | None = None,
-                                  mode: str = "aggregate", transport: str | None = None,
-                                  upstream_stream: bool = True) -> None:
-        leg_start = started_leg if started_leg is not None else state.started
-        transport_lbl = transport if transport is not None else self._transport_label(candidate)
-        self._emit_perf(state, kind="attempt", status="cancelled", candidate=candidate, http_status=499,
-                        started=leg_start, mode=mode, transport=transport_lbl,
-                        attempt_no=attempt_no or state.slots_used, upstream_stream=upstream_stream)
-        self._emit_perf(state, kind="request", status="cancelled", candidate=candidate, http_status=499,
-                        started=state.started, mode=mode, transport=transport_lbl,
-                        upstream_stream=upstream_stream)
-        upstream_id = candidate.upstream or candidate.model
-        record = self._log_record(state)
-        record.update(
-            status="cancelled", error_details="request_cancelled_in_flight", stream=state.request.stream,
-            upstream_model=candidate.id, upstream_model_id=upstream_id, _log_upstream=upstream_id,
-            _log_request=state.request.client_payload or state.request.payload, _log_path=state.request.path,
-            cost=None,
-        )
-        record["metadata"].update({
-            "cancelled_in_flight": True,
-            "estimated_input_tokens": estimate_tokens(shaped) if shaped is not None else None,
-            "elapsed_ms": round(max(0.0, (time.monotonic() - leg_start) * 1000.0), 1),
-        })
-        self._dispatch_log(state, record)
-
-    # -- the loop ----------------------------------------------------------------------
     def _species_key_for(self, table: RouteTable, candidate: str) -> str | None:
         resolved = table.resolve(candidate)
         if resolved is not None and resolved.upstream:
@@ -1693,11 +1536,8 @@ class RouteRunner:
         return None
 
     def _is_cooling_key(self, table: RouteTable, candidate: str) -> bool:
-        channel = self._channel_for(table, candidate)
-        if self.health.is_cooling(candidate, channel):
-            return True
-        sp_key = self._species_key_for(table, candidate)
-        return bool(sp_key) and self.health.is_cooling(sp_key, channel)
+        return self.health.skip_reason(candidate, channel=self._channel_for(table, candidate),
+                                       species_key=self._species_key_for(table, candidate)) is not None
 
     def _note_automode(self, protocol: str | None, event: str, candidate: str | None = None) -> None:
         if not protocol or self.plugins is None:
@@ -1792,45 +1632,17 @@ class RouteRunner:
             else (time.monotonic() + self.settings.automode_timeout_s if request.automode_protocol else None)
         )
 
-        index = 0
-        while index < len(specs) or await self._await_capacity(state, specs, automode_deadline=automode_deadline):
-            route_name, cand_key, is_retry = specs[index]
-            current_index = index
-            index += 1
-            if state.slots_used >= self.settings.max_attempts:
-                break
-            candidate = table.candidate_spec(route_name, cand_key)
-            if candidate is None:
-                state.other_failure = True
-                state.errors.append({"model": cand_key, "skipped": "unresolvable_candidate"})
-                continue
-            cand_upstream = candidate.upstream or candidate.model
-            cand_by_upstream[cand_upstream] = candidate
-            retry_no = state.retry_counts.get(candidate.id, 0) if is_retry else 0
+        def precheck(candidate: CandidateSpec) -> str | None:
+            cand_by_upstream[candidate.upstream or candidate.model] = candidate
             if forced_tool and search_kind is None and candidate.provider == "gemini" and not candidate.native_claude:
-                state.other_failure = True
-                state.errors.append({"model": candidate.id, "skipped": "tool_choice_unsupported"})
-                continue
-            if state.agy_rejected and candidate.channel == "antigravity":
-                state.other_failure = True
-                state.errors.append({"model": candidate.id, "skipped": "agy_content_rejected"})
-                continue
-            if state.refusal is not None and candidate.native_claude:
-                state.other_failure = True
-                state.errors.append({"model": candidate.id, "skipped": "claude_reasoning_refusal"})
-                continue
-            sp_key = safe_name(candidate.species) if candidate.upstream else None
-            skip = self.health.skip_reason(candidate.id, channel=candidate.channel, species_key=sp_key)
-            if skip:
-                state.other_failure = True
-                state.errors.append({"model": candidate.id, "skipped": skip})
-                continue
-            busy = self.source_gate.busy(candidate.channel)
-            if busy:
-                state.other_failure = True
-                state.errors.append({"model": candidate.id, "skipped": busy})
-                self._note_capacity_skip(state, route_name, cand_key)
-                continue
+                return "tool_choice_unsupported"
+            return None
+
+        async for index, route_name, cand_key, candidate, is_retry in self._walk(
+                state, specs, precheck=precheck, automode_deadline=automode_deadline):
+            current_index = index - 1
+            cand_upstream = candidate.upstream or candidate.model
+            retry_no = state.retry_counts.get(candidate.id, 0) if is_retry else 0
             if request.offload_retrim is not None:
                 cand_budget = self._effective_budget_for(request, cand_upstream, candidate=candidate)
                 try:
@@ -1912,11 +1724,7 @@ class RouteRunner:
             attempt_started = time.monotonic()
             attempt_no = state.slots_used
             effort_meta: dict[str, Any] = {}
-            refused = self.source_gate.admit(candidate.channel)
-            if refused:
-                state.other_failure = True
-                state.errors.append({"model": candidate.id, "skipped": refused})
-                self._note_capacity_skip(state, route_name, cand_key)
+            if not self._admit(state, route_name, cand_key, candidate):
                 continue
             handed_off = False
             try:
@@ -1934,8 +1742,8 @@ class RouteRunner:
                         message = await self._search_call(candidate, shaped, model=model, kind=search_kind or "web_search",
                                                           request=request, cache=cache, route_name=route_name)
                     except asyncio.CancelledError:
-                        self._finish_attempt_cancelled(
-                            state, call_candidate, shaped=shaped, started_leg=attempt_started,
+                        self._settle(
+                            state, call_candidate, precommit=True, shaped=shaped, started_leg=attempt_started,
                             attempt_no=attempt_no, mode="search_takeover", transport="native",
                             upstream_stream=False,
                         )
@@ -1970,40 +1778,38 @@ class RouteRunner:
                 force_stream = not (subscription_review and not request.stream)
                 agg_meta: dict[str, Any] = {}
                 safeguard_updates: list[Any] | None = [] if subscription_review else None
+                release = partial(self.source_gate.release, candidate.channel)
+                settle_cancel = partial(self._settle, state, call_candidate, precommit=True,
+                                        started_leg=attempt_started, attempt_no=attempt_no,
+                                        mode="live" if live else "aggregate", upstream_stream=force_stream)
+
+                async def open_live(body: dict[str, Any], headers: dict[str, str], *,
+                                    review_stream: bool, binding: Any = None,
+                                    original: Mapping[str, Any] | None = None) -> RouteOutcome | None:
+                    def render(peek: _Peek[AnthropicEvent]) -> RouteOutcome:
+                        return self._live_outcome(
+                            state, peek, call_candidate, session=session, effort_meta=effort_meta,
+                            single_turn=single_turn, release=release, binding=harness_binding,
+                            subscription_review=review_stream, needs_safeguard=needs_safeguard,
+                            attempt_started=attempt_started, attempt_no=attempt_no)
+
+                    def hold_refusal(message: dict[str, Any], failure: UpstreamFailure) -> None:
+                        self._hold_refusal(state, candidate, message, failure)
+
+                    return await self._open_and_peek(
+                        call_candidate, body, headers, route_name=route_name, content_deadline=content_deadline,
+                        render=render, binding=binding, original=original, require_text=single_turn,
+                        hold_refusal=hold_refusal if candidate.native_claude and not review_stream else None)
+
                 try:
                     if live:
-                        stream = await self._open(call_candidate, shaped, headers, route_name=route_name,
-                                                  binding=harness_binding, original=None if native_search else candidate_body,
-                                                  content_deadline=content_deadline, force_stream=True)
-                        try:
-                            peek = await peek_until_commit(
-                                stream, peek_seconds=self.settings.live_peek_seconds,
-                                peek_bytes=self.settings.live_peek_bytes, content_deadline=content_deadline,
-                                detect_refusal=candidate.native_claude and not subscription_review,
-                                require_text=single_turn,
-                            )
-                        except asyncio.CancelledError:
-                            try:
-                                await stream.aclose()
-                            except Exception:
-                                pass
-                            raise
-                        if peek.failure is not None:
-                            await stream.aclose()
-                            if peek.failure.local_code == REASONING_REFUSAL_CODE:
-                                aggregator = MessageAggregator(model=call_candidate.model)
-                                for event in peek.prefix:
-                                    aggregator.feed(event)
-                                self._hold_refusal(state, candidate, aggregator.result(), peek.failure)
-                                continue
-                            raise CandidateFailure(peek.failure)
+                        outcome = await open_live(shaped, headers, review_stream=subscription_review,
+                                                  binding=harness_binding,
+                                                  original=None if native_search else candidate_body)
+                        if outcome is None:
+                            continue
                         handed_off = True
-                        return self._live_outcome(state, stream, peek, call_candidate, session=session,
-                                                  effort_meta=effort_meta, single_turn=single_turn,
-                                                  release=lambda c=candidate.channel: self.source_gate.release(c),
-                                                  binding=harness_binding, subscription_review=subscription_review,
-                                                  needs_safeguard=needs_safeguard,
-                                                  attempt_started=attempt_started, attempt_no=attempt_no)
+                        return outcome
                     if state.recovering and not subscription_review:
                         message = await self._compaction_call(state, probe, call_candidate, shaped, headers,
                                                               route_name, content_deadline, recovery_cfg,
@@ -2046,11 +1852,7 @@ class RouteRunner:
                         if safeguard_updates is not None:
                             safeguard_updates.extend(agg_meta.get("safeguard_updates") or [])
                 except asyncio.CancelledError:
-                    self._finish_attempt_cancelled(
-                        state, call_candidate, shaped=shaped, started_leg=attempt_started,
-                        attempt_no=attempt_no, mode="live" if live else "aggregate",
-                        upstream_stream=force_stream,
-                    )
+                    settle_cancel(shaped=shaped)
                     raise
                 except CandidateFailure as exc:
                     failure = exc.failure
@@ -2068,50 +1870,17 @@ class RouteRunner:
                             attempt_subscription_review = False
                             try:
                                 if live:
-                                    stream = await self._open(call_candidate, stripped_body, stripped_headers,
-                                                              route_name=route_name, content_deadline=content_deadline,
-                                                              force_stream=True)
-                                    try:
-                                        peek = await peek_until_commit(
-                                            stream, peek_seconds=self.settings.live_peek_seconds,
-                                            peek_bytes=self.settings.live_peek_bytes, content_deadline=content_deadline,
-                                            detect_refusal=candidate.native_claude,
-                                            require_text=single_turn,
-                                        )
-                                    except asyncio.CancelledError:
-                                        try:
-                                            await stream.aclose()
-                                        except Exception:
-                                            pass
-                                        raise
-                                    if peek.failure is not None:
-                                        await stream.aclose()
-                                        if peek.failure.local_code == REASONING_REFUSAL_CODE:
-                                            aggregator = MessageAggregator(model=call_candidate.model)
-                                            for event in peek.prefix:
-                                                aggregator.feed(event)
-                                            self._hold_refusal(state, candidate, aggregator.result(), peek.failure)
-                                            continue
-                                        raise CandidateFailure(peek.failure)
+                                    outcome = await open_live(stripped_body, stripped_headers, review_stream=False)
+                                    if outcome is None:
+                                        continue
                                     handed_off = True
-                                    return self._live_outcome(
-                                        state, stream, peek, call_candidate, session=session,
-                                        effort_meta=effort_meta, single_turn=single_turn,
-                                        release=lambda c=candidate.channel: self.source_gate.release(c),
-                                        binding=harness_binding, subscription_review=False,
-                                        needs_safeguard=needs_safeguard,
-                                        attempt_started=attempt_started, attempt_no=attempt_no,
-                                    )
+                                    return outcome
                                 message, agg_meta = await self._aggregate_call_meta(
                                     call_candidate, stripped_body, stripped_headers, route_name=route_name,
                                     content_deadline=content_deadline, force_stream=force_stream)
                                 safeguard_updates = []
                             except asyncio.CancelledError:
-                                self._finish_attempt_cancelled(
-                                    state, call_candidate, shaped=stripped_body, started_leg=attempt_started,
-                                    attempt_no=attempt_no, mode="live" if live else "aggregate",
-                                    upstream_stream=force_stream,
-                                )
+                                settle_cancel(shaped=stripped_body)
                                 raise
                             except CandidateFailure as retry_exc:
                                 failure = retry_exc.failure
@@ -2123,38 +1892,11 @@ class RouteRunner:
                         lifted = lift_mid_system_messages(shaped)
                         try:
                             if live:
-                                stream = await self._open(call_candidate, lifted, headers, route_name=route_name,
-                                                          content_deadline=content_deadline, force_stream=True)
-                                try:
-                                    peek = await peek_until_commit(
-                                        stream, peek_seconds=self.settings.live_peek_seconds,
-                                        peek_bytes=self.settings.live_peek_bytes, content_deadline=content_deadline,
-                                        detect_refusal=candidate.native_claude and not subscription_review,
-                                        require_text=single_turn,
-                                    )
-                                except asyncio.CancelledError:
-                                    try:
-                                        await stream.aclose()
-                                    except Exception:
-                                        pass
-                                    raise
-                                if peek.failure is not None:
-                                    await stream.aclose()
-                                    if peek.failure.local_code == REASONING_REFUSAL_CODE:
-                                        aggregator = MessageAggregator(model=call_candidate.model)
-                                        for event in peek.prefix:
-                                            aggregator.feed(event)
-                                        self._hold_refusal(state, candidate, aggregator.result(), peek.failure)
-                                        continue
-                                    raise CandidateFailure(peek.failure)
+                                outcome = await open_live(lifted, headers, review_stream=subscription_review)
+                                if outcome is None:
+                                    continue
                                 handed_off = True
-                                return self._live_outcome(state, stream, peek, call_candidate, session=session,
-                                                          effort_meta=effort_meta, single_turn=single_turn,
-                                                          release=lambda c=candidate.channel: self.source_gate.release(c),
-                                                          binding=harness_binding,
-                                                          subscription_review=subscription_review,
-                                                          needs_safeguard=needs_safeguard,
-                                                          attempt_started=attempt_started, attempt_no=attempt_no)
+                                return outcome
                             message, agg_meta = await self._aggregate_call_meta(
                                 call_candidate, lifted, headers, route_name=route_name,
                                 content_deadline=content_deadline, force_stream=force_stream)
@@ -2162,11 +1904,7 @@ class RouteRunner:
                                 safeguard_updates.clear()
                                 safeguard_updates.extend(agg_meta.get("safeguard_updates") or [])
                         except asyncio.CancelledError:
-                            self._finish_attempt_cancelled(
-                                state, call_candidate, shaped=lifted, started_leg=attempt_started,
-                                attempt_no=attempt_no, mode="live" if live else "aggregate",
-                                upstream_stream=force_stream,
-                            )
+                            settle_cancel(shaped=lifted)
                             raise
                         except CandidateFailure as retry_exc:
                             failure = retry_exc.failure
@@ -2238,11 +1976,7 @@ class RouteRunner:
                 up_stream = agg_meta.get("upstream_stream", force_stream)
                 self._emit_perf(state, kind="attempt", status="success", candidate=candidate, http_status=200,
                                 started=attempt_started, usage=message.get("usage"),
-                                headers_at=agg_meta.get("headers_at"),
-                                first_content=agg_meta.get("first_content_at"),
-                                first_text=agg_meta.get("first_text_at"),
-                                last_content=agg_meta.get("last_content_at"),
-                                terminal_at=agg_meta.get("terminal_at"),
+                                **self._observed(agg_meta),
                                 mode="aggregate", transport=self._transport_label(call_candidate),
                                 attempt_no=attempt_no, upstream_stream=up_stream)
                 return self._deliver(state, message, candidate, session=session, effort_meta=effort_meta,
@@ -2307,59 +2041,6 @@ class RouteRunner:
                         rp._rewrite_bell_tool_labels(probe)
         return body
 
-    @staticmethod
-    def _passthrough_is_terminal(dialect: str, event_name: str, raw: str, data: Any) -> bool:
-        if dialect == "openai":
-            return raw == "[DONE]"
-        kind = event_name or (data.get("type") if isinstance(data, Mapping) else "") or ""
-        return kind in ("response.completed", "response.failed", "response.incomplete")
-
-    @staticmethod
-    def _aggregate_passthrough_events(dialect: str, events: list[tuple[str, dict[str, Any]]]) -> dict[str, Any]:
-        if dialect == "responses":
-            last: dict[str, Any] = {}
-            for name, obj in events:
-                kind = name or str(obj.get("type") or "")
-                if kind in ("response.completed", "response.failed", "response.incomplete") and isinstance(
-                        obj.get("response"), dict):
-                    return dict(obj["response"])
-                if isinstance(obj.get("response"), dict):
-                    last = dict(obj["response"])
-            return last
-        role = "assistant"
-        content_parts: list[str] = []
-        finish_reason: str | None = None
-        base_id: str | None = None
-        model: str | None = None
-        created: int | None = None
-        usage: dict[str, Any] = {}
-        for _, obj in events:
-            base_id = base_id or (obj.get("id") if isinstance(obj.get("id"), str) else None)
-            model = model or (obj.get("model") if isinstance(obj.get("model"), str) else None)
-            created = created or (obj.get("created") if isinstance(obj.get("created"), int) else None)
-            if isinstance(obj.get("usage"), Mapping):
-                usage.update(obj["usage"])
-            choices = obj.get("choices")
-            if isinstance(choices, list) and choices and isinstance(choices[0], Mapping):
-                ch0 = choices[0]
-                delta = ch0.get("delta")
-                if isinstance(delta, Mapping):
-                    if isinstance(delta.get("role"), str):
-                        role = delta["role"]
-                    if isinstance(delta.get("content"), str):
-                        content_parts.append(delta["content"])
-                if isinstance(ch0.get("finish_reason"), str) and ch0["finish_reason"]:
-                    finish_reason = ch0["finish_reason"]
-        return {
-            "id": base_id or f"chatcmpl_{uuid.uuid4().hex}",
-            "object": "chat.completion",
-            "created": created or int(time.time()),
-            "model": model or "",
-            "choices": [{"index": 0, "message": {"role": role, "content": "".join(content_parts)},
-                         "finish_reason": finish_reason or "stop"}],
-            "usage": usage,
-        }
-
     async def _passthrough_call(self, state: _RunState, candidate: CandidateSpec, model: str, route_name: str,
                                 *, shaped: dict[str, Any], effort_meta: Mapping[str, Any],
                                 role_route: str = "", content_deadline: float | None = None,
@@ -2385,270 +2066,63 @@ class RouteRunner:
         self.executor.inject_chat_signatures(req, call_candidate)
         started_leg = attempt_started if attempt_started is not None else state.started
         if not request.stream:
-            timeout: float | None = None
-            if content_deadline is not None:
-                remaining = content_deadline - asyncio.get_running_loop().time()
-                if remaining <= 0:
-                    raise CandidateFailure(local("queue_timeout", phase="pre_stream",
-                                                 message="queue_timeout waiting for headers"))
-                timeout = remaining
-            try:
-                if timeout is not None:
-                    data = await asyncio.wait_for(
-                        self._send_json(call_candidate, req, route_name=route_name, timeout=timeout),
-                        timeout=timeout,
-                    )
-                else:
-                    data = await self._send_json(call_candidate, req, route_name=route_name)
-            except (TimeoutError, asyncio.TimeoutError):
-                raise CandidateFailure(local("queue_timeout", phase="pre_stream",
-                                             message="queue_timeout waiting for headers")) from None
-            except CandidateFailure as exc:
-                if content_deadline is not None and exc.failure.local_code in ("idle_timeout", "connect_timeout", "pool_timeout"):
-                    raise CandidateFailure(local("queue_timeout", phase="pre_stream",
-                                                 message="queue_timeout waiting for headers")) from None
-                raise
+            data = await self._send_json(call_candidate, req, route_name=route_name, deadline=content_deadline)
             return RouteOutcome(status=200, body=data, kind="passthrough")
         self._audit_agy(call_candidate, req.body)
         self._require_open_channel(call_candidate)
-        capture = self.executor.chat_sse_capture(req)
-        bind = getattr(self.transport, "candidate_scope", None)
-        open_timeout: float | None = None
-        if content_deadline is not None:
-            remaining = content_deadline - asyncio.get_running_loop().time()
-            if remaining <= 0:
-                raise CandidateFailure(local("queue_timeout", phase="pre_stream",
-                                             message="queue_timeout waiting for headers"))
-            open_timeout = remaining
-        try:
-            async def _send() -> Any:
-                if bind is not None:
-                    with bind(route_name, call_candidate):
-                        return await self.transport.send_stream(req, open_timeout)
-                return await self.transport.send_stream(req, open_timeout)
-
-            response = await (asyncio.wait_for(_send(), timeout=open_timeout) if open_timeout is not None else _send())
-        except (TimeoutError, asyncio.TimeoutError):
-            raise CandidateFailure(local("queue_timeout", phase="pre_stream",
-                                         message="queue_timeout waiting for headers")) from None
-        except Exception as exc:
-            err = classify_transport_error(exc, phase="headers")
-            if content_deadline is not None and err.local_code in ("idle_timeout", "connect_timeout", "pool_timeout"):
-                raise CandidateFailure(local("queue_timeout", phase="pre_stream",
-                                             message="queue_timeout waiting for headers")) from None
-            raise CandidateFailure(err) from None
-        headers_at = time.monotonic()
+        response = await self.executor.dispatch(req, self.transport, scope=(route_name, call_candidate),
+                                                deadline=content_deadline, error_policy="raw")
+        assert isinstance(response, UpstreamResponse)
+        timings = self._timings(time.monotonic())
         if not 200 <= response.status_code < 300 or response.stream is None:
-            raise CandidateFailure(from_http(response.status_code, response.body, response.headers)
-                                   or local("http_error", status=response.status_code))
-        source = response.stream.__aiter__()
-        from mpcore.watch import SseParser  # noqa: PLC0415 - SSE framing for passthrough relays
-        parser = SseParser(max_frame_bytes=16 * 1024 * 1024)
-        held: list[bytes] = []
-        loop = asyncio.get_running_loop()
-        require_content = content_deadline is not None
-        deadline = content_deadline if content_deadline is not None else loop.time() + self.settings.live_peek_seconds
-        committed = False
-        while not committed and sum(len(c) for c in held) < self.settings.live_peek_bytes:
-            remaining = deadline - loop.time()
-            if remaining <= 0:
-                if require_content:
-                    close = getattr(response.stream, "aclose", None)
-                    if close is not None:
-                        await close()
-                    raise CandidateFailure(local("queue_timeout", phase="pre_stream",
-                                                 message="queue_timeout before first content event"))
-                break
-            try:
-                chunk = await asyncio.wait_for(source.__anext__(), remaining)
-            except (TimeoutError, asyncio.TimeoutError):
-                if require_content:
-                    close = getattr(response.stream, "aclose", None)
-                    if close is not None:
-                        await close()
-                    raise CandidateFailure(local("queue_timeout", phase="pre_stream",
-                                                 message="queue_timeout before first content event")) from None
-                break
-            except StopAsyncIteration:
-                break
-            except Exception as exc:
-                close = getattr(response.stream, "aclose", None)
-                if close is not None:
-                    await close()
-                raise CandidateFailure(classify_transport_error(exc, phase="pre_stream")) from None
-            held.append(chunk)
-            for event, _ in parser.feed_raw(chunk):
-                if event is None or not event.data.strip() or event.data.strip() == "[DONE]":
-                    continue
-                try:
-                    data = json.loads(event.data)
-                except ValueError:
-                    committed = True
-                    continue
-                failure = from_event(data, status=response.status_code, force=True) if (
-                    isinstance(data, dict) and (event.event == "error" or data.get("type") == "error"
-                                                or data.get("error") is not None
-                                                or data.get("type") == "response.failed")
-                ) else None
-                if failure is not None:
-                    close = getattr(response.stream, "aclose", None)
-                    if close is not None:
-                        await close()
-                    raise CandidateFailure(failure.at("pre_stream"))
-                kind = (event.event or (data.get("type") if isinstance(data, dict) else None)) or ""
-                if kind not in ("response.created", "response.in_progress") and not (
-                        isinstance(data, dict) and data.get("choices") == []):
-                    committed = True
-        if require_content and not committed:
             close = getattr(response.stream, "aclose", None)
             if close is not None:
                 await close()
-            raise CandidateFailure(local("queue_timeout", phase="pre_stream",
-                                         message="preamble_bytes_exceeded_without_content"))
-        runner = self
+            raise CandidateFailure(from_http(response.status_code, response.body, response.headers)
+                                   or local("http_error", status=response.status_code))
+        peek = _Peek(_RawSource(response.stream))
+        fold = _RawFold(dialect, response.status_code, self.executor.chat_sse_capture(req))
+        await peek._read(fold._peek, size=len, peek_seconds=self.settings.live_peek_seconds,
+                         peek_bytes=self.settings.live_peek_bytes, content_deadline=content_deadline,
+                         eof_ok=content_deadline is None)
+        if peek.failure is not None:
+            raise CandidateFailure(peek.failure)
+
+        settle = partial(self._settle, state, candidate, started_leg=started_leg, attempt_no=attempt_no, timings=timings)
 
         async def relay() -> AsyncIterator[bytes]:
-            relay_parser = SseParser(max_frame_bytes=16 * 1024 * 1024)
-            parsed_events: list[tuple[str, dict[str, Any]]] = []
-            saw_terminal = False
-            saw_content = False
-            stream_failure: UpstreamFailure | None = None
-            cancelled = False
-            timings: dict[str, Any] = {
-                "headers_at": headers_at,
-                "first_content_at": None,
-                "first_text_at": None,
-                "last_content_at": None,
-                "terminal_at": None,
-            }
-
-            def inspect_chunk(chunk: bytes) -> UpstreamFailure | None:
-                nonlocal saw_terminal, saw_content
-                now = time.monotonic()
+            failure = None
+            async with guarded.upstream():
                 try:
-                    frames = relay_parser.feed_raw(chunk)
-                except ValueError:
-                    return local("invalid_response_envelope", phase="stream", streamed_content=saw_content)
-                for ev, _ in frames:
-                    if ev is None:
-                        continue
-                    raw = ev.data.strip()
-                    if not raw:
-                        continue
-                    if raw == "[DONE]":
-                        saw_terminal = True
-                        timings["terminal_at"] = now
-                        continue
-                    try:
-                        obj = json.loads(raw)
-                    except ValueError:
-                        continue
-                    if not isinstance(obj, dict):
-                        continue
-                    ev_name = ev.event or str(obj.get("type") or "")
-                    if ev_name == "error" or obj.get("type") == "error" or obj.get("error") is not None:
-                        fail = from_event(obj, status=response.status_code, force=True)
-                        return (fail or local("invalid_response_envelope", phase="stream")).at(
-                            "stream", streamed_content=saw_content)
-                    if ev_name == "response.failed":
-                        resp_obj = obj.get("response") if isinstance(obj.get("response"), dict) else obj
-                        fail = from_event(resp_obj, status=response.status_code, force=True)
-                        return (fail or local("response_failed", phase="stream")).at(
-                            "stream", streamed_content=saw_content)
-                    parsed_events.append((ev_name, obj))
-                    if dialect == "openai":
-                        choices = obj.get("choices")
-                        if isinstance(choices, list) and choices and isinstance(choices[0], Mapping):
-                            delta = choices[0].get("delta")
-                            if isinstance(delta, Mapping) and any(
-                                delta.get(k) for k in ("content", "reasoning_content", "tool_calls")
-                            ):
-                                saw_content = True
-                                if timings["first_content_at"] is None:
-                                    timings["first_content_at"] = now
-                                timings["last_content_at"] = now
-                                if delta.get("content") and timings["first_text_at"] is None:
-                                    timings["first_text_at"] = now
-                    else:
-                        if ev_name in ("response.output_text.delta", "response.reasoning_summary_text.delta",
-                                       "response.reasoning_text.delta", "response.function_call_arguments.delta",
-                                       "response.output_item.added"):
-                            saw_content = True
-                            if timings["first_content_at"] is None:
-                                timings["first_content_at"] = now
-                            timings["last_content_at"] = now
-                            if ev_name == "response.output_text.delta" and timings["first_text_at"] is None:
-                                timings["first_text_at"] = now
-                    if runner._passthrough_is_terminal(dialect, ev_name, raw, obj):
-                        saw_terminal = True
-                        timings["terminal_at"] = now
-                return None
+                    if fold.prefix or not fold.terminal:
+                        async for chunk in peek._items():
+                            delta = fold.prefix.popleft() if fold.prefix else fold._feed(chunk)[1]
+                            if fold.capture is not None:
+                                for obj in delta.captures:
+                                    fold.capture.feed_event(obj)
+                            yield chunk
+                            fold._project(delta, timings)
+                            if not fold.prefix and (fold.failure is not None or fold.terminal):
+                                break
+                    if fold.failure is None:
+                        fold._finish_capture()
+                except CandidateFailure as exc:
+                    failure = exc.failure
+                except Exception as exc:
+                    failure = classify_transport_error(exc, phase="stream")
+            failure = failure or fold.failure
+            if failure is None and not fold.terminal:
+                failure = local("stream_closed_before_terminal_event", phase="stream")
+            if failure is not None:
+                failure = failure.at("stream", streamed_content=timings["first_content_at"] is not None)
+                settle(failure=failure)
+            else:
+                settle(message=fold._result(), effort_meta=effort_meta)
 
-            try:
-                for chunk in held:
-                    if capture is not None:
-                        capture.feed_chunk(chunk)
-                    yield chunk
-                    err = inspect_chunk(chunk)
-                    if err is not None:
-                        stream_failure = err
-                        break
-                if stream_failure is None and not saw_terminal:
-                    async for chunk in source:
-                        if capture is not None:
-                            capture.feed_chunk(chunk)
-                        yield chunk
-                        err = inspect_chunk(chunk)
-                        if err is not None:
-                            stream_failure = err
-                            break
-                        if saw_terminal:
-                            break
-                if capture is not None and stream_failure is None:
-                    capture.finish()
-            except asyncio.CancelledError:
-                cancelled = True
-                runner._finish_live_cancelled(state, candidate, started_leg=started_leg, attempt_no=attempt_no,
-                                              timings=timings, upstream_stream=True, mode="live")
-                raise
-            except Exception as exc:
-                stream_failure = classify_transport_error(exc, phase="stream").at(
-                    "stream", streamed_content=saw_content)
-            finally:
-                close = getattr(response.stream, "aclose", None)
-                try:
-                    if close is not None:
-                        await close()
-                finally:
-                    runner.source_gate.release(candidate.channel)
+        guarded = GuardedStream(relay(), peek._close, partial(self.source_gate.release, candidate.channel), settle)
+        return RouteOutcome(status=200, stream=guarded, kind="passthrough")
 
-            if cancelled:
-                return
-            if stream_failure is None and not saw_terminal:
-                stream_failure = local("stream_closed_before_terminal_event", phase="stream",
-                                       streamed_content=saw_content)
-            if stream_failure is not None:
-                runner._finish_live_failure(state, candidate, stream_failure, started_leg=started_leg,
-                                            attempt_no=attempt_no, timings=timings, upstream_stream=True, mode="live")
-                return
-            agg_obj = runner._aggregate_passthrough_events(dialect, parsed_events)
-            runner._finish_live_success(state, candidate, agg_obj, session=None, effort_meta=effort_meta,
-                                        cut=None, started_leg=started_leg, attempt_no=attempt_no,
-                                        timings=timings, upstream_stream=True, mode="live")
-
-        async def abandon() -> None:
-            runner._finish_live_cancelled(state, candidate, started_leg=started_leg, attempt_no=attempt_no,
-                                          timings={"headers_at": headers_at}, upstream_stream=True, mode="live")
-            close = getattr(response.stream, "aclose", None)
-            try:
-                if close is not None:
-                    await close()
-            finally:
-                runner.source_gate.release(candidate.channel)
-
-        return RouteOutcome(status=200, stream=GuardedStream(relay(), abandon), kind="passthrough")
-
-    def _generic_live_outcome(self, state: _RunState, stream: CandidateStream, peek: _Peek,
+    def _generic_live_outcome(self, state: _RunState, peek: _Peek[AnthropicEvent],
                               candidate: CandidateSpec, effort_meta: Mapping[str, Any], *,
                               release: Callable[[], None], attempt_started: float | None = None,
                               attempt_no: int | None = None) -> RouteOutcome:
@@ -2657,82 +2131,35 @@ class RouteRunner:
         translator: Any = (AnthropicToChatStream(model=request.client_model) if request.client_dialect == "openai"
                            else AnthropicToResponsesStream(model=request.client_model))
         aggregator = MessageAggregator(model=candidate.model)
-        runner = self
         started_leg = attempt_started if attempt_started is not None else state.started
-        timings: dict[str, Any] = {
-            "headers_at": stream.headers_at,
-            "first_content_at": None,
-            "first_text_at": None,
-            "last_content_at": None,
-            "terminal_at": None,
-        }
+        stream = peek.source
+        timings = self._timings(stream.headers_at)
+
+        settle = partial(self._settle, state, candidate, started_leg=started_leg, attempt_no=attempt_no,
+                         timings=timings, upstream_stream=stream.upstream_stream)
 
         async def relay() -> AsyncIterator[bytes]:
             failure: UpstreamFailure | None = None
-            cancelled = False
-            try:
-                for event in peek.prefix:
-                    runner._note_event_timing(event, timings)
-                    aggregator.feed(event)
-                    for frame in translator.feed(event.data.get("type") or event.name, event.data):
-                        yield frame
-                if peek.pending is not None:
-                    try:
-                        event = await peek.pending
-                    except StopAsyncIteration:
-                        event = None
-                    if event is not None:
-                        runner._note_event_timing(event, timings)
-                        aggregator.feed(event)
-                        for frame in translator.feed(event.data.get("type") or event.name, event.data):
-                            yield frame
-                if not peek.complete:
-                    async for event in stream:
-                        runner._note_event_timing(event, timings)
-                        aggregator.feed(event)
-                        for frame in translator.feed(event.data.get("type") or event.name, event.data):
-                            yield frame
-                if not aggregator.terminal:
-                    failure = local("stream_closed_before_terminal_event", phase="stream", streamed_content=True)
-            except asyncio.CancelledError:
-                cancelled = True
-                runner._finish_live_cancelled(state, candidate, started_leg=started_leg, attempt_no=attempt_no,
-                                              timings=timings, upstream_stream=stream.upstream_stream, mode="live")
-                raise
-            except CandidateFailure as exc:
-                failure = exc.failure.at("stream", streamed_content=True)
-            finally:
-                if peek.pending is not None and not peek.pending.done():
-                    await _settle(peek.pending)
+            async with guarded.upstream():
                 try:
-                    await stream.aclose()
-                finally:
-                    release()
-            if cancelled:
-                return
+                    async for event in peek._items():
+                        self._note_event_timing(event, timings)
+                        aggregator.feed(event)
+                        for frame in translator.feed(event.data.get("type") or event.name, event.data):
+                            yield frame
+                    if not aggregator.terminal:
+                        failure = local("stream_closed_before_terminal_event", phase="stream", streamed_content=True)
+                except CandidateFailure as exc:
+                    failure = exc.failure.at("stream", streamed_content=True)
             if failure is not None:
-                runner._finish_live_failure(state, candidate, failure, started_leg=started_leg,
-                                            attempt_no=attempt_no, timings=timings,
-                                            upstream_stream=stream.upstream_stream, mode="live")
+                settle(failure=failure)
                 for frame in error_sse(failure.public(), request.path):
                     yield frame
                 return
-            message = aggregator.result()
-            runner._finish_live_success(state, candidate, message, session=None, effort_meta=effort_meta,
-                                        cut=None, started_leg=started_leg, attempt_no=attempt_no,
-                                        timings=timings, upstream_stream=stream.upstream_stream, mode="live")
+            settle(message=aggregator.result(), effort_meta=effort_meta)
 
-        async def abandon() -> None:
-            runner._finish_live_cancelled(state, candidate, started_leg=started_leg, attempt_no=attempt_no,
-                                          timings=timings, upstream_stream=stream.upstream_stream, mode="live")
-            try:
-                if peek.pending is not None and not peek.pending.done():
-                    await _settle(peek.pending)
-                await stream.aclose()
-            finally:
-                release()
-
-        return RouteOutcome(status=200, stream=GuardedStream(relay(), abandon))
+        guarded = GuardedStream(relay(), peek._close, release, settle)
+        return RouteOutcome(status=200, stream=guarded)
 
     async def _run_generic(self, request: InboundRequest) -> RouteOutcome:
         table = self.config_loader.table()
@@ -2751,34 +2178,8 @@ class RouteRunner:
         state.agy_rejected = self._agy_blocked_now(session)
         client_tier = client_effort_from_body(request.payload)
         specs: list[tuple[str, str, bool]] = [(route, cand, False) for route, cand in pairs]
-        index = 0
-        while index < len(specs) or await self._await_capacity(state, specs):
-            route_name, cand_key, _ = specs[index]
-            index += 1
-            if state.slots_used >= self.settings.max_attempts:
-                break
-            candidate = table.candidate_spec(route_name, cand_key)
-            if candidate is None:
-                state.errors.append({"model": cand_key, "skipped": "unresolvable_candidate"})
-                continue
-            if state.agy_rejected and candidate.channel == "antigravity":
-                state.other_failure = True
-                state.errors.append({"model": candidate.id, "skipped": "agy_content_rejected"})
-                continue
-            sp_key = safe_name(candidate.species) if candidate.upstream else None
-            health_skip = self.health.skip_reason(candidate.id, channel=candidate.channel, species_key=sp_key)
-            skip = health_skip or self.source_gate.busy(candidate.channel)
-            if skip:
-                if not health_skip:  # A busy or draining channel is a capacity skip, not a context verdict.
-                    state.other_failure = True
-                    self._note_capacity_skip(state, route_name, cand_key)
-                state.errors.append({"model": candidate.id, "skipped": skip})
-                continue
-            refused = self.source_gate.admit(candidate.channel)
-            if refused:
-                state.other_failure = True
-                state.errors.append({"model": candidate.id, "skipped": refused})
-                self._note_capacity_skip(state, route_name, cand_key)
+        async for index, route_name, cand_key, candidate, _ in self._walk(state, specs):
+            if not self._admit(state, route_name, cand_key, candidate):
                 continue
             handed_off = False
             state.slots_used += 1
@@ -2821,31 +2222,30 @@ class RouteRunner:
                 call_candidate = candidate.model_copy(update={"model": model, "effort": None})
                 shaped, headers = self._upstream_headers(call_candidate, request, shaped, {}, table.cache)
                 if request.stream and self.settings.live_streaming:
-                    stream = await self._open(call_candidate, shaped, headers, route_name=route_name,
-                                              binding=harness_binding, content_deadline=content_deadline)
-                    peek = await peek_until_commit(stream, peek_seconds=self.settings.live_peek_seconds,
-                                                   peek_bytes=self.settings.live_peek_bytes,
-                                                   content_deadline=content_deadline)
-                    if peek.failure is not None:
-                        await stream.aclose()
-                        raise CandidateFailure(peek.failure)
+                    outcome = await self._open_and_peek(
+                        call_candidate, shaped, headers, route_name=route_name, binding=harness_binding,
+                        content_deadline=content_deadline,
+                        render=lambda peek: self._generic_live_outcome(
+                            state, peek, candidate, effort_meta,
+                            release=partial(self.source_gate.release, candidate.channel),
+                            attempt_started=attempt_started, attempt_no=attempt_no))
+                    assert outcome is not None
                     handed_off = True
-                    return self._generic_live_outcome(state, stream, peek, candidate, effort_meta,
-                                                      release=lambda c=candidate.channel: self.source_gate.release(c),
-                                                      attempt_started=attempt_started, attempt_no=attempt_no)
+                    return outcome
                 message, agg_meta = await self._aggregate_call_meta(call_candidate, shaped, headers,
                                                                     route_name=route_name,
                                                                     content_deadline=content_deadline,
                                                                     binding=harness_binding)
                 self._emit_perf(state, kind="attempt", status="success", candidate=candidate, http_status=200,
                                 started=attempt_started, usage=message.get("usage"),
-                                headers_at=agg_meta.get("headers_at"),
-                                first_content=agg_meta.get("first_content_at"),
-                                first_text=agg_meta.get("first_text_at"),
-                                last_content=agg_meta.get("last_content_at"),
-                                terminal_at=agg_meta.get("terminal_at"),
+                                **self._observed(agg_meta),
                                 mode="aggregate", transport=self._transport_label(call_candidate),
                                 attempt_no=attempt_no, upstream_stream=agg_meta.get("upstream_stream", True))
+            except asyncio.CancelledError:
+                self._settle(state, candidate, precommit=True, started_leg=attempt_started,
+                             attempt_no=attempt_no, mode="live" if request.stream else "aggregate",
+                             upstream_stream=(request.stream or not self._client_passthrough(candidate, request.client_dialect)))
+                raise
             except CandidateFailure as exc:
                 failure = exc.failure
                 if failure.local_code in _LOCAL_CANDIDATE_SKIPS:
@@ -2856,51 +2256,63 @@ class RouteRunner:
                                 mode="live" if request.stream else "aggregate",
                                 transport=self._transport_label(candidate), attempt_no=attempt_no,
                                 upstream_stream=request.stream)
-                if failure.category == "too_long":
-                    state.too_long.note(failure.context_tokens, failure.context_limit)
-                    self._record_context_stat(candidate.upstream or candidate.model, "rejected")
-                    state.errors.append({"model": candidate.id, "status": failure.http_status,
-                                         "error": failure_details(failure), "too_long": True})
-                    continue
-                if failure.local_code == "credential_unavailable":
-                    unavailable = UpstreamFailure(http_status=503, error_type="invalid_request_error",
-                                                  message="Upstream credentials are unavailable.", phase="headers")
-                    outcome = fatal_outcome(unavailable, 503, stream=request.stream, path=request.path)
-                    self._log_error(state, outcome, "credential_unavailable")
-                    self._emit_perf(state, kind="request", status="error", candidate=candidate,
-                                    http_status=outcome.status, started=state.started)
+                outcome = self._handle_failure(state, candidate, failure, session, None, index, specs)
+                if outcome is not None:
                     return outcome
-                if failure.category in ("fatal", "permission", "refusal"):
-                    state.errors.append({"model": candidate.id, "status": failure.http_status,
-                                         "error": failure_details(failure)})
-                    outcome = fatal_outcome(failure, failure.http_status, stream=request.stream, path=request.path)
-                    self._log_error(state, outcome, failure.category)
-                    self._emit_perf(state, kind="request", status="error", candidate=candidate,
-                                    http_status=outcome.status, started=state.started)
-                    return outcome
-                state.other_failure = True
-                if self._is_agy_content_rejection(candidate, failure):
-                    state.agy_rejected = True
-                    self._agy_block(session)
-                self._mark_failure(candidate, failure)
-                state.errors.append({"model": candidate.id, "status": failure.http_status,
-                                     "error": failure_details(failure)})
-                log["attempt_trail"].append(f"FAILED {candidate.id}: {failure_log(failure)}")
-                log["number_of_retries"] += 1
                 continue
             finally:
                 if not handed_off:
                     self.source_gate.release(candidate.channel)
             return self._deliver(state, message, candidate, session=None, effort_meta=effort_meta,
                                  upstream_stream=agg_meta.get("upstream_stream", True), timings=agg_meta)
-        if state.too_long.seen and not state.other_failure:
-            return self._too_long_outcome(state, state.too_long.tokens, state.too_long.limit)
-        outcome = exhausted_outcome(f"All route candidates failed for model {request.client_model}", state.errors,
-                                    stream=request.stream, path=request.path)
-        self._log_error(state, outcome, "exhausted")
-        self._emit_perf(state, kind="request", status="error", candidate=None, http_status=outcome.status,
-                        started=state.started)
-        return outcome
+        return self._final(state, None, session)
+
+    async def _walk(self, state: _RunState, specs: list[tuple[str, str, bool]], *,
+                    precheck: Callable[[CandidateSpec], str | None] | None = None,
+                    automode_deadline: float | None = None,
+                    ) -> AsyncIterator[tuple[int, str, str, CandidateSpec, bool]]:
+        messages = state.request.client_dialect == "anthropic"
+        index = 0
+        while index < len(specs) or await self._await_capacity(state, specs, automode_deadline=automode_deadline):
+            if state.slots_used >= self.settings.max_attempts:
+                break
+            if automode_deadline is not None and time.monotonic() >= automode_deadline:
+                break
+            route_name, cand_key, is_retry = specs[index]
+            index += 1
+            candidate = state.table.candidate_spec(route_name, cand_key)
+            if candidate is None:
+                state.other_failure |= messages
+                state.errors.append({"model": cand_key, "skipped": "unresolvable_candidate"})
+                continue
+            skip = precheck(candidate) if precheck is not None else None
+            if not skip and state.agy_rejected and candidate.channel == "antigravity":
+                skip = "agy_content_rejected"
+            if not skip and state.refusal is not None and candidate.native_claude:
+                skip = "claude_reasoning_refusal"
+            if skip:
+                state.other_failure = True
+            else:
+                skip = self.health.skip_reason(candidate.id, channel=candidate.channel,
+                                               species_key=safe_name(candidate.species) if candidate.upstream else None)
+                state.other_failure |= bool(skip) and messages
+            if skip:
+                state.errors.append({"model": candidate.id, "skipped": skip})
+            elif not self._capacity_skip(state, route_name, cand_key, candidate, self.source_gate.busy(candidate.channel)):
+                yield index, route_name, cand_key, candidate, is_retry
+
+    def _capacity_skip(self, state: _RunState, route_name: str, cand_key: str, candidate: CandidateSpec,
+                       reason: str | None) -> bool:
+        if not reason:
+            return False
+        state.other_failure = True
+        state.errors.append({"model": candidate.id, "skipped": reason})
+        if all(key != cand_key for _, key in state.capacity_skips):
+            state.capacity_skips.append((route_name, cand_key))
+        return True
+
+    def _admit(self, state: _RunState, route_name: str, cand_key: str, candidate: CandidateSpec) -> bool:
+        return not self._capacity_skip(state, route_name, cand_key, candidate, self.source_gate.admit(candidate.channel))
 
     @staticmethod
     def _channel_for(table: RouteTable, candidate: str) -> str:
@@ -2925,39 +2337,52 @@ class RouteRunner:
         state.errors.append({"model": candidate.id, "status": failure.http_status, "error": failure_details(failure)})
 
     def _handle_failure(self, state: _RunState, candidate: CandidateSpec, failure: UpstreamFailure,
-                        session: str | None, compaction_cfg: Mapping[str, Any], next_index: int,
+                        session: str | None, compaction_cfg: Mapping[str, Any] | None, next_index: int,
                         specs: list[tuple[str, str, bool]], *,
                         automode_deadline: float | None = None) -> RouteOutcome | None:
-        failure = self._bridge_failure(candidate, failure)
         request = state.request
+        messages = compaction_cfg is not None
+        if messages:
+            failure = self._bridge_failure(candidate, failure)
         category = failure.category
         log = self._log_record(state)
-        log["attempt_trail"].append(f"FAILED {candidate.id}: {failure_log(failure)}")
-        if request.automode_protocol and failure.classifier_fallback:
+        trail = f"FAILED {candidate.id}: {failure_log(failure)}"
+        if messages:
+            log["attempt_trail"].append(trail)
+        details = {"model": candidate.id, "status": failure.http_status, "error": failure_details(failure)}
+        if messages and request.automode_protocol and failure.classifier_fallback:
             state.other_failure = True
-            state.errors.append({"model": candidate.id, "status": failure.http_status,
-                                 "error": "classifier_candidate_request_rejected"})
+            state.errors.append({**details, "error": "classifier_candidate_request_rejected"})
             self._note_automode(request.automode_protocol, "candidate_request_rejected", candidate.id)
             return None
         if category == "too_long":
-            self._on_too_long(state, candidate, failure, session)
-            if request.request_class == "main" and compaction_cfg["despite"]:
-                self._settle_deferred(state)
-                return self._too_long_outcome(state, failure.context_tokens, failure.context_limit)
+            if compaction_cfg is not None:
+                self._on_too_long(state, candidate, failure, session)
+                if request.request_class == "main" and compaction_cfg["despite"]:
+                    self._settle_deferred(state)
+                    return self._too_long_outcome(state, failure.context_tokens, failure.context_limit)
+            else:
+                state.too_long.note(failure.context_tokens, failure.context_limit)
+                self._record_context_stat(candidate.upstream or candidate.model, "rejected")
+                state.errors.append({**details, "too_long": True})
             return None
-        if failure.local_code == "credential_unavailable":
-            self._settle_deferred(state)
-            state.errors.append({"model": candidate.id, "skipped": "credential_unavailable"})
-            unavailable = UpstreamFailure(http_status=503, error_type="invalid_request_error",
+        credential_unavailable = failure.local_code == "credential_unavailable"
+        if credential_unavailable or category in ("fatal", "permission", "refusal"):
+            if messages:
+                self._settle_deferred(state)
+            if credential_unavailable:
+                if messages:
+                    state.errors.append({"model": candidate.id, "skipped": "credential_unavailable"})
+                category = "credential_unavailable"
+                failure = UpstreamFailure(http_status=503, error_type="invalid_request_error",
                                           message="Upstream credentials are unavailable.", phase="headers")
-            outcome = fatal_outcome(unavailable, 503, stream=request.stream, path=request.path)
-            self._log_error(state, outcome, "credential_unavailable")
-            return outcome
-        if category in ("fatal", "permission", "refusal"):
-            self._settle_deferred(state)
-            state.errors.append({"model": candidate.id, "status": failure.http_status, "error": failure_details(failure)})
+            else:
+                state.errors.append(details)
             outcome = fatal_outcome(failure, failure.http_status, stream=request.stream, path=request.path)
             self._log_error(state, outcome, category)
+            if not messages:
+                self._emit_perf(state, kind="request", status="error", candidate=candidate,
+                                http_status=outcome.status, started=state.started)
             return outcome
         state.other_failure = True
         if self._is_agy_content_rejection(candidate, failure):
@@ -2965,18 +2390,17 @@ class RouteRunner:
             self._agy_block(session)
             state.deferred.pop(candidate.id, None)
             self._mark_failure(candidate, failure)
-        elif self._defer_retry(state, candidate, failure, next_index, specs, automode_deadline=automode_deadline):
+        elif messages and self._defer_retry(state, candidate, failure, next_index, specs,
+                                            automode_deadline=automode_deadline):
             state.deferred[candidate.id] = (failure, candidate)
-        elif not (request.automode_protocol and failure.local_code == "classifier_candidate_timeout"):
+        elif not (messages and request.automode_protocol and failure.local_code == "classifier_candidate_timeout"):
             state.deferred.pop(candidate.id, None)
             self._mark_failure(candidate, failure)
-        state.errors.append({"model": candidate.id, "status": failure.http_status, "error": failure_details(failure)})
+        state.errors.append(details)
+        if not messages:
+            log["attempt_trail"].append(trail)
+            log["number_of_retries"] += 1
         return None
-
-    @staticmethod
-    def _note_capacity_skip(state: _RunState, route_name: str, cand_key: str) -> None:
-        if all(key != cand_key for _, key in state.capacity_skips):
-            state.capacity_skips.append((route_name, cand_key))
 
     async def _await_capacity(self, state: _RunState, specs: list[tuple[str, str, bool]], *,
                               automode_deadline: float | None = None) -> bool:
@@ -3050,7 +2474,7 @@ class RouteRunner:
         specs.insert(insert_at, (route_name, candidate.id, True))
         return True
 
-    def _final(self, state: _RunState, compaction_cfg: Mapping[str, Any], session: str | None) -> RouteOutcome:
+    def _final(self, state: _RunState, compaction_cfg: Mapping[str, Any] | None, session: str | None) -> RouteOutcome:
         request = state.request
         too_long = state.too_long
         if too_long.seen and not state.other_failure:
@@ -3058,7 +2482,7 @@ class RouteRunner:
             use_pair = pair is not None and pair[2] == too_long.limit
             self._settle_deferred(state)
             return self._too_long_outcome(state, too_long.tokens, too_long.limit, pair=pair if use_pair else None)
-        if (too_long.seen and compaction_cfg["despite"]
+        if (too_long.seen and compaction_cfg is not None and compaction_cfg["despite"]
                 and over_client_window(too_long.upstream_tokens, too_long.upstream_limit,
                                        client_window(header_value(request.headers, "anthropic-beta")))):
             self._settle_deferred(state)
@@ -3069,14 +2493,15 @@ class RouteRunner:
             _, answer, candidate = state.refusal
             return self._deliver(state, answer, candidate, session=session, effort_meta=None, refusal=True)
         self._settle_deferred(state)
-        if request.automode_protocol:
+        automode = bool(compaction_cfg is not None and request.automode_protocol)
+        if automode:
             self._note_automode(request.automode_protocol, "exhausted")
         message = ("Auto mode classifier unavailable: no candidate returned a usable verdict"
-                   if request.automode_protocol else f"All route candidates failed for model {request.client_model}")
+                   if automode else f"All route candidates failed for model {request.client_model}")
         if any(entry.get("skipped") == "tool_choice_unsupported" for entry in state.errors):
             message += "; tool_choice_unsupported: Gemini Chat candidates cannot honor forced tool_choice"
         outcome = exhausted_outcome(message, state.errors, stream=request.stream, path=request.path,
-                                    error_type="classifier_unavailable" if request.automode_protocol else "route_exhausted")
+                                    error_type="classifier_unavailable" if automode else "route_exhausted")
         self._log_error(state, outcome, "exhausted")
         self._emit_perf(state, kind="request", status="error", candidate=None, http_status=outcome.status,
                         started=state.started)

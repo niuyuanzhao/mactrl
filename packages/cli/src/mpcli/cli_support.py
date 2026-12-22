@@ -83,7 +83,6 @@ def resolve_profile_arg(
 OptionalProfilePath = Annotated[Path | None, typer.Option(
     "--profile",
     help="Path to the YAML, JSON, or TOML profile (default: $MACTRL_PROFILE or $MACTRL_CONFIG_DIR).")]
-ProfilePath = OptionalProfilePath
 ConfigDirOption = Annotated[Path | None, typer.Option(
     "--config",
     help="User-chosen configuration directory containing profile.yaml, workstation.yaml, or profiles/*.yaml.")]
@@ -148,31 +147,43 @@ def run_named_phase(ctx: typer.Context, profile_path: Path, name: str, *, dry_ru
     return result
 
 
-def register_phase_command(
-    app: typer.Typer,
-    name: str,
-    phase_fn: Any,
-    *,
-    help_text: str,
-    pass_profile_path: bool = False,
-    hidden: bool = False,
-) -> None:
-    """Register a standard `--profile`/`--config`/`--dry-run`/`--json` CLI command for a phase callable."""
-    def callback(
-        ctx: typer.Context,
-        profile: OptionalProfilePath = None,
-        config_dir: ConfigDirOption = None,
-        dry_run: DryRunFlag = False,
-        json_output: JsonFlag = False,
-    ) -> None:
-        target = resolve_profile_arg(profile, config_dir, json_output=json_output)
-        loaded = load_or_exit(target, json_output=json_output)
-        kwargs: dict[str, Any] = {"dry_run": dry_run, "runner": runner_from(ctx)}
-        if pass_profile_path:
-            kwargs["profile_path"] = target
+def invoke_phase_command(
+    ctx: typer.Context, profile: Path | None, config_dir: Path | None, phase_fn: Any, *,
+    dry_run: bool = False, json_output: bool = False, pass_profile_path: bool = False,
+    require_profile: bool = True, catch_errors: tuple[type[Exception], ...] = (), extra_kwargs: dict[str, Any] | None = None,
+) -> PhaseResult:
+    """Resolve profile, invoke ``phase_fn``, render its result, and exit nonzero on failure."""
+    target = resolve_profile_arg(profile, config_dir, json_output=json_output) if require_profile else None
+    loaded = load_or_exit(target, json_output=json_output) if target is not None else None
+    kwargs: dict[str, Any] = {"dry_run": dry_run, "runner": runner_from(ctx), **(extra_kwargs or {})}
+    if pass_profile_path and target is not None:
+        kwargs["profile_path"] = target
+    try:
         result = phase_fn(loaded, **kwargs)
-        echo_result(result, json_output=json_output, dry_run=dry_run)
-        exit_for(result)
+    except catch_errors as exc:  # type: ignore[misc]
+        fail(str(exc), json_output=json_output, code=1)
+    echo_result(result, json_output=json_output, dry_run=dry_run)
+    exit_for(result)
+    return result
+
+
+def register_phase_command(
+    app: typer.Typer, name: str, phase_fn: Any, *, help_text: str, pass_profile_path: bool = False,
+    hidden: bool = False, catch_errors: tuple[type[Exception], ...] = (), extra_kwargs: dict[str, Any] | None = None,
+) -> None:
+    """Register a standard `--profile`/`--config`/`--dry-run`/`--json` CLI command for a phase callable or phase name."""
+    def callback(
+        ctx: typer.Context, profile: OptionalProfilePath = None, config_dir: ConfigDirOption = None,
+        dry_run: DryRunFlag = False, json_output: JsonFlag = False,
+    ) -> None:
+        if isinstance(phase_fn, str):
+            run_named_phase(ctx, resolve_profile_arg(profile, config_dir, json_output=json_output),
+                            phase_fn, dry_run=dry_run, json_output=json_output)
+            return
+        invoke_phase_command(
+            ctx, profile, config_dir, phase_fn, dry_run=dry_run, json_output=json_output,
+            pass_profile_path=pass_profile_path, catch_errors=catch_errors, extra_kwargs=extra_kwargs,
+        )
 
     callback.__doc__ = help_text
     app.command(name, hidden=hidden)(callback)

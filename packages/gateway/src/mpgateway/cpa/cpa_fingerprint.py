@@ -27,6 +27,7 @@ import sys
 import tempfile
 import threading
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -43,6 +44,44 @@ _WANTED_HEADERS = {"user-agent": "ua", "x-stainless-package-version": "pkg", "x-
                    "x-stainless-os": "os", "x-stainless-arch": "arch", "x-stainless-timeout": "timeout"}
 VERSION_WAIT_S = 8.0
 PROBE_TIMEOUT_S = 30.0
+DEFAULT_CONF = "/opt/homebrew/etc/cliproxyapi.conf"
+
+
+@dataclass(frozen=True)
+class FingerprintOptions:
+    """Typed CLI options shared by standalone ``mpclaude-cpa-fingerprint``, ``ucp-ctl cpa``, and CPA phases."""
+
+    conf: Path | None = None
+    baseline: Path | None = None
+    claude: str | None = None
+    brew: str | None = None
+    no_restart: bool = False
+    dry_run: bool = False
+
+
+def add_fingerprint_options(
+    parser: argparse.ArgumentParser, *, default_conf: Path | None = None, default_baseline: Path | None = None,
+    default_claude: str | None = None, default_brew: str | None = None, include_dry_run: bool = False,
+) -> argparse.ArgumentParser:
+    """Register the shared CPA fingerprint CLI flags onto ``parser``."""
+    parser.add_argument("--conf", type=Path, default=default_conf, help="CPA config path override.")
+    parser.add_argument("--baseline", type=Path, default=default_baseline, help="Gateway client baseline JSON override.")
+    parser.add_argument("--claude", default=default_claude, help="Claude Code binary path override.")
+    parser.add_argument("--brew", default=default_brew, help="Homebrew binary path override.")
+    parser.add_argument("--no-restart", action="store_true", help="Do not restart CPA after updating fingerprint.")
+    if include_dry_run:
+        parser.add_argument("--dry-run", action="store_true", help="Report without measuring or mutating CPA config.")
+        parser.add_argument("--check", action="store_true", help="Alias for --dry-run.")
+    return parser
+
+
+def fingerprint_options_from_namespace(parsed: argparse.Namespace) -> FingerprintOptions:
+    """Convert a parsed argparse namespace into a typed :class:`FingerprintOptions`."""
+    return FingerprintOptions(
+        conf=parsed.conf, baseline=parsed.baseline, claude=parsed.claude, brew=parsed.brew,
+        no_restart=bool(parsed.no_restart),
+        dry_run=bool(getattr(parsed, "dry_run", False) or getattr(parsed, "check", False)),
+    )
 
 
 class ProbeError(RuntimeError):
@@ -222,19 +261,20 @@ def run(conf: Path, baseline: Path | None, *, claude: str | None, brew: str, res
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="mpclaude-cpa-fingerprint", description=__doc__.splitlines()[0])
-    parser.add_argument("--conf", type=Path, default=Path(os.environ.get("CPA_CONF") or "/opt/homebrew/etc/cliproxyapi.conf"))
-    parser.add_argument("--baseline", type=Path, help="gateway client baseline JSON (single-file bind mount)")
-    parser.add_argument("--claude", default=shutil.which("claude"))
-    parser.add_argument("--brew", default=shutil.which("brew") or "/opt/homebrew/bin/brew")
-    parser.add_argument("--no-restart", action="store_true")
-    args = parser.parse_args(argv)
-    no_restart = args.no_restart or os.environ.get("CPA_FP_NO_RESTART") == "1"
+    parser = add_fingerprint_options(
+        argparse.ArgumentParser(prog="mpclaude-cpa-fingerprint", description=__doc__.splitlines()[0]),
+        default_conf=Path(os.environ.get("CPA_CONF") or DEFAULT_CONF),
+        default_claude=shutil.which("claude"),
+        default_brew=shutil.which("brew") or "/opt/homebrew/bin/brew",
+    )
+    opts = fingerprint_options_from_namespace(parser.parse_args(argv))
+    no_restart = opts.no_restart or os.environ.get("CPA_FP_NO_RESTART") == "1"
 
     def out(text: str, err: bool) -> None:
         print(text, file=sys.stderr if err else sys.stdout, flush=True)
 
-    return run(args.conf, args.baseline, claude=args.claude, brew=args.brew, restart=not no_restart, out=out)
+    return run(opts.conf or Path(DEFAULT_CONF), opts.baseline, claude=opts.claude,
+               brew=opts.brew or "/opt/homebrew/bin/brew", restart=not no_restart, out=out)
 
 
 if __name__ == "__main__":

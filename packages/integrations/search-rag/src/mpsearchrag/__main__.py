@@ -11,7 +11,8 @@ from collections.abc import Sequence
 from .manifest import wrapper_manifest
 
 
-def _build_parser() -> argparse.ArgumentParser:
+def main(argv: Sequence[str] | None = None) -> int:
+    """Handle ``--wrapper-manifest`` or start the Uvicorn ASGI server."""
     parser = argparse.ArgumentParser(
         prog="python -m mpsearchrag",
         description="Run the SearXNG-protocol RAG, embeddings, and listwise rerank bridge.",
@@ -20,12 +21,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--host", default=os.environ.get("MPSEARCHRAG_HOST", "127.0.0.1"), help="Bind host.")
     parser.add_argument("--port", type=int, default=int(os.environ.get("MPSEARCHRAG_PORT", "8088")), help="Bind TCP port.")
     parser.add_argument("--log-level", default="info", choices=("critical", "error", "warning", "info", "debug"))
-    return parser
-
-
-def main(argv: Sequence[str] | None = None) -> int:
-    """Handle ``--wrapper-manifest`` or start the Uvicorn ASGI server."""
-    args = _build_parser().parse_args(list(sys.argv[1:] if argv is None else argv))
+    args = parser.parse_args(list(sys.argv[1:] if argv is None else argv))
     if args.wrapper_manifest:
         print(json.dumps(wrapper_manifest(), ensure_ascii=False, indent=2))
         return 0

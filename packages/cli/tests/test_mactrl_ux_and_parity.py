@@ -237,7 +237,7 @@ def test_env_zsh_brew_wrapper_only_intercepts_leaf_mutations_and_fences_preserve
     monkeypatch.setenv("PATH", "/usr/bin:/bin")
     monkeypatch.setenv("MACTRL_PROFILE", str(profile_file))
     monkeypatch.setattr("mpcli.brew.find_brew", lambda: None)
-    monkeypatch.setattr("mpcli.brew.default_brew_prefix", lambda: fake_bin.parent)
+    monkeypatch.setenv("MACTRL_BREW_PREFIX", str(fake_bin.parent))
 
     shell.run_zsh_phase(make_profile(tmp_path, shell_dir=shell_dir), dry_run=False, runner=FakeRunner(strict=True))
     zshrc_text = (home / ".zshrc").read_text()

@@ -7,6 +7,7 @@ import { explainerIcons } from './dom.js';
 
 const TEXT_FILE_RE = /\.(md|markdown|txt|text|tex|bib|rst|org|py|ipynb|js|mjs|ts|tsx|jsx|json|jsonl|ya?ml|toml|ini|cfg|conf|csv|tsv|log|sh|zsh|bash|fish|c|cc|cpp|cxx|h|hpp|rs|go|java|kt|swift|rb|lua|r|jl|m|mm|scala|hs|ml|el|vim|html?|css|scss|xml|svg|sql|diff|patch)$/i;
 const MAX_TEXT_FILE_BYTES = 400 * 1024;
+const RUNTIME_ONLY = new Set(['live', 'workers', 'watch']);
 const PREVIEW_REASONS = Object.freeze({ file_evidence: T.reasonFileEvidence, same_directory: T.reasonSameDirectory, parent_directory: T.reasonParentDirectory });
 
 function readFile(win, file, mode) {
@@ -21,81 +22,87 @@ function readFile(win, file, mode) {
   });
 }
 
-export function createComposer({ controller, kit, picker, window: win = globalThis.window ?? null }) {
+/** Create the persistent composer region; accepts `{ input, controls, prepareDraft, onAccepted }` for Chat or Compute. */
+export function createComposer({
+  controller, kit, picker, window: win = globalThis.window ?? null,
+  input = null, controls = null, prepareDraft = null, onAccepted = null,
+}) {
   let routeMenuOpen = false;
-
+  const c = {
+    routeAction: 'route-menu', attachAction: 'attach', attachIcon: null, pickerAction: 'context-picker',
+    showPeer: true, showMeter: true, showCompact: true, extraBeforeGrow: [],
+    sendAction: 'explainer-start', sendLabel: '↑', ...controls,
+  };
   const wrap = kit.el('div', 'ex-comp-wrap');
   wrap.setAttribute('data-role', 'explainer-composer');
-  const routeSlot = kit.el('div', 'ex-slot');
-  const pickerSlot = kit.el('div', 'ex-slot');
-  const comp = kit.el('div', 'ex-comp');
-  const quoteSlot = kit.el('div', 'ex-slot');
-  const attSlot = kit.el('div', 'ex-attachments');
-  const jobSlot = kit.el('div', 'ex-attachments');
-  const recSlot = kit.el('div', 'ex-slot');
+  const [routeSlot, pickerSlot, quoteSlot, recSlot] = Array.from({ length: 4 }, () => kit.el('div', 'ex-slot'));
+  const attSlot = kit.el('div', 'ex-attachments'), jobSlot = kit.el('div', 'ex-attachments'), comp = kit.el('div', 'ex-comp');
   for (const slot of [routeSlot, pickerSlot, quoteSlot, attSlot, jobSlot, recSlot]) slot.hidden = true;
 
-  const textarea = kit.el('textarea', 'ex-input');
-  textarea.rows = 2;
-  textarea.placeholder = T.composerPlaceholder;
-  textarea.setAttribute('aria-label', T.composerLabel);
-  textarea.setAttribute('data-role', 'explainer-draft');
-  textarea.addEventListener('input', () => controller.setDraft(String(textarea.value ?? ''), { silent: true }));
-  textarea.addEventListener('keydown', (event) => {
-    if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
-      event.preventDefault();
-      void submit();
-    }
-  });
   const inputWrap = kit.el('div', 'ex-comp-in');
-  inputWrap.appendChild(textarea);
+  let textarea;
+  if (input) {
+    textarea = input.textarea;
+    inputWrap.append(...(input.nodes ?? [textarea]));
+  } else {
+    textarea = kit.el('textarea', 'ex-input');
+    textarea.rows = 2; textarea.placeholder = T.composerPlaceholder;
+    textarea.setAttribute('aria-label', T.composerLabel); textarea.setAttribute('data-role', 'explainer-draft');
+    textarea.addEventListener('input', () => controller.setDraft(String(textarea.value ?? ''), { silent: true }));
+    textarea.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); void submit(); } });
+    inputWrap.appendChild(textarea);
+  }
 
   const bar = kit.el('div', 'ex-comp-bar');
   const routePill = kit.button('', 'ctl-sm ex-route-pill', T.routeTitle, () => {
-    routeMenuOpen = !routeMenuOpen;
-    if (routeMenuOpen) picker.setOpen(false);
+    routeMenuOpen = !routeMenuOpen; if (routeMenuOpen) picker.setOpen(false);
     render(controller.state);
     if (routeMenuOpen && !controller.state.config) void controller.refreshConfig();
   });
-  routePill.setAttribute('data-action', 'route-menu');
+  routePill.setAttribute('data-action', c.routeAction);
   const routeLabel = kit.el('span', 'ex-route-label');
   routePill.append(kit.icon(explainerIcons.sliders), routeLabel);
-  const peerToggle = kit.button('', 'ctl-sm ex-peer-toggle', '', () => void controller.togglePeerInquiry());
-  peerToggle.setAttribute('data-action', 'peer-inquiry');
-  // Keep the textarea selection on pointer clicks; keyboard focus still reaches the toggle.
-  peerToggle.addEventListener('mousedown', (event) => {
-    if (kit.doc.activeElement === textarea) event.preventDefault?.();
-  });
+  const peerToggle = c.showPeer ? kit.button('', 'ctl-sm ex-peer-toggle', '', () => void controller.togglePeerInquiry()) : null;
+  if (peerToggle) {
+    peerToggle.setAttribute('data-action', 'peer-inquiry');
+    peerToggle.addEventListener('mousedown', (e) => { if (kit.doc.activeElement === textarea) e.preventDefault?.(); });
+  }
   const fileInput = kit.el('input');
-  fileInput.type = 'file';
-  fileInput.multiple = true;
-  fileInput.hidden = true;
-  fileInput.addEventListener('change', () => {
-    ingestFiles(fileInput.files);
-    fileInput.value = '';
-  });
-  const attachBtn = kit.button('📎', 'ctl-sm', T.attachTitle, () => fileInput.click());
-  attachBtn.setAttribute('data-action', 'attach');
+  fileInput.type = 'file'; fileInput.multiple = true; fileInput.hidden = true;
+  fileInput.addEventListener('change', () => { ingestFiles(fileInput.files); fileInput.value = ''; });
+  const attachBtn = kit.button(c.attachIcon ? '' : '📎', 'ctl-sm', T.attachTitle, () => fileInput.click());
+  attachBtn.setAttribute('data-action', c.attachAction);
+  if (c.attachIcon) attachBtn.appendChild(kit.icon(c.attachIcon));
   const pickerBtn = kit.button(T.addContext, 'ctl-sm ex-ctx-btn', T.addContextTitle, () => {
-    const opened = picker.toggle();
-    if (opened) routeMenuOpen = false;
+    if (picker.toggle()) routeMenuOpen = false;
     render(controller.state);
   });
-  pickerBtn.setAttribute('data-action', 'context-picker');
-  const ctxMeter = kit.el('span', 'ex-ctx-meter', T.contextMeterEmpty);
-  const compactBtn = kit.button(T.compact, 'ctl-sm ex-compact-btn', T.compactTitle, () => void controller.submitAsk('/compact', { compactOnly: true }));
-  compactBtn.setAttribute('data-action', 'compact');
-  const sendBtn = kit.button('↑', 'ctl-sm ex-send-btn', T.sendTitle, () => void submit());
-  sendBtn.setAttribute('data-action', 'explainer-start');
-  sendBtn.setAttribute('aria-label', T.send);
-  bar.append(routePill, peerToggle, attachBtn, pickerBtn, fileInput, ctxMeter, compactBtn, kit.el('span', 'grow'), sendBtn);
-
+  pickerBtn.setAttribute('data-action', c.pickerAction);
+  const ctxMeter = c.showMeter ? kit.el('span', 'ex-ctx-meter', T.contextMeterEmpty) : null;
+  const compactBtn = c.showCompact ? kit.button(T.compact, 'ctl-sm ex-compact-btn', T.compactTitle, () => void controller.submitAsk('/compact', { compactOnly: true })) : null;
+  compactBtn?.setAttribute('data-action', 'compact');
+  const sendBtn = kit.button(c.sendLabel, 'ctl-sm ex-send-btn', T.sendTitle, () => void submit());
+  sendBtn.setAttribute('data-action', c.sendAction); sendBtn.setAttribute('aria-label', T.send);
+  bar.append(...[routePill, peerToggle, attachBtn, pickerBtn, fileInput, ctxMeter, compactBtn, ...c.extraBeforeGrow, kit.el('span', 'grow'), sendBtn].filter(Boolean));
   comp.append(quoteSlot, attSlot, jobSlot, recSlot, inputWrap, bar);
   wrap.append(routeSlot, pickerSlot, comp);
 
-  function submit() {
-    routeMenuOpen = false;
-    picker.setOpen(false);
+  const sendBlocked = (state, compactOnly = false) => Boolean(
+    state.submitting || state.activeJob || (input && state.runtime?.busy) || (!compactOnly && state.peerSaving),
+  );
+
+  async function submit() {
+    const state = controller.state;
+    if (sendBlocked(state)) return null;
+    if (prepareDraft) {
+      const prepared = prepareDraft(state);
+      if (!prepared) return null;
+      closeMenus();
+      const sending = controller.submitAsk(prepared.question, { compactOnly: Boolean(prepared.compactOnly), priorContext: prepared.priorContext || '' });
+      if (controller.state.submitting) onAccepted?.(prepared);
+      return sending;
+    }
+    routeMenuOpen = false; picker.setOpen(false);
     return controller.submitAsk(String(textarea.value ?? ''));
   }
 
@@ -298,6 +305,16 @@ export function createComposer({ controller, kit, picker, window: win = globalTh
   }
 
   function render(state) {
+    if (ctxMeter) {
+      const tokens = Number(state.runtime?.context_tokens || 0);
+      ctxMeter.textContent = tokens > 0 ? T.contextMeter(formatTokens(tokens)) : T.contextMeterEmpty;
+      ctxMeter.title = tokens > 0 ? T.contextMeterTitle : '';
+    }
+    if (compactBtn) compactBtn.disabled = sendBlocked(state, true);
+    sendBtn.disabled = sendBlocked(state);
+    sendBtn.textContent = state.submitting ? '…' : c.sendLabel;
+    if (RUNTIME_ONLY.has(state.change?.kind)) return;
+
     routeSlot.replaceChildren();
     routeSlot.hidden = !(routeMenuOpen && state.config);
     if (routeMenuOpen && state.config) routeSlot.appendChild(renderRouteMenu(state.config));
@@ -308,25 +325,20 @@ export function createComposer({ controller, kit, picker, window: win = globalTh
     renderAttachments(state.pending);
     renderJobs(state);
     renderRecovered(state);
-    if (textarea.value !== state.draft) textarea.value = state.draft;
+    if (!input && textarea.value !== state.draft) textarea.value = state.draft;
     const cfg = state.config;
     routeLabel.textContent = cfg ? `${cfg.main_route || cfg.model_alias || ''} · ${cfg.main_effort || ''} ▾` : '…';
     routePill.setAttribute('aria-expanded', String(routeMenuOpen && Boolean(cfg)));
     pickerBtn.setAttribute('aria-expanded', String(picker.isOpen));
     pickerBtn.classList.toggle('is-active', picker.isOpen);
-    const tokens = Number(state.runtime?.context_tokens || 0);
-    ctxMeter.textContent = tokens > 0 ? T.contextMeter(formatTokens(tokens)) : T.contextMeterEmpty;
-    ctxMeter.title = tokens > 0 ? T.contextMeterTitle : '';
-    const peer = cfg?.peer_inquiry_enabled;
-    const peerLoaded = typeof peer === 'boolean';
-    peerToggle.textContent = peerLoaded ? (peer ? T.peerOn : T.peerOff) : T.peerUnloaded;
-    peerToggle.disabled = !peerLoaded || state.peerSaving;
-    peerToggle.setAttribute('aria-pressed', String(peerLoaded && peer));
-    peerToggle.title = state.peerSaving ? T.peerSaving : peerLoaded ? T.peerTitle : T.peerUnloadedTitle;
-    const busy = state.submitting || Boolean(state.activeJob);
-    compactBtn.disabled = busy;
-    sendBtn.disabled = busy || state.peerSaving;
-    sendBtn.textContent = state.submitting ? '…' : '↑';
+    if (peerToggle) {
+      const peer = cfg?.peer_inquiry_enabled;
+      const peerLoaded = typeof peer === 'boolean';
+      peerToggle.textContent = peerLoaded ? (peer ? T.peerOn : T.peerOff) : T.peerUnloaded;
+      peerToggle.disabled = !peerLoaded || state.peerSaving;
+      peerToggle.setAttribute('aria-pressed', String(peerLoaded && peer));
+      peerToggle.title = state.peerSaving ? T.peerSaving : peerLoaded ? T.peerTitle : T.peerUnloadedTitle;
+    }
   }
 
   function closeMenus() {
@@ -335,5 +347,5 @@ export function createComposer({ controller, kit, picker, window: win = globalTh
     render(controller.state);
   }
 
-  return { element: wrap, bar, textarea, sendBtn, routePill, peerToggle, routeSlot, render, ingestFiles, closeMenus };
+  return { element: wrap, bar, textarea, sendBtn, routePill, peerToggle, routeSlot, render, submit, sendBlocked, ingestFiles, closeMenus };
 }

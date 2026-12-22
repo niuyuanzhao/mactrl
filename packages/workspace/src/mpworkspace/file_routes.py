@@ -7,8 +7,10 @@ to a private temp file, published with a no-overwrite rename, auto-renamed on co
 
 from __future__ import annotations
 
+import asyncio
 import os
 from pathlib import Path
+from typing import Any
 
 from tornado import iostream, web
 
@@ -18,41 +20,32 @@ from mpworkspace.files import (
     UPLOAD_MAX_BYTES,
     FileService,
     UploadSession,
-    parse_byte_range,
 )
-from mpworkspace.handler_base import BaseHandler
+from mpworkspace.handler_base import BaseHandler, json_route, plan_byte_response
 
 _SAME_PAGE_SITES = (None, "same-origin", "none")
 
 
-class _FilesHandler(BaseHandler):
-    """Rewrite listing alias: ``{"items": [...]}`` with nanosecond mtimes."""
-
-    async def get(self) -> None:
-        files: FileService = self.settings["workspace_files"]
-        sort = self.get_query_argument("sort", DEFAULT_DIRECTORY_SORT)
-        items = await self._run(lambda rel, s: files.list_dir(rel, sort=s), self._query_path(""), sort)
-        self.write({"items": items})
+async def _get_files(h: BaseHandler) -> dict[str, Any]:
+    files: FileService = h.settings["workspace_files"]
+    sort = h.get_query_argument("sort", DEFAULT_DIRECTORY_SORT)
+    return {"items": await h._run(lambda rel, s: files.list_dir(rel, sort=s), h._query_path(""), sort)}
 
 
-class _ListHandler(BaseHandler):
-    """Legacy listing: ``{"path", "entries": [{name, dir, size, mtime, cloud?}]}``."""
+async def _get_list(h: BaseHandler) -> tuple[int, dict[str, Any]]:
+    files: FileService = h.settings["workspace_files"]
+    rel = h.get_query_argument("path", "", strip=False)
+    sort = h.get_query_argument("sort", DEFAULT_DIRECTORY_SORT)
+    try:
+        return 200, await h.settings["workspace_pool"].submit(files.list_legacy, rel, sort, timeout=15)
+    except PermissionError:
+        return 403, {"error": "permission"}
+    except (ValueError, OSError):
+        return 403, {"error": "forbidden"}
 
-    async def get(self) -> None:
-        files: FileService = self.settings["workspace_files"]
-        rel = self.get_query_argument("path", "", strip=False)
-        sort = self.get_query_argument("sort", DEFAULT_DIRECTORY_SORT)
-        try:
-            result = await self.settings["workspace_pool"].submit(files.list_legacy, rel, sort, timeout=15)
-        except PermissionError:
-            self.set_status(403)
-            self.write({"error": "permission"})
-            return
-        except (ValueError, OSError):
-            self.set_status(403)
-            self.write({"error": "forbidden"})
-            return
-        self.write(result)
+
+_FilesHandler = json_route(BaseHandler, get=_get_files, name="_FilesHandler")
+_ListHandler = json_route(BaseHandler, get=_get_list, name="_ListHandler")
 
 
 class _FileHandler(BaseHandler):
@@ -94,33 +87,19 @@ class _FileHandler(BaseHandler):
             return
         await self._send_binary(Path(plan["path"]), plan["size"], plan.get("ver", ""))
 
-    def _etag_match(self, etag: str) -> bool:
-        header = self.request.headers.get("If-None-Match") or ""
-        return any(token.strip() in ("*", etag, "W/" + etag) for token in header.split(",") if token.strip())
-
     async def _send_binary(self, path: Path, size: int, ver: str) -> None:
-        self.set_header("Accept-Ranges", "bytes")
-        if ver:
-            etag = f'"{ver}"'
-            self.set_header("ETag", etag)
+        etag = f'"{ver}"' if ver else None
+        if etag:
             self.set_header("Cache-Control", "private, no-cache")
-            if "Range" not in self.request.headers and self._etag_match(etag):
-                self.set_status(304)
-                self.finish()
-                return
-        byte_range = parse_byte_range(self.request.headers.get("Range"), size)
-        if byte_range == "invalid":
-            self.set_status(416)
-            self.set_header("Content-Range", f"bytes */{size}")
+        status, extra_headers, window = plan_byte_response(size, etag, self.request.headers, weak_etag=True)
+        for key, value in extra_headers.items():
+            self.set_header(key, value)
+        if status != 200:
+            self.set_status(status)
+        if window is None:
             self.finish()
             return
-        start, length = 0, size
-        if byte_range is not None:
-            start, end = byte_range
-            length = end - start + 1
-            self.set_status(206)
-            self.set_header("Content-Range", f"bytes {start}-{end}/{size}")
-        self.set_header("Content-Length", str(length))
+        start, length = window
         await self._stream(path, start, length)
         self.finish()
 
@@ -147,14 +126,19 @@ class _FileHandler(BaseHandler):
 
 @web.stream_request_body
 class _UploadHandler(BaseHandler):
-    """Stream the request body to a private temp file in the target folder; publish without overwrite."""
+    """Stream the request body off-loop to a private temp file; publish with a single terminal owner."""
 
     _session: UploadSession | None = None
     _error: str | None = None
+    _write_lock: asyncio.Lock | None = None
+    _aborted = False
 
-    def _prepare_body_buffer(self) -> None:
+    async def prepare(self) -> None:
+        if not await self._admit():
+            return
         if self.request.connection is not None:
             self.request.connection.set_max_body_size(UPLOAD_MAX_BYTES + 1024 * 1024)
+        self._write_lock = asyncio.Lock()
         files: FileService = self.settings["workspace_files"]
         directory = self.get_query_argument("path", None, strip=False)
         name = self.get_query_argument("name", None, strip=False)
@@ -165,24 +149,45 @@ class _UploadHandler(BaseHandler):
         except ValueError:
             declared = 0
         try:
-            self._session = files.begin_upload(directory or "", name or "", declared)
+            self._session = await self.settings["workspace_pool"].submit(
+                files.begin_upload, directory or "", name or "", declared, timeout=15,
+            )
         except ValueError as exc:
             self._error = str(exc)
 
-    def data_received(self, chunk: bytes) -> None:
-        if self._error is not None or self._session is None:
+    def _schedule_abort(self) -> None:
+        session, self._session = self._session, None
+        if session is None or session.published or self._aborted:
             return
+        self._aborted = True
+        pool = self.settings["workspace_pool"]
         try:
-            self._session.write(chunk)
-        except ValueError as exc:
-            self._error = str(exc)
-            self._session.abort()
+            task = asyncio.get_running_loop().create_task(pool.submit(session.abort, timeout=15))
+            task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+        except RuntimeError:
+            session.abort()
+
+    async def data_received(self, chunk: bytes) -> None:
+        if self._error is not None or self._session is None or self._aborted:
+            return
+        assert self._write_lock is not None
+        async with self._write_lock:
+            session = self._session
+            if self._error is not None or session is None or self._aborted:
+                return
+            try:
+                await self.settings["workspace_pool"].submit(session.write, chunk, timeout=60)
+            except ValueError as exc:
+                self._error = str(exc)
+                self._schedule_abort()
 
     async def post(self) -> None:
+        if self._write_lock is not None:
+            async with self._write_lock:
+                pass
         session = self._session
         if self._error is not None or session is None:
-            if session is not None:
-                session.abort()
+            self._schedule_abort()
             error = self._error or "path"
             self.set_status(413 if error in ("too_big", "no_space") else 400)
             self.write({"error": error})
@@ -201,45 +206,36 @@ class _UploadHandler(BaseHandler):
             self.set_status(500)
             self.write({"error": "rename"})
             return
+        self._session = None
         self.settings["workspace_files"].invalidate_stat(receipt["path"])
         self.write({key: value for key, value in receipt.items() if key != "path"})
 
     def on_connection_close(self) -> None:
-        if self._session is not None:
-            self._session.abort()
+        self._schedule_abort()
         super().on_connection_close()
 
     def on_finish(self) -> None:
-        if self._session is not None and not self._session.published:
-            self._session.abort()
+        self._schedule_abort()
 
 
-class _FolderCreateHandler(BaseHandler):
-    """POST {rel, name}: create one folder beneath the docs root without following links."""
+async def _post_folder_create(handler: BaseHandler) -> tuple[int, dict[str, Any]]:
+    if handler.request.headers.get("Sec-Fetch-Site") not in _SAME_PAGE_SITES:
+        return 403, {"ok": False, "why": "cross_site"}
+    try:
+        payload = handler._json()
+    except web.HTTPError:
+        return 400, {"ok": False, "why": "bad_json"}
+    if not isinstance(payload, dict) or set(payload) != {"rel", "name"}:
+        return 400, {"ok": False, "why": "bad_params"}
+    files: FileService = handler.settings["workspace_files"]
+    return await handler.settings["workspace_pool"].submit(
+        files.create_folder, payload["rel"], payload["name"], timeout=15,
+    )
 
-    _json_errors = True
 
-    def _reject(self, status: int, why: str) -> None:
-        self.set_status(status)
-        self.write({"ok": False, "why": why})
-
-    async def post(self) -> None:
-        if self.request.headers.get("Sec-Fetch-Site") not in _SAME_PAGE_SITES:
-            self._reject(403, "cross_site")
-            return
-        try:
-            payload = self._json()
-        except web.HTTPError:
-            self._reject(400, "bad_json")
-            return
-        if not isinstance(payload, dict) or set(payload) != {"rel", "name"}:
-            self._reject(400, "bad_params")
-            return
-        files: FileService = self.settings["workspace_files"]
-        status, reply = await self.settings["workspace_pool"].submit(
-            files.create_folder, payload["rel"], payload["name"], timeout=15)
-        self.set_status(status)
-        self.write(reply)
+_FolderCreateHandler = json_route(
+    BaseHandler, post=_post_folder_create, json_errors=True, name="_FolderCreateHandler",
+)
 
 
 def file_routes() -> list[tuple]:

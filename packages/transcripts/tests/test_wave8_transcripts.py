@@ -148,8 +148,19 @@ def test_legacy_transcript_turns_route_pairs_tools_and_serves_assets(tmp_path: P
             tool = next(b for b in page["paired_turns"][1]["blocks"] if b["type"] == "tool_use")
             assert tool["result"]["text"] == "file body" and tool["subagent"]["agent_id"] == "ab12cd"
             image = tool["result"]["images"][0]
+            assert image["url"] == f"/api/transcript/asset/{image['filename']}"
             asset = await http.fetch(base + image["url"], headers=headers)
-            assert asset.code == 200 and asset.headers["Content-Type"] == "image/png"
+            assert asset.body == base64.b64decode(_PNG) and asset.headers["Content-Type"] == "image/png"
+            assert asset.headers["Cache-Control"] == "private, max-age=86400"
+            assert asset.headers["X-Content-Type-Options"] == "nosniff" and "Content-Security-Policy" not in asset.headers
+            arbitrary = config.state_dir / "transcript-assets" / "asset.svg"
+            arbitrary.write_text("<svg/>", encoding="utf-8")
+            plural = await http.fetch(base + "/api/transcripts/asset?rel=asset.svg", headers=headers)
+            assert plural.body == b"<svg/>" and plural.headers["Content-Type"] == "image/svg+xml"
+            assert plural.headers["Cache-Control"] == "no-store"
+            assert plural.headers["Content-Security-Policy"] == "sandbox; default-src 'none'"
+            singular = await http.fetch(base + "/api/transcript/asset/asset.svg", headers=headers, raise_error=False)
+            assert singular.code == 404
             assert page["subagents"] == [{**page["subagents"][0], "agent_id": "ab12cd", "preview": "Check the proof"}]
             sub = json.loads((await http.fetch(f"{base}/api/transcript/turns?sid={SID}&agent_id=ab12cd",
                                                headers=headers)).body)

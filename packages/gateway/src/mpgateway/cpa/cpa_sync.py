@@ -56,19 +56,37 @@ def default_paths(env: Mapping[str, str] | None = None) -> dict[str, Path]:
     }
 
 
-def cpa_models(text: str, base: str, *, transport: httpx.BaseTransport | None = None) -> set[str] | None:
-    """Model ids CPA lists for the config's first client key; None when unknown."""
+def observed_models(
+    text: str, base: str, *, accept: Callable[[set[str] | None], bool] | None = None, settle_s: float = 0.0,
+    transport: httpx.BaseTransport | None = None, sleep: Callable[[float], None] = time.sleep, interval_s: float = 0.5,
+) -> tuple[set[str] | None, bool]:
+    """Observe CPA ``/v1/models`` with one scoped client/key until ``accept`` passes or deadline expires."""
     key = client_key(text)
     if not key:
-        return None
-    try:
-        with httpx.Client(transport=transport, timeout=5.0) as client:
-            response = client.get(base.rstrip("/") + "/v1/models", headers={"Authorization": "Bearer " + key})
-            response.raise_for_status()
-            data = response.json()
-    except (httpx.HTTPError, ValueError):
-        return None
-    return {item.get("id") for item in data.get("data", []) if isinstance(item, dict)}
+        return None, False
+    url, deadline = base.rstrip("/") + "/v1/models", time.monotonic() + max(0.0, settle_s)
+    with httpx.Client(transport=transport, timeout=5.0) as client:
+        while True:
+            try:
+                response = client.get(url, headers={"Authorization": "Bearer " + key})
+                response.raise_for_status()
+                ids: set[str] | None = {
+                    item.get("id") for item in response.json().get("data", []) if isinstance(item, dict)
+                }
+            except (httpx.HTTPError, ValueError):
+                ids = None
+            if accept is None:
+                return ids, ids is not None
+            if accept(ids):
+                return ids, True
+            if settle_s <= 0.0 or time.monotonic() >= deadline:
+                return ids, False
+            sleep(interval_s)
+
+
+def cpa_models(text: str, base: str, *, transport: httpx.BaseTransport | None = None) -> set[str] | None:
+    """Model ids CPA lists for the config's first client key; None when unknown."""
+    return observed_models(text, base, transport=transport)[0]
 
 
 def _listed(items: Mapping[str, Any], ids: set[str] | None) -> dict[str, bool | None]:
@@ -176,11 +194,13 @@ def run(args: argparse.Namespace, *, out: Callable[[str, bool], None],
     elif not readonly and groups and stat.S_IMODE(conf.stat().st_mode) & 0o077:
         os.chmod(conf, 0o600)
 
-    lists = _listed(items, cpa_models(new_text, args.cpa_base, transport=transport))
-    deadline = time.monotonic() + (args.settle if changed else 0)
-    while changed and not _settled(items, lists) and time.monotonic() < deadline:
-        sleep(0.5)
-        lists = _listed(items, cpa_models(new_text, args.cpa_base, transport=transport))
+    ids, _ = observed_models(
+        new_text, args.cpa_base,
+        accept=lambda obs: _settled(items, _listed(items, obs)),
+        settle_s=args.settle if changed else 0.0,
+        transport=transport, sleep=sleep,
+    )
+    lists = _listed(items, ids)
 
     status = overrides.status_doc(items, declaration_sha=decl_sha, accounts=accounts, unreadable=unreadable,
                                   cpa_lists=lists, error=None)

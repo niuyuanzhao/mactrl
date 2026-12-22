@@ -12,26 +12,24 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import platform
-import re
 import shutil
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
-import yaml
+from yaml import YAMLError
 
-from mpcore.launchd import ServiceSpec
-from mpcore.paths import brew_prefix as _core_brew_prefix
+from mpcore.plugin_manifest import load_service_profile_bundle
 from mpcore.process import run_argv
 
 from .cpa import (
     CPA_OVERRIDES_SERVICE,
     CPA_SETTINGS_ENV,
-    CpaSettings,
+    _profile_gateway_path,
+    _profile_plugin_path,
     cpa_chores,
+    cpa_fingerprint,
     cpa_keys,
     cpa_sync,
     install_cpa_service,
@@ -57,154 +55,7 @@ _SYNCS: dict[str, Callable[..., SyncOutcome]] = {
     "model-context": model_context.sync,
 }
 CPA_COMMANDS = ("cpa", "cpa-session", "cpa-overrides", "cpa-sweep-leftovers", "cpa-keys")
-_TEMPLATE_RE = re.compile(r"\{([a-z0-9_]+)\}")
-_PROFILE_ENV_KEYS = ("MACTRL_PROFILE", "MACCTL_PROFILE")
 _SETTINGS_DIR_ENV = "MPGATEWAY_SETTINGS_DIR"
-
-
-def _default_brew_prefix(env: Mapping[str, str] | None = None) -> str:
-    return str(_core_brew_prefix(env=env))
-
-
-def _expand_templates(value: Any, variables: Mapping[str, str]) -> Any:
-    """Recursively expand ``{name}`` placeholders in YAML values."""
-    from mpcore.plugin_manifest import expand_templates
-
-    return expand_templates(value, variables, pattern=_TEMPLATE_RE)
-
-
-def _anchor_path(raw: Any, base: Path) -> str | None:
-    if not raw or not isinstance(raw, str):
-        return None
-    expanded = Path(raw).expanduser()
-    return str(expanded if expanded.is_absolute() else (base / expanded).resolve())
-
-
-def _build_host_lite(host_data: Any) -> Any:
-    if not isinstance(host_data, Mapping):
-        return None
-    anchor_raw = host_data.get("anchor")
-    anchor_ns = None
-    if isinstance(anchor_raw, Mapping):
-        app_path = str(anchor_raw.get("app_path") or "~/Applications/Platform Host.app")
-        exe_name = str(anchor_raw.get("executable_name") or "platform-host")
-        executable = Path(app_path).expanduser() / "Contents" / "MacOS" / exe_name
-        anchor_ns = SimpleNamespace(**dict(anchor_raw), executable=executable)
-    return SimpleNamespace(**{**dict(host_data), "anchor": anchor_ns})
-
-
-def _load_profile_lite(profile_path: Path | str | None = None, *, env: Mapping[str, str] | None = None) -> Any:
-    """Load a standalone lightweight profile from YAML using ``mpcore.plugin_manifest.load_service_profile_yaml``.
-
-    Avoids importing ``mpcli`` so ``mpgateway`` stays strictly independent in the package DAG.
-    """
-    from mpcore.plugin_manifest import load_service_profile_yaml
-
-    source = os.environ if env is None else env
-    brew_env = dict(source)
-    if "MACTRL_BREW_PREFIX" not in brew_env:
-        brew_env["MACTRL_BREW_PREFIX"] = _default_brew_prefix(source)
-    base_profile = load_service_profile_yaml(profile_path, env=brew_env)
-    if base_profile is None:
-        return None
-    path = Path(base_profile.profile_path)
-    loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
-    if not isinstance(loaded, Mapping):
-        return None
-
-    home_str = str(Path(brew_env.get("HOME") or Path.home()))
-    profile_dir_str = str(path.parent)
-    local_bin_str = str(Path(home_str) / ".local" / "bin")
-    brew_prefix_str = brew_env["MACTRL_BREW_PREFIX"]
-    state_dir_str = str(base_profile.state_dir or "")
-    cache_dir_str = str(base_profile.cache_dir or "")
-    template_vars = {
-        "home": home_str,
-        "profile": str(path),
-        "profile_dir": profile_dir_str,
-        "local_bin": local_bin_str,
-        "brew_prefix": brew_prefix_str,
-        "state_dir": state_dir_str,
-        "cache_dir": cache_dir_str,
-    }
-    expanded = _expand_templates(dict(loaded), template_vars)
-
-    machine_raw = expanded.get("machine")
-    machine_dict = dict(machine_raw) if isinstance(machine_raw, Mapping) else {}
-    for key in ("packages_dir", "shell_dir", "host_dir", "update_lock", "cpa_settings", "claude_settings"):
-        if key in machine_dict and machine_dict[key] is not None:
-            machine_dict[key] = _anchor_path(machine_dict[key], path.parent)
-    machine_ns = SimpleNamespace(**machine_dict)
-
-    host_data: Any = expanded.get("host")
-    if host_data is None and machine_dict.get("host_dir"):
-        host_yaml = Path(machine_dict["host_dir"]) / "host.yaml"
-        if host_yaml.is_file():
-            try:
-                parsed_host = yaml.safe_load(host_yaml.read_text(encoding="utf-8"))
-            except (OSError, yaml.YAMLError):
-                parsed_host = None
-            if isinstance(parsed_host, Mapping):
-                host_data = _expand_templates(dict(parsed_host), template_vars)
-    host_ns = _build_host_lite(host_data)
-
-    plugins_raw = expanded.get("plugins")
-    plugins_list: list[dict[str, Any]] = []
-    if isinstance(plugins_raw, list):
-        for entry in plugins_raw:
-            if not isinstance(entry, Mapping):
-                continue
-            item = dict(entry)
-            raw_vars = item.get("vars")
-            if isinstance(raw_vars, Mapping):
-                vars_dict = dict(raw_vars)
-                for key in ("cpa_settings", "gateway_settings_dir", "claude_settings"):
-                    if key in vars_dict and vars_dict[key] is not None:
-                        vars_dict[key] = _anchor_path(vars_dict[key], path.parent)
-                item["vars"] = vars_dict
-            plugins_list.append(item)
-
-    containers = expanded.get("containers")
-    return SimpleNamespace(
-        profile_path=str(path),
-        state_dir=state_dir_str or None,
-        cache_dir=cache_dir_str or None,
-        enabled_modules=list(base_profile.enabled_modules),
-        service_modules=dict(base_profile.service_modules),
-        service_retired_labels=dict(base_profile.service_retired_labels),
-        services=list(base_profile.services),
-        machine=machine_ns,
-        host=host_ns,
-        containers=containers,
-        plugins=plugins_list,
-    )
-
-
-def _plugin_var(profile: Any, key: str) -> str | None:
-    """Return the first active plugin's ``vars[key]`` string from a profile, if any."""
-    plugins = getattr(profile, "plugins", None)
-    if not isinstance(plugins, (list, tuple)):
-        return None
-    enabled_raw = getattr(profile, "enabled_modules", None)
-    enabled_modules = set(enabled_raw) if isinstance(enabled_raw, (list, tuple, set, frozenset)) and enabled_raw else None
-    for entry in plugins:
-        if isinstance(entry, Mapping):
-            enabled = entry.get("enabled", True)
-            module = entry.get("module")
-            variables = entry.get("vars")
-        else:
-            enabled = getattr(entry, "enabled", True)
-            module = getattr(entry, "module", None)
-            variables = getattr(entry, "vars", None)
-        if enabled is False:
-            continue
-        if module and enabled_modules is not None and module not in enabled_modules:
-            continue
-        if isinstance(variables, Mapping):
-            val = variables.get(key)
-            if isinstance(val, str) and val.strip():
-                return val.strip()
-    return None
 
 
 def _resolve_gateway_settings_dir(
@@ -221,15 +72,9 @@ def _resolve_gateway_settings_dir(
     if env_dir:
         return Path(env_dir).expanduser()
     if profile is not None:
-        plugin_dir = _plugin_var(profile, "gateway_settings_dir")
-        if plugin_dir:
-            return Path(plugin_dir).expanduser()
-        containers = profile.get("containers") if isinstance(profile, Mapping) else getattr(profile, "containers", None)
-        gateway = containers.get("gateway") if isinstance(containers, Mapping) else getattr(containers, "gateway", None)
-        declared = gateway.get("settings_dir") if isinstance(gateway, Mapping) else getattr(gateway, "settings_dir", None)
-        if isinstance(declared, str) and declared.strip():
-            return Path(declared).expanduser()
-        resolved = resolve_settings_dir(profile, env={})
+        resolved = (_profile_plugin_path(profile, "gateway_settings_dir")
+                    or _profile_gateway_path(profile, "settings_dir")
+                    or resolve_settings_dir(profile, env={}))
         if resolved is not None:
             return resolved
     cpa_env = (source.get(CPA_SETTINGS_ENV) or "").strip()
@@ -252,21 +97,6 @@ def _parser(name: str) -> argparse.ArgumentParser:
         for source in ("desktop", "cli", "cpa"):
             parser.add_argument(f"--{source}", help=f"Antigravity extraction {source} binary override.")
     return parser
-
-
-def _cpa_flags(settings: CpaSettings) -> list[str]:
-    flags: list[str] = []
-    for flag, value in (
-        ("--conf", settings.cpa_conf),
-        ("--auth-dir", settings.cpa_auth_dir),
-        ("--declaration", settings.cpa_declaration),
-        ("--status-file", settings.cpa_status),
-        ("--policy", settings.cpa_policy),
-        ("--management-env", settings.cpa_management_env),
-    ):
-        if value is not None:
-            flags += [flag, str(value)]
-    return flags
 
 
 def _print_result(result: dict[str, Any], *, as_json: bool = False) -> int:
@@ -375,31 +205,17 @@ def run_sync(
     return outcome.exit_code
 
 
-def _build_cpa_fingerprint_parser(prog: str, *, description: str) -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog=prog, description=description, allow_abbrev=False)
-    parser.add_argument("--conf", type=Path, default=None, help="CPA config path override.")
-    parser.add_argument("--baseline", type=Path, default=None, help="Gateway client baseline JSON override.")
-    parser.add_argument("--claude", default=None, help="Claude Code binary path override.")
-    parser.add_argument("--brew", default=None, help="Homebrew binary path override.")
-    parser.add_argument("--no-restart", action="store_true", help="Do not restart CPA after updating fingerprint.")
-    parser.add_argument("--dry-run", action="store_true", help="Report without measuring or mutating CPA config.")
-    parser.add_argument("--check", action="store_true", help="Alias for --dry-run.")
-    return parser
-
-
-def _fingerprint_passthrough_args(parsed: argparse.Namespace) -> list[str]:
-    extra: list[str] = []
-    if parsed.conf is not None:
-        extra += ["--conf", str(parsed.conf)]
-    if parsed.baseline is not None:
-        extra += ["--baseline", str(parsed.baseline)]
-    if parsed.claude is not None:
-        extra += ["--claude", str(parsed.claude)]
-    if parsed.brew is not None:
-        extra += ["--brew", str(parsed.brew)]
-    if parsed.no_restart:
-        extra.append("--no-restart")
-    return extra
+def _parse_cpa_fingerprint_options(
+    prog: str, *, description: str, argv: Sequence[str],
+) -> tuple[cpa_fingerprint.FingerprintOptions | None, int]:
+    parser = cpa_fingerprint.add_fingerprint_options(
+        argparse.ArgumentParser(prog=prog, description=description, allow_abbrev=False),
+        include_dry_run=True,
+    )
+    try:
+        return cpa_fingerprint.fingerprint_options_from_namespace(parser.parse_args(list(argv))), 0
+    except SystemExit as exc:
+        return None, (0 if exc.code == 0 else 2)
 
 
 def _build_cpa_overrides_parser() -> argparse.ArgumentParser:
@@ -431,43 +247,33 @@ def _run_cpa_command(profile: Any, name: str, argv: Sequence[str]) -> int:
     settings = resolve_cpa_settings(profile)
     args = list(argv)
     if name == "cpa":
-        if args[:1] == ["fingerprint"]:
-            parser = _build_cpa_fingerprint_parser(
-                "ucp-ctl cpa fingerprint",
-                description="Measure local Claude Code fingerprint and sync CPA header defaults.",
-            )
-            try:
-                parsed = parser.parse_args(args[1:])
-            except SystemExit as exc:
-                return 0 if exc.code == 0 else 2
-            dry_run = bool(parsed.dry_run or parsed.check)
-            passthrough = _fingerprint_passthrough_args(parsed)
-            return _print_result(cpa_phases.run_fingerprint_step(settings, dry_run=dry_run, extra_args=passthrough))
-        parser = _build_cpa_fingerprint_parser(
-            "ucp-ctl cpa",
+        fp_only = args[:1] == ["fingerprint"]
+        opts, rc = _parse_cpa_fingerprint_options(
+            "ucp-ctl cpa fingerprint" if fp_only else "ucp-ctl cpa",
             description=(
+                "Measure local Claude Code fingerprint and sync CPA header defaults."
+                if fp_only else
                 "Run CPA OpenCode session sync, session supervisor respawn, Claude fingerprint sync, "
                 "and leftover sweep (use `ucp-ctl cpa fingerprint` to run fingerprint sync alone)."
             ),
+            argv=args[1:] if fp_only else args,
         )
-        try:
-            parsed = parser.parse_args(args)
-        except SystemExit as exc:
-            return 0 if exc.code == 0 else 2
-        dry_run = bool(parsed.dry_run or parsed.check)
-        passthrough = _fingerprint_passthrough_args(parsed)
+        if opts is None:
+            return rc
+        if fp_only:
+            return _print_result(cpa_phases.run_fingerprint_step(settings, dry_run=opts.dry_run, extra_args=opts))
         session_argv = [
             "opencode-session",
             *(["--config", str(settings.cpa_conf)] if settings.cpa_conf else []),
-            *(["--check"] if dry_run else []),
+            *(["--check"] if opts.dry_run else []),
         ]
         session_rc = cpa_chores.main(session_argv)
-        supervisor = None if dry_run else _find_session_supervisor()
+        supervisor = None if opts.dry_run else _find_session_supervisor()
         respawn_rc = _run_session_respawn(supervisor) if supervisor else 0
-        fp_rc = _print_result(cpa_phases.run_fingerprint_step(settings, dry_run=dry_run, extra_args=passthrough))
+        fp_rc = _print_result(cpa_phases.run_fingerprint_step(settings, dry_run=opts.dry_run, extra_args=opts))
         if supervisor and respawn_rc != 0:
             respawn_rc = _run_session_respawn(supervisor)
-        _print_result(cpa_phases.run_sweep_leftovers_phase(profile, dry_run=dry_run))
+        _print_result(cpa_phases.run_sweep_leftovers_phase(profile, dry_run=opts.dry_run))
         return fp_rc or respawn_rc or session_rc
     if name == "cpa-session":
         try:
@@ -509,7 +315,7 @@ def _run_cpa_command(profile: Any, name: str, argv: Sequence[str]) -> int:
             return _service_command(profile, CPA_OVERRIDES_SERVICE, action, check=check)
         if args[:1] not in (["-h"], ["--help"]) and (args[:1] == ["status"] or "--agent" in args):
             try:
-                return cpa_sync.main([*args, *_cpa_flags(settings)])
+                return cpa_sync.main([*args, *cpa_phases.cpa_sync_flags(settings)])
             except SystemExit as exc:
                 return 0 if exc.code == 0 else 2
         parser = _build_cpa_overrides_parser()
@@ -618,26 +424,27 @@ def _extract_global_flags(argv: Sequence[str]) -> tuple[str | None, str | None, 
 def main(argv: Sequence[str] | None = None) -> int:
     """Entry point for ``ucp-ctl`` / ``python -m mpgateway.commands`` / ``python -m mpgateway.features``."""
     raw = list(sys.argv[1:] if argv is None else argv)
-    if raw[:1] == ["--wrapper-manifest"]:
-        print(json.dumps(wrapper_manifest(), ensure_ascii=False, indent=2))
-        return 0
     try:
         profile_arg, settings_dir_arg, rest = _extract_global_flags(raw)
     except ValueError as exc:
         print(f"ucp-ctl: {exc}", file=sys.stderr)
         return 2
-    if rest[:1] == ["--wrapper-manifest"]:
-        print(json.dumps(wrapper_manifest(), ensure_ascii=False, indent=2))
-        return 0
     all_cmds = ",".join((*RECORDS, "agy-gate", *CPA_COMMANDS))
     if not rest or rest[0] in ("-h", "--help"):
         print(f"usage: ucp-ctl [--profile PATH] [--settings-dir PATH] [--wrapper-manifest] {{{all_cmds}}} [flags]")
         return 0 if rest else 2
-    if profile_arg is not None and not Path(profile_arg).expanduser().is_file():
+    name, *args = rest
+    if name == "--wrapper-manifest" or args[:1] == ["--wrapper-manifest"]:
+        return macctl_command(None, name, args)
+    try:
+        profile = load_service_profile_bundle(profile_arg, strict=profile_arg is not None)
+    except FileNotFoundError:
         print(f"ucp-ctl: profile file not found: {profile_arg}", file=sys.stderr)
         return 2
-    profile = _load_profile_lite(profile_arg)
-    return macctl_command(profile, rest[0], rest[1:], settings_dir=settings_dir_arg)
+    except (OSError, ValueError, YAMLError):
+        print("ucp-ctl: cannot load service profile", file=sys.stderr)
+        return 2
+    return macctl_command(profile, name, args, settings_dir=settings_dir_arg)
 
 
 if __name__ == "__main__":

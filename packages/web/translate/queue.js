@@ -6,8 +6,8 @@
 // re-runs just stage 2. A 503 marks the queue dead once; cancel() aborts every request in flight.
 import { TRANSLATE_TARGET, cacheKey, packEnv, unpackEnv } from './cache.js';
 import {
-  canonS1, checkPageProse, foldCont, neighbour, pageBlocks, pageSeam, parseEnBlocks, proseSendIds, referenceMask,
-  replyBlocks, s1Ctx, seamAfter, seamHeadIdx, seamTailIdx, slotOf, zhStream,
+  CONT_ANY, CTX_CHARS, canonS1, checkPageProse, ctxClean, foldCont, neighbour, pageBlocks, pageSeam, parseEnBlocks,
+  parseZhBlocks, proseSendIds, referenceMask, replyBlocks, s1Ctx, seamAfter, seamHeadIdx, seamTailIdx, slotOf, zhStream,
 } from './stages.js';
 
 export const QUEUE_LIMITS = Object.freeze({ batch: 8, textConcurrency: 3, pageConcurrency: 3 });
@@ -29,16 +29,21 @@ export function unitCacheKey(u) {
  * Create a queue. `pages()` returns the ordered page units (neighbour context, reference mask);
  * `src()` the current file path for cache tagging; `onDone(u, res)` receives {ok, text} (text) or
  * {ok, en, zh} / {ok:false, stage?, error, en?} (page); `onProgress()` fires on queue changes.
+ * `retryBlock(u, index)` retries a zero-based original page block and publishes only a valid repair.
  */
 export function createTranslationQueue({
   api, cache, mode = 'text', pages = () => [], src = () => '', onDone, onProgress = () => {}, target = TRANSLATE_TARGET,
 } = {}) {
   if (!api || typeof api.postJson !== 'function' || !cache) throw new TypeError('Expected an API client and a cache client.');
   const abort = new AbortController();
+  const { signal } = abort;
+  const sourceGen = cache.sourceGeneration;
+  const stageOnes = new WeakMap();
   let pending = [];
   let inflight = 0;
   let dead = false;
   const tag = () => { const s = src(); return typeof s === 'string' ? s : ''; };
+  const stale = () => signal.aborted || sourceGen !== cache.sourceGeneration;
 
   function useHit(u, raw) {
     if (mode !== 'page') {
@@ -68,8 +73,10 @@ export function createTranslationQueue({
   }
 
   async function enqueue(list, skipCache) {
+    if (stale()) return;
     const fresh = [];
     for (const u of list) {
+      if (stale()) return;
       if (u.enqueued || u.retryingStageTwo) continue;
       u.enqueued = true;
       const hit = !skipCache && cache.getLocal(unitCacheKey(u));
@@ -78,8 +85,8 @@ export function createTranslationQueue({
     }
     if (fresh.length && !skipCache) {
       const hits = await cache.fetchServer(fresh.map(unitCacheKey), { src: src() });
-      if (abort.signal.aborted) return;
-      for (let i = fresh.length - 1; i >= 0; i--) {
+      if (stale()) return;
+      for (let i = fresh.length - 1; i >= 0 && !stale(); i--) {
         const u = fresh[i];
         const v = hits[unitCacheKey(u)];
         if (!v) continue;
@@ -87,6 +94,7 @@ export function createTranslationQueue({
         if (useHit(u, v)) fresh.splice(i, 1);
       }
     }
+    if (stale()) return;
     if (!fresh.length) { onProgress(); return; }
     pending.push(...fresh);
     onProgress();
@@ -106,14 +114,14 @@ export function createTranslationQueue({
   }
 
   function pump() {
-    if (dead) return;
+    if (dead || stale()) return;
     const cap = mode === 'page' ? QUEUE_LIMITS.pageConcurrency : QUEUE_LIMITS.textConcurrency;
     while (inflight < cap && pending.length) void worker();
   }
 
   /** One POST /api/translate. Returns {dead:true} on 503 or {res}; throws on auth, HTTP and network failures. */
   async function post(body) {
-    const r = await api.postJson(TRANSLATE_PATH, body, { signal: abort.signal, timeoutMs: REQUEST_TIMEOUT_MS });
+    const r = await api.postJson(TRANSLATE_PATH, body, { signal, timeoutMs: REQUEST_TIMEOUT_MS });
     if (r.kind === 'auth') throw new Error('reauth');
     if (r.status === 503) return { dead: true };
     if (!r.ok) throw new Error(r.error || `HTTP ${r.status}`);
@@ -121,38 +129,41 @@ export function createTranslationQueue({
   }
 
   async function stageOneOnce(u) {
-    const r1 = await post({ ...(await u.body()), stage: 1 });
+    const body = await u.body();
+    if (stale()) return { error: 'aborted' };
+    const r1 = await post({ ...body, stage: 1 });
+    if (stale()) return { error: 'aborted' };
     if (r1.dead) return { dead: true };
     if (!r1.res.ok) return { error: r1.res.error };
     if (!/^@@B$/m.test(String(r1.res.text || ''))) return { error: 'bad_protocol' };
     u.en = canonS1(r1.res.text);
-    void cache.putPage(unitCacheKey(u), packEnv({ en: u.en }), { src: tag() });
+    void cache.putPage(unitCacheKey(u), packEnv({ en: u.en }), { src: tag(), sourceGen });
     return { ok: true };
   }
 
   // One stage-1 run per page at a time: a neighbour may need this page's stage 1 as context.
   function stageOne(u) {
     if (u.en) return Promise.resolve({ ok: true });
-    if (u.s1) return u.s1;
-    u.s1 = stageOneOnce(u).finally(() => { u.s1 = null; });
-    return u.s1;
+    if (!stageOnes.has(u)) stageOnes.set(u, stageOneOnce(u).finally(() => stageOnes.delete(u)));
+    return stageOnes.get(u);
   }
 
   async function ensureEn(p) {
-    if (!p || p.en) return;
+    if (!p || p.en || stale() || dead) return;
     const key = unitCacheKey(p);
     const raw = cache.getLocal(key) || (await cache.fetchServer([key], { src: src() }))[key];
+    if (stale() || dead) return;
     if (raw) {
       const env = unpackEnv(raw);
       if (env.valid) { p.en = env.stage1; if (!Array.isArray(p.cut)) p.cut = env.cut; return; }
     }
-    if (abort.signal.aborted || dead) return;
     // Neighbour context is optional: on failure the text layer stands in.
     await stageOne(p).catch(() => null);
   }
 
   async function pageTwoStage(u) {
     const r = await stageOne(u);
+    if (stale()) return {};
     if (r.dead) return { dead: true };
     if (r.error) return { res: { ok: false, stage: 1, error: r.error } };
     const all = pages();
@@ -166,62 +177,90 @@ export function createTranslationQueue({
     const ownTail = seamTailIdx(own, ownKeep);
     if (prev && seamHeadIdx(own, ownKeep) >= 0) await ensureEn(prev);
     if (next && ownTail >= 0 && seamAfter(own[ownTail])) await ensureEn(next);
-    if (abort.signal.aborted) return { res: { ok: false, error: 'aborted' } };
-    const edgeOf = (p) => (p && p.en ? parseEnBlocks(p.en) : null);
-    const prevBlocks = edgeOf(prev);
+    if (stale()) return {};
+    const prevBlocks = prev?.en ? parseEnBlocks(prev.en) : null;
     const before = prevBlocks ? pageSeam(prevBlocks, referenceMask(all, prev, prevBlocks), own, ownKeep) : null;
     u.cut = before ? [before.head, before.at] : null;
+    return stageTwo(u, all, next);
+  }
+
+  async function stageTwo(u, all, next, blockIndex) {
+    const repair = blockIndex !== undefined;
     const blocks = pageBlocks(u);
-    const keep = referenceMask(all, u, blocks);
+    const keep = repair && Array.isArray(u.refplan) ? new Set(u.refplan) : referenceMask(all, u, blocks);
     const { send, plan } = foldCont(blocks, keep);
-    const held = new Map();
-    for (const p of plan) if (p.kind === 'plain' && keep.has(p.i)) held.set(p.sendIdx + 1, blocks[p.i]);
-    // Overfill: the next page's continued sentence, exactly, rides on the slot of this page's seam tail.
-    const nextBlocks = edgeOf(next);
+    const held = new Map(plan.filter((p) => p.kind === 'plain' && keep.has(p.i)).map((p) => [p.sendIdx + 1, blocks[p.i]]));
+    const failed = (error) => ({ res: { ok: false, stage: 2, error, en: u.en } });
+    const entry = repair ? slotOf(plan, blockIndex) : null;
+    if (repair && (!entry || held.has(entry.sendIdx + 1))) return failed('no_plan_entry');
+
+    const { en, cut, refplan: previousPlan } = u;
+    const refplan = repair && Array.isArray(previousPlan) ? previousPlan : [...keep];
+    const nextBlocks = next?.en ? parseEnBlocks(next.en) : null;
     const after = nextBlocks ? pageSeam(blocks, keep, nextBlocks, referenceMask(all, next, nextBlocks)) : null;
-    const slot = after ? slotOf(plan, after.tail) : null;
-    const overlap = slot && !held.has(slot.sendIdx + 1) ? after.cont : '';
-    if (overlap) send[slot.sendIdx] = `${send[slot.sendIdx]} ${overlap}`;
-    u.ovLen = overlap ? overlap.length + 1 : 0;
-    u.ovText = overlap;
+    const tail = slotOf(plan, repair ? seamTailIdx(blocks, keep) : after?.tail);
+    const overlap = repair ? u.ovText : after?.cont;
+    const overfillId = overlap && tail && !held.has(tail.sendIdx + 1) ? tail.sendIdx + 1 : null;
+    if (!repair) Object.assign(u, { refplan, ovLen: overfillId ? overlap.length + 1 : 0, ovText: overfillId ? overlap : '' });
+
     const ctx = s1Ctx(all, u);
-    const firstPlan = plan[0];
-    const lastPlan = plan[plan.length - 1];
-    if (firstPlan && firstPlan.kind === 'plain' && keep.has(firstPlan.i)) ctx.before = '';
-    if (lastPlan && lastPlan.kind === 'plain' && keep.has(lastPlan.i)) ctx.after = '';
-    const ids = send.map((_, i) => i + 1).filter((id) => !held.has(id));
-    let text = zhStream(held);
-    u.refplan = [...keep];
+    const near = (i) => ctxClean(send[i].replace(CONT_ANY, ''));
+    const lo = entry?.sendIdx ?? 0;
+    const hi = entry?.sendIdx ?? send.length - 1;
+    const before = lo > 0 ? near(lo - 1).slice(-CTX_CHARS) : held.has(lo + 1) ? '' : ctx.before;
+    const afterText = hi + 1 < send.length ? near(hi + 1).slice(0, CTX_CHARS) : held.has(hi + 1) ? '' : ctx.after;
+    const ids = repair ? [lo + 1] : send.map((_, i) => i + 1).filter((id) => !held.has(id));
+    const sendIds = (wanted) => post({ stage: 2, target, ctx_before: before, ctx_after: afterText,
+      blocks: wanted.map((id) => id === overfillId ? `${send[id - 1]} ${overlap}` : send[id - 1]) });
+    const merge = (map, wanted, raw) => {
+      const got = replyBlocks(raw, wanted.length);
+      wanted.forEach((id, i) => { if (got.has(i + 1)) map.set(id, got.get(i + 1)); });
+    };
+
+    let restored = held;
     if (ids.length) {
-      const sendIds = (wanted) => post({ stage: 2, blocks: wanted.map((id) => send[id - 1]), target,
-        ctx_before: ctx.before, ctx_after: ctx.after });
-      const r2 = await sendIds(ids);
-      if (r2.dead) return { dead: true };
-      const failed = (error) => ({ res: { ok: false, stage: 2, error, en: u.en } });
-      if (!r2.res.ok) return failed(r2.res.error);
-      if (abort.signal.aborted) return failed('aborted');
-      const restored = new Map(held);
-      const merge = (wanted, raw) => {
-        const got = replyBlocks(raw, wanted.length);
-        wanted.forEach((id, i) => { if (got.has(i + 1)) restored.set(id, got.get(i + 1)); });
-      };
-      merge(ids, r2.res.text);
-      let check = checkPageProse(all, u, blocks, restored, u.refplan);
-      // Missing or echoed blocks are re-sent on their own once.
-      if (check.miss.length) {
-        const retryIds = check.allMissed ? ids : proseSendIds(check, check.miss);
-        const retry = await sendIds(retryIds).catch(() => null);
-        if (retry?.res?.ok) merge(retryIds, retry.res.text);
-        if (abort.signal.aborted) return failed('aborted');
-        check = checkPageProse(all, u, blocks, restored, u.refplan);
-        if (check.allMissed) return failed('untranslated');
-        for (const id of proseSendIds(check, check.miss)) restored.delete(id);
+      const first = await sendIds(ids);
+      if (stale() || (repair && (!u.zh || u.retryingStageTwo || u.en !== en || u.cut !== cut))) return failed('aborted');
+      if (first.dead) return { dead: true };
+      if (!first.res.ok) return failed(first.res.error);
+      merge(restored, ids, first.res.text);
+      if (repair) {
+        if (!restored.has(ids[0])) return failed('empty_zh');
+        restored = new Map([...parseZhBlocks(u.zh), ...restored]);
       }
-      text = zhStream(restored);
+      const check = () => checkPageProse(all, u, blocks, restored, refplan);
+      let status = check();
+      if (!repair && status.miss.length) {
+        const retryIds = status.allMissed ? ids : proseSendIds(status, status.miss);
+        const retry = await sendIds(retryIds).catch(() => null);
+        if (stale()) return failed('aborted');
+        if (retry?.res?.ok) merge(restored, retryIds, retry.res.text);
+        status = check();
+      }
+      const bad = proseSendIds(status, repair ? status.echoed : status.miss);
+      if (repair ? bad.includes(ids[0]) : status.allMissed) return failed('untranslated');
+      for (const id of bad) restored.delete(id);
     }
+    const zh = zhStream(restored);
+    u.refplan = refplan;
+    if (repair) u.zh = zh;
     void cache.putPage(unitCacheKey(u),
-      packEnv({ en: u.en, zh: text, ov: u.ovLen, ovt: u.ovText, refplan: u.refplan, cut: u.cut }), { src: tag() });
-    return { res: { ok: true, en: u.en, zh: text } };
+      packEnv({ en: u.en, zh, ov: u.ovLen, ovt: u.ovText, refplan, cut: u.cut }), { src: tag(), sourceGen });
+    return { res: { ok: true, en: u.en, zh } };
+  }
+
+  async function retryBlock(u, index) {
+    if (stale() || !u?.en || !u.zh || u.retryingStageTwo || !Number.isInteger(index)) return false;
+    let out;
+    try {
+      out = await stageTwo(u, pages(), null, index);
+    } catch {
+      return false;
+    }
+    if (stale() || !out.res?.ok) return false;
+    u.ovTaken = false;
+    onDone(u, out.res);
+    return true;
   }
 
   function failAll(batch, error) {
@@ -232,6 +271,7 @@ export function createTranslationQueue({
   async function runPage(u) {
     try {
       const out = await pageTwoStage(u);
+      if (stale()) return false;
       if (out.dead) {
         dead = true;
         failAll([u], 'unreachable');
@@ -239,7 +279,7 @@ export function createTranslationQueue({
       }
       onDone(u, out.res);
     } catch (error) {
-      if (abort.signal.aborted) return false;
+      if (stale()) return false;
       onDone(u, { ok: false, error: error?.message === 'reauth' ? 'reauth' : 'network' });
     }
     return true;
@@ -249,27 +289,28 @@ export function createTranslationQueue({
     let r;
     try {
       r = await api.postJson(TRANSLATE_PATH, { texts: batch.map((u) => u.text), target },
-        { signal: abort.signal, timeoutMs: REQUEST_TIMEOUT_MS });
+        { signal, timeoutMs: REQUEST_TIMEOUT_MS });
     } catch {
       r = { ok: false, kind: 'network', status: 0 };
     }
-    if (abort.signal.aborted) return false;
+    if (stale()) return false;
     if (r.status === 503) { dead = true; failAll(batch, 'unreachable'); return false; }
     if (r.kind === 'auth') { failAll(batch, 'reauth'); return false; }
     if (!r.ok) { for (const u of batch) onDone(u, { ok: false, error: 'network' }); return true; }
     const results = Array.isArray(r.data?.results) ? r.data.results : [];
-    batch.forEach((u, i) => {
+    for (const [i, u] of batch.entries()) {
+      if (stale()) return false;
       const res = results[i] || { ok: false, error: 'missing' };
-      if (res.ok) void cache.putText(unitCacheKey(u), res.text, { src: tag() });
+      if (res.ok) void cache.putText(unitCacheKey(u), res.text, { src: tag(), sourceGen });
       onDone(u, res);
-    });
+    }
     return true;
   }
 
   async function worker() {
     inflight++;
     try {
-      while (pending.length && !abort.signal.aborted && !dead) {
+      while (pending.length && !stale() && !dead) {
         const batch = pending.splice(0, mode === 'page' ? 1 : QUEUE_LIMITS.batch);
         const more = mode === 'page' ? await runPage(batch[0]) : await runText(batch);
         if (!more) break;
@@ -290,9 +331,8 @@ export function createTranslationQueue({
       onProgress();
       return dropped;
     },
-    post,
+    retryBlock,
     cancel() { abort.abort(); pending.length = 0; },
-    get signal() { return abort.signal; },
     get dead() { return dead; },
     get pendingCount() { return pending.length; },
     get inflight() { return inflight; },

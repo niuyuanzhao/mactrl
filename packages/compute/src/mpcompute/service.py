@@ -14,7 +14,7 @@ import sympy
 
 from mpcore.paths import plugin_state_dir
 
-from mpcompute.latex import latex_to_compute, parse_cas_command, parse_latex_matrix, split_top_level_relation
+from mpcompute.latex import ParsedComputeInput, latex_to_compute, parse_input
 from mpcompute.lean import LeanSnippetVerifier
 from mpcompute.library import ComputeLibrary, default_compute_root
 from mpcompute.models import (
@@ -24,7 +24,6 @@ from mpcompute.models import (
     ComputeResult,
     DiagnosticNote,
     EngineRun,
-    ReceiptRecord,
 )
 from mpcompute.python_engine import PythonComputeWorker, _read_math, inspect_expression
 from mpcompute.sage_engine import SageComputeWorker
@@ -120,6 +119,31 @@ def _artifact_call_script(spec: ComputeArtifactSpec) -> str:
     )
 
 
+def quick_payload(
+    result: ComputeResult, parsed_input: ParsedComputeInput, numeric: str = "", *, input_latex: str = "",
+) -> dict[str, Any]:
+    """Shape a ``ComputeResult`` into the flat ``quick_compute`` JSON payload."""
+    return {
+        **result.model_dump(mode="json"),
+        "input_latex": input_latex or parsed_input.raw,
+        "result_latex": result.latex,
+        "exact_result": result.normalized,
+        "numeric": numeric,
+        "numeric_approx": numeric,
+    }
+
+
+def _quick_error_payload(
+    *, kind: str, code: str, message: str, parsed_input: ParsedComputeInput, input_latex: str = "", normalized: str = "",
+) -> dict[str, Any]:
+    res = ComputeResult(ok=False, kind=kind, normalized=normalized, agreement="failed",
+                        diagnostics=[DiagnosticNote(severity="error", code=code, message=message)])
+    payload = quick_payload(res, parsed_input, "", input_latex=input_latex)
+    if not input_latex and parsed_input.kind == "empty":
+        payload["input_latex"] = ""
+    return payload
+
+
 class ComputeService:
     """Coordinate deterministic math engines, verification, GoSFAP artifact library, and receipts."""
 
@@ -169,44 +193,19 @@ class ComputeService:
     ) -> dict[str, Any]:
         """Parse and audit one expression, LaTeX matrix, or LHS/RHS claim without executing arbitrary code."""
         parsed = _parse_assumptions(assumptions)
-        raw_left = expr.strip()
-        raw_right = rhs.strip()
-        if not raw_right:
-            cas = parse_cas_command(raw_left)
-            if cas is not None:
-                cmd, cas_args = cas
-                return {
-                    "ok": True,
-                    "kind": "plot" if cmd == "plot" else "cas",
-                    "preview_kind": "plot" if cmd == "plot" else "cas",
-                    "preview_value": "",
-                    "expr": raw_left,
-                    "rhs": "",
-                    "relation": "",
-                    "normalized": f"{cmd}({', '.join(cas_args)})",
-                    "latex": raw_left,
-                    "assumptions": [],
-                    "diagnostics": [],
-                }
-            mat_rows = parse_latex_matrix(raw_left)
-            if mat_rows is not None:
-                return {
-                    "ok": True,
-                    "kind": "matrix",
-                    "preview_kind": "matrix",
-                    "preview_value": "",
-                    "expr": raw_left,
-                    "rhs": "",
-                    "relation": "",
-                    "normalized": str(mat_rows),
-                    "latex": raw_left,
-                    "shape": [len(mat_rows), len(mat_rows[0])],
-                    "assumptions": [],
-                    "diagnostics": [],
-                }
-            split = split_top_level_relation(raw_left)
-            if split is not None:
-                raw_left, relation, raw_right = split
+        intent = parse_input(expr, rhs=rhs or None, mode="auto", relation=relation)
+        if intent.kind in ("cas", "plot"):
+            return {"ok": True, "kind": intent.kind, "preview_kind": intent.kind, "preview_value": "",
+                    "expr": intent.raw, "rhs": "", "relation": "", "normalized": f"{intent.command}({', '.join(intent.args)})",
+                    "latex": intent.raw, "assumptions": [], "diagnostics": []}
+        if intent.kind == "matrix" and intent.matrix is not None:
+            mat_rows = [list(row) for row in intent.matrix]
+            return {"ok": True, "kind": "matrix", "preview_kind": "matrix", "preview_value": "",
+                    "expr": intent.raw, "rhs": "", "relation": "", "normalized": str(mat_rows),
+                    "latex": intent.raw, "shape": [len(mat_rows), len(mat_rows[0])], "assumptions": [], "diagnostics": []}
+        raw_left = intent.lhs if intent.kind == "relation" else intent.raw
+        raw_right = intent.rhs if intent.kind == "relation" else ""
+        active_rel = intent.relation if intent.kind == "relation" else relation
         left_text = _maybe_latex(raw_left)
         right_text = _maybe_latex(raw_right)
         left_domains, left_notes = inspect_expression(left_text, parsed)
@@ -227,7 +226,7 @@ class ComputeService:
                 l_expr, _ = _read_math(left_text, domain_map)
                 if right_text:
                     r_expr, _ = _read_math(right_text, domain_map)
-                    normalized = f"{l_expr} {relation} {r_expr}"
+                    normalized = f"{l_expr} {active_rel} {r_expr}"
                     rel_tex = {
                         "==": "=",
                         "<=": r"\le",
@@ -235,7 +234,7 @@ class ComputeService:
                         "<": "<",
                         ">": ">",
                         "antiderivative": r"\xmapsto{\int}",
-                    }.get(relation, relation)
+                    }.get(active_rel, active_rel)
                     latex = f"{sympy.latex(l_expr)} {rel_tex} {sympy.latex(r_expr)}"
                 else:
                     normalized = str(l_expr)
@@ -245,7 +244,7 @@ class ComputeService:
                     elif len(left_text) <= 256:
                         preview_value = _safe_preview_value(l_expr)
             except Exception:
-                normalized = f"{left_text} {relation} {right_text}".strip() if right_text else left_text
+                normalized = f"{left_text} {active_rel} {right_text}".strip() if right_text else left_text
         return {
             "ok": ok,
             "kind": "claim" if right_text else "eval",
@@ -253,7 +252,7 @@ class ComputeService:
             "preview_value": preview_value,
             "expr": left_text,
             "rhs": right_text,
-            "relation": relation,
+            "relation": active_rel,
             "normalized": normalized,
             "latex": latex,
             "assumptions": [item.model_dump(mode="json") for item in all_domains],
@@ -274,118 +273,62 @@ class ComputeService:
     ) -> dict[str, Any]:
         """Smart deterministic fast-path accepting MathLive LaTeX or ASCII math (matrix, claim, calculus, eval, plot)."""
         raw = (latex or ascii or expr).strip()
-        if not raw:
-            return {
-                "ok": False,
-                "kind": "eval",
-                "input_latex": "",
-                "normalized": "",
-                "latex": "",
-                "result_latex": "",
-                "exact_result": "",
-                "numeric": "",
-                "numeric_approx": "",
-                "assumptions": [],
-                "diagnostics": [DiagnosticNote(severity="error", code="empty_input", message="Expression is empty.").model_dump(mode="json")],
-                "runs": [],
-                "counterexamples": [],
-                "agreement": "failed",
-                "artifacts": [],
-                "receipt_id": "",
-                "matrix_summary": None,
-                "graph": None,
-            }
+        intent = parse_input(raw, mode=mode)
+        if intent.kind == "empty":
+            return _quick_error_payload(
+                kind="eval",
+                code="empty_input",
+                message="Expression is empty.",
+                parsed_input=intent,
+            )
         parsed_assumptions = _parse_assumptions(assumptions)
-        input_latex = latex.strip() or raw
+        input_latex = latex.strip() or intent.raw
 
-        cas = parse_cas_command(raw)
-        if cas is not None:
-            cmd, cas_args = cas
-            if cmd == "plot":
+        if intent.kind in ("cas", "plot"):
+            cas_args = list(intent.args)
+            if intent.kind == "plot":
                 plot_exprs = [latex_to_compute(a) for a in cas_args]
                 res = self._python.quick_plot(plot_exprs, assumptions=parsed_assumptions, timeout_s=timeout_s)
             else:
-                res = self._python.quick_cas(cmd, cas_args, assumptions=parsed_assumptions, timeout_s=timeout_s)
+                res = self._python.quick_cas(intent.command, cas_args, assumptions=parsed_assumptions, timeout_s=timeout_s)
             if record:
                 rid = self.library.record_receipt(
                     kind="quick",
-                    request={"latex": latex, "ascii": ascii, "expr": expr, "command": cmd, "args": cas_args},
+                    request={"latex": latex, "ascii": ascii, "expr": expr, "command": intent.command, "args": cas_args},
                     result=res,
                 )
                 res = res.model_copy(update={"receipt_id": rid})
             run_details = res.runs[0].details if res.runs else {}
-            numeric = str(run_details.get("numeric") or "")
-            payload = res.model_dump(mode="json")
-            payload.update(
-                input_latex=input_latex,
-                result_latex=res.latex,
-                exact_result=res.normalized,
-                numeric=numeric,
-                numeric_approx=numeric,
-            )
-            return payload
+            return quick_payload(res, intent, str(run_details.get("numeric") or ""), input_latex=input_latex)
 
-        mat_rows = parse_latex_matrix(raw)
-        if mat_rows is not None or mode == "matrix":
-            if mat_rows is None:
-                return {
-                    "ok": False,
-                    "kind": "matrix",
-                    "input_latex": input_latex,
-                    "normalized": raw,
-                    "latex": "",
-                    "result_latex": "",
-                    "exact_result": "",
-                    "numeric": "",
-                    "numeric_approx": "",
-                    "assumptions": [],
-                    "diagnostics": [DiagnosticNote(severity="error", code="matrix_input", message="Could not parse matrix syntax.").model_dump(mode="json")],
-                    "runs": [],
-                    "counterexamples": [],
-                    "agreement": "failed",
-                    "artifacts": [],
-                    "receipt_id": "",
-                    "matrix_summary": None,
-                    "graph": None,
-                }
-            res = self.analyze_matrix(mat_rows, timeout_s=timeout_s, record=record)
-            payload = res.model_dump(mode="json")
-            payload.update(
-                input_latex=res.latex or input_latex,
-                result_latex=res.latex,
-                exact_result=res.normalized,
-                numeric="",
-                numeric_approx="",
-            )
-            return payload
+        if intent.kind == "matrix":
+            if intent.matrix is None:
+                return _quick_error_payload(
+                    kind="matrix",
+                    code="matrix_input",
+                    message="Could not parse matrix syntax.",
+                    parsed_input=intent,
+                    input_latex=input_latex,
+                    normalized=intent.raw,
+                )
+            res = self.analyze_matrix([list(row) for row in intent.matrix], timeout_s=timeout_s, record=record)
+            return quick_payload(res, intent, "", input_latex=res.latex or input_latex)
 
-        rel_split = split_top_level_relation(raw)
-        if rel_split is not None or mode == "verify":
-            if rel_split is None:
-                lhs_norm, rel, rhs_norm = latex_to_compute(raw), "==", "0"
-            else:
-                lhs_raw, rel, rhs_raw = rel_split
-                lhs_norm, rhs_norm = latex_to_compute(lhs_raw), latex_to_compute(rhs_raw)
+        if intent.kind == "relation":
+            lhs_norm = latex_to_compute(intent.lhs)
+            rhs_norm = latex_to_compute(intent.rhs)
             res = self.verify_claim(
                 lhs_norm,
                 rhs_norm,
-                relation=rel,
+                relation=intent.relation,
                 assumptions=parsed_assumptions,
                 variable=variable,
                 timeout_s=timeout_s,
                 record=record,
             )
-            payload = res.model_dump(mode="json")
-            payload.update(
-                input_latex=input_latex,
-                result_latex=res.latex,
-                exact_result=res.normalized,
-                numeric="",
-                numeric_approx="",
-            )
-            return payload
+            return quick_payload(res, intent, "", input_latex=input_latex)
 
-        norm = latex_to_compute(raw)
+        norm = latex_to_compute(intent.raw)
         res = self._python.quick_eval(norm, assumptions=parsed_assumptions, timeout_s=timeout_s)
         if mode == "plot" and res.ok:
             res = res.model_copy(update={"kind": "plot"})
@@ -405,16 +348,8 @@ class ComputeService:
             res = res.model_copy(update={"receipt_id": rid})
         run_details = res.runs[0].details if res.runs else {}
         numeric = str(run_details.get("numeric") or "")
-        in_tex = latex.strip() or str(run_details.get("input_latex") or raw)
-        payload = res.model_dump(mode="json")
-        payload.update(
-            input_latex=in_tex,
-            result_latex=res.latex,
-            exact_result=res.normalized,
-            numeric=numeric,
-            numeric_approx=numeric,
-        )
-        return payload
+        in_tex = latex.strip() or str(run_details.get("input_latex") or intent.raw)
+        return quick_payload(res, intent, numeric, input_latex=in_tex)
 
     def close(self) -> None:
         """Cleanly terminate all lazy engine workers and close the local SQLite library."""
@@ -424,8 +359,12 @@ class ComputeService:
             except Exception:
                 pass
 
-    def status(self) -> dict[str, Any]:
-        """Return non-spawning availability and version telemetry across all math engines and library."""
+    def status(self, *, probe: bool = False) -> dict[str, Any]:
+        """Return availability and version telemetry across all math engines and library.
+
+        Passive by default (``probe=False``): never spawns ``lean --version`` or starts a warm
+        background thread on a cold cache. Pass ``probe=True`` to run an explicit Lean version probe.
+        """
         return {
             "ok": True,
             "python": {
@@ -436,7 +375,7 @@ class ComputeService:
                 "mpmath": mpmath.__version__,
             },
             "sage": self._sage.status(),
-            "lean": self._lean.status(),
+            "lean": self._lean.status(probe=probe),
             "library": self.library.stats(),
         }
 
@@ -632,17 +571,6 @@ class ComputeService:
             )
         return raw
 
-    def lean_goal(
-        self,
-        code: str,
-        line: int,
-        character: int,
-        *,
-        timeout_s: float = 30.0,
-    ) -> dict[str, Any]:
-        """Inspect interactive Lean 4 LSP tactic goals and diagnostics at 0-based (line, character)."""
-        return self._lean.inspect_goal(code, line, character, timeout_s=timeout_s)
-
     def _run_artifact_cases(self, spec: ComputeArtifactSpec, *, timeout_s: float) -> dict[str, Any]:
         case_results: list[dict[str, Any]] = []
         engine_version = ""
@@ -714,10 +642,6 @@ class ComputeService:
         """Search GoSFAP executable artifacts in the local ComputeLibrary."""
         items = self.library.search_artifacts(query, category=category, engine=engine, tag=tag, limit=limit)
         return {"ok": True, "count": len(items), "artifacts": items}
-
-    def library_get(self, artifact_id: str) -> dict[str, Any] | None:
-        """Fetch a single ComputeLibrary artifact spec and its verification history."""
-        return self.library.get_artifact(artifact_id)
 
     def library_register(
         self,
@@ -841,13 +765,6 @@ class ComputeService:
             reports.append({"id": spec.id, "passed": ver["passed"], "summary": ver["summary"], "details": ver["details"]})
         return {"ok": all_ok, "checked": len(reports), "results": reports}
 
-    def get_receipt(self, receipt_id: str) -> ReceiptRecord | None:
-        """Fetch an immutable persisted computation receipt by ID."""
-        return self.library.get_receipt(receipt_id)
-
-    def list_receipts(self, *, kind: str = "", artifact_id: str = "", limit: int = 50) -> list[ReceiptRecord]:
-        """List immutable receipts newest first, optionally filtered by kind and artifact."""
-        return self.library.list_receipts(kind=kind, artifact_id=artifact_id, limit=limit)
 
 
-__all__ = ["ComputeService"]
+__all__ = ["ComputeService", "quick_payload"]

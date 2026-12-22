@@ -465,8 +465,8 @@ def test_cooldown_ledger_latched_breaker_and_stale_generation_fence() -> None:
     ledger = CooldownLedger(clock=clock)
     policy = CooldownPolicy(failure_ttl_seconds=10.0, latch_after_failures=2, max_ttl_seconds=60.0)
 
-    gen0 = ledger.generation_of("channel", "chan-alpha")
-    assert gen0 == 0
+    admitted, gen0 = ledger.admit("channel", "chan-alpha")
+    assert admitted.allowed is True
 
     s1 = ledger.record_failure("channel", "chan-alpha", reason="quota_429", policy=policy, generation=gen0)
     assert s1.allowed is False
@@ -496,9 +496,9 @@ def test_cooldown_ledger_latched_breaker_and_stale_generation_fence() -> None:
     # Explicit operator clear releases the latch and bumps generation.
     assert ledger.clear("channel", "chan-alpha") is True
     assert ledger.clear("channel", "chan-alpha") is False  # already clear, still bumps generation
-    gen_after_clear = ledger.generation_of("channel", "chan-alpha")
-    assert gen_after_clear > gen0
-    assert ledger.check("channel", "chan-alpha").allowed is True
+    cleared, gen_after_clear = ledger.admit("channel", "chan-alpha")
+    assert cleared.allowed is True
+    assert cleared.latched is False
 
     # Stale in-flight failure from gen0 after clear MUST NOT re-poison the ledger.
     stale_status = ledger.record_failure(
@@ -532,6 +532,8 @@ def test_cooldown_ledger_latched_breaker_and_stale_generation_fence() -> None:
         generation=gen_after_clear,
     )
     assert kept.retry_at == clock.now + 25.0
+    clock.advance(25.0)
+    assert ledger.check("channel", "chan-alpha").allowed is True
 
     snap_channel = ledger.snapshot("channel")
     assert "chan-alpha" in snap_channel
@@ -1061,21 +1063,15 @@ def test_executor_readmits_after_backoff_and_uses_new_generation() -> None:
     async def run() -> None:
         ledger = CooldownLedger()
         attempts: list[tuple[str, int]] = []
-        writes: list[tuple[str, int | None]] = []
-        original_success = ledger.record_success
-
-        def track_success(scope: str, key: str, *, generation: int | None = None) -> None:
-            writes.append((key, generation))
-            original_success(scope, key, generation=generation)
-
-        ledger.record_success = track_success  # type: ignore[method-assign]
-
         async def primary(ctx: AttemptContext) -> str:
             attempts.append(("a", ctx.attempt_no))
             raise AdapterError("transient_retry", retry_after=0.5)
 
         async def backup(ctx: AttemptContext) -> str:
             attempts.append(("b", ctx.attempt_no))
+            # Success must clear a cooldown in the post-clear generation, not the old one.
+            blocked = ledger.record_failure("s", "b", reason="in-flight-retry", ttl_seconds=60.0)
+            assert not blocked.allowed
             return "backup"
 
         gate = asyncio.Event()
@@ -1104,8 +1100,8 @@ def test_executor_readmits_after_backoff_and_uses_new_generation() -> None:
         assert out.winning_candidate == "b"
         assert attempts == [("a", 1), ("b", 1)]
         assert [r.status for r in out.records] == ["failed", "skipped_cooldown", "succeeded"]
-        assert writes == [("b", ledger.generation_of("s", "b"))]
-        assert writes[0][1] != 0
+        assert ledger.snapshot("s")["b"]["failures"] == 0
+        assert ledger.check("s", "b").allowed
 
     asyncio.run(run())
 

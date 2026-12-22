@@ -24,11 +24,8 @@ class _WorkspaceConfigProto(Protocol):
 
 class _BundleContextProto(Protocol):
     config: Any
-    auth_mixin: Any
-    write_json: Any
-
-
-BUNDLE_NAME = "transcripts"
+    base_handler: Any
+    route_factory: Any
 
 
 class TranscriptsSettings(BaseModel):
@@ -39,12 +36,6 @@ class TranscriptsSettings(BaseModel):
     claude_config_dir: Path | None = None
     sessions_root: Path | None = None
     excluded_cwds: list[Path] = Field(default_factory=list)
-
-
-def load_transcripts_settings(config: _WorkspaceConfigProto) -> TranscriptsSettings:
-    """Validate ``bundle_settings.transcripts`` from the workspace configuration."""
-    raw = (getattr(config, "bundle_settings", None) or {}).get(BUNDLE_NAME, {})
-    return TranscriptsSettings.model_validate(dict(raw or {}))
 
 
 def build_session_locator(config: _WorkspaceConfigProto, settings: TranscriptsSettings) -> SessionLocator:
@@ -92,7 +83,8 @@ class TranscriptsBundle:
         asset_root: Path | None = None,
     ) -> TranscriptsBundle:
         """Create a TranscriptsBundle from ``bundle_settings.transcripts`` and workspace state paths."""
-        settings = load_transcripts_settings(config)
+        raw = (getattr(config, "bundle_settings", None) or {}).get(cls.name, {})
+        settings = TranscriptsSettings.model_validate(dict(raw or {}))
         locator = build_session_locator(config, settings)
         resolved_db = db_path if db_path is not None else config.state_dir / "transcripts.sqlite3"
         resolved_assets = asset_root if asset_root is not None else config.state_dir / "transcript-assets"
@@ -115,86 +107,63 @@ class TranscriptsBundle:
         """Return authenticated Tornado routes subclassing context.base_handler."""
         store = self._store
         view = self._view
+        make_route = context.route_factory
+        base = context.base_handler
 
-        class _LegacyTurnsHandler(context.base_handler):
-            """Legacy ``/api/transcript/turns``: one page of a session or subagent chat projection."""
+        async def _legacy_turns(h: Any) -> Any:
+            sid = h.get_query_argument("sid", "").strip()
+            if not sid:
+                return 400, {"error": "bad_request", "detail": "sid required"}
+            if view is None:
+                return 503, {"error": "transcripts_unconfigured"}
+            raw_offset = h.get_query_argument("offset", "")
+            result = await h._run(lambda: view.get_turns(
+                sid,
+                agent_id=h.get_query_argument("agent_id", "").strip() or None,
+                offset=int(raw_offset) if raw_offset.isdigit() else None,
+                limit=min(max(_parse_int_query(h, "limit", 30), 1), 200),
+                around_uuid=h.get_query_argument("around", "").strip() or None,
+                query=h.get_query_argument("q", "").strip() or None,
+            ))
+            return (404, {"error": "not_found"}) if result is None else (200, result, {"Cache-Control": "no-store"})
 
-            async def get(self) -> None:
-                sid = self.get_query_argument("sid", "").strip()
-                if not sid:
-                    self.set_status(400)
-                    self.finish({"error": "bad_request", "detail": "sid required"})
-                    return
-                if view is None:
-                    self.set_status(503)
-                    self.finish({"error": "transcripts_unconfigured"})
-                    return
-                agent_id = self.get_query_argument("agent_id", "").strip() or None
-                raw_offset = self.get_query_argument("offset", "")
-                offset = int(raw_offset) if raw_offset.isdigit() else None
-                limit = min(max(_parse_int_query(self, "limit", 30), 1), 200)
-                around = self.get_query_argument("around", "").strip() or None
-                query = self.get_query_argument("q", "").strip() or None
-                result = await self._run(lambda: view.get_turns(
-                    sid, agent_id=agent_id, offset=offset, limit=limit, around_uuid=around, query=query,
-                ))
-                if result is None:
-                    self.set_status(404)
-                    self.finish({"error": "not_found"})
-                    return
-                self.set_header("Cache-Control", "no-store")
-                self.finish(result)
+        async def _turns(h: Any) -> dict[str, Any]:
+            turns = await h._run(lambda: store.get_turns(
+                h.get_query_argument("session_id"),
+                offset=_parse_int_query(h, "offset", 0),
+                limit=_parse_int_query(h, "limit", 50),
+                turn_id=h.get_query_argument("turn_id", None),
+            ))
+            return {"turns": [asdict(turn) for turn in turns]}
 
-        class _LegacyAssetHandler(context.base_handler):
-            async def get(self, name: str) -> None:
-                if view is None:
-                    raise web.HTTPError(404)
-                got = await self._run(view.read_asset, name)
+        async def _search(h: Any) -> dict[str, Any]:
+            turns = await h._run(lambda: store.search_turns(
+                h.get_query_argument("session_id"),
+                h.get_query_argument("q", ""),
+                offset=_parse_int_query(h, "offset", 0),
+                limit=_parse_int_query(h, "limit", 50),
+            ))
+            return {"turns": [asdict(turn) for turn in turns]}
+
+        async def _asset(h: Any, name: str | None = None) -> tuple[int, bytes, dict[str, str]]:
+            if name is not None:
+                got = await h._run(view.read_asset, name) if view is not None else None
                 if got is None:
                     raise web.HTTPError(404)
                 data, mime = got
-                self.set_header("Content-Type", mime)
-                self.set_header("Cache-Control", "private, max-age=86400")
-                self.set_header("X-Content-Type-Options", "nosniff")
-                self.finish(data)
-
-        class _TurnsHandler(context.base_handler):
-            async def get(self) -> None:
-                session_id = self.get_query_argument("session_id")
-                turn_id = self.get_query_argument("turn_id", None)
-                offset = _parse_int_query(self, "offset", 0)
-                limit = _parse_int_query(self, "limit", 50)
-                turns = await self._run(
-                    lambda: store.get_turns(session_id, offset=offset, limit=limit, turn_id=turn_id)
-                )
-                self.write({"turns": [asdict(turn) for turn in turns]})
-
-        class _SearchHandler(context.base_handler):
-            async def get(self) -> None:
-                session_id = self.get_query_argument("session_id")
-                query = self.get_query_argument("q", "")
-                offset = _parse_int_query(self, "offset", 0)
-                limit = _parse_int_query(self, "limit", 50)
-                turns = await self._run(
-                    lambda: store.search_turns(session_id, query, offset=offset, limit=limit)
-                )
-                self.write({"turns": [asdict(turn) for turn in turns]})
-
-        class _AssetHandler(context.base_handler):
-            async def get(self) -> None:
-                rel_path = self.get_query_argument("rel", strip=False)
-                data = await self._run(store.read_asset, rel_path)
-                media_type = mimetypes.guess_type(rel_path)[0] or "application/octet-stream"
-                self.set_header("Content-Type", media_type)
-                self.set_header("Content-Security-Policy", "sandbox; default-src 'none'")
-                self.write(data)
+                return 200, data, {"Content-Type": mime, "Cache-Control": "private, max-age=86400",
+                                   "X-Content-Type-Options": "nosniff"}
+            rel_path = h.get_query_argument("rel", strip=False)
+            data = await h._run(store.read_asset, rel_path)
+            mime = mimetypes.guess_type(rel_path)[0] or "application/octet-stream"
+            return 200, data, {"Content-Type": mime, "Content-Security-Policy": "sandbox; default-src 'none'"}
 
         return (
-            (r"/api/transcript/turns/?", _LegacyTurnsHandler),
-            (r"/api/transcript/asset/(.*)", _LegacyAssetHandler),
-            (r"/api/transcripts/turns/?", _TurnsHandler),
-            (r"/api/transcripts/search/?", _SearchHandler),
-            (r"/api/transcripts/asset/?", _AssetHandler),
+            (r"/api/transcript/turns/?", make_route(base, get=_legacy_turns, name="_LegacyTurnsHandler")),
+            (r"/api/transcript/asset/(.*)", make_route(base, get=_asset, name="_LegacyAssetHandler")),
+            (r"/api/transcripts/turns/?", make_route(base, get=_turns, name="_TurnsHandler")),
+            (r"/api/transcripts/search/?", make_route(base, get=_search, name="_SearchHandler")),
+            (r"/api/transcripts/asset/?", make_route(base, get=_asset, name="_AssetHandler")),
         )
 
     def close(self) -> None:

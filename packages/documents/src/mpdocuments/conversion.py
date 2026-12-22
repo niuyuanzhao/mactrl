@@ -24,8 +24,8 @@ from mpcore.process import ProcessResult, run_argv
 from mpdocuments.catalog import message
 
 from ._artifacts import (
-    _Runner, _artifact_cache, _copy_source, _key, _read_product, _regular_source, _require_pdf,
-    _require_unchanged, _source_stamp,
+    _Runner, _artifact_cache, _key, _read_product, _regular_source, _require_pdf,
+    _source_stamp, _stage_and_publish,
 )
 
 OFFICE_EXTENSIONS = frozenset({".docx", ".doc", ".odt", ".rtf", ".pptx", ".ppt", ".odp"})
@@ -317,32 +317,26 @@ class DocumentConverter:
     ) -> ArtifactEntry:
         stamp = _source_stamp(handle)
         identity = _key(str(root / source), *stamp, profile, self._profile_version(profile, spec))
+        suffix = spec.input_suffix or Path(source).suffix.lower()
+        if spec.input_suffix is None and suffix not in OFFICE_EXTENSIONS:
+            raise ValueError("Expected a supported office filename extension.")
+        if profile == "mhtml_html" and Path(source).suffix.lower() == ".mht":
+            suffix = ".mht"
 
-        def build() -> bytes:
-            with TemporaryDirectory(prefix="mpdocuments-") as scratch:
-                directory = Path(scratch).resolve()
-                suffix = spec.input_suffix or Path(source).suffix.lower()
-                if spec.input_suffix is None and suffix not in OFFICE_EXTENSIONS:
-                    raise ValueError("Expected a supported office filename extension.")
-                if profile == "mhtml_html" and Path(source).suffix.lower() == ".mht":
-                    suffix = ".mht"
-                input_name = "input" + suffix
-                _copy_source(handle, directory / input_name)
-                _require_unchanged(root, source, handle, stamp)
-                if profile == "office_pdf":
-                    data = self._office(directory, input_name)
-                elif profile == "notebook_html":
-                    data = self._notebook(directory, input_name)
-                elif profile == "mhtml_html":
-                    data = self._mhtml(directory, input_name)
-                else:
-                    try:
-                        data = epub_to_markdown(directory / input_name).encode("utf-8")
-                    except zipfile.BadZipFile as exc:
-                        raise ConversionError(f"EPUB parse failed: {type(exc).__name__}") from exc
-                _require_unchanged(root, source, handle, stamp)
-                return data
+        def produce(directory: Path, input_name: str) -> bytes:
+            if profile == "office_pdf":
+                return self._office(directory, input_name)
+            if profile == "notebook_html":
+                return self._notebook(directory, input_name)
+            if profile == "mhtml_html":
+                return self._mhtml(directory, input_name)
+            try:
+                return epub_to_markdown(directory / input_name).encode("utf-8")
+            except zipfile.BadZipFile as exc:
+                raise ConversionError(f"EPUB parse failed: {type(exc).__name__}") from exc
 
-        entry = self._cache.publish(identity, build, meta={"media_type": spec.media_type, "suffix": spec.suffix})
-        _require_unchanged(root, source, handle, stamp)
-        return entry
+        return _stage_and_publish(
+            self._cache, root, source, handle, stamp, key=identity,
+            meta={"media_type": spec.media_type, "suffix": spec.suffix},
+            scratch_prefix="mpdocuments-", input_name="input" + suffix, produce=produce,
+        )

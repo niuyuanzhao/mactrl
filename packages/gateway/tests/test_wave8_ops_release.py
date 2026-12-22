@@ -33,11 +33,17 @@ def test_release_machine_validates_and_persists_every_transition() -> None:
     with pytest.raises(RuntimeError, match="prepared to completed"):
         machine.advance("completed")
     assert [r["phase"] for r in saved] == ["prepared", "prepared"] and saved[-1]["old_boot"] == "b1"
-    assert machine.state == "prepared" and not machine.terminal
-    with pytest.raises(ValueError):
+    assert machine.record == saved[-1] == {
+        "phase": "prepared", "owner": "o", "old_boot": "b1", "note": "same-phase field update",
+    }
+    with pytest.raises(ValueError, match="unknown phase"):
         ReleaseStateMachine(record={"phase": "nonsense"})
-    with pytest.raises(RuntimeError, match="no local admission barrier"):
-        ReleaseStateMachine().hold("o", "target")
+    legacy_record = {"phase": "verified", "owner": "o"}
+    legacy = ReleaseStateMachine(RELEASE_TRANSITIONS, legacy_record, saved.append)
+    assert legacy.record == legacy_record
+    with pytest.raises(RuntimeError, match="verified to switching"):
+        legacy.advance("switching")
+    assert legacy.record == legacy_record and len(saved) == 2
     reachable = {"idle"}
     frontier = ["idle"]
     while frontier:
@@ -354,6 +360,17 @@ def _phases(tmp_path: Path) -> str:
     return json.loads((tmp_path / "state" / "transaction.json").read_text())["phase"]
 
 
+def test_continue_release_accepts_a_persisted_verified_record_without_docker(tmp_path: Path) -> None:
+    docker = FakeDocker()
+    coordinator = _coordinator(tmp_path, docker)
+    path = tmp_path / "state" / "transaction.json"
+    path.parent.mkdir()
+    legacy = '{"phase":"verified","owner":"old-operator"}\n'
+    path.write_text(legacy)
+    assert coordinator.continue_release() == "verified"
+    assert path.read_text() == legacy and not docker.calls
+
+
 def test_drain_update_holds_drains_replaces_and_activates_the_new_generation(tmp_path: Path) -> None:
     docker = FakeDocker()
     docker.front.drain_polls = 2
@@ -660,6 +677,28 @@ def test_recover_binds_a_cold_holding_frontdoor_to_the_running_worker(tmp_path: 
     unknown.front.state = "holding"
     with pytest.raises(ReleaseError, match="held_frontdoor_has_unknown_generation"):
         _coordinator(tmp_path / "unknown", unknown).recover()
+
+
+def test_recovery_activation_checks_switch_and_persists_intent_before_control(tmp_path: Path) -> None:
+    class RacingDocker(FakeDocker):
+        def __call__(self, args: Sequence[str], timeout: float) -> ProcessResult:
+            if "activate" in args:
+                assert json.loads(coordinator.recovery_path.read_text())["phase"] == "activating"
+            result = super().__call__(args, timeout)
+            if "switching" in args and self.front.state == "switching":
+                self.front.owner = "another-observer"
+            return result
+
+    docker = RacingDocker(front_boot="")
+    coordinator = _coordinator(tmp_path, docker)
+    with pytest.raises(ReleaseError, match="^frontdoor_switch_not_confirmed$"):
+        coordinator.recover()
+    saved = json.loads(coordinator.recovery_path.read_text())
+    assert saved["phase"] == "switching" and not any("activate" in call for call in docker.calls)
+
+    docker.front.owner = saved["owner"]
+    assert coordinator.continue_release() == "completed"
+    assert docker.front.state == "serving" and docker.front.boot == "boot-old"
 
 
 def test_cli_requires_compose_arguments_and_reports_status(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

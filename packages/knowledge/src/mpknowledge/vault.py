@@ -10,12 +10,12 @@ import re
 import secrets
 import sqlite3
 import stat
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Lock
-from typing import Protocol
+from typing import Any, Protocol
 
 from mpcore.fs import (
     DigestMismatchError, WriteReceipt, _read_all_fd, _verify_digest_precondition,
@@ -31,6 +31,7 @@ from mpcore.scoped_fs import (
     read_scoped_asset as _read_scoped_asset,
     relative_parts as _relative_parts,
 )
+from mpknowledge.notes import extract_wikilinks, note_meta
 
 _PROFILE = "profile.md"
 _ASSETS_DIR = "Assets"
@@ -55,8 +56,31 @@ END;
 
 @dataclass(frozen=True, slots=True)
 class Note:
+    """Indexed Markdown note identifier and UTF-8 text."""
+
     id: str
     content: str
+
+
+@dataclass(frozen=True, slots=True)
+class NoteRecord:
+    """Immutable indexed note projection with cached digest, preview, metadata, and wikilinks."""
+
+    id: str; content: str; digest: str; preview: str; title: str; category: str; domain: str
+    tags: tuple[str, ...]; frontmatter: Mapping[str, Any]; mastery: Any; lean_verified: bool
+    updated_at: float; wikilinks: tuple[tuple[str, str], ...]
+
+
+def _build_note_record(note_id: str, content: str, mtime_ns: int) -> NoteRecord:
+    meta = note_meta(note_id, content)
+    links, _ = extract_wikilinks(content)
+    fm = meta["frontmatter"]
+    return NoteRecord(
+        note_id, content, sha256_hex(content.encode("utf-8")), content[:240],
+        meta["title"], meta["category"], meta["domain"], tuple(meta["tags"]), fm,
+        fm.get("mastery", ""), bool(fm.get("lean_verified")), mtime_ns / 1_000_000_000,
+        tuple(links),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,24 +155,30 @@ def _is_excluded_note(
 def _markdown_files(
     directory_fd: int, prefix: str = "",
 ) -> Iterator[tuple[str, int, str, _Fingerprint]]:
-    with os.scandir(directory_fd) as entries:
-        for entry in entries:
-            name = entry.name
-            rel = prefix + name
-            if _is_profile(rel):
-                continue
-            try:
-                info = entry.stat(follow_symlinks=False)
-            except FileNotFoundError:
-                continue
-            if stat.S_ISDIR(info.st_mode):
-                child_fd = _open_directory((name,), dir_fd=directory_fd)
+    # Open a fresh independent Open File Description (not os.dup) so concurrent scans never share
+    # a directory read offset on macOS/POSIX.
+    scan_fd = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=directory_fd)
+    try:
+        with os.scandir(scan_fd) as entries:
+            for entry in entries:
+                name = entry.name
+                rel = prefix + name
+                if _is_profile(rel):
+                    continue
                 try:
-                    yield from _markdown_files(child_fd, rel + "/")
-                finally:
-                    os.close(child_fd)
-            elif stat.S_ISREG(info.st_mode) and Path(name).suffix.lower() == ".md":
-                yield rel, directory_fd, name, _fingerprint(info)
+                    info = entry.stat(follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISDIR(info.st_mode):
+                    child_fd = _open_directory((name,), dir_fd=directory_fd)
+                    try:
+                        yield from _markdown_files(child_fd, rel + "/")
+                    finally:
+                        os.close(child_fd)
+                elif stat.S_ISREG(info.st_mode) and Path(name).suffix.lower() == ".md":
+                    yield rel, directory_fd, name, _fingerprint(info)
+    finally:
+        os.close(scan_fd)
 
 
 def _read_unchanged(fd: int, fingerprint: _Fingerprint) -> bytes:
@@ -357,12 +387,25 @@ class KnowledgeVault:
     def __init__(self, vault_root: Path | str, db_path: Path | str) -> None:
         self._root_path = Path(vault_root).absolute()  # Receipt label; never used for vault I/O.
         self._lifecycle = Lock()
+        self._sync_lock = Lock()
+        self._cache_lock = Lock()
+        self._record_cache: dict[str, tuple[_Fingerprint, NoteRecord]] = {}
         self._root_fd: int | None = _open_root(self._root_path)
         try:
             self._store = SqliteStore(db_path, (Migration(1, "knowledge", _SCHEMA),))
         except BaseException:
             os.close(self._root_fd)
             raise
+
+    def _cached_record(self, note_id: str, content: str, fp: _Fingerprint) -> NoteRecord:
+        with self._cache_lock:
+            cached = self._record_cache.get(note_id)
+            if cached is not None and cached[0] == fp:
+                return cached[1]
+        record = _build_note_record(note_id, content, fp[3])
+        with self._cache_lock:
+            self._record_cache[note_id] = (fp, record)
+        return record
 
     @contextmanager
     def _pinned_root(self) -> Iterator[int]:
@@ -376,37 +419,51 @@ class KnowledgeVault:
             os.close(fd)
 
     def sync_from_vault(self) -> SyncResult:
-        with self._pinned_root() as root_fd:
-            def sync(conn: sqlite3.Connection) -> SyncResult:
-                indexed = 0
-                profile = _profile_identity(root_fd)
-                known = {
-                    row[0]: tuple(row)[1:]
-                    for row in conn.execute("SELECT id, dev, ino, size, mtime, ctime FROM notes")
-                }
-                with closing(_markdown_files(root_fd)) as files:
-                    for note_id, parent_fd, name, fingerprint in files:
-                        if profile is not None and fingerprint[:2] == profile:
-                            continue
-                        if known.pop(note_id, None) == fingerprint:
-                            continue
-                        fd = _open_regular(name, dir_fd=parent_fd)
-                        try:
-                            content = _read_unchanged(fd, fingerprint).decode("utf-8")
-                        finally:
-                            os.close(fd)
-                        conn.execute("DELETE FROM notes WHERE id = ?", (note_id,))
-                        conn.execute(
-                            "INSERT INTO notes (id, content, dev, ino, size, mtime, ctime) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                            (note_id, content, *fingerprint),
-                        )
-                        indexed += 1
+        """Scan pinned vault files outside the SQLite write lock, then commit index updates atomically."""
+        with self._sync_lock, self._pinned_root() as root_fd:
+            known_before: dict[str, _Fingerprint] = self._store.read(
+                lambda conn: {r[0]: tuple(r)[1:] for r in conn.execute("SELECT id, dev, ino, size, mtime, ctime FROM notes")}
+            )
+            profile = _profile_identity(root_fd)
+            seen_ids: set[str] = set()
+            updates: list[tuple[str, str, _Fingerprint]] = []
+            with closing(_markdown_files(root_fd)) as files:
+                for note_id, parent_fd, name, fingerprint in files:
+                    if profile is not None and fingerprint[:2] == profile:
+                        continue
+                    seen_ids.add(note_id)
+                    if known_before.get(note_id) == fingerprint:
+                        continue
+                    fd = _open_regular(name, dir_fd=parent_fd)
+                    try:
+                        content = _read_unchanged(fd, fingerprint).decode("utf-8")
+                    finally:
+                        os.close(fd)
+                    updates.append((note_id, content, fingerprint))
+            if _profile_identity(root_fd) != profile:
+                raise OSError("Profile identity changed during indexing; retry vault sync")
+            built = [(nid, fp, _build_note_record(nid, content, fp[3])) for nid, content, fp in updates]
+
+            def commit(conn: sqlite3.Connection) -> SyncResult:
                 if _profile_identity(root_fd) != profile:
                     raise OSError("Profile identity changed during indexing; retry vault sync")
-                conn.executemany("DELETE FROM notes WHERE id = ?", ((note_id,) for note_id in known))
-                return SyncResult(indexed, len(known))
+                current_ids = {row[0] for row in conn.execute("SELECT id FROM notes")}
+                for note_id, content, fp in updates:
+                    conn.execute("DELETE FROM notes WHERE id = ?", (note_id,))
+                    conn.execute("INSERT INTO notes (id, content, dev, ino, size, mtime, ctime) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                                 (note_id, content, *fp))
+                removed = [nid for nid in current_ids if nid not in seen_ids]
+                if removed:
+                    conn.executemany("DELETE FROM notes WHERE id = ?", ((nid,) for nid in removed))
+                return SyncResult(len(updates), len(removed))
 
-            return self._store.transaction(sync)
+            result = self._store.transaction(commit)
+            with self._cache_lock:
+                for nid, fp, rec in built:
+                    self._record_cache[nid] = (fp, rec)
+                for stale in [nid for nid in self._record_cache if nid not in seen_ids]:
+                    self._record_cache.pop(stale, None)
+            return result
 
     def query_notes(
         self, query: str, *, exclude_ids: Iterable[str] = (), limit: int = 20,
@@ -570,21 +627,31 @@ class KnowledgeVault:
 
             return self._store.read(retrieve)
 
-    def list_notes(self) -> tuple[Note, ...]:
-        """Return every indexed note (call sync_from_vault first), excluding the profile file."""
+    def note_snapshot(self, *, check_profile: bool = True) -> tuple[NoteRecord, ...]:
+        """Return an immutable snapshot of indexed notes with cached digest, preview, metadata, and links."""
+        sql = "SELECT id, content, dev, ino, size, mtime, ctime FROM notes ORDER BY id"
+        if not check_profile:
+            entries = self._store.read(
+                lambda conn: tuple((r[0], r[1], tuple(r)[2:]) for r in conn.execute(sql))
+            )
+            return tuple(self._cached_record(nid, content, fp) for nid, content, fp in entries)
         with self._pinned_root() as root_fd:
-            def list_all(conn: sqlite3.Connection) -> tuple[Note, ...]:
+            def read_all(conn: sqlite3.Connection) -> tuple[tuple[str, str, _Fingerprint], ...]:
                 profile = _profile_identity(root_fd)
-                notes = tuple(
-                    Note(row["id"], row["content"])
-                    for row in conn.execute("SELECT id, content, dev, ino FROM notes ORDER BY id")
-                    if not _is_excluded_note(root_fd, row["id"], (row["dev"], row["ino"]), profile)
+                rows = tuple(
+                    (r[0], r[1], tuple(r)[2:]) for r in conn.execute(sql)
+                    if not _is_excluded_note(root_fd, r[0], (r[2], r[3]), profile)
                 )
                 if _profile_identity(root_fd) != profile:
                     raise OSError("Profile identity changed during note listing; retry the query")
-                return notes
+                return rows
 
-            return self._store.read(list_all)
+            entries = self._store.read(read_all)
+        return tuple(self._cached_record(nid, content, fp) for nid, content, fp in entries)
+
+    def list_notes(self) -> tuple[Note, ...]:
+        """Return every indexed note (call sync_from_vault first), excluding the profile file."""
+        return tuple(Note(rec.id, rec.content) for rec in self.note_snapshot(check_profile=True))
 
     def get_profile(self) -> str | None:
         with self._pinned_root() as root_fd:

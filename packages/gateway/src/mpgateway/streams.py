@@ -5,14 +5,18 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+import uuid
 from collections import deque
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
-from typing import Any
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any, Generic, TypeVar
+
+from mpcore.watch import SseParser
 
 from .executor import AnthropicEvent, CandidateFailure, CandidateStream, is_preamble
-from .failures import UpstreamFailure, local
+from .failures import UpstreamFailure, classify_transport_error, from_event, local
 from .shaping import REASONING_REFUSAL_CODE, is_reasoning_refusal_delta
+from .thought_signatures import ChatSSECapture
 
 
 _RATE_WINDOW_S = 60.0
@@ -159,12 +163,8 @@ class SourceGate:
         self.total_acquired[source] = self.total_acquired.get(source, 0) + 1
         return None
 
-    def acquire(self, source: str) -> bool:
-        """Take a slot and record the admission (always succeeds for unlimited sources)."""
-        return self.admit(source) is None
-
     def release(self, source: str) -> None:
-        """Return a slot taken by ``acquire`` and wake requests waiting for capacity."""
+        """Return a slot taken by ``admit`` and wake requests waiting for capacity."""
         if self._limits.get(source, (0, 0.0))[0] <= 0:
             return
         current = self._inflight.get(source, 0)
@@ -227,12 +227,94 @@ def estimate_tokens(payload: Mapping[str, Any]) -> int | None:
     return sum(len(encoding.encode(text, disallowed_special=())) for text in parts)
 
 
-@dataclass
-class _Peek:
-    prefix: list[AnthropicEvent]
-    pending: asyncio.Future | None = None
-    failure: UpstreamFailure | None = None
-    complete: bool = False
+_T = TypeVar("_T")
+
+
+class _Peek(Generic[_T]):
+    def __init__(self, source: AsyncIterator[_T], *, prefix: list[_T] | None = None,
+                 pending: asyncio.Future[_T] | None = None, complete: bool = False,
+                 failure: UpstreamFailure | None = None) -> None:
+        self.source = source
+        self.prefix: list[_T] = list(prefix) if prefix is not None else []
+        self.pending = pending
+        self.complete = complete
+        self.closed = False
+        self.failure = failure
+
+    async def _items(self) -> AsyncIterator[_T]:
+        for item in self.prefix:
+            yield item
+        if self.pending is not None:
+            try:
+                yield await self.pending
+            except StopAsyncIteration:
+                return
+        if not self.complete:
+            while True:
+                try:
+                    yield await anext(self.source)
+                except StopAsyncIteration:
+                    return
+
+    async def _close(self) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        try:
+            if self.pending is not None:
+                if not self.pending.done():
+                    self.pending.cancel()
+                await asyncio.gather(self.pending, return_exceptions=True)
+        finally:
+            close = getattr(self.source, "aclose", None)
+            if close is not None:
+                await close()
+
+    async def _read(self, observe: Callable[[_T], bool], *, size: Callable[[_T], int], peek_seconds: float,
+                    peek_bytes: int, content_deadline: float | None, eof_ok: bool = True,
+                    require_text: bool = False) -> None:
+        loop = asyncio.get_running_loop()
+        deadline = content_deadline if content_deadline is not None else loop.time() + peek_seconds
+        held = 0
+        try:
+            while held < peek_bytes:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    if content_deadline is not None:
+                        raise _content_timeout("queue_timeout before first content event")
+                    return
+                pending = self.pending = asyncio.ensure_future(anext(self.source))
+                done, _ = await asyncio.wait({pending}, timeout=remaining)
+                if not done:
+                    if content_deadline is not None:
+                        raise _content_timeout("queue_timeout waiting for first content event")
+                    return
+                self.pending = None
+                try:
+                    item = pending.result()
+                except StopAsyncIteration:
+                    self.complete = True
+                    if eof_ok and not require_text:
+                        return
+                    break
+                self.prefix.append(item)
+                held += size(item)
+                if observe(item):
+                    return
+            if require_text:
+                raise CandidateFailure(local("empty_text_response", status=200, phase="pre_stream"))
+            if content_deadline is not None:
+                raise _content_timeout("preamble_bytes_exceeded_without_content")
+        except CandidateFailure as exc:
+            self.failure = exc.failure.at("pre_stream")
+            await self._close()
+        except BaseException:
+            await self._close()
+            raise
+
+
+def _content_timeout(message: str) -> CandidateFailure:
+    return CandidateFailure(local("queue_timeout", phase="pre_stream", message=message))
 
 
 _CONTENT_BLOCK_TYPES = frozenset({
@@ -252,100 +334,207 @@ def _content_event(event: AnthropicEvent) -> bool:
     return False
 
 
-async def _settle(future: asyncio.Future) -> None:
-    if not future.done():
-        future.cancel()
-    await asyncio.gather(future, return_exceptions=True)
-
-
 async def peek_until_commit(stream: CandidateStream, *, peek_seconds: float, peek_bytes: int,
                             content_deadline: float | None = None, detect_refusal: bool = False,
-                            require_text: bool = False) -> _Peek:
-    """Read events until the first non-preamble event (or the peek window/bytes run out).
-
-    Failures before that point (error event, dead stream, idle timeout, pre-content
-    refusal, missing text when thinking is disabled) are returned so the caller can
-    fail over; afterwards the stream is committed to the client.
-    """
-    loop = asyncio.get_running_loop()
-    require_content = content_deadline is not None
-    deadline = content_deadline if content_deadline is not None else loop.time() + peek_seconds
-    prefix: list[AnthropicEvent] = []
-    held = 0
+                            require_text: bool = False) -> _Peek[AnthropicEvent]:
+    """Hold the typed preamble until commitment or hand off a soft-timed-out read."""
+    peek = _Peek(stream)
     saw_block = False
-    saw_text = False
-    while held < peek_bytes:
-        remaining = deadline - loop.time()
-        if remaining <= 0:
-            if require_content:
-                return _Peek(prefix, failure=local("queue_timeout", phase="pre_stream",
-                                                   message="queue_timeout before first content event"))
-            return _Peek(prefix)
-        pending = asyncio.ensure_future(stream.__anext__())
-        try:
-            done, _ = await asyncio.wait({pending}, timeout=remaining)
-        except BaseException:
-            await _settle(pending)
-            raise
-        if not done:
-            if require_content:
-                await _settle(pending)
-                return _Peek(prefix, failure=local("queue_timeout", phase="pre_stream",
-                                                   message="queue_timeout waiting for first content event"))
-            return _Peek(prefix, pending=pending)
-        try:
-            event = pending.result()
-        except StopAsyncIteration:
-            if require_text and not saw_text:
-                return _Peek(prefix, failure=local("empty_text_response", status=200, phase="pre_stream"))
-            return _Peek(prefix, complete=True)
-        except CandidateFailure as exc:
-            return _Peek(prefix, failure=exc.failure.at("pre_stream"))
-        prefix.append(event)
-        held += len(event.frame)
+
+    def observe(event: AnthropicEvent) -> bool:
+        nonlocal saw_block
         kind = event.data.get("type") or event.name
         if detect_refusal:
             if kind in ("content_block_start", "content_block_delta"):
                 saw_block = True
             elif not saw_block and is_reasoning_refusal_delta(event.data):
-                return _Peek(prefix, failure=local(REASONING_REFUSAL_CODE, status=200, phase="pre_stream"))
+                raise CandidateFailure(local(REASONING_REFUSAL_CODE, status=200, phase="pre_stream"))
         if require_text:
             if is_preamble(event) or kind == "content_block_stop":
-                continue
-            if kind == "content_block_start":
-                block = event.data.get("content_block") or {}
-                if block.get("type") in ("thinking", "redacted_thinking"):
-                    continue
-                if block.get("type") == "text":
-                    if str(block.get("text") or "").strip():
-                        return _Peek(prefix)
-                    continue
-                return _Peek(prefix)
-            if kind == "content_block_delta":
-                delta = event.data.get("delta") or {}
-                if delta.get("type") in ("thinking_delta", "signature_delta"):
-                    continue
-                if delta.get("type") == "text_delta":
-                    if str(delta.get("text") or "").strip():
-                        saw_text = True
-                        return _Peek(prefix)
-                    continue
-                return _Peek(prefix)
+                return False
+            if kind in ("content_block_start", "content_block_delta"):
+                block = event.data.get("content_block" if kind == "content_block_start" else "delta") or {}
+                block_type = block.get("type")
+                if block_type in ("thinking", "redacted_thinking", "thinking_delta", "signature_delta"):
+                    return False
+                if block_type in ("text", "text_delta"):
+                    return bool(str(block.get("text") or "").strip())
             if kind in ("message_delta", "message_stop"):
-                if not saw_text:
-                    return _Peek(prefix, failure=local("empty_text_response", status=200, phase="pre_stream"))
-                return _Peek(prefix)
-            return _Peek(prefix)
-        if require_content:
-            if _content_event(event):
-                return _Peek(prefix)
-            continue
-        if is_preamble(event):
-            continue
-        return _Peek(prefix)
-    if require_text and not saw_text:
-        return _Peek(prefix, failure=local("empty_text_response", status=200, phase="pre_stream"))
-    if require_content:
-        return _Peek(prefix, failure=local("queue_timeout", phase="pre_stream",
-                                           message="preamble_bytes_exceeded_without_content"))
-    return _Peek(prefix)
+                raise CandidateFailure(local("empty_text_response", status=200, phase="pre_stream"))
+            return True
+        return _content_event(event) if content_deadline is not None else not is_preamble(event)
+
+    await peek._read(observe, size=lambda event: len(event.frame), peek_seconds=peek_seconds,
+                     peek_bytes=peek_bytes, content_deadline=content_deadline, require_text=require_text)
+    return peek
+
+
+@dataclass
+class _RawDelta:
+    content: bool = False
+    text: bool = False
+    terminal: bool = False
+    captures: list[dict[str, Any]] = field(default_factory=list)
+
+
+class _RawFold:
+    """Fold raw SSE into accounting facts without retaining an event history."""
+
+    def __init__(self, dialect: str, status: int, capture: ChatSSECapture | None) -> None:
+        self.chat = dialect == "openai"
+        self.status = status
+        self.capture = capture
+        self.parser = SseParser(max_frame_bytes=16 * 1024 * 1024)
+        self.prefix: deque[_RawDelta] = deque()
+        self.terminal = self.capture_done = False
+        self.failure: UpstreamFailure | None = None
+        self.response: dict[str, Any] = {}
+        self.role = "assistant"
+        self.parts: list[str] = []
+        self.finish_reason = self.base_id = self.model = None
+        self.created: int | None = None
+        self.usage: dict[str, Any] = {}
+
+    def _feed(self, chunk: bytes, *, peeking: bool = False) -> tuple[bool, _RawDelta]:
+        commit = False
+        delta = _RawDelta()
+        try:
+            frames = self.parser.feed_raw(chunk)
+        except ValueError:
+            self.failure = local("invalid_response_envelope", phase="stream")
+            if peeking:
+                raise CandidateFailure(self.failure) from None
+            return False, delta
+        for event, _ in frames:
+            if event is None or not (raw := event.data.strip()):
+                continue
+            if raw == "[DONE]":
+                self.capture_done = True
+                if self.failure is None:
+                    self.terminal = delta.terminal = True
+                continue
+            try:
+                obj = json.loads(raw)
+            except ValueError:
+                # Malformed but nonempty data historically ends a raw peek.
+                commit = True
+                continue
+            except RecursionError:
+                self.failure = local("invalid_response_envelope", phase="stream")
+                if peeking:
+                    raise CandidateFailure(self.failure) from None
+                break
+            kind = event.event or (str(obj.get("type") or "") if isinstance(obj, dict) else "")
+            if not isinstance(obj, dict):
+                if kind not in ("response.created", "response.in_progress"):
+                    commit = True
+                continue
+            choices = obj.get("choices")
+            if self.capture is not None and not self.capture_done and isinstance(choices, list) and any(
+                isinstance(c, dict) and isinstance(c.get("delta"), dict) and c["delta"].get("tool_calls") for c in choices
+            ):
+                delta.captures.append({"choices": choices})
+            if self.failure is not None:
+                continue
+            if kind == "error" or obj.get("type") == "error" or obj.get("error") is not None:
+                self.failure = from_event(obj, status=self.status, force=True) or local("invalid_response_envelope")
+            elif kind == "response.failed" or (peeking and obj.get("type") == "response.failed"):
+                body = obj if peeking else obj.get("response")
+                self.failure = from_event(body if isinstance(body, dict) else obj, status=self.status, force=True)
+                self.failure = self.failure or local("response_failed")
+            if self.failure is not None:
+                if peeking:
+                    raise CandidateFailure(self.failure)
+                break
+            if kind not in ("response.created", "response.in_progress") and choices != []:
+                commit = True
+            if self.chat:
+                self._chat_chunk(obj, choices, delta)
+            else:
+                if not self.terminal and isinstance(obj.get("response"), dict):
+                    self.response = obj["response"]
+                if kind in ("response.completed", "response.incomplete"):
+                    self.terminal = delta.terminal = True
+                delta.text |= kind == "response.output_text.delta"
+                delta.content |= kind in ("response.output_text.delta", "response.reasoning_summary_text.delta",
+                                          "response.reasoning_text.delta", "response.function_call_arguments.delta",
+                                          "response.output_item.added")
+        return commit, delta
+
+    def _chat_chunk(self, obj: dict[str, Any], choices: Any, delta: _RawDelta) -> None:
+        self.base_id = self.base_id or (obj.get("id") if isinstance(obj.get("id"), str) else None)
+        self.model = self.model or (obj.get("model") if isinstance(obj.get("model"), str) else None)
+        self.created = self.created or (obj.get("created") if isinstance(obj.get("created"), int) else None)
+        if isinstance(obj.get("usage"), Mapping):
+            self.usage.update(obj["usage"])
+        if not isinstance(choices, list) or not choices or not isinstance(ch0 := choices[0], Mapping):
+            return
+        if isinstance(chunk := ch0.get("delta"), Mapping):
+            if isinstance(chunk.get("role"), str):
+                self.role = chunk["role"]
+            if isinstance(chunk.get("content"), str):
+                self.parts.append(chunk["content"])
+            delta.text |= bool(chunk.get("content"))
+            delta.content |= any(chunk.get(k) for k in ("content", "reasoning_content", "tool_calls"))
+        if isinstance(ch0.get("finish_reason"), str) and ch0["finish_reason"]:
+            self.finish_reason = ch0["finish_reason"]
+
+    def _peek(self, chunk: bytes) -> bool:
+        commit, delta = self._feed(chunk, peeking=True)
+        self.prefix.append(delta)
+        return commit
+
+    def _project(self, delta: _RawDelta, timings: dict[str, Any]) -> None:
+        now = time.monotonic()
+        if delta.content:
+            timings["first_content_at"] = timings["first_content_at"] or now
+            timings["last_content_at"] = now
+        if delta.text:
+            timings["first_text_at"] = timings["first_text_at"] or now
+        if delta.terminal:
+            timings["terminal_at"] = now
+
+    def _finish_capture(self) -> None:
+        # The signature observer has always accepted an unterminated final frame.
+        if self.capture is None or self.capture_done:
+            return
+        for event in self.parser.feed(b"\n\n"):
+            if event.data.strip() == "[DONE]":
+                return
+            try:
+                self.capture.feed_event(json.loads(event.data))
+            except (ValueError, RecursionError):
+                continue
+
+    def _result(self) -> dict[str, Any]:
+        if not self.chat:
+            return self.response
+        return {
+            "id": self.base_id or f"chatcmpl_{uuid.uuid4().hex}", "object": "chat.completion",
+            "created": self.created or int(time.time()), "model": self.model or "",
+            "choices": [{"index": 0, "message": {"role": self.role, "content": "".join(self.parts)},
+                         "finish_reason": self.finish_reason or "stop"}], "usage": self.usage,
+        }
+
+
+class _RawSource:
+    def __init__(self, source: AsyncIterator[bytes]) -> None:
+        self.source = source
+        self.iterator: AsyncIterator[bytes] | None = None
+
+    async def __anext__(self) -> bytes:
+        """Read a raw chunk, classifying transport errors without touching its bytes."""
+        try:
+            if self.iterator is None:
+                self.iterator = aiter(self.source)
+            return await anext(self.iterator)
+        except StopAsyncIteration:
+            raise
+        except Exception as exc:
+            raise CandidateFailure(classify_transport_error(exc, phase="stream")) from None
+
+    async def aclose(self) -> None:
+        """Close the byte stream or its iterator, but not both."""
+        close = getattr(self.source, "aclose", None) or getattr(self.iterator, "aclose", None)
+        if close is not None:
+            await close()

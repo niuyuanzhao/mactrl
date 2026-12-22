@@ -183,10 +183,10 @@ def test_runs_workspace_matches_console_script_and_module_flag() -> None:
         label="org.example.other",
         program_arguments=["/usr/bin/python3", "-m", "mpworkspace.codeserver.codeserver_agent"],
     )
-    assert commands._runs_workspace(console_spec) is True
-    assert commands._runs_workspace(bare_console_spec) is True
-    assert commands._runs_workspace(module_spec) is True
-    assert commands._runs_workspace(other_spec) is False
+    for spec in (console_spec, bare_console_spec, module_spec):
+        assert commands.workspace_service(SimpleNamespace(services=[other_spec, spec])) is spec
+    with pytest.raises(LookupError, match="found 0"):
+        commands.workspace_service(SimpleNamespace(services=[other_spec]))
     assert commands.service_flag(console_spec, "port") == "8850"
     assert commands.service_flag(bare_console_spec, "port") == "8851"
     assert commands.service_flag(module_spec, "port") == "8852"

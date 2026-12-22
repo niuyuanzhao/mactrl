@@ -84,7 +84,7 @@ export function resolveStaticAssetUrl(fallbackUrl, win = globalThis.window) {
 }
 
 /** Build a 16x16 stroke-only SVG icon node from path data strings. */
-export function createSvgIcon(doc, paths) {
+export function createSvgIcon(doc, paths = [], { rect } = {}) {
   const mk = (tag) => (typeof doc.createElementNS === 'function' ? doc.createElementNS(SVG_NS, tag) : doc.createElement(tag));
   const svg = mk('svg');
   svg.setAttribute('viewBox', '0 0 16 16');
@@ -96,6 +96,11 @@ export function createSvgIcon(doc, paths) {
   svg.setAttribute('stroke-linecap', 'round');
   svg.setAttribute('stroke-linejoin', 'round');
   svg.setAttribute('aria-hidden', 'true');
+  if (rect) {
+    const box = mk('rect');
+    for (const [name, value] of Object.entries(rect)) box.setAttribute(name, value);
+    svg.appendChild(box);
+  }
   for (const d of paths) {
     const p = mk('path');
     p.setAttribute('d', d);
@@ -655,50 +660,52 @@ const XMLNS_NS = 'http://www.w3.org/2000/xmlns/';
 const HTML_NS = 'http://www.w3.org/1999/xhtml';
 const MATHML_NS = 'http://www.w3.org/1998/Math/MathML';
 
-const SVG_ALLOWED_TAGS = new Set([
+const SVG_CORE_TAGS = [
   'svg', 'g', 'defs', 'symbol', 'use', 'path', 'rect', 'circle', 'ellipse',
-  'line', 'polyline', 'polygon', 'text', 'tspan', 'textpath', 'marker',
-  'clippath', 'mask', 'pattern', 'lineargradient', 'radialgradient', 'stop',
-  'style', 'title', 'desc', 'a', 'switch', 'image',
-]);
+  'line', 'polyline', 'polygon', 'text', 'tspan', 'marker',
+  'clippath', 'mask', 'pattern', 'lineargradient', 'radialgradient', 'stop', 'title', 'desc',
+];
+const SVG_ALLOWED_TAGS = new Set([...SVG_CORE_TAGS, 'textpath', 'style', 'a', 'switch', 'image']);
+const SVG_CANONICAL_TAG_CASE = Object.freeze(Object.assign(Object.create(null), {
+  textpath: 'textPath', clippath: 'clipPath', lineargradient: 'linearGradient',
+  radialgradient: 'radialGradient', fedropshadow: 'feDropShadow',
+}));
 
-const SVG_CANONICAL_TAG_CASE = Object.assign(Object.create(null), {
-  textpath: 'textPath',
-  clippath: 'clipPath',
-  lineargradient: 'linearGradient',
-  radialgradient: 'radialGradient',
-});
-
-const SVG_ALLOWED_ATTRS = new Set([
+const SVG_CORE_ATTRS = [
   'id', 'class', 'viewbox', 'width', 'height', 'x', 'y', 'x1', 'y1', 'x2', 'y2',
   'cx', 'cy', 'r', 'rx', 'ry', 'd', 'points', 'fill', 'fill-opacity', 'fill-rule',
   'stroke', 'stroke-width', 'stroke-dasharray', 'stroke-linecap', 'stroke-linejoin',
   'stroke-opacity', 'opacity', 'transform', 'text-anchor', 'dominant-baseline',
   'alignment-baseline', 'font-family', 'font-size', 'font-weight', 'font-style',
-  'letter-spacing', 'dx', 'dy', 'marker-start', 'marker-mid', 'marker-end',
-  'markerwidth', 'markerheight', 'refx', 'refy', 'orient', 'clip-path', 'mask',
-  'offset', 'stop-color', 'stop-opacity', 'gradientunits', 'gradienttransform',
-  'preserveaspectratio', 'xmlns', 'xmlns:xlink', 'role', 'aria-label',
-  'aria-hidden', 'aria-roledescription', 'style', 'href', 'xlink:href',
-  'target', 'rel',
-]);
-
-const SVG_CANONICAL_ATTR_CASE = Object.assign(Object.create(null), {
-  viewbox: 'viewBox',
-  markerwidth: 'markerWidth',
-  markerheight: 'markerHeight',
-  refx: 'refX',
-  refy: 'refY',
-  gradientunits: 'gradientUnits',
-  gradienttransform: 'gradientTransform',
-  preserveaspectratio: 'preserveAspectRatio',
-});
-
+  'dx', 'dy', 'marker-start', 'marker-mid', 'marker-end', 'markerwidth', 'markerheight',
+  'refx', 'refy', 'orient', 'clip-path', 'mask', 'offset', 'stop-color', 'stop-opacity',
+  'gradientunits', 'gradienttransform', 'preserveaspectratio', 'xmlns', 'xmlns:xlink',
+  'role', 'aria-roledescription', 'style', 'href', 'xlink:href',
+];
+const SVG_ALLOWED_ATTRS = new Set([...SVG_CORE_ATTRS, 'letter-spacing', 'aria-label', 'aria-hidden', 'target', 'rel']);
+const SVG_CANONICAL_ATTR_CASE = Object.freeze(Object.assign(Object.create(null), {
+  viewbox: 'viewBox', markerwidth: 'markerWidth', markerheight: 'markerHeight', markerunits: 'markerUnits',
+  refx: 'refX', refy: 'refY', gradientunits: 'gradientUnits', gradienttransform: 'gradientTransform',
+  preserveaspectratio: 'preserveAspectRatio', stddeviation: 'stdDeviation',
+}));
 const SVG_VOID_OR_SELF_CLOSING_OK = new Set([
   'path', 'rect', 'circle', 'ellipse', 'line', 'polyline', 'polygon', 'use', 'stop', 'image',
 ]);
-
 const SVG_TEXT_ONLY_TAGS = new Set(['title', 'desc']);
+const SVG_URL_FUNC_ATTRS = new Set([
+  'clip-path', 'mask', 'filter', 'fill', 'stroke', 'marker-start', 'marker-mid', 'marker-end',
+]);
+
+// Separate SVG policies (never unioned globally): standalone markup vs Markdown raw doc SVG vs Mermaid diagram SVG.
+const MD_SVG_TAGS = new Set(SVG_CORE_TAGS);
+const MD_SVG_ATTRS = new Set([...SVG_CORE_ATTRS, 'clip-rule', 'stroke-dashoffset', 'markerunits']);
+export const SVG_POLICY_MARKUP = Object.freeze({ allowedTags: SVG_ALLOWED_TAGS, allowedAttrs: SVG_ALLOWED_ATTRS, allowStyle: true });
+export const SVG_POLICY_MD_SVG = Object.freeze({ allowedTags: MD_SVG_TAGS, allowedAttrs: MD_SVG_ATTRS, allowStyle: false });
+export const SVG_POLICY_MD_DIAGRAM = Object.freeze({
+  allowedTags: new Set([...MD_SVG_TAGS, 'style', 'filter', 'fedropshadow']),
+  allowedAttrs: new Set([...MD_SVG_ATTRS, 'filter', 'stddeviation', 'flood-opacity', 'flood-color']),
+  allowStyle: true,
+});
 
 const HTML_ALLOWED_TAGS = new Set([
   'p', 'br', 'hr', 'div', 'span', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
@@ -937,8 +944,8 @@ function shouldDropSvgRefElement(localLower, attrs) {
   return false;
 }
 
-function sanitizeSvgAttrValue(tagLower, attrLower, rawVal) {
-  if (!SVG_ALLOWED_ATTRS.has(attrLower) || attrLower.startsWith('on')) return null;
+function sanitizeSvgAttrValue(tagLower, attrLower, rawVal, allowedAttrs = SVG_ALLOWED_ATTRS) {
+  if (!allowedAttrs.has(attrLower) || attrLower.startsWith('on')) return null;
 
   if (attrLower === 'href' || attrLower === 'xlink:href') {
     if (tagLower === 'use') {
@@ -972,9 +979,7 @@ function sanitizeSvgAttrValue(tagLower, attrLower, rawVal) {
     return sanitizeSvgStyleAttr(rawVal);
   }
 
-  if (attrLower === 'clip-path' || attrLower === 'mask' || attrLower === 'fill' ||
-      attrLower === 'stroke' || attrLower === 'marker-start' || attrLower === 'marker-mid' ||
-      attrLower === 'marker-end') {
+  if (SVG_URL_FUNC_ATTRS.has(attrLower)) {
     if (hasUnsafeCssConstruct(rawVal, { allowLocalFragmentUrl: true })) return null;
   }
 
@@ -1203,7 +1208,7 @@ function splitTagPrefix(rawName) {
   };
 }
 
-function buildFilteredAttrs(tagLower, attrs, sanitizerFn, canonicalCaseMap) {
+function filterAttrs(tagLower, attrs, sanitizerFn, canonicalCaseMap) {
   const seen = new Set();
   const kept = [];
   let hasExternalLink = false;
@@ -1226,74 +1231,102 @@ function buildFilteredAttrs(tagLower, attrs, sanitizerFn, canonicalCaseMap) {
       const tokens = new Set(cleanVal.split(/\s+/).filter(Boolean));
       tokens.add('noopener');
       tokens.add('noreferrer');
-      kept.push(`rel="${escapeAttrValue([...tokens].join(' '))}"`);
+      kept.push({ name: 'rel', value: [...tokens].join(' ') });
       continue;
     }
-    kept.push(`${emitName}="${escapeAttrValue(cleanVal)}"`);
+    kept.push({ name: emitName, value: cleanVal });
   }
 
   if (tagLower === 'a' && hasExternalLink && !hasRel) {
-    kept.push('rel="noopener noreferrer"');
+    kept.push({ name: 'rel', value: 'noopener noreferrer' });
   }
-  return kept.length > 0 ? ' ' + kept.join(' ') : '';
+  return kept;
 }
 
-function serializeSanitizedSvgNode(node, isRoot) {
-  const nodeType = node.nodeType;
-  if (nodeType === 3 || nodeType === 4) {
-    return escapeTextNode(node.nodeValue ?? '');
-  }
-  if (nodeType !== 1) return '';
+function formatAttrString(attrs) {
+  return attrs.length > 0 ? ' ' + attrs.map(({ name, value }) => `${name}="${escapeAttrValue(value)}"`).join(' ') : '';
+}
+
+function buildFilteredAttrs(tagLower, attrs, sanitizerFn, canonicalCaseMap) {
+  return formatAttrString(filterAttrs(tagLower, attrs, sanitizerFn, canonicalCaseMap));
+}
+
+const SVG_STRING_SINK = Object.freeze({
+  empty: '',
+  text: escapeTextNode,
+  element(emitTag, localLower, attrs, children) {
+    const attrStr = formatAttrString(attrs);
+    const inner = children.join('');
+    return !inner && SVG_VOID_OR_SELF_CLOSING_OK.has(localLower) ? `<${emitTag}${attrStr}/>` : `<${emitTag}${attrStr}>${inner}</${emitTag}>`;
+  },
+  rawElement: (emitTag, attrs, rawText) => `<${emitTag}${formatAttrString(attrs)}>${rawText}</${emitTag}>`,
+});
+
+/** Create a DOM sink for `projectSvgTree` that builds fresh SVG-namespace nodes on `doc`. */
+export function createSvgDomSink(doc) {
+  const mk = (tag, attrs) => {
+    const out = doc.createElementNS(SVG_NS, tag);
+    const setNs = (ns, n, v) => (typeof out.setAttributeNS === 'function' ? out.setAttributeNS(ns, n, v) : out.setAttribute(n, v));
+    for (const { name, value } of attrs) {
+      if (name === 'xlink:href') setNs(XLINK_NS, name, value);
+      else if (name === 'xmlns:xlink') setNs(XMLNS_NS, name, value);
+      else out.setAttribute(name, value);
+    }
+    return out;
+  };
+  return {
+    empty: null,
+    text: (val) => doc.createTextNode(val),
+    element(tag, _local, attrs, children) {
+      const out = mk(tag, attrs);
+      for (const child of children) if (child) out.appendChild(child);
+      return out;
+    },
+    rawElement(tag, attrs, rawText) { const out = mk(tag, attrs); out.textContent = rawText; return out; },
+  };
+}
+
+/**
+ * Project a parsed inert SVG DOM subtree through an allowlist `policy` into `sink` (DOM via
+ * `createSvgDomSink(doc)` or string serialization). Enforces SVG namespace, refs, casing, and CSS safety.
+ */
+export function projectSvgTree(node, policy = SVG_POLICY_MARKUP, sink = SVG_STRING_SINK, isRoot = true) {
+  if (!node) return sink.empty;
+  if (node.nodeType === 3 || node.nodeType === 4) return sink.text(String(node.nodeValue ?? node.textContent ?? ''));
+  if (node.nodeType !== 1) return sink.empty;
 
   const localLower = String(node.localName ?? node.tagName ?? '').toLowerCase();
-  const ns = node.namespaceURI;
-  if (ns && ns !== SVG_NS) return '';
-  if (isRoot && localLower !== 'svg') return '';
-  if (!SVG_ALLOWED_TAGS.has(localLower)) return '';
+  if (node.namespaceURI && node.namespaceURI !== SVG_NS) return sink.empty;
+  if ((isRoot && localLower !== 'svg') || !policy.allowedTags.has(localLower)) return sink.empty;
+  if (localLower === 'style' && !policy.allowStyle) return sink.empty;
 
-  const emitTag = Object.hasOwn(SVG_CANONICAL_TAG_CASE, localLower)
-    ? SVG_CANONICAL_TAG_CASE[localLower]
-    : localLower;
-
+  const emitTag = Object.hasOwn(SVG_CANONICAL_TAG_CASE, localLower) ? SVG_CANONICAL_TAG_CASE[localLower] : localLower;
   const rawAttrs = [];
-  const nodeAttrs = node.attributes ?? [];
-  for (let i = 0; i < nodeAttrs.length; i++) {
-    const attr = nodeAttrs[i];
-    const attrNs = attr.namespaceURI;
-    let attrName = attr.name;
-    if (attrNs === XLINK_NS) {
-      attrName = `xlink:${attr.localName}`;
-    } else if (attrNs === XMLNS_NS) {
-      attrName = attr.name;
-    } else if (attrNs) {
-      continue;
-    }
-    rawAttrs.push({ name: attrName, value: attr.value ?? '' });
+  for (const attr of node.attributes ?? []) {
+    if (attr.namespaceURI && attr.namespaceURI !== XLINK_NS && attr.namespaceURI !== XMLNS_NS) continue;
+    rawAttrs.push({ name: attr.namespaceURI === XLINK_NS ? `xlink:${attr.localName}` : attr.name, value: attr.value ?? '' });
   }
+  if (shouldDropSvgRefElement(localLower, rawAttrs)) return sink.empty;
 
-  if (shouldDropSvgRefElement(localLower, rawAttrs)) return '';
-
-  const attrStr = buildFilteredAttrs(localLower, rawAttrs, sanitizeSvgAttrValue, SVG_CANONICAL_ATTR_CASE);
-
+  const filtered = filterAttrs(
+    localLower, rawAttrs,
+    (tag, attr, val) => sanitizeSvgAttrValue(tag, attr, val, policy.allowedAttrs),
+    SVG_CANONICAL_ATTR_CASE,
+  );
   if (SVG_TEXT_ONLY_TAGS.has(localLower)) {
-    return `<${emitTag}${attrStr}>${escapeTextNode(node.textContent ?? '')}</${emitTag}>`;
+    const content = String(node.textContent ?? '');
+    return sink.element(emitTag, localLower, filtered, content ? [sink.text(content)] : []);
   }
-
   if (localLower === 'style') {
     const cleanCss = sanitizeStyleBody(node.textContent ?? '');
-    if (cleanCss === null) return '';
-    return `<style${attrStr}>${cleanCss}</style>`;
+    return cleanCss === null ? sink.empty : sink.rawElement('style', filtered, cleanCss);
   }
-
-  let inner = '';
-  const children = node.childNodes ?? [];
-  for (let i = 0; i < children.length; i++) {
-    inner += serializeSanitizedSvgNode(children[i], false);
+  const children = [];
+  for (const child of node.childNodes ?? []) {
+    const projected = projectSvgTree(child, policy, sink, false);
+    if (projected !== sink.empty && projected !== null && projected !== '') children.push(projected);
   }
-  if (!inner && SVG_VOID_OR_SELF_CLOSING_OK.has(localLower)) {
-    return `<${emitTag}${attrStr}/>`;
-  }
-  return `<${emitTag}${attrStr}>${inner}</${emitTag}>`;
+  return sink.element(emitTag, localLower, filtered, children);
 }
 
 function sanitizeSvgTokens(tokens) {
@@ -1500,7 +1533,7 @@ export function sanitizeSvgMarkup(svg, { document: doc = globalThis.document ?? 
       if (String(root.localName ?? '').toLowerCase() !== 'svg' || (root.namespaceURI && root.namespaceURI !== SVG_NS)) {
         throw new RangeError('Input markup does not contain an <svg> root element.');
       }
-      return serializeSanitizedSvgNode(root, true);
+      return projectSvgTree(root, SVG_POLICY_MARKUP, SVG_STRING_SINK, true);
     }
     throw new RangeError('Invalid SVG XML markup.');
   }
@@ -1517,7 +1550,7 @@ function serializeSanitizedHtmlNode(node) {
 
   const localLower = String(node.localName ?? node.tagName ?? '').toLowerCase();
   if (localLower === 'svg') {
-    return serializeSanitizedSvgNode(node, true);
+    return projectSvgTree(node, SVG_POLICY_MARKUP, SVG_STRING_SINK, true);
   }
   if (HTML_RAW_DROP_SUBTREE_TAGS.has(localLower)) return '';
   if (!HTML_ALLOWED_TAGS.has(localLower)) {

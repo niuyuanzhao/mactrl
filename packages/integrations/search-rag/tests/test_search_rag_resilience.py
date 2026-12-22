@@ -346,3 +346,121 @@ def test_cpa_key_is_parsed_from_the_bytes_whose_newline_was_checked(tmp_path):
     assert BridgeKeys(env, broker=truncated).cpa_key() == ""
     quoted = _ReplacingBroker(projection, ['CPA_API_KEY="quoted"\n'])
     assert BridgeKeys(env, broker=quoted).cpa_key() == "quoted"
+
+
+# ----- single off-loop snapshot & tier attempt guarantees -----------------------------------------
+
+def test_search_status_snapshots_policy_and_keys_once_off_event_loop(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from mpsearchrag.server import create_app
+
+    policy_path = tmp_path / "policy.json"
+    policy_path.write_text(json.dumps({"grounding": {"aistudio_models": ["g1"]}, "rerank": {"aistudio_models": ["r1"]}}))
+    a2a = tmp_path / "a2a.env"
+    a2a.write_text("PROXY_API_KEY=proxy-key\n")
+    cpa = tmp_path / "cpa.env"
+    cpa.write_text("CPA_API_KEY=cpa-key\n")
+    vk = tmp_path / "vk.json"
+    vk.write_text('{"value": "vk-1"}')
+    env = {
+        "SEARXNG_RAG_POLICY_FILE": str(policy_path),
+        "AISTUDIO_ENV_FILE": str(a2a),
+        "CPA_API_KEY": "",
+        "UCP_ENV_FILE": str(cpa),
+        "VERTEX_VK_FILE": str(vk),
+        "CACHE_DIR": str(tmp_path / "cache"),
+        "OCR_ENABLED": "0",
+    }
+    app = create_app(env, run_sweeper=False)
+    bridge = app.state.bridge
+
+    calls: list[tuple[str, bool]] = []
+    real_policy_snap = bridge.policy.snapshot
+    real_aistudio = bridge.keys.aistudio_key
+    real_cpa = bridge.keys.cpa_key
+    real_vk = bridge.keys.vertex_vk
+
+    def tracked_policy():
+        calls.append(("policy", _on_event_loop()))
+        return real_policy_snap()
+
+    def tracked_aistudio():
+        calls.append(("aistudio_key", _on_event_loop()))
+        return real_aistudio()
+
+    def tracked_cpa():
+        calls.append(("cpa_key", _on_event_loop()))
+        return real_cpa()
+
+    def tracked_vk():
+        calls.append(("vertex_vk", _on_event_loop()))
+        return real_vk()
+
+    monkeypatch.setattr(bridge.policy, "snapshot", tracked_policy)
+    monkeypatch.setattr(bridge.keys, "aistudio_key", tracked_aistudio)
+    monkeypatch.setattr(bridge.keys, "cpa_key", tracked_cpa)
+    monkeypatch.setattr(bridge.keys, "vertex_vk", tracked_vk)
+
+    with TestClient(app) as client:
+        resp = client.get("/search/status")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["grounding"]["aistudio"]["has_key"] is True
+    assert body["reranker"]["antigravity"]["has_key"] is True
+    assert body["reranker"]["gcp"]["has_vk"] is True
+    assert [name for name, _ in calls] == ["policy", "aistudio_key", "cpa_key", "vertex_vk"]
+    assert [name for name, on_loop in calls if on_loop] == []
+
+
+def test_grounding_cooling_models_do_not_spend_dispatch_cap(tmp_path):
+    from mpsearchrag.grounding import GroundingService
+
+    policy_path = tmp_path / "policy.json"
+    policy_path.write_text(json.dumps({
+        "grounding": {
+            "order": ["aistudio"],
+            "aistudio_models": ["m1", "m2", "m3"],
+            "aistudio_max_attempts": 1,
+        }
+    }))
+    policy = PolicyStore(policy_path)
+    dispatched: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        model = request.url.path.split("/models/")[1].split(":")[0]
+        dispatched.append(model)
+        if model == "m2":
+            return httpx.Response(200, json={"candidates": [{
+                "content": {"parts": [{"text": "ok"}]},
+                "groundingMetadata": {
+                    "groundingChunks": [{"web": {"uri": "https://example.org/doc", "title": "Doc"}}],
+                },
+            }]})
+        return httpx.Response(500, text="err")
+
+    service = GroundingService(
+        policy,
+        BridgeKeys({"AISTUDIO_API_KEY": "k"}),
+        environ={"AISTUDIO_BASE": "http://aistudio.test"},
+        client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    service.ledger.record_failure("grounding-aistudio-model", "m1", reason="rate_429", ttl_seconds=60.0)
+    result = asyncio.run(service.search("test query"))
+    assert result.ok is True and result.model == "m2"
+    assert dispatched == ["m2"]
+    assert result.errors == ["m1:cooldown(rate_429)"]
+
+
+def test_dataclass_env_binding_preserves_defaults_and_non_env_fields():
+    from mpsearchrag.server import BridgeConfig
+
+    rag = RagSettings.from_env({"HTML_READ_TTL_S": "1", "BIFROST_BASE": "http://b:8080/", "OCR_ENABLED": "0",
+                                "FETCH_ALLOW_PRIVATE": "yes"})
+    assert rag.html_read_ttl_s == 6 * 3600  # non-env field must not be exposed
+    assert rag.bifrost_base == "http://b:8080"
+    assert rag.ocr_enabled is False and rag.allow_private is True
+
+    cfg = BridgeConfig.from_env({"SEARXNG_UPSTREAM": "http://s:8080/", "SEARXNG_RAG_POLICY_FILE": " /tmp/p.json "})
+    assert cfg.searxng_upstream == "http://s:8080"
+    assert cfg.policy_file == Path("/tmp/p.json")
+    assert cfg.top_k == 6

@@ -1,3 +1,5 @@
+import { createWorkerPushApi, reportSubscription, subscribeWithServerKey } from '../notifications/subscription.js';
+
 function parseHttpUrl(raw, base) {
   if (typeof raw !== 'string' || !raw.trim()) return null;
   try {
@@ -65,26 +67,12 @@ const ACK_TIMEOUT_MS = 5000;
 // pushes). The ack is the server's only evidence that the device really displayed it.
 async function postAck(scope, body) {
   if (typeof scope.fetch !== 'function') return;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), ACK_TIMEOUT_MS);
+  const api = createWorkerPushApi(scope.fetch.bind(scope));
   try {
-    await scope.fetch('/api/push/ack', {
-      method: 'POST',
-      credentials: 'include',
-      signal: controller.signal,
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    });
+    await api.postJson('/api/push/ack', body, { timeoutMs: ACK_TIMEOUT_MS });
   } catch {
     // The notification is already on screen; a lost ack is not fatal.
-  } finally {
-    clearTimeout(timer);
   }
-}
-
-function decodeVapidKey(key) {
-  const bytes = atob(key.replace(/-/g, '+').replace(/_/g, '/'));
-  return Uint8Array.from(bytes, (byte) => byte.charCodeAt(0));
 }
 
 export function installNotificationHandlers(scope) {
@@ -121,32 +109,16 @@ export function installNotificationHandlers(scope) {
   scope.addEventListener('pushsubscriptionchange', (event) => {
     event.waitUntil((async () => {
       if (typeof scope.fetch !== 'function') return;
+      const api = createWorkerPushApi(scope.fetch.bind(scope));
       try {
         const oldEndpoint = event.oldSubscription?.endpoint || '';
         const manager = scope.registration.pushManager;
         let sub = event.newSubscription ?? await manager?.getSubscription?.();
         if (!sub && typeof manager?.subscribe === 'function') {
-          const resp = await scope.fetch('/api/push/key', { credentials: 'include', cache: 'no-store' });
-          if (!resp.ok) return;
-          const { key } = await resp.json();
-          if (typeof key !== 'string' || !key) return;
-          sub = await manager.subscribe({ userVisibleOnly: true, applicationServerKey: decodeVapidKey(key) });
+          sub = await subscribeWithServerKey({ api, pushManager: manager });
         }
         if (!sub) return;
-        const body = JSON.stringify({
-          sub: sub.toJSON(),
-          ...(oldEndpoint && oldEndpoint !== sub.endpoint ? { previous_endpoint: oldEndpoint } : {}),
-        });
-        for (let attempt = 0; attempt < 2; attempt++) {
-          try {
-            const resp = await scope.fetch('/api/push/sub', {
-              method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' }, body,
-            });
-            if (resp.ok) return;
-          } catch {
-            // A transient network error can be retried once, just like an HTTP failure.
-          }
-        }
+        await reportSubscription({ api, sub, previousEndpoint: oldEndpoint, attempts: 2 });
       } catch {
         // The page also re-reports its subscription on open and foreground wake.
       }

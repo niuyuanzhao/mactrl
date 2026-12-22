@@ -8,16 +8,15 @@ private profile. Nothing here performs network or authentication work.
 from __future__ import annotations
 
 from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, replace
-import fcntl
 import json
 import os
 from pathlib import Path
 import re
 import stat
 
-from mpcore.fs import write_file_locked
+from mpcore.fs import file_lock, write_file_locked
 
 ALIAS_RE = re.compile(r"[a-z][a-z0-9_-]{0,31}\Z")
 SLOT_RE = re.compile(r"slot-[1-9][0-9]*\Z")
@@ -123,9 +122,6 @@ class Registry:
         if len(matches) != 1:
             raise AccountError("unknown account" if alias else "account is required")
         return matches[0]
-
-    def account_ids(self) -> tuple[str, ...]:
-        return tuple(a.account_id for a in self.accounts)
 
     def slot_ids(self) -> tuple[int, ...]:
         return tuple(a.slot for a in self.accounts)
@@ -251,20 +247,14 @@ def save_registry(path: Path, registry: Registry) -> None:
 
 @contextmanager
 def try_exclusive_lock(path: Path) -> Iterator[bool]:
-    """Yield True while holding a non-blocking exclusive flock on path, False if another holder has it.
-
-    mpcore.fs.file_lock blocks; overlapping keepalive rounds and slot connections must not wait.
-    """
-    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    try:
+    """Yield True while holding a non-blocking exclusive flock on path, False if another holder has it."""
+    with ExitStack() as stack:
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            stack.enter_context(file_lock(path, blocking=False))
         except BlockingIOError:
             yield False
             return
         yield True
-    finally:
-        os.close(fd)
 
 
 class SlotRegistry:

@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from ..context import validate_context_record
-from .record import SyncOutcome, read_record, write_record_inplace
+from .record import SyncOutcome, load_revision, publish_record
 
 VERSION = "model-context-v2"
 BLOB_ANCHOR = b'\n  "claude": [\n'
@@ -126,11 +126,11 @@ def extracted_block(report: dict[str, Any] | None, *, at: str, previous: dict[st
 def sync(path: Path, *, binary: Path | str | None = None, check: bool = False,
          today: str | None = None) -> SyncOutcome:
     """Re-extract into ``path``; ``check`` reports without writing."""
-    try:
-        record = validate_context_record(read_record(path))
-    except (OSError, ValueError) as exc:
-        return SyncOutcome("failed", False, f"context record unreadable ({type(exc).__name__}: {exc}); nothing changed",
-                           exit_code=1)
+    prior, err = load_revision(path, validate_context_record, label="context record", include_detail=True)
+    if err is not None:
+        return err
+    assert prior is not None
+    record = prior.doc
     previous = record.get("extracted") or {}
     at = today or dt.date.today().isoformat()
     try:
@@ -139,23 +139,18 @@ def sync(path: Path, *, binary: Path | str | None = None, check: bool = False,
         if str(exc) == "cpa_binary_not_found":
             return SyncOutcome("skipped", True, "CLIProxyAPI binary not found; record unchanged")
         block = extracted_block(None, at=at, previous=previous, failed={"registry": str(exc)})
-        if not check:
-            try:
-                write_record_inplace(path, {**record, "extracted": block}, validate_context_record)
-            except (OSError, ValueError) as write_exc:
-                return SyncOutcome("failed", False, f"write failed and was restored ({type(write_exc).__name__})",
-                                   exit_code=1)
+        write_err = publish_record(prior, {**record, "extracted": block}, validate_context_record, check=check)
+        if write_err is not None:
+            return write_err
         return SyncOutcome("failed", False, f"registry extraction failed ({exc}); previous declarations kept",
                            exit_code=1, details={"kept_from_previous": block.get("kept_from_previous", [])})
     block = extracted_block(report, at=at, previous=previous)
     if (previous.get("registry_sha256") == block["registry_sha256"]
             and previous.get("cpa_version") == block["cpa_version"] and not previous.get("failed")):
         return SyncOutcome("ok", True)
-    if not check:
-        try:
-            write_record_inplace(path, {**record, "extracted": block}, validate_context_record)
-        except (OSError, ValueError) as exc:
-            return SyncOutcome("failed", False, f"write failed and was restored ({type(exc).__name__})", exit_code=1)
+    write_err = publish_record(prior, {**record, "extracted": block}, validate_context_record, check=check)
+    if write_err is not None:
+        return write_err
     models = sum(len(v) for v in block["declared"].values())
     nulls = sum(1 for v in block["declared"].values() for s in v.values() if s.get("context_length") is None)
     return SyncOutcome("changed", True, f"extracted context declarations from CLIProxyAPI {block['cpa_version']}: "

@@ -5,7 +5,9 @@ from __future__ import annotations
 import shutil
 from collections.abc import Callable, Sequence
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -40,20 +42,17 @@ def _ports(ports: Ports | None, runner: Callable[..., ProcessResult] | None) -> 
     return replace(chosen, run=runner) if runner is not None else chosen
 
 
-def run_docker_phase(
-    profile: object,
-    *,
-    dry_run: bool = False,
-    runner: Callable[..., ProcessResult] | None = None,
-    ports: Ports | None = None,
-    home: Path | None = None,
-    stacks: Sequence[str] = (),
-) -> PhaseResult:
-    """Routine container update for a profile; a disabled module has no effects at all.
+PhaseOperation = Literal["upgrade", "sync"]
 
-    `runner` replaces the process port and must accept run_argv keywords (env, timeout, cwd, max_output_bytes,
-    input_bytes).
-    """
+
+def run_container_phase(
+    operation: PhaseOperation, profile: object, *, dry_run: bool = False,
+    runner: Callable[..., ProcessResult] | None = None, ports: Ports | None = None,
+    home: Path | None = None, stacks: Sequence[str] = (),
+) -> PhaseResult:
+    """Run the container ``upgrade`` or ``sync`` phase for a profile; disabled is a no-op."""
+    if operation not in ("upgrade", "sync"):
+        raise ValueError(f"Unsupported container phase operation: {operation!r}")
     view = profile_view(profile)
     if not module_enabled(view):
         return PhaseResult(ok=True, dry_run=dry_run, skipped=True)
@@ -62,7 +61,7 @@ def run_docker_phase(
     manager = ContainerManager(resolved, effective, dry_run=dry_run)
     try:
         with manager:
-            manager.upgrade(stacks)
+            (manager.sync if operation == "sync" else manager.upgrade)(stacks)
     except (RuntimeError, OSError, ValueError) as exc:
         failed = StepResult(name="containers", status="failed", detail=str(exc))
         return PhaseResult(ok=False, dry_run=dry_run, steps=[*manager.steps, failed], error=str(exc))
@@ -70,30 +69,14 @@ def run_docker_phase(
                        steps=list(manager.steps))
 
 
-def run_docker_sync(
-    profile: object,
-    *,
-    dry_run: bool = False,
-    runner: Callable[..., ProcessResult] | None = None,
-    ports: Ports | None = None,
-    home: Path | None = None,
-    stacks: Sequence[str] = (),
-) -> PhaseResult:
+def run_docker_phase(profile: object, **kwargs: object) -> PhaseResult:
+    """Routine container update for a profile; a disabled module has no effects at all."""
+    return run_container_phase("upgrade", profile, **kwargs)  # type: ignore[arg-type]
+
+
+def run_docker_sync(profile: object, **kwargs: object) -> PhaseResult:
     """Config, data-directory, and static/secret projection sync (never builds, pulls, or starts containers)."""
-    view = profile_view(profile)
-    if not module_enabled(view):
-        return PhaseResult(ok=True, dry_run=dry_run, skipped=True)
-    effective = _ports(ports, runner)
-    resolved = resolve_profile(view, home=home, environ=effective.environ)
-    manager = ContainerManager(resolved, effective, dry_run=dry_run)
-    try:
-        with manager:
-            manager.sync(stacks)
-    except (RuntimeError, OSError, ValueError) as exc:
-        failed = StepResult(name="containers", status="failed", detail=str(exc))
-        return PhaseResult(ok=False, dry_run=dry_run, steps=[*manager.steps, failed], error=str(exc))
-    return PhaseResult(ok=all(step.status != "failed" for step in manager.steps), dry_run=dry_run,
-                       steps=list(manager.steps))
+    return run_container_phase("sync", profile, **kwargs)  # type: ignore[arg-type]
 
 
 def list_inventory(profile: object, *, runner: Callable[..., ProcessResult] | None = None,
@@ -126,15 +109,15 @@ def list_inventory(profile: object, *, runner: Callable[..., ProcessResult] | No
         inventory["missing"]["docker/runtime"] = ["docker-cli"]
         return inventory
     with ContainerManager(resolved, effective, dry_run=True) as manager:
-        if not manager._probe_daemon():
+        if not manager._daemon_status()[0]:
             return inventory
         prefix = resolved.settings.project_prefix
-        declared = {stack.project_name for stack in stacks}
+        declared = [stack.project_name for stack in stacks]
         try:
-            projects = prune.compose_projects(manager._docker, manager.context)
+            strays = prune.plan_strays(partial(manager._docker, client=False), manager.context,
+                                      prefix=prefix, retained=declared)
         except RuntimeError:
             return inventory
-        inventory["pending_deletion"]["docker"] = sorted(
-            project[len(prefix):] for project in projects if project.startswith(prefix) and project not in declared)
+        inventory["pending_deletion"]["docker"] = [project[len(prefix):] for project in strays]
     return inventory
 

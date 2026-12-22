@@ -11,7 +11,6 @@ import os
 from pathlib import Path
 import shlex
 import shutil
-import tempfile
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, ValidationError
@@ -19,7 +18,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from mpcore.fs import write_file_locked
 from mpcore.process import ProcessResult
 
-from .app_installer import InstallError, bundle_id, find_app, swap_in
+from .app_installer import InstallError, bundle_id, find_app, mounted_dmg, swap_in
 
 MANAGED_BY = "pake-sync"
 PAKE_BUNDLE_PREFIX = "com.pake."
@@ -167,22 +166,15 @@ class PakeBuilder:
         dmgs = sorted(work.glob("*.dmg")) + sorted(work.glob("*/*.dmg")) + sorted(work.glob("*/*/*.dmg"))
         if not dmgs:
             return None
-        mount = Path(tempfile.mkdtemp(prefix="pake-dmg-"))
         try:
-            attached = self._runner(["/usr/bin/hdiutil", "attach", str(dmgs[0]), "-nobrowse", "-quiet",
-                                     "-mountpoint", str(mount)], capture=True)
-            if attached.timed_out or attached.returncode != 0:
-                return None
-            try:
+            with mounted_dmg(dmgs[0], lambda cmd: self._runner(list(cmd), capture=True), quiet=True) as mount:
                 inner = find_app(mount, "*.app", max_depth=2)
                 if inner is None:
                     return None
                 copied = self._runner(["/usr/bin/ditto", str(inner), str(work / inner.name)], capture=True)
                 return work / inner.name if not copied.timed_out and copied.returncode == 0 else None
-            finally:
-                self._runner(["/usr/bin/hdiutil", "detach", str(mount), "-quiet"], capture=True)
-        finally:
-            shutil.rmtree(mount, ignore_errors=True)
+        except InstallError:
+            return None
 
     def stale(self, declared: Sequence[str]) -> list[str]:
         """Managed apps that are no longer declared (reported, never deleted automatically)."""

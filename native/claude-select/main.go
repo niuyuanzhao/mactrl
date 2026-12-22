@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 )
 
 const usageText = `usage: claude-select [--tmux]
@@ -18,49 +19,6 @@ const usageText = `usage: claude-select [--tmux]
        claude-select --shell | --shell-exited | --compact | --sync | --watch [<server-pid>]
        claude-select --mkdir <dir> | --xrm <ACTION> <KEY>
 `
-
-func parseMenuFlags(args []string) (dir, dirFile, modeOverride, sessionOverride, sockOverride, tmuxOverride, selfOverride string) {
-	for i := 0; i < len(args); i++ {
-		switch args[i] {
-		case "--dir":
-			if i+1 < len(args) {
-				i++
-				dir = args[i]
-			}
-		case "--dir-file":
-			if i+1 < len(args) {
-				i++
-				dirFile = args[i]
-			}
-		case "--mode":
-			if i+1 < len(args) {
-				i++
-				modeOverride = args[i]
-			}
-		case "--session":
-			if i+1 < len(args) {
-				i++
-				sessionOverride = args[i]
-			}
-		case "--tmux-sock":
-			if i+1 < len(args) {
-				i++
-				sockOverride = args[i]
-			}
-		case "--tmux-bin":
-			if i+1 < len(args) {
-				i++
-				tmuxOverride = args[i]
-			}
-		case "--self":
-			if i+1 < len(args) {
-				i++
-				selfOverride = args[i]
-			}
-		}
-	}
-	return
-}
 
 func argAt(args []string, idx int) string {
 	if idx >= 0 && idx < len(args) {
@@ -102,7 +60,7 @@ func Dispatch(argv []string, env map[string]string, runner RunnerFunc) int {
 
 	switch cmd {
 	case "--popup":
-		return openPopup(ctx, argAt(rest, 0))
+		return openPopupWithExec(ctx, argAt(rest, 0), defaultExecFunc)
 	case "--close-popup":
 		ctx.closeMenuPanes("")
 		return 0
@@ -127,19 +85,19 @@ func Dispatch(argv []string, env map[string]string, runner RunnerFunc) int {
 	case "--action":
 		return runAction(ctx, rest)
 	case "--list":
-		return cmdList(ctx, argAt(rest, 0))
+		return cmdListTo(ctx, argAt(rest, 0), os.Stdout)
 	case "--sessions":
-		return cmdSessions(ctx, argAt(rest, 0))
+		return cmdSessionsTo(ctx, argAt(rest, 0), os.Stdout)
 	case "--data":
-		return cmdData(ctx, argAt(rest, 0))
+		return cmdDataTo(ctx, argAt(rest, 0), os.Stdout)
 	case "--mkdir":
 		dir := argAt(rest, 0)
 		if dir == "" {
 			dir = ctx.Home
 		}
-		return cmdMkdirPrompt(dir)
+		return promptMkdirWith(dir, os.Stdin, os.Stdout, time.Sleep)
 	case "--xrm":
-		return cmdXrmPrompt(ctx, argAt(rest, 0), argAt(rest, 1))
+		return promptXrmWith(ctx, argAt(rest, 0), argAt(rest, 1), os.Stdin, os.Stdout, time.Sleep)
 	}
 
 	dropStaleTmuxEnv(ctx, ctx.Env)
@@ -157,7 +115,17 @@ func Dispatch(argv []string, env map[string]string, runner RunnerFunc) int {
 		if cmd == "--switch" {
 			mode = "once"
 		}
-		dir, dirFile, modeOv, sessOv, sockOv, tmuxOv, selfOv := parseMenuFlags(rest)
+		var dir, dirFile, modeOv, sessOv, sockOv, tmuxOv, selfOv string
+		values := map[string]*string{
+			"--dir": &dir, "--dir-file": &dirFile, "--mode": &modeOv, "--session": &sessOv,
+			"--tmux-sock": &sockOv, "--tmux-bin": &tmuxOv, "--self": &selfOv,
+		}
+		for i := 0; i+1 < len(rest); i++ {
+			if dest := values[rest[i]]; dest != nil {
+				i++
+				*dest = rest[i]
+			}
+		}
 		if modeOv == "once" || modeOv == "loop" {
 			mode = modeOv
 		}

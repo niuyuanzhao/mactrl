@@ -14,13 +14,14 @@ import plistlib
 import re
 import signal
 import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
 
 from mpcore.process import ProcessResult
 from rime_rerank.rime_assets import RimeAssets, StepLog
-from rime_rerank.rime_commands import USAGE, UsageError, macctl_command, parse_argv
+from rime_rerank.rime_commands import USAGE, UsageError, main, parse_argv
 from rime_rerank.rime_config import HelperSettings, RimeSettings, load_rime_settings, reroot_settings
 from rime_rerank.rime_daemon import rerank_service_spec
 from rime_rerank.rime_helper import CODE_DIGEST_ENV, RimeHelper, helper_code_digest, spawn_detached
@@ -212,11 +213,11 @@ def _profile(tmp_path: Path, settings: RimeSettings) -> SimpleNamespace:
 
 def _macctl(profile, argv, host: FakeHost, *, name="rime", environ=None, **kwargs):
     out, err = io.StringIO(), io.StringIO()
-    code = macctl_command(profile, name, argv, runner=host, signal_fn=host.kill, sleep=lambda _: None,
-                          spawn=host.spawn, uid=UID, brew=lambda: BREW,
-                          installer=kwargs.pop("installer", lambda operands: pytest.fail("unexpected install")),
-                          environ=environ if environ is not None else {"HOME": "/home/example"}, out=out, err=err,
-                          **kwargs)
+    code = main(argv, profile=profile, name=name, runner=host, signal_fn=host.kill, sleep=lambda _: None,
+                spawn=host.spawn, uid=UID, brew=lambda: BREW,
+                installer=kwargs.pop("installer", lambda operands: pytest.fail("unexpected install")),
+                environ=environ if environ is not None else {"HOME": "/home/example"}, out=out, err=err,
+                **kwargs)
     return code, out.getvalue(), err.getvalue()
 
 
@@ -242,7 +243,7 @@ def test_parse_argv_follows_the_legacy_grammar():
     assert legacy <= set(COMMANDS)
 
 
-def test_macctl_command_help_errors_and_alias_names(tmp_path):
+def test_main_help_errors_and_command_group_names(tmp_path):
     host = FakeHost()
     profile = _profile(tmp_path, _settings(tmp_path))
     for name in ("rime", "input-method", "context-pinyin", "squirrel"):
@@ -257,6 +258,24 @@ def test_macctl_command_help_errors_and_alias_names(tmp_path):
     code, _, err = _macctl(missing, ["doctor"], host)
     assert code == 1 and "declares no machine.rime_settings" in err
     assert host.calls == []
+
+
+@pytest.mark.parametrize("script", ["rime-rerank", "rime-ctl"])
+def test_console_script_keeps_help_and_exit_codes(script, monkeypatch, capsys):
+    from importlib.metadata import EntryPoint
+    import tomllib
+
+    package = Path(__file__).resolve().parents[1]
+    scripts = tomllib.loads((package / "pyproject.toml").read_text())["project"]["scripts"]
+    invoke = EntryPoint(name=script, value=scripts[script], group="console_scripts").load()
+    for args, code in [(["--help"], 0), (["sync", "--root"], 1), (["--unknown"], 2)]:
+        monkeypatch.setattr(sys, "argv", [script, *args])
+        assert invoke() == code
+        captured = capsys.readouterr()
+        if code == 0:
+            assert captured.out == USAGE.format(name="rime")
+        else:
+            assert captured.err
 
 
 # -- --root ----------------------------------------------------------------------------------

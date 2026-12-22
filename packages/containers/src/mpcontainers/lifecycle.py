@@ -18,15 +18,24 @@ from pydantic import BaseModel, ConfigDict
 
 from mpcore.credentials import CredentialBroker
 from mpcore.fs import write_file_locked
+from mpcore.plugin_manifest import iter_source_candidates
 from mpcore.process import ProcessResult, run_argv
 
 from . import prune
 from .buildpolicy import BuildRecord, BuildRecordStore, decide_build
 from .catalog import default_assets_dir
-from .compose import ComposeRunner, OrbStackAdapter, _compose_argv, _host_name, _succeeded as _ok
+from .compose import (
+    ComposeRunner,
+    OrbStackAdapter,
+    _compose_argv,
+    _host_name,
+    _probe_docker,
+    _succeeded as _ok,
+    observe_frontdoor_status,
+)
 from .datadirs import data_root_bind_sources, prepare_data_dirs
 from .fingerprint import BuildFingerprintPlanner, BuildFingerprintResult
-from .projection import project_file, project_secret
+from .projection import project_secret
 from .resolvers import (BaseImageResolver, BuildAnchorResolver, EvidenceCache, build_arg_flags, default_http,
                         merge_build_args)
 from .runtime import (DockerConfigChooser, base_path, docker_environment, link_orbstack_cli, orbstack_installed,
@@ -149,6 +158,8 @@ class ContainerManager:
         self._chooser = DockerConfigChooser(resolved.home, path=self._path, runner=self.ports.run)
         self._models: dict[tuple[str, tuple[str, ...]], dict[str, Any]] = {}
         self._daemon_ready = False
+        self._discovered_source_dir: str | None = None
+        self._source_dir_checked = False
         self._records = BuildRecordStore(resolved.build_record_dir)
         self._http: httpx.Client | None = None
         self._evidence = EvidenceCache(resolved.cache_dir / "build-evidence.json", clock=self.ports.clock)
@@ -178,39 +189,18 @@ class ContainerManager:
         return self.settings.docker_context
 
     def _discover_source_dir(self) -> str | None:
-        def _is_monorepo(path: Path) -> bool:
-            return (
-                path.is_dir()
-                and (path / "packages" / "core" / "pyproject.toml").is_file()
-                and (path / "packages" / "gateway" / "Dockerfile").is_file()
+        if not self._source_dir_checked:
+            found = next(
+                iter_source_candidates(
+                    env={}, cache_dirs=(self.resolved.cache_dir.parent, self.resolved.cache_dir),
+                    home=self.resolved.home, include_default_cache=False,
+                    accept=lambda p: (p / "packages/core/pyproject.toml").is_file() and (p / "packages/gateway/Dockerfile").is_file(),
+                ),
+                None,
             )
-
-        # 1. Cached monorepo checkouts under `<cache_dir>/plugins/*` and `<cache_dir>/source/*`
-        #    (`self.resolved.cache_dir` is `<cache_root>/containers`, so check both parent and self).
-        search_roots: list[Path] = []
-        for base in (self.resolved.cache_dir.parent, self.resolved.cache_dir):
-            for sub in ("plugins", "source"):
-                root = base / sub
-                if root not in search_roots:
-                    search_roots.append(root)
-        for root in search_roots:
-            if not root.is_dir():
-                continue
-            try:
-                for entry in sorted(root.iterdir(), key=lambda p: p.name, reverse=True):
-                    if _is_monorepo(entry):
-                        return str(entry.resolve())
-            except OSError:
-                continue
-
-        # 2. Checked-out dev monorepo root (`platform/packages/containers/src/mpcontainers/lifecycle.py` -> parents[4]).
-        try:
-            candidate = Path(__file__).resolve().parents[4]
-            if _is_monorepo(candidate):
-                return str(candidate)
-        except (IndexError, OSError):
-            pass
-        return None
+            self._discovered_source_dir = str(found) if found is not None else None
+            self._source_dir_checked = True
+        return self._discovered_source_dir
 
     def _env(self, stack: StackSpec | None = None, *, client: bool = True) -> dict[str, str]:
         data_root_str = str(self.resolved.data_root)
@@ -234,8 +224,8 @@ class ContainerManager:
         return partial(self.ports.run, env=self._env(stack, client=client), timeout=timeout,
                        cwd=cwd, max_output_bytes=_OUTPUT_LIMIT, **inherited)
 
-    def _docker(self, argv: Sequence[str], timeout: float) -> ProcessResult:
-        return self._runner(None, timeout)(list(argv))
+    def _docker(self, argv: Sequence[str], timeout: float, *, client: bool = True) -> ProcessResult:
+        return self._runner(None, timeout, client=client)(list(argv))
 
     def _compose(self, stack: StackSpec, timeout: float, *, client: bool = True,
                  pass_fds: tuple[int, ...] = ()) -> ComposeRunner:
@@ -351,9 +341,6 @@ class ContainerManager:
             "changed" if any(o.endswith("=written") for o in outcomes) else "ok")
         return self._step(f"secrets:{name}", status, ", ".join(outcomes))
 
-    def _project_path_for(self, stack: StackSpec) -> list[str]:
-        return [p.target_rel for p in stack.file_projections]
-
     def _assets_dir(self) -> Path:
         candidate = self.resolved.compose_dir.parent
         if (candidate / "compose").is_dir() or (candidate / "images").is_dir():
@@ -457,13 +444,10 @@ class ContainerManager:
         """Runtime setup without starting containers: CLI links, configuration, data dirs, projections."""
         return [self.ensure_cli(), self.sync_config(), self.sync_stacks(names)]
 
-    def _probe_daemon(self) -> bool:
-        try:
-            result = self._runner(None, _TIMEOUTS["probe"], client=False)(
-                ["docker", "--context", self.context, "info", "--format", "{{.ServerVersion}}"])
-        except OSError:
-            return False
-        return _ok(result) and bool(result.stdout.strip())
+    def _daemon_status(self) -> tuple[bool, str | None]:
+        timeout = _TIMEOUTS["probe"]
+        return _probe_docker(self.context, runner=self._runner(None, timeout, client=False),
+                             deadline=time.monotonic() + timeout)
 
     def owner_probe(self) -> Callable[[], str | None]:
         """The injected VM owner probe, else the responsible-process check of the OrbStack VM manager."""
@@ -474,7 +458,7 @@ class ContainerManager:
 
     def ensure_daemon(self) -> StepResult:
         """Start OrbStack GUI-first (CLI fallback after the GUI wait) and wait for the Docker daemon."""
-        if self._daemon_ready or self._probe_daemon():
+        if self._daemon_ready or self._daemon_status()[0]:
             self._daemon_ready = True
             return self._step("docker-daemon", "ok", "ready")
         app = self.settings.orbstack_app
@@ -493,10 +477,10 @@ class ContainerManager:
             app_path=app,
         )
         status = adapter.ensure_started()
-        deadline = time.monotonic() + self.settings.ready_timeout_seconds
-        while status.app_running and not status.docker_ready and time.monotonic() < deadline:
-            self.ports.sleep(2.0)
-            status.docker_ready = self._probe_daemon()
+        if status.app_running and not status.docker_ready:
+            status.docker_ready = adapter.await_engine(
+                timeout=self.settings.ready_timeout_seconds, poll_interval=2.0, sleep=self.ports.sleep,
+            )
         if not (status.app_running and status.docker_ready):
             raise ContainersError(f"Docker daemon is not ready after starting OrbStack: {status.detail}")
         self._daemon_ready = True
@@ -526,7 +510,7 @@ class ContainerManager:
 
     def _images_present(self, ids: Iterable[str]) -> bool:
         return all(_ok(self._docker(["docker", "--context", self.context, "image", "inspect", "--format",
-                                     "{{.Id}}", image], _TIMEOUTS["probe"])) for image in ids)
+                                     "{{.Id}}", image], _TIMEOUTS["probe"], client=False)) for image in ids)
 
     def _build_flags(self, name: str, result: BuildFingerprintResult) -> list[str]:
         blocked = [label for label in result.unresolved if label.startswith("anchors:")]
@@ -538,54 +522,71 @@ class ContainerManager:
         except ValueError as exc:
             raise ContainersError(f"{name}: {exc}") from None
 
-    def _record_build(self, stack: StackSpec, before: str | None) -> str:
-        if before is None:
-            return "no record (fingerprint unavailable)"
-        after = self.fingerprint(stack)
-        if after.digest != before:
-            return "no record (inputs changed during build)"
-        ids = []
-        for ref in prune.compose_image_refs(stack.project_name or stack.name, self.model(stack), built_only=True):
-            result = self._docker(["docker", "--context", self.context, "image", "inspect", "--format", "{{.Id}}",
-                                   ref], _TIMEOUTS["probe"])
-            image = result.stdout.decode("utf-8", "replace").strip()
-            if not _ok(result) or not image:
-                return f"no record (image {ref} not found)"
-            ids.append(image)
-        if not ids:
-            return "no record (no built images)"
-        self._records.write(stack.name, BuildRecord(fingerprint=before, image_ids=ids, built_at=self.ports.clock()))
-        return "recorded"
-
-    def build_if_needed(self, stack: StackSpec) -> StepResult:
-        """Skip when the record is younger than the age limit, its images exist and inputs are unchanged."""
+    def _execute_build_policy(
+        self, step_name: str, record_key: str, target_name: str, *, force: bool,
+        compute_fp: Callable[[], BuildFingerprintResult], run_build: Callable[[list[str]], None],
+        built_refs: Callable[[], Sequence[str]], verbose: bool = True,
+    ) -> StepResult:
         computed: list[BuildFingerprintResult] = []
-
         def current() -> str | None:
-            computed.append(self.fingerprint(stack))
+            computed.append(compute_fp())
             return computed[-1].digest
 
-        decision = decide_build(self._records.read(stack.name), now=self.ports.clock(),
-                                max_age_days=self.settings.build_max_age_days,
-                                images_present=self._images_present, fingerprint=current)
-        if not decision.build:
-            return self._step(f"build:{stack.name}", "warning" if decision.fingerprint_unverified else "skipped",
-                              decision.reason)
-        result = computed[-1] if computed else self.fingerprint(stack)
-        flags = self._build_flags(stack.name, result)
+        if force:
+            reason = "explicit build"
+        else:
+            decision = decide_build(
+                self._records.read(record_key), now=self.ports.clock(),
+                max_age_days=self.settings.build_max_age_days, images_present=self._images_present,
+                fingerprint=current,
+            )
+            if not decision.build:
+                return self._step(step_name, "warning" if decision.fingerprint_unverified else "skipped", decision.reason)
+            reason = decision.reason
+        result = computed[-1] if computed else compute_fp()
+        flags = self._build_flags(target_name, result)
         if self.dry_run:
-            return self._step(f"build:{stack.name}", "planned", decision.reason)
-        self._compose_run(stack, ["build", "--pull", *flags], "build")
-        return self._step(f"build:{stack.name}", "changed", f"{decision.reason}; {self._record_build(stack, result.digest)}")
+            return self._step(step_name, "planned", reason)
+        run_build(flags)
+        note = self._record_verified_build(record_key, result.digest, compute_fp, built_refs, verbose=verbose)
+        return self._step(step_name, "changed", note if (force and verbose) else f"{reason}; {note}")
 
-    def force_build(self, stack: StackSpec) -> StepResult:
-        """Explicit build: always rebuild, then record so the next routine update does not rebuild again."""
-        result = self.fingerprint(stack)
-        flags = self._build_flags(stack.name, result)
-        if self.dry_run:
-            return self._step(f"build:{stack.name}", "planned", "explicit build")
-        self._compose_run(stack, ["build", *flags], "build")
-        return self._step(f"build:{stack.name}", "changed", self._record_build(stack, result.digest))
+    def _record_verified_build(
+        self, record_key: str, before: str | None, compute_fp: Callable[[], BuildFingerprintResult],
+        built_refs: Callable[[], Sequence[str]], *, verbose: bool,
+    ) -> str:
+        def no_rec(reason: str) -> str:
+            return f"no record ({reason})" if verbose else "no record"
+        if before is None:
+            return no_rec("fingerprint unavailable")
+        if compute_fp().digest != before:
+            return no_rec("inputs changed during build")
+        refs = list(built_refs())
+        if not refs:
+            return no_rec("no built images")
+        ids: list[str] = []
+        for ref in refs:
+            res = self._docker(["docker", "--context", self.context, "image", "inspect", "--format", "{{.Id}}", ref],
+                               _TIMEOUTS["probe"], client=False)
+            image = res.stdout.decode("utf-8", "replace").strip()
+            if not _ok(res) or not image:
+                return no_rec(f"image {ref} not found")
+            ids.append(image)
+        self._records.write(record_key, BuildRecord(fingerprint=before, image_ids=ids, built_at=self.ports.clock()))
+        return "recorded"
+
+    def _stack_built_refs(self, stack: StackSpec) -> list[str]:
+        return prune.compose_image_refs(stack.project_name or stack.name, self.model(stack), built_only=True)
+
+    def build_if_needed(self, stack: StackSpec, *, force: bool = False) -> StepResult:
+        """Skip when the record is younger than the age limit, its images exist and inputs are unchanged."""
+        subcmd = ["build"] if force else ["build", "--pull"]
+        return self._execute_build_policy(
+            f"build:{stack.name}", stack.name, stack.name, force=force,
+            compute_fp=lambda: self.fingerprint(stack),
+            run_build=lambda flags: self._compose_run(stack, [*subcmd, *flags], "build"),
+            built_refs=lambda: self._stack_built_refs(stack),
+        )
 
     def pull_images(self, stack: StackSpec) -> StepResult:
         if self.offline:
@@ -608,63 +609,30 @@ class ContainerManager:
             return [self.pull_images(stack)]
         return [self._step(f"images:{stack.name}", "skipped", "policy none")]
 
-    def image_fingerprint(self, image: ResolvedImage) -> BuildFingerprintResult:
-        return self._planner(None).compute_build(image.name, image.context, image.dockerfile)
-
     def build_image_if_needed(self, image: ResolvedImage, *, force: bool = False) -> StepResult:
         """Standalone image under the same policy: skip when current, rebuild after 14 days or on change."""
-        key = f"image-{image.name}"
-        computed: list[BuildFingerprintResult] = []
+        def _run_image_build(flags: list[str]) -> None:
+            if image.build_command:
+                argv = list(image.build_command)
+            else:
+                labels = [f"{self.settings.owner_labels[0]}={image.owner}"] if self.settings.owner_labels else []
+                if image.input_files:
+                    labels.append(f"{INPUTS_LABEL}={inputs_digest(image.context, image.input_files)}")
+                argv = ["docker", "--context", self.context, "build", "--pull", "--tag", image.tag,
+                        *[item for label in labels for item in ("--label", label)], *flags,
+                        "--file", str(image.context / image.dockerfile), str(image.context)]
+            built = self._docker(argv, _TIMEOUTS["build"])
+            if not _ok(built):
+                raise ContainersError(f"Image build for {image.name} failed: {_tail(built.stderr)}")
 
-        def current() -> str | None:
-            computed.append(self.image_fingerprint(image))
-            return computed[-1].digest
-
-        if not force:
-            decision = decide_build(self._records.read(key), now=self.ports.clock(),
-                                    max_age_days=self.settings.build_max_age_days,
-                                    images_present=self._images_present, fingerprint=current)
-            if not decision.build:
-                return self._step(f"image:{image.name}", "warning" if decision.fingerprint_unverified else "skipped",
-                                  decision.reason)
-            reason = decision.reason
-        else:
-            reason = "explicit build"
-        result = computed[-1] if computed else self.image_fingerprint(image)
-        flags = self._build_flags(image.name, result)
-        if self.dry_run:
-            return self._step(f"image:{image.name}", "planned", reason)
-        if image.build_command:
-            argv = list(image.build_command)
-        else:
-            labels = [f"{self.settings.owner_labels[0]}={image.owner}"] if self.settings.owner_labels else []
-            if image.input_files:
-                labels.append(f"{INPUTS_LABEL}={inputs_digest(image.context, image.input_files)}")
-            argv = ["docker", "--context", self.context, "build", "--pull", "--tag", image.tag,
-                    *[item for label in labels for item in ("--label", label)], *flags,
-                    "--file", str(image.context / image.dockerfile), str(image.context)]
-        built = self._docker(argv, _TIMEOUTS["build"])
-        if not _ok(built):
-            raise ContainersError(f"Image build for {image.name} failed: {_tail(built.stderr)}")
-        inspected = self._docker(["docker", "--context", self.context, "image", "inspect", "--format", "{{.Id}}",
-                                  image.tag], _TIMEOUTS["probe"])
-        image_id = inspected.stdout.decode("utf-8", "replace").strip()
-        after = self.image_fingerprint(image).digest if result.digest else None
-        if _ok(inspected) and image_id and result.digest and after == result.digest:
-            self._records.write(key, BuildRecord(fingerprint=result.digest, image_ids=[image_id],
-                                                 built_at=self.ports.clock()))
-            note = "recorded"
-        else:
-            note = "no record"
-        return self._step(f"image:{image.name}", "changed", f"{reason}; {note}")
-
-    def _image(self, name: str) -> ResolvedImage | None:
-        return next((image for image in self.resolved.images if image.name == name), None)
+        return self._execute_build_policy(
+            f"image:{image.name}", f"image-{image.name}", image.name, force=force,
+            compute_fp=lambda: self._planner(None).compute_build(image.name, image.context, image.dockerfile),
+            run_build=_run_image_build,
+            built_refs=lambda: (image.tag,), verbose=False,
+        )
 
     # ----- replacement and deploy hook ------------------------------------------------------------
-
-    def _deploy_state_dir(self, stack: StackSpec) -> Path:
-        return self.resolved.deploy_state_root / stack.name
 
     def run_hook(self, stack: StackSpec, action: str, *options: str) -> ProcessResult:
         """Invoke the stack's release controller.
@@ -675,10 +643,10 @@ class ContainerManager:
         if not stack.deploy_hook:
             raise ContainersError(f"Stack {stack.name} has no deploy hook.")
         selection = _compose_argv(stack, [])[4:]  # Drop "docker --context <ctx> compose".
-        argv = [*stack.deploy_hook, action, "--state-dir", str(self._deploy_state_dir(stack)),
+        argv = [*stack.deploy_hook, action, "--state-dir", str(self.resolved.deploy_state_root / stack.name),
                 "--docker-context", self.context, *options, "--", *selection]
         kind = "hook_status" if action == "status" else ("recover" if action == "recover" else "hook")
-        env = {**self._env(stack), "DOCKER_CONTEXT": self.context}
+        env = {**self._env(stack, client=action != "status"), "DOCKER_CONTEXT": self.context}
         try:
             result = self.ports.run(argv, env=env, timeout=_TIMEOUTS[kind], cwd=stack.compose_file.parent,
                                     max_output_bytes=_OUTPUT_LIMIT)
@@ -714,7 +682,7 @@ class ContainerManager:
         return self._step(f"replace:{stack.name}", "changed", "up -d")
 
     def is_running(self, stack: StackSpec) -> bool:
-        result = self._runner(stack, _TIMEOUTS["probe"], cwd=stack.compose_file.parent)(
+        result = self._runner(stack, _TIMEOUTS["probe"], cwd=stack.compose_file.parent, client=False)(
             _compose_argv(stack, ["ps", "--services", "--filter", "status=running"]))
         if not _ok(result):
             raise ContainersError(f"Could not observe running services of {stack.name}: {_tail(result.stderr)}")
@@ -722,7 +690,7 @@ class ContainerManager:
 
     def is_deployed(self, stack: StackSpec) -> bool:
         try:
-            return bool(prune.project_containers(self._docker, self.context, stack.project_name or stack.name))
+            return bool(prune.project_containers(partial(self._docker, client=False), self.context, stack.project_name or stack.name))
         except RuntimeError as exc:
             raise ContainersError(str(exc)) from None
 
@@ -748,7 +716,7 @@ class ContainerManager:
         orbctl = shutil.which("orbctl", path=self._path)
         return {
             "docker_cli": docker, "docker_version": output(["docker", "--version"]) if docker else None,
-            "daemon_ready": bool(docker) and self._probe_daemon(), "docker_context": self.context,
+            "daemon_ready": bool(docker) and self._daemon_status()[0], "docker_context": self.context,
             "compose_version": output(["docker", "compose", "version"]) if docker else None,
             "data_root": str(self.resolved.data_root), "data_root_exists": self.resolved.data_root.is_dir(),
             "orbstack_version": next(iter((output(["orbctl", "version"]) or "").splitlines()), None) if orbctl else None,
@@ -759,14 +727,15 @@ class ContainerManager:
 
     def build(self, names: Sequence[str] = ()) -> list[StepResult]:
         """Explicit build of named stacks or standalone images (all enabled stacks and images when none named)."""
-        images = [self._image(name) for name in names if self._image(name) is not None]
-        stack_names = [name for name in names if self._image(name) is None]
+        by_name = {image.name: image for image in self.resolved.images}
+        images = [by_name[name] for name in names if name in by_name]
+        stack_names = [name for name in names if name not in by_name]
         stacks = self._select(stack_names) if stack_names or not names else []
         if not names:
             images = list(self.resolved.enabled_images)
         self.ensure_daemon()
-        steps = [self.force_build(stack) for stack in stacks]
-        return steps + [self.build_image_if_needed(image, force=True) for image in images if image is not None]
+        steps = [self.build_if_needed(stack, force=True) for stack in stacks]
+        return steps + [self.build_image_if_needed(image, force=True) for image in images]
 
     def pull(self, names: Sequence[str] = ()) -> list[StepResult]:
         self.ensure_daemon()
@@ -801,12 +770,34 @@ class ContainerManager:
             steps.append(self._step(f"down:{stack.name}", "changed"))
         return steps
 
+    def _reap_stray_projects(
+        self, step_name: str, retained: Iterable[str | None], *, remove_volumes: bool, emit_when_empty: bool,
+    ) -> StepResult | None:
+        try:
+            stray = prune.plan_strays(
+                partial(self._docker, client=False), self.context, prefix=self.settings.project_prefix, retained=list(retained),
+            )
+        except RuntimeError as exc:
+            raise ContainersError(str(exc)) from None
+        if not stray and not emit_when_empty:
+            return None
+        if self.dry_run:
+            return self._step(step_name, "planned" if stray else "ok", ", ".join(stray))
+        locks = ComposeRunner(self.resolved.lock_dir)
+        try:
+            removed = prune.down_projects(
+                self._docker, self.context, stray, remove_volumes=remove_volumes,
+                on_removed=lambda project: locks.release_deployment(self.context, project),
+            )
+        except RuntimeError as exc:
+            raise ContainersError(str(exc)) from None
+        return self._step(step_name, "changed" if removed else "ok", ", ".join(removed))
+
     def uninstall(self) -> list[StepResult]:
         """Stop every managed platform stack cleanly when disabling ``mactrl-docker``."""
-        if not self._daemon_ready and not self._probe_daemon():
+        if not self._daemon_ready and not self._daemon_status()[0]:
             return [self._step("uninstall", "skipped", "docker daemon is not running")]
         self._daemon_ready = True
-        prefix = self.settings.project_prefix
         steps: list[StepResult] = []
         handled_projects: set[str] = set()
         for stack in self.resolved.stacks:
@@ -821,22 +812,9 @@ class ContainerManager:
                 continue
             self._compose_run(stack, ["down"], "down", release_after_down=True)
             steps.append(self._step(f"down:{stack.name}", "changed"))
-        try:
-            projects = prune.compose_projects(self._docker, self.context)
-        except RuntimeError as exc:
-            raise ContainersError(str(exc)) from None
-        remaining = sorted(p for p in projects if p.startswith(prefix) and p not in handled_projects)
-        if remaining:
-            if self.dry_run:
-                steps.append(self._step("uninstall:projects", "planned", ", ".join(remaining)))
-            else:
-                try:
-                    removed = prune.down_projects(self._docker, self.context, remaining, remove_volumes=False)
-                except RuntimeError as exc:
-                    raise ContainersError(str(exc)) from None
-                for project in removed:
-                    ComposeRunner(self.resolved.lock_dir).release_deployment(self.context, project)
-                steps.append(self._step("uninstall:projects", "changed" if removed else "ok", ", ".join(removed)))
+        stray_step = self._reap_stray_projects("uninstall:projects", handled_projects, remove_volumes=False, emit_when_empty=False)
+        if stray_step is not None:
+            steps.append(stray_step)
         if not steps:
             steps.append(self._step("uninstall", "ok", "no managed stacks running"))
         return steps
@@ -878,11 +856,15 @@ class ContainerManager:
         return stack
 
     def deploy_control(self, action: Literal["status", "continue", "cancel", "rollback"], name: str) -> StepResult:
-        """Inspect, resume or cancel the stack's drain-safe deployment transaction."""
+        """Inspect, resume or cancel the stack's drain-safe deployment transaction.
+
+        ``status`` is pure read-only observation and never wakes or starts OrbStack.
+        """
         stack = self._hook_stack(name)
-        self.ensure_daemon()
-        if self.dry_run and action != "status":
-            return self._step(f"deploy-{action}:{name}", "planned")
+        if action != "status":
+            self.ensure_daemon()
+            if self.dry_run:
+                return self._step(f"deploy-{action}:{name}", "planned")
         result = self.run_hook(stack, action)
         return self._step(f"deploy-{action}:{name}", "ok", _tail(result.stdout, 2000))
 
@@ -948,14 +930,14 @@ class ContainerManager:
     def frontdoor_status(self, stack: StackSpec) -> str:
         """Frontdoor control status for diagnostics, found by Compose labels rather than container name."""
         service = self.resolved.frontdoor_service(stack.name)
-        found = self._docker(["docker", "--context", self.context, "ps", "--quiet", "--filter",
-                              f"label={prune.PROJECT_LABEL}={stack.project_name}", "--filter",
-                              f"label=com.docker.compose.service={service}"], _TIMEOUTS["probe"])
-        ids = found.stdout.decode("utf-8", "replace").split() if _ok(found) else []
-        if not ids:
+        if not service or not stack.project_name:
             return "frontdoor container not found"
-        status = self._docker(["docker", "--context", self.context, "exec", ids[0], "/frontdoor", "ctl", "status"],
-                              _TIMEOUTS["probe"])
+        container, status = observe_frontdoor_status(
+            self._runner(None, _TIMEOUTS["probe"], client=False), self.context,
+            project=stack.project_name, service=service, strict_single=False,
+        )
+        if container is None or status is None:
+            return "frontdoor container not found"
         return _tail(status.stdout + status.stderr, 400)
 
     def verify_health(self) -> list[StepResult]:
@@ -985,27 +967,17 @@ class ContainerManager:
 
     def cleanup(self, mode: Literal["light", "deep"] = "deep") -> list[StepResult]:
         """Remove undeclared platform projects, orphan images and unused resources."""
-        if not self._daemon_ready and not self._probe_daemon():
+        if not self._daemon_ready and not self._daemon_status()[0]:
             raise ContainersError("Docker daemon is not running.")
         self._daemon_ready = True
-        steps = []
-        declared = {stack.project_name for stack in self.resolved.enabled_stacks}
-        try:
-            stray = {p for p in prune.compose_projects(self._docker, self.context)
-                     if p.startswith(self.settings.project_prefix) and p not in declared}
-        except RuntimeError as exc:
-            raise ContainersError(str(exc)) from None
+        steps: list[StepResult] = []
+        declared = [stack.project_name for stack in self.resolved.enabled_stacks]
+        stray_step = self._reap_stray_projects("cleanup:projects", declared, remove_volumes=True, emit_when_empty=True)
+        assert stray_step is not None
+        steps.append(stray_step)
         if self.dry_run:
-            steps.append(self._step("cleanup:projects", "planned" if stray else "ok", ", ".join(sorted(stray))))
             steps.append(self._step(f"cleanup:{mode}", "planned"))
             return steps
-        try:
-            removed = prune.down_projects(self._docker, self.context, stray, remove_volumes=True)
-        except RuntimeError as exc:
-            raise ContainersError(str(exc)) from None
-        for project in removed:
-            ComposeRunner(self.resolved.lock_dir).release_deployment(self.context, project)
-        steps.append(self._step("cleanup:projects", "changed" if removed else "ok", ", ".join(removed)))
         try:
             whitelist = [ref for stack in self.resolved.enabled_stacks
                          for ref in prune.compose_image_refs(stack.project_name or stack.name, self.model(stack))]

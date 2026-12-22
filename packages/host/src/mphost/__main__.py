@@ -9,6 +9,7 @@ from pathlib import Path
 import typer
 
 from mpcore.launchd import LaunchdAdapter, ServiceSpec
+from mpcore.tmux import TmuxTarget, probe_server_pid
 
 from mphost.anchors import (
     executable_path,
@@ -16,7 +17,6 @@ from mphost.anchors import (
     remove_retired_app,
     responsible_pid,
     summarize_dependents,
-    tmux_server_pid,
     tree_descendants,
 )
 from mphost.keeper import keeper_step
@@ -44,7 +44,7 @@ def keeper(settings_file: Path = typer.Option(..., "--settings", exists=True, di
     table = process_table()
 
     def _live_tmux_owner() -> int | None:
-        server = tmux_server_pid(tmux.tmux_bin, tmux.socket)
+        server = probe_server_pid(TmuxTarget(socket=tmux.socket), tmux_bin=tmux.tmux_bin).pid
         return responsible_pid(server) if server is not None else None
 
     outcomes = keeper_step(

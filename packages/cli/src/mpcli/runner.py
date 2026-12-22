@@ -76,6 +76,23 @@ def succeeded(result: ProcessResult) -> bool:
     return not result.timed_out and result.returncode == 0
 
 
+def checked_run(
+    runner: Runner, argv: Sequence[str], *, env: Mapping[str, str] | None = None,
+    cwd: Path | str | None = None, capture: bool = False, timeout: float | None = None,
+    error_cls: type[Exception] = RuntimeError,
+) -> ProcessResult:
+    """Run argv via ``runner``, raising ``error_cls(describe_failure(result))`` on timeout or nonzero exit."""
+    kwargs: dict[str, object] = {"capture": capture, "timeout": timeout if timeout is not None else (600.0 if capture else None)}
+    if env is not None:
+        kwargs["env"] = env
+    if cwd is not None:
+        kwargs["cwd"] = cwd
+    result = runner(list(argv), **kwargs)  # type: ignore[arg-type]
+    if not succeeded(result):
+        raise error_cls(describe_failure(result))
+    return result
+
+
 def describe_failure(result: ProcessResult) -> str:
     """Render a short, secret-free failure cause for an argv run."""
     command = " ".join(result.argv[:3])

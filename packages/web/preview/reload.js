@@ -1,59 +1,47 @@
 import { createPreparedTransaction } from '../shared/ui.js';
 
+/** Coordinate offscreen preview preparation and latest-intent document open/reload transactions. */
 export function createPreviewReloadController({ onCommit, onDispose } = {}) {
   const transaction = createPreparedTransaction();
-
-  async function reload({ prepare, version, metadata, signal } = {}) {
-    if (typeof prepare !== 'function' || typeof version !== 'string' || !version ||
-        typeof metadata !== 'string' || !metadata) {
+  async function reload({ prepare, beforePrepare, commit, version, metadata, signal } = {}) {
+    if (typeof prepare !== 'function' || typeof version !== 'string' || !version || typeof metadata !== 'string' || !metadata) {
       throw new TypeError('Expected prepare, document version, and metadata token.');
     }
-    let prepareFailure = null;
+    let rejection;
     const outcome = await transaction.run({
       signal,
       async prepare(context) {
+        const { generation, signal, previous } = context;
         let artifact;
         const stage = (value) => {
-          if (value === context.previous?.artifact && value != null) throw new Error('Cannot stage the active artifact.');
+          if (value === previous && value != null) throw new Error('Cannot stage the active artifact.');
           if (artifact !== undefined && artifact !== value) throw new Error('Only one artifact may be staged.');
-          artifact = value;
-          return value;
+          return artifact = value;
         };
         try {
-          const value = await prepare({ ...context, previous: context.previous?.artifact ?? null, stage });
-          if (value !== undefined) stage(value);
-        } catch (error) {
-          prepareFailure = { error };
-        }
-        return { artifact };
+          if (beforePrepare && await beforePrepare({ intent: generation, isCurrent: () => !signal.aborted }) === false) {
+            rejection = { status: 'superseded' };
+          } else {
+            signal.throwIfAborted();
+            const value = await prepare({ ...context, stage });
+            if (value !== undefined) stage(value);
+          }
+        } catch (error) { rejection = { status: 'failed', error }; }
+        return artifact;
       },
-      verify({ artifact }, { generation }) {
-        return prepareFailure === null && artifact?.version === version && artifact?.metadata === metadata &&
-          artifact?.generation === generation;
+      verify: (artifact, { generation }) => !rejection && artifact?.generation === generation && artifact.version === version && artifact.metadata === metadata,
+      commit(artifact, context) {
+        const result = commit?.(artifact, context);
+        return typeof result?.then === 'function' ? result : onCommit?.(artifact, { ...context });
       },
-      commit({ artifact }, context) {
-        return onCommit?.(artifact, { ...context, previous: context.previous?.artifact ?? null });
-      },
-      dispose({ artifact }) {
-        const activeArtifact = transaction.active?.artifact;
-        if (artifact != null && artifact !== activeArtifact) return onDispose?.(artifact);
+      dispose(artifact) {
+        if (artifact != null && artifact !== transaction.active) return onDispose ? onDispose(artifact) : artifact.dispose?.();
       },
     });
-    if (outcome.status === 'rejected' && prepareFailure) return { ...outcome, status: 'failed', ...prepareFailure };
-    if (outcome.status === 'committed') return { ...outcome, value: outcome.value.artifact };
-    return outcome;
+    return outcome.status === 'rejected' && rejection ? { ...outcome, ...rejection } : outcome;
   }
-
-  function cancel() {
-    transaction.cancel();
-  }
-
-  return {
-    get active() { return transaction.active?.artifact ?? null; },
-    get generation() { return transaction.generation; },
-    reload,
-    cancel,
-  };
+  return Object.defineProperty({ reload, openOrReload: reload, cancel: transaction.cancel },
+    'active', Object.getOwnPropertyDescriptor(transaction, 'active'));
 }
 
 const FRAME_TAG = 'fh';

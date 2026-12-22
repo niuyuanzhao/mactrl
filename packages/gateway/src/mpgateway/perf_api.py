@@ -2,16 +2,15 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import re
 import threading
 from collections.abc import Callable
-from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any, TypeVar
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
+from mpcore.cache import PoolBusyError, PoolClosedError, WorkPool
 
 from .perf_pg import PostgresPerfStore
 from .telemetry import BoundedTelemetrySink
@@ -29,73 +28,69 @@ class PerfQueryBusy(Exception):
 
 
 class PerfQueryPool:
-    """Fixed worker pool for blocking dashboard queries: immediate refusal when full, per-call deadline.
+    """Fixed worker pool for blocking dashboard queries atop ``mpcore.cache.WorkPool``.
 
-    A worker slot stays occupied until its query actually finishes, even after
-    the waiting request timed out, so a slow database cannot accumulate threads.
-    ``mpcore.cache.WorkPool`` waits for a slot instead of refusing and has no
-    status counters, so this pool uses the standard executor directly.
+    Admits at most ``workers`` concurrent queries with immediate refusal when full
+    and a per-call deadline; running synchronous DB work remains an outstanding
+    drain obligation until its worker thread actually finishes.
     """
 
     def __init__(self, workers: int = 4) -> None:
         if type(workers) is not int or workers < 1:
             raise ValueError("workers must be a positive integer")
         self._workers = workers
-        self._executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="mpgateway-perf-query")
+        self._pool = WorkPool(max_workers=workers, queue_capacity=0)
         self._lock = threading.Lock()
         self._accepting = True
-        self._pending = self._active = self._completed = self._rejected = self._expired = 0
+        self._completed = self._rejected = self._expired = 0
 
     async def run(self, fn: Callable[..., T], *args: Any, timeout_s: float, **kwargs: Any) -> T:
-        """Run ``fn`` on a worker; raise PerfQueryBusy when full and TimeoutError past the deadline."""
+        """Run ``fn`` on a worker; raise PerfQueryBusy when full/closed and TimeoutError past deadline."""
         with self._lock:
-            if not self._accepting or self._pending >= self._workers:
+            if not self._accepting:
                 self._rejected += 1
                 raise PerfQueryBusy()
-            self._pending += 1
+            pool = self._pool
+            loop = getattr(pool, "_loop", None)
+            if loop is not None and loop.is_closed() and pool.pending_count == 0:
+                pool.shutdown(wait=False)
+                pool = self._pool = WorkPool(max_workers=self._workers, queue_capacity=0)
 
-        def job() -> T:
-            with self._lock:
-                self._active += 1
-            try:
-                return fn(*args, **kwargs)
-            finally:
+        def on_settled(ran: bool) -> None:
+            if ran:
                 with self._lock:
-                    self._active -= 1
-
-        def finished(_: Future) -> None:
-            with self._lock:
-                self._pending -= 1
-                self._completed += 1
+                    self._completed += 1
 
         try:
-            future = self._executor.submit(job)
-        except BaseException:
+            call = (lambda: fn(*args, **kwargs)) if kwargs else fn
+            call_args = () if kwargs else args
+            return await pool.try_submit(call, *call_args, timeout=timeout_s, on_settled=on_settled)
+        except (PoolBusyError, PoolClosedError):
             with self._lock:
-                self._pending -= 1
-            raise
-        future.add_done_callback(finished)
-        waiter = asyncio.wrap_future(future)
-        waiter.add_done_callback(lambda f: None if f.cancelled() else f.exception())
-        try:
-            return await asyncio.wait_for(asyncio.shield(waiter), timeout_s)
+                self._rejected += 1
+            raise PerfQueryBusy() from None
         except TimeoutError:
-            future.cancel()
             with self._lock:
                 self._expired += 1
             raise
 
     def status(self) -> dict[str, Any]:
+        """Return worker capacity, active/pending drain obligations, and refusal/expiry counts."""
         with self._lock:
-            return {"workers": self._workers, "capacity": self._workers, "pending": self._pending,
-                    "active": self._active, "completed": self._completed, "rejected": self._rejected,
-                    "expired": self._expired, "accepting": self._accepting}
+            pool = self._pool
+            return {
+                "workers": self._workers, "capacity": self._workers,
+                "pending": pool.pending_count, "active": pool.active_count,
+                "completed": self._completed, "rejected": self._rejected,
+                "expired": self._expired, "accepting": self._accepting,
+            }
 
     def close(self) -> None:
         """Stop admitting queries; running queries finish on their worker threads."""
         with self._lock:
             self._accepting = False
-        self._executor.shutdown(wait=False, cancel_futures=True)
+            pool = self._pool
+        pool.shutdown(wait=False, cancel_futures=True)
 
 
 def perf_query_params(request: Request) -> dict[str, str]:

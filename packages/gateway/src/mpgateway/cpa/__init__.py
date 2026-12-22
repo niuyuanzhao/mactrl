@@ -18,6 +18,7 @@ from mpcore.launchd import (
     service_plist_dir,
 )
 from mpcore.paths import state_dir as _core_state_dir
+from mpcore.plugin_manifest import LoadedServiceProfile, expand_templates
 from mpcore.reconcile import PlanAction, Reconciler
 
 CPA_SETTINGS_ENV = "MPGATEWAY_CPA_SETTINGS"
@@ -78,63 +79,59 @@ def load_cpa_settings_file(path: Path) -> CpaSettings:
     return CpaSettings.model_validate(data)
 
 
-def _cpa_settings_from_plugins(profile: Any) -> str:
-    plugins = getattr(profile, "plugins", None)
-    if not isinstance(plugins, (list, tuple)):
-        return ""
-    enabled_raw = getattr(profile, "enabled_modules", None)
-    enabled_modules = (
-        set(enabled_raw)
-        if isinstance(enabled_raw, (list, tuple, set, frozenset)) and enabled_raw
-        else None
-    )
-    profile_path_raw = getattr(profile, "profile_path", None)
-    profile_dir = Path(str(profile_path_raw)).expanduser().parent if profile_path_raw else None
-    for entry in plugins:
-        if isinstance(entry, Mapping):
-            enabled = entry.get("enabled", True)
-            module = entry.get("module")
-            variables = entry.get("vars")
-        else:
-            enabled = getattr(entry, "enabled", True)
-            module = getattr(entry, "module", None)
-            variables = getattr(entry, "vars", None)
-        if enabled is False:
-            continue
-        if module and enabled_modules is not None and module not in enabled_modules:
-            continue
-        if not isinstance(variables, Mapping):
-            continue
-        raw = variables.get("cpa_settings")
-        if isinstance(raw, str) and raw.strip():
-            candidate = Path(raw.strip()).expanduser()
-            if not candidate.is_absolute() and profile_dir is not None:
-                candidate = (profile_dir / candidate).resolve()
-            return str(candidate)
-    return ""
+def _profile_path(profile: Any, value: Any) -> Path | None:
+    if not isinstance(value, (str, Path)) or not str(value).strip():
+        return None
+    raw = str(value).strip()
+    if isinstance(profile, LoadedServiceProfile) and (raw == "~" or raw.startswith("~/")):
+        raw = profile.variables["home"] + raw[1:]
+    path = Path(raw).expanduser()
+    profile_path = getattr(profile, "profile_path", None)
+    return (Path(profile_path).expanduser().parent / path).resolve() if profile_path and not path.is_absolute() else path
+
+
+def _profile_plugin_path(profile: Any, key: str) -> Path | None:
+    """Resolve the first active plugin path without reloading a projected profile."""
+    projected = getattr(profile, "plugins_vars", None)
+    if projected is not None:
+        variables = projected.values()
+    else:
+        # The embedded macctl entry point passes a parsed profile, not a service bundle.
+        enabled = getattr(profile, "enabled_modules", None)
+        entries = (entry if isinstance(entry, Mapping) else
+                   {field: getattr(entry, field, None) for field in ("enabled", "module", "vars")}
+                   for entry in getattr(profile, "plugins", None) or ())
+        variables = (entry.get("vars") for entry in entries if entry.get("enabled") is not False
+                     and (not entry.get("module") or enabled is None or entry["module"] in enabled))
+    return next((_profile_path(profile, value) for item in variables if isinstance(item, Mapping)
+                 and isinstance(value := item.get(key), str) and value.strip()), None)
+
+
+def _profile_gateway_path(profile: Any, key: str) -> Path | None:
+    """Resolve a gateway container path from a service bundle or an embedded profile."""
+    if isinstance(profile, LoadedServiceProfile):
+        containers = profile.raw.get("containers")
+    else:
+        containers = profile.get("containers") if isinstance(profile, Mapping) else getattr(profile, "containers", None)
+    gateway = containers.get("gateway") if isinstance(containers, Mapping) else getattr(containers, "gateway", None)
+    value = gateway.get(key) if isinstance(gateway, Mapping) else getattr(gateway, key, None)
+    if isinstance(profile, LoadedServiceProfile) and isinstance(value, str):
+        value = expand_templates(value, profile.variables)
+    return _profile_path(profile, value)
 
 
 def resolve_cpa_settings(profile: Any = None, env: Mapping[str, str] | None = None) -> CpaSettings:
     """Resolve CPA settings from env (``MPGATEWAY_CPA_SETTINGS`` / ``MPCLAUDE_SETTINGS``), profile, or defaults."""
     source = os.environ if env is None else env
     declared = (source.get(CPA_SETTINGS_ENV) or "").strip() or (source.get(LEGACY_SETTINGS_ENV) or "").strip()
-    if not declared and profile is not None:
-        containers = getattr(profile, "containers", None)
-        gateway = getattr(containers, "gateway", None) if containers is not None else None
-        if isinstance(containers, Mapping):
-            gateway = containers.get("gateway")
-        if isinstance(gateway, Mapping):
-            declared = gateway.get("cpa_settings") or ""
-        elif gateway is not None:
-            declared = getattr(gateway, "cpa_settings", None) or ""
-        if not declared:
-            machine = getattr(profile, "machine", None)
-            declared = getattr(machine, "cpa_settings", None) or getattr(machine, "claude_settings", None) or ""
-        if not declared:
-            declared = _cpa_settings_from_plugins(profile)
-    if not declared:
-        return CpaSettings()
-    return load_cpa_settings_file(Path(str(declared)).expanduser())
+    path = Path(declared).expanduser() if declared else None
+    if path is None and profile is not None:
+        machine = getattr(profile, "machine", None)
+        path = (_profile_gateway_path(profile, "cpa_settings")
+                or _profile_path(profile, getattr(machine, "cpa_settings", None))
+                or _profile_path(profile, getattr(machine, "claude_settings", None))
+                or _profile_plugin_path(profile, "cpa_settings"))
+    return load_cpa_settings_file(path) if path is not None else CpaSettings()
 
 
 def declared_service_label(profile: Any, suffix: str) -> str | None:

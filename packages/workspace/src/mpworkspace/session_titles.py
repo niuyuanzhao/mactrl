@@ -23,6 +23,48 @@ _cache: OrderedDict[str, tuple[tuple[int, int], tuple[str | None, bool]]] = Orde
 _cache_lock = threading.Lock()
 
 
+def head_cwd(
+    path: Path,
+    *,
+    max_lines: int = 500,
+    max_bytes: int = 16 * 1024 * 1024,
+    max_line_bytes: int | None = None,
+    require_abs: bool = True,
+) -> str | None:
+    """Return the first recorded cwd in a transcript within line, total-byte, and optional per-line budgets."""
+    consumed = 0
+    try:
+        with path.open("rb") as handle:
+            for _ in range(max_lines):
+                raw = handle.readline(max_line_bytes) if max_line_bytes is not None else handle.readline()
+                if not raw:
+                    break
+                consumed += len(raw)
+                if max_line_bytes is not None and not raw.endswith(b"\n") and len(raw) >= max_line_bytes:
+                    while consumed < max_bytes:
+                        rest = handle.readline(max_line_bytes)
+                        consumed += len(rest)
+                        if not rest or rest.endswith(b"\n"):
+                            break
+                    if consumed >= max_bytes:
+                        break
+                    continue
+                if consumed > max_bytes:
+                    break
+                if b'"cwd"' not in raw:
+                    continue
+                try:
+                    record = json.loads(raw)
+                except ValueError:
+                    continue
+                cwd = record.get("cwd") if isinstance(record, dict) else None
+                if isinstance(cwd, str) and cwd and (not require_abs or os.path.isabs(cwd)):
+                    return cwd
+    except OSError:
+        return None
+    return None
+
+
 def tail_title_pair(path: Path) -> tuple[str | None, bool]:
     """Return (title, is_custom) from the transcript tail: newest customTitle, else newest aiTitle."""
     try:

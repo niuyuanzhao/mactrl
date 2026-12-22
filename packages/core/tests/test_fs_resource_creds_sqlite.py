@@ -19,7 +19,7 @@ import pytest
 from pydantic import BaseModel, ValidationError
 
 from mpcore import fs
-from mpcore.credentials import CredentialBroker, SecretRef, SecretValue, resolve_secret
+from mpcore.credentials import CredentialBroker, SecretRef, SecretValue
 from mpcore.fs import (
     SF_DATALESS,
     DigestMismatchError,
@@ -34,13 +34,12 @@ from mpcore.fs import (
 from mpcore.resource import (
     CasConflictError,
     ManifestError,
-    OwnedPatch,
     ResourceError,
     ResourceSpec,
     ResourceStore,
     SnapshotLoader,
 )
-from mpcore.sqlite import CasTable, Migration, SqliteStore
+from mpcore.sqlite import Migration, SqliteStore
 
 
 class _SampleConfig(BaseModel):
@@ -628,64 +627,6 @@ def test_resource_store_text_codec(tmp_path: Path) -> None:
     assert bm_store.read().rev == bm_rev2.rev
 
 
-def test_owned_patch_preserves_foreign_idempotent_and_clean_remove() -> None:
-    patch = OwnedPatch(
-        owner="platform-hooks",
-        owned_keys={"telemetry": False},
-        list_rules={
-            "hooks": [
-                {"event": "PreToolUse", "command": "/opt/homebrew/bin/guard"},
-            ]
-        },
-    )
-    doc = {
-        "user_pref": "keep-me",
-        "hooks": [
-            {"event": "PreToolUse", "command": "/usr/local/bin/user-hook"},
-            {"event": "PostToolUse", "command": "/opt/homebrew/bin/stale", "_owner": "platform-hooks"},
-            {"event": "PostToolUse", "command": "/opt/homebrew/bin/other", "_owner": "other-owner"},
-        ],
-    }
-
-    plan1 = patch.inspect(doc)
-    assert plan1.changed is True
-    assert plan1.added == ("telemetry",)
-    assert plan1.updated == ("hooks",)
-
-    merged, applied_plan = patch.apply(doc)
-    assert applied_plan == plan1
-    assert merged["user_pref"] == "keep-me"
-    assert merged["telemetry"] is False
-    assert merged["hooks"] == [
-        {"event": "PreToolUse", "command": "/usr/local/bin/user-hook"},
-        {"event": "PostToolUse", "command": "/opt/homebrew/bin/other", "_owner": "other-owner"},
-        {"event": "PreToolUse", "command": "/opt/homebrew/bin/guard", "_owner": "platform-hooks"},
-    ]
-
-    # Second pass is an exact no-op.
-    merged2, plan2 = patch.apply(merged)
-    assert plan2.changed is False
-    assert merged2 == merged
-
-    # Clean removal drops only owned keys/entries and leaves foreign entries untouched.
-    cleaned, rem_plan = patch.remove(merged)
-    assert rem_plan.changed is True
-    assert rem_plan.removed == ("telemetry",)
-    assert rem_plan.updated == ("hooks",)
-    assert cleaned == {
-        "user_pref": "keep-me",
-        "hooks": [
-            {"event": "PreToolUse", "command": "/usr/local/bin/user-hook"},
-            {"event": "PostToolUse", "command": "/opt/homebrew/bin/other", "_owner": "other-owner"},
-        ],
-    }
-
-    # Removing again is a no-op.
-    cleaned2, rem_plan2 = patch.remove(cleaned)
-    assert rem_plan2.changed is False
-    assert cleaned2 == cleaned
-
-
 def test_snapshot_loader_unstable_reads_never_publish_current_and_redacts_validation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -773,10 +714,10 @@ def test_secret_value_redaction_and_credential_broker(tmp_path: Path) -> None:
 
     # Environment resolution.
     env_ref = SecretRef(name="api", source="env", location="DEMO_API_TOKEN")
-    resolved_env = resolve_secret(env_ref, env={"DEMO_API_TOKEN": f"  {raw_token}\n"})
+    resolved_env = CredentialBroker(env={"DEMO_API_TOKEN": f"  {raw_token}\n"}).resolve(env_ref)
     assert resolved_env is not None
     assert resolved_env.reveal() == raw_token
-    assert resolve_secret(env_ref, env={"DEMO_API_TOKEN": "   "}) is None
+    assert CredentialBroker(env={"DEMO_API_TOKEN": "   "}).resolve(env_ref) is None
 
     # Plain file with 0600 enforcement negative control (0644 rejected).
     plain_file = tmp_path / "plain.secret"
@@ -999,73 +940,7 @@ def test_sqlite_store_wal_and_idempotent_migrations(tmp_path: Path) -> None:
         store2.close()
 
 
-def test_cas_table_monotonic_revs_conflicts_dedup_and_delete(tmp_path: Path) -> None:
-    store = SqliteStore(tmp_path / "cas.db")
-    try:
-        table = CasTable(store, "reading_state", op_dedup_limit=4)
-        assert table.get("doc1") is None
-        assert table.list_all() == []
-
-        # Initial insert with expected_rev=None.
-        r1 = table.put_cas("doc1", {"page": 1}, None, op_id="op-1", now_ms=10_000)
-        assert r1.accepted is True
-        assert r1.conflict is False
-        assert r1.deduped is False
-        assert r1.rev == 10_000
-        assert table.get("doc1") == (10_000, {"page": 1})
-
-        # Repeated op_id is idempotently deduplicated without advancing revision.
-        r1_dup = table.put_cas("doc1", {"page": 999}, None, op_id="op-1", now_ms=99_000)
-        assert r1_dup.accepted is True
-        assert r1_dup.deduped is True
-        assert r1_dup.rev == 10_000
-        assert r1_dup.value == {"page": 1}
-
-        # Monotonic strictly increasing revision even if wall clock moves backward.
-        r2 = table.put_cas("doc1", {"page": 2}, r1.rev, op_id="op-2", now_ms=9_000)
-        assert r2.accepted is True
-        assert r2.rev == 10_001
-
-        # Negative control: stale expected_rev conflicts and MUST NOT overwrite newer value.
-        conflict = table.put_cas("doc1", {"page": 1}, r1.rev, op_id="op-stale", now_ms=20_000)
-        assert conflict.accepted is False
-        assert conflict.conflict is True
-        assert conflict.rev == 10_001
-        assert conflict.value == {"page": 2}
-        assert table.get("doc1") == (10_001, {"page": 2})
-
-        # Negative control: inserting with expected_rev=None on existing key conflicts.
-        exists_conflict = table.put_cas("doc1", {"page": 0}, None, now_ms=20_000)
-        assert exists_conflict.accepted is False
-        assert exists_conflict.conflict is True
-        assert exists_conflict.rev == 10_001
-
-        # Delete with stale rev fails closed; delete with matching rev succeeds and supports op_id dedup.
-        bad_del = table.delete_cas("doc1", r1.rev, op_id="del-stale")
-        assert bad_del.accepted is False
-        assert bad_del.conflict is True
-        assert table.get("doc1") == (10_001, {"page": 2})
-
-        ok_del = table.delete_cas("doc1", r2.rev, op_id="del-1")
-        assert ok_del.accepted is True
-        assert ok_del.rev > r2.rev
-        assert table.get("doc1") is None
-
-        dup_del = table.delete_cas("doc1", r2.rev, op_id="del-1")
-        assert dup_del.accepted is True
-        assert dup_del.deduped is True
-        assert dup_del.rev == ok_del.rev
-
-        # Re-inserting after delete keeps revision strictly greater than tombstone rev.
-        re_ins = table.put_cas("doc1", {"page": 3}, None, now_ms=10_000)
-        assert re_ins.accepted is True
-        assert re_ins.rev == ok_del.rev + 1
-        assert table.list_all() == [("doc1", re_ins.rev, {"page": 3})]
-    finally:
-        store.close()
-
-
-def test_sqlite_concurrent_migrations_multistatement_and_cas_hardening(tmp_path: Path) -> None:
+def test_sqlite_concurrent_multistatement_migrations(tmp_path: Path) -> None:
     db_path = tmp_path / "concurrent.db"
     run_lock = threading.Lock()
     callback_runs = {"count": 0}
@@ -1119,52 +994,3 @@ def test_sqlite_concurrent_migrations_multistatement_and_cas_hardening(tmp_path:
     finally:
         for st in stores:
             st.close()
-
-    # CasTable strict int checks, (key, op_kind, op_id) scoping, and op_dedup_limit == 0.
-    cas_store = SqliteStore(tmp_path / "cas_hard.db")
-    try:
-        table = CasTable(cas_store, "docs", op_dedup_limit=16)
-
-        # Reject bool and non-int for expected_rev / now_ms / op_dedup_limit.
-        with pytest.raises(TypeError):
-            table.put_cas("k1", {"v": 1}, True)  # type: ignore[arg-type]
-        with pytest.raises(TypeError):
-            table.put_cas("k1", {"v": 1}, None, now_ms=True)  # type: ignore[arg-type]
-        with pytest.raises(TypeError):
-            table.put_cas("k1", {"v": 1}, "1")  # type: ignore[arg-type]
-        with pytest.raises(TypeError):
-            table.delete_cas("k1", True)  # type: ignore[arg-type]
-        with pytest.raises(TypeError):
-            CasTable(cas_store, "docs_bad", op_dedup_limit=True)  # type: ignore[arg-type]
-
-        # Same op_id across different keys MUST NOT cross-bleed cached results.
-        a_put = table.put_cas("doc-a", {"n": 1}, None, op_id="shared-op", now_ms=1000)
-        b_put = table.put_cas("doc-b", {"n": 2}, None, op_id="shared-op", now_ms=1000)
-        assert a_put.accepted is True and a_put.deduped is False and a_put.key == "doc-a"
-        assert b_put.accepted is True and b_put.deduped is False and b_put.key == "doc-b"
-        assert b_put.value == {"n": 2}
-        assert table.get("doc-a") == (1000, {"n": 1})
-        assert table.get("doc-b") == (1000, {"n": 2})
-
-        # Same op_id on same key but different op_kind (put vs delete) MUST NOT cross-bleed.
-        a_del = table.delete_cas("doc-a", a_put.rev, op_id="shared-op")
-        assert a_del.accepted is True and a_del.deduped is False
-        assert table.get("doc-a") is None
-
-        # Exact replay of (doc-a, delete, shared-op) IS deduplicated.
-        a_del_dup = table.delete_cas("doc-a", a_put.rev, op_id="shared-op")
-        assert a_del_dup.accepted is True and a_del_dup.deduped is True and a_del_dup.rev == a_del.rev
-
-        # Re-attaching with op_dedup_limit=0 prunes existing dedup rows and disables further dedup.
-        no_dedup = CasTable(cas_store, "docs", op_dedup_limit=0)
-        remaining_ops = cas_store.read(lambda c: c.execute("SELECT COUNT(*) FROM docs_ops").fetchone()[0])
-        assert remaining_ops == 0
-
-        ins = no_dedup.put_cas("doc-c", {"n": 10}, None, op_id="op-zero", now_ms=2000)
-        assert ins.accepted is True and ins.deduped is False
-        # Without dedup, repeating the insert with expected_rev=None conflicts instead of replaying.
-        replay = no_dedup.put_cas("doc-c", {"n": 10}, None, op_id="op-zero", now_ms=2001)
-        assert replay.accepted is False and replay.conflict is True and replay.deduped is False
-        assert cas_store.read(lambda c: c.execute("SELECT COUNT(*) FROM docs_ops").fetchone()[0]) == 0
-    finally:
-        cas_store.close()

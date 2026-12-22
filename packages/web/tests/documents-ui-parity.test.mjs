@@ -398,14 +398,14 @@ test('figUnpark parses cached clean SVG once and rebuilds a fresh node after par
     fetch: async () => new Response('<svg viewBox="0 0 100 50"/>'),
     getState: () => ({ flow, srcKind: 'pdf', rel: 'paper.pdf' }) });
   const unit = { page: 1 };
-  assert.equal(await ctl.tryVector(unit, holder, { left: 0, top: 0, width: 50, height: 25 }), 'ok');
+  assert.equal(await ctl._internal.tryVector(unit, holder, { left: 0, top: 0, width: 50, height: 25 }), 'ok');
   const original = holder.firstChild;
   assert.equal(parses.length, 2, 'fetch response is sanitized, then parsed for rendering');
-  assert.equal(ctl.figPark(holder), true);
+  assert.equal(ctl._internal.figPark(holder), true);
   assert.equal(original.parentNode, null);
   assert.ok(holder.firstChild.classList.contains('tp-parked'));
   assert.equal(holder.firstChild.style.aspectRatio, '100 / 50');
-  assert.equal(ctl.figUnpark(holder), true);
+  assert.equal(ctl._internal.figUnpark(holder), true);
   assert.equal(holder.firstChild.tagName, 'SVG');
   assert.notEqual(holder.firstChild, original);
   assert.deepEqual(parses.slice(2), [[unit.vecSvg, 'image/svg+xml']]);
@@ -430,7 +430,7 @@ test('tryVector: 200 inserts sanitized SVG, 204 is final, 5xx retries; a final-n
   const holder = doc.createElement('div');
   flow.appendChild(holder);
   const u = { kind: 'asset', page: 3, exact: true };
-  assert.equal(await ctl.tryVector(u, holder, m), 'ok');
+  assert.equal(await ctl._internal.tryVector(u, holder, m), 'ok');
   assert.deepEqual(posts[0], { path: 'paper.pdf', page: 3, box: m });
   assert.equal(holder.children[0].tagName, 'SVG');
   assert.equal(findAll(holder, (n) => /^(SCRIPT|FOREIGNOBJECT)$/i.test(n.tagName)).length, 0);
@@ -440,15 +440,15 @@ test('tryVector: 200 inserts sanitized SVG, 204 is final, 5xx retries; a final-n
   reply = () => new Response(null, { status: 204 });
   const h2 = doc.createElement('div');
   flow.appendChild(h2);
-  assert.equal(await ctl.tryVector({ kind: 'asset', page: 1 }, h2, m), 'final-no');
+  assert.equal(await ctl._internal.tryVector({ kind: 'asset', page: 1 }, h2, m), 'final-no');
   reply = () => new Response('busy', { status: 503 });
-  assert.equal(await ctl.tryVector({ kind: 'asset', page: 1 }, h2, m), 'retry');
+  assert.equal(await ctl._internal.tryVector({ kind: 'asset', page: 1 }, h2, m), 'retry');
 
   reply = () => new Response(null, { status: 204 });
   const h3 = doc.createElement('div');
   flow.appendChild(h3);
-  ctl.revectorize({ kind: 'asset', page: 2, exact: true }, h3, m);
-  await ctl.revectorQueue;
+  ctl._internal.revectorize({ kind: 'asset', page: 2, exact: true }, h3, m);
+  await ctl._internal.revectorQueue;
   assert.equal(h3.children[0].tagName, 'CANVAS');
   assert.equal(h3.children[0].className, 'tp-asset');
   assert.ok(posts.some((p) => /^verdict final-no try1 svg=0/.test(p.reject ?? '')), 'the device verdict is reported once');
@@ -494,9 +494,9 @@ test('ink measurement, asset reconciliation and scanned-page stage-3 figure plac
   const ctl = createFigureController({ document: doc, window: null, fetch: null, api: server.api, pageImage: async () => 'QUJD',
     setTimer: timers.setTimeout, clearTimer: timers.clearTimeout, IntersectionObserver: null,
     getState: () => ({ pdfDoc: null, units, rel: 'scan.pdf', srcKind: 'pdf', on: true, task: 7, flow }) });
-  ctl.placeFigures(1);
+  ctl._internal.placeFigures(1);
   await settle();
-  ctl.placeFigures(1);
+  ctl._internal.placeFigures(1);
   await settle();
   assert.deepEqual(server.bodies('/api/translate'), [{ stage: 3, target: 'zh-Hans', image: 'QUJD', mime: 'image/jpeg' }]);
   assert.deepEqual(units.slice(1).map((u) => [u.kind, u.exact, u.geo, u.figIdx, u.left, u.top, u.width, u.height]),
@@ -681,4 +681,47 @@ test('createTexUnitSource probes without loading the parser and resolves the sta
   assert.deepEqual(calls, [['/static/vendor/dist/unified-latex.min.js?v=42', 'ULATEX']]);
   assert.ok(units.some((u) => u.md === '## Introduction'));
   assert.equal(await src.build({ rel: 'paper/main.tex', text: TEX_MAIN }, { isCurrent: () => false }), null);
+});
+
+test('figures controller narrows public surface, fences askFigures task before await, and clears vector retry timers on reset', async () => {
+  const doc = canvasDocument();
+  const flow = doc.createElement('div');
+  doc.body.appendChild(flow);
+  const pu = { kind: 'page', page: 1, idx: 0, el: doc.createElement('div') };
+  const cap = doc.createElement('div');
+  cap.className = 'tp-figcap';
+  pu.el.appendChild(cap);
+  flow.appendChild(pu.el);
+  const units = [pu];
+  let currentTask = 1;
+  let resolvePageImg;
+  const pageImage = () => new Promise((r) => { resolvePageImg = r; });
+  const server = fakeApi({ '/api/translate': () => jsonResponse({ figures: [{ left: 0, top: 10, width: 50, height: 20 }] }) });
+  const timers = createFakeTimers();
+  const ctl = createFigureController({
+    document: doc, window: null, api: server.api, pageImage,
+    fetch: async () => new Response('busy', { status: 503 }),
+    setTimer: timers.setTimeout, clearTimer: timers.clearTimeout, IntersectionObserver: null,
+    getState: () => ({ pdfDoc: fakePdfDoc(1), units, rel: 'scan.pdf', srcKind: 'pdf', on: true, task: currentTask, flow }),
+  });
+  // Narrowed public surface (#20): internal helpers are not top-level methods.
+  for (const hidden of ['makeBase', 'pageShot', 'cropInto', 'tryVector', 'figSkip', 'revectorize', 'figPark', 'figUnpark', 'askFigures', 'placeFigures', 'revectorQueue']) {
+    assert.equal(hidden in ctl, false, `${hidden} is not on the public surface`);
+  }
+  // Stale task before pageImage resolves must not post stage 3 or mutate units (#4).
+  ctl._internal.placeFigures(1);
+  currentTask = 2;
+  resolvePageImg('QUJD');
+  await settle();
+  assert.equal(server.bodies('/api/translate').length, 0);
+  assert.equal(units.length, 1);
+
+  // Vector retry timers are aborted on reset().
+  const holder = doc.createElement('div');
+  flow.appendChild(holder);
+  ctl._internal.revectorize({ kind: 'asset', page: 1, exact: true }, holder, { left: 0, top: 0, width: 50, height: 30 });
+  await ctl._internal.revectorQueue;
+  assert.ok(timers.pendingCount > 0, '503 schedules a bounded vector retry timer');
+  ctl.reset();
+  assert.equal(timers.pendingCount, 0, 'reset aborts outstanding vector retry timers');
 });

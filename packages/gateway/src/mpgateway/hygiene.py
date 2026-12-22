@@ -8,7 +8,6 @@ import gc
 import logging
 import os
 import platform
-import re
 import stat
 import threading
 import time
@@ -18,7 +17,6 @@ from pathlib import Path
 from typing import Any
 
 import anyio
-from mpcore.fs import write_file_locked
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 _LOGGER = logging.getLogger(__name__)
@@ -203,60 +201,27 @@ class MallocTrimMiddleware:
             self._busy.release()
 
 
-_SECRET_RE = re.compile(
-    rb"""(?i)\b(passwo?r?d|passwd|secret|token|api[_-]?key|auth|ssh[_-]?pw|[a-z_]*_key)"""
-    rb"""(\s*=\s*|\s+)(['"]?)([^\s'"&;,}]{3,})(['"]?)"""
-)
-
-
-def scrub_secret_assignments(line: bytes) -> bytes:
-    """Mask ``KEY=value`` and ``KEY value`` credential shapes; JSON ``"key": value`` pairs are untouched."""
-    return _SECRET_RE.sub(rb"\1\2\3***\5", line)
-
-
-@dataclass(frozen=True)
-class LogTrimRule:
-    """Keep only the tail of an append-only log above a byte cap and mask credential assignments."""
-
-    relative_path: str
-    max_bytes: int
-    keep_lines: int
-    scrub: bool = True
-
-
 @dataclass(frozen=True)
 class SweepResult:
     files: int
     bytes: int
 
 
-def _relative_inside(value: str) -> str:
-    parts = Path(value).parts
-    if not value or Path(value).is_absolute() or ".." in parts:
-        raise ValueError("sweeper paths and patterns must stay inside the data directory")
-    return value
-
-
 class DataDirSweeper:
-    """Delete stale files matching name patterns by mtime only and trim configured append-only logs."""
+    """Delete stale regular files matching name patterns by mtime only."""
 
     def __init__(
         self, root: Path | str, *, patterns: Sequence[str] = (), max_age_s: float = 7 * 86400.0,
-        log_rules: Sequence[LogTrimRule] = (), clock: Callable[[], float] = time.time,
+        clock: Callable[[], float] = time.time,
     ) -> None:
         if max_age_s < 0:
             raise ValueError("max_age_s must be nonnegative")
         for pattern in patterns:
             if not pattern or "/" in pattern or pattern in (".", ".."):
                 raise ValueError("sweep patterns match file names inside the data directory only")
-        for rule in log_rules:
-            _relative_inside(rule.relative_path)
-            if rule.max_bytes <= 0 or rule.keep_lines <= 0:
-                raise ValueError("log trim limits must be positive")
         self._root = Path(root)
         self._patterns = tuple(patterns)
         self._max_age = max_age_s
-        self._log_rules = tuple(log_rules)
         self._clock = clock
 
     def sweep(self) -> SweepResult:
@@ -281,41 +246,13 @@ class DataDirSweeper:
                     continue
                 removed += 1
                 freed += info.st_size
-        for rule in self._log_rules:
-            saved = self._trim_log(rule)
-            if saved is not None:
-                removed += 1
-                freed += saved
         return SweepResult(removed, freed)
 
     def run(self) -> None:
         result = self.sweep()
         if result.files:
-            _LOGGER.info("Data directory sweep removed or rewrote %d item(s), freeing %d bytes.", result.files, result.bytes)
+            _LOGGER.info("Data directory sweep removed %d file(s), freeing %d bytes.", result.files, result.bytes)
 
     def as_job(self, *, interval_s: float = 12 * 3600.0, paused: Callable[[], bool] | None = None) -> PeriodicJob:
         """Wrap this sweeper in a PeriodicJob that sweeps at startup and then every interval."""
         return PeriodicJob("data-dir-sweep", self.run, interval_s=interval_s, paused=paused)
-
-    def _trim_log(self, rule: LogTrimRule) -> int | None:
-        path = self._root / rule.relative_path
-        try:
-            info = os.lstat(path)
-            if not stat.S_ISREG(info.st_mode):
-                return None
-            with open(path, "rb") as handle:
-                lines = handle.readlines()
-        except OSError:
-            return None
-        kept = lines[-rule.keep_lines:] if info.st_size > rule.max_bytes else lines
-        if rule.scrub:
-            kept = [scrub_secret_assignments(line) for line in kept]
-        if kept == lines:
-            return None
-        data = b"".join(kept)
-        try:
-            write_file_locked(path, data, file_mode=stat.S_IMODE(info.st_mode))
-        except OSError as exc:
-            _LOGGER.warning("Log trim failed: %s", type(exc).__name__)
-            return None
-        return max(0, info.st_size - len(data))

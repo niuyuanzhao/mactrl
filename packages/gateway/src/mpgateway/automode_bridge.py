@@ -18,7 +18,7 @@ import json
 import logging
 import os
 import secrets
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
@@ -72,6 +72,20 @@ def _header_ticket(request: Request) -> str:
         return key
     scheme, _, token = (request.headers.get("authorization") or "").partition(" ")
     return token.strip() if scheme.lower() == "bearer" else ""
+
+
+def _filtered_headers(request: Request) -> dict[str, str]:
+    """Copy request headers excluding credentials, host, and content-length."""
+    return {k: v for k, v in request.headers.items() if k.lower() not in _DROP_HEADERS}
+
+
+async def _json_object(request: Request, *, strict: bool) -> dict[str, Any] | None:
+    """Parse request JSON as an object; returns ``{}`` when permissive or ``None`` when strict and invalid."""
+    try:
+        payload = await request.json()
+    except ValueError:
+        return None if strict else {}
+    return payload if isinstance(payload, dict) else (None if strict else {})
 
 
 def build_automode_router(
@@ -204,27 +218,17 @@ def build_automode_router(
 
     @router.post("/v1/messages/evaluate_safeguards")
     async def evaluate_safeguards(request: Request) -> JSONResponse:
-        try:
-            payload = await request.json()
-        except ValueError:
-            payload = {}
-        if not isinstance(payload, dict):
-            payload = {}
-        headers: Mapping[str, str] = {k: v for k, v in request.headers.items() if k.lower() not in _DROP_HEADERS}
-        status, data = await bundle.evaluate_safeguards(payload, headers)
+        payload = await _json_object(request, strict=False)
+        assert payload is not None
+        status, data = await bundle.evaluate_safeguards(payload, _filtered_headers(request))
         return JSONResponse(data, status_code=status)
 
     async def classifier_callback(request: Request) -> Response:
-        try:
-            payload = await request.json()
-        except ValueError:
+        payload = await _json_object(request, strict=True)
+        if payload is None:
             return JSONResponse({"type": "error", "error": {"type": "invalid_request_error",
                                                             "message": "Expected a JSON object."}}, status_code=400)
-        if not isinstance(payload, dict):
-            return JSONResponse({"type": "error", "error": {"type": "invalid_request_error",
-                                                            "message": "Expected a JSON object."}}, status_code=400)
-        headers: Mapping[str, str] = {k: v for k, v in request.headers.items() if k.lower() not in _DROP_HEADERS}
-        response = await bundle.run_classifier(payload, headers, "yolonot")
+        response = await bundle.run_classifier(payload, _filtered_headers(request), "yolonot")
         raw = getattr(response, "body", None)
         if not isinstance(raw, (bytes, bytearray)):
             return response
@@ -241,29 +245,27 @@ def build_automode_router(
         return JSONResponse({"type": "error", "error": {"type": "permission_error",
                                                         "message": "invalid_internal_parent"}}, status_code=403)
 
-    @router.post(LEASE_PREFIX + "/{ticket}/v1/messages")
-    async def lease_messages(ticket: str, request: Request) -> Response:
-        if not _loopback(request) or not tickets.valid(ticket):
-            return denied()
-        return await classifier_callback(request)
+    def _register_callback(path: str, path_ticket: bool, handler: Callable[[Request], Awaitable[Response]]) -> None:
+        if path_ticket:
+            async def endpoint(ticket: str, request: Request) -> Response:
+                if not _loopback(request) or not tickets.valid(ticket):
+                    return denied()
+                return await handler(request)
+        else:
+            async def endpoint(request: Request) -> Response:  # type: ignore[misc]
+                if not _loopback(request) or not tickets.valid(_header_ticket(request)):
+                    return denied()
+                return await handler(request)
 
-    @router.post(LEASE_PREFIX + "/{ticket}/v1/systemone")
-    async def lease_systemone(ticket: str, request: Request) -> Response:
-        if not _loopback(request) or not tickets.valid(ticket):
-            return denied()
-        return await systemone_answer(request)
+        router.add_api_route(path, endpoint, methods=["POST"])
 
-    @router.post(INTERNAL_PREFIX + "/v1/messages")
-    async def callback_messages(request: Request) -> Response:
-        if not _loopback(request) or not tickets.valid(_header_ticket(request)):
-            return denied()
-        return await classifier_callback(request)
-
-    @router.post(INTERNAL_PREFIX + "/v1/systemone")
-    async def callback_systemone(request: Request) -> Response:
-        if not _loopback(request) or not tickets.valid(_header_ticket(request)):
-            return denied()
-        return await systemone_answer(request)
+    for path, path_ticket, handler in (
+        (LEASE_PREFIX + "/{ticket}/v1/messages", True, classifier_callback),
+        (LEASE_PREFIX + "/{ticket}/v1/systemone", True, systemone_answer),
+        (INTERNAL_PREFIX + "/v1/messages", False, classifier_callback),
+        (INTERNAL_PREFIX + "/v1/systemone", False, systemone_answer),
+    ):
+        _register_callback(path, path_ticket, handler)
 
     @router.api_route(INTERNAL_PREFIX + "/{rest:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH"])
     async def internal_other(rest: str) -> JSONResponse:

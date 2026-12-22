@@ -8,18 +8,48 @@ import json
 import os
 import threading
 import time
-from collections import deque
 from collections.abc import Awaitable, Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
 
 from pydantic import BaseModel
 
 from mpcore.fs import _write_atomic, file_lock
 
 T = TypeVar("T")
+
+
+@dataclass(frozen=True)
+class EvictionEntry:
+    """An adapter's observed cache path, byte charge, recency, and eviction eligibility."""
+
+    path: Path
+    size: int
+    last_used: float
+    evictable: bool = True
+
+
+def select_evictions_under_budget(
+    entries: Iterable[EvictionEntry], *, max_bytes: int, max_age: float | None = None, now: float | None = None,
+) -> list[EvictionEntry]:
+    """Select expired then least-recent entries, without touching paths or evicting protected work."""
+    if max_bytes < 0 or (max_age is not None and max_age < 0):
+        raise ValueError("Eviction budgets must be nonnegative")
+    observed = list(entries)
+    if any(entry.size < 0 for entry in observed):
+        raise ValueError("Eviction entry sizes must be nonnegative")
+    cutoff = None if max_age is None else (time.time() if now is None else now) - max_age
+    charge = sum(entry.size for entry in observed)
+    selected = []
+    for entry in sorted(observed, key=lambda entry: (entry.last_used, entry.path)):
+        if not entry.evictable:
+            continue
+        if (cutoff is not None and entry.last_used < cutoff) or charge > max_bytes:
+            selected.append(entry)
+            charge -= entry.size
+    return selected
 
 
 class ArtifactEntry(BaseModel):
@@ -344,8 +374,16 @@ class ObservedSource:
                 state.inflight_generation = -1
 
 
+class PoolBusyError(RuntimeError):
+    """No work slot is immediately available."""
+
+
+class PoolClosedError(RuntimeError):
+    """The work pool no longer accepts jobs."""
+
+
 class WorkPool:
-    """Bounded thread pool with semaphore admission control and per-call deadlines."""
+    """Bounded thread pool with waiting or fail-fast admission and per-call deadlines."""
 
     def __init__(self, max_workers: int = 4, queue_capacity: int = 32) -> None:
         if max_workers <= 0 or queue_capacity < 0:
@@ -356,6 +394,19 @@ class WorkPool:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._slots: asyncio.Semaphore | None = None
         self._closed = False
+        self._active = self._pending = 0
+
+    @property
+    def active_count(self) -> int:
+        """Return the number of functions currently running on worker threads."""
+        with self._guard:
+            return self._active
+
+    @property
+    def pending_count(self) -> int:
+        """Return all outstanding submitted jobs, including jobs already running."""
+        with self._guard:
+            return self._pending
 
     async def submit(
         self,
@@ -364,49 +415,77 @@ class WorkPool:
         timeout: float | None = None,
         on_settled: Callable[[bool], None] | None = None,
     ) -> T:
+        """Wait for admission and completion within the caller's timeout."""
+        return await self._submit(fn, args, timeout, on_settled, fail_fast=False)
+
+    async def try_submit(
+        self,
+        fn: Callable[..., T],
+        *args: Any,
+        timeout: float | None = None,
+        on_settled: Callable[[bool], None] | None = None,
+    ) -> T:
+        """Submit without waiting for admission; raise PoolBusyError or PoolClosedError on refusal."""
+        return await self._submit(fn, args, timeout, on_settled, fail_fast=True)
+
+    async def _submit(self, fn, args, timeout, on_settled, *, fail_fast: bool):
         if timeout is not None and timeout < 0:
             raise ValueError("timeout must be nonnegative")
         loop = asyncio.get_running_loop()
         slots = self._ensure_slots(loop)
-        if self._closed:
-            if on_settled is not None:
-                on_settled(False)
-            raise RuntimeError("work pool is shut down")
-        submitted = False
         raw_future = None
+
+        def job():
+            with self._guard:
+                self._active += 1
+            try:
+                return fn(*args)
+            finally:
+                with self._guard:
+                    self._active -= 1
+
+        def settled(done_future):
+            with self._guard:
+                self._pending -= 1
+            try:
+                loop.call_soon_threadsafe(slots.release)
+            except RuntimeError:
+                pass  # The owning loop can close before an abandoned worker finishes.
+            if on_settled is not None:
+                on_settled(not done_future.cancelled())
+
         try:
             async with asyncio.timeout(timeout):
+                if self._closed:
+                    raise PoolClosedError("work pool is shut down")
+                if fail_fast and slots.locked():
+                    raise PoolBusyError("work pool is full")
+                # Semaphore.acquire does not suspend when unlocked in this event loop.
                 await slots.acquire()
                 try:
-                    if self._closed:
-                        raise RuntimeError("work pool is shut down")
-                    raw_future = self._executor.submit(fn, *args)
-                    submitted = True
+                    with self._guard:
+                        if self._closed:
+                            raise PoolClosedError("work pool is shut down")
+                        raw_future = self._executor.submit(job)
+                        self._pending += 1
                 except BaseException:
                     slots.release()
                     raise
-
-                def _on_raw_done(done_future: Any) -> None:
-                    try:
-                        loop.call_soon_threadsafe(slots.release)
-                    except RuntimeError:
-                        pass
-                    if on_settled is not None:
-                        on_settled(not done_future.cancelled())
-
-                raw_future.add_done_callback(_on_raw_done)
+                raw_future.add_done_callback(settled)
                 wrapped = asyncio.wrap_future(raw_future, loop=loop)
                 wrapped.add_done_callback(lambda f: None if f.cancelled() else f.exception())
                 return await asyncio.shield(wrapped)
         except BaseException:
             if raw_future is not None:
                 raw_future.cancel()
-            elif not submitted and on_settled is not None:
+            elif on_settled is not None:
                 on_settled(False)
             raise
 
     def shutdown(self, *, wait: bool = True, cancel_futures: bool = False) -> None:
-        self._closed = True
+        """Stop admission and optionally wait for outstanding executor work."""
+        with self._guard:
+            self._closed = True
         self._executor.shutdown(wait=wait, cancel_futures=cancel_futures)
 
     def _ensure_slots(self, loop: asyncio.AbstractEventLoop) -> asyncio.Semaphore:
@@ -419,8 +498,15 @@ class WorkPool:
             return self._slots
 
 
+_NO_SNAPSHOT = object()
+
+
 class CoalescedWriter:
-    """Coalesces versioned snapshots onto one background worker thread."""
+    """Serialize versioned publication with eager or lazy snapshots.
+
+    With ``snapshot``, writes run inline until ``start()`` and after ``stop()``;
+    ``snapshot_fn`` retains deferred publication before the first start.
+    """
 
     def __init__(
         self,
@@ -428,12 +514,25 @@ class CoalescedWriter:
         *,
         debounce_seconds: float = 0.0,
         max_wait_seconds: float | None = None,
+        snapshot_fn: Callable[[], Any] | None = None,
+        sync_mode: bool = False,
+        retry_seconds: float | None = None,
+        snapshot: Callable[[], Any] | None = None,
     ) -> None:
         if debounce_seconds < 0:
             raise ValueError("debounce_seconds must be nonnegative")
         if max_wait_seconds is not None and max_wait_seconds < 0:
             raise ValueError("max_wait_seconds must be nonnegative")
+        if retry_seconds is not None and retry_seconds <= 0:
+            raise ValueError("retry_seconds must be positive")
+        if snapshot is not None and snapshot_fn is not None:
+            raise TypeError("specify only one snapshot supplier")
         self._flush_fn = flush_fn
+        self._snapshot_fn = snapshot if snapshot is not None else snapshot_fn
+        self._sync_mode = sync_mode
+        self._inline_when_stopped = sync_mode or snapshot_fn is None
+        self._retry = retry_seconds if retry_seconds is not None else (1.0 if self._snapshot_fn is not None else None)
+        self._legacy = self._snapshot_fn is None and not sync_mode and retry_seconds is None
         self._debounce = debounce_seconds
         self._max_wait = max_wait_seconds
         self._cond = threading.Condition()
@@ -453,10 +552,37 @@ class CoalescedWriter:
         self._coalesced = 0
         self._failures = 0
         self._last_error: BaseException | None = None
-        self._thread = threading.Thread(target=self._run, name="mpcore-coalesced-writer", daemon=True)
-        self._thread.start()
+        self._thread: threading.Thread | None = None
+        self._worker_state: Literal["idle", "running", "stopping"] = "idle"
+        if not sync_mode and self._snapshot_fn is None:
+            self.start()
 
-    def mark_dirty(self, version: int, snapshot: Any) -> None:
+    @property
+    def last_error(self) -> str | None:
+        """Return the last failure's type without leaking stored data or paths."""
+        with self._cond:
+            return type(self._last_error).__name__ if self._last_error is not None else None
+
+    def start(self) -> bool:
+        """Start or restart, unless closed, explicitly synchronous, or still stopping."""
+        with self._cond:
+            if self._closed or self._sync_mode:
+                return False
+            if self._thread is not None and self._thread.is_alive():
+                return self._worker_state == "running"
+            self._worker_state = "running"
+            if self._failed_version is not None:
+                self._pending_version, self._pending_snapshot = self._failed_version, self._failed_snapshot
+                self._failed_version = None
+                self._failed_snapshot = None
+            self._thread = threading.Thread(target=self._run, name="mpcore-coalesced-writer", daemon=True)
+            self._thread.start()
+            return True
+
+    def mark_dirty(self, version: int, snapshot: Any = _NO_SNAPSHOT, *, strict: bool = False) -> None:
+        """Record a version; in inline mode, ``strict`` propagates its write error."""
+        if snapshot is _NO_SNAPSHOT and self._snapshot_fn is None:
+            raise TypeError("mark_dirty requires a snapshot without a snapshot supplier")
         with self._cond:
             if self._closed:
                 raise RuntimeError("coalesced writer is closed")
@@ -477,35 +603,64 @@ class CoalescedWriter:
             if self._max_wait is not None and self._first_dirty_at is not None:
                 deadline = min(deadline, self._first_dirty_at + self._max_wait)
             self._flush_after = deadline
+            inline = self._inline_when_stopped and self._worker_state == "idle"
             self._cond.notify_all()
+        if inline:
+            self._run(synchronous=True, through=version, strict=strict)
 
-    def drain(self, timeout: float = 5.0) -> None:
+    def wait_for(self, version: int, timeout: float = 5.0) -> bool:
+        """Wait for this version or a newer superseding snapshot to become durable."""
+        if timeout < 0:
+            raise ValueError("timeout must be nonnegative")
+        with self._cond:
+            self._cond.wait_for(
+                lambda: self._flushed_version >= version or (self._closed and not self._has_work()),
+                timeout=timeout,
+            )
+            return self._flushed_version >= version
+
+    def _has_work(self) -> bool:
+        return self._in_flight or self._pending_version is not None
+
+    def drain(self, timeout: float = 5.0) -> bool:
+        """Flush through the observed version; legacy eager callers retain failure exceptions."""
         if timeout < 0:
             raise ValueError("timeout must be nonnegative")
         deadline = time.monotonic() + timeout
         with self._cond:
             target = self._latest_version
-            if target < 0:
-                return
-            if self._flushed_version < target and self._pending_version is None and not self._in_flight:
-                if self._failed_version is not None:
-                    self._pending_version = self._failed_version
-                    self._pending_snapshot = self._failed_snapshot
-                    self._failed_version = None
-                    self._failed_snapshot = None
-                    self._last_error = None
+            if self._flushed_version >= target:
+                return True
+            if not self._closed and self._failed_version is not None:
+                if not self._has_work():
+                    self._pending_version, self._pending_snapshot = self._failed_version, self._failed_snapshot
+                self._failed_version = None
+                self._failed_snapshot = None
             self._flush_now = True
             self._cond.notify_all()
+            inline = self._inline_when_stopped and self._worker_state == "idle"
+            if not inline and self._worker_state == "idle":
+                self.start()
+        if inline:
+            self._run(synchronous=True, through=target)
+        with self._cond:
             while self._flushed_version < target:
-                if self._last_error is not None and not self._in_flight and self._pending_version is None:
-                    raise self._last_error
+                if (self._last_error is not None or self._closed) and not self._has_work():
+                    if self._legacy and self._last_error is not None:
+                        raise self._last_error
+                    return False
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise TimeoutError(f"timed out draining version {target}")
+                    if self._legacy:
+                        raise TimeoutError(f"timed out draining version {target}")
+                    return False
                 self._cond.wait(remaining)
+            return True
 
     def stats(self) -> dict[str, Any]:
+        """Report version, coalescing, and failure counters."""
         with self._cond:
+            error = self._last_error
             return {
                 "marks": self._marks,
                 "flushes": self._flushes,
@@ -513,166 +668,104 @@ class CoalescedWriter:
                 "failures": self._failures,
                 "latest_version": self._latest_version,
                 "flushed_version": self._flushed_version,
-                "pending": self._pending_version is not None or self._in_flight,
+                "pending": self._has_work() if self._legacy else self._latest_version > self._flushed_version,
                 "closed": self._closed,
-                "last_error": str(self._last_error) if self._last_error is not None else None,
+                "running": self._worker_state != "idle",
+                "last_error": None if error is None else str(error) if self._legacy else type(error).__name__,
             }
 
-    def close(self, timeout: float = 5.0) -> None:
+    def stop(self, timeout: float = 5.0) -> bool:
+        """Flush pending work and stop; a timeout leaves the old worker owned until it exits."""
         if timeout < 0:
             raise ValueError("timeout must be nonnegative")
         deadline = time.monotonic() + timeout
         with self._cond:
-            self._closed = True
-            self._flush_now = True
-            self._cond.notify_all()
-        remaining = max(0.0, deadline - time.monotonic())
-        self._thread.join(remaining)
-        if self._thread.is_alive():
-            raise TimeoutError("timed out closing coalesced writer")
+            if self._worker_state == "idle" and not self._inline_when_stopped and self._pending_version is not None:
+                self.start()
+            self._inline_when_stopped = True
+            thread = self._thread
+            if self._worker_state == "running":
+                self._worker_state = "stopping"
+                self._cond.notify_all()
+        if thread is threading.current_thread():
+            return False
+        if thread is not None:
+            thread.join(max(0.0, deadline - time.monotonic()))
+            if thread.is_alive():
+                return False
         with self._cond:
-            if self._last_error is not None and self._flushed_version < self._latest_version:
-                raise self._last_error
+            self._cond.wait_for(lambda: not self._has_work(), max(0.0, deadline - time.monotonic()))
+            return self._worker_state == "idle" and self._flushed_version >= self._latest_version
 
-    def _run(self) -> None:
+    def close(self, timeout: float = 5.0) -> None:
+        """Stop accepting work, attempt a final flush, and report closing errors."""
+        if timeout < 0:
+            raise ValueError("timeout must be nonnegative")
+        with self._cond:
+            if not self._inline_when_stopped and self._pending_version is not None:
+                self.start()
+            self._closed = True
+            self._cond.notify_all()
+        if not self.stop(timeout):
+            with self._cond:
+                if self._last_error is not None and not self._has_work():
+                    raise self._last_error
+            raise TimeoutError("timed out closing coalesced writer")
+
+    def _run(self, *, synchronous: bool = False, through: int = -1, strict: bool = False) -> None:
         while True:
             with self._cond:
-                while True:
-                    if self._pending_version is not None:
-                        wait = 0.0 if (self._flush_now or self._closed) else self._flush_after - time.monotonic()
-                        if wait <= 0:
-                            break
-                        self._cond.wait(wait)
-                        continue
-                    if self._closed:
-                        self._cond.notify_all()
+                if synchronous and self._flushed_version >= through:
+                    return
+                final = self._closed or self._worker_state == "stopping"
+                if self._in_flight or self._pending_version is None:
+                    if not self._in_flight and (synchronous or final):
+                        if not synchronous:
+                            self._worker_state = "idle"
+                            self._cond.notify_all()
+                        elif strict and self._failed_version is not None and self._failed_version >= through:
+                            assert self._last_error is not None
+                            raise self._last_error
                         return
-                    self._flush_now = False
                     self._cond.wait()
-                version = self._pending_version
-                snapshot = self._pending_snapshot
+                    continue
+                wait = self._flush_after - time.monotonic()
+                if not (synchronous or self._flush_now or final) and wait > 0:
+                    self._cond.wait(wait)
+                    continue
+                version, snapshot = self._pending_version, self._pending_snapshot
                 self._pending_version = None
                 self._pending_snapshot = None
                 self._first_dirty_at = None
                 self._in_flight = True
             error: BaseException | None = None
             try:
-                self._flush_fn(version, snapshot)
+                # Neither supplier nor flush runs under the condition: callers may mark dirty
+                # while holding the same domain lock that the supplier needs to take.
+                payload = snapshot
+                if snapshot is _NO_SNAPSHOT:
+                    assert self._snapshot_fn is not None
+                    payload = self._snapshot_fn()
+                self._flush_fn(version, payload)
             except BaseException as exc:
                 error = exc
             with self._cond:
                 self._in_flight = False
+                self._last_error = error
                 if error is None:
                     self._flushes += 1
                     self._flushed_version = version
-                    self._last_error = None
-                    if self._failed_version is not None and self._failed_version <= version:
-                        self._failed_version = None
-                        self._failed_snapshot = None
                 else:
                     self._failures += 1
-                    self._last_error = error
                     if self._pending_version is None:
-                        self._failed_version = version
-                        self._failed_snapshot = snapshot
+                        if self._retry is not None and not (self._flush_now or self._closed or synchronous
+                                                             or self._worker_state == "stopping"):
+                            self._pending_version, self._pending_snapshot = version, snapshot
+                            self._flush_after = time.monotonic() + self._retry
+                        else:
+                            self._failed_version, self._failed_snapshot = version, snapshot
                 if self._pending_version is None:
                     self._flush_now = False
                 self._cond.notify_all()
-
-
-@dataclass
-class _KeyLane:
-    items: deque[tuple[Callable[[], Awaitable[Any]], asyncio.Future[Any]]] = field(default_factory=deque)
-    worker: asyncio.Task[None] | None = None
-    running: bool = False
-
-
-class KeyedQueue:
-    """Per-key serialized async FIFO queue with concurrent independent keys."""
-
-    def __init__(self) -> None:
-        self._lanes: dict[Any, _KeyLane] = {}
-        self._closed = False
-
-    def enqueue(self, key: Any, coro_factory: Callable[[], Awaitable[T]]) -> asyncio.Future[T]:
-        if self._closed:
-            raise RuntimeError("keyed queue is closed")
-        loop = asyncio.get_running_loop()
-        result: asyncio.Future[T] = loop.create_future()
-        lane = self._lanes.get(key)
-        if lane is None:
-            lane = _KeyLane()
-            self._lanes[key] = lane
-        lane.items.append((coro_factory, result))
-        if not lane.running and (lane.worker is None or lane.worker.done()):
-            lane.running = True
-            worker = loop.create_task(self._drain_lane(key, lane))
-            if not worker.done():
-                lane.worker = worker
-        return result
-
-    async def drain(self, key: Any = None) -> None:
-        current = asyncio.current_task()
-        while True:
-            if key is not None:
-                lane = self._lanes.get(key)
-                if lane is not None and lane.worker is current and current is not None:
-                    raise RuntimeError("cannot drain KeyedQueue from inside its own lane")
-                workers = [lane.worker] if lane is not None and lane.worker is not None and not lane.worker.done() else []
-            else:
-                for lane in self._lanes.values():
-                    if lane.worker is current and current is not None:
-                        raise RuntimeError("cannot drain KeyedQueue from inside its own lane")
-                workers = [lane.worker for lane in self._lanes.values() if lane.worker is not None and not lane.worker.done()]
-            if not workers:
-                return
-            await asyncio.gather(*(asyncio.shield(worker) for worker in workers), return_exceptions=True)
-
-    async def close(self) -> None:
-        self._closed = True
-        lanes = list(self._lanes.values())
-        workers: list[asyncio.Task[None]] = []
-        for lane in lanes:
-            while lane.items:
-                _, future = lane.items.popleft()
-                if not future.done():
-                    future.cancel()
-            if lane.worker is not None and not lane.worker.done():
-                lane.worker.cancel()
-                workers.append(lane.worker)
-        if workers:
-            await asyncio.gather(*workers, return_exceptions=True)
-        self._lanes.clear()
-
-    async def _drain_lane(self, key: Any, lane: _KeyLane) -> None:
-        current = asyncio.current_task()
-        if current is not None:
-            lane.worker = current
-        try:
-            while lane.items:
-                factory, future = lane.items.popleft()
-                if future.cancelled():
-                    continue
-                try:
-                    value = await factory()
-                except asyncio.CancelledError:
-                    if not future.done():
-                        future.cancel()
-                    if self._closed:
-                        raise
-                except BaseException as exc:
-                    if not future.done():
-                        future.set_exception(exc)
-                else:
-                    if not future.done():
-                        future.set_result(value)
-        finally:
-            while self._closed and lane.items:
-                _, pending = lane.items.popleft()
-                if not pending.done():
-                    pending.cancel()
-            lane.running = False
-            if lane.worker is current:
-                lane.worker = None
-            if not lane.items and self._lanes.get(key) is lane:
-                self._lanes.pop(key, None)
+            if synchronous and strict and error is not None:
+                raise error

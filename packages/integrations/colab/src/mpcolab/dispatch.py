@@ -183,23 +183,29 @@ class Dispatcher:
         self.continuations: dict[str, tuple[str, str, int, str]] = {}
         self.stop_locks: dict[tuple[str, Any], asyncio.Lock] = {}
 
+    def _tool_scope(self, upstream: str) -> str:
+        if upstream in LOCAL_TOOLS:
+            return "local"
+        return "aggregate" if upstream in AGGREGATES else "slot"
+
     def tools(self) -> list[types.Tool]:
         """Return the public catalog: upstream tools renamed, remote tools gaining `slot`, plus list_slots."""
         tools = []
         for original in self.catalog.values():
-            tool = types.Tool.model_validate(original.model_dump(by_alias=True))
+            tool = original.model_copy(deep=True)
             tool.name = public_name(tool.name)
             tool.description = public_description(tool.description or "")
-            if original.name not in LOCAL_TOOLS:
+            scope = self._tool_scope(original.name)
+            if scope != "local":
                 schema = deepcopy(tool.input_schema)
                 if "slot" in schema.get("properties", {}):
                     raise AccountError("upstream slot field collides with dispatcher")
                 schema.setdefault("properties", {})["slot"] = deepcopy(_SLOT_SCHEMA)
                 tool.input_schema = schema
                 tool.description = (tool.description or "") + (
-                    " Without slot, returns per-slot results and partial_errors." if original.name in AGGREGATES
+                    " Without slot, returns per-slot results and partial_errors." if scope == "aggregate"
                     else " Select a slot explicitly if no default is configured; session/job state never crosses slots.")
-                if original.name in AGGREGATES:
+                if scope == "aggregate":
                     # Aggregation introduces a new result shape; single-slot responses pass through unchanged.
                     tool.output_schema = None
             tools.append(tool)
@@ -289,7 +295,8 @@ class Dispatcher:
             if "account" in args:
                 # Not in any published schema; forwarding it would silently run in the default slot.
                 raise AccountError("account selection is not supported; use slot")
-            if name in LOCAL_TOOLS:
+            scope = self._tool_scope(name)
+            if scope == "local":
                 if "slot" in args:
                     raise AccountError("local tools do not select a Google account")
                 return await self.local_call(name, args)
@@ -307,7 +314,7 @@ class Dispatcher:
                     raise AccountError("worker restarted; input continuation is no longer valid")
             else:
                 upstream_state = None
-            if name in AGGREGATES and alias is None and not request_state:
+            if scope == "aggregate" and alias is None and not request_state:
                 return await self._aggregate(name, args)
             account = self.registry.resolve(alias)
             if name == "colab_stop":

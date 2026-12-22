@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import math
-import os
+import re
 import socket
 import time
 from collections.abc import Callable, Iterator, Sequence
@@ -12,21 +12,20 @@ from contextlib import AbstractContextManager, contextmanager
 from functools import partial
 from pathlib import Path
 from subprocess import TimeoutExpired
-from typing import Annotated
+from typing import Literal
 
-import yaml
-from pydantic import BaseModel, Field, TypeAdapter
-
-from mpcore.fs import WriteReceipt, file_lock, sha256_hex, write_file_locked
+from mpcore.fs import file_lock, sha256_hex, write_file_locked
 from mpcore.process import ProcessResult, run_argv
-from mpcore.reconcile import PlanAction, ResourceAdapter, ResourceItem
 
-from .specs import BindMountSpec, ContainerObservation, OrbStackStatus, StackSpec, _PROJECT_NAME, _SELECTOR
+from .specs import OrbStackStatus, StackSpec, _PROJECT_NAME, _SELECTOR
 
 
 _ArgvRunner = Callable[[Sequence[str]], ProcessResult]
 _READ_LIMIT = 1_048_576
 _read_argv = partial(run_argv, max_output_bytes=_READ_LIMIT)
+_CONTAINER_ID = re.compile(r"[0-9a-f]{12,64}")
+PROJECT_LABEL = "com.docker.compose.project"
+SERVICE_LABEL = "com.docker.compose.service"
 
 
 def _docker_argv(context: str | None, *args: str) -> list[str]:
@@ -65,6 +64,35 @@ def _read_command(runner: _ArgvRunner, argv: Sequence[str], operation: str) -> b
     return result.stdout
 
 
+def observe_labelled_containers(
+    runner: _ArgvRunner, context: str | None, *, project: str, service: str | None = None,
+    include_all: bool = False, statuses: Sequence[str] = (), operation: str = "Docker container lookup",
+) -> list[str]:
+    """List container IDs matching Compose project (and optional service/status) labels; raises on daemon errors."""
+    argv = _docker_argv(context, "ps", *(("--all",) if include_all else ()),
+                        *(arg for s in statuses for arg in ("--filter", f"status={s}")),
+                        "--quiet", "--filter", f"label={PROJECT_LABEL}={project}",
+                        *(("--filter", f"label={SERVICE_LABEL}={service}") if service is not None else ()))
+    raw = _read_command(runner, argv, operation)
+    return [line.strip() for line in raw.decode("utf-8", "replace").splitlines() if line.strip()]
+
+
+def observe_frontdoor_status(
+    runner: _ArgvRunner, context: str | None, *, project: str, service: str, strict_single: bool = False,
+) -> tuple[str | None, ProcessResult | None]:
+    """Locate a running frontdoor container by Compose labels and run ``/frontdoor ctl status``."""
+    try:
+        ids = observe_labelled_containers(runner, context, project=project, service=service, operation="Frontdoor lookup")
+    except RuntimeError:
+        return None, None
+    if (strict_single and (len(ids) != 1 or not _CONTAINER_ID.fullmatch(ids[0]))) or not ids:
+        return None, None
+    try:
+        return ids[0], runner(_docker_argv(context, "exec", ids[0], "/frontdoor", "ctl", "status"))
+    except (OSError, TimeoutError, TimeoutExpired):
+        return ids[0], None
+
+
 def filter_enabled_stacks(stacks: Sequence[StackSpec]) -> list[StackSpec]:
     """Select enabled declarations before constructing desired reconciliation items."""
     return [stack for stack in stacks if stack.enabled]
@@ -98,10 +126,6 @@ def _validate_subcommand(subcommand: Sequence[str]) -> None:
             option.startswith("-") and not option.startswith("--") and set(option[1:]) & {"p", "c", "H"}
         ):
             raise ValueError("Compose subcommand cannot override deployment selectors.")
-
-
-def _reject_json_constant(_: str) -> None:
-    raise ValueError("Nonfinite values are not valid JSON.")
 
 
 _LIFECYCLE_SUBCOMMANDS = frozenset({"up", "create", "start", "restart", "run"})
@@ -221,11 +245,8 @@ class ComposeRunner:
                 self._reserve_locked(stack, marker)
             result = self._runner(_compose_argv(stack, subcommand))
             if release_lock_after_down and _succeeded(result):
-                remaining = self._observe_command(
-                    _docker_argv(context, "ps", "--all", "--quiet", "--filter", f"label=com.docker.compose.project={project}"),
-                    f"Post-down container check for {stack.name}",
-                )
-                if remaining.strip():
+                if observe_labelled_containers(self._runner, context, project=project, include_all=True,
+                                               operation=f"Post-down container check for {stack.name}"):
                     raise RuntimeError(f"Compose down left containers for {stack.name}.")
                 marker.unlink(missing_ok=True)
         return result
@@ -246,147 +267,29 @@ class ComposeRunner:
             for name, stack in self._bind(stacks).items()
         }
 
-    def publish_bind_mount(
-        self, spec: BindMountSpec, data: bytes, *, expected_digest: str | None = None
-    ) -> WriteReceipt:
-        """Validate encoded content before writing without replacing the mounted inode."""
-        def validate(payload: bytes) -> None:
-            try:
-                if spec.format == "json":
-                    json.loads(payload, parse_constant=_reject_json_constant)
-                elif spec.format == "yaml":
-                    yaml.safe_load(payload)
-                else:
-                    payload.decode("utf-8")
-            except (ValueError, yaml.YAMLError):
-                raise ValueError(f"Invalid {spec.format} bind-mount content.") from None
 
-        # Keep the companion lock under the runner's lock directory rather than beside a directory-mounted file.
-        guard = self._lock_dir / ".bind-mounts" / (sha256_hex(os.path.abspath(spec.target).encode("utf-8")) + ".lock")
-        with file_lock(guard):
-            return write_file_locked(
-                spec.target, data, mode="bind_mount_inplace", file_mode=spec.file_mode,
-                expected_digest=expected_digest, validate=validate, already_locked=True,
-            )
+def _deadline_command(
+    runner: _ArgvRunner | None, argv: Sequence[str], operation: str, deadline: float,
+) -> bytes:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise RuntimeError(f"{operation}: readiness deadline expired.")
+    raw = _read_command(runner if runner is not None else partial(_read_argv, timeout=remaining), argv, operation)
+    if time.monotonic() >= deadline:
+        raise RuntimeError(f"{operation}: readiness deadline expired.")
+    return raw
 
 
-_ContainerID = Annotated[str, Field(pattern=r"^[0-9a-f]{12,64}$")]
-
-
-class _ContainerRow(BaseModel):
-    id: _ContainerID = Field(alias="ID")
-    service: str = Field(alias="Service", min_length=1)
-
-
-class _LiveContainer(BaseModel):
-    id: _ContainerID
-    image: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
-    status: str
-    running: bool = Field(strict=True)
-    health: str | None = None
-
-
-# Project only the evidence fields; full inspect exposes env and verbose health logs.
-_INSPECT_FORMAT = ('{"id":{{json .Id}},"image":{{json .Image}},"status":{{json .State.Status}},'
-                   '"running":{{json .State.Running}},'
-                   '"health":{{with .State.Health}}{{json .Status}}{{else}}null{{end}}}')
-
-
-_Rows = TypeAdapter(list[_ContainerRow])
-
-
-class StackAdapter(ResourceAdapter):
-    """Reconcile enabled stacks using live container observations."""
-
-    name = "containers"
-
-    def __init__(self, stacks: Sequence[StackSpec], compose_runner: ComposeRunner) -> None:
-        self._stacks = _stack_index(stacks)
-        self._compose = compose_runner
-
-    def _observe(self, stack: StackSpec) -> ContainerObservation | None:
-        operation = f"Compose ps for {stack.name}"
-        raw = self._compose._observe_command(
-            _compose_argv(stack, ["ps", "--format", "json", "--all"]), operation,
-        ).strip()
-        try:
-            # Compose versions emit either an array or one JSON object per line.
-            records = json.loads(raw) if raw.startswith(b"[") else [json.loads(line) for line in raw.splitlines()]
-            rows = _Rows.validate_python(records)
-        except ValueError:
-            raise RuntimeError(f"{operation} returned invalid container data.") from None
-        if not rows:
-            return None
-
-        raw_live = self._compose._observe_command(
-            _docker_argv(stack.docker_context, "inspect", "--type", "container", "--format", _INSPECT_FORMAT,
-                         *(row.id for row in rows)),
-            f"Docker container inspection for {stack.name}",
-        )
-        images: dict[str, set[str]] = {}
-        healthy = True
-        try:
-            live = [_LiveContainer.model_validate_json(line) for line in raw_live.splitlines()]
-            seen = set()
-            for row, container in zip(rows, live, strict=True):
-                if not container.id.startswith(row.id) or container.id in seen:
-                    raise ValueError
-                seen.add(container.id)
-                if not container.running or container.status != "running":
-                    healthy = False
-                    continue
-                healthy &= container.health == "healthy"
-                images.setdefault(row.service, set()).add(container.image)
-        except ValueError:
-            raise RuntimeError(f"Invalid live Docker container data for {stack.name}.") from None
-        digests = {service: next(iter(ids)) for service, ids in images.items() if len(ids) == 1}
-        return ContainerObservation(
-            stack=stack.name, running_services=sorted(images), image_digests=digests,
-            healthy=healthy and len(digests) == len(images),
-        )
-
-    def inspect(self) -> list[ResourceItem]:
-        """Read existing enabled stacks without creating lock files."""
-        return [
-            ResourceItem(id=name, desired_state=current)
-            for name, stack in self._compose._bind(list(self._stacks.values())).items()
-            if (current := self._observe(stack)) is not None
-        ]
-
-    def apply_action(self, action: PlanAction) -> None:
-        """Apply an add, update, or removal to an owned enabled stack."""
-        if action.op == "noop":
-            return
-        stack = self._stacks.get(action.id)
-        if stack is None:
-            raise ValueError("Cannot reconcile an undeclared stack.")
-        if not stack.enabled:
-            return
-        stack = self._compose._bind(list(self._stacks.values()))[action.id]
-        remove = action.op == "remove"
-        argv = ["down"] if remove else ["up", "-d"]
-        if not remove and stack.services:
-            argv.extend(("--", *stack.services))
-        result = self._compose._run(stack, argv, release_lock_after_down=remove)
-        _require_success(result, f"Compose {argv[0]} for {stack.name}")
-
-    def verify(self, desired: Sequence[ResourceItem]) -> bool:
-        """Require fresh healthy observations matching services and image IDs."""
-        bound = None
-        for item in desired:
-            if not item.managed:
-                continue
-            stack = self._stacks.get(item.id)
-            if stack is None:
-                return False
-            if not stack.enabled:
-                continue
-            if bound is None:
-                bound = self._compose._bind(list(self._stacks.values()))
-            current = self._observe(bound[item.id])
-            if current is None or not current.healthy or current != item.desired_state:
-                return False
-        return True
+def _probe_docker(
+    context: str, *, runner: _ArgvRunner | None = None, deadline: float,
+) -> tuple[bool, str | None]:
+    try:
+        ready = bool(_deadline_command(
+            runner, _docker_argv(context, "info", "--format", "{{.ServerVersion}}"), "docker info", deadline,
+        ).strip())
+    except RuntimeError as exc:
+        return False, str(exc)
+    return (True, None) if ready else (False, "Docker did not report a server version.")
 
 
 class OrbStackAdapter:
@@ -415,70 +318,63 @@ class OrbStackAdapter:
         self._owner_probe = owner_probe
         self._app_path = app_path
 
-    def _command(self, argv: Sequence[str], operation: str, deadline: float) -> bytes:
+    def _probe_orbctl(self, deadline: float) -> tuple[Literal["running", "stopped", "starting", "cold", "unknown"], bool, str | None]:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise RuntimeError(f"{operation}: readiness deadline expired.")
-        runner = self._runner if self._runner is not None else partial(_read_argv, timeout=remaining)
-        raw = _read_command(runner, argv, operation)
-        if time.monotonic() >= deadline:
-            raise RuntimeError(f"{operation}: readiness deadline expired.")
-        return raw
-
-    def _probe_orbctl(self, deadline: float) -> tuple[bytes | None, bool, str | None]:
-        """Run `orbctl status`; return (raw_state_or_None, unavailable, detail_note)."""
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return None, True, "orbctl status: readiness deadline expired."
+            return "unknown", True, "orbctl status: readiness deadline expired."
         runner = self._runner if self._runner is not None else partial(_read_argv, timeout=remaining)
         try:
             result = runner(["orbctl", "status"])
         except (TimeoutError, TimeoutExpired):
-            return None, True, "orbctl status timed out."
+            return "unknown", True, "orbctl status timed out."
         except OSError as exc:
-            return None, True, f"orbctl status could not run (errno {exc.errno})."
+            return "unknown", True, f"orbctl status could not run (errno {exc.errno})."
         if time.monotonic() >= deadline:
-            return None, True, "orbctl status: readiness deadline expired."
+            return "unknown", True, "orbctl status: readiness deadline expired."
         if result.timed_out:
-            return None, True, "orbctl status timed out."
+            return "unknown", True, "orbctl status timed out."
         observed = result.stdout.strip()
         if result.returncode != 0:
-            # Cold or uninitialized orbctl can exit non-zero; treat as not-running (launchable), not missing.
-            return observed or b"Stopped", False, f"orbctl status failed (exit {result.returncode})."
-        return observed, False, None
+            return "cold", False, f"orbctl status failed (exit {result.returncode})."
+        if observed == b"Running":
+            return "running", False, None
+        if observed == b"Stopped":
+            return "stopped", False, "OrbStack is stopped."
+        if observed.lower().startswith(b"starting"):
+            return "starting", False, "OrbStack is starting."
+        return "cold", False, f"OrbStack status is {observed.decode('utf-8', errors='replace') or 'empty'}."
 
-    def _probe_status(self, deadline: float) -> OrbStackStatus:
-        detail = []
-        observed, unavailable, note = self._probe_orbctl(deadline)
-        if note:
-            detail.append(note)
-        app_running = False
-        status_unknown = unavailable
-        if not unavailable and observed is not None:
-            if observed == b"Running":
-                app_running = True
-            elif observed == b"Stopped":
-                detail.append("OrbStack is stopped.")
-            elif observed.lower().startswith(b"starting"):
-                detail.append("OrbStack is starting.")
-            else:
-                # Transitional or non-Running state (e.g. Paused, empty): treat as not running so ensure_started can act.
-                detail.append(f"OrbStack status is {observed.decode('utf-8', errors='replace') or 'empty'}.")
-        ready = False
-        try:
-            ready = bool(self._command(
-                _docker_argv(self._docker_context, "info", "--format", "{{.ServerVersion}}"), "docker info", deadline,
-            ).strip())
-            if not ready:
-                detail.append("Docker did not report a server version.")
-        except RuntimeError as exc:
-            detail.append(str(exc))
-        return OrbStackStatus(app_running=app_running, status_unknown=status_unknown,
-                              docker_ready=ready, detail=" ".join(detail))
+    def _probe_status(self, deadline: float, *, check_docker: bool = True) -> OrbStackStatus:
+        app_state, unavailable, note = self._probe_orbctl(deadline)
+        ready, docker_note = (
+            _probe_docker(self._docker_context, runner=self._runner, deadline=deadline) if check_docker else (False, None)
+        )
+        return OrbStackStatus(
+            app_running=app_state == "running", docker_ready=ready, app_state=app_state,
+            status_unknown=unavailable, detail=" ".join(filter(None, (note, docker_note))),
+        )
+
+    def observe(self, *, check_docker: bool = True) -> OrbStackStatus:
+        """Read-only observation of OrbStack state (and optionally Docker context readiness) within one deadline."""
+        return self._probe_status(time.monotonic() + self._deadline_seconds, check_docker=check_docker)
 
     def probe_status(self) -> OrbStackStatus:
         """Check both read-only interfaces within one deadline."""
-        return self._probe_status(time.monotonic() + self._deadline_seconds)
+        return self.observe(check_docker=True)
+
+    def await_engine(
+        self, *, timeout: float, poll_interval: float | None = None, sleep: Callable[[float], None] | None = None,
+    ) -> bool:
+        """Poll only the bound Docker context until it reports a server version or ``timeout`` expires."""
+        interval = self._probe_interval if poll_interval is None else poll_interval
+        wait_fn, deadline = (time.sleep if sleep is None else sleep), time.monotonic() + timeout
+        while True:
+            if _probe_docker(self._docker_context, runner=self._runner, deadline=deadline)[0]:
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            wait_fn(min(interval, remaining))
 
     def _wait_ready(self, status: OrbStackStatus, until: float, deadline: float) -> OrbStackStatus:
         while not (status.app_running and status.docker_ready):
@@ -501,11 +397,11 @@ class OrbStackAdapter:
         notes = []
         gui_until = deadline if self._gui_wait_seconds is None else started + self._gui_wait_seconds
         if not status.app_running:
-            already_starting = "OrbStack is starting." in status.detail
+            already_starting = status.app_state == "starting"
             gui_failed = False
             if not already_starting:
                 try:
-                    self._command(["open", "-g", "-a", self._app_path], "open OrbStack", deadline)
+                    _deadline_command(self._runner,["open", "-g", "-a", self._app_path], "open OrbStack", deadline)
                 except RuntimeError as exc:
                     notes.append(str(exc))
                     gui_failed = True
@@ -517,7 +413,7 @@ class OrbStackAdapter:
                     # The VM is attributed to the process that runs orbctl start; prefer the GUI path.
                     notes.append("Using orbctl start fallback.")
                     try:
-                        self._command(["orbctl", "start"], "orbctl start", deadline)
+                        _deadline_command(self._runner,["orbctl", "start"], "orbctl start", deadline)
                     except RuntimeError as fallback_error:
                         notes.append(str(fallback_error))
 
@@ -529,3 +425,5 @@ class OrbStackAdapter:
         if notes:
             status.detail = " ".join(filter(None, [*notes, status.detail]))
         return status
+
+    ensure = ensure_started

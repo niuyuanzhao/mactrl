@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -18,6 +19,7 @@ type uiMsgKind int
 const (
 	msgSnapshot uiMsgKind = iota
 	msgSessions
+	msgDirs
 	msgActionDone
 	msgMkdirDone
 	msgRmdirDone
@@ -30,43 +32,36 @@ const (
 )
 
 type uiMsg struct {
-	kind        uiMsgKind
-	gen         int
-	snap        Snapshot
-	dirResolved string
-	dirEntries  []DirEntryInfo
-	dirErr      string
-	hasDirs     bool
-	sessions    []SessionInfo
-	sessDir     string
-	directSess  []DirectSessionInfo
-	ok          bool
-	detail      string
-	errPrefix   string
-	name        string
-	winIdx      string
-	winTitle    string
-	exitOnce    bool
-	closeSess   bool
+	kind           uiMsgKind
+	gen            int
+	dirGen         int
+	snap           Snapshot
+	dirResolved    string
+	dirEntries     []DirEntryInfo
+	dirErr         string
+	dirPreserveKey string
+	sessions       []SessionInfo
+	sessDir        string
+	directSess     []DirectSessionInfo
+	ok             bool
+	detail         string
+	errPrefix      string
+	name           string
+	winIdx         string
+	winTitle       string
+	exitOnce       bool
+	closeSess      bool
 }
 
 type BackendOps struct {
-	ListWindows        func() []WindowInfo
+	ListWindows        func(withModes bool) ([]WindowInfo, map[string]OpenWindowTag)
 	ListRecent         func() []ProjectInfo
 	ListTools          func() []ToolInfo
-	ListSessions       func(dir string) []SessionInfo
+	ListSessions       func(dir string, knownModes map[string]OpenWindowTag) []SessionInfo
 	ListDirectSessions func(dir string) []DirectSessionInfo
 	ListDirs           func(bdir string, expanded map[string]bool) (string, []DirEntryInfo, string)
 	SaveBrowseDir      func(dir string)
-	SwitchWindow       func(idx string) (bool, string)
-	NewSession         func(dir string) (bool, string)
-	ResumeSession      func(sid, dir string) (bool, string)
-	OpenTool           func(name string) (bool, string)
-	OpenDirect         func(agent, dir, sid string) (bool, string)
-	OpenShell          func() (bool, string)
-	KillWindow         func(idx string) (bool, string)
-	CompactWindows     func() (bool, string)
-	DetachClient       func() (bool, string)
+	Action             func(args ...string) (bool, string)
 	Mkdir              func(parent, name string) (bool, string)
 	Rmdir              func(target string) (bool, string)
 	PublishSocket      func(sockPath string) bool
@@ -87,8 +82,8 @@ func newDefaultBackendOps(ctx *SelectContext, resolver *TitleResolver) *BackendO
 		return false, ui("backend.action_failed", "verb", verb, "rc", strconv.Itoa(rc))
 	}
 	return &BackendOps{
-		ListWindows: func() []WindowInfo {
-			return listWindows(ctx, resolver)
+		ListWindows: func(withModes bool) ([]WindowInfo, map[string]OpenWindowTag) {
+			return scanWindows(ctx, resolver, withModes)
 		},
 		ListRecent: func() []ProjectInfo {
 			return listProjects(ctx.ClaudeDir, excludedProjectCWDs(ctx.Env, ctx.Home), true, ctx.Home, ctx.StateDir, float64(time.Now().Unix()))
@@ -101,9 +96,11 @@ func newDefaultBackendOps(ctx *SelectContext, resolver *TitleResolver) *BackendO
 			out = append(out, direct...)
 			return out
 		},
-		ListSessions: func(dir string) []SessionInfo {
-			openModes := openSessionWindowModes(ctx)
-			return listSessions(resolver, dir, openModes, true, ctx.Home, ctx.StateDir, float64(time.Now().Unix()))
+		ListSessions: func(dir string, knownModes map[string]OpenWindowTag) []SessionInfo {
+			if knownModes == nil {
+				knownModes = openSessionWindowModes(ctx)
+			}
+			return listSessions(resolver, dir, knownModes, true, ctx.Home, ctx.StateDir, float64(time.Now().Unix()))
 		},
 		ListDirectSessions: func(dir string) []DirectSessionInfo {
 			return listDirectSessions(dir, ctx.Home, 16, float64(time.Now().Unix()))
@@ -114,39 +111,14 @@ func newDefaultBackendOps(ctx *SelectContext, resolver *TitleResolver) *BackendO
 		SaveBrowseDir: func(dir string) {
 			saveLastBrowseDir(dir, ctx.StateDir)
 		},
-		SwitchWindow: func(idx string) (bool, string) { return action("win", idx) },
-		NewSession:   func(dir string) (bool, string) { return action("new", dir) },
-		ResumeSession: func(sid, dir string) (bool, string) {
-			return action("resume", sid, dir)
-		},
-		OpenTool: func(name string) (bool, string) { return action("tool", name) },
-		OpenDirect: func(agent, dir, sid string) (bool, string) {
-			if sid != "" {
-				return action("direct", agent, dir, sid)
-			}
-			return action("direct", agent, dir)
-		},
-		OpenShell: func() (bool, string) { return action("shell") },
-		KillWindow: func(idx string) (bool, string) {
-			if killWindow(ctx, idx) {
-				return true, ""
-			}
-			return false, ui("backend.action_failed", "verb", "killwin", "rc", "1")
-		},
-		CompactWindows: func() (bool, string) {
-			if compactWindows(ctx) {
-				return true, ""
-			}
-			return false, ui("backend.action_failed", "verb", "compact", "rc", "1")
-		},
-		DetachClient: func() (bool, string) { return action("detach") },
-		Mkdir:        mkdirOne,
-		Rmdir:        rmdirOne,
+		Action: action,
+		Mkdir:  mkdirOne,
+		Rmdir:  rmdirOne,
 		PublishSocket: func(sockPath string) bool {
-			return publishRefreshSocket(ctx, sockPath)
+			return ctx.Tmux.OK("set-option", "-t", "="+ctx.Session+":", "--", fzfSocketOption, sockPath)
 		},
 		UnpublishSocket: func() bool {
-			return unpublishRefreshSocket(ctx)
+			return ctx.Tmux.OK("set-option", "-ut", "="+ctx.Session+":", fzfSocketOption)
 		},
 		SyncNames: func() {
 			syncNames(ctx, resolver)
@@ -162,10 +134,15 @@ func fetchSnapshotParallel(ops *BackendOps, sessionsDir string, includeSessions 
 		tools    []ToolInfo
 		sessions []SessionInfo
 	)
+	withSessions := includeSessions && sessionsDir != ""
 	wg.Add(3)
 	go func() {
 		defer wg.Done()
-		windows = ops.ListWindows()
+		var openModes map[string]OpenWindowTag
+		windows, openModes = ops.ListWindows(withSessions)
+		if withSessions {
+			sessions = ops.ListSessions(sessionsDir, openModes)
+		}
 	}()
 	go func() {
 		defer wg.Done()
@@ -175,13 +152,6 @@ func fetchSnapshotParallel(ops *BackendOps, sessionsDir string, includeSessions 
 		defer wg.Done()
 		tools = ops.ListTools()
 	}()
-	if includeSessions && sessionsDir != "" {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			sessions = ops.ListSessions(sessionsDir)
-		}()
-	}
 	wg.Wait()
 	return Snapshot{
 		Windows:     windows,
@@ -204,6 +174,8 @@ type Workbench struct {
 	refreshGen      int
 	sessionsGen     int
 	directGen       int
+	dirsGen         int
+	dirtySections   map[string]bool
 	debounceTimer   *time.Timer
 	toastTimer      *time.Timer
 	exiting         bool
@@ -241,15 +213,15 @@ func newWorkbench(mode, startDir, dirFile, home string, ops *BackendOps) *Workbe
 		LastSection:    "running",
 		FocusedArea:    "running",
 		Lists:          lists,
-		LoadingInitial: true,
 	}
 	return &Workbench{
-		state:  st,
-		ops:    ops,
-		home:   home,
-		msgCh:  make(chan uiMsg, 64),
-		width:  120,
-		height: 36,
+		state:         st,
+		ops:           ops,
+		home:          home,
+		msgCh:         make(chan uiMsg, 64),
+		width:         120,
+		height:        36,
+		dirtySections: make(map[string]bool),
 	}
 }
 
@@ -281,6 +253,7 @@ func (wb *Workbench) setSize(w, h int) {
 			}
 		}
 	}
+	wb.ensureVisibleSectionsFresh()
 }
 
 func (wb *Workbench) applyDirs(resolved string, entries []DirEntryInfo, errStr string) {
@@ -300,9 +273,16 @@ func (wb *Workbench) applyDirs(resolved string, entries []DirEntryInfo, errStr s
 	wb.state.DirErr = errStr
 }
 
-func (wb *Workbench) loadDirsSync() {
-	resolved, entries, errStr := wb.ops.ListDirs(wb.state.BrowseDir, wb.state.ExpandedDirs)
-	wb.applyDirs(resolved, entries, errStr)
+func (wb *Workbench) triggerDirsAsync(preserveKey string) {
+	wb.dirsGen++
+	gen, bdir, expCopy := wb.dirsGen, wb.state.BrowseDir, map[string]bool{}
+	for k, v := range wb.state.ExpandedDirs {
+		expCopy[k] = v
+	}
+	go func() {
+		resolved, entries, errStr := wb.ops.ListDirs(bdir, expCopy)
+		wb.msgCh <- uiMsg{kind: msgDirs, dirGen: gen, dirResolved: resolved, dirEntries: entries, dirErr: errStr, dirPreserveKey: preserveKey}
+	}()
 }
 
 func (wb *Workbench) setRows(section string, rows []ListRow, preserveKey string) {
@@ -430,19 +410,168 @@ func (wb *Workbench) listVisibleHeight(section string) int {
 	return 6
 }
 
-func (wb *Workbench) rebuildAllRows() {
-	q := wb.state.FilterQuery
-	wb.setRows("running", buildRunningRows(wb.state.Windows, q), "")
-	wb.setRows("tools", buildToolRows(wb.state.Tools, q), "")
-	wb.setRows("recent", buildRecentRows(wb.state.Projects, q), "")
-	wb.setRows("dirs", buildDirRows(wb.state.DirEntries, wb.state.DirErr, q), "")
-	if wb.state.SessionsOpen {
+func (wb *Workbench) rebuildSection(section string, terms []string, preserveKey string) {
+	delete(wb.dirtySections, section)
+	var rows []ListRow
+	switch section {
+	case "running":
+		rows = projectListRows(wb.state.Windows, terms, "empty:running", ui("empty.running"), "empty:running:filter", ui("empty.running_filter"), "", "",
+			func(w WindowInfo) bool {
+				return matchesTerms(terms, w.Title, w.Name, w.Proj, w.Index, w.SID, modeSearchTerms(w.clientMode()))
+			}, renderWindowRow)
+	case "tools":
+		rows = projectListRows(wb.state.Tools, terms, "empty:tools", ui("empty.tools"), "empty:tools:filter", ui("empty.tools_filter"), "", "",
+			func(t ToolInfo) bool { return (t.IsWarning && len(terms) == 0) || matchesTerms(terms, t.Label, t.Name) }, renderToolRow)
+	case "recent":
+		counts, dupNames := make(map[string]int, len(wb.state.Projects)), make(map[string]bool)
+		for _, p := range wb.state.Projects {
+			base := pathBasename(p.CWD)
+			if base == "" {
+				base = p.CWD
+			}
+			if counts[base]++; counts[base] > 1 {
+				dupNames[base] = true
+			}
+		}
+		rows = projectListRows(wb.state.Projects, terms, "empty:recent", ui("empty.recent"), "empty:recent:filter", ui("empty.recent_filter"), "", "",
+			func(p ProjectInfo) bool {
+				if len(terms) == 0 {
+					return true
+				}
+				var openParts, clientParts []string
+				for _, w := range p.OpenWindows {
+					openParts = append(openParts, "#"+w.Index+" "+modeSearchTerms(w.Mode))
+				}
+				for _, m := range p.Clients {
+					clientParts = append(clientParts, modeSearchTerms(m))
+				}
+				openWinTag := ""
+				if p.OpenWin != "" {
+					openWinTag = "#" + p.OpenWin
+				}
+				return matchesTerms(terms, pathBasename(p.CWD), p.CWD, p.Meta, openWinTag, strings.Join(openParts, " "), strings.Join(clientParts, " "))
+			}, func(p ProjectInfo) ListRow { return renderProjectRow(p, dupNames) })
+	case "dirs":
+		errMsg := ""
+		if wb.state.DirErr != "" {
+			errMsg = ui("empty.dirs_error", "error", wb.state.DirErr)
+		}
+		rows = projectListRows(wb.state.DirEntries, terms, "empty:dirs", ui("empty.dirs"), "empty:dirs:filter", ui("empty.dirs_filter"), "empty:dirs:err", errMsg,
+			func(e DirEntryInfo) bool {
+				return len(terms) == 0 || (!e.IsParent && matchesTerms(terms, e.Name, e.Path))
+			}, renderDirRow)
+	case "sessions":
+		if !wb.state.SessionsOpen {
+			return
+		}
 		if wb.state.SessionsLoading {
-			wb.setRows("sessions", []ListRow{renderEmptyRow(ui("empty.sessions_loading"), "loading:sess")}, "")
-		} else {
-			wb.setRows("sessions", buildSessionRows(wb.state.Sessions, q), "")
+			wb.setRows(section, []ListRow{renderEmptyRow(ui("empty.sessions_loading"), "loading:sess")}, preserveKey)
+			return
+		}
+		rows = projectListRows(wb.state.Sessions, terms, "empty:sess", ui("empty.sessions"), "empty:sess:filter", ui("empty.sessions_filter"), "", "",
+			func(s SessionInfo) bool {
+				mode := s.Mode
+				if mode == "" {
+					mode = s.Provider
+				}
+				return matchesTerms(terms, s.Title, s.Meta, s.SID, s.WinIndex, modeSearchTerms(mode))
+			}, renderSessionRow)
+	default:
+		return
+	}
+	wb.setRows(section, rows, preserveKey)
+}
+
+func (wb *Workbench) ensureVisibleSectionsFresh() {
+	if len(wb.dirtySections) == 0 {
+		return
+	}
+	terms := compileQuery(wb.state.FilterQuery)
+	for _, sec := range wb.visibleFocusSections() {
+		if wb.dirtySections[sec] {
+			wb.rebuildSection(sec, terms, "")
 		}
 	}
+}
+
+func (wb *Workbench) rebuildAllRows() {
+	terms := compileQuery(wb.state.FilterQuery)
+	visible := wb.visibleFocusSections()
+	for _, sec := range []string{"running", "tools", "recent", "dirs", "sessions"} {
+		if sec == "sessions" && !wb.state.SessionsOpen {
+			delete(wb.dirtySections, sec)
+			continue
+		}
+		if slices.Contains(visible, sec) {
+			wb.rebuildSection(sec, terms, "")
+		} else {
+			wb.dirtySections[sec] = true
+		}
+	}
+}
+
+func (wb *Workbench) reduceFocus(kind, section string, delta int) {
+	switch kind {
+	case "filter":
+		wb.state.FocusedArea = "filter"
+		wb.state.FilterCursor = len([]rune(wb.state.FilterQuery))
+	case "pointer":
+		if section != "" {
+			wb.state.FocusedArea = section
+			if section != "sessions" {
+				wb.state.LastSection = section
+			}
+		}
+	case "jump":
+		if wb.state.SessionsOpen && (section == "recent" || section == "dirs" || wb.state.IsNarrow) {
+			wb.closeSessionsView()
+		}
+		wb.reduceFocus("section", section, 0)
+		return
+	case "section":
+		if section == "sessions" {
+			wb.state.FocusedArea = "sessions"
+		} else if slices.Contains(tabOrder, section) {
+			wb.state.ActiveTab, wb.state.LastSection = section, section
+			if (wb.state.Modal == ModalNone && !wb.state.SessionsOpen) || (!wb.state.IsNarrow && (section == "running" || section == "tools")) {
+				wb.state.FocusedArea = section
+			}
+		}
+	case "cycle":
+		if wb.state.Modal != ModalNone {
+			wb.cycleModalFocus(delta)
+			return
+		}
+		if wb.state.IsNarrow && !wb.state.SessionsOpen {
+			cur := max(slices.Index(tabOrder, wb.state.ActiveTab), 0)
+			wb.reduceFocus("section", tabOrder[(cur+delta+len(tabOrder))%len(tabOrder)], 0)
+			return
+		}
+		if sections := wb.visibleFocusSections(); len(sections) > 0 {
+			target := sections[0]
+			if cur := slices.Index(sections, wb.state.FocusedArea); cur >= 0 {
+				target = sections[(cur+delta+len(sections))%len(sections)]
+			}
+			wb.reduceFocus("pointer", target, 0)
+			return
+		}
+	case "fromFilter":
+		if wb.state.SessionsOpen {
+			wb.state.FocusedArea = "sessions"
+		} else if wb.state.IsNarrow {
+			wb.state.FocusedArea = wb.state.ActiveTab
+		} else {
+			wb.ensureVisibleSectionsFresh()
+			wb.state.FocusedArea = wb.state.LastSection
+			for _, s := range append([]string{wb.state.LastSection}, tabOrder...) {
+				if row := wb.state.Lists[s].highlightedRow(); row != nil && row.Selectable {
+					wb.state.LastSection, wb.state.FocusedArea = s, s
+					return
+				}
+			}
+		}
+	}
+	wb.ensureVisibleSectionsFresh()
 }
 
 func (wb *Workbench) focusInitialList() {
@@ -455,31 +584,7 @@ func (wb *Workbench) focusInitialList() {
 	} else if len(wb.state.Projects) > 0 {
 		target = "recent"
 	}
-	wb.focusSection(target)
-}
-
-func (wb *Workbench) focusSection(section string) {
-	if section == "sessions" {
-		wb.state.FocusedArea = "sessions"
-		return
-	}
-	valid := false
-	for _, t := range tabOrder {
-		if t == section {
-			valid = true
-			break
-		}
-	}
-	if !valid {
-		return
-	}
-	wb.state.ActiveTab = section
-	wb.state.LastSection = section
-	if wb.state.Modal == ModalNone && !wb.state.SessionsOpen {
-		wb.state.FocusedArea = section
-	} else if !wb.state.IsNarrow && (section == "running" || section == "tools") {
-		wb.state.FocusedArea = section
-	}
+	wb.reduceFocus("section", target, 0)
 }
 
 func (wb *Workbench) visibleFocusSections() []string {
@@ -493,32 +598,6 @@ func (wb *Workbench) visibleFocusSections() []string {
 		return []string{wb.state.ActiveTab}
 	}
 	return []string{"running", "tools", "recent", "dirs"}
-}
-
-func (wb *Workbench) focusActiveListFromFilter() {
-	if wb.state.SessionsOpen {
-		wb.state.FocusedArea = "sessions"
-		return
-	}
-	if wb.state.IsNarrow {
-		wb.state.FocusedArea = wb.state.ActiveTab
-		return
-	}
-	order := make([]string, 0, 4)
-	order = append(order, wb.state.LastSection)
-	for _, s := range tabOrder {
-		if s != wb.state.LastSection {
-			order = append(order, s)
-		}
-	}
-	for _, s := range order {
-		if row := wb.state.Lists[s].highlightedRow(); row != nil && row.Selectable {
-			wb.state.LastSection = s
-			wb.state.FocusedArea = s
-			return
-		}
-	}
-	wb.state.FocusedArea = wb.state.LastSection
 }
 
 func (wb *Workbench) notify(text, severity string) {
@@ -549,19 +628,10 @@ func (wb *Workbench) persistDirFile() {
 	}
 }
 
-func (wb *Workbench) persistBrowseDir() {
-	wb.persistDirFile()
-	if wb.ops.SaveBrowseDir != nil {
-		wb.ops.SaveBrowseDir(wb.state.BrowseDir)
-	}
-}
-
 func (wb *Workbench) triggerRefreshAsync() {
 	wb.refreshGen++
-	gen := wb.refreshGen
-	sdir := wb.state.SessionsDir
-	incSess := wb.state.SessionsOpen
-	bdir := wb.state.BrowseDir
+	wb.dirsGen++
+	gen, dgen, sdir, incSess, bdir := wb.refreshGen, wb.dirsGen, wb.state.SessionsDir, wb.state.SessionsOpen, wb.state.BrowseDir
 	expCopy := make(map[string]bool, len(wb.state.ExpandedDirs))
 	for k, v := range wb.state.ExpandedDirs {
 		expCopy[k] = v
@@ -587,11 +657,11 @@ func (wb *Workbench) triggerRefreshAsync() {
 		wb.msgCh <- uiMsg{
 			kind:        msgSnapshot,
 			gen:         gen,
+			dirGen:      dgen,
 			snap:        snap,
 			dirResolved: dirResolved,
 			dirEntries:  dirEntries,
 			dirErr:      dirErr,
-			hasDirs:     true,
 		}
 	}()
 }
@@ -624,7 +694,7 @@ func (wb *Workbench) openSessionsView(dirPath, returnSection string) {
 	targetDir := wb.state.SessionsDir
 	wb.setRows("sessions", []ListRow{renderEmptyRow(ui("empty.sessions_loading"), "loading:sess")}, "")
 	go func() {
-		items := wb.ops.ListSessions(targetDir)
+		items := wb.ops.ListSessions(targetDir, nil)
 		wb.msgCh <- uiMsg{kind: msgSessions, gen: gen, sessions: items, sessDir: targetDir}
 	}()
 }
@@ -642,7 +712,7 @@ func (wb *Workbench) closeSessionsView() {
 	if target == "" || wb.state.Lists[target] == nil {
 		target = "recent"
 	}
-	wb.focusSection(target)
+	wb.reduceFocus("section", target, 0)
 }
 
 func (wb *Workbench) enterDirectory(path, preserveKey string) {
@@ -652,26 +722,30 @@ func (wb *Workbench) enterDirectory(path, preserveKey string) {
 	}
 	wb.state.BrowseDir = filepath.Clean(path)
 	wb.state.ExpandedDirs = make(map[string]bool)
-	wb.persistBrowseDir()
-	wb.loadDirsSync()
+	wb.persistDirFile()
+	if wb.ops.SaveBrowseDir != nil {
+		wb.ops.SaveBrowseDir(wb.state.BrowseDir)
+	}
 	if wb.state.FilterQuery != "" {
 		wb.state.FilterQuery = ""
 		wb.state.FilterCursor = 0
 		wb.rebuildAllRows()
-	} else {
-		wb.setRows("dirs", buildDirRows(wb.state.DirEntries, wb.state.DirErr, wb.state.FilterQuery), preserveKey)
 	}
-	wb.focusSection("dirs")
+	wb.triggerDirsAsync(preserveKey)
+	wb.reduceFocus("section", "dirs", 0)
 }
 
-func (wb *Workbench) runActionAsync(fn func() (bool, string), errKey string, exitInOnce, closeSess bool) {
+func (wb *Workbench) runActionAsync(errKey string, exitInOnce, closeSess bool, args ...string) {
 	if wb.state.ActionBusy {
 		return
 	}
 	wb.state.ActionBusy = true
 	prefix := ui(errKey)
+	if len(args) == 4 && args[0] == "direct" && args[3] == "" {
+		args = args[:3]
+	}
 	go func() {
-		ok, detail := fn()
+		ok, detail := wb.ops.Action(args...)
 		wb.msgCh <- uiMsg{
 			kind:      msgActionDone,
 			ok:        ok,
@@ -691,7 +765,7 @@ func (wb *Workbench) activateRow(row *ListRow) {
 	case "WIN":
 		if row.Win != nil {
 			idx := row.Win.Index
-			wb.runActionAsync(func() (bool, string) { return wb.ops.SwitchWindow(idx) }, "error.switch_window", true, true)
+			wb.runActionAsync("error.switch_window", true, true, "win", idx)
 		}
 	case "TOOL":
 		if row.Tool != nil {
@@ -702,10 +776,10 @@ func (wb *Workbench) activateRow(row *ListRow) {
 				if wb.state.SessionsOpen && wb.state.SessionsDir != "" {
 					target = wb.state.SessionsDir
 				}
-				wb.runActionAsync(func() (bool, string) { return wb.ops.OpenDirect(agent, target, sid) }, "error.open_direct", true, false)
+				wb.runActionAsync("error.open_direct", true, false, "direct", agent, target, sid)
 			} else {
 				name := row.Tool.Name
-				wb.runActionAsync(func() (bool, string) { return wb.ops.OpenTool(name) }, "error.open_tool", true, false)
+				wb.runActionAsync("error.open_tool", true, false, "tool", name)
 			}
 		}
 	case "PROJECT":
@@ -721,16 +795,16 @@ func (wb *Workbench) activateRow(row *ListRow) {
 			s := row.Session
 			if s.IsOpen && s.WinIndex != "" {
 				idx := s.WinIndex
-				wb.runActionAsync(func() (bool, string) { return wb.ops.SwitchWindow(idx) }, "error.switch_window", true, true)
+				wb.runActionAsync("error.switch_window", true, true, "win", idx)
 			} else if (s.Provider == "agy" || s.Provider == "codex") && s.SID != "" {
 				prov, sdir, sid := s.Provider, s.Dir, s.SID
-				wb.runActionAsync(func() (bool, string) { return wb.ops.OpenDirect(prov, sdir, sid) }, "error.open_direct", true, true)
+				wb.runActionAsync("error.open_direct", true, true, "direct", prov, sdir, sid)
 			} else if s.Mode == "claude-direct" && s.SID != "" {
 				sdir, sid := s.Dir, s.SID
-				wb.runActionAsync(func() (bool, string) { return wb.ops.OpenDirect("claude", sdir, sid) }, "error.open_direct", true, true)
+				wb.runActionAsync("error.open_direct", true, true, "direct", "claude", sdir, sid)
 			} else if s.SID != "" {
 				sdir, sid := s.Dir, s.SID
-				wb.runActionAsync(func() (bool, string) { return wb.ops.ResumeSession(sid, sdir) }, "error.resume_session", true, true)
+				wb.runActionAsync("error.resume_session", true, true, "resume", sid, sdir)
 			}
 		}
 	}
@@ -884,7 +958,7 @@ func (wb *Workbench) actionCompact() {
 	}
 	wb.state.ActionBusy = true
 	go func() {
-		ok, errStr := wb.ops.CompactWindows()
+		ok, errStr := wb.ops.Action("compact")
 		wb.msgCh <- uiMsg{kind: msgCompactDone, ok: ok, detail: errStr}
 	}()
 }
@@ -930,70 +1004,52 @@ func (wb *Workbench) setDirExpanded(path string, expand bool) {
 			}
 		}
 	}
-	wb.loadDirsSync()
-	wb.setRows("dirs", buildDirRows(wb.state.DirEntries, wb.state.DirErr, wb.state.FilterQuery), "dir:"+norm)
+	wb.triggerDirsAsync("dir:" + norm)
 }
 
 func (wb *Workbench) isDirListFocused() bool {
 	return wb.state.Modal == ModalNone && !wb.state.SessionsOpen && wb.state.FocusedArea == "dirs"
 }
 
-func (wb *Workbench) actionExpandDir() {
+func (wb *Workbench) actionDir(key KeyCode) {
 	if !wb.isDirListFocused() {
 		return
 	}
 	lv := wb.state.Lists["dirs"]
 	row := lv.highlightedRow()
-	if row == nil || !row.Selectable || row.Kind != "DIR" || row.Dir == nil {
+	if row == nil || !row.Selectable || row.Kind != "DIR" || row.Dir == nil || row.Dir.IsParent {
+		if key == KeyLeft {
+			wb.actionGoParent()
+		}
 		return
 	}
-	if row.Dir.IsParent || !row.Dir.HasChildren {
-		return
-	}
-	if row.Dir.Expanded {
-		lv.moveSelection(1, wb.listVisibleHeight("dirs"))
-		return
-	}
-	wb.setDirExpanded(row.Dir.Path, true)
-}
-
-func (wb *Workbench) actionToggleExpandDir() {
-	if !wb.isDirListFocused() {
-		return
-	}
-	row := wb.state.Lists["dirs"].highlightedRow()
-	if row == nil || !row.Selectable || row.Kind != "DIR" || row.Dir == nil {
-		return
-	}
-	if row.Dir.IsParent || !row.Dir.HasChildren {
-		return
-	}
-	wb.setDirExpanded(row.Dir.Path, !row.Dir.Expanded)
-}
-
-func (wb *Workbench) actionCollapseOrParent() {
-	if !wb.isDirListFocused() {
-		return
-	}
-	lv := wb.state.Lists["dirs"]
-	row := lv.highlightedRow()
-	if row != nil && row.Selectable && row.Kind == "DIR" && row.Dir != nil {
-		if !row.Dir.IsParent && row.Dir.Expanded {
-			wb.setDirExpanded(row.Dir.Path, false)
+	dir := row.Dir
+	switch key {
+	case KeyLeft:
+		if dir.Expanded {
+			wb.setDirExpanded(dir.Path, false)
 			return
 		}
-		if !row.Dir.IsParent && row.Dir.Depth > 0 {
-			parentKey := "dir:" + filepath.Dir(row.Dir.Path)
-			for i := range lv.Rows {
-				if lv.Rows[i].Selectable && lv.Rows[i].Key == parentKey {
+		if dir.Depth > 0 {
+			parentKey := "dir:" + filepath.Dir(dir.Path)
+			for i, parent := range lv.Rows {
+				if parent.Selectable && parent.Key == parentKey {
 					lv.Index = i
 					lv.clampScroll(wb.listVisibleHeight("dirs"))
 					return
 				}
 			}
 		}
+		wb.actionGoParent()
+	case KeyRight, KeyRune:
+		if dir.HasChildren {
+			if key == KeyRight && dir.Expanded {
+				lv.moveSelection(1, wb.listVisibleHeight("dirs"))
+			} else {
+				wb.setDirExpanded(dir.Path, !dir.Expanded)
+			}
+		}
 	}
-	wb.actionGoParent()
 }
 
 func (wb *Workbench) actionGoParent() {
@@ -1017,7 +1073,7 @@ func (wb *Workbench) actionUnwind() {
 			wb.rebuildAllRows()
 		}
 		if wb.state.FocusedArea == "filter" {
-			wb.focusActiveListFromFilter()
+			wb.reduceFocus("fromFilter", "", 0)
 		}
 		return
 	}
@@ -1031,54 +1087,7 @@ func (wb *Workbench) actionUnwind() {
 		wb.exitCode = 0
 		return
 	}
-	wb.runActionAsync(wb.ops.DetachClient, "error.detach", false, false)
-}
-
-func (wb *Workbench) cyclePane(delta int) {
-	if wb.state.Modal != ModalNone {
-		wb.cycleModalFocus(delta)
-		return
-	}
-	if wb.state.IsNarrow && !wb.state.SessionsOpen {
-		cur := 0
-		for i, t := range tabOrder {
-			if t == wb.state.ActiveTab {
-				cur = i
-				break
-			}
-		}
-		next := (cur + delta + len(tabOrder)) % len(tabOrder)
-		wb.focusSection(tabOrder[next])
-		return
-	}
-	sections := wb.visibleFocusSections()
-	if len(sections) == 0 {
-		return
-	}
-	cur := -1
-	for i, s := range sections {
-		if s == wb.state.FocusedArea {
-			cur = i
-			break
-		}
-	}
-	var target string
-	if cur >= 0 {
-		target = sections[(cur+delta+len(sections))%len(sections)]
-	} else {
-		target = sections[0]
-	}
-	wb.state.FocusedArea = target
-	if target != "sessions" {
-		wb.state.LastSection = target
-	}
-}
-
-func (wb *Workbench) jumpSection(section string) {
-	if wb.state.SessionsOpen && (section == "recent" || section == "dirs" || wb.state.IsNarrow) {
-		wb.closeSessionsView()
-	}
-	wb.focusSection(section)
+	wb.runActionAsync("error.detach", false, false, "detach")
 }
 
 func (wb *Workbench) handleMsg(m uiMsg) {
@@ -1094,16 +1103,23 @@ func (wb *Workbench) handleMsg(m uiMsg) {
 			wb.state.Sessions = m.snap.Sessions
 			wb.state.SessionsLoading = false
 		}
-		wb.state.LoadingInitial = false
-		if m.hasDirs {
+		if m.dirGen == wb.dirsGen {
 			wb.applyDirs(m.dirResolved, m.dirEntries, m.dirErr)
-		} else {
-			wb.loadDirsSync()
 		}
 		wb.rebuildAllRows()
 		if !wb.didInitialFocus {
 			wb.didInitialFocus = true
 			wb.focusInitialList()
+		}
+	case msgDirs:
+		if m.dirGen != wb.dirsGen {
+			return
+		}
+		wb.applyDirs(m.dirResolved, m.dirEntries, m.dirErr)
+		if slices.Contains(wb.visibleFocusSections(), "dirs") {
+			wb.rebuildSection("dirs", compileQuery(wb.state.FilterQuery), m.dirPreserveKey)
+		} else {
+			wb.dirtySections["dirs"] = true
 		}
 	case msgSessions:
 		if m.gen != wb.sessionsGen || !wb.state.SessionsOpen || m.sessDir != wb.state.SessionsDir {
@@ -1111,18 +1127,17 @@ func (wb *Workbench) handleMsg(m uiMsg) {
 		}
 		wb.state.Sessions = m.sessions
 		wb.state.SessionsLoading = false
-		wb.setRows("sessions", buildSessionRows(wb.state.Sessions, wb.state.FilterQuery), "")
+		wb.rebuildSection("sessions", compileQuery(wb.state.FilterQuery), "")
 	case msgDirectSessions:
 		if m.gen != wb.directGen || wb.state.Modal != ModalDirect {
 			return
 		}
-		wb.state.Direct.Sessions = m.directSess
-		wb.state.Direct.List.Rows = buildDirectSessionRows(m.directSess)
-		if len(wb.state.Direct.List.Rows) > 0 {
-			wb.state.Direct.List.Index = 0
-		} else {
-			wb.state.Direct.List.Index = -1
+		list := &wb.state.Direct.List
+		list.Rows = make([]ListRow, 0, len(m.directSess))
+		for _, session := range m.directSess {
+			list.Rows = append(list.Rows, renderDirectSessionRow(session))
 		}
+		list.Index = min(0, len(list.Rows)-1)
 	case msgActionDone:
 		wb.state.ActionBusy = false
 		if !m.ok && m.detail != "" {
@@ -1141,8 +1156,7 @@ func (wb *Workbench) handleMsg(m uiMsg) {
 	case msgMkdirDone:
 		if m.ok {
 			wb.notify(ui("notify.mkdir_done", "name", m.name), "info")
-			wb.loadDirsSync()
-			wb.setRows("dirs", buildDirRows(wb.state.DirEntries, wb.state.DirErr, wb.state.FilterQuery), "dir:"+m.detail)
+			wb.triggerDirsAsync("dir:" + m.detail)
 		} else {
 			wb.notify(m.detail, "error")
 		}
@@ -1152,8 +1166,7 @@ func (wb *Workbench) handleMsg(m uiMsg) {
 		} else {
 			wb.notify(ui("notify.rmdir_failed", "name", m.name, "detail", m.detail), "error")
 		}
-		wb.loadDirsSync()
-		wb.setRows("dirs", buildDirRows(wb.state.DirEntries, wb.state.DirErr, wb.state.FilterQuery), "")
+		wb.triggerDirsAsync("")
 	case msgKillDone:
 		if m.ok {
 			wb.notify(ui("notify.kill_done", "index", m.winIdx, "title", m.winTitle), "info")
@@ -1285,40 +1298,26 @@ func editTextInput(value string, cursor int, ev TermEvent) (string, int, bool) {
 	return value, cursor, false
 }
 
+func insertRunesAt(value, insert string, cursor int) (string, int) {
+	runes, ins := []rune(value), []rune(insert)
+	if cursor < 0 || cursor > len(runes) {
+		cursor = len(runes)
+	}
+	next := make([]rune, 0, len(runes)+len(ins))
+	next = append(append(append(next, runes[:cursor]...), ins...), runes[cursor:]...)
+	return string(next), cursor + len(ins)
+}
+
 func (wb *Workbench) handlePaste(text string) {
 	clean := strings.ReplaceAll(strings.ReplaceAll(text, "\r", ""), "\n", " ")
 	if clean == "" {
 		return
 	}
 	if wb.state.Modal == ModalMkdir && wb.state.Mkdir.FocusIdx == 0 {
-		runes := []rune(wb.state.Mkdir.Input)
-		c := wb.state.Mkdir.Cursor
-		if c < 0 || c > len(runes) {
-			c = len(runes)
-		}
-		ins := []rune(clean)
-		next := make([]rune, 0, len(runes)+len(ins))
-		next = append(next, runes[:c]...)
-		next = append(next, ins...)
-		next = append(next, runes[c:]...)
-		wb.state.Mkdir.Input = string(next)
-		wb.state.Mkdir.Cursor = c + len(ins)
+		wb.state.Mkdir.Input, wb.state.Mkdir.Cursor = insertRunesAt(wb.state.Mkdir.Input, clean, wb.state.Mkdir.Cursor)
 		wb.state.Mkdir.Error = ""
-		return
-	}
-	if wb.state.Modal == ModalNone && wb.state.FocusedArea == "filter" {
-		runes := []rune(wb.state.FilterQuery)
-		c := wb.state.FilterCursor
-		if c < 0 || c > len(runes) {
-			c = len(runes)
-		}
-		ins := []rune(clean)
-		next := make([]rune, 0, len(runes)+len(ins))
-		next = append(next, runes[:c]...)
-		next = append(next, ins...)
-		next = append(next, runes[c:]...)
-		wb.state.FilterQuery = string(next)
-		wb.state.FilterCursor = c + len(ins)
+	} else if wb.state.Modal == ModalNone && wb.state.FocusedArea == "filter" {
+		wb.state.FilterQuery, wb.state.FilterCursor = insertRunesAt(wb.state.FilterQuery, clean, wb.state.FilterCursor)
 		wb.rebuildAllRows()
 	}
 }
@@ -1336,16 +1335,16 @@ func (wb *Workbench) handleKey(ev TermEvent) {
 		return
 	}
 	if ev.Key == KeyTab {
-		wb.cyclePane(1)
+		wb.reduceFocus("cycle", "", 1)
 		return
 	}
 	if ev.Key == KeyShiftTab {
-		wb.cyclePane(-1)
+		wb.reduceFocus("cycle", "", -1)
 		return
 	}
 	if wb.state.FocusedArea == "filter" {
 		if ev.Key == KeyEnter || ev.Key == KeyDown {
-			wb.focusActiveListFromFilter()
+			wb.reduceFocus("fromFilter", "", 0)
 			return
 		}
 		prev := wb.state.FilterQuery
@@ -1395,11 +1394,8 @@ func (wb *Workbench) handleKey(ev TermEvent) {
 			wb.activateRow(lv.highlightedRow())
 		}
 		return
-	case KeyRight:
-		wb.actionExpandDir()
-		return
-	case KeyLeft:
-		wb.actionCollapseOrParent()
+	case KeyRight, KeyLeft:
+		wb.actionDir(ev.Key)
 		return
 	case KeyBackspace:
 		wb.actionGoParent()
@@ -1417,26 +1413,25 @@ func (wb *Workbench) handleKey(ev TermEvent) {
 		case 'k':
 			lv.moveSelection(-1, vh)
 		case '/':
-			wb.state.FocusedArea = "filter"
-			wb.state.FilterCursor = len([]rune(wb.state.FilterQuery))
+			wb.reduceFocus("filter", "", 0)
 		case '1':
-			wb.jumpSection("running")
+			wb.reduceFocus("jump", "running", 0)
 		case '2':
-			wb.jumpSection("recent")
+			wb.reduceFocus("jump", "recent", 0)
 		case '3':
-			wb.jumpSection("dirs")
+			wb.reduceFocus("jump", "dirs", 0)
 		case '4':
-			wb.jumpSection("tools")
+			wb.reduceFocus("jump", "tools", 0)
 		case 'n':
 			target := wb.resolveNewSessionDir()
-			wb.runActionAsync(func() (bool, string) { return wb.ops.NewSession(target) }, "error.new_session", true, true)
+			wb.runActionAsync("error.new_session", true, true, "new", target)
 		case 'm':
 			wb.openMkdirModal()
 		case 'd':
 			dir, sid := wb.resolveDirectTarget()
 			wb.openDirectModal(dir, sid)
 		case 's':
-			wb.runActionAsync(wb.ops.OpenShell, "error.open_shell", true, true)
+			wb.runActionAsync("error.open_shell", true, true, "shell")
 		case 'c':
 			wb.actionCompact()
 		case 'r':
@@ -1444,11 +1439,11 @@ func (wb *Workbench) handleKey(ev TermEvent) {
 		case 'x':
 			wb.actionCloseOrRemove()
 		case 'l':
-			wb.actionExpandDir()
+			wb.actionDir(KeyRight)
 		case 'h':
-			wb.actionCollapseOrParent()
+			wb.actionDir(KeyLeft)
 		case ' ':
-			wb.actionToggleExpandDir()
+			wb.actionDir(KeyRune)
 		case '~':
 			if wb.isDirListFocused() {
 				wb.enterDirectory(wb.home, "")
@@ -1464,7 +1459,11 @@ func (wb *Workbench) cycleModalFocus(delta int) {
 	case ModalMkdir:
 		wb.state.Mkdir.FocusIdx = (wb.state.Mkdir.FocusIdx + delta + 3) % 3
 	case ModalDirect:
-		order := wb.directFocusOrder()
+		order := []int{0, 1, 2, 3, 4, 5, 6}
+		if len(wb.state.Direct.List.Rows) == 0 {
+			order[5] = 6
+			order = order[:6]
+		}
 		cur := 0
 		for i, id := range order {
 			if id == wb.state.Direct.FocusIdx {
@@ -1476,20 +1475,13 @@ func (wb *Workbench) cycleModalFocus(delta int) {
 	}
 }
 
-func (wb *Workbench) directFocusOrder() []int {
-	if len(wb.state.Direct.Sessions) > 0 {
-		return []int{0, 1, 2, 3, 4, 5, 6}
-	}
-	return []int{0, 1, 2, 3, 4, 6}
-}
-
 func (wb *Workbench) submitConfirmModal() {
 	cfg := wb.state.Confirm
 	wb.state.Modal = ModalNone
 	if cfg.ActionKind == "kill" {
 		idx, title := cfg.WindowIndex, cfg.WindowTitle
 		go func() {
-			ok, detail := wb.ops.KillWindow(idx)
+			ok, detail := wb.ops.Action("killwin", idx)
 			wb.msgCh <- uiMsg{kind: msgKillDone, ok: ok, detail: detail, winIdx: idx, winTitle: title}
 		}()
 	} else if cfg.ActionKind == "rmdir" {
@@ -1519,9 +1511,15 @@ func (wb *Workbench) submitMkdirModal() {
 func (wb *Workbench) pickDirectChoice(agent, sid string) {
 	targetDir := wb.state.Direct.TargetDir
 	wb.state.Modal = ModalNone
-	wb.runActionAsync(func() (bool, string) {
-		return wb.ops.OpenDirect(agent, targetDir, sid)
-	}, "error.open_direct", true, true)
+	wb.runActionAsync("error.open_direct", true, true, "direct", agent, targetDir, sid)
+}
+
+func (wb *Workbench) pickDirectDescriptor(c directPickerChoice) {
+	sid := c.SID
+	if c.UsesResumeSID {
+		sid = wb.state.Direct.ResumeSID
+	}
+	wb.pickDirectChoice(c.Agent, sid)
 }
 
 func (wb *Workbench) handleModalKey(ev TermEvent) {
@@ -1580,25 +1578,14 @@ func (wb *Workbench) handleModalKey(ev TermEvent) {
 		}
 	case ModalDirect:
 		if ev.Key == KeyRune {
-			switch ev.Rune {
-			case '1':
-				wb.pickDirectChoice("claude", wb.state.Direct.ResumeSID)
-				return
-			case '2':
-				wb.pickDirectChoice("codex", "")
-				return
-			case '3':
-				wb.pickDirectChoice("agy", "")
-				return
-			case '4':
-				wb.pickDirectChoice("agy", continueLast)
-				return
-			case '5':
-				wb.pickDirectChoice("codex", resumePicker)
-				return
+			for _, ch := range directPickerChoices {
+				if ev.Rune == ch.Hotkey {
+					wb.pickDirectDescriptor(ch)
+					return
+				}
 			}
 		}
-		if wb.state.Direct.FocusIdx == 5 {
+		if wb.state.Direct.FocusIdx == len(directPickerChoices) {
 			dh := wb.directHistoryViewHeight()
 			if ev.Key == KeyDown || (ev.Key == KeyRune && ev.Rune == 'j') {
 				wb.state.Direct.List.moveSelection(1, dh)
@@ -1624,18 +1611,10 @@ func (wb *Workbench) handleModalKey(ev TermEvent) {
 			return
 		}
 		if ev.Key == KeyEnter {
-			switch wb.state.Direct.FocusIdx {
-			case 0:
-				wb.pickDirectChoice("claude", wb.state.Direct.ResumeSID)
-			case 1:
-				wb.pickDirectChoice("codex", "")
-			case 2:
-				wb.pickDirectChoice("agy", "")
-			case 3:
-				wb.pickDirectChoice("agy", continueLast)
-			case 4:
-				wb.pickDirectChoice("codex", resumePicker)
-			case 6:
+			idx := wb.state.Direct.FocusIdx
+			if idx >= 0 && idx < len(directPickerChoices) {
+				wb.pickDirectDescriptor(directPickerChoices[idx])
+			} else if idx == len(directPickerChoices)+1 {
 				wb.state.Modal = ModalNone
 			}
 		}
@@ -1654,7 +1633,7 @@ func (wb *Workbench) handleMouse(ev TermEvent) {
 		if ev.Mouse == MouseWheelUp {
 			delta = -1
 		}
-		if wb.state.Modal == ModalDirect && len(wb.state.Direct.Sessions) > 0 {
+		if wb.state.Modal == ModalDirect && len(wb.state.Direct.List.Rows) > 0 {
 			wb.state.Direct.FocusIdx = 5
 			wb.state.Direct.List.LastClickIndex = -1
 			wb.state.Direct.List.moveSelection(delta, wb.directHistoryViewHeight())
@@ -1669,10 +1648,7 @@ func (wb *Workbench) handleMouse(ev TermEvent) {
 		}
 		lv := wb.state.Lists[target]
 		lv.LastClickIndex = -1
-		wb.state.FocusedArea = target
-		if target != "sessions" {
-			wb.state.LastSection = target
-		}
+		wb.reduceFocus("pointer", target, 0)
 		lv.moveSelection(delta, wb.listVisibleHeight(target))
 		return
 	}
@@ -1697,21 +1673,14 @@ func (wb *Workbench) wheelTargetSection(x, y int) string {
 	if len(visible) == 0 {
 		return ""
 	}
-	for _, s := range visible {
-		if s == wb.state.FocusedArea {
-			return s
-		}
+	if slices.Contains(visible, wb.state.FocusedArea) {
+		return wb.state.FocusedArea
 	}
 	if wb.state.SessionsOpen {
 		return "sessions"
 	}
-	if wb.state.IsNarrow {
-		return visible[0]
-	}
-	for _, s := range visible {
-		if s == wb.state.LastSection {
-			return s
-		}
+	if !wb.state.IsNarrow && slices.Contains(visible, wb.state.LastSection) {
+		return wb.state.LastSection
 	}
 	return visible[0]
 }
@@ -1719,10 +1688,37 @@ func (wb *Workbench) wheelTargetSection(x, y int) string {
 func (wb *Workbench) handleHitClick(h HitRect) {
 	switch h.Kind {
 	case HitFilter:
-		wb.state.FocusedArea = "filter"
-		wb.state.FilterCursor = len([]rune(wb.state.FilterQuery))
+		wb.reduceFocus("filter", "", 0)
 	case HitButton:
-		wb.handleButtonClick(h.ID)
+		switch h.ID {
+		case "btn-shell":
+			wb.runActionAsync("error.open_shell", true, true, "shell")
+		case "btn-compact":
+			wb.actionCompact()
+		case "tab-running", "tab-recent", "tab-dirs", "tab-tools":
+			wb.reduceFocus("section", strings.TrimPrefix(h.ID, "tab-"), 0)
+		case "btn-mkdir":
+			wb.openMkdirModal()
+		case "btn-new", "btn-sess-new":
+			target := wb.state.BrowseDir
+			if h.ID == "btn-sess-new" && wb.state.SessionsDir != "" {
+				target = wb.state.SessionsDir
+			}
+			wb.runActionAsync("error.new_session", true, true, "new", target)
+		case "btn-history":
+			wb.openSessionsView(wb.state.BrowseDir, "dirs")
+		case "btn-direct":
+			wb.openDirectModal(wb.state.BrowseDir, "")
+		case "btn-home":
+			wb.enterDirectory(wb.home, "")
+		case "btn-root":
+			wb.enterDirectory("/", "")
+		case "btn-back":
+			wb.closeSessionsView()
+		case "btn-sess-direct":
+			target, sid := wb.resolveSessionsDirectTarget()
+			wb.openDirectModal(target, sid)
+		}
 	case HitListRow:
 		lv := wb.state.Lists[h.Section]
 		if lv == nil || h.RowIdx < 0 || h.RowIdx >= len(lv.Rows) {
@@ -1733,10 +1729,7 @@ func (wb *Workbench) handleHitClick(h HitRect) {
 		wasHighlighted := lv.Index == h.RowIdx
 		isDouble := lv.LastClickIndex == h.RowIdx && now.Sub(lv.LastClickTime) <= doubleClickWindow
 
-		wb.state.FocusedArea = h.Section
-		if h.Section != "sessions" {
-			wb.state.LastSection = h.Section
-		}
+		wb.reduceFocus("pointer", h.Section, 0)
 		if lv.Rows[h.RowIdx].Selectable {
 			lv.Index = h.RowIdx
 			lv.clampScroll(wb.listVisibleHeight(h.Section))
@@ -1781,47 +1774,6 @@ func (wb *Workbench) handleHitClick(h HitRect) {
 	}
 }
 
-func (wb *Workbench) handleButtonClick(id string) {
-	switch id {
-	case "btn-shell":
-		wb.runActionAsync(wb.ops.OpenShell, "error.open_shell", true, true)
-	case "btn-compact":
-		wb.actionCompact()
-	case "tab-running":
-		wb.focusSection("running")
-	case "tab-recent":
-		wb.focusSection("recent")
-	case "tab-dirs":
-		wb.focusSection("dirs")
-	case "tab-tools":
-		wb.focusSection("tools")
-	case "btn-mkdir":
-		wb.openMkdirModal()
-	case "btn-new":
-		target := wb.state.BrowseDir
-		wb.runActionAsync(func() (bool, string) { return wb.ops.NewSession(target) }, "error.new_session", true, true)
-	case "btn-history":
-		wb.openSessionsView(wb.state.BrowseDir, "dirs")
-	case "btn-direct":
-		wb.openDirectModal(wb.state.BrowseDir, "")
-	case "btn-home":
-		wb.enterDirectory(wb.home, "")
-	case "btn-root":
-		wb.enterDirectory("/", "")
-	case "btn-back":
-		wb.closeSessionsView()
-	case "btn-sess-direct":
-		target, sid := wb.resolveSessionsDirectTarget()
-		wb.openDirectModal(target, sid)
-	case "btn-sess-new":
-		target := wb.state.BrowseDir
-		if wb.state.SessionsDir != "" {
-			target = wb.state.SessionsDir
-		}
-		wb.runActionAsync(func() (bool, string) { return wb.ops.NewSession(target) }, "error.new_session", true, true)
-	}
-}
-
 func (wb *Workbench) handleModalButtonClick(id string) {
 	switch id {
 	case "modal-cancel", "direct-cancel":
@@ -1830,16 +1782,13 @@ func (wb *Workbench) handleModalButtonClick(id string) {
 		wb.submitConfirmModal()
 	case "modal-create":
 		wb.submitMkdirModal()
-	case "direct-0":
-		wb.pickDirectChoice("claude", wb.state.Direct.ResumeSID)
-	case "direct-1":
-		wb.pickDirectChoice("codex", "")
-	case "direct-2":
-		wb.pickDirectChoice("agy", "")
-	case "direct-3":
-		wb.pickDirectChoice("agy", continueLast)
-	case "direct-4":
-		wb.pickDirectChoice("codex", resumePicker)
+	default:
+		for _, ch := range directPickerChoices {
+			if id == ch.HitID {
+				wb.pickDirectDescriptor(ch)
+				return
+			}
+		}
 	}
 }
 
@@ -1913,43 +1862,35 @@ func (wb *Workbench) runLoop(term *Terminal, enableSocket bool) int {
 		syncTimer = time.AfterFunc(120*time.Millisecond, wb.ops.SyncNames)
 	}
 
-	evCh := term.Events()
+	evCh := term.events
+	consume := func(ev TermEvent, ok bool) {
+		if !ok {
+			wb.exiting = true
+			return
+		}
+		if ev.Kind == EvResize {
+			term.ForceFullRepaint()
+		}
+		wb.handleEvent(ev)
+	}
 	for !wb.exiting {
 		select {
 		case ev, ok := <-evCh:
-			if !ok {
-				wb.exiting = true
-				break
-			}
-			if ev.Kind == EvResize {
-				term.ForceFullRepaint()
-			}
-			wb.handleEvent(ev)
+			consume(ev, ok)
 		case m := <-wb.msgCh:
 			wb.handleMsg(m)
 		}
-		if wb.exiting {
-			break
-		}
-		// Drain any immediately queued events/messages before flushing one frame.
-		for draining := true; draining && !wb.exiting; {
+		for !wb.exiting {
 			select {
 			case ev, ok := <-evCh:
-				if !ok {
-					wb.exiting = true
-					draining = false
-				} else {
-					if ev.Kind == EvResize {
-						term.ForceFullRepaint()
-					}
-					wb.handleEvent(ev)
-				}
+				consume(ev, ok)
 			case m := <-wb.msgCh:
 				wb.handleMsg(m)
 			default:
-				draining = false
+				goto paint
 			}
 		}
+	paint:
 		if !wb.exiting {
 			wb.render(term)
 		}

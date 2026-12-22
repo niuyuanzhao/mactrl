@@ -1,13 +1,16 @@
 // Continuous explain stream, drawn as a Claude Code long page: `›` questions, `⏺` answers, `⎿`
 // steps/checks. Keyed reconciliation with content fingerprints reuses unchanged nodes, so live
 // updates never rebuild the whole stream or disturb open folds.
+import { reconcileKeyed } from '../shared/ui.js';
 import { T } from './strings.js';
 import {
   contextRefLabels, explainAssetUrl, explainRoutes, failedTurnKey, firstLine, hashText, normalizeNativeBlocks,
   resultDetail,
 } from './wire.js';
+import { mountTurnSurface } from './surface.js';
 import { mountLazyDetails } from './transcript.js';
 
+/** Create the continuous Chat stream view with keyed reconciliation and live block patching. */
 export function createStreamView({ controller, api = controller.api, kit, md, transcript, notes, confirm, openKbNote, copy, onImage, requestRender }) {
   const flow = kit.el('div', 'ex-flow ws-explainer-stream');
   flow.setAttribute('role', 'log');
@@ -16,15 +19,15 @@ export function createStreamView({ controller, api = controller.api, kit, md, tr
   const inner = kit.el('div', 'cc-flow-inner');
   const liveTurnEl = kit.el('section', 'cc-turn cc-live-turn');
   const liveTurnBody = transcript.renderTurn({ role: 'assistant', blocks: [] });
-  let liveBlockCache = [];
-  let liveEid;
-  let liveTurnId = '';
   liveTurnEl.hidden = true;
+  const liveSurface = mountTurnSurface({
+    renderBlock: (block, { eid }) => transcript.renderBlock(block, eid),
+  });
   const workersEl = kit.el('div', 'cc-pending');
   workersEl.setAttribute('data-role', 'explainer-workers');
   flow.appendChild(inner);
 
-  const nodeCache = new Map();
+  let streamCollection = null;
   const openExcluded = new Set();
   const openFailed = new Set();
   const deletingFailed = new Set();
@@ -469,7 +472,8 @@ export function createStreamView({ controller, api = controller.api, kit, md, tr
 
   function renderHits(state) {
     renderMode = 'hits';
-    nodeCache.clear();
+    streamCollection?.dispose();
+    streamCollection = null;
     inner.replaceChildren(kit.el('div', 'cc-note', T.hitCount(state.hits.length)));
     if (!state.hits.length) inner.appendChild(kit.el('div', 'empty', T.noHits));
     for (const hit of state.hits) {
@@ -568,67 +572,35 @@ export function createStreamView({ controller, api = controller.api, kit, md, tr
       renderHits(state);
       return;
     }
-    if (renderMode !== 'stream') {
-      inner.replaceChildren();
-      nodeCache.clear();
-      renderMode = 'stream';
-    }
-    const nextCache = new Map();
-    const nodes = [];
-    for (const item of desiredItems(state)) {
-      const cached = nodeCache.get(item.key);
-      const node = cached && cached.fp === item.fp ? cached.node : item.build();
-      if (!node) continue;
-      nextCache.set(item.key, { node, fp: item.fp });
-      nodes.push(node);
-    }
-    nodes.push(liveTurnEl, workersEl);
-    const keep = new Set(nodes);
-    for (const child of Array.from(inner.children)) if (!keep.has(child)) child.remove();
-    let cursor = inner.firstChild;
-    for (const node of nodes) {
-      if (cursor === node) cursor = cursor.nextSibling;
-      else inner.insertBefore(node, cursor);
-    }
-    nodeCache.clear();
-    for (const [key, value] of nextCache) nodeCache.set(key, value);
+    if (renderMode !== 'stream') inner.replaceChildren();
+    renderMode = 'stream';
+    streamCollection = reconcileKeyed(inner, [
+      ...desiredItems(state),
+      { key: '__live__', node: liveTurnEl },
+      { key: '__workers__', node: workersEl },
+    ], {
+      key: ({ key, fp = '' }) => `${key}\u0000${fp}`,
+      create: ({ build, node }) => node ?? build(),
+    });
   }
 
   function paintLive(state) {
-    const blocks = normalizeNativeBlocks(state.liveBlocks);
-    const turnId = blocks.length ? state.liveTurnId || '' : '';
-    const reset = turnId !== liveTurnId || state.eid !== liveEid || blocks.length < liveBlockCache.length;
-    const next = blocks.map((block, index) => {
-      const fp = JSON.stringify(block);
-      const cached = reset ? null : liveBlockCache[index];
-      return cached && cached.fp === fp ? cached : { fp, nodes: transcript.renderBlock(block, state.eid) };
+    const { active, turnId } = liveSurface.renderLive({
+      host: liveTurnBody,
+      eid: state.eid,
+      turnId: state.liveTurnId,
+      blocks: state.liveBlocks,
     });
-    if (reset) liveTurnBody.replaceChildren();
-    // Work backward so even a block with zero or multiple nodes can be replaced in place.
-    let anchor = null;
-    for (let index = next.length - 1; index >= 0; index--) {
-      const entry = next[index];
-      const prev = reset ? null : liveBlockCache[index];
-      if (entry !== prev) {
-        for (const node of prev?.nodes ?? []) node.remove();
-        for (const node of entry.nodes) liveTurnBody.insertBefore(node, anchor);
-      }
-      if (entry.nodes.length) anchor = entry.nodes[0];
-    }
-    liveBlockCache = next;
-    liveTurnId = turnId;
-    liveEid = state.eid;
     if (turnId) liveTurnEl.setAttribute('data-live-turn-id', turnId);
     else liveTurnEl.removeAttribute('data-live-turn-id');
-    liveTurnEl.hidden = !blocks.length;
-    if (!blocks.length) liveTurnBody.remove();
+    liveTurnEl.hidden = !active;
+    if (!active) liveTurnBody.remove();
     else if (!liveTurnBody.parentNode) liveTurnEl.appendChild(liveTurnBody);
   }
 
   // In-flight steps sit at the end of the stream, where Claude Code draws running tools. The active
   // job is addressable as a pending turn as soon as the server acknowledges it.
   function paintWorkers(state) {
-    workersEl.replaceChildren();
     const job = state.activeJob;
     if (job) {
       workersEl.setAttribute('data-turn-id', String(job.turn_id || job.job_id));
@@ -638,18 +610,23 @@ export function createStreamView({ controller, api = controller.api, kit, md, tr
       workersEl.removeAttribute('data-job-status');
     }
     const workers = state.workers;
-    if (!workers.length) {
-      if (state.submitting) workersEl.appendChild(kit.el('div', 'cc-step run', T.preparing));
-      else if (job) workersEl.appendChild(kit.el('div', 'cc-step run', `✻ ${T.jobKind(job.kind)} · ${T.jobStage(job.stage)}`));
-      return;
-    }
-    for (const worker of workers) {
-      const st = worker.status === 'done' ? 'done' : worker.status === 'failed' ? 'fail' : 'run';
-      const row = kit.el('div', `cc-step ${st}`);
-      row.append(kit.el('span', 'cc-g', st === 'done' ? '⏺' : st === 'fail' ? '✗' : '✻'),
-        kit.el('span', '', `${worker.role || ''}${worker.detail ? ` · ${worker.detail}` : ''}`));
-      workersEl.appendChild(row);
-    }
+    const rows = workers.length
+      ? workers.map((w, i) => ({ id: w.id || `${i}:${w.role || ''}`, st: w.status === 'done' ? 'done' : w.status === 'failed' ? 'fail' : 'run',
+        text: `${w.role || ''}${w.detail ? ` · ${w.detail}` : ''}`, hasGlyph: true }))
+      : state.submitting ? [{ id: '__prep__', st: 'run', text: T.preparing, hasGlyph: false }]
+        : job ? [{ id: `__job__:${job.job_id}`, st: 'run', text: `✻ ${T.jobKind(job.kind)} · ${T.jobStage(job.stage)}`, hasGlyph: false }]
+          : [];
+    reconcileKeyed(workersEl, rows, {
+      create: () => kit.el('div'),
+      patch(row, entry) {
+        row.className = `cc-step ${entry.st}`;
+        if (entry.hasGlyph) {
+          row.replaceChildren(kit.el('span', 'cc-g', entry.st === 'done' ? '⏺' : entry.st === 'fail' ? '✗' : '✻'), kit.el('span', '', entry.text));
+        } else {
+          row.textContent = entry.text;
+        }
+      },
+    });
   }
 
   function closeRetryMenu() {

@@ -2,7 +2,8 @@
 // `GET /api/read/watch` stream. The server is the single source of truth and arbitrates writes by
 // compare-and-swap on its own timestamp `t`; this window only decides when a write is the reader's
 // own choice (restored + real gesture-driven scroll) and when a newer remote position may be followed.
-import { createWatchClient } from '../shared/events.js';
+import { createDemandWatch, createWatchClient } from '../shared/events.js';
+import { placeWhenReady } from '../shared/ui.js';
 
 const READ_ENDPOINT = '/api/read';
 const WATCH_URL = '/api/read/watch';
@@ -20,8 +21,6 @@ const APPLY_POLL_LIMIT = 120;
 const RETRY_DELAY_MS = 5000;
 const RETRY_LIMIT = 12;
 const TRACE_LIMIT = 200;
-// Legacy wire: unnamed `data:` frames dispatched on d.kind (open_list, resync, otherwise a position).
-const WATCH_EVENTS = Object.freeze(['message']);
 
 const copy = Object.freeze({
   restoreFailed: '未能恢复上次的阅读位置',
@@ -35,21 +34,11 @@ export function readRel(rel) {
 // A snapshot-less resync may arrive as JSON null; coerce it to an object for the shared watch client.
 function legacyEventSource(source) {
   const wrapped = new Map();
-  const wrap = (listener) => {
-    if (!wrapped.has(listener)) {
-      wrapped.set(listener, (event) => listener(event.data === 'null'
-        ? { type: event.type, data: '{}', lastEventId: event.lastEventId } : event));
-    }
-    return wrapped.get(listener);
-  };
+  const wrap = (fn) => wrapped.get(fn) ?? wrapped.set(fn, (ev) => fn(ev.data === 'null' ? { type: ev.type, data: '{}', lastEventId: ev.lastEventId } : ev)).get(fn);
   return {
     get readyState() { return source.readyState; },
-    addEventListener(type, listener) {
-      for (const name of type === 'message' ? WATCH_EVENTS : [type]) source.addEventListener(name, wrap(listener));
-    },
-    removeEventListener(type, listener) {
-      for (const name of type === 'message' ? WATCH_EVENTS : [type]) source.removeEventListener(name, wrap(listener));
-    },
+    addEventListener: (t, fn) => source.addEventListener(t, wrap(fn)),
+    removeEventListener: (t, fn) => source.removeEventListener(t, wrap(fn)),
     close: () => source.close(),
   };
 }
@@ -81,6 +70,7 @@ export function createReadingSync({
   const nextFrame = typeof raf === 'function' ? raf : (fn) => timers.setTimeout(fn, 16);
   const observers = new Set();
   const pendingTimers = new Set();
+  const activeWaits = new Set();
   let surface = null;
   let closed = false;
   let file = null;
@@ -133,7 +123,18 @@ export function createReadingSync({
     return null;
   }
 
-  const sleep = (ms) => new Promise((resolve) => later(resolve, ms));
+  function clearActiveWaits() {
+    for (const stop of [...activeWaits]) stop();
+    activeWaits.clear();
+  }
+
+  function waitUntil({ valid, pollMs, fallbackMs = null, place }) {
+    const attempt = placeWhenReady({ clock: timers, pollMs, fallbackMs, immediate: true, place,
+      valid: () => !closed && valid(),
+    });
+    activeWaits.add(attempt.cancel);
+    return attempt.finally(() => activeWaits.delete(attempt.cancel));
+  }
   const hasGeometry = () => Boolean(surface?.hasGeometry());
   const paneVisible = () => Boolean(surface?.visible());
   const followGuard = () => Math.max(followIdleMs, FOLLOW_GUARD_MIN_MS);
@@ -462,13 +463,11 @@ export function createReadingSync({
     }
     if (view === 'img') return currentSurface.applyLight(pos, canPlace);
     if (view !== 'pdf' && view !== 'orig' && !pos.at) return true;
-    // Paged and framed views render progressively: poll while this restore still owns the view.
-    for (let i = 0; i < APPLY_POLL_LIMIT && canPlace(); i++) {
-      const ok = view === 'tp' ? await currentSurface.applyCross(pos, canPlace) : await currentSurface.applyLight(pos, canPlace);
-      if (ok && canPlace()) return true;
-      if (canPlace()) await sleep(APPLY_POLL_MS);
-    }
-    return false;
+    // Paged and framed views render progressively; stop polling at the placement deadline.
+    return Boolean(await waitUntil({
+      valid: canPlace, pollMs: APPLY_POLL_MS, fallbackMs: APPLY_POLL_LIMIT * APPLY_POLL_MS,
+      place: ({ valid }) => view === 'tp' ? currentSurface.applyCross(pos, valid) : currentSurface.applyLight(pos, valid),
+    }));
   }
 
   function settleRestored(rel, label) {
@@ -494,11 +493,7 @@ export function createReadingSync({
     setHold(true);
     later(async () => {
       if (!sameFile(rel, my) || restored) return;
-      if (!hasGeometry()) {
-        setHold(false);
-        pending = { rel, pos, my };
-        return;
-      }
+      if (!hasGeometry()) { setHold(false); pending = { rel, pos, my }; return; }
       const ok = await withProgram(() => applyPos(pos, my));
       if (my !== task || restored) return;
       if (ok) settleRestored(rel, `ok@retry${n}`);
@@ -510,26 +505,20 @@ export function createReadingSync({
     restored = false;
     dirty = false;
     pending = null;
-    if (!pos) {
-      if (my === task) restored = true;
-      publish();
-      return;
-    }
-    if (!hasGeometry()) {
-      pending = { rel, pos, my };
-      return;
-    }
+    if (!pos) { if (my === task) restored = true; publish(); return; }
+    if (!hasGeometry()) { pending = { rel, pos, my }; return; }
     setHold(true);
-    // Wait for the content itself, without a timeout: an unloaded view must never overwrite a position.
-    while (sameFile(rel, my) && !restored && !surface.loaded()) {
-      if (!hasGeometry()) {
-        setHold(false);
-        pending = { rel, pos, my };
-        return;
-      }
-      await sleep(LOAD_POLL_MS);
-    }
-    if (!sameFile(rel, my) || restored) return;
+    // Wait for content without a timeout: an unloaded view must never overwrite a saved position.
+    let deferred = false;
+    const ready = await waitUntil({
+      valid: () => sameFile(rel, my) && !restored,
+      pollMs: LOAD_POLL_MS,
+      place() {
+        if (!hasGeometry()) { setHold(false); pending = { rel, pos, my }; deferred = true; return true; }
+        return Boolean(surface.loaded());
+      },
+    });
+    if (!ready || deferred || !sameFile(rel, my) || restored) return;
     const ok = await withProgram(() => applyPos(pos, my));
     if (!sameFile(rel, my) || restored) return;
     if (ok) settleRestored(rel, 'ok');
@@ -577,6 +566,7 @@ export function createReadingSync({
   /** "Start from here" while restoring: the reader explicitly takes over the current screen. */
   function takeOver() {
     restoreEpoch++;
+    clearActiveWaits();
     setHold(false);
     restored = true;
     dirty = false;
@@ -592,6 +582,7 @@ export function createReadingSync({
 
   function resetFile() {
     task++;
+    clearActiveWaits();
     restored = false;
     dirty = false;
     mark = null;
@@ -722,9 +713,13 @@ export function createReadingSync({
     else if (restored) void syncNewer();
   }
 
-  const watchClient = watch ? createWatchClient({
-    url: WATCH_URL,
-    eventSourceFactory: (url) => legacyEventSource(watchFactory(url)),
+  const watchClient = watch ? createDemandWatch({
+    open: (callbacks) => createWatchClient({
+      ...callbacks,
+      url: WATCH_URL,
+      eventSourceFactory: (url) => legacyEventSource(watchFactory(url)),
+    }),
+    reconnect: { timers, resumeCursor: false },
     onEvent(d) {
       if (d.kind === 'open_list') {
         openList = d;
@@ -733,6 +728,7 @@ export function createReadingSync({
       } else if (d.kind === 'resync') {
         resync();
       } else {
+        // Never advance reading CAS base from the transport cursor; only accept position frames.
         acceptPosition(d);
       }
     },
@@ -747,6 +743,7 @@ export function createReadingSync({
       publish();
     },
   }) : null;
+  watchClient?.start();
 
   function attachSurface(next) {
     if (!next || typeof next.snapshot !== 'function') throw new TypeError('Expected a reading surface.');
@@ -763,12 +760,13 @@ export function createReadingSync({
   function close() {
     if (closed) return;
     closed = true;
+    clearActiveWaits();
     for (const id of pendingTimers) timers.clearTimeout(id);
     pendingTimers.clear();
     followPending = null;
     pending = null;
     observers.clear();
-    watchClient?.close();
+    watchClient?.dispose();
   }
 
   return {

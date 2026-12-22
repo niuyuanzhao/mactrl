@@ -184,7 +184,7 @@ func tmuxContextIsLive(ctx *SelectContext, env map[string]string, tty string) bo
 		validPaneID(pane) {
 		probe, err := NewSelectTmux(ctx.Tmux.TmuxBin, "", socketPath, ctx.Tmux.Runner)
 		if err == nil {
-			res := probe.Run("display-message", "-p", "-t", pane, "--", "#{socket_path}\t#{pane_id}\t#{pid}\t#{pane_tty}")
+			res := probe.runChained([]string{"display-message", "-p", "-t", pane, "--", "#{socket_path}\t#{pane_id}\t#{pid}\t#{pane_tty}"})
 			if !res.TimedOut && res.ReturnCode == 0 {
 				raw := strings.TrimRight(string(res.Stdout), "\n")
 				fields := strings.Split(raw, "\t")
@@ -290,7 +290,7 @@ func cmdShell(ctx *SelectContext, web webClientEnv, execFn ExecFunc) int {
 	noteWebClient(ctx, web, "", 0)
 	sourceNativeSelection(ctx, web)
 	args := append(clientFeatureArgs(ctx.Env), "attach-session", "-t", "="+ctx.ShellSession)
-	argv, err := ctx.Tmux.Argv(args...)
+	argv, err := ctx.Tmux.buildArgv(args)
 	if err != nil || len(argv) == 0 {
 		return 1
 	}
@@ -357,7 +357,7 @@ func cmdEnterTmux(ctx *SelectContext, web webClientEnv, execFn ExecFunc) int {
 	}
 	args = append(args, "new-session", "-A", "-D", "-s", ctx.Session, "-n", "menu", "--")
 	args = append(args, ctx.selfCommand("--launcher")...)
-	argv, err := ctx.Tmux.Argv(args...)
+	argv, err := ctx.Tmux.buildArgv(args)
 	if err != nil || len(argv) == 0 {
 		return 1
 	}
@@ -619,21 +619,11 @@ func cmdListTo(ctx *SelectContext, dir string, w io.Writer) int {
 	return 0
 }
 
-// cmdList writes ANSI/TSV running, tools, recent projects, and directory rows to stdout.
-func cmdList(ctx *SelectContext, dir string) int {
-	return cmdListTo(ctx, dir, os.Stdout)
-}
-
 func cmdSessionsTo(ctx *SelectContext, dir string, w io.Writer) int {
 	resolver := newTitleResolver(ctx.ClaudeDir)
 	sessions := listSessions(resolver, dir, openSessionWindowModes(ctx), true, ctx.Home, ctx.StateDir, 0)
 	emitLines(w, renderSessionRows(dir, sessions))
 	return 0
-}
-
-// cmdSessions writes ANSI/TSV session rows for dir to stdout.
-func cmdSessions(ctx *SelectContext, dir string) int {
-	return cmdSessionsTo(ctx, dir, os.Stdout)
 }
 
 func cmdDataTo(ctx *SelectContext, kind string, w io.Writer) int {
@@ -668,11 +658,6 @@ func cmdDataTo(ctx *SelectContext, kind string, w io.Writer) int {
 	default:
 		return 2
 	}
-}
-
-// cmdData writes machine-readable TSV output for recent, tools, or running.
-func cmdData(ctx *SelectContext, kind string) int {
-	return cmdDataTo(ctx, kind, os.Stdout)
 }
 
 func readPromptLine(r io.Reader) (string, bool) {
@@ -717,11 +702,6 @@ func promptMkdirWith(dir string, in io.Reader, out io.Writer, sleep func(time.Du
 	}
 	sleep(800 * time.Millisecond)
 	return 0
-}
-
-// cmdMkdirPrompt interactively creates one directory level under dir.
-func cmdMkdirPrompt(dir string) int {
-	return promptMkdirWith(dir, os.Stdin, os.Stdout, time.Sleep)
 }
 
 func promptXrmWith(ctx *SelectContext, action, key string, in io.Reader, out io.Writer, sleep func(time.Duration)) int {
@@ -776,9 +756,4 @@ func promptXrmWith(ctx *SelectContext, action, key string, in io.Reader, out io.
 		sleep(900 * time.Millisecond)
 	}
 	return 0
-}
-
-// cmdXrmPrompt interactively confirms closing a window or removing an empty directory.
-func cmdXrmPrompt(ctx *SelectContext, action, key string) int {
-	return promptXrmWith(ctx, action, key, os.Stdin, os.Stdout, time.Sleep)
 }

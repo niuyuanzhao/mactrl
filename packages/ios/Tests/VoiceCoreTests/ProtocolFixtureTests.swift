@@ -77,6 +77,45 @@ struct ProtocolFixtureTests {
         #expect(snapshot.activeDraft == nil)
         #expect(snapshot.activeClients == 2)
     }
+
+    @Test
+    func singlePassDecoderPreservesFieldDefaultsAndEdgeCases() {
+        // Explicit VoiceServerMessage.decode entry point matches parseVoiceServerMessage.
+        let statusRaw = #"{"type":"status","state":123,"detail":null,"mode":"ptt","realtime_active":"yes"}"#
+        let status = parseVoiceServerMessage(raw: statusRaw)
+        #expect(status == parseVoiceServerMessage(raw: statusRaw))
+        #expect(status == .status(ServerStatus(state: "", detail: "", mode: "ptt", backend: "", realtimeActive: false)))
+
+        // audio_end malformed fields default to false and 0; integer open_followup_s decodes as Double.
+        #expect(parseVoiceServerMessage(raw: #"{"type":"audio_end","interrupted":"yes","open_followup_s":"8"}"#)
+            == .audioEnd(interrupted: false, openFollowUpSeconds: 0))
+        #expect(parseVoiceServerMessage(raw: #"{"type":"audio_end","interrupted":false,"open_followup_s":8}"#)
+            == .audioEnd(interrupted: false, openFollowUpSeconds: 8.0))
+
+        // transcript distinguishes delta vs final and defaults role to assistant.
+        #expect(parseVoiceServerMessage(raw: #"{"type":"transcript","role":"user","text":"hi","final":true}"#)
+            == .transcript(speaker: .user, text: "hi"))
+        #expect(parseVoiceServerMessage(raw: #"{"type":"transcript","role":"other","delta":"chunk","final":false}"#)
+            == .transcriptDelta(speaker: .assistant, delta: "chunk"))
+        #expect(parseVoiceServerMessage(raw: #"{"type":"transcript","text":42}"#)
+            == .transcript(speaker: .assistant, text: ""))
+
+        // draft with null or undecodable object produces nil draft while keeping reason.
+        #expect(parseVoiceServerMessage(raw: #"{"type":"draft","draft":null,"reason":"expired"}"#)
+            == .draftChanged(draft: nil, reason: "expired"))
+        #expect(parseVoiceServerMessage(raw: #"{"type":"draft","draft":{"missing_id":true},"reason":"sent"}"#)
+            == .draftChanged(draft: nil, reason: "sent"))
+
+        // action_result with missing/malformed result falls back to empty failure result.
+        #expect(parseVoiceServerMessage(raw: #"{"type":"action_result","result":"oops"}"#)
+            == .actionResult(ServerActionResult(ok: false, spokenResult: nil, error: nil, cancelled: nil, detail: nil)))
+        #expect(parseVoiceServerMessage(raw: #"{"type":"action_result","result":{"ok":true,"spoken_result":5,"cancelled":true}}"#)
+            == .actionResult(ServerActionResult(ok: true, spokenResult: nil, error: nil, cancelled: true, detail: nil)))
+
+        // approval_dismissed malformed ids default to empty array.
+        #expect(parseVoiceServerMessage(raw: #"{"type":"approval_dismissed","approval_ids":[1,2],"reason":"timeout"}"#)
+            == .approvalDismissed(approvalIds: [], reason: "timeout"))
+    }
 }
 
 struct FrameCheckReport {
@@ -162,11 +201,11 @@ func checkRecords(_ records: [[String: Any]]) -> FrameCheckReport {
                 assembledTurns.append((openDeltas, text))
                 openDeltas.removeAll()
             }
-            log.applyFinal(speaker: speaker, text: text)
+            log.apply(speaker: speaker, text: text, isFinal: true)
         case let .transcriptDelta(speaker, delta):
             report.expect(frame["final"] as? Bool == false && delta == frame["delta"] as? String, "\(tag): delta")
             if speaker == .assistant { openDeltas.append(delta) }
-            log.applyDelta(speaker: speaker, delta: delta)
+            log.apply(speaker: speaker, text: delta, isFinal: false)
         case let .draftChanged(card, reason):
             if let raw = frame["draft"] as? [String: Any] {
                 report.expect(card?.id == raw["draft_id"] as? String, "\(tag): draft id")

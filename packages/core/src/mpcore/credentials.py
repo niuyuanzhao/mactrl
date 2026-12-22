@@ -246,12 +246,3 @@ class CredentialBroker:
             with self._lock:
                 self._cache[cache_key] = (fingerprint, secret)
         return secret
-
-
-def resolve_secret(
-    ref: SecretRef,
-    *,
-    env: Mapping[str, str] | None = None,
-) -> SecretValue | None:
-    """Resolve one SecretRef using a single-use CredentialBroker."""
-    return CredentialBroker(env=env).resolve(ref)

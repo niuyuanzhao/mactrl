@@ -13,7 +13,7 @@ from mpcontainers.cli import load_config_view
 from mpcontainers.lifecycle import ContainerManager, Ports
 from mpcontainers.projection import project_file, project_stack_files
 from mpcontainers.settings import module_enabled, resolve_profile
-from mpcontainers.specs import FileProjection, FileProjectionSpec
+from mpcontainers.specs import FileProjection
 
 from test_lifecycle import NOW, FakeDocker
 
@@ -32,7 +32,7 @@ def test_d23_p29_seed_only_projection_seeds_once_and_preserves_control_panel_edi
     initial_payload = json.dumps({"max_results": 8, "rerank": True}) + "\n"
     src_policy.write_text(initial_payload, encoding="utf-8")
 
-    spec = FileProjectionSpec(
+    spec = FileProjection(
         source=str(src_policy),
         target_rel="projected/search-rag/search-rag-policy.json",
         seed_only=True,

@@ -11,7 +11,7 @@ from typing import Any
 
 from pydantic import RootModel, model_validator
 
-from mpcore.resource import ManifestError, ResourceSpec, SnapshotLoader
+from mpcore.resource import ProjectedSnapshot, ProjectedSnapshotLoader, ResourceRevision, ResourceSpec
 
 # Structural defaults only: every model list is empty. A list in the file (including an explicit
 # empty list) replaces the default; an empty list makes that stage try no model and say so.
@@ -93,14 +93,21 @@ class _PolicyDocument(RootModel[dict[str, Any]]):
         return self
 
 
+def _project_policy(revision: ResourceRevision) -> dict[str, Any]:
+    return merge_policy(DEFAULT_POLICY, revision.value.root)
+
+
 class PolicyStore:
     """Serve the merged policy, re-reading at most once per interval and keeping the last good document."""
 
     def __init__(self, path: Path, *, check_interval: float = 1.0,
                  clock: Callable[[], float] = time.monotonic, wall: Callable[[], float] = time.time) -> None:
         self.path = Path(path)
-        self._loader = SnapshotLoader(ResourceSpec(path=self.path, codec="json", schema=_PolicyDocument,
-                                                   reload_policy="last_good"))
+        self._loader: ProjectedSnapshotLoader[dict[str, Any]] = ProjectedSnapshotLoader(
+            ResourceSpec(path=self.path, codec="json", schema=_PolicyDocument, reload_policy="last_good"),
+            _project_policy,
+            default_factory=lambda: merge_policy(DEFAULT_POLICY, {}),
+        )
         self._interval = check_interval
         self._clock = clock
         self._wall = wall
@@ -112,43 +119,56 @@ class PolicyStore:
         self._loaded_at = 0.0
         self._last_good = False
 
-    def load(self) -> tuple[dict[str, Any], str | None]:
-        """Return (merged policy, error code or None)."""
+    def _apply_snapshot(self, snapshot: ProjectedSnapshot[dict[str, Any]]) -> tuple[dict[str, Any], str | None]:
+        doc = snapshot.view if snapshot.view is not None else merge_policy(DEFAULT_POLICY, {})
+        if snapshot.status == "unavailable":
+            self._doc = doc
+            self._error = ("policy_file_missing_using_defaults" if snapshot.error == "missing"
+                           else f"policy_parse_error:{snapshot.error or 'invalid'}")
+            self._last_good = False
+            self._digest = ""
+            return self._doc, self._error
+        revision = snapshot.revision
+        digest = revision.digest if revision is not None else ""
+        if snapshot.status == "last_good_degraded":
+            self._doc = doc
+            self._error = ("policy_file_unreadable_serving_last_good" if snapshot.error in ("missing", "unreadable")
+                           else f"policy_parse_error:{snapshot.error or 'invalid'}")
+            self._last_good = True
+            return self._doc, self._error
+        if digest != self._digest or self._doc is None:
+            self._doc = doc
+            self._digest = digest
+            self._loaded_at = self._wall()
+        self._error = None
+        self._last_good = False
+        return self._doc, None
+
+    def snapshot(self) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Refresh at most once per interval and return ``(policy_doc, status_dict)`` from the same epoch."""
         with self._lock:
             now = self._clock()
-            if self._doc is not None and now - self._checked < self._interval:
-                return self._doc, self._error
-            self._checked = now
-            try:
-                revision = self._loader.load()
-            except ManifestError as exc:
-                missing = "missing" in str(exc)
-                self._doc = merge_policy(DEFAULT_POLICY, {})
-                self._error = "policy_file_missing_using_defaults" if missing else f"policy_parse_error:{exc}"
-                self._last_good = False
-                self._digest = ""
-                return self._doc, self._error
-            if revision.status == "last_good_degraded":
-                if self._digest != revision.digest or self._doc is None:
-                    self._doc = merge_policy(DEFAULT_POLICY, revision.value.root)
-                self._error = ("policy_file_unreadable_serving_last_good" if "missing" in (revision.error or "")
-                               else f"policy_parse_error:{revision.error}")
-                self._last_good = True
-                return self._doc, self._error
-            if revision.digest != self._digest or self._doc is None:
-                self._doc = merge_policy(DEFAULT_POLICY, revision.value.root)
-                self._digest = revision.digest
-                self._loaded_at = self._wall()
-            self._error = None
-            self._last_good = False
-            return self._doc, None
+            if self._doc is None or now - self._checked >= self._interval:
+                self._checked = now
+                self._apply_snapshot(self._loader.refresh())
+            assert self._doc is not None
+            return self._doc, {
+                "path": str(self.path),
+                "sha256": self._digest,
+                "loaded_at": self._loaded_at,
+                "error": self._error,
+                "serving_last_good": self._last_good,
+            }
+
+    def load(self) -> tuple[dict[str, Any], str | None]:
+        """Return (merged policy, error code or None)."""
+        doc, info = self.snapshot()
+        return doc, info["error"]
 
     def get(self) -> dict[str, Any]:
+        """Return the current merged policy document."""
         return self.load()[0]
 
     def status(self) -> dict[str, Any]:
         """Path, content digest, load time, current error and whether the last good document is served."""
-        _, error = self.load()
-        with self._lock:
-            return {"path": str(self.path), "sha256": self._digest, "loaded_at": self._loaded_at, "error": error,
-                    "serving_last_good": self._last_good}
+        return self.snapshot()[1]

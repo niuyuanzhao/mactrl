@@ -24,7 +24,6 @@ from mpgateway.routing import InboundRequest, RouteRunner, RouteSettings
 from mpgateway.shaping import has_server_review, is_safeguard_rejection
 from mpgateway.telemetry import BoundedTelemetrySink
 from mpgateway_offload.safeguard_synthesis import (
-    build_tool_review_payload,
     parse_block_verdict,
     synthesize_tool_safeguards,
 )
@@ -176,11 +175,21 @@ def test_parse_block_verdict_and_prompt_builder() -> None:
     }) == ("unavailable", "error")
     assert parse_block_verdict({"type": "error", "error": {"message": "boom"}}) == ("unavailable", "error")
 
-    built = build_tool_review_payload(
-        _sg_payload(),
-        {"id": "toolu_1", "name": "Bash", "input": {"command": "pytest"}},
-        classifier_context=_sg_payload()["safeguards"][0]["classifier_context"],
-    )
+    calls: list[dict[str, Any]] = []
+
+    async def classify(payload, headers, protocol):
+        assert protocol == "block"
+        calls.append(payload)
+        return _classifier_reply("<block>no</block>")
+
+    results, stats = _run(synthesize_tool_safeguards(
+        _sg_payload(), {"content": [
+            {"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {"command": "pytest"}},
+        ]}, {}, run_classifier=classify,
+    ))
+    assert stats == {"not_flagged": 1}
+    assert results[0]["status"]["tool_uses"]["toolu_1"]["outcome"] == "not_flagged"
+    built, = calls
     assert built["system"].startswith("You are a security monitor for autonomous AI coding agents.")
     assert "Trusted local workspace" in built["system"]
     assert "mcp__canvas__canvas_write" in built["system"]

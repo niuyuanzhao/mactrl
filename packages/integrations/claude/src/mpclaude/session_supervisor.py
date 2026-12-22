@@ -324,9 +324,9 @@ def respawn_sessions(argv: Sequence[str] = (), *, wait: float | None = None) -> 
     return main(["respawn", *argv, *(["--wait", str(wait)] if wait is not None else [])])
 
 
-def status_main() -> int:
-    """Print the status report (``claude-status``)."""
-    return main(["status"])
+def status_main(argv: Sequence[str] | None = None) -> int:
+    """Console script entry point for ``claude-status``."""
+    return main(["status", *(argv if argv is not None else sys.argv[1:])])
 
 
 if __name__ == "__main__":

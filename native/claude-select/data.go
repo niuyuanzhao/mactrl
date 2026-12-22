@@ -56,13 +56,6 @@ func normRealpath(path string) string {
 	return filepath.Clean(path)
 }
 
-func resolveCacheDir(env map[string]string, home string) string {
-	if v := strings.TrimSpace(env["MACTRL_CACHE_DIR"]); v != "" {
-		return expandUserPath(v, home)
-	}
-	return filepath.Join(home, "Library", "Caches", "mactrl")
-}
-
 // excludedProjectCWDs returns realpaths of internal working directories hidden from recent projects.
 func excludedProjectCWDs(env map[string]string, home string) map[string]bool {
 	if env == nil {
@@ -74,7 +67,11 @@ func excludedProjectCWDs(env map[string]string, home string) map[string]bool {
 	if home == "" {
 		home, _ = os.UserHomeDir()
 	}
-	pluginCache := filepath.Join(resolveCacheDir(env, home), "workspace")
+	cache := filepath.Join(home, "Library", "Caches", "mactrl")
+	if v := strings.TrimSpace(env["MACTRL_CACHE_DIR"]); v != "" {
+		cache = expandUserPath(v, home)
+	}
+	pluginCache := filepath.Join(cache, "workspace")
 	wsCache := pluginCache
 	if v := strings.TrimSpace(env["WORKSPACE_CACHE_DIR"]); v != "" {
 		wsCache = expandUserPath(v, home)
@@ -99,118 +96,61 @@ func launchModesFilePath(stateDir string) string {
 	return filepath.Join(stateDir, "claude-select-modes.json")
 }
 
-type launchLedgerJSON struct {
-	Projects map[string][]string `json:"projects"`
-	Sessions map[string]string   `json:"sessions"`
-}
-
 func readLaunchLedgerOrdered(path string) ([]string, map[string][]string, []string, map[string]string) {
+	projects, sessions := make(map[string][]string), make(map[string]string)
+	var projectOrder, sessionOrder []string
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return nil, map[string][]string{}, nil, map[string]string{}
+		return nil, projects, nil, sessions
 	}
-	// Preserve key order from the JSON object so eviction drops oldest entries deterministically.
-	var top map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &top); err != nil || top == nil {
-		return nil, map[string][]string{}, nil, map[string]string{}
+	// Only section lookup is unordered (including last-section-wins for duplicate names).
+	// Read entries in wire order so eviction keeps the first valid key position.
+	var sections map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &sections); err != nil {
+		return nil, projects, nil, sessions
 	}
-
-	projOrder, projMap := parseOrderedProjects(top["projects"])
-	sessOrder, sessMap := parseOrderedSessions(top["sessions"])
-	return projOrder, projMap, sessOrder, sessMap
-}
-
-func parseOrderedProjects(raw json.RawMessage) ([]string, map[string][]string) {
-	out := make(map[string][]string)
-	var order []string
-	if len(raw) == 0 {
-		return order, out
-	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	tok, err := dec.Token()
-	if err != nil {
-		return order, out
-	}
-	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
-		return order, out
-	}
-	for dec.More() {
-		keyTok, err := dec.Token()
-		if err != nil {
-			break
-		}
-		key, ok := keyTok.(string)
-		if !ok {
-			var skip any
-			_ = dec.Decode(&skip)
+	for _, section := range []string{"projects", "sessions"} {
+		dec := json.NewDecoder(bytes.NewReader(sections[section]))
+		if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
 			continue
 		}
-		var rawModes []any
-		if err := dec.Decode(&rawModes); err != nil {
-			continue
-		}
-		if key == "" {
-			continue
-		}
-		seen := make(map[string]bool, len(rawModes))
-		var valid []string
-		for _, item := range rawModes {
-			s, ok := item.(string)
-			if !ok || !recordedClaudeModes[s] || seen[s] {
+		for dec.More() {
+			tok, err := dec.Token()
+			if err != nil {
+				break
+			}
+			key, _ := tok.(string)
+			var value any
+			if err := dec.Decode(&value); err != nil || key == "" {
 				continue
 			}
-			seen[s] = true
-			valid = append(valid, s)
-		}
-		if len(valid) > 0 {
-			if _, exists := out[key]; !exists {
-				order = append(order, key)
+			if section == "sessions" {
+				if mode, ok := value.(string); ok && recordedClaudeModes[mode] {
+					if _, exists := sessions[key]; !exists {
+						sessionOrder = append(sessionOrder, key)
+					}
+					sessions[key] = mode
+				}
+				continue
 			}
-			out[key] = valid
+			rawModes, _ := value.([]any)
+			seen := make(map[string]bool, len(rawModes))
+			var modes []string
+			for _, item := range rawModes {
+				if mode, ok := item.(string); ok && recordedClaudeModes[mode] && !seen[mode] {
+					seen[mode] = true
+					modes = append(modes, mode)
+				}
+			}
+			if len(modes) > 0 {
+				if _, exists := projects[key]; !exists {
+					projectOrder = append(projectOrder, key)
+				}
+				projects[key] = modes
+			}
 		}
 	}
-	return order, out
-}
-
-func parseOrderedSessions(raw json.RawMessage) ([]string, map[string]string) {
-	out := make(map[string]string)
-	var order []string
-	if len(raw) == 0 {
-		return order, out
-	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	tok, err := dec.Token()
-	if err != nil {
-		return order, out
-	}
-	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
-		return order, out
-	}
-	for dec.More() {
-		keyTok, err := dec.Token()
-		if err != nil {
-			break
-		}
-		key, ok := keyTok.(string)
-		if !ok {
-			var skip any
-			_ = dec.Decode(&skip)
-			continue
-		}
-		var rawVal any
-		if err := dec.Decode(&rawVal); err != nil {
-			continue
-		}
-		val, ok := rawVal.(string)
-		if !ok || key == "" || !recordedClaudeModes[val] {
-			continue
-		}
-		if _, exists := out[key]; !exists {
-			order = append(order, key)
-		}
-		out[key] = val
-	}
-	return order, out
+	return projectOrder, projects, sessionOrder, sessions
 }
 
 // loadLaunchModes reads recorded Claude launch modes as ({realpath_cwd: {modes...}}, {sid: mode}).
@@ -1307,11 +1247,6 @@ func waitMaterialized(path string, waitSec int) {
 	}
 }
 
-func compactErrorText(err error) string {
-	s := strings.Join(strings.Fields(err.Error()), " ")
-	return truncateRunes(s, 120)
-}
-
 // readToolRegistry parses `name | label | dir | cmd` lines; malformed lines become warning rows.
 func readToolRegistry(path, home string) []ToolInfo {
 	if home == "" {
@@ -1322,7 +1257,7 @@ func readToolRegistry(path, home string) []ToolInfo {
 	if err != nil {
 		return []ToolInfo{{
 			Name:      "!",
-			Label:     ui("registry.unreadable", "path", path, "error", compactErrorText(err)),
+			Label:     ui("registry.unreadable", "path", path, "error", truncateRunes(strings.Join(strings.Fields(err.Error()), " "), 120)),
 			IsWarning: true,
 		}}
 	}
@@ -1398,15 +1333,31 @@ func readToolRegistry(path, home string) []ToolInfo {
 	return tools
 }
 
+type directPickerChoice struct {
+	HitID, ToolName, ModalIcon, ToolLabelKey, ModalLabelKey, ResumeLabelKey, Agent, SID string
+	Hotkey                                                                              rune
+	UsesResumeSID                                                                       bool
+}
+
+var (
+	directPickerChoices = []directPickerChoice{
+		{"direct-0", "direct-claude", "", "direct.claude_tool", "direct.claude_new", "direct.claude_resume", "claude", "", '1', true},
+		{"direct-1", "direct-codex", "⚡ ", "direct.codex_tool", "direct.codex_tool", "", "codex", "", '2', false},
+		{"direct-2", "direct-agy", "⚡ ", "direct.agy_tool", "direct.agy_tool", "", "agy", "", '3', false},
+		{"direct-3", "direct-agy-continue", "↻ ", "direct.agy_continue_tool", "direct.agy_continue_tool", "", "agy", continueLast, '4', false},
+		{"direct-4", "direct-codex-resume", "↻ ", "direct.codex_resume_tool", "direct.codex_resume_tool", "", "codex", resumePicker, '5', false},
+	}
+	directToolOrder = []int{0, 1, 4, 2, 3}
+)
+
 // directToolEntries returns the 5 built-in direct-subscription launchers for the Tools pane.
 func directToolEntries() []ToolInfo {
-	return []ToolInfo{
-		{Name: "direct-claude", Label: ui("direct.claude_tool"), DirectAgent: "claude"},
-		{Name: "direct-codex", Label: ui("direct.codex_tool"), DirectAgent: "codex"},
-		{Name: "direct-codex-resume", Label: ui("direct.codex_resume_tool"), DirectAgent: "codex", DirectSID: resumePicker},
-		{Name: "direct-agy", Label: ui("direct.agy_tool"), DirectAgent: "agy"},
-		{Name: "direct-agy-continue", Label: ui("direct.agy_continue_tool"), DirectAgent: "agy", DirectSID: continueLast},
+	out := make([]ToolInfo, 0, len(directToolOrder))
+	for _, idx := range directToolOrder {
+		c := directPickerChoices[idx]
+		out = append(out, ToolInfo{Name: c.ToolName, Label: ui(c.ToolLabelKey), DirectAgent: c.Agent, DirectSID: c.SID})
 	}
+	return out
 }
 
 func nearestExistingDir(candidate, home string) string {

@@ -199,7 +199,7 @@ test('main and compute controllers isolate named/unnamed SSE events while sharin
 
 test('Compute mounts lazily between Explain and Knowledge, offers only header artifact toggle and keeps both drafts', async (t) => {
   const f = fixture(t, { 'GET /api/kb/notes': { notes: [] } });
-  await f.explainer.activate();
+  await f.explainer.setVisible(true);
   const { view, controller, scroller } = f.explainer;
   const { header, promptInput, stream } = view.elements;
   assert.deepEqual(header.children.filter((node) => node.dataset.action?.startsWith('explainer-tab-')).map((node) => node.textContent), ['讲解', '计算', '知识库']);
@@ -219,7 +219,7 @@ test('Compute mounts lazily between Explain and Knowledge, offers only header ar
   await tick();
   assert.equal(view.tab, 'compute');
   assert.equal(view.computeController.state.eid, 'compute');
-  assert.equal(f.watch.length, 2);
+  assert.equal(f.watch.length, 1, 'Compute shares the single window watch hub with Explain');
   assert.equal(f.calls('GET', '/api/explain/session').filter((call) => call.path.includes('eid=compute')).length, 1);
   assert.equal(route.hidden, false);
   assert.equal(peer.hidden, true);
@@ -244,7 +244,7 @@ test('Compute mounts lazily between Explain and Knowledge, offers only header ar
   f.compute();
   assert.equal(f.role('math-fallback').value, 'x^2');
   assert.equal(f.role('nl-input').value, 'unfinished Compute');
-  assert.equal(f.watch.length, 2);
+  assert.equal(f.watch.length, 1);
 });
 
 test('detached Explainer uses the same lazy Compute tab and keeps the dock control', async (t) => {
@@ -252,8 +252,9 @@ test('detached Explainer uses the same lazy Compute tab and keeps the dock contr
   const panel = doc.register('explainer-panel', 'section', { clientWidth: 390 });
   const { api, calls } = recordingApi({ 'GET /api/compute/status': { ok: true } });
   const win = { ...createFakeTimers(), location: { search: '?win=explain' } };
+  const watches = [];
   const shell = await createDetachedExplainerShell({ document: doc, window: win, api, capabilities: { bundles: ['explainer'] },
-    watchFactory: createFakeEventSource, loadRenderers: false });
+    watchFactory: (path) => { const src = createFakeEventSource(path); watches.push(src); return src; }, loadRenderers: false });
   t.after(() => shell.dispose());
   assert.equal(doc.body.classList.contains('win-explain'), true);
   assert.ok(panel.querySelector('#exdock'));
@@ -262,6 +263,10 @@ test('detached Explainer uses the same lazy Compute tab and keeps the dock contr
   assert.equal(shell.explainer.view.tab, 'compute');
   assert.equal(calls('GET', '/api/compute/status').length, 1);
   assert.equal(panel.querySelector('#exdock').hidden, false);
+  assert.equal(watches.length, 1);
+  await shell.retireWindow();
+  assert.equal(watches[0].closed, true);
+  assert.equal(shell.explainer.view.computeController.state.watchStatus, 'idle');
 });
 
 test('debounced preview ignores stale results; quick verify renders a graph/witness, repairs domain and hands off only a draft', async (t) => {
@@ -625,4 +630,117 @@ test('conversation-first composer hides keypad by default on mobile, edits inlin
     text: '为什么 $x > 0$ 就成立？', ts: 99 } });
   const cell = f.panel.querySelector('[data-compute-cell="m1"]');
   assert.ok(cell.querySelector('.cp-cell-inline-math .katex'));
+});
+
+test('visibility uses the native Window receiver and retirement restarts one shared watch', async (t) => {
+  const marker = Symbol('Window receiver');
+  function validReceiver(receiver) {
+    assert.equal(receiver?.[marker], true, 'native Window methods cannot use an extracted receiver');
+    return f.timers;
+  }
+  const f = fixture(t, {}, 390, {
+    [marker]: true,
+    setTimeout(fn, ms) { return validReceiver(this).setTimeout(fn, ms); },
+    clearTimeout(id) { validReceiver(this).clearTimeout(id); },
+    requestAnimationFrame(fn) { return this.setTimeout(fn, 16); },
+    cancelAnimationFrame(id) { this.clearTimeout(id); },
+  });
+  await f.explainer.setVisible(true);
+  f.compute();
+  await tick();
+  const [old] = f.watch;
+  old.emit('open');
+  old.readyState = 0;
+  old.emit('error');
+  f.explainer.setVisible(false, { suspend: true });
+  assert.equal(old.closed, true);
+  assert.equal(f.explainer.view.computeController.state.watchStatus, 'idle');
+  await f.explainer.setVisible(true);
+  assert.equal(f.watch.length, 2, 'both controllers rejoin the same replacement watch');
+  emit(f.watch[1], 'explain_live_delta', { eid: 'compute', turn_id: 'resumed', blocks: [{ type: 'text', text: 'back' }] });
+  assert.equal(f.explainer.view.computeController.state.liveTurnId, 'resumed');
+});
+
+test('Compute send gate updates on runtime frames without replacing focused composer or swallowing IME', async (t) => {
+  const f = fixture(t, { 'POST /api/explain/ask': { ok: true } });
+  await f.explainer.setVisible(true);
+  f.compute();
+  await tick();
+  const [src] = f.watch;
+  const prose = f.set('nl-input', 'read the formula');
+  const send = f.find('action', 'compute-send');
+  prose.focus();
+  f.act('compute-route-menu');
+  const menu = f.panel.querySelector('.ex-route-menu');
+  emit(src, 'explain_runtime_status', { eid: 'compute', status: { busy: true } });
+  assert.equal(send.disabled, true);
+  prose.dispatch('keydown', { key: 'Enter' });
+  assert.equal(f.calls('POST', '/api/explain/ask').length, 0);
+  emit(src, 'explain_runtime_status', { eid: 'compute', status: { busy: false } });
+  assert.equal(send.disabled, false);
+  assert.equal(f.panel.querySelector('.ex-route-menu'), menu);
+  assert.equal(f.doc.activeElement, prose);
+  const ime = prose.dispatch('keydown', { key: 'Enter', isComposing: true });
+  const safariIme = prose.dispatch('keydown', { key: 'Enter', keyCode: 229 });
+  assert.equal(ime.defaultPrevented, false);
+  assert.equal(safariIme.defaultPrevented, false);
+  assert.equal(f.calls('POST', '/api/explain/ask').length, 0);
+  prose.dispatch('keydown', { key: 'Enter' });
+  assert.equal(f.calls('POST', '/api/explain/ask').length, 1);
+  assert.equal(f.calls('POST', '/api/explain/ask')[0].body.question, 'read the formula');
+});
+
+test('Compute history context and failed deletion mutate only on a positive acknowledgment', async (t) => {
+  let accepted = false;
+  const f = fixture(t, {
+    'GET /api/explain/session': ({ url }) => jsonResponse({ events: url.searchParams.get('eid') === 'compute' ? [
+      { id: 'a:u', turn_id: 'a', role: 'user', text: 'question', ts: 1 },
+      { id: 'a:a', turn_id: 'a', role: 'assistant', text: 'answer', ts: 2, context_excludable: true, status: 'failed' },
+    ] : [] }),
+    'POST /api/explain/event/context': () => jsonResponse({ ok: accepted, eid: 'compute', context_turn_id: 'a', event_ids: ['a:u', 'a:a'], excluded: true }),
+    'POST /api/explain/event/delete': () => jsonResponse({ ok: accepted, eid: 'compute', event_ids: ['a:u', 'a:a'] }),
+  });
+  f.compute();
+  await tick();
+  const cell = f.find('compute-cell', 'a');
+  const deleteFold = cell.querySelector('details.cp-delete-check');
+  assert.ok(deleteFold);
+  f.act('compute-turn-context', cell);
+  f.act('compute-turn-delete', deleteFold);
+  await tick();
+  assert.equal(f.find('compute-cell', 'a'), cell);
+  assert.equal(cell.querySelector('details.cp-excluded'), null);
+  assert.equal(cell.querySelector('details.cp-delete-check'), deleteFold);
+  accepted = true;
+  f.act('compute-turn-context', cell);
+  await tick();
+  assert.equal(f.find('compute-cell', 'a'), cell);
+  assert.ok(cell.querySelector('details.cp-excluded'));
+  f.act('compute-turn-delete', cell);
+  await tick();
+  assert.equal(f.find('compute-cell', 'a'), null);
+  assert.deepEqual(f.calls('POST', '/api/explain/event/context')[0].body, { eid: 'compute', event_id: 'a:a', excluded: true });
+  assert.deepEqual(f.calls('POST', '/api/explain/event/delete')[0].body, { eid: 'compute', event_id: 'a:a' });
+});
+
+test('Wave 4A1: Compute live delta RAF patches only the live turn without rebuilding history cells', async (t) => {
+  const f = fixture(t);
+  await f.explainer.setVisible(true);
+  f.compute();
+  await tick();
+  const [src] = f.watch;
+  assert.equal(f.watch.length, 1, 'single shared watch connection for Explain + Compute');
+  src.emit('open');
+  emit(src, 'explain_update', { eid: 'compute', new_event: { id: 'h1:u', turn_id: 'h1', role: 'user', text: 'first question', ts: 1 } });
+  emit(src, 'explain_update', { eid: 'compute', new_event: { id: 'h1:a', turn_id: 'h1', role: 'assistant', text: 'first answer', ts: 2 } });
+  emit(src, 'explain_update', { eid: 'compute', new_event: { id: 'h2:u', turn_id: 'h2', role: 'user', text: 'live question', ts: 3 } });
+  const histCell = f.panel.querySelector('[data-compute-cell="h1"]');
+  const histOutNode = histCell.querySelector('.cp-cell-output');
+  emit(src, 'explain_live_delta', { eid: 'compute', turn_id: 'h2', blocks: [{ type: 'text', text: 'streaming token 1' }] });
+  f.timers.advance(16);
+  emit(src, 'explain_live_delta', { eid: 'compute', turn_id: 'h2', blocks: [{ type: 'text', text: 'streaming token 1 + 2' }] });
+  f.timers.advance(16);
+  assert.equal(f.panel.querySelector('[data-compute-cell="h1"]'), histCell);
+  assert.equal(f.panel.querySelector('[data-compute-cell="h1"] .cp-cell-output'), histOutNode);
+  assert.match(f.panel.querySelector('[data-compute-cell="h2"]').textContent, /streaming token 1 \+ 2/);
 });

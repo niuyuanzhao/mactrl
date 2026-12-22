@@ -14,6 +14,7 @@ from mpcore.credentials import SecretRef
 from mpworkspace.proxy.admin_session import AISTUDIO_ADMIN, GEMINI_WEB_ADMIN, WebAdminProfile
 
 CPA_ADMIN_PREFIX = "/v0/management"
+CPA_V8_ADMIN_PREFIX = "/v8/management"
 BIFROST_ADMIN_PREFIX = "/api"
 BIFROST_TOKEN_HEADER = "X-Bifrost-Setup-Token"
 PROXY_LOG_ENV = "WORKSPACE_PROXY_LOG"
@@ -214,14 +215,15 @@ def injection_rules(spec: SubPortProxySpec, settings: SubPortSettings) -> tuple[
             value_prefix=spec.header_inject_prefix,
         ))
     if spec.name == "cpa" and settings.cpa_management_key is not None:
-        rules.append(HeaderInjection(
-            header="Authorization",
-            secret_ref=settings.cpa_management_key,
-            value_prefix="Bearer ",
-            path_prefix=CPA_ADMIN_PREFIX,
-            strip_client="on_inject",
-            websocket="never",
-        ))
+        for prefix in (CPA_ADMIN_PREFIX, CPA_V8_ADMIN_PREFIX):
+            rules.append(HeaderInjection(
+                header="Authorization",
+                secret_ref=settings.cpa_management_key,
+                value_prefix="Bearer ",
+                path_prefix=prefix,
+                strip_client="on_inject",
+                websocket="never",
+            ))
     if spec.name == "bifrost":
         rules.append(HeaderInjection(
             header=BIFROST_TOKEN_HEADER,

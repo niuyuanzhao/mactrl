@@ -2,17 +2,24 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from copy import deepcopy
+from dataclasses import dataclass
+from importlib import metadata, resources
 import json
 import os
 from pathlib import Path
 import re
 import shutil
 import stat
-from typing import Any
+import tomllib
+from types import SimpleNamespace
+from typing import Any, Literal
+
+import yaml
 
 from mpcore.fs import _lock_path_for as _fs_lock_path_for, file_lock, write_file_locked
-from mpcore.paths import cache_dir as default_cache_dir, state_dir as default_state_dir
+from mpcore.paths import brew_prefix, cache_dir as default_cache_dir, state_dir as default_state_dir
 from mpcore.process import ProcessResult, run_argv
 
 SCHEMA_VERSION = 1
@@ -24,16 +31,24 @@ _GITHUB_SOURCE_RE = re.compile(
 
 __all__ = [
     "CLAUDE_MCP_OWNERSHIP_FILENAME",
+    "LoadedServiceProfile",
     "SCHEMA_VERSION",
+    "SourceObservation",
+    "SourceRoots",
     "build_wrapper_manifest",
     "claude_mcp_lock_path",
     "claude_mcp_ownership_path",
     "claude_settings_lock_path",
     "claude_user_config_path",
     "expand_templates",
+    "iter_source_candidates",
+    "load_packaged_plugin_yaml",
+    "load_service_profile_bundle",
     "load_service_profile_yaml",
+    "observe_plugin_source",
     "phase_result_dict",
     "preserve_or_tighten_mode",
+    "project_wrapper_manifest",
     "resolve_managed_command",
     "sync_claude_mcp_entry",
     "write_claude_json_locked",
@@ -108,6 +123,110 @@ def build_wrapper_manifest(
         for key, value in extra.items():
             manifest[str(key)] = value
     return manifest
+
+
+_WRAPPER_REQUIRES = ("brew_formulae", "brew_casks", "python", "python_overrides", "python_checks", "npm", "cargo")
+_WRAPPER_INVENTORY = ("name", "argv", "when_installed")
+_WRAPPER_COMPLETION = ("completion", "completion_argv", "subcommand_completion_argv")
+_WRAPPER_CLI = (*_WRAPPER_INVENTORY, "entrypoint", "usage", "aliases", "description", *_WRAPPER_COMPLETION)
+_WRAPPER_PHASE = ("name", "entrypoint", "kind", "title", "description", "argv", "when_installed",
+                  "after", "before", "dry_run_args", "json_args", "env", "optional")
+_WRAPPER_COMMAND = ("argv", "when_installed", "description", "env", *_WRAPPER_COMPLETION)
+_WRAPPER_MCP = ("type", "command", "args", "env", "purpose")
+_WRAPPER_FRAGMENT = ("owner", "title", "hooks", "markers", "permissions", "labels", "why", "risk_off", "confirm_off")
+_WRAPPER_LAUNCH = ("label", "service_suffix", "domain", "program_arguments", "module", "run_at_load",
+                   "start_interval", "throttle_interval", "keep_alive", "staged_files", "control_port")
+_WRAPPER_EXTRAS = frozenset(("name", "package", "description", "binary", "module", "cli_commands", "phases",
+                            "commands", "command_aliases", "requires", "launch_agents", "launch_daemons", "endpoints"))
+
+
+def _wrapper_fields(row: Mapping[str, Any], fields: Sequence[str]) -> dict[str, Any]:
+    result = {key: deepcopy(row[key]) for key in fields if key in row}
+    if "env" in result:
+        env = result["env"]
+        # Standalone manifests advertise references, never resolved environment values.
+        result["env"] = {k: v for k, v in env.items() if isinstance(k, str) and isinstance(v, str)
+                         and _DEFAULT_TEMPLATE_RE.fullmatch(v)} if isinstance(env, Mapping) else {}
+    return result
+
+
+def project_wrapper_manifest(
+    v2_doc: Mapping[str, Any], *, view: str | None = None, extras: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Project public v2 declarations into v1, without expanding templates or probing.
+
+    A view selects matching command, phase, and inventory names (``view`` or ``view-*``).
+    Extras may supply legacy identity/CLI metadata, per-name field patches,
+    command aliases, legacy requirements, and standalone launch/endpoints facts.
+    """
+    if v2_doc.get("schema_version") != 2:
+        raise ValueError("Wrapper projection requires a schema_version 2 manifest.")
+    compat = {} if extras is None else extras
+    if compat.keys() - _WRAPPER_EXTRAS:
+        raise ValueError("Unsupported standalone wrapper compatibility field.")
+    cli = v2_doc.get("cli") or {}
+
+    def matches(name: str) -> bool:
+        return view is None or name == view or name.startswith(view + "-")
+
+    def row(kind: str, name: str, item: Mapping[str, Any], fields: tuple[str, ...]) -> dict[str, Any]:
+        patch = (compat.get(kind) or {}).get(name, {})
+        if patch.keys() - (set(fields) - {"name"}):
+            raise ValueError("Unsupported standalone wrapper compatibility row field.")
+        return _wrapper_fields({**item, **patch}, fields)
+
+    all_cli = cli.get("commands") or ()
+    cli_commands = [row("cli_commands", item["name"], item, _WRAPPER_CLI)
+                    for item in all_cli if matches(item["name"])]
+    phases = [row("phases", item["name"], item, _WRAPPER_PHASE)
+              for item in v2_doc.get("phases") or () if matches(item["name"])]
+    commands = {name: row("commands", name, item, _WRAPPER_COMMAND)
+                for name, item in (v2_doc.get("commands") or {}).items() if matches(name)}
+    inventory = [_wrapper_fields(item, _WRAPPER_INVENTORY) for item in v2_doc.get("inventory") or ()
+                 if matches(item["name"])]
+    if view is not None and not (cli_commands or phases or commands or inventory):
+        raise ValueError("Unknown standalone wrapper view.")
+    for alias, target in (compat.get("command_aliases") or {}).items():
+        if alias in commands or target not in commands:
+            raise ValueError("Invalid standalone wrapper command alias.")
+        commands[alias] = deepcopy(commands[target])
+
+    selected_cli = cli_commands[0] if view is not None and cli_commands else {}
+    binary = cli.get("binary", "")
+    module = cli.get("module", "")
+    view_module = selected_cli.get("entrypoint", "").partition(":")[0]
+    if view_module and view_module != module:
+        binary = (commands.get(selected_cli["name"], {}).get("argv") or [binary])[0]
+        module = view_module
+    fragment = v2_doc.get("claude_settings_fragment")
+    public: dict[str, Any] = {}
+    servers = v2_doc.get("mcp_servers")
+    if servers:
+        public["mcp_servers"] = {name: _wrapper_fields(item, _WRAPPER_MCP) for name, item in servers.items()}
+    for section in ("launch_agents", "launch_daemons"):
+        if section in compat:
+            public[section] = [_wrapper_fields(item, _WRAPPER_LAUNCH) for item in compat[section]]
+    if "endpoints" in compat:
+        public["endpoints"] = list(compat["endpoints"])
+    return build_wrapper_manifest(
+        name=compat.get("name", v2_doc["name"]), package=compat.get("package", v2_doc["package"]),
+        description=compat.get("description", v2_doc.get("description", "")),
+        binary=compat.get("binary", binary), module=compat.get("module", module), cli_commands=cli_commands,
+        phases=phases, wrapper_commands=commands or None, inventory=inventory,
+        requires=_wrapper_fields({**(v2_doc.get("requires") or {}), **(compat.get("requires") or {})}, _WRAPPER_REQUIRES),
+        claude_fragment=_wrapper_fields(fragment, _WRAPPER_FRAGMENT) if fragment else None,
+        extra=public,
+    )
+
+
+def load_packaged_plugin_yaml(package: str, resource: str = "mactrl-plugin.yaml") -> dict[str, Any]:
+    """Read an unexpanded v2 manifest from an installed package's resources."""
+    if Path(resource).name != resource or resource in ("", ".", ".."):
+        raise ValueError("Plugin resource must be a package-local file name.")
+    data = yaml.safe_load(resources.files(package).joinpath(resource).read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or data.get("schema_version") != 2:
+        raise ValueError("Packaged plugin resource must be a schema_version 2 mapping.")
+    return data
 
 
 def phase_result_dict(
@@ -399,13 +518,6 @@ def sync_claude_mcp_entry(
         return "failed", [f"cannot update {reg_path}: {exc}"]
 
 
-def _default_brew_prefix(env: Mapping[str, str]) -> str:
-    configured = (env.get("MACTRL_BREW_PREFIX") or env.get("HOMEBREW_PREFIX") or "").strip()
-    if configured:
-        return configured
-    return "/opt/homebrew" if Path("/opt/homebrew").is_dir() else "/usr/local"
-
-
 def _expand_home_str(value: str, home: Path) -> str:
     if value == "~":
         return str(home)
@@ -414,161 +526,305 @@ def _expand_home_str(value: str, home: Path) -> str:
     return value
 
 
-def _discover_anchor_executable(
-    doc: Mapping[str, Any],
-    *,
-    profile_dir: Path,
-    base_vars: Mapping[str, str],
-    home: Path,
-) -> str:
-    """Resolve the TCC anchor executable from profile `host` or `<machine.host_dir>/host.yaml`."""
-    import yaml
+def _service_host_context(
+    doc: Mapping[str, Any], *, profile_dir: Path, variables: Mapping[str, str], home: Path, strict: bool,
+) -> tuple[SimpleNamespace, SimpleNamespace, str]:
+    default_exe = home / "Applications/Workspace Host.app/Contents/MacOS/workspace-host"
+    machine_raw = doc.get("machine")
+    machine = expand_templates(machine_raw, variables) if isinstance(machine_raw, Mapping) else {}
+    raw_host_dir = str(machine.get("host_dir") or "").strip()
+    host_dir = (profile_dir / _expand_home_str(raw_host_dir, home)).resolve() if raw_host_dir else None
+    machine["host_dir"] = str(host_dir) if host_dir is not None else None
 
-    default_exe = str(home / "Applications" / "Workspace Host.app" / "Contents" / "MacOS" / "workspace-host")
-    host_doc: Mapping[str, Any] | None = doc.get("host") if isinstance(doc.get("host"), Mapping) else None
-    host_dir_path: Path | None = None
-    if host_doc is None:
-        machine = doc.get("machine") if isinstance(doc.get("machine"), Mapping) else None
-        raw_host_dir = str((machine or {}).get("host_dir") or "").strip()
-        if raw_host_dir:
-            expanded = _expand_home_str(expand_templates(raw_host_dir, base_vars), home)
-            candidate = Path(expanded)
-            if not candidate.is_absolute():
-                candidate = (profile_dir / candidate).resolve()
-            host_dir_path = candidate
-            host_yaml = candidate / "host.yaml"
-            if host_yaml.is_file():
+    raw_host = doc.get("host")
+    host_base = None
+    if not isinstance(raw_host, Mapping) and host_dir is not None:
+        try:
+            raw_host = yaml.safe_load((host_dir / "host.yaml").read_text(encoding="utf-8"))
+            host_base = host_dir
+        except FileNotFoundError:
+            raw_host = None
+        except (OSError, ValueError, yaml.YAMLError):
+            if strict:
+                raise
+            raw_host = None
+    host_vars = {**variables, **({"host_dir": str(host_base)} if host_base is not None else {})}
+    fields = expand_templates(raw_host, host_vars) if isinstance(raw_host, Mapping) else {}
+    raw_anchor, raw_labels = fields.get("anchor"), fields.get("labels")
+    anchor = dict(raw_anchor) if isinstance(raw_anchor, Mapping) else {}
+    app = str(anchor.get("app_path") or "").strip()
+    exe = str(anchor.get("executable") or "").strip()
+    executable = Path(_expand_home_str(exe, home)) if exe else None
+    if executable is None and app:
+        exe_name = str(anchor.get("executable_name") or "workspace-host").strip() or "workspace-host"
+        executable = Path(_expand_home_str(app, home)) / "Contents" / "MacOS" / exe_name
+    if executable is not None and host_base is not None and not executable.is_absolute():
+        executable = (host_base / executable).resolve()
+    anchor["executable"] = executable or default_exe
+    fields["anchor"] = SimpleNamespace(**anchor)
+    fields["labels"] = SimpleNamespace(**raw_labels) if isinstance(raw_labels, Mapping) else None
+    fields.setdefault("codeserver_settings", None)
+    return SimpleNamespace(**machine), SimpleNamespace(**fields), str(anchor["executable"])
+
+
+def iter_source_candidates(
+    *, env: Mapping[str, str] | None = None, profile_source: Path | str | None = None,
+    profile_dir: Path | None = None, cache_dirs: Sequence[Path | str] = (), home: Path | None = None,
+    fallbacks: Sequence[Path | str] | None = None, include_default_cache: bool = True,
+    accept: Callable[[Path], bool] | None = None,
+) -> Iterator[Path]:
+    """Yield unique accepted directories: env, profile, ordered caches, then fallbacks.
+
+    Each cache contributes ``plugins/`` before ``source/``, newest names first.
+    Default caches and the editable checkout may be opted out of independently.
+    """
+    source = os.environ if env is None else env
+    resolved_home = home if home is not None else Path(source.get("HOME") or Path.home())
+
+    def as_path(raw: Path | str) -> Path:
+        return Path(_expand_home_str(str(raw).strip(), resolved_home)).expanduser()
+
+    def candidates() -> Iterator[Path]:
+        raw_env = (source.get("MACTRL_SOURCE_DIR") or "").strip()
+        if raw_env:
+            yield as_path(raw_env)
+        if profile_source is not None and str(profile_source).strip():
+            candidate = as_path(profile_source)
+            yield profile_dir / candidate if profile_dir is not None else candidate
+        bases = [as_path(p) for p in cache_dirs if str(p).strip()]
+        if include_default_cache:
+            bases.append(default_cache_dir(env=source, home=resolved_home))
+            if home is not None:
+                bases.append(default_cache_dir(env={}, home=resolved_home))
+        for base in dict.fromkeys(bases):
+            for subdir in ("plugins", "source"):
                 try:
-                    loaded = yaml.safe_load(host_yaml.read_text(encoding="utf-8"))
-                    if isinstance(loaded, Mapping):
-                        host_doc = loaded
-                except (OSError, ValueError):
-                    host_doc = None
-    if not isinstance(host_doc, Mapping):
-        return default_exe
-    anchor_doc = host_doc.get("anchor")
-    if not isinstance(anchor_doc, Mapping):
-        return default_exe
-    app_raw = str(anchor_doc.get("app_path") or "").strip()
-    exe_name = str(anchor_doc.get("executable_name") or "workspace-host").strip() or "workspace-host"
-    if not app_raw:
-        return default_exe
-    host_vars = {**base_vars, **({"host_dir": str(host_dir_path)} if host_dir_path is not None else {})}
-    app_expanded = _expand_home_str(expand_templates(app_raw, host_vars), home)
-    app_path = Path(app_expanded)
-    if not app_path.is_absolute() and host_dir_path is not None:
-        app_path = (host_dir_path / app_path).resolve()
-    return str(app_path / "Contents" / "MacOS" / exe_name)
+                    yield from sorted((base / subdir).iterdir(), key=lambda p: p.name, reverse=True)
+                except OSError:
+                    continue
+        if fallbacks is None:
+            parents = Path(__file__).resolve().parents
+            if len(parents) > 4 and (parents[4] / "packages").is_dir():
+                yield parents[4]
+        else:
+            yield from (as_path(p) for p in fallbacks)
+
+    seen: set[Path] = set()
+    for candidate in candidates():
+        try:
+            resolved = candidate.resolve()
+            if resolved in seen or not resolved.is_dir():
+                continue
+            seen.add(resolved)
+            if accept is None or accept(resolved):
+                yield resolved
+        except (OSError, RuntimeError):
+            continue
 
 
 def _discover_monorepo_source_dir(
-    doc: Mapping[str, Any],
-    *,
-    profile_dir: Path,
-    cache_dir_path: Path,
-    env: Mapping[str, str],
-    home: Path,
+    doc: Mapping[str, Any], *, profile_dir: Path, cache_dir_path: Path, env: Mapping[str, str], home: Path,
 ) -> Path | None:
-    """Discover the MaCtrl monorepo checkout containing `packages/core/pyproject.toml`."""
-    raw_env = (env.get("MACTRL_SOURCE_DIR") or "").strip()
-    if raw_env:
-        cand = Path(_expand_home_str(raw_env, home)).expanduser().resolve()
-        if cand.is_dir():
-            return cand
-    raw_profile = str(doc.get("source_dir") or "").strip()
-    if raw_profile:
-        cand = Path(_expand_home_str(raw_profile, home)).expanduser()
-        if not cand.is_absolute():
-            cand = (profile_dir / cand).resolve()
-        else:
-            cand = cand.resolve()
-        if cand.is_dir():
-            return cand
-    for subdir in ("plugins", "source"):
-        root = cache_dir_path / subdir
-        if not root.is_dir():
-            continue
-        try:
-            for entry in sorted(root.iterdir(), key=lambda p: p.name, reverse=True):
-                if entry.is_dir() and (entry / "packages" / "core" / "pyproject.toml").is_file():
-                    return entry.resolve()
-        except OSError:
-            continue
-    # Fallback to the live monorepo checkout hosting mpcore when running from editable/source layout.
+    # The legacy service-profile loader accepts explicitly configured roots even without core assets.
+    explicit = next(iter_source_candidates(env=env, profile_source=doc.get("source_dir"), profile_dir=profile_dir,
+                                           home=home, fallbacks=(), include_default_cache=False), None)
+    if explicit is not None:
+        return explicit
+    return next(iter_source_candidates(env={}, cache_dirs=(cache_dir_path,), home=home, include_default_cache=False,
+                                       accept=lambda p: (p / "packages/core/pyproject.toml").is_file()), None)
+
+
+@dataclass(frozen=True)
+class SourceRoots:
+    """Local path bases, module gates, and explicitly declared packaged fallbacks."""
+
+    profile_dir: Path
+    cache_dir: Path
+    source_dir: Path | None = None
+    home: Path | None = None
+    enabled_modules: frozenset[str] | None = None
+    packaged_sources: Mapping[str, str] | None = None
+
+
+@dataclass(frozen=True)
+class SourceObservation:
+    """Local source status and reusable manifest or distribution identity evidence."""
+
+    status: Literal["ready", "uncached", "disabled", "invalid"]
+    name: str = ""
+    manifest: dict[str, Any] | None = None
+    manifest_path: Path | None = None
+    plugin_dir: Path | None = None
+    checkout: Path | None = None
+    distribution: str | None = None
+    uri: str | None = None
+    error: str | None = None
+
+
+_MANIFEST_FILES = ("mactrl-plugin.yaml", "mactrl-plugin.yml", "mactrl-plugin.json")
+_DIST_NAME = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?")
+
+
+def _distribution_key(name: str) -> str:
+    # PyPA distribution-name normalization (also used by importlib.metadata).
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _pypi_distribution(requirement: str) -> str:
     try:
-        dev_root = Path(__file__).resolve().parents[4]
-        if (dev_root / "packages" / "core" / "pyproject.toml").is_file():
-            return dev_root
-    except IndexError:
-        pass
-    return None
+        from packaging.requirements import Requirement
+    except ImportError:
+        # Minimal core installs can observe a plain distribution name without packaging.
+        if not _DIST_NAME.fullmatch(requirement):
+            raise ValueError("Requirement parser unavailable.") from None
+        return _distribution_key(requirement)
+    return _distribution_key(Requirement(requirement).name)
 
 
-def _locate_plugin_manifest_file(
-    entry: Mapping[str, Any],
-    *,
-    profile_dir: Path,
-    cache_dir_path: Path,
-    source_dir: Path | None,
-    home: Path,
-) -> Path | None:
-    """Locate `mactrl-plugin.yaml` for one profile `plugins:` entry."""
-    manifest_raw = entry.get("manifest")
-    if isinstance(manifest_raw, str) and manifest_raw.strip():
-        cand = Path(_expand_home_str(manifest_raw.strip(), home)).expanduser()
-        if not cand.is_absolute():
-            cand = (profile_dir / cand).resolve()
-        if cand.is_file():
-            return cand
+def _read_source_manifest(path: Path) -> dict[str, Any]:
+    text = path.read_text(encoding="utf-8")
+    suffix = path.suffix.lower()
+    if suffix not in (".json", ".yaml", ".yml"):
+        raise ValueError("Unsupported plugin manifest format.")
+    doc = json.loads(text) if suffix == ".json" else yaml.safe_load(text)
+    if not isinstance(doc, dict):
+        raise ValueError("Plugin manifest must be a mapping.")
+    return doc
 
-    source = str(entry.get("source") or "").strip()
-    if source.startswith("path:"):
-        raw_dir = source[5:].strip()
-        cand_dir = Path(_expand_home_str(raw_dir, home)).expanduser()
-        if not cand_dir.is_absolute():
-            cand_dir = (profile_dir / cand_dir).resolve()
-        cand = cand_dir / "mactrl-plugin.yaml"
-        if cand.is_file():
-            return cand
-    elif source.startswith("github:"):
-        match = _GITHUB_SOURCE_RE.fullmatch(source)
-        if match is not None:
-            owner, repo, _ref, subdir = match.groups()
-            checkout = cache_dir_path / "plugins" / f"{owner}__{repo}"
+
+def _locate_plugin_manifest_file(directory: Path) -> Path | None:
+    return next((directory / name for name in _MANIFEST_FILES if (directory / name).is_file()), None)
+
+
+def observe_plugin_source(
+    declaration: Mapping[str, Any], roots: SourceRoots, purpose: Literal["load", "identity"] = "load", *,
+    manifest_loader: Callable[[Path], dict[str, Any]] | None = None,
+) -> SourceObservation:
+    """Observe local source metadata without installing, importing plugins, or running probes.
+
+    Disabled loads perform no I/O; identity lookups can inspect them but return
+    redacted invalid observations. A caller can supply its own ABI-aware loader.
+    """
+    if purpose not in ("load", "identity"):
+        raise ValueError("Unknown plugin source observation purpose.")
+    name = str(declaration.get("name") or "").strip()
+    source = str(declaration.get("source") or "").strip()
+    manifest = str(declaration.get("manifest") or "").strip()
+    module = declaration.get("module")
+    inactive = (declaration.get("enabled", True) is False or
+                (module is not None and roots.enabled_modules is not None and str(module) not in roots.enabled_modules))
+    if inactive and purpose == "load":
+        return SourceObservation("disabled", name)
+    home = roots.home if roots.home is not None else Path.home()
+    loader = _read_source_manifest if manifest_loader is None else manifest_loader
+
+    def local(raw: str) -> Path:
+        candidate = Path(_expand_home_str(raw, home)).expanduser()
+        return (roots.profile_dir / candidate).resolve()
+
+    def from_manifest(path: Path, *, checkout: Path | None = None,
+                      dist: str | None = None) -> SourceObservation:
+        data = loader(path)
+        identity = str(data.get("name") or "").strip()
+        if not identity or data.get("schema_version") not in (1, 2):
+            raise ValueError("Invalid plugin manifest identity or schema version.")
+        return SourceObservation("ready", identity, data, path, path.parent, checkout,
+                                 dist or data.get("distribution"), None if dist else path.parent.as_uri())
+
+    def from_directory(directory: Path, *, checkout: Path | None = None) -> SourceObservation | None:
+        path = _locate_plugin_manifest_file(directory)
+        if path is not None:
+            return from_manifest(path, checkout=checkout)
+        pyproject = directory / "pyproject.toml"
+        if not pyproject.is_file():
+            return None
+        data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+        project = data.get("project") or {}
+        dist = project.get("name") if isinstance(project, Mapping) else None
+        if not isinstance(dist, str) or not _DIST_NAME.fullmatch(dist):
+            dist = directory.name
+        return SourceObservation("ready", dist, {"schema_version": 1, "name": dist, "distribution": dist},
+                                 plugin_dir=directory, checkout=checkout, distribution=dist, uri=directory.as_uri())
+
+    def from_package() -> SourceObservation | None:
+        package = (roots.packaged_sources or {}).get(name)
+        if package is None:
+            return None
+        try:
+            doc = load_packaged_plugin_yaml(package)
+        except (ModuleNotFoundError, FileNotFoundError):
+            return None
+        if doc.get("name") != name:
+            raise ValueError("Packaged plugin identity differs from declaration.")
+        return SourceObservation("ready", name, doc)
+
+    def from_monorepo() -> SourceObservation | None:
+        if not name or roots.source_dir is None:
+            return None
+        if not _DIST_NAME.fullmatch(name):
+            raise ValueError("Invalid plugin name.")
+        packages = roots.source_dir.resolve() / "packages"
+        for directory in (packages / name, packages / "integrations" / name):
+            found = from_directory(directory)
+            if found is not None:
+                return found
+        for directory in sorted(set(packages.glob("*")) | set((packages / "integrations").glob("*"))):
+            try:
+                found = from_directory(directory)
+            except (OSError, ValueError, yaml.YAMLError):
+                continue  # An unrelated package cannot invalidate the requested source.
+            if found is not None and (found.name == name or (found.distribution and
+                    _distribution_key(found.distribution) == _distribution_key(name))):
+                return found
+        return None
+
+    try:
+        if any(char in source or char in manifest for char in ("\0", "\n", "\r")):
+            raise ValueError("Invalid plugin source characters.")
+        if manifest:
+            return from_manifest(local(manifest))
+        if source.startswith("github:"):
+            match = _GITHUB_SOURCE_RE.fullmatch(source)
+            if match is None or ".." in source:
+                raise ValueError("Invalid GitHub plugin source.")
+            owner, repo, ref, subdir = match.groups()
+            if subdir and (subdir.strip("/") != subdir or "//" in subdir or "." in subdir.split("/")):
+                raise ValueError("Invalid GitHub plugin subdirectory.")
+            checkout = roots.cache_dir.resolve() / "plugins" / f"{owner}__{repo}"
+            if subdir and roots.source_dir is not None:
+                found = from_directory((roots.source_dir / subdir).resolve())
+                if found is not None:
+                    return found
+            found = from_directory((checkout / (subdir or "")).resolve(), checkout=checkout)
+            uri = f"git+https://github.com/{owner}/{repo}.git@{ref or 'main'}"
             if subdir:
-                if source_dir is not None:
-                    cand = (source_dir / subdir / "mactrl-plugin.yaml").resolve()
-                    if cand.is_file():
-                        return cand
-                cand = (checkout / subdir / "mactrl-plugin.yaml").resolve()
-                if cand.is_file():
-                    return cand
-            else:
-                cand = (checkout / "mactrl-plugin.yaml").resolve()
-                if cand.is_file():
-                    return cand
-    elif source:
-        direct = Path(_expand_home_str(source, home)).expanduser()
-        if not direct.is_absolute():
-            direct = (profile_dir / direct).resolve()
-        cand = direct / "mactrl-plugin.yaml" if direct.is_dir() else direct
-        if cand.is_file():
-            return cand
-
-    name = str(entry.get("name") or "").strip()
-    if name and source_dir is not None:
-        import yaml
-
-        packages_root = source_dir / "packages"
-        if packages_root.is_dir():
-            for mf in sorted(packages_root.rglob("mactrl-plugin.yaml")):
-                try:
-                    data = yaml.safe_load(mf.read_text(encoding="utf-8"))
-                except (OSError, ValueError):
-                    continue
-                if isinstance(data, Mapping) and str(data.get("name") or "").strip() == name:
-                    return mf
-    return None
+                uri += f"#subdirectory={subdir}"
+            return (found or from_monorepo() or from_package() or
+                    SourceObservation("uncached", name or (Path(subdir).name if subdir else repo), uri=uri))
+        if source.startswith("pypi:"):
+            dist_name = _pypi_distribution(source[5:].strip())
+            try:
+                dist = metadata.distribution(dist_name)
+            except metadata.PackageNotFoundError:
+                dist = None
+            if dist is not None:
+                for entry in dist.files or ():
+                    if entry.name in _MANIFEST_FILES:
+                        path = Path(dist.locate_file(entry)).resolve()
+                        if path.is_file():
+                            return from_manifest(path, dist=dist_name)
+            return from_package() or SourceObservation("uncached", name or dist_name, distribution=dist_name)
+        if source:
+            raw = source[5:].strip() if source.startswith("path:") else source
+            if not raw:
+                raise ValueError("Empty plugin source path.")
+            path = local(raw)
+            found = from_directory(path) if source.startswith("path:") or path.is_dir() else (
+                from_manifest(path) if path.is_file() else None)
+            return found or from_package() or SourceObservation("invalid", name or path.name, error="missing_local_source")
+        return from_monorepo() or from_package() or SourceObservation("uncached", name)
+    except (OSError, ValueError, RuntimeError, yaml.YAMLError, ImportError):
+        return SourceObservation("invalid", name, error="invalid_source")
 
 
 def _build_service_spec_from_raw(
@@ -601,168 +857,166 @@ def _build_service_spec_from_raw(
         return None
 
 
-def load_service_profile_yaml(
-    profile_path: Path | str | None = None,
-    *,
-    env: Mapping[str, str] | None = None,
-) -> Any | None:
-    """Load and template-expand service declarations from a v1 or v2 profile YAML without importing mpcli."""
-    from types import SimpleNamespace
-    import yaml
+@dataclass(frozen=True)
+class LoadedServiceProfile:
+    """Single-pass service profile with resolved directories, machine/host context, and raw data."""
 
+    raw: dict[str, Any]
+    profile_path: str
+    state_dir: str | None
+    cache_dir: str | None
+    config_dir: str
+    anchor_executable: str
+    source_dir: str | None
+    services: tuple[Any, ...]
+    enabled_modules: tuple[str, ...]
+    service_modules: dict[str, str]
+    service_retired_labels: dict[str, list[str]]
+    plugins_vars: dict[str, dict[str, str]]
+    variables: dict[str, str]
+    machine: SimpleNamespace
+    host: SimpleNamespace
+
+
+def load_service_profile_bundle(
+    profile_path: Path | str | None = None, *, env: Mapping[str, str] | None = None,
+    packaged_sources: Mapping[str, str] | None = None, strict: bool = False,
+    raw: Mapping[str, Any] | None = None,
+) -> LoadedServiceProfile | None:
+    """Expand a YAML/JSON/TOML profile or use its already parsed ``raw`` mapping.
+
+    The selected profile path anchors relative paths even if ``raw`` bypasses
+    reading that file. No selected path or a non-strict missing/non-mapping file
+    returns ``None``. Enabled plugins contribute inline variables without a
+    manifest; services still require a locally ready manifest.
+    """
     source = os.environ if env is None else env
-    raw = profile_path
-    if raw is not None and ("{" in str(raw) and "}" in str(raw)):
-        raw = None
-    if raw is None:
-        raw = source.get("MACTRL_PROFILE") or source.get("MACCTL_PROFILE") or None
-    if not raw:
+    raw_target = None if (profile_path is not None and "{" in str(profile_path) and "}" in str(profile_path)) else profile_path
+    if raw_target is None:
+        raw_target = (source.get("MACTRL_PROFILE") or source.get("MACCTL_PROFILE") or "").strip() or None
+    if not raw_target:
         return None
     home = Path(source.get("HOME") or Path.home())
-    path = Path(_expand_home_str(str(raw), home)).expanduser()
-    if not path.is_file():
-        return None
+    path = Path(_expand_home_str(str(raw_target), home)).expanduser()
     resolved_path = path.resolve()
-    doc = yaml.safe_load(resolved_path.read_text(encoding="utf-8")) or {}
-    if not isinstance(doc, dict):
+    if raw is None:
+        if not resolved_path.is_file():
+            if strict:
+                raise FileNotFoundError(f"Profile file not found: {path}")
+            return None
+        parser = {".json": json.loads, ".toml": tomllib.loads}.get(path.suffix.lower(), yaml.safe_load)
+        raw = parser(resolved_path.read_text(encoding="utf-8"))
+        if raw is None and not strict:
+            raw = {}
+    if not isinstance(raw, Mapping):
+        if strict:
+            raise ValueError(f"Profile must be a mapping: {resolved_path}")
         return None
-
-    home_str = str(home)
+    doc = dict(raw)
     profile_dir = resolved_path.parent
     base_vars = {
-        "home": home_str,
-        "local_bin": str(home / ".local" / "bin"),
-        "python": str(home / ".local" / "bin" / "python3"),
-        "brew_prefix": _default_brew_prefix(source),
-        "profile": str(resolved_path),
-        "profile_dir": str(profile_dir),
-        "config_dir": str(profile_dir),
+        "home": str(home), "local_bin": str(home / ".local" / "bin"), "python": str(home / ".local" / "bin" / "python3"),
+        "brew_prefix": str(brew_prefix(env=source)), "profile": str(resolved_path),
+        "profile_dir": str(profile_dir), "config_dir": str(profile_dir),
     }
     state_raw = str(doc.get("state_dir") or "")
     cache_raw = str(doc.get("cache_dir") or "")
     state_dir = _expand_home_str(expand_templates(state_raw, base_vars), home) if state_raw else ""
     cache_dir = _expand_home_str(expand_templates(cache_raw, base_vars), home) if cache_raw else ""
     cache_dir_path = Path(cache_dir) if cache_dir else default_cache_dir(env=source, home=home)
-    anchor_exe = _discover_anchor_executable(doc, profile_dir=profile_dir, base_vars=base_vars, home=home)
-    source_dir = _discover_monorepo_source_dir(
-        doc,
-        profile_dir=profile_dir,
-        cache_dir_path=cache_dir_path,
-        env=source,
-        home=home,
-    )
-    variables: dict[str, str] = {
-        **base_vars,
-        "state_dir": state_dir,
-        "cache_dir": cache_dir,
-        "anchor": anchor_exe,
-    }
+    source_dir = _discover_monorepo_source_dir(doc, profile_dir=profile_dir, cache_dir_path=cache_dir_path,
+                                               env=source, home=home)
+    variables = {**base_vars, "state_dir": state_dir, "cache_dir": cache_dir}
     if source_dir is not None:
         variables["source_dir"] = str(source_dir)
+    machine, host, anchor_exe = _service_host_context(doc, profile_dir=profile_dir, variables=variables,
+                                                      home=home, strict=strict)
+    variables["anchor"] = anchor_exe
 
-    gui_default_env: dict[str, str] = {}
+    gui_default_env = {"MACTRL_CONFIG_DIR": str(profile_dir)}
     if state_dir:
         gui_default_env["MACTRL_STATE_DIR"] = state_dir
     if cache_dir:
         gui_default_env["MACTRL_CACHE_DIR"] = cache_dir
-    gui_default_env["MACTRL_CONFIG_DIR"] = str(profile_dir)
     if source_dir is not None:
         gui_default_env["MACTRL_SOURCE_DIR"] = str(source_dir)
 
     enabled_modules = [str(m) for m in (doc.get("enabled_modules") or ()) if str(m).strip()]
-    enabled_set = set(enabled_modules)
+    roots = SourceRoots(profile_dir=profile_dir, cache_dir=cache_dir_path, source_dir=source_dir, home=home,
+                        enabled_modules=frozenset(enabled_modules), packaged_sources=packaged_sources)
     by_label: dict[str, Any] = {}
-    label_order: list[str] = []
     service_modules: dict[str, str] = {}
     plugins_vars: dict[str, dict[str, str]] = {}
 
     for plugin_entry in doc.get("plugins") or ():
         if not isinstance(plugin_entry, Mapping):
             continue
-        if plugin_entry.get("enabled", True) is False:
+        observed = observe_plugin_source(plugin_entry, roots, purpose="load")
+        if observed.status == "disabled":
             continue
-        plugin_mod = plugin_entry.get("module")
-        if plugin_mod is not None and str(plugin_mod) not in enabled_set:
-            continue
-        manifest_file = _locate_plugin_manifest_file(
-            plugin_entry,
-            profile_dir=profile_dir,
-            cache_dir_path=cache_dir_path,
-            source_dir=source_dir,
-            home=home,
-        )
-        if manifest_file is None:
-            continue
-        try:
-            manifest_doc = yaml.safe_load(manifest_file.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if not isinstance(manifest_doc, Mapping):
-            continue
-        plugin_name = str(plugin_entry.get("name") or manifest_doc.get("name") or manifest_file.parent.name).strip()
-        raw_vars: dict[str, str] = {}
-        for var_src in (manifest_doc.get("vars"), plugin_entry.get("vars")):
-            if isinstance(var_src, Mapping):
-                for k, v in var_src.items():
-                    raw_vars[str(k)] = str(v)
-        expanded_vars = {
-            k: _expand_home_str(expand_templates(v, variables), home)
-            for k, v in raw_vars.items()
-        }
-        if plugin_name:
+        manifest = observed.manifest if observed.status == "ready" else None
+        plugin_name = str(plugin_entry.get("name") or observed.name).strip()
+        raw_vars = {str(k): str(v) for src in ((manifest or {}).get("vars"), plugin_entry.get("vars"))
+                    if isinstance(src, Mapping) for k, v in src.items()}
+        expanded_vars = {k: _expand_home_str(expand_templates(v, variables), home) for k, v in raw_vars.items()}
+        if plugin_name and (manifest is not None or expanded_vars):
             plugins_vars[plugin_name] = expanded_vars
-        svc_vars = {
-            **variables,
-            **expanded_vars,
-            **{f"vars.{k}": v for k, v in expanded_vars.items()},
-        }
-        if plugin_name:
-            svc_vars[f"plugin_dir:{plugin_name}"] = str(manifest_file.parent)
-        for raw_svc in manifest_doc.get("services") or ():
+        if manifest is None:
+            continue
+        svc_vars = {**variables, **expanded_vars, **{f"vars.{k}": v for k, v in expanded_vars.items()}}
+        if plugin_name and observed.plugin_dir is not None:
+            svc_vars[f"plugin_dir:{plugin_name}"] = str(observed.plugin_dir)
+        plugin_mod = plugin_entry.get("module")
+        for raw_svc in manifest.get("services") or ():
             if not isinstance(raw_svc, Mapping):
                 continue
             spec = _build_service_spec_from_raw(raw_svc, svc_vars, gui_default_env=gui_default_env)
             if spec is None:
                 continue
-            if spec.label not in by_label:
-                label_order.append(spec.label)
             by_label[spec.label] = spec
             svc_mod = raw_svc.get("module")
-            eff_mod = str(svc_mod).strip() if isinstance(svc_mod, str) and svc_mod.strip() else (
-                str(plugin_mod).strip() if isinstance(plugin_mod, str) and plugin_mod.strip() else ""
-            )
+            eff_mod = (str(svc_mod).strip() if isinstance(svc_mod, str) and svc_mod.strip() else
+                       str(plugin_mod).strip() if isinstance(plugin_mod, str) and plugin_mod.strip() else "")
             if eff_mod:
                 service_modules[spec.label] = eff_mod
 
     for entry in doc.get("services") or ():
         if isinstance(entry, Mapping):
             spec = _build_service_spec_from_raw(entry, variables, gui_default_env=gui_default_env)
-            if spec is None:
-                continue
-            if spec.label not in by_label:
-                label_order.append(spec.label)
-            by_label[spec.label] = spec
+            if spec is not None:
+                by_label[spec.label] = spec
 
     for label, mod in (doc.get("service_modules") or {}).items():
         if str(label).strip() and str(mod).strip():
             service_modules[str(label)] = str(mod)
-
     retired_raw = doc.get("service_retired_labels") or {}
-    retired_map: dict[str, list[str]] = {}
-    if isinstance(retired_raw, Mapping):
-        for key, vals in retired_raw.items():
-            if isinstance(vals, Sequence) and not isinstance(vals, (str, bytes)):
-                retired_map[str(key)] = [str(v) for v in vals if str(v).strip()]
+    retired_map = {str(key): [str(v) for v in vals if str(v).strip()]
+                   for key, vals in (retired_raw.items() if isinstance(retired_raw, Mapping) else ())
+                   if isinstance(vals, Sequence) and not isinstance(vals, (str, bytes))}
+    ws_settings = (plugins_vars.get("claude-workspace") or {}).get("codeserver_settings")
+    if ws_settings and not host.codeserver_settings:
+        host.codeserver_settings = ws_settings
+    return LoadedServiceProfile(
+        raw=doc, profile_path=str(resolved_path), state_dir=state_dir or doc.get("state_dir"),
+        cache_dir=cache_dir or doc.get("cache_dir"), config_dir=str(profile_dir), anchor_executable=anchor_exe,
+        source_dir=str(source_dir) if source_dir is not None else None, services=tuple(by_label.values()),
+        enabled_modules=tuple(enabled_modules), service_modules=service_modules,
+        service_retired_labels=retired_map, plugins_vars=plugins_vars, variables=variables,
+        machine=machine, host=host,
+    )
 
+
+def load_service_profile_yaml(
+    profile_path: Path | str | None = None, *, env: Mapping[str, str] | None = None,
+) -> Any | None:
+    """Load and template-expand service declarations from a v1 or v2 profile YAML without importing mpcli."""
+    bundle = load_service_profile_bundle(profile_path, env=env)
+    if bundle is None:
+        return None
     return SimpleNamespace(
-        state_dir=state_dir or doc.get("state_dir"),
-        cache_dir=cache_dir or doc.get("cache_dir"),
-        config_dir=str(profile_dir),
-        services=[by_label[label] for label in label_order],
-        enabled_modules=enabled_modules,
-        service_modules=service_modules,
-        service_retired_labels=retired_map,
-        profile_path=str(resolved_path),
-        anchor_executable=anchor_exe,
-        plugins_vars=plugins_vars,
+        state_dir=bundle.state_dir, cache_dir=bundle.cache_dir, config_dir=bundle.config_dir,
+        services=list(bundle.services), enabled_modules=list(bundle.enabled_modules),
+        service_modules=bundle.service_modules, service_retired_labels=bundle.service_retired_labels,
+        profile_path=bundle.profile_path, anchor_executable=bundle.anchor_executable,
+        plugins_vars=bundle.plugins_vars,
     )

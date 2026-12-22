@@ -14,6 +14,8 @@ from tornado.netutil import bind_sockets
 
 from mpknowledge.bundle import KnowledgeBundle
 from mpknowledge.graphiti import MemoryQueryResult
+from mpknowledge.services import KnowledgeServices
+from mpknowledge.settings import KnowledgeSettings
 from mpknowledge.vault import KnowledgeVault
 from mpworkspace.app import close_workspace_app, create_workspace_app
 from mpworkspace.config import WorkspaceConfig
@@ -60,8 +62,8 @@ def test_knowledge_bundle_full_parity_mcp_gate_exclusions_update_delete_graph_me
     state.mkdir()
     cache = real_tmp / "cache"
     cache.mkdir()
-    vault_dir = real_tmp / "vault"
-    vault_dir.mkdir()
+    vault_dir = real_tmp / "vault" / "Vault"
+    vault_dir.mkdir(parents=True, exist_ok=True)
     (vault_dir / "profile.md").write_text("Prefers formal proofs.", encoding="utf-8")
     (vault_dir / "math").mkdir()
     (vault_dir / "math" / "spectral.md").write_text(
@@ -75,17 +77,20 @@ def test_knowledge_bundle_full_parity_mcp_gate_exclusions_update_delete_graph_me
     (vault_dir / "Assets").mkdir()
     (vault_dir / "Assets" / "diagram.png").write_bytes(b"\x89PNG\r\n\x1a\nok")
 
-    vault = KnowledgeVault(vault_dir, state / "kb.sqlite3")
-    vault.sync_from_vault()
+    services = KnowledgeServices.build(KnowledgeSettings(vault_dir=vault_dir.parent),
+                                       state_dir=real_tmp / "state", cache_dir=real_tmp / "cache")
+    vault = services.vault
 
     memory_stub = _StubMemoryPort(facts=({"fact": "User studied Perron-Frobenius", "uuid": "f-1"},))
     mcp_flag = {"enabled": False}
+    entries = [{"kind": "style_preference", "item": "Show full proofs"}]
+    state_file = state / "kb-bundle-state.json"
+    state_file.write_text(json.dumps({"profile_entries": entries}), encoding="utf-8")
     bundle = KnowledgeBundle(
-        vault,
-        owns_vault=True,
+        services,
         memory_port=memory_stub,
         knowledge_mcp_enabled=lambda: mcp_flag["enabled"],
-        state_file=state / "kb-bundle-state.json",
+        state_file=state_file,
     )
     config = WorkspaceConfig(docs_root=docs, state_dir=state, cache_dir=cache, require_password=False)
 
@@ -123,13 +128,13 @@ def test_knowledge_bundle_full_parity_mcp_gate_exclusions_update_delete_graph_me
                     "source_id": "turn-mem-1",
                 }),
             )
-            assert manual_mem_post.code == 201
+            assert manual_mem_post.code == 200
             mem_event = json.loads(manual_mem_post.body)["event"]
 
             manual_mem_get = await http.fetch(base + "/api/kb/manual/memory?q=Perron", headers=_FETCH)
             assert manual_mem_get.code == 200
             m_body = json.loads(manual_mem_get.body)
-            assert len(m_body["timeline"]) == 1
+            assert len(m_body["timeline"]) == 1 and m_body["profile_entries"] == entries
             assert m_body["graphiti_queried"] is True and len(m_body["graphiti_facts"]) == 1
 
             # 3. Enable model MCP gate -> /api/kb/rag returns both notes and memory
@@ -158,7 +163,7 @@ def test_knowledge_bundle_full_parity_mcp_gate_exclusions_update_delete_graph_me
                 base + "/api/kb/manual/context",
                 method="POST",
                 headers=_JSON_HEADERS,
-                body=json.dumps({"doc_type": "memory", "source_id": "turn-mem-1", "excluded": True}),
+                body=json.dumps({"doc_type": "memory", "source_id": mem_event["id"], "excluded": True}),
             )
             assert excl_mem.code == 200
 
@@ -182,7 +187,7 @@ def test_knowledge_bundle_full_parity_mcp_gate_exclusions_update_delete_graph_me
             # 5. GET /api/kb/notes lists indexed notes + profile + category/query filter
             notes_resp = json.loads((await http.fetch(base + "/api/kb/notes?category=math&q=Spectral")).body)
             assert [n["id"] for n in notes_resp["notes"]] == ["math/spectral.md"]
-            assert notes_resp["profile"] == "Prefers formal proofs."
+            assert isinstance(notes_resp["profile"], dict) and notes_resp["profile_entries"] == entries
 
             # 6. GET /api/kb/graph builds wikilink edges + optional Graphiti facts
             graph_resp = json.loads((await http.fetch(base + "/api/kb/graph?graphiti_query=Perron")).body)
@@ -242,27 +247,26 @@ def test_knowledge_bundle_full_parity_mcp_gate_exclusions_update_delete_graph_me
                 assert resp.code == 400
 
             # 8. POST /api/kb/manual/memory operations + POST /api/kb/profile/remove
-            await http.fetch(
-                base + "/api/kb/manual/memory",
-                method="POST",
-                headers=_JSON_HEADERS,
-                body=json.dumps({"operations": [{"kind": "gap", "item": "compact operators", "thread_id": "th-1"}]}),
+            created = await http.fetch(
+                base + "/api/kb/manual/memory", method="POST", headers=_JSON_HEADERS,
+                body=json.dumps({"operations": [{"op": "OPEN_THREAD", "thread": "compact operators"}]}),
             )
+            thread_id = json.loads(created.body)["profile"]["open_threads"][0]["id"]
             resolved = await http.fetch(
                 base + "/api/kb/profile/remove",
                 method="POST",
                 headers=_JSON_HEADERS,
-                body=json.dumps({"action": "resolve", "thread_id": "th-1", "resolution": "proved"}),
+                body=json.dumps({"action": "resolve", "thread_id": thread_id, "resolution": "proved"}),
             )
-            assert resolved.code == 200 and json.loads(resolved.body)["profile_entries"][0]["resolved"] is True
+            assert resolved.code == 200 and json.loads(resolved.body)["profile"]["open_threads"][0]["status"] == "resolved"
 
             removed = await http.fetch(
                 base + "/api/kb/profile/remove",
                 method="POST",
                 headers=_JSON_HEADERS,
-                body=json.dumps({"action": "remove", "thread_id": "th-1"}),
+                body=json.dumps({"action": "remove", "thread_id": thread_id}),
             )
-            assert removed.code == 200 and json.loads(removed.body)["removed"] == 1
+            assert removed.code == 200 and json.loads(removed.body)["profile"]["open_threads"] == []
 
             # 9. GET /api/kb/asset/<name> resolves Vault/Assets/<name> images only; notes/profile blocked
             asset_ok = await http.fetch(base + "/api/kb/asset/diagram.png")
@@ -425,21 +429,28 @@ def test_knowledge_model_gate_manual_same_origin_per_id_exclusions_and_asset_dis
     real_tmp = tmp_path.resolve()
     for name in ("docs", "state", "cache", "vault"):
         (real_tmp / name).mkdir()
-    vault_dir = real_tmp / "vault"
+    vault_dir = real_tmp / "vault" / "Vault"
+    vault_dir.mkdir(parents=True, exist_ok=True)
     (vault_dir / "perron.md").write_text("# Perron\nEigenvalues positive.", encoding="utf-8")
     (vault_dir / "Assets").mkdir()
     (vault_dir / "Assets" / "page.html").write_text("<script>alert(1)</script>", encoding="utf-8")
     (vault_dir / "Assets" / "diagram.png").write_bytes(b"\x89PNG\r\n\x1a\nok")
-    vault = KnowledgeVault(vault_dir, real_tmp / "state" / "kb.sqlite3")
-    vault.sync_from_vault()
-    memory_stub = _StubMemoryPort(facts=(
+    facts = [
         {"fact": "Studied Perron", "uuid": "f-1"},
         {"fact": "Studied spectra", "uuid": "f-2"},
-    ))
+    ]
+
+    def graphiti_transport(_endpoint, tool, _arguments, *, timeout_s):
+        assert tool == "search_memory_facts" and timeout_s > 0
+        return {"facts": facts}
+
+    services = KnowledgeServices.build(
+        KnowledgeSettings(vault_dir=vault_dir.parent, graphiti_url="http://127.0.0.1:8080/mcp"),
+        state_dir=real_tmp / "state", cache_dir=real_tmp / "cache", graphiti_transport=graphiti_transport,
+    )
     gate = {"enabled": False}
     bundle = KnowledgeBundle(
-        vault,
-        memory_port=memory_stub,
+        services,
         knowledge_mcp_enabled=lambda: gate["enabled"],
         state_file=real_tmp / "state" / "kb-state.json",
     )
@@ -477,7 +488,7 @@ def test_knowledge_model_gate_manual_same_origin_per_id_exclusions_and_asset_dis
                 body=json.dumps({"doc_type": "memory", "source_id": "f-1", "excluded": True}),
                 raise_error=False,
             )
-            assert ctx_none.code == 403 and "f-1" not in bundle._excluded_memories
+            assert ctx_none.code == 403 and "f-1" not in services.rag_source_exclusions("memory")
             manual_ok = await http.fetch(base + "/api/kb/manual/note?id=perron.md", headers=_FETCH)
             assert manual_ok.code == 200
 
@@ -530,14 +541,13 @@ def test_knowledge_model_gate_manual_same_origin_per_id_exclusions_and_asset_dis
                 base + "/api/kb/rag", method="POST", headers=_JSON_HEADERS,
                 body=json.dumps({"query": "Perron", "top_k": 10}),
             )).body)
-            assert [f["uuid"] for f in rag["graphiti_facts"]] == ["f-2"]
+            assert [h["id"] for h in rag["hits"] if h["doc_type"] == "graphiti_fact"] == ["f-2"]
             assert mem_id in {h["id"] for h in rag["hits"]}
             rag_req_excl = json.loads((await http.fetch(
                 base + "/api/kb/rag", method="POST", headers=_JSON_HEADERS,
-                body=json.dumps({"query": "Perron", "top_k": 10, "exclude_ids": ["f-2", "turn-9", "perron.md"]}),
+                body=json.dumps({"query": "Perron", "top_k": 10, "exclude_ids": ["f-2", mem_id, "perron.md"]}),
             )).body)
-            assert rag_req_excl["graphiti_facts"] == []
-            assert not {h["id"] for h in rag_req_excl["hits"]} & {mem_id, "perron.md"}
+            assert not {h["id"] for h in rag_req_excl["hits"]} & {"f-2", mem_id, "perron.md"}
 
             # Gate enabled: model note read works again.
             note_ok = await http.fetch(base + "/api/kb/note?id=perron.md", headers=_FETCH)
@@ -559,8 +569,6 @@ def test_knowledge_model_gate_manual_same_origin_per_id_exclusions_and_asset_dis
 
 def test_s02_saved_vault_asset_serves_and_notes_never_leak_when_mcp_disabled(tmp_path: Path) -> None:
     """S-02: save_vault_asset() images serve 200 via /api/kb/asset/<name> while notes are blocked even when MCP is off."""
-    from mpknowledge.services import KnowledgeServices
-    from mpknowledge.settings import KnowledgeSettings
 
     real_tmp = tmp_path.resolve()
     for name in ("docs", "state", "cache"):
@@ -577,11 +585,9 @@ def test_s02_saved_vault_asset_serves_and_notes_never_leak_when_mcp_disabled(tmp
     assert saved == vault_root / "Vault" / "Assets" / "fig-1.png"
 
     bundle = KnowledgeBundle(
-        services.vault,
-        owns_vault=True,
+        services,
         knowledge_mcp_enabled=False,
         state_file=real_tmp / "state" / "knowledge-bundle-state.json",
-        services=services,
     )
     config = WorkspaceConfig(
         docs_root=real_tmp / "docs", state_dir=real_tmp / "state", cache_dir=real_tmp / "cache", require_password=False,
@@ -640,8 +646,6 @@ def test_s31_case_only_rename_does_not_deadlock_or_unlink_on_apfs(tmp_path: Path
 
 def test_s32_manual_exclusions_persisted_in_sqlite_visible_to_fresh_knowledge_services(tmp_path: Path) -> None:
     """S-32: exclusions written via /api/kb/manual/context persist in knowledge-rag.sqlite3 and hide hits in fresh KnowledgeServices."""
-    from mpknowledge.services import KnowledgeServices
-    from mpknowledge.settings import KnowledgeSettings
 
     real_tmp = tmp_path.resolve()
     for name in ("docs", "state", "cache"):
@@ -661,8 +665,8 @@ def test_s32_manual_exclusions_persisted_in_sqlite_visible_to_fresh_knowledge_se
     settings = KnowledgeSettings(vault_dir=vault_root)
     services = KnowledgeServices.build(settings, state_dir=real_tmp / "state", cache_dir=real_tmp / "cache")
     bundle = KnowledgeBundle(
-        services.vault, owns_vault=True, knowledge_mcp_enabled=True,
-        state_file=real_tmp / "state" / "knowledge-bundle-state.json", services=services,
+        services, knowledge_mcp_enabled=True,
+        state_file=real_tmp / "state" / "knowledge-bundle-state.json",
     )
     config = WorkspaceConfig(
         docs_root=real_tmp / "docs", state_dir=real_tmp / "state", cache_dir=real_tmp / "cache", require_password=False,
@@ -700,13 +704,15 @@ def test_s41_knowledge_routes_accept_optional_trailing_slash(tmp_path: Path) -> 
     real_tmp = tmp_path.resolve()
     for name in ("docs", "state", "cache", "vault"):
         (real_tmp / name).mkdir()
-    vault_dir = real_tmp / "vault"
+    vault_dir = real_tmp / "vault" / "Vault"
+    vault_dir.mkdir(parents=True, exist_ok=True)
     (vault_dir / "note.md").write_text("# Note\nBody.", encoding="utf-8")
     (vault_dir / "Assets").mkdir()
     (vault_dir / "Assets" / "pic.png").write_bytes(b"\x89PNG\r\n\x1a\n")
-    vault = KnowledgeVault(vault_dir, real_tmp / "state" / "kb.sqlite3")
-    vault.sync_from_vault()
-    bundle = KnowledgeBundle(vault, knowledge_mcp_enabled=True, state_file=real_tmp / "state" / "kb-state.json")
+    services = KnowledgeServices.build(KnowledgeSettings(vault_dir=vault_dir.parent),
+                                       state_dir=real_tmp / "state", cache_dir=real_tmp / "cache")
+    vault = services.vault
+    bundle = KnowledgeBundle(services, knowledge_mcp_enabled=True, state_file=real_tmp / "state" / "kb-state.json")
     config = WorkspaceConfig(
         docs_root=real_tmp / "docs", state_dir=real_tmp / "state", cache_dir=real_tmp / "cache", require_password=False,
     )

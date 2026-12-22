@@ -2,13 +2,15 @@
 // breadcrumbs, key bar) and a fast tooltip that replaces the slow native `title` popup for mouse
 // and pen pointers.
 
+import { reorderItem } from './layout-prefs.js';
+
 const QUICK_TIP_DELAY_MS = 100;
 
 /**
  * Wheel handler for horizontally scrollable bars. Trackpad horizontal gestures, Shift/Ctrl/Cmd
  * wheels and nested vertical scrollers are left alone; only an overflowing bar is taken over.
  */
-export function createHorizontalBarWheel({ selector, getComputedStyle: computed = globalThis.getComputedStyle } = {}) {
+export function createHorizontalBarWheel({ selector, getComputedStyle: computed = globalThis.getComputedStyle?.bind(globalThis) } = {}) {
   return (event) => {
     if (event.ctrlKey || event.shiftKey || event.metaKey) return false;
     if (Math.abs(event.deltaX || 0) >= Math.abs(event.deltaY || 0)) return false;
@@ -38,50 +40,31 @@ export function attachHorizontalBarWheel(doc, selector) {
     return () => doc.removeEventListener?.('wheel', handler);
   }
   const bound = new Set();
+  const remove = (node) => { if (bound.delete(node)) node.removeEventListener?.('wheel', handler); };
   const bind = (node) => {
     if (!node || bound.has(node) || typeof node.addEventListener !== 'function') return;
     node.addEventListener('wheel', handler, { passive: false });
     bound.add(node);
   };
-  const scan = (root) => {
-    if (!root) return;
-    if (typeof root.matches === 'function' && root.matches(selector)) bind(root);
-    if (typeof root.querySelectorAll === 'function') {
-      for (const el of root.querySelectorAll(selector)) bind(el);
-    }
+  const scan = (root, apply) => {
+    if (root?.matches?.(selector) || bound.has(root)) apply(root);
+    for (const el of root?.querySelectorAll?.(selector) ?? []) apply(el);
   };
-  scan(doc);
+  scan(doc, bind);
   let observer = null;
   const ObserverCtor = win?.MutationObserver ?? globalThis.MutationObserver;
   if (typeof ObserverCtor === 'function' && (doc.body || doc.documentElement)) {
     observer = new ObserverCtor((records) => {
       for (const rec of records) {
-        for (const node of rec.addedNodes ?? []) {
-          if (node?.nodeType === 1) scan(node);
-        }
-        for (const node of rec.removedNodes ?? []) {
-          if (node?.nodeType !== 1) continue;
-          if (bound.has(node)) {
-            node.removeEventListener?.('wheel', handler);
-            bound.delete(node);
-          }
-          if (typeof node.querySelectorAll === 'function') {
-            for (const child of node.querySelectorAll(selector)) {
-              if (bound.has(child)) {
-                child.removeEventListener?.('wheel', handler);
-                bound.delete(child);
-              }
-            }
-          }
-        }
+        for (const node of rec.removedNodes ?? []) scan(node, remove);
+        for (const node of rec.addedNodes ?? []) scan(node, bind);
       }
     });
     observer.observe(doc.body || doc.documentElement, { childList: true, subtree: true });
   }
   return () => {
     observer?.disconnect?.();
-    for (const el of bound) el.removeEventListener?.('wheel', handler);
-    bound.clear();
+    for (const el of bound) remove(el);
   };
 }
 
@@ -98,14 +81,11 @@ export function attachQuickTooltips({ document: doc, window: win, delayMs = QUIC
   let saved = null;
   let px = 0;
   let py = 0;
-  const restore = () => {
-    if (current && saved !== null && current.getAttribute('title') === '') current.setAttribute('title', saved);
-    saved = null;
-  };
   const hide = () => {
     if (timer !== null) clearTimeout(timer);
     timer = null;
-    restore();
+    if (current && saved !== null && current.getAttribute('title') === '') current.setAttribute('title', saved);
+    saved = null;
     current = null;
     if (tip) tip.hidden = true;
   };
@@ -152,26 +132,146 @@ export function attachQuickTooltips({ document: doc, window: win, delayMs = QUIC
   const onOut = (e) => {
     if (current && !current.contains(e.relatedTarget)) hide();
   };
-  const onScroll = () => {
-    if (!current && timer === null && (!tip || tip.hidden)) return;
-    hide();
-  };
-  doc.addEventListener('pointermove', onMove, { passive: true });
-  doc.addEventListener('pointerover', onOver);
-  doc.addEventListener('pointerout', onOut);
-  doc.addEventListener('pointerdown', hide, true);
-  doc.addEventListener('scroll', onScroll, true);
-  win?.addEventListener?.('blur', hide);
-  win?.addEventListener?.('pagehide', hide);
+  const listeners = [[doc, 'pointermove', onMove, { passive: true }], [doc, 'pointerover', onOver],
+    [doc, 'pointerout', onOut], [doc, 'pointerdown', hide, true], [doc, 'scroll', hide, true],
+    [win, 'blur', hide], [win, 'pagehide', hide]];
+  for (const [target, type, handler, options] of listeners) target?.addEventListener?.(type, handler, options);
   return () => {
     hide();
-    doc.removeEventListener('pointermove', onMove, { passive: true });
-    doc.removeEventListener('pointerover', onOver);
-    doc.removeEventListener('pointerout', onOut);
-    doc.removeEventListener('pointerdown', hide, true);
-    doc.removeEventListener('scroll', onScroll, true);
-    win?.removeEventListener?.('blur', hide);
-    win?.removeEventListener?.('pagehide', hide);
+    for (const [target, type, handler, options] of listeners) target?.removeEventListener?.(type, handler, options);
     tip?.remove?.();
+  };
+}
+
+/**
+ * Bind pointer and arrow-key reordering. items is a list (or getter) of ordered row nodes;
+ * focusKey(row) identifies rebuilt rows. Preview/commit get (order, {from,to,key,delta,input});
+ * cancel gets the original order. Render live horizontal previews or vertical offsets in the
+ * adapter; only commit persists the order. Vertical drags start after a small travel threshold.
+ */
+export function mountReorder({ axis = 'horizontal', container, items, handleSelector, onPreview, onCommit, onCancel, focusKey = (row) => row }) {
+  const horizontal = axis === 'horizontal' || axis === 'x';
+  const win = container.ownerDocument?.defaultView;
+  const rows = () => Array.from(typeof items === 'function' ? items() : items ?? container.children);
+  const coordinate = (event) => horizontal ? event.clientX : event.clientY;
+  const midpoint = (row) => {
+    const rect = row.getBoundingClientRect();
+    return horizontal ? rect.left + rect.width / 2 : rect.top + rect.height / 2;
+  };
+  let drag = null;
+  let disposed = false;
+
+  function admit(event) {
+    if (disposed || event.defaultPrevented) return null;
+    const handle = event.target?.closest?.(handleSelector);
+    if (!handle || handle.disabled || !container.contains(handle)) return null;
+    const order = rows();
+    const from = order.findIndex((row) => row.contains(handle));
+    return from < 0 ? null : { order, from, to: from, handle, key: focusKey(order[from]), delta: 0 };
+  }
+
+  function refocus(key) {
+    if (disposed) return;
+    const row = rows().find((row) => Object.is(focusKey(row), key));
+    if (row) {
+      const handle = row.matches(handleSelector) ? row : row.querySelector(handleSelector);
+      if (handle?.isConnected) handle.focus?.({ preventScroll: true });
+    }
+  }
+
+  function start(event) {
+    if (drag || (event.button ?? 0) !== 0 || event.isPrimary === false) return;
+    const state = admit(event);
+    const startAt = coordinate(event);
+    if (!state || state.order.length < 2 || !Number.isFinite(startAt)) return;
+    const row = state.order[state.from];
+    drag = { ...state, pointerId: event.pointerId, startAt, center: midpoint(row), active: false,
+      mids: horizontal ? null : state.order.filter((_, index) => index !== state.from).map(midpoint),
+      restoreFocus: state.handle.contains(container.ownerDocument?.activeElement) };
+    // The container survives live preview renders and retains capture while rows move.
+    try { container.setPointerCapture?.(event.pointerId); } catch { /* Window listeners cover unavailable capture. */ }
+    event.preventDefault();
+  }
+
+  function detail(state, input) {
+    return { from: state.from, to: state.to, key: state.key, delta: state.delta, input };
+  }
+
+  function move(event) {
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    const state = drag;
+    const delta = coordinate(event) - state.startAt;
+    if (!Number.isFinite(delta) || (!state.active && Math.abs(delta) < (horizontal ? 1 : 4))) return;
+    // Keep vertical geometry independent of caller-applied transforms. Live horizontal
+    // projections can move and resize, so measure their current sibling midpoints.
+    let index;
+    if (horizontal) {
+      const current = rows();
+      const at = current.findIndex((row) => Object.is(focusKey(row), state.key));
+      if (at < 0) return;
+      index = at;
+      const x = coordinate(event);
+      for (let i = 0; i < current.length; i++) {
+        if (i === at) continue;
+        const mid = midpoint(current[i]);
+        if (i > at && x > mid) index = i;
+        if (i < at && x < mid) { index = i; break; }
+      }
+    } else {
+      const center = state.center + delta;
+      index = state.mids.reduce((count, mid) => count + (center > mid ? 1 : 0), 0);
+    }
+    const changed = state.to !== index;
+    state.active = true;
+    state.to = index;
+    state.delta = delta;
+    if (!horizontal || changed) onPreview?.(reorderItem(state.order, state.from, state.to), detail(state, 'pointer'));
+  }
+
+  function finish(commit) {
+    const state = drag;
+    if (!state) return;
+    drag = null;
+    try { container.releasePointerCapture?.(state.pointerId); } catch { /* Capture was already lost. */ }
+    if (state.active) {
+      if (!commit) onCancel?.(state.order.slice(), detail(state, 'pointer'));
+      else onCommit?.(reorderItem(state.order, state.from, state.to), detail(state, 'pointer'));
+    }
+    if (state.restoreFocus) refocus(state.key);
+  }
+
+  function up(event) {
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    if (coordinate(event) - drag.startAt !== drag.delta) move(event);
+    finish(true);
+  }
+  const cancel = (event) => { if (drag && (event?.pointerId == null || event.pointerId === drag.pointerId)) finish(false); };
+  function keydown(event) {
+    if (drag && event.key === 'Escape') { event.preventDefault(); cancel(); return; }
+    if (drag) return;
+    const delta = event.key === (horizontal ? 'ArrowLeft' : 'ArrowUp') ? -1
+      : event.key === (horizontal ? 'ArrowRight' : 'ArrowDown') ? 1 : 0;
+    if (!delta) return;
+    const state = admit(event);
+    if (!state) return;
+    event.preventDefault();
+    state.to = state.from + delta;
+    if (state.to < 0 || state.to >= state.order.length) return;
+    onCommit?.(reorderItem(state.order, state.from, state.to), detail(state, 'keyboard'));
+    refocus(state.key);
+  }
+  const surface = win ?? container;
+  const listeners = [[container, 'pointerdown', start], [container, 'lostpointercapture', cancel],
+    [container, 'keydown', keydown], [surface, 'pointermove', move], [surface, 'pointerup', up],
+    [surface, 'pointercancel', cancel], [win, 'blur', cancel]];
+  for (const [target, type, handler] of listeners) target?.addEventListener(type, handler);
+  return {
+    cancel,
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      for (const [target, type, handler] of listeners) target?.removeEventListener(type, handler);
+      cancel();
+    },
   };
 }

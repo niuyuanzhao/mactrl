@@ -104,11 +104,13 @@ def test_passwd_help_flag_matches_admin_cli_password_stdin(tmp_path: Path, monke
 
 
 def test_default_brew_prefix_honors_mactrl_brew_prefix() -> None:
-    assert commands._default_brew_prefix({
+    from mpcore.paths import brew_prefix
+
+    assert str(brew_prefix(env={
         "MACTRL_BREW_PREFIX": "/opt/mactrl-brew",
         "MACOS_PLATFORM_BREW_PREFIX": "/opt/legacy-brew",
         "HOMEBREW_PREFIX": "/opt/hb",
-    }) == "/opt/mactrl-brew"
+    })) == "/opt/mactrl-brew"
 
 
 def test_status_reports_listeners_and_proxy_upstreams(tmp_path: Path) -> None:

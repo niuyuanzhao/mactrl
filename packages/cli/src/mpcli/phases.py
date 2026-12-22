@@ -159,12 +159,14 @@ def coerce_result(name: str, raw: Any) -> PhaseResult:
     )
 
 
-def run_phase_spec(spec: Any, profile: Any, *, dry_run: bool, runner: Any = None) -> PhaseResult:
+def run_phase_spec(
+    spec: Any, profile: Any, *, dry_run: bool, runner: Any = None, resolved_plugins: Any | None = None,
+) -> PhaseResult:
     """Run one built-in or external phase; absent modules/binaries yield not_installed/skipped."""
     if not isinstance(spec, PhaseSpec) and hasattr(spec, "argv"):
         from mpcli.plugins import run_external_phase
 
-        return run_external_phase(spec, profile, dry_run=dry_run, runner=runner)
+        return run_external_phase(spec, profile, dry_run=dry_run, runner=runner, resolved=resolved_plugins)
     try:
         function = resolve_target(spec.target)
     except TargetUnavailable as exc:
@@ -242,25 +244,22 @@ class SyncReport:
         return payload
 
 
-def select_phases(
-    only: Iterable[str] = (),
-    skip: Iterable[str] = (),
-    external: Sequence[Any] = (),
-) -> tuple[list[Any], set[str]]:
-    """Merge built-in + external phases, validate names, and return ordered selection plus skip set."""
+def build_phase_selection(
+    only: Iterable[str] = (), skip: Iterable[str] = (), external: Sequence[Any] = (),
+) -> tuple[list[Any], set[str], tuple[Any, ...]]:
+    """Build one graph plan per revision, validate ``only``/``skip`` names, and return ``(selected, skip_set, ignored_edges)``."""
     if external:
-        from mpcli.plugins import merge_phase_order
+        from mpcli.plugins import plan_phase_order
 
-        combined: list[Any] = merge_phase_order(PHASES, external)
+        plan = plan_phase_order(PHASES, external)
+        combined, ignored_edges = list(plan.phases), plan.ignored_edges
     else:
-        combined = list(PHASES)
-    valid_names = {spec.name for spec in combined}
+        combined, ignored_edges = list(PHASES), ()
     only_set, skip_set = set(only), set(skip)
-    unknown = (only_set | skip_set) - valid_names
+    unknown = (only_set | skip_set) - {spec.name for spec in combined}
     if unknown:
         raise ValueError(f"Unknown phase name(s): {', '.join(sorted(unknown))}.")
-    selected = [spec for spec in combined if not only_set or spec.name in only_set]
-    return selected, skip_set
+    return [spec for spec in combined if not only_set or spec.name in only_set], skip_set, ignored_edges
 
 
 def _spec_label(spec: Any) -> str:
@@ -294,19 +293,18 @@ def run_sync(
     phases: Iterable[Any] | None = None,
 ) -> SyncReport:
     """Run phases in order; record failures and continue, except after a failed gate."""
-    from mpcli.plugins import plan_phase_order, resolve_profile_plugins
+    from mpcli.plugins import resolve_profile_plugins
 
     configured_skip = set(getattr(getattr(profile, "machine", None), "skip_phases", ()) or ())
     only_tuple = tuple(only)
-    external_phases = resolve_profile_plugins(profile).phases
-    ignored_edges: tuple[Any, ...] = ()
+    resolved_plugins = resolve_profile_plugins(profile)
+    external_phases = resolved_plugins.phases
     if phases is None:
-        plan = plan_phase_order(PHASES, external_phases) if external_phases else None
-        if plan is not None:
-            ignored_edges = plan.ignored_edges
-        selected, skip_set = select_phases(only_tuple, set(skip) | configured_skip, external=external_phases)
+        selected, skip_set, ignored_edges = build_phase_selection(
+            only_tuple, set(skip) | configured_skip, external=external_phases
+        )
     else:
-        selected, skip_set = list(phases), set(skip) | configured_skip
+        selected, skip_set, ignored_edges = list(phases), set(skip) | configured_skip, ()
     report = SyncReport(
         kinds={spec.name: spec.kind for spec in selected},
         retries_of=_retries_map(selected),
@@ -330,7 +328,7 @@ def run_sync(
         elif blocked_by is not None:
             result = PhaseResult(name=spec.name, status="skipped", message=f"Skipped: gate {blocked_by} failed.")
         else:
-            result = run_phase_spec(spec, profile, dry_run=dry_run, runner=runner)
+            result = run_phase_spec(spec, profile, dry_run=dry_run, runner=runner, resolved_plugins=resolved_plugins)
         ran_names.add(spec.name)
         report.results.append(result)
         for action in result.actions:
@@ -351,11 +349,11 @@ def run_sync(
             and blocked_by is None
         ):
             # Newly fetched GitHub plugins may contribute new phases; re-resolve and splice them in.
-            refreshed_external = resolve_profile_plugins(profile).phases
-            refreshed_plan = plan_phase_order(PHASES, refreshed_external) if refreshed_external else None
-            if refreshed_plan is not None:
-                report.ignored_edges = refreshed_plan.ignored_edges
-            refreshed_selected, _ = select_phases(only_tuple, set(skip) | configured_skip, external=refreshed_external)
+            resolved_plugins = resolve_profile_plugins(profile)
+            refreshed_selected, _, refreshed_ignored = build_phase_selection(
+                only_tuple, set(skip) | configured_skip, external=resolved_plugins.phases
+            )
+            report.ignored_edges = refreshed_ignored
             remaining = [item for item in refreshed_selected if item.name not in ran_names]
             selected = [*selected[:idx], *remaining]
             for item in remaining:

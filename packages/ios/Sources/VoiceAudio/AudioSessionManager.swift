@@ -410,9 +410,7 @@ final class AudioEngineDriver: @unchecked Sendable {
 
     fileprivate func clearPlayback() {
         queue.async {
-            self.playbackGeneration &+= 1
-            self.scheduledBufferCount = 0
-            self.dropDrainWaiters()
+            self.invalidatePlaybackGeneration()
             if self.playerNode.engine != nil {
                 self.playerNode.stop()
                 self.playerNode.reset()
@@ -595,9 +593,7 @@ final class AudioEngineDriver: @unchecked Sendable {
     }
 
     private func teardownEngine() {
-        playbackGeneration &+= 1
-        scheduledBufferCount = 0
-        dropDrainWaiters()
+        invalidatePlaybackGeneration()
         if inputTapInstalled {
             engine.inputNode.removeTap(onBus: 0)
             inputTapInstalled = false
@@ -646,7 +642,10 @@ final class AudioEngineDriver: @unchecked Sendable {
             return true
         } catch {
             rollback()
-            fail("\(failure): \(error.localizedDescription)")
+            let message = "\(failure): \(error.localizedDescription)"
+            lastFailure = message
+            publishState(error: message)
+            emit(.telemetry(message))
             return false
         }
     }
@@ -664,6 +663,15 @@ final class AudioEngineDriver: @unchecked Sendable {
         }
     }
 
+    /// Retire the active playback generation and drop pending drain waiters on the engine queue.
+    private func invalidatePlaybackGeneration() {
+        playbackGeneration &+= 1
+        scheduledBufferCount = 0
+        guard !drainWaiterIDs.isEmpty else { return }
+        emit(.drainWaitersDropped(drainWaiterIDs))
+        drainWaiterIDs.removeAll()
+    }
+
     private func completeScheduledBuffer(generation: UInt64) {
         guard generation == playbackGeneration else { return }
         scheduledBufferCount = max(0, scheduledBufferCount - 1)
@@ -671,12 +679,6 @@ final class AudioEngineDriver: @unchecked Sendable {
         let waiters = drainWaiterIDs
         drainWaiterIDs.removeAll()
         emit(.playbackDrained(waiters))
-    }
-
-    private func dropDrainWaiters() {
-        guard !drainWaiterIDs.isEmpty else { return }
-        emit(.drainWaitersDropped(drainWaiterIDs))
-        drainWaiterIDs.removeAll()
     }
 
     // MARK: - Capture conversion (input tap thread)
@@ -733,12 +735,6 @@ final class AudioEngineDriver: @unchecked Sendable {
         captureLock.lock()
         captureInterrupted = interrupted
         captureLock.unlock()
-    }
-
-    private func fail(_ message: String) {
-        lastFailure = message
-        publishState(error: message)
-        emit(.telemetry(message))
     }
 
     private func recordCategorySwitch(from: String, to: String, succeeded: Bool, error: String?, completionID: UInt64? = nil) {

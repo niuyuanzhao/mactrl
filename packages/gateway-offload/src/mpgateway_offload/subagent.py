@@ -13,11 +13,15 @@ import json
 import re
 import threading
 import time
+from collections import Counter
 from collections.abc import Callable, Collection, Mapping
+from itertools import count
 from pathlib import Path
-from typing import Annotated, Any, Literal, Protocol
+from typing import Annotated, Any, Literal
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StrictBool, field_validator
+
+from mpcore.cache import CoalescedWriter
 
 _ROUTE_NAME_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 _CTX_SUFFIX_RE = re.compile(r"\[[^\[\]]*\]$")
@@ -60,6 +64,9 @@ def _unique_routes(values: list[str]) -> list[str]:
     return values
 
 
+RouteList = Annotated[list[RouteName], AfterValidator(_unique_routes)]
+
+
 class SubagentPolicySpec(BaseModel):
     """Validated ``subagent-policy.json``; omitted keys take the documented defaults."""
 
@@ -69,13 +76,13 @@ class SubagentPolicySpec(BaseModel):
     version: Literal[1] = 1
     enabled: StrictBool = True
     mode: Literal["follow_main", "cap_only", "off"] = "follow_main"
-    subagent_pool_routes: list[RouteName] = Field(
+    subagent_pool_routes: RouteList = Field(
         default_factory=lambda: list(DEFAULT_SUBAGENT_POLICY["subagent_pool_routes"]))
     route_by_main: dict[RouteName, RouteName] = Field(
         default_factory=lambda: dict(DEFAULT_SUBAGENT_POLICY["route_by_main"]))
     fallback_when_main_unknown: RouteName = "subagent"
     cap_explicit_model: StrictBool = True
-    tier_order: list[RouteName] = Field(default_factory=lambda: list(DEFAULT_SUBAGENT_POLICY["tier_order"]))
+    tier_order: RouteList = Field(default_factory=lambda: list(DEFAULT_SUBAGENT_POLICY["tier_order"]))
 
     @field_validator("comment", mode="before")
     @classmethod
@@ -90,11 +97,6 @@ class SubagentPolicySpec(BaseModel):
         if not isinstance(value, int) or isinstance(value, bool):
             raise ValueError("version must be the integer 1")
         return value
-
-    @field_validator("subagent_pool_routes", "tier_order")
-    @classmethod
-    def _validate_route_list(cls, values: list[str]) -> list[str]:
-        return _unique_routes(values)
 
     @field_validator("route_by_main")
     @classmethod
@@ -202,18 +204,6 @@ def resolve(
     return requested_model, "unchanged"
 
 
-class StateWriter(Protocol):
-    """Coalescing persistence used by ``SessionMainStore`` (``mpgateway.state.CoalescingJsonWriter``)."""
-
-    def changed(self, *, strict: bool = False) -> int: ...
-
-    def start(self) -> bool: ...
-
-    def stop(self, timeout: float = 3.0) -> bool: ...
-
-    def status(self) -> dict[str, Any]: ...
-
-
 class SessionMainStore:
     """Thread-safe ``session_key -> main route`` tracker persisted as ``{"version": 1, "sessions": ...}``."""
 
@@ -221,12 +211,13 @@ class SessionMainStore:
     TTL_SECONDS = 7 * 86400
 
     def __init__(self, path: Path | str | None = None, *,
-                 writer_factory: Callable[[Path, Callable[[], Any]], StateWriter] | None = None,
+                 writer_factory: Callable[[Path, Callable[[], Any]], CoalescedWriter] | None = None,
                  clock: Callable[[], float] = time.time) -> None:
         self.path = Path(path) if path is not None else None
         self._clock = clock
         self._lock = threading.Lock()
         self._entries: dict[str, dict[str, Any]] = {}
+        self._versions = count(1)
         self._counts: dict[str, int] = {action: 0 for action in ACTIONS}
         self._writer = (writer_factory(self.path, self._snapshot)
                         if self.path is not None and writer_factory is not None else None)
@@ -280,7 +271,11 @@ class SessionMainStore:
         """Writer mode, pending flag and last error."""
         if self._writer is None:
             return {"persisted": False, "running": False, "pending": False}
-        return self._writer.status()
+        stats = self._writer.stats()
+        status = {"persisted": True, "running": stats["running"], "pending": stats["pending"]}
+        if stats["last_error"]:
+            status["error"] = stats["last_error"]
+        return status
 
     def observe_main(self, session_key: str | None, model_name: str | None,
                      policy: SubagentPolicySpec | Mapping[str, Any]) -> bool:
@@ -298,7 +293,7 @@ class SessionMainStore:
             self._entries[session_key] = {"route": clean, "ts": now}
             self._prune_locked(now)
         if changed and self._writer is not None:
-            self._writer.changed()
+            self._writer.mark_dirty(next(self._versions))
         return True
 
     def get_main(self, session_key: str | None) -> str | None:
@@ -324,8 +319,5 @@ class SessionMainStore:
         """Tracked session count, sessions per main route, and action counters."""
         with self._lock:
             self._prune_locked(self._clock())
-            by_main: dict[str, int] = {}
-            for value in self._entries.values():
-                route = str(value.get("route") or "")
-                by_main[route] = by_main.get(route, 0) + 1
+            by_main = dict(Counter(str(value.get("route") or "") for value in self._entries.values()))
             return {"sessions": len(self._entries), "by_main": by_main, "counts": dict(self._counts)}

@@ -385,11 +385,17 @@ class ControllerCore:
             return state
         return None
 
-    def inspect(self, *, write_pending: bool = True) -> list[dict[str, Any]]:
+    def inspect(
+        self,
+        *,
+        write_pending: bool = True,
+        rows_snapshot: list[dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
         """Read-only decision per live session against the installed version; optionally writes pending.json."""
         target = self.cli.version()
         rows = []
-        for row in self.cli.sessions():
+        source_rows = self.cli.sessions() if rows_snapshot is None else rows_snapshot
+        for row in source_rows:
             if row.get("kind") != "background":
                 if row.get("kind") == "interactive":
                     rows.append({"session_id": row.get("sessionId"), "decision": "defer",
@@ -417,8 +423,15 @@ class ControllerCore:
                          "running_version": running, "executable": executable,
                          "target_version": target, "decision": decision, "reason": reason})
         if write_pending:
-            private_write(self.root / "pending.json", {"target_version": target, "checked_at": time.time(),
-                                                       "sessions": rows})
+            pending_path = self.root / "pending.json"
+            existing = read_object(pending_path)
+            if (
+                existing is None
+                or existing.get("target_version") != target
+                or existing.get("sessions") != rows
+            ):
+                private_write(pending_path, {"target_version": target, "checked_at": time.time(),
+                                             "sessions": rows})
         return rows
 
     # Anchoring ------------------------------------------------------------------------

@@ -6,11 +6,10 @@ import os
 from pathlib import Path
 import plistlib
 
-from mpcore.launchd import LaunchdAdapter
+from mpcore.launchd import LaunchdAdapter, default_dependents_probe
 
 from mphost.anchors import (
     DependentsSummary,
-    count_dependents_probe,
     escaped_dependents,
     process_table,
     remove_retired_app,
@@ -48,7 +47,8 @@ def test_dependents_probe_reads_a_fresh_process_table() -> None:
         return result(argv, stdout=b"".join(f"{p} {pp} {c}\n".encode() for p, (pp, c) in TABLE.items()) + b"junk\n")
 
     assert process_table(runner) == TABLE
-    assert count_dependents_probe(runner, CHARGED.get)("org.example.web", 100) == 2
+    assert default_dependents_probe(runner, CHARGED.get)("org.example.web", 100) == 2
+    assert default_dependents_probe(lambda argv: result(argv, rc=1))("org.example.web", 100) == 1
 
 
 def test_tmux_tree_owner_states() -> None:

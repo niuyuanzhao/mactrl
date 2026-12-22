@@ -1,12 +1,11 @@
 """Structural edits of the CLIProxyAPI (CPA) configuration file.
 
 The CPA config is co-written by CPA itself (management API saves) and holds upstream tokens. Edits
-here touch only line ranges we own: groups in ``api-keys.<provider>`` lists and scalar keys in a
-nested block mapping. Lines outside those ranges stay byte-identical, which a whole-document YAML
-round-trip (PyYAML or ruamel.yaml re-indentation) cannot guarantee for a file another program
-rewrites. The parsed result is still validated with PyYAML before any write, and writes go through
-the shared locked in-place writer (inode preserved for watchers, read back, rolled back on error,
-no plaintext backup because the file contains tokens).
+here go through ``mpcore.resource.owned_yaml_edit`` so only the owned YAML spans are spliced while
+every line outside those spans stays byte-identical (which whole-document YAML reserialization
+cannot guarantee). Duplicate keys, merge keys, aliases, and unowned semantic drift are refused
+before any write, and writes go through the shared locked in-place writer (0600, inode preserved
+for watchers, validated and read back, no plaintext backup because the file contains tokens).
 """
 
 from __future__ import annotations
@@ -20,10 +19,9 @@ from typing import Any
 import yaml
 
 from mpcore.fs import sha256_hex, write_file_locked
+from mpcore.resource import ManifestError, owned_yaml_edit
 
 _V8 = re.compile(r"(?m)^config-version:[ \t]*[\"']?(\d+)")
-_DQ = re.compile(r'"((?:[^"\\]|\\.)*)"')
-_KEY_LINE = re.compile(r"^( *)([A-Za-z0-9_][A-Za-z0-9_.-]*):(.*)$")
 
 
 class CpaConfigError(ValueError):
@@ -41,88 +39,51 @@ def _quote(value: Any) -> str:
     return json.dumps(str(value), ensure_ascii=True)
 
 
-def _indent_of(line: str) -> int:
-    return len(line) - len(line.lstrip(" "))
+def _node_data(node: yaml.Node) -> Any:
+    """Construct a plain Python value from a composed PyYAML node without re-parsing."""
+    loader = yaml.SafeLoader("")
+    try:
+        return loader.construct_object(node, deep=True)
+    finally:
+        loader.dispose()
 
 
-def _is_quiet(line: str) -> bool:
-    """Blank or comment-only line: belongs to no key and ends no block."""
-    stripped = line.strip()
-    return not stripped or stripped.startswith("#")
+def _parse_yaml_doc(text: str) -> dict[Any, Any]:
+    """Parse ``text`` as a YAML mapping without echoing secret-bearing parser messages."""
+    try:
+        doc = yaml.safe_load(text)
+    except yaml.YAMLError:
+        raise CpaConfigError("config_not_yaml") from None
+    if not isinstance(doc, dict):
+        raise CpaConfigError("config_not_a_mapping")
+    return doc
 
 
-def _parse_scalar(raw: str) -> str:
-    raw = raw.strip()
-    match = _DQ.match(raw)
-    if match:
-        try:
-            return json.loads('"' + match.group(1) + '"')
-        except ValueError:
-            return match.group(1)
-    if raw.startswith("'"):
-        end = raw.find("'", 1)
-        return raw[1:end] if end > 0 else raw[1:]
-    return raw.split(" #", 1)[0].strip()
+def _edit_or_raise(
+    text: str,
+    key_path: Sequence[str],
+    patch_fn: Callable[[Any, int, int], str],
+    error_code: str,
+    *,
+    allow_missing: bool = False,
+) -> str:
+    try:
+        return owned_yaml_edit(text, key_path=key_path, patch_fn=patch_fn, allow_missing=allow_missing).text
+    except ManifestError:
+        raise CpaConfigError(error_code) from None
 
 
-def _parse_field(line: str) -> tuple[str | None, str | None]:
-    """``key: value`` (optionally after ``- ``) -> (key, raw value); other lines -> (None, None)."""
-    body = line.strip()
-    if body.startswith("- "):
-        body = body[2:].lstrip()
-    match = re.match(r'("(?:[^"\\]|\\.)*"|[A-Za-z0-9_.-]+):(?:[ \t]+(.*))?\Z', body)
-    if not match:
-        return None, None
-    return _parse_scalar(match.group(1)), (match.group(2) or "")
-
-
-def _child_block(lines: Sequence[str], start: int, end: int, indent: int) -> tuple[int, int]:
-    """Child line range of the key at ``start``; same-indent ``- `` items belong to the child."""
-    k = start + 1
-    while k < end:
-        line = lines[k]
-        if not _is_quiet(line):
-            ind = _indent_of(line)
-            if ind < indent or (ind == indent and not line.lstrip().startswith("- ")):
-                break
-        k += 1
-    while k > start + 1 and _is_quiet(lines[k - 1]):
-        k -= 1
-    return start + 1, k
-
-
-def _list_items(lines: Sequence[str], lo: int, hi: int) -> tuple[tuple[int, int], list[tuple[int, int]]]:
-    """List range -> (leading comment range, [(start, end)] of the shallowest ``- `` items)."""
-    starts = [k for k in range(lo, hi) if lines[k].lstrip().startswith("- ")]
-    if not starts:
-        return (lo, hi), []
-    dash = min(_indent_of(lines[k]) for k in starts)
-    starts = [k for k in starts if _indent_of(lines[k]) == dash]
-    spans = [(s, starts[i + 1] if i + 1 < len(starts) else hi) for i, s in enumerate(starts)]
-    return (lo, starts[0]), spans
-
-
-def _describe_group(item_lines: Sequence[str]) -> dict[str, Any]:
-    """One group -> its ``name``/``base-url``/``prefix`` scalars, ``models`` names and ``keys`` api-keys.
-
-    CPA saves sub-lists compactly: a ``- name:`` under ``models:`` may share the group key indent;
-    such lines are list items, not the group's own fields.
-    """
-    inner = _indent_of(item_lines[0]) + 2
-    out: dict[str, Any] = {"models": [], "keys": []}
-    section = None
-    for index, line in enumerate(item_lines):
-        if _is_quiet(line):
-            continue
-        key, value = _parse_field(line)
-        if index == 0 or (_indent_of(line) == inner and not line.lstrip().startswith("- ")):
-            section = key
-            if key in ("name", "base-url", "prefix") and value:
-                out[key] = _parse_scalar(value)
-        elif section == "models" and key == "name" and line.lstrip().startswith("- ") and value:
-            out["models"].append(_parse_scalar(value))
-        elif section == "keys" and key == "api-key" and value:
-            out["keys"].append(_parse_scalar(value))
+def _group_description(group: Any) -> dict[str, Any]:
+    """Summarize one parsed provider group into its scalar identity, model names, and api-keys."""
+    if not isinstance(group, Mapping):
+        return {"models": [], "keys": []}
+    out: dict[str, Any] = {
+        "models": [m.get("name") for m in group.get("models") or [] if isinstance(m, Mapping) and m.get("name")],
+        "keys": [k.get("api-key") for k in group.get("keys") or [] if isinstance(k, Mapping) and k.get("api-key")],
+    }
+    for field in ("name", "base-url", "prefix"):
+        if group.get(field) is not None:
+            out[field] = group[field]
     return out
 
 
@@ -163,44 +124,6 @@ def render_group(group: Mapping[str, Any], dash: int) -> list[str]:
     return out
 
 
-def _flow_groups(value: str, provider: str) -> list[dict[str, Any]]:
-    try:
-        flow = json.loads(value)
-    except ValueError as exc:
-        raise CpaConfigError(f"{provider}_list_unreadable") from exc
-    if not isinstance(flow, list) or not all(isinstance(item, dict) for item in flow):
-        raise CpaConfigError(f"{provider}_flow_not_object_list")
-    return flow
-
-
-def _flow_description(group: Mapping[str, Any]) -> dict[str, Any]:
-    return {"name": group.get("name"), "base-url": group.get("base-url"), "prefix": group.get("prefix"),
-            "models": [m.get("name") for m in group.get("models") or [] if isinstance(m, dict)],
-            "keys": [k.get("api-key") for k in group.get("keys") or [] if isinstance(k, dict)]}
-
-
-def read_provider_groups(text: str, provider: str) -> list[dict[str, Any]]:
-    """Descriptions of every group under ``api-keys.<provider>`` (block or flow style)."""
-    lines = text.split("\n")
-    top = next((i for i, line in enumerate(lines) if re.match(r"api-keys:", line)), None)
-    if top is None:
-        return []
-    lo, hi = _child_block(lines, top, len(lines), 0)
-    kids = [k for k in range(lo, hi) if not _is_quiet(lines[k])]
-    child = _indent_of(lines[kids[0]]) if kids else 4
-    at = next((k for k in kids if _indent_of(lines[k]) == child and _parse_field(lines[k])[0] == provider), None)
-    if at is None:
-        return []
-    value = (_parse_field(lines[at])[1] or "").split(" #", 1)[0].strip()
-    if value == "[]":
-        return []
-    if value:
-        return [_flow_description(group) for group in _flow_groups(value, provider)]
-    sub_lo, sub_hi = _child_block(lines, at, hi, child)
-    _, spans = _list_items(lines, sub_lo, sub_hi)
-    return [_describe_group(lines[s:e]) for s, e in spans]
-
-
 def _group_as_json(group: Mapping[str, Any]) -> dict[str, Any]:
     """CPA's JSON form of a group rendered by :func:`render_group` (for flow-style lists)."""
     out: dict[str, Any] = {"name": group["name"]}
@@ -208,16 +131,27 @@ def _group_as_json(group: Mapping[str, Any]) -> dict[str, Any]:
         if group.get(field) not in (None, "", {}):
             out[field] = group[field]
     if group.get("models"):
-        out["models"] = []
-        for model in group["models"]:
-            item: dict[str, Any] = {"name": model["name"]}
-            if model.get("alias"):
-                item["alias"] = model["alias"]
-            if model.get("thinking_levels"):
-                item["thinking"] = {"levels": list(model["thinking_levels"])}
-            out["models"].append(item)
+        out["models"] = [
+            {
+                "name": m["name"],
+                **({"alias": m["alias"]} if m.get("alias") else {}),
+                **({"thinking": {"levels": list(m["thinking_levels"])}} if m.get("thinking_levels") else {}),
+            }
+            for m in group["models"]
+        ]
     out["keys"] = [dict(key) for key in group.get("keys") or []]
     return out
+
+
+def read_provider_groups(text: str, provider: str) -> list[dict[str, Any]]:
+    """Descriptions of every group under ``api-keys.<provider>`` (block or flow style)."""
+    api_keys = _parse_yaml_doc(text).get("api-keys")
+    if not isinstance(api_keys, Mapping) or api_keys.get(provider) is None:
+        return []
+    raw = api_keys[provider]
+    if not isinstance(raw, list) or not all(isinstance(item, Mapping) for item in raw):
+        raise CpaConfigError(f"{provider}_flow_not_object_list")
+    return [_group_description(group) for group in raw]
 
 
 def splice_provider_groups(
@@ -229,110 +163,118 @@ def splice_provider_groups(
     A flow-style list made only of our groups is converted to block style. With foreign groups it is
     refused, unless ``rewrite_flow`` keeps the flow line and rewrites only our objects in it.
     """
-    lines = text.split("\n")
-    top = next((i for i, line in enumerate(lines) if re.match(r"api-keys:", line)), None)
-    if top is None:
+    doc = _parse_yaml_doc(text)
+    if "api-keys" not in doc:
         if not groups:
             return text
-        body = ["api-keys:", f"    {provider}:"] + [ln for g in groups for ln in render_group(g, 8)]
-        return text.rstrip("\n") + "\n" + "\n".join(body) + "\n"
-    _, inline = _parse_field(lines[top])
-    if (inline or "").split("#", 1)[0].strip() not in ("", "{}"):
+        body = "\n".join(["api-keys:", f"    {provider}:"] + [ln for g in groups for ln in render_group(g, 8)]) + "\n"
+        return _edit_or_raise(
+            text, ("api-keys",),
+            lambda _n, s, _e: ("\n" if s and text[s - 1] != "\n" else "") + body,
+            "api_keys_edit_rejected", allow_missing=True,
+        )
+    api_keys = doc["api-keys"]
+    if api_keys is None or (isinstance(api_keys, Mapping) and not api_keys):
+        if not groups:
+            return text
+        rendered = "\n" + "\n".join([f"    {provider}:"] + [ln for g in groups for ln in render_group(g, 8)])
+        return _edit_or_raise(text, ("api-keys",), lambda _n, _s, _e: rendered, "api_keys_edit_rejected")
+    if not isinstance(api_keys, Mapping):
         raise CpaConfigError("api_keys_flow_style")
-    lo, hi = _child_block(lines, top, len(lines), 0)
-    kids = [k for k in range(lo, hi) if not _is_quiet(lines[k])]
-    child = _indent_of(lines[kids[0]]) if kids else 4
-    at = next((k for k in kids if _indent_of(lines[k]) == child and _parse_field(lines[k])[0] == provider), None)
-    dash = child + max(2, child)
-    if at is None:
+
+    def _patch_api_keys(node: Any, start: int, end: int) -> str:
+        if not isinstance(node, yaml.MappingNode) or node.flow_style:
+            raise CpaConfigError("api_keys_flow_style")
+        child = node.value[0][0].start_mark.column if node.value else 4
+        default_dash = child + max(2, child)
+        pair = next(((k, v) for k, v in node.value if isinstance(k, yaml.ScalarNode) and k.value == provider), None)
+        if pair is None:
+            return text[start:end]
+        _, pnode = pair
+        pstart, pend = pnode.start_mark.index, min(end, _value_end(pnode))
+        replacement = _splice_provider_node(text, pnode, pstart, pend, provider, ours, groups, default_dash, rewrite_flow)
+        if replacement == text[pstart:pend]:
+            return text[start:end]
+        return text[start:pstart] + replacement + text[pend:end]
+
+    if provider not in api_keys:
         if not groups:
             return text
-        insert = [" " * child + f"{provider}:"] + [ln for g in groups for ln in render_group(g, dash)]
-        head = ["api-keys:"] if (inline or "").split("#", 1)[0].strip() == "{}" else [lines[top]]
-        return "\n".join(lines[:top] + head + lines[top + 1:hi] + insert + lines[hi:])
-    value = (_parse_field(lines[at])[1] or "").split(" #", 1)[0].strip()
-    if value and value != "[]":
-        flow = _flow_groups(value, provider)
-        foreign = [group for group in flow if not ours(_flow_description(group))]
+        child = 4
+
+        def _check_parent(node: Any, start: int, end: int) -> str:
+            nonlocal child
+            if not isinstance(node, yaml.MappingNode) or node.flow_style:
+                raise CpaConfigError("api_keys_flow_style")
+            if node.value:
+                child = node.value[0][0].start_mark.column
+            return text[start:end]
+
+        _edit_or_raise(text, ("api-keys",), _check_parent, "api_keys_edit_rejected")
+        dash = child + max(2, child)
+        block = "\n".join([" " * child + f"{provider}:"] + [ln for g in groups for ln in render_group(g, dash)]) + "\n"
+        return _edit_or_raise(
+            text, ("api-keys", provider),
+            lambda _n, s, _e: ("\n" if s and text[s - 1] != "\n" else "") + block,
+            f"{provider}_edit_rejected", allow_missing=True,
+        )
+
+    return _edit_or_raise(text, ("api-keys",), _patch_api_keys, f"{provider}_edit_rejected")
+
+
+def _value_end(node: yaml.Node) -> int:
+    if isinstance(node, yaml.MappingNode) and not node.flow_style and node.value:
+        return _value_end(node.value[-1][1])
+    if isinstance(node, yaml.SequenceNode) and not node.flow_style and node.value:
+        return _value_end(node.value[-1])
+    return node.end_mark.index
+
+
+def _splice_provider_node(
+    text: str, node: Any, start: int, end: int, provider: str,
+    ours: Callable[[Mapping[str, Any]], bool], groups: Sequence[Mapping[str, Any]],
+    default_dash: int, rewrite_flow: bool,
+) -> str:
+    if isinstance(node, yaml.ScalarNode) and node.tag == "tag:yaml.org,2002:null":
+        if not groups:
+            return text[start:end]
+        return "\n" + "\n".join(ln for g in groups for ln in render_group(g, default_dash))
+    if not isinstance(node, yaml.SequenceNode):
+        raise CpaConfigError(f"{provider}_flow_not_object_list")
+    items_data = _node_data(node)
+    if not isinstance(items_data, list) or not all(isinstance(item, Mapping) for item in items_data):
+        raise CpaConfigError(f"{provider}_flow_not_object_list")
+    if node.flow_style:
+        if not items_data:
+            return text[start:end] if not groups else "\n" + "\n".join(ln for g in groups for ln in render_group(g, default_dash))
+        foreign = [group for group in items_data if not ours(_group_description(group))]
         if foreign:
             if not rewrite_flow:
                 raise CpaConfigError(f"{provider}_flow_list_has_foreign_groups")
-            line = " " * child + f"{provider}: " + json.dumps(
-                foreign + [_group_as_json(group) for group in groups], ensure_ascii=False)
-            return "\n".join(lines[:at] + [line] + lines[at + 1:])
-        sub_lo = sub_hi = at + 1
-    elif value == "[]":
-        sub_lo = sub_hi = at + 1
-    else:
-        sub_lo, sub_hi = _child_block(lines, at, hi, child)
-    pre, spans = _list_items(lines, sub_lo, sub_hi)
-    kept = list(lines[pre[0]:pre[1]])
-    for s, e in spans:
-        if not ours(_describe_group(lines[s:e])):
-            kept += lines[s:e]
-    if spans:
-        dash = _indent_of(lines[spans[0][0]])
-    new_items = kept + [ln for g in groups for ln in render_group(g, dash)]
-    has_items = any(line.lstrip().startswith("- ") for line in new_items)
-    key_line = " " * child + f"{provider}:" + ("" if has_items else " []")
-    return "\n".join(lines[:at] + [key_line] + new_items + lines[sub_hi:])
+            return json.dumps(foreign + [_group_as_json(group) for group in groups], ensure_ascii=False)
+        return "[]" if not groups else "\n" + "\n".join(ln for g in groups for ln in render_group(g, default_dash))
+    dash = node.start_mark.column
+    starts = [text.rfind("\n", 0, item.start_mark.index) + 1 for item in node.value]
+    kept: list[str] = []
+    removed = False
+    for idx, data in enumerate(items_data):
+        s_line, e_line = starts[idx], starts[idx + 1] if idx + 1 < len(node.value) else end
+        if ours(_group_description(data)):
+            removed = True
+        else:
+            kept.append(text[s_line:e_line].rstrip("\n"))
+    rendered = [ln for g in groups for ln in render_group(g, dash)]
+    if not removed and not rendered:
+        return text[start:end]
+    return "[]" if not (kept or rendered) else "\n".join([*kept, *rendered])[dash:]
 
 
 # ── Nested scalar block (e.g. upstream.claude.header-defaults) ──────────
 
-def _split_keep(text: str) -> list[str]:
-    parts = text.split("\n")
-    out = [part + "\n" for part in parts[:-1]]
-    if parts[-1]:
-        out.append(parts[-1])
-    return out
-
-
-def _key_match(line: str) -> re.Match[str] | None:
-    return _KEY_LINE.match(line.rstrip("\r\n"))
-
-
-def _region_end(lines: Sequence[str], i: int) -> int:
-    j = i + 1
-    while j < len(lines) and (_is_quiet(lines[j]) or _indent_of(lines[j]) > _indent_of(lines[i])):
-        j += 1
-    return j
-
-
-def _child_keys(lines: Sequence[str], lo: int, hi: int) -> tuple[int | None, dict[str, list[int]]]:
-    child, found = None, {}
-    for j in range(lo, hi):
-        if _is_quiet(lines[j]):
-            continue
-        if child is None:
-            child = _indent_of(lines[j])
-        match = _key_match(lines[j])
-        if match and len(match.group(1)) == child:
-            found.setdefault(match.group(2), []).append(j)
-    return child, found
-
-
-def _no_value(rest: str) -> bool:
-    rest = rest.strip()
-    return not rest or rest.startswith("#")
-
-
-def _block_scalar(rest: str, where: str) -> str:
-    value = rest.strip()
-    if value[:1] == '"':
-        match = re.match(r'"((?:[^"\\]|\\.)*)"\s*(#.*)?$', value)
-        if match:
-            try:
-                return json.loads('"' + match.group(1) + '"')
-            except ValueError:
-                pass
-    elif value[:1] == "'":
-        match = re.match(r"'((?:[^']|'')*)'\s*(#.*)?$", value)
-        if match:
-            return match.group(1).replace("''", "'")
-    elif value and value[0] not in "|>{[&*!%@`":
-        return re.split(r"\s+#", value, maxsplit=1)[0].rstrip()
-    raise CpaConfigError(f"{where} is not a single-line scalar")
+def _scalar_value(node: yaml.Node, where: str) -> str:
+    if not isinstance(node, yaml.ScalarNode) or node.tag == "tag:yaml.org,2002:null" or node.style in ("|", ">") or "\n" in node.value:
+        raise CpaConfigError(f"{where} is not a single-line scalar")
+    return str(node.value)
 
 
 def locate_scalars(text: str, path: Sequence[str], keys: Sequence[str]
@@ -342,64 +284,66 @@ def locate_scalars(text: str, path: Sequence[str], keys: Sequence[str]
     Returns (lines with endings, child indent, {key: value}, {key: line index}, last content line).
     Raises CpaConfigError when a path segment is missing, duplicated, or not a block mapping.
     """
-    lines = _split_keep(text)
-    lo, hi, i, walked = 0, len(lines), None, []
-    for name in path:
-        if i is None:
-            found: dict[str, list[int]] = {}
-            for j, line in enumerate(lines):
-                match = _key_match(line)
-                if match and match.group(1) == "":
-                    found.setdefault(match.group(2), []).append(j)
-        else:
-            _, found = _child_keys(lines, lo, hi)
-        walked.append(name)
-        where = ".".join(walked)
-        hits = found.get(name, [])
-        if not hits:
-            raise CpaConfigError(f"{where} not found")
-        if len(hits) > 1:
-            raise CpaConfigError(f"{where} appears {len(hits)} times")
-        i = hits[0]
-        if not _no_value(_key_match(lines[i]).group(3)):
-            raise CpaConfigError(f"{where} is not a block mapping")
-        lo, hi = i + 1, _region_end(lines, i)
-    child, found = _child_keys(lines, lo, hi)
-    if child is None:
-        child = _indent_of(lines[i]) + 2
     current: dict[str, str] = {}
     at: dict[str, int] = {}
-    for key in keys:
-        where = ".".join((*path, key))
-        hits = found.get(key, [])
-        if len(hits) > 1:
-            raise CpaConfigError(f"{where} appears {len(hits)} times")
-        if hits:
-            rest = _key_match(lines[hits[0]]).group(3)
-            if _no_value(rest):
-                raise CpaConfigError(f"{where} is not a single-line scalar")
-            current[key] = _block_scalar(rest, where)
-            at[key] = hits[0]
-    last = max([j for j in range(lo, hi) if not _is_quiet(lines[j])] or [i])
-    return lines, child, current, at, last
+    child_indent, last_line = 2, 0
+
+    def _inspect(node: Any, start: int, end: int) -> str:
+        nonlocal child_indent, last_line
+        if not isinstance(node, yaml.MappingNode) or node.flow_style:
+            raise CpaConfigError(f"{'.'.join(path)} is not a block mapping")
+        child_indent = node.value[0][0].start_mark.column if node.value else node.start_mark.column + 2
+        last_line = node.value[-1][1].end_mark.line if node.value else node.start_mark.line
+        pairs = {k.value: (k, v) for k, v in node.value if isinstance(k, yaml.ScalarNode)}
+        for key in keys:
+            if key in pairs:
+                key_node, val_node = pairs[key]
+                current[key] = _scalar_value(val_node, ".".join((*path, key)))
+                at[key] = key_node.start_mark.line
+        return text[start:end]
+
+    try:
+        owned_yaml_edit(text, key_path=tuple(path), patch_fn=_inspect)
+    except ManifestError as exc:
+        msg = str(exc).lower()
+        code = "duplicate key" if "duplicate" in msg else ("not found" if "missing" in msg else "is not a block mapping")
+        raise CpaConfigError(f"{'.'.join(path)} {code}") from None
+    return text.splitlines(keepends=True), child_indent, current, at, last_line
 
 
 def set_scalars(text: str, path: Sequence[str], want: Sequence[tuple[str, str]]) -> str:
-    """Rewrite differing scalars as double-quoted lines and append missing keys at the block end."""
-    lines, child, current, at, last = locate_scalars(text, path, [key for key, _ in want])
-    new = list(lines)
-    missing = []
-    for key, value in want:
+    """Rewrite differing scalars as double-quoted values and append missing keys at the block end."""
+    missing_pairs: list[tuple[str, str]] = []
+    child = 2
+
+    def _patch(node: Any, start: int, end: int) -> str:
+        nonlocal child
+        if not isinstance(node, yaml.MappingNode) or node.flow_style:
+            raise CpaConfigError(f"{'.'.join(path)} is not a block mapping")
+        child = node.value[0][0].start_mark.column if node.value else node.start_mark.column + 2
+        pairs = {k.value: v for k, v in node.value if isinstance(k, yaml.ScalarNode)}
+        edits: list[tuple[int, int, str]] = []
+        for key, value in want:
+            if key in pairs:
+                if _scalar_value(pairs[key], ".".join((*path, key))) != value:
+                    edits.append((pairs[key].start_mark.index - start, pairs[key].end_mark.index - start,
+                                  json.dumps(value, ensure_ascii=False)))
+            else:
+                missing_pairs.append((key, value))
+        out = text[start:end]
+        for lo, hi, repl in sorted(edits, reverse=True):
+            out = out[:lo] + repl + out[hi:]
+        return out
+
+    updated = _edit_or_raise(text, tuple(path), _patch, f"{'.'.join(path)} edit rejected")
+    for key, value in missing_pairs:
         line = f"{' ' * child}{key}: {json.dumps(value, ensure_ascii=False)}\n"
-        if key not in at:
-            missing.append(line)
-        elif current[key] != value:
-            new[at[key]] = line
-    if missing:
-        if not new[last].endswith("\n"):
-            new[last] += "\n"
-        new[last + 1:last + 1] = missing
-    return "".join(new)
+        updated = _edit_or_raise(
+            updated, (*path, key),
+            lambda _n, s, _e, ln=line, cur=updated: ("\n" if s and cur[s - 1] != "\n" else "") + ln,
+            f"{'.'.join((*path, key))} insert rejected", allow_missing=True,
+        )
+    return updated
 
 
 # ── Writes ──────────────────────────────────────────────────────────────

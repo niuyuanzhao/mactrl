@@ -66,7 +66,7 @@ def _write_profile(
     return profile, plist_dir
 
 
-def test_load_profile_lite_expands_templates_loads_host_and_env_precedence(
+def test_service_bundle_expands_templates_loads_host_and_env_precedence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     profile_path, _ = _write_profile(tmp_path)
@@ -74,7 +74,7 @@ def test_load_profile_lite_expands_templates_loads_host_and_env_precedence(
     monkeypatch.delenv("MACTRL_PROFILE", raising=False)
     monkeypatch.delenv("MACCTL_PROFILE", raising=False)
 
-    prof = gw_commands._load_profile_lite(profile_path)
+    prof = gw_commands.load_service_profile_bundle(profile_path)
     assert prof is not None
     home = str(Path.home())
     assert prof.state_dir == f"{home}/state-test"
@@ -94,9 +94,42 @@ def test_load_profile_lite_expands_templates_loads_host_and_env_precedence(
     other = tmp_path / "other.yaml"
     other.write_text('state_dir: "/tmp/other-state"\ncache_dir: "/tmp/other-cache"\nservices: []\n', encoding="utf-8")
     monkeypatch.setenv("MACCTL_PROFILE", str(other))
-    assert gw_commands._load_profile_lite().state_dir == "/tmp/other-state"
+    assert gw_commands.load_service_profile_bundle().state_dir == "/tmp/other-state"
     monkeypatch.setenv("MACTRL_PROFILE", str(profile_path))
-    assert gw_commands._load_profile_lite().state_dir == f"{home}/state-test"
+    assert gw_commands.load_service_profile_bundle().state_dir == f"{home}/state-test"
+
+
+@pytest.mark.parametrize(
+    ("suffix", "doc"),
+    [
+        ("yaml", 'containers:\n  gateway:\n    settings_dir: "{profile_dir}/settings"\n    cpa_settings: cpa.yaml\n'),
+        ("json", '{"containers":{"gateway":{"settings_dir":"{profile_dir}/settings","cpa_settings":"cpa.yaml"}}}'),
+        ("toml", '[containers.gateway]\nsettings_dir = "{profile_dir}/settings"\ncpa_settings = "cpa.yaml"\n'),
+    ],
+)
+def test_ucp_ctl_container_projection_and_missing_host(tmp_path, monkeypatch, suffix, doc):
+    profile = tmp_path / f"profile.{suffix}"
+    profile.write_text(doc)
+    (tmp_path / "cpa.yaml").write_text("cpa_conf: conf.yaml\n")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("MPGATEWAY_SETTINGS_DIR", raising=False)
+    seen = []
+    monkeypatch.setitem(gw_commands._SYNCS, "codex-features", lambda path, **_: seen.append(path) or SyncOutcome("ok", True))
+    assert gw_commands.main(["--profile", str(profile), "codex-features", "--check"]) == 0
+    assert seen == [tmp_path / "settings" / "codex-features.json"]
+    bundle = gw_commands.load_service_profile_bundle(profile)
+    assert bundle.host.anchor.executable == tmp_path / "home/Applications/Workspace Host.app/Contents/MacOS/workspace-host"
+    assert gw_commands.resolve_cpa_settings(bundle, env={}).cpa_conf == tmp_path / "conf.yaml"
+
+
+def test_wrapper_manifest_bypasses_profile_loader(tmp_path, monkeypatch, capsys):
+    def unexpected_load(*args, **kwargs):
+        pytest.fail("Wrapper discovery must not load a profile")
+
+    monkeypatch.setattr(gw_commands, "load_service_profile_bundle", unexpected_load)
+    for flags in ([], ["--profile", str(tmp_path / "missing.yaml")], ["claude-features"]):
+        assert gw_commands.main([*flags, "--wrapper-manifest"]) == 0
+        assert json.loads(capsys.readouterr().out) == gw_manifest.wrapper_manifest()
 
 
 def test_ucp_ctl_settings_dir_resolution_and_feature_commands(
@@ -521,12 +554,13 @@ def test_cpa_state_dir_and_brew_prefix_honor_mactrl_env(tmp_path: Path, monkeypa
     assert res["status"] in ("ok", "changed")
     assert seen_records == [mactrl_state / "cpa" / "cliproxyapi-version.json"]
 
-    # P-26: _default_brew_prefix honors MACTRL_BREW_PREFIX ahead of legacy/HOMEBREW_PREFIX
-    assert gw_commands._default_brew_prefix({
+    profile_path, _ = _write_profile(tmp_path)
+    bundle = gw_commands.load_service_profile_bundle(profile_path, env={
         "MACTRL_BREW_PREFIX": "/custom/mactrl",
         "MACOS_PLATFORM_BREW_PREFIX": "/custom/legacy",
         "HOMEBREW_PREFIX": "/custom/hb",
-    }) == "/custom/mactrl"
+    })
+    assert bundle.services[0].environment_variables["BREW_PREFIX"] == "/custom/mactrl"
 
 
 def test_ucp_ctl_cpa_fingerprint_dry_run_and_overrides_invalid_args_before_restart(
@@ -603,7 +637,7 @@ def test_cpa_overrides_install_retires_legacy_agent_before_bootstrapping_new_age
         encoding="utf-8",
     )
 
-    profile = gw_commands._load_profile_lite(profile_path)
+    profile = gw_commands.load_service_profile_bundle(profile_path)
     assert profile is not None
     assert profile.service_retired_labels == {new_label: [legacy_label]}
     home_str = str(Path.home())
@@ -745,10 +779,18 @@ def test_s49_ucp_ctl_profile_plugins_vars_cpa_settings_and_cpa_keys_without_env(
         "enabled_modules:\n"
         "  - gateway-cutover\n"
         "plugins:\n"
+        "  - name: disabled-cpa\n"
+        "    enabled: false\n"
+        "    manifest: disabled.yaml\n"
+        "    vars: {cpa_settings: disabled.yaml, gateway_settings_dir: disabled}\n"
+        "  - name: inactive-cpa\n"
+        "    module: disabled-module\n"
+        "    manifest: inactive.yaml\n"
+        "    vars: {cpa_settings: inactive.yaml, gateway_settings_dir: inactive}\n"
         "  - source: github:example/uniclaudeproxy@main\n"
         "    module: gateway-cutover\n"
         "    vars:\n"
-        '      cpa_settings: "{profile_dir}/../gateway/cpa.yaml"\n'
+        '      cpa_settings: "../gateway/cpa.yaml"\n'
         '      gateway_settings_dir: "{state_dir}/gateway/settings"\n',
         encoding="utf-8",
     )
@@ -764,16 +806,31 @@ def test_s49_ucp_ctl_profile_plugins_vars_cpa_settings_and_cpa_keys_without_env(
     ):
         monkeypatch.delenv(var, raising=False)
 
-    prof = gw_commands._load_profile_lite(profile_path)
+    read_text = Path.read_text
+    profile_reads = []
+
+    def observe_read(path, *args, **kwargs):
+        assert path.name not in ("disabled.yaml", "inactive.yaml")
+        if path == profile_path:
+            profile_reads.append(path)
+        return read_text(path, *args, **kwargs)
+
+    for name in ("disabled.yaml", "inactive.yaml"):
+        (profiles_dir / name).write_text("schema_version: 1\nname: " + name.removesuffix(".yaml"))
+    monkeypatch.setattr(Path, "read_text", observe_read)
+    prof = gw_commands.load_service_profile_bundle(profile_path)
     assert prof is not None
+    assert list(prof.plugins_vars) == ["uniclaudeproxy"]
     resolved = gw_commands.resolve_cpa_settings(prof)
     assert resolved.cpa_conf == conf
     assert resolved.cpa_specs_dir == specs_dir.resolve()
     assert resolved.docker_data_root == data_root
     assert gw_commands._resolve_gateway_settings_dir(prof) == gw_settings_dir
 
-    # Standalone cpa-overrides --check succeeds using workstation.yaml without MPGATEWAY_CPA_SETTINGS.
+    # Standalone dispatch reads the profile once and resolves inline vars without an installed plugin.
+    profile_reads.clear()
     assert gw_commands.main(["--profile", str(profile_path), "cpa-overrides", "--check"]) == 0
+    assert profile_reads == [profile_path]
     capsys.readouterr()
 
     # Standalone cpa-keys aistudio --status and write resolve spec, conf, and env file from cpa.yaml.

@@ -303,6 +303,68 @@ def _reconciler(args: argparse.Namespace, *, integration: Any | None = None) -> 
     return SettingsReconciler(settings, decls, rotate_dir=rotate, replace=bool(getattr(args, "replace", False))), [d.owner for d in decls]
 
 
+def run_owner_cleanups(
+    owners: Sequence[str],
+    *,
+    home: Path,
+    agents_dir: Path,
+    check: bool = False,
+    lsregister: str = LSREGISTER,
+) -> list[str]:
+    """Run conditional native-shadow, URL-handler, and retired-symlink cleanups for ``owners``."""
+    messages: list[str] = []
+    verb = "would remove" if check else "removed"
+    if "autoupdater" in owners:
+        shadow = remove_native_shadow(home, check=check)
+        if shadow:
+            messages.append(f"Native Claude install shadowing Homebrew: {verb} " + ", ".join(shadow))
+    if "deeplink" in owners:
+        app = remove_url_handler(home, check=check, lsregister=lsregister)
+        if app is not None:
+            messages.append(f"Claude Code URL handler: {verb} {app}")
+    if "subagent-routing" in owners:
+        retired = remove_retired_agent_symlinks(agents_dir, check=check)
+        if retired:
+            names = ", ".join(path.name for path in retired)
+            messages.append(f"Retired subagent symlinks: {verb} {names}")
+    return messages
+
+
+def sync_claude_files(
+    *,
+    source: Path | None,
+    dest: Path | None = None,
+    block_name: str = BLOCK_NAME,
+    legacy_names: Sequence[str] = (),
+    tools_source: Path | None = None,
+    tools_dest: Path | None = None,
+    check: bool = False,
+    uninstall: bool = False,
+) -> tuple[str | None, str | None, Path | None, Path | None]:
+    """Reconcile CLAUDE.md import block and optional ``claude-select-tools.txt`` in one pass.
+
+    Returns ``(md_outcome, tools_outcome, resolved_tools_source, resolved_tools_dest)``.
+    """
+    md_outcome = None
+    if source is not None:
+        md_dest = dest or config_dir() / "CLAUDE.md"
+        md_outcome = sync_import_block(
+            md_dest, source, name=block_name, legacy_names=legacy_names, check=check, uninstall=uninstall,
+        )
+    tools_outcome = None
+    resolved_tools_src = tools_source
+    resolved_tools_dest = tools_dest
+    if not uninstall:
+        if resolved_tools_src is None and source is not None:
+            sibling = source.parent / "claude-select-tools.txt"
+            if sibling.is_file():
+                resolved_tools_src = sibling
+        if resolved_tools_src is not None:
+            resolved_tools_dest = tools_dest or default_tools_dest()
+            tools_outcome = sync_tools_file(resolved_tools_src, resolved_tools_dest, check=check)
+    return md_outcome, tools_outcome, resolved_tools_src, resolved_tools_dest
+
+
 def _cmd_apply(args: argparse.Namespace, *, uninstall: bool) -> int:
     integration = _resolve_integration_settings(args)
     reconciler, owners = _reconciler(args, integration=integration)
@@ -363,35 +425,13 @@ def _cmd_apply(args: argparse.Namespace, *, uninstall: bool) -> int:
     settings_file = Path(args.settings) if args.settings else config_dir() / "settings.json"
     side_changed = staged_kill_guard_changed
     try:
-        if "autoupdater" in owners:
-            shadow = remove_native_shadow(home, check=check)
-            if shadow:
-                side_changed = True
-                msg = (f"Native Claude install shadowing Homebrew: {'would remove' if check else 'removed'} "
-                       + ", ".join(shadow))
-                actions.append(msg)
-                if not emit_json:
-                    print(msg)
-                status = status or int(check)
-        if "deeplink" in owners:
-            app = remove_url_handler(home, check=check, lsregister=args.lsregister)
-            if app is not None:
-                side_changed = True
-                msg = f"Claude Code URL handler: {'would remove' if check else 'removed'} {app}"
-                actions.append(msg)
-                if not emit_json:
-                    print(msg)
-                status = status or int(check)
-        if "subagent-routing" in owners:
-            retired = remove_retired_agent_symlinks(settings_file.parent / "agents", check=check)
-            if retired:
-                side_changed = True
-                names = ", ".join(path.name for path in retired)
-                msg = f"Retired subagent symlinks: {'would remove' if check else 'removed'} {names}"
-                actions.append(msg)
-                if not emit_json:
-                    print(msg)
-                status = status or int(check)
+        for msg in run_owner_cleanups(owners, home=home, agents_dir=settings_file.parent / "agents",
+                                      check=check, lsregister=args.lsregister):
+            side_changed = True
+            actions.append(msg)
+            if not emit_json:
+                print(msg)
+            status = status or int(check)
         tools_src = Path(args.tools_source) if args.tools_source else integration.claude_select_tools_source
         if tools_src is not None and not args.only:
             tools_dest = default_tools_dest({**os.environ, "HOME": str(home)}) if args.home else default_tools_dest()
@@ -449,14 +489,14 @@ def sync_respawn_optouts(
         print(f"{owner}: settings unchanged: {error}", file=sys.stderr)
     status = 1 if report.errors or (check and report.changed) else 0
     try:
-        shadow = remove_native_shadow(target_home, check=check)
-        if shadow:
-            print(f"Native Claude install shadowing Homebrew: {'would remove' if check else 'removed'} "
-                  + ", ".join(shadow))
-            status = status or int(check)
-        app = remove_url_handler(target_home, check=check, lsregister=lsregister)
-        if app is not None:
-            print(f"Claude Code URL handler: {'would remove' if check else 'removed'} {app}")
+        for msg in run_owner_cleanups(
+            ("autoupdater", "deeplink"),
+            home=target_home,
+            agents_dir=target_settings.parent / "agents",
+            check=check,
+            lsregister=lsregister,
+        ):
+            print(msg)
             status = status or int(check)
     except OSError as exc:
         print(f"Opt-out cleanup failed: {exc}", file=sys.stderr)
@@ -479,8 +519,7 @@ def _cmd_claude_md(args: argparse.Namespace) -> int:
     integration = _resolve_integration_settings(args)
     emit_json = bool(getattr(args, "json", False))
     dry_run = bool(getattr(args, "dry_run", False))
-    check_flag = bool(getattr(args, "check", False))
-    check = check_flag or dry_run
+    check = bool(getattr(args, "check", False)) or dry_run
     raw_source = args.source
     if raw_source and "{" in raw_source and "}" in raw_source:
         raw_source = None
@@ -494,20 +533,8 @@ def _cmd_claude_md(args: argparse.Namespace) -> int:
         return 1
     dest = Path(args.dest) if args.dest else config_dir() / "CLAUDE.md"
     legacy_names = tuple(dict.fromkeys((*(args.legacy_block_name or ()), *integration.legacy_block_names)))
-    try:
-        result = sync_import_block(
-            dest,
-            source_path,
-            name=args.block_name,
-            legacy_names=legacy_names,
-            check=check,
-            uninstall=args.uninstall,
-        )
-    except (ValueError, OSError) as exc:
-        if emit_json:
-            print(json.dumps({"status": "failed", "message": str(exc), "actions": [], "warnings": []}, ensure_ascii=False))
-            return 1
-        raise
+    tools_override = Path(args.tools_source) if getattr(args, "tools_source", None) else integration.claude_select_tools_source
+    tools_dest_override = Path(args.tools_dest) if getattr(args, "tools_dest", None) else None
     messages = {
         "changed": f"Injected the global instructions import: {dest} -> {source_path}",
         "removed": f"Removed the {args.block_name} block from {dest}.",
@@ -516,56 +543,37 @@ def _cmd_claude_md(args: argparse.Namespace) -> int:
         "absent": f"No managed block in {dest}.",
     }
     actions: list[str] = []
+    try:
+        result, tools_outcome, tools_src, tools_dest = sync_claude_files(
+            source=source_path, dest=dest, block_name=args.block_name, legacy_names=legacy_names,
+            tools_source=tools_override, tools_dest=tools_dest_override, check=check, uninstall=args.uninstall,
+        )
+    except (ValueError, OSError) as exc:
+        if emit_json:
+            print(json.dumps({"status": "failed", "message": str(exc), "actions": actions, "warnings": []}, ensure_ascii=False))
+            return 1
+        raise
+    assert result is not None
     changed = result in ("changed", "removed", "would-change")
     if changed:
         actions.append(messages[result])
     if not emit_json:
         print(messages[result], file=sys.stderr if result == "would-change" else sys.stdout)
     rc = 1 if (result == "would-change" and not dry_run) else 0
-
-    if not args.uninstall:
-        tools_src: Path | None = None
-        if getattr(args, "tools_source", None):
-            tools_src = Path(args.tools_source)
-        elif integration.claude_select_tools_source is not None:
-            tools_src = integration.claude_select_tools_source
-        else:
-            sibling = source_path.parent / "claude-select-tools.txt"
-            if sibling.is_file():
-                tools_src = sibling
-        if tools_src is not None:
-            tools_dest = Path(args.tools_dest) if getattr(args, "tools_dest", None) else default_tools_dest()
-            try:
-                tools_outcome = sync_tools_file(tools_src, tools_dest, check=check)
-            except (ValueError, OSError) as exc:
-                if emit_json:
-                    print(json.dumps(
-                        {"status": "failed", "message": str(exc), "actions": actions, "warnings": []},
-                        ensure_ascii=False,
-                    ))
-                    return 1
-                raise
-            if tools_outcome != "unchanged":
-                changed = True
-                tmsg = {
-                    "changed": f"Installed claude-select tools: {tools_dest} <- {tools_src}",
-                    "would-change": f"{tools_dest} does not match {tools_src}.",
-                }[tools_outcome]
-                actions.append(tmsg)
-                if not emit_json:
-                    print(tmsg, file=sys.stderr if tools_outcome == "would-change" else sys.stdout)
-                if tools_outcome == "would-change" and not dry_run:
-                    rc = 1
+    if tools_outcome and tools_outcome != "unchanged" and tools_dest is not None and tools_src is not None:
+        changed = True
+        tmsg = {
+            "changed": f"Installed claude-select tools: {tools_dest} <- {tools_src}",
+            "would-change": f"{tools_dest} does not match {tools_src}.",
+        }[tools_outcome]
+        actions.append(tmsg)
+        if not emit_json:
+            print(tmsg, file=sys.stderr if tools_outcome == "would-change" else sys.stdout)
+        if tools_outcome == "would-change" and not dry_run:
+            rc = 1
     if emit_json:
-        print(json.dumps(
-            {
-                "status": "changed" if changed else "ok",
-                "message": "" if changed else messages[result],
-                "actions": actions,
-                "warnings": [],
-            },
-            ensure_ascii=False,
-        ))
+        print(json.dumps({"status": "changed" if changed else "ok", "message": "" if changed else messages[result],
+                          "actions": actions, "warnings": []}, ensure_ascii=False))
     return rc
 
 
@@ -635,13 +643,6 @@ def _cmd_manage(args: argparse.Namespace) -> int:
     return _cmd_apply(args, uninstall=False)
 
 
-def _load_profile_for_service(profile_path: Path | None) -> Any | None:
-    """Load and template-expand service declarations from a profile YAML (or ``$MACTRL_PROFILE`` / ``$MACCTL_PROFILE``)."""
-    from mpcore.plugin_manifest import load_service_profile_yaml
-
-    return load_service_profile_yaml(profile_path)
-
-
 def _default_yolonot_profile(integration: Any, *, plist_dir: Path | None = None) -> Any:
     """Build a fallback profile declaring the yolonot-keep-approvals LaunchAgent when no profile YAML is provided."""
     from types import SimpleNamespace
@@ -685,6 +686,8 @@ def _default_yolonot_profile(integration: Any, *, plist_dir: Path | None = None)
 
 
 def _cmd_yolonot(args: argparse.Namespace) -> int:
+    from mpcore.plugin_manifest import load_service_profile_yaml
+
     from . import services, yolonot_approvals
     from .manifest import YOLONOT_SERVICE_SUFFIX
 
@@ -707,7 +710,7 @@ def _cmd_yolonot(args: argparse.Namespace) -> int:
         raw_profile = None
     profile_path = Path(raw_profile).expanduser() if raw_profile else None
     plist_dir = Path(args.plist_dir).expanduser() if getattr(args, "plist_dir", None) else None
-    profile = _load_profile_for_service(profile_path)
+    profile = load_service_profile_yaml(profile_path)
     if profile is None or services.declared_label(profile, YOLONOT_SERVICE_SUFFIX) is None:
         if action == "uninstall" and profile is not None:
             pass
@@ -715,29 +718,17 @@ def _cmd_yolonot(args: argparse.Namespace) -> int:
             profile = _default_yolonot_profile(integration, plist_dir=plist_dir)
 
     if action == "uninstall":
-        if check:
-            from mpcore.launchd import LaunchdAdapter
-            label = services.declared_label(profile, YOLONOT_SERVICE_SUFFIX) or "org.macos-platform.yolonot-keep-approvals"
-            target = plist_dir or Path.home() / "Library" / "LaunchAgents"
-            exists = (target / f"{label}.plist").is_file()
-            status = "changed" if exists else "ok"
-            message = f"{label} would be removed" if exists else f"{label} is not installed"
-        else:
-            status, message = services.uninstall_service(profile, YOLONOT_SERVICE_SUFFIX, plist_dir=plist_dir)
-    elif action == "status":
-        try:
-            status, message = services.install_service(profile, YOLONOT_SERVICE_SUFFIX, check=True, plist_dir=plist_dir)
-        except LookupError as exc:
-            status, message = "failed", str(exc)
+        status, message = services.uninstall_service(profile, YOLONOT_SERVICE_SUFFIX, check=check, plist_dir=plist_dir)
     else:
-        # install: ensure WatchPaths exist before loading so launchd actually fires
-        if not check:
+        if action != "status" and not check:
             for spec in getattr(profile, "services", ()) or ():
                 if getattr(spec, "label", "").endswith(YOLONOT_SERVICE_SUFFIX):
                     for wp in getattr(spec, "watch_paths", ()) or ():
                         Path(wp).mkdir(parents=True, exist_ok=True)
         try:
-            status, message = services.install_service(profile, YOLONOT_SERVICE_SUFFIX, check=check, plist_dir=plist_dir)
+            status, message = services.install_service(
+                profile, YOLONOT_SERVICE_SUFFIX, check=(check or action == "status"), plist_dir=plist_dir,
+            )
         except LookupError as exc:
             status, message = "failed", str(exc)
 

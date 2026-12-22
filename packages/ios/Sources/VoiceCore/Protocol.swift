@@ -82,81 +82,63 @@ public enum VoiceServerMessage: Equatable, Sendable {
 
 /// Decode one server text frame. Malformed or unrecognized frames become `.unknown` instead of failing.
 public func parseVoiceServerMessage(raw: String) -> VoiceServerMessage {
-    guard let data = raw.data(using: .utf8),
-          let object = (try? JSONSerialization.jsonObject(with: data, options: [])) as? [String: Any] else {
+    guard let data = raw.data(using: .utf8) else {
         return .unknown(type: "invalid_json", raw: raw)
     }
-    let type = object["type"] as? String ?? ""
-    switch type {
-    case "state":
-        guard let snapshot: ServerStateSnapshot = decodeNestedObject(object["state"]) else {
-            return .unknown(type: "state(undecodable)", raw: raw)
-        }
-        return .state(snapshot)
-    case "event":
-        guard let event: ServerEvent = decodeNestedObject(object["event"]) else {
-            return .unknown(type: "event(undecodable)", raw: raw)
-        }
-        return .event(event)
-    case "audio_start":
-        return .audioStart(purpose: object["purpose"] as? String)
-    case "audio_end":
-        return .audioEnd(
-            interrupted: (object["interrupted"] as? Bool) ?? false,
-            openFollowUpSeconds: (object["open_followup_s"] as? NSNumber)?.doubleValue ?? 0
-        )
-    case "clear_audio":
-        return .clearAudio
-    case "transcript":
-        let speaker: TranscriptItem.Speaker = (object["role"] as? String) == "user" ? .user : .assistant
-        if let delta = object["delta"] as? String {
-            return .transcriptDelta(speaker: speaker, delta: delta)
-        }
-        return .transcript(speaker: speaker, text: (object["text"] as? String) ?? "")
-    case "draft":
-        let card: DraftCard? = decodeNestedObject(object["draft"])
-        return .draftChanged(draft: card, reason: object["reason"] as? String)
-    case "status":
-        return .status(ServerStatus(
-            state: (object["state"] as? String) ?? "",
-            detail: (object["detail"] as? String) ?? "",
-            mode: (object["mode"] as? String) ?? "",
-            backend: (object["backend"] as? String) ?? "",
-            realtimeActive: (object["realtime_active"] as? Bool) ?? false
-        ))
-    case "action_result":
-        let result = (object["result"] as? [String: Any]) ?? [:]
-        return .actionResult(ServerActionResult(
-            ok: (result["ok"] as? Bool) ?? false,
-            spokenResult: result["spoken_result"] as? String,
-            error: result["error"] as? String,
-            cancelled: result["cancelled"] as? Bool,
-            detail: result["detail"] as? String
-        ))
-    case "approval_dismissed":
-        return .approvalDismissed(
-            approvalIds: (object["approval_ids"] as? [String]) ?? [],
-            reason: (object["reason"] as? String) ?? ""
-        )
-    case "ping":
-        return .serverPing
-    case "pong":
-        return .pong
-    case "error":
-        return .error(message: (object["message"] as? String) ?? VoiceL10n.string("Unknown server error"))
-    default:
-        return .unknown(type: type.isEmpty ? "missing_type" : type, raw: raw)
+    let decoder = JSONDecoder()
+    decoder.userInfo[.voiceRawServerFrame] = raw
+    guard let envelope = try? decoder.decode(ServerMessageEnvelope.self, from: data) else {
+        return .unknown(type: "invalid_json", raw: raw)
     }
+    return envelope.message
 }
 
-/// Re-encode a nested JSON object and decode it; `null`, absence and decode failure all yield nil.
-private func decodeNestedObject<T: Decodable>(_ value: Any?) -> T? {
-    guard let value, !(value is NSNull),
-          JSONSerialization.isValidJSONObject(value),
-          let data = try? JSONSerialization.data(withJSONObject: value, options: []) else {
-        return nil
+private extension CodingUserInfoKey {
+    static let voiceRawServerFrame = CodingUserInfoKey(rawValue: "voice.rawServerFrame")!
+}
+
+/// Keyed single-pass envelope decoder matching the legacy wire vocabulary and malformed-field defaults.
+private struct ServerMessageEnvelope: Decodable {
+    let message: VoiceServerMessage
+
+    private enum CodingKeys: String, CodingKey {
+        case type, state, event, purpose, interrupted, role, delta, text, draft, reason, detail, mode, backend, result, message
+        case openFollowUpSeconds = "open_followup_s", realtimeActive = "realtime_active", approvalIds = "approval_ids"
     }
-    return try? JSONDecoder().decode(T.self, from: data)
+
+    init(from decoder: any Decoder) throws {
+        let raw = (decoder.userInfo[.voiceRawServerFrame] as? String) ?? ""
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        func opt<T: Decodable>(_ k: CodingKeys, _ t: T.Type = T.self) -> T? { try? c.decodeIfPresent(t, forKey: k) }
+        let type = opt(.type, String.self) ?? ""
+        switch type {
+        case "state":
+            message = (try? c.decode(ServerStateSnapshot.self, forKey: .state)).map(VoiceServerMessage.state)
+                ?? .unknown(type: "state(undecodable)", raw: raw)
+        case "event":
+            message = (try? c.decode(ServerEvent.self, forKey: .event)).map(VoiceServerMessage.event)
+                ?? .unknown(type: "event(undecodable)", raw: raw)
+        case "audio_start": message = .audioStart(purpose: opt(.purpose))
+        case "audio_end": message = .audioEnd(interrupted: opt(.interrupted) ?? false, openFollowUpSeconds: opt(.openFollowUpSeconds) ?? 0)
+        case "clear_audio": message = .clearAudio
+        case "transcript":
+            let speaker: TranscriptItem.Speaker = opt(.role, String.self) == "user" ? .user : .assistant
+            message = opt(.delta, String.self).map { .transcriptDelta(speaker: speaker, delta: $0) }
+                ?? .transcript(speaker: speaker, text: opt(.text) ?? "")
+        case "draft": message = .draftChanged(draft: opt(.draft), reason: opt(.reason))
+        case "status":
+            message = .status(ServerStatus(state: opt(.state) ?? "", detail: opt(.detail) ?? "", mode: opt(.mode) ?? "",
+                                           backend: opt(.backend) ?? "", realtimeActive: opt(.realtimeActive) ?? false))
+        case "action_result":
+            message = .actionResult(opt(.result) ?? ServerActionResult(ok: false, spokenResult: nil, error: nil, cancelled: nil, detail: nil))
+        case "approval_dismissed":
+            message = .approvalDismissed(approvalIds: opt(.approvalIds) ?? [], reason: opt(.reason) ?? "")
+        case "ping": message = .serverPing
+        case "pong": message = .pong
+        case "error": message = .error(message: opt(.message) ?? VoiceL10n.string("Unknown server error"))
+        default: message = .unknown(type: type.isEmpty ? "missing_type" : type, raw: raw)
+        }
+    }
 }
 
 /// Client-to-server JSON command; only the fields the server reads are sent.

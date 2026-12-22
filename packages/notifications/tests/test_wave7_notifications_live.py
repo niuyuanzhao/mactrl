@@ -430,11 +430,14 @@ def test_finding10_bell_tuple_keys_make_ask_collision_impossible_and_strip_contr
     """A crafted '\\x00ask' project can neither collide with nor debounce the permission-prompt bucket."""
     now = [4_000.0]
     state = _PushHookState(clock=lambda: now[0])
-    assert state.check_and_mark_debounce("/work/z\x00ask") is False
-    assert state.check_and_mark_debounce("/work/z", "ask") is False
-    assert state.should_yield_bell_to_ask("/work/z") is True
-    assert state.should_yield_bell_to_ask("/work/z\x00ask") is False
-    assert state.check_and_mark_debounce("/work/z\x00ask") is True
+    unrelated_bell = ("/work/z\x00ask", "bell", "", "")
+    ask = ("/work/z", "ask", "", "")
+    assert state.reserve(unrelated_bell) is None
+    state.finish(unrelated_bell, True)
+    assert state.reserve(ask) is None
+    state.finish(ask, True)
+    assert state.reserve(("/work/z", "bell", "", "")) == "same-event"
+    assert state.reserve(unrelated_bell) == "debounced"
 
     sent: list[tuple[str, dict[str, Any]]] = []
     router = _make_router(tmp_path, sent, clock=lambda: now[0])
@@ -754,11 +757,14 @@ def test_inflight_hook_reservation_excludes_only_the_same_identity():
     assert state.reserve(first) is None
     assert state.reserve(first) == "debounced"
     assert state.reserve(second) is None
-    assert not state.should_yield_bell_to_ask(first[0], wid="@1")
+    bell1, bell2 = ((first[0], "bell", "", wid) for wid in ("@1", "@2"))
+    assert state.reserve(bell1) is None
+    state.finish(bell1, False)
     state.finish(first, True)
     state.finish(second, False)
-    assert state.should_yield_bell_to_ask(first[0], wid="@1")
-    assert not state.should_yield_bell_to_ask(first[0], wid="@2")
+    assert state.reserve(bell1) == "same-event"
+    assert state.reserve(bell2) is None
+    state.finish(bell2, False)
     assert state.reserve(second) is None
 
 

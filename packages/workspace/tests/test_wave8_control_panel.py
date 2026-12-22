@@ -433,30 +433,30 @@ def test_policy_saves_land_in_place_and_the_gateway_schema_accepts_them(tmp_path
                 assert json.loads(files["context_overrides_file"].read_text())["overrides"] == {}
 
                 # Subagent: full replacement keeps _comment; invalid mapping refused before any write.
-                got = await pol.subagent_get({})
+                got = await pol.policy_get["subagent"]({})
                 assert got.body["available_routes"] == ["fast", "reasoning"]
                 before = files["subagent_policy_file"].read_bytes()
-                bad = await pol.subagent_post({"route_by_main": {"reasoning": "subagent"}, "mode": "sometimes",
+                bad = await pol.policy_post["subagent"]({"route_by_main": {"reasoning": "subagent"}, "mode": "sometimes",
                                                "tier_order": ["subagent"]})
                 assert bad.status == 400 and files["subagent_policy_file"].read_bytes() == before
                 full = {"version": 1, "enabled": True, "mode": "cap_only", "subagent_pool_routes": ["subagent"],
                         "route_by_main": {"reasoning": "subagent"}, "fallback_when_main_unknown": "subagent",
                         "tier_order": ["subagent", "reasoning"]}
-                saved = await pol.subagent_post(full)
+                saved = await pol.policy_post["subagent"](full)
                 assert saved.status == 200, saved.body
                 assert json.loads(files["subagent_policy_file"].read_text())["_comment"] == "subagent"
                 gateway_policy_validator("subagent_policy")(files["subagent_policy_file"].read_bytes())
 
                 # Decision: deep merge through the gateway's legacy decision adapter.
-                assert (await pol.decision_get({})).body["live_status"] == {"status": "current"}
-                saved = await pol.decision_post({"enabled": False})
+                assert (await pol.policy_get["decision"]({})).body["live_status"] == {"status": "current"}
+                saved = await pol.policy_post["decision"]({"enabled": False})
                 assert saved.status == 200 and saved.body["policy"]["priority_order"] == ["aistudio", "bifrost"]
-                assert (await pol.decision_post({"priority_order": ["dup", "dup"]})).status == 400
+                assert (await pol.policy_post["decision"]({"priority_order": ["dup", "dup"]})).status == 400
                 assert json.loads(files["decision_policy_file"].read_text())["enabled"] is False
 
                 # Search RAG: consumer validator decides; unknown nested keys deep-merge.
-                assert (await pol.rag_post({"top_k": 0})).status == 400
-                saved = await pol.rag_post({"top_k": 12, "rerank": {"model": "r"}})
+                assert (await pol.policy_post["rag"]({"top_k": 0})).status == 400
+                saved = await pol.policy_post["rag"]({"top_k": 12, "rerank": {"model": "r"}})
                 assert saved.body["policy"] == {"top_k": 12, "rerank": {"enabled": True, "model": "r"}}
                 got = await pol.rag_get({})
                 assert got.status == 200
@@ -532,7 +532,7 @@ def test_policy_writes_fail_closed_when_unconfigured_unvalidated_or_unverifiable
             assert (await pol.compaction_get({})).status == 503
             assert (await pol.compaction_post({"despite": True})).status == 503
             before = files["searxng_rag_policy_file"].read_bytes()
-            denied = await pol.rag_post({"top_k": 3})
+            denied = await pol.policy_post["rag"]({"top_k": 3})
             assert denied.status == 500 and denied.body["error"] == "unavailable"
             assert files["searxng_rag_policy_file"].read_bytes() == before
             assert (await pol.rag_get({})).status == 500

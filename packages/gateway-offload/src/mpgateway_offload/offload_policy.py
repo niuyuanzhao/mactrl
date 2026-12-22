@@ -627,25 +627,29 @@ def _fingerprint(seen: dict[str, Any], request: dict[str, Any],
     return fingerprint
 
 
-def _cites_elided(path: str, elided: Sequence[int]) -> bool:
-    match = re.match(r"/messages/(\d+)(?:/|\Z)", path)
-    return bool(match) and int(match.group(1)) in set(elided)
+def message_index_of(path: Any) -> int | None:
+    """Return the non-negative ``/messages/<N>`` index referenced by ``path``, or ``None``."""
+    m = re.match(r"\A/messages/(\d+)(?:/|\Z)", path) if isinstance(path, str) else None
+    return int(m.group(1)) if m else None
 
 
-def cites_elided(verdict: Any, elided: Sequence[int]) -> bool:
-    """Whether ``verdict`` cites any message index present in ``elided``."""
-    if not elided or not isinstance(verdict, dict):
-        return False
+def _iter_evidence_refs(verdict: Mapping[str, Any], *, include_recited: bool = True) -> Iterator[str]:
     task = verdict.get("current_task") or {}
-    paths = list(verdict.get("evidence") or []) + list(verdict.get("constraints") or [])
-    for state in task.get("known_state") or []:
-        if isinstance(state, dict):
-            paths.extend(state.get("refs") or [])
-    paths.extend(task.get("input_refs") or [])
-    for entry in verdict.get("recited") or []:
-        if isinstance(entry, dict) and isinstance(entry.get("ref"), str):
-            paths.append(entry["ref"])
-    return any(_cites_elided(p, elided) for p in paths if isinstance(p, str))
+    for src in (verdict.get("evidence"), verdict.get("constraints"),
+                *(s.get("refs") for s in (task.get("known_state") or ()) if isinstance(s, Mapping)),
+                task.get("input_refs"),
+                ([e.get("ref") for e in (verdict.get("recited") or ()) if isinstance(e, Mapping)] if include_recited else ())):
+        for ref in src or ():
+            if isinstance(ref, str):
+                yield ref
+
+
+def cites_elided(verdict: Any, elided: Sequence[int] | set[int], *, include_recited: bool = True) -> bool:
+    """Whether ``verdict`` cites any message index present in ``elided``."""
+    elided_set = elided if isinstance(elided, set) else set(elided or ())
+    return bool(elided_set and isinstance(verdict, Mapping) and any(
+        idx in elided_set for ref in _iter_evidence_refs(verdict, include_recited=include_recited)
+        if (idx := message_index_of(ref)) is not None))
 
 
 def _readable_strings(value: Any) -> Iterator[str]:
@@ -768,11 +772,6 @@ def _covers_current_input(evidence: Sequence[str], input_refs: Sequence[str]) ->
     return False
 
 
-def _message_index_of(path: Any) -> int | None:
-    match = re.match(r"\A/messages/(\d+)(?:/|\Z)", str(path or ""))
-    return int(match.group(1)) if match else None
-
-
 def _bind_deterministic_turn(task: Any, turn: dict[str, Any], request: dict[str, Any]) -> Any:
     """Repair purely mechanical transcription slips against ``locate_turn`` without inventing semantics."""
     if not isinstance(task, dict) or not isinstance(turn, dict):
@@ -863,7 +862,7 @@ def _bind_deterministic_turn(task: Any, turn: dict[str, Any], request: dict[str,
 
 
 def verify_recitation(entries: Any, request: dict[str, Any], turn: dict[str, Any],
-                      elided: Sequence[int] = ()) -> None:
+                      elided: Sequence[int] | set[int] = ()) -> None:
     """Verify every ``recited`` entry for ``known_information`` against unelided source messages.
 
     A plain human ``user_message`` turn may never cite itself as the answer source. Arrived tool
@@ -874,9 +873,9 @@ def verify_recitation(entries: Any, request: dict[str, Any], turn: dict[str, Any
     current = set(turn.get("input_refs") or [])
     wrapped = set(turn.get("injected_context_refs") or [])
     turn_kind = turn.get("kind")
-    elided_set = set(elided or ())
+    elided_set = elided if isinstance(elided, set) else set(elided or ())
     forbid_current = (turn_kind == "user_message") and bool(current - wrapped)
-    current_msg_indices = {idx for ir in current if (idx := _message_index_of(ir)) is not None}
+    current_msg_indices = {idx for ir in current if (idx := message_index_of(ir)) is not None}
     fallback_texts: list[str] | None = None
     for entry in entries:
         if not isinstance(entry, dict) or set(entry) != {"claim", "ref", "quote"}:
@@ -894,7 +893,7 @@ def verify_recitation(entries: Any, request: dict[str, Any], turn: dict[str, Any
                                            for wr in wrapped)
         if in_current and turn_kind == "user_message" and not in_wrapped:
             raise Invalid("recited_source_is_the_current_turn")
-        if _cites_elided(ref, elided):
+        if (idx := message_index_of(ref)) is not None and idx in elided_set:
             raise Invalid("recited_source_was_elided")
         if len(quote.strip()) < RECITED_MIN_QUOTE:
             raise Invalid("recited_quote_too_short")
@@ -947,13 +946,9 @@ def parse_decision(response: Any, request: dict[str, Any], *,
         verdict["evidence"] = [_normalize_content_ref(request, p) for p in verdict["evidence"]]
         verdict["constraints"] = [_normalize_content_ref(request, p) for p in verdict["constraints"]]
         validate_task(verdict["current_task"], turn, request, pointer)
-        if elided:
-            cited = list(verdict["evidence"]) + list(verdict["constraints"])
-            for state in verdict["current_task"]["known_state"]:
-                cited.extend(state["refs"])
-            cited.extend(verdict["current_task"]["input_refs"])
-            if any(_cites_elided(path, elided) for path in cited):
-                raise Invalid("cites_elided_message")
+        elided_set = set(elided or ())
+        if cites_elided(verdict, elided_set, include_recited=False):
+            raise Invalid("cites_elided_message")
         for path in verdict["evidence"] + verdict["constraints"]:
             if not _evidence_root(path):
                 raise Invalid("irrelevant_evidence_pointer")
@@ -979,7 +974,7 @@ def parse_decision(response: Any, request: dict[str, Any], *,
                 gate = "predetermined_action_not_fully_determined"
             elif category == "known_information":
                 try:
-                    verify_recitation(verdict["recited"], request, turn, elided)
+                    verify_recitation(verdict["recited"], request, turn, elided_set)
                 except Invalid as exc:
                     recitation = str(exc)
                     action = "keep"
@@ -997,8 +992,3 @@ def parse_decision(response: Any, request: dict[str, Any], *,
         return {"valid": False, "action": "keep", "error": str(exc),
                 "fingerprint": _fingerprint(seen, request, injected_wrappers),
                 "calibrated": False, "prompt_version": PROMPT_VERSION}
-
-
-def protected_hash(request: dict[str, Any]) -> str:
-    """Digest of everything in ``request`` except ``model`` and ``stream``."""
-    return digest({k: v for k, v in request.items() if k not in {"model", "stream"}})

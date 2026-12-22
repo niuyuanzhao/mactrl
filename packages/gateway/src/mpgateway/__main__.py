@@ -11,7 +11,6 @@ import re
 import sys
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import fields as dataclass_fields
 from pathlib import Path
 from typing import Any
 
@@ -25,7 +24,7 @@ from mpcore.http_guard import EgressPolicy, ResolverFn
 
 from .admin import UpstreamManagement, build_admin_router
 from .admission import AdmissionBarrier
-from .app import create_gateway_app, outcome_response
+from .app import create_gateway_app, run_subrequest
 from .automode_bridge import DEFAULT_YOLONOT_BINARY, INTERNAL_PREFIX, build_automode_router
 from .catalog_sources import BridgeCatalogs, bridge_catalogs_document
 from .client_gate import ClientBaseline
@@ -44,7 +43,7 @@ from .release_api import LIFECYCLE_PREFIX, WorkerGenerationMiddleware, build_rel
 from .plugins import GatewayPluginBundle, SafetySentinelPlugin, load_plugin_bundle
 from .provenance import FallbackMarkers, ThinkingOrigin
 from .providers import ProviderRequest, build_default_provider_registry, request_url
-from .routing import InboundRequest, RouteRunner, RouteSettings
+from .routing import RouteRunner, RouteSettings
 from .telemetry import BoundedTelemetrySink
 from .transport import HttpxUpstreamTransport
 
@@ -139,7 +138,6 @@ def _resolve_admin_token(broker: CredentialBroker, admin_token_env: str | None,
 
 _APP_LEASED_PATHS = frozenset({"/v1/messages", "/v1/chat/completions", "/v1/responses", "/v1/messages/count_tokens"})
 _ALWAYS_OPTIONAL_SETTINGS = frozenset({"agy_safety_policy_path"})
-_INBOUND_FIELDS = frozenset(f.name for f in dataclass_fields(InboundRequest))
 _MIDDLEWARE_TRACKED_PREFIXES = (
     "/api/auto-mode-bridge",
     "/v1/systemone",
@@ -629,8 +627,8 @@ def build_runtime_app(
                 translator = getattr(active_plugins.harness, "translator", None)
                 cont = getattr(translator, "continuations", None) if translator is not None else None
                 writer = getattr(cont, "_writer", None) or getattr(cont, "writer", None)
-                if writer is not None and callable(getattr(writer, "status", None)):
-                    pending.append(bool(writer.status().get("pending")))
+                if writer is not None:
+                    pending.append(bool(writer.stats()["pending"]))
         return {"outstanding": sum(1 for flag in pending if flag), "in_flight": 0}
 
     queues: dict[str, Any] = {"perf": telemetry.queue_view}
@@ -648,23 +646,13 @@ def build_runtime_app(
                             internal_classifier: bool = False, offload_handoff: bool = False,
                             request_class: str | None = None, retrim: Any = None,
                             original_bytes: int | None = None) -> Any:
-            path = {"anthropic": "/v1/messages", "openai": "/v1/chat/completions"}.get(dialect, "/v1/responses")
-            raw_cls = (headers.get("x-claude-code-request-class") or "").strip().lower() or "none"
-            eff_cls = request_class or ("offload_handoff" if offload_handoff else
-                                        "internal_classifier" if internal_classifier else raw_cls)
-            body_bytes = len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
-            req_kwargs: dict[str, Any] = {
-                "path": path, "payload": payload, "headers": headers, "body_bytes": body_bytes,
-                "client_model": str(payload.get("model") or route), "routing_model": route,
-                "stream": bool(payload.get("stream")), "request_class": eff_cls, "raw_request_class": raw_cls,
-                "internal_classifier": internal_classifier, "automode_protocol": automode_protocol,
-                "offload_retrim": retrim, "original_bytes": original_bytes,
-            }
-            if automode_deadline is not None and "automode_deadline" in _INBOUND_FIELDS:
-                req_kwargs["automode_deadline"] = automode_deadline
-            outcome = await runner.run(InboundRequest(**req_kwargs))
-            response, _ = outcome_response(outcome, dialect, bool(payload.get("stream")))
-            return response
+            return await run_subrequest(
+                runner, route, payload, headers, dialect,
+                automode_protocol=automode_protocol, automode_deadline=automode_deadline,
+                internal_classifier=internal_classifier, offload_handoff=offload_handoff,
+                request_class=request_class, retrim=retrim, original_bytes=original_bytes,
+                default_path="/v1/responses",
+            )
 
         active_plugins.bind_route_runner(run_route)
         if state_dir is not None:

@@ -15,23 +15,29 @@ import platform
 import plistlib
 import re
 import shutil
-from shutil import rmtree
 import signal
 import subprocess
 import sys
 import tempfile
-from tempfile import mkdtemp
 import tomllib
 from typing import Any, Literal
 
 import httpx
 
-from mpcore.fs import ensure_local, find_app_bundle, read_plist_dict, strip_quarantine, write_file_locked
+from mpcore.fs import (
+    ensure_local,
+    find_app_bundle,
+    read_plist_dict,
+    remove_path_safe,
+    strip_quarantine,
+    write_file_locked,
+)
 from mpcore.http_guard import EgressPolicy, ResolverFn, create_pinned_transport, resolve_egress_url
 from mpcore.paths import stable_python, state_dir as core_state_dir
-from mpcore.plugin_manifest import build_wrapper_manifest
+from mpcore.plugin_manifest import load_packaged_plugin_yaml, project_wrapper_manifest
 from mpcore.process import ProcessResult, run_argv
 
+from . import _paths
 from ._pdf import _pdf_problem
 
 LSREGISTER = (
@@ -44,7 +50,6 @@ _LEGACY_VERSION_FILE_REL = Path(".local") / "share" / "macosconfigs" / "okular" 
 _HTTPS = EgressPolicy(allowed_schemes=frozenset({"https"}))
 _REDIRECTS = frozenset({301, 302, 303, 307, 308})
 _QUARANTINE_ATTR = "com.apple.quarantine"
-_XATTR = "/usr/bin/xattr"
 _Runner = Callable[[Sequence[str]], ProcessResult]
 
 
@@ -52,28 +57,12 @@ class InstallError(RuntimeError):
     """An Okular build or launcher could not be resolved, extracted, or swapped in."""
 
 
-from ._paths import _standalone_import_roots_for
-
-
-def _standalone_import_roots() -> list[str]:
-    return _standalone_import_roots_for(__file__)
-
-
-def _strip_quarantine(path: Path, *, runner: _Runner = run_argv) -> bool:
-    """Recursively delete `com.apple.quarantine` only when present; True when clean or stripped."""
-    ok, _ = strip_quarantine(path, runner=runner)
-    return ok
-
-
 def _swap_in(source: Path, target: Path, *, runner: _Runner = run_argv) -> None:
     """Copy source beside target, then rename it into place; restore the old app on failure."""
     staging = target.with_name(f".{target.name}.mp-staging")
     backup = target.with_name(f".{target.name}.mp-backup")
     for leftover in (staging, backup):
-        if leftover.is_symlink() or leftover.is_file():
-            leftover.unlink()
-        elif leftover.exists():
-            rmtree(leftover)
+        remove_path_safe(leftover)
     target.parent.mkdir(parents=True, exist_ok=True)
     copied = runner(["/usr/bin/ditto", str(source), str(staging)])
     if copied.timed_out or copied.returncode != 0:
@@ -87,83 +76,7 @@ def _swap_in(source: Path, target: Path, *, runner: _Runner = run_argv) -> None:
             os.rename(backup, target)
             raise InstallError(f"Could not place the new app at {target}; the previous app was restored.") from exc
         raise InstallError(f"Could not place the new app at {target}; the previous app is at {backup}.") from exc
-    if backup.is_symlink() or backup.is_file():
-        backup.unlink()
-    elif backup.exists():
-        rmtree(backup)
-
-
-@dataclass(frozen=True)
-class PrintResult:
-    submitted: bool
-    stage: Literal["inspect", "convert", "submit"]
-    process: ProcessResult | None
-    staging_dir: Path | None
-    reason: str | None = None
-
-
-def _run(runner: _Runner, argv: list[str]) -> tuple[ProcessResult | None, str | None]:
-    try:
-        result = runner(argv)
-    except OSError:
-        return None, "process_start_failed"
-    if result.timed_out:
-        return result, "process_timed_out"
-    if result.returncode != 0:
-        return result, "process_failed"
-    return result, None
-
-
-class PrintBridge:
-    """Own only bridge staging; never delete the caller's source document."""
-
-    def __init__(self, runner: _Runner = run_argv) -> None:
-        self._runner = runner
-
-    def submit(
-        self, job_path: Path, *, printer: str | None = None, discard_on_failure: bool = False,
-    ) -> PrintResult:
-        """Validate the PDF before CUPS; retain conversion artifacts on failure by default."""
-        if printer is not None and not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", printer):
-            raise ValueError("Expected a CUPS printer queue name.")
-        source = job_path.resolve(strict=True)
-        with source.open("rb") as job:
-            signature = job.read(5)
-            if signature == b"%PDF-":
-                problem = _pdf_problem(job)
-                if problem is not None:
-                    reason = "invalid_input_pdf" if problem == "invalid_pdf" else problem
-                    return PrintResult(False, "inspect", None, None, reason)
-            elif signature != b"%!PS-":
-                raise ValueError("Print input must be PDF or PostScript.")
-        staging = None
-        submitted = False
-        try:
-            payload = source
-            if signature == b"%!PS-":
-                staging = Path(mkdtemp(prefix="mp-print-"))
-                payload = staging / "job.pdf"
-                result, reason = _run(self._runner, [
-                    "gs", "-dSAFER", "-dBATCH", "-dNOPAUSE", "-sDEVICE=pdfwrite",
-                    f"-sOutputFile={payload}", "-f", str(source),
-                ])
-                if reason is None:
-                    try:
-                        with payload.open("rb") as converted:
-                            problem = _pdf_problem(converted)
-                    except FileNotFoundError:
-                        problem = "invalid_pdf"
-                    reason = "invalid_converted_pdf" if problem == "invalid_pdf" else problem
-                if reason is not None:
-                    return PrintResult(False, "convert", result, None if discard_on_failure else staging, reason)
-            options = [] if printer is None else ["-P", printer]
-            result, reason = _run(self._runner, ["lpr", *options, str(payload)])
-            submitted = reason is None
-            retained = None if submitted or discard_on_failure else staging
-            return PrintResult(submitted, "submit", result, retained, reason)
-        finally:
-            if staging is not None and (submitted or discard_on_failure):
-                rmtree(staging)
+    remove_path_safe(backup)
 
 
 SYSTEM_LPR = "/usr/bin/lpr"
@@ -264,7 +177,8 @@ def lpr_shim(args: Sequence[str], *, ghostscript: str | None,
                         "-sDEVICE=pdfwrite", f"-sOutputFile={output}", "-f",
                         str(Path(arguments[index]).absolute())], quiet=True)
             try:
-                valid = output.read_bytes()[:5] == b"%PDF-"
+                with output.open("rb") as converted:
+                    valid = _pdf_problem(converted) is None
             except OSError:
                 valid = False
             if code != 0 or not valid:
@@ -334,7 +248,7 @@ def launcher_stamp(*, okular_bin: str, ghostscript: str, python: str) -> str:
     """Content hash of every input that shapes the deployed launcher."""
     digest = hashlib.sha256()
     for part in (launcher_source(), Path(__file__).read_bytes(), okular_bin.encode(), ghostscript.encode(),
-                 python.encode(), os.pathsep.join(_standalone_import_roots()).encode()):
+                 python.encode(), os.pathsep.join(_paths._standalone_import_roots_for(__file__)).encode()):
         digest.update(len(part).to_bytes(8, "big") + part)
     return digest.hexdigest()
 
@@ -413,14 +327,14 @@ def build_launcher(app: Path, *, okular_bin: str, ghostscript: str, python: str,
         (bundle / "Contents" / "Info.plist").write_bytes(plistlib.dumps(info))
         (bundle / "Contents" / "src_stamp").write_text(stamp, encoding="utf-8")
         shim = print_bin / "lpr-cups"
-        shim.write_bytes(_shim_script(python, _standalone_import_roots()))
+        shim.write_bytes(_shim_script(python, _paths._standalone_import_roots_for(__file__)))
         shim.chmod(0o755)
         # CUPS and Okular builds look up different historical names; all stay private.
         os.symlink("lpr-cups", print_bin / "lpr.cups")
         os.symlink("lpr-cups", print_bin / "lpr")
         (print_bin / GHOSTSCRIPT_PATH_FILE).write_text(ghostscript + "\n", encoding="utf-8")
         run(["/usr/bin/codesign", "--force", "--deep", "--sign", "-", str(bundle)], "Ad-hoc signing")
-        _strip_quarantine(bundle, runner=runner)
+        strip_quarantine(bundle, runner=runner)
         _swap_in(bundle, app, runner=runner)
     registered = runner([LSREGISTER, "-f", str(app)])
     if registered.timed_out or registered.returncode != 0:
@@ -504,10 +418,6 @@ def _egress_download(
     raise InstallError(f"Too many redirects downloading {url}")
 
 
-def _find_app_bundle(root: Path, glob: str = "*.app", *, max_depth: int = 4) -> Path | None:
-    return find_app_bundle(root, glob, max_depth=max_depth)
-
-
 def _bundle_id(app: Path) -> str:
     info = read_plist_dict(app / "Contents" / "Info.plist")
     value = info.get("CFBundleIdentifier", "") if info is not None else ""
@@ -558,11 +468,6 @@ def _read_receipt_version(
     return None
 
 
-def _format_index_url(index_url: str, arch: Literal["arm64", "x86_64"]) -> str:
-    """Substitute `{arch}` in an index URL; leave plain URLs without `{arch}` untouched."""
-    return index_url.replace("{arch}", arch)
-
-
 def _find_dmg_in_html(html: str, arch: Literal["arm64", "x86_64"]) -> tuple[str, str] | None:
     pattern = re.compile(rf"okular-master-(\d+)-macos(?:-clang)?-{arch}\.dmg")
     builds = {match[0]: int(match[1]) for match in pattern.finditer(html)}
@@ -580,7 +485,7 @@ def resolve_latest_okular_dmg(
     resolver: ResolverFn | None = None,
 ) -> tuple[str, str]:
     """Return `(build_version, download_url)` for the newest KDE CI Okular DMG matching `arch`."""
-    effective_url = _format_index_url(index_url, arch)
+    effective_url = index_url.replace("{arch}", arch)
     try:
         html = _egress_get(effective_url, transport=transport, resolver=resolver).text
     except httpx.HTTPError as exc:
@@ -645,11 +550,11 @@ def update_okular(
                 raise InstallError("ditto failed while unpacking Okular DMG.")
         finally:
             runner(["/usr/bin/hdiutil", "detach", device or str(mount)])
-        extracted = _find_app_bundle(unpacked, "*.app")
+        extracted = find_app_bundle(unpacked, "*.app")
         if extracted is None:
             raise InstallError(f"No .app bundle found in {url}.")
         _swap_in(extracted, target, runner=runner)
-    if not _strip_quarantine(target, runner=runner):
+    if not strip_quarantine(target, runner=runner)[0]:
         warnings.append(f"Run manually: xattr -dr {_QUARANTINE_ATTR} '{target}'")
     receipt.parent.mkdir(parents=True, exist_ok=True)
     payload = {"path": str(target), "version": version, "bundle_id": _bundle_id(target)}
@@ -657,93 +562,56 @@ def update_okular(
     return OkularUpdateOutcome("installed", version, url, target, tuple(warnings))
 
 
-_MANIFEST_COMMANDS: tuple[dict[str, Any], ...] = (
-    {
-        "name": "okular-update",
-        "entrypoint": "macos_pdf_tools.okular:main",
-        "usage": (
-            "okular-launcher update [--config PATH] [--target PATH] [--index-url URL] "
-            "[--state-dir PATH] [--receipt PATH] [--dry-run] [--json]"
-        ),
-    },
-    {
-        "name": "okular-launcher",
-        "entrypoint": "macos_pdf_tools.okular:main",
-        "usage": (
-            "okular-launcher launcher [--config PATH] [--app PATH] [--okular-bin PATH] "
-            "[--ghostscript PATH] [--python PATH] [--dry-run] [--json]"
-        ),
-    },
-)
-
-_MANIFEST_REQUIRES: dict[str, list[str]] = {
-    "brew_formulae": ["ghostscript"],
-    "python": ["macos-pdf-tools>=0.1.0"],
-}
-
-_MANIFEST_PHASES: tuple[dict[str, Any], ...] = (
-    {
-        "name": "okular-update",
-        "entrypoint": "macos_pdf_tools.okular:update_okular",
-        "kind": "step",
-        "title": "Okular nightly build",
-        "description": "Okular macOS CI build updater",
-        "argv": ["okular-launcher", "update", "--config", "{okular_config}"],
-        "when_installed": "okular-launcher",
-        "after": "rust",
-        "before": "github-apps",
-        "dry_run_args": ["--dry-run"],
-        "json_args": ["--json"],
-    },
-    {
-        "name": "okular-launcher",
-        "entrypoint": "macos_pdf_tools.okular:build_launcher",
-        "kind": "step",
-        "title": "Okular launcher app",
-        "description": "OkularLauncher.app builder and print bridge",
-        "argv": ["okular-launcher", "launcher", "--config", "{okular_config}"],
-        "when_installed": "okular-launcher",
-        "after": "sourceforge-apps",
-        "before": ["docker", "pake"],
-        "dry_run_args": ["--dry-run"],
-        "json_args": ["--json"],
-    },
-)
-
-_MANIFEST_WRAPPER_COMMANDS: dict[str, dict[str, Any]] = {
-    "okular": {
-        "argv": ["okular-launcher", "--config", "{okular_config}"],
-        "when_installed": "okular-launcher",
-        "description": "Okular macOS nightly updater and PDF launcher builder",
-    },
-    "okular-update": {
-        "argv": ["okular-launcher", "update", "--config", "{okular_config}"],
-        "when_installed": "okular-launcher",
-        "description": "Update Okular.app from the KDE CI nightly index",
-    },
-    "okular-launcher": {
-        "argv": ["okular-launcher", "launcher", "--config", "{okular_config}"],
-        "when_installed": "okular-launcher",
-        "description": "Build and register OkularLauncher.app with the private lpr bridge",
-    },
-}
-
-_MANIFEST_SPEC: dict[str, Any] = {
+_WRAPPER_MANIFEST_EXTRAS: dict[str, Any] = {
     "name": "okular-launcher",
     "package": "macos_pdf_tools.okular",
     "description": "Okular macOS nightly updater, Objective-C PDF launcher builder, and Ghostscript/CUPS lpr shim.",
-    "binary": "okular-launcher",
-    "module": "macos_pdf_tools.okular",
-    "cli_commands": _MANIFEST_COMMANDS,
-    "phases": _MANIFEST_PHASES,
-    "wrapper_commands": _MANIFEST_WRAPPER_COMMANDS,
-    "requires": _MANIFEST_REQUIRES,
+    "cli_commands": {
+        "okular-update": {
+            "usage": (
+                "okular-launcher update [--config PATH] [--target PATH] [--index-url URL] "
+                "[--state-dir PATH] [--receipt PATH] [--dry-run] [--json]"
+            ),
+        },
+        "okular-launcher": {
+            "usage": (
+                "okular-launcher launcher [--config PATH] [--app PATH] [--okular-bin PATH] "
+                "[--ghostscript PATH] [--python PATH] [--dry-run] [--json]"
+            ),
+        },
+    },
+    "phases": {
+        "okular-update": {
+            "argv": ["okular-launcher", "update", "--config", "{okular_config}"],
+            "after": "rust",
+            "before": "github-apps",
+        },
+        "okular-launcher": {
+            "argv": ["okular-launcher", "launcher", "--config", "{okular_config}"],
+            "after": "sourceforge-apps",
+        },
+    },
+    "commands": {
+        "okular": {"argv": ["okular-launcher", "--config", "{okular_config}"]},
+        "okular-update": {"argv": ["okular-launcher", "update", "--config", "{okular_config}"]},
+        "okular-launcher": {"argv": ["okular-launcher", "launcher", "--config", "{okular_config}"]},
+    },
+    "requires": {
+        "brew_formulae": ["ghostscript"],
+        "brew_casks": [],
+        "python": ["macos-pdf-tools>=0.1.0"],
+        "python_checks": [],
+    },
 }
 
 
 def wrapper_manifest() -> dict[str, Any]:
-    """Return Okular macOS Launcher's declarative standalone wrapper manifest (pure data, no I/O)."""
-    return build_wrapper_manifest(**_MANIFEST_SPEC)
+    """Return Okular macOS Launcher's declarative standalone wrapper manifest projected from packaged v2 YAML."""
+    return project_wrapper_manifest(
+        load_packaged_plugin_yaml("macos_pdf_tools"),
+        view="okular",
+        extras=_WRAPPER_MANIFEST_EXTRAS,
+    )
 
 
 def _find_ghostscript() -> str | None:

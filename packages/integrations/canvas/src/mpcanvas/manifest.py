@@ -1,13 +1,10 @@
-"""Pure-data plugin contracts for Canvas: Claude settings fragment and standalone wrapper manifest.
-
-Nothing in this module performs I/O or imports ``mpclaude`` or ``mpcli``. Both functions
-return JSON-serializable declarative dictionaries so ``mpcanvas`` works 100% standalone and
-plugs into any generic wrapper or ``mpclaude-setup`` purely via data.
-"""
+"""Pure-data plugin contracts for Canvas: Claude settings fragment and standalone wrapper manifest."""
 
 from __future__ import annotations
 
 from typing import Any
+
+from mpcore.plugin_manifest import load_packaged_plugin_yaml, project_wrapper_manifest
 
 from . import guard_hook
 
@@ -17,6 +14,22 @@ READ_TOOLS = ("canvas_status", "canvas_get", "canvas_download_file")
 WRITE_TOOLS = ("canvas_write", "canvas_upload_file", "canvas_graphql")
 READ_TOOL_RULES = tuple(f"mcp__{MCP_SERVER_NAME}__{tool}" for tool in READ_TOOLS)
 WRITE_TOOL_RULES = tuple(f"mcp__{MCP_SERVER_NAME}__{tool}" for tool in WRITE_TOOLS)
+
+_WRAPPER_EXTRAS: dict[str, Any] = {
+    "name": "canvas",
+    "cli_commands": {
+        "canvas": {
+            "usage": "canvas [sync | --check | status [--verify] | set-token | clear-token | uninstall]"
+        }
+    },
+    "phases": {
+        "canvas": {
+            "argv": ["canvas-api", "sync", "--no-mcp", "--site-config", "{canvas_site}"],
+            "before": "node",
+        }
+    },
+    "requires": {"python": ["canvas-lms-mcp>=0.1.0"]},
+}
 
 
 def claude_settings_fragment(command_bin: str = "canvas-guard-hook") -> dict[str, Any]:
@@ -52,54 +65,4 @@ def claude_settings_fragment(command_bin: str = "canvas-guard-hook") -> dict[str
 
 def wrapper_manifest() -> dict[str, Any]:
     """Return Canvas's declarative standalone wrapper manifest (CLI phases, commands, MCP entry)."""
-    from mpcore.plugin_manifest import build_wrapper_manifest
-
-    return build_wrapper_manifest(
-        name="canvas",
-        package="mpcanvas",
-        description="Canvas LMS managed API; the token stays in a private store; writes ask for approval.",
-        binary="canvas-api",
-        module="mpcanvas.cli",
-        cli_commands=(
-            {
-                "name": "canvas",
-                "entrypoint": "mpcanvas.commands:macctl_command",
-                "usage": "canvas [sync | --check | status [--verify] | set-token | clear-token | uninstall]",
-            },
-        ),
-        phases=(
-            {
-                "name": "canvas",
-                "entrypoint": "mpcanvas.phases:run_phase",
-                "kind": "step",
-                "title": "Canvas MCP and CLI",
-                "description": "Canvas MCP and CLI",
-                "argv": ["canvas-api", "sync", "--no-mcp", "--site-config", "{canvas_site}"],
-                "when_installed": "canvas-api",
-                "after": ["python", "claude-mcp", "colab"],
-                "before": "node",
-                "dry_run_args": ["--dry-run"],
-                "json_args": ["--json"],
-            },
-        ),
-        wrapper_commands={
-            "canvas": {
-                "argv": ["canvas-api"],
-                "when_installed": "canvas-api",
-                "description": "Managed Canvas LMS CLI, settings sync, and token store",
-            },
-        },
-        requires={"python": ["canvas-lms-mcp>=0.1.0"]},
-        claude_fragment=claude_settings_fragment(),
-        extra={
-            "mcp_servers": {
-                MCP_SERVER_NAME: {
-                    "type": "stdio",
-                    "command": MCP_COMMAND,
-                    "args": [],
-                    "env": {},
-                    "purpose": "Canvas LMS managed API; the token stays in a private store; writes ask for approval.",
-                }
-            }
-        },
-    )
+    return project_wrapper_manifest(load_packaged_plugin_yaml("mpcanvas"), extras=_WRAPPER_EXTRAS)

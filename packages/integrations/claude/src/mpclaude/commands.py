@@ -82,13 +82,12 @@ def macctl_command(profile: Any, name: str, argv: Sequence[str]) -> int:
             print("global_claude_md is not configured in the Claude integration settings.", file=sys.stderr)
             return 2
         legacy = [arg for block in settings.legacy_block_names for arg in ("--legacy-block-name", block)]
-        rc = claude_setup.main(["claude-md", "--source", str(settings.global_claude_md), *legacy, *args])
-        if settings.claude_select_tools_source is not None and "--uninstall" not in args:
-            tools_args = ["tools", "--source", str(settings.claude_select_tools_source)]
-            if "--check" in args:
-                tools_args.append("--check")
-            rc = claude_setup.main(tools_args) or rc
-        return rc
+        tools = (
+            ["--tools-source", str(settings.claude_select_tools_source)]
+            if settings.claude_select_tools_source is not None and "--uninstall" not in args
+            else []
+        )
+        return claude_setup.main(["claude-md", "--source", str(settings.global_claude_md), *legacy, *tools, *args])
     if name == "claude-knowledge":
         return _print_result(run_knowledge_phase(profile, dry_run="--check" in args))
     if name == "claude-keybindings":
@@ -108,7 +107,7 @@ def macctl_command(profile: Any, name: str, argv: Sequence[str]) -> int:
         ])
     if name == "claude-status":
         from . import session_supervisor
-        return session_supervisor.status_main()
+        return session_supervisor.main(["status"])
     if name == "claude-respawn":
         from . import session_supervisor
         return session_supervisor.respawn_sessions(argv=args)

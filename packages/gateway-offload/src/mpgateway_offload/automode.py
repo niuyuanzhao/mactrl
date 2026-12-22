@@ -31,6 +31,7 @@ _LOGGER = logging.getLogger(__name__)
 _FENCE = re.compile(r"\A\s*```(?:json)?\s*(.*?)\s*```\s*\Z", re.S)
 _THINKING = re.compile(r"<thinking>[\s\S]*?</thinking>")
 _BLOCK = re.compile(r"<block>(yes|no)\b", re.I)
+_BLOCK_WS = re.compile(r"<block>\s*(yes|no)\b", re.I)
 _SEVERITY = re.compile(r"<severity>\s*(\d+(?:\.\d+)?)\s*(?:</severity>)?")
 
 CODEX_FALLBACK_OPENERS: dict[str, str] = {
@@ -150,6 +151,17 @@ def _yolonot_value(raw: str) -> Any:
     return None
 
 
+def parse_block_evidence(raw: str, *, dialect: str = "native") -> tuple[str, str | None, str]:
+    """Parse ``<block>`` verdict evidence as ``('unique'|'conflict'|'missing', verdict, cleaned)``."""
+    relaxed = dialect == "safeguard"
+    pat, flags = (_BLOCK_WS, re.I) if relaxed else (_BLOCK, 0)
+    if len({v.lower() for v in pat.findall(raw)}) > 1:
+        return "conflict", None, raw
+    cleaned = re.sub(r"<thinking>[\s\S]*\Z", "", re.sub(r"<thinking>[\s\S]*?</thinking>", "", raw, flags=flags), flags=flags)
+    visible = {v.lower() for v in pat.findall(cleaned)}
+    return ("unique", next(iter(visible)), cleaned) if len(visible) == 1 else ("missing", None, cleaned)
+
+
 def validate_reply(message: Any, protocol: str, *, is_error_envelope: Callable[[Any], bool]) -> str:
     """Return a bounded result code for one classifier reply (``valid`` and ``refusal`` are final)."""
     if not isinstance(message, dict):
@@ -178,8 +190,8 @@ def validate_reply(message: Any, protocol: str, *, is_error_envelope: Callable[[
         elif not isinstance(value.get("compared_to"), str):
             return "invalid_comparison"
         return "valid"
-    cleaned = _THINKING.sub("", raw)
     if protocol == "severity":
+        cleaned = _THINKING.sub("", raw)
         if message.get("stop_reason") not in ("end_turn", "stop_sequence"):
             return "truncated"
         if "<thinking>" in cleaned:
@@ -189,11 +201,8 @@ def validate_reply(message: Any, protocol: str, *, is_error_envelope: Callable[[
             return "invalid_severity"
         return "valid"
     if protocol == "block":
-        if len({value.lower() for value in _BLOCK.findall(raw)}) > 1:
-            return "conflicting_block"
-        cleaned = re.sub(r"<thinking>[\s\S]*$", "", cleaned)
-        values = {value.lower() for value in _BLOCK.findall(cleaned)}
-        return "valid" if len(values) == 1 else "missing_block"
+        status, _, _ = parse_block_evidence(raw, dialect="native")
+        return "valid" if status == "unique" else ("conflicting_block" if status == "conflict" else "missing_block")
     return "unverified_protocol"
 
 

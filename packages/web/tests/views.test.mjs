@@ -13,7 +13,8 @@ import { mountTerminalView } from '../views/terminal-view.js';
 import { mountFilesPreviewView, renderSanitizedMarkdown } from '../views/files-preview-view.js';
 import { mountTranslateView } from '../views/translate-view.js';
 import { mountExplainerView } from '../views/explainer-view.js';
-import { createFakeDocument as createSharedFakeDocument } from './helpers/fake-dom.mjs';
+import { createLayoutStudio } from '../views/layout-studio.js';
+import { createFakeDocument as createSharedFakeDocument, createFakeWindow } from './helpers/fake-dom.mjs';
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 const jsonResponse = (body, status = 200) => new Response(JSON.stringify(body), { status });
@@ -201,6 +202,101 @@ function createFakeEventSource(url) {
   };
   return source;
 }
+
+test('Layout Studio reorders through pointer and keyboard, with cancellation and retained grip focus', (t) => {
+  const doc = createSharedFakeDocument();
+  const win = doc.defaultView = createFakeWindow({ document: doc });
+  const studio = createLayoutStudio({ document: doc });
+  t.after(() => studio.dispose());
+  studio.open();
+  const stage = doc.querySelector('[data-group="main"]');
+  const order = () => stage.children.map((card) => card.dataset.pane);
+  const grip = (pane) => stage.querySelector(`[data-pane="${pane}"] .ls-grip`);
+  const initial = order();
+  const moved = ['term', 'explain', 'files', 'preview'];
+  for (const card of stage.children) {
+    card.getBoundingClientRect = () => ({ left: order().indexOf(card.dataset.pane) * 100, width: 100 });
+  }
+  const start = () => stage.dispatch('pointerdown', { target: grip('files'), pointerId: 1, button: 0, clientX: 50 });
+  const input = stage.querySelector('[data-default-open="files"]');
+  assert.equal(stage.dispatch('pointerdown', { target: input, pointerId: 1, clientX: 50 }).defaultPrevented, false);
+  win.dispatch('pointermove', { pointerId: 1, clientX: 260 });
+  assert.deepEqual(order(), initial);
+
+  grip('files').focus();
+  assert.equal(start().defaultPrevented, true);
+  win.dispatch('pointermove', { pointerId: 1, clientX: 260 });
+  assert.deepEqual(order(), moved);
+  assert.equal(grip('files').closest('.ls-card').classList.contains('is-dragging'), true);
+  const escape = stage.dispatch('keydown', { target: grip('files'), key: 'Escape' });
+  assert.equal(escape.defaultPrevented, true);
+  doc.dispatch('keydown', escape);
+  assert.equal(studio.isOpen(), true);
+  assert.deepEqual(order(), initial);
+  assert.deepEqual(studio.getDraft().layout.main_order, initial);
+  assert.equal(doc.activeElement, grip('files'));
+
+  start();
+  win.dispatch('pointermove', { pointerId: 1, clientX: 260 });
+  win.dispatch('pointerup', { pointerId: 1, clientX: 260 });
+  assert.deepEqual(studio.getDraft().layout.main_order, moved);
+  assert.equal(stage.querySelector('.is-dragging'), null);
+  stage.dispatch('keydown', { target: grip('files'), key: 'ArrowLeft' });
+  assert.deepEqual(studio.getDraft().layout.main_order, ['term', 'files', 'explain', 'preview']);
+  assert.equal(doc.activeElement, grip('files'));
+});
+
+test('Layout Studio ignores both success and rejection from a closed save session', async (t) => {
+  const doc = createSharedFakeDocument();
+  const writes = [];
+  const notifications = [];
+  let rev = 7;
+  const studio = createLayoutStudio({
+    document: doc,
+    getSaved: () => ({ rev }),
+    onSave: (prefs, expectedRev, isCurrent) => new Promise((resolve, reject) => writes.push({ prefs, expectedRev, isCurrent, resolve, reject })),
+    notify: (message) => notifications.push(message),
+  });
+  t.after(() => studio.dispose());
+  const modal = doc.getElementById('layout-studio');
+  const save = modal.querySelector('[data-action="save"]');
+  const status = modal.querySelector('.ls-status');
+  studio.open();
+  modal.querySelector('[data-pane="term"] [data-move="1"]').click();
+  save.click();
+  assert.equal(save.disabled, true);
+  assert.equal(writes[0].isCurrent(), true);
+  studio.close();
+  assert.equal(writes[0].isCurrent(), false);
+  rev = 8;
+  studio.open();
+  modal.querySelector('[data-pane="files"] [data-move="1"]').click();
+  const replacement = studio.getDraft();
+  assert.notDeepEqual(replacement, writes[0].prefs);
+  save.click();
+  assert.equal(writes[1].expectedRev, 8);
+  const currentStatus = status.textContent;
+
+  writes[0].resolve({ ok: true, prefs: writes[0].prefs, rev: 8 });
+  await tick();
+  assert.equal(modal.hidden, false);
+  assert.equal(save.disabled, true);
+  assert.equal(status.textContent, currentStatus);
+  assert.deepEqual(studio.getDraft(), replacement);
+  assert.deepEqual(notifications, []);
+
+  studio.close();
+  writes[1].reject(new Error('obsolete save failed'));
+  await tick();
+  assert.equal(modal.hidden, true);
+  assert.equal(status.hidden, true);
+  studio.open();
+  save.click();
+  writes[2].resolve({ ok: true, rev: 9 });
+  await tick();
+  assert.equal(modal.hidden, true);
+  assert.equal(notifications.length, 1);
+});
 
 test('mountTerminalView supports xtermFactory mount, fallback buffer, Read Mode, OSC-52 clipboard, 4409 reclaim, and clean dispose', async () => {
   const doc = createFakeDocument();
@@ -738,7 +834,7 @@ test('mountExplainerView preserves unsaved draft across watch_sync resync, handl
 });
 
 test('createWorkspaceShell mounts core views and dynamically mounts ONLY enabled optional views, disposing all cleanly', async () => {
-  const doc = createFakeDocument();
+  const doc = createSharedFakeDocument();
   const ids = [
     ['workspace-root', 'div'],
     ['winstrip-trigger', 'button'],
@@ -807,6 +903,7 @@ test('createWorkspaceShell mounts core views and dynamically mounts ONLY enabled
     window: win,
     api,
     capabilities: { bundles: ['translate', 'control-panel'] },
+    renderers: {},
     socketFactory: (url) => ({ url, close() {} }),
     watchFactory: (url) => createFakeEventSource(url),
   });
@@ -1078,7 +1175,7 @@ test('mountTranslateView aborts in-flight work on a document switch: stale resul
 });
 
 function createFullShellDom() {
-  const doc = createFakeDocument();
+  const doc = createSharedFakeDocument();
   const ids = [
     ['workspace-root', 'div'],
     ['winstrip-trigger', 'button'],
@@ -1190,11 +1287,12 @@ test('createWorkspaceShell populates #winstrip from /api/tmux/windows, routes se
     calls.filter((c) => c.path === '/api/tmux/select').map((c) => c.body),
     [{ i: 2 }],
   );
-  assert.equal(win0Btn.listenerCount('click'), 0);
-  assert.equal(win2Btn.listenerCount('click'), 0);
-  assert.equal(menuBtn.listenerCount('click'), 0);
+  assert.equal(win0Btn.listenerCount('click'), 1);
+  assert.equal(win2Btn.listenerCount('click'), 1);
+  assert.equal(menuBtn.listenerCount('click'), 1);
 
   const refreshedWin2 = findAll(stripEl, (n) => n.getAttribute('data-win-index') === '2')[0];
+  assert.equal(refreshedWin2, win2Btn, 'selection updates the keyed button in place');
   assert.equal(refreshedWin2.classList.contains('is-active'), true);
 
   // Clicking Menu action button invokes POST /api/tmux/menu
@@ -1364,6 +1462,125 @@ test('preview file trigger stays quiet when empty (no verbose Chinese placeholde
   assert.equal(trigger.classList.contains('is-active'), true);
   assert.equal(view.elements.sourcePre.textContent, 'Restored preview body');
   view.dispose();
+});
+
+test('openAndReloadDocument fences intent across open-list POST await and open-files skips unchanged stat publishes', async () => {
+  const doc = createFakeDocument();
+  const filesHost = doc.createElement('div');
+  const previewHost = doc.createElement('div');
+  const stripHost = doc.createElement('div');
+  const openGates = new Map();
+  let stateChanges = 0;
+  const api = createApiClient({
+    fetchImpl: async (path, init = {}) => {
+      if (path === '/api/preview/open' && init.method === 'POST') {
+        const body = JSON.parse(init.body);
+        const gate = Promise.withResolvers();
+        openGates.set(body.rel, gate);
+        await gate.promise;
+        return jsonResponse({ item: { id: `id-${body.rel}`, rel: body.rel, name: body.name, rev: 1 }, rev: 1, items: [] });
+      }
+      return jsonResponse({ items: [] });
+    },
+  });
+  const browser = createFileBrowser({ api });
+  const openFiles = createOpenFilesController({ api, onStateChange: () => { stateChanges++; } });
+  const reloader = createPreviewReloadController();
+  const prepared = [];
+  const view = mountFilesPreviewView({
+    filesContainer: filesHost, previewContainer: previewHost, openStripContainer: stripHost,
+    browser, openFiles, reloader, document: doc,
+    loadFileSource: async (rel) => { prepared.push(rel); return { kind: 'text', rel, name: rel, text: `body:${rel}` }; },
+  });
+  // Start Open A, then Open B before A's open-list POST resolves. B resolves first, then A resolves late.
+  const pA = view.openAndReloadDocument('a.txt', 'a.txt');
+  await tick();
+  const pB = view.openAndReloadDocument('b.txt', 'b.txt');
+  await tick();
+  openGates.get('b.txt').resolve();
+  await pB;
+  assert.equal(view.activeDocument?.rel, 'b.txt');
+  openGates.get('a.txt').resolve();
+  const resA = await pA;
+  assert.equal(resA.status, 'superseded');
+  assert.equal(view.activeDocument?.rel, 'b.txt', 'late open A never supersedes B');
+  assert.deepEqual(prepared, ['b.txt'], 'superseded open A never starts prepare');
+
+  // Identical stat ticks must not re-publish openFiles state (#12).
+  openFiles.applyWatchSnapshot({ rev: 2, items: [{ id: 'id-b.txt', rel: 'b.txt', name: 'b.txt', rev: 1 }], last_active_id: 'id-b.txt' });
+  openFiles.setLoadedMetadata('id-b.txt', { ver: 'v1', meta: 'm1' });
+  const before = stateChanges;
+  await openFiles.checkUpdates(async () => ({ states: { 'id-b.txt': { status: 'ok', ver: 'v1', meta: 'm1' } } }));
+  assert.equal(stateChanges, before, 'unchanged disk evidence publishes zero state updates');
+  await openFiles.checkUpdates(async () => ({ states: { 'id-b.txt': { status: 'ok', ver: 'v2', meta: 'm1' } } }));
+  assert.equal(stateChanges, before + 1, 'changed disk evidence publishes once');
+  view.dispose();
+});
+
+test('disposing a mounted preview fences both a late staged source and a pending open POST', async (t) => {
+  const doc = createSharedFakeDocument();
+  const filesHost = doc.createElement('div');
+  const previewHost = doc.createElement('div');
+  const frame = doc.createElement('iframe');
+  frame.setAttribute('id', 'preview-frame');
+  previewHost.appendChild(frame);
+  doc.body.append(filesHost, previewHost);
+  const staged = Promise.withResolvers(), lateSource = Promise.withResolvers();
+  const posted = Promise.withResolvers(), latePost = Promise.withResolvers();
+  const loads = [], disposed = [], commits = [], current = [], translated = [], reads = [];
+  let view;
+  const openFiles = {
+    async open(rel) {
+      if (rel === 'c.html') { posted.resolve(); await latePost.promise; }
+      return { item: { id: rel, rev: 1 } };
+    },
+    setCurrent(item) { current.push(item?.id); },
+  };
+  const reloader = createPreviewReloadController({ onCommit(artifact, context) {
+    commits.push([artifact, context]);
+    view.renderPreviewContent();
+  } });
+  view = mountFilesPreviewView({
+    filesContainer: filesHost, previewContainer: previewHost, browser: { loadDir() {} }, openFiles, reloader,
+    readingSync: { flush() {}, loadDocument(rel) { reads.push(rel); } },
+    async loadFileSource(rel, { signal }) {
+      loads.push(rel);
+      if (rel === 'b.html') { staged.resolve(signal); await lateSource.promise; }
+      return { kind: 'frame', url: `/api/raw/fixture/${rel}`, dispose() { disposed.push(rel); } };
+    },
+  });
+  t.after(() => { view.dispose(); lateSource.resolve(); latePost.resolve(); });
+  view.setTranslateController({ setDocument: (artifact) => translated.push(artifact?.rel), subscribeState() {}, allowBoth() {}, canTranslate: () => false });
+  const incumbent = await view.openAndReloadDocument('a.html');
+  const { previewRoot, previewTitle, previewFrame } = view.elements;
+  assert.equal(previewFrame, frame);
+  assert.equal(frame.getAttribute('src'), '/api/raw/fixture/a.html');
+  const b = view.openAndReloadDocument('b.html');
+  const signal = await staged.promise;
+  const c = view.openAndReloadDocument('c.html');
+  await posted.promise;
+  assert.equal(signal.aborted, true);
+  assert.deepEqual(current, ['a.html'], 'a staged replacement does not pick the active item');
+  assert.equal(previewTitle.textContent, 'a.html');
+
+  view.dispose();
+  lateSource.resolve();
+  latePost.resolve();
+  assert.equal((await b).status, 'superseded');
+  assert.equal((await c).status, 'aborted');
+  assert.deepEqual(loads, ['a.html', 'b.html'], 'a late POST cannot begin staging');
+  assert.deepEqual(disposed, ['a.html', 'b.html'], 'both incumbent and staged asset release exactly once');
+  assert.deepEqual(commits.map(([artifact]) => artifact), [incumbent.value]);
+  assert.equal(commits[0][1].previous, null);
+  assert.equal(reloader.active, incumbent.value, 'the disposed mount never commits a late artifact');
+  assert.deepEqual(current, ['a.html']);
+  assert.deepEqual(translated, [undefined, 'a.html']);
+  assert.deepEqual(reads, ['a.html']);
+  assert.equal(view.activeDocument, null);
+  assert.equal(previewTitle.textContent, 'a.html', 'no later title write to detached nodes');
+  assert.equal(previewRoot.parentNode, null);
+  assert.deepEqual([...previewHost.children], [frame]);
+  assert.equal(frame.getAttribute('src'), 'about:blank');
 });
 
 test('popout shell hoists #filesbar and #pvbar into one #popbar row (no #pop-files-bar or main #popout-stub) and toggles pop-files-off via #fileshide/#filesshow', async () => {

@@ -30,16 +30,12 @@ from mpcli.cli_support import (
 from mpcli.legacy import LEGACY_COMMANDS, LEGACY_NAMES, LegacyCommand
 from mpcli.machine import MachineConfigError, update_lock_path
 from mpcli.manifest import PlatformProfile, load_profile
-from mpcli.phases import PHASES, PhaseSpec, TargetUnavailable, resolve_target, run_phase_spec, run_sync
+from mpcli.phases import PHASES, PhaseSpec, TargetUnavailable, build_phase_selection, resolve_target, run_phase_spec, run_sync
 from mpcli.plugins import (
     ExternalPhaseSpec,
     add_plugin_to_profile,
     discover_manifest,
-    expand_argv,
-    expand_env,
-    is_binary_installed,
-    merge_phase_order,
-    plan_phase_order,
+    prepare_invocation,
     remove_plugin_from_profile,
     resolve_profile_plugins,
     run_external_command,
@@ -142,7 +138,8 @@ def _brew_passthrough(ctx: typer.Context, argv: list[str]) -> int:
 def completion_names(kind: str, *, profile: PlatformProfile | None = None, runner: Any = None) -> list[str]:
     """Completion candidates: built-in + loaded plugin/profile commands (plus `<cmd>` and `<cmd>:<subcmd>`)."""
     loaded = profile if profile is not None else _try_load_profile()
-    ext_commands = resolve_profile_plugins(loaded).commands if loaded is not None else {}
+    resolved = resolve_profile_plugins(loaded) if loaded is not None else None
+    ext_commands = resolved.commands if resolved is not None else {}
     if kind == "legacy-names":
         return sorted(LEGACY_NAMES | set(ext_commands))
     cmd_name, sep, sub_name = kind.partition(":")
@@ -152,22 +149,15 @@ def completion_names(kind: str, *, profile: PlatformProfile | None = None, runne
     raw_argv = spec.subcommand_completion_argv.get(sub_name) if sep else spec.completion_argv
     if not raw_argv:
         return []
-    plugin_dirs = resolve_profile_plugins(loaded).plugin_dirs
-    extra_vars = {f"plugin_dir:{pname}": pdir for pname, pdir in plugin_dirs.items()}
-    if sep:
-        extra_vars["subcommand"] = sub_name
-    argv = expand_argv(raw_argv, loaded, extra_vars=extra_vars)
-    if not is_binary_installed(spec.when_installed or argv[0]):
+    prep = prepare_invocation(raw_argv, loaded, when_installed=spec.when_installed, spec_env=spec.env,
+                              extra_vars={"subcommand": sub_name} if sep else None, resolved=resolved)
+    if not prep.installed:
         return []
-    env = expand_env(spec.env, loaded, extra_vars=extra_vars, plugin_dirs=plugin_dirs)
-    run = system_runner if runner is None else runner
     try:
-        proc = run(argv, env=env, capture=True, timeout=15.0)
+        proc = (system_runner if runner is None else runner)(list(prep.argv), env=prep.env, capture=True, timeout=15.0)
     except OSError:
         return []
-    if not succeeded(proc):
-        return []
-    return [line.strip() for line in proc.stdout.decode("utf-8", errors="replace").splitlines() if line.strip()]
+    return [ln.strip() for ln in proc.stdout.decode("utf-8", errors="replace").splitlines() if ln.strip()] if succeeded(proc) else []
 
 
 def _builtin_target_callback(spec: LegacyCommand):
@@ -188,7 +178,12 @@ def _builtin_target_callback(spec: LegacyCommand):
     return callback
 
 
-def _phase_availability(spec: PhaseSpec | ExternalPhaseSpec, profile: PlatformProfile | None) -> tuple[str, str]:
+def _phase_availability(
+    spec: PhaseSpec | ExternalPhaseSpec,
+    profile: PlatformProfile | None,
+    *,
+    resolved: Any | None = None,
+) -> tuple[str, str]:
     if isinstance(spec, PhaseSpec):
         try:
             resolve_target(spec.target)
@@ -197,10 +192,15 @@ def _phase_availability(spec: PhaseSpec | ExternalPhaseSpec, profile: PlatformPr
             return "not installed", spec.target
         except ImportError as exc:
             return f"broken ({exc})", spec.target
-    argv = expand_argv(spec.argv, profile) if profile is not None else list(spec.argv)
-    probe = spec.when_installed or argv[0]
-    available = "installed" if is_binary_installed(probe) else "not installed"
-    return available, " ".join(argv)
+    if profile is not None:
+        prep = prepare_invocation(
+            spec.argv, profile, when_installed=spec.when_installed, resolved=resolved, build_env=False
+        )
+        return ("installed" if prep.installed else "not installed"), " ".join(prep.argv)
+    from mpcli.plugins import is_binary_installed
+
+    available = "installed" if is_binary_installed(spec.when_installed or spec.argv[0]) else "not installed"
+    return available, " ".join(spec.argv)
 
 
 class _BrewGroup(typer.core.TyperGroup):
@@ -495,98 +495,60 @@ def _register_plugin_group(app: typer.Typer) -> None:
             return
         typer.echo(f"Added plugin {outcome['name']} ({outcome['source']}); run `mactrl sync` to install.")
 
+    def _mutate_plugin_entry(
+        ctx: typer.Context, target: Path, name: str, *, action_kind: str, dry_run: bool = False, json_output: bool = False,
+    ) -> None:
+        needs_uninstall = action_kind in ("remove", "disable")
+        loaded = _try_load_profile(target) if needs_uninstall else None
+        try:
+            if dry_run:
+                outcome: dict[str, Any] = {"action": f"would-{action_kind}", "name": name, "dry_run": True}
+                if action_kind in ("enable", "disable"):
+                    outcome["enabled"] = action_kind == "enable"
+            elif action_kind == "remove":
+                outcome = remove_plugin_from_profile(target, name)
+            else:
+                outcome = set_plugin_enabled_in_profile(target, name, enabled=action_kind == "enable")
+            if needs_uninstall and loaded is not None:
+                outcome["uninstall"] = run_plugin_uninstall(loaded, name, dry_run=dry_run, runner=runner_from(ctx), prune_cache=True)
+        except (ManifestError, OSError, ValueError) as exc:
+            fail(str(exc), json_output=json_output, code=1)
+        if json_output:
+            typer.echo(json.dumps(outcome))
+            return
+        verb, tail = {
+            "remove": ("Would remove" if dry_run else "Removed", "to prune unused dependencies"),
+            "enable": ("Would enable" if dry_run else "Enabled", "to converge"),
+            "disable": ("Would disable" if dry_run else "Disabled", "to reclaim exclusive deps"),
+        }[action_kind]
+        typer.echo(f"{verb} plugin {outcome['name']}; run `mactrl sync` {tail}.")
+
     @plugin_app.command("remove")
     def _remove_plugin(
-        ctx: typer.Context,
-        name: Annotated[str, typer.Argument(help="Plugin manifest name or repo slug to remove from the profile.")],
-        profile: OptionalProfilePath = None,
-        config_dir: ConfigDirOption = None,
-        dry_run: DryRunFlag = False,
-        json_output: JsonFlag = False,
+        ctx: typer.Context, name: Annotated[str, typer.Argument(help="Plugin manifest name or repo slug to remove from the profile.")],
+        profile: OptionalProfilePath = None, config_dir: ConfigDirOption = None, dry_run: DryRunFlag = False, json_output: JsonFlag = False,
     ) -> None:
         """Remove a plugin entry from the profile and run its uninstall steps (reclaim deps on next `mactrl sync`)."""
-        target = resolve_profile_arg(profile, config_dir, json_output=json_output)
-        loaded = _try_load_profile(target)
-        uninstall_result: dict[str, Any] | None = None
-        try:
-            if dry_run:
-                outcome: dict[str, Any] = {"action": "would-remove", "name": name, "dry_run": True}
-            else:
-                outcome = remove_plugin_from_profile(target, name)
-            if loaded is not None:
-                uninstall_result = run_plugin_uninstall(
-                    loaded, name, dry_run=dry_run, runner=runner_from(ctx), prune_cache=True
-                )
-            if uninstall_result is not None:
-                outcome["uninstall"] = uninstall_result
-        except (ManifestError, OSError, ValueError) as exc:
-            fail(str(exc), json_output=json_output, code=1)
-        if json_output:
-            typer.echo(json.dumps(outcome))
-            return
-        prefix = "Would remove" if dry_run else "Removed"
-        typer.echo(f"{prefix} plugin {outcome['name']}; run `mactrl sync` to prune unused dependencies.")
-
-    def _toggle_plugin(
-        ctx: typer.Context,
-        profile: Path,
-        name: str,
-        *,
-        enabled: bool,
-        dry_run: bool = False,
-        json_output: bool = False,
-    ) -> None:
-        loaded = _try_load_profile(profile) if not enabled else None
-        uninstall_result: dict[str, Any] | None = None
-        try:
-            if dry_run:
-                outcome: dict[str, Any] = {
-                    "action": "would-enable" if enabled else "would-disable",
-                    "name": name,
-                    "enabled": enabled,
-                    "dry_run": True,
-                }
-            else:
-                outcome = set_plugin_enabled_in_profile(profile, name, enabled=enabled)
-            if not enabled and loaded is not None:
-                uninstall_result = run_plugin_uninstall(
-                    loaded, name, dry_run=dry_run, runner=runner_from(ctx), prune_cache=True
-                )
-            if uninstall_result is not None:
-                outcome["uninstall"] = uninstall_result
-        except (ManifestError, OSError, ValueError) as exc:
-            fail(str(exc), json_output=json_output, code=1)
-        if json_output:
-            typer.echo(json.dumps(outcome))
-            return
-        verb = ("Would enable" if dry_run else "Enabled") if enabled else ("Would disable" if dry_run else "Disabled")
-        tail = "to converge" if enabled else "to reclaim exclusive deps"
-        typer.echo(f"{verb} plugin {outcome['name']}; run `mactrl sync` {tail}.")
+        _mutate_plugin_entry(ctx, resolve_profile_arg(profile, config_dir, json_output=json_output), name,
+                             action_kind="remove", dry_run=dry_run, json_output=json_output)
 
     @plugin_app.command("enable")
     def _enable_plugin(
-        ctx: typer.Context,
-        name: Annotated[str, typer.Argument(help="Plugin manifest name or repo slug to enable.")],
-        profile: OptionalProfilePath = None,
-        config_dir: ConfigDirOption = None,
-        json_output: JsonFlag = False,
+        ctx: typer.Context, name: Annotated[str, typer.Argument(help="Plugin manifest name or repo slug to enable.")],
+        profile: OptionalProfilePath = None, config_dir: ConfigDirOption = None, json_output: JsonFlag = False,
     ) -> None:
         """Set `enabled: true` on a declared plugin."""
-        target = resolve_profile_arg(profile, config_dir, json_output=json_output)
-        _toggle_plugin(ctx, target, name, enabled=True, json_output=json_output)
+        _mutate_plugin_entry(ctx, resolve_profile_arg(profile, config_dir, json_output=json_output), name,
+                             action_kind="enable", json_output=json_output)
 
     @plugin_app.command("disable")
     def _disable_plugin(
-        ctx: typer.Context,
-        name: Annotated[str, typer.Argument(help="Plugin manifest name or repo slug to disable.")],
-        profile: OptionalProfilePath = None,
-        config_dir: ConfigDirOption = None,
-        dry_run: DryRunFlag = False,
-        json_output: JsonFlag = False,
+        ctx: typer.Context, name: Annotated[str, typer.Argument(help="Plugin manifest name or repo slug to disable.")],
+        profile: OptionalProfilePath = None, config_dir: ConfigDirOption = None, dry_run: DryRunFlag = False, json_output: JsonFlag = False,
     ) -> None:
         """Set `enabled: false` on a declared plugin and run its uninstall steps."""
-        target = resolve_profile_arg(profile, config_dir, json_output=json_output)
-        _toggle_plugin(ctx, target, name, enabled=False, dry_run=dry_run, json_output=json_output)
+        _mutate_plugin_entry(ctx, resolve_profile_arg(profile, config_dir, json_output=json_output), name,
+                             action_kind="disable", dry_run=dry_run, json_output=json_output)
 
     @plugin_app.command("update")
     def _update_plugin(
@@ -746,17 +708,15 @@ def register_commands(app: typer.Typer) -> None:
         else:
             loaded = _try_load_profile()
         resolved = resolve_profile_plugins(loaded) if loaded is not None else None
-        plan = plan_phase_order(PHASES, resolved.phases) if resolved and resolved.phases else None
-        combined: list[PhaseSpec | ExternalPhaseSpec] = list(plan.phases) if plan is not None else list(PHASES)
+        combined, _, ignored_edges = build_phase_selection(external=resolved.phases if resolved else ())
         ignored_by_phase: dict[str, list[dict[str, str]]] = {}
-        if plan is not None:
-            for edge in plan.ignored_edges:
-                ignored_by_phase.setdefault(edge.phase, []).append(
-                    {"direction": edge.direction, "target": edge.target}
-                )
+        for edge in ignored_edges:
+            ignored_by_phase.setdefault(edge.phase, []).append(
+                {"direction": edge.direction, "target": edge.target}
+            )
         rows = []
         for spec in combined:
-            available, target = _phase_availability(spec, loaded)
+            available, target = _phase_availability(spec, loaded, resolved=resolved)
             if isinstance(spec, PhaseSpec):
                 source = "builtin"
             else:
@@ -776,12 +736,11 @@ def register_commands(app: typer.Typer) -> None:
             return
         for row in rows:
             typer.echo(f"{row['name']:<24} {row['kind']:<8} {row['module']:<14} {row['target']}")
-        if plan is not None and plan.ignored_edges:
-            for edge in plan.ignored_edges:
-                typer.echo(
-                    f"note: ignored soft {edge.direction} anchor on {edge.phase!r} "
-                    f"(target {edge.target!r} is not loaded)"
-                )
+        for edge in ignored_edges:
+            typer.echo(
+                f"note: ignored soft {edge.direction} anchor on {edge.phase!r} "
+                f"(target {edge.target!r} is not loaded)"
+            )
 
     @app.command("run", context_settings={**PASSTHROUGH, "allow_interspersed_args": False,
                                           "help_option_names": []})
@@ -803,11 +762,11 @@ def register_commands(app: typer.Typer) -> None:
             raise typer.Exit(_forward(app, ctx, forward_argv))
         target_profile = resolve_profile_arg(profile, config_dir)
         loaded = load_or_exit(target_profile)
-        commands = resolve_profile_plugins(loaded).commands
-        spec = commands.get(name)
+        resolved = resolve_profile_plugins(loaded)
+        spec = resolved.commands.get(name)
         if spec is None:
             fail(f"Unknown command {name!r}; load a plugin or declare it under `external_commands`.", code=2)
-        raise typer.Exit(run_external_command(name, spec, loaded, extra, runner=runner_from(ctx)))
+        raise typer.Exit(run_external_command(name, spec, loaded, extra, runner=runner_from(ctx), resolved=resolved))
 
     @app.command("update", context_settings={**PASSTHROUGH, "allow_interspersed_args": False,
                                              "help_option_names": []})
@@ -824,10 +783,12 @@ def register_commands(app: typer.Typer) -> None:
         explicit_profile, explicit_config = _extract_profile_options(argv[1:])
         loaded = _try_load_profile(explicit_profile, explicit_config)
         if loaded is not None:
-            commands = resolve_profile_plugins(loaded).commands
-            if argv[0] in commands:
-                spec = commands[argv[0]]
-                raise typer.Exit(run_external_command(argv[0], spec, loaded, argv[1:], runner=runner_from(ctx)))
+            resolved = resolve_profile_plugins(loaded)
+            if argv[0] in resolved.commands:
+                spec = resolved.commands[argv[0]]
+                raise typer.Exit(
+                    run_external_command(argv[0], spec, loaded, argv[1:], runner=runner_from(ctx), resolved=resolved)
+                )
         raise typer.Exit(_brew_passthrough(ctx, argv))
 
     @app.command("completion-data", hidden=True)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import plistlib
@@ -329,6 +330,74 @@ def test_network_daemons_standalone_cli_and_wrapper_manifest(tmp_path: Path) -> 
     assert any("/usr/bin/sudo /bin/launchctl bootstrap system" in line for line in lines)
 
 
+@pytest.mark.parametrize("suffix", ["toml", "json", "yaml"])
+@pytest.mark.parametrize("host_source", ["top-level", "packages_dir", "shell_dir", "environment"])
+def test_standalone_profile_host_sources_and_service_templates(tmp_path, monkeypatch, suffix, host_source):
+    from tailscale_lanproxy import network_daemons
+
+    home = tmp_path / "home"
+    host_dir = tmp_path / "host"
+    profile_dir = tmp_path / "profiles"
+    host_dir.mkdir()
+    profile_dir.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("MACTRL_BREW_PREFIX", str(tmp_path / "brew"))
+    monkeypatch.delenv("MACTRL_HOST_DIR", raising=False)
+    monkeypatch.delenv("MACOS_PLATFORM_HOST_DIR", raising=False)
+    doc = {
+        "state_dir": "{home}/state",
+        "services": [{"label": "org.example.daemon", "domain": "system", "module": "network",
+                      "program_arguments": ["{brew_prefix}/bin/demo"]}],
+    }
+    if host_source == "top-level":
+        doc["ssh"] = {"include_glob": "{home}/ssh/includes/*.conf"}
+        expected = home / "ssh/includes/*.conf"
+    else:
+        expected = host_dir / "includes/*.conf"
+        (host_dir / "host.yaml").write_text('ssh: {include_glob: "{host_dir}/includes/*.conf"}\n')
+        if host_source == "environment":
+            doc["machine"] = {"host_dir": "wrong"}
+            monkeypatch.setenv("MACTRL_HOST_DIR", str(host_dir))
+        else:
+            doc["machine"] = {host_source: f"../{host_source}"}
+        doc["services"][0]["program_arguments"].append("{host_dir}/aliases.json")
+    profile = profile_dir / f"profile.{suffix}"
+    if suffix == "toml":
+        machine = doc.get("machine") or {}
+        arguments = json.dumps(doc["services"][0]["program_arguments"])
+        settings = [f'{k} = "{v}"' for k, v in machine.items()]
+        if "ssh" in doc:
+            settings = ['[ssh]', 'include_glob = "{home}/ssh/includes/*.conf"']
+        elif settings:
+            settings.insert(0, "[machine]")
+        profile.write_text("\n".join(['state_dir = "{home}/state"', *settings, "[[services]]",
+                                      'label = "org.example.daemon"', 'domain = "system"', 'module = "network"',
+                                      f"program_arguments = {arguments}"]))
+    else:
+        profile.write_text(json.dumps(doc))  # JSON is also valid YAML.
+    loaded = network_daemons._load_standalone_profile(profile)
+    assert loaded.host["ssh"]["include_glob"] == str(expected)
+    assert loaded.state_dir == str(home / "state")
+    args = [str(tmp_path / "brew/bin/demo")]
+    if host_source != "top-level":
+        args.append(str(host_dir / "aliases.json"))
+    assert loaded.services[0].program_arguments == args
+
+
+@pytest.mark.parametrize("services", [{"not": "a list"}, [{"label": "malformed", "program_arguments": []}]])
+def test_standalone_profile_rejects_malformed_service_declarations(tmp_path, services):
+    from tailscale_lanproxy import network_daemons
+
+    if isinstance(services, list):
+        services = [{"label": "org.example.valid", "program_arguments": ["/usr/bin/true"]}, *services]
+    profile = tmp_path / "profile.json"
+    profile.write_text(json.dumps({"services": services}))
+    out = []
+    assert network_daemons.main(["--config", str(profile), "ssh", "--check", "--json"], out=out.append,
+                                runner=lambda _: pytest.fail("invalid profile must not run probes")) == 1
+    assert json.loads(out[0])["status"] == "failed"
+
+
 def test_network_daemons_d24_p26_s56_and_d36_cutover_safety(tmp_path: Path, monkeypatch) -> None:
     """D-24 no brew_restart_service for tailscale; P-26 MACTRL_HOST_DIR; S-56 safe kill; D-36 lanproxy deferral."""
     from tailscale_lanproxy import network_daemons
@@ -405,9 +474,10 @@ def test_network_daemons_d24_p26_s56_and_d36_cutover_safety(tmp_path: Path, monk
         program_arguments=[anchor, "--", "/usr/bin/python3", "/legacy/socks.py"],
     )
     (agents / "com.local.socks-webforward.plist").write_bytes(render_plist_bytes(legacy_lp))
+    from mpcore import launchd as core_launchd
     lp_profile = _network_profile(tmp_path, _network_host(tmp_path), lp_spec)
     lp_profile.service_retired_labels = {"org.example.lanproxy": ["com.local.socks-webforward"]}
-    monkeypatch.setattr(network_daemons, "responsible_pid", lambda pid: 777 if pid == 888 else 1)
+    monkeypatch.setattr(core_launchd, "responsible_pid", lambda pid: 777 if pid == 888 else 1)
 
     lp_calls: list[list[str]] = []
 
@@ -734,3 +804,40 @@ def test_lanproxy_and_system_daemons_retire_legacy_labels_before_bootstrap_and_p
     assert ssh_text.index("bootout system/com.local.sshd22222") < ssh_text.index("bootstrap system")
 
 
+def test_lanproxy_dependents_probe_fails_closed_when_ps_fails(tmp_path: Path) -> None:
+    """Row #14: a failed `ps` observation must fail closed and defer anchor reload."""
+    from tailscale_lanproxy import network_daemons
+
+    agents = tmp_path / "agents"
+    agents.mkdir()
+    anchor = "/Applications/Example Host.app/Contents/MacOS/example-host"
+    old_spec = ServiceSpec(
+        label="org.example.lanproxy",
+        keep_alive=True,
+        plist_dir=str(agents),
+        program_arguments=[anchor, "--", "/usr/bin/python3", "-m", "tailscale_lanproxy.socks_forward", "--port=8898"],
+    )
+    new_spec = old_spec.model_copy(
+        update={
+            "program_arguments": [anchor, "--", "/usr/bin/python3", "-m", "tailscale_lanproxy.socks_forward", "--port=8899"],
+        }
+    )
+    (agents / "org.example.lanproxy.plist").write_bytes(render_plist_bytes(old_spec))
+    profile = _network_profile(tmp_path, _network_host(tmp_path), new_spec)
+
+    calls: list[list[str]] = []
+
+    def runner(argv):
+        calls.append(list(argv))
+        if argv[0] == "/bin/ps":
+            return _result(argv, rc=1)
+        if argv[:2] == ["/bin/launchctl", "print"] and argv[2].endswith("/org.example.lanproxy"):
+            return _result(argv, b"state = running\npid = 777\n")
+        return _result(argv, rc=3)
+
+    out_lines: list[str] = []
+    rc = network_daemons.lanproxy_command(profile, [], runner=runner, out=out_lines.append, sleep=lambda _: None)
+    assert rc == 1
+    assert any("not reloaded while processes outside its anchor depend on it" in line for line in out_lines)
+    assert not any(c[:2] == ["/bin/launchctl", "bootout"] for c in calls)
+    assert not any(c[:2] == ["/bin/launchctl", "bootstrap"] for c in calls)

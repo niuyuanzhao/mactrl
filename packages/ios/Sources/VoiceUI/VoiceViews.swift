@@ -28,8 +28,8 @@ public struct ContentView: View {
                 if let draft = coordinator.pendingDraft {
                     DraftCardView(
                         draft: draft,
-                        onCommit: { coordinator.commitPendingDraft() },
-                        onCancel: { coordinator.cancelPendingDraft() }
+                        onCommit: { coordinator.resolvePendingDraft(.commit) },
+                        onCancel: { coordinator.resolvePendingDraft(.cancel) }
                     )
                 }
                 primaryControlArea
@@ -337,6 +337,26 @@ public struct ContentView: View {
     }
 }
 
+/// Compact capsule badge displaying a session name on draft and alert cards.
+private struct SessionBadge: View {
+    let name: String; let fill: Color; var foreground: Color?
+    var body: some View {
+        if !name.isEmpty {
+            Text(name).font(.caption2.weight(.semibold)).padding(.horizontal, 8).padding(.vertical, 3)
+                .background(fill).foregroundStyle(foreground ?? .primary).clipShape(Capsule())
+        }
+    }
+}
+
+private extension View {
+    func voiceCardShell(background: Color, border: Color? = nil, borderWidth: CGFloat = 1.5) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+        return padding(14).background(background)
+            .overlay { if let border { shape.strokeBorder(border, lineWidth: borderWidth) } }
+            .clipShape(shape)
+    }
+}
+
 /// Read-back draft card (routine tier-1 permission, question answer or session message).
 private struct DraftCardView: View {
     let draft: DraftCard
@@ -351,15 +371,7 @@ private struct DraftCardView: View {
                 Text(VoiceL10n.string("Confirm read-back · %@", draft.actionTitle))
                     .font(.subheadline.weight(.bold))
                 Spacer()
-                if !draft.sessionName.isEmpty {
-                    Text(draft.sessionName)
-                        .font(.caption2.weight(.semibold))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(Color.secondary.opacity(0.15))
-                        .foregroundStyle(.secondary)
-                        .clipShape(Capsule())
-                }
+                SessionBadge(name: draft.sessionName, fill: Color.secondary.opacity(0.15), foreground: .secondary)
             }
             if draft.canCommit {
                 Text(draft.readbackText)
@@ -391,13 +403,7 @@ private struct DraftCardView: View {
                 .disabled(!draft.canCommit)
             }
         }
-        .padding(14)
-        .background(Color(.secondarySystemGroupedBackground))
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(Color.orange.opacity(0.45), lineWidth: 1.5)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .voiceCardShell(background: Color(.secondarySystemGroupedBackground), border: Color.orange.opacity(0.45))
     }
 }
 
@@ -413,14 +419,7 @@ private struct TerminalOnlyAlertView: View {
                 Text(VoiceL10n.string("Answer in the terminal · voice cannot approve"))
                     .font(.subheadline.weight(.bold))
                 Spacer()
-                if !event.sessionName.isEmpty {
-                    Text(event.sessionName)
-                        .font(.caption2.weight(.semibold))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(Color.white.opacity(0.22))
-                        .clipShape(Capsule())
-                }
+                SessionBadge(name: event.sessionName, fill: Color.white.opacity(0.22), foreground: .white)
             }
             Text(event.displayText)
                 .font(.subheadline)
@@ -439,9 +438,7 @@ private struct TerminalOnlyAlertView: View {
             }
         }
         .foregroundStyle(.white)
-        .padding(14)
-        .background(Color.red)
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .voiceCardShell(background: Color.red)
     }
 }
 

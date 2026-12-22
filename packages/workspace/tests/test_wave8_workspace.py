@@ -793,26 +793,26 @@ def test_tmux_ops_legacy_shapes_sessions_and_reattach_without_duplicates(tmp_pat
                          "mtime": sessions[0]["mtime"], "sid": _UUID}]
 
     windows["value"] = f"3\t{_UUID}\t{project}\tclaude\n".encode()
-    assert ops.reattach_session("My Project", _UUID) == (200, {"ok": True, "mode": "switched", "i": 3})
+    assert ops.open_session("My Project", _UUID, resume=True) == (200, {"ok": True, "mode": "switched", "i": 3})
     assert not any("new-window" in c for c in calls), "a live session must be switched to, never duplicated"
     windows["value"] = f"4\t\t{project}\tMy_Project\n".encode()
-    assert ops.reattach_session("My Project", _UUID)[1]["i"] == 4
+    assert ops.open_session("My Project", _UUID, resume=True)[1]["i"] == 4
     windows["value"] = b"0\t\t\tmenu\n"
-    status, resumed = ops.reattach_session("My Project", _UUID)
+    status, resumed = ops.open_session("My Project", _UUID, resume=True)
     assert (status, resumed) == (200, {"ok": True, "mode": "resumed", "i": 2})
     new_window = next(c for c in calls if "new-window" in c)
     assert new_window[-1].endswith(f"--enter '{project}' resume {_UUID}")
-    assert ops.reattach_session("../etc", _UUID)[0] in (400, 403)
-    assert ops.reattach_session("My Project", "--resume")[1]["why"] == "bad_params"
+    assert ops.open_session("../etc", _UUID, resume=True)[0] in (400, 403)
+    assert ops.open_session("My Project", "--resume", resume=True)[1]["why"] == "bad_params"
     other = config.docs_root / "Other"
     other.mkdir()
-    assert ops.reattach_session("Other", _UUID) == (400, {"ok": False, "why": "session_project_mismatch"})
+    assert ops.open_session("Other", _UUID, resume=True) == (400, {"ok": False, "why": "session_project_mismatch"})
     calls.clear()
-    status, started = ops.start_session("My Project")
+    status, started = ops.open_session("My Project")
     assert (status, started) == (200, {"ok": True, "mode": "started", "i": 2})
     assert any(c[-2:] == ["@proj", project] for c in calls if "set-option" in c)
     (config.docs_root / 'bad"name').mkdir()
-    assert ops.start_session('bad"name') == (400, {"ok": False, "why": "unsafe_project"})
+    assert ops.open_session('bad"name') == (400, {"ok": False, "why": "unsafe_project"})
 
 
 def test_list_sessions_pins_open_windows_by_index_highlights_active_and_matches_older_open_sid(tmp_path: Path) -> None:

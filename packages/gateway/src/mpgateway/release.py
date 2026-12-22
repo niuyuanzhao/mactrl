@@ -16,7 +16,6 @@ import argparse
 import contextlib
 import copy
 import datetime as dt
-import fcntl
 import hashlib
 import json
 import os
@@ -25,12 +24,12 @@ import sys
 import time
 import uuid
 from collections.abc import Callable, Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 import httpx
-from mpcore.fs import write_file_locked
+from mpcore.fs import file_lock, write_file_locked
 from mpcore.process import ProcessResult, run_argv
 
 from .admission import (
@@ -389,6 +388,25 @@ def pin_services(cfg: dict[str, Any], services: Sequence[str], docker: DockerCon
     return pinned
 
 
+@dataclass(frozen=True)
+class _ActivationPolicy:
+    """Per-transaction activation rules and error codes for ``confirm_or_activate``."""
+
+    expected_boot: str
+    instance: str
+    already_serving_allowed: bool = True
+    require_worker_serving_already: bool = True
+    require_worker_serving_post: bool = False
+    require_worker_idle_before: bool = True
+    require_empty_front_boot_before: bool = False
+    not_ready_error: str = "activation_not_ready"
+    not_confirmed_error: str = "activation_not_confirmed"
+    front_not_ready_error: str | None = None
+    check_front_expected: bool = False
+    check_drain_owner: bool = False
+    phase_before_activate: str | None = None
+
+
 class ReleaseCoordinator:
     """Resumable release transactions persisted under ``config.state_dir`` and fenced by an observer lock."""
 
@@ -404,6 +422,7 @@ class ReleaseCoordinator:
         self.state_path = self.root / "transaction.json"
         self.receipt_path = self.root / "receipt.json"
         self.bootstrap_dir = self.root / "bootstrap"
+        self.bootstrap_path = self.bootstrap_dir / "state.json"
         self.recovery_path = self.root / "recovery.json"
         self.machine: ReleaseStateMachine | None = None
 
@@ -432,19 +451,16 @@ class ReleaseCoordinator:
     def lock(self) -> Iterator[None]:
         """Non-blocking exclusive observer lock: a second coordinator fails fast instead of waiting."""
         self._ensure_root()
-        path = self.root / "observer.lock"
-        fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         try:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                raise ReleaseError("another_deployment_observer_is_running") from None
-            yield
-        finally:
-            os.close(fd)
+            with file_lock(self.root / "observer.lock", blocking=False):
+                yield
+        except BlockingIOError:
+            raise ReleaseError("another_deployment_observer_is_running") from None
 
-    def _machine(self, path: Path, record: dict[str, Any] | None, transitions: Any,
-                 cleanup: Sequence[Path] = ()) -> ReleaseStateMachine:
+    def _machine(self, path: Path, record: dict[str, Any] | None, transitions: Any) -> ReleaseStateMachine:
+        cleanup = {self.state_path: (self.root / "target.json", self.root / "rollback.json"),
+                   self.bootstrap_path: (self.bootstrap_dir / "stack.json",)}.get(path, ())
+
         def persist(value: dict[str, Any]) -> None:
             self._write(path, value)
             if value["phase"] in TERMINAL_PHASES:
@@ -512,7 +528,7 @@ class ReleaseCoordinator:
     def drain_update(self) -> str:
         """Replace the worker behind a held frontdoor; roll back automatically if the new worker fails."""
         with self.lock():
-            for path in (self.recovery_path, self.bootstrap_dir / "state.json", self.state_path):
+            for path in (self.recovery_path, self.bootstrap_path, self.state_path):
                 if self._pending(path):
                     raise ReleaseError("transaction_pending_use_continue")
             if not self._snapshot():
@@ -584,18 +600,14 @@ class ReleaseCoordinator:
             "docker_context": docker_context,
             "created_at": dt.datetime.now(dt.timezone.utc).isoformat(),
         }
-        self.machine = self._release_machine(record)
+        self.machine = self._machine(self.state_path, record, RELEASE_TRANSITIONS)
         self._phase("prepared")
         return True
-
-    def _release_machine(self, record: dict[str, Any]) -> ReleaseStateMachine:
-        return self._machine(self.state_path, record, RELEASE_TRANSITIONS,
-                             cleanup=(self.root / "target.json", self.root / "rollback.json"))
 
     def continue_release(self) -> str:
         """Resume a pending release, bootstrap or recovery exactly where its persisted phase left off."""
         with self.lock():
-            if self._pending(self.bootstrap_dir / "state.json"):
+            if self._pending(self.bootstrap_path):
                 if self._pending(self.state_path):
                     raise ReleaseError("conflicting_deployment_transactions")
                 return self._continue_bootstrap()
@@ -608,7 +620,7 @@ class ReleaseCoordinator:
             record = self._read(self.state_path)
             if not record:
                 raise ReleaseError("no_deployment_transaction")
-            self.machine = self._release_machine(record)
+            self.machine = self._machine(self.state_path, record, RELEASE_TRANSITIONS)
         self._use_context(self._state)
         phase = self._state["phase"]
         if phase in TERMINAL_PHASES:
@@ -647,39 +659,61 @@ class ReleaseCoordinator:
             raise ReleaseError("deployment_phase_invalid")
         return self._drain_and_replace(phase)
 
-    def _release_hold_before_replace(self, *, reason: str) -> bool:
-        """Best-effort cancel of a pre-replacement hold so timeout/signal/error never wedges frontdoor."""
-        if self.machine is None:
-            return False
-        phase = self._state.get("phase")
-        if phase not in {"prepared", "holding", "draining", "sealed"}:
-            return False
+    def _cancel_before_replace(
+        self,
+        *,
+        allowed_phases: frozenset[str],
+        check_rebound_image: bool,
+        best_effort: bool,
+        reason: str | None = None,
+    ) -> bool:
+        """Cancel a pre-replacement hold/drain under the observer lock; caller picks strict vs best-effort policy."""
+        if self.machine is None or self._state.get("phase") not in allowed_phases:
+            if best_effort:
+                return False
+            raise ReleaseError("cancel_only_before_replacement")
         owner, boot = self._state["owner"], self._state["old_boot"]
         try:
             front = self._current()
             worker = self._old_worker()
+            if self._state["phase"] in CANCEL_REBOUND:
+                self._cancel_rebound()
+                return True
             if self._state.get("front_rebound"):
                 self._owns(front)
                 if front.get("state") != "holding":
-                    return False
+                    raise ReleaseError("cancel_after_switching_forbidden")
+                if check_rebound_image and _identity(self.docker.inspect(self.config.worker_container))["image"] != self._state["old_image"]:
+                    raise ReleaseError("cancel_worker_identity_changed")
                 self._phase("cancel_resuming")
                 self._cancel_rebound()
+            else:
+                if front.get("state") == "holding":
+                    self._owns(front)
+                elif front.get("state") != "serving":
+                    raise ReleaseError("cancel_after_switching_forbidden")
+                if worker.get("state") in ("draining", "sealed"):
+                    self._owns(worker)
+                    self.docker.worker("resume", owner=owner, boot=boot)
+                if front.get("state") == "holding":
+                    self.docker.front("cancel", owner=owner, worker_boot=boot, instance=self._state["front_instance"])
+                self._phase("cancelled")
+            if reason is not None:
                 self._emit("drain_auto_cancelled", reason=reason, owner=owner)
-                return True
-            if front.get("state") == "holding":
-                self._owns(front)
-            elif front.get("state") != "serving":
-                return False
-            if worker.get("state") in ("draining", "sealed"):
-                self._owns(worker)
-                self.docker.worker("resume", owner=owner, boot=boot)
-            if front.get("state") == "holding":
-                self.docker.front("cancel", owner=owner, worker_boot=boot, instance=self._state["front_instance"])
-            self._phase("cancelled")
-            self._emit("drain_auto_cancelled", reason=reason, owner=owner)
             return True
         except ReleaseError:
-            return False
+            if best_effort:
+                return False
+            raise
+
+    def _release_hold_before_replace(self, *, reason: str) -> bool:
+        """Best-effort cancel of a pre-replacement hold so timeout/signal/error never wedges frontdoor."""
+        return self._cancel_before_replace(
+            allowed_phases=frozenset({"prepared", "holding", "draining", "sealed"}),
+            check_rebound_image=False,
+            best_effort=True,
+            reason=reason,
+        )
 
     def _drain_and_replace(self, phase: str) -> str:
         front = self._current()
@@ -838,53 +872,83 @@ class ReleaseCoordinator:
             self._sleep(self.config.poll_s)
         raise ReleaseError("replacement_readiness_failed")
 
+    def confirm_or_activate(
+        self, observe: Callable[[], tuple[dict[str, Any], dict[str, Any]]], policy: _ActivationPolicy,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Verify pinned worker/frontdoor state, idempotently activate if still switching, and confirm serving."""
+        target, owner = self.config.worker_target, self._state["owner"]
+
+        def confirmed(front: dict[str, Any], worker: dict[str, Any], *, check_worker: bool) -> bool:
+            return (front.get("state") == "serving" and front.get("owner") in (None, "")
+                    and front.get("worker_boot") == policy.expected_boot and front.get("target") == target
+                    and (not check_worker or (worker.get("state") == "serving" and worker.get("owner") in (None, ""))))
+
+        front, worker = observe()
+        if front.get("state") == "serving" and policy.already_serving_allowed:
+            if confirmed(front, worker, check_worker=policy.require_worker_serving_already):
+                return front, worker
+            raise ReleaseError(policy.not_confirmed_error)
+        if policy.check_front_expected:
+            self._front_expected(front)
+        else:
+            if policy.check_drain_owner:
+                self._owns(front)
+            if (front.get("state"), front.get("owner"), front.get("active")) != ("switching", owner, 0):
+                raise ReleaseError(policy.front_not_ready_error or policy.not_ready_error)
+        if policy.require_empty_front_boot_before and front.get("worker_boot") != "":
+            raise ReleaseError(policy.not_ready_error)
+        worker_ok = worker_idle(worker) if policy.require_worker_idle_before else (
+            worker.get("state") == "serving" and worker.get("owner") in (None, "")
+        )
+        if not worker_ok:
+            raise ReleaseError(policy.not_ready_error)
+        if policy.phase_before_activate is not None:
+            self._phase(policy.phase_before_activate)
+        self.docker.front("activate", owner=owner, worker_boot=policy.expected_boot, target=target, instance=policy.instance)
+        front, worker = observe()
+        if not confirmed(front, worker, check_worker=policy.require_worker_serving_post):
+            raise ReleaseError(policy.not_confirmed_error)
+        return front, worker
+
     def _activated(self, prefix: str) -> None:
-        front = self._current(old_worker=False)
-        found = _identity(self.docker.inspect(self.config.worker_container))
-        worker = self._worker_status()
-        if (found["id"] != self._state[prefix + "_container"] or worker["boot_id"] != self._state[prefix + "_boot"]
-                or found["image"] != self._state["old_image" if prefix == "rollback" else "target_image"]):
-            raise ReleaseError("activation_worker_identity_changed")
-        if front.get("state") == "serving":
-            if (front.get("owner") not in (None, "") or front.get("worker_boot") != worker["boot_id"]
-                    or front.get("target") != self.config.worker_target or worker.get("state") != "serving"
-                    or worker.get("owner") not in (None, "")):
+        expected_container, expected_boot = self._state[prefix + "_container"], self._state[prefix + "_boot"]
+        expected_image = self._state["old_image" if prefix == "rollback" else "target_image"]
+        pre_done = False
+
+        def observe() -> tuple[dict[str, Any], dict[str, Any]]:
+            nonlocal pre_done
+            front = self._current(old_worker=False)
+            found = _identity(self.docker.inspect(self.config.worker_container))
+            worker = self._worker_status()
+            if not pre_done:
+                pre_done = True
+                if found["id"] != expected_container or worker["boot_id"] != expected_boot or found["image"] != expected_image:
+                    raise ReleaseError("activation_worker_identity_changed")
+            elif worker["boot_id"] != expected_boot or found["id"] != expected_container:
                 raise ReleaseError("activation_not_confirmed")
-            return
-        self._front_expected(front)
-        if not worker_idle(worker):
-            raise ReleaseError("activation_worker_not_idle")
-        self.docker.front("activate", owner=self._state["owner"], worker_boot=worker["boot_id"],
-                          target=self.config.worker_target, instance=self._state["front_instance"])
-        front = self._current(old_worker=False)
-        worker = self._worker_status()
-        found = _identity(self.docker.inspect(self.config.worker_container))
-        if (front.get("state") != "serving" or front.get("owner") not in (None, "")
-                or front.get("target") != self.config.worker_target
-                or front.get("worker_boot") != self._state[prefix + "_boot"]
-                or worker["boot_id"] != self._state[prefix + "_boot"] or found["id"] != self._state[prefix + "_container"]):
-            raise ReleaseError("activation_not_confirmed")
+            return front, worker
+
+        self.confirm_or_activate(observe, _ActivationPolicy(
+            expected_boot=expected_boot, instance=self._state["front_instance"],
+            not_ready_error="activation_worker_not_idle", check_front_expected=True,
+        ))
 
     def _finish_new(self) -> str:
-        if self._state.get("phase") == "activating":
-            self._activated("new")
-            self._write(self.receipt_path, {"container": self._state["new_container"], "image": self._state["target_image"],
-                                           "config": self._state["config_hash"]})
-            self._phase("completed")
-            return "completed"
-        try:
-            found, worker = self._wait_worker(self._state["target_image"])
-            if worker["boot_id"] == self._state["old_boot"]:
-                raise ReleaseError("worker_generation_did_not_change")
-        except ReleaseError as exc:
-            if str(exc) not in ("replacement_readiness_failed", "worker_generation_did_not_change"):
-                raise
-            self._phase("rolling_back")
-            self._rollback()
-            raise ReleaseError("new_worker_unready_rolled_back") from None
-        self._phase("activating", new_container=found["id"], new_boot=worker["boot_id"])
+        if self._state.get("phase") != "activating":
+            try:
+                found, worker = self._wait_worker(self._state["target_image"])
+                if worker["boot_id"] == self._state["old_boot"]:
+                    raise ReleaseError("worker_generation_did_not_change")
+            except ReleaseError as exc:
+                if str(exc) not in ("replacement_readiness_failed", "worker_generation_did_not_change"):
+                    raise
+                self._phase("rolling_back")
+                self._rollback()
+                raise ReleaseError("new_worker_unready_rolled_back") from None
+            self._phase("activating", new_container=found["id"], new_boot=worker["boot_id"])
         self._activated("new")
-        self._write(self.receipt_path, {"container": found["id"], "image": found["image"], "config": self._state["config_hash"]})
+        self._write(self.receipt_path, {"container": self._state["new_container"], "image": self._state["target_image"],
+                                        "config": self._state["config_hash"]})
         self._phase("completed")
         return "completed"
 
@@ -913,7 +977,7 @@ class ReleaseCoordinator:
             if not record or record.get("phase") not in {"replacing", "starting", "rolling_back", "rollback_starting",
                                                          "rollback_activating", "rollback_failed"}:
                 raise ReleaseError("rollback_only_after_replacement_started_use_cancel")
-            self.machine = self._release_machine(record)
+            self.machine = self._machine(self.state_path, record, RELEASE_TRANSITIONS)
             self._use_context(record)
             if record["phase"] in ("replacing", "starting"):
                 self._phase("rolling_back")
@@ -936,54 +1000,47 @@ class ReleaseCoordinator:
                 raise ReleaseError("cancel_worker_identity_changed")
             return front, self._old_worker()
 
-        front, worker = checked()
         owner, boot = self._state["owner"], self._state["old_boot"]
-        target = self.config.worker_target
-        if front.get("state") == "serving":
-            if (self._state["phase"] != "cancel_activating" or front.get("owner") not in (None, "")
-                    or front.get("worker_boot") != boot or front.get("target") != target
-                    or worker.get("state") != "serving" or worker.get("owner") not in (None, "")):
-                raise ReleaseError("cancel_activation_not_confirmed")
-            self._phase("cancelled")
-            return "cancelled"
-        self._owns(front)
-        if front.get("state") not in ("holding", "switching") or front.get("worker_boot") != "" or front.get("active") != 0:
-            raise ReleaseError("cancel_rebound_gate_not_empty")
-        if self._state["phase"] == "cancel_resuming":
-            if front["state"] != "holding":
-                raise ReleaseError("cancel_rebound_unexpected_switch")
-            if worker.get("state") in ("draining", "sealed"):
-                self._owns(worker)
-                self.docker.worker("resume", owner=owner, boot=boot)
-                front, worker = checked()
-            if worker.get("state") != "serving" or worker.get("owner") not in (None, ""):
-                raise ReleaseError("cancel_worker_resume_not_confirmed")
-            self._phase("cancel_switching")
-        if self._state["phase"] == "cancel_switching":
-            if front["state"] == "holding":
-                self.docker.front("switching", owner=owner, instance=self._state["front_instance"])
+        if self._state["phase"] in ("cancel_resuming", "cancel_switching"):
             front, worker = checked()
+            if front.get("state") == "serving":
+                raise ReleaseError("cancel_activation_not_confirmed")
             self._owns(front)
-            if front.get("state") != "switching" or front.get("active") != 0:
-                raise ReleaseError("cancel_switch_not_confirmed")
-            self._phase("cancel_activating")
-        front, worker = checked()
-        self._owns(front)
-        if (front.get("state") != "switching" or front.get("worker_boot") != "" or front.get("active") != 0
-                or worker.get("state") != "serving" or worker.get("owner") not in (None, "")):
-            raise ReleaseError("cancel_activation_not_ready")
-        self.docker.front("activate", owner=owner, worker_boot=boot, target=target, instance=self._state["front_instance"])
-        front, worker = checked()
-        if (front.get("state") != "serving" or front.get("owner") not in (None, "") or front.get("worker_boot") != boot
-                or front.get("target") != target or worker.get("state") != "serving" or worker.get("owner") not in (None, "")):
-            raise ReleaseError("cancel_activation_not_confirmed")
+            if front.get("state") not in ("holding", "switching") or front.get("worker_boot") != "" or front.get("active") != 0:
+                raise ReleaseError("cancel_rebound_gate_not_empty")
+            if self._state["phase"] == "cancel_resuming":
+                if front["state"] != "holding":
+                    raise ReleaseError("cancel_rebound_unexpected_switch")
+                if worker.get("state") in ("draining", "sealed"):
+                    self._owns(worker)
+                    self.docker.worker("resume", owner=owner, boot=boot)
+                    front, worker = checked()
+                if worker.get("state") != "serving" or worker.get("owner") not in (None, ""):
+                    raise ReleaseError("cancel_worker_resume_not_confirmed")
+                self._phase("cancel_switching")
+            if self._state["phase"] == "cancel_switching":
+                if front["state"] == "holding":
+                    self.docker.front("switching", owner=owner, instance=self._state["front_instance"])
+                front, worker = checked()
+                self._owns(front)
+                if front.get("state") != "switching" or front.get("active") != 0:
+                    raise ReleaseError("cancel_switch_not_confirmed")
+                self._phase("cancel_activating")
+
+        self.confirm_or_activate(checked, _ActivationPolicy(
+            expected_boot=boot, instance=self._state["front_instance"],
+            already_serving_allowed=self._state["phase"] == "cancel_activating",
+            require_worker_serving_post=True, require_worker_idle_before=False,
+            require_empty_front_boot_before=True, not_ready_error="cancel_activation_not_ready",
+            not_confirmed_error="cancel_activation_not_confirmed", check_drain_owner=True,
+        ))
         self._phase("cancelled")
         return "cancelled"
 
     def status(self) -> dict[str, Any]:
         """Report pending transactions without Docker access or mutation."""
         out: dict[str, Any] = {}
-        for name, path in (("release", self.state_path), ("bootstrap", self.bootstrap_dir / "state.json"),
+        for name, path in (("release", self.state_path), ("bootstrap", self.bootstrap_path),
                            ("recovery", self.recovery_path)):
             record = self._read(path)
             out[name] = ({k: record.get(k) for k in ("owner", "phase", "created_at", "old_container",
@@ -1006,7 +1063,7 @@ class ReleaseCoordinator:
             for path in (self.state_path, self.recovery_path):
                 if self._pending(path):
                     raise ReleaseError("deployment_or_recovery_pending")
-            marker = self.bootstrap_dir / "state.json"
+            marker = self.bootstrap_path
             if marker.exists():
                 raise ReleaseError("bootstrap_state_exists_inspect_before_retry")
             names = self.docker.names()
@@ -1046,7 +1103,7 @@ class ReleaseCoordinator:
                 "config_hash": config_hash,
                 "project": cfg["name"], "docker_context": self._resolve_context(),
             }
-            self.machine = self._bootstrap_machine(record)
+            self.machine = self._machine(self.bootstrap_path, record, BOOTSTRAP_TRANSITIONS)
             self._phase("prepared")
             try:
                 if not fresh:
@@ -1070,10 +1127,6 @@ class ReleaseCoordinator:
                 if self._state["phase"] not in ("activating", "completed"):
                     self._rollback_bootstrap()
                 raise
-
-    def _bootstrap_machine(self, record: dict[str, Any]) -> ReleaseStateMachine:
-        return self._machine(self.bootstrap_dir / "state.json", record, BOOTSTRAP_TRANSITIONS,
-                             cleanup=(self.bootstrap_dir / "stack.json",))
 
     def _wait(self, check: Callable[[], Any]) -> Any:
         deadline = self._clock() + self.config.readiness_timeout_s
@@ -1117,17 +1170,9 @@ class ReleaseCoordinator:
                 raise ReleaseError("activation_identity_changed")
             return front, worker
 
-        front, worker = check()
-        if front.get("state") != "serving":
-            if (front.get("state") != "switching" or front.get("owner") != self._state["owner"]
-                    or front.get("active") != 0 or not worker_idle(worker)):
-                raise ReleaseError("activation_not_ready")
-            self.docker.front("activate", owner=self._state["owner"], instance=self._state["front_instance"],
-                              worker_boot=self._state["new_boot"], target=self.config.worker_target)
-            front, worker = check()
-        if (front.get("state") != "serving" or front.get("owner") not in (None, "")
-                or front.get("worker_boot") != self._state["new_boot"] or front.get("target") != self.config.worker_target):
-            raise ReleaseError("activation_not_confirmed")
+        self.confirm_or_activate(check, _ActivationPolicy(
+            expected_boot=self._state["new_boot"], instance=self._state["front_instance"],
+        ))
         if self._state.get("config_hash"):
             self._write(self.receipt_path, {
                 "container": self._state["new_id"],
@@ -1178,10 +1223,10 @@ class ReleaseCoordinator:
         return "rolled_back"
 
     def _continue_bootstrap(self) -> str:
-        record = self._read(self.bootstrap_dir / "state.json")
+        record = self._read(self.bootstrap_path)
         if not record:
             raise ReleaseError("no_bootstrap_transaction")
-        self.machine = self._bootstrap_machine(record)
+        self.machine = self._machine(self.bootstrap_path, record, BOOTSTRAP_TRANSITIONS)
         self._use_context(record)
         if record["phase"] in TERMINAL_PHASES:
             return record["phase"]
@@ -1199,7 +1244,7 @@ class ReleaseCoordinator:
         leaving the frontdoor permanently wedged.
         """
         with self.lock():
-            if self._pending(self.bootstrap_dir / "state.json"):
+            if self._pending(self.bootstrap_path):
                 raise ReleaseError("deployment_pending_use_continue")
             if self._pending(self.state_path):
                 record = self._read(self.state_path)
@@ -1213,34 +1258,12 @@ class ReleaseCoordinator:
 
     def _cancel_loaded(self, record: dict[str, Any]) -> str:
         """Cancel an already-loaded pre-replace release transaction while the observer lock is held."""
-        allowed = {"prepared", "holding", "draining", "sealed", "drain_failed"} | CANCEL_REBOUND
+        allowed = frozenset({"prepared", "holding", "draining", "sealed", "drain_failed"}) | CANCEL_REBOUND
         if not record or record.get("phase") not in allowed:
             raise ReleaseError("cancel_only_before_replacement")
-        self.machine = self._release_machine(record)
+        self.machine = self._machine(self.state_path, record, RELEASE_TRANSITIONS)
         self._use_context(record)
-        front = self._current()
-        worker = self._old_worker()
-        owner, boot = self._state["owner"], self._state["old_boot"]
-        if self._state["phase"] in CANCEL_REBOUND:
-            return self._cancel_rebound()
-        if self._state.get("front_rebound"):
-            self._owns(front)
-            if front.get("state") != "holding":
-                raise ReleaseError("cancel_after_switching_forbidden")
-            if _identity(self.docker.inspect(self.config.worker_container))["image"] != self._state["old_image"]:
-                raise ReleaseError("cancel_worker_identity_changed")
-            self._phase("cancel_resuming")
-            return self._cancel_rebound()
-        if front.get("state") == "holding":
-            self._owns(front)
-        elif front.get("state") != "serving":
-            raise ReleaseError("cancel_after_switching_forbidden")
-        if worker.get("state") in ("draining", "sealed"):
-            self._owns(worker)
-            self.docker.worker("resume", owner=owner, boot=boot)
-        if front.get("state") == "holding":
-            self.docker.front("cancel", owner=owner, worker_boot=boot, instance=self._state["front_instance"])
-        self._phase("cancelled")
+        self._cancel_before_replace(allowed_phases=allowed, check_rebound_image=True, best_effort=False)
         return "cancelled"
 
     def _ensure_ingress(self) -> None:
@@ -1327,51 +1350,40 @@ class ReleaseCoordinator:
             self.machine = self._machine(self.recovery_path, record, RECOVERY_TRANSITIONS)
             self._phase("prepared")
         owner, instance = self._state["owner"], self._state["front_instance"]
-        if self._state["phase"] == "activating" and front.get("state") == "serving":
-            worker, _ = worker_status(pinned=True, wait=start)
-            if (front.get("owner") not in (None, "") or front.get("worker_boot") != self._state["worker_boot"]
-                    or front.get("target") != target or worker.get("state") != "serving"
-                    or worker.get("owner") not in (None, "")):
-                raise ReleaseError("frontdoor_activation_not_confirmed")
-            self._phase("completed")
-            self._emit("frontdoor_recovered", worker_generation=worker["boot_id"])
-            return "completed"
-        if self._state["phase"] == "prepared":
-            self.docker.front("hold", owner=owner, instance=instance, worker_boot=self._state["old_boot"])
-            self._phase("holding")
-        deadline = self._clock() + self.config.readiness_timeout_s
-        last_error = "worker_not_idle"
-        while True:
-            front, _ = front_status()
-            if front.get("owner") != owner or front.get("state") not in ("holding", "switching"):
-                raise ReleaseError("frontdoor_hold_not_confirmed")
-            if type(front.get("active")) is not int or front["active"] < 0:
-                raise ReleaseError("frontdoor_active_unknown")
-            worker, found = worker_status(pinned=self._state["phase"] in ("switching", "activating"))
-            if drain_faults(worker):
-                raise ReleaseError("worker_drain_failed")
-            if front["active"] == 0 and worker_idle(worker):
-                break
-            last_error = "frontdoor_active_requests" if front["active"] else "worker_not_idle"
-            if self._clock() >= deadline:
-                raise ReleaseError(last_error)
-            self._sleep(self.config.poll_s)
-        if front["state"] == "holding":
-            self._phase("switching", worker_container=found["id"], worker_image=found["image"], worker_boot=worker["boot_id"])
-            self.docker.front("switching", owner=owner, instance=instance)
-        front, _ = front_status()
-        if front.get("state") != "switching" or front.get("owner") != owner or front.get("active") != 0:
-            raise ReleaseError("frontdoor_switch_not_confirmed")
-        worker, _ = worker_status(pinned=True)
-        if not worker_idle(worker):
-            raise ReleaseError("worker_not_idle")
-        self._phase("activating")
-        self.docker.front("activate", owner=owner, instance=instance, worker_boot=self._state["worker_boot"], target=target)
-        front, _ = front_status()
-        worker_status(pinned=True)
-        if (front.get("state") != "serving" or front.get("owner") not in (None, "")
-                or front.get("worker_boot") != self._state["worker_boot"] or front.get("target") != target):
-            raise ReleaseError("frontdoor_activation_not_confirmed")
+        already_activated = self._state["phase"] == "activating" and front.get("state") == "serving"
+        if not already_activated:
+            if self._state["phase"] == "prepared":
+                self.docker.front("hold", owner=owner, instance=instance, worker_boot=self._state["old_boot"])
+                self._phase("holding")
+            deadline = self._clock() + self.config.readiness_timeout_s
+            last_error = "worker_not_idle"
+            while True:
+                front, _ = front_status()
+                if front.get("owner") != owner or front.get("state") not in ("holding", "switching"):
+                    raise ReleaseError("frontdoor_hold_not_confirmed")
+                if type(front.get("active")) is not int or front["active"] < 0:
+                    raise ReleaseError("frontdoor_active_unknown")
+                worker, found = worker_status(pinned=self._state["phase"] in ("switching", "activating"))
+                if drain_faults(worker):
+                    raise ReleaseError("worker_drain_failed")
+                if front["active"] == 0 and worker_idle(worker):
+                    break
+                last_error = "frontdoor_active_requests" if front["active"] else "worker_not_idle"
+                if self._clock() >= deadline:
+                    raise ReleaseError(last_error)
+                self._sleep(self.config.poll_s)
+            if front["state"] == "holding":
+                self._phase("switching", worker_container=found["id"], worker_image=found["image"], worker_boot=worker["boot_id"])
+                self.docker.front("switching", owner=owner, instance=instance)
+
+        self.confirm_or_activate(
+            lambda: (front if already_activated else front_status()[0], worker_status(pinned=True, wait=start and already_activated)[0]),
+            _ActivationPolicy(
+                expected_boot=self._state["worker_boot"], instance=instance, already_serving_allowed=already_activated,
+                not_ready_error="worker_not_idle", not_confirmed_error="frontdoor_activation_not_confirmed",
+                front_not_ready_error="frontdoor_switch_not_confirmed", phase_before_activate="activating",
+            ),
+        )
         self._phase("completed")
         self._emit("frontdoor_recovered", worker_generation=self._state["worker_boot"])
         return "completed"
@@ -1469,29 +1481,7 @@ def _resolve_container_names(
         worker_name = cname.strip() if isinstance(cname, str) and cname.strip() else config.worker_container
     if frontdoor_name == config.frontdoor_container and worker_name == config.worker_container:
         return config
-    return ReleaseConfig(
-        state_dir=config.state_dir,
-        compose_args=config.compose_args,
-        frontdoor_service=config.frontdoor_service,
-        worker_service=config.worker_service,
-        frontdoor_container=frontdoor_name,
-        worker_container=worker_name,
-        worker_target=config.worker_target,
-        public_port=config.public_port,
-        docker=config.docker,
-        docker_context=config.docker_context,
-        frontdoor_ctl=config.frontdoor_ctl,
-        worker_ctl=config.worker_ctl,
-        worker_probe=config.worker_probe,
-        ingress_network=config.ingress_network,
-        poll_s=config.poll_s,
-        readiness_timeout_s=config.readiness_timeout_s,
-        drain_timeout_s=config.drain_timeout_s,
-        warn_after_s=config.warn_after_s,
-        command_timeout_s=config.command_timeout_s,
-        compose_timeout_s=config.compose_timeout_s,
-        graceful_stop_timeout_s=config.graceful_stop_timeout_s,
-    )
+    return replace(config, frontdoor_container=frontdoor_name, worker_container=worker_name)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

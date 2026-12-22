@@ -1,6 +1,5 @@
-import { classifyApiResult } from './api.js';
-
 const fieldTypes = new Set(['string', 'number', 'integer', 'boolean', 'enum', 'json']);
+const editorTypes = Object.freeze({ text: 'string', toggle: 'boolean', select: 'enum', textarea: 'string' });
 const decimalNumber = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
 
 function validField(normalized) {
@@ -9,17 +8,6 @@ function validField(normalized) {
 
 function invalidField(message) {
   return { valid: false, normalized: undefined, errors: [message] };
-}
-
-function isPlainObject(value) {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-}
-
-function isValidRev(rev, { allowEmpty = false } = {}) {
-  return (Number.isSafeInteger(rev) && rev >= 0)
-    || (typeof rev === 'string' && (rev.trim() !== '' || (allowEmpty && rev === '')));
 }
 
 /** Validate a field descriptor against raw form input, applying its declared default first. */
@@ -74,83 +62,79 @@ export function validateField(spec, rawValue) {
   }
 }
 
-export function validateForm(schema, values) {
+/**
+ * Mount schema controls bound to an editable typed draft. emit(key, field, draft) receives
+ * validateField results; invalid raw input stays in the editor, not in the typed draft.
+ * refresh() reflects draft changes only in inactive, valid fields; dispose() removes controls.
+ */
+export function mountFields(container, schema, draft, emit) {
+  const doc = container.ownerDocument;
   const fields = Object.entries(schema).map(([key, spec]) => {
-    const raw = values != null && Object.hasOwn(values, key) ? values[key] : undefined;
-    return [key, validateField(spec, raw)];
+    const type = Object.hasOwn(editorTypes, spec.type) ? editorTypes[spec.type] : spec.type;
+    if (!fieldTypes.has(type)) throw new TypeError(`Unsupported settings field type: ${spec.type}`);
+    const field = { ...spec, type };
+    const json = type === 'json';
+    const toggle = type === 'boolean';
+    const select = type === 'enum';
+    const values = field.values ?? [];
+    const label = doc.createElement('label');
+    const caption = doc.createElement('span');
+    const control = doc.createElement(select ? 'select' : json || spec.type === 'textarea' ? 'textarea' : 'input');
+    if (control.tagName === 'INPUT') {
+      control.type = toggle ? 'checkbox' : 'text';
+      if (type === 'number' || type === 'integer') control.inputMode = type === 'number' ? 'decimal' : 'numeric';
+    }
+    control.name = key;
+    control.disabled = Boolean(spec.disabled);
+    caption.textContent = spec.label ?? key;
+    label.append(caption, control);
+    const options = values.map((value, i) => {
+      const option = doc.createElement('option');
+      option.value = String(i);
+      option.textContent = spec.optionLabel?.(value) ?? String(value);
+      control.append(option);
+      return option;
+    });
+    const unavailable = select ? doc.createElement('option') : null;
+    if (unavailable) {
+      unavailable.value = '';
+      unavailable.disabled = true;
+      control.append(unavailable);
+    }
+    let invalid = false;
+    function refresh() {
+      if (invalid || doc.activeElement === control) return;
+      const value = Object.hasOwn(draft, key) ? draft[key] : spec.default;
+      if (toggle) control.checked = value === true || value === 'true';
+      else if (select) {
+        const index = values.indexOf(value);
+        unavailable.hidden = index >= 0;
+        unavailable.textContent = value == null ? '' : spec.optionLabel?.(value) ?? String(value);
+        control.value = options[index]?.value ?? '';
+      } else {
+        const text = value === undefined ? '' : json ? JSON.stringify(value, null, 2) : String(value ?? '');
+        if (control.value !== text) control.value = text;
+      }
+    }
+    const typeOfEvent = toggle || select ? 'change' : 'input';
+    const edit = () => {
+      const raw = toggle ? control.checked : select ? values[control.selectedIndex] : control.value;
+      const result = validateField(field, raw);
+      invalid = !result.valid;
+      control.setAttribute('aria-invalid', String(invalid));
+      if (result.valid) {
+        if (result.normalized === undefined) delete draft[key];
+        else Object.defineProperty(draft, key, { value: result.normalized, enumerable: true, configurable: true, writable: true });
+      }
+      emit?.(key, result, draft);
+    };
+    control.addEventListener(typeOfEvent, edit);
+    refresh();
+    return { label, refresh, dispose() { control.removeEventListener(typeOfEvent, edit); label.remove(); } };
   });
-  const normalized = Object.fromEntries(fields.filter(([, field]) => field.valid && field.normalized !== undefined)
-    .map(([key, field]) => [key, field.normalized]));
-  const errors = Object.fromEntries(fields.filter(([, field]) => !field.valid)
-    .map(([key, field]) => [key, field.errors]));
-  return { valid: Object.keys(errors).length === 0, normalized, errors };
-}
-
-export function createSettingsController({
-  api, endpoint, schema, initialRev = null, buildPayload, onSuccess, onStateChange,
-}) {
-  let state = Object.freeze({ saving: false, dirty: false, rev: initialRev, error: null, status: 'idle' });
-  let draftVersion = 0;
-
-  function update(changes) {
-    state = Object.freeze({ ...state, ...changes });
-    onStateChange?.(state);
-  }
-
-  function markDirty() {
-    draftVersion++;
-    if (!state.dirty) update({ dirty: true });
-  }
-
-  function sync({ rev, dirty = false } = {}) {
-    if (state.saving) throw new Error('Cannot sync settings while a save is in progress.');
-    if (rev !== null && !isValidRev(rev, { allowEmpty: true })) throw new TypeError('Expected a valid revision or null.');
-    draftVersion++;
-    update({ rev, dirty: Boolean(dirty), error: null, status: 'idle' });
-  }
-
-  async function save(values) {
-    if (state.saving) return { ok: false, kind: 'busy', status: 0, data: null, error: 'A save is in progress.' };
-    const form = validateForm(schema, values);
-    if (!form.valid) {
-      const error = 'Correct the invalid settings fields.';
-      update({ dirty: true, error, status: 'validation' });
-      return { ok: false, kind: 'validation', status: 0, data: { errors: form.errors }, error };
-    }
-    const baseRev = state.rev;
-    const submittedVersion = draftVersion;
-    try {
-      update({ saving: true, dirty: true, error: null, status: 'saving' });
-      let payload;
-      try {
-        const built = buildPayload ? buildPayload(form.normalized) : form.normalized;
-        if (!isPlainObject(built)) throw new TypeError('Settings payload must be a plain object.');
-        payload = { ...built, expected_rev: baseRev };
-      } catch (error) {
-        update({ saving: false, error: 'Unable to build the settings payload.', status: 'validation' });
-        throw error;
-      }
-      let result;
-      try {
-        result = await api.postJson(endpoint, payload);
-      } catch {
-        result = classifyApiResult(null);
-      }
-      if (result.ok) {
-        const rev = result.data?.rev;
-        if (isValidRev(rev)) {
-          update({ saving: false, rev, dirty: draftVersion !== submittedVersion, status: 'ok' });
-          await onSuccess?.(result, state);
-          return result;
-        }
-        result = { ...result, ok: false, kind: 'http', error: 'Save response did not include a valid revision.' };
-      }
-      update({ saving: false, error: result.error, status: result.kind });
-      return result;
-    } finally {
-      if (state.saving) update({ saving: false });
-    }
-  }
-
-  return { get state() { return state; }, markDirty, sync, save };
+  container.append(...fields.map(({ label }) => label));
+  return {
+    refresh: () => fields.forEach((field) => field.refresh()),
+    dispose: () => fields.splice(0).forEach((field) => field.dispose()),
+  };
 }

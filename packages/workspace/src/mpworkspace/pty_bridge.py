@@ -36,6 +36,23 @@ _DEC_PRIVATE_MODE_RE = re.compile(r"\x1b\[\?([0-9;]*)([hl])")
 _UNTRACKED_DEC_MODES = frozenset({"2026"})
 
 
+def iter_dec_private_modes(
+    chunk: str, tail: str = "", *, max_tail: int = 32,
+) -> tuple[list[tuple[list[str], str]], str]:
+    """Incrementally scan DEC private mode sequences (``CSI ? ... h/l``) across chunk boundaries."""
+    window = tail + chunk
+    events: list[tuple[list[str], str]] = []
+    last_end = 0
+    if "\x1b[?" in window:
+        for match in _DEC_PRIVATE_MODE_RE.finditer(window):
+            last_end = match.end()
+            events.append((match.group(1).split(";"), match.group(2)))
+    remainder = window[last_end:]
+    esc_idx = remainder.rfind("\x1b")
+    next_tail = remainder[esc_idx:] if esc_idx >= 0 and len(remainder) - esc_idx <= max_tail else ""
+    return events, next_tail
+
+
 def _clamp_dimension(value: int, *, name: str) -> int:
     if type(value) is not int:
         raise ValueError(f"{name} must be an integer.")
@@ -418,21 +435,12 @@ class PersistentPtySession:
     def _track_evicted_modes_locked(self, evicted: str) -> None:
         if not evicted:
             return
-        window = self._trimmed_mode_tail + evicted
-        last_end = 0
-        for match in _DEC_PRIVATE_MODE_RE.finditer(window):
-            last_end = match.end()
-            flag = match.group(2)
-            for item in match.group(1).split(";"):
+        events, self._trimmed_mode_tail = iter_dec_private_modes(evicted, self._trimmed_mode_tail)
+        for params, flag in events:
+            for item in params:
                 if item.isdigit() and item not in _UNTRACKED_DEC_MODES:
                     self._trimmed_modes.pop(item, None)
                     self._trimmed_modes[item] = flag
-        remainder = window[last_end:]
-        esc_idx = remainder.rfind("\x1b")
-        if esc_idx >= 0 and len(remainder) - esc_idx <= 32:
-            self._trimmed_mode_tail = remainder[esc_idx:]
-        else:
-            self._trimmed_mode_tail = ""
 
     def _append_replay_locked(self, text: str) -> None:
         if not text:
@@ -610,10 +618,6 @@ class PtyTerminalService(TerminalService):
     def sys_selection_bridge(self) -> Any | None:
         """Return the optional NativeSelectionBridge bound to the independent /ws/sys channel."""
         return self._sys_selection_bridge
-
-    def set_sys_selection_bridge(self, bridge: Any | None) -> None:
-        """Attach or replace the NativeSelectionBridge used for /ws/sys selection release."""
-        self._sys_selection_bridge = bridge
 
     def _ensure_session(self, channel: TerminalChannel) -> PersistentPtySession:
         with self._pty_lock:

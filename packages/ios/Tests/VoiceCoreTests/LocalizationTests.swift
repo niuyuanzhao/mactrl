@@ -12,9 +12,16 @@ import Testing
         return specifier.matches(in: text, range: range).map { (text as NSString).substring(with: $0.range) }.sorted()
     }
 
-    @Test func everyKeyExistsInBothTablesWithMatchingFormatSpecifiers() {
-        let english = VoiceL10n.entries(language: "en")
-        let chinese = VoiceL10n.entries(language: "zh-Hans")
+    private func entries(language: String) throws -> [String: String] {
+        let url = try #require(Bundle.module.url(forResource: "Localizable", withExtension: "strings",
+                                                  subdirectory: nil, localization: language))
+        let data = try Data(contentsOf: url)
+        return try #require(PropertyListSerialization.propertyList(from: data, format: nil) as? [String: String])
+    }
+
+    @Test func everyKeyExistsInBothTablesWithMatchingFormatSpecifiers() throws {
+        let english = try entries(language: "en")
+        let chinese = try entries(language: "zh-Hans")
         #expect(english.count > 150)
         #expect(Set(english.keys) == Set(chinese.keys))
         for (key, value) in english {

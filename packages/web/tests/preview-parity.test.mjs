@@ -8,7 +8,7 @@ import {
   createFakeDocument, createFakeTimers, createFakeWindow, findAll, jsonResponse, tick,
 } from './helpers/fake-dom.mjs';
 import { createApiClient } from '../shared/api.js';
-import { cjkRatio, createLazyMermaidRenderer, createMarkdownDom, mathClose } from '../shared/md-dom.js';
+import { createLazyMermaidRenderer, createMarkdownDom, mathClose } from '../shared/md-dom.js';
 import {
   classifyPreviewPath, createDocumentSource, createPdfLibraryLoader, previewFileUrl,
 } from '../preview/source.js';
@@ -244,7 +244,6 @@ test('mathClose matches pandoc rules: currency rejected, $\\pm$ before digits ac
   assert.equal(mathClose(pm, pm.indexOf('$')), pm.lastIndexOf('$'));
   assert.equal(mathClose('$ x$', 0), -1);
   assert.equal(mathClose('$E=mc^2$.', 0), 7);
-  assert.equal(cjkRatio('中文 text'), 2 / 6);
 });
 
 test('md-dom parity: escaped underscores, intraword underscores, inline math and KaTeX fallback', () => {
@@ -688,7 +687,7 @@ test('fitSpans resizes paired spans to PDF widths and markFurniture marks text o
   assert.equal(spans[0].dataset.furn, undefined);
 });
 
-function makeViewHarness({ loadFileSource, markdownDom = null, storage = null, notify = () => {} } = {}) {
+function makeViewHarness({ loadFileSource, beforeOpen, readingSync, onCommit, markdownDom = null, storage = null, notify = () => {} } = {}) {
   const doc = createFakeDocument();
   const win = createFakeWindow({ document: doc });
   win.IntersectionObserver = FakeIntersectionObserver;
@@ -696,7 +695,9 @@ function makeViewHarness({ loadFileSource, markdownDom = null, storage = null, n
     fetchImpl: async (url, init) => {
       if (url === '/api/preview/open' && init?.method === 'POST') {
         const body = JSON.parse(init.body);
-        return jsonResponse({ rev: 2, active_rev: 2, last_active_id: 'id-1', items: [{ id: 'id-1', rel: body.rel, name: body.name, rev: 1 }] });
+        await beforeOpen?.(body);
+        const item = { id: `id:${body.rel}`, rel: body.rel, name: body.name, rev: 1 };
+        return jsonResponse({ rev: 2, active_rev: 2, last_active_id: item.id, items: [item], item });
       }
       return jsonResponse({ ok: true, states: {} });
     },
@@ -710,13 +711,18 @@ function makeViewHarness({ loadFileSource, markdownDom = null, storage = null, n
   doc.body.appendChild(filesHost);
   doc.body.appendChild(previewHost);
   let view;
-  const reloader = createPreviewReloadController({ onCommit: () => view?.renderPreviewContent() });
+  const openFiles = createOpenFilesController({ api, onStateChange: (state) => view?.renderOpenStrip(state) });
+  const reloader = createPreviewReloadController({ onCommit(artifact, context) {
+    view.renderPreviewContent();
+    onCommit?.(artifact, context);
+  } });
   view = mountFilesPreviewView({
     filesContainer: filesHost,
     previewContainer: previewHost,
     browser: createFileBrowser({ api }),
-    openFiles: createOpenFilesController({ api }),
+    openFiles,
     reloader,
+    readingSync,
     loadFileSource,
     markdownDom,
     pdfLibrary: { loadViewer: async () => ({}) },
@@ -726,7 +732,7 @@ function makeViewHarness({ loadFileSource, markdownDom = null, storage = null, n
     window: win,
     fetch: async () => jsonResponse({}),
   });
-  return { doc, win, view, reloader, previewHost, frame };
+  return { doc, win, view, openFiles, reloader, previewHost, frame };
 }
 
 function gatedLoader() {
@@ -780,6 +786,50 @@ test('preview transaction keeps the old document until the new one is prepared; 
   assert.deepEqual(disposed, ['a.txt'], 'the replaced committed document is released');
   view.dispose();
   assert.deepEqual(disposed, ['a.txt', 'd.txt']);
+});
+
+test('mounted preview keeps its incumbent while a later open POST waits', async (t) => {
+  const post = Promise.withResolvers(), posted = Promise.withResolvers();
+  const staged = Promise.withResolvers(), finishStaging = Promise.withResolvers();
+  const released = [], publications = [], reader = [], translated = [];
+  const { view, reloader, openFiles } = makeViewHarness({
+    async beforeOpen({ rel }) { if (rel === 'c.txt') { posted.resolve(); await post.promise; } },
+    async loadFileSource(rel) {
+      if (rel === 'b.txt') { staged.resolve(); await finishStaging.promise; }
+      return { kind: 'text', text: rel, ver: `v:${rel}`, meta: `m:${rel}`, dispose: () => released.push(rel) };
+    },
+    readingSync: { flush() {}, loadDocument(rel, { id, ver, meta }) { reader.push([rel, id, ver, meta]); } },
+    onCommit(artifact, { previous }) {
+      publications.push([artifact.rel, previous?.rel ?? null, view.activeDocument, openFiles.state.currentId,
+        view.elements.previewTitle.textContent, view.elements.sourcePre.textContent, translated.at(-1), reader.at(-1)?.[0]]);
+    },
+  });
+  view.setTranslateController({ setDocument: (artifact) => translated.push(artifact?.rel), subscribeState() {}, allowBoth() {}, canTranslate: () => false });
+  t.after(() => { view.dispose(); finishStaging.resolve(); post.resolve(); });
+  const a = await view.openAndReloadDocument('a.txt');
+  const b = view.openAndReloadDocument('b.txt');
+  await staged.promise;
+  const c = view.openAndReloadDocument('c.txt');
+  await posted.promise;
+  finishStaging.resolve();
+  assert.equal((await b).status, 'superseded');
+  assert.equal(reloader.active, a.value);
+  assert.equal(view.activeDocument, a.value);
+  assert.equal(openFiles.state.currentId, 'id:a.txt');
+  assert.equal(view.elements.previewTitle.textContent, 'a.txt');
+  assert.equal(view.elements.sourcePre.textContent, 'a.txt');
+  assert.deepEqual(translated, [undefined, 'a.txt']);
+  assert.deepEqual(reader, [['a.txt', 'id:a.txt', 'v:a.txt', 'm:a.txt']]);
+  assert.deepEqual(released, ['b.txt']);
+  post.resolve();
+  const committed = await c;
+  assert.equal(committed.status, 'committed');
+  assert.equal(view.elements.sourcePre.textContent, 'c.txt');
+  assert.deepEqual(released, ['b.txt', 'a.txt']);
+  assert.deepEqual(publications, [
+    ['a.txt', null, a.value, 'id:a.txt', 'a.txt', 'a.txt', 'a.txt', 'a.txt'],
+    ['c.txt', 'a.txt', committed.value, 'id:c.txt', 'c.txt', 'c.txt', 'c.txt', 'c.txt'],
+  ]);
 });
 
 test('failed opens show a visible error; failed reloads keep the document and report the cause', async () => {
@@ -858,13 +908,19 @@ test('isolated views reuse the single sandboxed #preview-frame; Markdown toggles
   assert.equal(mdCalls[0].doc, true);
   assert.equal(mdCalls[0].ids, true);
   assert.equal(view.setPreviewMode('frame'), false);
+  const mdSource = view.elements.mdSourceBtn;
+  assert.equal(mdSource.hidden, false);
+  assert.equal(mdSource.getAttribute('aria-pressed'), 'false');
   assert.equal(view.setPreviewMode('source'), true);
+  assert.equal(mdSource.getAttribute('aria-pressed'), 'true');
   assert.equal(storage.getItem('pv:mdsrc'), '1');
   assert.equal(view.elements.sourcePre.textContent, '# Hi');
   assert.equal(view.zoomStep(1), true);
   assert.equal(view.elements.zoomLabel.textContent, '115%');
   assert.equal(view.elements.sourcePre.style['--pv-pre-fs'], '13.8px');
-  view.setPreviewMode('rendered');
+  mdSource.click();
+  assert.equal(view.previewMode, 'rendered');
+  assert.equal(mdSource.getAttribute('aria-pressed'), 'false');
   assert.equal(storage.getItem('pv:mdsrc'), '0');
   assert.equal(view.elements.downloadLink.getAttribute('href'), '/api/file?path=notes.md&dl=1');
 

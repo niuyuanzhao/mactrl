@@ -4,6 +4,7 @@
 // focus it and press ↑/↓, or the ↑/↓ buttons. Effort cells are native <select>s like the policy
 // page's (no user-select:none ancestor here, so phone pickers open). Edits only touch the local
 // draft; saving is the page's job.
+import { mountReorder } from '../shared/pointer-ui.js';
 import { splitCandidate, swapCandidate } from './models-catalog.js';
 import { formatCompactTokens } from './panel.js';
 
@@ -43,16 +44,12 @@ export const EDIT_STRINGS = Object.freeze({
   offTagTitle: '本路由已停用此候选（保存路由时原样保留；退出编辑后点「启用」恢复）',
 });
 
-// A drag only starts after this much vertical travel, so a tap on the grip never reorders.
-const DRAG_START_PX = 4;
-
-/** Final index of a dragged row: how many of the other rows' midpoints its centre has passed. */
-export function dropIndex(otherMids, centerY) {
-  return otherMids.reduce((n, mid) => n + (centerY > mid ? 1 : 0), 0);
-}
-
+/** Create the UCP route editor (candidate rows, vertical reorder, effort matrix, pickers). */
 export function createRouteEditor(kit, st, repaint) {
   const { el, button } = kit;
+  let activeList = null;
+  let activeReorder = null;
+  let dragShift = null;
 
   // One dropdown per tier: the model's own values, the current value first when it is outside them
   // (a clamped or legacy level), and a disabled "—" while unset so a choice is always explicit.
@@ -108,87 +105,60 @@ export function createRouteEditor(kit, st, repaint) {
     repaint();
   }
 
-  // Pointer drag on the grip (mouse, pen and touch alike): the row follows the pointer, the rows it
-  // passes slide into the vacated slot, and the draft changes once on release. Cancel restores.
-  function beginDrag(e, li, grip, from) {
-    if ((e.button ?? 0) !== 0 || st.draft.length < 2 || !li.parentNode) return;
-    const rows = [...li.parentNode.children].filter((n) => n.classList?.contains('r1e'));
-    const others = rows.filter((r) => r !== li);
-    const own = li.getBoundingClientRect();
-    const mids = others.map((r) => {
-      const b = r.getBoundingClientRect();
-      return b.top + b.height / 2;
+  function clearDragVisual() {
+    if (!dragShift) return;
+    const { li, others } = dragShift;
+    dragShift = null;
+    li.classList.remove('dragging');
+    li.style.transform = '';
+    for (const r of others) {
+      r.classList.remove('shifting');
+      r.style.transform = '';
+    }
+  }
+
+  // Bind shared vertical reorder on a route's <ul> container (mouse, pen, touch, and ↑/↓ keys).
+  function bindList(ul) {
+    if (activeList === ul) return;
+    activeReorder?.dispose();
+    clearDragVisual();
+    activeList = ul;
+    if (!ul) { activeReorder = null; return; }
+    const listRows = () => Array.from(ul.children ?? []).filter((n) => n.classList?.contains('r1e'));
+    activeReorder = mountReorder({
+      axis: 'vertical', container: ul, items: listRows, handleSelector: '.grip', focusKey: (li) => li.dataset.rowIdx,
+      onPreview(_ordered, { from, to, delta }) {
+        const rows = listRows(), li = rows[from];
+        if (!li) return;
+        if (!dragShift || dragShift.li !== li) {
+          clearDragVisual();
+          const others = rows.filter((r) => r !== li), own = li.getBoundingClientRect();
+          const nb = rows[from + 1] || rows[from - 1];
+          const step = nb ? Math.abs(nb.getBoundingClientRect().top - own.top) || own.height : own.height;
+          li.classList.add('dragging');
+          for (const r of others) r.classList.add('shifting');
+          dragShift = { li, others, step };
+        }
+        li.style.transform = `translateY(${delta}px)`;
+        dragShift.others.forEach((r, k) => {
+          const was = k < from ? k : k + 1, now = k < to ? k : k + 1;
+          r.style.transform = now === was ? '' : `translateY(${(now - was) * dragShift.step}px)`;
+        });
+      },
+      onCommit: (_ordered, { from, to, input }) => { clearDragVisual(); move(from, to, input === 'keyboard'); },
+      onCancel: clearDragVisual,
     });
-    const neighbour = rows[from + 1] || rows[from - 1];
-    const step = neighbour ? Math.abs(neighbour.getBoundingClientRect().top - own.top) || own.height : own.height;
-    const y0 = e.clientY;
-    const mid0 = own.top + own.height / 2;
-    let to = from;
-    let active = false;
-    try { grip.setPointerCapture?.(e.pointerId); } catch { /* synthetic or already released pointer */ }
-    e.preventDefault?.();
-    const shift = () => others.forEach((r, k) => {
-      const was = k < from ? k : k + 1;
-      const now = k < to ? k : k + 1;
-      r.style.transform = now === was ? '' : `translateY(${(now - was) * step}px)`;
-    });
-    const onMove = (ev) => {
-      const dy = ev.clientY - y0;
-      if (!active && Math.abs(dy) < DRAG_START_PX) return;
-      if (!active) {
-        active = true;
-        li.classList.add('dragging');
-        others.forEach((r) => r.classList.add('shifting'));
-      }
-      li.style.transform = `translateY(${dy}px)`;
-      const next = dropIndex(mids, mid0 + dy);
-      if (next !== to) {
-        to = next;
-        shift();
-      }
-    };
-    const finish = (commit) => {
-      grip.removeEventListener('pointermove', onMove);
-      grip.removeEventListener('pointerup', onUp);
-      grip.removeEventListener('pointercancel', onCancel);
-      try { grip.releasePointerCapture?.(e.pointerId); } catch { /* already released */ }
-      li.classList.remove('dragging');
-      li.style.transform = '';
-      others.forEach((r) => {
-        r.classList.remove('shifting');
-        r.style.transform = '';
-      });
-      if (commit && active) move(from, to);
-    };
-    const onUp = () => finish(true);
-    const onCancel = () => finish(false);
-    grip.addEventListener('pointermove', onMove);
-    grip.addEventListener('pointerup', onUp);
-    grip.addEventListener('pointercancel', onCancel);
   }
 
   function editRow(c, i) {
-    const ix = st.index;
-    const draft = st.draft;
-    const li = el('li', 'r1e');
-    const top = el('div', 'r1');
+    const ix = st.index, draft = st.draft, li = el('li', 'r1e'), top = el('div', 'r1');
+    li.dataset.rowIdx = String(i);
     const grip = el('span', 'ord grip', String(i + 1));
     grip.title = EDIT_STRINGS.dragTitle;
     grip.tabIndex = 0;
     grip.setAttribute('role', 'button');
     grip.setAttribute('aria-label', EDIT_STRINGS.dragLabel(i + 1));
-    grip.addEventListener('keydown', (e) => {
-      const to = e.key === 'ArrowUp' ? i - 1 : e.key === 'ArrowDown' ? i + 1 : null;
-      if (to === null) return;
-      e.preventDefault?.();
-      move(i, to, true);
-    });
-    grip.addEventListener('pointerdown', (e) => beginDrag(e, li, grip, i));
-    if (st.focusOrd === i) {
-      // Keyboard moves rebuild the list; the grip of the moved row keeps the focus.
-      st.focusOrd = null;
-      queueMicrotask(() => { if (grip.isConnected) grip.focus(); });
-    }
+    if (st.focusOrd === i) { st.focusOrd = null; queueMicrotask(() => { if (grip.isConnected) grip.focus(); }); }
     top.appendChild(grip);
 
     const sp = splitCandidate(c.upstream);
@@ -282,24 +252,23 @@ export function createRouteEditor(kit, st, repaint) {
     }));
     hd.appendChild(el('span', 'eff-t', EDIT_STRINGS.matrixTitle(route)));
     wrap.appendChild(hd);
-
-    const head = el('div', 'er eh');
-    head.appendChild(el('span', 'en', EDIT_STRINGS.matrixCorner));
-    ix.tiers().forEach((tier) => head.appendChild(el('span', 'eh-col', tier)));
-    wrap.appendChild(head);
-
-    st.draft.forEach((c) => {
-      const r = el('div', 'er');
-      const base = splitCandidate(c.upstream).base;
-      const nm = el('span', 'en', base);
-      const cm = ix.capMeta(ix.capsOf(base));
-      nm.dataset.cap = cm.text;
-      nm.title = `${c.upstream}\n${cm.text}: ${cm.title}`;
-      if (!ix.known(base)) nm.classList.add('gone');
-      r.appendChild(nm);
-      ix.tiers().forEach((tier) => r.appendChild(effCell(c, base, tier, false)));
-      wrap.appendChild(r);
+    const grid = kit.renderGrid({
+      kind: 'matrix',
+      corner: EDIT_STRINGS.matrixCorner,
+      columns: ix.tiers(),
+      rows: st.draft,
+      rowHeader: (c) => {
+        const base = splitCandidate(c.upstream).base;
+        const nm = el('span', 'en', base);
+        const cm = ix.capMeta(ix.capsOf(base));
+        nm.dataset.cap = cm.text;
+        nm.title = `${c.upstream}\n${cm.text}: ${cm.title}`;
+        if (!ix.known(base)) nm.classList.add('gone');
+        return nm;
+      },
+      cell: (c, tier) => effCell(c, splitCandidate(c.upstream).base, tier, false),
     });
+    for (const child of Array.from(grid.children)) wrap.appendChild(child);
     wrap.appendChild(el('div', 'eff-tip', EDIT_STRINGS.matrixTip));
     sec.appendChild(wrap);
   }
@@ -371,5 +340,5 @@ export function createRouteEditor(kit, st, repaint) {
     sec.appendChild(pick);
   }
 
-  return { editRow, effMatrix, addPicker, swapPicker };
+  return { bindList, editRow, effMatrix, addPicker, swapPicker, dispose: () => bindList(null) };
 }

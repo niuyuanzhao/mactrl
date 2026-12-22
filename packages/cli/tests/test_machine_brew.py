@@ -12,17 +12,9 @@ import pytest
 
 from machine_fakes import FakeRunner, make_profile, result
 from mpcli import brew
-from mpcli.brew import BrewError, HomebrewDeclaration, parse_bundle_dump
+from mpcli.brew import BrewError, HomebrewDeclaration
 
 BREW = "/fake/bin/brew"
-DUMP = '''tap "acme/tools", trusted: true
-# A described formula
-brew "jq"
-brew "acme/tools/widget", trusted: true
-brew "svc", restart_service: :changed
-cask "viewer"
-vscode "pub.ext"
-'''
 
 
 @pytest.fixture(autouse=True)
@@ -40,36 +32,19 @@ def _packages(tmp_path, **declaration):
     return packages
 
 
-def _dump_handler(text):
-    def handle(argv, _):
-        target = next(arg.split("=", 1)[1] for arg in argv if arg.startswith("--file="))
-        Path(target).write_text(text)
-        return result(argv)
-    return handle
-
-
-def test_dump_round_trips_through_the_rendered_brewfile():
-    declaration, warnings = parse_bundle_dump(DUMP + 'mas "App", id: 1\nnpm "corepack"\n')
-    assert declaration.taps == ["acme/tools"] and declaration.trusted == ["acme/tools", "acme/tools/widget"]
-    assert declaration.restart_service == ["svc"] and declaration.extra_lines == ['mas "App", id: 1']
-    assert any("npm" in warning for warning in warnings)
-    rendered = declaration.render_brewfile()
-    assert 'brew "svc", restart_service: :changed' in rendered and 'brew "acme/tools/widget", trusted: true' in rendered
-    assert 'mas "App", id: 1' in rendered
-    assert parse_bundle_dump(rendered)[0] == declaration
-
-
-@pytest.mark.parametrize("line", ['brew "x", link: false', 'cask "y", args: { appdir: "/tmp" }',
-                                  'brew "z", trusted: true, link: false', 'uv "ruff"'])
-def test_unknown_brewfile_options_are_recorded_verbatim(line):
-    declaration, _ = parse_bundle_dump(line + "\n")
-    assert declaration.extra_lines == [line] and not declaration.formulae and not declaration.casks
-    assert line in declaration.render_brewfile()
+def test_render_brewfile_preserves_typed_flags_and_verbatim_entries():
+    declaration = HomebrewDeclaration(
+        taps=["acme/tools"], formulae=["acme/tools/widget", "svc"],
+        trusted=["acme/tools", "acme/tools/widget"], restart_service=["svc"],
+        extra_lines=['mas "App", id: 1', 'brew "x", link: false', 'cask "y", args: { appdir: "/tmp" }'],
+    )
+    assert declaration.render_brewfile().splitlines() == [
+        'tap "acme/tools", trusted: true', 'brew "acme/tools/widget", trusted: true',
+        'brew "svc", restart_service: :changed', *declaration.extra_lines,
+    ]
 
 
 def test_unrecognized_brewfile_lines_fail_closed():
-    with pytest.raises(BrewError):
-        parse_bundle_dump("garbage line\n")
     with pytest.raises(ValueError):
         HomebrewDeclaration(extra_lines=['brew "x"\nsystem("boom")'])
 

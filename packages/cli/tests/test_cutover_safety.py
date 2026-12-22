@@ -219,7 +219,7 @@ def test_shell_replaces_legacy_macosconfigs_fences_and_deduplicates_coexisting_b
     monkeypatch.setenv("PATH", "/usr/bin:/bin")
     monkeypatch.setenv("MACTRL_PROFILE", str(profile_file))
     monkeypatch.setattr("mpcli.brew.find_brew", lambda: None)
-    monkeypatch.setattr("mpcli.brew.default_brew_prefix", lambda: Path("/opt/fake-prefix"))
+    monkeypatch.setenv("MACTRL_BREW_PREFIX", "/opt/fake-prefix")
 
     profile = make_profile(tmp_path, shell_dir=shell_dir)
     outcome = shell.run_zsh_phase(profile, dry_run=False, runner=FakeRunner(strict=True))
@@ -848,14 +848,6 @@ def test_services_phase_and_apply_block_replacement_when_retired_legacy_is_defer
     profile = load_profile(profile_path)
     monkeypatch.setattr(core_process, "responsible_pid", lambda pid: 700 if pid == 999 else 1)
     monkeypatch.setattr(core_launchd, "responsible_pid", lambda pid: 700 if pid == 999 else 1)
-    from mphost import anchors as host_anchors
-    monkeypatch.setattr(
-        "mpcli.manifest.count_dependents_probe",
-        lambda runner=None: host_anchors.count_dependents_probe(
-            runner if runner is not None else core_process.run_argv,
-            lambda pid: 700 if pid == 999 else 1,
-        ),
-    )
 
     events: list[list[str]] = []
 

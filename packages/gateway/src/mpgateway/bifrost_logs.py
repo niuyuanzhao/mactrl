@@ -16,7 +16,6 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
-from dataclasses import dataclass
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
@@ -24,6 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from mpcore.batch_queue import SnapshotLimit, snapshot_payload
 
+from .perf_pg import PersistentPgConnection, pg_cursor
 from .pricing import PricingTable
 from .telemetry import BoundedTelemetrySink
 
@@ -209,13 +209,13 @@ def bifrost_log_row(record: BifrostLogRecord, *, now: dt.datetime | None = None)
     return tuple(row)
 
 
-@dataclass
 class _BatchWriter:
     """One connection owned by the consumer thread; reconnect after any failure."""
 
-    _connect: Callable[[], Any]
-    _pricing: PricingTable | None
-    _connection: Any = None
+    def __init__(self, connect: Callable[[], Any], pricing: PricingTable | None) -> None:
+        self._connect = connect
+        self._pricing = pricing
+        self._conn = PersistentPgConnection(connect)
 
     def _write(self, records: list[BifrostLogRecord]) -> None:
         distinct: OrderedDict[Any, BifrostLogRecord] = OrderedDict()
@@ -226,26 +226,11 @@ class _BatchWriter:
         sql = (f"INSERT INTO logs ({', '.join(COLUMNS)}) VALUES " + ", ".join([placeholders] * len(rows))
                + " " + _UPSERT_SUFFIX)
         params = tuple(value for row in rows for value in row)
-        try:
-            if self._connection is None or getattr(self._connection, "closed", False):
-                self._connection = self._connect()
-            cursor = self._connection.cursor()
-            try:
-                cursor.execute(sql, params)
-                self._connection.commit()
-            finally:
-                cursor.close()
-        except Exception:
-            self._close()
-            raise
+        with self._conn.cursor() as cursor:
+            cursor.execute(sql, params)
 
     def _close(self) -> None:
-        connection, self._connection = self._connection, None
-        if connection is not None:
-            try:
-                connection.close()
-            except Exception as exc:
-                _LOGGER.debug("Closing the accounting connection failed: %s", type(exc).__name__)
+        self._conn.close()
 
 
 def _compact(record: BifrostLogRecord) -> BifrostLogRecord:
@@ -425,21 +410,13 @@ class BifrostLogSink:
                 if delay > 0:
                     time.sleep(delay)
                 try:
-                    conn = connect_fn()
-                    try:
-                        cur = conn.cursor()
-                        try:
-                            cur.execute(
-                                "UPDATE logs SET object_type = 'decisions', prompt_tokens = %s, total_tokens = %s, "
-                                "token_usage = %s, cost = %s, input_cost = %s, output_message = %s, metadata = %s "
-                                "WHERE id = %s AND (object_type IS DISTINCT FROM 'decisions' OR metadata IS NULL)",
-                                (tokens, tokens, usage_json, cost, cost, out_msg, meta_json, req_id),
-                            )
-                            conn.commit()
-                        finally:
-                            cur.close()
-                    finally:
-                        conn.close()
+                    with pg_cursor(connect_fn, commit=True) as cur:
+                        cur.execute(
+                            "UPDATE logs SET object_type = 'decisions', prompt_tokens = %s, total_tokens = %s, "
+                            "token_usage = %s, cost = %s, input_cost = %s, output_message = %s, metadata = %s "
+                            "WHERE id = %s AND (object_type IS DISTINCT FROM 'decisions' OR metadata IS NULL)",
+                            (tokens, tokens, usage_json, cost, cost, out_msg, meta_json, req_id),
+                        )
                 except Exception:  # noqa: BLE001
                     pass
 

@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from threading import Lock
-from typing import Literal, TypedDict
+from typing import Any, Literal, TypedDict
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -104,10 +104,7 @@ def _safe_rejection_detail(detail: str) -> str:
     return ""
 
 
-def _validate_endpoint_syntax(endpoint: str, policy: EgressPolicy = DEFAULT_EGRESS_POLICY) -> bool:
-    """Validate Web Push endpoint URL structure and static policy constraints without live DNS lookup."""
-    import ipaddress
-
+def _endpoint_shape_ok(endpoint: str) -> bool:
     if not endpoint.isascii() or any(ch.isspace() for ch in endpoint) or "\\" in endpoint or "#" in endpoint:
         return False
     try:
@@ -115,44 +112,13 @@ def _validate_endpoint_syntax(endpoint: str, policy: EgressPolicy = DEFAULT_EGRE
         port = parsed.port
     except ValueError:
         return False
-    if "%" in parsed.netloc:
-        return False
-    if parsed.scheme.lower() not in policy.allowed_schemes:
-        return False
-    if parsed.username is not None or parsed.password is not None:
-        return False
-    hostname = (parsed.hostname or "").rstrip(".").lower()
-    if not hostname or (port is not None and not 1 <= port <= 65535):
-        return False
-    if policy.allowed_hosts and hostname not in {h.lower() for h in policy.allowed_hosts}:
-        return False
-    if not policy.allow_private:
-        if hostname in {"localhost", "localhost.localdomain"} or hostname.endswith(".localhost"):
-            return False
-        try:
-            addr = ipaddress.ip_address(hostname)
-        except ValueError:
-            addr = None
-        if addr is not None:
-            if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
-                addr = addr.ipv4_mapped
-            if (
-                addr.is_private
-                or addr.is_loopback
-                or addr.is_link_local
-                or addr.is_multicast
-                or addr.is_reserved
-                or addr.is_unspecified
-            ):
-                return False
-    return True
+    return "%" not in parsed.netloc and (port is None or 1 <= port <= 65535)
 
 
 def _resolve_endpoint(
     endpoint: str, resolver: ResolverFn | None, policy: EgressPolicy = DEFAULT_EGRESS_POLICY,
 ) -> EgressDecision | None:
-    # Web Push requires an unambiguous URL that can be sent as registered.
-    if not _validate_endpoint_syntax(endpoint, policy):
+    if not _endpoint_shape_ok(endpoint):
         return None
     decision = resolve_egress_url(endpoint, policy=policy, resolver=resolver)
     return decision if decision.allowed and decision.resolved_ips else None
@@ -210,6 +176,17 @@ class NotificationRouter:
         self._inflight_acks: dict[str, bool] = {}
         self._acks = EvidenceStore(clock=clock, max_entries_per_partition=_ACK_CAPACITY)
 
+    def _mutate_registry(
+        self, scope: str, edit: Callable[[dict[str, dict[str, _Subscription]]], tuple[bool, Any]],
+    ) -> tuple[Any, int]:
+        """Run one locked registry edit and return ``(edit_result, scope_count)`` without re-parsing."""
+        with file_lock(self._lock_path):
+            registry = _read_registry(self._path)
+            changed, value = edit(registry)
+            if changed:
+                _write_registry(self._path, registry)
+            return value, len(registry.get(scope, {}))
+
     def subscribe(self, client_id: str, endpoint: str, *, scope: str, p256dh: str, auth: str) -> None:
         """Validate HTTPS egress and atomically replace this client's scoped registration."""
         self.replace_subscription(client_id, endpoint, scope=scope, p256dh=p256dh, auth=auth)
@@ -219,6 +196,16 @@ class NotificationRouter:
         previous_client_id: str | None = None,
     ) -> bool:
         """Register the new endpoint and remove a different previous client in the same transaction."""
+        replaced, _ = self.replace_subscription_with_count(
+            client_id, endpoint, scope=scope, p256dh=p256dh, auth=auth, previous_client_id=previous_client_id,
+        )
+        return replaced
+
+    def replace_subscription_with_count(
+        self, client_id: str, endpoint: str, *, scope: str, p256dh: str, auth: str,
+        previous_client_id: str | None = None,
+    ) -> tuple[bool, int]:
+        """Register the new endpoint and return ``(replaced_previous, scope_count)`` in one transaction."""
         _check_nonempty_str(client_id, "client_id")
         _check_nonempty_str(scope, "scope")
         if not isinstance(endpoint, str) or _resolve_endpoint(endpoint, self._resolver, self._egress_policy) is None:
@@ -229,15 +216,15 @@ class NotificationRouter:
             p256dh=_check_nonempty_str(p256dh, "p256dh"),
             auth=_check_nonempty_str(auth, "auth"),
         )
-        with file_lock(self._lock_path):
-            registry = _read_registry(self._path)
+
+        def edit(registry: dict[str, dict[str, _Subscription]]) -> tuple[bool, bool]:
             scoped = registry.setdefault(scope, {})
-            replaced = False
-            if previous_client_id and previous_client_id != client_id:
-                replaced = scoped.pop(previous_client_id, None) is not None
+            replaced = bool(previous_client_id and previous_client_id != client_id
+                            and scoped.pop(previous_client_id, None) is not None)
             scoped[client_id] = sub
-            _write_registry(self._path, registry)
-            return replaced
+            return True, replaced
+
+        return self._mutate_registry(scope, edit)
 
     def count(self, scope: str) -> int:
         """Return the number of registered clients in one scope."""
@@ -253,66 +240,34 @@ class NotificationRouter:
         """Resolve the VAPID private key through the credential broker; None when unconfigured."""
         return None if self._vapid_ref is None else self._broker.resolve(self._vapid_ref)
 
-    def import_subscriptions(
-        self,
-        entries: Collection[tuple[str, str, str, str]],
-        *,
-        scope: str,
-        resolve_dns: bool = False,
-    ) -> tuple[int, int]:
-        """Validate (client_id, endpoint, p256dh, auth) rows and register the valid ones in one locked write.
-
-        Returns ``(imported, skipped)``; invalid endpoints and empty keys are skipped, never echoed.
-        By default performs structural/static egress validation without live DNS so offline or
-        partial-DNS startups never hang or drop subscriptions; delivery still resolves and pins DNS.
-        """
-        _check_nonempty_str(scope, "scope")
-        accepted: dict[str, _Subscription] = {}
-        skipped = 0
-        for client_id, endpoint, p256dh, auth in entries:
-            if not all(isinstance(v, str) and v for v in (client_id, endpoint, p256dh, auth)):
-                skipped += 1
-                continue
-            if resolve_dns:
-                ok = _resolve_endpoint(endpoint, self._resolver, self._egress_policy) is not None
-            else:
-                ok = _validate_endpoint_syntax(endpoint, self._egress_policy)
-            if not ok:
-                skipped += 1
-                continue
-            accepted[client_id] = _Subscription(generation=uuid4().hex, endpoint=endpoint, p256dh=p256dh, auth=auth)
-        if accepted:
-            with file_lock(self._lock_path):
-                registry = _read_registry(self._path)
-                registry.setdefault(scope, {}).update(accepted)
-                _write_registry(self._path, registry)
-        return len(accepted), skipped
-
     def unsubscribe(self, client_id: str, *, scope: str) -> bool:
         """Explicitly remove this client's scoped registration, if present."""
+        removed, _ = self.unsubscribe_with_count(client_id, scope=scope)
+        return removed
+
+    def unsubscribe_with_count(self, client_id: str, *, scope: str) -> tuple[bool, int]:
+        """Remove a client registration and return ``(removed, remaining_scope_count)`` in one transaction."""
         _check_nonempty_str(client_id, "client_id")
         _check_nonempty_str(scope, "scope")
-        return self._remove(scope, client_id)
+        return self._remove_with_count(scope, client_id)
 
-    def dispatch(
+    def _dispatch_scoped(
         self,
         scope: str,
+        scoped: Mapping[str, _Subscription],
         event_key: str,
         payload: Mapping[str, object],
         *,
         client_ids: Collection[str] | None = None,
         notification_id: str | None = None,
     ) -> DeliveryReceipt:
-        """Send JSON to registered clients in scope; reserve dedup before attempting delivery."""
         _check_nonempty_str(scope, "scope")
         _check_nonempty_str(event_key, "event_key")
         if isinstance(client_ids, str):
             raise ValueError("client_ids must be a collection of client IDs, not a string.")
-        scoped = _read_registry(self._path).get(scope, {})
         selected = tuple((client, sub) for client, sub in scoped.items() if client_ids is None or client in client_ids)
         if not selected:
             return DeliveryReceipt("no_targets", notification_id, scope=scope)
-
         if not isinstance(payload, Mapping):
             raise ValueError("Push payload must be a JSON object.")
         notification_id = (
@@ -338,13 +293,30 @@ class NotificationRouter:
             results = tuple(self._deliver(scope, client, sub, notification_id, body) for client, sub in selected)
         return DeliveryReceipt("dispatched", notification_id, results, scope)
 
+    def dispatch(
+        self,
+        scope: str,
+        event_key: str,
+        payload: Mapping[str, object],
+        *,
+        client_ids: Collection[str] | None = None,
+        notification_id: str | None = None,
+    ) -> DeliveryReceipt:
+        """Send JSON to registered clients in scope; reserve dedup before attempting delivery."""
+        _check_nonempty_str(scope, "scope")
+        scoped = _read_registry(self._path).get(scope, {})
+        return self._dispatch_scoped(
+            scope, scoped, event_key, payload, client_ids=client_ids, notification_id=notification_id,
+        )
+
     def dispatch_all(
         self, event_key: str, payload: Mapping[str, object], *, notification_id: str | None = None,
     ) -> tuple[DeliveryReceipt, ...]:
-        """Dispatch an operator service notice to every registered scope using the regular delivery pipeline."""
+        """Dispatch an operator service notice to every registered scope from one immutable registry snapshot."""
+        snapshot = _read_registry(self._path)
         return tuple(
-            self.dispatch(scope, event_key, payload, notification_id=notification_id)
-            for scope in _read_registry(self._path)
+            self._dispatch_scoped(scope, scoped, event_key, payload, notification_id=notification_id)
+            for scope, scoped in snapshot.items()
         )
 
     def ack(self, notification_id: str, client_id: str) -> bool:
@@ -373,18 +345,22 @@ class NotificationRouter:
             self._ledger.record_failure(partition, key, reason="push spacing", ttl_seconds=ttl_s, generation=generation)
             return True
 
-    def _remove(self, scope: str, client_id: str, *, generation: str | None = None) -> bool:
-        with file_lock(self._lock_path):
-            registry = _read_registry(self._path)
+    def _remove_with_count(self, scope: str, client_id: str, *, generation: str | None = None) -> tuple[bool, int]:
+        def edit(registry: dict[str, dict[str, _Subscription]]) -> tuple[bool, bool]:
             scoped = registry.get(scope, {})
             sub = scoped.get(client_id)
             if sub is None or (generation is not None and sub.generation != generation):
-                return False
+                return False, False
             del scoped[client_id]
             if not scoped:
                 del registry[scope]
-            _write_registry(self._path, registry)
-            return True
+            return True, True
+
+        return self._mutate_registry(scope, edit)
+
+    def _remove(self, scope: str, client_id: str, *, generation: str | None = None) -> bool:
+        removed, _ = self._remove_with_count(scope, client_id, generation=generation)
+        return removed
 
     def _deliver(
         self, scope: str, client_id: str, sub: _Subscription, notification_id: str, body: bytes

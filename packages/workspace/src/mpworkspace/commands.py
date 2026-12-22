@@ -15,7 +15,7 @@ into the explainer's Lean sandbox, verified through the explainer's snippet veri
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 import importlib
 import os
 from pathlib import Path
@@ -27,11 +27,10 @@ import sys
 from types import SimpleNamespace
 from typing import Any, TextIO
 
-import yaml
-
 from mpcore.fs import write_file_locked
 from mpcore.launchd import LaunchdAdapter, ServiceSpec
-from mpcore.paths import brew_prefix as _core_brew_prefix, cache_dir as _core_cache_dir, state_dir as _core_state_dir
+from mpcore.paths import cache_dir as _core_cache_dir, state_dir as _core_state_dir
+from mpcore.plugin_manifest import load_service_profile_bundle
 from mpcore.process import ProcessResult, run_argv
 from mpcore.reconcile import PlanAction
 from mpworkspace.admin_cli import run_passwd
@@ -68,338 +67,40 @@ _OUTPUT_LIMIT = 8 * 1024 * 1024
 _OUTPUT_TAIL = 4000
 _IOS_VOICE_SCRIPT_NAME = "build-ios-voice.sh"
 _IOS_VOICE_SCRIPT_ENV = "MPWORKSPACE_IOS_VOICE_SCRIPT"
-_PROFILE_ENV_VARS = ("MACTRL_PROFILE", "MACCTL_PROFILE")
-
-
-def _default_brew_prefix(env: Mapping[str, str] | None = None) -> str:
-    return str(_core_brew_prefix(env=env))
-
-
-def _expand_templates(value: Any, variables: Mapping[str, str]) -> Any:
-    if isinstance(value, str):
-        if "{" not in value:
-            return value
-        out = value
-        for key, replacement in variables.items():
-            token = "{" + key + "}"
-            if token in out:
-                out = out.replace(token, replacement)
-        return out
-    if isinstance(value, Mapping):
-        return {str(k): _expand_templates(v, variables) for k, v in value.items()}
-    if isinstance(value, list):
-        return [_expand_templates(v, variables) for v in value]
-    return value
-
-
-def _build_host_lite(raw_host: Mapping[str, Any], variables: Mapping[str, str]) -> SimpleNamespace:
-    expanded = _expand_templates(dict(raw_host), variables)
-    anchor_raw = expanded.get("anchor")
-    anchor_ns: SimpleNamespace | None = None
-    if isinstance(anchor_raw, Mapping):
-        app_path = anchor_raw.get("app_path")
-        exe_name = anchor_raw.get("executable_name")
-        executable = anchor_raw.get("executable")
-        if executable:
-            exe_path: Path | None = Path(str(executable)).expanduser()
-        elif app_path and exe_name:
-            exe_path = Path(str(app_path)).expanduser() / "Contents" / "MacOS" / str(exe_name)
-        else:
-            exe_path = None
-        anchor_fields = dict(anchor_raw)
-        anchor_fields["executable"] = exe_path
-        anchor_ns = SimpleNamespace(**anchor_fields)
-    labels_raw = expanded.get("labels")
-    labels_ns = SimpleNamespace(**dict(labels_raw)) if isinstance(labels_raw, Mapping) else None
-    host_fields = dict(expanded)
-    host_fields["anchor"] = anchor_ns
-    host_fields["labels"] = labels_ns
-    host_fields.setdefault("codeserver_settings", None)
-    return SimpleNamespace(**host_fields)
-
-
-def _resolve_workspace_plugin_manifest(
-    plugin_entry: Mapping[str, Any],
-    *,
-    cache_dir: str,
-    env: Mapping[str, str],
-) -> Path | None:
-    """Locate the ``claude-workspace`` ``mactrl-plugin.yaml`` when ``mpcore`` did not merge it."""
-    candidates: list[Path] = []
-    source_dir = (env.get("MACTRL_SOURCE_DIR") or "").strip()
-    if source_dir:
-        src_root = Path(source_dir).expanduser()
-        candidates.append(src_root / "packages" / "workspace" / "mactrl-plugin.yaml")
-        candidates.append(src_root / "mactrl-plugin.yaml")
-    raw_source = str(plugin_entry.get("source") or "").strip()
-    if raw_source:
-        base_source, _, subpath = raw_source.partition("#")
-        if base_source.startswith("github:"):
-            repo_spec = base_source[len("github:") :].split("@", 1)[0].strip("/")
-            slug = repo_spec.replace("/", "__")
-            if slug and cache_dir:
-                cached = Path(cache_dir).expanduser() / "plugins" / slug
-                candidates.append((cached / subpath if subpath else cached) / "mactrl-plugin.yaml")
-        else:
-            local = Path(base_source).expanduser()
-            candidates.append((local / subpath if subpath else local) / "mactrl-plugin.yaml")
-    here = Path(__file__).resolve()
-    if len(here.parents) > 2:
-        candidates.append(here.parents[2] / "mactrl-plugin.yaml")
-    candidates.append(here.parent / "mactrl-plugin.yaml")
-    for candidate in candidates:
-        if candidate.is_file():
-            return candidate
-    return None
-
-
-def _merge_workspace_plugin_services(
-    doc: Mapping[str, Any],
-    *,
-    services: list[ServiceSpec],
-    service_modules: dict[str, str],
-    variables: Mapping[str, str],
-    env: Mapping[str, str],
-) -> dict[str, Any]:
-    """Fallback v2 plugin service merge for ``claude-workspace`` if ``load_service_profile_yaml`` hasn't merged it."""
-    plugins_vars: dict[str, dict[str, str]] = {}
-    existing_labels = {spec.label for spec in services}
-    raw_plugins = doc.get("plugins") or ()
-    if not isinstance(raw_plugins, Sequence) or isinstance(raw_plugins, (str, bytes)):
-        return plugins_vars
-    for entry in raw_plugins:
-        if not isinstance(entry, Mapping):
-            continue
-        pname = str(entry.get("name") or "").strip()
-        if not pname:
-            continue
-        raw_pvars = entry.get("vars")
-        expanded_pvars: dict[str, str] = {}
-        if isinstance(raw_pvars, Mapping):
-            for key, val in raw_pvars.items():
-                expanded_pvars[str(key)] = str(_expand_templates(str(val), variables))
-        plugins_vars[pname] = expanded_pvars
-        if pname != "claude-workspace":
-            continue
-        manifest_path = _resolve_workspace_plugin_manifest(entry, cache_dir=variables.get("cache_dir", ""), env=env)
-        if manifest_path is None:
-            continue
-        manifest_doc = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
-        if not isinstance(manifest_doc, Mapping):
-            continue
-        merged_vars: dict[str, str] = {}
-        manifest_vars = manifest_doc.get("vars")
-        if isinstance(manifest_vars, Mapping):
-            for key, val in manifest_vars.items():
-                merged_vars[str(key)] = str(_expand_templates(str(val), variables))
-        merged_vars.update(expanded_pvars)
-        plugins_vars[pname] = merged_vars
-        svc_vars = dict(variables)
-        for key, val in merged_vars.items():
-            svc_vars[f"vars.{key}"] = val
-        for raw_svc in manifest_doc.get("services") or ():
-            if not isinstance(raw_svc, Mapping):
-                continue
-            label = str(raw_svc.get("label") or "").strip()
-            if not label or label in existing_labels:
-                continue
-            svc_copy = dict(raw_svc)
-            mod = str(svc_copy.pop("module", "") or "").strip()
-            expanded_svc = _expand_templates(svc_copy, svc_vars)
-            services.append(ServiceSpec.model_validate(expanded_svc))
-            existing_labels.add(label)
-            if mod and label not in service_modules:
-                service_modules[label] = mod
-    return plugins_vars
+_PACKAGED_SOURCES = {"claude-workspace": "mpworkspace"}
 
 
 def _load_profile_lite(profile_path: str | Path | None = None) -> SimpleNamespace | None:
     """Load a standalone profile (services, dirs, machine, host, v2 plugins) without ``mpcli``."""
-    from mpcore.plugin_manifest import load_service_profile_yaml
-
-    raw_target = str(profile_path).strip() if profile_path is not None else ""
-    if not raw_target:
-        for env_name in _PROFILE_ENV_VARS:
-            candidate = (os.environ.get(env_name) or "").strip()
-            if candidate:
-                raw_target = candidate
-                break
-    if not raw_target:
+    raw = str(profile_path).strip() if profile_path is not None else ""
+    bundle = load_service_profile_bundle(
+        raw or None,
+        env=os.environ,
+        packaged_sources=_PACKAGED_SOURCES,
+        strict=True,
+    )
+    if bundle is None:
         return None
-    resolved = Path(raw_target).expanduser().resolve()
-    if not resolved.is_file():
-        raise FileNotFoundError(f"Profile file not found: {resolved}")
-    doc = yaml.safe_load(resolved.read_text(encoding="utf-8"))
-    if not isinstance(doc, Mapping):
-        raise ValueError(f"Profile must be a YAML mapping: {resolved}")
-
-    env = os.environ
-    home = str(Path.home())
-    profile_dir = str(resolved.parent)
-    local_bin = str(Path.home() / ".local" / "bin")
-    brew_prefix = _default_brew_prefix(env)
-    base_vars = {
-        "home": home,
-        "profile": str(resolved),
-        "profile_dir": profile_dir,
-        "config_dir": str(resolved.parent.parent),
-        "local_bin": local_bin,
-        "brew_prefix": brew_prefix,
-        "python": str(Path(local_bin) / "python3"),
-    }
-    raw_state = doc.get("state_dir")
-    raw_cache = doc.get("cache_dir")
-    state_dir = (
-        str(Path(str(_expand_templates(raw_state, base_vars))).expanduser())
-        if raw_state
-        else str(_core_state_dir())
-    )
-    cache_dir = (
-        str(Path(str(_expand_templates(raw_cache, base_vars))).expanduser())
-        if raw_cache
-        else str(_core_cache_dir())
-    )
-    variables = {**base_vars, "state_dir": state_dir, "cache_dir": cache_dir}
-
-    raw_machine = doc.get("machine")
-    machine_fields: dict[str, Any] = {}
-    host_dir_path: Path | None = None
-    if isinstance(raw_machine, Mapping):
-        machine_fields = _expand_templates(dict(raw_machine), variables)
-        raw_host_dir = machine_fields.get("host_dir")
-        if raw_host_dir:
-            candidate = Path(str(raw_host_dir)).expanduser()
-            host_dir_path = candidate if candidate.is_absolute() else (resolved.parent / candidate).resolve()
-            machine_fields["host_dir"] = str(host_dir_path)
-    machine_fields.setdefault("host_dir", str(host_dir_path) if host_dir_path is not None else None)
-    machine_ns = SimpleNamespace(**machine_fields)
-
-    host_ns: SimpleNamespace | None = None
-    raw_host = doc.get("host")
-    if isinstance(raw_host, Mapping):
-        host_ns = _build_host_lite(raw_host, variables)
-    elif host_dir_path is not None:
-        host_file = host_dir_path / "host.yaml"
-        if host_file.is_file():
-            loaded_host = yaml.safe_load(host_file.read_text(encoding="utf-8"))
-            if isinstance(loaded_host, Mapping):
-                host_ns = _build_host_lite(loaded_host, variables)
-
-    anchor_exe = (
-        getattr(getattr(host_ns, "anchor", None), "executable", None)
-        if host_ns is not None
-        else None
-    )
-    if anchor_exe is not None:
-        variables["anchor"] = str(anchor_exe)
-
-    # Delegate merged v2 plugin service discovery to mpcore.plugin_manifest.load_service_profile_yaml.
-    core_profile = load_service_profile_yaml(resolved, env=env)
-    services: list[ServiceSpec] = list(getattr(core_profile, "services", ()) or ()) if core_profile is not None else []
-    if not services:
-        for raw_svc in doc.get("services") or ():
-            if not isinstance(raw_svc, Mapping):
-                continue
-            expanded_svc = _expand_templates(dict(raw_svc), variables)
-            services.append(ServiceSpec.model_validate(expanded_svc))
-
-    retired_raw = (
-        getattr(core_profile, "service_retired_labels", None)
-        if core_profile is not None
-        else None
-    )
-    if not isinstance(retired_raw, Mapping):
-        retired_raw = doc.get("service_retired_labels") or {}
-    service_retired_labels: dict[str, list[str]] = {}
-    if isinstance(retired_raw, Mapping):
-        for key, vals in retired_raw.items():
-            if isinstance(vals, Sequence) and not isinstance(vals, (str, bytes)):
-                service_retired_labels[str(key)] = [str(v) for v in vals if str(v).strip()]
-
-    enabled_raw = (
-        getattr(core_profile, "enabled_modules", None)
-        if core_profile is not None
-        else None
-    )
-    if enabled_raw is None:
-        enabled_raw = doc.get("enabled_modules") or ()
-    enabled_modules: list[str] = (
-        [str(m).strip() for m in enabled_raw if str(m).strip()]
-        if isinstance(enabled_raw, Sequence) and not isinstance(enabled_raw, (str, bytes))
-        else []
-    )
-
-    service_modules_raw = (
-        getattr(core_profile, "service_modules", None)
-        if core_profile is not None
-        else None
-    )
-    if not isinstance(service_modules_raw, Mapping):
-        service_modules_raw = doc.get("service_modules") or {}
-    service_modules: dict[str, str] = (
-        {str(k): str(v) for k, v in service_modules_raw.items() if str(k).strip() and str(v).strip()}
-        if isinstance(service_modules_raw, Mapping)
-        else {}
-    )
-
-    plugins_vars_raw = getattr(core_profile, "plugins_vars", None) if core_profile is not None else None
-    plugins_vars: dict[str, dict[str, str]] = (
-        {
-            str(pname): {str(k): str(v) for k, v in pvars.items()}
-            for pname, pvars in plugins_vars_raw.items()
-            if isinstance(pvars, Mapping)
-        }
-        if isinstance(plugins_vars_raw, Mapping)
-        else {}
-    )
-    # Fallback while/if core_profile does not include claude-workspace plugin services directly.
-    if not any(_runs_workspace(s) for s in services):
-        fallback_vars = _merge_workspace_plugin_services(
-            doc,
-            services=services,
-            service_modules=service_modules,
-            variables=variables,
-            env=env,
-        )
-        for pname, pvars in fallback_vars.items():
-            plugins_vars.setdefault(pname, pvars)
-
-    if core_profile is not None:
-        core_anchor = getattr(core_profile, "anchor_executable", None)
-        if core_anchor and (host_ns is None or getattr(host_ns, "anchor", None) is None):
-            anchor_path = Path(str(core_anchor)).expanduser()
-            if host_ns is None:
-                host_ns = SimpleNamespace(anchor=SimpleNamespace(executable=anchor_path), labels=None,
-                                          codeserver_settings=None)
-            else:
-                host_ns.anchor = SimpleNamespace(executable=anchor_path)
-
-    ws_vars = plugins_vars.get("claude-workspace") or {}
-    if ws_vars.get("codeserver_settings"):
-        if host_ns is None:
-            host_ns = SimpleNamespace(anchor=None, labels=None, codeserver_settings=ws_vars["codeserver_settings"])
-        elif not getattr(host_ns, "codeserver_settings", None):
-            host_ns.codeserver_settings = ws_vars["codeserver_settings"]
-
     return SimpleNamespace(
-        profile_path=str(resolved),
-        state_dir=getattr(core_profile, "state_dir", None) or state_dir,
-        cache_dir=getattr(core_profile, "cache_dir", None) or cache_dir,
-        config_dir=getattr(core_profile, "config_dir", None) or str(resolved.parent.parent),
-        anchor_executable=getattr(core_profile, "anchor_executable", None) or (str(anchor_exe) if anchor_exe else None),
-        services=services,
-        enabled_modules=enabled_modules,
-        service_modules=service_modules,
-        service_retired_labels=service_retired_labels,
-        plugins_vars=plugins_vars,
-        machine=machine_ns,
-        host=host_ns,
+        profile_path=bundle.profile_path,
+        state_dir=bundle.state_dir or str(_core_state_dir()),
+        cache_dir=bundle.cache_dir or str(_core_cache_dir()),
+        config_dir=bundle.config_dir,
+        anchor_executable=bundle.anchor_executable,
+        services=list(bundle.services),
+        enabled_modules=list(bundle.enabled_modules),
+        service_modules=dict(bundle.service_modules),
+        service_retired_labels=dict(bundle.service_retired_labels),
+        plugins_vars=dict(bundle.plugins_vars),
+        machine=bundle.machine,
+        host=bundle.host,
     )
 
 
 def workspace_service(profile: Any) -> ServiceSpec:
     """Return the single declared service that runs ``claude-workspace`` or ``python -m mpworkspace``."""
-    matches = [spec for spec in getattr(profile, "services", []) if _runs_workspace(spec)]
+    matches = [spec for spec in getattr(profile, "services", [])
+               if _workspace_arg_start(spec.program_arguments) is not None]
     if len(matches) != 1:
         raise LookupError(f"Expected exactly one workspace service in the profile, found {len(matches)}.")
     return matches[0]
@@ -412,10 +113,6 @@ def _workspace_arg_start(args: Sequence[str]) -> int | None:
         if Path(arg).name == "claude-workspace":
             return i + 1
     return None
-
-
-def _runs_workspace(spec: ServiceSpec) -> bool:
-    return _workspace_arg_start(spec.program_arguments) is not None
 
 
 def service_flag(spec: ServiceSpec, name: str) -> str | None:
@@ -770,54 +467,19 @@ def run_regression_suites(
     return 1 if failures else 0
 
 
-def _extract_profile_flag(argv: Sequence[str]) -> tuple[str | None, list[str]]:
-    """Strip ``--profile PATH`` / ``--profile=PATH`` from argv and return (profile_path, remaining_args)."""
-    profile_path: str | None = None
-    remaining: list[str] = []
-    index = 0
-    args = list(argv)
-    while index < len(args):
-        item = args[index]
-        if item == "--profile":
-            if index + 1 >= len(args):
-                raise ValueError("--profile requires a path value.")
-            profile_path = args[index + 1]
-            index += 2
-            continue
-        if item.startswith("--profile="):
-            profile_path = item.split("=", 1)[1]
-            index += 1
-            continue
-        remaining.append(item)
-        index += 1
-    return profile_path, remaining
-
-
-def _resolve_ios_voice_script(explicit: str | None = None) -> Path | None:
-    """Locate ``build-ios-voice.sh`` via ``--script``, ``MPWORKSPACE_IOS_VOICE_SCRIPT``, or package-relative paths."""
-    if explicit:
-        candidate = Path(explicit).expanduser()
-        return candidate if candidate.is_file() else None
-    env_path = (os.environ.get(_IOS_VOICE_SCRIPT_ENV) or "").strip()
-    if env_path:
-        candidate = Path(env_path).expanduser()
-        return candidate if candidate.is_file() else None
-    here = Path(__file__).resolve()
-    candidates: list[Path] = [
-        here.parent / _IOS_VOICE_SCRIPT_NAME,
-    ]
-    if len(here.parents) > 2:
-        candidates.append(here.parents[2] / "native" / "ios-voice" / _IOS_VOICE_SCRIPT_NAME)
-        candidates.append(here.parents[2] / "ios" / _IOS_VOICE_SCRIPT_NAME)
-    if len(here.parents) > 3:
-        candidates.append(here.parents[3] / "ios" / _IOS_VOICE_SCRIPT_NAME)
-    for candidate in candidates:
-        if candidate.is_file():
-            return candidate
-    return None
-
-
 _HELP_FLAGS = frozenset({"-h", "--help"})
+_MAIN_USAGE = (
+    "usage: workspace-ctl [--wrapper-manifest] [--profile PATH] "
+    "{workspace|codeserver|ios-voice} [args...]\n"
+)
+_IOS_VOICE_USAGE = (
+    "Usage: workspace-ctl ios-voice [--script PATH] [--dry-run] "
+    "[doctor | status | configure | open | xcodegen | build | install | catalyst-check | help] [args...]\n"
+)
+_CODESERVER_USAGE = (
+    "Usage: workspace-ctl codeserver [install|check|uninstall|purge] "
+    "[--profile PATH] [--settings PATH] [--dry-run]\n"
+)
 _VERB_USAGE: dict[str, str] = {
     "": (
         "Usage: workspace-ctl workspace [--profile PATH] "
@@ -834,14 +496,53 @@ _VERB_USAGE: dict[str, str] = {
 }
 
 
+def _extract_profile_flag(argv: Sequence[str]) -> tuple[str | None, list[str]]:
+    """Strip ``--profile PATH`` / ``--profile=PATH`` from argv and return (profile_path, remaining_args)."""
+    profile_path: str | None = None
+    remaining: list[str] = []
+    args = list(argv)
+    index = 0
+    while index < len(args):
+        item = args[index]
+        if item == "--profile":
+            if index + 1 >= len(args):
+                raise ValueError("--profile requires a path value.")
+            profile_path = args[index + 1]
+            index += 2
+        elif item.startswith("--profile="):
+            profile_path = item.split("=", 1)[1]
+            index += 1
+        else:
+            remaining.append(item)
+            index += 1
+    return profile_path, remaining
+
+
 def _wants_verb_help(verb: str, rest: Sequence[str]) -> bool:
     if verb in _HELP_FLAGS:
         return True
     if verb not in _VERB_USAGE or not rest:
         return False
-    if verb == "vendor":
-        return rest[0] in _HELP_FLAGS
-    return any(token in _HELP_FLAGS for token in rest)
+    return rest[0] in _HELP_FLAGS if verb == "vendor" else any(tok in _HELP_FLAGS for tok in rest)
+
+
+def _resolve_ios_voice_script(explicit: str | None = None) -> Path | None:
+    """Locate ``build-ios-voice.sh`` via ``--script``, ``MPWORKSPACE_IOS_VOICE_SCRIPT``, or package-relative paths."""
+    if explicit:
+        candidate = Path(explicit).expanduser()
+        return candidate if candidate.is_file() else None
+    env_path = (os.environ.get(_IOS_VOICE_SCRIPT_ENV) or "").strip()
+    if env_path:
+        candidate = Path(env_path).expanduser()
+        return candidate if candidate.is_file() else None
+    here = Path(__file__).resolve()
+    candidates: list[Path] = [here.parent / _IOS_VOICE_SCRIPT_NAME]
+    if len(here.parents) > 2:
+        candidates.append(here.parents[2] / "native" / "ios-voice" / _IOS_VOICE_SCRIPT_NAME)
+        candidates.append(here.parents[2] / "ios" / _IOS_VOICE_SCRIPT_NAME)
+    if len(here.parents) > 3:
+        candidates.append(here.parents[3] / "ios" / _IOS_VOICE_SCRIPT_NAME)
+    return next((c for c in candidates if c.is_file()), None)
 
 
 def _ios_voice_command(
@@ -854,36 +555,17 @@ def _ios_voice_command(
     stream = out if out is not None else sys.stdout
     args = list(argv)
     if any(token in _HELP_FLAGS for token in args):
-        stream.write(
-            "Usage: workspace-ctl ios-voice [--script PATH] [--dry-run] "
-            "[doctor | status | configure | open | xcodegen | build | install | catalyst-check | help] [args...]\n"
-        )
+        stream.write(_IOS_VOICE_USAGE)
         return 0
-    explicit_script: str | None = None
-    dry_run = False
-    passthrough: list[str] = []
-    index = 0
-    while index < len(args):
-        item = args[index]
-        if item == "--script":
-            if index + 1 >= len(args):
-                stream.write("Usage: workspace-ctl ios-voice [--script PATH] [--dry-run] [subcommand] [args...]\n")
-                return 2
-            explicit_script = args[index + 1]
-            index += 2
-            continue
-        if item.startswith("--script="):
-            explicit_script = item.split("=", 1)[1]
-            index += 1
-            continue
-        if item == "--dry-run":
-            dry_run = True
-            index += 1
-            continue
-        passthrough.append(item)
-        index += 1
-
-    script = _resolve_ios_voice_script(explicit_script)
+    parser = argparse.ArgumentParser(prog="workspace-ctl ios-voice", add_help=False, allow_abbrev=False, exit_on_error=False)
+    parser.add_argument("--script", default=None)
+    parser.add_argument("--dry-run", action="store_true")
+    try:
+        parsed, passthrough = parser.parse_known_args(args)
+    except (argparse.ArgumentError, SystemExit):
+        stream.write("Usage: workspace-ctl ios-voice [--script PATH] [--dry-run] [subcommand] [args...]\n")
+        return 2
+    script = _resolve_ios_voice_script(parsed.script)
     if script is None:
         stream.write(
             f"ios-voice: {_IOS_VOICE_SCRIPT_NAME} not found; pass --script or set {_IOS_VOICE_SCRIPT_ENV}.\n"
@@ -891,7 +573,7 @@ def _ios_voice_command(
         return 1
     bash = shutil.which("bash") or "/bin/bash"
     env = dict(os.environ)
-    if dry_run:
+    if parsed.dry_run:
         env["VOICE_DRY_RUN"] = "1"
     proc = runner or run_argv
     try:
@@ -905,12 +587,10 @@ def _ios_voice_command(
     except OSError as exc:
         stream.write(f"ios-voice: could not start {script}: {exc}\n")
         return 1
-    stdout_text = result.stdout.decode("utf-8", "replace")
-    stderr_text = result.stderr.decode("utf-8", "replace")
-    if stdout_text:
-        stream.write(stdout_text)
-    if stderr_text:
-        stream.write(stderr_text)
+    for blob in (result.stdout, result.stderr):
+        text = blob.decode("utf-8", "replace")
+        if text:
+            stream.write(text)
     if result.timed_out:
         stream.write(f"ios-voice: timed out after {int(_IOS_VOICE_TIMEOUT)}s.\n")
         return 1
@@ -930,10 +610,7 @@ def _codeserver_command(
 
     stream = out if out is not None else sys.stdout
     if any(token in _HELP_FLAGS for token in argv):
-        stream.write(
-            "Usage: workspace-ctl codeserver [install|check|uninstall|purge] "
-            "[--profile PATH] [--settings PATH] [--dry-run]\n"
-        )
+        stream.write(_CODESERVER_USAGE)
         return 0
     parser = argparse.ArgumentParser(prog="workspace-ctl codeserver", add_help=False, exit_on_error=False)
     parser.add_argument("action", nargs="?", default="install")
@@ -944,10 +621,7 @@ def _codeserver_command(
     try:
         parsed = parser.parse_args(list(argv))
     except (argparse.ArgumentError, SystemExit):
-        stream.write(
-            "Usage: workspace-ctl codeserver [install|check|uninstall|purge] "
-            "[--profile PATH] [--settings PATH] [--dry-run]\n"
-        )
+        stream.write(_CODESERVER_USAGE)
         return 2
     action = "check" if parsed.check else parsed.action
     resolved_profile = profile
@@ -962,12 +636,7 @@ def _codeserver_command(
     try:
         settings = load_codeserver_settings(parsed.settings) if parsed.settings is not None else None
         result = run_codeserver_action(
-            resolved_profile,
-            action,
-            settings=settings,
-            runner=runner,
-            dry_run=parsed.dry_run,
-            port_probe=probe,
+            resolved_profile, action, settings=settings, runner=runner, dry_run=parsed.dry_run, port_probe=probe,
         )
     except (OSError, RuntimeError, ValueError, PermissionError) as exc:
         stream.write(f"codeserver: {exc}\n")
@@ -979,6 +648,20 @@ def _codeserver_command(
     if result.get("message"):
         stream.write(f"{result['message']}\n")
     return int(result.get("exit_code", 0))
+
+
+def _load_service_or_fail(profile: Any, explicit_profile: str | None, label: str, out: TextIO) -> ServiceSpec | None:
+    if explicit_profile is not None or profile is None:
+        try:
+            profile = _load_profile_lite(explicit_profile)
+        except (OSError, ValueError) as exc:
+            out.write(f"{label}: {exc}\n")
+            return None
+    try:
+        return workspace_service(profile)
+    except LookupError as exc:
+        out.write(f"{label}: {exc}\n")
+        return None
 
 
 def macctl_command(
@@ -1011,7 +694,8 @@ def macctl_command(
     if verb == "ios-voice":
         return _ios_voice_command(rest, runner=runner, out=stream)
     if verb == "codeserver":
-        return _codeserver_command(profile, rest, runner=runner, out=stream, probe=probe)
+        cmd_rest = (["--profile", explicit_profile, *rest] if explicit_profile is not None else rest)
+        return _codeserver_command(profile, cmd_rest, runner=runner, out=stream, probe=probe)
     if _wants_verb_help(verb, rest):
         stream.write(_VERB_USAGE["" if verb in _HELP_FLAGS else verb])
         return 0
@@ -1026,35 +710,19 @@ def macctl_command(
     if verb == "serve" and (len(rest) > 1 or (rest and rest[0].startswith("-"))):
         stream.write(f"serve: unexpected arguments: {' '.join(rest)}\n{_VERB_USAGE['serve']}")
         return 2
-    if explicit_profile is not None:
-        try:
-            profile = _load_profile_lite(explicit_profile)
-        except (OSError, ValueError) as exc:
-            stream.write(f"{name}: {exc}\n")
-            return 1
-    if profile is None:
-        try:
-            profile = _load_profile_lite(None)
-        except (OSError, ValueError) as exc:
-            stream.write(f"{name}: {exc}\n")
-            return 1
-    try:
-        spec = workspace_service(profile)
-    except LookupError as exc:
-        stream.write(f"{name}: {exc}\n")
+    spec = _load_service_or_fail(profile, explicit_profile, name, stream)
+    if spec is None:
         return 1
-    if verb == "lean":
-        return install_lean_sandbox(spec, rest, runner=runner, out=stream)
-    if verb == "status":
-        return _status(spec, runner, stream, probe)
-    if verb == "restart":
-        return _restart(spec, runner, stream)
-    if verb == "serve":
-        return _serve(spec, rest, runner, stream)
-    if verb == "vendor":
-        return _vendor(rest, runner, stream)
-    if verb == "uninstall":
-        return _uninstall(spec, runner, stream)
+    handlers: dict[str, Callable[[], int]] = {
+        "lean": lambda: install_lean_sandbox(spec, rest, runner=runner, out=stream),
+        "status": lambda: _status(spec, runner, stream, probe),
+        "restart": lambda: _restart(spec, runner, stream),
+        "serve": lambda: _serve(spec, rest, runner, stream),
+        "vendor": lambda: _vendor(rest, runner, stream),
+        "uninstall": lambda: _uninstall(spec, runner, stream),
+    }
+    if verb in handlers:
+        return handlers[verb]()
     password = service_flag(spec, "password-file")
     if verb == "passwd":
         if password is None:
@@ -1066,15 +734,13 @@ def macctl_command(
             return int(exc.code) if isinstance(exc.code, int) else 2
         return code if code != 0 else _restart(spec, runner, stream)
     if verb == "":
-        # Refresh: refuse without a password (the server would refuse too), apply the serve map,
-        # and report. Loading or replacing the LaunchAgent itself is `mactrl install`.
         if password is not None and not Path(os.path.expanduser(password)).exists():
             stream.write("No password set; run `mactrl workspace passwd` first.\n")
             return 1
         serve_code = _serve(spec, [], runner, stream) if service_flag(spec, "port") else 0
         return _status(spec, runner, stream, probe) or serve_code
     stream.write(f"Unknown workspace verb {verb!r}; expected passwd, status, restart, serve, vendor, uninstall, "
-                 "lean, test, codeserver, or ios-voice.\n")
+              "lean, test, codeserver, or ios-voice.\n")
     return 2
 
 
@@ -1090,43 +756,22 @@ def main(
     raw_args = list(sys.argv[1:] if argv is None else argv)
     if raw_args[:1] == ["--wrapper-manifest"]:
         return macctl_command(None, "--wrapper-manifest", [], out=stream)
-    if not raw_args or raw_args[0] in ("-h", "--help"):
-        stream.write(
-            "usage: workspace-ctl [--wrapper-manifest] [--profile PATH] "
-            "{workspace|codeserver|ios-voice} [args...]\n"
-        )
+    if not raw_args or raw_args[0] in _HELP_FLAGS:
+        stream.write(_MAIN_USAGE)
         return 0 if raw_args else 2
     try:
         profile_path, args = _extract_profile_flag(raw_args)
     except ValueError as exc:
         stream.write(f"workspace-ctl: {exc}\n")
         return 2
-    if not args or args[0] in ("-h", "--help"):
-        stream.write(
-            "usage: workspace-ctl [--wrapper-manifest] [--profile PATH] "
-            "{workspace|codeserver|ios-voice} [args...]\n"
-        )
+    if not args or args[0] in _HELP_FLAGS:
+        stream.write(_MAIN_USAGE)
         return 0 if args else 2
     cmd = args[0] if args[0] in ("workspace", "codeserver", "ios-voice") else "workspace"
     cmd_args = args[1:] if args[0] in ("workspace", "codeserver", "ios-voice") else args
-    sub_verb = cmd_args[0] if cmd_args else ""
-    sub_rest = cmd_args[1:] if cmd_args else []
-    wants_help = (
-        (cmd == "ios-voice" and any(tok in _HELP_FLAGS for tok in cmd_args))
-        or (cmd == "codeserver" and any(tok in _HELP_FLAGS for tok in cmd_args))
-        or (cmd == "workspace" and (
-            _wants_verb_help(sub_verb, sub_rest)
-            or (sub_verb in ("codeserver", "ios-voice") and any(tok in _HELP_FLAGS for tok in sub_rest))
-        ))
-    )
-    profile: Any = None
-    if cmd != "ios-voice" and not wants_help:
-        try:
-            profile = _load_profile_lite(profile_path)
-        except (OSError, ValueError) as exc:
-            stream.write(f"{cmd}: {exc}\n")
-            return 1
-    return macctl_command(profile, cmd, cmd_args, runner=runner, out=stream, probe=probe)
+    if profile_path is not None and cmd != "ios-voice":
+        cmd_args = ["--profile", profile_path, *cmd_args]
+    return macctl_command(None, cmd, cmd_args, runner=runner, out=stream, probe=probe)
 
 
 if __name__ == "__main__":

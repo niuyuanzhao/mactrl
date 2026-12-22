@@ -107,12 +107,6 @@ _Result = dict[str, Any]
 _Reply = tuple[int, _Result, _Result | None]
 
 
-def open_reading_store(state_dir: Path) -> SqliteStore:
-    """Open (creating and migrating when needed) the reading database under a state directory."""
-    state_dir.mkdir(parents=True, exist_ok=True)
-    return SqliteStore(state_dir / READING_DB_NAME, READING_MIGRATIONS)
-
-
 def canonical_path(root: Path, rel: object, *, abs_flag: bool, allow_abs: bool) -> tuple[Path, str, bool]:
     """Resolve a wire path to (real path, storage key, is_abs); raise ValueError when it is not admissible.
 
@@ -361,7 +355,7 @@ class ReadingService:
     def __init__(self, config: WorkspaceConfig, *, allow_abs: bool = False) -> None:
         self._root = config.docs_root.resolve()
         self._allow_abs = bool(allow_abs)
-        self._store = open_reading_store(config.state_dir)
+        self._store = SqliteStore(config.state_dir / READING_DB_NAME, READING_MIGRATIONS)
         self._pool = WorkPool(max_workers=1)
         # Path resolution and content hashing never queue behind (or block) the SQLite worker.
         self._files = WorkPool(max_workers=2)
@@ -501,40 +495,36 @@ class ReadingService:
             self._store.read, lambda conn: _progress(conn, doc_key, include_doc=True), timeout=_IO_TIMEOUT,
         )
 
+    async def _commit_position(
+        self, *, prepare: Callable[[sqlite3.Connection], tuple[str, _Result | None, bool]],
+        encoded: str, base: int | None, ver: str | None, now_ms: int | None,
+        on_stale: Callable[[str, _Result | None, bool], _Result],
+        on_written: Callable[[sqlite3.Connection, str, _Result], tuple[_Result, _Result]],
+    ) -> _Result:
+        def tx(conn: sqlite3.Connection) -> tuple[_Result, _Result | None]:
+            key, cur, conflict = prepare(conn)
+            written = _cas_write(conn, cur, key, encoded, base=base, ver=ver, conflict=conflict, now_ms=now_ms)
+            return (on_stale(key, cur, conflict), None) if written is None else on_written(conn, key, written)
+        return await self._mutate(tx)
+
     async def save_progress(
-        self,
-        doc_key: str,
-        pos: _Result,
-        base: int | None = None,
-        ver: str | None = None,
-        now_ms: int | None = None,
+        self, doc_key: str, pos: _Result, base: int | None = None, ver: str | None = None, now_ms: int | None = None,
     ) -> _Result:
         """Save a JSON position unless a version or timestamp conflict wins."""
         _text(doc_key, "doc_key")
-        expected_base = _int_opt(base, "base")
-        clock_ms = _int_opt(now_ms, "now_ms")
+        expected_base, clock_ms = _int_opt(base, "base"), _int_opt(now_ms, "now_ms")
         if ver is not None:
             _text(ver, "ver")
-        encoded = _encode_position(pos)
 
-        def transaction(conn: sqlite3.Connection) -> tuple[_Result, _Result | None]:
-            current = _progress(conn, doc_key)
-            version_mismatch = (
-                ver is not None and current is not None and current["ver"] is not None and ver != current["ver"]
-            )
-            written = _cas_write(
-                conn, current, doc_key, encoded, base=expected_base, ver=ver, conflict=version_mismatch, now_ms=clock_ms,
-            )
-            if written is None:
-                assert current is not None
-                result = {"ok": False, "stale": True, "doc_key": doc_key, **current}
-                if version_mismatch:
-                    result["version_mismatch"] = True
-                return result, None
-            state = {"doc_key": doc_key, **written}
-            return {"ok": True, **state}, {"kind": "read_pos", **state}
+        def prepare(conn: sqlite3.Connection) -> tuple[str, _Result | None, bool]:
+            cur = _progress(conn, doc_key)
+            return doc_key, cur, bool(ver is not None and cur is not None and cur["ver"] is not None and ver != cur["ver"])
 
-        return await self._mutate(transaction)
+        return await self._commit_position(
+            prepare=prepare, encoded=_encode_position(pos), base=expected_base, ver=ver, now_ms=clock_ms,
+            on_stale=lambda k, cur, c: {"ok": False, "stale": True, "doc_key": k, **cur, **({"version_mismatch": True} if c else {})},
+            on_written=lambda _c, k, w: ({"ok": True, "doc_key": k, **w}, {"kind": "read_pos", "doc_key": k, **w}),
+        )
 
     async def open_document(
         self,
@@ -587,19 +577,22 @@ class ReadingService:
             not doc_match and ver is not None and document.ver is not None and ver != document.ver
         )
 
-        def transaction(conn: sqlite3.Connection) -> tuple[_Result, _Result | None]:
-            doc_key, current = _document_group(conn, document, adopt=False)
-            written = _cas_write(conn, current, doc_key, encoded, base=expected_base, ver=None, conflict=mismatch)
-            if written is None:
-                result = {"ok": True, "stale": True, **_shared_position(current), "doc": document.doc}
-                if mismatch:
-                    result.update(version_mismatch=True, ver=document.ver)
-                return result, None
+        def on_stale(_key: str, current: _Result | None, conflict: bool) -> _Result:
+            result = {"ok": True, "stale": True, **_shared_position(current), "doc": document.doc}
+            if conflict:
+                result.update(version_mismatch=True, ver=document.ver)
+            return result
+
+        def on_written(conn: sqlite3.Connection, doc_key: str, written: _Result) -> tuple[_Result, _Result]:
             _link(conn, document.rel, doc_key, written["t"])
             event = {"kind": "pos", "rel": document.rel, "t": written["t"], "doc": document.doc, "pos": written["pos"]}
             return {"ok": True, "t": written["t"], "doc": document.doc}, event
 
-        return await self._mutate(transaction)
+        return await self._commit_position(
+            prepare=lambda conn: (*_document_group(conn, document, adopt=False), mismatch),
+            encoded=encoded, base=expected_base, ver=None, now_ms=None,
+            on_stale=on_stale, on_written=on_written,
+        )
 
     async def clear_pointer(self, if_rel: str | None = None, *, allow_abs: bool = False) -> None:
         """Forget the last-opened file, or only when it is still if_rel; positions are kept."""
@@ -791,13 +784,15 @@ class ReadingService:
     @staticmethod
     def _require_regular(path: Path) -> None:
         info = stat_passive(path)
-        if info.status not in ("ok", "dataless") or info.is_dir:
-            raise ValueError("The preview path must identify an existing regular file.")
-        try:
-            regular = stat.S_ISREG(path.lstat().st_mode)
-        except OSError:
-            regular = False
-        if not regular:
+        ok = info.status in ("ok", "dataless") and not info.is_dir
+        if ok and info.mode is not None:
+            ok = stat.S_ISREG(info.mode)
+        elif ok:
+            try:
+                ok = stat.S_ISREG(path.lstat().st_mode)
+            except OSError:
+                ok = False
+        if not ok:
             raise ValueError("The preview path must identify an existing regular file.")
 
     async def _mutate(self, transaction: Callable[[sqlite3.Connection], tuple[Any, _Result | None]]) -> Any:

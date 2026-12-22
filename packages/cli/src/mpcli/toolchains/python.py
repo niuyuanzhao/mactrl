@@ -8,7 +8,6 @@ import importlib.metadata as importlib_metadata
 import json
 import os
 from pathlib import Path
-import platform
 import re
 import shutil
 import sys
@@ -22,10 +21,10 @@ from packaging.version import InvalidVersion, Version
 
 from mpcore.fs import write_file_locked
 from mpcore.process import LSOF, parse_text_files, text_files_argv
-from mpcore.paths import ASSETS_ENTRY_POINT_GROUP, assets_root, package_assets_dir, stable_path
-from mpcli.machine import MachineConfigError, MachineContext, machine_context, read_text_list
+from mpcore.paths import ASSETS_ENTRY_POINT_GROUP, assets_root, brew_prefix, package_assets_dir, stable_path
+from mpcli.machine import MachineConfigError, MachineContext, machine_context, offline_requested, read_text_list
 from mpcli.phases import PhaseResult
-from mpcli.runner import CAPTURE_LIMIT_BYTES, Runner, describe_failure, succeeded
+from mpcli.runner import CAPTURE_LIMIT_BYTES, Runner, checked_run, describe_failure, succeeded
 from mpcli.toolchains import ToolchainError, ensure_formula, find_tool, replace_symlink
 
 REQUIREMENTS_FILE = "python-requirements.txt"
@@ -482,10 +481,7 @@ def _save_direct_url_state(state_file: Path, target_python: Path, fingerprints: 
 
 def _run_checked(ctx: MachineContext, argv: Sequence[str], *, capture: bool = False,
                  env: dict[str, str] | None = None) -> bytes:
-    result = ctx.runner(list(argv), env=env, capture=capture, timeout=None if not capture else 600)
-    if not succeeded(result):
-        raise ToolchainError(describe_failure(result))
-    return result.stdout
+    return checked_run(ctx.runner, argv, env=env, capture=capture, error_cls=ToolchainError).stdout
 
 
 def import_checks(checks_file: Path) -> list[str]:
@@ -508,22 +504,27 @@ def _check_imports(ctx: MachineContext, python: Path, checks: Sequence[str]) -> 
     return failures
 
 
-def _plugin_python_requires(profile: Any, *, require_cached: bool = False) -> tuple[list[str], list[str], list[str]]:
+def _plugin_python_requires(
+    profile: Any,
+    *,
+    require_cached: bool = False,
+    resolved: Any | None = None,
+) -> tuple[list[str], list[str], list[str], Any | None]:
     if profile is None:
-        return [], [], []
+        return [], [], [], None
     from mpcli.plugins import resolve_profile_plugins
 
-    resolved = resolve_profile_plugins(profile)
+    resolved_plugins = resolved if resolved is not None else resolve_profile_plugins(profile)
     if require_cached:
-        uncached = [item.name for item in resolved.plugins if item.status == "uncached"]
+        uncached = [item.name for item in resolved_plugins.plugins if item.status == "uncached"]
         if uncached:
             raise ToolchainError(
                 f"Active plugin(s) are not cached yet ({', '.join(uncached)}); "
                 "run `mactrl sync --only plugins-fetch` (or `mactrl plugin update`) first so "
                 "Python exact-sync cannot strip plugin-owned packages."
             )
-    req = resolved.requires
-    return list(req.python), list(req.python_overrides), list(req.python_checks)
+    req = resolved_plugins.requires
+    return list(req.python), list(req.python_overrides), list(req.python_checks), resolved_plugins
 
 
 def _has_mactrl_core_packages(root: Path) -> bool:
@@ -539,13 +540,6 @@ def _file_url_to_path(url: str) -> Path | None:
     parsed = urlparse(url)
     raw_path = unquote(parsed.path)
     return Path(raw_path) if raw_path else None
-
-
-def _default_brew_prefix(env: Mapping[str, str]) -> Path:
-    explicit = (env.get("MACTRL_BREW_PREFIX") or env.get("MACOS_PLATFORM_BREW_PREFIX") or "").strip()
-    if explicit:
-        return Path(explicit).expanduser()
-    return Path("/opt/homebrew" if platform.machine() == "arm64" else "/usr/local")
 
 
 def _root_from_direct_url_metadata() -> Path | None:
@@ -627,7 +621,7 @@ def resolve_self_mactrl_root(
             return hb_candidate.resolve()
 
     # 4. Default Homebrew formula staged source tree (`<brew_prefix>/opt/mactrl/libexec/src`).
-    hb_candidates: list[Path] = [_default_brew_prefix(source_env) / "opt" / "mactrl" / "libexec" / "src"]
+    hb_candidates: list[Path] = [brew_prefix(env=source_env) / "opt" / "mactrl" / "libexec" / "src"]
     for fallback_prefix in ("/opt/homebrew", "/usr/local"):
         path = Path(fallback_prefix) / "opt" / "mactrl" / "libexec" / "src"
         if path not in hb_candidates:
@@ -748,15 +742,7 @@ def _live_python_versions(ctx: MachineContext, uv_python_dir: Path) -> set[Versi
     return _versions_referenced(texts, roots)
 
 
-def _is_offline(profile: Any, offline: bool | None) -> bool:
-    if offline is not None:
-        return offline
-    if getattr(profile, "offline", False):
-        return True
-    return os.environ.get("MACTRL_OFFLINE") == "1"
-
-
-def _has_pending_python_prune(profile: Any) -> bool:
+def _has_pending_python_prune(profile: Any, *, resolved: Any | None = None) -> bool:
     from mpcli.plugins import load_ownership_ledger, resolve_profile_plugins
 
     raw = getattr(profile, "state_dir", None)
@@ -767,7 +753,8 @@ def _has_pending_python_prune(profile: Any) -> bool:
     if not plugins_map:
         return False
     try:
-        active_names = {p.name for p in resolve_profile_plugins(profile).plugins if p.active}
+        resolved_plugins = resolved if resolved is not None else resolve_profile_plugins(profile)
+        active_names = {p.name for p in resolved_plugins.plugins if p.active}
     except (OSError, ValueError):
         active_names = set()
     for key, entry in plugins_map.items():
@@ -839,13 +826,15 @@ def run_phase(
     )
 
     ctx = machine_context(profile, runner=runner, dry_run=dry_run)
-    offline_mode = _is_offline(profile, offline)
+    offline_mode = offline_requested(profile, offline)
     actions: list[str] = []
     warnings: list[str] = []
     try:
-        plugin_reqs, plugin_overrides, plugin_checks = _plugin_python_requires(profile, require_cached=True)
+        plugin_reqs, plugin_overrides, plugin_checks, resolved_plugins = _plugin_python_requires(
+            profile, require_cached=True
+        )
         req_file, overrides_file, checks_file = _resolve_python_files(ctx, plugin_reqs)
-        pending_prune = _has_pending_python_prune(profile)
+        pending_prune = _has_pending_python_prune(profile, resolved=resolved_plugins)
         if req_file is None and not plugin_reqs and not pending_prune:
             return PhaseResult(name="python", status="skipped", message="No Python requirements declared.")
         user_reqs = read_text_list(req_file, required=True) if req_file is not None else []
@@ -1025,7 +1014,11 @@ def run_phase(
                     continue
                 _run_checked(ctx, [uv, "python", "uninstall", str(old_v)])
         if pending_prune and getattr(profile, "state_dir", None):
-            active_names = [p.name for p in resolve_profile_plugins(profile).plugins if p.active]
+            active_names = (
+                [p.name for p in resolved_plugins.plugins if p.active]
+                if resolved_plugins is not None
+                else [p.name for p in resolve_profile_plugins(profile).plugins if p.active]
+            )
             clear_pending_pruned_ownership(Path(str(profile.state_dir)).expanduser(), "python", active_plugins=active_names)
     except (MachineConfigError, ToolchainError, OSError, ValueError) as exc:
         return PhaseResult(
@@ -1094,7 +1087,12 @@ def _metadata_closure(selected: set[str], distributions: list[dict[str, Any]]) -
     return visited
 
 
-def python_inventory(ctx: MachineContext, *, profile: Any = None) -> tuple[set[str], set[str], set[str]]:
+def python_inventory(
+    ctx: MachineContext,
+    *,
+    profile: Any = None,
+    resolved: Any | None = None,
+) -> tuple[set[str], set[str], set[str]]:
     """Return `(selected, installed, keep_closure)` normalized to PEP 503 names (read-only)."""
     from mpcli.plugins import merge_python_overrides, merge_python_requirements
 
@@ -1102,7 +1100,7 @@ def python_inventory(ctx: MachineContext, *, profile: Any = None) -> tuple[set[s
     overrides = ctx.package_file(OVERRIDES_FILE) if ctx.packages_dir else None
     user_req_lines = read_text_list(req_file, required=False) if req_file else []
     user_ov_lines = read_text_list(overrides, required=False) if overrides else []
-    plugin_reqs, plugin_overrides, _ = _plugin_python_requires(profile)
+    plugin_reqs, plugin_overrides, _, _ = _plugin_python_requires(profile, resolved=resolved)
     effective_req_lines = merge_python_requirements(user_req_lines, plugin_reqs) if plugin_reqs else user_req_lines
     effective_ov_lines = merge_python_overrides(user_ov_lines, plugin_overrides) if plugin_overrides else user_ov_lines
     selected = _names_from_requirements(effective_req_lines)

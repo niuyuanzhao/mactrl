@@ -113,41 +113,30 @@ export function normalizeDraft(d, now) {
   };
 }
 
-/**
- * Fields carried by a `state` frame. `draft` is absent when the frame says nothing about the
- * draft, otherwise the raw draft (null clears it).
- */
-function readModeFields(src) {
-  const out = {};
-  if (VOICE_MODES.includes(src.mode)) out.mode = src.mode;
-  if (VOICE_BACKENDS.includes(src.backend)) out.backend = src.backend;
-  if (typeof src.active_backend === 'string') out.activeBackend = src.active_backend;
-  return out;
-}
-
+/** Decode a `state` snapshot or `status` update. An absent draft is unchanged; null clears it. */
 export function readServerState(msg) {
-  const payload = isObject(msg.state) ? msg.state : msg;
-  const out = readModeFields(payload);
-  if (out.activeBackend === undefined && typeof payload.provider === 'string') out.activeBackend = payload.provider;
-  if (typeof payload.status === 'string') out.status = payload.status;
-  if (Array.isArray(payload.sessions)) out.sessions = payload.sessions;
-  else if (Array.isArray(msg.sessions)) out.sessions = msg.sessions;
-  if ('active_draft' in payload) out.draft = payload.active_draft;
-  else if ('draft' in payload) out.draft = payload.draft;
-  else if ('draft' in msg) out.draft = msg.draft;
-  out.recentEvents = Array.isArray(payload.recent_events) ? payload.recent_events : [];
-  return out;
-}
-
-/** Fields carried by a `status` frame; `message` is shown when the resulting status is 'error'. */
-export function readServerStatus(msg) {
-  const out = readModeFields(msg);
-  const next = msg.status || msg.state || msg.value;
-  if (typeof next === 'string' && next) out.status = next;
-  if (out.activeBackend === undefined && typeof msg.realtime_active === 'boolean') {
-    out.activeBackend = msg.realtime_active ? S.realtimeActive : S.fallbackActive;
+  const snapshot = msg.type === 'state';
+  const payload = snapshot && isObject(msg.state) ? msg.state : msg;
+  const out = {};
+  if (VOICE_MODES.includes(payload.mode)) out.mode = payload.mode;
+  if (VOICE_BACKENDS.includes(payload.backend)) out.backend = payload.backend;
+  if (typeof payload.active_backend === 'string') out.activeBackend = payload.active_backend;
+  const status = snapshot ? payload.status : (msg.status || msg.state || msg.value);
+  if (typeof status === 'string' && (snapshot || status)) out.status = status;
+  if (snapshot) {
+    if (out.activeBackend === undefined && typeof payload.provider === 'string') out.activeBackend = payload.provider;
+    if (Array.isArray(payload.sessions)) out.sessions = payload.sessions;
+    else if (Array.isArray(msg.sessions)) out.sessions = msg.sessions;
+    if ('active_draft' in payload) out.draft = payload.active_draft;
+    else if ('draft' in payload) out.draft = payload.draft;
+    else if ('draft' in msg) out.draft = msg.draft;
+    out.recentEvents = Array.isArray(payload.recent_events) ? payload.recent_events : [];
+  } else {
+    if (out.activeBackend === undefined && typeof msg.realtime_active === 'boolean') {
+      out.activeBackend = msg.realtime_active ? S.realtimeActive : S.fallbackActive;
+    }
+    out.message = String(msg.message || msg.detail || '');
   }
-  out.message = msg.message || msg.detail ? String(msg.message || msg.detail) : '';
   return out;
 }
 
@@ -222,4 +211,151 @@ export function recentEventEntries(events, now) {
     });
   }
   return out;
+}
+
+/**
+ * Pure reducer for voice capture, mode, mute, push-to-talk, visibility, barge-in and follow-up
+ * intent. Returns `{ next, effects }` with generation-fenced capture effects (`captureGen`).
+ */
+export function reduceVoiceIntent(state, event, socketOpen = state.socketOpen) {
+  const next = { ...state, socketOpen };
+  const effects = [];
+  const push = (type, extra) => effects.push(extra ? { type, ...extra } : { type });
+
+  const stop = (sendStop = true, release) => {
+    const had = next.capturePhase !== 'off';
+    const sending = next.capturePhase === 'sending';
+    next.captureGen += 1;
+    next.capturePhase = 'off';
+    next.pttPressed = false;
+    next.pttPointerId = null;
+    if (!release) push('invalidate_capture', { generation: next.captureGen });
+    if (had || release) push('meter_zero');
+    if (release) push(release);
+    if (sending && sendStop) push('send', { frame: { type: 'mic_stop' } });
+  };
+
+  const clearFollowup = (stopIfActive = false) => {
+    const active = next.followupPhase === 'listening';
+    if (next.followupPhase !== 'idle') {
+      next.followupPhase = 'idle';
+      next.followupEndsAt = 0;
+      push('clear_followup');
+    }
+    if (stopIfActive && active && next.mode !== 'handsfree' && !next.pttPressed) stop(true);
+  };
+
+  const wantMic = () => {
+    if (!next.open || next.muted) return;
+    push('clear_error');
+    if (!next.socketOpen) { push('mic_not_ready'); return; }
+    if (next.capturePhase !== 'off') return;
+    next.captureGen += 1;
+    next.capturePhase = 'requested';
+    push('capture', { generation: next.captureGen });
+  };
+
+  const startFollowup = (dur, nowMs) => {
+    next.followupPhase = 'listening';
+    next.followupEndsAt = (nowMs ?? 0) + Math.round(dur * 1000);
+    push('followup_tick');
+    wantMic();
+  };
+
+  const type = event.type === 'space_down' && (event.playing || event.status === 'thinking') ? 'barge_in' : event.type;
+  switch (type) {
+    case 'socket_open':
+      if (next.mode === 'handsfree' && !next.muted) wantMic();
+      break;
+    case 'socket_closed':
+      stop(false); clearFollowup(false); push('clear_playback');
+      break;
+    case 'capture_ready':
+      if (event.generation === next.captureGen && next.capturePhase === 'requested' && next.open && !next.muted && next.socketOpen) {
+        next.capturePhase = 'sending';
+        push('send', { frame: { type: 'mic_start' } });
+      }
+      break;
+    case 'capture_failed':
+      if (event.generation === next.captureGen && next.capturePhase === 'requested') next.capturePhase = 'off';
+      break;
+    case 'track_ended':
+      stop(true, 'teardown');
+      break;
+    case 'set_mode':
+    case 'set_backend': {
+      const modeChanged = type === 'set_mode';
+      const field = modeChanged ? 'mode' : 'backend';
+      const value = event[field];
+      if (!(modeChanged ? VOICE_MODES : VOICE_BACKENDS).includes(value) || next[field] === value) break;
+      next[field] = value;
+      if (modeChanged) clearFollowup(false);
+      push('write_pref', { key: modeChanged ? VOICE_WIRE.modeKey : VOICE_WIRE.backendKey, value });
+      push('send', { frame: { type: 'set_mode', mode: next.mode, backend: next.backend } });
+      if (!modeChanged) break;
+      if (next.mode === 'handsfree') { if (!next.muted && next.socketOpen) wantMic(); }
+      else if (next.capturePhase !== 'off' && (next.mode !== 'ptt' || !next.pttPressed)) stop(true);
+      break;
+    }
+    case 'toggle_mute':
+      next.muted = !next.muted;
+      if (next.muted) { clearFollowup(false); stop(true); }
+      else if (next.mode === 'handsfree' && next.socketOpen) wantMic();
+      break;
+    case 'barge_in':
+      push('clear_playback'); clearFollowup(false); push('send', { frame: { type: 'barge_in' } });
+      if (!next.muted && next.socketOpen && next.mode !== 'ptt') wantMic();
+      break;
+    case 'ptt_down':
+      if (next.mode !== 'ptt') break;
+      next.muted = false; next.pttPressed = true; next.pttPointerId = event.pointerId ?? null;
+      clearFollowup(false); wantMic();
+      break;
+    case 'ptt_up':
+      if (next.mode === 'ptt' && next.pttPressed &&
+          (next.pttPointerId === null || event.pointerId === undefined || event.pointerId === next.pttPointerId)) stop(true);
+      break;
+    case 'mic_toggle':
+      if (next.mode === 'ptt') break;
+      next.muted = false; clearFollowup(false);
+      if (next.capturePhase !== 'off') stop(true); else wantMic();
+      break;
+    case 'space_down':
+      if (next.mode === 'ptt') {
+        if (!next.pttPressed) { next.pttPressed = true; next.muted = false; clearFollowup(false); wantMic(); }
+      } else if (next.capturePhase !== 'off') stop(true);
+      else { next.muted = false; wantMic(); }
+      break;
+    case 'space_up':
+      if (next.mode === 'ptt' && next.pttPressed) stop(true);
+      break;
+    case 'audio_start':
+      clearFollowup(false);
+      break;
+    case 'audio_end': {
+      const dur = Number(event.followupSeconds || 0);
+      if (!next.open || next.muted || !Number.isFinite(dur) || dur <= 0) break;
+      const remain = Math.min(4000, Math.max(0, Number(event.remainingMs || 0)));
+      clearFollowup(false);
+      if (remain > 40) { next.followupPhase = 'armed'; push('followup_guard', { delayMs: remain, seconds: dur }); }
+      else startFollowup(dur, event.now);
+      break;
+    }
+    case 'followup_guard_elapsed': {
+      const dur = Number(event.seconds || 0);
+      if (next.open && !next.muted && next.followupPhase === 'armed' && Number.isFinite(dur) && dur > 0) startFollowup(dur, event.now);
+      break;
+    }
+    case 'followup_clear':
+      clearFollowup(Boolean(event.stopIfActive));
+      break;
+    case 'hidden':
+      clearFollowup(false); stop(true, 'teardown');
+      break;
+    case 'close':
+      next.open = false; clearFollowup(false); stop(false, 'dispose_capture'); push('clear_playback');
+      break;
+    default:
+  }
+  return { next, effects };
 }

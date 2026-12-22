@@ -12,7 +12,9 @@ from pydantic import BaseModel, ConfigDict, Field
 from mpcore.fs import read_plist_dict, write_file_locked
 from mpcore.launchd import DEFAULT_DAEMON_DIR, LaunchdAdapter, ServiceSpec
 from mpcore.paths import default_state_dir_str
+from mpcore.plugin_manifest import iter_source_candidates
 from mpcore.process import ProcessResult, run_argv
+from mpcore.tmux import TmuxTarget, probe_server_pid
 
 from mphost.anchor_app import inspect_anchor_app, install_anchor_app, probe_full_disk_access
 from mphost.anchors import (
@@ -20,7 +22,6 @@ from mphost.anchors import (
     remove_retired_app,
     reset_full_disk_access,
     summarize_dependents,
-    tmux_server_pid,
     tmux_tree_owner,
 )
 from mphost.rcfiles import strip_marker_blocks
@@ -85,7 +86,8 @@ def run_phase(
             expand(host.tmux.plist_dir)
         )
         labels = [host.tmux.label, *host.tmux.retired_labels]
-        server = tmux_server_pid(host.tmux.tmux_bin, host.tmux.socket, runner)
+        server = probe_server_pid(TmuxTarget(socket=host.tmux.socket), tmux_bin=host.tmux.tmux_bin,
+                                  runner=None if runner is run_argv else runner).pid
         retired_pids = {label: agents.running_pid(label) for label in host.tmux.retired_labels}
         need_table = (
             server is not None
@@ -286,68 +288,18 @@ def _candidate_source_roots(
     env: dict[str, str] | None = None,
     home: Path | None = None,
 ) -> list[Path]:
-    source_env = os.environ if env is None else env
-    resolved_home = home if home is not None else Path(source_env.get("HOME") or Path.home())
-    roots: list[Path] = []
-    seen: set[Path] = set()
-
-    def _expand_home(raw: str) -> Path:
-        if raw.startswith("~/"):
-            return resolved_home / raw[2:]
-        return Path(raw)
-
-    def _add(p: Path) -> None:
-        try:
-            resolved = p.expanduser().resolve()
-        except OSError:
-            return
-        if resolved.is_dir() and resolved not in seen:
-            seen.add(resolved)
-            roots.append(resolved)
-
-    raw_env = (source_env.get("MACTRL_SOURCE_DIR") or "").strip()
-    if raw_env:
-        _add(_expand_home(raw_env))
-    if profile is not None:
-        raw_profile_src = getattr(profile, "source_dir", None)
-        if raw_profile_src and str(raw_profile_src).strip():
-            _add(_expand_home(str(raw_profile_src)))
-        raw_cache = getattr(profile, "cache_dir", None) or ""
-        if raw_cache:
-            cache_base = _expand_home(str(raw_cache))
-            for sub in ("plugins", "source"):
-                parent = cache_base / sub
-                if parent.is_dir():
-                    try:
-                        for entry in sorted(parent.iterdir(), key=lambda p: p.name, reverse=True):
-                            if entry.is_dir():
-                                _add(entry)
-                    except OSError:
-                        pass
-    from mpcore.paths import cache_dir as default_cache_dir
-
-    cache_candidates = [default_cache_dir(env=source_env, home=resolved_home)]
-    if home is not None:
-        home_cache = default_cache_dir(env={}, home=resolved_home)
-        if home_cache not in cache_candidates:
-            cache_candidates.append(home_cache)
-    for default_cache in cache_candidates:
-        for sub in ("plugins", "source"):
-            parent = default_cache / sub
-            if parent.is_dir():
-                try:
-                    for entry in sorted(parent.iterdir(), key=lambda p: p.name, reverse=True):
-                        if entry.is_dir():
-                            _add(entry)
-                except OSError:
-                    pass
-    try:
-        dev_root = Path(__file__).resolve().parents[4]
-        if (dev_root / "packages").is_dir():
-            _add(dev_root)
-    except IndexError:
-        pass
-    return roots
+    profile_source = getattr(profile, "source_dir", None) if profile is not None else None
+    raw_cache = getattr(profile, "cache_dir", None) if profile is not None else None
+    cache_dirs = (raw_cache,) if raw_cache else ()
+    return list(
+        iter_source_candidates(
+            env=env,
+            profile_source=profile_source,
+            cache_dirs=cache_dirs,
+            home=home,
+            include_default_cache=True,
+        )
+    )
 
 
 def _resolve_pkg_asset(

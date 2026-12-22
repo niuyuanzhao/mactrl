@@ -1,10 +1,9 @@
-"""Workspace terminal leases and pane-scoped selection ownership."""
+"""Workspace terminal leases."""
 
 from __future__ import annotations
 
 from collections.abc import Callable
 from functools import cached_property
-from threading import Lock
 from typing import Any, Literal
 
 from mpcore.lease import ExclusiveLease, LeaseGrant, LeaseState
@@ -15,7 +14,7 @@ TerminalChannel = Literal["main", "sys"]
 
 
 class TerminalService:
-    """Manage single-writer terminal leases and pane selection ownership."""
+    """Manage single-writer terminal leases."""
 
     def __init__(
         self,
@@ -30,8 +29,6 @@ class TerminalService:
         self._tmux_socket = config.tmux_socket
         self._tmux_client = tmux_client
         self._tmux_runner = tmux_runner
-        self._selection_lock = Lock()
-        self._selection_leases: dict[str, ExclusiveLease] = {}
 
     @cached_property
     def tmux_client(self) -> TmuxClient:
@@ -78,37 +75,3 @@ class TerminalService:
     def lease_snapshot(self, channel: TerminalChannel) -> LeaseState:
         """Return a consistent snapshot of the channel's holder and generation."""
         return self._lease(channel).snapshot()
-
-    def claim_selection(self, pane_id: str, owner_client: str) -> dict[str, str]:
-        """Claim pane-scoped selection ownership without affecting sibling panes."""
-        if not pane_id or "\x00" in pane_id:
-            raise ValueError("Pane ID must be nonempty and contain no NUL bytes.")
-        if not owner_client:
-            raise ValueError("Owner client must be nonempty.")
-        with self._selection_lock:
-            lease = self._selection_leases.get(pane_id)
-            if lease is None:
-                lease = self._selection_leases[pane_id] = ExclusiveLease()
-            lease.acquire(owner_client, passive=True)
-        return {"pane_id": pane_id, "owner_client": owner_client}
-
-    def release_selection(self, pane_id: str, owner_client: str) -> bool:
-        """Release selection ownership for this pane only when owned by owner_client."""
-        with self._selection_lock:
-            lease = self._selection_leases.get(pane_id)
-            if lease is None:
-                return False
-            holder = lease.snapshot().holder
-            if holder is None or not lease.release(owner_client, holder.generation):
-                return False
-            self._selection_leases.pop(pane_id, None)
-            return True
-
-    def selection_owner(self, pane_id: str) -> str | None:
-        """Return the current selection owner for pane_id, or None when unclaimed."""
-        with self._selection_lock:
-            lease = self._selection_leases.get(pane_id)
-            if lease is None:
-                return None
-            holder = lease.snapshot().holder
-            return holder.holder_id if holder is not None else None

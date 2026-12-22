@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -83,8 +84,12 @@ def _fake_runner(features: dict[str, Any], failed: dict[str, str] | None = None,
 
 
 def test_vendor_lock_and_licenses_intact() -> None:
-    lock = CF.verify_vendor_lock()
+    lock = json.loads((CF.VENDOR_DIR / "vendor.lock.json").read_text(encoding="utf-8"))
     assert set(lock) == {"acorn.mjs", "eslint-scope.mjs"}
+    for filename, meta in lock.items():
+        data = (CF.VENDOR_DIR / filename).read_bytes()
+        assert len(data) == meta["bytes"], filename
+        assert hashlib.sha256(data).hexdigest() == meta["sha256"], filename
     assert (CF.VENDOR_DIR / "acorn.LICENSE").is_file()
     assert (CF.VENDOR_DIR / "eslint-scope.LICENSE").is_file()
     src = CF.EXTRACTOR.read_text(encoding="utf-8")

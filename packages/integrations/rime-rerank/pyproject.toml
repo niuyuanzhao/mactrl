@@ -28,6 +28,7 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 rime_rerank = [
+    "mactrl-plugin.yaml",
     "rime_catalog/*.json",
     "rime_native_src/*",
     "rime_overlay/*.lua",

@@ -13,7 +13,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 import typer
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 
 from mpcore.fs import ensure_local, file_lock, write_file_locked
 from mpcore.paths import CACHE_DIR_ENV, CONFIG_DIR_ENV, STATE_DIR_ENV, profile_env_vars
@@ -167,32 +167,26 @@ def _fence_pattern(start_marker: str, end_marker: str) -> re.Pattern[str]:
     )
 
 
-def merge_fenced_block(
-    existing: str,
-    block: str,
-    *,
-    begin: str,
-    end: str,
-    legacy_fences: tuple[tuple[str, str], ...] = (),
+def merge_managed_block(
+    existing: str, block: str, *, begin: str, end: str,
+    legacy_patterns: Sequence[re.Pattern[str] | tuple[str, str]] = (), replace_if_prefix: str | None = None,
 ) -> str:
-    """Replace an existing managed block (or legacy fence) in place, preserving unrelated lines."""
-    current_pattern = _fence_pattern(begin, end)
-    legacy_patterns = [_fence_pattern(start_marker, end_marker) for start_marker, end_marker in legacy_fences]
-    if current_pattern.search(existing):
-        replaced = current_pattern.sub(lambda _: block, existing, count=1)
-        for pattern in legacy_patterns:
-            replaced = pattern.sub("", replaced)
-        return replaced if replaced.endswith("\n") else replaced + "\n"
-    for index, pattern in enumerate(legacy_patterns):
-        if pattern.search(existing):
-            replaced = pattern.sub(lambda _: block, existing, count=1)
-            for other in legacy_patterns:
-                replaced = other.sub("", replaced)
-            return replaced if replaced.endswith("\n") else replaced + "\n"
-    if not existing.strip():
+    """Replace an existing managed block (or first matching legacy pattern) in place, preserving unrelated lines."""
+    if not existing.strip() or (replace_if_prefix and existing.lstrip().startswith(replace_if_prefix)):
         return block
-    sep = "\n" if existing.endswith("\n") else "\n\n"
-    return f"{existing}{sep}{block}"
+    compiled_legacy = [p if isinstance(p, re.Pattern) else _fence_pattern(p[0], p[1]) for p in legacy_patterns]
+    for candidate in (_fence_pattern(begin, end), *compiled_legacy):
+        if candidate.search(existing):
+            replaced = candidate.sub(lambda _: block, existing, count=1)
+            for pattern in compiled_legacy:
+                replaced = pattern.sub("", replaced)
+            return replaced if replaced.endswith("\n") else replaced + "\n"
+    return f"{existing}{'\n' if existing.endswith('\n') else '\n\n'}{block}"
+
+
+def merge_fenced_block(existing: str, block: str, *, begin: str, end: str, legacy_fences: tuple[tuple[str, str], ...] = ()) -> str:
+    """Replace an existing managed block (or legacy fence) in place, preserving unrelated lines."""
+    return merge_managed_block(existing, block, begin=begin, end=end, legacy_patterns=legacy_fences)
 
 
 def render_settings(declaration: ShellDeclaration, plugins_dir: Path) -> str:
@@ -343,42 +337,21 @@ def _installed_plugins(directory: Path) -> set[str]:
 
 def run_plugins_phase(profile: Any, *, dry_run: bool, runner: Runner | None = None) -> PhaseResult:
     """Clone missing plugins, pull existing ones (declared order), and prune undeclared dirs."""
+    from mpcli.plugins import CheckoutTarget, converge_git_checkouts
+
     ctx = machine_context(profile, runner=runner, dry_run=dry_run)
     try:
         declaration = load_shell(ctx)
     except (MachineConfigError, ManifestError, ValueError) as exc:
         return PhaseResult(name="zsh-plugins", status="failed", message=str(exc), exit_code=1)
     base = plugin_root(ctx)
-    actions: list[str] = []
-    failures: list[str] = []
-    if not dry_run:
-        base.mkdir(parents=True, exist_ok=True)
-    for plugin in declaration.plugins:
-        target = base / plugin.name
-        if not target.is_symlink() and target.is_dir():
-            argv = ["git", "-C", str(target), "pull", "--quiet"]
-            actions.append(f"update {plugin.name}")
-        else:
-            argv = ["git", "clone", "--depth", "1", f"https://github.com/{plugin.repo}", str(target), "--quiet"]
-            actions.append(f"clone {plugin.repo}")
-        if dry_run:
-            continue
-        result = ctx.runner(argv, capture=True, timeout=300)
-        if not succeeded(result):
-            failures.append(f"{plugin.name}: {describe_failure(result)}")
-    declared = {plugin.name for plugin in declaration.plugins}
-    for name in sorted(_installed_plugins(base) - declared):
-        actions.append(f"remove undeclared plugin {name}")
-        if not dry_run:
-            target = base / name
-            if target.is_symlink():
-                target.unlink(missing_ok=True)
-            else:
-                shutil.rmtree(target)
-    if failures:
-        return PhaseResult(name="zsh-plugins", status="failed", message="; ".join(failures),
-                           actions=tuple(actions), exit_code=1)
-    return PhaseResult(name="zsh-plugins", status="changed" if actions else "ok", actions=tuple(actions))
+    targets = [CheckoutTarget(p.name, f"https://github.com/{p.repo}", base / p.name, label=p.repo) for p in declaration.plugins]
+    declared = {p.name for p in declaration.plugins}
+    prunes = [(base / name, f"remove undeclared plugin {name}") for name in sorted(_installed_plugins(base) - declared)]
+    outcome = converge_git_checkouts(targets, root=base, dry_run=dry_run, runner=ctx.runner, prune_candidates=prunes)
+    if outcome.failures:
+        return PhaseResult(name="zsh-plugins", status="failed", message="; ".join(outcome.failures), actions=outcome.actions, exit_code=1)
+    return PhaseResult(name="zsh-plugins", status="changed" if outcome.actions else "ok", actions=outcome.actions)
 
 
 def plugin_inventory(ctx: MachineContext) -> tuple[set[str], set[str]]:

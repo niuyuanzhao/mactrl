@@ -16,33 +16,20 @@ from typing import Any
 
 from lxml import etree
 
-from mpcore.fs import strip_quarantine, write_file_locked
-from mpcore.paths import stable_python
-from mpcore.plugin_manifest import build_wrapper_manifest
+from mpcore.fs import remove_path_safe, strip_quarantine, write_file_locked
+from mpcore.paths import brew_prefix, stable_python
+from mpcore.plugin_manifest import load_packaged_plugin_yaml, project_wrapper_manifest
 from mpcore.process import ProcessResult, run_argv
 from mpcore.resource import ResourceSpec, SnapshotLoader
+
+from . import _paths
 
 EXTENSION_ASSETS = ("fast_pdf_export.inx", "fast_pdf_export.py")
 CONFIG_NAME = "fast_pdf_export.json"
 INX_NAMESPACE = "http://www.inkscape.org/namespace/inkscape/extension"
 PROBE_SECONDS = 6.0
-_QUARANTINE_ATTR = "com.apple.quarantine"
-_XATTR = "/usr/bin/xattr"
 _CODECS = {".yaml": "yaml", ".yml": "yaml", ".json": "json", ".toml": "toml"}
 _Runner = Callable[..., ProcessResult]
-
-
-from ._paths import _standalone_import_roots_for
-
-
-def _standalone_import_roots() -> list[str]:
-    return _standalone_import_roots_for(__file__)
-
-
-def _strip_quarantine(path: Path, *, runner: _Runner = run_argv) -> bool:
-    """Remove `com.apple.quarantine` recursively only when present; True when clean or stripped."""
-    ok, _ = strip_quarantine(path, runner=runner)
-    return ok
 
 
 @dataclass
@@ -94,15 +81,6 @@ def latest_cask_version_dir(caskroom: Path) -> Path | None:
     return versions[-1] if versions else None
 
 
-def _remove_path_safe(path: Path) -> None:
-    if path.is_symlink():
-        path.unlink()
-    elif path.is_dir():
-        shutil.rmtree(path)
-    elif path.exists():
-        path.unlink()
-
-
 def repair_lockout(app: Path, cask_dir: Path, cli: str, *, runner: _Runner = run_argv) -> list[str]:
     """Recover from a Gatekeeper lockout of the old path and inode.
 
@@ -115,12 +93,12 @@ def repair_lockout(app: Path, cask_dir: Path, cli: str, *, runner: _Runner = run
     staging = clean.with_name(clean.name + ".tmp")
     retired = clean.with_name(clean.name + ".old")
     source = app.resolve() if app.is_symlink() else app
-    _strip_quarantine(source, runner=runner)
+    strip_quarantine(source, runner=runner)
     for leftover in (staging, retired):
-        _remove_path_safe(leftover)
+        remove_path_safe(leftover)
     copied = runner(["/bin/cp", "-R", "-p", str(source), str(staging)], timeout=1800)
     if copied.timed_out or copied.returncode != 0:
-        _remove_path_safe(staging)
+        remove_path_safe(staging)
         raise RuntimeError(f"Copying {source} failed; nothing was changed.")
     if clean.exists() or clean.is_symlink():
         os.rename(clean, retired)
@@ -131,9 +109,9 @@ def repair_lockout(app: Path, cask_dir: Path, cli: str, *, runner: _Runner = run
         script = f'#!/bin/bash\nexec "{clean}/Contents/MacOS/inkscape" "$@"\n'.encode()
         write_file_locked(wrapper, script, file_mode=0o755, already_locked=True)
         notes.append(f"repointed {wrapper}")
-    _remove_path_safe(app)
+    remove_path_safe(app)
     os.symlink(clean, app)
-    _remove_path_safe(retired)
+    remove_path_safe(retired)
     notes.append(f"{app} now links to a clean copy at {clean}")
     if probe(cli, runner) != "ok":
         notes.append("Inkscape still does not respond; open it once from the Finder.")
@@ -174,7 +152,7 @@ def extension_files(*, managed_python: Path, platform_python: Path, app: Path, l
     # Folding runs first in the managed Python (it has inkex's dependencies, so redundant-clip
     # removal works there, as before) with the platform packages on PYTHONPATH.
     config = {"managed_python": str(managed_python), "platform_python": str(platform_python),
-              "fold_pythonpath": _standalone_import_roots(), "inkex_path": str(bundle_extensions_dir(app)),
+              "fold_pythonpath": _paths._standalone_import_roots_for(__file__), "inkex_path": str(bundle_extensions_dir(app)),
               "library_path": library_path}
     files[CONFIG_NAME] = (json.dumps(config, indent=2) + "\n").encode()
     return files
@@ -225,72 +203,44 @@ def sync_inkscape(
     return report
 
 
-_MANIFEST_COMMANDS: tuple[dict[str, Any], ...] = (
-    {
-        "name": "inkscape",
-        "entrypoint": "macos_pdf_tools.inkscape_install:main",
-        "usage": (
-            "inkscape-fast-pdf [--wrapper-manifest | sync [--config PATH] [--app PATH] "
-            "[--extensions-dir DIR] [--managed-python PATH] [--platform-python PATH] "
-            "[--library-path PATH] [--cli PATH] [--caskroom DIR] [--extension-id ID] "
-            "[--dry-run] [--json]]"
-        ),
-    },
-)
-
-_MANIFEST_REQUIRES: dict[str, list[str]] = {
-    "brew_formulae": ["cairo"],
-    "brew_casks": ["inkscape"],
-    "python": ["macos-pdf-tools>=0.1.0", "cairosvg", "lxml", "cssselect"],
-    "python_checks": ["import lxml, cssselect"],
-}
-
-_MANIFEST_PHASES: tuple[dict[str, Any], ...] = (
-    {
-        "name": "inkscape",
-        "entrypoint": "macos_pdf_tools.inkscape_install:sync_inkscape",
-        "kind": "step",
-        "title": "Inkscape Fast-PDF extension",
-        "description": "Inkscape Fast-PDF extension and bundle health",
-        "argv": ["inkscape-fast-pdf", "sync"],
-        "when_installed": "inkscape-fast-pdf",
-        "after": "fonts",
-        "before": "zsh-plugins",
-        "dry_run_args": ["--dry-run"],
-        "json_args": ["--json"],
-    },
-)
-
-_MANIFEST_WRAPPER_COMMANDS: dict[str, dict[str, Any]] = {
-    "inkscape": {
-        "argv": ["inkscape-fast-pdf", "sync"],
-        "when_installed": "inkscape-fast-pdf",
-        "description": "Install/verify Inkscape Fast-PDF extension",
-    }
-}
-
-_MANIFEST_SPEC: dict[str, Any] = {
+_WRAPPER_MANIFEST_EXTRAS: dict[str, Any] = {
     "name": "inkscape-fast-pdf",
     "package": "macos_pdf_tools.inkscape_install",
     "description": "Fast PDF (cairosvg) Inkscape output extension installer, SVG path folder, and lockout repair.",
-    "binary": "inkscape-fast-pdf",
-    "module": "macos_pdf_tools.inkscape_install",
-    "cli_commands": _MANIFEST_COMMANDS,
-    "phases": _MANIFEST_PHASES,
-    "wrapper_commands": _MANIFEST_WRAPPER_COMMANDS,
-    "requires": _MANIFEST_REQUIRES,
+    "cli_commands": {
+        "inkscape": {
+            "usage": (
+                "inkscape-fast-pdf [--wrapper-manifest | sync [--config PATH] [--app PATH] "
+                "[--extensions-dir DIR] [--managed-python PATH] [--platform-python PATH] "
+                "[--library-path PATH] [--cli PATH] [--caskroom DIR] [--extension-id ID] "
+                "[--dry-run] [--json]]"
+            ),
+        },
+    },
+    "phases": {
+        "inkscape": {
+            "argv": ["inkscape-fast-pdf", "sync"],
+            "after": "fonts",
+            "before": "zsh-plugins",
+        },
+    },
+    "commands": {
+        "inkscape": {"argv": ["inkscape-fast-pdf", "sync"]},
+    },
+    "requires": {
+        "brew_formulae": ["cairo"],
+        "python": ["macos-pdf-tools>=0.1.0", "cairosvg", "lxml", "cssselect"],
+    },
 }
 
 
 def wrapper_manifest() -> dict[str, Any]:
-    """Return Inkscape Fast-PDF's declarative standalone wrapper manifest (pure data, no I/O)."""
-    return build_wrapper_manifest(**_MANIFEST_SPEC)
-
-
-def _default_brew_prefix() -> Path:
-    if Path("/opt/homebrew").is_dir():
-        return Path("/opt/homebrew")
-    return Path("/usr/local")
+    """Return Inkscape Fast-PDF's declarative standalone wrapper manifest projected from packaged v2 YAML."""
+    return project_wrapper_manifest(
+        load_packaged_plugin_yaml("macos_pdf_tools"),
+        view="inkscape",
+        extras=_WRAPPER_MANIFEST_EXTRAS,
+    )
 
 
 def _load_config(path: Path) -> dict[str, Any]:
@@ -363,7 +313,7 @@ def main(argv: Sequence[str] | None = None, *, runner: _Runner = run_argv) -> in
             print(f"ERROR: {exc}", file=sys.stderr, flush=True)
             return 1
         home = Path.home()
-        prefix = _default_brew_prefix()
+        prefix = brew_prefix()
         app = args.app or Path(cfg.get("app", "/Applications/Inkscape.app")).expanduser()
         ext_dir = (args.extensions_dir
                    or (Path(cfg["extensions_dir"]).expanduser() if "extensions_dir" in cfg

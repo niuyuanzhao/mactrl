@@ -18,6 +18,7 @@ method in time order, so its de-duplication and heartbeat rules apply exactly as
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_left
 from collections.abc import Iterator, Sequence
 from contextlib import closing
 import importlib
@@ -41,7 +42,6 @@ _LOG_BUFFER_LIMIT = 1000
 
 CCU_RANGES = {"1h": 3600, "6h": 6 * 3600, "24h": 86400, "7d": 7 * 86400, "30d": 30 * 86400}
 _CCU_RETENTION_S = 90 * 86400
-_CCU_MIN_GAP_S = 30
 _CCU_HEARTBEAT_S = 900
 _CCU_DDL = (
     "CREATE TABLE IF NOT EXISTS colab_ccu (id INTEGER PRIMARY KEY, account TEXT NOT NULL, t INTEGER NOT NULL, "
@@ -110,8 +110,6 @@ class CcuStore:
                     ts = lt + 1
                 elif not changed and dt < _CCU_HEARTBEAT_S:
                     return False
-                elif changed and abs(b - lb) < 0.01 and r == lr and n == ln and dt < _CCU_MIN_GAP_S:
-                    return False
             conn.execute(
                 "INSERT INTO colab_ccu(account, t, bal, rate, cnt) VALUES (?, ?, ?, ?, ?)",
                 (account, ts, b, r, n),
@@ -138,16 +136,13 @@ class CcuStore:
             return [tuple(r) for r in anchor] + [tuple(r) for r in rows]
 
         rows_30d = self._db.read(read)
+        timestamps = [row[0] for row in rows_30d]
 
         def window(seconds: int) -> list[tuple[Any, ...]]:
-            cut = now - seconds
-            before, inside = None, []
-            for row in rows_30d:
-                if row[0] < cut:
-                    before = row
-                else:
-                    inside.append(row)
-            return [before, *inside] if before and inside else inside
+            idx = bisect_left(timestamps, now - seconds)
+            if idx >= len(rows_30d):
+                return []
+            return rows_30d[idx - 1 :] if idx > 0 else rows_30d[idx:]
 
         spent = {
             k: (_ccu_spent(rows) if (rows := window(CCU_RANGES[k])) else None)

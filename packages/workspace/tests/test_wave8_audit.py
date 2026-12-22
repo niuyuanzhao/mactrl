@@ -59,8 +59,8 @@ def test_without_use_tmux_every_tmux_route_is_inert_and_never_touches_a_socket(t
     assert ops.reset_systerm() == {"ok": True} and terminal.resets == ["sys"]
     assert ops.select_window(1)[1]["ok"] is False
     assert ops.open_menu()[1]["ok"] is False
-    assert ops.start_session("proj")[1]["ok"] is False
-    assert ops.reattach_session("proj", _SID)[1]["ok"] is False
+    assert ops.open_session("proj")[1]["ok"] is False
+    assert ops.open_session("proj", _SID, resume=True)[1]["ok"] is False
     assert ops.refit_clients() == (200, {"ok": True, "repainted": False, "why": "没有 tmux 客户端"})
     assert ops.list_windows()[1]["ok"] is False
     assert ops.tmux_paste(os.getpid(), "text") is False

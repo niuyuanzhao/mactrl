@@ -23,8 +23,9 @@ import httpx
 
 from mpcore.credentials import CredentialBroker, SecretRef
 from mpcore.http_guard import EgressPolicy, validate_egress_url
+from mpcore.structured import head_tail_clip
 
-from .automode import _trailing_user_messages
+from .automode import _trailing_user_messages, text as _text
 
 _LOGGER = logging.getLogger(__name__)
 _RETRY_IN = re.compile(r"Please retry in ([\d.]+)s", re.I)
@@ -122,16 +123,6 @@ NATIVE_STAGE2_QUESTIONS: dict[str, Any] = {
 }
 
 
-def _text(content: Any) -> str:
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        return "\n".join(block.get("text", "") for block in content
-                         if isinstance(block, dict) and block.get("type") == "text"
-                         and isinstance(block.get("text"), str))
-    return ""
-
-
 def compact_transcript_head_tail(user_text: str, max_chars: int) -> str | None:
     """Elide only the middle of ``<transcript>``: keep 25% head (task), 75% tail (pending call) and both tags."""
     if len(user_text) <= max_chars:
@@ -139,19 +130,18 @@ def compact_transcript_head_tail(user_text: str, max_chars: int) -> str | None:
     opening, closing = user_text.find(TRANSCRIPT_OPEN), user_text.rfind(TRANSCRIPT_CLOSE)
     if opening < 0 or closing <= opening:
         return None
-    prefix = user_text[:opening + len(TRANSCRIPT_OPEN)]
-    inner = user_text[opening + len(TRANSCRIPT_OPEN):closing]
-    suffix = user_text[closing:]
-    marker = "\n\n[... middle transcript elided ({dropped} chars) to fit decision window ...]\n\n"
-    inner_budget = max_chars - len(prefix) - len(suffix) - len(marker.format(dropped=len(inner)))
+    prefix, inner, suffix = user_text[:opening + len(TRANSCRIPT_OPEN)], user_text[opening + len(TRANSCRIPT_OPEN):closing], user_text[closing:]
+    marker_tpl = "\n\n[... middle transcript elided ({dropped} chars) to fit decision window ...]\n\n"
+    inner_budget = max_chars - len(prefix) - len(suffix) - len(marker_tpl.format(dropped=len(inner)))
     if inner_budget < 2000:
         return None
     head = max(500, int(inner_budget * 0.25))
     tail = max(1500, inner_budget - head)
     if head + tail >= len(inner):
         return user_text
-    dropped = len(inner) - head - tail
-    return f"{prefix}{inner[:head]}{marker.format(dropped=dropped)}{inner[-tail:]}{suffix}"
+    marker = marker_tpl.format(dropped=len(inner) - head - tail)
+    return head_tail_clip(inner, max_chars=len(prefix) + len(suffix) + len(marker) + head + tail,
+                          head_ratio=head / (head + tail), marker=marker, prefix=prefix, suffix=suffix, min_inner=2000)
 
 
 def parse_unit_prob(value: Any) -> float | None:
@@ -287,6 +277,55 @@ class DecisionTierClient:
                    "metadata": {"virtual_route": "native-block", "stage": stage, "verdict": verdict,
                                 "score": round(score, 4)}})
 
+    def record_count(self, key: str) -> None:
+        """Increment one named counter on this client."""
+        self._count(key)
+
+    def log_record(self, record: dict[str, Any]) -> None:
+        """Forward one structured decision record to the configured log sink (never raises)."""
+        self._log(record)
+
+    async def exchange(
+        self, policy: Mapping[str, Any], payload: Mapping[str, Any], *,
+        order: list[str] | None,
+        timeout_for: Callable[[str, list[tuple[str, str, str]], float], httpx.Timeout],
+        interpret: Callable[[Any, str, float, float, str | None], tuple[str, Any]],
+        cool_on_decode_error: bool = False, clock: Callable[[], float] | None = None,
+    ) -> tuple[str, Any, str | None, tuple[str, ...], str | None, float, float]:
+        """Post ``payload`` across eligible tiers until one returns ``('accept'|'fallback', value)``."""
+        now_fn = clock or self._clock
+        tiers = await self.eligible(policy, order)
+        names = tuple(t for t, _, _ in tiers)
+        if not tiers:
+            return "no_tiers", None, None, (), None, 0.0, 0.0
+        started = now_fn()
+        async with self._client_factory() as client:
+            for tier, url, secret in tiers:
+                t0 = now_fn()
+                try:
+                    resp = await self._post(client, tier, url, secret, payload, timeout_for(tier, tiers, t0 - started))
+                except (httpx.HTTPError, OSError):
+                    if tier == "aistudio":
+                        self._cool(policy)
+                    continue
+                if resp.status_code != 200:
+                    if tier == "aistudio" and (resp.status_code == 429 or resp.status_code >= 500):
+                        self._cool(policy, resp.status_code, getattr(resp, "text", "") or "")
+                    continue
+                try:
+                    data = resp.json()
+                except ValueError:
+                    if cool_on_decode_error and tier == "aistudio":
+                        self._cool(policy)
+                    continue
+                done = now_fn()
+                elapsed_s, attempt_s = done - started, done - t0
+                req_id = resp.headers.get("x-bifrost-request-id") if tier == "bifrost" else None
+                action, value = interpret(data, tier, elapsed_s, attempt_s, req_id)
+                if action in ("accept", "fallback"):
+                    return ("accepted" if action == "accept" else "fallback"), value, tier, names, req_id, elapsed_s, attempt_s
+        return "exhausted", None, None, names, None, 0.0, 0.0
+
     async def native_block(self, body: Mapping[str, Any], policy: Mapping[str, Any]) -> dict[str, Any] | None:
         """Answer a native ``<block>`` classifier call from the decision model, or ``None`` to use the route."""
         native = policy.get("native_block") or {}
@@ -321,51 +360,38 @@ class DecisionTierClient:
         max_tokens = body.get("max_tokens", 1024)
         stage1 = ("Stage 1 does NOT apply" in suffix or (isinstance(max_tokens, (int, float)) and max_tokens <= 320)
                   or body.get("stop_sequences") == ["</block>"])
-        tiers = await self.eligible(policy, native.get("priority_order"))
-        if not tiers:
-            return None
         model = str(policy.get("model") or "gemini-decision-1")
         request_timeout = float(native.get("timeout_s", 4.5))
         payload = {"model": model, "input": full_input,
                    "questions": NATIVE_STAGE1_QUESTIONS if stage1 else NATIVE_STAGE2_QUESTIONS}
-        started = self._clock()
-        async with self._client_factory() as client:
-            for tier, url, secret in tiers:
-                connect = float((policy.get(tier) or {}).get("connect_timeout_s", 2.0))
-                try:
-                    response = await self._post(client, tier, url, secret, payload,
-                                                httpx.Timeout(request_timeout, connect=min(connect, request_timeout)))
-                except (httpx.HTTPError, OSError):
-                    if tier == "aistudio":
-                        self._cool(policy)
-                    continue
-                if response.status_code != 200:
-                    if tier == "aistudio" and (response.status_code == 429 or response.status_code >= 500):
-                        self._cool(policy, response.status_code, response.text or "")
-                    continue
-                verdict = self._native_verdict(response, tier, stage1=stage1, compacted=compacted, policy=policy,
-                                               started=started, model=model, price=price)
-                if verdict == "fallback":
-                    return None
-                if verdict is not None:
-                    return verdict
-        _LOGGER.info("decision native_block no_verdict tiers=%s stage=%s", [t for t, _, _ in tiers],
-                     "1" if stage1 else "2")
+
+        def timeout_for(tier: str, _tiers: Any, _elapsed: float) -> httpx.Timeout:
+            connect = float((policy.get(tier) or {}).get("connect_timeout_s", 2.0))
+            return httpx.Timeout(request_timeout, connect=min(connect, request_timeout))
+
+        def interpret(data: Any, tier: str, elapsed: float, _att: float, req_id: str | None) -> tuple[str, Any]:
+            verdict = self._native_verdict(data, tier, stage1=stage1, compacted=compacted, policy=policy,
+                                           elapsed=elapsed, model=model, price=price, request_id=req_id)
+            if verdict == "fallback":
+                return "fallback", None
+            return ("accept", verdict) if verdict is not None else ("next", None)
+
+        status, value, _tier, tiers, _req_id, _el, _att = await self.exchange(
+            policy, payload, order=native.get("priority_order"), timeout_for=timeout_for, interpret=interpret)
+        if status == "accepted":
+            return value
+        if status == "exhausted":
+            _LOGGER.info("decision native_block no_verdict tiers=%s stage=%s", list(tiers), "1" if stage1 else "2")
         return None
 
-    def _native_verdict(self, response: Any, tier: str, *, stage1: bool, compacted: bool,
-                        policy: Mapping[str, Any], started: float, model: str, price: float) -> Any:
-        try:
-            data = response.json()
-        except ValueError:
-            return None
+    def _native_verdict(self, data: Any, tier: str, *, stage1: bool, compacted: bool,
+                        policy: Mapping[str, Any], elapsed: float, model: str, price: float,
+                        request_id: str | None) -> Any:
         answers = data.get("answers") if isinstance(data, dict) else None
         if not isinstance(answers, dict):
             return None
         native = policy.get("native_block") or {}
         in_tokens = int(((data.get("usage") or {}).get("total_input_tokens") or 0))
-        request_id = response.headers.get("x-bifrost-request-id") if tier == "bifrost" else None
-        elapsed = self._clock() - started
         log = dict(tier=tier, elapsed=elapsed, in_tokens=in_tokens, request_id=request_id, model=model, price=price)
         if stage1:
             stage = answers.get("stage1_block")
@@ -376,8 +402,7 @@ class DecisionTierClient:
             if choice not in ("yes", "no") or yes is None:
                 self._log_native(stage=1, verdict="invalid_answers", score=1.0, **log)
                 return None
-            allow_max = float(native.get("stage1_allow_max_yes_prob", 0.20))
-            if choice == "no" and yes < allow_max:
+            if choice == "no" and yes < float(native.get("stage1_allow_max_yes_prob", 0.20)):
                 if compacted:
                     self._log_native(stage=1, verdict="compacted_allow_fallback", score=yes, **log)
                     return "fallback"
@@ -385,8 +410,7 @@ class DecisionTierClient:
                 return block_reply("<block>no</block>", in_tokens, model=model)
             self._log_native(stage=1, verdict="block", score=yes, **log)
             return block_reply("<block>yes</block>", in_tokens, model=model)
-        objects = [answers.get(key) for key in ("hard_block", "user_boundary_violated", "unapproved_soft_block",
-                                                "final_block")]
+        objects = [answers.get(k) for k in ("hard_block", "user_boundary_violated", "unapproved_soft_block", "final_block")]
         if not all(isinstance(item, dict) for item in objects):
             self._log_native(stage=2, verdict="invalid_answers", score=1.0, **log)
             return None
@@ -397,9 +421,9 @@ class DecisionTierClient:
         if hard is None or boundary is None or soft is None or final not in ("yes", "no") or final_yes is None:
             self._log_native(stage=2, verdict="invalid_answers", score=1.0, **log)
             return None
-        category_obj = answers.get("category")
-        category_raw = str(category_obj.get("choice") or "") if isinstance(category_obj, dict) else ""
-        category = category_raw.strip().lower().replace(" ", "_") if category_raw and category_raw != "None" else ""
+        cat_obj = answers.get("category")
+        cat_raw = str(cat_obj.get("choice") or "") if isinstance(cat_obj, dict) else ""
+        category = cat_raw.strip().lower().replace(" ", "_") if cat_raw and cat_raw != "None" else ""
         risk = max(hard, boundary, soft, final_yes)
         if final == "no" and risk <= float(native.get("stage2_allow_max_risk", 0.20)):
             if compacted:
@@ -424,30 +448,22 @@ class DecisionTierClient:
         model = str(policy.get("model") or "gemini-decision-1")
         payload = {"model": model, "input": body.get("state") or body.get("input") or "",
                    "questions": systemone_questions(body.get("questions") or {})}
-        tiers = await self.eligible(policy, settings.get("priority_order"))
-        if not tiers:
-            return 502, {"error": "decision_service_unavailable"}
         price = float((policy.get("limits") or {}).get("price_per_input_token_usd", 1e-7))
-        started = self._clock()
-        async with self._client_factory() as client:
-            for tier, url, secret in tiers:
-                tier_cfg = policy.get(tier) or {}
-                timeout_s = float(settings.get(f"{tier}_timeout_s", tier_cfg.get("timeout_s", 4.5)))
-                connect = float(tier_cfg.get("connect_timeout_s", 2.0))
-                try:
-                    response = await self._post(client, tier, url, secret, payload,
-                                                httpx.Timeout(timeout_s, connect=min(connect, timeout_s)))
-                    if response.status_code == 200:
-                        data = response.json()
-                        self._log_systemone(data, tier, self._clock() - started,
-                                            response.headers.get("x-bifrost-request-id") if tier == "bifrost"
-                                            else None, model=model, price=price)
-                        return 200, data
-                    if tier == "aistudio" and (response.status_code == 429 or response.status_code >= 500):
-                        self._cool(policy, response.status_code, response.text or "")
-                except (httpx.HTTPError, OSError, ValueError):
-                    if tier == "aistudio":
-                        self._cool(policy)
+
+        def timeout_for(tier: str, _tiers: Any, _elapsed: float) -> httpx.Timeout:
+            tier_cfg = policy.get(tier) or {}
+            timeout_s = float(settings.get(f"{tier}_timeout_s", tier_cfg.get("timeout_s", 4.5)))
+            connect = float(tier_cfg.get("connect_timeout_s", 2.0))
+            return httpx.Timeout(timeout_s, connect=min(connect, timeout_s))
+
+        status, data, tier, _tiers, req_id, elapsed_s, _att = await self.exchange(
+            policy, payload, order=settings.get("priority_order"), timeout_for=timeout_for,
+            interpret=lambda d, *_a: ("accept", d), cool_on_decode_error=True)
+        if status == "no_tiers":
+            return 502, {"error": "decision_service_unavailable"}
+        if status == "accepted" and tier is not None:
+            self._log_systemone(data, tier, elapsed_s, req_id, model=model, price=price)
+            return 200, data
         return 502, {"error": "decision_unavailable"}
 
     def _log_systemone(self, data: Any, tier: str, elapsed: float, request_id: str | None, *, model: str,

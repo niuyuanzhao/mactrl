@@ -103,26 +103,15 @@ def save_managed_services(profile: Any, managed: dict[str, list[str]]) -> None:
 
 def _retired_map_for(profile: Any, desired: list[Any]) -> dict[str, list[str]]:
     mapping = getattr(profile, "service_retired_labels", None) or {}
-    if not mapping:
-        return {}
-    out: dict[str, list[str]] = {}
-    for item in desired:
-        retired = [str(lbl).strip() for lbl in mapping.get(item.id, ()) if str(lbl).strip()]
-        if retired:
-            out[item.id] = retired
-    return out
+    return {
+        item.id: retired
+        for item in desired
+        if (retired := [str(lbl).strip() for lbl in mapping.get(item.id, ()) if str(lbl).strip()])
+    }
 
 
 def _retired_labels_for(profile: Any, desired: list[Any]) -> list[str]:
-    retired_map = _retired_map_for(profile, desired)
-    labels: list[str] = []
-    seen: set[str] = set()
-    for retired_list in retired_map.values():
-        for retired in retired_list:
-            if retired not in seen:
-                seen.add(retired)
-                labels.append(retired)
-    return labels
+    return list(dict.fromkeys(lbl for labels in _retired_map_for(profile, desired).values() for lbl in labels))
 
 
 def _split_deferred_replacements(
@@ -170,6 +159,38 @@ def _present_system_retired_labels(adapter: Any, labels: list[str]) -> tuple[Pat
     return plist_dir, present
 
 
+def _reconcile_gui_group(
+    profile: Any, adapter: Any, desired: list[Any], reconciler: Reconciler, *,
+    require_paths: dict[str, tuple[str, ...]], allow_prune: bool, dry_run: bool, plan_before_apply: bool = False,
+) -> tuple[list[Any], list[Any], list[str], list[str], list[str], list[str], list[dict[str, str]], bool, str]:
+    ready: list[Any] = []
+    readiness: list[str] = []
+    for item in desired:
+        problem = _watch_path_readiness_problem(item.desired_state, require_paths) if isinstance(item.desired_state, ServiceSpec) else None
+        (readiness if problem is not None else ready).append(problem if problem is not None else item)
+    retired_map = _retired_map_for(profile, ready)
+    retired_labels = list(dict.fromkeys(lbl for vals in retired_map.values() for lbl in vals))
+    adapter_name = getattr(adapter, "name", "launchd")
+    if dry_run:
+        retired = retire_legacy_services(adapter, retired_labels, dry_run=True) if retired_labels else []
+        acts = [{"id": a.id, "op": a.op} for a in reconciler.plan(adapter, ready, allow_prune=allow_prune).actions if a.op != "noop"]
+        return ready, ready, retired, readiness, [], [], acts, True, adapter_name
+    plan = reconciler.plan(adapter, ready, allow_prune=allow_prune) if plan_before_apply else None
+    retired = retire_legacy_services(adapter, retired_labels, dry_run=False) if retired_labels else []
+    eligible, defer_errs = _split_deferred_replacements(adapter, ready, retired_map) if retired_labels else (list(ready), [])
+    applied: list[dict[str, str]] = []
+    rep_errs: list[str] = []
+    verified = True
+    if eligible and (plan is None or plan.has_changes):
+        _ensure_watch_path_dirs([i.desired_state for i in eligible if isinstance(i.desired_state, ServiceSpec)])
+        report = reconciler.apply(adapter, eligible, allow_prune=allow_prune)
+        adapter_name, verified = report.adapter_name, report.verified
+        applied = [{"id": act.id, "op": act.op} for act in report.applied]
+        if not report.verified:
+            rep_errs = list(report.errors)
+    return ready, eligible, retired, readiness, defer_errs, rep_errs, applied, verified, adapter_name
+
+
 def _apply_pairs(profile: Any, pairs: list[Any], reconciler: Reconciler, allow_prune: bool) -> _Result:
     from mpcli.manifest import service_require_paths
 
@@ -178,60 +199,27 @@ def _apply_pairs(profile: Any, pairs: list[Any], reconciler: Reconciler, allow_p
     for adapter, desired in pairs:
         raw_domain = str(getattr(adapter, "domain", ""))
         if raw_domain == "system":
-            # System daemons are check-only: changes go to the operator's privileged runbook.
-            results.append(_system_runbook(
-                profile,
-                reconciler.plan(adapter, desired, allow_prune=allow_prune),
-                desired,
-                adapter=adapter,
-            ))
+            results.append(_system_runbook(profile, reconciler.plan(adapter, desired, allow_prune=allow_prune), desired, adapter=adapter))
             continue
-        retired_applied: list[dict[str, str]] = []
-        ready_desired: list[Any] = []
-        defer_errors: list[str] = []
         if raw_domain.startswith("gui"):
-            for item in desired:
-                if isinstance(item.desired_state, ServiceSpec):
-                    problem = _watch_path_readiness_problem(item.desired_state, require_paths)
-                    if problem is not None:
-                        defer_errors.append(problem)
-                        continue
-                ready_desired.append(item)
+            _, _, retired, readiness, defer_errs, rep_errs, applied, ok, name = _reconcile_gui_group(
+                profile, adapter, desired, reconciler, require_paths=require_paths, allow_prune=allow_prune, dry_run=False,
+            )
+            verified = ok and not readiness and not defer_errs
+            entry = {"adapter_name": name, "verified": verified, "errors": [*readiness, *defer_errs, *rep_errs],
+                     "applied": [{"id": lbl, "op": "retire"} for lbl in retired] + applied}
+        elif desired:
+            report = reconciler.apply(adapter, desired, allow_prune=allow_prune)
+            verified = report.verified
+            entry = {"adapter_name": report.adapter_name, "verified": verified, "errors": list(report.errors),
+                     "applied": [{"id": a.id, "op": a.op} for a in report.applied]}
         else:
-            ready_desired = list(desired)
-        eligible = list(ready_desired)
-        if raw_domain.startswith("gui"):
-            retired_map = _retired_map_for(profile, ready_desired)
-            retired_labels = _retired_labels_for(profile, ready_desired)
-            if retired_labels:
-                acted = retire_legacy_services(adapter, retired_labels, dry_run=False)
-                retired_applied = [{"id": label, "op": "retire"} for label in acted]
-                eligible, retired_defer_errors = _split_deferred_replacements(adapter, ready_desired, retired_map)
-                defer_errors.extend(retired_defer_errors)
-        if eligible:
-            if raw_domain.startswith("gui"):
-                _ensure_watch_path_dirs(
-                    [item.desired_state for item in eligible if isinstance(item.desired_state, ServiceSpec)]
-                )
-            report = reconciler.apply(adapter, eligible, allow_prune=allow_prune)
-            verified = report.verified and not defer_errors
-            errors = [*defer_errors, *report.errors]
-            applied = [*retired_applied, *({"id": action.id, "op": action.op} for action in report.applied)]
-            adapter_name = report.adapter_name
-        else:
-            verified = not defer_errors
-            errors = list(defer_errors)
-            applied = retired_applied
-            adapter_name = getattr(adapter, "name", "launchd")
-        results.append({
-            "adapter_name": adapter_name,
-            "verified": verified,
-            "errors": errors,
-            "applied": applied,
-        })
+            verified = True
+            entry = {"adapter_name": getattr(adapter, "name", "launchd"), "verified": True, "errors": [], "applied": []}
+        results.append(entry)
         if not verified:
             break
-    return {"ok": all(result["verified"] for result in results), "dry_run": False, "reports": results}
+    return {"ok": all(r["verified"] for r in results), "dry_run": False, "reports": results}
 
 
 def _system_runbook(profile: Any, plan: Any, desired: list[Any], *, adapter: Any = None) -> _Result:
@@ -361,13 +349,19 @@ def run_services_phase(profile: Any, *, dry_run: bool, runner: Any = None) -> An
 
     pairs = [
         (adapter, desired)
-        for adapter, desired in build_adapters(profile, runner=adapted_runner)
+        for adapter, desired in build_adapters(profile, runner=adapted_runner, include_packages=False)
         if getattr(adapter, "domain", None) == "system" or str(getattr(adapter, "domain", "")).startswith("gui")
     ]
     prev_managed = load_managed_services(profile)
     if not pairs and not prev_managed:
         return PhaseResult(name="services", status="ok", message="No enabled services declared.")
-    require_paths = service_require_paths(profile)
+    resolved_plugins = None
+    if getattr(profile, "plugins", ()):
+        try:
+            resolved_plugins = resolve_profile_plugins(profile)
+        except (OSError, ValueError):
+            resolved_plugins = None
+    require_paths = service_require_paths(profile, resolved=resolved_plugins)
     reconciler = Reconciler()
     actions: list[str] = []
     warnings: list[str] = []
@@ -381,37 +375,15 @@ def run_services_phase(profile: Any, *, dry_run: bool, runner: Any = None) -> An
     for adapter, desired in pairs:
         raw_domain = str(getattr(adapter, "domain", "gui"))
         domain = "system" if raw_domain == "system" else "gui"
-        ready_desired = []
-        for item in desired:
-            if domain == "gui" and isinstance(item.desired_state, ServiceSpec):
-                problem = _watch_path_readiness_problem(item.desired_state, require_paths)
-                if problem is not None:
-                    warnings.append(problem)
-                    continue
-            ready_desired.append(item)
-        retired_map = _retired_map_for(profile, ready_desired)
-        retired_labels = _retired_labels_for(profile, ready_desired)
-        plan = reconciler.plan(adapter, ready_desired, allow_prune=False)
-        if domain == "gui":
-            dir_key = str(Path(getattr(adapter, "_plist_dir")).resolve())
-            desired_gui_by_dir.setdefault(dir_key, set()).update(item.id for item in ready_desired)
-            gui_adapters_by_dir[dir_key] = adapter
-        if dry_run:
-            if domain == "gui" and retired_labels:
-                for label in retire_legacy_services(adapter, retired_labels, dry_run=True):
-                    actions.append(f"retire {domain} service {label}")
-            elif domain == "system" and retired_labels:
-                _, present_retired = _present_system_retired_labels(adapter, retired_labels)
-                for label in present_retired:
-                    actions.append(f"retire {domain} service {label}")
-            for act in plan.actions:
-                if act.op != "noop":
-                    actions.append(f"{act.op} {domain} service {act.id}")
-            continue
         if domain == "system":
+            retired_labels = _retired_labels_for(profile, desired)
+            plan = reconciler.plan(adapter, desired, allow_prune=False)
             _, present_retired = _present_system_retired_labels(adapter, retired_labels) if retired_labels else (Path(DEFAULT_DAEMON_DIR), [])
-            if plan.has_changes or present_retired:
-                rb = _system_runbook(profile, plan, ready_desired, adapter=adapter)
+            if dry_run:
+                actions.extend(f"retire system service {label}" for label in present_retired)
+                actions.extend(f"{act.op} system service {act.id}" for act in plan.actions if act.op != "noop")
+            elif plan.has_changes or present_retired:
+                rb = _system_runbook(profile, plan, desired, adapter=adapter)
                 if rb.get("privileged_runbook"):
                     runbooks.append(str(rb["privileged_runbook"]))
                     warnings.append(
@@ -421,23 +393,25 @@ def run_services_phase(profile: Any, *, dry_run: bool, runner: Any = None) -> An
                     if "System-domain jobs change only" not in err:
                         warnings.append(err)
             continue
-        eligible = list(ready_desired)
-        if retired_labels:
-            acted_retired = retire_legacy_services(adapter, retired_labels, dry_run=False)
-            for label in acted_retired:
-                actions.append(f"retire {domain} service {label}")
-                changed = True
-            eligible, defer_errors = _split_deferred_replacements(adapter, ready_desired, retired_map)
-            errors.extend(defer_errors)
-        if eligible and plan.has_changes:
-            _ensure_watch_path_dirs([item.desired_state for item in eligible if isinstance(item.desired_state, ServiceSpec)])
-            report = reconciler.apply(adapter, eligible, allow_prune=False)
-            for act in report.applied:
-                actions.append(f"{act.op} {domain} service {act.id}")
-                changed = True
-            if not report.verified:
-                errors.extend(report.errors or [f"{report.adapter_name} failed post-apply verification."])
-        next_managed.setdefault(dir_key, set()).update(item.id for item in eligible)
+        ready, eligible, retired, readiness, defer_errs, rep_errs, applied, ok, name = _reconcile_gui_group(
+            profile, adapter, desired, reconciler,
+            require_paths=require_paths, allow_prune=False, dry_run=dry_run, plan_before_apply=True,
+        )
+        warnings.extend(readiness)
+        dir_key = str(Path(getattr(adapter, "_plist_dir")).resolve())
+        desired_gui_by_dir.setdefault(dir_key, set()).update(item.id for item in ready)
+        gui_adapters_by_dir[dir_key] = adapter
+        for label in retired:
+            actions.append(f"retire gui service {label}")
+            changed = changed or not dry_run
+        for act in applied:
+            actions.append(f"{act['op']} gui service {act['id']}")
+            changed = changed or not dry_run
+        if not dry_run:
+            errors.extend(defer_errs)
+            if not ok:
+                errors.extend(rep_errs or [f"{name} failed post-apply verification."])
+            next_managed.setdefault(dir_key, set()).update(item.id for item in eligible)
 
     # Prune previously mactrl-managed GUI LaunchAgents that are no longer enabled/desired.
     host = getattr(profile, "host", None)
@@ -488,7 +462,7 @@ def run_services_phase(profile: Any, *, dry_run: bool, runner: Any = None) -> An
     )
     if not dry_run and (getattr(profile, "plugins", ()) or has_prior_ledger):
         try:
-            record_plugin_ownership(profile, resolve_profile_plugins(profile))
+            record_plugin_ownership(profile, resolved_plugins if resolved_plugins is not None else resolve_profile_plugins(profile))
         except (OSError, ValueError):
             pass
 

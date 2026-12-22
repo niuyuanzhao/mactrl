@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
 import typer
 
 from mpcore.fs import write_file_locked
@@ -17,11 +17,7 @@ from mpcli.cli_support import (
     DryRunFlag,
     JsonFlag,
     OptionalProfilePath,
-    echo_result,
-    exit_for,
-    load_or_exit,
-    resolve_profile_arg,
-    runner_from,
+    invoke_phase_command,
 )
 from mpcli.machine import MachineConfigError, MachineContext, load_declaration, machine_context
 from mpcli.phases import PhaseResult
@@ -47,8 +43,8 @@ class _ReleaseApp(BaseModel):
 
     name: str
     target: str
-    asset_regex_arm64: str
-    asset_regex_x86_64: str
+    asset_regex_arm64: Annotated[str, AfterValidator(_checked_regex)]
+    asset_regex_x86_64: Annotated[str, AfterValidator(_checked_regex)]
     archive_type: Literal["zip", "dmg"]
     app_glob: str = "*.app"
 
@@ -66,11 +62,6 @@ class _ReleaseApp(BaseModel):
             raise ValueError("target must be an absolute .app path.")
         return value
 
-    @field_validator("asset_regex_arm64", "asset_regex_x86_64")
-    @classmethod
-    def _regex(cls, value: str) -> str:
-        return _checked_regex(value)
-
 
 class GithubApp(_ReleaseApp):
     repo: str
@@ -79,25 +70,6 @@ class GithubApp(_ReleaseApp):
 class SourceforgeApp(_ReleaseApp):
     project: str
     path_scope: str = ""
-
-
-class _AppList(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    @model_validator(mode="after")
-    def _unique(self) -> _AppList:
-        names = [app.name for app in getattr(self, "apps")]
-        if len(set(names)) != len(names):
-            raise ValueError("App names must be unique.")
-        return self
-
-
-class GithubApps(_AppList):
-    apps: list[GithubApp] = Field(default_factory=list)
-
-
-class SourceforgeApps(_AppList):
-    apps: list[SourceforgeApp] = Field(default_factory=list)
 
 
 class PakeEntry(BaseModel):
@@ -116,8 +88,21 @@ class PakeEntry(BaseModel):
         return value
 
 
-class PakeApps(_AppList):
-    apps: list[PakeEntry] = Field(default_factory=list)
+class _AppList[T: _ReleaseApp | PakeEntry](BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    apps: list[T] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _unique(self) -> _AppList[T]:
+        names = [app.name for app in self.apps]
+        if len(set(names)) != len(names):
+            raise ValueError("App names must be unique.")
+        return self
+
+
+class GithubApps(_AppList[GithubApp]): ...
+class SourceforgeApps(_AppList[SourceforgeApp]): ...
+class PakeApps(_AppList[PakeEntry]): ...
 
 
 def _capture(ctx: MachineContext) -> Callable[[Sequence[str]], Any]:
@@ -214,10 +199,6 @@ def run_sourceforge_apps_phase(profile: Any, *, dry_run: bool, runner: Runner | 
                           dry_run=dry_run, runner=runner, fetcher=fetcher, only=only)
 
 
-def _pake_paths(ctx: MachineContext) -> tuple[Path, Path]:
-    return ctx.user_applications, ctx.state_dir / "pake-apps"
-
-
 def run_pake_phase(profile: Any, *, dry_run: bool, runner: Runner | None = None,
                    sync_toolchains: bool = False) -> PhaseResult:
     """Rebuild Pake apps whose signature changed; report undeclared managed apps."""
@@ -244,7 +225,7 @@ def run_pake_phase(profile: Any, *, dry_run: bool, runner: Runner | None = None,
     if pake is None:
         return PhaseResult(name="pake", status="failed", exit_code=1,
                            message="pake-cli is unavailable; declare it under packages.npm and sync Node.")
-    apps_dir, state_dir = _pake_paths(ctx)
+    apps_dir, state_dir = ctx.user_applications, ctx.state_dir / "pake-apps"
     builder = PakeBuilder(apps_dir=apps_dir, state_dir=state_dir, work_root=ctx.cache_dir / "pake-build",
                           pake=pake, runner=ctx.runner, env=env)
     rustc = tool_version(ctx.runner, [str(ctx.local_bin / "rustc"), "--version"], env)
@@ -285,14 +266,9 @@ def pake_inventory(ctx: MachineContext, *, system_applications: Path = SYSTEM_AP
 
     declaration = _load(ctx, PAKE_FILE, PakeApps) if ctx.packages_dir else None
     declared = {entry.name for entry in declaration.apps} if declaration else set()
-    apps_dir, state_dir = _pake_paths(ctx)
+    apps_dir, state_dir = ctx.user_applications, ctx.state_dir / "pake-apps"
     return (declared, managed_apps(apps_dir, state_dir),
             unmanaged_pake_apps([apps_dir, system_applications], apps_dir, state_dir))
-
-
-def _emit(result: PhaseResult, json_output: bool, dry_run: bool) -> None:
-    echo_result(result, json_output=json_output, dry_run=dry_run)
-    exit_for(result)
 
 
 _Only = Annotated[list[str] | None, typer.Argument(help="Limit to these app names (no pruning).")]
@@ -312,10 +288,11 @@ def register_commands(app: typer.Typer) -> None:
             "--skip-toolchain-sync", help="Do not run the Node and Rust syncs first.")] = False,
     ) -> None:
         """Build declared Pake apps whose signature changed."""
-        target = resolve_profile_arg(profile, config_dir, json_output=json_output)
-        loaded = load_or_exit(target, json_output=json_output)
-        _emit(run_pake_phase(loaded, dry_run=dry_run, runner=runner_from(ctx),
-                             sync_toolchains=not skip_toolchain_sync), json_output, dry_run)
+        invoke_phase_command(
+            ctx, profile, config_dir, run_pake_phase,
+            dry_run=dry_run, json_output=json_output,
+            extra_kwargs={"sync_toolchains": not skip_toolchain_sync},
+        )
 
     for cmd_name, phase_fn, doc in (
         ("sync-github-apps", run_github_apps_phase, "Install or update GitHub-release apps."),
@@ -330,9 +307,11 @@ def register_commands(app: typer.Typer) -> None:
                 dry_run: DryRunFlag = False,
                 json_output: JsonFlag = False,
             ) -> None:
-                target = resolve_profile_arg(profile, config_dir, json_output=json_output)
-                loaded = load_or_exit(target, json_output=json_output)
-                _emit(fn(loaded, dry_run=dry_run, runner=runner_from(ctx), only=names or ()), json_output, dry_run)
+                invoke_phase_command(
+                    ctx, profile, config_dir, fn,
+                    dry_run=dry_run, json_output=json_output,
+                    extra_kwargs={"only": names or ()},
+                )
             return callback
         cb = make_release_cmd(phase_fn)
         cb.__doc__ = doc

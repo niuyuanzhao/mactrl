@@ -156,7 +156,6 @@ def test_node_inventory_survives_one_malformed_manifest(tmp_path, monkeypatch):
         (modules / name / "package.json").write_text(body)
     ctx = node.machine_context(make_profile(tmp_path), runner=FakeRunner(strict=True))
     assert node.installed_globals(ctx) == {"good", "broken"}
-    assert node.parse_npm_ls("/p/lib\n/p/lib/node_modules/@a/b\n/p/lib/node_modules/c\n") == {"@a/b", "c"}
 
 
 def test_standalone_cleanups_exit_zero_even_when_they_fail(tmp_path, monkeypatch):
@@ -202,5 +201,5 @@ def test_completion_data_uses_external_command_completion_argv(tmp_path):
         external_commands={"ext": {"argv": [str(tool)], "completion_argv": [str(tool), "completions"]}},
     )
     fake = FakeRunner().on(str(tool), "completions", reply="build\nup\nlogs\nunlock\n")
-    outcome = CliRunner().invoke(app, ["completion-data", "ext"], env={"MACCTL_PROFILE": str(path)}, obj=fake)
+    outcome = CliRunner().invoke(app, ["completion-data", "ext"], env={"MACTRL_PROFILE": str(path)}, obj=fake)
     assert outcome.exit_code == 0 and {"build", "up", "logs", "unlock"} <= set(outcome.output.split())

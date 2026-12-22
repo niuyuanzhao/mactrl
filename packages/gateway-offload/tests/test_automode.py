@@ -252,3 +252,71 @@ def test_compact_transcript_keeps_tags_head_and_tail():
     assert out.startswith("pre<transcript>H") and out.endswith("T</transcript>suffix") and len(out) <= 12000
     assert "middle transcript elided" in out
     assert DC.compact_transcript_head_tail("no tags" * 5000, 1000) is None
+    # Unfit refusal when inner window falls below 2000 chars.
+    tiny = "pre<transcript>" + "X" * 5000 + "</transcript>suffix"
+    assert DC.compact_transcript_head_tail(tiny, 1500) is None
+
+
+def test_parse_block_evidence_dialects_and_safeguard_shared_review_context(monkeypatch):
+    from mpgateway_offload import safeguard_synthesis as SG
+
+    # Native dialect requires tight <block>yes|no; safeguard allows inner whitespace.
+    assert A.parse_block_evidence("<block> yes</block>", dialect="native")[0] == "missing"
+    assert A.parse_block_evidence("<block> yes</block>", dialect="safeguard")[:2] == ("unique", "yes")
+    # Both reject conflicting raw tags even when one is inside <thinking>.
+    assert A.parse_block_evidence("<thinking><block>yes</block></thinking><block>no</block>", dialect="native")[0] == "conflict"
+    assert A.parse_block_evidence("<THINKING><block>yes</block></THINKING><block> no</block>", dialect="safeguard")[0] == "conflict"
+    # Obscured tag inside unclosed thinking is missing.
+    assert A.parse_block_evidence("<thinking><block>no</block>", dialect="safeguard")[0] == "missing"
+
+    # Sibling fanout renders transcript history ONCE across multiple tool_use blocks.
+    render_calls = 0
+    real_render = SG._render_transcript_history
+
+    def counted_render(messages):
+        nonlocal render_calls
+        render_calls += 1
+        return real_render(messages)
+
+    monkeypatch.setattr(SG, "_render_transcript_history", counted_render)
+    seen_payloads: list[dict[str, Any]] = []
+
+    async def fake_cls(payload, headers, protocol):
+        seen_payloads.append(payload)
+        return {"type": "message", "stop_reason": "end_turn", "content": [{"type": "text", "text": "<block>no</block>"}]}
+
+    req = {
+        "messages": [{"role": "user", "content": "Run two safe checks"}],
+        "safeguards": [{"type": "dangerous_tool_use", "classifier_context": {"platform": "macos"}}],
+    }
+    resp_msg = {
+        "content": [
+            {"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {"path": "a.py"}},
+            {"type": "tool_use", "id": "toolu_2", "name": "Read", "input": {"path": "b.py"}},
+            {"type": "tool_use", "id": "toolu_3", "name": "Read", "input": {"path": "c.py"}},
+        ]
+    }
+    res, stats = asyncio.run(SG.synthesize_tool_safeguards(req, resp_msg, {}, run_classifier=fake_cls))
+    assert render_calls == 1, "Transcript history must be rendered once per request across all siblings"
+    assert stats == {"not_flagged": 3} and len(seen_payloads) == 3
+    assert set(res[0]["status"]["tool_uses"]) == {"toolu_1", "toolu_2", "toolu_3"}
+
+    # Long transcript clipping uses head_tail_clip and preserves head + tail.
+    long_history = SG._render_transcript_history([
+        {"role": "user", "content": "HEAD_SENTINEL " + "a" * 3500},
+        *[{"role": "assistant", "content": f"mid {i} " + "m" * 3500} for i in range(12)],
+        {"role": "user", "content": "TAIL_SENTINEL"},
+    ])
+    assert "HEAD_SENTINEL" in long_history and "TAIL_SENTINEL" in long_history
+    assert "middle transcript omitted" in long_history
+
+
+def test_native_block_compacted_allow_is_terminal_fallback_not_next_tier(monkeypatch):
+    # Compaction + allow on tier 1 must NOT fall through to tier 2 (terminal route fallback).
+    client, fake, policy = _client(monkeypatch, lambda url, payload: _response(200, _stage2("no", 0.01)), policy_doc={
+        "aistudio": {"url": "http://ai.invalid/x"}, "bifrost": {"url": "http://bf.invalid/x"},
+        "limits": {"max_automode_user_chars": 6000, "max_automode_full_chars": 7000}})
+    body = _classifier()
+    body["messages"][0]["content"] = "<transcript>" + "x" * 20000 + "</transcript>\n<block>"
+    assert asyncio.run(client.native_block(body, policy)) is None
+    assert len(fake.calls) == 1, "Compacted allow must stop immediately instead of trying the second tier"

@@ -124,26 +124,10 @@ export function mountControlPanel({
   const pages = new Map();
   const pageLoads = new Map();
 
-  function loadPage(id) {
-    const existing = pages.get(id);
-    if (existing) return Promise.resolve(existing);
+  function loadFactory(id) {
     if (pageLoads.has(id)) return pageLoads.get(id);
-    const spec = PAGE_SPECS.get(id);
-    if (!spec) return Promise.resolve(null);
-    const loader = typeof pageLoaders?.[id] === 'function' ? pageLoaders[id] : spec.load;
-    const pending = Promise.resolve()
-      .then(() => loader())
-      .then((factory) => {
-        if (disposed || typeof factory !== 'function') return null;
-        const page = factory(kit);
-        page.root.hidden = true;
-        body.appendChild(page.root);
-        pages.set(id, page);
-        return page;
-      })
-      .finally(() => {
-        pageLoads.delete(id);
-      });
+    const loader = pageLoaders?.[id] ?? PAGE_SPECS.get(id).load;
+    const pending = Promise.resolve().then(loader).finally(() => pageLoads.delete(id));
     pageLoads.set(id, pending);
     return pending;
   }
@@ -188,6 +172,7 @@ export function mountControlPanel({
   if (closable) bar.appendChild(closeButton());
 
   let view = SERVICE_TABS[0].id;
+  let slot = null;
   let active = false;
   let disposed = false;
 
@@ -202,46 +187,40 @@ export function mountControlPanel({
     }, NOTICE_MS);
   }
 
-  function stopPages() {
-    for (const page of pages.values()) page.close();
+  function closeSlot() {
+    kit.cancelObservation('cp:page-load');
+    if (!slot) return;
+    slot.root.hidden = true;
+    slot.close();
+    slot = null;
   }
 
-  // Hide everything, stop every page, then show exactly one: a table instead of per-page branches.
   function show(id) {
-    if (!tabButtons.has(id)) return;
-    if (disposed || !active) {
-      view = id;
-      return;
-    }
+    if (!tabButtons.has(id) || disposed) return;
+    if (!active) { view = id; return; }
+    if (id === view && slot) return;
+    closeSlot();
     view = id;
     if (standalone) doc.title = S.windowTitle + tabButtons.get(id).textContent;
-    for (const [tabId, b] of tabButtons) {
-      b.classList.toggle('on', tabId === id);
-      b.setAttribute('aria-selected', String(tabId === id));
-    }
+    for (const [tabId, b] of tabButtons) { b.classList.toggle('on', tabId === id); b.setAttribute('aria-selected', String(tabId === id)); }
     tabButtons.get(id)?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
-    stopPages();
-    if (id !== 'gw') bridge.close();
-    for (const page of pages.values()) page.root.hidden = true;
     if (PAGE_SPECS.has(id)) {
       frames.hide();
       paintReload();
       const loaded = pages.get(id);
-      if (loaded) {
-        loaded.root.hidden = false;
-        loaded.open();
-        return;
-      }
-      void loadPage(id).then((page) => {
-        if (!page || disposed || !active || view !== id) return;
+      if (loaded) { slot = loaded; slot.root.hidden = false; slot.open(); return; }
+      void kit.observe('cp:page-load', () => loadFactory(id), (factory) => {
+        if (typeof factory !== 'function' || !active || view !== id) return;
+        const page = factory(kit);
+        body.appendChild(page.root);
+        pages.set(id, page);
+        slot = page;
         page.root.hidden = false;
         page.open();
-      }).catch((err) => {
-        if (!disposed && active && view === id) showNotice(String(err?.message ?? err));
-      });
+      }, { onError: (err) => { if (active && view === id) showNotice(String(err?.message ?? err)); } });
       return;
     }
-    if (id === 'gw') bridge.open();
+    if (id === 'gw') { slot = bridge; bridge.open(); }
     else frames.show(id);
     paintReload();
   }
@@ -260,8 +239,7 @@ export function mountControlPanel({
   function onVisibility() {
     if (!active) return;
     const visible = !kit.pageHidden();
-    pages.get(view)?.onVisibility?.(visible);
-    if (view === 'gw') bridge.onVisibility(visible);
+    slot?.onVisibility?.(visible);
   }
 
   // Escape closes the overlay; the code layer above it handles its own Escape first.
@@ -280,10 +258,9 @@ export function mountControlPanel({
   function deactivate() {
     if (disposed || !active) return;
     active = false;
+    closeSlot();
     doc.removeEventListener?.('visibilitychange', onVisibility);
     doc.removeEventListener?.('keydown', onKey);
-    stopPages();
-    bridge.close();
     frames.hide();
     code.close();
   }

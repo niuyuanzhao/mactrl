@@ -45,7 +45,6 @@ CTRL_MIN_GAP = 20
 # Silence after a failed dial grows with consecutive failures and resets on success:
 # an external poller hitting the hijacked address cannot turn into a 2FA push storm.
 DIAL_COOLDOWN_LADDER = (60, 300, 900)
-DIAL_COOLDOWN = DIAL_COOLDOWN_LADDER[0]
 DIAL_TIMEOUT = 150
 PROBE_TTL = 10
 REDIAL_MIN_UP = 300
@@ -258,25 +257,26 @@ class Hijack:
 
     def _resolves(self, timeout=8.0):
         """End-to-end check with a bounded wait off the main thread (a bad resolver blocks for a minute)."""
-        done = {}
-
-        def probe():
-            try:
-                for host, ip in self.table.items():
-                    got = {info[4][0] for info in socket.getaddrinfo(host, None, socket.AF_INET)}
-                    if ip not in got:
-                        done["ok"] = False
-                        return
-                done["ok"] = True
-            except OSError:
-                done["ok"] = False
-
         for _ in range(3):
-            done.clear()
+            result = {}
+            ready = threading.Event()
+
+            def probe(out=result, done_ev=ready):
+                try:
+                    for host, ip in self.table.items():
+                        got = {info[4][0] for info in socket.getaddrinfo(host, None, socket.AF_INET)}
+                        if ip not in got:
+                            out["ok"] = False
+                            return
+                    out["ok"] = True
+                except OSError:
+                    out["ok"] = False
+                finally:
+                    done_ev.set()
+
             thread = threading.Thread(target=probe, daemon=True)
             thread.start()
-            thread.join(timeout / 3)
-            if done.get("ok"):
+            if ready.wait(timeout / 3) and result.get("ok"):
                 return True
         return False
 
@@ -391,6 +391,8 @@ class Tunnel:
     def __init__(self, profile, run=_run, popen=subprocess.Popen, clock=time.time, sleep=time.sleep):
         self.p = profile
         self.lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self.generation = 0
         self.ok_until = 0.0
         self.last_fail = 0.0
         self.watching = False
@@ -411,42 +413,58 @@ class Tunnel:
     def _healthy(self):
         return self._docker("exec", self.p.container, "/health.sh").returncode == 0
 
-    def alive(self):
-        if self._clock() < self.ok_until:
-            return True
-        if self._healthy():
+    def _mark_healthy(self, *, bump_generation=False):
+        with self._state_lock:
+            if bump_generation or self.generation == 0:
+                self.generation += 1
             self.ok_until = self._clock() + PROBE_TTL
             self.fail_streak = 0
-            self._arm_watch()
+            gen = self.generation
+        self._arm_watch(gen)
+        return gen
+
+    def alive(self):
+        with self._state_lock:
+            if self._clock() < self.ok_until:
+                return True
+        if self._healthy():
+            self._mark_healthy(bump_generation=False)
             return True
         return False
 
     def cooldown(self):
         """Current silence after failures: the ladder step for the failure streak, capped at the last."""
-        step = min(max(self.fail_streak, 1), len(DIAL_COOLDOWN_LADDER)) - 1
+        with self._state_lock:
+            streak = self.fail_streak
+        step = min(max(streak, 1), len(DIAL_COOLDOWN_LADDER)) - 1
         return DIAL_COOLDOWN_LADDER[step]
 
     def record_failure(self):
         """Count one failure and return the log suffix that states the next silence."""
-        self.fail_streak += 1
-        self.last_fail = self._clock()
-        return f" (failure {self.fail_streak} in a row; no dial for {self.cooldown()}s)"
+        with self._state_lock:
+            self.fail_streak += 1
+            self.last_fail = self._clock()
+            streak = self.fail_streak
+        return f" (failure {streak} in a row; no dial for {self.cooldown()}s)"
 
     def ensure(self, why="", peer=None):
         """Dial on demand unless alive or still inside the cooldown."""
         with self.lock:
             if self.alive():
                 return True
-            if self._clock() - self.last_fail < self.cooldown():
+            with self._state_lock:
+                last_fail = self.last_fail
+            if self._clock() - last_fail < self.cooldown():
                 return False
             return self.dial(why or peer_name(peer, self._run))
 
     def force(self, why="control port"):
         """Operator-requested dial: ignores the cooldown and cancels an in-flight dial; returns at once."""
-        now = self._clock()
-        if now - self.forced_at < CTRL_MIN_GAP:
-            return "busy"
-        self.forced_at = now
+        with self._state_lock:
+            now = self._clock()
+            if now - self.forced_at < CTRL_MIN_GAP:
+                return "busy"
+            self.forced_at = now
         threading.Thread(target=self._force, args=(why,), daemon=True).start()
         return "dialing"
 
@@ -458,8 +476,11 @@ class Tunnel:
             if self.alive():
                 self.stop()
                 self._sleep(1.0)
+            with self._state_lock:
+                self.generation += 1
+                self.watching = False
                 self.ok_until = 0.0
-            self.last_fail = 0.0
+                self.last_fail = 0.0
             self.dial(why)
 
     def credentials(self):
@@ -504,6 +525,10 @@ class Tunnel:
             return False
         if self._docker("info").returncode != 0:
             self._start_engine(console)
+        with self._state_lock:
+            self.generation += 1
+            self.watching = False
+            self.ok_until = 0.0
         self._docker("rm", "-f", self.p.container)
         dial_log = DIAL_LOG.format(name=self.p.name)
         trigger = f" (trigger: {why})" if why else ""
@@ -526,10 +551,8 @@ class Tunnel:
                 log(f"[{self.p.name}] dial failed: {self.last_reason}{self.record_failure()}")
                 return False
             if self._healthy():
-                self.ok_until = self._clock() + PROBE_TTL
-                self.fail_streak = 0
                 log(f"[{self.p.name}] tunnel is up")
-                self._arm_watch()
+                self._mark_healthy(bump_generation=True)
                 return True
             if self._clock() >= deadline:
                 break
@@ -558,21 +581,32 @@ class Tunnel:
         default = fallback or f"container exited; see {DIAL_LOG.format(name=self.p.name)}"
         return first_failure_line(text, default)
 
-    def _arm_watch(self):
-        if self.watching:
-            return
-        self.watching = True
-        threading.Thread(target=self._watch, args=(self._clock(),), daemon=True).start()
+    def _arm_watch(self, generation=None):
+        with self._state_lock:
+            if generation is None:
+                generation = self.generation
+            if generation != self.generation or self.watching:
+                return
+            self.watching = True
+            started = self._clock()
+        threading.Thread(target=self._watch, args=(started, generation), daemon=True).start()
 
-    def _watch(self, started):
+    def _watch(self, started, generation=None):
         """Redial once after a drop, but only for sessions that lived at least REDIAL_MIN_UP.
 
         A dial that dies immediately is never retried automatically, and a failed
         redial goes through ensure() (cooldown ladder) without re-arming a watcher.
+        Delayed watchers from superseded generations never invalidate a newer tunnel.
         """
+        if generation is None:
+            with self._state_lock:
+                generation = self.generation
         self._docker("wait", self.p.container)
-        self.watching = False
-        self.ok_until = 0.0
+        with self._state_lock:
+            if generation != self.generation:
+                return
+            self.watching = False
+            self.ok_until = 0.0
         lived = self._clock() - started
         if lived < REDIAL_MIN_UP:
             log(f"[{self.p.name}] tunnel died after {int(lived)}s (< {REDIAL_MIN_UP}s); "
@@ -581,6 +615,9 @@ class Tunnel:
         log(f"[{self.p.name}] tunnel dropped after {int(lived / 60)} min; redialing in {REDIAL_GRACE}s, "
             "back to on-demand if that fails")
         self._sleep(REDIAL_GRACE)
+        with self._state_lock:
+            if generation != self.generation:
+                return
         self.ensure(why="automatic redial")
 
     def stop(self):

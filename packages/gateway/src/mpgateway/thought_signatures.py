@@ -5,7 +5,6 @@ Chat request. Diagnostics expose counts only; the cache uses 0600 persistence.
 """
 from __future__ import annotations
 
-import atexit
 import json
 import logging
 import math
@@ -617,55 +616,3 @@ def inject_chat_request(
             injected += int(sig is not None)
     normalize_antigravity_chat_tool_ids(body)
     return injected
-
-
-_DEFAULT_LOCK = threading.Lock()
-_DEFAULT_STORES: dict[Path, ThoughtSignatureStore] = {}
-_ATEXIT_REGISTERED = False
-
-
-def _default_path() -> Path:
-    explicit = _clean_str(os.environ.get("UCP_THOUGHT_SIGNATURES"))
-    if explicit:
-        return Path(explicit)
-    data_dir = _clean_str(os.environ.get("UNICLAUDE_DATA_DIR")) or "/data"
-    return Path(data_dir) / "thought_signatures.json"
-
-
-def _stop_default_stores() -> None:
-    with _DEFAULT_LOCK:
-        stores = list(_DEFAULT_STORES.values())
-    for st in stores:
-        try:
-            st.stop_background(timeout=2.0)
-        except Exception as exc:  # noqa: BLE001
-            _LOGGER.warning("Thought signature cache shutdown failed: %s", type(exc).__name__)
-
-
-def get_default_store(path: str | Path | None = None, *, start_bg: bool = False) -> ThoughtSignatureStore:
-    """Return a process-wide singleton store for ``path`` (defaults to ``$UNICLAUDE_DATA_DIR/thought_signatures.json``)."""
-    global _ATEXIT_REGISTERED
-    target = (Path(path) if path is not None else _default_path()).resolve()
-    with _DEFAULT_LOCK:
-        store = _DEFAULT_STORES.get(target)
-        if store is None:
-            store = ThoughtSignatureStore(target)
-            _DEFAULT_STORES[target] = store
-        if start_bg and not store._background:
-            store.start_background()
-            if not _ATEXIT_REGISTERED:
-                atexit.register(_stop_default_stores)
-                _ATEXIT_REGISTERED = True
-        return store
-
-
-def reset_default_stores() -> None:
-    """Stop and clear process-wide default stores (for isolated tests)."""
-    with _DEFAULT_LOCK:
-        stores = list(_DEFAULT_STORES.values())
-        _DEFAULT_STORES.clear()
-    for st in stores:
-        try:
-            st.stop_background(timeout=2.0)
-        except Exception as exc:  # noqa: BLE001
-            _LOGGER.warning("Thought signature cache shutdown failed: %s", type(exc).__name__)

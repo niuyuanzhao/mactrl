@@ -706,3 +706,73 @@ def test_s52_sync_baseline_writes_mode_0644_preserving_inode(tmp_path: Path) -> 
     assert stat.S_IMODE(baseline.stat().st_mode) == 0o644
 
 
+def test_cpa_owned_yaml_preserves_comments_and_refuses_duplicate_keys_without_secret_leaks() -> None:
+    """Row #3: owned_yaml_edit preserves comments/outside bytes, supports flow rewrite, refuses duplicate/ambiguous YAML."""
+    secret = "sk" + "-ant-test-do-not-echo-1234567890"
+    commented = (
+        "# top comment\n"
+        "config-version: 8\n"
+        "api-keys:\n"
+        "    # codex comment\n"
+        "    codex:\n"
+        "        # foreign comment\n"
+        '        - name: "hand-written"\n'
+        '          prefix: "other"\n'
+        "          keys:\n"
+        f'            - api-key: "{secret}"\n'
+        "    claude: [{\"name\": \"foreign\", \"keys\": [{\"api-key\": \"sk-foreign\"}]}]\n"
+        "# tail comment\n"
+    )
+    # 1) Adding openai group keeps foreign codex group, comments, and unrelated lines byte-identical.
+    edited = keys_mod.apply_group(commented, keys_mod.openai_profile(), "sk-" + "z" * 32)
+    assert "# top comment\n" in edited
+    assert "# foreign comment\n" in edited
+    assert "# tail comment\n" in edited
+    assert secret in edited
+    assert [g["name"] for g in yaml.safe_load(edited)["api-keys"]["codex"]] == ["hand-written", "openai-api"]
+
+    # 2) Claude profile has rewrite_flow=True: rewrites flow list preserving foreign entry.
+    edited_cl = keys_mod.apply_group(commented, keys_mod.claude_profile(), "sk" + "-ant-" + "y" * 24)
+    assert [g["name"] for g in yaml.safe_load(edited_cl)["api-keys"]["claude"]] == ["foreign", "claude-api"]
+
+    # 3) Duplicate keys are refused without leaking any secret value in the error message.
+    dup = f'config-version: 8\napi-keys:\n  codex: []\n  codex:\n    - name: x\n      keys: [{{api-key: "{secret}"}}]\n'
+    with pytest.raises(cpa_config.CpaConfigError) as exc_info:
+        keys_mod.apply_group(dup, keys_mod.openai_profile(), "sk-" + "z" * 32)
+    assert secret not in str(exc_info.value)
+
+
+def test_cpa_observed_models_settle_unifies_probe_and_timeout(tmp_path: Path) -> None:
+    """Row #38: observed_models reuses one client/key across settle probes and distinguishes unknown vs empty."""
+    conf = tmp_path / "cliproxyapi.conf"
+    conf.write_text(V8_CONF, encoding="utf-8")
+    calls = 0
+
+    def flaky_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        assert request.headers["authorization"] == "Bearer client-key-1"
+        if calls == 1:
+            return httpx.Response(503)
+        if calls == 2:
+            return httpx.Response(200, json={"data": []})
+        return httpx.Response(200, json={"data": [{"id": "openai-api/gpt-5"}]})
+
+    transport = httpx.MockTransport(flaky_handler)
+    sleeps: list[float] = []
+    ids, ok = cpa_sync.observed_models(
+        V8_CONF, "http://127.0.0.1:8317",
+        accept=lambda obs: obs is not None and any(m.startswith("openai-api/") for m in obs),
+        settle_s=5.0, transport=transport, sleep=sleeps.append, interval_s=0.1,
+    )
+    assert ok is True and ids == {"openai-api/gpt-5"} and calls == 3 and len(sleeps) == 2
+
+    # Missing client key returns (None, False) with zero HTTP calls.
+    no_key_calls = 0
+    ids_none, ok_none = cpa_sync.observed_models(
+        "config-version: 8\n", "http://127.0.0.1:8317",
+        transport=httpx.MockTransport(lambda req: (_ for _ in ()).throw(AssertionError("unexpected call"))),
+    )
+    assert ids_none is None and ok_none is False and no_key_calls == 0
+
+

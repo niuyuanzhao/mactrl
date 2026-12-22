@@ -40,7 +40,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.delenv("MACCTL_PROFILE", raising=False)
     monkeypatch.setenv("PATH", "/usr/bin:/bin")
     monkeypatch.setattr("mpcli.brew.find_brew", lambda: None)
-    monkeypatch.setattr("mpcli.brew.default_brew_prefix", lambda: Path("/opt/prefix"))
+    monkeypatch.setenv("MACTRL_BREW_PREFIX", "/opt/prefix")
     return {"home": home, "profile": make_profile(tmp_path, shell_dir=shell_dir), "profile_file": profile_file,
             "tmp": tmp_path}
 

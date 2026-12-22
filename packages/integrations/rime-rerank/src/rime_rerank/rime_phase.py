@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext
+from dataclasses import dataclass
 import math
 import os
 from pathlib import Path
@@ -371,64 +372,61 @@ def _helper_command(command: str, run: _Run) -> None:
         run.guarded(lambda: helper.control(command, log, dry_run=dry_run))
 
 
+def _run_plan(run: _Run, steps: Sequence[tuple[Any, ...]], *, stop_on_failure: bool) -> None:
+    """Execute ordered ``(fn, guarded, nonfatal, record_key, requires_key, skip_note)`` steps."""
+    outcomes: dict[str, bool] = {}
+    for action, guarded, nonfatal, record_key, requires_key, skip_note in steps:
+        if requires_key is not None and not outcomes.get(requires_key, False):
+            if skip_note:
+                run.log.act(skip_note, changed=False)
+            continue
+        ok = run.guarded(lambda fn=action: fn(run)) if guarded else bool(action(run))
+        if record_key is not None:
+            outcomes[record_key] = ok
+        if not ok and not nonfatal and stop_on_failure and not run.dry_run:
+            return
+
+
+def _first_composition(run: _Run) -> None:
+    if not Path(run.settings.source_dir).is_dir():
+        run.log.act(f"no composed source tree at {run.settings.source_dir}; composing it first", changed=False)
+        run.assets.update_sources(run.log, dry_run=run.dry_run)
+
+
+def _deploy_step(run: _Run, *, with_smoke: bool) -> None:
+    if run.dry_run and not Path(run.settings.source_dir).is_dir():
+        run.log.act("smoke and deploy run after the first composition" if with_smoke else "deploy runs after the first composition", changed=False)
+        return
+    if with_smoke:
+        smoke(run.settings, run.log, runner=run.runner, dry_run=run.dry_run, helper=run.helper)
+    run.deployer.sync(run.log, dry_run=run.dry_run)
+
+
 def _update(run: _Run) -> None:
-    # Legacy update_all order: prerequisites, sources, helper runtime and interpreter, grammar,
-    # AX probe, smoke, deploy, housekeeping, LaunchAgent (re)load. A failed source update leaves
-    # the previous tree active, which is still deployed and checked.
-    settings, log, dry_run, runner = run.settings, run.log, run.dry_run, run.runner
-    assets, deployer = run.assets, run.deployer
-    run.prereqs()
-    run.guarded(lambda: assets.update_sources(log, dry_run=dry_run))
-    helper_ok = run.helper_ready()
-    run.guarded(lambda: assets.update_grammar(log, dry_run=dry_run))
-    build_probe(settings, log, runner=runner, dry_run=dry_run)
-    if dry_run and not Path(settings.source_dir).is_dir():
-        log.act("smoke and deploy run after the first composition", changed=False)
-    else:
-        smoke(settings, log, runner=runner, dry_run=dry_run, helper=run.helper)
-        run.guarded(lambda: deployer.sync(log, dry_run=dry_run))
-    run.guarded(lambda: assets.housekeep(log, dry_run=dry_run))
-    if helper_ok:
-        run.install_agent()
-    else:
-        log.act("helper: LaunchAgent left as it was (its interpreter check failed)", changed=False)
+    _run_plan(run, (
+        (lambda r: r.prereqs(), False, False, None, None, None),
+        (lambda r: r.assets.update_sources(r.log, dry_run=r.dry_run), True, False, None, None, None),
+        (lambda r: r.helper_ready(), False, False, "helper_ok", None, None),
+        (lambda r: r.assets.update_grammar(r.log, dry_run=r.dry_run), True, False, None, None, None),
+        (lambda r: build_probe(r.settings, r.log, runner=r.runner, dry_run=r.dry_run), True, False, None, None, None),
+        (lambda r: _deploy_step(r, with_smoke=True), True, False, None, None, None),
+        (lambda r: r.assets.housekeep(r.log, dry_run=r.dry_run), True, False, None, None, None),
+        (lambda r: r.install_agent(), False, False, None, "helper_ok",
+         "helper: LaunchAgent left as it was (its interpreter check failed)"),
+    ), stop_on_failure=False)
 
 
 def _bootstrap(run: _Run) -> None:
-    # Legacy bootstrap, stopping at the first failure: prerequisites, doctor (report only), helper
-    # runtime and interpreter, grammar, AX probe, deploy, LaunchAgent. Legacy deployed the repo's
-    # checked-in tree; here the source is composed, so a missing tree is composed first.
-    settings, log, dry_run, runner = run.settings, run.log, run.dry_run, run.runner
-    assets, deployer = run.assets, run.deployer
-
-    def first_composition() -> None:
-        if Path(settings.source_dir).is_dir():
-            return
-        log.act(f"no composed source tree at {settings.source_dir}; composing it first", changed=False)
-        assets.update_sources(log, dry_run=dry_run)
-
-    def probe() -> None:
-        build_probe(settings, log, runner=runner, dry_run=dry_run)
-
-    def deploy() -> None:
-        if dry_run and not Path(settings.source_dir).is_dir():
-            log.act("deploy runs after the first composition", changed=False)
-        else:
-            deployer.sync(log, dry_run=dry_run)
-
-    steps: list[Callable[[], bool]] = [
-        run.prereqs,
-        lambda: run.guarded(run.doctor_report) or True,
-        run.helper_ready,
-        lambda: run.guarded(first_composition),
-        lambda: run.guarded(lambda: assets.update_grammar(log, dry_run=dry_run)),
-        lambda: run.guarded(probe),
-        lambda: run.guarded(deploy),
-        run.install_agent,
-    ]
-    for step in steps:
-        if not step() and not dry_run:
-            return
+    _run_plan(run, (
+        (lambda r: r.prereqs(), False, False, None, None, None),
+        (lambda r: r.doctor_report(), True, True, None, None, None),
+        (lambda r: r.helper_ready(), False, False, None, None, None),
+        (_first_composition, True, False, None, None, None),
+        (lambda r: r.assets.update_grammar(r.log, dry_run=r.dry_run), True, False, None, None, None),
+        (lambda r: build_probe(r.settings, r.log, runner=r.runner, dry_run=r.dry_run), True, False, None, None, None),
+        (lambda r: _deploy_step(r, with_smoke=False), True, False, None, None, None),
+        (lambda r: r.install_agent(), False, False, None, None, None),
+    ), stop_on_failure=True)
 
 
 def phase_result(log: StepLog, *, dry_run: bool) -> dict[str, Any]:

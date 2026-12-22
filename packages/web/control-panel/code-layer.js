@@ -4,6 +4,7 @@
 // A new instance (new iframe) is created only on an explicit open, reload or "take over here";
 // a background page never claims on its own. Messages are trusted by window identity
 // (e.source === the current iframe's window), so late messages from a removed iframe are ignored.
+import { WaiterRegistry } from '../shared/events.js';
 import { SERVICE_PROXY_OFFSETS, proxyBase } from './panel.js';
 
 const HANDOVER_WAIT_MS = 1000;
@@ -58,7 +59,7 @@ export function createCodeLayer(kit, {
   let disposed = false;
   let suspended = false;
   let visibilityToken = 0;
-  const pendingHandovers = new Set();
+  const handoverWaiters = new WaiterRegistry({ timers: { setTimeout: kit.later, clearTimeout: kit.cancel } });
   const cleanups = [];
 
   const want = () => proxyBase(win?.location, SERVICE_PROXY_OFFSETS.code);
@@ -114,31 +115,21 @@ export function createCodeLayer(kit, {
 
   // Ask a live instance to hand its final state over (at most 1 s) before it is replaced.
   function handover() {
-    return new Promise((resolve) => {
-      const fr = frame;
-      if (disposed || state !== 'live' || !fr?.contentWindow) {
-        resolve();
-        return;
-      }
-      let timer = null;
-      const done = () => {
-        kit.cancel(timer);
-        win?.removeEventListener?.('message', onHanded);
-        pendingHandovers.delete(done);
-        resolve();
-      };
-      const onHanded = (e) => {
-        if (e.source === fr.contentWindow && e.data === 'ws-code-handed') done();
-      };
-      pendingHandovers.add(done);
-      timer = kit.later(done, HANDOVER_WAIT_MS);
-      win?.addEventListener?.('message', onHanded);
-      try {
-        fr.contentWindow.postMessage('ws-code-handover', '*');
-      } catch {
-        done();
-      }
-    });
+    const fr = frame;
+    if (disposed || state !== 'live' || !fr?.contentWindow) return Promise.resolve();
+    const targetWindow = fr.contentWindow;
+    const wait = handoverWaiters.sendAndWait(
+      (msg) => msg?.source === targetWindow && msg.data === 'ws-code-handed',
+      () => {
+        try {
+          targetWindow.postMessage('ws-code-handover', '*');
+        } catch {
+          wait.cancel();
+        }
+      },
+      { timeoutMs: HANDOVER_WAIT_MS },
+    );
+    return wait.then(() => undefined);
   }
 
   function evicted() {
@@ -220,6 +211,10 @@ export function createCodeLayer(kit, {
   }
 
   function onMessage(e) {
+    if (e.data === 'ws-code-handed') {
+      handoverWaiters.resolve({ source: e.source, data: e.data });
+      return;
+    }
     const fr = frame;
     if (!fr || e.source !== fr.contentWindow) return;
     const data = e.data;
@@ -286,7 +281,7 @@ export function createCodeLayer(kit, {
         suspended = false;
         onResumeUnderlying?.();
       }
-      for (const finish of pendingHandovers) finish();
+      handoverWaiters.clear();
       for (const off of cleanups.splice(0)) off();
       root.remove?.();
       frame = null;

@@ -3,15 +3,14 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import asdict
 import hashlib
 import hmac
 import inspect
-import ipaddress
+from functools import partial
 import json
 import math
-import mimetypes
 import os
 from pathlib import Path
 import re
@@ -24,8 +23,20 @@ from tornado import web, websocket
 
 from mpcore.credentials import CredentialBroker
 from mpcore.evidence import EvidenceStore
-from mpcore.fs import DigestMismatchError, resolve_within_root, sha256_hex, write_file_locked
-from mpcore.http_guard import check_ws_origin
+from mpcore.fs import (
+    DigestMismatchError,
+    load_json_object,
+    resolve_within_root,
+    sha256_hex,
+    write_file_locked,
+    write_json_private,
+)
+from mpcore.http_guard import (
+    DirectLoopbackPolicy,
+    asset_response_headers,
+    check_ws_origin,
+    direct_loopback,
+)
 from mpcore.scoped_fs import open_scoped_root, read_scoped_asset
 from mpexplainer.concept_intent import MAX_PROMPT_CHARS, ConceptIntentClassifier
 from mpexplainer.composition import (
@@ -79,40 +90,7 @@ _ATTEST_MAX_SKEW_S = 60.0
 _ATTEST_TICKET_TTL_S = 60.0
 _ATTEST_TICKET_MAX = 256
 _LOOPBACK_BODY_LIMIT = 64 * 1024
-_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
-_LOOPBACK_FORBIDDEN_HEADERS = (
-    "Tailscale-User-Login",
-    "X-Forwarded-For",
-    "X-Forwarded-Host",
-    "X-Forwarded-Proto",
-    "X-Real-IP",
-    "Forwarded",
-    "Origin",
-    "Referer",
-    "Sec-Fetch-Site",
-    "Sec-Fetch-Mode",
-    "Sec-Fetch-Dest",
-    "Sec-Fetch-User",
-)
-_INLINE_SAFE_MEDIA_TYPES = frozenset({
-    "image/png",
-    "image/jpeg",
-    "image/gif",
-    "image/webp",
-    "image/avif",
-    "image/bmp",
-    "image/svg+xml",
-    "application/pdf",
-    "text/plain",
-    "text/markdown",
-    "text/csv",
-    "application/json",
-    "audio/mpeg",
-    "audio/ogg",
-    "audio/wav",
-    "video/mp4",
-    "video/webm",
-})
+_EXPLAINER_LOOPBACK_POLICY = DirectLoopbackPolicy.explainer()
 
 
 class _StartJobRequest(BaseModel):
@@ -257,59 +235,14 @@ class _RemediateFoldRequest(BaseModel):
     command: str | None = None
 
 
-def _is_loopback_ip(remote_ip: str | None) -> bool:
-    if not remote_ip:
-        return False
-    try:
-        return ipaddress.ip_address(remote_ip).is_loopback
-    except ValueError:
-        return False
-
-
-def _parse_loopback_host(raw_host: str | None) -> bool:
-    if raw_host is None:
-        return False
-    host = raw_host.strip()
-    if not host or host != raw_host or any(ch in host for ch in "/@ \t,") or any(ord(ch) < 0x21 for ch in host):
-        return False
-    if host.startswith("["):
-        end = host.find("]")
-        if end < 0:
-            return False
-        name = host[1:end]
-        rest = host[end + 1:]
-    else:
-        if host.count(":") > 1:
-            return False
-        name, sep, port = host.partition(":")
-        rest = f":{port}" if sep else ""
-    if rest:
-        if not rest.startswith(":") or not rest[1:].isdigit() or not 0 < int(rest[1:]) < 65536:
-            return False
-    return name.lower() in _LOOPBACK_HOSTS
-
-
 def _is_direct_loopback_request(handler: web.RequestHandler) -> bool:
     req = handler.request
-    if handler.settings.get("serve_entrance"):
-        return False
-    if not _is_loopback_ip(req.remote_ip):
-        return False
-    if any(h in req.headers for h in _LOOPBACK_FORBIDDEN_HEADERS):
-        return False
-    host_values = req.headers.get_list("Host")
-    if len(host_values) != 1:
-        return False
-    return _parse_loopback_host(host_values[0])
-
-
-def _apply_asset_headers(handler: web.RequestHandler, rel_path: str) -> None:
-    media_type = mimetypes.guess_type(rel_path)[0] or "application/octet-stream"
-    handler.set_header("Content-Type", media_type)
-    handler.set_header("Content-Security-Policy", "sandbox; default-src 'none'")
-    handler.set_header("X-Content-Type-Options", "nosniff")
-    if media_type not in _INLINE_SAFE_MEDIA_TYPES:
-        handler.set_header("Content-Disposition", "attachment")
+    return direct_loopback(
+        req.remote_ip,
+        list(req.headers.get_all()),
+        serve_entrance=bool(handler.settings.get("serve_entrance")),
+        policy=_EXPLAINER_LOOPBACK_POLICY,
+    ).allowed
 
 
 def _validate_note_draft_rel_path(raw: str) -> str:
@@ -592,7 +525,7 @@ class ExplainerBundle(ExplainTurnsMixin):
                     "vault_dir", "embed_url", "rerank_url", "embed_backend", "graphiti_url"
                 ) and v != ""}
         holder: list[ExplainerBundle] = []
-        compute_runtime_factory: Callable[[], ClaudeExplainRuntime] | None = None
+        resolved_compute_factory = compute_runtime_factory
         if runtime is None and turn_runner is None:
             tools_config = ExplainToolsConfig(
                 workspace_root=config.docs_root,
@@ -609,24 +542,15 @@ class ExplainerBundle(ExplainTurnsMixin):
             lease_factory = (
                 release_lease_factory if release_lease_factory is not None else default_release_lease_factory()
             )
-            runtime = build_runtime(
-                effective_settings, resolved_rt_cfg, tools_config=tools_config,
-                eid="main",
-                on_event=lambda ev: holder[0]._on_runtime_event(ev, eid="main") if holder else None,
-                broker=CredentialBroker(),
-                pin_root=config.state_dir / "explain-pinned",
-                icloud_materializer=icloud_materializer,
-                icloud_context_formatter=icloud_context_formatter,
-                release_lease_factory=lease_factory,
-            )
 
-            def _build_compute_runtime() -> ClaudeExplainRuntime:
-                base_cfg = holder[0]._runtime.config if (holder and holder[0]._runtime is not None) else resolved_rt_cfg
+            def _runtime_for_stream(
+                stream_eid: str, cfg: ExplainRuntimeConfig, *, system_prompt: str | None = None,
+            ) -> ClaudeExplainRuntime:
                 return build_runtime(
-                    effective_settings, base_cfg.model_copy(deep=True), tools_config=tools_config,
-                    eid="compute",
-                    system_prompt=compute_system_prompt_for(effective_settings),
-                    on_event=lambda ev: holder[0]._on_runtime_event(ev, eid="compute") if holder else None,
+                    effective_settings, cfg, tools_config=tools_config,
+                    eid=stream_eid,
+                    system_prompt=system_prompt,
+                    on_event=lambda ev, _eid=stream_eid: holder[0]._on_runtime_event(ev, eid=_eid) if holder else None,
                     broker=CredentialBroker(),
                     pin_root=config.state_dir / "explain-pinned",
                     icloud_materializer=icloud_materializer,
@@ -634,7 +558,16 @@ class ExplainerBundle(ExplainTurnsMixin):
                     release_lease_factory=lease_factory,
                 )
 
-            compute_runtime_factory = _build_compute_runtime
+            runtime = _runtime_for_stream("main", resolved_rt_cfg)
+            if compute_runtime is None and resolved_compute_factory is None:
+                def _build_compute_runtime() -> ClaudeExplainRuntime:
+                    base_cfg = holder[0]._runtime.config if (holder and holder[0]._runtime is not None) else resolved_rt_cfg
+                    return _runtime_for_stream(
+                        "compute", base_cfg.model_copy(deep=True),
+                        system_prompt=compute_system_prompt_for(effective_settings),
+                    )
+
+                resolved_compute_factory = _build_compute_runtime
         bundle = cls(
             ExplainerEngine(resolved_db),
             transcript_port=transcript_port,
@@ -643,7 +576,8 @@ class ExplainerBundle(ExplainTurnsMixin):
             owns_engine=True,
             runtime_config=resolved_rt_cfg,
             runtime=runtime,
-            compute_runtime_factory=compute_runtime_factory,
+            compute_runtime=compute_runtime,
+            compute_runtime_factory=resolved_compute_factory,
             turn_runner=turn_runner,
             knowledge_vault=knowledge_vault,
             asset_root=resolved_assets,
@@ -772,20 +706,6 @@ class ExplainerBundle(ExplainTurnsMixin):
         else:
             self._runtime_session_key = value
 
-    def register_note_draft(
-        self,
-        event_id: str,
-        *,
-        rel_path: str,
-        content: str,
-        eid: str = "main",
-        title: str = "",
-    ) -> dict[str, Any]:
-        """Stage or append a versioned note draft entry for user preview/approval/dismissal."""
-        record = self._stage_note_draft(event_id, rel_path=rel_path, content=content, eid=eid, title=title)
-        self._persist_state()
-        return record
-
     def _stage_note_draft(
         self,
         event_id: str,
@@ -822,27 +742,6 @@ class ExplainerBundle(ExplainTurnsMixin):
             existing["updated_at"] = time.time()
             record = existing
         return json.loads(json.dumps(record))
-
-    def register_remediation_draft(
-        self,
-        event_id: str,
-        *,
-        command: str,
-        target_sid: str = "",
-        eid: str = "main",
-        turn_id: str = "",
-        summary: str = "",
-        evidence: str = "",
-        expected_pid: Any = None,
-        expected_proc_start: Any = None,
-    ) -> dict[str, Any]:
-        """Stage a remediation card for explicit user fold/save or action=send dispatch."""
-        record = self._stage_remediation_draft(
-            event_id, command=command, target_sid=target_sid, eid=eid, turn_id=turn_id, summary=summary,
-            evidence=evidence, expected_pid=expected_pid, expected_proc_start=expected_proc_start,
-        )
-        self._persist_state()
-        return record
 
     def _stage_remediation_draft(
         self,
@@ -897,8 +796,8 @@ class ExplainerBundle(ExplainTurnsMixin):
         if self._state_file is None or not self._state_file.is_file():
             return
         try:
-            raw = json.loads(self._state_file.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            raw = load_json_object(self._state_file, missing=None, on_invalid="default", default=None)
+        except OSError:
             return
         if not isinstance(raw, dict):
             return
@@ -922,9 +821,8 @@ class ExplainerBundle(ExplainTurnsMixin):
                 str(k): dict(v) for k, v in raw["runtime_state"].items() if isinstance(v, dict)
             }
 
-    def _state_payload_bytes(self) -> bytes:
-        # Serialize on the event loop so worker threads never iterate live dicts.
-        payload = {
+    def _state_payload(self) -> dict[str, Any]:
+        return {
             "excluded_turns": {k: sorted(v) for k, v in self._excluded_turns.items()},
             "deleted_turns": {k: sorted(v) for k, v in self._deleted_turns.items()},
             "sessions": self._sessions,
@@ -932,7 +830,10 @@ class ExplainerBundle(ExplainTurnsMixin):
             "remediation_drafts": self._remediation_drafts,
             "runtime_state": self._runtime_state,
         }
-        return json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+
+    def _state_payload_bytes(self) -> bytes:
+        # Serialize on the event loop so worker threads never iterate live dicts.
+        return json.dumps(self._state_payload(), ensure_ascii=False, indent=2).encode("utf-8") + b"\n"
 
     def _write_state_bytes(self, data: bytes) -> None:
         if self._state_file is None:
@@ -942,7 +843,47 @@ class ExplainerBundle(ExplainTurnsMixin):
     def _persist_state(self) -> None:
         if self._state_file is None:
             return
-        self._write_state_bytes(self._state_payload_bytes())
+        write_json_private(self._state_file, self._state_payload())
+
+    async def explain_deliveries(
+        self,
+        subscription: Any,
+        *,
+        timeout_s: float,
+        include_initial_snapshot: bool,
+        only_tracked_jobs: bool,
+        include_refresh_marker: bool,
+    ) -> AsyncIterator[tuple[str, Any]]:
+        """Yield watch deliveries (``keepalive``, ``event``, or ``snapshot``) honoring the start policy."""
+        snapshot_pending = include_initial_snapshot
+        while True:
+            try:
+                event = await subscription.get(timeout=timeout_s)
+            except TimeoutError:
+                yield ("keepalive", None)
+                continue
+            yield ("event", event)
+            if not snapshot_pending:
+                continue
+            snapshot_pending = False
+            frames: list[dict[str, Any]] = []
+            if include_refresh_marker and (self._job_meta or self._runtime is not None):
+                frames.append({"type": "explain_stream_refresh", "reason": "watch_sync"})
+            if not only_tracked_jobs or self._job_meta:
+                jobs = await asyncio.to_thread(lambda: self._engine.list_recent_jobs(limit=200))
+                for job in jobs:
+                    if only_tracked_jobs and job.attempt_id not in self._job_meta:
+                        continue
+                    frames.append({"type": "explain_job", **self._enrich_job(job)})
+            for rt in self._all_runtimes():
+                snap = rt.status_snapshot()
+                frames.append({
+                    "type": "explain_runtime_status",
+                    "eid": snap.get("eid", "main"),
+                    "status": snap,
+                })
+            if frames:
+                yield ("snapshot", frames)
 
     def _context_revision(self, eid: str) -> str:
         payload = {
@@ -1084,121 +1025,81 @@ class ExplainerBundle(ExplainTurnsMixin):
         lean_root = self._lean_root if self._lean_root is not None else context.config.docs_root
         docs_root = context.config.docs_root
 
-        class _JobsHandler(context.base_handler):
-            async def get(self) -> None:
-                attempt_id = self.get_query_argument("attempt_id", None)
-                if attempt_id is not None:
-                    job = await self._run(engine.get_job, attempt_id)
-                    if job is None:
-                        raise web.HTTPError(404)
-                    self.write(asdict(job))
-                    return
-                raw_offset = self.get_query_argument("offset", "0")
-                raw_limit = self.get_query_argument("limit", "50")
-                try:
-                    offset, limit = int(raw_offset), int(raw_limit)
-                except ValueError:
-                    raise web.HTTPError(400) from None
-                jobs = await self._run(lambda: engine.list_jobs(offset=offset, limit=limit))
-                turn_ids = list(dict.fromkeys(job.turn_id for job in jobs))
-
-                def _read_turns_and_meta():
-                    turns = []
-                    for tid in turn_ids:
-                        state = engine.get_turn_state(tid)
-                        if state is not None:
-                            turns.append(asdict(state))
-                    return turns, engine._epoch, engine._bus._seq
-
-                turns, bus_epoch, seq = await self._run(_read_turns_and_meta)
-                self.write({
-                    "bus_epoch": bus_epoch,
-                    "seq": seq,
-                    "jobs": [asdict(job) for job in jobs],
-                    "turns": turns,
-                })
-
-            async def post(self) -> None:
-                try:
-                    req = _StartJobRequest.model_validate(self._json())
-                except ValidationError:
-                    raise web.HTTPError(400) from None
-                job = await self._run(engine.start_job, req.turn_id)
-                self.set_status(201)
-                self.write(asdict(job))
-
-        class _CancelHandler(context.base_handler):
-            async def post(self) -> None:
-                try:
-                    req = _CancelJobRequest.model_validate(self._json())
-                except ValidationError:
-                    raise web.HTTPError(400) from None
-                job = await self._run(engine.cancel_job, req.attempt_id, req.generation)
+        async def _get_jobs(self):
+            attempt_id = self.get_query_argument("attempt_id", None)
+            if attempt_id is not None:
+                job = await self._run(engine.get_job, attempt_id)
                 if job is None:
-                    self.set_status(409)
-                    self.write({"canceled": False})
-                    return
-                self.write({"canceled": True, "job": asdict(job)})
+                    raise web.HTTPError(404)
+                return asdict(job)
+            raw_offset = self.get_query_argument("offset", "0")
+            raw_limit = self.get_query_argument("limit", "50")
+            try:
+                offset, limit = int(raw_offset), int(raw_limit)
+            except ValueError:
+                raise web.HTTPError(400) from None
+            jobs = await self._run(lambda: engine.list_jobs(offset=offset, limit=limit))
+            turn_ids = list(dict.fromkeys(job.turn_id for job in jobs))
 
-        class _RetryHandler(context.base_handler):
-            async def post(self) -> None:
-                try:
-                    req = _StartJobRequest.model_validate(self._json())
-                except ValidationError:
-                    raise web.HTTPError(400) from None
+            def _read_turns_and_meta():
+                turns = []
+                for tid in turn_ids:
+                    state = engine.get_turn_state(tid)
+                    if state is not None:
+                        turns.append(asdict(state))
+                return turns, engine._epoch, engine._bus._seq
 
-                def _retry():
-                    try:
-                        return engine.start_retry_job(req.turn_id)
-                    except LookupError as exc:
-                        raise FileNotFoundError(str(exc)) from exc
+            turns, bus_epoch, seq = await self._run(_read_turns_and_meta)
+            return {
+                "bus_epoch": bus_epoch,
+                "seq": seq,
+                "jobs": [asdict(job) for job in jobs],
+                "turns": turns,
+            }
 
-                job = await self._run(_retry)
-                self.set_status(201)
-                self.write(asdict(job))
+        async def _start_job(self, *, retry: bool = False):
+            req = self._validated_json(_StartJobRequest)
+            operation = bundle._start_retry_job_or_404 if retry else engine.start_job
+            return 201, asdict(await self._run(operation, req.turn_id))
 
-        class _SwitchHandler(context.base_handler):
-            async def post(self) -> None:
-                try:
-                    req = _SwitchAttemptRequest.model_validate(self._json())
-                except ValidationError:
-                    raise web.HTTPError(400) from None
-                state = await self._run(
-                    lambda: engine.switch_attempt(req.turn_id, req.attempt_id, expected_rev=req.expected_rev)
+        async def _cancel_job(self):
+            req = self._validated_json(_CancelJobRequest)
+            job = await self._run(engine.cancel_job, req.attempt_id, req.generation)
+            if job is None:
+                return 409, {"canceled": False}
+            return {"canceled": True, "job": asdict(job)}
+
+        async def _switch_attempt(self):
+            req = self._validated_json(_SwitchAttemptRequest)
+            state = await self._run(
+                lambda: engine.switch_attempt(req.turn_id, req.attempt_id, expected_rev=req.expected_rev)
+            )
+            if state is None:
+                current = await self._run(engine.get_turn_state, req.turn_id)
+                return 409, {"switched": False, "current": asdict(current) if current is not None else None}
+            return {"switched": True, "state": asdict(state)}
+
+        async def _handoff(self):
+            req = self._validated_json(_HandoffRequest)
+            if transcript_port is None:
+                raise web.HTTPError(503)
+
+            def _authorize_and_consume():
+                ticket = handoff.authorize_from_transcript(
+                    transcript_port, req.session_id, req.turn_id, req.concept
                 )
-                if state is None:
-                    current = await self._run(engine.get_turn_state, req.turn_id)
-                    self.set_status(409)
-                    self.write({"switched": False, "current": asdict(current) if current is not None else None})
-                    return
-                self.write({"switched": True, "state": asdict(state)})
+                if ticket is None:
+                    return None, None
+                decision = handoff.consume_for_dispatch(ticket.ticket_id, ticket.witness, req.dedup_key)
+                return ticket, decision
 
-        class _HandoffHandler(context.base_handler):
-            async def post(self) -> None:
-                try:
-                    req = _HandoffRequest.model_validate(self._json())
-                except ValidationError:
-                    raise web.HTTPError(400) from None
-                if transcript_port is None:
-                    raise web.HTTPError(503)
+            ticket, decision = await self._run(_authorize_and_consume)
+            if ticket is None or decision is None:
+                return 403, {"allowed": False, "reason": "unverified_transcript_witness"}
+            return (200 if decision.allowed else 409), {
+                "allowed": decision.allowed, "reason": decision.reason, "ticket_id": ticket.ticket_id,
+            }
 
-                def _authorize_and_consume():
-                    ticket = handoff.authorize_from_transcript(
-                        transcript_port, req.session_id, req.turn_id, req.concept
-                    )
-                    if ticket is None:
-                        return None, None
-                    decision = handoff.consume_for_dispatch(ticket.ticket_id, ticket.witness, req.dedup_key)
-                    return ticket, decision
-
-                ticket, decision = await self._run(_authorize_and_consume)
-                if ticket is None or decision is None:
-                    self.set_status(403)
-                    self.write({"allowed": False, "reason": "unverified_transcript_witness"})
-                    return
-                if not decision.allowed:
-                    self.set_status(409)
-                self.write({"allowed": decision.allowed, "reason": decision.reason, "ticket_id": ticket.ticket_id})
 
         class _WatchHandler(context.base_handler):
             _subscription = None
@@ -1209,63 +1110,31 @@ class ExplainerBundle(ExplainTurnsMixin):
 
                 raw_id = self.request.headers.get("Last-Event-ID")
                 cursor = raw_id if raw_id is not None else self.get_query_argument("after", None)
-                after_epoch = self.get_query_argument("epoch", None)
                 try:
                     after = int(cursor) if cursor is not None else None
                 except ValueError:
                     raise web.HTTPError(400) from None
-                sub = engine.subscribe(after_seq=after, after_epoch=after_epoch)
+                sub = engine.subscribe(after_seq=after, after_epoch=self.get_query_argument("epoch", None))
                 self._subscription = sub
                 self.set_header("Content-Type", "text/event-stream; charset=UTF-8")
                 self.set_header("X-Accel-Buffering", "no")
-                snapshot_sent = after is not None
                 try:
                     self.write(SseFramer.encode_comment("connected"))
                     await self.flush()
-                    while True:
-                        try:
-                            event = await sub.get(timeout=15)
-                        except TimeoutError:
+                    async for kind, item in bundle.explain_deliveries(
+                        sub, timeout_s=15, include_initial_snapshot=(after is None),
+                        only_tracked_jobs=True, include_refresh_marker=True,
+                    ):
+                        if kind == "keepalive":
                             self.write(SseFramer.encode_comment())
-                            await self.flush()
-                            continue
-                        payload_obj = dict(event.data) if isinstance(event.data, Mapping) else {"value": event.data}
-                        if "type" not in payload_obj:
-                            payload_obj["type"] = event.event
-                        # Emit unnamed SSE data: frames for explain_* UI events (EventSource.onmessage parity);
-                        # preserve named WatchHub/engine protocol events (watch_sync/resync/job_*/attempt_switched).
-                        sse_event_name = None if event.event.startswith("explain_") else event.event
-                        self.write(SseFramer.encode(
-                            SseEvent(id=str(event.seq), event=sse_event_name, data=json.dumps(payload_obj, ensure_ascii=False))
-                        ))
-                        if not snapshot_sent:
-                            snapshot_sent = True
-                            # Only push active/legacy snapshots after watch_sync when runtime/jobs exist.
-                            if bundle._job_meta or bundle._runtime is not None:
-                                self.write(SseFramer.encode(SseEvent(
-                                    event=None,
-                                    data=json.dumps({"type": "explain_stream_refresh", "reason": "watch_sync"},
-                                                    ensure_ascii=False),
-                                )))
-                            if bundle._job_meta:
-                                jobs = await asyncio.to_thread(lambda: engine.list_recent_jobs(limit=200))
-                                for job in jobs:
-                                    if job.attempt_id in bundle._job_meta:
-                                        j_snap = bundle._enrich_job(job)
-                                        self.write(SseFramer.encode(SseEvent(
-                                            event=None,
-                                            data=json.dumps({"type": "explain_job", **j_snap}, ensure_ascii=False),
-                                        )))
-                            for rt in bundle._all_runtimes():
-                                snap = rt.status_snapshot()
-                                self.write(SseFramer.encode(SseEvent(
-                                    event=None,
-                                    data=json.dumps({
-                                        "type": "explain_runtime_status",
-                                        "eid": snap.get("eid", "main"),
-                                        "status": snap,
-                                    }, ensure_ascii=False),
-                                )))
+                        elif kind == "event":
+                            payload_obj = dict(item.data) if isinstance(item.data, Mapping) else {"value": item.data}
+                            payload_obj.setdefault("type", item.event)
+                            sse_name = None if item.event.startswith("explain_") else item.event
+                            self.write(SseFramer.encode(SseEvent(id=str(item.seq), event=sse_name, data=json.dumps(payload_obj, ensure_ascii=False))))
+                        else:
+                            for frame in item:
+                                self.write(SseFramer.encode(SseEvent(event=None, data=json.dumps(frame, ensure_ascii=False))))
                         await self.flush()
                 except (StopAsyncIteration, iostream.StreamClosedError):
                     return
@@ -1280,10 +1149,7 @@ class ExplainerBundle(ExplainTurnsMixin):
 
         class _LeanHandler(context.base_handler):
             async def post(self) -> None:
-                try:
-                    req = _LeanRequest.model_validate(self._json())
-                except ValidationError:
-                    raise web.HTTPError(400) from None
+                req = self._validated_json(_LeanRequest)
                 if isinstance(req.timeout, bool) or not math.isfinite(req.timeout) or req.timeout <= 0 or req.timeout > 120:
                     raise web.HTTPError(400)
 
@@ -1332,10 +1198,7 @@ class ExplainerBundle(ExplainTurnsMixin):
                 self.finish(await self._run(self._payload))
 
             async def post(self) -> None:
-                try:
-                    req = _ConfigUpdateRequest.model_validate(self._json())
-                except ValidationError:
-                    raise web.HTTPError(400) from None
+                req = self._validated_json(_ConfigUpdateRequest)
                 updates = req.model_dump(exclude_none=True)
                 knowledge_cfg = getattr(bundle._knowledge_services, "config_snapshot", None)
                 kb = knowledge_cfg() if callable(knowledge_cfg) else {}
@@ -1401,7 +1264,9 @@ class ExplainerBundle(ExplainTurnsMixin):
                     limit = max(1, min(int(raw_limit), 200))
                 except ValueError:
                     raise web.HTTPError(400) from None
-                events_snap = json.loads(json.dumps(bundle._sessions.get(eid, [])))
+                # Slice and project directly from a shallow snapshot on the loop instead of
+                # JSON-round-tripping the entire stream and every draft before slicing.
+                events_snap = list(bundle._sessions.get(eid, ()))
                 excluded_snap = set(bundle._excluded_turns.get(eid, set()))
                 deleted_snap = set(bundle._deleted_turns.get(eid, set()))
                 rt_obj = bundle._runtime_for(eid, create=False)
@@ -1416,15 +1281,22 @@ class ExplainerBundle(ExplainTurnsMixin):
                         **bundle._effective_config(context).model_dump(mode="json"),
                     }
                 )
-                notes_snap = json.loads(json.dumps(
-                    [d for d in bundle._note_drafts.values() if d.get("eid", "main") == eid]))
-                fixes_snap = json.loads(json.dumps(
-                    [d for d in bundle._remediation_drafts.values() if d.get("eid", "main") == eid]))
-                payload = await self._run(lambda: project_stream(
-                    eid, events_snap, excluded=excluded_snap, deleted=deleted_snap, note_drafts=notes_snap,
-                    remediation_drafts=fixes_snap, offset=offset, limit=limit, query=query, around=around,
-                    sess_root=bundle._sess_root_path(), explain_cwd=bundle._explain_cwd_real(),
-                ))
+                notes_snap = [d for d in bundle._note_drafts.values() if d.get("eid", "main") == eid]
+                fixes_snap = [d for d in bundle._remediation_drafts.values() if d.get("eid", "main") == eid]
+                sess_root = bundle._sess_root_path()
+                explain_cwd = bundle._explain_cwd_real()
+                # Only offload when native JSONL disk inspection is configured; otherwise slicing is pure in-memory.
+                if sess_root and explain_cwd:
+                    payload = await self._run(lambda: project_stream(
+                        eid, events_snap, excluded=excluded_snap, deleted=deleted_snap, note_drafts=notes_snap,
+                        remediation_drafts=fixes_snap, offset=offset, limit=limit, query=query, around=around,
+                        sess_root=sess_root, explain_cwd=explain_cwd,
+                    ))
+                else:
+                    payload = project_stream(
+                        eid, events_snap, excluded=excluded_snap, deleted=deleted_snap, note_drafts=notes_snap,
+                        remediation_drafts=fixes_snap, offset=offset, limit=limit, query=query, around=around,
+                    )
                 persisted_sid = str((bundle._runtime_state.get(eid) or {}).get("active_session_id") or "")
                 payload["runtime_state"] = {
                     "eid": eid,
@@ -1472,13 +1344,6 @@ class ExplainerBundle(ExplainTurnsMixin):
                     return
                 turn_id = (req.turn_id or f"turn-{uuid4().hex[:10]}").strip()
                 job = await self._run(engine.start_job, turn_id)
-
-                def _build_prompt(*, include_prior: bool) -> str | list[dict[str, Any]]:
-                    text = bundle._build_native_prompt(
-                        eid, req, before_turn=turn_id, preview_header=preview_header, include_prior=include_prior,
-                    )
-                    return [{"type": "text", "text": text}, *image_blocks] if image_blocks else text
-
                 source_sid = "" if req.preview_ref is not None else req.source_sid.strip()
                 model_alias = bundle._ui_config["model_alias"]
                 effort = bundle._ui_config["main_effort"]
@@ -1522,22 +1387,13 @@ class ExplainerBundle(ExplainTurnsMixin):
                 allowed.update(
                     str(r["sid"]) for r in clean_context_refs if r.get("kind") == "session" and r.get("sid")
                 )
-                snapshot = bundle._job_snapshot(job, eid=eid, kind="ask", source_sid=source_sid, status="running")
-                bundle._emit_engine_event("explain_job", snapshot)
-                task = bundle._start_attempt_task(bundle._run_attempt(
-                    eid=eid, turn_id=turn_id, job=job, kind="ask", prompt_builder=_build_prompt,
+                outcome = await bundle.enqueue_attempt(
+                    eid=eid, turn_id=turn_id, job=job, kind="ask", req=req,
+                    preview_header=preview_header, image_blocks=image_blocks,
                     allowed_sids=frozenset(allowed), event_record=event_record,
                     model_alias=model_alias, effort=effort, source_sid=source_sid,
-                ), job, eid)
-                if req.background:
-                    self.finish({"ok": True, "eid": eid, "turn_id": turn_id, "job": snapshot})
-                    return
-                try:
-                    outcome = await asyncio.shield(task)
-                except asyncio.CancelledError:
-                    outcome = {"ok": False, "eid": eid, "turn_id": turn_id, "attempt_id": job.attempt_id,
-                               "error": "Canceled by user.", "result": "", "blocks": [],
-                               "job": bundle._job_snapshot(job, eid=eid, kind="ask", status="canceled")}
+                    background=bool(req.background),
+                )
                 self.finish(outcome)
 
         class _LeanVerifyHandler(context.base_handler):
@@ -1585,10 +1441,7 @@ class ExplainerBundle(ExplainTurnsMixin):
 
         class _PreviewResolveHandler(context.base_handler):
             async def post(self) -> None:
-                try:
-                    req = _PreviewResolveRequest.model_validate(self._json())
-                except ValidationError:
-                    raise web.HTTPError(400) from None
+                req = self._validated_json(_PreviewResolveRequest)
                 raw_rel = req.rel_path.strip()
                 if not raw_rel or _is_sensitive_path(raw_rel):
                     raise web.HTTPError(400)
@@ -1630,10 +1483,7 @@ class ExplainerBundle(ExplainTurnsMixin):
 
         class _EventContextHandler(context.base_handler):
             async def post(self) -> None:
-                try:
-                    req = _EventContextRequest.model_validate(self._json())
-                except ValidationError:
-                    raise web.HTTPError(400) from None
+                req = self._validated_json(_EventContextRequest)
                 tid = _normalize_turn_id(req.turn_id or req.event_id or "")
                 if not tid:
                     raise web.HTTPError(400)
@@ -1678,10 +1528,7 @@ class ExplainerBundle(ExplainTurnsMixin):
 
         class _EventDeleteHandler(context.base_handler):
             async def post(self) -> None:
-                try:
-                    req = _EventDeleteRequest.model_validate(self._json())
-                except ValidationError:
-                    raise web.HTTPError(400) from None
+                req = self._validated_json(_EventDeleteRequest)
                 tid = _normalize_turn_id(req.turn_id or req.event_id or "")
                 if not tid:
                     raise web.HTTPError(400)
@@ -1829,41 +1676,20 @@ class ExplainerBundle(ExplainTurnsMixin):
                     self.finish({"ok": False, "error": "bad_request", "detail": str(exc)})
                     return
 
-                def _retry():
-                    try:
-                        return engine.start_retry_job(tid)
-                    except LookupError as exc:
-                        raise FileNotFoundError(str(exc)) from exc
-
-                job = await self._run(_retry)
+                job = await self._run(bundle._start_retry_job_or_404, tid)
                 bundle._open_attempt(record, job, model_alias=model_alias, effort=effort)
-
-                def _build_retry_prompt(*, include_prior: bool) -> str | list[dict[str, Any]]:
-                    text = bundle._build_native_prompt(
-                        eid, req, before_turn=tid, preview_header=preview_header, include_prior=include_prior,
-                    )
-                    return [{"type": "text", "text": text}, *image_blocks] if image_blocks else text
-
                 source_sid = str(record.get("source_sid") or "")
                 allowed = {sid for sid in (source_sid, candidate_sid) if sid}
                 allowed.update(
                     str(r["sid"]) for r in clean_context_refs if r.get("kind") == "session" and r.get("sid")
                 )
-                snapshot = bundle._job_snapshot(job, eid=eid, kind="retry", source_sid=source_sid, status="running")
-                bundle._emit_engine_event("explain_job", snapshot)
-                task = bundle._start_attempt_task(bundle._run_attempt(
-                    eid=eid, turn_id=tid, job=job, kind="retry", prompt_builder=_build_retry_prompt,
+                outcome = await bundle.enqueue_attempt(
+                    eid=eid, turn_id=tid, job=job, kind="retry", req=req,
+                    preview_header=preview_header, image_blocks=image_blocks,
                     allowed_sids=frozenset(allowed), event_record=record,
                     model_alias=model_alias, effort=effort, source_sid=source_sid,
-                ), job, eid)
-                if body.get("background", True) is True:
-                    self.finish({"ok": True, "job": snapshot})
-                    return
-                try:
-                    outcome = await asyncio.shield(task)
-                except asyncio.CancelledError:
-                    outcome = {"ok": False, "eid": eid, "turn_id": tid, "error": "Canceled by user.",
-                               "job": bundle._job_snapshot(job, eid=eid, kind="retry", status="canceled")}
+                    background=(body.get("background", True) is True),
+                )
                 self.finish(outcome)
 
         class _TurnAttemptHandler(context.base_handler):
@@ -1965,10 +1791,7 @@ class ExplainerBundle(ExplainTurnsMixin):
 
         class _StopTaskHandler(context.base_handler):
             async def post(self) -> None:
-                try:
-                    req = _StopTaskRequest.model_validate(self._json())
-                except ValidationError:
-                    raise web.HTTPError(400) from None
+                req = self._validated_json(_StopTaskRequest)
                 if not req.task_id.strip():
                     raise web.HTTPError(400)
                 stopped = False
@@ -2211,10 +2034,7 @@ class ExplainerBundle(ExplainTurnsMixin):
 
         class _NotePreviewHandler(context.base_handler):
             async def post(self) -> None:
-                try:
-                    req = _NotePreviewRequest.model_validate(self._json())
-                except ValidationError:
-                    raise web.HTTPError(400) from None
+                req = self._validated_json(_NotePreviewRequest)
                 if req.rel_path is None and req.content is None and req.event_id.strip() not in bundle._note_drafts:
                     try:
                         preview = await asyncio.to_thread(bundle._note_preview_from_turn, req.eid.strip() or "main",
@@ -2253,10 +2073,7 @@ class ExplainerBundle(ExplainTurnsMixin):
 
         class _NoteApproveHandler(context.base_handler):
             async def post(self) -> None:
-                try:
-                    req = _NoteApproveRequest.model_validate(self._json())
-                except ValidationError:
-                    raise web.HTTPError(400) from None
+                req = self._validated_json(_NoteApproveRequest)
                 if not req.rel_path.strip() or not req.content.strip():
                     raise web.HTTPError(400)
                 if bundle._knowledge_vault is None:
@@ -2345,10 +2162,7 @@ class ExplainerBundle(ExplainTurnsMixin):
 
         class _NoteDismissOrVersionHandler(context.base_handler):
             async def post(self) -> None:
-                try:
-                    req = _NoteDismissOrVersionRequest.model_validate(self._json())
-                except ValidationError:
-                    raise web.HTTPError(400) from None
+                req = self._validated_json(_NoteDismissOrVersionRequest)
                 draft = bundle._note_drafts.get(req.event_id.strip())
                 if draft is None:
                     raise web.HTTPError(404)
@@ -2449,10 +2263,7 @@ class ExplainerBundle(ExplainTurnsMixin):
 
         class _RemediateFoldHandler(context.base_handler):
             async def post(self) -> None:
-                try:
-                    req = _RemediateFoldRequest.model_validate(self._json())
-                except ValidationError:
-                    raise web.HTTPError(400) from None
+                req = self._validated_json(_RemediateFoldRequest)
                 action = req.action.strip().lower()
                 if action == "version":
                     self.set_status(400)
@@ -2478,15 +2289,13 @@ class ExplainerBundle(ExplainTurnsMixin):
                 self.set_header("Cache-Control", "no-store")
                 self.write({"ok": True, "meta": bundle._stream_meta(eid), "proposal": remediation_proposal(draft)})
 
-        class _AssetHandler(context.base_handler):
-            async def get(self, rel_path: str) -> None:
-                if bundle._asset_fd is None:
-                    raise web.HTTPError(404)
-                if not rel_path or "\x00" in rel_path or _is_sensitive_path(rel_path):
-                    raise web.HTTPError(404)
-                data = await self._run(read_scoped_asset, bundle._asset_fd, rel_path)
-                _apply_asset_headers(self, rel_path)
-                self.write(data)
+        async def _get_asset(self, rel_path: str):
+            if bundle._asset_fd is None:
+                raise web.HTTPError(404)
+            if not rel_path or "\x00" in rel_path or _is_sensitive_path(rel_path):
+                raise web.HTTPError(404)
+            data = await self._run(read_scoped_asset, bundle._asset_fd, rel_path)
+            return 200, data, asset_response_headers(rel_path, cache_policy="no-store")
 
         class _ExplainWatchSocket(websocket.WebSocketHandler, context.base_handler):
             """Authenticated WebSocket watch mirroring /api/explain/watch (Origin -> 4403, auth -> 4401)."""
@@ -2534,45 +2343,20 @@ class ExplainerBundle(ExplainTurnsMixin):
                 sub = self._subscription
                 if sub is None:
                     return
-                initial_sent = False
                 try:
-                    while True:
-                        try:
-                            # First frame is watch_sync (or replay/resync); idle waits only produce keepalives.
-                            ev = await sub.get(timeout=bundle._ws_keepalive_s)
-                        except TimeoutError:
+                    async for kind, item in bundle.explain_deliveries(
+                        sub, timeout_s=bundle._ws_keepalive_s, include_initial_snapshot=True,
+                        only_tracked_jobs=False, include_refresh_marker=False,
+                    ):
+                        if kind == "keepalive":
                             await self.write_message(json.dumps({"type": "ping"}))
-                            continue
-                        data_dict = dict(ev.data) if isinstance(ev.data, Mapping) else {}
-                        if ev.event == "watch_sync":
-                            frame: dict[str, Any] = {
-                                **data_dict,
-                                "seq": ev.seq,
-                                "event": ev.event,
-                                "type": "explain_stream_refresh",
-                                "reason": "watch_sync",
-                            }
+                        elif kind == "event":
+                            data_dict = dict(item.data) if isinstance(item.data, Mapping) else {}
+                            extra = {"type": "explain_stream_refresh", "reason": "watch_sync"} if item.event == "watch_sync" else {"type": item.event}
+                            await self.write_message(json.dumps({**data_dict, "seq": item.seq, "event": item.event, **extra}, ensure_ascii=False))
                         else:
-                            frame = {
-                                **data_dict,
-                                "seq": ev.seq,
-                                "event": ev.event,
-                                "type": ev.event,
-                            }
-                        await self.write_message(json.dumps(frame, ensure_ascii=False))
-                        if not initial_sent:
-                            initial_sent = True
-                            jobs = await asyncio.to_thread(lambda: engine.list_recent_jobs(limit=200))
-                            for job in jobs:
-                                j_snap = bundle._enrich_job(job)
-                                await self.write_message(json.dumps({"type": "explain_job", **j_snap}, ensure_ascii=False))
-                            for rt in bundle._all_runtimes():
-                                snap = rt.status_snapshot()
-                                await self.write_message(json.dumps({
-                                    "type": "explain_runtime_status",
-                                    "eid": snap.get("eid", "main"),
-                                    "status": snap,
-                                }, ensure_ascii=False))
+                            for snap_frame in item:
+                                await self.write_message(json.dumps(snap_frame, ensure_ascii=False))
                 except (StopAsyncIteration, asyncio.CancelledError, websocket.WebSocketClosedError):
                     return
                 finally:
@@ -2585,13 +2369,13 @@ class ExplainerBundle(ExplainTurnsMixin):
                 if self._pump is not None and not self._pump.done():
                     self._pump.cancel()
 
+        route, base = context.route_factory, context.base_handler
         return (
-            # Existing Wave 5/6 routes (100% preserved, with optional trailing /?)
-            (r"/api/explain/jobs/?", _JobsHandler),
-            (r"/api/explain/jobs/cancel/?", _CancelHandler),
-            (r"/api/explain/jobs/retry/?", _RetryHandler),
-            (r"/api/explain/attempts/switch/?", _SwitchHandler),
-            (r"/api/explain/handoff/?", _HandoffHandler),
+            (r"/api/explain/jobs/?", route(base, get=_get_jobs, post=_start_job)),
+            (r"/api/explain/jobs/cancel/?", route(base, post=_cancel_job)),
+            (r"/api/explain/jobs/retry/?", route(base, post=partial(_start_job, retry=True))),
+            (r"/api/explain/attempts/switch/?", route(base, post=_switch_attempt)),
+            (r"/api/explain/handoff/?", route(base, post=_handoff)),
             (r"/api/explain/watch/?", _WatchHandler),
             (r"/api/explain/lean/?", _LeanHandler),
             (r"/api/lean/verify/?", _LeanVerifyHandler),
@@ -2617,7 +2401,7 @@ class ExplainerBundle(ExplainTurnsMixin):
             (r"/api/explain/note/version/?", _NoteDismissOrVersionHandler),
             (r"/api/explain/remediate/?", _RemediateHandler),
             (r"/api/explain/remediate/fold/?", _RemediateFoldHandler),
-            (r"/api/explain/asset/(.+)", _AssetHandler),
+            (r"/api/explain/asset/(.+)", route(base, get=_get_asset)),
             (r"/ws/explain/?", _ExplainWatchSocket),
         )
 

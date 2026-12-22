@@ -10,7 +10,7 @@ the configured tmux socket with bracketed paste followed by Enter.
 from __future__ import annotations
 
 import collections
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 import glob
 import json
 import os
@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Literal
 import uuid
 
+from mpcore.fs import iter_tail_lines_reverse
 from mpcore.process import run_argv
 from mpcore.tmux import TmuxClient, TmuxTarget
 from mptranscripts.inbox import InboxError, deliver_inbox_message
@@ -88,24 +89,26 @@ def _pane_lines(tmux_socket: str, tmux_bin: str) -> list[str]:
     return result.stdout.decode("utf-8", errors="replace").splitlines()
 
 
-def _tail_pending_tool(transcript_path: str) -> str | None:
+def _iter_tail_json_entries(transcript_path: str, *, max_bytes: int) -> Iterator[dict[str, Any]]:
     if not transcript_path or not os.path.isfile(transcript_path):
-        return None
+        return
     try:
-        with open(transcript_path, "rb") as handle:
-            handle.seek(0, os.SEEK_END)
-            handle.seek(max(0, handle.tell() - _PENDING_TOOL_TAIL))
-            raw = handle.read()
+        for line in iter_tail_lines_reverse(transcript_path, max_bytes=max_bytes):
+            if not line:
+                continue
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(entry, dict):
+                yield entry
     except OSError:
-        return None
+        return
+
+
+def _tail_pending_tool(transcript_path: str) -> str | None:
     answered: set[str] = set()
-    for line in reversed(raw.splitlines()):
-        try:
-            entry = json.loads(line)
-        except ValueError:
-            continue
-        if not isinstance(entry, dict):
-            continue
+    for entry in _iter_tail_json_entries(transcript_path, max_bytes=_PENDING_TOOL_TAIL):
         kind = entry.get("type")
         msg = entry.get("message") if isinstance(entry.get("message"), dict) else {}
         content = msg.get("content")
@@ -313,25 +316,14 @@ class SessionSnapshotter:
     def read_recent_turns(self, sid: str, *, limit: int = 8, max_chars: int = 8000) -> list[dict[str, str]]:
         """Read up to ``limit`` recent user/assistant turns from the last 256 KiB of the transcript."""
         fp = self.find_transcript_path(sid)
-        if not fp or not os.path.isfile(fp):
-            return []
-        try:
-            with open(fp, "rb") as handle:
-                handle.seek(0, os.SEEK_END)
-                handle.seek(max(0, handle.tell() - _RECENT_TURNS_TAIL))
-                raw = handle.read()
-        except OSError:
+        if not fp:
             return []
         items: list[dict[str, str]] = []
         total = 0
-        for line in reversed(raw.splitlines()):
+        for entry in _iter_tail_json_entries(fp, max_bytes=_RECENT_TURNS_TAIL):
             if len(items) >= limit or total >= max_chars:
                 break
-            try:
-                entry = json.loads(line)
-            except ValueError:
-                continue
-            if not isinstance(entry, dict) or entry.get("isSidechain"):
+            if entry.get("isSidechain"):
                 continue
             kind = entry.get("type")
             if kind not in ("user", "assistant"):

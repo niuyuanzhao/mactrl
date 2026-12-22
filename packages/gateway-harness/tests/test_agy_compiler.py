@@ -7,6 +7,7 @@ from copy import deepcopy
 import json
 import unittest
 
+from mpgateway_harness.identity import antigravity_system_message_preamble
 from mpgateway_harness import agy_compiler
 from mpgateway_harness import (
     DEFAULT_SYSTEM_MESSAGE_PREAMBLE,
@@ -19,7 +20,6 @@ from mpgateway_harness import (
     compile_system_to_agy_xml,
     format_system_message,
     live_agy_coding_full,
-    live_system_message_preamble,
     normalize_mcp_tool_name,
     system_starts_with_agy_identity,
 )
@@ -226,19 +226,19 @@ def _anthropic_to_openai_wire(body: dict) -> dict:
 class ConstantsAndHelpersTests(unittest.TestCase):
     def test_live_helpers_and_fallbacks(self):
         self.assertIn("<SYSTEM_MESSAGE>", DEFAULT_SYSTEM_MESSAGE_PREAMBLE)
-        self.assertIn("<SYSTEM_MESSAGE>", live_system_message_preamble())
+        self.assertIn("<SYSTEM_MESSAGE>", antigravity_system_message_preamble())
         cf = live_agy_coding_full()
         self.assertTrue(cf.startswith("You are Antigravity"))
         self.assertIn("User requests are enclosed within <USER_REQUEST> tags.", cf)
 
-        self.assertEqual(live_system_message_preamble({}), DEFAULT_SYSTEM_MESSAGE_PREAMBLE)
+        self.assertEqual(antigravity_system_message_preamble({}), DEFAULT_SYSTEM_MESSAGE_PREAMBLE)
         fallback_cf = live_agy_coding_full({})
         self.assertTrue(fallback_cf.startswith("You are Antigravity"))
         self.assertIn("<USER_REQUEST>", fallback_cf)
 
     def test_format_system_message_and_identity_check(self):
         full = format_system_message("hello world", include_preamble=True)
-        self.assertTrue(full.startswith(live_system_message_preamble()))
+        self.assertTrue(full.startswith(antigravity_system_message_preamble()))
         self.assertIn("\n\n<SYSTEM_MESSAGE>\nhello world\n</SYSTEM_MESSAGE>", full)
 
         bare = format_system_message("\nhello world\n", include_preamble=False)
@@ -489,7 +489,7 @@ class MessageEnvelopeCompilerTests(unittest.TestCase):
         b0 = compiled[1]["content"][0]
         self.assertEqual(b0["cache_control"], {"type": "ephemeral"})
         t0 = b0["text"]
-        self.assertEqual(t0.count(live_system_message_preamble()), 1)
+        self.assertEqual(t0.count(antigravity_system_message_preamble()), 1)
         self.assertIn("<SYSTEM_MESSAGE>\n", t0)
         self.assertTrue(t0.endswith("\n</SYSTEM_MESSAGE>"))
         self.assertIn("Workspace and user guidelines:", t0)
@@ -502,7 +502,7 @@ class MessageEnvelopeCompilerTests(unittest.TestCase):
 
         # User[0] block 1: second reminder in same user message omits duplicate preamble!
         t1 = compiled[1]["content"][1]["text"]
-        self.assertNotIn(live_system_message_preamble(), t1)
+        self.assertNotIn(antigravity_system_message_preamble(), t1)
         self.assertEqual(t1, "<SYSTEM_MESSAGE>\nToday's date is 2026-12-05.\n</SYSTEM_MESSAGE>")
 
         # User[0] block 2: genuine user text wrapped in <USER_REQUEST>

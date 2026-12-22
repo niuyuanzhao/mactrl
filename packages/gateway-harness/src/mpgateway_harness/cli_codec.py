@@ -8,6 +8,7 @@ and any historical calls to them are folded into neutral text history.
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
@@ -19,22 +20,15 @@ from typing import Any
 import uuid
 
 from .cli_system import extract_cli_skeleton
-from .continuation import (
-    ParsedReadOutput,
-    _compile_append,
-    _compile_window_edit,
-    _error_result,
-    _is_enoent_error,
-    _locate_chunk_in_window,
-    parse_claude_read_output,
-)
 from .drift_guard import _schema_type_matches
 from .identity import _extracted, _mapping
 from .tool_algebra import (
     ActiveToolMap,
+    AliasReservation,
     CodecFailure,
     ContinuationPlan,
     DirectCall,
+    HistoryView,
     PassthroughCall,
     _forward_ask_user_question,
     _forward_todo_write,
@@ -590,45 +584,6 @@ def _decode_call(
     return DirectCall(client, data)
 
 
-def synthesize_cli_step2(
-    call_id: str,
-    plan: ContinuationPlan,
-    result: dict[str, Any],
-    *,
-    external_truncated: bool = False,
-    parsed_override: ParsedReadOutput | None = None,
-) -> tuple[DirectCall | None, dict[str, Any] | None]:
-    """Synthesize step 2 (Write/Edit) or a short-circuit error from the step-1 Read result."""
-    args = plan.orig_input
-    path = args["Path"]
-    if result.get("is_error"):
-        if plan.kind != "edit_full_file" and _is_enoent_error(result):
-            return DirectCall("Write", {"file_path": path, "content": args["Content"]}), None
-        return None, {**result, "tool_use_id": call_id}
-    if plan.kind == "cli_create":
-        return None, _error_result(call_id, "File already exists and Overwrite is false.")
-    parsed = parsed_override if parsed_override is not None else parse_claude_read_output(
-        result.get("content"), external_truncated=external_truncated
-    )
-    if plan.kind == "cli_append":
-        call, err = _compile_append(path, args["Content"], parsed)
-    else:
-        if parsed.truncated:
-            return None, _error_result(
-                call_id,
-                f"Cannot apply multi-edit to {path}: file Read was truncated and could not be completed. "
-                "Use single-target edit_file(Path, Target, Replacement) calls instead of Edits.",
-            )
-        spans = []
-        for edit in args["Edits"]:
-            found = _locate_chunk_in_window(parsed, edit["Target"], None, None, allow_multiple=True, full_file=True)
-            if isinstance(found, str):
-                return None, _error_result(call_id, found)
-            spans.extend((s, e, edit["Replacement"]) for s, e in found)
-        call, err = _compile_window_edit(path, parsed, spans)
-    return (call, None) if call else (None, _error_result(call_id, err))
-
-
 def _digest(value: Any) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
@@ -748,15 +703,12 @@ def _fold_dropped_history(messages: list[dict[str, Any]], allowed_names: set[str
     """Fold any historical tool_use / tool_result not in ``allowed_names`` into neutral text turns."""
     dropped_ids: dict[str, tuple[str, str]] = {}
     for msg in messages:
-        if not isinstance(msg, dict) or msg.get("role") != "assistant":
-            continue
-        content = msg.get("content")
-        if not isinstance(content, list):
+        if not isinstance(msg, dict) or msg.get("role") != "assistant" or not isinstance(msg.get("content"), list):
             continue
         new_blocks: list[dict[str, Any]] = []
         notes: list[str] = []
         changed = False
-        for blk in content:
+        for blk in msg["content"]:
             if isinstance(blk, dict) and blk.get("type") == "tool_use":
                 tname = str(blk.get("name") or "")
                 if tname not in allowed_names:
@@ -770,34 +722,16 @@ def _fold_dropped_history(messages: list[dict[str, Any]], allowed_names: set[str
                     continue
             new_blocks.append(blk)
         if changed:
-            if not new_blocks:
-                text = " ".join(notes) if notes else "Continuing."
-                new_blocks.append({"type": "text", "text": text})
-            msg["content"] = new_blocks
+            msg["content"] = new_blocks or [{"type": "text", "text": " ".join(notes) if notes else "Continuing."}]
 
-    if not dropped_ids:
-        # Still strip any stray tool_reference items from remaining tool_result blocks.
-        for msg in messages:
-            if not isinstance(msg, dict) or msg.get("role") != "user" or not isinstance(msg.get("content"), list):
-                continue
-            for blk in msg["content"]:
-                if isinstance(blk, dict) and blk.get("type") == "tool_result" and isinstance(blk.get("content"), list):
-                    blk["content"] = [
-                        item for item in blk["content"]
-                        if not (isinstance(item, dict) and item.get("type") == "tool_reference")
-                    ]
-        return
-
+    # Single user-side pass: drop paired tool_results and strip stray tool_reference items from remaining results.
     for msg in messages:
-        if not isinstance(msg, dict) or msg.get("role") != "user":
-            continue
-        content = msg.get("content")
-        if not isinstance(content, list):
+        if not isinstance(msg, dict) or msg.get("role") != "user" or not isinstance(msg.get("content"), list):
             continue
         new_blocks = []
         preserved_texts: list[str] = []
         changed = False
-        for blk in content:
+        for blk in msg["content"]:
             if isinstance(blk, dict) and blk.get("type") == "tool_result":
                 tid = str(blk.get("tool_use_id") or "")
                 if tid in dropped_ids:
@@ -839,7 +773,7 @@ class CliToolMap(ActiveToolMap):
 
     def wire_violations(self, wire: dict[str, Any], violations: list[dict[str, str]]) -> list[dict[str, str]]:
         """Enforce strict CLI identity and pure CLI-native + user-MCP tool allowlist with zero passthrough exemptions."""
-        from .agy_compiler import _extract_system_entries
+        from .agy_compiler import _extract_system_entries, _iter_wire_tool_calls
 
         extra: list[dict[str, str]] = []
         sys_entries = _extract_system_entries(wire)
@@ -861,29 +795,9 @@ class CliToolMap(ActiveToolMap):
             if isinstance(name, str) and name not in allowed_wire:
                 extra.append(dict(kind=f"non_cli_tool_on_wire:{name}", location=f"tools[{idx}].name", snippet=name))
 
-        for msg_field in ("messages", "input"):
-            msgs = wire.get(msg_field)
-            if not isinstance(msgs, list):
-                continue
-            for idx, msg in enumerate(msgs):
-                if not isinstance(msg, dict):
-                    continue
-                if msg.get("type") == "function_call":
-                    cname = msg.get("name")
-                    if isinstance(cname, str) and cname not in allowed_wire:
-                        extra.append(dict(kind=f"non_cli_history_tool:{cname}", location=f"{msg_field}[{idx}].name", snippet=cname))
-                for tc_i, tc in enumerate(msg.get("tool_calls") or ()):
-                    if isinstance(tc, dict) and isinstance(tc.get("function"), dict):
-                        cname = tc["function"].get("name")
-                        if isinstance(cname, str) and cname not in allowed_wire:
-                            extra.append(dict(kind=f"non_cli_history_tool:{cname}", location=f"{msg_field}[{idx}].tool_calls[{tc_i}].name", snippet=cname))
-                content = msg.get("content")
-                if isinstance(content, list):
-                    for b_i, blk in enumerate(content):
-                        if isinstance(blk, dict) and blk.get("type") == "tool_use":
-                            cname = blk.get("name")
-                            if isinstance(cname, str) and cname not in allowed_wire:
-                                extra.append(dict(kind=f"non_cli_history_tool:{cname}", location=f"{msg_field}[{idx}].content[{b_i}].name", snippet=cname))
+        for loc, cname in _iter_wire_tool_calls(wire, require_assistant=False):
+            if isinstance(cname, str) and cname not in allowed_wire:
+                extra.append(dict(kind=f"non_cli_history_tool:{cname}", location=loc, snippet=cname))
 
         remaining = [issue for issue in violations if issue["kind"] != "missing_agy_identity"]
         return [*remaining, *extra]
@@ -955,6 +869,7 @@ def project_cli_request(
     scrub_tools: Callable[[list[dict[str, Any]], ActiveToolMap], None] | None = None,
     subagent: dict[str, Any] | None = None,
     caller_id: str = "",
+    history_view: HistoryView | None = None,
 ) -> CliToolMap:
     """Project request tools, history, tool_choice, and MCP names in-place onto a strict CLI allowlist.
 
@@ -963,21 +878,17 @@ def project_cli_request(
     """
     tools = body["tools"] if isinstance(body.get("tools"), list) else []
     tools[:] = [t for t in tools if _mapping(t).get("name") not in _DROPPED_PLACEHOLDERS]
-    names = [t["name"] for t in tools if isinstance(t, dict) and isinstance(t.get("name"), str)]
+    name_counts = Counter(t["name"] for t in tools if isinstance(t, dict) and isinstance(t.get("name"), str))
     clients = {
         t["name"]: t
         for t in tools
         if isinstance(t, dict)
         and t.get("type") in (None, "custom")
         and isinstance(t.get("name"), str)
-        and names.count(t["name"]) == 1
+        and name_counts[t["name"]] == 1
     }
-    history: list[dict[str, Any]] = []
-    for msg in body.get("messages") or []:
-        if not isinstance(msg, dict) or not isinstance(msg.get("content"), list):
-            continue
-        if msg.get("role") == "assistant":
-            history.extend(b for b in msg["content"] if isinstance(b, dict) and b.get("type") == "tool_use")
+    raw_messages = body.get("messages")
+    view = history_view if history_view is not None else HistoryView(raw_messages if isinstance(raw_messages, list) else [])
 
     drift = check_cli_profile_drift(profile)
     pending: dict[str, tuple[dict[str, Any], list[tuple[dict[str, Any], dict[str, Any]]]]] = {}
@@ -998,7 +909,7 @@ def project_cli_request(
 
     for fn in profile_fns:
         name = fn["name"]
-        if name not in CLI_TOOL_SPECS or name in drift or name in names:
+        if name not in CLI_TOOL_SPECS or name in drift or name in name_counts:
             continue
         if allowed_fns is not None and name not in allowed_fns:
             continue
@@ -1011,9 +922,8 @@ def project_cli_request(
                 decl = _project_role_declaration(fn, clients[role.client])
                 bound = [
                     (call, args)
-                    for call in history
-                    if call.get("name") == role.client
-                    and (args := role.forward(call.get("input"))) is not None
+                    for call in view.calls_named(role.client)
+                    if (args := role.forward(call.get("input"))) is not None
                     and _valid(args, decl["input_schema"])
                 ]
             except (KeyError, TypeError, ValueError, AttributeError):
@@ -1033,9 +943,7 @@ def project_cli_request(
                 drift[name] = f"incompatible {client} declaration"
                 continue
             changes: list[tuple[dict[str, Any], dict[str, Any]]] = []
-            for call in history:
-                if call.get("name") != client:
-                    continue
+            for call in view.calls_named(client):
                 origin = origins.get("cli:" + str(call.get("id")), {})
                 args = _forward_call(name, call["input"], origin, client_name=client)
                 if args is not None and _valid(args, decl["input_schema"]):
@@ -1063,7 +971,7 @@ def project_cli_request(
     mt_fns = [fn for fn in profile_fns if fn["name"] == "manage_task"]
     if (
         len(mt_fns) == 1
-        and "manage_task" not in names
+        and "manage_task" not in name_counts
         and algebra._map_builtin_aliases
         and (allowed_fns is None or "manage_task" in allowed_fns)
     ):
@@ -1071,13 +979,12 @@ def project_cli_request(
         if mt_proj is not None:
             manage_task_decl, manage_task_actions, task_stop_key = mt_proj
             schemas["manage_task"] = manage_task_decl["input_schema"]
-            mt_clients = set(manage_task_actions.values())
-            for call in history:
-                cname = call.get("name")
-                if cname in mt_clients and isinstance(call.get("input"), dict):
-                    args = _forward_manage_task(cname, call["input"])
-                    if args is not None and _valid(args, manage_task_decl["input_schema"]):
-                        manage_task_changes.append((call, args))
+            for cname in manage_task_actions.values():
+                for call in view.calls_named(cname):
+                    if isinstance(call.get("input"), dict):
+                        args = _forward_manage_task(cname, call["input"])
+                        if args is not None and _valid(args, manage_task_decl["input_schema"]):
+                            manage_task_changes.append((call, args))
 
     # A compatibility downgrade must also close dependent continuation operations.
     can_read = can_read and "Read" in pending
@@ -1093,47 +1000,26 @@ def project_cli_request(
     for mt_client in manage_task_actions.values():
         mapping[mt_client] = "manage_task"
 
-    alias_up_to_nat: dict[str, str] = {}
+    aliases = AliasReservation(set(schemas))
     allowed_mcp: set[str] = set()
-    used_names = set(schemas)
-
-    # First reserve already-valid single-underscore `mcp_*` tools so `mcp__*` normalization never collides.
     mcp_decls: list[dict[str, Any]] = []
     for raw_name, client_decl in clients.items():
-        if raw_name in mapping:
-            continue
-        if raw_name.startswith("mcp_") and "__" not in raw_name and raw_name not in used_names:
-            used_names.add(raw_name)
+        if (raw_name not in mapping and raw_name.startswith("mcp_") and "__" not in raw_name
+                and aliases._reserve(raw_name)):
             allowed_mcp.add(raw_name)
             mcp_decls.append(client_decl)
-
-    # Then bijectively normalize declared user MCP tools (`mcp__*` -> `mcp_*`).
     for raw_name, client_decl in clients.items():
-        if raw_name in mapping or raw_name in allowed_mcp:
-            continue
-        if raw_name.startswith("mcp__"):
-            norm = normalize_mcp_tool_name(raw_name, used_names)
-            if norm != raw_name and norm not in used_names:
-                used_names.add(norm)
-                mapping[raw_name] = norm
-                alias_up_to_nat[norm] = raw_name
-                client_decl["name"] = norm
-                allowed_mcp.add(norm)
-                mcp_decls.append(client_decl)
-
-    # Track deferred mcp__* names for runtime listing rewriting if needed.
-    deferred_nat_to_up: dict[str, str] = {}
-    deferred_up_to_nat: dict[str, str] = {}
+        if raw_name not in mapping and (norm := aliases._claim(raw_name, normalize_mcp_tool_name)):
+            client_decl["name"] = norm
+            allowed_mcp.add(norm)
+            mcp_decls.append(client_decl)
+    mapping.update(aliases.forward)
+    alias_up_to_nat = aliases.reverse
+    deferred = AliasReservation(aliases.occupied)
     for raw_name in deferred_mcp_names:
-        if not isinstance(raw_name, str) or not raw_name.startswith("mcp__"):
-            continue
-        if raw_name in mapping or raw_name in deferred_nat_to_up:
-            continue
-        norm = normalize_mcp_tool_name(raw_name, used_names)
-        if norm and norm != raw_name and norm not in used_names:
-            used_names.add(norm)
-            deferred_nat_to_up[raw_name] = norm
-            deferred_up_to_nat[norm] = raw_name
+        if isinstance(raw_name, str) and raw_name not in mapping and raw_name not in deferred.forward:
+            deferred._claim(raw_name, normalize_mcp_tool_name)
+    deferred_nat_to_up = deferred.forward
 
     # Rewrite historical tool calls for mapped CLI native tools & normalized MCP tools.
     for decl, changes in pending.values():
@@ -1141,9 +1027,10 @@ def project_cli_request(
             call.update(name=decl["name"], input=args)
     for call, args in manage_task_changes:
         call.update(name="manage_task", input=args)
-    for call in history:
+    mt_client_names = set(manage_task_actions.values())
+    for call in view.assistant_calls:
         cname = call.get("name")
-        if cname in mapping and cname not in pending and cname not in manage_task_actions.values():
+        if cname in mapping and cname not in pending and cname not in mt_client_names:
             call["name"] = mapping[cname]
         elif cname in deferred_nat_to_up:
             call["name"] = deferred_nat_to_up[cname]
@@ -1187,7 +1074,7 @@ def project_cli_request(
         enable_continuations=can_read,
         alias_upstream_to_native=alias_up_to_nat,
         deferred_native_to_upstream=deferred_nat_to_up,
-        deferred_upstream_to_native=deferred_up_to_nat,
+        deferred_upstream_to_native=deferred.reverse,
         schemas=schemas,
         drift=drift,
         allowed_mcp=frozenset(allowed_mcp),

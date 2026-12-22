@@ -17,7 +17,6 @@ import shutil
 
 from mpcore.fs import read_plist_dict
 from mpcore.process import (
-    ProcessResult,
     ProcessTable,
     ResponsibleFn,
     RunnerFn,
@@ -37,7 +36,6 @@ __all__ = [
     "ResponsibleFn",
     "RunnerFn",
     "TreeOwner",
-    "count_dependents_probe",
     "escaped_dependents",
     "executable_path",
     "process_table",
@@ -45,7 +43,6 @@ __all__ = [
     "reset_full_disk_access",
     "responsible_pid",
     "summarize_dependents",
-    "tmux_server_pid",
     "tmux_tree_owner",
     "tree_descendants",
 ]
@@ -73,27 +70,6 @@ def summarize_dependents(
     for _, name in escaped:
         by_name[name] = by_name.get(name, 0) + 1
     return DependentsSummary(anchor=anchor, count=len(escaped), by_name=dict(sorted(by_name.items())))
-
-
-def count_dependents_probe(
-    runner: RunnerFn = run_argv,
-    responsible: ResponsibleFn = responsible_pid,
-) -> Callable[[str, int], int]:
-    """Build a `LaunchdAdapter.dependents_probe` that counts escaped dependents from a fresh process table."""
-
-    def probe(_label: str, anchor_pid: int) -> int:
-        return summarize_dependents(anchor_pid, process_table(runner), responsible).count
-
-    return probe
-
-
-def tmux_server_pid(tmux_bin: str, socket: str, runner: RunnerFn = run_argv) -> int | None:
-    """PID of the tmux server on a named socket, or None when no server answers."""
-    result = runner([tmux_bin, "-L", socket, "display-message", "-p", "#{pid}"])
-    text = result.stdout.decode("utf-8", errors="replace").strip()
-    if result.timed_out or result.returncode != 0 or not text.isdigit():
-        return None
-    return int(text)
 
 
 def reset_full_disk_access(bundle_id: str, runner: RunnerFn = run_argv) -> bool:

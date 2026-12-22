@@ -5,13 +5,12 @@ from __future__ import annotations
 from collections.abc import Mapping
 import os
 from pathlib import Path
-import platform
 import re
-from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from mpcore.paths import default_state_dir_str
+from mpcore.paths import brew_prefix, default_state_dir_str
+from mpcore.plugin_manifest import expand_templates
 from mpcore.resource import ResourceSpec, SnapshotLoader
 
 _BUNDLE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,154}$")
@@ -25,13 +24,6 @@ TCC_ANCHOR_BIN_ENV = "MACTRL_TCC_ANCHOR_BIN"
 HOMEBREW_SRC_ENV = "MACTRL_HOMEBREW_SRC"
 
 
-def _default_brew_prefix(env: Mapping[str, str] | None = None) -> str:
-    source_env = os.environ if env is None else env
-    return source_env.get("MACTRL_BREW_PREFIX") or source_env.get("MACOS_PLATFORM_BREW_PREFIX") or (
-        "/opt/homebrew" if platform.machine() == "arm64" else "/usr/local"
-    )
-
-
 def default_tcc_anchor_payload(env: Mapping[str, str] | None = None) -> str:
     """Default path to Homebrew's compiled `tcc-anchor` helper, honoring `MACTRL_TCC_ANCHOR_BIN`."""
     source_env = os.environ if env is None else env
@@ -43,7 +35,7 @@ def default_tcc_anchor_payload(env: Mapping[str, str] | None = None) -> str:
         sibling = Path(hb_src).expanduser().parent / "tcc-anchor" / "tcc-anchor"
         if sibling.is_file():
             return str(sibling)
-    return f"{_default_brew_prefix(source_env)}/opt/mactrl/libexec/tcc-anchor/tcc-anchor"
+    return str(brew_prefix(env=source_env) / "opt/mactrl/libexec/tcc-anchor/tcc-anchor")
 
 
 def expand(path: str) -> Path:
@@ -212,19 +204,13 @@ LEGACY_HOST_DIR_ENV = "MACOS_PLATFORM_HOST_DIR"
 HOST_SETTINGS_FILE = "host.yaml"
 
 
-def _expand_templates(value: Any, variables: Mapping[str, str]) -> Any:
-    from mpcore.plugin_manifest import expand_templates
-
-    return expand_templates(value, variables, pattern=_PLACEHOLDER_RE)
-
-
 def host_template_vars(target: Path, profile: object | None = None) -> dict[str, str]:
     """Build standard `{home}`, `{host_dir}`, `{profile_dir}`, `{state_dir}`, `{cache_dir}`, `{local_bin}`, `{brew_prefix}`, `{tcc_anchor_bin}`."""
     home = Path.home()
     variables: dict[str, str] = {
         "home": str(home),
         "local_bin": str(home / ".local" / "bin"),
-        "brew_prefix": _default_brew_prefix(),
+        "brew_prefix": str(brew_prefix()),
         "tcc_anchor_bin": default_tcc_anchor_payload(),
         "host_dir": str(target.expanduser().resolve().parent),
     }
@@ -293,5 +279,4 @@ def load_host_settings(
         raise ValueError("expected a .yaml, .yml, .json or .toml host settings file")
     raw = SnapshotLoader(ResourceSpec(path=target, codec=codec)).load().value
     variables = host_template_vars(target) if template_vars is None else dict(template_vars)
-    expanded = _expand_templates(raw, variables)
-    return HostSettings.model_validate(expanded)
+    return HostSettings.model_validate(expand_templates(raw, variables, pattern=_PLACEHOLDER_RE))

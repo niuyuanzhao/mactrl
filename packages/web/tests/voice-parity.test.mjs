@@ -11,7 +11,7 @@ import { createVoiceConnection } from '../voice/connection.js';
 import { decodePcm16 } from '../voice/playback.js';
 import {
   VOICE_WIRE, classifySessionState, draftFromFrame, formatActionKind, isTier2Event, normalizeDraft,
-  parseVoiceServerMessage, readServerEvent, readServerState, readServerStatus, readTranscript, recentEventEntries,
+  parseVoiceServerMessage, readServerEvent, readServerState, readTranscript, recentEventEntries,
 } from '../voice/session.js';
 import { VOICE_STRINGS as S } from '../voice/strings.js';
 import {
@@ -102,9 +102,10 @@ function createFakeWakeLock() {
   return lock;
 }
 
-function harness({ prefs = {}, sampleRate = 24000, worklet = true } = {}) {
+function harness({ prefs = {}, origin, headless = false, sampleRate = 24000, worklet = true } = {}) {
   const doc = createFakeDocument();
-  const win = createFakeWindow({ document: doc });
+  const win = createFakeWindow({ document: doc, origin });
+  if (headless) delete win.location;
   for (const [key, value] of Object.entries(prefs)) win.localStorage.setItem(key, value);
   const audio = createFakeAudio({ sampleRate, worklet });
   const wake = createFakeWakeLock();
@@ -211,10 +212,18 @@ test('state/status/transcript/event readers follow the legacy precedence rules',
     active_draft: null, recent_events: [{ headline: 'h' }] } });
   assert.deepEqual(st, { mode: 'ptt', activeBackend: 'P', sessions: [{ name: 'a' }], draft: null, recentEvents: [{ headline: 'h' }] });
   assert.equal('draft' in readServerState({ type: 'state', state: {} }), false);
-  assert.deepEqual(readServerStatus({ type: 'status', state: 'listening', realtime_active: true, mode: 'handsfree' }),
+  const draft = { id: 'outer' };
+  assert.deepEqual(readServerState({ type: 'state', sessions: [], draft, state: { status: '', active_backend: '', provider: 'ignored' } }),
+    { status: '', activeBackend: '', sessions: [], draft, recentEvents: [] });
+  assert.equal(readServerState({ type: 'state', draft, state: { active_draft: null, draft } }).draft, null);
+  assert.deepEqual(readServerState({ type: 'status', state: 'listening', realtime_active: true, mode: 'handsfree' }),
     { status: 'listening', mode: 'handsfree', activeBackend: 'Realtime', message: '' });
-  assert.equal(readServerStatus({ realtime_active: false }).activeBackend, '免费备胎');
-  assert.equal(readServerStatus({ status: 'error', detail: 'boom' }).message, 'boom');
+  assert.equal(readServerState({ type: 'status', realtime_active: false }).activeBackend, '免费备胎');
+  assert.equal(readServerState({ type: 'status', status: 'error', detail: 'boom' }).message, 'boom');
+  assert.deepEqual(readServerState({ type: 'status', status: 'error', state: 'thinking', value: 'listening',
+    active_backend: '', realtime_active: true, message: 'first', detail: 'second', draft }),
+  { status: 'error', activeBackend: '', message: 'first' });
+  assert.equal(readServerState({ type: 'status', status: '', state: '', value: 'speaking' }).status, 'speaking');
   assert.deepEqual(readTranscript({ role: 'assistant', delta: 'Hi', item_id: 'i1' }), {
     role: 'assistant', title: '语音副驾', isDelta: true, piece: 'Hi', isFinal: false, streaming: false, streamKey: 'assistant:i1', ts: 0,
   });
@@ -365,13 +374,27 @@ test('mounting builds a hidden overlay and injects the stylesheet once, with zer
   assert.equal(h.sockets.length, 1);
   h.voice.dispose();
   assert.equal(h.container.children.length, 0);
+  assert.equal(h.voice.open(), false, 'a disposed overlay cannot reopen');
+});
+
+test('default voice socket URL uses the secure origin or stays relative without a host', () => {
+  for (const [options, url] of [
+    [{ origin: 'https://voice.example.test:8443' }, 'wss://voice.example.test:8443/ws/voice'],
+    [{ headless: true }, '/ws/voice'],
+  ]) {
+    const h = harness(options);
+    h.voice.open();
+    assert.equal(h.sockets[0].url, url);
+    h.voice.dispose();
+  }
 });
 
 test('open connects /ws/voice with hello + request_state from stored prefs; close releases every resource', async () => {
   const h = harness({ prefs: { ws_voice_mode_v1: 'ptt', ws_voice_backend_v1: 'fallback' } });
   h.doc.activeElement = h.doc.createElement('textarea');
   const focused = h.doc.activeElement;
-  assert.equal(h.voice.toggle(), true);
+  assert.equal(h.voice.open(), true);
+  assert.equal(h.voice.isOpen, true);
   assert.equal(focused.blurred, 1, 'focus leaves the terminal input');
   assert.equal(h.voice.root.hidden, false);
   const sock = h.sockets[0];
@@ -396,7 +419,8 @@ test('open connects /ws/voice with hello + request_state from stored prefs; clos
   h.el.micBtn.dispatch('pointerdown', { button: 0, pointerId: 3 });
   await settle();
   assert.equal(types(sock).at(-1), 'mic_start');
-  assert.equal(h.voice.toggle(), false);
+  h.voice.close();
+  assert.equal(h.voice.isOpen, false);
   assert.equal(sock.closed, true);
   assert.equal(sock.closeCode, 1000);
   assert.equal(h.audio.streams[0].track.stopped, true);
@@ -440,9 +464,19 @@ test('state frames render sessions, the readback card, recent events and persist
   assert.equal(h.el.draftTtl.textContent, '2s');
   h.timers.advance(2000);
   assert.equal(h.el.draftTtl.textContent, '已超时');
-  // Hydration happens once: a later snapshot does not duplicate the history.
+  // A status update applies mode/backend in memory without persisting them or clearing the draft.
+  serverSend(sock, { type: 'status', mode: 'ptt', backend: 'fallback', draft: null });
+  assert.equal(h.el.modeButtons.ptt.getAttribute('aria-pressed'), 'true');
+  assert.equal(h.el.backendButtons.fallback.getAttribute('aria-pressed'), 'true');
+  assert.equal(h.win.localStorage.getItem('ws_voice_mode_v1'), 'handsfree');
+  assert.equal(h.win.localStorage.getItem('ws_voice_backend_v1'), 'realtime');
+  assert.equal(h.el.draftCard.hidden, false);
+  // Hydration happens once; an absent draft keeps the card, an explicit null clears it.
   serverSend(sock, { type: 'state', state: { recent_events: [{ headline: 'again' }] } });
   assert.equal(h.el.logBox.children.length, 2);
+  assert.equal(h.el.draftCard.hidden, false);
+  serverSend(sock, { type: 'state', state: { active_draft: null } });
+  assert.equal(h.el.draftCard.hidden, true);
 });
 
 test('commit/cancel go over /ws/voice only; Tier 2 never renders an approve button; send failures are visible', async () => {
@@ -462,7 +496,7 @@ test('commit/cancel go over /ws/voice only; Tier 2 never renders an approve butt
   assert.deepEqual(h.el.draftActs.children.map((b) => b.textContent), ['知道了（关闭警告）']);
   assert.equal(types(sock).at(-1), 'request_state');
   const sentBefore = sock.sent.length;
-  h.voice.controller.handleKey({ type: 'keydown', key: 'Enter' });
+  h.doc.dispatch('keydown', { key: 'Enter', target: h.el.draftCard });
   assert.equal(sock.sent.length, sentBefore);
   button(h.el.draftActs, '知道了（关闭警告）').click();
   assert.deepEqual(jsonFrames(sock).at(-1), { type: 'cancel_draft', draft_id: 'ev-2' });
@@ -652,11 +686,19 @@ test('keyboard: Space is push-to-talk in ptt and barge-in while speaking; Escape
   const h = harness({ prefs: { ws_voice_mode_v1: 'ptt' } });
   const sock = await openConnected(h);
   const key = (type, extra = {}) => h.doc.dispatch(type, { code: 'Space', key: ' ', target: h.doc.body, ...extra });
+  assert.equal(key('keydown', { isComposing: true }).defaultPrevented, false);
+  await settle();
+  assert.equal(types(sock).includes('mic_start'), false, 'IME composition does not start push-to-talk');
   key('keydown');
   await settle();
   assert.equal(types(sock).at(-1), 'mic_start');
   key('keydown', { repeat: true });
   key('keyup');
+  assert.equal(types(sock).at(-1), 'mic_stop');
+  h.el.micBtn.dispatch('pointerdown', { button: 0, pointerId: 4 });
+  await settle();
+  assert.equal(types(sock).at(-1), 'mic_start');
+  h.el.micBtn.dispatch('pointercancel', { pointerId: 4 });
   assert.equal(types(sock).at(-1), 'mic_stop');
   const input = h.doc.createElement('input');
   const before = sock.sent.length;

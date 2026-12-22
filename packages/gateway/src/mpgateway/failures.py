@@ -97,11 +97,6 @@ _AISTUDIO_QUOTA_EXCEEDED = re.compile(
     re.I | re.S,
 )
 _MESSAGE_LIMIT = 4000
-_CONTENT_BLOCK_TYPES = frozenset({
-    "text", "thinking", "redacted_thinking", "tool_use", "server_tool_use", "web_search_tool_result",
-    "web_fetch_tool_result", "mcp_tool_use", "mcp_tool_result", "fallback", "text_delta", "thinking_delta",
-    "signature_delta", "input_json_delta", "citations_delta",
-})
 
 
 def _number(value: Any) -> float | None:
@@ -555,23 +550,6 @@ def classify_http_failure(status: int, headers: Mapping[str, str] | None,
     else:
         failure = from_http(status, body if body is not None else b"", headers)
     return failure if failure is not None else local("http_error", status=status, phase="headers")
-
-
-def event_has_content(name: str | None, data: str) -> bool:
-    """Return whether one SSE event carries model content (text, thinking, tools or choices)."""
-    try:
-        obj = json.loads(data)
-    except (ValueError, TypeError, RecursionError):
-        return False
-    if not isinstance(obj, dict):
-        return False
-    kind = obj.get("type") or name
-    if kind in ("content_block_start", "content_block_delta"):
-        block = obj.get("content_block") or obj.get("delta") or {}
-        return isinstance(block, dict) and block.get("type") in _CONTENT_BLOCK_TYPES
-    if kind in ("response.output_text.delta", "response.output_item.added"):
-        return True
-    return bool(obj.get("choices"))
 
 
 def classify_transport_error(exc: BaseException, *, phase: str = "transport", streamed_content: bool = False

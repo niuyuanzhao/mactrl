@@ -34,9 +34,11 @@ from mpcore.launchd import (
     privileged_install_steps,
     privileged_uninstall_steps,
     render_runbook,
+    retired_system_steps,
     stage_system_plist,
 )
 from mpcore.paths import plugin_state_dir
+from mpcore.plugin_manifest import load_packaged_plugin_yaml, project_wrapper_manifest
 from mpcore.process import ProcessResult, run_argv
 
 from vpnbox.daemon import CTRL_PORT, KEYCHAIN, load_profiles
@@ -58,7 +60,6 @@ _HOSTS_SED_END = "# <<< vpnbox"
 _PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _IPV4_COLON_PORT_RE = re.compile(r"^(?:\*|\d+\.\d+\.\d+\.\d+):\d+$")
 _IPV6_DOT_PORT_RE = re.compile(r"^(.+)\.(\d+)$")
-_TESTNET_PREFIXES = ("192.0.2.", "198.51.100.", "203.0.113.", "127.")
 
 
 def staged_dir(spec: ServiceSpec) -> Path:
@@ -256,10 +257,6 @@ def set_credential(
         raise RuntimeError(f"storing System keychain item {item} failed (exit {result.returncode})")
 
 
-def _default_python_bin() -> str:
-    return str(Path.home() / ".local" / "bin" / "python3")
-
-
 def missing_credential_profiles(
     profile_names: Sequence[str],
     *,
@@ -284,7 +281,7 @@ def credential_steps(
     pythonpath: str | None = None,
 ) -> list[PrivilegedStep]:
     """Root steps storing each profile's credentials in System.keychain via the interactive stdin helper."""
-    resolved_python = python_bin or _default_python_bin()
+    resolved_python = python_bin or str(Path.home() / ".local" / "bin" / "python3")
     steps: list[PrivilegedStep] = []
     for name in profile_names:
         valid = _validate_profile_name(name)
@@ -316,28 +313,12 @@ def _retired_daemon_steps(
     runner: RunnerFn = run_argv,
 ) -> list[PrivilegedStep]:
     """Root steps booting out and removing any present/loaded retired legacy system LaunchDaemons."""
-    steps: list[PrivilegedStep] = []
-    seen: set[str] = set()
-    for raw in retired_labels:
-        legacy_label = str(raw).strip()
-        if not legacy_label or legacy_label == current_label or legacy_label in seen:
-            continue
-        seen.add(legacy_label)
-        plist = daemon_dir / f"{legacy_label}.plist"
-        present = plist.is_symlink() or plist.exists()
-        loaded = runner(["/bin/launchctl", "print", f"system/{legacy_label}"]).returncode == 0
-        if not present and not loaded:
-            continue
-        legacy_spec = ServiceSpec(label=legacy_label, domain="system", program_arguments=["/usr/bin/true"])
-        uninstall = privileged_uninstall_steps(legacy_spec, daemon_dir=str(daemon_dir))
-        steps.append(uninstall[0])
-        steps.append(PrivilegedStep(
-            (_SUDO, "/bin/launchctl", "print", f"system/{legacy_label}"),
-            f"wait until retired {legacy_label} has left system",
-            repeat_until_failure=True,
-        ))
-        steps.extend(uninstall[1:])
-    return steps
+    return retired_system_steps(
+        retired_labels,
+        current_label=current_label,
+        daemon_dir=daemon_dir,
+        runner=runner,
+    )
 
 
 def _retired_labels_from_profile(label: str, profile_path: str | None = None) -> tuple[str, ...]:
@@ -488,25 +469,6 @@ def run_scutil_list(runner: RunnerFn = run_argv) -> str:
     return result.stdout.decode("utf-8", "replace")
 
 
-def verify_dns_restored(profiles_file: Path, *, runner: RunnerFn = run_argv) -> list[str]:
-    """Return any profile target hosts still resolving to TEST-NET or loopback hijack addresses."""
-    hijacked: list[str] = []
-    seen_hosts: list[str] = []
-    for profile in load_profiles(str(profiles_file)):
-        for host in profile.aliases:
-            if host not in seen_hosts:
-                seen_hosts.append(host)
-    for host in seen_hosts:
-        out = runner(["/usr/bin/dscacheutil", "-q", "host", "-a", "name", host]).stdout.decode("utf-8", "replace")
-        for line in out.splitlines():
-            if line.startswith("ip_address:"):
-                ip = line.split(":", 1)[1].strip()
-                if ip.startswith(_TESTNET_PREFIXES):
-                    hijacked.append(f"{host} ({ip})")
-                break
-    return hijacked
-
-
 def uninstall_steps(
     spec: ServiceSpec,
     *,
@@ -624,67 +586,40 @@ def build_image(
     return stop_stale_tunnels(image, docker=docker, runner=lambda argv: runner(argv))
 
 
-def _default_staging_dir() -> Path:
-    return plugin_state_dir("launchd-daemons")
+_WRAPPER_MANIFEST_EXTRAS: dict[str, Any] = {
+    "cli_commands": {
+        "vpnbox": {
+            "usage": (
+                "vpnbox [--wrapper-manifest] [--profiles PATH] "
+                "[check|status|build|install|uninstall|set-credential ...]"
+            ),
+        },
+    },
+    "phases": {
+        "vpnbox-check": {"argv": ["vpnbox", "--profiles", "{vpnbox_profiles}", "check"]},
+    },
+    "commands": {
+        "vpnbox": {"argv": ["vpnbox", "--profiles", "{vpnbox_profiles}"]},
+    },
+    "requires": {"python": ["vpnbox>=0.1.0"]},
+    "launch_daemons": [
+        {
+            "label": "org.macos-platform.vpnbox",
+            "domain": "system",
+            "keep_alive": True,
+            "staged_files": list(DAEMON_FILES) + [STAGED_PROFILES],
+            "control_port": CTRL_PORT,
+        },
+    ],
+}
 
 
 def wrapper_manifest() -> dict[str, Any]:
-    """Return VPNBox's declarative standalone wrapper manifest (pure data, no I/O)."""
-    return {
-        "schema_version": 1,
-        "name": "vpnbox",
-        "package": "vpnbox",
-        "description": "On-demand containerized OpenConnect VPN daemon with DNS hijack and root runbook management.",
-        "cli": {
-            "binary": "vpnbox-manage",
-            "module": "vpnbox.manage",
-            "commands": [
-                {
-                    "name": "vpnbox",
-                    "entrypoint": "vpnbox.manage:main",
-                    "usage": (
-                        "vpnbox [--wrapper-manifest] [--profiles PATH] "
-                        "[check|status|build|install|uninstall|set-credential ...]"
-                    ),
-                }
-            ],
-        },
-        "phases": [
-            {
-                "name": "vpnbox-check",
-                "entrypoint": "vpnbox.manage:check",
-                "kind": "probe",
-                "title": "vpnbox read-only check",
-                "description": "vpnbox read-only drift and liveness check",
-                "argv": ["vpnbox", "--profiles", "{vpnbox_profiles}", "check"],
-                "when_installed": "vpnbox",
-                "after": ["tmux", "claude-kill-guard", "claude-explain-hook"],
-                "before": ["model-drift", "host"],
-                "dry_run_args": ["--dry-run"],
-                "json_args": ["--json"],
-            }
-        ],
-        "commands": {
-            "vpnbox": {
-                "argv": ["vpnbox", "--profiles", "{vpnbox_profiles}"],
-                "when_installed": "vpnbox",
-                "description": "On-demand containerized OpenConnect VPN daemon management",
-            }
-        },
-        "requires": {
-            "brew_casks": ["orbstack"],
-            "python": ["vpnbox>=0.1.0"],
-        },
-        "launch_daemons": [
-            {
-                "label": "org.macos-platform.vpnbox",
-                "domain": "system",
-                "keep_alive": True,
-                "staged_files": list(DAEMON_FILES) + [STAGED_PROFILES],
-                "control_port": CTRL_PORT,
-            }
-        ],
-    }
+    """Return VPNBox's declarative standalone wrapper manifest projected from packaged v2 YAML."""
+    return project_wrapper_manifest(
+        load_packaged_plugin_yaml("vpnbox"),
+        extras=_WRAPPER_MANIFEST_EXTRAS,
+    )
 
 
 def _default_spec(
@@ -705,53 +640,144 @@ def _default_spec(
     )
 
 
+_COMMON_VPNBOX_OPTIONS: tuple[tuple[str, Any, str, str | None, str | None], ...] = (
+    ("--profiles", None, "Path to profiles.conf.", None, None),
+    ("--profile", None, "Optional MaCtrl profile YAML (for service_retired_labels).", None, None),
+    ("--label", "org.macos-platform.vpnbox", "LaunchDaemon label.", None, None),
+    ("--staged-dir", "/usr/local/libexec/macos-platform/vpnbox", "Root-owned staged daemon directory.", None, None),
+    ("--python", "/usr/bin/python3", "Python interpreter declared in the LaunchDaemon.", None, None),
+    ("--image", "macos-platform-vpnbox", "Container image name.", None, None),
+    ("--daemon-dir", "/Library/LaunchDaemons", "LaunchDaemons directory.", None, None),
+    ("--staging-dir", None, "Local plist staging directory for install runbook.", None, None),
+    ("--dry-run", False, "Print planned actions without executing probes or staging files.", "store_true", None),
+    ("--json", False, "Emit JSON output.", "store_true", "json_output"),
+)
+
+_SUBCOMMANDS: tuple[tuple[str, str], ...] = (
+    ("check", "Read-only drift and liveness check for vpnbox."),
+    ("status", "Alias for `check`: read-only drift and liveness check for vpnbox."),
+    ("build", "Build the vpnbox container image (no sudo needed)."),
+    ("install", "Build image if needed, stage plist, and print root install runbook."),
+    ("uninstall", "Print root runbook steps to uninstall vpnbox and clean residue."),
+)
+
+
 def _add_common_vpnbox_args(parser: argparse.ArgumentParser, *, suppress_defaults: bool = False) -> None:
-    d = argparse.SUPPRESS if suppress_defaults else None
-    parser.add_argument("--profiles", default=d, help="Path to profiles.conf.")
-    parser.add_argument("--profile", default=d, help="Optional MaCtrl profile YAML (for service_retired_labels).")
-    parser.add_argument(
-        "--label",
-        default=argparse.SUPPRESS if suppress_defaults else "org.macos-platform.vpnbox",
-        help="LaunchDaemon label.",
-    )
-    parser.add_argument(
-        "--staged-dir",
-        default=argparse.SUPPRESS if suppress_defaults else "/usr/local/libexec/macos-platform/vpnbox",
-        help="Root-owned staged daemon directory.",
-    )
-    parser.add_argument(
-        "--python",
-        default=argparse.SUPPRESS if suppress_defaults else "/usr/bin/python3",
-        help="Python interpreter declared in the LaunchDaemon.",
-    )
-    parser.add_argument(
-        "--image",
-        default=argparse.SUPPRESS if suppress_defaults else "macos-platform-vpnbox",
-        help="Container image name.",
-    )
-    parser.add_argument(
-        "--daemon-dir",
-        default=argparse.SUPPRESS if suppress_defaults else "/Library/LaunchDaemons",
-        help="LaunchDaemons directory.",
-    )
-    parser.add_argument(
-        "--staging-dir",
-        default=argparse.SUPPRESS if suppress_defaults else str(_default_staging_dir()),
-        help="Local plist staging directory for install runbook.",
-    )
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        default=argparse.SUPPRESS if suppress_defaults else False,
-        help="Print planned actions without executing probes or staging files.",
-    )
-    parser.add_argument(
-        "--json",
-        action="store_true",
-        dest="json_output",
-        default=argparse.SUPPRESS if suppress_defaults else False,
-        help="Emit JSON output.",
-    )
+    for flag, default, help_text, action, dest in _COMMON_VPNBOX_OPTIONS:
+        resolved = (argparse.SUPPRESS if suppress_defaults else
+                    str(plugin_state_dir("launchd-daemons")) if flag == "--staging-dir" else default)
+        kwargs: dict[str, Any] = {"default": resolved, "help": help_text}
+        if action:
+            kwargs["action"] = action
+        if dest:
+            kwargs["dest"] = dest
+        parser.add_argument(flag, **kwargs)
+
+
+def _emit_cli(payload: dict[str, Any], lines: Sequence[str], *, json_output: bool, stream: Any = None) -> None:
+    if json_output:
+        print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
+        return
+    for line in lines:
+        print(line, file=sys.stdout if stream is None else stream, flush=True)
+
+
+def _run_silent_if_json(json_output: bool, fn: Callable[[], Any]) -> Any:
+    if json_output:
+        with contextlib.redirect_stdout(sys.stderr):
+            return fn()
+    return fn()
+
+
+def _handle_build(args: argparse.Namespace, *, runner: Callable[..., ProcessResult]) -> int:
+    if args.dry_run:
+        _emit_cli({"status": "ok", "dry_run": True, "image": args.image, "argv": build_image_argv(args.image)},
+                  [f"would build vpnbox image {args.image}"], json_output=args.json_output)
+        return 0
+    stopped = build_image(args.image, home=Path.home(), runner=runner)
+    lines = [f"built vpnbox image {args.image}", *([f"stopped stale tunnels: {', '.join(stopped)}"] if stopped else [])]
+    _emit_cli({"status": "ok", "image": args.image, "stopped_stale_tunnels": stopped}, lines, json_output=args.json_output)
+    return 0
+
+
+def _handle_check(args: argparse.Namespace, spec: ServiceSpec, profiles_path: Path, *, runner: Callable[..., ProcessResult]) -> int:
+    if args.dry_run:
+        _emit_cli({"status": "ok", "dry_run": True, "label": spec.label, "profiles": str(profiles_path),
+                   "staged_dir": str(staged_dir(spec)), "image": args.image, "daemon_dir": args.daemon_dir},
+                  [f"would check vpnbox {spec.label} (profiles={profiles_path}, image={args.image})"],
+                  json_output=args.json_output)
+        return 0
+    state = _run_silent_if_json(args.json_output, lambda: check(
+        spec, profiles_file=profiles_path, image=args.image, daemon_dir=Path(args.daemon_dir), runner=runner))
+    payload = {
+        "status": "ok" if state.current else "failed", "current": state.current, "installed": state.installed,
+        "staged_current": state.staged_current, "plist_current": state.plist_current,
+        "credentials_present": state.credentials_present, "loaded": state.loaded,
+        "hijack_listening": state.hijack_listening, "control_listening": state.control_listening,
+        "image": state.image, "notes": list(state.notes),
+    }
+    verdict = "current" if state.current else "drift"
+    lines = [f"{spec.label}: {verdict} (image={state.image}, loaded={state.loaded}, hijack={state.hijack_listening})",
+             *(f"note: {note}" for note in state.notes)]
+    _emit_cli(payload, lines, json_output=args.json_output)
+    return 0 if state.current else 1
+
+
+def _handle_install(args: argparse.Namespace, spec: ServiceSpec, profiles_path: Path, *, runner: Callable[..., ProcessResult]) -> int:
+    staging_path = Path(args.staging_dir).expanduser()
+    if args.dry_run:
+        _emit_cli({"status": "ok", "dry_run": True, "label": spec.label, "profiles": str(profiles_path),
+                   "staging_dir": str(staging_path), "image": args.image},
+                  [f"would build image {args.image} and stage install runbook for {spec.label} (profiles={profiles_path})"],
+                  json_output=args.json_output)
+        return 0
+    retired = [*_retired_labels_from_profile(spec.label, args.profile), *(args.retire_label or ())]
+
+    def _prepare() -> tuple[list[PrivilegedStep], list[PrivilegedStep], bool, list[str], str | None]:
+        built, stopped = False, []
+        if not getattr(args, "no_build", False):
+            img_state = image_state(args.image, docker=("docker",), runner=runner)
+            if img_state == "unknown":
+                return ([], [], False, [], "Docker engine is unreachable (image state unknown); start OrbStack/Docker "
+                        "before running `vpnbox install` (or pass `--no-build` to skip image build).")
+            if img_state in ("missing", "stale"):
+                stopped, built = build_image(args.image, home=Path.home(), runner=runner), True
+        missing = missing_credential_profiles(list(tunnel_profiles(profiles_path)), runner=runner)
+        creds = credential_steps(missing, account=args.account) if missing else []
+        steps = install_steps(spec, profiles_file=profiles_path, staging_dir=staging_path,
+                              retired_labels=retired, daemon_dir=Path(args.daemon_dir), runner=runner)
+        return creds, steps, built, stopped, None
+
+    creds, steps, image_built, stopped_tunnels, engine_error = _run_silent_if_json(args.json_output, _prepare)
+    if engine_error is not None:
+        _emit_cli({"status": "failed", "error": "engine_unavailable", "message": engine_error, "label": spec.label,
+                   "image": args.image, "image_built": False}, [engine_error], json_output=args.json_output, stream=sys.stderr)
+        return 1
+    runbook = render_runbook([*creds, *steps]).rstrip("\n")
+    _emit_cli({"status": "ok", "label": spec.label, "profiles": str(profiles_path), "staging_dir": str(staging_path),
+               "image": args.image, "image_built": image_built, "stopped_stale_tunnels": stopped_tunnels,
+               "privileged_runbook": runbook}, [runbook], json_output=args.json_output)
+    return 0
+
+
+def _handle_uninstall(args: argparse.Namespace, spec: ServiceSpec, profiles_path: Path, *, runner: Callable[..., ProcessResult]) -> int:
+    if args.dry_run:
+        _emit_cli({"status": "ok", "dry_run": True, "label": spec.label, "profiles": str(profiles_path)},
+                  [f"would plan uninstall runbook for {spec.label} (profiles={profiles_path})"], json_output=args.json_output)
+        return 0
+    steps = _run_silent_if_json(args.json_output, lambda: uninstall_steps(spec, profiles_file=profiles_path, runner=runner))
+    runbook = render_runbook(steps).rstrip("\n")
+    _emit_cli({"status": "ok", "label": spec.label, "profiles": str(profiles_path), "privileged_runbook": runbook},
+              [runbook], json_output=args.json_output)
+    return 0
+
+
+_PROFILE_HANDLERS: dict[str, Callable[..., int]] = {
+    "check": _handle_check,
+    "status": _handle_check,
+    "install": _handle_install,
+    "uninstall": _handle_uninstall,
+}
 
 
 def main(
@@ -761,7 +787,7 @@ def main(
     prompt_password: Callable[[str], str] = getpass.getpass,
     runner: Callable[..., ProcessResult] = run_argv,
 ) -> int:
-    """Standalone CLI: `--wrapper-manifest`, `check`, `status`, `install`, `uninstall`, and `set-credential`."""
+    """Standalone CLI: `--wrapper-manifest`, `check`, `status`, `build`, `install`, `uninstall`, and `set-credential`."""
     parser = argparse.ArgumentParser(prog="vpnbox.manage", description=__doc__)
     parser.add_argument("--wrapper-manifest", action="store_true", help="Print the wrapper manifest JSON and exit.")
     _add_common_vpnbox_args(parser, suppress_defaults=False)
@@ -772,23 +798,13 @@ def main(
     cred.add_argument("--account", default=None, help="Username; prompted if omitted or placeholder.")
     cred.add_argument("--keychain", default=KEYCHAIN, help="Target keychain path (default System.keychain).")
 
-    chk = sub.add_parser("check", help="Read-only drift and liveness check for vpnbox.")
-    _add_common_vpnbox_args(chk, suppress_defaults=True)
-
-    st = sub.add_parser("status", help="Alias for `check`: read-only drift and liveness check for vpnbox.")
-    _add_common_vpnbox_args(st, suppress_defaults=True)
-
-    bld = sub.add_parser("build", help="Build the vpnbox container image (no sudo needed).")
-    _add_common_vpnbox_args(bld, suppress_defaults=True)
-
-    inst = sub.add_parser("install", help="Build image if needed, stage plist, and print root install runbook.")
-    _add_common_vpnbox_args(inst, suppress_defaults=True)
-    inst.add_argument("--account", default="<account>", help="Account hint for credential steps.")
-    inst.add_argument("--retire-label", action="append", default=[], help="Legacy LaunchDaemon label to retire.")
-    inst.add_argument("--no-build", action="store_true", help="Skip automatic Docker image build during install.")
-
-    uninst = sub.add_parser("uninstall", help="Print root runbook steps to uninstall vpnbox and clean residue.")
-    _add_common_vpnbox_args(uninst, suppress_defaults=True)
+    for name, help_text in _SUBCOMMANDS:
+        sub_p = sub.add_parser(name, help=help_text)
+        _add_common_vpnbox_args(sub_p, suppress_defaults=True)
+        if name == "install":
+            sub_p.add_argument("--account", default="<account>", help="Account hint for credential steps.")
+            sub_p.add_argument("--retire-label", action="append", default=[], help="Legacy LaunchDaemon label to retire.")
+            sub_p.add_argument("--no-build", action="store_true", help="Skip automatic Docker image build during install.")
 
     args = parser.parse_args(list(argv) if argv is not None else sys.argv[1:])
     if args.wrapper_manifest:
@@ -809,195 +825,15 @@ def main(
         print(f"stored vpnbox-{args.profile} in {args.keychain}", flush=True)
         return 0
     if command == "build":
-        if args.dry_run:
-            payload = {"status": "ok", "dry_run": True, "image": args.image, "argv": build_image_argv(args.image)}
-            if args.json_output:
-                print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
-            else:
-                print(f"would build vpnbox image {args.image}", flush=True)
-            return 0
-        stopped = build_image(args.image, home=Path.home(), runner=runner)
-        payload = {"status": "ok", "image": args.image, "stopped_stale_tunnels": stopped}
-        if args.json_output:
-            print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
-        else:
-            print(f"built vpnbox image {args.image}", flush=True)
-            if stopped:
-                print(f"stopped stale tunnels: {', '.join(stopped)}", flush=True)
-        return 0
+        return _handle_build(args, runner=runner)
+    handler = _PROFILE_HANDLERS.get(command)
+    if handler is None:
+        return 2
     if not args.profiles:
         parser.error(f"--profiles PATH is required for {command}")
     profiles_path = Path(args.profiles).expanduser()
     spec = _default_spec(label=args.label, staged=Path(args.staged_dir), python_bin=args.python)
-    if command in ("check", "status"):
-        if args.dry_run:
-            payload: dict[str, Any] = {
-                "status": "ok",
-                "dry_run": True,
-                "label": spec.label,
-                "profiles": str(profiles_path),
-                "staged_dir": str(staged_dir(spec)),
-                "image": args.image,
-                "daemon_dir": args.daemon_dir,
-            }
-            if args.json_output:
-                print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
-            else:
-                print(f"would check vpnbox {spec.label} (profiles={profiles_path}, image={args.image})", flush=True)
-            return 0
-        if args.json_output:
-            with contextlib.redirect_stdout(sys.stderr):
-                state = check(
-                    spec,
-                    profiles_file=profiles_path,
-                    image=args.image,
-                    daemon_dir=Path(args.daemon_dir),
-                    runner=runner,
-                )
-        else:
-            state = check(
-                spec,
-                profiles_file=profiles_path,
-                image=args.image,
-                daemon_dir=Path(args.daemon_dir),
-                runner=runner,
-            )
-        payload = {
-            "status": "ok" if state.current else "failed",
-            "current": state.current,
-            "installed": state.installed,
-            "staged_current": state.staged_current,
-            "plist_current": state.plist_current,
-            "credentials_present": state.credentials_present,
-            "loaded": state.loaded,
-            "hijack_listening": state.hijack_listening,
-            "control_listening": state.control_listening,
-            "image": state.image,
-            "notes": list(state.notes),
-        }
-        if args.json_output:
-            print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
-        else:
-            verdict = "current" if state.current else "drift"
-            print(f"{spec.label}: {verdict} (image={state.image}, loaded={state.loaded}, "
-                  f"hijack={state.hijack_listening})", flush=True)
-            for note in state.notes:
-                print(f"note: {note}", flush=True)
-        return 0 if state.current else 1
-    if command == "install":
-        staging_path = Path(args.staging_dir).expanduser()
-        if args.dry_run:
-            payload = {
-                "status": "ok",
-                "dry_run": True,
-                "label": spec.label,
-                "profiles": str(profiles_path),
-                "staging_dir": str(staging_path),
-                "image": args.image,
-            }
-            if args.json_output:
-                print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
-            else:
-                print(f"would build image {args.image} and stage install runbook for {spec.label} (profiles={profiles_path})", flush=True)
-            return 0
-        retired = [*_retired_labels_from_profile(spec.label, args.profile), *(args.retire_label or ())]
-        image_built = False
-        stopped_tunnels: list[str] = []
-
-        def _prepare_install() -> tuple[list[PrivilegedStep], list[PrivilegedStep], bool, list[str], str | None]:
-            built = False
-            stopped: list[str] = []
-            if not getattr(args, "no_build", False):
-                img_state = image_state(args.image, docker=("docker",), runner=runner)
-                if img_state == "unknown":
-                    return (
-                        [],
-                        [],
-                        False,
-                        [],
-                        "Docker engine is unreachable (image state unknown); start OrbStack/Docker "
-                        "before running `vpnbox install` (or pass `--no-build` to skip image build).",
-                    )
-                if img_state in ("missing", "stale"):
-                    stopped = build_image(args.image, home=Path.home(), runner=runner)
-                    built = True
-            names = list(tunnel_profiles(profiles_path))
-            missing_names = missing_credential_profiles(names, runner=runner)
-            creds = credential_steps(missing_names, account=args.account) if missing_names else []
-            steps = install_steps(
-                spec,
-                profiles_file=profiles_path,
-                staging_dir=staging_path,
-                retired_labels=retired,
-                daemon_dir=Path(args.daemon_dir),
-                runner=runner,
-            )
-            return creds, steps, built, stopped, None
-
-        if args.json_output:
-            with contextlib.redirect_stdout(sys.stderr):
-                creds, steps, image_built, stopped_tunnels, engine_error = _prepare_install()
-        else:
-            creds, steps, image_built, stopped_tunnels, engine_error = _prepare_install()
-        if engine_error is not None:
-            if args.json_output:
-                print(json.dumps({
-                    "status": "failed",
-                    "error": "engine_unavailable",
-                    "message": engine_error,
-                    "label": spec.label,
-                    "image": args.image,
-                    "image_built": False,
-                }, ensure_ascii=False, indent=2), flush=True)
-            else:
-                print(engine_error, file=sys.stderr, flush=True)
-            return 1
-        # Store any missing credentials BEFORE staging/bootstrapping the daemon (legacy sync-vpnbox.sh:290-330).
-        runbook = render_runbook([*creds, *steps]).rstrip("\n")
-        if args.json_output:
-            print(json.dumps({
-                "status": "ok",
-                "label": spec.label,
-                "profiles": str(profiles_path),
-                "staging_dir": str(staging_path),
-                "image": args.image,
-                "image_built": image_built,
-                "stopped_stale_tunnels": stopped_tunnels,
-                "privileged_runbook": runbook,
-            }, ensure_ascii=False, indent=2), flush=True)
-        else:
-            print(runbook, flush=True)
-        return 0
-    if command == "uninstall":
-        if args.dry_run:
-            payload = {
-                "status": "ok",
-                "dry_run": True,
-                "label": spec.label,
-                "profiles": str(profiles_path),
-            }
-            if args.json_output:
-                print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
-            else:
-                print(f"would plan uninstall runbook for {spec.label} (profiles={profiles_path})", flush=True)
-            return 0
-        if args.json_output:
-            with contextlib.redirect_stdout(sys.stderr):
-                steps = uninstall_steps(spec, profiles_file=profiles_path, runner=runner)
-        else:
-            steps = uninstall_steps(spec, profiles_file=profiles_path, runner=runner)
-        runbook = render_runbook(steps).rstrip("\n")
-        if args.json_output:
-            print(json.dumps({
-                "status": "ok",
-                "label": spec.label,
-                "profiles": str(profiles_path),
-                "privileged_runbook": runbook,
-            }, ensure_ascii=False, indent=2), flush=True)
-        else:
-            print(runbook, flush=True)
-        return 0
-    return 2
+    return handler(args, spec, profiles_path, runner=runner)
 
 
 if __name__ == "__main__":

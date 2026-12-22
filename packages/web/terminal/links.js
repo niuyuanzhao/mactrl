@@ -7,6 +7,8 @@
 // POST /api/term/file and open in the preview pane; http(s) links whose file name looks previewable
 // (pdf/image/text) are fetched by the server for preview, everything else opens in a new tab.
 
+import { getSharedScreenSnapshot } from './surface.js';
+
 const STRINGS = Object.freeze({
   unsupported: '不支持打开此链接',
   fetching: '正在获取预览…',
@@ -154,22 +156,12 @@ export function attachTerminalLinks({
   let touch = null;
   let touchBlocked = false;
   let touchCount = 0;
-  let screenEl = null;
   const listeners = [];
   const listen = (target, type, fn, options) => {
     target.addEventListener(type, fn, options);
     listeners.push(() => target.removeEventListener(type, fn, options));
   };
-  function cell(x, y) {
-    if (!screenEl || !screenEl.isConnected) screenEl = element.querySelector('.xterm-screen');
-    if (!screenEl) return null;
-    const r = screenEl.getBoundingClientRect();
-    if (!r.width || !r.height || x < r.left || y < r.top || x >= r.right || y >= r.bottom) return null;
-    return {
-      x: Math.floor((x - r.left) / (r.width / term.cols)) + 1,
-      y: Math.floor((y - r.top) / (r.height / term.rows)) + 1 + term.buffer.active.viewportY,
-    };
-  }
+  const cell = (x, y) => getSharedScreenSnapshot(term, { element, fresh: true }).cellAt(x, y, { oneBased: true });
   const contains = (range, p) => p.y >= range.start.y && p.y <= range.end.y
     && (p.y !== range.start.y || p.x >= range.start.x)
     && (p.y !== range.end.y || p.x <= range.end.x);
@@ -178,9 +170,10 @@ export function attachTerminalLinks({
       const over = hitOverride(x, y);
       if (over !== undefined) return over ? { text: over.text, range: over.range, cell: cell(x, y) } : null;
     }
-    const p = cell(x, y);
+    const snap = getSharedScreenSnapshot(term, { element, fresh: true });
+    const p = snap.cellAt(x, y, { oneBased: true });
     if (!p) return null;
-    const found = resolveTerminalRowLinks(term, p.y).find((link) => contains(link.range, p));
+    const found = snap.linksAt(p.y - 1 - snap.base).find((link) => contains(link.range, p));
     return found ? { text: found.text, range: found.range, cell: p } : null;
   }
   const same = (a, b) => a && b && a.text === b.text && JSON.stringify(a.range) === JSON.stringify(b.range);

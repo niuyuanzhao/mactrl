@@ -533,7 +533,14 @@ def test_harness_reloads_persisted_state_on_start_or_intercept(tmp_path, start_b
             {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "fixture-call"}]},
         ]}, {}) is None
         assert harness.translator is not None
-        assert harness.translator.continuations.get_fanout_meta() == fanout
+        engine = harness.translator.continuations
+        assert engine.get_meta("fanout") == fanout
+        harness.start()
+        assert engine._writer.stats()["running"]
+        assert harness.stop()
+        assert not engine._writer.stats()["running"]
+        harness.start()
+        assert engine._writer.stats()["running"]
     finally:
         assert harness.stop()
 

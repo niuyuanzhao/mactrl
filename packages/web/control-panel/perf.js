@@ -4,6 +4,8 @@
 // superseded response is never painted. A record row can skip its candidate in the route that holds
 // it (GET /api/ucp/routes, then POST /api/ucp/routes/enabled after an inline confirmation).
 
+import { mountFields } from '../shared/settings.js';
+
 const PERF_LOCALE = 'zh-CN';
 
 const STRINGS = Object.freeze({
@@ -139,10 +141,10 @@ export function createPerfPage(kit) {
   const { api, el } = kit;
   const root = el('div', 'cp-pane cp-perf');
 
+  const OBS_KEY = 'perf:query';
   let perfQuery = { window: '1h', kind: 'request' };
   let perfView = 'ucp';
   let perfReturn = null;
-  let perfFetch = null;
   let pinUntil = null;
 
   function section(title) {
@@ -151,29 +153,24 @@ export function createPerfPage(kit) {
     return node;
   }
 
-  function field(form, key, title, choices, placeholder = STRINGS.filterPlaceholder) {
-    const label = el('label');
-    label.append(el('span', '', title));
-    const input = el(choices ? 'select' : 'input');
-    input.name = key;
-    input.setAttribute('name', key);
-    if (choices) {
-      for (const [value, text] of choices) {
-        const option = el('option', '', text);
-        option.value = value;
-        input.append(option);
-      }
-      input.value = choices[0][0];
-    } else {
-      input.type = 'text';
-      input.maxLength = 256;
-      input.placeholder = placeholder;
-      input.autocomplete = 'off';
-      input.spellcheck = false;
-    }
-    label.append(input);
-    form.append(label);
-    return input;
+  function buildFilterForm(form, specs, draft) {
+    const schema = Object.fromEntries(specs.map(([key, label, choices]) => [key, choices
+      ? { type: 'enum', label, values: choices.map(([v]) => v), optionLabel: (v) => choices.find(([x]) => x === v)?.[1] ?? v, default: choices[0][0] }
+      : { type: 'string', label, required: false, maxLength: 256, default: '' }]));
+    const mounted = mountFields(form, schema, draft);
+    const inputs = Array.from(form.children).map((l) => l.children?.[1]).filter(Boolean);
+    const controls = specs.map(([key, , choices, placeholder = STRINGS.filterPlaceholder], idx) => {
+      const input = inputs[idx];
+      input.setAttribute('name', key);
+      if (choices) {
+        const opts = Array.from(input.children).filter((o) => o.tagName === 'OPTION');
+        choices.forEach(([v], i) => { if (opts[i]) opts[i].value = v; });
+        opts[choices.length]?.remove();
+        input.value = draft[key] ?? choices[0][0];
+      } else Object.assign(input, { maxLength: 256, placeholder, autocomplete: 'off', spellcheck: false });
+      return input;
+    });
+    return { controls, mounted };
   }
 
   function submitButton() {
@@ -206,11 +203,12 @@ export function createPerfPage(kit) {
   ucpBody.id = 'perf-ucp-body';
   ucpBody.append(el('p', 'perf-note', STRINGS.ucpNote));
   const ucpForm = el('form', 'svc-rt perf-form');
-  const ucpControls = [
-    field(ucpForm, 'window', STRINGS.window, PERF_WINDOWS),
-    field(ucpForm, 'kind', STRINGS.kind, PERF_KINDS),
-    ...PERF_FILTERS.map(([key, title]) => field(ucpForm, key, title)),
-  ];
+  const ucpDraft = { window: '1h', kind: 'request' };
+  const { controls: ucpControls, mounted: ucpFields } = buildFilterForm(ucpForm, [
+    ['window', STRINGS.window, PERF_WINDOWS],
+    ['kind', STRINGS.kind, PERF_KINDS],
+    ...PERF_FILTERS.map(([key, title]) => [key, title, null]),
+  ], ucpDraft);
   const ucpActions = el('div', 'svc-ft');
   const perfBack = kit.button(STRINGS.back, '', '', () => {
     const before = perfReturn;
@@ -234,11 +232,12 @@ export function createPerfPage(kit) {
   bifrostBody.append(el('p', 'perf-note', STRINGS.bifrostNote));
   const bifrostForm = el('form', 'svc-rt perf-form');
   bifrostForm.id = 'perf-bifrost-form';
-  const bifrostControls = [
-    field(bifrostForm, 'window', STRINGS.window, PERF_WINDOWS),
-    field(bifrostForm, 'provider', STRINGS.provider, BIFROST_PROVIDERS),
-    field(bifrostForm, 'end_time', STRINGS.endTime, null, STRINGS.endPlaceholder),
-  ];
+  const bifrostDraft = { window: '1h', provider: 'all', end_time: '' };
+  const { controls: bifrostControls, mounted: bifrostFields } = buildFilterForm(bifrostForm, [
+    ['window', STRINGS.window, PERF_WINDOWS],
+    ['provider', STRINGS.provider, BIFROST_PROVIDERS],
+    ['end_time', STRINGS.endTime, null, STRINGS.endPlaceholder],
+  ], bifrostDraft);
   const endTime = bifrostControls[2];
   endTime.maxLength = 20;
   endTime.title = STRINGS.endTitle;
@@ -274,17 +273,19 @@ export function createPerfPage(kit) {
     else perfApply(perfQuery);
   }
 
-  function perfApply(query) {
-    perfQuery = query;
-    for (const control of ucpControls) control.value = query[control.name] || '';
+  function perfApply(next) {
+    perfQuery = next;
+    for (const control of ucpControls) control.value = next[control.name] || '';
     perfBack.hidden = !perfReturn;
     root.scrollTop = 0;
-    loadPerf();
+    perfDetail.hidden = !next.request_id;
+    perfDetail.textContent = next.request_id ? STRINGS.requestScope(next.request_id) : '';
+    const limit = next.request_id ? PERF_DRILL_ROWS : PERF_ROWS;
+    return query('ucp', { ...next, limit: String(limit) }, limit);
   }
 
   function stopPerf() {
-    if (perfFetch) perfFetch.abort();
-    perfFetch = null;
+    kit.cancelObservation(OBS_KEY);
   }
 
   // ── UCP view rendering ──
@@ -296,12 +297,6 @@ export function createPerfPage(kit) {
       list.append(pair);
     }
     return list;
-  }
-
-  function headCell(text, scope) {
-    const th = el('th', '', text);
-    th.setAttribute('scope', scope);
-    return th;
   }
 
   function summary(s, kind) {
@@ -316,20 +311,18 @@ export function createPerfPage(kit) {
       [STRINGS.outputTokens, STRINGS.outputTokensValue(n('output_tokens'), n('output_samples'), n('samples'))],
       [STRINGS.outputRate, rate('output_tokens_per_s')],
     ]);
-    const table = el('table', 'perf-metrics');
-    const thead = el('thead');
-    const header = el('tr');
-    for (const name of STRINGS.metricHeader) header.append(headCell(name, 'col'));
-    thead.append(header);
-    const tbody = el('tbody');
-    for (const [key, label, unit] of PERF_METRICS) {
-      const m = s.metrics?.[key] || {};
-      const tr = el('tr');
-      tr.append(headCell(STRINGS.metricLabel(label, unit), 'row'), el('td', '', perfNumber(m.n, perfInt)));
-      for (const p of ['p50', 'p90', 'p95']) tr.append(el('td', '', perfNumber(m[p])));
-      tbody.append(tr);
-    }
-    table.append(thead, tbody);
+    const table = kit.renderGrid({
+      kind: 'table',
+      className: 'perf-metrics',
+      corner: STRINGS.metricHeader[0],
+      columns: STRINGS.metricHeader.slice(1),
+      rows: PERF_METRICS,
+      rowHeader: ([, label, unit]) => STRINGS.metricLabel(label, unit),
+      cell: ([key], col) => {
+        const m = s.metrics?.[key] || {};
+        return col === 'n' ? perfNumber(m.n, perfInt) : perfNumber(m[col]);
+      },
+    });
     const body = el('div', 'perf-summary');
     body.append(totals, table);
     return body;
@@ -432,9 +425,8 @@ export function createPerfPage(kit) {
       kit.flash(btn, STRINGS.alreadyOff(target), 3000);
       return;
     }
-    if (!await kit.askInline(btn, STRINGS.disableAsk(target, row.candidate))) return;
     const data = await kit.postAction('/api/ucp/routes/enabled', { route: target, model: row.candidate, enabled: false },
-      btn, { busy: '…' });
+      btn, { confirm: STRINGS.disableAsk(target, row.candidate) });
     if (!data) return;
     btn.textContent = data.live === true ? STRINGS.disabledLive(target) : STRINGS.disabledPending;
     btn.disabled = true;
@@ -451,29 +443,21 @@ export function createPerfPage(kit) {
     return [STRINGS.unavailable(why), true];
   }
 
-  // The single in-flight query of the page: starting one aborts the previous one, and a reply
-  // that is no longer current (switched away, closed or superseded) resolves to null.
-  async function currentJson(path, status, results) {
-    stopPerf();
-    const ctl = new AbortController();
-    perfFetch = ctl;
+  const queries = {
+    ucp: { path: '/api/ucp/perf', status: perfStatus, results: perfResults, loading: STRINGS.loadingUcp, paint: paintUcp },
+    bifrost: { path: '/api/ucp/perf/bifrost', status: bifrostStatus, results: bifrostResults, loading: STRINGS.loadingBifrost, paint: paintBifrost },
+  };
+
+  function query(key, values, limit) {
+    const { path, status, results, loading, paint } = queries[key];
     status.classList.remove('err');
+    status.textContent = loading;
     results.replaceChildren();
-    const res = await api.getJson(path, { cache: 'no-store', signal: ctl.signal, timeoutMs: PERF_TIMEOUT_MS });
-    if (perfFetch !== ctl) return null;
-    perfFetch = null;
-    return { res, d: res.data && typeof res.data === 'object' ? res.data : null };
+    return kit.observe(OBS_KEY, ({ signal }) => api.getJson(`${path}?${new URLSearchParams(values)}`,
+      { cache: 'no-store', signal, timeoutMs: PERF_TIMEOUT_MS }), (res) => paint(res, res.data, limit));
   }
 
-  async function loadPerf() {
-    const limit = perfQuery.request_id ? PERF_DRILL_ROWS : PERF_ROWS;
-    const params = new URLSearchParams({ ...perfQuery, limit: String(limit) });
-    perfDetail.hidden = !perfQuery.request_id;
-    perfDetail.textContent = perfQuery.request_id ? STRINGS.requestScope(perfQuery.request_id) : '';
-    perfStatus.textContent = STRINGS.loadingUcp;
-    const got = await currentJson(`/api/ucp/perf?${params}`, perfStatus, perfResults);
-    if (!got) return;
-    const { res, d } = got;
+  function paintUcp(res, d, limit) {
     if (!res.ok || d?.available !== true) {
       const [text, isError] = ucpFailure(res, d);
       if (isError) perfStatus.classList.add('err');
@@ -501,46 +485,40 @@ export function createPerfPage(kit) {
       node.append(el('p', 'perf-empty', STRINGS.nativeEmpty));
       return node;
     }
-    const table = el('table', 'perf-metrics perf-native-table');
-    table.setAttribute('aria-label', title);
-    const thead = el('thead');
-    const head = el('tr');
-    for (const label of [STRINGS.bucketStart, ...columns.map(([, label]) => label)]) head.append(headCell(label, 'col'));
-    thead.append(head);
-    const tbody = el('tbody');
-    for (const bucket of buckets) {
-      const row = el('tr');
-      const stamp = isoOrNull(bucket.timestamp);
-      const time = headCell('', 'row');
-      const tag = el('time', '', stamp ? `${stamp.slice(5, 10)} ${stamp.slice(11, 16)}` : '—');
-      if (stamp) {
-        tag.setAttribute('datetime', stamp);
-        time.title = stamp;
-      }
-      time.append(tag);
-      row.append(time);
-      for (const [key, , format] of columns) {
+    const table = kit.renderGrid({
+      kind: 'table',
+      className: 'perf-metrics perf-native-table',
+      ariaLabel: title,
+      corner: STRINGS.bucketStart,
+      columns: columns.map(([key, label, format]) => ({ key, label, format })),
+      rows: buckets,
+      rowHeader: (bucket, th) => {
+        const stamp = isoOrNull(bucket.timestamp);
+        const tag = el('time', '', stamp ? `${stamp.slice(5, 10)} ${stamp.slice(11, 16)}` : '—');
+        if (stamp) {
+          tag.setAttribute('datetime', stamp);
+          th.title = stamp;
+        }
+        return tag;
+      },
+      cell: (bucket, { key, format }, td) => {
         const value = bucket[key];
         const noLatency = key.endsWith('_latency') && bucket.total_requests === 0;
-        const cell = el('td', '', noLatency ? '—' : perfNumber(value, format));
-        if (Number.isFinite(value)) cell.title = String(value);
-        row.append(cell);
-      }
-      tbody.append(row);
-    }
-    table.append(thead, tbody);
+        if (Number.isFinite(value)) td.title = String(value);
+        return noLatency ? '—' : perfNumber(value, format);
+      },
+    });
     node.append(table);
     return node;
   }
 
-  async function loadBifrostPerf() {
-    const params = new URLSearchParams(formValues(bifrostControls));
-    bifrostStatus.textContent = STRINGS.loadingBifrost;
+  function loadBifrostPerf() {
     perfPin.disabled = true;
     pinUntil = null;
-    const got = await currentJson(`/api/ucp/perf/bifrost?${params}`, bifrostStatus, bifrostResults);
-    if (!got) return;
-    const { res, d } = got;
+    return query('bifrost', formValues(bifrostControls));
+  }
+
+  function paintBifrost(res, d) {
     if (!res.ok || d?.available !== true) {
       bifrostStatus.classList.add('err');
       bifrostStatus.textContent = STRINGS.bifrostUnavailable(res.status === 400 ? STRINGS.bifrostBadQuery
@@ -589,6 +567,8 @@ export function createPerfPage(kit) {
     onVisibility() {},
     dispose() {
       stopPerf();
+      ucpFields.dispose();
+      bifrostFields.dispose();
     },
   };
 }

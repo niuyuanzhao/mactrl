@@ -11,7 +11,12 @@ import httpx
 
 from mpgateway.failures import from_http, local
 from mpgateway.provenance import FallbackMarkers, ThinkingOrigin
-from mpgateway.turnguard import FabricatedTurnGate, find_fabricated_turn, strip_fabricated_turn
+from mpgateway.turnguard import (
+    FabricatedTurnGate,
+    find_fabricated_turn,
+    strip_fabricated_turn,
+    strip_fabricated_turn_openai,
+)
 from wave8_gateway_support import FakeTransport, build, chat_sse, client, error_body, message_events, prompt, sse
 
 GEMINI_SIG = base64.b64encode(b"\x01i\x14}" + b"x" * 40).decode()
@@ -129,7 +134,40 @@ def test_fabricated_turns_are_cut_incrementally_and_in_aggregates() -> None:
                                                        {"type": "tool_use", "id": "t", "name": "x", "input": {}}],
                                            "stop_reason": "tool_use"})
     assert message["content"] == [{"type": "text", "text": "Here is the plan."}] and message["stop_reason"] == "end_turn"
-    assert info["mode"] == "aggregate"
+    assert info == {"offset": cut, "removed_chars": len(text) - cut, "marker": "", "block_index": 0, "mode": "aggregate"}
+    bare = "<system-reminder>\ninjected"
+    empty_msg, empty_info = strip_fabricated_turn({"content": [{"type": "text", "text": bare}], "stop_reason": "max_tokens"})
+    assert empty_msg["content"] == [{"type": "text", "text": ""}] and empty_msg["stop_reason"] == "end_turn"
+    assert empty_info == {"offset": 0, "removed_chars": len(bare), "marker": "<system-reminder>",
+                          "block_index": 0, "mode": "aggregate"}
+    with_tool, tool_info = strip_fabricated_turn(
+        {"content": [{"type": "tool_use", "id": "t1", "name": "x", "input": {}}, {"type": "text", "text": bare}],
+         "stop_reason": "end_turn"},
+    )
+    assert with_tool["content"] == [{"type": "tool_use", "id": "t1", "name": "x", "input": {}}]
+    assert with_tool["stop_reason"] == "tool_use" and tool_info["block_index"] == 1
+    responses_in = {"output": [
+        {"type": "reasoning", "summary": []},
+        {"type": "message", "content": [
+            {"type": "output_text", "text": "keep"},
+            {"type": "output_text", "text": text},
+            {"type": "output_text", "text": "drop-part"},
+        ]},
+        {"type": "message", "content": [{"type": "output_text", "text": "drop-item"}]},
+    ], "status": "incomplete"}
+    resp_out, resp_info = strip_fabricated_turn_openai(responses_in, "/v1/responses")
+    assert resp_out["status"] == "completed" and len(resp_out["output"]) == 2
+    assert [p["text"] for p in resp_out["output"][1]["content"]] == ["keep", "Here is the plan."]
+    assert resp_info == {"offset": cut, "removed_chars": len(text) - cut, "marker": "", "block_index": 1, "mode": "aggregate"}
+    chat_in = {"choices": [
+        {"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "length"},
+        {"index": 1, "message": {"role": "assistant", "content": bare}, "finish_reason": "stop"},
+    ]}
+    chat_out, chat_info = strip_fabricated_turn_openai(chat_in, "/v1/chat/completions")
+    assert chat_out["choices"][0]["message"]["content"] == "Here is the plan."
+    assert chat_out["choices"][0]["finish_reason"] == "stop"
+    assert chat_out["choices"][1]["message"]["content"] == bare
+    assert chat_info == {"offset": cut, "removed_chars": len(text) - cut, "marker": "", "block_index": 0, "mode": "aggregate"}
 
 
 def test_live_stream_cut_ends_the_message_cleanly(tmp_path: Path) -> None:

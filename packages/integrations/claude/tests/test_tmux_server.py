@@ -96,7 +96,7 @@ def test_ensure_tmux_server_never_kills_or_recreates_when_live_and_preserves_col
     assert result["server_pid"] == 4242
     assert result["sessions"] == ["code", "proj:sub:1", "shell"]
     assert calls == [
-        ["/opt/homebrew/bin/tmux", "-L", "isolated-sock", "display-message", "-p", "#{pid}"],
+        ["/opt/homebrew/bin/tmux", "-L", "isolated-sock", "display-message", "-p", "--", "#{pid}"],
         ["/opt/homebrew/bin/tmux", "-L", "isolated-sock", "list-sessions", "-F", "#{session_name}"],
     ]
     # Guarantee no destructive tmux subcommand was ever emitted.
@@ -192,7 +192,7 @@ def test_ensure_tmux_server_creates_initial_session_only_when_absent_and_request
     assert result["running"] is True
     assert result["created"] is True
     assert result["sessions"] == ["code"]
-    assert calls[0] == ["/opt/homebrew/bin/tmux", "-L", "new-sock", "display-message", "-p", "#{pid}"]
+    assert calls[0] == ["/opt/homebrew/bin/tmux", "-L", "new-sock", "display-message", "-p", "--", "#{pid}"]
     create_cmd = calls[1]
     assert create_cmd[:8] == ["/opt/homebrew/bin/tmux", "-L", "new-sock", "-f", str(conf), "new-session", "-d", "-s"]
     assert create_cmd[8] == "code"

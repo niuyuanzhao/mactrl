@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from pathlib import Path
 import sys
 import time
 from typing import Any
@@ -21,31 +20,6 @@ class HostCommandError(Exception):
     """A declaration the command needs is missing; the message says which."""
 
 
-def _host(profile: Any) -> tuple[HostSettings, Path | None]:
-    settings = getattr(profile, "host", None)
-    loaded = settings_for_profile(profile)
-    base = loaded[1] if loaded else None
-    if isinstance(settings, HostSettings):
-        return settings, base
-    if loaded is None:
-        raise HostCommandError("no host settings: declare machine.host_dir with a host.yaml")
-    return loaded[0], base
-
-
-def _tmux(profile: Any, argv: list[str], runner: RunnerFn, probe: ProbeFn | None, out: Callable[[str], None]) -> int:
-    if argv:
-        out("usage: macctl tmux")
-        return 2
-    host, _ = _host(profile)
-    result = run_tmux_phase(profile, dry_run=False, runner=runner, settings=host)
-    for line in [*result.notes, *result.failures]:
-        out(line)
-    return 0 if result.ok else 1
-
-
-_HANDLERS = {"tmux": _tmux}
-
-
 def macctl_command(
     profile: Any,
     name: str,
@@ -58,12 +32,23 @@ def macctl_command(
 ) -> int:
     """Run one forwarded legacy host verb; returns the process exit code (2 for usage errors)."""
     emit = out or (lambda line: print(line, flush=True))
-    handler = _HANDLERS.get(name)
-    if handler is None:
-        emit(f"mphost does not handle {name!r}; known: {', '.join(sorted(_HANDLERS))}")
+    if name != "tmux":
+        emit(f"mphost does not handle {name!r}; known: tmux")
+        return 2
+    if argv:
+        emit("usage: macctl tmux")
         return 2
     try:
-        return handler(profile, list(argv), runner or run_argv, probe, emit)
+        host = getattr(profile, "host", None)
+        loaded = settings_for_profile(profile)
+        if not isinstance(host, HostSettings):
+            if loaded is None:
+                raise HostCommandError("no host settings: declare machine.host_dir with a host.yaml")
+            host = loaded[0]
+        result = run_tmux_phase(profile, dry_run=False, runner=runner or run_argv, settings=host)
+        for line in [*result.notes, *result.failures]:
+            emit(line)
+        return 0 if result.ok else 1
     except (HostCommandError, ModuleNotFoundError, FileNotFoundError, ValueError) as exc:
         print(f"macctl {name}: {exc}", file=sys.stderr, flush=True)
         return 1

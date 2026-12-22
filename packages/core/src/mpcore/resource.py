@@ -1,18 +1,19 @@
-"""Universal structured resource snapshots, locked CAS stores, and owned patches."""
+"""Universal structured resource snapshots, locked CAS stores, and owned YAML edits."""
 
 from __future__ import annotations
 
 import copy
 import io
 import json
+import math
 import os
 import plistlib
 import threading
 import tomllib
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Generic, Literal, TypeVar
 
 import tomlkit
 import yaml
@@ -30,7 +31,6 @@ WriteMode = Literal["atomic", "bind_mount_inplace"]
 ReloadPolicy = Literal["last_good", "current_required"]
 MergeMode = Literal["replace", "deep_merge"]
 _RESOURCE_WRITE_MODES = ("atomic", "bind_mount_inplace")
-_OWNER_FIELD = "_owner"
 _READ_ATTEMPTS = 4
 
 
@@ -80,21 +80,6 @@ class ResourceSpec:
         object.__setattr__(self, "path", Path(self.path))
         if self.write_mode not in _RESOURCE_WRITE_MODES:
             raise ValueError(f"Unsupported write_mode: {self.write_mode!r}")
-
-
-class PatchPlan(BaseModel):
-    """Summary of key-level mutations planned or applied by OwnedPatch."""
-
-    model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
-
-    owner: str
-    added: tuple[str, ...] = ()
-    updated: tuple[str, ...] = ()
-    removed: tuple[str, ...] = ()
-
-    @property
-    def changed(self) -> bool:
-        return bool(self.added or self.updated or self.removed)
 
 
 def _format_validation_error(exc: ValidationError) -> str:
@@ -311,14 +296,15 @@ def _default_missing_revision(spec: ResourceSpec) -> ResourceRevision:
     )
 
 
-def _parse_and_build_revision(spec: ResourceSpec, raw: bytes) -> ResourceRevision:
+def _parse_and_build_revision(spec: ResourceSpec, raw: bytes, *, digest: str | None = None) -> ResourceRevision:
     if len(raw) == 0 and spec.codec != "text":
         raise ManifestError(f"Resource {spec.path} is zero-byte.")
     if len(raw) == 0 and not spec.optional:
         raise ManifestError(f"Required resource {spec.path} is zero-byte.")
     parsed = _parse_bytes(spec.codec, raw)
     validated = _validate_value(spec, parsed)
-    digest = sha256_hex(raw)
+    if digest is None:
+        digest = sha256_hex(raw)
     return ResourceRevision(
         value=validated,
         rev=digest,
@@ -338,6 +324,30 @@ def _clone_revision(rev: ResourceRevision, **updates: Any) -> ResourceRevision:
     }
     payload.update(updates)
     return ResourceRevision(**payload)
+
+
+class _SnapshotReadError(ManifestError):
+    def __init__(self, code: str, message: str, degraded_message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.degraded_message = degraded_message
+
+
+def _observe_revision(spec: ResourceSpec, previous: ResourceRevision | None) -> ResourceRevision:
+    try:
+        raw = _read_stable_bytes(spec.path)
+    except FileNotFoundError as exc:
+        if spec.optional:
+            return _default_missing_revision(spec)
+        raise _SnapshotReadError("missing", f"Required resource missing: {spec.path}",
+                                 f"Resource missing: {exc}") from exc
+    except OSError as exc:
+        raise _SnapshotReadError("unreadable", f"Failed to read {spec.path}: {exc}",
+                                 f"Read error: {exc}") from exc
+    digest = sha256_hex(raw)
+    if previous is not None and previous.digest == digest:
+        return previous
+    return _parse_and_build_revision(spec, raw, digest=digest)
 
 
 class SnapshotLoader:
@@ -362,64 +372,226 @@ class SnapshotLoader:
         """Read, parse, and validate the configured resource with stale-stat retry."""
         with self._lock:
             try:
-                raw = _read_stable_bytes(self._spec.path)
-            except FileNotFoundError as exc:
-                if self._spec.optional:
-                    rev = _default_missing_revision(self._spec)
-                    self._latest = rev
-                    return rev
-                if self._spec.reload_policy == "last_good" and self._last_good is not None:
-                    rev = _clone_revision(
-                        self._last_good,
-                        status="last_good_degraded",
-                        error=f"Resource missing: {exc}",
-                    )
-                    self._latest = rev
-                    return rev
-                raise ManifestError(f"Required resource missing: {self._spec.path}") from exc
+                rev = _observe_revision(self._spec, self._last_good)
             except ManifestError as exc:
-                if self._spec.reload_policy == "last_good" and self._last_good is not None:
-                    rev = _clone_revision(
-                        self._last_good,
-                        status="last_good_degraded",
-                        error=str(exc),
-                    )
-                    self._latest = rev
-                    return rev
-                raise
-            except OSError as exc:
-                if self._spec.reload_policy == "last_good" and self._last_good is not None:
-                    rev = _clone_revision(
-                        self._last_good,
-                        status="last_good_degraded",
-                        error=f"Read error: {exc}",
-                    )
-                    self._latest = rev
-                    return rev
-                raise ManifestError(f"Failed to read {self._spec.path}: {exc}") from exc
-
-            digest = sha256_hex(raw)
-            if self._last_good is not None and self._last_good.digest == digest:
-                rev = _clone_revision(self._last_good, status="current", error=None)
-                self._latest = rev
-                return rev
-
-            try:
-                rev = _parse_and_build_revision(self._spec, raw)
-            except ManifestError as exc:
-                if self._spec.reload_policy == "last_good" and self._last_good is not None:
-                    degraded = _clone_revision(
-                        self._last_good,
-                        status="last_good_degraded",
-                        error=str(exc),
-                    )
-                    self._latest = degraded
-                    return degraded
-                raise
-
-            self._last_good = rev
+                if self._spec.reload_policy != "last_good" or self._last_good is None:
+                    raise
+                error = exc.degraded_message if isinstance(exc, _SnapshotReadError) else str(exc)
+                rev = _clone_revision(self._last_good, status="last_good_degraded", error=error)
+            if rev.status == "current":
+                self._last_good = rev
             self._latest = rev
             return _clone_revision(rev)
+
+
+_View = TypeVar("_View")
+
+
+@dataclass(frozen=True)
+class ProjectedSnapshot(Generic[_View]):
+    """A single publication of a revision, derived view, and redacted status."""
+
+    revision: ResourceRevision | None
+    view: _View | None
+    status: Literal["current", "last_good_degraded", "missing_optional", "unavailable"]
+    error: str | None = None
+
+
+class ProjectedSnapshotLoader(Generic[_View]):
+    """Serialize refreshes without holding the serving lock during I/O or projection."""
+
+    def __init__(self, spec: ResourceSpec, projector: Callable[[ResourceRevision], _View], *,
+                 default_factory: Callable[[], _View] | None = None) -> None:
+        self._spec = spec
+        self._projector = projector
+        self._default = None if default_factory is None else default_factory()
+        self._refresh_lock = threading.Lock()
+        self._publication_lock = threading.Lock()
+        self._last_good: ProjectedSnapshot[_View] | None = None
+        self._published = ProjectedSnapshot(None, self._default, "unavailable")
+
+    def cached(self) -> ProjectedSnapshot[_View]:
+        """Return the current in-memory epoch, including the cold unavailable default."""
+        with self._publication_lock:
+            snapshot = self._published
+        return copy.deepcopy(snapshot)
+
+    def load(self, *, cached_only: bool = False) -> ProjectedSnapshot[_View]:
+        """Refresh synchronously unless the caller explicitly requests memory only."""
+        return self.cached() if cached_only else self.refresh()
+
+    def refresh(self) -> ProjectedSnapshot[_View]:
+        """Read and project once per digest, then publish one complete epoch."""
+        with self._refresh_lock:
+            previous = self._last_good
+            try:
+                revision = _observe_revision(self._spec, previous.revision if previous else None)
+            except _SnapshotReadError as exc:
+                snapshot = self._failure(exc.code)
+            except ManifestError:
+                snapshot = self._failure("invalid")
+            else:
+                if revision.status == "missing_optional":
+                    self._last_good = None  # An explicit absence revokes the previous epoch.
+                if previous is not None and revision is previous.revision:
+                    snapshot = previous
+                else:
+                    try:
+                        view = (self._default if revision.status == "missing_optional" and revision.value is None
+                                else self._projector(_clone_revision(revision)))
+                        snapshot = ProjectedSnapshot(revision, copy.deepcopy(view), revision.status)
+                    except Exception:
+                        snapshot = self._failure("projection_failed")
+                if snapshot.status == "current":
+                    self._last_good = snapshot
+            with self._publication_lock:
+                self._published = snapshot
+        return copy.deepcopy(snapshot)
+
+    def _failure(self, code: str) -> ProjectedSnapshot[_View]:
+        previous = self._last_good
+        if (self._spec.reload_policy == "last_good" and previous is not None
+                and previous.revision is not None):
+            revision = _clone_revision(previous.revision, status="last_good_degraded", error=code)
+            return ProjectedSnapshot(revision, previous.view, "last_good_degraded", code)
+        return ProjectedSnapshot(None, self._default, "unavailable", code)
+
+
+@dataclass(frozen=True)
+class YamlEditResult:
+    """Validated source splice with character offsets into the original text."""
+
+    text: str
+    start: int
+    end: int
+    changed: bool
+
+
+def _owned_yaml_document(text: str) -> tuple[yaml.MappingNode, dict[Any, Any]]:
+    # Use the same composer/constructor as safe_load, with a check before any key can collapse.
+    try:
+        loader = yaml.SafeLoader(text)
+        try:
+            root = loader.get_single_node()
+            if not isinstance(root, yaml.MappingNode):
+                raise ManifestError("Owned YAML edits require a mapping document.")
+            seen: set[yaml.Node] = set()
+
+            def check(node: yaml.Node) -> None:
+                if node in seen:
+                    raise ManifestError("Ambiguous YAML alias or recursive node.")
+                seen.add(node)
+                if isinstance(node, yaml.MappingNode):
+                    keys: set[Any] = set()
+                    for key, child in node.value:
+                        if not isinstance(key, yaml.ScalarNode) or key.tag == "tag:yaml.org,2002:merge":
+                            raise ManifestError("Ambiguous YAML mapping key.")
+                        key_value = loader.construct_object(key)
+                        if key_value in keys:
+                            raise ManifestError("Duplicate YAML mapping key.")
+                        keys.add(key_value)
+                        check(key)
+                        check(child)
+                elif isinstance(node, yaml.SequenceNode):
+                    for child in node.value:
+                        check(child)
+
+            check(root)
+            return root, loader.construct_document(root)
+        finally:
+            loader.dispose()
+    except (yaml.YAMLError, ValueError, TypeError, RecursionError):
+        raise ManifestError("Invalid YAML document for owned edit.") from None
+
+
+def _yaml_value_end(node: yaml.Node) -> int:
+    """Exclude layout and comments after the last token of a block container."""
+    if isinstance(node, yaml.MappingNode) and not node.flow_style and node.value:
+        return _yaml_value_end(node.value[-1][1])
+    if isinstance(node, yaml.SequenceNode) and not node.flow_style and node.value:
+        return _yaml_value_end(node.value[-1])
+    return node.end_mark.index
+
+
+def _yaml_same(left: Any, right: Any) -> bool:
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return len(left) == len(right) and all(
+            _yaml_same(a, b) and _yaml_same(left[a], right[b]) for a, b in zip(left, right)
+        )
+    if isinstance(left, (list, tuple)):
+        return len(left) == len(right) and all(_yaml_same(a, b) for a, b in zip(left, right))
+    if isinstance(left, float) and math.isnan(left):
+        return math.isnan(right)
+    return bool(left == right)
+
+
+def _without_yaml_key(doc: dict[Any, Any], key_path: tuple[str, ...]) -> dict[Any, Any]:
+    current = dict(doc)
+    key = key_path[0]
+    if len(key_path) == 1:
+        current.pop(key, None)
+    elif isinstance(current.get(key), dict):
+        current[key] = _without_yaml_key(current[key], key_path[1:])
+    else:
+        raise ManifestError("Owned YAML edit changed the parent mapping.")
+    return current
+
+
+def owned_yaml_edit(
+    text: str, *, key_path: Sequence[str], patch_fn: Callable[[Any, int, int], str],
+    allow_missing: bool = False,
+) -> YamlEditResult:
+    """Splice only a mapping value, then verify no unowned YAML semantics changed.
+
+    The callback gets the composed value node and its character offsets. For a
+    missing leaf it gets None and a zero-width insertion point in its existing
+    parent; the callback supplies indentation and delimiters for new entries.
+    """
+    if isinstance(key_path, str) or not key_path or any(not isinstance(key, str) for key in key_path):
+        raise ValueError("key_path must contain one or more string keys.")
+    path = tuple(key_path)
+    root, before = _owned_yaml_document(text)
+    parent = root
+    owned: yaml.Node | None = None
+    for index, key in enumerate(path):
+        owned = next((value for name, value in parent.value
+                      if name.tag == "tag:yaml.org,2002:str" and name.value == key), None)
+        if index == len(path) - 1:
+            break
+        if not isinstance(owned, yaml.MappingNode):
+            raise ManifestError("Owned YAML parent is missing or is not a mapping.")
+        parent = owned
+
+    if owned is not None:
+        start, end = owned.start_mark.index, _yaml_value_end(owned)
+    elif not allow_missing:
+        raise ManifestError("Owned YAML key is missing.")
+    elif parent.flow_style:
+        start = end = parent.end_mark.index - 1  # Before the closing brace.
+    else:
+        end = _yaml_value_end(parent)
+        if end and text[end - 1] not in "\r\n":
+            # Do not steal an inline comment attached to the preceding entry.
+            end = text.find("\n", end, parent.end_mark.index) + 1 or parent.end_mark.index
+        start = end
+
+    replacement = patch_fn(owned, start, end)
+    if not isinstance(replacement, str):
+        raise TypeError("Owned YAML patch must return a string.")
+    if replacement == text[start:end]:
+        return YamlEditResult(text, start, end, False)
+    edited = text[:start] + replacement + text[end:]
+    _, after = _owned_yaml_document(edited)
+    current = after
+    for key in path:
+        if not isinstance(current, dict) or key not in current:
+            raise ManifestError("Owned YAML replacement did not produce the intended key.")
+        current = current[key]
+    if not _yaml_same(_without_yaml_key(before, path), _without_yaml_key(after, path)):
+        raise ManifestError("Owned YAML edit changed unowned values.")
+    return YamlEditResult(edited, start, end, True)
 
 
 class ResourceStore:
@@ -510,126 +682,3 @@ class ResourceStore:
                     raise
 
             return _clone_revision(new_rev)
-
-
-@dataclass(frozen=True)
-class OwnedPatch:
-    """Declarative merger that manages owned keys and list entries without clobbering foreign data."""
-
-    owner: str
-    owned_keys: dict[str, Any] = field(default_factory=dict)
-    list_rules: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
-
-    def __post_init__(self) -> None:
-        if not self.owner or not isinstance(self.owner, str):
-            raise ValueError("owner must be a non-empty string.")
-        overlap = set(self.owned_keys) & set(self.list_rules)
-        if overlap:
-            raise ValueError(f"Keys cannot appear in both owned_keys and list_rules: {sorted(overlap)}")
-        for key, items in self.list_rules.items():
-            for entry in items:
-                if not isinstance(entry, dict):
-                    raise ValueError(f"list_rules[{key!r}] entries must be dicts.")
-                existing_owner = entry.get(_OWNER_FIELD)
-                if existing_owner is not None and existing_owner != self.owner:
-                    raise ValueError(
-                        f"list_rules[{key!r}] entry declares conflicting owner {existing_owner!r}."
-                    )
-
-    def _tag_entry(self, entry: dict[str, Any]) -> dict[str, Any]:
-        tagged = copy.deepcopy(entry)
-        tagged[_OWNER_FIELD] = self.owner
-        return tagged
-
-    def _compute_apply(self, doc: Mapping[str, Any]) -> tuple[dict[str, Any], PatchPlan]:
-        result: dict[str, Any] = copy.deepcopy(dict(doc))
-        added: list[str] = []
-        updated: list[str] = []
-
-        for key, desired in self.owned_keys.items():
-            desired_copy = copy.deepcopy(desired)
-            if key not in doc:
-                result[key] = desired_copy
-                added.append(key)
-            elif doc[key] != desired_copy:
-                result[key] = desired_copy
-                updated.append(key)
-
-        for key, desired_entries in self.list_rules.items():
-            tagged = [self._tag_entry(item) for item in desired_entries]
-            if key not in doc:
-                result[key] = tagged
-                added.append(key)
-                continue
-            current = doc[key]
-            if not isinstance(current, list):
-                raise ResourceError(f"Cannot apply list rule to non-list key {key!r}.")
-            foreign = [
-                copy.deepcopy(item)
-                for item in current
-                if not (isinstance(item, dict) and item.get(_OWNER_FIELD) == self.owner)
-            ]
-            merged_list = foreign + tagged
-            if current != merged_list:
-                result[key] = merged_list
-                updated.append(key)
-
-        plan = PatchPlan(
-            owner=self.owner,
-            added=tuple(sorted(added)),
-            updated=tuple(sorted(updated)),
-            removed=(),
-        )
-        return result, plan
-
-    def inspect(self, doc: Mapping[str, Any]) -> PatchPlan:
-        """Return the convergence plan without mutating doc."""
-        _, plan = self._compute_apply(doc)
-        return plan
-
-    def apply(self, doc: Mapping[str, Any]) -> tuple[dict[str, Any], PatchPlan]:
-        """Return merged document and plan; no-op returns an identical copy when converged."""
-        merged, plan = self._compute_apply(doc)
-        if not plan.changed:
-            return copy.deepcopy(dict(doc)), plan
-        return merged, plan
-
-    def remove(self, doc: Mapping[str, Any]) -> tuple[dict[str, Any], PatchPlan]:
-        """Remove owned keys and owned list entries while preserving all foreign entries."""
-        result: dict[str, Any] = copy.deepcopy(dict(doc))
-        updated: list[str] = []
-        removed: list[str] = []
-
-        for key in self.owned_keys:
-            if key in result:
-                del result[key]
-                removed.append(key)
-
-        for key in self.list_rules:
-            if key not in result:
-                continue
-            current = result[key]
-            if not isinstance(current, list):
-                continue
-            kept = [
-                copy.deepcopy(item)
-                for item in current
-                if not (isinstance(item, dict) and item.get(_OWNER_FIELD) == self.owner)
-            ]
-            if len(kept) != len(current):
-                if kept:
-                    result[key] = kept
-                    updated.append(key)
-                else:
-                    del result[key]
-                    removed.append(key)
-
-        plan = PatchPlan(
-            owner=self.owner,
-            added=(),
-            updated=tuple(sorted(updated)),
-            removed=tuple(sorted(removed)),
-        )
-        if not plan.changed:
-            return copy.deepcopy(dict(doc)), plan
-        return result, plan

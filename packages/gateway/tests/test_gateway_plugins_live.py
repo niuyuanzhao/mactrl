@@ -184,11 +184,11 @@ def test_policy_loaders_are_the_live_hot_loaders(tmp_path: Path) -> None:
     path = tmp_path / "subagent-policy.json"
     path.write_text(json.dumps(POLICY))
     bundle = load_plugin_bundle(subagent_policy_path=path)
-    assert bundle.subagent_policy_loader.load().value.fallback_when_main_unknown == "pool-low"
+    assert bundle.subagent_policy.loader.load().value.fallback_when_main_unknown == "pool-low"
     path.write_text(json.dumps({**POLICY, "mode": "sometimes"}))
     fresh = load_plugin_bundle(subagent_policy_path=path)
     with pytest.raises(Exception):
-        fresh.subagent_policy_loader.load()
+        fresh.subagent_policy.loader.load()
     assert bundle.subagent_config()["mode"] == "follow_main", "the running bundle keeps its last-good policy"
 
 

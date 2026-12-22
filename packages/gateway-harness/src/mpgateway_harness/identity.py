@@ -16,7 +16,6 @@ Inputs are never mutated; a changed copy is returned alongside change flags/coun
 from __future__ import annotations
 
 import copy
-from contextlib import contextmanager
 from dataclasses import dataclass
 import re
 from collections.abc import Callable, Iterable, Mapping
@@ -362,31 +361,14 @@ def extracted_runtime_listings(features_doc: Any) -> dict[str, tuple[str, ...]]:
     return out
 
 
-def _subagent_openers(features_doc: Any) -> tuple[str, ...]:
-    return tuple(sorted(dict.fromkeys(extracted_subagent_prompts(features_doc)), key=len, reverse=True))
-
-
-def _environment_prefixes(features_doc: Any) -> tuple[str, ...]:
-    return tuple(dict.fromkeys(extracted_environment_bullets(features_doc)))
-
-
 def _claude_protocol_overlay(features_doc: Any) -> Any:
     from .translator import ClaudeProtocolOverlay
 
     return ClaudeProtocolOverlay(
-        subagent_openers=_subagent_openers(features_doc),
-        env_bullet_prefixes=_environment_prefixes(features_doc),
+        subagent_openers=tuple(sorted(dict.fromkeys(extracted_subagent_prompts(features_doc)), key=len, reverse=True)),
+        env_bullet_prefixes=tuple(dict.fromkeys(extracted_environment_bullets(features_doc))),
         **extracted_runtime_listings(features_doc),
     )
-
-
-@contextmanager
-def active_claude_protocol_overlay(features_doc: Any) -> Any:
-    """Activate one caller-provided Claude protocol snapshot for the current context."""
-    from .translator import use_claude_protocol_overlay
-
-    with use_claude_protocol_overlay(_claude_protocol_overlay(features_doc)):
-        yield
 
 
 def _agy_text(value: Any) -> str:
@@ -410,7 +392,7 @@ def antigravity_tool_descriptions(agy_doc: Any) -> dict[str, str]:
     return _agy_text_catalog(agy_doc, "tool_descriptions", _BUILTIN_AGY_TOOL_DESCRIPTIONS)
 
 
-def antigravity_system_message_preamble(agy_doc: Any) -> str:
+def antigravity_system_message_preamble(agy_doc: Any = None) -> str:
     """Return the native system envelope preamble, including the older identity location."""
     ext = _extracted(agy_doc)
     return (_agy_text(_mapping(ext.get("auxiliary_prompts")).get("system_message_preamble"))
@@ -1091,11 +1073,12 @@ def rewrite_antigravity_gemini_identity(
 
     out = copy.deepcopy(dict(body))
     openers = tuple(identity_openers) or tuple(cli_opener_sentences(extracted_cli_prefixes(features_doc)))
+    overlay = _claude_protocol_overlay(features_doc)
     stock_options = {
         "identity_openers": openers,
         "coding_opener": coding_opener or antigravity_coding_identity(agy_doc),
-        "extra_subagent_openers": _subagent_openers(features_doc),
-        "extra_env_bullet_prefixes": _environment_prefixes(features_doc),
+        "extra_subagent_openers": overlay.subagent_openers,
+        "extra_env_bullet_prefixes": overlay.env_bullet_prefixes,
     }
     changed = False
     for field in ("system", "instructions"):
@@ -1105,7 +1088,6 @@ def rewrite_antigravity_gemini_identity(
 
     catalog = _WrapperCatalog.from_features(features_doc)
     expected_prompt_suggestion = expected_prompt_suggestion or extracted_prompt_suggestion(features_doc)
-    runtime = extracted_runtime_listings(features_doc)
     for field in ("messages", "input"):
         messages = out.get(field)
         if not isinstance(messages, list):
@@ -1130,28 +1112,10 @@ def rewrite_antigravity_gemini_identity(
                 changed |= hit
         if not system_already_mapped:
             changed |= scrub_system_runtime_listings_branding(
-                messages, **{f"extra_{key}": values for key, values in runtime.items()},
+                messages, extra_agent_headers=overlay.agent_headers, extra_deferred_headers=overlay.deferred_headers,
+                extra_skill_headers=overlay.skill_headers, extra_agent_guide_names=overlay.agent_guide_names,
             )
     return out, changed
-
-
-def rewrite_antigravity_opener(
-    body: Mapping[str, Any],
-    sentences: list[str],
-    identity: str,
-) -> tuple[dict[str, Any], bool]:
-    """Replace a system prompt (or its first text block) that is exactly a stock CLI opener."""
-    out = copy.deepcopy(dict(body))
-    system = out.get("system")
-    if isinstance(system, str) and system in sentences:
-        out["system"] = identity
-        return out, True
-    if isinstance(system, list) and system:
-        first = system[0]
-        if isinstance(first, dict) and first.get("type") == "text" and first.get("text") in sentences:
-            out["system"] = [dict(first, text=identity), *system[1:]]
-            return out, True
-    return out, False
 
 
 def carry_tool_result_images(

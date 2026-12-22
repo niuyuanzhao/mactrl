@@ -66,7 +66,23 @@ public final class SoakTestController {
         self.now = now
         self.sleep = sleep
         self.copyToPasteboard = copyToPasteboard
-        loadPersistedReports()
+        // An unfinished active report means the process died mid-run.
+        let decoder = JSONDecoder()
+        if let data = store.data(forKey: VoicePreferenceKey.previousSoakReport),
+           let previous = try? decoder.decode(SoakSessionReport.self, from: data) {
+            lastCompletedOrKilledReport = previous
+        }
+        if let data = store.data(forKey: VoicePreferenceKey.activeSoakReport),
+           let interrupted = try? decoder.decode(SoakSessionReport.self, from: data),
+           !interrupted.finishedCleanly {
+            lastCompletedOrKilledReport = interrupted
+            save(interrupted, forKey: VoicePreferenceKey.previousSoakReport)
+            store.removeObject(forKey: VoicePreferenceKey.activeSoakReport)
+            statusMessage = VoiceL10n.string(
+                "The previous soak ended abnormally after %lld s (%@)",
+                Int64(interrupted.survivedSeconds.rounded()), ElapsedTime.format(interrupted.survivedSeconds, style: .units)
+            )
+        }
     }
 
     /// Write text to the system pasteboard; false where no pasteboard is available.
@@ -120,7 +136,11 @@ public final class SoakTestController {
         save(report, forKey: VoicePreferenceKey.activeSoakReport)
         statusMessage = VoiceL10n.string("Soak running (target %lld min); you can lock the screen now", Int64(targetSeconds / 60))
         recordHeartbeat(note: "soak_started")
-        startHeartbeatLoop()
+        heartbeatTask = scheduleOnMainActor(every: .seconds(Self.heartbeatIntervalSeconds), sleep: sleep) { [weak self] in
+            guard let self, self.isRunning else { return false }
+            self.heartbeatTick()
+            return self.isRunning
+        }
     }
 
     /// End the run cleanly, either manually or because the target duration was reached.
@@ -160,7 +180,13 @@ public final class SoakTestController {
             self.statusMessage = record.succeeded
                 ? VoiceL10n.string("Mic-switch probe succeeded (appState=%@, %@ -> %@)", record.appState, record.fromCategory, record.toCategory)
                 : VoiceL10n.string("Mic-switch probe failed (appState=%@): %@", record.appState, record.errorMessage ?? VoiceL10n.string("unknown error"))
-            self.syncProbeRecordsIntoReport(note: record.succeeded ? "probe_ok" : "probe_fail")
+            if self.isRunning {
+                self.recordHeartbeat(note: record.succeeded ? "probe_ok" : "probe_fail")
+            } else if var previous = self.lastCompletedOrKilledReport {
+                previous.categorySwitchRecords = self.audio.categorySwitchRecords
+                self.lastCompletedOrKilledReport = previous
+                self.save(previous, forKey: VoicePreferenceKey.previousSoakReport)
+            }
         }
     }
 
@@ -228,34 +254,6 @@ public final class SoakTestController {
 
     // MARK: - Internals
 
-    /// A report still marked unfinished at launch means the process died mid-run.
-    private func loadPersistedReports() {
-        let decoder = JSONDecoder()
-        if let data = store.data(forKey: VoicePreferenceKey.previousSoakReport),
-           let previous = try? decoder.decode(SoakSessionReport.self, from: data) {
-            lastCompletedOrKilledReport = previous
-        }
-        if let data = store.data(forKey: VoicePreferenceKey.activeSoakReport),
-           let interrupted = try? decoder.decode(SoakSessionReport.self, from: data),
-           !interrupted.finishedCleanly {
-            lastCompletedOrKilledReport = interrupted
-            save(interrupted, forKey: VoicePreferenceKey.previousSoakReport)
-            store.removeObject(forKey: VoicePreferenceKey.activeSoakReport)
-            statusMessage = VoiceL10n.string(
-                "The previous soak ended abnormally after %lld s (%@)",
-                Int64(interrupted.survivedSeconds.rounded()), ElapsedTime.format(interrupted.survivedSeconds, style: .units)
-            )
-        }
-    }
-
-    private func startHeartbeatLoop() {
-        heartbeatTask = scheduleOnMainActor(every: .seconds(Self.heartbeatIntervalSeconds), sleep: sleep) { [weak self] in
-            guard let self, self.isRunning else { return false }
-            self.heartbeatTick()
-            return self.isRunning
-        }
-    }
-
     private func stopTimers() {
         heartbeatTask?.cancel()
         heartbeatTask = nil
@@ -301,16 +299,6 @@ public final class SoakTestController {
         }
         activeReport = report
         save(report, forKey: VoicePreferenceKey.activeSoakReport)
-    }
-
-    private func syncProbeRecordsIntoReport(note: String) {
-        if isRunning {
-            recordHeartbeat(note: note)
-        } else if var previous = lastCompletedOrKilledReport {
-            previous.categorySwitchRecords = audio.categorySwitchRecords
-            lastCompletedOrKilledReport = previous
-            save(previous, forKey: VoicePreferenceKey.previousSoakReport)
-        }
     }
 
     private func save(_ report: SoakSessionReport, forKey key: String) {

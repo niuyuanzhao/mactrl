@@ -9,13 +9,12 @@ shortcuts classification without a verified call entry or explicit operator acce
 from __future__ import annotations
 
 import os
-import re
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 from .offload_eval import Invalid, blocks, loads
-from .offload_turn import locate_turn
+from .offload_turn import locate_turn, wraps_whole_text
 
 VERSION = "claude-code-requests-v4"
 TEXT = "shape_only_untrusted"
@@ -84,7 +83,6 @@ PROTOCOLS = {"auto_mode", "cli_prefixes",
              "subagent_prompts", "environment_bullets", "peer_wrappers",
              "runtime_listings"}
 _PROTOCOL_LIST_FIELDS = ("texts", "headers", "trailers", "agent_headers", "deferred_headers", "skill_headers")
-_ONLY_WRAPPERS: dict[tuple[str, str], re.Pattern[str]] = {}
 
 
 def load_signatures(path: Path | str) -> dict[str, Any]:
@@ -244,19 +242,10 @@ def _appears_elsewhere(request: dict[str, Any], needle: str) -> int:
     return hits
 
 
-def _wraps_whole_text(spec: Mapping[str, Any], text: str) -> bool:
-    opening, closing = spec["requires"]
-    key = (opening, closing)
-    pattern = _ONLY_WRAPPERS.get(key)
-    if pattern is None:
-        pattern = re.compile(r"\A(?:" + re.escape(opening) + r"[\s\S]*?" + re.escape(closing) + r"\s*)+\Z")
-        _ONLY_WRAPPERS[key] = pattern
-    return bool(pattern.match(text.strip()))
-
-
 def _matches(spec: Mapping[str, Any], text: str, *, name: str) -> bool:
     if spec["match"] == "wraps_whole_text":
-        return _wraps_whole_text(spec, text)
+        opening, closing = spec["requires"]
+        return wraps_whole_text(text, ((opening, closing),))
     if spec["match"] == "exact":
         return text.strip() == spec["text"]
     if spec["match"] != "contains_all" or spec["text"] not in text:

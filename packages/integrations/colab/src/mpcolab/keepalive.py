@@ -124,20 +124,13 @@ def _log(ctx: Context, line: str) -> None:
         pass  # Logging is best effort; state.json remains the record.
 
 
-def _has_work(probe: dict) -> bool:
-    return bool(probe.get("jobs") or probe.get("gpu") or probe.get("busy") or probe.get("marker"))
-
-
-def _work_text(probe: dict) -> str:
-    parts = []
-    for key in ("jobs", "gpu"):
-        if probe.get(key):
-            parts.append("%s:%s" % (key, probe[key]))
+def _work_decision(probe: Mapping[str, Any]) -> tuple[bool, str]:
+    parts = [f"{key}:{probe[key]}" for key in ("jobs", "gpu") if probe.get(key)]
     if probe.get("busy"):
         parts.append("busy:%d" % len(probe["busy"]))
     if probe.get("marker"):
         parts.append("marker")
-    return ",".join(parts) or "none"
+    return bool(parts), ",".join(parts) or "none"
 
 
 def _clear_pending(entry: dict) -> None:
@@ -230,9 +223,9 @@ def _run_locked(ctx: Context, settings: RoundSettings) -> int:
         kind = result["result"]
         was_active = entry.get("active")
         if kind == "ok":
-            probe = result["probe"]
-            entry["idle"] = 0 if _has_work(probe) else entry.get("idle", 0) + 1
-            entry["work"] = _work_text(probe)
+            has_work, summary = _work_decision(result["probe"])
+            entry["idle"] = 0 if has_work else entry.get("idle", 0) + 1
+            entry["work"] = summary
             if entry["idle"] >= settings.idle_rounds:
                 entry["active"] = False
         elif kind == "busy":

@@ -9,7 +9,6 @@ with half-closing clients would otherwise lose the return stream).
 """
 
 import socket
-import sys
 import threading
 
 
@@ -44,52 +43,3 @@ def splice(client, target):
             sock.close()
         except OSError:
             pass
-
-
-def handle(client, target_port):
-    """Connect to 127.0.0.1:target_port and splice the client onto it."""
-    try:
-        target = socket.create_connection(("127.0.0.1", target_port), timeout=5)
-    except OSError:
-        client.close()
-        return
-    splice(client, target)
-
-
-def serve(listener, target_port):
-    """Accept connections forever and relay each to the target port."""
-    while True:
-        try:
-            client, _ = listener.accept()
-        except OSError:
-            return
-        threading.Thread(target=handle, args=(client, target_port), daemon=True).start()
-
-
-def main(argv=None):
-    """`forward.py --map IP:LISTEN_PORT:TARGET_PORT [...]` standalone relay."""
-    args = list(sys.argv[1:] if argv is None else argv)
-    maps = []
-    while args:
-        word = args.pop(0)
-        if word != "--map" or not args:
-            sys.exit("usage: forward.py --map IP:LISTEN_PORT:TARGET_PORT [...]")
-        maps.append(args.pop(0))
-    if not maps:
-        sys.exit("usage: forward.py --map IP:LISTEN_PORT:TARGET_PORT [...]")
-    threads = []
-    for spec in maps:
-        ip, listen_port, target_port = spec.rsplit(":", 2)
-        listener = socket.socket()
-        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        listener.bind((ip, int(listen_port)))
-        listener.listen(64)
-        threads.append(threading.Thread(target=serve, args=(listener, int(target_port)), daemon=True))
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
-
-
-if __name__ == "__main__":
-    main()

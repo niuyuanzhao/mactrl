@@ -17,7 +17,6 @@ import {
   swapCandidate,
 } from '../control-panel/models-catalog.js';
 import { createModelsPage } from '../control-panel/models.js';
-import { dropIndex } from '../control-panel/models-edit.js';
 import { createPoliciesPage } from '../control-panel/policies.js';
 import { createServiceFrames } from '../control-panel/services.js';
 import { createCodeLayer } from '../control-panel/code-layer.js';
@@ -34,9 +33,21 @@ const cpStatus = (root, cls) => findAll(root, (n) => n.classList?.contains?.('st
 const cpButton = (root, text) => findAll(root, (n) => n.tagName === 'BUTTON' && n.textContent === text)[0] ?? null;
 const cpButtonStarting = (root, text) => findAll(root, (n) => n.tagName === 'BUTTON' && n.textContent.startsWith(text))[0] ?? null;
 
+function cpDocument(options) {
+  const doc = createFakeDocument(options);
+  const { createElement } = doc;
+  doc.createElement = (tag) => {
+    const node = createElement(tag);
+    node.after = (sibling) => node.parentNode?.insertBefore(sibling, node.nextSibling);
+    return node;
+  };
+  return doc;
+}
+
 function cpHarness(routes = {}, { origin = 'http://host.example:18850' } = {}) {
-  const doc = createFakeDocument();
+  const doc = cpDocument();
   const win = createFakeWindow({ document: doc, origin });
+  doc.defaultView = win;
   const timers = createFakeTimers();
   // Countdowns compare against Date.now(), so the fake clock is installed for the test's duration.
   cpInstalledTimers.push(timers.install());
@@ -119,11 +130,27 @@ test('proxyBase derives sub-port URLs from the page location, never a loopback l
   assert.equal(replyText({ data: { error: 'stale' } }), 'stale');
 });
 
+test('observe publishes under its own token and does not clear a replacement started by publish', async () => {
+  const { kit } = cpHarness();
+  const second = Promise.withResolvers();
+  let next;
+  await kit.observe('same', () => 'first', (result, { current }) => {
+    assert.equal(result, 'first');
+    assert.equal(current(), true);
+    next = kit.observe('same', () => second.promise);
+    assert.equal(current(), false);
+  }, { onError: assert.fail });
+  second.resolve('second');
+  assert.equal(await next, 'second');
+  kit.dispose();
+});
+
 test('askInline resolves true only on Confirm and restores the button', async () => {
   const h = cpHarness();
   const host = h.kit.el('div');
   const btn = h.kit.button('Restart');
   host.appendChild(btn);
+  h.doc.body.appendChild(host);
   const yes = h.kit.askInline(btn, 'Sure?');
   assert.equal(btn.style.display, 'none');
   cpButton(host, '确定').click();
@@ -478,11 +505,25 @@ test('models page: route editor saves the legacy body and keeps the draft on a s
   const before = h.calls.filter((c) => c.url === '/api/ucp/catalog').length;
   h.timers.advance(400);
   await cpSettle();
-  assert.equal(h.calls.filter((c) => c.url === '/api/ucp/catalog').length, before + 1);
+  const catalogReads = () => h.calls.filter((c) => c.url === '/api/ucp/catalog').length;
+  assert.equal(catalogReads(), before + 1);
+  assert.equal(h.page.state.routeSaved.live, false, 'old candidate order is not live');
+  const saved = h.page.state.routeSaved.models;
+  const raw = saved.map((m) => ({ ...m, efforts: parseEffortTable(m.efforts) }));
+  for (const mismatch of [{ efforts: { low: 'high' } }, { input_budget: 88000 }, { enabled: false }, {}]) {
+    h.routes['GET /api/ucp/catalog'] = { body: { raw_routes: { 'general-fast': [{ ...raw[0], ...mismatch }, raw[1]] } } };
+    h.timers.advance(1000);
+    await cpSettle();
+    assert.equal(h.page.state.routeSaved.live, Object.keys(mismatch).length === 0);
+  }
+  const matched = catalogReads();
+  h.timers.advance(20000);
+  await cpSettle();
+  assert.equal(catalogReads(), matched, 'matching readback stops the follow loop');
   h.page.close();
   h.timers.advance(20000);
   await cpSettle();
-  assert.equal(h.page.state.routeSaved.gaveUp ?? false, false, 'a closed page stops following without fetching');
+  assert.equal(catalogReads(), matched);
 });
 
 test('models page: restart asks first, posts {svc:"ucp"} and shows the server failure', async () => {
@@ -621,6 +662,23 @@ test('models page: CPA override card toggles and deletes through POST /api/cpa/o
   await cpSettle();
   const del = h.calls.filter((c) => c.method === 'POST' && c.url === '/api/cpa/overrides')[1];
   assert.deepEqual(del.body, { name: 'chan-a/reserve', delete: true });
+
+  // The declaration can be written before CPA renders it; only status SHA ends follow-up.
+  overrides.declaration_sha256 = 'd2';
+  const reads = () => h.calls.filter((c) => c.method === 'GET' && c.url === '/api/cpa/overrides').length;
+  const before = reads();
+  h.timers.advance(1499);
+  await cpSettle();
+  assert.equal(reads(), before);
+  h.timers.advance(1);
+  await cpSettle();
+  assert.equal(reads(), before + 1);
+  assert.match(h.page.root.textContent, /已保存，等待 LaunchAgent 渲染/);
+  for (let i = 1; i < 15; i++) { h.timers.advance(3000); await cpSettle(); }
+  assert.equal(reads(), before + 15);
+  h.timers.advance(3000);
+  await cpSettle();
+  assert.equal(reads(), before + 15, 'non-matching status cannot cause an unbounded follow');
   h.page.dispose();
   assert.equal(h.timers.pendingCount, 0);
 });
@@ -695,6 +753,27 @@ test('policies page: legacy GETs on open, tiers from the policy, toggles post pa
   const post = h.calls.find((c) => c.method === 'POST');
   assert.deepEqual([post.url, post.body], ['/api/ucp/subagent-policy', { mode: 'cap_only' }]);
   assert.equal(h.calls.filter((c) => c.method === 'GET').length, 10, 'a successful write reloads every card');
+});
+
+test('policies page starts five reads in parallel and a failed read affects only its card', async () => {
+  const gates = new Map();
+  const routes = cpPolicyRoutes();
+  const h = cpHarness(Object.fromEntries(Object.entries(routes).map(([route, response]) => [route, () => {
+    const gate = Promise.withResolvers();
+    gates.set(route, () => gate.resolve(route === `GET ${cpAgyPath}`
+      ? { status: 503, body: { detail: 'sentinel unavailable' } } : response));
+    return gate.promise;
+  }])));
+  const page = createPoliciesPage(h.kit);
+  page.open();
+  await cpSettle();
+  assert.deepEqual([...gates.keys()], Object.keys(routes), 'all reads start before any reply finishes');
+  for (const reply of gates.values()) reply();
+  await cpSettle();
+  assert.equal(cpByClass(page.root, 'policy-card').length, 5);
+  assert.deepEqual(cpByClass(page.root, 'err').map(({ textContent }) => textContent), ['sentinel unavailable']);
+  assert.ok(cpButton(page.root, '850K'), 'another card remains interactive after the sentinel failure');
+  page.dispose();
 });
 
 test('policies page: a 409 conflict shows the server reason and never re-posts or overwrites', async () => {
@@ -1149,7 +1228,7 @@ test('touch code layer invalidates a pending handover after reopening, even if c
 // ── Shell: mountControlPanel ─────────────────────────────────────────────
 
 function cpShellHarness({
-  onClose, coarse = false, onSuspendUnderlying, onResumeUnderlying, routes = {}, origin = 'https://host.example:8853',
+  onClose, coarse = false, onSuspendUnderlying, onResumeUnderlying, pageLoaders, routes = {}, origin = 'https://host.example:8853',
 } = {}) {
   const h = cpHarness({
     'GET /api/ucp/routes': { body: cpRoutesDoc() },
@@ -1167,7 +1246,7 @@ function cpShellHarness({
     container, api: h.api, document: h.doc, window: h.win,
     setTimer: h.timers.setTimeout, clearTimer: h.timers.clearTimeout,
     setRepeat: h.timers.setInterval, clearRepeat: h.timers.clearInterval,
-    onClose, onSuspendUnderlying, onResumeUnderlying,
+    onClose, onSuspendUnderlying, onResumeUnderlying, pageLoaders,
   });
   return { ...h, container, panel };
 }
@@ -1236,6 +1315,36 @@ test('mountControlPanel: CSS once, zero requests and timers until activate, lazy
   assert.equal(h.win.listenerCount('message'), 0);
   assert.equal(h.doc.listenerCount('visibilitychange'), 0);
   assert.equal(h.doc.listenerCount('keydown'), 0);
+});
+
+test('mountControlPanel: current lazy load and mount failures show a notice, but stale failures do not', async () => {
+  const first = Promise.withResolvers();
+  let loads = 0;
+  const h = cpShellHarness({ pageLoaders: { models: () => {
+    if (++loads === 1) return first.promise;
+    if (loads === 2) throw new Error('Module load failed');
+    return () => { throw new Error('Page mount failed'); };
+  } } });
+  try {
+    const notice = h.container.querySelector('.cp-notice');
+    h.panel.activate();
+    cpButton(h.container, '模型').click();
+    await cpSettle();
+    cpButton(h.container, 'Bifrost').click();
+    first.reject(new Error('Stale failure'));
+    await cpSettle();
+    assert.equal(notice.hidden, true);
+
+    for (const message of ['Module load failed', 'Page mount failed']) {
+      cpButton(h.container, '模型').click();
+      await cpSettle();
+      assert.equal(notice.hidden, false);
+      assert.equal(notice.textContent, message);
+      cpButton(h.container, 'Bifrost').click();
+    }
+  } finally {
+    h.panel.dispose();
+  }
 });
 
 test('mountControlPanel: host sampling polls only while the hosts tab is open and the page visible', async () => {
@@ -1524,7 +1633,7 @@ function hostsFakeApi({ autoAbort = true } = {}) {
 }
 
 function hostsSetup({ hidden = false, autoAbort = true, factory = createHostsPage, api = null } = {}) {
-  const doc = createFakeDocument({ visibilityState: hidden ? 'hidden' : 'visible' });
+  const doc = cpDocument({ visibilityState: hidden ? 'hidden' : 'visible' });
   const win = createFakeWindow({ document: doc });
   const timers = createFakeTimers();
   const fake = hostsFakeApi({ autoAbort });
@@ -1818,8 +1927,8 @@ test('hosts: a restart during an in-flight round resumes exactly one loop', asyn
   s.page.close();
 });
 
-test('hosts: mutation check - without the resume branch a restart mid-round leaves the loop dead', async () => {
-  const factory = await hostsMutant('} else if (on && !editing && timer === null) {', '} else if (false) {');
+test('hosts: mutation check - reopening without waking the observer misses the fresh round', async () => {
+  const factory = await hostsMutant('if (!editing) observer.wake();', 'if (!editing && !reading) observer.wake();');
   const s = hostsSetup({ autoAbort: false, factory });
   s.page.open();
   s.fake.last('/api/hosts').reply(hostsList());
@@ -1827,7 +1936,7 @@ test('hosts: mutation check - without the resume branch a restart mid-round leav
   s.page.close();
   s.page.open();
   await hostsAnswerRound(s.fake);
-  assert.equal(s.fake.count('/api/hosts/stats'), 1, 'mutant never resumes: the invariant test above would fail');
+  assert.equal(s.fake.count('/api/hosts/stats'), 1, 'mutant misses the immediate fresh round');
   s.page.close();
 });
 
@@ -1911,7 +2020,7 @@ test('hosts: no repaint while an inline confirmation is open', async () => {
 });
 
 test('hosts: mutation check - without the .svc-ask guard the round repaints under the confirmation', async () => {
-  const factory = await hostsMutant("if (!editing && !root.querySelector('.svc-ask')) paint();", 'if (!editing) paint();');
+  const factory = await hostsMutant("if (!root.querySelector('.svc-ask')) paint();", 'paint();');
   const s = hostsSetup({ factory });
   await hostsOpenWithData(s);
   hostsButton(s.root, '强制重新登录').click();
@@ -2096,8 +2205,8 @@ test('hosts: a Colab release drops the in-flight round and keeps the loop alive'
   s.page.close();
 });
 
-test('hosts: mutation check - a fired timer left non-null kills the loop on a mid-round Colab release', async () => {
-  const factory = await hostsMutant('timer = kit.later(() => {\n          timer = null;\n', 'timer = kit.later(() => {\n');
+test('hosts: mutation check - invalidation without a trailing wake delays the fresh Colab sample', async () => {
+  const factory = await hostsMutant('if (reading && on && !editing) observer.wake();', '');
   const s = hostsSetup({ autoAbort: false, factory });
   await hostsOpenWithData(s);
   s.timers.advance(3000);
@@ -2105,8 +2214,8 @@ test('hosts: mutation check - a fired timer left non-null kills the loop on a mi
   s.root.querySelector('.svc-ask .warn').click();
   await hostsFlush();
   await hostsAnswerRound(s.fake, { stats: hostsStats(66) });
-  assert.equal(s.fake.count('/api/hosts/stats'), 2, 'mutant stops sampling: the liveness test above would fail');
-  assert.equal(s.timers.pendingCount, 0);
+  assert.equal(s.fake.count('/api/hosts/stats'), 2, 'mutant waits for the next interval instead of resampling immediately');
+  assert.equal(s.timers.pendingCount, 1);
   s.page.close();
 });
 
@@ -2277,7 +2386,7 @@ function claudePerfFakeApi() {
 }
 
 function claudePerfKit(api = claudePerfFakeApi()) {
-  const doc = createFakeDocument();
+  const doc = cpDocument();
   const win = createFakeWindow({ document: doc });
   const timers = createFakeTimers();
   const kit = createPanelKit({
@@ -3033,14 +3142,6 @@ test('perf page: wire bytes through the real API client', async () => {
   assert.ok(perfStatusNode(page).textContent.startsWith('查询窗：'));
 });
 
-test('route editor: dropIndex counts the midpoints a dragged centre has passed', () => {
-  assert.equal(dropIndex([60, 100], 10), 0);
-  assert.equal(dropIndex([60, 100], 61), 1);
-  assert.equal(dropIndex([60, 100], 60), 0, 'exactly on a midpoint does not pass it');
-  assert.equal(dropIndex([60, 100], 140), 2);
-  assert.equal(dropIndex([], 5), 0);
-});
-
 test('route editor: grip drag, grip arrow keys and the ↑/↓ buttons share one move', async () => {
   const h = cpModelsHarness();
   h.page.open();
@@ -3050,6 +3151,9 @@ test('route editor: grip drag, grip arrow keys and the ↑/↓ buttons share one
   const names = () => h.page.state.draft.map((c) => c.upstream);
   const rows = () => cpByClass(h.page.root, 'r1e');
   const grip = (k) => cpByClass(rows()[k], 'grip')[0];
+  // The fixture has no bubbling: dispatch on the actual delegated targets.
+  const begin = (target, event) => target.closest('ul').dispatch('pointerdown', { target, ...event });
+  const keydown = (target, key) => target.closest('ul').dispatch('keydown', { target, key });
   const layout = () => rows().forEach((r, k) => {
     r.getBoundingClientRect = () => ({ top: k * 40, bottom: k * 40 + 40, height: 40, left: 0, right: 300, width: 300, x: 0, y: k * 40 });
   });
@@ -3062,15 +3166,17 @@ test('route editor: grip drag, grip arrow keys and the ↑/↓ buttons share one
   const g0 = grip(0);
   const r0 = rows()[0];
   const r1 = rows()[1];
-  g0.dispatch('pointerdown', { clientY: 20, pointerId: 7, button: 0 });
-  g0.dispatch('pointermove', { clientY: 23 });
+  begin(g0, { clientY: 20, pointerId: 7, button: 0 });
+  h.win.dispatch('pointermove', { clientY: 23, pointerId: 7 });
   assert.equal(r0.classList.contains('dragging'), false, 'under the start threshold a tap never drags');
-  g0.dispatch('pointermove', { clientY: 65 });
+  h.win.dispatch('pointermove', { clientY: 60, pointerId: 7 });
+  assert.equal(r1.style.transform, '', 'exactly on the midpoint does not pass it');
+  h.win.dispatch('pointermove', { clientY: 65, pointerId: 7 });
   assert.equal(r0.classList.contains('dragging'), true);
   assert.equal(r0.style.transform, 'translateY(45px)');
   assert.equal(r1.style.transform, 'translateY(-40px)');
   assert.deepEqual(names(), ['chan-a/model-x(high)', 'chan-b/model-y'], 'the draft only changes on release');
-  g0.dispatch('pointerup', { clientY: 65 });
+  h.win.dispatch('pointerup', { clientY: 65, pointerId: 7 });
   assert.deepEqual(names(), ['chan-b/model-y', 'chan-a/model-x(high)']);
   assert.equal(r0.style.transform, '');
   assert.equal(r1.style.transform, '');
@@ -3079,25 +3185,26 @@ test('route editor: grip drag, grip arrow keys and the ↑/↓ buttons share one
   layout();
   const g1 = grip(1);
   const c0 = rows()[0];
-  g1.dispatch('pointerdown', { clientY: 60, pointerId: 8, button: 0 });
-  g1.dispatch('pointermove', { clientY: 5 });
+  begin(g1, { clientY: 60, pointerId: 8, button: 0 });
+  h.win.dispatch('pointermove', { clientY: 5, pointerId: 8 });
   assert.equal(c0.style.transform, 'translateY(40px)');
-  g1.dispatch('pointercancel', {});
+  h.win.dispatch('pointercancel', { pointerId: 8 });
   assert.equal(c0.style.transform, '');
   assert.deepEqual(names(), ['chan-b/model-y', 'chan-a/model-x(high)']);
   // A secondary button never starts a drag.
-  grip(0).dispatch('pointerdown', { clientY: 20, pointerId: 9, button: 2 });
-  assert.equal(grip(0).listenerCount('pointermove'), 0);
+  begin(grip(0), { clientY: 20, pointerId: 9, button: 2 });
+  h.win.dispatch('pointermove', { clientY: 65, pointerId: 9 });
+  assert.equal(rows()[0].classList.contains('dragging'), false);
 
   // Keyboard: ↑ on the focused grip moves the row and the moved row's grip keeps the focus.
-  const k = grip(1).dispatch('keydown', { key: 'ArrowUp' });
+  const k = keydown(grip(1), 'ArrowUp');
   assert.equal(k.defaultPrevented, true);
   await cpSettle();
   assert.deepEqual(names(), ['chan-a/model-x(high)', 'chan-b/model-y']);
   assert.ok(h.doc.activeElement === grip(0), 'the moved row keeps the focus');
-  grip(0).dispatch('keydown', { key: 'ArrowUp' });
+  keydown(grip(0), 'ArrowUp');
   assert.deepEqual(names(), ['chan-a/model-x(high)', 'chan-b/model-y'], 'the top row cannot move up');
-  grip(0).dispatch('keydown', { key: 'Enter' });
+  keydown(grip(0), 'Enter');
   assert.deepEqual(names(), ['chan-a/model-x(high)', 'chan-b/model-y']);
 
   // The ↑/↓ buttons stay as the second mode.
@@ -3157,4 +3264,59 @@ test('route editor: effort cells are dropdowns of the model values with clamp an
   cells[1].dispatch('change');
   assert.equal(h.page.state.draft[0].efforts.medium, 'high');
   assert.equal(cpByClass(h.page.root, 'svc-eff').length, 1);
+});
+
+test('Wave 4A1: background policy refresh preserves dirty draft while updating live telemetry', async () => {
+  const body = cpAgyDoc();
+  const h = cpHarness(cpPolicyRoutes({ [`GET ${cpAgyPath}`]: { body } }));
+  const page = createPoliciesPage(h.kit);
+  h.doc.body.appendChild(page.root);
+  page.open();
+  await cpSettle();
+  const card = cpByClass(page.root, 'agy-safety-policy-card')[0];
+  const logInput = findAll(card, (n) => n.name === 'log_path')[0];
+  logInput.value = '/user/unsaved-draft.log';
+  logInput.dispatchEvent({ type: 'input' });
+  body.live.runtime.window_hits = 4;
+  page.refresh();
+  await cpSettle();
+  const cardAfter = cpByClass(page.root, 'agy-safety-policy-card')[0];
+  assert.equal(cardAfter, card, 'dirty policy card is retained across background refresh');
+  assert.equal(findAll(cardAfter, (n) => n.name === 'log_path')[0].value, '/user/unsaved-draft.log');
+  assert.match(cardAfter.textContent, /窗口命中 4 \/ 5/, 'telemetry still updates in place');
+  page.close();
+});
+
+test('Claude MCP health updates status without replacing the open Add editor', async () => {
+  const { api, page } = await claudeOpened();
+  const root = page.root;
+  const oldHealth = root.querySelector('.cdot');
+  claudePerfButton(root, '+ 添加 MCP（URL 型）').click();
+  assert.equal(root.querySelector('.cdot'), oldHealth, 'opening Add does not rebuild server status');
+  const [name, url] = root.querySelectorAll('input.hin');
+  name.value = 'search';
+  url.value = 'https://search.example.invalid/mcp';
+  claudePerfButton(root, 'sse').click();
+  api.calls[2].reply({ health: { docs: { ok: true, text: 'Connected' } } });
+  await claudePerfFlush();
+  assert.equal(root.querySelector('.cdot').textContent, '● 已连接');
+  assert.deepEqual(root.querySelectorAll('input.hin'), [name, url]);
+  assert.deepEqual(root.querySelectorAll('.svc-pick .cur').map((node) => node.textContent), ['sse']);
+  claudePerfButton(root, '添加').click();
+  assert.deepEqual(api.last().body, { add: { name: 'search', url: 'https://search.example.invalid/mcp', transport: 'sse' } });
+  page.close();
+});
+
+test('Wave 4A1: background MCP health observation preserves active Claude env editor draft', async () => {
+  const { api, page } = await claudeOpened();
+  const root = page.root;
+  claudePerfButtons(root, '✎')[1].click();
+  const inp = root.querySelector('input.hin');
+  inp.value = 'http://unsaved-draft.example';
+  api.calls[2].reply({ health: { docs: { ok: true, text: '✔ Connected' } }, error: null });
+  await claudePerfFlush();
+  assert.equal(root.querySelector('input.hin'), inp, 'MCP health arrival does not destroy the active env editor');
+  assert.equal(inp.value, 'http://unsaved-draft.example');
+  assert.equal(claudePerfTexts(root, 'cdot')[0], '● 已连接');
+  page.close();
 });

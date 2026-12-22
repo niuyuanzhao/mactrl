@@ -46,11 +46,18 @@ function normalizeMacOsPrivateRoot(absPath) {
   return absPath;
 }
 
-function assertNoSymlinkAncestors(targetPath, label) {
-  const abs = path.resolve(targetPath);
-  const real = fs.realpathSync(abs);
-  if (normalizeMacOsPrivateRoot(real) !== normalizeMacOsPrivateRoot(abs)) {
-    throw new Error(`${label} contains a symlink ancestor component: ${abs}`);
+function assertNoSymlinkAncestors(targetPath, label, { allowMissing = false } = {}) {
+  for (let abs = path.resolve(targetPath); ; abs = path.dirname(abs)) {
+    try {
+      // lstat rejects dangling links before realpath can report them as missing.
+      if ((allowMissing && fs.lstatSync(abs).isSymbolicLink()) ||
+          normalizeMacOsPrivateRoot(fs.realpathSync(abs)) !== normalizeMacOsPrivateRoot(abs)) {
+        throw new Error(`${label} contains a symlink ancestor component: ${abs}`);
+      }
+      return;
+    } catch (err) {
+      if (!allowMissing || err?.code !== 'ENOENT' || path.dirname(abs) === abs) throw err;
+    }
   }
 }
 
@@ -376,6 +383,33 @@ export function applyXtermPatches(upstreamSource, xtermSpec) {
   return outBuffer;
 }
 
+function observeAsset(rootDir, assetKey, spec, purpose) {
+  const info = resolveContainedAssetPath(rootDir, assetKey, {
+    requireExists: purpose === 'verify' || purpose === 'source',
+    createParents: purpose === 'publish',
+  });
+  if (info.symlink) return { status: 'symlink', path: info.path };
+  if (info.nonDirParent || info.notFile) return { status: 'not-a-regular-file', path: info.path };
+  if (!info.exists) return { status: 'missing', path: info.path };
+  if (purpose === 'prepublish' || purpose === 'publish') return { status: 'ready', path: info.path };
+  let buffer;
+  try {
+    buffer = readRegularFileNoFollow(info.path, `${purpose === 'source' ? 'Source' : 'Target'} asset ${assetKey}`);
+  } catch (err) {
+    if (purpose === 'verify') return { status: err?.code === 'ELOOP' ? 'symlink' : 'not-a-regular-file', path: info.path };
+    throw err;
+  }
+  const digest = sha256Hex(buffer);
+  if (buffer.length === spec.bytes && digest === spec.sha256) {
+    return { status: 'ok', path: info.path, buffer, digest, mode: 'copied' };
+  }
+  if (purpose === 'source' && assetKey === 'xterm.js' && isPlainObject(spec.upstream) &&
+      buffer.length === spec.upstream.bytes && digest === spec.upstream.sha256) {
+    return { status: 'ok', path: info.path, buffer: applyXtermPatches(buffer, spec), digest: spec.sha256, mode: 'patched-upstream' };
+  }
+  return { status: 'digest-mismatch', path: info.path, actualBytes: buffer.length, actualSha256: digest };
+}
+
 export function verifyVendorDir(manifestPath, targetDir) {
   const manifest = loadManifest(manifestPath);
   const absTarget = path.resolve(targetDir);
@@ -388,75 +422,38 @@ export function verifyVendorDir(manifestPath, targetDir) {
     assertNoSymlinkDir(absTarget, 'Target directory');
   } catch (err) {
     if (err?.code === 'ENOENT') {
-      assertExistingAncestorNoSymlink(absTarget, 'Target directory');
+      assertNoSymlinkAncestors(absTarget, 'Target directory', { allowMissing: true });
       targetExists = false;
-    } else {
-      throw err;
-    }
+    } else throw err;
   }
 
   const assetEntries = Object.entries(manifest.assets);
   if (!targetExists) {
-    for (const [assetKey] of assetEntries) missing.push(assetKey);
-    return { ok: false, verifiedCount: 0, missing, mismatched, extra: [] };
+    return { ok: false, verifiedCount: 0, missing: assetEntries.map(([k]) => k), mismatched, extra: [] };
   }
 
   for (const [assetKey, spec] of assetEntries) {
-    const resolved = resolveContainedAssetPath(absTarget, assetKey, { requireExists: true });
-    if (resolved.symlink) {
-      mismatched.push({ asset: assetKey, reason: 'symlink' });
-      continue;
-    }
-    if (resolved.nonDirParent || resolved.notFile) {
-      mismatched.push({ asset: assetKey, reason: 'not-a-regular-file' });
-      continue;
-    }
-    if (!resolved.exists) {
-      missing.push(assetKey);
-      continue;
-    }
-    let content;
-    try {
-      content = readRegularFileNoFollow(resolved.path, `Target asset ${assetKey}`);
-    } catch (err) {
-      const reason = err?.code === 'ELOOP' ? 'symlink' : 'not-a-regular-file';
-      mismatched.push({ asset: assetKey, reason });
-      continue;
-    }
-    const digest = sha256Hex(content);
-    if (content.length !== spec.bytes || digest !== spec.sha256) {
-      mismatched.push({
-        asset: assetKey,
-        reason: 'digest-mismatch',
-        expectedBytes: spec.bytes,
-        actualBytes: content.length,
-        expectedSha256: spec.sha256,
-        actualSha256: digest,
-      });
-      continue;
-    }
-    verifiedCount++;
+    const obs = observeAsset(absTarget, assetKey, spec, 'verify');
+    if (obs.status === 'ok') verifiedCount++;
+    else if (obs.status === 'missing') missing.push(assetKey);
+    else if (obs.status === 'digest-mismatch') {
+      mismatched.push({ asset: assetKey, reason: 'digest-mismatch', expectedBytes: spec.bytes,
+        actualBytes: obs.actualBytes, expectedSha256: spec.sha256, actualSha256: obs.actualSha256 });
+    } else mismatched.push({ asset: assetKey, reason: obs.status });
   }
 
   const { extra, mismatchedExtra } = collectUnexpectedEntries(absTarget, manifest.assets);
-  for (const item of mismatchedExtra) {
-    mismatched.push(item);
-  }
-
+  mismatched.push(...mismatchedExtra);
   return {
     ok: missing.length === 0 && mismatched.length === 0 && extra.length === 0 && verifiedCount === assetEntries.length,
-    verifiedCount,
-    missing,
-    mismatched,
-    extra,
+    verifiedCount, missing, mismatched, extra,
   };
 }
 
 function writeFileAtomically(destPath, buffer) {
-  const parentDir = path.dirname(destPath);
-  const baseName = path.basename(destPath);
-  const tmpName = `.${baseName}.tmp.${process.pid}.${crypto.randomBytes(6).toString('hex')}`;
-  const tmpPath = path.join(parentDir, tmpName);
+  const tmpPath = path.join(
+    path.dirname(destPath), `.${path.basename(destPath)}.tmp.${process.pid}.${crypto.randomBytes(6).toString('hex')}`,
+  );
   let fd = null;
   try {
     fd = fs.openSync(tmpPath, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY, 0o644);
@@ -466,30 +463,9 @@ function writeFileAtomically(destPath, buffer) {
     fd = null;
     fs.renameSync(tmpPath, destPath);
   } catch (err) {
-    if (fd !== null) {
-      try { fs.closeSync(fd); } catch { /* Best-effort close on failure. */ }
-    }
-    try { fs.unlinkSync(tmpPath); } catch { /* Best-effort temp cleanup. */ }
+    if (fd !== null) try { fs.closeSync(fd); } catch {}
+    try { fs.unlinkSync(tmpPath); } catch {}
     throw err;
-  }
-}
-
-function assertExistingAncestorNoSymlink(targetPath, label) {
-  let cur = path.resolve(targetPath);
-  while (true) {
-    try {
-      const st = fs.lstatSync(cur);
-      if (st.isSymbolicLink()) {
-        throw new Error(`${label} contains a symlink ancestor component: ${cur}`);
-      }
-      assertNoSymlinkAncestors(cur, label);
-      return;
-    } catch (err) {
-      if (err?.code !== 'ENOENT') throw err;
-    }
-    const parent = path.dirname(cur);
-    if (parent === cur) return;
-    cur = parent;
   }
 }
 
@@ -498,72 +474,37 @@ export function syncVendorFromDir(manifestPath, sourceDir, targetDir) {
   const absSource = path.resolve(sourceDir);
   const absTarget = path.resolve(targetDir);
   assertNoSymlinkDir(absSource, 'Source directory');
-  assertExistingAncestorNoSymlink(absTarget, 'Target directory');
+  assertNoSymlinkAncestors(absTarget, 'Target directory', { allowMissing: true });
 
   // Stage and verify EVERY asset in memory before creating or mutating anything in targetDir.
   const staged = [];
   for (const [assetKey, spec] of Object.entries(manifest.assets)) {
-    const sourceInfo = resolveContainedAssetPath(absSource, assetKey, { requireExists: true });
-    if (sourceInfo.symlink) {
-      throw new Error(`Refusing symlink source asset: ${assetKey}`);
+    const obs = observeAsset(absSource, assetKey, spec, 'source');
+    if (obs.status === 'symlink') throw new Error(`Refusing symlink source asset: ${assetKey}`);
+    if (obs.status === 'not-a-regular-file') throw new Error(`Source asset is not a regular file: ${assetKey}`);
+    if (obs.status === 'missing') throw new Error(`Missing required source asset: ${assetKey}`);
+    if (obs.status !== 'ok') {
+      throw new Error(`Source asset digest mismatch for ${assetKey}: expected ${spec.bytes} B (${spec.sha256}), got ${obs.actualBytes} B (${obs.actualSha256}).`);
     }
-    if (sourceInfo.nonDirParent || sourceInfo.notFile) {
-      throw new Error(`Source asset is not a regular file: ${assetKey}`);
-    }
-    if (!sourceInfo.exists) {
-      throw new Error(`Missing required source asset: ${assetKey}`);
-    }
-    const rawBuffer = readRegularFileNoFollow(sourceInfo.path, `Source asset ${assetKey}`);
-    const rawDigest = sha256Hex(rawBuffer);
-
-    let publishBuffer;
-    let mode = 'copied';
-    if (rawBuffer.length === spec.bytes && rawDigest === spec.sha256) {
-      publishBuffer = rawBuffer;
-    } else if (
-      assetKey === 'xterm.js' &&
-      isPlainObject(spec.upstream) &&
-      rawBuffer.length === spec.upstream.bytes &&
-      rawDigest === spec.upstream.sha256
-    ) {
-      publishBuffer = applyXtermPatches(rawBuffer, spec);
-      mode = 'patched-upstream';
-    } else {
-      throw new Error(
-        `Source asset digest mismatch for ${assetKey}: expected ${spec.bytes} B (${spec.sha256}), ` +
-        `got ${rawBuffer.length} B (${rawDigest}).`,
-      );
-    }
-    staged.push({ assetKey, publishBuffer, mode });
+    staged.push({ assetKey, spec, publishBuffer: obs.buffer, mode: obs.mode });
   }
 
-  // Ensure target root exists as a non-symlink directory and pre-validate target paths.
-  let targetExists = true;
-  try {
-    fs.lstatSync(absTarget);
-  } catch (err) {
-    if (err?.code === 'ENOENT') targetExists = false;
+  try { fs.lstatSync(absTarget); } catch (err) {
+    if (err?.code === 'ENOENT') fs.mkdirSync(absTarget, { recursive: true });
     else throw err;
-  }
-  if (!targetExists) {
-    fs.mkdirSync(absTarget, { recursive: true });
   }
   assertNoSymlinkDir(absTarget, 'Target directory');
 
   for (const item of staged) {
-    const existing = resolveContainedAssetPath(absTarget, item.assetKey, { requireExists: false, createParents: false });
-    if (existing.symlink) {
-      throw new Error(`Refusing to overwrite symlink target asset: ${item.assetKey}`);
-    }
-    if (existing.nonDirParent || existing.notFile) {
-      throw new Error(`Target path collision with non-regular entry: ${item.assetKey}`);
-    }
+    const existing = observeAsset(absTarget, item.assetKey, item.spec, 'prepublish');
+    if (existing.status === 'symlink') throw new Error(`Refusing to overwrite symlink target asset: ${item.assetKey}`);
+    if (existing.status === 'not-a-regular-file') throw new Error(`Target path collision with non-regular entry: ${item.assetKey}`);
   }
 
   let patchedXterm = false;
   for (const item of staged) {
-    const targetInfo = resolveContainedAssetPath(absTarget, item.assetKey, { requireExists: false, createParents: true });
-    if (targetInfo.symlink || targetInfo.nonDirParent || targetInfo.notFile) {
+    const targetInfo = observeAsset(absTarget, item.assetKey, item.spec, 'publish');
+    if (targetInfo.status === 'symlink' || targetInfo.status === 'not-a-regular-file') {
       throw new Error(`Unsafe target destination for ${item.assetKey}`);
     }
     writeFileAtomically(targetInfo.path, item.publishBuffer);
@@ -577,13 +518,7 @@ export function syncVendorFromDir(manifestPath, sourceDir, targetDir) {
       `mismatched=${verification.mismatched.length}, extra=${verification.extra.length}.`,
     );
   }
-  return {
-    ok: true,
-    syncedCount: staged.length,
-    verifiedCount: verification.verifiedCount,
-    patchedXterm,
-    targetDir: absTarget,
-  };
+  return { ok: true, syncedCount: staged.length, verifiedCount: verification.verifiedCount, patchedXterm, targetDir: absTarget };
 }
 
 function parseCliArgs(argv) {

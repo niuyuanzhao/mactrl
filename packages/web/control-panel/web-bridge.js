@@ -54,17 +54,22 @@ export function createWebBridgeStatus(kit, { onHelperView }) {
   row.append(accounts, job, start, cancel);
   root.hidden = true;
 
-  let opened = false;
-  let visible = false;
-  let disposed = false;
-  let read = null;
-  let timer = null;
-  let writing = false;
-  let bridge = null;
-  let login = null;
-  let error = '';
-  let fresh = false;
-  let actionError = '';
+  let opened = false, visible = false, disposed = false, writing = false, fresh = false;
+  let bridge = null, login = null, error = '', actionError = '';
+
+  const observer = kit.pollSnapshot({
+    want: () => visible && !writing && !disposed,
+    intervalMs: () => login?.state === 'running' ? LOGIN_POLL_MS : IDLE_POLL_MS,
+    read: ({ signal }) => kit.api.getJson(STATUS_PATH, { signal, cache: 'no-store', timeoutMs: STATUS_TIMEOUT_MS }),
+    accept(res) {
+      if (kit.isAuth(res)) { observer.suspend(); return; }
+      const cur = res.ok && Array.isArray(res.data?.bridges) && res.data.bridges.find((b) => b?.id === 'gw');
+      if (cur) { bridge = cur; login = cur.login; fresh = true; error = ''; }
+      else error = kit.replyText(res, STRINGS.unavailable);
+      paint();
+    },
+    onError() { error = STRINGS.unavailable; paint(); },
+  });
 
   function paint() {
     if (!opened) return;
@@ -103,45 +108,11 @@ export function createWebBridgeStatus(kit, { onHelperView }) {
     onHelperView(helper);
   }
 
-  function stopRead() {
-    kit.cancel(timer);
-    timer = null;
-    read?.abort();
-    read = null;
-  }
-
-  async function poll() {
-    if (!visible || writing || read) return;
-    kit.cancel(timer);
-    timer = null;
-    const ctl = new AbortController();
-    read = ctl;
-    try {
-      const res = await kit.api.getJson(STATUS_PATH, { signal: ctl.signal, cache: 'no-store', timeoutMs: STATUS_TIMEOUT_MS });
-      if (ctl.signal.aborted || kit.isAuth(res)) return;
-      const current = res.ok && Array.isArray(res.data?.bridges) && res.data.bridges.find((b) => b?.id === 'gw');
-      if (current) {
-        bridge = current;
-        login = current.login;
-        fresh = true;
-        error = '';
-      } else {
-        error = kit.replyText(res, STRINGS.unavailable);
-      }
-      paint();
-    } finally {
-      if (read === ctl) {
-        read = null;
-        if (visible && !writing) timer = kit.later(poll, login?.state === 'running' ? LOGIN_POLL_MS : IDLE_POLL_MS);
-      }
-    }
-  }
-
   async function action(cancelling) {
     if (!visible || (cancelling ? cancel.hidden || cancel.disabled : start.hidden || start.disabled)) return;
     writing = true;
     actionError = '';
-    stopRead();
+    observer.suspend();
     paint();
     try {
       const res = cancelling
@@ -160,15 +131,15 @@ export function createWebBridgeStatus(kit, { onHelperView }) {
       writing = false;
       if (!disposed) {
         paint();
-        void poll();
+        observer.wake();
       }
     }
   }
 
   function onVisibility(showing) {
     visible = opened && showing;
-    if (visible) void poll();
-    else stopRead();
+    if (visible) observer.wake();
+    else observer.suspend();
   }
 
   function close() {
@@ -191,10 +162,11 @@ export function createWebBridgeStatus(kit, { onHelperView }) {
       onVisibility(!kit.pageHidden());
     },
     close,
-    refresh: poll,
+    refresh: observer.wake,
     onVisibility,
     dispose() {
       close();
+      observer.dispose();
       disposed = true;
     },
   };

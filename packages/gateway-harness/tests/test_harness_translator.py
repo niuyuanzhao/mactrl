@@ -31,10 +31,7 @@ from mpgateway_harness import (
     fanout_child_id,
     format_sse_bytes,
     parse_claude_read_output,
-    recovery_read_id,
-    recovery_retry_id,
     step1_id,
-    step2_id,
 )
 from mpgateway_harness.continuation import (
     ContinuationEngine,
@@ -1159,12 +1156,32 @@ class TranslationSafetyRegressions(unittest.TestCase):
         self.assertIsNone(engine.check_intercept(self._request(step2_calls, s2_results[:1])))
         replay = engine.check_intercept(step1)
         self.assertEqual(replay.synthetic_message, decision.synthetic_message)
-        self.assertEqual(replay.sse_bytes(), decision.sse_bytes())
+        self.assertEqual(format_sse_bytes(replay.sse_events), format_sse_bytes(decision.sse_events))
         final = self._request(step2_calls, s2_results)
         self.assertIsNone(engine.check_intercept(final))
         folded = engine.fold_history(step1["messages"] + final["messages"])
         self.assertEqual(len(folded), 2)
         self.assertEqual([b["tool_use_id"] for b in folded[1]["content"]], ["a", "b"])
+
+    def test_reregistered_planned_reads_with_shared_id_are_idempotent_and_isolated(self):
+        engine = ContinuationEngine()
+        ids = {"append": "shared"}
+        left = self._write(TargetFile="/left", CodeContent="left\n", Append=True)
+        right = self._write(TargetFile="/right", CodeContent="right\n", Append=True)
+        for plan in (left, left, right, right):
+            self.assertEqual(engine.register_turn_plans(model="m", plans={"append": plan}, step1_ids=ids), ids)
+        self.assertEqual(len(engine.state_snapshot()["pending"]), 2)
+
+        for plan, path, text in ((left, "/left", "left"), (right, "/right", "right")):
+            payload = self._request([self._use("shared", plan.step1.name, plan.step1.input)], [
+                self._result("shared", "1→original"),
+            ])
+            first = engine.check_intercept(payload)
+            block, = first.synthetic_message["content"]
+            self.assertEqual(block["input"]["file_path"], path)
+            self.assertEqual(block["input"]["new_string"], f"original\n{text}\n")
+            self.assertEqual(engine.register_turn_plans(model="m", plans={"append": plan}, step1_ids=ids), ids)
+            self.assertEqual(engine.check_intercept(payload).synthetic_message, first.synthetic_message)
 
     def test_planned_replay_rechecks_changed_create_probe_and_scoped_read(self):
         engine = ContinuationEngine()
@@ -1204,8 +1221,8 @@ class TranslationSafetyRegressions(unittest.TestCase):
         updated = returned("1→new head\n2→xx\n3→tail")
         fresh = engine.check_intercept(updated)
         self.assertEqual(fresh.synthetic_message["content"][0]["input"]["new_string"], "new head\nY\ntail")
-        self.assertNotEqual(fresh.sse_bytes(), first.sse_bytes())
-        self.assertEqual(engine.check_intercept(updated).sse_bytes(), fresh.sse_bytes())
+        self.assertNotEqual(format_sse_bytes(fresh.sse_events), format_sse_bytes(first.sse_events))
+        self.assertEqual(format_sse_bytes(engine.check_intercept(updated).sse_events), format_sse_bytes(fresh.sse_events))
         no_match = returned("1→xx\n2→other\n3→tail")
         self.assertIsNone(engine.check_intercept(no_match))
         folded = engine.fold_history(initial["messages"] + no_match["messages"])
@@ -1233,7 +1250,7 @@ class TranslationSafetyRegressions(unittest.TestCase):
         retry_call = retry.synthetic_message["content"][0]
         result = self._result(retry_call["id"], "done")
         self.assertIsNone(engine.check_intercept(self._request([{**retry_call, "input": {}}], [result])))
-        self.assertEqual(engine.check_intercept(read_step).sse_bytes(), retry.sse_bytes())
+        self.assertEqual(format_sse_bytes(engine.check_intercept(read_step).sse_events), format_sse_bytes(retry.sse_events))
         retry_step = self._request([retry_call], [result])
         self.assertIsNone(engine.check_intercept(retry_step))
         self.assertEqual(len(engine.fold_history(initial["messages"] + read_step["messages"] + retry_step["messages"])), 2)
@@ -1348,19 +1365,19 @@ class TranslationSafetyRegressions(unittest.TestCase):
             path = Path(tmp) / "state.json"
             path.write_text('{"v":2,"folded":{},"fanout":{}}', encoding="utf-8")
             engine = ContinuationEngine(state_path=path, max_folded=2)
-            self.assertEqual(engine.get_call_origins(), {})
+            self.assertEqual(engine.get_meta("origins"), {})
             source = {"TargetFile": "/saved", "StartLine": 3, "EndLine": 4, "options": [7]}
             expected = deepcopy(source)
-            engine.record_call_origin("keep", "Read", source)
+            engine.remember_meta("origins", "keep", "Read", source)
             source["options"][0] = 99
-            engine.record_call_origin("evicted", "view_file", {})
-            engine.record_call_origin("keep", "Read", expected)
-            engine.record_call_origin("new", "write_to_file", {"Append": True})
-            origins = engine.get_call_origins()
+            engine.remember_meta("origins", "evicted", "view_file", {})
+            engine.remember_meta("origins", "keep", "Read", expected)
+            engine.remember_meta("origins", "new", "write_to_file", {"Append": True})
+            origins = engine.get_meta("origins")
             self.assertEqual(list(origins), ["keep", "new"])
             origins["keep"]["orig_input"]["options"][0] = -1
-            reloaded = ContinuationEngine(state_path=path, max_folded=2).get_call_origins()
-            self.assertEqual(reloaded, engine.get_call_origins())
+            reloaded = ContinuationEngine(state_path=path, max_folded=2).get_meta("origins")
+            self.assertEqual(reloaded, engine.get_meta("origins"))
             self.assertEqual(reloaded["keep"], {"orig_name": "Read", "orig_input": expected})
             msg = {"role": "assistant", "content": [self._use("keep", "Edit", {"file_path": "/saved"})]}
             result = self.algebra.project_messages([msg], self.active, call_origins=reloaded)
@@ -1445,7 +1462,7 @@ class ContinuationMicroLoopTests(unittest.TestCase):
             fe_turn2 = _reassemble_sse(dec2.intercept.sse_events)
             self.assertEqual(len(fe_turn2["content"]), 1)
             s2_block = fe_turn2["content"][0]
-            self.assertEqual(s2_block["id"], step2_id("toolu_app1"))
+            self.assertEqual(s2_block["id"], "toolu_app1__s2")
             self.assertEqual(s2_block["name"], "Edit")
             self.assertEqual(s2_block["input"], {"file_path": "/notes.txt", "old_string": "line1\nline2\n", "new_string": "line1\nline2\nline3\n"})
 
@@ -1454,7 +1471,7 @@ class ContinuationMicroLoopTests(unittest.TestCase):
                 *t2_msgs,
                 {"role": "assistant", "content": fe_turn2["content"]},
                 {"role": "user", "content": [
-                    {"type": "tool_result", "tool_use_id": step2_id("toolu_app1"), "content": "File written successfully."},
+                    {"type": "tool_result", "tool_use_id": "toolu_app1__s2", "content": "File written successfully."},
                 ]},
             ]
             dec3 = tr.prepare_request(_base_request(t3_msgs))
@@ -1487,7 +1504,7 @@ class ContinuationMicroLoopTests(unittest.TestCase):
                 {"role": "user", "content": "Summary of earlier work"},
                 {"role": "assistant", "content": fe_turn2["content"]},
                 {"role": "user", "content": [
-                    {"type": "tool_result", "tool_use_id": step2_id("toolu_app1"), "content": "File written successfully."},
+                    {"type": "tool_result", "tool_use_id": "toolu_app1__s2", "content": "File written successfully."},
                 ]},
             ]
             dec_compact = tr_restarted.prepare_request(_base_request(compacted))
@@ -1657,14 +1674,14 @@ class ContinuationMicroLoopTests(unittest.TestCase):
         self.assertEqual(dec2.action, "intercept")
         # Only toolu_ap emits Step 2!
         self.assertEqual(len(dec2.intercept.synthetic_message["content"]), 1)
-        self.assertEqual(dec2.intercept.synthetic_message["content"][0]["id"], step2_id("toolu_ap"))
+        self.assertEqual(dec2.intercept.synthetic_message["content"][0]["id"], "toolu_ap__s2")
 
         # Turn 3: Frontend finishes Step 2 -> all 3 results cleanly merged!
         t3_msgs = [
             *t2_msgs,
             {"role": "assistant", "content": dec2.intercept.synthetic_message["content"]},
             {"role": "user", "content": [
-                {"type": "tool_result", "tool_use_id": step2_id("toolu_ap"), "content": "Wrote /b.txt"},
+                {"type": "tool_result", "tool_use_id": "toolu_ap__s2", "content": "Wrote /b.txt"},
             ]},
         ]
         dec3 = tr.prepare_request(_base_request(t3_msgs))
@@ -1913,13 +1930,13 @@ class StreamBufferStateMachineTests(unittest.TestCase):
         ]
         dec2 = tr.prepare_request(_base_request(t2_msgs))
         self.assertEqual(dec2.action, "intercept")
-        self.assertEqual(dec2.intercept.synthetic_message["content"][0]["id"], step2_id("toolu_a3"))
+        self.assertEqual(dec2.intercept.synthetic_message["content"][0]["id"], "toolu_a3__s2")
 
         t3_msgs = [
             *t2_msgs,
             {"role": "assistant", "content": dec2.intercept.synthetic_message["content"]},
             {"role": "user", "content": [
-                {"type": "tool_result", "tool_use_id": step2_id("toolu_a3"), "content": "appended"},
+                {"type": "tool_result", "tool_use_id": "toolu_a3__s2", "content": "appended"},
             ]},
         ]
         dec3 = tr.prepare_request(_base_request(t3_msgs))
@@ -2307,7 +2324,7 @@ class DynamicTierEscalationAndDowngradeTests(unittest.TestCase):
             dec2 = tr.prepare_request(_base_request(t2_msgs))
             self.assertEqual(dec2.action, "intercept")
             r1_call = dec2.intercept.synthetic_message["content"][0]
-            self.assertEqual(r1_call["id"], recovery_read_id("toolu_opt1"))
+            self.assertEqual(r1_call["id"], "toolu_opt1__r1")
             self.assertEqual(r1_call["name"], "Read")
             self.assertEqual(r1_call["input"], {"file_path": "/u.py"})
 
@@ -2316,13 +2333,13 @@ class DynamicTierEscalationAndDowngradeTests(unittest.TestCase):
                 *t2_msgs,
                 {"role": "assistant", "content": dec2.intercept.synthetic_message["content"]},
                 {"role": "user", "content": [
-                    {"type": "tool_result", "tool_use_id": recovery_read_id("toolu_opt1"), "content": "     1→foo = 1"},
+                    {"type": "tool_result", "tool_use_id": "toolu_opt1__r1", "content": "     1→foo = 1"},
                 ]},
             ]
             dec3 = tr.prepare_request(_base_request(t3_msgs))
             self.assertEqual(dec3.action, "intercept")
             r2_call = dec3.intercept.synthetic_message["content"][0]
-            self.assertEqual(r2_call["id"], recovery_retry_id("toolu_opt1"))
+            self.assertEqual(r2_call["id"], "toolu_opt1__r2")
             self.assertEqual(r2_call["name"], "Edit")
             self.assertEqual(r2_call["input"], {"file_path": "/u.py", "old_string": "foo", "new_string": "bar"})
 
@@ -2331,7 +2348,7 @@ class DynamicTierEscalationAndDowngradeTests(unittest.TestCase):
                 *t3_msgs,
                 {"role": "assistant", "content": dec3.intercept.synthetic_message["content"]},
                 {"role": "user", "content": [
-                    {"type": "tool_result", "tool_use_id": recovery_retry_id("toolu_opt1"), "content": "File updated!"},
+                    {"type": "tool_result", "tool_use_id": "toolu_opt1__r2", "content": "File updated!"},
                 ]},
             ]
             dec4 = tr.prepare_request(_base_request(t4_msgs))
@@ -2387,7 +2404,7 @@ class DynamicTierEscalationAndDowngradeTests(unittest.TestCase):
         dec2 = tr.prepare_request(_base_request(t2))
         self.assertEqual(dec2.action, "intercept")
         r1 = dec2.intercept.synthetic_message["content"][0]
-        self.assertEqual(r1["id"], recovery_read_id("toolu_amb1"))
+        self.assertEqual(r1["id"], "toolu_amb1__r1")
         self.assertEqual(r1["input"], {"file_path": "/dup.py", "offset": 10, "limit": 5})
 
         # Frontend returns 5-line window -> proxy disambiguates and emits unique retry Edit!
@@ -2395,14 +2412,14 @@ class DynamicTierEscalationAndDowngradeTests(unittest.TestCase):
             *t2,
             {"role": "assistant", "content": dec2.intercept.synthetic_message["content"]},
             {"role": "user", "content": [
-                {"type": "tool_result", "tool_use_id": recovery_read_id("toolu_amb1"),
+                {"type": "tool_result", "tool_use_id": "toolu_amb1__r1",
                  "content": "    10→def second():\n    11→    flag = True\n    12→    return 0\n    13→    return 0\n    14→# end"},
             ]},
         ]
         dec3 = tr.prepare_request(_base_request(t3))
         self.assertEqual(dec3.action, "intercept")
         r2 = dec3.intercept.synthetic_message["content"][0]
-        self.assertEqual(r2["id"], recovery_retry_id("toolu_amb1"))
+        self.assertEqual(r2["id"], "toolu_amb1__r2")
         self.assertIn("def second():\n    flag = True\n    return 9\n    return 0\n# end", r2["input"]["new_string"])
 
         # Retry succeeds -> collapses cleanly back to 2 Backend messages!
@@ -2410,7 +2427,7 @@ class DynamicTierEscalationAndDowngradeTests(unittest.TestCase):
             *t3,
             {"role": "assistant", "content": dec3.intercept.synthetic_message["content"]},
             {"role": "user", "content": [
-                {"type": "tool_result", "tool_use_id": recovery_retry_id("toolu_amb1"), "content": "Updated /dup.py"},
+                {"type": "tool_result", "tool_use_id": "toolu_amb1__r2", "content": "Updated /dup.py"},
             ]},
         ]
         dec4 = tr.prepare_request(_base_request(t4))
@@ -3578,7 +3595,7 @@ class ClaudeCode21334LeakScrubbingTests(unittest.TestCase):
         dec1 = tr.prepare_request(req1)
         self.assertEqual(dec1.action, "intercept")
         read_call = dec1.intercept.synthetic_message["content"][0]
-        self.assertEqual(read_call["id"], recovery_read_id("tu_rec1"))
+        self.assertEqual(read_call["id"], "tu_rec1__r1")
         self.assertEqual(read_call["name"], "Read")
 
         # Recovery Read returns with trailing role=system notice -> intercepts and emits retry Edit(__r2).
@@ -3591,7 +3608,7 @@ class ClaudeCode21334LeakScrubbingTests(unittest.TestCase):
         dec2 = tr.prepare_request(req2)
         self.assertEqual(dec2.action, "intercept")
         retry_call = dec2.intercept.synthetic_message["content"][0]
-        self.assertEqual(retry_call["id"], recovery_retry_id("tu_rec1"))
+        self.assertEqual(retry_call["id"], "tu_rec1__r2")
         self.assertEqual(retry_call["name"], "Edit")
 
         # Retry Edit succeeds with trailing role=system notice -> completes and folds all 6 turns -> 2 + preserved system notices.

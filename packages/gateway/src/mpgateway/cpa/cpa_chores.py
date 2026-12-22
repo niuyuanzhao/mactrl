@@ -12,7 +12,6 @@
 from __future__ import annotations
 
 import argparse
-import copy
 import datetime
 import json
 import os
@@ -28,6 +27,7 @@ import yaml
 
 from mpcore.fs import write_file_locked
 from mpcore.process import run_argv
+from mpcore.resource import ManifestError, owned_yaml_edit
 
 from . import state_dir
 from .cpa_config import write_config
@@ -124,23 +124,16 @@ def sweep_leftovers(auth_dir: Path, started: float | None) -> dict[str, int]:
 
 # ── OpenCode session header ─────────────────────────────────────────────
 
-def _child(node: Any, key: str) -> Any:
-    if not isinstance(node, yaml.MappingNode):
-        return None
-    return next((value for k, value in node.value if getattr(k, "value", None) == key), None)
-
-
-def _locate_providers(document: dict[str, Any], tree: Any) -> tuple[tuple[str, ...] | None, list[Any], Any]:
-    """The openai-compatibility list CPA reads (v8 ``api-keys.`` spelling wins); raise if misplaced."""
+def _locate_providers_path(document: dict[str, Any]) -> tuple[tuple[str, ...] | None, list[Any]]:
+    """The openai-compatibility path and list CPA reads (v8 ``api-keys.`` wins); raise if misplaced."""
     api_keys = document.get("api-keys")
     if isinstance(api_keys, dict) and OPENAI_COMPAT in api_keys:
         path: tuple[str, ...] | None = ("api-keys", OPENAI_COMPAT)
-        providers = api_keys.get(OPENAI_COMPAT) or []
-        node = _child(_child(tree, "api-keys"), OPENAI_COMPAT)
+        raw = api_keys.get(OPENAI_COMPAT)
     elif OPENAI_COMPAT in document:
-        path, providers, node = (OPENAI_COMPAT,), document.get(OPENAI_COMPAT) or [], _child(tree, OPENAI_COMPAT)
+        path, raw = (OPENAI_COMPAT,), document.get(OPENAI_COMPAT)
     else:
-        path, providers, node = None, [], None
+        path, raw = None, None
     known = {("api-keys", OPENAI_COMPAT), (OPENAI_COMPAT,)}
 
     def stray(value: Any, trail: tuple[str, ...]) -> bool:
@@ -153,81 +146,89 @@ def _locate_providers(document: dict[str, Any], tree: Any) -> tuple[tuple[str, .
 
     if stray(document, ()):
         raise ValueError("openai_compatibility_at_unknown_location")
-    if path is None:
-        return None, [], None
-    if node is None or node.tag == "tag:yaml.org,2002:null":
-        return path, [], None
-    if not isinstance(providers, list) or not isinstance(node, yaml.SequenceNode):
+    if path is None or raw is None:
+        return path, []
+    if not isinstance(raw, list):
         raise ValueError("providers_not_a_list")
-    return path, providers, node
+    return path, raw
+
+
+def _validate_provider_session_headers(provider: dict[str, Any]) -> bool:
+    """Validate an ``opencode`` provider's headers; return True if session mapping must be added."""
+    headers = provider.get("headers") or {}
+    if not isinstance(headers, dict):
+        raise ValueError("provider_headers_not_a_mapping")
+    matches = [k for k in headers if str(k).lower() == SESSION_HEADER]
+    if len(matches) > 1:
+        raise ValueError("duplicate_session_header")
+    if matches:
+        if headers[matches[0]] != SESSION_TEMPLATE:
+            raise ValueError("existing_session_mapping_differs")
+        return False
+    for field in ("api-key-entries", "keys"):
+        listed = provider.get(field) or []
+        if not isinstance(listed, list):
+            raise ValueError("provider_credentials_not_a_list")
+        for entry in listed:
+            key_headers = entry.get("headers") or {} if isinstance(entry, dict) else {}
+            if not isinstance(key_headers, dict):
+                raise ValueError("credential_headers_not_a_mapping")
+            if any(str(n).lower() == SESSION_HEADER and v != SESSION_TEMPLATE for n, v in key_headers.items()):
+                raise ValueError("credential_session_mapping_differs")
+    return True
 
 
 def patch_opencode_session(text: str) -> tuple[str, int]:
     """Insert the session header mapping for every ``prefix: opencode`` provider; return (text, count)."""
     document = yaml.safe_load(text)
-    tree = yaml.compose(text)
-    if not isinstance(document, dict) or not isinstance(tree, yaml.MappingNode):
+    if not isinstance(document, dict):
         raise ValueError("config_not_a_mapping")
-    path, providers, node = _locate_providers(document, tree)
-    if node is None or path is None:
+    path, providers = _locate_providers_path(document)
+    if path is None or not providers:
         return text, 0
-    wanted = copy.deepcopy(document)
-    wanted_list: Any = wanted
-    for part in path:
-        wanted_list = wanted_list[part]
-    edits: list[tuple[int, str]] = []
     count = 0
-    for index, (provider, item) in enumerate(zip(providers, node.value)):
-        if not isinstance(provider, dict) or provider.get("prefix") != "opencode":
-            continue
-        count += 1
-        if not isinstance(item, yaml.MappingNode) or item.flow_style:
-            raise ValueError("unsupported_provider_yaml_style")
-        headers = provider.get("headers") or {}
-        if not isinstance(headers, dict):
-            raise ValueError("provider_headers_not_a_mapping")
-        matches = [k for k in headers if str(k).lower() == SESSION_HEADER]
-        if len(matches) > 1:
-            raise ValueError("duplicate_session_header")
-        if matches:
-            if headers[matches[0]] != SESSION_TEMPLATE:
-                raise ValueError("existing_session_mapping_differs")
-            continue
-        for field in ("api-key-entries", "keys"):
-            listed = provider.get(field) or []
-            if not isinstance(listed, list):
-                raise ValueError("provider_credentials_not_a_list")
-            for entry in listed:
-                key_headers = entry.get("headers") or {} if isinstance(entry, dict) else {}
-                if not isinstance(key_headers, dict):
-                    raise ValueError("credential_headers_not_a_mapping")
-                if any(str(n).lower() == SESSION_HEADER and v != SESSION_TEMPLATE for n, v in key_headers.items()):
-                    raise ValueError("credential_session_mapping_differs")
-        wanted_list[index]["headers"] = {**headers, SESSION_HEADER: SESSION_TEMPLATE}
-        pairs = {k.value: (k, v) for k, v in item.value}
-        if "headers" in pairs:
-            value = pairs["headers"][1]
-            if not isinstance(value, yaml.MappingNode) or value.flow_style:
-                raise ValueError("unsupported_headers_yaml_style")
-            if not value.value:
-                raise ValueError("empty_headers_node")
-            column = value.value[0][0].start_mark.column
-            start = text.rfind("\n", 0, value.value[0][0].start_mark.index) + 1
-            edits.append((start, " " * column + SESSION_HEADER + ': "' + SESSION_TEMPLATE + '"\n'))
-        else:
-            key = pairs["prefix"][0]
-            column = key.start_mark.column
-            start = text.rfind("\n", 0, key.start_mark.index) + 1
-            if text[start:key.start_mark.index].strip():
-                raise ValueError("prefix_on_sequence_start")
-            edits.append((start, " " * column + "headers:\n" + " " * (column + 2)
-                          + SESSION_HEADER + ': "' + SESSION_TEMPLATE + '"\n'))
-    result = text
-    for start, addition in sorted(edits, reverse=True):
-        result = result[:start] + addition + result[start:]
-    if yaml.safe_load(result) != wanted:
-        raise ValueError("patch_changed_unrelated_config")
-    return result, count
+
+    def _patch(node: Any, start: int, end: int) -> str:
+        nonlocal count
+        if not isinstance(node, yaml.SequenceNode):
+            raise ValueError("providers_not_a_list")
+        edits: list[tuple[int, str]] = []
+        for provider, item in zip(providers, node.value):
+            if not isinstance(provider, dict) or provider.get("prefix") != "opencode":
+                continue
+            count += 1
+            if not isinstance(item, yaml.MappingNode) or item.flow_style:
+                raise ValueError("unsupported_provider_yaml_style")
+            if not _validate_provider_session_headers(provider):
+                continue
+            pairs = {k.value: (k, v) for k, v in item.value}
+            if "headers" in pairs:
+                value = pairs["headers"][1]
+                if not isinstance(value, yaml.MappingNode) or value.flow_style:
+                    raise ValueError("unsupported_headers_yaml_style")
+                if not value.value:
+                    raise ValueError("empty_headers_node")
+                column = value.value[0][0].start_mark.column
+                line_start = text.rfind("\n", 0, value.value[0][0].start_mark.index) + 1
+                edits.append((line_start - start, " " * column + SESSION_HEADER + ': "' + SESSION_TEMPLATE + '"\n'))
+            else:
+                key = pairs["prefix"][0]
+                column = key.start_mark.column
+                line_start = text.rfind("\n", 0, key.start_mark.index) + 1
+                if text[line_start:key.start_mark.index].strip():
+                    raise ValueError("prefix_on_sequence_start")
+                edits.append((line_start - start, " " * column + "headers:\n" + " " * (column + 2)
+                              + SESSION_HEADER + ': "' + SESSION_TEMPLATE + '"\n'))
+        out = text[start:end]
+        for rel, addition in sorted(edits, reverse=True):
+            out = out[:rel] + addition + out[rel:]
+        return out
+
+    try:
+        edited = owned_yaml_edit(text, key_path=path, patch_fn=_patch).text
+    except ManifestError:
+        raise ValueError("patch_changed_unrelated_config") from None
+    return edited, count
 
 
 def ensure_opencode_session(conf: Path, *, check: bool = False) -> tuple[str, int]:
@@ -238,7 +239,7 @@ def ensure_opencode_session(conf: Path, *, check: bool = False) -> tuple[str, in
     text = before.decode()
     after, count = patch_opencode_session(text)
     if count == 0:
-        _, entries, _ = _locate_providers(yaml.safe_load(text), yaml.compose(text))
+        _, entries = _locate_providers_path(yaml.safe_load(text))
         return ("no_opencode_provider" if entries else "unchanged"), len(entries)
     if after.encode() == before:
         return "unchanged", count

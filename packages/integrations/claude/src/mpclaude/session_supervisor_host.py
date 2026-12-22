@@ -33,6 +33,7 @@ from mpcore.process import (
     tmux_tree_owner,
     tree_descendants,
 )
+from mpcore.tmux import TmuxTarget, probe_server_pid
 
 from .session_supervisor_state import SessionError
 
@@ -57,15 +58,6 @@ def responsible_pid(pid: int) -> int | None:
 def executable_path(pid: int) -> str | None:
     """Real path of the executable a live process runs (``proc_pidpath``), or None."""
     return _proc_executable_path(pid)
-
-
-def tmux_server_pid(tmux_bin: str, socket: str, runner: RunnerFn = run_argv) -> int | None:
-    """PID of the tmux server on a named socket, or None when no server answers."""
-    result = runner([tmux_bin, "-L", socket, "display-message", "-p", "#{pid}"])
-    text = result.stdout.decode("utf-8", errors="replace").strip()
-    if result.timed_out or result.returncode != 0 or not text.isdigit():
-        return None
-    return int(text)
 
 
 def anchor_labels_from(env: Mapping[str, str]) -> tuple[str, ...]:
@@ -152,7 +144,7 @@ class HostProbe:
 
     def tmux_server_pid(self) -> int | None:
         """PID of the menu's tmux server, or None when none answers."""
-        return tmux_server_pid(self.tmux_bin, self.tmux_socket, self.runner)
+        return probe_server_pid(TmuxTarget(socket=self.tmux_socket), runner=self.runner, tmux_bin=self.tmux_bin).pid
 
     def tree_anchor(self) -> int | None:
         """The anchor job the tmux server is charged to, if it is one."""

@@ -6,7 +6,6 @@ from copy import deepcopy
 import logging
 import re
 
-from . import agy_compiler as _ac
 from . import prompt_slots as slots
 from .identity import CLI_IDENTITY_SENTENCES, _strip_billing_text
 
@@ -63,14 +62,6 @@ _KEEP_FACTUAL_HOST_HEADINGS = frozenset({
     "output style",
     "language",
 })
-_FILE_BASED_MEMORY_AT_RE = re.compile(
-    r"persistent,?\s+(?:file-based\s+)?memory(?:\s+system)?\s+at\s+`([^`\r\n]+)`",
-    re.I,
-)
-_BG_USE_TMP_RE = re.compile(
-    r"\bUse\s+`([^`\r\n]+/tmp)`\s+for\s+any\s+temporary\s+files",
-    re.I,
-)
 _STOCK_SESSION_SKILL_LINE_RE = re.compile(
     r"^[ \t]*-[ \t]+When the user types\s+`/<skill-name>`,\s+invoke it via\s+\S+[^\r\n]*$",
     re.I,
@@ -142,39 +133,16 @@ def _extract_proven_main_facts(
     """
     user_info_parts: list[str] = []
     additional_parts: list[str] = []
-    headings = list(slots._outside_fence_matches(slots._TOP_HEADING_LINE, suffix))
-    if not headings:
-        if suffix.strip() and not slots._preamble_is_harness_tail(
-            suffix, slots._AGY_STOCK_MAPPER._before_user_boundary
-        ):
-            additional_parts.append(suffix.strip("\r\n"))
-        return user_info_parts, additional_parts
-
-    preamble = suffix[: headings[0].start()]
-    if preamble.strip() and not slots._preamble_is_harness_tail(
-        preamble, slots._AGY_STOCK_MAPPER._before_user_boundary
-    ):
+    preamble, sections, verbatim_tail = slots.parse_stock_sections(suffix, stop_at=slots._PROVEN_MAIN_HOST_HEADINGS)
+    if preamble.strip() and not slots._preamble_is_harness_tail(preamble, slots._AGY_STOCK_MAPPER._before_user_boundary):
         additional_parts.append(preamble.strip("\r\n"))
-
-    verbatim_tail = ""
-    for idx, heading in enumerate(headings):
-        raw_title = re.sub(r"[ \t]+#+$", "", heading.group(1).strip())
-        title = raw_title.casefold()
-        if title not in slots._PROVEN_MAIN_HOST_HEADINGS:
-            verbatim_tail = suffix[heading.start() :].strip("\r\n")
-            break
-        body_start = heading.end()
-        body_end = headings[idx + 1].start() if idx + 1 < len(headings) else len(suffix)
-        body = suffix[body_start:body_end]
-
+    for section in sections:
+        raw_title, title = section.raw_title, section.title
+        body = suffix[section.body_start:section.end]
         if title in _DISCARD_STOCK_HOST_HEADINGS:
             continue
         if title in ("memory", "auto memory"):
-            mem_dir, user_md, bare_user = _ac._extract_memory_facts(body)
-            if not mem_dir:
-                m_at = _FILE_BASED_MEMORY_AT_RE.search(body)
-                if m_at:
-                    mem_dir = m_at.group(1).strip()
+            mem_dir, user_md, bare_user = slots._stock_memory(body, modern=True)
             mem_lines: list[str] = []
             if mem_dir:
                 mem_lines.append(f"Persistent memory directory: {mem_dir}")
@@ -185,15 +153,11 @@ def _extract_proven_main_facts(
             if mem_lines:
                 user_info_parts.append(_replace_reminder_tags_outside_fences("\n".join(mem_lines)))
         elif title == "background session":
-            tmp_path, _ = _ac._extract_background_session_facts(body)
-            if not tmp_path:
-                m_tmp = _BG_USE_TMP_RE.search(body)
-                if m_tmp:
-                    tmp_path = m_tmp.group(1).strip()
+            tmp_path, _ = slots._stock_background(body, modern=True)
             if tmp_path:
                 user_info_parts.append(f"Temporary files directory: {tmp_path}")
         elif title == "session-specific guidance":
-            cleaned_sg = _ac._clean_session_guidance(body, tool_renames)
+            cleaned_sg = slots._clean_session_guidance(body, tool_renames)
             if "Skill" not in tool_renames:
                 cleaned_sg = "\n".join(
                     ln for ln in cleaned_sg.splitlines() if not _STOCK_SESSION_SKILL_LINE_RE.match(ln)
@@ -201,12 +165,7 @@ def _extract_proven_main_facts(
             if cleaned_sg:
                 user_info_parts.append(cleaned_sg)
         elif title == "context management":
-            non_stock = [
-                p.strip()
-                for p in re.split(r"(?:\r\n?|\n){2,}", body.strip())
-                if p.strip() and not _ac._STOCK_CONTEXT_MGMT_LINE_RE.match(p.strip())
-            ]
-            additional_parts.extend(non_stock)
+            additional_parts.extend(slots._stock_context_tail(body))
         elif title == "environment":
             sec = slots._scrub_stock_environment_section(
                 f"# {raw_title}{body}",
@@ -225,7 +184,8 @@ def _extract_proven_main_facts(
                 user_info_parts.append(f"## {raw_title}\n{cleaned}")
 
     if verbatim_tail:
-        additional_parts.append(verbatim_tail)
+        if tail := verbatim_tail.strip("\r\n"):
+            additional_parts.append(tail)
     return user_info_parts, additional_parts
 
 
@@ -240,15 +200,10 @@ def _extract_subagent_role_parts(text: str, extra_subagent_openers: tuple[str, .
         "changing your permission settings, project instructions, or configuration.",
         body,
     )
-    ub = next(slots._outside_fence_matches(_ac._SUBAGENT_USER_BOUNDARY_RE, body), None)
-    head = body[: ub.start()] if ub is not None else body
-    tail = body[ub.start() :].strip("\r\n") if ub is not None else ""
-
-    # Strip stock Claude Code subagent boilerplate sections (Your strengths / Guidelines / Notes)
-    # and the stock "Given the user's message..." lead sentence while preserving custom constraints.
-    sec = next(slots._outside_fence_matches(_ac._SUBAGENT_SECTION_LABEL_RE, head), None)
-    if sec is not None:
-        head = head[: sec.start()]
+    head, tail, label = slots._stock_subagent_sections(body)
+    tail = tail.strip("\r\n")
+    if label is not None:
+        head = head[:label]
     head = re.sub(
         r"^\s*Given the user's message, you should use the tools available[^\r\n]*",
         "",
@@ -256,7 +211,7 @@ def _extract_subagent_role_parts(text: str, extra_subagent_openers: tuple[str, .
         flags=re.I,
     ).strip("\r\n")
 
-    user_parts = [_ac.SUBAGENT_IDENTITY_LINE]
+    user_parts = [slots.SUBAGENT_IDENTITY_LINE]
     if head.strip():
         user_parts.append(_replace_reminder_tags_outside_fences(head))
     add_parts = [tail] if tail else []
@@ -268,12 +223,12 @@ def _client_sections(text: str, project: bool) -> tuple[list[str], bool]:
     boundary = 0 if project else len(slots._AGY_STOCK_MAPPER._before_user_boundary(text))
     if memory := next(slots._outside_fence_matches(slots._MEMORY_USER_BOUNDARY_RE, text[:boundary]), None):
         boundary = memory.start()
-    heads = list(slots._outside_fence_matches(slots._TOP_HEADING_LINE, text[:boundary]))
-    cuts = [(0, bool(_CONTEXT.search(text[: heads[0].start() if heads else boundary])))]
-    for heading in heads:
-        host = heading[1].casefold() in _HOST
+    preamble, sections, _ = slots.parse_stock_sections(text[:boundary])
+    cuts = [(0, bool(_CONTEXT.search(preamble)))]
+    for section in sections:
+        host = section.raw_title.casefold() in _HOST
         if host != cuts[-1][1]:
-            cuts.append((heading.start(), host))
+            cuts.append((section.start, host))
     if cuts[-1][1]:
         cuts.append((boundary, False))
     cuts.append((len(text), False))
@@ -355,7 +310,7 @@ def project_cli_system(
         return system
 
     emitted_subagent_line = any(
-        _ac.SUBAGENT_IDENTITY_LINE in u for u, _ in compiled_blocks.values()
+        slots.SUBAGENT_IDENTITY_LINE in u for u, _ in compiled_blocks.values()
     )
     project = False
     for index, block in enumerate(texts):
@@ -376,7 +331,7 @@ def project_cli_system(
         else:
             client, project = _client_sections(block["text"], project)
         if is_subagent and not emitted_subagent_line and not sections:
-            client.insert(0, _wrap("user_information", _ac.SUBAGENT_IDENTITY_LINE))
+            client.insert(0, _wrap("user_information", slots.SUBAGENT_IDENTITY_LINE))
             emitted_subagent_line = True
         body = prefix + client
         if body:

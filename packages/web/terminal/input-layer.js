@@ -2,6 +2,8 @@
 // wheel reports, and the touch key bar. Everything sends through injected callbacks so read mode
 // (keyboard suppressed) still lets the key bar, touch scrolling and paste reach the PTY.
 
+import { attachGestureSurface } from './surface.js';
+
 export const UNDO_SEQ = '\x1f';
 export const NEWLINE_SEQ = '\x0a';
 
@@ -481,59 +483,29 @@ export function mountKeyBar({
   }
 
   function wireKey(btn, key, isModifier) {
-    let armed = false;
-    let ax = 0;
-    let ay = 0;
-    let holdTimer = null;
-    let repeatTimer = null;
-    let fired = false;
-    let heldSeq = '';
-    const stop = () => {
-      if (holdTimer !== null) { clearTimer(holdTimer); holdTimer = null; }
-      if (repeatTimer !== null) { clearRepeat(repeatTimer); repeatTimer = null; }
-    };
+    let repeatTimer = null, fired = false, heldSeq = '';
+    const stopRepeat = () => { if (repeatTimer !== null) { clearRepeat(repeatTimer); repeatTimer = null; } };
     on(btn, 'mousedown', (e) => e.preventDefault?.());
-    on(btn, 'pointerdown', (e) => {
-      e.preventDefault?.();
-      armed = true;
-      fired = false;
-      ax = e.clientX ?? 0;
-      ay = e.clientY ?? 0;
-      if (!isModifier && REPEATABLE.has(key)) {
-        holdTimer = setTimer(() => {
-          holdTimer = null;
-          if (!armed) return;
-          heldSeq = modifiers.applyToSeq(KEY_SEQUENCES[key] ?? '');
-          sendStdin(heldSeq);
-          modifiers.consume();
-          fired = true;
-          repeatTimer = setRepeat(() => {
-            if (!armed) { stop(); return; }
-            sendStdin(heldSeq);
-          }, REPEAT_MS);
-        }, HOLD_MS);
-      }
-    });
-    on(btn, 'pointermove', (e) => {
-      if (armed && Math.hypot((e.clientX ?? 0) - ax, (e.clientY ?? 0) - ay) > TAP_SLOP_PX) armed = false;
-    });
-    on(btn, 'pointercancel', () => { armed = false; stop(); });
-    on(btn, 'pointerup', () => {
-      stop();
-      if (!armed) return;
-      armed = false;
-      if (fired) { focusTerminal(); return; }
-      if (isModifier) {
-        modifiers.bump(key);
-        paintModifiers();
-        focusTerminal();
-        return;
-      }
-      sendStdin(modifiers.applyToSeq(KEY_SEQUENCES[key] ?? ''));
-      modifiers.consume();
-      paintModifiers();
-      focusTerminal();
-    });
+    offs.push(attachGestureSurface(btn, {
+      document: doc, slopPx: TAP_SLOP_PX, holdMs: !isModifier && REPEATABLE.has(key) ? HOLD_MS : 0,
+      holdAllPointers: true, setTimer, clearTimer,
+      onStart(_c, e) { e?.preventDefault?.(); fired = false; },
+      onHold() {
+        heldSeq = modifiers.applyToSeq(KEY_SEQUENCES[key] ?? '');
+        sendStdin(heldSeq); modifiers.consume(); fired = true;
+        repeatTimer = setRepeat(() => sendStdin(heldSeq), REPEAT_MS);
+      },
+      onMove(c) { if (c.moved) stopRepeat(); },
+      onCancel() { stopRepeat(); },
+      onEnd(c) {
+        stopRepeat();
+        if (c.moved) return;
+        if (fired) { focusTerminal(); return; }
+        if (isModifier) { modifiers.bump(key); paintModifiers(); focusTerminal(); return; }
+        sendStdin(modifiers.applyToSeq(KEY_SEQUENCES[key] ?? ''));
+        modifiers.consume(); paintModifiers(); focusTerminal();
+      },
+    }));
   }
 
   for (const name of MODIFIERS) {

@@ -51,22 +51,17 @@ public struct TranscriptLog: Equatable, Sendable {
         self.capacity = capacity
     }
 
-    public mutating func applyDelta(speaker: TranscriptItem.Speaker, delta: String) {
-        guard !delta.isEmpty else { return }
-        if let index = items.lastIndex(where: { $0.speaker == speaker && !$0.isFinal }) {
-            items[index].text += delta
-        } else {
-            items.appendBounded(TranscriptItem(speaker: speaker, text: delta, isFinal: false), capacity: capacity)
-        }
-    }
-
-    public mutating func applyFinal(speaker: TranscriptItem.Speaker, text: String) {
+    public mutating func apply(speaker: TranscriptItem.Speaker, text: String, isFinal: Bool) {
         guard !text.isEmpty else { return }
         if let index = items.lastIndex(where: { $0.speaker == speaker && !$0.isFinal }) {
-            items[index].text = text
-            items[index].isFinal = true
+            if isFinal {
+                items[index].text = text
+                items[index].isFinal = true
+            } else {
+                items[index].text += text
+            }
         } else {
-            items.appendBounded(TranscriptItem(speaker: speaker, text: text, isFinal: true), capacity: capacity)
+            items.appendBounded(TranscriptItem(speaker: speaker, text: text, isFinal: isFinal), capacity: capacity)
         }
     }
 

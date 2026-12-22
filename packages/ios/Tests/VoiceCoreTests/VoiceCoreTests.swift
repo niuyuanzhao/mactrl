@@ -65,18 +65,18 @@ struct VoiceCoreTests {
     @Test
     func transcriptAssemblyFollowsServerOrder() {
         var log = TranscriptLog(capacity: 3)
-        log.applyDelta(speaker: .assistant, delta: "alpha is ")
-        log.applyFinal(speaker: .user, text: "What is alpha doing?")
-        log.applyDelta(speaker: .assistant, delta: "running tests.")
+        log.apply(speaker: .assistant, text: "alpha is ", isFinal: false)
+        log.apply(speaker: .user, text: "What is alpha doing?", isFinal: true)
+        log.apply(speaker: .assistant, text: "running tests.", isFinal: false)
         #expect(log.items.map(\.text) == ["alpha is running tests.", "What is alpha doing?"])
-        log.applyFinal(speaker: .assistant, text: "alpha is running tests.")
+        log.apply(speaker: .assistant, text: "alpha is running tests.", isFinal: true)
         #expect(log.items.allSatisfy { $0.isFinal })
-        log.applyDelta(speaker: .assistant, delta: "half")
+        log.apply(speaker: .assistant, text: "half", isFinal: false)
         log.sealOpenItems()
-        log.applyDelta(speaker: .assistant, delta: "next turn")
+        log.apply(speaker: .assistant, text: "next turn", isFinal: false)
         #expect(log.items.map(\.text) == ["What is alpha doing?", "half", "next turn"])
-        log.applyDelta(speaker: .assistant, delta: "")
-        log.applyFinal(speaker: .user, text: "")
+        log.apply(speaker: .assistant, text: "", isFinal: false)
+        log.apply(speaker: .user, text: "", isFinal: true)
         #expect(log.items.count == 3)
     }
 

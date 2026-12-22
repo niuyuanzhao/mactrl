@@ -9,6 +9,7 @@
 //
 // Bifrost pages also carry the proxy's dashboard auto-refresh hook, which reports
 // {ws:'svc-refresh', state:'ready'|'unsupported'}; the state lives only as long as that page.
+import { WaiterRegistry } from '../shared/events.js';
 import { SERVICE_PROXY_OFFSETS, proxyBase } from './panel.js';
 
 const RELOAD_ACK_MS = 350;
@@ -37,10 +38,10 @@ export function createServiceFrames(kit, { host, onRefreshState = null }) {
   tabs.set('gwlogin', { label: 'Gemini Web login helper', offset: SERVICE_PROXY_OFFSETS.gwlogin, path: '' });
   const frameHref = Object.create(null);
   const refresh = Object.create(null);
+  const reloadWaiters = new WaiterRegistry({ timers: { setTimeout: kit.later, clearTimeout: kit.cancel } });
   let frame = null;
   let frameView = null;
   let current = null;
-  let reloadTimer = null;
 
   function src(id) {
     const t = tabs.get(id);
@@ -57,8 +58,7 @@ export function createServiceFrames(kit, { host, onRefreshState = null }) {
   }
 
   function cancelReload() {
-    kit.cancel(reloadTimer);
-    reloadTimer = null;
+    reloadWaiters.clear();
   }
 
   // A new page load (or none) forgets what the previous page reported.
@@ -100,24 +100,20 @@ export function createServiceFrames(kit, { host, onRefreshState = null }) {
   function reload() {
     const id = current;
     if (!id || !frame || frame.hidden || !frame.contentWindow) return;
-    cancelReload();
-    try {
-      frame.contentWindow.postMessage('ws-svc-reload', frameOrigin(id));
-    } catch {
-      // Unreachable frame: the timeout below reopens it.
-    }
-    reloadTimer = kit.later(() => {
-      reloadTimer = null;
-      if (current !== id || !frame || frame.hidden) return;
-      const back = frameHref[id];
-      // A replacement element: when only the #fragment differs, setting src would not refetch.
-      const fresh = makeFrame(id);
-      fresh.setAttribute('src', back ? frameOrigin(id) + back : src(id));
-      frame.replaceWith(fresh);
-      frame = fresh;
-      setRefresh(id, null);
-      if (!back) kit.notify(SERVICE_STRINGS.reopenedHome);
-    }, RELOAD_ACK_MS);
+    reloadWaiters.clear();
+    const targetWindow = frame.contentWindow, targetOrigin = frameOrigin(id);
+    void reloadWaiters.sendAndWait((msg) => msg === 'ws-svc-reloading', () => {
+      try { targetWindow.postMessage('ws-svc-reload', targetOrigin); } catch { /* Unreachable: timeout reopens. */ }
+    }, {
+      timeoutMs: RELOAD_ACK_MS,
+      onTimeout() {
+        if (current !== id || !frame || frame.hidden) return;
+        const back = frameHref[id], fresh = makeFrame(id);
+        fresh.setAttribute('src', back ? frameOrigin(id) + back : src(id));
+        frame.replaceWith(fresh); frame = fresh; setRefresh(id, null);
+        if (!back) kit.notify(SERVICE_STRINGS.reopenedHome);
+      },
+    });
   }
 
   function onMessage(e) {
@@ -125,7 +121,7 @@ export function createServiceFrames(kit, { host, onRefreshState = null }) {
     if (!id || !frame || frame.hidden || e.source !== frame.contentWindow) return;
     if (e.origin !== frameOrigin(id)) return;
     if (e.data === 'ws-svc-reloading') {
-      cancelReload();
+      reloadWaiters.resolve(e.data);
     } else if (e.data && e.data.ws === 'svc-href' && typeof e.data.href === 'string'
       && e.data.href.charAt(0) === '/' && e.data.href.charAt(1) !== '/') {
       frameHref[id] = e.data.href;
@@ -137,7 +133,6 @@ export function createServiceFrames(kit, { host, onRefreshState = null }) {
   win?.addEventListener?.('message', onMessage);
 
   return {
-    has: (id) => tabs.has(id),
     show,
     hide,
     reload,

@@ -9,7 +9,6 @@ import posixpath
 import re
 import stat
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
 from hashlib import file_digest
 from pathlib import Path
 from threading import Lock
@@ -21,14 +20,13 @@ from pydantic import BaseModel
 
 from mpcore.cache import ObservedSource
 from mpcore.fs import sha256_hex
+from mpcore.scoped_fs import open_scoped_directory, open_scoped_regular, open_scoped_root
 
 from .compose import _ArgvRunner, _compose_argv, _read_argv, _read_command
 from .resolvers import copy_sources
 from .specs import StackSpec
 
 
-_DIR_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY
-_FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 _DOCKERFILE_LIMIT = 1_048_576
 _PINNED_IMAGE = re.compile(r"[^@\s]+@sha256:[0-9a-f]{64}")
 _DIRECTIVE = re.compile(r"#\s*(syntax|escape|check)\s*=\s*(.*?)\s*$", re.IGNORECASE)
@@ -51,20 +49,6 @@ AnchorResolver = Callable[[str, Path, bytes], "Mapping[str, object] | None"]
 
 def _digest_records(records: Mapping[str, object]) -> str:
     return sha256_hex(json.dumps(records, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8"))
-
-
-@contextmanager
-def _open_context(root: Path) -> Iterator[int]:
-    # Open each component separately, including those preceding the context root.
-    fd = os.open(root.anchor, _DIR_FLAGS)
-    try:
-        for part in root.parts[1:]:
-            child = os.open(part, _DIR_FLAGS, dir_fd=fd)
-            os.close(fd)
-            fd = child
-        yield fd
-    finally:
-        os.close(fd)
 
 
 def _ignore_regex(pattern: str) -> str:
@@ -129,22 +113,15 @@ def dockerignore_matcher(text: str) -> tuple[Callable[[str], bool], bool]:
 
 def _read_relative(fd: int, parts: tuple[str, ...], limit: int) -> bytes | None:
     """Read a regular file below an open directory without following symlinks; None when it does not exist."""
-    current = fd
     try:
-        for part in parts[:-1]:
-            child = os.open(part, _DIR_FLAGS, dir_fd=current)
-            if current != fd:
-                os.close(current)
-            current = child
-        handle = os.open(parts[-1], _FILE_FLAGS, dir_fd=current)
+        parent = open_scoped_directory(parts[:-1], dir_fd=fd)
+        try:
+            handle = open_scoped_regular(parts[-1], dir_fd=parent)
+        finally:
+            os.close(parent)
     except FileNotFoundError:
         return None
-    finally:
-        if current != fd:
-            os.close(current)
     try:
-        if not stat.S_ISREG(os.fstat(handle).st_mode):
-            raise ValueError("Build input is not a regular file.")
         with os.fdopen(handle, "rb", closefd=False) as stream:
             data = stream.read(limit + 1)
     finally:
@@ -226,7 +203,7 @@ def _context_digest(root: Path, dockerfile: str | None, ignore_dirs: frozenset[s
         if stat.S_ISDIR(before):
             if name in ignore_dirs or (ignored(key) and not exceptions):
                 return
-            child = os.open(name, _DIR_FLAGS, dir_fd=fd)
+            child = open_scoped_directory((name,), dir_fd=fd)
             try:
                 if not ignored(key):
                     records[key] = f"directory:{stat.S_IMODE(os.fstat(child).st_mode):o}"
@@ -236,11 +213,9 @@ def _context_digest(root: Path, dockerfile: str | None, ignore_dirs: frozenset[s
         elif stat.S_ISREG(before):
             if ignored(key):
                 return
-            child = os.open(name, _FILE_FLAGS, dir_fd=fd)
+            child = open_scoped_regular(name, dir_fd=fd)
             try:
                 mode = os.fstat(child).st_mode
-                if not stat.S_ISREG(mode):
-                    raise ValueError("Build context contains a nonregular file.")
                 with os.fdopen(child, "rb", closefd=False) as stream:
                     records[key] = f"file:{stat.S_IMODE(mode):o}:{file_digest(stream, 'sha256').hexdigest()}"
             finally:
@@ -251,23 +226,18 @@ def _context_digest(root: Path, dockerfile: str | None, ignore_dirs: frozenset[s
     def visit_source(fd: int, parts: tuple[str, ...]) -> None:
         if any(part in ignore_dirs for part in parts[:-1]):
             return
-        current = fd
         try:
-            for part in parts[:-1]:
-                try:
-                    child = os.open(part, _DIR_FLAGS, dir_fd=current)
-                except FileNotFoundError:
-                    records["/".join(parts)] = "missing"
-                    return
-                if current != fd:
-                    os.close(current)
-                current = child
-            visit(current, parts)
+            parent = open_scoped_directory(parts[:-1], dir_fd=fd)
+        except FileNotFoundError:
+            records["/".join(parts)] = "missing"
+            return
+        try:
+            visit(parent, parts)
         finally:
-            if current != fd:
-                os.close(current)
+            os.close(parent)
 
-    with _open_context(root) as fd:
+    fd = open_scoped_root(root)
+    try:
         contents = _read_relative(fd, dockerfile_parts, _DOCKERFILE_LIMIT) if dockerfile_parts else None
         if dockerfile is not None and contents is None:
             raise ValueError("Dockerfile is missing from the local build context.")
@@ -290,6 +260,8 @@ def _context_digest(root: Path, dockerfile: str | None, ignore_dirs: frozenset[s
         else:
             for source in sources:
                 visit_source(fd, tuple(source.split("/")))
+    finally:
+        os.close(fd)
     return _digest_records(records), contents
 
 

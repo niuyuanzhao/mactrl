@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from mpgateway.config import GatewayConfigLoader, resolve_effort
-from mpgateway.failures import from_http, local
+from mpgateway.failures import UpstreamFailure, from_http, local
 from mpgateway.health import HealthStore
 from wave8_gateway_support import (
     BASE, ROUTES, FakeTransport, build, chat_sse, client, error_body, message_events, prompt, sse,
@@ -37,7 +37,7 @@ def test_route_document_expands_routes_fallbacks_aliases_and_direct(tmp_path: Pa
     assert beta.provider == "gemini" and beta.efforts["low"] == 1024 and beta.supports_image
     gamma = table.candidate_spec("main", "codex-gamma-3")
     assert gamma.supports_image is False and table.candidate_spec("lookup", "codex-gamma-3").supports_image is False
-    assert table.search_route() == "lookup" and table.vision_candidate() == "seer-vision-lite-low"
+    assert table.search_route() == "lookup" and table.vision["preprocess_model"] == "seer/vision-lite(low)"
     assert table.visible_models()[:4] == ["claude-api-alpha-1", "seer-beta-2", "codex-gamma-3", "claude-delta-4"]
     assert "plain-direct" in table.visible_models() and "old-main" in table.visible_models()
     raw = table.candidate_spec("claude-api/zeta", "claude-api/zeta")
@@ -438,11 +438,31 @@ def test_quota_and_tos_ladders_and_manual_clear(tmp_path: Path) -> None:
     quota = from_http(429, b'{"error":{"type":"rate_limit_error","code":"usage_limit_reached","resets_in_seconds":99999}}',
                       now=1000.0)
     assert store.mark_failure("codex-gamma-3", quota) == 21600
+    assert store.record("codex-gamma-3").get("fail_count") is None
+    # Exact CPA model cooldown honours its 5s floor and leaves fail_count untouched.
+    cpa_short = from_http(429, b'{"error":{"code":"model_cooldown","reset_seconds":2}}', now=1000.0)
+    assert store.mark_failure("codex-cpa", cpa_short) == 5
+    assert store.record("codex-cpa").get("fail_count") is None
+    # Antigravity Google quota probes at quota_min, 2*quota_min, then trusts reset time or exponential tail.
+    agy_told = from_http(429, json.dumps({"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "q",
+        "details": [{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "QUOTA_EXHAUSTED"},
+                    {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "900s"}]}}).encode(), now=1000.0)
+    assert [store.mark_failure("antigravity-q1", agy_told) for _ in range(3)] == [60, 120, 900]
+    assert store.record("antigravity-q1")["fail_count"] == 3
+    agy_notold = UpstreamFailure(http_status=429, google_resource="quota")
+    assert [store.mark_failure("antigravity-q2", agy_notold) for _ in range(7)] == [60, 120, 1200, 2400, 4800, 9600, 9600]
+    assert store.record("antigravity-q2")["fail_count"] == 6
+    # Non-guarded quota without reset time shares the capped exponential tail (fail_count capped at 6).
+    plain_quota = from_http(429, b'{"error":{"type":"rate_limit_error","code":"usage_limit_reached"}}', now=1000.0)
+    assert [store.mark_failure("codex-q-notold", plain_quota) for _ in range(7)] == [300, 600, 1200, 2400, 4800, 9600, 9600]
+    assert store.record("codex-q-notold")["fail_count"] == 6
     tos = from_http(403, json.dumps({"error": {"code": 403, "status": "PERMISSION_DENIED", "message": "x", "details": [
         {"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "TOS_VIOLATION"}]}}).encode())
     store.mark_failure("antigravity-a", tos, channel="antigravity", channel_members=lambda: ["antigravity-b", "codex-x"])
     assert store.channel_breaker("antigravity")["latched"] is True
     assert {"antigravity-a", "antigravity-b"} <= set(store.cooldowns()) and "codex-x" not in store.cooldowns()
+    store.mark_success("antigravity-a")
+    assert store.channel_breaker("antigravity")["latched"] is True
     assert store.skip_reason("antigravity-c", channel="antigravity").startswith("channel_breaker_open:antigravity")
     result = store.clear(["codex-gamma-3"])
     assert result == {"cleared": ["codex-gamma-3"], "released_channels": []} and store.channel_breaker("antigravity")
@@ -522,7 +542,7 @@ def test_runtime_mounts_plugin_perf_release_and_bridge_routes(tmp_path: Path) ->
               "tier_order": ["backup", "main"]}
     (tmp_path / "subagent-policy.json").write_text(json.dumps(policy))
     app = build(tmp_path, FakeTransport(), settings_dir=tmp_path)
-    assert app.state.plugins is not None and app.state.plugins.subagent_policy_loader is not None
+    assert app.state.plugins is not None and app.state.plugins.subagent_policy.loader is not None
 
     async def go():
         async with client(app) as c:

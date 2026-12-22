@@ -323,7 +323,7 @@ def test_inflight_continuation_persists_across_restart_and_evicts_expired(tmp_pa
     }]
     state_file.write_text(json.dumps(doc), encoding="utf-8")
     eng = ContinuationEngine(state_path=state_file, pending_ttl_s=60.0)
-    assert "old__s1" not in eng._id_to_pending
+    assert not eng.state_snapshot()["pending"]
 
 
 def test_cross_session_toolu_gemini_1_never_collides_for_planned_stream_or_recovery():
@@ -440,3 +440,316 @@ def test_dynamic_tier_taints_parallel_read_plus_mutation_and_write_rejects_non_b
     # 4. project_messages tolerates malformed non-string role without TypeError.
     projected = alg.project_messages([{"role": ["system"], "content": "ignored"}, {"role": "user", "content": "hi"}], active)
     assert len(projected) == 2
+
+
+def test_persisted_v1_v2_v3_reload_and_changed_page_evidence_resets_without_stale_edit(tmp_path: Path):
+    """v1/v2/v3 persisted folds reload cleanly; changed Read page evidence never replays a stale edit."""
+    # 1. Reload legacy v1 fold schema (s1/s2/sc)
+    v1_path = tmp_path / "v1.json"
+    v1_path.write_text(json.dumps({
+        "v": 1,
+        "folded": {
+            "c1__s1": {
+                "s1": {"c1__s1": {"type": "tool_use", "id": "c1", "name": "write_to_file",
+                                  "input": {"TargetFile": "/x.py", "CodeContent": "z\n", "Append": True}}},
+                "s2": {"c1__s2": "c1"},
+                "sc": {},
+            }
+        },
+        "fanout": {},
+    }), encoding="utf-8")
+    eng_v1 = ContinuationEngine(state_path=v1_path)
+    folded_v1 = eng_v1.fold_history([
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "c1__s1", "name": "Read", "input": {"file_path": "/x.py"}}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c1__s1", "content": "1→a"}]},
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "c1__s2", "name": "Edit", "input": {"file_path": "/x.py", "old_string": "a\n", "new_string": "a\nz\n"}}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c1__s2", "content": "ok"}]},
+    ])
+    assert len(folded_v1) == 2
+    assert folded_v1[0]["content"][0]["id"] == "c1"
+    assert folded_v1[1]["content"][0]["tool_use_id"] == "c1"
+
+    # 2. Reload v2 recovery fold + fanout + origins
+    v2_path = tmp_path / "v2.json"
+    v2_path.write_text(json.dumps({
+        "v": 2,
+        "folded": {
+            "rec|e1": {
+                "m": "recovery",
+                "a": {"e1": {"type": "tool_use", "id": "e1", "name": "replace_file_content",
+                             "input": {"TargetFile": "/y.py", "TargetContent": "a", "ReplacementContent": "b"}}},
+                "r": {"e1__r1": "e1"},
+                "f": {"e1__r2": "e1"},
+                "sc": {},
+            }
+        },
+        "fanout": {"f1": {"orig_name": "multi_replace_file_content", "orig_input": {"TargetFile": "/y.py"}}},
+        "origins": {"o1": {"orig_name": "read_file", "orig_input": {"Path": "/y.py"}}},
+    }), encoding="utf-8")
+    eng_v2 = ContinuationEngine(state_path=v2_path)
+    assert "f1" in eng_v2.get_meta("fanout")
+    assert "o1" in eng_v2.get_meta("origins")
+    folded_v2 = eng_v2.fold_history([
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": "/y.py", "old_string": "a", "new_string": "b"}}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "e1", "is_error": True, "content": "File has not been read yet."}]},
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "e1__r1", "name": "Read", "input": {"file_path": "/y.py"}}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "e1__r1", "content": "1→a"}]},
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "e1__r2", "name": "Edit", "input": {"file_path": "/y.py", "old_string": "a", "new_string": "b"}}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "e1__r2", "content": "ok"}]},
+    ])
+    assert len(folded_v2) == 2 and folded_v2[1]["content"][0]["content"] == "ok"
+
+    # 3. Reload v3 with in-flight paginated pending turn & verify changed page evidence resets instead of replaying stale Step 2
+    v3_path = tmp_path / "v3.json"
+    tr = HarnessTranslator.claude_to_agy(state_path=v3_path)
+    dec = tr.prepare_request(_req([{"role": "user", "content": "append large"}]))
+    fe_s1 = _feed_sse(tr.create_stream_filter(dec.binding), [
+        {"id": "big1", "name": "write_to_file", "input": {"TargetFile": "/big.txt", "CodeContent": "TAIL\n", "Append": True}},
+    ])
+    s1_id = fe_s1["content"][0]["id"]
+    page1_lines = "\n".join(f"{i}→line-{i}" for i in range(1, _DEFAULT_READ_LIMIT + 1))
+    req_p1 = _req([
+        {"role": "user", "content": "append large"},
+        {"role": "assistant", "content": fe_s1["content"]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": s1_id, "content": page1_lines}]},
+    ])
+    d_p2 = tr.prepare_request(req_p1)
+    assert d_p2.action == "intercept"
+    p2_calls = d_p2.intercept.synthetic_message["content"]
+    p2_id = p2_calls[0]["id"]
+    req_p2 = _req([
+        *req_p1["messages"],
+        {"role": "assistant", "content": p2_calls},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": p2_id, "content": f"{_DEFAULT_READ_LIMIT + 1}→last-v1"}]},
+    ])
+    d_s2 = tr.prepare_request(req_p2)
+    assert d_s2.action == "intercept"
+    assert d_s2.intercept.synthetic_message["content"][0]["name"] == "Edit"
+
+    # Reload from v3 snapshot on disk
+    tr_reloaded = HarnessTranslator.claude_to_agy(state_path=v3_path)
+    # Identical page-2 evidence replays exact Step 2
+    d_replay = tr_reloaded.prepare_request(req_p2)
+    assert d_replay.action == "intercept"
+    assert d_replay.intercept.synthetic_message == d_s2.intercept.synthetic_message
+
+    # Negative control: reused page-2 ID with CHANGED Read content MUST reset and MUST NOT replay stale Edit!
+    req_p2_changed = deepcopy(req_p2)
+    req_p2_changed["messages"][-1]["content"][0]["content"] = f"{_DEFAULT_READ_LIMIT + 1}→DIFFERENT-FILE"
+    d_changed = tr_reloaded.prepare_request(req_p2_changed)
+    assert d_changed.action == "forward"
+    pending, = tr_reloaded.continuations.state_snapshot()["pending"]
+    assert pending["tk"] == "big1__s1" and pending["s2m"] is None
+    assert p2_id not in tr_reloaded.continuations._turns["pending"][1]
+
+
+def test_reminder_spans_and_schema_nodes_negative_controls():
+    """Verify opaque/fenced/numbered/unclosed spans and bounded schema traversal invariants."""
+    from mpgateway_harness.agy_compiler import (
+        compile_messages_to_agy_envelopes,
+        reminder_spans,
+        schema_nodes,
+    )
+
+    # 1. Reminder scanner: backtick-quoted, fenced, unclosed fence, and opaque peer tags must not be treated as outer wrappers
+    mixed = (
+        "```xml\n<system-reminder>in fence</system-reminder>\n```\r\n"
+        "`<system-reminder>` literal `</system-reminder>`\r\n"
+        "<agent-message><system-reminder>inside peer</system-reminder></agent-message>\r\n"
+        "<system-reminder>live body</system-reminder>\r\n"
+        "```python\n<system-reminder>after unclosed fence</system-reminder>"
+    )
+    spans = reminder_spans(mixed, surface="user")
+    assert len(spans) == 1
+    assert mixed[spans[0].body_start:spans[0].body_end] == "live body"
+
+    # 2. Tool result with numbered cat -n lines keeps numbered <system-reminder> literal while compiling trailing outer wrapper
+    numbered_result = (
+        "     1→<system-reminder>literal code line</system-reminder>\n"
+        "     2→return 42\n"
+        "<system-reminder>\nReminder: check tests.\n</system-reminder>"
+    )
+    compiled = compile_messages_to_agy_envelopes([{
+        "role": "user",
+        "content": [{"type": "tool_result", "tool_use_id": "t1", "content": numbered_result}],
+    }])
+    out_text = compiled[0]["content"][0]["content"]
+    assert "1→<system-reminder>literal code line</system-reminder>" in out_text
+    assert "<SYSTEM_MESSAGE>" in out_text and "Reminder: check tests." in out_text
+
+    # 3. schema_nodes respects depth_limit and does not traverse instance defaults/enums
+    deep: dict = {"type": "object", "description": "root", "default": {"properties": {"fake": {"description": "ignored"}}}}
+    cur = deep
+    for i in range(5):
+        nxt: dict = {"type": "object", "description": f"d{i}"}
+        cur["properties"] = {"child": nxt}
+        cur = nxt
+    visited = [path for path, _ in schema_nodes(deep, depth_limit=2, path="root")]
+    assert "root" in visited
+    assert "root.properties.child" in visited
+    assert "root.properties.child.properties.child" in visited
+    assert all("fake" not in p for p in visited)
+    assert all(p.count(".properties.") <= 2 for p in visited)
+
+
+def test_tool_events_sse_framing_and_optimistic_off_policy():
+    """Verify tool_events + SseFramer byte contract and aggregate enable_optimistic_recovery=False control."""
+    from mpgateway_harness.continuation import format_sse_bytes, tool_events
+    from mpgateway_harness.tool_algebra import DirectCall
+
+    # Byte-exact UTF-8 chunking via shared tool_events + SseFramer
+    evs = tool_events(0, "c1", DirectCall("Read", {"file_path": "/café/文件.py"}), chunk_size=7)
+    raw = format_sse_bytes(evs)
+    assert raw.startswith(b'event: content_block_start\ndata: {"type":"content_block_start","index":0,')
+    assert b"/caf\xc3\xa9/\xe6\x96\x87\xe4\xbb\xb6.py" in raw.replace(b'"}}\n\nevent: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"', b"")
+    assert raw.endswith(b'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n')
+
+    # Aggregate with enable_optimistic_recovery=False must NOT register optimistic Edit recovery
+    tr_no_opt = HarnessTranslator.claude_to_agy(enable_optimistic_recovery=False)
+    dec = tr_no_opt.prepare_request(_req([{"role": "user", "content": "edit"}]))
+    tr_no_opt.translate_response(dec.binding, {
+        "id": "m1", "type": "message", "role": "assistant", "stop_reason": "tool_use",
+        "content": [{"type": "tool_use", "id": "e_no_opt", "name": "replace_file_content",
+                     "input": {"TargetFile": "/a.py", "TargetContent": "old", "ReplacementContent": "new"}}],
+    })
+    assert not tr_no_opt.continuations._optimistic
+
+
+def test_prepare_request_single_owned_copy_hot_path_and_no_mutation(monkeypatch):
+    """prepare_request performs ONE deep copy of the request history on both Desktop and sampled CLI paths."""
+    import mpgateway_harness.agy_compiler as agy_mod
+    import mpgateway_harness.continuation as cont_mod
+    import mpgateway_harness.tool_algebra as alg_mod
+    import mpgateway_harness.translator as tr_mod
+
+    counts = {"tr": 0, "cont": 0, "alg": 0, "agy": 0}
+    real_deepcopy = deepcopy
+
+    def _wrap(key: str):
+        def _tracked(obj, memo=None):
+            if isinstance(obj, list) and obj and isinstance(obj[0], dict) and "role" in obj[0]:
+                counts[key] += 1
+            elif isinstance(obj, dict) and isinstance(obj.get("messages"), list):
+                counts[key] += 1
+            return real_deepcopy(obj) if memo is None else real_deepcopy(obj, memo)
+        return _tracked
+
+    monkeypatch.setattr(tr_mod, "deepcopy", _wrap("tr"))
+    monkeypatch.setattr(cont_mod, "deepcopy", _wrap("cont"))
+    monkeypatch.setattr(alg_mod, "deepcopy", _wrap("alg"))
+    monkeypatch.setattr(agy_mod, "deepcopy", _wrap("agy"))
+
+    # 1. Desktop path: 1 request copy in translator; zero extra message-list copies in fold/project/compile.
+    tr = HarnessTranslator.claude_to_agy()
+    desktop_req = _req([
+        {"role": "user", "content": "<system-reminder>keep</system-reminder>\nrun"},
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "r1", "name": "Read", "input": {"file_path": "/x.py"}}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "r1", "content": "1→ok"}]},
+    ])
+    before_desktop = real_deepcopy(desktop_req)
+    dec = tr.prepare_request(desktop_req)
+    assert dec.action == "forward"
+    assert desktop_req == before_desktop
+    assert counts == {"tr": 1, "cont": 0, "alg": 0, "agy": 0}
+
+    # Candidate isolation: mutating returned body does not affect a second prepare_request call.
+    dec.body["messages"].append({"role": "user", "content": "mutated"})
+    dec2 = tr.prepare_request(desktop_req)
+    assert len(dec2.body["messages"]) == 3
+
+    # 2. Sampled CLI path: also 1 request copy in translator; zero extra message-list copies.
+    counts.update(tr=0, cont=0, alg=0, agy=0)
+    cli_doc = {
+        "extracted": {
+            "cli_profiles": {
+                "gemini": {
+                    "model_match": ["gemini-"],
+                    "systemInstruction": {"parts": [{"text": "<identity>\nYou are Antigravity.\n</identity>\n# Tools"}]},
+                    "tools": [{"functionDeclarations": [
+                        {
+                            "name": "read_file",
+                            "description": "Read file",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {"Path": {"type": "string"}},
+                                "required": ["Path"],
+                            },
+                        }
+                    ]}],
+                }
+            }
+        }
+    }
+    cli_req = {**real_deepcopy(before_desktop), "model": "antigravity/gemini-4-neon"}
+    before_cli = real_deepcopy(cli_req)
+    dec_cli = tr.prepare_request(cli_req, agy_doc=cli_doc)
+    assert dec_cli.action == "forward"
+    assert cli_req == before_cli
+    assert counts == {"tr": 1, "cont": 0, "alg": 0, "agy": 0}
+
+
+def test_continuation_coalesced_writer_and_lru_meta_partitions(tmp_path: Path):
+    """ContinuationEngine uses the injected core writer and retains standalone sync persistence."""
+    from mpcore.cache import CoalescedWriter
+    from mpgateway_harness.continuation import _write_json_snapshot_atomic
+
+    # 1. CoalescedWriter injection via writer_factory
+    state_file = tmp_path / "cont-coalesced.json"
+    eng = ContinuationEngine(
+        state_path=state_file,
+        max_folded=2,
+        writer_factory=lambda p, snap: CoalescedWriter(
+            lambda _v, data: _write_json_snapshot_atomic(p, data),
+            snapshot=snap,
+        ),
+    )
+    assert eng.start() is True
+    eng.remember_meta("fanout", "f1", "multi_replace_file_content", {"TargetFile": "/a.py"})
+    eng.remember_meta("fanout", "f2", "multi_replace_file_content", {"TargetFile": "/b.py"})
+    eng.remember_meta("fanout", "f3", "multi_replace_file_content", {"TargetFile": "/c.py"})
+    eng.remember_meta("origins", "o1", "read_file", {"Path": "/a.py"})
+    eng.remember_meta("origins", "o2", "read_file", {"Path": "/b.py"})
+    eng.remember_meta("origins", "o3", "read_file", {"Path": "/c.py"})
+    assert eng.stop(timeout=3.0) is True
+
+    # Independent LRU partitions capped at max_folded=2 and scoped key reads work
+    assert set(eng.get_meta("fanout")) == {"f2", "f3"}
+    assert set(eng.get_meta("origins")) == {"o2", "o3"}
+    assert set(eng.get_meta("origins", ["o2", "missing"])) == {"o2"}
+    assert state_file.is_file()
+    assert (state_file.stat().st_mode & 0o777) == 0o600
+
+    reloaded = ContinuationEngine(state_path=state_file, max_folded=2)
+    assert reloaded.get_meta("fanout") == eng.get_meta("fanout")
+    assert reloaded.get_meta("origins") == eng.get_meta("origins")
+    assert not reloaded.start()
+    reloaded.remember_meta("origins", "o4", "read_file", {"Path": "/d.py"})
+    assert "o4" in ContinuationEngine(state_path=state_file).get_meta("origins")
+    assert reloaded.stop()
+
+
+def test_route_profiles_head_tail_clip_preserves_transcript_and_declines_small_windows():
+    """Row K: _compact_text_head_tail uses head_tail_clip, preserves wrapper/suffix, and strictly bounds output."""
+    from mpgateway_harness.route_profiles import _compact_text_head_tail
+
+    prefix = "HEADER CONTEXT\n"
+    inner = "START " + ("x" * 2000) + " END"
+    suffix = "\nSUFFIX RULES: output <block>no</block>"
+    full = f"{prefix}<transcript>{inner}</transcript>{suffix}"
+
+    # Normal transcript compaction keeps prefix, tags, head+tail, and suffix
+    out = _compact_text_head_tail(full, 600)
+    assert len(out) <= 600
+    assert out.startswith(prefix + "<transcript>START ")
+    assert out.endswith(suffix)
+    assert "</transcript>" in out
+
+    # Tight budget where prefix + suffix is large: falls back to preserving transcript tags & tail
+    tight = _compact_text_head_tail(full, 120)
+    assert len(tight) <= 120
+    assert "<transcript>" in tight and "</transcript>" in tight
+
+    # Ultra-small budget declines inner window cleanly and falls back to tail slice
+    tiny = _compact_text_head_tail(full, 20)
+    assert len(tiny) == 20 and tiny == full[-20:]
+    assert _compact_text_head_tail(full, 0) == ""

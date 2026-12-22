@@ -22,7 +22,7 @@ import re
 from typing import Any
 
 from mpcore.fs import read_plist_dict
-from .record import SyncOutcome, read_record, write_record_inplace
+from .record import SyncOutcome, load_revision, publish_record, read_record
 
 VERSION = "agy-features-v1"
 
@@ -680,99 +680,65 @@ def _render_extra_section_or_tool_text(name: str, raw: str) -> str:
     return raw
 
 
-def _extract_prompt_sections(data: bytes) -> tuple[dict[str, Any], dict[str, str]]:
-    """Extract Antigravity's native system prompt sections (guidelines, batch calling, comm style, subagents, skills)."""
-    found: dict[str, Any] = {}
-    failed: dict[str, str] = {}
+_CORE_PROMPT_SPECS: tuple[tuple[str, re.Pattern[bytes], str, int, Any], ...] = (
+    ("behavioral_guidelines", _BEHAVIORAL_GUIDELINES_RE, "Follow these behavioral guidelines at all times:", 0,
+     lambda raw: _render_go_prompt_template(raw, generic=False, autonomous=False)),
+    ("batch_function_calling", _BATCH_CALLING_RE, "You support batch function calling.", 0, None),
+    ("communication_style", _COMM_STYLE_RE, "LINT.IfChange(communication_style)", 1,
+     lambda raw: _render_go_prompt_template(raw, generic=False, autonomous=False, latex=False)),
+)
 
-    m_bg = _BEHAVIORAL_GUIDELINES_RE.search(data)
-    if m_bg is None:
-        failed["prompt:behavioral_guidelines"] = "anchor_absent_from_build"
-    else:
-        raw = m_bg.group(0).decode("utf-8", errors="replace")
-        rendered = _render_go_prompt_template(raw, generic=False, autonomous=False)
-        if "{{" in rendered or "}}" in rendered:
-            failed["prompt:behavioral_guidelines"] = "template_unrendered_braces"
-        else:
-            found["behavioral_guidelines"] = {
-                "anchor": "Follow these behavioral guidelines at all times:",
-                "occurrences": len(list(_BEHAVIORAL_GUIDELINES_RE.finditer(data))),
-                "sha256": _sha256_bytes(rendered.encode("utf-8")),
-                "text": rendered,
-            }
 
-    m_bc = _BATCH_CALLING_RE.search(data)
-    if m_bc is None:
-        failed["prompt:batch_function_calling"] = "anchor_absent_from_build"
-    else:
-        raw = m_bc.group(0).decode("utf-8", errors="replace").strip()
-        found["batch_function_calling"] = {
-            "anchor": "You support batch function calling.",
-            "occurrences": len(list(_BATCH_CALLING_RE.finditer(data))),
-            "sha256": _sha256_bytes(raw.encode("utf-8")),
-            "text": raw,
-        }
-
-    m_cs = _COMM_STYLE_RE.search(data)
-    if m_cs is None:
-        failed["prompt:communication_style"] = "anchor_absent_from_build"
-    else:
-        raw = m_cs.group(1).decode("utf-8", errors="replace")
-        rendered = _render_go_prompt_template(raw, generic=False, autonomous=False, latex=False)
-        if "{{" in rendered or "}}" in rendered:
-            failed["prompt:communication_style"] = "template_unrendered_braces"
-        else:
-            found["communication_style"] = {
-                "anchor": "LINT.IfChange(communication_style)",
-                "occurrences": len(list(_COMM_STYLE_RE.finditer(data))),
-                "sha256": _sha256_bytes(rendered.encode("utf-8")),
-                "text": rendered,
-            }
-
-    # Additional native sections (subagent prompts, messaging, skills).
-    # Only flagged as failed on full real binaries (> 5MB) so minimal unit fixtures stay backward-compatible.
-    is_real_binary = len(data) > 5_000_000
-    for name, (start_b, end_b, max_len) in _EXTRA_PROMPT_SECTION_SPECS.items():
+def _extract_span_specs(
+    data: bytes, specs: Mapping[str, tuple[bytes, bytes, int]], *, fail_prefix: str, include_occurrences: bool,
+) -> tuple[dict[str, Any], dict[str, str]]:
+    found, failed, is_real = {}, {}, len(data) > 5_000_000
+    for name, (start_b, end_b, max_len) in specs.items():
         raw = _extract_byte_span(data, start_b, end_b, max_len)
         if raw is None:
-            if is_real_binary:
-                failed[f"prompt:{name}"] = "anchor_absent_from_build"
+            if is_real:
+                failed[f"{fail_prefix}:{name}"] = "anchor_absent_from_build"
             continue
         rendered = _render_extra_section_or_tool_text(name, raw)
-        if "%" in rendered and re.search(r"%(?:\[\d+\])?[a-z]", rendered):
-            failed[f"prompt:{name}"] = "template_unrendered_fmt"
+        if re.search(r"%(?:\[\d+\])?[a-z]", rendered):
+            failed[f"{fail_prefix}:{name}"] = "template_unrendered_fmt"
             continue
-        found[name] = {
+        entry: dict[str, Any] = {
             "anchor": start_b.decode("utf-8", errors="replace"),
-            "occurrences": data.count(start_b),
             "sha256": _sha256_bytes(rendered.encode("utf-8")),
             "text": rendered,
         }
+        if include_occurrences:
+            entry["occurrences"] = data.count(start_b)
+        found[name] = entry
+    return found, failed
 
+
+def _extract_prompt_sections(data: bytes) -> tuple[dict[str, Any], dict[str, str]]:
+    """Extract Antigravity's native system prompt sections (guidelines, batch calling, comm style, subagents, skills)."""
+    found, failed = _extract_span_specs(data, _EXTRA_PROMPT_SECTION_SPECS, fail_prefix="prompt", include_occurrences=True)
+    for name, pattern, anchor, group, render in _CORE_PROMPT_SPECS:
+        matches = list(pattern.finditer(data))
+        if not matches:
+            failed[f"prompt:{name}"] = "anchor_absent_from_build"
+            continue
+        raw = matches[0].group(group).decode("utf-8", errors="replace")
+        rendered = render(raw) if render is not None else raw.strip()
+        if render is not None and ("{{" in rendered or "}}" in rendered):
+            failed[f"prompt:{name}"] = "template_unrendered_braces"
+            continue
+        found[name] = {
+            "anchor": anchor,
+            "occurrences": len(matches),
+            "sha256": _sha256_bytes(rendered.encode("utf-8")),
+            "text": rendered,
+        }
     return found, failed
 
 
 def _extract_tool_descriptions(data: bytes) -> tuple[dict[str, Any], dict[str, str]]:
     """Extract Antigravity's native verbatim tool descriptions directly from binary strings."""
-    found: dict[str, Any] = {}
-    failed: dict[str, str] = {}
-    is_real_binary = len(data) > 5_000_000
-    for name, (start_b, end_b, max_len) in _TOOL_DESCRIPTION_SPECS.items():
-        raw = _extract_byte_span(data, start_b, end_b, max_len)
-        if raw is None:
-            if is_real_binary:
-                failed[f"tool_desc:{name}"] = "anchor_absent_from_build"
-            continue
-        rendered = _render_extra_section_or_tool_text(name, raw)
-        if re.search(r"%(?:\[\d+\])?[a-z]", rendered):
-            failed[f"tool_desc:{name}"] = "template_unrendered_fmt"
-            continue
-        found[name] = {
-            "anchor": start_b.decode("utf-8", errors="replace"),
-            "sha256": _sha256_bytes(rendered.encode("utf-8")),
-            "text": rendered,
-        }
-    return found, failed
+    return _extract_span_specs(data, _TOOL_DESCRIPTION_SPECS, fail_prefix="tool_desc", include_occurrences=False)
 
 
 def _extract_auxiliary_prompts(data: bytes) -> tuple[dict[str, Any], dict[str, str]]:
@@ -968,6 +934,23 @@ def extract(
     }
 
 
+def _retain_missing_entries(
+    current: dict[str, Any],
+    previous_group: Any,
+    eligible_names: Any,
+    *,
+    prefix: str,
+    kept: list[str],
+) -> dict[str, Any]:
+    out = dict(current or {})
+    prev_map = previous_group if isinstance(previous_group, Mapping) else {}
+    for name in eligible_names:
+        if name not in out and isinstance(prev_map.get(name), dict):
+            out[name] = prev_map[name]
+            kept.append(f"{prefix}:{name}")
+    return out
+
+
 def extracted_block(
     report: dict[str, Any],
     *,
@@ -983,19 +966,15 @@ def extracted_block(
         identity = prev["identity"]
         kept.append("identity")
 
-    prompt_sections = dict(report.get("prompt_sections") or {})
-    prev_ps = prev.get("prompt_sections") or {}
-    for name in BUILTIN_FALLBACK_PROMPT_SECTIONS:
-        if name not in prompt_sections and isinstance(prev_ps.get(name), dict):
-            prompt_sections[name] = prev_ps[name]
-            kept.append(f"prompt:{name}")
-
-    auxiliary = dict(report.get("auxiliary_prompts") or {})
-    prev_aux = prev.get("auxiliary_prompts") or {}
-    for name, spec in AUXILIARY_PROMPT_RULES.items():
-        if name not in auxiliary and not spec.get("optional") and isinstance(prev_aux.get(name), dict):
-            auxiliary[name] = prev_aux[name]
-            kept.append(f"aux:{name}")
+    prompt_sections = _retain_missing_entries(
+        report.get("prompt_sections") or {}, prev.get("prompt_sections"),
+        BUILTIN_FALLBACK_PROMPT_SECTIONS, prefix="prompt", kept=kept,
+    )
+    required_aux = tuple(name for name, spec in AUXILIARY_PROMPT_RULES.items() if not spec.get("optional"))
+    auxiliary = _retain_missing_entries(
+        report.get("auxiliary_prompts") or {}, prev.get("auxiliary_prompts"),
+        required_aux, prefix="aux", kept=kept,
+    )
 
     tools = dict(report.get("tool_contracts") or {})
     prev_tools = prev.get("tool_contracts") or {}
@@ -1015,12 +994,10 @@ def extracted_block(
                 if added or removed:
                     getter_changes[name] = {"added": added, "removed": removed}
 
-    tool_descriptions = dict(report.get("tool_descriptions") or {})
-    prev_td = prev.get("tool_descriptions") or {}
-    for name in BUILTIN_FALLBACK_TOOL_DESCRIPTIONS:
-        if name not in tool_descriptions and isinstance(prev_td.get(name), dict):
-            tool_descriptions[name] = prev_td[name]
-            kept.append(f"tool_desc:{name}")
+    tool_descriptions = _retain_missing_entries(
+        report.get("tool_descriptions") or {}, prev.get("tool_descriptions"),
+        BUILTIN_FALLBACK_TOOL_DESCRIPTIONS, prefix="tool_desc", kept=kept,
+    )
 
     return {
         "at": at,
@@ -1068,19 +1045,16 @@ def sync(
     An empty extraction (no identity, no auxiliary prompts, and no verified tool contracts)
     when no last-good record exists fails without creating or clobbering ``path``.
     """
-    target = Path(path)
-    if target.exists():
-        try:
-            config = validate_definitions(read_record(target))
-        except (OSError, ValueError) as exc:
-            return SyncOutcome(
-                "failed",
-                False,
-                f"Antigravity definitions unreadable ({type(exc).__name__}); nothing changed",
-                exit_code=1,
-            )
-    else:
-        config = {"client": "antigravity", "_comment": DEFAULT_COMMENT, "extracted": {}}
+    prior, err = load_revision(
+        path,
+        validate_definitions,
+        label="Antigravity definitions",
+        default=lambda: {"client": "antigravity", "_comment": DEFAULT_COMMENT, "extracted": {}},
+    )
+    if err is not None:
+        return err
+    assert prior is not None
+    config = prior.doc
 
     effective_desktop = desktop_path if desktop_path is not None else binary
     try:
@@ -1163,16 +1137,9 @@ def sync(
             return SyncOutcome("failed", False, error, exit_code=1, details=details)
         return SyncOutcome("ok", True, warning, details=details)
 
-    if not check:
-        try:
-            write_record_inplace(target, {**config, "extracted": block}, validate_definitions)
-        except (OSError, ValueError) as exc:
-            return SyncOutcome(
-                "failed",
-                False,
-                f"write failed and was restored ({type(exc).__name__})",
-                exit_code=1,
-            )
+    write_err = publish_record(prior, {**config, "extracted": block}, validate_definitions, check=check)
+    if write_err is not None:
+        return write_err
 
     version = block["desktop"].get("version") or "unknown"
     cli_ver = block["cli"].get("version") if block["cli"].get("present") else None

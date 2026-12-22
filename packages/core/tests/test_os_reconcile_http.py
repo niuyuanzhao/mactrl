@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 import errno
-import json
 import os
 from pathlib import Path
 import plistlib
@@ -12,11 +11,10 @@ import sys
 import time
 from typing import Any
 
-from pydantic import BaseModel, ValidationError
+from pydantic import ValidationError
 import pytest
 
 from mpcore.http_guard import (
-    ConfigEndpointAdapter,
     EgressPolicy,
     IngressPolicy,
     check_fetch_metadata,
@@ -29,7 +27,6 @@ from mpcore.http_guard import (
 from mpcore.launchd import LaunchdAdapter, ServiceSpec, render_plist_bytes
 from mpcore.process import ManagedProcess, ProcessResult, executable_path, responsible_pid, run_argv
 from mpcore.reconcile import PlanAction, Reconciler, ResourceItem
-from mpcore.resource import ResourceSpec, ResourceStore
 from mpcore.tmux import TmuxClient, TmuxTarget
 
 
@@ -822,20 +819,10 @@ def test_tmux_client_argv_socket_client_target_and_session_colon() -> None:
     )
     client = TmuxClient(target, runner=fake_runner, tmux_bin="/opt/homebrew/bin/tmux")
 
-    client.list_windows(fmt="#{window_id}")
-    client.list_panes(fmt="#{pane_id}")
-    client.set_option("@role", "main", scope="session")
-    client.get_option("@role", scope="session")
-    client.set_option("@pane_tag", "end;", scope="pane")
     client.send_keys("echo hi;", literal=True)
     client.display_message("#{client_width}:#{pane_id}")
 
     assert recorded == [
-        ["/opt/homebrew/bin/tmux", "-L", "work-sock", "list-windows", "-t", "proj.1:", "-F", "#{window_id}"],
-        ["/opt/homebrew/bin/tmux", "-L", "work-sock", "list-panes", "-t", "@2", "-F", "#{pane_id}"],
-        ["/opt/homebrew/bin/tmux", "-L", "work-sock", "set-option", "-t", "proj.1:", "@role", "main"],
-        ["/opt/homebrew/bin/tmux", "-L", "work-sock", "show-option", "-v", "-t", "proj.1:", "@role"],
-        ["/opt/homebrew/bin/tmux", "-L", "work-sock", "set-option", "-p", "-t", "%9", "@pane_tag", "end\\;"],
         ["/opt/homebrew/bin/tmux", "-L", "work-sock", "send-keys", "-t", "%9", "-l", "--", "echo hi\\;"],
         [
             "/opt/homebrew/bin/tmux",
@@ -859,21 +846,15 @@ def test_tmux_client_argv_socket_client_target_and_session_colon() -> None:
         runner=lambda argv: (composed_calls.append(list(argv)), _ok_result(argv))[1],
         tmux_bin="/opt/homebrew/bin/tmux",
     )
-    composed_client.set_option("@cleared", "", scope="pane")
-    composed_client.list_panes()
+    composed_client.send_keys("Enter")
     assert composed_calls == [
-        ["/opt/homebrew/bin/tmux", "-L", "work-sock", "set-option", "-p", "-t", "proj:2.1", "@cleared", ""],
-        ["/opt/homebrew/bin/tmux", "-L", "work-sock", "list-panes", "-t", "proj:2"],
+        ["/opt/homebrew/bin/tmux", "-L", "work-sock", "send-keys", "-t", "proj:2.1", "--", "Enter"],
     ]
 
 
-def test_tmux_client_requires_scope_fields() -> None:
+def test_tmux_send_keys_requires_pane() -> None:
     client = TmuxClient(TmuxTarget(socket="isolated"), runner=_ok_result)
-    with pytest.raises(ValueError):
-        client.set_option("@opt", "1", scope="session")
-    with pytest.raises(ValueError):
-        client.set_option("@opt", "1", scope="window")
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="requires TmuxTarget.pane"):
         client.send_keys("Enter")
 
 
@@ -1131,53 +1112,6 @@ def test_error_envelope_shape() -> None:
     }
 
 
-class _SampleConfig(BaseModel):
-    port: int
-    mode: str = "safe"
-
-
-def test_config_endpoint_adapter_get_degraded_live_and_post_cas_conflict(tmp_path: Path) -> None:
-    cfg_path = tmp_path / "settings.json"
-    cfg_path.write_text(json.dumps({"port": 8850, "mode": "safe"}), encoding="utf-8")
-    store = ResourceStore(ResourceSpec(path=cfg_path, codec="json", schema=_SampleConfig))
-    endpoint = ConfigEndpointAdapter(store)
-
-    def broken_probe() -> dict[str, Any]:
-        raise RuntimeError("daemon unreachable")
-
-    status_get, body_get = endpoint.handle_get(live_probe=broken_probe)
-    assert status_get == 200
-    assert body_get["value"] == {"port": 8850, "mode": "safe"}
-    assert body_get["live"]["status"] == "degraded"
-    assert "daemon unreachable" in body_get["live"]["error"]
-    rev1 = body_get["rev"]
-
-    status_ok, body_ok = endpoint.handle_post({"expected_rev": rev1, "value": {"port": 8851, "mode": "fast"}})
-    assert status_ok == 200
-    assert body_ok["value"] == {"port": 8851, "mode": "fast"}
-    assert body_ok["rev"] != rev1
-
-    # Negative control: omitting expected_rev (or passing null/non-string) returns 400 with no overwrite.
-    status_missing_rev, body_missing_rev = endpoint.handle_post({"value": {"port": 7777, "mode": "silent"}})
-    assert status_missing_rev == 400
-    assert body_missing_rev["error"]["code"] == "missing_expected_rev"
-    assert store.read().value == _SampleConfig(port=8851, mode="fast")
-
-    status_null_rev, body_null_rev = endpoint.handle_post(
-        {"expected_rev": None, "value": {"port": 7777, "mode": "silent"}}
-    )
-    assert status_null_rev == 400
-    assert body_null_rev["error"]["code"] == "invalid_expected_rev"
-    assert store.read().value == _SampleConfig(port=8851, mode="fast")
-
-    # Negative control: stale expected_rev must map to 409 and preserve committed state.
-    status_stale, body_stale = endpoint.handle_post({"expected_rev": rev1, "value": {"port": 9999, "mode": "stale"}})
-    assert status_stale == 409
-    assert body_stale["error"]["code"] == "cas_conflict"
-    assert body_stale["error"]["details"]["current_rev"] == body_ok["rev"]
-    assert store.read().value == _SampleConfig(port=8851, mode="fast")
-
-
 def test_resolve_egress_url_and_create_pinned_transport_prevents_dns_rebinding() -> None:
     import httpcore
     import httpx
@@ -1271,35 +1205,3 @@ def test_resolve_egress_url_and_create_pinned_transport_prevents_dns_rebinding()
         httpd.server_close()
         thread.join(timeout=2)
     assert seen_hosts == [f"pinned.example.test:{port}"]
-
-
-def test_config_endpoint_adapter_validation_and_optional_create(tmp_path: Path) -> None:
-    cfg_path = tmp_path / "settings.json"
-    cfg_path.write_text(json.dumps({"port": 8851, "mode": "fast"}), encoding="utf-8")
-    store = ResourceStore(ResourceSpec(path=cfg_path, codec="json", schema=_SampleConfig))
-    endpoint = ConfigEndpointAdapter(store)
-    body_ok = store.read()
-    secret_canary = "CANARY_TOKEN_DO_NOT_ECHO_987654"
-    status_bad, body_bad = endpoint.handle_post({"expected_rev": body_ok.rev, "value": {"port": secret_canary}})
-    assert status_bad == 400
-    assert body_bad["error"]["code"] == "validation_error"
-    assert secret_canary not in json.dumps(body_bad)
-    assert body_bad["error"]["details"][0]["loc"] == ["port"]
-    assert "input" not in body_bad["error"]["details"][0]
-    assert store.read().value == _SampleConfig(port=8851, mode="fast")
-
-    # Empty string expected_rev acts as create-new precondition on optional missing store.
-    new_cfg_path = tmp_path / "new_settings.json"
-    new_store = ResourceStore(ResourceSpec(path=new_cfg_path, codec="json", schema=_SampleConfig, optional=True))
-    new_endpoint = ConfigEndpointAdapter(new_store)
-    status_create, body_create = new_endpoint.handle_post({"expected_rev": "", "value": {"port": 8852, "mode": "safe"}})
-    assert status_create == 200
-    assert body_create["value"] == {"port": 8852, "mode": "safe"}
-
-    # Trusted internal caller opt-in allow_unconditional=True succeeds when expected_rev is omitted.
-    status_uncond, body_uncond = endpoint.handle_post(
-        {"value": {"port": 8853, "mode": "safe"}},
-        allow_unconditional=True,
-    )
-    assert status_uncond == 200
-    assert body_uncond["value"] == {"port": 8853, "mode": "safe"}

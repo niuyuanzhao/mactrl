@@ -167,11 +167,4 @@ export class KeyedWriteQueue {
       }
     }
   }
-
-  pendingCount(key) {
-    if (arguments.length > 0) return this.#lanes.get(key)?.pending ?? 0;
-    let total = 0;
-    for (const lane of this.#lanes.values()) total += lane.pending;
-    return total;
-  }
 }

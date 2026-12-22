@@ -5,9 +5,11 @@ import { computeRoutes, explainRoutes, explainAssetUrl, resultDetail } from './w
 import { createComposer } from './composer.js';
 import { createContextPicker } from './context-picker.js';
 import { createTranscriptRenderer } from './transcript.js';
+import { mountSessionDock, mountTurnSurface, projectSessionPage } from './surface.js';
 import { renderComputePod, renderMath } from './compute-pods.js';
 import { compileSafeMathFn } from './graph-canvas.js';
 import { resolveStaticAssetUrl } from '../shared/render.js';
+import { reconcileKeyed } from '../shared/ui.js';
 
 const C = T.compute;
 const asArray = (x) => Array.isArray(x) ? x : [];
@@ -336,36 +338,20 @@ export function mountComputePane({ api, controller, kit, md, notify, copy, onIma
   const cells = kit.el('div', 'cp-cells');
   const earlier = button('↑ 更早的计算', 'earlier', () => void controller.loadOlder());
   const empty = kit.el('p', 'cp-empty', C.empty);
-  const dock = role(kit.el('div', 'ex-status-dock cp-status-dock'), 'status-dock');
-  dock.hidden = true;
-  dock.setAttribute('role', 'status');
-  const dockBar = kit.el('div', 'ex-status-bar');
-  const phase = kit.el('span', 'ex-status-phase');
-  const detail = kit.el('span', 'ex-status-detail');
-  const elapsed = kit.el('span', 'ex-status-meta');
-  const stop = button(T.stop, 'stop', () => void controller.interrupt(), T.stopTurnTitle);
-  dockBar.append(kit.el('span', 'ex-pulse'), phase, detail, elapsed, stop);
-  dock.appendChild(dockBar);
-  const warning = kit.el('div', 'ex-ctx-warn is-alert');
-  const warningText = kit.el('span', 'ex-ctx-warn-text');
-  warning.append(warningText, button('×', 'dismiss-warning', () => controller.dismissContextWarning(), T.dismissWarning));
+  const sessionDock = mountSessionDock({
+    kit,
+    layout: 'compute',
+    commands: {
+      interrupt: () => controller.interrupt(),
+      dismissWarning: () => controller.dismissContextWarning(),
+    },
+  });
+  const { dock, warnBar: warning } = sessionDock;
   const composerDock = kit.el('section', 'cp-composer');
   const strip = role(kit.el('div', 'cp-math-hint'), 'instant-strip');
   const inspectText = kit.el('span', 'cp-instant-text');
   strip.append(inspectText);
   const picker = createContextPicker({ api, controller, kit });
-  // Reuse Explain's exact composer frame (.ex-comp-wrap > .ex-comp > .ex-comp-bar) for visual unity.
-  const composer = createComposer({ controller, kit, picker, window: win });
-  const existingInput = composer.textarea.parentNode;
-  composer.routePill.setAttribute('data-action', 'compute-route-menu');
-  const attachBtn = composer.bar.querySelector('[data-action="attach"]');
-  attachBtn.setAttribute('data-action', 'compute-attach');
-  attachBtn.replaceChildren(kit.icon(explainerIcons.paperclip));
-  composer.bar.querySelector('[data-action="context-picker"]').setAttribute('data-action', 'compute-context-picker');
-  composer.peerToggle.remove();
-  composer.bar.querySelector('.ex-ctx-meter').remove();
-  composer.bar.querySelector('[data-action="compact"]').remove();
-  composer.sendBtn.remove();
 
   const mathRow = kit.el('div', 'cp-math-row');
   const fieldSlot = kit.el('div', 'cp-field-slot');
@@ -387,14 +373,44 @@ export function mountComputePane({ api, controller, kit, md, notify, copy, onIma
   prose.rows = 2;
   prose.placeholder = C.promptPlaceholder;
   prose.setAttribute('aria-label', C.promptLabel);
-  existingInput.replaceChildren(mixedPreview, prose);
-
   const mathToggle = button(C.mathToggle, 'math-toggle', () => setMathDock(mathDock.hidden, { withKeypad: true }), C.mathToggleTitle, 'ctl-sm');
   mathToggle.addEventListener('mousedown', (event) => event.preventDefault());
-  const send = button(C.send, 'send', () => void submit(), T.sendTitle, 'ctl-sm ex-send-btn');
-  send.setAttribute('aria-label', T.send);
-  composer.bar.insertBefore(mathToggle, composer.bar.querySelector('.grow'));
-  composer.bar.appendChild(send);
+  // Reuse Explain's composer frame through its explicit input/controls adapter (no DOM surgery).
+  const composer = createComposer({
+    controller, kit, picker, window: win,
+    input: { textarea: prose, nodes: [mixedPreview, prose] },
+    controls: {
+      routeAction: 'compute-route-menu',
+      attachAction: 'compute-attach',
+      attachIcon: explainerIcons.paperclip,
+      pickerAction: 'compute-context-picker',
+      showPeer: false, showMeter: false, showCompact: false,
+      extraBeforeGrow: [mathToggle],
+      sendAction: 'compute-send',
+      sendLabel: C.send,
+    },
+    prepareDraft(state) {
+      const draft = visibleInput();
+      const question = editingSpan && draft.tex
+        ? insertMathIntoDraft(prose.value, prose.value.length, prose.value.length, draft.tex, { editSpan: editingSpan }).value.trim()
+        : composeComputeMessage(draft.tex, draft.prose);
+      if (!question && !state.pending) { notify?.(C.inputRequired, 'alert'); return null; }
+      const compactOnly = draft.prose === '/compact';
+      const priorContext = compactOnly || !unseenQuick.length ? '' : unseenQuick.slice(-4).join('\n');
+      return { question, compactOnly, priorContext };
+    },
+    onAccepted({ compactOnly }) {
+      if (compactOnly) { controller.setDraft(''); return; }
+      unseenQuick.length = 0;
+      editingSpan = null;
+      syncInsertLabel();
+      field.value = '';
+      prose.value = '';
+      paintMixedPreview();
+      setMathDock(false);
+      updatePreview();
+    },
+  });
 
   const keypad = role(kit.el('div', 'cp-keypad'), 'keypad');
   const keyTabs = kit.el('div', 'cp-key-tabs');
@@ -426,8 +442,18 @@ export function mountComputePane({ api, controller, kit, md, notify, copy, onIma
   element.append(tape, dock, warning, composerDock);
 
   let disposed = false, previewTimer, drawerTimer, lastDraft = '', lastMath = '', localSeq = 0, lastNotice = 0;
-  let watchFrame = null, live = null, drawerTab = 'library', editingSpan = null;
+  let watchFrame = null, liveBox = null, liveHostRow = null, drawerTab = 'library', editingSpan = null, cellCollection = null;
   const local = [], unseenQuick = [], rows = new Map(), requests = new Map();
+  let lastByKey = new Map();
+  const liveSurface = mountTurnSurface({
+    normalize: false,
+    renderBlock: (block, { registerCleanup }) => {
+      const part = kit.el('div', 'cp-live-block');
+      renderCleanups = { push: registerCleanup };
+      try { part.append(...transcript.renderBlock(block, '')); } finally { renderCleanups = null; }
+      return [part];
+    },
+  });
   const mathText = () => String(field.value ?? '').trim();
   const activeFormula = () => mathText() || extractPureFormula(prose.value);
   const podOptions = { kit, md, window: win, copy, onImage, onReverify: reverify,
@@ -680,37 +706,7 @@ export function mountComputePane({ api, controller, kit, md, notify, copy, onIma
     prose.focus?.();
   }
   const visibleInput = () => ({ tex: mathText(), prose: String(prose.value ?? '').trim() });
-  async function submit() {
-    const state = controller.state;
-    if (state.submitting || state.activeJob || state.peerSaving || state.runtime?.busy) return;
-    const draft = visibleInput();
-    let question;
-    if (editingSpan && draft.tex) {
-      question = insertMathIntoDraft(prose.value, prose.value.length, prose.value.length, draft.tex, { editSpan: editingSpan }).value.trim();
-    } else {
-      question = composeComputeMessage(draft.tex, draft.prose);
-    }
-    if (!question && !state.pending) { notify?.(C.inputRequired, 'alert'); return; }
-    composer.closeMenus();
-    const compactOnly = draft.prose === '/compact';
-    const priorContext = compactOnly || !unseenQuick.length ? '' : unseenQuick.slice(-4).join('\n');
-    // Keep the formula until the controller has accepted the draft. New typing must survive failure recovery.
-    const sending = controller.submitAsk(question, { compactOnly, priorContext });
-    if (controller.state.submitting) {
-      if (compactOnly) controller.setDraft('');
-      else {
-        unseenQuick.length = 0;
-        editingSpan = null;
-        syncInsertLabel();
-        field.value = '';
-        prose.value = '';
-        paintMixedPreview();
-        setMathDock(false);
-        updatePreview();
-      }
-    }
-    await sending;
-  }
+  const submit = () => composer.submit();
   function inputLatex(input, result) {
     if (typeof input === 'string' && input.trim()) return input.trim();
     if (input?.lhs && input?.rhs && ['=', '==', '<', '<=', '>', '>='].includes(input.relation ?? '==')) {
@@ -721,7 +717,7 @@ export function mountComputePane({ api, controller, kit, md, notify, copy, onIma
   function requestLean(context) {
     const draft = visibleInput(), state = controller.state;
     const formula = inputLatex(context.input, context.result);
-    if (state.submitting || state.activeJob || state.runtime?.busy || state.peerSaving) {
+    if (composer.sendBlocked(state)) {
       notify?.(C.finishTurnFirst, 'alert');
       return;
     }
@@ -769,25 +765,6 @@ export function mountComputePane({ api, controller, kit, md, notify, copy, onIma
     paintTape(controller.state);
   }
 
-  function turnCells(state) {
-    const byKey = new Map(), byEvent = new Map(), sequence = [];
-    for (const ev of state.events) {
-      if (!ev) continue;
-      const key = ev.turn_id || byEvent.get(ev.reply_to_event_id) || ev.id;
-      if (!key) continue;
-      if (!byKey.has(key)) {
-        const item = { key, ts: Number(ev.ts) || 0 };
-        byKey.set(key, item);
-        sequence.push(item);
-      }
-      if (ev.id) byEvent.set(ev.id, key);
-      const item = byKey.get(key);
-      if (ev.role === 'user') { item.user = ev; item.ts = Number(ev.ts) || item.ts; }
-      else if (ev.role === 'assistant' || ev.role === 'system_error') item.answer = ev;
-      else item.note = ev;
-    }
-    return { byKey, sequence };
-  }
   function cellPair(key) {
     const pair = kit.el('div', 'cp-pair');
     pair.setAttribute('data-compute-cell', key);
@@ -842,19 +819,13 @@ export function mountComputePane({ api, controller, kit, md, notify, copy, onIma
       footer.append(prev, kit.el('span', '', `${version} / ${answer.attempts_count}`), next);
     }
     if (answer.context_excludable) {
-      footer.appendChild(button(answer.context_excluded ? T.contextRestore : T.contextExclude, 'turn-context', async () => {
-        const res = await api.postJson(explainRoutes.eventContext, { eid: controller.state.eid, event_id: answer.id, excluded: !answer.context_excluded });
-        if (res.ok && res.data) controller.applyContextUpdate(res.data);
-        else notify?.(err(res, T.contextUpdateFailed), 'alert');
-      }));
+      footer.appendChild(button(answer.context_excluded ? T.contextRestore : T.contextExclude, 'turn-context',
+        () => void controller.setContextExcluded(answer.id, !answer.context_excluded)));
     }
     if (answer.status === 'failed' || answer.failed_turn_id) {
       const fold = kit.el('details', 'cp-delete-check');
-      fold.append(kit.el('summary', '', T.delete), button(T.confirm, 'turn-delete', async () => {
-        const res = await api.postJson(explainRoutes.eventDelete, { eid: controller.state.eid, event_id: answer.id });
-        if (res.ok && res.data) controller.applyRemovedEvents(res.data);
-        else notify?.(err(res, T.deleteFailed), 'alert');
-      }, T.deleteFailedConfirm));
+      fold.append(kit.el('summary', '', T.delete), button(T.confirm, 'turn-delete',
+        () => void controller.deleteFailedTurn(answer.id), T.deleteFailedConfirm));
       footer.appendChild(fold);
     }
     return footer;
@@ -890,93 +861,65 @@ export function mountComputePane({ api, controller, kit, md, notify, copy, onIma
     } finally { renderCleanups = null; }
     row.output.hidden = !row.outBody.children.length;
   }
-  function paintLive(blocks, turnId, row) {
-    if (!live || live.key !== turnId || live.row !== row || blocks.length < live.entries.length) {
-      if (live) {
-        clean(live.entries.flatMap((entry) => entry.cleanups));
-        live.box.remove();
-        live.row.output.hidden = !live.row.outBody.children.length;
-      }
-      live = null;
+  function paintLive(blocks, turnId, row, eid) {
+    if (!row || !blocks.length) {
+      liveSurface.clear();
+      liveBox?.remove(); liveBox = null;
+      if (liveHostRow) { liveHostRow.output.hidden = !liveHostRow.outBody.children.length; liveHostRow = null; }
+      return;
     }
-    if (!row || !blocks.length) return;
-    if (!live) {
-      const box = kit.el('div', 'cp-live');
-      row.outBody.appendChild(box);
-      live = { key: turnId, row, box, entries: [] };
-    } else if (!live.box.parentNode) row.outBody.appendChild(live.box);
-    row.output.hidden = false;
-    for (let i = 0; i < blocks.length; i++) {
-      const fingerprint = JSON.stringify(blocks[i]);
-      const previous = live.entries[i];
-      if (previous?.fingerprint === fingerprint) continue;
-      const part = kit.el('div', 'cp-live-block'), cleanups = [];
-      renderCleanups = cleanups;
-      try { part.append(...transcript.renderBlock(blocks[i], '')); } finally { renderCleanups = null; }
-      if (previous) {
-        clean(previous.cleanups);
-        live.box.insertBefore(part, previous.part);
-        previous.part.remove();
-      } else live.box.appendChild(part);
-      live.entries[i] = { fingerprint, cleanups, part };
+    if (liveHostRow && liveHostRow !== row) {
+      liveSurface.clear(); liveBox?.remove(); liveBox = null;
+      liveHostRow.output.hidden = !liveHostRow.outBody.children.length;
     }
+    if (!liveBox) { liveBox = kit.el('div', 'cp-live'); row.outBody.appendChild(liveBox); }
+    else if (!liveBox.parentNode) row.outBody.appendChild(liveBox);
+    liveHostRow = row; row.output.hidden = false;
+    liveSurface.renderLive({ host: liveBox, eid, turnId, blocks });
+  }
+  function paintLiveOnly(state) {
+    const oldHeight = tape.scrollHeight || 0, oldTop = tape.scrollTop || 0;
+    const stick = oldHeight - oldTop - (tape.clientHeight || 0) < 80;
+    const blocks = asArray(state.liveBlocks);
+    const liveKey = state.liveTurnId || state.runtime?.active_turn_id || [...rows.keys()].at(-1) || 'live';
+    const existing = rows.get(liveKey);
+    if (blocks.length && !existing) { paintTape(state); return; }
+    const liveRow = blocks.length && !lastByKey.get(liveKey)?.answer ? existing : null;
+    paintLive(liveRow ? blocks : [], liveKey, liveRow, state.eid);
+    if (stick) tape.scrollTop = tape.scrollHeight;
   }
   function paintTape(state, change = {}) {
     const oldHeight = tape.scrollHeight || 0, oldTop = tape.scrollTop || 0;
     const stick = change.stick === true || change.stick === 'bottom' || oldHeight - oldTop - (tape.clientHeight || 0) < 80;
-    const { byKey, sequence } = turnCells(state);
+    const { byKey, sequence } = projectSessionPage(state.events);
+    lastByKey = byKey;
     const blocks = asArray(state.liveBlocks);
     const liveKey = state.liveTurnId || state.runtime?.active_turn_id || sequence.at(-1)?.key || 'live';
     if (blocks.length && !byKey.has(liveKey)) sequence.push({ key: liveKey, ts: Date.now() / 1000 });
     const all = [...sequence, ...local].sort((a, b) => a.ts - b.ts);
-    const keys = new Set(all.map((item) => item.key));
-    for (const [key, row] of rows) if (!keys.has(key)) {
-      clean(row.cleanups);
-      row.pair.remove();
-      rows.delete(key);
-    }
     const busy = Boolean(state.activeJob || state.runtime?.busy || state.submitting);
     const olderTurns = Math.floor((state.offset || 0) / 2);
-    let nextNode = cells.firstChild;
-    all.forEach((item, i) => {
-      const row = rows.get(item.key) || cellPair(item.key);
-      rows.set(item.key, row);
-      const number = olderTurns + i + 1;
-      row.inIndex.textContent = `In[${number}]`;
-      row.outIndex.textContent = `Out[${number}]`;
-      const input = JSON.stringify(item.user || [item.tex, item.prose]);
-      if (row.inputKey !== input) { row.inputKey = input; paintInput(item, row); }
-      const output = item.tool ? item.output : JSON.stringify([item.answer, item.note]);
-      if (row.outputKey !== output) { row.outputKey = output; paintOutput(item, row, busy); }
-      if (row.busy !== busy) {
-        row.busy = busy;
-        for (const control of row.outBody.querySelectorAll('[data-cp-turn-control]')) {
-          control.disabled = busy || control.hasAttribute('data-cp-turn-boundary');
+    cellCollection = reconcileKeyed(cells, all.map((item, i) => ({ id: item.key, item, number: olderTurns + i + 1 })), {
+      create: ({ id }) => { const row = cellPair(id); rows.set(id, row); return row.pair; },
+      patch(_node, { id, item, number }) {
+        const row = rows.get(id);
+        row.inIndex.textContent = `In[${number}]`; row.outIndex.textContent = `Out[${number}]`;
+        const input = JSON.stringify(item.user || [item.tex, item.prose]);
+        if (row.inputKey !== input) { row.inputKey = input; paintInput(item, row); }
+        const output = item.tool ? item.output : JSON.stringify([item.answer, item.note]);
+        if (row.outputKey !== output) { row.outputKey = output; paintOutput(item, row, busy); }
+        if (row.busy !== busy) {
+          row.busy = busy;
+          for (const ctl of row.outBody.querySelectorAll('[data-cp-turn-control]')) ctl.disabled = busy || ctl.hasAttribute('data-cp-turn-boundary');
         }
-      }
-      if (row.pair !== nextNode) cells.insertBefore(row.pair, nextNode ?? null);
-      nextNode = row.pair.nextSibling;
+      },
+      remove: (_node, { id }) => { const row = rows.get(id); if (row) clean(row.cleanups); rows.delete(id); },
     });
     const liveRow = blocks.length && !byKey.get(liveKey)?.answer ? rows.get(liveKey) : null;
-    paintLive(liveRow ? blocks : [], liveKey, liveRow);
-    earlier.hidden = !state.hasMoreBefore;
-    empty.hidden = all.length > 0;
+    paintLive(liveRow ? blocks : [], liveKey, liveRow, state.eid);
+    earlier.hidden = !state.hasMoreBefore; empty.hidden = all.length > 0;
     if (change.prepend) tape.scrollTop = oldTop + (tape.scrollHeight || 0) - oldHeight;
     else if (stick) tape.scrollTop = tape.scrollHeight;
-  }
-  function paintRuntime(state) {
-    const rt = state.runtime || {}, job = state.activeJob;
-    const busy = Boolean(rt.busy || job || state.submitting);
-    dock.hidden = !busy;
-    dock.classList.toggle('busy', busy);
-    const activity = asArray(rt.activities).findLast((x) => x?.status === 'running') || asArray(state.workers).at(-1);
-    phase.textContent = rt.phase_label || (job?.stage ? T.jobStage(job.stage) : T.thinking);
-    detail.textContent = activity ? [activity.label, activity.detail].filter(Boolean).join(' · ') : rt.phase_detail || '';
-    elapsed.textContent = rt.elapsed_s != null ? `${rt.elapsed_s}s` : '';
-    stop.disabled = state.submitting || (Boolean(job) && (!job.cancellable || state.cancelling.includes(job.job_id)));
-    send.disabled = busy || state.peerSaving;
-    warning.hidden = !state.contextWarning;
-    warningText.textContent = state.contextWarning || '';
   }
   function render(state) {
     if (disposed) return;
@@ -993,13 +936,15 @@ export function mountComputePane({ api, controller, kit, md, notify, copy, onIma
       lastNotice = state.notice.seq;
       notify?.(state.notice.text, state.notice.tone);
     }
-    if (!['live', 'workers', 'watch'].includes(kind)) composer.render(state);
-    paintRuntime(state);
+    composer.render(state);
+    sessionDock.render(state);
     if (kind === 'live' && typeof win?.requestAnimationFrame === 'function') {
       if (watchFrame === null) watchFrame = win.requestAnimationFrame(() => {
         watchFrame = null;
-        if (!disposed) paintTape(controller.state);
+        if (!disposed) paintLiveOnly(controller.state);
       });
+    } else if (kind === 'live') {
+      paintLiveOnly(state);
     } else if (!['config', 'notice', 'warning', 'watch', 'workers'].includes(kind)) paintTape(state, state.change);
   }
 
@@ -1171,8 +1116,8 @@ export function mountComputePane({ api, controller, kit, md, notify, copy, onIma
       for (const request of requests.values()) request.abort();
       requests.clear();
       clean(drawerCleanups);
-      for (const row of rows.values()) clean(row.cleanups);
-      if (live) clean(live.entries.flatMap((entry) => entry.cleanups));
+      cellCollection?.dispose();
+      liveSurface.clear();
       element.remove();
     },
   };

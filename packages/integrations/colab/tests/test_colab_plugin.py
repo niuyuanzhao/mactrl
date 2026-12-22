@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 from mpcolab import account_cli, commands, manifest, mcp_server, phases
 from mpcore.launchd import ServiceSpec
+from mpcore.plugin_manifest import load_service_profile_yaml
 from mpcore.process import ProcessResult
 
 _FAKE_CLAUDE_MCP = """#!{python}
@@ -283,7 +284,7 @@ def test_colab_keepalive_expands_templates_and_retires_legacy_before_bootstrap(t
         encoding="utf-8",
     )
 
-    loaded = phases.load_profile_from_yaml(profile_yaml)
+    loaded = load_service_profile_yaml(profile_yaml)
     assert loaded is not None
     spec = loaded.services[0]
     assert spec.plist_dir == str(agents)
@@ -388,7 +389,7 @@ def test_colab_default_keepalive_profile_and_deferred_legacy_guard(tmp_path: Pat
 def test_p0_02_colab_keepalive_resolves_from_slim_v2_workstation_profile(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """P0-02: load_profile_from_yaml + _resolve_keepalive_spec finds org.macos-platform.colab-keepalive in slim v2 profile."""
+    """P0-02: load_service_profile_yaml + _resolve_keepalive_spec finds org.macos-platform.colab-keepalive in slim v2 profile."""
     import yaml
 
     fake_home = tmp_path / "home"
@@ -408,7 +409,7 @@ def test_p0_02_colab_keepalive_resolves_from_slim_v2_workstation_profile(
         }),
         encoding="utf-8",
     )
-    loaded = phases.load_profile_from_yaml(profile_path)
+    loaded = load_service_profile_yaml(profile_path)
     assert loaded is not None
     spec = phases._resolve_keepalive_spec(loaded)
     assert spec is not None

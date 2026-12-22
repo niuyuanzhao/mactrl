@@ -2,16 +2,16 @@
 // Zero external dependencies, zero innerHTML writes; mutations stay inside draft until preview/save.
 
 import {
-  BOTH_PANES,
   DEFAULT_UI_PREFS,
   MAIN_PANES,
   PANE_META,
-  POP_PANES,
   cloneUiPrefs,
   describeLayoutNotes,
   normalizeUiPrefs,
   reorderItem,
 } from '../shared/layout-prefs.js';
+import { mountReorder } from '../shared/pointer-ui.js';
+import { reconcileKeyed } from '../shared/ui.js';
 
 const DEFAULT_WIDTHS = Object.freeze({
   files: 224,
@@ -24,8 +24,6 @@ const POP_LABELS = Object.freeze({
   files: '文件栏',
   preview: '预览栏',
 });
-
-const INTERACTIVE_TAGS = new Set(['BUTTON', 'INPUT', 'LABEL', 'SELECT', 'TEXTAREA', 'A']);
 
 function makeEl(doc, tag, className, text) {
   const el = doc.createElement(tag);
@@ -50,15 +48,6 @@ function clearChildren(node) {
     return;
   }
   while (node.firstChild) node.removeChild(node.firstChild);
-}
-
-function isInteractiveTarget(target, boundary) {
-  let cur = target;
-  while (cur && cur !== boundary) {
-    if (INTERACTIVE_TAGS.has(cur.tagName)) return true;
-    cur = cur.parentNode;
-  }
-  return false;
 }
 
 function buildWireframe(doc, paneId, extra = null) {
@@ -113,7 +102,6 @@ function buildWireframe(doc, paneId, extra = null) {
 export function createLayoutStudio(options = {}) {
   const {
     document: doc,
-    window: win,
     getSaved,
     getWidths,
     onPreviewApply,
@@ -129,7 +117,7 @@ export function createLayoutStudio(options = {}) {
   let disposed = false;
   let modalOpen = false;
   let previewing = false;
-  let saving = false;
+  let saving = null;
   let saved = {
     prefs: cloneUiPrefs(DEFAULT_UI_PREFS),
     rev: 0,
@@ -138,10 +126,10 @@ export function createLayoutStudio(options = {}) {
   let draft = cloneUiPrefs(DEFAULT_UI_PREFS);
   let statusText = '';
   let statusError = false;
-  let dragState = null;
+  let dragging = null;
+  const stageCards = new WeakMap();
 
   const cleanups = [];
-  const handledPointerEvents = new WeakSet();
 
   function listen(target, type, fn, opts) {
     if (!target?.addEventListener) return () => {};
@@ -172,25 +160,6 @@ export function createLayoutStudio(options = {}) {
       }
     }
     return out;
-  }
-
-  function getGroupOrder(group) {
-    if (group === 'main') return draft.layout.main_order;
-    if (group === 'pop') return draft.layout.pop_order;
-    if (group === 'both') return draft.layout.both_order;
-    if (group === 'mobile') {
-      return Array.isArray(draft.layout.mobile_tab_order)
-        ? draft.layout.mobile_tab_order
-        : draft.layout.main_order.slice();
-    }
-    return [];
-  }
-
-  function setGroupOrder(group, nextOrder) {
-    if (group === 'main') draft.layout.main_order = nextOrder;
-    else if (group === 'pop') draft.layout.pop_order = nextOrder;
-    else if (group === 'both') draft.layout.both_order = nextOrder;
-    else if (group === 'mobile') draft.layout.mobile_tab_order = nextOrder;
   }
 
   function setStatus(text = '', isError = false) {
@@ -400,262 +369,118 @@ export function createLayoutStudio(options = {}) {
   doc.body.appendChild(modal);
   doc.body.appendChild(previewBar);
 
-  const stageByGroup = {
-    main: mainStage,
-    pop: popStage,
-    both: bothStage,
-    mobile: mobileStage,
-  };
+  const STAGES = [
+    {
+      orderKey: 'main_order', stage: mainStage, cardClass: 'ls-card',
+      label: (id) => PANE_META[id]?.label ?? id,
+      flexGrow: (id, ctx) => String(Math.max(120, Math.round(ctx.widths[id] ?? 240))),
+      isHiddenDefault: (id) => Boolean(PANE_META[id]?.toggleable && draft.layout.default_open[id] === false),
+      wireframe: (id) => buildWireframe(doc, id, id === 'term' ? { sysDock: draft.layout.sys_shell_dock } : null),
+      footer(id) {
+        const bottom = makeEl(doc, 'div', 'ls-card-bottom');
+        if (!PANE_META[id]?.toggleable) { bottom.appendChild(makeEl(doc, 'span', 'ls-muted-tag', '主栏 · 弹性')); return bottom; }
+        const label = makeEl(doc, 'label', 'ls-toggle'), check = doc.createElement('input');
+        check.setAttribute('type', 'checkbox'); check.setAttribute('data-default-open', id); check.type = 'checkbox';
+        check.checked = draft.layout.default_open[id] !== false;
+        check.addEventListener('change', () => { draft.layout.default_open[id] = Boolean(check.checked); setStatus(''); renderAll(); });
+        label.append(check, makeEl(doc, 'span', '', '默认展开')); bottom.appendChild(label);
+        return bottom;
+      },
+    },
+    {
+      orderKey: 'pop_order', stage: popStage, swap: popSwapBtn, cardClass: 'ls-card ls-card-compact',
+      label: (id) => POP_LABELS[id] ?? PANE_META[id]?.label ?? id,
+      flexGrow: (id) => (id === 'preview' ? '2' : '1'),
+      isHiddenDefault: (id) => id === 'files' && draft.layout.default_open.pop_files === false,
+      wireframe: (id) => buildWireframe(doc, id),
+      afterRender: () => { popOpenCheck.checked = draft.layout.default_open.pop_files !== false; },
+    },
+    {
+      orderKey: 'both_order', stage: bothStage, swap: bothSwapBtn, cardClass: 'ls-card ls-card-compact',
+      label: (id) => PANE_META[id]?.label ?? id, flexGrow: () => '1', wireframe: (id) => buildWireframe(doc, id),
+    },
+    {
+      orderKey: 'mobile_tab_order', stage: mobileStage, cardClass: 'ls-card ls-card-pill', pill: true,
+      label: (id) => PANE_META[id]?.label ?? id,
+      beforeRender: () => { const f = draft.layout.mobile_tab_order === 'follow'; mobileFollowCheck.checked = f; mobileStage.hidden = f; return !f; },
+    },
+  ];
 
-  // --- Pointer drag engine (isolated to modal stages) ---
-  function endDrag() {
-    if (!dragState) return;
-    const prev = dragState;
-    dragState = null;
-    if (prev.stage && prev.pointerId !== undefined) {
-      try { prev.stage.releasePointerCapture?.(prev.pointerId); } catch {}
-    }
-    if (prev.winOff) prev.winOff();
-    renderGroup(prev.group);
-  }
-
-  function handlePointerMove(event) {
-    if (!dragState) return;
-    if (handledPointerEvents.has(event)) return;
-    handledPointerEvents.add(event);
-    if (dragState.pointerId !== undefined && event.pointerId !== undefined && event.pointerId !== dragState.pointerId) {
-      return;
-    }
-    const x = Number(event.clientX);
-    if (!Number.isFinite(x)) return;
-    const { group, paneId, stage } = dragState;
-    const order = getGroupOrder(group);
-    const currentIndex = order.indexOf(paneId);
-    if (currentIndex < 0) return;
-
-    const cards = Array.from(stage.children ?? []).filter((n) => n.classList?.contains('ls-card'));
-    let targetIndex = currentIndex;
-    for (let i = 0; i < cards.length; i += 1) {
-      if (i === currentIndex) continue;
-      const rect = cards[i].getBoundingClientRect?.();
-      if (!rect || !(rect.width > 0)) continue;
-      const mid = rect.left + rect.width / 2;
-      if (i > currentIndex && x > mid) targetIndex = i;
-      if (i < currentIndex && x < mid) {
-        targetIndex = i;
-        break;
-      }
-    }
-
-    if (targetIndex !== currentIndex) {
-      setGroupOrder(group, reorderItem(order, currentIndex, targetIndex));
-      setStatus('');
-      renderAll();
-    }
-  }
-
-  function handlePointerEnd(event) {
-    if (!dragState) return;
-    if (handledPointerEvents.has(event)) return;
-    handledPointerEvents.add(event);
-    if (dragState.pointerId !== undefined && event.pointerId !== undefined && event.pointerId !== dragState.pointerId) {
-      return;
-    }
-    endDrag();
-  }
-
-  function beginDrag(group, paneId, stage, event) {
-    if (saving || disposed) return;
-    if (event.button !== undefined && event.button !== 0) return;
-    if (isInteractiveTarget(event.target, stage)) return;
-    endDrag();
-    const pointerId = event.pointerId;
-    if (pointerId !== undefined) {
-      try { stage.setPointerCapture?.(pointerId); } catch {}
-    }
-    let winOff = null;
-    if (win?.addEventListener) {
-      win.addEventListener('pointermove', handlePointerMove);
-      win.addEventListener('pointerup', handlePointerEnd);
-      win.addEventListener('pointercancel', handlePointerEnd);
-      winOff = () => {
-        win.removeEventListener?.('pointermove', handlePointerMove);
-        win.removeEventListener?.('pointerup', handlePointerEnd);
-        win.removeEventListener?.('pointercancel', handlePointerEnd);
-      };
-    }
-    dragState = { group, paneId, stage, pointerId, winOff };
-    event.preventDefault?.();
-    renderGroup(group);
-  }
-
-  for (const stage of Object.values(stageByGroup)) {
-    listen(stage, 'pointermove', handlePointerMove);
-    listen(stage, 'pointerup', handlePointerEnd);
-    listen(stage, 'pointercancel', handlePointerEnd);
-  }
-
-  // --- Rendering helpers ---
-  function moveInGroup(group, index, delta) {
-    const order = getGroupOrder(group);
-    const nextIndex = index + delta;
-    if (nextIndex < 0 || nextIndex >= order.length) return;
-    setGroupOrder(group, reorderItem(order, index, nextIndex));
+  function applyOrder(spec, order) {
+    draft.layout[spec.orderKey] = order;
     setStatus('');
-    renderAll();
+    renderStage(spec, null, { orderOnly: true });
+    renderNotes();
   }
 
-  function buildMoveControls(group, index, length) {
-    const wrap = makeEl(doc, 'div', 'ls-card-moves');
-    const leftBtn = makeButton(doc, '←', 'ls-move-btn', {
-      'data-move': '-1',
-      'aria-label': '向左移动',
+  const reorderers = STAGES.map((spec) => {
+    const { stage, orderKey, swap } = spec;
+    const paneId = (node) => node.getAttribute('data-pane');
+    const apply = (nodes, activePane = null) => {
+      dragging = activePane ? { stage, paneId: activePane } : null;
+      applyOrder(spec, nodes.map(paneId));
+    };
+    listen(swap, 'click', () => {
+      if (!saving) applyOrder(spec, draft.layout[orderKey].slice().reverse());
     });
-    leftBtn.disabled = index === 0;
-    leftBtn.addEventListener('click', (e) => {
-      e.stopPropagation?.();
-      moveInGroup(group, index, -1);
+    return mountReorder({
+      container: stage, handleSelector: '.ls-grip', focusKey: paneId,
+      items: () => modalOpen && !saving && !stage.hidden ? stage.children : [],
+      onPreview: (order, { key }) => apply(order, key),
+      onCommit: (order) => apply(order),
+      onCancel: (order) => apply(order),
     });
-    const rightBtn = makeButton(doc, '→', 'ls-move-btn', {
-      'data-move': '1',
-      'aria-label': '向右移动',
+  });
+
+  function endDrag() { for (const reorder of reorderers) reorder.cancel(); }
+
+  function buildStageCard(spec, paneId) {
+    const card = makeEl(doc, 'div', spec.cardClass);
+    card.setAttribute('data-pane', paneId);
+    const grip = makeEl(doc, 'span', 'ls-grip', '⋮⋮');
+    grip.setAttribute('tabindex', '0');
+    grip.setAttribute('role', 'group');
+    grip.setAttribute('aria-label', `移动${spec.label(paneId)}`);
+    grip.setAttribute('aria-keyshortcuts', 'ArrowLeft ArrowRight');
+    const moves = makeEl(doc, 'div', 'ls-card-moves');
+    const buttons = [['←', -1, '向左移动'], ['→', 1, '向右移动']].map(([glyph, delta, aria]) => {
+      const b = makeButton(doc, glyph, 'ls-move-btn', { 'data-move': String(delta), 'aria-label': aria });
+      b.addEventListener('click', () => {
+        if (saving || b.disabled) return;
+        const order = draft.layout[spec.orderKey];
+        const index = order.indexOf(paneId);
+        applyOrder(spec, reorderItem(order, index, index + delta));
+      });
+      moves.appendChild(b);
+      return b;
     });
-    rightBtn.disabled = index === length - 1;
-    rightBtn.addEventListener('click', (e) => {
-      e.stopPropagation?.();
-      moveInGroup(group, index, 1);
+    const top = spec.pill ? card : makeEl(doc, 'div', 'ls-card-top');
+    top.append(grip, makeEl(doc, 'span', 'ls-card-title', spec.label(paneId)), moves);
+    if (top !== card) card.appendChild(top);
+    stageCards.set(card, { buttons, top });
+    return card;
+  }
+
+  function renderStage(spec, ctx, { orderOnly = false } = {}) {
+    const show = !spec.beforeRender || spec.beforeRender();
+    const order = show ? draft.layout[spec.orderKey] : [];
+    reconcileKeyed(spec.stage, order.map((id, index) => ({ id, index })), {
+      create: ({ id }) => buildStageCard(spec, id),
+      patch(card, { id, index }) {
+        const { buttons, top } = stageCards.get(card);
+        buttons[0].disabled = index === 0;
+        buttons[1].disabled = index === order.length - 1;
+        card.classList.toggle('is-dragging', dragging?.stage === spec.stage && dragging.paneId === id);
+        if (orderOnly || spec.pill) return;
+        if (spec.flexGrow) card.style.flexGrow = spec.flexGrow(id, ctx);
+        card.classList.toggle('is-hidden-default', Boolean(spec.isHiddenDefault?.(id)));
+        while (card.lastChild !== top) card.lastChild.remove();
+        const wire = spec.wireframe?.(id);
+        const footer = spec.footer?.(id);
+        for (const part of [wire, footer]) if (part) card.appendChild(part);
+      },
     });
-    wrap.appendChild(leftBtn);
-    wrap.appendChild(rightBtn);
-    return wrap;
-  }
-
-  function renderMainStage() {
-    clearChildren(mainStage);
-    const widths = readWidths();
-    const order = draft.layout.main_order;
-    const defaultOpen = draft.layout.default_open;
-
-    for (let i = 0; i < order.length; i += 1) {
-      const paneId = order[i];
-      const meta = PANE_META[paneId];
-      const isHiddenDefault = meta.toggleable && defaultOpen[paneId] === false;
-      const card = makeEl(doc, 'div', 'ls-card');
-      card.setAttribute('data-pane', paneId);
-      card.style.flexGrow = String(Math.max(120, Math.round(widths[paneId] ?? 240)));
-      if (isHiddenDefault) card.classList.add('is-hidden-default');
-      if (dragState?.group === 'main' && dragState.paneId === paneId) {
-        card.classList.add('is-dragging');
-      }
-
-      const top = makeEl(doc, 'div', 'ls-card-top');
-      top.appendChild(makeEl(doc, 'span', 'ls-grip', '⋮⋮'));
-      top.appendChild(makeEl(doc, 'span', 'ls-card-title', meta.label));
-      top.appendChild(buildMoveControls('main', i, order.length));
-      card.appendChild(top);
-
-      card.appendChild(buildWireframe(doc, paneId, paneId === 'term' ? { sysDock: draft.layout.sys_shell_dock } : null));
-
-      const bottom = makeEl(doc, 'div', 'ls-card-bottom');
-      if (meta.toggleable) {
-        const label = makeEl(doc, 'label', 'ls-toggle');
-        const check = doc.createElement('input');
-        check.setAttribute('type', 'checkbox');
-        check.setAttribute('data-default-open', paneId);
-        check.type = 'checkbox';
-        check.checked = defaultOpen[paneId] !== false;
-        check.addEventListener('change', () => {
-          draft.layout.default_open[paneId] = Boolean(check.checked);
-          setStatus('');
-          renderAll();
-        });
-        label.appendChild(check);
-        label.appendChild(makeEl(doc, 'span', '', '默认展开'));
-        bottom.appendChild(label);
-      } else {
-        bottom.appendChild(makeEl(doc, 'span', 'ls-muted-tag', '主栏 · 弹性'));
-      }
-      card.appendChild(bottom);
-
-      card.addEventListener('pointerdown', (e) => beginDrag('main', paneId, mainStage, e));
-      mainStage.appendChild(card);
-    }
-  }
-
-  function renderPopStage() {
-    clearChildren(popStage);
-    const order = draft.layout.pop_order;
-    const popFilesHidden = draft.layout.default_open.pop_files === false;
-    for (let i = 0; i < order.length; i += 1) {
-      const paneId = order[i];
-      const card = makeEl(doc, 'div', 'ls-card ls-card-compact');
-      card.setAttribute('data-pane', paneId);
-      card.style.flexGrow = paneId === 'preview' ? '2' : '1';
-      if (paneId === 'files' && popFilesHidden) card.classList.add('is-hidden-default');
-      if (dragState?.group === 'pop' && dragState.paneId === paneId) {
-        card.classList.add('is-dragging');
-      }
-
-      const top = makeEl(doc, 'div', 'ls-card-top');
-      top.appendChild(makeEl(doc, 'span', 'ls-grip', '⋮⋮'));
-      top.appendChild(makeEl(doc, 'span', 'ls-card-title', POP_LABELS[paneId] ?? PANE_META[paneId]?.label ?? paneId));
-      top.appendChild(buildMoveControls('pop', i, order.length));
-      card.appendChild(top);
-      card.appendChild(buildWireframe(doc, paneId));
-
-      card.addEventListener('pointerdown', (e) => beginDrag('pop', paneId, popStage, e));
-      popStage.appendChild(card);
-    }
-    popOpenCheck.checked = draft.layout.default_open.pop_files !== false;
-  }
-
-  function renderBothStage() {
-    clearChildren(bothStage);
-    const order = draft.layout.both_order;
-    for (let i = 0; i < order.length; i += 1) {
-      const paneId = order[i];
-      const meta = PANE_META[paneId];
-      const card = makeEl(doc, 'div', 'ls-card ls-card-compact');
-      card.setAttribute('data-pane', paneId);
-      card.style.flexGrow = '1';
-      if (dragState?.group === 'both' && dragState.paneId === paneId) {
-        card.classList.add('is-dragging');
-      }
-
-      const top = makeEl(doc, 'div', 'ls-card-top');
-      top.appendChild(makeEl(doc, 'span', 'ls-grip', '⋮⋮'));
-      top.appendChild(makeEl(doc, 'span', 'ls-card-title', meta?.label ?? paneId));
-      top.appendChild(buildMoveControls('both', i, order.length));
-      card.appendChild(top);
-      card.appendChild(buildWireframe(doc, paneId));
-
-      card.addEventListener('pointerdown', (e) => beginDrag('both', paneId, bothStage, e));
-      bothStage.appendChild(card);
-    }
-  }
-
-  function renderMobileStage() {
-    const isFollow = draft.layout.mobile_tab_order === 'follow';
-    mobileFollowCheck.checked = isFollow;
-    mobileStage.hidden = isFollow;
-    clearChildren(mobileStage);
-    if (isFollow) return;
-
-    const order = draft.layout.mobile_tab_order;
-    for (let i = 0; i < order.length; i += 1) {
-      const paneId = order[i];
-      const meta = PANE_META[paneId];
-      const card = makeEl(doc, 'div', 'ls-card ls-card-pill');
-      card.setAttribute('data-pane', paneId);
-      if (dragState?.group === 'mobile' && dragState.paneId === paneId) {
-        card.classList.add('is-dragging');
-      }
-      card.appendChild(makeEl(doc, 'span', 'ls-grip', '⋮⋮'));
-      card.appendChild(makeEl(doc, 'span', 'ls-card-title', meta?.label ?? paneId));
-      card.appendChild(buildMoveControls('mobile', i, order.length));
-      card.addEventListener('pointerdown', (e) => beginDrag('mobile', paneId, mobileStage, e));
-      mobileStage.appendChild(card);
-    }
+    spec.afterRender?.();
   }
 
   function renderNotes() {
@@ -669,17 +494,7 @@ export function createLayoutStudio(options = {}) {
     statusEl.textContent = statusText;
     statusEl.hidden = !statusText;
     statusEl.classList.toggle('is-error', statusError);
-    modalSaveBtn.disabled = saving;
-    barSaveBtn.disabled = saving;
-    previewBtn.disabled = saving;
-    resetBtn.disabled = saving;
-  }
-
-  function renderGroup(group) {
-    if (group === 'main') renderMainStage();
-    else if (group === 'pop') renderPopStage();
-    else if (group === 'both') renderBothStage();
-    else if (group === 'mobile') renderMobileStage();
+    body.inert = modalSaveBtn.disabled = barSaveBtn.disabled = previewBtn.disabled = resetBtn.disabled = Boolean(saving);
   }
 
   function renderSysShellPrefs() {
@@ -692,11 +507,9 @@ export function createLayoutStudio(options = {}) {
 
   function renderAll() {
     filePill.textContent = saved.fileLabel;
-    renderMainStage();
-    renderPopStage();
-    renderBothStage();
+    const ctx = { widths: readWidths() };
+    for (const spec of STAGES) renderStage(spec, ctx);
     renderSysShellPrefs();
-    renderMobileStage();
     renderNotes();
     renderStatus();
   }
@@ -725,55 +538,45 @@ export function createLayoutStudio(options = {}) {
   }
 
   async function saveDraft() {
-    if (disposed || saving) return;
+    if (disposed || saving || (!modalOpen && !previewing)) return;
     endDrag();
-    saving = true;
-    setStatus('正在保存配置…', false);
+    const submission = { prefs: cloneUiPrefs(draft), rev: saved.rev };
+    saving = submission;
+    const isCurrent = () => saving === submission;
+    setStatus('正在保存配置…');
 
+    let res;
     try {
-      const res = typeof onSave === 'function'
-        ? await onSave(cloneUiPrefs(draft), saved.rev)
-        : { ok: true, prefs: cloneUiPrefs(draft), rev: saved.rev };
-
-      if (disposed) return;
-
-      if (res && res.ok) {
-        saved = {
-          prefs: normalizeUiPrefs(res.prefs ?? draft),
-          rev: res.rev !== undefined ? res.rev : saved.rev,
-          fileLabel: typeof res.fileLabel === 'string' && res.fileLabel.trim()
-            ? (res.fileLabel.includes('私有配置') ? res.fileLabel.trim() : `${res.fileLabel.trim()} · 私有配置`)
-            : saved.fileLabel,
-        };
-        draft = cloneUiPrefs(saved.prefs);
-        saving = false;
-        previewing = false;
-        modalOpen = false;
-        setStatus('');
-        syncVisibility();
-        notify?.('布局配置已保存');
-        return;
-      }
-
-      saving = false;
-      modalOpen = true;
-      const errMsg = res?.error
-        || (res?.status === 409 ? '配置已被其他窗口更新，请重新打开或重试保存' : '保存配置失败，请重试');
-      setStatus(errMsg, true);
-      syncVisibility();
-      renderAll();
+      res = onSave ? await onSave(submission.prefs, submission.rev, isCurrent) : { ok: true };
     } catch (err) {
-      if (disposed) return;
-      saving = false;
-      modalOpen = true;
-      setStatus(err?.message || '保存配置失败，请重试', true);
-      syncVisibility();
-      renderAll();
+      res = { ok: false, error: err?.message };
     }
+    if (!isCurrent()) return;
+    saving = null;
+    if (res?.ok) {
+      saved = {
+        prefs: normalizeUiPrefs(res.prefs ?? submission.prefs),
+        rev: res.rev !== undefined ? res.rev : submission.rev,
+        fileLabel: typeof res.fileLabel === 'string' && res.fileLabel.trim()
+          ? (res.fileLabel.includes('私有配置') ? res.fileLabel.trim() : `${res.fileLabel.trim()} · 私有配置`)
+          : saved.fileLabel,
+      };
+      draft = cloneUiPrefs(saved.prefs);
+      close({ revert: false });
+      notify?.('布局配置已保存');
+      return;
+    }
+
+    modalOpen = true;
+    const errMsg = res?.error
+      || (res?.status === 409 ? '配置已被其他窗口更新，请重新打开或重试保存' : '保存配置失败，请重试');
+    setStatus(errMsg, true);
+    syncVisibility();
+    renderAll();
   }
 
   function open() {
-    if (disposed) return;
+    if (disposed || modalOpen || saving) return;
     if (previewing) {
       resumeFromPreview();
       return;
@@ -792,7 +595,7 @@ export function createLayoutStudio(options = {}) {
     const wasPreviewing = previewing;
     modalOpen = false;
     previewing = false;
-    saving = false;
+    saving = null;
     setStatus('');
     syncVisibility();
     if (revert && wasPreviewing) {
@@ -808,10 +611,10 @@ export function createLayoutStudio(options = {}) {
   });
 
   listen(doc, 'keydown', (e) => {
-    if (e.key === 'Escape' && modalOpen && !saving) {
-      e.preventDefault?.();
-      close({ revert: true });
-    }
+    if (e.key !== 'Escape' || e.defaultPrevented || !modalOpen || saving) return;
+    e.preventDefault();
+    if (dragging) endDrag();
+    else close({ revert: true });
   });
 
   listen(closeBtn, 'click', () => {
@@ -838,18 +641,6 @@ export function createLayoutStudio(options = {}) {
   });
   listen(barSaveBtn, 'click', () => { void saveDraft(); });
 
-  listen(popSwapBtn, 'click', () => {
-    draft.layout.pop_order = [draft.layout.pop_order[1] ?? POP_PANES[1], draft.layout.pop_order[0] ?? POP_PANES[0]];
-    setStatus('');
-    renderAll();
-  });
-
-  listen(bothSwapBtn, 'click', () => {
-    draft.layout.both_order = [draft.layout.both_order[1] ?? BOTH_PANES[1], draft.layout.both_order[0] ?? BOTH_PANES[0]];
-    setStatus('');
-    renderAll();
-  });
-
   listen(popOpenCheck, 'change', () => {
     draft.layout.default_open.pop_files = Boolean(popOpenCheck.checked);
     setStatus('');
@@ -872,7 +663,8 @@ export function createLayoutStudio(options = {}) {
     disposed = true;
     modalOpen = false;
     previewing = false;
-    saving = false;
+    saving = null;
+    for (const reorder of reorderers) reorder.dispose();
     for (const off of cleanups.splice(0)) off();
     modal.remove();
     previewBar.remove();

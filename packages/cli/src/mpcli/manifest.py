@@ -12,7 +12,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
-from mpcore.launchd import DEFAULT_DAEMON_DIR, LaunchdAdapter, ServiceSpec
+from mpcore.launchd import DEFAULT_DAEMON_DIR, LaunchdAdapter, ServiceSpec, default_dependents_probe
 from mpcore.paths import profile_env_vars
 from mpcore.process import ProcessResult, run_argv
 from mpcore.reconcile import PlanAction, ResourceAdapter, ResourceItem
@@ -24,11 +24,10 @@ from mpcli.plugins import (
     ExternalInventorySpec,
     ExternalPhaseSpec,
     PluginLoadSpec,
-    merge_phase_order,
     normalize_brew_formula,
+    plan_phase_order,
     resolve_profile_plugins,
 )
-from mphost.anchors import count_dependents_probe
 from mphost.settings import HostSettings, settings_for_profile
 
 RunnerFn = Callable[[Sequence[str]], ProcessResult]
@@ -71,10 +70,11 @@ def _has_relative_plugin_source(plugins: Sequence[PluginLoadSpec]) -> bool:
     return False
 
 
-def _validate_resolved_plugins(profile: PlatformProfile) -> None:
-    resolved = resolve_profile_plugins(profile)
+def _validate_resolved_plugins(profile: PlatformProfile, *, resolved: Any | None = None) -> Any:
+    if resolved is None:
+        resolved = resolve_profile_plugins(profile)
     if resolved.phases:
-        merge_phase_order(PHASES, resolved.phases)
+        plan_phase_order(PHASES, resolved.phases)
     has_uncached = any(plugin.status == "uncached" for plugin in resolved.plugins)
     if not has_uncached:
         valid_phases = PHASE_NAMES | {spec.name for spec in resolved.phases}
@@ -100,6 +100,7 @@ def _validate_resolved_plugins(profile: PlatformProfile) -> None:
                     UserWarning,
                     stacklevel=2,
                 )
+    return resolved
 
 
 def _expand_service_templates(services: Sequence[ServiceSpec], profile: PlatformProfile) -> list[ServiceSpec]:
@@ -283,49 +284,32 @@ def export_profile_env(
     return resolved
 
 
-def effective_services(profile: PlatformProfile) -> tuple[list[ServiceSpec], dict[str, str]]:
-    """Return merged plugin-owned + profile-declared services (expanded) and effective service module gates.
-
-    Profile-declared services with the same label override plugin defaults.
-    """
-    resolved = resolve_profile_plugins(profile)
-    by_label: dict[str, ServiceSpec] = {}
-    order: list[str] = []
-    merged_modules: dict[str, str] = {}
-    for entry in resolved.services:
-        label = entry.spec.label
-        by_label[label] = entry.spec
-        order.append(label)
-        if entry.module:
-            merged_modules[label] = entry.module
+def effective_services(profile: PlatformProfile, *, resolved: Any | None = None) -> tuple[list[ServiceSpec], dict[str, str]]:
+    """Return merged plugin-owned + profile-declared services (expanded) and effective service module gates."""
+    resolved = resolve_profile_plugins(profile) if resolved is None else resolved
+    by_label = {entry.spec.label: entry.spec for entry in resolved.services}
+    merged_modules = {entry.spec.label: entry.module for entry in resolved.services if entry.module}
     for spec in profile.services:
-        if spec.label not in by_label:
-            order.append(spec.label)
         by_label[spec.label] = spec
-    for label, mod in profile.service_modules.items():
-        merged_modules[label] = mod
-    ordered_specs = [by_label[label] for label in order]
-    return _expand_service_templates(ordered_specs, profile), merged_modules
+    merged_modules.update(profile.service_modules)
+    return _expand_service_templates(list(by_label.values()), profile), merged_modules
 
 
-def service_require_paths(profile: Any) -> dict[str, tuple[str, ...]]:
+def service_require_paths(profile: Any, *, resolved: Any | None = None) -> dict[str, tuple[str, ...]]:
     """Return expanded prerequisite paths declared by active plugin services (D-41, S-53)."""
     from mpcli.plugins import expand_placeholders
 
     if not getattr(profile, "plugins", ()):
         return {}
-    try:
-        resolved = resolve_profile_plugins(profile)
-    except (OSError, ValueError):
-        return {}
-    out: dict[str, tuple[str, ...]] = {}
-    for entry in resolved.services:
-        if entry.require_paths:
-            out[entry.spec.label] = tuple(
-                str(Path(expand_placeholders(raw, profile)).expanduser())
-                for raw in entry.require_paths
-            )
-    return out
+    if resolved is None:
+        try:
+            resolved = resolve_profile_plugins(profile)
+        except (OSError, ValueError):
+            return {}
+    return {
+        entry.spec.label: tuple(str(Path(expand_placeholders(raw, profile)).expanduser()) for raw in entry.require_paths)
+        for entry in resolved.services if entry.require_paths
+    }
 
 
 def load_profile(path: Path, *, export_env: bool = True) -> PlatformProfile:
@@ -364,8 +348,8 @@ def load_profile(path: Path, *, export_env: bool = True) -> PlatformProfile:
         )
     if profile.plugins:
         try:
-            _validate_resolved_plugins(profile)
-            merged_svcs, merged_mods = effective_services(profile)
+            resolved = _validate_resolved_plugins(profile)
+            merged_svcs, merged_mods = effective_services(profile, resolved=resolved)
         except (OSError, ValueError) as exc:
             raise ManifestError(f"Plugin resolution failed: {exc}") from None
         profile = profile.model_copy(update={
@@ -379,7 +363,27 @@ def load_profile(path: Path, *, export_env: bool = True) -> PlatformProfile:
     return profile
 
 
-def _npm_packages(root: Path, spec: _Manager, scope: str = "") -> set[str]:
+def inspect_managed_packages(
+    kind: str, prefix: Path, *, runner: RunnerFn | None = None, binary: Path | None = None, strict: bool = False,
+) -> set[str]:
+    """Inspect installed managed ``npm`` or ``cargo`` package names with shared parsing and validation."""
+    spec = _MANAGERS[kind]
+    if kind == "npm":
+        if not strict and binary is not None and runner is not None and os.access(binary, os.X_OK):
+            result = runner([str(binary), "--prefix", str(prefix), "ls", "-g", "--depth=0", "--parseable"])
+            if result.stdout.strip():
+                return {name for line in result.stdout.decode("utf-8", errors="replace").splitlines()[1:]
+                        if (name := line.rpartition("/node_modules/")[2])}
+        return _npm_packages(prefix if strict else prefix / "lib" / "node_modules", spec, strict=strict)
+    if kind == "cargo" and not strict:
+        if binary is None or runner is None or not os.access(binary, os.X_OK) or not prefix.is_dir():
+            return set()
+        result = runner([str(binary), "install", "--root", str(prefix), "--list"])
+        return _installed("cargo", spec, result.stdout, strict=False) if (not result.timed_out and result.returncode == 0) else set()
+    raise ValueError(f"Unsupported managed package kind: {kind!r}.")
+
+
+def _npm_packages(root: Path, spec: _Manager, scope: str = "", *, strict: bool = True) -> set[str]:
     try:
         entries = os.scandir(root)
     except FileNotFoundError:
@@ -390,36 +394,39 @@ def _npm_packages(root: Path, spec: _Manager, scope: str = "") -> set[str]:
             if entry.name.startswith(".") or not entry.is_dir():
                 continue
             if not scope and entry.name.startswith("@"):
-                names.update(_npm_packages(Path(entry.path), spec, f"{entry.name}/"))
+                names.update(_npm_packages(Path(entry.path), spec, f"{entry.name}/", strict=strict))
                 continue
             manifest = Path(entry.path) / "package.json"
+            if not strict:
+                if manifest.is_file():
+                    names.add(f"{scope}{entry.name}")
+                continue
             try:
-                raw = manifest.read_bytes()
+                doc = json.loads(manifest.read_bytes())
             except FileNotFoundError:
                 continue
-            doc = json.loads(raw)
             if not isinstance(doc, dict) or not isinstance(doc.get("name"), str) or not doc["name"]:
                 raise ValueError("Invalid npm package manifest.")
-            # An npm alias is installed under the alias, not the manifest name.
             names.add(_package(spec, f"{scope}{entry.name}"))
     return names
 
 
-def _installed(manager: str, spec: _Manager, stdout: bytes) -> set[str]:
-    text = stdout.decode("utf-8")
+def _installed(manager: str, spec: _Manager, stdout: bytes, *, strict: bool = True) -> set[str]:
+    text = stdout.decode("utf-8", errors="strict" if strict else "replace")
     if manager == "uv" and text.strip() == "No tools installed":
         return set()
     pattern = {"uv": r"(\S+) v\S+", "cargo": r"(\S+) v\S+(?: \(.+\))?:"}.get(manager)
     names = set()
     for line in text.splitlines():
-        if not line.strip():
-            continue
-        if names and ((manager == "cargo" and line[0].isspace()) or (manager == "uv" and line.startswith("- "))):
+        if not line.strip() or (names and ((manager == "cargo" and line[0].isspace()) or (manager == "uv" and line.startswith("- ")))):
             continue
         match = re.fullmatch(pattern, line) if pattern else None
         if pattern and not match:
+            if not strict:
+                continue
             raise ValueError("Invalid package inventory line.")
-        names.add(_package(spec, match[1] if match else line))
+        candidate = match[1] if match else line
+        names.add(_package(spec, candidate) if strict else candidate)
     return names
 
 
@@ -502,7 +509,7 @@ class PackageListAdapter:
         return wanted <= installed and not installed.intersection(self._removed)
 
 
-def declared_formulae(profile: PlatformProfile) -> list[str] | None:
+def declared_formulae(profile: PlatformProfile, *, resolved: Any | None = None) -> list[str] | None:
     """Formulae of `<packages_dir>/homebrew.toml` merged with active plugin `brew_formulae`."""
     from mpcli.brew import DECLARATION_FILE, HomebrewDeclaration
     from mpcli.machine import load_declaration
@@ -512,7 +519,7 @@ def declared_formulae(profile: PlatformProfile) -> list[str] | None:
     if packages_dir and (Path(packages_dir) / DECLARATION_FILE).is_file():
         declaration = load_declaration(Path(packages_dir) / DECLARATION_FILE, HomebrewDeclaration).value
         user_formulae = declaration.names("brew")
-    plugin_formulae = resolve_profile_plugins(profile).requires.brew_formulae
+    plugin_formulae = (resolved if resolved is not None else resolve_profile_plugins(profile)).requires.brew_formulae
     if user_formulae is None and not plugin_formulae:
         return None
     return list(dict.fromkeys([
@@ -521,37 +528,29 @@ def declared_formulae(profile: PlatformProfile) -> list[str] | None:
     ]))
 
 
-def active_packages(profile: PlatformProfile, manager: str) -> list[str]:
-    """Declared names for one manager after module gating, deduplicated with active plugins.
-
-    brew names come from homebrew.toml (when present) unioned with active plugins' `brew_formulae`;
-    npm and cargo names union profile `packages` with active plugins' `npm` / `cargo` lists.
-    """
+def active_packages(
+    profile: PlatformProfile, manager: str, *, resolved: Any | None = None, formulae_override: list[str] | None = ...,  # type: ignore[assignment]
+) -> list[str]:
+    """Declared names for one manager after module gating, deduplicated with active plugins."""
     enabled = {None, *profile.enabled_modules}
     if profile.package_modules.get(manager) not in enabled:
         return []
-    plugin_req = resolve_profile_plugins(profile).requires
+    resolved_plugins = resolved if resolved is not None else resolve_profile_plugins(profile)
+    plugin_req = resolved_plugins.requires
     if manager == "brew":
-        formulae = declared_formulae(profile)
+        formulae = declared_formulae(profile, resolved=resolved_plugins) if formulae_override is ... else formulae_override
         base_names = profile.packages.get("brew", [])
-        has_toml = bool(
-            profile.machine.packages_dir and (Path(profile.machine.packages_dir) / "homebrew.toml").is_file()
-        )
-        if formulae is not None:
-            names = formulae if has_toml else list(dict.fromkeys([*base_names, *formulae]))
-        else:
-            names = list(base_names)
-    elif manager == "npm":
-        names = list(dict.fromkeys([*profile.packages.get("npm", []), *plugin_req.npm]))
-    elif manager == "cargo":
-        names = list(dict.fromkeys([*profile.packages.get("cargo", []), *plugin_req.cargo]))
+        has_toml = bool(profile.machine.packages_dir and (Path(profile.machine.packages_dir) / "homebrew.toml").is_file())
+        names = (formulae if has_toml else list(dict.fromkeys([*base_names, *formulae]))) if formulae is not None else list(base_names)
+    elif manager in ("npm", "cargo"):
+        names = list(dict.fromkeys([*profile.packages.get(manager, []), *getattr(plugin_req, manager)]))
     else:
         names = list(profile.packages.get(manager, []))
     return [name for name in names if profile.package_modules.get(f"{manager}:{name}") in enabled]
 
 
 def build_adapters(
-    profile: PlatformProfile, *, runner: RunnerFn | None = None, plist_dir: Path | None = None,
+    profile: PlatformProfile, *, runner: RunnerFn | None = None, plist_dir: Path | None = None, include_packages: bool = True,
 ) -> list[tuple[ResourceAdapter, list[ResourceItem]]]:
     """Construct adapters per launchd domain and plist dir after module filtering; no probes or writes."""
     enabled = {None, *profile.enabled_modules}
@@ -561,31 +560,28 @@ def build_adapters(
         if profile.service_modules.get(spec.label) not in enabled:
             continue
         default_dir = DEFAULT_DAEMON_DIR if spec.domain == "system" else Path(profile.state_dir).expanduser() / "launchd"
-        target = plist_dir if plist_dir is not None else Path(spec.plist_dir or default_dir).expanduser()
-        target = target.resolve()
+        target = (plist_dir if plist_dir is not None else Path(spec.plist_dir or default_dir).expanduser()).resolve()
         updates: dict[str, Any] = {"plist_dir": str(target)}
         if spec.domain == "gui":
             updates["environment_variables"] = {**user_env, **spec.environment_variables}
-        normalized = spec.model_copy(update=updates)
-        services.setdefault((spec.domain, target), []).append(ResourceItem(id=spec.label, desired_state=normalized))
+        services.setdefault((spec.domain, target), []).append(ResourceItem(id=spec.label, desired_state=spec.model_copy(update=updates)))
     anchors = [str(profile.host.anchor.executable)]
-    probe = count_dependents_probe() if runner is None else count_dependents_probe(runner)
+    probe = default_dependents_probe(run_argv if runner is None else runner)
     pairs: list[tuple[ResourceAdapter, list[ResourceItem]]] = [
         (LaunchdAdapter(target, runner=runner, domain=domain, managed_labels=[item.id for item in items],
                         anchor_executables=anchors, dependents_probe=probe), items)
         for (domain, target), items in services.items()
     ]
-    plugin_req = resolve_profile_plugins(profile).requires
-    managers = set(profile.packages)
-    if declared_formulae(profile) is not None:
-        managers.add("brew")
-    if plugin_req.npm:
-        managers.add("npm")
-    if plugin_req.cargo:
-        managers.add("cargo")
+    if not include_packages:
+        return pairs
+    resolved = resolve_profile_plugins(profile)
+    brew_formulae = declared_formulae(profile, resolved=resolved)
+    managers = set(profile.packages) | ({"brew"} if brew_formulae is not None else set()) | (
+        {"npm"} if resolved.requires.npm else set()
+    ) | ({"cargo"} if resolved.requires.cargo else set())
     for manager in sorted(managers):
-        active = active_packages(profile, manager)
+        active = active_packages(profile, manager, resolved=resolved, formulae_override=brew_formulae)
         if active:
-            adapter = PackageListAdapter(manager, runner=runner, managed_packages=active)
-            pairs.append((adapter, [ResourceItem(id=name, desired_state=_PRESENT) for name in active]))
+            pairs.append((PackageListAdapter(manager, runner=runner, managed_packages=active),
+                          [ResourceItem(id=name, desired_state=_PRESENT) for name in active]))
     return pairs

@@ -6,6 +6,7 @@ import errno
 import fcntl
 import fnmatch
 import hashlib
+import json
 import os
 import plistlib
 import shutil
@@ -13,8 +14,9 @@ import stat
 import tempfile
 import time
 import xml.parsers.expat
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
@@ -58,6 +60,9 @@ class PassiveStat(BaseModel):
     is_dir: bool
     flags: int
     error: str | None = None
+    mode: int | None = None
+    dev: int | None = None
+    ctime_ns: int | None = None
 
 
 class WriteReceipt(BaseModel):
@@ -83,13 +88,18 @@ def _lock_path_for(target: Path) -> Path:
     return target.parent / f".{target.name}.lock"
 
 
-def _fsync_directory(directory: Path) -> None:
-    fd = os.open(directory, os.O_RDONLY)
+def _fsync_dir_fd(fd: int) -> None:
     try:
         os.fsync(fd)
     except OSError as exc:
         if exc.errno not in (errno.EINVAL, errno.EBADF, errno.EPERM):
             raise
+
+
+def _fsync_directory(directory: Path) -> None:
+    fd = os.open(directory, os.O_RDONLY)
+    try:
+        _fsync_dir_fd(fd)
     finally:
         os.close(fd)
 
@@ -367,6 +377,9 @@ def stat_passive(path: Path | str) -> PassiveStat:
         ino=st.st_ino,
         is_dir=is_dir,
         flags=flags,
+        mode=st.st_mode,
+        dev=getattr(st, "st_dev", None),
+        ctime_ns=getattr(st, "st_ctime_ns", None),
     )
 
 
@@ -428,15 +441,18 @@ def ensure_local(
 
 
 @contextmanager
-def file_lock(lock_path: Path | str, *, blocking: bool = True) -> Iterator[int]:
+def file_lock(lock_path: Path | str, *, blocking: bool = True, dir_fd: int | None = None) -> Iterator[int]:
     """Yield an exclusively locked fd, without following symlinks.
 
     Nonblocking contention raises BlockingIOError. If the caller explicitly
     passes the fd to a child, the lock remains held until the last copy closes.
     """
     path = Path(lock_path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    if dir_fd is None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    elif path.parent != Path(".") or path.name in ("", ".", "..") or os.fspath(lock_path) != path.name:
+        raise ValueError("A descriptor-relative lock requires a single filename.")
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=dir_fd)
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
@@ -518,6 +534,41 @@ def write_file_locked(
         ino=ino,
         mode=mode,
     )
+
+
+def load_json_object(
+    path: Path,
+    *,
+    missing: Any = ...,
+    on_invalid: Literal["raise", "default"] = "raise",
+    default: Any = None,
+) -> dict[str, Any]:
+    """Read a JSON object, optionally returning explicit fallbacks for absent or malformed data."""
+    if on_invalid not in ("raise", "default"):
+        raise ValueError("on_invalid must be 'raise' or 'default'")
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(value, dict):
+            raise ValueError("Expected a JSON object.")
+        return value
+    except FileNotFoundError:
+        if missing is ...:
+            raise
+        return missing
+    except ValueError:
+        if on_invalid == "raise":
+            raise
+        return default
+
+
+def write_json_private(
+    path: Path, payload: Mapping[str, Any], *, expected_digest: str | None = None,
+) -> str:
+    """Atomically publish a UTF-8 JSON object at mode 0600 and return its byte digest."""
+    if not isinstance(payload, Mapping):
+        raise TypeError("Expected a JSON object mapping.")
+    data = json.dumps(dict(payload), ensure_ascii=False, indent=2, allow_nan=False).encode("utf-8") + b"\n"
+    return write_file_locked(path, data, mode="atomic", file_mode=0o600, expected_digest=expected_digest).digest
 
 
 def read_tail_lines(
@@ -644,28 +695,52 @@ def find_app_bundle(root: Path | str, app_name: str = "*.app", *, max_depth: int
     return None
 
 
-def strip_quarantine(target: Path | str, *, runner: _Runner | None = None) -> tuple[bool, str]:
-    """Recursively delete ``com.apple.quarantine`` only when present; return ``(ok, detail)``."""
-    path = Path(target)
-    run = run_argv if runner is None else runner
+@dataclass(frozen=True)
+class QuarantineOutcome:
+    """Distinguish absence, successful removal, and observation/removal failure."""
 
-    def listed(candidate: Path) -> bool:
-        res = run([_XATTR, str(candidate)])
-        if res.timed_out or res.returncode != 0:
-            return False
-        return _QUARANTINE_ATTR in res.stdout.decode("utf-8", errors="replace").splitlines()
+    status: Literal["clean", "stripped", "failed"]
+    detail: str = ""
+    observation_failed: bool = False
 
+
+def _xattr_failure(result: ProcessResult) -> str:
+    if result.timed_out:
+        return "xattr timed out"
+    return result.stderr.decode("utf-8", errors="replace").strip() or f"xattr exit {result.returncode}"
+
+
+def strip_quarantine_detailed(
+    path: Path | str, *, include_bundle_contents: bool = True, runner: _Runner | None = None,
+) -> QuarantineOutcome:
+    """Inspect the path and optional Contents once, deleting only quarantine when found."""
+    return _strip_quarantine(Path(path), include_bundle_contents, runner or run_argv, strict=True)
+
+
+def _strip_quarantine(path: Path, include_contents: bool, run: _Runner, *, strict: bool) -> QuarantineOutcome:
+    # Absolute argv operands cannot be parsed by xattr as flags.
+    path = path.absolute()
     contents = path / "Contents"
-    if not listed(path) and not (contents.is_dir() and listed(contents)):
-        return True, ""
-    res = run([_XATTR, "-dr", _QUARANTINE_ATTR, str(path)])
-    if not res.timed_out and res.returncode == 0:
-        return True, ""
-    if res.timed_out:
-        detail = "xattr timed out"
-    else:
-        detail = res.stderr.decode("utf-8", errors="replace").strip() or f"xattr exit {res.returncode}"
-    return False, detail
+    targets = (path, contents) if include_contents and contents.is_dir() else (path,)
+    for target in targets:
+        result = run([_XATTR, str(target)])
+        if result.timed_out or result.returncode != 0:
+            if strict:
+                return QuarantineOutcome("failed", _xattr_failure(result), observation_failed=True)
+            continue
+        if _QUARANTINE_ATTR not in result.stdout.decode("utf-8", errors="replace").splitlines():
+            continue
+        result = run([_XATTR, "-dr" if include_contents else "-d", _QUARANTINE_ATTR, str(path)])
+        if result.timed_out or result.returncode != 0:
+            return QuarantineOutcome("failed", _xattr_failure(result))
+        return QuarantineOutcome("stripped")
+    return QuarantineOutcome("clean")
+
+
+def strip_quarantine(target: Path | str, *, runner: _Runner | None = None) -> tuple[bool, str]:
+    """Recursively delete quarantine if observed, preserving the legacy ``(ok, detail)`` result."""
+    outcome = _strip_quarantine(Path(target), True, runner or run_argv, strict=False)
+    return outcome.status != "failed", outcome.detail
 
 
 def remove_path_safe(path: Path) -> bool:

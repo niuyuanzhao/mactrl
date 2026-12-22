@@ -25,7 +25,6 @@ from .agy_compiler import (
     compile_system_to_agy_xml,
     format_system_message,
     live_agy_coding_full,
-    live_system_message_preamble,
     system_starts_with_agy_identity,
 )
 from .commit_gate import CommitGate, CommitGatePolicy, CommitGateStats
@@ -38,10 +37,7 @@ from .continuation import (
     format_sse_bytes,
     message_to_sse_events,
     parse_claude_read_output,
-    recovery_read_id,
-    recovery_retry_id,
     step1_id,
-    step2_id,
     try_downgrade_plan_from_reads,
 )
 from .drift_guard import (
@@ -84,7 +80,6 @@ from .translator import (
     RequestDecision,
     TurnBinding,
     scrub_system_runtime_listings_branding,
-    use_claude_protocol_overlay,
 )
 
 __all__ = [
@@ -139,19 +134,14 @@ __all__ = [
     "format_system_message",
     "identity",
     "live_agy_coding_full",
-    "live_system_message_preamble",
     "message_to_sse_events",
     "normalize_mcp_tool_name",
     "parse_claude_read_output",
     "parse_fanout_child_id",
-    "recovery_read_id",
-    "recovery_retry_id",
     "resolve_specialized_role",
     "rewrite_agy_stock_system",
     "scrub_system_runtime_listings_branding",
     "step1_id",
-    "step2_id",
     "system_starts_with_agy_identity",
     "try_downgrade_plan_from_reads",
-    "use_claude_protocol_overlay",
 ]

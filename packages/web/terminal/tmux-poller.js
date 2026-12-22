@@ -1,225 +1,111 @@
-// tmux window strip synchronization: prefers real-time SSE (/api/tmux/watch, ~15ms updates via
-// tmux wait-for hooks) and falls back automatically to 4 s polling when SSE is unavailable or
-// disconnected. Two consecutive definite "no tmux" answers stop polling until the next kick;
-// transient failures (network, 5xx) never clear the strip. The list is republished only on change.
+// tmux window strip synchronization: demand-owned SSE (/api/tmux/watch) with single-flight 4 s
+// fallback GETs. Two definite "no tmux" answers stop polling; one ingress fences older GETs.
 
-import { createWatchClient } from '../shared/events.js';
+import { createDemandWatch, createWatchClient, observeSnapshot } from '../shared/events.js';
 
-const POLL_MS = 4000;
-const FOCUS_THROTTLE_MS = 3000;
-const STOP_AFTER_NO_TMUX = 2;
-const WATCH_RECONNECT_BASE_MS = 1500;
-const WATCH_RECONNECT_MAX_MS = 15000;
+const POLL_MS = 4000, FOCUS_THROTTLE_MS = 3000, STOP_AFTER_NO_TMUX = 2;
+const WATCH_RECONNECT_BASE_MS = 1500, WATCH_RECONNECT_MAX_MS = 15000;
 
+/** Extract the authoritative window list from an available tmux snapshot. */
+export function readTmuxWindowList(data) {
+  if (data?.ok !== true) return null;
+  return Array.isArray(data.ws) ? data.ws : Array.isArray(data.windows) ? data.windows : null;
+}
+
+/** Synchronize tmux windows via demand-owned SSE + single-flight fallback GETs. */
 export function createTmuxPoller({
-  fetchWindows,
-  onList,
-  isWanted = () => true,
-  watchUrl = null,
-  watchFactory = null,
-  setRepeat = (fn, ms) => setInterval(fn, ms),
-  clearRepeat = (id) => clearInterval(id),
-  setTimer = (fn, ms) => setTimeout(fn, ms),
-  clearTimer = (id) => clearTimeout(id),
-  now = () => Date.now(),
+  fetchWindows, onList, isWanted = () => true, watchUrl = null, watchFactory = null,
+  setRepeat = (fn, ms) => setInterval(fn, ms), clearRepeat = (id) => clearInterval(id),
+  setTimer = (fn, ms) => setTimeout(fn, ms), clearTimer = (id) => clearTimeout(id), now = () => Date.now(),
 } = {}) {
-  if (typeof fetchWindows !== 'function' || typeof onList !== 'function') {
-    throw new TypeError('Expected fetchWindows and onList callbacks.');
-  }
-  let timer = null;
-  let watchClient = null;
-  let watchOpen = false;
-  let watchReconnectTimer = null;
-  let watchReconnectDelay = WATCH_RECONNECT_BASE_MS;
-  let fails = 0;
-  let key = '';
-  let epoch = 0;
-  let focusAt = Number.NEGATIVE_INFINITY;
-  let disposed = false;
-
-  function resolveWatchFactory() {
-    if (!watchUrl) return null;
-    if (typeof watchFactory === 'function') return watchFactory;
-    return typeof globalThis.EventSource === 'function' ? (url) => new globalThis.EventSource(url) : null;
-  }
-
-  function stopPollTimer() {
-    if (timer !== null) {
-      clearRepeat(timer);
-      timer = null;
-    }
-  }
-
-  function ensurePollTimer() {
-    if (disposed || timer !== null || !isWanted()) return;
-    timer = setRepeat(() => { void poll(); }, POLL_MS);
-  }
-
-  function clearWatchReconnect() {
-    if (watchReconnectTimer !== null) {
-      clearTimer(watchReconnectTimer);
-      watchReconnectTimer = null;
-    }
-  }
-
-  function stopWatch() {
-    clearWatchReconnect();
-    watchOpen = false;
-    const client = watchClient;
-    watchClient = null;
-    if (client) {
-      try { client.close(); } catch {}
-    }
-  }
-
-  function stop() {
-    stopPollTimer();
-    stopWatch();
-  }
+  if (typeof fetchWindows !== 'function' || typeof onList !== 'function') throw new TypeError('Expected fetchWindows and onList callbacks.');
+  let repeatTimer = null, watch = null, watchOpen = false, watchWanted = false, fails = 0, key = '';
+  let focusAt = Number.NEGATIVE_INFINITY, disposed = false, allowWhileWatching = false;
+  const timers = { setTimeout: setTimer, clearTimeout: clearTimer };
+  const resolveFactory = () => (!watchUrl ? null : typeof watchFactory === 'function' ? watchFactory
+    : typeof globalThis.EventSource === 'function' ? (url) => new globalThis.EventSource(url) : null);
+  const stopPollTimer = () => { if (repeatTimer !== null) { clearRepeat(repeatTimer); repeatTimer = null; } };
+  const ensurePollTimer = () => { if (!disposed && repeatTimer === null && isWanted()) repeatTimer = setRepeat(() => { void poll(); }, POLL_MS); };
 
   function applyPayload(data, { fromWatch = false } = {}) {
     if (!data || typeof data !== 'object' || typeof data.ok !== 'boolean') return;
-    if (data.ok !== true || !Array.isArray(data.ws)) {
-      const had = key !== '';
-      key = '';
-      if (fromWatch) {
-        if (had || fails === 0) onList([]);
-        fails = Math.max(fails, 1);
-        return;
-      }
-      fails += 1;
-      if (had || fails === 1) onList([]);
-      if (fails >= STOP_AFTER_NO_TMUX) stop();
+    const rawList = readTmuxWindowList(data);
+    if (!rawList) {
+      const had = key !== ''; key = '';
+      if (fromWatch) { if (had || fails === 0) onList([]); fails = Math.max(fails, 1); return; }
+      fails += 1; if (had || fails === 1) onList([]); if (fails >= STOP_AFTER_NO_TMUX) stop();
       return;
     }
     fails = 0;
-    const next = JSON.stringify(data.ws);
-    if (next === key) return;
-    key = next;
-    onList(data.ws);
+    const next = JSON.stringify(rawList);
+    if (next !== key) { key = next; onList(rawList); }
   }
 
-  function scheduleWatchReconnect() {
-    if (disposed || !watchUrl || !isWanted() || watchClient || watchReconnectTimer !== null) return;
-    const delay = watchReconnectDelay;
-    watchReconnectDelay = Math.min(watchReconnectDelay * 2, WATCH_RECONNECT_MAX_MS);
-    watchReconnectTimer = setTimer(() => {
-      watchReconnectTimer = null;
-      if (!disposed && isWanted() && !watchClient) startWatch();
-    }, delay);
+  const observer = observeSnapshot({
+    want: () => !disposed && isWanted(),
+    read: ({ signal }) => fetchWindows({ signal }),
+    accept(res) {
+      const allow = allowWhileWatching; allowWhileWatching = false;
+      if ((!watchOpen || allow) && res?.ok) applyPayload(res.data);
+    },
+    onError: () => { allowWhileWatching = false; },
+    timers,
+  });
+
+  function applyWatch(data) {
+    watchOpen = true; stopPollTimer(); allowWhileWatching = false; observer.invalidate();
+    applyPayload(data, { fromWatch: true });
   }
 
-  function startWatch() {
-    if (disposed || watchClient) return Boolean(watchClient);
-    const factory = resolveWatchFactory();
-    if (!factory) return false;
-    clearWatchReconnect();
-    try {
-      watchClient = createWatchClient({
-        url: watchUrl,
-        eventSourceFactory: factory,
-        onEvent: (data) => {
-          if (disposed) return;
-          watchOpen = true;
-          watchReconnectDelay = WATCH_RECONNECT_BASE_MS;
-          stopPollTimer();
-          applyPayload(data, { fromWatch: true });
-        },
-        onResync: (data) => {
-          if (disposed) return;
-          watchOpen = true;
-          watchReconnectDelay = WATCH_RECONNECT_BASE_MS;
-          stopPollTimer();
-          if (data && typeof data.ok === 'boolean') applyPayload(data, { fromWatch: true });
-          else void poll({ allowWhileWatching: true });
-        },
-        onStatus: (status) => {
-          if (disposed) return;
-          if (status === 'open') {
-            watchOpen = true;
-            watchReconnectDelay = WATCH_RECONNECT_BASE_MS;
-            stopPollTimer();
-          } else if (status === 'reconnecting') {
-            watchOpen = false;
-            ensurePollTimer();
-          } else if (status === 'closed') {
-            if (!watchClient) return;
-            watchClient = null;
-            watchOpen = false;
-            ensurePollTimer();
-            scheduleWatchReconnect();
-          }
-        },
-      });
-      return true;
-    } catch {
-      watchClient = null;
-      watchOpen = false;
-      return false;
-    }
+  function ensureWatch() {
+    if (watch) return watch;
+    const factory = resolveFactory();
+    if (!factory) return null;
+    watch = createDemandWatch({
+      open: (cbs) => createWatchClient({ url: watchUrl, eventSourceFactory: factory, ...cbs }),
+      onEvent: applyWatch,
+      onResync(data) { applyWatch(data); if (typeof data?.ok !== 'boolean') void poll({ allowWhileWatching: true }); },
+      onStatus(status) {
+        if (disposed) return;
+        if (status === 'open') { watchOpen = true; stopPollTimer(); }
+        else if (status === 'reconnecting' || status === 'closed') { watchOpen = false; if (watchWanted) ensurePollTimer(); }
+      },
+      reconnect: Object.assign((n) => Math.min(WATCH_RECONNECT_MAX_MS, WATCH_RECONNECT_BASE_MS * 2 ** n), { timers, resumeCursor: false }),
+    });
+    return watch;
   }
 
-  async function poll({ allowWhileWatching = false } = {}) {
-    if (disposed) return;
-    const ep = epoch;
-    let res;
-    try {
-      res = await fetchWindows();
-    } catch {
-      return;
-    }
-    if (disposed || ep !== epoch || (watchOpen && !allowWhileWatching)) return;
-    if (!res?.ok) return;
-    applyPayload(res.data);
+  function stop() { watchWanted = watchOpen = allowWhileWatching = false; stopPollTimer(); observer.suspend(); watch?.stop(); }
+
+  async function poll({ allowWhileWatching: allow = false } = {}) {
+    if (disposed || !isWanted() || (watchOpen && !allow)) return null;
+    if (allow) allowWhileWatching = true;
+    return observer.wake({ join: true });
   }
 
   function kick() {
     if (disposed) return;
     fails = 0;
-    if (!isWanted()) {
-      epoch += 1;
-      stop();
-      key = '';
-      return;
+    if (!isWanted()) { stop(); key = ''; return; }
+    const w = ensureWatch();
+    if (w) {
+      if (!watchWanted) { watchWanted = true; w.start(); if (!watchOpen) { ensurePollTimer(); void poll(); } return; }
+      if (watchOpen) return;
+      w.kick();
     }
-    if (watchUrl && resolveWatchFactory()) {
-      if (!watchClient) {
-        if (startWatch()) {
-          // Keep polling as a fallback until the SSE stream opens, and fetch immediately once.
-          ensurePollTimer();
-          void poll();
-          return;
-        }
-      } else if (watchOpen) {
-        return;
-      }
-    }
-    ensurePollTimer();
-    void poll();
+    ensurePollTimer(); void poll();
   }
 
-  // Window focus re-probes only when both SSE and polling are stopped (e.g. tmux was absent), throttled.
   function focusKick() {
-    if (disposed || timer !== null || watchOpen) return;
-    const t = now();
-    if (t - focusAt < FOCUS_THROTTLE_MS) return;
-    focusAt = t;
-    kick();
-  }
-
-  function dispose() {
-    disposed = true;
-    epoch += 1;
-    stop();
+    if (disposed || repeatTimer !== null || watchOpen) return;
+    const t = now(); if (t - focusAt < FOCUS_THROTTLE_MS) return;
+    focusAt = t; kick();
   }
 
   return {
-    get polling() { return timer !== null || watchOpen; },
+    get polling() { return repeatTimer !== null || watchOpen; },
     get watching() { return watchOpen; },
-    kick,
-    focusKick,
-    poll,
-    stop,
-    dispose,
+    kick, focusKick, poll, refresh: () => poll({ allowWhileWatching: true }), stop,
+    dispose() { disposed = true; watchWanted = false; watchOpen = false; stopPollTimer(); observer.dispose(); watch?.dispose(); watch = null; },
   };
 }

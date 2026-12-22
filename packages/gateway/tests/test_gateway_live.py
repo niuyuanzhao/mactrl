@@ -26,10 +26,11 @@ from mpgateway.admission import AdmissionBarrier
 from mpgateway.app import create_gateway_app
 from mpgateway.config import CandidateSpec, GatewayConfig, GatewayConfigLoader, RouteSpec
 from mpgateway.executor import GatewayExecutor
-from mpgateway.routing import RouteRunner
+from mpgateway.failures import classify_http_failure
 from mpgateway.providers import ProviderRequest
+from mpgateway.routing import RouteRunner
 from mpgateway.telemetry import BoundedTelemetrySink
-from mpgateway.transport import EgressDeniedError, HttpxUpstreamTransport, UpstreamHttpError, UpstreamRedirectError
+from mpgateway.transport import EgressDeniedError, HttpxUpstreamTransport, UpstreamRedirectError
 
 FIRST_SSE = b'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"text":"hello"}}\n\n'
 SECOND_SSE = b'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"text":" world"}}\n\n'
@@ -275,11 +276,11 @@ def test_disallowed_private_egress_rejected_before_secret_resolution_or_dial(tmp
                     dialect="anthropic",
                     candidate_id=candidate.id,
                 )
-                with pytest.raises(EgressDeniedError):
-                    await transport.send_json(req, timeout=2.0)
-                with pytest.raises(EgressDeniedError):
-                    async for _ in transport.stream_candidate(candidate, "anthropic", PROMPT, timeout=2.0):
-                        pass
+                with transport.candidate_scope("live-route", candidate):
+                    with pytest.raises(EgressDeniedError):
+                        await transport.send_json(req, timeout=2.0)
+                    with pytest.raises(EgressDeniedError):
+                        await transport.send_stream(req, timeout=2.0)
             finally:
                 await transport.aclose()
 
@@ -393,16 +394,18 @@ def test_secret_canary_never_leaks_in_http_errors_or_exceptions(tmp_path: Path) 
             candidate_specs={candidate.id: candidate},
         )
 
-        # Direct transport stream_candidate classifies non-2xx into sanitized UpstreamHttpError.
         async def run_direct() -> None:
             try:
-                with pytest.raises(UpstreamHttpError) as exc_info:
-                    async for _ in transport.stream_candidate(candidate, "anthropic", PROMPT, timeout=2.0):
-                        pass
-                assert exc_info.value.failure.category == "permission"
-                assert exc_info.value.failure.http_status == 401
-                assert secret_canary not in str(exc_info.value)
-                assert secret_canary not in repr(exc_info.value.failure)
+                req = GatewayExecutor().prepare(candidate, PROMPT)
+                with transport.candidate_scope("live-route", candidate):
+                    response = await transport.send_stream(req, timeout=2.0)
+                assert response.status_code == 401 and response.stream is None
+                assert b"invalid api key echoed back: [redacted]" in response.body
+                assert secret_canary.encode() not in response.body
+                failure = classify_http_failure(response.status_code, response.headers, response.body)
+                assert failure.category == "permission" and failure.http_status == 401
+                assert secret_canary not in failure.safe_message
+                assert secret_canary not in repr(failure)
             finally:
                 await transport.aclose()
 
@@ -1591,3 +1594,120 @@ def test_redirect_is_non_retryable_and_fails_over_without_resending_secret(tmp_p
     assert "redir-primary" not in gw_app.state.health.cooldowns()
 
 
+def test_forward_request_trust_profile_headers_status_redaction_and_errors() -> None:
+    """forward_request shares _exchange but preserves non-routed status/encoding, auth rules, and sanitized errors."""
+    canary = "canary-forward-secret-9988"
+    seen_headers: list[dict[str, str]] = []
+    closed_count = 0
+    mode = "ok"
+
+    class _TrackedStream(httpx.AsyncByteStream):
+        def __init__(self, chunks: list[bytes], *, fail_exc: Exception | None = None) -> None:
+            self._chunks = chunks
+            self._fail_exc = fail_exc
+
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            for chunk in self._chunks:
+                yield chunk
+            if self._fail_exc is not None:
+                raise self._fail_exc
+
+        async def aclose(self) -> None:
+            nonlocal closed_count
+            closed_count += 1
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_headers.append(dict(request.headers))
+        if mode == "timeout":
+            raise httpx.ReadTimeout(f"timeout {canary}", request=request)
+        if mode == "redirect":
+            return httpx.Response(302, headers={"location": "https://other.invalid/x"},
+                                  stream=_TrackedStream([b"redirect ", canary.encode(), b" tail"]))
+        if mode == "gzip_error":
+            return httpx.Response(502, headers={"content-encoding": "gzip"},
+                                  stream=_TrackedStream([b"echo=", canary.encode(), b"0123456789abcdef"]))
+        if mode == "over_limit":
+            return httpx.Response(200, stream=_TrackedStream([b"x" * 64]))
+        return httpx.Response(200, stream=_TrackedStream([b'{"ok":true}']))
+
+    async def run() -> None:
+        nonlocal mode
+        broker = CredentialBroker(env={"FWD_KEY": canary})
+        mock_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        transport = HttpxUpstreamTransport(
+            broker,
+            egress_policy=EgressPolicy(allow_private=True),
+            client=mock_client,
+            secret_refs={"FWD_KEY": SecretRef(name="FWD_KEY", source="env", location="FWD_KEY")},
+            max_json_bytes=32,
+            max_error_bytes=40,
+        )
+        try:
+            # Egress denial runs before secret lookup or dispatch.
+            strict = HttpxUpstreamTransport(
+                broker,
+                egress_policy=EgressPolicy(allow_private=False),
+                client=mock_client,
+                secret_refs={"FWD_KEY": SecretRef(name="FWD_KEY", source="env", location="FWD_KEY")},
+            )
+            try:
+                with pytest.raises(EgressDeniedError):
+                    await strict.forward_request("POST", "http://127.0.0.1:9999/v1/messages", {},
+                                                 secret_ref_name="FWD_KEY")
+                assert seen_headers == []
+            finally:
+                await strict.aclose()
+
+            # Messages path receives both Bearer and x-api-key; Host is stripped; identity encoding defaulted.
+            res = await transport.forward_request(
+                "post", "http://127.0.0.1:9999/v1/messages/count_tokens",
+                {"Host": "spoofed.example", "X-Custom": "1"}, b"{}", secret_ref_name="FWD_KEY",
+            )
+            assert res.status_code == 200 and res.body == b'{"ok":true}'
+            assert seen_headers[-1]["authorization"] == f"Bearer {canary}"
+            assert seen_headers[-1]["x-api-key"] == canary
+            assert seen_headers[-1]["accept-encoding"] == "identity"
+            assert seen_headers[-1].get("host") != "spoofed.example"
+
+            # Non-messages path gets Bearer only (not x-api-key); 3xx returns raw status and redacts secret.
+            mode = "redirect"
+            redir = await transport.forward_request("GET", "http://127.0.0.1:9999/v1/models", {},
+                                                    secret_ref_name="FWD_KEY")
+            assert redir.status_code == 302 and redir.headers["location"] == "https://other.invalid/x"
+            assert redir.body == b"redirect [redacted] tail" and canary.encode() not in redir.body
+            assert "x-api-key" not in seen_headers[-1]
+
+            # Forward path does not reject non-identity content-encoding, still truncates and redacts errors.
+            mode = "gzip_error"
+            err = await transport.forward_request("POST", "http://127.0.0.1:9999/v1/other", {},
+                                                  secret_ref_name="FWD_KEY")
+            assert err.status_code == 502 and err.headers["content-encoding"] == "gzip"
+            assert canary.encode() not in err.body and b"[redacted]" in err.body
+
+            # 2xx respects max_json_bytes and closes response; transport errors sanitize chained httpx exceptions.
+            mode = "over_limit"
+            with pytest.raises(RuntimeError, match="exceeded byte limit"):
+                await transport.forward_request("GET", "http://127.0.0.1:9999/v1/models", {})
+
+            mode = "timeout"
+            with pytest.raises(TimeoutError) as exc_info:
+                await transport.forward_request("GET", "http://127.0.0.1:9999/v1/models", {},
+                                                secret_ref_name="FWD_KEY")
+            assert exc_info.value.__context__ is None and exc_info.value.__cause__ is None
+            assert canary not in str(exc_info.value) and canary not in repr(exc_info.value)
+
+            # Streaming success propagates max_body_bytes from transport._max_json_bytes.
+            mode = "ok"
+            stream_resp = await transport.send_stream(
+                ProviderRequest(url="http://127.0.0.1:9999/v1/messages", headers={}, body=PROMPT,
+                                dialect="anthropic", candidate_id="c1"),
+                timeout=2.0,
+            )
+            assert stream_resp.max_body_bytes == 32 and stream_resp.stream is not None
+            await stream_resp.stream.aclose()
+            assert closed_count == 5
+        finally:
+            await transport.aclose()
+            await mock_client.aclose()
+
+    asyncio.run(run())

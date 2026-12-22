@@ -767,6 +767,7 @@ def test_vecstate_zero_layout_retries_then_reuses_the_same_vector(edge_workspace
             const { createFigureController } = await import('/static/translate/figures.js');
             const state = { srcKind: 'pdf', rel: 'vector.pdf' };
             const controller = createFigureController({document, getState: () => state, IntersectionObserver: null});
+            const { tryVector } = controller._internal;
             const holder = document.createElement('div');
             const raster = document.createElement('canvas');
             holder.style.width = '320px';
@@ -776,18 +777,18 @@ def test_vecstate_zero_layout_retries_then_reuses_the_same_vector(edge_workspace
             const crop = {left: 9, top: 19, width: 42, height: 62};
             const unit = {page: 1, exact: true};
             try {
-                const hidden = await controller.tryVector(unit, holder, crop);
+                const hidden = await tryVector(unit, holder, crop);
                 const untouched = holder.firstChild === raster && Object.keys(unit).length === 2;
                 holder.hidden = false;
-                const visible = await controller.tryVector(unit, holder, crop);
+                const visible = await tryVector(unit, holder, crop);
                 const first = holder.querySelector('svg')?.outerHTML;
                 holder.replaceChildren(raster);
-                const cached = await controller.tryVector(unit, holder, crop);
+                const cached = await tryVector(unit, holder, crop);
                 const identical = !!first && first === holder.querySelector('svg')?.outerHTML;
                 const SVG = !!unit.vecSvg && unit.vector === true;
                 state.rel = 'blank-crop.pdf';
                 holder.replaceChildren(raster);
-                const empty = await controller.tryVector({page: 1, exact: true}, holder, crop);
+                const empty = await tryVector({page: 1, exact: true}, holder, crop);
                 return {hidden, untouched, visible, cached, identical, SVG, empty, raster: holder.firstChild === raster};
             } finally {
                 controller.reset();

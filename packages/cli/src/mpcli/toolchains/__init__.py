@@ -9,7 +9,7 @@ from typing import Any
 
 import typer
 
-from mpcli.cli_support import ConfigDirOption, DryRunFlag, JsonFlag, OptionalProfilePath, resolve_profile_arg, run_named_phase
+from mpcli.cli_support import register_phase_command
 from mpcli.machine import MachineContext
 
 
@@ -62,16 +62,4 @@ def register_commands(app: typer.Typer) -> None:
         ("sync-node", "node", "Roll Node to the latest LTS and sync npm globals."),
         ("sync-rust", "rust", "Update the Rust stable toolchain and sync cargo crates."),
     ):
-        def make(phase: str):
-            def callback(
-                ctx: typer.Context,
-                profile: OptionalProfilePath = None,
-                config_dir: ConfigDirOption = None,
-                dry_run: DryRunFlag = False,
-                json_output: JsonFlag = False,
-            ) -> None:
-                target = resolve_profile_arg(profile, config_dir, json_output=json_output)
-                run_named_phase(ctx, target, phase, dry_run=dry_run, json_output=json_output)
-            callback.__doc__ = doc
-            return callback
-        app.command(command, hidden=True)(make(phase))
+        register_phase_command(app, command, phase, help_text=doc, hidden=True)

@@ -43,6 +43,7 @@ mpcontainers = "src/mpcontainers"
 "mpcontainers.assets.images" = "images"
 
 [tool.setuptools.package-data]
+mpcontainers = ["mactrl-plugin.yaml"]
 "mpcontainers.assets.compose" = ["*"]
 "mpcontainers.assets.images" = ["*"]
 "mpcontainers.assets.images.aistudio2api" = ["*"]

@@ -4,6 +4,7 @@
 // states (unreachable / stage 1 failed / stage 2 failed with English shown / translated with
 // yellow fallback blocks). Markdown always goes through md-dom; no HTML string is ever assigned.
 // Figure, asset band and figure-placement rendering are hooks for the figure renderer.
+import { cancelInlineConfirmation, confirmInline } from '../shared/ui.js';
 import {
   FIG_ANY, composePage, contClean, neighbour, pageBlocks, pairListItems, stripListMarker,
 } from './stages.js';
@@ -385,32 +386,24 @@ export function createTranslationStream({
     bar.classList.toggle('done', done >= total);
   }
 
-  /** Inline confirmation bar (no native dialogs). Resolves true on OK, false on cancel/replace. */
-  let pendingAsk = null;
+  /** Inline confirmation bar backed by shared confirmInline; resolves true on OK, false on cancel/replace/detach. */
   function ask(message, okText = S.askContinue) {
-    pendingAsk?.(false);
-    return new Promise((resolve) => {
-      const box = el('div', 'tp-ask');
-      const yes = el('button', '', okText);
-      const no = el('button', 'ghost', S.askCancel);
-      yes.type = 'button';
-      no.type = 'button';
-      const done = (v) => {
-        if (pendingAsk === done) pendingAsk = null;
-        box.remove();
-        resolve(v);
-      };
-      pendingAsk = done;
-      setClick(yes, () => done(true));
-      setClick(no, () => done(false));
-      box.append(el('span', '', message), no, yes);
-      root.appendChild(box);
-    });
+    const promise = confirmInline(root, { message, confirmLabel: okText, cancelLabel: S.askCancel });
+    const dialog = root.lastChild;
+    if (dialog?.classList?.contains?.('inline-confirmation')) {
+      dialog.classList.add('tp-ask');
+      const [title, confirmBtn, cancelBtn] = dialog.children;
+      if (cancelBtn && confirmBtn) {
+        cancelBtn.classList.add('ghost');
+        dialog.replaceChildren(title, cancelBtn, confirmBtn);
+      }
+    }
+    return promise;
   }
 
   return {
     root, flow, render, paintPage, paintResult, paintBlocks, paintBar, ask, zhOf, setError,
     setShow(mode) { root.dataset.show = mode; },
-    clear() { flow.replaceChildren(); bar?.remove(); bar = null; },
+    clear() { cancelInlineConfirmation(root); flow.replaceChildren(); bar?.remove(); bar = null; },
   };
 }

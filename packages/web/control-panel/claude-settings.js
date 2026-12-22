@@ -101,21 +101,21 @@ export function createClaudePage(kit) {
   const { api, el } = kit;
   const root = el('div', 'cp-pane cp-claude');
 
+  const OBS_KEY = 'claude:load';
   let cst = null;          // server state, the single source of truth (never edited locally)
   let cedit = null;        // env key being edited; '' = adding a new key; null = not editing
   let mcp = null;          // GET /api/claude/mcp result
   let mcpAdd = false;      // the "add MCP" row is open
   let mcpHealth = null;    // GET /api/claude/mcp/health result (slow, separate leg)
   const copen = new Set(); // expanded hook rows (all collapsed by default)
-  let ctl = null;          // AbortController of the current read chain
   let gen = 0;             // bumped by every reset: writes started earlier do not repaint
   let isOpen = false;
+  let mcpRowsNode = null;
+  let addMcpBtn = null;
 
   function stopClaude() {
-    if (ctl) {
-      ctl.abort();
-      ctl = null;
-    }
+    kit.cancelObservation(OBS_KEY);
+    kit.cancelObservation(`${OBS_KEY}:mcp`);
   }
 
   function resetClaude() {
@@ -126,110 +126,93 @@ export function createClaudePage(kit) {
     mcp = null;
     mcpAdd = false;
     mcpHealth = null;
+    mcpRowsNode = addMcpBtn = null;
     copen.clear();
   }
 
-  const stale = (c) => c.signal.aborted || ctl !== c;
-
   async function loadClaude(forceHealth) {
     stopClaude();
-    const c = new AbortController();
-    ctl = c;
-    const res = await api.getJson('/api/claude/settings', { signal: c.signal });
-    if (stale(c)) return;
-    if (kit.isAuth(res)) return;
-    if (res.kind === 'network') {
-      kit.failIn(root, STRINGS.unreachable);
-      return;
-    }
-    if (!res.ok) {
-      kit.failIn(root, STRINGS.http(res.status));
-      return;
-    }
-    if (!res.data || typeof res.data !== 'object') {
-      kit.failIn(root, STRINGS.notJson);
-      return;
-    }
-    cst = res.data;
-    paintClaude();
-    loadMcp(forceHealth, c);   // separate leg: each fails on its own
+    await kit.observe(OBS_KEY, async ({ signal, current }) => {
+      const res = await api.getJson('/api/claude/settings', { signal });
+      if (!current() || kit.isAuth(res)) return null;
+      if (res.kind === 'network') { kit.failIn(root, STRINGS.unreachable); return null; }
+      if (!res.ok) { kit.failIn(root, STRINGS.http(res.status)); return null; }
+      if (!res.data || typeof res.data !== 'object') { kit.failIn(root, STRINGS.notJson); return null; }
+      cst = res.data;
+      paintClaude();
+      await runMcpChain(Boolean(forceHealth), signal, current);
+      return true;
+    });
   }
 
-  async function loadMcp(forceHealth, parentCtl) {
-    let c = parentCtl || ctl;
-    if (!c) {
-      c = new AbortController();
-      ctl = c;
-    }
-    const res = await api.getJson('/api/claude/mcp', { signal: c.signal });
-    if (stale(c)) return;
-    if (kit.isAuth(res)) return;
+  async function runMcpChain(forceHealth, signal, current) {
+    const res = await api.getJson('/api/claude/mcp', { signal });
+    if (!current() || kit.isAuth(res)) return;
     if (res.kind === 'network' || (res.ok && (!res.data || typeof res.data !== 'object'))) {
       mcp = { servers: [], error: STRINGS.mcpUnreachable };
     } else {
       mcp = res.ok ? res.data : { servers: [], error: STRINGS.http(res.status) };
     }
-    paintClaude();
-    loadMcpHealth(!!forceHealth, c);   // slow (it really connects), so the list paints first
-  }
-
-  // The only observation on this page of whether a server actually works.
-  async function loadMcpHealth(force, parentCtl) {
-    const c = parentCtl || ctl;
-    const url = force ? '/api/claude/mcp/health?force=1' : '/api/claude/mcp/health';
-    const res = await api.getJson(url, { signal: c.signal, timeoutMs: HEALTH_TIMEOUT_MS });
-    if (stale(c)) return;
-    if (kit.isAuth(res)) return;
-    const health = res.ok && res.data && typeof res.data === 'object' ? res.data.health : null;
+    patchMcpCard();
+    const url = forceHealth ? '/api/claude/mcp/health?force=1' : '/api/claude/mcp/health';
+    const healthRes = await api.getJson(url, { signal, timeoutMs: HEALTH_TIMEOUT_MS });
+    if (!current() || kit.isAuth(healthRes)) return;
+    const health = healthRes.ok && healthRes.data && typeof healthRes.data === 'object' ? healthRes.data.health : null;
     mcpHealth = health && typeof health === 'object' ? health : {};
-    if (isOpen) paintClaude();
+    if (isOpen) patchMcpCard();
   }
 
-  // Shared write leg: disable the button, POST, then hand back {res, d, note} unless the page was
-  // reset meanwhile (null), the session expired (null, silent) or the request never left (null,
-  // button re-enabled, page-level error).
-  async function writeOnce(path, body, btn, sendFailed, opts) {
-    const started = gen;
-    if (btn) btn.disabled = true;
-    const res = await api.postJson(path, body, opts);
-    if (started !== gen || kit.isAuth(res)) return null;
-    if (res.kind === 'network') {
-      if (btn) btn.disabled = false;
-      kit.failIn(root, sendFailed);
-      return null;
+  async function loadMcp(forceHealth) {
+    await kit.observe(`${OBS_KEY}:mcp`, ({ signal, current }) => runMcpChain(Boolean(forceHealth), signal, current));
+  }
+
+  function patchMcpCard() {
+    if (!cst) return;
+    // Patch only the MCP card and its Add button so an active env/tier editor draft is never clobbered.
+    if (!mcpRowsNode?.parentNode) { paintClaude(); return; }
+    mcpRowsNode.replaceChildren();
+    if (!mcp) mcpRowsNode.appendChild(el('div', 'cwhy', STRINGS.loading));
+    else {
+      if (mcp.error) mcpRowsNode.appendChild(el('div', 'cbad', mcp.error));
+      for (const sv of Array.isArray(mcp.servers) ? mcp.servers : []) mcpRowsNode.appendChild(mcpRow(sv));
+      if (!mcpRowsNode.firstChild) mcpRowsNode.appendChild(el('div', 'cwhy', STRINGS.noServers));
     }
-    const d = res.data && typeof res.data === 'object' ? res.data : {};
-    return { res, d, note: res.ok ? '' : (d.detail || STRINGS.http(res.status)) };
+    if (addMcpBtn) addMcpBtn.disabled = !mcp || !!mcp.error;
   }
 
-  async function saveMcp(op, btn) {
-    const got = await writeOnce('/api/claude/mcp', op, btn, STRINGS.sendFailed, { timeoutMs: MCP_WRITE_TIMEOUT_MS });
-    if (!got) return;
-    if (got.d.servers) mcp = got.d;
-    mcpAdd = false;
-    paintClaude(got.note);
-    if (!got.d.servers) await loadMcp();
-  }
-
-  // One write. Success or failure, repaint from the state the server returns: a locally guessed
-  // state could show a switch position the file does not have.
-  async function saveClaude(op, btn) {
-    if (!cst) return false;
-    const got = await writeOnce('/api/claude/settings/save', { base: cst.hash, ...op }, btn, STRINGS.writeSendFailed);
-    if (!got) return false;
-    if (got.d.state) cst = got.d.state;
-    cedit = null;
-    paintClaude(got.note);
-    if (!got.res.ok && !got.d.state) await loadClaude();   // no state came back: reread once
-    return got.res.ok;
+  // Admit 409 replies for authoritative repaint/readback, never resending the operation.
+  function saveClaude(op, btn, scope = 'settings') {
+    if (!cst) return;
+    const started = gen, isMcp = scope === 'mcp';
+    return kit.postAction(isMcp ? '/api/claude/mcp' : '/api/claude/settings/save',
+      isMcp ? op : { base: cst.hash, ...op }, btn, {
+        busy: null, holdDisabled: true, timeoutMs: isMcp ? MCP_WRITE_TIMEOUT_MS : undefined,
+        interpret(res, target) {
+          if (started !== gen) return { handled: true };
+          if (res.kind === 'network') {
+            target.disabled = false;
+            kit.failIn(root, isMcp ? STRINGS.sendFailed : STRINGS.writeSendFailed);
+            return { handled: true };
+          }
+          return { ok: true };
+        },
+        async after(data, res) {
+          if (isMcp) {
+            if (data.servers) mcp = data;
+            mcpAdd = false;
+          } else {
+            if (data.state) cst = data.state;
+            cedit = null;
+          }
+          paintClaude(res.ok ? '' : data.detail || STRINGS.http(res.status));
+          if (isMcp && !data.servers) await loadMcp();
+          else if (!isMcp && !res.ok && !data.state) await loadClaude();
+        },
+      });
   }
 
   function card(title) {
-    const c = el('div', 'svc-rt');
-    const hd = el('div', 'rt-hd');
-    hd.appendChild(kit.clipped('div', 'rt-nm', title));
-    c.appendChild(hd);
-    return c;
+    return kit.card({ title, tag: 'div', titleTag: 'div' }).node;
   }
 
   function cancelEdit() {
@@ -280,146 +263,92 @@ export function createClaudePage(kit) {
   }
 
   function envRow(e, dead) {
-    const row = el('div', 'cenv');
-    const left = el('div');
-    left.appendChild(el('div', 'cek', e.key));
-    const btns = el('div');
-
-    if (cedit === e.key) {
-      const inp = el('input', 'hin');
-      inp.type = 'text';
-      // A masked key has no value to prefill: the server never returns it.
-      inp.placeholder = e.secret ? STRINGS.secretPlaceholder(e.len) : '';
-      if (!e.secret) inp.value = e.value || '';
-      left.appendChild(inp);
-      const save = kit.button(STRINGS.save, '', '', () => saveClaude({ env: { set: { [e.key]: inp.value } } }, save));
+    const row = el('div', 'cenv'), left = el('div'), btns = el('div');
+    if (e) left.appendChild(el('div', 'cek', e.key));
+    if (!e || cedit === e.key) {
+      const key = e ? null : el('input', 'hin');
+      if (key) { key.placeholder = STRINGS.envKeyPlaceholder; left.appendChild(key); }
+      const value = el('input', 'hin');
+      value.placeholder = e?.secret ? STRINGS.secretPlaceholder(e.len) : e ? '' : STRINGS.envValuePlaceholder;
+      if (e && !e.secret) value.value = e.value || '';
+      left.appendChild(value);
+      const save = kit.button(e ? STRINGS.save : STRINGS.add, '', '', () =>
+        saveClaude({ env: { set: { [e?.key ?? key.value.trim()]: value.value } } }, save));
       btns.append(kit.button(STRINGS.cancel, '', '', cancelEdit), save);
-      kit.later(() => inp.focus(), 0);
+      kit.later(() => (key ?? value).focus(), 0);
     } else {
       left.appendChild(el('div', `cev${e.secret ? ' mask' : ''}`, e.secret ? STRINGS.masked(e.len) : (e.value || '')));
-      const ed = kit.button(STRINGS.editIcon, 'cico', e.editable ? STRINGS.editTitle : STRINGS.notAllowlisted, () => {
-        cedit = e.key;
-        paintClaude();
-      });
-      ed.disabled = !!dead || !e.editable;
+      const ed = kit.button(STRINGS.editIcon, 'cico', e.editable ? STRINGS.editTitle : STRINGS.notAllowlisted, () => { cedit = e.key; paintClaude(); });
       const rm = kit.button(STRINGS.removeIcon, 'cico', STRINGS.removeEnvTitle, async () => {
-        if (!await kit.askInline(rm, STRINGS.confirmDelete(e.key))) return;
-        await saveClaude({ env: { unset: [e.key] } }, rm);
+        if (await kit.askInline(rm, STRINGS.confirmDelete(e.key))) await saveClaude({ env: { unset: [e.key] } }, rm);
       });
-      rm.disabled = !!dead || !e.editable;
+      ed.disabled = rm.disabled = !!dead || !e.editable;
       btns.append(ed, rm);
     }
     row.append(left, btns);
     return row;
   }
 
-  function newEnvRow() {
-    const row = el('div', 'cenv');
-    const left = el('div');
-    const ki = el('input', 'hin');
-    ki.placeholder = STRINGS.envKeyPlaceholder;
-    const vi = el('input', 'hin');
-    vi.placeholder = STRINGS.envValuePlaceholder;
-    left.append(ki, vi);
-    const btns = el('div');
-    const add = kit.button(STRINGS.add, '', '', () => saveClaude({ env: { set: { [ki.value.trim()]: vi.value } } }, add));
-    btns.append(kit.button(STRINGS.cancel, '', '', cancelEdit), add);
-    row.append(left, btns);
-    kit.later(() => ki.focus(), 0);
-    return row;
-  }
-
   function envCard(dead) {
-    const ce = card(STRINGS.envTitle);
-    // Tier keys (ANTHROPIC_DEFAULT_*_MODEL) belong to the tier card, where they are picked
-    // from live routes; listing them here too would offer a second, blind way to edit them.
-    const all = Array.isArray(cst.env) ? cst.env : [];
-    const rest = all.filter((e) => !e.tier);
+    const ce = card(STRINGS.envTitle), all = Array.isArray(cst.env) ? cst.env : [], rest = all.filter((e) => !e.tier);
     rest.forEach((e) => ce.appendChild(envRow(e, dead)));
     if (all.length !== rest.length) ce.appendChild(el('div', 'cwhy', STRINGS.tierKeysElsewhere));
     if (!rest.length) ce.appendChild(el('div', 'cwhy', STRINGS.noEnv));
-    if (cedit === '') ce.appendChild(newEnvRow());
+    if (cedit === '') ce.appendChild(envRow(null, dead));
     return ce;
   }
 
   function pickRow(title, opts, cur, onPick) {
-    const wrap = el('div', 'cpickrow');
-    const pick = el('div', 'svc-pick');
-    opts.forEach((o) => {
-      const b = kit.button(o.label, o.id === cur ? 'cur' : '', o.note || '', () => onPick(o, b));
-      pick.appendChild(b);
-    });
+    const wrap = el('div', 'cpickrow'), pick = el('div', 'svc-pick');
+    opts.forEach((o) => { pick.appendChild(kit.button(o.label, o.id === cur ? 'cur' : '', o.note || '', (e) => onPick(o, e.currentTarget))); });
     wrap.append(el('div', 'cpicklb', title), pick);
     return wrap;
   }
 
-  // Tier -> route reconciliation: a tier value naming no live route is silently forwarded as a
-  // raw model name, so a mismatch must show red here.
   function tierCard(mo, dead) {
-    const routes = Array.isArray(mo.routes) ? mo.routes : [];
-    const cm = card(STRINGS.tiersTitle);
+    const routes = Array.isArray(mo.routes) ? mo.routes : [], cm = card(STRINGS.tiersTitle);
     if (mo.error) cm.appendChild(el('div', 'cstale', STRINGS.tiersError(mo.error)));
     (mo.tiers || []).forEach((t) => {
-      const row = el('div', 'cenv');
-      const left = el('div');
-      const v = el('div', 'cev', t.value + (t.ok === false ? STRINGS.missingRoute : ''));
-      if (t.ok === false) v.classList.add('bad');
+      const row = el('div', 'cenv'), left = el('div'), btns = el('div');
+      const v = el('div', `cev${t.ok === false ? ' bad' : ''}`, t.value + (t.ok === false ? STRINGS.missingRoute : ''));
       left.append(el('div', 'cek', `${t.tier}  ·  ${t.key}`), v);
       if (t.ok === false) left.appendChild(el('div', 'cbad', STRINGS.missingRouteDetail(t.route)));
-      const btns = el('div');
       if (cedit === t.key) {
-        // Pick from live routes rather than typing into a blank box; route and context window
-        // are two independent rows.
         const setTier = (value, b) => saveClaude({ env: { set: { [t.key]: value } } }, b);
-        left.appendChild(pickRow(STRINGS.pickRoute, routes.map((rn) => ({ id: rn, label: rn })), t.route,
-          (o, b) => setTier(o.id + (t.ctx || ''), b)));
-        left.appendChild(pickRow(STRINGS.pickContext, mo.ctx_options || [], t.ctx || '',
-          (o, b) => setTier(t.route + o.id, b)));
+        left.append(
+          pickRow(STRINGS.pickRoute, routes.map((rn) => ({ id: rn, label: rn })), t.route, (o, b) => setTier(o.id + (t.ctx || ''), b)),
+          pickRow(STRINGS.pickContext, mo.ctx_options || [], t.ctx || '', (o, b) => setTier(t.route + o.id, b)),
+        );
         btns.appendChild(kit.button(STRINGS.cancel, '', '', cancelEdit));
       } else {
-        const ed = kit.button(STRINGS.edit, '', routes.length ? '' : STRINGS.noRoutes, () => {
-          cedit = t.key;
-          paintClaude();
-        });
+        const ed = kit.button(STRINGS.edit, '', routes.length ? '' : STRINGS.noRoutes, () => { cedit = t.key; paintClaude(); });
         ed.disabled = !!dead || !routes.length;
         btns.appendChild(ed);
       }
-      row.append(left, btns);
-      cm.appendChild(row);
+      row.append(left, btns); cm.appendChild(row);
     });
     if ((mo.unbound || []).length) cm.appendChild(el('div', 'cwhy', STRINGS.unbound(mo.unbound)));
     return cm;
   }
 
   function healthDot(sv) {
-    const hs = mcpHealth && mcpHealth[sv.name];
-    const state = !mcpHealth ? 'wait' : (hs && hs.ok ? 'ok' : 'bad');
-    const text = !mcpHealth ? STRINGS.checking : (hs && hs.ok ? STRINGS.connected : STRINGS.cannotConnect);
-    const dot = el('span', `cdot ${state}`, text);
-    if (hs && hs.text) dot.title = hs.text;
+    const hs = mcpHealth?.[sv.name];
+    const dot = el('span', `cdot ${!mcpHealth ? 'wait' : hs?.ok ? 'ok' : 'bad'}`, !mcpHealth ? STRINGS.checking : hs?.ok ? STRINGS.connected : STRINGS.cannotConnect);
+    if (hs?.text) dot.title = hs.text;
     return dot;
   }
 
   function mcpRow(sv) {
-    const row = el('div', 'cenv');
-    const left = el('div');
-    const tag = sv.owner === 'repo' ? STRINGS.ownerRepo : STRINGS.ownerManual;
-    const scope = sv.scope === 'user' ? STRINGS.scopeUser : STRINGS.scopeProject;
-    const k = el('div', 'cek', `${sv.name}  ·  ${sv.type}  ·  ${scope}  ·  ${tag}`
-      + (sv.has_secrets ? `  ·  ${STRINGS.hasSecrets}` : ''));
+    const row = el('div', 'cenv'), left = el('div'), btns = el('div');
+    const k = el('div', 'cek', `${sv.name}  ·  ${sv.type}  ·  ${sv.scope === 'user' ? STRINGS.scopeUser : STRINGS.scopeProject}  ·  `
+      + `${sv.owner === 'repo' ? STRINGS.ownerRepo : STRINGS.ownerManual}${sv.has_secrets ? `  ·  ${STRINGS.hasSecrets}` : ''}`);
     k.appendChild(healthDot(sv));
-    // Only "where it connects": env/header values never leave the server.
     left.append(k, el('div', 'cev', sv.where + (sv.project ? `   (${sv.project})` : '')));
-    const hs = mcpHealth && mcpHealth[sv.name];
-    // Show the upstream's own words; a summary would discard the only clue.
+    const hs = mcpHealth?.[sv.name];
     if (hs && !hs.ok) left.appendChild(el('div', 'cbad', hs.text));
     if (sv.why) left.appendChild(el('div', 'cwhy', sv.why));
-    const btns = el('div');
-    const title = sv.owner === 'repo' ? STRINGS.repoManagedTitle
-      : (sv.scope !== 'user' ? STRINGS.projectScopeTitle : '');
-    const rm = kit.button(STRINGS.delete, '', title, async () => {
-      if (!await kit.askInline(rm, STRINGS.confirmDelete(sv.name))) return;
-      await saveMcp({ remove: { name: sv.name } }, rm);
+    const rm = kit.button(STRINGS.delete, '', sv.owner === 'repo' ? STRINGS.repoManagedTitle : sv.scope !== 'user' ? STRINGS.projectScopeTitle : '', async () => {
+      if (await kit.askInline(rm, STRINGS.confirmDelete(sv.name))) await saveClaude({ remove: { name: sv.name } }, rm, 'mcp');
     });
     rm.disabled = sv.owner === 'repo' || sv.scope !== 'user';
     btns.appendChild(rm);
@@ -428,48 +357,31 @@ export function createClaudePage(kit) {
   }
 
   function mcpAddRow() {
-    const row = el('div', 'cenv');
-    const left = el('div');
-    const ni = el('input', 'hin');
-    ni.placeholder = STRINGS.mcpNamePlaceholder;
-    const ui = el('input', 'hin');
-    ui.placeholder = STRINGS.mcpUrlPlaceholder;
+    const row = el('div', 'cenv'), left = el('div'), btns = el('div'), pick = el('div', 'svc-pick');
+    const ni = el('input', 'hin'), ui = el('input', 'hin');
+    ni.placeholder = STRINGS.mcpNamePlaceholder; ui.placeholder = STRINGS.mcpUrlPlaceholder;
     let transport = MCP_TRANSPORTS[0];
-    const pick = el('div', 'svc-pick');
-    const choices = MCP_TRANSPORTS.map((t) => {
-      const b = kit.button(t, t === transport ? 'cur' : '', '', () => {
+    for (const t of MCP_TRANSPORTS) {
+      pick.appendChild(kit.button(t, t === transport ? 'cur' : '', '', (e) => {
         transport = t;
-        for (const [name, node] of choices) node.classList.toggle('cur', name === t);
-      });
-      pick.appendChild(b);
-      return [t, b];
-    });
+        for (const node of pick.children) node.classList.toggle('cur', node === e.currentTarget);
+      }));
+    }
     left.append(ni, ui, pick);
-    const btns = el('div');
-    const add = kit.button(STRINGS.add, '', '', () => saveMcp(
-      { add: { name: ni.value.trim(), url: ui.value.trim(), transport } }, add));
-    btns.append(kit.button(STRINGS.cancel, '', '', () => {
-      mcpAdd = false;
-      paintClaude();
-    }), add);
+    const add = kit.button(STRINGS.add, '', '', () =>
+      saveClaude({ add: { name: ni.value.trim(), url: ui.value.trim(), transport } }, add, 'mcp'));
+    btns.append(kit.button(STRINGS.cancel, '', '', () => { mcpAdd = false; row.remove(); }), add);
     row.append(left, btns);
     kit.later(() => ni.focus(), 0);
     return row;
   }
 
   function mcpCard() {
-    const c = card(STRINGS.mcpTitle);
-    const hint = el('div', 'cwhy', STRINGS.mcpHint);
+    const c = card(STRINGS.mcpTitle), hint = el('div', 'cwhy', STRINGS.mcpHint);
     hint.title = STRINGS.mcpHintTitle;
-    c.appendChild(hint);
-    if (!mcp) {
-      c.appendChild(el('div', 'cwhy', STRINGS.loading));
-      return c;
-    }
-    if (mcp.error) c.appendChild(el('div', 'cbad', mcp.error));
-    const servers = Array.isArray(mcp.servers) ? mcp.servers : [];
-    servers.forEach((sv) => c.appendChild(mcpRow(sv)));
-    if (!servers.length && !mcp.error) c.appendChild(el('div', 'cwhy', STRINGS.noServers));
+    mcpRowsNode = el('div');
+    c.append(hint, mcpRowsNode);
+    patchMcpCard();
     if (mcpAdd) c.appendChild(mcpAddRow());
     return c;
   }
@@ -488,17 +400,20 @@ export function createClaudePage(kit) {
     add.setAttribute('aria-label', STRINGS.addEnvLabel);
     add.disabled = dead;
     const addm = kit.button(STRINGS.addMcp, '', '', () => {
+      if (mcpAdd) return;
       mcpAdd = true;
-      paintClaude();
+      mcpRowsNode.parentNode.appendChild(mcpAddRow());
     });
     addm.setAttribute('aria-label', STRINGS.addMcpLabel);
     addm.disabled = !mcp || !!mcp.error;
+    addMcpBtn = addm;
     ft.append(rf, add, addm);
     return ft;
   }
 
   function paintClaude(note) {
     root.textContent = '';
+    mcpRowsNode = addMcpBtn = null;
     if (!cst) return;
     const dead = !!cst.parse_error || !cst.specs_ok;
 

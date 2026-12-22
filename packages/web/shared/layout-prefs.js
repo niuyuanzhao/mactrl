@@ -88,14 +88,6 @@ function isPermutationOf(raw, canonical) {
   return seen.size === canonical.length;
 }
 
-function arraysEqual(a, b) {
-  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i += 1) {
-    if (a[i] !== b[i]) return false;
-  }
-  return true;
-}
-
 export function normalizeUiPrefs(raw) {
   const root = isPlainObject(raw) ? raw : {};
   const layout = isPlainObject(root.layout) ? root.layout : {};
@@ -132,31 +124,6 @@ export function normalizeUiPrefs(raw) {
 
 export function cloneUiPrefs(prefs) {
   return normalizeUiPrefs(prefs ?? DEFAULT_UI_PREFS);
-}
-
-export function uiPrefsEqual(a, b) {
-  const na = normalizeUiPrefs(a);
-  const nb = normalizeUiPrefs(b);
-  if (na.schema_version !== nb.schema_version) return false;
-  if (!arraysEqual(na.layout.main_order, nb.layout.main_order)) return false;
-  if (!arraysEqual(na.layout.pop_order, nb.layout.pop_order)) return false;
-  if (!arraysEqual(na.layout.both_order, nb.layout.both_order)) return false;
-  if (na.layout.sys_shell_dock !== nb.layout.sys_shell_dock) return false;
-  const ma = na.layout.mobile_tab_order;
-  const mb = nb.layout.mobile_tab_order;
-  if (ma === 'follow' || mb === 'follow') {
-    if (ma !== mb) return false;
-  } else if (!arraysEqual(ma, mb)) {
-    return false;
-  }
-  const oa = na.layout.default_open;
-  const ob = nb.layout.default_open;
-  return (
-    oa.files === ob.files
-    && oa.explain === ob.explain
-    && oa.preview === ob.preview
-    && oa.pop_files === ob.pop_files
-  );
 }
 
 export function reorderItem(list, fromIndex, toIndex) {

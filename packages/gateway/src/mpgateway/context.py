@@ -27,7 +27,13 @@ from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 from typing import Any
 
-from mpcore.resource import ResourceError, ResourceSpec, SnapshotLoader
+from mpcore.resource import (
+    ManifestError,
+    ProjectedSnapshot,
+    ProjectedSnapshotLoader,
+    ResourceRevision,
+    ResourceSpec,
+)
 from pydantic import BaseModel, RootModel, field_validator
 
 from .shaping import has_media
@@ -267,34 +273,52 @@ class _RecordDoc(RootModel[dict[str, Any]]):
             raise ValueError(str(exc)) from None
 
 
+class _HotLoaderAdapter:
+    """Compatibility view exposing ``load()`` / ``refresh()`` / ``cached()`` over a ``ProjectedSnapshotLoader``."""
+
+    def __init__(self, loader: ProjectedSnapshotLoader[Any], path: Path) -> None:
+        self._loader, self._path = loader, path
+
+    def cached(self) -> ResourceRevision | None:
+        """Return the last published ``ResourceRevision`` without disk I/O."""
+        return self._loader.cached().revision
+
+    def refresh(self) -> ResourceRevision:
+        """Reload from disk and return the ``ResourceRevision``, raising ``ManifestError`` if unavailable."""
+        snap = self._loader.refresh()
+        if snap.revision is None:
+            raise ManifestError(f"Resource {self._path} unavailable: {snap.error or snap.status}")
+        return snap.revision
+
+    load = refresh
+
+
 class HotDocument:
-    """Hot-reloaded optional JSON document with last-good fallback and a status view."""
+    """Hot-reloaded optional JSON document with atomic projected snapshot publication and a status view."""
 
     def __init__(self, path: Path | str | None, schema: type[BaseModel], *, label: str) -> None:
-        self.label = label
-        self.path = Path(path) if path is not None else None
-        self._loader = (SnapshotLoader(ResourceSpec(path=self.path, codec="json", schema=schema,
-                                                    reload_policy="last_good", optional=True))
-                        if self.path is not None else None)
+        self.label, self.path = label, (Path(path) if path is not None else None)
         self._lock = threading.Lock()
-        self._loaded_at: float | None = None
-        self._digest: str | None = None
-        self._published: dict[str, Any] | None = None
-        self._background_active = False
-        self._last_status: dict[str, Any] = {
-            "configured": self.path is not None,
-            "status": "disabled",
-            "path": str(self.path) if self.path is not None else None,
-            "sha256": None,
-            "loaded_at": None,
-            "error": None,
-            "serving_last_good": False,
-        }
+        self._background_active = self._has_refreshed = False
+        self._projected: ProjectedSnapshotLoader[tuple[Any, float | None]] | None = (
+            ProjectedSnapshotLoader(
+                ResourceSpec(path=self.path, codec="json", schema=schema, reload_policy="last_good", optional=True),
+                self._project, default_factory=lambda: (None, None),
+            ) if self.path is not None else None
+        )
+        self._loader_adapter = _HotLoaderAdapter(self._projected, self.path) if self._projected and self.path else None
+
+    @staticmethod
+    def _project(revision: ResourceRevision) -> tuple[Any, float | None]:
+        if revision.status == "missing_optional":
+            return None, None
+        val = revision.value
+        return (val.root if isinstance(val, RootModel) else val), time.time()
 
     @property
-    def loader(self) -> SnapshotLoader | None:
-        """The underlying snapshot loader (``None`` when no path is configured)."""
-        return self._loader
+    def loader(self) -> _HotLoaderAdapter | None:
+        """Compatibility snapshot loader view (``None`` when no path is configured)."""
+        return self._loader_adapter
 
     def set_background_mode(self, enabled: bool) -> None:
         """When enabled, ``get()`` serves the published in-memory snapshot without disk I/O."""
@@ -302,59 +326,45 @@ class HotDocument:
             self._background_active = bool(enabled)
 
     def refresh(self) -> dict[str, Any] | None:
-        """Reload from disk (intended for off-loop threads) and publish the latest value and status."""
-        if self._loader is None:
+        """Reload from disk (intended for off-loop threads) and atomically publish value and status."""
+        if self._projected is None:
             return None
-        path_str = str(self.path) if self.path is not None else None
-        try:
-            revision = self._loader.load()
-        except ResourceError as exc:
-            with self._lock:
-                self._last_status = {
-                    "configured": True,
-                    "status": "unavailable",
-                    "path": path_str,
-                    "sha256": self._digest,
-                    "loaded_at": self._loaded_at,
-                    "error": type(exc).__name__,
-                    "serving_last_good": False,
-                }
-                self._published = None
-            return None
-        value = revision.value
-        unwrapped = (value.root if isinstance(value, RootModel) else value) if revision.status != "missing_optional" else None
+        snapshot = self._projected.refresh()
         with self._lock:
-            if revision.status == "current" and revision.digest != self._digest:
-                self._loaded_at = time.time()
-                self._digest = revision.digest
-            elif revision.status == "missing_optional":
-                self._digest = None
-                self._loaded_at = None
-            self._published = unwrapped
-            self._last_status = {
-                "configured": True,
-                "status": revision.status,
-                "path": path_str,
-                "sha256": revision.digest or self._digest,
-                "loaded_at": self._loaded_at,
-                "error": revision.error,
-                "serving_last_good": revision.status == "last_good_degraded",
-            }
-            return self._published
+            self._has_refreshed = True
+        return snapshot.view[0] if snapshot.view is not None else None
 
     def get(self) -> dict[str, Any] | None:
         """The current (or last-good) validated document, or ``None`` when absent or never valid."""
-        if self._loader is None:
+        if self._projected is None:
             return None
         with self._lock:
-            if self._background_active:
-                return self._published
+            bg = self._background_active
+        if bg:
+            snapshot = self._projected.load(cached_only=True)
+            return snapshot.view[0] if snapshot.view is not None else None
         return self.refresh()
 
     def status(self) -> dict[str, Any]:
-        """Load status of the most recent read."""
+        """Load status of the most recent published epoch."""
+        path_str = str(self.path) if self.path is not None else None
+        base: dict[str, Any] = {
+            "configured": self._projected is not None, "status": "disabled", "path": path_str,
+            "sha256": None, "loaded_at": None, "error": None, "serving_last_good": False,
+        }
+        if self._projected is None:
+            return base
+        snapshot: ProjectedSnapshot[tuple[Any, float | None]] = self._projected.cached()
         with self._lock:
-            return dict(self._last_status)
+            refreshed = self._has_refreshed
+        if not refreshed and snapshot.status == "unavailable" and snapshot.revision is None:
+            return base
+        return {
+            **base, "status": snapshot.status,
+            "sha256": snapshot.revision.digest if snapshot.revision and snapshot.revision.digest else None,
+            "loaded_at": snapshot.view[1] if snapshot.view is not None else None,
+            "error": snapshot.error, "serving_last_good": snapshot.status == "last_good_degraded",
+        }
 
 
 def compaction_document(path: Path | str | None) -> HotDocument:

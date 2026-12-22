@@ -473,7 +473,14 @@ def test_cli_main_flags_shadow_bad_env_and_share_its_strict_parsers(
         with pytest.raises(SystemExit) as exit_info:
             main(argv, environ={})
         assert exit_info.value.code == 2
-    assert rime_daemon._build_parser().parse_args(["--interval", "0.2"]).poll_interval == 0.2
+    def watch(*args, **kwargs):
+        calls["poll_interval"] = kwargs["poll_interval_s"]
+        return {"errors": 0}
+
+    monkeypatch.delattr(rime_daemon.select, "kqueue", raising=False)
+    monkeypatch.setattr(rime_daemon, "watch_rerank_loop", watch)
+    assert main(["--watch", "--interval", "0.2"], environ={}) == 0
+    assert calls["poll_interval"] == 0.2
     capsys.readouterr()
 
 

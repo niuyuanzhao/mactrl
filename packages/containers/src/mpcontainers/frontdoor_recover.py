@@ -8,7 +8,6 @@ import fcntl
 import json
 import os
 import re
-import sys
 import time
 from collections.abc import Callable, Sequence
 from functools import partial
@@ -21,7 +20,12 @@ from mpcore.fs import ensure_local, read_tail_lines
 from mpcore.process import ProcessResult, run_argv
 from mpcore.resource import ResourceError
 
-from .compose import OrbStackAdapter
+from .compose import (
+    OrbStackAdapter,
+    _CONTAINER_ID,
+    observe_frontdoor_status,
+    observe_labelled_containers,
+)
 from .runtime import orbstack_vm_owner
 from .specs import _PROJECT_NAME, _SELECTOR, positive_finite
 
@@ -239,49 +243,51 @@ class FrontdoorRecoveryMonitor:
         return False
 
     def _query_orbctl_status(self) -> str:
-        try:
-            res = self._runner(["orbctl", "status"])
-        except OSError:
-            return "unknown"
-        if res.timed_out or res.returncode != 0:
-            return "unknown"
-        state = res.stdout.decode("utf-8", errors="replace").strip()
-        return state if state in ("Running", "Stopped") else "unknown"
+        # Read-only monitor accepts only successful Running/Stopped evidence; cold/non-zero stays unknown.
+        adapter = self._orbstack if hasattr(self._orbstack, "observe") else OrbStackAdapter(
+            runner=self._runner, docker_context=self._config.docker_context,
+            deadline_seconds=self._config.start_timeout_seconds, app_path=self._config.orbstack_app,
+        )
+        state = adapter.observe(check_docker=False).app_state
+        return "Running" if state == "running" else ("Stopped" if state == "stopped" else "unknown")
 
     def _frontdoor_container(self, *, include_stopped: bool = False) -> str | None:
-        argv = ["docker", "--context", self._config.docker_context, "ps"]
-        if include_stopped:
-            argv.extend(["--all", "--filter", "status=exited", "--filter", "status=created", "--filter", "status=dead"])
-        argv.extend([
-            "--quiet",
-            "--filter", f"label=com.docker.compose.project={self._config.project_name}",
-            "--filter", f"label=com.docker.compose.service={self._config.service}",
-        ])
         try:
-            res = self._runner(argv)
-        except OSError:
+            ids = observe_labelled_containers(
+                self._runner, self._config.docker_context, project=self._config.project_name,
+                service=self._config.service, include_all=include_stopped,
+                statuses=("exited", "created", "dead") if include_stopped else (),
+                operation="Frontdoor container lookup",
+            )
+        except RuntimeError:
             return None
-        if res.timed_out or res.returncode != 0:
-            return None
-        ids = res.stdout.decode("utf-8", errors="replace").split()
-        return ids[0] if len(ids) == 1 and re.fullmatch(r"[0-9a-f]{12,64}", ids[0]) else None
+        return ids[0] if len(ids) == 1 and _CONTAINER_ID.fullmatch(ids[0]) else None
 
     def _query_frontdoor_status(self) -> dict[str, Any] | None:
-        container = self._frontdoor_container()
-        if container is None:
-            return None
-        argv = ["docker", "--context", self._config.docker_context, "exec", container, "/frontdoor", "ctl", "status"]
-        try:
-            res = self._runner(argv)
-        except OSError:
-            return None
-        if res.timed_out or res.returncode != 0:
+        _, res = observe_frontdoor_status(
+            self._runner, self._config.docker_context, project=self._config.project_name,
+            service=self._config.service, strict_single=True,
+        )
+        if res is None or res.timed_out or res.returncode != 0:
             return None
         try:
             data = json.loads(res.stdout.decode("utf-8"))
         except (UnicodeDecodeError, ValueError):
             return None
         return data if isinstance(data, dict) else None
+
+    def _invoke_recovery(
+        self, report: Callable[..., dict[str, Any]], front: dict[str, Any], *,
+        no_callback_action: str, callback_payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Run the recovery callback for an eligible state and map missing/error/success outcomes."""
+        if self._recover_callback is None:
+            return report(no_callback_action, front=front)
+        try:
+            self._recover_callback(dict(front if callback_payload is None else callback_payload))
+        except Exception as exc:
+            return report("recover_failed", front=front, error=str(exc) or exc.__class__.__name__)
+        return report("recovered", front=front, recovered=True)
 
     def _outcome(self, orb_state: str, action: str, *, started: bool = False, front: dict[str, Any] | None = None,
                  recovered: bool = False, error: str | None = None, update_active: bool = False,
@@ -346,27 +352,17 @@ class FrontdoorRecoveryMonitor:
             stopped_status: dict[str, Any] = {
                 "state": "exited", "container_id": stopped_id, "owner": "", "worker_boot": "",
             }
-            if self._recover_callback is None:
-                return report("frontdoor_stopped_no_callback", front=stopped_status)
-            try:
-                self._recover_callback(dict(stopped_status))
-            except Exception as exc:
-                return report("recover_failed", front=stopped_status, error=str(exc) or exc.__class__.__name__)
-            return report("recovered", front=stopped_status, recovered=True)
+            return self._invoke_recovery(report, stopped_status, no_callback_action="frontdoor_stopped_no_callback")
         orphaned = _is_orphaned_holding(frontdoor_status, self._config.deploy_state_dir)
         if not _is_cold_holding(frontdoor_status) and not orphaned:
             return report("orbstack_started" if orb_started else "noop", front=frontdoor_status)
-        if self._recover_callback is None:
-            return report("orphaned_holding_no_callback" if orphaned else "cold_holding_no_callback",
-                          front=frontdoor_status)
-        payload = dict(frontdoor_status)
-        if orphaned:
-            payload["orphaned_owner"] = True
-        try:
-            self._recover_callback(payload)
-        except Exception as exc:
-            return report("recover_failed", front=frontdoor_status, error=str(exc) or exc.__class__.__name__)
-        return report("recovered", front=frontdoor_status, recovered=True)
+        payload = {**frontdoor_status, "orphaned_owner": True} if orphaned else frontdoor_status
+        return self._invoke_recovery(
+            report,
+            frontdoor_status,
+            no_callback_action="orphaned_holding_no_callback" if orphaned else "cold_holding_no_callback",
+            callback_payload=payload,
+        )
 
 
 def notify(message: str, runner: _ArgvRunner) -> None:
@@ -419,36 +415,6 @@ def _profile_recover(
                 manager.frontdoor_recover()
 
     return recover
-
-
-def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="mpcontainers.frontdoor_recover",
-        description="Monitor OrbStack and recover cold-holding frontdoor ingress.",
-    )
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--once", action="store_true", help="Run a single poll iteration and print JSON status.")
-    mode.add_argument("--loop", action="store_true", help="Poll continuously until interrupted or max iterations reached.")
-    parser.add_argument("--profile", default=None, help="Machine profile used to run the frontdoor recovery.")
-    parser.add_argument("--project", default="mactrl-gateway", help="Compose project of the frontdoor.")
-    parser.add_argument("--service", default="frontdoor", help="Compose service name of the frontdoor.")
-    parser.add_argument("--docker-context", default="orbstack", help="Docker CLI context name.")
-    parser.add_argument("--interval", type=float, default=20.0, help="Loop poll interval in seconds.")
-    parser.add_argument("--retry-delay", type=float, default=120.0, help="Delay after failed start or recovery.")
-    parser.add_argument("--stopped-threshold", type=int, default=2, help="Consecutive Stopped polls before starting OrbStack.")
-    parser.add_argument("--no-autostart", action="store_true", help="Disable OrbStack autostart.")
-    parser.add_argument("--no-cli-fallback", action="store_true", help="Never fall back to orbctl start.")
-    parser.add_argument("--update-lock", default=None, help="Lock file held by the machine update while it runs.")
-    parser.add_argument("--deploy-state-dir", default=None,
-                        help="Release coordinator state directory for orphaned-owner detection.")
-    parser.add_argument("--orbstack-log-dir", default=None, help="OrbStack log directory for stop evidence.")
-    parser.add_argument("--orbstack-app", default=None, help="OrbStack application bundle (default: profile or "
-                        "/Applications/OrbStack.app).")
-    parser.add_argument("--busy-process", action="append", default=[], metavar="MARKER",
-                        help="Do not start OrbStack while a process command line contains MARKER; repeatable. "
-                        "Homebrew is always included; with --profile, containers.legacy.update_processes too.")
-    parser.add_argument("--max-iterations", type=int, default=0, help="Stop loop after N iterations (0 = unbounded).")
-    return parser
 
 
 def _default_runner(orbstack_app: str) -> _ArgvRunner:
@@ -517,7 +483,33 @@ def main(
     ensure_local_fn: Callable[..., bool] = ensure_local,
 ) -> int:
     """CLI entrypoint for `python -m mpcontainers.frontdoor_recover --once | --loop`."""
-    args = _build_parser().parse_args(list(argv) if argv is not None else sys.argv[1:])
+    parser = argparse.ArgumentParser(
+        prog="mpcontainers.frontdoor_recover",
+        description="Monitor OrbStack and recover cold-holding frontdoor ingress.",
+    )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--once", action="store_true", help="Run a single poll iteration and print JSON status.")
+    mode.add_argument("--loop", action="store_true", help="Poll continuously until interrupted or max iterations reached.")
+    parser.add_argument("--profile", default=None, help="Machine profile used to run the frontdoor recovery.")
+    parser.add_argument("--project", default="mactrl-gateway", help="Compose project of the frontdoor.")
+    parser.add_argument("--service", default="frontdoor", help="Compose service name of the frontdoor.")
+    parser.add_argument("--docker-context", default="orbstack", help="Docker CLI context name.")
+    parser.add_argument("--interval", type=float, default=20.0, help="Loop poll interval in seconds.")
+    parser.add_argument("--retry-delay", type=float, default=120.0, help="Delay after failed start or recovery.")
+    parser.add_argument("--stopped-threshold", type=int, default=2, help="Consecutive Stopped polls before starting OrbStack.")
+    parser.add_argument("--no-autostart", action="store_true", help="Disable OrbStack autostart.")
+    parser.add_argument("--no-cli-fallback", action="store_true", help="Never fall back to orbctl start.")
+    parser.add_argument("--update-lock", default=None, help="Lock file held by the machine update while it runs.")
+    parser.add_argument("--deploy-state-dir", default=None,
+                        help="Release coordinator state directory for orphaned-owner detection.")
+    parser.add_argument("--orbstack-log-dir", default=None, help="OrbStack log directory for stop evidence.")
+    parser.add_argument("--orbstack-app", default=None, help="OrbStack application bundle (default: profile or "
+                        "/Applications/OrbStack.app).")
+    parser.add_argument("--busy-process", action="append", default=[], metavar="MARKER",
+                        help="Do not start OrbStack while a process command line contains MARKER; repeatable. "
+                        "Homebrew is always included; with --profile, containers.legacy.update_processes too.")
+    parser.add_argument("--max-iterations", type=int, default=0, help="Stop loop after N iterations (0 = unbounded).")
+    args = parser.parse_args(argv)
     markers, profile_app, profile_deploy_dir = list(DEFAULT_BUSY_MARKERS), None, None
     if args.profile:
         try:

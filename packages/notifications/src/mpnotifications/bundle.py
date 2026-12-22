@@ -24,7 +24,7 @@ from tornado import httputil, web
 
 from mpcore.credentials import CredentialBroker, SecretRef
 from mpcore.fs import _lock_path_for, file_lock, resolve_within_root, sha256_hex, write_file_locked
-from mpcore.http_guard import EgressPolicy, ResolverFn, check_fetch_metadata, is_loopback_host_header
+from mpcore.http_guard import DirectLoopbackPolicy, EgressPolicy, ResolverFn, check_fetch_metadata, direct_loopback
 from mpcore.watch import WatchEvent, WatchHub
 from mpnotifications.desktop import DEFAULT_NOTIFIER, DEFAULT_PS, DesktopNotifier, PresenceFn, Runner
 from mpnotifications.messages import NotificationMessages, load_notification_messages
@@ -40,6 +40,7 @@ from mpnotifications.router import (
 from mpnotifications.webpush import DEFAULT_TTL_SECONDS, WebPushSender, generate_vapid_key_file, load_vapid_key
 from mpworkspace.bundles import BundleContext
 from mpworkspace.config import WorkspaceConfig
+from mpworkspace.handler_base import parse_sse_cursor
 from mpworkspace.origins import RunnerFn, TailnetIdentity, _cached_tailnet_identity, tailnet_identity
 
 _LOG = logging.getLogger(__name__)
@@ -150,10 +151,6 @@ def resolve_push_subject(
     return f"https://{identity.dns_name}"
 
 
-def _default_sessions_root() -> Path:
-    return Path(os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude").expanduser() / "projects"
-
-
 def push_result(receipt: DeliveryReceipt) -> dict[str, Any]:
     """Map a DeliveryReceipt to the legacy push response: ok means at least one push service accepted it."""
     total = len(receipt.targets)
@@ -219,15 +216,6 @@ def _append_push_event(path: Path, event: dict[str, Any]) -> None:
         _LOG.warning("Push ledger unavailable id=%s (%s).", event["notification_id"], type(exc).__name__)
 
 
-def _has_forbidden_hook_header(headers: Any) -> bool:
-    """Detect any presence (even empty) of proxy, browser, or Fetch-Metadata headers."""
-    for name in headers.keys():
-        low = str(name).lower()
-        if low in _FORBIDDEN_HOOK_HEADERS or low.startswith(_FORBIDDEN_HOOK_HEADER_PREFIXES):
-            return True
-    return False
-
-
 def _clean_hook_field(value: Any, limit: int) -> str:
     """Coerce a hook field to text, strip control characters, and bound its length."""
     if value is None:
@@ -265,29 +253,18 @@ def _valid_push_key(value: Any) -> bool:
     )
 
 
-def _validate_loopback_headers(handler: Any) -> None:
-    if handler.settings.get("serve_entrance"):
-        raise web.HTTPError(403)
-    peer = (handler.request.remote_ip or "").strip().strip("[]").split("%", 1)[0]
-    try:
-        parsed_ip = ipaddress.ip_address(peer)
-    except ValueError:
-        raise web.HTTPError(403) from None
-    loopback_ok = (
-        parsed_ip.ipv4_mapped.is_loopback
-        if isinstance(parsed_ip, ipaddress.IPv6Address) and parsed_ip.ipv4_mapped is not None
-        else parsed_ip.is_loopback
-    )
-    if not loopback_ok:
-        raise web.HTTPError(403)
-    if not is_loopback_host_header(handler.request.headers.get("Host")):
-        raise web.HTTPError(403)
-    if _has_forbidden_hook_header(handler.request.headers):
-        raise web.HTTPError(403)
-
-
 def _prepare_loopback_hook(handler: Any) -> None:
-    _validate_loopback_headers(handler)
+    headers = handler.request.headers
+    pairs = list(headers.get_all()) if hasattr(headers, "get_all") else headers
+    decision = direct_loopback(
+        handler.request.remote_ip,
+        pairs,
+        serve_entrance=bool(handler.settings.get("serve_entrance")),
+        policy=DirectLoopbackPolicy.voice(),
+    )
+    if not decision.allowed:
+        raise web.HTTPError(decision.status_code)
+
     verdict = check_fetch_metadata(
         handler.request.method,
         handler.request.headers,
@@ -297,12 +274,7 @@ def _prepare_loopback_hook(handler: Any) -> None:
     )
     if not verdict.allowed:
         raise web.HTTPError(verdict.status_code)
-    handler._body = bytearray()
-    if handler.request.connection is not None:
-        handler.request.connection.set_max_body_size(handler._body_limit + 1024 * 1024)
-    clen = handler.request.headers.get("Content-Length")
-    if clen is not None and (not clen.strip().isdigit() or int(clen) > handler._body_limit):
-        raise web.HTTPError(400 if not clen.strip().isdigit() else 413)
+    handler._prepare_body_buffer()
 
 
 def validate_hook_transcript_path(raw_path: Any, sessions_root: Path | None) -> Path | None:
@@ -330,38 +302,16 @@ def validate_hook_transcript_path(raw_path: Any, sessions_root: Path | None) -> 
 def _read_first_cwd(transcript: Path | None, fallback: str) -> str:
     if transcript is None:
         return fallback
-    consumed = 0
-    try:
-        with transcript.open("r", encoding="utf-8", errors="replace") as handle:
-            for _ in range(_CWD_MAX_LINES):
-                line = handle.readline(_CWD_LINE_LIMIT)
-                if not line:
-                    break
-                consumed += len(line)
-                if not line.endswith("\n") and len(line) >= _CWD_LINE_LIMIT:
-                    # Oversized line: discard the rest in bounded chunks without parsing partial JSON.
-                    while consumed < _CWD_MAX_TOTAL_CHARS:
-                        rest = handle.readline(_CWD_LINE_LIMIT)
-                        consumed += len(rest)
-                        if not rest or rest.endswith("\n"):
-                            break
-                    if consumed >= _CWD_MAX_TOTAL_CHARS:
-                        break
-                    continue
-                if consumed > _CWD_MAX_TOTAL_CHARS:
-                    break
-                if '"cwd"' not in line:
-                    continue
-                try:
-                    entry = json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(entry, dict) and isinstance(entry.get("cwd"), str):
-                    cleaned = _clean_hook_field(entry["cwd"], 300)
-                    if cleaned:
-                        return cleaned
-    except OSError:
-        return fallback
+    from mpworkspace.session_titles import head_cwd
+
+    cwd = head_cwd(
+        transcript, max_lines=_CWD_MAX_LINES, max_bytes=_CWD_MAX_TOTAL_CHARS,
+        max_line_bytes=_CWD_LINE_LIMIT, require_abs=False,
+    )
+    if cwd:
+        cleaned = _clean_hook_field(cwd, 300)
+        if cleaned:
+            return cleaned
     return fallback
 
 
@@ -476,24 +426,16 @@ class _PushHookState:
         now = self._clock()
         return any(now - ts < ttl and self._matches(key, other) for other, ts in self._last_bell.items())
 
-    def should_yield_bell_to_ask(self, base_key: str, *, sid: str = "", wid: str = "") -> bool:
-        """Check the applicable permission-prompt bucket without changing admission state."""
-        with self._lock:
-            return self._recent((base_key, _ASK_BUCKET, sid, wid), ASK_YIELD_S)
-
     def reserve(self, key: tuple[str, str, str, str]) -> str | None:
         """Return the skip reason, or reserve this dispatch before the first await."""
         base_key, bucket, sid, wid = key
         with self._lock:
             if bucket == _BELL_BUCKET and self._recent((base_key, _ASK_BUCKET, sid, wid), ASK_YIELD_S):
                 return "same-event"
-            return "debounced" if self._reserve_debounce_locked(key) else None
-
-    def _reserve_debounce_locked(self, key: tuple[str, str, str, str]) -> bool:
-        if self._recent(key, BELL_DEBOUNCE_S) or any(self._matches(key, other) for other in self._inflight):
-            return True
-        self._inflight.add(key)
-        return False
+            if self._recent(key, BELL_DEBOUNCE_S) or any(self._matches(key, other) for other in self._inflight):
+                return "debounced"
+            self._inflight.add(key)
+            return None
 
     def finish(self, key: tuple[str, str, str, str], delivered: bool) -> None:
         with self._lock:
@@ -506,15 +448,6 @@ class _PushHookState:
                 if len(self._last_bell) >= _MAX_BUCKETS:
                     del self._last_bell[min(self._last_bell, key=self._last_bell.__getitem__)]
             self._last_bell[key] = now
-
-    def check_and_mark_debounce(self, base_key: str, bucket: str = _BELL_BUCKET) -> bool:
-        """Check and commit a legacy project bucket without requiring a channel handoff."""
-        key = (base_key, bucket or _BELL_BUCKET, "", "")
-        with self._lock:
-            if self._reserve_debounce_locked(key):
-                return True
-        self.finish(key, True)
-        return False
 
     def note_precompact(self, transcript_key: str, trigger: str) -> None:
         now = self._clock()
@@ -644,7 +577,8 @@ class NotificationsBundle:
             egress_policy=policy,
             max_parallel_sends=settings.max_parallel_sends,
         )
-        roots = sessions_root or settings.sessions_root or getattr(config, "sessions_root", None) or _default_sessions_root()
+        roots = (sessions_root or settings.sessions_root or getattr(config, "sessions_root", None)
+                 or (Path(os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude").expanduser() / "projects"))
         messages = load_notification_messages(settings.locale, settings.messages)
         summarize = (
             gateway_summarizer(
@@ -714,13 +648,16 @@ class NotificationsBundle:
         })
         return delivered
 
+    def _track_task(self, bucket: set[asyncio.Task[Any]], coro: Any) -> asyncio.Task[Any]:
+        task = asyncio.create_task(coro)
+        bucket.add(task)
+        task.add_done_callback(bucket.discard)
+        return task
+
     def _spawn_desktop(self, payload: Mapping[str, str]) -> asyncio.Task[bool] | None:
         if self._desktop is None or not self._desktop.enabled:
             return None
-        task = asyncio.create_task(self._send_desktop(self._desktop, payload))
-        self._desktop_tasks.add(task)
-        task.add_done_callback(self._desktop_tasks.discard)
-        return task
+        return self._track_task(self._desktop_tasks, self._send_desktop(self._desktop, payload))
 
     def service_alert(self, *, key: str, title: str, body: str, severity: str) -> None:
         """Publish a service notice on the workspace loop, independently of session rings."""
@@ -728,9 +665,10 @@ class NotificationsBundle:
         payload = {"title": title, "body": body, "tag": f"svc:{key}", "source": "service",
                    "key": key, "severity": severity, "id": notification_id, "event_id": notification_id}
         live_sent, desktop = self._publish_notice(payload)
-        task = asyncio.create_task(self._dispatch_service_alert(notification_id, payload, live_sent, desktop))
-        self._service_tasks.add(task)
-        task.add_done_callback(self._service_tasks.discard)
+        self._track_task(
+            self._service_tasks,
+            self._dispatch_service_alert(notification_id, payload, live_sent, desktop),
+        )
 
     async def _dispatch_service_alert(
         self, event_key: str, payload: Mapping[str, str], live_sent: int, desktop: asyncio.Task[bool] | None,
@@ -745,11 +683,18 @@ class NotificationsBundle:
         for receipt in receipts or (DeliveryReceipt("no_targets", payload["id"]),):
             await self._record_delivery(payload, identity, receipt, live_sent, desktop)
 
-    def _publish_notice(self, payload: Mapping[str, str]) -> tuple[int, asyncio.Task[bool] | None]:
+    def _publish_notice(
+        self, payload: Mapping[str, str], *, allow_desktop: bool = True,
+    ) -> tuple[int, asyncio.Task[bool] | None]:
         live_sent = self.live_subscriber_count()
+        # Always publish to the watch hub so replay cursors advance even when 0 clients are currently listening.
         self.publish_live_event(payload)
         # Local SSE already shows a banner; a remote viewer does not replace the desktop leg.
-        desktop = self._spawn_desktop(payload) if self.live_subscriber_count("local") == 0 else None
+        desktop = (
+            self._spawn_desktop(payload)
+            if allow_desktop and self.live_subscriber_count("local") == 0
+            else None
+        )
         _LOG.info("Push handoff event_id=%s notification_id=%s source=%s live_sent=%d desktop=%s.",
                   payload["event_id"], payload["id"], payload["source"], live_sent, "scheduled" if desktop else "skipped")
         return live_sent, desktop
@@ -797,16 +742,70 @@ class NotificationsBundle:
         desktop: asyncio.Task[bool] | None, *, client_ids: list[str] | None = None,
         on_result: Callable[[bool], None] | None = None,
     ) -> DeliveryReceipt:
-        task = asyncio.create_task(self._dispatch_push(
-            scope, payload, identity, live_sent, desktop, client_ids=client_ids, on_result=on_result,
-        ))
-        self._push_tasks.add(task)
-        task.add_done_callback(self._push_tasks.discard)
+        task = self._track_task(
+            self._push_tasks,
+            self._dispatch_push(
+                scope, payload, identity, live_sent, desktop, client_ids=client_ids, on_result=on_result,
+            ),
+        )
         try:
             return await asyncio.wait_for(asyncio.shield(task), timeout=_PUSH_RESPONSE_WAIT_S)
         except TimeoutError:
             _LOG.info("Web Push still pending event_id=%s notification_id=%s.", payload["event_id"], payload["id"])
             return DeliveryReceipt("pending", payload["id"], scope=scope)
+
+    async def _execute_delivery_plan(
+        self,
+        *,
+        scope: str,
+        payload: Mapping[str, str],
+        identity: str,
+        live_enabled: bool = True,
+        desktop_enabled: bool = False,
+        push_enabled: bool = True,
+        client_ids: list[str] | None = None,
+        ring_event: dict[str, str] | None = None,
+        on_settle: Callable[[bool], None] | None = None,
+    ) -> tuple[DeliveryReceipt, int]:
+        """Execute one unified channel delivery plan (live SSE, desktop, ring listeners, Web Push) and settle once."""
+        live_sent, desktop = (
+            self._publish_notice(payload, allow_desktop=desktop_enabled)
+            if live_enabled
+            else (0, None)
+        )
+        handed_off = self._notify_listeners(ring_event, payload["id"]) if ring_event is not None else False
+        pending_channels = int(push_enabled) + (1 if desktop is not None else 0)
+        settled_done = False
+
+        def settle(delivered: bool) -> None:
+            nonlocal pending_channels, settled_done
+            if settled_done or on_settle is None:
+                return
+            if delivered:
+                settled_done = True
+                on_settle(True)
+                return
+            pending_channels = max(0, pending_channels - 1)
+            if pending_channels == 0:
+                settled_done = True
+                on_settle(False)
+
+        if live_sent or handed_off:
+            settle(True)
+        elif desktop is not None:
+            desktop.add_done_callback(lambda t: settle(not t.cancelled() and bool(t.result())))
+        elif not push_enabled:
+            settle(False)
+
+        if not push_enabled:
+            receipt = DeliveryReceipt("dispatched" if live_sent else "no_targets", payload["id"], scope=scope)
+            await self._record_delivery(payload, identity, receipt, live_sent, desktop)
+            return receipt, live_sent
+        receipt = await self._await_push(
+            scope, payload, identity, live_sent, desktop, client_ids=client_ids,
+            on_result=settle if on_settle is not None else None,
+        )
+        return receipt, live_sent
 
     def add_event_listener(self, listener: Callable[[], None]) -> None:
         """Register a lightweight ingress observer; observers do not count as delivery channels."""
@@ -932,341 +931,264 @@ class NotificationsBundle:
                     payload["wid"] = wid
                 if pid:
                     payload["pid"] = pid
-                live_sent, desktop = bundle._publish_notice(payload)
-                handed_off = bundle._notify_listeners(event, notification_id)
-                pending_channels = 2 if desktop is not None else 1
-
-                def settled(delivered: bool) -> None:
-                    nonlocal pending_channels
-                    if not pending_channels:
-                        return
-                    pending_channels = 0 if delivered else pending_channels - 1
-                    if not pending_channels:
-                        hook_state.finish(key, delivered)
-
-                if live_sent or handed_off:
-                    settled(True)
-                elif desktop is not None:
-                    desktop.add_done_callback(lambda task: settled(not task.cancelled() and task.result()))
+                receipt, live_sent = await bundle._execute_delivery_plan(
+                    scope=default_scope, payload=payload, identity=identity,
+                    live_enabled=True, desktop_enabled=True, push_enabled=True,
+                    ring_event=event, on_settle=lambda delivered: hook_state.finish(key, delivered),
+                )
             except BaseException:
                 hook_state.finish(key, False)
                 raise
-            receipt = await bundle._await_push(default_scope, payload, identity, live_sent, desktop, on_result=settled)
             return {**push_result(receipt), "live_sent": live_sent}
 
-        class _SubscribeHandler(context.base_handler):
-            async def post(self) -> None:
-                try:
-                    req = _SubscribeRequest.model_validate(self._json())
-                except ValidationError:
-                    raise web.HTTPError(400) from None
-                if not _valid_push_key(req.p256dh) or not _valid_push_key(req.auth):
-                    raise web.HTTPError(400)
-                await self._run(
-                    lambda: router.subscribe(
-                        req.client_id,
-                        req.endpoint,
-                        scope=req.scope,
-                        p256dh=req.p256dh,
-                        auth=req.auth,
-                    )
-                )
-                self.set_status(201)
-                self.write({"subscribed": True, "client_id": req.client_id, "scope": req.scope})
+        async def _post_subscribe(h: Any) -> tuple[int, dict[str, Any]]:
+            req = h._validated_json(_SubscribeRequest)
+            if not _valid_push_key(req.p256dh) or not _valid_push_key(req.auth):
+                raise web.HTTPError(400)
+            await h._run(lambda: router.subscribe(
+                req.client_id, req.endpoint, scope=req.scope, p256dh=req.p256dh, auth=req.auth,
+            ))
+            return 201, {"subscribed": True, "client_id": req.client_id, "scope": req.scope}
 
-        class _UnsubscribeHandler(context.base_handler):
-            async def post(self) -> None:
-                try:
-                    req = _UnsubscribeRequest.model_validate(self._json())
-                except ValidationError:
-                    raise web.HTTPError(400) from None
-                removed = await self._run(lambda: router.unsubscribe(req.client_id, scope=req.scope))
-                self.write({"removed": removed, "client_id": req.client_id, "scope": req.scope})
+        async def _post_unsubscribe(h: Any) -> dict[str, Any]:
+            req = h._validated_json(_UnsubscribeRequest)
+            removed = await h._run(lambda: router.unsubscribe(req.client_id, scope=req.scope))
+            return {"removed": removed, "client_id": req.client_id, "scope": req.scope}
 
-        class _AckHandler(context.base_handler):
-            async def post(self) -> None:
-                raw = self._json() if self._body else {}
-                self.set_header("Cache-Control", "no-store")
-                if isinstance(raw, dict) and "notification_id" in raw:
-                    try:
-                        req = _AckRequest.model_validate(raw)
-                    except ValidationError:
-                        raise web.HTTPError(400) from None
-                    accepted = await self._record_ack(req.notification_id, req.client_id, True)
-                    self.write({"acked": accepted, "notification_id": req.notification_id, "client_id": req.client_id})
+        async def _post_dispatch(h: Any) -> dict[str, Any]:
+            req = h._validated_json(_DispatchRequest)
+            receipt = await h._run(
+                lambda: router.dispatch(req.scope, req.event_key, req.payload, client_ids=req.client_ids)
+            )
+            return {
+                "status": receipt.status,
+                "notification_id": receipt.notification_id,
+                "targets": [asdict(target) for target in receipt.targets],
+            }
+
+        async def _get_key(h: Any) -> tuple[int, dict[str, Any]]:
+            try:
+                return 200, {"key": await h._run(bundle.public_key)}
+            except LookupError as exc:
+                return 503, {"error": str(exc)}
+
+        async def _post_parity_sub(h: Any) -> dict[str, Any]:
+            req = h._validated_json(_ParitySubRequest)
+            endpoint = req.sub.endpoint.strip()
+            if not endpoint:
+                raise web.HTTPError(400)
+            client_id = req.client_id.strip() if isinstance(req.client_id, str) and req.client_id.strip() else subscription_client_id(endpoint)
+            if req.remove:
+                removed, count = await h._run(lambda: router.unsubscribe_with_count(client_id, scope=req.scope))
+                _LOG.info("Push subscription removed %s@%s; %d remain.", _masked_client(client_id), endpoint_host(endpoint), count)
+                return {"ok": True, "count": count, "removed": removed, "client_id": client_id, "scope": req.scope}
+            if req.sub.keys is None or not _valid_push_key(req.sub.keys.p256dh) or not _valid_push_key(req.sub.keys.auth):
+                raise web.HTTPError(400)
+            previous = (req.previous_endpoint or "").strip()
+            replaced, count = await h._run(lambda: router.replace_subscription_with_count(
+                client_id, endpoint, scope=req.scope, p256dh=req.sub.keys.p256dh, auth=req.sub.keys.auth,
+                previous_client_id=subscription_client_id(previous) if previous and previous != endpoint else None,
+            ))
+            _LOG.info("Push subscription registered %s@%s; %d total; replaced=%s.",
+                      _masked_client(client_id), endpoint_host(endpoint), count, replaced)
+            return {"ok": True, "count": count, "subscribed": True, "client_id": client_id,
+                    "scope": req.scope, "replaced": replaced}
+
+        async def _post_test(h: Any) -> dict[str, Any]:
+            req = h._validated_json(_TestPushRequest, allow_empty=True)
+            scope = req.scope or default_scope
+            notification_id = uuid4().hex
+            payload = {"title": req.title or composer.messages.test_title,
+                       "body": req.body or composer.messages.test_body,
+                       "tag": "workspace-test", "source": "test", "id": notification_id,
+                       "event_id": notification_id}
+            identity = _trace_identity(scope)
+            endpoint = (req.endpoint or "").strip()
+            client_id = (req.client_id or "").strip()
+            target_ids = list(req.client_ids or ())
+            if endpoint:
+                target_ids.append(subscription_client_id(endpoint))
+            if client_id:
+                target_ids.append(client_id)
+            selected = target_ids if req.client_ids is not None or req.endpoint is not None or req.client_id is not None else None
+            receipt, live_sent = await bundle._execute_delivery_plan(
+                scope=scope, payload=payload, identity=identity,
+                live_enabled=(req.mode != "push"), desktop_enabled=False,
+                push_enabled=(req.mode != "live"), client_ids=selected,
+            )
+            _LOG.info("Push test event_id=%s notification_id=%s mode=%s live_sent=%d.",
+                      notification_id, notification_id, req.mode, live_sent)
+            out = push_result(receipt)
+            if req.mode != "push":
+                sent = out["sent"] + live_sent
+                total = out["total"] + live_sent
+                out.update(mode=req.mode, live_sent=live_sent, sent=sent, total=total, ok=sent > 0,
+                           all_ok=total > 0 and sent == total and receipt.status not in {"pending", "error"},
+                           partial=sent > 0 and out["failed"] > 0)
+                if live_sent and receipt.status == "no_targets":
+                    out["status"] = "dispatched"
+                    out.pop("detail", None)
+                elif not live_sent and req.mode == "live":
+                    out["detail"] = "no live listeners"
+            return out
+
+        async def _get_events(h: Any) -> None:
+            after = parse_sse_cursor(h, reject_negative=True)
+            try:
+                sub = bundle._watch_hub.subscribe(after_seq=after)
+            except RuntimeError:
+                raise web.HTTPError(503) from None
+            entrance = "serve" if h.settings.get("serve_entrance") else "local"
+            token = bundle._register_live_sub(entrance, sub)
+
+            def _release() -> None:
+                bundle._unregister_live_sub(token)
+                sub.close()
+
+            await h._stream_watch(sub, cache_control="no-cache", release=_release)
+
+        async def _post_ack(self) -> None:
+            raw = self._json() if self._body else {}
+            if isinstance(raw, dict) and "notification_id" in raw:
+                req = self._validated_json(_AckRequest)
+                accepted = await _record_ack(self, req.notification_id, req.client_id, True)
+                self.write({"acked": accepted, "notification_id": req.notification_id, "client_id": req.client_id})
+                return
+            try:
+                legacy = _LegacyAckRequest.model_validate(raw if isinstance(raw, dict) else {})
+            except ValidationError:
+                legacy = _LegacyAckRequest()
+            endpoint = (legacy.endpoint or "").strip()
+            client_id = (legacy.client_id or "").strip() or (subscription_client_id(endpoint) if endpoint else "")
+            accepted = await _record_ack(self, str(legacy.id) if legacy.id is not None else "", client_id, legacy.shown,
+                                         host=endpoint_host(endpoint))
+            self.write({"ok": True, **({"acked": accepted} if client_id else {})})
+
+        async def _record_ack(self, notification_id: str, client_id: str, shown: bool, *, host: str = "") -> bool:
+            accepted = bool(shown and notification_id.strip() and client_id and
+                            await self._run(router.ack, notification_id, client_id))
+            trace_id = notification_id if _NOTIFICATION_ID_RE.fullmatch(notification_id) else (
+                _trace_identity(notification_id) if notification_id else "-"
+            )
+            masked = _masked_client(client_id) if client_id else "-"
+            _LOG.info("Push receipt id=%s event_id=%s notification_id=%s client=%s shown=%s acked=%s.",
+                      trace_id, trace_id, trace_id, masked, shown, accepted)
+            await asyncio.to_thread(_append_push_event, bundle._ledger_path, {
+                "event_id": trace_id, "notification_id": trace_id, "kind": "ack", "source": "ack",
+                "identity": masked, "outcome": "acked" if accepted else "not_acked",
+                "targets": [{"client_id": masked, "host": host, "status": "shown" if shown else "not_shown",
+                             "http_status": None}] if client_id else [],
+                "ack": {"shown": shown, "acked": accepted},
+            })
+            return accepted
+
+        _SubscribeHandler = context.route_factory(context.base_handler, post=_post_subscribe, name="_SubscribeHandler")
+        _UnsubscribeHandler = context.route_factory(context.base_handler, post=_post_unsubscribe, name="_UnsubscribeHandler")
+        _DispatchHandler = context.route_factory(context.base_handler, post=_post_dispatch, name="_DispatchHandler")
+        _KeyHandler = context.route_factory(context.base_handler, get=_get_key, name="_KeyHandler")
+        _ParitySubHandler = context.route_factory(context.base_handler, post=_post_parity_sub, name="_ParitySubHandler")
+        _TestHandler = context.route_factory(context.base_handler, post=_post_test, name="_TestHandler")
+        _EventsHandler = context.route_factory(context.base_handler, get=_get_events, name="_EventsHandler")
+
+        class _LoopbackHookHandler(context.base_handler):
+            prepare = _prepare_loopback_hook
+
+        async def _post_bell(self) -> None:
+            # The loopback gate already ran in prepare(); accept the tmux alert-bell curl form body or JSON.
+            raw = _parse_bell_body(bytes(self._body), self.request.headers) if self._body else {}
+            win = _clean_hook_field(self.get_query_argument("w", None) or raw.get("w"), 40)
+            proj = _clean_hook_field(self.get_query_argument("p", None) or raw.get("p"), 300)
+            sid = _clean_hook_field(self.get_query_argument("s", None) or raw.get("s"), 64)
+            wid = _clean_hook_field(self.get_query_argument("wid", None) or raw.get("wid"), 24)
+            pid = _clean_hook_field(self.get_query_argument("pid", None) or raw.get("pid"), 24)
+            self.set_header("Cache-Control", "no-store")
+            self.write(await _dispatch_ring(
+                self, proj=proj, win=win, sid=sid, wid=wid, pid=pid, bucket=_BELL_BUCKET, source="bell",
+            ))
+
+        async def _post_notify(self) -> None:
+            try:
+                hook = self._json() if self._body else {}
+            except web.HTTPError:
+                raise web.HTTPError(400) from None
+            if not isinstance(hook, dict):
+                raise web.HTTPError(400)
+
+            event = str(hook.get("hook_event_name") or "")[:40]
+            if event not in {"", "Notification", "PreCompact", "SessionStart", "PostCompact"}:
+                raise web.HTTPError(400)
+            raw_transcript = hook.get("transcript_path")
+            if raw_transcript is not None and raw_transcript != "":
+                validated_transcript = await self._run(validate_hook_transcript_path, raw_transcript, sessions_root)
+                if validated_transcript is None:
+                    raise web.HTTPError(403)
+            else:
+                validated_transcript = None
+
+            if event == "SessionStart":
+                source = _clean_hook_field(hook.get("source"), 20)
+                if source != "compact":
+                    self.write({"ok": True, "skipped": "source", "source": source})
                     return
-                try:
-                    legacy = _LegacyAckRequest.model_validate(raw if isinstance(raw, dict) else {})
-                except ValidationError:
-                    legacy = _LegacyAckRequest()
-                endpoint = (legacy.endpoint or "").strip()
-                client_id = (legacy.client_id or "").strip() or (subscription_client_id(endpoint) if endpoint else "")
-                accepted = await self._record_ack(str(legacy.id) if legacy.id is not None else "", client_id, legacy.shown,
-                                                  host=endpoint_host(endpoint))
-                self.write({"ok": True, **({"acked": accepted} if client_id else {})})
-
-            async def _record_ack(self, notification_id: str, client_id: str, shown: bool, *, host: str = "") -> bool:
-                accepted = bool(shown and notification_id.strip() and client_id and
-                                await self._run(router.ack, notification_id, client_id))
-                trace_id = notification_id if _NOTIFICATION_ID_RE.fullmatch(notification_id) else (
-                    _trace_identity(notification_id) if notification_id else "-"
-                )
-                masked = _masked_client(client_id) if client_id else "-"
-                _LOG.info("Push receipt id=%s event_id=%s notification_id=%s client=%s shown=%s acked=%s.",
-                          trace_id, trace_id, trace_id, masked, shown, accepted)
-                await asyncio.to_thread(_append_push_event, bundle._ledger_path, {
-                    "event_id": trace_id, "notification_id": trace_id, "kind": "ack", "source": "ack",
-                    "identity": masked, "outcome": "acked" if accepted else "not_acked",
-                    "targets": [{"client_id": masked, "host": host, "status": "shown" if shown else "not_shown",
-                                 "http_status": None}] if client_id else [],
-                    "ack": {"shown": shown, "acked": accepted},
-                })
-                return accepted
-
-        class _DispatchHandler(context.base_handler):
-            async def post(self) -> None:
-                try:
-                    req = _DispatchRequest.model_validate(self._json())
-                except ValidationError:
-                    raise web.HTTPError(400) from None
-                receipt = await self._run(
-                    lambda: router.dispatch(
-                        req.scope,
-                        req.event_key,
-                        req.payload,
-                        client_ids=req.client_ids,
-                    )
-                )
-                self.write({
-                    "status": receipt.status,
-                    "notification_id": receipt.notification_id,
-                    "targets": [asdict(target) for target in receipt.targets],
-                })
-
-        class _KeyHandler(context.base_handler):
-            async def get(self) -> None:
-                self.set_header("Cache-Control", "no-store")
-                try:
-                    key = await self._run(bundle.public_key)
-                except LookupError as exc:
-                    self.set_status(503)
-                    self.write({"error": str(exc)})
+            elif event in {"", "Notification"}:
+                kind = _clean_hook_field(hook.get("notification_type"), 40)
+                if kind not in _HOOK_NOTIFY_KINDS:
+                    _LOG.info("Hook notification skipped: unsupported notification type.")
+                    self.write({"ok": True, "skipped": "kind", "kind": kind})
                     return
-                self.write({"key": key})
 
-        class _ParitySubHandler(context.base_handler):
-            async def post(self) -> None:
-                try:
-                    req = _ParitySubRequest.model_validate(self._json())
-                except ValidationError:
-                    raise web.HTTPError(400) from None
-                endpoint = req.sub.endpoint.strip()
-                if not endpoint:
-                    raise web.HTTPError(400)
-                client_id = req.client_id.strip() if isinstance(req.client_id, str) and req.client_id.strip() else subscription_client_id(endpoint)
-                self.set_header("Cache-Control", "no-store")
-                if req.remove:
-                    removed = await self._run(lambda: router.unsubscribe(client_id, scope=req.scope))
-                    count = await self._run(router.count, req.scope)
-                    _LOG.info("Push subscription removed %s@%s; %d remain.", _masked_client(client_id), endpoint_host(endpoint), count)
-                    self.write({"ok": True, "count": count, "removed": removed, "client_id": client_id, "scope": req.scope})
-                    return
-                if (
-                    req.sub.keys is None
-                    or not _valid_push_key(req.sub.keys.p256dh)
-                    or not _valid_push_key(req.sub.keys.auth)
-                ):
-                    raise web.HTTPError(400)
-                previous = (req.previous_endpoint or "").strip()
-                replaced = await self._run(lambda: router.replace_subscription(
-                    client_id, endpoint, scope=req.scope, p256dh=req.sub.keys.p256dh, auth=req.sub.keys.auth,
-                    previous_client_id=subscription_client_id(previous) if previous and previous != endpoint else None,
-                ))
-                count = await self._run(router.count, req.scope)
-                _LOG.info("Push subscription registered %s@%s; %d total; replaced=%s.",
-                          _masked_client(client_id), endpoint_host(endpoint), count, replaced)
-                self.write({"ok": True, "count": count, "subscribed": True, "client_id": client_id,
-                            "scope": req.scope, "replaced": replaced})
+            sid = _clean_hook_field(hook.get("session_id"), 64)
+            if not sid and validated_transcript is not None and _UUID_RE.fullmatch(validated_transcript.stem):
+                sid = validated_transcript.stem
+            transcript_key = str(validated_transcript) if validated_transcript is not None else sid
+            trigger = str(hook.get("trigger") or "")[:16]
+            if event == "PreCompact":
+                if transcript_key:
+                    hook_state.note_precompact(transcript_key, trigger)
+                self.write({"ok": True, "noted": trigger})
+                return
+            if event == "PostCompact":
+                # A native post-hook takes precedence and must not leave stale pre-hook state behind.
+                if transcript_key:
+                    hook_state.consume_auto_precompact(transcript_key)
+                auto = trigger == "auto"
+            else:
+                auto = (
+                    event == "SessionStart" and bool(transcript_key)
+                    and hook_state.consume_auto_precompact(transcript_key) and trigger != "manual"
+                )
+            if auto:
+                _LOG.info("Push compact skipped: automatic compaction (%s).", event)
+                self.write({"ok": True, "skipped": "auto-compact"})
+                return
 
-        class _TestHandler(context.base_handler):
-            async def post(self) -> None:
-                raw_payload = self._json() if self._body else {}
-                try:
-                    req = _TestPushRequest.model_validate(raw_payload)
-                except ValidationError:
-                    raise web.HTTPError(400) from None
-                scope = req.scope or default_scope
-                notification_id = uuid4().hex
-                payload = {"title": req.title or composer.messages.test_title,
-                           "body": req.body or composer.messages.test_body,
-                           "tag": "workspace-test", "source": "test", "id": notification_id,
-                           "event_id": notification_id}
-                self.set_header("Cache-Control", "no-store")
-                live_sent = bundle.live_subscriber_count() if req.mode != "push" else 0
-                if live_sent:
-                    bundle.publish_live_event(payload)
-                _LOG.info("Push test event_id=%s notification_id=%s mode=%s live_sent=%d.",
-                          notification_id, notification_id, req.mode, live_sent)
-                identity = _trace_identity(scope)
-                if req.mode == "live":
-                    receipt = DeliveryReceipt("dispatched" if live_sent else "no_targets", notification_id, scope=scope)
-                    await bundle._record_delivery(payload, identity, receipt, live_sent, None)
-                else:
-                    endpoint = (req.endpoint or "").strip()
-                    client_id = (req.client_id or "").strip()
-                    target_ids = list(req.client_ids or ())
-                    if endpoint:
-                        target_ids.append(subscription_client_id(endpoint))
-                    if client_id:
-                        target_ids.append(client_id)
-                    selected = target_ids if req.client_ids is not None or req.endpoint is not None or req.client_id is not None else None
-                    receipt = await bundle._await_push(scope, payload, identity, live_sent, None, client_ids=selected)
-                out = push_result(receipt)
-                if req.mode != "push":
-                    sent = out["sent"] + live_sent
-                    total = out["total"] + live_sent
-                    out.update(mode=req.mode, live_sent=live_sent, sent=sent, total=total, ok=sent > 0,
-                               all_ok=total > 0 and sent == total and receipt.status not in {"pending", "error"},
-                               partial=sent > 0 and out["failed"] > 0)
-                    if live_sent and receipt.status == "no_targets":
-                        out["status"] = "dispatched"
-                        out.pop("detail", None)
-                    elif not live_sent and req.mode == "live":
-                        out["detail"] = "no live listeners"
-                self.write(out)
-
-        class _EventsHandler(context.base_handler):
-            _subscription = None
-
-            async def get(self) -> None:
-                raw_id = self.request.headers.get("Last-Event-ID")
-                cursor = raw_id if raw_id is not None else self.get_query_argument("after", None)
-                try:
-                    after = int(cursor) if cursor is not None else None
-                except ValueError:
-                    raise web.HTTPError(400) from None
-                if after is not None and after < 0:
-                    raise web.HTTPError(400)
-                try:
-                    sub = bundle._watch_hub.subscribe(after_seq=after)
-                except RuntimeError:
-                    raise web.HTTPError(503) from None
-                entrance = "serve" if self.settings.get("serve_entrance") else "local"
-                token = bundle._register_live_sub(entrance, sub)
-                self.set_header("Cache-Control", "no-cache")
-                try:
-                    await self._stream_watch(sub)
-                finally:
-                    bundle._unregister_live_sub(token)
-
-            def on_connection_close(self) -> None:
-                if self._subscription is not None:
-                    self._subscription.close()
-                super().on_connection_close()
-
-        class _BellHandler(context.base_handler):
-            def prepare(self) -> None:
-                _prepare_loopback_hook(self)
-
-            async def post(self) -> None:
-                # The loopback gate already ran in prepare(); accept the tmux alert-bell curl form body or JSON.
-                raw = _parse_bell_body(bytes(self._body), self.request.headers) if self._body else {}
-                win = _clean_hook_field(self.get_query_argument("w", None) or raw.get("w"), 40)
-                proj = _clean_hook_field(self.get_query_argument("p", None) or raw.get("p"), 300)
-                sid = _clean_hook_field(self.get_query_argument("s", None) or raw.get("s"), 64)
-                wid = _clean_hook_field(self.get_query_argument("wid", None) or raw.get("wid"), 24)
-                pid = _clean_hook_field(self.get_query_argument("pid", None) or raw.get("pid"), 24)
-                self.set_header("Cache-Control", "no-store")
+            fallback_proj = _clean_hook_field(hook.get("cwd"), 300)
+            proj = _clean_hook_field(await self._run(_read_first_cwd, validated_transcript, fallback_proj), 300)
+            if event in {"SessionStart", "PostCompact"}:
+                session_title = _clean_hook_field(hook.get("session_title"), 40)
                 self.write(await _dispatch_ring(
-                    self, proj=proj, win=win, sid=sid, wid=wid, pid=pid, bucket=_BELL_BUCKET, source="bell",
+                    self, proj=proj, win=session_title, sid=sid, bucket=_COMPACT_BUCKET, source="compact",
+                    transcript=validated_transcript, state=composer.messages.state_compacted,
                 ))
+                return
 
-        class _NotifyHandler(context.base_handler):
-            def prepare(self) -> None:
-                _prepare_loopback_hook(self)
+            self.write(await _dispatch_ring(
+                self, proj=proj, win="", sid=sid, bucket=_ASK_BUCKET, source="permission_prompt",
+                transcript=validated_transcript, state=composer.messages.state_waiting_approval,
+            ))
 
-            async def post(self) -> None:
-                try:
-                    hook = self._json() if self._body else {}
-                except web.HTTPError:
-                    raise web.HTTPError(400) from None
-                if not isinstance(hook, dict):
-                    raise web.HTTPError(400)
-
-                event = str(hook.get("hook_event_name") or "")[:40]
-                if event not in {"", "Notification", "PreCompact", "SessionStart", "PostCompact"}:
-                    raise web.HTTPError(400)
-                raw_transcript = hook.get("transcript_path")
-                if raw_transcript is not None and raw_transcript != "":
-                    validated_transcript = await self._run(validate_hook_transcript_path, raw_transcript, sessions_root)
-                    if validated_transcript is None:
-                        raise web.HTTPError(403)
-                else:
-                    validated_transcript = None
-
-                if event == "SessionStart":
-                    source = _clean_hook_field(hook.get("source"), 20)
-                    if source != "compact":
-                        self.write({"ok": True, "skipped": "source", "source": source})
-                        return
-                elif event in {"", "Notification"}:
-                    kind = _clean_hook_field(hook.get("notification_type"), 40)
-                    if kind not in _HOOK_NOTIFY_KINDS:
-                        _LOG.info("Hook notification skipped: unsupported notification type.")
-                        self.write({"ok": True, "skipped": "kind", "kind": kind})
-                        return
-
-                sid = _clean_hook_field(hook.get("session_id"), 64)
-                if not sid and validated_transcript is not None and _UUID_RE.fullmatch(validated_transcript.stem):
-                    sid = validated_transcript.stem
-                transcript_key = str(validated_transcript) if validated_transcript is not None else sid
-                trigger = str(hook.get("trigger") or "")[:16]
-                if event == "PreCompact":
-                    if transcript_key:
-                        hook_state.note_precompact(transcript_key, trigger)
-                    self.write({"ok": True, "noted": trigger})
-                    return
-                if event == "PostCompact":
-                    # A native post-hook takes precedence and must not leave stale pre-hook state behind.
-                    if transcript_key:
-                        hook_state.consume_auto_precompact(transcript_key)
-                    auto = trigger == "auto"
-                else:
-                    auto = (
-                        event == "SessionStart" and bool(transcript_key)
-                        and hook_state.consume_auto_precompact(transcript_key) and trigger != "manual"
-                    )
-                if auto:
-                    _LOG.info("Push compact skipped: automatic compaction (%s).", event)
-                    self.write({"ok": True, "skipped": "auto-compact"})
-                    return
-
-                fallback_proj = _clean_hook_field(hook.get("cwd"), 300)
-                proj = _clean_hook_field(await self._run(_read_first_cwd, validated_transcript, fallback_proj), 300)
-                if event in {"SessionStart", "PostCompact"}:
-                    session_title = _clean_hook_field(hook.get("session_title"), 40)
-                    self.write(await _dispatch_ring(
-                        self, proj=proj, win=session_title, sid=sid, bucket=_COMPACT_BUCKET, source="compact",
-                        transcript=validated_transcript, state=composer.messages.state_compacted,
-                    ))
-                    return
-
-                self.write(await _dispatch_ring(
-                    self, proj=proj, win="", sid=sid, bucket=_ASK_BUCKET, source="permission_prompt",
-                    transcript=validated_transcript, state=composer.messages.state_waiting_approval,
-                ))
-
+        route = context.route_factory
         return (
             (r"/api/push/subscribe/?", _SubscribeHandler),
             (r"/api/push/unsubscribe/?", _UnsubscribeHandler),
-            (r"/api/push/ack/?", _AckHandler),
+            (r"/api/push/ack/?", route(context.base_handler, post=_post_ack)),
             (r"/api/push/dispatch/?", _DispatchHandler),
             (r"/api/push/key/?", _KeyHandler),
             (r"/api/push/sub/?", _ParitySubHandler),
             (r"/api/push/test/?", _TestHandler),
             (r"/api/push/events/?", _EventsHandler),
-            (r"/api/push/bell/?", _BellHandler),
-            (r"/api/push/notify/?", _NotifyHandler),
+            (r"/api/push/bell/?", route(_LoopbackHookHandler, post=_post_bell)),
+            (r"/api/push/notify/?", route(_LoopbackHookHandler, post=_post_notify)),
         )
 
     def close(self) -> None:

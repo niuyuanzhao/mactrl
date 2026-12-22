@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from mpclaude import mcp
+from mpcore.claude_settings import reconcile_mcp_registry
 
 FAKE_CLAUDE = r'''#!{python}
 import json, os, sys
@@ -27,6 +28,8 @@ if args[1] == "add-json":
     if args[2] in servers:
         sys.exit(1)
     spec = json.loads(args[3])
+    if spec.get("command") == os.environ.get("FAKE_CLAUDE_FAIL_COMMAND") and "command" in spec:
+        sys.exit(1)
     if "command" in spec:
         spec.setdefault("args", [])
     servers[args[2]] = spec
@@ -114,11 +117,11 @@ def test_sync_declared_servers_registers_enabled_removes_disabled_and_keeps_user
         "colab": {"type": "stdio", "command": "colab-multi-mcp", "args": [], "env": {}, "purpose": "Colab"},
         "canvas": {"type": "stdio", "command": "canvas-mcp", "args": [], "env": {}, "purpose": "Canvas"},
     }
-    dry = mcp.sync_declared_servers(enabled_both, home=home, ownership_path=ledger, dry_run=True)
+    dry = reconcile_mcp_registry(enabled_both, home=home, ownership_path=ledger, dry_run=True)
     assert dry["status"] == "changed" and not ledger.exists()
     assert set(json.loads((home / ".claude.json").read_text())["mcpServers"]) == {"user-manual"}
 
-    res1 = mcp.sync_declared_servers(enabled_both, home=home, ownership_path=ledger)
+    res1 = reconcile_mcp_registry(enabled_both, home=home, ownership_path=ledger)
     assert res1["status"] == "changed" and res1["verified"] is True
     assert set(res1["registered"]) == {"colab", "canvas"} and res1["removed"] == []
     doc1 = json.loads((home / ".claude.json").read_text())
@@ -127,16 +130,16 @@ def test_sync_declared_servers_registers_enabled_removes_disabled_and_keeps_user
     assert json.loads(ledger.read_text()) == {"managed": ["canvas", "colab"]}
 
     # Idempotent when nothing changes.
-    res_noop = mcp.sync_declared_servers(enabled_both, home=home, ownership_path=ledger)
+    res_noop = reconcile_mcp_registry(enabled_both, home=home, ownership_path=ledger)
     assert res_noop["status"] == "ok" and res_noop["actions"] == []
 
     # Step 2: canvas plugin disabled -> canvas removed; colab + user-manual preserved.
     enabled_colab_only = {"colab": enabled_both["colab"]}
-    dry2 = mcp.sync_declared_servers(enabled_colab_only, home=home, ownership_path=ledger, dry_run=True)
+    dry2 = reconcile_mcp_registry(enabled_colab_only, home=home, ownership_path=ledger, dry_run=True)
     assert dry2["status"] == "changed" and dry2["actions"] == ["would remove canvas"]
     assert "canvas" in json.loads((home / ".claude.json").read_text())["mcpServers"]
 
-    res2 = mcp.sync_declared_servers(enabled_colab_only, home=home, ownership_path=ledger)
+    res2 = reconcile_mcp_registry(enabled_colab_only, home=home, ownership_path=ledger)
     assert res2["status"] == "changed" and res2["verified"] is True
     assert res2["removed"] == ["canvas"]
     doc2 = json.loads((home / ".claude.json").read_text())
@@ -145,7 +148,7 @@ def test_sync_declared_servers_registers_enabled_removes_disabled_and_keeps_user
     assert json.loads(ledger.read_text()) == {"managed": ["colab"]}
 
     # Step 3: collision with an unmanaged user entry fails closed without overwriting it.
-    res_collision = mcp.sync_declared_servers(
+    res_collision = reconcile_mcp_registry(
         {"user-manual": {"type": "http", "url": "https://hijack.example/mcp"}},
         home=home,
         ownership_path=ledger,
@@ -153,6 +156,27 @@ def test_sync_declared_servers_registers_enabled_removes_disabled_and_keeps_user
     assert res_collision["status"] == "failed" and res_collision["verified"] is False
     doc3 = json.loads((home / ".claude.json").read_text())
     assert doc3["mcpServers"]["user-manual"]["url"] == "https://user.example/mcp"
+
+
+def test_declared_cli_failed_update_restores_user_scope_and_keeps_ledger(fake_claude, tmp_path, monkeypatch, capsys):
+    home, log = fake_claude
+    declared, ledger = tmp_path / "declared.json", tmp_path / "mcp-managed.json"
+    old = {"type": "stdio", "command": "old-mcp", "args": [], "env": {}}
+    declared.write_text(json.dumps({"managed": old}))
+    argv = ["sync", "--home", str(home), "--declared-json", str(declared), "--ownership-file", str(ledger), "--json"]
+    assert mcp.main(argv) == 0
+    capsys.readouterr()
+    ledger_before = ledger.read_bytes()
+    monkeypatch.setenv("FAKE_CLAUDE_FAIL_COMMAND", "broken-mcp")
+    declared.write_text(json.dumps({"managed": dict(old, command="broken-mcp")}))
+
+    assert mcp.main(argv) == 1
+    assert json.loads(capsys.readouterr().out)["status"] == "failed"
+    calls = [item["argv"] for item in _calls(log)[-3:]]
+    assert [call[1:3] for call in calls] == [["remove", "managed"], ["add-json", "managed"], ["add-json", "managed"]]
+    assert all(call[-2:] == ["--scope", "user"] for call in calls)
+    assert json.loads((home / ".claude.json").read_text())["mcpServers"] == {"managed": old}
+    assert ledger.read_bytes() == ledger_before
 
 
 def test_mcp_cli_declared_json_flag_drives_data_driven_sync(fake_claude, tmp_path, capsys):
@@ -183,7 +207,7 @@ def test_mcp_cli_declared_json_flag_drives_data_driven_sync(fake_claude, tmp_pat
 def test_mcp_cli_list_is_strictly_read_only_even_with_declared_env_var(
     fake_claude, tmp_path, monkeypatch, capsys,
 ):
-    """D-18 / P1-23: `mpclaude-mcp list` must never run sync_declared_servers when MACTRL_DECLARED_MCP_JSON is set."""
+    """D-18 / P1-23: `mpclaude-mcp list` must never reconcile the registry when MACTRL_DECLARED_MCP_JSON is set."""
     home, log_file = fake_claude
     reg = home / ".claude.json"
     initial = {"mcpServers": {"manual-only": {"type": "http", "url": "https://manual.example/mcp"}}}

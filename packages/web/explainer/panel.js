@@ -1,10 +1,10 @@
 // Explainer controller: a continuous explain or compute stream against the legacy wire
 // protocol: history paging, search, live watch deltas, background jobs, composer drafts with
 // failure recovery, configuration and selection hand-off. DOM-free; the view renders snapshots.
-import { createWatchClient } from '../shared/events.js';
+import { createDemandWatch, createWatchClient, observeSnapshot } from '../shared/events.js';
 import { T } from './strings.js';
 import {
-  MAIN_EID, PAGE_SIZE, buildAskBody, explainRoutes, firstLine, isTerminalJobStatus, legacyEventSource, resultDetail,
+  MAIN_EID, PAGE_SIZE, buildAskBody, explainMessageTypes, explainRoutes, firstLine, isTerminalJobStatus, resultDetail,
   sessionUrl,
 } from './wire.js';
 import { createComposerState } from './composer-state.js';
@@ -17,12 +17,87 @@ const SYNC_RETRY_MAX_MS = 16000;
 const WATCH_RETRY_START_MS = 1000;
 const WATCH_RETRY_MAX_MS = 15000;
 
+/**
+ * Create a window-shared Explain/Compute watch hub backed by shared/events.js::createDemandWatch.
+ * Shares one WS (with pre-delivery WS->SSE fallback and 4401 auth latch) across Explain (eid="main")
+ * and Compute (eid="compute"), while letting each subscriber filter by eid and react to bus_epoch changes.
+ */
+export function createExplainWatchHub({
+  watchFactory = (url) => new EventSource(url),
+  watchUrl = explainRoutes.watch,
+  socketFactory = null,
+  onAuthExpired = null,
+  timers = globalThis,
+} = {}) {
+  let busEpoch = null, lastStatus = 'idle', lastError = null;
+  const appendEpoch = (url) => (busEpoch ? `${url}${url.includes('?') ? '&' : '?'}epoch=${encodeURIComponent(busEpoch)}` : url);
+
+  function openSocket({ onEvent, onResync, onStatus, initialCursor }) {
+    const q = [...(initialCursor != null ? [`after=${encodeURIComponent(String(initialCursor))}`] : []),
+      ...(busEpoch ? [`epoch=${encodeURIComponent(busEpoch)}`] : [])].join('&');
+    const socket = socketFactory(q ? `${explainRoutes.watchSocket}?${q}` : explainRoutes.watchSocket);
+    let closed = false;
+    const stop = () => { if (closed) return; closed = true; socket.onmessage = socket.onopen = socket.onclose = null; try { socket.close(); } catch {} };
+    socket.onopen = () => { if (!closed) onStatus('open'); };
+    socket.onmessage = (event) => {
+      if (closed) return;
+      let data;
+      try {
+        data = JSON.parse(event.data);
+        if (!data || typeof data !== 'object' || Array.isArray(data)) throw new TypeError('Expected object');
+      } catch (error) { onStatus('invalid-message', error); return; }
+      const reason = [data.kind, data.type, data.reason].find((v) => v === 'resync' || v === 'watch_sync');
+      if (reason) onResync(data, reason); else onEvent(data);
+    };
+    socket.onclose = (event) => {
+      if (closed) return;
+      stop();
+      onStatus(event?.code === 4401 ? 'auth-expired' : 'closed', event);
+    };
+    onStatus('connecting');
+    return { close: stop };
+  }
+
+  const openSse = (callbacks) => createWatchClient({
+    ...callbacks, url: watchUrl, eventNames: explainMessageTypes, cursorParam: 'after',
+    eventSourceFactory: (url) => watchFactory(appendEpoch(url)),
+  });
+
+  const hasSocket = typeof socketFactory === 'function';
+  const hubWatch = createDemandWatch({
+    open: hasSocket ? openSocket : openSse,
+    fallback: hasSocket ? openSse : undefined,
+    authLatchCode: 4401,
+    reconnect: Object.assign((n) => Math.min(WATCH_RETRY_MAX_MS, WATCH_RETRY_START_MS * 2 ** n), { timers }),
+    cursorEpoch(data) {
+      if (typeof data.bus_epoch === 'string' && data.bus_epoch) return (busEpoch = data.bus_epoch);
+    },
+    onStatus(status, info) {
+      if (status === 'invalid-message') return;
+      lastStatus = status;
+      lastError = info ?? null;
+      if (status === 'auth-expired') onAuthExpired?.(info);
+    },
+  });
+
+  return {
+    get status() { return lastStatus; },
+    get error() { return lastError; },
+    get authLatched() { return hubWatch.authLatched; },
+    subscribe: hubWatch.subscribe,
+    kick: hubWatch.kick,
+    dispose: hubWatch.dispose,
+  };
+}
+
+/** Create an Explainer/Compute session controller over a dedicated or shared watch hub. */
 export function createExplainerController({
   api,
   eid = MAIN_EID,
   watchFactory = (url) => new EventSource(url),
   watchUrl = explainRoutes.watch,
   socketFactory = null,
+  watchHub = null,
   onAuthExpired = null,
   onStateChange,
   connectOnInit = true,
@@ -66,18 +141,32 @@ export function createExplainerController({
   let searchSeq = 0;
   let syncRetryTimer = 0;
   let syncRetryMs = SYNC_RETRY_START_MS;
-  let jobPollTimer = 0;
-  let watch = null;
+  let ownHub = null;
+  let unsubWatch = null;
   let watchStatus = 'idle';
   let watchError = null;
-  let watchRetryTimer = 0;
-  let watchRetryMs = WATCH_RETRY_START_MS;
-  let busEpoch = null;
   let notice = null;
   let noticeSeq = 0;
   let revision = 0;
   const composer = createComposerState({
     api, eid, onChange: () => notify({ kind: 'composer' }), setNotice: (text, tone) => setNotice(text, tone), isClosed: () => closed,
+  });
+
+  let jobPolling = false;
+  const jobObserver = observeSnapshot({
+    want: () => !closed && !suspended && !hasLiveWatch(),
+    read: ({ signal }) => refreshJobs({ signal }),
+    accept() { if (!activeJob()) stopJobPoll(); },
+    firstMs: JOB_POLL_MS,
+    intervalMs: JOB_POLL_MS,
+    timers,
+  });
+
+  const syncObserver = observeSnapshot({
+    want: () => !closed && !suspended && streamNeedsSync && isVisible(),
+    read: () => loadSession({ silentKeepScroll: true, isSync: true }),
+    accept() {},
+    timers,
   });
 
   function activeJob() {
@@ -174,27 +263,25 @@ export function createExplainerController({
     syncRetryMs *= 2;
     syncRetryTimer = timers.setTimeout(() => {
       syncRetryTimer = 0;
-      if (closed || suspended || !streamNeedsSync || !isVisible()) return;
-      void loadSession({ silentKeepScroll: true, isSync: true });
+      syncObserver.wake();
     }, delay);
     return true;
   }
 
   function resetSyncRetry() {
     syncRetryTimer = clear(syncRetryTimer);
+    syncObserver.suspend();
     syncRetryMs = SYNC_RETRY_START_MS;
   }
 
-  function adoptRuntime(rt) {
-    if (!rt) return;
+  function adoptRuntime(rt, fallbackTurnId = '') {
+    if (!rt) return false;
     runtime = rt;
     if (rt.busy && Array.isArray(rt.live_blocks)) {
-      liveTurnId = rt.active_turn_id || '';
+      liveTurnId = rt.active_turn_id || fallbackTurnId;
       liveBlocks = rt.live_blocks;
-    } else if (!rt.busy) {
-      liveTurnId = '';
-      liveBlocks = [];
-    }
+    } else if (!rt.busy) clearLive();
+    return true;
   }
 
   async function loadSession(opts = {}) {
@@ -341,6 +428,18 @@ export function createExplainerController({
     return changed;
   }
 
+  async function postEventAction(eventId, route, fields, apply, fallback) {
+    if (!eventId || closed) return { ok: false };
+    const result = await api.postJson(route, { eid, event_id: eventId, ...fields });
+    if (closed) return { ok: false, reason: 'closed' };
+    if (result.ok && result.data?.ok === true) {
+      apply(result.data);
+      return result;
+    }
+    setNotice(resultDetail(result, result.data?.error || fallback), 'alert');
+    return { ...result, ok: false };
+  }
+
   // Event-keyed maps use null prototypes so ids such as "__proto__" or "toString" stay plain keys.
   function withKey(map, key, value) {
     const next = Object.assign(Object.create(null), map);
@@ -388,11 +487,11 @@ export function createExplainerController({
     return true;
   }
 
-  async function refreshJobs() {
+  async function refreshJobs({ signal } = {}) {
     if (closed) return { ok: false, reason: 'closed' };
     const previous = new Map(jobs);
-    const result = await api.getJson(`${explainRoutes.job}?eid=${encodeURIComponent(eid)}`, { cache: 'no-store' });
-    if (closed || !result.ok || !result.data) return result;
+    const result = await api.getJson(`${explainRoutes.job}?eid=${encodeURIComponent(eid)}`, { cache: 'no-store', signal });
+    if (closed || signal?.aborted || !result.ok || !result.data) return result;
     const incoming = new Map((Array.isArray(result.data.jobs) ? result.data.jobs : []).map((job) => [job.job_id, job]));
     let changed = false;
     for (const job of incoming.values()) changed = updateJob(job, false) || changed;
@@ -410,13 +509,14 @@ export function createExplainerController({
   }
 
   function scheduleJobPoll() {
-    if (jobPollTimer || suspended || closed || hasLiveWatch()) return;
-    jobPollTimer = timers.setTimeout(async () => {
-      jobPollTimer = 0;
-      if (suspended || closed || hasLiveWatch()) return;
-      await refreshJobs();
-      if (!hasLiveWatch() && activeJob()) scheduleJobPoll();
-    }, JOB_POLL_MS);
+    if (jobPolling || suspended || closed || hasLiveWatch()) return;
+    jobPolling = true;
+    jobObserver.wake();
+  }
+
+  function stopJobPoll() {
+    jobPolling = false;
+    jobObserver.suspend();
   }
 
   async function cancelActiveJob(jobId) {
@@ -525,7 +625,6 @@ export function createExplainerController({
   function sendContext(ctx, opts = {}) {
     if (closed) return false;
     const { incoming, preview } = composer.mergeContext(ctx, opts);
-    if (!loaded) void refresh();
     if (!preview && incoming.autoSend && (incoming.question || incoming.selected_text || incoming.images?.length)) {
       void submitAsk(incoming.question || T.defaultAutoQuestion);
     }
@@ -609,22 +708,17 @@ export function createExplainerController({
     notify({ kind: 'stream', stick: msg.new_event ? undefined : false });
   }
 
-  // Servers that stamp frames with a bus epoch restart their sequence on a new epoch.
-  function observeEpoch(msg) {
-    if (typeof msg?.bus_epoch !== 'string' || !msg.bus_epoch) return false;
-    const changed = busEpoch !== null && busEpoch !== msg.bus_epoch;
-    busEpoch = msg.bus_epoch;
-    return changed;
+  function activeHub() {
+    if (watchHub) return watchHub;
+    if (!ownHub) {
+      ownHub = createExplainWatchHub({ watchFactory, watchUrl, socketFactory, onAuthExpired, timers });
+    }
+    return ownHub;
   }
 
   function handleWatchEvent(msg) {
     if (closed || !msg || !msg.type || msg.type === 'ping') return;
     if (msg.type !== 'explain_config' && (msg.eid || MAIN_EID) !== eid) return;
-    if (observeEpoch(msg)) {
-      watch?.reconnectWithCursor(null);
-      handleResync({ force: true });
-      return;
-    }
     switch (msg.type) {
       case 'explain_handoff': {
         const title = String(msg.title || '').trim();
@@ -644,18 +738,9 @@ export function createExplainerController({
         notify({ kind: 'workers' });
         break;
       }
-      case 'explain_runtime_status': {
-        if (!msg.status) return;
-        runtime = msg.status;
-        if (Array.isArray(msg.status.live_blocks) && msg.status.busy) {
-          liveTurnId = msg.status.active_turn_id || liveTurnId;
-          liveBlocks = msg.status.live_blocks;
-        } else if (!msg.status.busy) {
-          clearLive();
-        }
-        notify({ kind: 'live' });
+      case 'explain_runtime_status':
+        if (adoptRuntime(msg.status, liveTurnId)) notify({ kind: 'live' });
         break;
-      }
       case 'explain_live_delta':
         liveTurnId = msg.turn_id || liveTurnId;
         liveBlocks = Array.isArray(msg.blocks) ? msg.blocks : [];
@@ -690,95 +775,34 @@ export function createExplainerController({
     }
   }
 
-  function scheduleWatchReconnect() {
-    if (watchRetryTimer || closed || suspended) return;
-    const delay = watchRetryMs;
-    watchRetryMs = Math.min(WATCH_RETRY_MAX_MS, watchRetryMs * 2);
-    watchRetryTimer = timers.setTimeout(() => {
-      watchRetryTimer = 0;
-      if (!closed && !suspended && watchStatus === 'closed') watch?.reconnectWithCursor(watch.lastSeq);
-    }, delay);
-  }
-
   function onWatchStatus(status, error = null) {
     if (closed) return;
     if (status === 'invalid-message') return;
-    watchStatus = status;
+    watchStatus = status === 'auth-expired' ? 'closed' : status;
     watchError = error;
     if (status === 'open') {
-      jobPollTimer = clear(jobPollTimer);
-      watchRetryTimer = clear(watchRetryTimer);
-      watchRetryMs = WATCH_RETRY_START_MS;
+      stopJobPoll();
       if (loaded && !initialLoadInFlight) void refreshJobs();
-    } else if (status === 'reconnecting') {
+    } else if (status === 'reconnecting' || (status === 'closed' && unsubWatch)) {
       skipNextWatchSync = false;
       scheduleJobPoll();
-    } else if (status === 'closed' && watch) {
-      skipNextWatchSync = false;
-      scheduleJobPoll();
-      scheduleWatchReconnect();
     }
     notify({ kind: 'watch' });
   }
 
-  let preferSocket = typeof socketFactory === 'function';
-  let socketDelivered = false;
-
-  function watchSource(target) {
-    if (preferSocket) {
-      try {
-        const queryAt = target.indexOf('?');
-        const socket = socketFactory(explainRoutes.watchSocket + (queryAt < 0 ? '' : target.slice(queryAt)));
-        const source = new EventTarget();
-        const receive = (event) => {
-          socketDelivered = true;
-          source.dispatchEvent(new MessageEvent('message', { data: event.data }));
-        };
-        const opened = () => source.dispatchEvent(new Event('open'));
-        const closedSocket = (event) => {
-          if (event.code === 4401) {
-            disconnectWatch();
-            onAuthExpired?.();
-            return;
-          }
-          // If the connection never delivered a frame, the environment does not support this path.
-          if (!socketDelivered) preferSocket = false;
-          source.dispatchEvent(new Event('error'));
-        };
-        socket.onmessage = receive;
-        socket.onopen = opened;
-        socket.onclose = closedSocket;
-        Object.defineProperty(source, 'readyState', { get: () => socket.readyState === 3 ? 2 : socket.readyState });
-        source.close = () => {
-          socket.onmessage = socket.onopen = socket.onclose = null;
-          socket.close();
-        };
-        return source;
-      } catch { preferSocket = false; }
-    }
-    return legacyEventSource(watchFactory(target));
-  }
-
   function connectWatch() {
     if (closed || suspended) return false;
-    if (watch) {
+    const hub = activeHub();
+    if (unsubWatch) {
       if (watchStatus !== 'closed') return false;
-      watchRetryTimer = clear(watchRetryTimer);
-      watch.reconnectWithCursor(watch.lastSeq);
-      return true;
+      return hub.kick();
     }
-    watch = createWatchClient({
-      url: watchUrl,
-      eventSourceFactory: (url) => {
-        const target = busEpoch ? `${url}${url.includes('?') ? '&' : '?'}epoch=${encodeURIComponent(busEpoch)}` : url;
-        return watchSource(target);
-      },
+    if (hub.status === 'open') watchStatus = 'open';
+    unsubWatch = hub.subscribe({
       onEvent: handleWatchEvent,
-      onResync: (data) => {
-        // An unscoped watch handshake resynchronizes the transport, not a particular notebook.
-        if (closed || (data?.eid && data.eid !== eid)) return;
-        const epochChanged = observeEpoch(data);
-        handleResync({ force: epochChanged });
+      onResync(data, reason) {
+        const force = reason === 'epoch-reset';
+        if (!closed && (force || !data?.eid || data.eid === eid)) handleResync({ force });
       },
       onStatus: onWatchStatus,
     });
@@ -786,11 +810,10 @@ export function createExplainerController({
   }
 
   function disconnectWatch() {
-    const current = watch;
-    watch = null;
+    const off = unsubWatch;
+    unsubWatch = null;
     skipNextWatchSync = false;
-    current?.close();
-    watchRetryTimer = clear(watchRetryTimer);
+    off?.();
   }
 
   // First activation: config, the stream page and the job list in parallel (legacy ensureLoaded).
@@ -799,7 +822,7 @@ export function createExplainerController({
     if (loaded) return loadSession({ silentKeepScroll: true, isSync: true });
     loaded = true;
     initialLoadInFlight = true;
-    if (absorbInitialWatchSync && watch) skipNextWatchSync = true;
+    if (absorbInitialWatchSync && unsubWatch) skipNextWatchSync = true;
     notify({ kind: 'stream' });
     try {
       const [, session] = await Promise.all([
@@ -817,7 +840,7 @@ export function createExplainerController({
     if (suspended || closed) return;
     suspended = true;
     disconnectWatch();
-    jobPollTimer = clear(jobPollTimer);
+    stopJobPoll();
     resetSyncRetry();
     watchStatus = 'idle';
     notify({ kind: 'watch' });
@@ -838,8 +861,10 @@ export function createExplainerController({
     if (closed) return;
     closed = true;
     disconnectWatch();
-    jobPollTimer = clear(jobPollTimer);
+    ownHub?.dispose();
+    jobObserver.dispose();
     syncRetryTimer = clear(syncRetryTimer);
+    syncObserver.dispose();
     watchStatus = 'closed';
     onStateChange?.(snapshot({ kind: 'closed' }));
   }
@@ -850,6 +875,8 @@ export function createExplainerController({
     get state() { return snapshot(); },
     // The same-origin API client; view features (notes, transcripts, knowledge base) reuse it.
     get api() { return api; },
+    // Shared watch hub so sibling notebooks (Compute) reuse the same transport connection.
+    get watchHub() { return activeHub(); },
     refresh, connectWatch, suspend, resume, close,
     loadSession, loadOlder, search, clearSearch, jumpToEvent, refreshJobs, refreshConfig, saveConfig, togglePeerInquiry,
     setDraft: composer.setDraft,
@@ -865,7 +892,9 @@ export function createExplainerController({
     selectPreviewCandidate: composer.selectPreviewCandidate,
     retryPreviewCandidates: composer.retryPreviewCandidates,
     submitAsk, sendContext, cancelActiveJob, stopTask, interrupt, retryTurn, switchAttempt,
-    applyUpdatedEvent, applyRemovedEvents, applyContextUpdate, patchEvent, setInlineProposal, foldInlineProposal,
+    setContextExcluded: (eventId, excluded) => postEventAction(eventId, explainRoutes.eventContext, { excluded }, applyContextUpdate, T.contextUpdateFailed),
+    deleteFailedTurn: (eventId) => postEventAction(eventId, explainRoutes.eventDelete, null, applyRemovedEvents, T.deleteFailed),
+    applyUpdatedEvent, patchEvent, setInlineProposal, foldInlineProposal,
     clearInlineProposal, dismissContextWarning, setNotice,
   };
 }

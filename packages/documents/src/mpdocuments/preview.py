@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import os
 from pathlib import Path
 import stat
@@ -13,9 +13,6 @@ from mpdocuments.catalog import message
 from mpdocuments.conversion import OFFICE_EXTENSIONS, ConversionError, DocumentConverter
 from mpdocuments.figures import FigureCache
 from mpdocuments.icloud import ICloudFetcher
-
-SVG_DOCUMENT_CSP = "sandbox; default-src 'none'; img-src data:; style-src 'unsafe-inline'"
-
 
 class PreviewError(Exception):
     """A preview source cannot be served: HTTP status plus a short user-facing reason."""
@@ -35,17 +32,6 @@ class PdfSource:
     original: Path
 
 
-@dataclass(frozen=True)
-class FileVariant:
-    """A documents-specific /api/file response: stream ``path`` or send ``body`` with these headers."""
-
-    content_type: str
-    headers: dict[str, str] = field(default_factory=dict)
-    path: Path | None = None
-    body: bytes | None = None
-    etag_ver: str = ""
-
-
 def doc_version(path: Path | str) -> str:
     """The document's current version string ``<mtime_ns>-<size>``; empty when it cannot be stat'ed."""
     try:
@@ -53,11 +39,6 @@ def doc_version(path: Path | str) -> str:
     except OSError:
         return ""
     return f"{st.st_mtime_ns}-{st.st_size}"
-
-
-def _doc_meta(st: os.stat_result) -> str:
-    """The X-Doc-Meta identity ``dev-ino-mtime_ns-ctime_ns-size`` of a stat result."""
-    return f"{st.st_dev}-{st.st_ino}-{st.st_mtime_ns}-{st.st_ctime_ns}-{st.st_size}"
 
 
 def epub_error(exc: Exception) -> PreviewError:
@@ -140,33 +121,3 @@ class DocumentPreview:
         except (ConversionError, TimeoutError, RuntimeError, ValueError) as exc:
             raise PreviewError(502, str(exc)) from exc
         return PdfSource(self._figure_cache_for(artifact), artifact.name, target)
-
-    def file_variant(self, rel_path: str, *, as_pdf: bool) -> FileVariant | None:
-        """Return the Office-as-PDF or EPUB-as-Markdown response for /api/file, or None for plain serving.
-
-        The caller has already materialized the file (ensure_local) and handles download/Range/ETag.
-        """
-        resolved = self.resolve(rel_path)
-        if resolved is None:
-            return None
-        target, canon = resolved
-        ext = target.suffix.lower()
-        st = os.stat(target)
-        ver = f"{st.st_mtime_ns}-{st.st_size}"
-        headers = {"X-Doc-Ver": ver, "X-Doc-Meta": _doc_meta(st)}
-        if ext in OFFICE_EXTENSIONS and as_pdf:
-            source = self.pdf_source(rel_path)
-            pdf = source.figure_cache.root / source.source
-            return FileVariant("application/pdf", {**headers, "Content-Disposition": "inline"}, path=pdf,
-                               etag_ver=ver)
-        if ext == ".epub":
-            try:
-                artifact = self._converter.convert(canon, "epub_md")
-            except (ConversionError, ValueError) as exc:
-                raise epub_error(exc) from exc
-            return FileVariant("text/plain; charset=utf-8", headers, body=Path(artifact.path).read_bytes())
-        if ext == ".svg":
-            return FileVariant("image/svg+xml", {**headers, "X-Content-Type-Options": "nosniff",
-                                                 "Content-Security-Policy": SVG_DOCUMENT_CSP},
-                               path=target, etag_ver=ver)
-        return None

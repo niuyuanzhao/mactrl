@@ -1,159 +1,110 @@
-// /ws/voice transport: one socket while the overlay is open, 25 s application ping, capped doubling
-// reconnect (1 s .. 15 s) only while the overlay is open and the page visible, and a terminal
-// auth latch on close code 4401 (never reconnects). Text frames go to onText, binary frames
-// (ArrayBuffer or Blob) to onBinary. Nothing happens until connect().
+// /ws/voice transport backed by shared/events.js::createDemandWatch: one socket while open,
+// 25 s ping, capped doubling reconnect (1 s..15 s) while open & visible, 4401 terminal auth latch.
+import { createDemandWatch } from '../shared/events.js';
 import { VOICE_WIRE } from './session.js';
 
 const OPEN = 1;
-const CONNECTING = 0;
 
 /**
- * State is 'closed' | 'connecting' | 'open' | 'auth_expired'. isOpen() is the overlay's open
- * flag and isHidden() the page visibility; both gate reconnects.
+ * State is 'closed' | 'connecting' | 'open' | 'auth_expired'. `isOpen()` and `isHidden()` gate
+ * reconnects; binary frames arrive as ArrayBuffer (or Blob converted to ArrayBuffer).
  */
 export function createVoiceConnection({
-  url,
-  socketFactory,
-  isOpen,
-  isHidden,
-  onStateChange = () => {},
-  onOpen = () => {},
-  onText = () => {},
-  onBinary = () => {},
-  onClosed = () => {},
-  onConnectError = () => {},
-  setTimer,
-  clearTimer,
-  setRepeat,
-  clearRepeat,
+  url, socketFactory, isOpen, isHidden,
+  onStateChange = () => {}, onOpen = () => {}, onText = () => {}, onBinary = () => {},
+  onClosed = () => {}, onConnectError = () => {},
+  setTimer, clearTimer, setRepeat, clearRepeat,
 } = {}) {
   if (typeof socketFactory !== 'function') throw new TypeError('Expected a socket factory.');
   let socket = null;
   let state = 'closed';
   let everOpened = false;
-  let backoffMs = VOICE_WIRE.reconnectMinMs;
-  let reconnectTimer = null;
   let pingTimer = null;
+  let closingPanel = false;
 
-  function setState(next) {
-    state = next;
-    onStateChange(state);
-  }
-
-  function clearTimers() {
-    if (reconnectTimer !== null) {
-      clearTimer(reconnectTimer);
-      reconnectTimer = null;
-    }
-    if (pingTimer !== null) {
-      clearRepeat(pingTimer);
-      pingTimer = null;
-    }
-  }
-
-  function sendRaw(payload) {
+  const setState = (next) => { state = next; onStateChange(state); };
+  const clearPing = () => { if (pingTimer !== null) { clearRepeat(pingTimer); pingTimer = null; } };
+  const sendRaw = (payload) => {
     if (!socket || socket.readyState !== OPEN) return false;
-    try {
-      socket.send(payload);
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
+    try { socket.send(payload); return true; } catch { return false; }
+  };
   const send = (obj) => sendRaw(JSON.stringify(obj));
 
-  function scheduleReconnect() {
-    if (!isOpen() || isHidden() || state === 'auth_expired' || reconnectTimer !== null) return;
-    const delay = backoffMs;
-    backoffMs = Math.min(VOICE_WIRE.reconnectMaxMs, backoffMs * 2);
-    reconnectTimer = setTimer(() => {
-      reconnectTimer = null;
-      if (isOpen() && !isHidden()) connect();
-    }, delay);
-  }
+  const watch = createDemandWatch({
+    authLatchCode: 4401,
+    reconnect: Object.assign(
+      (n) => (!isOpen() || isHidden() ? -1 : Math.min(VOICE_WIRE.reconnectMaxMs, VOICE_WIRE.reconnectMinMs * 2 ** n)),
+      { timers: { setTimeout: (fn, ms) => setTimer(fn, ms), clearTimeout: (id) => clearTimer(id) }, resumeCursor: false },
+    ),
+    open({ onStatus }) {
+      clearPing();
+      setState('connecting');
+      let sock;
+      try {
+        sock = socketFactory(url);
+        sock.binaryType = 'arraybuffer';
+      } catch (error) {
+        setState('closed');
+        onConnectError();
+        onStatus('closed', error);
+        return { close() {} };
+      }
+      socket = sock;
+      const current = () => socket === sock;
+      sock.onopen = () => {
+        if (!current() || !isOpen()) { try { sock.close(1000, 'stale'); } catch {} return; }
+        everOpened = true;
+        pingTimer = setRepeat(() => { if (current() && sock.readyState === OPEN) send({ type: 'ping' }); }, VOICE_WIRE.pingIntervalMs);
+        setState('open');
+        onStatus('open');
+        onOpen();
+      };
+      sock.onmessage = ({ data } = {}) => {
+        if (!current() || !isOpen()) return;
+        if (typeof data === 'string') onText(data);
+        else if (data instanceof ArrayBuffer) onBinary(data);
+        else if (data?.arrayBuffer) data.arrayBuffer().then((buf) => { if (current() && isOpen()) onBinary(buf); }).catch(() => {});
+      };
+      sock.onerror = () => {};
+      sock.onclose = (ev) => {
+        if (!current()) return;
+        clearPing();
+        socket = null;
+        const authExpired = ev?.code === 4401;
+        state = authExpired ? 'auth_expired' : 'closed';
+        onClosed({ authExpired });
+        onStateChange(state);
+        onStatus(authExpired ? 'auth-expired' : 'closed', ev);
+      };
+      return {
+        close() {
+          clearPing();
+          if (socket === sock) socket = null;
+          sock.onopen = sock.onmessage = sock.onerror = sock.onclose = null;
+          try { sock.close(1000, closingPanel ? 'voice panel closed' : 'stale'); } catch {}
+        },
+      };
+    },
+  });
 
   function connect() {
-    if (!isOpen()) return;
-    if (socket && (socket.readyState === OPEN || socket.readyState === CONNECTING)) return;
-    clearTimers();
-    setState('connecting');
-    let sock;
-    try {
-      sock = socketFactory(url);
-      sock.binaryType = 'arraybuffer';
-    } catch {
-      setState('closed');
-      onConnectError();
-      scheduleReconnect();
-      return;
-    }
-    socket = sock;
-    const current = () => socket === sock;
-
-    sock.onopen = () => {
-      if (!current() || !isOpen()) {
-        try { sock.close(1000, 'stale'); } catch {}
-        return;
-      }
-      everOpened = true;
-      backoffMs = VOICE_WIRE.reconnectMinMs;
-      pingTimer = setRepeat(() => {
-        if (current() && sock.readyState === OPEN) send({ type: 'ping' });
-      }, VOICE_WIRE.pingIntervalMs);
-      setState('open');
-      onOpen();
-    };
-
-    sock.onmessage = (ev) => {
-      if (!current() || !isOpen()) return;
-      const data = ev?.data;
-      if (typeof data === 'string') {
-        onText(data);
-      } else if (data instanceof ArrayBuffer) {
-        onBinary(data);
-      } else if (data && typeof data.arrayBuffer === 'function') {
-        data.arrayBuffer().then((buf) => {
-          if (current() && isOpen()) onBinary(buf);
-        }).catch(() => {});
-      }
-    };
-
-    // onclose owns every reconnect and state decision.
-    sock.onerror = () => {};
-
-    sock.onclose = (ev) => {
-      if (!current()) return;
-      clearTimers();
-      socket = null;
-      const authExpired = ev?.code === 4401;
-      state = authExpired ? 'auth_expired' : 'closed';
-      onClosed({ authExpired });
-      onStateChange(state);
-      if (!authExpired && isOpen()) scheduleReconnect();
-    };
+    if (!isOpen() || state === 'auth_expired' || (socket && socket.readyState <= OPEN)) return;
+    watch.start();
   }
 
   /** Close for good (overlay closed): drop handlers so no late frame or reconnect can follow. */
   function disconnect() {
-    clearTimers();
-    const sock = socket;
+    closingPanel = true;
+    try { watch.stop(); } finally { closingPanel = false; }
+    clearPing();
     socket = null;
-    if (sock) {
-      sock.onopen = null;
-      sock.onmessage = null;
-      sock.onerror = null;
-      sock.onclose = null;
-      try { sock.close(1000, 'voice panel closed'); } catch {}
-    }
     setState('closed');
   }
 
   /** Explicit reconnect (button or page became visible): restart the backoff ladder. */
   function reconnectNow() {
-    if (state === 'auth_expired') return false;
-    backoffMs = VOICE_WIRE.reconnectMinMs;
-    connect();
+    if (state === 'auth_expired' || watch.authLatched) return false;
+    if (isOpen()) { watch.stop(); watch.start(); }
     return true;
   }
 
@@ -162,10 +113,6 @@ export function createVoiceConnection({
     get everOpened() { return everOpened; },
     get hasSocket() { return socket !== null; },
     get isOpenSocket() { return Boolean(socket && socket.readyState === OPEN); },
-    connect,
-    disconnect,
-    reconnectNow,
-    send,
-    sendRaw,
+    connect, disconnect, reconnectNow, send, sendRaw,
   };
 }

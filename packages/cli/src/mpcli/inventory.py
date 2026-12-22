@@ -176,7 +176,7 @@ def _external_inventories(profile: Any, inventory: Inventory, runner: Runner | N
     """Invoke configured plugin and profile `external_inventory` commands and merge their JSON sections."""
     for spec in resolved.inventory:
         try:
-            data = run_external_inventory(spec, profile, runner=runner)
+            data = run_external_inventory(spec, profile, runner=runner, resolved=resolved)
         except Exception as exc:  # noqa: BLE001 - a provider failure must not hide other groups
             inventory.notes.append(f"{spec.name} inventory unavailable: {type(exc).__name__}: {exc}")
             continue
@@ -216,10 +216,10 @@ def collect_inventory(profile: Any, *, runner: Runner | None = None) -> Inventor
     _brew_groups(ctx, inventory, resolved, profile=profile)
     plugins_sel, plugins_ins = _guarded(inventory, "zsh plugins", lambda: plugin_inventory(ctx), (set(), set()))
     py_sel, py_ins, py_keep = _guarded(
-        inventory, "python", lambda: python_inventory(ctx, profile=profile), (set(), set(), set())
+        inventory, "python", lambda: python_inventory(ctx, profile=profile, resolved=resolved), (set(), set(), set())
     )
-    npm_sel, npm_ins = _guarded(inventory, "npm", lambda: npm_inventory(profile, ctx), (set(), set()))
-    cargo_sel, cargo_ins = _guarded(inventory, "cargo", lambda: cargo_inventory(profile, ctx), (set(), set()))
+    npm_sel, npm_ins = _guarded(inventory, "npm", lambda: npm_inventory(profile, ctx, resolved=resolved), (set(), set()))
+    cargo_sel, cargo_ins = _guarded(inventory, "cargo", lambda: cargo_inventory(profile, ctx, resolved=resolved), (set(), set()))
     pake_sel, pake_ins, unmanaged = _guarded(inventory, "pake", lambda: pake_inventory(ctx), (set(), set(), []))
     plugin_keep = plugins_sel & plugins_ins
     inventory.selected.update({"zsh/plugin": plugins_sel, "python/top-level": py_sel, "npm/global": npm_sel,

@@ -23,7 +23,6 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field
-from functools import partial
 import re
 import shlex
 from typing import Any
@@ -187,11 +186,6 @@ _STATIC_SCHEMA_SPECS: dict[str, tuple[list[str], dict[str, Any]]] = {
 
 def _schema_decl(name: str, props: dict[str, Any], required: list[str]) -> dict[str, Any]:
     return {"name": name, "description": "", "input_schema": {"type": "object", "properties": props, "required": required}}
-
-
-def _static_schema(name: str) -> dict[str, Any]:
-    required, props = _STATIC_SCHEMA_SPECS[name]
-    return _schema_decl(name, deepcopy(props), list(required))
 
 
 def _schema_replace_file_content(*, allow_read_continuations: bool = True) -> dict[str, Any]:
@@ -750,25 +744,14 @@ class ActiveToolMap:
         *,
         extra_reserved: Iterable[str] = (),
     ) -> ActiveToolMap:
-        used = (
-            set(self.upstream_enabled)
-            | set(self.native_to_primary)
-            | set(self.deferred_upstream_to_native)
-            | set(extra_reserved)
+        aliases = AliasReservation(
+            set(self.upstream_enabled) | set(self.native_to_primary) | set(self.deferred_upstream_to_native)
+            | set(extra_reserved), dict(self.deferred_native_to_upstream), dict(self.deferred_upstream_to_native),
         )
-        fwd = dict(self.deferred_native_to_upstream)
-        rev = dict(self.deferred_upstream_to_native)
-        changed = False
         for raw in native_names:
-            if not isinstance(raw, str) or raw in self.native_to_primary or raw in fwd:
-                continue
-            alias = alias_for(raw, used)
-            if alias and alias != raw and alias not in used:
-                fwd[raw] = alias
-                rev[alias] = raw
-                used.add(alias)
-                changed = True
-        if not changed:
+            if isinstance(raw, str) and raw not in self.native_to_primary and raw not in aliases.forward:
+                aliases._claim(raw, alias_for)
+        if aliases.forward == self.deferred_native_to_upstream:
             return self
         return ActiveToolMap(
             native_to_primary=self.native_to_primary,
@@ -776,8 +759,8 @@ class ActiveToolMap:
             enable_continuations=self.enable_continuations,
             alias_upstream_to_native=self.alias_upstream_to_native,
             native_edit_declared=self.native_edit_declared,
-            deferred_native_to_upstream=fwd,
-            deferred_upstream_to_native=rev,
+            deferred_native_to_upstream=aliases.forward,
+            deferred_upstream_to_native=aliases.reverse,
         )
 
     def with_deferred_mcp_names(self, native_mcp_names: Iterable[str]) -> ActiveToolMap:
@@ -839,32 +822,20 @@ class ActiveToolMap:
                 args = _translate_select_query(args, self._native_selected_name)
             return DirectCall(alias_native, args)
 
-        allow_read_cont = self.can_continue_with_read
+        descriptor = _DESKTOP_WIRE.get(upstream_name)
+        return descriptor._reverse(args, self) if descriptor else PassthroughCall(upstream_name, args)
 
-        if upstream_name == "view_file":
-            return _reverse_view_file(args)
-        if upstream_name == "grep_search":
-            return _reverse_grep_search(args)
-        if upstream_name == "find_by_name":
-            return _reverse_find_by_name(args)
-        if upstream_name == "list_dir":
-            return _reverse_list_dir(args)
-        if upstream_name == "replace_file_content":
-            return _reverse_replace_file_content(args, enable_continuations=allow_read_cont)
-        if upstream_name == "multi_replace_file_content":
-            return _reverse_multi_replace_file_content(args, enable_continuations=allow_read_cont)
-        if upstream_name == "write_to_file":
-            return _reverse_write_to_file(
-                args, enable_continuations=allow_read_cont,
-                enable_append=allow_read_cont and (self.native_edit_declared or "Edit" in self.native_to_primary),
-            )
-        if upstream_name == "run_command":
-            return _reverse_run_command(args)
-        if upstream_name == "ask_question":
-            return _reverse_ask_question(args)
-        if upstream_name == "update_steps":
-            return _reverse_update_steps(args)
-        return PassthroughCall(upstream_name, args)
+    def early_header_name(self, upstream_name: str) -> str | None:
+        """Return the native name when an active Desktop codec has invariant output shape."""
+        spec = _DESKTOP_WIRE.get(upstream_name)
+        return spec.native if spec and not spec.continuation and upstream_name in self.semantic_upstream_enabled else None
+
+    def fallback_native_name(self, upstream_name: str) -> str | None:
+        """Find the active native primary or companion for a codec fallback."""
+        spec = _DESKTOP_WIRE.get(upstream_name)
+        if spec and spec.native in self.native_to_primary:
+            return spec.native
+        return next((native for native, primary in self.native_to_primary.items() if primary == upstream_name), None)
 
     def forward_call(self, native_name: str, args: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         """Statelessly project one native Claude Code historical call to AGY shape."""
@@ -874,22 +845,9 @@ class ActiveToolMap:
             if native_name in self.deferred_native_to_upstream:
                 return self.deferred_native_to_upstream[native_name], args
             return native_name, args
-        if native_name == "Read":
-            return "view_file", _forward_read(args)
-        if native_name == "Grep":
-            return "grep_search", _forward_grep(args)
-        if native_name == "Glob":
-            return "find_by_name", _forward_glob(args)
-        if native_name == "Edit":
-            return "replace_file_content", _forward_edit(args)
-        if native_name == "Write":
-            return "write_to_file", _forward_write(args)
-        if native_name == "Bash":
-            return "run_command", _forward_bash(args)
-        if native_name == "AskUserQuestion":
-            return "ask_question", _forward_ask_user_question(args)
-        if native_name == "TodoWrite":
-            return "update_steps", _forward_todo_write(args)
+        spec = _NATIVE_DECLARATION_MAP.get(native_name)
+        if spec is not None:
+            return spec.wire, spec.forward(args)
         primary = self.native_to_primary[native_name]
         if self.alias_upstream_to_native.get(primary) == native_name:
             if native_name == "ToolSearch":
@@ -911,9 +869,8 @@ class ActiveToolMap:
         if name in self.upstream_enabled:
             if name in self.alias_upstream_to_native:
                 return self.alias_upstream_to_native[name]
-            for native, (primary, _, companions) in _NATIVE_DECLARATION_MAP.items():
-                if native in self.native_to_primary and (name == primary or any(name == c for c, _ in companions)):
-                    return native
+            if (spec := _DESKTOP_WIRE.get(name)) is not None and spec.native in self.native_to_primary:
+                return spec.native
             return name
         if name in self.deferred_upstream_to_native:
             return self.deferred_upstream_to_native[name]
@@ -935,115 +892,115 @@ def _translate_select_query(args: dict[str, Any], map_name: Callable[[str], str]
     return {**args, "query": "select:" + ",".join(translated)}
 
 
-_NATIVE_DECLARATION_MAP: dict[str, tuple[str, Any, tuple[tuple[str, Any], ...]]] = {
-    # native_name: (primary_upstream_name, primary_schema_fn, companion_declarations)
-    "Read": ("view_file", partial(_static_schema, "view_file"), ()),
-    "Grep": ("grep_search", partial(_static_schema, "grep_search"), ()),
-    "Glob": ("find_by_name", partial(_static_schema, "find_by_name"), (("list_dir", partial(_static_schema, "list_dir")),)),
-    "Edit": ("replace_file_content", _schema_replace_file_content,
-             (("multi_replace_file_content", _schema_multi_replace_file_content),)),
-    "Write": ("write_to_file", _schema_write_to_file, ()),
-    "Bash": ("run_command", partial(_static_schema, "run_command"), ()),
-    "AskUserQuestion": ("ask_question", partial(_static_schema, "ask_question"), ()),
-    "TodoWrite": ("update_steps", partial(_static_schema, "update_steps"), ()),
-}
+@dataclass(frozen=True)
+class ToolDescriptor:
+    """Desktop declaration and codec facts for one wire tool."""
 
-# Complete bijective 1:1 AGY-style snake_case aliases for all non-semantic Claude Code
-# built-in tools (lossless JSON Schema + 0 ms streaming rename; never collides with MCP).
-_BUILTIN_ALIAS_MAP: dict[str, str] = {
-    # Direct AGY-native names matching Antigravity 2.37.0 toolset
-    "WebFetch": "read_url_content",
-    "WebSearch": "search_web",
-    "Agent": "invoke_subagent",
-    "SendMessage": "send_message",
-    "ListAgents": "manage_subagents",
-    "ScheduleWakeup": "schedule",
-    "Workflow": "run_workflow",
-    # Clean AGY-style snake_case names for all remaining Claude Code built-in tools
-    "TaskCreate": "create_task",
-    "TaskGet": "get_task",
-    "TaskList": "list_tasks",
-    "TaskUpdate": "update_task",
-    "TaskStop": "stop_task",
-    "TaskOutput": "get_task_output",
-    "BashOutput": "command_status",
-    "KillShell": "kill_command",
-    "EnterPlanMode": "enter_plan_mode",
-    "ExitPlanMode": "exit_plan_mode",
-    "EnterWorktree": "enter_worktree",
-    "ExitWorktree": "exit_worktree",
-    "Monitor": "watch_process",
-    "ReportFindings": "report_findings",
-    "Skill": "load_skill",
-    "ToolSearch": "search_tools",
-    "ListMcpResourcesTool": "list_mcp_resources",
-    "ReadMcpResourceTool": "read_mcp_resource",
-    "ReadMcpResourceDirTool": "read_mcp_resource_dir",
-    "NotebookEdit": "edit_notebook",
-    "Artifact": "publish_artifact",
-    "ArtifactComments": "artifact_comments",
-    "ArtifactData": "artifact_data",
-    "ArtifactCheck": "artifact_check",
-    "DesignSync": "design_sync",
-    "LSP": "code_intelligence",
-    "CronCreate": "create_schedule",
-    "CronDelete": "delete_schedule",
-    "CronList": "list_schedules",
-    "RemoteTrigger": "remote_trigger",
-    "PushNotification": "send_notification",
-    "SendFeedback": "submit_feedback",
-    "SubagentHandback": "subagent_handback",
-    "CrossSessionMessage": "cross_session_message",
-}
-_BUILTIN_ALIAS_REVERSE: dict[str, str] = {alias: native for native, alias in _BUILTIN_ALIAS_MAP.items()}
+    native: str
+    wire: str
+    reverse: Callable[..., ReverseOutcome]
+    forward: Callable[[dict[str, Any]], dict[str, Any]] | None = None
+    schema: Callable[..., dict[str, Any]] | None = None
+    continuation: bool = False
+    append: bool = False
 
-# Deterministic Antigravity-native descriptions for ALL built-in alias tools (never copy CC prose/markup).
-_BUILTIN_ALIAS_DESCRIPTIONS: dict[str, str] = {
-    "read_url_content": "Fetch content from a URL and answer the given prompt against the retrieved page.",
-    "search_web": "Perform a web search for a given query and return relevant results with URL citations.",
-    "invoke_subagent": "Launch a subagent to handle a delegated, multi-step task in its own context and return a concise report.",
-    "send_message": "Send a message to another agent (parent, subagent, or peer) by recipient identifier.",
-    "manage_subagents": "List active agents and subagents available for messaging or management.",
-    "schedule": "Schedule a wakeup or delayed resume to continue monitoring or periodic work.",
-    "run_workflow": "Execute a workflow script that orchestrates multiple subagents and tool calls deterministically.",
-    "create_task": "Create a tracked task item for the current coding session.",
-    "get_task": "Retrieve the details and current status of a tracked task by ID.",
-    "list_tasks": "List all tracked tasks and their current statuses.",
-    "update_task": "Update a tracked task's status, description, or metadata.",
-    "stop_task": "Stop a running background task by its task ID.",
-    "get_task_output": "Retrieve output from a background or completed task by ID.",
-    "command_status": "Check the live status and recent output of a running background command.",
-    "kill_command": "Terminate a running background shell command by ID.",
-    "enter_plan_mode": "Enter planning mode to inspect the workspace and design an implementation plan before editing files.",
-    "exit_plan_mode": "Exit planning mode and present the completed implementation plan for user review.",
-    "enter_worktree": "Create and switch into an isolated git worktree for scoped work.",
-    "exit_worktree": "Exit the current isolated git worktree and return to the primary workspace.",
-    "watch_process": "Start a background watcher that streams stdout events from a long-running command or script.",
-    "report_findings": "Report structured code-review findings as a typed list.",
-    "load_skill": "Load and execute a named skill's instructions for the current task.",
-    "search_tools": (
-        "Fetch full schema definitions for deferred tools so they can be invoked. "
-        'Use "select:<name>[,<name>...]" to load specific tools by name, or pass keywords to search.'
-    ),
-    "list_mcp_resources": "List available resources exposed by connected MCP servers.",
-    "read_mcp_resource": "Read a specific resource from a connected MCP server by URI.",
-    "read_mcp_resource_dir": "List entries in a resource directory exposed by a connected MCP server.",
-    "edit_notebook": "Edit, insert, or delete a cell in a Jupyter notebook (.ipynb) file.",
-    "publish_artifact": "Create or update a structured markdown artifact document.",
-    "artifact_comments": "Read or manage review comments attached to a workspace artifact.",
-    "artifact_data": "Read or update structured data payloads backing a workspace artifact.",
-    "artifact_check": "Validate a workspace artifact for formatting or structural issues.",
-    "design_sync": "Synchronize design specifications or UI assets with the current workspace.",
-    "code_intelligence": "Query language-server code intelligence (definitions, references, hover, symbols) for a file location.",
-    "create_schedule": "Create a recurring or one-shot scheduled job.",
-    "delete_schedule": "Delete an existing scheduled job by ID.",
-    "list_schedules": "List active scheduled jobs.",
-    "remote_trigger": "Manage or invoke a remote automation trigger.",
-    "send_notification": "Send a short status notification to the user.",
-    "submit_feedback": "Submit structured diagnostic feedback.",
-    "subagent_handback": "Deliver the final structured report from a delegated subagent back to its caller.",
-    "cross_session_message": "Send a message to another active session.",
+    def _options(self, can_read: bool, can_append: bool, *, schema: bool) -> dict[str, bool]:
+        options = ({("allow_read_continuations" if schema else "enable_continuations"): can_read}
+                   if self.continuation else {})
+        if self.append:
+            options["allow_append" if schema else "enable_append"] = can_read and can_append
+        return options
+
+    def _reverse(self, args: dict[str, Any], active: ActiveToolMap) -> ReverseOutcome:
+        return self.reverse(args, **self._options(active.can_continue_with_read,
+                            active.native_edit_declared or "Edit" in active.native_to_primary, schema=False))
+
+    def _declaration(self, can_read: bool, can_append: bool, description: str | None) -> dict[str, Any]:
+        if self.schema is None:
+            required, props = _STATIC_SCHEMA_SPECS[self.wire]
+            decl = _schema_decl(self.wire, deepcopy(props), list(required))
+        else:
+            decl = self.schema(**self._options(can_read, can_append, schema=True))
+        desc = description if description is not None else decl.get("description")
+        if isinstance(desc, str):
+            decl["description"] = (desc.replace(", or append to an existing file when Append is true", "").replace(" or Append", "")
+                                   if self.append and not can_append else desc)
+        return decl
+
+
+_DESKTOP_TOOLS = (
+    ToolDescriptor("Read", "view_file", _reverse_view_file, _forward_read),
+    ToolDescriptor("Grep", "grep_search", _reverse_grep_search, _forward_grep),
+    ToolDescriptor("Glob", "find_by_name", _reverse_find_by_name, _forward_glob),
+    ToolDescriptor("Glob", "list_dir", _reverse_list_dir),
+    ToolDescriptor("Edit", "replace_file_content", _reverse_replace_file_content, _forward_edit,
+                   _schema_replace_file_content, continuation=True),
+    ToolDescriptor("Edit", "multi_replace_file_content", _reverse_multi_replace_file_content,
+                   schema=_schema_multi_replace_file_content, continuation=True),
+    ToolDescriptor("Write", "write_to_file", _reverse_write_to_file, _forward_write,
+                   _schema_write_to_file, continuation=True, append=True),
+    ToolDescriptor("Bash", "run_command", _reverse_run_command, _forward_bash),
+    ToolDescriptor("AskUserQuestion", "ask_question", _reverse_ask_question, _forward_ask_user_question),
+    ToolDescriptor("TodoWrite", "update_steps", _reverse_update_steps, _forward_todo_write),
+)
+_DESKTOP_WIRE = {spec.wire: spec for spec in _DESKTOP_TOOLS}
+_NATIVE_DECLARATION_MAP = {spec.native: spec for spec in _DESKTOP_TOOLS if spec.forward is not None}
+_DESKTOP_COMPANIONS = {name: tuple(spec for spec in _DESKTOP_TOOLS if spec.native == name and spec.forward is None)
+                       for name in _NATIVE_DECLARATION_MAP}
+
+_BUILTIN_ALIASES = {
+    'WebFetch': ('read_url_content', 'Fetch content from a URL and answer the given prompt against the retrieved page.'),
+    'WebSearch': ('search_web', 'Perform a web search for a given query and return relevant results with URL citations.'),
+    'Agent': ('invoke_subagent', 'Launch a subagent to handle a delegated, multi-step task in its own context and return a concise report.'),
+    'SendMessage': ('send_message', 'Send a message to another agent (parent, subagent, or peer) by recipient identifier.'),
+    'ListAgents': ('manage_subagents', 'List active agents and subagents available for messaging or management.'),
+    'ScheduleWakeup': ('schedule', 'Schedule a wakeup or delayed resume to continue monitoring or periodic work.'),
+    'Workflow': ('run_workflow', 'Execute a workflow script that orchestrates multiple subagents and tool calls deterministically.'),
+    'TaskCreate': ('create_task', 'Create a tracked task item for the current coding session.'),
+    'TaskGet': ('get_task', 'Retrieve the details and current status of a tracked task by ID.'),
+    'TaskList': ('list_tasks', 'List all tracked tasks and their current statuses.'),
+    'TaskUpdate': ('update_task', "Update a tracked task's status, description, or metadata."),
+    'TaskStop': ('stop_task', 'Stop a running background task by its task ID.'),
+    'TaskOutput': ('get_task_output', 'Retrieve output from a background or completed task by ID.'),
+    'BashOutput': ('command_status', 'Check the live status and recent output of a running background command.'),
+    'KillShell': ('kill_command', 'Terminate a running background shell command by ID.'),
+    'EnterPlanMode': ('enter_plan_mode', 'Enter planning mode to inspect the workspace and design an implementation plan before editing files.'),
+    'ExitPlanMode': ('exit_plan_mode', 'Exit planning mode and present the completed implementation plan for user review.'),
+    'EnterWorktree': ('enter_worktree', 'Create and switch into an isolated git worktree for scoped work.'),
+    'ExitWorktree': ('exit_worktree', 'Exit the current isolated git worktree and return to the primary workspace.'),
+    'Monitor': ('watch_process', 'Start a background watcher that streams stdout events from a long-running command or script.'),
+    'ReportFindings': ('report_findings', 'Report structured code-review findings as a typed list.'),
+    'Skill': ('load_skill', "Load and execute a named skill's instructions for the current task."),
+    'ToolSearch': ('search_tools', 'Fetch full schema definitions for deferred tools so they can be invoked. Use "select:<name>[,<name>...]" to load specific tools by name, or pass keywords to search.'),
+    'ListMcpResourcesTool': ('list_mcp_resources', 'List available resources exposed by connected MCP servers.'),
+    'ReadMcpResourceTool': ('read_mcp_resource', 'Read a specific resource from a connected MCP server by URI.'),
+    'ReadMcpResourceDirTool': ('read_mcp_resource_dir', 'List entries in a resource directory exposed by a connected MCP server.'),
+    'NotebookEdit': ('edit_notebook', 'Edit, insert, or delete a cell in a Jupyter notebook (.ipynb) file.'),
+    'Artifact': ('publish_artifact', 'Create or update a structured markdown artifact document.'),
+    'ArtifactComments': ('artifact_comments', 'Read or manage review comments attached to a workspace artifact.'),
+    'ArtifactData': ('artifact_data', 'Read or update structured data payloads backing a workspace artifact.'),
+    'ArtifactCheck': ('artifact_check', 'Validate a workspace artifact for formatting or structural issues.'),
+    'DesignSync': ('design_sync', 'Synchronize design specifications or UI assets with the current workspace.'),
+    'LSP': ('code_intelligence', 'Query language-server code intelligence (definitions, references, hover, symbols) for a file location.'),
+    'CronCreate': ('create_schedule', 'Create a recurring or one-shot scheduled job.'),
+    'CronDelete': ('delete_schedule', 'Delete an existing scheduled job by ID.'),
+    'CronList': ('list_schedules', 'List active scheduled jobs.'),
+    'RemoteTrigger': ('remote_trigger', 'Manage or invoke a remote automation trigger.'),
+    'PushNotification': ('send_notification', 'Send a short status notification to the user.'),
+    'SendFeedback': ('submit_feedback', 'Submit structured diagnostic feedback.'),
+    'SubagentHandback': ('subagent_handback', 'Deliver the final structured report from a delegated subagent back to its caller.'),
+    'CrossSessionMessage': ('cross_session_message', 'Send a message to another active session.'),
 }
+_BUILTIN_ALIAS_MAP = {native: alias for native, (alias, _) in _BUILTIN_ALIASES.items()}
+_BUILTIN_ALIAS_REVERSE = {alias: native for native, alias in _BUILTIN_ALIAS_MAP.items()}
+_BUILTIN_ALIAS_DESCRIPTIONS = {alias: desc for alias, desc in _BUILTIN_ALIASES.values()}
+
+
+def desktop_tool_name(native: str) -> str:
+    """Return the Desktop vocabulary name without implying an active declaration."""
+    spec = _NATIVE_DECLARATION_MAP.get(native)
+    return spec.wire if spec else _BUILTIN_ALIAS_MAP.get(native, native)
+
 
 _DROPPED_DECLARATION_NAMES: frozenset[str] = frozenset({"DeferredToolPlaceholder"})
 _RESERVED_DEFERRED_BUILTINS: frozenset[str] = (
@@ -1052,14 +1009,39 @@ _RESERVED_DEFERRED_BUILTINS: frozenset[str] = (
     | _DROPPED_DECLARATION_NAMES
 )
 _RESERVED_DEFERRED_UPSTREAM: frozenset[str] = (
-    frozenset(primary for primary, _, _ in _NATIVE_DECLARATION_MAP.values())
-    | frozenset(comp for _, _, comps in _NATIVE_DECLARATION_MAP.values() for comp, _ in comps)
+    frozenset(_DESKTOP_WIRE)
     | frozenset(_BUILTIN_ALIAS_REVERSE)
 )
 _CAMEL_BOUNDARY_1 = re.compile(r"([A-Z]+)([A-Z][a-z])")
 _CAMEL_BOUNDARY_2 = re.compile(r"([a-z0-9])([A-Z])")
 _VALID_TOOL_NAME_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 _MCP_DOUBLE_UNDERSCORE_RE = re.compile(r"__+")
+
+
+@dataclass
+class AliasReservation:
+    """Reserve wire names in caller-defined priority order and record successful aliases."""
+
+    occupied: set[str]
+    forward: dict[str, str] = field(default_factory=dict)
+    reverse: dict[str, str] = field(default_factory=dict)
+
+    def _reserve(self, name: str) -> bool:
+        if name in self.occupied:
+            return False
+        self.occupied.add(name)
+        return True
+
+    def _claim(self, name: str, alias_for: Callable[[str, set[str]], str | None]) -> str | None:
+        alias = alias_for(name, self.occupied)
+        if not alias or alias == name or not self._reserve(alias):
+            return None
+        self.forward[name], self.reverse[alias] = alias, name
+        return alias
+
+
+def _builtin_alias(name: str, _used: set[str]) -> str | None:
+    return _BUILTIN_ALIAS_MAP.get(name) or _auto_snake_alias(name)
 
 
 def normalize_mcp_tool_name(
@@ -1096,25 +1078,55 @@ def _auto_snake_alias(name: str) -> str | None:
     return None
 
 
-_READ_CONTINUATION_SCHEMA_FNS = frozenset({
-    _schema_replace_file_content,
-    _schema_multi_replace_file_content,
-})
-
-
-def _build_schema(schema_fn: Any, *, allow_read_continuations: bool, allow_append: bool = False) -> dict[str, Any]:
-    if schema_fn is _schema_write_to_file:
-        return schema_fn(allow_read_continuations=allow_read_continuations, allow_append=allow_append)
-    if schema_fn in _READ_CONTINUATION_SCHEMA_FNS:
-        return schema_fn(allow_read_continuations=allow_read_continuations)
-    return schema_fn()
-
-
 def _copy_tool_metadata(src: dict[str, Any], dst: dict[str, Any]) -> dict[str, Any]:
     for key in ("cache_control", "defer_loading"):
         if key in src:
             dst[key] = deepcopy(src[key])
     return dst
+
+
+class HistoryView:
+    """Single-pass call/result/adjacent index over an owned Anthropic message list."""
+
+    def __init__(self, messages: list[dict[str, Any]]) -> None:
+        self.messages = messages
+        self.assistant_calls: list[dict[str, Any]] = []
+        self.calls_by_name: dict[str, list[dict[str, Any]]] = {}
+        self.call_ids: set[str] = set()
+        self.history_id_counts: Counter[str] = Counter()
+        self.fanout_parent_ids: set[str] = set()
+        self.adjacent_user: dict[int, dict[str, Any]] = {}
+        n = len(messages)
+        for i, msg in enumerate(messages):
+            if not isinstance(msg, dict) or not isinstance(content := msg.get("content"), list):
+                continue
+            role = msg.get("role")
+            if role == "assistant":
+                j = i + 1
+                while j < n and isinstance(messages[j], dict) and messages[j].get("role") in ("system", "developer"):
+                    j += 1
+                if j < n and isinstance(messages[j], dict) and messages[j].get("role") == "user" and isinstance(messages[j].get("content"), list):
+                    self.adjacent_user[i] = messages[j]
+                for blk in content:
+                    if not isinstance(blk, dict) or blk.get("type") != "tool_use":
+                        continue
+                    self.assistant_calls.append(blk)
+                    if isinstance(name := blk.get("name"), str):
+                        self.calls_by_name.setdefault(name, []).append(blk)
+                    if isinstance(cid := blk.get("id"), str):
+                        self.history_id_counts[cid] += 1
+                        if cid:
+                            self.call_ids.add(cid)
+                        if (parsed := parse_fanout_child_id(cid)) is not None:
+                            self.fanout_parent_ids.add(parsed[0])
+            elif role == "user":
+                for blk in content:
+                    if isinstance(blk, dict) and blk.get("type") == "tool_result" and isinstance(cid := blk.get("tool_use_id"), str):
+                        self.history_id_counts[cid] += 1
+
+    def calls_named(self, name: str) -> list[dict[str, Any]]:
+        """Return indexed historical assistant ``tool_use`` blocks with ``name``."""
+        return self.calls_by_name.get(name, [])
 
 
 class ToolAlgebra:
@@ -1156,7 +1168,7 @@ class ToolAlgebra:
         # declare Read so Step-1 Read calls never emit an undeclared native tool.
         will_map_read = (
             "Read" in self._enabled
-            and "view_file" not in raw_names
+            and desktop_tool_name("Read") not in raw_names
             and any(
                 isinstance(t, dict)
                 and t.get("name") == "Read"
@@ -1173,8 +1185,7 @@ class ToolAlgebra:
         projected: list[dict[str, Any]] = []
         native_to_primary: dict[str, str] = {}
         upstream_enabled: set[str] = set()
-        alias_upstream_to_native: dict[str, str] = {}
-        emitted_names: set[str] = set()
+        aliases = AliasReservation(raw_names)
 
         for tool in tools:
             if not isinstance(tool, dict):
@@ -1183,8 +1194,6 @@ class ToolAlgebra:
             name = tool.get("name")
             if not isinstance(name, str) or tool.get("type") not in (None, "custom"):
                 projected.append(deepcopy(tool))
-                if isinstance(name, str):
-                    emitted_names.add(name)
                 continue
 
             if name in _DROPPED_DECLARATION_NAMES:
@@ -1193,59 +1202,28 @@ class ToolAlgebra:
                 continue
 
             if name in self._enabled:
-                primary_name, primary_fn, companions = _NATIVE_DECLARATION_MAP[name]
-                # Avoid colliding with any existing unrelated tool declaration.
-                if primary_name in raw_names or primary_name in emitted_names:
+                primary = _NATIVE_DECLARATION_MAP[name]
+                if not aliases._reserve(primary.wire):
                     projected.append(deepcopy(tool))
-                    emitted_names.add(name)
                     continue
-
-                allow_append = allow_read_cont and edit_declared
-                decl = _copy_tool_metadata(tool, _build_schema(
-                    primary_fn, allow_read_continuations=allow_read_cont,
-                    allow_append=allow_append,
-                ))
-                if primary_name in descriptions:
-                    desc = descriptions[primary_name]
-                    if primary_name == "write_to_file" and not allow_append:
-                        desc = desc.replace(", or append to an existing file when Append is true", "").replace(" or Append", "")
-                    decl["description"] = desc
-                elif primary_name == "write_to_file" and not allow_append and isinstance(decl.get("description"), str):
-                    decl["description"] = decl["description"].replace(
-                        ", or append to an existing file when Append is true", "",
-                    ).replace(" or Append", "")
-                projected.append(decl)
-                emitted_names.add(primary_name)
-                native_to_primary[name] = primary_name
-                upstream_enabled.add(primary_name)
-
+                decl = primary._declaration(allow_read_cont, allow_read_cont and edit_declared,
+                                            descriptions.get(primary.wire))
+                projected.append(_copy_tool_metadata(tool, decl))
+                native_to_primary[name] = primary.wire
+                upstream_enabled.add(primary.wire)
                 if self._expose_companions and not preserve_indices:
-                    for comp_name, comp_fn in companions:
-                        if comp_name not in raw_names and comp_name not in emitted_names:
-                            comp_decl = _build_schema(comp_fn, allow_read_continuations=allow_read_cont)
-                            if comp_name in descriptions:
-                                comp_decl["description"] = descriptions[comp_name]
+                    for comp in _DESKTOP_COMPANIONS[name]:
+                        if aliases._reserve(comp.wire):
+                            decl = comp._declaration(allow_read_cont, False, descriptions.get(comp.wire))
                             if "defer_loading" in tool:
-                                comp_decl["defer_loading"] = tool["defer_loading"]
-                            projected.append(comp_decl)
-                            emitted_names.add(comp_name)
-                            upstream_enabled.add(comp_name)
+                                decl["defer_loading"] = tool["defer_loading"]
+                            projected.append(decl)
+                            upstream_enabled.add(comp.wire)
                 continue
 
             if self._map_builtin_aliases:
-                if name.startswith("mcp__"):
-                    mcp_alias = normalize_mcp_tool_name(name, raw_names | emitted_names)
-                    if mcp_alias and mcp_alias != name:
-                        decl = deepcopy(tool)
-                        decl["name"] = mcp_alias
-                        projected.append(decl)
-                        emitted_names.add(mcp_alias)
-                        native_to_primary[name] = mcp_alias
-                        upstream_enabled.add(mcp_alias)
-                        alias_upstream_to_native[mcp_alias] = name
-                        continue
-                alias = _BUILTIN_ALIAS_MAP.get(name) or _auto_snake_alias(name)
-                if alias and alias != name and alias not in raw_names and alias not in emitted_names:
+                alias = aliases._claim(name, normalize_mcp_tool_name if name.startswith("mcp__") else _builtin_alias)
+                if alias is not None:
                     decl = deepcopy(tool)
                     decl["name"] = alias
                     fallback_desc = _BUILTIN_ALIAS_DESCRIPTIONS.get(alias)
@@ -1254,20 +1232,17 @@ class ToolAlgebra:
                     elif fallback_desc:
                         decl["description"] = fallback_desc
                     projected.append(decl)
-                    emitted_names.add(alias)
                     native_to_primary[name] = alias
                     upstream_enabled.add(alias)
-                    alias_upstream_to_native[alias] = name
                     continue
 
             projected.append(deepcopy(tool))
-            emitted_names.add(name)
 
         return projected, ActiveToolMap(
             native_to_primary=native_to_primary,
             upstream_enabled=frozenset(upstream_enabled),
             enable_continuations=self._enable_continuations and ("Read" in native_to_primary),
-            alias_upstream_to_native=alias_upstream_to_native,
+            alias_upstream_to_native=aliases.reverse,
             native_edit_declared=edit_declared,
         )
 
@@ -1293,25 +1268,29 @@ class ToolAlgebra:
         back into a single ``multi_replace_file_content`` call and merged ``tool_result``.
         Works both with warm ``fanout_meta`` and completely stateless when cache is cold.
         """
+        return self._project_messages_owned(
+            HistoryView(deepcopy(messages)),
+            active,
+            fanout_meta=fanout_meta,
+            call_origins=call_origins,
+        )
+
+    def _project_messages_owned(
+        self,
+        history: HistoryView,
+        active: ActiveToolMap,
+        *,
+        fanout_meta: dict[str, dict[str, Any]] | None = None,
+        call_origins: dict[str, dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Project an already-owned ``HistoryView`` in place without copying messages again."""
         meta = fanout_meta or {}
         origins = call_origins or {}
-        out_messages = deepcopy(messages)
+        out_messages = history.messages
         previous_folds: dict[str, set[str]] = {}
         # Reserve IDs across the whole history, not only in the adjacent pair.
-        history_ids: Counter[str] = Counter()
-        if "multi_replace_file_content" in active.upstream_enabled:
-            for msg in out_messages:
-                if not isinstance(msg, dict) or not isinstance(msg.get("content"), list):
-                    continue
-                role = msg.get("role")
-                if role not in ("assistant", "user"):
-                    continue
-                block_type, id_key = ("tool_use", "id") if role == "assistant" else ("tool_result", "tool_use_id")
-                for block in msg["content"]:
-                    if isinstance(block, dict) and block.get("type") == block_type:
-                        cid = block.get(id_key)
-                        if isinstance(cid, str):
-                            history_ids[cid] += 1
+        fanout_enabled = "multi_replace_file_content" in active.upstream_enabled
+        history_ids: Counter[str] = history.history_id_counts if fanout_enabled else Counter()
 
         for i, msg in enumerate(out_messages):
             if not isinstance(msg, dict):
@@ -1325,19 +1304,10 @@ class ToolAlgebra:
             if not isinstance(msg.get("content"), list):
                 continue
             if role == "assistant":
-                j = i + 1
-                while (
-                    j < len(out_messages)
-                    and isinstance(out_messages[j], dict)
-                    and isinstance(out_messages[j].get("role"), str)
-                    and out_messages[j].get("role") in ("system", "developer")
-                ):
-                    j += 1
-                next_msg = out_messages[j] if j < len(out_messages) else None
+                next_msg = history.adjacent_user.get(i)
                 adjacent_results = (
                     self._group_fanout_blocks(next_msg["content"], "tool_result", "tool_use_id")
-                    if history_ids and isinstance(next_msg, dict) and next_msg.get("role") == "user"
-                    and isinstance(next_msg.get("content"), list) else {}
+                    if history_ids and next_msg is not None else {}
                 )
                 msg["content"], previous_folds = self._project_assistant_blocks(
                     msg["content"], active, meta, origins, adjacent_results, history_ids,

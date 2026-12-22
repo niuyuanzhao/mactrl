@@ -71,7 +71,7 @@ def gateway_policy_validator(kind: str) -> Validator:
 
     Compaction and context overrides load through `mpgateway.context` (the documents the route
     loop reads); decision and subagent policies load through `mpgateway.plugins.load_plugin_bundle`
-    and its `<kind>_loader`. The value is the normalized dictionary the legacy validators returned.
+    and their underlying SnapshotLoader. The value is the normalized dictionary the legacy validators returned.
     """
     if kind not in GATEWAY_POLICY_KINDS:
         raise ValueError(f"unknown gateway policy kind {kind!r}")
@@ -92,7 +92,7 @@ def gateway_policy_validator(kind: str) -> Validator:
 
         def check(path: Path) -> Any:
             bundle = plugins.load_plugin_bundle(**{f"{kind}_path": path})
-            loader = getattr(bundle, f"{kind}_loader", None)
+            loader = getattr(getattr(bundle, kind, None), "loader", None)
             if loader is None:
                 raise PolicyUnavailable(f"gateway plugin bundle exposes no loader for {kind}", kind="AttributeError")
             return legacy_shape(loader.load().value)

@@ -370,15 +370,12 @@ class HarnessWiring:
                     halt_on_breaking_drift=True,
                     critical_prompt_slots=frozenset(),
                     coding_opener_provider=self._live_coding_opener,
-                    state_writer_factory=self._writer_factory if self._background else None,
+                    state_writer_factory=lambda path, snapshot: CoalescingJsonWriter(
+                        path, snapshot, name="harness-continuations"),
                 )
                 if self._background:
                     self._translator.continuations.start()
             return self._translator
-
-    @staticmethod
-    def _writer_factory(path: Path, snapshot: Callable[[], Any]) -> CoalescingJsonWriter:
-        return CoalescingJsonWriter(path, snapshot, name="harness-continuations")
 
     def start(self) -> None:
         """Enable background (off-event-loop) persistence of continuation fold state."""

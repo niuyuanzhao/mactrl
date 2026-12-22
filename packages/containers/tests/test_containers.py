@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import json
 import os
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
+from stat import S_IMODE
 from subprocess import TimeoutExpired
 from threading import Event
 
@@ -15,14 +15,13 @@ import yaml
 from pydantic import ValidationError
 
 from mpcore.cache import ObservedSource
-from mpcore.fs import DigestMismatchError, file_lock, sha256_hex
+from mpcore.fs import DigestMismatchError, file_lock, sha256_hex, write_file_locked
 from mpcore.process import ProcessResult
-from mpcore.reconcile import PlanAction, Reconciler, ResourceItem
 
 from mpcontainers import compose, fingerprint
-from mpcontainers.compose import ComposeRunner, OrbStackAdapter, StackAdapter, filter_enabled_stacks
+from mpcontainers.compose import ComposeRunner, OrbStackAdapter
 from mpcontainers.fingerprint import BuildFingerprintPlanner
-from mpcontainers.specs import BindMountSpec, ContainerObservation, StackSpec
+from mpcontainers.specs import FileProjection, StackSpec
 
 
 IMAGE = "sha256:" + "1" * 64
@@ -36,40 +35,25 @@ def result(argv, stdout=b"", *, code=0, timed_out=False):
                          timed_out=timed_out, duration_ms=0)
 
 
-def row(service="web"):
-    return {"ID": CONTAINER_ID[:12], "Service": service, "State": "running", "Health": "healthy"}
-
-
-def live_record(*, image=IMAGE, state="running", running=True, health="healthy", ident=CONTAINER_ID):
-    record = {"id": ident, "image": image, "status": state, "running": running}
-    if health is not None:
-        record["health"] = health
-    return record
-
-
 def stack_at(path, **kwargs):
     return StackSpec(**({"name": "demo", "compose_file": path / "compose.yaml", "project_name": "demo"} | kwargs))
-
-
-def desired(stack="demo", *, service="web", image=IMAGE):
-    return [ResourceItem(id=stack, desired_state=ContainerObservation(
-        stack=stack, running_services=[service], image_digests={service: image}, healthy=True,
-    ))]
 
 
 def test_stack_spec_accepts_defaults_and_overrides(tmp_path):
     path = tmp_path / "compose.yaml"
     spec = StackSpec(name="Demo.1_dev-blue", compose_file=str(path), project_name="demo-1", services=["web.v2"],
                      docker_context="orbstack", env_file=tmp_path / "stack.env",
-                     bind_mount_files=[{"target": tmp_path / "settings.json", "file_mode": 0o777}])
+                     file_projections=[{"source": "settings.json", "target_rel": "projected/settings.json",
+                                        "file_mode": 0o777}])
     assert spec.compose_file == path
-    assert spec.bind_mount_files[0].format == "json"
+    assert spec.file_projections == [FileProjection(source="settings.json", target_rel="projected/settings.json",
+                                                    file_mode=0o777, seed_only=False)]
     assert spec.enabled and not spec.optional and spec.services == ["web.v2"]
     assert StackSpec(name="a" * 64, compose_file=path).name == "a" * 64
     assert stack_at(tmp_path, optional=True, enabled=True).enabled is True
     assert stack_at(tmp_path, optional=True, enabled=None).enabled is False
     assert stack_at(tmp_path, enabled=False).enabled is False
-    assert BindMountSpec(target=path, file_mode=0).file_mode == 0
+    assert FileProjection(source="settings.json", target_rel="settings.json", file_mode=0).file_mode == 0
     with pytest.raises(ValidationError):
         stack_at(tmp_path, optional=True, enabled="true")
 
@@ -94,41 +78,42 @@ def test_stack_spec_rejects_nul_in_config_paths(tmp_path, field, convert):
         stack_at(tmp_path, **{field: convert("path\0tail")})
 
 
-@pytest.mark.parametrize("target", ["", "path\0tail", Path("path\0tail")])
-def test_bind_mount_rejects_invalid_target(target):
+@pytest.mark.parametrize("target_rel", ["", "path\0tail", "../escape", "/absolute"])
+def test_file_projection_rejects_invalid_target(target_rel):
     with pytest.raises(ValidationError):
-        BindMountSpec(target=target)
+        FileProjection(source="settings.json", target_rel=target_rel)
 
 
 @pytest.mark.parametrize("nested", [False, True])
 def test_specs_reject_unknown_fields_without_showing_input(tmp_path, nested):
     with pytest.raises(ValidationError, match="extra_forbidden") as caught:
         if nested:
-            stack_at(tmp_path, bind_mount_files=[{"target": tmp_path / "target", "unexpected": "opaque-value"}])
+            stack_at(tmp_path, file_projections=[{"source": "settings.json", "target_rel": "settings.json",
+                                                 "unexpected": "opaque-value"}])
         else:
             stack_at(tmp_path, unexpected="opaque-value")
     assert "opaque-value" not in str(caught.value)
 
 
+def test_stack_spec_rejects_retired_bind_mount_files(tmp_path):
+    with pytest.raises(ValidationError) as caught:
+        stack_at(tmp_path, bind_mount_files=[{"target": tmp_path / "settings.json", "file_mode": 0o640}])
+    assert [(e["loc"], e["type"]) for e in caught.value.errors()] == [(("bind_mount_files",), "extra_forbidden")]
+
+
 @pytest.mark.parametrize("mode", [True, False, "420", 420.0, -1, 0o1000])
-def test_nested_bind_mount_mode_is_strict_and_rejected_before_mutation(tmp_path, mode):
-    target = tmp_path / "settings.json"
-    target.write_bytes(b"{}")
-    before = target.stat()
-    with pytest.raises(ValidationError, match="File mode must be an integer"):
-        spec = stack_at(tmp_path, bind_mount_files=[{"target": target, "file_mode": mode}])
-        ComposeRunner(tmp_path / "locks").publish_bind_mount(spec.bind_mount_files[0], b"null")
-    after = target.stat()
-    assert (after.st_ino, after.st_mode, target.read_bytes()) == (before.st_ino, before.st_mode, b"{}")
-    assert list(tmp_path.iterdir()) == [target]
+def test_nested_file_projection_mode_is_strict(tmp_path, mode):
+    with pytest.raises(ValidationError, match="File mode must be an integer") as caught:
+        stack_at(tmp_path, file_projections=[{"source": "settings.json", "target_rel": "settings.json",
+                                             "file_mode": mode}])
+    assert caught.value.errors()[0]["loc"] == ("file_projections", 0, "file_mode")
 
 
-def test_bind_mount_rejects_mode_assignment_before_publication(tmp_path):
-    path = tmp_path / "settings.json"
-    spec = BindMountSpec(target=path, file_mode=0o600)
-    with pytest.raises(ValidationError):
+def test_file_projection_is_frozen():
+    spec = FileProjection(source="settings.json", target_rel="settings.json", file_mode=0o600)
+    with pytest.raises(ValidationError, match="frozen_instance"):
         spec.file_mode = True
-    assert spec.file_mode == 0o600 and not path.exists()
+    assert spec.file_mode == 0o600
 
 
 def test_disabled_optional_stack_has_no_effects(tmp_path, monkeypatch):
@@ -140,17 +125,8 @@ def test_disabled_optional_stack_has_no_effects(tmp_path, monkeypatch):
     spec = stack_at(tmp_path, docker_context=None, project_name=None, optional=True)
     assert spec.enabled is False
     runner = ComposeRunner(locks, runner=forbidden)
-    adapter = StackAdapter([spec], runner)
+    assert runner.run_selected([spec], ["up", "-d"]) == {}
     assert runner.run_selected([spec], ["down"], release_lock_after_down=True) == {}
-    assert adapter.inspect() == []
-    assert adapter.verify(desired())
-    for op in ("add", "update", "remove"):
-        adapter.apply_action(PlanAction(op=op, id=spec.name, reason="test"))
-    wanted = [item for stack in filter_enabled_stacks([spec]) for item in desired(stack.name)]
-    reconciler = Reconciler()
-    assert reconciler.plan(adapter, wanted, allow_prune=True).actions == []
-    report = reconciler.apply(adapter, wanted, allow_prune=True)
-    assert report.verified and report.applied == [] and report.errors == []
     assert BuildFingerprintPlanner(runner=forbidden).compute(spec).digest is None
     assert not locks.exists()
 
@@ -190,8 +166,6 @@ def test_duplicate_effective_deployment_rejected_before_mutation(tmp_path, impli
     runner = ComposeRunner(locks, runner=fake)
     with pytest.raises(ValueError, match="Duplicate Compose deployment"):
         runner.run_selected([a, b], ["up"])
-    with pytest.raises(ValueError, match="Duplicate Compose deployment"):
-        StackAdapter([a, b], runner).inspect()
     assert not locks.exists()
 
 
@@ -295,179 +269,117 @@ def test_same_deployment_guard_covers_down_verification_and_serializes_aliases(t
     assert last_entered.is_set() and len(list(locks.glob("*.lock"))) == 1
 
 
-def test_bind_mount_publication_keeps_inode_and_rejects_stale_digest(tmp_path):
+def test_locked_bind_mount_write_keeps_inode_and_rejects_stale_digest(tmp_path):
     path = tmp_path / "settings.json"
-    path.write_bytes(b'{"ready":false}')
+    old, new = b'{"ready":false}', b'{"ready":true}'
+    path.write_bytes(old)
+    path.chmod(0o600)
     inode = path.stat().st_ino
-    prior = sha256_hex(path.read_bytes())
-    spec = BindMountSpec(target=path, file_mode=0o640)
-    runner = ComposeRunner(tmp_path / "locks", runner=lambda argv: pytest.fail(str(argv)))
-    new = b'{"ready":true}'
-    receipt = runner.publish_bind_mount(spec, new, expected_digest=prior)
+    prior = sha256_hex(old)
+    receipt = write_file_locked(path, new, mode="bind_mount_inplace", file_mode=0o640, expected_digest=prior)
     assert receipt.ino == path.stat().st_ino == inode
     assert receipt.digest == sha256_hex(new)
-    assert path.stat().st_mode & 0o777 == 0o640
-    with pytest.raises(DigestMismatchError):
-        runner.publish_bind_mount(spec, b"{}", expected_digest=prior)
+    assert S_IMODE(path.stat().st_mode) == 0o640
     assert path.read_bytes() == new
 
+    with pytest.raises(DigestMismatchError) as caught:
+        write_file_locked(path, b"{}", mode="bind_mount_inplace", file_mode=0o644, expected_digest=prior)
+    assert (caught.value.expected_digest, caught.value.actual_digest) == (prior, receipt.digest)
+    assert (path.read_bytes(), S_IMODE(path.stat().st_mode), path.stat().st_ino) == (new, 0o640, inode)
 
-@pytest.mark.parametrize("format,good,bad", [("json", b"{}", b"{]"), ("json", b"{}", b"NaN"),
-                                             ("yaml", b"ready: true", b"ready: [true"), ("text", b"ready", b"\xff")])
-def test_invalid_bind_mount_content_leaves_bytes_mode_and_inode_untouched(tmp_path, format, good, bad):
+
+def test_locked_bind_mount_write_validates_before_mutating_bytes_or_mode(tmp_path):
     path = tmp_path / "settings"
-    path.write_bytes(good)
+    old, accepted, rejected = b"old content", b"new content", b"rejected payload"
+    path.write_bytes(old)
     path.chmod(0o600)
-    before = path.stat()
-    runner = ComposeRunner(tmp_path / "locks")
-    spec = BindMountSpec(target=path, format=format, file_mode=0o640)
-    with pytest.raises(ValueError, match=f"Invalid {format} bind-mount content"):
-        runner.publish_bind_mount(spec, bad, expected_digest=sha256_hex(good))
-    assert (path.read_bytes(), path.stat().st_mode, path.stat().st_ino) == (good, before.st_mode, before.st_ino)
-    receipt = runner.publish_bind_mount(spec, good)
-    assert receipt.ino == before.st_ino and path.stat().st_mode & 0o777 == 0o640
+    inode = path.stat().st_ino
+    seen = []
+
+    def validate(payload):
+        seen.append(payload)
+        assert (path.read_bytes(), S_IMODE(path.stat().st_mode), path.stat().st_ino) == (old, 0o600, inode)
+        if payload != accepted:
+            raise ValueError("Invalid payload")
+
+    with pytest.raises(ValueError, match="Invalid payload"):
+        write_file_locked(path, rejected, mode="bind_mount_inplace", file_mode=0o640,
+                          expected_digest=sha256_hex(old), validate=validate)
+    assert (path.read_bytes(), S_IMODE(path.stat().st_mode), path.stat().st_ino) == (old, 0o600, inode)
+
+    receipt = write_file_locked(path, accepted, mode="bind_mount_inplace", file_mode=0o640,
+                                expected_digest=sha256_hex(old), validate=validate)
+    assert seen == [rejected, accepted]
+    assert (path.read_bytes(), S_IMODE(path.stat().st_mode), path.stat().st_ino) == (accepted, 0o640, receipt.ino)
+    assert receipt.ino == inode
 
 
-@pytest.mark.parametrize("mode", ["exit", "timeout", "raised_timeout", "spawn", "malformed"])
-def test_compose_observation_failure_does_not_plan_start(tmp_path, mode):
+@pytest.mark.parametrize("mode,error", [
+    ("exit", "Compose project lookup failed"),
+    ("timeout", "Compose project lookup timed out"),
+    ("raised_timeout", "Compose project lookup timed out"),
+    ("spawn", "Compose project lookup could not run"),
+    ("malformed", "Compose config did not identify a valid project name"),
+    ("invalid_project", "Compose config did not identify a valid project name"),
+])
+def test_run_selected_blocks_all_mutations_when_project_probe_fails(tmp_path, mode, error):
+    explicit = stack_at(tmp_path)
+    implicit = stack_at(tmp_path, name="implicit", project_name=None)
     calls = []
 
     def fake(argv):
         calls.append(argv)
+        assert argv == [*DEFAULT_DOCKER, "compose", "--file", str(implicit.compose_file), "config", "--format", "json"]
         if mode == "exit":
-            return result(argv, code=5)
+            return result(argv, b'{"name":"valid"}', code=5)
         if mode == "timeout":
-            return result(argv, code=None, timed_out=True)
+            return result(argv, b'{"name":"valid"}', code=None, timed_out=True)
         if mode == "raised_timeout":
             raise TimeoutExpired(argv, 1)
         if mode == "spawn":
             raise FileNotFoundError(2, "command missing")
-        return result(argv, b'{"Service":"web"}\n')
+        return result(argv, b'{"name":' if mode == "malformed" else b'{"name":"-invalid"}')
 
     locks = tmp_path / "locks"
-    adapter = StackAdapter([stack_at(tmp_path)], ComposeRunner(locks, runner=fake))
-    with pytest.raises(RuntimeError, match="Compose ps"):
-        Reconciler().plan(adapter, desired())
-    assert len(calls) == 1 and calls[0][-4:] == ["ps", "--format", "json", "--all"]
+    runner = ComposeRunner(locks, runner=fake)
+    with pytest.raises(RuntimeError, match=error):
+        runner.run_selected([explicit, implicit], ["up", "-d"])
+    assert len(calls) == 1
     assert not locks.exists()
 
 
-@pytest.mark.parametrize("json_lines", [False, True])
-def test_reconciler_apply_verifies_fresh_services_and_immutable_image_ids(tmp_path, json_lines):
-    stack = stack_at(tmp_path, services=["web"], docker_context="engine")
-    calls = []
-    live = {}
-
-    def fake(argv):
-        assert argv[:3] == ["docker", "--context", "engine"]
-        if argv[3] == "inspect":
-            assert argv[4:7] == ["--type", "container", "--format"] and argv[8:] == [CONTAINER_ID[:12]]
-            assert all(field in argv[7] for field in (".Id", ".Image", ".State.Status", ".State.Running", ".State.Health"))
-            calls.append("inspect")
-            return result(argv, json.dumps(live_record(image=live["image"])).encode())
-        if argv[3] == "ps":
-            assert argv[-1] == "label=com.docker.compose.project=demo"
-            calls.append("post-down")
-            return result(argv, CONTAINER_ID.encode() if live else b"")
-        assert argv[6] == "--project-name=demo"
-        op = argv[7]
-        calls.append(op)
-        if op == "ps":
-            records = [row(live["service"])] if live else []
-            document = "\n".join(map(json.dumps, records)) if json_lines else json.dumps(records)
-            return result(argv, document.encode())
-        if op == "up":
-            assert argv[8:] == ["-d", "--", "web"]
-            live.update(service="web", image=IMAGE)
-        else:
-            assert op == "down"
-            live.clear()
-        return result(argv)
-
-    locks = tmp_path / "locks"
-    adapter = StackAdapter([stack], ComposeRunner(locks, runner=fake))
-    reconciler = Reconciler()
-    assert [action.op for action in reconciler.plan(adapter, desired()).actions] == ["add"]
-    assert calls == ["ps"] and not locks.exists()
-    report = reconciler.apply(adapter, desired())
-    assert report.verified and [action.op for action in report.applied] == ["add"]
-    assert calls == ["ps", "ps", "up", "ps", "inspect"]
-    assert not reconciler.plan(adapter, desired()).has_changes
-    live["image"] = OTHER_IMAGE  # Compose ps did not change.
-    assert not adapter.verify(desired())
-    assert [action.op for action in reconciler.plan(adapter, desired()).actions] == ["update"]
-    assert reconciler.apply(adapter, desired()).verified
-    live["service"] = "other"
-    assert not adapter.verify(desired())
-    report = reconciler.apply(adapter, [], allow_prune=True)
-    assert report.verified and [action.op for action in report.applied] == ["remove"]
-    assert calls[-2:] == ["down", "post-down"] and not live and not list(locks.glob("*.lock"))
-
-
-@pytest.mark.parametrize("live", [live_record(health=None), live_record(health="unhealthy"),
-                                  live_record(state="exited", running=False), live_record(running=False),
-                                  live_record(state="paused")])
-def test_live_inspect_overrides_stale_compose_health_and_state(tmp_path, live):
-    def fake(argv):
-        if argv[3] == "inspect":
-            assert argv[-1] == CONTAINER_ID[:12]
-            return result(argv, json.dumps(live).encode())
-        return result(argv, json.dumps([row()]).encode())
-
-    adapter = StackAdapter([stack_at(tmp_path)], ComposeRunner(tmp_path / "locks", runner=fake))
-    assert not adapter.inspect()[0].desired_state.healthy
-    assert not adapter.verify(desired())
-
-
-def test_live_inspect_rejects_identity_mismatch(tmp_path):
-    def fake(argv):
-        records = live_record(ident="b" * 64) if argv[3] == "inspect" else [row()]
-        return result(argv, json.dumps(records).encode())
-
-    adapter = StackAdapter([stack_at(tmp_path)], ComposeRunner(tmp_path / "locks", runner=fake))
-    with pytest.raises(RuntimeError, match="Invalid live Docker container data"):
-        adapter.verify(desired())
-
-
-@pytest.mark.parametrize("verification", ["remaining", "exit", "timeout"])
-def test_prune_preserves_marker_when_post_down_verification_is_not_empty_or_unknown(tmp_path, verification):
+@pytest.mark.parametrize("verification,error", [
+    ("remaining", "Compose down left containers for demo"),
+    ("exit", "Post-down container check for demo failed"),
+    ("timeout", "Post-down container check for demo timed out"),
+])
+def test_run_selected_preserves_marker_when_post_down_verification_fails(tmp_path, verification, error):
     locks = tmp_path / "locks"
     stack = stack_at(tmp_path)
+    calls = []
+    down = [*DEFAULT_DOCKER, "compose", "--file", str(stack.compose_file), "--project-name=demo", "down"]
+    check = [*DEFAULT_DOCKER, "ps", "--all", "--quiet", "--filter", "label=com.docker.compose.project=demo"]
 
     def fake(argv):
-        if argv[3] == "inspect":
-            return result(argv, json.dumps(live_record()).encode())
-        if argv[3] == "ps":
-            assert argv[-1] == "label=com.docker.compose.project=demo"
-            assert len(list(locks.glob("*.lock"))) == 1
-            if verification == "exit":
-                return result(argv, code=1)
-            if verification == "timeout":
-                raise TimeoutExpired(argv, 1)
-            return result(argv, CONTAINER_ID.encode())
-        if argv[7] == "ps":
-            return result(argv, json.dumps([row()]).encode())
-        assert argv[7] == "down"
-        return result(argv)
+        calls.append(argv)
+        assert marker.read_bytes() == reservation
+        if argv == down:
+            return result(argv)
+        assert argv == check
+        if verification == "exit":
+            return result(argv, code=1)
+        if verification == "timeout":
+            raise TimeoutExpired(argv, 1)
+        return result(argv, CONTAINER_ID.encode())
 
     runner = ComposeRunner(locks, runner=fake)
     runner.acquire(stack)
-    adapter = StackAdapter([stack], runner)
-    report = Reconciler().apply(adapter, [], allow_prune=True)
-    assert not report.verified and report.applied == [] and len(list(locks.glob("*.lock"))) == 1
-    error = "left containers" if verification == "remaining" else "Post-down container check"
-    assert error in report.errors[0]
-
-
-def test_reconciler_does_not_infer_convergence_from_successful_up(tmp_path):
-    def fake(argv):
-        assert argv[7] in ("ps", "up")
-        return result(argv, b"[]" if argv[7] == "ps" else b"")
-
-    adapter = StackAdapter([stack_at(tmp_path)], ComposeRunner(tmp_path / "locks", runner=fake))
-    report = Reconciler().apply(adapter, desired())
-    assert [action.op for action in report.applied] == ["add"]
-    assert not report.verified
+    marker, = locks.glob("*.lock")
+    reservation = marker.read_bytes()
+    with pytest.raises(RuntimeError, match=error):
+        runner.run_selected([stack], ["down"], release_lock_after_down=True)
+    assert calls == [down, check]
+    assert marker.read_bytes() == reservation
 
 
 @pytest.fixture

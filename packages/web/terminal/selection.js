@@ -1,5 +1,6 @@
 // Touch selection uses xterm's cell geometry, independently of the active renderer.
 import { detectContentEndFromText, detectScrollDelta } from './math-reflow.js';
+import { attachGestureSurface, getSharedScreenSnapshot, invalidateScreenSnapshot, terminalGrid } from './surface.js';
 
 const STRINGS = Object.freeze({
   copy: '复制',
@@ -29,17 +30,6 @@ const TASK_ITEM_RE = /^\s*[◼◻]\s/;
 const TMUX_COPY_BADGE_RE = /\[\d+\/\d+\]\s*$/;
 const clamp = (n, lo, hi) => Math.min(Math.max(n, lo), Math.max(lo, hi));
 const cmpCell = (a, b) => (a.row - b.row) || (a.col - b.col);
-
-function cellBgKey(cell) {
-  if (!cell || typeof cell.isBgDefault !== 'function') return null;
-  if (cell.isInverse?.()) {
-    return `inv:${cell.isFgDefault?.() ? 'd' : (cell.isFgRGB?.() ? `r${cell.getFgColor?.()}` : `p${cell.getFgColor?.()}`)}`;
-  }
-  if (cell.isBgDefault()) return 'd';
-  if (cell.isBgRGB?.()) return `r${cell.getBgColor?.()}`;
-  if (cell.isBgPalette?.()) return `p${cell.getBgColor?.()}`;
-  return 'd';
-}
 
 /** Keep 1:1 tracking inside the terminal and catch up any inward handle offset near the far edge. */
 function applyEdgeRamp(coord, offset, lo, hi, guard) {
@@ -185,13 +175,6 @@ function overlaps(a, b) {
   return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
 }
 
-function cellAt(g, x, y) {
-  return {
-    col: clamp(Math.floor((x - g.rect.left) / g.cw), 0, g.cols - 1),
-    row: clamp(Math.floor((y - g.rect.top) / g.rh), 0, g.rows - 1),
-  };
-}
-
 function handleCenters(a, b, bounds, rx, ry, dirA = -1, dirB = 1) {
   const left = bounds.left + rx;
   const right = bounds.right - rx;
@@ -285,13 +268,8 @@ export function createTerminalSelection({
     return { ...g, rows: paneRows(g.rows, ch) };
   }
 
-  function readContentLines(term, count) {
-    const buf = term?.buffer?.active;
-    if (!buf?.getLine || count <= 0) return null;
-    const base = buf.viewportY ?? 0;
-    const out = new Array(count);
-    for (let r = 0; r < count; r++) out[r] = buf.getLine(base + r)?.translateToString?.(true) ?? '';
-    return out;
+  function readContentLines(term, count, snap = getSharedScreenSnapshot(term)) {
+    return snap.lines(count);
   }
 
   function captureAnchorFp(lines, row) {
@@ -305,23 +283,14 @@ export function createTerminalSelection({
     };
   }
 
-  function readRowBgKeys(term, row, cols) {
-    const buf = term?.buffer?.active;
-    const line = buf?.getLine?.((buf?.viewportY ?? 0) + row);
-    if (!line?.getCell || cols <= 0) return null;
-    const out = new Array(cols);
-    let hasStyleApi = false;
-    for (let c = 0; c < cols; c++) {
-      const key = cellBgKey(line.getCell(c));
-      if (key !== null) hasStyleApi = true;
-      out[c] = key;
-    }
-    return hasStyleApi ? out : null;
+  function readRowBgKeys(term, row, cols, snap = getSharedScreenSnapshot(term)) {
+    if (cols <= 0) return null;
+    return snap.bgKeysAt(row);
   }
 
-  function learnSelectionStyle(term, row, cols, preKeys, contentBottom, lines) {
+  function learnSelectionStyle(term, row, cols, preKeys, contentBottom, lines, snap) {
     if (!preKeys || row < 0 || row > contentBottom) return null;
-    const curKeys = readRowBgKeys(term, row, cols);
+    const curKeys = readRowBgKeys(term, row, cols, snap);
     if (!curKeys) return null;
     const counts = new Map();
     for (let c = 0; c < cols; c++) {
@@ -339,7 +308,7 @@ export function createTerminalSelection({
     let otherRows = 0;
     for (let r = 0; r <= contentBottom; r++) {
       if (r === row) continue;
-      const keys = readRowBgKeys(term, r, cols);
+      const keys = readRowBgKeys(term, r, cols, snap);
       if (!keys) continue;
       const limit = r === 0 ? badgeTrimCol(lines?.[0], cols) : cols;
       let hits = 0;
@@ -354,13 +323,13 @@ export function createTerminalSelection({
     return m ? Math.max(0, cols - m[0].length - 1) : cols;
   }
 
-  function scanSelectionSpan(term, cols, contentBottom, hlStyle, lines) {
+  function scanSelectionSpan(term, cols, contentBottom, hlStyle, lines, snap) {
     if (!hlStyle) return null;
     let first = null;
     let last = null;
     let count = 0;
     for (let r = 0; r <= contentBottom; r++) {
-      const keys = readRowBgKeys(term, r, cols);
+      const keys = readRowBgKeys(term, r, cols, snap);
       if (!keys) continue;
       const limit = r === 0 ? badgeTrimCol(lines?.[0], cols) : cols;
       for (let c = 0; c < limit; c++) {
@@ -387,11 +356,10 @@ export function createTerminalSelection({
     return matches.length === 1 ? matches[0] : -1;
   }
 
-  function nativeBounds(g, ch = target) {
+  function nativeBounds(g, ch = target, snap = getSharedScreenSnapshot(g.term)) {
     const pRows = paneRows(g.rows, ch);
     const buf = g.term?.buffer?.active;
-    const base = buf?.viewportY ?? 0;
-    const textAt = (r) => buf?.getLine?.(base + r)?.translateToString?.(true) ?? '';
+    const textAt = (r) => snap.textAt(r);
     let end = buf?.getLine ? detectContentEndFromText(textAt, pRows, g.cols) : pRows;
     const hasChrome = end < pRows;
     if (hasChrome) {
@@ -535,14 +503,18 @@ export function createTerminalSelection({
     if (!native || !target) return;
     const g = grid(target);
     if (!g || g.term.modes?.synchronizedOutputMode === true) return;
-    const bounds = nativeBounds(g);
-    const curLines = readContentLines(g.term, bounds.contentBottom + 1);
+    // Invalidate style/text for this render frame so selection highlight changes are observed fresh
+    // even when row text is unchanged, while sharing reads across bounds/scroll/highlight scans.
+    invalidateScreenSnapshot(g.term, { text: true, style: true, links: false });
+    const snap = getSharedScreenSnapshot(g.term);
+    const bounds = nativeBounds(g, target, snap);
+    const curLines = readContentLines(g.term, bounds.contentBottom + 1, snap);
     if (!curLines) return;
 
     // Learn the terminal's rendered selection highlight style once the initial drag paints.
     if (!native.hlStyle && native.lastDrag && native.preBgKeys && native.anchor.row === native.focus.row) {
       const learned = learnSelectionStyle(
-        g.term, native.anchor.row, g.cols, native.preBgKeys, bounds.contentBottom, curLines,
+        g.term, native.anchor.row, g.cols, native.preBgKeys, bounds.contentBottom, curLines, snap,
       );
       if (learned) {
         native.hlStyle = learned;
@@ -613,7 +585,7 @@ export function createTerminalSelection({
     // edge sits visibly inside the viewport, lock the anchor handle directly onto that row.
     const anchorOffscreen = native.anchor.row < 0 || native.anchor.row > bounds.contentBottom;
     if (native.hlStyle && (!drag || anchorOffscreen)) {
-      const span = scanSelectionSpan(g.term, g.cols, bounds.contentBottom, native.hlStyle, curLines);
+      const span = scanSelectionSpan(g.term, g.cols, bounds.contentBottom, native.hlStyle, curLines, snap);
       if (span) {
         const stickyTop = /^\s*❯/.test(curLines[0] ?? '') ? 1 : 0;
         let topClosed = false;
@@ -677,9 +649,8 @@ export function createTerminalSelection({
     const steps = Math.trunc(native.scrollPx / pxPerStep);
     native.scrollPx -= steps * pxPerStep;
     if (steps) {
-      const at = Number.isFinite(x) && Number.isFinite(y)
-        ? { col: cellAt(g, x, y).col, row: clamp(cellAt(g, x, y).row, bounds.safeTop, bounds.safeBottom) }
-        : native.focus;
+      const at = Number.isFinite(x) && Number.isFinite(y) ? g.cellAt(x, y) : native.focus;
+      if (at !== native.focus) at.row = clamp(at.row, bounds.safeTop, bounds.safeBottom);
       wheelNative(-Math.sign(steps), Math.min(Math.abs(steps), maxBurst), at);
     }
     return true;
@@ -734,15 +705,12 @@ export function createTerminalSelection({
   function grid(ch) {
     const term = getTerminal(ch);
     const rect = visibleRect(getHost(ch)?.querySelector?.('.xterm-screen'));
-    if (!rect || !term?.cols || !term.rows) return null;
-    const { cols, rows } = term;
-    return { term, cols, rows, rect, cw: rect.width / cols, rh: rect.height / rows,
-      base: term.buffer?.active?.viewportY ?? 0 };
+    return terminalGrid(term, rect);
   }
 
   function pxToCell(clientX, clientY, ch = 'main') {
     const g = grid(ch);
-    return g && cellAt(g, clientX, clientY);
+    return g && g.cellAt(clientX, clientY);
   }
 
   function readEnds(g) {
@@ -795,10 +763,7 @@ export function createTerminalSelection({
     const current = drag;
     drag = null;
     stopEdgeScroll();
-    if (current?.offSecondary) current.offSecondary();
-    if (current?.source === 'pointer' && current.handle.hasPointerCapture?.(current.id)) {
-      current.handle.releasePointerCapture(current.id);
-    }
+    current?.cancel?.();
     if (current && target) paintSoon();
   }
 
@@ -806,11 +771,12 @@ export function createTerminalSelection({
     stopDrag();
     if (!ui) return;
     ui.dock?.classList.remove('has-selection-bar');
+    for (const off of ui.offs ?? []) off();
     for (const el of [ui.a, ui.b, ui.bar, ui.connectors, ui.insets]) el.remove();
     ui = null;
   }
 
-  function beginDrag(handle, point, id, source) {
+  function beginDrag(handle, point) {
     if (drag || !ui || !target || native?.releasing) return false;
     const g = grid(target);
     const end = handle === ui.b;
@@ -835,16 +801,10 @@ export function createTerminalSelection({
     const maxIdx = g.cols * (bounds ? bounds.contentBottom + 1 : g.rows);
     if (rawIdx < 0 || rawIdx > maxIdx) return false;
     const p = caret(g, rawIdx, end);
-    const onSecondary = (e) => {
-      if (drag && e.pointerId !== drag.id) stopDrag();
-    };
-    const offSecondary = source === 'pointer' && typeof doc.addEventListener === 'function'
-      ? (doc.addEventListener('pointerdown', onSecondary, true), () => doc.removeEventListener('pointerdown', onSecondary, true))
-      : null;
     const edgeGuard = native ? makeEdgeGuard(g, bounds, p.y + (end ? -0.5 : 0.5) * g.rh, point.clientY) : null;
     drag = {
-      handle, source, id, end, fromEnd: end, fixed: ends[Number(!end)],
-      dx: point.clientX - p.x, dy: point.clientY - p.y, offSecondary, edgeGuard,
+      handle, end, fromEnd: end, fixed: ends[Number(!end)],
+      dx: point.clientX - p.x, dy: point.clientY - p.y, edgeGuard,
     };
     return true;
   }
@@ -856,9 +816,8 @@ export function createTerminalSelection({
     const caretX = applyEdgeRamp(point.clientX, drag.dx, g.rect.left, g.rect.right, EDGE_GUARD);
     const bottomEdgePx = g.rect.top + (bounds ? bounds.contentBottom + 1 : g.rows) * g.rh;
     const caretEdgeY = applyEdgeRamp(point.clientY, drag.dy, g.rect.top, bottomEdgePx, EDGE_GUARD);
-    const x = (caretX - g.rect.left) / g.cw;
     const caretY = caretEdgeY + (drag.fromEnd ? -0.5 : 0.5) * g.rh;
-    const y = (caretY - g.rect.top) / g.rh;
+    const { x, y } = g.positionAt(caretX, caretY);
     if (native) {
       const minRow = native.atTop ? 0 : bounds.safeTop;
       const maxRow = native.atBottom && !bounds.hasChrome ? bounds.contentBottom : bounds.safeBottom;
@@ -888,50 +847,30 @@ export function createTerminalSelection({
     applySelection(g, fixed, moving);
   }
 
-  function makeHandle(which) {
+  function makeHandle(which, offs) {
     const handle = doc.createElement('div');
     handle.className = `ws-sel-handle ws-sel-${which}`;
     handle.setAttribute('data-sel-handle', which);
     handle.setAttribute('aria-hidden', 'true');
-    const consume = (e) => { e.preventDefault?.(); e.stopPropagation?.(); };
-    const owns = (source, id) => drag?.handle === handle && drag.source === source && drag.id === id;
-    handle.addEventListener('pointerdown', (e) => {
-      if (e.isPrimary === false || (e.button ?? 0) !== 0 || !beginDrag(handle, e, e.pointerId, 'pointer')) return;
-      consume(e);
-      // Synthetic pointer events may not have an active browser pointer to capture.
-      try { handle.setPointerCapture?.(e.pointerId); } catch { /* Continue on this target. */ }
-    });
-    handle.addEventListener('pointermove', (e) => {
-      if (!owns('pointer', e.pointerId)) return;
-      consume(e);
-      moveDrag(e);
-    });
-    for (const name of ['pointerup', 'pointercancel', 'lostpointercapture']) {
-      handle.addEventListener(name, (e) => {
-        if (!owns('pointer', e.pointerId)) return;
+    const consume = (e) => { e?.preventDefault?.(); e?.stopPropagation?.(); };
+    const finish = (_contact, e) => { consume(e); stopDrag(); };
+    const off = attachGestureSurface(handle, {
+      document: doc,
+      window: win,
+      capturePointer: true,
+      admit: (_contact, _e, point) => beginDrag(handle, point),
+      onStart: (_contact, e, _point, cancel) => {
+        drag.cancel = cancel;
         consume(e);
-        stopDrag(name === 'pointerup');
-      });
-    }
-    // Old touch-only clients and DOM shims do not deliver pointer events.
-    if (!win?.PointerEvent) {
-      handle.addEventListener('touchstart', (e) => {
-        const point = e.changedTouches?.[0] ?? e.touches?.[0];
-        if (e.touches?.length === 1 && point && beginDrag(handle, point, point.identifier, 'touch')) consume(e);
-      }, { passive: false });
-      handle.addEventListener('touchmove', (e) => {
-        const point = Array.from(e.changedTouches ?? e.touches ?? []).find((p) => owns('touch', p.identifier));
-        if (!point) return;
+      },
+      onMove: (_contact, e, point) => {
         consume(e);
         moveDrag(point);
-      }, { passive: false });
-      for (const name of ['touchend', 'touchcancel']) {
-        handle.addEventListener(name, (e) => {
-          if (Array.from(e.changedTouches ?? []).some((p) => owns('touch', p.identifier)) ||
-              (name === 'touchcancel' && drag?.handle === handle && !e.changedTouches?.length)) stopDrag(name === 'touchend');
-        });
-      }
-    }
+      },
+      onEnd: finish,
+      onCancel: finish,
+    });
+    offs?.push(off);
     return handle;
   }
 
@@ -1064,11 +1003,12 @@ export function createTerminalSelection({
     connectors.append(...stems);
     const insets = doc.createElement('div');
     insets.className = 'ws-sel-insets';
-    const a = makeHandle('a');
-    const b = makeHandle('b');
+    const offs = [];
+    const a = makeHandle('a', offs);
+    const b = makeHandle('b', offs);
     const bar = makeBar();
     doc.body.append(connectors, insets, a, b, bar);
-    return { a, b, bar, stems, connectors, insets, dock: null };
+    return { a, b, bar, stems, connectors, insets, dock: null, offs };
   }
 
   function placeBar(host) {
@@ -1218,7 +1158,7 @@ export function createTerminalSelection({
   function enter(clientY, ch = 'main', clientX = null) {
     const g = grid(ch);
     if (!g) return false;
-    const { row } = cellAt(g, clientX ?? g.rect.left, clientY);
+    const { row } = g.cellAt(clientX ?? g.rect.left, clientY);
     exit();
     target = ch;
     initialRow = row + g.base;
@@ -1294,7 +1234,7 @@ export function createTerminalSelection({
       const bounds = nativeBounds(g);
       const minRow = native.atTop ? 0 : bounds.safeTop;
       const maxRow = native.atBottom && !bounds.hasChrome ? bounds.contentBottom : bounds.safeBottom;
-      const raw = cellAt(g, clientX, clientY);
+      const raw = g.cellAt(clientX, clientY);
       const cell = { col: raw.col, row: clamp(raw.row, minRow, maxRow) };
       if (!native.flippedOnExtend && raw.row < native.anchor.row && cell.row < native.anchor.row
         && native.anchor.col === 0 && native.anchor.row >= 0 && native.anchor.row <= bounds.contentBottom) {
@@ -1306,7 +1246,7 @@ export function createTerminalSelection({
       return true;
     }
     if (!readEnds(g)) return false;
-    const { row, col } = cellAt(g, clientX, clientY);
+    const { row, col } = g.cellAt(clientX, clientY);
     const origin = clamp(initialRow - g.base, 0, g.rows - 1);
     const forward = row >= origin;
     const edge = col + Number(forward);

@@ -1,5 +1,6 @@
 // DOM construction kit for the Explainer module: elements, buttons, SVG line icons, the in-panel
 // confirmation bar, the image zoom overlay and clipboard copy. Text only via textContent.
+import { cancelInlineConfirmation, confirmInline } from '../shared/ui.js';
 import { T } from './strings.js';
 
 const SVGNS = 'http://www.w3.org/2000/svg';
@@ -66,33 +67,42 @@ export function createDomKit(doc) {
   return { doc, el, button, svg, icon, iconButton, option };
 }
 
-// Non-modal confirmation bar anchored to the Explainer root so stream re-renders cannot drop it.
-// Resolves true only on explicit confirmation; `detail` shows the exact payload being confirmed.
+/** Non-modal confirmation bar anchored to the Explainer root backed by shared/ui.js::confirmInline. */
 export function askConfirm(kit, host, message, okLabel, detail) {
-  return new Promise((resolve) => {
-    if (!host) {
-      resolve(false);
-      return;
+  if (!host) return Promise.resolve(false);
+  const label = okLabel || T.confirm;
+  if (!host.isConnected) {
+    return new Promise((resolve) => {
+      for (const stale of host.querySelectorAll?.('.ex-confirm') ?? []) stale.remove();
+      const bar = kit.el('div', 'ex-confirm'), actions = kit.el('div', 'ex-confirm-acts');
+      bar.setAttribute('role', 'alertdialog');
+      bar.appendChild(kit.el('div', 'ex-confirm-msg', message));
+      if (detail) bar.appendChild(kit.el('div', 'ex-confirm-detail', detail));
+      const done = (v) => { bar.remove(); resolve(v); };
+      const cancel = kit.button(T.cancel, 'ctl-sm ex-confirm-no', '', () => done(false));
+      const ok = kit.button(label, 'ctl-sm is-alert ex-confirm-yes', '', () => done(true));
+      ok.setAttribute('data-action', 'confirm-yes'); cancel.setAttribute('data-action', 'confirm-no');
+      actions.append(cancel, ok); bar.appendChild(actions); host.appendChild(bar);
+    });
+  }
+  const pending = confirmInline(host, { message, detail, confirmLabel: label, cancelLabel: T.cancel });
+  const bar = host.lastChild;
+  if (bar?.classList?.contains('inline-confirmation')) {
+    bar.classList.add('ex-confirm');
+    const [ok, cancel] = bar.querySelectorAll('button'), [msgEl, detEl] = bar.children;
+    msgEl?.classList.add('ex-confirm-msg');
+    if (detail && detEl && detEl.tagName !== 'BUTTON') detEl.classList.add('ex-confirm-detail');
+    if (ok && cancel) {
+      ok.className = 'ws-btn ctl-sm is-alert ex-confirm-yes'; ok.setAttribute('data-action', 'confirm-yes');
+      cancel.className = 'ws-btn ctl-sm ex-confirm-no'; cancel.setAttribute('data-action', 'confirm-no');
+      const actions = kit.el('div', 'ex-confirm-acts'); actions.append(cancel, ok); bar.appendChild(actions);
     }
-    for (const stale of host.querySelectorAll?.('.ex-confirm') ?? []) stale.remove();
-    const bar = kit.el('div', 'ex-confirm');
-    bar.setAttribute('role', 'alertdialog');
-    bar.appendChild(kit.el('div', 'ex-confirm-msg', message));
-    if (detail) bar.appendChild(kit.el('div', 'ex-confirm-detail', detail));
-    const actions = kit.el('div', 'ex-confirm-acts');
-    const done = (value) => {
-      bar.remove();
-      resolve(value);
-    };
-    const cancel = kit.button(T.cancel, 'ctl-sm ex-confirm-no', '', () => done(false));
-    const ok = kit.button(okLabel || T.confirm, 'ctl-sm is-alert ex-confirm-yes', '', () => done(true));
-    ok.setAttribute('data-action', 'confirm-yes');
-    cancel.setAttribute('data-action', 'confirm-no');
-    actions.append(cancel, ok);
-    bar.appendChild(actions);
-    host.appendChild(bar);
-  });
+  }
+  return pending;
 }
+
+/** Cancel any pending confirmation bar owned by the Explainer host. */
+export const cancelConfirm = (host) => { if (host) cancelInlineConfirmation(host); };
 
 export function zoomImage(kit, host, url, alt) {
   if (!host) return null;

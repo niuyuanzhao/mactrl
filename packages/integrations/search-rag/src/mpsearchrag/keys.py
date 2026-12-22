@@ -6,10 +6,20 @@ import io
 import json
 import os
 from collections.abc import Mapping
+from dataclasses import dataclass
 
 from dotenv import dotenv_values
 
 from mpcore.credentials import CredentialBroker, SecretRef
+
+
+@dataclass(frozen=True)
+class KeySnapshot:
+    """Single point-in-time snapshot of all bridge upstream credentials."""
+
+    aistudio_key: str = ""
+    cpa_key: str = ""
+    vertex_vk: str = ""
 
 
 class BridgeKeys:
@@ -87,3 +97,11 @@ class BridgeKeys:
                 return ""
             return str(document.get("value") or "").strip() if isinstance(document, dict) else ""
         return raw
+
+    def snapshot(self) -> KeySnapshot:
+        """Read all upstream credentials once into an immutable snapshot."""
+        return KeySnapshot(
+            aistudio_key=self.aistudio_key(),
+            cpa_key=self.cpa_key(),
+            vertex_vk=self.vertex_vk(),
+        )

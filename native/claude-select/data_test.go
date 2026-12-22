@@ -3,9 +3,11 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -109,7 +111,7 @@ func TestTailTitlePairPrecedenceAndMultiBlock(t *testing.T) {
 	content2 := strings.Join([]string{
 		`{"customTitle":"Earlier Custom"}`,
 		`{"aiTitle":"Fallback AI"}`,
-		`{"customTitle":""}`,
+		`{"customTitle":"","aiTitle":"  "}`,
 	}, "\n") + "\n"
 	if err := os.WriteFile(p2, []byte(content2), 0o644); err != nil {
 		t.Fatal(err)
@@ -594,5 +596,84 @@ func TestBrowseDirMkdirRmdirAndAttachOpenWindows(t *testing.T) {
 	attachedTools := attachOpenToolWindows(tools, windows)
 	if attachedTools[0].OpenWin != "3" || attachedTools[1].OpenWin != "4" || attachedTools[2].OpenWin != "" {
 		t.Fatalf("attachOpenToolWindows = %+v", attachedTools)
+	}
+}
+
+func TestReadLaunchLedgerOrdered(t *testing.T) {
+	for _, tc := range []struct {
+		name, raw    string
+		projects     []string
+		projectModes map[string][]string
+		sessions     []string
+		sessionModes map[string]string
+	}{
+		{
+			name:     "first valid key position, last valid value",
+			raw:      `{"projects":{"z":["claude-gw",false,"claude-gw","invalid"],"a":["claude-direct","claude-gw","claude-direct"],"z":["claude-direct"],"z":0,"": ["claude-gw"]},"sessions":{"z":"claude-gw","a":"claude-direct","z":"claude-direct","z":null,"bad":[]}}`,
+			projects: []string{"z", "a"}, projectModes: map[string][]string{"z": {"claude-direct"}, "a": {"claude-direct", "claude-gw"}},
+			sessions: []string{"z", "a"}, sessionModes: map[string]string{"z": "claude-direct", "a": "claude-direct"},
+		},
+		{
+			name:         "last top-level section wins even if not an object",
+			raw:          `{"projects":{"not-retained":["claude-gw"]},"projects":[],"sessions":{"s":"claude-direct"}}`,
+			projectModes: map[string][]string{}, sessions: []string{"s"}, sessionModes: map[string]string{"s": "claude-direct"},
+		},
+		{
+			name:     "unknown fields and malformed section are independent",
+			raw:      `{"ignored":{"anything":true},"sessions":false,"projects":{"x":["claude-gw"]}}`,
+			projects: []string{"x"}, projectModes: map[string][]string{"x": {"claude-gw"}}, sessionModes: map[string]string{},
+		},
+		{
+			name:         "invalid JSON discards partial results",
+			raw:          `{"projects":{"x":["claude-gw"]},"sessions":`,
+			projectModes: map[string][]string{}, sessionModes: map[string]string{},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := launchModesFilePath(t.TempDir())
+			if err := os.WriteFile(path, []byte(tc.raw), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			projects, projectModes, sessions, sessionModes := readLaunchLedgerOrdered(path)
+			if !reflect.DeepEqual(projects, tc.projects) || !reflect.DeepEqual(projectModes, tc.projectModes) ||
+				!reflect.DeepEqual(sessions, tc.sessions) || !reflect.DeepEqual(sessionModes, tc.sessionModes) {
+				t.Fatalf("projects = %v %v; sessions = %v %v", projects, projectModes, sessions, sessionModes)
+			}
+		})
+	}
+}
+
+func TestRecordLaunchModeEvictsOldestJSONKeys(t *testing.T) {
+	stateDir := t.TempDir()
+	projects, sessions := make(map[string][]string), make(map[string]string)
+	var projectOrder, sessionOrder []string
+	for i := ledgerProjectLimit; i > 0; i-- {
+		key := fmt.Sprintf("project-%03d", i)
+		projectOrder = append(projectOrder, key)
+		projects[key] = []string{"claude-gw"}
+	}
+	for i := ledgerSessionLimit; i > 0; i-- {
+		key := fmt.Sprintf("sid-%03d", i)
+		sessionOrder = append(sessionOrder, key)
+		sessions[key] = "claude-gw"
+	}
+	raw, err := marshalOrderedLedger(projectOrder, projects, sessionOrder, sessions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := launchModesFilePath(stateDir)
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cwd := normRealpath(stateDir)
+	recordLaunchMode(stateDir, "claude-direct", cwd, "sid-new")
+	actualProjects, projectModes, actualSessions, sessionModes := readLaunchLedgerOrdered(path)
+	if want := append(projectOrder[1:], cwd); !reflect.DeepEqual(actualProjects, want) ||
+		len(projectModes) != ledgerProjectLimit || projectModes[projectOrder[0]] != nil {
+		t.Fatal("project eviction did not preserve JSON key order")
+	}
+	if want := append(sessionOrder[1:], "sid-new"); !reflect.DeepEqual(actualSessions, want) ||
+		len(sessionModes) != ledgerSessionLimit || sessionModes[sessionOrder[0]] != "" {
+		t.Fatal("session eviction did not preserve JSON key order")
 	}
 }

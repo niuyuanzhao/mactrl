@@ -24,7 +24,8 @@ import math
 import os
 import threading
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -138,6 +139,16 @@ def _flatten_text_for_count(payload: Mapping[str, Any]) -> str:
     return "\n".join(parts) or " "
 
 
+@dataclass(frozen=True)
+class RouteCandidateObservation:
+    """One traversed candidate for an offload route with its species, channel, and health state."""
+
+    species: str
+    channel: str
+    healthy: bool
+    from_table: bool
+
+
 def _species_name(upstream: Any) -> str:
     return str(upstream or "").split("(", 1)[0].strip()
 
@@ -163,46 +174,54 @@ def _declaration_from_table(table: Any) -> dict[str, Any] | None:
     return {"routes": routes, "premium_routes": list(getattr(table, "premium_routes", None) or [])}
 
 
-def _healthy_candidates_for_route(route: str | None, *, route_table: Any, health: Any,
-                                  declaration: Mapping[str, Any] | None) -> list[tuple[str, str]]:
-    """Return currently healthy ``(species, channel)`` pairs for ``route`` in dispatch order."""
+def iter_route_candidates(
+    route: str | None, *, route_table: Any, health: Any, declaration: Mapping[str, Any] | None,
+    include_raw_fallback: bool = False,
+) -> Iterator[RouteCandidateObservation]:
+    """Yield route candidate observations from ``route_table`` and optional raw declaration fallback."""
     if not route:
-        return []
-    seen: set[str] = set()
-    out: list[tuple[str, str]] = []
-
-    def add(upstream: Any, channel: str | None = None) -> None:
-        sp = _species_name(upstream)
-        if not sp or sp in seen:
-            return
-        ch = (channel or (sp.split("/", 1)[0] if "/" in sp else "")).strip().lower()
-        seen.add(sp)
-        out.append((sp, ch))
-
+        return
+    table_used = False
     if route_table is not None and callable(getattr(route_table, "ordered", None)):
+        table_obs: list[RouteCandidateObservation] = []
         try:
-            is_cooling = (lambda cand: bool(health.is_cooling(cand))) if health is not None else (lambda _: False)
+            is_cooling = (lambda cand: bool(health.skip_reason(cand))) if health is not None else (lambda _: False)
             for rname, cand in route_table.ordered(route, is_cooling):
                 spec = route_table.candidate_spec(rname, cand)
                 upstream = (spec.upstream or spec.model) if spec is not None else cand
-                ch = (spec.channel if spec is not None else "") or ""
                 sp = _species_name(upstream)
+                skip_ch = (spec.channel if spec is not None else "") or ""
+                ch = (skip_ch or (sp.split("/", 1)[0] if "/" in sp else "")).strip().lower()
                 sp_key = sp.replace("/", "-").strip("-") if sp else None
-                if health is not None and health.skip_reason(cand, channel=ch, species_key=sp_key):
-                    continue
-                add(upstream, ch)
-            return out
+                skipped = bool(health is not None and health.skip_reason(
+                    cand, channel=skip_ch, **({} if include_raw_fallback else {"species_key": sp_key})))
+                if sp:
+                    table_obs.append(RouteCandidateObservation(sp, ch, not skipped, True))
+            table_used = True
         except Exception:  # noqa: BLE001
-            pass
+            table_used = False
+        yield from table_obs
+    if table_used and not include_raw_fallback:
+        return
     for member in ((declaration or {}).get("routes") or {}).get(route) or []:
-        if isinstance(member, Mapping):
-            upstream = member.get("upstream")
-            sp = _species_name(upstream)
-            ch = sp.split("/", 1)[0].strip().lower() if "/" in sp else ""
-            cand_key = sp.replace("/", "-").strip("-")
-            if health is not None and cand_key and health.skip_reason(cand_key, channel=ch):
-                continue
-            add(upstream, ch)
+        if not isinstance(member, Mapping) or not (sp := _species_name(member.get("upstream"))):
+            continue
+        ch = sp.split("/", 1)[0].strip().lower() if "/" in sp else ""
+        cand_key = sp.replace("/", "-").strip("-")
+        skipped = bool(not include_raw_fallback and health is not None and cand_key
+                       and health.skip_reason(cand_key, channel=ch))
+        yield RouteCandidateObservation(sp, ch, not skipped, False)
+
+
+def _healthy_candidates_for_route(route: str | None, *, route_table: Any, health: Any,
+                                  declaration: Mapping[str, Any] | None) -> list[tuple[str, str]]:
+    """Return currently healthy ``(species, channel)`` pairs for ``route`` in dispatch order."""
+    seen: set[str] = set()
+    out: list[tuple[str, str]] = []
+    for obs in iter_route_candidates(route, route_table=route_table, health=health, declaration=declaration):
+        if obs.healthy and obs.species not in seen:
+            seen.add(obs.species)
+            out.append((obs.species, obs.channel))
     return out
 
 
@@ -211,35 +230,16 @@ def _active_models_for_route(route: str | None, *, route_table: Any, health: Any
                              explicit_model: str | None = None) -> list[str]:
     seen: set[str] = set()
     out: list[str] = []
-
-    def add(name: Any) -> None:
-        sp = _species_name(name)
-        if sp and "/" in sp and sp not in seen:
-            seen.add(sp)
-            out.append(sp)
-
-    if explicit_model:
-        add(explicit_model)
-    if route:
-        if route_table is not None and callable(getattr(route_table, "ordered", None)):
-            try:
-                is_cooling = (lambda cand: bool(health.is_cooling(cand))) if health is not None else (lambda _: False)
-                pairs = route_table.ordered(route, is_cooling)
-                active, cooled = [], []
-                for rname, cand in pairs:
-                    spec = route_table.candidate_spec(rname, cand)
-                    upstream = (spec.upstream or spec.model) if spec is not None else cand
-                    if health is not None and health.skip_reason(cand, channel=(spec.channel if spec else "")):
-                        cooled.append(upstream)
-                    else:
-                        active.append(upstream)
-                for upstream in active + cooled:
-                    add(upstream)
-            except Exception:  # noqa: BLE001
-                pass
-        for member in ((declaration or {}).get("routes") or {}).get(route) or []:
-            if isinstance(member, Mapping):
-                add(member.get("upstream"))
+    buckets: dict[int, list[str]] = {0: [_species_name(explicit_model)] if explicit_model else [], 1: [], 2: [], 3: []}
+    for obs in iter_route_candidates(
+        route, route_table=route_table, health=health, declaration=declaration, include_raw_fallback=True,
+    ):
+        buckets[1 if obs.from_table and obs.healthy else 2 if obs.from_table else 3].append(obs.species)
+    for bucket in buckets.values():
+        for name in bucket:
+            if name and "/" in name and name not in seen:
+                seen.add(name)
+                out.append(name)
     return out
 
 

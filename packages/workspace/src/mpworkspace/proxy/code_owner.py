@@ -263,9 +263,13 @@ class CodeOwnerService:
                 if not bucket:
                     self._sockets.pop(inst[:_MAX_SOCKET_TAG], None)
 
-    def drop_sockets(self, keep: str, *, reason: str = "taken over") -> int:
-        """Close (4409) every tracked socket not tagged ``keep``, untagged ones included; return the count."""
+    def drop_sockets(
+        self, keep: str, *, reason: str = "taken over", expected_generation: int | None = None,
+    ) -> int:
+        """Close (4409) every tracked socket not tagged ``keep``; fenced by ``expected_generation`` when given."""
         with self._lock:
+            if expected_generation is not None and self._lease.snapshot().generation != expected_generation:
+                return 0
             tags = [tag for tag in self._sockets if tag != keep]
             victims = [item for tag in tags for item in self._sockets.pop(tag).items()]
         current = _running_loop()
@@ -371,10 +375,36 @@ class CodeOwnerService:
             "state": state_copy,
         }
 
-    async def _await_handover(self, inst: str, timeout_s: float, *, generation: int | None = None) -> bool:
+    async def _await_waiter(
+        self,
+        bucket: list[_OwnerWaiter],
+        inst: str,
+        timeout_s: float,
+        check_ready: Callable[[], bool | None],
+    ) -> bool:
         loop = asyncio.get_running_loop()
         waiter = _OwnerWaiter(loop=loop, event=asyncio.Event(), inst=inst)
         with self._lock:
+            immediate = check_ready()
+            if immediate is not None:
+                return immediate
+            bucket.append(waiter)
+        try:
+            if timeout_s <= 0:
+                return bool(check_ready())
+            await asyncio.wait_for(waiter.event.wait(), timeout=timeout_s)
+            return True
+        except TimeoutError:
+            return False
+        finally:
+            with self._lock:
+                try:
+                    bucket.remove(waiter)
+                except ValueError:
+                    pass
+
+    async def _await_handover(self, inst: str, timeout_s: float, *, generation: int | None = None) -> bool:
+        def ready() -> bool | None:
             if generation is not None and self._handover_completed_gen == generation:
                 return True
             if self._handover_from != inst or (generation is not None and self._handover_gen != generation):
@@ -383,19 +413,15 @@ class CodeOwnerService:
                     released_at = self._released_at.get(inst)
                     return released_at is not None and (now - released_at) <= self._recent_release_s
                 return False
-            self._handover_waiters.append(waiter)
-        try:
-            await asyncio.wait_for(waiter.event.wait(), timeout=timeout_s)
-            return True
-        except TimeoutError:
-            return False
-        finally:
-            with self._lock:
-                self._handover_waiters = [w for w in self._handover_waiters if w is not waiter]
+            return None
 
-    def claim_snapshot(self, inst: str) -> dict[str, Any] | None:
-        """Return the stored state snapshot for a claimer unless the claimer saved it itself."""
+        return await self._await_waiter(self._handover_waiters, inst, timeout_s, ready)
+
+    def claim_snapshot(self, inst: str, *, expected_generation: int | None = None) -> dict[str, Any] | None:
+        """Return the stored state snapshot for a claimer unless superseded or saved by itself."""
         with self._lock:
+            if expected_generation is not None and self._lease.snapshot().generation != expected_generation:
+                return None
             payload = self._state_payload
             if payload is None or payload.get("inst") == inst:
                 return None
@@ -404,16 +430,19 @@ class CodeOwnerService:
     async def claim_with_handover(self, inst: str) -> dict[str, Any]:
         """Claim, wait for the predecessor's final state or release (bounded), close other sockets, return the snapshot."""
         result = await asyncio.to_thread(self.claim, inst, drop_previous=False)
+        generation = result["generation"]
         previous = result["evicted"]
         if previous is not None:
             handed = result["fast_release"] or await self._await_handover(
-                previous, self._handover_wait_s, generation=result["generation"],
+                previous, self._handover_wait_s, generation=generation,
             )
             if handed:
                 await asyncio.sleep(self._handover_settle_s)
-        self.drop_sockets(inst)
+        # Fence post-await socket eviction and snapshot reads by the claim's generation so an A->B->C race
+        # cannot let B's delayed completion evict C's sockets.
+        self.drop_sockets(inst, expected_generation=generation)
         reply = {k: v for k, v in result.items() if k != "state"}
-        reply["snapshot"] = self.claim_snapshot(inst)
+        reply["snapshot"] = self.claim_snapshot(inst, expected_generation=generation)
         return reply
 
     def save_state(self, inst: str, payload: Mapping[str, Any], *, final: bool = True) -> bool:
@@ -466,21 +495,12 @@ class CodeOwnerService:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout_s
         while True:
-            waiter = _OwnerWaiter(loop=loop, event=asyncio.Event(), inst=clean)
-            with self._lock:
-                if self.is_displaced(clean):
-                    return True
-                self._waiters.append(waiter)
             remaining = deadline - loop.time()
-            try:
-                if remaining <= 0:
-                    return self.is_displaced(clean)
-                await asyncio.wait_for(waiter.event.wait(), timeout=remaining)
-            except TimeoutError:
+            woke = await self._await_waiter(
+                self._waiters, clean, remaining, lambda: True if self.is_displaced(clean) else None,
+            )
+            if self.is_displaced(clean) or not woke or deadline <= loop.time():
                 return self.is_displaced(clean)
-            finally:
-                with self._lock:
-                    self._waiters = [w for w in self._waiters if w is not waiter]
 
 
 def _poll_timeout(raw: str | None) -> float:
@@ -497,15 +517,35 @@ def _poll_timeout(raw: str | None) -> float:
 
 async def owner_query(owner: CodeOwnerService, inst: str | None, *, now: bool = False,
                       timeout: str | None = None) -> dict[str, Any]:
-    """Serve the legacy ``GET …/code/owner?inst=`` long poll; ValueError (HTTP 400) on a missing or bad inst.
-
-    Without ``now`` the reply waits (default 25 s, ``timeout`` clamps to 0.05-30 s) while the
-    instance is the owner or the layer is unclaimed, and returns as soon as another instance
-    claims. The reply's ``owner`` is the legacy boolean.
-    """
+    """Serve the legacy ``GET …/code/owner?inst=`` long poll; ValueError (HTTP 400) on a missing or bad inst."""
     if not inst:
         raise ValueError("inst is required.")
     owner.owner_status(inst)
     if not now:
         await owner.wait_for_owner_change(inst, timeout_s=_poll_timeout(timeout))
     return owner.owner_status(inst)
+
+
+async def serve_owner_long_poll(handler: Any, owner: CodeOwnerService) -> dict[str, Any] | None:
+    """Run one cancellable code-owner long poll bound to ``handler._wait_task``; None if cancelled."""
+    from tornado import web
+
+    handler._wait_task = asyncio.ensure_future(owner_query(
+        owner,
+        handler.get_query_argument("inst", None),
+        now=handler.get_query_argument("now", "") == "1",
+        timeout=handler.get_query_argument("timeout", None),
+    ))
+    try:
+        return await handler._wait_task
+    except asyncio.CancelledError:
+        return None
+    except ValueError:
+        raise web.HTTPError(400) from None
+
+
+def cancel_owner_long_poll(handler: Any) -> None:
+    """Cancel an in-flight owner long poll registered on ``handler._wait_task``."""
+    task = getattr(handler, "_wait_task", None)
+    if task is not None and not task.done():
+        task.cancel()

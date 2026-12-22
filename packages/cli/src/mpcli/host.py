@@ -15,12 +15,11 @@ from mpcli.cli_support import (
     DryRunFlag,
     JsonFlag,
     OptionalProfilePath,
-    echo_result,
-    exit_for,
     fail,
+    invoke_phase_command,
     load_or_exit,
+    register_phase_command,
     resolve_profile_arg,
-    runner_from,
 )
 from mpcli.machine import machine_context
 from mpcli.phases import PhaseResult, coerce_result
@@ -188,6 +187,9 @@ def restart_stale_action(profile: Any | None, *, dry_run: bool = False, stale_pi
 _Action = Annotated[str, typer.Argument(help="ensure, install, check, probe, rebuild, or tmux-rebuild.")]
 
 
+_HOST_ERRORS = (OSError, RuntimeError, ValueError)
+
+
 def _run_anchor_cli(
     ctx: typer.Context,
     *,
@@ -199,56 +201,17 @@ def _run_anchor_cli(
     json_output: bool,
     host_check_semantics: bool = False,
 ) -> None:
-    target = resolve_profile_arg(profile, config_dir, json_output=json_output)
-    loaded = load_or_exit(target, json_output=json_output)
-    try:
-        if check_flag and host_check_semantics:
-            result = run_host_check(loaded, dry_run=dry_run, runner=runner_from(ctx))
-        else:
-            result = anchor_action(loaded, "check" if check_flag else action, runner=runner_from(ctx), dry_run=dry_run)
-    except (OSError, RuntimeError, ValueError) as exc:
-        fail(str(exc), json_output=json_output, code=1)
-    echo_result(result, json_output=json_output, dry_run=dry_run)
-    exit_for(result)
-
-
-def _run_tmux_migrate_cli(
-    ctx: typer.Context,
-    *,
-    profile: Path | None,
-    config_dir: Path | None,
-    dry_run: bool,
-    json_output: bool,
-) -> None:
-    target = resolve_profile_arg(profile, config_dir, json_output=json_output)
-    loaded = load_or_exit(target, json_output=json_output)
-    try:
-        result = tmux_migration(loaded, runner=runner_from(ctx), dry_run=dry_run)
-    except (OSError, RuntimeError, ValueError) as exc:
-        fail(str(exc), json_output=json_output, code=1)
-    echo_result(result, json_output=json_output, dry_run=dry_run)
-    exit_for(result)
-
-
-def _run_restart_stale_cli(
-    ctx: typer.Context,
-    *,
-    profile: Path | None,
-    config_dir: Path | None,
-    stale_pid: int | None,
-    dry_run: bool,
-    json_output: bool,
-) -> None:
-    loaded = None
-    if stale_pid is None:
-        target = resolve_profile_arg(profile, config_dir, json_output=json_output)
-        loaded = load_or_exit(target, json_output=json_output)
-    try:
-        result = restart_stale_action(loaded, dry_run=dry_run, stale_pid=stale_pid, runner=runner_from(ctx))
-    except (OSError, RuntimeError, ValueError) as exc:
-        fail(str(exc), json_output=json_output, code=1)
-    echo_result(result, json_output=json_output, dry_run=dry_run)
-    exit_for(result)
+    if check_flag and host_check_semantics:
+        fn = run_host_check
+    else:
+        resolved_action = "check" if check_flag else action
+        fn = lambda loaded, *, dry_run, runner: anchor_action(  # noqa: E731
+            loaded, resolved_action, runner=runner, dry_run=dry_run
+        )
+    invoke_phase_command(
+        ctx, profile, config_dir, fn,
+        dry_run=dry_run, json_output=json_output, catch_errors=_HOST_ERRORS,
+    )
 
 
 def register_commands(app: typer.Typer) -> None:
@@ -291,27 +254,11 @@ def register_commands(app: typer.Typer) -> None:
         ("rebuild", "Deliberately re-sign the TCC anchor app (requires a new FDA grant).", False),
         ("tmux-rebuild", "Legacy alias for `host tmux-migrate`.", True),
     ):
-        def _make_anchor_sub(action_name: str, description: str):
-            def callback(
-                ctx: typer.Context,
-                profile: OptionalProfilePath = None,
-                config_dir: ConfigDirOption = None,
-                dry_run: DryRunFlag = False,
-                json_output: JsonFlag = False,
-            ) -> None:
-                _run_anchor_cli(
-                    ctx,
-                    action=action_name,
-                    profile=profile,
-                    config_dir=config_dir,
-                    check_flag=False,
-                    dry_run=dry_run,
-                    json_output=json_output,
-                )
-            callback.__doc__ = description
-            return callback
-
-        host_app.command(sub_name, hidden=hidden)(_make_anchor_sub(sub_name, doc))
+        register_phase_command(
+            host_app, sub_name,
+            lambda loaded, *, dry_run, runner, _act=sub_name: anchor_action(loaded, _act, runner=runner, dry_run=dry_run),
+            help_text=doc, hidden=hidden, catch_errors=_HOST_ERRORS,
+        )
 
     @host_app.command("tmux", context_settings=PASSTHROUGH)
     def _host_tmux(
@@ -329,20 +276,9 @@ def register_commands(app: typer.Typer) -> None:
         code = function(loaded, "tmux", list(ctx.args))
         raise typer.Exit(code if isinstance(code, int) else 0)
 
-    def _make_tmux_migrate():
-        def callback(
-            ctx: typer.Context,
-            profile: OptionalProfilePath = None,
-            config_dir: ConfigDirOption = None,
-            dry_run: DryRunFlag = False,
-            json_output: JsonFlag = False,
-        ) -> None:
-            """Move the tmux server onto its anchor job (one-shot launchd job) and reopen its windows."""
-            _run_tmux_migrate_cli(ctx, profile=profile, config_dir=config_dir, dry_run=dry_run, json_output=json_output)
-        return callback
-
-    host_app.command("tmux-migrate")(_make_tmux_migrate())
-    app.command("tmux-migrate", hidden=True)(_make_tmux_migrate())
+    tmux_migrate_doc = "Move the tmux server onto its anchor job (one-shot launchd job) and reopen its windows."
+    register_phase_command(host_app, "tmux-migrate", tmux_migration, help_text=tmux_migrate_doc, catch_errors=_HOST_ERRORS)
+    register_phase_command(app, "tmux-migrate", tmux_migration, help_text=tmux_migrate_doc, hidden=True, catch_errors=_HOST_ERRORS)
 
     def _make_restart_stale():
         def callback(
@@ -355,13 +291,11 @@ def register_commands(app: typer.Typer) -> None:
             json_output: JsonFlag = False,
         ) -> None:
             """Restart declared services running replaced executables, or probe one PID with --stale-pid."""
-            _run_restart_stale_cli(
-                ctx,
-                profile=profile,
-                config_dir=config_dir,
-                stale_pid=stale_pid,
-                dry_run=dry_run,
-                json_output=json_output,
+            invoke_phase_command(
+                ctx, profile, config_dir, restart_stale_action,
+                dry_run=dry_run, json_output=json_output,
+                require_profile=stale_pid is None, catch_errors=_HOST_ERRORS,
+                extra_kwargs={"stale_pid": stale_pid},
             )
         return callback
 

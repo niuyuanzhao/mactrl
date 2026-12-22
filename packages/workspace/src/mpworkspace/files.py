@@ -24,6 +24,7 @@ from pydantic import BaseModel, ConfigDict
 
 from mpcore import fs
 from mpcore.cache import ObservedSource, WorkPool
+from mpcore.scoped_fs import open_scoped_directory, open_scoped_root
 from mpworkspace.config import WorkspaceConfig
 from mpworkspace.tmux_ops import unsafe_tmux_project
 from mpworkspace.ui_text import ui_text
@@ -140,52 +141,30 @@ def _empty_meta(rel: str, status: _FileStatus) -> tuple[FileMeta, bool]:
 
 
 def _inspect(path: Path, rel: str = "") -> tuple[FileMeta, bool]:
-    """Combine mpcore.fs.stat_passive classification with lstat-only dev/ctime/mode."""
+    """Project a single passive lstat observation into FileMeta without opening or hydrating."""
     probe = fs.stat_passive(path)
     if probe.status == "missing":
         return _empty_meta(rel, "missing")
+    if probe.status == "unknown":
+        if probe.error and ("Not a directory" in probe.error or "No such file" in probe.error):
+            return _empty_meta(rel, "missing")
+        return _empty_meta(rel, "unknown")
     if probe.status not in ("ok", "dataless"):
-        if probe.status == "unknown":
-            try:
-                path.lstat()
-            except (FileNotFoundError, NotADirectoryError):
-                return _empty_meta(rel, "missing")
-            except OSError:
-                pass
         return _empty_meta(rel, "unknown")
 
     is_dir = bool(probe.is_dir)
-    ver = _format_ver(probe.mtime_ns, probe.size)
-    meta_token: str | None = None
-    snapshot: os.stat_result | None = None
-    try:
-        snapshot = path.lstat()
-    except FileNotFoundError:
-        if probe.status == "ok":
-            return _empty_meta(rel, "missing")
-    except NotADirectoryError:
-        return _empty_meta(rel, "missing")
-    except OSError:
-        snapshot = None
-
-    if snapshot is not None:
-        if stat.S_ISLNK(snapshot.st_mode):
+    mode = probe.mode
+    if mode is not None:
+        if stat.S_ISLNK(mode):
             return _empty_meta(rel, "unknown")
-        is_dir = stat.S_ISDIR(snapshot.st_mode)
-        if not is_dir and not stat.S_ISREG(snapshot.st_mode):
-            return _empty_meta(rel, "unknown")
-        matched = (snapshot.st_ino, snapshot.st_mtime_ns, snapshot.st_size) == (
-            probe.ino,
-            probe.mtime_ns,
-            probe.size,
-        )
-        if matched:
-            meta_token = _format_stat_meta(snapshot)
-        elif probe.status != "dataless":
+        is_dir = stat.S_ISDIR(mode)
+        if not is_dir and not stat.S_ISREG(mode):
             return _empty_meta(rel, "unknown")
     elif probe.status == "ok":
         return _empty_meta(rel, "unknown")
 
+    ver = _format_ver(probe.mtime_ns, probe.size)
+    meta_token = _format_meta(probe.dev, probe.ino, probe.mtime_ns, probe.ctime_ns, probe.size)
     content_type = None if is_dir else _guess_content_type(path.name)
     return (
         FileMeta(
@@ -301,7 +280,11 @@ def rename_no_replace(source: Path, destination: Path) -> None:
 
 
 class UploadSession:
-    """One streamed upload: a private ``.<name>.part-*`` temp file published without overwrite."""
+    """One streamed upload: a private ``.<name>.part-*`` temp file published without overwrite.
+
+    Lifecycle is single-owner: once ``publish`` claims the session, ``abort`` can never unlink
+    the published destination (and an already-aborted session refuses ``write``/``publish``).
+    """
 
     def __init__(self, root: Path, directory: Path, name: str) -> None:
         self._root = root
@@ -315,13 +298,14 @@ class UploadSession:
         self._temp: Path | None = Path(temp_name)
         self._handle = os.fdopen(fd, "wb")
         self._lock = threading.Lock()
+        self._state: Literal["open", "publishing", "published", "aborted"] = "open"
         self.bytes_received = 0
         self.published = False
 
     def write(self, chunk: bytes) -> None:
         """Append a body chunk; ValueError('too_big' | 'write') aborts the upload."""
         with self._lock:
-            if self._handle is None:
+            if self._state != "open" or self._handle is None:
                 raise ValueError("write")
             self.bytes_received += len(chunk)
             if self.bytes_received > UPLOAD_MAX_BYTES:
@@ -332,10 +316,17 @@ class UploadSession:
                 raise ValueError("write") from None
 
     def abort(self) -> None:
-        """Close and delete this request's own temp file (idempotent)."""
+        """Close and delete this request's own temp file if not already publishing/published (idempotent)."""
         with self._lock:
+            if self._state != "open":
+                return
+            self._state = "aborted"
             handle, self._handle = self._handle, None
             temp, self._temp = self._temp, None
+        self._cleanup_files(handle, temp)
+
+    @staticmethod
+    def _cleanup_files(handle: Any, temp: Path | None) -> None:
         if handle is not None:
             try:
                 handle.close()
@@ -347,41 +338,43 @@ class UploadSession:
     def publish(self) -> dict[str, Any]:
         """Publish under the first free name; return the legacy receipt plus the absolute path."""
         with self._lock:
+            if self._state != "open" or self._handle is None or self._temp is None:
+                raise ValueError("write")
+            self._state = "publishing"
             handle, self._handle = self._handle, None
-            temp = self._temp
-        if handle is None or temp is None:
-            raise ValueError("write")
-        handle.close()
-        os.chmod(temp, 0o666 & ~_UPLOAD_UMASK)
-        real_dir = os.path.realpath(self._directory)
-        for _ in range(16):
-            candidate = free_upload_name(self._directory, self._name)
-            if candidate is None:
-                break
-            destination = self._directory / candidate
-            if os.path.dirname(os.path.realpath(destination)) != real_dir:
-                self.abort()
-                raise ValueError("name")
-            try:
-                rename_no_replace(temp, destination)
-            except FileExistsError:
-                continue
-            except OSError:
-                self.abort()
-                raise
+            temp, self._temp = self._temp, None
+        try:
+            handle.close()
+            os.chmod(temp, 0o666 & ~_UPLOAD_UMASK)
+            real_dir = os.path.realpath(self._directory)
+            for _ in range(16):
+                candidate = free_upload_name(self._directory, self._name)
+                if candidate is None:
+                    break
+                destination = self._directory / candidate
+                if os.path.dirname(os.path.realpath(destination)) != real_dir:
+                    raise ValueError("name")
+                try:
+                    rename_no_replace(temp, destination)
+                except FileExistsError:
+                    continue
+                with self._lock:
+                    self._state = "published"
+                self.published = True
+                return {
+                    "ok": True,
+                    "name": candidate,
+                    "rel": os.path.relpath(destination, self._root),
+                    "bytes": self.bytes_received,
+                    "renamed": candidate != self._name,
+                    "path": str(destination),
+                }
+            raise FileExistsError(errno.EEXIST, "No free upload name.", str(self._directory / self._name))
+        except BaseException:
             with self._lock:
-                self._temp = None
-            self.published = True
-            return {
-                "ok": True,
-                "name": candidate,
-                "rel": os.path.relpath(destination, self._root),
-                "bytes": self.bytes_received,
-                "renamed": candidate != self._name,
-                "path": str(destination),
-            }
-        self.abort()
-        raise FileExistsError(errno.EEXIST, "No free upload name.", str(self._directory / self._name))
+                self._state = "aborted"
+            self._cleanup_files(None, temp)
+            raise
 
 
 class FileService:
@@ -647,18 +640,17 @@ class FileService:
             return 403, {"ok": False, "why": "outside_root"}
         root = self._root_real()
         relative = os.path.relpath(parent, root)
-        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        parts = () if relative == "." else tuple(relative.split(os.sep))
         try:
-            fd = os.open(root, flags)
+            root_fd = open_scoped_root(root)
             try:
-                if relative != ".":
-                    for part in relative.split(os.sep):
-                        next_fd = os.open(part, flags, dir_fd=fd)
-                        os.close(fd)
-                        fd = next_fd
-                os.mkdir(name, dir_fd=fd)
+                dir_fd = open_scoped_directory(parts, dir_fd=root_fd)
+                try:
+                    os.mkdir(name, dir_fd=dir_fd)
+                finally:
+                    os.close(dir_fd)
             finally:
-                os.close(fd)
+                os.close(root_fd)
         except FileExistsError:
             return 409, {"ok": False, "why": "exists"}
         except PermissionError:

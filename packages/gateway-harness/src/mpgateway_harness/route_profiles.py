@@ -38,6 +38,8 @@ import json
 import re
 from typing import Any
 
+from mpcore.structured import head_tail_clip
+
 from .identity import (
     ANTIGRAVITY_GENERAL_IDENTITY as AGY_GENERAL_IDENTITY,
     ANTIGRAVITY_IDENTITY as AGY_CODING_IDENTITY,
@@ -64,7 +66,7 @@ SPECIALIZED_ROUTES: frozenset[str] = frozenset({
 })
 
 _NATIVE_TO_PRIMARY_NAME: dict[str, str] = {
-    native: spec[0] for native, spec in _NATIVE_DECLARATION_MAP.items()
+    native: spec.wire for native, spec in _NATIVE_DECLARATION_MAP.items()
 }
 _TOOL_ALT = "|".join(re.escape(k) for k in sorted(_NATIVE_TO_PRIMARY_NAME, key=len, reverse=True))
 # Matches both localized (zh-Hans) and English bell notification prompt templates.
@@ -416,68 +418,40 @@ def _system_text_len(system: Any) -> int:
 
 
 def _compact_text_head_tail(text: str, max_chars: int) -> str:
-    """Compact oversized automode text for Antigravity flash-lite (<=16k tokens).
-
-    When ``<transcript>...</transcript>`` is present, compacts only the middle inside
-    the transcript tags so prefix, tags, head 25% (initial user intent/boundaries),
-    tail 75% (recent turns + pending tool call), and trailing output rules stay intact.
-    Strictly guarantees ``len(result) <= max_chars`` for all ``max_chars >= 0``.
-    """
+    """Compact oversized automode text for Antigravity flash-lite (<=16k tokens), preserving ``<transcript>``."""
     if max_chars <= 0:
         return ""
     if len(text) <= max_chars:
         return text
-    opening, closing = "<transcript>", "</transcript>"
-    op_idx = text.find(opening)
-    cl_idx = text.rfind(closing)
-    if 0 <= op_idx < cl_idx:
-        prefix = text[:op_idx + len(opening)]
-        inner = text[op_idx + len(opening):cl_idx]
-        suffix = text[cl_idx:]
-        long_marker = "\n\n[... middle transcript elided ({dropped} chars) for flash-lite 16k window ...]\n\n"
-        short_marker = "\n[... elided ...]\n"
-        for tmpl, is_fmt in ((long_marker, True), (short_marker, False)):
-            m_len = len(tmpl.format(dropped=len(inner))) if is_fmt else len(tmpl)
-            inner_budget = max_chars - len(prefix) - len(suffix) - m_len
-            if inner_budget >= 64 and inner_budget < len(inner):
-                head_b = min(max(16, int(inner_budget * 0.25)), inner_budget - 32)
-                tail_b = inner_budget - head_b
-                dropped = len(inner) - head_b - tail_b
-                marker = tmpl.format(dropped=dropped) if is_fmt else tmpl
-                out = f"{prefix}{inner[:head_b]}{marker}{inner[-tail_b:]}{suffix}"
-                if len(out) <= max_chars:
-                    return out
-        # Tight budget where prefix + suffix alone is large: still preserve transcript tags & tail!
-        if max_chars > len(opening) + len(closing) + len(short_marker) + 32:
-            max_suffix = min(len(suffix), max(len(closing), int(max_chars * 0.4)))
-            if max_suffix >= len(suffix):
-                kept_suffix = suffix
-            else:
-                after_close = suffix[len(closing):]
-                keep_after = max_suffix - len(closing)
-                kept_suffix = closing + (after_close[-keep_after:] if keep_after > 0 else "")
-            avail_inner = max_chars - len(opening) - len(kept_suffix) - len(short_marker)
-            if avail_inner >= 32:
-                head_b = min(max(8, avail_inner // 4), avail_inner - 16)
-                tail_b = avail_inner - head_b
-                out = f"{opening}{inner[:head_b]}{short_marker}{inner[-tail_b:]}{kept_suffix}"
-                if len(out) <= max_chars:
-                    return out
+    short = "\n[... elided ...]\n"
 
-    long_marker = "\n\n[... middle content elided ({dropped} chars) for flash-lite 16k window ...]\n\n"
-    short_marker = "\n[... elided ...]\n"
-    for tmpl, is_fmt in ((long_marker, True), (short_marker, False)):
-        m_len = len(tmpl.format(dropped=len(text))) if is_fmt else len(tmpl)
-        avail = max_chars - m_len
-        if avail >= 64:
-            head_b = min(max(16, int(avail * 0.25)), avail - 32)
-            tail_b = avail - head_b
-            dropped = len(text) - head_b - tail_b
-            marker = tmpl.format(dropped=dropped) if is_fmt else tmpl
-            out = f"{text[:head_b]}{marker}{text[-tail_b:]}"
-            if len(out) <= max_chars:
+    def _try(inner: str, label: str, prefix: str = "", suffix: str = "") -> str | None:
+        long_tmpl = f"\n\n[... middle {label} elided ({{n}} chars) for flash-lite 16k window ...]\n\n"
+        for marker in (long_tmpl, short):
+            est = marker.format(n=len(inner)) if "{n}" in marker else marker
+            room = max_chars - len(prefix) - len(suffix) - len(est)
+            if room < 64:
+                continue
+            final = marker.format(n=max(0, len(inner) - room)) if "{n}" in marker else marker
+            if (out := head_tail_clip(inner, max_chars=max_chars, head_ratio=0.25,
+                                      marker=final, prefix=prefix, suffix=suffix, min_inner=64)) is not None:
                 return out
-    return text[-max_chars:]
+        return None
+
+    opening, closing = "<transcript>", "</transcript>"
+    op_idx, cl_idx = text.find(opening), text.rfind(closing)
+    if 0 <= op_idx < cl_idx:
+        prefix, inner, suffix = text[:op_idx + len(opening)], text[op_idx + len(opening):cl_idx], text[cl_idx:]
+        if (out := _try(inner, "transcript", prefix, suffix)) is not None:
+            return out
+        if max_chars > len(opening) + len(closing) + len(short) + 32:
+            keep = min(len(suffix), max(len(closing), int(max_chars * 0.4))) - len(closing)
+            kept_suffix = suffix if keep >= len(suffix) - len(closing) else closing + (suffix[len(closing):][-keep:] if keep > 0 else "")
+            if (out := head_tail_clip(inner, max_chars=max_chars, head_ratio=0.25,
+                                      marker=short, prefix=opening, suffix=kept_suffix, min_inner=32)) is not None:
+                return out
+
+    return _try(text, "content") or text[-max_chars:]
 
 
 def _compact_automode_for_flash_lite(

@@ -20,8 +20,8 @@ from mpcli.plugins import (
     ExternalPhaseSpec,
     IgnoredPhaseEdge,
     PhaseOrderPlan,
-    _phase_from_manifest_entry,
-    merge_phase_order,
+    _PHASE_MANIFEST_FIELDS,
+    _parse_executable_entry,
     plan_phase_order,
     remove_plugin_from_profile,
     set_plugin_enabled_in_profile,
@@ -66,7 +66,7 @@ def test_external_phase_spec_accepts_str_list_or_none_and_normalizes_to_tuples()
 
 
 # ---------------------------------------------------------------------------
-# 2. plan_phase_order / merge_phase_order: list anchors, soft edges, cycles, determinism
+# 2. plan_phase_order: list anchors, soft edges, cycles, determinism
 # ---------------------------------------------------------------------------
 
 
@@ -85,7 +85,6 @@ def test_plan_phase_order_honors_multi_anchors_and_reports_soft_edges() -> None:
         IgnoredPhaseEdge(phase="p2", direction="after", target="missing-pre"),
         IgnoredPhaseEdge(phase="p2", direction="before", target="missing-post"),
     )
-    assert merge_phase_order(builtin, ext) == list(plan.phases)
 
 
 def test_plan_phase_order_rejects_duplicates_and_cycles_without_floats() -> None:
@@ -123,12 +122,12 @@ def test_plan_phase_order_is_deterministic_with_lexical_tie_break() -> None:
         _ext("tail-b"),
         _ext("tail-a"),
     ]
-    baseline = [s.name for s in merge_phase_order(builtin, ext)]
+    baseline = [s.name for s in plan_phase_order(builtin, ext).phases]
     assert baseline == ["a", "first-zeta", "second-alpha", "b", "tail-a", "tail-b"]
     # Reversing declaration order produces the exact same canonical order (D-06).
-    assert [s.name for s in merge_phase_order(builtin, list(reversed(ext)))] == baseline
+    assert [s.name for s in plan_phase_order(builtin, list(reversed(ext))).phases] == baseline
     for _ in range(10):
-        assert [s.name for s in merge_phase_order(builtin, ext)] == baseline
+        assert [s.name for s in plan_phase_order(builtin, ext).phases] == baseline
 
 
 # ---------------------------------------------------------------------------
@@ -259,7 +258,8 @@ def _load_real_monorepo_plugin_phases() -> dict[str, list[ExternalPhaseSpec]]:
         parsed = [
             spec
             for raw in wm.get("phases") or ()
-            if (spec := _phase_from_manifest_entry(raw)) is not None
+            if (spec := _parse_executable_entry(raw, ExternalPhaseSpec, fields=_PHASE_MANIFEST_FIELDS,
+                                                require_name=True)) is not None
         ]
         out[wm["name"]] = parsed
     return out
@@ -330,7 +330,7 @@ def test_real_manifests_satisfy_d01_d02_d03_d04_d06_and_s57() -> None:
     for trial in range(12):
         perm = list(reversed(plugin_names)) if trial == 0 else rng.sample(plugin_names, len(plugin_names))
         permuted_ext = [spec for pname in perm for spec in by_plugin[pname]]
-        assert [spec.name for spec in merge_phase_order(PHASES, permuted_ext)] == order
+        assert [spec.name for spec in plan_phase_order(PHASES, permuted_ext).phases] == order
 
 
 # ---------------------------------------------------------------------------

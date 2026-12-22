@@ -326,6 +326,7 @@ def test_explain_hook_launcher_end_to_end_against_loopback_host(tmp_path):
         _Attest.seen = []
         env = {**os.environ, "PYTHONPATH": PYTHONPATH, "CLAUDE_CONFIG_DIR": str(config),
                "WORKSPACE_CACHE_DIR": str(cache), "WORKSPACE_MCP_BASE_URL": base}
+        env.pop(explain_hook.KEY_FILE_ENV, None)
         done = subprocess.run([sys.executable, "-P", "-m", "mpclaude.explain_hook", "--hook", attest],
                               input=_payload(), capture_output=True, timeout=30, env=env)
         assert done.returncode == 0 and done.stderr == b""

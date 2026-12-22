@@ -1,23 +1,17 @@
-"""Conservative SVG path folding and transactional PDF export."""
+"""Conservative SVG path folding for the Fast PDF extension."""
 
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
-from io import BytesIO
 import math
 from pathlib import Path
 import re
-from tempfile import TemporaryDirectory
-from typing import Literal
 
 from lxml import etree
 
 from mpcore.fs import write_file_locked
-from mpcore.process import ProcessResult, run_argv
-
-from ._pdf import _pdf_problem
 
 _SVG = "http://www.w3.org/2000/svg"
 _XLINK_HREF = "{http://www.w3.org/1999/xlink}href"
@@ -29,8 +23,6 @@ _PATH_ATTRS = frozenset({
     "stroke-linecap", "stroke-linejoin", "stroke-miterlimit", "stroke-opacity",
     "stroke-dasharray", "stroke-dashoffset", "transform",
 })
-_NATIVE_FEATURES = frozenset({"filter", "mask", "clip-path", "clippath"})
-_Runner = Callable[[Sequence[str]], ProcessResult]
 
 
 @dataclass(frozen=True)
@@ -40,12 +32,6 @@ class FoldResult:
     fallback_reason: str | None
     merged_clips: int = 0
     dropped_clips: int = 0
-
-
-@dataclass(frozen=True)
-class PdfExportResult:
-    engine: Literal["cairosvg", "inkscape"]
-    fallback_reason: str | None
 
 
 def _parse_svg(data: bytes) -> etree._Element:
@@ -59,26 +45,6 @@ def _parse_svg(data: bytes) -> etree._Element:
     if root.tag not in ("svg", f"{{{_SVG}}}svg"):
         raise ValueError("Expected an SVG root element.")
     return root
-
-
-def _native_reason(root: etree._Element) -> str | None:
-    if root.getroottree().xpath("//processing-instruction()"):
-        return "processing_instruction"
-    for element in root.iter():
-        if not isinstance(element.tag, str):
-            continue
-        names = {etree.QName(element).localname.lower(), *(name.lower() for name in element.attrib)}
-        features = names & _NATIVE_FEATURES
-        if features:
-            return min(features)
-        if names & {"style", "script", "foreignobject"}:
-            return "stylesheet_or_dynamic_content"
-        if element.tag in ("use", f"{{{_SVG}}}use"):
-            references = [element.attrib[name] for name in ("href", _XLINK_HREF) if name in element.attrib]
-            if (len(references) != 1 or not _USE_FRAGMENT.fullmatch(references[0])
-                    or any(_XML_BASE in node.attrib for node in (element, *element.iterancestors()))):
-                return "unsupported_use_reference"
-    return None
 
 
 _CLIP_REF = re.compile(r"url\(#([\w.:-]+)\)")
@@ -343,53 +309,6 @@ def find_redundant_clips(svg_bytes: bytes, inkex) -> set[str]:
         ok = _finite(clip_box) and _finite(element_box) and _contains(clip_box, element_box)
         verdict[identifier] = verdict.get(identifier, True) and ok
     return {identifier for identifier, ok in verdict.items() if ok}
-
-
-def _export(runner: _Runner, argv: list[str], draft: Path) -> bytes | None:
-    try:
-        result = runner(argv)
-        if result.timed_out or result.returncode != 0:
-            return None
-        output = draft.read_bytes()
-    except FileNotFoundError:
-        return None
-    problem = _pdf_problem(BytesIO(output))
-    if problem == "pdf_validator_unavailable":
-        raise RuntimeError("PDF validation requires pypdf in the runtime Python environment.")
-    return output if problem is None else None
-
-
-def _require_distinct(source: Path, destination: Path) -> None:
-    try:
-        same = destination.samefile(source)
-    except FileNotFoundError:
-        return
-    if same:
-        raise ValueError("PDF destination must differ from the source SVG.")
-
-
-def export_pdf_with_fallback(
-    svg_path: Path, out_pdf: Path, *, runner: _Runner = run_argv,
-) -> PdfExportResult:
-    """Export a trusted local SVG, routing unsupported features to native Inkscape."""
-    source = svg_path.resolve(strict=True)
-    _require_distinct(source, out_pdf)
-    root = _parse_svg(source.read_bytes())
-    reason = _native_reason(root)
-    with TemporaryDirectory(prefix="mp-svg-export-") as staging:
-        pdf = None
-        if reason is None:
-            draft = Path(staging) / "fast.pdf"
-            pdf = _export(runner, ["cairosvg", "-f", "pdf", "-o", str(draft), str(source)], draft)
-            if pdf is None:
-                reason = "fast_export_failed"
-        if pdf is None:
-            draft = Path(staging) / "native.pdf"
-            pdf = _export(runner, ["inkscape", "--export-type=pdf", f"--export-filename={draft}", str(source)], draft)
-            if pdf is None:
-                raise RuntimeError("Native Inkscape export failed or did not produce a valid PDF.")
-        write_file_locked(out_pdf, pdf, mode="atomic", validate=lambda _: _require_distinct(source, out_pdf))
-    return PdfExportResult("inkscape" if reason is not None else "cairosvg", reason)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

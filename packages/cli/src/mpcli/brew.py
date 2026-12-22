@@ -6,7 +6,6 @@ from collections.abc import Sequence
 import json
 import os
 from pathlib import Path
-import platform
 import re
 import shutil
 import sys
@@ -16,8 +15,16 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from mpcore.fs import read_plist_dict, write_file_locked
+from mpcore.paths import brew_prefix as configured_brew_prefix
 from mpcore.resource import ManifestError
-from mpcli.machine import MachineConfigError, MachineContext, load_declaration, machine_context, save_declaration
+from mpcli.machine import (
+    MachineConfigError,
+    MachineContext,
+    load_declaration,
+    machine_context,
+    offline_requested,
+    save_declaration,
+)
 from mpcli.phases import PhaseResult
 from mpcli.plugins import (
     PluginRequiresSpec,
@@ -27,7 +34,7 @@ from mpcli.plugins import (
     resolve_profile_plugins,
 )
 from mpcli.quarantine import cask_quarantine_targets, has_quarantine, strip_quarantine
-from mpcli.runner import Runner, describe_failure, succeeded, system_runner
+from mpcli.runner import Runner, checked_run, describe_failure, succeeded, system_runner
 
 DECLARATION_FILE = "homebrew.toml"
 BREW_CANDIDATES = ("/opt/homebrew/bin/brew", "/usr/local/bin/brew")
@@ -36,7 +43,6 @@ DBUS_LABEL = "org.freedesktop.dbus-session"
 DBUS_SOCKET_VAR = "DBUS_LAUNCHD_SESSION_BUS_SOCKET"
 LAUNCHCTL = "/bin/launchctl"
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+@/-]*")
-_DUMP_LINE = re.compile(r'(tap|brew|cask|vscode) "([^"\\]+)"(.*)')
 _FOREIGN_KINDS = ("mas", "whalebrew", "go", "cargo", "uv", "flatpak")
 _VERBATIM = re.compile(r'(tap|brew|cask|vscode|mas|whalebrew|go|cargo|uv|flatpak) "([^"\\]+)"(.*)')
 _CORE_TAPS = frozenset({"homebrew/core", "homebrew/cask"})
@@ -397,43 +403,6 @@ def parse_brew_operands(action: str, operands: Sequence[str]) -> tuple[str, list
     return mode, targets
 
 
-def parse_bundle_dump(text: str) -> tuple[HomebrewDeclaration, list[str]]:
-    """Read `brew bundle dump` output. Known options map onto fields; entries with other options
-    and mas/whalebrew/go/cargo/uv/flatpak lines are kept verbatim (brew has already acted on them)."""
-    fields: dict[str, list[str]] = {key: [] for key in HomebrewDeclaration.model_fields}
-    warnings: list[str] = []
-    for number, raw in enumerate(text.splitlines(), 1):
-        line = raw.strip()
-        if not line or line.startswith("#"):
-            continue
-        match = _DUMP_LINE.fullmatch(line)
-        if match is None:
-            if _VERBATIM.fullmatch(line):
-                fields["extra_lines"].append(line)
-                continue
-            if line.startswith("npm "):
-                warnings.append(f"Ignored npm entry (npm globals belong to the node phase): {line}")
-                continue
-            raise BrewError(f"Unrecognized Brewfile line {number}: {line}")
-        kind, name, options = match.groups()
-        parsed = [item.strip() for item in options.split(",")] if options else []
-        known = options == "" or (options.startswith(",") and all(
-            (item == "trusted: true" and kind != "vscode")
-            or (kind == "brew" and item in ("restart_service: :changed", "restart_service: true"))
-            for item in parsed[1:]))
-        if not known:
-            fields["extra_lines"].append(line)
-            warnings.append(f"Recorded verbatim (options beyond the typed fields): {line}")
-            continue
-        fields[{"tap": "taps", "brew": "formulae", "cask": "casks", "vscode": "vscode"}[kind]].append(name)
-        for item in parsed[1:]:
-            fields["trusted" if item == "trusted: true" else "restart_service"].append(name)
-    try:
-        return HomebrewDeclaration(**fields), warnings
-    except ValueError as exc:
-        raise BrewError(f"Brewfile dump does not form a valid declaration: {exc}") from None
-
-
 def find_brew() -> str | None:
     """Locate the brew executable on PATH or at Homebrew's default prefixes."""
     found = shutil.which("brew")
@@ -442,20 +411,15 @@ def find_brew() -> str | None:
     return next((candidate for candidate in BREW_CANDIDATES if os.access(candidate, os.X_OK)), None)
 
 
-def default_brew_prefix() -> Path:
-    """Homebrew's default prefix for this CPU architecture."""
-    return Path("/opt/homebrew" if platform.machine() == "arm64" else "/usr/local")
-
-
 def brew_prefix(runner: Runner) -> Path:
-    """Ask brew for its prefix; fall back to the architecture default when brew is absent."""
+    """Prefer brew's reported prefix over the configured or architecture default."""
     brew = find_brew()
     if brew is not None:
         result = runner([brew, "--prefix"], capture=True, timeout=60)
         text = result.stdout.decode("utf-8", errors="replace").strip()
         if succeeded(result) and text.startswith("/"):
             return Path(text)
-    return default_brew_prefix()
+    return configured_brew_prefix()
 
 
 def _step(
@@ -469,13 +433,7 @@ def _step(
     actions.append(" ".join(argv))
     if ctx.dry_run:
         return None
-    kwargs: dict[str, Any] = {"capture": capture, "timeout": None if not capture else 600}
-    if env is not None:
-        kwargs["env"] = env
-    result = ctx.runner(list(argv), **kwargs)
-    if not succeeded(result):
-        raise BrewError(describe_failure(result))
-    return result
+    return checked_run(ctx.runner, argv, env=env, capture=capture, error_cls=BrewError)
 
 
 def _query_brew_lines(ctx: MachineContext, argv: Sequence[str]) -> list[str] | None:
@@ -842,14 +800,6 @@ def _restart_upgraded_services(
             warnings.append(f"brew services restart {short} failed: {describe_failure(result)}")
 
 
-def _is_offline(profile: Any, offline: bool | None) -> bool:
-    if offline is not None:
-        return offline
-    if getattr(profile, "offline", False):
-        return True
-    return os.environ.get("MACTRL_OFFLINE") == "1"
-
-
 def _upgrade_protecting_running_cellar(
     ctx: MachineContext,
     brew: str,
@@ -904,7 +854,7 @@ def run_upgrade_phase(
     """brew update, bundle install --no-upgrade, bundle cleanup --force (user leaves U plugins),
     brew upgrade, then restart any `restart_service` formulae whose Cellar version changed."""
     ctx = machine_context(profile, runner=runner, dry_run=dry_run)
-    offline_mode = _is_offline(profile, offline)
+    offline_mode = offline_requested(profile, offline)
     actions: list[str] = []
     warnings: list[str] = []
     try:

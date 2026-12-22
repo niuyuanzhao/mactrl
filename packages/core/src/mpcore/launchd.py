@@ -32,7 +32,7 @@ from mpcore.process import (
     responsible_pid,
     run_argv,
 )
-from mpcore.reconcile import PlanAction, ResourceItem
+from mpcore.reconcile import PlanAction, Reconciler, ResourceItem
 
 _LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _PID_LINE_RE = re.compile(r"^\s*pid\s*=\s*(\d+)\s*$", re.MULTILINE)
@@ -950,14 +950,15 @@ def adapter_for_service(
     runner: RunnerFn | None = None,
     dependents_probe: DependentsProbe | None = _UNSET_PROBE,
     plist_dir: Path | str | None = None,
+    single: bool = False,
 ) -> tuple[LaunchdAdapter, list[ResourceItem]]:
-    """Build a ``LaunchdAdapter`` and its domain-grouped ``ResourceItem`` list for a declared service."""
+    """Build an adapter for one declared service or its full domain/path group."""
     label = spec_or_label.label if isinstance(spec_or_label, ServiceSpec) else str(spec_or_label)
     enabled = {None, *(getattr(profile, "enabled_modules", ()) or ())}
     service_modules = getattr(profile, "service_modules", None) or {}
     groups: dict[tuple[Domain, Path], list[ResourceItem]] = {}
     for spec in getattr(profile, "services", []) or []:
-        if service_modules.get(spec.label) not in enabled:
+        if (single and spec.label != label) or service_modules.get(spec.label) not in enabled:
             continue
         target = service_plist_dir(profile, spec, plist_dir)
         domain: Domain = getattr(spec, "domain", "gui")
@@ -1025,6 +1026,137 @@ def deferred_retired_for(
     if blocked:
         adapter.defer_label(replacement_label, blocked[0][1])
     return blocked
+
+
+@dataclass(frozen=True)
+class DeclaredServiceTarget:
+    """A caller-resolved exact label and explicit authority for retiring disabled services."""
+
+    label: str
+    plist_dir: Path | str | None = None
+    domain: Domain = "gui"
+    allow_undeclared_retire: bool = False
+
+
+@dataclass(frozen=True)
+class DeclaredServiceResult:
+    """Result of one service operation, leaving CLI/status projection to the caller."""
+
+    status: Literal["ok", "changed", "missing", "disabled", "deferred", "failed"]
+    label: str
+    verified: bool = False
+    retired: tuple[str, ...] = ()
+    actions: tuple[PlanAction, ...] = ()
+    deferral: DeferredReload | None = None
+    errors: tuple[str, ...] = ()
+
+
+def reconcile_declared_service(
+    profile: Any,
+    intent: Literal["apply", "retire", "verify"],
+    target_policy: DeclaredServiceTarget,
+    *,
+    dry_run: bool = False,
+    runner: RunnerFn | None = None,
+    dependents_probe: DependentsProbe | None = _UNSET_PROBE,
+) -> DeclaredServiceResult:
+    """Plan, apply, verify, or retire one exact profile label with launchd ownership checks."""
+    if intent not in ("apply", "retire", "verify"):
+        raise ValueError("Unknown declared service intent")
+    label = _validate_label(target_policy.label)
+    declared = [spec for spec in getattr(profile, "services", ()) or () if spec.label == label]
+    if len(declared) > 1:
+        raise ValueError(f"Duplicate declared service label: {label}")
+    spec = declared[0] if declared else None
+    reconcile = Reconciler()
+    try:
+        if spec is not None:
+            adapter, desired = adapter_for_service(
+                profile, label, runner=runner, dependents_probe=dependents_probe,
+                plist_dir=target_policy.plist_dir, single=True,
+            )
+        else:
+            raise LookupError(label)
+    except LookupError:
+        if intent != "retire" or not target_policy.allow_undeclared_retire:
+            return DeclaredServiceResult("disabled" if spec else "missing", label)
+        if spec is None:
+            spec = ServiceSpec(label=label, domain=target_policy.domain, program_arguments=["/usr/bin/true"])
+        anchor = getattr(getattr(getattr(profile, "host", None), "anchor", None), "executable", None)
+        adapter = LaunchdAdapter(
+            service_plist_dir(profile, spec, target_policy.plist_dir), runner=runner, domain=spec.domain,
+            managed_labels=(label,), anchor_executables=(str(anchor),) if anchor else (), dependents_probe=dependents_probe,
+        )
+        desired = []
+    try:
+        if intent == "retire":
+            changed = adapter.retire_label(label, dry_run=dry_run)
+            if label in adapter.deferred:
+                return DeclaredServiceResult("deferred", label, deferral=adapter.deferred[label])
+            verified = not dry_run and not adapter.is_loaded(label) and not os.path.lexists(adapter._plist_path(label))
+            status = "changed" if changed else "ok"
+            return DeclaredServiceResult(status if dry_run or verified else "failed", label, verified)
+        if intent == "verify":
+            verified = adapter.verify(desired)
+            return DeclaredServiceResult("ok" if verified else "failed", label, verified)
+        retired_labels = tuple(dict.fromkeys(
+            _validate_label(raw.strip()) for raw in (getattr(profile, "service_retired_labels", None) or {}).get(label, ())
+            if raw.strip()
+        ))
+        active_labels = {item.label for item in getattr(profile, "services", ()) or ()}
+        if active_labels.intersection(retired_labels):
+            raise ValueError("Retired labels must not overlap declared services")
+        retired = tuple(retire_legacy_services(adapter, retired_labels, dry_run=dry_run))
+        if blocked := deferred_retired_for(adapter, label, retired_labels):
+            return DeclaredServiceResult("deferred", label, retired=retired, deferral=blocked[0][1])
+        if dry_run:
+            plan = reconcile.plan(adapter, desired)
+            return DeclaredServiceResult("changed" if plan.has_changes or retired else "ok", label,
+                                         retired=retired, actions=tuple(plan.actions))
+        report = reconcile.apply(adapter, desired)
+        deferral = adapter.deferred.get(label)
+        state = "deferred" if deferral else "failed" if not report.verified or report.errors else (
+            "changed" if report.applied or retired else "ok"
+        )
+        return DeclaredServiceResult(state, label, report.verified, retired, tuple(report.applied), deferral, tuple(report.errors))
+    except (OSError, RuntimeError) as exc:
+        return DeclaredServiceResult("failed", label, errors=(str(exc),))
+
+
+def retired_system_steps(
+    retired_labels: Sequence[str],
+    *,
+    current_label: str,
+    daemon_dir: Path | str = DEFAULT_DAEMON_DIR,
+    runner: RunnerFn | None = None,
+) -> list[PrivilegedStep]:
+    """Build operator-only unload, absent-observation, and removal steps for owned residue.
+
+    With no runner, only installed plists are evidence; with a runner, include loaded-only jobs.
+    A failed or timed-out launchctl observation is not absence and prevents producing a runbook.
+    """
+    current_label = _validate_label(current_label)
+    directory = Path(daemon_dir)
+    observer = LaunchdAdapter(directory, domain="system", runner=runner) if runner is not None else None
+    steps: list[PrivilegedStep] = []
+    for label in dict.fromkeys(raw.strip() for raw in retired_labels):
+        if not label or label == current_label:
+            continue
+        _validate_label(label)
+        try:
+            (directory / f"{label}.plist").lstat()
+            present = True
+        except FileNotFoundError:
+            present = False
+        loaded = observer.is_loaded(label) if observer is not None else False
+        if present or loaded:
+            spec = ServiceSpec(label=label, domain="system", program_arguments=["/usr/bin/true"])
+            bootout, remove = privileged_uninstall_steps(spec, daemon_dir=str(directory))
+            steps.extend((bootout, PrivilegedStep(
+                ("/usr/bin/sudo", "/bin/launchctl", "print", f"system/{label}"),
+                f"wait until retired {label} has left system", repeat_until_failure=True,
+            ), remove))
+    return steps
 
 
 def render_runbook(steps: Sequence[PrivilegedStep]) -> str:

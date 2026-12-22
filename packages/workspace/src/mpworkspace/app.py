@@ -16,8 +16,9 @@ from mpworkspace.bundles import BundleContext, OptionalBundle, validate_bundle_r
 from mpworkspace.config import WorkspaceConfig
 from mpworkspace.file_routes import file_routes
 from mpworkspace.files import FileService
-from mpworkspace.handler_base import BaseHandler
-from mpworkspace.proxy import CodeOwnerService, SafeGZipContentEncoding, owner_query
+from mpworkspace.handler_base import BaseHandler, json_route
+from mpworkspace.proxy import CodeOwnerService, SafeGZipContentEncoding
+from mpworkspace.proxy.code_owner import cancel_owner_long_poll, serve_owner_long_poll
 from mpworkspace.reading import ReadingService
 from mpworkspace.reading_handlers import reading_http_routes
 from mpworkspace.site_routes import StaticAssets, site_routes
@@ -88,77 +89,61 @@ class _LogoutHandler(BaseHandler):
         self._sign_out()
 
 
-class _CapabilitiesHandler(BaseHandler):
-    async def get(self) -> None:
-        bundles = sorted(self.settings["workspace_bundles"].keys())
-        store: UiPrefsStore = self.settings["workspace_ui_prefs"]
-        ui_prefs, ui_prefs_rev = await self._run(store.load)
-        self.write({
-            "bundles": bundles,
-            "version": self.settings["workspace_version"],
-            "ui_prefs": ui_prefs,
-            "ui_prefs_rev": ui_prefs_rev,
-        })
+async def _get_capabilities(h: BaseHandler) -> dict:
+    store: UiPrefsStore = h.settings["workspace_ui_prefs"]
+    ui_prefs, ui_prefs_rev = await h._run(store.load)
+    return {
+        "bundles": sorted(h.settings["workspace_bundles"].keys()),
+        "version": h.settings["workspace_version"],
+        "ui_prefs": ui_prefs,
+        "ui_prefs_rev": ui_prefs_rev,
+    }
 
 
-class _UiPrefsHandler(BaseHandler):
-    """Read and atomically update persisted workspace UI layout preferences."""
+async def _get_ui_prefs(h: BaseHandler) -> dict:
+    store: UiPrefsStore = h.settings["workspace_ui_prefs"]
+    prefs, rev = await h._run(store.load)
+    return {"prefs": prefs, "rev": rev, "file": store.file_label}
 
-    _body_limit = 64 * 1024
 
-    async def get(self) -> None:
-        store: UiPrefsStore = self.settings["workspace_ui_prefs"]
-        prefs, rev = await self._run(store.load)
-        self.set_header("Cache-Control", "no-store")
-        self.write({"prefs": prefs, "rev": rev, "file": store.file_label})
+async def _post_ui_prefs(h: BaseHandler) -> tuple[int, dict]:
+    store: UiPrefsStore = h.settings["workspace_ui_prefs"]
+    try:
+        payload = h._json()
+    except web.HTTPError:
+        return 400, {"error": "Request body must be valid JSON."}
+    if not isinstance(payload, dict):
+        return 400, {"error": "Request body must be a JSON object."}
+    if "prefs" not in payload:
+        return 400, {"error": "Missing required 'prefs' field."}
+    expected_rev = payload.get("expected_rev")
+    if expected_rev is not None and not isinstance(expected_rev, str):
+        return 400, {"error": "expected_rev must be a string or null."}
+    raw_prefs = payload["prefs"]
 
-    async def post(self) -> None:
-        store: UiPrefsStore = self.settings["workspace_ui_prefs"]
+    def _save() -> tuple[dict | None, str | None, str | None]:
         try:
-            payload = self._json()
-        except web.HTTPError:
-            self.set_status(400)
-            self.write({"error": "Request body must be valid JSON."})
-            return
-        if not isinstance(payload, dict):
-            self.set_status(400)
-            self.write({"error": "Request body must be a JSON object."})
-            return
-        if "prefs" not in payload:
-            self.set_status(400)
-            self.write({"error": "Missing required 'prefs' field."})
-            return
-        expected_rev = payload.get("expected_rev")
-        if expected_rev is not None and not isinstance(expected_rev, str):
-            self.set_status(400)
-            self.write({"error": "expected_rev must be a string or null."})
-            return
+            saved, new_rev = store.save(raw_prefs, expected_rev=expected_rev)
+        except ValueError as exc:
+            return None, None, str(exc)
+        return saved, new_rev, None
 
-        raw_prefs = payload["prefs"]
+    try:
+        prefs, rev, err = await h._run(_save)
+    except UiPrefsConflictError as exc:
+        return 409, {
+            "error": "UI preferences changed concurrently.",
+            "prefs": exc.prefs, "rev": exc.rev, "file": store.file_label,
+        }
+    if err is not None:
+        return 400, {"error": err}
+    return 200, {"ok": True, "prefs": prefs, "rev": rev, "file": store.file_label}
 
-        def _save() -> tuple[dict | None, str | None, str | None]:
-            try:
-                saved, new_rev = store.save(raw_prefs, expected_rev=expected_rev)
-            except ValueError as exc:
-                return None, None, str(exc)
-            return saved, new_rev, None
 
-        try:
-            prefs, rev, err = await self._run(_save)
-        except UiPrefsConflictError as exc:
-            self.set_status(409)
-            self.write({
-                "error": "UI preferences changed concurrently.",
-                "prefs": exc.prefs,
-                "rev": exc.rev,
-                "file": store.file_label,
-            })
-            return
-        if err is not None:
-            self.set_status(400)
-            self.write({"error": err})
-            return
-        self.write({"ok": True, "prefs": prefs, "rev": rev, "file": store.file_label})
+_CapabilitiesHandler = json_route(BaseHandler, get=_get_capabilities, name="_CapabilitiesHandler")
+_UiPrefsHandler = json_route(
+    BaseHandler, get=_get_ui_prefs, post=_post_ui_prefs, body_limit=64 * 1024, name="_UiPrefsHandler",
+)
 
 
 class _CodeOwnerHandler(BaseHandler):
@@ -167,22 +152,12 @@ class _CodeOwnerHandler(BaseHandler):
     _wait_task: asyncio.Future | None = None
 
     async def get(self) -> None:
-        code_owner: CodeOwnerService = self.settings["workspace_code_owner"]
-        inst = self.get_query_argument("inst", None)
-        now = self.get_query_argument("now", "") == "1"
-        timeout = self.get_query_argument("timeout", None)
-        try:
-            self._wait_task = asyncio.ensure_future(owner_query(code_owner, inst, now=now, timeout=timeout))
-            reply = await self._wait_task
-        except asyncio.CancelledError:
-            return
-        except ValueError:
-            raise web.HTTPError(400) from None
-        self.write(reply)
+        reply = await serve_owner_long_poll(self, self.settings["workspace_code_owner"])
+        if reply is not None:
+            self.write(reply)
 
     def on_connection_close(self) -> None:
-        if self._wait_task is not None and not self._wait_task.done():
-            self._wait_task.cancel()
+        cancel_owner_long_poll(self)
         super().on_connection_close()
 
 
@@ -279,27 +254,14 @@ def create_workspace_app(
             workspace_routes=list(routes),
         )
         add_listener = getattr(mounted_bundles.get("notifications"), "add_event_listener", None)
-        refresh = getattr(resolved_tmux_ops, "_notify_windows_changed", None)
-        if callable(add_listener) and callable(refresh):
-            task: asyncio.Task[None] | None = None
-            dirty = False
-
-            async def refresh_windows() -> None:
-                nonlocal dirty
-                while dirty:
-                    dirty = False
-                    try:
-                        await app.settings["workspace_bg_pool"].submit(refresh, timeout=5.0)
-                    except Exception as exc:
-                        _LOG.warning("Could not refresh tmux windows after notification ingress (%s).", type(exc).__name__)
-
-            def on_ring_event() -> None:
-                nonlocal task, dirty
-                dirty = True
-                if task is None or task.done():
-                    task = asyncio.create_task(refresh_windows())
-
-            add_listener(on_ring_event)
+        invalidate = getattr(resolved_tmux_ops, "invalidate_windows_watch", None)
+        notify = getattr(resolved_tmux_ops, "_notify_windows_changed", None)
+        if callable(add_listener) and callable(invalidate):
+            bg_pool = app.settings["workspace_bg_pool"]
+            add_listener(lambda: invalidate(bg_pool))
+        elif callable(add_listener) and callable(notify):
+            bg_pool = app.settings["workspace_bg_pool"]
+            add_listener(lambda: asyncio.create_task(bg_pool.submit(notify, timeout=5.0)))
         return app
     except BaseException:
         if static_reader is not None:

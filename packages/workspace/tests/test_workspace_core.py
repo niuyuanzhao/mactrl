@@ -829,15 +829,6 @@ def test_chunked_limit_attach_cleanup_selection_and_links(tmp_path):
             assert head.startswith(b"HTTP/1.1 413 ")
             assert body == b"413\n"
 
-            # Pane-scoped selection ownership never disturbs sibling panes or non-owner claims.
-            assert terminal.claim_selection("%1", "client-a") == {"pane_id": "%1", "owner_client": "client-a"}
-            assert terminal.claim_selection("%2", "client-b") == {"pane_id": "%2", "owner_client": "client-b"}
-            assert not terminal.release_selection("%1", "client-b")
-            assert terminal.selection_owner("%1") == "client-a"
-            assert terminal.release_selection("%1", "client-a")
-            assert terminal.selection_owner("%1") is None
-            assert terminal.selection_owner("%2") == "client-b"
-
             # Terminal links (legacy shape): FILE://LOCALHOST, line fragments/suffixes, rel vs abs, refusals.
             inside = config.docs_root / "note.md"
             outside = tmp_path / "external.txt"

@@ -121,7 +121,7 @@ func TestNewSelectTmuxValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	argv, err := tm.Argv("list-windows")
+	argv, err := tm.buildArgv([]string{"list-windows"})
 	if err != nil {
 		t.Fatalf("Argv failed: %v", err)
 	}
@@ -187,7 +187,7 @@ func TestOpenPopupToggleClose(t *testing.T) {
 		},
 	}
 	ctx := newTestCtx(t, r.fn, nil)
-	if rc := openPopup(ctx, "/dev/ttys001"); rc != 0 {
+	if rc := openPopupWithExec(ctx, "/dev/ttys001", defaultExecFunc); rc != 0 {
 		t.Fatalf("expected rc=0, got %d", rc)
 	}
 	foundKill := false
@@ -211,7 +211,7 @@ func TestOpenPopupLauncherSkip(t *testing.T) {
 		},
 	}
 	ctx := newTestCtx(t, r.fn, nil)
-	if rc := openPopup(ctx, "/dev/ttys001"); rc != 0 {
+	if rc := openPopupWithExec(ctx, "/dev/ttys001", defaultExecFunc); rc != 0 {
 		t.Fatalf("expected rc=0 on launcher skip, got %d", rc)
 	}
 	for _, c := range r.calls {
@@ -236,7 +236,7 @@ func TestOpenPopupNewPaneUsesSelfCommand(t *testing.T) {
 		"CLAUDE_SELECT_TMUX_SOCK": "claude",
 	})
 
-	if rc := openPopup(ctx, "/dev/ttys002"); rc != 0 {
+	if rc := openPopupWithExec(ctx, "/dev/ttys002", defaultExecFunc); rc != 0 {
 		t.Fatalf("expected rc=0, got %d", rc)
 	}
 	var newPaneCall []string
@@ -562,10 +562,11 @@ func TestRunActionAndRefreshSocketPublish(t *testing.T) {
 	if rc := runAction(ctx, []string{"bogus"}); rc != 2 {
 		t.Fatalf("bogus rc=%d, want 2", rc)
 	}
-	if !publishRefreshSocket(ctx, "/tmp/cs.1/f.sock") {
+	ops := newDefaultBackendOps(ctx, nil)
+	if !ops.PublishSocket("/tmp/cs.1/f.sock") {
 		t.Fatal("publishRefreshSocket returned false")
 	}
-	if !unpublishRefreshSocket(ctx) {
+	if !ops.UnpublishSocket() {
 		t.Fatal("unpublishRefreshSocket returned false")
 	}
 }

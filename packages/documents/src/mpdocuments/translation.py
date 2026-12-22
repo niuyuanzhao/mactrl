@@ -203,21 +203,36 @@ class TranslationCacheStore:
         now = int(self._clock())
 
         def tx(conn: sqlite3.Connection) -> int:
+            by_scope: dict[str, list[str]] = {}
+            for canon, key, _ in rows:
+                by_scope.setdefault(canon, []).append(key)
+            existing: dict[tuple[str, str], tuple[int, int, int] | None] = {}
+            for canon, keys in by_scope.items():
+                unique_keys = list(dict.fromkeys(keys))
+                for start in range(0, len(unique_keys), _CHUNK):
+                    chunk = unique_keys[start : start + _CHUNK]
+                    for k, val in conn.execute(
+                        "SELECT key, value FROM translation_entry "
+                        "WHERE scope=? AND key IN (SELECT value FROM json_each(?))",
+                        (canon, json.dumps(chunk)),
+                    ).fetchall():
+                        existing[(canon, k)] = _envelope_version(val)
+            to_write: dict[tuple[str, str], str] = {}
             written = 0
             for canon, key, value in rows:
-                old = conn.execute(
-                    "SELECT value FROM translation_entry WHERE scope=? AND key=?", (canon, key)
-                ).fetchone()
                 new_ver = _envelope_version(value)
-                old_ver = _envelope_version(old[0]) if old is not None else None
+                old_ver = existing.get((canon, key))
                 if new_ver is not None and old_ver is not None and new_ver < old_ver:
                     continue
-                conn.execute(
+                existing[(canon, key)] = new_ver
+                to_write[(canon, key)] = value
+                written += 1
+            if to_write:
+                conn.executemany(
                     "INSERT INTO translation_entry(scope, key, value, t) VALUES (?, ?, ?, ?) "
                     "ON CONFLICT(scope, key) DO UPDATE SET value=excluded.value, t=excluded.t",
-                    (canon, key, value, now),
+                    [(canon, key, value, now) for (canon, key), value in to_write.items()],
                 )
-                written += 1
             page_size = conn.execute("PRAGMA page_size").fetchone()[0]
             page_count = conn.execute("PRAGMA page_count").fetchone()[0]
             if page_size * page_count > self._max_bytes:
@@ -302,22 +317,36 @@ class TranslationCacheStore:
         with self._guard:
             if self._absent():
                 return 0
-            scopes = [row[0] for row in self._db().read(
+            observed = self._db().read(
                 lambda conn: conn.execute(
-                    "SELECT DISTINCT scope FROM translation_entry WHERE scope != ''"
+                    "SELECT e.scope, COALESCE(s.generation, 0), MAX(e.t) "
+                    "FROM translation_entry e LEFT JOIN translation_scope s ON s.scope = e.scope "
+                    "WHERE e.scope != '' GROUP BY e.scope"
                 ).fetchall()
-            )]
-        gone = [scope for scope in scopes if not exists(scope)]
+            )
+        gone = [(row[0], int(row[1]), int(row[2] or 0)) for row in observed if not exists(row[0])]
         if not gone:
             return 0
 
-        def tx(conn: sqlite3.Connection) -> None:
-            for scope in gone:
+        def tx(conn: sqlite3.Connection) -> int:
+            removed_scopes = 0
+            for scope, expected_gen, expected_max_t in gone:
+                cur = conn.execute(
+                    "SELECT COALESCE(s.generation, 0), MAX(e.t) "
+                    "FROM translation_entry e LEFT JOIN translation_scope s ON s.scope = e.scope "
+                    "WHERE e.scope = ?",
+                    (scope,),
+                ).fetchone()
+                if cur is None or cur[1] is None:
+                    continue
+                if int(cur[0]) != expected_gen or int(cur[1]) != expected_max_t:
+                    continue
                 conn.execute("DELETE FROM translation_entry WHERE scope=?", (scope,))
+                removed_scopes += 1
+            return removed_scopes
 
         with self._guard:
-            self._db().transaction(tx)
-        return len(gone)
+            return self._db().transaction(tx)
 
     def vacuum_if_needed(self) -> bool:
         """Run a deferred VACUUM after capacity eviction; returns True when one ran."""

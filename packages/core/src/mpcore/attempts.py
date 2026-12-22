@@ -235,9 +235,6 @@ class CooldownLedger:
             entry = self._entries.get((scope, key))
             return self._status_for(entry, effective), effective
 
-    def generation_of(self, scope: str, key: str) -> int:
-        return self.admit(scope, key)[1]
-
     def record_failure(
         self,
         scope: str,

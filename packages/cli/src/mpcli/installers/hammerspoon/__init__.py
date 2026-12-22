@@ -13,6 +13,7 @@ from mpcore.fs import write_file_locked
 from mpcli.cli_support import register_phase_command
 from mpcli.machine import machine_context
 from mpcli.phases import PhaseResult
+from mpcli.shell import merge_managed_block
 
 PACKAGED_INIT = Path(__file__).resolve().parent / "init.lua"
 APP_PATH = Path("/Applications/Hammerspoon.app")
@@ -48,22 +49,14 @@ def render_loader(init_path: Path = PACKAGED_INIT) -> str:
 
 
 def _merge_lua_loader(existing: str, block: str) -> str:
-    if not existing.strip() or existing.lstrip().startswith(_LEGACY_HEADER):
-        return block
-    pattern = re.compile(
-        rf"(?m)^{re.escape(_BEGIN_MARKER)}\n.*?^{re.escape(_END_MARKER)}[ \t]*\n?",
-        re.DOTALL,
+    return merge_managed_block(
+        existing,
+        block,
+        begin=_BEGIN_MARKER,
+        end=_END_MARKER,
+        legacy_patterns=(_LEGACY_LOADER_RE,),
+        replace_if_prefix=_LEGACY_HEADER,
     )
-    if pattern.search(existing):
-        replaced = pattern.sub(lambda _: block, existing, count=1)
-        replaced = _LEGACY_LOADER_RE.sub("", replaced)
-        return replaced if replaced.endswith("\n") else replaced + "\n"
-    if _LEGACY_LOADER_RE.search(existing):
-        replaced = _LEGACY_LOADER_RE.sub(lambda _: block, existing, count=1)
-        replaced = _LEGACY_LOADER_RE.sub("", replaced)
-        return replaced if replaced.endswith("\n") else replaced + "\n"
-    sep = "\n" if existing.endswith("\n") else "\n\n"
-    return f"{existing}{sep}{block}"
 
 
 def loader_path(home: Path) -> Path:

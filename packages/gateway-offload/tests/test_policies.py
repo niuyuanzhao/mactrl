@@ -9,6 +9,8 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
+from mpcore.cache import CoalescedWriter
+from mpcore.fs import write_file_locked
 from mpgateway_offload import decisions as D
 from mpgateway_offload import subagent as S
 
@@ -94,28 +96,14 @@ def test_disabled_off_and_uncapped_explicit():
 def test_session_store_persists_strips_suffix_and_expires(tmp_path: Path):
     writes: list[dict] = []
 
-    class Writer:
-        def __init__(self, path, snapshot):
-            self.path, self.snapshot = path, snapshot
-
-        def changed(self, *, strict=False):
-            data = self.snapshot()
-            writes.append(data)
-            self.path.write_text(json.dumps(data))
-            return len(writes)
-
-        def start(self):
-            return True
-
-        def stop(self, timeout=3.0):
-            return True
-
-        def status(self):
-            return {"persisted": True, "running": False, "pending": False}
+    def flush(_version, data):
+        writes.append(data)
+        write_file_locked(path, json.dumps(data).encode(), file_mode=0o600)
 
     now = [1_000_000.0]
     path = tmp_path / "session-main-routes.json"
-    store = S.SessionMainStore(path, writer_factory=Writer, clock=lambda: now[0])
+    store = S.SessionMainStore(path, writer_factory=lambda _path, snapshot: CoalescedWriter(flush, snapshot=snapshot),
+                               clock=lambda: now[0])
     policy = _policy()
     assert store.observe_main("sess-a", "tier-top[1M]", policy)
     assert store.observe_main("sess-b", "tier-mid[200k]", policy)

@@ -241,7 +241,7 @@ def test_build_arguments_from_anchors_are_passed_to_compose(tmp_path, monkeypatc
     fake.respond = responder(manager.resolved.data_root)
     fixed_fingerprint(monkeypatch, build_args={"searxng-bridge": {"PIP_RESOLUTION_FINGERPRINT": "f" * 64}})
     with manager:
-        manager.force_build(manager.resolved.stack("search-rag"))
+        manager.build_if_needed(manager.resolved.stack("search-rag"), force=True)
     built = fake.matching(lambda argv: is_compose(argv, "build"))
     assert built[0][-3:] == ["build", "--build-arg", "PIP_RESOLUTION_FINGERPRINT=" + "f" * 64]
 
@@ -257,8 +257,31 @@ def test_record_is_skipped_when_inputs_change_during_build(tmp_path, monkeypatch
 
     monkeypatch.setattr(ContainerManager, "fingerprint", fingerprint)
     with manager:
-        step = manager.force_build(manager.resolved.stack("search-rag"))
+        step = manager.build_if_needed(manager.resolved.stack("search-rag"), force=True)
     assert "inputs changed during build" in step.detail
+    assert BuildRecordStore(manager.resolved.build_record_dir).read("search-rag") is None
+
+
+@pytest.mark.parametrize("inspect_exit", [0, 1])
+def test_successful_build_without_fresh_image_id_does_not_publish_record(tmp_path, monkeypatch, inspect_exit):
+    manager, fake = make_manager(tmp_path, None, {"search-rag": {"enabled": True}})
+    default_respond = responder(manager.resolved.data_root)
+
+    def respond(argv):
+        if argv[3:5] == ["image", "inspect"]:
+            assert argv[-1] == "mactrl/search-rag:local"
+            return result(argv, stdout=b"\n" if inspect_exit == 0 else IMAGE_ID.encode(), code=inspect_exit)
+        return default_respond(argv)
+
+    fake.respond = respond
+    fingerprints = fixed_fingerprint(monkeypatch)
+    with manager:
+        step = manager.build_if_needed(manager.resolved.stack("search-rag"), force=True)
+    assert step.status == "changed" and "image mactrl/search-rag:local not found" in step.detail
+    assert fingerprints == ["search-rag", "search-rag"]
+    assert fake.index(lambda argv: is_compose(argv, "build")) < fake.index(
+        lambda argv: argv[3:5] == ["image", "inspect"]
+    )
     assert BuildRecordStore(manager.resolved.build_record_dir).read("search-rag") is None
 
 
@@ -513,7 +536,8 @@ def test_sync_creates_data_dirs_from_compose_models_and_projects_secrets(tmp_pat
     with manager:
         manager.sync()
     root = manager.resolved.data_root
-    assert (root / "gateway").is_dir() and (root / "search-rag" / "cache").is_dir() and (root / ".locks").is_dir()
+    for directory in (root, root / "gateway", root / "search-rag" / "cache", root / ".locks"):
+        assert directory.is_dir() and stat.S_IMODE(directory.stat().st_mode) == 0o700
     assert not (root / "etc").exists()
     assert stat.S_IMODE((root / "search-rag" / "cpa-key").stat().st_mode) == 0o700
     projected = root / "search-rag" / "cpa-key" / "cpa.env"
@@ -615,16 +639,12 @@ def test_host_tz_prefers_override_then_environment_then_localtime_link():
     assert detect_host_tz(None, environ={}, readlink=lambda path: "/etc/elsewhere") == "UTC"
 
 
-def test_settings_reject_unknown_stacks_and_overlapping_moves(tmp_path):
+def test_settings_reject_unknown_stacks_and_gate_inactive_modules(tmp_path):
     from pydantic import ValidationError
 
     base = {"state_dir": "~/state", "cache_dir": "~/cache", "enabled_modules": ["containers"]}
     with pytest.raises(ValidationError, match="Unknown container stack"):
         ProfileView(**base, containers={"stacks": {"rag": {"enabled": True}}})
-    with pytest.raises(ValidationError, match="non-nested"):
-        ProfileView(**base, containers={"legacy": {"moves": [{"from": "a", "to": "x"}, {"from": "a/b", "to": "y"}]}})
-    with pytest.raises(ValidationError):
-        ProfileView(**base, containers={"legacy": {"moves": [{"from": "../a", "to": "x"}]}})
     view = ProfileView(**base, containers={"stacks": {"graphiti": {"enabled": True, "module": "knowledge"}}})
     resolved = resolve_profile(view, home=tmp_path, environ={}, readlink=lambda p: "/x")
     assert not resolved.stack("graphiti").enabled  # gated by an inactive module
@@ -844,16 +864,26 @@ def test_secret_projection_requires_exactly_one_source_or_generator():
                          target_dir="d", filename="f", render="raw")
 
 
-def test_bind_mount_publish_leaves_no_lock_beside_the_mounted_file(tmp_path):
-    from mpcontainers.specs import BindMountSpec
+def test_file_projection_leaves_no_lock_beside_the_mounted_file(tmp_path):
+    from mpcontainers.projection import project_file
+    from mpcontainers.specs import FileProjection
 
-    mounted_dir = tmp_path / "mounted"
-    mounted_dir.mkdir()
+    root = tmp_path / "data"
+    mounted_dir = root / "mounted"
+    mounted_dir.mkdir(parents=True)
     target = mounted_dir / "policy.json"
     target.write_text("{}\n")
-    ComposeRunner(tmp_path / "locks").publish_bind_mount(BindMountSpec(target=target), b'{"ok":true}\n')
-    assert [p.name for p in mounted_dir.iterdir()] == ["policy.json"]
-    assert list((tmp_path / "locks" / ".bind-mounts").glob("*.lock"))
+    inode = target.stat().st_ino
+    source = tmp_path / "source.json"
+    payload = b'{"ok":true}\n'
+    source.write_bytes(payload)
+    spec = FileProjection(source=str(source), target_rel="mounted/policy.json", file_mode=0o640)
+
+    assert project_file(spec, root) == "written"
+    assert target.read_bytes() == payload and target.stat().st_ino == inode
+    assert stat.S_IMODE(target.stat().st_mode) == 0o640
+    assert list(mounted_dir.iterdir()) == [target]
+    assert list((root / ".locks" / ".projections").glob("*.lock"))
 
 
 def test_p0_08_gateway_routes_seed_has_nonempty_routes_and_no_forbidden_keys():
@@ -1185,3 +1215,100 @@ def test_replace_reports_ok_for_unchanged_deploy_hook_and_changed_for_completed(
     assert completed.name == "replace:gateway" and completed.status == "changed"
 
 
+def test_deploy_control_status_never_calls_ensure_daemon_or_starts_orbstack(tmp_path, monkeypatch):
+    """Negative safety test: deploy_control('status') is pure read-only and must never call ensure_daemon."""
+    manager, fake = make_manager(tmp_path, None, GATEWAY)
+    fake.respond = lambda argv: b'{"phase":"idle"}\n' if argv[:2] == [HOOK, "status"] else result(argv, code=1)
+
+    def forbidden_ensure_daemon(self):
+        raise AssertionError("deploy_control('status') must never call ensure_daemon")
+
+    monkeypatch.setattr(ContainerManager, "ensure_daemon", forbidden_ensure_daemon)
+    monkeypatch.setattr(
+        manager._chooser,
+        "select",
+        lambda: (_ for _ in ()).throw(AssertionError("deploy_control('status') must not select credentials")),
+    )
+    with manager:
+        step = manager.deploy_control("status", "gateway")
+    assert step.name == "deploy-status:gateway" and step.status == "ok"
+    assert not fake.matching(lambda argv: argv[0] in ("open", "orbctl"))
+    assert fake.matching(lambda argv: argv[:2] == [HOOK, "status"])
+
+
+def test_project_file_dry_run_never_calls_ensure_local_for_normal_or_dataless_source(tmp_path, monkeypatch):
+    """Negative safety test: dry-run file projection must never hydrate iCloud placeholders via ensure_local."""
+    import mpcontainers.projection as proj_mod
+    from mpcore.fs import PassiveStat
+    from mpcontainers.specs import FileProjection
+
+    src = tmp_path / "source.yml"
+    src.write_text("key: value\n", encoding="utf-8")
+    data_root = tmp_path / "data"
+
+    def forbidden_ensure_local(path, *args, **kwargs):
+        raise AssertionError(f"dry_run project_file must never call ensure_local({path})")
+
+    monkeypatch.setattr(proj_mod, "ensure_local", forbidden_ensure_local)
+
+    # 1. Normal on-disk file in dry-run must not call ensure_local and reports planned write without writing.
+    outcome = proj_mod.project_file(
+        FileProjection(source=str(src), target_rel="projected/settings.yml"),
+        data_root,
+        dry_run=True,
+    )
+    assert outcome == "written"
+    assert not (data_root / "projected" / "settings.yml").exists()
+
+    # 2. Dataless iCloud placeholder in dry-run must not call ensure_local or open/read the placeholder.
+    monkeypatch.setattr(
+        proj_mod,
+        "stat_passive",
+        lambda path: PassiveStat(status="dataless", size=12, mtime_ns=0, ino=1, is_dir=False, flags=0x40000000),
+    )
+    dataless_outcome = proj_mod.project_file(
+        FileProjection(source=str(src), target_rel="projected/dataless.yml"),
+        data_root,
+        dry_run=True,
+    )
+    assert dataless_outcome == "written"
+    assert not (data_root / "projected" / "dataless.yml").exists()
+
+
+def test_list_inventory_read_path_never_selects_or_reads_credentials(tmp_path, monkeypatch):
+    """Negative safety test: list_inventory must never invoke DockerConfigChooser.select() or keychain helpers."""
+    from mpcontainers.phases import list_inventory
+    import mpcontainers.phases as phases_mod
+
+    compose_dir = tmp_path / "compose"
+    compose_dir.mkdir()
+    for name in ("bifrost", "gateway", "search-rag", "aistudio2api", "graphiti"):
+        (compose_dir / f"{name}.compose.yaml").write_text("services: {}\n")
+
+    profile = {
+        "state_dir": str(tmp_path / "state"),
+        "cache_dir": str(tmp_path / "cache"),
+        "enabled_modules": ["containers"],
+        "containers": {
+            "compose_dir": str(compose_dir),
+            "orbstack_app": str(tmp_path / "OrbStack.app"),
+            "stacks": GATEWAY,
+        },
+    }
+    fake = FakeDocker(responder(tmp_path / "state" / "containers"))
+    monkeypatch.setattr(phases_mod.shutil, "which", lambda name, path=None: "/usr/bin/docker")
+    monkeypatch.setattr(
+        DockerConfigChooser,
+        "select",
+        lambda self: (_ for _ in ()).throw(AssertionError("inventory read path must never select Docker credentials")),
+    )
+    monkeypatch.setattr(
+        DockerConfigChooser,
+        "keychain_usable",
+        lambda self: (_ for _ in ()).throw(AssertionError("inventory read path must never probe keychain")),
+    )
+
+    inv = list_inventory(profile, ports=Ports(run=fake, environ={"PATH": "/usr/bin:/bin"}), home=tmp_path / "home")
+    assert inv["selection"]["docker/stack"] == ["gateway"]
+    assert inv["pending_deletion"]["docker"] == ["retired"]
+    assert not fake.matching(lambda argv: argv[0].startswith("docker-credential-"))

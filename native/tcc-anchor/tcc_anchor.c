@@ -155,24 +155,6 @@ static int supervise_child(pid_t pid, bool once) {
     return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
 }
 
-static int run_pre_commands(char **commands, int count, const sigset_t *controlled) {
-    for (int i = 0; i < count && !stopping; i++) {
-        char *shell[] = {"/bin/sh", "-c", commands[i], NULL};
-        pid_t pid = spawn_child(shell, controlled);
-        int status = pid < 0 ? 127 : supervise_child(pid, true);
-        if (status < 0) return -1;
-        if (status != 0) fprintf(stderr, "tcc-anchor: pre[%d] exited with status %d\n", i, status);
-        poll_pending_stop();
-    }
-    return 0;
-}
-
-static int usage(void) {
-    fprintf(stderr, "Usage: tcc-anchor [--once] [--pre shell-command]... -- command [args...]\n"
-                    "       tcc-anchor [--pre shell-command]...\n");
-    return 2;
-}
-
 int main(int argc, char **argv) {
     bool once = false;
     int npre = 0, command_at = -1;
@@ -186,13 +168,20 @@ int main(int argc, char **argv) {
             command_at = i + 1;
             break;
         } else {
-            return usage();
+            goto usage;
         }
     }
-    if (once && command_at < 0) return usage();
+    if (once && command_at < 0) goto usage;
     sigset_t controlled;
     if (set_up_signals(&controlled) == -1) { perror("tcc-anchor: signal setup"); return 1; }
-    if (run_pre_commands(pre, npre, &controlled) == -1) return 1;
+    for (int i = 0; i < npre && !stopping; i++) {
+        char *shell[] = {"/bin/sh", "-c", pre[i], NULL};
+        pid_t pid = spawn_child(shell, &controlled);
+        int status = pid < 0 ? 127 : supervise_child(pid, true);
+        if (status < 0) return 1;
+        if (status != 0) fprintf(stderr, "tcc-anchor: pre[%d] exited with status %d\n", i, status);
+        poll_pending_stop();
+    }
     if (command_at < 0) {
         while (!stopping) if (wait_signal(NULL) == -1) return 1;
         return 0;
@@ -227,4 +216,9 @@ int main(int argc, char **argv) {
         backoff = restarting ? 1 : (backoff >= MAX_BACKOFF / 2 ? MAX_BACKOFF : backoff * 2);
     }
     return 0;
+
+usage:
+    fprintf(stderr, "Usage: tcc-anchor [--once] [--pre shell-command]... -- command [args...]\n"
+                    "       tcc-anchor [--pre shell-command]...\n");
+    return 2;
 }

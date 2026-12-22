@@ -7,6 +7,8 @@ import hashlib
 import json
 from typing import Any
 
+from mpcore.structured import EnvelopeBlockRef, walk_envelope_blocks
+
 
 class Invalid(ValueError):
     """A request, verdict or configuration the offload pipeline refuses (bounded reason code)."""
@@ -67,141 +69,86 @@ KNOWN_BLOCKS = SUPPORTED_BLOCKS | {
     "container_upload", "tool_reference", *TOOL_UPDATES}
 
 
-def _check_blocks(content: Any, where: str | None = None) -> None:
-    for block in blocks(content):
-        kind = block.get("type")
-        if kind not in SUPPORTED_BLOCKS:
-            raise Invalid("unsupported_content_type")
-        if kind == "tool_result":
-            _check_blocks(block.get("content", ""), "tool_result")
-        if kind == "text" and not isinstance(block.get("text"), str):
-            raise Invalid("invalid_text")
-        if kind in MEDIA and not isinstance(block.get("source"), dict):
-            raise Invalid("invalid_" + kind)
-        if kind == "tool_reference" and (where not in (None, "tool_result")
-                                         or not isinstance(block.get("tool_name"), str)
-                                         or not block["tool_name"].strip()):
-            raise Invalid("invalid_tool_reference")
-        if kind == "tool_addition":
-            tool = block.get("tool")
-            defn = tool.get("definition") if isinstance(tool, dict) else None
-            if (where not in (None, "system", "user") or not isinstance(tool, dict)
-                    or tool.get("type") not in (None, "tool_definition") or not isinstance(defn, dict)
-                    or not isinstance(defn.get("name"), str) or not defn["name"].strip()):
-                raise Invalid("invalid_tool_addition")
-        if kind == "tool_removal":
-            tool = block.get("tool")
-            removed = (tool.get("name") or tool.get("tool_name")) if isinstance(tool, dict) else None
-            if where not in (None, "system", "user") or not isinstance(removed, str) or not removed.strip():
-                raise Invalid("invalid_tool_removal")
-
-
-def _map_media(body: Any, change: Any) -> tuple[Any, dict[str, int]]:
-    """Deep copy of ``body`` with ``change(block, pointer)`` applied to every image/document block in
-    system, message content and tool-result content; returns ``(copy, {"image": n, "document": m})``."""
-    out = copy.deepcopy(body)
-    count = {kind: 0 for kind in MEDIA}
-
-    def walk(content: Any, at: str) -> None:
-        if not isinstance(content, list):
-            return
-        for index, block in enumerate(content):
-            if not isinstance(block, dict):
-                continue
-            here = "%s/%d" % (at, index)
-            if block.get("type") in MEDIA:
-                count[block["type"]] += 1
-                content[index] = change(block, here)
-            elif block.get("type") == "tool_result":
-                walk(block.get("content"), here + "/content")
-
-    if isinstance(out, dict):
-        walk(out.get("system"), "/system")
-        for number, message in enumerate(out.get("messages") or []):
-            if isinstance(message, dict):
-                walk(message.get("content"), "/messages/%d/content" % number)
-    return out, count
+def _validate_block(ref: EnvelopeBlockRef) -> None:
+    block, kind = ref.block, ref.kind
+    if not isinstance(block, dict):
+        return
+    if kind not in SUPPORTED_BLOCKS:
+        raise Invalid("unsupported_content_type")
+    if kind == "text" and not isinstance(block.get("text"), str):
+        raise Invalid("invalid_text")
+    if kind in MEDIA and not isinstance(block.get("source"), dict):
+        raise Invalid("invalid_" + kind)
+    where = "tool_result" if (ref.path[0] == "messages" and len(ref.path) > 4) else ref.role
+    if kind == "tool_reference" and (where != "tool_result" or not isinstance(block.get("tool_name"), str)
+                                     or not block["tool_name"].strip()):
+        raise Invalid("invalid_tool_reference")
+    if kind == "tool_addition":
+        tool = block.get("tool")
+        defn = tool.get("definition") if isinstance(tool, dict) else None
+        if (where not in ("system", "user") or not isinstance(tool, dict)
+                or tool.get("type") not in (None, "tool_definition") or not isinstance(defn, dict)
+                or not isinstance(defn.get("name"), str) or not defn["name"].strip()):
+            raise Invalid("invalid_tool_addition")
+    if kind == "tool_removal":
+        tool = block.get("tool")
+        removed = (tool.get("name") or tool.get("tool_name")) if isinstance(tool, dict) else None
+        if where not in ("system", "user") or not isinstance(removed, str) or not removed.strip():
+            raise Invalid("invalid_tool_removal")
 
 
 def hide_media_data(body: Any) -> tuple[Any, dict[str, int], dict[str, dict[str, Any]]]:
-    """The classifier's copy: each image/document stays at its index without data and names its pointer.
-
-    Returns ``(copy, counts, originals)`` where ``originals`` maps pointer to the original block.
-    Pointers into ``/messages/N/...`` still resolve against the original request.
-    """
+    """The classifier's copy: each image/document stays at its index without data and names its pointer."""
+    out = copy.deepcopy(body)
+    counts = {kind: 0 for kind in MEDIA}
     originals: dict[str, dict[str, Any]] = {}
-
-    def omit(block: dict[str, Any], pointer: str) -> dict[str, Any]:
-        originals[pointer] = block
-        source = block.get("source") if isinstance(block.get("source"), dict) else {}
-        data = source.get("data")
-        media = source.get("media_type")
-        return {"type": block["type"], "source": {
-            "type": "omitted", "media_type": media if isinstance(media, str) else None,
-            "approx_bytes": len(data) * 3 // 4 if isinstance(data, str) else None},
-            "attachment": pointer}
-    copied, counts = _map_media(body, omit)
-    return copied, counts, originals
+    if isinstance(out, dict):
+        for ref in walk_envelope_blocks(out, dialect="anthropic", strict=False):
+            if ref.kind not in MEDIA or not isinstance(ref.block, dict):
+                continue
+            ptr = "/" + "/".join(str(p) for p in ref.path)
+            counts[ref.kind] += 1
+            originals[ptr] = ref.block
+            src = ref.block.get("source") if isinstance(ref.block.get("source"), dict) else {}
+            data, media = src.get("data"), src.get("media_type")
+            target: Any = out
+            for key in ref.path[:-1]:
+                target = target[key]
+            target[ref.path[-1]] = {"type": ref.kind, "attachment": ptr, "source": {
+                "type": "omitted", "media_type": media if isinstance(media, str) else None,
+                "approx_bytes": len(data) * 3 // 4 if isinstance(data, str) else None}}
+    return out, counts, originals
 
 
 def attachments(trimmed: Any, originals: dict[str, dict[str, Any]]) -> list[tuple[str, dict[str, Any]]]:
     """Originals still visible in ``trimmed`` in reading order; an elided message takes its media with it."""
-    found: list[tuple[str, dict[str, Any]]] = []
-
-    def keep(block: dict[str, Any], pointer: str) -> dict[str, Any]:
-        if block.get("attachment") == pointer and pointer in originals:
-            found.append((pointer, originals[pointer]))
-        return block
-    _map_media(trimmed, keep)
-    return found
+    if not isinstance(trimmed, dict):
+        return []
+    return [(ptr, originals[ptr]) for ref in walk_envelope_blocks(trimmed, dialect="anthropic", strict=False)
+            if ref.kind in MEDIA and isinstance(ref.block, dict)
+            and ref.block.get("attachment") == (ptr := "/" + "/".join(str(p) for p in ref.path)) and ptr in originals]
 
 
 def has_converter_dropped_media(body: Any) -> bool:
-    """Whether the body carries blocks a translating converter drops unless it serializes them in place:
-    an image, document or tool_reference inside a tool result, or a document anywhere."""
-    def walk(content: Any, inside: bool) -> bool:
-        if not isinstance(content, list):
-            return False
-        for block in content:
-            if not isinstance(block, dict):
-                continue
-            if block.get("type") == "document" or (block.get("type") in ("image", "tool_reference") and inside):
-                return True
-            if block.get("type") == "tool_result" and walk(block.get("content"), True):
-                return True
-        return False
-    return isinstance(body, dict) and (walk(body.get("system"), False) or any(
-        isinstance(m, dict) and walk(m.get("content"), False) for m in body.get("messages") or []))
+    """Whether the body carries blocks a translating converter drops unless it serializes them in place."""
+    return isinstance(body, dict) and any(
+        isinstance(ref.block, dict)
+        and (ref.kind == "document" or (ref.kind in ("image", "tool_reference") and ref.path[0] == "messages" and len(ref.path) > 4))
+        for ref in walk_envelope_blocks(body, dialect="anthropic", strict=False))
 
 
 def unsupported_blocks(body: Any) -> dict[str, int]:
-    """``{"<type>@<where>": count}`` for every block ``_check_blocks`` would refuse (never raises).
-
-    Types outside ``KNOWN_BLOCKS`` are reported as ``other`` so the journal never carries a
-    client-written string; ``where`` is system / user / assistant / tool_result / other.
-    """
+    """``{"<type>@<where>": count}`` for every block ``validate_request`` would refuse (never raises)."""
     counts: dict[str, int] = {}
-
-    def walk(content: Any, where: str) -> None:
-        try:
-            found = blocks(content)
-        except Invalid:
-            return
-        for block in found:
-            kind = block.get("type")
-            if kind == "tool_result":
-                walk(block.get("content", ""), "tool_result")
-            elif kind not in SUPPORTED_BLOCKS:
-                name = kind if isinstance(kind, str) and kind in KNOWN_BLOCKS else "other"
-                key = name + "@" + where
-                counts[key] = counts.get(key, 0) + 1
-
-    if isinstance(body, dict):
-        walk(body.get("system") or "", "system")
-        for message in body.get("messages") or []:
-            if isinstance(message, dict):
-                role = message.get("role")
-                walk(message.get("content"), role if role in {"user", "assistant", "system"} else "other")
+    if not isinstance(body, dict):
+        return counts
+    for ref in walk_envelope_blocks(body, dialect="anthropic", strict=False):
+        if not isinstance(ref.block, dict) or ref.kind in SUPPORTED_BLOCKS:
+            continue
+        where = "tool_result" if (ref.path[0] == "messages" and len(ref.path) > 4) else (
+            ref.role if ref.role in {"user", "assistant", "system"} else "other")
+        key = (ref.kind if ref.kind in KNOWN_BLOCKS else "other") + "@" + where
+        counts[key] = counts.get(key, 0) + 1
     return counts
 
 
@@ -213,7 +160,6 @@ def validate_request(body: Any) -> None:
         raise Invalid("invalid_output_budget")
     if not body.get("system"):
         raise Invalid("missing_system")
-    _check_blocks(body["system"], "system")
     tools = body.get("tools")
     if not isinstance(tools, list) or not tools:
         raise Invalid("missing_original_tools")
@@ -239,24 +185,35 @@ def validate_request(body: Any) -> None:
         raise Invalid("missing_messages")
     pending: set[str] = set()
     seen: set[str] = set()
-    for message in messages:
-        if not isinstance(message, dict) or message.get("role") not in {"user", "assistant", "system"}:
-            raise Invalid("invalid_message")
-        _check_blocks(message.get("content"), message["role"])
-        for block in blocks(message["content"]):
-            if block["type"] == "tool_use":
-                tid, tname = block.get("id"), block.get("name")
-                if (message["role"] != "assistant" or not isinstance(tid, str) or not tid
-                        or tid in seen or not isinstance(tname, str) or not tname.strip()
-                        or not isinstance(block.get("input"), dict)):
-                    raise Invalid("invalid_tool_call")
-                seen.add(tid)
-                pending.add(tid)
-            elif block["type"] == "tool_result":
-                tid = block.get("tool_use_id")
-                if message["role"] != "user" or tid not in pending:
-                    raise Invalid("orphan_tool_result")
-                pending.remove(tid)
+    try:
+        for ref in walk_envelope_blocks(body, dialect="anthropic", strict=True):
+            if isinstance(ref.block, dict):
+                _validate_block(ref)
+                if len(ref.path) == 4 and ref.path[0] == "messages":
+                    if ref.kind == "tool_use":
+                        tid, tname = ref.block.get("id"), ref.block.get("name")
+                        if (ref.role != "assistant" or not isinstance(tid, str) or not tid
+                                or tid in seen or not isinstance(tname, str) or not tname.strip()
+                                or not isinstance(ref.block.get("input"), dict)):
+                            raise Invalid("invalid_tool_call")
+                        seen.add(tid)
+                        pending.add(tid)
+                    elif ref.kind == "tool_result":
+                        tid = ref.block.get("tool_use_id")
+                        if ref.role != "user" or tid not in pending:
+                            raise Invalid("orphan_tool_result")
+                        pending.remove(tid)
+    except ValueError as exc:
+        if isinstance(exc, Invalid):
+            raise
+        msg = str(exc)
+        if msg.endswith("/type"):
+            raise Invalid("unsupported_content_type") from exc
+        if msg.endswith("/text"):
+            raise Invalid("invalid_text") from exc
+        if msg.endswith("/role") or (msg.startswith("Malformed envelope at /messages/") and msg.count("/") == 2):
+            raise Invalid("invalid_message") from exc
+        raise Invalid("invalid_content") from exc
     if pending:
         raise Invalid("unresolved_tool_call")
 

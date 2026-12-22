@@ -152,7 +152,6 @@ public final class VoiceWebSocketClient {
         shouldStayConnected = false
         reconnectAttempt = 0
         cancelReconnect()
-        stopPing()
         closeTransport(code: Self.normalClosure, reason: "client_disconnect")
         connectionState = .disconnected
         connectedSince = nil
@@ -198,7 +197,6 @@ public final class VoiceWebSocketClient {
 
     private func openSocket() {
         guard let endpoint else { return }
-        stopPing()
         closeTransport(code: Self.goingAway, reason: "reconnect")
         connectionToken &+= 1
         let token = connectionToken
@@ -239,7 +237,6 @@ public final class VoiceWebSocketClient {
         case let .closed(code, reason):
             if code == 4401 || code == 4403 {
                 shouldStayConnected = false
-                stopPing()
                 closeTransport(code: Self.normalClosure, reason: "auth_or_origin_denied")
                 let hint = code == 4403
                     ? VoiceL10n.string("The server rejected the Origin (4403); check that the address and port match")
@@ -263,7 +260,6 @@ public final class VoiceWebSocketClient {
 
     private func handleFailure(token: UInt64, reason: String) {
         guard token == connectionToken, transport != nil else { return }
-        stopPing()
         closeTransport(code: Self.abnormalClosure, reason: "error")
         connectedSince = nil
         onDisconnected?(reason)
@@ -289,7 +285,7 @@ public final class VoiceWebSocketClient {
     }
 
     private func startPing(token: UInt64) {
-        stopPing()
+        pingTask?.cancel()
         pingTask = scheduleOnMainActor(every: Self.pingInterval, sleep: sleep) { [weak self] in
             guard let self, self.connectionToken == token, let transport = self.transport else { return false }
             self.send(.ping)
@@ -304,17 +300,14 @@ public final class VoiceWebSocketClient {
         }
     }
 
-    private func stopPing() {
-        pingTask?.cancel()
-        pingTask = nil
-    }
-
     private func cancelReconnect() {
         reconnectTask?.cancel()
         reconnectTask = nil
     }
 
     private func closeTransport(code: Int, reason: String) {
+        pingTask?.cancel()
+        pingTask = nil
         eventTask?.cancel()
         eventTask = nil
         transport?.close(code: code, reason: reason)
@@ -405,13 +398,12 @@ public final class URLSessionVoiceSocket: NSObject, VoiceSocketTransport, URLSes
         task.receive { [weak self] result in
             guard let self else { return }
             switch result {
-            case let .success(.string(text)):
-                self.yield(.frame(.text(text)))
-                self.receiveNext(task)
-            case let .success(.data(data)):
-                self.yield(.frame(.binary(data)))
-                self.receiveNext(task)
-            case .success:
+            case let .success(message):
+                switch message {
+                case let .string(text): self.yield(.frame(.text(text)))
+                case let .data(data): self.yield(.frame(.binary(data)))
+                @unknown default: break
+                }
                 self.receiveNext(task)
             case let .failure(error):
                 // A receive that fails after a peer close reports the close code, not a generic error.

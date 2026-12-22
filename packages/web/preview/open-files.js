@@ -74,8 +74,12 @@ function mergeDisk(previous, probe) {
   return next;
 }
 
+function sameDisk(a, b) {
+  return Boolean(a && b) && a.status === b.status && (a.ver || '') === (b.ver || '') && (a.meta || '') === (b.meta || '');
+}
+
 export function createOpenFilesController({
-  api, onStateChange, onSelect, onOpenEffect, onCloseEffect, newOpId = defaultOpId,
+  api, onStateChange, newOpId = defaultOpId,
 } = {}) {
   let rev = -1;
   let lastActiveId = null;
@@ -90,10 +94,10 @@ export function createOpenFilesController({
   const remoteClosed = new Set();
   const closing = new Set();
   const menu = createStripMenuController({
-    onStateChange: (state) => onStateChange?.(snapshot(state)), onSelect, onOpenEffect, onCloseEffect,
+    onStateChange: (state) => onStateChange?.(snapshot(state)),
   });
-  const { openMenu, closeMenu, toggleMenu, moveFocus, selectFocused, getTriggerState } = menu;
-  const menuActions = Object.freeze({ openMenu, closeMenu, toggleMenu, moveFocus, selectFocused, getTriggerState });
+  const { openMenu, closeMenu, toggleMenu, getTriggerState } = menu;
+  const menuActions = Object.freeze({ openMenu, closeMenu, toggleMenu, getTriggerState });
 
   function isStale(id) {
     const d = disk.get(id);
@@ -231,9 +235,10 @@ export function createOpenFilesController({
 
   async function pollUpdates(statBatchFn, loadingId) {
     const currentRev = rev;
-    const probe = [];
-    if (current?.id) probe.push(current);
-    for (const item of items) if (!probe.some(({ id }) => id === item.id)) probe.push(item);
+    const probeById = new Map();
+    if (current?.id) probeById.set(current.id, current);
+    for (const item of items) if (!probeById.has(item.id)) probeById.set(item.id, item);
+    const probe = [...probeById.values()];
     const baselines = new Map(probe.map(({ id }) => [id, loaded.get(id)]));
     const result = await collectPreviewStats(probe.map(({ id, rel, abs }) => ({ id, rel, abs: abs === true })), statBatchFn);
     if (currentRev !== rev) return { ok: false, reason: 'superseded' };
@@ -244,12 +249,18 @@ export function createOpenFilesController({
     for (const [id, state] of Object.entries(result.states)) {
       if (!state || typeof state.status !== 'string' || state.status === 'unknown' || baselines.get(id) !== loaded.get(id)) continue;
       if (!openIds.has(id) && current?.id !== id) continue;
-      if (openIds.has(id) && id !== loading && !loaded.has(id) && (state.status === 'ok' || state.status === 'dataless')) {
+      const hadBaseline = loaded.has(id);
+      if (openIds.has(id) && id !== loading && !hadBaseline && (state.status === 'ok' || state.status === 'dataless')) {
         const { ver, meta } = state;
         loaded.set(id, { ver: typeof ver === 'string' ? ver : '', meta: typeof meta === 'string' ? meta : '' });
+        changed = true;
       }
-      disk.set(id, mergeDisk(disk.get(id), state));
-      changed = true;
+      const prev = disk.get(id);
+      const next = mergeDisk(prev, state);
+      if (!sameDisk(prev, next)) {
+        disk.set(id, next);
+        changed = true;
+      }
     }
     if (changed) publish();
     return result;

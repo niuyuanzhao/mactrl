@@ -8,15 +8,12 @@ import io
 import json
 from pathlib import Path
 import re
-import sqlite3
 import threading
 from typing import Any
 
 import numpy as np
 import pytest
 
-from mpknowledge.migrate import import_vault, main
-from mpknowledge.rag import embed_tag, sha256_text
 from mpknowledge.services import KnowledgeServices
 from mpknowledge.settings import KnowledgeSettings
 
@@ -193,83 +190,6 @@ def test_notes_links_cross_links_memory_and_graphiti_episodes(tmp_path: Path) ->
     finally:
         services.close()
         fake.close()
-
-
-def test_vault_import_indexes_in_place_and_reuses_legacy_vectors(tmp_path: Path) -> None:
-    vault = _vault(tmp_path / "vault")
-    text = "Compactness\n# Heine-Borel\nA subset of R^n is compact iff closed and bounded. See [[Math/Continuity|continuity]]."
-    tag = embed_tag("fake-embed", _DIM)
-    snapshots = vault / ".kb-sync" / "vec-snapshots"
-    snapshots.mkdir(parents=True)
-    buf = io.BytesIO()
-    np.savez_compressed(buf, hashes=np.array([sha256_text(text)]), vectors=np.array([_vector(text)], dtype=np.float16))
-    (snapshots / f"{tag}.npz").write_bytes(buf.getvalue())
-    legacy = tmp_path / "kb_index.sqlite"
-    conn = sqlite3.connect(legacy)
-    conn.execute("CREATE TABLE embeddings (chunk_hash TEXT, embed_tag TEXT, dim INTEGER, vec BLOB)")
-    conn.execute("INSERT INTO embeddings VALUES ('h1', ?, ?, ?)", (tag, _DIM, np.ones(_DIM, np.float32).tobytes()))
-    conn.execute("INSERT INTO embeddings VALUES ('bad', ?, ?, ?)", (tag, _DIM, b"short"))
-    conn.commit()
-    conn.close()
-    counts = import_vault(vault, tmp_path / "state", legacy_index=legacy)
-    assert counts["changed"] == 4 and counts["memory_events"] == 1
-    assert counts["snapshot_vectors"] == 1 and counts["legacy_vectors"] == 1
-    assert counts["legacy_exclusions"] == 0
-    assert main(["--vault-dir", str(vault), "--state-dir", str(tmp_path / "state2")]) == 0
-    with pytest.raises(FileNotFoundError):
-        import_vault(tmp_path / "missing", tmp_path / "state3")
-
-
-def test_s18_vault_import_migrates_rag_source_exclusions_and_matches_legacy_memory_chunk_hashes(tmp_path: Path) -> None:
-    """S-18: import_vault migrates rag_source_exclusions and preserves memory ev['sha256'] for 100% vector join hits."""
-    vault = _vault(tmp_path / "vault")
-    # Write a legacy memory event carrying sha256 = sha256(f"{kind}|{title}|{content}").
-    mem_sha = sha256_text("style_preference|Proof style|Prefers compact proofs with every step shown.")
-    mem_file = vault / ".kb-sync" / "memory" / "events-2026-11.jsonl"
-    mem_file.write_text(
-        json.dumps({
-            "id": "m-1", "kind": "style_preference", "title": "Proof style", "domain": "math",
-            "content": "Prefers compact proofs with every step shown.", "quarantined": False, "sha256": mem_sha,
-        }) + "\n",
-        encoding="utf-8",
-    )
-    tag = embed_tag("fake-embed", _DIM)
-    legacy = tmp_path / "kb_index.sqlite"
-    conn = sqlite3.connect(legacy)
-    conn.execute("CREATE TABLE embeddings (chunk_hash TEXT, embed_tag TEXT, dim INTEGER, vec BLOB)")
-    conn.execute("CREATE TABLE rag_source_exclusions (vault TEXT, doc_type TEXT, source_id TEXT)")
-    conn.execute("INSERT INTO embeddings VALUES (?, ?, ?, ?)", (mem_sha, tag, _DIM, np.ones(_DIM, np.float32).tobytes()))
-    conn.execute("INSERT INTO rag_source_exclusions VALUES ('v1', 'note', 'Math/Compactness.md')")
-    conn.execute("INSERT INTO rag_source_exclusions VALUES ('v1', 'memory', 'm-excl')")
-    conn.commit()
-    conn.close()
-
-    state = tmp_path / "state"
-    counts = import_vault(vault, state, legacy_index=legacy)
-    assert counts["legacy_vectors"] == 1
-    assert counts["legacy_exclusions"] == 2
-
-    # Verify 100% join hit between migrated memory chunk and imported legacy vector, and exclusions survive.
-    rag_db = sqlite3.connect(state / "knowledge-rag.sqlite3")
-    try:
-        joined = rag_db.execute(
-            "SELECT ch.source_id, ch.sha256 FROM chunks ch JOIN embeddings e ON e.chunk_hash = ch.sha256 "
-            "WHERE ch.doc_type = 'memory' AND e.embed_tag = ?",
-            (tag,),
-        ).fetchall()
-        assert joined == [("m-1", mem_sha)]
-        excls = set(rag_db.execute("SELECT doc_type, source_id FROM rag_source_exclusions").fetchall())
-        assert excls == {("note", "Math/Compactness.md"), ("memory", "m-excl")}
-    finally:
-        rag_db.close()
-
-    # Migrated exclusion actually hides the note from rag_search without passing exclude_ids.
-    services = KnowledgeServices.build(KnowledgeSettings(vault_dir=vault), state_dir=state, cache_dir=tmp_path / "cache")
-    try:
-        hits = services.rag_search("Heine-Borel compact", top_k=5, include_profile=False)["hits"]
-        assert "Math/Compactness.md" not in {h["source_id"] for h in hits}
-    finally:
-        services.close()
 
 
 def test_graphiti_transport_speaks_mcp_streamable_http_to_a_real_server(tmp_path: Path) -> None:

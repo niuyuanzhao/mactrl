@@ -18,6 +18,7 @@ from typing import Any
 
 from mpcore.paths import stable_python
 from mpcore.process import ProcessResult, run_argv
+from mpcore.tmux import TmuxTarget, probe_server_pid
 
 from .paths import assets_dir
 
@@ -193,15 +194,10 @@ def _probe_server_alive(
     runner: RunnerFn,
 ) -> tuple[bool | None, int | None, bool, ProcessResult]:
     """Probe whether a tmux server answers on ``socket_name`` (succeeds even with 0 sessions)."""
-    probe_argv = [tmux_bin, "-L", socket_name, "display-message", "-p", "#{pid}"]
-    result = runner(probe_argv)
-    if result.timed_out:
-        return None, None, True, result
-    if result.returncode == 0:
-        text = result.stdout.decode("utf-8", errors="replace").strip()
-        pid = int(text) if text.isdigit() and int(text) > 0 else None
-        return True, pid, False, result
-    return False, None, False, result
+    probe = probe_server_pid(TmuxTarget(socket=socket_name), runner=runner, tmux_bin=tmux_bin)
+    if probe.status == "timeout":
+        return None, None, True, probe.result
+    return (probe.status == "alive"), probe.pid, False, probe.result
 
 
 def _list_live_sessions(
@@ -465,8 +461,8 @@ def _clean_foreground_env() -> dict[str, str]:
     env = dict(os.environ)
     env.pop("TMUX", None)
     env.pop("TMUX_PANE", None)
-    # The claude-select launcher runs `$MP_PYTHON -m mpclaude` from tmux hooks, bindings,
-    # and the watcher for the lifetime of the server; record the interpreter version-agnostically.
+    # Record the managed Python interpreter version-agnostically for tmux hooks/bindings
+    # and the Go claude-select launcher for the lifetime of the server.
     stable_py = _recordable_python()
     if stable_py:
         env["MP_PYTHON"] = stable_py

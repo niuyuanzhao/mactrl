@@ -9,6 +9,7 @@ columns, and never blocks startup: an unreachable database degrades to
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import importlib
 import logging
@@ -16,7 +17,7 @@ import math
 import re
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import Any
 
 from mpcore.credentials import CredentialBroker, SecretRef
@@ -216,22 +217,72 @@ def postgres_connect_factory(
     return connect
 
 
-def _close_quietly(resource: Any) -> None:
-    close = getattr(resource, "close", None)
-    if callable(close):
+def _quiet(resource: Any, method: str) -> None:
+    fn = getattr(resource, method, None)
+    if callable(fn):
         try:
-            close()
+            fn()
         except Exception as exc:
-            _LOGGER.debug("Closing a database resource failed: %s", type(exc).__name__)
+            _LOGGER.debug("Database %s failed: %s", method, type(exc).__name__)
 
 
-def _rollback_quietly(conn: Any) -> None:
-    rollback = getattr(conn, "rollback", None)
-    if callable(rollback):
+@contextlib.contextmanager
+def pg_cursor(connect_fn: Callable[[], Any], *, commit: bool = True) -> Iterator[Any]:
+    """Open a fresh DB-API connection and cursor; commit on write success, else roll back and close both."""
+    conn = cursor = None
+    try:
+        conn = connect_fn()
+        cursor = conn.cursor()
+        yield cursor
+        if commit:
+            conn.commit()
+    except Exception:
+        if conn is not None and commit:
+            _quiet(conn, "rollback")
+        raise
+    finally:
+        if cursor is not None:
+            _quiet(cursor, "close")
+        if conn is not None:
+            if not commit:
+                _quiet(conn, "rollback")
+            _quiet(conn, "close")
+
+
+class PersistentPgConnection:
+    """Single reusable DB-API connection that commits on success and discards itself on any failure."""
+
+    def __init__(self, connect_fn: Callable[[], Any]) -> None:
+        self._connect_fn = connect_fn
+        self._conn: Any = None
+
+    @contextlib.contextmanager
+    def cursor(self, *, rollback_on_error: bool = False) -> Iterator[Any]:
+        """Yield a cursor on the persistent connection, committing on exit or discarding on error."""
+        conn = self._conn
+        if conn is None or getattr(conn, "closed", False):
+            conn = self._connect_fn()
+            self._conn = conn
+        cursor = None
         try:
-            rollback()
-        except Exception as exc:
-            _LOGGER.debug("Rolling back a database transaction failed: %s", type(exc).__name__)
+            cursor = conn.cursor()
+            yield cursor
+            conn.commit()
+        except Exception:
+            if rollback_on_error:
+                _quiet(conn, "rollback")
+            self._conn = None
+            _quiet(conn, "close")
+            raise
+        finally:
+            if cursor is not None:
+                _quiet(cursor, "close")
+
+    def close(self) -> None:
+        """Detach and close the persistent connection if open."""
+        conn, self._conn = self._conn, None
+        if conn is not None:
+            _quiet(conn, "close")
 
 
 def _iso(value: Any) -> str | None:
@@ -282,7 +333,7 @@ class PostgresPerfStore:
         self._clock = clock
         self._lock = threading.Lock()
         self._write_lock = threading.Lock()
-        self._write_conn: Any = None
+        self._write_conn = PersistentPgConnection(connect_fn)
         self._schema = "pending"
         self._schema_error: str | None = None
         self._invalid = 0
@@ -331,23 +382,13 @@ class PostgresPerfStore:
 
     def ensure_schema(self) -> None:
         """Idempotently create or extend the legacy schema under an advisory lock; raise on failure."""
-        conn = cursor = None
         try:
-            conn = self._connect_fn()
-            cursor = conn.cursor()
-            self._migrate(cursor)
-            conn.commit()
+            with pg_cursor(self._connect_fn, commit=True) as cursor:
+                self._migrate(cursor)
         except Exception as exc:
-            if conn is not None:
-                _rollback_quietly(conn)
             with self._lock:
                 self._schema, self._schema_error = "unavailable", type(exc).__name__
             raise
-        finally:
-            if cursor is not None:
-                _close_quietly(cursor)
-            if conn is not None:
-                _close_quietly(conn)
         with self._lock:
             self._schema, self._schema_error = "ready", None
 
@@ -386,27 +427,12 @@ class PostgresPerfStore:
                + " ON CONFLICT (kind, id) DO NOTHING RETURNING at")
         params = tuple(row.get(name) for row in rows for name in COLUMNS)
         with self._write_lock:
-            conn = self._write_conn
-            if conn is None or getattr(conn, "closed", False):
-                conn = self._connect_fn()
-                self._write_conn = conn
-            cursor = None
-            try:
-                cursor = conn.cursor()
+            with self._write_conn.cursor(rollback_on_error=True) as cursor:
                 cursor.execute(sql, params)
                 inserted = [value for (value,) in cursor.fetchall()]
                 if inserted:
                     first = min(inserted)
                     cursor.execute(_STATE_UPSERT, (first, first))
-                conn.commit()
-            except Exception:
-                _rollback_quietly(conn)
-                self._write_conn = None
-                _close_quietly(conn)
-                raise
-            finally:
-                if cursor is not None:
-                    _close_quietly(cursor)
         with self._lock:
             self._written += len(inserted)
         return len(inserted)
@@ -414,9 +440,7 @@ class PostgresPerfStore:
     def close(self) -> None:
         """Close the persistent writer connection, if open."""
         with self._write_lock:
-            conn, self._write_conn = self._write_conn, None
-        if conn is not None:
-            _close_quietly(conn)
+            self._write_conn.close()
 
     def query(
         self, window: str = "1h", kind: str = "request", filters: Mapping[str, str] | None = None,
@@ -464,10 +488,7 @@ class PostgresPerfStore:
     def _query(self, envelope: dict[str, Any], where: str, params: tuple[Any, ...], seconds: int,
                limit: int) -> dict[str, Any]:
         attempts = "COALESCE(SUM(attempts), 0)" if envelope["kind"] == "request" else "COUNT(*)"
-        conn = self._connect_fn()
-        cursor = None
-        try:
-            cursor = conn.cursor()
+        with pg_cursor(self._connect_fn, commit=False) as cursor:
             cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             cursor.execute(f"SELECT recording_since FROM {_STATE} WHERE singleton")
             start = cursor.fetchone()
@@ -487,11 +508,6 @@ class PostgresPerfStore:
                 (*params, limit),
             )
             rows = cursor.fetchall()
-        finally:
-            if cursor is not None:
-                _close_quietly(cursor)
-            _rollback_quietly(conn)
-            _close_quietly(conn)
         offset = 1 + len(GROUP_FIELDS)
         return {
             **envelope, "available": True, "recording_since": _iso(start[0]) if start else None,
@@ -510,24 +526,13 @@ class PostgresPerfStore:
         if type(limit) is not int or limit <= 0:
             raise ValueError("batch_limit must be a positive integer.")
         cutoff = dt.datetime.fromtimestamp(now, tz=dt.timezone.utc) - dt.timedelta(days=self._retention_days)
-        conn = self._connect_fn()
-        cursor = None
-        try:
-            cursor = conn.cursor()
+        with pg_cursor(self._connect_fn, commit=True) as cursor:
             cursor.execute(_PRUNE_AGE, (cutoff, limit))
             deleted = max(cursor.rowcount, 0) if type(cursor.rowcount) is int else 0
             if self._max_rows is not None and deleted < limit:
                 cursor.execute(_PRUNE_OVERFLOW, (self._max_rows, limit - deleted))
                 deleted += max(cursor.rowcount, 0) if type(cursor.rowcount) is int else 0
-            conn.commit()
             return deleted
-        except Exception:
-            _rollback_quietly(conn)
-            raise
-        finally:
-            if cursor is not None:
-                _close_quietly(cursor)
-            _close_quietly(conn)
 
 
 class PerfMaintenance:

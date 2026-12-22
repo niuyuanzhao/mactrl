@@ -9,43 +9,28 @@ from __future__ import annotations
 
 from typing import Any
 
-from mpcore.plugin_manifest import build_wrapper_manifest
+from mpcore.plugin_manifest import load_packaged_plugin_yaml, project_wrapper_manifest
+
+_WRAPPER_EXTRAS: dict[str, Any] = {
+    "name": "searchrag",
+    "description": "SearXNG-protocol bridge: grounded search, RAG chunking/embeddings, and listwise rerank.",
+    "cli_commands": {
+        "searchrag": {
+            "usage": "searxng-rag [--wrapper-manifest] [--host HOST] [--port PORT]",
+        },
+    },
+    "requires": {"python": ["searxng-rag>=0.1.0"]},
+    "endpoints": [
+        "/search",
+        "/healthz",
+        "/search/status",
+        "/v1/embeddings",
+        "/v1/rerank",
+        "/v1/models",
+    ],
+}
 
 
 def wrapper_manifest() -> dict[str, Any]:
-    """Return ``mpsearchrag``'s declarative standalone wrapper manifest (schema_version: 1)."""
-    return build_wrapper_manifest(
-        name="searchrag",
-        package="mpsearchrag",
-        description="SearXNG-protocol bridge: grounded search, RAG chunking/embeddings, and listwise rerank.",
-        binary="searxng-rag",
-        module="mpsearchrag",
-        cli_commands=(
-            {
-                "name": "searchrag",
-                "entrypoint": "mpsearchrag.__main__:main",
-                "usage": "searxng-rag [--wrapper-manifest] [--host HOST] [--port PORT]",
-            },
-        ),
-        wrapper_commands={
-            "searchrag": {
-                "argv": ["searxng-rag"],
-                "when_installed": "searxng-rag",
-                "description": "SearXNG RAG and rerank bridge",
-            },
-        },
-        requires={
-            "brew_casks": ["orbstack"],
-            "python": ["searxng-rag>=0.1.0"],
-        },
-        extra={
-            "endpoints": [
-                "/search",
-                "/healthz",
-                "/search/status",
-                "/v1/embeddings",
-                "/v1/rerank",
-                "/v1/models",
-            ],
-        },
-    )
+    """Return ``mpsearchrag``'s declarative standalone wrapper manifest projected from v2 YAML."""
+    return project_wrapper_manifest(load_packaged_plugin_yaml("mpsearchrag"), extras=_WRAPPER_EXTRAS)

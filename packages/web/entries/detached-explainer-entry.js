@@ -4,81 +4,16 @@
 // loading xterm.js.
 import { createApiClient } from '../shared/api.js';
 import { createMarkdownDom } from '../shared/md-dom.js';
-import { attachHorizontalBarWheel, attachQuickTooltips } from '../shared/pointer-ui.js';
-import { createSvgIcon, loadClassicScript, resolveStaticAssetUrl } from '../shared/render.js';
+import { loadClassicScript, resolveStaticAssetUrl } from '../shared/render.js';
 import {
-  attachVisualViewportVars, createCleanupBag, createExplainRequestDeduper, createShellBanners, createUpdateChecker,
-  sendExitReport, showUpdateBar, startExitReporter,
+  EX_DOCK_PATHS, attachVisualViewportVars, autoBootSurface, bindCommandButtons, createCleanupBag,
+  createExplainRequestDeduper, createShellBanners, hasCapabilityBundle,
+  loadVendorAssets, resolveSurfaceCapabilities, resolveWsUrl, startSurfaceLifecycle,
 } from './app-lifecycle.js';
 import { mountExplainer } from '../views/explainer-view.js';
 import { createDetachedLease } from '../shared/window-lease.js';
 
-const DOC_VENDOR_STYLES = Object.freeze([
-  '/static/vendor/dist/katex.min.css',
-]);
-
-const DOC_VENDOR_SCRIPTS = Object.freeze([
-  ['/static/vendor/dist/markdown-it.min.js', 'markdownit'],
-  ['/static/vendor/dist/katex.min.js', 'katex'],
-  ['/static/vendor/dist/mathsplit.min.js', 'MathSplit'],
-]);
-
-const EX_DOCK_PATHS = Object.freeze(['M9.5 2H3.5A1.5 1.5 0 0 0 2 3.5v9A1.5 1.5 0 0 0 3.5 14H12a1.5 1.5 0 0 0 1.5-1.5V8M14 2L7.5 8.5M7.5 4.5v4h4']);
-
-function hasExplainerBundle(capabilities) {
-  if (!capabilities || typeof capabilities !== 'object') return false;
-  if (Array.isArray(capabilities.bundles)) {
-    for (const entry of capabilities.bundles) {
-      if (typeof entry === 'string' && entry.trim().toLowerCase() === 'explainer') return true;
-    }
-  }
-  if (capabilities.modules && typeof capabilities.modules === 'object' && !Array.isArray(capabilities.modules)) {
-    if (capabilities.modules.explainer === true) return true;
-  }
-  return false;
-}
-
-function defaultWsUrl(win, path) {
-  const loc = win?.location;
-  if (!loc?.host) return path;
-  const proto = loc.protocol === 'https:' ? 'wss:' : 'ws:';
-  return `${proto}//${loc.host}${path}`;
-}
-
-function injectDocStylesheets(doc, win) {
-  if (!doc?.head || typeof doc.createElement !== 'function' || typeof doc.head.appendChild !== 'function') return;
-  for (const rawHref of DOC_VENDOR_STYLES) {
-    const existing = typeof doc.querySelector === 'function'
-      ? doc.querySelector(`link[rel="stylesheet"][href="${rawHref}"], link[rel="stylesheet"][href^="${rawHref}?"]`)
-      : null;
-    if (existing) continue;
-    try {
-      const link = doc.createElement('link');
-      const resolved = resolveStaticAssetUrl(rawHref, win);
-      link.rel = 'stylesheet';
-      link.href = resolved;
-      link.setAttribute?.('rel', 'stylesheet');
-      link.setAttribute?.('href', resolved);
-      link.onerror = () => {};
-      doc.head.appendChild(link);
-    } catch {}
-  }
-}
-
-async function loadDocumentRenderers(win, doc) {
-  const isHttpBrowser = Boolean(
-    doc?.head
-    && typeof doc.createElement === 'function'
-    && typeof win?.location?.protocol === 'string'
-    && win.location.protocol.startsWith('http'),
-  );
-  if (!isHttpBrowser) return;
-  injectDocStylesheets(doc, win);
-  await Promise.allSettled(
-    DOC_VENDOR_SCRIPTS.map(([url, globalName]) => loadClassicScript(resolveStaticAssetUrl(url, win), { document: doc, globalName })),
-  );
-}
-
+/** Boot the standalone /?win=explain surface with its detached lease and document renderers. */
 export async function createDetachedExplainerShell({
   document: doc = globalThis.document ?? null,
   window: win = globalThis.window ?? null,
@@ -89,18 +24,12 @@ export async function createDetachedExplainerShell({
   loadRenderers = true,
 } = {}) {
   const bag = createCleanupBag();
-  const { listen, trackedRepeat } = bag;
+  const { listen } = bag;
   const freshBusExplainRequest = createExplainRequestDeduper();
   let explainer = null;
-  let explainerActivated = false;
 
-  function query(id) {
-    return doc && typeof doc.getElementById === 'function' ? doc.getElementById(id) : null;
-  }
-
-  function setClass(el, name, enabled) {
-    el?.classList?.toggle?.(name, Boolean(enabled));
-  }
+  const query = (id) => (doc && typeof doc.getElementById === 'function' ? doc.getElementById(id) : null);
+  const setClass = (el, name, enabled) => el?.classList?.toggle?.(name, Boolean(enabled));
 
   const banners = createShellBanners({
     document: doc,
@@ -110,19 +39,12 @@ export async function createDetachedExplainerShell({
   });
   const { showAuthExpired, showToast } = banners;
 
-  function syncVisible() {
+  function syncVisible({ suspend = false } = {}) {
     const exPanel = query('explainer-panel');
-    const visible = !lease.retired && Boolean(explainer);
-    if (exPanel) exPanel.hidden = !visible;
-    if (visible && explainer) {
-      if (!explainerActivated) {
-        explainerActivated = true;
-        void explainer.activate?.();
-      } else {
-        explainer.controller?.resume?.();
-        explainer.afterShow?.();
-      }
-    }
+    const shown = !suspend && !lease.retired && Boolean(explainer);
+    if (!shown) explainer?.setVisible?.(false, { suspend });
+    if (exPanel) exPanel.hidden = !shown;
+    if (shown) void explainer.setVisible(true);
   }
 
   const lease = createDetachedLease({
@@ -131,13 +53,8 @@ export async function createDetachedExplainerShell({
     kind: 'explain',
     listen,
     isDisposed: () => bag.disposed,
-    onOwned: () => syncVisible(),
-    onRetire: () => {
-      explainer?.beforeHide?.();
-      explainer?.controller?.suspend?.();
-      const exPanel = query('explainer-panel');
-      if (exPanel) exPanel.hidden = true;
-    },
+    onOwned: syncVisible,
+    onRetire: () => syncVisible({ suspend: true }),
     onAsk: (m, reply) => {
       if (!freshBusExplainRequest(m)) return;
       const accepted = explainer?.sendContext?.(m.ctx, { surface: m.ctx?.preview_ref ? 'preview' : 'box' }) === true;
@@ -158,30 +75,26 @@ export async function createDetachedExplainerShell({
   try {
     bag.add(api.subscribeAuthRequired?.(showAuthExpired));
 
-    // This window owns the panel from its first line: claiming before anything loads makes a reload
-    // a handover the opener never sees, instead of the panel docking back there while this page boots.
+    // Claim before awaiting capabilities/vendors so reloads never dock the panel back to the opener.
     bag.add(lease.start());
 
-    setClass(doc?.body, 'win', true);
-    setClass(doc?.body, 'win-explain', true);
-    setClass(doc?.body, 'ws-explainer-window', true);
-    setClass(doc?.body, 'ex-off', false);
+    for (const [cls, on] of [['win', true], ['win-explain', true], ['ws-explainer-window', true], ['ex-off', false]]) {
+      setClass(doc?.body, cls, on);
+    }
     bag.add(attachVisualViewportVars({ document: doc, window: win }));
 
-    let resolvedCapabilities = capabilities ?? (win?.__CAPABILITIES__ && typeof win.__CAPABILITIES__ === 'object' ? win.__CAPABILITIES__ : null);
-    if (!resolvedCapabilities) {
-      const capRes = await api.getJson('/api/capabilities', { cache: 'no-store' });
-      resolvedCapabilities = capRes.ok && capRes.data && typeof capRes.data === 'object' ? capRes.data : { bundles: [] };
-    }
-    if (bag.disposed) return { get disposed() { return bag.disposed; }, explainer: null, dispose };
-
-    if (loadRenderers && doc && typeof doc.createElement === 'function') {
-      await loadDocumentRenderers(win, doc);
-    }
+    const resolvedCapabilities = await resolveSurfaceCapabilities({ capabilities, window: win, api });
     if (bag.disposed) return { get disposed() { return bag.disposed; }, explainer: null, dispose };
 
     const mountEl = query('explainer-mount') ?? query('explainer-panel');
-    if (hasExplainerBundle(resolvedCapabilities) && doc && typeof doc.createElement === 'function' && mountEl && typeof mountEl.appendChild === 'function') {
+    if (hasCapabilityBundle(resolvedCapabilities, 'explainer')
+        && typeof doc?.createElement === 'function' && typeof mountEl?.appendChild === 'function') {
+      if (loadRenderers) {
+        await loadVendorAssets('explainer', {
+          document: doc, window: win, loadScript: loadClassicScript, resolveUrl: resolveStaticAssetUrl,
+        });
+        if (bag.disposed) return { get disposed() { return bag.disposed; }, explainer: null, dispose };
+      }
       const markdownIt = win?.markdownit ?? globalThis.markdownit ?? null;
       const markdownDom = typeof markdownIt === 'function'
         ? createMarkdownDom({ markdownIt, katex: win?.katex ?? globalThis.katex ?? null, document: doc })
@@ -190,59 +103,35 @@ export async function createDetachedExplainerShell({
         container: mountEl,
         api,
         watchFactory,
-        socketFactory: explainerSocketFactory ? (path) => explainerSocketFactory(defaultWsUrl(win, path)) : null,
+        socketFactory: explainerSocketFactory ? (path) => explainerSocketFactory(resolveWsUrl(win, path)) : null,
         onAuthExpired: showAuthExpired,
         markdownDom,
         document: doc,
         window: win,
-        onRequestVisible: () => {},
       });
-      const exHeader = explainer?.view?.elements?.header;
-      if (exHeader && typeof exHeader.appendChild === 'function' && !query('exdock')) {
-        const dockBtn = doc.createElement('button');
-        dockBtn.setAttribute('type', 'button');
-        dockBtn.setAttribute('id', 'exdock');
-        dockBtn.className = 'ws-btn ctl-sm ws-icon-btn';
-        dockBtn.setAttribute('title', '移回主窗口');
-        dockBtn.setAttribute('aria-label', '移回主窗口');
-        dockBtn.hidden = false;
-        dockBtn.appendChild(createSvgIcon(doc, EX_DOCK_PATHS));
-        listen(dockBtn, 'click', () => { void retireWindow(); });
-        exHeader.appendChild(dockBtn);
-      }
+      bindCommandButtons(explainer?.view?.elements?.header, doc, listen, [{
+        id: 'exdock',
+        title: '移回主窗口',
+        ariaLabel: '移回主窗口',
+        hidden: false,
+        icon: { paths: EX_DOCK_PATHS },
+        onClick: () => { void retireWindow(); },
+      }]);
     }
 
     syncVisible();
     if (query('exdock')) query('exdock').hidden = false;
 
-    if (!bag.disposed && doc && typeof doc.createElement === 'function' && win?.location?.protocol?.startsWith?.('http')) {
-      bag.add(attachHorizontalBarWheel(doc, '.ex-bar'));
-      bag.add(attachQuickTooltips({ document: doc, window: win }));
-      const updates = createUpdateChecker({
-        api,
-        document: doc,
-        bootVersion: typeof win.__ASSET_V === 'string' ? win.__ASSET_V : null,
-        isBusy: () => true,
-        onStale: () => showUpdateBar({ document: doc, reload: () => win.location.reload() }),
-        reload: () => win.location.reload(),
-        setRepeat: trackedRepeat,
-        clearRepeat: (id) => clearInterval(id),
-      });
-      void updates.start();
-      listen(doc, 'visibilitychange', () => { void updates.check(); });
-      listen(win, 'focus', () => { void updates.onFocus(); });
-      const fetchFn = typeof win.fetch === 'function' ? win.fetch.bind(win) : null;
-      bag.add(startExitReporter({
-        kind: 'explain',
-        storage: win.localStorage,
-        document: doc,
-        window: win,
-        snapshot: () => ({ view: 'explain', pane: 'explain' }),
-        report: (body) => sendExitReport(fetchFn, body),
-        setRepeat: trackedRepeat,
-        clearRepeat: (id) => clearInterval(id),
-      }));
-    }
+    startSurfaceLifecycle({
+      bag,
+      document: doc,
+      window: win,
+      api,
+      barSelector: '.ex-bar',
+      exitKind: 'explain',
+      isBusy: () => true,
+      exitSnapshot: () => ({ view: 'explain', pane: 'explain' }),
+    });
   } catch (err) {
     dispose();
     throw err;
@@ -260,11 +149,4 @@ export async function createDetachedExplainerShell({
   };
 }
 
-const autoBootRoot = typeof globalThis.document !== 'undefined'
-  && typeof globalThis.document?.getElementById === 'function'
-  ? globalThis.document.getElementById('workspace-root')
-  : null;
-if (autoBootRoot && autoBootRoot.dataset?.wsBooted !== '1') {
-  if (autoBootRoot.dataset) autoBootRoot.dataset.wsBooted = '1';
-  void createDetachedExplainerShell();
-}
+autoBootSurface(() => createDetachedExplainerShell());

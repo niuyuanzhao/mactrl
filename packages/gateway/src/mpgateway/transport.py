@@ -7,6 +7,7 @@ from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 import json
 import math
 import time
@@ -23,7 +24,6 @@ from mpcore.http_guard import EgressDecision, EgressPolicy, ResolverFn, resolve_
 
 from .config import CandidateSpec
 from .executor import UpstreamResponse
-from .failures import UpstreamFailure, classify_http_failure
 from .providers import ProviderRequest
 
 _DEFAULT_MAX_ERROR_BYTES = 262_144
@@ -59,14 +59,6 @@ class UpstreamRedirectError(RuntimeError):
     def __init__(self, status_code: int) -> None:
         super().__init__(f"Upstream redirect refused (HTTP {status_code}).")
         self.status_code = status_code
-
-
-class UpstreamHttpError(RuntimeError):
-    """Sanitized wrapper carrying a classified non-2xx failure without raw secret exposure."""
-
-    def __init__(self, failure: UpstreamFailure) -> None:
-        super().__init__(failure.safe_message or failure.category)
-        self.failure = failure
 
 
 def _validate_positive_finite(value: float, name: str) -> float:
@@ -333,6 +325,27 @@ class _ManagedByteStream:
         await _shielded_aclose(self._response)
 
 
+@dataclass(frozen=True, repr=False)
+class _ExchangeSpec:
+    url: str
+    headers: Mapping[str, str]
+    body: bytes | dict[str, Any]
+    timeout: float | None
+    method: str = "POST"
+
+
+@dataclass(frozen=True)
+class _RoutedTrust:
+    candidate_id: str
+    dialect: str
+    streaming: bool = False
+
+
+@dataclass(frozen=True)
+class _ForwardTrust:
+    secret_ref_name: str | None
+
+
 class HttpxUpstreamTransport:
     """Async httpx transport enforcing egress admission, SecretRef auth injection, and zero-buffer SSE."""
 
@@ -394,14 +407,6 @@ class HttpxUpstreamTransport:
             default=None,
         )
         self._closed = False
-        self._sent_secret: ContextVar[str | None] = ContextVar(f"mpgateway_sent_secret_{id(self)}", default=None)
-
-    def _redact(self, body: bytes) -> bytes:
-        """Remove the credential sent on this task from an upstream error body echoed back to us."""
-        secret = self._sent_secret.get()
-        if secret and len(secret) >= 4:
-            return body.replace(secret.encode("utf-8"), b"[redacted]")
-        return body
 
     @contextmanager
     def candidate_scope(self, route_name: str, candidate: CandidateSpec | None = None) -> Iterator[None]:
@@ -480,22 +485,13 @@ class HttpxUpstreamTransport:
 
     def _resolve_candidate_for_request(
         self,
-        req: ProviderRequest,
+        candidate_id: str,
         decision: EgressDecision,
     ) -> CandidateSpec | None:
-        active = self._active_candidate.get()
-        if active is not None:
-            route_name, bound_candidate = active
-            if bound_candidate is not None:
-                if bound_candidate.id != req.candidate_id or not _candidate_matches_url(bound_candidate, decision):
-                    raise EgressDeniedError("candidate_target_mismatch")
-                return bound_candidate
-            candidate = self._candidates.get((route_name, req.candidate_id))
-            if candidate is not None and not _candidate_matches_url(candidate, decision):
-                raise EgressDeniedError("candidate_target_mismatch")
-            return candidate
-        candidate = self._candidates.get((None, req.candidate_id))
-        if candidate is not None and not _candidate_matches_url(candidate, decision):
+        route_name, bound = self._active_candidate.get() or (None, None)
+        candidate = bound if bound is not None else self._candidates.get((route_name, candidate_id))
+        if ((bound is not None and bound.id != candidate_id)
+                or (candidate is not None and not _candidate_matches_url(candidate, decision))):
             raise EgressDeniedError("candidate_target_mismatch")
         return candidate
 
@@ -521,41 +517,43 @@ class HttpxUpstreamTransport:
         return _validate_secret_header_value(secret_value.reveal())
 
     async def _prepare_headers(
-        self,
-        req: ProviderRequest,
-        decision: EgressDecision,
-        *,
-        streaming: bool,
-    ) -> dict[str, str]:
+        self, spec: _ExchangeSpec, decision: EgressDecision, trust: _RoutedTrust | _ForwardTrust,
+    ) -> tuple[dict[str, str], str | None]:
         headers: dict[str, str] = {}
-        for raw_key, raw_value in req.headers.items():
-            key = str(raw_key)
-            value = str(raw_value)
+        for raw_key, raw_value in spec.headers.items():
+            key, value = str(raw_key), str(raw_value)
             if not key or _contains_header_ctl(key) or _contains_header_ctl(value):
                 raise ValueError("Header names and values must not contain CR, LF, or NUL bytes.")
-            if key.lower() == "host":
-                continue
-            headers[key] = value
-        if _header_value(headers, "content-type") is None:
-            headers["content-type"] = "application/json"
-        if streaming and _header_value(headers, "accept") is None:
-            headers["accept"] = "text/event-stream"
+            if key.lower() != "host":
+                headers[key] = value
+        if isinstance(trust, _RoutedTrust):
+            if _header_value(headers, "content-type") is None:
+                headers["content-type"] = "application/json"
+            if trust.streaming and _header_value(headers, "accept") is None:
+                headers["accept"] = "text/event-stream"
         if _header_value(headers, "accept-encoding") is None:
             headers["accept-encoding"] = "identity"
-
-        candidate = self._resolve_candidate_for_request(req, decision)
-        if candidate is not None and not _has_auth_header(headers):
-            raw_secret = await self._resolve_candidate_secret(candidate)
-            if raw_secret is not None:
-                self._sent_secret.set(raw_secret)
-                header_name = _PROVIDER_AUTH_HEADERS.get(candidate.provider)
-                if header_name is not None:
-                    headers[header_name] = raw_secret
-                else:
-                    headers["authorization"] = f"Bearer {raw_secret}"
-                    if candidate.native_claude or (candidate.provider == "anthropic" and req.dialect == "anthropic"):
-                        headers["x-api-key"] = raw_secret
-        return headers
+        if isinstance(trust, _RoutedTrust):
+            candidate = self._resolve_candidate_for_request(trust.candidate_id, decision)
+            if candidate is not None and not _has_auth_header(headers):
+                secret = await self._resolve_candidate_secret(candidate)
+                if secret is not None:
+                    if header := _PROVIDER_AUTH_HEADERS.get(candidate.provider):
+                        headers[header] = secret
+                    else:
+                        headers["authorization"] = f"Bearer {secret}"
+                        if candidate.native_claude or (candidate.provider == "anthropic" and trust.dialect == "anthropic"):
+                            headers["x-api-key"] = secret
+                    return headers, secret
+        elif trust.secret_ref_name and not _has_auth_header(headers):
+            value = await anyio.to_thread.run_sync(self.resolve_secret_by_name, trust.secret_ref_name)
+            if value is not None:
+                secret = _validate_secret_header_value(value.reveal())
+                headers["authorization"] = f"Bearer {secret}"
+                if urlsplit(spec.url).path.rstrip("/").endswith(("/messages", "/messages/count_tokens")):
+                    headers["x-api-key"] = secret
+                return headers, secret
+        return headers, None
 
     async def _client_for(self, decision: EgressDecision) -> httpx.AsyncClient:
         if self._external_client is not None:
@@ -593,87 +591,61 @@ class HttpxUpstreamTransport:
                 pass
         return client
 
-    async def _dispatch(self, req: ProviderRequest, timeout: float | None, *, streaming: bool) -> httpx.Response:
-        started = time.monotonic() if timeout is not None else None
-        # Step 1: Fail closed on egress BEFORE resolving credentials or opening any socket.
-        decision = await self._validate_egress(req.url, timeout=timeout)
-        remaining_timeout = (timeout - (time.monotonic() - started)) if (timeout is not None and started is not None) else None
-        effective_timeout = self._effective_timeout(remaining_timeout)
-        # Step 2: Inject auth headers strictly after egress approval.
-        headers = await self._prepare_headers(req, decision, streaming=streaming)
+    async def _exchange(self, spec: _ExchangeSpec, trust_profile: _RoutedTrust | _ForwardTrust) -> UpstreamResponse:
+        """Authorize and dispatch once; transfer a successful live stream or close the bounded response."""
+        started = time.monotonic()
+        decision = await self._validate_egress(spec.url, timeout=spec.timeout)
+        remaining = None if spec.timeout is None else spec.timeout - (time.monotonic() - started)
+        timeout = self._effective_timeout(remaining)
+        headers, secret = await self._prepare_headers(spec, decision, trust_profile)
         client = await self._client_for(decision)
-        payload_bytes = json.dumps(req.body, ensure_ascii=False, allow_nan=False).encode("utf-8")
-        request: httpx.Request | None = client.build_request(
-            "POST",
-            decision.url,
-            content=payload_bytes,
-            headers=headers,
-            timeout=effective_timeout,
-        )
-        error_kind: str | None = None
+        routed = isinstance(trust_profile, _RoutedTrust)
+        payload = json.dumps(spec.body, ensure_ascii=False, allow_nan=False).encode("utf-8") if routed else spec.body
         response: httpx.Response | None = None
         try:
-            response = await client.send(request, stream=True, follow_redirects=False)
-        except httpx.TimeoutException:
-            error_kind = "timeout"
-        except httpx.HTTPError:
-            error_kind = "transport"
-        request = None
-        headers = {}
+            try:
+                request = client.build_request(spec.method.upper(), decision.url, content=payload,
+                                               headers=headers, timeout=timeout)
+                response = await client.send(request, stream=True, follow_redirects=False)
+                status = response.status_code
+                if routed and 300 <= status < 400:
+                    raise UpstreamRedirectError(status)
+                if routed and not _has_supported_content_encoding(response):
+                    raise OSError("upstream_unsupported_content_encoding")
+                response_headers = {k.lower(): v for k, v in response.headers.items()}
+                success = 200 <= status < 300
+                if success and isinstance(trust_profile, _RoutedTrust) and trust_profile.streaming:
+                    result = UpstreamResponse(status, response_headers, stream=_ManagedByteStream(response),
+                                              max_body_bytes=self._max_json_bytes)
+                    response = None  # The managed stream now owns closure.
+                    return result
+                limit = self._max_json_bytes if success else self._max_error_bytes
+                body = await _read_stream_bytes(response, limit, truncate=not success)
+                if not success and secret and len(secret) >= 4:
+                    body = body.replace(secret.encode("utf-8"), b"[redacted]")
+                return UpstreamResponse(status, response_headers, body=body)
+            finally:
+                request = secret = None
+                headers.clear()
+                if response is not None:
+                    await _shielded_aclose(response)
+        except httpx.HTTPError as exc:
+            error_kind = "timeout" if isinstance(exc, httpx.TimeoutException) else "transport"
+        response = None
         _raise_transport_error(error_kind)
-        assert response is not None
-        if 300 <= response.status_code < 400:
-            status_code = response.status_code
-            await _shielded_aclose(response)
-            raise UpstreamRedirectError(status_code)
-        if not _has_supported_content_encoding(response):
-            await _shielded_aclose(response)
-            raise OSError("upstream_unsupported_content_encoding")
-        return response
+        raise AssertionError("unreachable")
 
     async def send_json(self, req: ProviderRequest, timeout: float | None) -> UpstreamResponse:
         """Send one upstream JSON request with egress pinning, no redirects, and bounded raw-byte read."""
-        response = await self._dispatch(req, timeout, streaming=False)
-        error_kind: str | None = None
-        result: UpstreamResponse | None = None
-        try:
-            headers = {k.lower(): v for k, v in response.headers.items()}
-            if 200 <= response.status_code < 300:
-                body = await _read_stream_bytes(response, self._max_json_bytes, truncate=False)
-            else:
-                body = self._redact(await _read_stream_bytes(response, self._max_error_bytes, truncate=True))
-            result = UpstreamResponse(status_code=response.status_code, headers=headers, body=body)
-        except httpx.TimeoutException:
-            error_kind = "timeout"
-        except httpx.HTTPError:
-            error_kind = "transport"
-        finally:
-            await _shielded_aclose(response)
-        _raise_transport_error(error_kind)
-        assert result is not None
-        return result
+        return await self._exchange(
+            _ExchangeSpec(req.url, req.headers, req.body, timeout), _RoutedTrust(req.candidate_id, req.dialect),
+        )
 
     async def send_stream(self, req: ProviderRequest, timeout: float | None) -> UpstreamResponse:
         """Open an upstream streaming response without buffering successful SSE chunks."""
-        response = await self._dispatch(req, timeout, streaming=True)
-        headers = {k.lower(): v for k, v in response.headers.items()}
-        if not 200 <= response.status_code < 300:
-            error_kind: str | None = None
-            body = b""
-            try:
-                body = self._redact(await _read_stream_bytes(response, self._max_error_bytes, truncate=True))
-            except httpx.TimeoutException:
-                error_kind = "timeout"
-            except httpx.HTTPError:
-                error_kind = "transport"
-            finally:
-                await _shielded_aclose(response)
-            _raise_transport_error(error_kind)
-            return UpstreamResponse(status_code=response.status_code, headers=headers, body=body)
-        return UpstreamResponse(
-            status_code=response.status_code,
-            headers=headers,
-            stream=_ManagedByteStream(response),
+        return await self._exchange(
+            _ExchangeSpec(req.url, req.headers, req.body, timeout),
+            _RoutedTrust(req.candidate_id, req.dialect, streaming=True),
         )
 
     async def forward_request(
@@ -687,86 +659,7 @@ class HttpxUpstreamTransport:
         timeout: float | None = None,
     ) -> UpstreamResponse:
         """Forward an arbitrary HTTP request to an egress-validated upstream URL."""
-        started = time.monotonic() if timeout is not None else None
-        decision = await self._validate_egress(url, timeout=timeout)
-        remaining_timeout = (timeout - (time.monotonic() - started)) if (timeout is not None and started is not None) else None
-        effective_timeout = self._effective_timeout(remaining_timeout)
-        out_headers: dict[str, str] = {}
-        for raw_key, raw_value in headers.items():
-            key, value = str(raw_key), str(raw_value)
-            if not key or _contains_header_ctl(key) or _contains_header_ctl(value):
-                raise ValueError("Header names and values must not contain CR, LF, or NUL bytes.")
-            if key.lower() == "host":
-                continue
-            out_headers[key] = value
-        if _header_value(out_headers, "accept-encoding") is None:
-            out_headers["accept-encoding"] = "identity"
-        if secret_ref_name and not _has_auth_header(out_headers):
-            secret_val = await anyio.to_thread.run_sync(self.resolve_secret_by_name, secret_ref_name)
-            if secret_val is not None:
-                raw_secret = _validate_secret_header_value(secret_val.reveal())
-                self._sent_secret.set(raw_secret)
-                out_headers["authorization"] = f"Bearer {raw_secret}"
-                if urlsplit(url).path.rstrip("/").endswith(("/messages", "/messages/count_tokens")):
-                    out_headers["x-api-key"] = raw_secret
-        client = await self._client_for(decision)
-        request = client.build_request(
-            method.upper(),
-            decision.url,
-            content=body,
-            headers=out_headers,
-            timeout=effective_timeout,
-        )
-        error_kind: str | None = None
-        response: httpx.Response | None = None
-        try:
-            response = await client.send(request, stream=True, follow_redirects=False)
-        except httpx.TimeoutException:
-            error_kind = "timeout"
-        except httpx.HTTPError:
-            error_kind = "transport"
-        _raise_transport_error(error_kind)
-        assert response is not None
-        try:
-            resp_headers = {k.lower(): v for k, v in response.headers.items()}
-            if 200 <= response.status_code < 300:
-                resp_body = await _read_stream_bytes(response, self._max_json_bytes, truncate=False)
-            else:
-                resp_body = self._redact(await _read_stream_bytes(response, self._max_error_bytes, truncate=True))
-            return UpstreamResponse(status_code=response.status_code, headers=resp_headers, body=resp_body)
-        except httpx.TimeoutException:
-            error_kind = "timeout"
-        except httpx.HTTPError:
-            error_kind = "transport"
-        finally:
-            await _shielded_aclose(response)
-        _raise_transport_error(error_kind)
-        raise AssertionError("unreachable")
-
-    async def stream_candidate(
-        self,
-        candidate: CandidateSpec,
-        dialect: str,
-        payload: Mapping[str, Any],
-        *,
-        timeout: float | None = None,
-    ) -> AsyncIterator[bytes]:
-        """Validate egress, inject brokered auth, classify non-2xx, and stream chunks immediately."""
-        from .providers import PassthroughAdapter
-
-        req = PassthroughAdapter().prepare_request(candidate, dialect, payload, secret=None)
-        with self.candidate_scope("", candidate):
-            response = await self.send_stream(req, timeout)
-        if not 200 <= response.status_code < 300:
-            failure = classify_http_failure(response.status_code, response.headers, response.body)
-            raise UpstreamHttpError(failure)
-        if response.stream is None:
-            raise OSError("upstream_transport_error")
-        try:
-            async for chunk in response.stream:
-                yield chunk
-        finally:
-            await response.stream.aclose()
+        return await self._exchange(_ExchangeSpec(url, headers, body, timeout, method), _ForwardTrust(secret_ref_name))
 
     async def aclose(self) -> None:
         """Close all transport-owned httpx connection pools."""

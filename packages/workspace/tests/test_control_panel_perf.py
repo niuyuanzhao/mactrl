@@ -325,8 +325,8 @@ def test_policy_panel_single_flight_deduplicates_concurrent_routes_and_refreshes
 
         # Launch all 4 policy tab GETs concurrently; they must coalesce into 1 /__routes request.
         t1 = asyncio.create_task(panel.compaction_get({}))
-        t2 = asyncio.create_task(panel.decision_get({}))
-        t3 = asyncio.create_task(panel.subagent_get({}))
+        t2 = asyncio.create_task(panel.policy_get["decision"]({}))
+        t3 = asyncio.create_task(panel.policy_get["subagent"]({}))
         t4 = asyncio.create_task(panel.agy_safety_get({}))
         await asyncio.wait_for(first_fetch_entered.wait(), timeout=2.0)
         # Let sibling tasks reach the shared in-flight task before releasing upstream.
@@ -342,7 +342,7 @@ def test_policy_panel_single_flight_deduplicates_concurrent_routes_and_refreshes
         assert r4.status == 200 and r4.body["live"] == {"seq": 1}
 
         # A subsequent sequential GET must hit /__routes freshly (no stale cache across sequential calls).
-        r_next = await panel.decision_get({})
+        r_next = await panel.policy_get["decision"]({})
         assert routes_calls == 2
         assert r_next.status == 200 and r_next.body["live_status"] == {"seq": 2}
 
@@ -388,7 +388,7 @@ def test_policy_panel_reads_file_and_routes_concurrently(tmp_path: Path) -> None
             RoutesFile(None, identity),
             validators=validators,
         )
-        reply = await panel.decision_get({})
+        reply = await panel.policy_get["decision"]({})
         assert reply.status == 200
         assert reply.body["live_status"] == {"status": "parallel"}
 

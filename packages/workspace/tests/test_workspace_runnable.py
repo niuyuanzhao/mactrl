@@ -30,7 +30,8 @@ from mpexplainer.engine import ExplainerEngine
 from mpexplainer.handoff import ConceptHandoffCoordinator
 from mpexplainer.lean import LeanChecker
 from mpknowledge.bundle import KnowledgeBundle
-from mpknowledge.vault import KnowledgeVault
+from mpknowledge.services import KnowledgeServices
+from mpknowledge.settings import KnowledgeSettings
 from mpnotifications.bundle import NotificationsBundle
 from mpnotifications.router import NotificationRouter
 from mptranscripts.bundle import TranscriptsBundle
@@ -305,14 +306,15 @@ def test_all_six_optional_bundles_static_assets_and_capabilities_e2e(tmp_path: P
     transcripts_bundle = TranscriptsBundle(transcript_store)
 
     # 2. Knowledge fixture (including distinct profile.md to verify G4 separation)
-    vault_dir = real_tmp / "vault"
-    vault_dir.mkdir()
+    vault_dir = real_tmp / "vault" / "Vault"
+    vault_dir.mkdir(parents=True, exist_ok=True)
     (vault_dir / "profile.md").write_text("User prefers concise proofs.", encoding="utf-8")
     (vault_dir / "fig.txt").write_text("vault-asset-body", encoding="utf-8")
     (vault_dir / "Assets").mkdir()
     (vault_dir / "Assets" / "fig.png").write_bytes(b"\x89PNG\r\n\x1a\nvault-asset-body")
-    vault = KnowledgeVault(vault_dir, real_tmp / "state" / "knowledge.sqlite3")
-    knowledge_bundle = KnowledgeBundle(vault)
+    services = KnowledgeServices.build(KnowledgeSettings(vault_dir=vault_dir.parent),
+                                       state_dir=config.state_dir, cache_dir=config.cache_dir)
+    knowledge_bundle = KnowledgeBundle(services)
 
     # 3. Explainer fixture (with stubbed Lean runner to avoid external Lean binary dependency)
     lean_src = config.docs_root / "Theorem.lean"

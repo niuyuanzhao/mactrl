@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 import re
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 from tornado import web
 
 from mpworkspace.config import WorkspaceConfig
+from mpworkspace.handler_base import json_route
 
 RESERVED_CORE_PATHS: frozenset[str] = frozenset({
     "/",
@@ -52,6 +53,7 @@ class BundleContext:
 
     config: WorkspaceConfig
     base_handler: type[web.RequestHandler]
+    route_factory: Callable[..., type[web.RequestHandler]] = json_route
 
 
 @runtime_checkable

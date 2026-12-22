@@ -62,6 +62,51 @@ def test_python_requirement_and_override_merging_deduplicates_and_guards_conflic
     assert checks == ["import json", "import sys; x = '#kept'", "import tomllib"]
 
 
+def test_executable_sections_keep_manifest_order_and_explicit_overrides(tmp_path, monkeypatch):
+    from mpcli import plugins
+
+    def named(name, *words):
+        return {"name": name, "argv": ["demo", *words]}
+
+    def keyed(*words):
+        return {"argv": ["demo", *words]}
+
+    manifest = _write_manifest(tmp_path / "demo.json", {
+        "schema_version": 2, "name": "demo", "vars": {"mode": "manifest"},
+        "phases": [named("one", "old"), named("two", "{vars.mode}", "{vars.MODE}")],
+        "commands": {"one": keyed("old"), "two": keyed("{vars.mode}")},
+        "inventory": [named("one", "old"), named("two", "{vars.mode}")],
+    })
+    inactive = tmp_path / "inactive.json"
+    inactive.write_text("not a manifest")
+    profile = make_profile(tmp_path, plugins=[
+        PluginLoadSpec.model_validate({
+            "manifest": str(manifest), "vars": {"mode": "configured"}, "env": {"MODE": "{vars.mode}"},
+            "phases": [named("one", "inline"), named("three")],
+            "commands": {"one": keyed("inline"), "three": keyed()},
+            "inventory": [named("one", "inline"), named("three")],
+        }),
+        PluginLoadSpec(name="inactive", manifest=str(inactive), enabled=False),
+    ])
+    reads = []
+    load = plugins.load_plugin_manifest_file
+
+    def record_load(path, **kwargs):
+        reads.append(path)
+        return load(path, **kwargs)
+
+    monkeypatch.setattr(plugins, "load_plugin_manifest_file", record_load)
+    resolved = resolve_profile_plugins(profile)
+    assert reads == [manifest]
+    assert [phase.name for phase in resolved.phases] == ["one", "two", "three"]
+    assert list(resolved.commands) == ["one", "two", "three"]
+    assert [row.name for row in resolved.inventory] == ["one", "two", "three"]
+    assert resolved.phases[0].argv == resolved.commands["one"].argv == resolved.inventory[0].argv == ["demo", "inline"]
+    assert resolved.phases[1].argv == ["demo", "configured", "{vars.MODE}"]
+    assert resolved.commands["two"].argv == resolved.inventory[1].argv == ["demo", "configured"]
+    assert {"MODE": "configured"} == resolved.phases[0].env == resolved.commands["one"].env
+
+
 def test_multi_manager_plugin_dedup_and_unload_preserves_user_files(tmp_path, monkeypatch):
     home = tmp_path / "home"
     home.mkdir()

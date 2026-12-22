@@ -1,6 +1,7 @@
 """Offline wire impersonation audit and mutation regression tests."""
 
 from contextlib import redirect_stderr, redirect_stdout
+from copy import deepcopy
 import io
 import json
 from pathlib import Path
@@ -8,6 +9,7 @@ import subprocess
 from types import SimpleNamespace
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from mpgateway import thought_signatures as TS
 from mpgateway.features import agy, agy_gate, agy_replay
@@ -190,6 +192,34 @@ class AgyImpersonationGateTests(unittest.TestCase):
         self.assertIn("[Runtime Protection]", dproc.stdout)
         self.assertIn("agy_fail_closed=True", dproc.stdout)
         self.assertIn("thought_signature_injected=True", dproc.stdout)
+
+    def test_case_reuses_an_untouched_request_template(self):
+        cc_doc = _baseline_synthetic_claude_features()
+        cc_path, agy_path = self._write_pair(cc_doc=cc_doc)
+        agy_side = agy_gate.observe_agy(agy_path)
+        signatures = TS.ThoughtSignatureStore(None)
+        signatures.record("toolu_wire_read_1", agy_gate.TEST_THOUGHT_SIG_READ)
+        signatures.record("toolu_wire_mcp_1", agy_gate.TEST_THOUGHT_SIG_MCP)
+        active = agy_gate._OfflinePipeline(agy_side.doc, cc_doc, signatures)
+        degraded = agy_gate._OfflinePipeline(agy_side.doc, cc_doc, signatures, enabled=False)
+        evidence = agy_gate.GateEvidence(cc_path, agy_path, {})
+        cases, _ = agy_gate._build_fixture_cases(cc_doc["extracted"], cli_mode=False, evidence=evidence)
+        case = cases[0]
+        original = deepcopy(case.request)
+        audit = active.audit
+
+        def audit_then_mutate(*args, **kwargs):
+            result = audit(*args, **kwargs)
+            kwargs["original"]["messages"].clear()
+            return result
+
+        with patch.object(active, "audit", side_effect=audit_then_mutate):
+            for _ in range(2):
+                agy_gate.check_case(case, active=active, degraded=degraded, agy_evidence=agy_side, evidence=evidence)
+        self.assertEqual(evidence.failures, [])
+        self.assertEqual(case.request, original)
+        self.assertEqual(evidence.cases_checked, 4)
+        self.assertEqual(evidence.wire_assertions_checked, 2)
 
     # ── 2. Mutation 1: brand-new synthetic Claude 6 environment bullet ───
 
@@ -385,6 +415,37 @@ class AgyImpersonationGateTests(unittest.TestCase):
         self.assertIn("NewBetaFlag", r.stderr)
         self.assertIn("NewBetaFlag", r.stdout)
 
+        # 6j. Malformed cli_runtime must be visible and rejected, never silently treated as absent
+        agy_bad_rt = self._agy_doc()
+        agy_bad_rt["extracted"]["cli_runtime"] = ["corrupted"]
+        cc_path, agy_path = self._write_pair(agy_doc=agy_bad_rt)
+        r = _run_gate_cli("--json", claude_features=cc_path, agy_features=agy_path)
+        self.assertEqual(r.returncode, 1)
+        rep = json.loads(r.stdout)
+        self.assertFalse(rep["ok"])
+        self.assertFalse(rep["drift_report"]["agy_side"]["ok"])
+        self.assertTrue(
+            any(i["key"] == "extracted.cli_runtime" for i in rep["drift_report"]["agy_side"]["issues"]),
+            rep["drift_report"]["agy_side"],
+        )
+
+        # 6k. Early-exit reports on missing/invalid Claude record keep exact keys and omit CLI profiles
+        for label, bad_cc in (
+            ("invalid_client", {"client": "other", "extracted": {}}),
+            ("missing_extracted", {"client": "claude-code"}),
+        ):
+            with self.subTest(early_exit=label):
+                cc_path, agy_path = self._write_pair(cc_doc=bad_cc)
+                rep = agy_gate.run_gate(cc_path, agy_path)
+                self.assertFalse(rep["ok"])
+                self.assertEqual(
+                    set(rep),
+                    {"ok", "claude_features", "agy_features", "cases_checked",
+                     "wire_assertions_checked", "failures", "warnings", "drift_report"},
+                )
+                self.assertNotIn("profiles", rep)
+                self.assertTrue(rep["drift_report"]["runtime_protection"]["ok"])
+
     # ── 6.5. Live custom system_message_preamble & wire projection ───────
 
     def test_custom_system_message_preamble_and_openai_wire_projection(self):
@@ -405,7 +466,8 @@ class AgyImpersonationGateTests(unittest.TestCase):
     def test_production_wire_projection_injects_signature_and_normalizes_ids(self):
         store = TS.ThoughtSignatureStore(self.root / "ts.json")
         store.record("toolu_proj_1", "Er8BCkYIAxgBKkD9_projection_sig_999")
-        wire = agy_gate.project_anthropic_to_openai_chat_wire(
+        wire = agy_gate._OfflinePipeline(None, None, store).project(
+            agy_gate.OFFLINE_CANDIDATE,
             {
                 "system": [{"type": "text", "text": "<identity>\nYou are Antigravity.\n</identity>"}],
                 "tools": [
@@ -432,9 +494,6 @@ class AgyImpersonationGateTests(unittest.TestCase):
                     },
                 ],
             },
-            model_id="antigravity-gemini-4-neon-xhigh",
-            thought_sig_store=store,
-            inject_chat_request_fn=TS.inject_chat_request,
         )
         self.assertEqual(wire["messages"][0]["role"], "system")
         self.assertTrue(wire["messages"][0]["content"].startswith("<identity>\nYou are Antigravity."))

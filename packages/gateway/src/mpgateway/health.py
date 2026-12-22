@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any
 
 from .agy_safety_sentinel import GUARDED_CHANNEL
+from .config import _env_number
 from .failures import UpstreamFailure
 from .state import CoalescingJsonWriter, read_json_document
 
@@ -42,17 +43,6 @@ CHANNEL_BREAKERS_KEY = "__channel_breakers__"
 META_KEYS = (SCHEMA_KEY, RETIRED_KEY, CHANNEL_BREAKERS_KEY)
 SCHEMA_VERSION = 2
 _LOGGER = logging.getLogger(__name__)
-
-
-def _env_int(environ: Mapping[str, str], keys: tuple[str, ...], default: int) -> int:
-    for key in keys:
-        raw = environ.get(key)
-        if raw is not None and str(raw).strip():
-            try:
-                return int(str(raw).strip())
-            except ValueError:
-                pass
-    return default
 
 
 @dataclass(frozen=True)
@@ -74,21 +64,21 @@ class CooldownSettings:
         """Build cooldown settings from ``MPGATEWAY_*`` env vars with legacy ``UNICLAUDE_*`` fallbacks."""
         env = os.environ if environ is None else environ
         return cls(
-            base_cooldown=max(0, _env_int(env, ("MPGATEWAY_ROUTE_COOLDOWN_SECONDS", "UNICLAUDE_ROUTE_COOLDOWN_SECONDS"), 300)),
-            soft_cooldown=max(0, _env_int(env, ("MPGATEWAY_ROUTE_SOFT_COOLDOWN_SECONDS", "UNICLAUDE_ROUTE_SOFT_COOLDOWN_SECONDS"), 60)),
-            rate_cooldown=max(0, _env_int(env, ("MPGATEWAY_ROUTE_RATE_COOLDOWN_SECONDS", "UNICLAUDE_ROUTE_RATE_COOLDOWN_SECONDS"), 30)),
-            rate_probe=max(0, _env_int(env, ("MPGATEWAY_ROUTE_RATE_PROBE_COOLDOWN_SECONDS", "UNICLAUDE_ROUTE_RATE_PROBE_COOLDOWN_SECONDS"), 5)),
-            quota_min=max(1, _env_int(env, (
+            base_cooldown=max(0, _env_number(env, ("MPGATEWAY_ROUTE_COOLDOWN_SECONDS", "UNICLAUDE_ROUTE_COOLDOWN_SECONDS"), 300)),
+            soft_cooldown=max(0, _env_number(env, ("MPGATEWAY_ROUTE_SOFT_COOLDOWN_SECONDS", "UNICLAUDE_ROUTE_SOFT_COOLDOWN_SECONDS"), 60)),
+            rate_cooldown=max(0, _env_number(env, ("MPGATEWAY_ROUTE_RATE_COOLDOWN_SECONDS", "UNICLAUDE_ROUTE_RATE_COOLDOWN_SECONDS"), 30)),
+            rate_probe=max(0, _env_number(env, ("MPGATEWAY_ROUTE_RATE_PROBE_COOLDOWN_SECONDS", "UNICLAUDE_ROUTE_RATE_PROBE_COOLDOWN_SECONDS"), 5)),
+            quota_min=max(1, _env_number(env, (
                 "MPGATEWAY_ROUTE_QUOTA_COOLDOWN_MIN_SECONDS", "MPGATEWAY_ROUTE_QUOTA_COOLDOWN_MIN",
                 "UNICLAUDE_ROUTE_QUOTA_COOLDOWN_MIN_SECONDS", "UNICLAUDE_ROUTE_QUOTA_COOLDOWN_MIN",
             ), 60)),
-            quota_max=max(60, _env_int(env, (
+            quota_max=max(60, _env_number(env, (
                 "MPGATEWAY_ROUTE_QUOTA_COOLDOWN_MAX_SECONDS", "MPGATEWAY_ROUTE_QUOTA_COOLDOWN_MAX",
                 "UNICLAUDE_ROUTE_QUOTA_COOLDOWN_MAX_SECONDS", "UNICLAUDE_ROUTE_QUOTA_COOLDOWN_MAX",
             ), 6 * 3600)),
-            tos_cooldown=max(60, _env_int(env, ("MPGATEWAY_ANTIGRAVITY_TOS_COOLDOWN", "UNICLAUDE_ANTIGRAVITY_TOS_COOLDOWN"), 6 * 3600)),
-            cpa_cooldown_min=max(1, _env_int(env, ("MPGATEWAY_CPA_COOLDOWN_MIN", "UNICLAUDE_CPA_COOLDOWN_MIN"), 5)),
-            hard_max=max(60, _env_int(env, ("MPGATEWAY_ROUTE_HARD_COOLDOWN_MAX", "UNICLAUDE_ROUTE_HARD_COOLDOWN_MAX"), 3600)),
+            tos_cooldown=max(60, _env_number(env, ("MPGATEWAY_ANTIGRAVITY_TOS_COOLDOWN", "UNICLAUDE_ANTIGRAVITY_TOS_COOLDOWN"), 6 * 3600)),
+            cpa_cooldown_min=max(1, _env_number(env, ("MPGATEWAY_CPA_COOLDOWN_MIN", "UNICLAUDE_CPA_COOLDOWN_MIN"), 5)),
+            hard_max=max(60, _env_number(env, ("MPGATEWAY_ROUTE_HARD_COOLDOWN_MAX", "UNICLAUDE_ROUTE_HARD_COOLDOWN_MAX"), 3600)),
         )
 
 
@@ -207,10 +197,6 @@ class HealthStore:
             result[str(channel)] = row
         return result
 
-    def is_cooling(self, candidate: str, channel: str = "") -> bool:
-        """Whether a candidate is cooling down or behind an open channel breaker."""
-        return self.cooldown_until(candidate) > self._clock() or self.channel_breaker(channel) is not None
-
     def skip_reason(self, candidate: str, *, channel: str = "", species_key: str | None = None) -> str | None:
         """Reach-time skip reason (open breaker or active cooldown), else ``None``."""
         breaker = self.channel_breaker(channel)
@@ -313,23 +299,18 @@ class HealthStore:
         self, candidate: str, record: dict[str, Any], failure: UpstreamFailure, told: int | None,
     ) -> int:
         settings = self.settings
-        clamp = lambda value: max(settings.quota_min, min(settings.quota_max, value))  # noqa: E731
         if failure.cpa_model_cooldown and told is not None:
             return max(settings.cpa_cooldown_min, min(settings.quota_max, told))
-        if candidate.startswith("antigravity-") and failure.google_resource == "quota":
+        guarded = candidate.startswith("antigravity-") and failure.google_resource == "quota"
+        if guarded or told is None:
             fails = int(record.get("fail_count") or 0) + 1
             record["fail_count"] = min(6, fails)
-            if fails < 3:
+            if guarded and fails < 3:
                 cap = settings.quota_min if fails == 1 else settings.quota_min * 2
-                return clamp(min(cap, told) if told is not None else cap)
-            if told is not None:
-                return clamp(told)
-            return clamp(settings.base_cooldown * (2 ** (record["fail_count"] - 1)))
-        if told is not None:
-            return clamp(told)
-        fails = int(record.get("fail_count") or 0) + 1
-        record["fail_count"] = min(6, fails)
-        return clamp(settings.base_cooldown * (2 ** (record["fail_count"] - 1)))
+                told = min(cap, told) if told is not None else cap
+        if told is None:
+            told = settings.base_cooldown * (2 ** (record["fail_count"] - 1))
+        return max(settings.quota_min, min(settings.quota_max, told))
 
     def open_channel_breaker(
         self, channel: str, *, reason: str, candidate: str = "", ttl_s: int | None = None,

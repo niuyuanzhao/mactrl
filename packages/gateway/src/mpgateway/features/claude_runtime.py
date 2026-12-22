@@ -18,46 +18,35 @@ finds zero JS modules. This module provides two complementary extraction paths:
 from __future__ import annotations
 
 from collections.abc import Mapping
-from contextlib import suppress
-import gzip
-from http.server import BaseHTTPRequestHandler
-import io
 import json
 import os
 from pathlib import Path
 import re
 import secrets
-import shutil
-import socket
-from socketserver import TCPServer
 import struct
 import sys
-import tempfile
-from threading import Event, Thread
 from time import monotonic
 from typing import Any
-import zlib
 
-from mpcore.fs import sha256_hex
 from mpcore.process import run_argv
 from mpgateway_offload.claude_code_requests import ABSENT
 
+from ._runtime_probe import (
+    INVALID_SAMPLE_ERRORS as _INVALID,
+    SAMPLE_LIMIT as _LIMIT,
+    TMP_ROOT as _TMP_ROOT,
+    decode_json_payload,
+    pin_signed_binary,
+    require_binary_unchanged,
+    run_isolated_probe,
+)
+
 _BUNAOT_MAGIC = b"BUNAOT01"
-_LIMIT = 4 * 1024 * 1024
-_TMP_ROOT = "/private/tmp"
-_SANDBOX = "/usr/bin/sandbox-exec"
 _SIGNER = (
     'anchor apple generic and identifier "com.anthropic.claude-code" '
     'and certificate leaf[subject.OU] = "Q6L2SF6YDW"'
 )
 _SAMPLE_MODEL = "claude-sonnet-4-6"
-_ENV = {
-    "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
-    "SHELL": "/bin/zsh",
-    "LANG": "en_US.UTF-8",
-    "TERM": "dumb",
-}
-_INVALID = (LookupError, TypeError, ValueError, AttributeError, RecursionError)
 _VERSION_RE = re.compile(r"\A\d+(?:\.\d+)+\Z")
 _LOCAL_LEAK_RE = re.compile(
     r"/Users/|/private/|/tmp/|/var/folders/|127\.0\.0\.1:|"
@@ -140,12 +129,7 @@ def _scrub_local_text(text: str, *, home: str, home_slug: str, prompt: str) -> s
 
 
 def _normalize_sample(payload: bytes, home: str, key: str, prompt: str) -> dict[str, Any]:
-    if payload.startswith(b"\x1f\x8b"):
-        with gzip.open(io.BytesIO(payload)) as stream:
-            payload = stream.read(_LIMIT + 1)
-    if len(payload) > _LIMIT:
-        raise ValueError("oversized Claude request")
-    body = json.loads(payload)
+    body = decode_json_payload(payload, limit=_LIMIT, oversized_message="oversized Claude request")
     messages = body.get("messages")
     system = body.get("system")
     tools = body.get("tools")
@@ -227,141 +211,61 @@ def _sse_reply(marker: str) -> bytes:
 def _capture(binary: Path, prompt: str, deadline: float) -> dict[str, Any]:
     """Accept one authenticated synthetic turn and terminate cleanly with an SSE marker reply."""
     key, marker = secrets.token_hex(24), secrets.token_hex(12)
-    samples: list[dict[str, Any] | None] = []
-    active: socket.socket | None = None
-    done = Event()
+    samples: list[dict[str, Any]] = []
+    body = _sse_reply(marker)
 
-    class Receiver(BaseHTTPRequestHandler):
-        timeout = 2
+    def reply(home: str, _path: str, payload: bytes) -> tuple[int, str, bytes]:
+        if samples:
+            raise ValueError("duplicate Claude turn")
+        samples.append(_normalize_sample(payload, home, key, prompt))
+        return 200, "text/event-stream", body
 
-        def log_message(self, *args: Any) -> None:
-            return  # Never log ephemeral credentials.
-
-        def setup(self) -> None:
-            nonlocal active
-            super().setup()
-            active = self.connection
-
-        def finish(self) -> None:
-            nonlocal active
-            try:
-                super().finish()
-            finally:
-                active = None
-
-        def do_POST(self) -> None:
-            if done.is_set():
-                return
-            auth_ok = (
-                self.headers.get("Authorization") == f"Bearer {key}"
-                or self.headers.get("x-api-key") == key
-            )
-            if self.path.partition("?")[0] != "/v1/messages" or not auth_ok:
-                self.send_error(403)
-                return
-            try:
-                size = int(self.headers.get("Content-Length", "0"))
-                if not 0 < size <= _LIMIT or samples:
-                    raise ValueError
-                payload = self.rfile.read(size)
-                if len(payload) != size:
-                    raise ValueError
-                samples.append(_normalize_sample(payload, home, key, prompt))
-            except (*_INVALID, OSError, EOFError, zlib.error):
-                samples.append(None)
-                self.send_error(400)
-                return
-            body = _sse_reply(marker)
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-    with (
-        tempfile.TemporaryDirectory(dir=_TMP_ROOT, prefix="claude-probe-") as home,
-        TCPServer(("127.0.0.1", 0), Receiver) as server,
-    ):
-        work = Path(home) / "work"
-        work.mkdir()
-        port = server.server_address[1]
-        env = dict(
-            _ENV,
-            HOME=home,
-            TMPDIR=home,
-            CLAUDE_CODE_TMPDIR=home,
-            ANTHROPIC_BASE_URL=f"http://127.0.0.1:{port}",
-            ANTHROPIC_AUTH_TOKEN=key,
-            DISABLE_AUTOUPDATER="1",
-            DISABLE_TELEMETRY="1",
-            DISABLE_ERROR_REPORTING="1",
-            CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1",
-        )
-        policy = (
-            '(version 1)(deny default)(import "system.sb")(deny network*)'
-            f'(allow process-exec file-map-executable (literal "{binary}"))'
-            f'(allow file-read* (literal "{binary}") (literal "/bin/zsh") (literal "/private/etc/hosts"))'
-            f'(allow file-read* file-write* (subpath "{home}"))'
-            '(allow file-write* (literal "/dev/null"))'
-            "(allow sysctl-read)"
-            '(allow network-bind network-inbound (local ip "localhost:*"))'
-            f'(allow network-outbound (remote ip "localhost:{port}"))'
-        )
-        server.timeout = 0.05
-
-        def receive() -> None:
-            while not done.is_set() and len(samples) < 2:
-                server.handle_request()
-
-        timeout = min(10.0, deadline - monotonic())
-        if timeout <= 0.0:
-            raise _SampleError("Claude runtime sampling timed out")
-        worker = Thread(target=receive, daemon=True)
-        worker.start()
-        try:
-            proc = run_argv(
-                [
-                    _SANDBOX, "-p", policy, str(binary), "-p",
-                    "--no-session-persistence", "--model", _SAMPLE_MODEL, prompt,
-                ],
-                env=env,
-                cwd=work,
-                timeout=timeout,
-                max_output_bytes=65536,
-            )
-        finally:
-            done.set()
-            if active is not None:
-                with suppress(OSError):
-                    active.shutdown(socket.SHUT_RDWR)
-            worker.join(timeout=2.5)
-        if proc.timed_out or worker.is_alive():
-            raise _SampleError("Claude runtime sampling timed out")
-        if len(samples) != 1 or samples[0] is None or marker.encode("utf-8") not in proc.stdout + proc.stderr:
-            raise _SampleError("Claude binary did not send one valid first turn")
-        return samples[0]
+    proc, _, failed = run_isolated_probe(
+        binary,
+        prefix="claude-probe-",
+        tmp_root=_TMP_ROOT,
+        deadline=deadline,
+        budget=10.0,
+        limit=_LIMIT,
+        authorize=lambda path, headers: (
+            path.partition("?")[0] == "/v1/messages"
+            and (headers.get("Authorization") == f"Bearer {key}" or headers.get("x-api-key") == key)
+        ),
+        reply=reply,
+        build_env=lambda home, port: {
+            "CLAUDE_CODE_TMPDIR": home,
+            "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{port}",
+            "ANTHROPIC_AUTH_TOKEN": key,
+            "DISABLE_AUTOUPDATER": "1",
+            "DISABLE_TELEMETRY": "1",
+            "DISABLE_ERROR_REPORTING": "1",
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+        },
+        build_argv=lambda _binary: ["-p", "--no-session-persistence", "--model", _SAMPLE_MODEL, prompt],
+        runner=run_argv,
+        error_type=_SampleError,
+        timeout_message="Claude runtime sampling timed out",
+    )
+    if failed or len(samples) != 1 or marker.encode("utf-8") not in proc.stdout + proc.stderr:
+        raise _SampleError("Claude binary did not send one valid first turn")
+    return samples[0]
 
 
 def sample_claude_runtime(binary: Path, digest: str) -> dict[str, Any]:
     """Pin an Apple-signed Claude binary and capture a deterministic normalized first-turn request."""
     deadline = monotonic() + 20.0
-    with tempfile.TemporaryDirectory(dir=_TMP_ROOT, prefix="claude-bin-") as stage:
-        pinned = Path(stage) / "claude"
-        shutil.copyfile(binary, pinned)
-        pinned.chmod(0o500)
-        if sha256_hex(pinned.read_bytes()) != digest:
-            raise _SampleError("Claude binary changed during extraction")
-        verify = run_argv(
-            [
-                _SANDBOX, "-p", "(version 1)(allow default)(deny network*)",
-                "/usr/bin/codesign", "--verify", "--strict", f"-R={_SIGNER}", str(pinned),
-            ],
-            env=dict(_ENV, HOME=stage, TMPDIR=stage),
-            cwd=stage,
-            timeout=5,
-        )
-        if verify.returncode != 0:
-            raise _SampleError("Claude binary signature verification failed")
+    with pin_signed_binary(
+        binary,
+        digest,
+        name="claude",
+        prefix="claude-bin-",
+        signer=_SIGNER,
+        tmp_root=_TMP_ROOT,
+        runner=run_argv,
+        error_type=_SampleError,
+        changed_message="Claude binary changed during extraction",
+        signature_message="Claude binary signature verification failed",
+    ) as pinned:
         first = _capture(pinned, "Return the word OK.", deadline)
         repeat = _capture(pinned, "Respond with READY.", deadline)
         if json.dumps(first, sort_keys=True) != json.dumps(repeat, sort_keys=True):
@@ -416,9 +320,7 @@ def sync_claude_runtime(
         if check:
             return old, "claude_runtime_sampling_pending"
         sample = sample_claude_runtime(binary, digest)
-        current = binary.stat()
-        if not os.path.samestat(stamp, current) or stamp.st_ctime_ns != current.st_ctime_ns:
-            raise _SampleError("Claude binary changed during sampling")
+        require_binary_unchanged(binary, stamp, _SampleError, "Claude binary changed during sampling")
         return {"version": version, "sha256": digest, "sample": sample}, None
     except (*_INVALID, OSError, RuntimeError, _SampleError) as exc:
         reason = str(exc) if isinstance(exc, _SampleError) else f"Claude sampling failed ({type(exc).__name__})"

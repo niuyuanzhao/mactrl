@@ -16,13 +16,6 @@ _IOPOL_SCOPE_PROCESS = 0
 _IOPOL_MATERIALIZE_DATALESS_FILES_ON = 2
 
 
-def _validate_path_no_nul(path: Path | str, label: str) -> Path:
-    raw = os.fspath(path)
-    if not isinstance(raw, str) or not raw or "\0" in raw:
-        raise ValueError(f"{label} must be a non-empty path without NUL bytes.")
-    return Path(raw)
-
-
 def _validate_non_option_abs_path(path: Path | str, label: str) -> Path:
     raw = os.fspath(path)
     if not isinstance(raw, str) or not raw or "\0" in raw:

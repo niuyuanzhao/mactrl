@@ -74,49 +74,6 @@ export const explainMessageTypes = Object.freeze([
   'explain_peer_reply_arrived', 'explain_peer_followup_done', 'explain_compact',
 ]);
 
-// Adapt an EventSource so unnamed legacy frames and named frames share one `message` stream whose
-// JSON payload always carries `type`.
-export function legacyEventSource(source) {
-  const tracked = new Map();
-  function withType(name, listener) {
-    return (event) => {
-      let data = event.data;
-      if (name !== 'message' && typeof data === 'string') {
-        try {
-          const parsed = JSON.parse(data);
-          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && parsed.type === undefined) {
-            data = JSON.stringify({ ...parsed, type: event.type || name });
-          }
-        } catch {
-          // The watch client reports malformed frames through onStatus('invalid-message').
-        }
-      }
-      listener({ type: event.type || name, data, lastEventId: event.lastEventId });
-    };
-  }
-  return {
-    get readyState() { return source.readyState; },
-    addEventListener(type, listener) {
-      if (type !== 'message') {
-        source.addEventListener(type, listener);
-        return;
-      }
-      const bound = ['message', ...explainMessageTypes].map((name) => [name, withType(name, listener)]);
-      for (const [name, fn] of bound) source.addEventListener(name, fn);
-      tracked.set(listener, bound);
-    },
-    removeEventListener(type, listener) {
-      if (type !== 'message') {
-        source.removeEventListener(type, listener);
-        return;
-      }
-      for (const [name, fn] of tracked.get(listener) ?? []) source.removeEventListener(name, fn);
-      tracked.delete(listener);
-    },
-    close() { source.close(); },
-  };
-}
-
 // Legacy knowledge-graph category value for Graphiti entity nodes (wire data, not UI text).
 export const GRAPHITI_ENTITY_CATEGORY = 'Graphiti \u5b9e\u4f53';
 

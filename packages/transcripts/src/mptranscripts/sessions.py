@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import heapq
 import json
 import os
 from pathlib import Path
@@ -34,12 +35,14 @@ def _real(path: str | os.PathLike[str]) -> str:
         return os.path.abspath(os.path.expanduser(os.fspath(path)))
 
 
-def head_cwd(path: str | os.PathLike[str], max_lines: int = _HEAD_CWD_LINES) -> str:
+def head_cwd(path: str | os.PathLike[str], max_lines: int = _HEAD_CWD_LINES, *, max_bytes: int = 16 * 1024 * 1024) -> str:
     """Return the first recorded working directory in a transcript head, or an empty string."""
+    consumed = 0
     try:
         with open(path, "rb") as handle:
             for index, raw in enumerate(handle):
-                if index >= max_lines:
+                consumed += len(raw)
+                if index >= max_lines or consumed > max_bytes:
                     break
                 if b'"cwd"' not in raw:
                     continue
@@ -54,42 +57,50 @@ def head_cwd(path: str | os.PathLike[str], max_lines: int = _HEAD_CWD_LINES) -> 
     return ""
 
 
+def read_job_name(jobs_root: Path, sid: str | None) -> str | None:
+    """Return the verified background job name recorded under ``jobs_root/<sid[:8]>/state.json``."""
+    if not sid or len(sid) < 8:
+        return None
+    try:
+        state = json.loads((jobs_root / sid[:8] / "state.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(state, dict) or state.get("sessionId") != sid:
+        return None
+    name = state.get("name")
+    return name.strip() if isinstance(name, str) and name.strip() and name.strip() != _INTERRUPTED_JOB_NAME else None
+
+
 def tail_titles(path: str | os.PathLike[str]) -> tuple[str, str]:
     """Read the most recent ``customTitle`` and ``aiTitle`` from the transcript tail."""
     last_custom, last_ai = "", ""
     try:
         size = os.path.getsize(path)
-        end, step, buf = size, _TITLE_TAIL_BYTES, b""
-        cap = min(size, _TITLE_TAIL_CAP)
+        end, step, carry = size, _TITLE_TAIL_BYTES, b""
         with open(path, "rb") as handle:
-            while end > 0 and size - end <= cap:
-                start = max(0, end - step)
+            while end > 0 and size - end < _TITLE_TAIL_CAP:
+                start = max(0, end - min(step, _TITLE_TAIL_CAP - (size - end)))
                 handle.seek(start)
-                buf = handle.read(end - start) + buf
-                lines = buf.decode("utf-8", "replace").split("\n")
-                candidates = lines[1:] if start > 0 else lines
-                for line in reversed(candidates):
-                    if not line:
+                lines = (handle.read(end - start) + carry).split(b"\n")
+                carry, candidates = (lines[0], lines[1:]) if start > 0 else (b"", lines)
+                for raw in reversed(candidates):
+                    if b'"customTitle"' not in raw and b'"aiTitle"' not in raw:
                         continue
-                    for key in ("customTitle", "aiTitle"):
-                        if f'"{key}"' not in line:
-                            continue
-                        if (key == "customTitle" and last_custom) or (key == "aiTitle" and last_ai):
-                            continue
-                        try:
-                            value = json.loads(line).get(key)
-                        except (ValueError, AttributeError):
-                            continue
-                        if isinstance(value, str) and value.strip():
-                            if key == "customTitle":
-                                last_custom = value.strip()
-                            else:
-                                last_ai = value.strip()
+                    try:
+                        record = json.loads(raw.decode("utf-8", "replace"))
+                    except ValueError:
+                        continue
+                    if not isinstance(record, dict):
+                        continue
+                    if not last_custom and isinstance(record.get("customTitle"), str) and record["customTitle"].strip():
+                        last_custom = record["customTitle"].strip()
+                    if not last_ai and isinstance(record.get("aiTitle"), str) and record["aiTitle"].strip():
+                        last_ai = record["aiTitle"].strip()
                     if last_custom and last_ai:
                         return last_custom, last_ai
                 if last_custom or last_ai:
                     break
-                end, step = start, step * 2
+                end, step = start, min(step * 2, 4 * 1024 * 1024)
     except OSError:
         return last_custom, last_ai
     return last_custom, last_ai
@@ -192,19 +203,7 @@ class SessionLocator:
 
     def job_name(self, sid: str) -> str | None:
         """Return the background job name recorded for a session, if any."""
-        if len(sid) < 8:
-            return None
-        state_path = self._config_dir / "jobs" / sid[:8] / "state.json"
-        try:
-            state = json.loads(state_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return None
-        if not isinstance(state, dict) or state.get("sessionId") != sid:
-            return None
-        name = state.get("name")
-        if isinstance(name, str) and name.strip() and name.strip() != _INTERRUPTED_JOB_NAME:
-            return name.strip()
-        return None
+        return read_job_name(self._config_dir / "jobs", sid)
 
     def live_sessions_map(self, *, force: bool = False) -> dict[str, dict[str, Any]]:
         """Return ``{sessionId: registration}`` for roster entries whose PID is alive (short TTL cache)."""
@@ -257,7 +256,8 @@ class SessionLocator:
         return self.live_sessions_map().get(sid)
 
     def iter_session_files(self, limit: int) -> list[tuple[float, str, Path, int]]:
-        """Return ``(mtime, sid, path, size)`` of the newest non-excluded transcripts."""
+        """Return ``(mtime, sid, path, size)`` of the newest non-excluded transcripts using bounded top-K."""
+        cap = max(1, limit)
         entries: list[tuple[float, str, Path, int]] = []
         try:
             project_dirs = os.listdir(self._sessions_root)
@@ -268,23 +268,25 @@ class SessionLocator:
                 continue
             full = self._sessions_root / name
             try:
-                children = os.listdir(full)
+                with os.scandir(full) as children:
+                    for child in children:
+                        cname = child.name
+                        if not cname.endswith(".jsonl"):
+                            continue
+                        sid = cname[:-6]
+                        if not SESSION_ID_RE.fullmatch(sid):
+                            continue
+                        try:
+                            info = child.stat()
+                        except OSError:
+                            continue
+                        entries.append((info.st_mtime, sid, Path(child.path), info.st_size))
             except OSError:
                 continue
-            for child in children:
-                if not child.endswith(".jsonl"):
-                    continue
-                sid = child[:-6]
-                if not SESSION_ID_RE.fullmatch(sid):
-                    continue
-                path = full / child
-                try:
-                    info = path.stat()
-                except OSError:
-                    continue
-                entries.append((info.st_mtime, sid, path, info.st_size))
-        entries.sort(key=lambda item: item[0], reverse=True)
-        return entries[: max(1, limit)]
+        if len(entries) <= cap:
+            entries.sort(key=lambda item: item[0], reverse=True)
+            return entries
+        return heapq.nlargest(cap, entries, key=lambda item: item[0])
 
     def list_sessions(self, limit: int = 60) -> list[dict[str, Any]]:
         """List recent sessions with live sessions pinned first, then newest first (legacy shape)."""

@@ -30,10 +30,10 @@ def _outer_text(message: dict[str, Any], index: int) -> list[dict[str, str]]:
             if block.get("type") == "text" and isinstance(block.get("text"), str) and block["text"].strip()]
 
 
-def _is_wrapped_only(text: str, wrappers: Sequence[tuple[str, str]]) -> bool:
-    """True when the text is nothing but client-injected wrapper blocks (an annotation, not a verdict)."""
+def wraps_whole_text(text: str, wrapper_pairs: Sequence[tuple[str, str]]) -> bool:
+    """True when ``text`` consists solely of repeated blocks for one verified ``(open, close)`` pair."""
     body = text.strip()
-    for opening, closing in wrappers or ():
+    for opening, closing in wrapper_pairs or ():
         pattern = _WRAPPED.get((opening, closing))
         if pattern is None:
             pattern = re.compile(r"\A(?:" + re.escape(opening) + r"[\s\S]*?" + re.escape(closing) + r"\s*)+\Z")
@@ -68,7 +68,7 @@ def locate_turn(request: dict[str, Any], *, injected_wrappers: Sequence[tuple[st
         if role == "user":
             entries = _outer_text(message, index)
             if entries:
-                wrapped = [e["ref"] for e in entries if _is_wrapped_only(e["text"], injected_wrappers)]
+                wrapped = [e["ref"] for e in entries if wraps_whole_text(e["text"], injected_wrappers)]
                 if wrapped:
                     injected.append({"message_index": index, "refs": wrapped})
                 user_text.append({"message_index": index, "entries": entries})
@@ -196,47 +196,67 @@ def _tool_pair_edges(messages: list[Any]) -> list[tuple[int, int]]:
     return edges
 
 
-def _elision_plan(messages: list[Any], keep_prefixes: Sequence[str] = ()) -> tuple[set[int], list[list[int]]]:
-    """Protected indices and elidable tool groups, oldest first.
+class _ElisionCursor:
+    def __init__(self, request: dict[str, Any], keep_prefixes: Sequence[str] = ()) -> None:
+        self.payload = copy.deepcopy(request)
+        messages = self.payload.get("messages")
+        if not isinstance(messages, list) or not messages:
+            raise Invalid("missing_messages")
+        self.messages: list[Any] = messages
+        self._keep_prefixes = keep_prefixes
+        self.protected: set[int] = set()
+        self.order: list[list[int]] = []
+        self.elided: list[int] = []
+        self.elided_set: set[int] = set()
+        self._bytes: int | None = None
 
-    Protected: the lead (message 0 through the first message opening with a keep prefix), any
-    later message opening with a keep prefix, and the current turn (last assistant onward).
-    """
-    last_assistant = max((i for i, m in enumerate(messages)
-                          if isinstance(m, dict) and m.get("role") == "assistant"), default=-1)
-    marked = [i for i, m in enumerate(messages) if _opens_with(m, keep_prefixes)]
-    lead = set(range(0, (marked[0] if marked else 0) + 1))
-    protected = lead | set(marked) | set(range(max(last_assistant, 0), len(messages)))
-    groups = disjoint_groups(len(messages), _tool_pair_edges(messages))
-    buckets: dict[int, list[int]] = {}
-    for index, key in groups.items():
-        buckets.setdefault(key, []).append(index)
-    marker_bytes = len(encoded(ELISION % 0))
-    order = [sorted(v) for _, v in sorted(buckets.items())
-             if not (set(v) & protected)
-             and any(len(encoded((messages[i] or {}).get("content"))) > marker_bytes for i in v)]
-    return protected, order
+    @property
+    def payload_bytes(self) -> int:
+        if self._bytes is None:
+            self._bytes = len(encoded(self.payload))
+        return self._bytes
 
+    def plan(self) -> None:
+        if self.protected:
+            return
+        last_asst = max((i for i, m in enumerate(self.messages)
+                         if isinstance(m, dict) and m.get("role") == "assistant"), default=-1)
+        marked = [i for i, m in enumerate(self.messages) if _opens_with(m, self._keep_prefixes)]
+        self.protected = set(range(0, (marked[0] if marked else 0) + 1)) | set(marked) | set(
+            range(max(last_asst, 0), len(self.messages)))
+        buckets: dict[int, list[int]] = {}
+        for index, key in disjoint_groups(len(self.messages), _tool_pair_edges(self.messages)).items():
+            buckets.setdefault(key, []).append(index)
+        marker_bytes = len(encoded(ELISION % 0))
+        self.order = [sorted(v) for _, v in sorted(buckets.items())
+                      if not (set(v) & self.protected)
+                      and any(len(encoded((self.messages[i] or {}).get("content"))) > marker_bytes for i in v)]
 
-def _elide_group(messages: list[Any], members: list[int], elided: list[int], elided_set: set[int]) -> int:
-    delta = 0
-    for index in members:
-        message = messages[index]
-        before = len(encoded(message.get("content")))
-        replacement = {"role": message.get("role"), "content": ELISION % before}
-        delta += len(encoded(replacement)) - len(encoded(message))
-        messages[index] = replacement
-        elided.append(index)
-        elided_set.add(index)
-    return delta
+    def step(self, target_bytes: int, overhead: int = 0) -> None:
+        self.plan()
+        cur = self.payload_bytes
+        for group in self.order:
+            remaining()
+            if cur + overhead <= target_bytes:
+                break
+            for index in group:
+                if index in self.elided_set:
+                    continue
+                msg = self.messages[index]
+                repl = {"role": msg.get("role"), "content": ELISION % len(encoded(msg.get("content")))}
+                cur += len(encoded(repl)) - len(encoded(msg))
+                self.messages[index] = repl
+                self.elided.append(index)
+                self.elided_set.add(index)
+            self._bytes = cur
 
-
-def _self_check(payload: dict[str, Any], elided: list[int]) -> None:
-    if elided:
-        try:
-            validate_request(payload)
-        except Invalid as exc:
-            raise Invalid("elision_broke_the_request_" + str(exc)) from exc
+    def finish(self) -> tuple[dict[str, Any], list[int]]:
+        if self.elided:
+            try:
+                validate_request(self.payload)
+            except Invalid as exc:
+                raise Invalid("elision_broke_the_request_" + str(exc)) from exc
+        return self.payload, self.elided
 
 
 def elide_by_bytes(request: dict[str, Any], *, target_bytes: int,
@@ -244,71 +264,32 @@ def elide_by_bytes(request: dict[str, Any], *, target_bytes: int,
     """Blank whole middle groups until the payload fits ``target_bytes`` (a search step only)."""
     if not isinstance(target_bytes, int) or target_bytes <= 0:
         raise Invalid("invalid_elision_budget")
-    payload = copy.deepcopy(request)
-    messages = payload.get("messages")
-    if not isinstance(messages, list) or not messages:
-        raise Invalid("missing_messages")
-    payload_bytes = len(encoded(payload))
-    if payload_bytes <= target_bytes:
-        return payload, []
-    _, order = _elision_plan(messages, keep_prefixes)
-    elided: list[int] = []
-    elided_set: set[int] = set()
-    for group in order:
-        remaining()
-        if payload_bytes <= target_bytes:
-            break
-        members = [i for i in group if i not in elided_set]
-        if members:
-            payload_bytes += _elide_group(messages, members, elided, elided_set)
-    _self_check(payload, elided)
-    return payload, elided
+    cur = _ElisionCursor(request, keep_prefixes)
+    if cur.payload_bytes > target_bytes:
+        cur.step(target_bytes)
+    return cur.finish()
 
 
 def elide_request(request: dict[str, Any], *, budget_tokens: int, measure: Callable[[Any], int],
                   injected_wrappers: Sequence[tuple[str, str]] = (), keep_prefixes: Sequence[str] = (),
                   out: dict[str, Any] | None = None) -> tuple[dict[str, Any], list[int]]:
-    """Shrink a copy of the request to a token budget measured by the target's own counter.
-
-    Elided messages keep their index and role; their content becomes a marker stating how much was
-    cut, so ``/messages/N/...`` evidence pointers never move. Byte deltas pick the groups to elide,
-    the injected ``measure`` decides whether the result fits (up to six rounds, each re-deriving the
-    bytes-per-token ratio from this very request). The current turn and the protected lead are never
-    elided: an oversized request fails upstream, where the caller replays the client's own bytes.
-    """
+    """Shrink a copy of the request to ``budget_tokens`` using ``measure``, preserving protected groups."""
     if not isinstance(budget_tokens, int) or budget_tokens <= 0:
         raise Invalid("invalid_elision_budget")
     if not callable(measure):
         raise Invalid("missing_token_measure")
-    payload = copy.deepcopy(request)
-    messages = payload.get("messages")
-    if not isinstance(messages, list) or not messages:
-        raise Invalid("missing_messages")
-    total = measure(payload)
+    cur = _ElisionCursor(request, keep_prefixes)
+    total = measure(cur.payload)
     if out is not None:
         out["initial_tokens"] = total
     if total <= budget_tokens:
-        return payload, []
-    protected, order = _elision_plan(messages, keep_prefixes)
-    elided: list[int] = []
-    elided_set: set[int] = set()
-    payload_bytes = len(encoded(payload))
-    wrapper_bytes = len(encoded({"request": None})) - len(encoded(None))
+        return cur.payload, []
+    overhead = len(encoded({"request": None})) - len(encoded(None))
     for _ in range(6):
         remaining()
-        target = int(budget_tokens * (payload_bytes / max(total, 1)) * 0.97)
-        for group in order:
-            remaining()
-            if payload_bytes + wrapper_bytes <= target:
-                break
-            members = [i for i in group if i not in elided_set]
-            if members:
-                payload_bytes += _elide_group(messages, members, elided, elided_set)
+        cur.step(int(budget_tokens * (cur.payload_bytes / max(total, 1)) * 0.97), overhead)
         remaining()
-        total = measure(payload)
-        if total <= budget_tokens:
+        total = measure(cur.payload)
+        if total <= budget_tokens or all(i in cur.protected or i in cur.elided_set for i in range(len(cur.messages))):
             break
-        if all(i in protected or i in elided_set for i in range(len(messages))):
-            break
-    _self_check(payload, elided)
-    return payload, elided
+    return cur.finish()

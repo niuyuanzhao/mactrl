@@ -3,16 +3,15 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
 from mpcore.process import ProcessResult
 
-from .compose import _succeeded as _ok
+from .compose import PROJECT_LABEL, _succeeded as _ok, observe_labelled_containers
 
 DockerCall = Callable[[Sequence[str], float], ProcessResult]
-PROJECT_LABEL = "com.docker.compose.project"
 LOGIN_PROJECT_PREFIX = "gemini-web-login-"
 
 
@@ -56,28 +55,34 @@ def compose_projects(docker: DockerCall, context: str) -> set[str]:
 
 
 def project_containers(docker: DockerCall, context: str, project: str, *, running_only: bool = False) -> list[str]:
-    argv = ["docker", "--context", context, "ps", "--quiet", "--filter", f"label={PROJECT_LABEL}={project}"]
-    if not running_only:
-        argv.insert(4, "--all")
-    result = docker(argv, 60)
-    if not _ok(result):
-        raise RuntimeError(f"Could not list containers of project {project}.")
-    return _lines(result)
+    """List container IDs for a Compose project; raises RuntimeError on daemon errors."""
+    return observe_labelled_containers(
+        lambda argv: docker(argv, 60), context, project=project, include_all=not running_only,
+        operation=f"List containers of project {project}",
+    )
+
+
+def plan_strays(docker: DockerCall, context: str, *, prefix: str, retained: Collection[str | None]) -> list[str]:
+    """Observe managed Compose projects matching ``prefix`` outside ``retained`` (read-only; excludes login helpers)."""
+    keep = {project for project in retained if project}
+    return sorted(p for p in compose_projects(docker, context) if p.startswith(prefix) and p not in keep)
 
 
 def down_projects(
     docker: DockerCall, context: str, projects: Iterable[str], *, remove_volumes: bool,
+    on_removed: Callable[[str], None] | None = None,
 ) -> list[str]:
-    """Stop and remove whole projects by name, verifying that no container remains."""
+    """Stop and remove whole projects by name, verifying each project is empty before invoking ``on_removed``."""
     removed = []
     for project in sorted(projects):
-        argv = ["docker", "--context", context, "compose", f"--project-name={project}", "down", "--remove-orphans"]
-        if remove_volumes:
-            argv.append("--volumes")
+        argv = ["docker", "--context", context, "compose", f"--project-name={project}", "down", "--remove-orphans",
+                *(("--volumes",) if remove_volumes else ())]
         if not _ok(docker(argv, 600)):
             raise RuntimeError(f"Compose down failed for project {project}.")
         if project_containers(docker, context, project):
             raise RuntimeError(f"Compose down left containers for project {project}.")
+        if on_removed is not None:
+            on_removed(project)
         removed.append(project)
     return removed
 

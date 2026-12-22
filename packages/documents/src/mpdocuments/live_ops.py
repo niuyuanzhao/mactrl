@@ -23,8 +23,9 @@ from urllib.parse import quote, urlsplit
 import zipfile
 
 from mpcore.fs import resolve_within_root
+from mpcore.http_guard import DirectLoopbackPolicy, direct_loopback
 from mpcore.process import ProcessResult, run_argv
-from mpcore.scoped_fs import open_scoped_directory, open_scoped_regular, open_scoped_root
+from mpcore.scoped_fs import open_beneath_root
 from mpdocuments._artifacts import _Runner
 from mpdocuments.catalog import message
 from mpdocuments.conversion import DocumentConverter
@@ -182,27 +183,19 @@ class RawViewTokenStore:
         if not rel_parts or any(part in ("", ".", "..") for part in rel_parts):
             raise LiveOpError(403, "forbidden", "invalid asset path")
         try:
-            root_fd = open_scoped_root(root_real)
-        except (OSError, ValueError) as exc:
-            raise LiveOpError(403, "forbidden", "invalid root") from exc
-        try:
-            parent_fd = open_scoped_directory(rel_parts[:-1], dir_fd=root_fd, create=False)
-            try:
-                file_fd = open_scoped_regular(rel_parts[-1], dir_fd=parent_fd)
-            finally:
-                os.close(parent_fd)
+            with open_beneath_root(root_real, rel_parts) as file_fd:
+                st = os.fstat(file_fd)
+                if st.st_size > _RAW_ASSET_MAX_BYTES:
+                    raise LiveOpError(413, "too_large", "asset exceeds size limit")
+                with os.fdopen(os.dup(file_fd), "rb") as handle:
+                    data = handle.read(_RAW_ASSET_MAX_BYTES + 1)
+                if len(data) > _RAW_ASSET_MAX_BYTES:
+                    raise LiveOpError(413, "too_large", "asset exceeds size limit")
+                return data, st
+        except LiveOpError:
+            raise
         except (OSError, ValueError) as exc:
             raise LiveOpError(403, "forbidden", "missing or unsafe asset") from exc
-        finally:
-            os.close(root_fd)
-        with os.fdopen(file_fd, "rb") as handle:
-            st = os.fstat(handle.fileno())
-            if st.st_size > _RAW_ASSET_MAX_BYTES:
-                raise LiveOpError(413, "too_large", "asset exceeds size limit")
-            data = handle.read(_RAW_ASSET_MAX_BYTES + 1)
-            if len(data) > _RAW_ASSET_MAX_BYTES:
-                raise LiveOpError(413, "too_large", "asset exceeds size limit")
-            return data, st
 
     def resolve_raw_asset(
         self,
@@ -233,23 +226,10 @@ class RawViewTokenStore:
 
         # Open and stat entry via O_DIRECTORY|O_NOFOLLOW + O_NOFOLLOW to avoid TOCTOU.
         try:
-            root_fd = open_scoped_root(root_real)
-        except (OSError, ValueError) as exc:
-            raise LiveOpError(403, "forbidden", "invalid root") from exc
-        try:
-            entry_parent_fd = open_scoped_directory(entry_parts[:-1], dir_fd=root_fd, create=False)
-            try:
-                entry_fd = open_scoped_regular(entry_parts[-1], dir_fd=entry_parent_fd)
-            finally:
-                os.close(entry_parent_fd)
-            try:
+            with open_beneath_root(root_real, entry_parts) as entry_fd:
                 entry_stat = os.fstat(entry_fd)
-            finally:
-                os.close(entry_fd)
         except (OSError, ValueError) as exc:
             raise LiveOpError(403, "forbidden", "missing asset") from exc
-        finally:
-            os.close(root_fd)
 
         if entry_stat.st_mtime_ns != claims["m"]:
             raise LiveOpError(403, "forbidden", "entry changed since token issued")
@@ -607,142 +587,135 @@ def extract_pdf_figboxes(
 
     # Verify regular non-symlink PDF via O_DIRECTORY|O_NOFOLLOW + O_NOFOLLOW and stage a copy for qpdf.
     try:
-        root_fd = open_scoped_root(root_real)
-    except (OSError, ValueError) as exc:
-        raise LiveOpError(400, "bad_request", "invalid pdf root") from exc
-    try:
-        parent_fd = open_scoped_directory(rel_parts[:-1], dir_fd=root_fd, create=False)
-        try:
-            pdf_fd = open_scoped_regular(rel_parts[-1], dir_fd=parent_fd)
-        finally:
-            os.close(parent_fd)
+        ctx = open_beneath_root(root_real, rel_parts)
+        pdf_fd = ctx.__enter__()
     except (OSError, ValueError) as exc:
         raise LiveOpError(400, "bad_request", "path must be a regular non-symlink PDF") from exc
-    finally:
-        os.close(root_fd)
-
-    with os.fdopen(pdf_fd, "rb") as src_handle:
-        st = os.fstat(src_handle.fileno())
-        cache_key = (str(root_real / canon), st.st_mtime_ns, st.st_size)
-        if runner is run_argv:
-            with _FIGBOX_CACHE_LOCK:
-                cached = _FIGBOX_CACHE.get(cache_key)
-                if cached is not None:
-                    _FIGBOX_CACHE.move_to_end(cache_key)
-                    return {"ok": True, "boxes": [dict(box) for box in cached]}
-        with TemporaryDirectory(prefix="mpdoc-figbox-") as scratch:
-            work_dir = Path(scratch).resolve()
-            staged_pdf = work_dir / "input.pdf"
-            with staged_pdf.open("xb") as dst_handle:
-                shutil.copyfileobj(src_handle, dst_handle)
-            # Pass 1: metadata only (never --json-stream-data=inline so embedded images never bloat stdout).
-            pass1_argv = [
-                "qpdf",
-                "--json=2",
-                "--json-key=pages",
-                "--json-key=qpdf",
-                "--",
-                str(staged_pdf),
-            ]
-            try:
-                res = _run_qpdf(runner, pass1_argv, cwd=work_dir, timeout=timeout)
-            except FileNotFoundError:
-                return {"ok": False, "why": "qpdf", "boxes": []}
-            if res.timed_out or res.returncode not in _QPDF_OK_CODES or not res.stdout:
-                return {"ok": False, "why": "error", "boxes": []}
-            try:
-                doc = json.loads(res.stdout.decode("utf-8", errors="replace"))
-                pages = doc.get("pages") or []
-                qpdf_section = doc["qpdf"]
-                objs = qpdf_section[1] if isinstance(qpdf_section, list) and len(qpdf_section) > 1 else {}
-            except Exception:
-                return {"ok": False, "why": "error", "boxes": []}
-
-            candidates: list[tuple[Any, Mapping[str, Any], float, float, list[str]]] = []
-            need_cids: list[str] = []
-            for pg in pages:
-                if not isinstance(pg, Mapping):
-                    continue
-                page_obj = _qpdf_val(objs, pg.get("object"))
-                if not isinstance(page_obj, Mapping):
-                    continue
-                resources = _qpdf_deref(objs, page_obj.get("/Resources"))
-                xobjects = _qpdf_deref(objs, resources.get("/XObject")) if isinstance(resources, Mapping) else None
-                if not isinstance(xobjects, Mapping) or not xobjects:
-                    continue
-                mbox = _qpdf_deref(objs, page_obj.get("/MediaBox")) or [0, 0, 612, 792]
+    try:
+        with os.fdopen(os.dup(pdf_fd), "rb") as src_handle:
+            st = os.fstat(src_handle.fileno())
+            cache_key = (str(root_real / canon), st.st_mtime_ns, st.st_size)
+            if runner is run_argv:
+                with _FIGBOX_CACHE_LOCK:
+                    cached = _FIGBOX_CACHE.get(cache_key)
+                    if cached is not None:
+                        _FIGBOX_CACHE.move_to_end(cache_key)
+                        return {"ok": True, "boxes": [dict(box) for box in cached]}
+            with TemporaryDirectory(prefix="mpdoc-figbox-") as scratch:
+                work_dir = Path(scratch).resolve()
+                staged_pdf = work_dir / "input.pdf"
+                with staged_pdf.open("xb") as dst_handle:
+                    shutil.copyfileobj(src_handle, dst_handle)
+                # Pass 1: metadata only (never --json-stream-data=inline so embedded images never bloat stdout).
+                pass1_argv = [
+                    "qpdf",
+                    "--json=2",
+                    "--json-key=pages",
+                    "--json-key=qpdf",
+                    "--",
+                    str(staged_pdf),
+                ]
                 try:
-                    width = float(mbox[2]) - float(mbox[0])
-                    height = float(mbox[3]) - float(mbox[1])
+                    res = _run_qpdf(runner, pass1_argv, cwd=work_dir, timeout=timeout)
+                except FileNotFoundError:
+                    return {"ok": False, "why": "qpdf", "boxes": []}
+                if res.timed_out or res.returncode not in _QPDF_OK_CODES or not res.stdout:
+                    return {"ok": False, "why": "error", "boxes": []}
+                try:
+                    doc = json.loads(res.stdout.decode("utf-8", errors="replace"))
+                    pages = doc.get("pages") or []
+                    qpdf_section = doc["qpdf"]
+                    objs = qpdf_section[1] if isinstance(qpdf_section, list) and len(qpdf_section) > 1 else {}
                 except Exception:
-                    continue
-                if width <= 0 or height <= 0:
-                    continue
-                cids = [c for c in (pg.get("contents") or []) if isinstance(c, str) and c.strip()]
-                if not cids:
-                    continue
-                candidates.append((pg.get("pageposfrom1"), xobjects, width, height, cids))
-                need_cids.extend(cids)
+                    return {"ok": False, "why": "error", "boxes": []}
 
-            if not candidates:
-                merged: list[dict[str, Any]] = []
-            else:
-                # Pass 2: fetch only page content streams in chunks (skipping embedded image XObjects).
-                streams: dict[str, bytes] = {}
-                missing_cids: list[str] = []
-                for cid in need_cids:
-                    entry = objs.get(f"obj:{cid}")
-                    stream = entry.get("stream") if isinstance(entry, Mapping) else None
-                    data_b64 = stream.get("data") if isinstance(stream, Mapping) else None
-                    if isinstance(data_b64, str):
-                        try:
-                            streams[cid] = base64.b64decode(data_b64)
-                            continue
-                        except Exception:
-                            pass
-                    missing_cids.append(cid)
-                if missing_cids:
-                    streams.update(
-                        _fetch_qpdf_streams(staged_pdf, missing_cids, work_dir=work_dir, runner=runner, timeout=timeout)
-                    )
-
-                rects: list[dict[str, Any]] = []
-                for page_num, xobjects, width, height, cids in candidates:
-                    body = b"".join(streams.get(cid, b"") for cid in cids)
-                    if not body:
+                candidates: list[tuple[Any, Mapping[str, Any], float, float, list[str]]] = []
+                need_cids: list[str] = []
+                for pg in pages:
+                    if not isinstance(pg, Mapping):
                         continue
-                    for xname, ctm in _pdf_placements(body):
-                        ref = xobjects.get(f"/{xname}")
-                        xo = _qpdf_val(objs, ref) if isinstance(ref, str) else None
-                        if not isinstance(xo, Mapping):
-                            continue
-                        raw_bb = _qpdf_deref(objs, xo.get("/BBox"))
-                        try:
-                            bb = [float(v) for v in raw_bb] if raw_bb else [0.0, 0.0, 1.0, 1.0]
-                        except Exception:
-                            bb = [0.0, 0.0, 1.0, 1.0]
-                        pts = (
-                            _ctm_apply(ctm, bb[0], bb[1]),
-                            _ctm_apply(ctm, bb[2], bb[1]),
-                            _ctm_apply(ctm, bb[2], bb[3]),
-                            _ctm_apply(ctm, bb[0], bb[3]),
+                    page_obj = _qpdf_val(objs, pg.get("object"))
+                    if not isinstance(page_obj, Mapping):
+                        continue
+                    resources = _qpdf_deref(objs, page_obj.get("/Resources"))
+                    xobjects = _qpdf_deref(objs, resources.get("/XObject")) if isinstance(resources, Mapping) else None
+                    if not isinstance(xobjects, Mapping) or not xobjects:
+                        continue
+                    mbox = _qpdf_deref(objs, page_obj.get("/MediaBox")) or [0, 0, 612, 792]
+                    try:
+                        width = float(mbox[2]) - float(mbox[0])
+                        height = float(mbox[3]) - float(mbox[1])
+                    except Exception:
+                        continue
+                    if width <= 0 or height <= 0:
+                        continue
+                    cids = [c for c in (pg.get("contents") or []) if isinstance(c, str) and c.strip()]
+                    if not cids:
+                        continue
+                    candidates.append((pg.get("pageposfrom1"), xobjects, width, height, cids))
+                    need_cids.extend(cids)
+
+                if not candidates:
+                    merged: list[dict[str, Any]] = []
+                else:
+                    # Pass 2: fetch only page content streams in chunks (skipping embedded image XObjects).
+                    streams: dict[str, bytes] = {}
+                    missing_cids: list[str] = []
+                    for cid in need_cids:
+                        entry = objs.get(f"obj:{cid}")
+                        stream = entry.get("stream") if isinstance(entry, Mapping) else None
+                        data_b64 = stream.get("data") if isinstance(stream, Mapping) else None
+                        if isinstance(data_b64, str):
+                            try:
+                                streams[cid] = base64.b64decode(data_b64)
+                                continue
+                            except Exception:
+                                pass
+                        missing_cids.append(cid)
+                    if missing_cids:
+                        streams.update(
+                            _fetch_qpdf_streams(staged_pdf, missing_cids, work_dir=work_dir, runner=runner, timeout=timeout)
                         )
-                        xs = [pt[0] for pt in pts]
-                        ys = [pt[1] for pt in pts]
-                        h_pct = 100.0 * (max(ys) - min(ys)) / height
-                        if h_pct < 1.5:
+
+                    rects: list[dict[str, Any]] = []
+                    for page_num, xobjects, width, height, cids in candidates:
+                        body = b"".join(streams.get(cid, b"") for cid in cids)
+                        if not body:
                             continue
-                        w_pct = 100.0 * (max(xs) - min(xs)) / width
-                        if w_pct * h_pct / 100.0 >= 85.0:
-                            continue
-                        rects.append({
-                            "page": page_num,
-                            "left": round(max(0.0, 100.0 * min(xs) / width), 2),
-                            "top": round(max(0.0, 100.0 * (height - max(ys)) / height), 2),
-                            "width": round(min(100.0, w_pct), 2),
-                            "height": round(min(100.0, h_pct), 2),
-                        })
-                merged = _merge_figure_rects(rects)
+                        for xname, ctm in _pdf_placements(body):
+                            ref = xobjects.get(f"/{xname}")
+                            xo = _qpdf_val(objs, ref) if isinstance(ref, str) else None
+                            if not isinstance(xo, Mapping):
+                                continue
+                            raw_bb = _qpdf_deref(objs, xo.get("/BBox"))
+                            try:
+                                bb = [float(v) for v in raw_bb] if raw_bb else [0.0, 0.0, 1.0, 1.0]
+                            except Exception:
+                                bb = [0.0, 0.0, 1.0, 1.0]
+                            pts = (
+                                _ctm_apply(ctm, bb[0], bb[1]),
+                                _ctm_apply(ctm, bb[2], bb[1]),
+                                _ctm_apply(ctm, bb[2], bb[3]),
+                                _ctm_apply(ctm, bb[0], bb[3]),
+                            )
+                            xs = [pt[0] for pt in pts]
+                            ys = [pt[1] for pt in pts]
+                            h_pct = 100.0 * (max(ys) - min(ys)) / height
+                            if h_pct < 1.5:
+                                continue
+                            w_pct = 100.0 * (max(xs) - min(xs)) / width
+                            if w_pct * h_pct / 100.0 >= 85.0:
+                                continue
+                            rects.append({
+                                "page": page_num,
+                                "left": round(max(0.0, 100.0 * min(xs) / width), 2),
+                                "top": round(max(0.0, 100.0 * (height - max(ys)) / height), 2),
+                                "width": round(min(100.0, w_pct), 2),
+                                "height": round(min(100.0, h_pct), 2),
+                            })
+                    merged = _merge_figure_rects(rects)
+    finally:
+        ctx.__exit__(None, None, None)
 
     if runner is run_argv:
         with _FIGBOX_CACHE_LOCK:
@@ -756,29 +729,6 @@ def extract_pdf_figboxes(
     return {"ok": True, "boxes": merged}
 
 
-def _is_loopback_host_header(host_raw: str | None) -> bool:
-    if not isinstance(host_raw, str):
-        return False
-    raw = host_raw.strip()
-    if not raw or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
-        return False
-    if "/" in raw or "@" in raw or "\\" in raw or "?" in raw or "#" in raw:
-        return False
-    try:
-        parsed = urlsplit(f"http://{raw}")
-        host = parsed.hostname
-        port = parsed.port
-    except ValueError:
-        return False
-    if parsed.username is not None or parsed.password is not None or parsed.path or parsed.query or parsed.fragment:
-        return False
-    if not host or host.rstrip(".").lower() not in ("127.0.0.1", "localhost", "::1"):
-        return False
-    if port is not None and not (1 <= port <= 65535):
-        return False
-    return True
-
-
 def check_loopback_hook_request(
     remote_ip: str | None,
     headers: Mapping[str, str],
@@ -786,27 +736,7 @@ def check_loopback_hook_request(
     serve_entrance: bool = False,
 ) -> bool:
     """Return True strictly for direct loopback non-browser, non-proxied hook requests."""
-    if serve_entrance or remote_ip not in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
-        return False
-    blocked_exact = frozenset({
-        "origin",
-        "referer",
-        "forwarded",
-        "via",
-        "x-real-ip",
-        "tailscale-user-login",
-    })
-    host_values: list[str] = []
-    for key, val in headers.items():
-        lower_key = key.lower()
-        if (
-            lower_key in blocked_exact
-            or lower_key.startswith("x-forwarded-")
-            or lower_key.startswith("sec-fetch-")
-        ):
-            return False
-        if lower_key == "host":
-            host_values.append(val)
-    if len(host_values) != 1 or not _is_loopback_host_header(host_values[0]):
-        return False
-    return True
+    pairs = list(headers.get_all()) if hasattr(headers, "get_all") else headers
+    return direct_loopback(
+        remote_ip, pairs, serve_entrance=serve_entrance, policy=DirectLoopbackPolicy.icloud(),
+    ).allowed

@@ -160,21 +160,11 @@ def _is_manual_target(
 
 
 def plan_stale(
-    specs: Iterable[ServiceSpec],
-    *,
-    anchors: Collection[str],
-    pid_of: Callable[[ServiceSpec], int | None],
-    children: Callable[[int], list[int]],
-    command: Callable[[int], str],
-    stale: Callable[[int, str | None], str | None],
-    manual_commands: Collection[str] = ("tmux",),
-    manual_labels: Collection[str] = (),
-    caller_pids: Collection[int] = (),
+    specs: Iterable[ServiceSpec], *, anchors: Collection[str], pid_of: Callable[[ServiceSpec], int | None],
+    children: Callable[[int], list[int]], command: Callable[[int], str], stale: Callable[[int, str | None], str | None],
+    manual_commands: Collection[str] = ("tmux",), manual_labels: Collection[str] = (), caller_pids: Collection[int] = (),
 ) -> list[StaleItem]:
-    """Find services running stale executables and choose the restart method for each.
-
-    `stale(pid, program)` receives each service's `configured_program` (or None).
-    """
+    """Find services running stale executables and choose the restart method for each."""
     protected = set(caller_pids)
     todo: list[StaleItem] = []
     for spec in specs:
@@ -185,26 +175,18 @@ def plan_stale(
         if not top:
             continue
         program = configured_program(spec, anchors)
-        if anchored_job:
-            for child in children(top):
-                path = stale(child, program)
-                if not path:
-                    continue
-                if top in protected or child in protected:
-                    todo.append(StaleItem(spec.label, child, path, "deferred"))
-                    break
-                manual = _is_manual_target(spec, path, command(child), manual_commands, manual_labels)
-                todo.append(StaleItem(spec.label, child, path, "manual" if manual else "sighup"))
-                break
-        else:
-            path = stale(top, program)
-            if path:
-                if top in protected:
-                    todo.append(StaleItem(spec.label, top, path, "deferred"))
-                elif _is_manual_target(spec, path, command(top), manual_commands, manual_labels):
-                    todo.append(StaleItem(spec.label, top, path, "manual"))
-                else:
-                    todo.append(StaleItem(spec.label, top, path, "privileged" if spec.domain == "system" else "kickstart"))
+        for pid in (children(top) if anchored_job else [top]):
+            path = stale(pid, program)
+            if not path:
+                continue
+            action: Action = (
+                "deferred" if (top in protected or pid in protected)
+                else "manual" if _is_manual_target(spec, path, command(pid), manual_commands, manual_labels)
+                else "sighup" if anchored_job
+                else ("privileged" if spec.domain == "system" else "kickstart")
+            )
+            todo.append(StaleItem(spec.label, pid, path, action))
+            break
     return todo
 
 
@@ -283,36 +265,20 @@ def run_stale_restart(
     calling process tree are deferred rather than signaled.
     """
 
-    def command(pid: int) -> str:
-        return command_line(pid, runner)
-
-    def stale(pid: int, program: str | None = None) -> str | None:
-        return stale_executable(pid, lambda p: running_executable(p, runner), program=program, command=command)
-
-    def pid_of(spec: ServiceSpec) -> int | None:
-        return adapter.running_pid(spec.label)
-
-    def children(pid: int) -> list[int]:
-        return child_pids(pid, runner)
-
-    # Only probe the process table when at least one service in specs is currently running.
-    running_pids = {spec.label: pid_of(spec) for spec in specs}
-    if caller_pids is not None:
-        protected = set(caller_pids)
-    elif any(pid is not None for pid in running_pids.values()):
-        protected = caller_ancestors(runner=runner)
-    else:
-        protected = {os.getpid()}
+    command = partial(command_line, runner=runner)
+    stale = lambda pid, program=None: stale_executable(  # noqa: E731
+        pid, lambda p: running_executable(p, runner), program=program, command=command
+    )
+    children = partial(child_pids, runner=runner)
+    running_pids = {spec.label: adapter.running_pid(spec.label) for spec in specs}
+    protected = (
+        set(caller_pids) if caller_pids is not None
+        else (caller_ancestors(runner=runner) if any(pid is not None for pid in running_pids.values()) else {os.getpid()})
+    )
     report = StaleReport()
     todo = plan_stale(
-        specs,
-        anchors=anchors,
-        pid_of=lambda spec: running_pids.get(spec.label),
-        children=children,
-        command=command,
-        stale=stale,
-        manual_commands=manual_commands,
-        manual_labels=manual_labels,
+        specs, anchors=anchors, pid_of=lambda s: running_pids.get(s.label), children=children,
+        command=command, stale=stale, manual_commands=manual_commands, manual_labels=manual_labels,
         caller_pids=protected,
     )
     programs = {spec.label: configured_program(spec, anchors) for spec in specs}

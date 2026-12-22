@@ -189,6 +189,31 @@ def outcome_response(outcome: RouteOutcome, dialect: str, client_stream: bool, *
     return JSONResponse(outcome.body, status_code=outcome.status, headers=outcome.headers), False
 
 
+async def run_subrequest(
+    runner: RouteRunner, route: str, payload: dict[str, Any], headers: Mapping[str, str], dialect: str, *,
+    automode_protocol: str | None = None, automode_deadline: float | None = None,
+    internal_classifier: bool = False, offload_handoff: bool = False, request_class: str | None = None,
+    retrim: Any = None, original_bytes: int | None = None, delivery: Any = None,
+    default_path: str = "/v1/messages",
+) -> Response:
+    """Run an internal routed subrequest (offload handoff or auto-mode classifier) without a second lease."""
+    raw_cls = _request_class(headers)
+    eff_cls = request_class or (
+        "internal_classifier" if internal_classifier else "offload_handoff" if offload_handoff else raw_cls
+    )
+    sub_stream = bool(payload.get("stream"))
+    inbound = InboundRequest(
+        path=_DIALECT_PATHS.get(dialect, default_path), payload=payload, headers=headers,
+        body_bytes=len(json.dumps(payload, ensure_ascii=False).encode("utf-8")),
+        client_model=str(payload.get("model") or route), routing_model=route, stream=sub_stream,
+        request_class=eff_cls, raw_request_class=raw_cls, internal_classifier=internal_classifier,
+        automode_protocol=automode_protocol, automode_deadline=automode_deadline,
+        offload_retrim=retrim, original_bytes=original_bytes, delivery=delivery if offload_handoff else None,
+    )
+    resp, _ = outcome_response(await runner.run(inbound), dialect, sub_stream)
+    return resp
+
+
 def create_gateway_app(
     config_loader: GatewayConfigLoader, *, runner: RouteRunner, barrier: AdmissionBarrier,
     telemetry: BoundedTelemetrySink, admin_token: SecretValue | None = None, max_body_bytes: int = 64 * 1024 * 1024,
@@ -281,29 +306,9 @@ def create_gateway_app(
                             return compact
                 else:
                     async def _dispatch_offload(route_name: str, sub_payload: dict[str, Any],
-                                                sub_headers: Mapping[str, str], sub_dialect: str, *,
-                                                automode_protocol: str | None = None,
-                                                internal_classifier: bool = False,
-                                                offload_handoff: bool = False,
-                                                request_class: str | None = None,
-                                                retrim: Any = None,
-                                                original_bytes: int | None = None) -> Response:
-                        raw_cls = _request_class(sub_headers)
-                        eff_cls = request_class or ("internal_classifier" if internal_classifier else
-                                                    "offload_handoff" if offload_handoff else raw_cls)
-                        sub_stream = bool(sub_payload.get("stream"))
-                        sub_inbound = InboundRequest(
-                            path=_DIALECT_PATHS.get(sub_dialect, "/v1/messages"), payload=sub_payload,
-                            headers=sub_headers, body_bytes=len(json.dumps(sub_payload, ensure_ascii=False).encode("utf-8")),
-                            client_model=str(sub_payload.get("model") or route_name), routing_model=route_name,
-                            stream=sub_stream, request_class=eff_cls, raw_request_class=raw_cls,
-                            internal_classifier=internal_classifier, automode_protocol=automode_protocol,
-                            offload_retrim=retrim, original_bytes=original_bytes,
-                            delivery=delivery if offload_handoff else None,
-                        )
-                        sub_outcome = await runner.run(sub_inbound)
-                        resp, _ = outcome_response(sub_outcome, sub_dialect, sub_stream)
-                        return resp
+                                                sub_headers: Mapping[str, str], sub_dialect: str, **opts: Any) -> Response:
+                        return await run_subrequest(runner, route_name, sub_payload, sub_headers, sub_dialect,
+                                                    delivery=delivery, **opts)
 
                     handled = await offload_wiring.handle(
                         payload=body, headers=request.headers, body_bytes=len(raw),

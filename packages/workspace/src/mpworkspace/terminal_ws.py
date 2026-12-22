@@ -13,16 +13,14 @@ from __future__ import annotations
 
 import asyncio
 import json
-import re
 from typing import Any
 from uuid import uuid4
 
 from tornado import websocket
 
-from mpcore.http_guard import check_ws_origin
 from mpcore.lease import LeaseGrant, LeaseRejectedError
-from mpworkspace.handler_base import WORK_TIMEOUT, BaseHandler
-from mpworkspace.pty_bridge import PtyTerminalService
+from mpworkspace.handler_base import WORK_TIMEOUT, BaseHandler, check_ws_origin_allowed
+from mpworkspace.pty_bridge import PtyTerminalService, iter_dec_private_modes
 from mpworkspace.ui_text import ui_text
 
 COALESCE_SECONDS = 0.004
@@ -31,7 +29,6 @@ _IMMEDIATE_FLUSH_CHARS = 65_536
 _MAX_SYNC_PENDING_CHARS = 262_144
 _SYNC_TAIL_MAX_CHARS = 24
 _EXIT_WAIT_STEPS = 25
-_SYNC_MODE_RE = re.compile(r"\x1b\[\?([0-9;]*)([hl])")
 
 
 def scan_sync_output_state(
@@ -40,31 +37,48 @@ def scan_sync_output_state(
     in_sync: bool = False,
     tail: str = "",
 ) -> tuple[bool, bool, str]:
-    """Track DEC private mode 2026 (synchronized output) across chunk boundaries.
-
-    Returns ``(in_sync, saw_sync_end, next_tail)`` where ``saw_sync_end`` is True when
-    at least one ``CSI ? 2026 l`` closed a synchronized frame during ``chunk``.
-    """
-    window = tail + chunk
+    """Track DEC private mode 2026 (synchronized output) across chunk boundaries."""
+    events, next_tail = iter_dec_private_modes(chunk, tail, max_tail=_SYNC_TAIL_MAX_CHARS)
     saw_end = False
-    last_end = 0
-    if "\x1b[?" in window:
-        for match in _SYNC_MODE_RE.finditer(window):
-            last_end = match.end()
-            params = match.group(1).split(";")
-            if "2026" in params:
-                if match.group(2) == "h":
-                    in_sync = True
-                else:
-                    in_sync = False
-                    saw_end = True
-    remainder = window[last_end:]
-    esc_idx = remainder.rfind("\x1b")
-    if esc_idx >= 0 and len(remainder) - esc_idx <= _SYNC_TAIL_MAX_CHARS:
-        next_tail = remainder[esc_idx:]
-    else:
-        next_tail = ""
+    for params, flag in events:
+        if "2026" in params:
+            in_sync = flag == "h"
+            if not in_sync:
+                saw_end = True
     return in_sync, saw_end, next_tail
+
+
+def _parse_client_action(message: str | bytes) -> tuple[str, Any]:
+    """Project legacy array, typed dict, or raw text/bytes WS frames into ``(action, arg)``."""
+    if isinstance(message, bytes):
+        return "input", message
+    try:
+        parsed = json.loads(message)
+    except ValueError:
+        return "input", message
+    if isinstance(parsed, list) and parsed and isinstance(parsed[0], str):
+        kind = parsed[0]
+        if kind == "stdin" and len(parsed) >= 2 and isinstance(parsed[1], str):
+            return "input", parsed[1]
+        if kind == "set_size" and len(parsed) >= 3 and type(parsed[1]) is int and type(parsed[2]) is int:
+            return "resize", (parsed[1], parsed[2])
+        if kind == "paste" and len(parsed) >= 2:
+            return "paste", parsed[1]
+        if kind == "selection_release":
+            return "selection_release", None
+        return "ignore", None
+    if isinstance(parsed, dict):
+        kind = parsed.get("type")
+        if kind == "input" and isinstance(parsed.get("data"), str):
+            return "input", parsed["data"]
+        if kind == "resize" and type(parsed.get("rows")) is int and type(parsed.get("cols")) is int:
+            return "resize", (parsed["rows"], parsed["cols"])
+        if kind == "paste":
+            return "paste", parsed.get("data")
+        if kind == "selection_release":
+            return "selection_release", None
+        return "ignore", None
+    return "input", message
 
 
 class TerminalSocketHandler(websocket.WebSocketHandler, BaseHandler):
@@ -105,10 +119,7 @@ class TerminalSocketHandler(websocket.WebSocketHandler, BaseHandler):
         return True
 
     def _origin_allowed(self) -> bool:
-        try:
-            return check_ws_origin(self.request.headers, self.settings["workspace_ingress"].allowed_origins).allowed
-        except ValueError:
-            return False
+        return check_ws_origin_allowed(self.request.headers, self.settings["workspace_ingress"].allowed_origins)
 
     @property
     def entrance(self) -> str:
@@ -294,36 +305,15 @@ class TerminalSocketHandler(websocket.WebSocketHandler, BaseHandler):
         if not isinstance(terminal, PtyTerminalService):
             self._send(["stdout", message.decode("utf-8", "replace") if isinstance(message, bytes) else message])
             return
-        if isinstance(message, bytes):
-            terminal.send_input(self._channel, self._client_id, generation, message)
-            return
-        try:
-            parsed = json.loads(message)
-        except ValueError:
-            parsed = None
-        if isinstance(parsed, list) and parsed and isinstance(parsed[0], str):
-            kind = parsed[0]
-            if kind == "stdin" and len(parsed) >= 2 and isinstance(parsed[1], str):
-                terminal.send_input(self._channel, self._client_id, generation, parsed[1])
-            elif kind == "set_size" and len(parsed) >= 3 and type(parsed[1]) is int and type(parsed[2]) is int:
-                terminal.resize(self._channel, self._client_id, generation, parsed[1], parsed[2])
-            elif kind == "paste" and len(parsed) >= 2:
-                await self._paste(parsed[1])
-            elif kind == "selection_release" and self._channel == "sys":
-                terminal.release_sys_selection(self._client_id, generation)
-            return
-        if isinstance(parsed, dict):
-            kind = parsed.get("type")
-            if kind == "input" and isinstance(parsed.get("data"), str):
-                terminal.send_input(self._channel, self._client_id, generation, parsed["data"])
-            elif kind == "resize" and type(parsed.get("rows")) is int and type(parsed.get("cols")) is int:
-                terminal.resize(self._channel, self._client_id, generation, parsed["rows"], parsed["cols"])
-            elif kind == "paste":
-                await self._paste(parsed.get("data"))
-            elif kind == "selection_release" and self._channel == "sys":
-                terminal.release_sys_selection(self._client_id, generation)
-            return
-        terminal.send_input(self._channel, self._client_id, generation, message)
+        action, arg = _parse_client_action(message)
+        if action == "input":
+            terminal.send_input(self._channel, self._client_id, generation, arg)
+        elif action == "resize":
+            terminal.resize(self._channel, self._client_id, generation, arg[0], arg[1])
+        elif action == "paste":
+            await self._paste(arg)
+        elif action == "selection_release" and self._channel == "sys":
+            terminal.release_sys_selection(self._client_id, generation)
 
     def close_for_restart(self) -> None:
         """Close with 1001 so the page reconnects to the surviving tmux session after a restart."""

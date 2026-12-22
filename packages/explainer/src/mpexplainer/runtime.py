@@ -20,6 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from mpcore.credentials import CredentialBroker, SecretRef
 from mpcore.fs import resolve_within_root, write_file_locked
+from mpcore.process import terminate_async_child
 from mpexplainer.settings import (
     EXPLAIN_TOOLS_SERVER_NAME, EXTERNAL_MCP_SERVER_NAME_RE, EXTERNAL_MCP_TOOL_NAME_RE,
     read_managed_settings_env, resolve_secret_env,
@@ -741,6 +742,7 @@ class _ActiveTurnState:
     allowed_transcript_sids: frozenset[str] = frozenset()
     allowed_peer_targets: frozenset[str] = frozenset()
     blocks: list[dict[str, Any]] = field(default_factory=list)
+    public_blocks: list[dict[str, Any]] = field(default_factory=list)
     streaming_index: dict[int, int] = field(default_factory=dict)
     usage: dict[str, Any] = field(default_factory=dict)
     user_uuid: str = ""
@@ -819,6 +821,7 @@ class ClaudeExplainRuntime:
         self._activity_by_id: dict[str, dict[str, Any]] = {}
         self._last_activity_at: float = 0.0
         self._generation: int = 0
+        self._idle_gen: int = 0
         self._spawned_compaction: bool | None = None
         self._waiting_peer: str = ""
         self._followup_active = False
@@ -913,9 +916,12 @@ class ClaudeExplainRuntime:
 
     def update_config(self, updates: Mapping[str, Any]) -> ExplainRuntimeConfig:
         """Validate and merge runtime configuration changes without spawning a process."""
+        old_idle = self._config.idle_timeout_s
         merged = self._config.model_dump()
         merged.update(dict(updates))
         self._config = ExplainRuntimeConfig.model_validate(merged)
+        if self._config.idle_timeout_s != old_idle and self.is_running():
+            self._schedule_idle_reaper()
         return self.config
 
     def _prepare_runtime_files(self) -> Path | None:
@@ -1168,6 +1174,8 @@ class ClaudeExplainRuntime:
                 self._phase = "waiting_peer" if self._waiting_peer else "idle"
                 self._phase_label = _PHASE_LABELS.get(self._phase, self._phase)
                 self._phase_detail = f"Waiting for {self._waiting_peer}" if self._waiting_peer else ""
+                if self.is_running():
+                    self._schedule_idle_reaper()
                 self._emit("explain_runtime_status", {"status": self.status_snapshot()})
 
     async def set_model(self, model_alias: str) -> dict[str, Any]:
@@ -1305,28 +1313,46 @@ class ClaudeExplainRuntime:
                 return False
             time.sleep(0.01)
 
+    def _detach_child(self) -> tuple[Any, int | None]:
+        self._cancel_idle_task()
+        proc, pgid = self._proc, self._proc_pgid
+        self._proc = self._proc_pgid = None
+        return proc, pgid
+
+    def _settle_stopped_state(self, *, suppress_errors: bool = False) -> None:
+        for fut in list(self._pending_controls.values()):
+            if not fut.done():
+                try:
+                    fut.set_exception(RuntimeError("ClaudeExplainRuntime process stopped"))
+                except Exception:
+                    if not suppress_errors:
+                        raise
+        self._pending_controls.clear()
+        if self._turn_done_future is not None and not self._turn_done_future.done():
+            try:
+                self._turn_done_future.set_result({
+                    "ok": False, "cancelled": True, "error": "process_stopped", "session_id": self._session_id,
+                    "blocks": self._public_blocks(), "usage": dict(self._turn.usage),
+                })
+            except Exception:
+                if not suppress_errors:
+                    raise
+        self._phase = "idle"
+
     def close_sync(self) -> None:
         """Synchronously SIGTERM/SIGKILL the live child process group and wait for its exit during teardown."""
-        for task in (self._idle_task, self._reader_task, self._stderr_task, *list(self._hook_tasks)):
+        proc, pgid = self._detach_child()
+        for task in (self._reader_task, self._stderr_task, *list(self._hook_tasks)):
             if task is not None and not task.done():
                 try:
                     task.cancel()
                 except Exception:
                     pass
-        self._idle_task = None
-        self._reader_task = None
-        self._stderr_task = None
+        self._reader_task = self._stderr_task = None
         self._hook_tasks.clear()
         self._release_lease()
-
-        proc = self._proc
-        pgid = self._proc_pgid
-        self._proc = None
-        self._proc_pgid = None
-
         if proc is not None:
-            stdin = getattr(proc, "stdin", None)
-            if stdin is not None:
+            if (stdin := getattr(proc, "stdin", None)) is not None:
                 try:
                     stdin.close()
                 except Exception:
@@ -1334,33 +1360,10 @@ class ClaudeExplainRuntime:
             pid = getattr(proc, "pid", None)
             if proc.returncode is None:
                 self._signal_sync(proc, pgid, signal.SIGTERM)
-                if isinstance(pid, int) and pid > 0:
-                    if not self._wait_exit_sync(proc, pid, 0.5):
-                        self._signal_sync(proc, pgid, signal.SIGKILL)
-                        self._wait_exit_sync(proc, pid, 0.5)
-            # Reaping stays with asyncio's child watcher (it reaps on the loop, or in its own thread once the
-            # loop is closed); reaping here would race it. The subprocess protocol then closes the transport.
-
-        for fut in list(self._pending_controls.values()):
-            if not fut.done():
-                try:
-                    fut.set_exception(RuntimeError("ClaudeExplainRuntime process stopped"))
-                except Exception:
-                    pass
-        self._pending_controls.clear()
-        if self._turn_done_future is not None and not self._turn_done_future.done():
-            try:
-                self._turn_done_future.set_result({
-                    "ok": False,
-                    "cancelled": True,
-                    "error": "process_stopped",
-                    "session_id": self._session_id,
-                    "blocks": self._public_blocks(),
-                    "usage": dict(self._turn.usage),
-                })
-            except Exception:
-                pass
-        self._phase = "idle"
+                if isinstance(pid, int) and pid > 0 and not self._wait_exit_sync(proc, pid, 0.5):
+                    self._signal_sync(proc, pgid, signal.SIGKILL)
+                    self._wait_exit_sync(proc, pid, 0.5)
+        self._settle_stopped_state(suppress_errors=True)
 
     async def _send_control_request(
         self,
@@ -1412,72 +1415,75 @@ class ClaudeExplainRuntime:
         self._cancel_idle_task()
         if self._config.idle_timeout_s <= 0:
             return
-        self._idle_task = asyncio.create_task(self._idle_reaper_loop(), name=f"explain-idle-{self._eid}")
+        idle_gen = self._idle_gen
+        child_gen = self._generation
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._idle_task = asyncio.create_task(
+            self._idle_reaper_loop(idle_gen, child_gen), name=f"explain-idle-{self._eid}"
+        )
 
     def _cancel_idle_task(self) -> None:
+        self._idle_gen += 1
         task = self._idle_task
         self._idle_task = None
-        if task is not None and task is not asyncio.current_task() and not task.done():
-            task.cancel()
+        if task is not None and not task.done():
+            try:
+                current = asyncio.current_task()
+            except RuntimeError:
+                current = None
+            if task is not current:
+                try:
+                    task.cancel()
+                except Exception:
+                    pass
 
-    async def _idle_reaper_loop(self) -> None:
+    async def _idle_reaper_loop(self, idle_gen: int, child_gen: int) -> None:
         try:
-            interval = min(60.0, max(0.05, self._config.idle_timeout_s / 4.0))
-            while self.is_running():
-                await asyncio.sleep(interval)
-                if self._turn_lock.locked() or self.is_busy() or self._waiting_peer or self._followup_active:
+            while self.is_running() and idle_gen == self._idle_gen and child_gen == self._generation:
+                timeout_s = self._config.idle_timeout_s
+                if timeout_s <= 0:
+                    return
+                last = self._last_activity_at or time.monotonic()
+                remaining = (last + timeout_s) - time.monotonic()
+                if remaining > 0:
+                    await asyncio.sleep(min(remaining, timeout_s))
                     continue
-                if self._last_activity_at and (time.monotonic() - self._last_activity_at) >= self._config.idle_timeout_s:
-                    if not self._turn_lock.locked():
-                        await self.recycle(wait_seconds=0.0)
-                        return
+                if self._turn_lock.locked() or self.is_busy() or self._waiting_peer or self._followup_active:
+                    await asyncio.sleep(min(timeout_s, 1.0))
+                    continue
+                if idle_gen != self._idle_gen or child_gen != self._generation:
+                    return
+                await self.recycle(wait_seconds=0.0)
+                return
         except asyncio.CancelledError:
             return
 
     async def _terminate_proc(self, proc: Any, pgid: int | None) -> None:
         if proc is None or proc.returncode is not None:
             return
-        signaled_group = False
-        if self._is_own_process_group(pgid) and isinstance(pgid, int):
+        group = pgid if (
+            isinstance(pgid, int) and self._is_own_process_group(pgid)
+            and pgid == getattr(proc, "pid", None) and pgid > 1 and pgid != os.getpgrp()
+        ) else None
+        if hasattr(proc, "send_signal"):
             try:
-                os.killpg(pgid, signal.SIGTERM)
-                signaled_group = True
-            except (ProcessLookupError, PermissionError, OSError):
-                signaled_group = False
-        if not signaled_group:
-            try:
-                proc.terminate()
-            except ProcessLookupError:
-                return
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=2.0)
-            return
-        except TimeoutError:
-            pass
-        if self._is_own_process_group(pgid) and isinstance(pgid, int):
-            try:
-                os.killpg(pgid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError, OSError):
-                try:
-                    proc.kill()
-                except ProcessLookupError:
-                    pass
-        else:
-            try:
-                proc.kill()
-            except ProcessLookupError:
+                await terminate_async_child(proc, pgid=group, grace=2.0)
+            except TimeoutError:
                 pass
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=2.0)
-        except TimeoutError:
-            pass
+            return
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            self._signal_sync(proc, group, sig)
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+                return
+            except TimeoutError:
+                pass
 
     async def _stop_locked(self, *, graceful: bool = True) -> None:
-        self._cancel_idle_task()
-        proc = self._proc
-        pgid = self._proc_pgid
-        self._proc = None
-        self._proc_pgid = None
+        proc, pgid = self._detach_child()
         try:
             if proc is not None and proc.returncode is None and graceful and getattr(proc, "stdin", None) is not None:
                 try:
@@ -1499,30 +1505,27 @@ class ClaudeExplainRuntime:
                 except (asyncio.CancelledError, Exception):
                     pass
         self._hook_tasks.clear()
-        self._reader_task = None
-        self._stderr_task = None
-        for fut in list(self._pending_controls.values()):
-            if not fut.done():
-                fut.set_exception(RuntimeError("ClaudeExplainRuntime process stopped"))
-        self._pending_controls.clear()
-        if self._turn_done_future is not None and not self._turn_done_future.done():
-            self._turn_done_future.set_result({
-                "ok": False,
-                "cancelled": True,
-                "error": "process_stopped",
-                "session_id": self._session_id,
-                "blocks": self._public_blocks(),
-                "usage": dict(self._turn.usage),
-            })
-        self._phase = "idle"
+        self._reader_task = self._stderr_task = None
+        self._settle_stopped_state()
         self._release_lease()
 
+    def _sync_public_block(self, index: int) -> None:
+        cleaned = {k: v for k, v in self._turn.blocks[index].items() if not k.startswith("_")}
+        if index < len(self._turn.public_blocks):
+            self._turn.public_blocks[index] = cleaned
+        else:
+            self._turn.public_blocks.append(cleaned)
+
+    def _append_turn_block(self, block: dict[str, Any]) -> int:
+        idx = len(self._turn.blocks)
+        self._turn.blocks.append(block)
+        self._sync_public_block(idx)
+        return idx
+
     def _public_blocks(self) -> list[dict[str, Any]]:
-        out: list[dict[str, Any]] = []
-        for blk in self._turn.blocks:
-            cleaned = {k: v for k, v in blk.items() if not k.startswith("_")}
-            out.append(cleaned)
-        return out
+        if len(self._turn.public_blocks) != len(self._turn.blocks):
+            self._turn.public_blocks = [{k: v for k, v in b.items() if not k.startswith("_")} for b in self._turn.blocks]
+        return list(self._turn.public_blocks)
 
     async def _stderr_loop(self) -> None:
         proc = self._proc
@@ -1793,7 +1796,7 @@ class ClaudeExplainRuntime:
             is_error = bool(frame.get("is_error"))
             result_text = str(frame.get("result") or "")
             if result_text and not any(b.get("type") == "text" and b.get("text") for b in self._turn.blocks):
-                self._turn.blocks.append({"type": "text", "text": result_text})
+                self._append_turn_block({"type": "text", "text": result_text})
             text_joined = "".join(
                 str(b.get("text") or "") for b in self._turn.blocks if b.get("type") == "text"
             )
@@ -1817,6 +1820,8 @@ class ClaudeExplainRuntime:
                 self._waiting_peer = ""
                 self._phase = "idle"
                 self._last_activity_at = time.monotonic()
+                if self.is_running():
+                    self._schedule_idle_reaper()
                 self._emit("explain_peer_followup_done", {"turn_id": self._turn.turn_id, **payload})
                 self._emit("explain_runtime_status", {"status": self.status_snapshot()})
 
@@ -1924,7 +1929,7 @@ class ClaudeExplainRuntime:
                 tu_id = str(item.get("tool_use_id") or "")
                 is_err = bool(item.get("is_error"))
                 text_out = self._extract_tool_result_text(item.get("content"))[:12000]
-                self._turn.blocks.append({
+                self._append_turn_block({
                     "type": "tool_result",
                     "tool_use_id": tu_id,
                     "is_error": is_err,
@@ -1962,15 +1967,18 @@ class ClaudeExplainRuntime:
                     tname = str(cb.get("name") or "")
                     tinput = cb.get("input") if isinstance(cb.get("input"), dict) else {}
                     if tid:
-                        existing = next(
-                            (b for b in self._turn.blocks if b.get("type") == "tool_use" and b.get("id") == tid),
+                        existing_idx = next(
+                            (i for i, b in enumerate(self._turn.blocks)
+                             if b.get("type") == "tool_use" and b.get("id") == tid),
                             None,
                         )
-                        if existing is None:
-                            self._turn.blocks.append({"type": "tool_use", "id": tid, "name": tname, "input": tinput})
+                        if existing_idx is None:
+                            self._append_turn_block({"type": "tool_use", "id": tid, "name": tname, "input": tinput})
                         else:
+                            existing = self._turn.blocks[existing_idx]
                             existing["input"] = tinput
                             existing.pop("_partial_json", None)
+                            self._sync_public_block(existing_idx)
                     if tid and tname:
                         self._record_activity(f"tool:{tid}", "tool", tname, status="running")
                         self._emit("explain_runtime_status", {"status": self.status_snapshot()})
@@ -1998,8 +2006,7 @@ class ClaudeExplainRuntime:
                 }
             else:
                 return
-            self._turn.streaming_index[idx] = len(self._turn.blocks)
-            self._turn.blocks.append(block)
+            self._turn.streaming_index[idx] = self._append_turn_block(block)
             self._emit("explain_live_delta", {"turn_id": self._turn.turn_id, "blocks": self._public_blocks()})
             return
 
@@ -2013,9 +2020,11 @@ class ClaudeExplainRuntime:
             dtype = delta.get("type")
             if dtype == "text_delta" and blk.get("type") == "text":
                 blk["text"] = blk.get("text", "") + str(delta.get("text") or "")
+                self._sync_public_block(bi)
                 self._emit("explain_live_delta", {"turn_id": self._turn.turn_id, "blocks": self._public_blocks()})
             elif dtype == "thinking_delta" and blk.get("type") == "thinking":
                 blk["thinking"] = blk.get("thinking", "") + str(delta.get("thinking") or "")
+                self._sync_public_block(bi)
                 self._emit("explain_live_delta", {"turn_id": self._turn.turn_id, "blocks": self._public_blocks()})
             elif dtype == "input_json_delta" and blk.get("type") == "tool_use":
                 blk["_partial_json"] = blk.get("_partial_json", "") + str(delta.get("partial_json") or "")
@@ -2032,4 +2041,5 @@ class ClaudeExplainRuntime:
                     except ValueError:
                         pass
                     blk.pop("_partial_json", None)
+                    self._sync_public_block(bi)
                 self._emit("explain_live_delta", {"turn_id": self._turn.turn_id, "blocks": self._public_blocks()})

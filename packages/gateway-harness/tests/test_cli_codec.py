@@ -12,7 +12,6 @@ from mpgateway_harness import (
     cli_codec,
     message_to_sse_events,
     step1_id,
-    step2_id,
 )
 from mpgateway_harness.tool_algebra import ContinuationPlan
 from test_harness_stream_integrity import _tool
@@ -279,7 +278,7 @@ def test_multi_edit_mixed_turn_one_atomic_change_and_fold(stream):
     assert turn.action == "intercept"
     second = turn.intercept.synthetic_message["content"]
     assert second == [_tool("Edit", {"file_path": _PATH, "old_string": "red red\nblue",
-                                    "new_string": "blue blue\ngreen", "replace_all": False}, id=step2_id("batch"))]
+                                    "new_string": "blue blue\ngreen", "replace_all": False}, id="batch__s2")]
     replay = _prepare(tr, _reply(history, second, "updated"))
     _, assistant, user = replay.body["messages"]
     assert assistant["content"] == calls
@@ -317,7 +316,7 @@ def test_stream_registers_sibling_plans_together_and_revalidates_changed_read():
         turn = tr.prepare_request(_reply(request, out["content"], *texts), target_model=_TARGETS["gemini"])
         assert turn.action == "intercept"
         writes = turn.intercept.synthetic_message["content"]
-        assert [(c["id"], c["name"]) for c in writes] == [(step2_id(cid), "Edit") for cid in expected]
+        assert [(c["id"], c["name"]) for c in writes] == [(f"{cid}__s2", "Edit") for cid in expected]
     final = _prepare(tr, _reply(_reply(request, out["content"], *texts), writes, "updated"))
     assert final.body["messages"][-2]["content"] == calls
     first, second = final.body["messages"][-1]["content"]
@@ -695,12 +694,12 @@ def test_multi_edit_paginates_past_trailing_system_truncation_and_folds(sys_as_l
         _tool(
             "Edit",
             {"file_path": p_small, "old_string": "old_a\nold_b", "new_string": "new_a\nnew_b", "replace_all": False},
-            id=step2_id("c_small"),
+            id="c_small__s2",
         ),
         _tool(
             "Edit",
             {"file_path": p_part, "old_string": "foo\nrest\nmid\ntail_old", "new_string": "bar\nrest\nmid\ntail_new", "replace_all": False},
-            id=step2_id("c_part"),
+            id="c_part__s2",
         ),
     ]
 
@@ -713,8 +712,8 @@ def test_multi_edit_paginates_past_trailing_system_truncation_and_folds(sys_as_l
             {
                 "role": "user",
                 "content": [
-                    {"type": "tool_result", "tool_use_id": step2_id("c_small"), "content": "Updated small.c"},
-                    {"type": "tool_result", "tool_use_id": step2_id("c_part"), "content": "Updated partial.c"},
+                    {"type": "tool_result", "tool_use_id": "c_small__s2", "content": "Updated small.c"},
+                    {"type": "tool_result", "tool_use_id": "c_part__s2", "content": "Updated partial.c"},
                 ],
             },
             {"role": "system", "content": "Here are the existing tasks:\n#1. [in_progress] Finish audit"},

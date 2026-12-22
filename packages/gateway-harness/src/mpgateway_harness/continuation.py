@@ -27,7 +27,7 @@ Also checks runtime ``Read`` output format integrity during line-scoped edits an
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
 import hashlib
@@ -38,9 +38,11 @@ import posixpath
 import re
 from threading import RLock
 import time
-from typing import TYPE_CHECKING, Any, Callable, Protocol
+from typing import TYPE_CHECKING, Any, Callable
 
+from mpcore.cache import CoalescedWriter
 from mpcore.fs import write_file_locked
+from mpcore.watch import SseEvent, SseFramer
 
 from .tool_algebra import ContinuationPlan, DirectCall, _extract_tool_result_text, _has_edit_bounds, _valid_edit_bounds
 
@@ -51,14 +53,10 @@ if TYPE_CHECKING:
 _LOGGER = logging.getLogger(__name__)
 
 
-class StateWriter(Protocol):
-    """Persistence hook for the fold/fanout/origin snapshot (e.g. a coalescing background writer)."""
+def _write_json_snapshot_atomic(path: Path, snapshot: Any) -> None:
+    write_file_locked(path, json.dumps(snapshot, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
+                      file_mode=0o600)
 
-    def changed(self) -> int: ...
-
-    def start(self) -> bool: ...
-
-    def stop(self, timeout: float = 3.0) -> bool: ...
 
 _SYSTEM_REMINDER_RE = re.compile(r"<system-reminder\b[^>]*>[\s\S]*?</system-reminder>", re.IGNORECASE)
 # Reminders are unnumbered metadata. Never strip a tag from a numbered file line.
@@ -277,18 +275,6 @@ def _unique_synth_id(orig_id: str, base_suffix: str, occupied: set[str] | Mappin
 
 def step1_id(orig_id: str) -> str:
     return _synth_id(orig_id, "s1")
-
-
-def step2_id(orig_id: str) -> str:
-    return _synth_id(orig_id, "s2")
-
-
-def recovery_read_id(orig_id: str) -> str:
-    return _synth_id(orig_id, "r1")
-
-
-def recovery_retry_id(orig_id: str) -> str:
-    return _synth_id(orig_id, "r2")
 
 
 # ── Claude Code Read Output Parser ──────────────────────────────────────────
@@ -729,166 +715,114 @@ def _compile_append(
 
 
 def try_downgrade_plan_from_reads(
-    plan: ContinuationPlan,
-    recent_reads: RecentReadIndex | None,
+    plan: ContinuationPlan, recent_reads: RecentReadIndex | None,
 ) -> DirectCall | None:
-    """Dynamically downgrade a Tier-3 ContinuationPlan to a single-step Tier-1 call
-    whenever ``recent_reads`` ALREADY holds the required un-invalidated file content!
-    """
-    if recent_reads is None:
+    """Downgrade only when uninvalidated cached Read evidence covers the operation."""
+    if recent_reads is None or plan.kind not in ("write_append", "edit_line_scoped", "multi_edit_line_scoped"):
         return None
-    orig_in = plan.orig_input
-
+    path = plan.orig_input["TargetFile"]
     if plan.kind == "write_append":
-        target_file = orig_in["TargetFile"]
-        cached = recent_reads.get_full_file(target_file)
-        if cached is None:
-            return None
-        code_content = orig_in["CodeContent"]
-        if not code_content or cached.parsed.empty_file:
-            # Empty appends short-circuit; cached emptiness cannot safely authorize a Write.
-            return None
-        call, _ = _compile_append(target_file, code_content, cached.parsed)
-        return call
-
-    if plan.kind == "edit_line_scoped":
-        target_file = orig_in["TargetFile"]
-        start = plan.meta.get("start_line")
-        end = plan.meta.get("end_line")
+        cached = recent_reads.get_full_file(path)
+    else:
+        scoped = plan.kind == "edit_line_scoped"
+        start, end = (plan.meta.get(k) for k in (("start_line", "end_line") if scoped else ("min_start", "max_end")))
         if type(start) is not int or type(end) is not int:
             return None
-        cached = recent_reads.get_covering_range(target_file, start, end)
-        if cached is None or not cached.parsed.used_numbered_format:
-            return None
-        call, _ = _compile_single_line_edit(
-            target_file,
-            cached.parsed,
-            orig_in["TargetContent"],
-            orig_in["ReplacementContent"],
-            start,
-            end,
-            allow_multiple=plan.meta.get("allow_multiple") is True,
-        )
-        return call
-
-    if plan.kind == "multi_edit_line_scoped":
-        target_file = orig_in["TargetFile"]
-        min_start = plan.meta.get("min_start")
-        max_end = plan.meta.get("max_end")
-        if type(min_start) is not int or type(max_end) is not int:
-            return None
-        if plan.meta.get("requires_full_file"):
-            cached = recent_reads.get_full_file(target_file)
-        else:
-            cached = recent_reads.get_covering_range(target_file, min_start, max_end)
-        if cached is None or not cached.parsed.used_numbered_format:
-            return None
-        call, _ = _compile_multi_line_edit(
-            target_file, cached.parsed, orig_in.get("ReplacementChunks") or [], full_file=cached.is_full_file,
-        )
-        return call
-
-    return None
+        cached = (recent_reads.get_full_file(path) if not scoped and plan.meta.get("requires_full_file") else
+                  recent_reads.get_covering_range(path, start, end))
+    if cached is None:
+        return None
+    call, _ = compile_operation("", plan, cached.parsed, mode="cached", full_file=cached.is_full_file)
+    return call
 
 
 def synthesize_step2(
-    orig_id: str,
-    plan: ContinuationPlan,
-    step1_result: dict[str, Any],
-    *,
-    drift_guard: DriftGuard | None = None,
-    external_truncated: bool = False,
+    orig_id: str, plan: ContinuationPlan, step1_result: dict[str, Any], *,
+    drift_guard: DriftGuard | None = None, external_truncated: bool = False,
     parsed_override: ParsedReadOutput | None = None,
 ) -> tuple[DirectCall | None, dict[str, Any] | None]:
-    """Given Step 1's frontend tool_result, produce either:
-    - (DirectCall, None)  -> execute Step 2 on the frontend
-    - (None, tool_result) -> short-circuit directly back to backend with folded result
-    """
-    kind = plan.kind
-    orig_in = plan.orig_input
-    is_err = bool(step1_result.get("is_error"))
+    """Build Step 2 or a short-circuit result from the matched frontend Read."""
+    return compile_operation(orig_id, plan, step1_result, external_truncated=external_truncated,
+                             parsed_override=parsed_override, drift_guard=drift_guard)
 
-    if kind in ("edit_full_file", "cli_create", "cli_append"):
-        from .cli_codec import synthesize_cli_step2
-        return synthesize_cli_step2(
-            orig_id, plan, step1_result,
-            external_truncated=external_truncated, parsed_override=parsed_override,
-        )
 
-    if kind == "write_append":
-        target_file = orig_in["TargetFile"]
-        code_content = orig_in["CodeContent"]
-        if not code_content:
-            return None, {"type": "tool_result", "tool_use_id": orig_id, "content": "No content to append."}
-        if is_err:
-            if _is_enoent_error(step1_result):
-                return DirectCall("Write", {"file_path": target_file, "content": code_content}), None
-            return None, {**deepcopy(step1_result), "tool_use_id": orig_id}
+def compile_operation(
+    call_id: str, plan: ContinuationPlan, read_evidence: dict[str, Any] | ParsedReadOutput, *,
+    mode: str = "live", full_file: bool = False, external_truncated: bool = False,
+    parsed_override: ParsedReadOutput | None = None, drift_guard: DriftGuard | None = None,
+) -> tuple[DirectCall | None, dict[str, Any] | None]:
+    """Compile a Desktop or CLI operation, keeping cached evidence non-authoritative for Write."""
+    kind, args = plan.kind, plan.orig_input
+    append = kind in ("write_append", "cli_append")
+    create = kind in ("write_no_overwrite", "cli_create")
+    scoped = kind in ("edit_line_scoped", "multi_edit_line_scoped")
+    cli = kind in ("cli_append", "cli_create", "edit_full_file")
+    if not (append or create or scoped or cli):
+        return None, _error_result(call_id, f"Unsupported continuation kind: {kind}")
+    path = args["Path" if cli else "TargetFile"]
+    payload = args["Content" if cli else "CodeContent"] if append or create else ""
+    if kind == "write_append" and not payload:
+        return None, None if mode == "cached" else {"type": "tool_result", "tool_use_id": call_id,
+                                                   "content": "No content to append."}
+    if mode == "cached":
+        if not isinstance(read_evidence, ParsedReadOutput) or create or not (append or scoped):
+            return None, None
+        parsed = read_evidence
+        if (append and parsed.empty_file) or (scoped and not parsed.used_numbered_format):
+            return None, None
+    else:
+        if not isinstance(read_evidence, dict):
+            return None, _error_result(call_id, "Missing Read result.")
+        if read_evidence.get("is_error"):
+            if (append or create) and _is_enoent_error(read_evidence):
+                return DirectCall("Write", {"file_path": path, "content": payload}), None
+            return None, {**deepcopy(read_evidence), "tool_use_id": call_id}
+        if create:
+            msg = "File already exists and Overwrite is false." if cli else (
+                f"Refusing to write {path}: file already exists and Overwrite is false.")
+            return None, _error_result(call_id, msg)
         parsed = parsed_override if parsed_override is not None else parse_claude_read_output(
-            step1_result.get("content"), external_truncated=external_truncated
+            read_evidence.get("content"), external_truncated=external_truncated,
         )
-        call, err = _compile_append(target_file, code_content, parsed)
-        return (call, None) if call is not None else (None, _error_result(orig_id, f"Cannot safely append: {err}"))
-
-    if kind == "write_no_overwrite":
-        target_file = orig_in["TargetFile"]
-        code_content = orig_in["CodeContent"]
-        if not is_err:
-            return None, _error_result(
-                orig_id,
-                f"Refusing to write {target_file}: file already exists and Overwrite is false.",
-            )
-        if _is_enoent_error(step1_result):
-            return DirectCall("Write", {"file_path": target_file, "content": code_content}), None
-        return None, {**deepcopy(step1_result), "tool_use_id": orig_id}
-
-    if kind in ("edit_line_scoped", "multi_edit_line_scoped"):
-        target_file = orig_in["TargetFile"]
-        if is_err:
-            return None, {**deepcopy(step1_result), "tool_use_id": orig_id}
-        parsed = parsed_override if parsed_override is not None else parse_claude_read_output(
-            step1_result.get("content"), external_truncated=external_truncated
-        )
+        full_file = plan.meta.get("requires_full_file") is True
+    if append:
+        call, err = _compile_append(path, payload, parsed)
+        if err is not None and not cli:
+            err = f"Cannot safely append: {err}"
+    elif kind == "edit_full_file":
         if parsed.truncated:
-            return None, _error_result(
-                orig_id,
-                f"Cannot apply line-scoped edit to {target_file}: Read window was truncated.",
-            )
-        if parsed.no_text:
-            return None, _error_result(orig_id, "Read returned no readable text for line-scoped edit.")
-        # Runtime drift check: line-scoped edits REQUIRE Claude Code's numbered Read output!
-        if not parsed.used_numbered_format and not parsed.empty_file:
-            if drift_guard is not None:
-                drift_guard.trip_runtime_halt(
-                    "read_output_format_changed",
-                    "parser:claude_read",
-                    "Non-empty Read output no longer matches expected '<line>→<text>' format; "
-                    "halting to avoid mis-indexed edits.",
-                )
-            return None, _error_result(
-                orig_id,
-                "Unrecognized Read line-number format; halted safely without editing.",
-            )
+            err = (f"Cannot apply multi-edit to {path}: file Read was truncated and could not be completed. "
+                   "Use single-target edit_file(Path, Target, Replacement) calls instead of Edits.")
+            return None, _error_result(call_id, err)
+        spans = []
+        for edit in args["Edits"]:
+            located = _locate_chunk_in_window(parsed, edit["Target"], None, None, allow_multiple=True, full_file=True)
+            if isinstance(located, str):
+                return None, _error_result(call_id, located)
+            spans.extend((lo, hi, edit["Replacement"]) for lo, hi in located)
+        call, err = _compile_window_edit(path, parsed, spans)
+    else:
+        if mode != "cached":
+            if parsed.truncated:
+                return None, _error_result(call_id, f"Cannot apply line-scoped edit to {path}: Read window was truncated.")
+            if parsed.no_text:
+                return None, _error_result(call_id, "Read returned no readable text for line-scoped edit.")
+            if not parsed.used_numbered_format and not parsed.empty_file:
+                if drift_guard is not None:
+                    drift_guard.trip_runtime_halt(
+                        "read_output_format_changed", "parser:claude_read",
+                        "Non-empty Read output no longer matches expected '<line>→<text>' format; "
+                        "halting to avoid mis-indexed edits.",
+                    )
+                return None, _error_result(call_id, "Unrecognized Read line-number format; halted safely without editing.")
         if kind == "edit_line_scoped":
             call, err = _compile_single_line_edit(
-                target_file,
-                parsed,
-                orig_in["TargetContent"],
-                orig_in["ReplacementContent"],
-                plan.meta.get("start_line"),
-                plan.meta.get("end_line"),
-                allow_multiple=plan.meta.get("allow_multiple") is True,
+                path, parsed, args["TargetContent"], args["ReplacementContent"],
+                plan.meta.get("start_line"), plan.meta.get("end_line"), allow_multiple=plan.meta.get("allow_multiple") is True,
             )
         else:
-            call, err = _compile_multi_line_edit(
-                target_file, parsed, orig_in.get("ReplacementChunks") or [],
-                full_file=plan.meta.get("requires_full_file") is True,
-            )
-        if call is not None:
-            return call, None
-        return None, _error_result(orig_id, err or "Line-scoped edit failed.")
-
-    return None, _error_result(orig_id, f"Unsupported continuation kind: {kind}")
+            call, err = _compile_multi_line_edit(path, parsed, args.get("ReplacementChunks") or [], full_file=full_file)
+    return (call, None) if call is not None or mode == "cached" else (None, _error_result(call_id, err or "Line-scoped edit failed."))
 
 
 # ── State Records & Synthetic Response Builders ─────────────────────────────
@@ -940,114 +874,6 @@ def _wall_to_monotonic(created_wall: float) -> float:
 
 
 @dataclass
-class PendingContinuation:
-    """In-flight planned multi-step turn awaiting Step 1, paginated Reads, or Step 2 results."""
-
-    turn_key: str
-    model: str
-    plans: dict[str, ContinuationPlan]
-    step1_to_orig: dict[str, str]
-    step1_calls: dict[str, DirectCall]
-    page_turns: list[dict[str, str]] = field(default_factory=list)
-    page_messages: list[dict[str, Any]] = field(default_factory=list)
-    page_accum: dict[str, _ReadAccumulator] = field(default_factory=dict)
-    completed_step1_results: dict[str, dict[str, Any]] = field(default_factory=dict)
-    completed_step1_truncated: dict[str, bool] = field(default_factory=dict)
-    completed_step1_wildcard: dict[str, bool] = field(default_factory=dict)
-    step2_to_orig: dict[str, str] = field(default_factory=dict)
-    step2_message: dict[str, Any] | None = None
-    read_results: dict[str, dict[str, Any]] = field(default_factory=dict)
-    read_truncated: dict[str, bool] = field(default_factory=dict)
-    read_wildcard: bool = False
-    resolved_results: dict[str, dict[str, Any]] = field(default_factory=dict)
-    created_wall: float = field(default_factory=time.time)
-    created_at: float = field(default_factory=time.monotonic)
-
-    def _to_json(self) -> dict[str, Any]:
-        return {
-            "tk": self.turn_key,
-            "m": self.model,
-            "pl": {k: _plan_to_json(v) for k, v in self.plans.items()},
-            "s1o": dict(self.step1_to_orig),
-            "s1c": {k: _direct_call_to_json(v) for k, v in self.step1_calls.items()},
-            "pt": [dict(t) for t in self.page_turns],
-            "pm": deepcopy(self.page_messages),
-            "pa": {k: v._to_json() for k, v in self.page_accum.items()},
-            "cr": deepcopy(self.completed_step1_results),
-            "ct": dict(self.completed_step1_truncated),
-            "cw": dict(self.completed_step1_wildcard),
-            "s2o": dict(self.step2_to_orig),
-            "s2m": deepcopy(self.step2_message),
-            "rr": deepcopy(self.read_results),
-            "rt": dict(self.read_truncated),
-            "rw": self.read_wildcard,
-            "res": deepcopy(self.resolved_results),
-            "ts": self.created_wall,
-        }
-
-    @classmethod
-    def _from_json(cls, data: Any) -> PendingContinuation | None:
-        if not isinstance(data, dict):
-            return None
-        tk, model = data.get("tk"), data.get("m")
-        raw_pl, raw_s1o, raw_s1c = data.get("pl"), data.get("s1o"), data.get("s1c")
-        if (
-            not isinstance(tk, str)
-            or not isinstance(model, str)
-            or not isinstance(raw_pl, dict)
-            or not isinstance(raw_s1o, dict)
-            or not isinstance(raw_s1c, dict)
-        ):
-            return None
-        plans: dict[str, ContinuationPlan] = {}
-        for oid, raw_p in raw_pl.items():
-            p = _plan_from_json(raw_p)
-            if not isinstance(oid, str) or p is None:
-                return None
-            plans[oid] = p
-        s1_calls: dict[str, DirectCall] = {}
-        for sid, raw_c in raw_s1c.items():
-            c = _direct_call_from_json(raw_c)
-            if not isinstance(sid, str) or c is None:
-                return None
-            s1_calls[sid] = c
-        if not all(isinstance(k, str) and isinstance(v, str) and v in plans and k in s1_calls for k, v in raw_s1o.items()):
-            return None
-        page_accum: dict[str, _ReadAccumulator] = {}
-        for oid, raw_a in (data.get("pa") or {}).items():
-            acc = _ReadAccumulator._from_json(raw_a)
-            if not isinstance(oid, str) or acc is None:
-                return None
-            page_accum[oid] = acc
-        created_wall = float(data.get("ts") or time.time())
-        page_turns = [dict(t) for t in (data.get("pt") or ()) if isinstance(t, dict)]
-        page_messages = deepcopy(data.get("pm")) if isinstance(data.get("pm"), list) else []
-        if len(page_turns) != len(page_messages):
-            return None
-        return cls(
-            turn_key=tk,
-            model=model,
-            plans=plans,
-            step1_to_orig=dict(raw_s1o),
-            step1_calls=s1_calls,
-            page_turns=page_turns,
-            page_messages=page_messages,
-            page_accum=page_accum,
-            completed_step1_results=deepcopy(data.get("cr")) if isinstance(data.get("cr"), dict) else {},
-            completed_step1_truncated={k: bool(v) for k, v in (data.get("ct") or {}).items() if isinstance(k, str)},
-            completed_step1_wildcard={k: bool(v) for k, v in (data.get("cw") or {}).items() if isinstance(k, str)},
-            step2_to_orig={k: v for k, v in (data.get("s2o") or {}).items() if isinstance(k, str) and isinstance(v, str)},
-            step2_message=deepcopy(data.get("s2m")) if isinstance(data.get("s2m"), dict) else None,
-            read_results=deepcopy(data.get("rr")) if isinstance(data.get("rr"), dict) else {},
-            read_truncated={k: bool(v) for k, v in (data.get("rt") or {}).items() if isinstance(k, str)},
-            read_wildcard=bool(data.get("rw", False)),
-            resolved_results=deepcopy(data.get("res")) if isinstance(data.get("res"), dict) else {},
-            created_wall=created_wall,
-            created_at=_wall_to_monotonic(created_wall),
-        )
-
-
-@dataclass
 class OptimisticCallRecord:
     """Lightweight record of an optimistic Tier-1 Edit eligible for on-demand recovery."""
 
@@ -1095,105 +921,152 @@ class OptimisticCallRecord:
 
 
 @dataclass
-class PendingRecovery:
-    """In-flight Tier-1 -> Tier-3 recovery micro-loop (failed Edit -> Read[s] -> retry Edit)."""
-
-    turn_key: str
-    model: str
-    # orig_id -> (OptimisticCallRecord, recovery_kind: "unread_file" | "ambiguous_match")
-    records: dict[str, tuple[OptimisticCallRecord, str]]
-    # read_id -> orig_id
-    read_to_orig: dict[str, str]
-    read_message: dict[str, Any]
+class _TurnProgress:
     page_turns: list[dict[str, str]] = field(default_factory=list)
     page_messages: list[dict[str, Any]] = field(default_factory=list)
-    page_accum: dict[str, _ReadAccumulator] = field(default_factory=dict)
-    completed_read_results: dict[str, dict[str, Any]] = field(default_factory=dict)
-    completed_read_truncated: dict[str, bool] = field(default_factory=dict)
-    # retry_id -> orig_id
-    retry_to_orig: dict[str, str] = field(default_factory=dict)
-    retry_message: dict[str, Any] | None = None
-    read_results: dict[str, dict[str, Any]] = field(default_factory=dict)
-    read_truncated: dict[str, bool] = field(default_factory=dict)
-    read_wildcard: bool = False
-    resolved_results: dict[str, dict[str, Any]] = field(default_factory=dict)
-    created_wall: float = field(default_factory=time.time)
-    created_at: float = field(default_factory=time.monotonic)
+    accumulators: dict[str, _ReadAccumulator] = field(default_factory=dict)
+    first_results: dict[str, dict[str, Any]] = field(default_factory=dict)
+    first_truncated: dict[str, bool] = field(default_factory=dict)
+    final_ids: dict[str, str] = field(default_factory=dict)
+    final_message: dict[str, Any] | None = None
+    last_results: dict[str, dict[str, Any]] = field(default_factory=dict)
+    last_truncated: dict[str, bool] = field(default_factory=dict)
+    last_wildcard: bool = False
+    resolved: dict[str, dict[str, Any]] = field(default_factory=dict)
 
-    def _to_json(self) -> dict[str, Any]:
+    def _ids(self):
+        for page in self.page_turns:
+            yield from page
+        yield from self.final_ids
+
+    def _to_json(self, final_prefix: str) -> dict[str, Any]:
         return {
-            "tk": self.turn_key,
-            "m": self.model,
-            "rec": {oid: [opt._to_json(), kind] for oid, (opt, kind) in self.records.items()},
-            "r1o": dict(self.read_to_orig),
-            "r1m": deepcopy(self.read_message),
-            "pt": [dict(t) for t in self.page_turns],
-            "pm": deepcopy(self.page_messages),
-            "pa": {k: v._to_json() for k, v in self.page_accum.items()},
-            "cr": deepcopy(self.completed_read_results),
-            "ct": dict(self.completed_read_truncated),
-            "r2o": dict(self.retry_to_orig),
-            "r2m": deepcopy(self.retry_message),
-            "rr": deepcopy(self.read_results),
-            "rt": dict(self.read_truncated),
-            "rw": self.read_wildcard,
-            "res": deepcopy(self.resolved_results),
-            "ts": self.created_wall,
+            "pt": [dict(t) for t in self.page_turns], "pm": deepcopy(self.page_messages),
+            "pa": {k: v._to_json() for k, v in self.accumulators.items()},
+            "cr": deepcopy(self.first_results), "ct": dict(self.first_truncated),
+            final_prefix + "o": dict(self.final_ids), final_prefix + "m": deepcopy(self.final_message),
+            "rr": deepcopy(self.last_results), "rt": dict(self.last_truncated),
+            "rw": self.last_wildcard, "res": deepcopy(self.resolved),
         }
 
     @classmethod
-    def _from_json(cls, data: Any) -> PendingRecovery | None:
-        if not isinstance(data, dict):
+    def _from_json(cls, data: dict[str, Any], final_prefix: str) -> _TurnProgress | None:
+        accumulators = {k: _ReadAccumulator._from_json(v) for k, v in _state_dict(data, "pa").items()}
+        if any(acc is None for acc in accumulators.values()):
             return None
-        tk, model = data.get("tk"), data.get("m")
-        raw_rec, raw_r1o, raw_r1m = data.get("rec"), data.get("r1o"), data.get("r1m")
-        if (
-            not isinstance(tk, str)
-            or not isinstance(model, str)
-            or not isinstance(raw_rec, dict)
-            or not isinstance(raw_r1o, dict)
-            or not isinstance(raw_r1m, dict)
+        raw_pages, raw_messages = data.get("pt"), data.get("pm")
+        pages = [dict(t) for t in raw_pages if isinstance(t, dict)] if isinstance(raw_pages, list) else []
+        messages = deepcopy(raw_messages) if isinstance(raw_messages, list) else []
+        if len(pages) != len(messages) or any(
+            not set(page.values()) <= accumulators.keys() or _message_calls(message, page) is None
+            for page, message in zip(pages, messages)
         ):
             return None
-        records: dict[str, tuple[OptimisticCallRecord, str]] = {}
-        for oid, pair in raw_rec.items():
-            if not isinstance(oid, str) or not isinstance(pair, list) or len(pair) != 2:
-                return None
-            opt = OptimisticCallRecord._from_json(pair[0])
-            if opt is None or not isinstance(pair[1], str):
-                return None
-            records[oid] = (opt, pair[1])
-        page_accum: dict[str, _ReadAccumulator] = {}
-        for oid, raw_a in (data.get("pa") or {}).items():
-            acc = _ReadAccumulator._from_json(raw_a)
-            if not isinstance(oid, str) or acc is None:
-                return None
-            page_accum[oid] = acc
-        page_turns = [dict(t) for t in (data.get("pt") or ()) if isinstance(t, dict)]
-        page_messages = deepcopy(data.get("pm")) if isinstance(data.get("pm"), list) else []
-        if len(page_turns) != len(page_messages):
+        final_ids = _state_dict(data, final_prefix + "o")
+        final_message = data.get(final_prefix + "m")
+        if final_message is not None and _message_calls(final_message, final_ids) is None:
             return None
-        created_wall = float(data.get("ts") or time.time())
         return cls(
-            turn_key=tk,
-            model=model,
-            records=records,
-            read_to_orig={k: v for k, v in raw_r1o.items() if isinstance(k, str) and isinstance(v, str)},
-            read_message=deepcopy(raw_r1m),
-            page_turns=page_turns,
-            page_messages=page_messages,
-            page_accum=page_accum,
-            completed_read_results=deepcopy(data.get("cr")) if isinstance(data.get("cr"), dict) else {},
-            completed_read_truncated={k: bool(v) for k, v in (data.get("ct") or {}).items() if isinstance(k, str)},
-            retry_to_orig={k: v for k, v in (data.get("r2o") or {}).items() if isinstance(k, str) and isinstance(v, str)},
-            retry_message=deepcopy(data.get("r2m")) if isinstance(data.get("r2m"), dict) else None,
-            read_results=deepcopy(data.get("rr")) if isinstance(data.get("rr"), dict) else {},
-            read_truncated={k: bool(v) for k, v in (data.get("rt") or {}).items() if isinstance(k, str)},
-            read_wildcard=bool(data.get("rw", False)),
-            resolved_results=deepcopy(data.get("res")) if isinstance(data.get("res"), dict) else {},
-            created_wall=created_wall,
-            created_at=_wall_to_monotonic(created_wall),
+            page_turns=pages, page_messages=messages, accumulators=accumulators,
+            first_results=deepcopy(_state_dict(data, "cr")),
+            first_truncated={k: bool(v) for k, v in _state_dict(data, "ct").items()},
+            final_ids=dict(final_ids), final_message=deepcopy(final_message),
+            last_results=deepcopy(_state_dict(data, "rr")),
+            last_truncated={k: bool(v) for k, v in _state_dict(data, "rt").items()},
+            last_wildcard=bool(data.get("rw")), resolved=deepcopy(_state_dict(data, "res")),
         )
+
+
+def _state_dict(data: dict[str, Any], key: str) -> dict[str, Any]:
+    value = data.get(key)
+    return value if isinstance(value, dict) else {}
+
+
+def _message_calls(message: Any, ids: Mapping[str, Any]) -> dict[str, DirectCall] | None:
+    blocks = message.get("content") if isinstance(message, dict) else None
+    if not isinstance(blocks, list) or len(blocks) != len(ids):
+        return None
+    calls = {}
+    for block in blocks:
+        if (not isinstance(block, dict) or block.get("type") != "tool_use"
+                or not isinstance(block.get("id"), str) or block["id"] not in ids
+                or not isinstance(block.get("name"), str) or not isinstance(block.get("input"), dict)):
+            return None
+        calls[block["id"]] = DirectCall(block["name"], block["input"])
+    return calls if calls.keys() == ids.keys() else None
+
+
+@dataclass
+class _RecoverySeed:
+    records: dict[str, tuple[OptimisticCallRecord, str]]
+    read_message: dict[str, Any]
+    edit_errors: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+
+@dataclass
+class _PendingTurn:
+    turn_key: str
+    model: str
+    read_ids: dict[str, str]
+    read_calls: dict[str, DirectCall]
+    plans: dict[str, ContinuationPlan] = field(default_factory=dict)
+    recovery: _RecoverySeed | None = None
+    progress: _TurnProgress = field(default_factory=_TurnProgress)
+    created_wall: float = field(default_factory=time.time)
+    created_at: float = field(default_factory=time.monotonic)
+
+    def _ids(self):
+        if self.recovery is not None:
+            yield from self.recovery.records
+        yield from self.read_ids
+        yield from self.progress._ids()
+
+    def _to_json(self) -> dict[str, Any]:
+        rec = self.recovery
+        if rec is None:
+            seed = {"pl": {k: _plan_to_json(v) for k, v in self.plans.items()},
+                    "s1o": dict(self.read_ids),
+                    "s1c": {k: _direct_call_to_json(v) for k, v in self.read_calls.items()}}
+        else:
+            seed = {"rec": {oid: [opt._to_json(), kind] for oid, (opt, kind) in rec.records.items()},
+                    "r1o": dict(self.read_ids), "r1m": deepcopy(rec.read_message),
+                    "ee": deepcopy(rec.edit_errors)}
+        return {"tk": self.turn_key, "m": self.model, **seed,
+                **self.progress._to_json("s2" if rec is None else "r2"), "ts": self.created_wall}
+
+    @classmethod
+    def _from_json(cls, data: Any, *, recovery: bool) -> _PendingTurn | None:
+        if not isinstance(data, dict) or not all(isinstance(data.get(k), str) for k in ("tk", "m")):
+            return None
+        read_ids = _state_dict(data, "r1o" if recovery else "s1o")
+        progress = _TurnProgress._from_json(data, "r2" if recovery else "s2")
+        if not read_ids or progress is None or not all(isinstance(v, str) for v in read_ids.values()):
+            return None
+        plans = {}
+        seed = None
+        if recovery:
+            records = {}
+            for oid, pair in _state_dict(data, "rec").items():
+                if not isinstance(pair, list) or len(pair) != 2 or not isinstance(pair[1], str):
+                    return None
+                opt = OptimisticCallRecord._from_json(pair[0])
+                if opt is None:
+                    return None
+                records[oid] = (opt, pair[1])
+            message = deepcopy(data.get("r1m"))
+            read_calls = _message_calls(message, read_ids)
+            if read_calls is None or not set(read_ids.values()) <= records.keys():
+                return None
+            seed = _RecoverySeed(records, message, deepcopy(_state_dict(data, "ee")))
+        else:
+            plans = {oid: _plan_from_json(plan) for oid, plan in _state_dict(data, "pl").items()}
+            read_calls = {sid: _direct_call_from_json(call) for sid, call in _state_dict(data, "s1c").items()}
+            if (not set(read_ids.values()) <= plans.keys() or not read_ids.keys() <= read_calls.keys()
+                    or None in plans.values() or None in read_calls.values()):
+                return None
+        created_wall = float(data.get("ts") or time.time())
+        return cls(data["tk"], data["m"], dict(read_ids), read_calls, plans, seed, progress,
+                   created_wall, _wall_to_monotonic(created_wall))
 
 
 @dataclass
@@ -1276,6 +1149,26 @@ def build_synthetic_step2_message(
     }
 
 
+def tool_start(index: int, call_id: str, name: str) -> tuple[str, dict[str, Any]]:
+    """Build the empty-input header for an Anthropic tool block."""
+    return ("content_block_start", {"type": "content_block_start", "index": index,
+            "content_block": {"type": "tool_use", "id": call_id, "name": name, "input": {}}})
+
+
+def tool_events(index: int, call_id: str, call: DirectCall, chunk_size: int, *,
+                already_started: bool = False) -> list[tuple[str, dict[str, Any]]]:
+    """Build a tool's JSON deltas and stop, optionally omitting its emitted header."""
+    encoded = json.dumps(call.input, ensure_ascii=False, separators=(",", ":"))
+    events = [] if already_started else [tool_start(index, call_id, call.name)]
+    events.extend(
+        ("content_block_delta", {"type": "content_block_delta", "index": index,
+         "delta": {"type": "input_json_delta", "partial_json": encoded[off:off + chunk_size]}})
+        for off in range(0, len(encoded), chunk_size)
+    )
+    events.append(("content_block_stop", {"type": "content_block_stop", "index": index}))
+    return events
+
+
 def message_to_sse_events(
     message: dict[str, Any],
     *,
@@ -1289,33 +1182,7 @@ def message_to_sse_events(
     ]
     for idx, block in enumerate(message.get("content") or ()):
         if block.get("type") == "tool_use":
-            events.append((
-                "content_block_start",
-                {
-                    "type": "content_block_start",
-                    "index": idx,
-                    "content_block": {
-                        "type": "tool_use",
-                        "id": block["id"],
-                        "name": block["name"],
-                        "input": {},
-                    },
-                },
-            ))
-            encoded = json.dumps(block.get("input", {}), ensure_ascii=False, separators=(",", ":"))
-            for off in range(0, len(encoded), json_chunk_size):
-                events.append((
-                    "content_block_delta",
-                    {
-                        "type": "content_block_delta",
-                        "index": idx,
-                        "delta": {
-                            "type": "input_json_delta",
-                            "partial_json": encoded[off:off + json_chunk_size],
-                        },
-                    },
-                ))
-            events.append(("content_block_stop", {"type": "content_block_stop", "index": idx}))
+            events.extend(tool_events(idx, block["id"], DirectCall(block["name"], block.get("input", {})), json_chunk_size))
         else:
             events.append((
                 "content_block_start",
@@ -1339,10 +1206,9 @@ def message_to_sse_events(
 
 
 def format_sse_bytes(events: list[tuple[str, dict[str, Any]]]) -> bytes:
-    chunks: list[str] = []
-    for name, obj in events:
-        chunks.append(f"event: {name}\ndata: {json.dumps(obj, ensure_ascii=False, separators=(',', ':'))}\n\n")
-    return "".join(chunks).encode("utf-8")
+    """Encode named Anthropic events as compact UTF-8 SSE frames."""
+    return b"".join(SseFramer.encode(SseEvent(event=name, data=json.dumps(obj, ensure_ascii=False, separators=(",", ":"))))
+                    for name, obj in events)
 
 
 # ── Continuation Engine ─────────────────────────────────────────────────────
@@ -1354,9 +1220,6 @@ class InterceptDecision:
 
     synthetic_message: dict[str, Any]
     sse_events: list[tuple[str, dict[str, Any]]]
-
-    def sse_bytes(self) -> bytes:
-        return format_sse_bytes(self.sse_events)
 
 
 def _recovery_bounds(args: dict[str, Any]) -> tuple[int, int] | None:
@@ -1382,6 +1245,43 @@ def _recovery_read_call(record: OptimisticCallRecord) -> DirectCall:
         off = max(1, start - 2)
         args.update(offset=off, limit=end - off + 3)
     return DirectCall("Read", args)
+
+
+def _recovery_is_append(opt: OptimisticCallRecord) -> bool:
+    return opt.orig_name == "write_to_file" and opt.orig_input.get("Append") is True
+
+
+def _synthesize_recovery(oid: str, opt: OptimisticCallRecord, kind: str, read_result: dict[str, Any],
+                         truncated: bool, parsed: ParsedReadOutput | None,
+                         drift_guard: DriftGuard | None) -> tuple[DirectCall | None, dict[str, Any] | None]:
+    if read_result.get("is_error"):
+        return None, {**deepcopy(read_result), "tool_use_id": oid}
+    orig = opt.orig_input
+    path = opt.emitted_call.input["file_path"]
+    is_append = _recovery_is_append(opt)
+    if kind == "unread_file" and _recovery_bounds(orig) is None and not is_append:
+        return opt.emitted_call, None
+    if parsed is None:
+        parsed = parse_claude_read_output(read_result.get("content"), external_truncated=truncated)
+    if is_append:
+        call, err = _compile_append(path, orig["CodeContent"], parsed)
+        if call is not None and call != opt.emitted_call:
+            call, err = None, "File changed since the cached Read; retry the append."
+    elif parsed.truncated or parsed.no_text:
+        call, err = None, "Cannot recover edit: Read was truncated or returned no text."
+    elif not parsed.used_numbered_format and not parsed.empty_file:
+        if drift_guard is not None:
+            drift_guard.trip_runtime_halt("read_output_format_changed", "parser:claude_read",
+                                          "Unrecognized Read output format during scoped-edit recovery.")
+        call, err = None, "Unrecognized Read format; halted."
+    elif opt.orig_name == "multi_replace_file_content":
+        call, err = _compile_multi_line_edit(path, parsed, orig["ReplacementChunks"],
+                                             full_file="limit" not in _recovery_read_call(opt).input)
+    else:
+        call, err = _compile_single_line_edit(path, parsed, orig["TargetContent"], orig["ReplacementContent"],
+                                              orig.get("StartLine"), orig.get("EndLine"),
+                                              allow_multiple=orig.get("AllowMultiple") is True)
+    return (call, None) if call is not None else (None, _error_result(oid, err or "Could not disambiguate edit."))
 
 
 def _replay_message(message: dict[str, Any]) -> InterceptDecision:
@@ -1425,10 +1325,23 @@ def _matches_emitted_calls(assistant: Any, calls: dict[str, DirectCall]) -> bool
     return seen == calls.keys()
 
 
-def _matches_synthetic_message(assistant: Any, message: dict[str, Any]) -> bool:
-    return _matches_emitted_calls(assistant, {
-        block["id"]: DirectCall(block["name"], block["input"]) for block in message["content"]
-    })
+@dataclass(frozen=True)
+class _MatchedReply:
+    prior: Any
+    results: dict[str, dict[str, Any]]
+    interrupted: bool
+    trunc_paths: frozenset[str]
+    wildcard: bool
+
+    def _matches(self, ids: Mapping[str, Any], calls: dict[str, DirectCall] | None) -> bool:
+        return calls is not None and ids.keys() <= self.results.keys() and _matches_emitted_calls(self.prior, calls)
+
+    def _truncated(self, path: Any) -> bool:
+        return _is_path_externally_truncated(path, self.trunc_paths, self.wildcard)
+
+    def _same_read(self, progress: _TurnProgress, truncated: dict[str, bool]) -> bool:
+        return (bool(progress.last_results) and _same_read_results(self.results, progress.last_results)
+                and truncated == progress.last_truncated and self.wildcard == progress.last_wildcard)
 
 
 class ContinuationEngine:
@@ -1441,7 +1354,7 @@ class ContinuationEngine:
         max_folded: int = 512,
         pending_ttl_s: float = 1800.0,
         state_path: str | Path | None = None,
-        writer_factory: Callable[[Path, Callable[[], Any]], StateWriter] | None = None,
+        writer_factory: Callable[[Path, Callable[[], Any]], CoalescedWriter] | None = None,
     ) -> None:
         self._lock = RLock()
         self._max_pending = max(1, max_pending)
@@ -1449,28 +1362,34 @@ class ContinuationEngine:
         self._pending_ttl_s = pending_ttl_s
         self._state_path = Path(state_path) if state_path else None
 
-        # Planned multi-step pending turns
-        self._pending: OrderedDict[str, PendingContinuation] = OrderedDict()
-        self._id_to_pending: dict[str, list[str]] = {}
+        # Ordered planned and recovery partitions, each with its own synthetic-ID index.
+        self._turns: dict[str, tuple[OrderedDict[str, _PendingTurn], dict[str, list[str]]]] = {
+            field: (OrderedDict(), {}) for field in ("pending", "recoveries")
+        }
 
         # Optimistic Tier-1 Edit candidates eligible for on-demand Tier-3 upgrade
         # Keyed by call_id -> bounded list (disambiguated by emitted_call to avoid cross-session collisions)
         self._optimistic: OrderedDict[str, list[OptimisticCallRecord]] = OrderedDict()
 
-        # In-flight Tier-1 -> Tier-3 recovery loops
-        self._recoveries: OrderedDict[str, PendingRecovery] = OrderedDict()
-        self._id_to_recovery: dict[str, list[str]] = {}
-
         # Bounded LRU completed fold table (planned + recovery)
         self._folded: OrderedDict[str, FoldedTurnRecord] = OrderedDict()
-        # Bounded LRU fanout metadata
+        # Bounded LRU metadata partitions (fanout & call origins share one LRU helper)
         self._fanout_meta: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._call_origins: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._meta_partitions: dict[str, OrderedDict[str, dict[str, Any]]] = {
+            "fanout": self._fanout_meta,
+            "origins": self._call_origins,
+        }
+        # Cached anchor_id -> [FoldedTurnRecord] invalidated on fold mutations/evictions.
+        self._anchor_index_cache: dict[str, list[FoldedTurnRecord]] | None = None
 
-        if self._state_path is not None:
+        self._state_version = 0
+        self._writer: CoalescedWriter | None = None
+        if (path := self._state_path) is not None:
             self._load_state()
-        self._writer = (writer_factory(self._state_path, self.state_snapshot)
-                        if self._state_path is not None and writer_factory is not None else None)
+            self._writer = (writer_factory(path, self.state_snapshot) if writer_factory is not None else
+                            CoalescedWriter(lambda _version, data: _write_json_snapshot_atomic(path, data),
+                                            snapshot=self.state_snapshot, sync_mode=True))
 
     def state_snapshot(self) -> dict[str, Any]:
         """Versioned persistence snapshot of folds, fanout/origin metadata, and in-flight continuations."""
@@ -1481,8 +1400,7 @@ class ContinuationEngine:
                 "folded": {k: v.to_json() for k, v in self._folded.items()},
                 "fanout": deepcopy(dict(self._fanout_meta)),
                 "origins": deepcopy(dict(self._call_origins)),
-                "pending": [v._to_json() for v in self._pending.values()],
-                "recoveries": [v._to_json() for v in self._recoveries.values()],
+                **{field: [v._to_json() for v in records.values()] for field, (records, _) in self._turns.items()},
                 "optimistic": [
                     rec._to_json()
                     for recs in self._optimistic.values()
@@ -1491,8 +1409,9 @@ class ContinuationEngine:
             }
 
     def start(self) -> bool:
-        """Start background persistence (no-op without a writer factory)."""
-        return self._writer.start() if self._writer is not None else False
+        """Start background persistence (no-op with standalone synchronous persistence)."""
+        with self._lock:
+            return self._writer.start() if self._writer is not None else False
 
     def stop(self, timeout: float = 3.0) -> bool:
         """Flush and stop background persistence."""
@@ -1518,8 +1437,8 @@ class ContinuationEngine:
 
     def _occupied_ids_locked(self, extra_used: set[str] | frozenset[str] = frozenset()) -> set[str]:
         occupied: set[str] = set(extra_used)
-        occupied.update(self._id_to_pending)
-        occupied.update(self._id_to_recovery)
+        for _, index in self._turns.values():
+            occupied.update(index)
         for rec in self._folded.values():
             occupied.update(rec.anchor_to_backend_call)
             occupied.update(rec.read_to_orig)
@@ -1542,32 +1461,27 @@ class ContinuationEngine:
             self._evict_expired_locked()
             return self._alloc_synth_id_locked(orig_id, "s1", extra_used)
 
-    def _index_pending_locked(self, pending: PendingContinuation) -> None:
-        key = pending.turn_key
-        for sid in pending.step1_to_orig:
-            self._index_add(self._id_to_pending, sid, key)
-        for pt in pending.page_turns:
-            for sid in pt:
-                self._index_add(self._id_to_pending, sid, key)
-        for sid in pending.step2_to_orig:
-            self._index_add(self._id_to_pending, sid, key)
+    def _keep_turn_locked(self, turn: _PendingTurn) -> None:
+        records, index = self._turns["recoveries" if turn.recovery is not None else "pending"]
+        key = turn.turn_key
+        self._drop_turn_locked(records, index, key)
+        records[key] = turn
+        for sid in turn._ids():
+            self._index_add(index, sid, key)
+        if len(records) > self._max_pending:
+            self._drop_turn_locked(records, index, next(iter(records)))
 
-    def _index_recovery_locked(self, rec: PendingRecovery) -> None:
-        key = rec.turn_key
-        for sid in (*rec.records, *rec.read_to_orig):
-            self._index_add(self._id_to_recovery, sid, key)
-        for pt in rec.page_turns:
-            for sid in pt:
-                self._index_add(self._id_to_recovery, sid, key)
-        for sid in rec.retry_to_orig:
-            self._index_add(self._id_to_recovery, sid, key)
+    def _drop_turn_locked(self, records, index, key: str) -> None:
+        turn = records.pop(key, None)
+        if turn is not None:
+            for sid in turn._ids():
+                self._index_remove(index, sid, key)
 
     def _evict_expired_locked(self) -> None:
         now = time.monotonic()
-        for key in [k for k, v in self._pending.items() if (now - v.created_at) > self._pending_ttl_s]:
-            self._drop_pending_locked(key)
-        for key in [k for k, v in self._recoveries.items() if (now - v.created_at) > self._pending_ttl_s]:
-            self._drop_recovery_locked(key)
+        for records, index in self._turns.values():
+            for key in [k for k, v in records.items() if (now - v.created_at) > self._pending_ttl_s]:
+                self._drop_turn_locked(records, index, key)
         for cid in list(self._optimistic):
             kept = [r for r in self._optimistic[cid] if (now - r.created_at) <= self._pending_ttl_s]
             if kept:
@@ -1575,52 +1489,19 @@ class ContinuationEngine:
             else:
                 self._optimistic.pop(cid, None)
 
-    def _drop_pending_locked(self, key: str) -> PendingContinuation | None:
-        item = self._pending.pop(key, None)
-        if item is None:
-            return None
-        for sid in item.step1_to_orig:
-            self._index_remove(self._id_to_pending, sid, key)
-        for pt in item.page_turns:
-            for sid in pt:
-                self._index_remove(self._id_to_pending, sid, key)
-        for sid in item.step2_to_orig:
-            self._index_remove(self._id_to_pending, sid, key)
-        return item
-
-    def _drop_recovery_locked(self, key: str) -> PendingRecovery | None:
-        item = self._recoveries.pop(key, None)
-        if item is None:
-            return None
-        for sid in (*item.records, *item.read_to_orig):
-            self._index_remove(self._id_to_recovery, sid, key)
-        for pt in item.page_turns:
-            for sid in pt:
-                self._index_remove(self._id_to_recovery, sid, key)
-        for sid in item.retry_to_orig:
-            self._index_remove(self._id_to_recovery, sid, key)
-        return item
-
     def _save_state_locked(self) -> None:
-        if self._state_path is None:
-            return
         if self._writer is not None:
-            self._writer.changed()
-            return
-        try:
-            self._state_path.parent.mkdir(parents=True, exist_ok=True)
-            data = json.dumps(self.state_snapshot(), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-            write_file_locked(self._state_path, data, mode="atomic", file_mode=0o600)
-        except OSError as exc:
-            # Fold persistence degrades gracefully: in-memory folds stay authoritative.
-            _LOGGER.warning("Continuation fold state write failed: %s", type(exc).__name__)
+            self._state_version += 1
+            self._writer.mark_dirty(self._state_version)
+            if (error := self._writer.last_error) and not self._writer.stats()["running"]:
+                _LOGGER.warning("Continuation fold state write failed: %s", error)
 
     def _load_state(self) -> None:
         if self._state_path is None or not self._state_path.is_file():
             return
         try:
             doc = json.loads(self._state_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             return
         if not isinstance(doc, dict) or doc.get("v") not in (1, 2, 3):
             return
@@ -1628,6 +1509,7 @@ class ContinuationEngine:
             rec = FoldedTurnRecord.from_json(raw)
             if rec is not None:
                 self._folded[k] = rec
+        self._anchor_index_cache = None
         for k, raw in (doc.get("fanout") or {}).items():
             if isinstance(raw, dict):
                 self._fanout_meta[k] = raw
@@ -1640,20 +1522,11 @@ class ContinuationEngine:
                         self._call_origins.popitem(last=False)
 
         now_wall = time.time()
-        for raw in doc.get("pending") or ():
-            item = PendingContinuation._from_json(raw)
-            if item is not None and (now_wall - item.created_wall) <= self._pending_ttl_s:
-                self._pending[item.turn_key] = item
-                self._index_pending_locked(item)
-                while len(self._pending) > self._max_pending:
-                    self._drop_pending_locked(next(iter(self._pending)))
-        for raw in doc.get("recoveries") or ():
-            item = PendingRecovery._from_json(raw)
-            if item is not None and (now_wall - item.created_wall) <= self._pending_ttl_s:
-                self._recoveries[item.turn_key] = item
-                self._index_recovery_locked(item)
-                while len(self._recoveries) > self._max_pending:
-                    self._drop_recovery_locked(next(iter(self._recoveries)))
+        for field in self._turns:
+            for raw in doc.get(field) or ():
+                item = _PendingTurn._from_json(raw, recovery=field == "recoveries")
+                if item is not None and (now_wall - item.created_wall) <= self._pending_ttl_s:
+                    self._keep_turn_locked(item)
         for raw in doc.get("optimistic") or ():
             opt = OptimisticCallRecord._from_json(raw)
             if opt is not None and (now_wall - opt.created_wall) <= self._pending_ttl_s:
@@ -1665,29 +1538,23 @@ class ContinuationEngine:
                 while len(self._optimistic) > self._max_pending:
                     self._optimistic.popitem(last=False)
 
-    def record_fanout_meta(self, parent_id: str, orig_name: str, orig_input: dict[str, Any]) -> None:
+    def remember_meta(self, partition: str, key: str, orig_name: str, orig_input: dict[str, Any]) -> None:
+        """Record one LRU-bounded ``orig_name``/``orig_input`` entry in ``partition`` (``fanout`` or ``origins``)."""
+        store = self._meta_partitions[partition]
         with self._lock:
-            self._fanout_meta[parent_id] = {"orig_name": orig_name, "orig_input": deepcopy(orig_input)}
-            self._fanout_meta.move_to_end(parent_id)
-            while len(self._fanout_meta) > self._max_folded:
-                self._fanout_meta.popitem(last=False)
+            store[key] = {"orig_name": orig_name, "orig_input": deepcopy(orig_input)}
+            store.move_to_end(key)
+            while len(store) > self._max_folded:
+                store.popitem(last=False)
             self._save_state_locked()
 
-    def get_fanout_meta(self) -> dict[str, dict[str, Any]]:
+    def get_meta(self, partition: str, keys: Iterable[str] | None = None) -> dict[str, dict[str, Any]]:
+        """Return a deep-copied snapshot of ``partition``, optionally filtered to ``keys``."""
+        store = self._meta_partitions[partition]
         with self._lock:
-            return deepcopy(dict(self._fanout_meta))
-
-    def record_call_origin(self, call_id: str, orig_name: str, orig_input: dict[str, Any]) -> None:
-        with self._lock:
-            self._call_origins[call_id] = {"orig_name": orig_name, "orig_input": deepcopy(orig_input)}
-            self._call_origins.move_to_end(call_id)
-            while len(self._call_origins) > self._max_folded:
-                self._call_origins.popitem(last=False)
-            self._save_state_locked()
-
-    def get_call_origins(self) -> dict[str, dict[str, Any]]:
-        with self._lock:
-            return deepcopy(dict(self._call_origins))
+            if keys is None:
+                return deepcopy(dict(store))
+            return {k: deepcopy(store[k]) for k in keys if k in store}
 
     def register_optimistic_calls(self, records: list[OptimisticCallRecord]) -> None:
         """Record optimistic Tier-1 Edit calls that may upgrade locally if frontend rejects them."""
@@ -1734,84 +1601,57 @@ class ContinuationEngine:
                     orig_to_s1[oid] = sid
             s1_to_orig = {s1: oid for oid, s1 in orig_to_s1.items()}
             base_key = "|".join(sorted(s1_to_orig))
-            turn_key = base_key
-            if turn_key in self._pending:
-                existing = self._pending[turn_key]
-                new_calls = {sid: plans[oid].step1 for sid, oid in s1_to_orig.items()}
-                same_turn = (
-                    existing.step1_calls.keys() == new_calls.keys()
-                    and all(
-                        existing.step1_calls[sid].name == new_calls[sid].name
-                        and _same_json_value(existing.step1_calls[sid].input, new_calls[sid].input)
-                        for sid in new_calls
-                    )
-                )
-                if same_turn:
-                    self._drop_pending_locked(turn_key)
-                else:
-                    k = 2
-                    while f"{base_key}#{k}" in self._pending:
-                        k += 1
+            pending, index = self._turns["pending"]
+            new_calls = {sid: plans[oid].step1 for sid, oid in s1_to_orig.items()}
+            existing_key = next((key for key in index.get(next(iter(new_calls)), ())
+                                 if pending[key].read_calls.keys() == new_calls.keys()
+                                 and all(pending[key].read_calls[sid].name == call.name
+                                         and _same_json_value(pending[key].read_calls[sid].input, call.input)
+                                         for sid, call in new_calls.items())), None)
+            turn_key = existing_key if existing_key is not None else base_key
+            if existing_key is not None:
+                existing = pending[existing_key]
+                if (existing.model == model and existing.read_ids == s1_to_orig
+                        and existing.plans.keys() == plans.keys()
+                        and all(_same_json_value(_plan_to_json(existing.plans[oid]), _plan_to_json(plan))
+                                for oid, plan in plans.items())):
+                    return orig_to_s1
+            else:
+                k = 2
+                while turn_key in pending:
                     turn_key = f"{base_key}#{k}"
-            pending = PendingContinuation(
-                turn_key=turn_key,
-                model=model,
-                plans=deepcopy(plans),
-                step1_to_orig=s1_to_orig,
-                step1_calls={sid: deepcopy(plans[oid].step1) for sid, oid in s1_to_orig.items()},
-            )
-            self._pending[turn_key] = pending
-            self._index_pending_locked(pending)
-            while len(self._pending) > self._max_pending:
-                self._drop_pending_locked(next(iter(self._pending)))
+                    k += 1
+            self._keep_turn_locked(_PendingTurn(
+                turn_key, model, s1_to_orig, deepcopy(new_calls), plans=deepcopy(plans),
+            ))
             self._save_state_locked()
         return orig_to_s1
 
-    def _store_fold_locked(self, key: str, rec: FoldedTurnRecord) -> None:
-        self._folded[key] = rec
-        self._folded.move_to_end(key)
-        while len(self._folded) > self._max_folded:
-            self._folded.popitem(last=False)
+    def _finish_turn_locked(self, turn: _PendingTurn, *, fold: bool = True) -> None:
+        recovery = turn.recovery
+        key = turn.turn_key
+        if fold:
+            progress = turn.progress
+            anchors = ((oid, oid, opt) for oid, (opt, _) in recovery.records.items()) if recovery else (
+                (sid, oid, turn.plans[oid]) for sid, oid in turn.read_ids.items()
+            )
+            self._folded[key] = FoldedTurnRecord(
+                mode="recovery" if recovery else "planned",
+                anchor_to_backend_call={
+                    sid: {"type": "tool_use", "id": oid, "name": op.orig_name, "input": deepcopy(op.orig_input)}
+                    for sid, oid, op in anchors
+                },
+                read_to_orig=dict(turn.read_ids) if recovery else {},
+                page_turns=deepcopy(progress.page_turns), final_to_orig=dict(progress.final_ids),
+                short_circuit_results=deepcopy(progress.resolved),
+            )
+            self._folded.move_to_end(key)
+            while len(self._folded) > self._max_folded:
+                self._folded.popitem(last=False)
+            self._anchor_index_cache = None
+        records, index = self._turns["recoveries" if recovery is not None else "pending"]
+        self._drop_turn_locked(records, index, key)
         self._save_state_locked()
-
-    def _record_planned_fold_locked(self, pending: PendingContinuation) -> None:
-        anchor_map = {
-            s1: {
-                "type": "tool_use",
-                "id": oid,
-                "name": pending.plans[oid].orig_name,
-                "input": deepcopy(pending.plans[oid].orig_input),
-            }
-            for s1, oid in pending.step1_to_orig.items()
-        }
-        rec = FoldedTurnRecord(
-            mode="planned",
-            anchor_to_backend_call=anchor_map,
-            page_turns=[dict(pt) for pt in pending.page_turns],
-            final_to_orig=dict(pending.step2_to_orig),
-            short_circuit_results=deepcopy(pending.resolved_results),
-        )
-        self._store_fold_locked(pending.turn_key, rec)
-
-    def _record_recovery_fold_locked(self, recovery: PendingRecovery) -> None:
-        anchor_map = {
-            oid: {
-                "type": "tool_use",
-                "id": oid,
-                "name": opt_rec.orig_name,
-                "input": deepcopy(opt_rec.orig_input),
-            }
-            for oid, (opt_rec, _) in recovery.records.items()
-        }
-        rec = FoldedTurnRecord(
-            mode="recovery",
-            anchor_to_backend_call=anchor_map,
-            read_to_orig=dict(recovery.read_to_orig),
-            page_turns=[dict(pt) for pt in recovery.page_turns],
-            final_to_orig=dict(recovery.retry_to_orig),
-            short_circuit_results=deepcopy(recovery.resolved_results),
-        )
-        self._store_fold_locked(recovery.turn_key, rec)
 
     def check_intercept(
         self,
@@ -1860,37 +1700,14 @@ class ContinuationEngine:
         with self._lock:
             self._evict_expired_locked()
 
-            # ── 1. Check active planned multi-step continuations ──
-            candidate_pending: list[str] = []
-            for t in results_by_id:
-                for key in self._id_to_pending.get(t, ()):
-                    if key not in candidate_pending:
-                        candidate_pending.append(key)
-            for matched_pending in candidate_pending:
-                if matched_pending not in self._pending:
-                    continue
-                handled, decision = self._handle_planned_locked(
-                    matched_pending, request, prior, results_by_id,
-                    has_user_interrupt_text, drift_guard, trunc_paths, trunc_wildcard,
-                )
-                if handled:
-                    return decision
-
-            # ── 2. Check active Tier-1 -> Tier-3 recovery micro-loops ──
-            candidate_rec: list[str] = []
-            for t in results_by_id:
-                for key in self._id_to_recovery.get(t, ()):
-                    if key not in candidate_rec:
-                        candidate_rec.append(key)
-            for matched_rec in candidate_rec:
-                if matched_rec not in self._recoveries:
-                    continue
-                handled, decision = self._handle_recovery_locked(
-                    matched_rec, request, prior, results_by_id,
-                    has_user_interrupt_text, drift_guard, trunc_paths, trunc_wildcard,
-                )
-                if handled:
-                    return decision
+            reply = _MatchedReply(prior, results_by_id, has_user_interrupt_text, trunc_paths, trunc_wildcard)
+            for records, index in self._turns.values():
+                keys = dict.fromkeys(key for cid in results_by_id for key in index.get(cid, ()))
+                for key in keys:
+                    if key in records:
+                        handled, decision = self._advance_turn_locked(records[key], reply, request, drift_guard)
+                        if handled:
+                            return decision
 
             # ── 3. Check optimistic Tier-1 Edit results for recoverable upgrade! ──
             if has_user_interrupt_text:
@@ -1937,26 +1754,21 @@ class ContinuationEngine:
 
             base_key = "rec|" + "|".join(sorted(recoverable))
             turn_key = base_key
-            if turn_key in self._recoveries or turn_key in self._folded:
+            recoveries, _ = self._turns["recoveries"]
+            if turn_key in recoveries or turn_key in self._folded:
                 k = 2
-                while f"{base_key}#{k}" in self._recoveries or f"{base_key}#{k}" in self._folded:
+                while f"{base_key}#{k}" in recoveries or f"{base_key}#{k}" in self._folded:
                     k += 1
                 turn_key = f"{base_key}#{k}"
             model = str(request.get("model") or next(iter(recoverable.values()))[0].model)
-            rec_state = PendingRecovery(
-                turn_key=turn_key,
-                model=model,
-                records=recoverable,
-                read_to_orig=read_to_orig,
-                read_message=build_synthetic_step2_message(model, read_calls),
-            )
-            self._recoveries[turn_key] = rec_state
-            self._index_recovery_locked(rec_state)
-            while len(self._recoveries) > self._max_pending:
-                self._drop_recovery_locked(next(iter(self._recoveries)))
+            read_message = build_synthetic_step2_message(model, read_calls)
+            self._keep_turn_locked(_PendingTurn(
+                turn_key, model, read_to_orig, dict(read_calls),
+                recovery=_RecoverySeed(recoverable, read_message,
+                                       {oid: deepcopy(results_by_id[oid]) for oid in recoverable}),
+            ))
             self._save_state_locked()
-
-            return _replay_message(rec_state.read_message)
+            return _replay_message(read_message)
 
     def _pop_one_matching_optimistic_locked(self, prior: Any, tid: str) -> OptimisticCallRecord | None:
         bucket = self._optimistic.get(tid)
@@ -1987,594 +1799,202 @@ class ContinuationEngine:
             return bool(plan.orig_input.get("CodeContent"))
         return False
 
-    def _reset_planned_progress_locked(self, matched_key: str, pending: PendingContinuation) -> None:
-        for pt in pending.page_turns:
-            for sid in pt:
-                self._index_remove(self._id_to_pending, sid, matched_key)
-        for sid in pending.step2_to_orig:
-            self._index_remove(self._id_to_pending, sid, matched_key)
-        pending.page_turns.clear()
-        pending.page_messages.clear()
-        pending.page_accum.clear()
-        pending.completed_step1_results.clear()
-        pending.completed_step1_truncated.clear()
-        pending.completed_step1_wildcard.clear()
-        pending.step2_to_orig.clear()
-        pending.resolved_results.clear()
-        pending.step2_message = None
+    def _reset_turn_locked(self, turn: _PendingTurn, index: dict[str, list[str]]) -> None:
+        for sid in turn.progress._ids():
+            self._index_remove(index, sid, turn.turn_key)
+        turn.progress = _TurnProgress()
 
-    def _handle_planned_locked(
-        self,
-        matched_key: str,
-        request: dict[str, Any],
-        prior: Any,
-        results_by_id: dict[str, dict[str, Any]],
-        has_user_interrupt_text: bool,
+    def _advance_turn_locked(
+        self, turn: _PendingTurn, reply: _MatchedReply, request: dict[str, Any],
         drift_guard: DriftGuard | None,
-        trunc_paths: frozenset[str],
-        trunc_wildcard: bool,
     ) -> tuple[bool, InterceptDecision | None]:
-        pending = self._pending[matched_key]
-        seen = results_by_id.keys()
-        returns_step1 = pending.step1_to_orig.keys() <= seen and _matches_emitted_calls(prior, pending.step1_calls)
-        s1_truncated = {
-            s1: _is_path_externally_truncated(
-                pending.step1_calls[s1].input.get("file_path"), trunc_paths, trunc_wildcard
-            )
-            for s1 in pending.step1_to_orig
-        }
+        """Match and consume a Read, page, or final reply under the engine lock."""
+        progress, recovery = turn.progress, turn.recovery
+        _, index = self._turns["recoveries" if recovery is not None else "pending"]
+        seen = reply.results.keys()
+        first = reply._matches(turn.read_ids, turn.read_calls)
+        first_truncated = {sid: reply._truncated(turn.read_calls[sid].input.get("file_path")) for sid in turn.read_ids}
+        final = progress.final_message
+        pages = progress.page_messages
+        if final is not None and reply._matches(progress.final_ids, _message_calls(final, progress.final_ids)):
+            self._finish_turn_locked(turn)
+            return True, None
 
-        # 1. Step 2 completed -> record fold and forward to backend!
-        if pending.step2_message is not None:
-            if pending.step2_to_orig.keys() <= seen and _matches_synthetic_message(prior, pending.step2_message):
-                self._record_planned_fold_locked(pending)
-                self._drop_pending_locked(matched_key)
-                self._save_state_locked()
-                return True, None
-            # Replay of last page Read (when Step 2 was synthesized after pagination).
-            if pending.page_messages and not (pending.step2_to_orig.keys() & seen) and not has_user_interrupt_text:
-                last_pt = pending.page_turns[-1]
-                last_pm = pending.page_messages[-1]
-                if last_pt.keys() <= seen and _matches_synthetic_message(prior, last_pm):
-                    cur_pt_trunc = {
-                        pid: _is_path_externally_truncated(
-                            pending.page_accum[oid].path, trunc_paths, trunc_wildcard
-                        )
-                        for pid, oid in last_pt.items()
-                    }
-                    if (
-                        _same_read_results(results_by_id, pending.read_results)
-                        and cur_pt_trunc == pending.read_truncated
-                        and trunc_wildcard == pending.read_wildcard
-                    ):
-                        return True, _replay_message(pending.step2_message)
-            # Replay or rerun of Step 1 while Step 2 was already synthesized.
-            if returns_step1 and not (pending.step2_to_orig.keys() & seen) and not has_user_interrupt_text:
-                if (
-                    not pending.page_messages
-                    and _same_read_results(results_by_id, pending.read_results)
-                    and s1_truncated == pending.read_truncated
-                    and trunc_wildcard == pending.read_wildcard
+        if recovery is not None and self._matches_recovery_seed(turn, reply):
+            return True, _replay_message(recovery.read_message)
+
+        outstanding = progress.final_ids if final is not None else progress.page_turns[-1] if pages else {}
+        if outstanding and not (outstanding.keys() & seen) and not reply.interrupted:
+            # Only the immediately preceding Read can replay the outstanding message.
+            replay = final if final is not None else pages[-1]
+            preceding_page = -1 if final is not None and pages else -2 if len(pages) > 1 else None
+            if preceding_page is not None:
+                ids = progress.page_turns[preceding_page]
+                if reply._matches(ids, _message_calls(pages[preceding_page], ids)):
+                    trunc = {pid: reply._truncated(progress.accumulators[oid].path) for pid, oid in ids.items()}
+                    if reply._same_read(progress, trunc):
+                        return True, _replay_message(replay)
+                    self._reset_turn_locked(turn, index)
+                    self._save_state_locked()
+                    return True, None
+            if first:
+                if preceding_page is None and reply._same_read(progress, first_truncated):
+                    return True, _replay_message(replay)
+                if final is not None or preceding_page is None or any(
+                    not _same_json_value(reply.results[sid], progress.first_results.get(oid))
+                    or first_truncated[sid] != progress.first_truncated.get(oid)
+                    for sid, oid in turn.read_ids.items()
                 ):
-                    return True, _replay_message(pending.step2_message)
-                # Rerun reused Step-1 IDs with new evidence -> revalidate from scratch.
-                self._reset_planned_progress_locked(matched_key, pending)
-            else:
-                return False, None
-
-        # 2. In-flight paginated Read turns (step2_message is None and page_messages non-empty).
-        if pending.page_messages:
-            active_pt = pending.page_turns[-1]
-            active_pm = pending.page_messages[-1]
-            # Check idempotent replay of the trigger that produced active_pm.
-            if not (active_pt.keys() & seen) and not has_user_interrupt_text:
-                if len(pending.page_messages) == 1 and returns_step1:
-                    if (
-                        _same_read_results(results_by_id, pending.read_results)
-                        and s1_truncated == pending.read_truncated
-                        and trunc_wildcard == pending.read_wildcard
-                    ):
-                        return True, _replay_message(active_pm)
-                    # Step 1 rerun with new evidence -> revalidate from scratch.
-                    self._reset_planned_progress_locked(matched_key, pending)
-                elif len(pending.page_messages) >= 2:
-                    prev_pt = pending.page_turns[-2]
-                    prev_pm = pending.page_messages[-2]
-                    if prev_pt.keys() <= seen and _matches_synthetic_message(prior, prev_pm):
-                        cur_prev_trunc = {
-                            pid: _is_path_externally_truncated(
-                                pending.page_accum[oid].path, trunc_paths, trunc_wildcard
-                            )
-                            for pid, oid in prev_pt.items()
-                        }
-                        if (
-                            _same_read_results(results_by_id, pending.read_results)
-                            and cur_prev_trunc == pending.read_truncated
-                            and trunc_wildcard == pending.read_wildcard
-                        ):
-                            return True, _replay_message(active_pm)
-                    return False, None
+                    self._reset_turn_locked(turn, index)
+                    progress = turn.progress
                 else:
                     return False, None
 
-        # Still inside pagination after replay check? Handle incoming page result!
-        if pending.page_messages:
-            active_pt = pending.page_turns[-1]
-            active_pm = pending.page_messages[-1]
-            if not (active_pt.keys() <= seen and _matches_synthetic_message(prior, active_pm)):
+        if progress.final_message is not None:
+            return False, None
+        if progress.page_messages:
+            ids = progress.page_turns[-1]
+            if not reply._matches(ids, _message_calls(progress.page_messages[-1], ids)):
                 return False, None
-            if has_user_interrupt_text:
-                for oid in pending.step1_to_orig.values():
-                    if oid not in pending.resolved_results:
-                        pending.resolved_results[oid] = _error_result(
-                            oid, "Operation interrupted by user before completion."
-                        )
-                pending.step2_to_orig.clear()
-                self._record_planned_fold_locked(pending)
-                self._drop_pending_locked(matched_key)
-                self._save_state_locked()
-                return True, None
-
-            cur_pt_trunc: dict[str, bool] = {}
-            for pid, oid in active_pt.items():
-                acc = pending.page_accum[oid]
-                res = results_by_id[pid]
-                ext_trunc = _is_path_externally_truncated(acc.path, trunc_paths, trunc_wildcard)
-                cur_pt_trunc[pid] = ext_trunc
-                status = acc._feed_page(
-                    res,
-                    external_truncated=ext_trunc,
-                    external_wildcard=trunc_wildcard,
-                    expected_offset=acc.last_line + 1,
-                )
-                if status == "error":
-                    if res.get("is_error"):
-                        pending.resolved_results[oid] = {**deepcopy(res), "tool_use_id": oid}
-                    elif acc.error:
-                        pending.resolved_results[oid] = _error_result(oid, acc.error)
-                    else:
-                        pending.resolved_results[oid] = _error_result(
-                            oid, f"Cannot complete paginated Read for {acc.path}: output was truncated or malformed."
-                        )
-                    acc.done = True
-            pending.read_results = {pid: deepcopy(results_by_id[pid]) for pid in active_pt}
-            pending.read_truncated = cur_pt_trunc
-            pending.read_wildcard = trunc_wildcard
-            return True, self._advance_planned_locked(matched_key, pending, request, drift_guard)
-
-        # 3. Fresh Step 1 arrival!
-        if not returns_step1:
+            truncated = {pid: reply._truncated(progress.accumulators[oid].path) for pid, oid in ids.items()}
+        elif first:
+            ids, truncated = turn.read_ids, first_truncated
+        else:
             return False, None
 
-        if has_user_interrupt_text:
-            for oid in pending.step1_to_orig.values():
-                pending.resolved_results[oid] = _error_result(
-                    oid, "Operation interrupted by user before completion."
-                )
-            pending.step2_to_orig.clear()
-            self._record_planned_fold_locked(pending)
-            self._drop_pending_locked(matched_key)
-            self._save_state_locked()
+        if reply.interrupted:
+            error = "Recovery interrupted by user." if recovery else "Operation interrupted by user before completion."
+            for oid in turn.read_ids.values():
+                progress.resolved.setdefault(oid, _error_result(oid, error))
+            progress.final_ids.clear()
+            progress.final_message = None
+            self._finish_turn_locked(turn)
             return True, None
 
-        for s1, oid in pending.step1_to_orig.items():
-            plan = pending.plans[oid]
-            res = results_by_id[s1]
-            ext_trunc = s1_truncated[s1]
-            pending.completed_step1_results[oid] = deepcopy(res)
-            pending.completed_step1_truncated[oid] = ext_trunc
-            pending.completed_step1_wildcard[oid] = trunc_wildcard
-            if self._plan_supports_pagination(plan) and not res.get("is_error"):
-                s1_in = plan.step1.input
-                expected_offset = s1_in.get("offset") if type(s1_in.get("offset")) is int else 1
-                limit = s1_in.get("limit") if type(s1_in.get("limit")) is int else None
-                target_end = (expected_offset + limit - 1) if limit is not None else None
-                acc = _ReadAccumulator(path=str(s1_in.get("file_path") or ""), target_end=target_end)
-                status = acc._feed_page(
-                    res,
-                    external_truncated=ext_trunc,
-                    external_wildcard=trunc_wildcard,
-                    expected_offset=expected_offset,
-                )
-                if status == "need_page":
-                    pending.page_accum[oid] = acc
-                elif status == "done" and acc.lines:
-                    pending.page_accum[oid] = acc
-                elif acc.error:
-                    pending.resolved_results[oid] = _error_result(oid, acc.error)
-
-        pending.read_results = {sid: deepcopy(results_by_id[sid]) for sid in pending.step1_to_orig}
-        pending.read_truncated = s1_truncated
-        pending.read_wildcard = trunc_wildcard
-        return True, self._advance_planned_locked(matched_key, pending, request, drift_guard)
-
-    def _advance_planned_locked(
-        self,
-        matched_key: str,
-        pending: PendingContinuation,
-        request: dict[str, Any],
-        drift_guard: DriftGuard | None,
-    ) -> InterceptDecision | None:
-        req_model = str(request.get("model") or pending.model or "assistant")
-        # Any item still needing another Read page? Emit one synchronized page-Read turn!
-        page_calls: list[tuple[str, DirectCall]] = []
-        page_map: dict[str, str] = {}
-        page_round = len(pending.page_turns) + 1
-        batch_used: set[str] = set()
-        for oid in pending.step1_to_orig.values():
-            acc = pending.page_accum.get(oid)
-            if acc is not None and not acc.done and oid not in pending.resolved_results:
-                pid = self._alloc_synth_id_locked(oid, f"p{page_round}", batch_used)
-                batch_used.add(pid)
-                page_map[pid] = oid
-                page_calls.append((pid, acc._next_read_call()))
-
-        if page_calls:
-            pending.page_turns.append(page_map)
-            for pid in page_map:
-                self._index_add(self._id_to_pending, pid, matched_key)
-            page_msg = build_synthetic_step2_message(req_model, page_calls)
-            pending.page_messages.append(page_msg)
-            self._save_state_locked()
-            return _replay_message(page_msg)
-
-        # All Reads complete -> synthesize Step 2!
-        step2_calls: list[tuple[str, DirectCall]] = []
-        s2_used: set[str] = set()
-        for oid in pending.step1_to_orig.values():
-            if oid in pending.resolved_results:
-                continue
-            plan = pending.plans[oid]
-            acc = pending.page_accum.get(oid)
-            parsed_override = acc._to_parsed() if (acc is not None and acc.done and acc.lines) else None
-            raw_res = pending.completed_step1_results.get(oid) or {
-                "type": "tool_result", "tool_use_id": oid, "content": ""
-            }
-            s2_call, short_err = synthesize_step2(
-                oid,
-                plan,
-                raw_res,
-                drift_guard=drift_guard,
-                external_truncated=pending.completed_step1_truncated.get(oid, False),
-                parsed_override=parsed_override,
-            )
-            if s2_call is not None:
-                s2_id = self._alloc_synth_id_locked(oid, "s2", s2_used)
-                s2_used.add(s2_id)
-                pending.step2_to_orig[s2_id] = oid
-                self._index_add(self._id_to_pending, s2_id, matched_key)
-                step2_calls.append((s2_id, s2_call))
+        for sid, oid in ids.items():
+            result = reply.results[sid]
+            if progress.page_turns:
+                acc = progress.accumulators[oid]
+                if acc._feed_page(result, external_truncated=truncated[sid], external_wildcard=reply.wildcard,
+                                  expected_offset=acc.last_line + 1) == "error":
+                    fallback = ("Cannot recover edit: Read was truncated or returned no text." if recovery else
+                                f"Cannot complete paginated Read for {acc.path}: output was truncated or malformed.")
+                    progress.resolved[oid] = ({**deepcopy(result), "tool_use_id": oid} if result.get("is_error") else
+                                              _error_result(oid, acc.error or fallback))
+                    acc.done = True
             else:
-                pending.resolved_results[oid] = short_err or _error_result(oid, "Step 1 failed.")
+                progress.first_results[oid] = deepcopy(result)
+                progress.first_truncated[oid] = truncated[sid]
+                self._seed_read(turn, sid, oid, result, truncated[sid], reply.wildcard)
+        progress.last_results = {sid: deepcopy(reply.results[sid]) for sid in ids}
+        progress.last_truncated, progress.last_wildcard = truncated, reply.wildcard
+        model = str(request.get("model") or turn.model or "assistant")
+        return True, self._emit_next_locked(turn, index, model, drift_guard)
 
-        if drift_guard is not None and drift_guard.is_halted:
-            self._drop_pending_locked(matched_key)
-            self._save_state_locked()
-            return None
-
-        if not step2_calls:
-            self._record_planned_fold_locked(pending)
-            self._drop_pending_locked(matched_key)
-            self._save_state_locked()
-            return None
-
-        pending.step2_message = build_synthetic_step2_message(req_model, step2_calls)
-        self._save_state_locked()
-        return _replay_message(pending.step2_message)
-
-    def _reset_recovery_progress_locked(self, matched_key: str, rec: PendingRecovery) -> None:
-        for pt in rec.page_turns:
-            for sid in pt:
-                self._index_remove(self._id_to_recovery, sid, matched_key)
-        for sid in rec.retry_to_orig:
-            self._index_remove(self._id_to_recovery, sid, matched_key)
-        rec.page_turns.clear()
-        rec.page_messages.clear()
-        rec.page_accum.clear()
-        rec.completed_read_results.clear()
-        rec.completed_read_truncated.clear()
-        rec.retry_to_orig.clear()
-        rec.resolved_results.clear()
-        rec.retry_message = None
-
-    def _handle_recovery_locked(
-        self,
-        matched_key: str,
-        request: dict[str, Any],
-        prior: Any,
-        results_by_id: dict[str, dict[str, Any]],
-        has_user_interrupt_text: bool,
-        drift_guard: DriftGuard | None,
-        trunc_paths: frozenset[str],
-        trunc_wildcard: bool,
-    ) -> tuple[bool, InterceptDecision | None]:
+    @staticmethod
+    def _matches_recovery_seed(turn: _PendingTurn, reply: _MatchedReply) -> bool:
         from .dynamic_tier import classify_recoverable_edit_error
 
-        rec = self._recoveries[matched_key]
-        seen = results_by_id.keys()
-        returns_read = rec.read_to_orig.keys() <= seen and _matches_synthetic_message(prior, rec.read_message)
-        r1_truncated = {
-            r1_id: _is_path_externally_truncated(
-                rec.records[oid][0].emitted_call.input.get("file_path"), trunc_paths, trunc_wildcard
-            )
-            for r1_id, oid in rec.read_to_orig.items()
-        }
+        rec = turn.recovery
+        if rec is None or reply.interrupted or (turn.read_ids.keys() | turn.progress.final_ids.keys()) & reply.results.keys():
+            return False
+        return reply._matches(rec.records, {oid: opt.emitted_call for oid, (opt, _) in rec.records.items()}) and (
+            _same_read_results(reply.results, rec.edit_errors) if rec.edit_errors else
+            all(classify_recoverable_edit_error(reply.results[oid]) == kind for oid, (_, kind) in rec.records.items())
+        )
 
-        if rec.retry_message is not None:
-            if rec.retry_to_orig.keys() <= seen and _matches_synthetic_message(prior, rec.retry_message):
-                self._record_recovery_fold_locked(rec)
-                self._drop_recovery_locked(matched_key)
-                self._save_state_locked()
-                return True, None
-            if rec.page_messages and not (rec.retry_to_orig.keys() & seen) and not has_user_interrupt_text:
-                last_pt = rec.page_turns[-1]
-                last_pm = rec.page_messages[-1]
-                if last_pt.keys() <= seen and _matches_synthetic_message(prior, last_pm):
-                    cur_pt_trunc = {
-                        pid: _is_path_externally_truncated(rec.page_accum[oid].path, trunc_paths, trunc_wildcard)
-                        for pid, oid in last_pt.items()
-                    }
-                    if (
-                        _same_read_results(results_by_id, rec.read_results)
-                        and cur_pt_trunc == rec.read_truncated
-                        and trunc_wildcard == rec.read_wildcard
-                    ):
-                        return True, _replay_message(rec.retry_message)
-            if returns_read and not (rec.retry_to_orig.keys() & seen) and not has_user_interrupt_text:
-                if (
-                    not rec.page_messages
-                    and _same_read_results(results_by_id, rec.read_results)
-                    and r1_truncated == rec.read_truncated
-                    and trunc_wildcard == rec.read_wildcard
-                ):
-                    return True, _replay_message(rec.retry_message)
-                self._reset_recovery_progress_locked(matched_key, rec)
+    def _seed_read(self, turn: _PendingTurn, sid: str, oid: str, result: dict[str, Any],
+                   truncated: bool, wildcard: bool) -> None:
+        if result.get("is_error"):
+            return
+        if turn.recovery is None:
+            if not self._plan_supports_pagination(turn.plans[oid]):
+                return
+        else:
+            opt, kind = turn.recovery.records[oid]
+            if kind == "unread_file" and _recovery_bounds(opt.orig_input) is None and not _recovery_is_append(opt):
+                return
+        args = turn.read_calls[sid].input
+        offset = args.get("offset") if type(args.get("offset")) is int else 1
+        limit = args.get("limit")
+        acc = _ReadAccumulator(path=str(args.get("file_path") or ""),
+                               target_end=offset + limit - 1 if type(limit) is int else None)
+        status = acc._feed_page(result, external_truncated=truncated, external_wildcard=wildcard, expected_offset=offset)
+        if status == "need_page" or (status == "done" and acc.lines):
+            turn.progress.accumulators[oid] = acc
+        elif acc.error:
+            turn.progress.resolved[oid] = _error_result(oid, acc.error)
 
-        if (
-            not has_user_interrupt_text
-            and not ((rec.read_to_orig.keys() | rec.retry_to_orig.keys()) & seen)
-            and rec.records.keys() <= seen
-            and _matches_emitted_calls(prior, {oid: record.emitted_call for oid, (record, _) in rec.records.items()})
-            and all(classify_recoverable_edit_error(results_by_id[oid]) == kind
-                    for oid, (_, kind) in rec.records.items())
-        ):
-            return True, _replay_message(rec.read_message)
-
-        if rec.retry_message is not None:
-            return False, None
-
-        # Handle paginated recovery Reads if in progress.
-        if rec.page_messages:
-            active_pt = rec.page_turns[-1]
-            active_pm = rec.page_messages[-1]
-            if not (active_pt.keys() & seen) and not has_user_interrupt_text:
-                if len(rec.page_messages) == 1 and returns_read:
-                    if (
-                        _same_read_results(results_by_id, rec.read_results)
-                        and r1_truncated == rec.read_truncated
-                        and trunc_wildcard == rec.read_wildcard
-                    ):
-                        return True, _replay_message(active_pm)
-                    self._reset_recovery_progress_locked(matched_key, rec)
-                elif len(rec.page_messages) >= 2:
-                    prev_pt = rec.page_turns[-2]
-                    prev_pm = rec.page_messages[-2]
-                    if prev_pt.keys() <= seen and _matches_synthetic_message(prior, prev_pm):
-                        cur_prev_trunc = {
-                            pid: _is_path_externally_truncated(rec.page_accum[oid].path, trunc_paths, trunc_wildcard)
-                            for pid, oid in prev_pt.items()
-                        }
-                        if (
-                            _same_read_results(results_by_id, rec.read_results)
-                            and cur_prev_trunc == rec.read_truncated
-                            and trunc_wildcard == rec.read_wildcard
-                        ):
-                            return True, _replay_message(active_pm)
-                    return False, None
-                else:
-                    return False, None
-
-        if rec.page_messages:
-            active_pt = rec.page_turns[-1]
-            active_pm = rec.page_messages[-1]
-            if not (active_pt.keys() <= seen and _matches_synthetic_message(prior, active_pm)):
-                return False, None
-            if has_user_interrupt_text:
-                for oid in rec.read_to_orig.values():
-                    if oid not in rec.resolved_results:
-                        rec.resolved_results[oid] = _error_result(oid, "Recovery interrupted by user.")
-                rec.retry_to_orig.clear()
-                self._record_recovery_fold_locked(rec)
-                self._drop_recovery_locked(matched_key)
-                self._save_state_locked()
-                return True, None
-            cur_pt_trunc: dict[str, bool] = {}
-            for pid, oid in active_pt.items():
-                acc = rec.page_accum[oid]
-                res = results_by_id[pid]
-                ext_trunc = _is_path_externally_truncated(acc.path, trunc_paths, trunc_wildcard)
-                cur_pt_trunc[pid] = ext_trunc
-                status = acc._feed_page(
-                    res,
-                    external_truncated=ext_trunc,
-                    external_wildcard=trunc_wildcard,
-                    expected_offset=acc.last_line + 1,
-                )
-                if status == "error":
-                    if res.get("is_error"):
-                        rec.resolved_results[oid] = {**deepcopy(res), "tool_use_id": oid}
-                    elif acc.error:
-                        rec.resolved_results[oid] = _error_result(oid, acc.error)
-                    else:
-                        rec.resolved_results[oid] = _error_result(
-                            oid, "Cannot recover edit: Read was truncated or returned no text."
-                        )
-                    acc.done = True
-            rec.read_results = {pid: deepcopy(results_by_id[pid]) for pid in active_pt}
-            rec.read_truncated = cur_pt_trunc
-            rec.read_wildcard = trunc_wildcard
-            return True, self._advance_recovery_locked(matched_key, rec, request, drift_guard)
-
-        if not returns_read:
-            return False, None
-
-        if has_user_interrupt_text:
-            for oid in rec.read_to_orig.values():
-                rec.resolved_results[oid] = _error_result(oid, "Recovery interrupted by user.")
-            rec.retry_to_orig.clear()
-            self._record_recovery_fold_locked(rec)
-            self._drop_recovery_locked(matched_key)
-            self._save_state_locked()
-            return True, None
-
-        for r1_id, oid in rec.read_to_orig.items():
-            opt_rec, err_kind = rec.records[oid]
-            read_res = results_by_id[r1_id]
-            ext_trunc = r1_truncated[r1_id]
-            rec.completed_read_results[oid] = deepcopy(read_res)
-            rec.completed_read_truncated[oid] = ext_trunc
-            orig = opt_rec.orig_input
-            bounds = _recovery_bounds(orig)
-            is_append = opt_rec.orig_name == "write_to_file" and orig.get("Append") is True
-            needs_parse = not (err_kind == "unread_file" and bounds is None and not is_append)
-            if needs_parse and not read_res.get("is_error"):
-                rcall = _recovery_read_call(opt_rec)
-                expected_offset = rcall.input.get("offset") if type(rcall.input.get("offset")) is int else 1
-                limit = rcall.input.get("limit") if type(rcall.input.get("limit")) is int else None
-                target_end = (expected_offset + limit - 1) if limit is not None else None
-                acc = _ReadAccumulator(path=str(rcall.input["file_path"]), target_end=target_end)
-                status = acc._feed_page(
-                    read_res,
-                    external_truncated=ext_trunc,
-                    external_wildcard=trunc_wildcard,
-                    expected_offset=expected_offset,
-                )
-                if status == "need_page":
-                    rec.page_accum[oid] = acc
-                elif status == "done" and acc.lines:
-                    rec.page_accum[oid] = acc
-                elif acc.error:
-                    rec.resolved_results[oid] = _error_result(oid, acc.error)
-
-        rec.read_results = {sid: deepcopy(results_by_id[sid]) for sid in rec.read_to_orig}
-        rec.read_truncated = r1_truncated
-        rec.read_wildcard = trunc_wildcard
-        return True, self._advance_recovery_locked(matched_key, rec, request, drift_guard)
-
-    def _advance_recovery_locked(
-        self,
-        matched_key: str,
-        rec: PendingRecovery,
-        request: dict[str, Any],
-        drift_guard: DriftGuard | None,
-    ) -> InterceptDecision | None:
-        req_model = str(request.get("model") or rec.model or "assistant")
-        page_calls: list[tuple[str, DirectCall]] = []
-        page_map: dict[str, str] = {}
-        page_round = len(rec.page_turns) + 1
-        batch_used: set[str] = set()
-        for oid in rec.read_to_orig.values():
-            acc = rec.page_accum.get(oid)
-            if acc is not None and not acc.done and oid not in rec.resolved_results:
-                pid = self._alloc_synth_id_locked(oid, f"p{page_round}", batch_used)
-                batch_used.add(pid)
-                page_map[pid] = oid
-                page_calls.append((pid, acc._next_read_call()))
-
+    def _emit_next_locked(self, turn: _PendingTurn, index: dict[str, list[str]], model: str,
+                          drift_guard: DriftGuard | None) -> InterceptDecision | None:
+        p = turn.progress
+        orig_ids = [oid for oid in turn.read_ids.values() if oid not in p.resolved]
+        page_calls = {}
+        for oid in orig_ids:
+            acc = p.accumulators.get(oid)
+            if acc is not None and not acc.done:
+                page_calls[oid] = acc._next_read_call()
         if page_calls:
-            rec.page_turns.append(page_map)
-            for pid in page_map:
-                self._index_add(self._id_to_recovery, pid, matched_key)
-            page_msg = build_synthetic_step2_message(req_model, page_calls)
-            rec.page_messages.append(page_msg)
-            self._save_state_locked()
-            return _replay_message(page_msg)
-
-        retry_calls: list[tuple[str, DirectCall]] = []
-        r2_used: set[str] = set()
-        for oid in rec.read_to_orig.values():
-            if oid in rec.resolved_results:
-                continue
-            opt_rec, err_kind = rec.records[oid]
-            read_res = rec.completed_read_results[oid]
-            if read_res.get("is_error"):
-                rec.resolved_results[oid] = {**deepcopy(read_res), "tool_use_id": oid}
-                continue
-
-            orig = opt_rec.orig_input
-            path = opt_rec.emitted_call.input["file_path"]
-            bounds = _recovery_bounds(orig)
-            is_append = opt_rec.orig_name == "write_to_file" and orig.get("Append") is True
-            if err_kind == "unread_file" and bounds is None and not is_append:
-                call, err = opt_rec.emitted_call, None
-            else:
-                acc = rec.page_accum.get(oid)
-                parsed = (
-                    acc._to_parsed()
-                    if (acc is not None and acc.done and acc.lines)
-                    else parse_claude_read_output(
-                        read_res.get("content"), external_truncated=rec.completed_read_truncated.get(oid, False)
-                    )
-                )
-                if is_append:
-                    call, err = _compile_append(path, orig["CodeContent"], parsed)
-                    if call is not None and call != opt_rec.emitted_call:
-                        call, err = None, "File changed since the cached Read; retry the append."
-                elif parsed.truncated or parsed.no_text:
-                    call, err = None, "Cannot recover edit: Read was truncated or returned no text."
-                elif not parsed.used_numbered_format and not parsed.empty_file:
-                    if drift_guard is not None:
-                        drift_guard.trip_runtime_halt(
-                            "read_output_format_changed",
-                            "parser:claude_read",
-                            "Unrecognized Read output format during scoped-edit recovery.",
-                        )
-                    call, err = None, "Unrecognized Read format; halted."
-                elif opt_rec.orig_name == "multi_replace_file_content":
-                    call, err = _compile_multi_line_edit(
-                        path, parsed, orig["ReplacementChunks"],
-                        full_file="limit" not in _recovery_read_call(opt_rec).input,
-                    )
+            ids, message = self._emit_calls_locked(turn, index, model, page_calls, f"p{len(p.page_turns) + 1}")
+            p.page_turns.append(ids)
+            p.page_messages.append(message)
+        else:
+            calls = {}
+            for oid in orig_ids:
+                result = p.first_results[oid]
+                truncated = p.first_truncated.get(oid, False)
+                acc = p.accumulators.get(oid)
+                parsed = acc._to_parsed() if acc is not None and acc.done and acc.lines else None
+                if turn.recovery is None:
+                    call, error = synthesize_step2(oid, turn.plans[oid], result, drift_guard=drift_guard,
+                                                  external_truncated=truncated, parsed_override=parsed)
                 else:
-                    call, err = _compile_single_line_edit(
-                        path, parsed, orig["TargetContent"], orig["ReplacementContent"],
-                        orig.get("StartLine"), orig.get("EndLine"), allow_multiple=orig.get("AllowMultiple") is True,
-                    )
-            if call is None:
-                rec.resolved_results[oid] = _error_result(oid, err or "Could not disambiguate edit.")
-            else:
-                r2_id = self._alloc_synth_id_locked(oid, "r2", r2_used)
-                r2_used.add(r2_id)
-                rec.retry_to_orig[r2_id] = oid
-                self._index_add(self._id_to_recovery, r2_id, matched_key)
-                retry_calls.append((r2_id, call))
-
-        if drift_guard is not None and drift_guard.is_halted:
-            self._drop_recovery_locked(matched_key)
-            self._save_state_locked()
-            return None
-
-        if not retry_calls:
-            self._record_recovery_fold_locked(rec)
-            self._drop_recovery_locked(matched_key)
-            self._save_state_locked()
-            return None
-
-        rec.retry_message = build_synthetic_step2_message(req_model, retry_calls)
+                    opt, kind = turn.recovery.records[oid]
+                    call, error = _synthesize_recovery(oid, opt, kind, result, truncated, parsed, drift_guard)
+                if call is not None:
+                    calls[oid] = call
+                else:
+                    p.resolved[oid] = error or _error_result(oid, "Step 1 failed.")
+            if drift_guard is not None and drift_guard.is_halted:
+                self._finish_turn_locked(turn, fold=False)
+                return None
+            if not calls:
+                self._finish_turn_locked(turn)
+                return None
+            p.final_ids, message = self._emit_calls_locked(turn, index, model, calls, "r2" if turn.recovery else "s2")
+            p.final_message = message
         self._save_state_locked()
-        return _replay_message(rec.retry_message)
+        return _replay_message(message)
 
-    def fold_history(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Idempotently collapse all completed planned (4+/2) & recovery (6+/2) detours."""
+    def _emit_calls_locked(self, turn: _PendingTurn, index: dict[str, list[str]], model: str,
+                           calls: dict[str, DirectCall], suffix: str) -> tuple[dict[str, str], dict[str, Any]]:
+        ids, emitted = {}, []
+        occupied = self._occupied_ids_locked()
+        for oid, call in calls.items():
+            sid = _unique_synth_id(oid, suffix, occupied)
+            occupied.add(sid)
+            ids[sid] = oid
+            self._index_add(index, sid, turn.turn_key)
+            emitted.append((sid, call))
+        return ids, build_synthetic_step2_message(model, emitted)
+
+    def _anchor_index_snapshot(self) -> dict[str, list[FoldedTurnRecord]] | None:
         with self._lock:
             if not self._folded:
-                return deepcopy(messages)
-            anchor_index: dict[str, list[FoldedTurnRecord]] = {}
-            for rec in self._folded.values():
-                for aid in rec.anchor_to_backend_call:
-                    anchor_index.setdefault(aid, []).append(rec)
+                return None
+            if self._anchor_index_cache is None:
+                index: dict[str, list[FoldedTurnRecord]] = {}
+                for rec in self._folded.values():
+                    for aid in rec.anchor_to_backend_call:
+                        index.setdefault(aid, []).append(rec)
+                self._anchor_index_cache = index
+            return self._anchor_index_cache
 
-        src = deepcopy(messages)
+    def _fold_history_owned(self, src: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Fold completed continuation/recovery detours on an already-owned message list."""
+        anchor_index = self._anchor_index_snapshot()
+        if not anchor_index:
+            return src
         out: list[dict[str, Any]] = []
         i = 0
         n = len(src)
@@ -2602,6 +2022,10 @@ class ContinuationEngine:
                 i += 1
 
         return out
+
+    def fold_history(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Idempotently collapse all completed planned (4+/2) & recovery (6+/2) detours."""
+        return self._fold_history_owned(deepcopy(messages))
 
     @classmethod
     def _collect_user_group(
@@ -2802,16 +2226,6 @@ class ContinuationEngine:
             if isinstance(b, dict) and b.get("type") == "tool_use" and isinstance(b.get("id"), str)
         }
         return expected <= tool_ids
-
-    @staticmethod
-    def _is_matching_user(msg: Any, expected_ids: set[str]) -> bool:
-        if not isinstance(msg, dict) or msg.get("role") != "user" or not isinstance(msg.get("content"), list):
-            return False
-        res_ids = {
-            b.get("tool_use_id") for b in msg["content"]
-            if isinstance(b, dict) and b.get("type") == "tool_result" and isinstance(b.get("tool_use_id"), str)
-        }
-        return expected_ids <= res_ids
 
     @staticmethod
     def _rewrite_anchor_assistant(msg: dict[str, Any], rec: FoldedTurnRecord) -> dict[str, Any]:

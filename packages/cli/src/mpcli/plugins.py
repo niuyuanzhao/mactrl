@@ -9,7 +9,7 @@ and inventory providers. Nothing in `mpcli` hardcodes external product names or 
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 import graphlib
 import heapq
@@ -17,24 +17,25 @@ import importlib.metadata as importlib_metadata
 import json
 import os
 from pathlib import Path
-import platform
 import re
 import shutil
 import sys
 import tempfile
-from typing import Any, Literal
+import tomllib
+from typing import Any, Literal, TypeVar
 
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from packaging.utils import canonicalize_name
 from packaging.version import InvalidVersion, Version
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 import yaml
 
-from mpcore.fs import ensure_local, write_file_locked
+from mpcore.fs import ensure_local, stat_passive, write_file_locked
 from mpcore.launchd import ServiceSpec
-from mpcore.paths import cache_dir as core_cache_dir, plugin_cache_dir, profile_env_vars, state_dir as core_state_dir
-from mpcore.resource import ResourceSpec, ResourceStore
+from mpcore.paths import brew_prefix, cache_dir as core_cache_dir, plugin_cache_dir, profile_env_vars, state_dir as core_state_dir
+from mpcore.plugin_manifest import SourceObservation, SourceRoots, expand_templates, observe_plugin_source
+from mpcore.resource import CasConflictError, ResourceSpec, ResourceStore
 from mpcli.phases import PhaseKind, PhaseResult, PhaseSpec, coerce_result
 from mpcli.runner import Runner, describe_failure, succeeded, system_runner
 
@@ -254,22 +255,49 @@ def _normalize_phase_anchors(value: Any, *, field_name: str) -> tuple[str, ...]:
     return tuple(cleaned)
 
 
-class ExternalPhaseSpec(BaseModel):
-    """Profile-declared external sync phase invoked as a subprocess."""
+class _ExecutableSpec(BaseModel):
+    """Shared frozen declaration base for profile/plugin executable hooks (argv + when_installed probe)."""
 
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    argv: list[str]
+    when_installed: str | None = None
+
+    @field_validator("argv")
+    @classmethod
+    def _argv(cls, value: list[str]) -> list[str]:
+        return _validate_argv(value)
+
+    @field_validator("when_installed")
+    @classmethod
+    def _when_installed(cls, value: str | None) -> str | None:
+        if value is not None and (not value.strip() or "\0" in value):
+            raise ValueError("when_installed must be nonempty and contain no NUL bytes.")
+        return value
+
+
+class _EnvExecutableSpec(_ExecutableSpec):
+    """Executable hook base that also carries validated environment variables."""
+
+    env: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("env")
+    @classmethod
+    def _env(cls, value: dict[str, str]) -> dict[str, str]:
+        return _validate_env(value)
+
+
+class ExternalPhaseSpec(_EnvExecutableSpec):
+    """Profile-declared external sync phase invoked as a subprocess."""
 
     name: str
     kind: PhaseKind = "step"
     title: str = ""
-    argv: list[str]
-    when_installed: str | None = None
     after: tuple[str, ...] = ()
     before: tuple[str, ...] = ()
     dry_run_args: list[str] = Field(default_factory=lambda: ["--dry-run"])
     json_args: list[str] = Field(default_factory=lambda: ["--json"])
     optional: bool = True
-    env: dict[str, str] = Field(default_factory=dict)
     timeout_s: float = Field(default=1800.0, gt=0)
 
     @field_validator("name")
@@ -277,37 +305,15 @@ class ExternalPhaseSpec(BaseModel):
     def _name(cls, value: str) -> str:
         return _validate_identifier(value, "Phase name")
 
-    @field_validator("argv")
-    @classmethod
-    def _argv(cls, value: list[str]) -> list[str]:
-        return _validate_argv(value)
-
     @field_validator("dry_run_args", "json_args")
     @classmethod
     def _flag_args(cls, value: list[str]) -> list[str]:
         return _validate_argv(value, allow_empty=True)
 
-    @field_validator("when_installed")
+    @field_validator("after", "before", mode="before")
     @classmethod
-    def _optional_str(cls, value: str | None) -> str | None:
-        if value is not None and (not value.strip() or "\0" in value):
-            raise ValueError("Value must be nonempty and contain no NUL bytes.")
-        return value
-
-    @field_validator("after", mode="before")
-    @classmethod
-    def _after_anchors(cls, value: Any) -> tuple[str, ...]:
-        return _normalize_phase_anchors(value, field_name="after")
-
-    @field_validator("before", mode="before")
-    @classmethod
-    def _before_anchors(cls, value: Any) -> tuple[str, ...]:
-        return _normalize_phase_anchors(value, field_name="before")
-
-    @field_validator("env")
-    @classmethod
-    def _env(cls, value: dict[str, str]) -> dict[str, str]:
-        return _validate_env(value)
+    def _phase_anchors(cls, value: Any, info: ValidationInfo) -> tuple[str, ...]:
+        return _normalize_phase_anchors(value, field_name=info.field_name)
 
     @model_validator(mode="after")
     def _anchors(self) -> ExternalPhaseSpec:
@@ -323,22 +329,12 @@ class ExternalPhaseSpec(BaseModel):
         return self
 
 
-class ExternalCommandSpec(BaseModel):
+class ExternalCommandSpec(_EnvExecutableSpec):
     """Profile-declared external CLI command forwarded through `mactrl update <name>` or `mactrl run <name>`."""
 
-    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
-
-    argv: list[str]
-    when_installed: str | None = None
     description: str = ""
     completion_argv: list[str] | None = None
     subcommand_completion_argv: dict[str, list[str]] = Field(default_factory=dict)
-    env: dict[str, str] = Field(default_factory=dict)
-
-    @field_validator("argv")
-    @classmethod
-    def _argv(cls, value: list[str]) -> list[str]:
-        return _validate_argv(value)
 
     @field_validator("completion_argv")
     @classmethod
@@ -350,44 +346,16 @@ class ExternalCommandSpec(BaseModel):
     def _subcommand_completion_argv(cls, value: dict[str, list[str]]) -> dict[str, list[str]]:
         return {key: _validate_argv(argv) for key, argv in value.items()}
 
-    @field_validator("when_installed")
-    @classmethod
-    def _when(cls, value: str | None) -> str | None:
-        if value is not None and (not value.strip() or "\0" in value):
-            raise ValueError("when_installed must be nonempty and contain no NUL bytes.")
-        return value
 
-    @field_validator("env")
-    @classmethod
-    def _env(cls, value: dict[str, str]) -> dict[str, str]:
-        return _validate_env(value)
-
-
-class ExternalInventorySpec(BaseModel):
+class ExternalInventorySpec(_ExecutableSpec):
     """Profile-declared external inventory provider returning JSON sections for `macctl list`."""
 
-    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
-
     name: str
-    argv: list[str]
-    when_installed: str | None = None
 
     @field_validator("name")
     @classmethod
     def _name(cls, value: str) -> str:
         return _validate_identifier(value, "Inventory name")
-
-    @field_validator("argv")
-    @classmethod
-    def _argv(cls, value: list[str]) -> list[str]:
-        return _validate_argv(value)
-
-    @field_validator("when_installed")
-    @classmethod
-    def _when(cls, value: str | None) -> str | None:
-        if value is not None and (not value.strip() or "\0" in value):
-            raise ValueError("when_installed must be nonempty and contain no NUL bytes.")
-        return value
 
 
 class PluginRequiresSpec(BaseModel):
@@ -678,14 +646,6 @@ class ResolvedPlugins(BaseModel):
     plugin_dirs: dict[str, str] = Field(default_factory=dict)
 
 
-def _default_brew_prefix() -> str:
-    return (
-        os.environ.get("MACTRL_BREW_PREFIX")
-        or os.environ.get("MACOS_PLATFORM_BREW_PREFIX")
-        or ("/opt/homebrew" if platform.machine() == "arm64" else "/usr/local")
-    )
-
-
 _SYSTEM_BIN_DIRS = frozenset({
     "/usr/bin",
     "/bin",
@@ -700,8 +660,8 @@ def effective_search_path(base_path: str | None = None) -> str:
     """Build PATH with `MACTRL_LOCAL_BIN`, the active interpreter bin dir, `~/.local/bin`, and Homebrew `bin`."""
     home = Path.home()
     local_bin = str(home / ".local" / "bin")
-    brew_bin = str(Path(_default_brew_prefix()) / "bin")
-    brew_sbin = str(Path(_default_brew_prefix()) / "sbin")
+    prefix = brew_prefix()
+    brew_bin, brew_sbin = str(prefix / "bin"), str(prefix / "sbin")
     existing = os.environ.get("PATH", "") if base_path is None else base_path
     explicit_local = (os.environ.get("MACTRL_LOCAL_BIN") or "").strip()
     candidates: list[str] = []
@@ -791,7 +751,7 @@ def _placeholders(profile: Any) -> dict[str, str]:
         "local_bin": local_bin,
         "python": str(home / ".local" / "bin" / "python3"),
         "anchor": _profile_anchor_executable(profile, home),
-        "brew_prefix": _default_brew_prefix(),
+        "brew_prefix": str(brew_prefix()),
         "profile": profile_str,
         "profile_dir": profile_dir,
         "config_dir": profile_dir,
@@ -808,25 +768,13 @@ def _placeholders(profile: Any) -> dict[str, str]:
     return values
 
 
-def _substitute_vars(text: str, variables: Mapping[str, str]) -> str:
-    if not variables or "{" not in text:
-        return text
-
-    def replace(match: re.Match[str]) -> str:
-        key = match.group(1)
-        return variables[key] if key in variables else match.group(0)
-
-    return _PLACEHOLDER_RE.sub(replace, text)
-
-
 def expand_placeholders(text: str, profile: Any, *, extra_vars: Mapping[str, str] | None = None) -> str:
     """Replace `{home}`, `{local_bin}`, `{python}`, `{anchor}`, `{brew_prefix}`, `{profile_dir}`, `{config_dir}`, `{profile}`, `{state_dir}`, `{cache_dir}`, `{source_dir}`, `{plugin_dir:<name>}`, and `extra_vars`."""
     values = _placeholders(profile)
     if extra_vars:
         # Expand profile placeholders inside extra_vars values too so nested templates resolve cleanly.
-        expanded_extra = {key: _substitute_vars(val, values) for key, val in extra_vars.items()}
-        values = {**values, **expanded_extra}
-    return _substitute_vars(text, values)
+        values.update(expand_templates(extra_vars, values, pattern=_PLACEHOLDER_RE))
+    return expand_templates(text, values, pattern=_PLACEHOLDER_RE)
 
 
 def expand_argv(argv: Sequence[str], profile: Any, *, extra_vars: Mapping[str, str] | None = None) -> list[str]:
@@ -991,135 +939,87 @@ def _validate_manifest_dict(
     return manifest
 
 
+def _decode_structured_file(path: Path, *, materialize: bool = False) -> Any:
+    resolved = path.expanduser()
+    suffix = resolved.suffix.lower()
+    if suffix not in (".json", ".yaml", ".yml", ".toml"):
+        raise ValueError(f"Unsupported plugin manifest format {resolved.suffix!r}; expected .yaml, .yml, or .json.")
+    if materialize:
+        ensure_local(resolved)
+    elif stat_passive(resolved).status == "dataless":
+        raise OSError(f"Refusing to hydrate dataless file during passive read: {resolved}")
+    text = resolved.read_text(encoding="utf-8")
+    try:
+        if suffix == ".json":
+            return json.loads(text)
+        return yaml.safe_load(text) if suffix in (".yaml", ".yml") else tomllib.loads(text)
+    except (ValueError, yaml.YAMLError) as exc:
+        kind = "JSON" if suffix == ".json" else ("YAML" if suffix in (".yaml", ".yml") else "TOML")
+        raise ValueError(f"Invalid {kind} plugin manifest {resolved}: {exc}") from None
+
+
 def load_plugin_manifest_file(
-    path: Path,
-    *,
-    mactrl_version: str | None = None,
-    core_version: str | None = None,
+    path: Path, *, mactrl_version: str | None = None, core_version: str | None = None, materialize: bool = False,
 ) -> dict[str, Any]:
     """Load and validate a schema_version=1 or 2 plugin manifest from a YAML or JSON file."""
     resolved = path.expanduser()
-    ensure_local(resolved)
-    text = resolved.read_text(encoding="utf-8")
-    suffix = resolved.suffix.lower()
-    if suffix == ".json":
-        try:
-            data = json.loads(text)
-        except ValueError as exc:
-            raise ValueError(f"Invalid JSON plugin manifest {resolved}: {exc}") from None
-    elif suffix in (".yaml", ".yml"):
-        try:
-            data = yaml.safe_load(text)
-        except yaml.YAMLError as exc:
-            raise ValueError(f"Invalid YAML plugin manifest {resolved}: {exc}") from None
-    else:
+    if resolved.suffix.lower() not in (".json", ".yaml", ".yml"):
         raise ValueError(f"Unsupported plugin manifest format {resolved.suffix!r}; expected .yaml, .yml, or .json.")
     return _validate_manifest_dict(
-        data,
-        label=str(resolved),
-        mactrl_version=mactrl_version,
-        core_version=core_version,
+        _decode_structured_file(resolved, materialize=materialize),
+        label=str(resolved), mactrl_version=mactrl_version, core_version=core_version,
     )
 
 
-def _apply_plugin_vars_to_phase(
-    spec: ExternalPhaseSpec,
-    *,
-    variables: Mapping[str, str],
-    extra_env: Mapping[str, str],
-) -> ExternalPhaseSpec:
-    merged_env = {**spec.env, **extra_env}
-    return spec.model_copy(
-        update={
-            "argv": [_substitute_vars(item, variables) for item in spec.argv],
-            "when_installed": (
-                _substitute_vars(spec.when_installed, variables) if spec.when_installed is not None else None
-            ),
-            "dry_run_args": [_substitute_vars(item, variables) for item in spec.dry_run_args],
-            "json_args": [_substitute_vars(item, variables) for item in spec.json_args],
-            "env": {key: _substitute_vars(val, variables) for key, val in merged_env.items()},
-        }
-    )
+_T = TypeVar("_T")
 
 
-def _apply_plugin_vars_to_command(
-    spec: ExternalCommandSpec,
-    *,
-    variables: Mapping[str, str],
-    extra_env: Mapping[str, str],
-) -> ExternalCommandSpec:
-    merged_env = {**spec.env, **extra_env}
-    return spec.model_copy(
-        update={
-            "argv": [_substitute_vars(item, variables) for item in spec.argv],
-            "when_installed": (
-                _substitute_vars(spec.when_installed, variables) if spec.when_installed is not None else None
-            ),
-            "completion_argv": (
-                [_substitute_vars(item, variables) for item in spec.completion_argv]
-                if spec.completion_argv is not None
-                else None
-            ),
-            "subcommand_completion_argv": {
-                key: [_substitute_vars(item, variables) for item in argv]
-                for key, argv in spec.subcommand_completion_argv.items()
-            },
-            "env": {key: _substitute_vars(val, variables) for key, val in merged_env.items()},
-        }
-    )
+def _apply_plugin_vars(spec: _T, *, variables: Mapping[str, str], extra_env: Mapping[str, str] = ()) -> _T:  # type: ignore[assignment]
+    assert isinstance(spec, _ExecutableSpec)
+    updates: dict[str, Any] = {"argv": spec.argv, "when_installed": spec.when_installed}
+    if isinstance(spec, _EnvExecutableSpec):
+        updates["env"] = {**spec.env, **dict(extra_env)}
+    if isinstance(spec, ExternalPhaseSpec):
+        updates.update(dry_run_args=spec.dry_run_args, json_args=spec.json_args)
+    elif isinstance(spec, ExternalCommandSpec):
+        updates.update(completion_argv=spec.completion_argv, subcommand_completion_argv=spec.subcommand_completion_argv)
+    return spec.model_copy(update=expand_templates(updates, variables, pattern=_PLACEHOLDER_RE))  # type: ignore[return-value]
 
 
-def _apply_plugin_vars_to_inventory(
-    spec: ExternalInventorySpec,
-    *,
-    variables: Mapping[str, str],
-) -> ExternalInventorySpec:
-    return spec.model_copy(
-        update={
-            "argv": [_substitute_vars(item, variables) for item in spec.argv],
-            "when_installed": (
-                _substitute_vars(spec.when_installed, variables) if spec.when_installed is not None else None
-            ),
-        }
-    )
-
-
-def _phase_from_manifest_entry(raw: Mapping[str, Any]) -> ExternalPhaseSpec | None:
-    if not isinstance(raw, Mapping) or not raw.get("argv"):
+def _parse_executable_entry(
+    raw: Mapping[str, Any], cls: type[_ExecutableSpec], *, fields: Sequence[str], require_name: bool = False,
+) -> Any | None:
+    if not isinstance(raw, Mapping) or not raw.get("argv") or (require_name and not raw.get("name")):
         return None
-    raw_kind = str(raw.get("kind") or "step")
-    kind = _KIND_ALIASES.get(raw_kind, raw_kind)
-    if kind not in _VALID_KINDS:
-        kind = "step"
-    payload: dict[str, Any] = {
-        "name": raw["name"],
-        "kind": kind,
-        "title": raw.get("title") or raw.get("description") or "",
-        "argv": list(raw["argv"]),
-    }
-    for key in ("when_installed", "after", "before", "dry_run_args", "json_args", "optional", "env", "timeout_s"):
-        if key in raw and raw[key] is not None:
+    payload: dict[str, Any] = {"argv": list(raw["argv"]), **({"name": raw["name"]} if require_name else {})}
+    if cls is ExternalPhaseSpec:
+        kind = _KIND_ALIASES.get(str(raw.get("kind") or "step"), str(raw.get("kind") or "step"))
+        payload.update(kind=kind if kind in _VALID_KINDS else "step", title=raw.get("title") or raw.get("description") or "")
+    for key in fields:
+        if raw.get(key) is not None:
             payload[key] = raw[key]
-    return ExternalPhaseSpec.model_validate(payload)
+    return cls.model_validate(payload)
 
 
-def _command_from_manifest_entry(raw: Mapping[str, Any]) -> ExternalCommandSpec | None:
-    if not isinstance(raw, Mapping) or not raw.get("argv"):
-        return None
-    payload: dict[str, Any] = {"argv": list(raw["argv"])}
-    for key in ("when_installed", "description", "completion_argv", "subcommand_completion_argv", "env"):
-        if key in raw and raw[key] is not None:
-            payload[key] = raw[key]
-    return ExternalCommandSpec.model_validate(payload)
+_PHASE_MANIFEST_FIELDS = ("when_installed", "after", "before", "dry_run_args", "json_args", "optional", "env", "timeout_s")
+_CMD_MANIFEST_FIELDS = ("when_installed", "description", "completion_argv", "subcommand_completion_argv", "env")
 
 
-def _inventory_from_manifest_entry(raw: Mapping[str, Any]) -> ExternalInventorySpec | None:
-    if not isinstance(raw, Mapping) or not raw.get("argv") or not raw.get("name"):
-        return None
-    payload: dict[str, Any] = {"name": raw["name"], "argv": list(raw["argv"])}
-    if raw.get("when_installed") is not None:
-        payload["when_installed"] = raw["when_installed"]
-    return ExternalInventorySpec.model_validate(payload)
+def _merge_owned_section(
+    entries: Iterable[tuple[str, str, _T]], *, kind_label: str, allow_equal_dedup: bool = True,
+    overrides: Iterable[tuple[str, _T]] = (), override_owner: str = "external",
+) -> tuple[dict[str, _T], dict[str, str]]:
+    merged: dict[str, _T] = {}
+    owners: dict[str, str] = {}
+    for owner, key, value in entries:
+        if key in merged:
+            if not allow_equal_dedup or merged[key] != value:
+                raise ValueError(f"Conflicting {kind_label} {key!r} declared by plugins {owners[key]!r} and {owner!r}.")
+            continue
+        merged[key], owners[key] = value, owner
+    for key, value in overrides:
+        merged[key], owners[key] = value, override_owner
+    return merged, owners
 
 
 def _rewrite_python_source(
@@ -1264,11 +1164,6 @@ def _parse_github_source_parts(source: str) -> tuple[str, str, str, str | None]:
     return owner, repo, ref or "main", subdir
 
 
-def _parse_github_source(source: str) -> tuple[str, str, str]:
-    owner, repo, ref, _ = _parse_github_source_parts(source)
-    return owner, repo, ref
-
-
 def plugin_cache_root(profile: Any) -> Path:
     """Cache directory for remote plugin checkouts (`<cache_dir>/plugins`)."""
     raw_cache = getattr(profile, "cache_dir", "") or ""
@@ -1306,29 +1201,6 @@ def _derive_fallback_plugin_name(spec: PluginLoadSpec) -> str:
     raise ValueError("Cannot derive plugin name; set `name:` explicitly.")
 
 
-def _discover_installed_pypi_manifest(
-    dist_name: str,
-    *,
-    mactrl_version: str | None = None,
-    core_version: str | None = None,
-) -> dict[str, Any] | None:
-    try:
-        dist = importlib_metadata.distribution(dist_name)
-    except importlib_metadata.PackageNotFoundError:
-        return None
-    for rel in dist.files or ():
-        if rel.name in ("mactrl-plugin.yaml", "mactrl-plugin.yml", "mactrl-plugin.json"):
-            located = Path(str(dist.locate_file(rel)))
-            if located.is_file():
-                try:
-                    return load_plugin_manifest_file(
-                        located, mactrl_version=mactrl_version, core_version=core_version
-                    )
-                except (OSError, ValueError):
-                    return None
-    return None
-
-
 def _find_monorepo_root(plugin_dir: Path) -> Path | None:
     """Locate the enclosing monorepo root containing ``packages/core/pyproject.toml``, if any."""
     resolved = plugin_dir.resolve()
@@ -1342,15 +1214,12 @@ def _find_monorepo_root(plugin_dir: Path) -> Path | None:
     return None
 
 
-def _read_pyproject(pkg_dir: Path) -> dict[str, Any] | None:
+def _read_pyproject(pkg_dir: Path, *, materialize: bool = False) -> dict[str, Any] | None:
     pyproject = pkg_dir / "pyproject.toml"
     if not pyproject.is_file():
         return None
-    import tomllib
-
-    ensure_local(pyproject)
     try:
-        data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+        data = _decode_structured_file(pyproject, materialize=materialize)
     except (OSError, ValueError):
         return None
     return data if isinstance(data, dict) else None
@@ -1362,59 +1231,21 @@ def _monorepo_package_index(repo_root: Path) -> dict[str, Path]:
     if not packages_root.is_dir():
         return {}
     index: dict[str, Path] = {}
-    candidates: list[Path] = []
     for child in sorted(packages_root.iterdir()):
         if not child.is_dir():
             continue
-        if (child / "pyproject.toml").is_file():
-            candidates.append(child)
-        elif child.name == "integrations":
-            for nested in sorted(child.iterdir()):
-                if nested.is_dir() and (nested / "pyproject.toml").is_file():
-                    candidates.append(nested)
-    for pkg_dir in candidates:
-        meta = _read_pyproject(pkg_dir)
-        if not meta:
-            continue
-        proj_name = str((meta.get("project") or {}).get("name") or "").strip()
-        if proj_name:
-            index[canonicalize_name(proj_name)] = pkg_dir.resolve()
-    return index
-
-
-def _resolve_monorepo_plugin_dir(source_dir: Path, plugin_name: str) -> Path | None:
-    """Resolve a concise plugin name under ``<source_dir>/packages``."""
-    packages_root = source_dir / "packages"
-    if not packages_root.is_dir():
-        return None
-    candidate_dirs: list[Path] = []
-    for direct in (packages_root / plugin_name, packages_root / "integrations" / plugin_name):
-        if direct.is_dir() and ((direct / "mactrl-plugin.yaml").is_file() or (direct / "pyproject.toml").is_file()):
-            return direct.resolve()
-    for child in sorted(packages_root.iterdir()):
-        if not child.is_dir():
-            continue
-        if (child / "mactrl-plugin.yaml").is_file() or (child / "pyproject.toml").is_file():
-            candidate_dirs.append(child)
+        sub_dirs = [child] if (child / "pyproject.toml").is_file() else []
         if child.name == "integrations":
-            for nested in sorted(child.iterdir()):
-                if nested.is_dir() and ((nested / "mactrl-plugin.yaml").is_file() or (nested / "pyproject.toml").is_file()):
-                    candidate_dirs.append(nested)
-    for pkg_dir in candidate_dirs:
-        manifest_path = pkg_dir / "mactrl-plugin.yaml"
-        if manifest_path.is_file():
-            try:
-                raw = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
-            except (OSError, yaml.YAMLError):
-                raw = None
-            if isinstance(raw, Mapping) and str(raw.get("name") or "").strip() == plugin_name:
-                return pkg_dir.resolve()
-        meta = _read_pyproject(pkg_dir)
-        if meta:
-            proj_name = str((meta.get("project") or {}).get("name") or "").strip()
-            if proj_name and canonicalize_name(proj_name) == canonicalize_name(plugin_name):
-                return pkg_dir.resolve()
-    return None
+            sub_dirs.extend(
+                nested for nested in sorted(child.iterdir())
+                if nested.is_dir() and (nested / "pyproject.toml").is_file()
+            )
+        for pkg_dir in sub_dirs:
+            meta = _read_pyproject(pkg_dir)
+            proj_name = str((meta.get("project") or {}).get("name") or "").strip() if meta else ""
+            if proj_name:
+                index[canonicalize_name(proj_name)] = pkg_dir.resolve()
+    return index
 
 
 def _resolve_monorepo_transitive_python_reqs(
@@ -1422,9 +1253,10 @@ def _resolve_monorepo_transitive_python_reqs(
     direct_reqs: Sequence[str],
     *,
     repo_root: Path,
+    repo_index: Mapping[str, Path] | None = None,
 ) -> list[str]:
     """Auto-wire transitive internal monorepo Python dependencies as ``<dist> @ file://...`` (P-04, P-05)."""
-    pkg_index = _monorepo_package_index(repo_root)
+    pkg_index = repo_index if repo_index is not None else _monorepo_package_index(repo_root)
     if not pkg_index:
         return list(direct_reqs)
 
@@ -1539,29 +1371,17 @@ def _service_from_manifest_entry(
     payload.pop("service_suffix", None)
     effective_module = str(service_module).strip() if isinstance(service_module, str) and service_module.strip() else default_module
 
-    def _sub(val: Any) -> Any:
-        if isinstance(val, str):
-            return _substitute_vars(val, variables)
-        if isinstance(val, list):
-            return [_sub(item) for item in val]
-        if isinstance(val, dict):
-            return {k: _sub(v) for k, v in val.items()}
-        return val
-
-    require_paths: list[str] = []
-    if isinstance(raw_require_paths, list):
-        for item in raw_require_paths:
-            if isinstance(item, str) and item.strip():
-                require_paths.append(_substitute_vars(item.strip(), variables))
-
-    substituted = _sub(payload)
-    spec = ServiceSpec.model_validate(substituted)
+    require_paths = [
+        item.strip() for item in (raw_require_paths if isinstance(raw_require_paths, list) else ())
+        if isinstance(item, str) and item.strip()
+    ]
+    spec = ServiceSpec.model_validate(expand_templates(payload, variables, pattern=_PLACEHOLDER_RE))
     return PluginServiceSpec(
         spec=spec,
         owner=owner,
         module=effective_module,
         anchored=anchored,
-        require_paths=tuple(require_paths),
+        require_paths=tuple(expand_templates(require_paths, variables, pattern=_PLACEHOLDER_RE)),
     )
 
 
@@ -1570,285 +1390,161 @@ def _parse_uninstall_entries(raw_uninstall: Any, *, variables: Mapping[str, str]
         return ()
     steps: list[tuple[str, ...]] = []
     for item in raw_uninstall:
-        if isinstance(item, list):
-            argv = _validate_argv([_substitute_vars(str(tok), variables) for tok in item])
-            steps.append(tuple(argv))
-        elif isinstance(item, Mapping) and isinstance(item.get("argv"), list):
-            argv = _validate_argv([_substitute_vars(str(tok), variables) for tok in item["argv"]])
-            steps.append(tuple(argv))
+        argv = item.get("argv") if isinstance(item, Mapping) else item
+        if isinstance(argv, list):
+            steps.append(tuple(_validate_argv(expand_templates(list(map(str, argv)), variables, pattern=_PLACEHOLDER_RE))))
     return tuple(steps)
 
 
+def _source_roots(profile_dir: Path | None, cache_root: Path | None, source_dir: Path | None,
+                  enabled_modules: set[str] | None = None) -> SourceRoots:
+    return SourceRoots(
+        profile_dir=profile_dir if profile_dir is not None else Path.cwd(),
+        cache_dir=cache_root.parent if cache_root is not None else core_cache_dir(),
+        source_dir=source_dir,
+        enabled_modules=frozenset(enabled_modules) if enabled_modules is not None else None,
+    )
+
+
 def _load_one_plugin(
-    spec: PluginLoadSpec,
-    *,
-    enabled_modules: set[str],
-    profile_dir: Path | None,
-    cache_root: Path | None = None,
-    source_dir: Path | None = None,
-    mactrl_version: str | None = None,
-    core_version: str | None = None,
+    spec: PluginLoadSpec, *, enabled_modules: set[str], profile_dir: Path | None,
+    cache_root: Path | None = None, source_dir: Path | None = None,
+    mactrl_version: str | None = None, core_version: str | None = None,
+    repo_indices: dict[Path, dict[str, Path]] | None = None,
 ) -> LoadedPlugin:
     active = spec.enabled and (spec.module is None or spec.module in enabled_modules)
-    manifest_data: dict[str, Any] = {}
     source_label = spec.source or (spec.name or "inline")
-    plugin_dir: str | None = None
-    plugin_cache_checkout: str | None = None
-    effective_python_source: str | dict[str, str] | None = spec.python_source
-    status: PluginStatus = "active" if active else "inactive"
-    extra_python_reqs: list[str] = []
-
     if not active:
-        # Never touch disk or crash when a plugin is disabled or gated off.
         plugin_name = _derive_fallback_plugin_name(spec)
         if spec.manifest is not None and source_label == "inline":
             source_label = str(Path(spec.manifest).expanduser())
-        return LoadedPlugin(
-            name=plugin_name,
-            slug=plugin_name,
-            active=False,
-            status="inactive",
-            source=source_label,
-            module=spec.module,
-        )
+        return LoadedPlugin(name=plugin_name, slug=plugin_name, active=False, status="inactive", source=source_label, module=spec.module)
 
-    def _load_dir_payload(target_dir: Path, *, fallback_repo_name: str | None = None) -> bool:
-        nonlocal manifest_data, plugin_dir, effective_python_source
-        manifest_path = target_dir / "mactrl-plugin.yaml"
-        if manifest_path.is_file():
-            plugin_dir = str(target_dir)
-            manifest_data = load_plugin_manifest_file(
-                manifest_path, mactrl_version=mactrl_version, core_version=core_version
-            )
-            if effective_python_source is None:
-                effective_python_source = f"file://{target_dir}"
-            return True
-        if (target_dir / "pyproject.toml").is_file():
-            meta = _read_pyproject(target_dir) or {}
-            proj_name = str((meta.get("project") or {}).get("name") or fallback_repo_name or target_dir.name)
-            plugin_dir = str(target_dir)
-            manifest_data = {"schema_version": 1, "name": proj_name, "distribution": proj_name}
+    manifest_data: dict[str, Any] = {}
+    plugin_dir: str | None = None
+    plugin_cache_checkout: str | None = None
+    effective_python_source: str | dict[str, str] | None = spec.python_source
+    status: PluginStatus = "active"
+    extra_python_reqs: list[str] = []
+    manifest_errors: list[Exception] = []
+
+    def _abi_loader(path: Path) -> dict[str, Any]:
+        try:
+            return load_plugin_manifest_file(path, mactrl_version=mactrl_version, core_version=core_version)
+        except (OSError, ValueError) as exc:
+            manifest_errors.append(exc)
+            raise
+
+    decl = {"name": spec.name, "source": spec.source, "manifest": spec.manifest, "enabled": spec.enabled, "module": spec.module}
+    obs = observe_plugin_source(decl, _source_roots(profile_dir, cache_root, source_dir, enabled_modules),
+                                purpose="load", manifest_loader=_abi_loader)
+    if obs.status == "invalid":
+        if manifest_errors:
+            raise manifest_errors[-1]
+        if spec.source is not None and spec.source.startswith("path:"):
+            target_dir = Path(spec.source[5:].strip()).expanduser()
+            target_dir = (profile_dir / target_dir).resolve() if (not target_dir.is_absolute() and profile_dir is not None) else target_dir.resolve()
+            raise FileNotFoundError(f"Plugin path has neither mactrl-plugin.yaml nor pyproject.toml: {target_dir}")
+        if spec.manifest is not None:
+            mpath = Path(spec.manifest).expanduser()
+            raise FileNotFoundError(f"Plugin manifest not found: {(profile_dir / mpath).resolve() if (not mpath.is_absolute() and profile_dir is not None) else mpath}")
+        raise ValueError(f"Invalid plugin source declaration: {source_label}")
+
+    if obs.status == "ready":
+        manifest_data = dict(obs.manifest or {})
+        plugin_dir = str(obs.plugin_dir) if obs.plugin_dir is not None else None
+        plugin_cache_checkout = str(obs.checkout) if obs.checkout is not None else None
+        if spec.manifest is not None and obs.manifest_path is not None:
+            source_label = str(obs.manifest_path)
+        elif spec.source is None and spec.manifest is None and obs.plugin_dir is not None and source_dir is not None:
+            try:
+                source_label = f"monorepo:{obs.plugin_dir.relative_to(source_dir.resolve()).as_posix()}"
+            except ValueError:
+                pass
+        if spec.source is not None and spec.source.startswith("pypi:"):
+            extra_python_reqs.append(spec.source[5:].strip())
+        elif spec.manifest is None and obs.plugin_dir is not None:
+            if obs.manifest_path is None and not spec.requires.python:
+                extra_python_reqs.append(f"{obs.name} @ file://{obs.plugin_dir}")
+            effective_python_source = effective_python_source or f"file://{obs.plugin_dir}"
+    elif obs.status == "uncached" and spec.source is not None:
+        status = "uncached"
+        if spec.source.startswith("github:") and obs.uri:
             if not spec.requires.python:
-                extra_python_reqs.append(f"{proj_name} @ file://{target_dir}")
-            if effective_python_source is None:
-                effective_python_source = f"file://{target_dir}"
-            return True
-        return False
-
-    if spec.source is not None:
-        if spec.source.startswith("path:"):
-            raw_dir = spec.source[5:].strip()
-            target_dir = Path(raw_dir).expanduser()
-            if not target_dir.is_absolute() and profile_dir is not None:
-                target_dir = (profile_dir / target_dir).resolve()
-            else:
-                target_dir = target_dir.resolve()
-            if not _load_dir_payload(target_dir):
-                raise FileNotFoundError(f"Plugin path has neither mactrl-plugin.yaml nor pyproject.toml: {target_dir}")
-        elif spec.source.startswith("github:"):
-            owner, repo, ref, subdir = _parse_github_source_parts(spec.source)
-            root = cache_root if cache_root is not None else plugin_cache_dir("plugins")
-            checkout = _github_checkout_dir(root, owner, repo)
-            loaded_from_disk = False
-            if subdir:
-                # Prefer MACTRL_SOURCE_DIR / profile.source_dir monorepo checkout when present.
-                if source_dir is not None:
-                    local_candidate = (source_dir / subdir).resolve()
-                    if _load_dir_payload(local_candidate, fallback_repo_name=Path(subdir).name):
-                        loaded_from_disk = True
-                if not loaded_from_disk:
-                    cached_candidate = (checkout / subdir).resolve()
-                    if _load_dir_payload(cached_candidate, fallback_repo_name=Path(subdir).name):
-                        plugin_cache_checkout = str(checkout)
-                        loaded_from_disk = True
-            else:
-                if _load_dir_payload(checkout, fallback_repo_name=repo):
-                    plugin_cache_checkout = str(checkout)
-                    loaded_from_disk = True
-            if not loaded_from_disk:
-                # Fresh Mac before `mactrl sync` runs `plugins-fetch`: never crash read-only commands!
-                status = "uncached"
-                git_url = f"git+https://github.com/{owner}/{repo}.git@{ref}"
-                if subdir:
-                    git_url = f"{git_url}#subdirectory={subdir}"
-                pkg_label = spec.name or (Path(subdir).name if subdir else repo)
-                if not spec.requires.python:
-                    extra_python_reqs.append(f"{pkg_label} @ {git_url}")
-                if effective_python_source is None:
-                    effective_python_source = git_url
+                extra_python_reqs.append(f"{spec.name or obs.name} @ {obs.uri}")
+            effective_python_source = effective_python_source or obs.uri
         elif spec.source.startswith("pypi:"):
-            req_spec = spec.source[5:].strip()
-            req_obj = Requirement(req_spec)
-            dist_name = canonicalize_name(req_obj.name)
-            discovered = _discover_installed_pypi_manifest(
-                dist_name, mactrl_version=mactrl_version, core_version=core_version
-            )
-            if discovered is not None:
-                manifest_data = discovered
-            else:
-                status = "uncached"
-            extra_python_reqs.append(req_spec)
-    elif spec.manifest is not None:
-        manifest_path = Path(spec.manifest).expanduser()
-        if not manifest_path.is_absolute() and profile_dir is not None:
-            manifest_path = (profile_dir / manifest_path).resolve()
-        manifest_data = load_plugin_manifest_file(
-            manifest_path, mactrl_version=mactrl_version, core_version=core_version
-        )
-        source_label = str(manifest_path)
-        plugin_dir = str(manifest_path.parent)
-    elif spec.name is not None and source_dir is not None:
-        # Concise monorepo declaration (`- name: <plugin>`): resolve from `{source_dir}/packages/...`.
-        resolved_pkg = _resolve_monorepo_plugin_dir(source_dir, spec.name)
-        if resolved_pkg is not None:
-            _load_dir_payload(resolved_pkg, fallback_repo_name=spec.name)
-            source_label = f"monorepo:{resolved_pkg.relative_to(source_dir).as_posix()}"
+            extra_python_reqs.append(spec.source[5:].strip())
 
     plugin_name = spec.name or str(manifest_data.get("name") or "") or _derive_fallback_plugin_name(spec)
     _validate_identifier(plugin_name, "Plugin name")
-
     manifest_req = PluginRequiresSpec.model_validate(manifest_data.get("requires") or {})
     inline_extra_req = PluginRequiresSpec(python=extra_python_reqs) if extra_python_reqs else PluginRequiresSpec()
-    combined_req, _ = merge_plugin_requires(
-        [(plugin_name, manifest_req), (plugin_name, inline_extra_req), (plugin_name, spec.requires)]
-    )
+    combined_req, _ = merge_plugin_requires([(plugin_name, manifest_req), (plugin_name, inline_extra_req), (plugin_name, spec.requires)])
     if effective_python_source is not None and combined_req.python:
-        candidates = [
-            str(manifest_data.get("distribution") or ""),
-            plugin_name,
-            str(manifest_data.get("name") or ""),
-            str(manifest_data.get("package") or ""),
-        ]
-        rewritten = _rewrite_python_source(
-            combined_req.python,
-            python_source=effective_python_source,
-            candidate_names=candidates,
-        )
-        combined_req = combined_req.model_copy(update={"python": rewritten})
-
-    # Auto-wire transitive internal monorepo Python dependencies (P-04, P-05).
-    if plugin_dir is not None:
-        plugin_dir_path = Path(plugin_dir)
-        mono_root = _find_monorepo_root(plugin_dir_path)
-        if mono_root is not None:
-            wired = _resolve_monorepo_transitive_python_reqs(
-                plugin_dir_path, combined_req.python, repo_root=mono_root
-            )
-            combined_req = combined_req.model_copy(update={"python": wired})
+        candidates = [str(manifest_data.get(k) or "") for k in ("distribution", "name", "package")] + [plugin_name]
+        combined_req = combined_req.model_copy(update={
+            "python": _rewrite_python_source(combined_req.python, python_source=effective_python_source, candidate_names=candidates)
+        })
+    if plugin_dir is not None and (mono_root := _find_monorepo_root(Path(plugin_dir))) is not None:
+        cached_index = repo_indices.setdefault(mono_root, _monorepo_package_index(mono_root)) if repo_indices is not None else None
+        combined_req = combined_req.model_copy(update={
+            "python": _resolve_monorepo_transitive_python_reqs(Path(plugin_dir), combined_req.python, repo_root=mono_root, repo_index=cached_index)
+        })
 
     effective_vars = _expand_var_map(manifest_data.get("vars"), spec.vars)
-
-    manifest_phases: list[ExternalPhaseSpec] = []
-    for entry in manifest_data.get("phases") or ():
-        parsed_phase = _phase_from_manifest_entry(entry)
-        if parsed_phase is not None:
-            manifest_phases.append(_apply_plugin_vars_to_phase(parsed_phase, variables=effective_vars, extra_env=spec.env))
-    inline_phases = [
-        _apply_plugin_vars_to_phase(phase, variables=effective_vars, extra_env=spec.env)
-        for phase in spec.phases
-    ]
-    phases_by_name: dict[str, ExternalPhaseSpec] = {}
-    for phase in (*manifest_phases, *inline_phases):
-        phases_by_name[phase.name] = phase
-
-    commands_by_name: dict[str, ExternalCommandSpec] = {}
-    raw_commands = manifest_data.get("commands")
-    if isinstance(raw_commands, Mapping):
-        for cmd_name, raw_cmd in raw_commands.items():
-            parsed_cmd = _command_from_manifest_entry(raw_cmd)
-            if parsed_cmd is not None:
-                _validate_identifier(str(cmd_name), "Plugin command name")
-                commands_by_name[str(cmd_name)] = _apply_plugin_vars_to_command(
-                    parsed_cmd, variables=effective_vars, extra_env=spec.env
-                )
-    for cmd_name, cmd_spec in spec.commands.items():
-        commands_by_name[cmd_name] = _apply_plugin_vars_to_command(
-            cmd_spec, variables=effective_vars, extra_env=spec.env
-        )
-
-    inventory_by_name: dict[str, ExternalInventorySpec] = {}
-    for entry in manifest_data.get("inventory") or ():
-        parsed_inv = _inventory_from_manifest_entry(entry)
-        if parsed_inv is not None:
-            inventory_by_name[parsed_inv.name] = _apply_plugin_vars_to_inventory(parsed_inv, variables=effective_vars)
-    for inv_spec in spec.inventory:
-        inventory_by_name[inv_spec.name] = _apply_plugin_vars_to_inventory(inv_spec, variables=effective_vars)
-
-    services_out: list[PluginServiceSpec] = []
-    for raw_svc in manifest_data.get("services") or ():
-        parsed_svc = _service_from_manifest_entry(
-            raw_svc, owner=plugin_name, default_module=spec.module, variables=effective_vars
-        )
-        if parsed_svc is not None:
-            services_out.append(parsed_svc)
-
-    mcp_out: dict[str, dict[str, Any]] = {}
+    executable_sections = {}
+    for section, model, fields, inline, extra_env in (
+        ("phases", ExternalPhaseSpec, _PHASE_MANIFEST_FIELDS, spec.phases, spec.env),
+        ("commands", ExternalCommandSpec, _CMD_MANIFEST_FIELDS, spec.commands, spec.env),
+        ("inventory", ExternalInventorySpec, ("when_installed",), spec.inventory, {}),
+    ):
+        raw = manifest_data.get(section) or ()
+        keyed = isinstance(inline, Mapping)
+        rows = (raw.items() if isinstance(raw, Mapping) else ()) if keyed else ((None, row) for row in raw)
+        by_name = {}
+        for key, row in rows:
+            parsed = _parse_executable_entry(row, model, fields=fields, require_name=not keyed)
+            if parsed is None:
+                continue
+            name = _validate_identifier(str(key), "Plugin command name") if keyed else parsed.name
+            by_name[name] = _apply_plugin_vars(parsed, variables=effective_vars, extra_env=extra_env)
+        for name, item in (inline.items() if keyed else ((item.name, item) for item in inline)):
+            by_name[name] = _apply_plugin_vars(item, variables=effective_vars, extra_env=extra_env)
+        executable_sections[section] = by_name
+    services_out = tuple(
+        parsed_svc for raw_svc in (manifest_data.get("services") or ())
+        if (parsed_svc := _service_from_manifest_entry(raw_svc, owner=plugin_name, default_module=spec.module, variables=effective_vars)) is not None
+    )
     raw_mcp = manifest_data.get("mcp_servers")
-    if isinstance(raw_mcp, Mapping):
-        for srv_name, srv_spec in raw_mcp.items():
-            if isinstance(srv_spec, Mapping):
-                mcp_out[str(srv_name)] = dict(srv_spec)
-
+    mcp_out = {str(k): dict(v) for k, v in (raw_mcp.items() if isinstance(raw_mcp, Mapping) else ()) if isinstance(v, Mapping)}
     raw_fragment = manifest_data.get("claude_settings_fragment") or manifest_data.get("claude_fragment")
-    fragment_out = dict(raw_fragment) if isinstance(raw_fragment, Mapping) and raw_fragment else {}
-
-    uninstall_steps = _parse_uninstall_entries(manifest_data.get("uninstall"), variables=effective_vars)
-    required_plugins = tuple(manifest_req.plugins)
-    plain_vars = {k: v for k, v in effective_vars.items() if not k.startswith("vars.")}
-
-    fallback_slug = _derive_fallback_plugin_name(spec)
     return LoadedPlugin(
-        name=plugin_name,
-        slug=fallback_slug,
-        active=active,
-        status=status,
-        source=source_label,
-        module=spec.module,
-        plugin_dir=plugin_dir,
-        cache_dir=plugin_cache_checkout,
-        requires=combined_req,
-        phases=tuple(phases_by_name.values()),
-        commands=commands_by_name,
-        inventory=tuple(inventory_by_name.values()),
-        services=tuple(services_out),
-        mcp_servers=mcp_out,
-        claude_settings_fragment=fragment_out,
-        uninstall=uninstall_steps,
-        required_plugins=required_plugins,
-        vars=plain_vars,
+        name=plugin_name, slug=_derive_fallback_plugin_name(spec), active=active, status=status, source=source_label,
+        module=spec.module, plugin_dir=plugin_dir, cache_dir=plugin_cache_checkout, requires=combined_req,
+        phases=tuple(executable_sections["phases"].values()), commands=executable_sections["commands"],
+        inventory=tuple(executable_sections["inventory"].values()),
+        services=services_out, mcp_servers=mcp_out,
+        claude_settings_fragment=dict(raw_fragment) if isinstance(raw_fragment, Mapping) and raw_fragment else {},
+        uninstall=_parse_uninstall_entries(manifest_data.get("uninstall"), variables=effective_vars),
+        required_plugins=tuple(manifest_req.plugins),
+        vars={k: v for k, v in effective_vars.items() if not k.startswith("vars.")},
     )
 
 
-def resolve_profile_plugins(
-    profile: Any,
-    *,
-    mactrl_version: str | None = None,
-    core_version: str | None = None,
-) -> ResolvedPlugins:
-    """Resolve all `profile.plugins` (source/manifest/inline/monorepo) merged with direct `external_*` entries.
-
-    Inactive plugins (`enabled: false` or gated by a disabled module) remain visible in
-    `ResolvedPlugins.plugins` with `active=False` without touching disk, and uncached remote
-    plugins report `status='uncached'` instead of crashing read-only commands.
-    """
-    raw_plugins: Sequence[PluginLoadSpec] = tuple(getattr(profile, "plugins", ()) or ())
+def resolve_profile_plugins(profile: Any, *, mactrl_version: str | None = None, core_version: str | None = None) -> ResolvedPlugins:
+    """Resolve all `profile.plugins` (source/manifest/inline/monorepo) merged with direct `external_*` entries."""
     enabled_modules = set(getattr(profile, "enabled_modules", ()) or ())
     profile_str = _profile_path_str(profile)
     profile_dir = Path(profile_str).parent if profile_str else None
-    cache_root = plugin_cache_root(profile)
-    source_dir = resolve_source_dir(profile)
-
+    cache_root, source_dir = plugin_cache_root(profile), resolve_source_dir(profile)
     loaded: list[LoadedPlugin] = []
     seen_plugin_names: set[str] = set()
-    for spec in raw_plugins:
+    repo_indices: dict[Path, dict[str, Path]] = {}
+    for spec in tuple(getattr(profile, "plugins", ()) or ()):
         plugin = _load_one_plugin(
-            spec,
-            enabled_modules=enabled_modules,
-            profile_dir=profile_dir,
-            cache_root=cache_root,
-            source_dir=source_dir,
-            mactrl_version=mactrl_version,
-            core_version=core_version,
+            spec, enabled_modules=enabled_modules, profile_dir=profile_dir, cache_root=cache_root,
+            source_dir=source_dir, mactrl_version=mactrl_version, core_version=core_version, repo_indices=repo_indices,
         )
         if plugin.name in seen_plugin_names:
             raise ValueError(f"Duplicate plugin name: {plugin.name!r}.")
@@ -1856,130 +1552,38 @@ def resolve_profile_plugins(
         loaded.append(plugin)
 
     active_plugins = [p for p in loaded if p.active]
-    active_names = {p.name for p in active_plugins}
-    active_slugs = {p.slug for p in active_plugins if p.slug}
-    active_identities = active_names | active_slugs
-    plugin_dirs = {p.name: p.plugin_dir for p in active_plugins if p.plugin_dir}
+    active_identities = {p.name for p in active_plugins} | {p.slug for p in active_plugins if p.slug}
     merged_requires, sources_by_item = merge_plugin_requires([(p.name, p.requires) for p in active_plugins])
-
-    missing_plugin_deps: dict[str, tuple[str, ...]] = {}
-    for plugin in active_plugins:
-        missing = tuple(dep for dep in plugin.required_plugins if dep not in active_identities)
-        if missing:
-            missing_plugin_deps[plugin.name] = missing
-
-    phases_out: list[ExternalPhaseSpec] = []
-    phase_map: dict[str, ExternalPhaseSpec] = {}
-    phase_sources: dict[str, str] = {}
-    for plugin in active_plugins:
-        for phase in plugin.phases:
-            if phase.name in phase_map:
-                if phase_map[phase.name] != phase:
-                    raise ValueError(
-                        f"Conflicting phase {phase.name!r} declared by plugins "
-                        f"{phase_sources[phase.name]!r} and {f'plugin:{plugin.name}'!r}."
-                    )
-                continue
-            phase_map[phase.name] = phase
-            phase_sources[phase.name] = f"plugin:{plugin.name}"
-            phases_out.append(phase)
-
-    for phase in getattr(profile, "external_phases", ()) or ():
-        if phase.name in phase_map:
-            # Explicit profile external_phases entry overrides a plugin phase of the same name.
-            phases_out = [phase if item.name == phase.name else item for item in phases_out]
-            phase_map[phase.name] = phase
-            phase_sources[phase.name] = "external"
-            continue
-        phase_map[phase.name] = phase
-        phase_sources[phase.name] = "external"
-        phases_out.append(phase)
-
-    commands_out: dict[str, ExternalCommandSpec] = {}
-    cmd_owners: dict[str, str] = {}
-    for plugin in active_plugins:
-        for cmd_name, cmd_spec in plugin.commands.items():
-            if cmd_name in commands_out and commands_out[cmd_name] != cmd_spec:
-                raise ValueError(
-                    f"Conflicting command {cmd_name!r} declared by plugins "
-                    f"{cmd_owners[cmd_name]!r} and {plugin.name!r}."
-                )
-            commands_out[cmd_name] = cmd_spec
-            cmd_owners[cmd_name] = plugin.name
-    for cmd_name, cmd_spec in (getattr(profile, "external_commands", {}) or {}).items():
-        commands_out[cmd_name] = cmd_spec
-
-    inv_out: list[ExternalInventorySpec] = []
-    inv_map: dict[str, ExternalInventorySpec] = {}
-    inv_owners: dict[str, str] = {}
-    for plugin in active_plugins:
-        for inv_spec in plugin.inventory:
-            if inv_spec.name in inv_map:
-                if inv_map[inv_spec.name] != inv_spec:
-                    raise ValueError(
-                        f"Conflicting inventory provider {inv_spec.name!r} declared by plugins "
-                        f"{inv_owners[inv_spec.name]!r} and {plugin.name!r}."
-                    )
-                continue
-            inv_map[inv_spec.name] = inv_spec
-            inv_owners[inv_spec.name] = plugin.name
-            inv_out.append(inv_spec)
-    for inv_spec in getattr(profile, "external_inventory", ()) or ():
-        if inv_spec.name in inv_map:
-            inv_out = [inv_spec if item.name == inv_spec.name else item for item in inv_out]
-            inv_map[inv_spec.name] = inv_spec
-            continue
-        inv_map[inv_spec.name] = inv_spec
-        inv_out.append(inv_spec)
-
-    services_out: list[PluginServiceSpec] = []
-    service_owners: dict[str, str] = {}
-    for plugin in active_plugins:
-        for svc_entry in plugin.services:
-            label = svc_entry.spec.label
-            if label in service_owners:
-                raise ValueError(
-                    f"Conflicting service {label!r} declared by plugins "
-                    f"{service_owners[label]!r} and {plugin.name!r}."
-                )
-            service_owners[label] = plugin.name
-            services_out.append(svc_entry)
-
-    mcp_out: dict[str, dict[str, Any]] = {}
-    mcp_owners: dict[str, str] = {}
-    for plugin in active_plugins:
-        for srv_name, srv_spec in plugin.mcp_servers.items():
-            if srv_name in mcp_out and mcp_out[srv_name] != srv_spec:
-                raise ValueError(
-                    f"Conflicting MCP server {srv_name!r} declared by plugins "
-                    f"{mcp_owners[srv_name]!r} and {plugin.name!r}."
-                )
-            mcp_out[srv_name] = dict(srv_spec)
-            mcp_owners[srv_name] = plugin.name
-
-    fragments_out: dict[str, dict[str, Any]] = {}
-    uninstall_out: dict[str, tuple[tuple[str, ...], ...]] = {}
-    for plugin in active_plugins:
-        if plugin.claude_settings_fragment:
-            fragments_out[plugin.name] = dict(plugin.claude_settings_fragment)
-        if plugin.uninstall:
-            uninstall_out[plugin.name] = plugin.uninstall
-
+    missing_plugin_deps = {
+        p.name: missing for p in active_plugins
+        if (missing := tuple(dep for dep in p.required_plugins if dep not in active_identities))
+    }
+    phase_map, phase_sources = _merge_owned_section(
+        ((f"plugin:{p.name}", phase.name, phase) for p in active_plugins for phase in p.phases), kind_label="phase",
+        overrides=((phase.name, phase) for phase in (getattr(profile, "external_phases", ()) or ())),
+    )
+    commands_out, _ = _merge_owned_section(
+        ((p.name, k, v) for p in active_plugins for k, v in p.commands.items()), kind_label="command",
+        overrides=(getattr(profile, "external_commands", {}) or {}).items(),
+    )
+    inv_map, _ = _merge_owned_section(
+        ((p.name, inv.name, inv) for p in active_plugins for inv in p.inventory), kind_label="inventory provider",
+        overrides=((inv.name, inv) for inv in (getattr(profile, "external_inventory", ()) or ())),
+    )
+    svc_map, _ = _merge_owned_section(
+        ((p.name, svc.spec.label, svc) for p in active_plugins for svc in p.services),
+        kind_label="service", allow_equal_dedup=False,
+    )
+    mcp_out, mcp_owners = _merge_owned_section(
+        ((p.name, k, dict(v)) for p in active_plugins for k, v in p.mcp_servers.items()), kind_label="MCP server",
+    )
     return ResolvedPlugins(
-        plugins=tuple(loaded),
-        requires=merged_requires,
-        phases=tuple(phases_out),
-        commands=commands_out,
-        inventory=tuple(inv_out),
-        services=tuple(services_out),
-        mcp_servers=mcp_out,
-        mcp_owners=mcp_owners,
-        claude_settings_fragments=fragments_out,
-        uninstall_by_plugin=uninstall_out,
-        missing_plugin_deps=missing_plugin_deps,
-        phase_sources=phase_sources,
-        sources_by_item=sources_by_item,
-        plugin_dirs=plugin_dirs,
+        plugins=tuple(loaded), requires=merged_requires, phases=tuple(phase_map.values()), commands=commands_out,
+        inventory=tuple(inv_map.values()), services=tuple(svc_map.values()), mcp_servers=mcp_out, mcp_owners=mcp_owners,
+        claude_settings_fragments={p.name: dict(p.claude_settings_fragment) for p in active_plugins if p.claude_settings_fragment},
+        uninstall_by_plugin={p.name: p.uninstall for p in active_plugins if p.uninstall},
+        missing_plugin_deps=missing_plugin_deps, phase_sources=phase_sources, sources_by_item=sources_by_item,
+        plugin_dirs={p.name: p.plugin_dir for p in active_plugins if p.plugin_dir},
     )
 
 
@@ -1990,117 +1594,125 @@ def _ownership_ledger_path(profile: Any) -> Path | None:
     return core_state_dir(explicit=str(raw)) / OWNERSHIP_FILE
 
 
+def _ownership_store(state_dir: Path) -> ResourceStore:
+    return ResourceStore(ResourceSpec(
+        path=Path(state_dir).expanduser() / OWNERSHIP_FILE, codec="json", optional=True,
+        default_factory=lambda: {"schema_version": 2, "plugins": {}}, file_mode=0o644,
+    ))
+
+
+def _normalize_ledger(data: Any) -> dict[str, Any]:
+    return {"schema_version": 2, "plugins": dict(data["plugins"])} if (
+        isinstance(data, Mapping) and isinstance(data.get("plugins"), Mapping)
+    ) else {"schema_version": 2, "plugins": {}}
+
+
 def load_ownership_ledger(state_dir: Path) -> dict[str, Any]:
     """Load `{state_dir}/ownership.json` mapping plugins to their owned services, MCP servers, cache dirs, and uninstall steps."""
     path = Path(state_dir).expanduser() / OWNERSHIP_FILE
     if not path.is_file():
         return {"schema_version": 2, "plugins": {}}
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        return _normalize_ledger(json.loads(path.read_text(encoding="utf-8")))
     except (OSError, ValueError):
         return {"schema_version": 2, "plugins": {}}
-    if not isinstance(data, dict) or not isinstance(data.get("plugins"), dict):
-        return {"schema_version": 2, "plugins": {}}
-    return data
 
 
-def save_ownership_ledger(state_dir: Path, ledger: Mapping[str, Any]) -> Path:
-    """Atomically persist `{state_dir}/ownership.json`."""
-    path = Path(state_dir).expanduser() / OWNERSHIP_FILE
-    path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {
-        "schema_version": 2,
-        "plugins": dict(ledger.get("plugins") or {}),
-    }
-    write_file_locked(
-        path,
-        (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8"),
-        mode="atomic",
-        file_mode=0o644,
-    )
-    return path
-
-
-def record_plugin_ownership(profile: Any, resolved: ResolvedPlugins) -> dict[str, Any]:
-    """Record active plugin ownership into `{state_dir}/ownership.json` (services, MCP, npm, uninstall, cache dirs).
-
-    Retains previously recorded ownership entries for disabled/removed plugins only until their
-    pending `npm` / `python` packages have been pruned by `mactrl sync` (D-19).
-    """
-    ledger_path = _ownership_ledger_path(profile)
-    if ledger_path is None:
-        return {"schema_version": 2, "plugins": {}}
-    state_root = ledger_path.parent
-    existing = load_ownership_ledger(state_root)
-    plugins_map = dict(existing.get("plugins") or {})
-    active_names: set[str] = set()
-    for plugin in resolved.plugins:
-        if not plugin.active:
+def transition_ownership_ledger(
+    state_dir: Path, event: Literal["record_active", "clear_manager", "cleanup_done"], *,
+    resolved: ResolvedPlugins | None = None, manager: str | None = None,
+    active_plugins: Iterable[str] | None = None, ledger_key: str | None = None,
+) -> dict[str, Any]:
+    """Apply one ownership state transition to `{state_dir}/ownership.json` with CAS retry."""
+    store = _ownership_store(state_dir)
+    updated: dict[str, Any] = {"schema_version": 2, "plugins": {}}
+    for _ in range(4):
+        try:
+            rev = store.read()
+            plugins_map, expected_rev = dict(_normalize_ledger(rev.value)["plugins"]), rev.rev
+        except Exception:
+            plugins_map, expected_rev = {}, None
+        changed = False
+        if event == "record_active":
+            assert resolved is not None
+            active_names: set[str] = set()
+            for p in resolved.plugins:
+                if not p.active:
+                    continue
+                active_names.add(p.name)
+                plugins_map[p.name] = {
+                    "slug": p.slug or p.name, "source": p.source, "services": sorted(s.spec.label for s in p.services),
+                    "mcp_servers": sorted(p.mcp_servers), "npm": list(p.requires.npm), "python": list(p.requires.python),
+                    "uninstall": [list(s) for s in p.uninstall], "cache_dir": p.cache_dir,
+                    "claude_settings_owner": str(p.claude_settings_fragment.get("owner") or "") or None,
+                }
+            for key in list(plugins_map):
+                if key in active_names:
+                    continue
+                entry = plugins_map[key]
+                if not isinstance(entry, Mapping):
+                    del plugins_map[key]
+                elif entry.get("npm") or entry.get("python"):
+                    plugins_map[key] = {**dict(entry), "pending_prune": True}
+                elif entry.get("pending_prune") or (not entry.get("uninstall") and not entry.get("cache_dir")):
+                    del plugins_map[key]
+            changed = True
+        elif event == "clear_manager":
+            assert manager is not None
+            active_set = set(active_plugins) if active_plugins is not None else None
+            for key in list(plugins_map):
+                entry = plugins_map[key]
+                if (active_set is not None and key in active_set) or not isinstance(entry, Mapping):
+                    continue
+                if active_set is None and not entry.get("pending_prune"):
+                    continue
+                upd = dict(entry)
+                if upd.get(manager):
+                    upd[manager] = []
+                    changed = True
+                has_pkg = bool(upd.get("npm") or upd.get("python"))
+                has_cleanup = bool(not upd.get("pending_prune") and (upd.get("uninstall") or upd.get("cache_dir")))
+                if not has_pkg and not has_cleanup:
+                    del plugins_map[key]
+                    changed = True
+                elif changed:
+                    if has_pkg and not upd.get("pending_prune"):
+                        upd["pending_prune"] = True
+                    plugins_map[key] = upd
+        elif event == "cleanup_done" and ledger_key is not None and ledger_key in plugins_map:
+            entry = plugins_map[ledger_key]
+            rem_npm = list(entry.get("npm") or ()) if isinstance(entry, Mapping) else []
+            rem_py = list(entry.get("python") or ()) if isinstance(entry, Mapping) else []
+            if rem_npm or rem_py:
+                plugins_map[ledger_key] = {
+                    "slug": str(entry.get("slug") or ledger_key) if isinstance(entry, Mapping) else ledger_key,
+                    "npm": rem_npm, "python": rem_py, "pending_prune": True,
+                }
+            else:
+                del plugins_map[ledger_key]
+            changed = True
+        updated = {"schema_version": 2, "plugins": plugins_map}
+        if not changed:
+            return updated
+        try:
+            store.save(updated, expected_rev=expected_rev)
+            return updated
+        except CasConflictError:
             continue
-        active_names.add(plugin.name)
-        plugins_map[plugin.name] = {
-            "slug": plugin.slug or plugin.name,
-            "source": plugin.source,
-            "services": sorted(svc.spec.label for svc in plugin.services),
-            "mcp_servers": sorted(plugin.mcp_servers),
-            "npm": list(plugin.requires.npm),
-            "python": list(plugin.requires.python),
-            "uninstall": [list(step) for step in plugin.uninstall],
-            "cache_dir": plugin.cache_dir,
-            "claude_settings_owner": str(plugin.claude_settings_fragment.get("owner") or "") or None,
-        }
-    for key in list(plugins_map):
-        if key in active_names:
-            continue
-        entry = plugins_map[key]
-        if not isinstance(entry, Mapping):
-            del plugins_map[key]
-            continue
-        if entry.get("npm") or entry.get("python"):
-            updated_entry = dict(entry)
-            updated_entry["pending_prune"] = True
-            plugins_map[key] = updated_entry
-        elif entry.get("pending_prune") or (not entry.get("uninstall") and not entry.get("cache_dir")):
-            del plugins_map[key]
-    updated = {"schema_version": 2, "plugins": plugins_map}
-    save_ownership_ledger(state_root, updated)
     return updated
 
 
-def clear_pending_pruned_ownership(
-    state_dir: Path,
-    manager: str,
-    *,
-    active_plugins: Iterable[str] | None = None,
-) -> None:
+def record_plugin_ownership(profile: Any, resolved: ResolvedPlugins) -> dict[str, Any]:
+    """Record active plugin ownership into `{state_dir}/ownership.json` (services, MCP, npm, uninstall, cache dirs)."""
+    ledger_path = _ownership_ledger_path(profile)
+    return {"schema_version": 2, "plugins": {}} if ledger_path is None else transition_ownership_ledger(
+        ledger_path.parent, "record_active", resolved=resolved
+    )
+
+
+def clear_pending_pruned_ownership(state_dir: Path, manager: str, *, active_plugins: Iterable[str] | None = None) -> None:
     """Clear `manager` ('npm' or 'python') from inactive/removed plugin entries after sync has pruned them."""
-    ledger = load_ownership_ledger(state_dir)
-    plugins_map = dict(ledger.get("plugins") or {})
-    active_set = set(active_plugins) if active_plugins is not None else None
-    changed = False
-    for key in list(plugins_map):
-        if active_set is not None and key in active_set:
-            continue
-        entry = plugins_map[key]
-        if not isinstance(entry, Mapping):
-            continue
-        if active_set is None and not entry.get("pending_prune"):
-            continue
-        updated_entry = dict(entry)
-        if updated_entry.get(manager):
-            updated_entry[manager] = []
-            changed = True
-        has_pkg_left = bool(updated_entry.get("npm") or updated_entry.get("python"))
-        has_unrun_cleanup = bool(not updated_entry.get("pending_prune") and (updated_entry.get("uninstall") or updated_entry.get("cache_dir")))
-        if not has_pkg_left and not has_unrun_cleanup:
-            del plugins_map[key]
-            changed = True
-        elif changed:
-            if has_pkg_left and not updated_entry.get("pending_prune"):
-                updated_entry["pending_prune"] = True
-            plugins_map[key] = updated_entry
-    if changed:
-        save_ownership_ledger(state_dir, {"schema_version": 2, "plugins": plugins_map})
+    transition_ownership_ledger(state_dir, "clear_manager", manager=manager, active_plugins=active_plugins)
 
 
 def run_plugin_uninstall(
@@ -2184,20 +1796,7 @@ def run_plugin_uninstall(
                     shutil.rmtree(cache_path, ignore_errors=True)
 
     if not dry_run and not errors and state_root is not None and ledger_key in plugins_map:
-        entry = plugins_map[ledger_key]
-        remaining_npm = list(entry.get("npm") or ()) if isinstance(entry, Mapping) else []
-        remaining_python = list(entry.get("python") or ()) if isinstance(entry, Mapping) else []
-        if remaining_npm or remaining_python:
-            # Keep pending npm/python ownership in the ledger until the next `mactrl sync` prunes them (D-19).
-            plugins_map[ledger_key] = {
-                "slug": str(entry.get("slug") or ledger_key) if isinstance(entry, Mapping) else ledger_key,
-                "npm": remaining_npm,
-                "python": remaining_python,
-                "pending_prune": True,
-            }
-        else:
-            del plugins_map[ledger_key]
-        save_ownership_ledger(state_root, {"schema_version": 2, "plugins": plugins_map})
+        transition_ownership_ledger(state_root, "cleanup_done", ledger_key=ledger_key)
 
     return {
         "plugin": target_plugin.name if target_plugin is not None else ledger_key,
@@ -2303,140 +1902,135 @@ def _clone_plugin_atomically(
         shutil.rmtree(staging_parent, ignore_errors=True)
 
 
-def run_fetch_plugins_phase(
-    profile: Any,
-    *,
-    dry_run: bool,
-    runner: Runner | None = None,
-    only: Sequence[str] = (),
-) -> PhaseResult:
-    """Clone or update cached `github:` plugins under `<cache_dir>/plugins/` before brew/python sync.
+@dataclass(frozen=True)
+class CheckoutTarget:
+    """Declarative Git checkout target reconciled by ``converge_git_checkouts``."""
 
-    Deduplicates shared monorepo checkouts (`#subdir`), degrades gracefully to a `stale/offline`
-    warning when offline and a usable cached checkout matches the requested ref, and prunes
-    unreferenced `<owner>__<repo>` cache directories when no active plugin uses them (D-19).
-    """
-    raw_plugins: Sequence[PluginLoadSpec] = tuple(getattr(profile, "plugins", ()) or ())
-    enabled_modules = set(getattr(profile, "enabled_modules", ()) or ())
-    cache_root = plugin_cache_root(profile)
-    run = system_runner if runner is None else runner
-    only_set = set(only)
-    actions: list[str] = []
-    warnings: list[str] = []
-    failures: list[str] = []
-    stale_offline: list[str] = []
-    updated_any = False
+    name: str
+    url: str
+    dest: Path
+    ref: str | None = None
+    label: str = ""
+    atomic_clone: bool = False
+    allow_stale_offline: bool = False
 
-    active_checkout_names: set[str] = set()
-    remote_specs: list[tuple[str, str, str, str]] = []
-    seen_repos: set[tuple[str, str, str]] = set()
-    for spec in raw_plugins:
-        if not (spec.enabled and (spec.module is None or spec.module in enabled_modules)):
+
+@dataclass(frozen=True)
+class CheckoutOutcome:
+    """Summary of one ``converge_git_checkouts`` pass."""
+
+    actions: tuple[str, ...] = ()
+    warnings: tuple[str, ...] = ()
+    failures: tuple[str, ...] = ()
+    stale_offline: tuple[str, ...] = ()
+    updated_any: bool = False
+
+
+def converge_git_checkouts(
+    targets: Sequence[CheckoutTarget], *, root: Path, dry_run: bool, runner: Runner,
+    prune_candidates: Sequence[tuple[Path, str]] = (),
+) -> CheckoutOutcome:
+    """Converge declared Git checkouts (pinned ref or tracking branch) and optional stale directory prunes."""
+    actions, warnings, failures, stale_offline, updated_any = [], [], [], [], False
+    for path, action_msg in prune_candidates:
+        actions.append(action_msg)
+        if not dry_run:
+            path.unlink(missing_ok=True) if path.is_symlink() else shutil.rmtree(path, ignore_errors=True)
+            updated_any = True
+    if not dry_run and targets:
+        root.mkdir(parents=True, exist_ok=True)
+    for item in targets:
+        checkout, label = item.dest, item.label or item.name
+        is_present = (checkout / ".git").exists() if item.ref is not None else (not checkout.is_symlink() and checkout.is_dir())
+        action_text = (f"update {label} in {checkout}" if item.ref is not None else f"update {item.name}") if is_present else (
+            f"clone {label} into {checkout}" if item.ref is not None else f"clone {label}"
+        )
+        if dry_run:
+            actions.append(action_text)
             continue
-        if not spec.source or not spec.source.startswith("github:"):
+        if is_present:
+            if item.ref is not None:
+                fetched = runner(["git", "-C", str(checkout), "fetch", "--depth", "1", "origin", item.ref], capture=True, timeout=300)
+                if not succeeded(fetched):
+                    if item.allow_stale_offline and _checkout_matches_ref(checkout, item.ref, runner=runner):
+                        stale_offline.append(item.name)
+                        warnings.append(f"{item.name}: stale/offline — using cached checkout at {item.ref} ({describe_failure(fetched)})")
+                        actions.append(f"kept stale/offline cache for {label} in {checkout}")
+                    else:
+                        failures.append(f"{item.name}: {describe_failure(fetched)}")
+                    continue
+                checked = runner(["git", "-C", str(checkout), "checkout", "--force", "FETCH_HEAD"], capture=True, timeout=120)
+                if not succeeded(checked):
+                    failures.append(f"{item.name}: {describe_failure(checked)}")
+                    continue
+                _write_checkout_ref(checkout, item.ref)
+            else:
+                pulled = runner(["git", "-C", str(checkout), "pull", "--quiet"], capture=True, timeout=300)
+                if not succeeded(pulled):
+                    failures.append(f"{item.name}: {describe_failure(pulled)}")
+                    continue
+        elif item.atomic_clone and item.ref is not None:
+            if (err := _clone_plugin_atomically(checkout, url=item.url, ref=item.ref, cache_root=root, runner=runner)) is not None:
+                failures.append(f"{item.name}: {err}")
+                continue
+        else:
+            cloned = runner(["git", "clone", "--depth", "1", item.url, str(checkout), "--quiet"], capture=True, timeout=300)
+            if not succeeded(cloned):
+                failures.append(f"{item.name}: {describe_failure(cloned)}")
+                continue
+        actions.append(action_text)
+        updated_any = True
+    return CheckoutOutcome(tuple(actions), tuple(warnings), tuple(failures), tuple(stale_offline), updated_any)
+
+
+def run_fetch_plugins_phase(
+    profile: Any, *, dry_run: bool, runner: Runner | None = None, only: Sequence[str] = (),
+) -> PhaseResult:
+    """Clone or update cached `github:` plugins under `<cache_dir>/plugins/` before brew/python sync."""
+    enabled_modules = set(getattr(profile, "enabled_modules", ()) or ())
+    cache_root, run, only_set = plugin_cache_root(profile), (system_runner if runner is None else runner), set(only)
+    active_checkout_names: set[str] = set()
+    targets: list[CheckoutTarget] = []
+    seen_repos: set[tuple[str, str, str]] = set()
+    for spec in tuple(getattr(profile, "plugins", ()) or ()):
+        if not (spec.enabled and (spec.module is None or spec.module in enabled_modules)) or not spec.source or not spec.source.startswith("github:"):
             continue
         owner, repo, ref, subdir = _parse_github_source_parts(spec.source)
         active_checkout_names.add(f"{owner}__{repo}")
         name = spec.name or (Path(subdir).name if subdir else repo)
-        if only_set and name not in only_set and repo not in only_set:
+        if (only_set and name not in only_set and repo not in only_set) or (owner, repo, ref) in seen_repos:
             continue
-        repo_key = (owner, repo, ref)
-        if repo_key in seen_repos:
-            continue
-        seen_repos.add(repo_key)
-        remote_specs.append((name if not subdir else repo, owner, repo, ref))
-
-    # Prune unreferenced `<owner>__<repo>` checkouts when running full fetch (D-19).
-    if not only_set and cache_root.is_dir():
-        for entry in sorted(cache_root.iterdir()):
-            if not entry.is_dir() or entry.name.startswith(".") or "__" not in entry.name:
-                continue
-            if entry.name not in active_checkout_names:
-                actions.append(f"prune unreferenced plugin cache {entry}")
-                if not dry_run:
-                    shutil.rmtree(entry, ignore_errors=True)
-                    updated_any = True
-
-    if not remote_specs and not actions:
+        seen_repos.add((owner, repo, ref))
+        display = repo if subdir else name
+        targets.append(CheckoutTarget(
+            display, f"https://github.com/{owner}/{repo}.git", _github_checkout_dir(cache_root, owner, repo),
+            ref=ref, label=f"{display} ({owner}/{repo}@{ref})", atomic_clone=True, allow_stale_offline=True,
+        ))
+    prunes = [
+        (entry, f"prune unreferenced plugin cache {entry}")
+        for entry in (sorted(cache_root.iterdir()) if (not only_set and cache_root.is_dir()) else ())
+        if entry.is_dir() and not entry.name.startswith(".") and "__" in entry.name and entry.name not in active_checkout_names
+    ]
+    if not targets and not prunes:
         return PhaseResult(name="plugins-fetch", status="ok", message="No remote GitHub plugins to fetch.")
-
-    if not dry_run and remote_specs:
-        cache_root.mkdir(parents=True, exist_ok=True)
-    for name, owner, repo, ref in remote_specs:
-        checkout = _github_checkout_dir(cache_root, owner, repo)
-        url = f"https://github.com/{owner}/{repo}.git"
-        if (checkout / ".git").exists():
-            if dry_run:
-                actions.append(f"update {name} ({owner}/{repo}@{ref}) in {checkout}")
-                continue
-            fetched = run(["git", "-C", str(checkout), "fetch", "--depth", "1", "origin", ref], capture=True, timeout=300)
-            if not succeeded(fetched):
-                if _checkout_matches_ref(checkout, ref, runner=run):
-                    stale_offline.append(name)
-                    warnings.append(
-                        f"{name}: stale/offline — using cached checkout at {ref} ({describe_failure(fetched)})"
-                    )
-                    actions.append(f"kept stale/offline cache for {name} ({owner}/{repo}@{ref}) in {checkout}")
-                else:
-                    failures.append(f"{name}: {describe_failure(fetched)}")
-                continue
-            checked = run(["git", "-C", str(checkout), "checkout", "--force", "FETCH_HEAD"], capture=True, timeout=120)
-            if not succeeded(checked):
-                failures.append(f"{name}: {describe_failure(checked)}")
-                continue
-            _write_checkout_ref(checkout, ref)
-            actions.append(f"update {name} ({owner}/{repo}@{ref}) in {checkout}")
-            updated_any = True
-        else:
-            if dry_run:
-                actions.append(f"clone {name} ({owner}/{repo}@{ref}) into {checkout}")
-                continue
-            err = _clone_plugin_atomically(checkout, url=url, ref=ref, cache_root=cache_root, runner=run)
-            if err is not None:
-                failures.append(f"{name}: {err}")
-                continue
-            actions.append(f"clone {name} ({owner}/{repo}@{ref}) into {checkout}")
-            updated_any = True
-
-    details: dict[str, Any] = {"stale_offline": list(stale_offline)} if stale_offline else {}
-    if failures:
-        return PhaseResult(
-            name="plugins-fetch",
-            status="failed",
-            message="; ".join(failures),
-            actions=tuple(actions),
-            warnings=tuple(warnings),
-            details=details,
-            exit_code=1,
-        )
-    if stale_offline:
-        msg = f"stale/offline: using cached checkout(s) for {', '.join(stale_offline)}"
-        return PhaseResult(
-            name="plugins-fetch",
-            status="changed" if updated_any else "ok",
-            message=msg,
-            actions=tuple(actions),
-            warnings=tuple(warnings),
-            details=details,
-        )
-    return PhaseResult(
-        name="plugins-fetch",
-        status="changed" if (updated_any or (dry_run and actions)) else "ok",
-        actions=tuple(actions),
-        warnings=tuple(warnings),
-        details=details,
-    )
+    outcome = converge_git_checkouts(targets, root=cache_root, dry_run=dry_run, runner=run, prune_candidates=prunes)
+    details: dict[str, Any] = {"stale_offline": list(outcome.stale_offline)} if outcome.stale_offline else {}
+    if outcome.failures:
+        return PhaseResult(name="plugins-fetch", status="failed", message="; ".join(outcome.failures),
+                           actions=outcome.actions, warnings=outcome.warnings, details=details, exit_code=1)
+    if outcome.stale_offline:
+        return PhaseResult(name="plugins-fetch", status="changed" if outcome.updated_any else "ok",
+                           message=f"stale/offline: using cached checkout(s) for {', '.join(outcome.stale_offline)}",
+                           actions=outcome.actions, warnings=outcome.warnings, details=details)
+    return PhaseResult(name="plugins-fetch", status="changed" if (outcome.updated_any or (dry_run and outcome.actions)) else "ok",
+                       actions=outcome.actions, warnings=outcome.warnings, details=details)
 
 
 def _profile_codec(path: Path) -> Literal["yaml", "json", "toml"]:
-    suffix = path.suffix.lower()
-    if suffix in (".yaml", ".yml"):
-        return "yaml"
-    if suffix == ".json":
-        return "json"
-    if suffix == ".toml":
-        return "toml"
-    raise ValueError(f"Unsupported profile extension {path.suffix!r}.")
+    codec = {".yaml": "yaml", ".yml": "yaml", ".json": "json", ".toml": "toml"}.get(path.suffix.lower())
+    if codec is None:
+        raise ValueError(f"Unsupported profile extension {path.suffix!r}.")
+    return codec  # type: ignore[return-value]
 
 
 def _entry_name(entry: Mapping[str, Any]) -> str:
@@ -2450,222 +2044,93 @@ def _entry_name(entry: Mapping[str, Any]) -> str:
         return Path(subdir).name if subdir else repo
     if src.startswith("pypi:"):
         return canonicalize_name(Requirement(src[5:].strip()).name)
-    manifest = str(entry.get("manifest") or "")
-    if manifest:
+    if manifest := str(entry.get("manifest") or ""):
         p = Path(manifest).expanduser()
         return p.parent.name if p.name.startswith("mactrl-plugin.") else p.stem
     return ""
 
 
-def add_plugin_to_profile(
-    profile_path: Path,
-    source: str,
-    *,
-    name: str | None = None,
-    module: str | None = None,
-) -> dict[str, Any]:
-    """Validate and add a single-source or concise monorepo-name plugin entry to the profile file."""
-    cleaned = source.strip()
-    is_concise_name = (
-        not cleaned.startswith(("path:", "github:", "pypi:"))
-        and _NAME_RE.fullmatch(cleaned) is not None
-    )
-    if is_concise_name:
-        spec = PluginLoadSpec(name=name or cleaned, module=module)
-    else:
-        spec = PluginLoadSpec(source=cleaned, name=name, module=module)
-    store = ResourceStore(ResourceSpec(path=profile_path, codec=_profile_codec(profile_path)))
-    rev = store.read()
-    doc = dict(rev.value)
-    plugins = list(doc.get("plugins") or [])
-    target_name = _derive_fallback_plugin_name(spec)
-    if any(_entry_name(item) == target_name for item in plugins if isinstance(item, Mapping)):
-        raise ValueError(f"Plugin {target_name!r} is already declared in {profile_path}.")
-    entry: dict[str, Any] = {}
-    if spec.source is not None:
-        entry["source"] = spec.source
-        if name is not None:
-            entry["name"] = name
-    else:
-        entry["name"] = target_name
-    if module is not None:
-        entry["module"] = module
-    plugins.append(entry)
-    doc["plugins"] = plugins
-    store.save(doc, expected_rev=rev.rev)
-    return {"action": "added", "name": target_name, "source": spec.source or f"monorepo:{target_name}", "module": module}
-
-
 def _cache_root_from_doc(doc: Mapping[str, Any]) -> Path:
-    raw_cache = str(doc.get("cache_dir") or "").strip()
-    return core_cache_dir(explicit=raw_cache or None) / "plugins"
+    return core_cache_dir(explicit=str(doc.get("cache_dir") or "").strip() or None) / "plugins"
 
 
-def _manifest_name_from_dir(target_dir: Path) -> str | None:
-    manifest_path = target_dir / "mactrl-plugin.yaml"
-    if manifest_path.is_file():
-        try:
-            data = load_plugin_manifest_file(manifest_path)
-            name = str(data.get("name") or "").strip()
-            if name:
-                return name
-        except (OSError, ValueError):
-            return None
-    pyproject = target_dir / "pyproject.toml"
-    if pyproject.is_file():
-        meta = _read_pyproject(target_dir)
-        if meta:
-            proj_name = str((meta.get("project") or {}).get("name") or "").strip()
-            if proj_name:
-                return proj_name
-    return None
-
-
-def _entry_manifest_name(
-    entry: Mapping[str, Any],
-    *,
-    profile_dir: Path,
-    cache_root: Path,
-) -> str | None:
-    src = str(entry.get("source") or "").strip()
-    if src.startswith("path:"):
-        raw_dir = src[5:].strip()
-        if not raw_dir:
-            return None
-        target_dir = Path(raw_dir).expanduser()
-        if not target_dir.is_absolute():
-            target_dir = (profile_dir / target_dir).resolve()
-        return _manifest_name_from_dir(target_dir)
-    if src.startswith("github:"):
-        try:
-            owner, repo, _, subdir = _parse_github_source_parts(src)
-        except ValueError:
-            return None
-        if subdir:
-            src_dir = resolve_source_dir()
-            if src_dir is not None:
-                found = _manifest_name_from_dir(src_dir / subdir)
-                if found:
-                    return found
-        checkout = _github_checkout_dir(cache_root, owner, repo)
-        return _manifest_name_from_dir(checkout / subdir if subdir else checkout)
-    if src.startswith("pypi:"):
-        try:
-            dist_name = canonicalize_name(Requirement(src[5:].strip()).name)
-        except InvalidRequirement:
-            return None
-        discovered = _discover_installed_pypi_manifest(dist_name)
-        if discovered:
-            name = str(discovered.get("name") or "").strip()
-            return name or None
-        return None
-    manifest = str(entry.get("manifest") or "").strip()
-    if manifest:
-        manifest_path = Path(manifest).expanduser()
-        if not manifest_path.is_absolute():
-            manifest_path = (profile_dir / manifest_path).resolve()
-        if manifest_path.is_file():
-            try:
-                data = load_plugin_manifest_file(manifest_path)
-                name = str(data.get("name") or "").strip()
-                return name or None
-            except (OSError, ValueError):
-                return None
-    explicit_name = str(entry.get("name") or "").strip()
-    if explicit_name:
-        src_dir = resolve_source_dir()
-        if src_dir is not None:
-            pkg_dir = _resolve_monorepo_plugin_dir(src_dir, explicit_name)
-            if pkg_dir is not None:
-                return _manifest_name_from_dir(pkg_dir)
-    return None
-
-
-def _entry_aliases(
-    entry: Mapping[str, Any],
-    *,
-    profile_dir: Path,
-    cache_root: Path,
-) -> tuple[str, set[str]]:
-    slug = _entry_name(entry)
-    aliases: set[str] = set()
-    if slug:
-        aliases.add(slug)
-    explicit = str(entry.get("name") or "").strip()
-    if explicit:
-        aliases.add(explicit)
-    manifest_name = _entry_manifest_name(entry, profile_dir=profile_dir, cache_root=cache_root)
-    if manifest_name:
-        aliases.add(manifest_name)
+def _entry_aliases(entry: Mapping[str, Any], *, profile_dir: Path, cache_root: Path) -> tuple[str, set[str]]:
+    slug, explicit = _entry_name(entry), str(entry.get("name") or "").strip()
+    obs = observe_plugin_source(entry, _source_roots(profile_dir, cache_root, resolve_source_dir()),
+                                purpose="identity", manifest_loader=load_plugin_manifest_file)
+    manifest_name = obs.name if (obs.status == "ready" and obs.name) else None
+    aliases = {x for x in (slug, explicit, manifest_name) if x}
     label = explicit or manifest_name or slug
-    if slug and label != slug:
-        display = f"{label} ({slug})"
-    else:
-        display = label or "<unnamed>"
-    return display, aliases
+    return (f"{label} ({slug})" if (slug and label != slug) else (label or "<unnamed>")), aliases
 
 
-def _match_plugin_index(
-    plugins: Sequence[Any],
-    query: str,
-    *,
-    profile_path: Path,
-    cache_root: Path,
-) -> tuple[int, str]:
+def _match_plugin_index(plugins: Sequence[Any], query: str, *, profile_path: Path, cache_root: Path) -> tuple[int, str]:
     profile_dir = profile_path.expanduser().absolute().parent
-    matches: list[tuple[int, str]] = []
-    for idx, item in enumerate(plugins):
-        if not isinstance(item, Mapping):
-            continue
-        display, aliases = _entry_aliases(item, profile_dir=profile_dir, cache_root=cache_root)
-        if query in aliases:
-            matches.append((idx, display))
+    matches = [
+        (idx, display) for idx, item in enumerate(plugins) if isinstance(item, Mapping)
+        for display, aliases in (_entry_aliases(item, profile_dir=profile_dir, cache_root=cache_root),) if query in aliases
+    ]
     if not matches:
         raise ValueError(f"Plugin {query!r} not found in {profile_path}.")
     if len(matches) > 1:
-        details = ", ".join(display for _, display in matches)
         raise ValueError(
-            f"Ambiguous plugin name {query!r} matches multiple entries in {profile_path}: {details}; "
-            "specify a unique plugin name or repo slug."
+            f"Ambiguous plugin name {query!r} matches multiple entries in {profile_path}: "
+            f"{', '.join(d for _, d in matches)}; specify a unique plugin name or repo slug."
         )
-    idx, _ = matches[0]
+    idx = matches[0][0]
     return idx, _entry_name(plugins[idx]) or query
 
 
-def remove_plugin_from_profile(profile_path: Path, name: str) -> dict[str, Any]:
-    """Remove a plugin entry matching manifest `name` or profile slug from the profile file."""
-    store = ResourceStore(ResourceSpec(path=profile_path, codec=_profile_codec(profile_path)))
-    rev = store.read()
-    doc = dict(rev.value)
-    plugins = list(doc.get("plugins") or [])
-    idx, matched_slug = _match_plugin_index(
-        plugins,
-        name,
-        profile_path=profile_path,
-        cache_root=_cache_root_from_doc(doc),
-    )
-    kept = [item for i, item in enumerate(plugins) if i != idx]
-    doc["plugins"] = kept
-    store.save(doc, expected_rev=rev.rev)
-    return {"action": "removed", "name": name, "slug": matched_slug}
-
-
-def set_plugin_enabled_in_profile(profile_path: Path, name: str, *, enabled: bool) -> dict[str, Any]:
-    """Toggle `enabled` on a plugin entry matching manifest `name` or profile slug in the profile file."""
+def edit_plugin_profile(
+    profile_path: Path, mutator: Callable[[list[Any], Path], tuple[list[Any], dict[str, Any]]],
+) -> dict[str, Any]:
+    """Read, apply ``mutator(plugins, cache_root)``, and CAS-commit a profile's ``plugins`` list."""
     store = ResourceStore(ResourceSpec(path=profile_path, codec=_profile_codec(profile_path)))
     rev = store.read()
     doc = dict(rev.value)
     plugins = [dict(item) if isinstance(item, Mapping) else item for item in (doc.get("plugins") or [])]
-    idx, matched_slug = _match_plugin_index(
-        plugins,
-        name,
-        profile_path=profile_path,
-        cache_root=_cache_root_from_doc(doc),
-    )
-    plugins[idx]["enabled"] = enabled
-    doc["plugins"] = plugins
+    doc["plugins"], outcome = mutator(plugins, _cache_root_from_doc(doc))
     store.save(doc, expected_rev=rev.rev)
-    return {"action": "enabled" if enabled else "disabled", "name": name, "slug": matched_slug, "enabled": enabled}
+    return outcome
+
+
+def add_plugin_to_profile(profile_path: Path, source: str, *, name: str | None = None, module: str | None = None) -> dict[str, Any]:
+    """Validate and add a single-source or concise monorepo-name plugin entry to the profile file."""
+    cleaned = source.strip()
+    is_concise = not cleaned.startswith(("path:", "github:", "pypi:")) and _NAME_RE.fullmatch(cleaned) is not None
+    spec = PluginLoadSpec(name=name or cleaned, module=module) if is_concise else PluginLoadSpec(source=cleaned, name=name, module=module)
+    target_name = _derive_fallback_plugin_name(spec)
+
+    def _mutate(plugins: list[Any], _cache_root: Path) -> tuple[list[Any], dict[str, Any]]:
+        if any(_entry_name(item) == target_name for item in plugins if isinstance(item, Mapping)):
+            raise ValueError(f"Plugin {target_name!r} is already declared in {profile_path}.")
+        entry: dict[str, Any] = ({"source": spec.source, **({"name": name} if name is not None else {})}
+                                 if spec.source is not None else {"name": target_name})
+        if module is not None:
+            entry["module"] = module
+        plugins.append(entry)
+        return plugins, {"action": "added", "name": target_name, "source": spec.source or f"monorepo:{target_name}", "module": module}
+
+    return edit_plugin_profile(profile_path, _mutate)
+
+
+def remove_plugin_from_profile(profile_path: Path, name: str) -> dict[str, Any]:
+    """Remove a plugin entry matching manifest `name` or profile slug from the profile file."""
+    def _mutate(plugins: list[Any], cache_root: Path) -> tuple[list[Any], dict[str, Any]]:
+        idx, slug = _match_plugin_index(plugins, name, profile_path=profile_path, cache_root=cache_root)
+        return [item for i, item in enumerate(plugins) if i != idx], {"action": "removed", "name": name, "slug": slug}
+
+    return edit_plugin_profile(profile_path, _mutate)
+
+
+def set_plugin_enabled_in_profile(profile_path: Path, name: str, *, enabled: bool) -> dict[str, Any]:
+    """Toggle `enabled` on a plugin entry matching manifest `name` or profile slug in the profile file."""
+    def _mutate(plugins: list[Any], cache_root: Path) -> tuple[list[Any], dict[str, Any]]:
+        idx, slug = _match_plugin_index(plugins, name, profile_path=profile_path, cache_root=cache_root)
+        plugins[idx]["enabled"] = enabled
+        return plugins, {"action": "enabled" if enabled else "disabled", "name": name, "slug": slug, "enabled": enabled}
+
+    return edit_plugin_profile(profile_path, _mutate)
 
 
 def _resolved_plugins_for(profile: Any) -> ResolvedPlugins | None:
@@ -2673,11 +2138,6 @@ def _resolved_plugins_for(profile: Any) -> ResolvedPlugins | None:
         return resolve_profile_plugins(profile)
     except (OSError, ValueError):
         return None
-
-
-def _resolved_dirs_for(profile: Any) -> dict[str, str]:
-    resolved = _resolved_plugins_for(profile)
-    return resolved.plugin_dirs if resolved is not None else {}
 
 
 def _write_declared_mcp_json(profile: Any, mcp_servers: Mapping[str, Mapping[str, Any]]) -> Path | None:
@@ -2749,75 +2209,73 @@ def _managed_uv_binary(binary: str) -> tuple[str | None, Path | None]:
     return None, None
 
 
+@dataclass(frozen=True)
+class PreparedInvocation:
+    """Expanded argv, environment, and installation probe status for an external executable hook."""
+
+    installed: bool
+    probe_bin: str
+    argv: tuple[str, ...]
+    env: dict[str, str]
+    resolved: ResolvedPlugins | None = None
+    extra_vars: Mapping[str, str] = ()  # type: ignore[assignment]
+    plugin_dirs: Mapping[str, str] = ()  # type: ignore[assignment]
+
+
+def prepare_invocation(
+    raw_argv: Sequence[str], profile: Any, *, when_installed: str | None = None,
+    spec_env: Mapping[str, str] = (), extra_vars: Mapping[str, str] | None = None,  # type: ignore[assignment]
+    resolved: ResolvedPlugins | None = None, build_env: bool = True,
+) -> PreparedInvocation:
+    """Expand placeholders/env once and probe installation for external phases, commands, inventory, and completion."""
+    resolved_plugins = resolved if resolved is not None else _resolved_plugins_for(profile)
+    plugin_dirs = resolved_plugins.plugin_dirs if resolved_plugins is not None else {}
+    merged_vars = {**{f"plugin_dir:{k}": v for k, v in plugin_dirs.items()}, **(extra_vars or {})}
+    argv = expand_argv(raw_argv, profile, extra_vars=merged_vars)
+    installed, probe_bin = _check_binary(when_installed, argv, profile)
+    env = expand_env(dict(spec_env), profile, extra_vars=merged_vars, plugin_dirs=plugin_dirs) if build_env else {}
+    return PreparedInvocation(installed, probe_bin, tuple(argv), env, resolved_plugins, merged_vars, plugin_dirs)
+
+
 def run_external_phase(
-    spec: ExternalPhaseSpec,
-    profile: Any,
-    *,
-    dry_run: bool = False,
-    runner: Runner | None = None,
+    spec: ExternalPhaseSpec, profile: Any, *, dry_run: bool = False,
+    runner: Runner | None = None, resolved: ResolvedPlugins | None = None,
 ) -> PhaseResult:
     """Execute one profile-declared external phase and normalize its output into a PhaseResult."""
-    resolved = _resolved_plugins_for(profile)
-    plugin_dirs = resolved.plugin_dirs if resolved is not None else {}
-    extra_vars = {f"plugin_dir:{pname}": pdir for pname, pdir in plugin_dirs.items()}
-    argv = expand_argv(spec.argv, profile, extra_vars=extra_vars)
-    installed, probe_bin = _check_binary(spec.when_installed, argv, profile)
-    managed_bin_dir: Path | None = None
-    if dry_run:
-        retired_roots = _retired_roots_for(profile)
-        if retired_roots:
-            retired_hit = _retired_binary_path(argv[0], retired_roots)
-            if retired_hit is not None:
-                replacement, managed_bin_dir = _managed_uv_binary(argv[0])
-                if replacement is not None:
-                    argv = [replacement, *argv[1:]]
-                    installed = True
-                else:
-                    return PhaseResult(
-                        name=spec.name,
-                        status="skipped",
-                        message=(
-                            f"{argv[0]} points to a retired legacy path ({retired_hit}); "
-                            "awaiting python phase takeover."
-                        ),
-                        actions=(f"relink {Path(argv[0]).name} during python phase before running {spec.name}",),
-                        exit_code=0,
-                    )
+    prep = prepare_invocation(spec.argv, profile, when_installed=spec.when_installed, spec_env=spec.env, resolved=resolved, build_env=False)
+    argv, installed, managed_bin_dir = list(prep.argv), prep.installed, None
+    if dry_run and (retired_roots := _retired_roots_for(profile)):
+        if (retired_hit := _retired_binary_path(argv[0], retired_roots)) is not None:
+            replacement, managed_bin_dir = _managed_uv_binary(argv[0])
+            if replacement is None:
+                return PhaseResult(
+                    name=spec.name, status="skipped",
+                    message=f"{argv[0]} points to a retired legacy path ({retired_hit}); awaiting python phase takeover.",
+                    actions=(f"relink {Path(argv[0]).name} during python phase before running {spec.name}",), exit_code=0,
+                )
+            argv, installed = [replacement, *argv[1:]], True
     if not installed:
-        return PhaseResult(
-            name=spec.name,
-            status="skipped" if spec.optional else "not_installed",
-            message=f"{probe_bin} is not installed.",
-            exit_code=0 if spec.optional else 1,
-        )
-    full_argv = [*argv]
-    if dry_run and spec.dry_run_args:
-        full_argv.extend(expand_argv(spec.dry_run_args, profile, extra_vars=extra_vars))
-    if spec.json_args:
-        full_argv.extend(expand_argv(spec.json_args, profile, extra_vars=extra_vars))
-    env = expand_env(spec.env, profile, extra_vars=extra_vars, plugin_dirs=plugin_dirs)
-    # D-18 / PF-04: Export merged enabled plugins' MCP servers JSON; use a private temp file during dry_run
-    # so `mactrl sync --dry-run` performs zero writes inside state_dir.
+        return PhaseResult(name=spec.name, status="skipped" if spec.optional else "not_installed",
+                           message=f"{prep.probe_bin} is not installed.", exit_code=0 if spec.optional else 1)
+    full_argv = [
+        *argv,
+        *(expand_argv(spec.dry_run_args, profile, extra_vars=prep.extra_vars) if (dry_run and spec.dry_run_args) else ()),
+        *(expand_argv(spec.json_args, profile, extra_vars=prep.extra_vars) if spec.json_args else ()),
+    ]
+    env = expand_env(spec.env, profile, extra_vars=prep.extra_vars, plugin_dirs=prep.plugin_dirs)
     temp_mcp_json_path: Path | None = None
-    if resolved is not None and resolved.plugins and (
-        any(p.mcp_servers for p in resolved.plugins) or spec.name.endswith("-mcp")
+    if prep.resolved is not None and prep.resolved.plugins and (
+        any(p.mcp_servers for p in prep.resolved.plugins) or spec.name.endswith("-mcp")
     ):
         if dry_run:
-            payload = (json.dumps(dict(resolved.mcp_servers), indent=2, sort_keys=True) + "\n").encode("utf-8")
-            with tempfile.NamedTemporaryFile(
-                mode="wb",
-                prefix="mactrl-declared-mcp-",
-                suffix=".json",
-                delete=False,
-            ) as tmp:
+            payload = (json.dumps(dict(prep.resolved.mcp_servers), indent=2, sort_keys=True) + "\n").encode("utf-8")
+            with tempfile.NamedTemporaryFile(mode="wb", prefix="mactrl-declared-mcp-", suffix=".json", delete=False) as tmp:
                 tmp.write(payload)
                 temp_mcp_json_path = Path(tmp.name)
             os.chmod(temp_mcp_json_path, 0o600)
             env["MACTRL_DECLARED_MCP_JSON"] = str(temp_mcp_json_path)
-        else:
-            mcp_json_path = _write_declared_mcp_json(profile, resolved.mcp_servers)
-            if mcp_json_path is not None:
-                env["MACTRL_DECLARED_MCP_JSON"] = str(mcp_json_path)
+        elif (mcp_json_path := _write_declared_mcp_json(profile, prep.resolved.mcp_servers)) is not None:
+            env["MACTRL_DECLARED_MCP_JSON"] = str(mcp_json_path)
     if managed_bin_dir is not None:
         env["PATH"] = os.pathsep.join([str(managed_bin_dir), env.get("PATH", "")])
     run = system_runner if runner is None else runner
@@ -2837,7 +2295,6 @@ def run_external_phase(
             payload = None
         if isinstance(payload, dict) and ("status" in payload or "ok" in payload):
             coerced = coerce_result(spec.name, payload)
-            # If the subprocess returned nonzero despite reporting ok without explicit exit_code, honor nonzero.
             if proc.timed_out:
                 return PhaseResult(name=spec.name, status="failed", message=describe_failure(proc), exit_code=124)
             if proc.returncode not in (0, None) and not coerced.failed:
@@ -2850,28 +2307,18 @@ def run_external_phase(
 
 
 def run_external_command(
-    name: str,
-    spec: ExternalCommandSpec,
-    profile: Any,
-    extra_argv: Sequence[str],
-    *,
-    runner: Runner | None = None,
+    name: str, spec: ExternalCommandSpec, profile: Any, extra_argv: Sequence[str], *,
+    runner: Runner | None = None, resolved: ResolvedPlugins | None = None,
 ) -> int:
     """Execute one profile-declared external command, returning its exit code (3 if binary is absent)."""
-    plugin_dirs = _resolved_dirs_for(profile)
-    extra_vars = {f"plugin_dir:{pname}": pdir for pname, pdir in plugin_dirs.items()}
-    argv = expand_argv(spec.argv, profile, extra_vars=extra_vars)
-    installed, probe_bin = _check_binary(spec.when_installed, argv, profile)
-    if not installed:
+    prep = prepare_invocation(spec.argv, profile, when_installed=spec.when_installed, spec_env=spec.env, resolved=resolved)
+    if not prep.installed:
         import typer
 
-        typer.echo(f"Error: {name}: {probe_bin} is not installed.", err=True)
+        typer.echo(f"Error: {name}: {prep.probe_bin} is not installed.", err=True)
         return 3
-    full_argv = [*argv, *extra_argv]
-    env = expand_env(spec.env, profile, extra_vars=extra_vars, plugin_dirs=plugin_dirs)
-    run = system_runner if runner is None else runner
     try:
-        proc = run(full_argv, env=env, capture=False)
+        proc = (system_runner if runner is None else runner)([*prep.argv, *extra_argv], env=prep.env, capture=False)
     except OSError as exc:
         import typer
 
@@ -2879,27 +2326,17 @@ def run_external_command(
         return 1
     if proc.timed_out:
         return 124
-    if proc.returncode is None:
-        return 1
-    return 128 - proc.returncode if proc.returncode < 0 else proc.returncode
+    return 1 if proc.returncode is None else (128 - proc.returncode if proc.returncode < 0 else proc.returncode)
 
 
 def run_external_inventory(
-    spec: ExternalInventorySpec,
-    profile: Any,
-    *,
-    runner: Runner | None = None,
+    spec: ExternalInventorySpec, profile: Any, *, runner: Runner | None = None, resolved: ResolvedPlugins | None = None,
 ) -> dict[str, Any] | None:
     """Invoke one profile-declared external inventory provider and parse its JSON dict, or None if absent."""
-    plugin_dirs = _resolved_dirs_for(profile)
-    extra_vars = {f"plugin_dir:{pname}": pdir for pname, pdir in plugin_dirs.items()}
-    argv = expand_argv(spec.argv, profile, extra_vars=extra_vars)
-    installed, _ = _check_binary(spec.when_installed, argv, profile)
-    if not installed:
+    prep = prepare_invocation(spec.argv, profile, when_installed=spec.when_installed, resolved=resolved)
+    if not prep.installed:
         return None
-    env = expand_env({}, profile, extra_vars=extra_vars, plugin_dirs=plugin_dirs)
-    run = system_runner if runner is None else runner
-    proc = run(argv, env=env, capture=True, timeout=120.0)
+    proc = (system_runner if runner is None else runner)(list(prep.argv), env=prep.env, capture=True, timeout=120.0)
     if not succeeded(proc):
         raise RuntimeError(describe_failure(proc))
     raw = proc.stdout.decode("utf-8", errors="replace").strip()
@@ -3058,15 +2495,3 @@ def plan_phase_order(
         sorter.done(current)
 
     return PhaseOrderPlan(phases=tuple(ordered), ignored_edges=tuple(ignored))
-
-
-def merge_phase_order(
-    builtin: Sequence[PhaseSpec],
-    external: Sequence[ExternalPhaseSpec],
-) -> list[PhaseSpec | ExternalPhaseSpec]:
-    """Merge built-in and external phases honoring `before` / `after` anchors with cycle detection.
-
-    Delegates to `plan_phase_order` (stdlib `graphlib.TopologicalSorter` with soft edges
-    for unloaded anchors and deterministic integer tie-breaking).
-    """
-    return list(plan_phase_order(builtin, external).phases)

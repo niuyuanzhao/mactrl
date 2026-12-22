@@ -1,17 +1,17 @@
-"""HTTP ingress guards, redirect validation, egress SSRF validation, and config endpoint adapter."""
+"""HTTP ingress guards, redirect validation, and egress SSRF validation."""
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
 import ipaddress
+import mimetypes
 import re
 import socket
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import unquote, urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
-
-from mpcore.resource import CasConflictError, ManifestError, ResourceError, ResourceStore
+from pydantic import BaseModel, ConfigDict, Field
 
 _SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 _SAFE_NAV_METHODS = frozenset({"GET", "HEAD"})
@@ -73,7 +73,11 @@ def _header_get(headers: Mapping[str, str], name: str) -> str | None:
 
 def is_loopback_host_header(host: str | None) -> bool:
     """Accept localhost, 127.0.0.1 or [::1] with an optional numeric port (1–65535)."""
-    if host is None:
+    return _is_loopback_host(host)
+
+
+def _is_loopback_host(host: str | None, *, allow_trailing_dot: bool = False) -> bool:
+    if not isinstance(host, str):
         return False
     raw = host.strip(" \t")
     if not raw or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
@@ -85,10 +89,111 @@ def is_loopback_host_header(host: str | None) -> bool:
         port = rest[1:] if rest else None
     else:
         name, sep, port_part = raw.partition(":")
+        if allow_trailing_dot:
+            name = name.removesuffix(".")
         if name.lower() not in ("127.0.0.1", "localhost"):
             return False
         port = port_part if sep else None
     return port is None or (re.fullmatch(r"[0-9]{1,5}", port) is not None and 1 <= int(port) <= 65535)
+
+
+_PROXY_HEADERS = frozenset({"origin", "referer", "forwarded", "via", "x-real-ip", "tailscale-user-login"})
+_PROXY_PREFIXES = ("x-forwarded-", "sec-fetch-")
+_STRICT_PEERS = frozenset({"127.0.0.1", "::1", "::ffff:127.0.0.1"})
+
+
+@dataclass(frozen=True)
+class DirectLoopbackPolicy:
+    """Configure the real peer and header checks for a direct hook surface."""
+
+    peer_mode: Literal["strict", "native", "mapped"] = "strict"
+    forbidden_headers: frozenset[str] = _PROXY_HEADERS
+    forbidden_prefixes: tuple[str, ...] = _PROXY_PREFIXES
+    allow_host_trailing_dot: bool = False
+    allow_host_ows: bool = True
+
+    @classmethod
+    def explainer(cls) -> DirectLoopbackPolicy:
+        """Use native loopback addresses and Explainer's explicit header exclusions."""
+        return cls(
+            peer_mode="native", allow_host_ows=False, forbidden_prefixes=(),
+            forbidden_headers=(_PROXY_HEADERS - {"via"}) | {
+                "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto",
+                "sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest", "sec-fetch-user",
+            },
+        )
+
+    @classmethod
+    def voice(cls) -> DirectLoopbackPolicy:
+        """Use the mapped-loopback policy shared by Voice and Notifications."""
+        return cls(peer_mode="mapped")
+
+    @classmethod
+    def icloud(cls) -> DirectLoopbackPolicy:
+        """Use the strict peer witness and allow an absolute DNS spelling of loopback Host."""
+        return cls(allow_host_trailing_dot=True)
+
+
+def _is_direct_peer(peer_ip: str | None, policy: DirectLoopbackPolicy) -> bool:
+    if policy.peer_mode == "strict":
+        return peer_ip in _STRICT_PEERS
+    if not isinstance(peer_ip, str) or policy.peer_mode not in ("native", "mapped"):
+        return False
+    if policy.peer_mode == "mapped":
+        peer_ip = peer_ip.strip().removeprefix("[").removesuffix("]").split("%", 1)[0]
+    try:
+        address = ipaddress.ip_address(peer_ip)
+    except ValueError:
+        return False
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        return policy.peer_mode == "mapped" and address.ipv4_mapped.is_loopback
+    return address.is_loopback
+
+
+def direct_loopback(
+    peer_ip: str | None,
+    headers: Sequence[tuple[str, str]] | Mapping[str, str],
+    *,
+    serve_entrance: bool = False,
+    policy: DirectLoopbackPolicy | None = None,
+) -> GuardDecision:
+    """Admit one valid loopback Host on a direct local TCP connection before body reads."""
+    cfg = policy or DirectLoopbackPolicy()
+    if serve_entrance or not _is_direct_peer(peer_ip, cfg):
+        return GuardDecision(allowed=False, status_code=403, reason="not_direct_loopback")
+    hosts = []
+    for name, value in headers.items() if isinstance(headers, Mapping) else headers:
+        lower = name.lower()
+        if lower in cfg.forbidden_headers or lower.startswith(cfg.forbidden_prefixes):
+            return GuardDecision(allowed=False, status_code=403, reason="forbidden_hook_header")
+        if lower == "host":
+            hosts.append(value)
+    if len(hosts) != 1 or not _is_loopback_host(hosts[0], allow_trailing_dot=cfg.allow_host_trailing_dot):
+        return GuardDecision(allowed=False, status_code=403, reason="invalid_hook_host")
+    if not cfg.allow_host_ows and hosts[0] != hosts[0].strip(" \t"):
+        return GuardDecision(allowed=False, status_code=403, reason="invalid_hook_host")
+    return GuardDecision(allowed=True, status_code=200, reason="direct_loopback")
+
+
+_INLINE_ASSET_TYPES = frozenset({
+    "image/png", "image/jpeg", "image/gif", "image/webp", "image/avif", "image/bmp", "image/svg+xml",
+    "application/pdf", "text/plain", "text/markdown", "text/csv", "application/json",
+    "audio/mpeg", "audio/ogg", "audio/wav", "video/mp4", "video/webm",
+})
+
+
+def asset_response_headers(rel_path: str, *, cache_policy: str = "no-store") -> dict[str, str]:
+    """Return sandbox, MIME, attachment, and explicit caching headers for a scoped asset."""
+    media_type = mimetypes.guess_type(rel_path)[0] or "application/octet-stream"
+    headers = {
+        "Content-Type": media_type,
+        "Content-Security-Policy": "sandbox; default-src 'none'",
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": cache_policy,
+    }
+    if media_type not in _INLINE_ASSET_TYPES:
+        headers["Content-Disposition"] = "attachment"
+    return headers
 
 
 def _normalize_origin(origin: str) -> str | None:
@@ -501,159 +606,3 @@ def error_envelope(
     if details is not None:
         payload["error"]["details"] = details
     return payload
-
-
-def _serialize_value(value: Any) -> Any:
-    if isinstance(value, BaseModel):
-        return value.model_dump(mode="json")
-    return value
-
-
-def _sanitize_validation_errors(exc: ValidationError) -> list[dict[str, Any]]:
-    sanitized: list[dict[str, Any]] = []
-    for err in exc.errors(include_url=False, include_context=False, include_input=False):
-        err_type = str(err.get("type", "validation_error"))
-        loc = [part if isinstance(part, (str, int)) else str(part) for part in err.get("loc", ())]
-        if err_type in ("value_error", "assertion_error"):
-            safe_msg = "invalid field value"
-        else:
-            safe_msg = str(err.get("msg", "invalid field value"))
-        sanitized.append({"loc": loc, "type": err_type, "message": safe_msg})
-    return sanitized
-
-
-def _extract_validation_error(exc: BaseException) -> ValidationError | None:
-    if isinstance(exc, ValidationError):
-        return exc
-    if isinstance(exc.__cause__, ValidationError):
-        return exc.__cause__
-    if isinstance(exc.__context__, ValidationError):
-        return exc.__context__
-    return None
-
-
-class ConfigEndpointAdapter:
-    """Framework-agnostic GET/POST CAS adapter backed by a ResourceStore."""
-
-    def __init__(self, store: ResourceStore) -> None:
-        self._store = store
-
-    def handle_get(
-        self,
-        live_probe: Callable[[], Any] | None = None,
-    ) -> tuple[int, dict[str, Any]]:
-        try:
-            revision = self._store.read()
-        except ManifestError as exc:
-            val_err = _extract_validation_error(exc)
-            if val_err is not None:
-                return 500, error_envelope(
-                    500,
-                    "validation_error",
-                    "stored config failed validation",
-                    details=_sanitize_validation_errors(val_err),
-                )
-            return 500, error_envelope(500, "manifest_error", "stored config could not be loaded")
-        except ValidationError as exc:
-            return 500, error_envelope(
-                500,
-                "validation_error",
-                "stored config failed validation",
-                details=_sanitize_validation_errors(exc),
-            )
-
-        body: dict[str, Any] = {
-            "rev": revision.rev,
-            "digest": revision.digest,
-            "status": revision.status,
-            "value": _serialize_value(revision.value),
-        }
-        if revision.error is not None:
-            body["error"] = "stored config degraded"
-
-        if live_probe is not None:
-            try:
-                live_data = live_probe()
-            except Exception as exc:
-                body["live"] = {"status": "degraded", "error": str(exc)}
-            else:
-                body["live"] = {"status": "ok", "data": _serialize_value(live_data)}
-
-        return 200, body
-
-    def handle_post(
-        self,
-        body: Mapping[str, Any],
-        *,
-        merge_mode: str = "replace",
-        post_verify: Callable[[Any], None] | None = None,
-        allow_unconditional: bool = False,
-    ) -> tuple[int, dict[str, Any]]:
-        if not isinstance(body, Mapping):
-            return 400, error_envelope(400, "invalid_body", "request body must be a JSON object")
-        if "value" not in body:
-            return 400, error_envelope(400, "missing_value", "request body must include 'value'")
-
-        if "expected_rev" not in body:
-            if not allow_unconditional:
-                return 400, error_envelope(
-                    400,
-                    "missing_expected_rev",
-                    "request body must include string 'expected_rev'",
-                )
-            expected_rev: str | None = None
-        else:
-            raw_expected = body["expected_rev"]
-            if isinstance(raw_expected, str):
-                expected_rev = raw_expected
-            elif raw_expected is None and allow_unconditional:
-                expected_rev = None
-            else:
-                return 400, error_envelope(
-                    400,
-                    "invalid_expected_rev",
-                    "expected_rev must be a string",
-                )
-
-        candidate = body["value"]
-        try:
-            committed = self._store.save(
-                candidate,
-                expected_rev=expected_rev,
-                merge_mode=merge_mode,
-                post_verify=post_verify,
-            )
-        except CasConflictError as exc:
-            return 409, error_envelope(
-                409,
-                "cas_conflict",
-                "configuration revision conflict",
-                details={
-                    "current_rev": exc.current_rev,
-                    "current_value": _serialize_value(exc.current_value),
-                },
-            )
-        except ValidationError as exc:
-            return 400, error_envelope(
-                400,
-                "validation_error",
-                "invalid configuration payload",
-                details=_sanitize_validation_errors(exc),
-            )
-        except (ManifestError, ResourceError, ValueError, TypeError) as exc:
-            val_err = _extract_validation_error(exc)
-            if val_err is not None:
-                return 400, error_envelope(
-                    400,
-                    "validation_error",
-                    "invalid configuration payload",
-                    details=_sanitize_validation_errors(val_err),
-                )
-            return 400, error_envelope(400, "invalid_config", "invalid configuration payload")
-
-        return 200, {
-            "rev": committed.rev,
-            "digest": committed.digest,
-            "status": committed.status,
-            "value": _serialize_value(committed.value),
-        }

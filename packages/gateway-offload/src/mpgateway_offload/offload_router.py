@@ -15,7 +15,7 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from . import claude_code_requests as CC
-from .offload_eval import Invalid, digest, has_converter_dropped_media, unsupported_blocks
+from .offload_eval import Invalid, digest, encoded, has_converter_dropped_media, unsupported_blocks
 from .offload_policy import (OFFLOAD_ROUTE, cites_elided, classifier_body, execution_body,
                              offload_guard, parse_decision, route_alias, typed_user_input)
 from .offload_turn import locate_turn
@@ -146,7 +146,8 @@ def _assert_elision_only(request: dict[str, Any], body: dict[str, Any], elided: 
 
 
 def _handoff(request: dict[str, Any], config: Config, basis: str, budget_tokens: Any = UNSET,
-             target_route: str | None = None, **extra: Any) -> dict[str, Any]:
+             target_route: str | None = None, *, verdict: Mapping[str, Any] | None = None,
+             **extra: Any) -> dict[str, Any]:
     if not config.carries_tool_result_images and has_converter_dropped_media(request):
         raise Invalid("media_not_carried")
     route = target_route or config.offload_route
@@ -164,22 +165,18 @@ def _handoff(request: dict[str, Any], config: Config, basis: str, budget_tokens:
     if (digest({k: v for k, v in body.items() if k not in {"model", "messages"}})
             != digest({k: v for k, v in request.items() if k not in {"model", "messages"}})):
         raise Invalid("request_content_changed_by_router")
-    return {"version": VERSION, "action": "offload", "basis": basis,
-            "requested_model": request.get("model"), "target_route": route,
-            "body": body, "body_unchanged": False, "handoff_elided": len(elided), **extra}
+    if verdict is not None and cites_elided(verdict, elided):
+        raise Invalid("offload_elided_cited_message")
+    return {"version": VERSION, "action": "offload", "basis": basis, "requested_model": request.get("model"),
+            "target_route": route, "body": body, "body_unchanged": False, "handoff_elided": len(elided), **extra}
 
 
 def retrim_handoff(request: dict[str, Any], config: Config, *, budget_tokens: int | None,
                    target_route: str | None = None, verdict: Mapping[str, Any] | None = None) -> tuple[dict[str, Any], int]:
     """Re-trim ``request`` from scratch for a candidate with a different context window."""
-    decision = _handoff(request, config, "retrim", budget_tokens=budget_tokens, target_route=target_route)
-    body = decision["body"]
-    before = request.get("messages") or []
-    after = body.get("messages") or []
-    elided = [i for i, (old, new) in enumerate(zip(before, after)) if digest(old) != digest(new)]
-    if verdict is not None and cites_elided(verdict, elided):
-        raise Invalid("offload_elided_cited_message")
-    return body, len(elided)
+    decision = _handoff(request, config, "retrim", budget_tokens=budget_tokens,
+                        target_route=target_route, verdict=verdict)
+    return decision["body"], decision["handoff_elided"]
 
 
 def calibrate_handoff(
@@ -311,69 +308,49 @@ def plan(request: Any, *, config: Config, headers: Mapping[str, str] | None = No
             "attached": meta.get("attached") or 0}
 
 
+def _rebuild_probe(
+    request: dict[str, Any], config: Config, step: Mapping[str, Any], *, limit: int, fit_mode: str,
+    model: str | None = None, base_probe: dict[str, Any] | None = None,
+    base_meta: Mapping[str, Any] | None = None, reported_tokens: int | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    if not isinstance(limit, int) or isinstance(limit, bool) or limit <= 0 or not config.classifier_route:
+        return None
+    if fit_mode == "retry":
+        measure = getattr(config, "classifier_measure", None)
+        if not callable(measure):
+            return None
+    else:
+        measure = (config.measure_for_model(model) if (model and callable(config.measure_for_model)) else None
+                   ) or getattr(config, "classifier_measure", None) or config.measure
+        if not callable(measure):
+            measure = lambda obj: max(1, len(encoded(obj)) // 3)
+        if base_probe is not None and reported_tokens is None and measure(base_probe) <= limit:
+            return base_probe, dict(base_meta or {})
+    meta: dict[str, Any] = {}
+    probe = classifier_body(request, route=config.classifier_route, effort=config.classifier_effort,
+                            injected_wrappers=config.injected_wrappers, budget_tokens=step.get("budget_tokens"),
+                            measure=config.measure, envelope_budget=limit, envelope_measure=measure,
+                            reported_tokens=reported_tokens, keep_prefixes=config.keep_prefixes, out=meta)
+    if fit_mode == "retry":
+        return None if set(meta.get("elided") or ()) <= set(step.get("elided") or ()) else (probe, meta)
+    actual = meta.get("envelope_tokens") if isinstance(meta.get("envelope_tokens"), int) else measure(probe)
+    return None if actual > limit else (probe, meta)
+
+
 def retrim_probe(request: dict[str, Any], config: Config, step: Mapping[str, Any], *,
                  limit: int, reported_tokens: int | None = None) -> tuple[dict[str, Any], dict[str, Any]] | None:
     """Re-trim the classifier probe against the classifier's own reported limit and counter."""
-    if not isinstance(limit, int) or isinstance(limit, bool) or limit <= 0:
-        return None
-    c_measure = getattr(config, "classifier_measure", None)
-    if not callable(c_measure) or not config.classifier_route:
-        return None
-    meta: dict[str, Any] = {}
-    probe = classifier_body(request, route=config.classifier_route, effort=config.classifier_effort,
-                            injected_wrappers=config.injected_wrappers,
-                            budget_tokens=step.get("budget_tokens"), measure=config.measure,
-                            envelope_budget=limit, envelope_measure=c_measure,
-                            reported_tokens=reported_tokens, keep_prefixes=config.keep_prefixes, out=meta)
-    if set(meta.get("elided") or ()) <= set(step.get("elided") or ()):
-        return None
-    return probe, meta
+    return _rebuild_probe(request, config, step, limit=limit, fit_mode="retry", reported_tokens=reported_tokens)
 
 
 def retrim_probe_for_budget(
-    request: dict[str, Any],
-    config: Config,
-    step: Mapping[str, Any],
-    *,
-    limit: int,
-    model: str | None = None,
-    base_probe: dict[str, Any] | None = None,
-    base_meta: Mapping[str, Any] | None = None,
+    request: dict[str, Any], config: Config, step: Mapping[str, Any], *, limit: int, model: str | None = None,
+    base_probe: dict[str, Any] | None = None, base_meta: Mapping[str, Any] | None = None,
     reported_tokens: int | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]] | None:
-    """Fit the classifier probe to one candidate's own context/pricing-tier budget ``limit``.
-
-    Prefers ``config.measure_for_model(model)`` so each candidate family is measured with its own
-    counter. Returns ``(base_probe, base_meta)`` unchanged on the fast path when it already fits;
-    otherwise rebuilds and elides from ``request`` and returns ``None`` if even full middle elision
-    exceeds ``limit``.
-    """
-    if not isinstance(limit, int) or isinstance(limit, bool) or limit <= 0 or not config.classifier_route:
-        return None
-    measure = config.measure_for_model(model) if (model and callable(config.measure_for_model)) else None
-    if not callable(measure):
-        measure = getattr(config, "classifier_measure", None)
-    if not callable(measure):
-        measure = config.measure
-    if not callable(measure):
-        measure = lambda obj: max(1, len(encoded(obj)) // 3)
-    if base_probe is not None and reported_tokens is None:
-        if measure(base_probe) <= limit:
-            return base_probe, dict(base_meta or {})
-    meta: dict[str, Any] = {}
-    probe = classifier_body(
-        request, route=config.classifier_route, effort=config.classifier_effort,
-        injected_wrappers=config.injected_wrappers,
-        budget_tokens=step.get("budget_tokens"), measure=config.measure,
-        envelope_budget=limit, envelope_measure=measure,
-        reported_tokens=reported_tokens, keep_prefixes=config.keep_prefixes, out=meta,
-    )
-    actual = meta.get("envelope_tokens")
-    if not isinstance(actual, int):
-        actual = measure(probe)
-    if actual > limit:
-        return None
-    return probe, meta
+    """Fit the classifier probe to one candidate's budget ``limit`` using its own counter."""
+    return _rebuild_probe(request, config, step, limit=limit, fit_mode="candidate", model=model,
+                          base_probe=base_probe, base_meta=base_meta, reported_tokens=reported_tokens)
 
 
 def resolve(request: dict[str, Any], *, config: Config, source: Mapping[str, Any] | None, response: Any,
@@ -407,12 +384,3 @@ def decide(request: dict[str, Any], *, config: Config, execute: Callable[[dict[s
         return classifier_failed(request, source=step["source"], error=type(exc).__name__)
     return resolve(request, config=config, source=step["source"], response=response,
                    elided=step.get("elided") or [], budget_tokens=step.get("budget_tokens", UNSET))
-
-
-def assert_identity_preserved(response: Mapping[str, Any], decision: Mapping[str, Any]) -> dict[str, Any]:
-    """Verify the reply still names the model the client asked for, never the internal offload route."""
-    if response.get("model") != decision["requested_model"]:
-        raise Invalid("response_impersonates_a_different_model")
-    served = (response.get("_route") or {}).get("selected_model")
-    return {"requested_model": decision["requested_model"], "served_internally": served,
-            "action": decision["action"], "target_route": decision["target_route"]}

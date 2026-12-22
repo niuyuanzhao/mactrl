@@ -28,19 +28,24 @@ def _result(status: str, message: str = "", *, actions: Sequence[str] = (), warn
     return phase_result_dict(None, status, message=message, actions=actions, warnings=warnings, exit_code=exit_code)
 
 
-def _cpa_sync_args(settings: CpaSettings, *extra: str) -> Any:
-    argv = list(extra)
-    for flag, value in (
-        ("--conf", settings.cpa_conf),
-        ("--auth-dir", settings.cpa_auth_dir),
-        ("--declaration", settings.cpa_declaration),
-        ("--status-file", settings.cpa_status),
-        ("--policy", settings.cpa_policy),
-        ("--management-env", settings.cpa_management_env),
-    ):
-        if value is not None:
-            argv += [flag, str(value)]
-    return cpa_sync.build_parser().parse_args(argv)
+_CPA_SYNC_PATH_FLAGS: tuple[tuple[str, str], ...] = (
+    ("--conf", "cpa_conf"), ("--auth-dir", "cpa_auth_dir"), ("--declaration", "cpa_declaration"),
+    ("--status-file", "cpa_status"), ("--policy", "cpa_policy"), ("--management-env", "cpa_management_env"),
+)
+
+
+def cpa_sync_flags(settings: CpaSettings) -> list[str]:
+    """Serialize non-None CPA path settings into ``cpa_sync`` CLI flags from one canonical table."""
+    return [tok for flag, attr in _CPA_SYNC_PATH_FLAGS
+            if (val := getattr(settings, attr)) is not None for tok in (flag, str(val))]
+
+
+def cpa_sync_args(settings: CpaSettings, *extra: str) -> Any:
+    """Build a parsed ``cpa_sync`` namespace combining ``extra`` flags with ``settings`` defaults."""
+    return cpa_sync.build_parser().parse_args([*extra, *cpa_sync_flags(settings)])
+
+
+_cpa_sync_args = cpa_sync_args
 
 
 def run_cpa_overrides_agent_phase(profile: Any, *, dry_run: bool, runner: Any = None) -> Result:
@@ -123,45 +128,34 @@ def run_fingerprint_step(
     settings: CpaSettings,
     *,
     dry_run: bool,
-    extra_args: Sequence[str] = (),
+    extra_args: Sequence[str] | cpa_fingerprint.FingerprintOptions = (),
 ) -> Result:
-    """CPA Claude fingerprint sync."""
-    conf = settings.cpa_conf or Path(cpa_sync.default_paths()["conf"])
-    no_restart = os.environ.get("CPA_FP_NO_RESTART") == "1"
-    claude_override: str | None = None
-    brew_override: str | None = None
-    baseline = settings.gateway_client_baseline
-    effective_dry_run = dry_run
-    if extra_args:
-        parser = cpa_fingerprint.argparse.ArgumentParser(
-            prog="cpa-fingerprint", add_help=False, allow_abbrev=False,
+    """CPA Claude fingerprint sync using typed ``FingerprintOptions`` or one-pass ``extra_args`` parsing."""
+    if isinstance(extra_args, cpa_fingerprint.FingerprintOptions):
+        opts = extra_args
+    elif extra_args:
+        parser = cpa_fingerprint.add_fingerprint_options(
+            cpa_fingerprint.argparse.ArgumentParser(prog="cpa-fingerprint", add_help=False, allow_abbrev=False),
+            include_dry_run=True,
         )
-        parser.add_argument("--conf", type=Path, default=conf)
-        parser.add_argument("--baseline", type=Path, default=baseline)
-        parser.add_argument("--claude", default=None)
-        parser.add_argument("--brew", default=None)
-        parser.add_argument("--no-restart", action="store_true")
-        parser.add_argument("--dry-run", action="store_true")
-        parser.add_argument("--check", action="store_true")
         try:
-            parsed = parser.parse_args(list(extra_args))
+            opts = cpa_fingerprint.fingerprint_options_from_namespace(parser.parse_args(list(extra_args)))
         except SystemExit as exc:
             code = exc.code if isinstance(exc.code, int) else 2
             return _result("failed", f"invalid cpa fingerprint arguments: {' '.join(extra_args)}", exit_code=code)
-        conf = parsed.conf
-        baseline = parsed.baseline
-        claude_override = parsed.claude
-        brew_override = parsed.brew
-        no_restart = no_restart or parsed.no_restart
-        effective_dry_run = effective_dry_run or parsed.dry_run or parsed.check
-    if effective_dry_run:
+    else:
+        opts = cpa_fingerprint.FingerprintOptions()
+    if dry_run or opts.dry_run:
         return _result("ok", "fingerprint sync measures the local client; skipped in a dry run")
+    conf = opts.conf or settings.cpa_conf or Path(cpa_sync.default_paths()["conf"])
+    baseline = opts.baseline if opts.baseline is not None else settings.gateway_client_baseline
+    no_restart = opts.no_restart or os.environ.get("CPA_FP_NO_RESTART") == "1"
     lines: list[tuple[str, bool]] = []
     rc = cpa_fingerprint.run(
         conf,
         baseline,
-        claude=claude_override or shutil.which("claude"),
-        brew=brew_override or shutil.which("brew") or "/opt/homebrew/bin/brew",
+        claude=opts.claude or shutil.which("claude"),
+        brew=opts.brew or shutil.which("brew") or "/opt/homebrew/bin/brew",
         restart=not no_restart,
         out=lambda text, err: lines.append((text, err)),
     )

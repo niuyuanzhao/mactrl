@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 import fnmatch
 import hashlib
@@ -170,6 +171,28 @@ def find_app(root: Path, glob: str, *, max_depth: int = 4) -> Path | None:
     return find_app_bundle(root, glob, max_depth=max_depth)
 
 
+@contextmanager
+def mounted_dmg(image: Path, runner: _Runner, *, mount_point: Path | None = None, quiet: bool = False) -> Iterator[Path]:
+    """Attach a DMG image read-only under a temporary or caller mount point and always detach on exit."""
+    mount = Path(tempfile.mkdtemp(prefix="mp-dmg-")) if mount_point is None else mount_point
+    if mount_point is not None:
+        mount.mkdir(exist_ok=True)
+    q = ("-quiet",) if quiet else ()
+    try:
+        attached = runner(["/usr/bin/hdiutil", "attach", "-nobrowse", "-readonly", *q, "-mountpoint", str(mount), str(image)])
+        if attached.timed_out or attached.returncode != 0:
+            detail = attached.stderr.decode("utf-8", errors="replace").strip().splitlines()
+            raise InstallError("/usr/bin/hdiutil failed" + (f": {detail[-1]}" if detail else ""))
+        device = next((ln.split()[0] for ln in attached.stdout.decode("utf-8", errors="replace").splitlines() if ln.startswith("/dev/")), None)
+        try:
+            yield mount
+        finally:
+            runner(["/usr/bin/hdiutil", "detach", device or str(mount), *q])
+    finally:
+        if mount_point is None:
+            shutil.rmtree(mount, ignore_errors=True)
+
+
 def swap_in(source: Path, target: Path, *, runner: _Runner = run_argv) -> None:
     """Copy source beside target, then rename it into place; restore the old app on failure."""
     # Stage beside the target so both renames stay on one filesystem.
@@ -245,16 +268,8 @@ class AppBundleInstaller:
         if archive_type == "zip":
             self._run(["/usr/bin/ditto", "-x", "-k", str(archive), str(unpacked)])
             return unpacked
-        mount = work / "mount"
-        mount.mkdir()
-        attached = self._run(["/usr/bin/hdiutil", "attach", "-nobrowse", "-readonly", "-mountpoint",
-                              str(mount), str(archive)])
-        device = next((line.split()[0] for line in attached.stdout.decode("utf-8", errors="replace").splitlines()
-                       if line.startswith("/dev/")), None)
-        try:
+        with mounted_dmg(archive, self._runner, mount_point=work / "mount") as mount:
             self._run(["/usr/bin/ditto", str(mount), str(unpacked)])
-        finally:
-            self._runner(["/usr/bin/hdiutil", "detach", device or str(mount)])
         return unpacked
 
     def install(self, target: AppTarget, asset: ReleaseAsset) -> InstallOutcome:

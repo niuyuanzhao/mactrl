@@ -593,6 +593,39 @@ test('stage-2 output is taken by id only (CTX sections and extra blocks dropped)
   assert.equal(JSON.parse(echo.store.get(unitCacheKey(ue))).zh, '');
 });
 
+test('a replacement queue starts stage 1 independently and an obsolete response cannot backfill', async () => {
+  const u = pageUnit(1);
+  let release;
+  const text = (seed) => `@@B\n${english(seed)}`;
+  const writes = [];
+  const done = [];
+  const sent = [];
+  const api = { postJson: async (_path, body) => {
+    const first = sent.push(body.stage) === 1;
+    if (first) await new Promise((resolve) => { release = resolve; });
+    const value = body.stage === 2 ? `@@1\n${ZH}` : text(first ? 'Old' : 'New');
+    return { ok: true, data: { results: [{ ok: true, text: value }] } };
+  } };
+  const cache = { getLocal: () => undefined, putPage: (_key, value) => writes.push(JSON.parse(value)) };
+  const create = () => createTranslationQueue({ api, cache, mode: 'page', pages: () => [u], onDone: (_u, res) => done.push(res) });
+  const first = create();
+  first.add([u], true);
+  await settle();
+  assert.deepEqual(sent, [1]);
+  first.cancel();
+
+  u.enqueued = false;
+  const replacement = create();
+  replacement.add([u], true);
+  await settle();
+  assert.deepEqual(sent, [1, 1, 2]);
+  release();
+  await settle();
+  assert.equal(u.en, text('New'));
+  assert.deepEqual(writes.map(({ en, zh }) => [en, zh]), [[text('New'), ''], [text('New'), `@@1\n${ZH}`]]);
+  assert.deepEqual(done, [{ ok: true, en: text('New'), zh: `@@1\n${ZH}` }]);
+});
+
 test('cache hits: complete envelopes paint with zero translate calls; stage-1-only hits run stage 2 only', async () => {
   const s1 = `${english('Alpha')}\n@@B\n${english('Beta')}`;
   const server = fakeServer({ translate: (body) => s2Reply(body) });
@@ -994,6 +1027,62 @@ test('wiring: a seam is decided from both stage-1 outputs; the overfill and the 
   const env = (u) => JSON.parse(server.store.get(unitCacheKey(u)));
   assert.deepEqual([env(p1).ovt, env(p2).cut], [P2_FIRST, [1, P2_FIRST.length]]);
   for (const b of server.translateBodies().filter((x) => x.stage === 1)) assert.equal('prev_tail' in b, false);
+});
+
+test('manual repair reuses both seams, adjacent context, page IDs and cached cut', async (t) => {
+  const middleTail = 'The next run repeats the procedure on a second fixture under the same load and temperature used by the previous test and ends just as';
+  const lastHead = 'the instrument completes its final readout.';
+  const stageOne = [
+    `@@B\n${english('Opening')}\n@@B\n${P1_BODY}`,
+    `@@B\n${CUT_FIG}\n@@B\n${P2_FIRST} ${P2_REST}\n@@B\n${middleTail}`,
+    `@@B\n${lastHead} ${english('Closing')}`,
+  ];
+  const overfill = `${middleTail} ${lastHead}`;
+  let repair = false;
+  const server = fakeServer({ translate: (body) => {
+    if (body.stage === 1) {
+      const page = Number(body.textlayer.match(/Page (\d)/)?.[1]);
+      return jsonResponse({ results: [{ ok: true, text: stageOne[page - 1] }] });
+    }
+    const text = body.blocks.flatMap((block, i) => {
+      if (block === overfill && !repair) return [];
+      const id = repair ? 9 : i + 1;
+      return [`@@${id}\n${block === CUT_FIG ? ZH_FIG : ZH}`];
+    }).join('\n');
+    return jsonResponse({ results: [{ ok: true, text }] });
+  } });
+  const { container, view, storage } = mountView({ doc: canvasDocument(), server });
+  t.after(() => view.dispose());
+  const doc = fakePdf([1, 2, 3].map((page) => [textItem(`Page ${page} body.`, 50, 700, { eol: true })]), 'fp-three');
+  view.setDocument({ kind: 'pdf', rel: 'three.pdf', doc });
+  view.activate();
+  await settle(40);
+  const middle = view.units.find((u) => u.kind === 'page' && u.page === 2);
+  const key = unitCacheKey(middle);
+  const original = JSON.parse(server.store.get(key));
+  assert.deepEqual(original.cut, [1, P2_FIRST.length]);
+  assert.equal(original.ovt, lastHead);
+  assert.equal(parseZhBlocks(original.zh).has(4), false);
+  const batchRequests = server.translateBodies().filter((b) => b.stage === 2 && b.blocks.includes(overfill));
+  assert.deepEqual(batchRequests.map((b) => b.blocks), [[CUT_FIG, P2_FIRST, P2_REST, overfill], [overfill]]);
+  assert.deepEqual(batchRequests.map((b) => b.ctx_before), [P1_BODY, P1_BODY]);
+  // The next page's stage 2 may split its first block concurrently; each batch snapshot is consistent.
+  assert.ok([lastHead, `${lastHead} ${english('Closing')}`].includes(batchRequests[0].ctx_after));
+  assert.equal(batchRequests[1].ctx_after, batchRequests[0].ctx_after);
+  assert.deepEqual(view.progress(), { done: 3, total: 3 });
+
+  repair = true;
+  const mark = server.translateBodies().length;
+  const [button] = byClass(container, 'tp-blk-retry');
+  assert.ok(middle.el.contains(button));
+  button.click();
+  await settle();
+  assert.deepEqual(server.translateBodies().slice(mark), [{ stage: 2, target: 'zh-Hans',
+    ctx_before: P2_REST, ctx_after: lastHead, blocks: [overfill] }]);
+  assert.equal(byClass(middle.el, 'tp-fallback').length, 0);
+  const repaired = JSON.parse(server.store.get(key));
+  assert.deepEqual(repaired, { ...original, zh: `${original.zh}\n@@4\n${ZH}` });
+  assert.deepEqual(JSON.parse(JSON.parse(storage.getItem(key)).z), repaired);
 });
 
 test('wiring: a heading-first next page opens no seam (negative control)', async () => {

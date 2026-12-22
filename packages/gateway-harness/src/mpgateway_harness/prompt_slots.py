@@ -189,6 +189,10 @@ _SUBAGENT_BODY_MARKERS = (
 # Contiguous stock Claude Code host sections emitted immediately after the main prefix.
 # Scanning stops at the first heading outside this set (or at any user boundary) so
 # appended user sections (e.g. `# User notes` quoting `# Environment`) stay untouched.
+SUBAGENT_IDENTITY_LINE = (
+    "You are operating as a delegated subagent working on a scoped task for the caller."
+)
+
 _PROVEN_MAIN_HOST_HEADINGS = frozenset({
     "text output (does not apply to tool calls)",
     "session-specific guidance",
@@ -547,6 +551,160 @@ def _preamble_is_harness_tail(preamble: str, before_user_boundary: Callable[[str
     return True
 
 
+_SUBAGENT_SECTION_LABEL_RE = re.compile(
+    r"(?<![^\r\n])(Your strengths|Guidelines|Notes):[ \t]*(?=[\r\n]|\Z)"
+)
+_SUBAGENT_USER_BOUNDARY_RE = re.compile(
+    r"(?<![^\r\n])(?:Codebase and user instructions are shown below|Contents of |#[ \t]+CLAUDE\.md(?=[ \t]*(?:[\r\n]|\Z)))",
+    re.IGNORECASE,
+)
+_MEMORY_DIR_LINE_RE = re.compile(
+    r"(?im)^[ \t]*(?:Persistent(?:\s+auto[- ]?memory|\s+memory)\s+dir(?:ectory)?|Memory\s+dir(?:ectory)?):[ \t]*([^\r\n]+?)[ \t]*$"
+)
+_FILE_BASED_MEMORY_AT_RE = re.compile(
+    r"persistent,?\s+(?:file-based\s+)?memory(?:\s+system)?\s+at\s+`([^`\r\n]+)`",
+    re.I,
+)
+_BG_USE_TMP_RE = re.compile(
+    r"\bUse\s+`([^`\r\n]+/tmp)`\s+for\s+any\s+temporary\s+files",
+    re.I,
+)
+_AUTO_MEMORY_WRITTEN_BY_RE = re.compile(
+    r"(The quoted notes below were saved in earlier conversations and are (?:mostly )?written by )Claude(, not the user\.)",
+    re.IGNORECASE,
+)
+
+_STOCK_CONTEXT_MGMT_LINE_RE = re.compile(
+    r"^(?:When the conversation grows long,\s*some or all of the current context is summarized|"
+    r"Context is summarized automatically)",
+    re.IGNORECASE,
+)
+_BG_TMP_PATH_RE = re.compile(
+    r"(?:`\$?(?:CLAUDE_JOB_DIR|WORKSPACE_JOB_DIR)/tmp`[ \t]+\(`([^`\r\n]+)`\)"
+    r"|`(/tmp/[^`\r\n]+)`"
+    r"|\((/tmp/[^)\r\n]+)\))"
+)
+_SKIP_WORKTREE_RE = re.compile(r"\bskip\s+(?:EnterWorktree|enter_worktree)\b", re.IGNORECASE)
+
+
+def _stock_memory(body: str, *, modern: bool = False) -> tuple[str | None, str, str]:
+    """Allowlist-extract memory directory path, verbatim ``## MEMORY.md`` tail, and non-stock user body."""
+    sub = next(_outside_fence_matches(_MEMORY_USER_BOUNDARY_RE, body), None)
+    head = body[: sub.start()] if sub is not None else body
+    user_md = body[sub.start() :].strip("\r\n") if sub is not None else ""
+    if user_md:
+        user_md = _rewrite_memory_attribution(user_md)
+    m_dir = _MEMORY_DIR_LINE_RE.search(head)
+    mem_dir = m_dir.group(1).strip() if m_dir is not None else None
+    # If `# Memory` had NO stock memory boilerplate (no dir line, no Don't-save/Write/Recalled rule),
+    # treat its body as verbatim user memory notes (e.g. caller-injected `# Memory\n<user notes>`).
+    bare_user = ""
+    if not mem_dir and not user_md:
+        low = head.casefold()
+        is_stock_mem = any(
+            k in low for k in (
+                "don't save what the repo already records",
+                "anything already documented in claude.md",
+                "save entries with the",
+                "write new memories with",
+                "recalled memories appearing",
+                "auto-memory",
+                "persistent memory",
+                "persistent, file-based memory",
+                "persistent file-based memory",
+            )
+        )
+        if not is_stock_mem and head.strip():
+            bare_user = head.strip("\r\n")
+    if modern and not mem_dir and (match := _FILE_BASED_MEMORY_AT_RE.search(body)):
+        mem_dir = match[1].strip()
+    return mem_dir, user_md, bare_user
+
+
+def _stock_background(body: str, *, modern: bool = False) -> tuple[str | None, bool]:
+    """Allowlist-extract ONLY the concrete temp path and worktree hint from ``# Background Session``."""
+    m_tmp = _BG_TMP_PATH_RE.search(body)
+    tmp_path = None
+    if m_tmp is not None:
+        tmp_path = next((g.strip() for g in m_tmp.groups() if g), None)
+    if modern and not tmp_path and (match := _BG_USE_TMP_RE.search(body)):
+        tmp_path = match[1].strip()
+    skip_wt = _SKIP_WORKTREE_RE.search(body) is not None
+    return tmp_path, skip_wt
+
+
+def _rewrite_memory_attribution(text: str) -> str:
+    return _AUTO_MEMORY_WRITTEN_BY_RE.sub(r"\g<1>Antigravity\g<2>", text)
+
+
+_STOCK_SESSION_BANG_CMD_RE = re.compile(
+    r"^[ \t]*-[ \t]+If you need the user to run a shell command themselves[^\r\n]*`!\s*<command>`[^\r\n]*$",
+    re.IGNORECASE,
+)
+_STOCK_SESSION_SKILL_VIA_RE = re.compile(
+    r"(When the user types\s+`/<skill-name>`,\s+invoke it via\s+)Skill\b",
+    re.IGNORECASE,
+)
+
+
+def _clean_session_guidance(body: str, tool_renames: dict[str, str]) -> str:
+    """Drop Claude Code CLI `! <command>` shortcut bullet and remap `via Skill` -> `load_skill`."""
+    skill_tool = tool_renames.get("Skill", "load_skill")
+    kept_lines: list[str] = []
+    for line in body.splitlines():
+        if _STOCK_SESSION_BANG_CMD_RE.match(line):
+            continue
+        line = _STOCK_SESSION_SKILL_VIA_RE.sub(rf"\g<1>{skill_tool}", line)
+        kept_lines.append(line)
+    return "\n".join(kept_lines).strip()
+
+
+@dataclass(frozen=True)
+class StockSection:
+    """Heading and body offsets in the original stock system text."""
+
+    title: str
+    raw_title: str
+    start: int
+    body_start: int
+    end: int
+
+
+def parse_stock_sections(text: str, *, stop_at: frozenset[str] | None = None,
+                         user_boundary: Callable[[str], str] | None = None) -> tuple[str, list[StockSection], str]:
+    """Parse source H1 sections outside fences without selecting a renderer or altering text.
+
+    Return the preamble, allowed heading/body spans, and the untouched tail. The
+    caller supplies its known contiguous heading set, if it has proved one.
+    """
+    headings = list(_outside_fence_matches(_TOP_HEADING_LINE, text))
+    preamble = text[:headings[0].start()] if headings else text
+    if user_boundary is not None and not _preamble_is_harness_tail(preamble, user_boundary):
+        return "", [], text
+    sections, tail_start = [], len(text)
+    for idx, heading in enumerate(headings):
+        title = re.sub(r"[ \t]+#+$", "", heading[1].strip())
+        if stop_at is not None and title.casefold() not in stop_at:
+            tail_start = heading.start()
+            break
+        end = headings[idx + 1].start() if idx + 1 < len(headings) else len(text)
+        sections.append(StockSection(title.casefold(), title, heading.start(), heading.end(), end))
+    return preamble, sections, text[tail_start:]
+
+
+def _stock_context_tail(body: str) -> list[str]:
+    return [para.strip() for para in re.split(r"(?:\r\n?|\n){2,}", body.strip())
+            if para.strip() and not _STOCK_CONTEXT_MGMT_LINE_RE.match(para.strip())]
+
+
+def _stock_subagent_sections(text: str) -> tuple[str, str, int | None]:
+    boundary = next(_outside_fence_matches(_SUBAGENT_USER_BOUNDARY_RE, text), None)
+    cut = boundary.start() if boundary is not None else len(text)
+    head, tail = text[:cut], text[cut:]
+    label = next(_outside_fence_matches(_SUBAGENT_SECTION_LABEL_RE, head), None)
+    return head, tail, label.start() if label is not None else None
+
+
 def _scrub_proven_main_host_sections(
     suffix: str,
     *,
@@ -562,19 +720,12 @@ def _scrub_proven_main_host_sections(
     `# Background Session` sections. Stops immediately at the first unrecognized heading
     (e.g. `# User notes`, `# CLAUDE.md`, `# Tone and style`).
     """
-    headings = list(_outside_fence_matches(_TOP_HEADING_LINE, suffix))
-    if not headings or not _preamble_is_harness_tail(suffix[:headings[0].start()], before_user_boundary):
-        return suffix, 0
-
+    _, sections, _ = parse_stock_sections(suffix, stop_at=_PROVEN_MAIN_HOST_HEADINGS,
+                                          user_boundary=before_user_boundary)
     out_parts: list[str] = []
-    cursor = 0
-    total_mentions = 0
-    for idx, heading in enumerate(headings):
-        title = re.sub(r"[ \t]+#+$", "", heading.group(1).strip()).casefold()
-        if title not in _PROVEN_MAIN_HOST_HEADINGS:
-            break
-        sec_start = heading.start()
-        sec_end = headings[idx + 1].start() if idx + 1 < len(headings) else len(suffix)
+    cursor = total_mentions = 0
+    for section in sections:
+        title, sec_start, sec_end = section.title, section.start, section.end
         sec_text = suffix[sec_start:sec_end]
         if title == "environment":
             new_sec = _scrub_stock_environment_section(

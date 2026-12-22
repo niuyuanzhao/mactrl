@@ -1,9 +1,10 @@
-// PDF figure lifecycle controller: text-free base + high-res shot rendering, `cropInto`,
-// `/api/figvec` vector upgrade/retry/logging, viewport parking/unparking, stage-3 scanned-page
-// geometry (`askFigures`/`placeFigures`), asset reconciliation (`fillAssets`), and lazy
-// `\includegraphics`/HTML/Markdown figure boxes (`renderFigure`, `renderFigPdf`, `renderFigImg`).
+// PDF figure lifecycle controller: text-free base + high-res shot rendering via shared
+// createPdfCanvasRenderer, `cropInto`, `/api/figvec` vector upgrade/retry/logging, viewport
+// parking/unparking, stage-3 scanned-page geometry (`askFigures`/`placeFigures`), page-indexed
+// asset reconciliation (`reconcileFigures`), and lazy `\includegraphics`/HTML/Markdown figure boxes.
 import { TRANSLATE_TARGET } from './cache.js';
 import { overlapsY } from './figbox.js';
+import { createPdfCanvasRenderer, renderPdfPageCanvas } from './pipeline.js';
 import {
   FIGURE_LIMITS, FIGURE_STRINGS, assetTranscribed, buildVectorSvgNode, cloneFigureNode,
   measureInkBox, openFigureViewer, structuredHay, untranscribedPart,
@@ -28,6 +29,7 @@ export function createFigureController({
   fetch: fetchImpl = win?.fetch?.bind(win) ?? globalThis.fetch,
   api = null,
   pdfLibrary = null,
+  pdfRenderer = null,
   getState,
   pageImage,
   mirrorSourceFor = () => null,
@@ -39,6 +41,9 @@ export function createFigureController({
   URL: urlApi = win?.URL ?? globalThis.URL ?? null,
 } = {}) {
   if (!doc || typeof doc.createElement !== 'function') throw new TypeError('Expected a document.');
+  const ownRenderer = pdfRenderer ?? createPdfCanvasRenderer({ maxConcurrency: FIGURE_LIMITS.renderConcurrency, document: doc });
+  let rendererDoc = null;
+  let docGen = 0;
   const baseCache = new Map();
   const basePending = new Set();
   const shotCache = new Map();
@@ -48,7 +53,11 @@ export function createFigureController({
   const figUnit = new WeakMap();
   const figOut = new Set();
   const figHolders = new Set();
-  const vecRetryPending = new WeakSet();
+  const vecRetryTimers = new Map();
+  const pendingByPage = new Map();
+  const readyByPage = new Map();
+  let indexedUnitsRef = null;
+  let indexedUnitsLen = -1;
   let revecQueue = Promise.resolve();
   let figNearObs = null;
   let figFarObs = null;
@@ -62,14 +71,23 @@ export function createFigureController({
   let flowClickHandler = null;
 
   const state = () => (typeof getState === 'function' ? getState() : {});
+  const syncRendererDoc = (pdfDoc) => {
+    if (pdfRenderer || rendererDoc === pdfDoc) return;
+    rendererDoc = pdfDoc ?? null;
+    ownRenderer.setDocument(rendererDoc);
+  };
+  const dropCanvas = (cache, pn) => {
+    const c = cache.get(pn);
+    if (!c) return;
+    c.width = c.height = 0;
+    cache.delete(pn);
+  };
 
   function postFigvecLog(payload) {
     if (typeof fetchImpl !== 'function') return;
     try {
       Promise.resolve(fetchImpl(FIGVEC_PATH, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
       })).catch(() => {});
     } catch { /* diagnostic telemetry only */ }
   }
@@ -77,29 +95,10 @@ export function createFigureController({
   function figSkip(u, m, why) {
     if (!u || u.__skipLogged) return;
     u.__skipLogged = true;
-    const { rel } = state();
     postFigvecLog({
-      path: rel || '?',
-      page: u.page || 0,
-      box: { left: m.left, top: m.top, width: m.width, height: m.height },
-      reject: `skip ${why}`,
+      path: state().rel || '?', page: u.page || 0,
+      box: { left: m.left, top: m.top, width: m.width, height: m.height }, reject: `skip ${why}`,
     });
-  }
-
-  function dropBase(pn) {
-    const c = baseCache.get(pn);
-    if (!c) return;
-    c.width = 0;
-    c.height = 0;
-    baseCache.delete(pn);
-  }
-
-  function dropShot(pn) {
-    const c = shotCache.get(pn);
-    if (!c) return;
-    c.width = 0;
-    c.height = 0;
-    shotCache.delete(pn);
   }
 
   async function renderPageCanvas(pn, cache, pending, width, textFree) {
@@ -107,45 +106,62 @@ export function createFigureController({
     if (!pdfDoc) return null;
     if (cache.has(pn)) return cache.get(pn);
     if (pending.has(pn) || pending.size >= FIGURE_LIMITS.renderConcurrency) return null;
+    const myGen = docGen;
     pending.add(pn);
+    syncRendererDoc(pdfDoc);
     try {
-      const page = await pdfDoc.getPage(pn);
-      const v1 = page.getViewport({ scale: 1 });
-      const vp = page.getViewport({ scale: width / v1.width });
-      const c = doc.createElement('canvas');
-      c.width = Math.round(vp.width);
-      c.height = Math.round(vp.height);
-      const ctx = textFree ? c.getContext('2d', { willReadFrequently: true }) : c.getContext('2d');
-      if (ctx) {
-        ctx.fillStyle = '#fff';
-        ctx.fillRect?.(0, 0, c.width, c.height);
-        if (textFree) {
-          ctx.fillText = () => {};
-          ctx.strokeText = () => {};
-        }
-      }
-      await page.render({ canvasContext: ctx, viewport: vp }).promise;
-      if (state().pdfDoc !== pdfDoc) { c.width = 0; c.height = 0; return null; }
+      const c = await ownRenderer.renderPageCanvas(pn, {
+        width, renderText: !textFree, profile: textFree ? 'fig-base' : 'fig-shot',
+        fillWhite: true, willReadFrequently: textFree, concurrency: FIGURE_LIMITS.renderConcurrency,
+      });
+      if (!c) return null;
+      if (myGen !== docGen || state().pdfDoc !== pdfDoc) { c.width = c.height = 0; return null; }
       cache.set(pn, c);
       return c;
-    } catch {
-      return null;
-    } finally {
+    } catch { return null; } finally {
       pending.delete(pn);
-      if (on || state().on) scheduleFillAssets(0);
+      if (myGen === docGen && (on || state().on)) scheduleFillAssets(0);
     }
   }
 
   const makeBase = (pn) => renderPageCanvas(pn, baseCache, basePending, FIGURE_LIMITS.baseWidth, true);
   const pageShot = (pn) => renderPageCanvas(pn, shotCache, shotPending, FIGURE_LIMITS.shotWidth, false);
 
+  function addBucket(map, page, u) {
+    let bucket = map.get(page);
+    if (!bucket) { bucket = new Set(); map.set(page, bucket); }
+    bucket.add(u);
+  }
+
+  function rebuildPageIndexes(units) {
+    pendingByPage.clear();
+    readyByPage.clear();
+    for (const u of units) if (u.kind === 'asset' && u.el) addBucket(u.filled ? readyByPage : pendingByPage, u.page, u);
+    indexedUnitsRef = units;
+    indexedUnitsLen = units.length;
+  }
+
+  const ensureIndexes = (units) => { if (indexedUnitsRef !== units || indexedUnitsLen !== units.length) rebuildPageIndexes(units); };
+
+  function markAssetFilled(u) {
+    u.filled = true;
+    const pend = pendingByPage.get(u.page);
+    pend?.delete(u);
+    if (pend?.size === 0) pendingByPage.delete(u.page);
+    if (u.el) addBucket(readyByPage, u.page, u);
+  }
+
+  function removeAsset(u) {
+    u.el?.remove?.();
+    u.el = null;
+    pendingByPage.get(u.page)?.delete(u);
+    readyByPage.get(u.page)?.delete(u);
+  }
+
   function figObsReset() {
-    figNearObs?.disconnect?.();
-    figFarObs?.disconnect?.();
-    figNearObs = null;
-    figFarObs = null;
-    figOut.clear();
-    figHolders.clear();
+    figNearObs?.disconnect?.(); figFarObs?.disconnect?.();
+    figNearObs = figFarObs = null;
+    figOut.clear(); figHolders.clear();
     figHidden = false;
     if (figIdle !== null) { clearTimer(figIdle); figIdle = null; }
   }
@@ -158,10 +174,10 @@ export function createFigureController({
     const vb = String(svg.getAttribute?.('viewBox') || '').split(/[\s,]+/).map(Number);
     const ph = doc.createElement('div');
     ph.className = 'tp-asset tp-parked';
-    ph.style.width = '100%';
-    ph.style.maxWidth = '100%';
-    ph.style.display = 'block';
-    ph.style.aspectRatio = vb.length === 4 && vb[2] > 0 && vb[3] > 0 ? `${vb[2]} / ${vb[3]}` : '4 / 3';
+    Object.assign(ph.style, {
+      width: '100%', maxWidth: '100%', display: 'block',
+      aspectRatio: vb.length === 4 && vb[2] > 0 && vb[3] > 0 ? `${vb[2]} / ${vb[3]}` : '4 / 3',
+    });
     holder.replaceChildren(ph);
     return true;
   }
@@ -177,28 +193,38 @@ export function createFigureController({
     return true;
   }
 
-  function figVisibility(visible) {
-    if (!visible) {
-      if (figHidden) return;
-      figHidden = true;
-      if (figIdle !== null) clearTimer(figIdle);
-      figIdle = setTimer(() => {
-        figIdle = null;
-        if (figHidden) for (const h of figHolders) figPark(h);
-      }, FIGURE_LIMITS.figIdleMs);
-      return;
-    }
-    if (!figHidden) return;
-    figHidden = false;
-    if (figIdle !== null) { clearTimer(figIdle); figIdle = null; }
+  function reobserveHolders() {
     if (!figNearObs) return;
     for (const h of [...figHolders]) {
       if (!h.isConnected) { figHolders.delete(h); continue; }
-      figNearObs.unobserve(h);
-      figFarObs.unobserve(h);
-      figNearObs.observe(h);
-      figFarObs.observe(h);
+      figNearObs.unobserve(h); figFarObs.unobserve(h);
+      figNearObs.observe(h); figFarObs.observe(h);
     }
+  }
+
+  function transitionVisibility({ visible = !figHidden, suspended = figSuspended } = {}) {
+    if (suspended !== figSuspended) {
+      figSuspended = suspended;
+      const { flow } = state();
+      if (suspended) {
+        if (figIdle !== null) { clearTimer(figIdle); figIdle = null; }
+        const top = flow ? flow.scrollTop : null;
+        if (flow?.style) flow.style.overflowAnchor = 'none';
+        for (const h of figHolders) figPark(h);
+        if (flow && top !== null) flow.scrollTop = top;
+      } else {
+        if (flow?.style) flow.style.overflowAnchor = '';
+        if (!figHidden) reobserveHolders();
+      }
+      return;
+    }
+    const nextHidden = !visible;
+    if (nextHidden === figHidden) return;
+    figHidden = nextHidden;
+    if (figIdle !== null) { clearTimer(figIdle); figIdle = null; }
+    if (figHidden) {
+      figIdle = setTimer(() => { figIdle = null; if (figHidden) for (const h of figHolders) figPark(h); }, FIGURE_LIMITS.figIdleMs);
+    } else if (!figSuspended) reobserveHolders();
   }
 
   function figTrack(u, holder) {
@@ -207,14 +233,10 @@ export function createFigureController({
     figHolders.add(holder);
     if (typeof ObserverCtor !== 'function' || !flow) return;
     if (!figNearObs) {
-      figNearObs = new ObserverCtor((es) => {
-        for (const e of es) if (e.isIntersecting) figUnpark(e.target);
-      }, { root: flow, rootMargin: FIGURE_LIMITS.figNearMargin });
+      figNearObs = new ObserverCtor((es) => { for (const e of es) if (e.isIntersecting) figUnpark(e.target); },
+        { root: flow, rootMargin: FIGURE_LIMITS.figNearMargin });
       figFarObs = new ObserverCtor((es) => {
-        for (const e of es) {
-          if (e.isIntersecting) figOut.delete(e.target);
-          else figOut.add(e.target);
-        }
+        for (const e of es) { if (e.isIntersecting) figOut.delete(e.target); else figOut.add(e.target); }
         if (flow.isConnected && flow.clientHeight > 0) for (const h of figOut) figPark(h);
       }, { root: flow, rootMargin: FIGURE_LIMITS.figFarMargin });
     }
@@ -222,7 +244,7 @@ export function createFigureController({
     figFarObs.observe(holder);
   }
 
-  async function tryVector(u, holder, m) {
+  async function tryVector(u, holder, m, expectedGen = docGen, expectedTask = state().task) {
     const { srcKind, rel } = state();
     if (srcKind !== 'pdf' || !rel || !u.page) {
       figSkip(u, m, `nopdf kind=${srcKind} src=${Boolean(rel)} page=${u.page}`);
@@ -235,23 +257,19 @@ export function createFigureController({
       let text = u.vecSvg;
       if (!text) {
         const r = await fetchImpl(FIGVEC_PATH, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            path: rel,
-            page: u.page,
-            box: { left: m.left, top: m.top, width: m.width, height: m.height },
-          }),
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ path: rel, page: u.page, box: { left: m.left, top: m.top, width: m.width, height: m.height } }),
         });
+        if (expectedGen !== docGen || state().task !== expectedTask) return 'stale';
         if (r.status === 204) return 'final-no';
         if (r.status !== 200) return 'retry';
         text = await r.text();
+        if (expectedGen !== docGen || state().task !== expectedTask) return 'stale';
       }
       if (!holder.isConnected) return 'retry';
       if (!text || !text.includes('<svg')) return 'final-no';
       const built = buildVectorSvgNode(text, { document: doc, DOMParser: ParserCtor });
-      if (!built) return 'final-no';
-      if (/<image\b/i.test(text) && !/<image\b/i.test(built.clean)) return 'final-no';
+      if (!built || (/<image\b/i.test(text) && !/<image\b/i.test(built.clean))) return 'final-no';
       u.vecSvg = built.clean;
       const keep = Array.from(holder.childNodes ?? holder.children ?? []);
       holder.replaceChildren(built.svg);
@@ -261,9 +279,7 @@ export function createFigureController({
         u.vecCollapse = (u.vecCollapse || 0) + 1;
         if (u.vecCollapse < 2) return 'retry';
         postFigvecLog({
-          path: rel,
-          page: u.page,
-          box: { left: m.left, top: m.top, width: m.width, height: m.height },
+          path: rel, page: u.page, box: { left: m.left, top: m.top, width: m.width, height: m.height },
           reject: `layout ${Math.round(own.width)}x${Math.round(own.height)}`,
         });
         return 'final-no';
@@ -277,36 +293,35 @@ export function createFigureController({
       }
       figTrack(u, holder);
       return 'ok';
-    } catch {
-      return 'retry';
-    }
+    } catch { return 'retry'; }
   }
 
-  function vecRetryLater(u, holder, m) {
-    if (vecRetryPending.has(holder) || !holder.isConnected) return;
-    vecRetryPending.add(holder);
-    setTimer(() => {
-      vecRetryPending.delete(holder);
-      if (holder.isConnected) revectorize(u, holder, m);
+  function vecRetryLater(u, holder, m, myGen, myTask) {
+    if (vecRetryTimers.has(holder) || !holder.isConnected || myGen !== docGen || state().task !== myTask) return;
+    if ((u.vecTries || 0) >= 12) return;
+    const id = setTimer(() => {
+      vecRetryTimers.delete(holder);
+      if (myGen === docGen && state().task === myTask && holder.isConnected) revectorize(u, holder, m);
     }, FIGURE_LIMITS.retryDelayMs);
+    vecRetryTimers.set(holder, id);
   }
 
   function revectorize(u, holder, m) {
-    const { pdfDoc, rel } = state();
+    const { pdfDoc, rel, task: myTask } = state();
     if (!pdfDoc || u.vecBusy) return;
     const hasSvg = Boolean(holder.querySelector?.('svg')
       || Array.from(holder.children ?? []).some((c) => String(c.tagName).toLowerCase() === 'svg'));
     if (u.vecState === 'ok' && hasSvg) return;
     const area = (m.width / 100) * (m.height / 100);
-    if (!u.exact && area < FIGURE_LIMITS.vecMinArea) {
-      figSkip(u, m, `area ${area.toFixed(4)} < ${FIGURE_LIMITS.vecMinArea}`);
-      return;
-    }
+    if (!u.exact && area < FIGURE_LIMITS.vecMinArea) { figSkip(u, m, `area ${area.toFixed(4)} < ${FIGURE_LIMITS.vecMinArea}`); return; }
+    const myGen = docGen;
     u.vecBusy = true;
     revecQueue = revecQueue.then(async () => {
       try {
+        if (myGen !== docGen || state().task !== myTask) return;
         if (u.vecState !== 'final-no') {
-          const v = await tryVector(u, holder, m);
+          const v = await tryVector(u, holder, m, myGen, myTask);
+          if (v === 'stale' || myGen !== docGen || state().task !== myTask) return;
           u.vecTries = (u.vecTries || 0) + 1;
           if ((v !== 'retry' && !u.vecReported) || u.vecTries % 4 === 0) {
             if (v !== 'retry') u.vecReported = true;
@@ -315,41 +330,30 @@ export function createFigureController({
             const ua = String(win?.navigator?.userAgent || '');
             const wk = /AppleWebKit/.test(ua) && !/Chrome/.test(ua) ? 1 : 0;
             postFigvecLog({
-              path: rel || '',
-              page: u.page,
-              box: { left: m.left, top: m.top, width: m.width, height: m.height },
+              path: rel || '', page: u.page, box: { left: m.left, top: m.top, width: m.width, height: m.height },
               reject: `verdict ${v} try${u.vecTries} svg=${sv ? 1 : 0} ${Math.round(rr.width)}x${Math.round(rr.height)} wk=${wk}`,
             });
           }
           if (v === 'ok') { u.vecState = 'ok'; return; }
           if (v === 'final-no') u.vecState = 'final-no';
-          else { vecRetryLater(u, holder, m); return; }
+          else { vecRetryLater(u, holder, m, myGen, myTask); return; }
         }
-        if (u.revec) return;
+        if (u.revec || myGen !== docGen || state().task !== myTask) return;
         u.revec = true;
         const activeDoc = state().pdfDoc;
         if (!activeDoc) return;
         try {
-          const page = await activeDoc.getPage(u.page);
-          const v1 = page.getViewport({ scale: 1 });
           const dpr = Math.min(win?.devicePixelRatio || 1, 2);
-          const S = FIGURE_LIMITS.revecScale * dpr;
-          const x = (v1.width * m.left) / 100;
-          const y = (v1.height * m.top) / 100;
-          const w = (v1.width * m.width) / 100;
-          const h = (v1.height * m.height) / 100;
-          const vp = page.getViewport({ scale: S, offsetX: -x * S, offsetY: -y * S });
-          const cv = doc.createElement('canvas');
-          cv.width = Math.round(w * S);
-          cv.height = Math.round(h * S);
+          const cv = await renderPdfPageCanvas({
+            document: activeDoc, pageNumber: u.page, scale: FIGURE_LIMITS.revecScale * dpr, crop: m, renderText: true, doc,
+          });
+          if (!cv) return;
+          if (myGen !== docGen || state().task !== myTask || !holder.isConnected) { cv.width = cv.height = 0; return; }
           cv.className = 'tp-asset';
           cv.style.width = '100%';
-          await page.render({ canvasContext: cv.getContext('2d'), viewport: vp }).promise;
-          if (holder.isConnected) holder.replaceChildren(cv);
+          holder.replaceChildren(cv);
         } catch { /* keep the initial raster crop */ }
-      } finally {
-        u.vecBusy = false;
-      }
+      } finally { u.vecBusy = false; }
     });
   }
 
@@ -366,9 +370,7 @@ export function createFigureController({
     const sw = Math.max(1, Math.round((page.width * m.width) / 100));
     const sh = Math.max(1, Math.round((page.height * m.height) / 100));
     const c = doc.createElement('canvas');
-    c.width = sw;
-    c.height = sh;
-    c.className = 'tp-asset';
+    c.width = sw; c.height = sh; c.className = 'tp-asset';
     c.getContext('2d')?.drawImage?.(page, sx, sy, sw, sh, 0, 0, sw, sh);
     holder.replaceChildren(c);
     revectorize(u, holder, m);
@@ -383,19 +385,17 @@ export function createFigureController({
       fillTimer = null;
     }
     fillTimerDelay = ms;
-    fillTimer = setTimer(() => {
-      fillTimer = null;
-      fillTimerDelay = Infinity;
-      fillAssets();
-    }, ms);
+    fillTimer = setTimer(() => { fillTimer = null; fillTimerDelay = Infinity; reconcileFigures(); }, ms);
   }
 
   async function askFigures(pageNo) {
     if (geoAsked.has(pageNo)) return;
+    // Capture generation and task BEFORE awaiting pageImage so a document switch fences stale work.
+    const myGen = docGen;
+    const my = state().task;
     geoAsked.add(pageNo);
     const img = typeof pageImage === 'function' ? await pageImage(pageNo) : null;
-    if (!img) { geoAsked.delete(pageNo); return; }
-    const my = state().task;
+    if (myGen !== docGen || my !== state().task || !img) { geoAsked.delete(pageNo); return; }
     let figs = [];
     try {
       const body = { stage: 3, target: TRANSLATE_TARGET, image: img, mime: 'image/jpeg' };
@@ -405,21 +405,15 @@ export function createFigureController({
         figs = Array.isArray(res.data?.figures) ? res.data.figures : [];
       } else if (typeof fetchImpl === 'function') {
         const res = await fetchImpl(TRANSLATE_PATH, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(body),
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
         });
         if (!res.ok) return;
         const data = await res.json();
         figs = Array.isArray(data?.figures) ? data.figures : [];
-      } else {
-        return;
-      }
-    } catch {
-      return;
-    }
+      } else return;
+    } catch { return; }
     const st = state();
-    if (my !== st.task || !figs.length) return;
+    if (myGen !== docGen || my !== st.task || !figs.length) return;
     const units = st.units || [];
     const pu = units.find((x) => x.kind === 'page' && x.page === pageNo);
     if (!pu || !pu.el || !pu.el.parentNode) return;
@@ -431,9 +425,7 @@ export function createFigureController({
         left: hasX ? f.left : 0, top: f.top, width: hasX ? f.width : 100, height: f.height,
       };
       for (const x of units) {
-        if (x.kind === 'asset' && x.page === pageNo && !x.exact && x.el && overlapsY(nu, x)) {
-          x.el.remove?.(); x.el = null; x.filled = true;
-        }
+        if (x.kind === 'asset' && x.page === pageNo && !x.exact && x.el && overlapsY(nu, x)) { removeAsset(x); x.filled = true; }
       }
       const a = doc.createElement('div');
       a.className = 'tp-assetbox';
@@ -442,7 +434,8 @@ export function createFigureController({
       after = a;
       units.push(nu);
     });
-    fillAssets();
+    rebuildPageIndexes(units);
+    reconcileFigures([pageNo]);
   }
 
   function placeFigures(pageNo) {
@@ -451,16 +444,13 @@ export function createFigureController({
     if (!pu || !pu.el) return;
     const caps = Array.from(pu.el.querySelectorAll?.('.tp-figcap') ?? []);
     if (!caps.length) return;
-    if (srcKind === 'pdf' && !units.some((x) => x.kind === 'asset' && x.page === pageNo && x.exact)) {
-      void askFigures(pageNo);
-    }
-    const ready = units
-      .filter((x) => x.kind === 'asset' && x.page === pageNo && x.el && x.filled && !x.placed)
-      .sort((a, b) => a.top - b.top);
+    ensureIndexes(units);
+    const pageAssets = units.filter((x) => x.kind === 'asset' && x.page === pageNo && x.el);
+    if (srcKind === 'pdf' && !pageAssets.some((x) => x.exact)) void askFigures(pageNo);
+    const ready = Array.from(readyByPage.get(pageNo) ?? []).filter((x) => x.el && x.filled && !x.placed).sort((a, b) => a.top - b.top);
     if (!ready.length) return;
-    const onPage = units.filter((x) => x.kind === 'asset' && x.page === pageNo && x.el);
-    const exact = onPage.filter((x) => x.exact);
-    const all = (exact.length ? exact : onPage).sort((a, b) => a.top - b.top);
+    const exact = pageAssets.filter((x) => x.exact);
+    const all = (exact.length ? exact : pageAssets).sort((a, b) => a.top - b.top);
     for (const a of ready) {
       const cap = a.exact && a.figIdx != null ? caps[a.figIdx] : caps[all.indexOf(a)];
       if (!cap || !cap.parentNode) continue;
@@ -469,93 +459,73 @@ export function createFigureController({
     }
   }
 
-  function fillAssets() {
+  function reconcileFigures(pageDelta = null) {
     if (fillTimer !== null) { clearTimer(fillTimer); fillTimer = null; fillTimerDelay = Infinity; }
     const { units = [], on, currentPage } = state();
+    ensureIndexes(units);
+    const curPage = typeof currentPage === 'function' ? currentPage() : 1;
+    const pagesToScan = pageDelta ? [...new Set(pageDelta)] : [...pendingByPage.keys()];
+    const todo = [];
+    for (const pn of pagesToScan) for (const u of pendingByPage.get(pn) ?? []) if (u.el && !u.filled) todo.push(u);
+    if (!todo.length) return;
+    todo.sort((a, b) => Math.abs(a.page - curPage) - Math.abs(b.page - curPage) || a.page - b.page);
+    const hasNearPending = todo.some((u) => Math.abs(u.page - curPage) <= FIGURE_LIMITS.nearPages);
+    const hayByPage = new Map();
+    const hayFor = (pn) => (hayByPage.has(pn) ? hayByPage.get(pn) : hayByPage.set(pn, structuredHay(units, pn)).get(pn));
     let pending = 0;
     let deferredFar = 0;
     const touched = new Set();
     const seen = new Set();
-    const hay = structuredHay(units);
-    const curPage = typeof currentPage === 'function' ? currentPage() : 1;
-    const todo = units.filter((u) => u.kind === 'asset' && u.el && !u.filled);
-    if (!todo.length) return;
-    todo.sort((a, b) => Math.abs(a.page - curPage) - Math.abs(b.page - curPage) || a.page - b.page);
-    const hasNearPending = todo.some((u) => Math.abs(u.page - curPage) <= FIGURE_LIMITS.nearPages);
 
     for (const u of todo) {
       if (!u.el || u.filled) continue;
       touched.add(u.page);
+      const hay = hayFor(u.page);
       if (assetTranscribed(u, hay)) {
         if (u.__partCut) continue;
         const part = untranscribedPart(u, hay);
-        if (!part) { u.el.remove?.(); u.el = null; u.filled = true; continue; }
+        if (!part) { removeAsset(u); u.filled = true; continue; }
         u.__partCut = true;
         u.top = part.top; u.height = part.height; u.bandText = part.text; u.bandRows = part.rows;
       }
-      const cachedReady = shotCache.has(u.page) && baseCache.has(u.page);
-      if (!cachedReady && hasNearPending && Math.abs(u.page - curPage) > FIGURE_LIMITS.nearPages) {
+      if (!(shotCache.has(u.page) && baseCache.has(u.page)) && hasNearPending && Math.abs(u.page - curPage) > FIGURE_LIMITS.nearPages) {
         deferredFar++; pending++; continue;
       }
       const r = cropInto(u.el, u);
-      if (r === 'empty') {
-        u.el.remove?.(); u.el = null; u.filled = true;
-      } else if (r) {
-        u.filled = true;
-        const page = shotCache.get(u.page);
-        const parts = String(r).split(',');
-        const sw = Number(parts[2]) || 0;
-        const sh = Number(parts[3]) || 0;
-        const ph = page?.height || 0;
-        if (u.exact) {
-          const k = `${u.page}:${r}`;
-          if (seen.has(k)) { u.el.remove?.(); u.el = null; } else seen.add(k);
-        } else if ((page?.width && sw / page.width < 0.25) || (ph && sh / ph < 0.04)) {
-          u.el.remove?.(); u.el = null;
-        } else {
-          const k = `${u.page}:${r}`;
-          if (seen.has(k)) { u.el.remove?.(); u.el = null; } else seen.add(k);
-        }
-      } else {
-        pending++;
-      }
+      if (r === 'empty') { removeAsset(u); u.filled = true; continue; }
+      if (!r) { pending++; continue; }
+      markAssetFilled(u);
+      const page = shotCache.get(u.page);
+      const [, , swStr, shStr] = String(r).split(',');
+      const sw = Number(swStr) || 0;
+      const sh = Number(shStr) || 0;
+      const k = `${u.page}:${r}`;
+      if ((!u.exact && ((page?.width && sw / page.width < 0.25) || (page?.height && sh / page.height < 0.04))) || seen.has(k)) {
+        removeAsset(u);
+      } else seen.add(k);
     }
     for (const pn of touched) placeFigures(pn);
-    for (const pn of touched) {
-      if (!units.some((u) => u.kind === 'asset' && u.page === pn && !u.filled)) { dropBase(pn); dropShot(pn); }
-    }
-    if (deferredFar && !units.some((u) => u.kind === 'asset' && u.el && !u.filled
-      && Math.abs(u.page - curPage) <= FIGURE_LIMITS.nearPages)) {
-      scheduleFillAssets(0);
-    } else if (pending && on) {
-      scheduleFillAssets(FIGURE_LIMITS.watchdogMs);
-    }
+    for (const pn of touched) if (!pendingByPage.get(pn)?.size) { dropCanvas(baseCache, pn); dropCanvas(shotCache, pn); }
+    const stillNear = [...pendingByPage.keys()].some((pn) => Math.abs(pn - curPage) <= FIGURE_LIMITS.nearPages);
+    if (deferredFar && !stillNear) scheduleFillAssets(0);
+    else if (pending && on) scheduleFillAssets(FIGURE_LIMITS.watchdogMs);
   }
 
   async function renderFigPdf(blob) {
-    let task;
-    if (pdfLibrary && typeof pdfLibrary.openDocument === 'function') {
-      task = await pdfLibrary.openDocument(new Uint8Array(await blob.arrayBuffer()));
-    } else if (win?.pdfjsLib && typeof win.pdfjsLib.getDocument === 'function') {
-      task = win.pdfjsLib.getDocument({ data: await blob.arrayBuffer(), isEvalSupported: false });
-    } else {
+    const openPdf = async () => {
+      if (pdfLibrary && typeof pdfLibrary.openDocument === 'function') {
+        return (await pdfLibrary.openDocument(new Uint8Array(await blob.arrayBuffer()))).promise;
+      }
+      if (win?.pdfjsLib && typeof win.pdfjsLib.getDocument === 'function') {
+        return win.pdfjsLib.getDocument({ data: await blob.arrayBuffer(), isEvalSupported: false }).promise;
+      }
       throw new Error('pdfjs_unavailable');
-    }
-    const pdfDoc = await task.promise;
-    try {
-      const page = await pdfDoc.getPage(1);
-      const v1 = page.getViewport({ scale: 1 });
-      const dpr = Math.min(win?.devicePixelRatio || 1, 2);
-      const vp = page.getViewport({ scale: (FIGURE_LIMITS.figPdfWidth / v1.width) * dpr });
-      const cv = doc.createElement('canvas');
-      cv.width = vp.width;
-      cv.height = vp.height;
-      cv.style.width = '100%';
-      await page.render({ canvasContext: cv.getContext('2d'), viewport: vp }).promise;
-      return cv;
-    } finally {
-      try { Promise.resolve(pdfDoc.destroy?.()).catch(() => {}); } catch { /* destroy optional */ }
-    }
+    };
+    const cv = await ownRenderer.renderSourceLease(openPdf, {
+      pageNumber: 1, width: FIGURE_LIMITS.figPdfWidth, dpr: Math.min(win?.devicePixelRatio || 1, 2), doc,
+    });
+    if (cv) cv.style.width = '100%';
+    return cv;
   }
 
   function renderFigImg(blob) {
@@ -564,14 +534,10 @@ export function createFigureController({
       const url = urlApi.createObjectURL(blob);
       blobUrls.push(url);
       const img = doc.createElement('img');
-      const ok = () => resolve(img);
-      const bad = () => resolve(null);
       if (typeof img.addEventListener === 'function') {
-        img.addEventListener('load', ok, { once: true });
-        img.addEventListener('error', bad, { once: true });
-      } else {
-        img.onload = ok; img.onerror = bad;
-      }
+        img.addEventListener('load', () => resolve(img), { once: true });
+        img.addEventListener('error', () => resolve(null), { once: true });
+      } else { img.onload = () => resolve(img); img.onerror = () => resolve(null); }
       img.src = url;
     });
   }
@@ -587,6 +553,7 @@ export function createFigureController({
     u.load = async () => {
       if (started) return;
       started = true;
+      const myGen = docGen;
       try {
         if (u.url) {
           const img = doc.createElement('img');
@@ -602,6 +569,7 @@ export function createFigureController({
         const r = await fetchImpl(url);
         if (!r.ok) throw new Error(`http ${r.status}`);
         const blob = await r.blob();
+        if (myGen !== docGen || !box.isConnected) return;
         if (blob.size > FIGURE_LIMITS.figMaxBytes) {
           ph.textContent = S.figTooLarge(label, Math.round(blob.size / 1e6));
           ph.style.cursor = 'pointer';
@@ -612,13 +580,14 @@ export function createFigureController({
           return;
         }
         const node = /\.pdf$/i.test(label) ? await renderFigPdf(blob) : await renderFigImg(blob);
+        if (myGen !== docGen || !box.isConnected) {
+          if (node && 'width' in node && 'height' in node) node.width = node.height = 0;
+          return;
+        }
         if (!node) throw new Error('decode');
         ph.remove?.();
         box.insertBefore(node, box.firstChild);
-      } catch {
-        ph.classList.add('miss');
-        ph.textContent = S.figUnreadable(label);
-      }
+      } catch { ph.classList.add('miss'); ph.textContent = S.figUnreadable(label); }
     };
   }
 
@@ -630,7 +599,7 @@ export function createFigureController({
     flowClickHandler = (e) => {
       const slot = e.target?.closest?.('.tp-figslot');
       let a = e.target?.closest?.('.tp-asset') || (slot && mirrorSourceFor(slot));
-      if (a && a.classList?.contains?.('tp-parked')) {
+      if (a?.classList?.contains?.('tp-parked')) {
         const h = a.parentNode;
         figUnpark(h);
         a = h?.querySelector?.('.tp-asset') ?? null;
@@ -645,13 +614,10 @@ export function createFigureController({
 
   function onPagePainted(u) {
     const { units = [] } = state();
+    ensureIndexes(units);
     for (const x of units) if (x.kind === 'asset' && x.page === u.page) x.placed = false;
     const hay = structuredHay(units, u.page);
-    for (const x of units) {
-      if (x.kind === 'asset' && x.page === u.page && x.el && x.filled && assetTranscribed(x, hay)) {
-        x.el.remove?.(); x.el = null;
-      }
-    }
+    for (const x of [...(readyByPage.get(u.page) ?? [])]) if (x.el && x.filled && assetTranscribed(x, hay)) removeAsset(x);
     placeFigures(u.page);
   }
 
@@ -659,52 +625,35 @@ export function createFigureController({
     const { units = [], on } = state();
     if (!on) return;
     for (const u of units) if (u.kind === 'asset' && u.vecState !== 'ok') { u.filled = false; u.revec = false; }
-    requestFrame(() => fillAssets());
-  }
-
-  function suspend() {
-    if (figSuspended) return;
-    figSuspended = true;
-    if (figIdle !== null) { clearTimer(figIdle); figIdle = null; }
-    const { flow } = state();
-    const top = flow ? flow.scrollTop : null;
-    if (flow?.style) flow.style.overflowAnchor = 'none';
-    for (const h of figHolders) figPark(h);
-    if (flow && top !== null) flow.scrollTop = top;
-  }
-
-  function resume() {
-    if (!figSuspended) return;
-    figSuspended = false;
-    const { flow } = state();
-    if (flow?.style) flow.style.overflowAnchor = '';
-    if (!figNearObs || figHidden) return;
-    for (const h of [...figHolders]) {
-      if (!h.isConnected) { figHolders.delete(h); continue; }
-      figNearObs.unobserve(h); figFarObs.unobserve(h);
-      figNearObs.observe(h); figFarObs.observe(h);
-    }
+    rebuildPageIndexes(units);
+    requestFrame(() => reconcileFigures());
   }
 
   function reset() {
+    docGen++;
+    for (const id of vecRetryTimers.values()) clearTimer(id);
+    vecRetryTimers.clear();
     if (figClose) { figClose(); figClose = null; }
     while (blobUrls.length) { try { urlApi?.revokeObjectURL?.(blobUrls.pop()); } catch { /* ignore */ } }
     for (const u of state().units ?? []) u.vecSvg = null;
     figObsReset();
     if (fillTimer !== null) { clearTimer(fillTimer); fillTimer = null; fillTimerDelay = Infinity; }
-    for (const c of baseCache.values()) { if (c) { c.width = 0; c.height = 0; } }
-    for (const c of shotCache.values()) { if (c) { c.width = 0; c.height = 0; } }
+    for (const c of baseCache.values()) if (c) c.width = c.height = 0;
+    for (const c of shotCache.values()) if (c) c.width = c.height = 0;
     baseCache.clear(); basePending.clear();
     shotCache.clear(); shotPending.clear();
+    pendingByPage.clear(); readyByPage.clear();
+    indexedUnitsRef = null; indexedUnitsLen = -1;
     geoAsked.clear();
     figSuspended = false;
+    if (!pdfRenderer) { rendererDoc = null; ownRenderer.setDocument(null); }
   }
 
   return {
-    makeBase, pageShot, cropInto, tryVector, figSkip, revectorize,
-    figVisibility, figPark, figUnpark, figTrack,
-    askFigures, placeFigures, fillAssets, scheduleFillAssets,
-    renderFigure, renderFigPdf, renderFigImg,
+    fillAssets: () => reconcileFigures(),
+    scheduleFillAssets,
+    renderFigure,
+    figVisibility: (visible) => transitionVisibility({ visible: Boolean(visible) }),
     openFig: (src) => {
       if (figClose) figClose();
       figClose = openFigureViewer(src, { document: doc, onClose: () => { figClose = null; } });
@@ -713,7 +662,13 @@ export function createFigureController({
     bindFlow, onPagePainted,
     onWindow: () => { if (state().srcKind === 'pdf' && state().on) scheduleFillAssets(0); },
     pageReady: () => { if (state().on) scheduleFillAssets(0); },
-    relayout, suspend, resume, reset,
-    get revectorQueue() { return revecQueue; },
+    relayout,
+    suspend: () => transitionVisibility({ suspended: true }),
+    resume: () => transitionVisibility({ suspended: false }),
+    reset,
+    _internal: Object.freeze({
+      tryVector, figPark, figUnpark, revectorize, placeFigures,
+      get revectorQueue() { return revecQueue; },
+    }),
   };
 }

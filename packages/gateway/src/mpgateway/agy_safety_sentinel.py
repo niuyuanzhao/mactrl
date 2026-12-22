@@ -194,6 +194,7 @@ class AgySafetySentinel:
         self._on_trip = on_trip
         self._clock = clock
         self._lock = threading.Lock()
+        self._poll_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -296,6 +297,10 @@ class AgySafetySentinel:
 
     def poll_once(self) -> dict[str, Any]:
         """Run one deterministic poll tick: tail new log lines and trip if threshold reached."""
+        with self._poll_lock:
+            return self._poll_once_serialized()
+
+    def _poll_once_serialized(self) -> dict[str, Any]:
         policy = self._safe_policy()
         enabled = bool(policy.get("enabled", DEFAULT_POLICY["enabled"]))
         log_path = str(policy.get("log_path") or DEFAULT_POLICY["log_path"])
@@ -304,105 +309,92 @@ class AgySafetySentinel:
         breaker_ttl_s = int(policy.get("breaker_ttl_s", DEFAULT_POLICY["breaker_ttl_s"]))
         latch_breaker = bool(policy.get("latch_breaker", DEFAULT_POLICY["latch_breaker"]))
         verdicts_raw = policy.get("verdicts")
-        allowed_verdicts: tuple[str, ...] = (
-            tuple(verdicts_raw) if isinstance(verdicts_raw, (list, tuple)) else ALLOWED_VERDICTS
+        trip_verdicts: frozenset[str] = frozenset(
+            verdicts_raw if isinstance(verdicts_raw, (list, tuple)) else ALLOWED_VERDICTS
         )
 
         now = float(self._clock())
-        trip_payload: dict[str, Any] | None = None
-
         with self._lock:
             self._log_path = log_path
             self._last_window_seconds = window_seconds
             self._prune_locked(now, window_seconds)
+            initialized_path = self._initialized_path
+            prev_dev, prev_ino, prev_offset, prev_partial = self._dev, self._ino, self._offset, self._partial
 
-            try:
-                f = open(log_path, "rb", opener=lambda path, flags: os.open(path, flags | os.O_NONBLOCK))
-            except OSError as exc:
+        readable = False
+        new_init_path: str | None = initialized_path
+        new_dev, new_ino, new_offset, new_partial = prev_dev, prev_ino, prev_offset, prev_partial
+        observed_verdicts: list[str] = []
+        chunk = b""
+
+        try:
+            f = open(log_path, "rb", opener=lambda path, flags: os.open(path, flags | os.O_NONBLOCK))
+        except OSError as exc:
+            if isinstance(exc, FileNotFoundError) and initialized_path != log_path:
+                # File does not exist yet on first sight of this path; if it is
+                # created later, start reading from offset 0.
+                new_init_path, new_dev, new_ino, new_offset, new_partial = log_path, None, None, 0, b""
+            with self._lock:
                 self._log_readable = False
-                if isinstance(exc, FileNotFoundError) and self._initialized_path != log_path:
-                    # File does not exist yet on first sight of this path; if it is
-                    # created later, start reading from offset 0.
-                    self._initialized_path = log_path
-                    self._dev = None
-                    self._ino = None
-                    self._offset = 0
-                    self._partial = b""
+                self._initialized_path = new_init_path
+                self._dev, self._ino, self._offset, self._partial = new_dev, new_ino, new_offset, new_partial
                 return self._status_locked(now)
 
-            chunk = b""
-            with f:
-                try:
-                    st = os.fstat(f.fileno())
-                except OSError:
+        with f:
+            try:
+                st = os.fstat(f.fileno())
+            except OSError:
+                with self._lock:
                     self._log_readable = False
                     return self._status_locked(now)
-
-                if not stat.S_ISREG(st.st_mode):
+            if not stat.S_ISREG(st.st_mode):
+                with self._lock:
                     self._log_readable = False
                     return self._status_locked(now)
-
-                self._log_readable = True
-
-                if self._initialized_path != log_path:
-                    # First open of an existing file: jump straight to EOF so
-                    # pre-existing historical VIOLATIVE lines are never replayed.
-                    self._initialized_path = log_path
-                    self._dev = st.st_dev
-                    self._ino = st.st_ino
-                    self._offset = st.st_size
-                    self._partial = b""
-                    return self._status_locked(now)
-
-                # Detect log rotation (new inode/device) or truncation (size shrank).
-                if st.st_ino != self._ino or st.st_dev != self._dev or st.st_size < self._offset:
-                    self._dev = st.st_dev
-                    self._ino = st.st_ino
-                    self._offset = 0
-                    self._partial = b""
-
+            readable = True
+            if initialized_path != log_path:
+                # First open of an existing file: jump straight to EOF so
+                # pre-existing historical VIOLATIVE lines are never replayed.
+                new_init_path, new_dev, new_ino, new_offset, new_partial = log_path, st.st_dev, st.st_ino, st.st_size, b""
+            else:
+                if st.st_ino != prev_ino or st.st_dev != prev_dev or st.st_size < prev_offset:
+                    new_dev, new_ino, new_offset, new_partial = st.st_dev, st.st_ino, 0, b""
                 if not enabled:
                     # Advance to EOF while disabled so re-enabling won't replay stale hits.
-                    self._offset = st.st_size
-                    self._partial = b""
-                    return self._status_locked(now)
-
-                if st.st_size > self._offset:
+                    new_offset, new_partial = st.st_size, b""
+                elif st.st_size > new_offset:
                     try:
-                        f.seek(self._offset)
+                        f.seek(new_offset)
                         chunk = f.read(_MAX_READ_BYTES)
-                        self._offset += len(chunk)
+                        new_offset += len(chunk)
                     except OSError:
-                        self._log_readable = False
-                        return self._status_locked(now)
+                        with self._lock:
+                            self._log_readable = False
+                            return self._status_locked(now)
 
-            if chunk:
-                data = self._partial + chunk
-                parts = data.split(b"\n")
-                tail = parts[-1]
-                if len(tail) > _MAX_PARTIAL_BYTES:
-                    # Bound memory if a pathological log line lacks newlines.
-                    tail = tail[-_MAX_PARTIAL_BYTES:]
-                self._partial = tail
+        if chunk:
+            parts = (new_partial + chunk).split(b"\n")
+            tail = parts[-1]
+            new_partial = tail[-_MAX_PARTIAL_BYTES:] if len(tail) > _MAX_PARTIAL_BYTES else tail
+            for raw_line in parts[:-1]:
+                if b"VIOLATIVE" not in raw_line or b"safetySignals" not in raw_line:
+                    continue
+                observed_verdicts.extend(
+                    parse_violative_line(raw_line.decode("utf-8", errors="replace"), ALLOWED_VERDICTS)
+                )
 
-                for raw_line in parts[:-1]:
-                    if b"VIOLATIVE" not in raw_line or b"safetySignals" not in raw_line:
-                        continue
-                    line = raw_line.decode("utf-8", errors="replace")
-                    observed = parse_violative_line(line, ALLOWED_VERDICTS)
-                    if not observed:
-                        continue
-                    trip_set = set(allowed_verdicts)
-                    for verdict in observed:
-                        self._total_hits += 1
-                        if verdict in self._by_verdict:
-                            self._by_verdict[verdict] += 1
-                        else:
-                            self._by_verdict[verdict] = 1
-                        self._last_hit_at = now
-                        if verdict in trip_set:
-                            self._window.append((now, verdict))
-
+        trip_payload: dict[str, Any] | None = None
+        with self._lock:
+            self._log_readable = readable
+            self._initialized_path = new_init_path
+            self._dev, self._ino, self._offset, self._partial = new_dev, new_ino, new_offset, new_partial
+            if observed_verdicts:
+                for verdict in observed_verdicts:
+                    self._total_hits += 1
+                    self._by_verdict[verdict] = self._by_verdict.get(verdict, 0) + 1
+                    self._last_hit_at = now
+                    if verdict in trip_verdicts:
+                        self._window.append((now, verdict))
                 self._prune_locked(now, window_seconds)
                 if len(self._window) >= trip_threshold:
                     count = len(self._window)
@@ -421,7 +413,6 @@ class AgySafetySentinel:
                         "verdicts_seen": verdicts_seen,
                         "triggered_at": now,
                     }
-
             snap = self._status_locked(now)
 
         if trip_payload is not None:

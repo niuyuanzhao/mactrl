@@ -36,14 +36,6 @@ public enum VoiceL10n {
         return String(format: resolved, locale: Locale(identifier: language ?? "en"), arguments: arguments)
     }
 
-    /// Return the raw table of a language as `[key: format]` (used by catalog tests).
-    public static func entries(language: String) -> [String: String] {
-        guard let url = Bundle.module.url(forResource: "Localizable", withExtension: "strings",
-                                          subdirectory: nil, localization: language),
-              let dictionary = NSDictionary(contentsOf: url) as? [String: String] else { return [:] }
-        return dictionary
-    }
-
     private static var englishTable: Bundle { lproj("en") ?? Bundle.module }
 
     private static func table(for language: String?) -> Bundle {

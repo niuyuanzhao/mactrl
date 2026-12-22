@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+import asyncio
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from contextlib import suppress
 import ctypes
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import errno
 import math
 import os
@@ -14,6 +16,7 @@ import signal
 import subprocess
 import threading
 import time
+from typing import Any, TypeVar
 
 from pydantic import BaseModel, ConfigDict
 
@@ -23,6 +26,7 @@ _MAX_TREE_DEPTH = 64
 RunnerFn = Callable[[Sequence[str]], "ProcessResult"]
 ResponsibleFn = Callable[[int], int | None]
 ProcessTable = Mapping[int, tuple[int, str]]
+T = TypeVar("T")
 
 
 class ProcessResult(BaseModel):
@@ -367,6 +371,203 @@ class ManagedProcess:
             return code
 
 
+@dataclass
+class ResidentChild:
+    """The child and per-generation state lent to the codec during a serialized exchange."""
+
+    process: subprocess.Popen[bytes]
+    state: dict[str, Any] = field(default_factory=dict)
+    _tail: bytearray = field(default_factory=bytearray, repr=False)
+    _tail_lock: Any = field(default_factory=threading.Lock, repr=False)
+    _stop_stderr: threading.Event = field(default_factory=threading.Event, repr=False)
+    _stderr_thread: threading.Thread | None = field(default=None, repr=False)
+
+    @property
+    def stderr_tail(self) -> bytes:
+        """Return a bounded copy of stderr from this generation."""
+        with self._tail_lock:
+            return bytes(self._tail)
+
+    def _drain_stderr(self, limit: int) -> None:
+        stream = self.process.stderr
+        assert stream is not None
+        fd = stream.fileno()
+        os.set_blocking(fd, False)
+        with selectors.DefaultSelector() as selector:
+            selector.register(fd, selectors.EVENT_READ)
+            while not self._stop_stderr.is_set():
+                if not selector.select(0.1):
+                    continue
+                try:
+                    chunk = os.read(fd, 8192)
+                except BlockingIOError:
+                    continue
+                if not chunk:
+                    return
+                if limit:
+                    with self._tail_lock:
+                        self._tail.extend(chunk)
+                        del self._tail[:-limit]
+
+
+class ResidentProcess:
+    """Lazily keep one keyed child with serialized, deadline-aware codec exchanges."""
+
+    def __init__(self, *, idle_seconds: float = 60.0, stderr_limit: int = 8192, grace: float = 0.2) -> None:
+        self._idle_seconds = _validate_positive_timeout(idle_seconds, "idle_seconds")
+        self._stderr_limit = _validate_non_negative_int(stderr_limit, "stderr_limit")
+        self._grace = _validate_positive_timeout(grace, "grace")
+        self._lock = threading.Lock()
+        self._child: ResidentChild | None = None
+        self._key: Any = None
+        self._generation = 0
+        self._timer: threading.Timer | None = None
+
+    def use(
+        self,
+        key: Any,
+        argv: Sequence[str],
+        env: Mapping[str, str] | None,
+        deadline: float,
+        exchange: Callable[[ResidentChild, float], T],
+    ) -> T:
+        """Run ``exchange(child, deadline)`` under ownership with one absolute monotonic deadline.
+
+        The codec must honor the same deadline on pipe I/O and must not reap or retain the child.
+        The key identifies the entire launch configuration; child state is fresh on each spawn.
+        """
+        if not math.isfinite(deadline):
+            raise ValueError("deadline must be finite")
+        if not self._lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+            raise TimeoutError("Timed out waiting for resident process ownership")
+        try:
+            self._check_deadline(deadline)
+            self._cancel_idle_locked()
+            try:
+                if self._child is not None and (self._key != key or not _leader_is_running(self._child.process)):
+                    self._retire_locked()
+                self._check_deadline(deadline)
+                if self._child is None:
+                    proc = subprocess.Popen(
+                        _validate_argv(argv), env=None if env is None else dict(env), start_new_session=True,
+                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
+                    )
+                    self._child = child = ResidentChild(proc)
+                    self._key = key
+                    child._stderr_thread = threading.Thread(target=child._drain_stderr, args=(self._stderr_limit,), daemon=True)
+                    child._stderr_thread.start()
+                self._check_deadline(deadline)
+                result = exchange(self._child, deadline)
+                self._check_deadline(deadline)
+            except BaseException:
+                self._retire_locked()
+                raise
+            self._timer = threading.Timer(self._idle_seconds, self._expire_idle, args=(self._generation,))
+            self._timer.daemon = True
+            self._timer.start()
+            return result
+        finally:
+            self._lock.release()
+
+    def close(self) -> None:
+        """Retire the owned child; the next call to use may spawn again."""
+        with self._lock:
+            self._cancel_idle_locked()
+            self._retire_locked()
+
+    def status(self) -> dict[str, Any]:
+        """Observe the current child, without spawning or altering its idle timer."""
+        with self._lock:
+            child = self._child
+            running = child is not None and _leader_is_running(child.process)
+            return {
+                "running": running,
+                "pid": child.process.pid if running else None,
+                "stderr_tail": child.stderr_tail if child is not None else b"",
+            }
+
+    @staticmethod
+    def _check_deadline(deadline: float) -> None:
+        if time.monotonic() >= deadline:
+            raise TimeoutError("Resident process deadline exceeded")
+
+    def _expire_idle(self, generation: int) -> None:
+        with self._lock:
+            if generation == self._generation:
+                self._cancel_idle_locked()
+                self._retire_locked()
+
+    def _cancel_idle_locked(self) -> None:
+        self._generation += 1
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+
+    def _retire_locked(self) -> None:
+        child = self._child
+        if child is None:
+            return
+        proc = child.process
+        if _terminate_process_group(proc, proc.pid, grace_seconds=self._grace) is None:
+            raise TimeoutError("Resident process did not exit after SIGKILL")
+        child._stop_stderr.set()
+        if child._stderr_thread is not None and child._stderr_thread.ident is not None:
+            child._stderr_thread.join()
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            _close_stream(stream)
+        self._child = None
+        self._key = None
+
+
+async def terminate_async_child(
+    proc: asyncio.subprocess.Process, *, pgid: int | None = None, grace: float = 2.0,
+) -> int:
+    """TERM then KILL a tracked asyncio child/group, letting asyncio reap the leader."""
+    grace = _validate_positive_timeout(grace, "grace")
+    if pgid is not None and (pgid != proc.pid or pgid <= 1 or pgid == os.getpgrp()):
+        raise ValueError("pgid must name the child's dedicated process group")
+    if proc.returncode is None:
+        try:
+            _signal_async_child(proc, pgid, signal.SIGTERM)
+            return await asyncio.wait_for(proc.wait(), grace)
+        except TimeoutError:
+            _signal_async_child(proc, pgid, signal.SIGKILL)
+    return await asyncio.wait_for(proc.wait(), grace)
+
+
+def _signal_async_child(proc: asyncio.subprocess.Process, pgid: int | None, sig: signal.Signals) -> None:
+    if pgid is not None and _signal_pgid(pgid, sig) == "sent":
+        return
+    with suppress(ProcessLookupError):
+        proc.send_signal(sig)
+
+
+async def stream_async_process_lines(
+    proc: asyncio.subprocess.Process,
+    *,
+    deadline: float | None = None,
+    max_line_bytes: int = 65536,
+) -> AsyncIterator[bytes]:
+    """Yield bounded stdout lines without terminators, using one optional monotonic deadline."""
+    _validate_non_negative_int(max_line_bytes, "max_line_bytes")
+    if proc.stdout is None:
+        raise ValueError("Child stdout must be piped")
+    while True:
+        if deadline is None:
+            raw = await proc.stdout.readline()
+        else:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Process line stream deadline exceeded")
+            raw = await asyncio.wait_for(proc.stdout.readline(), remaining)
+        if not raw:
+            return
+        line = raw.removesuffix(b"\n").removesuffix(b"\r")
+        if len(line) > max_line_bytes:
+            raise ValueError("Process line exceeds byte limit")
+        yield line
+
+
 def responsible_pid(pid: int) -> int | None:
     """Return the PID macOS TCC charges `pid`'s file access to (libSystem responsibility API)."""
     try:
@@ -423,9 +624,9 @@ def parse_text_files(output: bytes | str) -> dict[int, list[tuple[str, int | Non
     return files
 
 
-def process_table(runner: RunnerFn = run_argv) -> dict[int, tuple[int, str]]:
-    """Map this user's PIDs to (parent PID, command name) from `ps -xo pid=,ppid=,comm=`."""
-    result = runner(["/bin/ps", "-xo", "pid=,ppid=,comm="])
+def process_table(runner: RunnerFn = run_argv, *, all_users: bool = False) -> dict[int, tuple[int, str]]:
+    """Observe one process table for the current user or all users, raising on failed ps."""
+    result = runner(["/bin/ps", "-Ao" if all_users else "-xo", "pid=,ppid=,comm="])
     if result.timed_out or result.returncode != 0:
         raise RuntimeError("ps failed while reading the process table")
     table: dict[int, tuple[int, str]] = {}
@@ -436,11 +637,13 @@ def process_table(runner: RunnerFn = run_argv) -> dict[int, tuple[int, str]]:
     return table
 
 
-def tree_descendants(anchor: int, table: ProcessTable) -> list[tuple[int, str]]:
-    """Live processes inside `anchor`'s own process tree (direct children and their descendants)."""
+def descendants(anchor: int, table: ProcessTable, *, include_root: bool = False) -> list[tuple[int, str]]:
+    """Return observed descendants as (PID, command basename), optionally including the root."""
     found: list[tuple[int, str]] = []
     for pid, (ppid, command) in table.items():
         if pid == anchor:
+            if include_root:
+                found.append((pid, os.path.basename(command)))
             continue
         current = ppid
         for _ in range(_MAX_TREE_DEPTH):
@@ -451,6 +654,9 @@ def tree_descendants(anchor: int, table: ProcessTable) -> list[tuple[int, str]]:
                 break
             current = table[current][0]
     return found
+
+
+tree_descendants = descendants
 
 
 def escaped_dependents(

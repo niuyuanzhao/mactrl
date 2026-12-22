@@ -1,10 +1,19 @@
 // Markdown to DOM: markdown-it parses, this module builds nodes from the token stream.
 // No HTML string from Markdown ever reaches innerHTML; KaTeX and Mermaid output is
 // rebuilt as DOM (katex.render, allowlisted SVG reconstruction).
-import { createDocumentRenderer, loadClassicScript, resolveStaticAssetUrl, sanitizeSvgMarkup } from './render.js';
+import {
+  SVG_POLICY_MD_DIAGRAM,
+  SVG_POLICY_MD_SVG,
+  createDocumentRenderer,
+  createSvgDomSink,
+  loadClassicScript,
+  projectSvgTree,
+  resolveStaticAssetUrl,
+  sanitizeSvgMarkup,
+} from './render.js';
 import { installMarkdownRules, mathClose, planTable } from './md-rules.js';
 
-export { cjkRatio, mathClose } from './md-rules.js';
+export { mathClose } from './md-rules.js';
 
 const MERMAID_SCRIPT_URL = '/static/vendor/dist/mermaid.min.js';
 const copy = Object.freeze({ mermaidSource: '源码' });
@@ -27,45 +36,6 @@ const HTML_ALIAS = Object.freeze({ center: 'div', font: 'span', big: 'span', tt:
 const HTML_DROP = new Set(('script style template iframe frame frameset object embed applet noscript form input '
   + 'button select option textarea link meta base math video audio canvas dialog title head').split(' '));
 const HTML_VOID = new Set(['br', 'hr', 'img', 'wbr', 'col']);
-
-const SVG_NS = 'http://www.w3.org/2000/svg';
-const XLINK_NS = 'http://www.w3.org/1999/xlink';
-const XMLNS_NS = 'http://www.w3.org/2000/xmlns/';
-const SVG_TAGS = new Set([
-  'svg', 'g', 'path', 'rect', 'circle', 'ellipse', 'line', 'polyline', 'polygon', 'text', 'tspan', 'defs',
-  'marker', 'lineargradient', 'radialgradient', 'stop', 'pattern', 'clippath', 'mask', 'use', 'title', 'desc',
-  'symbol', 'filter', 'fedropshadow',
-]);
-const SVG_CANONICAL_TAG = Object.freeze({
-  lineargradient: 'linearGradient', radialgradient: 'radialGradient', clippath: 'clipPath', fedropshadow: 'feDropShadow',
-});
-const SVG_ATTRS = new Map([
-  'viewBox', 'width', 'height', 'preserveAspectRatio', 'xmlns', 'xmlns:xlink', 'id', 'class', 'role',
-  'aria-roledescription', 'd', 'x', 'y', 'x1', 'y1', 'x2', 'y2', 'cx', 'cy', 'r', 'rx', 'ry', 'points', 'fill',
-  'fill-opacity', 'fill-rule', 'clip-rule', 'stroke', 'stroke-width', 'stroke-dasharray', 'stroke-dashoffset',
-  'stroke-linecap', 'stroke-linejoin', 'stroke-opacity', 'opacity', 'transform', 'text-anchor', 'dominant-baseline',
-  'alignment-baseline', 'font-size', 'font-family', 'font-weight', 'font-style', 'dx', 'dy', 'offset', 'stop-color',
-  'stop-opacity', 'gradientUnits', 'gradientTransform', 'markerWidth', 'markerHeight', 'refX', 'refY', 'orient',
-  'markerUnits', 'marker-start', 'marker-mid', 'marker-end', 'clip-path', 'mask', 'filter', 'stdDeviation',
-  'flood-opacity', 'flood-color', 'style',
-].map((name) => [name.toLowerCase(), name]));
-const SVG_URL_ATTRS = new Set(['clip-path', 'mask', 'filter', 'marker-start', 'marker-mid', 'marker-end']);
-
-function localFragmentUrls(value) {
-  return value.replace(/url\s*\(\s*(['"]?)(.*?)\1\s*\)/gi, (_, _q, u) => {
-    const t = String(u || '').trim();
-    return t.startsWith('#') ? `url(${t})` : 'none';
-  });
-}
-
-function sanitizeSvgCss(cssText) {
-  if (!cssText) return '';
-  return localFragmentUrls(String(cssText)
-    .replace(/@import\b[^;]*;/gi, '')
-    .replace(/expression\s*\([^)]*\)/gi, '')
-    .replace(/behavior\s*:[^;]*;/gi, '')
-    .replace(/javascript\s*:/gi, ''));
-}
 
 const slug = (s) => String(s || '').trim().toLowerCase().replace(/[^\p{L}\p{N}\s_-]/gu, '').replace(/\s/g, '-');
 const safeDecode = (s) => { try { return decodeURIComponent(s); } catch { return s; } };
@@ -117,6 +87,7 @@ export function createMarkdownDom({
 
   const el = (tag, cls) => { const e = doc.createElement(tag); if (cls) e.className = cls; return e; };
   const text = (value) => doc.createTextNode(String(value ?? ''));
+  const svgSink = createSvgDomSink(doc);
 
   function engine(documentMode) {
     if (!factory) return null;
@@ -282,48 +253,7 @@ export function createMarkdownDom({
   }
 
   function svgFromElement(root, { allowStyle = false } = {}) {
-    if (!root || String(root.localName || '').toLowerCase() !== 'svg') return null;
-    const clone = (src) => {
-      if (src.nodeType === 3) return text(src.nodeValue ?? src.textContent ?? '');
-      if (src.nodeType !== 1 || !src.localName) return null;
-      const ltag = src.localName.toLowerCase();
-      if (ltag === 'style') {
-        if (!allowStyle) return null;
-        const st = doc.createElementNS(SVG_NS, 'style');
-        st.textContent = sanitizeSvgCss(src.textContent || '');
-        return st;
-      }
-      if (!SVG_TAGS.has(ltag)) return null;
-      const out = doc.createElementNS(SVG_NS, SVG_CANONICAL_TAG[ltag] ?? ltag);
-      const setNs = (ns, name, value) => (typeof out.setAttributeNS === 'function'
-        ? out.setAttributeNS(ns, name, value) : out.setAttribute(name, value));
-      for (const attr of Array.from(src.attributes ?? [])) {
-        const aname = String(attr.name).toLowerCase();
-        if (aname.startsWith('on')) continue;
-        if (ltag === 'use' && (aname === 'href' || aname === 'xlink:href')) {
-          const val = String(attr.value || '').trim();
-          if (val.startsWith('#')) {
-            if (aname === 'xlink:href') setNs(XLINK_NS, 'xlink:href', val);
-            else out.setAttribute('href', val);
-          }
-          continue;
-        }
-        const canonical = SVG_ATTRS.get(aname);
-        if (!canonical) continue;
-        let val = String(attr.value ?? '');
-        if (aname === 'style') val = sanitizeSvgCss(val);
-        else if (SVG_URL_ATTRS.has(aname) && /url\s*\(/i.test(val)) val = localFragmentUrls(val);
-        if (canonical === 'xmlns:xlink') setNs(XMLNS_NS, 'xmlns:xlink', val);
-        else out.setAttribute(canonical, val);
-      }
-      const kids = src.childNodes ? Array.from(src.childNodes) : [];
-      for (const child of kids) {
-        const node = clone(child);
-        if (node) out.appendChild(node);
-      }
-      return out;
-    };
-    return clone(root);
+    return projectSvgTree(root, allowStyle ? SVG_POLICY_MD_DIAGRAM : SVG_POLICY_MD_SVG, svgSink, true);
   }
 
   function svgNodeFromText(rawSvg, opts) {

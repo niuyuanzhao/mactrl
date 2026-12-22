@@ -605,6 +605,56 @@ class ExplainTurnsMixin:
             "context_turns": [],
         }
 
+    async def _settle_queued_cancel(
+        self, job: Any, record: dict[str, Any], *, eid: str, turn_id: str, kind: str, source_sid: str,
+    ) -> dict[str, Any]:
+        self._cancel_requested.discard(job.attempt_id)
+        self._running.pop(job.attempt_id, None)
+        finished = await asyncio.to_thread(self._engine.cancel_job, job.attempt_id, job.generation)
+        error = "Canceled by user."
+        if kind != "retry" or record.get("status") != "completed":
+            record.update({"status": "canceled", "error": error})
+        self._close_attempt(record, job.attempt_id, {}, "canceled", error)
+        await asyncio.to_thread(self._write_state_bytes, self._state_payload_bytes())
+        snapshot = self._job_snapshot(finished or job, eid=eid, kind=kind, source_sid=source_sid, status="canceled", error=error)
+        self._emit_engine_event("explain_job", snapshot)
+        self._emit_engine_event("explain_stream_refresh", {"eid": eid, "turn_id": turn_id, "reason": "turn_canceled"})
+        return snapshot
+
+    async def enqueue_attempt(
+        self, *, eid: str, turn_id: str, job: Any, kind: str, req: AskRequest, preview_header: str,
+        image_blocks: list[dict[str, Any]], allowed_sids: frozenset[str], event_record: dict[str, Any],
+        model_alias: str, effort: str, source_sid: str = "", background: bool = False,
+    ) -> dict[str, Any]:
+        """Publish the running job snapshot, start the shielded attempt task, and optionally await it."""
+        def _build_prompt(*, include_prior: bool) -> str | list[dict[str, Any]]:
+            text = self._build_native_prompt(eid, req, before_turn=turn_id, preview_header=preview_header, include_prior=include_prior)
+            return [{"type": "text", "text": text}, *image_blocks] if image_blocks else text
+
+        snapshot = self._job_snapshot(job, eid=eid, kind=kind, source_sid=source_sid, status="running")
+        self._emit_engine_event("explain_job", snapshot)
+        task = self._start_attempt_task(self._run_attempt(
+            eid=eid, turn_id=turn_id, job=job, kind=kind, prompt_builder=_build_prompt,
+            allowed_sids=allowed_sids, event_record=event_record, model_alias=model_alias,
+            effort=effort, source_sid=source_sid,
+        ), job, eid)
+        if background:
+            return {"ok": True, "job": snapshot} if kind == "retry" else {"ok": True, "eid": eid, "turn_id": turn_id, "job": snapshot}
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cjob = self._job_snapshot(job, eid=eid, kind=kind, status="canceled")
+            if kind == "retry":
+                return {"ok": False, "eid": eid, "turn_id": turn_id, "error": "Canceled by user.", "job": cjob}
+            return {"ok": False, "eid": eid, "turn_id": turn_id, "attempt_id": job.attempt_id,
+                    "error": "Canceled by user.", "result": "", "blocks": [], "job": cjob}
+
+    def _start_retry_job_or_404(self, turn_id: str) -> Any:
+        try:
+            return self._engine.start_retry_job(turn_id)
+        except LookupError as exc:
+            raise FileNotFoundError(str(exc)) from exc
+
     async def _run_attempt(
         self,
         *,
@@ -629,36 +679,18 @@ class ExplainTurnsMixin:
         try:
             await lock.acquire()
         except asyncio.CancelledError:
-            self._cancel_requested.discard(job.attempt_id)
-            self._running.pop(job.attempt_id, None)
-            finished = await asyncio.to_thread(engine.cancel_job, job.attempt_id, job.generation)
-            error = "Canceled by user."
-            if kind != "retry" or event_record.get("status") != "completed":
-                event_record.update({"status": "canceled", "error": error})
-            self._close_attempt(event_record, job.attempt_id, {}, "canceled", error)
-            await asyncio.to_thread(self._write_state_bytes, self._state_payload_bytes())
-            snapshot = self._job_snapshot(finished or job, eid=eid, kind=kind, source_sid=source_sid,
-                                          status="canceled", error=error)
-            self._emit_engine_event("explain_job", snapshot)
-            self._emit_engine_event("explain_stream_refresh", {"eid": eid, "turn_id": turn_id, "reason": "turn_canceled"})
+            await self._settle_queued_cancel(
+                job, event_record, eid=eid, turn_id=turn_id, kind=kind, source_sid=source_sid,
+            )
             raise
         try:
             if job.attempt_id in self._cancel_requested:
-                self._cancel_requested.discard(job.attempt_id)
-                self._running.pop(job.attempt_id, None)
-                finished = await asyncio.to_thread(engine.cancel_job, job.attempt_id, job.generation)
-                error = "Canceled by user."
-                if kind != "retry" or event_record.get("status") != "completed":
-                    event_record.update({"status": "canceled", "error": error})
-                self._close_attempt(event_record, job.attempt_id, {}, "canceled", error)
-                await asyncio.to_thread(self._write_state_bytes, self._state_payload_bytes())
-                snapshot = self._job_snapshot(finished or job, eid=eid, kind=kind, source_sid=source_sid,
-                                              status="canceled", error=error)
-                self._emit_engine_event("explain_job", snapshot)
-                self._emit_engine_event("explain_stream_refresh", {"eid": eid, "turn_id": turn_id, "reason": "turn_canceled"})
+                snapshot = await self._settle_queued_cancel(
+                    job, event_record, eid=eid, turn_id=turn_id, kind=kind, source_sid=source_sid,
+                )
                 return {
                     "ok": False, "eid": eid, "turn_id": turn_id, "attempt_id": job.attempt_id,
-                    "session_id": "", "result": "", "error": error, "blocks": [], "usage": {},
+                    "session_id": "", "result": "", "error": "Canceled by user.", "blocks": [], "usage": {},
                     "context_warning": "", "job": snapshot,
                 }
 

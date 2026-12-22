@@ -3,16 +3,17 @@
 // selection hand-off entry point. Styles load from /static/explainer/explainer.css on first mount.
 import { createExplainerController, createExplainScroller } from '../explainer/panel.js';
 import { T } from '../explainer/strings.js';
-import { askConfirm, copyText, createDomKit, explainerIcons, zoomImage } from '../explainer/dom.js';
+import { askConfirm, cancelConfirm, copyText, createDomKit, explainerIcons, zoomImage } from '../explainer/dom.js';
 import { createMarkdownRenderer } from '../explainer/markdown.js';
 import { createTranscriptRenderer } from '../explainer/transcript.js';
 import { createNoteActions } from '../explainer/notes.js';
 import { createContextPicker } from '../explainer/context-picker.js';
 import { createComposer } from '../explainer/composer.js';
 import { createStreamView } from '../explainer/stream.js';
+import { mountSessionDock } from '../explainer/surface.js';
 import { mountKbBrowser } from '../explainer/kb-browser.js';
 import { formatExplainHandoff, mountComputePane } from '../explainer/compute-pane.js';
-import { COMPUTE_EID, formatTokens } from '../explainer/wire.js';
+import { COMPUTE_EID } from '../explainer/wire.js';
 import { resolveStaticAssetUrl } from '../shared/render.js';
 
 const STYLESHEET_HREF = '/static/explainer/explainer.css';
@@ -68,7 +69,6 @@ export function mountExplainerView({
   let tab = 'chat';
   let cfgOpen = false;
   let lastCfgKey = '';
-  let drawerOpen = false;
   let savedSnapshot = null;
   let noticeSeq = 0;
   let noticeTimer = 0;
@@ -168,32 +168,16 @@ export function mountExplainerView({
   jumpBtn.hidden = true;
   flowWrap.append(stream.flow, jumpBtn);
 
-  const dock = kit.el('div', 'ex-status-dock idle');
-  dock.setAttribute('role', 'status');
-  dock.setAttribute('aria-live', 'polite');
-  const dockBar = kit.el('div', 'ex-status-bar');
-  const phase = kit.el('span', 'ex-status-phase', T.ready);
-  const detail = kit.el('span', 'ex-status-detail', '');
-  const elapsed = kit.el('span', 'ex-status-meta', '');
-  const tokens = kit.el('span', 'ex-status-meta', '');
-  const drawerBtn = kit.button(T.details, 'ctl-xs', T.detailsTitle, () => {
-    drawerOpen = !drawerOpen;
-    paintDock(state);
+  const sessionDock = mountSessionDock({
+    kit,
+    layout: 'chat',
+    commands: {
+      interrupt: () => controller.interrupt(),
+      stopTask: (taskId) => controller.stopTask(taskId),
+      dismissWarning: () => controller.dismissContextWarning(),
+    },
   });
-  drawerBtn.hidden = true;
-  const stopBtn = kit.button(T.stop, 'ctl-xs is-alert ex-status-stop', T.stopTurnTitle, () => void controller.interrupt());
-  stopBtn.setAttribute('data-action', 'explainer-stop');
-  stopBtn.hidden = true;
-  dockBar.append(kit.el('span', 'ex-pulse'), phase, detail, elapsed, tokens, drawerBtn, stopBtn);
-  const drawer = kit.el('div', 'ex-status-drawer');
-  dock.append(dockBar, drawer);
-
-  const warnBar = kit.el('div', 'ex-ctx-warn is-alert');
-  warnBar.setAttribute('role', 'alert');
-  warnBar.hidden = true;
-  const warnText = kit.el('div', 'ex-ctx-warn-text', '');
-  const warnClose = kit.button('×', 'ctl-xs', T.dismissWarning, () => controller.dismissContextWarning());
-  warnBar.append(warnText, warnClose);
+  const { dock, warnBar, stopBtn } = sessionDock;
 
   chatPane.append(subbar, flowWrap, dock, warnBar, composer.element);
   const computePane = kit.el('div', 'ex-compute');
@@ -289,8 +273,10 @@ export function mountExplainerView({
     if (tab === 'compute') {
       if (!compute) {
         const timers = typeof win?.setTimeout === 'function' ? win : globalThis;
+        const sharedHub = controller.watchHub ?? null;
         computeController = createExplainerController({
           api: client, eid: COMPUTE_EID, connectOnInit: false, timers, socketFactory, onAuthExpired,
+          ...(sharedHub ? { watchHub: sharedHub } : {}),
           ...(typeof watchFactory === 'function' ? { watchFactory } : typeof win?.EventSource === 'function' ? { watchFactory: (url) => new win.EventSource(url) } : {}),
           isVisible: () => tab === 'compute' && !container?.closest?.('[hidden]'),
           onStateChange: (next) => compute?.render(next),
@@ -311,7 +297,7 @@ export function mountExplainerView({
           },
         });
         computePane.appendChild(compute.element);
-        if (typeof socketFactory === 'function' || typeof watchFactory === 'function' || typeof (win?.EventSource ?? globalThis.EventSource) === 'function') {
+        if (sharedHub || typeof socketFactory === 'function' || typeof watchFactory === 'function' || typeof (win?.EventSource ?? globalThis.EventSource) === 'function') {
           computeController.connectWatch();
         }
         void computeController.refresh({ absorbInitialWatchSync: true });
@@ -400,40 +386,6 @@ export function mountExplainerView({
     cfgSlot.appendChild(box);
   }
 
-  function paintDock(current) {
-    const st = current.runtime || {};
-    const busy = Boolean(st.busy || current.activeJob);
-    const waiting = Boolean(st.waiting_peer);
-    dock.className = `ex-status-dock ${waiting ? 'waiting-peer' : busy ? 'busy' : 'idle'}`;
-    phase.textContent = st.phase_label || (busy ? T.thinking : T.ready);
-    const ver = st.claude_version ? T.claudeVersion(st.claude_version) : '';
-    const model = st.model_alias ? `${st.model_alias} · ${st.effort || ''}` : '';
-    detail.textContent = st.phase_detail || [ver, model].filter(Boolean).join(' · ');
-    elapsed.textContent = busy && st.elapsed_s ? `${st.elapsed_s}s` : '';
-    tokens.textContent = st.context_tokens ? T.contextMeter(formatTokens(st.context_tokens)) : '';
-    tokens.title = st.context_tokens ? T.contextMeterTitle : '';
-    const acts = Array.isArray(st.activities) ? st.activities : [];
-    drawerBtn.hidden = !acts.length;
-    drawerBtn.textContent = drawerOpen ? T.collapseDetails : T.details;
-    stopBtn.hidden = !busy;
-    stopBtn.textContent = waiting ? T.stopWaiting : T.stop;
-    drawer.classList.toggle('open', drawerOpen && acts.length > 0);
-    drawer.replaceChildren();
-    if (!drawerOpen) return;
-    for (const act of acts) {
-      const row = kit.el('div', `ex-act-row ${act.status || 'running'}`);
-      const glyph = act.status === 'done' ? '✓' : act.status === 'error' ? '✗' : act.status === 'waiting' ? '…' : '✻';
-      row.append(kit.el('span', 'st', glyph), kit.el('span', 'txt', `${act.label || ''}${act.detail ? ` · ${act.detail}` : ''}`),
-        kit.el('span', 'tm', act.elapsed_s ? `${act.elapsed_s}s` : ''));
-      if (act.kind === 'subagent' && act.task_id && act.status === 'running') {
-        const stopSub = kit.button(T.stopSubagent, 'ctl-xs', T.stopSubagentTitle, () => void controller.stopTask(act.task_id));
-        stopSub.setAttribute('data-action', 'stop-subagent');
-        row.appendChild(stopSub);
-      }
-      drawer.appendChild(row);
-    }
-  }
-
   function paintNotice(current) {
     const n = current.notice;
     if (!n || n.seq === noticeSeq) return;
@@ -504,9 +456,7 @@ export function mountExplainerView({
     state = next;
     const change = next.change ?? { kind: 'state' };
     composer.render(next);
-    paintDock(next);
-    warnText.textContent = next.contextWarning || '';
-    warnBar.hidden = !next.contextWarning;
+    sessionDock.render(next);
     if (cfgOpen && change.kind === 'config') paintConfig();
     paintNotice(next);
     if (change.kind === 'handoff') {
@@ -661,6 +611,7 @@ export function mountExplainerView({
     if (mathFrame !== null) win?.cancelAnimationFrame?.(mathFrame);
     detachScroller?.();
     if (noticeTimer) (win ?? globalThis).clearTimeout(noticeTimer);
+    cancelConfirm(root);
     kb?.dispose();
     compute?.dispose();
     computeController?.close();
@@ -690,18 +641,17 @@ export function mountExplainerView({
   };
 }
 
-// One-call integration entry: controller + scroller + view. activate() connects the legacy watch
-// stream and loads config, the first stream page and the job list.
+// Mount the panel; the shell reports visibility and the view owns its lifecycle.
 export function mountExplainer({
   container, api, watchFactory, socketFactory, onAuthExpired, markdownDom = null,
   document: doc = container?.ownerDocument ?? globalThis.document ?? null,
   window: win = doc?.defaultView ?? globalThis.window ?? null,
   onRequestVisible = null,
 } = {}) {
-  let view = null;
+  let view = null, shown = false, activation = null;
   const controller = createExplainerController({
     api,
-    ...(typeof watchFactory === 'function' ? { watchFactory } : {}),
+    ...(typeof watchFactory === 'function' ? { watchFactory } : typeof win?.EventSource === 'function' ? { watchFactory: (url) => new win.EventSource(url) } : {}),
     socketFactory,
     onAuthExpired,
     connectOnInit: false,
@@ -713,21 +663,35 @@ export function mountExplainer({
     requestFrame: typeof win?.requestAnimationFrame === 'function' ? (fn) => win.requestAnimationFrame(fn) : undefined,
   });
   view = mountExplainerView({ container, controller, scroller, markdownDom, api, document: doc, window: win, onRequestVisible, watchFactory, socketFactory, onAuthExpired });
-  let activated = false;
+  function setVisible(visible, { suspend = false } = {}) {
+    if (view.disposed) return;
+    if (!visible) {
+      if (shown) view.beforeHide();
+      shown = false;
+      if (suspend) {
+        view.computeController?.suspend();
+        controller.suspend();
+      }
+      return;
+    }
+    if (shown) return activation;
+    shown = true;
+    controller.resume();
+    view.computeController?.resume();
+    if (!activation) {
+      controller.connectWatch();
+      activation = controller.refresh({ absorbInitialWatchSync: true });
+    } else {
+      view.afterShow();
+    }
+    return activation;
+  }
   return {
     view,
     controller,
     scroller,
-    activate() {
-      controller.resume();
-      controller.connectWatch();
-      if (activated) return Promise.resolve({ ok: true, reason: 'already_active' });
-      activated = true;
-      return controller.refresh({ absorbInitialWatchSync: true });
-    },
+    setVisible,
     sendContext: (ctx, opts) => view.sendContext(ctx, opts),
-    beforeHide: () => view.beforeHide(),
-    afterShow: () => view.afterShow(),
     dispose() {
       view.dispose();
       controller.close();

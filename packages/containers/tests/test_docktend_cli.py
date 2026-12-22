@@ -6,6 +6,8 @@ import io
 import json
 from pathlib import Path
 
+import pytest
+
 from mpcontainers.cli import load_config_view, main
 from mpcontainers.commands import COMMANDS
 from mpcontainers.lifecycle import Ports
@@ -41,25 +43,43 @@ def _run_cli(tmp_path: Path, argv: list[str], fake: FakeDocker | None = None, **
     return code, out.getvalue(), err.getvalue()
 
 
-def test_wrapper_manifest_schema_v1_contract(tmp_path):
-    code, out, err = _run_cli(tmp_path, ["--wrapper-manifest"])
-    assert code == 0 and not err
-    manifest = json.loads(out)
-    assert manifest == wrapper_manifest()
-    assert manifest["schema_version"] == 1
-    assert manifest["name"] == "mactrl-docker"
-    assert manifest["cli"]["binary"] == "mactrl-docker"
-    assert manifest["phases"][0]["name"] == "docker"
-    assert manifest["phases"][0]["argv"] == ["mactrl-docker", "--config", "{docker_config}", "upgrade"]
-    assert "docker" in manifest["commands"]
-    assert manifest["commands"]["docker"]["completion_argv"] == [
-        "mactrl-docker", "--config", "{docker_config}", "completions"
-    ]
-    assert manifest["inventory"][0]["name"] == "docker"
-    assert manifest["inventory"][0]["argv"][0] == "mactrl-docker"
+@pytest.mark.parametrize("placeholder", ["{docker_config}", "/fixtures/{home}/stacks.yaml"])
+def test_wrapper_manifest_schema_v1_contract(tmp_path, placeholder):
+    argv = ["mactrl-docker", "--config", placeholder]
+    command = {
+        "argv": argv,
+        "when_installed": "mactrl-docker",
+        "completion_argv": [*argv, "completions"],
+        "description": "Container runtime and Compose stack management (completions: subcommands, stacks).",
+    }
+    expected = {
+        "schema_version": 1,
+        "name": "mactrl-docker",
+        "package": "mpcontainers",
+        "description": "Opt-in container stack reconciliation, build-input fingerprinting, and OrbStack lifecycle CLI.",
+        "cli": {"binary": "mactrl-docker", "module": "mpcontainers.cli", "commands": [{"name": "docker", **command}]},
+        "phases": [{
+            "name": "docker", "kind": "step", "title": "Container runtime and stacks",
+            "argv": [*argv, "upgrade"], "when_installed": "mactrl-docker",
+            "after": ["sourceforge-apps", "okular-launcher", "model-context"], "before": ["pake", "services"],
+            "dry_run_args": ["--dry-run"], "json_args": ["--json"], "optional": True,
+        }],
+        "commands": {"docker": {**command, "subcommand_completion_argv": {
+            sub: [*argv, "completions", "stacks"]
+            for sub in ("build", "pull", "up", "down", "logs", "unlock", "sync", "upgrade")
+        }}},
+        "inventory": [{"name": "docker", "argv": [*argv, "inventory", "--json"], "when_installed": "mactrl-docker"}],
+        "requires": {"brew_casks": ["orbstack"], "python": ["mactrl-docker>=0.1.0"]},
+        "claude_fragment": None,
+    }
+    assert wrapper_manifest(placeholder) == expected
+    if placeholder == "{docker_config}":
+        code, out, err = _run_cli(tmp_path, ["--wrapper-manifest"])
+        assert code == 0 and not err
+        assert json.loads(out) == expected
 
 
-def test_load_config_view_accepts_standalone_and_profile_formats(tmp_path):
+def test_load_config_view_accepts_standalone_and_profile_formats(tmp_path, monkeypatch):
     standalone = _write_stacks_yaml(tmp_path)
     view = load_config_view(standalone)
     assert "containers" in view.enabled_modules
@@ -73,8 +93,39 @@ def test_load_config_view_accepts_standalone_and_profile_formats(tmp_path):
         "enabled_modules": ["containers"],
         "containers": {"project_prefix": "mp-", "stacks": {}},
     }))
-    pview = load_config_view(profile_style)
+    from mpcontainers.cli import SnapshotLoader
+
+    loads = []
+    load = SnapshotLoader.load
+
+    def record_load(loader):
+        loads.append(loader)
+        return load(loader)
+
+    monkeypatch.setattr(SnapshotLoader, "load", record_load)
+    pview = load_config_view(profile_style, environ={})
+    assert len(loads) == 1
     assert pview.containers is not None and pview.containers.project_prefix == "mp-"
+    assert pview.config_dir == str(tmp_path.resolve())
+
+
+@pytest.mark.parametrize("key, value", [
+    ("data_root", "~/old-data"),
+    ("moves", [{"from": "old", "to": "new"}]),
+])
+@pytest.mark.parametrize("nested", [False, True], ids=["standalone", "profile"])
+def test_cli_rejects_retired_legacy_migration_fields(tmp_path, key, value, nested):
+    cfg = _write_stacks_yaml(tmp_path, legacy={key: value})
+    if nested:
+        doc = json.loads(cfg.read_text())
+        settings = {name: doc.pop(name) for name in ("state_dir", "cache_dir")}
+        cfg.write_text(json.dumps({**settings, "enabled_modules": ["containers"], "containers": doc}))
+    fake = FakeDocker(lambda argv: pytest.fail(f"Unexpected command: {argv}"))
+    code, out, err = _run_cli(tmp_path, ["--config", str(cfg), "sync"], fake)
+    assert code == 2 and not out
+    field = f"containers.legacy.{key}:" if nested else f"legacy.{key}\n"
+    assert field in err and "extra_forbidden" in err
+    assert fake.calls == [] and not (tmp_path / "state").exists()
 
 
 def test_standalone_cli_sync_vs_upgrade_inventory_completions_and_subcommands(tmp_path, monkeypatch):
@@ -242,7 +293,7 @@ def test_template_expansion_in_standalone_stacks_config(tmp_path):
         "cache_dir": "{home}/cache",
         "data_root": "{state_dir}/docker-data",
         "compose_dir": str(compose_dir),
-        "legacy": {"data_root": "{home}/legacy-docker"},
+        "legacy": {"project_prefix": "old_", "update_processes": ["{local_bin}/old-update"]},
         "env": {"GLOBAL_CACHE": "{cache_dir}/shared"},
         "stacks": {
             "search-rag": {
@@ -270,7 +321,8 @@ def test_template_expansion_in_standalone_stacks_config(tmp_path):
     view = load_config_view(cfg)
     resolved = resolve_profile(view, home=home, environ={}, readlink=lambda p: "/x")
     assert resolved.data_root == home / "state" / "docker-data"
-    assert resolved.legacy_root == home / "legacy-docker"
+    assert resolved.settings.legacy.project_prefix == "old_"
+    assert resolved.settings.legacy.update_processes == [str(home / ".local" / "bin" / "old-update")]
     assert resolved.settings.env["GLOBAL_CACHE"] == str(home / "cache" / "shared")
     rag = resolved.stack("search-rag")
     assert rag.compose_file == custom_compose.resolve()

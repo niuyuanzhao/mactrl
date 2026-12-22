@@ -106,9 +106,8 @@ export function createModelsPage(kit) {
   };
   let shown = false;
   let disposed = false;
-  let modelsCtl = null;
+  const OBS_KEY = 'models:load';
   let countdownTimer = null;
-  let routePoll = null;
   let countdowns = [];
   let rowRefs = [];
   let cols = null;
@@ -116,6 +115,27 @@ export function createModelsPage(kit) {
   const isShown = () => shown && !disposed;
   const editor = createRouteEditor(kit, st, () => paint());
   const cards = createModelCards(kit, st, { repaint: () => paint(), load: () => load(), isShown });
+
+  // Follow a save briefly until UCP reports the saved text (at most ~15 s, no standing poll).
+  const routeFollow = kit.createFollow({
+    firstMs: ROUTE_FOLLOW_FIRST_MS, intervalMs: ROUTE_FOLLOW_EVERY_MS, max: ROUTE_FOLLOW_MAX,
+    active: () => isShown() && Boolean(st.routeSaved) && !st.routeSaved.live,
+    read: ({ signal }) => api.getJson('/api/ucp/catalog', { signal, timeoutMs: CATALOG_TIMEOUT_MS }),
+    onSample(res) {
+      const saved = st.routeSaved;
+      if (!saved || saved.live) return true;
+      if (res.ok && sameSavedRoute((res.data?.raw_routes || {})[saved.route], saved.models)) {
+        saved.live = true;
+        void load();
+        return true;
+      }
+      return false;
+    },
+    onGiveUp() {
+      if (st.routeSaved) st.routeSaved.gaveUp = true;
+      if (!disposed) paint();
+    },
+  });
 
   // One state renderer for first paint and countdown expiry so both paths look identical. A UCP
   // cooldown is the status itself (the yellow capsule with its countdown), never a second mark.
@@ -322,8 +342,12 @@ export function createModelsPage(kit) {
       return sec;
     }
     const ul = el('ul');
-    if (isEditing) st.draft.forEach((cand, i) => ul.appendChild(editor.editRow(cand, i)));
-    else models.forEach((m) => ul.appendChild(row(m, g.route, cpaSet, enabledCount)));
+    if (isEditing) {
+      st.draft.forEach((cand, i) => ul.appendChild(editor.editRow(cand, i)));
+      editor.bindList(ul);
+    } else {
+      models.forEach((m) => ul.appendChild(row(m, g.route, cpaSet, enabledCount)));
+    }
     sec.appendChild(ul);
     if (isEditing) editor.addPicker(sec);
     return sec;
@@ -371,7 +395,7 @@ export function createModelsPage(kit) {
 
   // CPA override data arrived after the routes paint: patch badges and the card in place.
   function patchCpaInPlace() {
-    if (st.editing) return;
+    if (st.editing || st.cpaOpen) return;
     if (!cols || cols.parentNode !== root) {
       paint();
       return;
@@ -400,38 +424,37 @@ export function createModelsPage(kit) {
 
   async function load() {
     if (disposed) return;
-    modelsCtl?.abort();
-    const ctl = new AbortController();
-    modelsCtl = ctl;
-    // CPA overrides are independent of UCP: fetched in parallel; a failure only hides that card.
-    const cpaP = api.getJson('/api/cpa/overrides', { signal: ctl.signal })
-      .then((r) => (r.ok && r.data && typeof r.data === 'object' ? r.data : null), () => null);
-    const res = await api.getJson('/api/ucp/routes', { signal: ctl.signal });
-    if (ctl.signal.aborted || modelsCtl !== ctl) return;
-    if (kit.isAuth(res)) return;
-    if (!res.ok) {
-      const why = res.kind === 'network' ? '' : kit.replyText(res);
-      fail(why ? S.unreachableWith(why) : S.unreachable);
-      return;
-    }
-    const d = res.data;
-    if (!d || typeof d !== 'object') {
-      fail(S.notJson);
-      return;
-    }
-    st.groups = Array.isArray(d.routes) ? d.routes : [];
-    st.channelBreakers = d.channel_breakers && typeof d.channel_breakers === 'object' ? d.channel_breakers : {};
-    st.cpaAvailable = d.cpa_available;
-    st.routesObservedMs = Date.now();
-    st.ctxFiles = d.context_files || null;
-    // Routes paint first; the CPA card is patched in when it arrives (no second full reflow).
-    paint();
-    const got = await cpaP;
-    if (ctl.signal.aborted || modelsCtl !== ctl) return;
-    if (JSON.stringify(got) !== JSON.stringify(st.cpa)) {
-      st.cpa = got;
-      patchCpaInPlace();
-    }
+    await kit.observe(OBS_KEY, async ({ signal, current }) => {
+      // CPA overrides are independent of UCP: fetched in parallel; a failure only hides that card.
+      const cpaP = api.getJson('/api/cpa/overrides', { signal })
+        .then((r) => (r.ok && r.data && typeof r.data === 'object' ? r.data : null), () => null);
+      const res = await api.getJson('/api/ucp/routes', { signal });
+      if (!current() || kit.isAuth(res)) return null;
+      if (!res.ok) {
+        const why = res.kind === 'network' ? '' : kit.replyText(res);
+        fail(why ? S.unreachableWith(why) : S.unreachable);
+        return null;
+      }
+      const d = res.data;
+      if (!d || typeof d !== 'object') {
+        fail(S.notJson);
+        return null;
+      }
+      st.groups = Array.isArray(d.routes) ? d.routes : [];
+      st.channelBreakers = d.channel_breakers && typeof d.channel_breakers === 'object' ? d.channel_breakers : {};
+      st.cpaAvailable = d.cpa_available;
+      st.routesObservedMs = Date.now();
+      st.ctxFiles = d.context_files || null;
+      // Preserve an active route/CPA editor draft during background refreshes.
+      if (!st.editing) paint();
+      const got = await cpaP;
+      if (!current()) return null;
+      if (JSON.stringify(got) !== JSON.stringify(st.cpa)) {
+        st.cpa = got;
+        patchCpaInPlace();
+      }
+      return true;
+    });
   }
 
   // The catalog is fetched only when editing starts; viewing cooldowns never asks CPA for it.
@@ -483,39 +506,6 @@ export function createModelsPage(kit) {
     paint();
   }
 
-  function stopRouteFollow() {
-    kit.cancel(routePoll);
-    routePoll = null;
-  }
-
-  // Follow a save briefly until UCP reports the saved text (at most ~15 s, no standing poll).
-  function routeFollow() {
-    stopRouteFollow();
-    let n = 0;
-    const step = async () => {
-      routePoll = null;
-      const saved = st.routeSaved;
-      if (!saved || saved.live) return;
-      if (++n > ROUTE_FOLLOW_MAX || !isShown()) {
-        saved.gaveUp = true;
-        if (!disposed) paint();
-        return;
-      }
-      const res = await api.getJson('/api/ucp/catalog', { timeoutMs: CATALOG_TIMEOUT_MS });
-      if (disposed) return;
-      if (res.ok && st.routeSaved === saved) {
-        const raw = (res.data?.raw_routes || {})[saved.route];
-        if (sameSavedRoute(raw, saved.models)) {
-          saved.live = true;
-          await load();
-          return;
-        }
-      }
-      routePoll = kit.later(step, ROUTE_FOLLOW_EVERY_MS);
-    };
-    routePoll = kit.later(step, ROUTE_FOLLOW_FIRST_MS);
-  }
-
   async function saveRoute(route, btn) {
     // Effort tables leave as single-line flow mappings; the draft keeps objects for cell edits.
     const models = st.draft.map((c) => ({ ...c, efforts: formatEffortTable(c.efforts) }));
@@ -525,82 +515,56 @@ export function createModelsPage(kit) {
     resetEdit();
     btn.textContent = S.saved;
     st.routeSaved = { route, models, live: false };
-    routeFollow();
+    routeFollow.start();
     kit.later(() => { void load(); }, RELOAD_AFTER_SAVE_MS);
   }
 
-  async function postCooldown(body, btn, onResult) {
-    const old = btn.textContent;
-    btn.disabled = true;
-    btn.textContent = S.clearing;
-    try {
-      const res = await api.postJson('/api/ucp/clear', body);
-      if (kit.isAuth(res)) {
-        btn.textContent = old;
-        return;
-      }
-      const d = res.data && typeof res.data === 'object' ? res.data : {};
-      if (!res.ok || !d.ok) {
+  function postCooldown(body, btn, onResult) {
+    return kit.postAction('/api/ucp/clear', body, btn, {
+      busy: S.clearing,
+      interpret(res) {
+        const d = res.data && typeof res.data === 'object' ? res.data : {};
+        if (res.ok && d.ok) return { ok: true, data: d };
         const why = res.kind === 'network' ? '' : kit.replyText(res);
-        btn.textContent = Array.isArray(d.unknown) ? S.candidatesChanged : (why ? S.failedWith(why).slice(0, 40) : S.failed);
-        btn.title = why;
-        return;
-      }
-      onResult?.(d);
-      btn.textContent = old;
-      if (isShown()) await load();
-    } finally {
-      btn.disabled = false;
-    }
+        return { ok: false, why, persistLabel: true, label: Array.isArray(d.unknown) ? S.candidatesChanged : (why ? S.failedWith(why).slice(0, 40) : S.failed) };
+      },
+      async after(d, _res, { btn: target, old }) { onResult?.(d); target.textContent = old; if (isShown()) await load(); },
+    });
   }
 
-  function clear(scope, name, btn) {
-    return postCooldown(name ? { scope, name } : { scope }, btn);
-  }
+  const clear = (scope, name, btn) => postCooldown(name ? { scope, name } : { scope }, btn);
 
-  // Skip or resume one candidate in one route; the reply says whether UCP has loaded it yet.
   async function toggleEnabled(route, model, wasOff, btn, enabledCount) {
-    if (!wasOff && enabledCount <= 1 && !await kit.askInline(btn, S.lastEnabledAsk)) return;
-    const data = await kit.postAction('/api/ucp/routes/enabled', { route, model, enabled: wasOff }, btn,
-      { busy: S.toggling });
+    const data = await kit.postAction('/api/ucp/routes/enabled', { route, model, enabled: wasOff }, btn, {
+      confirm: !wasOff && enabledCount <= 1 ? S.lastEnabledAsk : null, busy: S.toggling,
+    });
     if (!data || disposed) return;
     st.routeNotice = data.live === true ? null : { route, text: S.toggleNotLive(route) };
     if (isShown()) await load();
   }
 
-  // Exactly the candidates on the card, in one batch: not the route scope that spreads to fallbacks.
-  function clearMany(names, route, btn) {
+  const clearMany = (names, route, btn) => {
     const unique = [...new Set(names)];
     return postCooldown({ scope: 'models', names: unique }, btn, (result) => {
-      const cleared = new Set(result.cleared);
-      const missing = unique.filter((n) => !cleared.has(n));
+      const cleared = new Set(result.cleared), missing = unique.filter((n) => !cleared.has(n));
       st.routeNotice = missing.length ? { route, text: S.notCleared(missing.length, missing.join(', ')) } : null;
     });
-  }
+  };
 
-  async function restart(btn) {
-    if (!await kit.askInline(btn, S.restartAsk)) return;
-    const old = btn.textContent;
-    btn.disabled = true;
-    btn.textContent = S.restarting;
-    const res = await api.postJson('/api/svc/restart', { svc: 'ucp' }, { timeoutMs: RESTART_TIMEOUT_MS });
-    if (disposed) return;
-    if (kit.isAuth(res)) {
-      btn.disabled = false;
-      btn.textContent = old;
-      return;
-    }
-    const why = res.ok ? '' : kit.replyText(res);
-    btn.textContent = res.ok ? S.restarted : (why ? S.failedWith(why).slice(0, 40) : S.failed);
-    btn.title = res.ok ? String(res.data?.detail || '') : why;
-    btn.disabled = false;
-    kit.later(() => {
-      btn.textContent = old;
-      void load();
-    }, RESTART_SETTLE_MS);
-  }
+  const restart = (btn) => kit.postAction('/api/svc/restart', { svc: 'ucp' }, btn, {
+    confirm: S.restartAsk, busy: S.restarting, timeoutMs: RESTART_TIMEOUT_MS,
+    interpret(res, target, old) {
+      const why = res.ok ? '' : kit.replyText(res);
+      target.textContent = res.ok ? S.restarted : (why ? S.failedWith(why).slice(0, 40) : S.failed);
+      target.title = res.ok ? String(res.data?.detail || '') : why;
+      target.disabled = false;
+      kit.later(() => { target.textContent = old; void load(); }, RESTART_SETTLE_MS);
+      return { handled: true, value: res.ok ? (res.data || {}) : null };
+    },
+  });
 
   function resetEdit() {
+    editor.dispose();
     st.editing = null;
     st.draft = null;
     st.effRoute = null;
@@ -611,9 +575,8 @@ export function createModelsPage(kit) {
     if (countdownTimer !== null) kit.cancelEvery(countdownTimer);
     countdownTimer = null;
     cards.stopFollow();
-    stopRouteFollow();
-    modelsCtl?.abort();
-    modelsCtl = null;
+    routeFollow.stop();
+    kit.cancelObservation(OBS_KEY);
   }
 
   return {
@@ -641,6 +604,9 @@ export function createModelsPage(kit) {
     dispose() {
       shown = false;
       stop();
+      routeFollow.dispose();
+      cards.dispose?.();
+      editor.dispose();
       disposed = true;
       root.remove?.();
     },

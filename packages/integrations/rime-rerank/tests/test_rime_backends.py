@@ -23,8 +23,7 @@ from rime_rerank.rime_backends import (
     load_catalog,
     probe_ax,
     resolve_context,
-    strip_preedit_prefix,
-    strip_preedit_suffix,
+    _strip_preedit_edge,
 )
 from rime_rerank.rime_native import (
     ax_probe_build_argv,
@@ -123,11 +122,11 @@ def test_clean_context_folds_only_long_non_cjk_runs():
 
 
 def test_preedit_strip_handles_spaced_previews():
-    assert strip_preedit_suffix("我用的shurufa", ["shurufa"]) == "我用的"
-    assert strip_preedit_suffix("我用的 ce shi", ["ceshi"]) == "我用的"
-    assert strip_preedit_suffix("keep", []) == "keep"
-    assert strip_preedit_prefix("ce shi 后面", ["ceshi", "c"]) == "后面"
-    assert strip_preedit_prefix("输入法后文", ["输入法"]) == "后文"
+    assert _strip_preedit_edge("我用的shurufa", ["shurufa"], from_end=True) == "我用的"
+    assert _strip_preedit_edge("我用的 ce shi", ["ceshi"], from_end=True) == "我用的"
+    assert _strip_preedit_edge("keep", [], from_end=True) == "keep"
+    assert _strip_preedit_edge("ce shi 后面", ["ceshi", "c"], from_end=False) == "后面"
+    assert _strip_preedit_edge("输入法后文", ["输入法"], from_end=False) == "后文"
 
 
 def _probe(tmp_path: Path, payload: dict | str, code: int = 0) -> str:

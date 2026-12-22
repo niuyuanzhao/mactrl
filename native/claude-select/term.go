@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -100,7 +101,6 @@ type winsize struct {
 type Terminal struct {
 	inFd      int
 	outFd     int
-	inFile    *os.File
 	outFile   *os.File
 	origState syscall.Termios
 
@@ -199,7 +199,6 @@ func OpenTerminal() (*Terminal, error) {
 	t := &Terminal{
 		inFd:      inFd,
 		outFd:     outFd,
-		inFile:    os.Stdin,
 		outFile:   os.Stdout,
 		origState: orig,
 		events:    make(chan TermEvent, 256),
@@ -233,11 +232,6 @@ func (t *Terminal) Size() (int, int) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.width, t.height
-}
-
-// Events returns the event stream channel.
-func (t *Terminal) Events() <-chan TermEvent {
-	return t.events
 }
 
 // ForceFullRepaint clears the cached previous frame so the next Flush repaints every row.
@@ -643,6 +637,10 @@ func parseEscapeSeq(seq []byte, escExpired bool) (ev TermEvent, adv int, emit bo
 	}
 }
 
+var directionalEscapeKeys = map[byte]KeyCode{
+	'A': KeyUp, 'B': KeyDown, 'C': KeyRight, 'D': KeyLeft, 'H': KeyHome, 'F': KeyEnd,
+}
+
 func parseSS3Seq(seq []byte, escExpired bool) (TermEvent, int, bool, bool) {
 	if len(seq) < 3 {
 		if !escExpired {
@@ -650,21 +648,8 @@ func parseSS3Seq(seq []byte, escExpired bool) (TermEvent, int, bool, bool) {
 		}
 		return TermEvent{}, len(seq), false, false
 	}
-	var key KeyCode
-	switch seq[2] {
-	case 'A':
-		key = KeyUp
-	case 'B':
-		key = KeyDown
-	case 'C':
-		key = KeyRight
-	case 'D':
-		key = KeyLeft
-	case 'H':
-		key = KeyHome
-	case 'F':
-		key = KeyEnd
-	default:
+	key, ok := directionalEscapeKeys[seq[2]]
+	if !ok {
 		return TermEvent{}, 3, false, false
 	}
 	return TermEvent{Kind: EvKey, Key: key}, 3, true, false
@@ -754,23 +739,15 @@ func parseCSISeq(seq []byte, escExpired bool) (TermEvent, int, bool, bool) {
 	}
 
 	// Decode modifier if CSI has 1;modX or code;mod~ form.
-	mod := parseCSIModifier(params)
+	_, modifier, _ := strings.Cut(params, ";")
+	mod := parseCSIFirstInt(modifier)
 	shift := mod > 0 && ((mod-1)&1) != 0
 	ctrl := mod > 0 && ((mod-1)&4) != 0
 
+	if key, ok := directionalEscapeKeys[final]; ok {
+		return TermEvent{Kind: EvKey, Key: key, Shift: shift, Ctrl: ctrl}, adv, true, false
+	}
 	switch final {
-	case 'A':
-		return TermEvent{Kind: EvKey, Key: KeyUp, Shift: shift, Ctrl: ctrl}, adv, true, false
-	case 'B':
-		return TermEvent{Kind: EvKey, Key: KeyDown, Shift: shift, Ctrl: ctrl}, adv, true, false
-	case 'C':
-		return TermEvent{Kind: EvKey, Key: KeyRight, Shift: shift, Ctrl: ctrl}, adv, true, false
-	case 'D':
-		return TermEvent{Kind: EvKey, Key: KeyLeft, Shift: shift, Ctrl: ctrl}, adv, true, false
-	case 'H':
-		return TermEvent{Kind: EvKey, Key: KeyHome, Shift: shift, Ctrl: ctrl}, adv, true, false
-	case 'F':
-		return TermEvent{Kind: EvKey, Key: KeyEnd, Shift: shift, Ctrl: ctrl}, adv, true, false
 	case 'Z':
 		return TermEvent{Kind: EvKey, Key: KeyShiftTab, Shift: true}, adv, true, false
 	case '~':
@@ -805,29 +782,6 @@ func parseCSIFirstInt(params string) int {
 		return 0
 	}
 	v, _ := strconv.Atoi(params[:end])
-	return v
-}
-
-func parseCSIModifier(params string) int {
-	semi := -1
-	for i := 0; i < len(params); i++ {
-		if params[i] == ';' {
-			semi = i
-			break
-		}
-	}
-	if semi < 0 || semi+1 >= len(params) {
-		return 0
-	}
-	rest := params[semi+1:]
-	end := 0
-	for end < len(rest) && rest[end] >= '0' && rest[end] <= '9' {
-		end++
-	}
-	if end == 0 {
-		return 0
-	}
-	v, _ := strconv.Atoi(rest[:end])
 	return v
 }
 

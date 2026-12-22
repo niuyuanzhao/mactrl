@@ -374,6 +374,26 @@ test('a late preview candidate cannot attach after a newer commit', async () => 
   assert.deepEqual(disposed, [oldArtifact]);
 });
 
+test('preview preflight supersedes staging before its open response; cancel fences the pending POST', async () => {
+  const oldLoad = Promise.withResolvers(), newOpen = Promise.withResolvers();
+  const commits = [], disposed = [];
+  const controller = createPreviewReloadController({ onCommit: (a) => commits.push(a.version), onDispose: (a) => disposed.push(a.version) });
+  const request = (version, opts = {}) => controller.openOrReload({ version, metadata: version,
+    prepare: ({ generation }) => ({ version, metadata: version, generation }), ...opts });
+  const a = await request('a');
+  const b = request('b', { prepare: async ({ generation }) => ({ version: 'b', metadata: 'b', generation, ...await oldLoad.promise }) });
+  const c = request('c', { beforePrepare: () => newOpen.promise, prepare: () => assert.fail('c must not stage after cancellation') });
+  oldLoad.resolve();
+  assert.equal((await b).status, 'superseded');
+  assert.equal(controller.active, a.value, 'b must not commit while c waits for the open POST');
+  assert.deepEqual(disposed, ['b']);
+  controller.cancel();
+  newOpen.resolve();
+  assert.equal((await c).status, 'aborted');
+  assert.equal(controller.active, a.value);
+  assert.deepEqual(commits, ['a']);
+});
+
 test('a superseded prepare cannot dispose a newer incumbent it returns late', async () => {
   const late = Promise.withResolvers();
   const disposed = [];

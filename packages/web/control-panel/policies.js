@@ -1,5 +1,6 @@
 // Policies page: read hot-reloaded runtime policy files and submit partial patches using the
 // server's in-place writer. "Loaded" badges compare the disk sha with the live sha.
+import { validateField } from '../shared/settings.js';
 import { breakerPresentation } from './breakers.js';
 import { formatCompactTokens } from './panel.js';
 
@@ -128,71 +129,58 @@ export const POLICY_STRINGS = Object.freeze({
   diskNotLoaded: 'UCP 尚未加载磁盘版本，请刷新查看',
 });
 
+/** Create the runtime policies page over the shared control-panel kit. */
 export function createPoliciesPage(kit) {
   const { el, button, api } = kit;
   const P = POLICY_STRINGS;
   const root = el('div', 'cp-pane cp-policy');
-  const pol = {
-    loading: false, error: null, sub: null, agy: null, dec: null, rag: null, comp: null,
-    subSaved: '', agySaved: '', decSaved: '', ragSaved: '', compSaved: '',
-  };
-  let ctl = null;
-  let shown = false;
-  let disposed = false;
+  const OBS_KEY = 'policies:load';
+  let shown = false, disposed = false, frame = null;
+  const cardSpecs = [
+    { key: 'sub', path: '/api/ucp/subagent-policy', title: P.subTitle,
+      fields: { render: subagentFields, className: 'subagent-policy-card', readError: P.subReadError },
+      evidence: { source: ['live_status', 'file'], strict: true, render: subagentEvidence, trackSave: true } },
+    { key: 'agy', path: AGY_POLICY_PATH, title: P.agyTitle,
+      fields: { render: agySafetyFields, className: 'agy-safety-policy-card', readError: P.agyReadError },
+      evidence: { source: ['live', 'file'], strict: true, render: agyTelemetry, trackSave: true, liveWhileDirty: true } },
+    { key: 'dec', path: '/api/ucp/decision-policy', title: P.decTitle,
+      fields: { render: decisionFields, readError: P.decReadError }, evidence: { source: ['live_status', 'file'] } },
+    { key: 'rag', path: '/api/searxng-rag/policy', title: P.ragTitle,
+      fields: { render: ragFields, readError: P.ragReadError },
+      evidence: { source: ['live_status', 'policy_status'], strict: true, who: P.bridge } },
+    { key: 'comp', path: '/api/ucp/compaction', title: P.compTitle,
+      fields: { render: compactionFields, className: 'comp-card', readError: P.compReadError, value: 'config' },
+      evidence: { render: compactionEvidence, trackSave: true } },
+  ];
   const line = (cls, text) => el('div', cls, text);
   const num = (n) => Number(n).toLocaleString(LOCALE);
   const numText = (v) => Number.isFinite(v) ? String(v) : '';
 
-  function stop() {
-    ctl?.abort();
-    ctl = null;
-  }
-
   async function load() {
     if (disposed) return;
-    stop();
-    const mine = new AbortController();
-    ctl = mine;
-    pol.loading = true;
-    pol.error = null;
-    paint();
-    const fetchOne = async (url) => {
-      const res = await api.getJson(url, { cache: 'no-store', signal: mine.signal });
-      if (mine.signal.aborted || ctl !== mine) return { aborted: true };
-      if (kit.isAuth(res)) return { guarded: true };
-      if (res.kind === 'network') return { data: { error: P.requestFailed(res.error || '') } };
-      const d = res.data && typeof res.data === 'object' ? res.data : {};
-      return { data: res.ok ? d : { error: d.detail || d.error || P.loadFailed } };
-    };
-    const results = await Promise.all([
-      fetchOne('/api/ucp/subagent-policy'),
-      fetchOne(AGY_POLICY_PATH),
-      fetchOne('/api/ucp/decision-policy'),
-      fetchOne('/api/searxng-rag/policy'),
-      fetchOne('/api/ucp/compaction'),
-    ]);
-    if (mine.signal.aborted || ctl !== mine) return;
-    ctl = null;
-    pol.loading = false;
-    if (!results.some((r) => r.guarded || r.aborted)) {
-      [pol.sub, pol.agy, pol.dec, pol.rag, pol.comp] = results.map((r) => r.data);
+    if (!frame && !cardSpecs.some(({ data }) => data)) {
+      root.replaceChildren(el('div', 'svc-hd', P.head), el('div', 'empty', P.loading));
     }
-    paint();
+    await kit.observe(OBS_KEY, ({ signal, current }) => Promise.all(cardSpecs.map(async ({ path }) => {
+      const res = await api.getJson(path, { cache: 'no-store', signal });
+      if (!current() || kit.isAuth(res)) return null;
+      if (res.kind === 'network') return { error: P.requestFailed(res.error || '') };
+      const data = res.data && typeof res.data === 'object' ? res.data : {};
+      return res.ok ? data : { error: data.detail || data.error || P.loadFailed };
+    })), (results) => {
+      if (results.every(Boolean)) cardSpecs.forEach((spec, i) => { spec.data = results[i]; });
+      paint();
+    });
   }
 
-  // A failure keeps the button (and the visible draft) and shows the server's reason; no retry.
-  async function savePatch(path, patch, btn, savedKey) {
-    const data = await kit.postAction(path, patch, btn, { busy: P.writing, sliceAt: 36, failMs: 3500, holdDisabled: true });
+  // Failed writes leave the draft intact. Compaction controls write immediately without draft UI.
+  async function savePatch(spec, patch, btn) {
+    const data = await kit.postAction(spec.path, patch, btn,
+      spec.key === 'comp' ? undefined : { busy: P.writing, sliceAt: 36, failMs: 3500, holdDisabled: true });
     if (!data || disposed) return;
-    pol[savedKey] = data.sha256 || '';
-    await load();
-  }
-
-  async function saveComp(patch, btn) {
-    const data = await kit.postAction('/api/ucp/compaction', patch, btn);
-    if (!data || disposed) return;
-    pol.compSaved = data.sha256 || '';
-    if (shown) await load();
+    if (spec.evidence.trackSave) spec.saved = data.sha256 || '';
+    spec.isDirty = null;
+    if (shown || spec.key !== 'comp') await load();
   }
 
   async function releaseBreaker(channel, btn) {
@@ -207,20 +195,14 @@ export function createPoliciesPage(kit) {
     if (shown) await load();
   }
 
-  function shaBadge(sha, liveSha, matched, who) {
-    const badge = el('span', 'pol-sha');
-    if (!sha) return badge;
-    badge.classList.add(matched ? 'ok' : 'warn');
-    badge.textContent = matched ? P.loadedBadge(who, sha.slice(0, 8)) : P.diskBadge(sha.slice(0, 8), liveSha ? liveSha.slice(0, 8) : '');
-    return badge;
-  }
-
-  function cardShell(title, badge, extraClass = '') {
-    const card = el('section', `svc-rt policy-card${extraClass ? ` ${extraClass}` : ''}`);
-    const hd = el('div', 'rt-hd');
-    hd.append(kit.clipped('span', 'rt-nm', title), badge);
-    card.appendChild(hd);
-    return card;
+  function shaBadge({ data, evidence }) {
+    if (!evidence.source) return el('span');
+    const [status, file] = evidence.source;
+    const live = data?.[status]?.[file], liveSha = live?.sha256, sha = data?.sha256;
+    const matched = Boolean(sha && liveSha === sha && (!evidence.strict || (!live.error && !live.serving_last_good)));
+    return el('span', `pol-sha${sha ? (matched ? ' ok' : ' warn') : ''}`, sha && (matched
+      ? P.loadedBadge(evidence.who ?? P.ucp, sha.slice(0, 8))
+      : P.diskBadge(sha.slice(0, 8), evidence.who === P.bridge ? '' : liveSha?.slice(0, 8))));
   }
 
   function fieldGrid() {
@@ -250,71 +232,61 @@ export function createPoliciesPage(kit) {
     return inp;
   }
 
-  // Raw JSON editor plus "save and apply": the raw text wins while it is open.
-  function actions(card, value, savePath, savedKey, buildPatch, draft = null) {
-    const raw = el('textarea', 'pol-raw');
-    const original = JSON.stringify(value, null, 2);
-    raw.hidden = true;
-    raw.value = original;
+  function csvControls(gridAdd, specs, source) {
+    const out = {};
+    for (const [key, label, placeholder] of specs) {
+      const inp = textInput((source[key] || []).join(', '), placeholder);
+      gridAdd(label, inp);
+      out[key] = inp;
+    }
+    return out;
+  }
+  const splitCsv = (input) => input.value.split(',').map((s) => s.trim()).filter(Boolean);
+
+  function actions(card, spec, value, buildPatch, draft = null) {
+    const raw = el('textarea', 'pol-raw'), original = JSON.stringify(value, null, 2);
+    raw.hidden = true; raw.value = original;
     card.appendChild(raw);
     const acts = el('div', 'pol-acts');
-    let saving = false;
-    let sync = () => {};
+    let saving = false, dirtyFlag = false, sync = () => {};
     const saveB = button(P.saveHot, '', '', async () => {
       let patch;
       if (!raw.hidden) {
-        try {
-          patch = JSON.parse(raw.value);
-        } catch (e) {
-          kit.notify(P.jsonError(e.message));
+        const parsed = validateField({ type: 'json' }, raw.value);
+        if (!parsed.valid) {
+          let detail = parsed.errors[0];
+          try { JSON.parse(raw.value); } catch (e) { detail = e.message; }
+          kit.notify(P.jsonError(detail));
           return;
         }
-      } else {
-        patch = buildPatch();
-        if (!patch) return;
-      }
+        patch = parsed.normalized;
+      } else if (!(patch = buildPatch())) return;
       saving = true;
-      try {
-        await savePatch(savePath, patch, saveB, savedKey);
-      } finally {
-        saving = false;
-      }
+      try { await savePatch(spec, patch, saveB); } finally { saving = false; }
     });
-    acts.appendChild(saveB);
     const rawBtn = button(P.rawJson, 'ghost', '', () => {
-      raw.hidden = !raw.hidden;
-      rawBtn.textContent = raw.hidden ? P.rawJson : P.rawJsonHide;
-      sync();
+      raw.hidden = !raw.hidden; rawBtn.textContent = raw.hidden ? P.rawJson : P.rawJsonHide; sync();
     });
+    const isDirty = () => !raw.hidden || raw.value !== original || (draft ? draft.changed() : dirtyFlag);
+    acts.appendChild(saveB);
     if (!draft) {
-      acts.appendChild(rawBtn);
-      card.appendChild(acts);
-      return;
+      const mark = () => { dirtyFlag = true; };
+      raw.addEventListener('input', mark); card.addEventListener('input', mark); card.addEventListener('change', mark);
+      acts.appendChild(rawBtn); card.appendChild(acts);
+      return { isDirty };
     }
-    const resetB = button(P.agyReset, 'ghost', '', () => {
-      draft.set(value);
-      raw.value = original;
-      sync();
-    });
-    const defaultsB = button(P.agyDefaults, 'ghost', '', () => {
-      draft.set(draft.defaults);
-      raw.value = JSON.stringify(draft.defaults, null, 2);
-      sync();
-    });
+    const resetB = button(P.agyReset, 'ghost', '', () => { draft.set(value); raw.value = original; sync(); });
+    const defaultsB = button(P.agyDefaults, 'ghost', '', () => { draft.set(draft.defaults); raw.value = JSON.stringify(draft.defaults, null, 2); sync(); });
     const dirty = el('span', 'cw-ref warn', P.agyDirty);
     const update = () => {
       const changed = raw.hidden ? draft.changed() : raw.value !== original;
       if (!saving && saveB.textContent === P.saveHot) saveB.disabled = !changed;
-      resetB.disabled = !changed;
-      defaultsB.disabled = !draft.defaults;
-      dirty.hidden = !changed;
+      resetB.disabled = !changed; defaultsB.disabled = !draft.defaults; dirty.hidden = !changed;
     };
     sync = update;
-    raw.addEventListener('input', update);
-    draft.watch(update);
-    acts.append(resetB, defaultsB, rawBtn, dirty);
-    card.appendChild(acts);
-    update();
+    raw.addEventListener('input', update); draft.watch(update);
+    acts.append(resetB, defaultsB, rawBtn, dirty); card.appendChild(acts); update();
+    return { isDirty };
   }
 
   function routeControl(curVal, avail) {
@@ -348,81 +320,49 @@ export function createPoliciesPage(kit) {
     return out;
   }
 
-  function subagentCard() {
-    const sub = pol.sub;
-    const liveFile = sub?.live_status?.file;
-    const liveSha = liveFile?.sha256;
-    const matched = Boolean(liveSha && liveSha === sub?.sha256 && !liveFile.error && !liveFile.serving_last_good);
-    const card = cardShell(P.subTitle, shaBadge(sub?.sha256, liveSha, matched, P.ucp), 'subagent-policy-card');
-    if (!sub || !sub.policy) {
-      card.appendChild(el('div', 'err', (sub && sub.error) || P.subReadError));
-      return card;
-    }
-    const sp = sub.policy;
-    const avail = Array.isArray(sub.available_routes) ? sub.available_routes : [];
-    const routeMap = sp.route_by_main || {};
+  function subagentFields(card, spec) {
+    const { policy: sp, available_routes: routes } = spec.data;
+    const avail = Array.isArray(routes) ? routes : [], routeMap = sp.route_by_main || {};
     const { grid, add } = fieldGrid();
-    add(P.subEnabled, toggleButton(Boolean(sp.enabled), P.on, (b) => savePatch('/api/ucp/subagent-policy', { enabled: !sp.enabled }, b, 'subSaved')).pick);
+    add(P.subEnabled, toggleButton(Boolean(sp.enabled), P.on, (b) => savePatch(spec, { enabled: !sp.enabled }, b)).pick);
     const modePick = el('div', 'pol-pick');
-    P.subModes.forEach(([val, lbl]) => {
-      const b = button(lbl, (sp.mode || 'follow_main') === val ? 'cur' : '', '', () => savePatch('/api/ucp/subagent-policy', { mode: val }, b, 'subSaved'));
-      modePick.appendChild(b);
-    });
+    P.subModes.forEach(([val, lbl]) => modePick.appendChild(button(lbl, (sp.mode || 'follow_main') === val ? 'cur' : '', '',
+      (e) => savePatch(spec, { mode: val }, e.currentTarget))));
     add(P.subMode, modePick);
     const capOn = sp.cap_explicit_model !== false;
-    add(P.subCap, toggleButton(capOn, P.on, (b) => savePatch('/api/ucp/subagent-policy', { cap_explicit_model: !capOn }, b, 'subSaved')).pick);
-    const tierControls = policyTiers(sp).map((tier) => {
-      const c = routeControl(routeMap[tier], avail);
-      add(P.subTier(tier), c);
-      return [tier, c];
-    });
+    add(P.subCap, toggleButton(capOn, P.on, (b) => savePatch(spec, { cap_explicit_model: !capOn }, b)).pick);
+    const tierControls = policyTiers(sp).map((tier) => { const c = routeControl(routeMap[tier], avail); add(P.subTier(tier), c); return [tier, c]; });
     const fbCtl = routeControl(sp.fallback_when_main_unknown, avail);
     add(P.subFallback, fbCtl);
-    card.appendChild(grid);
-
-    const meta = el('div', 'pol-meta');
-    const live = sub.live_status;
-    if (!live) {
-      meta.appendChild(line('cw-ref warn', P.subNoLive));
-    } else {
-      const cls = live.request_classes || {};
-      const mainN = Number(cls.main || 0);
-      const subN = Number(cls.subagent || 0);
-      meta.appendChild(mainN || subN ? line('cw-ref', P.hintsOn(mainN, subN)) : line('cw-ref warn', P.hintsNone));
-      const tr = live.tracker || {};
-      const cnt = tr.counts || {};
-      const byMain = tr.by_main && Object.keys(tr.by_main).length
-        ? ` (${Object.entries(tr.by_main).map(([k, v]) => `${k} ${v}`).join(' · ')})` : '';
-      meta.appendChild(line('cw-ref', P.tracker(tr.sessions || 0, byMain, cnt.followed || 0, cnt.capped || 0,
-        cnt.capped_explicit || 0, cnt.unknown_main_fallback || 0)));
-      const lf = live.file || {};
-      if (lf.error) {
-        meta.appendChild(line('cw-ref warn', P.fileError('subagent-policy.json', lf.error, lf.serving_last_good)));
-      } else if (pol.subSaved && sub.sha256 === pol.subSaved && lf.sha256 && lf.sha256 !== pol.subSaved) {
-        meta.appendChild(line('cw-ref warn', P.savedNotLoaded));
-      }
-    }
-    card.appendChild(meta);
-    actions(card, sp, '/api/ucp/subagent-policy', 'subSaved', () => {
-      const nextMap = {};
-      tierControls.forEach(([tier, c]) => {
-        const v = c.value.trim();
-        if (v) nextMap[tier] = v;
-      });
+    card.append(grid, spec.evidence.render(spec));
+    return actions(card, spec, sp, () => {
+      const nextMap = Object.fromEntries(tierControls.map(([t, c]) => [t, c.value.trim()]).filter(([, v]) => v));
       const patch = {};
       if (Object.keys(nextMap).length) patch.route_by_main = nextMap;
-      const fbVal = fbCtl.value.trim();
-      if (fbVal) patch.fallback_when_main_unknown = fbVal;
-      if (!Object.keys(patch).length) {
-        kit.notify(P.subNeedOne);
-        return null;
-      }
+      if (fbCtl.value.trim()) patch.fallback_when_main_unknown = fbCtl.value.trim();
+      if (!Object.keys(patch).length) { kit.notify(P.subNeedOne); return null; }
       return patch;
     });
-    return card;
   }
 
-  function agyTelemetry(agy) {
+  function subagentEvidence({ data: sub, saved }) {
+    const meta = el('div', 'pol-meta'), live = sub.live_status;
+    if (!live) meta.appendChild(line('cw-ref warn', P.subNoLive));
+    else {
+      const cls = live.request_classes || {}, mainN = Number(cls.main || 0), subN = Number(cls.subagent || 0);
+      const tr = live.tracker || {}, cnt = tr.counts || {}, lf = live.file || {};
+      const byMain = tr.by_main && Object.keys(tr.by_main).length ? ` (${Object.entries(tr.by_main).map(([k, v]) => `${k} ${v}`).join(' · ')})` : '';
+      meta.append(
+        mainN || subN ? line('cw-ref', P.hintsOn(mainN, subN)) : line('cw-ref warn', P.hintsNone),
+        line('cw-ref', P.tracker(tr.sessions || 0, byMain, cnt.followed || 0, cnt.capped || 0, cnt.capped_explicit || 0, cnt.unknown_main_fallback || 0)),
+      );
+      if (lf.error) meta.appendChild(line('cw-ref warn', P.fileError('subagent-policy.json', lf.error, lf.serving_last_good)));
+      else if (saved && sub.sha256 === saved && lf.sha256 && lf.sha256 !== saved) meta.appendChild(line('cw-ref warn', P.savedNotLoaded));
+    }
+    return meta;
+  }
+
+  function agyTelemetry({ data: agy, saved }) {
     const { policy, live } = agy;
     const tele = el('div', 'pol-meta agy-safety-tele');
     // The server names the guarded channel (from the sentinel module); live views are fallbacks only.
@@ -464,63 +404,39 @@ export function createPoliciesPage(kit) {
     }
     if (file?.error) {
       tele.appendChild(line('cw-ref warn', P.fileError('agy-safety-policy.json', file.error, file.serving_last_good)));
-    } else if (live?.available !== false && pol.agySaved && agy.sha256 === pol.agySaved
-      && file?.sha256 && file.sha256 !== pol.agySaved) {
+    } else if (live?.available !== false && saved && agy.sha256 === saved && file?.sha256 && file.sha256 !== saved) {
       tele.appendChild(line('cw-ref warn', P.savedNotLoaded));
     }
     return tele;
   }
 
-  function agySafetyCard() {
-    const agy = pol.agy;
-    const liveFile = agy?.live?.file;
-    const liveSha = liveFile?.sha256;
-    const matched = Boolean(liveSha && liveSha === agy?.sha256 && !liveFile.error && !liveFile.serving_last_good);
-    const card = cardShell(P.agyTitle, shaBadge(agy?.sha256, liveSha, matched, P.ucp), 'agy-safety-policy-card');
-    if (!agy?.policy) {
-      card.appendChild(line('err', agy?.error || P.agyReadError));
-      return card;
-    }
-    const { policy, defaults } = agy;
-    card.appendChild(agyTelemetry(agy));
+  function agySafetyFields(card, spec) {
+    const { policy, defaults, allowed_verdicts } = spec.data;
     const { grid, add } = fieldGrid();
     const flags = {};
     let onChange = () => {};
     const addFlag = (field, label, onLabel, offLabel) => {
-      const toggle = toggleButton(Boolean(policy[field]), onLabel, () => {
-        flags[field] = !flags[field];
-        toggle.set(flags[field]);
-        onChange();
-      }, offLabel);
+      const toggle = toggleButton(Boolean(policy[field]), onLabel, () => { flags[field] = !flags[field]; toggle.set(flags[field]); onChange(); }, offLabel);
       add(label, toggle.pick);
       return toggle;
     };
     const enabled = addFlag('enabled', P.agyEnabled, P.on, P.off);
     const numberFields = [
-      ['trip_threshold', P.agyThreshold, 1, 100, 1],
-      ['window_seconds', P.agyWindow, 30, 86400, 1],
-      ['breaker_ttl_s', P.agyTtl, 60, 604800, 1],
-      ['poll_interval_s', P.agyPoll, 0.5, 60, 0.5],
+      ['trip_threshold', P.agyThreshold, 1, 100, 1], ['window_seconds', P.agyWindow, 30, 86400, 1],
+      ['breaker_ttl_s', P.agyTtl, 60, 604800, 1], ['poll_interval_s', P.agyPoll, 0.5, 60, 0.5],
     ].map(([field, name, low, high, step]) => {
       const input = textInput(numText(policy[field]), '', 'number');
-      input.name = field;
-      input.min = String(low);
-      input.max = String(high);
-      input.step = String(step);
+      Object.assign(input, { name: field, min: String(low), max: String(high), step: String(step) });
       add(P.agyNumberLabel(name, low, high), input);
       return { field, name, low, high, whole: step === 1, input };
     });
     const latch = addFlag('latch_breaker', P.agyLatch, P.agyLatchOn, P.agyLatchOff);
-    const logPath = textInput(policy.log_path || '');
-    logPath.name = 'log_path';
+    const logPath = textInput(policy.log_path || ''); logPath.name = 'log_path';
     add(P.agyLogPath, logPath);
     const verdictPick = el('div', 'pol-pick agy-verdicts');
-    const verdicts = (agy.allowed_verdicts || []).map((verdict) => {
-      const label = el('label');
-      const input = el('input');
-      input.type = 'checkbox';
-      input.name = 'verdicts';
-      input.value = verdict;
+    const verdicts = (allowed_verdicts || []).map((verdict) => {
+      const label = el('label'), input = el('input');
+      Object.assign(input, { type: 'checkbox', name: 'verdicts', value: verdict });
       label.append(input, el('span', '', verdict));
       verdictPick.appendChild(label);
       return input;
@@ -529,10 +445,8 @@ export function createPoliciesPage(kit) {
     card.appendChild(grid);
 
     const set = (value) => {
-      flags.enabled = Boolean(value.enabled);
-      flags.latch_breaker = Boolean(value.latch_breaker);
-      enabled.set(flags.enabled);
-      latch.set(flags.latch_breaker);
+      flags.enabled = Boolean(value.enabled); flags.latch_breaker = Boolean(value.latch_breaker);
+      enabled.set(flags.enabled); latch.set(flags.latch_breaker);
       for (const { field, input } of numberFields) input.value = numText(value[field]);
       logPath.value = value.log_path || '';
       verdicts.forEach((input) => { input.checked = value.verdicts?.includes(input.value) === true; });
@@ -540,156 +454,95 @@ export function createPoliciesPage(kit) {
     set(policy);
     const patch = (validate) => {
       const next = {};
-      for (const [field, value] of Object.entries(flags)) {
-        if (value !== policy[field]) next[field] = value;
-      }
+      for (const [f, v] of Object.entries(flags)) if (v !== policy[f]) next[f] = v;
       for (const { field, name, low, high, whole, input } of numberFields) {
-        const raw = input.value.trim();
-        const value = raw === '' ? NaN : Number(raw);
-        if (validate && (!Number.isFinite(value) || value < low || value > high || (whole && !Number.isInteger(value)))) {
-          kit.notify(P.agyNumberError(name, low, high, whole));
-          return null;
-        }
-        if (value !== policy[field]) next[field] = value;
+        const checked = validateField({ type: whole ? 'integer' : 'number', min: low, max: high }, input.value);
+        if (validate && !checked.valid) { kit.notify(P.agyNumberError(name, low, high, whole)); return null; }
+        const v = checked.valid ? checked.normalized : NaN;
+        if (v !== policy[field]) next[field] = v;
       }
-      const selected = verdicts.filter((input) => input.checked).map((input) => input.value);
-      if (validate && !selected.length) {
-        kit.notify(P.agyNeedVerdict);
-        return null;
-      }
-      if (verdicts.some((input) => input.checked !== policy.verdicts?.includes(input.value))) next.verdicts = selected;
+      const selected = verdicts.filter((i) => i.checked).map((i) => i.value);
+      if (validate && !selected.length) { kit.notify(P.agyNeedVerdict); return null; }
+      if (verdicts.some((i) => i.checked !== policy.verdicts?.includes(i.value))) next.verdicts = selected;
       if (logPath.value !== policy.log_path) next.log_path = logPath.value;
       return Object.keys(next).length ? next : null;
     };
-    actions(card, policy, AGY_POLICY_PATH, 'agySaved', () => patch(true), {
-      defaults,
-      set,
-      changed: () => patch(false) !== null,
+    return actions(card, spec, policy, () => patch(true), {
+      defaults, set, changed: () => patch(false) !== null,
       watch(fn) {
         onChange = fn;
         for (const { input } of numberFields) input.addEventListener('input', fn);
         logPath.addEventListener('input', fn);
-        verdicts.forEach((input) => input.addEventListener('change', fn));
+        verdicts.forEach((i) => i.addEventListener('change', fn));
       },
     });
-    return card;
   }
 
-  function decisionCard() {
-    const dec = pol.dec;
-    const liveSha = dec?.live_status?.file?.sha256;
-    const card = cardShell(P.decTitle, shaBadge(dec?.sha256, liveSha, Boolean(liveSha && liveSha === dec?.sha256), P.ucp));
-    if (!dec || !dec.policy) {
-      card.appendChild(el('div', 'err', (dec && dec.error) || P.decReadError));
-      return card;
-    }
-    const dp = dec.policy;
+  function decisionFields(card, spec) {
+    const dp = spec.data.policy;
     const { grid, add } = fieldGrid();
-    add(P.decEnabled, toggleButton(Boolean(dp.enabled), P.on, (b) => savePatch('/api/ucp/decision-policy', { enabled: !dp.enabled }, b, 'decSaved')).pick);
+    add(P.decEnabled, toggleButton(Boolean(dp.enabled), P.on, (b) => savePatch(spec, { enabled: !dp.enabled }, b)).pick);
     const dModel = textInput(dp.model || '', P.decModelPlaceholder);
     add(P.decModel, dModel);
-    // Values the server did not send stay empty; the UI never invents a default number.
     const dOrder = textInput((dp.priority_order || []).join(', '), 'aistudio, bifrost');
     add(P.decOrder, dOrder);
-    const dA2a = textInput(numText(dp.aistudio && dp.aistudio.timeout_s), '', 'number');
-    dA2a.step = '0.5';
-    add(P.decA2aTimeout, dA2a);
-    const dGate = textInput(numText(dp.offload_gate && dp.offload_gate.max_new_judgment), '', 'number');
-    dGate.step = '0.02';
-    add(P.decGate, dGate);
-    const dS1 = textInput(numText(dp.native_block && dp.native_block.stage1_allow_max_yes_prob), '', 'number');
-    dS1.step = '0.02';
-    add(P.decS1, dS1);
+    // Values the server did not send stay empty; the UI never invents a default number.
+    const numSpecs = [
+      ['aistudio', 'timeout_s', P.decA2aTimeout, '0.5'],
+      ['offload_gate', 'max_new_judgment', P.decGate, '0.02'],
+      ['native_block', 'stage1_allow_max_yes_prob', P.decS1, '0.02'],
+    ].map(([section, key, label, step]) => {
+      const inp = textInput(numText(dp[section]?.[key]), '', 'number');
+      inp.step = step;
+      add(label, inp);
+      return [section, key, inp];
+    });
     card.appendChild(grid);
-    actions(card, dp, '/api/ucp/decision-policy', 'decSaved', () => {
-      // Empty fields stay out of the patch: the server's deep merge keeps their current values.
-      const patch = { priority_order: dOrder.value.split(',').map((s) => s.trim()).filter(Boolean) };
-      const modelStr = dModel.value.trim();
-      if (modelStr) patch.model = modelStr;
-      if (dA2a.value.trim() !== '') patch.aistudio = { timeout_s: Number(dA2a.value) };
-      if (dGate.value.trim() !== '') patch.offload_gate = { max_new_judgment: Number(dGate.value) };
-      if (dS1.value.trim() !== '') patch.native_block = { stage1_allow_max_yes_prob: Number(dS1.value) };
+    return actions(card, spec, dp, () => {
+      const patch = { priority_order: splitCsv(dOrder) };
+      if (dModel.value.trim()) patch.model = dModel.value.trim();
+      for (const [section, key, inp] of numSpecs) if (inp.value.trim() !== '') patch[section] = { [key]: Number(inp.value) };
       return patch;
     });
-    return card;
   }
 
-  function ragCard() {
-    const rag = pol.rag;
-    const liveInfo = rag?.live_status?.policy_status;
-    const matched = Boolean(rag?.sha256) && liveInfo?.sha256 === rag.sha256 && !liveInfo?.error && !liveInfo?.serving_last_good;
-    const badge = el('span', 'pol-sha');
-    if (rag && rag.sha256) {
-      badge.classList.add(matched ? 'ok' : 'warn');
-      badge.textContent = matched ? P.loadedBadge(P.bridge, rag.sha256.slice(0, 8)) : P.diskBadge(rag.sha256.slice(0, 8), '');
-    }
-    const card = cardShell(P.ragTitle, badge);
-    if (!rag || !rag.policy) {
-      card.appendChild(el('div', 'err', (rag && rag.error) || P.ragReadError));
-      return card;
-    }
-    const rp = rag.policy;
-    const gg = rp.grounding || {};
-    const rr = rp.rerank || {};
+  function ragFields(card, spec) {
+    const rag = spec.data, rp = rag.policy, gg = rp.grounding || {}, rr = rp.rerank || {}, lr = rag.live_status?.reranker;
     const { grid, add } = fieldGrid();
     add(P.ragRerank, toggleButton(rr.enabled !== false, P.ragRerankOn,
-      (b) => savePatch('/api/searxng-rag/policy', { rerank: { enabled: rr.enabled === false } }, b, 'ragSaved')).pick);
-    const list = (v) => (v || []).join(', ');
-    const gOrder = textInput(list(gg.order));
-    add(P.ragGOrder, gOrder);
-    const gA2a = textInput(list(gg.aistudio_models));
-    add(P.ragGA2a, gA2a);
-    const gGcp = textInput(list(gg.gcp_models));
-    add(P.ragGGcp, gGcp);
-    const rOrder = textInput(list(rr.order));
-    add(P.ragROrder, rOrder);
-    const rA2a = textInput(list(rr.aistudio_models));
-    add(P.ragRA2a, rA2a);
-    const lr = rag.live_status?.reranker;
+      (b) => savePatch(spec, { rerank: { enabled: rr.enabled === false } }, b)).pick);
+    const gIn = csvControls(add, [['order', P.ragGOrder], ['aistudio_models', P.ragGA2a], ['gcp_models', P.ragGGcp]], gg);
+    const rIn = csvControls(add, [['order', P.ragROrder], ['aistudio_models', P.ragRA2a]], rr);
     const managedRerank = Object.entries(rag.rerank_model_fields || {})
       .filter(([, field]) => field !== 'aistudio_models' && field !== 'gcp_models')
       .map(([provider, field]) => {
-        const live = lr?.[provider];
-        const inOrder = (lr?.order || rr.order || []).includes(provider);
-        const status = (lr?.enabled ?? rr.enabled) === false ? P.agOff
-          : !inOrder ? P.agNotInOrder
-            : !lr ? P.agPending
-              : live?.has_key !== true ? P.agNoKey
-                : !live.models?.length ? P.agNoModels
-                  : live.cooldown_s > 0 ? P.agCooling : P.agIncluded;
-        const input = textInput(list(rr[field]));
+        const live = lr?.[provider], inOrder = (lr?.order || rr.order || []).includes(provider);
+        const status = (lr?.enabled ?? rr.enabled) === false ? P.agOff : !inOrder ? P.agNotInOrder
+          : !lr ? P.agPending : live?.has_key !== true ? P.agNoKey : !live.models?.length ? P.agNoModels
+            : live.cooldown_s > 0 ? P.agCooling : P.agIncluded;
+        const input = textInput((rr[field] || []).join(', '));
         add(P.ragRerankProvider(provider.charAt(0).toUpperCase() + provider.slice(1), status), input);
         return [field, input];
       });
-    const rGcp = textInput(list(rr.gcp_models));
+    const rGcp = textInput((rr.gcp_models || []).join(', '));
     add(P.ragRGcp, rGcp);
     card.appendChild(grid);
-    const split = (s) => s.split(',').map((x) => x.trim()).filter(Boolean);
-    actions(card, rp, '/api/searxng-rag/policy', 'ragSaved', () => ({
-      grounding: { order: split(gOrder.value), aistudio_models: split(gA2a.value), gcp_models: split(gGcp.value) },
+    return actions(card, spec, rp, () => ({
+      grounding: { order: splitCsv(gIn.order), aistudio_models: splitCsv(gIn.aistudio_models), gcp_models: splitCsv(gIn.gcp_models) },
       rerank: {
-        order: split(rOrder.value), aistudio_models: split(rA2a.value),
-        ...Object.fromEntries(managedRerank.map(([field, input]) => [field, split(input.value)])),
-        gcp_models: split(rGcp.value),
+        order: splitCsv(rIn.order), aistudio_models: splitCsv(rIn.aistudio_models),
+        ...Object.fromEntries(managedRerank.map(([field, input]) => [field, splitCsv(input)])),
+        gcp_models: splitCsv(rGcp),
       },
     }));
-    return card;
   }
 
-  function compactionCard() {
-    const comp = pol.comp;
-    const card = cardShell(P.compTitle, el('span'), 'comp-card');
-    const wrap = el('div', 'cwd');
-    card.appendChild(wrap);
-    if (!comp?.config) {
-      wrap.appendChild(line('cw-ref warn', comp?.error || P.compReadError));
-      return card;
-    }
-    const cfg = comp.config;
+  function compactionFields(wrap, spec) {
+    const cfg = spec.data.config;
     const pro = cfg.proactive || {};
     const flags = el('div', 'svc-pick');
     const toggle = (label, on, key, why) => {
-      const b = button(P.compToggle(label, on), on ? 'cur' : '', P.compToggleTitle(why, on), () => saveComp({ [key]: !on }, b));
+      const b = button(P.compToggle(label, on), on ? 'cur' : '', P.compToggleTitle(why, on), () => savePatch(spec, { [key]: !on }, b));
       flags.appendChild(b);
     };
     toggle(P.compProactive, Boolean(pro.enabled), 'proactive_enabled', P.compProactiveWhy);
@@ -699,7 +552,7 @@ export function createPoliciesPage(kit) {
     wrap.appendChild(line('cw-h', P.compThreshold(num(pro.trigger_tokens || 0))));
     const quick = el('div', 'svc-pick cw-quick');
     COMPACTION_PRESETS.forEach((n) => {
-      const b = button(formatCompactTokens(n), pro.trigger_tokens === n ? 'cur' : '', '', () => saveComp({ trigger_tokens: n }, b));
+      const b = button(formatCompactTokens(n), pro.trigger_tokens === n ? 'cur' : '', '', () => savePatch(spec, { trigger_tokens: n }, b));
       quick.appendChild(b);
     });
     const input = el('input', 'cw-in cw-num');
@@ -713,12 +566,15 @@ export function createPoliciesPage(kit) {
         kit.flash(put, P.compRange, 1800, { restore: P.write });
         return;
       }
-      saveComp({ trigger_tokens: n }, put);
+      savePatch(spec, { trigger_tokens: n }, put);
     });
     quick.append(input, put);
     wrap.appendChild(quick);
 
-    const routes = Object.entries(cfg.routes || {});
+  }
+
+  function compactionEvidence({ data: comp, saved }, wrap) {
+    const routes = Object.entries(comp.config.routes || {});
     if (routes.length) {
       wrap.appendChild(line('cw-ref', P.compRoutes(routes.map(([r, v]) => `${r} ${v.enabled === false ? P.compNoTrigger : ''}`
         + `${v.trigger_tokens ? formatCompactTokens(v.trigger_tokens) : ''}`).join(' · '))));
@@ -745,7 +601,7 @@ export function createPoliciesPage(kit) {
       }
     }
     const file = comp.file || {};
-    const justSaved = Boolean(comp.sha256) && comp.sha256 === pol.compSaved;
+    const justSaved = Boolean(comp.sha256) && comp.sha256 === saved;
     if (!comp.available) {
       wrap.appendChild(line('cw-ref warn', P.compUnavailable(justSaved)));
     } else if (file.error) {
@@ -754,46 +610,42 @@ export function createPoliciesPage(kit) {
       const live = file.sha256 === comp.sha256 && !file.serving_last_good;
       wrap.appendChild(line(`cw-ref${live ? '' : ' warn'}`, live ? P.savedLive : justSaved ? P.savedPending : P.diskNotLoaded));
     }
-    return card;
   }
 
   function paint() {
-    if (disposed) return;
-    root.textContent = '';
-    root.appendChild(el('div', 'svc-hd', P.head));
-    if (pol.loading && !pol.sub && !pol.agy && !pol.dec && !pol.rag && !pol.comp) {
-      root.appendChild(el('div', 'empty', P.loading));
-      return;
+    if (!frame || frame.parentNode !== root) {
+      frame = el('div', 'svc-ft');
+      frame.appendChild(button(P.refresh, '', '', () => { void load(); }));
+      root.replaceChildren(el('div', 'svc-hd', P.head), frame);
     }
-    if (pol.error) {
-      root.appendChild(el('div', 'err', pol.error));
-      return;
+    for (const spec of cardSpecs) {
+      const { data, title, fields, evidence, node } = spec;
+      const hasFields = Boolean(data?.[fields.value ?? 'policy']);
+      if (spec.isDirty?.()) {
+        if (hasFields && evidence.liveWhileDirty) {
+          node.querySelector('.pol-sha')?.replaceWith(shaBadge(spec));
+          spec.telemetry.replaceWith(spec.telemetry = evidence.render(spec));
+        }
+        continue;
+      }
+      const card = kit.card({ title, badge: shaBadge(spec), className: `svc-rt policy-card ${fields.className ?? ''}`.trimEnd() }).node;
+      const comp = spec.key === 'comp', body = comp ? card.appendChild(el('div', 'cwd')) : card;
+      if (hasFields) {
+        if (evidence.liveWhileDirty) body.appendChild(spec.telemetry = evidence.render(spec));
+        spec.isDirty = fields.render(body, spec)?.isDirty;
+        if (comp) evidence.render(spec, body);
+      } else body.appendChild(line(comp ? 'cw-ref warn' : 'err', data?.error || fields.readError));
+      if (node?.parentNode === root) node.replaceWith(card);
+      else root.insertBefore(card, frame);
+      spec.node = card;
     }
-    root.append(subagentCard(), agySafetyCard(), decisionCard(), ragCard(), compactionCard());
-    const ft = el('div', 'svc-ft');
-    ft.appendChild(button(P.refresh, '', '', () => { void load(); }));
-    root.appendChild(ft);
   }
 
   return {
     root,
-    open() {
-      shown = true;
-      void load();
-    },
-    close() {
-      shown = false;
-      stop();
-    },
-    refresh() {
-      void load();
-    },
-    onVisibility() {},
-    dispose() {
-      shown = false;
-      stop();
-      disposed = true;
-      root.remove?.();
-    },
+    open() { shown = true; for (const spec of cardSpecs) spec.isDirty = null; void load(); },
+    close() { shown = false; kit.cancelObservation(OBS_KEY); },
+    refresh: load,
+    dispose() { disposed = true; shown = false; kit.cancelObservation(OBS_KEY); root.remove?.(); },
   };
 }

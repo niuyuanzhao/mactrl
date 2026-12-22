@@ -95,25 +95,20 @@ public final class RemoteControlManager {
 
     public init() {}
 
-    /// Publish the card to the lock screen and CarPlay.
-    public func updateNowPlaying(_ content: NowPlayingContent) {
+    /// Publish the card to the lock screen and CarPlay; nil clears it.
+    public func updateNowPlaying(_ content: NowPlayingContent?) {
         nowPlaying = content
         #if os(iOS)
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = [
-            MPMediaItemPropertyTitle: content.title,
-            MPMediaItemPropertyArtist: content.subtitle,
-            MPMediaItemPropertyAlbumTitle: NowPlayingContent.albumTitle,
-            MPNowPlayingInfoPropertyIsLiveStream: true,
-            MPNowPlayingInfoPropertyElapsedPlaybackTime: content.elapsedSeconds,
-            MPNowPlayingInfoPropertyPlaybackRate: content.playbackRate,
-        ]
-        #endif
-    }
-
-    public func clearNowPlaying() {
-        nowPlaying = nil
-        #if os(iOS)
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = content.map { content in
+            [
+                MPMediaItemPropertyTitle: content.title,
+                MPMediaItemPropertyArtist: content.subtitle,
+                MPMediaItemPropertyAlbumTitle: NowPlayingContent.albumTitle,
+                MPNowPlayingInfoPropertyIsLiveStream: true,
+                MPNowPlayingInfoPropertyElapsedPlaybackTime: content.elapsedSeconds,
+                MPNowPlayingInfoPropertyPlaybackRate: content.playbackRate,
+            ]
+        }
         #endif
     }
 
@@ -152,7 +147,7 @@ public final class RemoteControlManager {
             command.removeTarget(token)
         }
         targets.removeAll()
-        clearNowPlaying()
+        updateNowPlaying(nil)
     }
     #endif
 }

@@ -36,9 +36,17 @@ from mpcore.credentials import SecretValue
 from mpcore.http_guard import check_ws_origin
 from mpcore.process import ManagedProcess
 from mpvoice.budget import RealtimeQuota, extract_quota_cooldown
-from mpvoice.classify import _TIER1_QUESTION_TOOLS, normalize_question_answers
 from mpvoice.drafts import VoiceHub
-from mpvoice.hub import PRIO_FAILURE, PRIO_INFO, CopilotHub
+from mpvoice.hub import (
+    PRIO_FAILURE,
+    PRIO_INFO,
+    ApprovalIntent,
+    ApprovalReject,
+    CopilotHub,
+    DraftCommitOutcome,
+    PreparedApproval,
+    prepare_approval,
+)
 from mpvoice.messages import VoiceMessages, format_duration
 
 _LOG = logging.getLogger(__name__)
@@ -949,13 +957,7 @@ class CopilotSession:
         return clean
 
 
-@dataclass(frozen=True)
-class _ApprovalBinding:
-    approval_id: str
-    kind: Literal["tier1_approval", "answer"]
-    decision: str
-    deny_message: str = ""
-    updated_input: dict[str, Any] | None = None
+_GENERIC_SCOPE = "generic"
 
 
 class VoiceRuntimeController:
@@ -984,8 +986,6 @@ class VoiceRuntimeController:
         self.messages = copilot.messages
         self.sanitize = localized_sanitizer(self.messages)
         self._sessions: dict[str, CopilotSession] = {}
-        self._approval_bindings: dict[str, _ApprovalBinding] = {}
-        self._draft_targets: dict[str, str] = {}
         self._closing: set[asyncio.Task[Any]] = set()
 
     @property
@@ -1036,61 +1036,26 @@ class VoiceRuntimeController:
         return await self.copilot.handle_hook(payload)
 
     def stage_action(
-        self,
-        kind: Literal["message", "tier1_approval", "answer"],
-        target_ref: str,
-        summary: str,
-        payload: Any,
-        *,
-        ttl_seconds: float = 60.0,
-        approval_id: str = "",
-        approval_decision: str = "",
-        deny_message: str = "",
+        self, kind: Literal["message", "tier1_approval", "answer"], target_ref: str, summary: str, payload: Any, *,
+        ttl_seconds: float = 60.0, approval_id: str = "", approval_decision: str = "", deny_message: str = "",
     ) -> tuple[str, dict[str, Any]]:
         """Stage a generic draft; approval drafts must reference a pending Tier 1 approval (else PermissionError)."""
-        ap_id = str(approval_id or "").strip()
-        binding: _ApprovalBinding | None = None
-        approvals = self.copilot.approvals
-        if kind == "tier1_approval":
-            decision = str(approval_decision or "").strip().lower()
-            if decision not in ("allow", "deny"):
-                raise ValueError("tier1_approval requires explicit approval_decision ('allow' or 'deny').")
-            pending = approvals.get(ap_id) if ap_id else None
-            if pending is None or pending.resolved or pending.tier != 1:
-                raise PermissionError("Tier-2 or unknown approvals cannot be staged by voice.")
-            if pending.tool_name in _TIER1_QUESTION_TOOLS and decision == "allow":
-                raise ValueError("AskUserQuestion cannot be allowed via tier1_approval; use kind='answer' with answers.")
-            binding = _ApprovalBinding(ap_id, "tier1_approval", decision, str(deny_message or "").strip()[:200])
-        elif ap_id:
-            if kind != "answer":
+        ap_id, binding = str(approval_id or "").strip(), None
+        if kind == "tier1_approval" or ap_id:
+            if kind not in ("tier1_approval", "answer"):
                 raise ValueError("approval_id is only valid for tier1_approval or answer drafts.")
-            pending = approvals.get(ap_id)
-            if pending is None or pending.resolved or pending.tier != 1 or pending.tool_name not in _TIER1_QUESTION_TOOLS:
-                raise PermissionError("Target approval is not an active Tier-1 AskUserQuestion.")
-            raw = payload.get("answers") if isinstance(payload, dict) else None
-            answers = normalize_question_answers(pending.tool_input, raw)
-            binding = _ApprovalBinding(ap_id, "answer", "allow", updated_input={**pending.tool_input, "answers": answers})
-        draft_id, readback = self._hub.stage_draft(kind, target_ref, summary, payload, ttl_seconds=ttl_seconds)
-        self._draft_targets[draft_id] = target_ref
-        if binding is not None:
-            self._approval_bindings[draft_id] = binding
-        return draft_id, readback
-
-    def _resolve_binding(self, binding: _ApprovalBinding) -> bool:
-        pending = self.copilot.approvals.get(binding.approval_id)
-        if pending is None or pending.resolved or pending.tier != 1 or pending.future.done():
-            return False
-        if binding.kind == "answer":
-            decision: dict[str, Any] = {"behavior": "allow", "updatedInput": binding.updated_input}
-        elif binding.decision == "allow":
-            decision = {"behavior": "allow"}
-        else:
-            decision = {"behavior": "deny", "message": binding.deny_message or self.messages.default_deny_message}
-        pending.resolved = True
-        pending.resolution = binding.decision
-        pending.future.set_result({"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": decision}})
-        self.copilot.broadcast({"type": "approval_dismissed", "approval_ids": [pending.approval_id], "reason": binding.kind})
-        return True
+            answers = payload.get("answers") if isinstance(payload, dict) else None
+            prepared = prepare_approval(
+                ApprovalIntent(kind, ap_id, approval_decision, deny_message, answers),
+                self.copilot.approvals.get(ap_id) if ap_id else None,
+            )
+            if isinstance(prepared, ApprovalReject):
+                exc_cls = PermissionError if prepared.code in ("approval_gone", "tier2_forbidden", "not_question") else ValueError
+                raise exc_cls(prepared.detail)
+            binding = prepared
+        return self.copilot.stage_scoped_draft(
+            _GENERIC_SCOPE, kind, target_ref, summary, payload, ttl_seconds=ttl_seconds, binding=binding,
+        )
 
     async def commit_action(
         self, draft_id: str, *, fresh_target_ref: str | None = None, run_offloop: Callable[..., Awaitable[Any]] | None = None,
@@ -1099,37 +1064,36 @@ class VoiceRuntimeController:
         did = str(draft_id or "").strip()
         if not did:
             return {"ok": False, "error": "missing_draft_id"}
-        expected = fresh_target_ref if fresh_target_ref is not None else self._draft_targets.get(did)
-        if expected is None:
-            return {"ok": False, "error": "draft_unavailable_or_target_mismatch", "draft_id": did}
-        try:
-            kind, target_ref, payload = self._hub.claim_draft(did, fresh_target_ref=expected)
-        except PermissionError:
-            self._draft_targets.pop(did, None)
-            self._approval_bindings.pop(did, None)
-            return {"ok": False, "error": "draft_unavailable_or_target_mismatch", "draft_id": did}
-        self._draft_targets.pop(did, None)
-        binding = self._approval_bindings.pop(did, None)
-        if binding is not None:
-            if not self._resolve_binding(binding):
-                return {"ok": False, "error": "approval_unavailable", "draft_id": did}
-            return {"ok": True, "confirmed": True, "draft_id": did, "kind": kind, "target_ref": target_ref,
-                    "result": {"resolved": binding.approval_id}}
-        if self._dispatcher is None:
-            return {"ok": False, "error": "dispatcher_unavailable", "draft_id": did}
-        runner = run_offloop if run_offloop is not None else asyncio.to_thread
-        try:
-            result = await runner(self._dispatcher, kind, target_ref, payload)
-        except Exception as exc:
-            return {"ok": False, "error": "dispatch_failed", "detail": str(exc)[:200], "draft_id": did}
-        return {"ok": True, "confirmed": True, "draft_id": did, "kind": kind, "target_ref": target_ref, "result": result}
+
+        async def _apply(kind: str, target_ref: str, payload: Any, binding: PreparedApproval | None) -> DraftCommitOutcome:
+            if binding is not None:
+                ok, _, _ = self.copilot.settle_approval(
+                    binding, dismiss_reason=binding.kind, resolution=binding.decision, include_deny_interrupt=False,
+                )
+                if not ok:
+                    return DraftCommitOutcome(False, did, kind, target_ref, error_code="approval_unavailable")
+                return DraftCommitOutcome(True, did, kind, target_ref, value={"resolved": binding.approval_id})
+            if self._dispatcher is None:
+                return DraftCommitOutcome(False, did, kind, target_ref, error_code="dispatcher_unavailable")
+            runner = run_offloop if run_offloop is not None else asyncio.to_thread
+            try:
+                return DraftCommitOutcome(True, did, kind, target_ref, value=await runner(self._dispatcher, kind, target_ref, payload))
+            except Exception as exc:
+                return DraftCommitOutcome(False, did, kind, target_ref, error_code="dispatch_failed", detail=str(exc)[:200])
+
+        outcome = await self.copilot.commit_draft(_GENERIC_SCOPE, did, fresh_target_ref, _apply)
+        if not outcome.ok:
+            err: dict[str, Any] = {"ok": False, "error": outcome.error_code, "draft_id": outcome.draft_id}
+            if outcome.error_code == "dispatch_failed":
+                err["detail"] = outcome.detail
+            return err
+        return {"ok": True, "confirmed": True, "draft_id": outcome.draft_id,
+                "kind": outcome.kind, "target_ref": outcome.target_ref, "result": outcome.value}
 
     def cancel_action(self, draft_id: str) -> dict[str, Any]:
         """Cancel a generic draft without executing it."""
         did = str(draft_id or "").strip()
-        canceled = self._hub.cancel_draft(did)
-        self._draft_targets.pop(did, None)
-        self._approval_bindings.pop(did, None)
+        canceled = self.copilot.cancel_scoped_draft(_GENERIC_SCOPE, did)
         return {"ok": canceled, "canceled": canceled, "draft_id": did}
 
     def close(self) -> None:

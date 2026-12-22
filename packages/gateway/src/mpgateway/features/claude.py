@@ -26,11 +26,10 @@ from mpgateway_offload.claude_code_requests import (ABSENT, PROTOCOLS, RULES, VE
 from mpgateway_offload.offload_eval import Invalid
 
 from .claude_runtime import extract_bunaot_features, is_bunaot_binary, sync_claude_runtime
-from .record import SyncOutcome, read_record, write_record_inplace
+from .record import SyncOutcome, load_revision, publish_record
 
 VENDOR_DIR = Path(__file__).resolve().parent / "vendor"
 EXTRACTOR = VENDOR_DIR / "claude_features.mjs"
-VENDOR_LOCK = VENDOR_DIR / "vendor.lock.json"
 DEFAULT_NODE_CANDIDATES = (Path("/opt/homebrew/bin/node"), Path("/usr/local/bin/node"))
 DEFAULT_CLAUDE_CANDIDATES = (Path("/opt/homebrew/bin/claude"), Path("/usr/local/bin/claude"))
 _VERSION_DIR = re.compile(r"\A\d+(?:\.\d+)+\Z")
@@ -95,16 +94,6 @@ def locate_node(node: Path | str | None = None,
     if local_node.is_file():
         return local_node
     raise ExtractorError("node_not_found")
-
-
-def verify_vendor_lock(vendor_dir: Path = VENDOR_DIR) -> dict[str, dict[str, Any]]:
-    """Verify vendored parser files exist and match SHA-256 and byte counts in ``vendor.lock.json``."""
-    lock = json.loads((vendor_dir / "vendor.lock.json").read_text(encoding="utf-8"))
-    for filename, meta in lock.items():
-        data = (vendor_dir / filename).read_bytes()
-        if len(data) != meta["bytes"] or hashlib.sha256(data).hexdigest() != meta["sha256"]:
-            raise ExtractorError(f"vendor_checksum_mismatch:{filename}")
-    return lock
 
 
 def extract(
@@ -180,13 +169,11 @@ def sync(
     candidates: Sequence[Path] = DEFAULT_CLAUDE_CANDIDATES,
 ) -> SyncOutcome:
     """Re-extract Claude Code features into ``path`` in place (``check=True`` never writes)."""
-    target = Path(path)
-    try:
-        config = validate_signatures(read_record(target))
-    except (Invalid, OSError, ValueError) as exc:
-        return SyncOutcome("failed", False,
-                           f"claude definitions unreadable ({type(exc).__name__}: {exc}); nothing changed",
-                           exit_code=1)
+    prior, err = load_revision(path, validate_signatures, label="claude definitions", include_detail=True)
+    if err is not None:
+        return err
+    assert prior is not None
+    config = prior.doc
     previous = config.get("extracted") or {}
     runtime_record: dict[str, Any] | None = None
     runtime_err: str | None = None
@@ -237,12 +224,9 @@ def sync(
     except Invalid as exc:
         return SyncOutcome("failed", False, f"extracted record invalid ({exc}); definitions unchanged", exit_code=1)
 
-    if not check:
-        try:
-            write_record_inplace(target, updated, validate_signatures)
-        except BaseException as exc:  # noqa: BLE001
-            return SyncOutcome("failed", False, f"write failed and was restored ({type(exc).__name__}: {exc})",
-                               exit_code=1)
+    write_err = publish_record(prior, updated, validate_signatures, check=check, include_detail=True)
+    if write_err is not None:
+        return write_err
 
     version = client.get("version") or "unknown"
     details: dict[str, Any] = {"version": version, "features": sorted(report["features"]),

@@ -267,6 +267,14 @@ def cut_info(marker: str, offset: int, removed: int, block_index: int, mode: str
             "block_index": block_index, "mode": mode}
 
 
+def _find_cut(text: Any, block_index: int) -> tuple[str, dict[str, Any]] | None:
+    """Project an aggregate text cut to its kept prefix and diagnostic."""
+    if (offset := find_fabricated_turn(text)) is None:
+        return None
+    marker = text[offset:offset + 60].split("\n", 1)[0]
+    return text[:offset].rstrip("\n"), cut_info(marker, offset, len(text) - offset, block_index, "aggregate")
+
+
 def strip_fabricated_turn(message: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """Cut the first text block containing a fabricated turn and every block after it."""
     content = message.get("content")
@@ -275,20 +283,15 @@ def strip_fabricated_turn(message: dict[str, Any]) -> tuple[dict[str, Any], dict
     for index, block in enumerate(content):
         if not isinstance(block, Mapping) or block.get("type") != "text":
             continue
-        text = block.get("text")
-        cut = find_fabricated_turn(text)
-        if cut is None:
+        if (cut := _find_cut(block.get("text"), index)) is None:
             continue
-        head = text[:cut].rstrip("\n")
-        kept: list[Any] = [dict(b) if isinstance(b, Mapping) else b for b in content[:index]]
+        head, info = cut
+        kept = [dict(b) if isinstance(b, Mapping) else b for b in content[:index]]
         if head:
             kept.append({**block, "text": head})
-        if not kept:
-            kept = [{"type": "text", "text": ""}]
         has_tool = any(isinstance(b, Mapping) and b.get("type") == "tool_use" for b in kept)
-        out = {**message, "content": kept, "stop_reason": "tool_use" if has_tool else "end_turn"}
-        marker = text[cut:cut + 60].split("\n", 1)[0]
-        return out, cut_info(marker, cut, len(text) - cut, index, "aggregate")
+        return {**message, "content": kept or [{"type": "text", "text": ""}],
+                "stop_reason": "tool_use" if has_tool else "end_turn"}, info
     return message, None
 
 
@@ -309,36 +312,24 @@ def strip_fabricated_turn_openai(obj: dict[str, Any], path: str) -> tuple[dict[s
             for c_idx, part in enumerate(content):
                 if not isinstance(part, Mapping) or part.get("type") not in ("output_text", "text"):
                     continue
-                text = part.get("text")
-                cut = find_fabricated_turn(text)
-                if cut is None:
+                if (cut := _find_cut(part.get("text"), idx)) is None:
                     continue
-                head = text[:cut].rstrip("\n")
-                new_parts = [dict(p) if isinstance(p, Mapping) else p for p in content[:c_idx]]
-                new_parts.append({**part, "text": head})
-                new_output = [dict(o) if isinstance(o, Mapping) else o for o in output[:idx]]
-                new_output.append({**item, "content": new_parts})
-                out = {**obj, "output": new_output, "status": "completed"}
-                marker = text[cut:cut + 60].split("\n", 1)[0]
-                return out, cut_info(marker, cut, len(text) - cut, idx, "aggregate")
+                head, info = cut
+                kept_parts = [dict(p) if isinstance(p, Mapping) else p for p in content[:c_idx]]
+                kept_output = [dict(o) if isinstance(o, Mapping) else o for o in output[:idx]]
+                kept_output.append({**item, "content": [*kept_parts, {**part, "text": head}]})
+                return {**obj, "output": kept_output, "status": "completed"}, info
         return obj, None
     choices = obj.get("choices")
     if not isinstance(choices, list) or not choices or not isinstance(choices[0], Mapping):
         return obj, None
     choice = choices[0]
     message = choice.get("message")
-    if not isinstance(message, Mapping):
+    if not isinstance(message, Mapping) or (cut := _find_cut(message.get("content"), 0)) is None:
         return obj, None
-    text = message.get("content")
-    cut = find_fabricated_turn(text)
-    if cut is None:
-        return obj, None
-    head = text[:cut].rstrip("\n")
-    new_message = {**message, "content": head}
-    new_choice = {**choice, "message": new_message, "finish_reason": "stop"}
-    out = {**obj, "choices": [new_choice, *choices[1:]]}
-    marker = text[cut:cut + 60].split("\n", 1)[0]
-    return out, cut_info(marker, cut, len(text) - cut, 0, "aggregate")
+    head, info = cut
+    new_choice = {**choice, "message": {**message, "content": head}, "finish_reason": "stop"}
+    return {**obj, "choices": [new_choice, *choices[1:]]}, info
 
 
 def _sse(event: str, data: Mapping[str, Any]) -> bytes:

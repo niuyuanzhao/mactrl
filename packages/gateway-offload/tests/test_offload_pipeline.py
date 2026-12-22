@@ -264,6 +264,15 @@ def test_decision_gate_two_stage_and_compaction() -> None:
     fb = DG.evaluate_stage2_fallback(r_pass, enabled=True)
     assert fb is not None and fb["verdict"] == "offload"
 
+    edge = DG.evaluate_gate_answers(
+        ans("known_information", 0.9, 0.05, 0.95, 0.05, "offload", 0.77996),
+        direct_offload_enabled=True, price_per_input_token_usd=0,
+    )
+    assert edge["verdict"] == "pass_to_stage2" and edge["cost_usd"] == 0
+    assert edge["summary"]["safe_route_conf"] == 0.78
+    assert DG.evaluate_stage2_fallback(edge, enabled=True, min_route_conf=0.78)["verdict"] == "offload"
+    assert DG.evaluate_stage2_fallback(edge, enabled=True, min_route_conf=0.78001) is None
+
     # Current-turn attached media skips Stage 1, historical media does not.
     req = _req()
     req["messages"][0]["content"] = [
@@ -280,6 +289,40 @@ def test_decision_gate_two_stage_and_compaction() -> None:
     ]
     probe_cur = P.classifier_body(req_cur, route="offload-classifier")
     assert DG.extract_decision_input(probe_cur) is None
+
+
+@pytest.mark.parametrize(("model", "expected"), [(None, DG.MODEL_ID), (" ", DG.MODEL_ID), (" custom ", "custom")])
+def test_decision_gate_pooled_payload_matches_unpooled(model: str | None, expected: str) -> None:
+    class DecisionClient:
+        async def exchange(self, policy, payload, *, interpret, **kwargs):
+            payloads.append(payload)
+            output = interpret({"usage": {"total_input_tokens": 50}, "answers": {
+                "category": {"choice": "reasoning"}, "safe_route": {"choice": "keep"},
+            }}, "bifrost")[1]
+            return "accepted", output, "bifrost", [], "request", 0, 0
+
+        def record_count(self, _key):
+            pass
+
+    payloads: list[dict[str, Any]] = []
+    policy = {"model": model, "limits": {"price_per_input_token_usd": 0}}
+    probe = P.classifier_body(_req(), route="offload-classifier")
+
+    async def exercise() -> None:
+        pool = pool_mod.PreparationPool()
+        gate = DG.make_decision_gate(DecisionClient(), policy_getter=lambda: policy, record_usage=lambda *_a, **_kw: None)
+        try:
+            plain = await gate(probe)
+            assert plain == await gate(probe, prep_pool=pool)
+            assert plain is not None and plain["summary"]["model"] == expected and plain["cost_usd"] == 0
+            assert payloads[0] == payloads[1] and payloads[0]["model"] == expected
+            policy["limits"]["max_decision_chars"] = 0
+            assert await gate(probe) is None and await gate(probe, prep_pool=pool) is None
+            assert len(payloads) == 2
+        finally:
+            pool.close(wait=True)
+
+    asyncio.run(exercise())
 
 
 # -- prep_pool & journal ----------------------------------------------------------------
@@ -407,7 +450,62 @@ def test_runtime_handoff_route_error_fallback_and_observe_mode(tmp_path: Path) -
     asyncio.run(exercise())
 
 
-def test_runtime_compaction_bypasses_offload_and_tool_provenance() -> None:
+def test_runtime_handoff_retrim_uses_candidate_limit_and_model_and_calibrates() -> None:
+    async def exercise() -> None:
+        def measure(payload: dict[str, Any]) -> int:
+            return len(E.encoded(payload)) // 4
+
+        heavier, lighter = "fakeprov/heavier", "fakeprov/lighter"
+        counters = {heavier: lambda payload: measure(payload) * 2, lighter: measure}
+        initial_limit = 2100
+        cfg = R.Config(_decl(), classifier_route="offload-classifier", offload_route="offload", human_guard=False,
+                       budget_tokens=initial_limit, measure=measure, measure_for_model=counters.get)
+        req = _req()
+        req["messages"][1:1] = [
+            {"role": role, "content": "mid " + "x" * 1600}
+            for role in ("assistant", "user", "assistant", "user")
+        ]
+        original = copy.deepcopy(req)
+        rows: list[dict[str, Any]] = []
+        callbacks = []
+
+        async def gate(_probe, **_kwargs):
+            return {"verdict": "offload", "reason": "direct_offload", "summary": {"category": "known_information"}}
+
+        async def route(_name, payload, _headers, _dialect, **kwargs):
+            assert kwargs["offload_handoff"], "must not fall back to the original route"
+            retrim = kwargs["retrim"]
+            callbacks.append(retrim)
+            if len(callbacks) == 1:
+                heavy, err, counted = await retrim(initial_limit, payload, heavier)
+                assert heavy is not None and err is None and counted and heavy["messages"] != original["messages"]
+                light, err, counted = await retrim(initial_limit, heavy, lighter)
+                assert light is not None and err is None and counted and light["messages"] == original["messages"]
+                assert (await retrim(initial_limit, light, heavier))[0] is heavy
+                return _FakeResp({}, status_code=400, headers={
+                    RT.ROUTE_ERROR_HEADER: "too_long", RT.TOO_LONG_LIMIT_HEADER: str(initial_limit),
+                    RT.TOO_LONG_TOKENS_HEADER: str(measure(light) + 900), RT.TOO_LONG_MODEL_HEADER: lighter,
+                })
+            assert retrim is callbacks[0], "the calibrated retry must reset and reuse the callback"
+            assert payload["messages"] != original["messages"]
+            trimmed, err, counted = await retrim(None, payload, lighter)
+            assert trimmed is payload and err is None and counted, "candidate without a limit must retain the calibrated cap"
+            assert await retrim(None, payload) == (payload, None, True)
+            return _FakeResp({"done": True})
+
+        pool = pool_mod.PreparationPool()
+        try:
+            runner = RT.build_runner(cfg, pool=pool, record=rows, decision_gate=gate, apply=True)
+            result = await runner(req, {}, len(E.encoded(req)), route)
+            assert len(callbacks) == 2 and result.status_code == 200 and req == original
+            assert rows[0]["handoff_elided"] > 0 and rows[0]["decision_gate"] == {"category": "known_information"}
+        finally:
+            pool.close(wait=True)
+
+    asyncio.run(exercise())
+
+
+def test_runtime_compaction_bypasses_offload() -> None:
     async def exercise() -> None:
         pool = pool_mod.PreparationPool(workers=1, queued=2)
         cfg = R.Config(_decl(), classifier_route="offload-classifier", offload_route="offload", human_guard=False)
@@ -424,14 +522,35 @@ def test_runtime_compaction_bypasses_offload_and_tool_provenance() -> None:
         pool.close()
 
     asyncio.run(exercise())
-    prov = RT.tool_provenance(
-        _req("Run pytest -q on tests/"),
-        {"content": [
-            {"type": "tool_use", "name": "Bash", "input": {"command": "pytest -q"}},
-            {"type": "tool_use", "name": "Bash", "input": {"command": "invented --flag"}},
-        ]},
-    )
-    assert prov[0]["arg_in_history"] is True and prov[1]["arg_in_history"] is False
+
+
+@pytest.mark.parametrize(("quote", "target"), [
+    ("148 tests green, 56 mutants killed", "offload"),
+    ("180 tests green, 40 mutants killed", "reasoning"),
+])
+def test_runtime_requires_verified_recitation_for_handoff(quote: str, target: str) -> None:
+    async def exercise() -> None:
+        pool = pool_mod.PreparationPool(workers=1, queued=2)
+        cfg = R.Config(_decl(), classifier_route="offload-classifier", offload_route="offload", human_guard=False)
+        request = _req()
+        verdict = _verdict(recited=[{"claim": quote, "ref": "/messages/0/content", "quote": quote}])
+        routes: list[str] = []
+
+        async def run_route(route: str, payload: dict[str, Any], headers: dict[str, str], dialect: str, **kw: Any) -> Any:
+            routes.append(route)
+            if kw.get("internal_classifier"):
+                return _FakeResp(_reply(verdict))
+            assert payload == {**request, "model": target}
+            return _FakeResp({"ok": True})
+
+        handler = RT.build_runner(cfg, pool=pool, apply=True)
+        try:
+            await handler(request, {}, len(E.encoded(request)), run_route)
+            assert routes == ["offload-classifier", target]
+        finally:
+            pool.close(wait=True)
+
+    asyncio.run(exercise())
 
 
 def test_decision_gate_compacts_repeated_mid_system_and_large_plan_into_window() -> None:
@@ -559,3 +678,171 @@ def test_runtime_stage1_required_probe_size_guard_and_stage2_breaker(tmp_path: P
 
     asyncio.run(exercise())
 
+
+def test_wave2d_negative_controls_retrim_byte_fallback_and_offloop_pools(monkeypatch: pytest.MonkeyPatch) -> None:
+    # 1) Row W latent bug fix: retrim_probe_for_budget with no measure/classifier_measure uses encoded() byte fallback.
+    big = "x" * 2000
+    req = _req("Report status.")
+    req["messages"] = [
+        {"role": "user", "content": "Lead spec: " + big},
+        {"role": "assistant", "content": "Mid 1: " + big},
+        {"role": "user", "content": "Mid 2: " + big},
+        {"role": "assistant", "content": "Done."},
+        {"role": "user", "content": "Report status."},
+    ]
+    cfg_no_measure = R.Config(_decl(), classifier_route="offload-classifier", offload_route="offload", human_guard=False)
+    step = R.plan(req, config=cfg_no_measure)
+    assert "probe" in step
+    # Candidate limit generous enough after middle elision -> succeeds via encoded() fallback without NameError.
+    probe_bytes = len(E.encoded(step["probe"]))
+    fitted = R.retrim_probe_for_budget(req, cfg_no_measure, step, limit=probe_bytes // 3 + 50,
+                                       base_probe=step["probe"], base_meta={"elided": []})
+    assert fitted is not None
+    # Insufficient candidate limit -> returns None (refused).
+    assert R.retrim_probe_for_budget(req, cfg_no_measure, step, limit=10,
+                                     base_probe=step["probe"], base_meta={"elided": []}) is None
+
+    # 2) Row V: retrim_handoff rejects when eliding removes a cited message (without re-hashing).
+    measure = lambda b: max(1, len(E.encoded(b)) // 4)
+    cfg_m = R.Config(_decl(), classifier_route="offload-classifier", offload_route="offload",
+                     measure=measure, human_guard=False)
+    verdict_citing_mid = _verdict(
+        evidence=["/messages/4/content", "/messages/1/content"],
+        recited=[{"claim": "mid fact", "ref": "/messages/1/content", "quote": "Mid 1: " + "x" * 20}],
+    )
+    with pytest.raises(E.Invalid, match="offload_elided_cited_message"):
+        R.retrim_handoff(req, cfg_m, budget_tokens=max(1, measure(req) - 300), verdict=verdict_citing_mid)
+
+    # 3) Row J/S + Event-loop unblocking: Stage-1 extract runs on PreparationPool and respects busy / expiry.
+    async def exercise_offloop() -> None:
+        from mpcore.credentials import CredentialBroker, SecretRef
+        from mpcore.http_guard import EgressPolicy
+        from mpgateway_offload import decision_client as DC
+        from mpgateway_offload.decisions import validate_decision_policy
+        from starlette.requests import ClientDisconnect
+
+        # 3a) Stage-1 gate preparation runs off the event loop in PreparationPool.
+        pool = pool_mod.PreparationPool(workers=1, queued=0)
+        extract_threads: list[int] = []
+        main_tid = threading.get_ident()
+        real_extract = DG.extract_decision_input
+
+        def spy_extract(probe_body: Any, *, max_chars: int | None = None) -> str | None:
+            extract_threads.append(threading.get_ident())
+            return real_extract(probe_body, max_chars=max_chars)
+
+        monkeypatch.setattr(DG, "extract_decision_input", spy_extract)
+
+        class _GateClient:
+            async def __aenter__(self) -> _GateClient:
+                return self
+
+            async def __aexit__(self, *exc: Any) -> bool:
+                return False
+
+            async def post(self, url: str, *, headers: Any, json: Any, timeout: Any) -> Any:
+                import httpx
+                return httpx.Response(200, json={
+                    "usage": {"total_input_tokens": 50},
+                    "answers": {
+                        "category": {"choice": "reasoning", "confidence": 0.95},
+                        "new_judgment": {"noul": 0.9},
+                        "parameters_fixed": {"noul": 0.1},
+                        "context_ambiguous": {"noul": 0.1},
+                        "safe_route": {"choice": "keep", "confidence": 0.95},
+                    },
+                })
+
+        broker = CredentialBroker(env={"AI_KEY": "k-ai"})
+        dc = DC.DecisionTierClient(
+            broker=broker, aistudio_key=SecretRef(name="AI_KEY", source="env", location="AI_KEY"),
+            bifrost_vk=None, egress=EgressPolicy(allow_private=True),
+            client_factory=lambda: _GateClient(), resolver=lambda _h: ["10.0.0.5"],
+        )
+        pol = validate_decision_policy({"aistudio": {"url": "http://ai.invalid/v1beta/decisions"},
+                                        "bifrost": {"enabled": False}})
+        usage_calls: list[Any] = []
+        gate = DG.make_decision_gate(dc, policy_getter=lambda: pol,
+                                     record_usage=lambda *a, **kw: usage_calls.append((a, kw)), pool=pool)
+        probe = P.classifier_body(_req(), route="offload-classifier")
+        res = await gate(probe, remaining=5.0)
+        assert res is not None and res["verdict"] == "keep"
+        assert extract_threads and extract_threads[-1] != main_tid, "Stage-1 extract must run off-loop"
+        assert len(usage_calls) == 1, "Usage must be recorded exactly once"
+
+        # 3b) Stage-1 gate returns None cleanly when pool is busy (zero effects / no crash).
+        hold = threading.Event()
+        entered = threading.Event()
+
+        def blocker() -> None:
+            entered.set()
+            hold.wait(2.0)
+
+        busy_task = asyncio.create_task(pool.run(blocker, deadline=time.monotonic() + 5.0))
+        while not entered.is_set():
+            await asyncio.sleep(0.005)
+        try:
+            assert await gate(probe, remaining=5.0) is None
+            assert len(usage_calls) == 1
+        finally:
+            hold.set()
+            await busy_task
+
+        # 3c) Stage-2 probe byte-cap encoding runs on PreparationPool (pool busy -> preparation_pool_full, no upstream call).
+        entered.clear()
+        hold.clear()
+        cls_called = False
+
+        async def run_route(route: str, payload: dict[str, Any], headers: dict[str, str], dialect: str, **kw: Any) -> Any:
+            nonlocal cls_called
+            if kw.get("internal_classifier"):
+                cls_called = True
+            return _FakeResp({"ok": True})
+
+        # First prepare succeeds, then fill pool during decision_gate so Stage-2 size check hits WorkBusy.
+        busy_holder: list[asyncio.Task[Any]] = []
+
+        async def gate_that_fills_pool(_probe: Any, *, remaining: float = 5.0) -> dict[str, Any]:
+            t = asyncio.create_task(pool.run(blocker, deadline=time.monotonic() + 5.0))
+            busy_holder.append(t)
+            while not entered.is_set():
+                await asyncio.sleep(0.005)
+            return {"verdict": "pass_to_stage2", "reason": "stage1_eligible_known_information", "summary": {}}
+
+        rows: list[dict[str, Any]] = []
+        handler = RT.build_runner(
+            cfg_no_measure, pool=pool, record=rows, decision_gate=gate_that_fills_pool,
+            max_stage2_probe_bytes=999_999, apply=True, hold_budget_s=5.0,
+        )
+        try:
+            kept = await handler(_req(), {}, 100, run_route, passthrough_when_kept=True)
+            assert kept is None and cls_called is False
+            assert rows[-1]["basis"] == "classifier_unavailable" and rows[-1]["error"] == "preparation_pool_full"
+        finally:
+            hold.set()
+            if busy_holder:
+                await busy_holder[0]
+
+        # 3d) Disconnect under load propagates ClientDisconnect immediately.
+        async def slow_route(route: str, payload: dict[str, Any], headers: dict[str, str], dialect: str, **kw: Any) -> Any:
+            await asyncio.sleep(5.0)
+            return _FakeResp({"ok": True})
+
+        disc_flag = [False]
+
+        async def is_disc() -> bool:
+            return disc_flag[0]
+
+        h_disc = RT.build_runner(cfg_no_measure, pool=pool, apply=True, hold_budget_s=5.0)
+
+        async def trigger_disc() -> None:
+            await asyncio.sleep(0.05)
+            disc_flag[0] = True
+
+        trig = asyncio.create_task(trigger_disc())
+        with pytest.raises(ClientDisconnect):
+            await h_disc(_req(), {}, 100, slow_route, is_disconnected=is_disc)
+        await trig
+        pool.close(wait=True)
+
+    asyncio.run(exercise_offloop())

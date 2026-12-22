@@ -20,9 +20,10 @@ from __future__ import annotations
 import asyncio
 import collections
 import copy
-import json
+import inspect
 import time
 from collections.abc import Awaitable, Callable, Mapping
+from functools import partial
 from typing import Any
 
 from starlette.requests import ClientDisconnect
@@ -32,7 +33,6 @@ from . import offload_router as R
 from . import prep_pool as pool_mod
 from .offload_eval import Invalid, encoded, loads
 
-VERSION = "offload-runtime-v3"
 ROUTE_ERROR_HEADER = "x-ucp-route-error"
 TOO_LONG_TOKENS_HEADER = "x-ucp-too-long-tokens"
 TOO_LONG_LIMIT_HEADER = "x-ucp-too-long-limit"
@@ -72,28 +72,6 @@ def _too_long_numbers(response: Any) -> tuple[int | None, int | None]:
 def _too_long_model(response: Any) -> str | None:
     value = _header(getattr(response, "headers", None), TOO_LONG_MODEL_HEADER)
     return value.strip() if isinstance(value, str) and value.strip() else None
-
-
-def tool_provenance(request: Mapping[str, Any], answer: bytes | Mapping[str, Any]) -> list[dict[str, Any]]:
-    """For each ``tool_use`` in ``answer``, report whether its longest string argument appears verbatim in ``request``."""
-    try:
-        haystack = encoded(request).decode("utf-8", "replace")
-    except Exception:  # noqa: BLE001
-        return []
-    try:
-        parsed = json.loads(answer.decode("utf-8")) if isinstance(answer, bytes) else answer
-        content = (parsed or {}).get("content") or []
-    except Exception:  # noqa: BLE001
-        return []
-    out: list[dict[str, Any]] = []
-    for block in content:
-        if not isinstance(block, dict) or block.get("type") != "tool_use":
-            continue
-        strings = [v for v in (block.get("input") or {}).values() if isinstance(v, str)]
-        longest = max(strings, key=len) if strings else ""
-        out.append({"name": block.get("name"), "arg_chars": len(longest),
-                    "arg_in_history": bool(longest) and longest in haystack})
-    return out
 
 
 def _journal_row(decision: Mapping[str, Any], *, apply: bool, held_s: float, request_bytes: int,
@@ -140,7 +118,7 @@ def _journal_row(decision: Mapping[str, Any], *, apply: bool, held_s: float, req
     return row
 
 
-async def _response_body_bytes(response: Any) -> bytes:
+def _response_body_bytes(response: Any) -> bytes:
     body = getattr(response, "body", None)
     if isinstance(body, (bytes, bytearray)):
         return bytes(body)
@@ -244,6 +222,14 @@ class Stage2Breaker:
         }
 
 
+def _accepts_prep_pool(fn: Any) -> bool:
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(p.name == "prep_pool" or p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+
+
 def build_runner(
     config: R.Config,
     *,
@@ -267,6 +253,8 @@ def build_runner(
     if not isinstance(hold_budget_s, (int, float)) or isinstance(hold_budget_s, bool) or hold_budget_s <= 0:
         raise Invalid("invalid_hold_budget")
     tracked_shadows: set[asyncio.Task[Any]] = shadow_tasks if shadow_tasks is not None else set()
+
+    gate_accepts_pool = callable(decision_gate) and _accepts_prep_pool(decision_gate)
 
     def remember(decision: Mapping[str, Any], *, held_s: float, request_bytes: int, elided: int = 0,
                  fell_back: bool = False, timings: Mapping[str, float] | None = None) -> None:
@@ -309,11 +297,7 @@ def build_runner(
         snapshot._budget_tokens = budget
         snapshot._fast_path_budget_tokens = lambda: fast_budget
 
-        async def run_before(fn: Callable[..., Any], *args: Any) -> Any:
-            pool_mod.require_time(deadline)
-            result = await pool.run(fn, *args, deadline=deadline)
-            pool_mod.require_time(deadline)
-            return result
+        run_before = partial(pool.run, deadline=deadline)
 
         async def call_route(target_route: str, req_body: dict[str, Any], *, internal: bool = False,
                              handoff: bool = False, retrim: Any = None, enforce_deadline: bool = False) -> Any:
@@ -358,92 +342,90 @@ def build_runner(
             decision = step["final"]
         else:
             gate_meta: dict[str, Any] | None = None
+
+            def gate_handoff(reason: str, summary: Any) -> dict[str, Any]:
+                try:
+                    return R._handoff(body, snapshot, "decision_gate:" + reason,
+                                      budget_tokens=step.get("budget_tokens", R.UNSET),
+                                      source=step.get("source"), decision_gate=summary)
+                except Invalid as h_exc:
+                    return R._keep(body, "handoff_unsafe:" + str(h_exc), source=step.get("source"),
+                                   error=str(h_exc), decision_gate=summary)
+
+            async def resolve(fn: Callable[..., dict[str, Any]], *args: Any) -> dict[str, Any]:
+                resolve_started = time.monotonic()
+                try:
+                    return await run_before(fn, *args)
+                finally:
+                    timings["resolve"] += time.monotonic() - resolve_started
+
+            def failure_code(exc: Exception) -> str:
+                return ("hold_budget_exhausted" if isinstance(exc, pool_mod.WorkExpired) else
+                        "preparation_pool_full" if isinstance(exc, pool_mod.WorkBusy) else
+                        (str(exc) or type(exc).__name__) if isinstance(exc, Invalid) else type(exc).__name__)
+
+            async def run_fallback(pol_doc: Mapping[str, Any] | None, default: dict[str, Any]) -> dict[str, Any]:
+                fb = _DG.evaluate_stage2_fallback(gate_meta, policy=pol_doc) if time.monotonic() < deadline else None
+                if fb is None:
+                    return default
+                try:
+                    return await resolve(gate_handoff, fb["reason"], fb["summary"])
+                except ClientDisconnect:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    return R.classifier_failed(body, source=step["source"], error=failure_code(exc))
+
             try:
-                remaining_s = deadline - time.monotonic()
-                if remaining_s <= 0:
-                    raise pool_mod.WorkExpired()
+                remaining_s = pool_mod.require_time(deadline)
                 if callable(decision_gate):
-                    gate_started = time.monotonic()
+                    gate_started, gate_budget = time.monotonic(), min(remaining_s, 6.0)
                     try:
-                        gate_meta = await asyncio.wait_for(
-                            decision_gate(step["probe"], remaining=min(remaining_s, 6.0)),
-                            timeout=min(remaining_s, 6.0))
+                        kw = {"remaining": gate_budget, **({"prep_pool": pool} if gate_accepts_pool else {})}
+                        gate_meta = await asyncio.wait_for(decision_gate(step["probe"], **kw), timeout=gate_budget)
                     except Exception:  # noqa: BLE001 - gate is an optimization, never fails the request
                         gate_meta = None
                     finally:
                         timings["decision_gate"] = time.monotonic() - gate_started
                 pool_mod.require_time(deadline)
-                def gate_handoff(reason: str, summary: Any) -> dict[str, Any]:
-                    try:
-                        return R._handoff(
-                            body, snapshot, "decision_gate:" + reason,
-                            budget_tokens=step.get("budget_tokens", R.UNSET),
-                            source=step.get("source"), decision_gate=summary)
-                    except Invalid as h_exc:
-                        return R._keep(
-                            body, "handoff_unsafe:" + str(h_exc), source=step.get("source"),
-                            error=str(h_exc), decision_gate=summary)
 
-                if isinstance(gate_meta, dict) and gate_meta.get("verdict") == "keep":
-                    decision = R._keep(
-                        body, "decision_gate:" + str(gate_meta.get("reason") or "keep"),
-                        source=step.get("source"),
-                        decision_gate=gate_meta.get("summary") or {"reason": gate_meta.get("reason")})
-                elif isinstance(gate_meta, dict) and gate_meta.get("verdict") == "offload":
-                    gate_summary = gate_meta.get("summary") or {"reason": gate_meta.get("reason")}
-                    resolve_started = time.monotonic()
-                    try:
-                        decision = await run_before(
-                            gate_handoff, str(gate_meta.get("reason") or "offload"), gate_summary)
-                    finally:
-                        timings["resolve"] = time.monotonic() - resolve_started
+                gate_verdict = gate_meta.get("verdict") if isinstance(gate_meta, dict) else None
+                if gate_meta is not None and gate_verdict in ("keep", "offload"):
+                    reason = str(gate_meta.get("reason") or gate_verdict)
+                    summary = gate_meta.get("summary") or {"reason": gate_meta.get("reason")}
+                    if gate_verdict == "keep":
+                        decision = R._keep(body, "decision_gate:" + reason, source=step.get("source"), decision_gate=summary)
+                    else:
+                        decision = await resolve(gate_handoff, reason, summary)
                 else:
-                    pol = policy_getter() if callable(policy_getter) else None
-                    og_cfg = (pol.get("offload_gate") or {}) if isinstance(pol, Mapping) else {}
-                    s1_enabled = (True if not isinstance(pol, Mapping)
-                                  else (bool(pol.get("enabled", True)) and bool(og_cfg.get("enabled", True))))
-                    req_s1 = bool(og_cfg.get("require_stage1_for_stage2", require_stage1_for_stage2))
-                    s1_passed = isinstance(gate_meta, dict) and gate_meta.get("verdict") == "pass_to_stage2"
-                    remaining_s = deadline - time.monotonic()
-                    skip_stage2_basis: str | None = None
-                    if callable(decision_gate) and s1_enabled and req_s1 and not s1_passed:
-                        skip_stage2_basis = "decision_gate:stage1_unavailable_skip_stage2"
+                    pol_doc = policy_getter() if callable(policy_getter) else None
+                    og_cfg = (pol_doc.get("offload_gate") or {}) if isinstance(pol_doc, Mapping) else {}
+                    s1_on = True if not isinstance(pol_doc, Mapping) else (bool(pol_doc.get("enabled", True)) and bool(og_cfg.get("enabled", True)))
+                    s1_passed = gate_verdict == "pass_to_stage2"
+                    rem = deadline - time.monotonic()
+                    skip_basis: str | None = None
+                    if callable(decision_gate) and s1_on and bool(og_cfg.get("require_stage1_for_stage2", require_stage1_for_stage2)) and not s1_passed:
+                        skip_basis = "decision_gate:stage1_unavailable_skip_stage2"
                     elif stage2_breaker is not None and stage2_breaker.is_open():
-                        skip_stage2_basis = "classifier_skipped:stage2_breaker_open"
+                        skip_basis = "classifier_skipped:stage2_breaker_open"
                     elif callable(stage2_available) and not stage2_available():
-                        skip_stage2_basis = "classifier_skipped:classifier_pool_unavailable"
-                    elif remaining_s <= 0:
+                        skip_basis = "classifier_skipped:classifier_pool_unavailable"
+                    elif rem <= 0:
                         raise pool_mod.WorkExpired()
-                    elif remaining_s < float(min_stage2_remaining_s):
-                        skip_stage2_basis = "classifier_skipped:low_hold_budget"
-                    elif (isinstance(max_stage2_probe_bytes, int) and max_stage2_probe_bytes > 0
-                          and len(encoded(step["probe"])) > max_stage2_probe_bytes):
-                        skip_stage2_basis = "classifier_skipped:probe_too_large"
+                    elif rem < float(min_stage2_remaining_s):
+                        skip_basis = "classifier_skipped:low_hold_budget"
+                    elif isinstance(max_stage2_probe_bytes, int) and max_stage2_probe_bytes > 0 and await run_before(lambda: len(encoded(step["probe"]))) > max_stage2_probe_bytes:
+                        skip_basis = "classifier_skipped:probe_too_large"
 
-                    if skip_stage2_basis is not None:
-                        fb = (_DG.evaluate_stage2_fallback(gate_meta, policy=pol)
-                              if s1_passed and time.monotonic() < deadline else None)
-                        if fb is not None:
-                            resolve_started = time.monotonic()
-                            try:
-                                decision = await run_before(gate_handoff, fb["reason"], fb["summary"])
-                            finally:
-                                timings["resolve"] += time.monotonic() - resolve_started
-                        else:
-                            decision = R._keep(body, skip_stage2_basis, source=step.get("source"))
-                            if isinstance(gate_meta, dict) and gate_meta.get("summary"):
-                                decision["decision_gate"] = gate_meta["summary"]
+                    if skip_basis is not None:
+                        decision = R._keep(body, skip_basis, source=step.get("source"))
+                        if s1_passed:
+                            decision = await run_fallback(pol_doc, decision)
                     else:
                         base_probe = step["probe"]
-                        base_probe_meta = {
-                            "elided": list(step.get("elided") or []),
-                            "images_hidden": step.get("images_hidden") or 0,
-                            "documents_hidden": step.get("documents_hidden") or 0,
-                            "attached": step.get("attached") or 0,
-                        }
+                        base_meta = {"elided": list(step.get("elided") or []), "images_hidden": step.get("images_hidden") or 0,
+                                     "documents_hidden": step.get("documents_hidden") or 0, "attached": step.get("attached") or 0}
                         probe_cache: dict[tuple[int | None, str], tuple[dict[str, Any] | None, dict[str, Any], str | None, bool]] = {
-                            (None, ""): (base_probe, base_probe_meta, None, False),
-                        }
+                            (None, ""): (base_probe, base_meta, None, False)}
 
                         def _apply_probe_meta(meta_obj: Mapping[str, Any]) -> None:
                             nonlocal elided
@@ -452,35 +434,24 @@ def build_runner(
                             for key in ("images_hidden", "documents_hidden", "attached"):
                                 step[key] = meta_obj.get(key) or 0
 
-                        async def probe_retrim_cb(
-                            cand_budget: int | None,
-                            current_body: dict[str, Any],
-                            cand_model: str | None = None,
-                        ) -> tuple[dict[str, Any] | None, str | None, bool]:
+                        async def probe_retrim_cb(cand_budget: int | None, _cur: dict[str, Any],
+                                                  cand_model: str | None = None) -> tuple[dict[str, Any] | None, str | None, bool]:
                             if cand_budget is None:
                                 step["probe"] = base_probe
-                                _apply_probe_meta(base_probe_meta)
+                                _apply_probe_meta(base_meta)
                                 return base_probe, None, False
                             model_key = str(cand_model or "").split("(", 1)[0].strip()
-                            cache_key = (cand_budget, model_key)
-                            if cache_key not in probe_cache:
+                            ck = (cand_budget, model_key)
+                            if ck not in probe_cache:
                                 try:
                                     fitted = await run_before(
-                                        lambda: R.retrim_probe_for_budget(
-                                            body, snapshot, step, limit=cand_budget,
-                                            model=model_key or None,
-                                            base_probe=base_probe, base_meta=base_probe_meta))
-                                except Invalid as exc:
-                                    probe_cache[cache_key] = (None, base_probe_meta, str(exc), True)
-                                except (pool_mod.WorkExpired, pool_mod.WorkBusy) as exc:
-                                    probe_cache[cache_key] = (None, base_probe_meta, type(exc).__name__, True)
+                                        lambda: R.retrim_probe_for_budget(body, snapshot, step, limit=cand_budget,
+                                                                          model=model_key or None, base_probe=base_probe, base_meta=base_meta))
+                                except (Invalid, pool_mod.WorkExpired, pool_mod.WorkBusy) as exc:
+                                    probe_cache[ck] = (None, base_meta, str(exc) if isinstance(exc, Invalid) else type(exc).__name__, True)
                                 else:
-                                    if fitted is None:
-                                        probe_cache[cache_key] = (
-                                            None, base_probe_meta, "probe_exceeds_candidate_budget", True)
-                                    else:
-                                        probe_cache[cache_key] = (fitted[0], fitted[1], None, True)
-                            p_body, p_meta, p_err, p_counted = probe_cache[cache_key]
+                                    probe_cache[ck] = (None, base_meta, "probe_exceeds_candidate_budget", True) if fitted is None else (fitted[0], fitted[1], None, True)
+                            p_body, p_meta, p_err, p_counted = probe_cache[ck]
                             if p_err is None and p_body is not None:
                                 step["probe"] = p_body
                                 _apply_probe_meta(p_meta)
@@ -488,90 +459,43 @@ def build_runner(
 
                         classify_started = time.monotonic()
                         try:
+                            rem = pool_mod.require_time(deadline)
                             probe_resp = await asyncio.wait_for(
                                 call_route(str(snapshot.classifier_route), step["probe"], internal=True,
-                                           retrim=probe_retrim_cb, enforce_deadline=True),
-                                timeout=remaining_s)
+                                           retrim=probe_retrim_cb, enforce_deadline=True), timeout=rem)
                             pool_mod.require_time(deadline)
                             status = getattr(probe_resp, "status_code", None)
                             if status == 400 and _route_error(probe_resp) == "too_long":
                                 limit, reported = _too_long_numbers(probe_resp)
-                                redo = None
-                                if limit is not None and time.monotonic() < deadline:
-                                    redo = await run_before(
-                                        lambda: R.retrim_probe(body, snapshot, step, limit=limit,
-                                                               reported_tokens=reported))
+                                redo = (await run_before(lambda: R.retrim_probe(body, snapshot, step, limit=limit, reported_tokens=reported))
+                                        if limit is not None and time.monotonic() < deadline else None)
                                 if redo is not None:
-                                    probe_new, meta_new = redo
-                                    step["probe"] = probe_new
-                                    _apply_probe_meta(meta_new)
-                                    remaining_s = deadline - time.monotonic()
-                                    if remaining_s <= 0:
-                                        raise pool_mod.WorkExpired()
+                                    step["probe"] = redo[0]
+                                    _apply_probe_meta(redo[1])
                                     probe_resp = await asyncio.wait_for(
-                                        call_route(str(snapshot.classifier_route), probe_new, internal=True,
-                                                   enforce_deadline=True),
-                                        timeout=remaining_s)
+                                        call_route(str(snapshot.classifier_route), redo[0], internal=True, enforce_deadline=True),
+                                        timeout=pool_mod.require_time(deadline))
                                     pool_mod.require_time(deadline)
                                     status = getattr(probe_resp, "status_code", None)
                         finally:
                             timings["classify"] = time.monotonic() - classify_started
                         if status != 200:
                             raise Invalid("classifier_http_" + str(status))
-                        answer_bytes = await _response_body_bytes(probe_resp)
-                        resolve_started = time.monotonic()
-                        try:
-                            decision = await run_before(finish, body, snapshot, step, answer_bytes)
-                        finally:
-                            timings["resolve"] = time.monotonic() - resolve_started
+                        decision = await resolve(finish, body, snapshot, step, _response_body_bytes(probe_resp))
                         if stage2_breaker is not None:
                             stage2_breaker.record(offloaded=(decision.get("action") == "offload"), failed=False)
-                        if isinstance(gate_meta, dict) and gate_meta.get("summary"):
-                            decision["decision_gate"] = gate_meta["summary"]
-            except TimeoutError:
-                if stage2_breaker is not None:
-                    stage2_breaker.record(offloaded=False, failed=True)
-                decision = R.classifier_failed(body, source=step["source"], error="hold_budget_exhausted")
-                if isinstance(gate_meta, dict) and gate_meta.get("summary"):
-                    decision["decision_gate"] = gate_meta["summary"]
-            except pool_mod.WorkBusy:
-                decision = R.classifier_failed(body, source=step["source"], error="preparation_pool_full")
-                if isinstance(gate_meta, dict) and gate_meta.get("summary"):
-                    decision["decision_gate"] = gate_meta["summary"]
             except ClientDisconnect:
                 raise
             except Exception as exc:  # noqa: BLE001
-                if stage2_breaker is not None:
+                busy, expired = isinstance(exc, pool_mod.WorkBusy), isinstance(exc, TimeoutError)
+                if stage2_breaker is not None and not busy:
                     stage2_breaker.record(offloaded=False, failed=True)
-                err_code = str(exc) if isinstance(exc, Invalid) and str(exc) else type(exc).__name__
-                pol = policy_getter() if callable(policy_getter) else None
-                fb = (_DG.evaluate_stage2_fallback(gate_meta, policy=pol)
-                      if time.monotonic() < deadline else None)
-                if fb is not None:
-                    resolve_started = time.monotonic()
-                    try:
-                        decision = await run_before(gate_handoff, fb["reason"], fb["summary"])
-                    except pool_mod.WorkExpired:
-                        decision = R.classifier_failed(body, source=step["source"], error="hold_budget_exhausted")
-                        if isinstance(gate_meta, dict) and gate_meta.get("summary"):
-                            decision["decision_gate"] = gate_meta["summary"]
-                    except pool_mod.WorkBusy:
-                        decision = R.classifier_failed(body, source=step["source"], error="preparation_pool_full")
-                        if isinstance(gate_meta, dict) and gate_meta.get("summary"):
-                            decision["decision_gate"] = gate_meta["summary"]
-                    except ClientDisconnect:
-                        raise
-                    except Exception as h_exc:  # noqa: BLE001
-                        h_err = str(h_exc) if isinstance(h_exc, Invalid) and str(h_exc) else type(h_exc).__name__
-                        decision = R.classifier_failed(body, source=step["source"], error=h_err)
-                        if isinstance(gate_meta, dict) and gate_meta.get("summary"):
-                            decision["decision_gate"] = gate_meta["summary"]
-                    finally:
-                        timings["resolve"] += time.monotonic() - resolve_started
-                else:
-                    decision = R.classifier_failed(body, source=step["source"], error=err_code)
-                    if isinstance(gate_meta, dict) and gate_meta.get("summary"):
-                        decision["decision_gate"] = gate_meta["summary"]
+                err = "hold_budget_exhausted" if expired else failure_code(exc)
+                decision = R.classifier_failed(body, source=step["source"], error=err)
+                if not (busy or expired):
+                    decision = await run_fallback(policy_getter() if callable(policy_getter) else None, decision)
+            if isinstance(gate_meta, dict) and gate_meta.get("summary"):
+                decision.setdefault("decision_gate", gate_meta["summary"])
 
         held = time.monotonic() - started
         handoff = bool(apply and not decision["body_unchanged"])
@@ -580,36 +504,48 @@ def build_runner(
         if handoff:
             initial_budget = step.get("budget_tokens", snapshot.budget_tokens)
             verdict = (decision.get("classifier") or {}).get("verdict")
-            cache: dict[Any, tuple[dict[str, Any] | None, int, str | None]] = {
-                initial_budget: (decision["body"], decision.get("handoff_elided") or 0, None)}
-            state = {"budget": initial_budget, "body": decision["body"]}
 
-            async def retrim_cb(cand_budget: int | None, current_body: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None, bool]:
-                counted = bool(cand_budget is not None and callable(snapshot.measure))
-                if cand_budget == state["budget"]:
+            cap: int | None = None
+            calibrated_model = ""
+            active_key: tuple[int | None, str] = (initial_budget, "")
+            initial_body = decision["body"]
+            cache: dict[tuple[int | None, str], tuple[dict[str, Any] | None, int, str | None]] = {
+                active_key: (initial_body, decision.get("handoff_elided") or 0, None),
+            }
+
+            async def retrim_cb(cand_budget: int | None, current_body: dict[str, Any],
+                                cand_model: str | None = None) -> tuple[dict[str, Any] | None, str | None, bool]:
+                nonlocal active_key
+                limit = min(cand_budget, cap) if cap is not None and cand_budget is not None else cap or cand_budget
+                model = ""
+                if limit is not None and callable(snapshot.measure_for_model):
+                    model = (cand_model or "").split("(", 1)[0].strip() or calibrated_model
+                key = (limit, model)
+                measure = snapshot.measure_for_model(model) if model else None
+                counted = cap is not None or (limit is not None and (callable(measure) or callable(snapshot.measure)))
+                if key == active_key:
                     return current_body, None, counted
-                if cand_budget not in cache:
+                if key not in cache:
+                    trim_config = snapshot
+                    if callable(measure):
+                        trim_config = copy.copy(snapshot)
+                        trim_config.measure = measure
                     try:
-                        cand_body, count = await run_before(
-                            lambda: R.retrim_handoff(body, snapshot, budget_tokens=cand_budget,
-                                                     target_route=decision.get("target_route"), verdict=verdict))
-                        cache[cand_budget] = (cand_body, count, None)
-                    except Invalid as exc:
-                        cache[cand_budget] = (None, 0, str(exc))
-                    except (pool_mod.WorkExpired, pool_mod.WorkBusy) as exc:
-                        cache[cand_budget] = (None, 0, type(exc).__name__)
-                b, count, err = cache[cand_budget]
+                        trimmed, count = await run_before(R.retrim_handoff, body, trim_config, budget_tokens=limit,
+                                                          target_route=decision.get("target_route"), verdict=verdict)
+                        cache[key] = trimmed, count, None
+                    except (Invalid, pool_mod.WorkExpired, pool_mod.WorkBusy) as exc:
+                        cache[key] = None, 0, str(exc) if isinstance(exc, Invalid) else type(exc).__name__
+                trimmed, count, err = cache[key]
                 if err is None:
-                    state["budget"] = cand_budget
-                    state["body"] = b
+                    active_key = key
                     decision["handoff_elided"] = count
-                return b, err, counted
+                return trimmed, err, counted
 
             try:
                 pool_mod.require_time(deadline)
-                response = await call_route(
-                    str(decision["target_route"]), decision["body"],
-                    handoff=True, retrim=retrim_cb, enforce_deadline=True)
+                response = await call_route(str(decision["target_route"]), decision["body"],
+                                            handoff=True, retrim=retrim_cb, enforce_deadline=True)
             except pool_mod.WorkExpired:
                 prev_gate = decision.get("decision_gate")
                 decision = R.classifier_failed(body, source=step.get("source"), error="hold_budget_exhausted")
@@ -619,60 +555,32 @@ def build_runner(
                 response = await keep_response()
 
             if handoff:
-                handoff_status = getattr(response, "status_code", 200)
-                route_error = _route_error(response)
+                handoff_status, route_error = getattr(response, "status_code", 200), _route_error(response)
                 if handoff_status == 400 and route_error == "too_long":
                     h_limit, h_reported = _too_long_numbers(response)
-                    h_model = _too_long_model(response)
                     if h_limit is not None and h_limit == initial_budget:
-                        sent_body = cache[initial_budget][0]
-                        assert sent_body is not None
+                        model = (_too_long_model(response) or "").split("(", 1)[0].strip()
+                        sent_key = (h_limit, model) if model else active_key
+                        sent_body = cache.get(sent_key, (None, 0, None))[0] if sent_key[0] == h_limit else None
                         try:
-                            cal = await run_before(
-                                lambda: R.calibrate_handoff(
-                                    body, snapshot, sent_body=sent_body, limit=h_limit,
-                                    reported_tokens=h_reported, model=h_model,
-                                    target_route=decision.get("target_route"), verdict=verdict))
+                            cal = await run_before(R.calibrate_handoff, body, snapshot, sent_body=sent_body or initial_body,
+                                                   limit=h_limit, reported_tokens=h_reported, model=model or None,
+                                                   target_route=decision.get("target_route"), verdict=verdict)
                         except (Invalid, pool_mod.WorkExpired, pool_mod.WorkBusy):
                             cal = None
                         if cal is not None:
-                            cal_body, cal_count, cal_budget = cal
-                            decision["body"] = cal_body
-                            decision["handoff_elided"] = cal_count
-                            cal_cache: dict[Any, tuple[dict[str, Any] | None, int, str | None]] = {
-                                cal_budget: (cal_body, cal_count, None)}
-                            cal_state = {"budget": cal_budget}
-
-                            async def cal_retrim(cand_budget: int | None, current_body: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None, bool]:
-                                eff = cal_budget if (cand_budget is None or cand_budget >= cal_budget) else cand_budget
-                                if eff == cal_state["budget"]:
-                                    return current_body, None, True
-                                if eff not in cal_cache:
-                                    try:
-                                        cb, cc = await run_before(
-                                            lambda: R.retrim_handoff(
-                                                body, snapshot, budget_tokens=eff,
-                                                target_route=decision.get("target_route"), verdict=verdict))
-                                        cal_cache[eff] = (cb, cc, None)
-                                    except Invalid as exc:
-                                        cal_cache[eff] = (None, 0, str(exc))
-                                    except (pool_mod.WorkExpired, pool_mod.WorkBusy) as exc:
-                                        cal_cache[eff] = (None, 0, type(exc).__name__)
-                                b, cnt, err = cal_cache[eff]
-                                if err is None:
-                                    cal_state["budget"] = eff
-                                    decision["handoff_elided"] = cnt
-                                return b, err, True
-
+                            cal_body, cal_count, cap = cal
+                            decision["body"], decision["handoff_elided"] = cal_body, cal_count
+                            calibrated_model = model if callable(snapshot.measure_for_model) else ""
+                            active_key = (cap, calibrated_model)
+                            cache = {active_key: (cal_body, cal_count, None)}
                             try:
-                                response = await call_route(
-                                    str(decision["target_route"]), cal_body,
-                                    handoff=True, retrim=cal_retrim, enforce_deadline=True)
+                                response = await call_route(str(decision["target_route"]), cal_body,
+                                                            handoff=True, retrim=retrim_cb, enforce_deadline=True)
                             except pool_mod.WorkExpired:
                                 pass
                             else:
-                                handoff_status = getattr(response, "status_code", 200)
-                                route_error = _route_error(response)
+                                handoff_status, route_error = getattr(response, "status_code", 200), _route_error(response)
                 if handoff_status != 200 or route_error:
                     response = await keep_response()
                     served_fallback = True
@@ -697,7 +605,7 @@ def build_runner(
                     cheap = await _invoke_run_route(
                         run_route, str(decision["target_route"]), shadow_body, shadow_headers
                     )
-                    shadow(decision, await _response_body_bytes(cheap))
+                    shadow(decision, _response_body_bytes(cheap))
                 except Exception as exc:  # noqa: BLE001
                     shadow(decision, b'{"shadow_error": "%s"}' % type(exc).__name__.encode())
 
@@ -768,9 +676,3 @@ def build_runner(
     handle.shadow_tasks = tracked_shadows  # type: ignore[attr-defined]
     handle.drain_shadows = drain_shadows  # type: ignore[attr-defined]
     return handle
-
-
-def describe() -> dict[str, Any]:
-    """Static summary of the offload runtime implementation."""
-    return {"version": VERSION, "router": R.VERSION,
-            "streaming": "routed by holding the prompt before the first upstream byte"}

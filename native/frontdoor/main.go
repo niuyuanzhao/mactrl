@@ -4,6 +4,7 @@
 package main
 
 import (
+	"cmp"
 	"container/list"
 	"context"
 	"crypto/rand"
@@ -99,7 +100,8 @@ type Gate struct {
 	current     worker
 	active      int
 	queue       list.List
-	storedBytes int64 // Includes spooled bodies still in use after admission.
+	queuedBytes int64 // Bytes charged to reservations still in the FIFO.
+	storedBytes int64 // Includes spool charges retained until handler cleanup.
 	cfg         config
 	spoolDir    string
 	transport   *http.Transport
@@ -184,7 +186,7 @@ func newGate(c config) (*Gate, error) {
 			p.Out.Header.Del("Te")
 			p.Out.Header.Del("Expect") // net/http handles Continue on the inbound socket.
 			p.Out.Trailer = nil
-			stripRequestControlHeaders(p.Out.Header)
+			stripInternalHeaders(p.Out.Header, true)
 			p.SetXForwarded()
 			p.Out.Header.Set(expectedHeader, x.worker.generation)
 		},
@@ -192,7 +194,7 @@ func newGate(c config) (*Gate, error) {
 			if r.StatusCode == http.StatusSwitchingProtocols {
 				return errors.New("unexpected upstream upgrade")
 			}
-			stripInternalHeaders(r.Header)
+			stripInternalHeaders(r.Header, false)
 			ctx := r.Request.Context()
 			x := ctx.Value(exchangeKey{}).(exchange)
 			if x.upload != nil {
@@ -272,20 +274,12 @@ func validID(id string) bool {
 	return true
 }
 
-func stripInternalHeaders(h http.Header) {
+// Only responses may carry worker X-UCP metadata across the proxy.
+func stripInternalHeaders(h http.Header, request bool) {
 	for name := range h {
 		lower := strings.ToLower(name)
-		if strings.HasPrefix(lower, "x-frontdoor-") || strings.HasPrefix(lower, "x-internal-") {
-			delete(h, name)
-		}
-	}
-}
-
-// Clients may not choose a worker generation or other control metadata.
-func stripRequestControlHeaders(h http.Header) {
-	stripInternalHeaders(h)
-	for name := range h {
-		if strings.HasPrefix(strings.ToLower(name), "x-ucp-") {
+		if strings.HasPrefix(lower, "x-frontdoor-") || strings.HasPrefix(lower, "x-internal-") ||
+			(request && strings.HasPrefix(lower, "x-ucp-")) {
 			delete(h, name)
 		}
 	}
@@ -293,7 +287,7 @@ func stripRequestControlHeaders(h http.Header) {
 
 // Informational responses and trailers bypass ReverseProxy's final-header cleanup.
 func stripUnforwardableHeaders(h http.Header) {
-	stripInternalHeaders(h)
+	stripInternalHeaders(h, false)
 	for _, value := range h.Values("Connection") {
 		for _, name := range strings.Split(value, ",") {
 			h.Del(strings.TrimSpace(name))
@@ -320,16 +314,29 @@ func (b *filteredResponseBody) Read(p []byte) (int, error) {
 
 type filteredResponseWriter struct {
 	http.ResponseWriter
-	timeout time.Duration
-	cancel  context.CancelCauseFunc
+	controller *http.ResponseController
+	timeout    time.Duration
+	cancel     context.CancelCauseFunc
 }
 
 func (w *filteredResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 func (w *filteredResponseWriter) armDeadline() error {
-	err := http.NewResponseController(w.ResponseWriter).SetWriteDeadline(time.Now().Add(w.timeout))
+	err := w.controller.SetWriteDeadline(time.Now().Add(w.timeout))
 	if err != nil {
 		w.cancel(err)
+	}
+	return err
+}
+
+func (w *filteredResponseWriter) withWriteDeadline(op func() error) error {
+	if err := w.armDeadline(); err != nil {
+		return err
+	}
+	defer w.controller.SetWriteDeadline(time.Time{})
+	err := op()
+	if err != nil {
+		w.cancel(err) // ReverseProxy can ignore flush errors; end its upstream read.
 	}
 	return err
 }
@@ -340,41 +347,27 @@ func (w *filteredResponseWriter) WriteHeader(code int) {
 	} else {
 		// ReverseProxy already removed upstream hop-by-hop headers. A local
 		// Connection: close and the rebuilt Trailer announcement must survive.
-		stripInternalHeaders(w.Header())
+		stripInternalHeaders(w.Header(), false)
 	}
-	if w.armDeadline() == nil {
-		defer http.NewResponseController(w.ResponseWriter).SetWriteDeadline(time.Time{})
+	_ = w.withWriteDeadline(func() error {
 		w.ResponseWriter.WriteHeader(code)
-	}
+		return nil
+	})
 }
 
 func (w *filteredResponseWriter) Write(p []byte) (int, error) {
-	if err := w.armDeadline(); err != nil {
-		return 0, err
-	}
-	defer http.NewResponseController(w.ResponseWriter).SetWriteDeadline(time.Time{})
-	n, err := w.ResponseWriter.Write(p)
-	if err != nil {
-		w.cancel(err)
-	}
+	var n int
+	err := w.withWriteDeadline(func() error {
+		var err error
+		n, err = w.ResponseWriter.Write(p)
+		return err
+	})
 	return n, err
 }
 
 func (w *filteredResponseWriter) Flush() { _ = w.FlushError() }
 
-func (w *filteredResponseWriter) FlushError() error {
-	if err := w.armDeadline(); err != nil {
-		return err
-	}
-	controller := http.NewResponseController(w.ResponseWriter)
-	defer controller.SetWriteDeadline(time.Time{})
-	err := controller.Flush()
-	if err != nil {
-		// ReverseProxy ignores flush errors. Cancel its upstream read explicitly.
-		w.cancel(err)
-	}
-	return err
-}
+func (w *filteredResponseWriter) FlushError() error { return w.withWriteDeadline(w.controller.Flush) }
 
 func privatePath(raw string) bool {
 	clean := path.Clean("/" + strings.TrimPrefix(raw, "/"))
@@ -390,12 +383,8 @@ func privatePath(raw string) bool {
 }
 
 func (g *Gate) snapshotLocked() status {
-	var queued int64
-	for e := g.queue.Front(); e != nil; e = e.Next() {
-		queued += e.Value.(*reservation).bytes
-	}
 	return status{Version: 1, InstanceID: g.id, State: g.state, Owner: g.owner, WorkerBoot: g.current.generation,
-		Target: g.current.target.String(), Active: g.active, Queued: g.queue.Len(), QueuedBytes: queued,
+		Target: g.current.target.String(), Active: g.active, Queued: g.queue.Len(), QueuedBytes: g.queuedBytes,
 		StoredBytes: g.storedBytes}
 }
 
@@ -419,16 +408,22 @@ func (g *Gate) admit(ctx context.Context) (*reservation, worker, error) {
 	return r, worker{}, nil
 }
 
+func (g *Gate) removeQueuedLocked(r *reservation) {
+	if r.entry != nil {
+		g.queue.Remove(r.entry)
+		r.entry = nil
+		g.queuedBytes -= r.bytes
+	}
+}
+
 func (g *Gate) pumpLocked() {
 	for g.state == serving && g.active < g.cfg.maxActive && g.queue.Len() != 0 {
-		e := g.queue.Front()
-		r := e.Value.(*reservation)
+		r := g.queue.Front().Value.(*reservation)
 		expired := r.ctx.Err() != nil
 		if !expired && !r.ready {
 			return // A ready follower cannot pass an uploading head.
 		}
-		g.queue.Remove(e)
-		r.entry = nil
+		g.removeQueuedLocked(r)
 		if !expired {
 			r.active = true
 			g.active++
@@ -440,9 +435,7 @@ func (g *Gate) pumpLocked() {
 func (g *Gate) release(r *reservation) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if r.entry != nil {
-		g.queue.Remove(r.entry)
-	}
+	g.removeQueuedLocked(r)
 	if r.active {
 		g.active--
 	}
@@ -478,6 +471,9 @@ func (g *Gate) spool(r *reservation, file *os.File, body *UploadBody) error {
 			}
 			r.bytes += int64(n)
 			g.storedBytes += int64(n)
+			if r.entry != nil { // An expired head can leave the FIFO during body.Read.
+				g.queuedBytes += int64(n)
+			}
 			g.mu.Unlock()
 			if _, writeErr := file.Write(buf[:n]); writeErr != nil {
 				return errQueueStorage
@@ -660,7 +656,8 @@ func writeJSON(w http.ResponseWriter, code int, value any) {
 func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx, cancelExchange := context.WithCancelCause(r.Context())
 	defer cancelExchange(nil)
-	filtered := &filteredResponseWriter{ResponseWriter: w, timeout: g.cfg.WriteChunkTimeout, cancel: cancelExchange}
+	filtered := &filteredResponseWriter{ResponseWriter: w, controller: http.NewResponseController(w),
+		timeout: g.cfg.WriteChunkTimeout, cancel: cancelExchange}
 	defer filtered.armDeadline() // Bound net/http's final flush after the handler returns.
 	w = filtered
 	if privatePath(r.URL.Path) {
@@ -1022,83 +1019,61 @@ func serve(ctx context.Context, c config) error {
 	}
 }
 
-type envSetting struct {
-	name, fallback string
-	allowZero      bool
-	seconds        bool
-}
-
-func envInt(getenv func(string) string, s envSetting) (int64, error) {
-	raw := getenv(s.name)
-	if raw == "" {
-		raw = s.fallback
-	}
-	n, err := strconv.ParseInt(raw, 10, 64)
-	if err != nil || n < 0 || (n == 0 && !s.allowZero) || n > 1<<40 || (s.seconds && n > 86400) {
-		return 0, fmt.Errorf("invalid_config:%s", s.name)
-	}
-	return n, nil
-}
-
-func envString(getenv func(string) string, name, fallback string) string {
-	if value := getenv(name); value != "" {
-		return value
-	}
-	return fallback
-}
+const (
+	controlSocketEnv     = "UCP_FRONT_CONTROL_SOCKET"
+	defaultControlSocket = "/run/ucp-frontdoor/control.sock"
+)
 
 // loadConfig reads UCP_FRONT_* environment defaults, then lets command-line flags override them.
 func loadConfig(args []string, getenv func(string) string) (config, error) {
-	c := config{
-		listen:        envString(getenv, "UCP_FRONT_LISTEN", ":9223"),
-		controlSocket: envString(getenv, "UCP_FRONT_CONTROL_SOCKET", "/run/ucp-frontdoor/control.sock"),
-		spoolDir:      getenv("UCP_FRONT_SPOOL_DIR"),
-		target:        envString(getenv, "UCP_FRONT_TARGET", "http://gateway:9223"),
-		generation:    getenv("UCP_FRONT_WORKER_BOOT"),
-	}
-	ints := []struct {
-		setting envSetting
-		set     func(int64)
+	var c config
+	const maxCount, maxSeconds = 1 << 40, 86400
+	fields := []struct {
+		dest                        any // *string, *int, *int64 or *time.Duration
+		env, flags, fallback, usage string
+		min, max                    int64 // Numeric environment bounds; durations are in seconds.
 	}{
-		{envSetting{"UCP_FRONT_MAX_QUEUE", "32", false, false}, func(n int64) { c.maxQueued = int(n) }},
-		{envSetting{"UCP_FRONT_MAX_ACTIVE", "64", false, false}, func(n int64) { c.maxActive = int(n) }},
-		{envSetting{"UCP_FRONT_MAX_BODY_BYTES", "67108864", false, false}, func(n int64) { c.maxBodyBytes = n }},
-		{envSetting{"UCP_FRONT_MAX_QUEUE_BYTES", "268435456", false, false}, func(n int64) { c.maxQueuedBytes = n }},
-		{envSetting{"UCP_FRONT_QUEUE_WAIT_SECONDS", "300", false, true}, func(n int64) { c.queueTimeout = time.Duration(n) * time.Second }},
-		{envSetting{"UCP_FRONT_UPLOAD_SECONDS", "120", false, true}, func(n int64) { c.uploadTimeout = time.Duration(n) * time.Second }},
-		{envSetting{"UCP_FRONT_CONNECT_SECONDS", "30", false, true}, func(n int64) { c.dialTimeout = time.Duration(n) * time.Second }},
-		{envSetting{"UCP_FRONT_RETRY_AFTER_SECONDS", "5", false, true}, func(n int64) { c.retryAfterSec = int(n) }},
-		{envSetting{"UCP_FRONT_RESPONSE_HEADER_SECONDS", "0", true, true}, func(n int64) { c.ResponseHeaderTimeout = time.Duration(n) * time.Second }},
-		{envSetting{"UCP_FRONT_WRITE_SECONDS", "30", false, true}, func(n int64) { c.WriteChunkTimeout = time.Duration(n) * time.Second }},
-	}
-	for _, field := range ints {
-		n, err := envInt(getenv, field.setting)
-		if err != nil {
-			return c, err
-		}
-		field.set(n)
+		{&c.listen, "UCP_FRONT_LISTEN", "listen", ":9223", "public listen address", 0, 0},
+		{&c.controlSocket, controlSocketEnv, "control-socket", defaultControlSocket, "absolute path in an owner-only control directory", 0, 0},
+		{&c.spoolDir, "UCP_FRONT_SPOOL_DIR", "spool-dir", "", "owner-only directory for queued request bodies", 0, 0},
+		{&c.target, "UCP_FRONT_TARGET", "target", "http://gateway:9223", "initial worker HTTP origin", 0, 0},
+		{&c.generation, "UCP_FRONT_WORKER_BOOT", "worker-boot worker-generation", "", "verified initial worker generation; empty starts in hold", 0, 0},
+		{&c.maxQueued, "UCP_FRONT_MAX_QUEUE", "max-queued max-queue", "32", "maximum waiting requests", 1, maxCount},
+		{&c.maxActive, "UCP_FRONT_MAX_ACTIVE", "max-active", "64", "maximum active requests", 1, maxCount},
+		{&c.maxBodyBytes, "UCP_FRONT_MAX_BODY_BYTES", "max-body-bytes", "67108864", "maximum bytes per upload", 1, maxCount},
+		{&c.maxQueuedBytes, "UCP_FRONT_MAX_QUEUE_BYTES", "max-queued-bytes", "268435456", "maximum bytes retained in the queue spool", 1, maxCount},
+		{&c.queueTimeout, "UCP_FRONT_QUEUE_WAIT_SECONDS", "queue-timeout", "300", "maximum time to upload and wait for admission", 1, maxSeconds},
+		{&c.uploadTimeout, "UCP_FRONT_UPLOAD_SECONDS", "upload-timeout", "120", "maximum upload duration", 1, maxSeconds},
+		{&c.dialTimeout, "UCP_FRONT_CONNECT_SECONDS", "connect-timeout", "30", "worker connect and TLS handshake timeout", 1, maxSeconds},
+		{&c.retryAfterSec, "UCP_FRONT_RETRY_AFTER_SECONDS", "retry-after-seconds", "5", "retry delay for queue saturation", 1, maxSeconds},
+		{&c.ResponseHeaderTimeout, "UCP_FRONT_RESPONSE_HEADER_SECONDS", "response-header-timeout", "0", "maximum wait for worker response headers; 0 disables", 0, maxSeconds},
+		{&c.WriteChunkTimeout, "UCP_FRONT_WRITE_SECONDS", "write-chunk-timeout", "30", "maximum time per downstream response write or flush", 1, maxSeconds},
 	}
 	fs := flag.NewFlagSet("frontdoor serve", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	fs.StringVar(&c.listen, "listen", c.listen, "public listen address")
-	fs.StringVar(&c.controlSocket, "control-socket", c.controlSocket, "absolute path in an owner-only control directory")
-	fs.StringVar(&c.spoolDir, "spool-dir", c.spoolDir, "owner-only directory for queued request bodies")
-	fs.StringVar(&c.target, "target", c.target, "initial worker HTTP origin")
-	for _, name := range []string{"worker-boot", "worker-generation"} {
-		fs.StringVar(&c.generation, name, c.generation, "verified initial worker generation; empty starts in hold")
+	for _, field := range fields {
+		raw := cmp.Or(getenv(field.env), field.fallback)
+		var n int64
+		if field.max != 0 {
+			var err error
+			n, err = strconv.ParseInt(raw, 10, 64)
+			if err != nil || n < field.min || n > field.max {
+				return c, fmt.Errorf("invalid_config:%s", field.env)
+			}
+		}
+		for _, name := range strings.Fields(field.flags) {
+			switch dest := field.dest.(type) {
+			case *string:
+				fs.StringVar(dest, name, raw, field.usage)
+			case *int:
+				fs.IntVar(dest, name, int(n), field.usage)
+			case *int64:
+				fs.Int64Var(dest, name, n, field.usage)
+			case *time.Duration:
+				fs.DurationVar(dest, name, time.Duration(n)*time.Second, field.usage)
+			}
+		}
 	}
-	fs.IntVar(&c.maxActive, "max-active", c.maxActive, "maximum active requests")
-	for _, name := range []string{"max-queued", "max-queue"} {
-		fs.IntVar(&c.maxQueued, name, c.maxQueued, "maximum waiting requests")
-	}
-	fs.IntVar(&c.retryAfterSec, "retry-after-seconds", c.retryAfterSec, "retry delay for queue saturation")
-	fs.Int64Var(&c.maxBodyBytes, "max-body-bytes", c.maxBodyBytes, "maximum bytes per upload")
-	fs.Int64Var(&c.maxQueuedBytes, "max-queued-bytes", c.maxQueuedBytes, "maximum bytes retained in the queue spool")
-	fs.DurationVar(&c.queueTimeout, "queue-timeout", c.queueTimeout, "maximum time to upload and wait for admission")
-	fs.DurationVar(&c.uploadTimeout, "upload-timeout", c.uploadTimeout, "maximum upload duration")
-	fs.DurationVar(&c.dialTimeout, "connect-timeout", c.dialTimeout, "worker connect and TLS handshake timeout")
-	fs.DurationVar(&c.ResponseHeaderTimeout, "response-header-timeout", c.ResponseHeaderTimeout, "maximum wait for worker response headers; 0 disables")
-	fs.DurationVar(&c.WriteChunkTimeout, "write-chunk-timeout", c.WriteChunkTimeout, "maximum time per downstream response write or flush")
 	if err := fs.Parse(args); err != nil || fs.NArg() != 0 {
 		return c, errors.New("invalid_arguments")
 	}
@@ -1120,7 +1095,7 @@ func ctl(args []string, getenv func(string) string, stdout io.Writer) int {
 	fs.StringVar(&c.Instance, "instance", "", "")
 	fs.StringVar(&c.WorkerBoot, "worker-boot", "", "")
 	fs.StringVar(&c.Target, "target", "", "")
-	fs.StringVar(&socket, "socket", envString(getenv, "UCP_FRONT_CONTROL_SOCKET", "/run/ucp-frontdoor/control.sock"), "")
+	fs.StringVar(&socket, "socket", cmp.Or(getenv(controlSocketEnv), defaultControlSocket), "")
 	if fs.Parse(args[1:]) != nil || fs.NArg() != 0 {
 		fmt.Fprintln(stdout, `{"error":"invalid_arguments"}`)
 		return 2

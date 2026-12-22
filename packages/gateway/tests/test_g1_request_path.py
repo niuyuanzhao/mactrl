@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import time
 import json
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -99,16 +101,16 @@ def test_g01_generic_live_outcome_settles_pending_closes_stream_and_releases_gat
     candidate = table.candidate_spec("main", "claude-api-alpha-1")
     assert candidate is not None
 
-    closed = False
-    released = False
+    closes = 0
+    releases = 0
 
     class _FakeStream:
         headers_at = 0.0
         upstream_stream = True
 
         async def aclose(self) -> None:
-            nonlocal closed
-            closed = True
+            nonlocal closes
+            closes += 1
 
         def __aiter__(self):
             return self
@@ -117,12 +119,12 @@ def test_g01_generic_live_outcome_settles_pending_closes_stream_and_releases_gat
             raise StopAsyncIteration
 
     async def drive() -> None:
-        nonlocal released
+        nonlocal releases
         pending = asyncio.get_running_loop().create_future()
 
         def release() -> None:
-            nonlocal released
-            released = True
+            nonlocal releases
+            releases += 1
 
         req = InboundRequest(
             path="/v1/chat/completions",
@@ -137,8 +139,8 @@ def test_g01_generic_live_outcome_settles_pending_closes_stream_and_releases_gat
         from mpgateway.routing import _RunState
         state = _RunState(request=req, table=table, started=0.0)
         start_ev = AnthropicEvent("message_start", {"type": "message_start", "message": {"id": "m1", "usage": {}}}, b"")
-        peek = _Peek(prefix=[start_ev], pending=pending, complete=False)
-        outcome = runner._generic_live_outcome(state, _FakeStream(), peek, candidate, {}, release=release)
+        peek = _Peek(_FakeStream(), prefix=[start_ev], pending=pending, complete=False)
+        outcome = runner._generic_live_outcome(state, peek, candidate, {}, release=release)
         assert outcome.stream is not None
         ait = outcome.stream.__aiter__()
         # Prime the generator so it enters the try block and yields the prefix event, then close while pending is unfinished.
@@ -146,8 +148,8 @@ def test_g01_generic_live_outcome_settles_pending_closes_stream_and_releases_gat
         assert first
         await ait.aclose()
         assert pending.cancelled() or pending.done()
-        assert closed is True
-        assert released is True
+        await ait.aclose()
+        assert closes == releases == 1
 
     _run(drive())
 
@@ -200,8 +202,8 @@ def test_g03_native_claude_automode_reasoning_refusal_is_terminal(tmp_path: Path
         def __init__(self) -> None:
             self.verdicts: list[str] = []
 
-        def prepare_candidate_payload(self, cand, body):
-            return body
+        def prepare_candidate_payload(self, cand, body, **kwargs):
+            return body, None
 
         def rewrite_json_response_tools(self, msg, **kw):
             return msg
@@ -357,7 +359,7 @@ routes:
 
 
 def test_g06_live_sse_tool_filter_ordering_commit_finish_and_cancel(tmp_path: Path) -> None:
-    """G-06: Real HarnessWiring + HarnessTranslator + ContinuationEngine clears cont._pending on premature EOF and mid-stream error, and commits on clean completion."""
+    """G-06: Real HarnessWiring + HarnessTranslator + ContinuationEngine clears pending plans on premature EOF and mid-stream error, and commits on clean completion."""
     from mpgateway.plugins import load_plugin_bundle
 
     routes = """\
@@ -411,7 +413,7 @@ routes:
         )
         return runner, bundle, logged
 
-    # 1) Premature EOF (no finish_reason / no [DONE]): ContinuationEngine._pending MUST stay empty!
+    # 1) Premature EOF (no finish_reason / no [DONE]): pending plans MUST stay empty!
     async def premature_eof_stream(req):
         yield _chat_bytes(prefix_chunks, done=False)
 
@@ -428,11 +430,11 @@ routes:
     wire_eof = _run(drive(r_eof))
     assert b"event: error" in wire_eof
     assert b_eof.harness.translator is not None
-    assert list(b_eof.harness.translator.continuations._pending) == []
-    assert list(b_eof.harness.translator.continuations._id_to_pending) == []
+    assert not b_eof.harness.translator.continuations.state_snapshot()["pending"]
+    assert not b_eof.harness.translator.continuations._turns["pending"][1]
     assert log_eof[-1]["status"] == "error"
 
-    # 2) Mid-stream error after frame #1: ContinuationEngine._pending MUST stay empty!
+    # 2) Mid-stream error after frame #1: pending plans MUST stay empty!
     async def mid_error_stream(req):
         yield _chat_bytes(prefix_chunks, done=False)
         yield b'data: {"error":{"type":"api_error","message":"upstream reset"}}\n\n'
@@ -441,19 +443,19 @@ routes:
     wire_err = _run(drive(r_err))
     assert b"event: error" in wire_err
     assert b_err.harness.translator is not None
-    assert list(b_err.harness.translator.continuations._pending) == []
-    assert list(b_err.harness.translator.continuations._id_to_pending) == []
+    assert not b_err.harness.translator.continuations.state_snapshot()["pending"]
+    assert not b_err.harness.translator.continuations._turns["pending"][1]
     assert log_err[-1]["status"] == "error"
 
-    # 3) Clean terminal completion: ContinuationEngine._pending MUST commit the step1 plan AND wire rewrites tool!
+    # 3) Clean terminal completion: pending plans MUST commit the step1 plan AND wire rewrites tool!
     r_ok, b_ok, log_ok = _make_real_harness_runner(
         "ok", FakeTransport((200, _chat_bytes(prefix_chunks + terminal_chunks, done=True)))
     )
     wire_ok = _run(drive(r_ok))
     assert b'"name":"Read"' in wire_ok and b"call_opt_1__s1" in wire_ok
     assert b_ok.harness.translator is not None
-    assert "call_opt_1__s1" in b_ok.harness.translator.continuations._id_to_pending
-    assert len(b_ok.harness.translator.continuations._pending) == 1
+    assert "call_opt_1__s1" in b_ok.harness.translator.continuations._turns["pending"][1]
+    assert len(b_ok.harness.translator.continuations.state_snapshot()["pending"]) == 1
     assert log_ok[-1]["status"] == "success"
 
     # 4) Verify LiveEventFilter disables post-text thinking buffering when buffer_post_text_thinking=False.
@@ -462,7 +464,7 @@ routes:
     f2 = list(lef.feed("content_block_start", {"type": "content_block_start", "index": 1, "content_block": {"type": "thinking", "thinking": ""}}, b""))
     assert f1 and f2, "Post-text thinking must pass through immediately when tool_filter owns ordering"
 
-    # 5) Verify CancelledError logs status="cancelled" and does NOT commit ContinuationEngine._pending.
+    # 5) Verify CancelledError logs status="cancelled" and does NOT commit pending plans.
     started_ev = asyncio.Event()
 
     async def stalling_stream(req):
@@ -489,7 +491,7 @@ routes:
 
     _run(cancel_midstream())
     assert b_can.harness.translator is not None
-    assert list(b_can.harness.translator.continuations._pending) == []
+    assert not b_can.harness.translator.continuations.state_snapshot()["pending"]
     assert any(rec.get("status") == "cancelled" for rec in log_can)
 
 
@@ -821,12 +823,12 @@ def test_source_gate_settings_and_independent_channel_limits(tmp_path: Path) -> 
     gate = runner.source_gate
     for channel, limit in (("aistudio", 2), ("gemini-web", 4)):
         for _ in range(limit):
-            assert gate.acquire(channel)
+            assert gate.admit(channel) is None
         assert gate.busy(channel) == f"{channel}_busy"
-        assert not gate.acquire(channel)
-    assert gate.acquire("unrelated") and gate.busy("unrelated") is None
+        assert gate.admit(channel) == f"{channel}_busy"
+    assert gate.admit("unrelated") is None and gate.busy("unrelated") is None
     gate.release("gemini-web")
-    assert gate.busy("gemini-web") is None and gate.acquire("gemini-web")
+    assert gate.busy("gemini-web") is None and gate.admit("gemini-web") is None
     assert gate.busy("aistudio") == "aistudio_busy"
     assert gate.content_deadline("gemini-web") is None  # Concurrency remains capped even with no deadline.
     status = runner.status()
@@ -850,14 +852,14 @@ def test_source_gate_rate_cap_drains_and_recovers_as_window_slides(tmp_path: Pat
 
     now = [100.0]
     gate = SourceGate({"gemini-web": (20, 900.0)}, {"gemini-web": 2}, clock=lambda: now[0])
-    assert gate.acquire("gemini-web")
+    assert gate.admit("gemini-web") is None
     now[0] = 110.0
-    assert gate.acquire("gemini-web")
+    assert gate.admit("gemini-web") is None
     assert gate.draining("gemini-web")
     # Even after one in-flight finishes, the per-minute cap keeps new admissions draining.
     gate.release("gemini-web")
     assert gate.busy("gemini-web") == "gemini-web_rate_draining"
-    assert not gate.acquire("gemini-web")
+    assert gate.admit("gemini-web") == "gemini-web_rate_draining"
     channel = gate.status()["channels"]["gemini-web"]
     assert (channel["inflight"], channel["admitted_last_minute"], channel["draining"], channel["total_rejected_rate"]) == (
         1, 2, True, 2
@@ -865,7 +867,7 @@ def test_source_gate_rate_cap_drains_and_recovers_as_window_slides(tmp_path: Pat
     # 60 s after the first admission (100 -> 160.1) one slot opens while the second (at 110) stays counted.
     now[0] = 160.1
     assert not gate.draining("gemini-web") and gate.busy("gemini-web") is None
-    assert gate.acquire("gemini-web")
+    assert gate.admit("gemini-web") is None
     assert gate.draining("gemini-web")
     # In-flight work admitted before draining finishes and releases its slot without losing rate accounting.
     gate.release("gemini-web")
@@ -1053,7 +1055,7 @@ routes:
         assert runner.health.cooldowns() == {}
 
         # Queue seconds 0 keeps the old behaviour: exhausted at once.
-        assert runner.source_gate.acquire("gemini-web")
+        assert runner.source_gate.admit("gemini-web") is None
         runner.source_gate._queues["gemini-web"] = 0.0
         started = time.monotonic()
         refused = await runner.run(req())
@@ -1070,7 +1072,7 @@ def test_wait_for_capacity_wakes_on_release_window_and_deadline() -> None:
     async def scenario() -> None:
         now = [0.0]
         gate = SourceGate({"a": (1, 0.0), "b": (0, 0.0)}, {"b": 1}, clock=lambda: now[0], poll_s=5.0)
-        assert gate.acquire("a") and gate.acquire("b")
+        assert gate.admit("a") is None and gate.admit("b") is None
         # A release wakes the waiter at once (well before the 5 s poll interval).
         waiter = asyncio.create_task(gate.wait_for_capacity(["a"], time.monotonic() + 10))
         await asyncio.sleep(0.05)
@@ -1086,7 +1088,7 @@ def test_wait_for_capacity_wakes_on_release_window_and_deadline() -> None:
             now[0] = 60.01
             assert await freed == "b"
         # Nothing frees: the deadline returns None and counts an expiry.
-        assert gate.acquire("a")
+        assert gate.admit("a") is None
         assert await gate.wait_for_capacity(["a"], time.monotonic() + 0.05) is None
         assert gate.status()["channels"]["a"]["total_queue_expired"] == 1
         assert gate.status()["channels"]["a"]["waiting"] == 0
@@ -1250,8 +1252,8 @@ routes:
     class _Plugins:
         counters = _Counters()
 
-        def prepare_candidate_payload(self, cand, body):
-            return body
+        def prepare_candidate_payload(self, cand, body, **kwargs):
+            return body, None
 
         def rewrite_json_response_tools(self, msg, **kw):
             return msg
@@ -1541,8 +1543,8 @@ routes:
             resolve_calls.append(dialect)
             return model, None
 
-        def prepare_candidate_payload(self, cand, body):
-            return body
+        def prepare_candidate_payload(self, cand, body, **kwargs):
+            return body, None
 
         def rewrite_json_response_tools(self, msg, **kw):
             return msg
@@ -1594,19 +1596,111 @@ def test_g40_and_g41_generic_fatal_logged_and_attempt_perf_deferred(tmp_path: Pa
     _run(stream_and_check())
 
 
-def test_g42_coalescing_json_writer_stop_returns_false_on_failed_final_write(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """G-42: CoalescingJsonWriter.stop() returns False when final write fails and _written < _version."""
-    path = tmp_path / "state.json"
-    writer = CoalescingJsonWriter(path, lambda: {"k": 1}, name="test-fail", retry_seconds=0.05)
-
-    def boom(_value: Any) -> None:
-        raise OSError("disk full")
-
-    monkeypatch.setattr(writer, "_write", boom)
-    writer.start()
-    writer.changed()
+def test_g42_coalescing_json_writer_failure_remains_pending_until_restart(tmp_path: Path) -> None:
+    parent = tmp_path / "blocked"
+    parent.write_text("not a directory")
+    path = parent / "state.json"
+    writer = CoalescingJsonWriter(path, lambda: {"k": "界"}, name="test-fail", retry_seconds=0.05)
+    assert writer.wait_written(0, 0)
+    with pytest.raises(OSError):
+        writer.changed(strict=True)
+    assert writer.status() == {"persisted": True, "running": False, "pending": True, "error": "FileExistsError"}
+    assert writer.start()
+    version = writer.changed()
     assert writer.stop(timeout=2.0) is False
-    assert writer.status()["pending"] is True
+    assert not writer.wait_written(version, 0)
+    assert writer.status()["pending"]
+    parent.unlink()
+    assert writer.start()
+    try:
+        assert writer.wait_written(version, 2.0)
+        assert path.read_bytes() == '{"k":"界"}'.encode()
+        assert path.stat().st_mode & 0o777 == 0o600
+        assert writer.status() == {"persisted": True, "running": True, "pending": False}
+    finally:
+        assert writer.stop()
+
+
+def test_json_writer_without_path_never_uses_snapshot():
+    def unexpected_snapshot():
+        pytest.fail("Writer without a path must not take a snapshot")
+
+    writer = CoalescingJsonWriter(None, unexpected_snapshot, name="disabled")
+    assert not writer.start()
+    assert writer.changed(strict=True) == 1
+    assert writer.wait_written(1, 0)
+    assert writer.stop(0)
+    assert writer.status() == {"persisted": False, "running": False, "pending": False}
+
+
+def test_json_writer_serializes_concurrent_inline_writes(tmp_path: Path):
+    first_snapshot, release_first, latest_submitted = Event(), Event(), Event()
+    current = {"value": 1}
+
+    def snapshot():
+        captured = dict(current)
+        if captured["value"] == 1:
+            first_snapshot.set()
+            assert release_first.wait(5)
+        return captured
+
+    path = tmp_path / "state.json"
+    writer = CoalescingJsonWriter(path, snapshot, name="inline", indent=2)
+    mark_dirty = writer.mark_dirty
+
+    def submit(version, **kwargs):
+        if version == 2:
+            latest_submitted.set()
+        return mark_dirty(version, **kwargs)
+
+    writer.mark_dirty = submit
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(writer.changed, strict=True)
+        try:
+            assert first_snapshot.wait(2)
+            current["value"] = 2
+            latest = pool.submit(writer.changed, strict=True)
+            assert latest_submitted.wait(2)
+            assert not writer.wait_written(2, 0)
+        finally:
+            release_first.set()
+        assert first.result(timeout=2) == 1
+        assert latest.result(timeout=2) == 2
+    assert writer.wait_written(2, 0)
+    assert path.read_bytes() == b'{\n  "value": 2\n}'
+
+
+def test_json_writer_stop_timeout_retains_worker_and_drains_latest(tmp_path: Path):
+    snapshotting, release = Event(), Event()
+    current = {"value": 1}
+
+    def snapshot():
+        captured = dict(current)
+        if captured["value"] == 1:
+            snapshotting.set()
+            assert release.wait(5)
+        return captured
+
+    path = tmp_path / "state.json"
+    writer = CoalescingJsonWriter(path, snapshot, name="stopping")
+    assert writer.start()
+    try:
+        writer.changed()
+        assert snapshotting.wait(2)
+        assert writer.stop(0) is False
+        assert not writer.start()
+        assert writer.status() == {"persisted": True, "running": True, "pending": True}
+        current["value"] = 2
+        latest = writer.changed()
+        assert not writer.wait_written(latest, 0)
+    finally:
+        release.set()
+        assert writer.stop(2)
+    assert writer.wait_written(latest, 0)
+    assert json.loads(path.read_bytes()) == {"value": 2}
+    assert not writer.status()["running"]
+    assert writer.start()
+    assert writer.stop(2)
 
 
 def _stalled_turn(req: Any):
@@ -1756,7 +1850,7 @@ routes:
     transport = FakeTransport((200, chat_sse("answered without the image")))
     runner, _, _, _ = _make_runner(tmp_path, transport, routes)
     runner.source_gate = SourceGate({"gemini-web": (1, 900.0)})  # A single-slot channel, whatever the default.
-    assert runner.source_gate.acquire("gemini-web")  # Another request holds the only slot.
+    assert runner.source_gate.admit("gemini-web") is None  # Another request holds the only slot.
     req = InboundRequest(
         path="/v1/messages",
         payload={"model": "main", "max_tokens": 64, "messages": [{"role": "user", "content": [
@@ -1824,3 +1918,151 @@ def test_client_disconnect_before_response_cancels_the_upstream_attempt(tmp_path
         assert runner.source_gate.status()["inflight"] == {}
 
     _run(go())
+
+
+def test_passthrough_precommit_oversized_frame_closes_and_falls_back(tmp_path: Path) -> None:
+    """An oversized SSE frame during raw passthrough pre-commit closes the stream, releases the slot, and fails over."""
+    routes = """\
+routes:
+  main:
+    - upstream: opencode/alpha-1
+      provider: openai
+      wire_dialect: passthrough
+    - upstream: opencode/beta-2
+      provider: openai
+      wire_dialect: passthrough
+"""
+    closed = 0
+
+    class _OversizedThenGood(FakeTransport):
+        async def send_stream(self, req: Any, timeout: float | None) -> UpstreamResponse:
+            self.calls.append(req)
+            if "alpha-1" in req.body["model"]:
+                async def bad_stream():
+                    nonlocal closed
+                    try:
+                        yield b"data: " + b"x" * (16 * 1024 * 1024 + 64)
+                    finally:
+                        closed += 1
+
+                return UpstreamResponse(200, {"content-type": "text/event-stream"}, stream=bad_stream())
+
+            async def good_stream():
+                yield b": keepalive comment\n\n"
+                yield b'data: {"id":"c2","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"}}]}\n\n'
+                yield b'data: {"id":"c2","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n'
+                yield b"data: [DONE]\n\n"
+
+            return UpstreamResponse(200, {"content-type": "text/event-stream"}, stream=good_stream())
+
+    transport = _OversizedThenGood()
+    runner, loader, _, logged = _make_runner(tmp_path, transport, routes_yaml=routes)
+    app = create_gateway_app(loader, runner=runner, barrier=AdmissionBarrier(), telemetry=BoundedTelemetrySink())
+
+    async def go():
+        async with client(app) as c:
+            return await c.post("/v1/chat/completions", json={
+                "model": "main", "messages": [{"role": "user", "content": "hi"}], "stream": True,
+            })
+
+    resp = _run(go())
+    assert resp.status_code == 200
+    assert b": keepalive comment\n\n" in resp.content
+    assert b'"content":"ok"' in resp.content
+    assert closed == 1
+    assert runner.source_gate.status()["inflight"] == {}
+    assert len(transport.calls) == 2
+    assert logged[-1]["status"] == "success"
+
+
+def test_passthrough_single_parse_preserves_raw_bytes_and_late_same_chunk_error(tmp_path: Path, monkeypatch) -> None:
+    """Raw passthrough parses prefix chunks once, preserves verbatim bytes, and detects late errors in the same chunk."""
+    from mpcore.watch import SseParser
+
+    routes = """\
+routes:
+  main:
+    - upstream: opencode/alpha-1
+      provider: openai
+      wire_dialect: passthrough
+    - upstream: opencode/beta-2
+      provider: openai
+      wire_dialect: passthrough
+"""
+    raw_chunks = [
+        b": comment-before\n\n"
+        b'data: {"id":"c1","choices":[{"index":0,"delta":{"role":"assistant","content":"hi"}}]}\n\n',
+        b'data: {"id":"c1","choices":[{"index":0,"delta":{"content":" there"}}]}\n\n'
+        b'data: {"error":{"type":"api_error","message":"late boom"}}\n\n',
+    ]
+    feed_calls = 0
+    orig_feed_raw = SseParser.feed_raw
+
+    def counting_feed_raw(self, chunk: bytes):
+        nonlocal feed_calls
+        feed_calls += 1
+        return orig_feed_raw(self, chunk)
+
+    monkeypatch.setattr(SseParser, "feed_raw", counting_feed_raw)
+
+    async def raw_stream(req):
+        for chunk in raw_chunks:
+            yield chunk
+
+    transport = FakeTransport(raw_stream)
+    runner, loader, _, logged = _make_runner(tmp_path, transport, routes_yaml=routes)
+    app = create_gateway_app(loader, runner=runner, barrier=AdmissionBarrier(), telemetry=BoundedTelemetrySink())
+
+    async def go():
+        async with client(app) as c:
+            return await c.post("/v1/chat/completions", json={
+                "model": "main", "messages": [{"role": "user", "content": "hi"}], "stream": True,
+            })
+
+    resp = _run(go())
+    assert resp.status_code == 200
+    assert resp.content == b"".join(raw_chunks)
+    assert feed_calls == len(raw_chunks)
+    assert len(transport.calls) == 1  # No fallback after commit.
+    assert logged[-1]["status"] == "error"
+    assert runner.source_gate.status()["inflight"] == {}
+
+
+def test_executor_json_as_stream_enforces_max_body_bytes_and_closes(tmp_path: Path) -> None:
+    """JSON-answered streaming responses honor max_body_bytes and close the upstream stream on overflow."""
+    closed = 0
+
+    class _HugeJsonTransport:
+        async def send_json(self, req: ProviderRequest, timeout: float | None) -> UpstreamResponse:
+            raise AssertionError("unexpected send_json")
+
+        async def send_stream(self, req: ProviderRequest, timeout: float | None) -> UpstreamResponse:
+            async def body_stream():
+                nonlocal closed
+                try:
+                    yield b'{"id":"m1","content":"'
+                    yield b"a" * 200
+                    yield b'"}'
+                finally:
+                    closed += 1
+
+            return UpstreamResponse(
+                200,
+                {"content-type": "application/json"},
+                stream=body_stream(),
+                max_body_bytes=64,
+            )
+
+    cand = CandidateSpec(id="c1", model="alpha-1", provider="anthropic", wire_dialect="passthrough", base_url=BASE)
+    executor = GatewayExecutor(registry=build_default_provider_registry())
+    req = executor.prepare(cand, prompt(stream=True))
+
+    async def go():
+        with pytest.raises(Exception) as exc_info:
+            await executor.open(cand, req, _HugeJsonTransport(), route_name="main")
+        return exc_info.value
+
+    err = _run(go())
+    assert getattr(err, "failure", None) is not None
+    assert err.failure.local_code == "invalid_response_envelope"
+    assert closed == 1

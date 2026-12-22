@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -227,19 +228,27 @@ func TestNoGenerationTimeoutByDefault(t *testing.T) {
 }
 
 func TestAdminAndModelPathsReachWorker(t *testing.T) {
-	seen := make(chan string, 16)
+	type observation struct{ method, uri, generation string }
+	seen := make(chan observation, 16)
 	_, front := fixture(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		seen <- r.Method + " " + r.URL.RequestURI() + " " + r.Header.Get(expectedHeader)
+		seen <- observation{r.Method, r.URL.RequestURI(), r.Header.Get(expectedHeader)}
 		fmt.Fprint(w, `{"ok":true}`)
 	}), nil)
 	for _, tc := range []struct{ method, path string }{
 		{http.MethodGet, "/__routes"}, {http.MethodPost, "/__routes/clear"}, {http.MethodGet, "/__catalog"},
-		{http.MethodGet, "/__cpa/cooldowns"}, {http.MethodGet, "/__perf?window=1h&kind=request"},
+		{http.MethodGet, "/__cpa/cooldowns"}, {http.MethodGet, "/__perf?window=1h&kind=request&kind=stream"},
 		{http.MethodGet, "/v1/models"}, {http.MethodPost, "/v1/messages/count_tokens"}, {http.MethodGet, "/health"},
 	} {
 		expect(t, receive(t, send(t, front, tc.method, tc.path, nil, context.Background())), 200, `"ok":true`)
-		if got := receive(t, seen); got != tc.method+" "+tc.path+" worker-1" {
-			t.Fatalf("worker observed %q for %s %s", got, tc.method, tc.path)
+		got := receive(t, seen)
+		gotPath, gotRawQuery, gotHasQuery := strings.Cut(got.uri, "?")
+		wantPath, wantRawQuery, wantHasQuery := strings.Cut(tc.path, "?")
+		gotQuery, gotErr := url.ParseQuery(gotRawQuery)
+		wantQuery, wantErr := url.ParseQuery(wantRawQuery)
+		// ReverseProxy can reorder keys; each key's values, including repeats, must survive.
+		if got.method != tc.method || gotPath != wantPath || got.generation != "worker-1" ||
+			gotHasQuery != wantHasQuery || gotErr != nil || wantErr != nil || gotQuery.Encode() != wantQuery.Encode() {
+			t.Fatalf("worker observed %+v for %s %s (query parse errors: %v, %v)", got, tc.method, tc.path, gotErr, wantErr)
 		}
 	}
 }
@@ -407,9 +416,10 @@ func envMap(values map[string]string) func(string) string {
 func TestLoadConfigLegacyEnvironmentAndFlagAliases(t *testing.T) {
 	c, err := loadConfig(nil, envMap(nil))
 	if err != nil || c.listen != ":9223" || c.controlSocket != "/run/ucp-frontdoor/control.sock" ||
-		c.generation != "" || c.maxQueued != 32 || c.maxActive != 64 || c.maxBodyBytes != 64<<20 ||
-		c.maxQueuedBytes != 256<<20 || c.queueTimeout != 300*time.Second || c.uploadTimeout != 120*time.Second ||
-		c.dialTimeout != 30*time.Second || c.retryAfterSec != 5 {
+		c.spoolDir != "" || c.target != "http://gateway:9223" || c.generation != "" ||
+		c.maxQueued != 32 || c.maxActive != 64 || c.maxBodyBytes != 64<<20 || c.maxQueuedBytes != 256<<20 ||
+		c.queueTimeout != 300*time.Second || c.uploadTimeout != 120*time.Second || c.dialTimeout != 30*time.Second ||
+		c.retryAfterSec != 5 || c.ResponseHeaderTimeout != 0 || c.WriteChunkTimeout != 30*time.Second {
 		t.Fatalf("legacy defaults: %+v %v", c, err)
 	}
 	env := envMap(map[string]string{
@@ -417,22 +427,58 @@ func TestLoadConfigLegacyEnvironmentAndFlagAliases(t *testing.T) {
 		"UCP_FRONT_WORKER_BOOT": "boot-1", "UCP_FRONT_SPOOL_DIR": "/run/x/q", "UCP_FRONT_MAX_QUEUE": "3",
 		"UCP_FRONT_MAX_ACTIVE": "4", "UCP_FRONT_MAX_BODY_BYTES": "100", "UCP_FRONT_MAX_QUEUE_BYTES": "200",
 		"UCP_FRONT_QUEUE_WAIT_SECONDS": "6", "UCP_FRONT_UPLOAD_SECONDS": "7", "UCP_FRONT_CONNECT_SECONDS": "8",
+		"UCP_FRONT_RETRY_AFTER_SECONDS": "9", "UCP_FRONT_RESPONSE_HEADER_SECONDS": "10", "UCP_FRONT_WRITE_SECONDS": "11",
 	})
 	c, err = loadConfig(nil, env)
 	if err != nil || c.listen != ":9300" || c.controlSocket != "/run/x/control.sock" || c.generation != "boot-1" ||
 		c.spoolDir != "/run/x/q" || c.maxQueued != 3 || c.maxActive != 4 || c.maxBodyBytes != 100 || c.maxQueuedBytes != 200 ||
-		c.queueTimeout != 6*time.Second || c.uploadTimeout != 7*time.Second || c.dialTimeout != 8*time.Second {
+		c.queueTimeout != 6*time.Second || c.uploadTimeout != 7*time.Second || c.dialTimeout != 8*time.Second ||
+		c.retryAfterSec != 9 || c.ResponseHeaderTimeout != 10*time.Second || c.WriteChunkTimeout != 11*time.Second {
 		t.Fatalf("legacy environment: %+v %v", c, err)
 	}
-	c, err = loadConfig([]string{"--worker-generation=boot-2", "--max-queue=9", "--listen=:1"}, env)
-	if err != nil || c.generation != "boot-2" || c.maxQueued != 9 || c.listen != ":1" {
-		t.Fatalf("flag aliases must override the environment: %+v %v", c, err)
+	c, err = loadConfig([]string{
+		"--worker-generation=boot-2", "--max-queue=9", "--listen=:1",
+		"--control-socket=/run/y/control.sock", "--spool-dir=/run/y/q", "--target=http://127.0.0.1:9224",
+		"--max-active=12", "--retry-after-seconds=13", "--max-body-bytes=14", "--max-queued-bytes=15",
+		"--queue-timeout=16ms", "--upload-timeout=17ms", "--connect-timeout=18ms",
+		"--response-header-timeout=0s", "--write-chunk-timeout=19ms",
+	}, env)
+	if err != nil || c.generation != "boot-2" || c.maxQueued != 9 || c.listen != ":1" ||
+		c.controlSocket != "/run/y/control.sock" || c.spoolDir != "/run/y/q" || c.target != "http://127.0.0.1:9224" ||
+		c.maxActive != 12 || c.retryAfterSec != 13 || c.maxBodyBytes != 14 || c.maxQueuedBytes != 15 ||
+		c.queueTimeout != 16*time.Millisecond || c.uploadTimeout != 17*time.Millisecond || c.dialTimeout != 18*time.Millisecond ||
+		c.ResponseHeaderTimeout != 0 || c.WriteChunkTimeout != 19*time.Millisecond {
+		t.Fatalf("flag overrides must beat the environment: %+v %v", c, err)
+	}
+	c, err = loadConfig([]string{"--worker-boot=boot-3", "--max-queued=11"}, env)
+	if err != nil || c.generation != "boot-3" || c.maxQueued != 11 {
+		t.Fatalf("canonical flags must override the environment: %+v %v", c, err)
+	}
+	// Environment validation runs before flag overrides; zero is valid only for response-header seconds.
+	if c, err := loadConfig(nil, envMap(map[string]string{"UCP_FRONT_RESPONSE_HEADER_SECONDS": "0"})); err != nil || c.ResponseHeaderTimeout != 0 {
+		t.Fatalf("zero response-header seconds rejected: %+v %v", c, err)
 	}
 	for _, value := range []string{"0", "-1", "abc", "86401"} {
-		_, err := loadConfig(nil, envMap(map[string]string{"UCP_FRONT_UPLOAD_SECONDS": value}))
+		_, err := loadConfig([]string{"--upload-timeout=5s"}, envMap(map[string]string{"UCP_FRONT_UPLOAD_SECONDS": value}))
 		if err == nil || err.Error() != "invalid_config:UCP_FRONT_UPLOAD_SECONDS" {
 			t.Fatalf("invalid upload budget %q accepted: %v", value, err)
 		}
+	}
+	if _, err := loadConfig(nil, envMap(map[string]string{"UCP_FRONT_RESPONSE_HEADER_SECONDS": "-1"})); err == nil ||
+		err.Error() != "invalid_config:UCP_FRONT_RESPONSE_HEADER_SECONDS" {
+		t.Fatalf("negative response-header seconds accepted: %v", err)
+	}
+	if _, err := loadConfig(nil, envMap(map[string]string{"UCP_FRONT_MAX_BODY_BYTES": "1099511627777"})); err == nil ||
+		err.Error() != "invalid_config:UCP_FRONT_MAX_BODY_BYTES" {
+		t.Fatalf("over-cap body bytes accepted: %v", err)
+	}
+	// Flags may override with non-positive values; newGate remains the runtime bounds authority.
+	badFlagCfg, err := loadConfig([]string{"--control-socket=/tmp/fd.sock", "--write-chunk-timeout=0s"}, envMap(nil))
+	if err != nil || badFlagCfg.WriteChunkTimeout != 0 {
+		t.Fatalf("flag-level zero duration should defer bounds to newGate: %+v %v", badFlagCfg, err)
+	}
+	if _, err := newGate(badFlagCfg); err == nil {
+		t.Fatal("newGate accepted zero write-chunk-timeout")
 	}
 	if _, err := loadConfig([]string{"positional"}, envMap(nil)); err == nil {
 		t.Fatal("positional serve arguments accepted")

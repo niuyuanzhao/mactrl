@@ -145,21 +145,22 @@ class _OriginRecorder:
     def register_optimistic_calls(self, calls):
         self.optimistic.extend(calls)
 
-    def record_call_origin(self, call_id, orig_name, orig_input):
+    def remember_meta(self, partition, call_id, orig_name, orig_input):
+        assert partition == "origins"
         self.records.append((call_id, orig_name, orig_input))
 
-    def get_call_origins(self):
+    def get_meta(self, partition, keys=None):
+        if partition == "fanout":
+            return {}
         self.projection_reads += 1
-        return {cid: {"orig_name": name, "orig_input": args} for cid, name, args in self.records}
+        return {cid: {"orig_name": name, "orig_input": args} for cid, name, args in self.records
+                if keys is None or cid in keys}
 
     def check_intercept(self, request, *, drift_guard):
         return None
 
     def fold_history(self, messages):
         return messages
-
-    def get_fanout_meta(self):
-        return {}
 
 
 class StreamIntegrityTests(unittest.TestCase):
@@ -403,6 +404,18 @@ class StreamIntegrityTests(unittest.TestCase):
                 self.assertEqual(frames[-1][0], "error")
                 self.assertEqual(flt.stats.current_buffered_bytes, 0)
 
+    def test_write_rejects_malformed_json_after_complete_object(self):
+        flt = StreamToolFilter(_ACTIVE, limits=BufferLimits(
+            early_stream_write_content=True, failure_policy="error_event", keepalive_interval_s=0,
+        ))
+        self.assertEqual(_start(flt, 0, _tool("write_to_file", {})), [])
+        for part in ('{"TargetFile":"/notes.txt","Overwrite":true,"CodeContent":"new"}', " trailing"):
+            self.assertEqual(_delta(flt, 0, {"type": "input_json_delta", "partial_json": part}), [])
+        frames = _stop(flt, 0)
+        self.assertEqual([name for name, _ in frames], ["error"])
+        self.assertIn("Malformed JSON", frames[0][1]["error"]["message"])
+        self.assertEqual(flt.stats.early_streamed_writes, 0)
+
     def test_error_does_not_commit_closures_in_a_pending_gate(self):
         now = [0.0]
         flt = StreamToolFilter(_ACTIVE, clock=lambda: now[0], commit_gate_policy=CommitGatePolicy(max_hold_ms=100))
@@ -459,7 +472,7 @@ class StreamIntegrityTests(unittest.TestCase):
                 return messages
 
         origins = _OriginRecorder()
-        origins.record_call_origin("toolu_append", "write_to_file", _APPEND)
+        origins.remember_meta("origins", "toolu_append", "write_to_file", _APPEND)
         modern = ModernAlgebra()
         messages = [{"role": "user", "content": "hi"}]
         for algebra in (LegacyAlgebra(), modern):

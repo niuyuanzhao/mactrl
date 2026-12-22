@@ -17,6 +17,36 @@ from mpexplainer.native_jsonl import project_native_jsonl, session_jsonl_path
 
 FAILED_ATTEMPT_STATUSES = frozenset({"failed", "error", "canceled", "cancelled"})
 STREAM_TITLE = "Explanation stream"
+_COMPACT_CACHE_MAX = 256
+_COMPACT_BOUNDARY_CACHE: dict[tuple[str, int, int, int], frozenset[str]] = {}
+
+
+def _compact_uuids_for_session(sess_root: Path | str, explain_cwd: Path | str, sid: str) -> frozenset[str]:
+    jp = session_jsonl_path(sess_root, explain_cwd, sid)
+    if not jp:
+        return frozenset()
+    try:
+        st = Path(jp).stat()
+    except OSError:
+        return frozenset()
+    key = (str(jp), st.st_mtime_ns, st.st_size, st.st_ino)
+    cached = _COMPACT_BOUNDARY_CACHE.get(key)
+    if cached is not None:
+        return cached
+    uuids = frozenset(
+        uid for t in project_native_jsonl(jp).get("turns") or [] if t.get("compact_before")
+        for uid in (str(t.get("user_uuid") or "").strip(), str(t.get("assistant_uuid") or "").strip()) if uid
+    )
+    if len(_COMPACT_BOUNDARY_CACHE) >= _COMPACT_CACHE_MAX:
+        _COMPACT_BOUNDARY_CACHE.pop(next(iter(_COMPACT_BOUNDARY_CACHE)))
+    _COMPACT_BOUNDARY_CACHE[key] = uuids
+    return uuids
+
+
+def _active_attempt_of(record: dict[str, Any]) -> dict[str, Any]:
+    attempts = attempts_of(record)
+    active_id = str(record.get("active_attempt_id") or record.get("attempt_id") or "")
+    return next((a for a in attempts if a.get("attempt_id") == active_id), attempts[-1])
 
 
 def request_snapshot(record: dict[str, Any]) -> dict[str, Any]:
@@ -238,6 +268,24 @@ def turn_events(
     return [user, assistant]
 
 
+def _slot_search_fields(kind: str, tid: str, item: dict[str, Any], excluded: set[str]) -> tuple[str, str, str, Any, str] | None:
+    if kind == "note":
+        note = note_event(item, excluded_turns=excluded)
+        if note.get("excluded"):
+            return None
+        draft = note.get("draft") or {}
+        text = "\n".join(str(draft.get(k) or "") for k in ("title", "rel_path", "summary", "content"))
+        return note["id"], "note_proposal", text, note.get("ts"), ""
+    snap = request_snapshot(item)
+    if kind == "user":
+        parts = [snap[k] for k in ("question", "quoted_claim", "selected_text", "source_label") if snap[k]]
+        return f"{tid}:user", "user", "\n".join(parts), float(item.get("created_at") or 0.0), snap["source_label"]
+    active = _active_attempt_of(item)
+    text = "\n".join(p for p in (_search_text(active.get("blocks") or []), str(active.get("error_text") or "")) if p)
+    ts = float(active.get("finished_at") or active.get("created_at") or float(item.get("created_at") or 0.0))
+    return f"{tid}:assistant", "assistant", text, ts, snap["source_label"]
+
+
 def project_stream(
     eid: str,
     records: list[dict[str, Any]],
@@ -254,120 +302,94 @@ def project_stream(
     explain_cwd: Path | str | None = None,
 ) -> dict[str, Any]:
     """Return the legacy ``load_unified_stream`` payload (without ``runtime``/``runtime_state``)."""
-    remediations: dict[str, list[dict[str, Any]]] = {}
-    for draft in remediation_drafts:
-        remediations.setdefault(str(draft.get("turn_id") or ""), []).append(remediation_proposal(draft))
-    projected_compact_by_sid: dict[str, set[str]] = {}
-    if sess_root and explain_cwd:
-        seen_sids: set[str] = set()
-        for rec in records:
-            for att in attempts_of(rec):
-                sid = str(att.get("session_id") or "").strip()
-                if sid and sid not in seen_sids:
-                    seen_sids.add(sid)
-                    jp = session_jsonl_path(sess_root, explain_cwd, sid)
-                    if jp:
-                        proj = project_native_jsonl(jp)
-                        compact_uuids = {
-                            str(t.get("user_uuid") or "").strip()
-                            for t in proj.get("turns") or []
-                            if t.get("compact_before") and str(t.get("user_uuid") or "").strip()
-                        }
-                        compact_uuids.update(
-                            str(t.get("assistant_uuid") or "").strip()
-                            for t in proj.get("turns") or []
-                            if t.get("compact_before") and str(t.get("assistant_uuid") or "").strip()
-                        )
-                        if compact_uuids:
-                            projected_compact_by_sid[sid] = compact_uuids
-    groups: list[tuple[str, float, list[dict[str, Any]]]] = []
-    native_turns = 0
-    for record in records:
-        tid = str(record.get("turn_id") or record.get("event_id") or "")
-        if not tid or tid in deleted:
-            continue
-        native_turns += 1
-        attempts = attempts_of(record)
-        active_id = str(record.get("active_attempt_id") or record.get("attempt_id") or "")
-        active = next((a for a in attempts if a.get("attempt_id") == active_id), attempts[-1])
-        compact_override: bool | None = None
-        sid = str(active.get("session_id") or "").strip()
-        if sid and sid in projected_compact_by_sid:
-            u_uid = str(active.get("user_entry_uuid") or "").strip()
-            a_uid = str(active.get("assistant_entry_uuid") or "").strip()
-            if (u_uid and u_uid in projected_compact_by_sid[sid]) or (a_uid and a_uid in projected_compact_by_sid[sid]):
-                compact_override = True
-        groups.append((tid, float(record.get("created_at") or 0.0),
-                       turn_events(record, excluded=tid in excluded, proposals=remediations.get(tid, []),
-                                   compact_before_override=compact_override)))
-    notes = [note_event(d, excluded_turns=excluded) for d in note_drafts]
-    turn_ids = {tid for tid, _, _ in groups}
-    by_turn: dict[str, list[dict[str, Any]]] = {}
-    unattached = sorted((n for n in notes if n["turn_id"] not in turn_ids), key=lambda n: n["ts"])
-    for note in notes:
-        if note["turn_id"] in turn_ids:
-            by_turn.setdefault(note["turn_id"], []).append(note)
-    events: list[dict[str, Any]] = []
+    live_turns = [
+        (tid, float(r.get("created_at") or 0.0), r)
+        for r in records if (tid := str(r.get("turn_id") or r.get("event_id") or "")) and tid not in deleted
+    ]
+    turn_ids = {tid for tid, _, _ in live_turns}
+    by_turn_notes: dict[str, list[dict[str, Any]]] = {}
+    unattached: list[dict[str, Any]] = []
+    for d in note_drafts:
+        (by_turn_notes.setdefault(str(d.get("turn_id") or ""), []) if str(d.get("turn_id") or "") in turn_ids else unattached).append(d)
+    unattached.sort(key=lambda d: float(d.get("created_at") or 0.0))
+
+    slots: list[tuple[str, str, dict[str, Any]]] = []
     pending = 0
-    for tid, created, pair in groups:
-        while pending < len(unattached) and unattached[pending]["ts"] < created:
-            events.append(unattached[pending])
+    for tid, created, rec in live_turns:
+        while pending < len(unattached) and float(unattached[pending].get("created_at") or 0.0) < created:
+            slots.append(("note", str(unattached[pending].get("turn_id") or ""), unattached[pending]))
             pending += 1
-        events.extend(pair)
-        events.extend(by_turn.get(tid, []))
-    events.extend(unattached[pending:])
-    total = len(events)
-    limit = max(1, min(int(limit or 30), 200))
+        slots.extend((("user", tid, rec), ("assistant", tid, rec)))
+        slots.extend(("note", tid, d) for d in by_turn_notes.get(tid, ()))
+    slots.extend(("note", str(d.get("turn_id") or ""), d) for d in unattached[pending:])
+
+    total, limit = len(slots), max(1, min(int(limit or 30), 200))
     hits: list[dict[str, Any]] | None = None
-    needle = query.strip().lower()
-    if needle:
+    if needle := query.strip().lower():
         hits = []
-        for index in range(total - 1, -1, -1):
-            event = events[index]
-            if event.get("excluded"):
+        for idx in range(total - 1, -1, -1):
+            kind, tid, item = slots[idx]
+            if tid and tid in excluded:
                 continue
-            if event["role"] == "note_proposal":
-                draft = event.get("draft") or {}
-                text = "\n".join(str(draft.get(k) or "") for k in ("title", "rel_path", "summary", "content"))
-            else:
-                parts = [_search_text(event.get("blocks") or [])]
-                if event["role"] == "user":
-                    snap = event["request_snapshot"]
-                    parts += [snap[k] for k in ("question", "quoted_claim", "selected_text", "source_label") if snap[k]]
-                parts.append(str(event.get("error_text") or ""))
-                text = "\n".join(p for p in parts if p)
-            position = text.lower().find(needle)
-            if position < 0:
+            fields = _slot_search_fields(kind, tid, item, excluded)
+            if fields is None or (pos := fields[2].lower().find(needle)) < 0:
                 continue
-            start, end = max(0, position - 40), min(len(text), position + len(needle) + 80)
+            ev_id, role, text, ts, src_label = fields
+            s0, s1 = max(0, pos - 40), min(len(text), pos + len(needle) + 80)
             hits.append({
-                "event_id": event["id"], "turn_id": event.get("turn_id", ""), "index": index, "ts": event.get("ts"),
-                "role": event["role"],
-                "snippet": ("…" if start else "") + text[start:end] + ("…" if end < len(text) else ""),
-                "source_label": str(event.get("source_label") or ""),
+                "event_id": ev_id, "turn_id": tid, "index": idx, "ts": ts, "role": role,
+                "snippet": ("…" if s0 else "") + text[s0:s1] + ("…" if s1 < len(text) else ""),
+                "source_label": src_label,
             })
             if len(hits) >= limit:
                 break
+
     target = None
     if around:
-        target = next((i for i, e in enumerate(events) if e["id"] == around), None)
+        target = next((i for i, (k, t, it) in enumerate(slots)
+                       if (str(it.get("event_id") or "") if k == "note" else f"{t}:{k}") == around), None)
         if target is None:
-            target = next((i for i, e in enumerate(events) if e.get("turn_id") == around), None)
+            target = next((i for i, (_, t, _) in enumerate(slots) if t == around), None)
     if target is not None:
         start = max(0, min(target - limit // 2, max(0, total - limit)))
     elif offset is not None:
         start = max(0, min(int(offset), total))
     else:
         start = max(0, total - limit)
-    page = events[start : start + limit]
+
+    page_slots = slots[start : start + limit]
+    page_tids = {tid for k, tid, _ in page_slots if k != "note"}
+    remediations: dict[str, list[dict[str, Any]]] = {}
+    for d in remediation_drafts:
+        if (dtid := str(d.get("turn_id") or "")) in page_tids:
+            remediations.setdefault(dtid, []).append(remediation_proposal(d))
+
+    compact_by_sid: dict[str, frozenset[str]] = {}
+    pairs: dict[str, list[dict[str, Any]]] = {}
+
+    def _pair(tid: str, rec: dict[str, Any]) -> list[dict[str, Any]]:
+        if tid in pairs:
+            return pairs[tid]
+        compact_override: bool | None = None
+        if sess_root and explain_cwd:
+            active = _active_attempt_of(rec)
+            sid = str(active.get("session_id") or "").strip()
+            if sid:
+                uuids = compact_by_sid.setdefault(sid, _compact_uuids_for_session(sess_root, explain_cwd, sid))
+                if uuids and (str(active.get("user_entry_uuid") or "").strip() in uuids
+                              or str(active.get("assistant_entry_uuid") or "").strip() in uuids):
+                    compact_override = True
+        pairs[tid] = turn_events(rec, excluded=tid in excluded, proposals=remediations.get(tid, []),
+                                 compact_before_override=compact_override)
+        return pairs[tid]
+
+    page = [
+        note_event(it, excluded_turns=excluded) if k == "note" else _pair(t, it)[0 if k == "user" else 1]
+        for k, t, it in page_slots
+    ]
     return {
         "meta": {"eid": eid, "title": STREAM_TITLE if eid == "main" else eid, "message_count": total,
-                 "native_turns_count": native_turns},
-        "events": page,
-        "total": total,
-        "native_turns_count": native_turns,
-        "offset": start,
-        "has_more_before": start > 0,
-        "has_more_after": start + len(page) < total,
-        "hits": hits,
+                 "native_turns_count": len(live_turns)},
+        "events": page, "total": total, "native_turns_count": len(live_turns), "offset": start,
+        "has_more_before": start > 0, "has_more_after": start + len(page) < total, "hits": hits,
     }

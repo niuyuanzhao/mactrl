@@ -22,6 +22,7 @@ import unicodedata
 from tempfile import TemporaryDirectory
 from typing import Any
 
+from mpcore.cache import EvictionEntry, select_evictions_under_budget
 from mpcore.fs import resolve_within_root, write_file_locked
 from mpcore.process import run_argv
 
@@ -418,7 +419,7 @@ def texbuild_cache_sweep(cache_dir: Path | str, max_bytes: int = TEXBUILD_CACHE_
     if not root.is_dir():
         return 0
     moment = time.time() if now is None else now
-    entries: list[tuple[float, int, Path]] = []
+    entries: list[EvictionEntry] = []
     for child in root.iterdir():
         if child.is_symlink():
             continue
@@ -427,18 +428,11 @@ def texbuild_cache_sweep(cache_dir: Path | str, max_bytes: int = TEXBUILD_CACHE_
         else:
             st = child.lstat()
             size, newest = st.st_size, st.st_mtime
-        entries.append((newest, size, child))
-    total = sum(entry[1] for entry in entries)
-    removed = 0
-    for newest, size, child in sorted(entries):
-        if total <= max_bytes:
-            break
-        if moment - newest < busy_s:
-            continue
-        if child.is_dir():
-            shutil.rmtree(child)
+        entries.append(EvictionEntry(path=child, size=size, last_used=newest, evictable=(moment - newest >= busy_s)))
+    victims = select_evictions_under_budget(entries, max_bytes=max_bytes, now=moment)
+    for victim in victims:
+        if victim.path.is_dir():
+            shutil.rmtree(victim.path)
         else:
-            child.unlink()
-        total -= size
-        removed += 1
-    return removed
+            victim.path.unlink()
+    return len(victims)

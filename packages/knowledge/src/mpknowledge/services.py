@@ -12,13 +12,14 @@ from urllib.parse import urlsplit
 
 from mpcore.credentials import CredentialBroker
 from mpcore.http_guard import EgressPolicy
+from mpknowledge.graph import GraphLayers, assemble_graph
 from mpknowledge.graphiti import GraphitiAdapter
 from mpknowledge.memory import MemoryLog
-from mpknowledge.notes import extract_wikilinks, note_meta
+from mpknowledge.notes import note_meta
 from mpknowledge.profile import LearnerProfile, ProfileReadError
 from mpknowledge.rag import KnowledgeIndex, PostJson, RetrievalEndpoints, http_post_json, snapshot_files
 from mpknowledge.settings import KnowledgeSettings, resolve_vault_dir
-from mpknowledge.vault import KnowledgeVault
+from mpknowledge.vault import KnowledgeVault, NoteRecord
 
 _MEMORY_MIN_ANSWER = 40
 
@@ -228,27 +229,29 @@ class KnowledgeServices:
                 out["profile_error"] = str(exc)
         return out
 
-    def list_notes(self, category: str = "", query: str = "") -> list[dict[str, Any]]:
-        """List notes with title, category, domain, tags, mastery and Lean status (legacy shape)."""
+    def list_notes(
+        self, category: str = "", query: str = "", *, include_preview: bool = False,
+    ) -> list[dict[str, Any]]:
+        """List notes with cached metadata, mastery, Lean status, and optional digest/preview."""
         self._vault.sync_from_vault()
         ql, cl = query.strip().lower(), category.strip().lower()
         out = []
-        for note in self._vault.list_notes():
-            meta = note_meta(note.id, note.content)
-            if cl and cl not in meta["category"].lower():
+        for rec in self._vault.note_snapshot():
+            if cl and cl not in rec.category.lower():
                 continue
-            if ql and ql not in meta["title"].lower() and ql not in note.id.lower() \
-                    and not any(ql in t.lower() for t in meta["tags"]):
+            if ql and ql not in rec.title.lower() and ql not in rec.id.lower() \
+                    and not any(ql in t.lower() for t in rec.tags):
                 continue
-            path = self._vault_dir / "Vault" / note.id
-            try:
-                updated = path.stat().st_mtime
-            except OSError:
-                updated = 0.0
-            out.append({"rel_path": note.id, "title": meta["title"], "category": meta["category"],
-                        "domain": meta["domain"], "tags": meta["tags"],
-                        "mastery": meta["frontmatter"].get("mastery", ""),
-                        "lean_verified": bool(meta["frontmatter"].get("lean_verified")), "updated_at": updated})
+            item: dict[str, Any] = {
+                "rel_path": rec.id, "title": rec.title, "category": rec.category,
+                "domain": rec.domain, "tags": list(rec.tags),
+                "mastery": rec.mastery,
+                "lean_verified": rec.lean_verified, "updated_at": rec.updated_at,
+            }
+            if include_preview:
+                item["digest"] = rec.digest
+                item["preview"] = rec.preview
+            out.append(item)
         out.sort(key=lambda n: n["updated_at"], reverse=True)
         return out
 
@@ -275,12 +278,11 @@ class KnowledgeServices:
         wanted = (target or "").strip().lstrip("/")
         if not wanted:
             return None
-        notes = self._vault.list_notes()
-        metas = {note.id: note_meta(note.id, note.content) for note in notes}
-        by_id = {note.id: note for note in notes}
+        records = self._vault.note_snapshot()
+        by_id: dict[str, NoteRecord] = {rec.id: rec for rec in records}
         rel = next((n for n in (wanted, wanted + ".md") if n in by_id), None)
         if rel is None:
-            rel = next((nid for nid, m in metas.items() if m["title"].lower() == wanted.lower()), None)
+            rel = next((rec.id for rec in records if rec.title.lower() == wanted.lower()), None)
         if rel is None:
             base = os.path.basename(wanted).lower().removesuffix(".md")
             rel = next((nid for nid in by_id if os.path.basename(nid).lower().removesuffix(".md") == base), None)
@@ -291,26 +293,25 @@ class KnowledgeServices:
             for candidate in (raw, raw + ".md"):
                 if candidate in by_id:
                     return candidate
-            return next((nid for nid, m in metas.items() if m["title"].lower() == raw.lower()
-                         or os.path.basename(nid).lower().removesuffix(".md") == raw.lower()), "")
+            return next((rec.id for rec in records if rec.title.lower() == raw.lower()
+                         or os.path.basename(rec.id).lower().removesuffix(".md") == raw.lower()), "")
 
-        links, _embeds = extract_wikilinks(by_id[rel].content)
-        outlinks = [{"raw": raw, "resolved": resolve(raw), "alias": alias} for raw, alias in links]
+        current = by_id[rel]
+        outlinks = [{"raw": raw, "resolved": resolve(raw), "alias": alias} for raw, alias in current.wikilinks]
         backlinks = []
-        for nid, note in by_id.items():
-            if nid == rel:
+        for rec in records:
+            if rec.id == rel:
                 continue
-            for raw, alias in extract_wikilinks(note.content)[0]:
+            for raw, alias in rec.wikilinks:
                 if resolve(raw) == rel:
-                    backlinks.append({"src_rel": nid, "title": metas[nid]["title"], "category": metas[nid]["category"],
+                    backlinks.append({"src_rel": rec.id, "title": rec.title, "category": rec.category,
                                       "alias": alias})
                     break
         linked = {x["resolved"] for x in outlinks if x["resolved"]}
-        related = ([x for x in self.suggest_cross_links(by_id[rel].content, exclude_rel=rel, limit=6)
+        related = ([x for x in self.suggest_cross_links(current.content, exclude_rel=rel, limit=6)
                     if x["rel_path"] not in linked] if include_related else [])
-        meta = metas[rel]
-        return {"rel_path": rel, "title": meta["title"], "category": meta["category"], "domain": meta["domain"],
-                "tags": meta["tags"], "frontmatter": meta["frontmatter"], "content": by_id[rel].content,
+        return {"rel_path": rel, "title": current.title, "category": current.category, "domain": current.domain,
+                "tags": list(current.tags), "frontmatter": dict(current.frontmatter), "content": current.content,
                 "outlinks": outlinks, "backlinks": backlinks, "related_suggestions": related}
 
     def record_note_approved(self, rel_path: str, content: str, *, mastery_concept: str = "",
@@ -335,183 +336,25 @@ class KnowledgeServices:
         memory_port: Any | None = None,
     ) -> dict[str, Any]:
         """Legacy knowledge graph: note wikilinks + epistemic concepts/threads + Graphiti entities & edges."""
-        g_query = (graphiti_query or "").strip()
-        profile_error = ""
-        graphiti_errors: list[str] = []
         self._vault.sync_from_vault()
-        notes_list = self._vault.list_notes()
-        metas = {n.id: note_meta(n.id, n.content) for n in notes_list}
-        note_by_name: dict[str, str] = {}
-        for n in notes_list:
-            m = metas[n.id]
-            note_by_name[n.id.lower()] = n.id
-            note_by_name[n.id.removesuffix(".md").lower()] = n.id
-            note_by_name[os.path.basename(n.id).removesuffix(".md").lower()] = n.id
-            note_by_name[m["title"].lower()] = n.id
-
-        def _resolve_note(raw: str) -> str:
-            low = raw.strip().lower()
-            return note_by_name.get(low, note_by_name.get(low.removesuffix(".md"), ""))
-
-        deg: dict[str, int] = {}
-        edges: list[dict[str, Any]] = []
-        seen_e: set[tuple[str, str]] = set()
-        for n in notes_list:
-            links, _embeds = extract_wikilinks(n.content)
-            for raw, _alias in links:
-                dst = _resolve_note(raw)
-                if not dst or dst == n.id or (n.id, dst) in seen_e:
-                    continue
-                seen_e.add((n.id, dst))
-                edges.append({"source": n.id, "target": dst, "rel_type": "wikilink", "kind": "wikilink"})
-                deg[n.id] = deg.get(n.id, 0) + 1
-                deg[dst] = deg.get(dst, 0) + 1
-
-        nodes: list[dict[str, Any]] = [
-            {
-                "id": n.id,
-                "title": metas[n.id]["title"],
-                "label": metas[n.id]["title"],
-                "category": metas[n.id]["category"],
-                "domain": metas[n.id]["domain"],
-                "node_type": "note",
-                "kind": "note",
-                "degree": deg.get(n.id, 0),
-                "excluded": n.id in excluded_notes,
-            }
-            for n in notes_list
-        ]
-        node_ids = {n["id"] for n in nodes}
-
-        def _resolve_ep(name: str, default_prefix: str = "concept:") -> str:
-            low = name.strip().lower()
-            if low in note_by_name:
-                return note_by_name[low]
-            return f"{default_prefix}{name.strip()}"
-
-        def _ensure_node(nid: str, title: str, node_type: str, category: str, domain: str, summary: str = "") -> None:
-            if nid not in node_ids:
-                node_ids.add(nid)
-                nodes.append({
-                    "id": nid, "title": title, "label": title, "category": category, "domain": domain,
-                    "node_type": node_type, "kind": node_type, "summary": summary, "degree": deg.get(nid, 0),
-                })
-
-        port = memory_port if memory_port is not None else self._graphiti
-        graphiti_facts: list[dict[str, Any]] = []
+        snapshot = self._vault.note_snapshot()
+        prof: dict[str, Any] = {}
+        profile_error = ""
         if include_epistemic:
             try:
                 prof = self._profile.get()
             except ProfileReadError as exc:
                 profile_error = str(exc)
-                prof = {}
-            for cname, m in (prof.get("mental_models") or {}).items():
-                if not isinstance(m, dict):
-                    continue
-                nid = _resolve_ep(cname)
-                _ensure_node(nid, cname, "concept", "Mental model", str(m.get("domain") or ""), str(m.get("summary") or ""))
-                for lt in m.get("links_to") or []:
-                    dst_id = _resolve_ep(str(lt))
-                    if dst_id == nid:
-                        continue
-                    _ensure_node(dst_id, str(lt), "concept", "Mental model", str(m.get("domain") or ""))
-                    if (nid, dst_id) not in seen_e:
-                        seen_e.add((nid, dst_id))
-                        edges.append({"source": nid, "target": dst_id, "rel_type": "connects", "kind": "connects"})
-                        deg[nid] = deg.get(nid, 0) + 1
-                        deg[dst_id] = deg.get(dst_id, 0) + 1
-            for el in prof.get("epistemic_links") or []:
-                if not isinstance(el, dict):
-                    continue
-                s_name, d_name = str(el.get("src") or "").strip(), str(el.get("dst") or "").strip()
-                if not s_name or not d_name:
-                    continue
-                s_id, d_id = _resolve_ep(s_name), _resolve_ep(d_name)
-                if s_id == d_id:
-                    continue
-                _ensure_node(s_id, s_name, "concept", "Mental model", "")
-                _ensure_node(d_id, d_name, "concept", "Mental model", "")
-                if (s_id, d_id) not in seen_e:
-                    seen_e.add((s_id, d_id))
-                    rel_t = str(el.get("rel_type") or "connects")
-                    edges.append({"source": s_id, "target": d_id, "rel_type": rel_t, "kind": rel_t})
-                    deg[s_id] = deg.get(s_id, 0) + 1
-                    deg[d_id] = deg.get(d_id, 0) + 1
-            for th in prof.get("open_threads") or []:
-                if not isinstance(th, dict) or th.get("status") != "open":
-                    continue
-                tid = f"thread:{th.get('id') or str(th.get('thread') or '')[:20]}"
-                _ensure_node(tid, str(th.get("thread") or "")[:36], "thread", "Open thread",
-                             str(th.get("domain") or ""), str(th.get("thread") or ""))
-                for rc in th.get("related_concepts") or []:
-                    rc_id = _resolve_ep(str(rc))
-                    _ensure_node(rc_id, str(rc), "concept", "Mental model", str(th.get("domain") or ""))
-                    if (tid, rc_id) not in seen_e:
-                        seen_e.add((tid, rc_id))
-                        edges.append({"source": tid, "target": rc_id, "rel_type": "explores", "kind": "explores"})
-                        deg[tid] = deg.get(tid, 0) + 1
-                        deg[rc_id] = deg.get(rc_id, 0) + 1
-
-            if port is not None and g_query:
-                # Wire category string matching kb-graph.js GRAPHITI_ENTITY_CATEGORY
-                g_cat = "Graphiti \u5b9e\u4f53"
-                n_res = port.query("nodes", g_query, limit=30)
-                f_res = port.query("facts", g_query, limit=40)
-                if n_res.degraded and n_res.error:
-                    graphiti_errors.append(str(n_res.error))
-                if f_res.degraded and f_res.error:
-                    graphiti_errors.append(str(f_res.error))
-                graphiti_facts = list(f_res.items)
-                uuid_to_gid: dict[str, str] = {}
-                for gn in n_res.items:
-                    gu = str(gn.get("uuid") or "").strip()
-                    gname = str(gn.get("name") or "").strip()
-                    if not gname:
-                        continue
-                    nid = _resolve_ep(gname, default_prefix="graphiti:")
-                    if gu:
-                        uuid_to_gid[gu] = nid
-                    _ensure_node(nid, gname, "concept", g_cat,
-                                 ",".join(str(x) for x in (gn.get("labels") or [])[:2]),
-                                 str(gn.get("summary") or ""))
-                for gf in f_res.items:
-                    su = str(gf.get("source_node_uuid") or "").strip()
-                    tu = str(gf.get("target_node_uuid") or "").strip()
-                    sname = str(gf.get("source_node_name") or "").strip()
-                    tname = str(gf.get("target_node_name") or "").strip()
-                    s_id = uuid_to_gid.get(su) or (_resolve_ep(sname, default_prefix="graphiti:") if sname else "")
-                    d_id = uuid_to_gid.get(tu) or (_resolve_ep(tname, default_prefix="graphiti:") if tname else "")
-                    if not s_id or not d_id or s_id == d_id:
-                        continue
-                    if sname:
-                        _ensure_node(s_id, sname, "concept", g_cat, "")
-                    if tname:
-                        _ensure_node(d_id, tname, "concept", g_cat, "")
-                    if s_id in node_ids and d_id in node_ids and (s_id, d_id) not in seen_e:
-                        seen_e.add((s_id, d_id))
-                        edges.append({
-                            "source": s_id, "target": d_id,
-                            "rel_type": str(gf.get("name") or "RELATES_TO"),
-                            "kind": str(gf.get("name") or "RELATES_TO"),
-                            "fact": str(gf.get("fact") or ""),
-                        })
-                        deg[s_id] = deg.get(s_id, 0) + 1
-                        deg[d_id] = deg.get(d_id, 0) + 1
-        for node in nodes:
-            node["degree"] = deg.get(node["id"], 0)
-        out: dict[str, Any] = {
-            "nodes": nodes,
-            "edges": edges,
-            "graphiti_active": port is not None,
-            "graphiti_queried": bool(port is not None and include_epistemic and g_query),
-            "graphiti_query": g_query,
-            "graphiti_facts": graphiti_facts,
-        }
-        if profile_error:
-            out["profile_error"] = profile_error
-        if graphiti_errors:
-            out["graphiti_error"] = "; ".join(dict.fromkeys(graphiti_errors))
-        return out
+        port = memory_port if memory_port is not None else self._graphiti
+        layers = GraphLayers(
+            include_epistemic=include_epistemic,
+            profile=prof,
+            profile_error=profile_error,
+            graphiti_query=graphiti_query,
+            memory_port=port,
+            excluded_notes=excluded_notes,
+        )
+        return assemble_graph(snapshot, layers)
 
     def save_vault_asset(self, filename: str, raw: bytes) -> Path:
         """Atomically write an image asset under ``<vault_dir>/Vault/Assets/``."""

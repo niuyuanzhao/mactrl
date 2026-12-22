@@ -23,10 +23,10 @@ import time
 from typing import Any
 
 from pydantic import StrictInt, ValidationError
-from tornado import iostream, web
+from tornado import web
 
 from mpcore.watch import SseEvent, SseFramer, WatchEvent
-from mpworkspace.handler_base import BaseHandler, StrictRequest
+from mpworkspace.handler_base import BaseHandler, StrictRequest, json_route, parse_sse_cursor
 from mpworkspace.reading_routes import handle_legacy_read, legacy_read_body, same_page_request
 
 _STAT_LIMIT = 64
@@ -41,10 +41,9 @@ class _ProgressRequest(StrictRequest):
 
 
 def _body_json(handler: BaseHandler) -> Any:
-    """Decode the buffered request body, or return None when it is not JSON."""
     try:
-        return json.loads(bytes(getattr(handler, "_body", b"")))
-    except (ValueError, RecursionError):
+        return handler._json()
+    except web.HTTPError:
         return None
 
 
@@ -69,132 +68,91 @@ def _legacy_frame(event: WatchEvent) -> bytes:
     return SseFramer.encode(SseEvent(id=str(event.seq), data=json.dumps(payload, ensure_ascii=False)))
 
 
-class _StatHandler(BaseHandler):
-    async def _probe(self, items: list[dict[str, Any]]) -> None:
-        if not items:
-            self.write({"ok": True, "at": time.time_ns() // 1_000_000, "states": {}})
-            return
-        batch = await self.settings["workspace_files"].stat_batch(
-            items, allow_abs=same_page_request(self.request.headers),
-        )
-        self.write({"ok": True, **batch})
-
-    def _refuse(self) -> None:
-        self.set_status(400)
-        self.write({"ok": False, "error": "bad_request", "detail": "items"})
-
-    async def get(self) -> None:
-        query = self.get_query_argument("items", None)
-        if query is None:
-            listed = await self.settings["workspace_reading"].list_open()
-            await self._probe([{"id": item["id"], "rel": item["rel"], "abs": item["abs"]} for item in listed["items"]])
-            return
-        try:
-            items = _stat_items(json.loads(query))
-        except (ValueError, RecursionError):
-            items = None
-        if items is None:
-            self._refuse()
-            return
-        await self._probe(items)
-
-    async def post(self) -> None:
-        payload = _body_json(self)
-        items = _stat_items(payload.get("items") if isinstance(payload, dict) else None)
-        if items is None:
-            self._refuse()
-            return
-        await self._probe(items)
+async def _probe_stat(h: BaseHandler, items: list[dict[str, Any]]) -> dict[str, Any]:
+    if not items:
+        return {"ok": True, "at": time.time_ns() // 1_000_000, "states": {}}
+    batch = await h.settings["workspace_files"].stat_batch(
+        items, allow_abs=same_page_request(h.request.headers),
+    )
+    return {"ok": True, **batch}
 
 
-class _OpenHandler(BaseHandler):
-    async def get(self) -> None:
-        self.write(await self.settings["workspace_reading"].list_open())
-
-    async def post(self) -> None:
-        payload = _body_json(self)
-        if not isinstance(payload, dict):
-            self.set_status(400)
-            self.write({"ok": False, "error": "bad_request"})
-            return
-        status, body = await self.settings["workspace_reading"].change_open_list(
-            payload, allow_abs=same_page_request(self.request.headers),
-        )
-        self.set_status(status)
-        self.write(body)
+async def _get_stat(h: BaseHandler) -> Any:
+    query = h.get_query_argument("items", None)
+    if query is None:
+        listed = await h.settings["workspace_reading"].list_open()
+        return await _probe_stat(h, [{"id": i["id"], "rel": i["rel"], "abs": i["abs"]} for i in listed["items"]])
+    try:
+        items = _stat_items(json.loads(query))
+    except (ValueError, RecursionError):
+        items = None
+    return (400, {"ok": False, "error": "bad_request", "detail": "items"}) if items is None else await _probe_stat(h, items)
 
 
-class _ProgressHandler(BaseHandler):
-    async def get(self) -> None:
-        try:
-            result = await self.settings["workspace_reading"].get_progress(self.get_query_argument("doc_key"))
-        except ValueError:
-            raise web.HTTPError(400) from None
-        if result is None:
-            self.set_header("Content-Type", "application/json; charset=UTF-8")
-            self.write("null")
-        else:
-            self.write(result)
-
-    async def post(self) -> None:
-        payload = _body_json(self)
-        if not isinstance(payload, dict):
-            self.set_status(400)
-            self.write({"error": "bad_request"})
-            return
-        if legacy_read_body(payload):
-            status, body = await handle_legacy_read(self, payload)
-            self.set_status(status)
-            self.write(body)
-            return
-        try:
-            request = _ProgressRequest.model_validate(payload)
-            result = await self.settings["workspace_reading"].save_progress(**request.model_dump())
-        except (ValidationError, ValueError):
-            self.set_status(400)
-            self.write({"error": "bad_request", "detail": _NEED_ACTION})
-            return
-        self.write(result)
+async def _post_stat(h: BaseHandler) -> Any:
+    payload = _body_json(h)
+    items = _stat_items(payload.get("items") if isinstance(payload, dict) else None)
+    return (400, {"ok": False, "error": "bad_request", "detail": "items"}) if items is None else await _probe_stat(h, items)
 
 
-class _WatchHandler(BaseHandler):
-    _subscription = None
-    _keepalive_seconds = 25.0
+_StatHandler = json_route(BaseHandler, get=_get_stat, post=_post_stat, name="_StatHandler")
 
-    async def get(self) -> None:
-        raw_id = self.request.headers.get("Last-Event-ID")
-        cursor = raw_id if raw_id is not None else self.get_query_argument("after", None)
-        try:
-            after = int(cursor) if cursor is not None else None
-        except ValueError:
-            raise web.HTTPError(400) from None
-        try:
-            subscription = self.settings["workspace_reading"].subscribe_watch(after_seq=after)
-        except RuntimeError:
-            raise web.HTTPError(503) from None
-        self._subscription = subscription
-        self.set_header("Content-Type", "text/event-stream")
-        self.set_header("X-Accel-Buffering", "no")
-        try:
-            await self.flush()
-            while True:
-                try:
-                    event = await subscription.get(timeout=self._keepalive_seconds)
-                except TimeoutError:
-                    self.write(SseFramer.encode_comment())
-                else:
-                    self.write(_legacy_frame(event))
-                await self.flush()
-        except (StopAsyncIteration, iostream.StreamClosedError):
-            return
-        finally:
-            subscription.close()
-            self._subscription = None
 
-    def on_connection_close(self) -> None:
-        if self._subscription is not None:
-            self._subscription.close()
-        super().on_connection_close()
+async def _get_open(h: BaseHandler) -> dict[str, Any]:
+    return await h.settings["workspace_reading"].list_open()
+
+
+async def _post_open(h: BaseHandler) -> tuple[int, dict[str, Any]]:
+    payload = _body_json(h)
+    if not isinstance(payload, dict):
+        return 400, {"ok": False, "error": "bad_request"}
+    return await h.settings["workspace_reading"].change_open_list(
+        payload, allow_abs=same_page_request(h.request.headers),
+    )
+
+
+async def _get_progress(h: BaseHandler) -> Any:
+    try:
+        result = await h.settings["workspace_reading"].get_progress(h.get_query_argument("doc_key"))
+    except ValueError:
+        raise web.HTTPError(400) from None
+    return (200, None) if result is None else result
+
+
+async def _post_progress(h: BaseHandler) -> Any:
+    payload = _body_json(h)
+    if not isinstance(payload, dict):
+        return 400, {"error": "bad_request"}
+    if legacy_read_body(payload):
+        return await handle_legacy_read(h, payload)
+    try:
+        request = _ProgressRequest.model_validate(payload)
+        return await h.settings["workspace_reading"].save_progress(**request.model_dump())
+    except (ValidationError, ValueError):
+        return 400, {"error": "bad_request", "detail": _NEED_ACTION}
+
+
+_OpenHandler = json_route(BaseHandler, get=_get_open, post=_post_open, name="_OpenHandler")
+_ProgressHandler = json_route(BaseHandler, get=_get_progress, post=_post_progress, name="_ProgressHandler")
+
+
+async def _get_watch(h: BaseHandler) -> None:
+    after = parse_sse_cursor(h)
+    try:
+        subscription = h.settings["workspace_reading"].subscribe_watch(after_seq=after)
+    except RuntimeError:
+        raise web.HTTPError(503) from None
+    await h._stream_watch(
+        subscription,
+        heartbeat=h._keepalive_seconds,
+        content_type="text/event-stream",
+        initial_frame=None,
+        encode_event=_legacy_frame,
+    )
+
+
+_WatchHandler = json_route(BaseHandler, get=_get_watch, name="_WatchHandler")
+_WatchHandler._keepalive_seconds = 25.0  # type: ignore[attr-defined]
 
 
 def reading_http_routes() -> list[tuple]:

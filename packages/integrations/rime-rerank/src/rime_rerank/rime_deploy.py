@@ -14,6 +14,7 @@ import signal
 import stat
 import time
 
+from mpcore.fs import remove_path_safe
 from mpcore.process import ProcessResult, run_argv
 
 from .rime_assets import StepLog, check_invariants
@@ -191,26 +192,17 @@ class RimeDeployer:
             raise RuntimeError(f"pgrep {name} failed: {_cause(result)}")
         return [int(token) for token in result.stdout.split() if token.isdigit()]
 
-    @staticmethod
-    def _remove_path_safe(path: Path) -> None:
-        if path.is_symlink():
-            path.unlink()
-        elif path.is_dir():
-            shutil.rmtree(path)
-        elif path.exists():
-            path.unlink()
-
     def build(self, staging: Path, log: StepLog) -> bool:
         """Run ``rime_deployer --build`` into ``staging``; failures warn and leave ``build/`` alone."""
         deployer = find_deployer(self.settings)
         if deployer is None:
             log.act("skip Rime prebuild: rime_deployer not found", changed=False)
             return False
-        self._remove_path_safe(staging)
+        remove_path_safe(staging)
         staging.mkdir(parents=True)
         result = self._run([deployer, "--build", self.rime_dir, self.settings.shared_data, staging])
         if not _ok(result):
-            self._remove_path_safe(staging)
+            remove_path_safe(staging)
             log.warnings.append(
                 f"rime_deployer --build failed ({_cause(result)}); kept the existing build. Squirrel rebuilds "
                 "with its bundled librime on reload; a Homebrew librime/opencc ABI mismatch self-heals once "
@@ -245,14 +237,14 @@ class RimeDeployer:
                 # only when the new build differs from the one it replaces.
                 changed = _tree_digests(staging) != _tree_digests(build_dir)
                 previous = self.rime_dir / "build.previous"
-                self._remove_path_safe(previous)
+                remove_path_safe(previous)
                 if build_dir.exists() or build_dir.is_symlink():
                     os.rename(build_dir, previous)
                 os.rename(staging, build_dir)
                 log.act("Rime prebuild installed (build.previous kept)" if changed
                         else "Rime prebuild unchanged (rotated; build.previous kept)", changed=changed)
         finally:
-            self._remove_path_safe(staging)
+            remove_path_safe(staging)
         # Reload only after build/ holds its final content.
         if self.squirrel.is_file():
             result = self._run([self.squirrel, "--reload"], 60.0)
@@ -309,7 +301,7 @@ def rollback_build(rime_dir: Path, log: StepLog, *, dry_run: bool) -> None:
         log.act(f"swap {build} with {previous}", changed=False)
         return
     swap = rime_dir / "build.rollback-tmp"
-    RimeDeployer._remove_path_safe(swap)
+    remove_path_safe(swap)
     if build.exists() or build.is_symlink():
         os.rename(build, swap)
     os.rename(previous, build)

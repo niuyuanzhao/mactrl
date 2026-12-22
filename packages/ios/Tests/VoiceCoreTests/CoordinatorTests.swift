@@ -141,22 +141,22 @@ struct CoordinatorTests {
         await connected(harness)
         harness.emit(#"{"type":"state","state":{"focused_sid":"","sessions":[],"active_draft":{"draft_id":"d0","status":"pending"}}}"#)
         await waitUntil("draft") { harness.coordinator.pendingDraft?.id == "d0" }
-        harness.coordinator.commitPendingDraft()
+        harness.coordinator.resolvePendingDraft(.commit)
         #expect(harness.coordinator.lastBannerMessage?.hasPrefix("This draft has no server read-back text") == true)
         #expect(harness.coordinator.pendingDraft?.id == "d0")
         #expect(!harness.transport.sentTypes.contains("commit_draft"))
 
         harness.emit(#"{"type":"state","state":{"focused_sid":"","sessions":[],"active_draft":{"draft_id":"d1","status":"pending","readback_text":"Send it?"}}}"#)
         await waitUntil("draft d1") { harness.coordinator.pendingDraft?.id == "d1" }
-        harness.coordinator.commitPendingDraft()
+        harness.coordinator.resolvePendingDraft(.commit)
         #expect(harness.coordinator.pendingDraft == nil)
         #expect(harness.transport.sentCommands.last == ["type": "commit_draft", "draft_id": "d1"])
 
         harness.emit(#"{"type":"state","state":{"focused_sid":"","sessions":[],"active_draft":{"draft_id":"d2","status":"pending"}}}"#)
         await waitUntil("draft d2") { harness.coordinator.pendingDraft?.id == "d2" }
-        harness.coordinator.cancelPendingDraft()
+        harness.coordinator.resolvePendingDraft(.cancel)
         #expect(harness.transport.sentCommands.last == ["type": "cancel_draft", "draft_id": "d2"])
-        harness.coordinator.cancelPendingDraft()
+        harness.coordinator.resolvePendingDraft(.cancel)
         #expect(harness.transport.sentTypes.filter { $0 == "cancel_draft" }.count == 1)
     }
 
@@ -182,8 +182,13 @@ struct CoordinatorTests {
         await waitUntil("countdown armed") { harness.sleeper.pending.contains(.seconds(1)) }
         harness.sleeper.fire(.seconds(1))
         await waitUntil("countdown") { harness.coordinator.followUpRemainingSeconds == 7 }
-        await waitUntil("expiry armed") { harness.sleeper.pending.contains(.milliseconds(8_000)) }
-        harness.sleeper.fire(.milliseconds(8_000))
+        for expected in stride(from: 6, through: 1, by: -1) {
+            await waitUntil("tick \(expected)") { harness.sleeper.pending.contains(.seconds(1)) }
+            harness.sleeper.fire(.seconds(1))
+            await waitUntil("remaining \(expected)") { harness.coordinator.followUpRemainingSeconds == expected }
+        }
+        await waitUntil("final tick armed") { harness.sleeper.pending.contains(.seconds(1)) }
+        harness.sleeper.fire(.seconds(1))
         await waitUntil("window closed") { harness.transport.sentTypes.last == "mic_stop" }
         #expect(!harness.audio.isMicCapturing)
         #expect(harness.coordinator.followUpRemainingSeconds == 0)
@@ -382,5 +387,58 @@ struct CoordinatorTests {
         await drainMainActor()
         #expect(harness.log.transports.count == 1)
         #expect(firstTransport.sentTypes == ["hello", "mic_start"])
+    }
+
+    @Test
+    func followUpOpenWindowSurvivesOwnClearAudioAndFencesStaleTimersAndDisconnect() async throws {
+        var currentTime = Date(timeIntervalSince1970: 100)
+        let audio = FakeAudio()
+        let log = TransportLog()
+        let sleeper = ManualSleeper()
+        let remote = RemoteControlManager()
+        let socket = VoiceWebSocketClient(makeTransport: log.factory, sleep: idleSleep, now: { currentTime })
+        let soak = SoakTestController(audio: audio, store: InMemoryStore(), sleep: idleSleep, copyToPasteboard: { _ in true })
+        let coordinator = VoiceCopilotCoordinator(
+            audio: audio, socket: socket, remoteControl: remote, soak: soak, preferences: InMemoryStore(),
+            defaultEndpointURL: "https://host.example:8850", sleep: sleeper.sleep, now: { currentTime }
+        )
+        let harness = Harness(coordinator: coordinator, audio: audio, log: log, sleeper: sleeper, remote: remote)
+        await connected(harness)
+
+        // Fractional window: rounded display is 3s while exact deadline is 2.6s.
+        harness.transport.emit(.frame(.binary(Data([1, 0]))))
+        harness.emit(#"{"type":"audio_end","interrupted":false,"open_followup_s":2.6}"#)
+        await waitUntil("armed") { harness.audio.drainWaiterCount == 1 }
+        harness.audio.finishPlayback()
+        #expect(harness.audio.isMicCapturing)
+        #expect(harness.coordinator.followUpRemainingSeconds == 3)
+        #expect(harness.transport.sentTypes.last == "mic_start")
+
+        // Server echoes clear_audio in response to the follow-up window's own mic_start:
+        // an already-open follow-up window must stay open.
+        harness.emit(#"{"type":"clear_audio"}"#)
+        await waitUntil("clear applied") { harness.audio.calls.last == "clearPlayback" }
+        #expect(harness.coordinator.followUpRemainingSeconds == 3)
+        #expect(harness.audio.isMicCapturing)
+
+        // Lagging wall clock past the exact 2.6s deadline closes on the next wake without extra ticks.
+        await waitUntil("tick armed") { harness.sleeper.pending.contains(.seconds(1)) }
+        currentTime = Date(timeIntervalSince1970: 102.7)
+        harness.sleeper.fire(.seconds(1))
+        await waitUntil("closed by exact deadline") { harness.transport.sentTypes.last == "mic_stop" }
+        #expect(!harness.audio.isMicCapturing)
+        #expect(harness.coordinator.followUpRemainingSeconds == 0)
+
+        // Socket disconnect retires an awaiting-drain follow-up so a late drain cannot reopen a stale mic.
+        harness.transport.emit(.frame(.binary(Data([1, 0]))))
+        harness.emit(#"{"type":"audio_end","interrupted":false,"open_followup_s":5.0}"#)
+        await waitUntil("armed before disconnect") { harness.audio.drainWaiterCount == 1 }
+        harness.transport.emit(.failed("link dropped"))
+        await waitUntil("disconnected") { !harness.coordinator.socket.connectionState.isConnected }
+        let micStartsBefore = harness.transport.sentTypes.filter { $0 == "mic_start" }.count
+        harness.audio.finishPlayback()
+        await drainMainActor()
+        #expect(!harness.audio.isMicCapturing)
+        #expect(harness.transport.sentTypes.filter { $0 == "mic_start" }.count == micStartsBefore)
     }
 }

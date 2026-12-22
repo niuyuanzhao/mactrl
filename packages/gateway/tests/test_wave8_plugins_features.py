@@ -75,10 +75,11 @@ def test_model_context_keeps_last_good_on_bad_extraction_and_skips_without_binar
 
 
 def test_record_write_restores_previous_bytes_when_validation_fails(tmp_path: Path) -> None:
-    from mpgateway.features.record import write_record_inplace
+    from mpgateway.features.record import load_revision, publish_record, write_record_inplace
 
     path = tmp_path / "r.json"
     path.write_text('{"ok": true}\n')
+    inode = path.stat().st_ino
 
     def reject(doc):
         raise ValueError("invalid")
@@ -86,6 +87,24 @@ def test_record_write_restores_previous_bytes_when_validation_fails(tmp_path: Pa
     with pytest.raises(ValueError):
         write_record_inplace(path, {"ok": False}, reject)
     assert path.read_text() == '{"ok": true}\n'
+    assert path.stat().st_ino == inode
+
+    # CAS must reject concurrent modification against the digest observed during derivation.
+    prior, err = load_revision(path, lambda d: d, label="test record")
+    assert err is None and prior is not None
+    path.write_text('{"ok": "concurrent"}\n')
+    conflict = publish_record(prior, {"ok": "stale"}, lambda d: d)
+    assert conflict is not None and not conflict.ok and "DigestMismatchError" in conflict.message
+    assert path.read_text() == '{"ok": "concurrent"}\n'
+
+    # Create race when prior was absent must fail explicitly without clobbering the winner.
+    new_path = tmp_path / "created.json"
+    absent_prior, err2 = load_revision(new_path, lambda d: d, label="new record", default=lambda: {})
+    assert err2 is None and absent_prior is not None and absent_prior.digest is None
+    new_path.write_text('{"winner": true}\n')
+    race = publish_record(absent_prior, {"loser": True}, lambda d: d)
+    assert race is not None and not race.ok and "FileExistsError" in race.message
+    assert new_path.read_text() == '{"winner": true}\n'
 
 
 GUARDIAN = (b'"policy_template": "You are judging one planned coding-agent action.\\nRisk first.\\n\\n'
@@ -221,11 +240,11 @@ def test_channel_shaping_billing_identity_images(tmp_path: Path) -> None:
                     {"type": "text", "text": "caption"},
                     {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA=="}}]},
                 {"type": "text", "text": "user words"}]}]}
-    native = bundle.prepare_candidate_payload(_candidate("claude"), body)
+    native, _ = bundle.prepare_candidate_payload(_candidate("claude"), body)
     assert native["system"] == body["system"], "OAuth Claude receives the body unchanged"
-    console = bundle.prepare_candidate_payload(_candidate("claude-api"), body)
+    console, _ = bundle.prepare_candidate_payload(_candidate("claude-api"), body)
     assert console["system"] == [{"type": "text", "text": "You are Claude, an interactive AI coding assistant."}]
-    agy = bundle.prepare_candidate_payload(_candidate("antigravity", "gemini"), body)
+    agy, _ = bundle.prepare_candidate_payload(_candidate("antigravity", "gemini"), body)
     assert agy["system"][0]["text"] == "You are Synthetic Antigravity."
     content = agy["messages"][0]["content"]
     assert content[0]["content"][1] == {"type": "text", "text": "[image t1#1] (shown after the tool results)"}
@@ -245,9 +264,9 @@ def test_codex_candidate_gets_guardian_framing_only_for_classifier_calls(tmp_pat
     bundle = load_plugin_bundle(codex_features_path=codex_doc)
     body = {"system": "You are a security monitor for autonomous AI coding agents. Rules.",
             "messages": [{"role": "user", "content": "x"}], "metadata": {"mp_automode_protocol": "block"}}
-    framed = bundle.prepare_candidate_payload(_candidate("codex", "openai"), body)
+    framed, _ = bundle.prepare_candidate_payload(_candidate("codex", "openai"), body)
     assert framed["system"] == "Synthetic guardian opener.\n\nRules." and "metadata" not in framed
-    plain = bundle.prepare_candidate_payload(_candidate("codex", "openai"), {k: v for k, v in body.items()
+    plain, _ = bundle.prepare_candidate_payload(_candidate("codex", "openai"), {k: v for k, v in body.items()
                                                                               if k != "metadata"})
     assert plain["system"] == body["system"]
     assert bundle.routes_views()["automode"]["providers"]["codex_guardian"]["counts"] == {

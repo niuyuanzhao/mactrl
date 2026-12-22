@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Literal
 
 from mpcore.credentials import CredentialBroker
-from mpcore.fs import ensure_local, file_lock, resolve_within_root, sha256_hex, write_file_locked
+from mpcore.fs import ensure_local, file_lock, resolve_within_root, sha256_hex, stat_passive, write_file_locked
 
 from .catalog import default_assets_dir
 from .specs import FileProjection, SecretProjection
@@ -197,13 +197,23 @@ def project_file(
     source_path = resolve_file_projection_source(
         projection.source, config_dir=config_dir, assets_dir=assets_dir, home=home,
     )
-    ensure_local(source_path)
-    if not source_path.is_file():
-        if allow_missing:
-            return "missing"
-        raise ProjectionError(f"Static file projection source not found: {source_path}")
-    payload = source_path.read_bytes()
+    if dry_run:
+        # Pure dry-run observation: never materialize iCloud dataless placeholders.
+        state = stat_passive(source_path)
+        if state.status == "dataless":
+            return "written"
+        if state.status == "missing" or state.is_dir or not source_path.is_file():
+            if allow_missing:
+                return "missing"
+            raise ProjectionError(f"Static file projection source not found: {source_path}")
+    else:
+        ensure_local(source_path)
+        if not source_path.is_file():
+            if allow_missing:
+                return "missing"
+            raise ProjectionError(f"Static file projection source not found: {source_path}")
 
+    payload = source_path.read_bytes()
     current = _current_file_bytes_and_mode(target)
     if current is not None and current[0] == payload and current[1] == projection.file_mode:
         return "unchanged"
@@ -221,21 +231,9 @@ def project_file(
             if current is not None and current[0] == payload:
                 os.chmod(target, projection.file_mode)
                 return "written"
-            write_file_locked(
-                target,
-                payload,
-                mode="bind_mount_inplace",
-                file_mode=projection.file_mode,
-                already_locked=True,
-            )
+            write_file_locked(target, payload, mode="bind_mount_inplace", file_mode=projection.file_mode, already_locked=True)
         else:
-            write_file_locked(
-                target,
-                payload,
-                mode="atomic",
-                file_mode=projection.file_mode,
-                already_locked=True,
-            )
+            write_file_locked(target, payload, mode="atomic", file_mode=projection.file_mode, already_locked=True)
     return "written"
 
 

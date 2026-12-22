@@ -10,7 +10,10 @@
 //      when browser push registration fails (e.g. Linux Brave / Ungoogled Chromium without FCM,
 //      or a server without VAPID configured).
 
-import { createWatchClient } from '../shared/events.js';
+import { createDemandWatch, createWatchClient } from '../shared/events.js';
+import { base64UrlToBytes, reportSubscription, subscribeWithServerKey } from './subscription.js';
+
+export { base64UrlToBytes };
 
 export const SERVICE_WORKER_URL = '/static/entries/worker-entry.js';
 export const LIVE_EVENTS_URL = '/api/push/events';
@@ -44,13 +47,6 @@ const STRINGS = Object.freeze({
   pushRevoked: '此设备的后台推送订阅已被撤销，请重新开启通知。',
 });
 
-export function base64UrlToBytes(b64) {
-  const text = String(b64 ?? '');
-  const pad = '='.repeat((4 - (text.length % 4)) % 4);
-  const raw = atob((text + pad).replace(/-/g, '+').replace(/_/g, '/'));
-  return Uint8Array.from(raw, (c) => c.charCodeAt(0));
-}
-
 export function isTauriShell(win = globalThis.window) {
   return Boolean(win?.__TAURI_INTERNALS__ && typeof win.__TAURI_INTERNALS__.invoke === 'function');
 }
@@ -64,10 +60,6 @@ export function liveNotificationSupported(win = globalThis.window) {
     typeof win?.Notification === 'function'
     && (win?.isSecureContext !== false || isTauriShell(win)),
   );
-}
-
-export function notificationsSupported(win = globalThis.window) {
-  return pushSupported(win) || liveNotificationSupported(win);
 }
 
 function deniedCopy(win) {
@@ -140,14 +132,14 @@ export function createPushController({
   let lastPushVerified = -Infinity;
   let pushVerification = null;
   let busy = false;
-  let liveClient = null;
+  let liveWatch = null;
+  let liveOpen = false;
   let liveReady = false;
-  let reconnectTimer = null;
-  let reconnectDelay = RECONNECT_BASE_MS;
   let disposed = false;
   let readyWaiters = [];
   const seenIds = [];
   const cleanups = [];
+  const timers = { setTimeout: setTimer, clearTimeout: clearTimer };
 
   function paint(on, mode = activeMode) {
     if (!button) return;
@@ -166,32 +158,11 @@ export function createPushController({
     for (const resolve of batch) resolve(ok);
   }
 
-  function clearReconnectTimer() {
-    if (reconnectTimer !== null) {
-      clearTimer(reconnectTimer);
-      reconnectTimer = null;
-    }
-  }
-
   function stopLiveStream() {
-    clearReconnectTimer();
-    reconnectDelay = RECONNECT_BASE_MS;
+    liveOpen = false;
     liveReady = false;
-    if (liveClient) {
-      try { liveClient.close(); } catch {}
-      liveClient = null;
-    }
+    liveWatch?.stop?.();
     settleReady(false);
-  }
-
-  function scheduleLiveReconnect() {
-    if (disposed || activeMode !== 'live' || liveClient || reconnectTimer !== null) return;
-    const delay = reconnectDelay;
-    reconnectDelay = Math.min(reconnectDelay * 2, RECONNECT_MAX_MS);
-    reconnectTimer = setTimer(() => {
-      reconnectTimer = null;
-      if (!disposed && activeMode === 'live' && !liveClient) startLiveStream();
-    }, delay);
   }
 
   function rememberSeen(id) {
@@ -253,45 +224,54 @@ export function createPushController({
     return (url) => new Es(url);
   }
 
-  function startLiveStream() {
-    if (disposed || liveClient) return Boolean(liveClient);
+  function ensureLiveWatch() {
+    if (liveWatch) return liveWatch;
     const factory = resolveEventSourceFactory();
-    if (!factory) return false;
-    clearReconnectTimer();
-    try {
-      liveClient = createWatchClient({
-        url: LIVE_EVENTS_URL,
-        eventSourceFactory: factory,
-        onEvent: (data) => { showLiveNotification(data); },
-        onResync: () => {
-          reconnectDelay = RECONNECT_BASE_MS;
+    if (!factory) return null;
+    liveWatch = createDemandWatch({
+      open: ({ onEvent, onResync, onStatus }) => {
+        liveOpen = true;
+        return createWatchClient({
+          url: LIVE_EVENTS_URL,
+          eventSourceFactory: factory,
+          onEvent,
+          onResync,
+          onStatus,
+        });
+      },
+      onEvent: (data) => { showLiveNotification(data); },
+      onResync: () => {
+        liveReady = true;
+        settleReady(true);
+      },
+      onStatus: (status) => {
+        if (status === 'open') {
+          liveOpen = true;
           liveReady = true;
           settleReady(true);
-        },
-        onStatus: (status) => {
-          if (status === 'open') {
-            reconnectDelay = RECONNECT_BASE_MS;
-            liveReady = true;
-            settleReady(true);
-          } else if (status === 'closed') {
-            liveClient = null;
-            liveReady = false;
-            settleReady(false);
-            scheduleLiveReconnect();
-          }
-        },
-      });
-      return true;
-    } catch {
-      liveClient = null;
-      settleReady(false);
-      scheduleLiveReconnect();
-      return false;
-    }
+        } else if (status === 'closed') {
+          liveOpen = false;
+          liveReady = false;
+          settleReady(false);
+        }
+      },
+      reconnect: Object.assign(
+        (attempt) => Math.min(RECONNECT_MAX_MS, RECONNECT_BASE_MS * 2 ** attempt),
+        { timers, resumeCursor: false },
+      ),
+    });
+    return liveWatch;
+  }
+
+  function startLiveStream() {
+    if (disposed) return false;
+    const watch = ensureLiveWatch();
+    if (!watch) return false;
+    return watch.start() || liveOpen;
   }
 
   function waitLiveReady() {
-    if (!liveClient) return Promise.resolve(false);
+    if (!liveOpen) return Promise.resolve(false);
     if (liveReady) return Promise.resolve(true);
     return new Promise((resolve) => {
       let settled = false;
@@ -303,7 +283,7 @@ export function createPushController({
       };
       const timer = setTimer(() => {
         readyWaiters = readyWaiters.filter((fn) => fn !== done);
-        done(Boolean(liveClient));
+        done(liveOpen);
       }, READY_TIMEOUT_MS);
       readyWaiters.push(done);
     });
@@ -314,10 +294,7 @@ export function createPushController({
     const kick = () => {
       if (disposed) return;
       if (activeMode === 'live') {
-        if (liveClient) return;
-        reconnectDelay = RECONNECT_BASE_MS;
-        clearReconnectTimer();
-        startLiveStream();
+        if (!liveOpen) ensureLiveWatch()?.kick();
       } else if (trackPush && !busy && !pushVerification) {
         const time = now();
         if (time - lastPushWake < PUSH_VERIFY_INTERVAL_MS) return;
@@ -337,12 +314,8 @@ export function createPushController({
     }
   }
 
-  async function postSub(sub, { remove = false, previousEndpoint = '' } = {}) {
-    return api.postJson('/api/push/sub', {
-      sub: sub.toJSON(),
-      ...(remove ? { remove: true } : {}),
-      ...(previousEndpoint && previousEndpoint !== sub.endpoint ? { previous_endpoint: previousEndpoint } : {}),
-    });
+  function postSub(sub, { remove = false, previousEndpoint = '' } = {}) {
+    return reportSubscription({ api, sub, remove, previousEndpoint, attempts: 1 });
   }
 
   async function syncPush(sub) {
@@ -505,16 +478,8 @@ export function createPushController({
 
       let sub;
       try {
-        const keyRes = await api.getJson('/api/push/key', { cache: 'no-store' });
-        const key = keyRes?.data?.key;
-        if (!keyRes?.ok || typeof key !== 'string' || !key) {
-          throw new Error(keyRes?.error || 'no VAPID key');
-        }
-        if (disposed) return false;
-        sub = await registration.pushManager.subscribe({
-          userVisibleOnly: true,
-          applicationServerKey: base64UrlToBytes(key),
-        });
+        sub = await subscribeWithServerKey({ api, pushManager: registration.pushManager, isAborted: () => disposed });
+        if (!sub) return false;
       } catch (pushErr) {
         // A browser without a reachable Web Push service can still receive live SSE notifications.
         if (!canLive || disposed) throw pushErr;
@@ -557,7 +522,11 @@ export function createPushController({
   function dispose() {
     if (disposed) return;
     disposed = true;
-    stopLiveStream();
+    liveOpen = false;
+    liveReady = false;
+    liveWatch?.dispose?.();
+    liveWatch = null;
+    settleReady(false);
     for (const fn of cleanups.splice(0)) {
       try { fn(); } catch {}
     }

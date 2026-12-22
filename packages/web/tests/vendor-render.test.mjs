@@ -14,12 +14,18 @@ import {
   verifyVendorDir,
 } from '../../../scripts/sync-web-vendor.mjs';
 import {
+  SVG_POLICY_MARKUP,
+  SVG_POLICY_MD_DIAGRAM,
+  SVG_POLICY_MD_SVG,
   createDocumentRenderer,
+  createSvgDomSink,
   loadClassicScript,
   mountXtermTerminal,
+  projectSvgTree,
   sanitizeHtmlMarkup,
   sanitizeSvgMarkup,
 } from '../shared/render.js';
+import { createMarkdownDom } from '../shared/md-dom.js';
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_PLATFORM_DIR = path.resolve(THIS_DIR, '../../..');
@@ -1278,4 +1284,149 @@ test('mountXtermTerminal enforces self-hosted CJK 1:2 font defaults, low-DPI siz
   // Disposing unregisters loadingdone listener cleanly and suppresses further refreshes.
   lowMounted.dispose();
   assert.equal(fontListeners.has('loadingdone'), false);
+});
+
+test('projectSvgTree enforces separate raw-doc vs diagram policies, namespace/ref/CSS invariants, and zero innerHTML', () => {
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+  const XLINK_NS = 'http://www.w3.org/1999/xlink';
+  const XMLNS_NS = 'http://www.w3.org/2000/xmlns/';
+  const HTML_NS = 'http://www.w3.org/1999/xhtml';
+
+  const makeEl = (localName, namespaceURI, attrs = [], childNodes = [], textContent = '') => ({
+    nodeType: 1,
+    localName,
+    tagName: localName,
+    namespaceURI,
+    attributes: attrs.map((a) => ({ localName: a.name.split(':').pop(), namespaceURI: null, ...a })),
+    childNodes,
+    textContent,
+  });
+  const makeText = (nodeValue) => ({ nodeType: 3, nodeValue });
+
+  const makeFakeDoc = () => {
+    const mkNode = (ns, tag) => {
+      const attrs = new Map();
+      const nsAttrs = [];
+      let innerHTMLWrites = 0;
+      const children = [];
+      return {
+        nodeType: 1,
+        namespaceURI: ns,
+        tagName: tag,
+        localName: tag,
+        attrs,
+        nsAttrs,
+        childNodes: children,
+        textContent: '',
+        set innerHTML(_v) { innerHTMLWrites++; },
+        get innerHTMLWrites() { return innerHTMLWrites; },
+        setAttribute(k, v) { attrs.set(k, String(v)); },
+        setAttributeNS(attrNs, k, v) { attrs.set(k, String(v)); nsAttrs.push([attrNs, k, String(v)]); },
+        getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+        appendChild(c) { children.push(c); return c; },
+      };
+    };
+    return {
+      createElement: (tag) => mkNode(HTML_NS, tag),
+      createElementNS: (ns, tag) => mkNode(ns, tag),
+      createTextNode: (v) => ({ nodeType: 3, nodeValue: String(v), textContent: String(v) }),
+    };
+  };
+
+  // Adversarial SVG DOM tree containing XSS vectors + policy-specific elements.
+  const buildTree = () => makeEl('svg', SVG_NS, [
+    { name: 'viewBox', value: '0 0 100 100' },
+    { name: 'xmlns:xlink', namespaceURI: XMLNS_NS, value: XLINK_NS },
+    { name: 'onload', value: 'alert(1)' },
+  ], [
+    makeEl('script', SVG_NS, [], [makeText('alert(1)')], 'alert(1)'),
+    makeEl('foreignObject', SVG_NS, [{ name: 'width', value: '10' }], [
+      makeEl('div', HTML_NS, [{ name: 'onclick', value: 'pwn()' }], [makeText('html')]),
+    ]),
+    makeEl('div', HTML_NS, [], [makeText('wrong-ns')]),
+    makeEl('style', SVG_NS, [], [], '.node { fill: url(#grad); }'),
+    makeEl('style', SVG_NS, [], [], '@import url("https://evil.invalid/x.css");'),
+    makeEl('defs', SVG_NS, [], [
+      makeEl('filter', SVG_NS, [{ name: 'id', value: 'sh' }], [
+        makeEl('feDropShadow', SVG_NS, [
+          { name: 'stdDeviation', value: '2' },
+          { name: 'flood-opacity', value: '0.3' },
+          { name: 'flood-color', value: '#000' },
+        ]),
+      ]),
+    ]),
+    makeEl('a', SVG_NS, [{ name: 'href', value: 'javascript:alert(1)' }], [makeText('js-link')]),
+    makeEl('a', SVG_NS, [{ name: 'href', value: 'https://example.org/ok' }], [makeText('safe-link')]),
+    makeEl('image', SVG_NS, [{ name: 'href', value: 'https://evil.invalid/a.png' }]),
+    makeEl('image', SVG_NS, [{ name: 'href', value: 'data:image/png;base64,iVBORw0KGgo=' }]),
+    makeEl('use', SVG_NS, [{ name: 'href', value: 'https://evil.invalid/defs.svg#pwn' }]),
+    makeEl('use', SVG_NS, [{ name: 'xlink:href', localName: 'href', namespaceURI: XLINK_NS, value: '#local-def' }]),
+    makeEl('rect', SVG_NS, [
+      { name: 'width', value: '20' },
+      { name: 'clip-path', value: 'url(https://evil.invalid/#x)' },
+      { name: 'filter', value: 'url(#sh)' },
+      { name: 'style', value: 'fill:red;background:url(https://evil.invalid/x)' },
+      { name: 'onclick', value: 'steal()' },
+    ]),
+    makeEl('path', SVG_NS, [
+      { name: 'd', value: 'M0 0L10 10' },
+      { name: 'clip-path', value: 'url(#clip1)' },
+      { name: 'style', value: 'stroke: blue' },
+    ]),
+  ]);
+
+  const walk = (n, out = []) => {
+    out.push(n);
+    for (const c of n.childNodes ?? []) walk(c, out);
+    return out;
+  };
+
+  // 1. Raw document SVG policy (SVG_POLICY_MD_SVG): drops <style>, <filter>/<feDropShadow>, <a>, <image>, XSS vectors.
+  const doc1 = makeFakeDoc();
+  const mdSvg = projectSvgTree(buildTree(), SVG_POLICY_MD_SVG, createSvgDomSink(doc1), true);
+  assert.ok(mdSvg);
+  const mdSvgNodes = walk(mdSvg);
+  const mdSvgTags = mdSvgNodes.filter((n) => n.nodeType === 1).map((n) => n.tagName);
+  assert.deepEqual(mdSvgTags, ['svg', 'defs', 'use', 'rect', 'path']);
+  assert.equal(mdSvg.getAttribute('viewBox'), '0 0 100 100');
+  assert.equal(mdSvg.getAttribute('onload'), null);
+  assert.deepEqual(mdSvg.nsAttrs, [[XMLNS_NS, 'xmlns:xlink', XLINK_NS]]);
+  const mdUse = mdSvgNodes.find((n) => n.tagName === 'use');
+  assert.deepEqual(mdUse.nsAttrs, [[XLINK_NS, 'xlink:href', '#local-def']]);
+  const mdRect = mdSvgNodes.find((n) => n.tagName === 'rect');
+  assert.equal(mdRect.getAttribute('clip-path'), null, 'external url() stripped');
+  assert.equal(mdRect.getAttribute('filter'), null, 'filter attr not in raw-doc policy');
+  assert.equal(mdRect.getAttribute('style'), null, 'unsafe url() style stripped');
+  assert.equal(mdRect.getAttribute('onclick'), null);
+  const mdPath = mdSvgNodes.find((n) => n.tagName === 'path');
+  assert.equal(mdPath.getAttribute('clip-path'), 'url(#clip1)');
+  assert.equal(mdPath.getAttribute('style'), 'stroke: blue');
+  for (const n of mdSvgNodes) if (n.nodeType === 1) assert.equal(n.innerHTMLWrites, 0);
+
+  // 2. Diagram/Mermaid policy (SVG_POLICY_MD_DIAGRAM): allows safe <style> + <filter>/<feDropShadow> while still dropping unsafe <style>, <a>, <image>, XSS.
+  const doc2 = makeFakeDoc();
+  const diagSvg = projectSvgTree(buildTree(), SVG_POLICY_MD_DIAGRAM, createSvgDomSink(doc2), true);
+  const diagNodes = walk(diagSvg);
+  const diagTags = diagNodes.filter((n) => n.nodeType === 1).map((n) => n.tagName);
+  assert.deepEqual(diagTags, ['svg', 'style', 'defs', 'filter', 'feDropShadow', 'use', 'rect', 'path']);
+  assert.equal(diagNodes.find((n) => n.tagName === 'style').textContent, '.node { fill: url(#grad); }');
+  const shadow = diagNodes.find((n) => n.tagName === 'feDropShadow');
+  assert.equal(shadow.getAttribute('stdDeviation'), '2');
+  assert.equal(shadow.getAttribute('flood-opacity'), '0.3');
+  assert.equal(diagNodes.find((n) => n.tagName === 'rect').getAttribute('filter'), 'url(#sh)');
+  assert.equal(diagTags.includes('a'), false, 'diagram policy does not union <a> from markup policy');
+  assert.equal(diagTags.includes('image'), false, 'diagram policy does not union <image> from markup policy');
+
+  // 3. Markup string policy (SVG_POLICY_MARKUP): keeps <a> (with rel) + safe bitmap <image>, does NOT union <filter>/<feDropShadow>.
+  const markupOut = projectSvgTree(buildTree(), SVG_POLICY_MARKUP);
+  assert.doesNotMatch(markupOut, /<script|<foreignObject|<filter|<feDropShadow|javascript:|evil\.invalid|onload|onclick/i);
+  assert.match(markupOut, /<a href="https:\/\/example\.org\/ok" rel="noopener noreferrer">safe-link<\/a>/);
+  assert.match(markupOut, /<image href="data:image\/png;base64,iVBORw0KGgo="\/>/);
+  assert.match(markupOut, /<style>\.node \{ fill: url\(#grad\); \}<\/style>/);
+
+  // 4. Non-SVG root / wrong namespace / parser-less md-dom fail-closed checks.
+  assert.equal(projectSvgTree(makeEl('div', HTML_NS), SVG_POLICY_MD_SVG, createSvgDomSink(doc1), true), null);
+  assert.equal(projectSvgTree(makeEl('svg', HTML_NS), SVG_POLICY_MD_SVG, createSvgDomSink(doc1), true), null);
+  const noParserMd = createMarkdownDom({ document: doc1, DOMParser: null });
+  assert.equal(noParserMd.svgNodeFromText('<svg><rect width="5"/></svg>'), null);
 });

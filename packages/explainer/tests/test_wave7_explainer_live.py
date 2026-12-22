@@ -901,7 +901,7 @@ def test_explainer_bundle_full_parity_routes_context_exclusion_notes_and_ws_expl
             assert vault.get_note("spectral.md") is not None
 
             # 10. Remediate & remediate/fold (version rejected with 400 version_unsupported)
-            bundle.register_remediation_draft("rem-1", command="fix lemma 2", target_sid="sess-live")
+            bundle._stage_remediation_draft("rem-1", command="fix lemma 2", target_sid="sess-live")
             fold_ver = await http.fetch(
                 base + "/api/explain/remediate/fold",
                 method="POST",

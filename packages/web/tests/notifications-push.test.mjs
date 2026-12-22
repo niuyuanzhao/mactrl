@@ -4,7 +4,6 @@ import {
   LIVE_EVENTS_URL,
   createPushController,
   liveNotificationSupported,
-  notificationsSupported,
   pushSupported,
 } from '../notifications/push.js';
 import { installNotificationHandlers } from '../entries/worker-entry.js';
@@ -77,26 +76,28 @@ function workerHarness({ pushManager, fetch, showNotification }) {
   return (name, props) => new Promise((resolve) => listeners.get(name)({ ...props, waitUntil: resolve }));
 }
 
-test('capability detection covers iOS/desktop Web Push, Tauri macOS shell, and blocks plain-HTTP remote pages', () => {
+test('secure browsers support Web Push and live notifications, Tauri supports live only, and plain HTTP supports neither', () => {
   const { FakeNotification } = makeFakeNotificationClass();
-  const tauriWin = {
+  const browser = {
     isSecureContext: true,
+    navigator: { serviceWorker: {} },
+    PushManager: class {},
+    Notification: FakeNotification,
+  };
+  assert.equal(pushSupported(browser), true);
+  assert.equal(liveNotificationSupported(browser), true);
+
+  const tauriWin = {
+    isSecureContext: false,
     Notification: FakeNotification,
     __TAURI_INTERNALS__: { invoke: async () => true },
-    navigator: { userAgent: 'Mozilla/5.0 (Macintosh)' },
   };
   assert.equal(pushSupported(tauriWin), false);
   assert.equal(liveNotificationSupported(tauriWin), true);
-  assert.equal(notificationsSupported(tauriWin), true);
 
-  const plainHttpRemote = {
-    isSecureContext: false,
-    Notification: FakeNotification,
-    navigator: { userAgent: 'Mozilla/5.0 (X11; Linux x86_64)' },
-  };
+  const plainHttpRemote = { ...browser, isSecureContext: false };
   assert.equal(pushSupported(plainHttpRemote), false);
   assert.equal(liveNotificationSupported(plainHttpRemote), false);
-  assert.equal(notificationsSupported(plainHttpRemote), false);
 });
 
 test('init leaves an existing browser subscription unlit until the server confirms it, and retries after failure', async (t) => {

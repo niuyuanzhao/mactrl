@@ -22,8 +22,7 @@ from tornado import web
 
 from mpcore.fs import file_lock, read_tail_lines, write_file_locked
 from mpcore.scoped_fs import open_scoped_directory, open_scoped_regular, open_scoped_root, relative_parts
-from mpworkspace.files import parse_byte_range
-from mpworkspace.handler_base import BaseHandler
+from mpworkspace.handler_base import BaseHandler, json_route, plan_byte_response
 
 STATIC_CONTENT_TYPES: dict[str, str] = {
     ".js": "application/javascript; charset=UTF-8",
@@ -125,16 +124,9 @@ def _compute_etag(data: bytes) -> str:
 
 
 def _stat_and_read_scoped(
-    root_fd: int,
-    rel_path: str,
-    cached: tuple[int, int, str, bytes, str] | None,
+    root_fd: int, rel_path: str, cached: tuple[int, int, str, bytes, str] | None,
 ) -> tuple[bool, int, int, bytes | None]:
-    """Safely walk and stat a contained regular file under ``root_fd``.
-
-    Returns ``(cache_hit, mtime_ns, size, data)``. When ``cached`` matches the opened
-    regular file's ``(mtime_ns, size)``, skips reading file bytes and returns
-    ``(True, mtime_ns, size, None)``.
-    """
+    """Walk and stat a contained regular file under ``root_fd``, skipping read on matching ``(mtime_ns, size)``."""
     *parents, leaf = relative_parts(rel_path)
     try:
         parent = open_scoped_directory(tuple(parents), dir_fd=root_fd)
@@ -148,8 +140,6 @@ def _stat_and_read_scoped(
         raise
     with os.fdopen(fd, "rb") as handle:
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
-            raise ValueError("Expected a regular file")
         if cached is not None and cached[0] == info.st_mtime_ns and cached[1] == info.st_size:
             return True, info.st_mtime_ns, info.st_size, None
         return False, info.st_mtime_ns, info.st_size, handle.read()
@@ -454,42 +444,24 @@ class StaticHandler(BaseHandler):
             self.set_header("Cache-Control", "private, max-age=604800")
         else:
             self.set_header("Cache-Control", "no-cache")
-        self.set_header("ETag", etag)
         if rel_path.lower().endswith(".svg"):
             self.set_header("Content-Security-Policy", "sandbox; default-src 'none'")
-        self.set_header("Accept-Ranges", "bytes")
-        if "Range" not in self.request.headers and etag in [
-                tag.strip() for tag in self.request.headers.get("If-None-Match", "").split(",")]:
-            self.set_status(304)
+        status, extra_headers, window = plan_byte_response(len(data), etag, self.request.headers, weak_etag=False)
+        for key, value in extra_headers.items():
+            self.set_header(key, value)
+        if status != 200:
+            self.set_status(status)
+        if window is None:
             return
-        byte_range = parse_byte_range(self.request.headers.get("Range"), len(data))
-        if byte_range == "invalid":
-            self.set_status(416)
-            self.set_header("Content-Range", f"bytes */{len(data)}")
-            return
-        if byte_range is not None:
-            start, end = byte_range
-            self.set_status(206)
-            self.set_header("Content-Range", f"bytes {start}-{end}/{len(data)}")
-            data = data[start:end + 1]
-        self.set_header("Content-Length", str(len(data)))
         if include_body:
-            self.write(data)
+            start, length = window
+            self.write(data[start : start + length])
 
     async def get(self, rel_path: str) -> None:
         await self._serve(rel_path, include_body=True)
 
     async def head(self, rel_path: str) -> None:
         await self._serve(rel_path, include_body=False)
-
-
-class VersionHandler(BaseHandler):
-    """Asset version probe compared by the page on visibility change (stat only, never cached)."""
-
-    async def get(self) -> None:
-        assets: StaticAssets | None = self.settings.get("workspace_static")
-        version = (await self._run(assets.version))[0] if assets is not None else ""
-        self.write({"v": version, "version": self.settings["workspace_version"]})
 
 
 def sanitize_exit_report(body: Any) -> dict[str, Any]:
@@ -520,26 +492,31 @@ def append_exit_report(log_path: Path, record: dict[str, Any], *, keep: int = _E
         write_file_locked(log_path, ("\n".join(lines) + "\n").encode("utf-8"), mode="atomic", already_locked=True)
 
 
-class ExitReportHandler(BaseHandler):
-    """Record that the previous page instance ended without pagehide (iOS process kill evidence)."""
+async def _get_version(handler: BaseHandler) -> dict[str, Any]:
+    assets: StaticAssets | None = handler.settings.get("workspace_static")
+    version = (await handler._run(assets.version))[0] if assets is not None else ""
+    return {"v": version, "version": handler.settings["workspace_version"]}
 
-    async def post(self) -> None:
-        try:
-            record = sanitize_exit_report(self._json() if self._body else {})
-        except ValueError:
-            self.set_status(400)
-            self.write({"error": "bad_request"})
-            return
-        log_path = self.settings["workspace_config"].state_dir / "exits.jsonl"
-        await self._run(append_exit_report, log_path, record)
-        uptime = round((record["last"] - record.get("start", record["last"])) / 1000) if "last" in record else "-"
-        detail = {key: record[key] for key in (
-            "kind", "file", "view", "pane", "elements", "pages", "pages_total", "svgs", "units", "heap_mb", "gap", "ua"
-        ) if key in record}
-        detail.update(state="foreground" if record.get("vis") == "visible" else "background", uptime_s=uptime)
-        print(f"[workspace] unclean renderer exit {json.dumps(detail, ensure_ascii=True, separators=(',', ':'))}",
-              file=sys.stderr, flush=True)
-        self.write({"ok": True})
+
+async def _post_exit_report(handler: BaseHandler) -> tuple[int, dict[str, Any]]:
+    try:
+        record = sanitize_exit_report(handler._json() if handler._body else {})
+    except ValueError:
+        return 400, {"error": "bad_request"}
+    log_path = handler.settings["workspace_config"].state_dir / "exits.jsonl"
+    await handler._run(append_exit_report, log_path, record)
+    uptime = round((record["last"] - record.get("start", record["last"])) / 1000) if "last" in record else "-"
+    detail = {key: record[key] for key in (
+        "kind", "file", "view", "pane", "elements", "pages", "pages_total", "svgs", "units", "heap_mb", "gap", "ua"
+    ) if key in record}
+    detail.update(state="foreground" if record.get("vis") == "visible" else "background", uptime_s=uptime)
+    print(f"[workspace] unclean renderer exit {json.dumps(detail, ensure_ascii=True, separators=(',', ':'))}",
+          file=sys.stderr, flush=True)
+    return 200, {"ok": True}
+
+
+VersionHandler = json_route(BaseHandler, get=_get_version, name="VersionHandler")
+ExitReportHandler = json_route(BaseHandler, post=_post_exit_report, name="ExitReportHandler")
 
 
 def site_routes(static_enabled: bool) -> list[tuple]:

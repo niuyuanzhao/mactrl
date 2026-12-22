@@ -233,9 +233,8 @@ type MkdirModalState struct {
 type DirectModalState struct {
 	TargetDir string
 	ResumeSID string
-	Sessions  []DirectSessionInfo
 	List      ListViewState
-	// FocusIdx: 0..4 choices, 5=history list (if len(Sessions)>0), 6=Cancel
+	// FocusIdx: 0..4 choices, 5=history list (if len(List.Rows)>0), 6=Cancel
 	FocusIdx int
 }
 
@@ -278,8 +277,7 @@ type AppState struct {
 	Direct  DirectModalState
 	Toast   *ToastState
 
-	LoadingInitial bool
-	ActionBusy     bool
+	ActionBusy bool
 }
 
 func hasControlChars(s string) bool {
@@ -309,10 +307,6 @@ func validPaneID(val string) bool {
 
 func validSafeSID(val string) bool {
 	return len(val) > 0 && !strings.Contains(val, "..") && safeSIDRe.MatchString(val)
-}
-
-func validSocketName(val string) bool {
-	return socketNameRe.MatchString(val)
 }
 
 func isDirectAgent(agent string) bool {
@@ -424,21 +418,25 @@ func shortPath(path, home string) string {
 	return path
 }
 
-func matchesQuery(query string, fields ...string) bool {
-	trimmed := strings.TrimSpace(query)
-	if trimmed == "" {
+func compileQuery(query string) []string {
+	if trimmed := strings.TrimSpace(query); trimmed != "" {
+		return strings.Fields(strings.ToLower(trimmed))
+	}
+	return nil
+}
+
+func matchesTerms(terms []string, fields ...string) bool {
+	if len(terms) == 0 {
 		return true
 	}
-	terms := strings.Fields(strings.ToLower(trimmed))
 	var b strings.Builder
 	for i, f := range fields {
-		if f == "" {
-			continue
+		if f != "" {
+			if i > 0 {
+				b.WriteByte(' ')
+			}
+			b.WriteString(strings.ToLower(f))
 		}
-		if i > 0 {
-			b.WriteByte(' ')
-		}
-		b.WriteString(strings.ToLower(f))
 	}
 	haystack := b.String()
 	for _, t := range terms {

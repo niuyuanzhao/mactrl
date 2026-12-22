@@ -16,17 +16,9 @@ import (
 )
 
 var (
-	windowFields = []string{
-		"#{window_index}",
-		"#{window_name}",
-		"#{@proj}",
-		"#{@sid}",
-		"#{window_bell_flag}",
-		"#{window_active}",
-		"#{@launcher}",
-		"#{@tool}",
-	}
-	syncFields = []string{
+	windowFields         = []string{"#{window_index}", "#{window_name}", "#{@proj}", "#{@sid}", "#{window_bell_flag}", "#{window_active}", "#{@launcher}", "#{@tool}"}
+	windowSnapshotFields = append(append([]string(nil), windowFields...), "#{@direct_sid}")
+	syncFields           = []string{
 		"#{window_index}",
 		"#{@sid}",
 		"#{window_name}",
@@ -83,7 +75,7 @@ func NewSelectTmux(tmuxBin, socketName, socketPath string, runner RunnerFunc) (*
 		if socketName == "" {
 			socketName = defaultSocket
 		}
-		if !validSocketName(socketName) {
+		if !socketNameRe.MatchString(socketName) {
 			return nil, errors.New("tmux socket name must match [A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 		}
 	}
@@ -156,31 +148,33 @@ func escapeTmuxArg(value string) (string, error) {
 	return value, nil
 }
 
-func (t *SelectTmux) baseArgv() []string {
+func (t *SelectTmux) buildArgv(cmds ...[]string) ([]string, error) {
+	socketFlag, socket := "-L", t.SocketName
 	if t.SocketPath != "" {
-		return []string{t.TmuxBin, "-S", t.SocketPath}
+		socketFlag, socket = "-S", t.SocketPath
 	}
-	return []string{t.TmuxBin, "-L", t.SocketName}
-}
-
-// Argv builds the full tmux argv with server selection and escaped arguments.
-func (t *SelectTmux) Argv(args ...string) ([]string, error) {
-	base := t.baseArgv()
-	out := make([]string, 0, len(base)+len(args))
-	out = append(out, base...)
-	for _, a := range args {
-		esc, err := escapeTmuxArg(a)
-		if err != nil {
-			return nil, err
+	argv := []string{t.TmuxBin, socketFlag, socket}
+	for i, cmd := range cmds {
+		if i > 0 {
+			argv = append(argv, ";")
 		}
-		out = append(out, esc)
+		for _, a := range cmd {
+			esc, err := escapeTmuxArg(a)
+			if err != nil {
+				return nil, err
+			}
+			argv = append(argv, esc)
+		}
 	}
-	return out, nil
+	return argv, nil
 }
 
-// Run executes one tmux command and returns its ProcResult.
-func (t *SelectTmux) Run(args ...string) ProcResult {
-	argv, err := t.Argv(args...)
+// runChained executes multiple tmux commands in a single tmux IPC invocation joined by ";".
+func (t *SelectTmux) runChained(cmds ...[]string) ProcResult {
+	if len(cmds) == 0 {
+		return ProcResult{ReturnCode: 0}
+	}
+	argv, err := t.buildArgv(cmds...)
 	if err != nil {
 		return ProcResult{ReturnCode: 127, Stderr: []byte(err.Error())}
 	}
@@ -190,35 +184,9 @@ func (t *SelectTmux) Run(args ...string) ProcResult {
 	return runExecWithTimeout(argv, t.Timeout)
 }
 
-// runChained executes multiple tmux commands in a single tmux IPC invocation joined by ";".
-func (t *SelectTmux) runChained(cmds ...[]string) ProcResult {
-	if len(cmds) == 0 {
-		return ProcResult{ReturnCode: 0}
-	}
-	base := t.baseArgv()
-	argv := make([]string, 0, len(base)+len(cmds)*6)
-	argv = append(argv, base...)
-	for i, cmd := range cmds {
-		if i > 0 {
-			argv = append(argv, ";")
-		}
-		for _, a := range cmd {
-			esc, err := escapeTmuxArg(a)
-			if err != nil {
-				return ProcResult{ReturnCode: 127, Stderr: []byte(err.Error())}
-			}
-			argv = append(argv, esc)
-		}
-	}
-	if t.Runner != nil {
-		return t.Runner(argv)
-	}
-	return runExecWithTimeout(argv, t.Timeout)
-}
-
 // Out runs a tmux command and returns (stdout, true) iff it succeeded without timing out.
 func (t *SelectTmux) Out(args ...string) (string, bool) {
-	res := t.Run(args...)
+	res := t.runChained(args)
 	if res.TimedOut || res.ReturnCode != 0 {
 		return "", false
 	}
@@ -227,17 +195,8 @@ func (t *SelectTmux) Out(args ...string) (string, bool) {
 
 // OK runs a tmux command and returns true iff it exited 0 without timing out.
 func (t *SelectTmux) OK(args ...string) bool {
-	res := t.Run(args...)
+	res := t.runChained(args)
 	return !res.TimedOut && res.ReturnCode == 0
-}
-
-func (c *SelectContext) envLookup(key string) string {
-	if c.Env != nil {
-		if v, ok := c.Env[key]; ok {
-			return v
-		}
-	}
-	return os.Getenv(key)
 }
 
 // selfCommand returns the argv that re-invokes claude-select with args.
@@ -346,70 +305,60 @@ func windowTable(ctx *SelectContext, fields []string) [][]string {
 	return rows
 }
 
-// listWindows returns work windows (excluding @launcher=1 and legacy menu windows) with resolved titles.
-func listWindows(ctx *SelectContext, resolver *TitleResolver) []WindowInfo {
-	rows := windowTable(ctx, windowFields)
+func recordOpenSessionMode(found map[string]OpenWindowTag, idx, sid, directSID, tool, proj string) {
+	mode := windowClientMode(tool, proj, sid)
+	for _, key := range [2]string{sid, directSID} {
+		if key != "" {
+			if _, exists := found[key]; !exists {
+				found[key] = OpenWindowTag{Index: idx, Mode: mode}
+			}
+		}
+	}
+}
+
+func scanWindows(ctx *SelectContext, resolver *TitleResolver, withModes bool) ([]WindowInfo, map[string]OpenWindowTag) {
+	fields := windowFields
+	var openModes map[string]OpenWindowTag
+	if withModes {
+		fields = windowSnapshotFields
+		openModes = make(map[string]OpenWindowTag)
+	}
+	rows := windowTable(ctx, fields)
 	if len(rows) == 0 {
-		return nil
+		return nil, openModes
 	}
 	if resolver == nil {
 		resolver = newTitleResolver(ctx.ClaudeDir)
 	}
 	windows := make([]WindowInfo, 0, len(rows))
 	for _, r := range rows {
-		idx := strings.TrimSpace(r[0])
-		name := r[1]
-		proj := strings.TrimSpace(r[2])
-		sid := strings.TrimSpace(r[3])
-		bell := strings.TrimSpace(r[4]) == "1"
-		active := strings.TrimSpace(r[5]) == "1"
-		launcher := strings.TrimSpace(r[6])
-		tool := strings.TrimSpace(r[7])
-		if launcher == "1" || (name == "menu" && proj == "" && tool == "") {
+		idx, name, proj, sid, tool := strings.TrimSpace(r[0]), r[1], strings.TrimSpace(r[2]), strings.TrimSpace(r[3]), strings.TrimSpace(r[7])
+		if withModes {
+			recordOpenSessionMode(openModes, idx, sid, strings.TrimSpace(r[8]), tool, proj)
+		}
+		if strings.TrimSpace(r[6]) == "1" || (name == "menu" && proj == "" && tool == "") {
 			continue
 		}
 		title := name
 		if sid != "" {
-			title = resolver.resolve(sid, name)
-		}
-		if title == "" {
-			title = name
+			if t := resolver.resolve(sid, name); t != "" {
+				title = t
+			}
 		}
 		windows = append(windows, WindowInfo{
-			Index:  idx,
-			Name:   name,
-			Proj:   proj,
-			SID:    sid,
-			Bell:   bell,
-			Active: active,
-			Title:  title,
-			Tool:   tool,
+			Index: idx, Name: name, Proj: proj, SID: sid,
+			Bell: strings.TrimSpace(r[4]) == "1", Active: strings.TrimSpace(r[5]) == "1",
+			Title: title, Tool: tool,
 		})
 	}
-	return windows
+	return windows, openModes
 }
 
 // openSessionWindowModes maps open @sid and @direct_sid values to their OpenWindowTag.
 func openSessionWindowModes(ctx *SelectContext) map[string]OpenWindowTag {
 	found := make(map[string]OpenWindowTag)
-	rows := windowTable(ctx, []string{"#{window_index}", "#{@sid}", "#{@direct_sid}", "#{@tool}", "#{@proj}"})
-	for _, r := range rows {
-		idx := strings.TrimSpace(r[0])
-		sid := strings.TrimSpace(r[1])
-		directSID := strings.TrimSpace(r[2])
-		tool := strings.TrimSpace(r[3])
-		proj := strings.TrimSpace(r[4])
-		mode := windowClientMode(tool, proj, sid)
-		if sid != "" {
-			if _, exists := found[sid]; !exists {
-				found[sid] = OpenWindowTag{Index: idx, Mode: mode}
-			}
-		}
-		if directSID != "" {
-			if _, exists := found[directSID]; !exists {
-				found[directSID] = OpenWindowTag{Index: idx, Mode: mode}
-			}
-		}
+	for _, r := range windowTable(ctx, []string{"#{window_index}", "#{@sid}", "#{@direct_sid}", "#{@tool}", "#{@proj}"}) {
+		recordOpenSessionMode(found, strings.TrimSpace(r[0]), strings.TrimSpace(r[1]), strings.TrimSpace(r[2]), strings.TrimSpace(r[3]), strings.TrimSpace(r[4]))
 	}
 	return found
 }
@@ -632,23 +581,31 @@ func ensureLauncherBeforeEmpty(ctx *SelectContext, leaving string) {
 	}
 }
 
-func newWorkWindow(ctx *SelectContext, name string, argv []string, cwd string) string {
+func newWorkWindow(ctx *SelectContext, name string, argv []string, cwd, ledgerMode, ledgerDir, ledgerSID string, useDash bool, opts ...[2]string) bool {
 	args := []string{"new-window", "-t", "=" + ctx.Session + ":", "-n", name}
 	if cwd != "" {
 		args = append(args, "-c", cwd)
 	}
 	args = append(args, ctx.spawnEnvArgs()...)
 	args = append(args, "-P", "-F", "#{window_index}", "--")
-	args = append(args, argv...)
-	created, ok := ctx.Tmux.Out(args...)
-	if !ok {
-		return ""
-	}
+	created, ok := ctx.Tmux.Out(append(args, argv...)...)
 	idx := strings.TrimSpace(created)
-	if !validWindowIndex(idx) {
-		return ""
+	if !ok || !validWindowIndex(idx) {
+		return false
 	}
-	return idx
+	target := "=" + ctx.Session + ":" + idx
+	for _, opt := range opts {
+		if useDash {
+			ctx.Tmux.OK("set-option", "-w", "-t", target, "--", opt[0], opt[1])
+		} else {
+			ctx.Tmux.OK("set-option", "-w", "-t", target, opt[0], opt[1])
+		}
+	}
+	if ledgerMode != "" {
+		recordLaunchMode(ctx.StateDir, ledgerMode, ledgerDir, ledgerSID)
+	}
+	closeLauncherIfPresent(ctx)
+	return true
 }
 
 // openNew opens a new Claude Code window running `--enter <dir> new`.
@@ -656,14 +613,7 @@ func openNew(ctx *SelectContext, dir string) bool {
 	if !isDir(dir) || hasControlChars(dir) {
 		return false
 	}
-	idx := newWorkWindow(ctx, uniqueWindowName(ctx, slugOf(dir)), ctx.selfCommand("--enter", dir, "new"), dir)
-	if idx == "" {
-		return false
-	}
-	ctx.Tmux.OK("set-option", "-w", "-t", "="+ctx.Session+":"+idx, "--", "@proj", dir)
-	recordLaunchMode(ctx.StateDir, "claude-gw", dir, "")
-	closeLauncherIfPresent(ctx)
-	return true
+	return newWorkWindow(ctx, uniqueWindowName(ctx, slugOf(dir)), ctx.selfCommand("--enter", dir, "new"), dir, "claude-gw", dir, "", true, [2]string{"@proj", dir})
 }
 
 // openResume opens a new Claude Code window resuming sid in dir.
@@ -671,22 +621,13 @@ func openResume(ctx *SelectContext, sid, dir string) bool {
 	if !validSafeSID(sid) || !isDir(dir) || hasControlChars(dir) {
 		return false
 	}
-	idx := newWorkWindow(ctx, uniqueWindowName(ctx, slugOf(dir)), ctx.selfCommand("--enter", dir, "resume", sid), dir)
-	if idx == "" {
-		return false
-	}
-	target := "=" + ctx.Session + ":" + idx
-	ctx.Tmux.OK("set-option", "-w", "-t", target, "--", "@proj", dir)
-	ctx.Tmux.OK("set-option", "-w", "-t", target, "--", "@sid", sid)
-	recordLaunchMode(ctx.StateDir, "claude-gw", dir, sid)
-	closeLauncherIfPresent(ctx)
-	return true
+	return newWorkWindow(ctx, uniqueWindowName(ctx, slugOf(dir)), ctx.selfCommand("--enter", dir, "resume", sid), dir, "claude-gw", dir, sid, true, [2]string{"@proj", dir}, [2]string{"@sid", sid})
 }
 
 // openTool switches to an already-open tool window or spawns a new one wrapped in toolScript.
 func openTool(ctx *SelectContext, name string) bool {
-	tools := readToolRegistry(ctx.ToolsFile, ctx.Home)
 	var tool *ToolInfo
+	tools := readToolRegistry(ctx.ToolsFile, ctx.Home)
 	for i := range tools {
 		if !tools[i].IsWarning && tools[i].Name == name {
 			tool = &tools[i]
@@ -697,40 +638,28 @@ func openTool(ctx *SelectContext, name string) bool {
 		return false
 	}
 	for _, r := range windowTable(ctx, []string{"#{window_index}", "#{@tool}", "#{@proj}", "#{window_name}"}) {
-		idx, tag, proj, wname := r[0], r[1], r[2], r[3]
-		if tag == tool.Name || (tag == "" && proj == "" && wname == tool.Name) {
-			return ctx.Tmux.OK("select-window", "-t", "="+ctx.Session+":"+idx)
+		if r[1] == tool.Name || (r[1] == "" && r[2] == "" && r[3] == tool.Name) {
+			return ctx.Tmux.OK("select-window", "-t", "="+ctx.Session+":"+r[0])
 		}
 	}
 	argv := []string{"/bin/sh", "-c", toolScript, "sh", ctx.ToolsRepo, tool.Name, tool.Dir, tool.Cmd, ui("banner.tool_failed")}
-	idx := newWorkWindow(ctx, tool.Name, argv, "")
-	if idx == "" {
-		return false
-	}
-	ctx.Tmux.OK("set-option", "-w", "-t", "="+ctx.Session+":"+idx, "@tool", tool.Name)
-	closeLauncherIfPresent(ctx)
-	return true
+	return newWorkWindow(ctx, tool.Name, argv, "", "", "", "", false, [2]string{"@tool", tool.Name})
 }
 
 // openDirect opens a work window running a direct-subscription CLI bypassing the gateway.
 func openDirect(ctx *SelectContext, agent, dir, sid string) bool {
-	if !isDirectAgent(agent) || !isDir(dir) || hasControlChars(dir) {
+	if !isDirectAgent(agent) || !isDir(dir) || hasControlChars(dir) || !isValidDirectSID(sid) {
 		return false
 	}
 	spec := directAgents[agent]
-	if !isValidDirectSID(sid) {
-		return false
-	}
 	concreteSID := ""
 	if sid != "" && sid != continueLast && sid != resumePicker {
 		concreteSID = sid
 	}
 	baseName := spec.WindowPrefix + "-" + slugOf(dir)
 	if !spec.SupportsClaudeResume && concreteSID != "" {
-		if resolved := directSessionTitle(agent, concreteSID, ctx.Home); resolved != "" {
-			if lbl := windowLabel(resolved); lbl != "" {
-				baseName = lbl
-			}
+		if lbl := windowLabel(directSessionTitle(agent, concreteSID, ctx.Home)); lbl != "" {
+			baseName = lbl
 		}
 	}
 	wname := uniqueWindowName(ctx, baseName)
@@ -738,33 +667,23 @@ func openDirect(ctx *SelectContext, agent, dir, sid string) bool {
 	if sid != "" {
 		cmdArgs = append(cmdArgs, sid)
 	}
-	idx := newWorkWindow(ctx, wname, ctx.selfCommand(cmdArgs...), dir)
-	if idx == "" {
-		return false
-	}
-	target := "=" + ctx.Session + ":" + idx
-	ctx.Tmux.OK("set-option", "-w", "-t", target, "--", "@proj", dir)
-	ctx.Tmux.OK("set-option", "-w", "-t", target, "--", "@tool", "direct-"+agent)
+	opts := [][2]string{{"@proj", dir}, {"@tool", "direct-" + agent}}
+	ledgerMode := ""
 	if spec.SupportsClaudeResume {
-		recordLaunchMode(ctx.StateDir, "claude-direct", dir, concreteSID)
+		ledgerMode = "claude-direct"
 		if concreteSID != "" {
-			ctx.Tmux.OK("set-option", "-w", "-t", target, "--", "@sid", concreteSID)
+			opts = append(opts, [2]string{"@sid", concreteSID})
 		}
 	} else {
 		if concreteSID != "" {
-			ctx.Tmux.OK("set-option", "-w", "-t", target, "--", "@direct_sid", concreteSID)
+			opts = append(opts, [2]string{"@direct_sid", concreteSID})
 		}
 		if want := windowLabel(wname); want != "" {
 			a0, a1, i0, i1, _ := splitHalves(want)
-			keys := [4]string{"@a0", "@a1", "@i0", "@i1"}
-			vals := [4]string{a0, a1, i0, i1}
-			for j := 0; j < 4; j++ {
-				ctx.Tmux.OK("set-option", "-w", "-t", target, "--", keys[j], vals[j])
-			}
+			opts = append(opts, [2]string{"@a0", a0}, [2]string{"@a1", a1}, [2]string{"@i0", i0}, [2]string{"@i1", i1})
 		}
 	}
-	closeLauncherIfPresent(ctx)
-	return true
+	return newWorkWindow(ctx, wname, ctx.selfCommand(cmdArgs...), dir, ledgerMode, dir, concreteSID, true, opts...)
 }
 
 // compactWindows renumbers all windows in the code session sequentially from base-index.
@@ -838,11 +757,6 @@ func popupCommand(ctx *SelectContext) []string {
 	return ctx.selfCommand("--switch")
 }
 
-// openPopup toggles the floating menu pane for a client's session (new-pane -O with display-popup fallback).
-func openPopup(ctx *SelectContext, client string) int {
-	return openPopupWithExec(ctx, client, defaultExecFunc)
-}
-
 func parsePopupCtxEnv(raw string) (session, cw, ch, ww, wh, wid, launcher string, ok bool) {
 	if raw == "" {
 		return "", "", "", "", "", "", "", false
@@ -858,6 +772,7 @@ func parsePopupCtxEnv(raw string) (session, cw, ch, ww, wh, wid, launcher string
 	return session, parts[1], parts[2], parts[3], parts[4], parts[5], parts[6], true
 }
 
+// openPopupWithExec toggles the menu pane, falling back to display-popup.
 func openPopupWithExec(ctx *SelectContext, client string, execFn ExecFunc) int {
 	if client != "" && !validClient(client) {
 		return 1
@@ -975,7 +890,7 @@ func openPopupWithExec(ctx *SelectContext, client string, execFn ExecFunc) int {
 	popupArgs = append(popupArgs, envArgs...)
 	popupArgs = append(popupArgs, "-w", width, "-h", height, "--")
 	popupArgs = append(popupArgs, command...)
-	argv, err := ctx.Tmux.Argv(popupArgs...)
+	argv, err := ctx.Tmux.buildArgv(popupArgs)
 	if err != nil || len(argv) == 0 {
 		return 1
 	}
@@ -1059,14 +974,4 @@ func runAction(ctx *SelectContext, args []string) int {
 	default:
 		return 2
 	}
-}
-
-// publishRefreshSocket stores sockPath in the code session's @claude-select-fzf option.
-func publishRefreshSocket(ctx *SelectContext, sockPath string) bool {
-	return ctx.Tmux.OK("set-option", "-t", "="+ctx.Session+":", "--", fzfSocketOption, sockPath)
-}
-
-// unpublishRefreshSocket removes the code session's @claude-select-fzf option.
-func unpublishRefreshSocket(ctx *SelectContext) bool {
-	return ctx.Tmux.OK("set-option", "-ut", "="+ctx.Session+":", fzfSocketOption)
 }

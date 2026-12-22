@@ -2,33 +2,23 @@
 // readback-approval protocol. Mounting builds the hidden overlay and injects
 // /static/voice/voice.css once; no socket, microphone, AudioContext, WakeLock, timer or global
 // listener exists until open(), and close() releases every one of them.
+import { resolveWsUrl } from '../entries/app-lifecycle.js';
 import { createVoiceController } from '../voice/controller.js';
 import { resolveStaticAssetUrl } from '../shared/render.js';
 
 const STYLESHEET_HREF = '/static/voice/voice.css';
 
-function voiceSocketUrl(win) {
-  const loc = win?.location;
-  if (!loc?.host) return '/ws/voice';
-  return `${loc.protocol === 'https:' ? 'wss:' : 'ws:'}//${loc.host}/ws/voice`;
-}
-
 /**
- * Mount the voice overlay into `container`. Returns {open, close, toggle, dispose, isOpen,
- * handleKey, root, elements}. `api` is accepted for the optional-view contract: the legacy client
- * talks only over /ws/voice and issues no HTTP request. `audio` injects {AudioContextCtor,
- * getUserMedia}; `notify(text)` shows transient notices (defaults to the overlay error banner);
- * `onClose()` lets the host sync its panel toggle when the overlay closes itself (close buttons,
- * Escape, pagehide); `onAuthExpired()` runs when the server rejects the session (close 4401).
+ * Mount the voice overlay; open/close control resources, dispose also removes the root.
+ * `onClose` syncs the host on user-initiated close; `onAuthExpired` handles close code 4401.
  */
 export function mountVoice({
   container,
-  api = null,
   document: doc = container?.ownerDocument ?? globalThis.document ?? null,
   window: win = doc?.defaultView ?? globalThis.window ?? null,
   socketFactory = (target) => new WebSocket(target),
   audio = {},
-  url = voiceSocketUrl(win),
+  url = resolveWsUrl(win, '/ws/voice'),
   notify = null,
   onClose = null,
   onAuthExpired = null,
@@ -38,7 +28,6 @@ export function mountVoice({
   if (!container || typeof container.appendChild !== 'function' || !doc || typeof doc.createElement !== 'function') {
     throw new TypeError('Expected a DOM container and document.');
   }
-  void api;
   if (doc.head && !doc.querySelector?.('link[data-voice-css]')) {
     const link = doc.createElement('link');
     link.setAttribute('rel', 'stylesheet');
@@ -76,16 +65,6 @@ export function mountVoice({
     return disposed ? false : controller.open();
   }
 
-  function close() {
-    controller.close();
-  }
-
-  function toggle() {
-    if (controller.isOpen) close();
-    else open();
-    return controller.isOpen;
-  }
-
   function dispose() {
     if (disposed) return;
     disposed = true;
@@ -94,15 +73,11 @@ export function mountVoice({
   }
 
   return {
-    get disposed() { return disposed; },
     get isOpen() { return controller.isOpen; },
     root: controller.root,
     elements: controller.elements,
-    controller,
     open,
-    close,
-    toggle,
+    close: controller.close,
     dispose,
-    handleKey: (e) => controller.handleKey(e),
   };
 }

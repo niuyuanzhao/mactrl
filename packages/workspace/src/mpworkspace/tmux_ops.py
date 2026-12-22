@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 import hashlib
 import hmac
 import json
@@ -24,13 +25,17 @@ import time
 from typing import Any
 
 from mpcore.fs import iter_tail_lines_reverse, read_tail_lines, resolve_within_root, stat_passive, write_file_locked
-from mpcore.process import ProcessResult, run_argv
+from mpcore.http_guard import (
+    DirectLoopbackPolicy,
+    direct_loopback,
+    is_loopback_host_header,
+)
+from mpcore.process import ProcessResult, descendants as _core_descendants, process_table as _core_process_table, run_argv
 from mpcore.tmux import RunnerFn, TmuxClient, TmuxTarget
 from mpcore.watch import WatchHub, WatchSubscription
-from mpworkspace.auth import LOCAL_IPS
 from mpworkspace.config import WorkspaceConfig
 from mpworkspace.selection import USER971_SEQ, USER972_SEQ, NativeSelectionBridge
-from mpworkspace.session_titles import effective_title
+from mpworkspace.session_titles import effective_title, head_cwd as _head_cwd
 from mpworkspace.term_links import resolve_file_uri, resolve_path_link, split_docs_root
 from mpworkspace.web_links import fetch_web_link
 from mpworkspace.terminal import TerminalService
@@ -44,13 +49,29 @@ _MAX_CLIENT_NAME_LEN = 128
 _CREATE_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 # The tmux bell hook interpolates @proj into a double-quoted shell string.
 _TMUX_PROJ_UNSAFE = '"`$\\'
-# Loopback is not an endorsement by itself: proxy, serve and browser markers are refused outright.
-_PANEL_DENY_HEADERS = frozenset(name.lower() for name in (
-    "Tailscale-User-Login", "X-Forwarded-For", "X-Real-IP", "Origin", "Sec-Fetch-Site", "Forwarded", "Referer",
-    "Sec-Fetch-Mode", "Sec-Fetch-Dest", "Sec-Fetch-User", "X-Forwarded-Host", "X-Forwarded-Proto",
-))
-_LOOPBACK_HOST_RE = re.compile(r"^(?:127\.0\.0\.1|localhost|\[::1\])(?::([0-9]{1,5}))?$", re.IGNORECASE)
+_PANEL_LOOPBACK_POLICY = DirectLoopbackPolicy(
+    peer_mode="strict",
+    forbidden_headers=frozenset({
+        "tailscale-user-login", "x-forwarded-for", "x-real-ip", "origin", "sec-fetch-site",
+        "forwarded", "referer", "sec-fetch-mode", "sec-fetch-dest", "sec-fetch-user",
+        "x-forwarded-host", "x-forwarded-proto",
+    }),
+    forbidden_prefixes=(),
+)
 _PANEL_ACTIONS = frozenset({"open", "close", "toggle"})
+_WINDOW_FMT = "#{window_index}\t#{window_active}\t#{window_bell_flag}\t#{window_name}\t#{@sid}\t#{@launcher}\t#{@tool}\t#{@proj}"
+
+
+@dataclass(frozen=True)
+class _WindowRow:
+    index: int
+    active: bool
+    bell: bool
+    name: str
+    sid: str
+    launcher: bool
+    tool: str
+    proj: str
 _WATCH_CHANNEL = "mp_ws_tmux"
 _WATCH_RECONCILE_S = 4.0
 _WATCH_ERROR_BACKOFF_MIN_S = 0.15
@@ -185,30 +206,27 @@ def unmangle_project_dir(dirname: str, hint: str) -> str | None:
         current = parent
 
 
+def _read_ps_table(runner: RunnerFn) -> dict[int, tuple[int, str]]:
+    """Observe the all-users process table via mpcore.process.process_table, accepting 2-col test fixtures."""
+    res = runner(["/bin/ps", "-Ao", "pid=,ppid=,comm="])
+    if res.timed_out or res.returncode != 0:
+        raise RuntimeError("ps failed while reading the process table")
+    table: dict[int, tuple[int, str]] = {}
+    for line in _text(res).splitlines():
+        parts = line.split(None, 2)
+        if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+            table[int(parts[0])] = (int(parts[1]), parts[2] if len(parts) == 3 else "")
+    return table
+
+
 def process_descendants(root: int, runner: RunnerFn | None = None) -> set[int]:
     """Return root plus every descendant PID from one bounded ``ps`` snapshot."""
-    kin = {int(root)}
-    res = (runner or _run_default)(["/bin/ps", "-Ao", "pid=,ppid="])
-    if res.timed_out or res.returncode != 0:
-        return kin
-    children: dict[int, list[int]] = {}
-    for line in _text(res).splitlines():
-        fields = line.split()
-        if len(fields) == 2 and fields[0].isdigit() and fields[1].isdigit():
-            children.setdefault(int(fields[1]), []).append(int(fields[0]))
-    stack = [int(root)]
-    while stack:
-        for child in children.get(stack.pop(), ()):
-            if child not in kin:
-                kin.add(child)
-                stack.append(child)
-    return kin
-
-
-def is_loopback_host_header(value: str | None) -> bool:
-    """Accept only 127.0.0.1, localhost or [::1] with an optional port in 1..65535."""
-    match = _LOOPBACK_HOST_RE.fullmatch((value or "").strip())
-    return match is not None and (match.group(1) is None or 1 <= int(match.group(1)) <= 65535)
+    anchor = int(root)
+    try:
+        table = _core_process_table(all_users=True) if runner is None else _read_ps_table(runner)
+    except RuntimeError:
+        return {anchor}
+    return {anchor} | {pid for pid, _ in _core_descendants(anchor, table, include_root=True)}
 
 
 def ensure_systerm_key(path: Path) -> Path:
@@ -236,29 +254,6 @@ def verify_panel_envelope(key: bytes, ts_header: str, sig_header: str, raw_body:
         return False
     expected = hmac.new(key, ts_header.encode("ascii") + b"\n" + raw_body, hashlib.sha256).hexdigest()
     return hmac.compare_digest(expected, sig_header)
-
-
-def _head_cwd(path: Path) -> str | None:
-    """Return the first recorded cwd in a transcript within a line and byte budget."""
-    consumed = 0
-    try:
-        with open(path, "rb") as handle:
-            for count, raw in enumerate(handle):
-                consumed += len(raw)
-                if count >= _SESS_HEAD_LINES or consumed > _SESS_HEAD_MAX_BYTES:
-                    return None
-                if b'"cwd"' not in raw:
-                    continue
-                try:
-                    record = json.loads(raw)
-                except ValueError:
-                    continue
-                cwd = record.get("cwd") if isinstance(record, dict) else None
-                if isinstance(cwd, str) and os.path.isabs(cwd):
-                    return cwd
-    except OSError:
-        return None
-    return None
 
 
 class TmuxWorkspaceOps:
@@ -325,11 +320,14 @@ class TmuxWorkspaceOps:
         )
         self._watch_lock = threading.Lock()
         self._watch_subs = 0
+        self._watch_gen = 0
         self._watch_loop: asyncio.AbstractEventLoop | None = None
         self._watch_stop = threading.Event()
         self._watch_wake = threading.Event()
         self._watch_thread: threading.Thread | None = None
         self._watch_proc: subprocess.Popen[bytes] | None = None
+        self._watch_refresh_dirty = False
+        self._watch_refresh_running = False
         self._last_ws_key = ""
         self._last_ws_payload: dict[str, Any] = {"type": "windows", "ok": False, "ws": []}
         self._last_ws_at = 0.0
@@ -349,13 +347,14 @@ class TmuxWorkspaceOps:
                              timed_out=False, duration_ms=0.0)
 
     def _run_tmux(self, *args: str, socket_args: Sequence[str] | None = None) -> ProcessResult:
-        argv = [self._tmux_bin, *(socket_args if socket_args is not None else ("-L", self._socket)), *args]
+        # Always invoke through self._tmux_bin + socket args (or TmuxClient for configured default).
         if not self._tmux_enabled:
-            # A server without --use-tmux (bare-shell test instances) never touches any tmux server.
-            return self._disabled_result(argv)
+            return self._disabled_result([self._tmux_bin, *(socket_args or ("-L", self._socket)), *args])
+        if socket_args is None and self._tmux_tmpdir is None and self._runner is _run_default:
+            return self._tmux._run([*self._tmux._base_argv(), *args])
+        argv = [self._tmux_bin, *(socket_args if socket_args is not None else ("-L", self._socket)), *args]
         if self._tmux_tmpdir is not None and self._runner is _run_default:
-            env = {**os.environ, "TMUX_TMPDIR": str(self._tmux_tmpdir)}
-            return run_argv(argv, timeout=10.0, env=env)
+            return run_argv(argv, timeout=10.0, env={**os.environ, "TMUX_TMPDIR": str(self._tmux_tmpdir)})
         return self._runner(argv)
 
     def _claude_select_bin(self) -> str | None:
@@ -401,39 +400,60 @@ class TmuxWorkspaceOps:
 
     # ── window strip ──────────────────────────────────────────────────────
 
+    def _query_windows(self, fmt: str, fields: tuple[str, ...]) -> tuple[ProcessResult, list[_WindowRow]]:
+        """Query =code windows via ``fmt`` and project columns named by ``fields`` into ``_WindowRow``."""
+        res = self._run_tmux("list-windows", "-t", f"={self._code_session}", "-F", fmt)
+        if res.timed_out or res.returncode != 0:
+            return res, []
+        # 4-col vs 8-col test fixtures: split_max keeps trailing window_name intact.
+        rows: list[_WindowRow] = []
+        max_split = len(fields) - 1
+        for line in _text(res).splitlines():
+            parts = line.split("\t", max_split)
+            if not parts or not parts[0].isdigit():
+                continue
+            by_name = {field: parts[i] for i, field in enumerate(fields) if i < len(parts)}
+            idx = int(by_name["index"])
+            name = by_name.get("name", "")
+            launcher = by_name.get("launcher", "").strip() == "1" or (idx == 0 and name.strip() == "menu")
+            rows.append(_WindowRow(
+                index=idx,
+                active=by_name.get("active", "").strip() == "1",
+                bell=by_name.get("bell", "").strip() == "1",
+                name=name,
+                sid=by_name.get("sid", "").strip(),
+                launcher=launcher,
+                tool=by_name.get("tool", "").strip(),
+                proj=by_name.get("proj", "").strip(),
+            ))
+        return res, rows
+
     def list_windows(self) -> Reply:
         """List =code windows: 200 {ok, ws}; tmux absent 200 {ok:false, why}; timeout 504."""
-        fmt = "#{window_index}\t#{window_active}\t#{window_bell_flag}\t#{window_name}\t#{@sid}\t#{@launcher}\t#{@tool}\t#{@proj}"
-        res = self._run_tmux("list-windows", "-t", f"={self._code_session}", "-F", fmt)
+        res, rows = self._query_windows(
+            _WINDOW_FMT, ("index", "active", "bell", "name", "sid", "launcher", "tool", "proj"),
+        )
         if res.timed_out:
             return 504, {"ok": False, "why": "timeout"}
         if res.returncode != 0:
             return 200, {"ok": False, "why": _why(res)}
         windows: list[dict[str, Any]] = []
-        for line in _text(res).splitlines():
-            parts = line.split("\t")
-            if len(parts) < 4 or not parts[0].isdigit():
-                continue
-            idx, name = int(parts[0]), parts[3]
-            sid = parts[4].strip() if len(parts) >= 5 else ""
-            launcher = (len(parts) >= 6 and parts[5].strip() == "1") or (idx == 0 and name == "menu")
-            tool = parts[6].strip() if len(parts) >= 7 else ""
-            proj = parts[7].strip() if len(parts) >= 8 else ""
+        for w in rows:
             title = ""
-            if sid and not launcher:
-                path = self.session_file(sid)
-                title = effective_title(path, sid, self._jobs_root) if path is not None else ""
+            if w.sid and not w.launcher:
+                path = self.session_file(w.sid)
+                title = effective_title(path, w.sid, self._jobs_root) if path is not None else ""
             row: dict[str, Any] = {
-                "i": idx,
-                "active": parts[1] == "1",
-                "bell": parts[2] == "1",
-                "name": title if (title and not launcher) else name,
-                "title": title or name,
+                "i": w.index,
+                "active": w.active,
+                "bell": w.bell,
+                "name": title if (title and not w.launcher) else w.name,
+                "title": title or w.name,
             }
-            if launcher:
+            if w.launcher:
                 row["launcher"] = True
             else:
-                mode = _window_client_mode(tool, proj, sid)
+                mode = _window_client_mode(w.tool, w.proj, w.sid)
                 if mode:
                     row["mode"] = mode
             windows.append(row)
@@ -549,31 +569,20 @@ class TmuxWorkspaceOps:
     # ── sessions ──────────────────────────────────────────────────────────
 
     def _open_windows(self) -> tuple[list[tuple[int, str, str, bool, str]], list[int]]:
-        res = self._run_tmux(
-            "list-windows", "-t", f"={self._code_session}", "-F",
+        res, rows = self._query_windows(
             "#{window_index}\t#{@sid}\t#{@proj}\t#{window_active}\t#{window_name}\t#{@launcher}",
+            ("index", "sid", "proj", "active", "name", "launcher"),
         )
         if res.timed_out or res.returncode != 0:
             return [], []
-        windows: list[tuple[int, str, str, bool, str]] = []
-        all_indices: list[int] = []
-        for line in _text(res).splitlines():
-            parts = line.split("\t")
-            if len(parts) < 3 or not parts[0].isdigit():
-                continue
-            idx = int(parts[0])
-            all_indices.append(idx)
-            sid = parts[1].strip()
-            proj = parts[2].strip()
-            active = len(parts) >= 4 and parts[3].strip() == "1"
-            wname = parts[4].strip() if len(parts) >= 5 else ""
-            launcher = (len(parts) >= 6 and parts[5].strip() == "1") or (idx == 0 and wname == "menu")
-            if launcher:
-                continue
-            proj_real = os.path.realpath(proj) if proj else ""
-            windows.append((idx, sid, proj_real, active, wname))
-        windows.sort(key=lambda item: item[0])
-        all_indices.sort()
+        all_indices = sorted(w.index for w in rows)
+        windows = sorted(
+            (
+                (w.index, w.sid, os.path.realpath(w.proj) if w.proj else "", w.active, w.name.strip())
+                for w in rows if not w.launcher
+            ),
+            key=lambda item: item[0],
+        )
         return windows, all_indices
 
     def list_sessions(self) -> dict[str, Any]:
@@ -758,9 +767,11 @@ class TmuxWorkspaceOps:
             raise ValueError("bad_project")
         return Path(os.path.realpath(target))
 
-    def _list_code_windows(self) -> ProcessResult:
-        return self._run_tmux("list-windows", "-t", f"={self._code_session}", "-F",
-                              "#{window_index}\t#{@sid}\t#{@proj}\t#{window_name}")
+    def _list_code_windows(self) -> tuple[ProcessResult, list[_WindowRow]]:
+        return self._query_windows(
+            "#{window_index}\t#{@sid}\t#{@proj}\t#{window_name}",
+            ("index", "sid", "proj", "name"),
+        )
 
     def _open_session_window(self, project: Path, existing: set[str], sid: str | None = None) -> Reply:
         cs_bin = self._claude_select_bin()
@@ -802,26 +813,6 @@ class TmuxWorkspaceOps:
         self._notify_windows_changed()
         return 200, {"ok": True, "mode": "started" if new else "resumed", "i": idx}
 
-    def start_session(self, rel: Any) -> Reply:
-        """Open a new claude-select window for a project directory inside docs_root."""
-        try:
-            project = self.project_dir(rel)
-        except PermissionError:
-            return 403, {"ok": False, "why": "outside_root"}
-        except (ValueError, OSError):
-            return 400, {"ok": False, "why": "bad_project"}
-        if unsafe_tmux_project(str(project)):
-            return 400, {"ok": False, "why": "unsafe_project"}
-        listed = self._list_code_windows()
-        if listed.timed_out:
-            return 504, {"ok": False, "why": ui_text("term.tmux.timeout")}
-        if listed.returncode != 0:
-            return 502, {"ok": False, "why": _why(listed)}
-        names = {parts[3] for line in _text(listed).splitlines() if len(parts := line.split("\t", 3)) == 4}
-        if not project.is_dir():
-            return 400, {"ok": False, "why": "bad_project"}
-        return self._open_session_window(project, names)
-
     def _session_belongs(self, path: Path, project: Path) -> bool:
         head = _head_cwd(path)
         parent = path.parent.name
@@ -831,9 +822,9 @@ class TmuxWorkspaceOps:
         encoded = mangle_project_dir(str(project))
         return parent == encoded or (len(encoded) > 200 and parent.startswith(encoded[:200] + "-"))
 
-    def reattach_session(self, rel: Any, sid: Any) -> Reply:
-        """Switch to the live window of a session (or its project) or resume it in a new window."""
-        if not isinstance(rel, str) or not isinstance(sid, str) or not _SESSION_UUID_RE.fullmatch(sid):
+    def open_session(self, rel: Any, sid: Any = None, *, resume: bool = False) -> Reply:
+        """Open a new session or select/resume an existing session bound to its project."""
+        if resume and (not isinstance(rel, str) or not isinstance(sid, str) or not _SESSION_UUID_RE.fullmatch(sid)):
             return 400, {"ok": False, "why": "bad_params"}
         try:
             project = self.project_dir(rel)
@@ -841,28 +832,26 @@ class TmuxWorkspaceOps:
             return 403, {"ok": False, "why": "outside_root"}
         except (ValueError, OSError):
             return 400, {"ok": False, "why": "bad_project"}
-        transcript = self.session_file(sid)
-        if transcript is None:
-            return 404, {"ok": False, "why": ui_text("term.sessions.transcript_missing")}
-        if not self._session_belongs(transcript, project):
-            return 400, {"ok": False, "why": "session_project_mismatch"}
-        listed = self._list_code_windows()
+        if resume:
+            transcript = self.session_file(sid)
+            if transcript is None:
+                return 404, {"ok": False, "why": ui_text("term.sessions.transcript_missing")}
+            if not self._session_belongs(transcript, project):
+                return 400, {"ok": False, "why": "session_project_mismatch"}
+        elif unsafe_tmux_project(str(project)):
+            return 400, {"ok": False, "why": "unsafe_project"}
+        listed, rows = self._list_code_windows()
         if listed.timed_out:
             return 504, {"ok": False, "why": ui_text("term.tmux.timeout")}
         if listed.returncode != 0:
-            return 200, {"ok": False, "why": _why(listed)}
-        existing: set[str] = set()
-        match_idx = proj_idx = None
-        for line in _text(listed).splitlines():
-            parts = line.split("\t", 3)
-            if len(parts) < 4 or not parts[0].isdigit():
-                continue
-            idx, w_sid, w_proj = int(parts[0]), parts[1].strip(), parts[2].strip()
-            existing.add(parts[3])
-            if w_sid == sid and match_idx is None:
-                match_idx = idx
-            elif not w_sid and w_proj and os.path.realpath(w_proj) == str(project) and proj_idx is None:
-                proj_idx = idx
+            return (200 if resume else 502), {"ok": False, "why": _why(listed)}
+        names = {w.name for w in rows}
+        if not resume:
+            if not project.is_dir():
+                return 400, {"ok": False, "why": "bad_project"}
+            return self._open_session_window(project, names)
+        match_idx = next((w.index for w in rows if w.sid == sid), None)
+        proj_idx = next((w.index for w in rows if not w.sid and w.proj and os.path.realpath(w.proj) == str(project)), None)
         target = match_idx if match_idx is not None else proj_idx
         if target is not None:
             step = self._run_tmux("select-window", "-t", f"={self._code_session}:{target}")
@@ -872,7 +861,7 @@ class TmuxWorkspaceOps:
             return 200, {"ok": True, "mode": "switched", "i": target}
         if unsafe_tmux_project(str(project)):
             return 400, {"ok": False, "why": "unsafe_project"}
-        _, reply = self._open_session_window(project, existing, sid)
+        _, reply = self._open_session_window(project, names, sid)
         return 200, reply
 
     # ── systerm panel ────────────────────────────────────────────────────
@@ -887,9 +876,10 @@ class TmuxWorkspaceOps:
         now_s: float | None = None,
     ) -> tuple[str, int, float]:
         """Verify a claude-select panel request; return (action, client_pid, now) or raise PanelRejected."""
-        present = {str(name).lower() for name in headers.keys()}
-        if (serve_entrance or remote_ip not in LOCAL_IPS or present & _PANEL_DENY_HEADERS
-                or not is_loopback_host_header(headers.get("Host"))):
+        pairs = list(headers.get_all()) if hasattr(headers, "get_all") else headers
+        if not direct_loopback(
+            remote_ip, pairs, serve_entrance=serve_entrance, policy=_PANEL_LOOPBACK_POLICY,
+        ).allowed:
             raise PanelRejected(403, "host_gate_closed")
         try:
             key = self._systerm_key_path.read_text(encoding="ascii").strip().encode("ascii")
@@ -921,9 +911,15 @@ class TmuxWorkspaceOps:
 
     def panel_owner(self, client_pid: int) -> str | None:
         """Return 'main' or 'sys' when client_pid runs inside that web terminal's PTY tree."""
-        for channel in ("main", "sys"):
-            root = self._session_pid(channel)
-            if root is not None and client_pid in process_descendants(root, self._runner):
+        roots = [(channel, root) for channel in ("main", "sys") if (root := self._session_pid(channel)) is not None]
+        if not roots:
+            return None
+        try:
+            table = _core_process_table(all_users=True) if self._runner is _run_default else _read_ps_table(self._runner)
+        except RuntimeError:
+            return None
+        for channel, root in roots:
+            if client_pid == int(root) or any(pid == client_pid for pid, _ in _core_descendants(int(root), table)):
                 return channel
         return None
 
@@ -990,11 +986,6 @@ class TmuxWorkspaceOps:
                         self._client_pid_cache[pid_key] = (socket_args, int(parts[0]))
                     return socket_args, parts[1]
         return None
-
-    def client_pane(self, pty_pid: int) -> str | None:
-        """Return the pane id currently shown by the tmux client inside this PTY's process tree."""
-        target = self.client_target(pty_pid)
-        return target[1] if target is not None else None
 
     def tmux_paste(self, pty_pid: int, text: str) -> bool:
         """Paste through tmux (load-buffer from stdin + paste-buffer -p) so tmux brackets it per pane."""
@@ -1130,32 +1121,18 @@ class TmuxWorkspaceOps:
                 "messages": self.session_texts(path, session_id=sid) if path else []}
 
     def term_math_sources_all(self, known: Mapping[str, str] | None = None) -> dict[str, Any]:
-        """Batch assistant text sources for every open Claude window in =code for background preloading.
-
-        Windows whose ``sid`` already matches ``known[sid]`` return ``unchanged: True`` from a single
-        metadata probe without reading their transcript. Inactive windows return a bounded tail slice
-        (``partial: True``) so preloading stays light and fast.
-        """
-        fmt = "#{window_index}\t#{window_active}\t#{window_name}\t#{@sid}\t#{@launcher}"
-        res = self._run_tmux("list-windows", "-t", f"={self._code_session}", "-F", fmt)
+        """Batch assistant text sources for every open Claude window in =code for background preloading."""
+        res, rows = self._query_windows(
+            "#{window_index}\t#{window_active}\t#{window_name}\t#{@sid}\t#{@launcher}",
+            ("index", "active", "name", "sid", "launcher"),
+        )
         if res.timed_out or res.returncode != 0:
             return {"ok": False, "windows": []}
         known_map = known if isinstance(known, Mapping) else {}
-        entries: list[tuple[int, bool, str]] = []
-        for line in _text(res).splitlines():
-            parts = line.split("\t")
-            if len(parts) < 4 or not parts[0].isdigit():
-                continue
-            idx = int(parts[0])
-            active = parts[1] == "1"
-            name = parts[2]
-            sid = parts[3].strip()
-            launcher = (len(parts) >= 5 and parts[4].strip() == "1") or (idx == 0 and name == "menu")
-            if launcher or not sid:
-                continue
-            entries.append((idx, active, sid))
-        # Active window first, then ascending window index; deduplicate by sid keeping the active one.
-        entries.sort(key=lambda item: (0 if item[1] else 1, item[0]))
+        entries = sorted(
+            ((w.index, w.active, w.sid) for w in rows if not w.launcher and w.sid),
+            key=lambda item: (0 if item[1] else 1, item[0]),
+        )
         seen_sids: set[str] = set()
         windows: list[dict[str, Any]] = []
         for idx, active, sid in entries:
@@ -1226,19 +1203,14 @@ class TmuxWorkspaceOps:
         if proc is None:
             return
         if proc.poll() is None:
-            try:
-                proc.terminate()
-            except OSError:
-                pass
-            try:
-                proc.wait(timeout=0.5)
-            except subprocess.TimeoutExpired:
+            for sig, wait_s in ((proc.terminate, 0.5), (proc.kill, 0.5)):
                 try:
-                    proc.kill()
+                    sig()
                 except OSError:
                     pass
                 try:
-                    proc.wait(timeout=0.5)
+                    proc.wait(timeout=wait_s)
+                    return
                 except subprocess.TimeoutExpired:
                     pass
         else:
@@ -1247,8 +1219,11 @@ class TmuxWorkspaceOps:
             except subprocess.TimeoutExpired:
                 pass
 
-    def _stop_watcher(self, *, join_timeout: float = 0.0) -> None:
+    def _stop_watcher(self, *, join_timeout: float = 0.0, expected_gen: int | None = None) -> None:
         with self._watch_lock:
+            if expected_gen is not None and self._watch_gen != expected_gen:
+                return
+            self._watch_gen += 1
             self._watch_stop.set()
             self._watch_wake.set()
             proc = self._terminate_watch_proc_locked()
@@ -1259,7 +1234,6 @@ class TmuxWorkspaceOps:
             if thread is not None and thread.is_alive() and thread is not threading.current_thread():
                 thread.join(timeout=join_timeout)
         elif proc is not None:
-            # Non-blocking teardown (e.g. called from Tornado event loop): reap in background if needed.
             threading.Thread(
                 target=self._cleanup_proc,
                 args=(proc,),
@@ -1267,39 +1241,32 @@ class TmuxWorkspaceOps:
                 daemon=True,
             ).start()
 
-    def _watch_worker(self, stop_event: threading.Event, wake_event: threading.Event) -> None:
+    def _watch_worker(self, gen: int, stop_event: threading.Event, wake_event: threading.Event) -> None:
         cmd = [self._tmux_bin, "-L", self._socket, "wait-for", _WATCH_CHANNEL]
         env = {**os.environ, "TMUX_TMPDIR": str(self._tmux_tmpdir)} if self._tmux_tmpdir is not None else None
         backoff = _WATCH_ERROR_BACKOFF_MIN_S
         while not stop_event.is_set():
             with self._watch_lock:
-                if self._watch_subs <= 0 or stop_event.is_set():
+                if self._watch_subs <= 0 or self._watch_gen != gen or stop_event.is_set():
                     break
                 need_recovery_pub = not bool(self._last_ws_payload.get("ok"))
-            proc: subprocess.Popen[bytes] | None = None
             try:
                 proc = subprocess.Popen(
-                    cmd,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    env=env,
+                    cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env,
                 )
             except OSError:
-                self.publish_windows_snapshot()
+                self.publish_windows_snapshot(expected_gen=gen)
                 wake_event.wait(backoff)
                 wake_event.clear()
                 backoff = min(backoff * 2.0, _WATCH_ERROR_BACKOFF_MAX_S)
                 continue
             with self._watch_lock:
-                if stop_event.is_set() or self._watch_subs <= 0:
+                if stop_event.is_set() or self._watch_subs <= 0 or self._watch_gen != gen:
                     self._cleanup_proc(proc)
                     break
                 self._watch_proc = proc
             if need_recovery_pub:
-                # Transitioning from ok=False (e.g. cold boot before /ws started tmux): publish live windows
-                # immediately now that wait-for is already armed so clients do not wait for _WATCH_RECONCILE_S.
-                snap = self.publish_windows_snapshot()
+                snap = self.publish_windows_snapshot(expected_gen=gen)
                 if snap.get("ok"):
                     backoff = _WATCH_ERROR_BACKOFF_MIN_S
             rc: int | None = None
@@ -1309,17 +1276,17 @@ class TmuxWorkspaceOps:
                         rc = proc.wait(timeout=_WATCH_RECONCILE_S)
                         break
                     except subprocess.TimeoutExpired:
-                        if stop_event.is_set():
+                        if stop_event.is_set() or self._watch_gen != gen:
                             break
-                        self.publish_windows_snapshot()
+                        self.publish_windows_snapshot(expected_gen=gen)
             finally:
                 with self._watch_lock:
                     if self._watch_proc is proc:
                         self._watch_proc = None
                 self._cleanup_proc(proc)
-            if stop_event.is_set():
+            if stop_event.is_set() or self._watch_gen != gen:
                 break
-            self.publish_windows_snapshot()
+            self.publish_windows_snapshot(expected_gen=gen)
             if rc != 0:
                 wake_event.wait(backoff)
                 wake_event.clear()
@@ -1330,14 +1297,48 @@ class TmuxWorkspaceOps:
     def _notify_windows_changed(self) -> None:
         with self._watch_lock:
             active = self._watch_subs > 0 and self._watch_loop is not None
+            gen = self._watch_gen
         if active:
-            self.publish_windows_snapshot()
+            self.publish_windows_snapshot(expected_gen=gen)
 
-    def publish_windows_snapshot(self, *, force: bool = False) -> dict[str, Any]:
+    def invalidate_windows_watch(self, pool: Any | None = None) -> None:
+        """Coalesce an off-loop refresh onto the active watch generation (safe to call from the serving loop)."""
+        with self._watch_lock:
+            if self._watch_subs <= 0 or self._watch_loop is None:
+                return
+            self._watch_refresh_dirty = True
+            if self._watch_refresh_running:
+                return
+            self._watch_refresh_running = True
+            loop = self._watch_loop
+
+        async def _drain() -> None:
+            while True:
+                with self._watch_lock:
+                    if not self._watch_refresh_dirty or self._watch_subs <= 0:
+                        self._watch_refresh_dirty = False
+                        self._watch_refresh_running = False
+                        return
+                    self._watch_refresh_dirty = False
+                    gen = self._watch_gen
+                try:
+                    if pool is not None:
+                        await pool.submit(self.publish_windows_snapshot, expected_gen=gen, timeout=5.0)
+                    else:
+                        await asyncio.to_thread(self.publish_windows_snapshot, expected_gen=gen)
+                except Exception:
+                    pass
+
+        if not loop.is_closed():
+            loop.create_task(_drain())
+
+    def publish_windows_snapshot(self, *, force: bool = False, expected_gen: int | None = None) -> dict[str, Any]:
         """Refresh the tmux window list and publish a ``message`` watch event when it changes."""
         payload = self._windows_watch_payload()
         key = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
         with self._watch_lock:
+            if expected_gen is not None and self._watch_gen != expected_gen:
+                return payload
             changed = force or key != self._last_ws_key
             self._last_ws_payload = payload
             self._last_ws_key = key
@@ -1367,12 +1368,23 @@ class TmuxWorkspaceOps:
         loop: asyncio.AbstractEventLoop,
         after_seq: int | None = None,
     ) -> tuple[WatchSubscription, Callable[[], None]]:
-        """Subscribe to real-time tmux window updates and start the wait-for worker on demand."""
-        self.ensure_watch_snapshot()
+        """Subscribe to real-time tmux window updates without synchronous I/O on the serving loop."""
+        with self._watch_lock:
+            has_snapshot = bool(self._last_ws_key)
+        if not has_snapshot:
+            try:
+                running = asyncio.get_running_loop()
+            except RuntimeError:
+                running = None
+            if running is None:
+                self.ensure_watch_snapshot()
         sub = self._watch_hub.subscribe(after_seq=after_seq)
         with self._watch_lock:
             self._watch_loop = loop
             self._watch_subs += 1
+            if self._watch_subs == 1:
+                self._watch_gen += 1
+            gen = self._watch_gen
             if (
                 self._watch_subs == 1
                 and self._tmux_enabled
@@ -1385,7 +1397,7 @@ class TmuxWorkspaceOps:
                 self._watch_wake = wake_event
                 self._watch_thread = threading.Thread(
                     target=self._watch_worker,
-                    args=(stop_event, wake_event),
+                    args=(gen, stop_event, wake_event),
                     name=f"mpws-tmux-watch-{self._socket}",
                     daemon=True,
                 )
@@ -1402,30 +1414,34 @@ class TmuxWorkspaceOps:
                 released = True
                 if self._watch_subs > 0:
                     self._watch_subs -= 1
-                if self._watch_subs == 0:
+                if self._watch_subs == 0 and self._watch_gen == gen:
                     should_stop = True
-            if loop is not None and not loop.is_closed():
-                try:
-                    running = asyncio.get_running_loop()
-                except RuntimeError:
-                    running = None
-                if running is loop:
-                    sub.close()
-                else:
-                    try:
-                        loop.call_soon_threadsafe(sub.close)
-                    except RuntimeError:
-                        sub.close()
-            else:
-                sub.close()
+            self._close_on_loop(loop, sub.close)
             if should_stop:
                 try:
                     running_loop = asyncio.get_running_loop()
                 except RuntimeError:
                     running_loop = None
-                self._stop_watcher(join_timeout=0.0 if running_loop is not None else 0.5)
+                self._stop_watcher(join_timeout=0.0 if running_loop is not None else 0.5, expected_gen=gen)
 
         return sub, _release
+
+    @staticmethod
+    def _close_on_loop(loop: asyncio.AbstractEventLoop | None, fn: Callable[[], None]) -> None:
+        if loop is not None and not loop.is_closed():
+            try:
+                running = asyncio.get_running_loop()
+            except RuntimeError:
+                running = None
+            if running is loop:
+                fn()
+                return
+            try:
+                loop.call_soon_threadsafe(fn)
+                return
+            except RuntimeError:
+                pass
+        fn()
 
     def close(self) -> None:
         """Stop the tmux watcher thread and terminate any active ``tmux wait-for`` subprocess."""
@@ -1435,22 +1451,5 @@ class TmuxWorkspaceOps:
             self._watch_loop = None
             subs = list(self._watch_hub._subscribers)
         if subs:
-            def _close_all() -> None:
-                for sub in subs:
-                    sub.close()
-
-            if loop is not None and not loop.is_closed():
-                try:
-                    running = asyncio.get_running_loop()
-                except RuntimeError:
-                    running = None
-                if running is loop:
-                    _close_all()
-                else:
-                    try:
-                        loop.call_soon_threadsafe(_close_all)
-                    except RuntimeError:
-                        _close_all()
-            else:
-                _close_all()
+            self._close_on_loop(loop, lambda: [sub.close() for sub in subs])
         self._stop_watcher(join_timeout=1.0)

@@ -301,16 +301,3 @@ def test_native_chat_passthrough_is_unchanged_and_persists_on_lifespan_shutdown(
     path = tmp_path / "data" / "thought_signatures.json"
     assert path.stat().st_mode & 0o777 == 0o600
     assert TS.ThoughtSignatureStore(path).get("toolu_demo") == "SigFromNativeChat"
-
-
-def test_default_store_path_resolution_and_reset_flush(tmp_path, monkeypatch):
-    path = tmp_path / "cache.json"
-    monkeypatch.setenv("UCP_THOUGHT_SIGNATURES", str(path))
-    try:
-        first = TS.get_default_store(start_bg=True)
-        assert first is TS.get_default_store(path)
-        assert first.record("call_1", "test_signature")
-    finally:
-        TS.reset_default_stores()
-    assert not first.persistence_status()["running"]
-    assert TS.ThoughtSignatureStore(path).get("fc_1") == "test_signature"

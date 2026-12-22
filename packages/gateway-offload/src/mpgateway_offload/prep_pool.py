@@ -51,9 +51,9 @@ def remaining(default: float | None = None) -> float | None:
     if budget is None:
         return default
     deadline, stopped = budget
-    seconds = deadline - time.monotonic()
-    if stopped.is_set() or seconds <= 0:
+    if stopped.is_set():
         raise WorkExpired("preparation_budget_exhausted")
+    seconds = require_time(deadline)
     return min(seconds, default) if default is not None else seconds
 
 
@@ -110,7 +110,7 @@ class PreparationPool:
                 _BUDGET.reset(token)
 
         try:
-            return await self._pool.submit(
+            result = await self._pool.submit(
                 work, timeout=max(0.0, deadline - time.monotonic()), on_settled=on_settled
             )
         except asyncio.CancelledError:
@@ -127,6 +127,8 @@ class PreparationPool:
             with self._lock:
                 self.rejected += 1
             raise WorkBusy("preparation_pool_closed") from None
+        require_time(deadline)
+        return result
 
     def status(self) -> dict[str, Any]:
         """Counters for ``/__routes`` ``preparation_pool``."""

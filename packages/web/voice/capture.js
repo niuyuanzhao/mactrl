@@ -1,7 +1,5 @@
-// Microphone capture: getUserMedia -> AudioWorklet (fallback ScriptProcessor) -> linear resampling to
-// 24 kHz -> 40 ms Int16 chunks with the block's peak level. One resampler implementation serves
-// both paths: createPcmChunker runs directly in the ScriptProcessor fallback and is serialized
-// into the worklet module. Only one capture initialization is in flight at a time.
+// Microphone capture: getUserMedia -> AudioWorklet (fallback ScriptProcessor) -> linear resampling
+// to 24 kHz -> 40 ms Int16 chunks. Generation-fenced so obsolete permission grants never attach.
 import { VOICE_WIRE } from './session.js';
 import { VOICE_STRINGS as S } from './strings.js';
 
@@ -12,9 +10,8 @@ const MIC_CONSTRAINTS = Object.freeze({
 });
 
 /**
- * Streaming linear resampler + PCM16 chunker. push(float32 block) records the block peak, resamples
- * from inputRate to targetRate and calls emit(Int16Array(chunkSamples), peak) per full chunk; the
- * peak restarts at 0 after each emitted chunk. Self-contained: it is serialized into the worklet.
+ * Streaming linear resampler + PCM16 chunker. push(float32 block) records peak, resamples
+ * inputRate -> targetRate, and emits Int16Array(chunkSamples) + peak. Serialized into worklet.
  */
 export function createPcmChunker({ inputRate, targetRate, chunkSamples, emit }) {
   const ratio = inputRate / targetRate;
@@ -27,9 +24,7 @@ export function createPcmChunker({ inputRate, targetRate, chunkSamples, emit }) 
   let peak = 0;
 
   function put(sample) {
-    let s = sample;
-    if (s > 1) s = 1;
-    else if (s < -1) s = -1;
+    const s = sample > 1 ? 1 : sample < -1 ? -1 : sample;
     out[outIdx++] = s < 0 ? (s * 0x8000) | 0 : (s * 0x7fff) | 0;
     if (outIdx >= chunkSamples) {
       const pcm = out;
@@ -54,9 +49,8 @@ export function createPcmChunker({ inputRate, targetRate, chunkSamples, emit }) 
       let pos = srcPos;
       while (pos < n - 1) {
         const i0 = Math.floor(pos);
-        const frac = pos - i0;
         const s0 = i0 < 0 ? (hasPrev ? prevSample : block[0]) : block[i0];
-        put(s0 + (block[i0 + 1] - s0) * frac);
+        put(s0 + (block[i0 + 1] - s0) * (pos - i0));
         pos += ratio;
       }
       srcPos = pos - n;
@@ -68,7 +62,7 @@ export function createPcmChunker({ inputRate, targetRate, chunkSamples, emit }) 
   return { push };
 }
 
-/** AudioWorklet module source: the processor wraps createPcmChunker and posts transferable chunks. */
+/** AudioWorklet module source: wraps createPcmChunker and posts transferable chunks. */
 export function buildCaptureWorkletSource() {
   return `const createPcmChunker = ${createPcmChunker.toString()};
 class VoiceCaptureProcessor extends AudioWorkletProcessor {
@@ -92,29 +86,15 @@ registerProcessor('${PROCESSOR_NAME}', VoiceCaptureProcessor);
 `;
 }
 
-function stopTracks(stream) {
-  for (const track of stream.getTracks()) {
-    try { track.stop(); } catch {}
-  }
-}
+const stopTracks = (stream) => { for (const track of stream.getTracks()) try { track.stop(); } catch {} };
 
 /**
- * Capture graph owner. ensure() resolves true once the mic graph runs (reusing a live graph);
- * failures surface through onError(text) and resolve false. onChunk(arrayBuffer, peak) receives
- * every 40 ms chunk; isSending() gates the ScriptProcessor path exactly like the legacy overlay.
+ * Capture graph owner. `ensureCapture(generation)` resolves true once the mic graph is live for
+ * that generation; obsolete grants are immediately stopped and return false.
  */
 export function createAudioCapture({
-  engine,
-  getUserMedia = null,
-  AudioWorkletNodeCtor = null,
-  BlobCtor = null,
-  URLApi = null,
-  isOpen,
-  isSending,
-  onChunk,
-  onLevel = () => {},
-  onTrackEnded = () => {},
-  onError = () => {},
+  engine, getUserMedia = null, AudioWorkletNodeCtor = null, BlobCtor = null, URLApi = null,
+  isOpen, isSending, onChunk, onLevel = () => {}, onTrackEnded = () => {}, onError = () => {},
 } = {}) {
   let stream = null;
   let source = null;
@@ -123,54 +103,38 @@ export function createAudioCapture({
   let workletUrl = '';
   let workletCtx = null;
   let pending = null;
+  let activeGeneration = 0;
 
-  async function loadWorklet(ctx) {
-    if (workletCtx === ctx) return;
-    if (workletUrl) {
-      try { URLApi.revokeObjectURL(workletUrl); } catch {}
-    }
-    workletUrl = URLApi.createObjectURL(new BlobCtor([buildCaptureWorkletSource()], { type: 'application/javascript' }));
-    await ctx.audioWorklet.addModule(workletUrl);
-    workletCtx = ctx;
-  }
-
-  async function attachWorklet(ctx) {
+  async function attachWorklet(ctx, stillCurrent) {
     if (!ctx.audioWorklet || typeof AudioWorkletNodeCtor !== 'function' || !BlobCtor || !URLApi) return false;
     try {
-      await loadWorklet(ctx);
+      if (workletCtx !== ctx) {
+        if (workletUrl) try { URLApi.revokeObjectURL(workletUrl); } catch {}
+        workletUrl = URLApi.createObjectURL(new BlobCtor([buildCaptureWorkletSource()], { type: 'application/javascript' }));
+        await ctx.audioWorklet.addModule(workletUrl);
+        workletCtx = ctx;
+      }
+      if (!stillCurrent() || !source || !silentGain) return false;
       const worklet = new AudioWorkletNodeCtor(ctx, PROCESSOR_NAME, {
-        numberOfInputs: 1,
-        numberOfOutputs: 1,
-        channelCount: 1,
+        numberOfInputs: 1, numberOfOutputs: 1, channelCount: 1,
         processorOptions: { targetRate: VOICE_WIRE.sampleRate, chunkSamples: VOICE_WIRE.chunkSamples },
       });
-      worklet.port.onmessage = (ev) => {
-        const msg = ev.data;
-        if (!msg || !msg.pcm) return;
-        onChunk(msg.pcm, msg.level || 0);
-      };
+      worklet.port.onmessage = ({ data: msg }) => { if (msg?.pcm) onChunk(msg.pcm, msg.level || 0); };
       source.connect(worklet);
       worklet.connect(silentGain);
       node = worklet;
       return true;
-    } catch {
-      return false;
-    }
+    } catch { return false; }
   }
 
   function attachScriptProcessor(ctx) {
     const chunker = createPcmChunker({
-      inputRate: ctx.sampleRate || 48000,
-      targetRate: VOICE_WIRE.sampleRate,
-      chunkSamples: VOICE_WIRE.chunkSamples,
+      inputRate: ctx.sampleRate || 48000, targetRate: VOICE_WIRE.sampleRate, chunkSamples: VOICE_WIRE.chunkSamples,
       emit: (pcm, level) => onChunk(pcm.buffer, level),
     });
     const proc = ctx.createScriptProcessor(2048, 1, 1);
     proc.onaudioprocess = (ev) => {
-      if (!isSending()) {
-        onLevel(0);
-        return;
-      }
+      if (!isSending()) { onLevel(0); return; }
       chunker.push(ev.inputBuffer.getChannelData(0));
     };
     source.connect(proc);
@@ -178,70 +142,62 @@ export function createAudioCapture({
     node = proc;
   }
 
-  async function build() {
+  const abortGrant = (granted) => { stopTracks(granted); engine.setSessionType(isOpen() ? 'playback' : 'auto'); return false; };
+
+  async function build(generation) {
+    const stillCurrent = () => generation === activeGeneration && isOpen();
     const live = engine.context;
     if (stream && node && live) {
-      if (live.state === 'suspended') {
-        try { await live.resume(); } catch {}
-      }
-      return true;
+      if (live.state === 'suspended') try { await live.resume(); } catch {}
+      return stillCurrent();
     }
-    if (typeof getUserMedia !== 'function') {
-      onError(S.micUnsupported);
-      return false;
-    }
-    // Session category before the input opens (native AudioSessionManager order).
+    if (typeof getUserMedia !== 'function') { onError(S.micUnsupported); return false; }
     engine.setSessionType('play-and-record');
     let granted;
     try {
       granted = await getUserMedia(MIC_CONSTRAINTS);
     } catch (e) {
       engine.setSessionType(isOpen() ? 'playback' : 'auto');
-      onError(e && e.name === 'NotAllowedError' ? S.micDenied : S.micFailed((e && e.message) || S.unknownError));
+      if (generation === activeGeneration) {
+        onError(e?.name === 'NotAllowedError' ? S.micDenied : S.micFailed(e?.message || S.unknownError));
+      }
       return false;
     }
-    if (!isOpen()) {
-      stopTracks(granted);
-      engine.setSessionType('auto');
-      return false;
-    }
+    if (!stillCurrent()) return abortGrant(granted);
     const ctx = engine.ensure();
-    if (!ctx) {
-      stopTracks(granted);
-      onError(S.webAudioUnsupported);
-      return false;
-    }
-    try {
-      if (ctx.state === 'suspended') await ctx.resume();
-    } catch {}
+    if (!ctx) { onError(S.webAudioUnsupported); return abortGrant(granted); }
+    if (ctx.state === 'suspended') try { await ctx.resume(); } catch {}
+    if (!stillCurrent()) return abortGrant(granted);
     stream = granted;
     for (const track of granted.getAudioTracks()) {
-      track.addEventListener('ended', () => {
-        if (stream === granted) onTrackEnded();
-      });
+      track.addEventListener('ended', () => { if (stream === granted) onTrackEnded(); });
     }
     source = ctx.createMediaStreamSource(granted);
     silentGain = ctx.createGain();
     silentGain.gain.value = 0;
     silentGain.connect(ctx.destination);
-    if (await attachWorklet(ctx)) return true;
-    try {
-      attachScriptProcessor(ctx);
-    } catch {
-      teardown();
-      onError(S.captureNodeFailed);
-      return false;
-    }
-    return true;
+    if (await attachWorklet(ctx, stillCurrent)) return stillCurrent();
+    if (!stillCurrent()) { teardown(); return false; }
+    try { attachScriptProcessor(ctx); } catch { teardown(); onError(S.captureNodeFailed); return false; }
+    return stillCurrent();
   }
 
-  function ensure() {
-    if (!pending) pending = build().finally(() => { pending = null; });
-    return pending;
+  /** Ensure the capture graph runs for `generation`; obsolete permission grants are disposed. */
+  function ensureCapture(generation = activeGeneration + 1) {
+    if (pending && generation === activeGeneration) return pending;
+    activeGeneration = generation;
+    const flight = build(generation).finally(() => { if (pending === flight) pending = null; });
+    return (pending = flight);
   }
 
-  /** Release the mic and the capture nodes (keeps the AudioContext and loaded worklet). */
+  /** Advance generation to fence any in-flight getUserMedia without dropping an active stream. */
+  function invalidate(nextGeneration = activeGeneration + 1) {
+    activeGeneration = Math.max(activeGeneration + 1, nextGeneration);
+  }
+
+  /** Release the mic and capture nodes (keeps AudioContext and loaded worklet). */
   function teardown() {
+    activeGeneration++;
     if (node) {
       try {
         if (node.port) node.port.onmessage = null;
@@ -250,35 +206,22 @@ export function createAudioCapture({
       } catch {}
       node = null;
     }
-    if (source) {
-      try { source.disconnect(); } catch {}
-      source = null;
-    }
-    if (silentGain) {
-      try { silentGain.disconnect(); } catch {}
-      silentGain = null;
-    }
-    if (stream) {
-      stopTracks(stream);
-      stream = null;
-    }
+    if (source) { try { source.disconnect(); } catch {} source = null; }
+    if (silentGain) { try { silentGain.disconnect(); } catch {} silentGain = null; }
+    if (stream) { stopTracks(stream); stream = null; }
     engine.setSessionType(isOpen() ? 'playback' : 'auto');
   }
 
   /** Full release before the AudioContext closes: also revokes the worklet module URL. */
   function dispose() {
     teardown();
-    if (workletUrl) {
-      try { URLApi.revokeObjectURL(workletUrl); } catch {}
-      workletUrl = '';
-    }
+    if (workletUrl) { try { URLApi.revokeObjectURL(workletUrl); } catch {} workletUrl = ''; }
     workletCtx = null;
   }
 
   return {
     get hasStream() { return stream !== null; },
-    ensure,
-    teardown,
-    dispose,
+    get generation() { return activeGeneration; },
+    ensure: ensureCapture, ensureCapture, invalidate, teardown, dispose,
   };
 }

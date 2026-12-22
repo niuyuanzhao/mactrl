@@ -60,7 +60,8 @@ class _Decision:
 
 
 def _app(tmp_path: Path, behaviour: str, *, decision: Any = None, trusted: tuple[str, ...] = (),
-         tickets: TicketBook | None = None) -> tuple[Any, Any, list]:
+         tickets: TicketBook | None = None, log_max_bytes: int | None = None,
+         log_keep_lines: int | None = None) -> tuple[Any, Any, list]:
     tmp_path.mkdir(parents=True, exist_ok=True)
     policy = tmp_path / "decision-policy.json"
     policy.write_text(json.dumps({"model": "decision-x", "yolonot_systemone": {"bridge_timeout_s": 5.0}}))
@@ -76,7 +77,7 @@ def _app(tmp_path: Path, behaviour: str, *, decision: Any = None, trusted: tuple
     data = tmp_path / "data"
     router = build_automode_router(bundle, run_route=run_route, data_dir=data, callback_base_url="http://127.0.0.1:1",
                                    yolonot_binary=_yolonot(tmp_path, behaviour), trusted_host_patterns=trusted,
-                                   tickets=tickets)
+                                   tickets=tickets, log_max_bytes=log_max_bytes, log_keep_lines=log_keep_lines)
     app = FastAPI()
     app.include_router(router)
     return app, bundle, routed
@@ -113,6 +114,29 @@ def test_bridge_returns_yolonot_verdict_with_isolated_env(tmp_path: Path, monkey
     assert seeded["models"]["decision1"]["url"] == "http://127.0.0.1:1/internal-anthropic-shim/v1/systemone"
     assert seeded["models"]["decision1"]["model"] == "decision-x"
     assert bundle.routes_views()["automode"]["bridge"]["live_tickets"] == 0, "ticket revoked after the hook"
+
+
+def test_bridge_startup_retains_and_scrubs_the_decision_log(tmp_path: Path) -> None:
+    _, bundle, _ = _app(tmp_path, "allow", log_max_bytes=100, log_keep_lines=5)
+    log = tmp_path / "data" / ".yolonot" / "decisions.jsonl"
+    lines = [json.dumps({"n": i}).encode() + b"\n" for i in range(20)]
+    lines.append(b'{"command":"export API_KEY=synthetic-log-secret"}\n')
+    log.write_bytes(b"".join(lines))
+
+    async def run() -> None:
+        await bundle.start()
+        try:
+            async with asyncio.timeout(2):
+                while not (result := bundle.bridge_status()["housekeeping"]):
+                    await asyncio.sleep(0.01)
+            assert result["rewritten"] == 1 and result["bytes_saved"] > 0 and result["error"] is None
+        finally:
+            await bundle.stop()
+
+    asyncio.run(run())
+    assert log.read_bytes().splitlines(keepends=True) == [
+        *lines[-5:-1], b'{"command":"export API_KEY=***"}\n',
+    ]
 
 
 def test_bridge_failures_pass_through_to_native_prompt(tmp_path: Path) -> None:

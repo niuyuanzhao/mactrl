@@ -145,24 +145,28 @@ class _Server:
         conn.close()
 
 
-def _relay(server: _Server, *, half_close: bool, payload: bytes = b"", idle: float = 0.0) -> bytes:
-    front = socket.socket()
-    front.bind(("127.0.0.1", 0))
-    front.listen(1)
-    threading.Thread(target=forward.serve, args=(front, server.port), daemon=True).start()
-    client = socket.create_connection(("127.0.0.1", front.getsockname()[1]), timeout=5)
-    if idle:
-        time.sleep(idle)
-    if payload:
-        client.sendall(payload)
-    if half_close:
-        client.shutdown(socket.SHUT_WR)
-    received = b""
-    while data := client.recv(65536):
-        received += data
-    client.close()
-    front.close()
-    return received
+def _relay(server: _Server, *, half_close: bool, payload: bytes = b"") -> bytes:
+    with socket.socket() as front:
+        front.bind(("127.0.0.1", 0))
+        front.listen(1)
+        with socket.create_connection(front.getsockname(), timeout=5) as client:
+            relay, _ = front.accept()
+            with relay, socket.create_connection(("127.0.0.1", server.port), timeout=5) as target:
+                thread = threading.Thread(target=forward.splice, args=(relay, target), daemon=True)
+                thread.start()
+                try:
+                    if payload:
+                        client.sendall(payload)
+                    if half_close:
+                        client.shutdown(socket.SHUT_WR)
+                    received = bytearray()
+                    while data := client.recv(65536):
+                        received.extend(data)
+                finally:
+                    client.close()
+                    thread.join(timeout=2)
+                assert not thread.is_alive()
+                return bytes(received)
 
 
 def test_relay_keeps_server_first_stream_with_half_close_and_large_payloads() -> None:
@@ -233,7 +237,7 @@ def test_cooldown_ladder_climbs_caps_and_resets(profiles_file: Path, monkeypatch
     healthy = _tunnel(profiles_file, clock)
     healthy.fail_streak = 3
     healthy._healthy = lambda: True
-    healthy._arm_watch = lambda: None
+    healthy._arm_watch = lambda generation=None: None
     assert healthy.alive() is True and healthy.fail_streak == 0 and healthy.cooldown() == 60
 
 
@@ -367,7 +371,7 @@ def _dial_harness(profiles_file: Path, tmp_path: Path, monkeypatch, *, healthy_a
 
     profile = daemon.load_profiles(str(profiles_file))[0]
     tunnel = daemon.Tunnel(profile, run=run, popen=popen, clock=clock, sleep=sleep)
-    tunnel._arm_watch = lambda: None
+    tunnel._arm_watch = lambda generation=None: None
     return tunnel, calls, procs
 
 
@@ -633,12 +637,6 @@ def test_residue_and_uninstall_cover_legacy_blocks_mktemp_containers_and_dns_che
 
     uninstall = manage.uninstall_steps(_spec(), profiles_file=profiles_file, runner=runner)
     assert any("dscacheutil -q host -a name" in " ".join(s.argv) for s in uninstall)
-    assert manage.verify_dns_restored(profiles_file, runner=runner) == [
-        "login.example.invalid (192.0.2.1)",
-        "data.example.invalid (192.0.2.1)",
-        "other.example.invalid (192.0.2.1)",
-        "z.example.invalid (192.0.2.1)",
-    ]
 
 
 def test_tunnel_profiles_loader_matches_the_daemon_parser(profiles_file: Path) -> None:
@@ -1011,3 +1009,70 @@ def test_vpnbox_install_fails_explicitly_when_docker_engine_unavailable(
     assert payload["image_built"] is False
     assert not any(cmd[:2] == ["docker", "build"] for cmd in seen)
     assert not (tmp_path / "staging").exists()
+
+
+def test_stale_watcher_cannot_clobber_newer_generation(profiles_file: Path) -> None:
+    """SM #4: a delayed `docker wait` from generation 1 must not invalidate generation 2 or trigger redial."""
+    clock = Clock()
+    wait_started = threading.Event()
+    release_wait = threading.Event()
+    ensured: list[str] = []
+
+    def fake_docker(*args, **kw):
+        if args and args[0] == "wait":
+            wait_started.set()
+            release_wait.wait(timeout=5)
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    tunnel = _tunnel(profiles_file, clock)
+    tunnel._docker = fake_docker
+    tunnel.ensure = lambda why="", peer=None: ensured.append(why) or True
+    tunnel._healthy = lambda: True
+
+    # Generation 1 becomes healthy and starts watching.
+    gen1 = tunnel._mark_healthy(bump_generation=True)
+    assert gen1 == 1
+    assert wait_started.wait(timeout=2)
+
+    # Generation 2 replaces generation 1 before gen 1's `docker wait` returns.
+    clock.now += daemon.REDIAL_MIN_UP + 60
+    with tunnel._state_lock:
+        tunnel.generation += 1
+        gen2 = tunnel.generation
+        tunnel.watching = True
+        tunnel.ok_until = clock.now + daemon.PROBE_TTL
+
+    # Now gen 1's `docker wait` completes; it must leave gen 2 intact and skip redial.
+    release_wait.set()
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        if tunnel.generation == gen2:
+            time.sleep(0.02)
+            break
+    time.sleep(0.05)
+    assert tunnel.generation == gen2
+    assert tunnel.watching is True
+    assert tunnel.ok_until == clock.now + daemon.PROBE_TTL
+    assert ensured == []
+
+
+def test_stale_dns_probe_worker_cannot_publish_into_newer_attempt(monkeypatch) -> None:
+    """SM #4: a timed-out DNS worker from attempt 1 must not satisfy attempt 2's result."""
+    gate1 = threading.Event()
+    calls = {"n": 0}
+
+    def fake_getaddrinfo(host, port, family=0):
+        calls["n"] += 1
+        attempt = calls["n"]
+        if attempt == 1:
+            gate1.wait(timeout=5)
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.1", 0))]
+        if attempt == 2:
+            gate1.set()
+            time.sleep(0.03)
+            raise OSError("attempt 2 still unresolved")
+        raise OSError("attempt 3 still unresolved")
+
+    monkeypatch.setattr(daemon.socket, "getaddrinfo", fake_getaddrinfo)
+    hijack = daemon.Hijack({"login.example.invalid": "192.0.2.1"})
+    assert hijack._resolves(timeout=0.12) is False

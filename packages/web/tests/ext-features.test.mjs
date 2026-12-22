@@ -38,11 +38,15 @@ test('Stage-1 and Stage-2 writes are FIFO for the same key, but other keys proce
   const earlier = cache.putPage('page-1', envelope(source));
   const later = cache.putPage('page-1', envelope(source, translated));
   await cache.putPage('page-2', envelope(source, translated));
-  assert.equal(queue.pendingCount('page-1'), 2);
+  let drained = false;
+  const drain = queue.drain('page-1').then(() => { drained = true; });
+  await turn();
+  assert.equal(drained, false);
   assert.deepEqual(calls.map((body) => [body.put[0].k, writtenText(body)]), [['page-1', ''], ['page-2', translated]]);
   slow.resolve();
   assert.equal((await earlier).ok, true);
   assert.equal((await later).ok, true);
+  await drain;
   assert.equal(writtenText(calls[2]), translated);
 });
 

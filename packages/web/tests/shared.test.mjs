@@ -2,8 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { classifyApiResult, createApiClient, KeyedWriteQueue } from '../shared/api.js';
-import { createChannelBridge, createWatchClient, WaiterRegistry } from '../shared/events.js';
-import { createSettingsController, validateField, validateForm } from '../shared/settings.js';
+import { createWatchClient, WaiterRegistry } from '../shared/events.js';
+import { validateField } from '../shared/settings.js';
 import { createPreparedTransaction, createStripMenuController } from '../shared/ui.js';
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
@@ -41,8 +41,6 @@ test('queue serializes staged writes, overlaps keys, and drains newly enqueued w
     queue.enqueue('page-c', () => late.promise);
   });
   const other = queue.enqueue('page-b', () => events.push('page b finish'));
-  assert.equal(queue.pendingCount('page-a'), 2);
-  assert.equal(queue.pendingCount(), 3);
   let drained = false;
   const drain = queue.drain().then(() => { drained = true; });
   await queue.drain('page-b');
@@ -53,14 +51,12 @@ test('queue serializes staged writes, overlaps keys, and drains newly enqueued w
   await one;
   await tick();
   assert.deepEqual(events.slice(-2), ['stage 1 finish', 'stage 2 start']);
-  assert.equal(queue.pendingCount(), 1);
   stage2.resolve();
   await two;
   await tick();
   assert.equal(drained, false);
   late.resolve();
   await drain;
-  assert.equal(queue.pendingCount(), 0);
 });
 
 test('a rejected write propagates to its caller and does not poison its lane', async () => {
@@ -71,7 +67,6 @@ test('a rejected write propagates to its caller and does not poison its lane', a
   await assert.rejects(rejected, (error) => error === failure);
   assert.equal(await next, 'written');
   await queue.drain('page');
-  assert.equal(queue.pendingCount('page'), 0);
 });
 
 test('API classifies status and body and notifies auth only once per client', async () => {
@@ -233,6 +228,24 @@ test('watch keeps a native source through transient errors and resumes explicitl
   assert.equal(sources[1].source.closes, 1);
 });
 
+test('watch admits named frames once, preserving explicit payload type and a custom resume cursor', () => {
+  const frames = [], calls = [];
+  const watch = createWatchClient({ url: '/watch?after=legacy&cursor=2', initialCursor: 3,
+    cursorParam: 'cursor', eventNames: ['message', 'delta', 'delta'], onEvent: (data) => frames.push(data),
+    eventSourceFactory: (url) => { const source = new FakeSource(); calls.push({ url, source }); return source; },
+  });
+  assert.equal(calls[0].url, '/watch?after=legacy&cursor=3');
+  calls[0].source.emit('delta', '{"text":"first"}', '4');
+  calls[0].source.emit('delta', '{"type":"override"}', '5');
+  calls[0].source.emit('unlisted', '{}', '100');
+  assert.deepEqual(frames, [{ type: 'delta', text: 'first' }, { type: 'override' }]);
+  watch.reconnectWithCursor();
+  assert.equal(calls[1].url, '/watch?after=legacy&cursor=5');
+  calls[0].source.emit('delta', '{"text":"retired"}', '6');
+  assert.equal(frames.length, 2);
+  watch.close();
+});
+
 test('watch forwards every authoritative resync, handles restart, and reports malformed input', () => {
   const source = new FakeSource();
   const resyncs = [];
@@ -257,233 +270,24 @@ test('watch forwards every authoritative resync, handles restart, and reports ma
   watch.close();
 });
 
-function fakeChannels() {
-  const peers = new Set();
-  const sent = [];
-  const origin = 'https://example.test';
-  function channelFactory() {
-    const peer = new EventTarget();
-    peer.close = () => peers.delete(peer);
-    peer.postMessage = (data) => {
-      sent.push(structuredClone(data));
-      for (const other of peers) {
-        if (other !== peer) other.dispatchEvent(new MessageEvent('message', { data: structuredClone(data), origin }));
-      }
-    };
-    peers.add(peer);
-    return peer;
-  }
-  function inject(data, fromOrigin = origin) {
-    for (const peer of peers) peer.dispatchEvent(new MessageEvent('message', { data, origin: fromOrigin }));
-  }
-  return { channelFactory, inject, origin, sent };
-}
-
-test('channel handshake isolates peers, types, correlation, expiry and origin', async () => {
-  const { channelFactory, inject, origin, sent } = fakeChannels();
-  const options = { channelName: 'previews', channelFactory, originCheck: (value) => value === origin };
-  const a = createChannelBridge(options);
-  const b = createChannelBridge(options);
-  const c = createChannelBridge(options);
-  let reply;
-  try {
-    c.onRequest('prepare', () => assert.fail('Request reached the wrong address'));
-    b.onRequest('prepare', (message, send) => {
-      reply = send;
-      assert.deepEqual(message.payload, { id: 'doc' });
-    });
-    let settled = false;
-    const pending = a.request(b.address, 'prepare', { id: 'doc' }).then((value) => { settled = true; return value; });
-    const { version, id, expiresAt } = sent[0];
-    const response = { version, id, expiresAt, kind: 'response', from: b.address, to: a.address, type: 'prepare', payload: 'forged' };
-    inject({ ...response, from: c.address });
-    inject({ ...response, to: c.address });
-    inject({ ...response, type: 'other' });
-    inject({ ...response, id: `${id}-other` });
-    inject({ ...response, expiresAt: Date.now() - 1 });
-    inject({ ...response, version: 99 });
-    inject(response, 'https://foreign.test');
-    await tick();
-    assert.equal(settled, false);
-    assert.equal(reply('ready'), true);
-    assert.equal(reply('duplicate'), false);
-    assert.deepEqual(await pending, { ...response, payload: 'ready' });
-  } finally {
-    for (const peer of [a, b, c]) peer.close();
-  }
-});
-
-test('channel clears timed-out and closed waits and ignores expired requests', async () => {
-  const { channelFactory, inject, origin } = fakeChannels();
-  // The timeout must comfortably exceed fake-channel delivery under a loaded parallel test run.
-  const options = { channelName: 'previews', channelFactory, originCheck: (value) => value === origin, timeoutMs: 200 };
-  const a = createChannelBridge(options);
-  const b = createChannelBridge(options);
-  try {
-    let reply;
-    let deadline;
-    const unsubscribe = b.onRequest('late', (request, send) => { deadline = request.expiresAt; reply = send; });
-    assert.equal(await a.request(b.address, 'late'), null);
-    if (Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, deadline - Date.now() + 1));
-    assert.equal(reply('too late'), false);
-    assert.equal(unsubscribe(), true);
-    b.onRequest('late', () => assert.fail('Expired request dispatched'));
-    inject({ version: 1, kind: 'request', to: b.address, from: a.address, type: 'late', id: 'old', expiresAt: Date.now() - 1 });
-    const pending = a.request(b.address, 'unhandled');
-    a.close();
-    assert.equal(await pending, null);
-  } finally {
-    a.close();
-    b.close();
-  }
-});
-
-const schema = {
-  name: { type: 'string', trim: true, minLength: 2, maxLength: 12 },
-  workers: { type: 'integer', min: 1, max: 8 },
-  ratio: { type: 'number', min: 0, max: 1 },
-  enabled: { type: 'boolean' },
-  mode: { type: 'enum', values: ['local', 'remote'], default: 'local' },
-  extra: { type: 'json' },
-  optional: { type: 'string', required: false },
-};
-const rawSettings = Object.freeze({ name: '  sample ', workers: '2', ratio: '0.5', enabled: 'false', extra: '{"limit":3}' });
-const normalizedSettings = { name: 'sample', workers: 2, ratio: 0.5, enabled: false, mode: 'local', extra: { limit: 3 } };
-
-test('schema normalization handles all types, constraints, defaults and undeclared fields', () => {
-  assert.deepEqual(validateForm(schema, { ...rawSettings, expected_rev: 999 }), { valid: true, normalized: normalizedSettings, errors: {} });
-  const bad = validateForm(schema, { name: 'X', workers: '2.5', ratio: 'Infinity', enabled: 'yes', mode: 'other', extra: '{' });
-  assert.equal(bad.valid, false);
-  assert.deepEqual(Object.keys(bad.errors), ['name', 'workers', 'ratio', 'enabled', 'mode', 'extra']);
-  assert.deepEqual(bad.normalized, {});
-  assert.equal(validateField(schema.workers, '9').valid, false);
-  assert.equal(validateField(schema.ratio, false).valid, false);
-  assert.equal(validateField(schema.enabled, false).normalized, false);
-  assert.equal(validateField({ type: 'other', required: false }, undefined).valid, false);
-});
-
-test('settings validates before POST and only a confirmed response advances the base', async () => {
+test('strip menu refuses empty open, isolates snapshots, and exposes both status flags and accessibility text', () => {
   const states = [];
-  const posts = [];
-  const successes = [];
-  const controller = createSettingsController({
-    endpoint: '/api/settings', schema, initialRev: 7,
-    api: { postJson: async (path, body) => { posts.push([path, body]); return classifyApiResult({ status: 200 }, { rev: 8 }); } },
-    buildPayload: (values) => ({ values, expected_rev: 999 }),
-    onStateChange: (state) => states.push(state), onSuccess: (result) => successes.push(result.data.rev),
-  });
-  assert.deepEqual(controller.state, { saving: false, dirty: false, rev: 7, error: null, status: 'idle' });
-  assert.equal((await controller.save({})).kind, 'validation');
-  assert.equal(posts.length, 0);
-  assert.equal(controller.state.dirty, true);
-  assert.equal((await controller.save(rawSettings)).kind, 'ok');
-  assert.deepEqual(posts, [['/api/settings', { values: normalizedSettings, expected_rev: 7 }]]);
-  assert.deepEqual(controller.state, { saving: false, dirty: false, rev: 8, error: null, status: 'ok' });
-  assert.equal(states[1].saving, true);
-  assert.equal(states.at(-1).saving, false);
-  assert.deepEqual(successes, [8]);
-});
-
-test('settings conflicts, auth, network/throw, and missing revision preserve the draft and release saving', async () => {
-  const values = { ...rawSettings };
-  for (const [status, kind, data] of [[409, 'conflict', { rev: 12 }], [401, 'auth', null],
-    [0, 'network', null], [422, 'validation', null], [200, 'http', {}]]) {
-    const states = [];
-    const controller = createSettingsController({
-      endpoint: '/api/settings', schema, initialRev: 7,
-      api: { postJson: async () => {
-        if (!status) throw new Error('Transport rejected');
-        return classifyApiResult({ status }, data);
-      } },
-      onStateChange: (state) => states.push(state), onSuccess: () => assert.fail('Save was not confirmed'),
-    });
-    assert.equal((await controller.save(values)).kind, kind);
-    assert.equal(states[0].saving, true);
-    assert.equal(controller.state.saving, false);
-    assert.equal(states.at(-1).saving, false);
-    assert.equal(controller.state.rev, 7);
-    assert.equal(controller.state.dirty, true);
-    assert.equal(controller.state.status, kind);
-    assert.ok(controller.state.error);
-    assert.deepEqual(values, rawSettings);
-  }
-});
-
-test('settings rejects overlapping saves and leaves newer edits dirty after success', async () => {
-  const response = Promise.withResolvers();
-  const controller = createSettingsController({ endpoint: '/api/settings', schema, initialRev: 7,
-    api: { postJson: () => response.promise } });
-  const save = controller.save(rawSettings);
-  assert.equal((await controller.save(rawSettings)).kind, 'busy');
-  controller.markDirty();
-  response.resolve(classifyApiResult({ status: 200 }, { rev: 8 }));
-  await save;
-  assert.equal(controller.state.rev, 8);
-  assert.equal(controller.state.dirty, true);
-  assert.equal(controller.state.saving, false);
-});
-
-test('settings restores saving when injected build or success callbacks throw', async () => {
-  const failure = new Error('Adapter failure');
-  const fail = () => { throw failure; };
-  for (const callback of ['buildPayload', 'onSuccess']) {
-    const controller = createSettingsController({ endpoint: '/api/settings', schema,
-      api: { postJson: async () => classifyApiResult({ status: 200 }, { rev: 8 }) }, [callback]: fail });
-    await assert.rejects(controller.save(rawSettings), (error) => error === failure);
-    assert.equal(controller.state.saving, false);
-    assert.equal(controller.state.dirty, callback === 'buildPayload');
-    assert.equal(controller.state.rev, callback === 'buildPayload' ? null : 8);
-  }
-});
-
-test('strip menu refuses empty open, wraps focus, and exposes both status flags and accessibility text', () => {
-  const effects = [];
-  const menu = createStripMenuController({
-    onOpenEffect: (state) => effects.push(['open', state.focusedIndex]),
-    onCloseEffect: (state) => effects.push(['close', state.focusedIndex]),
-    onSelect: (item) => effects.push(['select', item.id]),
-  });
+  const menu = createStripMenuController({ onStateChange: (state) => states.push(state) });
   assert.equal(menu.openMenu(), false);
-  assert.equal(menu.selectFocused(), null);
-  assert.equal(menu.moveFocus(1), -1);
-  menu.setItems([{ id: 'a', active: true, alert: true }, { id: 'b' }, { id: 'c' }]);
-  assert.deepEqual(menu.state.statusMap.get('a'), { active: true, alert: true });
+  menu.setItems([{ id: 0, alert: true }, { id: 1, active: true }], { activeId: 0 });
+  assert.deepEqual(menu.state.items.map(({ active }) => active), [true, false]);
   assert.deepEqual(menu.getTriggerState(), {
     active: true, alert: true, activeAndAlert: true, ariaExpanded: 'false', badgeLabel: 'Active; needs attention',
   });
   assert.equal(menu.toggleMenu(), true);
   assert.equal(menu.getTriggerState().ariaExpanded, 'true');
   assert.equal(menu.openMenu(), false);
-  assert.equal(menu.moveFocus(-1), 2);
-  assert.equal(menu.moveFocus(4), 0);
-  assert.equal(menu.moveFocus(1), 1);
-  assert.equal(menu.selectFocused().id, 'b');
-  assert.equal(menu.state.open, false);
-  assert.equal(menu.state.focusedIndex, -1);
-  assert.equal(menu.state.activeId, 'a');
-  assert.equal(menu.closeMenu(), false);
-  assert.deepEqual(effects, [['open', 0], ['close', -1], ['select', 'b']]);
-});
-
-test('strip updates preserve focused identity, isolate snapshots and close on removal', () => {
-  const closes = [];
-  const menu = createStripMenuController({ onCloseEffect: (state) => closes.push(state) });
-  menu.setItems([{ id: 0 }, { id: 1, alert: true }], { activeId: 0 });
-  assert.equal(menu.getTriggerState().activeAndAlert, true);
-  menu.openMenu();
-  menu.moveFocus(1);
-  menu.setItems([{ id: 1 }, { id: 0 }], { activeId: 0 });
-  assert.equal(menu.state.focusedIndex, 0);
-  const detached = menu.state;
-  detached.items.pop();
-  detached.statusMap.clear();
+  menu.state.items.pop();
   assert.equal(menu.state.items.length, 2);
-  assert.equal(menu.state.statusMap.size, 2);
   assert.throws(() => menu.setItems([{ id: 0 }, { id: 0 }]), TypeError);
   assert.equal(menu.state.open, true);
   menu.setItems([]);
-  assert.equal(closes.length, 1);
-  assert.equal(closes[0].focusedIndex, -1);
+  assert.deepEqual(states.map(({ open }) => open), [false, true, false]);
   assert.equal(menu.state.activeId, null);
   assert.equal(menu.getTriggerState().badgeLabel, '');
 });
@@ -635,15 +439,12 @@ test('API classifies mid-body stream errors as network, validates headers consis
   assert.equal(auth.length, 0);
 });
 
-test('KeyedWriteQueue distinguishes explicit undefined key from omitted-arg drain and pendingCount', async () => {
+test('KeyedWriteQueue distinguishes explicit undefined key from omitted-arg drain', async () => {
   const queue = new KeyedWriteQueue();
   const undefGate = Promise.withResolvers();
   const otherGate = Promise.withResolvers();
   const u = queue.enqueue(undefined, () => undefGate.promise);
   const o = queue.enqueue('other', () => otherGate.promise);
-  assert.equal(queue.pendingCount(undefined), 1);
-  assert.equal(queue.pendingCount('other'), 1);
-  assert.equal(queue.pendingCount(), 2);
 
   let undefDrained = false;
   let allDrained = false;
@@ -655,14 +456,11 @@ test('KeyedWriteQueue distinguishes explicit undefined key from omitted-arg drai
   await tick();
   assert.equal(undefDrained, true);
   assert.equal(allDrained, false);
-  assert.equal(queue.pendingCount(undefined), 0);
-  assert.equal(queue.pendingCount(), 1);
 
   otherGate.resolve('o');
   await pAll;
   await o;
   assert.equal(allDrained, true);
-  assert.equal(queue.pendingCount(), 0);
 });
 
 test('watch readyState CLOSED stops source once and reconnectWithCursor(null) strips existing after param', () => {
@@ -725,125 +523,6 @@ test('watch readyState CLOSED stops source once and reconnectWithCursor(null) st
   watch.close();
 });
 
-test('channel bridge fails closed by default, validates originCheck, handles throws, and latches re-entrant reply', async () => {
-  const { channelFactory, inject, origin } = fakeChannels();
-  assert.throws(() => createChannelBridge({ channelName: 'bad', channelFactory, originCheck: 'not-a-fn' }), TypeError);
-
-  // Without globalThis.location.origin (Node), omitted originCheck fails closed.
-  const noOriginA = createChannelBridge({ channelName: 'closed', channelFactory, timeoutMs: 15 });
-  const noOriginB = createChannelBridge({ channelName: 'closed', channelFactory, timeoutMs: 15 });
-  let dispatched = 0;
-  noOriginB.onRequest('ping', () => { dispatched++; });
-  try {
-    assert.equal(await noOriginA.request(noOriginB.address, 'ping'), null);
-    inject({ version: 1, kind: 'request', from: noOriginA.address, to: noOriginB.address, type: 'ping', id: 'n1', expiresAt: Date.now() + 5000 }, 'null');
-    inject({ version: 1, kind: 'request', from: noOriginA.address, to: noOriginB.address, type: 'ping', id: 'n2', expiresAt: Date.now() + 5000 }, origin);
-    assert.equal(dispatched, 0);
-  } finally {
-    noOriginA.close();
-    noOriginB.close();
-  }
-
-  // With browser location.origin present, omitted originCheck accepts same origin only and rejects 'null' & foreign.
-  const prevLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
-  Object.defineProperty(globalThis, 'location', { value: { origin }, configurable: true, writable: true });
-  const domA = createChannelBridge({ channelName: 'dom', channelFactory, timeoutMs: 50 });
-  const domB = createChannelBridge({ channelName: 'dom', channelFactory, timeoutMs: 50 });
-  const seen = [];
-  domB.onRequest('echo', (msg, reply) => { seen.push(msg.payload); reply(msg.payload); });
-  try {
-    inject({ version: 1, kind: 'request', from: domA.address, to: domB.address, type: 'echo', id: 'x1', expiresAt: Date.now() + 5000, payload: 'null-origin' }, 'null');
-    inject({ version: 1, kind: 'request', from: domA.address, to: domB.address, type: 'echo', id: 'x2', expiresAt: Date.now() + 5000, payload: 'foreign' }, 'https://evil.test');
-    assert.deepEqual(seen, []);
-    const res = await domA.request(domB.address, 'echo', 'same');
-    assert.equal(res.payload, 'same');
-    assert.deepEqual(seen, ['same']);
-  } finally {
-    domA.close();
-    domB.close();
-    if (prevLocation) Object.defineProperty(globalThis, 'location', prevLocation);
-    else delete globalThis.location;
-  }
-
-  // Throwing originCheck fails closed.
-  const throwA = createChannelBridge({ channelName: 'throw', channelFactory, originCheck: () => { throw new Error('boom'); }, timeoutMs: 15 });
-  const throwB = createChannelBridge({ channelName: 'throw', channelFactory, originCheck: () => { throw new Error('boom'); }, timeoutMs: 15 });
-  let throwHits = 0;
-  throwB.onRequest('ping', () => { throwHits++; });
-  try {
-    assert.equal(await throwA.request(throwB.address, 'ping'), null);
-    assert.equal(throwHits, 0);
-  } finally {
-    throwA.close();
-    throwB.close();
-  }
-
-  // Synchronous postMessage throw cleans up waiter timer immediately.
-  let postThrowCount = 0;
-  let clearedTimers = 0;
-  const origClearTimeout = globalThis.clearTimeout;
-  globalThis.clearTimeout = (handle) => {
-    clearedTimers++;
-    return origClearTimeout(handle);
-  };
-  const failFactory = () => {
-    const target = new EventTarget();
-    target.close = () => {};
-    target.postMessage = () => {
-      postThrowCount++;
-      throw new Error('postMessage failed');
-    };
-    return target;
-  };
-  const failBridge = createChannelBridge({ channelName: 'fail', channelFactory: failFactory, originCheck: () => true, timeoutMs: 60000 });
-  try {
-    await assert.rejects(failBridge.request('peer-1', 'op', {}), /postMessage failed/);
-    assert.equal(postThrowCount, 1);
-    assert.equal(clearedTimers, 1);
-  } finally {
-    globalThis.clearTimeout = origClearTimeout;
-    failBridge.close();
-  }
-
-  // Re-entrant reply() inside postMessage dispatch transmits at most once.
-  let replyCount = 0;
-  const peers = new Set();
-  const reentrantFactory = () => {
-    const peer = new EventTarget();
-    peer.close = () => peers.delete(peer);
-    peer.postMessage = (data) => {
-      if (data.kind === 'response') replyCount++;
-      for (const other of peers) {
-        if (other !== peer) other.dispatchEvent(new MessageEvent('message', { data: structuredClone(data), origin }));
-      }
-    };
-    peers.add(peer);
-    return peer;
-  };
-  const rA = createChannelBridge({ channelName: 'reent', channelFactory: reentrantFactory, originCheck: (v) => v === origin, timeoutMs: 100 });
-  const rB = createChannelBridge({ channelName: 'reent', channelFactory: reentrantFactory, originCheck: (v) => v === origin, timeoutMs: 100 });
-  let savedReply;
-  rB.onRequest('once', (_, reply) => {
-    savedReply = reply;
-    const first = reply('first');
-    assert.equal(first, true);
-  });
-  let reentrantReturn;
-  try {
-    const [peerA] = [...peers];
-    peerA.addEventListener('message', () => {
-      if (savedReply) reentrantReturn = savedReply('second');
-    });
-    const res = await rA.request(rB.address, 'once', {});
-    assert.equal(res.payload, 'first');
-    assert.equal(reentrantReturn, false);
-    assert.equal(replyCount, 1);
-  } finally {
-    rA.close();
-    rB.close();
-  }
-});
-
 test('validateField handles null bounds, untrimmed whitespace strings, and rejects non-decimal numeric literals', () => {
   assert.deepEqual(validateField({ type: 'string', minLength: null, maxLength: null }, 'hello'), { valid: true, normalized: 'hello', errors: [] });
   assert.deepEqual(validateField({ type: 'integer', min: null, max: null }, '42'), { valid: true, normalized: 42, errors: [] });
@@ -858,112 +537,6 @@ test('validateField handles null bounds, untrimmed whitespace strings, and rejec
     assert.equal(validateField({ type: 'number' }, bad).valid, false, `number should reject ${bad}`);
   }
   assert.equal(validateField({ type: 'number' }, '1e3').normalized, 1000);
-});
-
-test('settings clears saving before onSuccess, validates buildPayload object, and supports sync() after 409 conflict', async () => {
-  let forceConflict = true;
-  let seenSavingInSuccess;
-  let nestedResult;
-  const controller = createSettingsController({
-    endpoint: '/api/settings',
-    schema,
-    initialRev: 7,
-    api: {
-      postJson: async (_, payload) => {
-        if (forceConflict) return classifyApiResult({ status: 409 }, { rev: 12 });
-        return classifyApiResult({ status: 200 }, { rev: payload.expected_rev + 1 });
-      },
-    },
-    onSuccess: async (_res, state) => {
-      seenSavingInSuccess = state.saving;
-      if (state.rev === 13) {
-        nestedResult = await controller.save(rawSettings);
-      }
-    },
-  });
-
-  const conflict = await controller.save(rawSettings);
-  assert.equal(conflict.kind, 'conflict');
-  assert.equal(controller.state.rev, 7);
-  assert.equal(controller.state.dirty, true);
-
-  controller.sync({ rev: 12 });
-  assert.deepEqual(controller.state, { saving: false, dirty: false, rev: 12, error: null, status: 'idle' });
-  forceConflict = false;
-  const ok = await controller.save(rawSettings);
-  assert.equal(ok.kind, 'ok');
-  assert.equal(seenSavingInSuccess, false);
-  assert.equal(nestedResult.kind, 'ok');
-  assert.equal(controller.state.rev, 14);
-  assert.equal(controller.state.saving, false);
-
-  // buildPayload returning non-plain objects fails cleanly without leaving saving stuck.
-  for (const badPayload of [null, 'str', 123, [1, 2]]) {
-    const badCtrl = createSettingsController({
-      endpoint: '/api/settings',
-      schema,
-      initialRev: 1,
-      api: { postJson: async () => classifyApiResult({ status: 200 }, { rev: 2 }) },
-      buildPayload: () => badPayload,
-    });
-    await assert.rejects(badCtrl.save(rawSettings), TypeError);
-    assert.equal(badCtrl.state.saving, false);
-    assert.equal(badCtrl.state.status, 'validation');
-  }
-
-  // Exact empty-string rev is accepted by sync() for missing_optional CAS policies, while whitespace is rejected
-  // and POST save responses still require a non-empty revision.
-  const optPosts = [];
-  const optCtrl = createSettingsController({
-    endpoint: '/api/admin/policy/compaction',
-    schema,
-    api: {
-      postJson: async (path, payload) => {
-        optPosts.push([path, payload]);
-        return classifyApiResult({ status: 200 }, { rev: 'sha256:first-commit' });
-      },
-    },
-  });
-  optCtrl.sync({ rev: '' });
-  assert.equal(optCtrl.state.rev, '');
-  assert.throws(() => optCtrl.sync({ rev: '   ' }), TypeError);
-  const firstSave = await optCtrl.save(rawSettings);
-  assert.equal(firstSave.ok, true);
-  assert.equal(optPosts[0][1].expected_rev, '');
-  assert.equal(optCtrl.state.rev, 'sha256:first-commit');
-
-  const badSaveRespCtrl = createSettingsController({
-    endpoint: '/api/admin/policy/compaction',
-    schema,
-    initialRev: '',
-    api: {
-      postJson: async () => classifyApiResult({ status: 200 }, { rev: '' }),
-    },
-  });
-  const emptyRevSave = await badSaveRespCtrl.save(rawSettings);
-  assert.equal(emptyRevSave.ok, false);
-  assert.equal(emptyRevSave.kind, 'http');
-});
-
-test('strip menu skips stale onOpenEffect on re-entrant closeMenu and keeps item.active consistent with statusMap', () => {
-  const effects = [];
-  let menu;
-  menu = createStripMenuController({
-    onStateChange: (state) => {
-      if (state.open) menu.closeMenu();
-    },
-    onOpenEffect: () => effects.push('open'),
-    onCloseEffect: () => effects.push('close'),
-  });
-  menu.setItems([{ id: 'a', active: true }, { id: 'b', active: false }], { activeId: 'b' });
-  assert.equal(menu.state.items[0].active, false);
-  assert.equal(menu.state.items[1].active, true);
-  assert.equal(menu.state.statusMap.get('a').active, false);
-  assert.equal(menu.state.statusMap.get('b').active, true);
-
-  menu.openMenu();
-  assert.equal(menu.state.open, false);
-  assert.deepEqual(effects, ['close']);
 });
 
 test('transaction guards pre-abort, re-entrant abort cancel, sync-only commit, and never swallows commit throws', async () => {

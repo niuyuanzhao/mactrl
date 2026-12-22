@@ -299,116 +299,79 @@ class DocumentsBundle:
                     raise _ApiError(400, {"error": "bad_request"})
                 return data
 
-            async def _guarded(self, coro: Any) -> None:
+        async def _guarded(fn: Callable[..., Any], h: _Handler) -> None:
+            try:
+                await fn(h)
+            except _ApiError as exc:
+                h._finish_json(*exc.args)
+            except LiveOpError as exc:
+                payload = {"error": exc.code}
+                if exc.detail:
+                    payload["detail"] = exc.detail
+                h._finish_json(exc.status_code, payload)
+
+        async def _get_cache(h: _Handler) -> None:
+            raw, src = h.get_query_argument("keys", None), h.get_query_argument("src", None)
+            if raw is None:
+                single = h.get_query_argument("key", None)
+                keys = [single] if single is not None else None
+            else:
                 try:
-                    await coro
-                except _ApiError as exc:
-                    self._finish_json(exc.args[0], exc.args[1])
-                except LiveOpError as exc:
-                    payload: dict[str, Any] = {"error": exc.code}
-                    if exc.detail:
-                        payload["detail"] = exc.detail
-                    self._finish_json(exc.status_code, payload)
-
-        class _CacheHandler(_Handler):
-            async def get(self) -> None:
-                await self._guarded(self._get())
-
-            async def _get(self) -> None:
-                raw = self.get_query_argument("keys", None)
-                src = self.get_query_argument("src", None)
-                if raw is None:
-                    single = self.get_query_argument("key", None)
-                    keys = [single] if single is not None else None
-                else:
-                    try:
-                        keys = json.loads(raw)
-                    except ValueError:
-                        keys = None
-                if not isinstance(keys, list) or len(keys) > MAX_GET_KEYS or not src:
-                    raise _ApiError(400, {"error": "bad_request", "detail": "need keys and src"})
-                await self._hits(src, keys, fallback_any_scope=False)
-
-            async def _hits(self, src: str, keys: list[Any], *, fallback_any_scope: bool) -> None:
-                try:
-                    hits = await self._run(lambda: cache.get_many(src, keys, fallback_any_scope=fallback_any_scope))
+                    keys = json.loads(raw)
                 except ValueError:
-                    raise _ApiError(400, {"error": "bad_request", "detail": "src"}) from None
-                self.finish({"hits": hits})
+                    keys = None
+            if not isinstance(keys, list) or len(keys) > MAX_GET_KEYS or not src:
+                raise _ApiError(400, {"error": "bad_request", "detail": "need keys and src"})
+            await _cache_hits(h, src, keys, fallback_any_scope=False)
 
-            async def post(self) -> None:
-                await self._guarded(self._post())
+        async def _cache_hits(h: _Handler, src: str, keys: list[Any], *, fallback_any_scope: bool) -> None:
+            try:
+                hits = await h._run(lambda: cache.get_many(src, keys, fallback_any_scope=fallback_any_scope))
+            except ValueError:
+                raise _ApiError(400, {"error": "bad_request", "detail": "src"}) from None
+            h.finish({"hits": hits})
 
-            async def _post(self) -> None:
-                payload = self._payload()
-                if isinstance(payload.get("get"), list):
-                    raw_src = payload.get("src")
-                    if raw_src is not None and not isinstance(raw_src, str):
-                        raise _ApiError(400, {"error": "bad_request", "detail": "src"})
-                    src = raw_src or ""
-                    keys = [k for k in payload["get"][:MAX_GET_KEYS] if isinstance(k, str)]
-                    await self._hits(src, keys, fallback_any_scope=(src == ""))
-                    return
-                if "put" in payload:
-                    await self._put(payload)
-                    return
-                if "reconcile" in payload or payload.get("action") == "reconcile":
-                    await self._reconcile(payload)
-                    return
-                if "purge" in payload or payload.get("action") == "purge":
-                    await self._purge(payload)
-                    return
-                if payload.get("action") == "put":
-                    await self._put_single(payload)
-                    return
-                raise _ApiError(400, {"error": "bad_request", "detail": "need get|put"})
-
-            async def _put(self, payload: dict[str, Any]) -> None:
+        async def _post_cache(h: _Handler) -> None:
+            payload = h._payload()
+            if isinstance(payload.get("get"), list):
+                raw_src = payload.get("src")
+                if raw_src is not None and not isinstance(raw_src, str):
+                    raise _ApiError(400, {"error": "bad_request", "detail": "src"})
+                src = raw_src or ""
+                keys = [k for k in payload["get"][:MAX_GET_KEYS] if isinstance(k, str)]
+                await _cache_hits(h, src, keys, fallback_any_scope=(src == ""))
+            elif "put" in payload:
                 items = payload.get("put")
                 if not isinstance(items, list) or not items:
                     raise _ApiError(400, {"error": "bad_request"})
-                rows = []
-                for item in items[:MAX_PUT_ITEMS]:
-                    if not isinstance(item, dict):
-                        continue
-                    value = item.get("v")
-                    if isinstance(value, dict):
-                        value = json.dumps(value, separators=(",", ":"))
-                    raw_src = item.get("src")
-                    src = raw_src if isinstance(raw_src, str) else ""
-                    rows.append((src, item.get("k"), value))
-                _, written = await self._run(lambda: cache.put_many(rows, allow_empty_scope=True))
-                self.finish({"ok": True, "n": written, "stored": written})
-
-            async def _put_single(self, payload: dict[str, Any]) -> None:
-                if set(payload) - {"action", "key", "envelope", "src"}:
-                    raise _ApiError(400, {"error": "bad_request"})
-                envelope = payload.get("envelope")
-                if isinstance(envelope, dict):
-                    envelope = json.dumps(envelope, separators=(",", ":"))
-                _, written = await self._run(cache.put_many, [(payload.get("src") or "", payload.get("key"), envelope)])
-                self.finish({"stored": bool(written)})
-
-            async def _reconcile(self, payload: dict[str, Any]) -> None:
+                rows = [
+                    (
+                        item["src"] if isinstance(item.get("src"), str) else "",
+                        item.get("k"),
+                        json.dumps(item["v"], separators=(",", ":")) if isinstance(item.get("v"), dict) else item.get("v"),
+                    )
+                    for item in items[:MAX_PUT_ITEMS] if isinstance(item, dict)
+                ]
+                _, written = await h._run(lambda: cache.put_many(rows, allow_empty_scope=True))
+                h.finish({"ok": True, "n": written, "stored": written})
+            elif "reconcile" in payload or payload.get("action") == "reconcile":
                 body = payload.get("reconcile") if "reconcile" in payload else payload
                 if not isinstance(body, dict):
                     raise _ApiError(400, {"error": "bad_request"})
                 src, keys = body.get("src"), body.get("keys")
-                generation = body.get("source_gen", body.get("expected_generation"))
-                if not isinstance(src, str) or not src or not isinstance(keys, list) or len(keys) > MAX_PURGE_KEYS:
-                    raise _ApiError(400, {"error": "bad_request"})
-                if generation is not None and (type(generation) is not int or generation < 0):
+                gen = body.get("source_gen", body.get("expected_generation"))
+                if (not isinstance(src, str) or not src or not isinstance(keys, list) or len(keys) > MAX_PURGE_KEYS
+                        or (gen is not None and (type(gen) is not int or gen < 0))):
                     raise _ApiError(400, {"error": "bad_request"})
                 if not [k for k in keys if isinstance(k, str) and k]:
-                    self.finish({"ok": False, "skipped": "empty"})
+                    h.finish({"ok": False, "skipped": "empty"})
                     return
                 try:
-                    deleted = await self._run(lambda: cache.reconcile(src, keys, expected_generation=generation))
+                    deleted = await h._run(lambda: cache.reconcile(src, keys, expected_generation=gen))
                 except ValueError:
                     raise _ApiError(400, {"error": "bad_request", "detail": "src"}) from None
-                self.finish({"ok": True, "dropped": deleted, "deleted": deleted})
-
-            async def _purge(self, payload: dict[str, Any]) -> None:
+                h.finish({"ok": True, "dropped": deleted, "deleted": deleted})
+            elif "purge" in payload or payload.get("action") == "purge":
                 body = payload.get("purge") if "purge" in payload else payload
                 if not isinstance(body, dict):
                     raise _ApiError(400, {"error": "bad_request"})
@@ -416,224 +379,206 @@ class DocumentsBundle:
                 if not isinstance(src, str) or not src or not isinstance(keys, list) or len(keys) > MAX_PURGE_KEYS:
                     raise _ApiError(400, {"error": "bad_request"})
                 try:
-                    deleted = await self._run(lambda: cache.purge(src, keys))
+                    deleted = await h._run(lambda: cache.purge(src, keys))
                 except ValueError:
                     raise _ApiError(400, {"error": "bad_request", "detail": "src"}) from None
-                self.finish({"ok": True, "dropped": deleted, "deleted": deleted})
+                h.finish({"ok": True, "dropped": deleted, "deleted": deleted})
+            elif payload.get("action") == "put":
+                if set(payload) - {"action", "key", "envelope", "src"}:
+                    raise _ApiError(400, {"error": "bad_request"})
+                env = payload.get("envelope")
+                if isinstance(env, dict):
+                    env = json.dumps(env, separators=(",", ":"))
+                _, written = await h._run(cache.put_many, [(payload.get("src") or "", payload.get("key"), env)])
+                h.finish({"stored": bool(written)})
+            else:
+                raise _ApiError(400, {"error": "bad_request", "detail": "need get|put"})
 
-        class _SourceGenHandler(_Handler):
-            async def get(self) -> None:
-                src = self.get_query_argument("src")
+        async def _get_source_gen(h: _Handler) -> None:
+            src = h.get_query_argument("src")
+            try:
+                generation = await h._run(cache.source_generation, src)
+            except ValueError:
+                raise web.HTTPError(400) from None
+            h.finish({"src": src, "generation": generation})
+
+        async def _post_translate(h: _Handler) -> None:
+            status, body = await bundle.translate_client.translate(h._payload())
+            h._finish_json(status, body)
+
+        async def _post_figbox(h: _Handler) -> None:
+            payload = h._payload()
+            try:
+                source = await run_heavy(preview.pdf_source, payload.get("path"))
+            except PreviewError as exc:
+                raise preview_error(exc) from None
+            root = source.figure_cache.root
+            try:
+                result = await run_heavy(extract_pdf_figboxes, root, source.source, runner=runner, deadline=35.0)
+            except (TimeoutError, OSError, RuntimeError, ValueError) as exc:
+                _LOG.warning("figbox failed: %s", exc)
+                result = {"ok": False, "why": "error", "boxes": []}
+            h.finish(result)
+
+        async def _post_figvec(h: _Handler) -> None:
+            payload = h._payload()
+            if isinstance(payload.get("reject"), str):
+                box = payload.get("box") if isinstance(payload.get("box"), dict) else {}
+                _LOG.info("figvec skip p%s box=%s %s", payload.get("page"), box, payload["reject"][:70])
+                h.set_status(204)
+                h.finish()
+                return
+            try:
+                source = await run_heavy(preview.pdf_source, payload.get("path"))
+            except PreviewError as exc:
+                raise preview_error(exc) from None
+            try:
+                page = int(payload.get("page"))
+                box = payload.get("box") or {}
+                left, top = float(box["left"]), float(box["top"])
+                width, height = float(box["width"]), float(box["height"])
+            except (TypeError, ValueError, KeyError):
+                raise _ApiError(400, {"error": "bad_request", "detail": "box"}) from None
+            if page < 1 or width <= 0 or height <= 0:
+                raise _ApiError(400, {"error": "bad_request", "detail": "range"})
+            async with sem("figvec"):
                 try:
-                    generation = await self._run(cache.source_generation, src)
+                    result, hit = await run_heavy(build_figvec, source.figure_cache, source.source, page, left,
+                                                  top, width, height, runner=runner, deadline=60.0)
+                except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
+                    _LOG.warning("figvec failed: %s", exc)
+                    result, hit = {"ok": False, "why": "error"}, False
+            h.set_header("X-Figvec-Cache", "hit" if hit else "miss")
+            if not result.get("ok"):
+                h.set_status(204)
+                h.set_header("X-Figvec-Why", str(result.get("why", "no")))
+                h.finish()
+                return
+            h.set_header("Content-Type", "image/svg+xml; charset=utf-8")
+            h.set_header("Content-Encoding", "gzip")
+            h.finish(result["gz"])
+
+        async def _get_pagesvg(h: _Handler) -> None:
+            rel = h.get_query_argument("path", "")
+            raw_abs = h.get_query_argument("abs", "")
+            want = h.get_query_argument("ver", "")
+            try:
+                if raw_abs:
+                    files = h.settings.get("workspace_files")
+                    resolve = getattr(files, "resolve_delivery_target", None)
+                    target = await h._run(resolve, "", raw_abs, h.request.headers.get("Sec-Fetch-Site")) \
+                        if callable(resolve) else None
+                    if target is None or target.suffix.lower() != ".pdf":
+                        raise _ApiError(400, {"error": "bad_request", "detail": "path"})
+                    await run_heavy(preview.ensure_local, target)
+                    if want and _version(target) != want:
+                        raise _ApiError(409, {"error": "changed"})
+                    source = PdfSource(FigureCache(target.parent, config.cache_dir, runner=runner), target.name, target)
+                else:
+                    source = await run_heavy(preview.pdf_source, rel, want)
+            except PreviewError as exc:
+                raise preview_error(exc) from None
+            try:
+                page = int(h.get_query_argument("page", ""))
+            except ValueError:
+                raise _ApiError(400, {"error": "bad_request", "detail": "page"}) from None
+            if page < 1:
+                raise _ApiError(400, {"error": "bad_request", "detail": "range"})
+            async with sem("pagesvg"):
+                try:
+                    gz, hit = await run_heavy(page_svg, source.figure_cache, source.source, page, runner=runner,
+                                              deadline=60.0)
+                except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
+                    _LOG.warning("page SVG failed: %s", exc)
+                    gz, hit = None, False
+            if want and await h._run(lambda: _version(source.original) != want):
+                raise _ApiError(409, {"error": "changed"})
+            if gz is None:
+                h.set_status(404)
+                h.finish()
+                return
+            h.set_header("Content-Type", "image/svg+xml; charset=utf-8")
+            h.set_header("Content-Encoding", "gzip")
+            h.set_header("Cache-Control", "private, max-age=600" if want else "no-store")
+            h.set_header("X-Pagesvg-Cache", "hit" if hit else "miss")
+            h.finish(gz)
+
+        async def _get_furniture(h: _Handler) -> None:
+            try:
+                source = await run_heavy(preview.pdf_source, h.get_query_argument("path", ""))
+            except PreviewError as exc:
+                raise preview_error(exc) from None
+            try:
+                pages = int(h.get_query_argument("pages", ""))
+            except ValueError:
+                raise _ApiError(400, {"error": "bad_request", "detail": "pages"}) from None
+            if pages < 1 or pages > MAX_PAGES:
+                raise _ApiError(400, {"error": "bad_request", "detail": "range"})
+            client = bundle.translate_client
+            try:
+                result, state = await analyze_furniture(
+                    source.figure_cache, source.source, pages,
+                    body_probe=client.probe_body_box, blob_probe=client.probe_blob,
+                    run_blocking=run_heavy, runner=runner,
+                )
+            except TimeoutError:
+                _LOG.warning("furniture analysis timed out for %s", source.source)
+                result, state = {"box": None, "why": "timeout", "asked": 0}, "miss"
+            _LOG.info("furniture box=%s why=%s asked=%s", result.get("box"), result.get("why"), result.get("asked"))
+            h.set_header("X-Furniture-Cache", state)
+            h.finish(result)
+
+        async def _post_furniture_405(h: _Handler) -> None:
+            h.set_status(405)
+            h.set_header("Allow", "GET")
+            h.finish({"error": "method_not_allowed"})
+
+        async def _post_texbuild(h: _Handler) -> None:
+            payload = h._payload()
+            resolved = await h._run(preview.resolve, payload.get("path"))
+            if resolved is None or resolved[0].suffix.lower() != ".tex":
+                raise _ApiError(400, {"error": "bad_request", "detail": "path"})
+            calls = payload.get("calls")
+            calls = [c for c in calls if isinstance(c, str)] if isinstance(calls, list) else []
+            await run_heavy(fetcher.ensure_local, resolved[0])
+            async with sem("tex"):
+                try:
+                    result = await run_heavy(tex_builder.build, resolved[1], calls=calls, deadline=200.0)
                 except ValueError:
-                    raise web.HTTPError(400) from None
-                self.write({"src": src, "generation": generation})
-
-        class _TranslateHandler(_Handler):
-            async def post(self) -> None:
-                await self._guarded(self._translate())
-
-            async def _translate(self) -> None:
-                status, body = await bundle.translate_client.translate(self._payload())
-                self._finish_json(status, body)
-
-        class _FigBoxHandler(_Handler):
-            async def post(self) -> None:
-                await self._guarded(self._figbox())
-
-            async def _figbox(self) -> None:
-                payload = self._payload()
-                try:
-                    source = await run_heavy(preview.pdf_source, payload.get("path"))
-                except PreviewError as exc:
-                    raise preview_error(exc) from None
-                root = source.figure_cache.root
-                try:
-                    result = await run_heavy(extract_pdf_figboxes, root, source.source, runner=runner, deadline=35.0)
-                except (TimeoutError, OSError, RuntimeError, ValueError) as exc:
-                    _LOG.warning("figbox failed: %s", exc)
-                    result = {"ok": False, "why": "error", "boxes": []}
-                self.finish(result)
-
-        class _FigVecHandler(_Handler):
-            async def post(self) -> None:
-                await self._guarded(self._figvec())
-
-            async def _figvec(self) -> None:
-                payload = self._payload()
-                if isinstance(payload.get("reject"), str):
-                    box = payload.get("box") if isinstance(payload.get("box"), dict) else {}
-                    _LOG.info("figvec skip p%s box=%s %s", payload.get("page"), box, payload["reject"][:70])
-                    self.set_status(204)
-                    self.finish()
-                    return
-                try:
-                    source = await run_heavy(preview.pdf_source, payload.get("path"))
-                except PreviewError as exc:
-                    raise preview_error(exc) from None
-                try:
-                    page = int(payload.get("page"))
-                    box = payload.get("box") or {}
-                    left, top = float(box["left"]), float(box["top"])
-                    width, height = float(box["width"]), float(box["height"])
-                except (TypeError, ValueError, KeyError):
-                    raise _ApiError(400, {"error": "bad_request", "detail": "box"}) from None
-                if page < 1 or width <= 0 or height <= 0:
-                    raise _ApiError(400, {"error": "bad_request", "detail": "range"})
-                async with sem("figvec"):
-                    try:
-                        result, hit = await run_heavy(build_figvec, source.figure_cache, source.source, page, left,
-                                                      top, width, height, runner=runner, deadline=60.0)
-                    except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
-                        _LOG.warning("figvec failed: %s", exc)
-                        result, hit = {"ok": False, "why": "error"}, False
-                self.set_header("X-Figvec-Cache", "hit" if hit else "miss")
-                if not result.get("ok"):
-                    self.set_status(204)
-                    self.set_header("X-Figvec-Why", str(result.get("why", "no")))
-                    self.finish()
-                    return
-                self.set_header("Content-Type", "image/svg+xml; charset=utf-8")
-                self.set_header("Content-Encoding", "gzip")
-                self.finish(result["gz"])
-
-        class _PageSvgHandler(_Handler):
-            async def get(self) -> None:
-                await self._guarded(self._pagesvg())
-
-            async def _abs_source(self, raw_abs: str, want: str) -> PdfSource:
-                # Terminal-opened absolute PDFs follow the core file service's same-page policy.
-                files = self.settings.get("workspace_files")
-                resolve = getattr(files, "resolve_delivery_target", None)
-                target = await self._run(resolve, "", raw_abs, self.request.headers.get("Sec-Fetch-Site")) \
-                    if callable(resolve) else None
-                if target is None or target.suffix.lower() != ".pdf":
-                    raise _ApiError(400, {"error": "bad_request", "detail": "path"})
-                await run_heavy(preview.ensure_local, target)
-                if want and _version(target) != want:
-                    raise _ApiError(409, {"error": "changed"})
-                return PdfSource(FigureCache(target.parent, config.cache_dir, runner=runner), target.name, target)
-
-            async def _pagesvg(self) -> None:
-                rel = self.get_query_argument("path", "")
-                raw_abs = self.get_query_argument("abs", "")
-                want = self.get_query_argument("ver", "")
-                try:
-                    if raw_abs:
-                        source = await self._abs_source(raw_abs, want)
-                    else:
-                        source = await run_heavy(preview.pdf_source, rel, want)
-                except PreviewError as exc:
-                    raise preview_error(exc) from None
-                try:
-                    page = int(self.get_query_argument("page", ""))
-                except ValueError:
-                    raise _ApiError(400, {"error": "bad_request", "detail": "page"}) from None
-                if page < 1:
-                    raise _ApiError(400, {"error": "bad_request", "detail": "range"})
-                async with sem("pagesvg"):
-                    try:
-                        gz, hit = await run_heavy(page_svg, source.figure_cache, source.source, page, runner=runner,
-                                                  deadline=60.0)
-                    except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
-                        _LOG.warning("page SVG failed: %s", exc)
-                        gz, hit = None, False
-                if want and await self._run(lambda: _version(source.original) != want):
-                    raise _ApiError(409, {"error": "changed"})
-                if gz is None:
-                    self.set_status(404)
-                    self.finish()
-                    return
-                self.set_header("Content-Type", "image/svg+xml; charset=utf-8")
-                self.set_header("Content-Encoding", "gzip")
-                self.set_header("Cache-Control", "private, max-age=600" if want else "no-store")
-                self.set_header("X-Pagesvg-Cache", "hit" if hit else "miss")
-                self.finish(gz)
-
-        class _FurnitureHandler(_Handler):
-            async def get(self) -> None:
-                await self._guarded(self._furniture())
-
-            async def post(self) -> None:
-                self.set_status(405)
-                self.set_header("Allow", "GET")
-                self.finish({"error": "method_not_allowed"})
-
-            async def _furniture(self) -> None:
-                try:
-                    source = await run_heavy(preview.pdf_source, self.get_query_argument("path", ""))
-                except PreviewError as exc:
-                    raise preview_error(exc) from None
-                try:
-                    pages = int(self.get_query_argument("pages", ""))
-                except ValueError:
-                    raise _ApiError(400, {"error": "bad_request", "detail": "pages"}) from None
-                if pages < 1 or pages > MAX_PAGES:
-                    raise _ApiError(400, {"error": "bad_request", "detail": "range"})
-                client = bundle.translate_client
-                try:
-                    result, state = await analyze_furniture(
-                        source.figure_cache, source.source, pages,
-                        body_probe=client.probe_body_box, blob_probe=client.probe_blob,
-                        run_blocking=run_heavy, runner=runner,
-                    )
+                    raise _ApiError(400, {"error": "bad_request", "detail": "path"}) from None
                 except TimeoutError:
-                    _LOG.warning("furniture analysis timed out for %s", source.source)
-                    result, state = {"box": None, "why": "timeout", "asked": 0}, "miss"
-                _LOG.info("furniture box=%s why=%s asked=%s", result.get("box"), result.get("why"), result.get("asked"))
-                self.set_header("X-Furniture-Cache", state)
-                self.finish(result)
+                    result = {"ok": False, "why": "timeout", "engine": None, "rc": None, "errors": 0}
+            h.finish(result)
 
-        class _TexBuildHandler(_Handler):
-            async def post(self) -> None:
-                await self._guarded(self._texbuild())
+        async def _post_view(h: _Handler) -> None:
+            payload = h._payload()
+            source: Path | None = None
 
-            async def _texbuild(self) -> None:
-                payload = self._payload()
-                rel = payload.get("path")
-                resolved = await self._run(preview.resolve, rel)
-                if resolved is None or resolved[0].suffix.lower() != ".tex":
-                    raise _ApiError(400, {"error": "bad_request", "detail": "path"})
-                calls = payload.get("calls")
-                calls = [c for c in calls if isinstance(c, str)] if isinstance(calls, list) else []
-                await run_heavy(fetcher.ensure_local, resolved[0])
-                async with sem("tex"):
-                    try:
-                        result = await run_heavy(tex_builder.build, resolved[1], calls=calls, deadline=200.0)
-                    except ValueError:
-                        raise _ApiError(400, {"error": "bad_request", "detail": "path"}) from None
-                    except TimeoutError:
-                        result = {"ok": False, "why": "timeout", "engine": None, "rc": None, "errors": 0}
-                self.finish(result)
+            def ensure_local(path: Path) -> None:
+                nonlocal source
+                preview.ensure_local(path)
+                source = path
 
-        class _ViewHandler(_Handler):
-            async def post(self) -> None:
-                await self._guarded(self._view())
+            async with sem("view"):
+                try:
+                    issued = await run_heavy(raw_tokens.issue_view, docs_root, payload.get("path"),
+                                             converter=converter, ensure_local=ensure_local, deadline=70.0)
+                except PreviewError as exc:
+                    raise _ApiError(exc.status, {"error": "icloud", "detail": exc.reason}) from None
+                except (RuntimeError, TimeoutError) as exc:
+                    raise _ApiError(502, {"error": "convert", "detail": str(exc)}) from None
+            files = h.settings.get("workspace_files")
+            if files is not None and source is not None:
+                files.bypass_stat_cache(source)
+            h.set_header("X-Doc-Ver", issued["ver"])
+            h.set_header("X-Doc-Meta", issued["meta"])
+            h.finish(issued)
 
-            async def _view(self) -> None:
-                payload = self._payload()
-                source: Path | None = None
-
-                def ensure_local(path: Path) -> None:
-                    nonlocal source
-                    preview.ensure_local(path)
-                    source = path
-
-                async with sem("view"):
-                    try:
-                        issued = await run_heavy(raw_tokens.issue_view, docs_root, payload.get("path"),
-                                                 converter=converter, ensure_local=ensure_local, deadline=70.0)
-                    except PreviewError as exc:
-                        raise _ApiError(exc.status, {"error": "icloud", "detail": exc.reason}) from None
-                    except (RuntimeError, TimeoutError) as exc:
-                        raise _ApiError(502, {"error": "convert", "detail": str(exc)}) from None
-                files = self.settings.get("workspace_files")
-                if files is not None and source is not None:
-                    files.bypass_stat_cache(source)
-                self.set_header("X-Doc-Ver", issued["ver"])
-                self.set_header("X-Doc-Meta", issued["meta"])
-                self.finish(issued)
+        async def _post_export_zip(h: _Handler) -> None:
+            payload = h._payload()
+            token = await run_heavy(export_store.create, payload.get("files"),
+                                    name=str(payload.get("name") or "translated"), deadline=60.0)
+            h.finish({"ok": True, "url": f"/api/export/get?t={token}"})
 
         class _RawHandler(_Handler):
             async def prepare(self) -> None:
@@ -686,18 +631,6 @@ class DocumentsBundle:
 
             async def head(self, token: str, req_path: str) -> None:
                 await self._serve(token, req_path, include_body=False)
-
-        class _ExportZipHandler(_Handler):
-            _body_limit = _ZIP_BODY_LIMIT
-
-            async def post(self) -> None:
-                await self._guarded(self._export())
-
-            async def _export(self) -> None:
-                payload = self._payload()
-                token = await run_heavy(export_store.create, payload.get("files"),
-                                        name=str(payload.get("name") or "translated"), deadline=60.0)
-                self.finish({"ok": True, "url": f"/api/export/get?t={token}"})
 
         class _ExportGetHandler(_Handler):
             async def get(self) -> None:
@@ -788,18 +721,25 @@ class DocumentsBundle:
                     result = _hook_timeout_output(payload)
                 self.finish(result)
 
+        callbacks = (
+            (r"/api/tr/cache/?", "_CacheHandler", _get_cache, _post_cache, None),
+            (r"/api/tr/source-gen/?", "_SourceGenHandler", _get_source_gen, None, None),
+            (r"/api/translate/?", "_TranslateHandler", None, _post_translate, None),
+            (r"/api/figbox/?", "_FigBoxHandler", None, _post_figbox, None),
+            (r"/api/figvec/?", "_FigVecHandler", None, _post_figvec, None),
+            (r"/api/pagesvg/?", "_PageSvgHandler", _get_pagesvg, None, None),
+            (r"/api/furniture/?", "_FurnitureHandler", _get_furniture, _post_furniture_405, None),
+            (r"/api/texbuild/?", "_TexBuildHandler", None, _post_texbuild, None),
+            (r"/api/view/?", "_ViewHandler", None, _post_view, None),
+            (r"/api/export/zip/?", "_ExportZipHandler", None, _post_export_zip, _ZIP_BODY_LIMIT),
+        )
         return (
-            (r"/api/tr/cache/?", _CacheHandler),
-            (r"/api/tr/source-gen/?", _SourceGenHandler),
-            (r"/api/translate/?", _TranslateHandler),
-            (r"/api/figbox/?", _FigBoxHandler),
-            (r"/api/figvec/?", _FigVecHandler),
-            (r"/api/pagesvg/?", _PageSvgHandler),
-            (r"/api/furniture/?", _FurnitureHandler),
-            (r"/api/texbuild/?", _TexBuildHandler),
-            (r"/api/view/?", _ViewHandler),
+            *((path, context.route_factory(
+                _Handler, name=name, body_limit=limit,
+                get=functools.partial(_guarded, get) if get is not None else None,
+                post=functools.partial(_guarded, post) if post is not None else None,
+            )) for path, name, get, post, limit in callbacks),
             (r"/api/raw/([^/]+)/(.*)", _RawHandler),
-            (r"/api/export/zip/?", _ExportZipHandler),
             (r"/api/export/get/?", _ExportGetHandler),
             (r"/api/paste/image/?", _PasteImageHandler),
             (r"/api/icloud/hook/?", _ICloudHookHandler),

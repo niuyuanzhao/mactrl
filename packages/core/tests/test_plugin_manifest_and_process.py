@@ -404,74 +404,61 @@ def test_claude_lock_helpers_and_mode_preserve_or_tighten(tmp_path: Path) -> Non
     assert stat.S_IMODE((fb_home / ".claude.json").stat().st_mode) == 0o600
 
 
-def test_load_service_profile_yaml_merges_slim_v2_workstation_plugins(tmp_path: Path) -> None:
-    """P0-02: load_service_profile_yaml resolves all 13 services from slimmed v2 workstation.yaml."""
+def test_load_service_profile_yaml_merges_v2_services_from_source_or_cache(tmp_path: Path) -> None:
     from mpcore.plugin_manifest import load_service_profile_yaml
 
-    rewrite_root = Path(__file__).resolve().parents[4]
-    ws_profile = rewrite_root / "config-private" / "profiles" / "workstation.yaml"
-    platform_root = rewrite_root / "platform"
-    if not ws_profile.is_file():
-        pytest.skip("config-private/profiles/workstation.yaml not present")
-
-    fake_home = tmp_path / "home"
-    fake_home.mkdir()
-    loaded = load_service_profile_yaml(
-        ws_profile,
-        env={
-            "HOME": str(fake_home),
-            "MACTRL_BREW_PREFIX": "/opt/homebrew",
-            "MACTRL_SOURCE_DIR": str(platform_root),
-        },
+    home = tmp_path / "home"
+    profile = tmp_path / "profiles" / "machine.yaml"
+    profile.parent.mkdir()
+    profile.write_text(
+        'schema_version: 2\nstate_dir: "~/state"\ncache_dir: "~/cache"\n'
+        'enabled_modules: [workspace]\nplugins:\n'
+        '  - name: demo-workspace\n    module: workspace\n'
+        '    vars: {workspace_port: 8850}\n'
+        'services:\n  - label: org.example.system\n    domain: system\n'
+        '    program_arguments: ["/usr/bin/true"]\n'
+        'service_modules: {org.example.system: system}\n',
+        encoding="utf-8",
     )
+    source = tmp_path / "source"
+    plugin = source / "packages" / "demo-workspace"
+    plugin.mkdir(parents=True)
+    (source / "packages" / "core").mkdir()
+    (source / "packages" / "core" / "pyproject.toml").touch()
+    (plugin / "mactrl-plugin.yaml").write_text(
+        'schema_version: 2\nname: demo-workspace\nvars: {workspace_port: 1234}\n'
+        'services:\n  - label: org.example.workspace\n    module: workspace-cutover\n'
+        '    program_arguments: ["{anchor}", "{vars.workspace_port}"]\n'
+        '  - label: org.example.helper\n    program_arguments: ["{local_bin}/helper"]\n',
+        encoding="utf-8",
+    )
+    loaded = load_service_profile_yaml(profile, env={"HOME": str(home), "MACTRL_SOURCE_DIR": str(source)})
     assert loaded is not None
-    expected_labels = {
-        "org.macos-platform.frontdoor-autorecover",
-        "org.macos-platform.cpa-overrides",
-        "org.macos-platform.workspace",
-        "org.macos-platform.codeserver",
-        "org.macos-platform.tmux",
-        "org.macos-platform.tmux-keeper",
-        "org.macos-platform.yolonot-keep-approvals",
-        "org.macos-platform.vpnbox",
-        "org.macos-platform.lanproxy",
-        "org.macos-platform.colab-keepalive",
-        "org.macos-platform.rime-rerank",
-        "org.macos-platform.tailscaled",
-        "org.macos-platform.sshd",
-    }
     by_label = {svc.label: svc for svc in loaded.services}
-    assert set(by_label) == expected_labels
-    assert loaded.config_dir == str(ws_profile.parent.resolve())
-    assert loaded.anchor_executable == str(fake_home / "Applications" / "Workspace Host.app" / "Contents" / "MacOS" / "workspace-host")
-    assert loaded.plugins_vars["claude-workspace"]["workspace_port"] == "8850"
-    assert loaded.service_modules["org.macos-platform.workspace"] == "workspace-cutover"
-    assert loaded.service_modules["org.macos-platform.codeserver"] == "codeserver"
-    assert loaded.service_modules["org.macos-platform.colab-keepalive"] == "integrations"
-    assert loaded.service_modules["org.macos-platform.lanproxy"] == "lanproxy"
-    assert loaded.service_modules["org.macos-platform.cpa-overrides"] == "gateway-cutover"
-    assert loaded.service_modules["org.macos-platform.rime-rerank"] == "rime"
+    assert set(by_label) == {"org.example.workspace", "org.example.helper", "org.example.system"}
+    assert loaded.config_dir == str(profile.parent.resolve())
+    assert loaded.anchor_executable == str(home / "Applications/Workspace Host.app/Contents/MacOS/workspace-host")
+    assert loaded.plugins_vars == {"demo-workspace": {"workspace_port": "8850"}}
+    assert loaded.service_modules == {
+        "org.example.workspace": "workspace-cutover", "org.example.helper": "workspace", "org.example.system": "system",
+    }
+    assert by_label["org.example.workspace"].program_arguments == [loaded.anchor_executable, "8850"]
+    assert by_label["org.example.helper"].program_arguments == [str(home / ".local/bin/helper")]
+    for service in (by_label["org.example.workspace"], by_label["org.example.helper"]):
+        assert service.environment_variables["MACTRL_STATE_DIR"] == str(home / "state")
+        assert service.environment_variables["MACTRL_CONFIG_DIR"] == loaded.config_dir
+    assert "MACTRL_STATE_DIR" not in by_label["org.example.system"].environment_variables
 
-    # Every GUI service has expanded templates and canonical MACTRL_STATE_DIR injected.
-    expected_state = str(fake_home / "Library" / "Application Support" / "mactrl")
-    for label, svc in by_label.items():
-        for arg in svc.program_arguments:
-            assert "{" not in arg and "}" not in arg, f"Unexpanded template in {label}: {arg}"
-        if svc.domain == "gui":
-            assert svc.environment_variables.get("MACTRL_STATE_DIR") == expected_state
-            assert svc.environment_variables.get("MACTRL_CONFIG_DIR") == str(ws_profile.parent.resolve())
-        else:
-            assert "MACTRL_STATE_DIR" not in svc.environment_variables
-
-    # Also verify discovery works WITHOUT MACTRL_SOURCE_DIR when cloned under <cache>/plugins/<owner>__<repo>.
-    loaded_without_env = load_service_profile_yaml(
-        ws_profile,
-        env={"HOME": str(fake_home), "MACTRL_BREW_PREFIX": "/opt/homebrew"},
-    )
-    assert loaded_without_env is not None
-    assert {svc.label for svc in loaded_without_env.services} == expected_labels
-
-
+    cache = home / "cache" / "plugins"
+    cache.mkdir(parents=True)
+    source.rename(cache / "owner__repo")
+    cached = load_service_profile_yaml(profile, env={"HOME": str(home)})
+    assert cached is not None
+    assert {svc.label: svc.program_arguments for svc in cached.services} == {
+        label: svc.program_arguments for label, svc in by_label.items()
+    }
+    assert all(svc.environment_variables.get("MACTRL_SOURCE_DIR") == str((cache / "owner__repo").resolve())
+               for svc in cached.services if svc.domain == "gui")
 
 
 def test_text_files_argv_selects_exactly_one_pid_or_user() -> None:

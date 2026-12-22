@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from functools import partial
 from datetime import UTC, datetime
 import json
 from pathlib import Path
@@ -148,6 +149,20 @@ class PolicyPanel:
         self._admin = admin
         self._routes_file = routes_file
         self._validators = validators
+        self.policy_get = {
+            "decision": partial(self._policy_get, settings.decision_policy_file, validators.decision,
+                                _DECISION, "decision_policy"),
+            "subagent": partial(self._policy_get, settings.subagent_policy_file, validators.subagent,
+                                _SUBAGENT, "subagent_policy", include_routes=True),
+        }
+        self.policy_post = {
+            "decision": partial(self._merge_post, path=settings.decision_policy_file, validate=validators.decision,
+                                 card=_DECISION, replace_when=None),
+            "subagent": partial(self._merge_post, path=settings.subagent_policy_file, validate=validators.subagent,
+                                 card=_SUBAGENT, replace_when=("route_by_main", "mode", "tier_order")),
+            "rag": partial(self._merge_post, path=settings.searxng_rag_policy_file, validate=validators.searxng_rag,
+                            card=_RAG, replace_when=None, reply_document=True),
+        }
         self._status_client = status_client
         self._now_iso = now_iso
         self._write_lock = asyncio.Lock()
@@ -385,8 +400,9 @@ class PolicyPanel:
         self,
         path: Path | None,
         validator: Callable[[dict[str, Any]], dict[str, Any]],
-        spec: _PolicySpec,
+        spec: _Card,
         live_key: str,
+        _query: Mapping[str, Any],
         *,
         include_routes: bool = False,
     ) -> PanelReply:
@@ -404,29 +420,6 @@ class PolicyPanel:
             routes = doc.get("routes")
             body["available_routes"] = sorted(routes) if isinstance(routes, dict) else []
         return ok(body)
-
-    async def decision_get(self, _query: Mapping[str, Any]) -> PanelReply:
-        """Return the normalized decision policy with the gateway's live decision status."""
-        return await self._policy_get(
-            self._settings.decision_policy_file, self._validators.decision, _DECISION, "decision_policy"
-        )
-
-    async def decision_post(self, payload: dict[str, Any]) -> PanelReply:
-        """Deep-merge a partial decision policy, rewrite it in place and return the normalized policy."""
-        return await self._merge_post(payload, self._settings.decision_policy_file, self._validators.decision,
-                                      _DECISION, replace_when=None)
-
-    async def subagent_get(self, _query: Mapping[str, Any]) -> PanelReply:
-        """Return the normalized subagent policy, the gateway's live status and the live route names."""
-        return await self._policy_get(
-            self._settings.subagent_policy_file, self._validators.subagent, _SUBAGENT, "subagent_policy",
-            include_routes=True,
-        )
-
-    async def subagent_post(self, payload: dict[str, Any]) -> PanelReply:
-        """Replace the policy when the full mapping is posted, otherwise deep-merge; `_comment` is kept."""
-        return await self._merge_post(payload, self._settings.subagent_policy_file, self._validators.subagent,
-                                      _SUBAGENT, replace_when=("route_by_main", "mode", "tier_order"))
 
     async def agy_safety_get(self, _query: Mapping[str, Any]) -> PanelReply:
         """Return the sentinel policy, consumer defaults, live status and shared channel breakers."""
@@ -507,11 +500,6 @@ class PolicyPanel:
             return _unavailable(MSG.message("policy.read_failed", file=_RAG.label, exc=exc))
         return ok({"ok": True, "policy": got[1], "sha256": _sha(got[0]), "live_status": live,
                    "rerank_model_fields": model_fields})
-
-    async def rag_post(self, payload: dict[str, Any]) -> PanelReply:
-        """Deep-merge a partial search RAG policy and rewrite it in place."""
-        return await self._merge_post(payload, self._settings.searxng_rag_policy_file, self._validators.searxng_rag,
-                                      _RAG, replace_when=None, reply_document=True)
 
     async def _merge_post(
         self, payload: dict[str, Any], path: Path | None, validate: Validator, card: _Card,

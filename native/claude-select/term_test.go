@@ -278,11 +278,13 @@ func sampleAppState() *AppState {
 		FocusedArea: "running",
 		Lists:       make(map[string]*ListViewState),
 	}
-	st.Lists["running"] = &ListViewState{Rows: buildRunningRows(windows, ""), Index: 0}
-	st.Lists["tools"] = &ListViewState{Rows: buildToolRows(tools, ""), Index: 0}
-	st.Lists["recent"] = &ListViewState{Rows: buildRecentRows(projects, ""), Index: 0}
-	st.Lists["dirs"] = &ListViewState{Rows: buildDirRows(dirs, "", ""), Index: 0}
-	st.Lists["sessions"] = &ListViewState{Rows: buildSessionRows(sessions, ""), Index: 0}
+	wb := Workbench{state: st, width: 120, height: 36}
+	st.SessionsOpen = true
+	for _, section := range []string{"running", "tools", "recent", "dirs", "sessions"} {
+		st.Lists[section] = &ListViewState{Index: -1}
+		wb.rebuildSection(section, nil, "")
+	}
+	st.SessionsOpen = false
 	return st
 }
 
@@ -323,7 +325,8 @@ func TestRenderFrameWideLayoutAndHits(t *testing.T) {
 
 	// Without window index gap, btn-compact must NOT appear.
 	st.Windows = []WindowInfo{{Index: "1", Title: "One"}, {Index: "2", Title: "Two"}}
-	st.Lists["running"].Rows = buildRunningRows(st.Windows, "")
+	wb := Workbench{state: st, width: 140, height: 40}
+	wb.rebuildSection("running", nil, "")
 	outNoGap := renderFrame(st, 140, 40)
 	assertExactFrameWidth(t, outNoGap.Lines, 140, 40)
 	if _, ok := findHit(outNoGap.Hits, HitButton, "btn-compact"); ok {
@@ -441,17 +444,15 @@ func TestRenderFrameModalsBlockBackgroundHits(t *testing.T) {
 	}
 
 	// 3. Direct modal with history rows
-	directSess := []DirectSessionInfo{
-		{Agent: "agy", SID: "s1", Title: "AGY \u4e2d\u6587 task", CWD: "/tmp/work", Meta: "3 steps", IsCWDMatch: true},
-		{Agent: "codex", SID: "s2", Title: "Codex fix", CWD: "/tmp/other", Meta: "1h ago"},
-	}
 	st.Modal = ModalDirect
 	st.Direct = DirectModalState{
 		TargetDir: "/tmp/work",
 		ResumeSID: "sid-1",
-		Sessions:  directSess,
-		List:      ListViewState{Rows: buildDirectSessionRows(directSess), Index: 0},
-		FocusIdx:  5,
+		List: ListViewState{Rows: []ListRow{
+			renderDirectSessionRow(DirectSessionInfo{Agent: "agy", SID: "s1", Title: "AGY \u4e2d\u6587 task", CWD: "/tmp/work", Meta: "3 steps", IsCWDMatch: true}),
+			renderDirectSessionRow(DirectSessionInfo{Agent: "codex", SID: "s2", Title: "Codex fix", CWD: "/tmp/other", Meta: "1h ago"}),
+		}, Index: 0},
+		FocusIdx: 5,
 	}
 	outDirect := renderFrame(st, 120, 36)
 	assertExactFrameWidth(t, outDirect.Lines, 120, 36)
@@ -471,32 +472,39 @@ func TestRenderFrameModalsBlockBackgroundHits(t *testing.T) {
 	}
 }
 
-func TestRowBuildersFilteringAndEmptyStates(t *testing.T) {
+func TestRowProjectionFilteringAndEmptyStates(t *testing.T) {
 	st := sampleAppState()
+	st.SessionsOpen = true
+	wb := Workbench{state: st, width: 120, height: 36}
+	rowsFor := func(section, query string) []ListRow {
+		wb.rebuildSection(section, compileQuery(query), "")
+		return st.Lists[section].Rows
+	}
 
 	// Filter match
-	if rows := buildRunningRows(st.Windows, "codex"); len(rows) != 1 || rows[0].Kind != "WIN" {
+	if rows := rowsFor("running", "codex"); len(rows) != 1 || rows[0].Kind != "WIN" {
 		t.Errorf("expected 1 codex window row, got %+v", rows)
 	}
 	// Filter miss
-	if rows := buildRunningRows(st.Windows, "nomatch-xyz"); len(rows) != 1 || rows[0].Kind != "EMPTY" || rows[0].Key != "empty:running:filter" {
+	if rows := rowsFor("running", "nomatch-xyz"); len(rows) != 1 || rows[0].Kind != "EMPTY" || rows[0].Key != "empty:running:filter" {
 		t.Errorf("expected empty filter row, got %+v", rows)
 	}
 	// Empty input
-	if rows := buildRunningRows(nil, ""); len(rows) != 1 || rows[0].Key != "empty:running" {
+	st.Windows = nil
+	if rows := rowsFor("running", ""); len(rows) != 1 || rows[0].Key != "empty:running" {
 		t.Errorf("expected empty running row, got %+v", rows)
 	}
 
 	// Tools: warning shown when unfiltered, hidden when filtered.
-	if rows := buildToolRows(st.Tools, ""); len(rows) != 3 || rows[2].Kind != "WARN" || rows[2].Selectable {
+	if rows := rowsFor("tools", ""); len(rows) != 3 || rows[2].Kind != "WARN" || rows[2].Selectable {
 		t.Errorf("unfiltered tools should include non-selectable warning: %+v", rows)
 	}
-	if rows := buildToolRows(st.Tools, "htop"); len(rows) != 1 || rows[0].Kind != "TOOL" {
+	if rows := rowsFor("tools", "htop"); len(rows) != 1 || rows[0].Kind != "TOOL" {
 		t.Errorf("filtered tools should exclude warning: %+v", rows)
 	}
 
 	// Recent: duplicate basename disambiguation
-	recRows := buildRecentRows(st.Projects, "")
+	recRows := rowsFor("recent", "")
 	if len(recRows) != 2 {
 		t.Fatalf("expected 2 recent rows, got %d", len(recRows))
 	}
@@ -509,17 +517,18 @@ func TestRowBuildersFilteringAndEmptyStates(t *testing.T) {
 	}
 
 	// Dirs: filter hides parent row; error outranks filter miss.
-	dirRows := buildDirRows(st.DirEntries, "", "sub")
+	dirRows := rowsFor("dirs", "sub")
 	if len(dirRows) != 1 || dirRows[0].Dir == nil || dirRows[0].Dir.Name != "sub" {
 		t.Errorf("dir filter mismatch: %+v", dirRows)
 	}
-	errRows := buildDirRows(nil, "permission denied", "sub")
+	st.DirEntries, st.DirErr = nil, "permission denied"
+	errRows := rowsFor("dirs", "sub")
 	if len(errRows) != 1 || errRows[0].Key != "empty:dirs:err" {
 		t.Errorf("dir error should outrank filter miss: %+v", errRows)
 	}
 
 	// Sessions filter
-	sessRows := buildSessionRows(st.Sessions, "agy")
+	sessRows := rowsFor("sessions", "agy")
 	if len(sessRows) != 1 || sessRows[0].Key != "sess:agy:agy-7" {
 		t.Errorf("session filter mismatch: %+v", sessRows)
 	}

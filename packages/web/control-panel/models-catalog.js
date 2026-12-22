@@ -105,7 +105,6 @@ export function createCatalogIndex(catalog) {
   const effortOrder = efforts.map((e) => e.id);
 
   const tiers = () => (cat && Array.isArray(cat.tiers) ? cat.tiers : []);
-  const allEfforts = () => efforts;
 
   // An unavailable list never marks a candidate as missing: false alarms would train people to ignore red.
   const known = (base) => (!byId ? true : byId.has(base));
@@ -200,7 +199,6 @@ export function createCatalogIndex(catalog) {
     hasModels: Boolean(models),
     rawRoutes: (cat && cat.raw_routes && typeof cat.raw_routes === 'object') ? cat.raw_routes : {},
     tiers,
-    allEfforts,
     known,
     model,
     capsOf,

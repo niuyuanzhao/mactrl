@@ -266,25 +266,31 @@ test('main-entry on ?pop=1 skips xterm scripts, resolves vendor URLs via __ASSET
   assert.equal(pdfCss.href, '/static/vendor/dist/pdf_viewer.css?v=205');
 });
 
-test('main-entry never opens /api/read/watch on non-preview detached modes (?win=svc, ?win=code, ?win=explain)', async (t) => {
+test('detached panel and explainer entries never open the reading watch or terminal sockets', async (t) => {
+  const original = { EventSource: globalThis.EventSource, WebSocket: globalThis.WebSocket };
+  t.after(() => Object.assign(globalThis, original));
+  const opened = [];
+  globalThis.EventSource = function (url) { opened.push(url); return createFakeEventSource(url); };
+  globalThis.WebSocket = function (url) { opened.push(url); return createFakeWebSocket(url); };
+
   for (const kind of ['svc', 'code', 'explain']) {
     const doc = createFakeDocument();
     const win = createFakeWindow({ document: doc, origin: 'https://host.example:8853' });
     win.location.search = `?win=${kind}`;
-    win.location.href = `https://host.example:8853/?win=${kind}`;
-    win.__CAPABILITIES__ = { bundles: [] };
-    const watches = [];
+    win.location.href += win.location.search;
+    win.__CAPABILITIES__ = { bundles: ['control-panel', 'explainer'] };
+    win.EventSource = globalThis.EventSource;
+    win.WebSocket = globalThis.WebSocket;
+    for (const id of ['optional-panels', 'control-panel-pane', 'explainer-panel']) doc.register(id);
     const api = createApiClient({ fetchImpl: async () => jsonResponse({}) });
-    const shell = await createWorkspaceShell({
-      document: doc,
-      window: win,
-      api,
-      renderers: {},
-      socketFactory: () => assert.fail(`?win=${kind} must not open terminal socket`),
-      watchFactory: (url) => { watches.push(url); return createFakeEventSource(url); },
-    });
+    const options = { document: doc, window: win, api };
+    const shell = kind === 'explain'
+      ? await createDetachedExplainerShell({ ...options, loadRenderers: false })
+      : await createDetachedPanelShell(options);
     t.after(() => shell.dispose());
-    assert.deepEqual(watches, [], `?win=${kind} must never open /api/read/watch`);
+    assert.ok(kind === 'explain' ? shell.explainer : shell.panel, `?win=${kind} mounts its panel`);
+    const expected = kind === 'explain' ? ['wss://host.example:8853/ws/explain'] : [];
+    assert.deepEqual(opened.splice(0), expected, `?win=${kind} opens only its own connections`);
   }
 });
 
@@ -411,7 +417,61 @@ test('files-preview-view pauses directory polling when body has pop-files-off or
   assert.equal(fetches, 2, 'resumes /api/files polling once files pane is visible again');
 });
 
-test('attachHorizontalBarWheel binds directly to matching bars without registering a document-level wheel listener', () => {
+  // Verify keyed reconciliation + menu-toggle short-circuit in main-entry winstrip,
+  // and bind-once #expop (never double-wired across openDetachedBus + mountOptionalView).
+  test('winstrip menu toggle reuses DOM nodes without rebuilding and #expop is bound once', async (t) => {
+    const doc = createFakeDocument();
+    const win = createFakeWindow({ document: doc, origin: 'https://host.example:8853' });
+    win.BroadcastChannel = makeFakeBroadcastChannelClass();
+    win.__CAPABILITIES__ = { bundles: ['explainer'] };
+    for (const [id, tag, extra] of [
+      ['workspace-root', 'div'], ['ws-main', 'div'], ['winstrip-trigger', 'button'],
+      ['winstrip', 'nav'], ['winstrip-menu', 'div', { hidden: true }],
+      ['terminal-main-viewport', 'div'], ['explainer-panel', 'div'], ['explainer-mount', 'div'],
+      ['toggle-explainer', 'button'],
+    ]) doc.register(id, tag, extra);
+    let pops = 0;
+    win.open = () => { pops += 1; return { closed: false, location: { replace() {} }, close() {} }; };
+    const api = createApiClient({
+      fetchImpl: async (path) => {
+        if (path === '/api/tmux/windows') {
+          return jsonResponse({
+            ok: true,
+            ws: [
+              { i: 0, name: 'menu', launcher: true },
+              { i: 1, name: 'dev', active: true, bell: false },
+              { i: 2, name: 'run', active: false, bell: true },
+            ],
+          });
+        }
+        return jsonResponse({});
+      },
+    });
+    const shell = await createWorkspaceShell({
+      document: doc, window: win, api, renderers: {},
+      socketFactory: (u) => createFakeWebSocket(u),
+      watchFactory: (u) => createFakeEventSource(u),
+    });
+    t.after(() => shell.dispose());
+    await settle();
+    const strip = doc.getElementById('winstrip');
+    const firstDevBtn = strip.querySelector('button[data-win-index="1"]');
+    assert.ok(firstDevBtn);
+    shell.windowStrip.openMenu();
+    shell.windowStrip.closeMenu();
+    assert.equal(strip.querySelector('button[data-win-index="1"]'), firstDevBtn, 'menu toggle preserves strip button node identity');
+    const explainer = shell.mountedViews.get('explainer');
+    assert.ok(explainer);
+    doc.getElementById('toggle-explainer').click();
+    await settle();
+    assert.equal(doc.getElementById('explainer-panel').hidden, false);
+    const expop = doc.getElementById('expop');
+    assert.ok(expop);
+    expop.click();
+    assert.equal(pops, 1, '#expop is bound once and opens exactly one detached window');
+  });
+
+  test('attachHorizontalBarWheel binds directly to matching bars without registering a document-level wheel listener', () => {
   const doc = createFakeDocument();
   const bar = doc.createElement('nav');
   bar.className = 'ws-strip';

@@ -140,7 +140,7 @@ struct AudioPolicyTests {
         let card = NowPlayingContent(title: "t", subtitle: "s", elapsedSeconds: 1, playbackRate: 0)
         remote.updateNowPlaying(card)
         #expect(remote.nowPlaying == card)
-        remote.clearNowPlaying()
+        remote.updateNowPlaying(nil)
         #expect(remote.nowPlaying == nil)
         #expect(!remote.isInstalled)
     }

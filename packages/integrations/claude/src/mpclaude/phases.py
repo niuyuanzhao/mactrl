@@ -63,49 +63,38 @@ def apply_owners(
 
 def run_mcp_phase(profile: Any, *, dry_run: bool) -> Result:
     """User-scope MCP servers through the official `claude mcp` CLI."""
-    registry = mcp.managed_registry()
+    from mpcore.claude_settings import reconcile_mcp_registry
+
+    outcome = reconcile_mcp_registry(
+        mcp.MANAGED_SERVERS, managed_names=tuple(mcp.MANAGED_SERVERS), dry_run=dry_run,
+    )
+    if outcome["status"] == "failed":
+        return _result("failed", "; ".join(outcome["errors"]) or "MCP registration not verified")
     if dry_run:
-        plan = registry.plan()
-        pending = [action.id for action in plan.actions if action.op in {"add", "update"}]
-        return _result("changed" if pending else "ok", actions=[f"would register {name}" for name in pending])
-    report = registry.apply()
-    if report.errors or not report.verified:
-        return _result("failed", "; ".join(report.errors) or "MCP registration not verified")
+        return _result(outcome["status"], actions=outcome["actions"])
     return _result("ok", actions=[f"registered {name}" for name in mcp.MANAGED_SERVERS])
 
 
 def run_claude_md_phase(profile: Any, *, dry_run: bool) -> Result:
     """Global CLAUDE.md import block (and claude-select tools file when declared)."""
     settings = resolve_settings(profile)
-    actions: list[str] = []
-    changed = False
     if settings.global_claude_md is None and settings.claude_select_tools_source is None:
         return _result("skipped", "global_claude_md is not configured in the Claude integration settings")
+    actions: list[str] = []
     try:
-        if settings.global_claude_md is not None:
-            outcome = claude_setup.sync_import_block(
-                config_dir() / "CLAUDE.md",
-                settings.global_claude_md,
-                legacy_names=settings.legacy_block_names,
-                check=dry_run,
-            )
-            if outcome != "unchanged":
-                changed = True
-                actions.append(f"CLAUDE.md import: {outcome}")
-        tools_src = settings.claude_select_tools_source
-        if tools_src is None and settings.global_claude_md is not None:
-            sibling = settings.global_claude_md.parent / "claude-select-tools.txt"
-            if sibling.is_file():
-                tools_src = sibling
-        if tools_src is not None:
-            dest = claude_setup.default_tools_dest()
-            outcome = claude_setup.sync_tools_file(tools_src, dest, check=dry_run)
-            if outcome != "unchanged":
-                changed = True
-                actions.append(f"claude-select tools ({dest}): {outcome}")
+        md_outcome, tools_outcome, _src, dest = claude_setup.sync_claude_files(
+            source=settings.global_claude_md,
+            legacy_names=settings.legacy_block_names,
+            tools_source=settings.claude_select_tools_source,
+            check=dry_run,
+        )
     except (ValueError, OSError) as exc:
         return _result("failed", str(exc), actions=actions)
-    return _result("changed" if changed else "ok", actions=actions)
+    if md_outcome and md_outcome != "unchanged":
+        actions.append(f"CLAUDE.md import: {md_outcome}")
+    if tools_outcome and tools_outcome != "unchanged" and dest is not None:
+        actions.append(f"claude-select tools ({dest}): {tools_outcome}")
+    return _result("changed" if actions else "ok", actions=actions)
 
 
 def run_subagents_phase(profile: Any, *, dry_run: bool) -> Result:
@@ -114,12 +103,11 @@ def run_subagents_phase(profile: Any, *, dry_run: bool) -> Result:
     result = apply_owners(("subagent-routing",), dry_run=dry_run, settings=settings)
     if result["status"] == "failed":
         return result
-    retired = claude_setup.remove_retired_agent_symlinks(config_dir() / "agents", check=dry_run)
-    if retired:
-        names = ", ".join(path.name for path in retired)
-        verb = "would remove" if dry_run else "removed"
-        actions = [*result["actions"], f"{verb} retired agent symlinks: {names}"]
-        return _result("changed", actions=actions, warnings=result["warnings"])
+    cleanups = claude_setup.run_owner_cleanups(
+        ("subagent-routing",), home=Path.home(), agents_dir=config_dir() / "agents", check=dry_run,
+    )
+    if cleanups:
+        return _result("changed", actions=[*result["actions"], *cleanups], warnings=result["warnings"])
     return result
 
 

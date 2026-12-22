@@ -26,14 +26,6 @@ export function mathClose(text, i) {
   return -1;
 }
 
-/** Share of CJK characters among CJK plus Latin letters (digits, punctuation and TeX are ignored). */
-export function cjkRatio(s) {
-  if (!s) return 0;
-  const cjk = (String(s).match(/[一-鿿]/g) || []).length;
-  const lat = (String(s).match(/[A-Za-z]/g) || []).length;
-  return (cjk + lat) ? cjk / (cjk + lat) : 0;
-}
-
 function numish(c) {
   const s = String(c || '').trim();
   if (!s) return null;

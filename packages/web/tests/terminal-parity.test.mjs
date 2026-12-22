@@ -496,7 +496,7 @@ test('terminal controls wheel handler maps pointer coordinates into SGR cell coo
     document: doc,
     window: win,
     api: { requestJson: async () => ({ ok: true, data: { ok: true } }) },
-    sessions: { main: { send: (frame) => { sent.push(frame); return true; }, state: { status: 'open' } } },
+    sessions: Object.fromEntries(['main', 'sys'].map((ch) => [ch, { send: (frame) => { sent.push(frame); return true; } }])),
     getView: () => ({ size: () => ({ cols: 80, rows: 24 }), focus() {}, getInputTextareas: () => [] }),
   });
   controls.attachViewport('main', host);
@@ -506,6 +506,14 @@ test('terminal controls wheel handler maps pointer coordinates into SGR cell coo
   handler({ deltaY: 10, deltaMode: 0, clientX: 300, clientY: 170, preventDefault() {} });
   assert.equal(sent.length, 1);
   assert.match(sent[0], /\\u001b\[<65;21;13M/);
+  // A fallback-only terminal has no xterm screen or renderer geometry.
+  const fallback = doc.createElement('div');
+  fallback.getBoundingClientRect = () => ({ left: 100, top: 50, width: 800, height: 240 });
+  doc.body.appendChild(fallback);
+  controls.attachViewport('sys', fallback);
+  controls.wheelHandlerFor('sys')({ deltaY: -10, deltaMode: 0, clientX: 900, clientY: 25, preventDefault() {} });
+  assert.equal(sent.length, 2);
+  assert.match(sent[1], /\\u001b\[<64;80;1M/);
   controls.dispose();
 });
 
@@ -1882,6 +1890,53 @@ test('terminal math overlay: a display block covers every row it spans, out to t
   grow.overlay.dispose();
 });
 
+test('terminal math overlay: reflow masks stale OSC 8 targets but not cells outside the block', async (t) => {
+  const ctx = loadVendoredMath();
+  if (!ctx) { t.skip('vendor/dist not synced'); return; }
+  const doc = createFakeDocument();
+  const createElement = doc.createElement;
+  const linkRect = { left: 5, right: 58, top: 2, bottom: 12, width: 53, height: 10 };
+  const mathRect = { width: 12, height: 10 };
+  doc.createElement = (tag) => {
+    const el = createElement(tag);
+    el.scrollWidth = 0;
+    el.cloneNode = () => createElement(tag);
+    el.getBoundingClientRect = () => el.classList.contains('ws-math-link') ? linkRect : mathRect;
+    return el;
+  };
+  const message = 'See guide.py for $\\mathcal{O}$.';
+  const rig = overlayRig(ctx, {
+    screen: `  ${message}\n\nunchanged row\n`, messages: [message], document: doc,
+    typeset: (_tex, _display, el) => { el.getBoundingClientRect = () => mathRect; },
+  });
+  const rawLine = rig.buffer.getLine;
+  rig.buffer.getLine = (row) => {
+    const line = rawLine(row);
+    if (!line || row !== 0) return line;
+    return { ...line, getCell: (col) => {
+      const cell = line.getCell(col);
+      return col >= 6 && col <= 13 ? { ...cell, extended: { urlId: 7 } } : cell;
+    } };
+  };
+  let uri = 'file:///guide.py#L1';
+  rig.term._core = { _oscLinkService: { getLinkData: () => ({ uri }) } };
+  await rig.settle();
+  assert.equal(rig.nodes('ws-math-block').length, 1, 'the test drives the actual reflow layer');
+  assert.equal(rig.overlay.hitLink(8, 8)?.text, uri);
+  assert.equal(rig.overlay.hitLink(180, 8), null, 'non-link cells inside the cover block xterm');
+  assert.equal(rig.overlay.hitLink(8, 30), undefined, 'outside the cover xterm can hit-test');
+  rig.term.modes.synchronizedOutputMode = true;
+  uri = 'file:///guide.py#L2';
+  rig.render(0, 0);
+  assert.equal(rig.overlay.hitLink(8, 8), null, 'DEC 2026 must not open a stale visible link');
+  rig.term.modes.synchronizedOutputMode = false;
+  rig.render(0, 0);
+  assert.equal(rig.overlay.hitLink(8, 8), null, 'same text with a new OSC 8 target blocks rather than falling through');
+  await rig.settle();
+  assert.equal(rig.overlay.hitLink(8, 8)?.text, uri, 'settled paint uses the current URI');
+  rig.overlay.dispose();
+});
+
 test('terminal math overlay: the text axis is estimated per session', async (t) => {
   const ctx = loadVendoredMath();
   if (!ctx) { t.skip('vendor/dist not synced'); return; }
@@ -2341,10 +2396,10 @@ test('terminal math overlay: virtual overscan parks/restores in 0 ms, clips abov
     matchMedia: () => ({ matches: false }),
     innerWidth: 1000,
     innerHeight: 900,
-    requestAnimationFrame: (fn) => { const id = ++rafId; rafQueue.set(id, fn); return id; },
-    cancelAnimationFrame: (id) => { rafQueue.delete(id); },
-    requestIdleCallback: (fn) => { const id = ++idleId; idleQueue.set(id, fn); return id; },
-    cancelIdleCallback: (id) => { idleQueue.delete(id); },
+    requestAnimationFrame(fn) { assert.equal(this, win); const id = ++rafId; rafQueue.set(id, fn); return id; },
+    cancelAnimationFrame(id) { assert.equal(this, win); rafQueue.delete(id); },
+    requestIdleCallback(fn) { assert.equal(this, win); const id = ++idleId; idleQueue.set(id, fn); return id; },
+    cancelIdleCallback(id) { assert.equal(this, win); idleQueue.delete(id); },
   };
   const flushRaf = () => { const fns = [...rafQueue.values()]; rafQueue.clear(); fns.forEach((fn) => fn()); };
   const flushIdle = () => { const fns = [...idleQueue.values()]; idleQueue.clear(); fns.forEach((fn) => fn()); };
@@ -2443,10 +2498,10 @@ test('terminal math overlay: preloads all open windows, pre-warms templates in i
     matchMedia: () => ({ matches: false }),
     innerWidth: 1000,
     innerHeight: 900,
-    requestAnimationFrame: (fn) => { const id = ++rafId; rafQueue.set(id, fn); return id; },
-    cancelAnimationFrame: (id) => { rafQueue.delete(id); },
-    requestIdleCallback: (fn) => { const id = ++idleId; idleQueue.set(id, fn); return id; },
-    cancelIdleCallback: (id) => { idleQueue.delete(id); },
+    requestAnimationFrame(fn) { assert.equal(this, win); const id = ++rafId; rafQueue.set(id, fn); return id; },
+    cancelAnimationFrame(id) { assert.equal(this, win); rafQueue.delete(id); },
+    requestIdleCallback(fn) { assert.equal(this, win); const id = ++idleId; idleQueue.set(id, fn); return id; },
+    cancelIdleCallback(id) { assert.equal(this, win); idleQueue.delete(id); },
   };
   const flushRaf = () => { const fns = [...rafQueue.values()]; rafQueue.clear(); fns.forEach((fn) => fn()); };
   const flushIdle = () => {
@@ -3112,6 +3167,53 @@ test('touch selection preserves the grab point, snaps wide glyphs and keeps capt
   assert.deepEqual(range(), [8, 10]);
 });
 
+test('selection handle cancels capture on a second pointer and ignores multitouch fallback completion', () => {
+  const { doc, term, sel } = selectionRig();
+  sel.enter(25);
+  term.select(0, 2, 8);
+  const a = doc.querySelector('.ws-sel-a');
+  const x = parseFloat(a.style.left), y = parseFloat(a.style.top);
+  let captured = null;
+  let released = 0;
+  a.setPointerCapture = function (id) { assert.equal(this, a); captured = id; };
+  a.hasPointerCapture = (id) => id === captured;
+  a.releasePointerCapture = function (id) {
+    assert.equal(this, a);
+    captured = null;
+    released += 1;
+    a.dispatch('lostpointercapture', { pointerId: id });
+  };
+  a.dispatch('pointerdown', { pointerId: 1, clientX: x, clientY: y });
+  assert.equal(captured, 1);
+  const outside = doc.dispatch('pointerdown', { pointerId: 2, isPrimary: false });
+  assert.equal(outside.defaultPrevented, false, 'the other contact is not owned by the handle');
+  assert.equal(captured, null);
+  assert.equal(released, 1);
+  a.dispatch('pointermove', { pointerId: 1, clientX: x + 40, clientY: y });
+  a.dispatch('pointerup', { pointerId: 1 });
+  assert.equal(term.getSelectionPosition().start.x, 0);
+  assert.equal(released, 1, 'late pointerup and lost capture do not finish again');
+
+  const first = { identifier: 11, clientX: x, clientY: y };
+  const second = { identifier: 12, clientX: x + 20, clientY: y };
+  a.dispatch('touchstart', { touches: [first], changedTouches: [first] });
+  doc.dispatch('touchstart', { touches: [first, second], changedTouches: [second] });
+  const move = { ...first, clientX: x + 40 };
+  a.dispatch('touchmove', { touches: [move], changedTouches: [move] });
+  a.dispatch('touchend', { touches: [], changedTouches: [move] });
+  assert.equal(term.getSelectionPosition().start.x, 0);
+  assert.equal(sel.active, true, 'cancel ends only the drag, not the active range');
+
+  a.dispatch('touchstart', { touches: [first], changedTouches: [first] });
+  a.dispatch('touchmove', { touches: [move], changedTouches: [move] });
+  assert.equal(term.getSelectionPosition().start.x, 4, 'a new single touch can drag again');
+  a.dispatch('touchcancel', { touches: [], changedTouches: [] });
+  const lateMove = { ...first, clientX: x + 60 };
+  a.dispatch('touchmove', { touches: [lateMove], changedTouches: [lateMove] });
+  assert.equal(term.getSelectionPosition().start.x, 4);
+  sel.dispose();
+});
+
 test('touch selection reaches far-edge columns, keeps origin line on upward drag, and dismisses on resize or scrolled text change', () => {
   const { doc, win, term, sel } = selectionRig();
   let onResize;
@@ -3439,22 +3541,27 @@ test('native Copy calls Clipboard.write synchronously with an unresolved Clipboa
   const { win, sel, timers } = selectionRig({ native: true, clipboardItem: true, statusRows: 0 });
   const copied = [];
   win.ClipboardItem = class { constructor(data) { Object.assign(this, data); } };
-  Object.defineProperty(win.navigator, 'clipboard', { value: {
+  const clipboard = {
     async write([item]) {
+      assert.equal(this, clipboard);
       assert.equal(item['text/plain'] instanceof Promise, true);
       activationCalls++;
       copied.push(await (await item['text/plain']).text());
     },
     writeText() { assert.fail('must use the promised item first'); },
-  } });
+  };
+  Object.defineProperty(win.navigator, 'clipboard', { value: clipboard });
   let activationCalls = 0;
   sel.enter(155, 'main');
   timers.advance(25);
   const result = sel.doCopy();
   assert.equal(activationCalls, 1, 'called in the click stack, before OSC 52 has arrived');
   assert.deepEqual(copied, []);
-  sel.handleOsc52('main', 'exact content');
+  assert.equal(sel.handleOsc52('sys', 'wrong channel'), false);
+  assert.equal(sel.handleOsc52('main', 'exact content'), true);
+  assert.equal(sel.handleOsc52('main', 'duplicate content'), true, 'a second frame cannot replace the first copy');
   assert.equal(await result, true);
+  assert.equal(activationCalls, 1);
   assert.deepEqual(copied, ['exact content']);
 });
 

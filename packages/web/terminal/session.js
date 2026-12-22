@@ -31,6 +31,7 @@ export function createTerminalSession({
   let connecting = false;
   let passiveMode = null;
   let generation = 0;
+  let lifetime = 0;
   let status = 'idle';
   let termEvicted = false;
   let authExpired = false;
@@ -111,7 +112,8 @@ export function createTerminalSession({
     }
     clearRetry();
     const id = ++generation;
-    const isCurrent = () => socket === current && generation === id;
+    const life = ++lifetime;
+    const isCurrent = () => socket === current && generation === id && lifetime === life;
     let opened = false;
     status = 'connecting';
     termEvicted = false;
@@ -156,11 +158,11 @@ export function createTerminalSession({
       if (authExpired) onAuthExpired?.();
       onStateChange?.(snapshot());
       if (termEvicted || authExpired || ptyDead) return;
-      if (code === 1006 && !opened && verifyAuth && id === generation) {
+      if (code === 1006 && !opened && verifyAuth && id === generation && life === lifetime) {
         // WebSocket hides handshake HTTP status. Only a separate confirmed 401 can latch auth.
         let result;
         try { result = await verifyAuth(); } catch { result = null; }
-        if (id !== generation) return;
+        if (id !== generation || life !== lifetime) return;
         const unauthorized = result?.status == null ? result?.kind === 'auth' : result.status === 401;
         if (unauthorized) {
           authExpired = true;
@@ -189,6 +191,7 @@ export function createTerminalSession({
   }
 
   function disconnect() {
+    lifetime++;
     clearRetry();
     if (!socket) return false;
     const current = socket;

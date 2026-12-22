@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from functools import partialmethod
 import json
 import logging
 import os
@@ -15,13 +15,13 @@ from mcp import types
 from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
 from mcp.server.streamable_http import check_accept_headers
 from mcp.shared.exceptions import MCPError
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, JsonValue, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter, ValidationError
 from pydantic_core import from_json
 from tornado import web
 
 from mpcore.scoped_fs import open_scoped_root, read_scoped_asset
 from mpcompute.mcp_server import INSTRUCTIONS, SERVER_NAME, create_compute_mcp_server
-from mpcompute.models import Assumption, ComputeArtifactSpec, ComputeResult
+from mpcompute.operations import COMPUTE_OPERATIONS, HTTP_RESULT_CODECS, ComputeOperation
 from mpcompute.service import ComputeService
 
 _LOG = logging.getLogger(__name__)
@@ -31,7 +31,6 @@ _OUTPUT_URL = "/api/compute/output/"
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _PROTOCOL_VERSIONS = frozenset({"2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"})
 _DEFAULT_PROTOCOL_VERSION = "2025-03-26"
-_REGISTER_OPTIONS = {"require_verified", "overwrite", "timeout_s"}
 _JSON_VALUE = TypeAdapter(JsonValue, config=ConfigDict(allow_inf_nan=False))
 
 
@@ -50,89 +49,6 @@ class ComputeSettings(BaseModel):
     sage_idle_timeout_s: _TIMEOUT = 600.0
 
 
-class _Body(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-
-
-class _Inspect(_Body):
-    expr: str
-    rhs: str = ""
-    relation: str = "=="
-    assumptions: list[Assumption] = Field(default_factory=list)
-
-
-class _Quick(_Body):
-    latex: str = ""
-    ascii: str = ""
-    expr: str = ""
-    mode: str = "auto"
-    assumptions: list[Assumption] = Field(default_factory=list)
-    variable: str = ""
-    timeout_s: _TIMEOUT = 20.0
-
-
-class _Eval(_Body):
-    code: str
-    inputs: dict[str, Any] | None = None
-    timeout_s: _TIMEOUT = 20.0
-    save_plots: bool = True
-
-
-class _Verify(_Body):
-    lhs: str
-    rhs: str
-    relation: str = "=="
-    assumptions: list[Assumption] = Field(default_factory=list)
-    kind: str = "identity"
-    variable: str = ""
-    cross_check_sage: bool = False
-    sage_algorithm: str = "fricas"
-    timeout_s: _TIMEOUT = 25.0
-
-
-class _Matrix(_Body):
-    matrix_data: list[list[str | int | float]] = Field(validation_alias="matrix")
-    timeout_s: _TIMEOUT = 20.0
-
-
-class _Sage(_Body):
-    code: str
-    preparse: bool = True
-    inputs: dict[str, Any] | None = None
-    timeout_s: _TIMEOUT = 30.0
-
-
-class _LeanVerify(_Body):
-    code: str
-    goal: str = ""
-    timeout_s: _TIMEOUT = 150.0
-
-
-class _LeanGoal(_Body):
-    code: str
-    line: int = Field(ge=0)
-    character: int = Field(ge=0)
-    timeout_s: _TIMEOUT = 30.0
-
-
-class _Register(ComputeArtifactSpec, _Body):
-    id: str = Field(validation_alias=AliasChoices("artifact_id", "id"))
-    require_verified: bool = True
-    overwrite: bool = True
-    timeout_s: _TIMEOUT = 30.0
-
-
-class _LibraryCall(_Body):
-    artifact_id: str
-    inputs: dict[str, Any] | None = None
-    timeout_s: _TIMEOUT = 30.0
-
-
-class _LibraryVerify(_Body):
-    artifact_id: str = ""
-    timeout_s: _TIMEOUT = 30.0
-
-
 def _load_json(body: bytes | bytearray) -> JsonValue:
     # The parser rejects malformed Unicode and non-JSON literals; the adapter rejects exponent overflow.
     return _JSON_VALUE.validate_python(from_json(body, allow_inf_nan=False))
@@ -149,31 +65,6 @@ def _read_output(root: Path, filename: str) -> bytes:
     if not data.startswith(_PNG_SIGNATURE):
         raise ValueError("Output is not a PNG file")
     return data
-
-
-def _with_artifact_urls(service: ComputeService, result: ComputeResult, *, always: bool = False) -> dict[str, Any]:
-    payload = result.model_dump(mode="json")
-    urls = [
-        _OUTPUT_URL + path.name
-        for item in payload["artifacts"]
-        if (path := Path(item)).parent == service.outputs_dir and _FILENAME.fullmatch(path.name)
-    ]
-    if always or urls:
-        payload["artifact_urls"] = urls
-    return payload
-
-
-def _eval_result(service: ComputeService, **kwargs: Any) -> dict[str, Any]:
-    return _with_artifact_urls(service, service.evaluate(**kwargs), always=True)
-
-
-def _library_call_result(service: ComputeService, **kwargs: Any) -> dict[str, Any]:
-    return _with_artifact_urls(service, service.library_call(**kwargs), always=False)
-
-
-def _register(service: ComputeService, **kwargs: Any) -> dict[str, Any]:
-    options = {name: kwargs.pop(name) for name in _REGISTER_OPTIONS}
-    return service.library_register(kwargs, **options)
 
 
 def _dump_mcp(model: BaseModel) -> dict[str, Any]:
@@ -228,6 +119,7 @@ class ComputeBundle:
         service = self._service
         mcp_server = self._mcp_server
         base = context.base_handler
+        make_route = context.route_factory
 
         class _Api(base):
             def write_error(self, status_code: int, **kwargs: Any) -> None:
@@ -245,9 +137,9 @@ class ComputeBundle:
                     raise web.HTTPError(400, reason="limit must be a nonnegative integer")
                 return limit
 
-            async def _run_body(self, schema: type[BaseModel], operation: Callable[..., Any]) -> None:
+            async def _run_operation(self, op: ComputeOperation) -> None:
                 try:
-                    body = schema.model_validate(_load_json(self._body))
+                    kwargs = op.validate(_load_json(self._body))
                 except ValidationError as exc:
                     error = exc.errors(include_input=False, include_context=False, include_url=False)[0]
                     field = ".".join(map(str, error["loc"]))
@@ -258,67 +150,51 @@ class ComputeBundle:
                 except (ValueError, RecursionError):
                     raise web.HTTPError(400, reason="Invalid JSON body") from None
                 try:
-                    result = await asyncio.to_thread(operation, **body.model_dump())
+                    raw_result = await asyncio.to_thread(op.service_call, service, **kwargs)
                 except FileExistsError:
                     raise web.HTTPError(409, reason="Artifact already exists") from None
                 except ValueError:
                     raise web.HTTPError(400, reason="Invalid compute input") from None
-                self.finish(result.model_dump(mode="json") if isinstance(result, ComputeResult) else result)
+                codec = HTTP_RESULT_CODECS.get(op.name, op.result_codec)
+                self.finish(codec(service, raw_result))
 
-        class _Status(_Api):
-            async def get(self) -> None:
-                self.finish(await asyncio.to_thread(service.status))
+        async def _status(h: _Api) -> dict[str, Any]:
+            return await COMPUTE_OPERATIONS["status"].invoke(service)
 
-        class _Post(_Api):
-            def initialize(self, schema: type[BaseModel], operation: Callable[..., Any]) -> None:
-                self._schema = schema
-                self._operation = operation
+        async def _library(h: _Api) -> dict[str, Any]:
+            return await COMPUTE_OPERATIONS["library_search"].invoke(service, {
+                "query": h.get_query_argument("q", ""), "category": h.get_query_argument("category", ""),
+                "engine": h.get_query_argument("engine", ""), "tag": h.get_query_argument("tag", ""),
+                "limit": h._limit(20),
+            })
 
-            async def post(self) -> None:
-                await self._run_body(self._schema, self._operation)
+        async def _library_item(h: _Api, artifact_id: str) -> dict[str, Any]:
+            try:
+                result = await asyncio.to_thread(service.library.get_artifact, artifact_id)
+            except ValueError:
+                raise web.HTTPError(400, reason="Invalid artifact ID") from None
+            if result is None:
+                raise web.HTTPError(404, reason="Artifact not found")
+            return result
 
-        class _Library(_Api):
-            async def get(self) -> None:
-                self.finish(await asyncio.to_thread(
-                    service.library_search, self.get_query_argument("q", ""),
-                    category=self.get_query_argument("category", ""),
-                    engine=self.get_query_argument("engine", ""), tag=self.get_query_argument("tag", ""),
-                    limit=self._limit(20),
-                ))
+        async def _library_action(h: _Api, action: str) -> tuple | None:
+            op = library_actions.get(action)
+            if op is None:
+                return 405, {"ok": False, "error": "Method not allowed"}, {"Allow": "GET"}
+            await h._run_operation(op)
 
-        class _LibraryItem(_Api):
-            async def get(self, artifact_id: str) -> None:
-                try:
-                    result = await asyncio.to_thread(service.library_get, artifact_id)
-                except ValueError:
-                    raise web.HTTPError(400, reason="Invalid artifact ID") from None
-                if result is None:
-                    raise web.HTTPError(404, reason="Artifact not found")
-                self.finish(result)
+        async def _receipts(h: _Api) -> dict[str, Any]:
+            records = await asyncio.to_thread(
+                service.library.list_receipts, kind=h.get_query_argument("kind", ""),
+                artifact_id=h.get_query_argument("artifact_id", ""), limit=h._limit(50),
+            )
+            return {"ok": True, "receipts": [r.model_dump(mode="json") for r in records]}
 
-            async def post(self, action: str) -> None:
-                route = library_actions.get(action)
-                if route is None:
-                    self.set_header("Allow", "GET")
-                    self.set_status(405)
-                    self.finish({"ok": False, "error": "Method not allowed"})
-                    return
-                await self._run_body(*route)
-
-        class _Receipts(_Api):
-            async def get(self) -> None:
-                records = await asyncio.to_thread(
-                    service.list_receipts, kind=self.get_query_argument("kind", ""),
-                    artifact_id=self.get_query_argument("artifact_id", ""), limit=self._limit(50),
-                )
-                self.finish({"ok": True, "receipts": [r.model_dump(mode="json") for r in records]})
-
-        class _Receipt(_Api):
-            async def get(self, receipt_id: str) -> None:
-                record = await asyncio.to_thread(service.get_receipt, receipt_id)
-                if record is None:
-                    raise web.HTTPError(404, reason="Receipt not found")
-                self.finish({"ok": True, "receipt": record.model_dump(mode="json")})
+        async def _receipt(h: _Api, receipt_id: str) -> dict[str, Any]:
+            record = await asyncio.to_thread(service.library.get_receipt, receipt_id)
+            if record is None:
+                raise web.HTTPError(404, reason="Receipt not found")
+            return {"ok": True, "receipt": record.model_dump(mode="json")}
 
         class _Output(_Api):
             async def get(self, filename: str) -> None:
@@ -425,27 +301,30 @@ class ComputeBundle:
                 self._reply({"id": request.id, "result": result})
 
         library_actions = {
-            "register": (_Register, lambda **kwargs: _register(service, **kwargs)),
-            "call": (_LibraryCall, lambda **kwargs: _library_call_result(service, **kwargs)),
-            "verify": (_LibraryVerify, service.library_verify),
+            "register": COMPUTE_OPERATIONS["library_register"],
+            "call": COMPUTE_OPERATIONS["library_call"],
+            "verify": COMPUTE_OPERATIONS["library_verify"],
         }
         posts = (
-            ("inspect", _Inspect, service.inspect),
-            ("quick", _Quick, service.quick_compute),
-            ("eval", _Eval, lambda **kwargs: _eval_result(service, **kwargs)),
-            ("verify", _Verify, service.verify_claim),
-            ("matrix", _Matrix, service.analyze_matrix),
-            ("sage", _Sage, service.run_sage),
-            ("lean/verify", _LeanVerify, service.lean_verify),
-            ("lean/goal", _LeanGoal, service.lean_goal),
+            ("inspect", "inspect"),
+            ("quick", "quick"),
+            ("eval", "eval"),
+            ("verify", "verify"),
+            ("matrix", "matrix"),
+            ("sage", "sage"),
+            ("lean/verify", "lean_verify"),
+            ("lean/goal", "lean_goal"),
         )
         return [
-            (r"/api/compute/status", _Status),
-            *((f"/api/compute/{path}", _Post, {"schema": schema, "operation": op}) for path, schema, op in posts),
-            (r"/api/compute/library", _Library),
-            (r"/api/compute/library/([A-Za-z0-9._-]+)", _LibraryItem),
-            (r"/api/compute/receipts", _Receipts),
-            (r"/api/compute/receipts/([A-Za-z0-9_-]+)", _Receipt),
+            (r"/api/compute/status", make_route(_Api, get=_status, name="_Status")),
+            *((f"/api/compute/{path}", type("_Post", (_Api,), {
+                "post": partialmethod(_Api._run_operation, COMPUTE_OPERATIONS[op_name]),
+            })) for path, op_name in posts),
+            (r"/api/compute/library", make_route(_Api, get=_library, name="_Library")),
+            (r"/api/compute/library/([A-Za-z0-9._-]+)",
+             make_route(_Api, get=_library_item, post=_library_action, name="_LibraryItem")),
+            (r"/api/compute/receipts", make_route(_Api, get=_receipts, name="_Receipts")),
+            (r"/api/compute/receipts/([A-Za-z0-9_-]+)", make_route(_Api, get=_receipt, name="_Receipt")),
             (rf"{_OUTPUT_URL}([^/]+)", _Output),
             (r"/mcp/compute/?", _Mcp),
         ]

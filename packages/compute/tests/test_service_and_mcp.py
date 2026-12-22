@@ -26,7 +26,7 @@ def test_service_eval_verify_matrix_library_and_receipts(tmp_path: Path) -> None
         ev2 = svc.evaluate("x = sp.Symbol('x'); result = sp.integrate(x**2 * sp.sin(x), x)")
         assert ev2.ok is True, ev2
         assert ev2.receipt_id.startswith("rcpt_")
-        rcpt = svc.get_receipt(ev2.receipt_id)
+        rcpt = svc.library.get_receipt(ev2.receipt_id)
         assert rcpt is not None and rcpt.result.receipt_id == ev2.receipt_id
 
         # 2. Input-health & counterexample refutation: matrix exponential non-commutativity.
@@ -52,7 +52,7 @@ def test_service_eval_verify_matrix_library_and_receipts(tmp_path: Path) -> None
         )
         rejected = svc.library_register(bad_spec, require_verified=True)
         assert rejected["ok"] is False and rejected["registered"] is False
-        assert svc.library_get("bad-sum-sq") is None
+        assert svc.library.get_artifact("bad-sum-sq") is None
 
         # 5. Valid GoSFAP artifact registers, passes regression cases, searches, calls, and re-verifies!
         good_spec = ComputeArtifactSpec(
@@ -81,7 +81,7 @@ def test_service_eval_verify_matrix_library_and_receipts(tmp_path: Path) -> None
         called = svc.library_call("sum-squares-exact", inputs={"n": 5})
         assert called.ok is True and called.normalized == "55"
         assert called.receipt_id.startswith("rcpt_")
-        call_rcpt = svc.get_receipt(called.receipt_id)
+        call_rcpt = svc.library.get_receipt(called.receipt_id)
         assert call_rcpt is not None and call_rcpt.artifact_id == "sum-squares-exact"
 
         recheck = svc.library_verify("sum-squares-exact")

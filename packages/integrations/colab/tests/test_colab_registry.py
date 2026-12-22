@@ -22,7 +22,7 @@ from mpcolab.upstream import upstream_server
 def test_generic_registry_n_accounts_and_explicit_default(tmp_path):
     accounts = tuple(acct(tmp_path, f"a{i}") for i in range(5))
     registry = load_registry(registry_file(tmp_path, accounts, "a3", "a0"))
-    assert registry.account_ids() == tuple(a.account_id for a in accounts)
+    assert tuple(a.account_id for a in registry.accounts) == tuple(a.account_id for a in accounts)
     assert registry.resolve().account_id == "a3"
     assert registry.legacy_account == "a0"
     assert registry.resolve("a4").account_id == "a4"
@@ -56,7 +56,7 @@ def test_registry_missing_unsafe_duplicate_and_ambiguous(tmp_path):
     with pytest.raises(AccountError, match="share"):
         Registry((a, replace(b, sessions=a.sessions)))
     path = registry_file(tmp_path, (a,))
-    assert load_registry(path).account_ids() == ("one",)  # Control: the same file loads at 0600.
+    assert tuple(a.account_id for a in load_registry(path).accounts) == ("one",)  # Control: the same file loads at 0600.
     path.chmod(0o644)
     with pytest.raises(AccountError, match="0600"):
         load_registry(path)

@@ -12,7 +12,7 @@ from typing import Any
 import uuid
 
 from mpcore.credentials import CredentialBroker
-from mpcore.fs import write_file_locked
+from mpcore.fs import load_json_object, write_file_locked, write_json_private
 from mpexplainer.runtime import (
     COMPUTE_SYSTEM_PROMPT, DEFAULT_SYSTEM_PROMPT, ClaudeExplainRuntime, ExplainRuntimeConfig,
     IcloudContextFormatter, IcloudMaterializer,
@@ -63,19 +63,16 @@ def normalize_ui_config(raw: Mapping[str, Any], settings: ExplainerSettings) -> 
 def load_ui_config(path: Path, settings: ExplainerSettings) -> dict[str, Any]:
     """Read the persisted explainer switches; a missing file yields defaults, a corrupt one raises."""
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        raw = {}
+        raw = load_json_object(path, missing={})
     except (OSError, ValueError) as exc:
         raise ValueError(f"Explainer config file is unreadable: {type(exc).__name__}") from None
-    return normalize_ui_config(raw if isinstance(raw, dict) else {}, settings)
+    return normalize_ui_config(raw, settings)
 
 
 def save_ui_config(path: Path, values: Mapping[str, Any]) -> None:
     """Atomically persist the explainer switches (mode 0600)."""
     payload = {key: values[key] for key in ("model_alias", "main_effort", *UI_CONFIG_DEFAULTS) if key in values}
-    write_file_locked(path, json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"),
-                      mode="atomic", file_mode=0o600)
+    write_json_private(path, payload)
 
 
 def ui_config_from_runtime(cfg: ExplainRuntimeConfig) -> dict[str, Any]:

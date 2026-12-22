@@ -10,7 +10,8 @@ from urllib.parse import urlsplit
 
 from tornado import iostream
 
-from mpcore.http_guard import IngressPolicy, _normalize_origin, check_fetch_metadata
+from mpcore.http_guard import IngressPolicy, _normalize_origin
+from mpworkspace.handler_base import check_browser_ingress
 from mpworkspace.proxy.settings import SubPortProxySpec
 
 _EMBED_FRAME_DESTS = frozenset({"iframe", "frame"})
@@ -145,27 +146,9 @@ def _check_subport_fetch_metadata(
                 return False, 403, "Origin not in allowlist"
         return True, 200, "same-site navigate embedding"
 
-    # A browser that sends an allowlisted Origin without Sec-Fetch-Site (older Safari / WebKit)
-    # passes just as on the main port (BaseHandler._check_ingress); foreign/opaque Origin is 403.
-    if not site and headers.get("Origin") is not None:
-        from mpcore.http_guard import check_ws_origin
-
-        try:
-            decision = check_ws_origin(headers, policy.allowed_origins)
-        except ValueError:
-            return False, 403, "invalid_origin"
-        return decision.allowed, decision.status_code, decision.reason
-
-    # Non-browser clients (no Fetch Metadata, no Origin) pass on every method, as on the main
-    # port and the legacy sub-ports; identity is still required afterwards.
-    decision = check_fetch_metadata(
-        method,
-        headers,
-        is_navigation=(upper in ("GET", "HEAD") and mode == "navigate"),
-        allow_missing_non_browser=True,
-        policy=policy,
+    return check_browser_ingress(
+        method, headers, is_navigation=(upper in ("GET", "HEAD") and mode == "navigate"), policy=policy,
     )
-    return decision.allowed, decision.status_code, decision.reason
 
 
 def _subport_identity(handler: Any, auth: Any) -> bool:

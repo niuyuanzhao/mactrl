@@ -2,56 +2,50 @@ import threading
 
 import pytest
 from mpcore.lease import LeaseRejectedError
-from mpgateway.admission import AdmissionBarrier, ReleaseStateMachine
+from mpgateway.admission import AdmissionBarrier
 from mpgateway.telemetry import BoundedTelemetrySink, PerfEvent
 
 
-def test_admission_and_release_fences():
+def test_admission_seals_only_after_active_requests_and_cleanup_finish():
     barrier = AdmissionBarrier(max_inflight=1, worker_generation="worker-a")
     active = barrier.try_enter("default")
     assert active is not None and barrier.try_enter("default") is None
-    release = ReleaseStateMachine(barrier)
-    grant = release.hold("operator", "worker-b")
-    assert release.state == "holding" and barrier.snapshot().state == "serving"
+    grant, draining = barrier.begin_drain("operator")
+    assert draining.state == "draining" and draining.owner == "operator" and draining.active == 1
     with pytest.raises(LeaseRejectedError):
         barrier.begin_drain("other")
-    with pytest.raises(LeaseRejectedError):
-        release.drain("operator", grant.generation + 1)
-    release.drain("operator", grant.generation)
     assert barrier.try_enter("default") is None
-    with pytest.raises(RuntimeError):
-        release.switch("operator", grant.generation)
+    with pytest.raises(RuntimeError, match="not drained"):
+        barrier.seal("operator", grant.generation)
     assert barrier.release(active.lease_id, cleanup_pending=True)
     assert not barrier.release(active.lease_id)
     assert barrier.try_enter("default") is None
-    with pytest.raises(RuntimeError):
-        release.switch("operator", grant.generation)
+    with pytest.raises(RuntimeError, match="not drained"):
+        barrier.seal("operator", grant.generation)
     assert barrier.finish_cleanup(active.lease_id)
     assert not barrier.finish_cleanup(active.lease_id)
-    release.switch("operator", grant.generation)
-    with pytest.raises(RuntimeError, match="generation"):
-        release.verify("operator", grant.generation, "worker-a")
-    assert release.state == "switching" and barrier.snapshot().state == "sealed"
     with pytest.raises(LeaseRejectedError):
-        release.verify("other", grant.generation, "worker-b")
-    release.verify("operator", grant.generation, "worker-b")
-    assert release.state == "verified"
+        barrier.seal("operator", grant.generation + 1)
+    with pytest.raises(LeaseRejectedError):
+        barrier.seal("other", grant.generation)
+    sealed = barrier.seal("operator", grant.generation)
+    assert sealed.state == "sealed" and sealed.worker_generation == "worker-a"
+    assert barrier.try_enter("default") is None
 
 
-def test_rolled_back_release_reopens_the_incumbent():
+def test_admission_resume_reopens_the_incumbent_and_fences_stale_generation():
     barrier = AdmissionBarrier(worker_generation="old")
-    release = ReleaseStateMachine(barrier)
-    grant = release.hold("operator", "new")
-    release.drain("operator", grant.generation)
-    release.switch("operator", grant.generation)
-    snapshot = release.rollback("operator", grant.generation)
-    assert release.state == "rolled_back" and snapshot.state == "serving" and snapshot.owner is None
+    grant, _ = barrier.begin_drain("operator")
+    barrier.seal("operator", grant.generation)
+    snapshot = barrier.resume("operator", grant.generation)
+    assert snapshot.state == "serving" and snapshot.owner is None and snapshot.worker_generation == "old"
+    admitted = barrier.try_enter("default")
+    assert admitted is not None and barrier.release(admitted.lease_id)
     replacement, _ = barrier.begin_drain("operator")
     assert replacement.generation > grant.generation
     with pytest.raises(LeaseRejectedError):
         barrier.resume("operator", grant.generation)
-
-
+    assert barrier.snapshot().state == "draining"
 
 
 def _event(event_id: str = "event") -> PerfEvent:

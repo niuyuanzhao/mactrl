@@ -16,10 +16,21 @@ from tornado import iostream, routing, web, websocket
 import websockets
 
 from mpcore.credentials import CredentialBroker
-from mpcore.http_guard import IngressPolicy, check_ws_origin
+from mpcore.http_guard import IngressPolicy
+from mpworkspace.handler_base import (
+    check_ws_origin_allowed,
+    identify_with_basic,
+    is_navigation_request,
+    prepare_bounded_body,
+)
 from mpworkspace.proxy import assets
 from mpworkspace.proxy.admin_session import WebAdminSession, is_session_set_cookie, needs_relogin
-from mpworkspace.proxy.code_owner import MAX_STATE_BYTES, CodeOwnerService, owner_query
+from mpworkspace.proxy.code_owner import (
+    MAX_STATE_BYTES,
+    CodeOwnerService,
+    cancel_owner_long_poll,
+    serve_owner_long_poll,
+)
 from mpworkspace.proxy.gate import (
     _check_subport_fetch_metadata,
     _host_allowed,
@@ -49,7 +60,7 @@ PROXY_BODY_LIMIT = 16 * 1024 * 1024
 REWRITE_BODY_LIMIT = 32 * 1024 * 1024
 WS_MAX_MESSAGE_BYTES = 32 * 1024 * 1024
 _CONTROL_BODY_LIMIT = MAX_STATE_BYTES + 64 * 1024
-_BODY_METHODS = frozenset({"POST", "PUT", "PATCH"})
+_BODY_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 _LOG = logging.getLogger(__name__)
 
 
@@ -86,24 +97,16 @@ class ProxyContext:
         )
 
 
-def _split_uri(uri: str) -> tuple[str, str]:
+def _proxy_target_url(upstream_url: str, uri: str, *, websocket: bool = False) -> str:
+    """Append the request URI to the upstream base verbatim (a leading ``//x`` stays a path)."""
     path, _, query = uri.partition("?")
     path = path.split("#", 1)[0]
-    return (path if path.startswith("/") else f"/{path}"), query
-
-
-def _proxy_target_url(upstream_url: str, uri: str) -> str:
-    """Append the request URI to the upstream base verbatim (a leading ``//x`` stays a path)."""
-    path, query = _split_uri(uri)
+    if not path.startswith("/"):
+        path = "/" + path
     up_parts = urlsplit(upstream_url)
-    base = urlunsplit((up_parts.scheme, up_parts.netloc, up_parts.path.rstrip("/"), "", ""))
+    scheme = ("wss" if up_parts.scheme == "https" else "ws") if websocket else up_parts.scheme
+    base = urlunsplit((scheme, up_parts.netloc, up_parts.path.rstrip("/"), "", ""))
     return f"{base}{path}" + (f"?{query}" if query else "")
-
-
-def _proxy_ws_url(upstream_url: str, uri: str) -> str:
-    target = _proxy_target_url(upstream_url, uri)
-    scheme, sep, rest = target.partition("://")
-    return ("wss" if scheme == "https" else "ws") + sep + rest
 
 
 async def _read_bounded(chunks: AsyncIterator[bytes], limit: int) -> tuple[bytes, bool]:
@@ -144,30 +147,6 @@ class _SubPortBaseHandler(web.RequestHandler):
         self._error_text = text
         raise web.HTTPError(status_code)
 
-    async def _identify(self) -> bytes | None:
-        """Serve entrance, loopback bypass and cookie first; then legacy Basic credentials (issues the cookie)."""
-        auth = self.ctx.auth
-        who = _subport_identity(self, auth)
-        if who:
-            return who if isinstance(who, bytes) else b"ok"
-        basic = getattr(auth, "basic_password", None)
-        password = basic(self) if callable(basic) else None
-        if password is None:
-            return None
-        if await asyncio.to_thread(auth.verify_password, password):
-            auth.set_session_cookie(self)
-            return b"ok"
-        await auth.delay_failure()
-        return None
-
-    def _is_navigation(self) -> bool:
-        if self.request.method not in ("GET", "HEAD"):
-            return False
-        mode = self.request.headers.get("Sec-Fetch-Mode")
-        if mode:
-            return mode == "navigate"
-        return "text/html" in self.request.headers.get("Accept", "")
-
     def _diag(self, authed: bool) -> None:
         mode = self.ctx.log_mode
         if mode == "off":
@@ -194,12 +173,12 @@ class _SubPortBaseHandler(web.RequestHandler):
         if not allowed:
             self._diag(bool(_subport_identity(self, self.ctx.auth)))
             self._deny(status_code, "" if reason.startswith("embed_only") else assets.CATALOG.message("proxy.forbidden"))
-        identity = await self._identify()
+        identity = await identify_with_basic(self, self.ctx.auth, asyncio.to_thread)
         if identity:
             self.current_user = identity
             self._diag(True)
             return True
-        if self._is_navigation():
+        if is_navigation_request(self.request):
             target = login_redirect_url(self.request, workspace_port=self.ctx.workspace_port,
                                         serve_entrance=serve_entrance)
             if target is not None:
@@ -243,8 +222,7 @@ class _CodeControlHandler(_SubPortBaseHandler):
 
     def on_connection_close(self) -> None:
         """Abandon a pending owner long poll when the browser disconnects."""
-        if self._wait_task is not None and not self._wait_task.done():
-            self._wait_task.cancel()
+        cancel_owner_long_poll(self)
 
     def _reply(self, payload: Mapping[str, Any]) -> None:
         self.set_header("Cache-Control", "no-store")
@@ -261,16 +239,9 @@ class _CodeControlHandler(_SubPortBaseHandler):
             return
         if action != "owner":
             raise web.HTTPError(404)
-        self._wait_task = asyncio.ensure_future(owner_query(
-            owner, self.get_query_argument("inst", None), now=self.get_query_argument("now", "") == "1",
-            timeout=self.get_query_argument("timeout", None)))
-        try:
-            reply = await self._wait_task
-        except asyncio.CancelledError:
-            return
-        except ValueError:
-            raise web.HTTPError(400) from None
-        self._reply(reply)
+        reply = await serve_owner_long_poll(self, owner)
+        if reply is not None:
+            self._reply(reply)
 
     async def post(self, action: str) -> None:
         """Handle claim (with bounded handover), state upload, and release notices (legacy replies)."""
@@ -332,16 +303,7 @@ class _HttpProxyHandler(_SubPortBaseHandler):
         """Gate the request and bound the streamed request body (16 MiB, the legacy buffer cap)."""
         if not await self._admit():
             return
-        conn = self.request.connection
-        if conn is not None:
-            conn.set_max_body_size(PROXY_BODY_LIMIT + 1024 * 1024)
-        content_len = self.request.headers.get("Content-Length")
-        if content_len is not None:
-            digits = content_len.strip()
-            if not digits.isdigit():
-                raise web.HTTPError(400)
-            if int(digits) > PROXY_BODY_LIMIT:
-                raise web.HTTPError(413)
+        self._body = prepare_bounded_body(self.request, PROXY_BODY_LIMIT)
 
     def data_received(self, chunk: bytes) -> None:
         """Accumulate the request body up to the proxy limit."""
@@ -591,10 +553,7 @@ class _WsProxyHandler(websocket.WebSocketHandler):
     def check_origin(self, origin: str) -> bool:
         """Require a trusted or listener-derived Origin; the Host header is ignored."""
         ws_origins = self.ctx.base_origins | (self._socket_origins or _listener_origins(self.request))
-        try:
-            return check_ws_origin({"Origin": origin}, ws_origins).allowed
-        except ValueError:
-            return False
+        return check_ws_origin_allowed({"Origin": origin}, ws_origins)
 
     def _check_cross_origin(self, check: Any) -> str | None:
         """Always consult check_origin when Origin is present; ignore Host and Sec-Fetch-Site.
@@ -663,7 +622,7 @@ class _WsProxyHandler(websocket.WebSocketHandler):
         headers = build_ws_upstream_headers(ctx.rules, ctx.broker, path, resolved=resolved, cookie=cookie)
         try:
             upstream = await websockets.connect(
-                _proxy_ws_url(ctx.spec.upstream_url, uri),
+                _proxy_target_url(ctx.spec.upstream_url, uri, websocket=True),
                 additional_headers=headers,
                 open_timeout=10.0,
                 close_timeout=5.0,

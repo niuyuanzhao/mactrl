@@ -24,7 +24,7 @@ import sys
 from typing import Any, TextIO
 
 from mpcore.paths import default_cache_dir_str, default_state_dir_str
-from mpcore.resource import ManifestError, ResourceSpec, SnapshotLoader
+from mpcore.resource import ManifestError, ResourceSpec, SnapshotLoader, _validate_value
 
 from .commands import COMMANDS, ExecFn, _dispatch, _parser, _print_steps, _wants_help
 from .gemini_web_login import DEFAULT_TIMEOUT_S, failure_event, run_login
@@ -32,7 +32,7 @@ from .lifecycle import ContainerManager, Ports
 from .manifest import wrapper_manifest
 from .phases import list_inventory, run_docker_phase, run_docker_sync
 from .settings import (
-    MODULE_NAME, ContainersSettings, ProfileView, load_profile_view, module_enabled, resolve_profile,
+    MODULE_NAME, ContainersSettings, ProfileView, module_enabled, resolve_profile,
 )
 
 _EXTRA_COMMANDS = ("inventory", "completions", "uninstall", "gemini-web")
@@ -59,7 +59,7 @@ def load_config_view(path: Path, *, environ: Mapping[str, str] | None = None) ->
 
     A standalone config file contains ``ContainersSettings`` fields directly (optionally plus
     ``state_dir`` / ``cache_dir`` / ``enabled_modules``). A profile-style file contains a nested
-    ``containers:`` mapping (loaded via ``load_profile_view``).
+    ``containers:`` mapping.
 
     When ``MACTRL_ENABLED_MODULES`` is set in the environment, it drives the effective
     ``enabled_modules`` list (D-17). When neither ``MACTRL_ENABLED_MODULES`` nor
@@ -75,10 +75,11 @@ def load_config_view(path: Path, *, environ: Mapping[str, str] | None = None) ->
         raise ManifestError(f"Configuration file {target} must contain a mapping.")
     env_modules = _parse_enabled_modules_env(environ)
     if "containers" in raw:
-        view = load_profile_view(target)
-        if env_modules:
-            return view.model_copy(update={"enabled_modules": env_modules})
-        return view
+        view = _validate_value(ResourceSpec(path=target, codec=codec, schema=ProfileView), raw)
+        return view.model_copy(update={
+            "config_dir": view.config_dir if view.config_dir is not None else str(target.resolve().parent),
+            "enabled_modules": env_modules or view.enabled_modules,
+        })
     data = dict(raw)
     state_dir = str(data.pop("state_dir", _DEFAULT_STATE_DIR))
     cache_dir = str(data.pop("cache_dir", _DEFAULT_CACHE_DIR))
@@ -142,73 +143,46 @@ def _split_global_args(argv: Sequence[str]) -> tuple[argparse.Namespace, list[st
     return argparse.Namespace(help=help_flag, wrapper_manifest=manifest_flag, config=config), words[idx:]
 
 
+_PHASE_DESCRIPTIONS = {
+    "sync": "Sync runtime config, data directories, and projections without starting containers.",
+    "upgrade": "Run the full container upgrade phase.",
+}
+
+
 def _subcommand_parser(cmd: str) -> argparse.ArgumentParser | None:
+    def _new(desc: str) -> argparse.ArgumentParser:
+        return argparse.ArgumentParser(prog=f"mactrl-docker {cmd}", description=desc, exit_on_error=False, allow_abbrev=False)
+
     if cmd == "inventory":
-        parser = argparse.ArgumentParser(
-            prog="mactrl-docker inventory",
-            description="Report declared stacks, images, runtime tools, and missing resources.",
-            exit_on_error=False,
-            allow_abbrev=False,
-        )
-        parser.add_argument("--json", action="store_true", dest="json_output")
-        return parser
-    if cmd == "sync":
-        parser = argparse.ArgumentParser(
-            prog="mactrl-docker sync",
-            description="Sync runtime config, data directories, and projections without starting containers.",
-            exit_on_error=False,
-            allow_abbrev=False,
-        )
-        parser.add_argument("--dry-run", action="store_true", dest="dry_run")
-        parser.add_argument("--json", action="store_true", dest="json_output")
-        parser.add_argument("stacks", nargs="*")
-        return parser
-    if cmd == "upgrade":
-        parser = argparse.ArgumentParser(
-            prog="mactrl-docker upgrade",
-            description="Run the full container upgrade phase.",
-            exit_on_error=False,
-            allow_abbrev=False,
-        )
-        parser.add_argument("--dry-run", action="store_true", dest="dry_run")
-        parser.add_argument("--json", action="store_true", dest="json_output")
-        parser.add_argument("stacks", nargs="*")
-        return parser
+        p = _new("Report declared stacks, images, runtime tools, and missing resources.")
+        p.add_argument("--json", action="store_true", dest="json_output")
+        return p
+    if cmd in _PHASE_DESCRIPTIONS:
+        p = _new(_PHASE_DESCRIPTIONS[cmd])
+        p.add_argument("--dry-run", action="store_true", dest="dry_run")
+        p.add_argument("--json", action="store_true", dest="json_output")
+        p.add_argument("stacks", nargs="*")
+        return p
     if cmd == "completions":
-        parser = argparse.ArgumentParser(
-            prog="mactrl-docker completions",
-            description="Emit shell completion candidates for subcommands or stacks.",
-            exit_on_error=False,
-            allow_abbrev=False,
-        )
-        parser.add_argument("kind", nargs="?", choices=("subcommands", "stacks"), default="subcommands")
-        return parser
+        p = _new("Emit shell completion candidates for subcommands or stacks.")
+        p.add_argument("kind", nargs="?", choices=("subcommands", "stacks"), default="subcommands")
+        return p
     if cmd == "uninstall":
-        parser = argparse.ArgumentParser(
-            prog="mactrl-docker uninstall",
-            description="Stop all managed container stacks cleanly when disabling mactrl-docker.",
-            exit_on_error=False,
-            allow_abbrev=False,
-        )
-        parser.add_argument("--dry-run", action="store_true", dest="dry_run")
-        parser.add_argument("--json", action="store_true", dest="json_output")
-        return parser
+        p = _new("Stop all managed container stacks cleanly when disabling mactrl-docker.")
+        p.add_argument("--dry-run", action="store_true", dest="dry_run")
+        p.add_argument("--json", action="store_true", dest="json_output")
+        return p
     if cmd == "gemini-web":
-        parser = argparse.ArgumentParser(
-            prog="mactrl-docker gemini-web", description="Renew a Gemini Web account in disposable Camoufox.",
-            exit_on_error=False, allow_abbrev=False,
-        )
-        parser.add_argument("operation", choices=("login",))
-        modes = parser.add_mutually_exclusive_group()
+        p = _new("Renew a Gemini Web account in disposable Camoufox.")
+        p.add_argument("operation", choices=("login",))
+        modes = p.add_mutually_exclusive_group()
         modes.add_argument("--timeout-s", type=float, help="Login deadline in seconds (default: 1200).")
         modes.add_argument("--cancel", dest="action", action="store_const", const="cancel",
                            help="Remove an abandoned helper and its data; does not signal another CLI.")
         modes.add_argument("--status", dest="action", action="store_const", const="status",
                            help="Report whether the helper is running or has leftovers.")
-        return parser
-    if cmd in COMMANDS:
-        return _parser(cmd, prog_prefix="mactrl-docker")
-    return None
+        return p
+    return _parser(cmd) if cmd in COMMANDS else None
 
 
 def _usage_text() -> str:
@@ -314,33 +288,8 @@ def main(
             out.write(json.dumps(data, indent=2) + "\n")
         return 0
 
-    if cmd == "sync":
-        if not module_enabled(view):
-            payload = {"name": "docker", "status": "skipped", "ok": True, "message": "Containers module disabled."}
-            out.write((json.dumps(payload) if parsed.json_output else "[skipped] containers: disabled") + "\n")
-            return 0
-        result = run_docker_sync(
-            view, dry_run=parsed.dry_run, ports=ports, home=home, stacks=parsed.stacks,
-        )
-        if parsed.json_output:
-            out.write(json.dumps(_phase_json(result)) + "\n")
-        else:
-            _print_steps(result.steps, out)
-        return 0 if result.ok else 1
-
-    if cmd == "upgrade":
-        if not module_enabled(view):
-            payload = {"name": "docker", "status": "skipped", "ok": True, "message": "Containers module disabled."}
-            out.write((json.dumps(payload) if parsed.json_output else "[skipped] containers: disabled") + "\n")
-            return 0
-        result = run_docker_phase(
-            view, dry_run=parsed.dry_run, ports=ports, home=home, stacks=parsed.stacks,
-        )
-        if parsed.json_output:
-            out.write(json.dumps(_phase_json(result)) + "\n")
-        else:
-            _print_steps(result.steps, out)
-        return 0 if result.ok else 1
+    if cmd in _PHASE_DESCRIPTIONS:
+        return _run_phase_cli(cmd, view, parsed, out=out, ports=ports, home=home)
 
     if cmd == "uninstall":
         resolved = resolve_profile(view, home=home, environ=None if ports is None else ports.environ)
@@ -381,6 +330,19 @@ def main(
     except (RuntimeError, OSError, ValueError) as exc:
         err.write(f"mactrl-docker {cmd}: {exc}\n")
         return 1
+
+
+def _run_phase_cli(cmd: str, view: ProfileView, parsed: argparse.Namespace, *, out: TextIO,
+                   ports: Ports | None, home: Path | None) -> int:
+    if not module_enabled(view):
+        payload = {"name": "docker", "status": "skipped", "ok": True, "message": "Containers module disabled."}
+        out.write((json.dumps(payload) if parsed.json_output else "[skipped] containers: disabled") + "\n")
+        return 0
+    result = (run_docker_sync if cmd == "sync" else run_docker_phase)(
+        view, dry_run=parsed.dry_run, ports=ports, home=home, stacks=parsed.stacks,
+    )
+    out.write(json.dumps(_phase_json(result)) + "\n") if parsed.json_output else _print_steps(result.steps, out)
+    return 0 if result.ok else 1
 
 
 def _gemini_web(view: ProfileView, action: str, timeout: float, out: TextIO, *,

@@ -10,7 +10,6 @@ from pathlib import Path
 from typing import Any
 
 from mpcore.paths import brew_prefix
-from mpcore.process import _leader_is_running
 
 from .models import EngineRun
 from .python_engine import _EVAL_SCRIPT, _JsonLineWorker
@@ -101,8 +100,7 @@ class SageComputeWorker(_JsonLineWorker):
         """Report executable availability and current liveness without starting Sage."""
         binary = find_sage_executable(self._sage_bin, env=self._env)
         fricas = find_fricas_executable(self._fricas_bin, env=self._env)
-        with self._lock:
-            running = self._process is not None and _leader_is_running(self._process)
+        running = self.is_running()
         return dict(available=binary is not None, binary=binary, fricas_available=fricas is not None,
                     fricas_binary=fricas, running=running)
 

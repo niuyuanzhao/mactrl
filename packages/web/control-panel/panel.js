@@ -12,6 +12,9 @@
 //   dispose()       release everything; the page is never reopened
 // Button-bound writes go through kit.postAction (one state machine for every legacy POST button).
 
+import { confirmInline, cancelInlineConfirmation, reconcileKeyed } from '../shared/ui.js';
+import { observeSnapshot } from '../shared/events.js';
+
 const SVGNS = 'http://www.w3.org/2000/svg';
 
 export const KIT_STRINGS = Object.freeze({
@@ -49,6 +52,7 @@ export function replyText(res, fallback = '') {
   return detail || error || res?.error || fallback;
 }
 
+/** Create the shared control-panel DOM, timer, observation, action and grid kit. */
 export function createPanelKit({
   document: doc,
   window: win = doc?.defaultView ?? null,
@@ -65,7 +69,11 @@ export function createPanelKit({
   }
   const timers = new Set();
   const repeats = new Set();
+  const observations = new Map();
+  const owners = new Set();
   let disposed = false;
+
+  const timerPort = { setTimeout: later, clearTimeout: cancel };
 
   function el(tag, className, text) {
     const node = doc.createElement(tag);
@@ -102,7 +110,7 @@ export function createPanelKit({
 
   function later(fn, ms) {
     if (disposed) return null;
-    const id = setTimer(() => {
+    const id = setTimer.call(win, () => {
       timers.delete(id);
       fn();
     }, ms);
@@ -113,12 +121,12 @@ export function createPanelKit({
   function cancel(id) {
     if (id === null || id === undefined) return;
     timers.delete(id);
-    clearTimer(id);
+    clearTimer.call(win, id);
   }
 
   function every(fn, ms) {
     if (disposed) return null;
-    const id = setRepeat(fn, ms);
+    const id = setRepeat.call(win, fn, ms);
     repeats.add(id);
     return id;
   }
@@ -126,7 +134,7 @@ export function createPanelKit({
   function cancelEvery(id) {
     if (id === null || id === undefined) return;
     repeats.delete(id);
-    clearRepeat(id);
+    clearRepeat.call(win, id);
   }
 
   // Show a transient label on a button, then restore the previous (or given) label.
@@ -138,57 +146,142 @@ export function createPanelKit({
     }, ms);
   }
 
-  // Two-step confirmation in place of the button: no native dialog (embedded web views may not
-  // implement confirm()). Resolves true only on an explicit Confirm click.
-  function askInline(btn, message) {
-    return new Promise((resolve) => {
-      const host = btn.parentNode;
-      const old = btn.textContent;
-      if (!host) {
-        resolve(false);
-        return;
-      }
-      btn.style.display = 'none';
-      const wrap = el('span', 'svc-ask');
-      const done = (value) => {
-        wrap.remove();
-        btn.style.display = '';
-        btn.textContent = old;
-        resolve(value);
-      };
-      wrap.append(
-        el('span', '', message),
-        button(KIT_STRINGS.cancel, '', '', () => done(false)),
-        button(KIT_STRINGS.confirm, 'warn', '', () => done(true)),
-      );
-      host.insertBefore(wrap, btn);
-    });
+  // Two-step confirmation in place of the button backed by shared/ui.js::confirmInline.
+  function askInline(btn, message, { owner = btn?.parentNode, detail, confirmLabel = KIT_STRINGS.confirm, cancelLabel = KIT_STRINGS.cancel } = {}) {
+    const host = btn?.parentNode;
+    if (!host || !owner?.isConnected || !btn.isConnected) return Promise.resolve(false);
+    const old = btn.textContent;
+    btn.style.display = 'none';
+    owners.add(owner);
+    const pending = confirmInline(owner, { anchor: btn, message, detail, confirmLabel, cancelLabel });
+    const slot = btn.nextSibling;
+    if (slot?.classList?.contains('inline-confirmation')) {
+      slot.classList.add('svc-ask');
+      const [ok, no] = slot.querySelectorAll('button');
+      if (ok && no) { ok.classList.add('warn'); slot.insertBefore(no, ok); }
+      if (btn.parentNode === host) host.insertBefore(slot, btn);
+    }
+    return pending.finally(() => { owners.delete(owner); btn.style.display = ''; btn.textContent = old; });
   }
 
-  // The legacy button-bound POST: busy label while in flight, then the server's reason on the
-  // button for a while (network failures: a plain "Failed"). Resolves the reply object on success,
-  // null otherwise; a 401 restores the button silently (the client's auth hook takes over).
-  async function postAction(path, body, btn, {
-    busy = '…', sliceAt = 40, failMs = 4000, networkMs = 2500, holdDisabled = false, timeoutMs,
-  } = {}) {
+  const cancelAsk = (owner) => { if (owner) { cancelInlineConfirmation(owner); owners.delete(owner); } };
+  const cancelObservation = (key) => {
+    if (key === undefined) { for (const c of observations.values()) c.abort(); observations.clear(); return; }
+    observations.get(key)?.abort(); observations.delete(key);
+  };
+
+  async function observe(key, load, publish, { onError } = {}) {
+    if (disposed) return null;
+    cancelObservation(key);
+    const ctl = new AbortController();
+    observations.set(key, ctl);
+    const current = () => !disposed && !ctl.signal.aborted && observations.get(key) === ctl;
+    try {
+      const result = await load({ signal: ctl.signal, current });
+      if (!current()) return null;
+      publish?.(result, { signal: ctl.signal, current });
+      return result;
+    } catch (error) {
+      if (current()) onError?.(error);
+      return null;
+    } finally {
+      if (observations.get(key) === ctl) observations.delete(key);
+    }
+  }
+
+  const pollSnapshot = (opts) => observeSnapshot({ ...opts, timers: timerPort });
+
+  function createFollow({ firstMs, intervalMs, max, active, read, onSample, onGiveUp }) {
+    let count = 0;
+    const obs = pollSnapshot({
+      firstMs, intervalMs, read, want: () => active() && count < max,
+      accept(res) {
+        if (onSample(res) === true) obs.suspend();
+        else if (++count >= max) onGiveUp?.();
+      },
+      onError() { if (++count >= max) onGiveUp?.(); },
+    });
+    return { start() { obs.suspend(); count = 0; obs.wake(); }, stop: obs.suspend, dispose: obs.dispose };
+  }
+
+  async function postAction(path, body, btn, { timeoutMs, confirm = null, interpret = null, after = null,
+    busy = '…', sliceAt = 40, failMs = 4000, networkMs = 2500, holdDisabled = false } = {}) {
+    if (disposed || !btn) return null;
+    if (confirm && (!(await askInline(btn, typeof confirm === 'string' ? confirm : confirm.message, typeof confirm === 'object' ? confirm : undefined)) || disposed || !btn.isConnected)) return null;
     const old = btn.textContent;
     btn.disabled = true;
-    btn.textContent = busy;
-    const res = await api.postJson(path, body, timeoutMs ? { timeoutMs } : undefined);
+    if (busy !== null) btn.textContent = busy;
+    let res;
+    try { res = await api.postJson(path, body, timeoutMs ? { timeoutMs } : undefined); }
+    catch (e) { res = { ok: false, kind: 'network', status: 0, data: null, error: e?.message || '' }; }
+    if (disposed) return null;
+    if (isAuth(res)) { btn.disabled = false; btn.textContent = old; return null; }
+    const got = typeof interpret === 'function' ? interpret(res, btn, old) : null;
+    if (got?.handled) return got.value ?? null;
     if (!holdDisabled) btn.disabled = false;
-    if (isAuth(res)) {
-      btn.disabled = false;
-      btn.textContent = old;
-      return null;
-    }
-    if (!res.ok) {
-      const why = res.kind === 'network' ? '' : replyText(res);
+    if (got ? !got.ok : !res?.ok) {
+      const why = got?.why ?? (res?.kind === 'network' ? '' : replyText(res));
+      const label = got?.label ?? (why ? KIT_STRINGS.failedWith(why).slice(0, sliceAt) : KIT_STRINGS.failed);
       btn.title = why;
-      flash(btn, why ? KIT_STRINGS.failedWith(why).slice(0, sliceAt) : KIT_STRINGS.failed,
-        why ? failMs : networkMs, { restore: old, enable: holdDisabled });
+      if (got?.persistLabel) { btn.textContent = label; if (holdDisabled) btn.disabled = false; }
+      else flash(btn, label, got?.delayMs ?? (why ? failMs : networkMs), { restore: old, enable: holdDisabled });
       return null;
     }
-    return res.data && typeof res.data === 'object' ? res.data : {};
+    const data = got?.data ?? (res?.data && typeof res.data === 'object' ? res.data : {});
+    if (typeof after === 'function') await after(data, res, { btn, old });
+    return data;
+  }
+
+  function card({ title, className = 'svc-rt', tag = 'section', titleTag = 'span', badge = null, headerExtras = [] } = {}) {
+    const node = el(tag, className), hd = el('div', 'rt-hd');
+    hd.append(clipped(titleTag, 'rt-nm', title), ...[badge, ...headerExtras].filter(Boolean));
+    node.appendChild(hd);
+    return { node, header: hd };
+  }
+
+  function listEditor({ hint, items, renderRow, createEmpty, addLabel, addAriaLabel, saveLabel, cancelLabel, onSave, onCancel }) {
+    const frag = doc.createDocumentFragment(), sec = el('section', 'svc-rt'), ul = el('ul'), add = el('div', 'svc-pick'), ft = el('div', 'svc-ft');
+    if (hint) frag.appendChild(el('div', 'svc-hd', hint));
+    items.forEach((item, i) => { const li = el('li'); li.appendChild(renderRow(item, i)); ul.appendChild(li); });
+    const addBtn = button(addLabel, '', '', () => createEmpty());
+    if (addAriaLabel) addBtn.setAttribute('aria-label', addAriaLabel);
+    add.appendChild(addBtn); sec.append(ul, add);
+    const save = button(saveLabel, '', '', () => onSave(save));
+    ft.append(save, button(cancelLabel, 'ghost', '', onCancel));
+    frag.append(sec, ft);
+    return frag;
+  }
+
+  function renderGrid({ kind = 'table', className = '', ariaLabel = '', corner = '', columns = [], rows = [], rowHeader = null, cell } = {}) {
+    const colLabel = (c) => (typeof c === 'string' ? c : c.label);
+    if (kind === 'matrix') {
+      const wrap = el('div', className), head = el('div', 'er eh');
+      head.append(el('span', 'en', corner), ...columns.map((c) => el('span', 'eh-col', colLabel(c))));
+      wrap.appendChild(head);
+      rows.forEach((row, r) => {
+        const line = el('div', 'er');
+        if (rowHeader) line.appendChild(rowHeader(row, r));
+        columns.forEach((col, c) => line.appendChild(cell(row, col, r, c)));
+        wrap.appendChild(line);
+      });
+      return wrap;
+    }
+    const table = el('table', className);
+    if (ariaLabel) table.setAttribute('aria-label', ariaLabel);
+    const th = (text, scope) => { const n = el('th', '', text); n.setAttribute('scope', scope); return n; };
+    const fill = (node, v) => { if (typeof v === 'string') node.textContent = v; else if (v && v !== node) node.appendChild(v); return node; };
+    const thead = el('thead'), hr = el('tr'), tbody = el('tbody');
+    if (corner != null) hr.appendChild(th(corner, 'col'));
+    for (const col of columns) hr.appendChild(th(colLabel(col), 'col'));
+    thead.appendChild(hr);
+    rows.forEach((row, r) => {
+      const tr = el('tr');
+      if (rowHeader) { const h = th('', 'row'); tr.appendChild(fill(h, rowHeader(row, h, r))); }
+      columns.forEach((col, c) => { const td = el('td'); tr.appendChild(fill(td, cell(row, col, td, r, c))); });
+      tbody.appendChild(tr);
+    });
+    table.append(thead, tbody);
+    return table;
   }
 
   // Page-level error: wrapped in .err so grid containers span it across every column.
@@ -207,10 +300,11 @@ export function createPanelKit({
 
   function dispose() {
     disposed = true;
-    for (const id of timers) clearTimer(id);
-    for (const id of repeats) clearRepeat(id);
-    timers.clear();
-    repeats.clear();
+    cancelObservation();
+    for (const owner of [...owners]) cancelInlineConfirmation(owner);
+    owners.clear();
+    for (const id of timers) cancel(id);
+    for (const id of repeats) cancelEvery(id);
   }
 
   return {
@@ -228,7 +322,16 @@ export function createPanelKit({
     cancelEvery,
     flash,
     askInline,
+    cancelAsk,
+    observe,
+    cancelObservation,
+    pollSnapshot,
+    createFollow,
     postAction,
+    card,
+    listEditor,
+    renderGrid,
+    reconcileKeyed,
     failIn,
     pageHidden,
     isAuth,

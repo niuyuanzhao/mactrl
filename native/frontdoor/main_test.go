@@ -865,3 +865,243 @@ func TestChunkWriteTimeoutReleasesStalledReader(t *testing.T) {
 	receive(t, started)
 	waitStatus(t, g, func(s status) bool { return s.Active == 0 })
 }
+
+func TestQueuedAndStoredBytesAcrossAdmissionAndLateSpoolCancel(t *testing.T) {
+	t.Run("active-retains-stored-not-queued", func(t *testing.T) {
+		finish, release := unblock()
+		arrived := make(chan struct{})
+		g, front := fixture(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == healthPath {
+				workerHealth(w, "worker-2")
+				return
+			}
+			close(arrived)
+			_, _ = io.Copy(io.Discard, r.Body)
+			<-finish
+			w.WriteHeader(http.StatusNoContent)
+		}), func(c *config) {
+			c.maxQueued = 2
+			c.maxQueuedBytes = 10
+		})
+		defer release()
+
+		change(t, g, "hold", controlBody("release-1", "worker-1"))
+		first := send(t, front, http.MethodPost, "/first", strings.NewReader("123456"), context.Background())
+		waitStatus(t, g, func(s status) bool { return s.Queued == 1 && s.QueuedBytes == 6 && s.StoredBytes == 6 })
+
+		change(t, g, "switching", controlBody("release-1", "worker-1"))
+		change(t, g, "activate", activation("release-1", "worker-2", g.cfg.target))
+		receive(t, arrived)
+		waitStatus(t, g, func(s status) bool { return s.Active == 1 && s.Queued == 0 && s.QueuedBytes == 0 && s.StoredBytes == 6 })
+
+		// Remaining spool budget reflects the active request's retained storedBytes (10 - 6 = 4).
+		overflow := receive(t, send(t, front, http.MethodPost, "/over", strings.NewReader("12345"), context.Background()))
+		expect(t, overflow, http.StatusServiceUnavailable, "queue_bytes_limit")
+		waitStatus(t, g, func(s status) bool { return s.Active == 1 && s.Queued == 0 && s.QueuedBytes == 0 && s.StoredBytes == 6 })
+
+		release()
+		expect(t, receive(t, first), http.StatusNoContent, "")
+		waitStatus(t, g, func(s status) bool { return s.Active == 0 && s.Queued == 0 && s.QueuedBytes == 0 && s.StoredBytes == 0 })
+	})
+
+	t.Run("expired-head-pumped-mid-spool-releases-once", func(t *testing.T) {
+		dir, err := os.MkdirTemp("/tmp", "frontdoor-spool-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(dir) })
+		g, err := newGate(config{
+			controlSocket: filepath.Join(dir, "control.sock"), target: "http://127.0.0.1:1",
+			generation: "worker-1", maxActive: 1, maxQueued: 4, maxQueuedBytes: 64,
+			maxBodyBytes: 32, retryAfterSec: 5, queueTimeout: testTimeout,
+			uploadTimeout: testTimeout, dialTimeout: testTimeout,
+			ResponseHeaderTimeout: testTimeout, WriteChunkTimeout: testTimeout,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Hold gate, queue an uploading head, and queue a second request with a known charge.
+		change(t, g, "hold", controlBody("release-1", "worker-1"))
+		headCtx, cancelHead := context.WithCancel(context.Background())
+		headRes, _, err := g.admit(headCtx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tailRes, _, err := g.admit(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer g.release(tailRes)
+
+		file, err := os.CreateTemp(g.spoolDir, "head-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer file.Close()
+		_ = os.Remove(file.Name())
+
+		// Pump removes the expired head while its body.Read is still delivering a chunk.
+		firstChunk := true
+		body := &UploadBody{
+			body: &hookReadCloser{read: func(p []byte) (int, error) {
+				if firstChunk {
+					firstChunk = false
+					return copy(p, "abc"), nil
+				}
+				cancelHead()
+				// Trigger pumpLocked via cancel->serving while head is mid-read.
+				change(t, g, "cancel", controlBody("release-1", "worker-1"))
+				return copy(p, "defg"), nil
+			}},
+			controller: http.NewResponseController(httptest.NewRecorder()),
+			deadline:   time.Now().Add(testTimeout),
+			timeoutErr: errUploadTimeout,
+		}
+		// Charge tailRes 10 bytes so any double subtraction underflows visibly.
+		g.mu.Lock()
+		tailRes.bytes = 10
+		g.queuedBytes += 10
+		g.storedBytes += 10
+		g.mu.Unlock()
+
+		if err := g.spool(headRes, file, body); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected cancellation after pumped read, got %v", err)
+		}
+		s := g.snapshot()
+		if s.Queued != 1 || s.QueuedBytes != 10 || s.StoredBytes != 17 {
+			t.Fatalf("mid-spool evicted head accounting mismatch: %+v", s)
+		}
+		g.release(headRes)
+		s = g.snapshot()
+		if s.Queued != 1 || s.QueuedBytes != 10 || s.StoredBytes != 10 {
+			t.Fatalf("post-release accounting drifted (double subtraction?): %+v", s)
+		}
+	})
+}
+
+type hookReadCloser struct {
+	read func([]byte) (int, error)
+}
+
+func (h *hookReadCloser) Read(p []byte) (int, error) { return h.read(p) }
+func (h *hookReadCloser) Close() error               { return nil }
+
+type deadlineSpyWriter struct {
+	header     http.Header
+	deadlines  []time.Time
+	setErr     error
+	writeErr   error
+	flushErr   error
+	wroteCode  int
+	writeCalls int
+	flushCalls int
+}
+
+func (w *deadlineSpyWriter) Header() http.Header {
+	if w.header == nil {
+		w.header = make(http.Header)
+	}
+	return w.header
+}
+func (w *deadlineSpyWriter) WriteHeader(code int) { w.wroteCode = code }
+func (w *deadlineSpyWriter) Write(p []byte) (int, error) {
+	w.writeCalls++
+	if w.writeErr != nil {
+		return 0, w.writeErr
+	}
+	return len(p), nil
+}
+func (w *deadlineSpyWriter) FlushError() error {
+	w.flushCalls++
+	return w.flushErr
+}
+func (w *deadlineSpyWriter) SetWriteDeadline(d time.Time) error {
+	w.deadlines = append(w.deadlines, d)
+	return w.setErr
+}
+
+func TestFilteredResponseWriterDeadlineBracket(t *testing.T) {
+	newWriter := func(spy *deadlineSpyWriter) (*filteredResponseWriter, context.Context) {
+		ctx, cancel := context.WithCancelCause(context.Background())
+		return &filteredResponseWriter{
+			ResponseWriter: spy,
+			controller:     http.NewResponseController(spy),
+			timeout:        50 * time.Millisecond,
+			cancel:         cancel,
+		}, ctx
+	}
+	checkBracket := func(t *testing.T, spy *deadlineSpyWriter, wantOps int) {
+		t.Helper()
+		if len(spy.deadlines) != wantOps*2 {
+			t.Fatalf("deadline transitions=%d want %d", len(spy.deadlines), wantOps*2)
+		}
+		for i := 0; i < len(spy.deadlines); i += 2 {
+			if spy.deadlines[i].IsZero() || !spy.deadlines[i+1].IsZero() {
+				t.Fatalf("pair %d not armed then cleared: %v -> %v", i/2, spy.deadlines[i], spy.deadlines[i+1])
+			}
+		}
+	}
+
+	t.Run("arms-and-clears-header-write-flush", func(t *testing.T) {
+		spy := &deadlineSpyWriter{}
+		fw, ctx := newWriter(spy)
+		fw.Header().Set("X-Internal-Secret", "drop")
+		fw.Header().Set("Connection", "close")
+		fw.WriteHeader(http.StatusOK)
+		if spy.wroteCode != http.StatusOK || fw.Header().Get("X-Internal-Secret") != "" || fw.Header().Get("Connection") != "close" {
+			t.Fatalf("final header filtering failed: code=%d headers=%v", spy.wroteCode, fw.Header())
+		}
+		if n, err := fw.Write([]byte("ok")); err != nil || n != 2 {
+			t.Fatalf("Write=%d,%v", n, err)
+		}
+		if err := fw.FlushError(); err != nil {
+			t.Fatalf("FlushError=%v", err)
+		}
+		if ctx.Err() != nil {
+			t.Fatalf("unexpected cancel: %v", context.Cause(ctx))
+		}
+		checkBracket(t, spy, 3)
+	})
+
+	t.Run("arm-error-cancels-and-skips-op", func(t *testing.T) {
+		armErr := errors.New("deadline_unsupported")
+		spy := &deadlineSpyWriter{setErr: armErr}
+		fw, ctx := newWriter(spy)
+		fw.WriteHeader(http.StatusOK)
+		if spy.wroteCode != 0 {
+			t.Fatalf("WriteHeader ran despite arm failure: %d", spy.wroteCode)
+		}
+		if _, err := fw.Write([]byte("x")); !errors.Is(err, armErr) || spy.writeCalls != 0 {
+			t.Fatalf("Write did not short-circuit: err=%v calls=%d", err, spy.writeCalls)
+		}
+		if err := fw.FlushError(); !errors.Is(err, armErr) || spy.flushCalls != 0 {
+			t.Fatalf("FlushError did not short-circuit: err=%v calls=%d", err, spy.flushCalls)
+		}
+		if !errors.Is(context.Cause(ctx), armErr) {
+			t.Fatalf("expected arm error cancel cause, got %v", context.Cause(ctx))
+		}
+	})
+
+	t.Run("write-and-flush-errors-clear-and-cancel", func(t *testing.T) {
+		writeErr := errors.New("broken_pipe")
+		spyW := &deadlineSpyWriter{writeErr: writeErr}
+		fwW, ctxW := newWriter(spyW)
+		if _, err := fwW.Write([]byte("x")); !errors.Is(err, writeErr) {
+			t.Fatalf("Write error=%v", err)
+		}
+		if !errors.Is(context.Cause(ctxW), writeErr) {
+			t.Fatalf("Write error did not cancel: %v", context.Cause(ctxW))
+		}
+		checkBracket(t, spyW, 1)
+
+		flushErr := errors.New("flush_timeout")
+		spyF := &deadlineSpyWriter{flushErr: flushErr}
+		fwF, ctxF := newWriter(spyF)
+		fwF.Flush()
+		if !errors.Is(context.Cause(ctxF), flushErr) {
+			t.Fatalf("Flush error did not cancel: %v", context.Cause(ctxF))
+		}
+		checkBracket(t, spyF, 1)
+	})
+}

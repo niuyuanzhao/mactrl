@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Mapping
 from copy import deepcopy
+from dataclasses import dataclass
 import re
-from typing import Any, Literal, Protocol
+from typing import Any, Protocol
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -22,81 +23,6 @@ from mpgateway.codecs import (
     openai_responses_to_anthropic,
 )
 from mpgateway.config import CandidateSpec
-
-TextDialect = Literal["structured_text_only", "permissive_text"]
-
-
-def _iter_text_blocks(container: Any, dialect: TextDialect) -> Iterator[str]:
-    if isinstance(container, str):
-        yield container
-        return
-    if not isinstance(container, Sequence) or isinstance(container, (bytes, bytearray)):
-        return
-    allowed = ("text",) if dialect == "structured_text_only" else ("text", "input_text", None)
-    for block in container:
-        if isinstance(block, Mapping) and block.get("type") in allowed:
-            text = block.get("text")
-            if isinstance(text, str):
-                yield text
-
-
-def extract_text_blocks(container: Any, *, dialect: TextDialect = "structured_text_only") -> list[str]:
-    """Return qualifying text in wire order without recursing into other block kinds."""
-    return list(_iter_text_blocks(container, dialect))
-
-
-def contains_casefold(container: Any, needle: str, *, dialect: TextDialect = "structured_text_only") -> bool:
-    folded = needle.casefold()
-    return not folded or any(folded in text.casefold() for text in _iter_text_blocks(container, dialect))
-
-
-def first_nonblank_startswith(
-    container: Any, prefix: str, *, dialect: TextDialect = "structured_text_only"
-) -> bool:
-    for text in _iter_text_blocks(container, dialect):
-        if stripped := text.lstrip():
-            return stripped.startswith(prefix)
-    return False
-
-
-class PromptClauseSpec(BaseModel):
-    """Ordered lookup keys and an explicit fallback for one prompt clause."""
-
-    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
-
-    section: str
-    field: str
-    section_aliases: tuple[str, ...] = ()
-    field_aliases: tuple[str, ...] = ()
-    priority_field: str | None = None
-    priority_field_aliases: tuple[str, ...] = ()
-    fallback: str = ""
-
-
-def _first_text(section: Mapping[str, Any], fields: tuple[str, ...]) -> str | None:
-    for field in fields:
-        text = section.get(field)
-        if isinstance(text, str) and text.strip():
-            return text
-    return None
-
-
-def load_prompt_clause(spec: PromptClauseSpec, source: Mapping[str, Any]) -> str:
-    """Resolve a clause and optional priority suffix from the same source section."""
-    for key in (spec.section, *spec.section_aliases):
-        section = source.get(key)
-        if not isinstance(section, Mapping):
-            continue
-        text = _first_text(section, (spec.field, *spec.field_aliases))
-        if text is not None:
-            priority = (
-                _first_text(section, (spec.priority_field, *spec.priority_field_aliases))
-                if spec.priority_field is not None
-                else None
-            )
-            return f"{text}\n{priority}" if priority is not None else text
-    return spec.fallback
-
 
 class ProviderRequest(BaseModel):
     model_config = ConfigDict(hide_input_in_errors=True)
@@ -221,44 +147,69 @@ class PassthroughAdapter:
         return None
 
 
+@dataclass(frozen=True, slots=True)
+class _Translation:
+    dialect: str
+    encode: Callable[..., dict[str, Any]]
+    decode: Callable[..., dict[str, Any]]
+    stream: type[OpenAIChatSseToAnthropic | OpenAIResponsesSseToAnthropic | GeminiSseToAnthropic]
+    model_url: Callable[..., str] | None = None
+    omit_choice_for: str | None = None
+
+
+_TRANSLATIONS = {
+    "openai_chat": _Translation(
+        "openai", anthropic_to_openai_chat, openai_chat_to_anthropic, OpenAIChatSseToAnthropic,
+        omit_choice_for="gemini",
+    ),
+    "openai_responses": _Translation(
+        "responses", anthropic_to_openai_responses, openai_responses_to_anthropic, OpenAIResponsesSseToAnthropic,
+    ),
+    "gemini": _Translation(
+        "gemini", anthropic_to_gemini, gemini_to_anthropic, GeminiSseToAnthropic, model_url=_gemini_request_url,
+    ),
+}
+
+
 class _TranslatingAdapter:
-    """Shared base for adapters translating Anthropic payloads to another wire dialect."""
+    """Apply the selected dialect's request, response and stream codecs."""
 
-    name: str = ""
-    _target_dialect: str = ""
-
-    def _translate(self, payload: Mapping[str, Any], candidate: CandidateSpec) -> dict[str, Any]:
-        raise NotImplementedError
-
-    def _decode_to_anthropic(self, upstream_body: Mapping[str, Any], model: str) -> dict[str, Any]:
-        raise NotImplementedError
-
-    def _new_anthropic_stream_translator(self, model: str) -> Any:
-        raise NotImplementedError
+    _translation: _Translation
 
     def prepare_request(
         self, candidate: CandidateSpec, dialect: str, payload: Mapping[str, Any], *, secret: str | None = None
     ) -> ProviderRequest:
-        if dialect == self._target_dialect:
-            return PassthroughAdapter().prepare_request(candidate, dialect, payload, secret=secret)
+        """Preserve same-wire payloads or encode them for this adapter's endpoint."""
+        spec = self._translation
+        if spec.model_url is not None:
+            body = deepcopy(dict(payload)) if dialect == spec.dialect else spec.encode(payload, model=candidate.model)
+            url = spec.model_url(candidate.base_url, candidate.model, stream=bool(payload.get("stream", False)))
+        else:
+            if dialect == spec.dialect:
+                return PassthroughAdapter().prepare_request(candidate, dialect, payload, secret=secret)
+            url = request_url(candidate.base_url, spec.dialect)
+            body = spec.encode(payload, model=candidate.model, effort=candidate.effort)
+            if candidate.provider == spec.omit_choice_for:
+                body.pop("tool_choice", None)
         return ProviderRequest(
-            url=request_url(candidate.base_url, self._target_dialect),
-            headers=_auth_headers(candidate, secret=secret),
-            body=self._translate(payload, candidate),
-            dialect=self._target_dialect,
-            candidate_id=candidate.id,
+            url=url, headers=_auth_headers(candidate, secret=secret),
+            body=body, dialect=spec.dialect, candidate_id=candidate.id,
         )
 
     def decode_json(
         self, client_dialect: str, upstream_body: Mapping[str, Any], model: str
     ) -> dict[str, Any]:
+        """Decode for Anthropic clients; leave other response dialects unchanged."""
         if client_dialect == "anthropic":
-            return self._decode_to_anthropic(upstream_body, model)
+            return self._translation.decode(upstream_body, model=model)
         return dict(upstream_body)
 
-    def create_stream_translator(self, client_dialect: str, model: str) -> Any | None:
+    def create_stream_translator(
+        self, client_dialect: str, model: str,
+    ) -> OpenAIChatSseToAnthropic | OpenAIResponsesSseToAnthropic | GeminiSseToAnthropic | None:
+        """Return a fresh stream translator only for Anthropic clients."""
         if client_dialect == "anthropic":
-            return self._new_anthropic_stream_translator(model)
+            return self._translation.stream(model=model)
         return None
 
 
@@ -266,69 +217,21 @@ class OpenAIChatAdapter(_TranslatingAdapter):
     """Translate Anthropic Messages payloads into OpenAI Chat Completions requests."""
 
     name = "openai_chat"
-    _target_dialect = "openai"
-
-    def _translate(self, payload: Mapping[str, Any], candidate: CandidateSpec) -> dict[str, Any]:
-        body = anthropic_to_openai_chat(payload, model=candidate.model, effort=candidate.effort)
-        if candidate.provider == "gemini":
-            body.pop("tool_choice", None)
-        return body
-
-    def _decode_to_anthropic(self, upstream_body: Mapping[str, Any], model: str) -> dict[str, Any]:
-        return openai_chat_to_anthropic(upstream_body, model=model)
-
-    def _new_anthropic_stream_translator(self, model: str) -> OpenAIChatSseToAnthropic:
-        return OpenAIChatSseToAnthropic(model=model)
+    _translation = _TRANSLATIONS[name]
 
 
 class OpenAIResponsesAdapter(_TranslatingAdapter):
     """Translate Anthropic Messages payloads into OpenAI Responses API requests."""
 
     name = "openai_responses"
-    _target_dialect = "responses"
-
-    def _translate(self, payload: Mapping[str, Any], candidate: CandidateSpec) -> dict[str, Any]:
-        return anthropic_to_openai_responses(payload, model=candidate.model, effort=candidate.effort)
-
-    def _decode_to_anthropic(self, upstream_body: Mapping[str, Any], model: str) -> dict[str, Any]:
-        return openai_responses_to_anthropic(upstream_body, model=model)
-
-    def _new_anthropic_stream_translator(self, model: str) -> OpenAIResponsesSseToAnthropic:
-        return OpenAIResponsesSseToAnthropic(model=model)
+    _translation = _TRANSLATIONS[name]
 
 
-class GeminiAdapter:
+class GeminiAdapter(_TranslatingAdapter):
     """Translate Anthropic Messages payloads into Google Gemini generateContent requests."""
 
     name = "gemini"
-
-    def prepare_request(
-        self, candidate: CandidateSpec, dialect: str, payload: Mapping[str, Any], *, secret: str | None = None
-    ) -> ProviderRequest:
-        if dialect == "gemini":
-            body = deepcopy(dict(payload))
-        else:
-            body = anthropic_to_gemini(payload, model=candidate.model)
-        stream = bool(payload.get("stream", False))
-        return ProviderRequest(
-            url=_gemini_request_url(candidate.base_url, candidate.model, stream=stream),
-            headers=_auth_headers(candidate, secret=secret),
-            body=body,
-            dialect="gemini",
-            candidate_id=candidate.id,
-        )
-
-    def decode_json(
-        self, client_dialect: str, upstream_body: Mapping[str, Any], model: str
-    ) -> dict[str, Any]:
-        if client_dialect == "anthropic":
-            return gemini_to_anthropic(upstream_body, model=model)
-        return dict(upstream_body)
-
-    def create_stream_translator(self, client_dialect: str, model: str) -> GeminiSseToAnthropic | None:
-        if client_dialect == "anthropic":
-            return GeminiSseToAnthropic(model=model)
-        return None
+    _translation = _TRANSLATIONS[name]
 
 
 class ProviderRegistry:

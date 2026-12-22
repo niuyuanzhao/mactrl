@@ -18,9 +18,15 @@ from mpcli.legacy import LEGACY_NAMES
 from mpcli.main import app
 from mpcli.phases import PhaseResult, PhaseSpec, coerce_result, run_phase_spec, run_sync
 from mpcli.plugins import (
-    ExternalCommandSpec, ExternalPhaseSpec, discover_manifest, expand_argv, merge_phase_order, run_external_command,
+    ExternalCommandSpec, ExternalPhaseSpec, discover_manifest, expand_argv, plan_phase_order, run_external_command,
     run_external_phase,
 )
+
+@pytest.fixture(autouse=True)
+def isolate_profile_environment(monkeypatch):
+    for key in ("MACTRL_PROFILE", "MACCTL_PROFILE", "MACTRL_CONFIG_DIR"):
+        monkeypatch.delenv(key, raising=False)
+
 
 BUILTIN_ORDER = [
     "plugins-fetch", "brew-upgrade", "unquarantine", "brew-cleanup", "prune-cask-installers",
@@ -277,7 +283,7 @@ def test_phases_command_lists_builtin_and_profile_external_phases(tmp_path, monk
     assert by_name["ext-absent"]["module"] == "not installed"
 
 
-def test_merge_phase_order_honors_before_after_and_detects_cycles():
+def test_plan_phase_order_honors_before_after_and_detects_cycles():
     builtin = [PhaseSpec("a", "m:a"), PhaseSpec("b", "m:b"), PhaseSpec("c", "m:c")]
     ext = [
         ExternalPhaseSpec(name="after-a", argv=["/bin/true"], after="a"),
@@ -285,24 +291,24 @@ def test_merge_phase_order_honors_before_after_and_detects_cycles():
         ExternalPhaseSpec(name="tail-1", argv=["/bin/true"]),
         ExternalPhaseSpec(name="tail-2", argv=["/bin/true"]),
     ]
-    merged = [s.name for s in merge_phase_order(builtin, ext)]
+    merged = [s.name for s in plan_phase_order(builtin, ext).phases]
     assert merged.index("a") < merged.index("after-a") < merged.index("b")
     assert merged.index("before-c") < merged.index("c")
     assert merged[-2:] == ["tail-1", "tail-2"]
 
     with pytest.raises(ValueError, match="Cycle detected"):
-        merge_phase_order(builtin, [
+        plan_phase_order(builtin, [
             ExternalPhaseSpec(name="x", argv=["/bin/true"], after="y"),
             ExternalPhaseSpec(name="y", argv=["/bin/true"], after="x"),
         ])
 
     with pytest.raises(ValueError, match="Cycle detected"):
-        merge_phase_order(builtin, [
+        plan_phase_order(builtin, [
             ExternalPhaseSpec(name="impossible", argv=["/bin/true"], after="c", before="a"),
         ])
 
     # Unknown anchors are treated as soft edges (ignored rather than raising ValueError).
-    from mpcli.plugins import IgnoredPhaseEdge, plan_phase_order
+    from mpcli.plugins import IgnoredPhaseEdge
 
     soft_plan = plan_phase_order(builtin, [ExternalPhaseSpec(name="x", argv=["/bin/true"], after="nope")])
     assert [s.name for s in soft_plan.phases] == ["a", "b", "c", "x"]

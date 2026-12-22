@@ -1213,54 +1213,71 @@ export function fitBandVertically({
     return finalize(solvedState);
   };
 
-  // Layer 4: tight leading (100% full math size).
-  const tightWin = tryVariantOn(working, { lineHeightPx: tightLineH, displayPadPx: 0 });
-  if (tightWin) return winWith(tightWin);
-
-  if (!allowCompact) {
-    cleanupAll();
-    return null;
+  const variants = [{ lineHeightPx: tightLineH, displayPadPx: 0 }];
+  if (allowCompact) {
+    // Layer 5: scale math down while KEEPING displayMode=true first (preserves `\tag{}` and display
+    // typography), then try compactDisplay only as a last resort when displayMode still overflows.
+    const hasDisplay = working.items.some((it) => it.kind === 'display');
+    const proseRows = working.items.reduce((n, it) => n + (it.kind === 'display' ? 0 : (it.rows?.length ?? 1)), 0);
+    const estProseH = proseRows * tightLineH;
+    const curMathH = Math.max(1, working.needH - estProseH);
+    const availMathH = working.availH - estProseH;
+    const hScale = availMathH > 0 ? (availMathH / curMathH) * 0.95 : MIN_MATH_SCALE;
+    const wScale = (checkWidth && working.needW > maxWidth && working.needW > 0)
+      ? (maxWidth / working.needW) * 0.96
+      : 1;
+    const estScale = Math.max(MIN_MATH_SCALE, Math.min(0.92, hScale, wScale));
+    for (const compact of (hasDisplay ? [false, true] : [false])) {
+      if (compact) variants.push({ compactDisplay: true, lineHeightPx: tightLineH, displayPadPx: 0 });
+      variants.push({ compactDisplay: compact, lineHeightPx: tightLineH, displayPadPx: 0, mathScale: estScale });
+      if (estScale > MIN_MATH_SCALE) {
+        variants.push({ compactDisplay: compact, lineHeightPx: tightLineH, displayPadPx: 0, mathScale: MIN_MATH_SCALE });
+      }
+    }
   }
-
-  // Layer 5: scale math down while KEEPING displayMode=true first (preserves `\tag{}` and display
-  // typography), then try compactDisplay only as a last resort when displayMode still overflows.
-  const hasDisplay = working.items.some((it) => it.kind === 'display');
-  const proseRows = working.items.reduce((n, it) => n + (it.kind === 'display' ? 0 : (it.rows?.length ?? 1)), 0);
-  const estProseH = proseRows * tightLineH;
-  const curMathH = Math.max(1, working.needH - estProseH);
-  const availMathH = working.availH - estProseH;
-  const hScale = availMathH > 0 ? (availMathH / curMathH) * 0.95 : MIN_MATH_SCALE;
-  const wScale = (checkWidth && working.needW > maxWidth && working.needW > 0)
-    ? (maxWidth / working.needW) * 0.96
-    : 1;
-  const estScale = Math.max(MIN_MATH_SCALE, Math.min(0.92, hScale, wScale));
-
-  const tryScales = (compact) => {
-    if (compact) {
-      const fullCompact = tryVariantOn(working, { compactDisplay: true, lineHeightPx: tightLineH, displayPadPx: 0 });
-      if (fullCompact) return fullCompact;
-    }
-    const scaled = tryVariantOn(working, {
-      compactDisplay: compact, lineHeightPx: tightLineH, displayPadPx: 0, mathScale: estScale,
-    });
-    if (scaled) return scaled;
-    if (estScale > MIN_MATH_SCALE) {
-      const minScaled = tryVariantOn(working, {
-        compactDisplay: compact, lineHeightPx: tightLineH, displayPadPx: 0, mathScale: MIN_MATH_SCALE,
-      });
-      if (minScaled) return minScaled;
-    }
-    return null;
-  };
-
-  // Keep displayMode first; only try compactDisplay if displayMode still cannot fit.
-  const dispScaled = tryScales(false);
-  if (dispScaled) return winWith(dispScaled);
-  if (hasDisplay) {
-    const compactWin = tryScales(true);
-    if (compactWin) return winWith(compactWin);
+  for (const opts of variants) {
+    const win = tryVariantOn(working, opts);
+    if (win) return winWith(win);
   }
 
   cleanupAll();
   return null;
+}
+
+/**
+ * Measure and fit a single reflow band candidate offscreen using `buildBandDOM` + `fitBandVertically`.
+ * Shared by primary needy-first band solving and page-region co-solving.
+ */
+export function measureBandCandidate({
+  band,
+  buildOpts,
+  layer,
+  metas,
+  ch,
+  fontPx,
+  claimedRows,
+  protectedRows,
+  measureWidth,
+  maxWidth,
+  allowCompact,
+}) {
+  const initial = buildOpts(band, {});
+  if (!initial) return null;
+  initial.block.style.visibility = 'hidden';
+  layer.appendChild(initial.block);
+  return fitBandVertically({
+    band,
+    built: initial,
+    layer,
+    metas,
+    ch,
+    fontPx,
+    claimedRows,
+    measureHeight: (el) => el.getBoundingClientRect().height,
+    measureWidth,
+    maxWidth,
+    protectedRows,
+    rebuild: (b, opts) => buildOpts(b, opts),
+    allowCompact,
+  });
 }

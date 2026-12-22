@@ -218,9 +218,8 @@ export function createNoteActions({ api, controller, kit, md, confirm, openKbNot
     const excluded = ev.context_excluded === true;
     const b = kit.button(excluded ? T.contextRestore : T.contextExclude, 'ctl-xs cc-link', T.contextControlTitle, async () => {
       b.disabled = true;
-      const res = await post(explainRoutes.eventContext, { eid: eid(), event_id: ev.id, excluded: !excluded }, T.contextUpdateFailed);
-      b.disabled = false;
-      if (res.ok) controller.applyContextUpdate(res.data);
+      try { await controller.setContextExcluded(ev.id, !excluded); }
+      finally { b.disabled = false; }
     });
     b.setAttribute('data-action', excluded ? 'context-restore' : 'context-exclude');
     parent.appendChild(b);
@@ -229,9 +228,7 @@ export function createNoteActions({ api, controller, kit, md, confirm, openKbNot
   async function deleteFailedTurn(eventId) {
     if (!eventId) return { ok: false };
     if (!await confirm(T.deleteFailedConfirm, T.delete)) return { ok: false, reason: 'declined' };
-    const res = await post(explainRoutes.eventDelete, { eid: eid(), event_id: eventId }, T.deleteFailed);
-    if (res.ok) controller.applyRemovedEvents(res.data);
-    return res;
+    return controller.deleteFailedTurn(eventId);
   }
 
   function failedSummary(userEv, errors, standalone) {

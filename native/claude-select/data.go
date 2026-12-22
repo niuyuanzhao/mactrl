@@ -342,19 +342,39 @@ func recordLaunchMode(stateDir, mode, cwd, sid string) {
 	_ = writeFileAtomic(target, payload)
 }
 
-func runSQLiteJSON(dbPath, query string) ([]byte, error) {
-	if !isRegularFile(dbPath) {
-		return nil, os.ErrNotExist
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), sqliteTimeout)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, sqlite3Bin, "-readonly", "-json", "-cmd", ".timeout 500", dbPath, query)
+func execSQLiteJSON(ctx context.Context, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, sqlite3Bin, args...)
 	var stdout bytes.Buffer
 	cmd.Stdout = &stdout
 	if err := cmd.Run(); err != nil {
 		return nil, err
 	}
 	return bytes.TrimSpace(stdout.Bytes()), nil
+}
+
+func runSQLiteJSON(dbPath, query string) ([]byte, error) {
+	if !isRegularFile(dbPath) {
+		return nil, os.ErrNotExist
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), sqliteTimeout)
+	defer cancel()
+	// Fast path: read-only open creates no sidecar files and succeeds on rollback DBs and active WAL DBs.
+	out, err := execSQLiteJSON(ctx, "-readonly", "-json", "-cmd", ".timeout 500", dbPath, query)
+	if err == nil {
+		return out, nil
+	}
+	// Cleanly-closed WAL databases without a -shm file fail -readonly with SQLITE_CANTOPEN (14);
+	// open with PRAGMA query_only=ON so SQLite may initialize -shm while rejecting any writes.
+	out, err = execSQLiteJSON(ctx, "-json", "-cmd", ".timeout 500", "-cmd", "PRAGMA query_only = ON;", dbPath, query)
+	if err == nil {
+		return out, nil
+	}
+	// Read-only filesystem fallback when no uncheckpointed WAL frames exist.
+	if walInfo, walErr := os.Stat(dbPath + "-wal"); errors.Is(walErr, os.ErrNotExist) || (walErr == nil && walInfo.Size() == 0) {
+		immURI := (&url.URL{Scheme: "file", Path: dbPath, RawQuery: "mode=ro&immutable=1"}).String()
+		return execSQLiteJSON(ctx, "-json", "-cmd", ".timeout 500", immURI, query)
+	}
+	return nil, err
 }
 
 func fileURIToPath(uri string) string {

@@ -594,6 +594,105 @@ def test_compaction_request_too_long_is_split_and_reattached(tmp_path: Path, tra
     assert app.state.health.cooldowns() == {}
 
 
+def test_compaction_recovers_on_gemini_web_context_window_and_server_review(tmp_path: Path) -> None:
+    from mpgateway.failures import from_http as parse
+
+    gw_msg = ("\u8d26\u53f7\u4e0a\u4e0b\u6587\u7a97\u53e3\u4e3a 1048576 tokens\uff0c"
+              "\u5f53\u524d\u8bf7\u6c42\u9700\u8981 1499822 tokens")
+    gw_body = error_body("invalid_request_error", gw_msg)
+    parsed = parse(400, gw_body)
+    assert parsed is not None
+    assert parsed.category == "too_long"
+    assert parsed.context_limit == 1048576 and parsed.context_tokens == 1499822
+
+    # Unrelated invalid_request_error must stay fatal, never misclassified as too_long.
+    bad_req = parse(400, error_body("invalid_request_error", "bad parameter"))
+    assert bad_req is not None and bad_req.category == "fatal"
+
+    history = [
+        {"role": "user", "content": "turn 1 " + "x" * 400},
+        {"role": "assistant", "content": "ack 1"},
+        {"role": "user", "content": "turn 2 " + "y" * 400},
+        {"role": "assistant", "content": "ack 2"},
+    ]
+    directive = {"role": "user", "content": "Summarize the conversation."}
+
+    # 1) Gemini Web Chinese context-window 400 triggers split-and-reattach instead of fatal abort.
+    gw_dir = tmp_path / "gw"
+    gw_dir.mkdir()
+    transport = FakeTransport(
+        (400, gw_body),
+        (200, sse(message_events({"type": "text", "text": "PREFIX"}))),
+        (200, sse(message_events({"type": "text", "text": "MERGED"}))),
+    )
+    app = build(gw_dir, transport)
+
+    async def call_gw():
+        async with client(app) as c:
+            return await c.post(
+                "/v1/messages",
+                json={"model": "main", "max_tokens": 64, "stream": True, "messages": [*history, directive]},
+                headers={"x-claude-code-request-class": "compaction", "x-claude-code-session-id": "s-gw"},
+            )
+
+    reply = run(call_gw())
+    assert reply.status_code == 200 and b"MERGED" in reply.content and len(transport.calls) == 3
+
+    # 2) Non-compaction main request hitting Gemini Web context-window 400 normalizes to Anthropic too_long.
+    main_dir = tmp_path / "main"
+    main_dir.mkdir()
+    t_main = FakeTransport((400, gw_body))
+    app_main = build(main_dir, t_main)
+
+    async def call_main():
+        async with client(app_main) as c:
+            return await c.post(
+                "/v1/messages",
+                json={"model": "main", "max_tokens": 64, "stream": True, "messages": history},
+                headers={"x-claude-code-request-class": "main", "x-claude-code-session-id": "s-main"},
+            )
+
+    reply_main = run(call_main())
+    assert reply_main.status_code == 400
+    assert reply_main.headers["x-ucp-route-error"] == "too_long"
+    assert reply_main.json()["error"]["message"] == "prompt is too long: 1499822 tokens > 1048576 maximum"
+
+    # 3) Native Claude compaction with Auto-Mode server-review headers still splits and reattaches.
+    rev_dir = tmp_path / "rev"
+    rev_dir.mkdir()
+    routes = """\
+routes:
+  main:
+    - upstream: claude/sonnet-4
+      provider: anthropic
+"""
+    t_rev = FakeTransport(
+        (400, error_body("invalid_request_error", "prompt is too long: 2000 tokens > 1000 maximum")),
+        (200, sse(message_events({"type": "text", "text": "REV_PREFIX"}))),
+        (200, sse(message_events({"type": "text", "text": "REV_FINAL"}))),
+    )
+    app_rev = build(rev_dir, t_rev, routes=routes)
+
+    async def call_rev():
+        async with client(app_rev) as c:
+            return await c.post(
+                "/v1/messages",
+                json={
+                    "model": "main", "max_tokens": 64, "stream": True,
+                    "messages": [*history, directive],
+                    "safeguards": [{"type": "dangerous_tool_use"}],
+                },
+                headers={
+                    "x-claude-code-request-class": "compaction",
+                    "x-claude-code-session-id": "s-rev",
+                    "anthropic-beta": "dangerous-tool-use-2026-09-03",
+                },
+            )
+
+    reply_rev = run(call_rev())
+    assert reply_rev.status_code == 200 and b"REV_FINAL" in reply_rev.content and len(t_rev.calls) == 3
+
+
 def test_cross_dialect_streams_are_translated_event_by_event(tmp_path: Path) -> None:
     from mpgateway.routing import InboundRequest
 

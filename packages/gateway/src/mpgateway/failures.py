@@ -84,6 +84,12 @@ _GOOGLE_CONTEXT = re.compile(
     r"\AThe input token count exceeds the maximum number of tokens allowed\s*\(?(\d+)\)?"
     r"(?:;\s*input token count:\s*(\d+))?\.?\Z"
 )
+# Gemini Web bridge message when an account's context window cannot hold the request.
+_GEMINI_WEB_CONTEXT = re.compile(
+    "\\A\u8d26\u53f7\u4e0a\u4e0b\u6587\u7a97\u53e3\u4e3a\\s+(\\d+)\\s+tokens[\uff0c,]\\s*"
+    "\u5f53\u524d\u8bf7\u6c42\u9700\u8981\\s+(\\d+)\\s+tokens\\.?\\Z",
+    re.I,
+)
 _HTTP_LOCAL = re.compile(r"\Ahttp_(\d{3})(?:\b|_)")
 _DURATION = re.compile(r"\A(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)?\Z")
 _AISTUDIO_USAGE_LIMIT = re.compile(
@@ -459,7 +465,12 @@ def from_payload(payload: Any, *, status: int = 0, headers: Mapping[str, str] | 
               and _CONTEXT_COMPAT.search(message) is not None)
     google_context = (_GOOGLE_CONTEXT.fullmatch(message) if status in (0, 200, 400) and not explicit
                       and code == 400 and error.get("status") == "INVALID_ARGUMENT" else None)
-    compat = compat or google_context is not None
+    gemini_web_context = (
+        _GEMINI_WEB_CONTEXT.fullmatch(message.strip())
+        if status in (0, 200, 400) and not explicit and code is None and kind in (None, "invalid_request_error")
+        else None
+    )
+    compat = compat or google_context is not None or gemini_web_context is not None
     credit_compat = (status in (0, 200, 400) and not explicit and not compat and code is None
                      and kind in (None, "invalid_request_error") and _CREDIT_COMPAT.search(message) is not None)
     virtual_key_inactive = (
@@ -493,6 +504,9 @@ def from_payload(payload: Any, *, status: int = 0, headers: Mapping[str, str] | 
     elif google_context:
         context_tokens = int(google_context[2]) if google_context[2] else None
         context_limit = int(google_context[1])
+    elif gemini_web_context:
+        context_tokens = int(gemini_web_context[2])
+        context_limit = int(gemini_web_context[1])
     else:
         context_tokens = _positive_int(error.get("context_tokens")) if context else None
         context_limit = _positive_int(error.get("context_limit")) if context else None

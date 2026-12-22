@@ -524,6 +524,73 @@ func TestDirectSQLiteAndProjectsAndSessions(t *testing.T) {
 	}
 }
 
+func TestDirectSQLiteWALCleanCloseAndReadOnlyDir(t *testing.T) {
+	home := t.TempDir()
+	proj := filepath.Join(home, "projWAL")
+	if err := os.MkdirAll(proj, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	now := float64(1700000000)
+
+	// Seed WAL-mode AGY and Codex DBs and close cleanly so no -shm/-wal files remain.
+	agyDB := filepath.Join(home, ".gemini", "antigravity-cli", "conversation_summaries.db")
+	execSQLite(t, agyDB, `
+		PRAGMA journal_mode = WAL;
+		CREATE TABLE conversation_summaries (
+			conversation_id TEXT, parent_conversation_id TEXT, title TEXT,
+			step_count INTEGER, last_modified_time TEXT, workspace_uris TEXT, app_data_dir TEXT
+		);
+		INSERT INTO conversation_summaries VALUES
+			('agy-wal-1', '', 'AGY WAL Session', 12, '2023-11-14T22:10:00Z', '["file://`+proj+`"]', 'antigravity-cli');
+	`)
+	codexDB := filepath.Join(home, ".codex", "state_5.sqlite")
+	execSQLite(t, codexDB, `
+		PRAGMA journal_mode = WAL;
+		CREATE TABLE threads (id TEXT, cwd TEXT, name TEXT, title TEXT, preview TEXT, updated_at INTEGER, archived INTEGER);
+		INSERT INTO threads VALUES ('codex-wal-1', '`+proj+`', 'Codex WAL Session', '', '', 1699999950, 0);
+	`)
+	for _, sidecar := range []string{agyDB + "-shm", agyDB + "-wal", codexDB + "-shm", codexDB + "-wal"} {
+		_ = os.Remove(sidecar)
+	}
+
+	agy := listAgySessions(proj, home, 10, now)
+	if len(agy) != 1 || agy[0].SID != "agy-wal-1" || !agy[0].IsCWDMatch {
+		t.Fatalf("WAL clean-close listAgySessions = %+v", agy)
+	}
+	codex := listCodexSessions(proj, home, 10, now)
+	if len(codex) != 1 || codex[0].SID != "codex-wal-1" || !codex[0].IsCWDMatch {
+		t.Fatalf("WAL clean-close listCodexSessions = %+v", codex)
+	}
+	if got := directSessionTitle("agy", "agy-wal-1", home); got != "AGY WAL Session" {
+		t.Fatalf("WAL directSessionTitle(agy) = %q", got)
+	}
+
+	// Verify read-only directory fallback (no -shm/-wal and unwritable parent dir).
+	roDir := filepath.Join(home, "ro-wal")
+	roDB := filepath.Join(roDir, "state_5.sqlite")
+	execSQLite(t, roDB, `
+		PRAGMA journal_mode = WAL;
+		CREATE TABLE t(val TEXT);
+		INSERT INTO t VALUES ('ok');
+	`)
+	_ = os.Remove(roDB + "-shm")
+	_ = os.Remove(roDB + "-wal")
+	if err := os.Chmod(roDB, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(roDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(roDir, 0o755)
+		_ = os.Chmod(roDB, 0o644)
+	})
+	raw, err := runSQLiteJSON(roDB, "SELECT val FROM t;")
+	if err != nil || !strings.Contains(string(raw), `"ok"`) {
+		t.Fatalf("read-only dir WAL runSQLiteJSON = (%q, %v)", string(raw), err)
+	}
+}
+
 func TestBrowseDirMkdirRmdirAndAttachOpenWindows(t *testing.T) {
 	home := t.TempDir()
 	stateDir := filepath.Join(home, "state")

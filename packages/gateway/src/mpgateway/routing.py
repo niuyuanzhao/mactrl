@@ -954,18 +954,23 @@ class RouteRunner:
     async def _compaction_call(self, state: _RunState, probe: ContextProbe, candidate: CandidateSpec,
                                body: dict[str, Any], headers: dict[str, str], route_name: str,
                                content_deadline: float | None, recovery_cfg: Mapping[str, Any], *,
-                               binding: Any = None, original: Mapping[str, Any] | None = None) -> dict[str, Any]:
+                               binding: Any = None, original: Mapping[str, Any] | None = None,
+                               force_stream: bool = True) -> tuple[dict[str, Any], dict[str, Any]]:
         """One compaction attempt; a too-long (or splittable rate) failure is recovered by split-and-reattach."""
         recovery = state.recovery
         if recovery is None:
             recovery = CompactionRecovery(max_calls=int(recovery_cfg.get("max_calls", 8)), split_on_rate=True)
             state.recovery = recovery
+        meta_by_id: dict[int, dict[str, Any]] = {}
 
         async def execute(part: dict[str, Any]) -> AttemptResult:
             try:
-                return AttemptResult(message=await self._aggregate_call(candidate, part, headers, route_name=route_name,
-                                                                        content_deadline=content_deadline, binding=binding,
-                                                                        original=original))
+                msg, meta = await self._aggregate_call_meta(
+                    candidate, part, headers, route_name=route_name, content_deadline=content_deadline,
+                    binding=binding, original=original, force_stream=force_stream,
+                )
+                meta_by_id[id(msg)] = meta
+                return AttemptResult(message=msg)
             except CandidateFailure as exc:
                 if self._is_agy_content_rejection(candidate, exc.failure):
                     recovery.remaining = 0
@@ -996,7 +1001,7 @@ class RouteRunner:
             state.log.setdefault("metadata", {})["compaction_recovery"] = recovery.events[-8:]
         if result.failure is not None or result.message is None:
             raise CandidateFailure(result.failure or local("aggregation_returned_none", phase="aggregate"))
-        return result.message
+        return result.message, meta_by_id.get(id(result.message), {})
 
     async def _search_call(self, candidate: CandidateSpec, body: dict[str, Any], *, model: str, kind: str,
                            request: InboundRequest, cache: Mapping[str, Any], route_name: str) -> dict[str, Any]:
@@ -1774,7 +1779,7 @@ class RouteRunner:
                                                          native_search=native_search)
                 content_deadline = self.source_gate.content_deadline(candidate.channel)
                 live = (self.settings.live_streaming and request.stream and request.path == "/v1/messages"
-                        and not request.automode_protocol and not (state.recovering and not subscription_review))
+                        and not request.automode_protocol and not state.recovering)
                 force_stream = not (subscription_review and not request.stream)
                 agg_meta: dict[str, Any] = {}
                 safeguard_updates: list[Any] | None = [] if subscription_review else None
@@ -1810,10 +1815,14 @@ class RouteRunner:
                             continue
                         handed_off = True
                         return outcome
-                    if state.recovering and not subscription_review:
-                        message = await self._compaction_call(state, probe, call_candidate, shaped, headers,
-                                                              route_name, content_deadline, recovery_cfg,
-                                                              binding=harness_binding, original=candidate_body)
+                    if state.recovering:
+                        message, agg_meta = await self._compaction_call(
+                            state, probe, call_candidate, shaped, headers, route_name, content_deadline, recovery_cfg,
+                            binding=harness_binding, original=None if native_search else candidate_body,
+                            force_stream=force_stream,
+                        )
+                        if safeguard_updates is not None:
+                            safeguard_updates.extend(agg_meta.get("safeguard_updates") or [])
                     elif request.automode_protocol and automode_deadline is not None:
                         remaining = max(0.01, automode_deadline - time.monotonic())
                         pending_candidates = (
@@ -1875,9 +1884,15 @@ class RouteRunner:
                                         continue
                                     handed_off = True
                                     return outcome
-                                message, agg_meta = await self._aggregate_call_meta(
-                                    call_candidate, stripped_body, stripped_headers, route_name=route_name,
-                                    content_deadline=content_deadline, force_stream=force_stream)
+                                if state.recovering:
+                                    message, agg_meta = await self._compaction_call(
+                                        state, probe, call_candidate, stripped_body, stripped_headers,
+                                        route_name, content_deadline, recovery_cfg, force_stream=force_stream,
+                                    )
+                                else:
+                                    message, agg_meta = await self._aggregate_call_meta(
+                                        call_candidate, stripped_body, stripped_headers, route_name=route_name,
+                                        content_deadline=content_deadline, force_stream=force_stream)
                                 safeguard_updates = []
                             except asyncio.CancelledError:
                                 settle_cancel(shaped=stripped_body)

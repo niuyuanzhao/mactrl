@@ -258,3 +258,30 @@ def test_21346_stock_main_and_tutorials_discarded_completely():
     res = audit_compiled_agy_request({"system": out, "messages": []}, check_tools=False)
     assert res.ok, res.violations
 
+
+def test_optional_work_efficiently_and_terminal_sandbox_verbatim_and_away_summary_scrubbed():
+    we = "<work_efficiently>\nBatch parallel tool calls.\n</work_efficiently>"
+    ts = "<terminal_sandbox>\nPrefer literal values over shell variable expansions (`$VAR`, `${VAR}`) where practical.\n</terminal_sandbox>"
+    tpl = "\n".join((_BASE[0], ts, _BASE[1], we, _BASE[2], _BASE[3]))
+
+    # With run_command active, BOTH <terminal_sandbox> and <work_efficiently> are preserved verbatim.
+    out_with_cmd = project_cli_system(
+        "A user kicked off a Claude Code agent and stepped away.\n• Anthropic API: \"401\"",
+        tpl,
+        {"read_file", "run_command"},
+    )
+    assert ts in out_with_cmd
+    assert we in out_with_cmd
+    assert "Claude Code" not in out_with_cmd
+    assert "Anthropic API" not in out_with_cmd
+
+    # Without run_command, <terminal_sandbox> is omitted while <work_efficiently> stays.
+    out_no_cmd = project_cli_system(_ID, tpl, {"read_file"})
+    assert ts not in out_no_cmd
+    assert we in out_no_cmd
+
+    # Non-VAR ${HOME} inside <terminal_sandbox> is still rejected as an unsafe placeholder.
+    bad_ts = "<terminal_sandbox>\nHome is ${HOME}.\n</terminal_sandbox>"
+    out_bad = project_cli_system(_ID, "\n".join((_BASE[0], bad_ts, _BASE[1], _BASE[2], _BASE[3])), {"run_command"})
+    assert "<terminal_sandbox>" not in out_bad
+

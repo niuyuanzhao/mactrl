@@ -150,7 +150,25 @@ _NOOP_EXTRA_DEFAULTS: dict[str, dict[str, tuple[Any, ...]]] = {
     "write_file": {"Append": (False,)},
     "invoke_subagent": {"Model": ("inherit",), "Workspace": ("inherit",)},
 }
-_SAFE_LOG_SCALAR_KEYS = frozenset(("StartLine", "EndLine", "ByteOffset", "WaitMsBeforeAsync", "DurationSeconds", "Action"))
+# Safe optional native CLI parameters preserved when present in the sampled CLI profile
+# so wire tool schemas stay faithful to the installed Antigravity CLI without changing
+# core client semantics.
+CLI_SAFE_OPTIONAL_PARAMS: dict[str, frozenset[str]] = {
+    "read_file": frozenset({"ImageOptions"}),
+    "run_command": frozenset({"NotificationTimeoutSeconds"}),
+    "write_file": frozenset({"ArtifactMetadata"}),
+    "edit_file": frozenset({"ArtifactMetadata"}),
+    "invoke_subagent": frozenset({"Model", "Workspace"}),
+    "run_workflow": frozenset({"Cwd", "WaitMsBeforeAsync"}),
+}
+# Optional native CLI parameters preserved ONLY when the client tool declares a compatible
+# counterpart property (wire_key -> (client_key, expected_client_types)).
+CLI_CLIENT_OPTIONAL_PARAMS: dict[str, dict[str, tuple[str, tuple[str, ...]]]] = {
+    "read_file": {"DocumentOptions": ("pages", ("string",))},
+    "run_command": {"BypassSandbox": ("dangerouslyDisableSandbox", ("boolean",))},
+    "search_web": {"domain": ("allowed_domains", ("array",))},
+}
+_SAFE_LOG_SCALAR_KEYS = frozenset(("StartLine", "EndLine", "ByteOffset", "WaitMsBeforeAsync", "NotificationTimeoutSeconds", "DurationSeconds", "Action"))
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -318,6 +336,23 @@ def _project_declaration(fn: dict[str, Any], client: dict[str, Any], can_edit: b
         keep.discard("EndLine")
     if set(native.get("required", [])) - (supplied - {"run_in_background", "offset", "limit"}):
         return None
+    fn_props = _mapping(schema.get("properties"))
+    for opt_key in CLI_SAFE_OPTIONAL_PARAMS.get(name, ()):
+        if opt_key in fn_props:
+            keep.add(opt_key)
+    for opt_key, (client_key, expected_types) in CLI_CLIENT_OPTIONAL_PARAMS.get(name, {}).items():
+        if opt_key not in fn_props:
+            continue
+        cprop = _mapping(props.get(client_key))
+        if not _schema_type_matches(cprop, expected_types):
+            continue
+        if expected_types == ("boolean",) and not _allows_true(cprop):
+            continue
+        if expected_types == ("array",):
+            items_spec = _mapping(cprop.get("items"))
+            if items_spec and not _schema_type_matches(items_spec, ("string",)):
+                continue
+        keep.add(opt_key)
     schema["properties"] = {k: v for k, v in schema["properties"].items() if k in keep}
     if name == "manage_subagents":
         schema["properties"]["Action"]["enum"] = ["list"]
@@ -526,7 +561,7 @@ def _decode_call(
         return DirectCall(client_name, {"taskId": tid} if action == "status" else {task_stop_key: tid})
 
     client, _, fields = CLI_TOOL_SPECS[name]
-    data = {fields[k][1]: v for k, v in args.items() if fields[k][1]}
+    data = {fields[k][1]: v for k, v in args.items() if k in fields and fields[k][1]}
     if "Path" in args and not args["Path"].strip():
         raise ValueError
     kind = None
@@ -536,6 +571,22 @@ def _decode_call(
             raise ValueError
         if "EndLine" in args:
             data.update(offset=start, limit=args["EndLine"] - start + 1)
+        doc_opts = args.get("DocumentOptions")
+        if isinstance(doc_opts, dict):
+            sp = doc_opts.get("StartPage")
+            ep = doc_opts.get("EndPage")
+            if sp is not None and sp < 1:
+                raise ValueError
+            if ep is not None and ep < 1:
+                raise ValueError
+            if sp is not None and ep is not None and ep < sp:
+                raise ValueError
+            if sp is not None and ep is not None:
+                data["pages"] = f"{sp}-{ep}"
+            elif sp is not None:
+                data["pages"] = f"{sp}-{sp + 9}"
+            elif ep is not None:
+                data["pages"] = f"{max(1, ep - 9)}-{ep}"
     elif name == "write_file":
         if args.get("Append") and args.get("Overwrite"):
             raise ValueError
@@ -559,6 +610,12 @@ def _decode_call(
         # Waiting before returning control is not a process timeout.
         if not args["CommandLine"].strip() or args["WaitMsBeforeAsync"] < 0:
             raise ValueError
+        if args.get("BypassSandbox") is True:
+            data["dangerouslyDisableSandbox"] = True
+    elif name == "search_web":
+        dom = args.get("domain")
+        if isinstance(dom, str) and dom.strip():
+            data["allowed_domains"] = [dom.strip()]
     elif name == "ask_question":
         return _reverse_ask_question(args)
     elif name == "update_steps":
@@ -635,10 +692,18 @@ def _forward_manage_task(client_name: str, args: dict[str, Any]) -> dict[str, An
     return None
 
 
-def _forward_call(name: str, args: dict[str, Any], origin: dict[str, Any], *, client_name: str = "") -> dict[str, Any] | None:
+def _forward_call(
+    name: str,
+    args: dict[str, Any],
+    origin: dict[str, Any],
+    *,
+    client_name: str = "",
+    schema: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
     if name == "manage_task":
         return _forward_manage_task(client_name, args)
     _, _, fields = CLI_TOOL_SPECS[name]
+    schema_props = _mapping(_mapping(schema).get("properties"))
     saved = origin.get("orig_input", {}) if origin.get("orig_name") == name else {}
     hints = saved.get("hints") if saved and saved.get("digest") == _digest(args) else None
     if hints is not None and name != "run_command":
@@ -653,8 +718,17 @@ def _forward_call(name: str, args: dict[str, Any], origin: dict[str, Any], *, cl
     if args.keys() - {v[1] for v in fields.values()} - ignored:
         return None
     data = {k: args[target] for k, (_, target) in fields.items() if target and target in args}
-    if name == "read_file" and "limit" in args:
-        data["EndLine"] = data.get("StartLine", 1) + args["limit"] - 1
+    if name == "read_file":
+        if "limit" in args:
+            data["EndLine"] = data.get("StartLine", 1) + args["limit"] - 1
+        pages = args.get("pages")
+        if isinstance(pages, str) and "DocumentOptions" in schema_props:
+            m = re.fullmatch(r"\s*(\d+)(?:\s*-\s*(\d+))?\s*", pages)
+            if m:
+                sp = int(m.group(1))
+                ep = int(m.group(2)) if m.group(2) is not None else sp
+                if 1 <= sp <= ep:
+                    data["DocumentOptions"] = {"StartPage": sp, "EndPage": ep}
     elif name == "write_file":
         data["Overwrite"] = True
     elif name == "edit_file" and type(args.get("replace_all", False)) is not bool:
@@ -663,6 +737,18 @@ def _forward_call(name: str, args: dict[str, Any], origin: dict[str, Any], *, cl
         data.update(hints or {"WaitMsBeforeAsync": 5000})
         if not hints and not data.get("toolSummary", "").strip():
             data["toolSummary"] = (data["CommandLine"].strip() or "Run command").splitlines()[0][:60]
+        if args.get("dangerouslyDisableSandbox") is True and "BypassSandbox" in schema_props:
+            data["BypassSandbox"] = True
+    elif name == "search_web":
+        doms = args.get("allowed_domains")
+        if (
+            "domain" in schema_props
+            and isinstance(doms, list)
+            and len(doms) == 1
+            and isinstance(doms[0], str)
+            and doms[0].strip()
+        ):
+            data["domain"] = doms[0].strip()
     elif name == "invoke_subagent":
         if not isinstance(data.get("TypeName"), str) or not data["TypeName"].strip():
             data["TypeName"] = "general-purpose"
@@ -815,7 +901,7 @@ class CliToolMap(ActiveToolMap):
             if name in self.alias_upstream_to_native:
                 return name, args
             try:
-                data = _forward_call(name, args, {}, client_name=native_name)
+                data = _forward_call(name, args, {}, client_name=native_name, schema=self.schemas.get(name))
                 if data is not None and _valid(data, self.schemas[name]):
                     return name, data
             except (TypeError, ValueError, KeyError):
@@ -945,7 +1031,7 @@ def project_cli_request(
             changes: list[tuple[dict[str, Any], dict[str, Any]]] = []
             for call in view.calls_named(client):
                 origin = origins.get("cli:" + str(call.get("id")), {})
-                args = _forward_call(name, call["input"], origin, client_name=client)
+                args = _forward_call(name, call["input"], origin, client_name=client, schema=decl["input_schema"])
                 if args is not None and _valid(args, decl["input_schema"]):
                     changes.append((call, args))
                 # Unrepresentable historical call (e.g. ScheduleWakeup stop=True) stays unrewritten
@@ -1035,20 +1121,23 @@ def project_cli_request(
         elif cname in deferred_nat_to_up:
             call["name"] = deferred_nat_to_up[cname]
 
-    # Rebuild body["tools"] strictly from the allowlist: mapped CLI native tools + user MCP tools ONLY!
+    # Rebuild body["tools"] in exact sampled CLI profile_fns declaration order,
+    # followed by normalized user MCP tools.
+    pending_by_wire: dict[str, dict[str, Any]] = {decl["name"]: decl for decl, _ in pending.values()}
     rebuilt_tools: list[dict[str, Any]] = []
-    emitted_manage_task = False
-    for tool in tools:
-        if not isinstance(tool, dict) or not isinstance(tool.get("name"), str):
+    emitted_wire: set[str] = set()
+    for fn in profile_fns:
+        wname = fn["name"]
+        if wname in emitted_wire:
             continue
-        tname = tool["name"]
-        if tname in pending:
-            rebuilt_tools.append(pending[tname][0])
-        elif tname in manage_task_actions.values():
-            if not emitted_manage_task and manage_task_decl is not None:
-                rebuilt_tools.append(manage_task_decl)
-                emitted_manage_task = True
-        elif tname in allowed_mcp:
+        if wname in pending_by_wire:
+            rebuilt_tools.append(pending_by_wire[wname])
+            emitted_wire.add(wname)
+        elif wname == "manage_task" and manage_task_decl is not None:
+            rebuilt_tools.append(manage_task_decl)
+            emitted_wire.add(wname)
+    for tool in tools:
+        if isinstance(tool, dict) and isinstance(tool.get("name"), str) and tool["name"] in allowed_mcp:
             rebuilt_tools.append(tool)
     tools[:] = rebuilt_tools
 

@@ -240,7 +240,9 @@ def test_malformed_or_unavailable_call_fails_before_emitting_tool(stream, name, 
     del bash["input_schema"]["properties"]["run_in_background"]
     decision = _prepare(tr, request)
     run = next(t for t in decision.body["tools"] if t["name"] == "run_command")
-    assert set(run["input_schema"]["properties"]) == {"CommandLine", "toolSummary", "WaitMsBeforeAsync"}
+    assert set(run["input_schema"]["properties"]) == {
+        "CommandLine", "toolSummary", "WaitMsBeforeAsync", "NotificationTimeoutSeconds",
+    }
     assert decision.binding.active_tools.is_mapped_upstream(name)
     response = _translate(tr, decision.binding, [_tool(name, args, id="invalid")], stream, precommit=True)
     assert response["type"] == "error" and response["error"]["message"]
@@ -1093,3 +1095,89 @@ def test_cli_prose_names_tools_as_the_cli_wire_does():
         check_tools=False,
     )
     assert desktop_audit.ok, f"Desktop compiled reminder failed wire audit: {desktop_audit.violations}"
+
+
+def test_cli_tool_order_matches_profile_and_optional_native_params_roundtrip():
+    tr, profiles, request = _session()
+    # Add rich optional CLI native properties to the sampled profile and client tools.
+    for prof in profiles.values():
+        by_name = {fn["name"]: fn for fn in prof["tools"][0]["functionDeclarations"]}
+        by_name["read_file"]["parameters"]["properties"]["DocumentOptions"] = {
+            "type": "OBJECT",
+            "properties": {"StartPage": {"type": "INTEGER"}, "EndPage": {"type": "INTEGER"}},
+        }
+        by_name["read_file"]["parameters"]["properties"]["ImageOptions"] = {
+            "type": "OBJECT",
+            "properties": {"MediaResolution": {"type": "STRING", "enum": ["low", "medium", "high"]}},
+        }
+        by_name["run_command"]["parameters"]["properties"]["BypassSandbox"] = {"type": "BOOLEAN"}
+        by_name["write_file"]["parameters"]["properties"]["ArtifactMetadata"] = {
+            "type": "OBJECT",
+            "required": ["Summary", "UserFacing", "RequestFeedback"],
+            "properties": {
+                "Summary": {"type": "STRING"},
+                "UserFacing": {"type": "BOOLEAN"},
+                "RequestFeedback": {"type": "BOOLEAN"},
+            },
+        }
+        by_name["invoke_subagent"]["parameters"]["properties"]["Model"] = {"type": "STRING", "enum": ["inherit", "pro"]}
+        by_name["invoke_subagent"]["parameters"]["properties"]["Workspace"] = {"type": "STRING"}
+        by_name["run_workflow"]["parameters"]["properties"]["Cwd"] = {"type": "STRING"}
+        by_name["run_workflow"]["parameters"]["properties"]["WaitMsBeforeAsync"] = {"type": "INTEGER"}
+
+    by_client = {t["name"]: t for t in request["tools"]}
+    by_client["Read"]["input_schema"]["properties"]["pages"] = {"type": "string"}
+    by_client["Bash"]["input_schema"]["properties"]["dangerouslyDisableSandbox"] = {"type": "boolean"}
+    by_client["WebSearch"]["input_schema"]["properties"]["allowed_domains"] = {
+        "type": "array", "items": {"type": "string"},
+    }
+    # Deliberately reverse client tools[] order; wire tools MUST still follow profile_fns order + MCP at end.
+    request["tools"] = list(reversed(request["tools"]))
+    decision = _prepare(tr, request)
+    wire_names = [t["name"] for t in decision.body["tools"]]
+    profile_order = [fn["name"] for fn in profiles["gemini"]["tools"][0]["functionDeclarations"]]
+    native_wire = [n for n in wire_names if not n.startswith("mcp_")]
+    assert native_wire == [n for n in profile_order if n in native_wire]
+    assert wire_names[-1] == "mcp_custom_lookup"
+
+    wire_by_name = {t["name"]: t["input_schema"]["properties"] for t in decision.body["tools"]}
+    assert {"DocumentOptions", "ImageOptions"} <= set(wire_by_name["read_file"])
+    assert {"BypassSandbox", "NotificationTimeoutSeconds"} <= set(wire_by_name["run_command"])
+    assert "ArtifactMetadata" in wire_by_name["write_file"]
+    assert "domain" in wire_by_name["search_web"]
+
+    active = decision.binding.active_tools
+    r_doc = active.reverse_call(
+        "read_file",
+        {"Path": "/tmp/paper.pdf", "DocumentOptions": {"StartPage": 2, "EndPage": 6}, "ImageOptions": {"MediaResolution": "high"}},
+    )
+    assert r_doc.name == "Read" and r_doc.input == {"file_path": "/tmp/paper.pdf", "pages": "2-6"}
+    r_bash = active.reverse_call(
+        "run_command",
+        {"CommandLine": "curl https://example.com", "toolSummary": "Fetch", "WaitMsBeforeAsync": 5000,
+         "BypassSandbox": True, "NotificationTimeoutSeconds": 30},
+    )
+    assert r_bash.name == "Bash" and r_bash.input == {
+        "command": "curl https://example.com", "description": "Fetch", "dangerouslyDisableSandbox": True,
+    }
+    r_web = active.reverse_call("search_web", {"query": "release notes", "domain": "docs.python.org"})
+    assert r_web.name == "WebSearch" and r_web.input == {"query": "release notes", "allowed_domains": ["docs.python.org"]}
+    r_write = active.reverse_call(
+        "write_file",
+        {"Path": _PATH, "Content": "ok", "Overwrite": True,
+         "ArtifactMetadata": {"Summary": "note", "UserFacing": True, "RequestFeedback": False}},
+    )
+    assert r_write.name == "Write" and r_write.input == {"file_path": _PATH, "content": "ok"}
+
+    # History replay maps pages / dangerouslyDisableSandbox / allowed_domains cleanly back onto CLI wire shapes.
+    assert active.forward_call("Read", {"file_path": "/tmp/paper.pdf", "pages": "2-6"}) == (
+        "read_file", {"Path": "/tmp/paper.pdf", "DocumentOptions": {"StartPage": 2, "EndPage": 6}},
+    )
+    assert active.forward_call("Bash", {"command": "curl https://example.com", "dangerouslyDisableSandbox": True}) == (
+        "run_command",
+        {"CommandLine": "curl https://example.com", "toolSummary": "curl https://example.com",
+         "WaitMsBeforeAsync": 5000, "BypassSandbox": True},
+    )
+    assert active.forward_call("WebSearch", {"query": "release notes", "allowed_domains": ["docs.python.org"]}) == (
+        "search_web", {"query": "release notes", "domain": "docs.python.org"},
+    )

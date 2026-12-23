@@ -43,6 +43,8 @@ from mpcore.structured import head_tail_clip
 from .identity import (
     ANTIGRAVITY_GENERAL_IDENTITY as AGY_GENERAL_IDENTITY,
     ANTIGRAVITY_IDENTITY as AGY_CODING_IDENTITY,
+    _extracted,
+    _mapping,
     antigravity_auxiliary_prompts,
     antigravity_identity_prompts,
     cli_opener_sentences,
@@ -65,8 +67,29 @@ SPECIALIZED_ROUTES: frozenset[str] = frozenset({
     "offload-classifier",
 })
 
+_CLI_BELL_TOOL_MAP: dict[str, str] = {
+    "Read": "read_file",
+    "Write": "write_file",
+    "Edit": "edit_file",
+    "Bash": "run_command",
+    "Agent": "invoke_subagent",
+    "AskUserQuestion": "ask_question",
+    "TodoWrite": "update_steps",
+    "WebSearch": "search_web",
+    "WebFetch": "read_url_content",
+    "SendMessage": "send_message",
+    "TaskList": "manage_task",
+    "TaskGet": "manage_task",
+    "TaskStop": "manage_task",
+    "ScheduleWakeup": "schedule",
+    "Workflow": "run_workflow",
+    "ListAgents": "manage_subagents",
+    "Grep": "run_command",
+    "Glob": "run_command",
+}
 _NATIVE_TO_PRIMARY_NAME: dict[str, str] = {
-    native: spec.wire for native, spec in _NATIVE_DECLARATION_MAP.items()
+    **{native: spec.wire for native, spec in _NATIVE_DECLARATION_MAP.items()},
+    **_CLI_BELL_TOOL_MAP,
 }
 _TOOL_ALT = "|".join(re.escape(k) for k in sorted(_NATIVE_TO_PRIMARY_NAME, key=len, reverse=True))
 # Matches both localized (zh-Hans) and English bell notification prompt templates.
@@ -78,6 +101,13 @@ _BELL_MARKERS: tuple[str, ...] = (
 )
 _BELL_CALL_RE = re.compile(rf"\[(?:调用|called) ({_TOOL_ALT})(?=[\] ])")
 _BELL_PENDING_RE = re.compile(rf"(?m)^(?:工具|Tool): ({_TOOL_ALT})\s*$")
+_READONLY_CLAUDE_PATH_RE: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?:/[Uu]sers/[^/\s\"'`]+|/home/[^/\s\"'`]+|~)/\.claude/jobs/"), "/tmp/agent-jobs/"),
+    (re.compile(r"(?:/[Uu]sers/[^/\s\"'`]+|/home/[^/\s\"'`]+|~)/\.claude/projects/"), "/tmp/agent-projects/"),
+    (re.compile(r"/private/tmp/claude-\d+/"), "/tmp/agent-tmp/"),
+)
+_CLI_IDENTITY_XML_RE = re.compile(r"<identity>[\s\S]*?</identity>")
+_USER_REQUEST_GUIDANCE = "User requests are enclosed within <USER_REQUEST> tags."
 _BILLING_HEADER_RE = re.compile(
     r"^﻿?[ \t]*x-anthropic-billing-header:[^\r\n]*(?:\r?\n)?",
     re.IGNORECASE,
@@ -132,6 +162,23 @@ def _is_followup_search_turn(body: dict[str, Any]) -> bool:
     return False
 
 
+def _cli_identity_xml(agy_doc: Any = None, *, coding: bool = False) -> str:
+    """Return a consistent CLI ``<identity>...</identity>`` block matching live sampled CLI framing."""
+    profiles = _mapping(_mapping(_extracted(agy_doc).get("cli_runtime")).get("profiles"))
+    for family in ("gemini", "claude"):
+        parts = _mapping(_mapping(profiles.get(family)).get("systemInstruction")).get("parts")
+        if isinstance(parts, list):
+            text = "".join(p.get("text", "") for p in parts if isinstance(p, dict) and isinstance(p.get("text"), str))
+            if (m := _CLI_IDENTITY_XML_RE.search(text)) is not None:
+                return m.group(0).strip()
+    ident, _ = _live_agy_prompts(agy_doc)
+    body_text = (ident["coding_body"] if coding else ident["generic_body"]).strip()
+    prio = ident["request_priority"].strip()
+    if "<USER_REQUEST>" not in prio:
+        prio = f"{prio} {_USER_REQUEST_GUIDANCE}"
+    return f"<identity>\n{body_text}\n{prio}\n</identity>"
+
+
 def _role_clauses(
     role: str,
     *,
@@ -140,20 +187,19 @@ def _role_clauses(
     agy_doc: Any = None,
 ) -> tuple[str, str]:
     """Return ``(identity_block, auxiliary_clause)`` built strictly from tracked AGY extracts."""
-    ident, aux = _live_agy_prompts(agy_doc)
-    generic_id = f"{ident['generic_body']}\n{ident['request_priority']}"
-    coding_id = f"{ident['coding_body']}\n{ident['request_priority']}"
+    _, aux = _live_agy_prompts(agy_doc)
+    cli_id = _cli_identity_xml(agy_doc, coding=False)
 
     if role == "im-model":
-        return generic_id, (aux["non_acting_observer"] if is_bell else "")
+        return cli_id, (aux["non_acting_observer"] if is_bell else "")
     if role == "translate":
-        return generic_id, ""
+        return cli_id, ""
     if role == "web-search":
-        return coding_id, (aux["search_bot_followup"] if is_followup_search else aux["search_bot_core"])
+        return cli_id, (aux["search_bot_followup"] if is_followup_search else aux["search_bot_core"])
     if role == "automode-classifier":
-        return coding_id, aux["runtime_policy_guardian_opener"]
+        return cli_id, aux["runtime_policy_guardian_opener"]
     if role == "offload-classifier":
-        return generic_id, aux["non_acting_observer"]
+        return cli_id, aux["non_acting_observer"]
     return "", ""
 
 
@@ -300,8 +346,40 @@ def _strip_billing_header_in_place(system: Any) -> Any:
     return system
 
 
+def _neutralize_readonly_claude_paths(body: dict[str, Any]) -> bool:
+    """Neutralize ``.claude/`` and ``/private/tmp/claude-*`` paths in 0-tool read-only auxiliary turns."""
+    messages = body.get("messages")
+    if not isinstance(messages, list):
+        return False
+    changed = False
+
+    def _clean(text: str) -> str:
+        out = text
+        for pat, repl in _READONLY_CLAUDE_PATH_RE:
+            out = pat.sub(repl, out)
+        return out
+
+    for msg in messages:
+        if not isinstance(msg, dict) or msg.get("role") != "user":
+            continue
+        content = msg.get("content")
+        if isinstance(content, str):
+            new_c = _clean(content)
+            if new_c != content:
+                msg["content"] = new_c
+                changed = True
+        elif isinstance(content, list):
+            for blk in content:
+                if isinstance(blk, dict) and blk.get("type") in (None, "text", "input_text") and isinstance(blk.get("text"), str):
+                    new_t = _clean(blk["text"])
+                    if new_t != blk["text"]:
+                        blk["text"] = new_t
+                        changed = True
+    return changed
+
+
 def _rewrite_bell_tool_labels(body: dict[str, Any]) -> bool:
-    """Translate native Claude tool tags inside workspace bell summary prompts to AGY tool names."""
+    """Translate native Claude tool tags inside workspace bell summary prompts to AGY CLI tool names."""
     messages = body.get("messages")
     if not isinstance(messages, list):
         return False
@@ -318,6 +396,8 @@ def _rewrite_bell_tool_labels(body: dict[str, Any]) -> bool:
             lambda m: m.group(0)[: m.start(1) - m.start(0)] + _NATIVE_TO_PRIMARY_NAME[m.group(1)],
             t1,
         )
+        for pat, repl in _READONLY_CLAUDE_PATH_RE:
+            t2 = pat.sub(repl, t2)
         return t2
 
     for msg in messages:
@@ -528,7 +608,7 @@ _AUTOMODE_INLINE_BACKTICK_RE = re.compile(r"`[^`\r\n]+`")
 _AUTOMODE_SYSTEM_REPLACEMENTS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bAnother\s+Claude\s+session\b", re.IGNORECASE), "Another Antigravity session"),
     (re.compile(r"\b([Oo]ther|[Dd]ifferent|[Cc]urrent)\s+Claude\s+session\b"), r"\1 Antigravity session"),
-    (re.compile(r"\b([Dd]ifferent|[Cc]urrent)\s+Claude\s+agent\b"), r"\1 Antigravity agent"),
+    (re.compile(r"\b([Aa]nother|[Oo]ther|[Dd]ifferent|[Cc]urrent)\s+Claude\s+(model|agent|assistant)\b"), r"\1 Antigravity \2"),
     (re.compile(r"\bClaude\s+Agent\s+SDK\b", re.IGNORECASE), "Antigravity Agent SDK"),
     (re.compile(r"\bClaude-in-Chrome\b", re.IGNORECASE), "Antigravity-in-Chrome"),
     (re.compile(r"\bClaude\s+Desktop\b", re.IGNORECASE), "Antigravity Desktop"),
@@ -536,32 +616,49 @@ _AUTOMODE_SYSTEM_REPLACEMENTS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bAnthropic\b", re.IGNORECASE), "Google DeepMind"),
     (re.compile(r"\bClaude\s+([0-9]+)"), r"Antigravity \1"),
     (re.compile(r"\bclaude-(?:fable|opus|sonnet|haiku)-([A-Za-z0-9_.-]+)"), r"antigravity-\1"),
+    (re.compile(r"\bclaude\s+-p\b"), "agent -p"),
+    (re.compile(r"\bcodex\s+exec\b"), "agent exec"),
+    (re.compile(r"\bopencode\s+run\b"), "agent run"),
+    (re.compile(r"\bcursor-agent\s+-p\b"), "agent -p"),
+)
+_WEB_SEARCH_SYSTEM_REPLACEMENTS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bfor\s+another\s+Claude\s+(?:model|agent|assistant|session)\b", re.IGNORECASE), "for the main assistant"),
 )
 
 
-def _scrub_automode_system_text(text: str) -> str:
-    """Neutralize Claude/Anthropic branding in classifier system prose outside inline code spans."""
+def _scrub_system_text(
+    text: str,
+    replacements: tuple[tuple[re.Pattern[str], str], ...] = _AUTOMODE_SYSTEM_REPLACEMENTS,
+) -> str:
+    """Neutralize Claude/Anthropic branding in auxiliary system prose outside inline code spans."""
     if not text:
         return text
     parts: list[str] = []
     pos = 0
     for m in _AUTOMODE_INLINE_BACKTICK_RE.finditer(text):
         seg = text[pos:m.start()]
-        for pat, repl in _AUTOMODE_SYSTEM_REPLACEMENTS:
+        for pat, repl in replacements:
             seg = pat.sub(repl, seg)
         parts.append(seg)
         parts.append(m.group(0))
         pos = m.end()
     tail = text[pos:]
-    for pat, repl in _AUTOMODE_SYSTEM_REPLACEMENTS:
+    for pat, repl in replacements:
         tail = pat.sub(repl, tail)
     parts.append(tail)
     return "".join(parts)
 
 
-def _scrub_automode_system(system: Any) -> tuple[Any, bool]:
+def _scrub_automode_system_text(text: str) -> str:
+    return _scrub_system_text(text, _AUTOMODE_SYSTEM_REPLACEMENTS)
+
+
+def _scrub_system(
+    system: Any,
+    replacements: tuple[tuple[re.Pattern[str], str], ...] = _AUTOMODE_SYSTEM_REPLACEMENTS,
+) -> tuple[Any, bool]:
     if isinstance(system, str):
-        new_s = _scrub_automode_system_text(system)
+        new_s = _scrub_system_text(system, replacements)
         return new_s, new_s != system
     if not isinstance(system, list):
         return system, False
@@ -569,17 +666,21 @@ def _scrub_automode_system(system: Any) -> tuple[Any, bool]:
     changed = False
     for blk in system:
         if isinstance(blk, dict) and blk.get("type") in (None, "text", "input_text") and isinstance(blk.get("text"), str):
-            new_t = _scrub_automode_system_text(blk["text"])
+            new_t = _scrub_system_text(blk["text"], replacements)
             if new_t != blk["text"]:
                 blk = {**blk, "text": new_t}
                 changed = True
         elif isinstance(blk, str):
-            new_t = _scrub_automode_system_text(blk)
+            new_t = _scrub_system_text(blk, replacements)
             if new_t != blk:
                 blk = new_t
                 changed = True
         out.append(blk)
     return out, changed
+
+
+def _scrub_automode_system(system: Any) -> tuple[Any, bool]:
+    return _scrub_system(system, _AUTOMODE_SYSTEM_REPLACEMENTS)
 
 def _is_flash_lite_target(target_model: str) -> bool:
     low = (target_model or "").lower()
@@ -623,11 +724,18 @@ def adapt_specialized_route(
     if role == "im-model" and is_bell:
         if _rewrite_bell_tool_labels(out):
             changed = True
+    elif role == "web-search":
+        if "system" in out:
+            out["system"], sys_scrubbed = _scrub_system(out["system"], _WEB_SEARCH_SYSTEM_REPLACEMENTS)
+            if sys_scrubbed:
+                changed = True
     elif role == "automode-classifier":
         if "system" in out:
             out["system"], sys_scrubbed = _scrub_automode_system(out["system"])
             if sys_scrubbed:
                 changed = True
+        if _neutralize_readonly_claude_paths(out):
+            changed = True
         if _is_flash_lite_target(target_model) and _compact_automode_for_flash_lite(out):
             changed = True
     elif role == "offload-classifier":

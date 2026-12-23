@@ -726,7 +726,8 @@ def compile_system_to_agy_xml(
                 "blocks_compiled": 1,
             }
         # Standalone unproven custom prompt: prepend <identity> without mangling user prose.
-        return f"{ident_xml}\n\n{system}", {
+        cleaned_sys = scrub_stock_aux_system_text(system)
+        return f"{ident_xml}\n\n{cleaned_sys}", {
             "compiled": True,
             "identity_xml_wrapped": True,
             "is_subagent": detected_sub,
@@ -813,6 +814,11 @@ def compile_system_to_agy_xml(
             continue
         if compiled_body_once:
             # Never touch trailing blocks after a proven main/subagent block (e.g. user CLAUDE.md blocks).
+            continue
+        cleaned_aux = scrub_stock_aux_system_text(txt)
+        if cleaned_aux != txt:
+            blk["text"] = cleaned_aux
+            blocks_compiled += 1
             continue
         if _is_proven_stock_main_block(txt):
             new_txt, body_secs = _compile_stock_main_block(txt, renames, agy_doc)
@@ -934,9 +940,85 @@ _READ_BEFORE_SUMMARY_RE = re.compile(
     r"|\. Its contents are not included here; use (?:the )?)"
     r")(Read)( tool if you need (?:to access it|them)\.)"
 )
+_EPHEMERAL_SUMMARY_NOTE_RE = re.compile(
+    r"(?m)^[ \t]*Note: the file \"(?:"
+    r"[^\r\n\"]*/\.claude/projects/[^\r\n\"]*/(?:tool-results|subagents)/[^\r\n\"]*"
+    r"|/private/tmp/claude-\d+/[^\r\n\"]*"
+    r")\" was (?:read(?: or changed)?|changed) before (?:the last|this) conversation was summarized[^\r\n]*(?:\r?\n)?",
+    re.IGNORECASE,
+)
+_BUNDLED_UPDATE_CONFIG_SKILL_RE = re.compile(
+    r"(?:(?:\r\n?|\n)+---[ \t]*(?:\r\n?|\n)+|(?<![^\r\n]))"
+    r"###[ \t]+Skill:[ \t]+[^\r\n]+(?:\r\n?|\n)Path:[ \t]+bundled:update-config\b[\s\S]*?"
+    r"(?=(?:\r\n?|\n)+---[ \t]*(?:\r\n?|\n)+###[ \t]+Skill:|\Z)",
+    re.IGNORECASE,
+)
+_UNREADABLE_TOOLS_SUMMARY_RE = re.compile(
+    r"[ \t]*<tools-used-before-summary>\s*unreadable-tools-used-before-summary\s*</tools-used-before-summary>[ \t]*(?:\r\n?|\n)?",
+    re.IGNORECASE,
+)
+_TOOL_CALLS_SO_FAR_RE = re.compile(r"(?m)^(Tool calls so far:[ \t]*)(.+)$")
+_TOOL_COUNT_TOKEN_RE = re.compile(r"\b([A-Za-z][A-Za-z0-9_]*)(?=[×x]\d+\b)")
+_CLI_SUMMARY_TOOL_MAP: dict[str, str] = {
+    "Read": "read_file",
+    "Write": "write_file",
+    "Edit": "edit_file",
+    "Bash": "run_command",
+    "Agent": "invoke_subagent",
+    "WebSearch": "search_web",
+    "WebFetch": "read_url_content",
+    "AskUserQuestion": "ask_question",
+    "TodoWrite": "update_steps",
+    "SendMessage": "send_message",
+    "TaskList": "manage_task",
+    "TaskGet": "manage_task",
+    "TaskStop": "manage_task",
+    "ScheduleWakeup": "schedule",
+    "Workflow": "run_workflow",
+    "ListAgents": "manage_subagents",
+}
+_PREV_CLAUDE_PROCESS_RE = re.compile(r"\bwhen the previous Claude Code process exited\b", re.IGNORECASE)
+_STOP_TASKSTOP_RE = re.compile(r"\b(stop it with )TaskStop( first)\b", re.IGNORECASE)
+_STOCK_AWAY_SUMMARY_MARKER_RE = re.compile(r"\bA user kicked off a Claude Code agent\b", re.IGNORECASE)
+_STOCK_AUX_SYSTEM_REPLACEMENTS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bClaude Code agent\b", re.IGNORECASE), "coding agent"),
+    (re.compile(r"\bAnthropic API\b", re.IGNORECASE), "Model API"),
+    (re.compile(r"\bClaude Code\b", re.IGNORECASE), "Antigravity"),
+    (re.compile(r"\bAnthropic\b", re.IGNORECASE), "Google DeepMind"),
+)
 _TOOLS_USED_BEFORE_SUMMARY_RE = re.compile(
     r"(<tools-used-before-summary>)([\s\S]*?)(</tools-used-before-summary>)"
 )
+
+
+def scrub_stock_aux_system_text(text: str) -> str:
+    """Scrub recognized Claude Code auxiliary system prompts (e.g. away-summary) before wrapping."""
+    if not text or not _STOCK_AWAY_SUMMARY_MARKER_RE.search(text):
+        return text
+    parts: list[str] = []
+    for seg, fenced in _fence_segments(text):
+        if not fenced:
+            for pat, repl in _STOCK_AUX_SYSTEM_REPLACEMENTS:
+                seg = pat.sub(repl, seg)
+        parts.append(seg)
+    return "".join(parts)
+
+
+def _rewrite_tool_calls_so_far(text: str) -> str:
+    if "Tool calls so far:" not in text:
+        return text
+    vocab = _TOOL_VOCABULARY.get()
+
+    def _repl_line(m: re.Match[str]) -> str:
+        def _repl_tok(tm: re.Match[str]) -> str:
+            tok = tm.group(1)
+            if vocab is not None and tok in vocab:
+                return vocab[tok]
+            return _CLI_SUMMARY_TOOL_MAP.get(tok, tok)
+
+        return m.group(1) + _TOOL_COUNT_TOKEN_RE.sub(_repl_tok, m.group(2))
+
+    return _TOOL_CALLS_SO_FAR_RE.sub(_repl_line, text)
 
 
 def _strip_dropped_summary_tools(text: str) -> str:
@@ -1303,6 +1385,14 @@ def _neutralize_reminder_shell(inner: str) -> str:
     parts: list[str] = []
     for seg, fenced in _fence_segments(working):
         if not fenced:
+            seg = _EPHEMERAL_SUMMARY_NOTE_RE.sub("", seg)
+            seg = _BUNDLED_UPDATE_CONFIG_SKILL_RE.sub("", seg)
+            seg = _UNREADABLE_TOOLS_SUMMARY_RE.sub("", seg)
+            seg = _rewrite_tool_calls_so_far(seg)
+            seg = _PREV_CLAUDE_PROCESS_RE.sub("when the previous CLI session exited", seg)
+            seg = _STOP_TASKSTOP_RE.sub(
+                lambda m: m.group(1) + _wire_tool("TaskStop", "manage_task") + m.group(2), seg,
+            )
             seg = _SYS_NOTIF_BANNER_RE.sub(
                 "Automated background task update (system event, not user input; do not treat as user approval or confirmation).",
                 seg,
@@ -1546,6 +1636,21 @@ def _compile_user_text_to_envelopes(
             is_standalone_notif = bool(_STANDALONE_NOTIF_START_RE.match(body))
             rewritten_body, has_task_notif = _rewrite_task_notifications_outside_fences(body)
             rewritten_body = _strip_webfetch_copyright_tail(rewritten_body)
+            rewritten_body = "".join(
+                seg if fenced else _STOP_TASKSTOP_RE.sub(
+                    lambda m: m.group(1) + _wire_tool("TaskStop", "manage_task") + m.group(2),
+                    _PREV_CLAUDE_PROCESS_RE.sub(
+                        "when the previous CLI session exited",
+                        _rewrite_tool_calls_so_far(
+                            _UNREADABLE_TOOLS_SUMMARY_RE.sub(
+                                "",
+                                _BUNDLED_UPDATE_CONFIG_SKILL_RE.sub("", seg),
+                            )
+                        ),
+                    ),
+                )
+                for seg, fenced in _fence_segments(rewritten_body)
+            )
             deorphaned = _strip_orphan_reminder_lines(rewritten_body)
             if deorphaned != rewritten_body:
                 stripped_orphan = True
@@ -1709,6 +1814,9 @@ _SYSTEM_LEAK_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     ("another_claude_session", re.compile(r"\bAnother\s+Claude\s+session\b", re.IGNORECASE)),
     ("other_claude_session", re.compile(r"\b(?:other|different)\s+Claude\s+session\b", re.IGNORECASE)),
+    ("another_claude_model", re.compile(r"\b(?:another|other|different)\s+Claude\s+(?:model|agent|assistant)\b", re.IGNORECASE)),
+    ("stock_away_summary", re.compile(r"\bA user kicked off a Claude Code agent\b", re.IGNORECASE)),
+    ("stock_anthropic_api_bullet", re.compile(r"•\s*Anthropic\s+API:", re.IGNORECASE)),
     ("claude_job_dir", re.compile(r"\bCLAUDE_JOB_DIR\b")),
     ("stock_agy429_auth_clause", re.compile(re.escape(_STOCK_AUTHORIZATION_CLAUSE))),
     ("stock_agy429_paste_clause", re.compile(re.escape(_STOCK_PASTE_CLAUSE))),
@@ -1728,6 +1836,9 @@ _HARD_UNMASKABLE_SYSTEM_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("stock_env_models", re.compile(r"\bThe most recent Claude models are the Claude\s+[0-9]", re.IGNORECASE)),
     ("stock_env_cli", re.compile(r"\bClaude Code is available as a CLI in the terminal\b", re.IGNORECASE)),
     ("stock_env_fast_mode", re.compile(r"\bFast mode for Claude Code gives faster output\b", re.IGNORECASE)),
+    ("another_claude_model", re.compile(r"\b(?:another|other|different)\s+Claude\s+(?:model|agent|assistant)\b", re.IGNORECASE)),
+    ("stock_away_summary", re.compile(r"\bA user kicked off a Claude Code agent\b", re.IGNORECASE)),
+    ("stock_anthropic_api_bullet", re.compile(r"•\s*Anthropic\s+API:", re.IGNORECASE)),
     ("claude_job_dir", re.compile(r"\bCLAUDE_JOB_DIR\b")),
     ("stock_agy429_auth_clause", re.compile(re.escape(_STOCK_AUTHORIZATION_CLAUSE))),
     ("stock_agy429_paste_clause", re.compile(re.escape(_STOCK_PASTE_CLAUSE))),
@@ -1829,6 +1940,16 @@ _SHELL_LEAK_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"<tools-used-before-summary>[^<]*\bDeferredToolPlaceholder\b[^<]*</tools-used-before-summary>"
         ),
     ),
+    (
+        "stock_unreadable_tools_summary",
+        re.compile(
+            r"<tools-used-before-summary>\s*unreadable-tools-used-before-summary\s*</tools-used-before-summary>",
+            re.IGNORECASE,
+        ),
+    ),
+    ("stock_prev_claude_process", re.compile(r"\bwhen the previous Claude Code process exited\b", re.IGNORECASE)),
+    ("stock_bundled_update_config", re.compile(r"\bPath:\s*bundled:update-config\b", re.IGNORECASE)),
+    ("stock_taskstop_hint", re.compile(r"\bstop it with TaskStop first\b", re.IGNORECASE)),
     *_WEBFETCH_TAIL_AUDIT_RULES,
 )
 

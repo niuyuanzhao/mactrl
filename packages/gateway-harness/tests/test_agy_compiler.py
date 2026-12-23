@@ -1619,6 +1619,80 @@ class FourDefectsRegressionTests(unittest.TestCase):
         self.assertIn("Keep diffs minimal.", out_text)
         self.assertIn("SessionStart hook additional context: ready.", out_text)
 
+    def test_away_summary_bundled_update_config_taskstop_and_ephemeral_notes_closed(self):
+        msgs = [{
+            "role": "user",
+            "content": (
+                "<system-reminder>\n"
+                "### Skill: update-config\n"
+                "Path: bundled:update-config\n"
+                "Configure Claude Code settings.\n"
+                "</system-reminder>\n"
+                "<system-reminder>\n"
+                'Note: the file "/home/fixture/.claude/projects/-tmp-repo/s1/tool-results/b1.txt" '
+                "was read or changed before this conversation was summarized.\n"
+                'Note: the file "/private/tmp/claude-501/tasks/t1.output" '
+                "was read or changed before this conversation was summarized.\n"
+                'Note: the file "/tmp/repo/app.py" '
+                "was read or changed before this conversation was summarized. "
+                "Its contents are not included here; use the Read tool if you need them.\n"
+                "<tools-used-before-summary>unreadable-tools-used-before-summary</tools-used-before-summary>\n"
+                "Background shell exited when the previous Claude Code process exited. Stop it with TaskStop first.\n"
+                "</system-reminder>\n"
+                "Tool calls so far: Bash×29, WebFetch×19, WebSearch×10, Read×8, Agent×2\n"
+                "Give a recap."
+            ),
+        }]
+        compiled = agy_compiler.compile_messages_to_agy_envelopes(
+            msgs,
+            vocabulary={"Read": "read_file", "Bash": "run_command", "TaskStop": "manage_task"},
+        )
+        out_text = compiled[0]["content"]
+        for forbidden in (
+            "bundled:update-config",
+            "tool-results/b1.txt",
+            "/private/tmp/claude-501/",
+            "unreadable-tools-used-before-summary",
+            "previous Claude Code process exited",
+            "TaskStop",
+        ):
+            self.assertNotIn(forbidden, out_text)
+        self.assertIn("/tmp/repo/app.py", out_text)
+        self.assertIn("use the read_file tool", out_text)
+        self.assertIn("when the previous CLI session exited", out_text)
+        self.assertIn("Stop it with manage_task first", out_text)
+        self.assertIn("run_command×29", out_text)
+        self.assertIn("read_file×8", out_text)
+
+        # Uncompiled variants fail audit closed!
+        dirty = {
+            "system": (
+                f"<identity>\n{agy_compiler.live_agy_coding_full()}\n</identity>\n"
+                "You run a web search for another Claude model.\n"
+                "A user kicked off a Claude Code agent.\n"
+                "• Anthropic API: \"401\""
+            ),
+            "messages": [{
+                "role": "user",
+                "content": (
+                    "<SYSTEM_MESSAGE>\n"
+                    "Path: bundled:update-config\n"
+                    "<tools-used-before-summary>unreadable-tools-used-before-summary</tools-used-before-summary>\n"
+                    "when the previous Claude Code process exited. Stop it with TaskStop first.\n"
+                    "</SYSTEM_MESSAGE>\n<USER_REQUEST>\nhi\n</USER_REQUEST>"
+                ),
+            }],
+        }
+        res = agy_compiler.audit_compiled_agy_request(dirty, strict=True, check_tools=False)
+        kinds = {v["kind"] for v in res.violations}
+        self.assertIn("system_brand_leak:another_claude_model", kinds)
+        self.assertIn("system_brand_leak:stock_away_summary", kinds)
+        self.assertIn("system_brand_leak:stock_anthropic_api_bullet", kinds)
+        self.assertIn("shell_leak:stock_bundled_update_config", kinds)
+        self.assertIn("shell_leak:stock_unreadable_tools_summary", kinds)
+        self.assertIn("shell_leak:stock_prev_claude_process", kinds)
+        self.assertIn("shell_leak:stock_taskstop_hint", kinds)
+
 
 if __name__ == "__main__":
     unittest.main()

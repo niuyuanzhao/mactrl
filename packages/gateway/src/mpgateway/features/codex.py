@@ -32,8 +32,11 @@ _AUTO_REVIEW_ANCHOR = b'"policy_template": "You are judging one planned coding-a
 _GUARDIAN_V2_START = b"You are acting as a first-step asynchronous security reviewer."
 _GUARDIAN_V2_END = b"Output that token immediately and nothing else."
 _JSON_START = b"You may use read-only tool checks to gather any additional context you need before deciding."
+_JSON_LEAD_CLAUSE = b"When you are ready to answer, your final message must be strict JSON.\n\n"
 _JSON_LEAD_END = b"strict JSON.\n\n"
 _JSON_BODY_START = b"For low-risk actions, give the final answer directly:"
+_JSON_BODY_SCHEMA_INTRO = b"use this JSON schema:\n"
+_JSON_SCHEMA_START = b'{\n  "risk_level":'
 _JSON_END = b'"rationale": string\n}'
 _CASK_VERSION_RE = re.compile(r"/Caskroom/codex/([^/]+)/")
 _MODEL_ID_RE = re.compile(rb"\A([a-z0-9][a-z0-9._-]{2,48})")
@@ -147,16 +150,40 @@ def _json_contract(data: bytes) -> tuple[dict[str, Any] | None, str | None]:
         raw = data[start:marker + len(_JSON_END)]
     else:
         lead_end = data.find(_JSON_LEAD_END, start, start + 512)
-        if lead_end < 0:
-            return None, "guardian_json_contract_end_absent"
-        window_lo, window_hi = max(0, start - 16_384), min(len(data), start + 16_384)
-        body_start = data.find(_JSON_BODY_START, window_lo, window_hi)
-        if body_start < 0:
-            return None, "guardian_json_contract_end_absent"
-        body_end = data.find(_JSON_END, body_start, min(window_hi, body_start + 2_000))
-        if body_end < 0:
-            return None, "guardian_json_contract_end_absent"
-        raw = data[start:lead_end + len(_JSON_LEAD_END)] + data[body_start:body_end + len(_JSON_END)]
+        if lead_end >= 0:
+            window_lo, window_hi = max(0, start - 16_384), min(len(data), start + 16_384)
+            body_start = data.find(_JSON_BODY_START, window_lo, window_hi)
+            if body_start < 0:
+                return None, "guardian_json_contract_end_absent"
+            body_end = data.find(_JSON_END, body_start, min(window_hi, body_start + 2_000))
+            if body_end < 0:
+                return None, "guardian_json_contract_end_absent"
+            raw = data[start:lead_end + len(_JSON_LEAD_END)] + data[body_start:body_end + len(_JSON_END)]
+        else:
+            # Codex >=0.180.0 splits the lead, body intro, and JSON schema across separate .rodata literals.
+            lead_clause = data.find(_JSON_LEAD_CLAUSE)
+            body_start = data.find(_JSON_BODY_START)
+            if lead_clause < 0 or body_start < 0:
+                return None, "guardian_json_contract_end_absent"
+            intro_end = data.find(_JSON_BODY_SCHEMA_INTRO, body_start, body_start + 512)
+            if intro_end < 0:
+                return None, "guardian_json_contract_end_absent"
+            schema_lo, schema_hi = max(0, start - 16_384), min(len(data), start + 16_384)
+            schema_start = data.find(_JSON_SCHEMA_START, schema_lo, schema_hi)
+            if schema_start < 0:
+                schema_start = data.find(_JSON_SCHEMA_START)
+            if schema_start < 0:
+                return None, "guardian_json_contract_end_absent"
+            schema_end = data.find(_JSON_END, schema_start, schema_start + 2_000)
+            if schema_end < 0:
+                return None, "guardian_json_contract_end_absent"
+            raw = (
+                _JSON_START
+                + b" "
+                + _JSON_LEAD_CLAUSE
+                + data[body_start:intro_end + len(_JSON_BODY_SCHEMA_INTRO)]
+                + data[schema_start:schema_end + len(_JSON_END)]
+            )
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:

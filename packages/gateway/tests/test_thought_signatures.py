@@ -301,3 +301,39 @@ def test_native_chat_passthrough_is_unchanged_and_persists_on_lifespan_shutdown(
     path = tmp_path / "data" / "thought_signatures.json"
     assert path.stat().st_mode & 0o777 == 0o600
     assert TS.ThoughtSignatureStore(path).get("toolu_demo") == "SigFromNativeChat"
+
+
+def test_extract_nested_function_extra_content_and_skip_sentinel_for_agy_claude(tmp_path):
+    store = TS.ThoughtSignatureStore(tmp_path / "ts.json")
+    nested_call = {
+        "index": 0,
+        "id": "call_nested_1",
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "arguments": "{}",
+            "extra_content": {"google": {"thought_signature": "SigNestedFunction=="}},
+        },
+    }
+    cap = TS.ChatSSECapture(store)
+    cap.feed_chunk(sse_data(calls(nested_call)) + b"data: [DONE]\n\n")
+    assert store.get("toolu_nested_1") == "SigNestedFunction=="
+
+    claude_body = {
+        "model": "antigravity/claude-opus-5-5-high",
+        "messages": [
+            {
+                "role": "assistant",
+                "tool_calls": [
+                    {"id": "toolu_unseen_c1", "type": "function", "function": {"name": "read_file", "arguments": "{}"}},
+                ],
+            },
+            {"role": "tool", "tool_call_id": "toolu_unseen_c1", "content": "ok"},
+        ],
+    }
+    injected = TS.inject_chat_request(claude_body, "antigravity/claude-opus-5-5-high", store=store)
+    assert injected == 0
+    tc = claude_body["messages"][0]["tool_calls"][0]
+    assert tc["id"] == "call_unseen_c1"
+    assert claude_body["messages"][1]["tool_call_id"] == "call_unseen_c1"
+    assert "extra_content" not in tc

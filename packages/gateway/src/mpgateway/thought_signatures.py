@@ -48,20 +48,25 @@ def bare_call_id(call_id: Any) -> str:
 
 
 def extract_thought_signature(tool_call: Any) -> str | None:
-    """Extract a real (non-sentinel) thought signature from an OpenAI tool_call dict."""
+    """Extract a real (non-sentinel) thought signature from an OpenAI tool_call or nested function dict."""
     if not isinstance(tool_call, dict):
         return None
     candidates: list[Any] = []
-    extra = tool_call.get("extra_content")
-    if isinstance(extra, dict):
-        google = extra.get("google")
-        if isinstance(google, dict):
-            candidates.append(google.get("thought_signature"))
-            candidates.append(google.get("thoughtSignature"))
-        candidates.append(extra.get("thought_signature"))
-        candidates.append(extra.get("thoughtSignature"))
-    candidates.append(tool_call.get("thought_signature"))
-    candidates.append(tool_call.get("thoughtSignature"))
+    containers: list[dict[str, Any]] = [tool_call]
+    fn = tool_call.get("function")
+    if isinstance(fn, dict):
+        containers.append(fn)
+    for container in containers:
+        extra = container.get("extra_content")
+        if isinstance(extra, dict):
+            google = extra.get("google")
+            if isinstance(google, dict):
+                candidates.append(google.get("thought_signature"))
+                candidates.append(google.get("thoughtSignature"))
+            candidates.append(extra.get("thought_signature"))
+            candidates.append(extra.get("thoughtSignature"))
+        candidates.append(container.get("thought_signature"))
+        candidates.append(container.get("thoughtSignature"))
     for raw in candidates:
         sig = _clean_str(raw)
         if _is_valid_signature(sig):
@@ -75,6 +80,16 @@ def is_antigravity_model(model_id: Any, request_model: Any = None) -> bool:
         low = _clean_str(value).lower()
         if low.startswith(_AGY_MODEL_PREFIXES):
             return True
+    return False
+
+
+def is_antigravity_claude_model(model_id: Any, request_model: Any = None) -> bool:
+    """True when ``model_id`` or ``request_model`` targets a Claude model served via Antigravity."""
+    for value in (model_id, request_model):
+        low = _clean_str(value).lower()
+        for prefix in _AGY_MODEL_PREFIXES:
+            if low.startswith(prefix) and low[len(prefix):].startswith("claude"):
+                return True
     return False
 
 
@@ -338,11 +353,12 @@ def capture_chat_response(
         tool_calls = msg.get("tool_calls")
         if not isinstance(tool_calls, list):
             continue
+        msg_sig = extract_thought_signature(msg)
         for tc in tool_calls:
             if not isinstance(tc, dict):
                 continue
             call_id = _clean_str(tc.get("id"))
-            sig = extract_thought_signature(tc)
+            sig = extract_thought_signature(tc) or msg_sig
             if call_id and sig:
                 captured += _record_with_optional_transform(store, call_id, sig, id_transform)
     return captured
@@ -425,6 +441,7 @@ class ChatSSECapture:
             delta = choice.get("delta")
             if not isinstance(delta, dict):
                 continue
+            delta_sig = extract_thought_signature(delta)
             tool_calls = delta.get("tool_calls")
             if not isinstance(tool_calls, list):
                 continue
@@ -441,7 +458,7 @@ class ChatSSECapture:
                         self.captured += _record_with_optional_transform(
                             self._store, call_id, pending_sig, self._id_transform
                         )
-                sig = extract_thought_signature(tc)
+                sig = extract_thought_signature(tc) or delta_sig
                 if sig:
                     known_id = call_id or self._index_to_id.get(idx)
                     if known_id:
@@ -588,6 +605,7 @@ def inject_chat_request(
     target_model = model_id if model_id is not None else body.get("model")
     if not is_antigravity_model(target_model, request_model):
         return 0
+    is_claude_family = is_antigravity_claude_model(target_model, request_model)
     injected = 0
     for msg in messages:
         if not isinstance(msg, dict) or str(msg.get("role") or "").lower() != "assistant":
@@ -604,6 +622,8 @@ def inject_chat_request(
             if not isinstance(call_id, str) or not call_id.strip():
                 continue
             sig = store.get(call_id)
+            if sig is None and is_claude_family:
+                continue
             extra = tc.get("extra_content")
             if not isinstance(extra, dict):
                 extra = {}

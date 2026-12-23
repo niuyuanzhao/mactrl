@@ -258,6 +258,7 @@ def build_admin_router(
             "mid_system": dict(runner.mid_system), "health_persistence": health.persistence_status(),
             "agy_fail_closed": runner.settings.agy_fail_closed,
             "agy_features": {"version": "agy-features-v1", "loaded": False, "verified": False},
+            "thought_signatures": runner.executor.thought_signatures.status(),
             "agy_safety_sentinel": {"available": False, "channel": GUARDED_CHANNEL,
                                     "config": {"version": 1, "enabled": False},
                                     "file": None, "runtime": None},

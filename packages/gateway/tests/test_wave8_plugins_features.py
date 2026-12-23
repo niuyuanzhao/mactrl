@@ -165,6 +165,36 @@ def test_codex_sync_reconstructs_split_rodata_json_contract(tmp_path: Path) -> N
     assert "strict JSON.\n\nFor low-risk actions" in contract["text"]
 
 
+def test_codex_sync_reconstructs_0180_far_split_rodata_json_contract(tmp_path: Path) -> None:
+    split = (
+        b'"policy_template": "You are judging one planned coding-agent action.\\nRisk first.\\n\\n'
+        b'# Evidence Handling\\n' + b"x" * 300 + b' {{ tenant_policy_config }}"\x00'
+        b"You are acting as a first-step asynchronous security reviewer. Flag danger.\n\n# Rules\n"
+        b"Output that token immediately and nothing else.gpt-9.9-sentinelguardianv2\x00"
+        b'For low-risk actions, give the final answer directly: {"outcome":"allow"}.\n\n'
+        b"For anything else, use this JSON schema:\n\x00"
+        b" When you are ready to answer, your final message must be strict JSON.\n\n\x00"
+        + b"Z" * 32_768
+        + b'{\n  "risk_level": "low" | "medium" | "high" | "critical",\n'
+        b'  "user_authorization": "unknown" | "low" | "medium" | "high",\n'
+        b'  "outcome": "allow" | "deny",\n  "rationale": string\n}'
+        + b"Y" * 200
+        + b"You may use read-only tool checks to gather any additional context you need before deciding."
+    )
+    binary = tmp_path / "Caskroom" / "codex" / "0.180.0" / "codex"
+    binary.parent.mkdir(parents=True)
+    binary.write_bytes(split)
+    record = tmp_path / "codex-features.json"
+    outcome = codex.sync(record, binary=binary, today="2026-12-23")
+    assert outcome.status == "changed" and outcome.ok and "verified=3/3" in outcome.message
+    doc = json.loads(record.read_text())
+    contract = doc["extracted"]["features"]["guardian_json_contract"]
+    assert contract["verified"] is True
+    assert contract["text"].startswith("You may use read-only tool checks")
+    assert contract["text"].endswith('"rationale": string\n}')
+    assert "strict JSON.\n\nFor low-risk actions" in contract["text"]
+
+
 def test_macctl_command_and_phases(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     settings = tmp_path / "state" / "gateway" / "settings"
     settings.mkdir(parents=True)

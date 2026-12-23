@@ -7,12 +7,14 @@ import logging
 import re
 
 from . import prompt_slots as slots
+from .agy_compiler import scrub_stock_aux_system_text
 from .identity import CLI_IDENTITY_SENTENCES, _strip_billing_text
 
 _BASE = {"identity", "guidelines", "communication_style", "cli_overrides"}
+_OPTIONAL_VERBATIM = {"work_efficiently"}
 _SECTION = re.compile(r"\s*(<([a-z][a-z_0-9]*)>(.*?)</\2>)", re.S)
 _RESERVED = re.compile(
-    r"<(?=/?(?:identity|guidelines|communication_style|cli_overrides|user_information|"
+    r"<(?=/?(?:identity|guidelines|work_efficiently|communication_style|cli_overrides|user_information|"
     r"additional_instructions|capability_limits|agent_role|subagents|messaging|skills|artifacts|"
     r"slash_commands|conversation_transcript|terminal_sandbox)\b)",
     re.I,
@@ -21,6 +23,7 @@ _UNSAFE = re.compile(
     r"\$(?:SANDBOX_HOME|SESSION_ID)|\$\{|\{\{|/private/|/var/folders/|/Users/|/tmp/|\x00",
     re.I,
 )
+_SAFE_SHELL_VAR_DOC_RE = re.compile(r"`\$\{VAR\}`")
 _SUBAGENT_REMINDER = re.compile(r"<subagent_reminder>(?:(?!</?subagent_reminder>)[\s\S])+</subagent_reminder>")
 _CONTEXT = re.compile(
     r"^[ \t]*(?:[-*] )?(?:primary working directory|working directory|cwd|workspace|platform|"
@@ -94,11 +97,15 @@ def extract_cli_skeleton(template: str, active_names: set[str], delegated: bool)
             return []
         seen.add(tag)
         pos = match.end()
-        unsafe = _UNSAFE.search(body) or _RESERVED.search(body)
+        checked_body = _SAFE_SHELL_VAR_DOC_RE.sub("", body) if tag == "terminal_sandbox" else body
+        unsafe = _UNSAFE.search(checked_body) or _RESERVED.search(body)
         if tag in _BASE:
             if not body.strip() or unsafe:
                 return []
             sections.append(raw)
+        elif tag in _OPTIONAL_VERBATIM or (tag == "terminal_sandbox" and "run_command" in active_names):
+            if body.strip() and not unsafe:
+                sections.append(raw)
         elif (tag == "subagents" and "invoke_subagent" in active_names and not delegated) or (
             tag == "messaging" and "send_message" in active_names
         ):
@@ -329,7 +336,7 @@ def project_cli_system(
                 client.append(_wrap("additional_instructions", "\n\n".join(add_parts)))
                 project = True
         else:
-            client, project = _client_sections(block["text"], project)
+            client, project = _client_sections(scrub_stock_aux_system_text(block["text"]), project)
         if is_subagent and not emitted_subagent_line and not sections:
             client.insert(0, _wrap("user_information", slots.SUBAGENT_IDENTITY_LINE))
             emitted_subagent_line = True

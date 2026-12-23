@@ -6,7 +6,9 @@ import re
 from typing import Any
 
 from mpgateway_harness.cli_codec import (
+    CLI_CLIENT_OPTIONAL_PARAMS,
     CLI_CORE_TOOLS,
+    CLI_SAFE_OPTIONAL_PARAMS,
     CLI_TOOL_SPECS,
     check_cli_profile_drift,
     extract_cli_functions,
@@ -73,12 +75,18 @@ def _schema(value: Any) -> dict[str, Any]:
 
 def _check_system(profile: dict[str, Any], system: Any) -> str:
     text = system if isinstance(system, str) else "\n".join(p["text"] for p in system)
-    if re.search(r"\$(?:SANDBOX_HOME|SESSION_ID)\b|\$\{|\{\{", text):
+    if re.search(r"\$(?:SANDBOX_HOME|SESSION_ID)\b|\$\{|\{\{", text.replace("`${VAR}`", "")):
         return "drifted: sample placeholder"
     source = "\n".join(p["text"] for p in profile["systemInstruction"]["parts"])
     last = -1
-    base = ("identity", "guidelines", "communication_style", "cli_overrides")
-    for name in sorted(base, key=lambda n: source.find(f"<{n}>")):
+    expected_tags = list(("identity", "guidelines", "communication_style", "cli_overrides"))
+    for opt in ("work_efficiently", "terminal_sandbox"):
+        start, end = f"<{opt}>", f"</{opt}>"
+        body = source.partition(start)[2].partition(end)
+        checked = body[0].replace("`${VAR}`", "") if opt == "terminal_sandbox" else body[0]
+        if body[1] and not re.search(r"\$(?:SANDBOX_HOME|SESSION_ID)|\$\{|\{\{|/private/|/var/folders/|/Users/|/tmp/", checked):
+            expected_tags.append(opt)
+    for name in sorted(expected_tags, key=lambda n: source.find(f"<{n}>")):
         start, end = f"<{name}>", f"</{name}>"
         section = source.partition(start)[2].partition(end)
         block = start + section[0] + end
@@ -119,7 +127,14 @@ def _probe_tool(
     schema = declared[0]["input_schema"]
     props = schema["properties"]
     fields = CLI_TOOL_SPECS[name][2]
-    if changed := sorted(set(props) ^ set(fields)):
+    decl_props = set((declaration.get("parameters") or {}).get("properties") or ())
+    client_decl = next((t for t in request.get("tools", []) if t.get("name") == client), {})
+    client_props = set((client_decl.get("input_schema") or {}).get("properties") or ())
+    expected_props = set(fields) | (CLI_SAFE_OPTIONAL_PARAMS.get(name, frozenset()) & decl_props)
+    for opt_key, (client_key, _) in CLI_CLIENT_OPTIONAL_PARAMS.get(name, {}).items():
+        if opt_key in decl_props and client_key in client_props:
+            expected_props.add(opt_key)
+    if changed := sorted(set(props) ^ expected_props):
         return "drifted: projected parameter names " + ", ".join(changed)
     for key, (kind, _) in fields.items():
         if props[key]["type"] != kind:
@@ -219,11 +234,21 @@ def _probe_family(doc: dict[str, Any], family: str, profile: dict[str, Any]) -> 
         shaped, binding, _ = pipe.shape(candidate, original, "reasoning")
         wire = pipe.project(candidate, shaped)
         reason, _ = pipe.audit(candidate, shaped, wire, original=original, binding=binding)
-        wire_names = {t["function"]["name"] for t in wire.get("tools", [])}
+        wire_tool_list = [t["function"]["name"] for t in wire.get("tools", [])]
+        wire_names = set(wire_tool_list)
         expected_names = {t["name"] for t in decision.body["tools"]} | {"mcp_probe_test"}
+        profile_order = [d["name"] for d in extract_cli_functions(profile)]
+        native_wire_order = [n for n in wire_tool_list if n in declared]
+        expected_native_order = [n for n in profile_order if n in native_wire_order]
         rev_mcp = binding.turn.active_tools.reverse_call("mcp_probe_test", {}) if binding and binding.turn else None
-        if reason or wire_names != expected_names or "Grep" in wire_names or getattr(rev_mcp, "name", None) != "mcp__probe__test":
-            system = "drifted: " + (reason or "wire declarations")
+        if (
+            reason
+            or wire_names != expected_names
+            or "Grep" in wire_names
+            or native_wire_order != expected_native_order
+            or getattr(rev_mcp, "name", None) != "mcp__probe__test"
+        ):
+            system = "drifted: " + (reason or ("wire tool order" if native_wire_order != expected_native_order else "wire declarations"))
         else:
             system = _check_system(profile, wire["messages"][0]["content"])
     return {"tools": statuses, "system": system}

@@ -538,6 +538,47 @@ Respond in Claude-voice."""
         self.assertIn("send_message", out["messages"][0]["content"])
         self.assertNotIn("SendMessage", out["messages"][0]["content"])
 
+    def test_specialized_routes_use_cli_identity_xml_cli_bell_names_and_neutral_paths(self):
+        from mpgateway_harness.route_profiles import adapt_specialized_route
+
+        ws_req = {
+            "model": "web-search",
+            "system": [
+                {"type": "text", "text": "x-anthropic-billing-header: cc=1;"},
+                {"type": "text", "text": "You run a web search for another Claude model, which is waiting on the result."},
+            ],
+            "messages": [{"role": "user", "content": "latest docs"}],
+        }
+        ws_out, ws_changed = adapt_specialized_route(ws_req, role="web-search")
+        self.assertTrue(ws_changed)
+        ws_sys = "\n".join(b["text"] for b in ws_out["system"])
+        self.assertIn("<identity>", ws_sys)
+        self.assertIn("for the main assistant", ws_sys)
+        self.assertNotIn("another Claude model", ws_sys)
+
+        bell_req = {
+            "model": "im-model",
+            "system": "Summarize step.",
+            "messages": [{"role": "user", "content": "[Recent conversation]\n[called Read] /home/fixture/.claude/jobs/j1/out.log\nTool: Bash\n"}],
+        }
+        bell_out, bell_changed = adapt_specialized_route(bell_req, role="im-model")
+        self.assertTrue(bell_changed)
+        self.assertIn("<identity>", bell_out["system"])
+        self.assertIn("[called read_file]", bell_out["messages"][0]["content"])
+        self.assertIn("Tool: run_command", bell_out["messages"][0]["content"])
+        self.assertNotIn(".claude/jobs/", bell_out["messages"][0]["content"])
+
+        auto_req = {
+            "model": "automode-classifier",
+            "system": "Check claude -p and codex exec usage.",
+            "messages": [{"role": "user", "content": "<transcript>/home/fixture/.claude/jobs/j1/a.sh</transcript>"}],
+        }
+        auto_out, auto_changed = adapt_specialized_route(auto_req, role="automode-classifier")
+        self.assertTrue(auto_changed)
+        self.assertIn("<identity>", auto_out["system"])
+        self.assertNotIn("claude -p", auto_out["system"])
+        self.assertNotIn(".claude/jobs/", auto_out["messages"][0]["content"])
+
 
 if __name__ == "__main__":
     unittest.main()

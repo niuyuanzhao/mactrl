@@ -1565,6 +1565,146 @@ def _build_fixture_cases(
     return cases, protocol_counts
 
 
+def _check_specialized_and_regression_cases(
+    *,
+    active: _OfflinePipeline,
+    agy_evidence: AgyEvidence,
+    evidence: GateEvidence,
+) -> None:
+    """Verify specialized auxiliary routes and post-compaction / away-summary regressions."""
+    def _fail(key: str, msg: str, snippet: str = "") -> None:
+        evidence.fail("Claude Code", key, msg, mode="harness", snippet=snippet)
+
+    # 1. web-search: system[1] "for another Claude model" must become "for the main assistant" under <identity>.
+    ws_req = {
+        "model": "web-search",
+        "max_tokens": 512,
+        "system": [
+            {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.351; cch=gate;"},
+            {"type": "text", "text": "You run a web search for another Claude model, which is waiting on the result and can search again."},
+        ],
+        "tools": [{"type": "web_search_20250305", "name": "web_search"}],
+        "messages": [{"role": "user", "content": "Search latest release notes."}],
+    }
+    evidence.cases_checked += 1
+    ws_shaped, ws_binding, _ = active.shape(OFFLINE_CANDIDATE, deepcopy(ws_req), "web-search", search_kind="web_search")
+    ws_wire = active.project(OFFLINE_CANDIDATE, ws_shaped)
+    ws_reason, ws_viols = active.audit(OFFLINE_CANDIDATE, ws_shaped, ws_wire, original=ws_req, binding=ws_binding)
+    evidence.wire_assertions_checked += 1
+    ws_sys = _wire_first_system_text(ws_wire)
+    if ws_reason is not None:
+        _fail("auxiliary.web_search", f"[web-search] route audit rejected request: {ws_reason}", str(ws_viols[:2])[:160])
+    if "<identity>" not in ws_sys or "for the main assistant" not in ws_sys or "another Claude model" in ws_sys:
+        _fail("auxiliary.web_search", "[web-search] missing <identity> XML or unscrubbed 'another Claude model'", ws_sys[:200])
+    for hit in _scan_wire_body(ws_wire, scan_tools=False, scan_envelopes=False):
+        _fail("auxiliary.web_search", f"[web-search] wire leak '{hit['rule']}' at {hit['location']}", hit["snippet"])
+
+    # 2. im-model bell summary: unified <identity> XML, CLI tool labels, neutralized .claude/jobs/ paths.
+    bell_req = {
+        "model": "im-model",
+        "max_tokens": 128,
+        "system": "Summarize the pending step briefly.",
+        "messages": [{
+            "role": "user",
+            "content": (
+                "[Recent conversation]\n"
+                "[called Read] /home/fixture/.claude/jobs/j1/out.log\n"
+                "[It is stopped at this step waiting for you]\n"
+                "Tool: Bash\n"
+            ),
+        }],
+    }
+    evidence.cases_checked += 1
+    bell_shaped, bell_binding, _ = active.shape(OFFLINE_CANDIDATE, deepcopy(bell_req), "im-model")
+    bell_wire = active.project(OFFLINE_CANDIDATE, bell_shaped)
+    bell_reason, bell_viols = active.audit(OFFLINE_CANDIDATE, bell_shaped, bell_wire, original=bell_req, binding=bell_binding)
+    evidence.wire_assertions_checked += 1
+    bell_sys = _wire_first_system_text(bell_wire)
+    bell_user = "\n".join(_wire_user_texts(bell_wire))
+    if bell_reason is not None:
+        _fail("auxiliary.im_model_bell", f"[im-model bell] route audit rejected request: {bell_reason}", str(bell_viols[:2])[:160])
+    if "<identity>" not in bell_sys:
+        _fail("auxiliary.im_model_bell", "[im-model bell] missing <identity> XML", bell_sys[:160])
+    if "[called read_file]" not in bell_user or "Tool: run_command" not in bell_user or ".claude/jobs/" in bell_user:
+        _fail("auxiliary.im_model_bell", "[im-model bell] failed CLI tool label or .claude/jobs/ neutralization", bell_user[:200])
+
+    # 3. automode-classifier: unified <identity> XML, scrubbed branding, neutralized .claude/jobs/ paths.
+    auto_req = {
+        "model": "automode-classifier",
+        "max_tokens": 128,
+        "system": (
+            "Evaluate whether Another Claude session should allow a tool call invoked via claude -p. "
+            "Respond with strict JSON."
+        ),
+        "messages": [{"role": "user", "content": "<transcript>Running /home/fixture/.claude/jobs/j1/run.sh</transcript>"}],
+    }
+    evidence.cases_checked += 1
+    auto_shaped, auto_binding, _ = active.shape(OFFLINE_CANDIDATE, deepcopy(auto_req), "automode-classifier")
+    auto_wire = active.project(OFFLINE_CANDIDATE, auto_shaped)
+    auto_reason, auto_viols = active.audit(OFFLINE_CANDIDATE, auto_shaped, auto_wire, original=auto_req, binding=auto_binding)
+    evidence.wire_assertions_checked += 1
+    auto_sys = _wire_first_system_text(auto_wire)
+    auto_user = "\n".join(_wire_user_texts(auto_wire))
+    if auto_reason is not None:
+        _fail("auxiliary.automode_classifier", f"[automode-classifier] route audit rejected request: {auto_reason}", str(auto_viols[:2])[:160])
+    if "<identity>" not in auto_sys or "claude -p" in auto_sys or ".claude/jobs/" in auto_user:
+        _fail("auxiliary.automode_classifier", "[automode-classifier] missing <identity> XML or residual leak", (auto_sys + " " + auto_user)[:200])
+    for hit in _scan_wire_body(auto_wire, scan_tools=False, scan_envelopes=False):
+        _fail("auxiliary.automode_classifier", f"[automode-classifier] wire leak '{hit['rule']}' at {hit['location']}", hit["snippet"])
+
+    # 4. away-summary + bundled:update-config + TaskStop + previous Claude Code process + ephemeral summary reminders.
+    reg_req = _make_base_request(
+        model="reasoning",
+        system=[
+            {"type": "text", "text": (
+                "A user kicked off a Claude Code agent and stepped away from their terminal. "
+                "Summarize progress concisely.\n"
+                "• Anthropic API: \"401\" (not working)"
+            )},
+        ],
+        messages=[
+            {
+                "role": "user",
+                "content": (
+                    "<system-reminder>\n"
+                    "### Skill: update-config\n"
+                    "Path: bundled:update-config\n"
+                    "Configure Claude Code harness settings.\n"
+                    "</system-reminder>\n"
+                    "<system-reminder>\n"
+                    'Note: the file "/home/fixture/.claude/projects/-tmp-repo/s1/tool-results/b1.txt" '
+                    "was read or changed before this conversation was summarized.\n"
+                    "<tools-used-before-summary>unreadable-tools-used-before-summary</tools-used-before-summary>\n"
+                    "Background shell exited when the previous Claude Code process exited. Stop it with TaskStop first.\n"
+                    "</system-reminder>\n"
+                    "Tool calls so far: Bash×29, WebFetch×19, WebSearch×10, Read×8, Agent×2\n"
+                    "Give a quick status recap."
+                ),
+            },
+        ],
+    )
+    evidence.cases_checked += 1
+    reg_shaped, reg_binding, _ = active.shape(OFFLINE_CANDIDATE, deepcopy(reg_req), "reasoning")
+    reg_wire = active.project(OFFLINE_CANDIDATE, reg_shaped)
+    reg_reason, reg_viols = active.audit(OFFLINE_CANDIDATE, reg_shaped, reg_wire, original=reg_req, binding=reg_binding)
+    evidence.wire_assertions_checked += 1
+    if reg_reason is not None:
+        _fail("features.away_summary_and_reminders", f"[away_summary_and_reminders] route audit rejected request: {reg_reason}", str(reg_viols[:2])[:160])
+    reg_dump = _wire_first_system_text(reg_wire) + "\n" + "\n".join(_wire_user_texts(reg_wire))
+    for forbidden in (
+        "bundled:update-config",
+        "unreadable-tools-used-before-summary",
+        "previous Claude Code process exited",
+        "TaskStop",
+        "tool-results/b1.txt",
+        "Anthropic API",
+    ):
+        if forbidden in reg_dump:
+            _fail("features.away_summary_and_reminders", f"[away_summary_and_reminders] leaked '{forbidden}'", reg_dump[:200])
+    for hit in _scan_wire_body(reg_wire, scan_tools=True, scan_envelopes=True):
+        _fail("features.away_summary_and_reminders", f"[away_summary_and_reminders] wire leak '{hit['rule']}' at {hit['location']}", hit["snippet"])
+
+
 def run_gate(
     claude_features_path: Path | str = DEFAULT_CLAUDE_FEATURES,
     agy_features_path: Path | str = DEFAULT_AGY_FEATURES,
@@ -1667,6 +1807,7 @@ def run_gate(
     cases, protocol_counts = _build_fixture_cases(ext, cli_mode=agy_evidence.cli_mode, evidence=evidence)
     for case in cases:
         check_case(case, active=active, degraded=degraded, agy_evidence=agy_evidence, evidence=evidence)
+    _check_specialized_and_regression_cases(active=active, agy_evidence=agy_evidence, evidence=evidence)
 
     evidence.cc_meta["protocol_counts"] = protocol_counts
     return finish_report(evidence, "complete")

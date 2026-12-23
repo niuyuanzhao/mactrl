@@ -888,10 +888,11 @@ def _rewrite_prompt_suggestion_text(text: str, expected_prompt: str) -> str:
         candidate = candidate[len(opener):-len(closer)].strip()
     if candidate != expected_prompt.replace("\r\n", "\n"):
         return text
-    return (text.replace("Claude Code", "Antigravity")
-            .replace("Claude offers options", "Antigravity offers options")
-            .replace("Claude asks to continue", "Antigravity asks to continue")
-            .replace("Claude-voice", "Antigravity-voice"))
+    out = (text.replace("Claude Code", "Antigravity")
+           .replace("Claude offers options", "Antigravity offers options")
+           .replace("Claude asks to continue", "Antigravity asks to continue")
+           .replace("Claude-voice", "Antigravity-voice"))
+    return re.sub(r"\[SUGGESTION MODE:\s*([^\]]+?)\]", r"\1", out)
 
 
 def _reminder_inner_edits(text: str, start: int, end: int, catalog: _WrapperCatalog) -> list[tuple[int, int, str]]:

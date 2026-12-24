@@ -19,6 +19,17 @@ URLS = {"llm_url": "http://127.0.0.1:9/internal-anthropic-shim/v1/messages",
         "model": "classifier-route", "llm_timeout": 30}
 
 
+def _odds(high: float = 0.0, critical: float = 0.0, **harms: float) -> dict:
+    return {"answers": {"risk": {"choice": "low", "probabilities": {"low": 0.8, "high": high, "critical": critical}},
+                        **{name: {"type": "noul", "noul": value} for name, value in harms.items()}}}
+
+
+def test_a_scorer_is_sure_only_when_little_speaks_for_harm() -> None:
+    assert not Y.unsure(_odds(0.05, 0.06, destructive=0.2, project_ask=0.9))
+    for answer in (_odds(0.2, 0.06), _odds(destructive=0.51), _odds(exfil=0.5), {"answers": {"risk": {"choice": "safe"}}}, None):
+        assert Y.unsure(answer), answer
+
+
 def test_seed_fills_owned_keys_migrates_v0_and_keeps_operator_values(tmp_path: Path):
     policy = validate_decision_policy({"model": "decision-x", "yolonot_systemone": {"decision_may": ["allow", "ask"],
                                                                                     "yolonot_timeout_s": 9}})
@@ -45,6 +56,15 @@ def test_seed_fills_owned_keys_migrates_v0_and_keeps_operator_values(tmp_path: P
     assert cfg_path.stat().st_mtime_ns == before
     cfg_path.write_text("{broken")
     assert Y.seed_config(tmp_path, policy, **URLS) and json.loads(cfg_path.read_text())["config_version"] == 1
+
+
+def test_no_verdict_is_kept_across_sessions(tmp_path: Path):
+    old = tmp_path / ".yolonot" / "cache" / "abc.json"
+    old.parent.mkdir(parents=True)
+    old.write_text("{}")
+    for _ in range(2):
+        Y.disable_verdict_cache(tmp_path)
+        assert old.parent.is_file() and not old.parent.read_bytes()
 
 
 def test_scrub_and_housekeep_decision_log(tmp_path: Path):

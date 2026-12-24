@@ -3,8 +3,9 @@
 Antigravity credentials must not follow CPA's global request retry: a quota 429 would rotate the
 same request across accounts within seconds, which the provider treats as automated account
 rotation. Credential-level ``request_retry: 0`` and ``disable_cooling: false`` keep each account on
-its own per-model cooldown and stop cross-account retries. New logins lack these fields, so the
-overrides LaunchAgent (watching the account directory) fills them in.
+its own per-model cooldown and stop cross-account retries. ``prefix`` is the channel name that routes
+put before a model; without it CPA knows none of the account's models by their route names. New logins
+lack these fields, so the overrides LaunchAgent (watching the account directory) fills them in.
 
 Writes go through CPA's management API (``PATCH /v0/management/auth-files/fields``); CPA owns the
 credential files. After a PATCH the file is read back, so a 200 without a persisted change counts
@@ -28,6 +29,7 @@ from mpcore.credentials import CredentialBroker, SecretRef
 FIELDS: dict[str, tuple[type, int | None, int | None]] = {
     "request_retry": (int, 0, 10),
     "disable_cooling": (bool, None, None),
+    "prefix": (str, None, None),
 }
 _PROVIDER = re.compile(r"\A[a-z][a-z0-9-]{0,31}\Z")
 PATCH_PATH = "/v0/management/auth-files/fields"
@@ -54,6 +56,8 @@ def validate(doc: Any) -> dict[str, Any]:
             kind, low, high = FIELDS[key]
             if type(value) is not kind:
                 raise Invalid(f"{provider}:{key}:wrong_type")
+            if kind is str and not _PROVIDER.match(value):
+                raise Invalid(f"{provider}:{key}:bad_name")
             if low is not None and high is not None and not low <= value <= high:
                 raise Invalid(f"{provider}:{key}:out_of_range")
     return doc

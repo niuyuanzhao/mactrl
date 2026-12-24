@@ -185,13 +185,13 @@ class ComputeBundle:
 
         async def _receipts(h: _Api) -> dict[str, Any]:
             records = await asyncio.to_thread(
-                service.library.list_receipts, kind=h.get_query_argument("kind", ""),
+                service.records, kind=h.get_query_argument("kind", ""),
                 artifact_id=h.get_query_argument("artifact_id", ""), limit=h._limit(50),
             )
             return {"ok": True, "receipts": [r.model_dump(mode="json") for r in records]}
 
         async def _receipt(h: _Api, receipt_id: str) -> dict[str, Any]:
-            record = await asyncio.to_thread(service.library.get_receipt, receipt_id)
+            record = await asyncio.to_thread(service.record, receipt_id)
             if record is None:
                 raise web.HTTPError(404, reason="Receipt not found")
             return {"ok": True, "receipt": record.model_dump(mode="json")}

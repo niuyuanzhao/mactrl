@@ -1389,6 +1389,36 @@ routes:
     assert sent.headers.get("anthropic-beta") == "context-1m-2025-08-07"
 
 
+def test_a_search_goes_on_when_the_proxy_does_not_know_the_first_model(tmp_path: Path) -> None:
+    """CPA answers 400 for a name no account offers, for instance after a new login without its prefix."""
+    routes = """\
+search:
+  route: lookup
+routes:
+  main:
+    - upstream: claude/sonnet-4
+      provider: anthropic
+  lookup:
+    - upstream: antigravity/gemini-2.5-pro
+      provider: gemini
+    - upstream: claude/haiku-4
+      provider: anthropic
+"""
+    unknown = error_body("invalid_request_error", "unknown provider for model antigravity/gemini-2.5-pro(low)")
+    transport = FakeTransport((400, unknown), (200, sse(message_events({"type": "text", "text": "found"}))))
+    runner, _, _, _ = _make_runner(tmp_path, transport, routes, settings=RouteSettings(agy_fail_closed=False))
+    req = InboundRequest(
+        path="/v1/messages", headers={}, body_bytes=120, client_model="main", routing_model="main", stream=False,
+        payload={"model": "main", "max_tokens": 128, "tools": [{"type": "web_search_20250305", "name": "web_search"}],
+                 "messages": [{"role": "user", "content": "latest news"}]},
+    )
+    out = _run(runner.run(req))
+    assert out.status == 200 and out.body["content"][0]["text"] == "found"
+    assert [call.body["model"].split("(")[0] for call in transport.calls] == ["antigravity/gemini-2.5-pro", "claude/haiku-4"]
+    assert from_http(400, unknown).category == "hard"
+    assert from_http(400, error_body("invalid_request_error", "messages: unknown provider for model x")).category == "fatal"
+
+
 def test_g26_search_takeover_system_text_parse_fallback_and_perf_route(tmp_path: Path) -> None:
     """G-26: system_text strips/accepts bare strings, malformed takeover JSON falls back cleanly, and perf route == search_route."""
     assert system_text(["  hello  ", {"type": "text", "text": "  world  "}]) == "hello\n\nworld"

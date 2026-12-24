@@ -14,10 +14,34 @@ export function projectSessionPage(events) {
     if (!item) { item = { key, ts: Number(ev.ts) || 0 }; byKey.set(key, item); sequence.push(item); }
     if (ev.id) byEvent.set(ev.id, key);
     if (ev.role === 'user') { item.user = ev; item.ts = Number(ev.ts) || item.ts; }
+    else if (isUnfinishedAnswer(ev)) continue;
     else if (ev.role === 'assistant' || ev.role === 'system_error') item.answer = ev;
     else item.note = ev;
   }
   return { byKey, sequence };
+}
+
+/** Tell whether an answer is still being written; the live surface shows it, not the stored event. */
+export function isUnfinishedAnswer(ev) {
+  return ev?.role === 'assistant' && ev.status === 'running';
+}
+
+/**
+ * List the versions of a turn worth choosing: the shown one and every other that was answered.
+ * `numbers` holds the server's version numbers, `at` the place of the shown one, and `later` names
+ * the versions with later turns of their own, for example "第 1 版后面还有 3 轮".
+ */
+export function turnVersions(ev) {
+  const shown = Number(ev?.active_version) || 1;
+  const known = Array.isArray(ev?.attempts_meta) && ev.attempts_meta.length ? ev.attempts_meta
+    : Array.from({ length: Number(ev?.attempts_count) || 1 }, (_, i) => ({ version_num: i + 1, status: 'done' }));
+  const listed = known.filter((attempt) => attempt.version_num === shown || attempt.status === 'done');
+  return {
+    numbers: listed.map((attempt) => attempt.version_num),
+    at: listed.findIndex((attempt) => attempt.version_num === shown),
+    later: listed.map((attempt, i) => (attempt.later_turns > 0 && attempt.version_num !== shown ? T.laterTurns(i + 1, attempt.later_turns) : ''))
+      .filter(Boolean).join(' · '),
+  };
 }
 
 /** Mount a shared status/stop/warning dock for either Chat (full) or Compute (compact busy-only). */

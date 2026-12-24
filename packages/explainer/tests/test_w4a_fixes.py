@@ -314,7 +314,7 @@ def test_p0_11_ask_hits_fast_path_resume_after_restart_with_failed_excluded_and_
         bundle._runtime_session_key = None  # Simulate cold post-restart / post-idle-reaper state.
 
         before_files = set(jpath.parent.glob("*.jsonl"))
-        plan_ask = bundle._plan_turn_session("main", kind="ask", turn_id="t4", event_record=t4_running)
+        plan_ask = bundle._plan_turn_session("main", kind="ask", turn_id="t4")
         after_files = set(jpath.parent.glob("*.jsonl"))
 
         # Fast-path resume hits: reuses original sid directly with ZERO newly materialized JSONL files!
@@ -326,7 +326,7 @@ def test_p0_11_ask_hits_fast_path_resume_after_restart_with_failed_excluded_and_
         assert after_files == before_files
 
         # Retry on t3 MUST still pass before_turn_id="t3" (excluding t3 itself, keeping only t1).
-        plan_retry = bundle._plan_turn_session("main", kind="retry", turn_id="t3", event_record=t3_compact)
+        plan_retry = bundle._plan_turn_session("main", kind="retry", turn_id="t3")
         assert plan_retry["resume"] is True
         assert plan_retry["context_turns"] == [["t1", "att1"]]
         assert plan_retry["session_id"] != sid or plan_retry["fork_session"] is True

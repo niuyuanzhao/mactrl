@@ -306,21 +306,23 @@ test('ExplainerController retryTurn and switchAttempt use the legacy turn routes
         return attemptStatus === 200 ? jsonResponse({ ok: true }) : jsonResponse({ detail: 'version out of range' }, attemptStatus);
       }
       if (path.startsWith('/api/explain/session')) return jsonResponse({ events: [{ id: 'a', role: 'assistant', turn_id: 't1', active_version: 2 }], total: 1 });
-      return jsonResponse({ jobs: [] });
+      return jsonResponse({ jobs: [{ job_id: 'job-r', eid: 'main', kind: 'retry', status: 'completed', stage: 'completed', updated_at: 1 }] });
     },
   });
+  const reloads = () => requests.filter((r) => r.path.startsWith('/api/explain/session')).length;
 
   const controller = createExplainerController({ api, connectOnInit: false });
   const retry = await controller.retryTurn('t1');
   assert.equal(retry.ok, true);
   assert.deepEqual(requests[0], { path: '/api/explain/turn/retry', method: 'POST', body: { eid: 'main', turn_id: 't1', mode: 'same_params', background: true } });
   assert.equal(controller.state.jobs[0].job_id, 'job-r');
+  assert.equal(reloads(), 1, 'going back changes the stream, so it is read again when no watch is open');
 
   // A rejected switch surfaces the server detail and does not reload the stream.
   const conflict = await controller.switchAttempt('t1', 3);
   assert.equal(conflict.ok, false);
   assert.equal(controller.state.notice.text, 'version out of range');
-  assert.equal(requests.some((r) => r.path.startsWith('/api/explain/session')), false);
+  assert.equal(reloads(), 1);
 
   // An accepted switch reloads the authoritative stream page.
   attemptStatus = 200;

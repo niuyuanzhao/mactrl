@@ -162,7 +162,7 @@ mcp_servers:
   compute:
     type: http
     url: http://127.0.0.1:8850/mcp/compute
-    purpose: Deterministic multi-engine math computation (SymPy/SciPy, SageMath+FriCAS, Lean 4 verify/goal) and GoSFAP executable artifact library.
+    purpose: Deterministic multi-engine math computation (SymPy/SciPy, SageMath+FriCAS, Lean 4 verify/goal) and a library of saved, tested code.
 claude_settings_fragment: {}
 uninstall:
   - [workspace-ctl, codeserver, uninstall, --profile, "{profile}"]

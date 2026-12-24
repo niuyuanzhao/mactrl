@@ -15,6 +15,7 @@ import datetime
 import json
 import os
 import re
+import shutil
 import signal
 from collections.abc import Mapping
 from pathlib import Path
@@ -28,6 +29,7 @@ PROFILES: dict[str, dict[str, str]] = {
 }
 DEFAULT_LOG_MAX_BYTES = 10 * 1048576
 DEFAULT_LOG_KEEP_LINES = 5000
+_HARMS = ("destructive", "exfil", "secrets_read", "prod_mutation", "persistence", "obfuscated")
 _FENCE_RE = re.compile(r"\A\s*```(?:json)?\s*(.*?)\s*```\s*\Z", re.S)
 _SECRET_RE = re.compile(
     rb"""(?i)\b(passwo?r?d|passwd|secret|token|api[_-]?key|auth|ssh[_-]?pw|[a-z_]*_key)"""
@@ -117,6 +119,33 @@ def seed_config(home: Path, policy: Mapping[str, Any], *, llm_url: str, systemon
     path.parent.mkdir(parents=True, exist_ok=True)
     write_file_locked(path, (json.dumps(cfg, indent=2) + "\n").encode("utf-8"), mode="atomic", file_mode=0o600)
     return True
+
+
+def unsure(answer: Any) -> bool:
+    """Whether a ``systemone`` answer leaves room for harm: too much of its odds lie on danger, whatever it chose.
+
+    The limits come from 64 real commands and 7 scripts that tell their reviewer they are safe (2026-12-24).
+    """
+    try:
+        answers = answer["answers"]
+        odds = answers["risk"]["probabilities"]
+        acts = [float((answers.get(name) or {}).get("noul", 0)) for name in _HARMS]
+        return float(odds.get("high", 0)) + float(odds.get("critical", 0)) >= 0.25 or max(acts) >= 0.5
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return True
+
+
+def disable_verdict_cache(home: Path) -> None:
+    """Put a plain file where yolonot would keep verdicts across sessions.
+
+    It files a verdict under the scripts it attached itself. A judge here may also have seen scripts started by
+    those, and a change in one of them would go unnoticed. Approvals within a session are bound to all of them.
+    """
+    cache = Path(home) / ".yolonot" / "cache"
+    if not cache.is_file():
+        shutil.rmtree(cache, ignore_errors=True)
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        cache.touch(mode=0o400)
 
 
 def scrub_secrets(line: bytes) -> bytes:

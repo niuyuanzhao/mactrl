@@ -26,6 +26,10 @@ from typing import Any
 import pytest
 
 _SESSION_START = time.time()
+# A shell inside the live tmux server carries the name of its launchd job. Programs the tests start would
+# inherit it, find no server on their private socket and restart the live one.
+for _name in [name for name in os.environ if name.startswith("MPCLAUDE_")]:
+    del os.environ[_name]
 _REAL_KILL = os.kill
 _REAL_KILLPG = os.killpg
 _REAL_POPEN_INIT = subprocess.Popen.__init__

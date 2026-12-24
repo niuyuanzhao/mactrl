@@ -40,7 +40,7 @@ def test_service_eval_verify_matrix_library_and_receipts(tmp_path: Path) -> None
         assert mat.ok is True and mat.agreement == "agreed", mat
         assert mat.receipt_id.startswith("rcpt_")
 
-        # 4. GoSFAP artifact library: broken case rejected when require_verified=True!
+        # 4. saved-code artifact library: broken case rejected when require_verified=True!
         bad_spec = ComputeArtifactSpec(
             id="bad-sum-sq",
             title="Wrong Sum of Squares",
@@ -54,7 +54,7 @@ def test_service_eval_verify_matrix_library_and_receipts(tmp_path: Path) -> None
         assert rejected["ok"] is False and rejected["registered"] is False
         assert svc.library.get_artifact("bad-sum-sq") is None
 
-        # 5. Valid GoSFAP artifact registers, passes regression cases, searches, calls, and re-verifies!
+        # 5. Valid saved-code artifact registers, passes regression cases, searches, calls, and re-verifies!
         good_spec = ComputeArtifactSpec(
             id="sum-squares-exact",
             title="Exact Sum of Squares",
@@ -124,6 +124,20 @@ def test_compute_mcp_server_tools_end_to_end(tmp_path: Path) -> None:
 
             rcpt_res = (await server.call_tool("receipt_get", {"receipt_id": verify_res["receipt_id"]})).structured_content
             assert rcpt_res["ok"] is True and rcpt_res["receipt"]["kind"] == "verify_claim"
+
+            argued = (await server.call_tool("compute_eval", {"code": (
+                "from fractions import Fraction\n# D <= 2 s G + 2 s S\n# a = L (E - 1) <= 1/8\n# 3/4 - x >= 5/8\n"
+                "print('All constants verified:', Fraction(5, 8) - Fraction(1, 4))")})).structured_content
+            assert argued["ok"] is False and argued["agreement"] == "not_checked"
+            assert argued["typed"]["computed"] == ["3/8"] and argued["typed"]["unproven"] == 3
+            assert "- D <= 2 s G + 2 s S" in argued["error"]
+            assert "receipt_id" not in argued and "All constants verified" not in str(argued)
+
+            honest = (await server.call_tool("compute_eval", {"code": (
+                "import sympy as sp\nx = sp.symbols('x')\nprint('difference:', sp.expand((x + 1)**2 - x**2 - 2*x - 1))",
+            )[0]})).structured_content
+            assert honest["ok"] is True and honest["receipt_id"].startswith("rcpt_")
+            assert next(iter(honest)) == "evidence" and honest["evidence"].startswith("Computed in this run: 0.")
 
             reg_res = (await server.call_tool(
                 "library_register",

@@ -58,6 +58,7 @@ from mpexplainer.handoff import ConceptHandoffCoordinator, HandoffTicket
 from mpexplainer.lean import LeanChecker
 from mpexplainer.lean_snippet import LeanSnippetVerifier
 from mpexplainer.proposals import ProposalQueue
+from mpexplainer.rewind import later_turns, left_turns
 from mpexplainer.runtime import (
     ClaudeExplainRuntime,
     ExplainRuntimeConfig,
@@ -809,7 +810,9 @@ class ExplainerBundle(ExplainTurnsMixin):
                 self._deleted_turns[eid] = {str(x) for x in items if isinstance(x, str)}
         for eid, events in (raw.get("sessions") or {}).items():
             if isinstance(eid, str) and isinstance(events, list):
-                self._sessions[eid] = [ev for ev in events if isinstance(ev, dict)]
+                self._sessions[eid] = records = [ev for ev in events if isinstance(ev, dict)]
+                for record in records:
+                    self._end_lost_attempts(eid, record)
         if isinstance(raw.get("note_drafts"), dict):
             self._note_drafts = {str(k): v for k, v in raw["note_drafts"].items() if isinstance(v, dict)}
         if isinstance(raw.get("remediation_drafts"), dict):
@@ -820,6 +823,16 @@ class ExplainerBundle(ExplainTurnsMixin):
             self._runtime_state = {
                 str(k): dict(v) for k, v in raw["runtime_state"].items() if isinstance(v, dict)
             }
+
+    def _end_lost_attempts(self, eid: str, record: dict[str, Any]) -> None:
+        """Close attempts that were still running when the previous process stopped."""
+        for attempt in record.get("attempts") or []:
+            if attempt.get("status") != "running":
+                continue
+            error = "The workspace restarted before this answer was finished."
+            if record.get("status") == "running":
+                record.update({"status": "failed", "error": error})
+            self._close_attempt(eid, record, str(attempt.get("attempt_id") or ""), {}, "failed", error)
 
     def _state_payload(self) -> dict[str, Any]:
         return {
@@ -889,7 +902,7 @@ class ExplainerBundle(ExplainTurnsMixin):
         payload = {
             "eid": eid,
             "excluded": sorted(self._excluded_turns.get(eid, set())),
-            "deleted": sorted(self._deleted_turns.get(eid, set())),
+            "deleted": sorted(self._gone_turns(eid)),
         }
         return sha256_hex(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8"))
 
@@ -899,7 +912,7 @@ class ExplainerBundle(ExplainTurnsMixin):
         if self._get_session_key(eid) == key:
             return False, None
         self._set_session_key(eid, key)
-        return True, uuid4().hex
+        return True, str(uuid4())
 
     def _prune_attest_tickets(self, now: float) -> None:
         expired = [tid for tid, (_, exp) in self._attest_tickets.items() if exp <= now]
@@ -925,8 +938,9 @@ class ExplainerBundle(ExplainTurnsMixin):
             self._engine._emit(event, data)
 
     def _stream_meta(self, eid: str) -> dict[str, Any]:
-        records = [r for r in self._sessions.get(eid, []) if r.get("turn_id") not in self._deleted_turns.get(eid, set())]
-        notes = [d for d in self._note_drafts.values() if d.get("eid", "main") == eid]
+        gone = self._gone_turns(eid)
+        records = [r for r in self._sessions.get(eid, []) if r.get("turn_id") not in gone]
+        notes = [d for d in self._note_drafts.values() if d.get("eid", "main") == eid and self._draft_shown(d)]
         return {"eid": eid, "title": "Explanation stream" if eid == "main" else eid,
                 "message_count": 2 * len(records) + len(notes), "native_turns_count": len(records)}
 
@@ -941,7 +955,8 @@ class ExplainerBundle(ExplainTurnsMixin):
         """Build the legacy note draft for one turn (or the recent stream) without calling a model."""
         from mpknowledge.notes import render_frontmatter
 
-        records = [r for r in self._sessions.get(eid, []) if r.get("turn_id") not in self._deleted_turns.get(eid, set())]
+        gone = self._gone_turns(eid)
+        records = [r for r in self._sessions.get(eid, []) if r.get("turn_id") not in gone]
         parts: list[str] = []
         source_sid: str | None = None
         title = "StudyNote"
@@ -1269,6 +1284,8 @@ class ExplainerBundle(ExplainTurnsMixin):
                 events_snap = list(bundle._sessions.get(eid, ()))
                 excluded_snap = set(bundle._excluded_turns.get(eid, set()))
                 deleted_snap = set(bundle._deleted_turns.get(eid, set()))
+                left_snap = left_turns(events_snap)
+                later_snap = later_turns(events_snap, deleted=deleted_snap)
                 rt_obj = bundle._runtime_for(eid, create=False)
                 rt_snap = (
                     {**rt_obj.status_snapshot(), "eid": eid}
@@ -1281,21 +1298,23 @@ class ExplainerBundle(ExplainTurnsMixin):
                         **bundle._effective_config(context).model_dump(mode="json"),
                     }
                 )
-                notes_snap = [d for d in bundle._note_drafts.values() if d.get("eid", "main") == eid]
-                fixes_snap = [d for d in bundle._remediation_drafts.values() if d.get("eid", "main") == eid]
+                notes_snap = [d for d in bundle._note_drafts.values()
+                              if d.get("eid", "main") == eid and bundle._draft_shown(d)]
+                fixes_snap = [d for d in bundle._remediation_drafts.values()
+                              if d.get("eid", "main") == eid and bundle._draft_shown(d)]
                 sess_root = bundle._sess_root_path()
                 explain_cwd = bundle._explain_cwd_real()
                 # Only offload when native JSONL disk inspection is configured; otherwise slicing is pure in-memory.
                 if sess_root and explain_cwd:
                     payload = await self._run(lambda: project_stream(
-                        eid, events_snap, excluded=excluded_snap, deleted=deleted_snap, note_drafts=notes_snap,
-                        remediation_drafts=fixes_snap, offset=offset, limit=limit, query=query, around=around,
+                        eid, events_snap, excluded=excluded_snap, deleted=deleted_snap, left=left_snap,
+                        later=later_snap, note_drafts=notes_snap, remediation_drafts=fixes_snap, offset=offset, limit=limit, query=query, around=around,
                         sess_root=sess_root, explain_cwd=explain_cwd,
                     ))
                 else:
                     payload = project_stream(
-                        eid, events_snap, excluded=excluded_snap, deleted=deleted_snap, note_drafts=notes_snap,
-                        remediation_drafts=fixes_snap, offset=offset, limit=limit, query=query, around=around,
+                        eid, events_snap, excluded=excluded_snap, deleted=deleted_snap, left=left_snap,
+                        later=later_snap, note_drafts=notes_snap, remediation_drafts=fixes_snap, offset=offset, limit=limit, query=query, around=around,
                     )
                 persisted_sid = str((bundle._runtime_state.get(eid) or {}).get("active_session_id") or "")
                 payload["runtime_state"] = {
@@ -1381,7 +1400,7 @@ class ExplainerBundle(ExplainTurnsMixin):
                     },
                 }
                 bundle._open_attempt(event_record, job, model_alias=model_alias, effort=effort)
-                bundle._sessions.setdefault(eid, []).append(event_record)
+                bundle._add_turn(eid, event_record)
                 await self._run(bundle._write_state_bytes, bundle._state_payload_bytes())
                 allowed = {sid for sid in (source_sid, candidate_sid) if sid}
                 allowed.update(
@@ -1603,7 +1622,7 @@ class ExplainerBundle(ExplainTurnsMixin):
                 })
 
         class _TurnRetryHandler(context.base_handler):
-            """Legacy single-turn retry with the original (same_params) or current model settings."""
+            """Go back to just before one answer and ask the same question again, with the original or current model."""
 
             async def post(self) -> None:
                 self.set_header("Cache-Control", "no-store")
@@ -1620,7 +1639,7 @@ class ExplainerBundle(ExplainTurnsMixin):
                     self.finish({"ok": False, "error": "bad_request", "detail": "turn_id and a valid mode required"})
                     return
                 record = next((ev for ev in bundle._sessions.get(eid, []) if ev.get("turn_id") == tid), None)
-                if record is None or tid in bundle._deleted_turns.get(eid, set()):
+                if record is None or tid in bundle._gone_turns(eid):
                     self.set_status(404)
                     self.finish({"ok": False, "error": "not_found"})
                     return
@@ -1677,6 +1696,7 @@ class ExplainerBundle(ExplainTurnsMixin):
                     return
 
                 job = await self._run(bundle._start_retry_job_or_404, tid)
+                bundle._go_back(eid, record, job.attempt_id)
                 bundle._open_attempt(record, job, model_alias=model_alias, effort=effort)
                 source_sid = str(record.get("source_sid") or "")
                 allowed = {sid for sid in (source_sid, candidate_sid) if sid}
@@ -1703,6 +1723,11 @@ class ExplainerBundle(ExplainTurnsMixin):
                 version = body.get("version")
                 if not tid:
                     raise web.HTTPError(400)
+                eid = str(body.get("eid") or "main").strip() or "main"
+                if any(entry[1] == eid for entry in bundle._running.values()):
+                    self.set_status(409)
+                    self.finish({"ok": False, "error": "busy", "detail": "A turn is already running in this stream."})
+                    return
 
                 def _switch():
                     current = engine.get_turn_state(tid)
@@ -1726,7 +1751,6 @@ class ExplainerBundle(ExplainTurnsMixin):
                     self.set_status(409)
                     self.write({"ok": False, "switched": False, "current": asdict(current)})
                     return
-                eid = str(body.get("eid") or "main").strip() or "main"
                 record = next((ev for ev in bundle._sessions.get(eid, []) if ev.get("turn_id") == tid), None)
                 if record is not None:
                     record["active_attempt_id"] = state.attempt_id
@@ -2013,7 +2037,7 @@ class ExplainerBundle(ExplainTurnsMixin):
                 }
                 bundle._open_attempt(event_record, job, model_alias=bundle._ui_config["model_alias"],
                                      effort=bundle._ui_config["main_effort"])
-                bundle._sessions.setdefault("main", []).append(event_record)
+                bundle._add_turn("main", event_record)
                 await self._run(bundle._write_state_bytes, bundle._state_payload_bytes())
                 req = AskRequest.model_validate({
                     "question": question, "source_sid": source_sid,

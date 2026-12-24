@@ -8,6 +8,7 @@ placed right after their turn (unattached ones by creation time).
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import copy
 import json
 from pathlib import Path
@@ -203,6 +204,7 @@ def turn_events(
     excluded: bool,
     proposals: list[dict[str, Any]],
     compact_before_override: bool | None = None,
+    later: Mapping[str, int] | None = None,
 ) -> list[dict[str, Any]]:
     """Return the ``[user, assistant]`` event pair of one turn record."""
     tid = str(record.get("turn_id") or record.get("event_id") or "")
@@ -231,7 +233,9 @@ def turn_events(
         "request_snapshot": snap,
         "attempts_count": len(attempts),
         "active_version": int(active.get("version_num") or 1),
-        "attempts_meta": [_attempt_meta(a) for a in attempts],
+        "attempts_meta": [
+            {**_attempt_meta(a), "later_turns": (later or {}).get(str(a.get("attempt_id") or ""), 0)} for a in attempts
+        ],
         "model_alias": active.get("model_alias", ""),
         "effort": active.get("effort", ""),
         "status": active.get("status", ""),
@@ -292,6 +296,8 @@ def project_stream(
     *,
     excluded: set[str],
     deleted: set[str],
+    left: set[str] = frozenset(),
+    later: Mapping[str, int] | None = None,
     note_drafts: list[dict[str, Any]],
     remediation_drafts: list[dict[str, Any]],
     offset: int | None,
@@ -301,10 +307,14 @@ def project_stream(
     sess_root: Path | str | None = None,
     explain_cwd: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Return the legacy ``load_unified_stream`` payload (without ``runtime``/``runtime_state``)."""
+    """Return the legacy ``load_unified_stream`` payload (without ``runtime``/``runtime_state``).
+
+    ``left`` names turns of versions that are not shown (``rewind.py``); ``later`` counts them per attempt.
+    """
+    hidden = deleted | left
     live_turns = [
         (tid, float(r.get("created_at") or 0.0), r)
-        for r in records if (tid := str(r.get("turn_id") or r.get("event_id") or "")) and tid not in deleted
+        for r in records if (tid := str(r.get("turn_id") or r.get("event_id") or "")) and tid not in hidden
     ]
     turn_ids = {tid for tid, _, _ in live_turns}
     by_turn_notes: dict[str, list[dict[str, Any]]] = {}
@@ -380,7 +390,7 @@ def project_stream(
                               or str(active.get("assistant_entry_uuid") or "").strip() in uuids):
                     compact_override = True
         pairs[tid] = turn_events(rec, excluded=tid in excluded, proposals=remediations.get(tid, []),
-                                 compact_before_override=compact_override)
+                                 compact_before_override=compact_override, later=later)
         return pairs[tid]
 
     page = [

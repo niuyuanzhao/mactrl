@@ -29,7 +29,8 @@ def build_repo_claude_select() -> Path:
     out_bin = build_dir / "claude-select"
     env = dict(os.environ, CGO_ENABLED="0")
     proc = subprocess.run(
-        [go_bin, "build", "-trimpath", "-o", str(out_bin), "."],
+        # A binary built for tests has no launchctl: it could restart the live tmux server.
+        [go_bin, "build", "-trimpath", "-ldflags", "-X main.launchctlBin=/usr/bin/false", "-o", str(out_bin), "."],
         cwd=_GO_SRC_DIR,
         env=env,
         capture_output=True,

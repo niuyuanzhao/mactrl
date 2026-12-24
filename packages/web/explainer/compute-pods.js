@@ -23,6 +23,17 @@ export function renderMath(el, value, display = false, { md, katex = el.ownerDoc
   el.textContent = tex;
 }
 
+// What a saved computation was about, in one line: its own comment or first statement, else the expression.
+export function describeRequest(request) {
+  if (!request || typeof request !== 'object') return '';
+  const lines = typeof request.code === 'string' ? request.code.split('\n').map((line) => line.trim()).filter(Boolean) : [];
+  const line = lines.find((text) => /^#\s*\S/.test(text))?.replace(/^#\s*/, '') || lines.find((text) => !/^(import|from)\s/.test(text));
+  const claim = [request.lhs, request.lhs && request.relation, request.rhs].filter((part) => typeof part === 'string' && part).join(' ');
+  const matrix = Array.isArray(request.matrix) ? JSON.stringify(request.matrix) : '';
+  const text = line || claim || [request.ascii, request.expr, request.latex, request.artifact_id, matrix].find((part) => typeof part === 'string' && part) || '';
+  return text.length > 70 ? `${text.slice(0, 69)}…` : text;
+}
+
 export function tryParseComputeToolResult(name, result) {
   const tool = String(name || '').match(/^mcp__compute__(\w+)$/)?.[1];
   if (!tools.has(tool)) return null;
@@ -97,7 +108,7 @@ export function renderComputePod({ kit, md, window: win, result = {}, input, too
   const isClaim = ['identity', 'inequality', 'verify', 'ode'].includes(result.kind) || array(result.counterexamples).length > 0;
   const proven = result.verified === true && !array(result.custom_axioms).length && !(result.sorry_count > 0);
   const verdict = result.agreement || (result.ok === false ? 'failed' : '');
-  const tone = ['agreed', 'proved'].includes(verdict) ? 'good' : ['failed', 'refuted'].includes(verdict) ? 'bad' : verdict === 'disagreed' ? 'warn' : 'info';
+  const tone = ['agreed', 'proved'].includes(verdict) ? 'good' : ['failed', 'refuted'].includes(verdict) ? 'bad' : ['disagreed', 'not_checked'].includes(verdict) ? 'warn' : 'info';
   const label = result.kind === 'lean_verify' ? (proven ? C.leanVerified : C.leanNotVerified) : result.kind === 'lean_goal' ? C.leanGoals
     : result.kind === 'graph' ? C.graph : (Object.hasOwn(C.verdicts, verdict) ? C.verdicts[verdict] : C.result);
   const badge = kit.el('span', `cp-badge ${result.kind === 'lean_verify' && proven ? 'good' : tone}`, label);
@@ -134,8 +145,48 @@ export function renderComputePod({ kit, md, window: win, result = {}, input, too
     parent.appendChild(el);
   };
   const graph = renderGraphCanvas({ kit, graph: result.graph, window: win, registerCleanup });
+  const script = object(input) ? scalar(input.code).trim() : '';
+  const printed = isMatrix ? '' : runs.map((run) => scalar(run.stdout).trimEnd()).filter(Boolean).join('\n');
+  // Words the script's author typed are dimmed, so a printed "verified" cannot pass for a computed result.
+  const printedText = () => {
+    const pre = kit.el('pre', 'cp-trace-text cp-printed');
+    let typed = false;
+    for (const run of runs) {
+      const chars = Array.from(scalar(run.stdout).trimEnd());
+      if (!chars.length) continue;
+      if (pre.childNodes.length) pre.append('\n');
+      let at = 0;
+      for (const [start, end] of array(run.details?.typed?.spans)) {
+        if (!(start >= at && end > start && end <= chars.length)) continue;
+        pre.append(chars.slice(at, start).join(''), kit.el('span', 'cp-typed', chars.slice(start, end).join('')));
+        [at, typed] = [end, true];
+      }
+      pre.append(chars.slice(at).join(''));
+    }
+    return { pre, typed };
+  };
+  const block = (label, el) => {
+    const part = kit.el('div', 'cp-block');
+    part.append(kit.el('span', 'cp-stat-label', label), el);
+    body.appendChild(part);
+  };
+  if (script) {
+    const source = kit.el('div', 'ex-md cp-code');
+    source.setAttribute('data-role', 'compute-script');
+    const fence = '`'.repeat(Math.max(3, ...(script.match(/`+/g) || []).map((ticks) => ticks.length + 1)));
+    if (md) md.render(source, `${fence}${isLean ? 'lean' : 'python'}\n${script}\n${fence}`);
+    else source.appendChild(kit.el('pre', '', script));
+    const code = source.querySelector('pre code');
+    if (code && !isLean) { // comments did not run either
+      code.replaceChildren(...script.split(/^([ \t]*#.*)$/m).map((text, i) => i % 2 ? kit.el('span', 'cp-typed', text) : text));
+    }
+    block(C.script, source);
+  }
   if (preferGraph && graph) body.appendChild(graph);
-  if (result.error) body.appendChild(kit.el('div', 'cp-warning bad', scalar(result.error)));
+  if (verdict === 'not_checked') {
+    const typed = object(result.typed) ? result.typed : object(runs[0]?.details?.typed) ? runs[0].details.typed : {};
+    body.appendChild(kit.el('div', 'cp-warning', C.argued(scalar(typed.unproven), array(typed.computed).map(scalar).join('，'), scalar(typed.values))));
+  } else if (result.error) body.appendChild(kit.el('div', 'cp-warning bad', scalar(result.error)));
   if (isMatrix) {
     const m = matrixSummary(result, runs);
     const stats = kit.el('div', 'cp-stat-strip');
@@ -164,9 +215,19 @@ export function renderComputePod({ kit, md, window: win, result = {}, input, too
     else formula(cleanMath(result.result_latex || result.latex));
     if (m.is_singular || m.is_symmetric) body.appendChild(kit.el('span', 'cp-warning', [m.is_singular && C.singular, m.is_symmetric && C.symmetric].filter(Boolean).join(' · ')));
   } else if (!isLean) {
+    if (printed) {
+      const { pre, typed } = printedText();
+      const only = runs.some((run) => run.details?.typed?.only);
+      block(typed && !only ? `${C.printed} · ${C.typed}` : C.printed, pre);
+      if (typed && only) body.appendChild(kit.el('div', 'cp-warning', C.typedOnly));
+    }
     const tex = result.result_latex || result.latex;
+    const plain = scalar(result.exact_result ?? result.normalized);
+    // A script that prints its answer returns None: that is not a result.
+    const nothing = plain === 'None' && Boolean(script || printed);
     if (tex) formula(tex);
-    else if (scalar(result.exact_result ?? result.normalized)) body.appendChild(kit.el('div', 'cp-pod-text', scalar(result.exact_result ?? result.normalized)));
+    else if (plain && !nothing) body.appendChild(kit.el('div', 'cp-pod-text', plain));
+    else if (nothing && !printed && !graph && !array(result.artifact_urls).length) body.appendChild(kit.el('div', 'cp-pod-text', T.noOutput));
     const approximation = result.numeric ?? result.numeric_approx;
     if (present(approximation)) body.appendChild(kit.el('span', 'cp-pod-meta cp-numeric', `≈ ${scalar(approximation)}`));
   }
@@ -195,7 +256,7 @@ export function renderComputePod({ kit, md, window: win, result = {}, input, too
     if (strip.children.length) body.appendChild(strip);
   }
   const diagnostics = Array.isArray(result.diagnostics) ? result.diagnostics : result.diagnostics ? [result.diagnostics] : [];
-  const notice = diagnostics.find((item) => item?.severity === 'error' || item?.severity === 'warning');
+  const notice = diagnostics.find((item) => (item?.severity === 'error' || item?.severity === 'warning') && !['nothing_computed', 'argued_in_prose'].includes(item.code));
   if (notice) body.appendChild(kit.el('div', `cp-warning${notice.severity === 'error' ? ' bad' : ''}`, diagnosticText(notice)));
   array(result.artifact_urls).forEach((value, i) => {
     const path = safePlotPath(value);
@@ -219,7 +280,7 @@ export function renderComputePod({ kit, md, window: win, result = {}, input, too
 
   const details = kit.el('details', 'cp-trace');
   const traceLines = [...diagnostics.map((d) => [d?.code, diagnosticText(d)].filter(Boolean).join(' · ')), ...runs.map((run) => [engineText(run),
-    run.ok === false ? C.runError : C.runOk, run.error, !isMatrix ? run.stdout : ''].filter(Boolean).map(scalar).join(' · '))].filter(Boolean);
+    run.ok === false ? C.runError : C.runOk, run.error].filter(Boolean).map(scalar).join(' · '))].filter(Boolean);
   const receipt = scalar(result.receipt_id);
   if (receipt || traceLines.length || tool) {
     const foot = kit.el('footer', 'cp-pod-foot');

@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 
 import yaml
+from mpgateway_offload.review_files import ROOTS
 
 _PLATFORM = Path(__file__).resolve().parents[3]
 _COMPOSE = _PLATFORM / "packages" / "containers" / "compose"
@@ -67,7 +68,9 @@ def test_worker_is_private_and_wired_to_bifrost_state_pricing_and_settings() -> 
     volumes = gateway["volumes"]
     assert volumes[0] == "${PLATFORM_DATA_ROOT:?Set PLATFORM_DATA_ROOT to your local container data root}/gateway:/data"
     binds = {v["target"]: v for v in volumes[1:]}
-    assert binds["/tmp"]["read_only"] is True and binds["/tmp"]["source"] == "${GATEWAY_HOST_TMP_DIR:-/private/tmp}"
+    # A review gets the scripts of one command in empty in-memory folders; no folder of the machine is mounted for it.
+    assert {entry.split(":")[0] for entry in gateway["tmpfs"]} == set(ROOTS) and not set(ROOTS) & set(binds)
+    assert all("mode=0700,uid=65532,gid=65532" in entry and "size=16m" in entry for entry in gateway["tmpfs"])
     assert binds["/gateway-pricing"]["read_only"] is True and binds["/gateway-pricing"]["source"].endswith("}/bifrost")
     _overridable = {
         "pricing-aliases.json": "GATEWAY_PRICING_ALIASES_FILE",
@@ -83,7 +86,7 @@ def test_worker_is_private_and_wired_to_bifrost_state_pricing_and_settings() -> 
         else:
             assert src.startswith("${GATEWAY_SETTINGS_DIR:?") and src.endswith(f"}}/{name}"), src
     assert binds["/cpa-logs"]["read_only"] is True
-    assert len(binds) == 3 + len(_SETTINGS_FILES)
+    assert len(binds) == 2 + len(_SETTINGS_FILES)
     command = gateway["command"]
     assert command[:3] == ["python3", "-m", "mpgateway"] and "--allow-private-upstreams" in command
     assert _flag(command, "--routes") == "/etc/mpgateway/routes.yaml"

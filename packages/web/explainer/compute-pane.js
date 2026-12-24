@@ -5,8 +5,8 @@ import { computeRoutes, explainRoutes, explainAssetUrl, resultDetail } from './w
 import { createComposer } from './composer.js';
 import { createContextPicker } from './context-picker.js';
 import { createTranscriptRenderer } from './transcript.js';
-import { mountSessionDock, mountTurnSurface, projectSessionPage } from './surface.js';
-import { renderComputePod, renderMath } from './compute-pods.js';
+import { mountSessionDock, mountTurnSurface, projectSessionPage, turnVersions } from './surface.js';
+import { describeRequest, renderComputePod, renderMath } from './compute-pods.js';
 import { compileSafeMathFn } from './graph-canvas.js';
 import { resolveStaticAssetUrl } from '../shared/render.js';
 import { reconcileKeyed } from '../shared/ui.js';
@@ -442,7 +442,7 @@ export function mountComputePane({ api, controller, kit, md, notify, copy, onIma
   element.append(tape, dock, warning, composerDock);
 
   let disposed = false, previewTimer, drawerTimer, lastDraft = '', lastMath = '', localSeq = 0, lastNotice = 0;
-  let watchFrame = null, liveBox = null, liveHostRow = null, drawerTab = 'library', editingSpan = null, cellCollection = null;
+  let watchFrame = null, liveBox = null, liveHostRow = null, drawerTab = 'receipts', editingSpan = null, cellCollection = null;
   const local = [], unseenQuick = [], rows = new Map(), requests = new Map();
   let lastByKey = new Map();
   const liveSurface = mountTurnSurface({
@@ -803,20 +803,21 @@ export function mountComputePane({ api, controller, kit, md, notify, copy, onIma
     if (!answer?.id || answer.role !== 'assistant') return null;
     const footer = kit.el('div', 'cp-turn-actions');
     const turnId = answer.turn_id || answer.reply_to_event_id || answer.id;
-    const retry = button(T.retrySame, 'retry', () => void controller.retryTurn(turnId));
+    const retry = button(T.retrySame, 'retry', () => void controller.retryTurn(turnId), T.retrySameTitle);
     retry.setAttribute('data-cp-turn-control', '');
     retry.disabled = busy;
     footer.appendChild(retry);
-    if (answer.attempts_count > 1) {
-      const version = Number(answer.active_version) || 1;
-      const prev = button('‹', 'attempt-prev', () => void controller.switchAttempt(turnId, version - 1), T.previousVersion);
-      const next = button('›', 'attempt-next', () => void controller.switchAttempt(turnId, version + 1), T.nextVersion);
-      for (const [control, boundary] of [[prev, version <= 1], [next, version >= answer.attempts_count]]) {
+    const { numbers, at, later } = turnVersions(answer);
+    if (numbers.length > 1) {
+      const prev = button('‹', 'attempt-prev', () => void controller.switchAttempt(turnId, numbers[at - 1]), T.previousVersion);
+      const next = button('›', 'attempt-next', () => void controller.switchAttempt(turnId, numbers[at + 1]), T.nextVersion);
+      for (const [control, boundary] of [[prev, at <= 0], [next, at >= numbers.length - 1]]) {
         control.setAttribute('data-cp-turn-control', '');
         if (boundary) control.setAttribute('data-cp-turn-boundary', '');
         control.disabled = busy || boundary;
       }
-      footer.append(prev, kit.el('span', '', `${version} / ${answer.attempts_count}`), next);
+      footer.append(prev, kit.el('span', '', `${at + 1} / ${numbers.length}`), next);
+      if (later) footer.appendChild(kit.el('span', 'cp-later-turns', later));
     }
     if (answer.context_excludable) {
       footer.appendChild(button(answer.context_excluded ? T.contextRestore : T.contextExclude, 'turn-context',
@@ -952,21 +953,22 @@ export function mountComputePane({ api, controller, kit, md, notify, copy, onIma
   backdrop.hidden = true;
   const drawer = kit.el('aside', 'cp-drawer');
   drawer.setAttribute('role', 'dialog');
-  drawer.setAttribute('aria-label', C.libraryTitle);
+  drawer.setAttribute('aria-label', C.records);
   const closeDrawer = button('×', 'library-close', () => setDrawer(false, { focus: true }), T.close);
   const drawerHead = kit.el('div', 'cp-drawer-head');
-  drawerHead.append(kit.el('h2', '', C.libraryTitle), closeDrawer);
+  drawerHead.append(kit.el('h2', '', C.records), closeDrawer);
   const drawerTabs = kit.el('div', 'cp-drawer-tabs');
   const artifacts = button(C.library, 'library-artifacts', () => selectDrawer('library'));
   const receipts = button(C.receipts, 'library-receipts', () => selectDrawer('receipts'));
-  drawerTabs.append(artifacts, receipts);
+  drawerTabs.append(receipts, artifacts);
+  drawerTabs.hidden = true;   // shown once a program has been saved
   const searchWrap = kit.el('div', 'cp-drawer-search');
   const search = role(kit.el('input', 'ws-input cp-search'), 'library-search');
   search.type = 'search'; search.placeholder = C.librarySearch; search.setAttribute('aria-label', C.librarySearch);
   searchWrap.appendChild(search);
   const list = role(kit.el('div', 'cp-drawer-list'), 'library-list');
   const drawerFoot = kit.el('div', 'cp-drawer-foot');
-  drawerFoot.append(kit.el('span', '', C.libraryLocal), button(C.register, 'ask-register', () => {
+  drawerFoot.append(button(C.register, 'ask-register', () => {
     setDrawer(false); prefill(undefined, C.registerPrompt);
   }, '', 'cp-chip primary'));
   drawer.append(drawerHead, drawerTabs, searchWrap, list, drawerFoot);
@@ -1079,7 +1081,9 @@ export function mountComputePane({ api, controller, kit, md, notify, copy, onIma
     if (!res.ok || res.data?.ok === false) { list.replaceChildren(kit.el('p', 'cp-warning bad', err(res, T.loadFailed))); return; }
     const nodes = searching ? asArray(res.data?.artifacts).map(renderArtifact).filter(Boolean) : asArray(res.data?.receipts).flatMap((item) => {
       const id = item.receipt_id || item.id;
-      return typeof id === 'string' ? [button([id, item.kind].filter(Boolean).join(' · '), 'receipt-open', () => void openReceipt(id))] : [];
+      if (typeof id !== 'string') return [];
+      const made = Number(item.created_at) ? new Date(item.created_at * 1000).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '';
+      return [button([made, describeRequest(item.request) || item.kind || id].filter(Boolean).join(' · '), 'receipt-open', () => void openReceipt(id), id, 'cp-chip cp-record')];
     });
     list.replaceChildren(...(nodes.length ? nodes : [kit.el('p', 'cp-empty', searching ? C.libraryEmpty : C.receiptsEmpty)]));
   }
@@ -1087,6 +1091,7 @@ export function mountComputePane({ api, controller, kit, md, notify, copy, onIma
     const res = await request('status', computeRoutes.status);
     if (!res) return;
     const data = res.data || {}, py = data.python || {}, sage = data.sage || {}, lean = data.lean || {};
+    drawerTabs.hidden = !(data.library?.artifact_count > 0);
     const engines = [[`SymPy ${py.sympy || ''}`.trim(), py.available], [`SageMath ${sage.version || ''}`.trim(), sage.available],
       [`Lean 4 ${lean.version || ''}`.trim(), lean.available]];
     const ready = engines.filter(([, ok]) => ok === true).length;

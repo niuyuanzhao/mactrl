@@ -218,7 +218,8 @@ def _effective_anchor_label(socket_name: str, anchor_label: str | None) -> str |
         return _validate_anchor_label(anchor_label)
     # Match legacy host/ensure-tmux.sh:24-26: only the canonical "claude" socket defaults
     # to the dedicated anchor job; private test sockets never signal it unless named explicitly.
-    return DEFAULT_ANCHOR_LABEL if socket_name == "claude" else None
+    # With TMUX_TMPDIR the same name means a socket in another folder, not the one that job serves.
+    return DEFAULT_ANCHOR_LABEL if socket_name == "claude" and not os.environ.get("TMUX_TMPDIR") else None
 
 
 def _kick_and_wait_anchor(

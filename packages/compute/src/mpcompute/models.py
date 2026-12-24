@@ -1,4 +1,4 @@
-"""Typed data contracts for deterministic math computation, verification, and GoSFAP artifacts."""
+"""Typed data contracts for deterministic math computation, verification, and saved-code artifacts."""
 
 from __future__ import annotations
 
@@ -28,6 +28,7 @@ AgreementStatus = Literal[
     "disagreed",
     "refuted",
     "single_engine",
+    "not_checked",
     "failed",
 ]
 ArtifactEngine = Literal["python", "sage", "lean"]
@@ -136,7 +137,7 @@ class ArtifactCase(BaseModel):
 
 
 class ComputeArtifactSpec(BaseModel):
-    """GoSFAP-style executable mathematical artifact specification."""
+    """Executable mathematical artifact specification."""
 
     model_config = ConfigDict(extra="forbid")
 

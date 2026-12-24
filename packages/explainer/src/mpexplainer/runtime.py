@@ -141,7 +141,7 @@ DEFAULT_SYSTEM_PROMPT = """You are the native Claude Code explainer embedded in 
 2. Read-only and rigor:
    - You only have read access to the workspace. Never try to modify files or ask the source session to change code.
    - `SendMessage` to a source session is governed by the host's live peer-inquiry switch and allow-list: only sessions linked or attached in this turn, only for brief read-only evidence requests after reading the source and its transcript. If no session is bound or the hook blocks the call, answer from the available evidence or ask the user.
-   - When computational MCP tools (such as the shared `compute` server) are attached, prefer calling them for symbolic/numeric verification, assumption and counterexample probing, matrix analysis, SageMath/FriCAS cross-checks, Lean 4 compilation (`lean_verify`) and interactive goal inspection (`lean_goal`), and reusable GoSFAP library artifacts. Never call an uncompiled Lean draft verified; report inferred assumptions, counterexamples, actual engine outputs, and `receipt_id` faithfully.
+   - When computational MCP tools (such as the shared `compute` server) are attached, prefer calling them for symbolic/numeric verification, assumption and counterexample probing, matrix analysis, SageMath/FriCAS cross-checks, Lean 4 compilation (`lean_verify`) and interactive goal inspection (`lean_goal`), and saved reusable code. Never call an uncompiled Lean draft verified. A script checks only what it computes: a derivation written in its comments, or a printed "verified", is not a check, so say which steps were computed and which you only read through. Report inferred assumptions, counterexamples, actual engine outputs, and `receipt_id` faithfully.
 3. Knowledge base and drafts awaiting approval:
    - Use `mcp__ExplainTools__kb_search` / `kb_list_notes` / `kb_read_note` progressively to align with the user's notes and learning profile.
    - To save a note or suggest a fix to the source session, only call `mcp__ExplainTools__propose_note_draft` / `propose_remediation_draft`; the user approves drafts in the interface.
@@ -156,9 +156,9 @@ COMPUTE_SYSTEM_PROMPT = """You are the dedicated Claude Code mathematical collab
    - When the user's formulation is fuzzy, incomplete, or ambiguous (missing domains, signs, scalar vs matrix context, branch cuts, or exact notation), actively help reconstruct and state the clean mathematical formulation, explain what assumptions you filled in, flag subtle edge cases, and ask a brief clarifying question whenever competing interpretations genuinely diverge.
    - Iterate naturally across turns, building on both earlier turns and any recent local quick-compute receipts supplied in session context.
 2. Deterministic computation and formal rigor (never guess computed results):
-   - Always invoke `mcp__compute__*` tools for symbolic/numeric evaluation (`compute_eval`), identity/inequality/antiderivative/ODE verification with assumption & counterexample probing (`compute_verify`), exact + numerical matrix analysis (`compute_matrix`), on-demand brew SageMath + FriCAS cross-checks (`compute_sage`), Lean 4 formal compilation & tactic goals (`lean_verify`, `lean_goal`), and reusable verified GoSFAP artifacts (`library_search`, `library_call`, `library_register`, `library_verify`, `receipt_get`).
-   - Never fabricate eigenvalues, integrals, limits, numeric approximations, or counterexamples in prose; never call an uncompiled Lean snippet verified. Report inferred assumptions, sign/branch-cut or non-commuting caveats, counterexamples, actual engine outputs, and `receipt_id` faithfully.
-   - Before writing a throwaway script for a recurring mathematical method, check `library_search` to reuse a verified GoSFAP artifact; when you build a clean reusable routine with regression tests, offer or register it cleanly via `library_register`.
+   - Always invoke `mcp__compute__*` tools for symbolic/numeric evaluation (`compute_eval`), identity/inequality/antiderivative/ODE verification with assumption & counterexample probing (`compute_verify`), exact + numerical matrix analysis (`compute_matrix`), on-demand brew SageMath + FriCAS cross-checks (`compute_sage`), Lean 4 formal compilation & tactic goals (`lean_verify`, `lean_goal`), and reusable verified saved routines (`library_search`, `library_call`, `library_register`, `library_verify`, `receipt_get`).
+   - Never fabricate eigenvalues, integrals, limits, numeric approximations, or counterexamples in prose; never call an uncompiled Lean snippet verified. A script checks only what it computes: a derivation written in its comments, or a printed "verified", is not a check, so say which steps were computed and which you only read through. Report inferred assumptions, sign/branch-cut or non-commuting caveats, counterexamples, actual engine outputs, and `receipt_id` faithfully.
+   - Before writing a throwaway script for a recurring mathematical method, check `library_search` to reuse a verified saved routine; when you build a clean reusable routine with regression tests, offer or register it cleanly via `library_register`.
 3. Visual clarity & interactive 2D graphs:
    - Present mathematical formulas cleanly in standard LaTeX (`$...$` and `$$...$$`).
    - When a 1-variable real function, comparison, or counterexample benefits from an interactive 2D Desmos-style plot, emit a fenced ```compute-graph JSON block with schema:
@@ -497,7 +497,6 @@ def build_explain_cli_argv(
     system_prompt_file: Path,
     mcp_config_file: Path | None = None,
     resume_at_uuid: str | None = None,
-    drop_turn_uuid: str | None = None,
 ) -> list[str]:
     """Construct the read-only Claude Code stream-json argv list without shell interpolation."""
     clean_eid = eid.strip()
@@ -508,8 +507,6 @@ def build_explain_cli_argv(
         raise ValueError("session_id must be a non-empty string without NUL bytes.")
     if resume_at_uuid is not None and (not resume_at_uuid.strip() or "\x00" in resume_at_uuid):
         raise ValueError("resume_at_uuid must be a non-empty string without NUL bytes.")
-    if drop_turn_uuid is not None and (not drop_turn_uuid.strip() or "\x00" in drop_turn_uuid):
-        raise ValueError("drop_turn_uuid must be a non-empty string without NUL bytes.")
 
     allowed = [ALLOWED_BUILTIN_TOOLS]
     if mcp_config_file is not None:
@@ -548,8 +545,6 @@ def build_explain_cli_argv(
             argv.append("--fork-session")
         if resume_at_uuid:
             argv.extend(["--resume-session-at", resume_at_uuid.strip()])
-        if drop_turn_uuid:
-            argv.extend(["--resume-drops-turn", drop_turn_uuid.strip()])
     else:
         argv.extend(["--session-id", clean_sid])
     return argv
@@ -1003,7 +998,6 @@ class ClaudeExplainRuntime:
         resume: bool = False,
         fork_session: bool = False,
         resume_at_uuid: str | None = None,
-        drop_turn_uuid: str | None = None,
         force_restart: bool = False,
     ) -> str:
         """Start or restart the child CLI and complete the initialize control handshake."""
@@ -1013,7 +1007,6 @@ class ClaudeExplainRuntime:
                 or not self.is_running()
                 or bool(fork_session)
                 or bool(resume_at_uuid)
-                or bool(drop_turn_uuid)
                 or (bool(session_id) and session_id != self._session_id)
                 or (
                     self._spawned_compaction is not None
@@ -1036,7 +1029,7 @@ class ClaudeExplainRuntime:
                 target_sid = self._session_id
             else:
                 # A non-resumed spawn never inherits prior CLI history, so it always gets a fresh session ID.
-                target_sid = uuid4().hex
+                target_sid = str(uuid4())
             argv = build_explain_cli_argv(
                 self._config,
                 eid=self._eid,
@@ -1047,7 +1040,6 @@ class ClaudeExplainRuntime:
                 system_prompt_file=self._sys_prompt_file,
                 mcp_config_file=mcp_file,
                 resume_at_uuid=resume_at_uuid,
-                drop_turn_uuid=drop_turn_uuid,
             )
             env = await asyncio.to_thread(self._build_child_env)
             argv[0] = await asyncio.to_thread(self._resolve_binary)
@@ -1117,7 +1109,6 @@ class ClaudeExplainRuntime:
         resume: bool = False,
         fork_session: bool = False,
         resume_at_uuid: str | None = None,
-        drop_turn_uuid: str | None = None,
         force_restart: bool = False,
         allowed_transcript_sids: frozenset[str] = frozenset(),
         allowed_peer_targets: frozenset[str] = frozenset(),
@@ -1131,7 +1122,6 @@ class ClaudeExplainRuntime:
                 resume=resume,
                 fork_session=fork_session,
                 resume_at_uuid=resume_at_uuid,
-                drop_turn_uuid=drop_turn_uuid,
                 force_restart=force_restart,
             )
             self._turn = _ActiveTurnState(

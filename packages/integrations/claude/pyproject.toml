@@ -24,6 +24,7 @@ mpclaude-mcp = "mpclaude.mcp:main"
 mpclaude-audit = "mpclaude.claude_audit:main"
 mpclaude-kill-guard = "mpclaude.kill_guard:main"
 mpclaude-explain-hook = "mpclaude.explain_hook:main"
+mpclaude-review-files = "mpclaude.review_files:main"
 mpclaude-yolonot-approvals = "mpclaude.yolonot_approvals:main"
 mpclaude-tmux = "mpclaude.tmux_server:main"
 

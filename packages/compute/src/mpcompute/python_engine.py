@@ -1171,7 +1171,7 @@ _WORKER_SCRIPT = _EVAL_SCRIPT + '''
 # -I ignores ambient import paths; admit only the caller's trusted package roots.
 sys.path[:0] = sys.argv[1:]
 from mpcompute.python_engine import _dispatch_python, sp
-run_worker(lambda req: _dispatch_python(req, evaluate_code), sp.__version__)
+run_worker(lambda req: _dispatch_python(req, evaluate_code), sys.version.split()[0])
 '''
 
 

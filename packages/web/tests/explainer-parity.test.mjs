@@ -13,6 +13,7 @@ import { buildGraphModel, mountKbGraph, stepForceLayout } from '../explainer/kb-
 import { buildFolderTree, mountKbBrowser } from '../explainer/kb-browser.js';
 import { createMarkdownRenderer } from '../explainer/markdown.js';
 import { createStreamView } from '../explainer/stream.js';
+import { projectSessionPage, turnVersions } from '../explainer/surface.js';
 import { createTranscriptRenderer } from '../explainer/transcript.js';
 import { ensureExplainerStyles, mountExplainer, mountExplainerView } from '../views/explainer-view.js';
 import { createFakeDocument, createFakeEventSource, createFakeTimers, findAll, jsonResponse, tick } from './helpers/fake-dom.mjs';
@@ -1246,4 +1247,41 @@ test('mountExplainerView hoists route/peer controls into top .ex-bar whenever th
   assert.equal(peerToggle.parentNode, header);
 
   explainer.dispose();
+});
+
+test('a question being answered shows the live answer in its place, also when another question waits behind it', async () => {
+  const event = (turn, role, extra = {}) => ({ id: `${turn}:${role}`, turn_id: turn, role, text: `${role} ${turn}`, status: 'done', ts: 1, ...extra });
+  const events = [
+    event('t1', 'user'), event('t1', 'assistant'),
+    event('t2', 'user', { status: 'running' }), event('t2', 'assistant', { status: 'running', text: '' }),
+    event('t3', 'user', { status: 'running' }), event('t3', 'assistant', { status: 'running', text: '' }),
+  ];
+  const { api } = recordingApi({ '/api/explain/session': { events, total: 6, offset: 0,
+    runtime: { busy: true, active_turn_id: 't2', live_blocks: [{ type: 'text', text: 'writing' }] } } });
+  const doc = createFakeDocument();
+  const container = doc.createElement('div');
+  doc.body.appendChild(container);
+  let view;
+  const ctrl = createExplainerController({ api, connectOnInit: false, onStateChange: (s) => view?.render(s) });
+  view = mountExplainerView({ container, controller: ctrl, document: doc, window: null });
+  await ctrl.refresh();
+  const inner = view.elements.stream.querySelector('.cc-flow-inner');
+  const order = Array.from(inner.children).filter((n) => !n.hidden).map((n) => n.dataset.evId || n.getAttribute('data-live-turn-id') || '').filter(Boolean);
+  assert.deepEqual(order, ['t1:user', 't1:assistant', 't2:user', 't2', 't3:user'], 'no empty answers, live answer under its own question');
+  const cells = projectSessionPage(events);
+  assert.equal(cells.byKey.get('t1').answer.id, 't1:assistant');
+  assert.equal(cells.byKey.get('t2').answer, undefined);
+  view.dispose();
+  ctrl.close();
+});
+
+test('version controls skip versions without an answer and name the later turns each one keeps', () => {
+  const ev = { active_version: 4, attempts_count: 4, attempts_meta: [
+    { version_num: 1, status: 'done', later_turns: 3 }, { version_num: 2, status: 'canceled', later_turns: 0 },
+    { version_num: 3, status: 'done', later_turns: 0 }, { version_num: 4, status: 'done', later_turns: 2 },
+  ] };
+  assert.deepEqual(turnVersions(ev), { numbers: [1, 3, 4], at: 2, later: T.laterTurns(1, 3) });
+  assert.deepEqual(turnVersions({ ...ev, active_version: 1 }).later, T.laterTurns(3, 2), 'versions are named by their place, as the counter shows them');
+  assert.deepEqual(turnVersions({ attempts_count: 2, active_version: 2 }).numbers, [1, 2]);
+  assert.deepEqual(turnVersions({}).numbers, [1]);
 });

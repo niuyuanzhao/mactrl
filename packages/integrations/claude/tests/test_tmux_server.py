@@ -572,3 +572,10 @@ def test_ensure_tmux_server_unloaded_anchor_creates_menu_launcher_session(tmp_pa
     assert str(tmux_server.launcher_script_path()) in create_cmd[menu_idx + 2]
     assert create_cmd[menu_idx + 2].endswith("--launcher")
 
+
+def test_a_claude_socket_in_a_private_folder_never_signals_the_live_job(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("TMUX_TMPDIR", raising=False)
+    assert tmux_server._effective_anchor_label("claude", None) == tmux_server.DEFAULT_ANCHOR_LABEL
+    monkeypatch.setenv("TMUX_TMPDIR", "/tmp/private")
+    assert tmux_server._effective_anchor_label("claude", None) is None
+    assert tmux_server._effective_anchor_label("mp-test-1", None) is None

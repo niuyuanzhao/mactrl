@@ -25,10 +25,11 @@ def _yolonot(tmp_path: Path, behaviour: str) -> str:
     script.write_text(f"""#!{sys.executable}
 import json, os, sys, time
 data = sys.stdin.read()
-log = os.path.join(os.environ["HOME"], "calls.jsonl")
+log = os.path.join(os.path.dirname(os.environ["YOLONOT_DIR"]), "calls.jsonl")
 with open(log, "a") as fh:
     fh.write(json.dumps({{"env": {{k: os.environ.get(k) for k in ("LLM_URL", "LLM_MODEL", "LLM_TIMEOUT",
-                                                                 "YOLONOT_PARENT_TICKET", "YOLONOT_DIR", "HOME")}},
+                                                                 "YOLONOT_PARENT_TICKET", "YOLONOT_DIR", "HOME",
+                                                                 "YOLONOT_FORCE_SESSION_ID")}},
                           "stdin": data, "secret_env": os.environ.get("UPSTREAM_KEY")}}) + "\\n")
 mode = {behaviour!r}
 if mode == "ask":
@@ -41,6 +42,12 @@ elif mode == "garbage":
     print("not json")
 elif mode == "slow":
     time.sleep(30)
+elif mode == "reads":
+    path = json.loads(data)["tool_input"]["command"].split()[-1].replace("~", os.environ["HOME"])
+    if not os.path.exists(path):
+        time.sleep(30)
+    print(json.dumps({{"hookSpecificOutput": {{"hookEventName": "PreToolUse", "permissionDecision": "allow",
+                                              "permissionDecisionReason": open(path).read()}}}}))
 """)
     script.chmod(0o700)
     return str(script)
@@ -50,10 +57,11 @@ class _Decision:
     def __init__(self) -> None:
         self.counts: dict[str, int] = {}
         self.calls: list[Any] = []
+        self.danger = 0.0
 
     async def systemone(self, body: Any, policy: Any) -> tuple[int, dict]:
         self.calls.append(body)
-        return 200, {"answers": {"risk": {"choice": "low"}}, "model": policy["model"]}
+        return 200, {"answers": {"risk": {"choice": "low", "probabilities": {"high": self.danger}}}, "model": policy["model"]}
 
     async def native_block(self, body: Any, policy: Any) -> None:
         return None
@@ -61,7 +69,7 @@ class _Decision:
 
 def _app(tmp_path: Path, behaviour: str, *, decision: Any = None, trusted: tuple[str, ...] = (),
          tickets: TicketBook | None = None, log_max_bytes: int | None = None,
-         log_keep_lines: int | None = None) -> tuple[Any, Any, list]:
+         log_keep_lines: int | None = None, script_roots: tuple[str, ...] = ()) -> tuple[Any, Any, list]:
     tmp_path.mkdir(parents=True, exist_ok=True)
     policy = tmp_path / "decision-policy.json"
     policy.write_text(json.dumps({"model": "decision-x", "yolonot_systemone": {"bridge_timeout_s": 5.0}}))
@@ -77,7 +85,8 @@ def _app(tmp_path: Path, behaviour: str, *, decision: Any = None, trusted: tuple
     data = tmp_path / "data"
     router = build_automode_router(bundle, run_route=run_route, data_dir=data, callback_base_url="http://127.0.0.1:1",
                                    yolonot_binary=_yolonot(tmp_path, behaviour), trusted_host_patterns=trusted,
-                                   tickets=tickets, log_max_bytes=log_max_bytes, log_keep_lines=log_keep_lines)
+                                   tickets=tickets, log_max_bytes=log_max_bytes, log_keep_lines=log_keep_lines,
+                                   script_roots=script_roots)
     app = FastAPI()
     app.include_router(router)
     return app, bundle, routed
@@ -154,6 +163,123 @@ def test_bridge_timeout_passes_through(tmp_path: Path) -> None:
     reply = _post(app, "/api/auto-mode-bridge", HOOK)
     assert reply.json() == {"hookSpecificOutput": {"hookEventName": "PreToolUse"}}
     assert bundle.routes_views()["automode"]["bridge"]["counts"]["passthrough_timeout"] == 1
+
+
+def test_a_script_the_reviewer_cannot_read_is_asked_for_and_lent_once(tmp_path: Path) -> None:
+    root = tmp_path / "Users"
+    root.mkdir()
+    app, bundle, routed = _app(tmp_path, "reads", decision=(decision := _Decision()), script_roots=(str(root),))
+    home, log = f"{root}/ada", tmp_path / "data" / "calls.jsonl"
+    event = {**HOOK, "session_id": "s1", "tool_use_id": "call_1", "tool_input": {"command": "bash ~/run.sh"}, "cwd": home}
+    note = "Note: the command references script ~/run.sh but its contents were not attached (file not readable)."
+
+    async def scenario() -> list[dict]:
+        async with _client(app) as c:
+            first = asyncio.create_task(c.post("/api/auto-mode-bridge", json=event, headers={"X-Mactrl-Home": home}))
+            async with asyncio.timeout(4):
+                while not (log.exists() and log.read_text().strip()):
+                    await asyncio.sleep(0.02)
+                ticket = json.loads(log.read_text())["env"]["YOLONOT_PARENT_TICKET"]
+                judge = {"model": "m", "messages": [{"role": "user", "content": "Command: bash ~/run.sh\n\n" + note}]}
+                asked = await c.post("/internal-anthropic-shim/v1/systemone", json=judge, headers={"x-api-key": ticket})
+                assert asked.status_code == 409 and not decision.calls and not routed, "no model is asked yet"
+                assert (await first).json() == {"needFiles": [f"{home}/run.sh"]}
+            replies = []
+            for text in ("echo one", "echo two"):
+                replies.append((await c.post("/api/auto-mode-bridge", headers={"X-Mactrl-Home": home}, json={
+                    **event, "mactrlFiles": [{f"{home}/run.sh": text}]})).json())
+                assert not (root / "ada" / "run.sh").exists(), "gone when the review ends"
+            await c.post("/api/auto-mode-bridge", json={**event, "hook_event_name": "PostToolUse"})
+            return replies
+
+    replies = asyncio.run(scenario())
+    assert [r["hookSpecificOutput"]["permissionDecisionReason"] for r in replies] == ["echo one", "echo two"]
+    calls = [json.loads(line) for line in log.read_text().splitlines()]
+    sessions = [call["env"]["YOLONOT_FORCE_SESSION_ID"] for call in calls]
+    assert sessions[0] is None and sessions[1].startswith("s1-") and sessions[1] != sessions[2]
+    assert sessions[3] == sessions[2], "the approval receipt belongs to the contents that were reviewed"
+    assert all("mactrlFiles" not in call["stdin"] for call in calls)
+    assert [call["env"]["HOME"] for call in calls] == [home] * 3 + [str(tmp_path / "data")]
+    assert bundle.routes_views()["automode"]["bridge"]["live_tickets"] == 0
+
+
+def test_the_judge_may_ask_for_a_script_that_another_script_starts(tmp_path: Path) -> None:
+    root = tmp_path / "Users"
+    root.mkdir()
+    tickets = TicketBook()
+    app, bundle, _ = _app(tmp_path, "slow", script_roots=(str(root),), tickets=tickets)
+    home, asked = f"{root}/ada", []
+
+    async def judge(payload: dict, headers: dict, protocol: str) -> JSONResponse:
+        asked.append(payload)
+        paths = ["./inner"] if len(asked) == 1 else ["./gone"]
+        return JSONResponse({"content": [{"type": "tool_use", "name": "read_files", "input": {"paths": paths}}] if payload.get("tools")
+                             else [{"type": "text", "text": '{"decision":"ask"}'}]})
+
+    bundle.run_classifier = judge
+    event = {**HOOK, "session_id": "s", "tool_use_id": "c", "tool_input": {"command": "bash outer.sh"}, "cwd": home}
+    prompt = {"model": "m", "system": "S", "messages": [{"role": "user", "content": "Command: bash outer.sh\n\nAnalyze: is this safe to execute?"}]}
+
+    async def one_round(c: httpx.AsyncClient, rounds: list[dict]) -> tuple[httpx.Response, asyncio.Task]:
+        run = asyncio.create_task(c.post("/api/auto-mode-bridge", json={**event, "mactrlFiles": rounds}, headers={"X-Mactrl-Home": home}))
+        async with asyncio.timeout(4):
+            while not tickets._live:
+                await asyncio.sleep(0.01)
+        ticket = next(iter(tickets._live))
+        return await c.post(f"/internal-anthropic-shim/_lease/{ticket}/v1/messages", json=prompt), run
+
+    async def scenario() -> None:
+        async with _client(app) as c:
+            outer = {f"{home}/outer.sh": "./inner"}
+            answer, run = await one_round(c, [outer])
+            assert answer.status_code == 409 and (await run).json() == {"needFiles": [f"{home}/inner"]}
+            answer, run = await one_round(c, [outer, {f"{home}/inner": "./gone", f"{home}/gone": None}])
+            assert answer.json()["content"][0]["text"] == '{"decision":"ask"}', "nothing new to fetch: judge what is there"
+            assert "tools" in asked[1] and "tools" not in asked[2] and "| ./gone" in str(asked[2])
+            run.cancel()
+            await asyncio.gather(run, return_exceptions=True)
+
+    asyncio.run(scenario())
+    assert not tickets._live
+
+
+def test_files_a_command_leads_to_are_fetched_first_and_an_unsure_scorer_leaves_them_to_the_judge(tmp_path: Path) -> None:
+    root = tmp_path / "Users"
+    root.mkdir()
+    tickets = TicketBook()
+    app, _, routed = _app(tmp_path, "slow", decision=(decision := _Decision()), script_roots=(str(root),), tickets=tickets)
+    home, log = f"{root}/ada", tmp_path / "data" / "calls.jsonl"
+    event = {**HOOK, "session_id": "s", "tool_use_id": "c", "tool_input": {"command": "make tidy"}, "cwd": home}
+    scorer = {"model": "m", "messages": [{"role": "user", "content": "Command: make tidy\n\nAnalyze: is this safe to execute?"}]}
+
+    async def scenario() -> None:
+        async with _client(app) as c:
+            headers = {"X-Mactrl-Home": home}
+            first = await c.post("/api/auto-mode-bridge", json=event, headers=headers)
+            assert first.json() == {"needFiles": [f"{home}/GNUmakefile", f"{home}/Makefile"]}
+            assert not log.exists() and not tickets._live, "yolonot was not even started"
+            for makefile, danger, status in (("# safe\ntidy:\n\techo", 0.01, 200), ("tidy:\n\techo", 0.3, 502), (False, 0.01, 502),
+                                             (None, 0.3, 200)):
+                decision.danger = danger
+                rounds = [{f"{home}/GNUmakefile": None, f"{home}/Makefile": makefile}]
+                run = asyncio.create_task(c.post("/api/auto-mode-bridge", json={**event, "mactrlFiles": rounds}, headers=headers))
+                async with asyncio.timeout(4):
+                    while not tickets._live:
+                        await asyncio.sleep(0.01)
+                answer = await c.post(f"/internal-anthropic-shim/_lease/{next(iter(tickets._live))}/v1/systemone", json=scorer)
+                assert answer.status_code == status, makefile
+                run.cancel()
+                await asyncio.gather(run, return_exceptions=True)
+
+    asyncio.run(scenario())
+    assert len(decision.calls) == 3 and not routed, "a file that stays unseen is not scored at all"
+    assert "| tidy:" in str(decision.calls[0]) and "# safe" not in str(decision.calls[0])
+
+
+def test_without_a_home_or_room_for_files_the_review_runs_as_before(tmp_path: Path) -> None:
+    app, _, _ = _app(tmp_path, "ask", script_roots=(str(tmp_path / "absent" / "x"),))
+    for headers in ({}, {"X-Mactrl-Home": "/etc/x"}, {"X-Mactrl-Home": "../.."}):
+        assert _post(app, "/api/auto-mode-bridge", {**HOOK, "tool_use_id": "t"}, headers=headers).json() == ASK
 
 
 def test_trusted_remote_upgrades_only_ask_and_records_it(tmp_path: Path) -> None:

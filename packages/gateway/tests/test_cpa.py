@@ -177,7 +177,8 @@ def test_cpa_sync_writes_in_place_0600_and_runs_auth_policy(tmp_path: Path):
     decl = tmp_path / "decl.json"
     decl.write_text(json.dumps(_decl({"codex/gpt-reserve": _reserve()})))
     policy = tmp_path / "policy.json"
-    policy.write_text(json.dumps({"providers": {"antigravity": {"request_retry": 0, "disable_cooling": False}}}))
+    policy.write_text(json.dumps({"providers": {"antigravity": {"request_retry": 0, "disable_cooling": False,
+                                                                    "prefix": "antigravity"}}}))
     mgmt = tmp_path / "mgmt.env"
     mgmt.write_text("CPA_MANAGEMENT_KEY=secret-mgmt-key\n")
     mgmt.chmod(0o600)
@@ -205,7 +206,7 @@ def test_cpa_sync_writes_in_place_0600_and_runs_auth_policy(tmp_path: Path):
     logs: list[str] = []
     assert cpa_sync.run(args, out=lambda s, e: logs.append(s), transport=transport) == 0
     assert conf.stat().st_ino == ino and oct(conf.stat().st_mode & 0o777) == "0o600"
-    assert patched == [{"name": "agy.json", "request_retry": 0, "disable_cooling": False}]
+    assert patched == [{"name": "agy.json", "request_retry": 0, "disable_cooling": False, "prefix": "antigravity"}]
     saved = json.loads(status.read_text())
     assert saved["overrides"]["codex/gpt-reserve"]["cpa_lists"] is True
     assert saved["auth_policy"] == {"error": None, "pending": {"antigravity": 0}}
@@ -223,6 +224,7 @@ def test_cpa_sync_writes_in_place_0600_and_runs_auth_policy(tmp_path: Path):
 def test_auth_policy_rejects_bad_fields_and_verifies_disk_readback(tmp_path: Path):
     for bad in ({"providers": {"antigravity": {"proxy_url": "http://x"}}},
                 {"providers": {"antigravity": {"request_retry": True}}},
+                {"providers": {"antigravity": {"prefix": "a/b"}}},
                 {"providers": {"antigravity": {"request_retry": 99}}}):
         with pytest.raises(policy_mod.Invalid):
             policy_mod.validate(bad)

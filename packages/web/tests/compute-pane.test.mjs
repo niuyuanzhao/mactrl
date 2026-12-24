@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import { createApiClient } from '../shared/api.js';
 import { composeComputeMessage, cursorLineCol, formatExplainHandoff, insertMathIntoDraft, parseMatrixText, parseMixedMathSpans, parseQuickDraft } from '../explainer/compute-pane.js';
 import { compileSafeMathFn } from '../explainer/graph-canvas.js';
-import { tryParseComputeToolResult } from '../explainer/compute-pods.js';
+import { describeRequest, renderComputePod, tryParseComputeToolResult } from '../explainer/compute-pods.js';
 import { createExplainerController } from '../explainer/panel.js';
 import { createDomKit } from '../explainer/dom.js';
 import { createTranscriptRenderer } from '../explainer/transcript.js';
@@ -421,7 +421,62 @@ test('native tool results handle inline, separate and structured results for all
   assert.match(lean[1].textContent, /Lean 未核实.*1 个 sorry.*not_valid/);
 });
 
-test('GoSFAP drawer searches and inserts math, calls with JSON, and opens recent receipts', async (t) => {
+test('a script card shows its code and what it printed, never a bare None', () => {
+  const kit = createDomKit(createFakeDocument());
+  const renderer = createTranscriptRenderer({ kit, md: { render: (el, text) => { el.textContent = text; } } });
+  const show = (run, normalized = 'None') => renderer.renderBlock({ type: 'tool_use', name: 'mcp__compute__compute_eval',
+    input: { code: 'n = 64\nprint(f"rank={n}")' }, result: { text: JSON.stringify({ ok: true, normalized, agreement: 'single_engine', runs: [run] }) } })[1].textContent;
+  const printed = show({ engine: 'python', ok: true, result: 'None', stdout: 'rank=64\n' });
+  assert.match(printed, /代码.*```python\nn = 64.*输出.*rank=64/s);
+  assert.equal(printed.split('rank=64').length, 2, 'the output appears once');
+  assert.doesNotMatch(printed, /None|单引擎/);
+  assert.match(show({ engine: 'python', ok: true, result: 'None' }), /（无输出）/);
+  assert.match(show({ engine: 'python', ok: true, result: '42' }, '42'), /42/);
+});
+
+test('words typed in the script are dimmed in its output, computed values are not', () => {
+  const kit = createDomKit(createFakeDocument());
+  const pod = (stdout, typed) => renderComputePod({ kit, result: { ok: true, normalized: 'None', agreement: 'single_engine',
+    diagnostics: typed.only ? [{ severity: 'warning', code: 'nothing_computed', message: 'This run computed nothing' }] : [],
+    runs: [{ engine: 'python', ok: true, result: 'None', stdout, details: { typed } }] }, input: { code: 'x' } });
+  const find = (node, name, out = []) => { if (String(node.className || '').split(' ').includes(name)) out.push(node.textContent); for (const child of node.childNodes || []) find(child, name, out); return out; };
+  const mixed = pod('𝔼 verified: 3/8 >= 1/4\n', { spans: [[0, 11], [16, 22]], only: false });
+  assert.deepEqual(find(mixed, 'cp-typed'), ['𝔼 verified:', '>= 1/4']);
+  assert.deepEqual(find(mixed, 'cp-printed'), ['𝔼 verified: 3/8 >= 1/4']);
+  assert.match(mixed.textContent, /灰字是脚本里写好的，不是算出来的/);
+  const empty = pod('All verified\n', { spans: [[0, 12]], only: true });
+  assert.match(empty.textContent, /什么都没算/);
+  assert.equal(find(empty, 'cp-warning').length, 1, 'said once');
+  assert.doesNotMatch(pod('42\n', { spans: [], only: false }).textContent, /灰字|什么都没算/);
+  assert.deepEqual(find(pod('abc\n', { spans: [[2, 1], [0, 99], [1, 2]], only: false }), 'cp-typed'), ['b'], 'bad spans are skipped');
+});
+
+test('a script that argues instead of computing is shown as not checked, live and in the saved list', () => {
+  const kit = createDomKit(createFakeDocument());
+  const typed = { spans: [], only: false, computed: ['15/16', '3/8'], values: 2, unproven: 39 };
+  const live = tryParseComputeToolResult('mcp__compute__compute_eval', { text: JSON.stringify({ ok: false, agreement: 'not_checked', error: 'Refused as a check: …', typed }) });
+  const saved = { ok: false, agreement: 'not_checked', kind: 'eval', runs: [{ engine: 'python', ok: true, stdout: 'x', details: { typed } }],
+    diagnostics: [{ severity: 'error', code: 'argued_in_prose', message: 'Refused as a check: …' }] };
+  for (const result of [live, saved]) {
+    const text = renderComputePod({ kit, result, input: { code: '# a <= b' } }).textContent;
+    assert.match(text, /没有核对/);
+    assert.match(text, /39 条推导只是写成文字，没有计算；真正算出来的只有：15\/16，3\/8/);
+    assert.equal(text.split('Refused').length - 1, result === saved ? 1 : 0, 'the English note stays in the trace');
+  }
+  const many = { ...live, typed: { ...typed, computed: [], values: 12 } };
+  assert.match(renderComputePod({ kit, result: many, input: { code: '#' } }).textContent, /只有 12 个值/);
+});
+
+test('a computation in the list says what it was about', () => {
+  assert.equal(describeRequest({ code: 'import numpy as np\n# rank of M_K\nn = 3' }), 'rank of M_K');
+  assert.equal(describeRequest({ code: 'import sympy as sp\nx = sp.Symbol("x")' }), 'x = sp.Symbol("x")');
+  assert.equal(describeRequest({ lhs: 'sqrt(x**2)', relation: '<=', rhs: 'x' }), 'sqrt(x**2) <= x');
+  assert.equal(describeRequest({ matrix: [[2, 1], [1, 2]] }), '[[2,1],[1,2]]');
+  assert.equal(describeRequest({ code: 'y'.repeat(200) }).length, 70);
+  assert.equal(describeRequest(null), '');
+});
+
+test('records drawer opens recent computations; saved programs search, insert math and call with JSON', async (t) => {
   const artifact = { id: 'sum-squares', spec: { title: '平方和', engine: 'python', math_spec: 'x^2' }, latest_verification: { passed: true } };
   const output = { ...emptyResult, kind: 'library_call', normalized: '9', latex: '9', agreement: 'single_engine', receipt_id: 'rcpt_9' };
   const f = fixture(t, {
@@ -433,6 +488,9 @@ test('GoSFAP drawer searches and inserts math, calls with JSON, and opens recent
   f.compute();
   assert.equal(f.calls('GET', '/api/compute/library').length, 0);
   f.act('compute-library-toggle');
+  await tick();
+  assert.equal(f.calls('GET', '/api/compute/library').length, 0);
+  f.act('compute-library-artifacts');
   await tick();
   f.set('library-search', '平方 & x^2');
   f.timers.advance(180);
@@ -464,7 +522,7 @@ test('GoSFAP drawer searches and inserts math, calls with JSON, and opens recent
   await tick();
   assert.match(f.role('library-list').textContent, /rcpt_9/);
   f.act('compute-ask-register');
-  assert.match(f.role('nl-input').value, /登记到 ГосФАП/);
+  assert.match(f.role('nl-input').value, /存进计算代码库/);
   assert.equal(f.calls('POST', '/api/explain/ask').length, 0);
 });
 

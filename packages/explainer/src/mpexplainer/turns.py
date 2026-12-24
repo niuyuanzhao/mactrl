@@ -19,6 +19,7 @@ from pydantic import BaseModel, ConfigDict, StrictBool
 
 from mpcore.fs import write_file_locked
 from mpexplainer.native_jsonl import prepare_context_session
+from mpexplainer.rewind import go_back, left_turns, settle, shown_attempt, turn_id_of, versions_now
 from mpexplainer.runtime import _validate_workspace_read_path
 from mptranscripts.sessions import SESSION_ID_RE, head_cwd, tail_titles
 
@@ -345,7 +346,7 @@ class ExplainTurnsMixin:
 
     def _prior_turn_blocks(self, eid: str, *, before_turn: str | None = None) -> list[str]:
         excluded = self._excluded_turns.get(eid, set())
-        deleted = self._deleted_turns.get(eid, set())
+        deleted = self._gone_turns(eid)
         blocks: list[str] = []
         for ev in self._sessions.get(eid, []):
             tid = str(ev.get("turn_id") or "")
@@ -419,10 +420,33 @@ class ExplainTurnsMixin:
                 await rt.apply_flag_settings({"effortLevel": effort})
             rt.update_config({"effort": effort})
 
+    def _gone_turns(self, eid: str) -> set[str]:
+        """Return the turns that are not part of the stream now: deleted ones and those of a version not shown."""
+        return self._deleted_turns.get(eid, set()) | left_turns(self._sessions.get(eid, []))
+
+    def _draft_shown(self, draft: Mapping[str, Any]) -> bool:
+        """Return whether a draft card belongs to an answer that is part of the stream now."""
+        eid, tid = str(draft.get("eid") or "main"), str(draft.get("turn_id") or "")
+        records = self._sessions.get(eid, [])
+        record = next((r for r in records if turn_id_of(r) == tid), None) if tid else None
+        if record is None:
+            return True
+        return tid not in left_turns(records) and draft.get("attempt_id") in (None, "", shown_attempt(record))
+
+    def _go_back(self, eid: str, record: dict[str, Any], attempt_id: str) -> None:
+        """Return the stream to just before one turn's answer; its draft cards stay with that answer."""
+        tid, before = turn_id_of(record), shown_attempt(record)
+        for draft in (*self._note_drafts.values(), *self._remediation_drafts.values()):
+            if str(draft.get("eid") or "main") == eid and draft.get("turn_id") == tid:
+                draft.setdefault("attempt_id", before)
+        go_back(self._sessions.get(eid, []), record, attempt_id)
+
     async def _settle_proposals(self, eid: str, turn_id: str, *, keep: bool) -> None:
         """Read queued proposals off the loop, then stage them as draft cards on the loop."""
         if self._proposals is None:
             return
+        record = next((r for r in self._sessions.get(eid, []) if turn_id_of(r) == turn_id), None)
+        attempt_id = shown_attempt(record) if record is not None else ""
         events = await asyncio.to_thread(self._proposals.settle, eid, keep=keep)
         for event in events:
             kind = event.get("kind")
@@ -431,6 +455,7 @@ class ExplainTurnsMixin:
                 key = next(
                     (k for k, d in self._note_drafts.items()
                      if d.get("eid") == eid and not d.get("approved_rel") and not d.get("dismissed")
+                     and self._draft_shown(d)
                      and d["versions"][-1]["rel_path"] == draft.get("rel_path")),
                     str(event.get("id") or uuid4()),
                 )
@@ -439,7 +464,7 @@ class ExplainTurnsMixin:
                     eid=eid, title=str(draft.get("title") or ""),
                 )
                 self._note_drafts[key].update({
-                    "turn_id": turn_id, "summary": str(draft.get("summary") or ""),
+                    "turn_id": turn_id, "attempt_id": attempt_id, "summary": str(draft.get("summary") or ""),
                     "tags": list(draft.get("tags") or []), "cross_links": list(draft.get("cross_links") or []),
                 })
                 self._emit_engine_event("explain_note_draft", {"eid": eid, "event_id": key, "draft": record})
@@ -450,6 +475,7 @@ class ExplainTurnsMixin:
                     summary=str(event.get("summary") or ""), evidence=str(event.get("evidence") or ""),
                     expected_pid=event.get("expected_pid"), expected_proc_start=event.get("expected_proc_start"),
                 )
+                self._remediation_drafts[record["event_id"]]["attempt_id"] = attempt_id
                 self._emit_engine_event("explain_remediation_draft", {"eid": eid, "proposal": record})
 
     def _post_turn_memory(self, eid: str, turn_id: str, question: str, answer: str) -> None:
@@ -480,7 +506,6 @@ class ExplainTurnsMixin:
         *,
         kind: str,
         turn_id: str,
-        event_record: dict[str, Any],
     ) -> dict[str, Any]:
         """Choose live reuse, native resume/fork, JSONL materialization, or fresh session."""
         rev = self._context_revision(eid)
@@ -506,7 +531,7 @@ class ExplainTurnsMixin:
         ctx_plan = prepare_context_session(
             plan_records,
             excluded_turns=self._excluded_turns.get(eid, set()),
-            deleted_turns=self._deleted_turns.get(eid, set()),
+            deleted_turns=self._gone_turns(eid),
             runtime_state=rt_state,
             sess_root=sess_root,
             explain_cwd=explain_cwd,
@@ -519,21 +544,13 @@ class ExplainTurnsMixin:
 
         if kind == "retry":
             self._set_session_key(eid, None)
-            attempts = event_record.get("attempts") or []
-            prior_attempts = [a for a in attempts if a.get("status") != "running"]
             if ctx_plan.get("can_native_fork") and origin_sid and anchor_uuid:
-                drop_user_uuid = ""
-                if prior_attempts:
-                    last_att = prior_attempts[-1]
-                    if last_att.get("session_id") == origin_sid and last_att.get("user_entry_uuid"):
-                        drop_user_uuid = str(last_att["user_entry_uuid"])
                 return {
                     "force_restart": True,
                     "session_id": origin_sid,
                     "resume": True,
                     "fork_session": True,
                     "resume_at_uuid": anchor_uuid,
-                    "drop_turn_uuid": drop_user_uuid,
                     "include_prior": False,
                     "context_turns": base_context_turns,
                 }
@@ -544,17 +561,15 @@ class ExplainTurnsMixin:
                     "resume": True,
                     "fork_session": False,
                     "resume_at_uuid": None,
-                    "drop_turn_uuid": None,
                     "include_prior": False,
                     "context_turns": base_context_turns,
                 }
             return {
                 "force_restart": True,
-                "session_id": uuid4().hex,
+                "session_id": str(uuid4()),
                 "resume": False,
                 "fork_session": False,
                 "resume_at_uuid": None,
-                "drop_turn_uuid": None,
                 "include_prior": True,
                 "context_turns": [],
             }
@@ -573,7 +588,6 @@ class ExplainTurnsMixin:
                 "resume": False,
                 "fork_session": False,
                 "resume_at_uuid": None,
-                "drop_turn_uuid": None,
                 "include_prior": False,
                 "context_turns": base_context_turns,
             }
@@ -587,7 +601,6 @@ class ExplainTurnsMixin:
                 "resume": True,
                 "fork_session": False,
                 "resume_at_uuid": None,
-                "drop_turn_uuid": None,
                 "include_prior": False,
                 "context_turns": base_context_turns,
             }
@@ -600,7 +613,6 @@ class ExplainTurnsMixin:
             "resume": False,
             "fork_session": False,
             "resume_at_uuid": None,
-            "drop_turn_uuid": None,
             "include_prior": True,
             "context_turns": [],
         }
@@ -614,7 +626,7 @@ class ExplainTurnsMixin:
         error = "Canceled by user."
         if kind != "retry" or record.get("status") != "completed":
             record.update({"status": "canceled", "error": error})
-        self._close_attempt(record, job.attempt_id, {}, "canceled", error)
+        self._close_attempt(eid, record, job.attempt_id, {}, "canceled", error)
         await asyncio.to_thread(self._write_state_bytes, self._state_payload_bytes())
         snapshot = self._job_snapshot(finished or job, eid=eid, kind=kind, source_sid=source_sid, status="canceled", error=error)
         self._emit_engine_event("explain_job", snapshot)
@@ -633,6 +645,7 @@ class ExplainTurnsMixin:
 
         snapshot = self._job_snapshot(job, eid=eid, kind=kind, source_sid=source_sid, status="running")
         self._emit_engine_event("explain_job", snapshot)
+        self._emit_engine_event("explain_stream_refresh", {"eid": eid, "turn_id": turn_id, "reason": "turn_started"})
         task = self._start_attempt_task(self._run_attempt(
             eid=eid, turn_id=turn_id, job=job, kind=kind, prompt_builder=_build_prompt,
             allowed_sids=allowed_sids, event_record=event_record, model_alias=model_alias,
@@ -695,7 +708,7 @@ class ExplainTurnsMixin:
                 }
 
             plan = await asyncio.to_thread(
-                self._plan_turn_session, eid, kind=kind, turn_id=turn_id, event_record=event_record,
+                self._plan_turn_session, eid, kind=kind, turn_id=turn_id,
             )
             active_context_turns = list(plan.get("context_turns") or [])
             for att in event_record.get("attempts") or []:
@@ -730,7 +743,6 @@ class ExplainTurnsMixin:
                             "resume": plan["resume"],
                             "fork_session": plan["fork_session"],
                             "resume_at_uuid": plan["resume_at_uuid"],
-                            "drop_turn_uuid": plan["drop_turn_uuid"],
                             "on_delta": on_delta,
                         },
                     )
@@ -747,7 +759,6 @@ class ExplainTurnsMixin:
                         resume=plan["resume"],
                         fork_session=plan["fork_session"],
                         resume_at_uuid=plan["resume_at_uuid"],
-                        drop_turn_uuid=plan["drop_turn_uuid"],
                         force_restart=plan["force_restart"],
                         allowed_transcript_sids=allowed_sids,
                         allowed_peer_targets=peers,
@@ -757,8 +768,13 @@ class ExplainTurnsMixin:
             except asyncio.CancelledError:
                 self._set_session_key(eid, None)
                 self._mark_runtime_dirty(eid)
+                if kind != "retry" or event_record.get("status") != "completed":
+                    event_record.update({"status": "canceled", "error": "Canceled by user."})
+                self._close_attempt(eid, event_record, job.attempt_id, {}, "canceled", "Canceled by user.")
                 await asyncio.to_thread(engine.cancel_job, job.attempt_id, job.generation)
                 await self._settle_proposals(eid, turn_id, keep=False)
+                await asyncio.to_thread(self._write_state_bytes, self._state_payload_bytes())
+                self._emit_engine_event("explain_stream_refresh", {"eid": eid, "turn_id": turn_id, "reason": "turn_canceled"})
                 raise
             except Exception as exc:
                 self._set_session_key(eid, None)
@@ -781,7 +797,7 @@ class ExplainTurnsMixin:
                 if res.get("compact_before"):
                     event_record["compact_before"] = True
                 event_record.pop("error", None)
-                self._close_attempt(event_record, job.attempt_id, res, "done", "")
+                self._close_attempt(eid, event_record, job.attempt_id, res, "done", "")
                 if kind == "retry":
                     current = await asyncio.to_thread(engine.get_turn_state, turn_id)
                     if current is not None and current.attempt_id != job.attempt_id:
@@ -809,7 +825,7 @@ class ExplainTurnsMixin:
                 error = "Canceled by user." if canceled else str(res.get("error") or "turn_failed")
                 if kind != "retry" or event_record.get("status") != "completed":
                     event_record.update({"status": status, "error": error[:500]})
-                self._close_attempt(event_record, job.attempt_id, res, "canceled" if canceled else "failed", error)
+                self._close_attempt(eid, event_record, job.attempt_id, res, "canceled" if canceled else "failed", error)
                 await self._settle_proposals(eid, turn_id, keep=False)
             await asyncio.to_thread(self._write_state_bytes, self._state_payload_bytes())
             snapshot = self._job_snapshot(finished or job, eid=eid, kind=kind, source_sid=source_sid, status=status,
@@ -863,17 +879,17 @@ class ExplainTurnsMixin:
                                  "origin_session_id": str(payload.get("session_id") or "")},
         }
         self._open_attempt(record, job, model_alias=model_alias, effort=effort)
-        self._sessions.setdefault(eid, []).append(record)
+        self._add_turn(eid, record)
         if ok:
             answer = str(payload.get("result") or "")
             await asyncio.to_thread(self._engine.complete_job, job.attempt_id, job.generation, answer)
             record.update({"answer": answer, "status": "completed"})
-            self._close_attempt(record, job.attempt_id, payload, "done", "")
+            self._close_attempt(eid, record, job.attempt_id, payload, "done", "")
         else:
             error = str(payload.get("error") or "peer follow-up produced no answer")
             await asyncio.to_thread(self._engine.fail_job, job.attempt_id, job.generation)
             record.update({"status": "failed", "error": error[:500]})
-            self._close_attempt(record, job.attempt_id, payload, "failed", error)
+            self._close_attempt(eid, record, job.attempt_id, payload, "failed", error)
             self._set_session_key(eid, None)
             self._mark_runtime_dirty(eid)
         await self._settle_proposals(eid, turn_id, keep=ok)
@@ -893,8 +909,14 @@ class ExplainTurnsMixin:
         if not record.get("active_attempt_id"):
             record["active_attempt_id"] = job.attempt_id
 
-    @staticmethod
-    def _close_attempt(record: dict[str, Any], attempt_id: str, res: Mapping[str, Any], status: str,
+    def _add_turn(self, eid: str, record: dict[str, Any]) -> None:
+        """Append a new turn, asked under the versions now shown."""
+        records = self._sessions.setdefault(eid, [])
+        if versions := versions_now(records):
+            record["on_attempts"] = versions
+        records.append(record)
+
+    def _close_attempt(self, eid: str, record: dict[str, Any], attempt_id: str, res: Mapping[str, Any], status: str,
                        error: str) -> None:
         for attempt in record.get("attempts") or []:
             if attempt.get("attempt_id") == attempt_id:
@@ -907,6 +929,7 @@ class ExplainTurnsMixin:
                     "compact_before": bool(res.get("compact_before") or attempt.get("compact_before")),
                     "finished_at": time.time(),
                 })
+        settle(self._sessions.get(eid, []), record, attempt_id, answered=status == "done")
 
     def _start_attempt_task(self, coro: Any, job: Any, eid: str) -> asyncio.Task[Any]:
         task = asyncio.get_running_loop().create_task(coro)

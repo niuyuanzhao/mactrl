@@ -210,8 +210,9 @@ def test_profile_hook_commands_match_the_legacy_wire_shape(tmp_path):
     icloud = claude_profile.icloud_declaration(ctx).hooks["PreToolUse"]
     assert icloud["matcher"] == r"^(Read|Grep|Edit|NotebookEdit)$" and icloud["hooks"][0]["timeout"] == 50.0
     bridge = claude_profile.auto_mode_bridge_declaration(ctx)
-    assert bridge.hooks["PreToolUse"]["hooks"][0]["command"].startswith(
-        "curl -sS --max-time 45 -X POST http://127.0.0.1:9223/api/auto-mode-bridge -d @- || printf")
+    command = bridge.hooks["PreToolUse"]["hooks"][0]["command"]
+    assert command.count("curl ") == 1 and "http://127.0.0.1:9223/api/auto-mode-bridge" in command
+    assert f"{tmp_path}/bin/mpclaude-review-files http://127.0.0.1:9223/api/auto-mode-bridge" in command
     explain = claude_profile.concept_explain_declaration(ctx).hooks["PreToolUse"]
     assert explain["hooks"][0]["command"] == (
         f"{tmp_path}/bin/mpclaude-explain-hook --hook http://127.0.0.1:8850/api/explain/handoff/attest")

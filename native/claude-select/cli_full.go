@@ -231,7 +231,13 @@ func ensureTmuxAnchor(ctx *SelectContext, env map[string]string) string {
 		env = envMapFromEnviron()
 	}
 	rawLabels, explicit := env["MPCLAUDE_ANCHOR_LABELS"]
-	if !explicit && (ctx.Tmux.SocketPath != "" || ctx.Tmux.SocketName != defaultSocket) {
+	// The labels name the job behind one socket. Everything started inside that server inherits them, so a
+	// private server (a test, another folder) must not take its own absence for the live one being down.
+	owned := env["MPCLAUDE_TMUX_SOCKET"]
+	if owned == "" {
+		owned = defaultSocket
+	}
+	if ctx.Tmux.SocketPath != "" || ctx.Tmux.SocketName != owned || env["TMUX_TMPDIR"] != "" {
 		return ""
 	}
 	var labels []string

@@ -57,6 +57,11 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
+    # Empty in-memory folders: a review lends the scripts of one command here, under their own paths.
+    tmpfs:
+      - /Users:size=16m,mode=0700,uid=65532,gid=65532
+      - /private:size=16m,mode=0700,uid=65532,gid=65532
+      - /tmp:size=16m,mode=0700,uid=65532,gid=65532
     stop_grace_period: 60s
     expose:
       - "9223"
@@ -119,10 +124,6 @@ services:
       - --enable-offload
     volumes:
       - "${PLATFORM_DATA_ROOT:?Set PLATFORM_DATA_ROOT to your local container data root}/gateway:/data"
-      - type: bind
-        source: "${GATEWAY_HOST_TMP_DIR:-/private/tmp}"
-        target: /tmp
-        read_only: true
       - type: bind
         source: "${PLATFORM_DATA_ROOT:?Set PLATFORM_DATA_ROOT to your local container data root}/bifrost"
         target: /gateway-pricing

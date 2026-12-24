@@ -565,6 +565,8 @@ export function createExplainerController({
       if (result.data.context_warning) contextWarning = String(result.data.context_warning);
       setNotice(mode === 'with_current_model' ? T.retryCurrentModelStarted : T.retrySameStarted);
       notify({ kind: 'jobs', stick: 'bottom' });
+      // The stream now ends at this question; without a live watch no refresh frame says so.
+      if (!hasLiveWatch()) await loadSession();
     } else {
       setNotice(resultDetail(result, T.retryFailed), 'alert');
     }

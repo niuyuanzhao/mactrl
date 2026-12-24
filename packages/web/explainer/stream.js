@@ -7,7 +7,7 @@ import {
   contextRefLabels, explainAssetUrl, explainRoutes, failedTurnKey, firstLine, hashText, normalizeNativeBlocks,
   resultDetail,
 } from './wire.js';
-import { mountTurnSurface } from './surface.js';
+import { isUnfinishedAnswer, mountTurnSurface, turnVersions } from './surface.js';
 import { mountLazyDetails } from './transcript.js';
 
 /** Create the continuous Chat stream view with keyed reconciliation and live block patching. */
@@ -65,6 +65,7 @@ export function createStreamView({ controller, api = controller.api, kit, md, tr
       return [
         'a', ev.id || '', ev.turn_id || '', foc, ev.updated_at || ev.ts || '', ev.held ? 'H' : '',
         ev.context_excludable ? 'E' : '', ev.context_excluded ? 'X' : '', ev.attempts_count || 0, ev.active_version || 0,
+        JSON.stringify(turnVersions(ev)),
         retryMenuId && retryMenuId === retryKey ? 'RM' : '', ev.status || '', hashText(ev.error_text),
         ev.blocks?.length ? hashText(JSON.stringify(ev.blocks)) : '',
         hashText(ev.text), hashText(ev.thinking), ev.model_alias || '', ev.effort || '', ev.model_used || '', ev.route_used || '',
@@ -241,19 +242,19 @@ export function createStreamView({ controller, api = controller.api, kit, md, tr
     const targetId = ev.turn_id || ev.reply_to_event_id || ev.id || '';
     if (!targetId) return;
     const busy = Boolean(current.activeJob);
-    const totalVersions = Number(ev.attempts_count || 0);
-    const cur = Number(ev.active_version || 1);
-    if (ev.turn_id && totalVersions > 1) {
+    const { numbers, at, later } = turnVersions(ev);
+    if (ev.turn_id && numbers.length > 1) {
       const nav = kit.el('span', 'ex-attempt-nav');
       nav.setAttribute('aria-label', T.attemptNavLabel);
-      const prev = kit.button('‹', 'ctl-xs', T.previousVersion, () => void controller.switchAttempt(ev.turn_id, cur - 1));
+      const prev = kit.button('‹', 'ctl-xs', T.previousVersion, () => void controller.switchAttempt(ev.turn_id, numbers[at - 1]));
       prev.setAttribute('data-action', 'attempt-prev');
-      prev.disabled = cur <= 1 || busy;
-      const next = kit.button('›', 'ctl-xs', T.nextVersion, () => void controller.switchAttempt(ev.turn_id, cur + 1));
+      prev.disabled = at <= 0 || busy;
+      const next = kit.button('›', 'ctl-xs', T.nextVersion, () => void controller.switchAttempt(ev.turn_id, numbers[at + 1]));
       next.setAttribute('data-action', 'attempt-next');
-      next.disabled = cur >= totalVersions || busy;
-      nav.append(prev, kit.el('span', '', `${cur} / ${totalVersions}`), next);
+      next.disabled = at >= numbers.length - 1 || busy;
+      nav.append(prev, kit.el('span', '', `${at + 1} / ${numbers.length}`), next);
       foot.appendChild(nav);
+      if (later) foot.appendChild(kit.el('span', 'ex-dim ex-later-turns', later));
     }
     const wrap = kit.el('span', 'ex-retry-wrap');
     const split = kit.el('span', 'ex-retry-split');
@@ -520,6 +521,7 @@ export function createStreamView({ controller, api = controller.api, kit, md, tr
       else failed.get(key).errors.push(ev);
     }
     const rendered = new Set();
+    let livePlaced = false;
     for (let i = 0; i < events.length; i++) {
       const ev = events[i];
       const next = events[i + 1];
@@ -534,6 +536,14 @@ export function createStreamView({ controller, api = controller.api, kit, md, tr
             assistant ? `${assistant.id}:${assistant.ts}:${assistant.held ? 'H' : ''}:${hashText(assistant.text)}:${hashText(assistant.thinking)}` : ''].join('||'),
           build: () => renderExcludedPair(pairKey, user, assistant),
         });
+        continue;
+      }
+      if (isUnfinishedAnswer(ev)) {
+        // The answer being written sits under its own question, also when another question waits behind it.
+        if (!livePlaced && (!state.liveTurnId || state.liveTurnId === ev.turn_id)) {
+          desired.push({ key: '__live__', node: liveTurnEl });
+          livePlaced = true;
+        }
         continue;
       }
       const fKey = failedTurnKey(ev);
@@ -563,6 +573,7 @@ export function createStreamView({ controller, api = controller.api, kit, md, tr
       const hasNewer = i < lastNewerIdx;
       desired.push({ key: `ev:${ev.id || `idx_${i}`}`, fp: eventFingerprint(ev, hasNewer), build: () => renderEvent(ev, hasNewer) });
     }
+    if (!livePlaced) desired.push({ key: '__live__', node: liveTurnEl });
     return desired;
   }
 
@@ -576,7 +587,6 @@ export function createStreamView({ controller, api = controller.api, kit, md, tr
     renderMode = 'stream';
     streamCollection = reconcileKeyed(inner, [
       ...desiredItems(state),
-      { key: '__live__', node: liveTurnEl },
       { key: '__workers__', node: workersEl },
     ], {
       key: ({ key, fp = '' }) => `${key}\u0000${fp}`,

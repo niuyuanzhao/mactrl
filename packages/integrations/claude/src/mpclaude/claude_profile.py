@@ -22,7 +22,7 @@ from mpcore.claude_settings import (
     load_fragments_from_dirs,
 )
 
-from . import explain_hook, kill_guard
+from . import explain_hook, kill_guard, review_files
 from .settings import (
     PermissionRules,
     SettingsDeclaration,
@@ -41,6 +41,7 @@ DEFAULT_BIN_DIR = Path.home() / ".local" / "bin"
 DEFAULT_SYSTEM_PYTHON = "/usr/bin/python3"
 KILL_GUARD_COMMAND = "mpclaude-kill-guard"
 EXPLAIN_HOOK_COMMAND = "mpclaude-explain-hook"
+REVIEW_FILES_COMMAND = "mpclaude-review-files"
 
 
 @dataclass(frozen=True)
@@ -235,17 +236,21 @@ def icloud_declaration(ctx: SetupContext) -> SettingsDeclaration:
 
 def auto_mode_bridge_declaration(ctx: SetupContext) -> SettingsDeclaration:
     endpoint = ctx.gateway_url.rstrip("/") + "/api/auto-mode-bridge"
-    pre = (f"curl -sS --max-time 45 -X POST {endpoint} -d @- "
-           "|| printf '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\"}}'")
+    # Every tool call passes here, so the usual case stays one curl; Python starts only to hand over scripts.
+    pre = (f"b=$(cat); r=$(printf %s \"$b\" | curl -sS --max-time 45 -X POST -H \"X-Mactrl-Home: $HOME\" "
+           f"--data-binary @- {endpoint}); case $r in *'\"needFiles\"'*) printf %s \"$b\" | "
+           f"{ctx.command(REVIEW_FILES_COMMAND, endpoint)} \"$r\";; '') printf '{review_files.NO_OPINION}';; "
+           "*) printf %s \"$r\";; esac")
     post = f"curl -sS -m 8 -X POST {endpoint} -d @- >/dev/null 2>&1 || true"
     return SettingsDeclaration(
         owner="auto-mode-bridge", title="命令自动批准（分类器）",
-        hooks={"PreToolUse": _hook(".*", pre, 60.0), "PostToolUse": _hook(".*", post, 12.0)},
+        hooks={"PreToolUse": _hook(".*", pre, 150.0), "PostToolUse": _hook(".*", post, 12.0)},
         markers=ctx.markers("auto-mode-bridge", endpoint),
         values=(ValueRule(("env", "CLAUDE_CODE_AUTO_MODE_SERVER"), "1"),),
         labels={"PreToolUse": "判定是否允许", "PostToolUse": "记录用户批准（批准回执）"},
         why={"PreToolUse": "每次工具调用前先询问容器中的 yolonot；它判定输入中带 command 的工具"
-                           "（如 Bash、Monitor），其他工具直接返回空结果，由 Claude 原生权限处理。",
+                           "（如 Bash、Monitor），其他工具直接返回空结果，由 Claude 原生权限处理。"
+                           "命令依赖的脚本和项目源文件它看不到时，按需把内容递给它看这一次；隐藏文件和凭据除外。",
              "PostToolUse": "命令执行完成后才发送，yolonot 用它记录「用户已批准」（hook.go:339-354 "
                             "saveApproved）。它与「判定是否允许」覆盖同一批工具；缺少任何一个，"
                             "该工具已批准过的命令在下次重试时会被视为用户曾拒绝。"},

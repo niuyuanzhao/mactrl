@@ -61,6 +61,7 @@ LOCAL_RATE = frozenset({"queue_timeout"})
 LOCAL_CODES = LOCAL_SOFT | LOCAL_RATE | {"classifier_candidate_timeout"}
 
 _CONTEXT_COMPAT = re.compile(r"\A(?:prompt is too long|input is too long for requested model)\b", re.I)
+_UNKNOWN_MODEL_COMPAT = re.compile(r"\Aunknown provider for model \S")  # CPA has no account that offers the name
 _CREDIT_COMPAT = re.compile(
     r"\A(?:Your credit balance is too low to access the Anthropic API"
     r"|You have reached your specified (?:workspace )?API usage limits)\b"
@@ -257,7 +258,8 @@ class UpstreamFailure:
             return "hard"
         if self.http_status >= 500:
             return "soft"
-        if self.error_code in MISSING_MODEL_CODES or self.error_type in MISSING_MODEL_TYPES or self.http_status == 404:
+        if (self.error_code in MISSING_MODEL_CODES or self.error_type in MISSING_MODEL_TYPES or self.http_status == 404
+                or self.http_status == 400 and _UNKNOWN_MODEL_COMPAT.match(self.message or "")):
             return "hard"
         if self.http_status == 400 or self.error_type == "invalid_request_error":
             return "fatal"

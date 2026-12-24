@@ -699,6 +699,8 @@ body.win.win-explain .ex-bar > #exdock {
 .cp-assume-select option { color: var(--cp-text); background: var(--cp-raised); }
 .cp-pod-section { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; min-width: 0; }
 .cp-pod-text { color: var(--cp-soft); }
+.cp-block { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.cp-code pre { max-height: 20rem; overflow: auto; }
 .cp-hero-math, .cp-artifact-math { padding: 8px 10px; border-radius: 9px; background: rgba(0,0,0,.22); overflow: auto hidden; text-align: center; }
 .cp-pod :is(.katex-display), .cp-artifact-math .katex-display { margin: .35em 0; }
 .cp-stat-strip, .cp-math-grid { display: grid; gap: 6px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 72px), 1fr)); }
@@ -725,6 +727,8 @@ body.win.win-explain .ex-bar > #exdock {
 .cp-trace summary, .cp-graph-coordinates summary { cursor: pointer; font-size: 11.5px; color: var(--cp-dim); overflow-wrap: anywhere; }
 .cp-trace-text { margin: 2px 0; max-height: 16rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere;
   color: var(--cp-soft); font: 11.5px/1.45 var(--cp-mono); }
+.cp-printed { color: var(--cp-text, inherit); }
+.cp-typed { color: var(--cp-dim); }
 .cp-receipt.ws-btn { min-height: 20px; flex: 0 1 auto; max-width: 53%; overflow: hidden; text-overflow: ellipsis; font: 10.5px var(--cp-mono); }
 .cp-plot.ws-btn { padding: 0; align-self: flex-start; max-width: 100%; cursor: zoom-in; }
 .cp-plot img { display: block; max-width: 100%; max-height: 260px; object-fit: contain; }
@@ -821,6 +825,7 @@ body.win.win-explain .ex-bar > #exdock {
 .cp-search { width: 100%; box-sizing: border-box; padding: 5px 8px; background: var(--cp-bg); border: 1px solid var(--cp-line); border-radius: 7px; }
 .cp-drawer-list { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 8px; overflow: hidden auto; padding: 10px 12px; }
 .cp-drawer-list > * { flex: none; }
+.cp-chip.ws-btn.cp-record { display: block; min-height: 32px; overflow: hidden; text-overflow: ellipsis; text-align: start; }
 .cp-artifact { display: flex; flex-direction: column; gap: 6px; min-width: 0; padding: 9px 10px;
   background: var(--cp-raised); border: 1px solid var(--cp-border); border-radius: 10px; }
 .cp-artifact-title { display: flex; gap: 6px; align-items: center; justify-content: space-between; flex-wrap: wrap; overflow-wrap: anywhere; }

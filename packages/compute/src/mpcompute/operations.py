@@ -79,14 +79,14 @@ class LeanGoalRequest(ComputeRequestBody):
 
 
 class LibraryRegisterRequest(ComputeArtifactSpec, ComputeRequestBody):
-    """Request parameters for GoSFAP artifact registration and verification."""
+    """Request parameters for saved-code artifact registration and verification."""
 
     id: str = Field(validation_alias=AliasChoices("artifact_id", "id"))
     require_verified: bool = True; overwrite: bool = True; timeout_s: _TIMEOUT = 30.0
 
 
 class LibraryCallRequest(ComputeRequestBody):
-    """Request parameters for executing a registered GoSFAP artifact."""
+    """Request parameters for executing a registered saved-code artifact."""
 
     artifact_id: str; inputs: dict[str, Any] | None = None; timeout_s: _TIMEOUT = 30.0
 
@@ -98,7 +98,7 @@ class LibraryVerifyRequest(ComputeRequestBody):
 
 
 class LibrarySearchRequest(ComputeRequestBody):
-    """Request parameters for searching registered GoSFAP artifacts."""
+    """Request parameters for searching registered saved-code artifacts."""
 
     query: str = ""; category: str = ""; engine: str = ""; tag: str = ""; limit: int = Field(default=20, ge=0)
 
@@ -177,7 +177,7 @@ COMPUTE_OPERATIONS: dict[str, ComputeOperation] = {
     "library_register": ComputeOperation("library_register", LibraryRegisterRequest, _call_register),
     "library_call": ComputeOperation("library_call", LibraryCallRequest, _method("library_call")),
     "library_verify": ComputeOperation("library_verify", LibraryVerifyRequest, _method("library_verify")),
-    "receipt_get": ComputeOperation("receipt_get", ReceiptGetRequest, _method("library.get_receipt"), _mcp_receipt_codec),
+    "receipt_get": ComputeOperation("receipt_get", ReceiptGetRequest, _method("record"), _mcp_receipt_codec),
 }
 HTTP_RESULT_CODECS: dict[str, Callable[[ComputeService, Any], dict[str, Any]]] = {
     "eval": lambda s, r: serialize_compute_result(s, r, include_artifact_urls=True, always_artifact_urls=True),

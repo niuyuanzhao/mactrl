@@ -355,7 +355,6 @@ def test_build_explain_cli_argv_and_pre_tool_hook_policy(tmp_path: Path) -> None
         system_prompt_file=cache / "system-prompt.md",
         mcp_config_file=cache / "mcp-config.json",
         resume_at_uuid="u-prev",
-        drop_turn_uuid="u-drop",
     )
     assert argv[:7] == [
         "claude", "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
@@ -368,7 +367,7 @@ def test_build_explain_cli_argv_and_pre_tool_hook_policy(tmp_path: Path) -> None
     assert argv[argv.index("--strict-mcp-config") + 1] == "--mcp-config"
     assert argv[argv.index("--resume") + 1] == "sid-123"
     assert argv[argv.index("--resume-session-at") + 1] == "u-prev"
-    assert argv[argv.index("--resume-drops-turn") + 1] == "u-drop"
+    assert "--resume-drops-turn" not in argv, "the CLI refuses it when later turns are left behind as well"
 
     # Mutating and shell tools always denied
     for tool in ("Edit", "Write", "NotebookEdit", "Bash", "PowerShell"):

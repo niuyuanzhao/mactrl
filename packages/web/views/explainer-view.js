@@ -135,10 +135,10 @@ export function mountExplainerView({
   cfgBtn.setAttribute('data-action', 'explainer-settings');
   const engineDot = kit.el('span', 'cp-engine-dot');
   engineDot.setAttribute('aria-hidden', 'true');
-  const libraryBtn = kit.button('', 'ctl-sm cp-library-button', T.compute.libraryTitle, () => compute?.toggleDrawer());
+  const libraryBtn = kit.button('', 'ctl-sm cp-library-button', T.compute.records, () => compute?.toggleDrawer());
   libraryBtn.setAttribute('data-action', 'compute-library-toggle');
   libraryBtn.setAttribute('aria-expanded', 'false');
-  libraryBtn.append(engineDot, kit.el('span', '', T.compute.library));
+  libraryBtn.append(engineDot, kit.el('span', '', T.compute.records));
   libraryBtn.hidden = true;
   header.append(chatTab, computeTab, kbTab, kit.el('span', 'grow'), libraryBtn, cfgBtn);
   const cfgSlot = kit.el('div', 'ex-slot ex-cfg-slot');
@@ -288,7 +288,7 @@ export function mountExplainerView({
           onHealth: ({ tone, title }) => {
             engineDot.setAttribute('data-health', tone);
             libraryBtn.title = title;
-            libraryBtn.setAttribute('aria-label', [T.compute.library, title].join(' · '));
+            libraryBtn.setAttribute('aria-label', [T.compute.records, title].join(' · '));
           },
           onDrawerChange: (open, focus) => {
             libraryBtn.classList.toggle('is-active', open);

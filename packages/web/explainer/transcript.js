@@ -1,13 +1,14 @@
 // Native Claude Code transcript-turn renderer (shared between live stream blocks, stored assistant
 // blocks, expanded source conversation context and inline subagent trees) plus Lean 4 check blocks.
 import { T } from './strings.js';
-import { renderComputePod, tryParseComputeToolResult } from './compute-pods.js';
+import { describeRequest, renderComputePod, tryParseComputeToolResult } from './compute-pods.js';
 import { explainRoutes, firstLine, normalizeNativeBlocks, resultDetail, stripAnsi } from './wire.js';
 
 const LEAN_FENCE_RE = /```lean4?\s*\n([\s\S]*?)```/g;
 
 function toolHint(name, input) {
   if (name === 'Bash' && input.command) return firstLine(input.command, 80);
+  if (String(name).startsWith('mcp__compute__')) return describeRequest(input);
   if (input.file_path) return String(input.file_path).split('/').slice(-2).join('/');
   if (input.pattern) return String(input.pattern);
   if (input.description) return String(input.description);

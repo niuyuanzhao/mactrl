@@ -24,9 +24,11 @@ from mpcompute.models import (
     ComputeResult,
     DiagnosticNote,
     EngineRun,
+    ReceiptRecord,
 )
 from mpcompute.python_engine import PythonComputeWorker, _read_math, inspect_expression
 from mpcompute.sage_engine import SageComputeWorker
+from mpcompute.typed_text import ARGUED, mark_typed
 
 
 _LATEX_HINT_CHARS = frozenset("\\$−–×·÷≤≥≠π∞√")
@@ -119,6 +121,24 @@ def _artifact_call_script(spec: ComputeArtifactSpec) -> str:
     )
 
 
+def _judged(result: ComputeResult) -> ComputeResult:
+    """A run whose script argues instead of computing is no successful check."""
+    if any(note.code == ARGUED for note in result.diagnostics):
+        return result.model_copy(update={"ok": False, "agreement": "not_checked"})
+    return result
+
+
+def _marked(record: ReceiptRecord) -> ReceiptRecord:
+    """Tell typed text from computed values in records saved before runs carried that mark."""
+    code = record.request.get("code")
+    if record.kind not in ("eval", "sage") or not isinstance(code, str) or any(
+            "typed" in run.details for run in record.result.runs):
+        return record
+    notes = [note for run in record.result.runs for note in mark_typed(code, run)]
+    result = record.result.model_copy(update={"diagnostics": [*record.result.diagnostics, *notes]})
+    return record.model_copy(update={"result": _judged(result)})
+
+
 def quick_payload(
     result: ComputeResult, parsed_input: ParsedComputeInput, numeric: str = "", *, input_latex: str = "",
 ) -> dict[str, Any]:
@@ -145,7 +165,7 @@ def _quick_error_payload(
 
 
 class ComputeService:
-    """Coordinate deterministic math engines, verification, GoSFAP artifact library, and receipts."""
+    """Coordinate deterministic math engines, verification, saved-code artifact library, and receipts."""
 
     def __init__(
         self,
@@ -401,11 +421,12 @@ class ComputeService:
             agreement="single_engine" if run.ok else "failed",
             artifacts=[str(p) for p in saved_artifacts],
             diagnostics=(
-                []
+                mark_typed(code, run)
                 if run.ok
                 else [DiagnosticNote(severity="error", code="eval_error", message=run.error or "Evaluation failed.")]
             ),
         )
+        result = _judged(result)
         if record:
             rid = self.library.record_receipt(
                 kind="eval",
@@ -515,11 +536,12 @@ class ComputeService:
             runs=[run],
             agreement="single_engine" if run.ok else "failed",
             diagnostics=(
-                []
+                mark_typed(code, run)
                 if run.ok
                 else [DiagnosticNote(severity="error", code="sage_error", message=run.error or "Sage execution failed.")]
             ),
         )
+        result = _judged(result)
         if record:
             rid = self.library.record_receipt(
                 kind="sage",
@@ -630,6 +652,15 @@ class ComputeService:
             "details": {"summary": summary, "cases": case_results, "lean_proof": lean_proof},
         }
 
+    def records(self, *, kind: str = "", artifact_id: str = "", limit: int = 50) -> list[ReceiptRecord]:
+        """Newest saved computations first, optionally of one kind or from one piece of saved code."""
+        return [_marked(record) for record in self.library.list_receipts(kind=kind, artifact_id=artifact_id, limit=limit)]
+
+    def record(self, receipt_id: str) -> ReceiptRecord | None:
+        """One saved computation, or ``None`` for an unknown ID."""
+        record = self.library.get_receipt(receipt_id)
+        return None if record is None else _marked(record)
+
     def library_search(
         self,
         query: str = "",
@@ -639,7 +670,7 @@ class ComputeService:
         tag: str = "",
         limit: int = 20,
     ) -> dict[str, Any]:
-        """Search GoSFAP executable artifacts in the local ComputeLibrary."""
+        """Search the saved code in the local ComputeLibrary."""
         items = self.library.search_artifacts(query, category=category, engine=engine, tag=tag, limit=limit)
         return {"ok": True, "count": len(items), "artifacts": items}
 
@@ -652,7 +683,7 @@ class ComputeService:
         overwrite: bool = True,
         timeout_s: float = 30.0,
     ) -> dict[str, Any]:
-        """Validate, optionally regression-test, and register a GoSFAP executable artifact."""
+        """Validate, optionally regression-test, and save code for reuse."""
         validated = ComputeArtifactSpec.model_validate(spec.model_dump() if isinstance(spec, ComputeArtifactSpec) else spec)
         verification: dict[str, Any] | None = None
         if run_cases and (validated.cases or validated.engine == "lean" or validated.lean_code.strip()):
@@ -723,7 +754,7 @@ class ComputeService:
                 agreement="single_engine" if run.ok else "failed",
                 artifacts=saved_artifacts,
                 diagnostics=(
-                    []
+                    mark_typed(spec.code, run)
                     if run.ok
                     else [DiagnosticNote(severity="error", code="artifact_execution_error", message=run.error)]
                 ),

@@ -12,10 +12,11 @@ from mcp.types import ToolAnnotations
 
 from mpcompute.operations import COMPUTE_OPERATIONS
 from mpcompute.service import ComputeService
+from mpcompute.typed_text import ARGUED
 
 SERVER_NAME: Final = "compute"
 INSTRUCTIONS: Final = (
-    "Deterministic mathematical compute, verification, and GoSFAP executable artifact library "
+    "Deterministic mathematical compute, verification, and a library of saved, tested code "
     "(SymPy/NumPy/SciPy/mpmath, on-demand brew SageMath+FriCAS, and Lean 4 compilation + interactive LSP goals). "
     "Never blindly trust user math input: report inferred assumptions, domain/ambiguity diagnostics, and concrete "
     "counterexamples explicitly. Prefer searching and calling verified artifacts in ComputeLibrary over writing "
@@ -32,7 +33,16 @@ def create_compute_mcp_server(service: ComputeService) -> MCPServer:
     server = MCPServer(name=SERVER_NAME, instructions=INSTRUCTIONS)
 
     async def _run(op_name: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
-        return await COMPUTE_OPERATIONS[op_name].invoke(service, payload, strict=False)
+        result = await COMPUTE_OPERATIONS[op_name].invoke(service, payload, strict=False)
+        # What a run does and does not show comes first: further down it is overlooked.
+        for note in result.get("diagnostics") or ():
+            said = f"{note.get('message')}\n{note.get('suggestion')}"
+            if note.get("code") == ARGUED:  # neither its printed words nor a record to cite
+                return {"ok": False, "agreement": result["agreement"], "error": said,
+                        "typed": result["runs"][0]["details"]["typed"]}
+            if note.get("code") in ("typed_text", "nothing_computed"):
+                return {"evidence": said, **result}
+        return result
 
     async def compute_status() -> dict[str, Any]:
         """Return available math engines (Python/SymPy/SciPy/mpmath, brew SageMath, FriCAS, Lean 4) and library stats."""
@@ -41,7 +51,12 @@ def create_compute_mcp_server(service: ComputeService) -> MCPServer:
     async def compute_eval(
         code: str, inputs: dict[str, Any] | None = None, timeout_s: float = 20.0, save_plots: bool = True,
     ) -> dict[str, Any]:
-        """Evaluate symbolic/numeric Python (SymPy, NumPy, SciPy, mpmath, matplotlib) in a clean isolated namespace."""
+        """Evaluate symbolic/numeric Python (SymPy, NumPy, SciPy, mpmath, matplotlib) in a clean isolated namespace.
+
+        To check a derivation, compute every step: build both sides and print their difference, or evaluate the
+        inequality over its whole range. Comments and printed wording check nothing: the result says which parts
+        of the output were computed, and a script that mostly argues in prose is refused.
+        """
         return await _run("eval", {"code": code, "inputs": inputs, "timeout_s": timeout_s, "save_plots": save_plots})
 
     async def compute_verify(
@@ -77,11 +92,11 @@ def create_compute_mcp_server(service: ComputeService) -> MCPServer:
     async def library_search(
         query: str = "", category: str = "", engine: str = "", tag: str = "", limit: int = 20,
     ) -> dict[str, Any]:
-        """Search GoSFAP executable mathematical artifacts in ComputeLibrary."""
+        """Search the saved code in ComputeLibrary."""
         return await _run("library_search", {"query": query, "category": category, "engine": engine, "tag": tag, "limit": int(limit)})
 
     async def library_call(artifact_id: str, inputs: dict[str, Any] | None = None, timeout_s: float = 30.0) -> dict[str, Any]:
-        """Execute a registered GoSFAP artifact by ID with inputs and record an immutable receipt."""
+        """Run saved code by ID with inputs and record an immutable receipt."""
         return await _run("library_call", {"artifact_id": artifact_id, "inputs": inputs, "timeout_s": timeout_s})
 
     async def library_register(
@@ -91,7 +106,7 @@ def create_compute_mcp_server(service: ComputeService) -> MCPServer:
         lean_code: str = "", tags: list[str] | None = None, require_verified: bool = True,
         overwrite: bool = True, timeout_s: float = 30.0,
     ) -> dict[str, Any]:
-        """Register an executable GoSFAP artifact after running and verifying all declared regression cases."""
+        """Save code for reuse after running and verifying all declared regression cases."""
         return await _run("library_register", {
             "artifact_id": artifact_id, "title": title, "category": category, "summary": summary,
             "math_spec": math_spec, "assumptions": list(assumptions or ()), "engine": engine, "code": code,

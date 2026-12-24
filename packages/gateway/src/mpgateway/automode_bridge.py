@@ -1,7 +1,9 @@
 """Auto-mode HTTP surface: the yolonot permission-hook bridge, ``systemone``, safeguards decline, callbacks.
 
 ``POST /api/auto-mode-bridge`` receives Claude Code's PreToolUse/PostToolUse hook JSON
-and runs ``yolonot hook --harness claude`` on it. yolonot calls back into this process
+and runs ``yolonot hook --harness claude`` on it, except for calls that the vendor of their
+model has reviewed itself (Claude, Codex): those pass through to the client, which acts on
+that review. Models without a review of their own keep this independent one. yolonot calls back into this process
 for its LLM judges through ``/internal-anthropic-shim/...``; those callbacks are only
 accepted from loopback with a ticket minted for the live bridge request, and are revoked
 when it finishes. Every failure (spawn error, timeout, non-zero exit, empty or non-JSON
@@ -173,6 +175,9 @@ def build_automode_router(
         body = await request.body()
         event = yolonot.hook_event(body)
         count(f"event:{event}")
+        if await bundle.has_own_review(yolonot.hook_tool_use_id(body)):
+            count("own_review")
+            return JSONResponse(yolonot.passthrough_envelope(event))
         ticket = tickets.mint()
         tmp_dir = home / "tmp"
         tmp_dir.mkdir(parents=True, exist_ok=True)

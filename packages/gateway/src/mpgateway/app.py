@@ -17,6 +17,7 @@ from mpcore.credentials import SecretValue
 from mpcore.http_guard import check_fetch_metadata, error_envelope
 from mpcore.lease import LeaseRejectedError
 from mpcore.resource import ResourceError
+from mpcore.watch import SseParser
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
@@ -51,13 +52,36 @@ class _DisconnectedResponse(Response):
             return
 
 
+async def _noting_reviews(stream: AsyncIterator[bytes], reviews: Any) -> AsyncIterator[bytes]:
+    """Pass the reply through unchanged; tell ``reviews`` of each call and each verdict before the client sees them."""
+    parser: SseParser | None = SseParser(max_frame_bytes=16 * 1024 * 1024)
+    calls: list[str] = []
+    try:
+        async for chunk in stream:
+            try:
+                for event in parser.feed(chunk) if parser is not None else ():
+                    if '"tool_use"' in event.data:
+                        block = json.loads(event.data).get("content_block") or {}
+                        if block.get("type") == "tool_use" and isinstance(block.get("id"), str):
+                            calls.append(block["id"])
+                            reviews.await_review(block["id"])
+                    if '"safeguard_results"' in event.data:
+                        reviews.note_reviews((json.loads(event.data).get("delta") or {}).get("safeguard_results"))
+            except (ValueError, AttributeError, RecursionError):
+                parser = None  # unreadable: the calls stay unknown and get the independent review
+            yield chunk
+    finally:
+        reviews.settle_reviews(calls)
+
+
 class _LeasedStream(StreamingResponse):
     """Stream response that releases its admission lease when the body ends or the client leaves."""
 
     def __init__(self, stream: AsyncIterator[bytes], barrier: AdmissionBarrier, lease_id: str,
-                 headers: Mapping[str, str] | None = None) -> None:
-        super().__init__(stream, media_type="text/event-stream", headers={**_SSE_HEADERS, **dict(headers or {})})
-        self._source = stream
+                 headers: Mapping[str, str] | None = None, reviews: Any = None) -> None:
+        delivered = stream if reviews is None else _noting_reviews(stream, reviews)
+        super().__init__(delivered, media_type="text/event-stream", headers={**_SSE_HEADERS, **dict(headers or {})})
+        self._sources = (stream,) if delivered is stream else (delivered, stream)
         self._barrier = barrier
         self._lease_id = lease_id
 
@@ -78,10 +102,11 @@ class _LeasedStream(StreamingResponse):
         finally:
             self._barrier.release(self._lease_id, cleanup_pending=True)
             try:
-                close = getattr(self._source, "aclose", None)
-                if close is not None:
-                    with anyio.CancelScope(shield=True):
-                        await close()
+                for source in self._sources:
+                    close = getattr(source, "aclose", None)
+                    if close is not None:
+                        with anyio.CancelScope(shield=True):
+                            await close()
             finally:
                 self._barrier.finish_cleanup(self._lease_id)
 
@@ -243,9 +268,12 @@ def create_gateway_app(
         return _error(422, "invalid_request_error" if is_messages else "invalid_request",
                       "Request parameters do not match the API schema.", anthropic=is_messages)
 
-    def render(outcome: RouteOutcome, dialect: str, client_stream: bool, lease_id: str) -> tuple[Response, bool]:
-        return outcome_response(outcome, dialect, client_stream,
-                                stream_factory=lambda body, headers: _LeasedStream(body, barrier, lease_id, headers))
+    def render(outcome: RouteOutcome, dialect: str, client_stream: bool, lease_id: str,
+               reviews: Any = None) -> tuple[Response, bool]:
+        if reviews is not None and isinstance(outcome.body, Mapping):
+            reviews.note_reviews(outcome.body.get("safeguard_results"))
+        return outcome_response(outcome, dialect, client_stream, stream_factory=lambda body, headers: _LeasedStream(
+            body, barrier, lease_id, headers, reviews))
 
     async def inference(request: Request, dialect: str) -> Response:
         is_anthropic = dialect == "anthropic"
@@ -275,6 +303,8 @@ def create_gateway_app(
             subscription_review = (
                 is_anthropic and _is_pure_claude_server_review(config_loader, model, body, request.headers)
             )
+            reviews = plugins if (is_anthropic and hasattr(plugins, "note_reviews")
+                                  and has_server_review(body, request.headers)) else None
             intercept = getattr(plugins, "intercept", None)
             if callable(intercept) and is_anthropic:
                 if subscription_review:
@@ -320,7 +350,7 @@ def create_gateway_app(
                         if isinstance(handled, StreamingResponse):
                             body_iter = handled.body_iterator
                             handed_off = True
-                            return _LeasedStream(body_iter, barrier, lease.lease_id, handled.headers)
+                            return _LeasedStream(body_iter, barrier, lease.lease_id, handled.headers, reviews)
                         return handled
             routing_model = model
             meta: dict[str, Any] = {}
@@ -354,7 +384,7 @@ def create_gateway_app(
             except ResourceError:
                 return _error(503, "config_unavailable", "Gateway configuration is unavailable.",
                               anthropic=is_anthropic)
-            response, handed_off = render(outcome, dialect, stream, lease.lease_id)
+            response, handed_off = render(outcome, dialect, stream, lease.lease_id, reviews)
             return response
         finally:
             if not handed_off:

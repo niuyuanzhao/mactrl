@@ -176,6 +176,16 @@ def hook_event(body: bytes) -> str:
     return "PreToolUse"
 
 
+def hook_tool_use_id(body: bytes) -> str | None:
+    """The tool call a hook event is about; ``None`` when it names none or cannot be parsed."""
+    try:
+        payload = json.loads(body or b"{}")
+    except (ValueError, RecursionError):
+        return None
+    value = payload.get("tool_use_id") if isinstance(payload, dict) else None
+    return value if isinstance(value, str) and value else None
+
+
 def passthrough_envelope(event: str = "PreToolUse") -> dict[str, Any]:
     """Envelope with no permission decision: Claude Code falls back to its native permission prompt."""
     if event != "PreToolUse":

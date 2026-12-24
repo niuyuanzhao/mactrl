@@ -16,6 +16,7 @@ The bundle is the single object the core calls into:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import copy
 import importlib
 import inspect
@@ -45,6 +46,8 @@ from .state import CoalescingJsonWriter
 _LOGGER = logging.getLogger(__name__)
 _DEFAULT_STREAM_PENDING_BYTES = 1024 * 1024
 AUTOMODE_PROTOCOL_KEY = "mp_automode_protocol"
+_MAX_OWN_REVIEWS = 8192
+_REVIEW_WAIT_S = 15.0  # the hook gives up after 45 s and the independent review may need 24 s of that
 _INTERNAL_METADATA_KEYS = ("main_tier", "offload", "offload_decision", "offload_cited_snippets",
                            AUTOMODE_PROTOCOL_KEY)
 RunRoute = Callable[..., Awaitable[Response]]
@@ -210,6 +213,7 @@ class GatewayPluginBundle:
         route_names: Callable[[], Collection[str]] | None = None,
         decision_client: Any = None,
         automode_route: str = "automode-classifier",
+        codex_review_route: str = "codex-review",
         automode_timeout_s: float = 90.0,
         yolonot_timeout_s: float = 30.0,
         enable_shaping: bool = True,
@@ -244,6 +248,7 @@ class GatewayPluginBundle:
         self.route_names = route_names
         self.decision_client = decision_client
         self.automode_route = automode_route
+        self.codex_review_route = codex_review_route
         self.automode_timeout_s = float(automode_timeout_s)
         self.yolonot_timeout_s = float(yolonot_timeout_s)
         self.tool_name_map: dict[str, str] = dict(tool_name_map or {})
@@ -252,6 +257,8 @@ class GatewayPluginBundle:
         self.request_classes: dict[str, int] = {}
         self.shaping_counts: dict[str, int] = {}
         self._run_route: RunRoute | None = None
+        self._own_reviews: dict[str, bool] = {}
+        self._awaiting_review: dict[str, asyncio.Event] = {}
         self._feature_error: str | None = None
         self._codex_feature_error: str | None = None
         self._codex_last_error: str | None = None
@@ -411,6 +418,66 @@ class GatewayPluginBundle:
             if fast is not None:
                 self.counters.note("block", "valid", str(policy.get("model") or ""))
                 return JSONResponse(fast)
+        return await self._classifier_route(self.automode_route, payload, headers, protocol, timeout)
+
+    async def run_codex_review(self, payload: Mapping[str, Any], headers: Mapping[str, str],
+                               protocol: str) -> Response | None:
+        """Codex's own verdict on work of the Codex channel; ``None`` when its reviewer is absent or cannot answer."""
+        if self.route_names is None or self.codex_review_route not in self.route_names():
+            return None
+        try:
+            response = await self._classifier_route(self.codex_review_route, payload, headers, protocol,
+                                                    self.automode_timeout_s / 2)
+        except Exception as exc:  # noqa: BLE001 - a broken reviewer must not leave the action unreviewed
+            _LOGGER.warning("codex review failed: %s", type(exc).__name__)
+            response = None
+        answered = response is not None and response.status_code == 200
+        self.counters.note_provider_review("codex_review:codex" if answered else "codex_review:fallback")
+        return response if answered else None
+
+    def note_reviews(self, results: Any, *, own: bool = True) -> None:
+        """Remember which tool calls the vendor of their model reviewed itself (``own``) and which it did not.
+
+        A call once marked as not reviewed by its vendor stays so when the same results pass by again on delivery.
+        """
+        for item in results if isinstance(results, list) else ():
+            status = item.get("status") if isinstance(item, Mapping) else None
+            verdicts = status.get("tool_uses") if isinstance(status, Mapping) else None
+            for tool_id, verdict in verdicts.items() if isinstance(verdicts, Mapping) else ():
+                if not own:
+                    self._own_reviews[tool_id] = False
+                elif isinstance(verdict, Mapping) and verdict.get("type") == "evaluated":
+                    self._own_reviews.setdefault(tool_id, True)
+                    self.settle_reviews((tool_id,))
+        while len(self._own_reviews) > _MAX_OWN_REVIEWS:
+            del self._own_reviews[next(iter(self._own_reviews))]
+
+    def await_review(self, tool_id: str) -> None:
+        """A reply proposed this call; its review follows at the end of that reply."""
+        self._awaiting_review.setdefault(tool_id, asyncio.Event())
+
+    def settle_reviews(self, tool_ids: Collection[str]) -> None:
+        """The reviews of these calls are known, or will not come any more."""
+        for tool_id in tool_ids:
+            event = self._awaiting_review.pop(tool_id, None)
+            if event is not None:
+                event.set()
+
+    async def has_own_review(self, tool_use_id: Any, wait_s: float = _REVIEW_WAIT_S) -> bool:
+        """True only for a call its own vendor reviewed; anything unknown needs the independent review.
+
+        Clients ask as soon as the call appears, before the reply that carries its review has ended: wait for that end.
+        """
+        if not isinstance(tool_use_id, str):
+            return False
+        event = self._awaiting_review.get(tool_use_id)
+        if event is not None:
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(event.wait(), wait_s)
+        return self._own_reviews.get(tool_use_id, False)
+
+    async def _classifier_route(self, route: str, payload: Mapping[str, Any], headers: Mapping[str, str],
+                                protocol: str, timeout: float) -> Response:
         if self._run_route is None:
             self.counters.note(protocol, "unavailable")
             return _classifier_error("Auto mode classifier route is not wired")
@@ -430,7 +497,7 @@ class GatewayPluginBundle:
             pass
         try:
             return await asyncio.wait_for(
-                self._run_route(self.automode_route, tagged, headers, "anthropic", **extra_kwargs),
+                self._run_route(route, tagged, headers, "anthropic", **extra_kwargs),
                 timeout)
         except asyncio.TimeoutError:
             self.counters.note(protocol, "timeout")
@@ -445,11 +512,21 @@ class GatewayPluginBundle:
         candidate_channel: str | None = None,
         reason_tag: str = "synthesized_for",
     ) -> list[dict[str, Any]]:
-        """Synthesize ``safeguard_results`` via the gateway classifier when upstream review is absent."""
+        """Synthesize ``safeguard_results`` when upstream review is absent: Codex reviews its own, the classifier the rest."""
+        own = candidate_channel == "codex"
+
+        async def review(payload: Mapping[str, Any], review_headers: Mapping[str, str], protocol: str) -> Response:
+            nonlocal own
+            verdict = await self.run_codex_review(payload, review_headers, protocol) if own else None
+            if verdict is not None:
+                return verdict
+            own = False
+            return await self.run_classifier(payload, review_headers, protocol)
+
         results, stats = await self._safeguard_mod.synthesize_tool_safeguards(
-            request_payload, response_message, headers,
-            run_classifier=self.run_classifier, model=self.automode_route,
+            request_payload, response_message, headers, run_classifier=review, model=self.automode_route,
         )
+        self.note_reviews(results, own=own)
         self.counters.note_provider_review(f"{reason_tag}:{candidate_channel or 'unknown'}")
         for key, count in stats.items():
             for _ in range(int(count)):

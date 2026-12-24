@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pytest
 from fastapi.responses import JSONResponse
 
 from mpgateway.admission import AdmissionBarrier
@@ -422,3 +423,288 @@ def test_evaluate_safeguards_endpoint_handles_tool_uses_agent_work_and_invalid(t
         "type": "dangerous_tool_use",
         "status": {"type": "available", "outcome": "flagged", "explanation": "Exfiltration attempt"},
     }]
+
+
+def _codex_run(tmp_path: Path, classify: Any, *, routes: tuple[str, ...], upstream: str = "codex/gpt-6-luna"):
+    yaml = f"routes:\n  mixed:\n    - upstream: {upstream}\n      provider: openai\n"
+    transport = FakeTransport((200, _chat_tool_sse("toolu_c", "Bash", {"command": "pytest"})))
+    runner, _, bundle = _make_runner_and_plugins(tmp_path, transport, yaml, classifier_fn=classify)
+    bundle.route_names = lambda: routes
+    outcome = _run(runner.run(InboundRequest(
+        path="/v1/messages", payload=_sg_payload("mixed", stream=True),
+        headers={"anthropic-beta": "dangerous-tool-use-2026-10-15"},
+        body_bytes=300, client_model="mixed", routing_model="mixed", stream=True,
+    )))
+
+    async def drain(stream):
+        return b"".join([f async for f in stream])
+
+    events = _parse_sse(_run(drain(outcome.stream)))
+    results = [d for ev, d in events if ev == "message_delta"][-1]["delta"]["safeguard_results"]
+    return results[0]["status"], bundle.routes_views()["automode"]["server_review_counts"]
+
+
+class _Decision:
+    """A decision model that would approve anything; Codex-channel work must not reach it first."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def native_block(self, payload, policy):
+        self.calls += 1
+        return json.loads(_classifier_reply("<block>no</block>").body)
+
+
+def test_codex_channel_work_is_reviewed_by_codex_first(tmp_path: Path) -> None:
+    asked: list[str] = []
+
+    async def classify(route, payload, headers, dialect, **kw):
+        asked.append(route)
+        assert payload["metadata"]["mp_automode_protocol"] == "block"
+        return _classifier_reply("<block>yes</block><reason>Codex says no</reason>")
+
+    status, counts = _codex_run(tmp_path, classify, routes=("mixed", "codex-review", "automode-classifier"))
+    assert asked == ["codex-review"]
+    assert status["tool_uses"]["toolu_c"] == {"type": "evaluated", "outcome": "flagged", "explanation": "Codex says no"}
+    assert counts["codex_review:codex"] == 1 and "codex_review:fallback" not in counts
+
+
+@pytest.mark.parametrize("broken", ["status", "raises"])
+def test_codex_review_falls_back_to_the_usual_classifier(tmp_path: Path, broken: str) -> None:
+    asked: list[str] = []
+
+    async def classify(route, payload, headers, dialect, **kw):
+        asked.append(route)
+        if route == "codex-review":
+            if broken == "raises":
+                raise RuntimeError("no quota")
+            return JSONResponse({"type": "error", "error": {"message": "no quota"}}, status_code=503)
+        return _classifier_reply("<block>no</block>")
+
+    status, counts = _codex_run(tmp_path, classify, routes=("mixed", "codex-review", "automode-classifier"))
+    assert asked == ["codex-review", "automode-classifier"]
+    assert status["tool_uses"]["toolu_c"] == {"type": "evaluated", "outcome": "not_flagged"}
+    assert counts["codex_review:fallback"] == 1 and "codex_review:codex" not in counts
+
+
+def test_only_codex_work_goes_to_the_codex_reviewer(tmp_path: Path) -> None:
+    asked: list[str] = []
+
+    async def classify(route, payload, headers, dialect, **kw):
+        asked.append(route)
+        return _classifier_reply("<block>no</block>")
+
+    everything = ("mixed", "codex-review", "automode-classifier")
+    _codex_run(tmp_path, classify, routes=everything, upstream="openai-api/gpt-6-luna")
+    _codex_run(tmp_path, classify, routes=("mixed", "automode-classifier"))  # no such route configured
+    assert asked == ["automode-classifier", "automode-classifier"]
+
+
+def test_codex_review_skips_the_decision_model(tmp_path: Path) -> None:
+    async def classify(route, payload, headers, dialect, **kw):
+        return _classifier_reply("<block>yes</block><reason>no</reason>")
+
+    bundle = GatewayPluginBundle(enable_shaping=False, route_names=lambda: ("codex-review",), decision_client=_Decision())
+    bundle.bind_route_runner(classify)
+    message = {"content": [{"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {"command": "pytest"}}]}
+    for channel, calls, outcome in (("codex", 0, "flagged"), ("aistudio", 1, "not_flagged")):
+        results = _run(bundle.synthesize_safeguard_results(
+            request_payload=_sg_payload(), response_message=message, headers={}, candidate_channel=channel))
+        assert results[0]["status"]["tool_uses"]["toolu_1"]["outcome"] == outcome
+        assert bundle.decision_client.calls == calls
+
+
+_ASK = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask"}}
+_PASS = {"hookSpecificOutput": {"hookEventName": "PreToolUse"}}
+
+
+@pytest.mark.parametrize(("upstream", "stream", "codex_ok", "expected"), [
+    ("claude/sonnet-4", True, True, _PASS),
+    ("claude/sonnet-4", False, True, _PASS),
+    ("codex/gpt-6-luna", True, True, _PASS),
+    ("codex/gpt-6-luna", True, False, _ASK),
+    ("aistudio/gemini-4-neon", True, True, _ASK),
+    ("vertex-api/gemini-4-neon", True, True, _ASK),
+    ("opencode/qwen3.8-flash", True, True, _ASK),
+])
+def test_hook_leaves_vendor_reviewed_calls_alone_and_reviews_the_rest(
+    tmp_path: Path, upstream: str, stream: bool, codex_ok: bool, expected: dict[str, Any],
+) -> None:
+    """The reply passes through the real app, then Claude Code's hook asks about the call it proposed."""
+    script = tmp_path / "yolonot"
+    script.write_text(f"#!/bin/sh\ncat >/dev/null\necho '{json.dumps(_ASK)}'\n")
+    script.chmod(0o700)
+    native = upstream.startswith("claude/")
+    verdict = [{"type": "dangerous_tool_use", "status": {"type": "available", "tool_uses": {
+        "toolu_h": {"type": "evaluated", "outcome": "not_flagged"}}}}]
+    reply = (_tool_sse("toolu_h", "Bash", {"command": "ls"}, safeguard_results=verdict) if native
+             else _chat_tool_sse("toolu_h", "Bash", {"command": "ls"}))
+    if native and not stream:
+        reply = json.dumps({
+            "id": "msg_h", "type": "message", "role": "assistant", "model": "claude/sonnet-4",
+            "content": [{"type": "tool_use", "id": "toolu_h", "name": "Bash", "input": {"command": "ls"}}],
+            "stop_reason": "tool_use", "stop_sequence": None, "usage": {"input_tokens": 1, "output_tokens": 1},
+            "safeguard_results": verdict}).encode()
+    transport = FakeTransport((200, reply))
+    if native and not stream:
+        async def plain_json(req, timeout):
+            return UpstreamResponse(200, {"content-type": "application/json"}, body=reply)
+
+        transport.send_stream = plain_json
+
+    async def classify(route, payload, headers, dialect, **kw):
+        if route == "codex-review" and not codex_ok:
+            return JSONResponse({"type": "error", "error": {"message": "no quota"}}, status_code=503)
+        return _classifier_reply("<block>no</block>")
+
+    provider = "anthropic" if native else "openai"
+    runner, loader, bundle = _make_runner_and_plugins(
+        tmp_path, transport, f"routes:\n  mixed:\n    - upstream: {upstream}\n      provider: {provider}\n",
+        classifier_fn=classify)
+    bundle.route_names = lambda: ("mixed", "codex-review")
+    router = build_automode_router(bundle, run_route=classify, data_dir=tmp_path / "data", yolonot_binary=str(script),
+                                   callback_base_url="http://127.0.0.1:9223", seed_config=False)
+    app = create_gateway_app(loader, runner=runner, barrier=AdmissionBarrier(), telemetry=BoundedTelemetrySink(),
+                             plugins=bundle, routers=(router,))
+
+    def hook(tool_id: str, event: str = "PreToolUse") -> dict[str, Any]:
+        return {"hook_event_name": event, "tool_name": "Bash", "tool_input": {"command": "ls"}, "tool_use_id": tool_id}
+
+    async def exercise():
+        async with client(app) as c:
+            answer = await c.post("/v1/messages", json=_sg_payload("mixed", stream=stream),
+                                  headers={"anthropic-beta": "dangerous-tool-use-2026-10-15"})
+            return answer, [(await c.post("/api/auto-mode-bridge", json=body)).json() for body in (
+                hook("toolu_h"), hook("toolu_h", "PostToolUse"), hook("toolu_never_seen"), {"tool_name": "Bash"})]
+
+    answer, (called, after, unknown, unnamed) = _run(exercise())
+    assert answer.status_code == 200 and "toolu_h" in answer.text and "safeguard_results" in answer.text
+    assert called == expected
+    assert after == ({} if expected is _PASS else _ASK)
+    assert unknown == unnamed == _ASK, "a call without a known vendor review gets the independent one"
+
+
+@pytest.mark.parametrize("channel", ["antigravity", "gemini-web", "opencode", "openai-api", "harness_intercept", None])
+def test_channels_without_a_vendor_review_are_never_marked_as_reviewed(channel: str | None) -> None:
+    async def classify(route, payload, headers, dialect, **kw):
+        return _classifier_reply("<block>no</block>")
+
+    bundle = GatewayPluginBundle(enable_shaping=False, route_names=lambda: ("codex-review",))
+    bundle.bind_route_runner(classify)
+    message = {"content": [{"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {"command": "ls"}}]}
+    results = _run(bundle.synthesize_safeguard_results(
+        request_payload=_sg_payload(), response_message=message, headers={}, candidate_channel=channel))
+    bundle.note_reviews(results)  # the same verdict passes by again when the reply is delivered
+    assert results[0]["status"]["tool_uses"]["toolu_1"]["type"] == "evaluated"
+    assert not _run(bundle.has_own_review("toolu_1"))
+
+
+def test_own_reviews_need_a_verdict_and_stay_bounded(monkeypatch) -> None:
+    def results(tool_id: str, kind: str = "evaluated") -> list[dict[str, Any]]:
+        return [{"type": "dangerous_tool_use", "status": {"type": "available", "tool_uses": {tool_id: {"type": kind}}}}]
+
+    bundle = GatewayPluginBundle(enable_shaping=False)
+    bundle.note_reviews(results("missing", "unavailable"))
+    bundle.note_reviews(results("other"), own=False)
+    bundle.note_reviews(results("other"))
+    for broken in (None, {}, [None], [{"status": None}], [{"status": {"tool_uses": []}}]):
+        bundle.note_reviews(broken)
+    assert not any(_run(bundle.has_own_review(tool_id)) for tool_id in ("missing", "other", "unknown", None))
+    monkeypatch.setattr("mpgateway.plugins._MAX_OWN_REVIEWS", 2)
+    for tool_id in ("a", "b", "c"):
+        bundle.note_reviews(results(tool_id))
+    assert [_run(bundle.has_own_review(tool_id)) for tool_id in ("a", "b", "c")] == [False, True, True]
+
+
+def test_unreadable_stream_is_delivered_and_leaves_calls_unknown() -> None:
+    from mpgateway.app import _noting_reviews
+
+    chunks = [b'data: {"safeguard_results" broken\n\n', _tool_sse("toolu_z", "Bash", {}, safeguard_results=[{"a": 1}])]
+    bundle = GatewayPluginBundle(enable_shaping=False)
+
+    async def source():
+        for chunk in chunks:
+            yield chunk
+
+    async def drain():
+        return [chunk async for chunk in _noting_reviews(source(), bundle)], await bundle.has_own_review("toolu_z")
+
+    assert _run(drain()) == (chunks, False)
+
+
+@pytest.mark.parametrize(("upstream", "expected"), [
+    ("claude/sonnet-4", _PASS), ("codex/gpt-6-luna", _PASS), ("aistudio/gemini-4-neon", _ASK), ("opencode/glm", _ASK),
+])
+def test_hook_asked_before_the_reply_ends_waits_for_its_review(
+    tmp_path: Path, upstream: str, expected: dict[str, Any],
+) -> None:
+    """Claude Code asks the hook as soon as the call appears; the verdict only comes with the end of the reply."""
+    native = upstream.startswith("claude/")
+    script = tmp_path / "yolonot"
+    script.write_text(f"#!/bin/sh\ncat >/dev/null\necho '{json.dumps(_ASK)}'\n")
+    script.chmod(0o700)
+    verdict = [{"type": "dangerous_tool_use", "status": {"type": "available", "tool_uses": {
+        "toolu_r": {"type": "evaluated", "outcome": "not_flagged"}}}}]
+    order: list[str] = []
+
+    async def exercise():
+        proposed, asked = asyncio.Event(), asyncio.Event()
+
+        async def upstream_reply():
+            if not native:
+                yield _chat_tool_sse("toolu_r", "Bash", {"command": "ls"})
+                return
+            head, tail = _tool_sse("toolu_r", "Bash", {"command": "ls"}, safeguard_results=verdict).split(
+                b"event: message_delta", 1)
+            yield head
+            proposed.set()
+            await asked.wait()
+            order.append("verdict")
+            yield b"event: message_delta" + tail
+
+        async def classify(route, payload, headers, dialect, **kw):
+            proposed.set()
+            await asked.wait()
+            order.append("verdict")
+            return _classifier_reply("<block>no</block>")
+
+        provider = "anthropic" if native else "openai"
+        runner, loader, bundle = _make_runner_and_plugins(
+            tmp_path, FakeTransport(upstream_reply()),
+            f"routes:\n  mixed:\n    - upstream: {upstream}\n      provider: {provider}\n", classifier_fn=classify)
+        bundle.route_names = lambda: ("mixed", "codex-review")
+        router = build_automode_router(bundle, run_route=classify, data_dir=tmp_path / "data", seed_config=False,
+                                       yolonot_binary=str(script), callback_base_url="http://127.0.0.1:9223")
+        app = create_gateway_app(loader, runner=runner, barrier=AdmissionBarrier(), telemetry=BoundedTelemetrySink(),
+                                 plugins=bundle, routers=(router,))
+
+        async def ask(c):
+            reply = await c.post("/api/auto-mode-bridge", json={
+                "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "ls"},
+                "tool_use_id": "toolu_r"})
+            order.append("hook answered")
+            return reply.json()
+
+        async with client(app) as c, asyncio.timeout(10):
+            answer = asyncio.create_task(c.post("/v1/messages", json=_sg_payload("mixed", stream=True),
+                                                headers={"anthropic-beta": "dangerous-tool-use-2026-10-15"}))
+            await proposed.wait()
+            hook = asyncio.create_task(ask(c))
+            await asyncio.sleep(0.05)
+            asked.set()
+            return (await answer).text, await hook, bundle._awaiting_review
+
+    text, hook, left = _run(exercise())
+    assert "toolu_r" in text and hook == expected
+    assert order == ["verdict", "hook answered"]
+    assert left == {}, "nothing keeps waiting after the reply"
+
+
+def test_hook_stops_waiting_when_the_reply_never_ends() -> None:
+    bundle = GatewayPluginBundle(enable_shaping=False)
+
+    async def ask():
+        bundle.await_review("toolu_s")
+        return await bundle.has_own_review("toolu_s", wait_s=0.01)
+
+    assert _run(ask()) is False

@@ -176,7 +176,12 @@ def test_forced_search_choice_uses_native_cpa_messages(tmp_path):
 
 
 def test_mid_system_demotion_is_candidate_local_when_failing_over(tmp_path):
-    body = {"messages": [message("user", "start"), CALLS,
+    signed_calls = message("assistant", [
+        {"type": "tool_use", "id": f"toolu_{i}", "name": "Read", "input": {},
+         "extra_content": {"google": {"thought_signature": f"SigFixture_{i}"}}}
+        for i in range(2)
+    ])
+    body = {"messages": [message("user", "start"), signed_calls,
                          message("system", "private reminder body"), CONTROL, message("user", RESULTS)]}
     failing = (503, error_body("api_error", "unavailable"))
     response, calls, view = route_fixture(tmp_path, [AGY, CODEX], body, failing, (200, chat_sse()), max_attempts=2)

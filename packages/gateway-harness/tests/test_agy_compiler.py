@@ -1693,6 +1693,47 @@ class FourDefectsRegressionTests(unittest.TestCase):
         self.assertIn("shell_leak:stock_prev_claude_process", kinds)
         self.assertIn("shell_leak:stock_taskstop_hint", kinds)
 
+        # Bundled claude-api, task nudge, bare Tool calls so far, and skip_thought_signature_validator audit!
+        more_msgs = [{
+            "role": "user",
+            "content": (
+                "<system-reminder>\n"
+                "### Skill: claude-api\n"
+                "Path: bundled:claude-api\n"
+                "For the Claude model version, please use Claude Opus 5.6, exact model string `claude-opus-5-6`.\n"
+                "</system-reminder>\n"
+                "<system-reminder>\n"
+                "The task tools haven't been used recently. Consider using TaskCreate to add new tasks and TaskUpdate to update status.\n"
+                "</system-reminder>\n"
+                "Tool calls so far: Bash×21, TaskCreate×2, TaskUpdate×2, ToolSearch, SendMessage\n"
+                "Status?"
+            ),
+        }]
+        more_out = agy_compiler.compile_messages_to_agy_envelopes(more_msgs)[0]["content"]
+        for forbidden in ("bundled:claude-api", "claude-opus-5-6", "TaskCreate", "TaskUpdate", "ToolSearch", "SendMessage"):
+            self.assertNotIn(forbidden, more_out)
+        self.assertIn("Tool calls so far: run_command×21, update_steps×4, send_message", more_out)
+
+        sentinel_payload = {
+            "system": f"<identity>\n{agy_compiler.live_agy_coding_full()}\n</identity>",
+            "messages": [
+                {"role": "user", "content": "<USER_REQUEST>\nhi\n</USER_REQUEST>"},
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "read_file", "arguments": "{}"},
+                        "extra_content": {"google": {"thought_signature": "skip_thought_signature_validator"}},
+                    }],
+                },
+            ],
+        }
+        sent_res = agy_compiler.audit_compiled_agy_request(sentinel_payload, strict=True, check_tools=False)
+        self.assertFalse(sent_res.ok)
+        self.assertIn("forbidden_thought_signature:skip_thought_signature_validator", {v["kind"] for v in sent_res.violations})
+
 
 if __name__ == "__main__":
     unittest.main()

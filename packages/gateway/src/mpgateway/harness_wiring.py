@@ -318,6 +318,7 @@ class HarnessWiring:
             "web-search": 0,
             "automode-classifier": 0,
             "offload-classifier": 0,
+            "auxiliary-fast": 0,
         }
 
     def _read_agy_doc(self) -> Mapping[str, Any] | None:
@@ -483,6 +484,8 @@ class HarnessWiring:
                 internal_classifier=internal_classifier,
                 is_search_dialog=is_search_dialog,
             )
+            if role == "auxiliary-fast" and sanitized.get("tool_choice") is not None:
+                role = None
             if role is not None:
                 try:
                     working, _ = adapt_specialized_route(
@@ -538,7 +541,7 @@ class HarnessWiring:
                         self._record_error(f"prepare({cand_id}):{type(exc).__name__}")
 
         bare_id_added = False
-        if specialized_role == "offload-classifier":
+        if specialized_role in ("offload-classifier", "auxiliary-fast"):
             rewritten, identity_changed = working, False
         elif binding is not None:
             rewritten, identity_changed = working, wrappers_changed
@@ -622,6 +625,8 @@ class HarnessWiring:
                 internal_classifier=internal_classifier,
                 is_search_dialog=is_search_dialog,
             )
+            if role == "auxiliary-fast" and sanitized.get("tool_choice") is not None:
+                role = None
             if role is not None:
                 try:
                     working, _ = adapt_specialized_route(

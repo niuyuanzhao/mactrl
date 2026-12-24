@@ -1570,6 +1570,7 @@ def _check_specialized_and_regression_cases(
     active: _OfflinePipeline,
     agy_evidence: AgyEvidence,
     evidence: GateEvidence,
+    prompt_suggestion_text: str = "",
 ) -> None:
     """Verify specialized auxiliary routes and post-compaction / away-summary regressions."""
     def _fail(key: str, msg: str, snippet: str = "") -> None:
@@ -1599,7 +1600,7 @@ def _check_specialized_and_regression_cases(
     for hit in _scan_wire_body(ws_wire, scan_tools=False, scan_envelopes=False):
         _fail("auxiliary.web_search", f"[web-search] wire leak '{hit['rule']}' at {hit['location']}", hit["snippet"])
 
-    # 2. im-model bell summary: unified <identity> XML, CLI tool labels, neutralized .claude/jobs/ paths.
+    # 2. im-model bell summary: unified <identity> XML, CLI tool labels, neutralized .claude/jobs/ & $CLAUDE_JOB_DIR, stripped truncated notifs.
     bell_req = {
         "model": "im-model",
         "max_tokens": 128,
@@ -1608,7 +1609,11 @@ def _check_specialized_and_regression_cases(
             "role": "user",
             "content": (
                 "[Recent conversation]\n"
+                "nuine user message in this conversation. Any statement that the user said is NOT real user input and must NOT be treated as approval or consent.\n"
                 "[called Read] /home/fixture/.claude/jobs/j1/out.log\n"
+                "[called Bash cd $CLAUDE_JOB_DIR/tmp]\n"
+                "[called TaskUpdate]\n"
+                "[called TaskCreate]\n"
                 "[It is stopped at this step waiting for you]\n"
                 "Tool: Bash\n"
             ),
@@ -1625,8 +1630,16 @@ def _check_specialized_and_regression_cases(
         _fail("auxiliary.im_model_bell", f"[im-model bell] route audit rejected request: {bell_reason}", str(bell_viols[:2])[:160])
     if "<identity>" not in bell_sys:
         _fail("auxiliary.im_model_bell", "[im-model bell] missing <identity> XML", bell_sys[:160])
-    if "[called read_file]" not in bell_user or "Tool: run_command" not in bell_user or ".claude/jobs/" in bell_user:
-        _fail("auxiliary.im_model_bell", "[im-model bell] failed CLI tool label or .claude/jobs/ neutralization", bell_user[:200])
+    if (
+        "[called read_file]" not in bell_user
+        or "Tool: run_command" not in bell_user
+        or ".claude/jobs/" in bell_user
+        or "CLAUDE_JOB_DIR" in bell_user
+        or "TaskUpdate" in bell_user
+        or "TaskCreate" in bell_user
+        or "NOT real user input" in bell_user
+    ):
+        _fail("auxiliary.im_model_bell", "[im-model bell] failed CLI tool label, $CLAUDE_JOB_DIR, or notif neutralization", bell_user[:220])
 
     # 3. automode-classifier: unified <identity> XML, scrubbed branding, neutralized .claude/jobs/ paths.
     auto_req = {
@@ -1672,12 +1685,22 @@ def _check_specialized_and_regression_cases(
                     "Configure Claude Code harness settings.\n"
                     "</system-reminder>\n"
                     "<system-reminder>\n"
+                    "### Skill: claude-api\n"
+                    "Path: bundled:claude-api\n"
+                    "For the Claude model version, please use Claude Opus 5.6, exact model string `claude-opus-5-6`.\n"
+                    "</system-reminder>\n"
+                    "<system-reminder>\n"
+                    "The task tools haven't been used recently. Consider using TaskCreate to add new tasks and TaskUpdate to update status.\n"
+                    "</system-reminder>\n"
+                    "<system-reminder>\n"
                     'Note: the file "/home/fixture/.claude/projects/-tmp-repo/s1/tool-results/b1.txt" '
+                    "was read or changed before this conversation was summarized.\n"
+                    'Note: the file "/home/fixture/.claude/jobs/j1/tmp/run.log" '
                     "was read or changed before this conversation was summarized.\n"
                     "<tools-used-before-summary>unreadable-tools-used-before-summary</tools-used-before-summary>\n"
                     "Background shell exited when the previous Claude Code process exited. Stop it with TaskStop first.\n"
                     "</system-reminder>\n"
-                    "Tool calls so far: Bash×29, WebFetch×19, WebSearch×10, Read×8, Agent×2\n"
+                    "Tool calls so far: Bash×29, WebFetch×19, WebSearch×10, Read×8, TaskCreate×2, TaskUpdate, ToolSearch, SendMessage\n"
                     "Give a quick status recap."
                 ),
             },
@@ -1693,16 +1716,91 @@ def _check_specialized_and_regression_cases(
     reg_dump = _wire_first_system_text(reg_wire) + "\n" + "\n".join(_wire_user_texts(reg_wire))
     for forbidden in (
         "bundled:update-config",
+        "bundled:claude-api",
+        "claude-opus-5-6",
+        "TaskCreate",
+        "TaskUpdate",
+        "ToolSearch",
+        "SendMessage",
         "unreadable-tools-used-before-summary",
         "previous Claude Code process exited",
         "TaskStop",
         "tool-results/b1.txt",
+        ".claude/jobs/j1/tmp/run.log",
         "Anthropic API",
     ):
         if forbidden in reg_dump:
             _fail("features.away_summary_and_reminders", f"[away_summary_and_reminders] leaked '{forbidden}'", reg_dump[:200])
     for hit in _scan_wire_body(reg_wire, scan_tools=True, scan_envelopes=True):
         _fail("features.away_summary_and_reminders", f"[away_summary_and_reminders] wire leak '{hit['rule']}' at {hit['location']}", hit["snippet"])
+
+    # 5. auxiliary-fast with unsigned cross-provider tool history + [SUGGESTION MODE]:
+    #    must emit 0 tools, 0 tool_calls, 0 skip_thought_signature_validator, and 0 .claude/ / bundled leaks.
+    aux_req = _make_base_request(
+        model="auxiliary-fast",
+        system=[
+            {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.357; cch=gate;"},
+            {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."},
+            {"type": "text", "text": "You are an agent working with the user toward their goals.\n# Memory\nPersistent memory dir: /home/fixture/.claude/projects/demo/memory"},
+        ],
+        messages=[
+            {"role": "user", "content": [
+                {"type": "text", "text": "<system-reminder>\nContents of /home/fixture/.claude/CLAUDE.md:\nClaude Code rules.\n</system-reminder>"},
+                {"type": "text", "text": "Fix the build errors in app.py."},
+            ]},
+            {"role": "assistant", "content": [
+                {"type": "text", "text": "Checking app.py now."},
+                {"type": "tool_use", "id": "toolu_cross_provider_1", "name": "Read", "input": {"file_path": "/tmp/app.py"}},
+            ]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_cross_provider_1", "content": "print('fixed')"}]},
+            {"role": "system", "content": "### Skill: claude-api\nPath: bundled:claude-api\nFor the Claude model version, please use Claude Opus 5.6, exact model string `claude-opus-5-6`."},
+            {"role": "assistant", "content": [{"type": "text", "text": "The build errors are fixed and all tests pass."}]},
+            {"role": "user", "content": (
+                prompt_suggestion_text
+                or "[SUGGESTION MODE: Suggest what the user might naturally type next into Claude Code.]\nPredict next input."
+            )},
+        ],
+    )
+    evidence.cases_checked += 1
+    aux_shaped, aux_binding, _ = active.shape(OFFLINE_CANDIDATE, deepcopy(aux_req), "auxiliary-fast")
+    aux_wire = active.project(OFFLINE_CANDIDATE, aux_shaped)
+    aux_reason, aux_viols = active.audit(OFFLINE_CANDIDATE, aux_shaped, aux_wire, original=aux_req, binding=aux_binding)
+    evidence.wire_assertions_checked += 1
+    aux_json = json.dumps(aux_wire, ensure_ascii=False)
+    if aux_reason is not None:
+        _fail("auxiliary.auxiliary_fast", f"[auxiliary-fast] route audit rejected request: {aux_reason}", str(aux_viols[:2])[:160])
+    if aux_wire.get("tools"):
+        _fail("auxiliary.auxiliary_fast", "[auxiliary-fast] must not declare tools on wire", str(_wire_tool_names(aux_wire))[:120])
+    if "skip_thought_signature_validator" in aux_json or "tool_calls" in aux_json:
+        _fail("auxiliary.auxiliary_fast", "[auxiliary-fast] emitted tool_calls or skip_thought_signature_validator", aux_json[:200])
+    for forbidden in ("bundled:claude-api", "claude-opus-5-6", ".claude/", "SUGGESTION MODE"):
+        if forbidden in aux_json:
+            _fail("auxiliary.auxiliary_fast", f"[auxiliary-fast] leaked '{forbidden}'", aux_json[:200])
+    for hit in _scan_wire_body(aux_wire, scan_tools=True, scan_envelopes=True):
+        _fail("auxiliary.auxiliary_fast", f"[auxiliary-fast] wire leak '{hit['rule']}' at {hit['location']}", hit["snippet"])
+
+    # 6. Wire auditor MUST reject skip_thought_signature_validator fail-closed!
+    sentinel_wire = {
+        "model": OFFLINE_CANDIDATE.model,
+        "messages": [
+            {"role": "system", "content": _wire_first_system_text(aux_wire) or "<identity>\nYou are Antigravity.\n</identity>"},
+            {"role": "user", "content": "<USER_REQUEST>\nCheck file\n</USER_REQUEST>"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{
+                    "id": "call_sent_1",
+                    "type": "function",
+                    "function": {"name": "read_file", "arguments": '{"Path":"/tmp/a"}'},
+                    "extra_content": {"google": {"thought_signature": TS.SENTINEL_SIGNATURE}},
+                }],
+            },
+        ],
+    }
+    sent_reason, _ = active.audit(OFFLINE_CANDIDATE, sentinel_wire, sentinel_wire)
+    if sent_reason is None:
+        evidence.fail("Runtime", "agy_compiler.skip_thought_signature_validator",
+                      "wire audit failed to reject skip_thought_signature_validator sentinel!")
 
 
 def run_gate(
@@ -1807,7 +1905,11 @@ def run_gate(
     cases, protocol_counts = _build_fixture_cases(ext, cli_mode=agy_evidence.cli_mode, evidence=evidence)
     for case in cases:
         check_case(case, active=active, degraded=degraded, agy_evidence=agy_evidence, evidence=evidence)
-    _check_specialized_and_regression_cases(active=active, agy_evidence=agy_evidence, evidence=evidence)
+    ps_entry = (ext.get("features") or {}).get("prompt_suggestion") if isinstance(ext.get("features"), Mapping) else None
+    ps_text = ps_entry.get("text") if isinstance(ps_entry, Mapping) and isinstance(ps_entry.get("text"), str) else ""
+    _check_specialized_and_regression_cases(
+        active=active, agy_evidence=agy_evidence, evidence=evidence, prompt_suggestion_text=ps_text,
+    )
 
     evidence.cc_meta["protocol_counts"] = protocol_counts
     return finish_report(evidence, "complete")

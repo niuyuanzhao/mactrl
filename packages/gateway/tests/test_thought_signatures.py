@@ -241,15 +241,26 @@ def test_chat_executor_round_trip_from_stream_or_json(tmp_path, json_reply, mode
         {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_café", "content": "done"}]},
     ]}
     outgoing = executor.prepare(target, history)
-    assistant, result = outgoing.body["messages"]
-    call = assistant["tool_calls"][0]
-    assert call["id"] == result["tool_call_id"] == "call_café"
-    assert call["extra_content"]["google"]["thought_signature"] == ("SigOpaque" if capture else TS.SENTINEL_SIGNATURE)
+    if capture:
+        assistant, result = outgoing.body["messages"]
+        call = assistant["tool_calls"][0]
+        assert call["id"] == result["tool_call_id"] == "call_café"
+        assert call["extra_content"]["google"]["thought_signature"] == "SigOpaque"
+    else:
+        # Unsigned cross-provider tool history MUST fold to neutral text with zero sentinel signatures.
+        assert "skip_thought_signature_validator" not in json.dumps(outgoing.body)
+        assert not any(m.get("tool_calls") or m.get("role") == "tool" for m in outgoing.body["messages"])
+        assert executor.thought_signatures.status()["folded"] >= 1
     assert "toolu_café" in json.dumps(history, ensure_ascii=False)
     history["messages"][0]["content"][0]["id"] = observed["id"]
     history["messages"][1]["content"][0]["tool_use_id"] = observed["id"]
-    hashed_call = executor.prepare(target, history).body["messages"][0]["tool_calls"][0]
-    assert hashed_call["extra_content"]["google"]["thought_signature"] == ("SigOpaque" if capture else TS.SENTINEL_SIGNATURE)
+    hashed_out = executor.prepare(target, history).body
+    if capture:
+        hashed_call = hashed_out["messages"][0]["tool_calls"][0]
+        assert hashed_call["extra_content"]["google"]["thought_signature"] == "SigOpaque"
+    else:
+        assert "skip_thought_signature_validator" not in json.dumps(hashed_out)
+        assert not any(m.get("tool_calls") or m.get("role") == "tool" for m in hashed_out["messages"])
     history["messages"][0]["content"][0]["extra_content"] = {"google": {"thought_signature": "client_sig"}}
     preserved = executor.prepare(target, history).body["messages"][0]["tool_calls"][0]
     assert preserved["extra_content"]["google"]["thought_signature"] == "client_sig"
@@ -337,3 +348,42 @@ def test_extract_nested_function_extra_content_and_skip_sentinel_for_agy_claude(
     assert tc["id"] == "call_unseen_c1"
     assert claude_body["messages"][1]["tool_call_id"] == "call_unseen_c1"
     assert "extra_content" not in tc
+
+
+def test_mixed_signed_and_unsigned_gemini_tool_calls_fold_unsigned_only_with_zero_sentinels(tmp_path):
+    store = TS.ThoughtSignatureStore(tmp_path / "ts.json")
+    store.record("call_signed_1", "SigRealBase64==")
+    body = {
+        "model": "antigravity/gemini-4-neon-xhigh",
+        "messages": [
+            {"role": "user", "content": "<USER_REQUEST>\nCheck both files.\n</USER_REQUEST>"},
+            {
+                "role": "assistant",
+                "content": "Checking.",
+                "tool_calls": [
+                    {"id": "toolu_signed_1", "type": "function", "function": {"name": "read_file", "arguments": "{}"}},
+                    {
+                        "id": "toolu_unsigned_2",
+                        "type": "function",
+                        "function": {"name": "run_command", "arguments": "{}"},
+                        "extra_content": {"google": {"thought_signature": TS.SENTINEL_SIGNATURE}},
+                    },
+                ],
+            },
+            {"role": "tool", "tool_call_id": "toolu_unsigned_2", "content": "command output"},
+            {"role": "tool", "tool_call_id": "toolu_signed_1", "content": "file output"},
+            {"role": "assistant", "content": "Done."},
+        ],
+    }
+    injected = TS.inject_chat_request(body, "antigravity/gemini-4-neon-xhigh", store=store)
+    assert injected == 1
+    assert store.status()["folded"] == 1
+    assert TS.SENTINEL_SIGNATURE not in json.dumps(body)
+    msgs = body["messages"]
+    # Kept signed tool_call stays with its immediate role="tool" reply; folded unsigned tool output follows as user note.
+    assert [m["role"] for m in msgs] == ["user", "assistant", "tool", "user", "assistant"]
+    kept_tc = msgs[1]["tool_calls"]
+    assert len(kept_tc) == 1 and kept_tc[0]["id"] == "call_signed_1"
+    assert kept_tc[0]["extra_content"]["google"]["thought_signature"] == "SigRealBase64=="
+    assert msgs[2]["tool_call_id"] == "call_signed_1" and msgs[2]["content"] == "file output"
+    assert "command output" in msgs[3]["content"] and "<USER_REQUEST>" in msgs[3]["content"]

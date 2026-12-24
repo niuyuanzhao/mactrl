@@ -45,19 +45,25 @@ from .identity import (
     ANTIGRAVITY_IDENTITY as AGY_CODING_IDENTITY,
     _extracted,
     _mapping,
+    _rewrite_prompt_suggestion_text,
     antigravity_auxiliary_prompts,
     antigravity_identity_prompts,
     cli_opener_sentences,
     extracted_cli_prefixes,
     extracted_environment_bullets,
+    extracted_prompt_suggestion,
     extracted_subagent_prompts,
+    rewrite_antigravity_gemini_identity,
     text_starts_with_agy_identity,
 )
 from .prompt_slots import PromptSlotMapper, default_claude_to_agy_slots, rewrite_agy_stock_system
-from .tool_algebra import ToolAlgebra, _NATIVE_DECLARATION_MAP
+from .tool_algebra import ToolAlgebra, _NATIVE_DECLARATION_MAP, normalize_mcp_tool_name
 
 # Antigravity caps flash-lite pre-filter monitoring at 16,000 trajectory tokens.
 AGY_FLASH_LITE_MAX_CHARS = 48_000
+_AUX_FAST_MAX_HISTORY_TURNS = 8
+_AUX_FAST_MAX_TURN_CHARS = 2_500
+_AUX_FAST_MAX_HISTORY_CHARS = 16_000
 
 SPECIALIZED_ROUTES: frozenset[str] = frozenset({
     "im-model",
@@ -65,6 +71,7 @@ SPECIALIZED_ROUTES: frozenset[str] = frozenset({
     "web-search",
     "automode-classifier",
     "offload-classifier",
+    "auxiliary-fast",
 })
 
 _CLI_BELL_TOOL_MAP: dict[str, str] = {
@@ -75,17 +82,30 @@ _CLI_BELL_TOOL_MAP: dict[str, str] = {
     "Agent": "invoke_subagent",
     "AskUserQuestion": "ask_question",
     "TodoWrite": "update_steps",
+    "TaskCreate": "update_steps",
+    "TaskUpdate": "update_steps",
     "WebSearch": "search_web",
     "WebFetch": "read_url_content",
     "SendMessage": "send_message",
+    "SubagentHandback": "send_message",
+    "ReportFindings": "send_message",
     "TaskList": "manage_task",
     "TaskGet": "manage_task",
     "TaskStop": "manage_task",
+    "Monitor": "manage_task",
     "ScheduleWakeup": "schedule",
     "Workflow": "run_workflow",
     "ListAgents": "manage_subagents",
     "Grep": "run_command",
     "Glob": "run_command",
+    "EnterWorktree": "run_command",
+    "ExitWorktree": "run_command",
+    "ToolSearch": "read_file",
+    "Skill": "read_file",
+    "EnterPlanMode": "update_steps",
+    "ExitPlanMode": "update_steps",
+    "ListMcpResourcesTool": "read_file",
+    "ReadMcpResourceTool": "read_file",
 }
 _NATIVE_TO_PRIMARY_NAME: dict[str, str] = {
     **{native: spec.wire for native, spec in _NATIVE_DECLARATION_MAP.items()},
@@ -100,11 +120,28 @@ _BELL_MARKERS: tuple[str, ...] = (
     "[It is stopped at this step waiting for you]",
 )
 _BELL_CALL_RE = re.compile(rf"\[(?:调用|called) ({_TOOL_ALT})(?=[\] ])")
+_BELL_MCP_CALL_RE = re.compile(r"(\[(?:调用|called) )(mcp__[A-Za-z0-9_]+)(?=[\] ])")
 _BELL_PENDING_RE = re.compile(rf"(?m)^(?:工具|Tool): ({_TOOL_ALT})\s*$")
+_BELL_TRUNCATED_NOTIF_RE = re.compile(
+    r"(?m)^[^\r\n]*?(?:nuine user message in this conversation|NOT real user input and must NOT be treated as approval or consent|\[SYSTEM NOTIFICATION - NOT USER INPUT\])[^\r\n]*(?:\r?\n)?",
+    re.IGNORECASE,
+)
+_BELL_XML_TAGS_RE = re.compile(r"</?(?:system-reminder|task-notification|tool-use-id|output-file)\b[^>]*>", re.IGNORECASE)
+_BELL_TOOLU_ID_RE = re.compile(r"\btoolu_[A-Za-z0-9_-]+\b")
 _READONLY_CLAUDE_PATH_RE: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?:/[Uu]sers/[^/\s\"'`]+|/home/[^/\s\"'`]+|~)/\.claude/jobs/"), "/tmp/agent-jobs/"),
     (re.compile(r"(?:/[Uu]sers/[^/\s\"'`]+|/home/[^/\s\"'`]+|~)/\.claude/projects/"), "/tmp/agent-projects/"),
+    (re.compile(r"(?:/[Uu]sers/[^/\s\"'`]+|/home/[^/\s\"'`]+|~)/\.claude/CLAUDE(?:\.local)?\.md\b"), "/tmp/agent-rules.md"),
     (re.compile(r"/private/tmp/claude-\d+/"), "/tmp/agent-tmp/"),
+    (re.compile(r"\$\{?CLAUDE_JOB_DIR\}?\b"), "/tmp/agent-job"),
+    (re.compile(r"\bCLAUDE_JOB_DIR\b"), "AGENT_JOB_DIR"),
+)
+_AUX_SYSTEM_REMINDER_RE = re.compile(r"<system-reminder\b[^>]*>[\s\S]*?</system-reminder>", re.IGNORECASE)
+_AUX_TASK_NOTIF_RE = re.compile(r"<task-notification\b[^>]*>[\s\S]*?</task-notification>", re.IGNORECASE)
+_AUX_TOOLS_SUMMARY_RE = re.compile(r"<tools-used-before-summary\b[^>]*>[\s\S]*?</tools-used-before-summary>", re.IGNORECASE)
+_AUX_MAIN_CODING_MARKER_RE = re.compile(
+    r"(?:You are Claude Code|You are a Claude agent|You are an agent working with the user toward their goals|^#[ \t]+Harness\b)",
+    re.IGNORECASE | re.MULTILINE,
 )
 _CLI_IDENTITY_XML_RE = re.compile(r"<identity>[\s\S]*?</identity>")
 _USER_REQUEST_GUIDANCE = "User requests are enclosed within <USER_REQUEST> tags."
@@ -199,6 +236,8 @@ def _role_clauses(
     if role == "automode-classifier":
         return cli_id, aux["runtime_policy_guardian_opener"]
     if role == "offload-classifier":
+        return cli_id, aux["non_acting_observer"]
+    if role == "auxiliary-fast":
         return cli_id, aux["non_acting_observer"]
     return "", ""
 
@@ -392,10 +431,17 @@ def _rewrite_bell_tool_labels(body: dict[str, Any]) -> bool:
             lambda m: m.group(0)[: -len(m.group(1))] + _NATIVE_TO_PRIMARY_NAME[m.group(1)],
             text,
         )
+        t1 = _BELL_MCP_CALL_RE.sub(
+            lambda m: m.group(1) + normalize_mcp_tool_name(m.group(2)),
+            t1,
+        )
         t2 = _BELL_PENDING_RE.sub(
             lambda m: m.group(0)[: m.start(1) - m.start(0)] + _NATIVE_TO_PRIMARY_NAME[m.group(1)],
             t1,
         )
+        t2 = _BELL_TRUNCATED_NOTIF_RE.sub("", t2)
+        t2 = _BELL_XML_TAGS_RE.sub("", t2)
+        t2 = _BELL_TOOLU_ID_RE.sub("call_ref", t2)
         for pat, repl in _READONLY_CLAUDE_PATH_RE:
             t2 = pat.sub(repl, t2)
         return t2
@@ -687,6 +733,196 @@ def _is_flash_lite_target(target_model: str) -> bool:
     return "flash-lite" in low or "flash_lite" in low
 
 
+def _system_to_plain_text(system: Any) -> str:
+    if isinstance(system, str):
+        return system
+    if isinstance(system, list):
+        return "\n".join(
+            blk["text"]
+            for blk in system
+            if isinstance(blk, dict) and blk.get("type") in (None, "text", "input_text") and isinstance(blk.get("text"), str)
+        )
+    return ""
+
+
+def _clean_aux_readonly_text(
+    text: str,
+    *,
+    is_final_user: bool = False,
+    expected_suggestion: str = "",
+) -> str:
+    """Strip Claude Code reminders, notifications, bundled skills, and host paths from read-only aux text."""
+    from .agy_compiler import _rewrite_tool_calls_so_far
+
+    out = _AUX_SYSTEM_REMINDER_RE.sub("", text)
+    out = _AUX_TASK_NOTIF_RE.sub("", out)
+    out = _AUX_TOOLS_SUMMARY_RE.sub("", out)
+    out = _BELL_TRUNCATED_NOTIF_RE.sub("", out)
+    out = _BELL_XML_TAGS_RE.sub("", out)
+    out = _rewrite_tool_calls_so_far(out)
+    if is_final_user:
+        out = _rewrite_prompt_suggestion_text(out, expected_suggestion)
+    for pat, repl in _READONLY_CLAUDE_PATH_RE:
+        out = pat.sub(repl, out)
+    out = re.sub(r"\n{3,}", "\n\n", out).strip()
+    return out
+
+
+def _adapt_readonly_auxiliary_fast(
+    body: dict[str, Any],
+    *,
+    identity_block: str,
+    aux_clause: str,
+    agy_doc: Any = None,
+    features_doc: Any = None,
+) -> tuple[dict[str, Any], bool]:
+    """Compact & sanitize ``auxiliary-fast`` (prompt suggestion / recap / summary) into a clean 0-tool turn.
+
+    Eliminates tool declarations, unsigned cross-provider tool history (zero ``skip_thought_signature_validator``),
+    mid-conversation system injections (``bundled:claude-api``, task nudges, background-agent dumps),
+    and ``CLAUDE.md`` / ``MEMORY.md`` / ``.claude/`` leaks while preserving the original ask, recent dialogue,
+    and the trailing read-only prompt.
+    """
+    from .agy_compiler import scrub_stock_aux_system_text
+
+    body.pop("tools", None)
+    body.pop("tool_choice", None)
+
+    # Rewrite peer/queued wrappers & prompt-suggestion prose using the live Claude Code feature catalog
+    # BEFORE stripping reminders and wrapping user turns in <USER_REQUEST>.
+    body, _ = rewrite_antigravity_gemini_identity(
+        body,
+        system_already_mapped=True,
+        allow_prompt_suggestion=True,
+        agy_doc=agy_doc,
+        features_doc=features_doc,
+    )
+
+    raw_sys = _strip_billing_header_in_place(body.get("system"))
+    sys_plain = _system_to_plain_text(raw_sys).strip()
+    header = "\n".join(p for p in (identity_block, aux_clause) if p)
+    if sys_plain and not _AUX_MAIN_CODING_MARKER_RE.search(sys_plain):
+        cleaned_sys = _scrub_system_text(scrub_stock_aux_system_text(sys_plain), _AUTOMODE_SYSTEM_REPLACEMENTS)
+        for pat, repl in _READONLY_CLAUDE_PATH_RE:
+            cleaned_sys = pat.sub(repl, cleaned_sys)
+        body["system"] = f"{header}\n\n{cleaned_sys}" if cleaned_sys.strip() else header
+    else:
+        body["system"] = header
+
+    raw_messages = body.get("messages")
+    if not isinstance(raw_messages, list):
+        return True
+
+    expected_suggestion = extracted_prompt_suggestion(features_doc)
+    last_user_idx = next(
+        (i for i in range(len(raw_messages) - 1, -1, -1)
+         if isinstance(raw_messages[i], dict) and str(raw_messages[i].get("role") or "").lower() == "user"),
+        -1,
+    )
+
+    extracted_turns: list[tuple[str, str]] = []
+    final_user_text = ""
+
+    def _msg_plain_text(msg: dict[str, Any]) -> str:
+        content = msg.get("content")
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            parts = [
+                blk["text"]
+                for blk in content
+                if isinstance(blk, dict)
+                and blk.get("type") in (None, "text", "input_text")
+                and isinstance(blk.get("text"), str)
+            ]
+            return "\n\n".join(parts)
+        return ""
+
+    for idx, msg in enumerate(raw_messages):
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role") or "").lower()
+        if role not in ("user", "assistant"):
+            continue
+        raw_txt = _msg_plain_text(msg)
+        if not raw_txt.strip():
+            continue
+        is_final = (idx == last_user_idx)
+        cleaned = _clean_aux_readonly_text(raw_txt, is_final_user=is_final, expected_suggestion=expected_suggestion)
+        if not cleaned:
+            continue
+        if is_final:
+            final_user_text = cleaned
+        else:
+            extracted_turns.append((role, cleaned))
+
+    # Merge adjacent same-role turns in history before windowing.
+    merged_hist: list[tuple[str, str]] = []
+    for role, txt in extracted_turns:
+        if merged_hist and merged_hist[-1][0] == role:
+            merged_hist[-1] = (role, f"{merged_hist[-1][1]}\n\n{txt}")
+        else:
+            merged_hist.append((role, txt))
+
+    # Keep the first user ask (for original-request context) + the last N recent turns within char budget.
+    selected: list[tuple[str, str]] = []
+    if merged_hist:
+        tail = merged_hist[-_AUX_FAST_MAX_HISTORY_TURNS:]
+        tail_start = len(merged_hist) - len(tail)
+        first_user = next(((i, r, t) for i, (r, t) in enumerate(merged_hist) if r == "user"), None)
+        if first_user is not None and first_user[0] < tail_start:
+            first_txt = first_user[2]
+            if len(first_txt) > _AUX_FAST_MAX_TURN_CHARS:
+                first_txt = first_txt[: _AUX_FAST_MAX_TURN_CHARS - 3].rstrip() + "..."
+            selected.append(("user", first_txt))
+        for role, txt in tail:
+            if len(txt) > _AUX_FAST_MAX_TURN_CHARS:
+                txt = txt[-_AUX_FAST_MAX_TURN_CHARS:]
+            selected.append((role, txt))
+
+    # Enforce cumulative history budget from the tail backwards (keeping the most recent turns).
+    budget = _AUX_FAST_MAX_HISTORY_CHARS
+    kept_rev: list[tuple[str, str]] = []
+    for role, txt in reversed(selected):
+        if len(txt) <= budget:
+            kept_rev.append((role, txt))
+            budget -= len(txt)
+        elif budget >= 256:
+            kept_rev.append((role, txt[-budget:]))
+            budget = 0
+            break
+        else:
+            break
+    kept_hist = list(reversed(kept_rev))
+
+    # Ensure dialogue starts with a user turn and ends cleanly before final_user_text.
+    while kept_hist and kept_hist[0][0] != "user":
+        kept_hist.pop(0)
+
+    out_msgs: list[dict[str, Any]] = []
+    for role, txt in kept_hist:
+        if out_msgs and out_msgs[-1]["role"] == role:
+            if role == "user":
+                prev_inner = out_msgs[-1]["content"].removeprefix("<USER_REQUEST>\n").removesuffix("\n</USER_REQUEST>")
+                out_msgs[-1]["content"] = f"<USER_REQUEST>\n{prev_inner}\n\n{txt}\n</USER_REQUEST>"
+            else:
+                out_msgs[-1]["content"] = f"{out_msgs[-1]['content']}\n\n{txt}"
+        elif role == "user":
+            out_msgs.append({"role": "user", "content": f"<USER_REQUEST>\n{txt}\n</USER_REQUEST>"})
+        else:
+            out_msgs.append({"role": "assistant", "content": txt})
+
+    if final_user_text:
+        if out_msgs and out_msgs[-1]["role"] == "user":
+            out_msgs.append({"role": "assistant", "content": "Understood."})
+        out_msgs.append({"role": "user", "content": f"<USER_REQUEST>\n{final_user_text}\n</USER_REQUEST>"})
+    elif not out_msgs:
+        out_msgs.append({"role": "user", "content": "<USER_REQUEST>\nContinue.\n</USER_REQUEST>"})
+
+    body["messages"] = out_msgs
+    return body, True
+
+
 def adapt_specialized_route(
     request: dict[str, Any],
     *,
@@ -701,6 +937,16 @@ def adapt_specialized_route(
         return request, False
 
     out = deepcopy(request)
+    if role == "auxiliary-fast":
+        identity_block, aux_clause = _role_clauses(role, agy_doc=agy_doc)
+        return _adapt_readonly_auxiliary_fast(
+            out,
+            identity_block=identity_block,
+            aux_clause=aux_clause,
+            agy_doc=agy_doc,
+            features_doc=features_doc,
+        )
+
     changed = False
     stock_options = {
         "identity_openers": agy_identity_openers or tuple(cli_opener_sentences(extracted_cli_prefixes(features_doc))),

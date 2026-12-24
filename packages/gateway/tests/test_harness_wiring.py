@@ -304,9 +304,13 @@ def _standard_claude_tools() -> list[dict]:
 def test_live_stream_commit_intercepts_continuation_and_folds_history(tmp_path):
     def chunks():
         calls = [
-            {"index": 0, "id": "call_r1", "type": "function", "function": {"name": "view_file", "arguments": json.dumps({
+            {"index": 0, "id": "call_r1", "type": "function",
+             "extra_content": {"google": {"thought_signature": "SigFixtureR1"}},
+             "function": {"name": "view_file", "arguments": json.dumps({
                 "AbsolutePath": "/tmp/input.py", "StartLine": 5, "EndLine": 14})}},
-            {"index": 1, "id": "call_w1", "type": "function", "function": {"name": "write_to_file", "arguments": json.dumps({
+            {"index": 1, "id": "call_w1", "type": "function",
+             "extra_content": {"google": {"thought_signature": "SigFixtureW1"}},
+             "function": {"name": "write_to_file", "arguments": json.dumps({
                 "TargetFile": "/tmp/result.txt", "CodeContent": "line2", "Append": True, "Overwrite": False})}},
         ]
         delta = {"choices": [{"index": 0, "delta": {"tool_calls": calls}, "finish_reason": "tool_calls"}]}
@@ -443,7 +447,7 @@ def test_breaker_that_opens_during_audit_stops_dispatch_without_penalty(tmp_path
 
 
 
-def test_readonly_auxiliary_fast_path_drops_tools_only_without_tool_history(tmp_path):
+def test_readonly_auxiliary_fast_path_drops_tools_and_folds_tool_history(tmp_path):
     transport = FakeTransport((200, chat_sse("checking tests")), (200, chat_sse("checking tests")))
     routes_aux = json.dumps({"routes": {"auxiliary-fast": [
         {"upstream": AGY, "provider": "gemini"},
@@ -465,24 +469,30 @@ def test_readonly_auxiliary_fast_path_drops_tools_only_without_tool_history(tmp_
     assert "tools" not in sent1 and "tool_choice" not in sent1
     assert view1["harness"]["fail_closed_skips"] == 0
 
-    # When history contains tool_use/tool_result blocks, translated AGY tools stay attached.
+    # Even when history contains cross-provider tool_use/tool_result blocks and bundled skills,
+    # auxiliary-fast strips tools, folds tool history, and emits zero skip_thought_signature_validator.
     with_history = {
         "model": "auxiliary-fast",
         "max_tokens": 32,
         "tools": [{"name": "Bash", "description": "Run", "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}}}],
         "messages": [
             {"role": "user", "content": "Check repo"},
-            {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {"command": "ls"}}]},
-            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "ok"},
-                                         {"type": "text", "text": "Describe your most recent action in 3-5 words using present tense (-ing). Do not use tools.\nName the file or function, not the branch."}]},
+            {"role": "assistant", "content": [
+                {"type": "text", "text": "Checking repo."},
+                {"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {"command": "ls"}},
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_1", "content": "ok"},
+                {"type": "text", "text": "Describe your most recent action in 3-5 words using present tense (-ing). Do not use tools.\nName the file or function, not the branch."},
+            ]},
         ],
     }
     reply2, view2 = send(app, "/v1/messages", with_history)
     assert reply2.status_code == 200, reply2.text
     sent2 = transport.calls[1].body
-    assert [t["function"]["name"] for t in sent2.get("tools") or []] == ["run_command"]
-    assistant_msgs = [m for m in sent2["messages"] if m.get("role") == "assistant"]
-    assert assistant_msgs[0]["tool_calls"][0]["function"]["name"] == "run_command"
+    assert "tools" not in sent2 and "tool_choice" not in sent2
+    assert "skip_thought_signature_validator" not in json.dumps(sent2)
+    assert not any(m.get("tool_calls") or m.get("role") == "tool" for m in sent2["messages"])
     assert view2["harness"]["fail_closed_skips"] == 0
 
 
@@ -576,7 +586,9 @@ def test_auxiliary_fast_path_requires_trailing_user_prompt():
 
 def test_stream_continuation_intercepts_and_folds_with_trailing_system_messages(tmp_path):
     """Gateway _has_trailing_tool_result + ContinuationEngine must intercept past trailing role=system notices."""
-    call = {"index": 0, "id": "call_w2", "type": "function", "function": {
+    call = {"index": 0, "id": "call_w2", "type": "function",
+            "extra_content": {"google": {"thought_signature": "SigFixtureW2"}},
+            "function": {
         "name": "write_to_file",
         "arguments": json.dumps({"TargetFile": "/repo/out.txt", "CodeContent": "line2\n", "Append": True}),
     }}

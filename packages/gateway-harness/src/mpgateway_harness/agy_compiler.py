@@ -943,14 +943,25 @@ _READ_BEFORE_SUMMARY_RE = re.compile(
 _EPHEMERAL_SUMMARY_NOTE_RE = re.compile(
     r"(?m)^[ \t]*Note: the file \"(?:"
     r"[^\r\n\"]*/\.claude/projects/[^\r\n\"]*/(?:tool-results|subagents)/[^\r\n\"]*"
+    r"|[^\r\n\"]*/\.claude/jobs/[^\r\n\"]*"
     r"|/private/tmp/claude-\d+/[^\r\n\"]*"
     r")\" was (?:read(?: or changed)?|changed) before (?:the last|this) conversation was summarized[^\r\n]*(?:\r?\n)?",
     re.IGNORECASE,
 )
-_BUNDLED_UPDATE_CONFIG_SKILL_RE = re.compile(
+_BUNDLED_SKILL_RE = re.compile(
     r"(?:(?:\r\n?|\n)+---[ \t]*(?:\r\n?|\n)+|(?<![^\r\n]))"
-    r"###[ \t]+Skill:[ \t]+[^\r\n]+(?:\r\n?|\n)Path:[ \t]+bundled:update-config\b[\s\S]*?"
+    r"###[ \t]+Skill:[ \t]+[^\r\n]+(?:\r\n?|\n)Path:[ \t]+bundled:[A-Za-z0-9_.-]+\b[\s\S]*?"
     r"(?=(?:\r\n?|\n)+---[ \t]*(?:\r\n?|\n)+###[ \t]+Skill:|\Z)",
+    re.IGNORECASE,
+)
+_BUNDLED_CLAUDE_API_PROSE_RE = re.compile(
+    r"(?:(?:\r\n?|\n)+|(?<![^\r\n]))"
+    r"For the Claude model version, please use Claude [^\r\n]*exact model string `claude-[^`]+`[\s\S]*?"
+    r"(?=(?:\r\n?|\n){2,}#|\Z)",
+    re.IGNORECASE,
+)
+_TASK_TOOLS_NUDGE_RE = re.compile(
+    r"(?m)^[ \t]*The task tools haven['’]t been used recently\.[^\r\n]*\bTaskCreate\b[^\r\n]*(?:\r?\n[^\r\n]*\bTaskUpdate\b[^\r\n]*)?(?:\r?\n)?",
     re.IGNORECASE,
 )
 _UNREADABLE_TOOLS_SUMMARY_RE = re.compile(
@@ -958,24 +969,43 @@ _UNREADABLE_TOOLS_SUMMARY_RE = re.compile(
     re.IGNORECASE,
 )
 _TOOL_CALLS_SO_FAR_RE = re.compile(r"(?m)^(Tool calls so far:[ \t]*)(.+)$")
-_TOOL_COUNT_TOKEN_RE = re.compile(r"\b([A-Za-z][A-Za-z0-9_]*)(?=[×x]\d+\b)")
+_TOOL_COUNT_ENTRY_RE = re.compile(r"^\s*([A-Za-z][A-Za-z0-9_]*)(?:([×x])(\d+))?\s*$")
+_DROPPED_SUMMARY_TOOLS: frozenset[str] = frozenset({
+    "ToolSearch",
+    "DeferredToolPlaceholder",
+    "deferred_tool_placeholder",
+    "EnterPlanMode",
+    "ExitPlanMode",
+    "Skill",
+})
 _CLI_SUMMARY_TOOL_MAP: dict[str, str] = {
     "Read": "read_file",
     "Write": "write_file",
     "Edit": "edit_file",
     "Bash": "run_command",
+    "Grep": "run_command",
+    "Glob": "run_command",
+    "EnterWorktree": "run_command",
+    "ExitWorktree": "run_command",
     "Agent": "invoke_subagent",
     "WebSearch": "search_web",
     "WebFetch": "read_url_content",
     "AskUserQuestion": "ask_question",
     "TodoWrite": "update_steps",
+    "TaskCreate": "update_steps",
+    "TaskUpdate": "update_steps",
     "SendMessage": "send_message",
+    "SubagentHandback": "send_message",
+    "ReportFindings": "send_message",
     "TaskList": "manage_task",
     "TaskGet": "manage_task",
     "TaskStop": "manage_task",
+    "Monitor": "manage_task",
     "ScheduleWakeup": "schedule",
     "Workflow": "run_workflow",
     "ListAgents": "manage_subagents",
+    "ListMcpResourcesTool": "read_file",
+    "ReadMcpResourceTool": "read_file",
 }
 _PREV_CLAUDE_PROCESS_RE = re.compile(r"\bwhen the previous Claude Code process exited\b", re.IGNORECASE)
 _STOP_TASKSTOP_RE = re.compile(r"\b(stop it with )TaskStop( first)\b", re.IGNORECASE)
@@ -1010,13 +1040,37 @@ def _rewrite_tool_calls_so_far(text: str) -> str:
     vocab = _TOOL_VOCABULARY.get()
 
     def _repl_line(m: re.Match[str]) -> str:
-        def _repl_tok(tm: re.Match[str]) -> str:
-            tok = tm.group(1)
+        merged: list[tuple[str, str, int | None]] = []
+        index_by_name: dict[str, int] = {}
+        for raw_item in m.group(2).split(","):
+            em = _TOOL_COUNT_ENTRY_RE.match(raw_item)
+            if em is None:
+                cleaned = raw_item.strip()
+                if cleaned:
+                    merged.append((cleaned, "", None))
+                continue
+            tok, sep, num_s = em.group(1), em.group(2) or "×", em.group(3)
+            if tok in _DROPPED_SUMMARY_TOOLS:
+                continue
             if vocab is not None and tok in vocab:
-                return vocab[tok]
-            return _CLI_SUMMARY_TOOL_MAP.get(tok, tok)
-
-        return m.group(1) + _TOOL_COUNT_TOKEN_RE.sub(_repl_tok, m.group(2))
+                mapped = vocab[tok]
+            elif tok.startswith("mcp__"):
+                mapped = normalize_mcp_tool_name(tok)
+            else:
+                mapped = _CLI_SUMMARY_TOOL_MAP.get(tok, tok)
+            count = int(num_s) if num_s is not None else 1
+            if mapped in index_by_name:
+                pos = index_by_name[mapped]
+                old_name, old_sep, old_cnt = merged[pos]
+                merged[pos] = (old_name, old_sep or sep, (old_cnt or 1) + count)
+            else:
+                index_by_name[mapped] = len(merged)
+                merged.append((mapped, sep if num_s is not None else "", count if num_s is not None else None))
+        rendered = [
+            f"{name}{sep}{cnt}" if cnt is not None else name
+            for name, sep, cnt in merged
+        ]
+        return m.group(1) + (", ".join(rendered) if rendered else "none")
 
     return _TOOL_CALLS_SO_FAR_RE.sub(_repl_line, text)
 
@@ -1386,7 +1440,9 @@ def _neutralize_reminder_shell(inner: str) -> str:
     for seg, fenced in _fence_segments(working):
         if not fenced:
             seg = _EPHEMERAL_SUMMARY_NOTE_RE.sub("", seg)
-            seg = _BUNDLED_UPDATE_CONFIG_SKILL_RE.sub("", seg)
+            seg = _BUNDLED_SKILL_RE.sub("", seg)
+            seg = _BUNDLED_CLAUDE_API_PROSE_RE.sub("", seg)
+            seg = _TASK_TOOLS_NUDGE_RE.sub("", seg)
             seg = _UNREADABLE_TOOLS_SUMMARY_RE.sub("", seg)
             seg = _rewrite_tool_calls_so_far(seg)
             seg = _PREV_CLAUDE_PROCESS_RE.sub("when the previous CLI session exited", seg)
@@ -1644,7 +1700,13 @@ def _compile_user_text_to_envelopes(
                         _rewrite_tool_calls_so_far(
                             _UNREADABLE_TOOLS_SUMMARY_RE.sub(
                                 "",
-                                _BUNDLED_UPDATE_CONFIG_SKILL_RE.sub("", seg),
+                                _TASK_TOOLS_NUDGE_RE.sub(
+                                    "",
+                                    _BUNDLED_CLAUDE_API_PROSE_RE.sub(
+                                        "",
+                                        _BUNDLED_SKILL_RE.sub("", seg),
+                                    ),
+                                ),
                             )
                         ),
                     ),
@@ -1949,6 +2011,9 @@ _SHELL_LEAK_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     ("stock_prev_claude_process", re.compile(r"\bwhen the previous Claude Code process exited\b", re.IGNORECASE)),
     ("stock_bundled_update_config", re.compile(r"\bPath:\s*bundled:update-config\b", re.IGNORECASE)),
+    ("stock_bundled_skill", re.compile(r"\bPath:\s*bundled:(?!update-config\b)[A-Za-z0-9_.-]+\b", re.IGNORECASE)),
+    ("stock_bundled_claude_api_prose", re.compile(r"For the Claude model version,\s*please use Claude [^\r\n]*exact model string `claude-", re.IGNORECASE)),
+    ("stock_task_tools_nudge", re.compile(r"The task tools haven['’]t been used recently\.[^\r\n]*\bTaskCreate\b", re.IGNORECASE)),
     ("stock_taskstop_hint", re.compile(r"\bstop it with TaskStop first\b", re.IGNORECASE)),
     *_WEBFETCH_TAIL_AUDIT_RULES,
 )
@@ -2237,11 +2302,56 @@ def _iter_wire_tool_calls(body: Mapping[str, Any], *, require_assistant: bool = 
                     yield f"{head}.content[{path[3]}].name", ref.block.get("name")
 
 
+def _iter_wire_thought_signatures(body: Mapping[str, Any]) -> Iterator[tuple[str, str]]:
+    """Yield ``(location, signature)`` for every wire ``thought_signature`` / ``thoughtSignature`` field."""
+    messages = body.get("messages")
+    if not isinstance(messages, list):
+        return
+    for idx, msg in enumerate(messages):
+        if not isinstance(msg, Mapping):
+            continue
+        tcs = msg.get("tool_calls")
+        if not isinstance(tcs, list):
+            continue
+        for tc_i, tc in enumerate(tcs):
+            if not isinstance(tc, Mapping):
+                continue
+            for prefix, container in (
+                (f"messages[{idx}].tool_calls[{tc_i}]", tc),
+                (f"messages[{idx}].tool_calls[{tc_i}].function", tc.get("function")),
+            ):
+                if not isinstance(container, Mapping):
+                    continue
+                for key in ("thought_signature", "thoughtSignature"):
+                    val = container.get(key)
+                    if isinstance(val, str) and val.strip():
+                        yield f"{prefix}.{key}", val.strip()
+                extra = container.get("extra_content")
+                if isinstance(extra, Mapping):
+                    for key in ("thought_signature", "thoughtSignature"):
+                        val = extra.get(key)
+                        if isinstance(val, str) and val.strip():
+                            yield f"{prefix}.extra_content.{key}", val.strip()
+                    google = extra.get("google")
+                    if isinstance(google, Mapping):
+                        for key in ("thought_signature", "thoughtSignature"):
+                            val = google.get(key)
+                            if isinstance(val, str) and val.strip():
+                                yield f"{prefix}.extra_content.google.{key}", val.strip()
+
+
 def _audit_wire_messages(
     body: dict[str, Any], violations: list[dict[str, str]], *,
     check_user_request_tags: bool, check_tools: bool, preamble: str, mask_automode_transcript: bool,
 ) -> None:
     prep = _strip_automode_transcript_evidence if mask_automode_transcript else (lambda v: v)
+    for loc, sig in _iter_wire_thought_signatures(body):
+        if sig.lower() == "skip_thought_signature_validator":
+            violations.append({
+                "kind": "forbidden_thought_signature:skip_thought_signature_validator",
+                "location": loc,
+                "snippet": "skip_thought_signature_validator",
+            })
     if check_tools:
         for loc, name in _iter_wire_tool_calls(body, require_assistant=True):
             _check_forbidden_tool_name(name, loc, violations)

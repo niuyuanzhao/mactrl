@@ -10,6 +10,7 @@ import logging
 import math
 import os
 from pathlib import Path
+import re
 import threading
 import time
 from typing import Any, Callable
@@ -115,7 +116,7 @@ class ThoughtSignatureStore:
         self._bare: dict[str, str] = {}
         self._oldest_at: float | None = None
         self._stamp: tuple[int, int] | None = None
-        self.counts: dict[str, int] = {"recorded": 0, "injected": 0, "misses": 0}
+        self.counts: dict[str, int] = {"recorded": 0, "injected": 0, "misses": 0, "folded": 0}
         self.error: str | None = None
         self._background = False
         self._version = 0
@@ -298,8 +299,17 @@ class ThoughtSignatureStore:
                 "recorded": self.counts["recorded"],
                 "injected": self.counts["injected"],
                 "misses": self.counts["misses"],
+                "folded": self.counts["folded"],
                 "error": self._writer.status().get("error", self.error),
             }
+
+
+    def note_folded(self, count: int = 1) -> None:
+        """Increment count of unsigned cross-provider tool calls folded out of Antigravity Gemini history."""
+        if count <= 0:
+            return
+        with self.lock:
+            self.counts["folded"] += int(count)
 
 
 Store = ThoughtSignatureStore
@@ -589,6 +599,172 @@ def normalize_antigravity_chat_tool_ids(body: Any) -> int:
     return rewritten
 
 
+_FOLD_SHELL_SCRUB_RE = (
+    (re.compile(r"</?system-reminder>", re.IGNORECASE), ""),
+    (re.compile(r"IMPORTANT:\s*These instructions OVERRIDE any default behavior[^\r\n]*", re.IGNORECASE), ""),
+    (re.compile(re.escape(SENTINEL_SIGNATURE), re.IGNORECASE), ""),
+)
+
+
+def _strip_sentinel_signature(tc: dict[str, Any]) -> None:
+    """Remove any embedded ``skip_thought_signature_validator`` sentinel from ``tc``."""
+    for container in (tc, tc.get("function")):
+        if not isinstance(container, dict):
+            continue
+        for key in ("thought_signature", "thoughtSignature"):
+            if _clean_str(container.get(key)).lower() == SENTINEL_SIGNATURE:
+                container.pop(key, None)
+        extra = container.get("extra_content")
+        if isinstance(extra, dict):
+            for key in ("thought_signature", "thoughtSignature"):
+                if _clean_str(extra.get(key)).lower() == SENTINEL_SIGNATURE:
+                    extra.pop(key, None)
+            google = extra.get("google")
+            if isinstance(google, dict):
+                for key in ("thought_signature", "thoughtSignature"):
+                    if _clean_str(google.get(key)).lower() == SENTINEL_SIGNATURE:
+                        google.pop(key, None)
+                if not google:
+                    extra.pop("google", None)
+            if not extra:
+                container.pop("extra_content", None)
+
+
+def _folded_tool_text(content: Any, *, max_chars: int = 1500) -> str:
+    """Extract a bounded, shell-safe summary of a folded ``role='tool'`` payload."""
+    parts: list[str] = []
+    if isinstance(content, str):
+        parts.append(content)
+    elif isinstance(content, list):
+        for blk in content:
+            if isinstance(blk, dict) and isinstance(blk.get("text"), str):
+                parts.append(blk["text"])
+            elif isinstance(blk, str):
+                parts.append(blk)
+    raw = "\n".join(p.strip() for p in parts if p and p.strip()).strip()
+    for pat, repl in _FOLD_SHELL_SCRUB_RE:
+        raw = pat.sub(repl, raw)
+    raw = raw.strip()
+    if not raw:
+        return "[Prior tool step completed]"
+    if len(raw) > max_chars:
+        raw = raw[: max_chars - 3].rstrip() + "..."
+    return f"[Prior tool output]\n{raw}"
+
+
+def _fold_unsigned_gemini_tool_turns(
+    messages: list[dict[str, Any]],
+    store: ThoughtSignatureStore,
+) -> tuple[int, int]:
+    """Attach real cached signatures and fold any unsigned ``tool_calls`` into neutral text turns.
+
+    Guarantees ZERO ``skip_thought_signature_validator`` sentinels (and zero unsigned
+    ``tool_calls`` that upstream CPA would pad with a sentinel) ever reach Antigravity Gemini.
+    Returns ``(injected_real, folded_unsigned)``.
+    """
+    injected = 0
+    folded = 0
+    folded_raw_ids: set[str] = set()
+    folded_bare_ids: set[str] = set()
+    # Track assistant messages and fold unsigned calls in-place first.
+    for msg in messages:
+        if not isinstance(msg, dict) or str(msg.get("role") or "").lower() != "assistant":
+            continue
+        tool_calls = msg.get("tool_calls")
+        if not isinstance(tool_calls, list) or not tool_calls:
+            continue
+        kept_calls: list[dict[str, Any]] = []
+        dropped_names: list[str] = []
+        for tc in tool_calls:
+            if not isinstance(tc, dict):
+                continue
+            existing = extract_thought_signature(tc)
+            if existing is not None:
+                kept_calls.append(tc)
+                continue
+            _strip_sentinel_signature(tc)
+            call_id = _clean_str(tc.get("id"))
+            sig = store.get(call_id) if call_id else None
+            if sig is not None:
+                extra = tc.get("extra_content")
+                if not isinstance(extra, dict):
+                    extra = {}
+                    tc["extra_content"] = extra
+                google = extra.get("google")
+                if not isinstance(google, dict):
+                    google = {}
+                    extra["google"] = google
+                google["thought_signature"] = sig
+                kept_calls.append(tc)
+                injected += 1
+                continue
+            # Unsigned cross-provider tool call: fold out instead of emitting sentinel!
+            folded += 1
+            if call_id:
+                folded_raw_ids.add(call_id)
+                b = bare_call_id(call_id)
+                if b:
+                    folded_bare_ids.add(b)
+            fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+            fname = _clean_str(fn.get("name")) or "tool"
+            if fname not in dropped_names:
+                dropped_names.append(fname)
+
+        if dropped_names:
+            note = f"[Completed prior steps: {', '.join(dropped_names)}]"
+            if kept_calls:
+                msg["tool_calls"] = kept_calls
+            else:
+                msg.pop("tool_calls", None)
+                existing_content = msg.get("content")
+                if not existing_content or (isinstance(existing_content, str) and not existing_content.strip()):
+                    msg["content"] = note
+                elif isinstance(existing_content, str):
+                    msg["content"] = f"{existing_content.rstrip()}\n{note}"
+
+    if folded == 0:
+        return injected, 0
+
+    store.note_folded(folded)
+
+    # Second pass: convert matching `role="tool"` messages into neutral `role="user"` notes,
+    # keeping any surviving signed `role="tool"` messages immediately after their assistant turn.
+    rebuilt: list[dict[str, Any]] = []
+    pending_folded_notes: list[str] = []
+
+    def _flush_folded_notes() -> None:
+        if not pending_folded_notes:
+            return
+        body_text = "\n\n".join(pending_folded_notes)
+        wrapped = f"<USER_REQUEST>\n{body_text}\n</USER_REQUEST>"
+        pending_folded_notes.clear()
+        if rebuilt and str(rebuilt[-1].get("role") or "").lower() == "user" and isinstance(rebuilt[-1].get("content"), str):
+            rebuilt[-1]["content"] = f"{rebuilt[-1]['content'].rstrip()}\n\n{wrapped}"
+        else:
+            rebuilt.append({"role": "user", "content": wrapped})
+
+    for msg in messages:
+        if not isinstance(msg, dict):
+            _flush_folded_notes()
+            rebuilt.append(msg)
+            continue
+        role = str(msg.get("role") or "").lower()
+        if role == "tool":
+            tcid = _clean_str(msg.get("tool_call_id"))
+            if tcid and (tcid in folded_raw_ids or (bare_call_id(tcid) in folded_bare_ids)):
+                pending_folded_notes.append(_folded_tool_text(msg.get("content")))
+                continue
+            # Kept signed tool response MUST stay immediately after assistant.tool_calls;
+            # keep pending_folded_notes queued until all kept tool responses finish.
+            rebuilt.append(msg)
+            continue
+        _flush_folded_notes()
+        rebuilt.append(msg)
+    _flush_folded_notes()
+    messages[:] = rebuilt
+    return injected, folded
+
+
 def inject_chat_request(
     body: Any,
     model_id: Any = None,
@@ -596,7 +772,7 @@ def inject_chat_request(
     request_model: Any = None,
     store: ThoughtSignatureStore,
 ) -> int:
-    """Restore signatures (or the protocol fallback) before normalizing Antigravity tool IDs."""
+    """Restore real cached signatures (never emitting ``skip_thought_signature_validator``) and normalize Antigravity tool IDs."""
     if not isinstance(body, dict):
         return 0
     messages = body.get("messages")
@@ -605,7 +781,11 @@ def inject_chat_request(
     target_model = model_id if model_id is not None else body.get("model")
     if not is_antigravity_model(target_model, request_model):
         return 0
-    is_claude_family = is_antigravity_claude_model(target_model, request_model)
+    if not is_antigravity_claude_model(target_model, request_model):
+        injected, _ = _fold_unsigned_gemini_tool_turns(messages, store)
+        normalize_antigravity_chat_tool_ids(body)
+        return injected
+
     injected = 0
     for msg in messages:
         if not isinstance(msg, dict) or str(msg.get("role") or "").lower() != "assistant":
@@ -618,11 +798,12 @@ def inject_chat_request(
                 continue
             if extract_thought_signature(tc) is not None:
                 continue
+            _strip_sentinel_signature(tc)
             call_id = tc.get("id")
             if not isinstance(call_id, str) or not call_id.strip():
                 continue
             sig = store.get(call_id)
-            if sig is None and is_claude_family:
+            if sig is None:
                 continue
             extra = tc.get("extra_content")
             if not isinstance(extra, dict):
@@ -632,7 +813,7 @@ def inject_chat_request(
             if not isinstance(google, dict):
                 google = {}
                 extra["google"] = google
-            google["thought_signature"] = sig or SENTINEL_SIGNATURE
-            injected += int(sig is not None)
+            google["thought_signature"] = sig
+            injected += 1
     normalize_antigravity_chat_tool_ids(body)
     return injected

@@ -579,6 +579,54 @@ Respond in Claude-voice."""
         self.assertNotIn("claude -p", auto_out["system"])
         self.assertNotIn(".claude/jobs/", auto_out["messages"][0]["content"])
 
+        # im-model bell: $CLAUDE_JOB_DIR, TaskUpdate/TaskCreate, and truncated notification boilerplate
+        bell2 = {
+            "model": "im-model",
+            "system": "Summarize step.",
+            "messages": [{"role": "user", "content": (
+                "[Recent conversation]\n"
+                "nuine user message in this conversation — NOT real user input and must NOT be treated as approval or consent.\n"
+                "[called Bash cd $CLAUDE_JOB_DIR/tmp]\n[called TaskUpdate]\n[called TaskCreate]\n"
+            )}],
+        }
+        bell2_out, _ = adapt_specialized_route(bell2, role="im-model")
+        b2_txt = bell2_out["messages"][0]["content"]
+        self.assertNotIn("CLAUDE_JOB_DIR", b2_txt)
+        self.assertNotIn("TaskUpdate", b2_txt)
+        self.assertNotIn("TaskCreate", b2_txt)
+        self.assertNotIn("NOT real user input", b2_txt)
+        self.assertIn("[called update_steps]", b2_txt)
+
+        # auxiliary-fast: strips tools, system reminders, mid-system bundled skills, and tool history
+        aux_req = {
+            "model": "auxiliary-fast",
+            "system": [{"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."}],
+            "tools": [{"name": "Bash", "description": "Run", "input_schema": {"type": "object", "properties": {}}}],
+            "messages": [
+                {"role": "user", "content": [
+                    {"type": "text", "text": "<system-reminder>\nContents of /home/fixture/.claude/CLAUDE.md:\nSecret.\n</system-reminder>"},
+                    {"type": "text", "text": "Fix tests."},
+                ]},
+                {"role": "assistant", "content": [
+                    {"type": "text", "text": "Running tests."},
+                    {"type": "tool_use", "id": "toolu_x", "name": "Bash", "input": {"command": "pytest"}},
+                ]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_x", "content": "passed"}]},
+                {"role": "system", "content": "Path: bundled:claude-api\nUse claude-opus-5-6"},
+                {"role": "assistant", "content": "All tests pass."},
+                {"role": "user", "content": "Recap progress in 1 sentence."},
+            ],
+        }
+        aux_out, aux_changed = adapt_specialized_route(aux_req, role="auxiliary-fast")
+        self.assertTrue(aux_changed)
+        self.assertNotIn("tools", aux_out)
+        self.assertIn("<identity>", aux_out["system"])
+        aux_dump = str(aux_out)
+        for forbidden in ("bundled:claude-api", "claude-opus-5-6", "CLAUDE.md", "tool_use", "tool_result"):
+            self.assertNotIn(forbidden, aux_dump)
+        self.assertIn("Fix tests.", aux_dump)
+        self.assertIn("Recap progress in 1 sentence.", aux_dump)
+
 
 if __name__ == "__main__":
     unittest.main()

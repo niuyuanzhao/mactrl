@@ -249,6 +249,30 @@ def _messages_have_tool_history(body: Mapping[str, Any]) -> bool:
     )
 
 
+_FORKED_CODING_SYS_RE = re.compile(
+    r"(?:You are Claude Code|You are a Claude agent|You are an agent working with the user toward their goals|^#[ \t]+Harness\b)",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def _is_forked_coding_auxiliary(body: Mapping[str, Any]) -> bool:
+    """True when an ``auxiliary-fast`` request is forked from a coding session (tools, tool history, or coding prompt)."""
+    if not isinstance(body, Mapping):
+        return False
+    if isinstance(body.get("tools"), list) and bool(body["tools"]):
+        return True
+    if _messages_have_tool_history(body):
+        return True
+    sys_val = body.get("system")
+    if isinstance(sys_val, str) and _FORKED_CODING_SYS_RE.search(sys_val):
+        return True
+    if isinstance(sys_val, list):
+        for blk in sys_val:
+            if isinstance(blk, Mapping) and isinstance(blk.get("text"), str) and _FORKED_CODING_SYS_RE.search(blk["text"]):
+                return True
+    return False
+
+
 def _is_readonly_auxiliary_fast_path(body: Mapping[str, Any], *, route_name: str = "") -> bool:
     """True when this request is a recognized read-only auxiliary fast-path prompt (no tools needed)."""
     if not isinstance(body, Mapping) or body.get("tool_choice") is not None:
@@ -484,7 +508,9 @@ class HarnessWiring:
                 internal_classifier=internal_classifier,
                 is_search_dialog=is_search_dialog,
             )
-            if role == "auxiliary-fast" and sanitized.get("tool_choice") is not None:
+            if role == "auxiliary-fast" and (
+                sanitized.get("tool_choice") is not None or _is_forked_coding_auxiliary(sanitized)
+            ):
                 role = None
             if role is not None:
                 try:
@@ -580,6 +606,7 @@ class HarnessWiring:
         stripped_aux_tools = False
         if (
             self._enabled
+            and binding is None
             and specialized_role is None
             and _is_readonly_auxiliary_fast_path(sanitized, route_name=route_name)
             and not _messages_have_tool_history(sanitized)
@@ -625,7 +652,9 @@ class HarnessWiring:
                 internal_classifier=internal_classifier,
                 is_search_dialog=is_search_dialog,
             )
-            if role == "auxiliary-fast" and sanitized.get("tool_choice") is not None:
+            if role == "auxiliary-fast" and (
+                body.get("tool_choice") is not None or _is_forked_coding_auxiliary(body)
+            ):
                 role = None
             if role is not None:
                 try:

@@ -888,7 +888,7 @@ _CLAUDE_ADDED_PARA_RE = re.compile(
 )
 _POWERED_BY_MODEL_REMINDER_RE = re.compile(
     r"(?m)^[ \t]*You are powered by the model (?:"
-    r"named [^\r\n]+?\. The exact model ID is claude-[^\r\n]+?\."
+    r"named [^\r\n]+?\. The exact model ID is (?:[A-Za-z0-9._-]+/)?claude-[^\r\n]+?\."
     r"(?:[ \t]+Assistant knowledge cutoff is [^\r\n]+?\.)?"
     r"|[A-Za-z0-9._/@:-]+(?:\[\d+[kKmM]\])?\."
     r")[ \t]*(?:\r\n?|\n)?",
@@ -1421,6 +1421,21 @@ def _strip_orphan_reminder_lines(text: str) -> str:
     return "".join(out)
 
 
+_CLAUDE_HOST_RUNTIME_PATH_RE: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?:/[Uu]sers/[^/\s\"'`]+|/home/[^/\s\"'`]+|~)/\.claude/jobs/"), "/tmp/agent-jobs/"),
+    (re.compile(r"/private/tmp/claude-\d+/"), "/tmp/agent-tmp/"),
+    (re.compile(r"\$\{?CLAUDE_JOB_DIR\}?\b"), "/tmp/agent-job"),
+    (re.compile(r"\bCLAUDE_JOB_DIR\b"), "AGENT_JOB_DIR"),
+)
+
+
+def _neutralize_claude_host_runtime_paths(text: str) -> str:
+    out = text
+    for pat, repl in _CLAUDE_HOST_RUNTIME_PATH_RE:
+        out = pat.sub(repl, out)
+    return out
+
+
 def _neutralize_reminder_shell(inner: str) -> str:
     """Synthesize clean Antigravity ``<SYSTEM_MESSAGE>`` body by stripping Claude Code reminder shells."""
     # 1. Strip Claude Code's auto-attached workspace context opener & footer completely,
@@ -1486,6 +1501,7 @@ def _neutralize_reminder_shell(inner: str) -> str:
                 for pat, native, cli_fb, suffix in _PLAN_MODE_TOOL_REPLACEMENTS:
                     seg = pat.sub(_wire_tool(native, cli_fb) + suffix, seg)
             seg = _strip_orphan_reminder_lines(seg)
+            seg = _neutralize_claude_host_runtime_paths(seg)
         parts.append(seg)
     return "".join(parts)
 
@@ -1693,23 +1709,27 @@ def _compile_user_text_to_envelopes(
             rewritten_body, has_task_notif = _rewrite_task_notifications_outside_fences(body)
             rewritten_body = _strip_webfetch_copyright_tail(rewritten_body)
             rewritten_body = "".join(
-                seg if fenced else _STOP_TASKSTOP_RE.sub(
-                    lambda m: m.group(1) + _wire_tool("TaskStop", "manage_task") + m.group(2),
-                    _PREV_CLAUDE_PROCESS_RE.sub(
-                        "when the previous CLI session exited",
-                        _rewrite_tool_calls_so_far(
-                            _UNREADABLE_TOOLS_SUMMARY_RE.sub(
-                                "",
-                                _TASK_TOOLS_NUDGE_RE.sub(
-                                    "",
-                                    _BUNDLED_CLAUDE_API_PROSE_RE.sub(
+                seg if fenced else _neutralize_claude_host_runtime_paths(
+                    _strip_dropped_summary_tools(
+                        _STOP_TASKSTOP_RE.sub(
+                            lambda m: m.group(1) + _wire_tool("TaskStop", "manage_task") + m.group(2),
+                            _PREV_CLAUDE_PROCESS_RE.sub(
+                                "when the previous CLI session exited",
+                                _rewrite_tool_calls_so_far(
+                                    _UNREADABLE_TOOLS_SUMMARY_RE.sub(
                                         "",
-                                        _BUNDLED_SKILL_RE.sub("", seg),
-                                    ),
+                                        _TASK_TOOLS_NUDGE_RE.sub(
+                                            "",
+                                            _BUNDLED_CLAUDE_API_PROSE_RE.sub(
+                                                "",
+                                                _BUNDLED_SKILL_RE.sub("", seg),
+                                            ),
+                                        ),
+                                    )
                                 ),
-                            )
-                        ),
-                    ),
+                            ),
+                        )
+                    )
                 )
                 for seg, fenced in _fence_segments(rewritten_body)
             )
@@ -1880,6 +1900,7 @@ _SYSTEM_LEAK_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("stock_away_summary", re.compile(r"\bA user kicked off a Claude Code agent\b", re.IGNORECASE)),
     ("stock_anthropic_api_bullet", re.compile(r"•\s*Anthropic\s+API:", re.IGNORECASE)),
     ("claude_job_dir", re.compile(r"\bCLAUDE_JOB_DIR\b")),
+    ("cc_automode_session_rules", re.compile(r"</?cc_automode_session_rules\b", re.IGNORECASE)),
     ("stock_agy429_auth_clause", re.compile(re.escape(_STOCK_AUTHORIZATION_CLAUSE))),
     ("stock_agy429_paste_clause", re.compile(re.escape(_STOCK_PASTE_CLAUSE))),
     ("stock_memory_tutorial", re.compile(r"You have a persistent,?\s+file-based memory(?:\s+system)? at\s+`[^`\r\n]+`", re.IGNORECASE)),
@@ -1902,6 +1923,7 @@ _HARD_UNMASKABLE_SYSTEM_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("stock_away_summary", re.compile(r"\bA user kicked off a Claude Code agent\b", re.IGNORECASE)),
     ("stock_anthropic_api_bullet", re.compile(r"•\s*Anthropic\s+API:", re.IGNORECASE)),
     ("claude_job_dir", re.compile(r"\bCLAUDE_JOB_DIR\b")),
+    ("cc_automode_session_rules", re.compile(r"</?cc_automode_session_rules\b", re.IGNORECASE)),
     ("stock_agy429_auth_clause", re.compile(re.escape(_STOCK_AUTHORIZATION_CLAUSE))),
     ("stock_agy429_paste_clause", re.compile(re.escape(_STOCK_PASTE_CLAUSE))),
     ("stock_harness_heading", re.compile(r"(?m)^#[ \t]+Harness[ \t]*\r?\n[ \t]*-[ \t]+Text you output outside of tool use", re.IGNORECASE)),

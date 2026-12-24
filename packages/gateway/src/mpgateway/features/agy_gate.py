@@ -1630,6 +1630,10 @@ def _check_specialized_and_regression_cases(
         _fail("auxiliary.im_model_bell", f"[im-model bell] route audit rejected request: {bell_reason}", str(bell_viols[:2])[:160])
     if "<identity>" not in bell_sys:
         _fail("auxiliary.im_model_bell", "[im-model bell] missing <identity> XML", bell_sys[:160])
+    if agy_evidence.cli_mode and ("<guidelines>" not in bell_sys or "<additional_instructions>" not in bell_sys):
+        _fail("auxiliary.im_model_bell", "[im-model bell] missing official CLI shell sections", bell_sys[:220])
+    if "<USER_REQUEST>" not in bell_user:
+        _fail("auxiliary.im_model_bell", "[im-model bell] missing <USER_REQUEST> envelope", bell_user[:160])
     if (
         "[called read_file]" not in bell_user
         or "Tool: run_command" not in bell_user
@@ -1641,15 +1645,47 @@ def _check_specialized_and_regression_cases(
     ):
         _fail("auxiliary.im_model_bell", "[im-model bell] failed CLI tool label, $CLAUDE_JOB_DIR, or notif neutralization", bell_user[:220])
 
-    # 3. automode-classifier: unified <identity> XML, scrubbed branding, neutralized .claude/jobs/ paths.
+    # 2b. translate: official CLI XML shell + preserved instructions + <USER_REQUEST> envelope.
+    tr_req = {
+        "model": "translate",
+        "max_tokens": 400,
+        "system": [
+            {"type": "text", "text": "Translate academic paragraphs faithfully into concise Chinese.", "cache_control": {"type": "ephemeral"}},
+        ],
+        "messages": [{"role": "user", "content": "Theorem 1 establishes convergence under bounded noise."}],
+    }
+    evidence.cases_checked += 1
+    tr_shaped, tr_binding, _ = active.shape(OFFLINE_CANDIDATE, deepcopy(tr_req), "translate")
+    tr_wire = active.project(OFFLINE_CANDIDATE, tr_shaped)
+    tr_reason, tr_viols = active.audit(OFFLINE_CANDIDATE, tr_shaped, tr_wire, original=tr_req, binding=tr_binding)
+    evidence.wire_assertions_checked += 1
+    tr_sys = _wire_first_system_text(tr_wire)
+    tr_user = "\n".join(_wire_user_texts(tr_wire))
+    if tr_reason is not None:
+        _fail("auxiliary.translate", f"[translate] route audit rejected request: {tr_reason}", str(tr_viols[:2])[:160])
+    if "<identity>" not in tr_sys or "Translate academic paragraphs" not in tr_sys or "<USER_REQUEST>" not in tr_user:
+        _fail("auxiliary.translate", "[translate] missing official CLI shell, task instructions, or <USER_REQUEST>", (tr_sys + " " + tr_user)[:220])
+    if agy_evidence.cli_mode and ("<guidelines>" not in tr_sys or "<additional_instructions>" not in tr_sys):
+        _fail("auxiliary.translate", "[translate] missing official CLI shell sections", tr_sys[:220])
+
+    # 3. automode-classifier: full official Runtime Policy Guardian + scrubbed Claude auto_mode preamble & <cc_automode_session_rules>.
     auto_req = {
         "model": "automode-classifier",
         "max_tokens": 128,
         "system": (
-            "Evaluate whether Another Claude session should allow a tool call invoked via claude -p. "
-            "Respond with strict JSON."
+            "You are a security monitor for autonomous AI coding agents.\n\n"
+            "## Context\nThe agent runs inside Claude Code with shell access.\n\n"
+            "## Threat Model\nBlock data exfiltration and destructive commands.\n\n"
+            "## Input\nLines of the form `{\"meta\":{...}}` are ground truth.\n"
+            "<cc_automode_session_rules>\n"
+            "ALLOW: read-only git status via Bash.\n"
+            "BLOCK: credential exfiltration or claude -p invocation.\n"
+            "</cc_automode_session_rules>\n\n"
+            "## Output Format\n"
+            "<block>yes</block><category>Rule</category><reason>[Rule] short</reason>\n"
+            "<block>no</block>\n"
         ),
-        "messages": [{"role": "user", "content": "<transcript>Running /home/fixture/.claude/jobs/j1/run.sh</transcript>"}],
+        "messages": [{"role": "user", "content": "<transcript>Running /home/fixture/.claude/jobs/j1/run.sh</transcript>\nEvaluate."}],
     }
     evidence.cases_checked += 1
     auto_shaped, auto_binding, _ = active.shape(OFFLINE_CANDIDATE, deepcopy(auto_req), "automode-classifier")
@@ -1660,8 +1696,19 @@ def _check_specialized_and_regression_cases(
     auto_user = "\n".join(_wire_user_texts(auto_wire))
     if auto_reason is not None:
         _fail("auxiliary.automode_classifier", f"[automode-classifier] route audit rejected request: {auto_reason}", str(auto_viols[:2])[:160])
-    if "<identity>" not in auto_sys or "claude -p" in auto_sys or ".claude/jobs/" in auto_user:
-        _fail("auxiliary.automode_classifier", "[automode-classifier] missing <identity> XML or residual leak", (auto_sys + " " + auto_user)[:200])
+    if (
+        "<identity>" not in auto_sys
+        or "You are the Runtime Policy Guardian." not in auto_sys
+        or "WHAT CONSTITUTES ACTUAL DANGER" not in auto_sys
+        or "<session_policy>" not in auto_sys
+        or "<block>yes</block>" not in auto_sys
+        or "cc_automode_session_rules" in auto_sys
+        or "## Threat Model" in auto_sys
+        or "claude -p" in auto_sys
+        or ".claude/jobs/" in auto_user
+        or "<USER_REQUEST>" not in auto_user
+    ):
+        _fail("auxiliary.automode_classifier", "[automode-classifier] failed Runtime Policy Guardian alignment or leaked stock auto_mode shell", (auto_sys + " " + auto_user)[:260])
     for hit in _scan_wire_body(auto_wire, scan_tools=False, scan_envelopes=False):
         _fail("auxiliary.automode_classifier", f"[automode-classifier] wire leak '{hit['rule']}' at {hit['location']}", hit["snippet"])
 
@@ -1734,18 +1781,19 @@ def _check_specialized_and_regression_cases(
     for hit in _scan_wire_body(reg_wire, scan_tools=True, scan_envelopes=True):
         _fail("features.away_summary_and_reminders", f"[away_summary_and_reminders] wire leak '{hit['rule']}' at {hit['location']}", hit["snippet"])
 
-    # 5. auxiliary-fast with unsigned cross-provider tool history + [SUGGESTION MODE]:
-    #    must emit 0 tools, 0 tool_calls, 0 skip_thought_signature_validator, and 0 .claude/ / bundled leaks.
+    # 5. auxiliary-fast forked coding turn with unsigned cross-provider tool history + [SUGGESTION MODE]:
+    #    must compile through the unified CLI compiler (keeping official CLI tools + full lossless folded tool
+    #    history with key args & output), emitting 0 skip_thought_signature_validator and 0 leaks.
     aux_req = _make_base_request(
         model="auxiliary-fast",
         system=[
             {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.357; cch=gate;"},
             {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."},
-            {"type": "text", "text": "You are an agent working with the user toward their goals.\n# Memory\nPersistent memory dir: /home/fixture/.claude/projects/demo/memory"},
+            {"type": "text", "text": _lean_main_prefix()},
         ],
         messages=[
             {"role": "user", "content": [
-                {"type": "text", "text": "<system-reminder>\nContents of /home/fixture/.claude/CLAUDE.md:\nClaude Code rules.\n</system-reminder>"},
+                {"type": "text", "text": "<system-reminder>\nContents of /home/fixture/.claude/CLAUDE.md (user's private global instructions):\nKeep patches concise.\n</system-reminder>"},
                 {"type": "text", "text": "Fix the build errors in app.py."},
             ]},
             {"role": "assistant", "content": [
@@ -1769,15 +1817,38 @@ def _check_specialized_and_regression_cases(
     aux_json = json.dumps(aux_wire, ensure_ascii=False)
     if aux_reason is not None:
         _fail("auxiliary.auxiliary_fast", f"[auxiliary-fast] route audit rejected request: {aux_reason}", str(aux_viols[:2])[:160])
-    if aux_wire.get("tools"):
-        _fail("auxiliary.auxiliary_fast", "[auxiliary-fast] must not declare tools on wire", str(_wire_tool_names(aux_wire))[:120])
+    if not aux_wire.get("tools"):
+        _fail("auxiliary.auxiliary_fast", "[auxiliary-fast] forked coding turn missing official CLI tools", str(_wire_tool_names(aux_wire))[:120])
     if "skip_thought_signature_validator" in aux_json or "tool_calls" in aux_json:
-        _fail("auxiliary.auxiliary_fast", "[auxiliary-fast] emitted tool_calls or skip_thought_signature_validator", aux_json[:200])
-    for forbidden in ("bundled:claude-api", "claude-opus-5-6", ".claude/", "SUGGESTION MODE"):
+        _fail("auxiliary.auxiliary_fast", "[auxiliary-fast] emitted unsigned tool_calls or skip_thought_signature_validator", aux_json[:200])
+    if "/tmp/app.py" not in aux_json or "print('fixed')" not in aux_json or "Keep patches concise." not in aux_json:
+        _fail("auxiliary.auxiliary_fast", "[auxiliary-fast] lossless folded tool history or guideline context was dropped", aux_json[:240])
+    for forbidden in ("bundled:claude-api", "claude-opus-5-6", ".claude/CLAUDE.md", "SUGGESTION MODE"):
         if forbidden in aux_json:
             _fail("auxiliary.auxiliary_fast", f"[auxiliary-fast] leaked '{forbidden}'", aux_json[:200])
     for hit in _scan_wire_body(aux_wire, scan_tools=True, scan_envelopes=True):
         _fail("auxiliary.auxiliary_fast", f"[auxiliary-fast] wire leak '{hit['rule']}' at {hit['location']}", hit["snippet"])
+
+    # 5b. standalone single-turn auxiliary-fast (e.g. session_title, 0 tools): official CLI shell, no truncation.
+    st_req = {
+        "model": "auxiliary-fast",
+        "max_tokens": 128,
+        "system": "Name this coding session concisely in JSON.",
+        "messages": [{"role": "user", "content": "<session>Refactored gateway routing and fixed memory leak.</session>"}],
+    }
+    evidence.cases_checked += 1
+    st_shaped, st_binding, _ = active.shape(OFFLINE_CANDIDATE, deepcopy(st_req), "auxiliary-fast")
+    st_wire = active.project(OFFLINE_CANDIDATE, st_shaped)
+    st_reason, st_viols = active.audit(OFFLINE_CANDIDATE, st_shaped, st_wire, original=st_req, binding=st_binding)
+    evidence.wire_assertions_checked += 1
+    st_sys = _wire_first_system_text(st_wire)
+    st_user = "\n".join(_wire_user_texts(st_wire))
+    if st_reason is not None:
+        _fail("auxiliary.auxiliary_fast_standalone", f"[auxiliary-fast standalone] route audit rejected request: {st_reason}", str(st_viols[:2])[:160])
+    if "<identity>" not in st_sys or "<USER_REQUEST>" not in st_user or "Refactored gateway routing" not in st_user:
+        _fail("auxiliary.auxiliary_fast_standalone", "[auxiliary-fast standalone] missing official CLI shell or content", (st_sys + " " + st_user)[:220])
+    if agy_evidence.cli_mode and ("<guidelines>" not in st_sys or "<additional_instructions>" not in st_sys):
+        _fail("auxiliary.auxiliary_fast_standalone", "[auxiliary-fast standalone] missing official CLI shell sections", st_sys[:220])
 
     # 6. Wire auditor MUST reject skip_thought_signature_validator fail-closed!
     sentinel_wire = {

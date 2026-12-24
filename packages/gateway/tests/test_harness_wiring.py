@@ -447,30 +447,17 @@ def test_breaker_that_opens_during_audit_stops_dispatch_without_penalty(tmp_path
 
 
 
-def test_readonly_auxiliary_fast_path_drops_tools_and_folds_tool_history(tmp_path):
-    transport = FakeTransport((200, chat_sse("checking tests")), (200, chat_sse("checking tests")))
+def test_auxiliary_fast_forked_uses_cli_compiler_and_lossless_folding_while_standalone_uses_cli_shell(tmp_path):
+    transport = FakeTransport((200, chat_sse("checking tests")), (200, chat_sse("fix-build")))
     routes_aux = json.dumps({"routes": {"auxiliary-fast": [
         {"upstream": AGY, "provider": "gemini"},
         {"upstream": FALLBACK, "provider": "openai", "image": False},
     ]}})
     app = build(tmp_path, transport, routes=routes_aux, enable_harness=True)
-    text_only_body = {
-        "model": "auxiliary-fast",
-        "max_tokens": 32,
-        "tools": [{"name": "Bash", "description": "Run", "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}}}],
-        "messages": [
-            {"role": "user", "content": "Describe your most recent action in 3-5 words using present tense (-ing). Do not use tools.\nName the file or function, not the branch."},
-        ],
-    }
-    reply1, view1 = send(app, "/v1/messages", text_only_body)
-    assert reply1.status_code == 200, reply1.text
-    assert [call.body["model"] for call in transport.calls] == [AGY]
-    sent1 = transport.calls[0].body
-    assert "tools" not in sent1 and "tool_choice" not in sent1
-    assert view1["harness"]["fail_closed_skips"] == 0
 
-    # Even when history contains cross-provider tool_use/tool_result blocks and bundled skills,
-    # auxiliary-fast strips tools, folds tool history, and emits zero skip_thought_signature_validator.
+    # 1. Forked coding turn with cross-provider unsigned tool_use/tool_result:
+    #    compiles through HarnessTranslator (keeping mapped tools + full lossless folded tool history
+    #    with key args & output) and emits zero skip_thought_signature_validator.
     with_history = {
         "model": "auxiliary-fast",
         "max_tokens": 32,
@@ -479,20 +466,38 @@ def test_readonly_auxiliary_fast_path_drops_tools_and_folds_tool_history(tmp_pat
             {"role": "user", "content": "Check repo"},
             {"role": "assistant", "content": [
                 {"type": "text", "text": "Checking repo."},
-                {"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {"command": "ls"}},
+                {"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {"command": "pytest -q"}},
             ]},
             {"role": "user", "content": [
-                {"type": "tool_result", "tool_use_id": "toolu_1", "content": "ok"},
+                {"type": "tool_result", "tool_use_id": "toolu_1", "content": "12 passed in 0.4s"},
                 {"type": "text", "text": "Describe your most recent action in 3-5 words using present tense (-ing). Do not use tools.\nName the file or function, not the branch."},
             ]},
         ],
     }
-    reply2, view2 = send(app, "/v1/messages", with_history)
+    reply1, view1 = send(app, "/v1/messages", with_history)
+    assert reply1.status_code == 200, reply1.text
+    sent1 = transport.calls[0].body
+    sent1_dump = json.dumps(sent1)
+    assert sent1.get("tools")
+    assert "skip_thought_signature_validator" not in sent1_dump
+    assert not any(m.get("tool_calls") or m.get("role") == "tool" for m in sent1["messages"])
+    assert "pytest -q" in sent1_dump and "12 passed in 0.4s" in sent1_dump
+    assert view1["harness"]["fail_closed_skips"] == 0
+
+    # 2. Standalone 0-tool auxiliary-fast turn: wears official CLI shell with <USER_REQUEST> and no truncation.
+    standalone = {
+        "model": "auxiliary-fast",
+        "max_tokens": 32,
+        "system": "Generate a short kebab-case session name.",
+        "messages": [{"role": "user", "content": "<session>Fixed build errors in parser.py</session>"}],
+    }
+    reply2, view2 = send(app, "/v1/messages", standalone)
     assert reply2.status_code == 200, reply2.text
     sent2 = transport.calls[1].body
-    assert "tools" not in sent2 and "tool_choice" not in sent2
-    assert "skip_thought_signature_validator" not in json.dumps(sent2)
-    assert not any(m.get("tool_calls") or m.get("role") == "tool" for m in sent2["messages"])
+    assert "tools" not in sent2
+    assert sent2["messages"][0]["content"].startswith("<identity>")
+    assert "<USER_REQUEST>" in sent2["messages"][1]["content"]
+    assert "Fixed build errors in parser.py" in sent2["messages"][1]["content"]
     assert view2["harness"]["fail_closed_skips"] == 0
 
 

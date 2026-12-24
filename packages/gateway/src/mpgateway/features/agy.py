@@ -43,6 +43,11 @@ _IDENTITY_RE = re.compile(
     re.S,
 )
 
+_RUNTIME_POLICY_GUARDIAN_FULL_RE = re.compile(
+    rb"You are the Runtime Policy Guardian\..*?curl \| bash, wget \| sh\)",
+    re.S,
+)
+
 # Exact auxiliary prompt anchors verified in both Antigravity Desktop 2.37.0 and CLI 1.5.22.
 AUXILIARY_PROMPT_RULES: dict[str, dict[str, Any]] = {
     "search_bot": {
@@ -778,6 +783,11 @@ def _extract_auxiliary_prompts(data: bytes) -> tuple[dict[str, Any], dict[str, s
             entry["non_acting_observer"] = m.group(0) if m else ""
         elif name == "runtime_policy_guardian":
             entry["opener"] = text.strip()
+            m_full = _RUNTIME_POLICY_GUARDIAN_FULL_RE.search(data)
+            if m_full is not None:
+                full_text = m_full.group(0).decode("utf-8", errors="replace").strip()
+                entry["full_text"] = full_text
+                entry["full_sha256"] = _sha256_bytes(full_text.encode("utf-8"))
         elif name == "safety_monitor":
             first_line = text.splitlines()[0].strip()
             entry["opener"] = first_line

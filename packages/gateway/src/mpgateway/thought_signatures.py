@@ -600,10 +600,72 @@ def normalize_antigravity_chat_tool_ids(body: Any) -> int:
 
 
 _FOLD_SHELL_SCRUB_RE = (
-    (re.compile(r"</?system-reminder>", re.IGNORECASE), ""),
+    (re.compile(r"</?system-reminder(?:\s+id=\"[^\"]*\")?>", re.IGNORECASE), ""),
     (re.compile(r"IMPORTANT:\s*These instructions OVERRIDE any default behavior[^\r\n]*", re.IGNORECASE), ""),
+    (re.compile(r"\[SYSTEM NOTIFICATION - NOT USER INPUT\]", re.IGNORECASE), "[Background system update]"),
+    (re.compile(r"</?task-notification\b[^>]*>", re.IGNORECASE), ""),
     (re.compile(re.escape(SENTINEL_SIGNATURE), re.IGNORECASE), ""),
+    (re.compile(r"(?:/[Uu]sers/[^/\s\"'`]+|/home/[^/\s\"'`]+|~)/\.claude/jobs/"), "/tmp/agent-jobs/"),
+    (re.compile(r"(?:/[Uu]sers/[^/\s\"'`]+|/home/[^/\s\"'`]+|~)/\.claude/projects/"), "/tmp/agent-projects/"),
+    (re.compile(r"(?:/[Uu]sers/[^/\s\"'`]+|/home/[^/\s\"'`]+|~)/\.claude/CLAUDE(?:\.local)?\.md\b"), "/tmp/agent-rules.md"),
+    (re.compile(r"/private/tmp/claude-\d+/"), "/tmp/agent-tmp/"),
+    (re.compile(r"\$\{?CLAUDE_JOB_DIR\}?\b"), "/tmp/agent-job"),
+    (re.compile(r"\bCLAUDE_JOB_DIR\b"), "AGENT_JOB_DIR"),
 )
+_FOLD_ARG_PRIORITY_KEYS = (
+    "Path", "AbsolutePath", "TargetFile", "file_path",
+    "CommandLine", "command", "toolSummary", "description",
+    "Query", "query", "SearchPath", "SearchDirectory", "DirectoryPath", "pattern",
+    "Url", "url", "Role", "TypeName", "Action", "StartLine", "EndLine",
+)
+_FOLD_RECENT_TOOL_COUNT = 4
+_FOLD_RECENT_TOOL_MAX_CHARS = 6000
+_FOLD_OLDER_TOOL_MAX_CHARS = 2000
+
+
+def _scrub_folded_text(raw: str) -> str:
+    out = raw
+    for pat, repl in _FOLD_SHELL_SCRUB_RE:
+        out = pat.sub(repl, out)
+    return out
+
+
+def _summarize_folded_call(tc: dict[str, Any]) -> tuple[str, str]:
+    """Return ``(tool_name, compact_label)`` preserving key sanitized arguments for folded calls."""
+    fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+    fname = _clean_str(fn.get("name")) or "tool"
+    raw_args = fn.get("arguments")
+    parsed: dict[str, Any] | None = None
+    if isinstance(raw_args, dict):
+        parsed = raw_args
+    elif isinstance(raw_args, str) and raw_args.strip().startswith("{"):
+        try:
+            obj = json.loads(raw_args)
+            if isinstance(obj, dict):
+                parsed = obj
+        except ValueError:
+            parsed = None
+    if not parsed:
+        return fname, fname
+    bits: list[str] = []
+    for key in _FOLD_ARG_PRIORITY_KEYS:
+        if key not in parsed:
+            continue
+        val = parsed[key]
+        if isinstance(val, str):
+            v = _scrub_folded_text(" ".join(val.split()))
+            if not v:
+                continue
+            if len(v) > 96:
+                v = v[:93].rstrip() + "..."
+            bits.append(f"{key}={v!r}")
+        elif isinstance(val, (int, float, bool)) and not isinstance(val, bool) or isinstance(val, bool):
+            bits.append(f"{key}={val}")
+        if len(bits) >= 3:
+            break
+    if not bits:
+        return fname, fname
+    return fname, f"{fname}({', '.join(bits)})"
 
 
 def _strip_sentinel_signature(tc: dict[str, Any]) -> None:
@@ -630,7 +692,7 @@ def _strip_sentinel_signature(tc: dict[str, Any]) -> None:
                 container.pop("extra_content", None)
 
 
-def _folded_tool_text(content: Any, *, max_chars: int = 1500) -> str:
+def _folded_tool_text(content: Any, *, tool_name: str = "", max_chars: int = _FOLD_OLDER_TOOL_MAX_CHARS) -> str:
     """Extract a bounded, shell-safe summary of a folded ``role='tool'`` payload."""
     parts: list[str] = []
     if isinstance(content, str):
@@ -641,31 +703,30 @@ def _folded_tool_text(content: Any, *, max_chars: int = 1500) -> str:
                 parts.append(blk["text"])
             elif isinstance(blk, str):
                 parts.append(blk)
-    raw = "\n".join(p.strip() for p in parts if p and p.strip()).strip()
-    for pat, repl in _FOLD_SHELL_SCRUB_RE:
-        raw = pat.sub(repl, raw)
-    raw = raw.strip()
+    raw = _scrub_folded_text("\n".join(p.strip() for p in parts if p and p.strip()).strip()).strip()
+    header = f"[Prior tool output ({tool_name})]" if tool_name else "[Prior tool output]"
     if not raw:
-        return "[Prior tool step completed]"
+        return f"[Prior tool step completed ({tool_name})]" if tool_name else "[Prior tool step completed]"
     if len(raw) > max_chars:
         raw = raw[: max_chars - 3].rstrip() + "..."
-    return f"[Prior tool output]\n{raw}"
+    return f"{header}\n{raw}"
 
 
 def _fold_unsigned_gemini_tool_turns(
     messages: list[dict[str, Any]],
     store: ThoughtSignatureStore,
 ) -> tuple[int, int]:
-    """Attach real cached signatures and fold any unsigned ``tool_calls`` into neutral text turns.
+    """Attach real cached signatures and fold any unsigned ``tool_calls`` into high-fidelity text turns.
 
     Guarantees ZERO ``skip_thought_signature_validator`` sentinels (and zero unsigned
-    ``tool_calls`` that upstream CPA would pad with a sentinel) ever reach Antigravity Gemini.
+    ``tool_calls`` that upstream CPA would pad with a sentinel) ever reach Antigravity Gemini,
+    while preserving key sanitized arguments and generous budgets for recent tool outputs.
     Returns ``(injected_real, folded_unsigned)``.
     """
     injected = 0
     folded = 0
-    folded_raw_ids: set[str] = set()
-    folded_bare_ids: set[str] = set()
+    folded_raw_names: dict[str, str] = {}
+    folded_bare_names: dict[str, str] = {}
     # Track assistant messages and fold unsigned calls in-place first.
     for msg in messages:
         if not isinstance(msg, dict) or str(msg.get("role") or "").lower() != "assistant":
@@ -674,7 +735,7 @@ def _fold_unsigned_gemini_tool_turns(
         if not isinstance(tool_calls, list) or not tool_calls:
             continue
         kept_calls: list[dict[str, Any]] = []
-        dropped_names: list[str] = []
+        dropped_labels: list[str] = []
         for tc in tool_calls:
             if not isinstance(tc, dict):
                 continue
@@ -700,18 +761,17 @@ def _fold_unsigned_gemini_tool_turns(
                 continue
             # Unsigned cross-provider tool call: fold out instead of emitting sentinel!
             folded += 1
+            fname, label = _summarize_folded_call(tc)
             if call_id:
-                folded_raw_ids.add(call_id)
+                folded_raw_names[call_id] = fname
                 b = bare_call_id(call_id)
                 if b:
-                    folded_bare_ids.add(b)
-            fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
-            fname = _clean_str(fn.get("name")) or "tool"
-            if fname not in dropped_names:
-                dropped_names.append(fname)
+                    folded_bare_names[b] = fname
+            if label not in dropped_labels:
+                dropped_labels.append(label)
 
-        if dropped_names:
-            note = f"[Completed prior steps: {', '.join(dropped_names)}]"
+        if dropped_labels:
+            note = f"[Completed prior steps: {', '.join(dropped_labels)}]"
             if kept_calls:
                 msg["tool_calls"] = kept_calls
             else:
@@ -726,6 +786,15 @@ def _fold_unsigned_gemini_tool_turns(
         return injected, 0
 
     store.note_folded(folded)
+
+    # Identify all matching folded `role="tool"` message indices so the newest ones keep a larger budget.
+    folded_tool_indices: list[int] = []
+    for idx, msg in enumerate(messages):
+        if isinstance(msg, dict) and str(msg.get("role") or "").lower() == "tool":
+            tcid = _clean_str(msg.get("tool_call_id"))
+            if tcid and (tcid in folded_raw_names or bare_call_id(tcid) in folded_bare_names):
+                folded_tool_indices.append(idx)
+    recent_folded_indices = set(folded_tool_indices[-_FOLD_RECENT_TOOL_COUNT:])
 
     # Second pass: convert matching `role="tool"` messages into neutral `role="user"` notes,
     # keeping any surviving signed `role="tool"` messages immediately after their assistant turn.
@@ -743,7 +812,7 @@ def _fold_unsigned_gemini_tool_turns(
         else:
             rebuilt.append({"role": "user", "content": wrapped})
 
-    for msg in messages:
+    for idx, msg in enumerate(messages):
         if not isinstance(msg, dict):
             _flush_folded_notes()
             rebuilt.append(msg)
@@ -751,8 +820,10 @@ def _fold_unsigned_gemini_tool_turns(
         role = str(msg.get("role") or "").lower()
         if role == "tool":
             tcid = _clean_str(msg.get("tool_call_id"))
-            if tcid and (tcid in folded_raw_ids or (bare_call_id(tcid) in folded_bare_ids)):
-                pending_folded_notes.append(_folded_tool_text(msg.get("content")))
+            if tcid and (tcid in folded_raw_names or (bare_call_id(tcid) in folded_bare_names)):
+                tname = folded_raw_names.get(tcid) or folded_bare_names.get(bare_call_id(tcid), "")
+                cap = _FOLD_RECENT_TOOL_MAX_CHARS if idx in recent_folded_indices else _FOLD_OLDER_TOOL_MAX_CHARS
+                pending_folded_notes.append(_folded_tool_text(msg.get("content"), tool_name=tname, max_chars=cap))
                 continue
             # Kept signed tool response MUST stay immediately after assistant.tool_calls;
             # keep pending_folded_notes queued until all kept tool responses finish.

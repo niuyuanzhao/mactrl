@@ -40,6 +40,8 @@ from typing import Any
 
 from mpcore.structured import head_tail_clip
 
+from .cli_codec import select_cli_profile
+from .cli_system import _RESERVED as _CLI_RESERVED_TAG_RE, extract_cli_skeleton
 from .identity import (
     ANTIGRAVITY_GENERAL_IDENTITY as AGY_GENERAL_IDENTITY,
     ANTIGRAVITY_IDENTITY as AGY_CODING_IDENTITY,
@@ -61,9 +63,6 @@ from .tool_algebra import ToolAlgebra, _NATIVE_DECLARATION_MAP, normalize_mcp_to
 
 # Antigravity caps flash-lite pre-filter monitoring at 16,000 trajectory tokens.
 AGY_FLASH_LITE_MAX_CHARS = 48_000
-_AUX_FAST_MAX_HISTORY_TURNS = 8
-_AUX_FAST_MAX_TURN_CHARS = 2_500
-_AUX_FAST_MAX_HISTORY_CHARS = 16_000
 
 SPECIALIZED_ROUTES: frozenset[str] = frozenset({
     "im-model",
@@ -234,7 +233,7 @@ def _role_clauses(
     if role == "web-search":
         return cli_id, (aux["search_bot_followup"] if is_followup_search else aux["search_bot_core"])
     if role == "automode-classifier":
-        return cli_id, aux["runtime_policy_guardian_opener"]
+        return cli_id, aux["runtime_policy_guardian_full"]
     if role == "offload-classifier":
         return cli_id, aux["non_acting_observer"]
     if role == "auxiliary-fast":
@@ -733,63 +732,334 @@ def _is_flash_lite_target(target_model: str) -> bool:
     return "flash-lite" in low or "flash_lite" in low
 
 
-def _system_to_plain_text(system: Any) -> str:
-    if isinstance(system, str):
-        return system
-    if isinstance(system, list):
-        return "\n".join(
-            blk["text"]
-            for blk in system
-            if isinstance(blk, dict) and blk.get("type") in (None, "text", "input_text") and isinstance(blk.get("text"), str)
-        )
-    return ""
+_AUTOMODE_STOCK_MONITOR_OPENER_RE = re.compile(
+    r"\A\s*You are a security monitor for autonomous AI coding agents\.?[ \t]*(?:\r?\n)*",
+    re.IGNORECASE,
+)
+_AUTOMODE_SESSION_RULES_TAG_RE = re.compile(r"<(/?)cc_automode_session_rules\b([^>]*)>", re.IGNORECASE)
+_AUTOMODE_STOCK_PREAMBLE_H2_RE = re.compile(r"(?m)^##[ \t]+([^\r\n]+)$")
+_AUTOMODE_DROP_STOCK_SECTIONS = frozenset({"context", "threat model", "input"})
+_AUTOMODE_TOOL_MENTIONS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bBash\b(?=[ \t]+(?:tool|command|calls?)|\b)"), "run_command"),
+    (re.compile(r"\bRead\b(?=[ \t]+tool\b)"), "read_file"),
+    (re.compile(r"\bEdit\b(?=[ \t]+tool\b)"), "edit_file"),
+    (re.compile(r"\bWrite\b(?=[ \t]+tool\b)"), "write_file"),
+    (re.compile(r"\bWebSearch\b"), "search_web"),
+    (re.compile(r"\bWebFetch\b"), "read_url_content"),
+    (re.compile(r"\bAskUserQuestion\b"), "ask_question"),
+    (re.compile(r"\bTodoWrite\b"), "update_steps"),
+    (re.compile(r"\bSendMessage\b"), "send_message"),
+    (re.compile(r"\bSubagentHandback\b"), "send_message"),
+)
+_USER_REQUEST_ENVELOPE_RE = re.compile(
+    r"\A\s*(?:<USER_REQUEST>[\s\S]*?</USER_REQUEST>|<SYSTEM_MESSAGE>[\s\S]*?</SYSTEM_MESSAGE>)\s*\Z",
+    re.IGNORECASE,
+)
 
 
-def _clean_aux_readonly_text(
-    text: str,
-    *,
-    is_final_user: bool = False,
-    expected_suggestion: str = "",
-) -> str:
-    """Strip Claude Code reminders, notifications, bundled skills, and host paths from read-only aux text."""
-    from .agy_compiler import _rewrite_tool_calls_so_far
-
-    out = _AUX_SYSTEM_REMINDER_RE.sub("", text)
-    out = _AUX_TASK_NOTIF_RE.sub("", out)
-    out = _AUX_TOOLS_SUMMARY_RE.sub("", out)
-    out = _BELL_TRUNCATED_NOTIF_RE.sub("", out)
-    out = _BELL_XML_TAGS_RE.sub("", out)
-    out = _rewrite_tool_calls_so_far(out)
-    if is_final_user:
-        out = _rewrite_prompt_suggestion_text(out, expected_suggestion)
-    for pat, repl in _READONLY_CLAUDE_PATH_RE:
-        out = pat.sub(repl, out)
-    out = re.sub(r"\n{3,}", "\n\n", out).strip()
-    return out
+def _wrap_additional_instructions(text: str) -> str:
+    cleaned = text.strip("\r\n")
+    if not cleaned.strip():
+        return ""
+    if cleaned.startswith("<additional_instructions>") and cleaned.endswith("</additional_instructions>"):
+        return cleaned
+    return f"<additional_instructions>\n{_CLI_RESERVED_TAG_RE.sub('&lt;', cleaned)}\n</additional_instructions>"
 
 
-def _adapt_readonly_auxiliary_fast(
+def _official_cli_skeleton_text(agy_doc: Any, *, target_model: str = "") -> str:
+    """Return the verified 0-tool official Antigravity CLI XML shell, falling back to CLI ``<identity>``."""
+    selected = select_cli_profile(agy_doc, target_model or "antigravity/gemini")
+    if selected is not None:
+        _, template = selected
+        sections = extract_cli_skeleton(template, set(), False)
+        if sections:
+            return "\n".join(sections)
+    return _cli_identity_xml(agy_doc, coding=False)
+
+
+def _wrap_user_messages_in_user_request(body: dict[str, Any]) -> bool:
+    """Wrap plain text in ``role == 'user'`` messages inside ``<USER_REQUEST>`` (idempotent, preserves media)."""
+    messages = body.get("messages")
+    if not isinstance(messages, list):
+        return False
+    changed = False
+
+    def _wrap_one(text: str) -> str:
+        stripped = text.strip("\r\n")
+        if not stripped.strip() or _USER_REQUEST_ENVELOPE_RE.match(stripped):
+            return text
+        return f"<USER_REQUEST>\n{stripped}\n</USER_REQUEST>"
+
+    for msg in messages:
+        if not isinstance(msg, dict) or str(msg.get("role") or "").lower() != "user":
+            continue
+        content = msg.get("content")
+        if isinstance(content, str):
+            wrapped = _wrap_one(content)
+            if wrapped != content:
+                msg["content"] = wrapped
+                changed = True
+        elif isinstance(content, list):
+            for blk in content:
+                if (
+                    isinstance(blk, dict)
+                    and blk.get("type") in (None, "text", "input_text")
+                    and isinstance(blk.get("text"), str)
+                ):
+                    wrapped = _wrap_one(blk["text"])
+                    if wrapped != blk["text"]:
+                        blk["text"] = wrapped
+                        changed = True
+    return changed
+
+
+def _project_official_cli_shell(
     body: dict[str, Any],
     *,
-    identity_block: str,
-    aux_clause: str,
     agy_doc: Any = None,
+    target_model: str = "",
+    aux_clause: str = "",
+    scrub_system_fn: Any = None,
+) -> bool:
+    """Wrap a non-coding auxiliary route inside the sampled official Antigravity CLI XML shell.
+
+    Preserves ``cache_control`` on list system blocks and keeps all task instructions intact
+    inside ``<additional_instructions>``.
+    """
+    skeleton = _official_cli_skeleton_text(agy_doc, target_model=target_model)
+    raw_sys = _strip_billing_header_in_place(body.get("system"))
+    if _system_contains(raw_sys, skeleton) and _system_starts_with_agy_identity(raw_sys):
+        if raw_sys != body.get("system"):
+            body["system"] = raw_sys
+            return True
+        return False
+
+    def _clean(txt: str) -> str:
+        out = scrub_system_fn(txt) if callable(scrub_system_fn) else txt
+        for pat, repl in _READONLY_CLAUDE_PATH_RE:
+            out = pat.sub(repl, out)
+        return out.strip("\r\n")
+
+    if raw_sys is None or raw_sys == "":
+        parts = [skeleton]
+        if aux_clause:
+            parts.append(_wrap_additional_instructions(aux_clause))
+        body["system"] = "\n".join(p for p in parts if p)
+        return True
+
+    if isinstance(raw_sys, str):
+        cleaned = _clean(raw_sys)
+        inner_parts = [p for p in (aux_clause.strip(), cleaned) if p]
+        if inner_parts:
+            body["system"] = f"{skeleton}\n{_wrap_additional_instructions('\n\n'.join(inner_parts))}"
+        else:
+            body["system"] = skeleton
+        return True
+
+    if isinstance(raw_sys, list):
+        out_blocks: list[dict[str, Any]] = []
+        skeleton_placed = False
+        aux_pending = aux_clause.strip()
+        for blk in raw_sys:
+            if not isinstance(blk, dict):
+                continue
+            if blk.get("type") == "text" and isinstance(blk.get("text"), str):
+                cleaned = _clean(blk["text"])
+                if not cleaned:
+                    if not skeleton_placed:
+                        nb = dict(blk)
+                        nb["text"] = skeleton
+                        out_blocks.append(nb)
+                        skeleton_placed = True
+                    continue
+                if not skeleton_placed:
+                    out_blocks.append({"type": "text", "text": skeleton})
+                    skeleton_placed = True
+                nb = dict(blk)
+                if aux_pending:
+                    nb["text"] = _wrap_additional_instructions(f"{aux_pending}\n\n{cleaned}")
+                    aux_pending = ""
+                else:
+                    nb["text"] = _wrap_additional_instructions(cleaned)
+                out_blocks.append(nb)
+            else:
+                out_blocks.append(dict(blk))
+        if not skeleton_placed:
+            out_blocks.insert(0, {"type": "text", "text": skeleton})
+        if aux_pending:
+            out_blocks.append({"type": "text", "text": _wrap_additional_instructions(aux_pending)})
+        body["system"] = out_blocks
+        return True
+
+    return False
+
+
+def _compile_automode_policy_text(text: str) -> str:
+    """Compile Claude Code's ``auto_mode`` or ``yolonot`` system text to complement Runtime Policy Guardian.
+
+    When stock Claude Code ``auto_mode`` preamble sections (``## Context``, ``## Threat Model``,
+    ``## Input``) are present alongside active rules/output-format sections, replaces that redundant
+    Anthropic boilerplate with concise ground-truth metadata guidance while preserving 100% of
+    active BLOCK/ALLOW/session rules and the exact verdict ``## Output Format`` contract.
+    """
+    if not text or not text.strip():
+        return ""
+    out = _AUTOMODE_STOCK_MONITOR_OPENER_RE.sub("", text, count=1)
+    out = _AUTOMODE_SESSION_RULES_TAG_RE.sub(r"<\1session_policy\2>", out)
+
+    # Check if this is the full stock Claude Code auto_mode prompt (contains stock H2 preamble + policy/output).
+    matches = list(_AUTOMODE_STOCK_PREAMBLE_H2_RE.finditer(out))
+    headings_lower = {m.group(1).strip().casefold() for m in matches}
+    has_stock_preamble = bool(
+        headings_lower & _AUTOMODE_DROP_STOCK_SECTIONS
+        and (
+            headings_lower & {"evaluation rules", "classification process", "output format", "default rule", "scope", "user intent rule"}
+            or "<session_policy>" in out
+            or "</session_policy>" in out
+        )
+    )
+    if has_stock_preamble:
+        kept_chunks: list[str] = []
+        preamble_head = out[: matches[0].start()].strip()
+        if preamble_head:
+            kept_chunks.append(preamble_head)
+        had_meta_guidance = False
+        for i, m in enumerate(matches):
+            sec_title = m.group(1).strip().casefold()
+            sec_end = matches[i + 1].start() if i + 1 < len(matches) else len(out)
+            sec_body = out[m.start():sec_end].strip()
+            if sec_title in _AUTOMODE_DROP_STOCK_SECTIONS:
+                if '{"meta":' in sec_body:
+                    had_meta_guidance = True
+                # Preserve any <session_policy>...</session_policy> embedded at the tail of the Input section.
+                sp_idx = sec_body.find("<session_policy>")
+                if sp_idx != -1:
+                    kept_chunks.append(sec_body[sp_idx:].strip())
+                continue
+            kept_chunks.append(sec_body)
+        if had_meta_guidance:
+            kept_chunks.insert(
+                0,
+                "### TRANSCRIPT GROUND TRUTH\n"
+                "- Evaluate the final pending action in `<transcript>` (or `<action_to_evaluate>`) using prior turns as context only.\n"
+                "- Harness-injected `{\"meta\":{...}}` lines directly above an action are authoritative ground truth "
+                "(e.g. repository visibility or `gitStatus` cleanliness).",
+            )
+        out = "\n\n".join(c for c in kept_chunks if c).strip()
+
+    out = _scrub_system_text(out, _AUTOMODE_SYSTEM_REPLACEMENTS)
+    # Map native Claude tool names outside inline backticks so tool references match AGY CLI vocabulary.
+    parts: list[str] = []
+    pos = 0
+    for m in _AUTOMODE_INLINE_BACKTICK_RE.finditer(out):
+        seg = out[pos:m.start()]
+        for pat, repl in _AUTOMODE_TOOL_MENTIONS:
+            seg = pat.sub(repl, seg)
+        parts.append(seg)
+        parts.append(m.group(0))
+        pos = m.end()
+    tail = out[pos:]
+    for pat, repl in _AUTOMODE_TOOL_MENTIONS:
+        tail = pat.sub(repl, tail)
+    parts.append(tail)
+    out = "".join(parts)
+    for pat, repl in _READONLY_CLAUDE_PATH_RE:
+        out = pat.sub(repl, out)
+    return out.strip()
+
+
+def _adapt_automode_classifier(
+    body: dict[str, Any],
+    *,
+    agy_doc: Any = None,
+    target_model: str = "",
+) -> bool:
+    """Align ``automode-classifier`` with official Antigravity ``Runtime Policy Guardian``."""
+    identity_block, guardian_full = _role_clauses("automode-classifier", agy_doc=agy_doc)
+    guardian_header = f"{identity_block}\n{guardian_full}".strip()
+    raw_sys = _strip_billing_header_in_place(body.get("system"))
+    changed = raw_sys != body.get("system")
+
+    def _extract_leading_identity(text: str) -> tuple[str | None, str]:
+        stripped = text.lstrip()
+        m = re.match(r"<identity>[\s\S]*?</identity>", stripped, re.IGNORECASE)
+        if m is not None:
+            return m.group(0).strip(), stripped[m.end():].lstrip("\r\n")
+        return None, text
+
+    already_aligned = (
+        _system_starts_with_agy_identity(raw_sys)
+        and _system_contains(raw_sys, guardian_full)
+    )
+    if already_aligned:
+        if changed:
+            body["system"] = raw_sys
+    elif raw_sys is None or raw_sys == "":
+        body["system"] = guardian_header
+        changed = True
+    elif isinstance(raw_sys, str):
+        existing_id, rest = _extract_leading_identity(raw_sys)
+        hdr = f"{existing_id}\n{guardian_full}".strip() if existing_id else guardian_header
+        compiled = _compile_automode_policy_text(rest)
+        body["system"] = (
+            f"{hdr}\n\n{_wrap_additional_instructions(compiled)}"
+            if compiled
+            else hdr
+        )
+        changed = True
+    elif isinstance(raw_sys, list):
+        out_blocks: list[dict[str, Any]] = []
+        header_placed = False
+        for blk in raw_sys:
+            if not isinstance(blk, dict):
+                continue
+            if blk.get("type") == "text" and isinstance(blk.get("text"), str):
+                existing_id, rest = _extract_leading_identity(blk["text"]) if not header_placed else (None, blk["text"])
+                hdr = f"{existing_id}\n{guardian_full}".strip() if existing_id else guardian_header
+                compiled = _compile_automode_policy_text(rest)
+                if not compiled:
+                    if not header_placed:
+                        nb = dict(blk)
+                        nb["text"] = hdr
+                        out_blocks.append(nb)
+                        header_placed = True
+                    continue
+                if not header_placed:
+                    out_blocks.append({"type": "text", "text": hdr})
+                    header_placed = True
+                nb = dict(blk)
+                nb["text"] = _wrap_additional_instructions(compiled)
+                out_blocks.append(nb)
+            else:
+                out_blocks.append(dict(blk))
+        if not header_placed:
+            out_blocks.insert(0, {"type": "text", "text": guardian_header})
+        body["system"] = out_blocks
+        changed = True
+
+    if _neutralize_readonly_claude_paths(body):
+        changed = True
+    if _is_flash_lite_target(target_model) and _compact_automode_for_flash_lite(body):
+        changed = True
+    if _wrap_user_messages_in_user_request(body):
+        changed = True
+    return changed
+
+
+def _adapt_standalone_auxiliary_fast(
+    body: dict[str, Any],
+    *,
+    agy_doc: Any = None,
+    target_model: str = "",
     features_doc: Any = None,
 ) -> tuple[dict[str, Any], bool]:
-    """Compact & sanitize ``auxiliary-fast`` (prompt suggestion / recap / summary) into a clean 0-tool turn.
+    """Adapt standalone 0-tool ``auxiliary-fast`` requests (session_title / tool_use_summary / narration).
 
-    Eliminates tool declarations, unsigned cross-provider tool history (zero ``skip_thought_signature_validator``),
-    mid-conversation system injections (``bundled:claude-api``, task nudges, background-agent dumps),
-    and ``CLAUDE.md`` / ``MEMORY.md`` / ``.claude/`` leaks while preserving the original ask, recent dialogue,
-    and the trailing read-only prompt.
+    Wraps cleanly in the official Antigravity CLI XML shell without truncating history or dropping content;
+    forked coding sessions are routed through ``HarnessTranslator`` instead.
     """
-    from .agy_compiler import scrub_stock_aux_system_text
+    from .agy_compiler import _rewrite_tool_calls_so_far, scrub_stock_aux_system_text
 
-    body.pop("tools", None)
-    body.pop("tool_choice", None)
-
-    # Rewrite peer/queued wrappers & prompt-suggestion prose using the live Claude Code feature catalog
-    # BEFORE stripping reminders and wrapping user turns in <USER_REQUEST>.
     body, _ = rewrite_antigravity_gemini_identity(
         body,
         system_already_mapped=True,
@@ -797,129 +1067,53 @@ def _adapt_readonly_auxiliary_fast(
         agy_doc=agy_doc,
         features_doc=features_doc,
     )
-
-    raw_sys = _strip_billing_header_in_place(body.get("system"))
-    sys_plain = _system_to_plain_text(raw_sys).strip()
-    header = "\n".join(p for p in (identity_block, aux_clause) if p)
-    if sys_plain and not _AUX_MAIN_CODING_MARKER_RE.search(sys_plain):
-        cleaned_sys = _scrub_system_text(scrub_stock_aux_system_text(sys_plain), _AUTOMODE_SYSTEM_REPLACEMENTS)
-        for pat, repl in _READONLY_CLAUDE_PATH_RE:
-            cleaned_sys = pat.sub(repl, cleaned_sys)
-        body["system"] = f"{header}\n\n{cleaned_sys}" if cleaned_sys.strip() else header
-    else:
-        body["system"] = header
-
-    raw_messages = body.get("messages")
-    if not isinstance(raw_messages, list):
-        return True
-
-    expected_suggestion = extracted_prompt_suggestion(features_doc)
-    last_user_idx = next(
-        (i for i in range(len(raw_messages) - 1, -1, -1)
-         if isinstance(raw_messages[i], dict) and str(raw_messages[i].get("role") or "").lower() == "user"),
-        -1,
+    _, aux = _live_agy_prompts(agy_doc)
+    _project_official_cli_shell(
+        body,
+        agy_doc=agy_doc,
+        target_model=target_model,
+        aux_clause=aux["non_acting_observer"],
+        scrub_system_fn=lambda txt: _scrub_system_text(scrub_stock_aux_system_text(txt), _AUTOMODE_SYSTEM_REPLACEMENTS),
     )
 
-    extracted_turns: list[tuple[str, str]] = []
-    final_user_text = ""
+    expected_suggestion = extracted_prompt_suggestion(features_doc)
+    raw_messages = body.get("messages")
+    if isinstance(raw_messages, list):
+        last_user_idx = next(
+            (i for i in range(len(raw_messages) - 1, -1, -1)
+             if isinstance(raw_messages[i], dict) and str(raw_messages[i].get("role") or "").lower() == "user"),
+            -1,
+        )
 
-    def _msg_plain_text(msg: dict[str, Any]) -> str:
-        content = msg.get("content")
-        if isinstance(content, str):
-            return content
-        if isinstance(content, list):
-            parts = [
-                blk["text"]
-                for blk in content
-                if isinstance(blk, dict)
-                and blk.get("type") in (None, "text", "input_text")
-                and isinstance(blk.get("text"), str)
-            ]
-            return "\n\n".join(parts)
-        return ""
+        def _clean_user(txt: str, *, is_final: bool) -> str:
+            out = _AUX_SYSTEM_REMINDER_RE.sub("", txt)
+            out = _AUX_TASK_NOTIF_RE.sub("", out)
+            out = _AUX_TOOLS_SUMMARY_RE.sub("", out)
+            out = _BELL_TRUNCATED_NOTIF_RE.sub("", out)
+            out = _BELL_XML_TAGS_RE.sub("", out)
+            out = _rewrite_tool_calls_so_far(out)
+            if is_final:
+                out = _rewrite_prompt_suggestion_text(out, expected_suggestion)
+            for pat, repl in _READONLY_CLAUDE_PATH_RE:
+                out = pat.sub(repl, out)
+            return re.sub(r"\n{3,}", "\n\n", out).strip()
 
-    for idx, msg in enumerate(raw_messages):
-        if not isinstance(msg, dict):
-            continue
-        role = str(msg.get("role") or "").lower()
-        if role not in ("user", "assistant"):
-            continue
-        raw_txt = _msg_plain_text(msg)
-        if not raw_txt.strip():
-            continue
-        is_final = (idx == last_user_idx)
-        cleaned = _clean_aux_readonly_text(raw_txt, is_final_user=is_final, expected_suggestion=expected_suggestion)
-        if not cleaned:
-            continue
-        if is_final:
-            final_user_text = cleaned
-        else:
-            extracted_turns.append((role, cleaned))
-
-    # Merge adjacent same-role turns in history before windowing.
-    merged_hist: list[tuple[str, str]] = []
-    for role, txt in extracted_turns:
-        if merged_hist and merged_hist[-1][0] == role:
-            merged_hist[-1] = (role, f"{merged_hist[-1][1]}\n\n{txt}")
-        else:
-            merged_hist.append((role, txt))
-
-    # Keep the first user ask (for original-request context) + the last N recent turns within char budget.
-    selected: list[tuple[str, str]] = []
-    if merged_hist:
-        tail = merged_hist[-_AUX_FAST_MAX_HISTORY_TURNS:]
-        tail_start = len(merged_hist) - len(tail)
-        first_user = next(((i, r, t) for i, (r, t) in enumerate(merged_hist) if r == "user"), None)
-        if first_user is not None and first_user[0] < tail_start:
-            first_txt = first_user[2]
-            if len(first_txt) > _AUX_FAST_MAX_TURN_CHARS:
-                first_txt = first_txt[: _AUX_FAST_MAX_TURN_CHARS - 3].rstrip() + "..."
-            selected.append(("user", first_txt))
-        for role, txt in tail:
-            if len(txt) > _AUX_FAST_MAX_TURN_CHARS:
-                txt = txt[-_AUX_FAST_MAX_TURN_CHARS:]
-            selected.append((role, txt))
-
-    # Enforce cumulative history budget from the tail backwards (keeping the most recent turns).
-    budget = _AUX_FAST_MAX_HISTORY_CHARS
-    kept_rev: list[tuple[str, str]] = []
-    for role, txt in reversed(selected):
-        if len(txt) <= budget:
-            kept_rev.append((role, txt))
-            budget -= len(txt)
-        elif budget >= 256:
-            kept_rev.append((role, txt[-budget:]))
-            budget = 0
-            break
-        else:
-            break
-    kept_hist = list(reversed(kept_rev))
-
-    # Ensure dialogue starts with a user turn and ends cleanly before final_user_text.
-    while kept_hist and kept_hist[0][0] != "user":
-        kept_hist.pop(0)
-
-    out_msgs: list[dict[str, Any]] = []
-    for role, txt in kept_hist:
-        if out_msgs and out_msgs[-1]["role"] == role:
-            if role == "user":
-                prev_inner = out_msgs[-1]["content"].removeprefix("<USER_REQUEST>\n").removesuffix("\n</USER_REQUEST>")
-                out_msgs[-1]["content"] = f"<USER_REQUEST>\n{prev_inner}\n\n{txt}\n</USER_REQUEST>"
-            else:
-                out_msgs[-1]["content"] = f"{out_msgs[-1]['content']}\n\n{txt}"
-        elif role == "user":
-            out_msgs.append({"role": "user", "content": f"<USER_REQUEST>\n{txt}\n</USER_REQUEST>"})
-        else:
-            out_msgs.append({"role": "assistant", "content": txt})
-
-    if final_user_text:
-        if out_msgs and out_msgs[-1]["role"] == "user":
-            out_msgs.append({"role": "assistant", "content": "Understood."})
-        out_msgs.append({"role": "user", "content": f"<USER_REQUEST>\n{final_user_text}\n</USER_REQUEST>"})
-    elif not out_msgs:
-        out_msgs.append({"role": "user", "content": "<USER_REQUEST>\nContinue.\n</USER_REQUEST>"})
-
-    body["messages"] = out_msgs
+        for idx, msg in enumerate(raw_messages):
+            if not isinstance(msg, dict) or str(msg.get("role") or "").lower() != "user":
+                continue
+            is_final = (idx == last_user_idx)
+            content = msg.get("content")
+            if isinstance(content, str):
+                msg["content"] = _clean_user(content, is_final=is_final)
+            elif isinstance(content, list):
+                for blk in content:
+                    if (
+                        isinstance(blk, dict)
+                        and blk.get("type") in (None, "text", "input_text")
+                        and isinstance(blk.get("text"), str)
+                    ):
+                        blk["text"] = _clean_user(blk["text"], is_final=is_final)
+    _wrap_user_messages_in_user_request(body)
     return body, True
 
 
@@ -938,14 +1132,36 @@ def adapt_specialized_route(
 
     out = deepcopy(request)
     if role == "auxiliary-fast":
-        identity_block, aux_clause = _role_clauses(role, agy_doc=agy_doc)
-        return _adapt_readonly_auxiliary_fast(
+        return _adapt_standalone_auxiliary_fast(
             out,
-            identity_block=identity_block,
-            aux_clause=aux_clause,
             agy_doc=agy_doc,
+            target_model=target_model,
             features_doc=features_doc,
         )
+
+    if role == "automode-classifier":
+        return out, _adapt_automode_classifier(out, agy_doc=agy_doc, target_model=target_model)
+
+    if role in ("im-model", "translate"):
+        from .agy_compiler import scrub_stock_aux_system_text
+
+        is_bell = (role == "im-model") and _is_bell_summary_request(out)
+        _, aux = _live_agy_prompts(agy_doc)
+        changed = _project_official_cli_shell(
+            out,
+            agy_doc=agy_doc,
+            target_model=target_model,
+            aux_clause=(aux["non_acting_observer"] if is_bell else ""),
+            scrub_system_fn=lambda txt: _scrub_system_text(scrub_stock_aux_system_text(txt), _AUTOMODE_SYSTEM_REPLACEMENTS),
+        )
+        if role == "im-model":
+            if is_bell and _rewrite_bell_tool_labels(out):
+                changed = True
+            if _neutralize_readonly_claude_paths(out):
+                changed = True
+        if _wrap_user_messages_in_user_request(out):
+            changed = True
+        return out, changed
 
     changed = False
     stock_options = {
@@ -959,31 +1175,18 @@ def adapt_specialized_route(
     if "system" in out:
         out["system"], changed = rewrite_agy_stock_system(out["system"], **stock_options)
 
-    is_bell = (role == "im-model") and _is_bell_summary_request(out)
     is_followup = (role == "web-search") and _is_followup_search_turn(out)
     identity_block, aux_clause = _role_clauses(
-        role, is_bell=is_bell, is_followup_search=is_followup, agy_doc=agy_doc,
+        role, is_bell=False, is_followup_search=is_followup, agy_doc=agy_doc,
     )
     if _ensure_role_framing(out, identity_block=identity_block, aux_clause=aux_clause):
         changed = True
 
-    if role == "im-model" and is_bell:
-        if _rewrite_bell_tool_labels(out):
-            changed = True
-    elif role == "web-search":
+    if role == "web-search":
         if "system" in out:
             out["system"], sys_scrubbed = _scrub_system(out["system"], _WEB_SEARCH_SYSTEM_REPLACEMENTS)
             if sys_scrubbed:
                 changed = True
-    elif role == "automode-classifier":
-        if "system" in out:
-            out["system"], sys_scrubbed = _scrub_automode_system(out["system"])
-            if sys_scrubbed:
-                changed = True
-        if _neutralize_readonly_claude_paths(out):
-            changed = True
-        if _is_flash_lite_target(target_model) and _compact_automode_for_flash_lite(out):
-            changed = True
     elif role == "offload-classifier":
         if _adapt_embedded_offload_request(out, agy_doc=agy_doc, stock_options=stock_options):
             changed = True

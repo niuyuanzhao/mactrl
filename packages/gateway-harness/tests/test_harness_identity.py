@@ -597,35 +597,54 @@ Respond in Claude-voice."""
         self.assertNotIn("NOT real user input", b2_txt)
         self.assertIn("[called update_steps]", b2_txt)
 
-        # auxiliary-fast: strips tools, system reminders, mid-system bundled skills, and tool history
+        # translate: official CLI XML shell + preserved instructions + <USER_REQUEST>
+        tr_req = {
+            "model": "translate",
+            "system": [{"type": "text", "text": "Translate faithfully.", "cache_control": {"type": "ephemeral"}}],
+            "messages": [{"role": "user", "content": "Proposition 2 holds."}],
+        }
+        tr_out, tr_changed = adapt_specialized_route(tr_req, role="translate")
+        self.assertTrue(tr_changed)
+        tr_sys = "\n".join(b["text"] for b in tr_out["system"])
+        self.assertIn("<identity>", tr_sys)
+        self.assertIn("<additional_instructions>", tr_sys)
+        self.assertIn("Translate faithfully.", tr_sys)
+        self.assertEqual(tr_out["system"][-1]["cache_control"], {"type": "ephemeral"})
+        self.assertEqual(tr_out["messages"][0]["content"], "<USER_REQUEST>\nProposition 2 holds.\n</USER_REQUEST>")
+
+        # automode-classifier: full official Runtime Policy Guardian + compiled stock auto_mode preamble
+        auto_full_req = {
+            "model": "automode-classifier",
+            "system": (
+                "You are a security monitor for autonomous AI coding agents.\n\n"
+                "## Context\nClaude Code runs commands.\n\n"
+                "## Threat Model\nPrevent harm.\n\n"
+                "## Input\n<cc_automode_session_rules>\nALLOW: git status via Bash.\n</cc_automode_session_rules>\n\n"
+                "## Output Format\n<block>yes</block><category>Rule</category><reason>[Rule] short</reason>\n<block>no</block>"
+            ),
+            "messages": [{"role": "user", "content": "<transcript>git status</transcript>"}],
+        }
+        auto_full_out, _ = adapt_specialized_route(auto_full_req, role="automode-classifier")
+        self.assertIn("You are the Runtime Policy Guardian.", auto_full_out["system"])
+        self.assertIn("WHAT CONSTITUTES ACTUAL DANGER", auto_full_out["system"])
+        self.assertIn("<session_policy>", auto_full_out["system"])
+        self.assertIn("<block>yes</block>", auto_full_out["system"])
+        self.assertNotIn("cc_automode_session_rules", auto_full_out["system"])
+        self.assertNotIn("## Threat Model", auto_full_out["system"])
+        self.assertIn("<USER_REQUEST>", auto_full_out["messages"][0]["content"])
+
+        # standalone 0-tool auxiliary-fast: official CLI shell, <USER_REQUEST>, no truncation
         aux_req = {
             "model": "auxiliary-fast",
-            "system": [{"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."}],
-            "tools": [{"name": "Bash", "description": "Run", "input_schema": {"type": "object", "properties": {}}}],
-            "messages": [
-                {"role": "user", "content": [
-                    {"type": "text", "text": "<system-reminder>\nContents of /home/fixture/.claude/CLAUDE.md:\nSecret.\n</system-reminder>"},
-                    {"type": "text", "text": "Fix tests."},
-                ]},
-                {"role": "assistant", "content": [
-                    {"type": "text", "text": "Running tests."},
-                    {"type": "tool_use", "id": "toolu_x", "name": "Bash", "input": {"command": "pytest"}},
-                ]},
-                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_x", "content": "passed"}]},
-                {"role": "system", "content": "Path: bundled:claude-api\nUse claude-opus-5-6"},
-                {"role": "assistant", "content": "All tests pass."},
-                {"role": "user", "content": "Recap progress in 1 sentence."},
-            ],
+            "system": "Name this coding session concisely in JSON.",
+            "messages": [{"role": "user", "content": "<session>Fixed build errors in parser.py</session>"}],
         }
         aux_out, aux_changed = adapt_specialized_route(aux_req, role="auxiliary-fast")
         self.assertTrue(aux_changed)
-        self.assertNotIn("tools", aux_out)
         self.assertIn("<identity>", aux_out["system"])
-        aux_dump = str(aux_out)
-        for forbidden in ("bundled:claude-api", "claude-opus-5-6", "CLAUDE.md", "tool_use", "tool_result"):
-            self.assertNotIn(forbidden, aux_dump)
-        self.assertIn("Fix tests.", aux_dump)
-        self.assertIn("Recap progress in 1 sentence.", aux_dump)
+        self.assertIn("<additional_instructions>", aux_out["system"])
+        self.assertIn("<USER_REQUEST>", aux_out["messages"][0]["content"])
+        self.assertIn("Fixed build errors in parser.py", aux_out["messages"][0]["content"])
 
 
 if __name__ == "__main__":

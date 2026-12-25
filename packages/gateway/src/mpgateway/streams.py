@@ -433,7 +433,10 @@ class _RawFold:
             if self.capture is not None and not self.capture_done and isinstance(choices, list) and any(
                 isinstance(c, dict) and isinstance(c.get("delta"), dict) and c["delta"].get("tool_calls") for c in choices
             ):
-                delta.captures.append({"choices": choices})
+                cap_event: dict[str, Any] = {"choices": choices}
+                if isinstance(obj.get("model"), str):
+                    cap_event["model"] = obj["model"]
+                delta.captures.append(cap_event)
             if self.failure is not None:
                 continue
             if kind == "error" or obj.get("type") == "error" or obj.get("error") is not None:

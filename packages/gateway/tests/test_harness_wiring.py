@@ -480,6 +480,8 @@ def test_auxiliary_fast_forked_uses_cli_compiler_and_lossless_folding_while_stan
     sent1_dump = json.dumps(sent1)
     assert sent1.get("tools")
     assert "skip_thought_signature_validator" not in sent1_dump
+    assert "[Completed prior steps:" not in sent1_dump
+    assert "run_command(" not in sent1_dump
     assert not any(m.get("tool_calls") or m.get("role") == "tool" for m in sent1["messages"])
     assert "pytest -q" in sent1_dump and "12 passed in 0.4s" in sent1_dump
     assert view1["harness"]["fail_closed_skips"] == 0
@@ -639,5 +641,66 @@ def test_stream_continuation_intercepts_and_folds_with_trailing_system_messages(
             assert [entry["id"] for entry in native_calls] == ["call_w2"]
             assert [entry["function"]["name"] for entry in native_calls] == ["write_to_file"]
             assert not any("call_w2__s" in json.dumps(row) for row in folded)
+
+    asyncio.run(run())
+
+
+def test_cpa_no_extra_content_antigravity_gemini_preserves_multi_turn_tool_calls(tmp_path):
+    """End-to-end /v1/messages replay when CPA omits extra_content on Antigravity Gemini SSE."""
+    call = {
+        "index": 0, "id": "call_cpa_replay_1", "type": "function",
+        "function": {
+            "name": "write_to_file",
+            "arguments": json.dumps({"TargetFile": "/repo/out.txt", "CodeContent": "line2\n", "Append": True}),
+        },
+    }
+    wire = f"data: {json.dumps({'choices': [{'index': 0, 'delta': {'tool_calls': [call]}, 'finish_reason': 'tool_calls'}]})}\n\ndata: [DONE]\n\n".encode()
+
+    def read_tools(blob):
+        aggregator = MessageAggregator(model="main")
+        for event, raw in SseParser().feed_raw(blob):
+            if event is not None:
+                data = json.loads(event.data)
+                aggregator.feed(AnthropicEvent(data["type"], data, raw))
+        return [block for block in aggregator.result()["content"] if block.get("type") == "tool_use"]
+
+    transport = FakeTransport((200, wire), (200, chat_sse("Appended via replay.")))
+    app = build(tmp_path, transport, routes=routes(), enable_harness=True)
+    headers = {"x-claude-code-session-id": "sess-cpa-replay-live"}
+    body = {
+        "model": "main", "stream": True, "max_tokens": 64, "tools": _standard_claude_tools(),
+        "messages": [{"role": "user", "content": "Append line2."}],
+    }
+
+    async def run():
+        async with client(app) as session:
+            first = await session.post("/v1/messages", json=body, headers=headers)
+            assert first.status_code == 200, first.text
+            first_tools = read_tools(first.content)
+            assert [(b["name"], b["id"]) for b in first_tools] == [("Read", "call_cpa_replay_1__s1")]
+            body["messages"] += [
+                {"role": "assistant", "content": first_tools},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call_cpa_replay_1__s1", "content": "     1\tline1"}]},
+            ]
+            second = await session.post("/v1/messages", json=body, headers=headers)
+            assert second.headers["x-ucp-harness-intercept"] == "1" and len(transport.calls) == 1
+            second_tools = read_tools(second.content)
+            assert second_tools[0]["name"] == "Edit" and second_tools[0]["id"] == "call_cpa_replay_1__s2"
+            body["messages"] += [
+                {"role": "assistant", "content": second_tools},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call_cpa_replay_1__s2", "content": "Wrote result."}]},
+            ]
+            third = await session.post("/v1/messages", json=body, headers=headers)
+            assert third.status_code == 200 and "Appended via replay." in third.text and len(transport.calls) == 2
+            outgoing = transport.calls[-1].body
+            assert "skip_thought_signature_validator" not in json.dumps(outgoing)
+            native_calls = next(row["tool_calls"] for row in outgoing["messages"] if row["role"] == "assistant")
+            assert [entry["id"] for entry in native_calls] == ["call_cpa_replay_1"]
+            assert [entry["function"]["name"] for entry in native_calls] == ["write_to_file"]
+            view = (await session.get("/__routes")).json()
+            ts = view["thought_signatures"]
+            assert ts["recorded"] >= 1 and ts["recorded_upstream_replay"] >= 1
+            assert ts["upstream_replay_kept"] >= 1 and ts["folded"] == 0
+            assert view["harness"]["fail_closed_skips"] == 0
 
     asyncio.run(run())

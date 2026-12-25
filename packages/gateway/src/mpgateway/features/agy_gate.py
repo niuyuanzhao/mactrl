@@ -1832,6 +1832,8 @@ def _check_specialized_and_regression_cases(
         _fail("auxiliary.auxiliary_fast", "[auxiliary-fast] forked coding turn missing official CLI tools", str(_wire_tool_names(aux_wire))[:120])
     if "skip_thought_signature_validator" in aux_json or "tool_calls" in aux_json:
         _fail("auxiliary.auxiliary_fast", "[auxiliary-fast] emitted unsigned tool_calls or skip_thought_signature_validator", aux_json[:200])
+    if "[Completed prior steps:" in aux_json or "read_file(" in aux_json or "view_file(" in aux_json:
+        _fail("auxiliary.auxiliary_fast", "[auxiliary-fast] emitted imitable folded pseudo-call syntax", aux_json[:200])
     if "/tmp/app.py" not in aux_json or "print('fixed')" not in aux_json or "Keep patches concise." not in aux_json:
         _fail("auxiliary.auxiliary_fast", "[auxiliary-fast] lossless folded tool history or guideline context was dropped", aux_json[:240])
     for forbidden in ("bundled:claude-api", "claude-opus-5-6", ".claude/CLAUDE.md", "SUGGESTION MODE"):

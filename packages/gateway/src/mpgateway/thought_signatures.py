@@ -5,6 +5,8 @@ Chat request. Diagnostics expose counts only; the cache uses 0600 persistence.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
+import hashlib
 import json
 import logging
 import math
@@ -24,9 +26,15 @@ _LOGGER = logging.getLogger(__name__)
 VERSION = "thought-signatures-v1"
 MAX_ENTRIES = int(os.environ.get("UCP_THOUGHT_SIGNATURES_MAX", "16384"))
 TTL_SECONDS = float(os.environ.get("UCP_THOUGHT_SIGNATURES_TTL_S", "86400"))
+# CPA 8.x purges its bbolt antigravity reasoning-replay cache after 3600s;
+# stay safely inside that window so expired upstream entries fold instead of
+# hitting a CPA cache miss and falling back to CPA's sentinel signature.
+UPSTREAM_REPLAY_TTL_SECONDS = float(os.environ.get("UCP_UPSTREAM_REPLAY_TTL_S", "3300"))
+UPSTREAM_REPLAY_MODE = "upstream_replay"
 SENTINEL_SIGNATURE = "skip_thought_signature_validator"
 _ID_PREFIXES = ("toolu_", "call_", "fc_")
 _AGY_MODEL_PREFIXES = ("antigravity/", "antigravity-")
+_EFFORT_SUFFIX_RE = re.compile(r"\([^)]*\)$")
 
 
 def _clean_str(value: Any) -> str:
@@ -35,6 +43,14 @@ def _clean_str(value: Any) -> str:
 
 def _is_valid_signature(sig: str) -> bool:
     return bool(sig) and sig.lower() != SENTINEL_SIGNATURE
+
+
+def _session_fingerprint(session_key: Any) -> str:
+    """Return a short non-sensitive digest for session scoping, or ``""`` if absent."""
+    raw = _clean_str(session_key)
+    if not raw:
+        return ""
+    return hashlib.sha256(raw.encode("utf-8", errors="ignore")).hexdigest()[:16]
 
 
 def bare_call_id(call_id: Any) -> str:
@@ -94,6 +110,20 @@ def is_antigravity_claude_model(model_id: Any, request_model: Any = None) -> boo
     return False
 
 
+def canonical_antigravity_gemini_model(model_id: Any, request_model: Any = None) -> str:
+    """Return canonical ``antigravity/<species>`` for Antigravity Gemini models, else ``""``."""
+    if is_antigravity_claude_model(model_id, request_model):
+        return ""
+    for value in (model_id, request_model):
+        low = _clean_str(value).lower()
+        for prefix in _AGY_MODEL_PREFIXES:
+            if low.startswith(prefix):
+                rest = _EFFORT_SUFFIX_RE.sub("", low[len(prefix):]).strip()
+                if rest and not rest.startswith("claude"):
+                    return f"antigravity/{rest}"
+    return ""
+
+
 class ThoughtSignatureStore:
     """Thread-safe, restart-persistent ``tool_call_id -> thought_signature`` cache."""
 
@@ -103,12 +133,24 @@ class ThoughtSignatureStore:
         *,
         max_entries: int | None = None,
         ttl_seconds: float | None = None,
+        upstream_replay_ttl_seconds: float | None = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self.path = Path(path) if path is not None else None
         self.max_entries = MAX_ENTRIES if max_entries is None else int(max_entries)
         self.ttl_seconds = TTL_SECONDS if ttl_seconds is None else float(ttl_seconds)
-        if self.max_entries < 1 or not math.isfinite(self.ttl_seconds) or self.ttl_seconds < 0:
+        self.upstream_replay_ttl_seconds = (
+            UPSTREAM_REPLAY_TTL_SECONDS
+            if upstream_replay_ttl_seconds is None
+            else float(upstream_replay_ttl_seconds)
+        )
+        if (
+            self.max_entries < 1
+            or not math.isfinite(self.ttl_seconds)
+            or self.ttl_seconds < 0
+            or not math.isfinite(self.upstream_replay_ttl_seconds)
+            or self.upstream_replay_ttl_seconds < 0
+        ):
             raise ValueError("Invalid thought signature cache limits")
         self._clock = clock
         self.lock = threading.RLock()
@@ -116,7 +158,14 @@ class ThoughtSignatureStore:
         self._bare: dict[str, str] = {}
         self._oldest_at: float | None = None
         self._stamp: tuple[int, int] | None = None
-        self.counts: dict[str, int] = {"recorded": 0, "injected": 0, "misses": 0, "folded": 0}
+        self.counts: dict[str, int] = {
+            "recorded": 0,
+            "recorded_upstream_replay": 0,
+            "injected": 0,
+            "upstream_replay_kept": 0,
+            "misses": 0,
+            "folded": 0,
+        }
         self.error: str | None = None
         self._background = False
         self._version = 0
@@ -130,6 +179,22 @@ class ThoughtSignatureStore:
             return st.st_mtime_ns, st.st_size
         except OSError:
             return None
+
+    def _entry_ttl(self, item: Mapping[str, Any]) -> float:
+        if item.get("mode") == UPSTREAM_REPLAY_MODE:
+            return min(self.ttl_seconds, self.upstream_replay_ttl_seconds)
+        return self.ttl_seconds
+
+    @staticmethod
+    def _is_valid_entry(item: Any) -> bool:
+        if not isinstance(item, dict):
+            return False
+        at = item.get("at")
+        if type(at) not in (int, float) or not math.isfinite(at):
+            return False
+        if item.get("mode") == UPSTREAM_REPLAY_MODE:
+            return bool(canonical_antigravity_gemini_model(item.get("model")))
+        return _is_valid_signature(_clean_str(item.get("sig")))
 
     def _rebuild_index(self) -> None:
         bare: dict[str, str] = {}
@@ -160,9 +225,24 @@ class ThoughtSignatureStore:
                 cid = _clean_str(key)
                 if not cid or not isinstance(item, dict):
                     continue
-                sig = _clean_str(item.get("sig"))
                 at = item.get("at")
-                if _is_valid_signature(sig) and type(at) in (int, float) and math.isfinite(at):
+                if type(at) not in (int, float) or not math.isfinite(at):
+                    continue
+                if item.get("mode") == UPSTREAM_REPLAY_MODE:
+                    model = canonical_antigravity_gemini_model(item.get("model"))
+                    if model:
+                        entry: dict[str, Any] = {
+                            "mode": UPSTREAM_REPLAY_MODE,
+                            "model": model,
+                            "at": float(at),
+                        }
+                        sess = _clean_str(item.get("session"))
+                        if sess:
+                            entry["session"] = sess
+                        entries[cid] = entry
+                    continue
+                sig = _clean_str(item.get("sig"))
+                if _is_valid_signature(sig):
                     entries[cid] = {"sig": sig, "at": float(at)}
         self._entries = entries
         self._stamp = stamp
@@ -177,7 +257,7 @@ class ThoughtSignatureStore:
         fresh = {
             k: v
             for k, v in self._entries.items()
-            if (now - float(v.get("at") or 0.0)) <= self.ttl_seconds and _is_valid_signature(_clean_str(v.get("sig")))
+            if self._is_valid_entry(v) and (now - float(v.get("at") or 0.0)) <= self._entry_ttl(v)
         }
         if len(fresh) > self.max_entries:
             keep = sorted(fresh, key=lambda k: float(fresh[k].get("at") or 0.0))[-self.max_entries :]
@@ -227,12 +307,23 @@ class ThoughtSignatureStore:
         with self.lock:
             return {"error": self.error, **self._writer.status()}
 
+    def _lookup_entry_locked(self, cid: str) -> dict[str, Any] | None:
+        assert self._entries is not None
+        item = self._entries.get(cid)
+        if item is None:
+            b = bare_call_id(cid)
+            mapped = self._bare.get(b) if b else None
+            if mapped is not None:
+                item = self._entries.get(mapped)
+        return item
+
     def record(self, call_id: str, signature: str) -> bool:
         """Record a real ``thought_signature`` for ``call_id``.
 
         Validates non-empty strings, strips whitespace, ignores the
         ``skip_thought_signature_validator`` sentinel, and indexes both raw
         ``call_id`` and its bare suffix (stripping ``toolu_``/``call_``/``fc_``).
+        Upgrades any earlier ``upstream_replay`` marker for the same ``call_id``.
         """
         cid = _clean_str(call_id)
         sig = _clean_str(signature)
@@ -254,8 +345,61 @@ class ThoughtSignatureStore:
             self.counts["recorded"] += 1
         return True
 
+    def record_upstream_replay(
+        self,
+        call_id: str,
+        *,
+        model: Any,
+        session_key: Any = None,
+    ) -> bool:
+        """Record that CPA's server-side Antigravity Gemini reasoning-replay cache holds ``call_id``.
+
+        Only accepts canonical Antigravity Gemini models and never downgrades an
+        existing non-expired real inline ``thought_signature`` entry.
+        """
+        cid = _clean_str(call_id)
+        canonical = canonical_antigravity_gemini_model(model)
+        if not cid or not canonical:
+            return False
+        sess = _session_fingerprint(session_key)
+        now = float(self._clock())
+        with self.lock:
+            self._load()
+            assert self._entries is not None
+            existing = self._entries.get(cid)
+            if (
+                existing is not None
+                and existing.get("mode") != UPSTREAM_REPLAY_MODE
+                and _is_valid_signature(_clean_str(existing.get("sig")))
+                and (now - float(existing.get("at") or 0.0)) <= self.ttl_seconds
+            ):
+                return False
+            entry: dict[str, Any] = {
+                "mode": UPSTREAM_REPLAY_MODE,
+                "model": canonical,
+                "at": now,
+            }
+            if sess:
+                entry["session"] = sess
+            self._entries[cid] = entry
+            b = bare_call_id(cid)
+            if b:
+                self._bare[b] = cid
+            if self._oldest_at is None or now < self._oldest_at:
+                self._oldest_at = now
+            min_ttl = min(self.ttl_seconds, self.upstream_replay_ttl_seconds)
+            if len(self._entries) > self.max_entries or (now - self._oldest_at) > min_ttl:
+                self._prune(now)
+            self._save()
+            self.counts["recorded"] += 1
+            self.counts["recorded_upstream_replay"] += 1
+        return True
+
     def get(self, call_id: str) -> str | None:
-        """Look up a non-expired real signature for ``call_id`` (raw or bare prefix match)."""
+        """Look up a non-expired real inline wire signature for ``call_id`` (raw or bare prefix match).
+
+        Never returns internal ``upstream_replay`` markers.
+        """
         cid = _clean_str(call_id)
         if not cid:
             with self.lock:
@@ -265,15 +409,11 @@ class ThoughtSignatureStore:
         with self.lock:
             self._load()
             assert self._entries is not None
-            if self._oldest_at is not None and (now - self._oldest_at) > self.ttl_seconds:
+            min_ttl = min(self.ttl_seconds, self.upstream_replay_ttl_seconds)
+            if self._oldest_at is not None and (now - self._oldest_at) > min_ttl:
                 self._prune(now)
-            item = self._entries.get(cid)
-            if item is None:
-                b = bare_call_id(cid)
-                mapped = self._bare.get(b) if b else None
-                if mapped is not None:
-                    item = self._entries.get(mapped)
-            if item is None:
+            item = self._lookup_entry_locked(cid)
+            if item is None or item.get("mode") == UPSTREAM_REPLAY_MODE:
                 self.counts["misses"] += 1
                 return None
             sig = _clean_str(item.get("sig"))
@@ -285,19 +425,82 @@ class ThoughtSignatureStore:
             self.counts["injected"] += 1
             return sig
 
-    def status(self) -> dict[str, Any]:
-        """Return counts ONLY (never exposes signature strings or call IDs)."""
+    def resolve(
+        self,
+        call_id: str,
+        *,
+        target_model: Any = None,
+        session_key: Any = None,
+    ) -> tuple[str | None, bool]:
+        """Resolve ``call_id`` for an outgoing Antigravity Gemini Chat request.
+
+        Returns ``(inline_sig, is_upstream_replay)``:
+        - ``(sig, False)`` when a real wire signature is cached (attach it inline).
+        - ``(None, True)`` when CPA's server-side reasoning-replay cache holds the real
+          Google signature for the same Antigravity Gemini model & session within TTL
+          (preserve the ``tool_call`` without emitting any sentinel).
+        - ``(None, False)`` otherwise (cross-provider / cross-model / cross-session /
+          expired — caller must fold the tool call out rather than risk a sentinel).
+        """
+        cid = _clean_str(call_id)
+        if not cid:
+            with self.lock:
+                self.counts["misses"] += 1
+            return None, False
+        want_model = canonical_antigravity_gemini_model(target_model)
+        want_sess = _session_fingerprint(session_key)
         now = float(self._clock())
         with self.lock:
             self._load()
             assert self._entries is not None
-            if self._oldest_at is not None and (now - self._oldest_at) > self.ttl_seconds:
+            min_ttl = min(self.ttl_seconds, self.upstream_replay_ttl_seconds)
+            if self._oldest_at is not None and (now - self._oldest_at) > min_ttl:
+                self._prune(now)
+            item = self._lookup_entry_locked(cid)
+            if item is None:
+                self.counts["misses"] += 1
+                return None, False
+            at = float(item.get("at") or 0.0)
+            if (now - at) > self._entry_ttl(item):
+                self._prune(now)
+                self.counts["misses"] += 1
+                return None, False
+            if item.get("mode") == UPSTREAM_REPLAY_MODE:
+                entry_model = canonical_antigravity_gemini_model(item.get("model"))
+                entry_sess = _clean_str(item.get("session"))
+                if not entry_model or not want_model or entry_model != want_model:
+                    self.counts["misses"] += 1
+                    return None, False
+                if entry_sess != want_sess:
+                    self.counts["misses"] += 1
+                    return None, False
+                self.counts["injected"] += 1
+                self.counts["upstream_replay_kept"] += 1
+                return None, True
+            sig = _clean_str(item.get("sig"))
+            if not _is_valid_signature(sig):
+                self._prune(now)
+                self.counts["misses"] += 1
+                return None, False
+            self.counts["injected"] += 1
+            return sig, False
+
+    def status(self) -> dict[str, Any]:
+        """Return counts ONLY (never exposes signature strings, session IDs, or call IDs)."""
+        now = float(self._clock())
+        with self.lock:
+            self._load()
+            assert self._entries is not None
+            min_ttl = min(self.ttl_seconds, self.upstream_replay_ttl_seconds)
+            if self._oldest_at is not None and (now - self._oldest_at) > min_ttl:
                 self._prune(now)
             return {
                 "version": VERSION,
                 "entries": len(self._entries),
                 "recorded": self.counts["recorded"],
+                "recorded_upstream_replay": self.counts["recorded_upstream_replay"],
                 "injected": self.counts["injected"],
+                "upstream_replay_kept": self.counts["upstream_replay_kept"],
                 "misses": self.counts["misses"],
                 "folded": self.counts["folded"],
                 "error": self._writer.status().get("error", self.error),
@@ -335,13 +538,36 @@ def _record_with_optional_transform(
     return count
 
 
+def _record_upstream_replay_with_optional_transform(
+    store: ThoughtSignatureStore,
+    raw_id: str,
+    model: str,
+    session_key: Any = None,
+    id_transform: Callable[[str], str | None] | None = None,
+) -> int:
+    count = 0
+    if store.record_upstream_replay(raw_id, model=model, session_key=session_key):
+        count += 1
+    if callable(id_transform):
+        try:
+            mapped = _clean_str(id_transform(raw_id))
+        except Exception:  # noqa: BLE001
+            mapped = ""
+        if mapped and mapped != _clean_str(raw_id) and bare_call_id(mapped) != bare_call_id(raw_id):
+            if store.record_upstream_replay(mapped, model=model, session_key=session_key):
+                count += 1
+    return count
+
+
 def capture_chat_response(
     data: Any,
     *,
     store: ThoughtSignatureStore,
     id_transform: Callable[[str], str | None] | None = None,
+    request_model: Any = None,
+    session_key: Any = None,
 ) -> int:
-    """Capture ``thought_signature`` values from a non-streaming OpenAI Chat response."""
+    """Capture inline ``thought_signature``s (or CPA upstream-replay markers) from a non-streaming Chat reply."""
     if not isinstance(data, dict):
         if hasattr(data, "model_dump"):
             try:
@@ -353,6 +579,7 @@ def capture_chat_response(
     choices = data.get("choices")
     if not isinstance(choices, list):
         return 0
+    replay_model = canonical_antigravity_gemini_model(request_model, data.get("model"))
     captured = 0
     for choice in choices:
         if not isinstance(choice, dict):
@@ -368,9 +595,15 @@ def capture_chat_response(
             if not isinstance(tc, dict):
                 continue
             call_id = _clean_str(tc.get("id"))
+            if not call_id:
+                continue
             sig = extract_thought_signature(tc) or msg_sig
-            if call_id and sig:
+            if sig:
                 captured += _record_with_optional_transform(store, call_id, sig, id_transform)
+            elif replay_model:
+                captured += _record_upstream_replay_with_optional_transform(
+                    store, call_id, replay_model, session_key=session_key, id_transform=id_transform
+                )
     return captured
 
 
@@ -379,7 +612,11 @@ class ChatSSECapture:
 
     Tracks ``tool_calls[i].index -> call_id`` across streamed delta chunks so
     signatures arriving on either the opening chunk or a follow-up delta chunk
-    with the same index are always captured.
+    with the same index are always captured. For Antigravity Gemini streams over
+    CPA ``/v1/chat/completions`` (which omits ``extra_content`` on the wire while
+    persisting real Google signatures in CPA's server-side reasoning-replay cache),
+    records an ``upstream_replay`` marker that is upgraded in place if an inline
+    wire signature arrives on a subsequent chunk.
     """
 
     def __init__(
@@ -387,14 +624,19 @@ class ChatSSECapture:
         store: ThoughtSignatureStore,
         *,
         id_transform: Callable[[str], str | None] | None = None,
+        request_model: Any = None,
+        session_key: Any = None,
         max_frame_bytes: int = 16 * 1024 * 1024,
     ) -> None:
         self._store = store
         self._id_transform = id_transform
+        self._request_model = request_model
+        self._session_key = session_key
         self._parser = SseParser(max_frame_bytes=max_frame_bytes)
         self._done = False
         self._index_to_id: dict[tuple[int, int], str] = {}
         self._index_to_pending_sig: dict[tuple[int, int], str] = {}
+        self._recorded_replay_ids: set[str] = set()
         self.captured = 0
 
     def feed_chunk(self, chunk: bytes | bytearray | str) -> int:
@@ -443,6 +685,7 @@ class ChatSSECapture:
         choices = event.get("choices")
         if not isinstance(choices, list):
             return
+        replay_model = canonical_antigravity_gemini_model(self._request_model, event.get("model"))
         for choice_pos, choice in enumerate(choices):
             if not isinstance(choice, dict):
                 continue
@@ -461,6 +704,7 @@ class ChatSSECapture:
                 raw_idx = tc.get("index")
                 idx = (choice_idx, raw_idx if type(raw_idx) is int else pos)
                 call_id = _clean_str(tc.get("id"))
+                recorded_inline = False
                 if call_id:
                     self._index_to_id[idx] = call_id
                     pending_sig = self._index_to_pending_sig.pop(idx, None)
@@ -468,6 +712,7 @@ class ChatSSECapture:
                         self.captured += _record_with_optional_transform(
                             self._store, call_id, pending_sig, self._id_transform
                         )
+                        recorded_inline = True
                 sig = extract_thought_signature(tc) or delta_sig
                 if sig:
                     known_id = call_id or self._index_to_id.get(idx)
@@ -475,8 +720,23 @@ class ChatSSECapture:
                         self.captured += _record_with_optional_transform(
                             self._store, known_id, sig, self._id_transform
                         )
+                        recorded_inline = True
                     else:
                         self._index_to_pending_sig[idx] = sig
+                if (
+                    not recorded_inline
+                    and replay_model
+                    and call_id
+                    and call_id not in self._recorded_replay_ids
+                ):
+                    self._recorded_replay_ids.add(call_id)
+                    self.captured += _record_upstream_replay_with_optional_transform(
+                        self._store,
+                        call_id,
+                        replay_model,
+                        session_key=self._session_key,
+                        id_transform=self._id_transform,
+                    )
 
 
 def _rewrite_image_anchors_in_content(content: Any, id_map: dict[str, str]) -> None:
@@ -601,6 +861,7 @@ def normalize_antigravity_chat_tool_ids(body: Any) -> int:
 
 _FOLD_SHELL_SCRUB_RE = (
     (re.compile(r"</?system-reminder(?:\s+id=\"[^\"]*\")?>", re.IGNORECASE), ""),
+    (re.compile(r"</?USER_REQUEST>", re.IGNORECASE), ""),
     (re.compile(r"IMPORTANT:\s*These instructions OVERRIDE any default behavior[^\r\n]*", re.IGNORECASE), ""),
     (re.compile(r"\[SYSTEM NOTIFICATION - NOT USER INPUT\]", re.IGNORECASE), "[Background system update]"),
     (re.compile(r"</?task-notification\b[^>]*>", re.IGNORECASE), ""),
@@ -621,6 +882,10 @@ _FOLD_ARG_PRIORITY_KEYS = (
 _FOLD_RECENT_TOOL_COUNT = 4
 _FOLD_RECENT_TOOL_MAX_CHARS = 6000
 _FOLD_OLDER_TOOL_MAX_CHARS = 2000
+_FOLD_USER_LOG_PREAMBLE = (
+    "Background context from earlier workspace steps "
+    "(already executed in a prior turn; read-only log):"
+)
 
 
 def _scrub_folded_text(raw: str) -> str:
@@ -630,8 +895,24 @@ def _scrub_folded_text(raw: str) -> str:
     return out
 
 
+def _has_visible_content(content: Any) -> bool:
+    if isinstance(content, str):
+        return bool(content.strip())
+    if isinstance(content, list):
+        for blk in content:
+            if isinstance(blk, str) and blk.strip():
+                return True
+            if isinstance(blk, dict):
+                txt = blk.get("text") or blk.get("thinking")
+                if isinstance(txt, str) and txt.strip():
+                    return True
+                if blk.get("type") not in (None, "text", "thinking"):
+                    return True
+    return False
+
+
 def _summarize_folded_call(tc: dict[str, Any]) -> tuple[str, str]:
-    """Return ``(tool_name, compact_label)`` preserving key sanitized arguments for folded calls."""
+    """Return ``(tool_name, prose_summary)`` without function-call syntax so Gemini won't imitate it."""
     fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
     fname = _clean_str(fn.get("name")) or "tool"
     raw_args = fn.get("arguments")
@@ -658,14 +939,14 @@ def _summarize_folded_call(tc: dict[str, Any]) -> tuple[str, str]:
                 continue
             if len(v) > 96:
                 v = v[:93].rstrip() + "..."
-            bits.append(f"{key}={v!r}")
-        elif isinstance(val, (int, float, bool)) and not isinstance(val, bool) or isinstance(val, bool):
-            bits.append(f"{key}={val}")
+            bits.append(f"{key}: {v}")
+        elif isinstance(val, (int, float, bool)):
+            bits.append(f"{key}: {val}")
         if len(bits) >= 3:
             break
     if not bits:
         return fname, fname
-    return fname, f"{fname}({', '.join(bits)})"
+    return fname, f"{fname} — {'; '.join(bits)}"
 
 
 def _strip_sentinel_signature(tc: dict[str, Any]) -> None:
@@ -692,8 +973,8 @@ def _strip_sentinel_signature(tc: dict[str, Any]) -> None:
                 container.pop("extra_content", None)
 
 
-def _folded_tool_text(content: Any, *, tool_name: str = "", max_chars: int = _FOLD_OLDER_TOOL_MAX_CHARS) -> str:
-    """Extract a bounded, shell-safe summary of a folded ``role='tool'`` payload."""
+def _folded_tool_text(content: Any, *, call_summary: str = "", max_chars: int = _FOLD_OLDER_TOOL_MAX_CHARS) -> str:
+    """Extract a bounded, non-imitable prose summary of a folded ``role='tool'`` payload."""
     parts: list[str] = []
     if isinstance(content, str):
         parts.append(content)
@@ -704,38 +985,82 @@ def _folded_tool_text(content: Any, *, tool_name: str = "", max_chars: int = _FO
             elif isinstance(blk, str):
                 parts.append(blk)
     raw = _scrub_folded_text("\n".join(p.strip() for p in parts if p and p.strip()).strip()).strip()
-    header = f"[Prior tool output ({tool_name})]" if tool_name else "[Prior tool output]"
+    header = f"Step: {call_summary}" if call_summary else "Step: earlier action"
     if not raw:
-        return f"[Prior tool step completed ({tool_name})]" if tool_name else "[Prior tool step completed]"
+        return f"{header}\nOutput: (no output)"
     if len(raw) > max_chars:
         raw = raw[: max_chars - 3].rstrip() + "..."
-    return f"{header}\n{raw}"
+    return f"{header}\nOutput:\n{raw}"
+
+
+def _append_user_text(msg: dict[str, Any], extra_text: str, *, prepend: bool = False) -> bool:
+    """Merge ``extra_text`` into an existing ``role='user'`` message without breaking list content."""
+    content = msg.get("content")
+    if isinstance(content, str):
+        if not content.strip():
+            msg["content"] = extra_text
+        elif prepend:
+            msg["content"] = f"{extra_text}\n\n{content.lstrip()}"
+        else:
+            msg["content"] = f"{content.rstrip()}\n\n{extra_text}"
+        return True
+    if isinstance(content, list):
+        blk = {"type": "text", "text": extra_text}
+        if prepend:
+            content.insert(0, blk)
+        else:
+            content.append(blk)
+        return True
+    if content is None:
+        msg["content"] = extra_text
+        return True
+    return False
 
 
 def _fold_unsigned_gemini_tool_turns(
     messages: list[dict[str, Any]],
     store: ThoughtSignatureStore,
+    *,
+    target_model: Any = None,
+    session_key: Any = None,
 ) -> tuple[int, int]:
-    """Attach real cached signatures and fold any unsigned ``tool_calls`` into high-fidelity text turns.
+    """Attach real cached signatures, preserve CPA upstream-replay tool calls, and fold truly unsigned calls.
 
     Guarantees ZERO ``skip_thought_signature_validator`` sentinels (and zero unsigned
-    ``tool_calls`` that upstream CPA would pad with a sentinel) ever reach Antigravity Gemini,
-    while preserving key sanitized arguments and generous budgets for recent tool outputs.
-    Returns ``(injected_real, folded_unsigned)``.
+    cross-provider ``tool_calls`` that upstream CPA would pad with a sentinel) ever reach
+    Antigravity Gemini. For genuinely unsigned turns, keeps assistant turns free of any
+    bracketed/pseudo-call syntax (dropping empty tool-only assistant turns altogether) and
+    places sanitized read-only prose context into ``role="user"`` blocks.
+    Returns ``(restored_count, folded_unsigned)``.
     """
     injected = 0
     folded = 0
-    folded_raw_names: dict[str, str] = {}
-    folded_bare_names: dict[str, str] = {}
-    # Track assistant messages and fold unsigned calls in-place first.
+    folded_raw_summaries: dict[str, str] = {}
+    folded_bare_summaries: dict[str, str] = {}
+    dropped_assistant_indices: set[int] = set()
+    assistant_folded_calls: dict[int, list[tuple[str, str]]] = {}
+
+    # Pre-scan existing `role="tool"` IDs so any orphan folded call without a tool reply is still recorded.
+    present_tool_raw: set[str] = set()
+    present_tool_bare: set[str] = set()
     for msg in messages:
+        if isinstance(msg, dict) and str(msg.get("role") or "").lower() == "tool":
+            tcid = _clean_str(msg.get("tool_call_id"))
+            if tcid:
+                present_tool_raw.add(tcid)
+                b = bare_call_id(tcid)
+                if b:
+                    present_tool_bare.add(b)
+
+    # First pass: resolve signatures / CPA upstream-replay status on assistant `tool_calls`.
+    for idx, msg in enumerate(messages):
         if not isinstance(msg, dict) or str(msg.get("role") or "").lower() != "assistant":
             continue
         tool_calls = msg.get("tool_calls")
         if not isinstance(tool_calls, list) or not tool_calls:
             continue
         kept_calls: list[dict[str, Any]] = []
-        dropped_labels: list[str] = []
+        dropped_here: list[tuple[str, str]] = []
         for tc in tool_calls:
             if not isinstance(tc, dict):
                 continue
@@ -745,7 +1070,11 @@ def _fold_unsigned_gemini_tool_turns(
                 continue
             _strip_sentinel_signature(tc)
             call_id = _clean_str(tc.get("id"))
-            sig = store.get(call_id) if call_id else None
+            sig, is_upstream_replay = (
+                store.resolve(call_id, target_model=target_model, session_key=session_key)
+                if call_id
+                else (None, False)
+            )
             if sig is not None:
                 extra = tc.get("extra_content")
                 if not isinstance(extra, dict):
@@ -759,28 +1088,30 @@ def _fold_unsigned_gemini_tool_turns(
                 kept_calls.append(tc)
                 injected += 1
                 continue
-            # Unsigned cross-provider tool call: fold out instead of emitting sentinel!
+            if is_upstream_replay:
+                # CPA's server-side reasoning-replay cache holds Google's real cryptographic
+                # signature for this call; keep the tool_call intact without adding any sentinel.
+                kept_calls.append(tc)
+                injected += 1
+                continue
+            # Truly unsigned cross-provider / cross-model / expired tool call: fold out!
             folded += 1
-            fname, label = _summarize_folded_call(tc)
+            _, summary = _summarize_folded_call(tc)
             if call_id:
-                folded_raw_names[call_id] = fname
+                folded_raw_summaries[call_id] = summary
                 b = bare_call_id(call_id)
                 if b:
-                    folded_bare_names[b] = fname
-            if label not in dropped_labels:
-                dropped_labels.append(label)
+                    folded_bare_summaries[b] = summary
+            dropped_here.append((call_id, summary))
 
-        if dropped_labels:
-            note = f"[Completed prior steps: {', '.join(dropped_labels)}]"
+        if dropped_here:
+            assistant_folded_calls[idx] = dropped_here
             if kept_calls:
                 msg["tool_calls"] = kept_calls
             else:
                 msg.pop("tool_calls", None)
-                existing_content = msg.get("content")
-                if not existing_content or (isinstance(existing_content, str) and not existing_content.strip()):
-                    msg["content"] = note
-                elif isinstance(existing_content, str):
-                    msg["content"] = f"{existing_content.rstrip()}\n{note}"
+                if not _has_visible_content(msg.get("content")):
+                    dropped_assistant_indices.add(idx)
 
     if folded == 0:
         return injected, 0
@@ -792,25 +1123,33 @@ def _fold_unsigned_gemini_tool_turns(
     for idx, msg in enumerate(messages):
         if isinstance(msg, dict) and str(msg.get("role") or "").lower() == "tool":
             tcid = _clean_str(msg.get("tool_call_id"))
-            if tcid and (tcid in folded_raw_names or bare_call_id(tcid) in folded_bare_names):
+            if tcid and (tcid in folded_raw_summaries or bare_call_id(tcid) in folded_bare_summaries):
                 folded_tool_indices.append(idx)
     recent_folded_indices = set(folded_tool_indices[-_FOLD_RECENT_TOOL_COUNT:])
 
-    # Second pass: convert matching `role="tool"` messages into neutral `role="user"` notes,
-    # keeping any surviving signed `role="tool"` messages immediately after their assistant turn.
+    # Second pass: convert matching `role="tool"` messages into neutral `role="user"` background logs,
+    # omit empty folded-only assistant turns (never injecting imitable pseudo-call text into assistant),
+    # and keep any surviving signed/replay-backed `role="tool"` replies right after their assistant turn.
     rebuilt: list[dict[str, Any]] = []
     pending_folded_notes: list[str] = []
+
+    def _build_wrapped_block() -> str:
+        body_text = "\n\n".join(pending_folded_notes)
+        pending_folded_notes.clear()
+        return f"<USER_REQUEST>\n{_FOLD_USER_LOG_PREAMBLE}\n\n{body_text}\n</USER_REQUEST>"
 
     def _flush_folded_notes() -> None:
         if not pending_folded_notes:
             return
-        body_text = "\n\n".join(pending_folded_notes)
-        wrapped = f"<USER_REQUEST>\n{body_text}\n</USER_REQUEST>"
-        pending_folded_notes.clear()
-        if rebuilt and str(rebuilt[-1].get("role") or "").lower() == "user" and isinstance(rebuilt[-1].get("content"), str):
-            rebuilt[-1]["content"] = f"{rebuilt[-1]['content'].rstrip()}\n\n{wrapped}"
-        else:
-            rebuilt.append({"role": "user", "content": wrapped})
+        wrapped = _build_wrapped_block()
+        if (
+            rebuilt
+            and isinstance(rebuilt[-1], dict)
+            and str(rebuilt[-1].get("role") or "").lower() == "user"
+            and _append_user_text(rebuilt[-1], wrapped, prepend=False)
+        ):
+            return
+        rebuilt.append({"role": "user", "content": wrapped})
 
     for idx, msg in enumerate(messages):
         if not isinstance(msg, dict):
@@ -818,19 +1157,39 @@ def _fold_unsigned_gemini_tool_turns(
             rebuilt.append(msg)
             continue
         role = str(msg.get("role") or "").lower()
+        if idx in dropped_assistant_indices:
+            # Queue orphan notes only for folded calls that have no corresponding `role="tool"` message.
+            for cid, summary in assistant_folded_calls.get(idx, ()):
+                if not cid or (cid not in present_tool_raw and bare_call_id(cid) not in present_tool_bare):
+                    pending_folded_notes.append(f"Step: {summary}\nOutput: (not recorded)")
+            continue
         if role == "tool":
             tcid = _clean_str(msg.get("tool_call_id"))
-            if tcid and (tcid in folded_raw_names or (bare_call_id(tcid) in folded_bare_names)):
-                tname = folded_raw_names.get(tcid) or folded_bare_names.get(bare_call_id(tcid), "")
+            if tcid and (tcid in folded_raw_summaries or bare_call_id(tcid) in folded_bare_summaries):
+                summary = folded_raw_summaries.get(tcid) or folded_bare_summaries.get(bare_call_id(tcid), "")
                 cap = _FOLD_RECENT_TOOL_MAX_CHARS if idx in recent_folded_indices else _FOLD_OLDER_TOOL_MAX_CHARS
-                pending_folded_notes.append(_folded_tool_text(msg.get("content"), tool_name=tname, max_chars=cap))
+                pending_folded_notes.append(_folded_tool_text(msg.get("content"), call_summary=summary, max_chars=cap))
                 continue
-            # Kept signed tool response MUST stay immediately after assistant.tool_calls;
+            # Kept signed/replay-backed tool response MUST stay immediately after assistant.tool_calls;
             # keep pending_folded_notes queued until all kept tool responses finish.
+            rebuilt.append(msg)
+            continue
+        if role == "user" and pending_folded_notes:
+            wrapped = _build_wrapped_block()
+            if _append_user_text(msg, wrapped, prepend=True):
+                rebuilt.append(msg)
+                continue
+            rebuilt.append({"role": "user", "content": wrapped})
             rebuilt.append(msg)
             continue
         _flush_folded_notes()
         rebuilt.append(msg)
+        # If an assistant message kept prose (was not dropped) and had orphan folded calls with no
+        # tool response, queue them immediately after the assistant turn.
+        if idx in assistant_folded_calls:
+            for cid, summary in assistant_folded_calls[idx]:
+                if not cid or (cid not in present_tool_raw and bare_call_id(cid) not in present_tool_bare):
+                    pending_folded_notes.append(f"Step: {summary}\nOutput: (not recorded)")
     _flush_folded_notes()
     messages[:] = rebuilt
     return injected, folded
@@ -842,6 +1201,7 @@ def inject_chat_request(
     *,
     request_model: Any = None,
     store: ThoughtSignatureStore,
+    session_key: Any = None,
 ) -> int:
     """Restore real cached signatures (never emitting ``skip_thought_signature_validator``) and normalize Antigravity tool IDs."""
     if not isinstance(body, dict):
@@ -853,7 +1213,13 @@ def inject_chat_request(
     if not is_antigravity_model(target_model, request_model):
         return 0
     if not is_antigravity_claude_model(target_model, request_model):
-        injected, _ = _fold_unsigned_gemini_tool_turns(messages, store)
+        canonical_target = canonical_antigravity_gemini_model(target_model, request_model)
+        injected, _ = _fold_unsigned_gemini_tool_turns(
+            messages,
+            store,
+            target_model=canonical_target,
+            session_key=session_key,
+        )
         normalize_antigravity_chat_tool_ids(body)
         return injected
 

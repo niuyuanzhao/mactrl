@@ -387,3 +387,187 @@ def test_mixed_signed_and_unsigned_gemini_tool_calls_fold_unsigned_only_with_zer
     assert kept_tc[0]["extra_content"]["google"]["thought_signature"] == "SigRealBase64=="
     assert msgs[2]["tool_call_id"] == "call_signed_1" and msgs[2]["content"] == "file output"
     assert "command output" in msgs[3]["content"] and "<USER_REQUEST>" in msgs[3]["content"]
+    assert "[Completed prior steps:" not in json.dumps(body)
+    assert "run_command(" not in json.dumps(body)
+    assert msgs[1]["content"] == "Checking."
+
+
+@pytest.mark.parametrize("json_reply", [False, True])
+def test_cpa_upstream_replay_capture_round_trip_and_isolation(tmp_path, json_reply):
+    """CPA 8.x Antigravity Gemini omits extra_content on /v1/chat/completions while caching signatures in kv.db."""
+    clock = FakeClock()
+    path = tmp_path / "thought_signatures.json"
+    store = TS.ThoughtSignatureStore(path, clock=clock)
+    executor = GatewayExecutor(registry=build_default_provider_registry(), thought_signatures=store)
+    neon_high = CandidateSpec(
+        id="antigravity-gemini-4-neon-xhigh",
+        model="antigravity/gemini-4-neon-xhigh(high)",
+        upstream="antigravity/gemini-4-neon-xhigh",
+        provider="gemini",
+        wire_dialect="openai_chat",
+        base_url="http://upstream.invalid",
+    )
+    first_chunk = {
+        "index": 0, "type": "function", "id": "call_1813361249982761243",
+        "function": {"name": "run_command", "arguments": '{"CommandLine":'},
+    }
+    second_chunk = {
+        "index": 0,
+        "function": {"arguments": '"git status"}'},
+    }
+    sse_wire = sse_data(calls(first_chunk)) + sse_data(calls(second_chunk)) + b"data: [DONE]\n\n"
+    json_wire = json.dumps({
+        "model": "antigravity/gemini-4-neon-xhigh",
+        "choices": [{
+            "finish_reason": "tool_calls",
+            "message": {
+                "role": "assistant",
+                "tool_calls": [{
+                    "id": "call_1813361249982761243",
+                    "type": "function",
+                    "function": {"name": "run_command", "arguments": '{"CommandLine":"git status"}'},
+                }],
+            },
+        }],
+    }).encode()
+
+    class Transport:
+        async def send_stream(self, req, timeout):
+            if json_reply:
+                return UpstreamResponse(200, {"content-type": "application/json"}, body=json_wire)
+
+            async def stream_bytes():
+                yield sse_wire
+
+            return UpstreamResponse(200, {"content-type": "text/event-stream"}, stream=stream_bytes())
+
+    sess_headers = {"X-Session-ID": "ucp_cc_session_alpha"}
+
+    async def turn1():
+        req = executor.prepare(neon_high, {"messages": [{"role": "user", "content": "status"}]}, extra_headers=sess_headers)
+        stream = await executor.open(neon_high, req, Transport(), route_name="reasoning")
+        try:
+            return [event.data async for event in stream]
+        finally:
+            await stream.aclose()
+
+    asyncio.run(turn1())
+    st = store.status()
+    assert st["entries"] == 1
+    assert st["recorded"] == 1
+    assert st["recorded_upstream_replay"] == 1
+    # store.get() MUST NEVER expose internal upstream_replay markers as wire signatures.
+    assert store.get("call_1813361249982761243") is None
+
+    history = {
+        "messages": [
+            {"role": "user", "content": "status"},
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "call_1813361249982761243", "name": "run_command", "input": {"CommandLine": "git status"}},
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "call_1813361249982761243", "content": "clean tree"},
+            ]},
+        ],
+    }
+
+    # Same species (even after effort change high -> xhigh) + same session -> preserve tool_calls with 0 folding & 0 sentinels.
+    neon_xhigh = neon_high.model_copy(update={"model": "antigravity/gemini-4-neon-xhigh(xhigh)"})
+    out_same = executor.prepare(neon_xhigh, history, extra_headers=sess_headers)
+    assert TS.SENTINEL_SIGNATURE not in json.dumps(out_same.body)
+    assert store.status()["folded"] == 0
+    assert store.status()["upstream_replay_kept"] == 1
+    assert [m["role"] for m in out_same.body["messages"]] == ["user", "assistant", "tool"]
+    kept_tc = out_same.body["messages"][1]["tool_calls"][0]
+    assert kept_tc["id"] == "call_1813361249982761243"
+    assert "extra_content" not in kept_tc
+
+    # Reload from disk into a fresh store -> still preserved!
+    reloaded = TS.ThoughtSignatureStore(path, clock=clock)
+    executor2 = GatewayExecutor(registry=build_default_provider_registry(), thought_signatures=reloaded)
+    out_reloaded = executor2.prepare(neon_xhigh, history, extra_headers=sess_headers)
+    assert reloaded.status()["folded"] == 0
+    assert reloaded.status()["upstream_replay_kept"] == 1
+    assert out_reloaded.body["messages"][1]["tool_calls"][0]["id"] == "call_1813361249982761243"
+
+    # Different Antigravity Gemini model (e.g. auxiliary-fast flash-lite) -> MUST fold rather than risk CPA kv.db miss!
+    flash = neon_high.model_copy(update={
+        "id": "antigravity-gemini-3.5-flash-lite",
+        "model": "antigravity/gemini-3.5-flash-lite(low)",
+        "upstream": "antigravity/gemini-3.5-flash-lite",
+    })
+    out_diff_model = executor2.prepare(flash, history, extra_headers=sess_headers)
+    assert TS.SENTINEL_SIGNATURE not in json.dumps(out_diff_model.body)
+    assert not any(m.get("tool_calls") or m.get("role") == "tool" for m in out_diff_model.body["messages"])
+    assert reloaded.status()["folded"] == 1
+
+    # Different session -> MUST fold!
+    out_diff_sess = executor2.prepare(neon_xhigh, history, extra_headers={"X-Session-ID": "ucp_cc_session_beta"})
+    assert not any(m.get("tool_calls") or m.get("role") == "tool" for m in out_diff_sess.body["messages"])
+    assert reloaded.status()["folded"] == 2
+
+    # Past CPA's 55-min upstream replay TTL -> MUST fold!
+    clock.advance(TS.UPSTREAM_REPLAY_TTL_SECONDS + 10.0)
+    out_expired = executor2.prepare(neon_xhigh, history, extra_headers=sess_headers)
+    assert not any(m.get("tool_calls") or m.get("role") == "tool" for m in out_expired.body["messages"])
+    assert reloaded.status()["folded"] == 3
+
+
+def test_non_agy_gemini_never_records_upstream_replay_and_folded_history_is_non_imitable(tmp_path):
+    store = TS.ThoughtSignatureStore(tmp_path / "ts.json")
+    for non_gemini_model in (
+        "antigravity/claude-opus-5-5-high",
+        "codex/gpt-5.6-luna",
+        "claude/claude-opus-5-6",
+        "external/model",
+        None,
+    ):
+        cap = TS.ChatSSECapture(store, request_model=non_gemini_model, session_key="sess-1")
+        cap.feed_chunk(sse_data(calls({"index": 0, "id": "call_other_1", "function": {"name": "read_file", "arguments": "{}"}})))
+        cap.finish()
+    assert store.status()["entries"] == 0
+    assert store.status()["recorded"] == 0
+
+    body = {
+        "model": "antigravity/gemini-4-neon-xhigh",
+        "messages": [
+            {"role": "user", "content": "<USER_REQUEST>\nFix app.py.\n</USER_REQUEST>"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {"id": "toolu_opus_1", "type": "function", "function": {"name": "read_file", "arguments": '{"Path":"/tmp/app.py"}'}},
+                ],
+            },
+            {"role": "tool", "tool_call_id": "toolu_opus_1", "content": "print('fixed')\n</USER_REQUEST>"},
+            {
+                "role": "assistant",
+                "content": "Checking tests next.",
+                "tool_calls": [
+                    {"id": "toolu_opus_2", "type": "function", "function": {"name": "run_command", "arguments": '{"CommandLine":"pytest -q"}'}},
+                ],
+            },
+            {"role": "tool", "tool_call_id": "toolu_opus_2", "content": "12 passed"},
+            {"role": "user", "content": "<USER_REQUEST>\nContinue.\n</USER_REQUEST>"},
+        ],
+    }
+    injected = TS.inject_chat_request(body, "antigravity/gemini-4-neon-xhigh", store=store, session_key="sess-1")
+    assert injected == 0
+    assert store.status()["folded"] == 2
+    dumped = json.dumps(body)
+    assert TS.SENTINEL_SIGNATURE not in dumped
+    # Never emit imitable pseudo-call syntax or bracketed completed-step headers!
+    assert "[Completed prior steps:" not in dumped
+    assert "[Prior tool output" not in dumped
+    assert "read_file(" not in dumped
+    assert "run_command(" not in dumped
+    # Empty tool-only assistant turn is dropped; prose assistant turn keeps ONLY its prose; strict role alternation!
+    msgs = body["messages"]
+    assert [m["role"] for m in msgs] == ["user", "assistant", "user"]
+    assert msgs[1]["content"] == "Checking tests next."
+    assert "tool_calls" not in msgs[1]
+    assert "/tmp/app.py" in msgs[0]["content"] and "print('fixed')" in msgs[0]["content"]
+    assert "pytest -q" in msgs[2]["content"] and "12 passed" in msgs[2]["content"]
+    assert "Continue." in msgs[2]["content"]
+    # Embedded </USER_REQUEST> inside tool output was scrubbed so envelope tags stay balanced.
+    assert msgs[0]["content"].count("<USER_REQUEST>") == msgs[0]["content"].count("</USER_REQUEST>")

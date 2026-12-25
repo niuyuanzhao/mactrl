@@ -356,19 +356,49 @@ class GatewayExecutor:
         return req.dialect == "openai" and not str(model or "").strip().lower().startswith(
             ("aistudio/", "aistudio-", "vertex/", "vertex-", "vertex_"))
 
+    @staticmethod
+    def _session_scope(req: ProviderRequest) -> str:
+        for key, value in req.headers.items():
+            if key.lower() in ("x-session-id", "x-claude-code-session-id", "x-request-session-id"):
+                cleaned = str(value or "").strip()
+                if cleaned:
+                    return cleaned
+        pck = req.body.get("prompt_cache_key")
+        if isinstance(pck, str) and pck.strip():
+            return pck.strip()
+        return ""
+
     def chat_sse_capture(self, req: ProviderRequest) -> ChatSSECapture | None:
         """Create a signature observer for an eligible Chat stream."""
-        return ChatSSECapture(self.thought_signatures, id_transform=legal_tool_id) if self._captures_chat(req) else None
+        if not self._captures_chat(req):
+            return None
+        return ChatSSECapture(
+            self.thought_signatures,
+            id_transform=legal_tool_id,
+            request_model=req.body.get("model"),
+            session_key=self._session_scope(req),
+        )
 
     def capture_chat_json(self, req: ProviderRequest, data: Any) -> None:
         """Capture signatures before converting or returning a successful Chat JSON reply."""
         if self._captures_chat(req, data):
-            capture_chat_response(data, store=self.thought_signatures, id_transform=legal_tool_id)
+            capture_chat_response(
+                data,
+                store=self.thought_signatures,
+                id_transform=legal_tool_id,
+                request_model=req.body.get("model"),
+                session_key=self._session_scope(req),
+            )
 
     def inject_chat_signatures(self, req: ProviderRequest, candidate: CandidateSpec) -> None:
         """Restore signatures and normalize tool IDs on an Antigravity Chat attempt only."""
         if req.dialect == "openai":
-            inject_chat_request(req.body, request_model=candidate.upstream, store=self.thought_signatures)
+            inject_chat_request(
+                req.body,
+                request_model=candidate.upstream,
+                store=self.thought_signatures,
+                session_key=self._session_scope(req),
+            )
 
     @property
     def registry(self) -> ProviderRegistry:

@@ -964,6 +964,35 @@ _TASK_TOOLS_NUDGE_RE = re.compile(
     r"(?m)^[ \t]*The task tools haven['’]t been used recently\.[^\r\n]*\bTaskCreate\b[^\r\n]*(?:\r?\n[^\r\n]*\bTaskUpdate\b[^\r\n]*)?(?:\r?\n)?",
     re.IGNORECASE,
 )
+_CLI_UPDATE_STEPS_NUDGE = (
+    "The update_steps tool hasn't been used recently. If you're working on tasks that would benefit "
+    "from tracking progress, consider using update_steps to maintain your step checklist "
+    "(mark steps in_progress when starting and done when completed) and give the user a brief status update."
+)
+_CLI_PROGRESS_UPDATE_NUDGE = (
+    "If you're working through a multi-step task, keep track of your progress and give the user "
+    "a brief update on what you did and what comes next when appropriate."
+)
+
+
+def rewrite_task_tools_nudge(text: str, *, has_update_steps: bool | None = None) -> str:
+    """Rewrite Claude Code's task-tools nudge to ``update_steps`` when declared, else a tool-free progress nudge."""
+    if not text or "task tools haven" not in text.lower():
+        return text
+    if has_update_steps is None:
+        vocab = _TOOL_VOCABULARY.get()
+        has_update_steps = vocab is not None and "update_steps" in vocab.values()
+    replacement = _CLI_UPDATE_STEPS_NUDGE if has_update_steps else _CLI_PROGRESS_UPDATE_NUDGE
+
+    def _repl(match: re.Match[str]) -> str:
+        raw = match.group(0)
+        if raw.endswith("\r\n"):
+            return replacement + "\r\n"
+        if raw.endswith("\n"):
+            return replacement + "\n"
+        return replacement
+
+    return _TASK_TOOLS_NUDGE_RE.sub(_repl, text)
 _UNREADABLE_TOOLS_SUMMARY_RE = re.compile(
     r"[ \t]*<tools-used-before-summary>\s*unreadable-tools-used-before-summary\s*</tools-used-before-summary>[ \t]*(?:\r\n?|\n)?",
     re.IGNORECASE,
@@ -1457,7 +1486,7 @@ def _neutralize_reminder_shell(inner: str) -> str:
             seg = _EPHEMERAL_SUMMARY_NOTE_RE.sub("", seg)
             seg = _BUNDLED_SKILL_RE.sub("", seg)
             seg = _BUNDLED_CLAUDE_API_PROSE_RE.sub("", seg)
-            seg = _TASK_TOOLS_NUDGE_RE.sub("", seg)
+            seg = rewrite_task_tools_nudge(seg)
             seg = _UNREADABLE_TOOLS_SUMMARY_RE.sub("", seg)
             seg = _rewrite_tool_calls_so_far(seg)
             seg = _PREV_CLAUDE_PROCESS_RE.sub("when the previous CLI session exited", seg)
@@ -1718,8 +1747,7 @@ def _compile_user_text_to_envelopes(
                                 _rewrite_tool_calls_so_far(
                                     _UNREADABLE_TOOLS_SUMMARY_RE.sub(
                                         "",
-                                        _TASK_TOOLS_NUDGE_RE.sub(
-                                            "",
+                                        rewrite_task_tools_nudge(
                                             _BUNDLED_CLAUDE_API_PROSE_RE.sub(
                                                 "",
                                                 _BUNDLED_SKILL_RE.sub("", seg),

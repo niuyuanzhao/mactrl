@@ -1751,6 +1751,13 @@ def _check_specialized_and_regression_cases(
                     "Give a quick status recap."
                 ),
             },
+            {
+                "role": "system",
+                "content": (
+                    "The user hasn't heard from you in a while. As you continue, keep them updated "
+                    "when there's something to tell — a finding, a change of plan."
+                ),
+            },
         ],
     )
     evidence.cases_checked += 1
@@ -1778,6 +1785,10 @@ def _check_specialized_and_regression_cases(
     ):
         if forbidden in reg_dump:
             _fail("features.away_summary_and_reminders", f"[away_summary_and_reminders] leaked '{forbidden}'", reg_dump[:200])
+    if "The user hasn't heard from you in a while." not in reg_dump:
+        _fail("features.away_summary_and_reminders", "[away_summary_and_reminders] dropped mid-turn silent_turn_reminder", reg_dump[:240])
+    if "update_steps tool hasn't been used recently" not in reg_dump and "keep track of your progress" not in reg_dump:
+        _fail("features.away_summary_and_reminders", "[away_summary_and_reminders] dropped task/progress nudge instead of rewriting", reg_dump[:240])
     for hit in _scan_wire_body(reg_wire, scan_tools=True, scan_envelopes=True):
         _fail("features.away_summary_and_reminders", f"[away_summary_and_reminders] wire leak '{hit['rule']}' at {hit['location']}", hit["snippet"])
 

@@ -1713,6 +1713,28 @@ class FourDefectsRegressionTests(unittest.TestCase):
         for forbidden in ("bundled:claude-api", "claude-opus-5-6", "TaskCreate", "TaskUpdate", "ToolSearch", "SendMessage"):
             self.assertNotIn(forbidden, more_out)
         self.assertIn("Tool calls so far: run_command×21, update_steps×4, send_message", more_out)
+        self.assertIn("keep track of your progress", more_out)
+        self.assertNotIn("The update_steps tool hasn't been used recently", more_out)
+
+        # When update_steps is in the active CLI vocabulary, rewrite the task nudge directly to update_steps.
+        with_steps_out = agy_compiler.compile_messages_to_agy_envelopes(
+            more_msgs,
+            vocabulary={"Read": "read_file", "Bash": "run_command", "TodoWrite": "update_steps"},
+        )[0]["content"]
+        self.assertIn("The update_steps tool hasn't been used recently", with_steps_out)
+        self.assertNotIn("TaskCreate", with_steps_out)
+        self.assertNotIn("TaskUpdate", with_steps_out)
+
+        # Mid-turn silent_turn_reminder must survive intact without being dropped or mangled.
+        silent_nudge = (
+            "The user hasn't heard from you in a while. As you continue, keep them updated "
+            "when there's something to tell — a finding, a change of plan."
+        )
+        silent_out = agy_compiler.compile_messages_to_agy_envelopes(
+            [{"role": "system", "content": silent_nudge}],
+            vocabulary={"Read": "read_file", "Bash": "run_command"},
+        )[0]["content"]
+        self.assertEqual(silent_out, silent_nudge)
 
         sentinel_payload = {
             "system": f"<identity>\n{agy_compiler.live_agy_coding_full()}\n</identity>",

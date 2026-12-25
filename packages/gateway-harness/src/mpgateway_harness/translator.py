@@ -40,6 +40,7 @@ from .agy_compiler import (
     compile_messages_to_agy_envelopes,
     compile_system_to_agy_xml,
     reminder_spans,
+    rewrite_task_tools_nudge,
     schema_nodes,
 )
 from .cli_codec import (
@@ -742,7 +743,7 @@ def _scrub_agent_types_listing(
 
 def _scrub_inline_tool_reminders(text: str, active: ActiveToolMap) -> str:
     if isinstance(active, CliToolMap) and "TaskCreate" not in active.native_to_primary:
-        out = _TASK_TOOLS_REMINDER_RE.sub("", text)
+        out = rewrite_task_tools_nudge(text, has_update_steps="update_steps" in active.native_to_primary.values())
     else:
         out = _TASK_TOOLS_REMINDER_RE.sub(
             lambda m: (

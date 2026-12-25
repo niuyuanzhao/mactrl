@@ -196,6 +196,20 @@ phases:
     env:
       MPCLAUDE_SETTINGS: "{vars.claude_settings}"
       MACTRL_STATE_DIR: "{state_dir}"
+  - name: claude-memory
+    entrypoint: mpclaude.phases:run_memory_phase
+    kind: step
+    title: Personal memory
+    description: Personal memory store, synchronized folder, hooks and MCP server
+    argv: [mpclaude-memory, setup]
+    when_installed: mpclaude-memory
+    after: [claude-explain-hook]
+    before: [host]
+    dry_run_args: [--dry-run]
+    json_args: [--json]
+    env:
+      MPCLAUDE_SETTINGS: "{vars.claude_settings}"
+      MACTRL_STATE_DIR: "{state_dir}"
   - name: claude-client
     entrypoint: mpclaude.phases:run_client_phase
     kind: client
@@ -437,5 +451,6 @@ inventory: []
 mcp_servers: {}
 claude_settings_fragment: {}
 uninstall:
+  - [mpclaude-memory, setup, --remove]
   - [mpclaude-setup, claude-md, --uninstall]
   - [mpclaude-setup, remove]

@@ -109,10 +109,11 @@ class ClaudeSection(_Section):
     claude_bin: str = "claude"
     hook_declarations: str | None = "mpclaude.claude_profile:managed_declarations"
     mcp_declarations: str | None = "mpclaude.mcp:managed_descriptions"
+    memory_operations: str | None = "mpclaude.memory_panel:call"
     health_argv: list[str] = Field(default_factory=lambda: ["/bin/zsh", "-lc", "claude mcp list"])
     backups_dirname: str = Field(default="workspace-settings-backups", pattern=r"^[A-Za-z0-9._-]{1,64}$")
 
-    @field_validator("hook_declarations", "mcp_declarations")
+    @field_validator("hook_declarations", "mcp_declarations", "memory_operations")
     @classmethod
     def _entrypoint(cls, value: str | None) -> str | None:
         if value is not None and (":" not in value or value.startswith(":") or value.endswith(":")):

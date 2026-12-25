@@ -420,7 +420,7 @@ def test_zero_argument_entry_points_for_the_control_panel(tmp_path, monkeypatch)
     for decl in decls:
         for event, want in decl.hooks.items():
             assert "matcher" in want and want["hooks"][0]["type"] == "command", (decl.owner, event)
-    assert set(mcp.managed_descriptions()) == set(mcp.MANAGED_SERVERS)
+    assert set(mcp.managed_descriptions()) == {*mcp.MANAGED_SERVERS, *mcp.OPTIONAL_SERVERS}
 
 
 def test_generic_external_fragments_from_dicts_and_fragment_dirs(tmp_path, capsys):

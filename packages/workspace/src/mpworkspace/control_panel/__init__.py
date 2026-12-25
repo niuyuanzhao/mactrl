@@ -24,6 +24,7 @@ from mpworkspace.control_panel.common import MSG, PanelReply, bad_request, make_
 from mpworkspace.control_panel.gateway import UcpPanel
 from mpworkspace.control_panel.gcp_credits import DEFAULT_RELAY_DIRNAME, GcpCreditReconciler
 from mpworkspace.control_panel.hosts import HostsService, migrate_legacy_hosts_file, short_mux_dir
+from mpworkspace.control_panel.memory import CHANGES as MEMORY_CHANGES, MemoryPanel
 from mpworkspace.control_panel.policies import PolicyPanel, PolicyValidators
 from mpworkspace.control_panel.policy_io import RoutesFile
 from mpworkspace.control_panel.settings import BUNDLE_NAME, ControlPanelSettings, settings_from_config
@@ -60,6 +61,7 @@ class ControlPanelService:
     ccu_interval_s: float
     web_bridges: WebBridges
     alerts: ServiceAlerts
+    memory: MemoryPanel = field(default_factory=lambda: MemoryPanel(None))
     gcp: GcpCreditReconciler | None = None
     gcp_interval_s: float = 600.0
     gcp_initial_delay_s: float = 45.0
@@ -166,6 +168,7 @@ def build_control_panel_service(
         status_client=status_client,
     )
     claude = ClaudePanel(cfg.claude, routes_file, **ov.claude)
+    memory = MemoryPanel(cfg.claude.memory_operations)
     colab = ov.colab if ov.colab is not None else _build_colab(cfg, config.state_dir)
     mux_dir = cfg.hosts.mux_dir or short_mux_dir(config.cache_dir, Path.home())
     hosts_settings = cfg.hosts if cfg.hosts.hosts_file is not None else cfg.hosts.model_copy(
@@ -200,10 +203,11 @@ def build_control_panel_service(
     alerts = ServiceAlerts(
         AlertCenter(config.state_dir / cfg.alerts.state_file),
         AlertProbes(admin, routes_file, web_bridges, timeout_s=cfg.alerts.probe_timeout_s,
-                    account_key_path=config.state_dir / cfg.alerts.account_key_file, broker=broker),
+                    account_key_path=config.state_dir / cfg.alerts.account_key_file, broker=broker,
+                    memory_health=config.state_dir.parent / "memory" / "health.json"),
         interval_s=cfg.alerts.interval_s, timeout_s=cfg.alerts.probe_timeout_s + 2.0,
     )
-    return ControlPanelService(ucp=ucp, policies=policies, claude=claude, hosts=hosts, vpn=vpn, colab=colab,
+    return ControlPanelService(ucp=ucp, policies=policies, claude=claude, memory=memory, hosts=hosts, vpn=vpn, colab=colab,
                                ccu_interval_s=cfg.colab.ccu_sample_interval_s, web_bridges=web_bridges,
                                alerts=alerts, gcp=gcp,
                                gcp_interval_s=cfg.gcp_credits.interval_s,
@@ -307,6 +311,9 @@ class ControlPanelBundle:
             route(r"/api/claude/settings/?", get=s.claude.settings_get),
             route(r"/api/claude/mcp/health/?", get=s.claude.mcp_health),
             route(r"/api/claude/mcp/?", get=s.claude.mcp_get, post=s.claude.mcp_post),
+            route(r"/api/memory/?", get=_no_query(s.memory.overview)),
+            route(r"/api/memory/item/?", get=s.memory.item),
+            *(route(rf"/api/memory/{name}/?", post=s.memory.change(name)) for name in MEMORY_CHANGES),
             route(r"/api/vpnbox/status/?", get=s.vpn.status),
             route(r"/api/vpnbox/relogin/?", post=s.vpn.relogin),
             route(r"/api/colab/status/?", get=s.colab.status),

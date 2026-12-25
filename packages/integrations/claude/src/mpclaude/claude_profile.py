@@ -9,6 +9,7 @@ requiring ``mpclaude`` to import any external package.
 
 from __future__ import annotations
 
+import os
 import shlex
 import shutil
 from collections.abc import Callable, Mapping, Sequence
@@ -27,6 +28,7 @@ from .settings import (
     PermissionRules,
     SettingsDeclaration,
     ValueRule,
+    config_dir,
     falsy_string,
     integer_at_least,
     truthy_string,
@@ -40,8 +42,9 @@ REQUEST_TIMEOUT_CEILING_MS = 1800000
 DEFAULT_BIN_DIR = Path.home() / ".local" / "bin"
 DEFAULT_SYSTEM_PYTHON = "/usr/bin/python3"
 KILL_GUARD_COMMAND = "mpclaude-kill-guard"
-EXPLAIN_HOOK_COMMAND = "mpclaude-explain-hook"
+MEMORY_COMMAND = "mpclaude-memory"
 REVIEW_FILES_COMMAND = "mpclaude-review-files"
+EXPLAIN_HOOK_COMMAND = "mpclaude-explain-hook"
 
 
 @dataclass(frozen=True)
@@ -57,6 +60,7 @@ class SetupContext:
     fragment_dirs: tuple[Path, ...] = ()
     kill_guard_python: str = DEFAULT_SYSTEM_PYTHON
     kill_guard_script: Path | None = None
+    memory_dir: Path | None = None
 
     def __post_init__(self) -> None:
         if not Path(self.bin_dir).is_absolute():
@@ -234,6 +238,24 @@ def icloud_declaration(ctx: SetupContext) -> SettingsDeclaration:
     )
 
 
+def memory_declaration(ctx: SetupContext) -> SettingsDeclaration:
+    command = ctx.command(MEMORY_COMMAND, "hook")
+    return SettingsDeclaration(
+        owner="memory", title="个人记忆",
+        hooks={event: _hook("", command, 15.0) for event in ("SessionStart", "UserPromptSubmit", "Stop")},
+        markers=ctx.markers("memory", f"/{MEMORY_COMMAND} hook"),
+        permissions=PermissionRules(allow=("mcp__memory__*",)),
+        labels={"SessionStart": "开会话 → 送入在这里成立的规矩", "UserPromptSubmit": "发消息 → 补上刚提到的事的规矩",
+                "Stop": "每攒够十句或十步 → 后台回顾一次"},
+        why={"SessionStart": "按用户、本机、当前项目三个确定的条件从本机数据库取规矩和技能目录，不调用模型。",
+             "UserPromptSubmit": "只在消息提到新的对象或工作类型时补几条，同一会话不重复；你一发消息，正在跑的后台回顾就停下。",
+             "Stop": "由会话的隐藏分身回看这段工作，把学到的写进记忆和技能；它只能用记忆工具。"},
+        risk_off={"SessionStart": "新会话不再自动知道已经定下的规矩，仍可用记忆工具查。",
+                  "UserPromptSubmit": "换话题时不再自动补规矩，后台回顾也不会给你的新消息让路。",
+                  "Stop": "不再从做完的工作里自动学习；明说「记住」时仍会保存。"},
+    )
+
+
 def auto_mode_bridge_declaration(ctx: SetupContext) -> SettingsDeclaration:
     endpoint = ctx.gateway_url.rstrip("/") + "/api/auto-mode-bridge"
     # Every tool call passes here, so the usual case stays one curl; Python starts only to hand over scripts.
@@ -311,6 +333,7 @@ HOOK_FACTORIES: dict[str, DeclarationFactory] = {
     "notify": notify_declaration,
     "voice": voice_declaration,
     "icloud": icloud_declaration,
+    "memory": memory_declaration,
     "auto-mode-bridge": auto_mode_bridge_declaration,
 }
 
@@ -327,21 +350,31 @@ def _external_declarations(ctx: SetupContext) -> dict[str, SettingsDeclaration]:
     return decls
 
 
+def _default_hooks(ctx: SetupContext) -> tuple[str, ...]:
+    """Built-in hook owners installed without being named: memory only once a folder for it is configured."""
+    return tuple(owner for owner in HOOK_FACTORIES if owner != "memory" or ctx.memory_dir is not None)
+
+
 def owner_names(ctx: SetupContext) -> tuple[str, ...]:
     """All declaration owners in install order (built-in hooks, external fragments, env opt-outs)."""
     ext = _external_declarations(ctx)
-    return (*HOOK_FACTORIES, *ext, *(decl.owner for decl in env_optout_declarations(ctx)))
+    return (*_default_hooks(ctx), *ext, *(decl.owner for decl in env_optout_declarations(ctx)))
 
 
-def declarations(ctx: SetupContext, *, only: Sequence[str] = (), skip: Sequence[str] = ()) -> list[SettingsDeclaration]:
-    """Managed declarations in install order, filtered by owner name before any built-in factory runs."""
+def declarations(ctx: SetupContext, *, only: Sequence[str] = (), skip: Sequence[str] = (),
+                 removing: bool = False) -> list[SettingsDeclaration]:
+    """Managed declarations in install order, filtered by owner name before any built-in factory runs.
+
+    ``removing`` covers owners that are no longer configured, so an uninstall leaves nothing behind.
+    """
     ext = _external_declarations(ctx)
     env = {decl.owner: decl for decl in env_optout_declarations(ctx)}
     known = (*HOOK_FACTORIES, *ext, *env)
     unknown = (set(only) | set(skip)) - set(known)
     if unknown:
         raise ValueError("Unknown settings owners: " + ", ".join(sorted(unknown)))
-    wanted = [owner for owner in known if (not only or owner in only) and owner not in skip]
+    default = known if removing else (*_default_hooks(ctx), *ext, *env)
+    wanted = [owner for owner in known if owner in (only or default) and owner not in skip]
     out: list[SettingsDeclaration] = []
     for owner in wanted:
         if owner in HOOK_FACTORIES:

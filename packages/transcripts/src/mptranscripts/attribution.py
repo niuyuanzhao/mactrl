@@ -12,6 +12,8 @@ from typing import Any
 
 from mpcore.scoped_fs import open_scoped_regular as _open_regular
 
+from .rows import _origin_is_human
+
 _MAX_FILE_BYTES = 4 * 1024 * 1024 * 1024
 _FAST_TAIL_BYTES = 1 * 1024 * 1024
 _DEFAULT_TAIL_BYTES = 16 * 1024 * 1024
@@ -19,23 +21,6 @@ _MAX_CHAIN = 512
 _PRIOR_CONTEXT_CHARS = 600
 _PASSTHROUGH_SYSTEM = frozenset({"turn_duration", "stop_hook_summary"})
 
-_ALLOWED_ORIGIN_KINDS = frozenset({"human"})
-_DENIED_ORIGIN_KINDS = frozenset({
-    "task-notification",
-    "task_notification",
-    "cron",
-    "session_cron",
-    "hook",
-    "system",
-    "subagent",
-    "agent",
-    "workflow",
-    "monitor",
-    "notification",
-    "background",
-    "internal",
-    "mcp",
-})
 _ALLOWED_INTERNAL_ATTACHMENT_TYPES = frozenset({
     "environment",
     "model",
@@ -96,20 +81,6 @@ class ToolUseAttribution:
 def _entry_str(record: dict[str, Any], key: str) -> str:
     raw = record.get(key)
     return raw.strip() if isinstance(raw, str) and raw.strip() else ""
-
-
-def _origin_is_human(origin: Any) -> bool:
-    """Validate an entry's origin field under HUMAN_INTERACTIVE_POLICY (fail-closed)."""
-    if isinstance(origin, str):
-        kind = origin.strip()
-        return bool(kind) and kind not in _DENIED_ORIGIN_KINDS and kind in _ALLOWED_ORIGIN_KINDS
-    if isinstance(origin, dict):
-        raw_kind = origin.get("kind") if "kind" in origin else origin.get("type")
-        if not isinstance(raw_kind, str) or isinstance(raw_kind, bool):
-            return False
-        kind = raw_kind.strip()
-        return bool(kind) and kind not in _DENIED_ORIGIN_KINDS and kind in _ALLOWED_ORIGIN_KINDS
-    return False
 
 
 def _is_internal_attachment(record: dict[str, Any]) -> bool:

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -11,6 +10,8 @@ from typing import Any
 from mpcore.fs import sha256_hex
 
 from mpcore.scoped_fs import file_snapshot as _file_snapshot, open_scoped_regular as _open_regular
+
+from .rows import _decode_record
 
 _Incarnation = tuple[int, int, int]
 _CHUNK_BYTES = 8192
@@ -42,16 +43,8 @@ def _read_window(fd: int, start: int, end: int) -> bytes:
     return b"".join(chunks)
 
 
-def _decode_record(line: bytes) -> dict[str, Any] | None:
-    try:
-        record = json.loads(line.decode("utf-8"))
-    except (ValueError, RecursionError):
-        return None
-    return record if isinstance(record, dict) else None
-
-
 def _read_records(
-    raw: bytes, start: int, *, aligned: bool, latest: bool, limit: int, full_window: bool
+    raw: bytes, start: int, *, aligned: bool, latest: bool, limit: int, full_window: bool, needle: bytes = b"",
 ) -> tuple[tuple[dict[str, Any], ...], tuple[tuple[int, int, str], ...], int, int]:
     offset = 0
     if not aligned:
@@ -62,7 +55,8 @@ def _read_records(
     spans = []
     while (boundary := raw.find(b"\n", offset)) >= 0:
         end = boundary + 1
-        record = _decode_record(raw[offset:boundary])
+        # Decoding dominates a scan, so a caller after rare rows names bytes that they must contain.
+        record = _decode_record(raw[offset:boundary]) if raw.find(needle, offset, boundary) >= 0 else None
         if record is not None:
             records.append(record)
             spans.append((start + offset, end - offset, sha256_hex(raw[offset:end])))
@@ -95,7 +89,7 @@ def scan_tail_jsonl(
 
 def _scan_jsonl(
     path: Path | str, *, max_bytes: int, max_records: int,
-    resume: TailScanResult | None, from_end: bool,
+    resume: TailScanResult | None, from_end: bool, needle: bytes = b"",
 ) -> TailScanResult:
     if type(max_bytes) is not int or type(max_records) is not int or min(max_bytes, max_records) < 1:
         raise ValueError("Tail budgets must be positive integers")
@@ -198,7 +192,7 @@ def _scan_jsonl(
         aligned = not start or boundary.endswith(b"\n")
     records, spans, offset, skipped = _read_records(
         raw, start, aligned=aligned, latest=latest, limit=max_records,
-        full_window=end < size or len(boundary) + len(raw) == max_bytes,
+        full_window=end < size or len(boundary) + len(raw) == max_bytes, needle=needle,
     )
     # Reuse bytes already read. Leave room for forward progress when resuming
     # with the same budget, even on very small windows.

@@ -8,15 +8,18 @@ Each phase reproduces one step of the Claude setup/update flow and returns a map
 from __future__ import annotations
 
 import shutil
+import sqlite3
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
 from mpcore.plugin_manifest import phase_result_dict
 
-from . import claude_audit, claude_setup, knowledge_location, mcp
+from . import claude_audit, claude_setup, knowledge_location, mcp, memory_store, memory_sync
 from .claude_profile import SetupContext, declarations, default_bin_dir, stage_kill_guard_hook
 from .integration_settings import ClaudeIntegrationSettings, resolve_settings
+from .memory_hooks import SKILLS_DIR
+from .memory_skills import SkillLibrary
 from .paths import state_dir
 from .services import install_service
 from .settings import SettingsReconciler, config_dir
@@ -36,6 +39,7 @@ def setup_context(settings: ClaudeIntegrationSettings) -> SetupContext:
         workspace_url=settings.workspace_url,
         gateway_url=settings.gateway_url,
         extra_markers=dict(settings.legacy_markers),
+        memory_dir=settings.memory_dir,
     )
 
 
@@ -144,6 +148,65 @@ def run_knowledge_phase(profile: Any, *, dry_run: bool) -> Result:
     changes, problems = knowledge_location.sync_vault_location(
         settings.knowledge_vault, bundle_settings=settings.workspace_bundle_settings, check=dry_run)
     return knowledge_location.describe(changes, problems)
+
+
+def run_memory_phase(profile: Any, *, dry_run: bool, remove: bool = False) -> Result:
+    """Personal memory: the local store, its synchronized folder, the hooks and the MCP server.
+
+    Without ``memory_dir`` in the settings, or with ``remove``, hooks and server go and everything stored stays.
+    """
+    settings = resolve_settings(profile)
+    folder = None if remove else settings.memory_dir
+    actions: list[str] = []
+    if folder is not None:
+        actions, problem = _prepare_memory(memory_store.state_folder(), folder, dry_run=dry_run)
+        if problem:
+            return _result("failed", problem, actions=actions)
+    path = config_dir() / "settings.json"
+    reconciler = SettingsReconciler(path, declarations(setup_context(settings), only=("memory",)), rotate_dir=path.parent / "mp-settings-backups")
+    report = reconciler.remove(check=dry_run) if folder is None else reconciler.apply(check=dry_run)
+    if report.errors:
+        return _result("failed", "; ".join(report.errors.values()), actions=actions)
+    changed, problem = mcp.sync_optional("memory", wanted=folder is not None, check=dry_run)
+    verb = ("would remove" if dry_run else "removed") if folder is None else ("would install" if dry_run else "installed")
+    actions += [f"{verb} the memory {part}" for part, done in (("hooks", report.changed), ("MCP server", changed)) if done]
+    if problem:
+        return _result("failed", problem, actions=actions)
+    if folder is None and not actions:
+        return _result("skipped", "" if remove else "memory_dir is not configured in the Claude integration settings")
+    return _result("changed" if actions else "ok", actions=actions)
+
+
+def _prepare_memory(state: Path, folder: Path, *, dry_run: bool) -> tuple[list[str], str]:
+    """Create the store, or restore it from the synchronized copy; return what was done and what went wrong."""
+    fresh = not (state / memory_store.DB_NAME).is_file()
+    if dry_run:
+        return [f"would create the memory store in {state}"] if fresh else [], ""
+    actions = [f"created the memory store in {state}"] if fresh else []
+    try:
+        (folder / SKILLS_DIR).mkdir(parents=True, exist_ok=True)
+        if memory_sync.restore(state, folder):
+            actions = [f"restored the memory store from {folder}"]
+    except (OSError, ValueError) as exc:
+        return [], (f"The memory copy in {folder} exists but cannot be used now ({exc}). "
+                    "Nothing was created or changed; run setup again once it is readable.")
+    machine = state / memory_store.MACHINE_FILE
+    with memory_store.MemoryStore(state, create=True) as store:
+        if not machine.is_file():  # kept from now on: the name a network gives this computer can change
+            machine.write_text(memory_store.computer_name() + "\n", encoding="utf-8")
+        if store.meta("folder") != str(folder):
+            store.set_meta(folder=str(folder))
+        SkillLibrary(folder / SKILLS_DIR).sync(store)
+        try:
+            if store.last_change():
+                memory_sync.back_up(store, folder, force=not (folder / memory_store.DB_NAME).is_file())
+            memory_sync.export(store, folder)
+        except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
+            return actions, f"{exc}. Hooks were left as they are."
+    if knowledge_location.get_pin(folder) != knowledge_location.PIN_VALUE:
+        knowledge_location.set_pin(folder)
+        actions.append(f"kept {folder} downloaded")
+    return actions, ""
 
 
 def service_phase(profile: Any, suffix: str, *, dry_run: bool) -> Result:

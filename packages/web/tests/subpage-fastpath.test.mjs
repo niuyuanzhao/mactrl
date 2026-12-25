@@ -347,7 +347,7 @@ test('control-panel-view lazily loads self-rendered subviews only on first tab v
       dispose() { root.remove?.(); },
     };
   };
-  const pageLoaders = Object.fromEntries(['models', 'perf', 'policy', 'hosts', 'claude'].map((id) => [
+  const pageLoaders = Object.fromEntries(['models', 'perf', 'policy', 'hosts', 'claude', 'memory'].map((id) => [
     id,
     async () => {
       loaded.push(id);

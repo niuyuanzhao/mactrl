@@ -13,7 +13,7 @@ import time
 from typing import Any
 
 from mpcore.credentials import CredentialBroker, SecretRef
-from mpcore.fs import _lock_path_for, file_lock, write_file_locked
+from mpcore.fs import _lock_path_for, file_lock, load_json_object, write_file_locked
 from mpcore.resource import ResourceError
 from mpworkspace.control_panel.alerts import AlertCenter, AlertCondition, AlertPoll, AlertSink, PanelAction, Severity
 from mpworkspace.control_panel.common import MSG, PanelReply, bad_request, fail, ok
@@ -28,6 +28,8 @@ _LOCK_PREFIX = "gateway:channel:"
 _ROUTE_PREFIX = "gateway:route:"
 _CHAIN_PREFIX = "gateway:chain:"
 _GATEWAY_REACHABILITY = "gateway:unreachable"
+_MEMORY_FAILING, _MEMORY_BLOCKED = _MEMORY_SCOPES = ("memory:copy-failing", "memory:copy-blocked")
+_MEMORY_COPY_FAILURES = 3
 # A single provider cooldown commonly lasts a few minutes; only a candidate out that long counts as leaving the chain.
 _CHAIN_DWELL_S = 600.0
 # A lapsed cooldown is not a recovery: a candidate with this many failures since its last success stays degraded.
@@ -85,6 +87,26 @@ def _bridge_poll(rows: list[dict[str, Any]], account_key: bytes | None) -> Alert
     return AlertPoll(tuple(conditions), tuple(unobserved), tuple(observed))
 
 
+def _memory_poll(health: Path) -> AlertPoll:
+    """Personal memory reports what needs a person; without the file it is not in use and nothing is wrong."""
+    try:
+        report = load_json_object(health)
+    except FileNotFoundError:
+        report = {"copy_failures": 0, "copy_blocked": False}
+    except (OSError, ValueError):
+        report = {}
+    failures, blocked = report.get("copy_failures"), report.get("copy_blocked")
+    if type(failures) is not int or type(blocked) is not bool:
+        return AlertPoll(unobserved=_MEMORY_SCOPES)
+    found = []
+    if failures >= _MEMORY_COPY_FAILURES:
+        found.append(_condition(_MEMORY_FAILING, "memory", "warning", "memory", "memory_failing",
+                                policy={"confirm_polls": 1}, count=str(failures)))
+    if blocked:
+        found.append(_condition(_MEMORY_BLOCKED, "memory", "warning", "memory", "memory_blocked", policy={"confirm_polls": 1}))
+    return AlertPoll(tuple(found), observed=_MEMORY_SCOPES)
+
+
 def _chain_changes(routes: dict, fallbacks: dict, premium: tuple[str, ...], blocked: Callable[[dict], bool]) -> AlertPoll:
     """One condition per candidate out of a premium route chain (raised on moving out, noticed on moving back),
     plus a critical one per route left with no available candidate at all."""
@@ -139,11 +161,13 @@ class AlertProbes:
     """Collect bridge metadata and gateway route health in parallel on the serving loop."""
 
     def __init__(self, admin: AdminClient, routes: RoutesFile, bridges: WebBridges, *, timeout_s: float,
-                 account_key_path: Path, broker: CredentialBroker, clock: Callable[[], float] = time.time) -> None:
+                 account_key_path: Path, broker: CredentialBroker, memory_health: Path | None = None,
+                 clock: Callable[[], float] = time.time) -> None:
         self._admin, self._routes, self._bridges = admin, routes, bridges
         self._timeout, self._clock = timeout_s, clock
         self._account_key_path, self._broker = account_key_path, broker
         self._account_key: bytes | None = None
+        self._memory_health = memory_health
 
     async def _poll_account_key(self) -> bytes | None:
         if self._account_key is None:
@@ -154,13 +178,16 @@ class AlertProbes:
         return self._account_key
 
     async def poll(self) -> AlertPoll:
-        """Read the three services once; failed observations never masquerade as recovery."""
+        """Read every source once; failed observations never masquerade as recovery."""
         bridge_reply, gateway, account_key = await asyncio.gather(
             self._bridges.status(), self._gateway_poll(), self._poll_account_key(),
         )
         bridges = _bridge_poll(bridge_reply.body["bridges"], account_key)
-        return AlertPoll((*bridges.conditions, *gateway.conditions), (*bridges.unobserved, *gateway.unobserved),
-                         (*bridges.observed, *gateway.observed), gateway.inventories)
+        memory = await asyncio.to_thread(_memory_poll, self._memory_health) if self._memory_health else AlertPoll()
+        polls = (bridges, gateway, memory)
+        return AlertPoll(tuple(c for poll in polls for c in poll.conditions),
+                         tuple(scope for poll in polls for scope in poll.unobserved),
+                         tuple(scope for poll in polls for scope in poll.observed), gateway.inventories)
 
     async def _gateway_poll(self) -> AlertPoll:
         try:

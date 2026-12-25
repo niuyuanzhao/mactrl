@@ -1561,7 +1561,7 @@ test('mountControlPanel: overlay close buttons and Escape call onClose; Escape c
   assert.equal(bar.children[bar.children.length - 2].classList.contains('cp-reload'), true, 'reload button pinned on right');
   assert.equal(bar.children[bar.children.length - 1].classList.contains('svcx'), true, 'right close button pinned last');
   const tabs = findAll(strip, (n) => n.getAttribute?.('role') === 'tab').map((n) => n.textContent);
-  assert.deepEqual(tabs, ['Bifrost', 'CPAMC', 'AI Studio', 'Gemini Web', '模型', 'UCP 性能', '策略', '主机', 'Claude']);
+  assert.deepEqual(tabs, ['Bifrost', 'CPAMC', 'AI Studio', 'Gemini Web', '模型', 'UCP 性能', '策略', '主机', 'Claude', '记忆']);
   h.panel.code.open();
   assert.equal(h.panel.code.isOpen, true);
   h.doc.dispatch('keydown', { key: 'Escape' });

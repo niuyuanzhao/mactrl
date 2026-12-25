@@ -18,6 +18,7 @@ from mpworkspace.__main__ import wire_bundle_peers
 from mpworkspace.app import create_workspace_app, close_workspace_app
 from mpworkspace.config import hash_password
 from mpworkspace.control_panel import ControlPanelBundle, ControlPanelOverrides, build_control_panel_service
+from mpworkspace.control_panel.alert_probes import _memory_poll
 from mpworkspace.control_panel.alerts import AlertCenter, AlertCondition, AlertPoll, PanelAction
 from mpworkspace.control_panel.web_bridges import BridgeLogin, BridgeSpec, WebBridge, WebBridges
 from mpworkspace.proxy.admin_session import AISTUDIO_ADMIN, GEMINI_WEB_ADMIN
@@ -755,5 +756,41 @@ def test_authenticated_routes_login_cancel_and_alert_sink(tmp_path):
                 await login.cancel({})
             http.close()
             close_workspace_app(app)
+
+    asyncio.run(check())
+
+
+def test_memory_health_file_raises_clears_and_never_guesses(tmp_path):
+    health = tmp_path / "memory" / "health.json"
+    scopes = ("memory:copy-failing", "memory:copy-blocked")
+    assert _memory_poll(health) == AlertPoll(observed=scopes)
+    health.parent.mkdir()
+    for failures, blocked, raised in ((3, False, scopes[:1]), (2, True, scopes[1:]), (0, False, ()), (4, True, scopes)):
+        health.write_text(json.dumps({"copy_failures": failures, "copy_blocked": blocked}))
+        poll = _memory_poll(health)
+        assert tuple(condition.id for condition in poll.conditions) == raised and poll.observed == scopes
+    assert "连续 4 次" in poll.conditions[0].detail and {condition.action.tab for condition in poll.conditions} == {"memory"}
+    for text in ('{"copy_failures": true, "copy_blocked": false}', '{"copy_failures": 1}', "[]", "{"):
+        health.write_text(text)
+        assert _memory_poll(health) == AlertPoll(unobserved=scopes)
+
+
+def test_memory_alert_reaches_the_center(tmp_path):
+    async def check():
+        upstream = _Upstreams()
+        _, bundle = upstream.bundle(tmp_path)
+        alerts = bundle.service.alerts
+        health = alerts._probes._memory_health
+        try:
+            await alerts.poll()
+            await alerts.poll()
+            health.parent.mkdir(parents=True, exist_ok=True)
+            health.write_text('{"copy_failures": 3, "copy_blocked": false}')
+            await alerts.poll()
+            assert "memory:copy-failing" in {row["alert"]["id"] if "alert" in row else row["id"]
+                                         for row in (await alerts.status()).body["active"]}
+        finally:
+            health.unlink(missing_ok=True)
+            bundle.close()
 
     asyncio.run(check())

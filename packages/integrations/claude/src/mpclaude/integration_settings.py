@@ -27,6 +27,7 @@ _PATH_FIELDS = (
     "yolonot_data_root",
     "knowledge_vault",
     "workspace_bundle_settings",
+    "memory_dir",
 )
 
 
@@ -45,6 +46,12 @@ class ClaudeIntegrationSettings(BaseModel):
     yolonot_data_root: Path | None = None
     knowledge_vault: Path | None = None
     workspace_bundle_settings: Path | None = None
+    memory_dir: Path | None = None
+
+    @field_validator("memory_dir")
+    @classmethod
+    def _plain_path(cls, value: Path | None) -> Path | None:
+        return None if value is None else Path(os.path.abspath(value.expanduser()))
 
     @field_validator("workspace_url", "gateway_url")
     @classmethod

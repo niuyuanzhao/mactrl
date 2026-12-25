@@ -2,10 +2,18 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterator
+from datetime import date
 import errno
+import heapq
+from itertools import islice
+import json
 import os
+import re
 import sqlite3
 import stat
+import sys
+import time
 from dataclasses import dataclass, replace
 from pathlib import Path
 from threading import Lock
@@ -22,6 +30,9 @@ from mpcore.scoped_fs import (
     read_scoped_asset as _read_scoped_asset,
 )
 from .preview import PreviewMatcher
+from .rows import (
+    _QUEUED_NEEDLE, TranscriptTurn, _instant, is_own_words, _project, _queued_prompt, _record_id, _sent_again,
+)
 from .sessions import SessionLocator
 from .tail import TailScanResult, _decode_record, _read_window, _scan_jsonl, scan_tail_jsonl
 
@@ -70,6 +81,19 @@ CREATE TABLE session_preview_cwds (
     cwd TEXT NOT NULL
 ) WITHOUT ROWID;
 """
+# Kept apart from ``turns``, with a cursor of its own: other readers share those rows and their offsets, and a
+# process still running an older version may advance or reset them without knowing about queued prompts.
+_QUEUED_SCHEMA = """
+CREATE TABLE queued_scans (
+    id TEXT PRIMARY KEY REFERENCES sessions(id), path TEXT NOT NULL, dev INTEGER NOT NULL,
+    ino INTEGER NOT NULL, size INTEGER NOT NULL, offset INTEGER NOT NULL,
+    boundary_digest TEXT, boundary_length INTEGER NOT NULL, mtime INTEGER, ctime INTEGER
+);
+CREATE TABLE queued_prompts (
+    session_id TEXT NOT NULL REFERENCES sessions(id), turn_id TEXT NOT NULL, text TEXT NOT NULL,
+    start INTEGER NOT NULL, length INTEGER NOT NULL, PRIMARY KEY (session_id, turn_id)
+) WITHOUT ROWID;
+"""
 _MAX_PAGE = 200
 _REFRESH_BYTES = 8 * 1024 * 1024
 _REFRESH_RECORDS = 20000
@@ -87,15 +111,31 @@ _PREVIEW_FILE_TOOLS = {
     "Grep": "path",
 }
 _PREVIEW_MAX_SESSIONS = 128
+_SNIPPET_CHARS = 240
+_SNIPPET_LEAD = 80
+# Rows are only nearly in time order: steps back of up to 15 hours occur in real transcripts.
+_MAX_DISORDER_S = 86400.0
 
 
 @dataclass(frozen=True, slots=True)
-class TranscriptTurn:
+class TranscriptHit:
+    """One message found across sessions.
+
+    ``position`` counts the turns before it, so ``get_turns(session_id, offset=max(0, position - 2), limit=5)``
+    returns the message with its neighbours. ``own`` tells the user's words from machine-written user rows.
+    A ``queued`` message was sent while Claude was working. It is not a turn itself: ``position`` is the turn
+    that follows it.
+    """
+
     session_id: str
+    project: str
     turn_id: str
+    position: int
+    timestamp: str
     role: str
-    text: str
-    verified: bool = False
+    own: bool
+    snippet: str
+    queued: bool = False
 
 
 class TranscriptPort(Protocol):
@@ -113,52 +153,24 @@ class TranscriptPort(Protocol):
     def read_asset(self, rel_path: str) -> bytes: ...
 
 
-def _record_id(record: dict[str, Any]) -> str | None:
-    turn_id = record.get("uuid", record.get("turn_id"))
-    if not isinstance(turn_id, str) or not turn_id.strip():
-        return None
-    try:
-        turn_id.encode("utf-8")
-    except UnicodeEncodeError:
-        return None
-    return turn_id
+def _snippet(text: str, match: re.Match[str]) -> str:
+    start = max(0, match.start() - _SNIPPET_LEAD)
+    end = max(start + _SNIPPET_CHARS, match.end())
+    return ("…" if start else "") + " ".join(text[start:end].split()) + ("…" if end < len(text) else "")
 
 
-def _project(record: dict[str, Any], session_id: str, turn_id: str) -> TranscriptTurn | None:
-    claimed_session = record.get("sessionId", record.get("session_id"))
-    if claimed_session is not None and claimed_session != session_id:
-        return None
-    role = record.get("type", record.get("role"))
-    if role not in ("user", "assistant"):
-        return None
-    if role == "assistant" and record.get("isSidechain"):
-        return None
-    message = record.get("message", {})
-    if not isinstance(message, dict) or message.get("role", role) != role:
-        return None
-    content = message.get("content", record.get("text"))
-    plain_text = isinstance(content, str)
-    if isinstance(content, list):
-        texts = [
-            block["text"] for block in content
-            if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str)
-        ]
-        plain_text = len(texts) == len(content)
-        content = "\n".join(texts)
-    if not isinstance(content, str) or not content.strip():
-        return None
-    verified = (
-        claimed_session == session_id and role == "user" and plain_text
-        and not any(record.get(flag) for flag in (
-            "isMeta", "isSidechain", "isSynthetic", "toolUseResult", "isCompactSummary", "isVisibleInTranscriptOnly",
-        ))
-    )
-    # SQLite strings require valid UTF-8, including JSON-escaped code points.
+def _read_record(path: str, start: int, length: int) -> dict[str, Any] | None:
+    """Decode the single JSONL row at an indexed span, or None when the file no longer has it."""
     try:
-        content.encode("utf-8")
-    except UnicodeEncodeError:
+        fd = _open_regular(path)
+    except (OSError, ValueError):
         return None
-    return TranscriptTurn(session_id, turn_id, role, content, verified)
+    try:
+        return _decode_record(_read_window(fd, start, start + length))
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
 
 
 def _page_limit(offset: int, limit: int) -> int:
@@ -267,6 +279,41 @@ def _scan_oversized_line(
         os.close(fd)
 
 
+def _scan_window(
+    source: str, known: sqlite3.Row | None, *, max_bytes: int, max_records: int, needle: bytes = b"",
+) -> TailScanResult:
+    """Read the window after a stored cursor row; ``reset`` marks a replaced file that is read from its start."""
+    resume = None
+    if known is not None and known["path"] == source:
+        resume = TailScanResult(
+            (known["dev"], known["ino"], known["size"]), (), known["offset"], False, 0,
+            boundary_digest=known["boundary_digest"], boundary_length=known["boundary_length"],
+            _times=(known["mtime"], known["ctime"]),
+        )
+    result = _scan_jsonl(
+        source, max_bytes=max_bytes, max_records=max_records, resume=resume, from_end=False, needle=needle,
+    )
+    if known is not None and (resume is None or result.reset):
+        result = replace(result, reset=True)
+    if result.truncated and not result.records:
+        line_start = 0 if (resume is None or result.reset) else resume.next_offset
+        rec, span, next_off, b_digest, b_len, lossless_line = _scan_oversized_line(
+            source, line_start, result.incarnation, max_bytes=max_bytes,
+        )
+        if lossless_line:
+            result = replace(
+                result,
+                records=(rec,) if rec is not None else (),
+                _spans=(span,) if span is not None else (),
+                next_offset=next_off,
+                truncated=False,
+                omitted_bytes=0,
+                boundary_digest=b_digest,
+                boundary_length=b_len,
+            )
+    return result
+
+
 def _extract_referenced_paths(records: tuple[dict[str, Any], ...]) -> set[str]:
     """Extract referenced file paths and session cwds from transcript tool_use records."""
     paths: set[str] = set()
@@ -318,6 +365,7 @@ class TranscriptStore:
                 Migration(1, "transcripts", _SCHEMA),
                 Migration(2, "transcript_attestation", _ATTESTATION_SCHEMA),
                 Migration(3, "transcript_preview", _PREVIEW_SCHEMA),
+                Migration(4, "transcript_queued_prompts", _QUEUED_SCHEMA),
             ))
         except BaseException:
             os.close(self._asset_fd)
@@ -353,18 +401,24 @@ class TranscriptStore:
             return False
         return self._catchup_file(session_id, target, max_rounds=_REFRESH_ROUNDS)
 
-    def _catchup_file(self, session_id: str, path: Path | str, *, max_rounds: int) -> bool:
+    @staticmethod
+    def _catchup_steps(
+        index: Callable[..., TailScanResult], session_id: str, path: Path | str,
+    ) -> Iterator[TailScanResult]:
+        """Commit one window of ``index`` per step until the file end, or until only an unfinished line is left."""
         previous = -1
-        for _ in range(max_rounds):
-            result = self.index_session(
-                session_id, path, max_bytes=_REFRESH_BYTES, max_records=_REFRESH_RECORDS,
-            )
-            if result.next_offset >= result.incarnation[2]:
-                return True
-            if result.next_offset == previous:
-                return False
+        while True:
+            result = index(session_id, path, max_bytes=_REFRESH_BYTES, max_records=_REFRESH_RECORDS)
+            yield result
+            if result.next_offset >= result.incarnation[2] or result.next_offset == previous:
+                return
             previous = result.next_offset
-        return False
+
+    def _catchup_file(self, session_id: str, path: Path | str, *, max_rounds: int) -> bool:
+        return any(
+            result.next_offset >= result.incarnation[2]
+            for result in islice(self._catchup_steps(self.index_session, session_id, path), max_rounds)
+        )
 
     def warm_index(self, *, limit: int = 40) -> dict[str, int]:
         """Catch up the index for the most recent sessions; return counts of indexed and failed files."""
@@ -378,6 +432,98 @@ class TranscriptStore:
             except (OSError, ValueError):
                 failed += 1
         return {"indexed": indexed, "failed": failed}
+
+    def _in_search_scope(self, path: Path | str) -> bool:
+        """Keep scratch (``/private/...``) and explainer projects out of cross-session indexing and search."""
+        project = Path(path).parent.name
+        return not (
+            project.startswith("-private") or "explain-cwd" in project
+            or (self._locator is not None and self._locator._is_excluded_dir(project))
+        )
+
+    def _index_queued(
+        self, session_id: str, path: Path | str, *, max_bytes: int, max_records: int,
+    ) -> TailScanResult:
+        """Index one window of queued prompts under their own cursor; turns and their cursor stay untouched."""
+        source = str(Path(path).absolute())
+
+        def cursor(conn: sqlite3.Connection) -> sqlite3.Row | None:
+            return conn.execute("SELECT * FROM queued_scans WHERE id = ?", (session_id,)).fetchone()
+
+        known = self._store.read(cursor)
+        result = _scan_window(source, known, max_bytes=max_bytes, max_records=max_records, needle=_QUEUED_NEEDLE)
+        prompts = [
+            (session_id, turn_id, prompt.text, start, length)
+            for record, (start, length, _digest) in zip(result.records, result._spans, strict=True)
+            if (turn_id := _record_id(record)) is not None
+            and (prompt := _queued_prompt(record, session_id, turn_id)) is not None
+        ]
+
+        def commit(conn: sqlite3.Connection) -> None:
+            if cursor(conn) != known:
+                return  # Another process moved the cursor; the next step continues from there.
+            if result.reset:
+                conn.execute("DELETE FROM queued_prompts WHERE session_id = ?", (session_id,))
+            conn.executemany("INSERT OR IGNORE INTO queued_prompts VALUES (?, ?, ?, ?, ?)", prompts)
+            conn.execute(
+                "INSERT OR REPLACE INTO queued_scans VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (session_id, source, *result.incarnation, result.next_offset, result.boundary_digest,
+                 result.boundary_length, *result._times),
+            )
+
+        self._store.transaction(commit)
+        return result
+
+    def backfill_index(self, *, max_bytes: float = float("inf"), max_seconds: float = 10.0) -> dict[str, int]:
+        """Index session files that are new or have grown, newest first, until a budget is spent.
+
+        A file is read twice, once for its turns and once, much faster, for its queued prompts. Every window is
+        committed on its own with the file read outside the transaction, so a call may stop anywhere, the next
+        one resumes mid-file, and other writers of the database only wait for one window. The budgets are
+        checked between windows. Repeat while ``pending`` is not zero; ``bytes`` counts what this call read
+        in both passes, and ``failed`` files are retried by the next call.
+        """
+        files: dict[str, tuple[Path, int]] = {}
+        for _mtime, sid, path, size in self._locator.iter_session_files(sys.maxsize) if self._locator else ():
+            if self._in_search_scope(path):
+                files.setdefault(sid, (path, size))
+
+        def offsets(table: str) -> dict[tuple[str, str], int]:
+            rows = self._store.read(lambda conn: conn.execute(f"SELECT id, path, offset FROM {table}").fetchall())
+            return {(row["id"], row["path"]): row["offset"] for row in rows}
+
+        # The turns pass comes first: it registers the session that queued prompts refer to.
+        passes = ((self.index_session, offsets("sessions")), (self._index_queued, offsets("queued_scans")))
+        behind = [
+            (sid, path, todo) for sid, (path, size) in files.items()
+            if (todo := [
+                (index, known.get((sid, str(path.absolute())), 0)) for index, known in passes
+                if known.get((sid, str(path.absolute()))) != size
+            ])
+        ]
+        deadline = time.monotonic() + max_seconds
+        indexed = failed = spent = 0
+
+        def exhausted() -> bool:
+            return spent >= max_bytes or time.monotonic() >= deadline
+
+        def finish(index: Callable[..., TailScanResult], sid: str, path: Path, offset: int) -> bool:
+            nonlocal spent
+            if exhausted():
+                return False
+            for step in self._catchup_steps(index, sid, path):
+                spent += step.next_offset - (0 if step.reset else offset)
+                offset = step.next_offset
+                if offset < step.incarnation[2] and exhausted():
+                    return False
+            return True  # Or only an unfinished last line is left; a later append completes it.
+
+        for sid, path, todo in behind:
+            try:
+                indexed += all(finish(index, sid, path, offset) for index, offset in todo)
+            except (OSError, ValueError):
+                failed += 1
+        return {"indexed": indexed, "failed": failed, "bytes": spent, "pending": len(behind) - indexed - failed}
 
     def list_sessions(self, limit: int = 60) -> list[dict[str, Any]]:
         """List recent sessions (legacy context-picker shape); without a locator, the registered sources."""
@@ -403,45 +549,13 @@ class TranscriptStore:
             raise ValueError("Session ID is required")
         source = str(Path(path).absolute())
 
-        def _cursor_from_row(known: sqlite3.Row | None) -> tuple[str | None, int | None, int | None, TailScanResult | None]:
-            if known is None or known["path"] != source:
-                return None, None, None, None
-            return (
-                known["path"], known["offset"], known["ino"],
-                TailScanResult(
-                    (known["dev"], known["ino"], known["size"]), (), known["offset"], False, 0,
-                    boundary_digest=known["boundary_digest"], boundary_length=known["boundary_length"],
-                    _times=(known["mtime"], known["ctime"]),
-                ),
-            )
-
         for _attempt in range(3):
             # 1. Read prior cursor state without holding a write transaction.
             known_before = self._store.read(
                 lambda conn: conn.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
             )
-            exp_path, exp_offset, exp_ino, resume = _cursor_from_row(known_before)
             # 2. Perform all JSONL disk I/O, decoding, and ref/cwd extraction OUTSIDE BEGIN IMMEDIATE.
-            result = _scan_jsonl(source, max_bytes=max_bytes, max_records=max_records, resume=resume, from_end=False)
-            did_reset = known_before is not None and (resume is None or result.reset)
-            if did_reset:
-                result = replace(result, reset=True)
-            if result.truncated and not result.records:
-                line_start = 0 if (resume is None or result.reset) else resume.next_offset
-                rec, span, next_off, b_digest, b_len, lossless_line = _scan_oversized_line(
-                    source, line_start, result.incarnation, max_bytes=max_bytes,
-                )
-                if lossless_line:
-                    result = replace(
-                        result,
-                        records=(rec,) if rec is not None else (),
-                        _spans=(span,) if span is not None else (),
-                        next_offset=next_off,
-                        truncated=False,
-                        omitted_bytes=0,
-                        boundary_digest=b_digest,
-                        boundary_length=b_len,
-                    )
+            result = _scan_window(source, known_before, max_bytes=max_bytes, max_records=max_records)
             new_paths = _extract_referenced_paths(result.records)
             found_cwd = next(
                 (r["cwd"].strip() for r in result.records if isinstance(r.get("cwd"), str) and r["cwd"].strip()),
@@ -462,7 +576,7 @@ class TranscriptStore:
                 )
                 if cur_key != exp_key:
                     return None
-                if cur is not None and did_reset:
+                if cur is not None and result.reset:
                     conn.execute("DELETE FROM turns WHERE session_id = ?", (session_id,))
                     conn.execute("DELETE FROM seen_turns WHERE session_id = ?", (session_id,))
                     conn.execute("DELETE FROM session_preview_refs WHERE session_id = ?", (session_id,))
@@ -715,6 +829,102 @@ class TranscriptStore:
             "WHERE session_id = ? AND turn_search MATCH ? ORDER BY rank, start, turns.rowid LIMIT ? OFFSET ?",
             (session_id, literal, cap, offset),
         )
+
+    def search_messages(
+        self, query: str, *, limit: int = 20, project: str | None = None, since: str | date | None = None,
+        own_only: bool = True,
+    ) -> tuple[TranscriptHit, ...]:
+        """Find indexed messages of all sessions that contain every whitespace-separated term, newest first.
+
+        Terms match as literal substrings, ignoring ASCII case, so short CJK words are found. By default only
+        the user's own words are returned (see ``is_own_words`` and ``_queued_prompt``); ``own_only=False`` adds
+        assistant turns and machine-written user rows, told apart by ``role`` and ``own``. ``project`` is a
+        directory name under the projects root; ``since`` is a date, a datetime or an ISO 8601 string, in local
+        time without an offset.
+
+        Time and authorship are read from the transcript row at its indexed offset, so a session whose file is
+        gone gives no hits. Nothing is indexed here: call ``backfill_index`` first to cover new messages.
+        A message that a forked session copied is returned once, and so is a queued prompt that was sent again.
+        """
+        cap = _page_limit(0, limit)
+        floor = float("-inf")
+        if since is not None:
+            parsed = _instant(since if isinstance(since, str) else since.isoformat())
+            if parsed is None:
+                raise ValueError("Invalid since date")
+            floor = parsed
+        if _fts_literal(query) is None:
+            return ()
+        terms = list(dict.fromkeys(query.split()))
+        pattern = re.compile("|".join(map(re.escape, terms)), re.IGNORECASE | re.ASCII)
+        likes = ["%" + re.sub(r"([\\%_])", r"\\\1", term) + "%" for term in terms]
+        in_scope = "WHERE session_id IN (SELECT value FROM json_each(?1))"
+        matches = "".join(f" AND text LIKE ?{number} ESCAPE '\\'" for number, _like in enumerate(likes, 2))
+
+        def candidates(conn: sqlite3.Connection) -> dict[str, list[sqlite3.Row]]:
+            paths = {
+                row["id"]: row["path"] for row in conn.execute("SELECT id, path FROM sessions ORDER BY id")
+                if self._in_search_scope(row["path"]) and project in (None, Path(row["path"]).parent.name)
+            }
+            by_path: dict[str, list[sqlite3.Row]] = {}
+            for row in conn.execute(
+                f"SELECT session_id, turn_id, start, length FROM turns {in_scope}"
+                + (" AND role = 'user'" if own_only else "") + matches
+                + f" UNION ALL SELECT session_id, turn_id, start, length FROM queued_prompts {in_scope}{matches}"
+                " ORDER BY session_id, start DESC",
+                (json.dumps(list(paths)), *likes),
+            ):
+                by_path.setdefault(paths[row["session_id"]], []).append(row)
+            return by_path
+
+        streams = [
+            self._stream_hits(path, rows, pattern, own_only=own_only, floor=floor)
+            for path, rows in self._store.read(candidates).items()
+        ]
+        found: dict[tuple[str, str], tuple[float, int, TranscriptHit]] = {}
+        newest: list[float] = []
+        for item in heapq.merge(*streams, key=lambda item: item[0], reverse=True):
+            if len(newest) == cap and item[0] < newest[0] - _MAX_DISORDER_S:
+                break
+            if found.setdefault((item[2].timestamp, item[2].turn_id), item) is item:
+                heapq.heappush(newest, item[0])
+                if len(newest) > cap:
+                    heapq.heappop(newest)
+        top = sorted(found.values(), key=lambda item: item[0], reverse=True)[:cap]
+        return self._store.read(lambda conn: tuple(
+            replace(hit, position=conn.execute(
+                "SELECT count(*) FROM turns WHERE session_id = ? AND start < ?", (hit.session_id, start),
+            ).fetchone()[0])
+            for _when, start, hit in top
+        ))
+
+    @staticmethod
+    def _stream_hits(
+        path: str, rows: list[sqlite3.Row], pattern: re.Pattern[str], *, own_only: bool, floor: float,
+    ) -> Iterator[tuple[float, int, TranscriptHit]]:
+        """Read one session's candidate rows on demand, last written first, and yield ``(time, start, hit)``."""
+        sent: dict[str, float] = {}
+        for row in rows:
+            record = _read_record(path, row["start"], row["length"])
+            if record is None or _record_id(record) != row["turn_id"]:
+                continue
+            when = _instant(record.get("timestamp"))
+            if when is None:
+                continue
+            if when < floor - _MAX_DISORDER_S:
+                return
+            prompt = _queued_prompt(record, row["session_id"], row["turn_id"])
+            own = prompt is not None or is_own_words(record)
+            turn = prompt or _project(record, row["session_id"], row["turn_id"])
+            match = pattern.search(turn.text) if turn is not None else None
+            if when < floor or (own_only and not own) or turn is None or match is None:
+                continue
+            if own and _sent_again(sent, turn.text, when, queued=prompt is not None):
+                continue
+            yield when, row["start"], TranscriptHit(
+                turn.session_id, Path(path).parent.name, turn.turn_id, 0, record["timestamp"], turn.role, own,
+                _snippet(turn.text, match), prompt is not None,
+            )
 
     def _select(
         self, session_id: str, clause: str, params: tuple[Any, ...], *, attest: bool = False,

@@ -406,7 +406,7 @@ def test_d16_d17_d18_d19_d41_s53_plugin_services_mcp_uninstall_and_cache_pruning
     assert not any("user-manual-pkg" in a for a in actions)
 
 
-def test_real_slimmed_workstation_yaml_resolves_all_13_services_and_55_phases(
+def test_real_slimmed_workstation_yaml_resolves_all_plugin_services_and_56_phases(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Full end-to-end validation of slimmed config-private/profiles/workstation.yaml against checked-in v2 manifests."""
@@ -417,12 +417,12 @@ def test_real_slimmed_workstation_yaml_resolves_all_13_services_and_55_phases(
     raw_text = ws_path.read_text(encoding="utf-8")
     raw_doc = yaml.safe_load(raw_text)
 
-    # Extreme slimming invariants: zero -m module paths, zero external_phases, zero external_commands, only 2 personal services.
+    # Extreme slimming invariants: zero -m module paths, zero external_phases, zero external_commands; personal services are the machine's own.
     assert " -m " not in raw_text and ",-m," not in raw_text and "\n      - -m\n" not in raw_text
     assert not raw_doc.get("external_phases")
     assert not raw_doc.get("external_commands")
     raw_service_labels = {s["label"] for s in raw_doc.get("services") or ()}
-    assert raw_service_labels == {"org.macos-platform.tailscaled", "org.macos-platform.sshd"}
+    assert raw_service_labels >= {"org.macos-platform.tailscaled", "org.macos-platform.sshd"}
 
     home = tmp_path / "home"
     home.mkdir()
@@ -432,7 +432,7 @@ def test_real_slimmed_workstation_yaml_resolves_all_13_services_and_55_phases(
     profile = load_profile(ws_path, export_env=False)
     resolved = resolve_profile_plugins(profile)
 
-    # All 13 LaunchAgents/LaunchDaemons (11 plugin-owned including rime-rerank + 2 personal).
+    # 11 plugin-owned LaunchAgents/LaunchDaemons including rime-rerank, plus the personal ones the profile names.
     expected_labels = {
         "org.macos-platform.frontdoor-autorecover",
         "org.macos-platform.cpa-overrides",
@@ -445,18 +445,16 @@ def test_real_slimmed_workstation_yaml_resolves_all_13_services_and_55_phases(
         "org.macos-platform.lanproxy",
         "org.macos-platform.colab-keepalive",
         "org.macos-platform.rime-rerank",
-        "org.macos-platform.tailscaled",
-        "org.macos-platform.sshd",
     }
     resolved_labels = {svc.label for svc in profile.services}
-    assert resolved_labels == expected_labels
+    assert resolved_labels == expected_labels | raw_service_labels
     assert profile.service_modules["org.macos-platform.cpa-overrides"] == "gateway-cutover"
     assert profile.service_modules["org.macos-platform.rime-rerank"] == "rime"
 
-    # All 55 phases resolve in exact W2 DAG order with 0 ignored edges (SM-02 adds the read-only ssh-sshd probe).
+    # All 56 phases resolve in exact W2 DAG order with 0 ignored edges (SM-02 adds the read-only ssh-sshd probe).
     plan = plan_phase_order(PHASES, resolved.phases)
     assert plan.ignored_edges == ()
-    assert len(plan.phases) == 55
+    assert len(plan.phases) == 56
 
     # vars overrides on claude-md and inkscape remove the need for copied external_phases.
     by_phase = {p.name: p for p in resolved.phases}
@@ -466,8 +464,8 @@ def test_real_slimmed_workstation_yaml_resolves_all_13_services_and_55_phases(
     ext_id_idx = by_phase["inkscape"].argv.index("--extension-id")
     assert by_phase["inkscape"].argv[ext_id_idx + 1].endswith(".output.fast_pdf")
 
-    # All 5 MCP servers are owned by their respective enabled plugins.
-    assert set(resolved.mcp_servers) == {"canvas", "colab", "ConceptKnowledge", "ConceptExplain", "compute"}
+    # All 6 MCP servers are owned by their respective enabled plugins.
+    assert set(resolved.mcp_servers) == {"canvas", "colab", "ConceptKnowledge", "ConceptExplain", "compute", "gemini-web"}
 
     # P-21: platform/examples/profile.yaml has zero unreplaced owner placeholders.
     example_text = (PLATFORM_ROOT / "examples" / "profile.yaml").read_text(encoding="utf-8")

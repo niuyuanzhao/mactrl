@@ -1,6 +1,6 @@
 // Control panel (opt-in bundle): the real service web UIs in lazily created iframes, the code-server
 // overlay with exclusive takeover, and the self-drawn pages (UCP models, UCP perf, runtime
-// policies, hosts/VPN/Colab, Claude settings + MCP) over the legacy control-panel routes.
+// policies, hosts/VPN/Colab, Claude settings + MCP, personal memory) over the control-panel routes.
 // Mounting builds DOM only and injects /static/control-panel/control-panel.css once; nothing is
 // fetched and no timer runs until activate(). deactivate() stops every page's polling and unloads
 // the embedded UI, matching the legacy panel close.
@@ -22,6 +22,7 @@ export const CONTROL_PANEL_STRINGS = Object.freeze({
   policy: '策略',
   hosts: '主机',
   claude: 'Claude',
+  memory: '记忆',
   reload: '重新载入当前页',
   reloadAutoRefresh: '重新载入当前页（Bifrost 仪表盘在 1h 窗口下每 30 秒自动刷新）',
   reloadRefreshBroken: '重新载入当前页 · Bifrost 仪表盘自动刷新未生效：页面里找不到可用的数据仓库，可能是 Bifrost 升级改了结构',
@@ -37,6 +38,7 @@ const PAGE_TABS = Object.freeze([
   Object.freeze({ id: 'policy', load: () => import('../control-panel/policies.js').then((m) => m.createPoliciesPage) }),
   Object.freeze({ id: 'hosts', load: () => import('../control-panel/hosts.js').then((m) => m.createHostsPage) }),
   Object.freeze({ id: 'claude', load: () => import('../control-panel/claude-settings.js').then((m) => m.createClaudePage) }),
+  Object.freeze({ id: 'memory', load: () => import('../control-panel/memory.js').then((m) => m.createMemoryPage) }),
 ]);
 const PAGE_SPECS = new Map(PAGE_TABS.map((spec) => [spec.id, spec]));
 

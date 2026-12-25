@@ -12,6 +12,7 @@ dependencies = [
     "httpx>=0.27",
     "mactrl-core>=0.2.0,<0.3.0",
     "mactrl-transcripts>=0.2.0,<0.3.0",
+    "mcp>=2.0",
     "pydantic>=2.0",
     "PyYAML>=6.0",
 ]
@@ -24,6 +25,8 @@ mpclaude-mcp = "mpclaude.mcp:main"
 mpclaude-audit = "mpclaude.claude_audit:main"
 mpclaude-kill-guard = "mpclaude.kill_guard:main"
 mpclaude-explain-hook = "mpclaude.explain_hook:main"
+mpclaude-memory = "mpclaude.memory_hooks:main"
+mpclaude-memory-mcp = "mpclaude.memory_mcp:main"
 mpclaude-review-files = "mpclaude.review_files:main"
 mpclaude-yolonot-approvals = "mpclaude.yolonot_approvals:main"
 mpclaude-tmux = "mpclaude.tmux_server:main"

@@ -290,12 +290,15 @@ def _context(args: argparse.Namespace, *, integration: Any | None = None) -> Set
         extra_markers=markers,
         external_fragments=fragments,
         fragment_dirs=frag_dirs,
+        memory_dir=cfg.memory_dir,
     )
 
 
-def _reconciler(args: argparse.Namespace, *, integration: Any | None = None) -> tuple[SettingsReconciler, list[str]]:
+def _reconciler(args: argparse.Namespace, *, integration: Any | None = None,
+                removing: bool = False) -> tuple[SettingsReconciler, list[str]]:
     ctx = _context(args, integration=integration)
-    decls = declarations(ctx, only=getattr(args, "only", None) or (), skip=getattr(args, "skip", None) or ())
+    decls = declarations(ctx, only=getattr(args, "only", None) or (), skip=getattr(args, "skip", None) or (),
+                         removing=removing)
     settings_arg = getattr(args, "settings", None)
     settings = Path(settings_arg) if settings_arg else config_dir() / "settings.json"
     rotate_arg = getattr(args, "rotate_dir", None)
@@ -367,7 +370,7 @@ def sync_claude_files(
 
 def _cmd_apply(args: argparse.Namespace, *, uninstall: bool) -> int:
     integration = _resolve_integration_settings(args)
-    reconciler, owners = _reconciler(args, integration=integration)
+    reconciler, owners = _reconciler(args, integration=integration, removing=uninstall)
     hook_dir = Path(args.bin_dir) if args.bin_dir else default_bin_dir()
     check = bool(getattr(args, "check", False) or getattr(args, "dry_run", False))
     emit_json = bool(getattr(args, "json", False))

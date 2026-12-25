@@ -5,6 +5,7 @@
 // (stage 1 sees one page only), restores stage-2 output, masks the reference section, checks
 // per-block prose echoes and splits the cross-page sentence back onto both pages. Pure functions
 // over strings and page records; `pages` is the ordered list of page units of the current document.
+import { inspectMath, mathStructureError, normalizeMath, stageOneMathError } from '../shared/md-rules.js';
 import { checkableProse } from './prose.js';
 
 /** Characters of neighbour-page context sent with stage 2 (each side). */
@@ -14,7 +15,7 @@ export const OVERLAP_CHARS = 400;
 
 // Seam markers: a sentence cut by a page turn, a figure, a table or display math.
 const CONT_RE = /^\[\[(PAGE|FIG|TAB|EQ)-CONT\]\]$/;
-const NOT_FIG = '(?!(?:FIGURE|FIG|TABLE|TAB|图|表|图表)\\])';
+const NOT_FIG = '(?!(?:FIGURE|FIG|TABLE|TAB|图|表|图表|MATH-\\d+-\\d+)\\])';
 // Shape-based (models translate marker names); figure markers belong to FIG_ANY. Global: replace() only.
 export const CONT_ANY = new RegExp(
   '\\[\\[(?:PAGE|FIG|TAB|EQ)-CONT\\]\\]'
@@ -22,12 +23,12 @@ export const CONT_ANY = new RegExp(
   + '|^\\s*\\[(?!\\d+\\])' + NOT_FIG + '[^\\][\\s]{1,10}\\](?=\\s|$)'
   + '|^[ \\t]*@@(?:PAGE|FIG|TAB|EQ)-CONT[ \\t]*$', 'gm');
 /** Figure placeholder markers by shape (including translated names). Global: replace()/split() only. */
-export const FIG_ANY = /\[\[(?!(?:PAGE|FIG|TAB|EQ)-CONT\]\])[^\][\s]{1,12}\]\]/g;
+export const FIG_ANY = /\[\[(?!(?:PAGE|FIG|TAB|EQ)-CONT\]\]|MATH-\d+-\d+\]\])[^\][\s]{1,12}\]\]/g;
 const MID_CONT = /\[\[(?:FIG|TAB|EQ)-CONT\]\]|^[ \t]*@@(?:FIG|TAB|EQ)-CONT[ \t]*$/gm;
 const S1_AT_CONT = /^@@((?:PAGE|FIG|TAB|EQ)-CONT)$/gm;
 const FENCE = /^\s*(```|~~~)/;
 const EQ_BLOCK = /^\s*\$\$/;
-const DISPLAY_MATH = /\$\$[\s\S]*?\$\$/g;
+const MATH_PLACEHOLDER_RE = /\[\[MATH-(\d+)-(\d+)\]\]/g;
 const LIST_ITEM = /^\s*([-*+]|\d+[.)])\s+/;
 
 const hasText = (value) => typeof value === 'string' && value.trim() !== '';
@@ -64,12 +65,105 @@ export function canonS1(txt) {
     const brk = /^#/.test(b) ? b.search(/\n[ \t]*\n/) : -1;
     if (brk > 0) {
       changed = true;
-      out.push(b.slice(0, brk).trim(), b.slice(brk).trim());
+      out.push(normalizeMath(b.slice(0, brk).trim()), normalizeMath(b.slice(brk).trim()));
       continue;
     }
-    out.push(b);
+    const norm = normalizeMath(b);
+    if (norm !== b) changed = true;
+    out.push(norm);
   }
   return changed && out.length ? `@@B\n${out.join('\n@@B\n')}` : s;
+}
+
+/** Validate a canonicalized Stage-1 page transcription; returns '' when structurally valid. */
+export function stageOneError(en) {
+  const raw = String(en || '');
+  if (!/^@@B$/m.test(raw)) return 'bad_protocol';
+  const blocks = parseEnBlocks(raw);
+  if (!blocks.length) return 'no_blocks';
+  for (const b of blocks) {
+    const err = stageOneMathError(b);
+    if (err) return err;
+  }
+  return '';
+}
+
+/** Whether a Stage-1 block is purely one valid display equation (no prose to translate). */
+export function pureDisplayBlock(block) {
+  const trimmed = contClean(block);
+  if (!trimmed) return false;
+  const parsed = inspectMath(trimmed);
+  return !parsed.error && parsed.spans.length === 1 && parsed.spans[0].display
+    && parsed.spans[0].start === 0 && parsed.spans[0].end === trimmed.length && !parsed.spans[0].suffix;
+}
+
+/** Replace each display equation in a Stage-2 slot with a slot-scoped literal placeholder. */
+export function maskDisplayMath(text, slotId) {
+  const src = String(text ?? '');
+  const parsed = inspectMath(src);
+  if (parsed.error) return { text: src, tokens: [] };
+  const displays = parsed.spans.filter((s) => s.display);
+  if (!displays.length) return { text: src, tokens: [] };
+  const tokens = displays.map((s, idx) => ({
+    token: `[[MATH-${slotId}-${idx + 1}]]`,
+    formula: normalizeMath(src.slice(s.start, s.end)),
+  }));
+  let masked = src;
+  for (let k = displays.length - 1; k >= 0; k--) {
+    masked = masked.slice(0, displays[k].start) + tokens[k].token + masked.slice(displays[k].end);
+  }
+  return { text: masked, tokens };
+}
+
+/** Verify slot-scoped display-math placeholders and restore canonical formulas on block boundaries. */
+export function unmaskDisplayMath(reply, mask) {
+  const text = String(reply ?? '');
+  const expected = Array.isArray(mask?.tokens) ? mask.tokens : [];
+  const allowed = new Set(expected.map((t) => t.token));
+  const counts = new Map();
+  for (const m of text.matchAll(MATH_PLACEHOLDER_RE)) {
+    const tok = m[0];
+    if (!allowed.has(tok)) return { ok: false, error: 'unknown_math_placeholder', text: '' };
+    counts.set(tok, (counts.get(tok) || 0) + 1);
+  }
+  if (!expected.length) return { ok: true, error: '', text };
+  for (const { token } of expected) {
+    const c = counts.get(token) || 0;
+    if (c === 0) return { ok: false, error: 'missing_math_placeholder', text: '' };
+    if (c > 1) return { ok: false, error: 'duplicate_math_placeholder', text: '' };
+  }
+  const probe = inspectMath(text);
+  if (probe.error) return { ok: false, error: probe.error, text: '' };
+  if (probe.spans.some((s) => s.display)) return { ok: false, error: 'unexpected_display_math', text: '' };
+  let out = text;
+  for (const { token, formula } of expected) {
+    const at = out.indexOf(token);
+    const before = out.slice(0, at).replace(/[ \t]+$/, '');
+    const after = out.slice(at + token.length).replace(/^[ \t]+/, '');
+    const pre = !before ? '' : before.endsWith('\n\n') ? '' : before.endsWith('\n') ? '\n' : '\n\n';
+    const post = !after ? '' : after.startsWith('\n\n') ? '' : after.startsWith('\n') ? '\n' : '\n\n';
+    out = before + pre + formula + post + after;
+  }
+  return { ok: true, error: '', text: out };
+}
+
+/** Validate cached Stage-2 output against its Stage-1 blocks; returns '' when structurally sound. */
+export function stageTwoCacheError(stage1, zh, { cut = null, refplan = null, ovt = '' } = {}) {
+  const text = String(zh ?? '');
+  if (MATH_PLACEHOLDER_RE.test(text)) { MATH_PLACEHOLDER_RE.lastIndex = 0; return 'math_placeholder'; }
+  MATH_PLACEHOLDER_RE.lastIndex = 0;
+  const zhMap = parseZhBlocks(text);
+  if (!zhMap.size) return inspectMath(text).error;
+  const enBlocks = applyCut(parseEnBlocks(stage1), cut);
+  const { send } = foldCont(enBlocks, new Set(Array.isArray(refplan) ? refplan : []));
+  for (const [id, z] of zhMap) {
+    const src = send[id - 1];
+    if (src === undefined) continue;
+    const srcFull = id === send.length && ovt ? `${src} ${ovt}` : src;
+    const err = mathStructureError(contClean(srcFull), contClean(z));
+    if (err) return err;
+  }
+  return '';
 }
 
 /**
@@ -326,7 +420,7 @@ const unjoinable = (block) => isInterrupter(block) || FENCE.test(String(block ||
 
 const proseJoinText = (blocks, parts) => parts.map((k) => contClean(blocks[k])).filter(Boolean).join(' ');
 const eqJoinText = (blocks, parts, eq) => parts.concat(eq).sort((a, b) => a - b)
-  .map((k) => contClean(blocks[k])).filter(Boolean).join('\n\n');
+  .map((k) => normalizeMath(contClean(blocks[k]))).filter(Boolean).join('\n\n');
 /** An interrupter with words to translate (a captioned figure or a table); display math never is. */
 const midSendable = (block) => !EQ_BLOCK.test(block) && /\p{L}{2}/u.test(contClean(block).replace(FIG_ANY, ''));
 
@@ -385,26 +479,32 @@ export function foldCont(blocks, keep = new Set()) {
   return { send, plan };
 }
 
-/** Split one Chinese sentence into lens.length pieces by English length ratios (punctuation, then words). */
-function ratioPieces(s, lens) {
-  const out = [];
-  let rest = String(s || '').replace(/[ \t]{2,}/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
-  for (let i = 0; i < lens.length - 1; i++) {
-    const tail = lens.slice(i + 1).reduce((a, b) => a + b, 0);
-    let cut = splitRatio(rest, lens[i], tail);
-    if (!cut[1]) cut = wordSplit(rest, lens[i], tail) || [rest, ''];
-    out.push(cut[0].trim());
-    rest = cut[1].trim();
+/**
+ * Replace every display-math span (including any external equation label) in `z` with the
+ * canonical English source spans when counts and boundaries match; returns null on mismatch or
+ * structural corruption so callers retry or fall back instead of fabricating placement.
+ */
+function restoreDisplayMath(z, sources) {
+  if (!z) return null;
+  const parsed = inspectMath(z);
+  const fatal = parsed.error && parsed.error !== 'double_script' && parsed.error !== 'dangling_script'
+    && parsed.error !== 'unbalanced_braces';
+  if (fatal) return null;
+  const displays = parsed.spans.filter((s) => s.display);
+  if (displays.length !== sources.length) return null;
+  if (parsed.spans.some((s) => !s.display && s.error)) return null;
+  let out = z;
+  for (let k = displays.length - 1; k >= 0; k--) {
+    const d = displays[k];
+    out = out.slice(0, d.start) + normalizeMath(sources[k].trim()) + out.slice(d.end);
   }
-  out.push(rest);
   return out;
 }
 
 /**
  * Inverse of foldCont: spread stage-2 output (Map sendIdx+1 -> text) back over the original block
  * order with the matching English. zh[i] === '' means merged into an earlier block; null means no
- * translation. Display math sent with a sentence is swapped back to the English source when the
- * formula count matches, otherwise the sentence is split by ratio around the formulas. Only the
+ * translation (including slots whose display-math structure does not match the source). Only the
  * wordless interrupters left in `mid` are copied; a sent one is a plain entry like any other.
  */
 export function pairUp(blocks, plan, zhMap) {
@@ -413,30 +513,28 @@ export function pairUp(blocks, plan, zhMap) {
   for (const p of plan) {
     const z = zhMap.get(p.sendIdx + 1);
     if (p.kind === 'plain') {
-      zh[p.i] = z || null;
+      if (!z) { zh[p.i] = null; continue; }
+      const srcParsed = inspectMath(blocks[p.i]);
+      const srcDisplays = !srcParsed.error
+        ? srcParsed.spans.filter((s) => s.display).map((s) => blocks[p.i].slice(s.start, s.end))
+        : [];
+      if (srcDisplays.length) {
+        zh[p.i] = restoreDisplayMath(z, srcDisplays);
+        en[p.i] = normalizeMath(blocks[p.i]);
+      } else {
+        zh[p.i] = inspectMath(z).error ? null : z;
+      }
       continue;
     }
     for (let k = 1; k < p.parts.length; k++) { zh[p.parts[k]] = ''; en[p.parts[k]] = ''; }
     const eq = p.eq || [];
     if (eq.length) {
-      const got = z ? (z.match(DISPLAY_MATH) || []).length : 0;
-      if (!z || got === eq.length) {
-        let n = 0;
-        zh[p.parts[0]] = z ? z.replace(DISPLAY_MATH, () => blocks[eq[n++]].trim()) : null;
-      } else {
-        const pieces = ratioPieces(z.replace(DISPLAY_MATH, ' '), p.parts.map((k) => contClean(blocks[k]).length));
-        const seq = [];
-        pieces.forEach((s, k) => {
-          if (s) seq.push(s);
-          if (k < eq.length) seq.push(blocks[eq[k]].trim());
-        });
-        zh[p.parts[0]] = seq.join('\n\n');
-      }
+      zh[p.parts[0]] = z ? restoreDisplayMath(z, eq.map((k) => blocks[k])) : null;
       en[p.parts[0]] = eqJoinText(blocks, p.parts, eq);
       for (const m of eq) { zh[m] = ''; en[m] = ''; }
       continue;
     }
-    zh[p.parts[0]] = z || null;
+    zh[p.parts[0]] = z && !inspectMath(z).error ? z : null;
     en[p.parts[0]] = proseJoinText(blocks, p.parts);
     for (const m of p.mid) { zh[m] = blocks[m]; en[m] = blocks[m]; }
   }
@@ -636,11 +734,29 @@ export function checkPageProse(pages, u, blocks, restored, refPlan) {
   });
   const notSent = new Set(mergedAway);
   for (const p of plan) for (const i of p.mid || []) notSent.add(i + 1);
+  const tail = seamTailIdx(blocks, keep);
+  const tailSlot = tail >= 0 ? slotOf(plan, tail) : null;
+  const tailId = tailSlot ? (tailSlot.kind === 'plain' ? tailSlot.i : tailSlot.parts[0]) + 1 : -1;
+  const ovText = u && typeof u.ovText === 'string' && u.ovLen ? u.ovText : '';
+  const mathBad = [];
+  const mathMissing = [];
+  for (let id = 1; id <= en.length; id++) {
+    if (keep.has(id - 1) || notSent.has(id)) continue;
+    const src = id === tailId && ovText ? `${en[id - 1]} ${ovText}` : en[id - 1];
+    const z = zhMap.get(id);
+    if (z) {
+      if (mathStructureError(contClean(src), contClean(z))) mathBad.push(id);
+    } else if (inspectMath(src).spans.length > 0 && !pureDisplayBlock(src)) {
+      mathMissing.push(id);
+    }
+  }
   const checkable = checkableBlockIds(en, keep, notSent);
-  const miss = missedIds(en, checkable, zhMap);
-  const echoed = miss.filter((id) => zhMap.has(id));
-  const allMissed = checkable.length > 0 && miss.length === checkable.length;
-  return { en, keep, plan, mergedAway, zhMap, miss, echoed, allMissed };
+  const proseMiss = missedIds(en, checkable, zhMap);
+  const miss = [...new Set([...proseMiss, ...mathBad, ...mathMissing])].sort((a, b) => a - b);
+  const echoed = proseMiss.filter((id) => zhMap.has(id));
+  const checkableAll = [...new Set([...checkable, ...mathBad, ...mathMissing])];
+  const allMissed = checkableAll.length > 0 && miss.length === checkableAll.length;
+  return { en, keep, plan, mergedAway, zhMap, miss, echoed, mathBad, allMissed };
 }
 
 /** Map original block ids (1-based) to the stage-2 send ids that carry them. */

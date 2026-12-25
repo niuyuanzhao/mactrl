@@ -9,9 +9,9 @@ import { applyMarkToFlow, readFlowMark, syncPdfParagraphs } from '../translate/a
 import { createTranslationStream } from '../translate/stream-view.js';
 import { checkableProse } from '../translate/prose.js';
 import {
-  applyCut, blockKind, canonS1, checkPageProse, composePage, foldCont, pageSeam, pairUp, parseEnBlocks, parseZhBlocks,
-  proseSendIds, referenceMask, replaceDupeHead, replyBlocks, seamAfter, sentenceEnds, splitRatio, stripSeams, trimOverlap,
-  wordSplit, zhStream,
+  applyCut, blockKind, canonS1, checkPageProse, composePage, foldCont, maskDisplayMath, pageSeam, pairUp, parseEnBlocks,
+  parseZhBlocks, proseSendIds, referenceMask, replaceDupeHead, replyBlocks, seamAfter, sentenceEnds, splitRatio,
+  stripSeams, trimOverlap, unmaskDisplayMath, wordSplit, zhStream,
 } from '../translate/stages.js';
 import {
   decideColumns, detectColumns, extractPage, pageTailFromTc, pageTextFromTc, rawItems, referenceLines,
@@ -40,6 +40,12 @@ function fakeServer({ translate = () => jsonResponse({ results: [] }), hold = nu
     if (path === '/api/tr/cache') {
       if (body.get) return jsonResponse({ hits: Object.fromEntries(body.get.filter((k) => store.has(k)).map((k) => [k, store.get(k)])) });
       if (body.put) { for (const it of body.put) store.set(it.k, it.v); return jsonResponse({ ok: true }); }
+      if (body.replace) {
+        const { k, v, expected } = body.replace;
+        const matched = store.get(k) === expected;
+        if (matched) { if (v === null) store.delete(k); else store.set(k, v); }
+        return jsonResponse({ ok: true, replaced: matched });
+      }
       if (body.purge) { for (const k of body.purge.keys) store.delete(k); return jsonResponse({ ok: true, dropped: body.purge.keys.length }); }
       if (body.reconcile) return jsonResponse({ ok: true, dropped: 0 });
     }
@@ -177,9 +183,9 @@ test('foldCont joins math-interrupted sentences; pairUp restores the order', () 
   const paired = pairUp(blocks, plan, zhMap);
   assert.equal(paired.zh[1], '两个条件期望合并为\n\n$$a+b=c$$\n\n其中 c 为总数。', 'formula restored from the English source');
   assert.deepEqual([paired.zh[2], paired.zh[3]], ['', '']);
-  // Formula count mismatch: the sentence is split by ratio around the formula instead.
+  // Formula count mismatch is rejected (null) so the queue retries or falls back instead of guessing placement.
   const mismatch = pairUp(blocks, plan, new Map([[2, '两个条件期望合并为一个整体，其中 c 为总数，这句话足够长。']]));
-  assert.match(mismatch.zh[1], /\$\$a\+b=c\$\$/);
+  assert.equal(mismatch.zh[1], null);
   const table = foldCont(['A long unfinished sentence that is interrupted by a table and keeps', '| x |', 'going here.']);
   assert.deepEqual(table.plan[0].mid, [1]);
   assert.equal(table.send[0], 'A long unfinished sentence that is interrupted by a table and keeps going here.');
@@ -1144,4 +1150,148 @@ test('pages: a missing caption from inside a joined sentence is a yellow block w
   assert.deepEqual(after.map((b) => b.classList.contains('tp-fallback')), [false, false]);
   assert.match(after[1].textContent, /合成的实验台布局/);
   view.dispose();
+});
+
+test('stage-1 math gate: retries once on unclosed math or truncation, refuses to cache persistent failure, normalizes external numbers', async () => {
+  const broken = '@@B\n$$a + b = c\n@@B\nNext paragraph.';
+  const fixed = `@@B\n${english('Lead')} and becomes\n@@B\n$$a + b = c$$ (7)\n@@B\nwhere $c$ is fixed.`;
+  let s1Calls = 0;
+  const server = fakeServer({ translate: (body) => {
+    if (body.stage === 1) {
+      s1Calls++;
+      return jsonResponse({ results: [{ ok: true, text: s1Calls === 1 ? broken : fixed }] });
+    }
+    return s2Reply(body, (b) => b.replace(/Lead.*becomes/, '前文如下所示').replace(/where \$c\$ is fixed\./, '其中 $c$ 是固定的。'));
+  } });
+  const u = pageUnit(1);
+  const h = queueHarness(server, { pages: [u] });
+  h.queue.add([u]);
+  await settle(25);
+  assert.equal(s1Calls, 2, 'broken stage-1 math retries once automatically');
+  assert.equal(h.done[0].res.ok, true);
+  assert.match(u.en, /\\tag\{7\}\$\$/, 'external (7) is canonicalized losslessly without extra stage-1 calls');
+  const s2Req = server.translateBodies().find((b) => b.stage === 2);
+  assert.match(s2Req.blocks[0], /\[\[MATH-1-1\]\]/, 'display math is shielded with a slot-scoped placeholder');
+  assert.doesNotMatch(s2Req.blocks[0], /\$\$/);
+  const exported = exportPdfMd([{ ...u, zh: h.done[0].res.zh }]);
+  assert.equal((exported.md.match(/\\tag\{7\}|\(7\)/g) || []).length, 1);
+
+  // Truncated stage 1 also retries once; persistent unclosed math fails stage 1 and is never cached.
+  let truncCalls = 0;
+  const badSrv = fakeServer({ translate: () => {
+    truncCalls++;
+    return jsonResponse({ results: [truncCalls === 1 ? { ok: false, error: 'truncated' } : { ok: true, text: broken }] });
+  } });
+  const ub = pageUnit(2);
+  const hb = queueHarness(badSrv, { pages: [ub] });
+  hb.queue.add([ub]);
+  await settle(25);
+  assert.equal(truncCalls, 2);
+  assert.deepEqual(hb.done[0].res, { ok: false, stage: 1, error: 'unclosed_math' });
+  assert.equal(badSrv.cacheBodies().some((b) => b.put), false);
+});
+
+test('stage-2 math gate: holds pure display equations verbatim, retries only corrupt math slots, never caches bad math', async () => {
+  const s1 = [
+    '@@B',
+    english('First') + ' with $\\phi \\in \\mathbb{C}^n$.',
+    '@@B',
+    '$$E = mc^2$$ (2)',
+    '@@B',
+    'The second relation between the permutation matrices and the identity is written as',
+    '@@B',
+    '$$P Q^\\top = I$$ (3)',
+    '@@B',
+    'where $P$ is a permutation matrix and ' + english('Second'),
+    '@@B',
+    english('Third'),
+  ].join('\n');
+  let tries = 0;
+  const server = fakeServer({ translate: (body) => {
+    if (body.stage === 1) return jsonResponse({ results: [{ ok: true, text: s1 }] });
+    tries++;
+    if (tries === 1) {
+      // Slot 1 corrupts \mathbb{C} -> \C; slot 3 drops its [[MATH-3-1]] placeholder; slot 4 is clean.
+      return jsonResponse({ results: [{ ok: true, text: `@@1\n${ZH} $\\phi \\in \\C^n$。\n@@2\n${ZH} 丢失了公式。\n@@3\n${ZH}` }] });
+    }
+    // Retry fixes slot 1 (\mathbb{C}^n), but slot 3 still returns a cross-slot placeholder [[MATH-1-1]].
+    return jsonResponse({ results: [{ ok: true, text: `@@1\n${ZH} $\\phi \\in \\mathbb{C}^n$。\n@@2\n${ZH}\n\n[[MATH-1-1]]\n\n其中 $P$ 是置换矩阵。` }] });
+  } });
+  const u = pageUnit(1);
+  const h = queueHarness(server, { pages: [u] });
+  h.queue.add([u]);
+  await settle(30);
+  const s2Calls = server.translateBodies().filter((b) => b.stage === 2);
+  assert.equal(s2Calls.length, 2, 'bad slots are retried once');
+  // Pure display equation block 2 ($$E = mc^2$$ (2)) was held verbatim and never sent to stage 2!
+  assert.equal(s2Calls[0].blocks.length, 3, 'slots 1, 3, 4 sent; pure equation slot 2 held verbatim');
+  assert.match(s2Calls[0].blocks[1], /\[\[MATH-3-1\]\]/);
+  assert.equal(s2Calls[1].blocks.length, 2, 'only the two bad slots (1 and 3) are retried, clean slot 4 is untouched');
+  const zhMap = parseZhBlocks(h.done[0].res.zh);
+  assert.equal(zhMap.has(1), true, 'repaired slot 1 is kept');
+  assert.equal(zhMap.get(2), '$$E = mc^2\n\\tag{2}$$', 'standalone display equation is held verbatim and normalized');
+  assert.equal(zhMap.has(3), false, 'persistently broken math slot 3 is dropped and never cached');
+  assert.equal(zhMap.get(4), ZH, 'clean slot 4 was kept from the first pass');
+  const stored = JSON.parse(server.store.get(unitCacheKey(u)));
+  assert.equal(parseZhBlocks(stored.zh).has(3), false);
+  assert.doesNotMatch(stored.zh, /\\C\^n|\[\[MATH-/);
+
+  // Manual retryBlock refuses a broken math reply and accepts a valid one.
+  u.zh = h.done[0].res.zh;
+  let blockMode = 'bad';
+  const rSrv = fakeServer({ translate: () => jsonResponse({ results: [{ ok: true,
+    text: blockMode === 'bad'
+      ? `@@1\n${ZH}\n\n[[MATH-3-1]]\n\n[[MATH-3-1]]\n\n重复占位符`
+      : `@@1\n第二个关系为\n\n[[MATH-3-1]]\n\n其中 $P$ 是置换矩阵，${ZH}` }] }) });
+  const rh = queueHarness(rSrv, { pages: [u] });
+  assert.equal(await rh.queue.retryBlock(u, 2), false, 'duplicate placeholder rejected on manual retry');
+  assert.equal(parseZhBlocks(u.zh).has(3), false);
+  blockMode = 'good';
+  assert.equal(await rh.queue.retryBlock(u, 2), true);
+  assert.match(parseZhBlocks(u.zh).get(3), /\\tag\{3\}\$\$/);
+
+  // Direct cross-slot placeholder check: even when the slot's own token is present (or none is expected),
+  // any foreign [[MATH-...]] token must be rejected as unknown_math_placeholder.
+  const mask3 = maskDisplayMath('Lead\n\n$$a=b$$\n\nTail', 3);
+  assert.equal(unmaskDisplayMath('前文\n\n[[MATH-3-1]]\n\n[[MATH-1-1]]\n\n后文', mask3).error, 'unknown_math_placeholder');
+  assert.equal(unmaskDisplayMath('前文 [[MATH-9-1]] 后文', maskDisplayMath('No display math', 1)).error, 'unknown_math_placeholder');
+});
+
+test('cache admission: bad cached EN triggers CAS delete and full rerun; bad cached ZH triggers CAS downgrade keeping EN', async () => {
+  const goodEn = `@@B\n${english('Alpha')} with $\\phi \\in \\mathbb{C}^n$.`;
+  const badZhEnv = packEnv({ en: goodEn, zh: `@@1\n${ZH} $\\phi \\in \\C^n$。` });
+  const badEnEnv = JSON.stringify({ v: 6, s2v: 7, en: '@@B\n$$unclosed', zh: `@@1\n${ZH}`, ov: 0, ovt: '' });
+
+  // Case 1: valid EN + corrupt ZH on server -> CAS downgrade to stage-1-only, re-runs stage 2 only.
+  const srvZh = fakeServer({ translate: (body) => s2Reply(body, () => `${ZH} $\\phi \\in \\mathbb{C}^n$。`) });
+  const u1 = pageUnit(1);
+  const k1 = unitCacheKey(u1);
+  srvZh.store.set(k1, badZhEnv);
+  const h1 = queueHarness(srvZh, { pages: [u1] });
+  h1.queue.add([u1]);
+  await settle(25);
+  assert.deepEqual(srvZh.translateBodies().map((b) => b.stage), [2], 'stage 1 is preserved, only stage 2 reruns');
+  const rep1 = srvZh.cacheBodies().find((b) => b.replace);
+  assert.equal(rep1.replace.k, k1);
+  assert.equal(rep1.replace.expected, badZhEnv);
+  assert.equal(JSON.parse(rep1.replace.v).zh, '', 'CAS downgrade strips only bad ZH');
+  assert.equal(h1.done[0].res.ok, true);
+  assert.match(h1.done[0].res.zh, /\\mathbb\{C\}\^n/);
+
+  // Case 2: corrupt EN on server -> CAS delete (v: null), re-runs stage 1 + stage 2 without touching sibling key.
+  const srvEn = fakeServer({ translate: (body) => (body.stage === 1
+    ? jsonResponse({ results: [{ ok: true, text: goodEn }] })
+    : s2Reply(body, () => `${ZH} $\\phi \\in \\mathbb{C}^n$。`)) });
+  const u2 = pageUnit(2);
+  const k2 = unitCacheKey(u2);
+  srvEn.store.set(k2, badEnEnv);
+  srvEn.store.set('sibling-key', packEnv({ en: goodEn, zh: `@@1\n${ZH} $\\phi \\in \\mathbb{C}^n$。` }));
+  const h2 = queueHarness(srvEn, { pages: [u2] });
+  h2.queue.add([u2]);
+  await settle(25);
+  assert.deepEqual(srvEn.translateBodies().map((b) => b.stage), [1, 2]);
+  const rep2 = srvEn.cacheBodies().find((b) => b.replace);
+  assert.deepEqual(rep2.replace, { k: k2, v: null, expected: badEnEnv, src: 'paper.pdf' });
+  assert.equal(srvEn.store.has('sibling-key'), true, 'sibling cached pages stay untouched');
+  assert.equal(h2.done[0].res.ok, true);
 });

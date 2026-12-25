@@ -255,8 +255,11 @@ class TranslateGatewayClient:
                 block.get("text", "") for block in body.get("content", [])
                 if isinstance(block, Mapping) and block.get("type") == "text"
             ).strip()
+            stop_reason = body.get("stop_reason") if isinstance(body, Mapping) else None
         except (ValueError, AttributeError, TypeError):
             return {"ok": False, "error": "bad_response"}
+        if stop_reason in ("max_tokens", "length"):
+            return {"ok": False, "error": "truncated", "stop_reason": stop_reason}
         if not text:
             return {"ok": False, "error": "empty"}
         return {"ok": True, "text": text}

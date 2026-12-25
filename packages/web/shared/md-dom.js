@@ -107,9 +107,10 @@ export function createMarkdownDom({
     return modelEngine;
   }
 
-  function mathNode(tex, display) {
+  function mathNode({ content: tex, meta }, display) {
     const span = el('span', display ? 'tp-math tp-math-d' : 'tp-math');
-    if (katex && typeof katex.render === 'function') {
+    if (meta?.invalid) span.classList.add('tp-math-err');
+    else if (katex && typeof katex.render === 'function') {
       const cacheable = !KATEX_MACRO_DEF_RE.test(tex);
       const key = cacheable ? `${display ? 'D:' : 'I:'}${tex}` : '';
       const hit = cacheable ? katexCache.get(key) : undefined;
@@ -131,7 +132,7 @@ export function createMarkdownDom({
         span.classList.add('tp-math-err');
       }
     }
-    span.textContent = display ? `$$${tex}$$` : `$${tex}$`;
+    span.textContent = meta.raw;
     return span;
   }
 
@@ -341,8 +342,8 @@ export function createMarkdownDom({
         case 'softbreak': cur().appendChild(text(' ')); break;
         case 'hardbreak': cur().appendChild(el('br')); break;
         case 'code_inline': { const e = el('code'); e.textContent = c.content; cur().appendChild(e); break; }
-        case 'tp_math': cur().appendChild(mathNode(c.content, false)); break;
-        case 'tp_math_d_inline': cur().appendChild(mathNode(c.content, true)); break;
+        case 'tp_math': cur().appendChild(mathNode(c, false)); break;
+        case 'tp_math_d_inline': cur().appendChild(mathNode(c, true)); break;
         case 'tp_wiki_embed': {
           const ref = c.meta?.target || '';
           if (hooks && hooks.img) cur().appendChild(imgNode(ref, c.meta?.alias || ref));
@@ -503,7 +504,7 @@ export function createMarkdownDom({
         }
         case 'tp_mathblock': {
           const d = el('div', 'tp-mathblock');
-          d.appendChild(mathNode(t.content, true));
+          d.appendChild(mathNode(t, true));
           cur().appendChild(d);
           break;
         }

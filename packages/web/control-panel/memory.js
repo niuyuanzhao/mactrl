@@ -15,7 +15,7 @@ const STRINGS = Object.freeze({
   search: '搜索标题和内容',
   allScopes: '全部范围',
   add: '+ 新建',
-  notReady: '个人记忆没有启用。在 Claude 集成配置（integration.yaml）里写上 memory_dir，再运行 mactrl run claude-memory。',
+  notReady: '个人记忆没有启用。在 Claude 集成配置（integration.yaml）里写上 memory_dir，再运行 mactrl sync --only claude-memory。',
   unreachable: '工作台服务不可达',
   http: (status) => `HTTP ${status}`,
   noEntries: '还没有记下任何内容。Claude 会在你定下规矩时记下，你也可以自己新建。',

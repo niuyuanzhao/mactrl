@@ -157,10 +157,16 @@ def _effort_option() -> tuple[str, ...]:
 
 
 def review_command(session: str, model: str) -> list[str]:
-    """Arguments of the fork: it continues the conversation, is stored nowhere, and asks the gate before every tool."""
+    """Arguments of the fork: it continues the conversation, is stored nowhere, exposes only the memory server directly,
+    and asks the gate before every tool.
+    """
     gate = {"matcher": "", "hooks": [{"type": "command", "command": f"{shlex.quote(sys.executable)} -m mpclaude.memory_hooks gate", "timeout": 10}]}
+    mcp = {"mcpServers": {"memory": {"type": "stdio", "command": sys.executable, "args": ["-m", "mpclaude.memory_mcp"]}}}
+    settings = {"hooks": {"PreToolUse": [gate]}, "env": {"ENABLE_TOOL_SEARCH": "false"}}
     return [claude_command(), "-p", "--resume", session, "--fork-session", "--no-session-persistence",
-            "--max-turns", str(MAX_MODEL_CALLS), "--settings", json.dumps({"hooks": {"PreToolUse": [gate]}}),
+            "--max-turns", str(MAX_MODEL_CALLS),
+            "--mcp-config", json.dumps(mcp), "--strict-mcp-config",
+            "--settings", json.dumps(settings),
             "--output-format", "stream-json", "--verbose", *_model_option(model), *_effort_option()]
 
 
@@ -202,8 +208,15 @@ def _review(state: Path, session: str, directory: str, kind: str, stop: list[Cal
     started = time.monotonic()
     model = (load_json_object(session_file(state, session), missing={}, on_invalid="default", default={}) or {}).get("model") or ""
     environment = {name: value for name, value in os.environ.items() if not _SESSION_ENV.fullmatch(name)}
-    process = subprocess.Popen(review_command(session, model), cwd=directory, env={**environment, REVIEW_ENV: session}, text=True,
-                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    process = subprocess.Popen(
+        review_command(session, model),
+        cwd=directory,
+        env={**environment, REVIEW_ENV: session, "ENABLE_TOOL_SEARCH": "false", "CLAUDE_PROJECT_DIR": directory},
+        text=True,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
     stop.append(process.terminate)
     if cancelled:  # the user wrote between the start of this worker and the start of the fork
         process.terminate()

@@ -433,11 +433,21 @@ export function mountTranslateView({
     tip?.remove();
     zhEl.replaceChildren();
     zhEl.textContent = STREAM_STRINGS.pending;
+    const hadZh = Boolean(u.zh);
     Object.assign(u, { zh: '', hit: false, enqueued: false, ovTaken: false, ovOpen: false, ovOpenDone: false });
     const q = queue;
     q?.remove([u]);
     u.retryingStageTwo = true;
-    if (u.en && u.ckey) await cacheClient().putPage(unitCacheKey(u), packEnv({ en: u.en }), { src: rel });
+    if (u.en && u.ckey) {
+      const key = unitCacheKey(u);
+      const bare = packEnv({ en: u.en });
+      const prev = hadZh ? cacheClient().getLocal(key) : null;
+      if (prev && typeof cacheClient().replacePage === 'function') {
+        await cacheClient().replacePage(key, bare, { expected: prev, src: rel });
+      } else {
+        await cacheClient().putPage(key, bare, { src: rel });
+      }
+    }
     u.retryingStageTwo = false;
     if (queue && queue === q) queue.add([u], true);
   }

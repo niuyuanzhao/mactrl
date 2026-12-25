@@ -165,13 +165,20 @@ def test_a_session_met_midway_is_counted_from_there(place):
 def test_a_review_runs_in_a_hidden_fork_and_reports_back(place, monkeypatch):
     place.hook("SessionStart", source="startup", model="opus")
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "s"), monkeypatch.setenv("CLAUDE_CODE_MESSAGING_SOCKET", "x"), monkeypatch.setenv("CLAUDE_CODE_SUBAGENT_MODEL", "sub")
+    monkeypatch.setenv("ENABLE_TOOL_SEARCH", "true"), monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(place.root / "other"))
     outcome = run_worker_review(place.state, "s", str(place.project), "both")
     assert (outcome["ended"], outcome["calls"], outcome["said"]) == ("done", ["memory_save"], "Saved one.")
     seen = json.loads(place.seen.read_text())
     argv = seen["argv"]
     assert argv[:5] == ["-p", "--resume", "s", "--fork-session", "--no-session-persistence"] and argv[-2:] == ["--model", "opus"]
-    assert "mpclaude.memory_hooks gate" in argv[argv.index("--settings") + 1] and "**Skills**" in seen["prompt"]
+    assert "--strict-mcp-config" in argv
+    mcp = json.loads(argv[argv.index("--mcp-config") + 1])
+    assert list(mcp["mcpServers"]) == ["memory"] and mcp["mcpServers"]["memory"]["args"] == ["-m", "mpclaude.memory_mcp"]
+    settings = json.loads(argv[argv.index("--settings") + 1])
+    assert "mpclaude.memory_hooks gate" in settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+    assert settings["env"]["ENABLE_TOOL_SEARCH"] == "false" and "**Skills**" in seen["prompt"]
     assert seen["env"][memory_review.REVIEW_ENV] == "s" and seen["env"]["CLAUDE_CODE_SUBAGENT_MODEL"] == "sub"
+    assert seen["env"]["ENABLE_TOOL_SEARCH"] == "false" and seen["env"]["CLAUDE_PROJECT_DIR"] == str(place.project)
     assert not {"CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_MESSAGING_SOCKET"} & set(seen["env"])
     assert place.hook("UserPromptSubmit", prompt="好") == {"systemMessage": "记忆：记下「Learned」"} and place.hook("UserPromptSubmit", prompt="好") == {}
     assert (place.root / "cloud" / "graph.sqlite3").is_file() and "Learned" in (place.root / "cloud" / "export" / "global.md").read_text()

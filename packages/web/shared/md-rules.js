@@ -14,16 +14,290 @@ const LATEX_ENV_RE = /^\\begin\{(equation\*?|align\*?|alignat\*?|gather\*?|align
  * the closing `$` is accepted only when the body looks like math (no spaces, has a command).
  */
 export function mathClose(text, i) {
-  if (text[i] === '$' && text[i - 1] !== '\\') {
-    const end = text.indexOf('$', i + 1);
-    const body = end > i + 1 ? text.slice(i + 1, end) : '';
-    const okOpen = end > i + 1 && !/\s/.test(text[i + 1]);
-    const digitAfter = /\d/.test(text[end + 1] || '');
-    const okClose = end > i + 1 && !/\s/.test(text[end - 1])
-      && (!digitAfter || (!/\s/.test(body) && body.includes('\\')));
-    if (okOpen && okClose && end - i < 400 && text[end - 1] !== '\\') return end;
+  if (text[i] !== '$' || escapedAt(text, i) || text[i - 1] === '$' || /[\s$]/.test(text[i + 1])) return -1;
+  for (let end = i + 2; end < Math.min(text.length, i + 400) && text[end] !== '\n'; end++) {
+    if (text[end] !== '$' || escapedAt(text, end)) continue;
+    if (text[end + 1] === '$' || /\s/.test(text[end - 1])) return -1;
+    const body = text.slice(i + 1, end);
+    return !/\d/.test(text[end + 1] || '') || (!/\s/.test(body) && body.includes('\\')) ? end : -1;
   }
   return -1;
+}
+
+function escapedAt(text, i) {
+  let start = i;
+  while (start > 0 && text[start - 1] === '\\') start--;
+  return (i - start) % 2 !== 0;
+}
+
+// External equation labels: a number with an optional letter, or an appendix prefix and dotted numbers.
+const EQ_LABEL = String.raw`(?:[A-Z]\.)?\d+(?:\.\d+)*[a-zA-Z]?`;
+const NUMBER_SUFFIX = new RegExp(`^[ \\t]*\\((${EQ_LABEL})\\)[ \\t]*$`);
+const DUPLICATE_SUFFIX = new RegExp(`^[ \\t]*\\(${EQ_LABEL}\\)[ \\t]*\\(${EQ_LABEL}\\)`);
+const DISPLAY_BOUNDARY = /^[ \t]*(?:@@(?:B|\d+|[A-Z]+(?:-[A-Z]+)*)[ \t]*$|\[\[|#{1,6}[ \t]|>|\||`{3}|~{3}|(?:[-*+]|\d+[.)])[ \t])/;
+const TEXT_CMD_RE = /^\\(?:text|textrm|textbf|textit|textsf|texttt|mbox|hbox)\s*\{/;
+const SCRIPT_SPACING_RE = /^\\[,;:!]/;
+const SAFE_MATH_CMDS = new Set([
+  '\\left', '\\right', '\\big', '\\Big', '\\bigg', '\\Bigg', '\\bigl', '\\bigr', '\\Bigl', '\\Bigr',
+  '\\dots', '\\ldots', '\\cdots', '\\vdots', '\\ddots', '\\le', '\\leq', '\\ge', '\\geq', '\\ne', '\\neq',
+  '\\to', '\\rightarrow', '\\leftarrow', '\\Rightarrow', '\\Leftarrow', '\\mapsto', '\\times', '\\cdot',
+  '\\pm', '\\mp', '\\sim', '\\approx', '\\equiv', '\\propto', '\\in', '\\notin', '\\subset', '\\subseteq',
+  '\\cup', '\\cap', '\\infty', '\\partial', '\\nabla', '\\top', '\\perp', '\\circ', '\\ast', '\\star',
+  '\\text', '\\textrm', '\\textbf', '\\textit', '\\mathrm', '\\mathbf', '\\mathcal', '\\mathbb', '\\boldsymbol',
+  '\\operatorname', '\\quad', '\\qquad', '\\,', '\\;', '\\:', '\\!', '\\ ', '\\%', '\\{', '\\}', '\\|', '\\\\',
+]);
+
+// Scan a math body outside \text{...} for deterministic TeX syntax corruptions (unbalanced braces,
+// doubled superscripts/subscripts like `^^*`, or subscripts/superscripts attached to spacing commands like `B_\,`).
+function texSyntaxError(tex) {
+  let depth = 0;
+  let textDepth = 0;
+  let inTextMath = false;
+  for (let i = 0; i < tex.length; i++) {
+    const ch = tex[i];
+    if (ch === '\\') {
+      if (textDepth === 0) {
+        const m = TEXT_CMD_RE.exec(tex.slice(i));
+        if (m) {
+          depth++;
+          textDepth = 1;
+          inTextMath = false;
+          i += m[0].length - 1;
+          continue;
+        }
+      }
+      i++;
+      continue;
+    }
+    if (ch === '{') {
+      depth++;
+      if (textDepth > 0) textDepth++;
+      continue;
+    }
+    if (ch === '}') {
+      depth--;
+      if (depth < 0) return 'unbalanced_braces';
+      if (textDepth > 0) {
+        textDepth--;
+        if (textDepth === 0 && inTextMath) return 'unclosed_math';
+      }
+      continue;
+    }
+    if (textDepth > 0) {
+      if (ch === '$') {
+        if (tex[i + 1] === '$') return 'unclosed_math';
+        inTextMath = !inTextMath;
+      }
+      continue;
+    }
+    if (ch === '$') return 'unclosed_math';
+    if (ch === '^' || ch === '_') {
+      const rest = tex.slice(i + 1).trimStart();
+      if (!rest || rest[0] === ch || SCRIPT_SPACING_RE.test(rest)) {
+        return rest[0] === ch ? 'double_script' : 'dangling_script';
+      }
+    }
+  }
+  return depth !== 0 ? 'unbalanced_braces' : '';
+}
+
+function hasInlineLabel(tex, label) {
+  if ([...tex.matchAll(/\\tag\*?(?=\s*\{)/g)].some((m) => !escapedAt(tex, m.index))) return true;
+  if (!label) return false;
+  const esc = label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(?:\\\\(?:q?quad|hfill|,|;|\\s)|\\s)\\(${esc}\\)[ \\t]*$`).test(tex);
+}
+
+// Read an opening line and its continuation without crossing a paragraph or protocol boundary.
+// Inline `$...$` inside `\text{...}` is permitted (valid KaTeX); stray `$` outside `\text{...}` is rejected.
+function readDisplay(line, start, limit) {
+  const first = line(start);
+  const open = first.search(/\S/);
+  if (open < 0 || !first.startsWith('$$', open)) return null;
+  const body = [];
+  const invalid = { next: start + 1, raw: first.slice(open), tex: '', suffix: '', error: 'unclosed_math' };
+  let textDepth = 0;
+  let inTextMath = false;
+  for (let n = start; n < limit; n++) {
+    const raw = line(n);
+    if (n > start && (!raw.trim() || DISPLAY_BOUNDARY.test(raw))) break;
+    const from = n === start ? open + 2 : 0;
+    for (let i = from; i < raw.length; i++) {
+      const ch = raw[i];
+      if (ch === '\\') {
+        if (textDepth === 0) {
+          const m = TEXT_CMD_RE.exec(raw.slice(i));
+          if (m) { textDepth = 1; inTextMath = false; i += m[0].length - 1; continue; }
+        }
+        i++;
+        continue;
+      }
+      if (textDepth > 0) {
+        if (ch === '{') textDepth++;
+        else if (ch === '}') {
+          textDepth--;
+          if (textDepth === 0 && inTextMath) return invalid;
+        } else if (ch === '$') {
+          if (raw[i + 1] === '$') return invalid;
+          inTextMath = !inTextMath;
+        }
+        continue;
+      }
+      if (ch !== '$') continue;
+      if (raw[i + 1] !== '$' || raw[i + 2] === '$') return invalid;
+      body.push(raw.slice(from, i));
+      const tex = body.join('\n').trim();
+      if (!tex) return invalid;
+      const tail = raw.slice(i + 2);
+      const duplicate = DUPLICATE_SUFFIX.test(tail);
+      const label = duplicate ? undefined : NUMBER_SUFFIX.exec(tail)?.[1];
+      const tagged = hasInlineLabel(tex, label);
+      const startLine = first.slice(open);
+      const lastLine = raw.slice(n === start ? open : 0, i + 2);
+      const source = n === start ? lastLine : [startLine, ...body.slice(1, -1), lastLine].join('\n');
+      return { next: n + 1, open, raw: source + (label || duplicate ? tail.trimEnd() : ''),
+        tex: label && !tagged ? `${tex}\n\\tag{${label}}` : tex,
+        suffix: label || duplicate ? '' : tail.trim(), label, error: duplicate ? 'duplicate_math_label' : '' };
+    }
+    body.push(raw.slice(from));
+  }
+  return invalid;
+}
+
+const FENCE_LINE = /^ {0,3}(`{3,}(?!`)([^`\n]*)|~{3,}([^\n]*))$/;
+const FENCE_MARK = /^ {0,3}(`{3,}|~{3,})/;
+const CODE_RUN = /`+/g;
+
+/** Inspect PDF Markdown math and opaque code, returning source offsets and the first structural error. */
+export function inspectMath(value) {
+  const text = String(value ?? '');
+  const lines = text.split('\n');
+  const offsets = [0];
+  for (const line of lines) offsets.push(offsets.at(-1) + line.length + 1);
+  const lineOf = (n) => lines[n];
+  const spans = [];
+  const code = [];
+  let error = '';
+  let n = 0;
+  let i = 0;
+  while (n < lines.length) {
+    const start = offsets[n];
+    const end = offsets[n + 1] - 1;
+    if (i === start) {
+      const fence = FENCE_LINE.test(lines[n]) && FENCE_MARK.exec(lines[n])?.[1];
+      if (fence) {
+        const close = new RegExp(`^ {0,3}${fence[0]}{${fence.length},}[ \\t]*$`);
+        let next = n + 1;
+        while (next < lines.length && !close.test(lines[next])) next++;
+        n = Math.min(next + 1, lines.length);
+        i = offsets[n];
+        code.push([start, Math.min(i, text.length)]);
+        continue;
+      }
+      const display = readDisplay(lineOf, n, lines.length);
+      if (display) {
+        error ||= display.error;
+        if (!display.error) {
+          const at = start + display.open;
+          const syn = texSyntaxError(display.tex);
+          error ||= syn;
+          spans.push({ start: at, end: at + display.raw.length, tex: display.tex, display: true,
+            label: display.label, suffix: display.suffix, error: syn });
+          n = display.next - 1;
+          i = display.suffix ? at + display.raw.length : offsets[n + 1];
+          if (!display.suffix) n++;
+        } else { n = display.next; i = offsets[n]; }
+        continue;
+      }
+    }
+    if (i >= end) {
+      if (i === end) i++;
+      n++;
+      continue;
+    }
+    if (text[i] === '`' && !escapedAt(text, i)) {
+      CODE_RUN.lastIndex = i;
+      const run = CODE_RUN.exec(text)[0];
+      let match;
+      while ((match = CODE_RUN.exec(text)) && match[0].length !== run.length) continue;
+      if (match && !/\n[ \t]*(?:\n|@@|```|~~~|\$\$)/.test(text.slice(i, match.index))) {
+        const next = match.index + run.length;
+        code.push([i, next]);
+        i = next;
+        continue;
+      }
+      i += run.length;
+      continue;
+    }
+    if (text.startsWith('$$', i) && !escapedAt(text, i)) { error ||= 'display_math_boundary'; i += 2; continue; }
+    const close = mathClose(text, i);
+    if (close >= 0) {
+      const tex = text.slice(i + 1, close);
+      const syn = texSyntaxError(tex);
+      error ||= syn;
+      spans.push({ start: i, end: close + 1, tex, display: false, error: syn });
+      i = close + 1;
+    } else i++;
+  }
+  return { spans, code, error };
+}
+
+/** Canonicalize external display numbers without changing code, prose, or inline math. */
+export function normalizeMath(value, parsed = inspectMath(value)) {
+  let text = String(value ?? '');
+  for (const s of parsed.spans.slice().reverse()) {
+    if (!s.display || (!s.label && !s.suffix)) continue;
+    const next = s.suffix ? s.end + (/^[ \t]*/.exec(text.slice(s.end))[0].length) : s.end;
+    const replacement = s.label ? `$$${s.tex}$$` : text.slice(s.start, s.end);
+    text = text.slice(0, s.start) + replacement + (s.suffix ? '\n\n' : '') + text.slice(next);
+  }
+  return text;
+}
+
+const MATH_CMD_RE = /\\(?:[A-Za-z]+|[^A-Za-z\s])/g;
+const commandsOf = (spans) => {
+  const out = new Set();
+  for (const s of spans) for (const m of s.tex.matchAll(MATH_CMD_RE)) out.add(m[0]);
+  return out;
+};
+
+/** Validate one Stage-1 block's math structure (and KaTeX syntax when validateTex is supplied). */
+export function stageOneMathError(value, { validateTex = null } = {}) {
+  const parsed = inspectMath(value);
+  if (parsed.error) return parsed.error;
+  if (typeof validateTex === 'function') {
+    for (const s of parsed.spans) {
+      const err = validateTex(s.tex, s.display);
+      if (err && !/No such environment:/i.test(err)) return 'katex_error';
+    }
+  }
+  return '';
+}
+
+/**
+ * Validate translated math against its English source: structural delimiters/syntax must hold,
+ * display-math count must match, and inline math must not introduce broken TeX or invented commands.
+ */
+export function mathStructureError(source, candidate, { validateTex = null } = {}) {
+  const expected = inspectMath(source);
+  const actual = inspectMath(candidate);
+  if (actual.error) return actual.error;
+  const srcDisp = expected.spans.filter((s) => s.display);
+  const dstDisp = actual.spans.filter((s) => s.display);
+  if (!expected.error && srcDisp.length !== dstDisp.length) return 'display_math_count';
+  const srcInline = new Set(expected.spans.filter((s) => !s.display).map((s) => s.tex));
+  const srcCmds = commandsOf(expected.spans);
+  for (const s of actual.spans) {
+    if (s.display) continue;
+    if (typeof validateTex === 'function') {
+      if (!srcInline.has(s.tex) && validateTex(s.tex, false)) return 'katex_error';
+    } else {
+      for (const cmd of commandsOf([s])) {
+        if (!srcCmds.has(cmd) && !SAFE_MATH_CMDS.has(cmd)) return 'math_command';
+      }
+    }
+  }
+  return '';
 }
 
 function numish(c) {
@@ -66,32 +340,32 @@ function mathInlineRule(state, silent) {
   if (state.src.charCodeAt(state.pos) !== 0x24) return false;
   const end = mathClose(state.src, state.pos);
   if (end < 0) return false;
-  if (!silent) state.push('tp_math', '', 0).content = state.src.slice(state.pos + 1, end);
+  if (!silent) {
+    const token = state.push('tp_math', '', 0);
+    token.content = state.src.slice(state.pos + 1, end);
+    token.meta = { raw: state.src.slice(state.pos, end + 1) };
+  }
   state.pos = end + 1;
   return true;
 }
 
 function mathBlockRule(state, start, end, silent) {
-  const first = lineOf(state, start).trim();
-  if (!first.startsWith('$$')) return false;
+  if (state.sCount[start] - state.blkIndent >= 4) return false;
+  const math = readDisplay((n) => lineOf(state, n), start, end);
+  if (!math) return false;
   if (silent) return true;
-  const buf = [];
-  const s = first.slice(2);
-  let next = start + 1;
-  if (s.length && s.endsWith('$$')) buf.push(s.slice(0, -2));
-  else {
-    if (s) buf.push(s);
-    while (next < end) {
-      const l = lineOf(state, next).trim();
-      next++;
-      if (l.endsWith('$$')) { buf.push(l.replace(/\$\$$/, '')); break; }
-      buf.push(l);
-    }
-  }
   const t = state.push('tp_mathblock', '', 0);
-  t.content = buf.join('\n').trim();
-  t.map = [start, next];
-  state.line = next;
+  t.content = math.tex;
+  t.meta = { raw: math.raw, invalid: Boolean(math.error) };
+  t.map = [start, math.next];
+  if (math.suffix) {
+    state.push('paragraph_open', 'p', 1);
+    const inline = state.push('inline', '', 0);
+    inline.content = math.suffix;
+    inline.children = [];
+    state.push('paragraph_close', 'p', -1);
+  }
+  state.line = math.next;
   return true;
 }
 
@@ -149,7 +423,11 @@ function latexInlineRule(state, silent) {
   if (close < 0 || close - pos > 16384) return false;
   const inner = src.slice(pos + 2, close);
   if (!inner.trim()) return false;
-  if (!silent) state.push(display ? 'tp_math_d_inline' : 'tp_math', '', 0).content = inner.trim();
+  if (!silent) {
+    const token = state.push(display ? 'tp_math_d_inline' : 'tp_math', '', 0);
+    token.content = inner.trim();
+    token.meta = { raw: src.slice(pos, close + 2) };
+  }
   state.pos = close + 2;
   return true;
 }
@@ -190,6 +468,7 @@ function latexBlockRule(state, start, end, silent) {
   }
   const t = state.push('tp_mathblock', '', 0);
   t.content = buf.join('\n').trim();
+  t.meta = { raw: Array.from({ length: next - start }, (_, i) => lineOf(state, start + i)).join('\n') };
   t.map = [start, next];
   state.line = next;
   return true;

@@ -9,6 +9,8 @@ import {
 } from './helpers/fake-dom.mjs';
 import { createApiClient } from '../shared/api.js';
 import { createLazyMermaidRenderer, createMarkdownDom, mathClose } from '../shared/md-dom.js';
+import { inspectMath, mathStructureError, normalizeMath } from '../shared/md-rules.js';
+import { composePage } from '../translate/stages.js';
 import {
   classifyPreviewPath, createDocumentSource, createPdfLibraryLoader, previewFileUrl,
 } from '../preview/source.js';
@@ -276,6 +278,79 @@ test('md-dom with the real vendored markdown-it and KaTeX builds .katex DOM, mac
   assert.match(byClass(host, 'tp-math-err')[0].textContent, /^\$\\frac\{1\}\{0\$$/);
   assert.equal(byTag(host, 'iframe').length, 0);
   for (const node of findAll(host, () => true)) assert.equal(node.innerHTMLWrites ?? 0, 0);
+});
+
+test('md-dom + composePage: external equation numbers never duplicate or swallow trailing paragraphs', () => {
+  const doc = createFakeDocument();
+  doc.compatMode = 'CSS1Compat';
+  const ctx = vm.createContext({ console, URL, atob, btoa, TextDecoder, TextEncoder, document: doc });
+  ctx.globalThis = ctx;
+  ctx.window = ctx;
+  ctx.self = ctx;
+  vm.runInContext(fs.readFileSync(path.join(VENDOR_DIST, 'markdown-it.min.js'), 'utf8'), ctx);
+  vm.runInContext(fs.readFileSync(path.join(VENDOR_DIST, 'katex.min.js'), 'utf8'), ctx);
+  const md = createMarkdownDom({ markdownIt: ctx.markdownit, katex: ctx.katex, document: doc, IntersectionObserver: null });
+
+  const leadEn = 'To overcome the first obstacle, we permute the rows and columns of every circulant before adding them, and Eq. 5 becomes';
+  const eqEn = '$$P \\operatorname{Circ}(g) Q^{\\top} = (P F_n) \\operatorname{diag}(\\lambda(g)) (Q F_n)^*.$$ (7)';
+  const tailEn = 'The matrices $P F_n$ and $Q F_n$ are still unitary, generated from the same $n$ values (see Eq. (7) and cost $5 to $10).';
+  const en = ['@@B', leadEn, '@@B', eqEn, '@@B', tailEn].join('\n');
+  const zh = [
+    '@@1',
+    '为了克服第一个障碍，我们对每个循环矩阵的行和列进行置换，式 5 变为',
+    '',
+    eqEn,
+    '',
+    '矩阵 $P F_n$ 和 $Q F_n$ 仍然是酉矩阵，由相同的 $n$ 个值生成（见式 (7)，花费 $5 到 $10）。',
+  ].join('\n');
+  const u = { kind: 'page', page: 5, text: '', en, zh, cut: null, refplan: [] };
+  const composed = composePage([u], u, { en, zh });
+  assert.equal(composed.status, 'ok');
+  assert.equal(composed.merged.length, 1);
+  for (const text of [composed.merged[0].md, composed.merged[0].en]) {
+    assert.equal((text.match(/\\tag\{7\}|\(7\)/g) || []).length, 2, 'one equation tag plus one prose Eq. (7) reference');
+    assert.doesNotMatch(text, /\(7\)\s*\(7\)/);
+    const host = doc.createElement('div');
+    host.appendChild(md.toNodes(text));
+    assert.equal(byClass(host, 'tp-math-err').length, 0);
+    assert.equal(byClass(host, 'katex-display').length, 1);
+    assert.equal(byClass(host, 'katex').length, 4, '1 display + 3 inline formulas');
+    assert.equal(byTag(host, 'p').length, 2, 'lead and trailing paragraphs stay separate');
+  }
+
+  // Appendix/letter labels, existing \tag / \quad (n) avoid double-tagging, non-label suffix stays prose,
+  // and inline $y$ inside \text{...} inside display math renders cleanly.
+  const variants = [
+    '$$a = b$$ (A.7)\n\nNext $x$.',
+    '$$a = b$$ (2.3a)\n\nNext $x$.',
+    '$$a = b \\tag{7}$$ (7)\n\nNext $x$.',
+    '$$a = b \\quad (7)$$ (7)\n\nNext $x$.',
+    '$$\\text{CE}(p) = -\\log p_y \\quad \\text{(for $y$).} \\quad (1)$$\n\nNext $x$.',
+    '$$a = b$$ trailing prose with $x$.',
+  ];
+  for (const sample of variants) {
+    const host = doc.createElement('div');
+    host.appendChild(md.toNodes(sample));
+    assert.equal(byClass(host, 'tp-math-err').length, 0, sample);
+    assert.equal(byClass(host, 'katex-display').length, 1, sample);
+    assert.equal(byTag(host, 'p').length, 1, sample);
+  }
+  assert.equal(normalizeMath('$$a = b$$ (7)'), '$$a = b\n\\tag{7}$$');
+  assert.equal(normalizeMath('$$a = b \\tag{7}$$ (7)'), '$$a = b \\tag{7}$$');
+  assert.equal(normalizeMath('```\n$$not math$$ (7)\n```'), '```\n$$not math$$ (7)\n```');
+
+  // Truly unclosed display math must not cross a blank line or synthesize a trailing $$, while prose below renders.
+  const unclosed = '$$a + b = c\n\nFollowing paragraph with $P F_n$ and \\$5.';
+  const hostUnclosed = doc.createElement('div');
+  hostUnclosed.appendChild(md.toNodes(unclosed));
+  const errs = byClass(hostUnclosed, 'tp-math-err');
+  assert.equal(errs.length, 1);
+  assert.equal(errs[0].textContent, '$$a + b = c', 'fallback shows raw slice without fabricating a closing $$');
+  assert.equal(byTag(hostUnclosed, 'p').length, 1);
+  assert.equal(byClass(hostUnclosed, 'katex').length, 1, 'inline math in the next paragraph still renders');
+  assert.equal(inspectMath(unclosed).error, 'unclosed_math');
+  assert.equal(inspectMath('$$a = b$$ (7) (7)').error, 'duplicate_math_label');
+  assert.equal(mathStructureError('Let $x \\in \\mathbb{C}^n$.', '设 $x \\in \\C^n$。'), 'math_command');
 });
 
 test('md-dom tables: math pipes stay in one cell, extra body column is kept, numeric columns align right', () => {

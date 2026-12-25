@@ -292,6 +292,54 @@ def test_transport_failure_maps_to_503() -> None:
     assert asyncio.run(client.translate({"texts": ["a", "b"]})) == (503, {"error": "upstream_unreachable"})
 
 
+@pytest.mark.parametrize("stop_reason, expected_ok", [
+    ("max_tokens", False),
+    ("length", False),
+    ("end_turn", True),
+    (None, True),
+])
+def test_explicit_truncation_stop_reason_fails_while_missing_or_end_turn_succeeds(
+    stop_reason: str | None, expected_ok: bool,
+) -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        body: dict[str, object] = {"content": [{"type": "text", "text": "@@B\nHalf output $$a+b"}]}
+        if stop_reason is not None:
+            body["stop_reason"] = stop_reason
+        return httpx.Response(200, json=body)
+
+    client = tc.TranslateGatewayClient(transport=httpx.MockTransport(handler))
+    status, payload = asyncio.run(client.translate({"stage": 1, "image": "aGVsbG8=", "mime": "image/jpeg"}))
+    assert status == 200
+    result = payload["results"][0]
+    if expected_ok:
+        assert result == {"ok": True, "text": "@@B\nHalf output $$a+b"}
+    else:
+        assert result == {"ok": False, "error": "truncated", "stop_reason": stop_reason}
+
+
+def test_replace_cas_downgrades_or_evicts_single_bad_entry_without_touching_siblings(
+    store: TranslationCacheStore,
+) -> None:
+    good_a = _env(7, "@@1\n正常译文")
+    bad_b = _env(7, "@@1\n坏公式 $$x")
+    bare_b = _env(7, "")
+    repaired_b = _env(7, "@@1\n已修好 $$x$$")
+    store.put_many([("paper.pdf", "k-a", good_a), ("paper.pdf", "k-b", bad_b)])
+    gen0 = store.source_generation("paper.pdf")
+    # Mismatched expected value refuses to overwrite.
+    assert store.replace("paper.pdf", "k-b", bare_b, expected=repaired_b) is False
+    assert store.get_many("paper.pdf", ["k-b"])["k-b"] == bad_b
+    # Matching expected value downgrades full envelope -> stage-1-only (which put_many rejects).
+    assert store.put_many([("paper.pdf", "k-b", bare_b)]) == (1, 0)
+    assert store.replace("paper.pdf", "k-b", bare_b, expected=bad_b) is True
+    assert store.get_many("paper.pdf", ["k-b"])["k-b"] == bare_b
+    # Matching expected value with value=None deletes only that key and bumps generation.
+    assert store.replace("paper.pdf", "k-b", None, expected=bad_b) is False
+    assert store.replace("paper.pdf", "k-b", None, expected=bare_b) is True
+    assert store.get_many("paper.pdf", ["k-a", "k-b"]) == {"k-a": good_a}
+    assert store.source_generation("paper.pdf") > gen0
+
+
 def test_cache_route_wire_protocol_is_document_scoped(tmp_path: Path) -> None:
     config = make_config(tmp_path.resolve())
     bundle = DocumentsBundle.from_workspace_config(config)
@@ -328,6 +376,21 @@ def test_cache_route_wire_protocol_is_document_scoped(tmp_path: Path) -> None:
             got = await http.fetch(base + "/api/tr/cache?keys=%5B%22p-1%22%5D&src=b.pdf", headers=FETCH,
                                    raise_error=False)
             assert got.code == 200 and "p-1" in json.loads(got.body)["hits"]
+            # Targeted CAS replace: mismatch leaves value untouched; match downgrades or deletes one key only.
+            cur_b = json.loads(got.body)["hits"]["p-1"]
+            bare_b = _env(6, "")
+            assert await post({"replace": {"k": "p-1", "v": bare_b, "expected": "stale", "src": "b.pdf"}}) == {
+                "ok": True, "replaced": False,
+            }
+            assert await post({"replace": {"k": "p-1", "v": bare_b, "expected": cur_b, "src": "b.pdf"}}) == {
+                "ok": True, "replaced": True,
+            }
+            assert json.loads((await post({"get": ["p-1"], "src": "b.pdf"}))["hits"]["p-1"])["zh"] == ""
+            assert await post({"replace": {"k": "p-1", "v": None, "expected": bare_b, "src": "b.pdf"}}) == {
+                "ok": True, "replaced": True,
+            }
+            assert (await post({"get": ["p-1", "unique-k"], "src": "b.pdf"}))["hits"].keys() == {"unique-k"}
+            await post({"replace": {"k": "", "v": None, "expected": bare_b, "src": "b.pdf"}}, expected=400)
             await post({"nothing": 1}, expected=400)
 
     asyncio.run(run())

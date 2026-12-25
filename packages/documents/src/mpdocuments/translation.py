@@ -249,6 +249,43 @@ class TranslationCacheStore:
             written = self._db().transaction(tx)
         return len(rows), written
 
+    def replace(
+        self,
+        scope: str,
+        key: str,
+        value: str | None,
+        *,
+        expected: str,
+        allow_empty_scope: bool = False,
+    ) -> bool:
+        """Compare-and-swap one cached entry (or delete when value is None) if its current value equals expected."""
+        canon = normalize_scope(scope, allow_empty=allow_empty_scope)
+        if canon is None:
+            raise ValueError("A valid document scope is required.")
+        if not isinstance(key, str) or not key or len(key) > _MAX_TEXT or "\x00" in key:
+            raise ValueError("A valid cache key is required.")
+        if not isinstance(expected, str) or (value is not None and not isinstance(value, str)):
+            raise ValueError("Expected string values for compare-and-swap.")
+        now = int(self._clock())
+
+        def tx(conn: sqlite3.Connection) -> bool:
+            if value is None:
+                cur = conn.execute(
+                    "DELETE FROM translation_entry WHERE scope=? AND key=? AND value=?",
+                    (canon, key, expected),
+                )
+            else:
+                cur = conn.execute(
+                    "UPDATE translation_entry SET value=?, t=? WHERE scope=? AND key=? AND value=?",
+                    (value, now, canon, key, expected),
+                )
+            return cur.rowcount > 0
+
+        with self._guard:
+            if self._absent():
+                return False
+            return self._db().transaction(tx)
+
     def source_generation(self, scope: str) -> int:
         """Return the scope's membership generation (bumped whenever a key is added or removed; 0 if unseen)."""
         canon = normalize_scope(scope)

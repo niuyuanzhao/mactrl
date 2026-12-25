@@ -3,7 +3,7 @@
 // Keys hash the content (paragraph text, or page number + neighbour hashes + page text layer), so
 // an edited file invalidates exactly the changed units and reopening hits 100% with no requests.
 import { classifyApiResult, KeyedWriteQueue } from '../shared/api.js';
-import { canonS1 } from './stages.js';
+import { canonS1, stageOneError, stageTwoCacheError } from './stages.js';
 
 /** Cache schema version; part of every key. 6: stage 1 transcribes one page with no neighbour context. */
 export const CACHE_VERSION = 6;
@@ -72,8 +72,11 @@ export function unpackEnv(raw, { expectedS1Version = CACHE_VERSION, expectedS2Ve
   out.version = env.v;
   if (!hasText(env.en)) return { ...out, reason: 'invalid-stage1' };
   if (!/^@@B$/m.test(env.en)) return { ...out, reason: 'bad-protocol' };
+  const stage1 = canonS1(env.en);
+  const s1Err = stageOneError(stage1);
+  if (s1Err) return { ...out, reason: s1Err };
   out.valid = true;
-  out.stage1 = canonS1(env.en);
+  out.stage1 = stage1;
   out.ov = Number(env.ov) || 0;
   out.ovt = typeof env.ovt === 'string' ? env.ovt : '';
   out.refplan = Array.isArray(env.refplan) ? env.refplan.filter((i) => Number.isInteger(i) && i >= 0) : null;
@@ -81,6 +84,8 @@ export function unpackEnv(raw, { expectedS1Version = CACHE_VERSION, expectedS2Ve
   if (env.zh === '' || env.zh === undefined) return { ...out, reason: 'stage1-only' };
   if (!(out.s2v === expectedS2Version && out.s2v > 0)) return { ...out, reason: 'stage2-version' };
   if (!hasText(env.zh)) return { ...out, reason: 'invalid-stage2' };
+  const s2Err = stageTwoCacheError(stage1, env.zh, { cut: out.cut, refplan: out.refplan, ovt: out.ovt });
+  if (s2Err) return { ...out, reason: s2Err };
   return { ...out, stage2: env.zh, reason: null };
 }
 
@@ -184,6 +189,35 @@ export function createTranslationCacheClient({ api, storage = null, queue = new 
     return write(key, packEnv({ en: stage1, zh: stage2, ov, ovt, refplan: refplan ?? undefined, cut }), source, sourceGen);
   }
 
+  /**
+   * Compare-and-swap one cached page entry (update to a validated envelope, or delete when
+   * `envelope` is null) only if the stored value still equals `expected`.
+   */
+  async function replacePage(key, envelope, { expected, sourceGen = sourceGeneration, src } = {}) {
+    if (sourceGen !== sourceGeneration) return invalidCacheRequest('stale-source-generation');
+    if (!hasText(key) || typeof expected !== 'string') return invalidCacheRequest('Expected a cache key and expected value.');
+    const source = sourceTag(src);
+    if (source === null) return invalidCacheRequest('Invalid cache source.');
+    let nextValue = null;
+    if (envelope !== null) {
+      const env = parseEnvelope(envelope);
+      const { valid, stage1, stage2, reason, ov, ovt, refplan, cut } = unpackEnv(env);
+      if (!valid || (reason !== null && reason !== 'stage1-only')) return invalidCacheRequest(reason);
+      if (env.s2v !== STAGE2_VERSION) return invalidCacheRequest('stage2-version');
+      nextValue = packEnv({ en: stage1, zh: stage2, ov, ovt, refplan: refplan ?? undefined, cut });
+    }
+    while (maintenance && sourceGen === sourceGeneration) await maintenance;
+    if (sourceGen !== sourceGeneration) return invalidCacheRequest('stale-source-generation');
+    const curLocal = getLocal(key);
+    if (curLocal === expected) {
+      if (nextValue === null) deleteLocal(key);
+      else setLocal(key, nextValue);
+    }
+    return queue.enqueue(key, async () => report(await api.postJson(CACHE_PATH, {
+      replace: { k: key, v: nextValue, expected, src: source },
+    })));
+  }
+
   /** Write a plain-text unit translation to both tiers, tagged with the file path. */
   async function putText(key, text, { sourceGen = sourceGeneration, src } = {}) {
     if (sourceGen !== sourceGeneration) return invalidCacheRequest('stale-source-generation');
@@ -232,7 +266,7 @@ export function createTranslationCacheClient({ api, storage = null, queue = new 
   }
 
   return {
-    getLocal, setLocal, deleteLocal, fetchServer, putPage, putText, flushBeforePurge, purge, reconcile,
+    getLocal, setLocal, deleteLocal, fetchServer, putPage, replacePage, putText, flushBeforePurge, purge, reconcile,
     drain: () => queue.drain(),
     get sourceGeneration() { return sourceGeneration; },
   };

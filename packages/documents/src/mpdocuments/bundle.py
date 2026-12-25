@@ -354,6 +354,24 @@ class DocumentsBundle:
                 ]
                 _, written = await h._run(lambda: cache.put_many(rows, allow_empty_scope=True))
                 h.finish({"ok": True, "n": written, "stored": written})
+            elif "replace" in payload:
+                body = payload.get("replace")
+                if not isinstance(body, dict):
+                    raise _ApiError(400, {"error": "bad_request"})
+                src, key, expected = body.get("src"), body.get("k"), body.get("expected")
+                value = body.get("v")
+                if isinstance(value, dict):
+                    value = json.dumps(value, separators=(",", ":"))
+                if ((src is not None and not isinstance(src, str)) or not isinstance(key, str) or not key
+                        or not isinstance(expected, str) or (value is not None and not isinstance(value, str))):
+                    raise _ApiError(400, {"error": "bad_request"})
+                try:
+                    replaced = await h._run(
+                        lambda: cache.replace(src or "", key, value, expected=expected, allow_empty_scope=True),
+                    )
+                except ValueError:
+                    raise _ApiError(400, {"error": "bad_request", "detail": "src"}) from None
+                h.finish({"ok": True, "replaced": replaced})
             elif "reconcile" in payload or payload.get("action") == "reconcile":
                 body = payload.get("reconcile") if "reconcile" in payload else payload
                 if not isinstance(body, dict):

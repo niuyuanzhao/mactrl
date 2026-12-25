@@ -139,6 +139,7 @@ test('memory page is inert before open, handles not-ready and HTTP errors, and c
   notReady.page.open();
   await flush();
   assert.match(notReady.root.textContent, /个人记忆没有启用/);
+  assert.match(notReady.root.textContent, /mactrl sync --only claude-memory/);
 
   const failing = harness(t, { 'GET /api/memory': jsonResponse({ detail: '数据库忙' }, 503) });
   failing.page.open();

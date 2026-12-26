@@ -24,6 +24,7 @@ SETTINGS_COMMANDS = {
     "claude-artifact-optout": "artifact-optout",
     "claude-request-timeout": "request-timeout",
     "claude-gateway-hints": "gateway-hints",
+    "claude-gateway-egress": "gateway-egress",
     "claude-notify": "notify",
     "claude-explain-hook": "concept-explain",
     "claude-icloud-hook": "icloud",

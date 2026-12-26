@@ -37,6 +37,12 @@ MANAGED_SETTINGS_ENV_KEYS: tuple[str, ...] = (
     "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY",
     "CLAUDE_CODE_AUTO_MODE_SERVER",
     "CLAUDE_CODE_MAX_WEB_SEARCHES_PER_SESSION",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "MACTRL_UCP_EGRESS_PROXY",
+    "NODE_EXTRA_CA_CERTS",
 )
 NATIVE_MODEL_ALIASES: tuple[str, ...] = ("fable", "opus", "sonnet", "haiku")
 NATIVE_EFFORT_LEVELS: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")

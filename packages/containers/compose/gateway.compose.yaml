@@ -36,6 +36,9 @@ services:
       UCP_FRONT_QUEUE_WAIT_SECONDS: "${UCP_FRONT_QUEUE_WAIT_SECONDS:-300}"
       UCP_FRONT_UPLOAD_SECONDS: "${UCP_FRONT_UPLOAD_SECONDS:-120}"
       UCP_FRONT_CONNECT_SECONDS: "${UCP_FRONT_CONNECT_SECONDS:-30}"
+      UCP_FRONT_EGRESS_CA_DIR: /var/lib/ucp-frontdoor/ca
+    volumes:
+      - "${PLATFORM_DATA_ROOT:?Set PLATFORM_DATA_ROOT to your local container data root}/frontdoor-ca:/var/lib/ucp-frontdoor/ca"
     ports:
       - "127.0.0.1:${GATEWAY_PORT:-9223}:9223"
     networks:

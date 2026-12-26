@@ -392,6 +392,13 @@ commands:
     env:
       MPCLAUDE_SETTINGS: "{vars.claude_settings}"
       MACTRL_STATE_DIR: "{state_dir}"
+  claude-gateway-egress:
+    argv: [mpclaude-setup, manage, gateway-egress]
+    when_installed: mpclaude-setup
+    description: Route Claude Code process egress through the UCP frontdoor filter
+    env:
+      MPCLAUDE_SETTINGS: "{vars.claude_settings}"
+      MACTRL_STATE_DIR: "{state_dir}"
   model-drift:
     argv: [mpclaude-audit, model-drift]
     when_installed: mpclaude-audit

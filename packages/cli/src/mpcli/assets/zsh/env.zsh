@@ -1,6 +1,21 @@
 # Sourced from ~/.zshenv in every zsh, including non-interactive `zsh -c`.
 # Functions (not aliases) so they also work where aliases are not expanded.
 
+# Strip Claude Code's UCP egress proxy variables from shell children without
+# disturbing any proxy or CA explicitly configured by the user.
+if [[ -n "${MACTRL_UCP_EGRESS_PROXY:-}" ]]; then
+    [[ "${HTTP_PROXY:-}" == "$MACTRL_UCP_EGRESS_PROXY" ]] && unset HTTP_PROXY
+    [[ "${HTTPS_PROXY:-}" == "$MACTRL_UCP_EGRESS_PROXY" ]] && unset HTTPS_PROXY
+    [[ "${ALL_PROXY:-}" == "$MACTRL_UCP_EGRESS_PROXY" ]] && unset ALL_PROXY
+    [[ "${http_proxy:-}" == "$MACTRL_UCP_EGRESS_PROXY" ]] && unset http_proxy
+    [[ "${https_proxy:-}" == "$MACTRL_UCP_EGRESS_PROXY" ]] && unset https_proxy
+    [[ "${all_proxy:-}" == "$MACTRL_UCP_EGRESS_PROXY" ]] && unset all_proxy
+    [[ "${NO_PROXY:-}" == "127.0.0.1,localhost,::1" ]] && unset NO_PROXY
+    [[ "${no_proxy:-}" == "127.0.0.1,localhost,::1" ]] && unset no_proxy
+    [[ "${NODE_EXTRA_CA_CERTS:-}" == */frontdoor-ca/ca.pem ]] && unset NODE_EXTRA_CA_CERTS
+    unset MACTRL_UCP_EGRESS_PROXY
+fi
+
 # update: single entry point for machine maintenance (`mactrl update`).
 # Bare `update` or flags (`--dry-run`, `--only`, ...) run `mactrl sync`;
 # `update <name> ...` runs one built-in or plugin command. Interactive shells

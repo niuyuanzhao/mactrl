@@ -39,6 +39,10 @@ def test_frontdoor_publishes_the_legacy_port_with_legacy_limits() -> None:
     env = front["environment"]
     assert env["UCP_FRONT_LISTEN"] == ":9223" and env["UCP_FRONT_TARGET"] == "http://gateway:9223"
     assert env["UCP_FRONT_WORKER_BOOT"] == "" and env["UCP_FRONT_CONTROL_SOCKET"] == "/run/ucp-frontdoor/control.sock"
+    assert env["UCP_FRONT_EGRESS_CA_DIR"] == "/var/lib/ucp-frontdoor/ca"
+    assert front["volumes"] == [
+        "${PLATFORM_DATA_ROOT:?Set PLATFORM_DATA_ROOT to your local container data root}/frontdoor-ca:/var/lib/ucp-frontdoor/ca"
+    ]
     for name, default in (("MAX_QUEUE", "32"), ("MAX_ACTIVE", "64"), ("MAX_BODY_BYTES", "67108864"),
                           ("MAX_QUEUE_BYTES", "268435456"), ("QUEUE_WAIT_SECONDS", "300"), ("UPLOAD_SECONDS", "120")):
         assert env[f"UCP_FRONT_{name}"] == f"${{UCP_FRONT_{name}:-{default}}}"

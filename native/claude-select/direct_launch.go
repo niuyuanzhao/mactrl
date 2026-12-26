@@ -70,6 +70,24 @@ var (
 		"API_FORCE_IDLE_TIMEOUT":           true,
 	}
 
+	ucpEgressSentinelKey    = "MACTRL_UCP_EGRESS_PROXY"
+	ucpEgressDefaultNoProxy = "127.0.0.1,localhost,::1"
+	ucpEgressCASuffix       = "/frontdoor-ca/ca.pem"
+
+	ucpEgressProxyKeys = map[string]bool{
+		"HTTP_PROXY":  true,
+		"HTTPS_PROXY": true,
+		"ALL_PROXY":   true,
+		"http_proxy":  true,
+		"https_proxy": true,
+		"all_proxy":   true,
+	}
+
+	ucpEgressNoProxyKeys = map[string]bool{
+		"NO_PROXY": true,
+		"no_proxy": true,
+	}
+
 	localSafetyHookMarkers = []string{
 		"kill_guard.py",
 		"kill_guard_hook.py",
@@ -118,11 +136,31 @@ func isLoopbackURL(value string) bool {
 	return loopbackHosts[host]
 }
 
+func shouldStripEgressEnvKey(key, val, sentinel string) bool {
+	if key == ucpEgressSentinelKey {
+		return true
+	}
+	trimmed := strings.TrimSpace(val)
+	if sentinel != "" {
+		if ucpEgressProxyKeys[key] && trimmed == sentinel {
+			return true
+		}
+		if ucpEgressNoProxyKeys[key] && trimmed == ucpEgressDefaultNoProxy {
+			return true
+		}
+	}
+	if key == "NODE_EXTRA_CA_CERTS" && strings.HasSuffix(filepath.ToSlash(trimmed), ucpEgressCASuffix) {
+		return true
+	}
+	return false
+}
+
 // stripGatewayEnv returns a copy of env stripped of gateway routing, Claude parent state, and TTY size vars.
 func stripGatewayEnv(env map[string]string) map[string]string {
+	sentinel := strings.TrimSpace(env[ucpEgressSentinelKey])
 	cleaned := make(map[string]string, len(env))
 	for k, v := range env {
-		if stripEnvExact[k] {
+		if stripEnvExact[k] || shouldStripEgressEnvKey(k, v, sentinel) {
 			continue
 		}
 		prefixed := false
@@ -262,9 +300,16 @@ func buildClaudeDirectSettings(claudeDir string) map[string]any {
 	}
 
 	if rawEnv, ok := src["env"].(map[string]any); ok {
+		sentinel := ""
+		if rawSentinel, ok := rawEnv[ucpEgressSentinelKey].(string); ok {
+			sentinel = strings.TrimSpace(rawSentinel)
+		}
 		filteredEnv := make(map[string]any)
 		for k, v := range rawEnv {
-			if strings.HasPrefix(k, "ANTHROPIC_") || gatewaySettingsEnvDrop[k] {
+			if strings.HasPrefix(k, "ANTHROPIC_") || gatewaySettingsEnvDrop[k] || k == ucpEgressSentinelKey {
+				continue
+			}
+			if sv, ok := v.(string); ok && shouldStripEgressEnvKey(k, sv, sentinel) {
 				continue
 			}
 			filteredEnv[k] = deepCopyJSONValue(v)

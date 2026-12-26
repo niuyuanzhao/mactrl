@@ -22,6 +22,7 @@ from mpcore.claude_settings import (
     load_fragment_file,
     load_fragments_from_dirs,
 )
+from mpcore.egress_proxy import egress_settings_env
 
 from . import explain_hook, kill_guard, review_files
 from .settings import (
@@ -62,6 +63,7 @@ class SetupContext:
     kill_guard_script: Path | None = None
     memory_dir: Path | None = None
     settings_env: dict[str, str] = field(default_factory=dict)
+    egress_ca_cert: Path | None = None
 
     def __post_init__(self) -> None:
         if not Path(self.bin_dir).is_absolute():
@@ -78,6 +80,11 @@ class SetupContext:
         object.__setattr__(self, "external_fragments", tuple(self.external_fragments))
         object.__setattr__(self, "fragment_dirs", tuple(Path(p) for p in self.fragment_dirs))
         object.__setattr__(self, "settings_env", {str(k): str(v) for k, v in self.settings_env.items()})
+        if self.egress_ca_cert is not None:
+            cert = Path(self.egress_ca_cert)
+            if not cert.is_absolute():
+                raise ValueError("egress_ca_cert must be an absolute path.")
+            object.__setattr__(self, "egress_ca_cert", cert)
 
     def command(self, name: str, *args: str) -> str:
         return " ".join(shlex.quote(part) for part in (str(Path(self.bin_dir) / name), *args))
@@ -312,6 +319,9 @@ def env_optout_declarations(ctx: SetupContext) -> list[SettingsDeclaration]:
              ValueRule(("env", "API_FORCE_IDLE_TIMEOUT"), "false", falsy_string, False)),
         _env("gateway-hints", "Per-request class hint headers for the gateway",
              ValueRule(("env", "CLAUDE_CODE_GATEWAY_HINT_HEADERS"), "1")),
+        _env("gateway-egress", "Route Claude Code process egress through the UCP frontdoor filter",
+             *(ValueRule(("env", key), value)
+               for key, value in egress_settings_env(ctx.gateway_url, ca_cert=ctx.egress_ca_cert).items())),
         _env("subagent-routing", "Subagents use the gateway's parent-capped subagent route",
              ValueRule(("env", "CLAUDE_CODE_SUBAGENT_MODEL"), "subagent")),
     ]

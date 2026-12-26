@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -68,6 +69,115 @@ func TestStripGatewayEnv(t *testing.T) {
 	if _, exists := bare["OPENAI_BASE_URL"]; exists {
 		t.Fatalf("expected 0.0.0.0 loopback stripped, got %#v", bare)
 	}
+}
+
+const testEgressProxy = "http://127.0.0.1:9223"
+
+func managedEgressEnv() map[string]string {
+	return map[string]string{
+		"MACTRL_UCP_EGRESS_PROXY": " " + testEgressProxy + " ",
+		"HTTP_PROXY":              testEgressProxy,
+		"HTTPS_PROXY":             " " + testEgressProxy + " ",
+		"ALL_PROXY":               testEgressProxy,
+		"http_proxy":              testEgressProxy,
+		"https_proxy":             testEgressProxy,
+		"all_proxy":               testEgressProxy,
+		"NO_PROXY":                " 127.0.0.1,localhost,::1 ",
+		"no_proxy":                "127.0.0.1,localhost,::1",
+		"NODE_EXTRA_CA_CERTS":     " /var/lib/gateway/frontdoor-ca/ca.pem ",
+	}
+}
+
+func TestDirectEgressFiltering(t *testing.T) {
+	userEnv := map[string]string{
+		"HTTPS_PROXY":         "http://127.0.0.1:7890",
+		"NO_PROXY":            "corp.local",
+		"NODE_EXTRA_CA_CERTS": "/etc/ssl/corp.pem",
+	}
+	withSentinel := maps.Clone(userEnv)
+	withSentinel["MACTRL_UCP_EGRESS_PROXY"] = testEgressProxy
+	withSentinel["HTTP_PROXY"] = testEgressProxy
+	withSentinel["no_proxy"] = "127.0.0.1,localhost,::1"
+	withoutSentinel := maps.Clone(userEnv)
+	withoutSentinel["HTTP_PROXY"] = testEgressProxy
+	withoutSentinel["no_proxy"] = "127.0.0.1,localhost,::1"
+	blankSentinel := maps.Clone(withoutSentinel)
+	blankSentinel["MACTRL_UCP_EGRESS_PROXY"] = " \t "
+	caWithoutSentinel := maps.Clone(withoutSentinel)
+	caWithoutSentinel["NODE_EXTRA_CA_CERTS"] = "/var/lib/gateway/frontdoor-ca/ca.pem"
+	wantWithoutCA := maps.Clone(withoutSentinel)
+	delete(wantWithoutCA, "NODE_EXTRA_CA_CERTS")
+
+	cases := []struct {
+		name string
+		env  map[string]string
+		want map[string]string
+	}{
+		{"managed egress only", managedEgressEnv(), nil},
+		{"managed and user egress", withSentinel, userEnv},
+		{"missing sentinel", withoutSentinel, withoutSentinel},
+		{"blank sentinel", blankSentinel, withoutSentinel},
+		{"managed CA without sentinel", caWithoutSentinel, wantWithoutCA},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Run("process env", func(t *testing.T) {
+				in := maps.Clone(tc.env)
+				if got := stripGatewayEnv(in); !maps.Equal(got, tc.want) {
+					t.Errorf("stripGatewayEnv() = %v; want %v", got, tc.want)
+				}
+				if !maps.Equal(in, tc.env) {
+					t.Error("stripGatewayEnv mutated its input")
+				}
+			})
+			t.Run("settings env", func(t *testing.T) {
+				settings := directSettingsForTestEnv(t, tc.env)
+				if len(tc.want) == 0 {
+					if _, ok := settings["env"]; ok {
+						t.Errorf("expected settings without env, got %v", settings)
+					}
+					return
+				}
+				want := make(map[string]any, len(tc.want))
+				for k, v := range tc.want {
+					want[k] = v
+				}
+				if !reflect.DeepEqual(settings["env"], want) {
+					t.Errorf("settings env = %v; want %v", settings["env"], want)
+				}
+			})
+		})
+	}
+}
+
+func TestBuildDirectSettingsNonStringEgress(t *testing.T) {
+	settings := directSettingsForTestEnv(t, map[string]any{
+		"MACTRL_UCP_EGRESS_PROXY": true,
+		"HTTPS_PROXY":             testEgressProxy,
+		"NO_PROXY":                "127.0.0.1,localhost,::1",
+		"NODE_EXTRA_CA_CERTS":     nil,
+	})
+	want := map[string]any{
+		"HTTPS_PROXY":         testEgressProxy,
+		"NO_PROXY":            "127.0.0.1,localhost,::1",
+		"NODE_EXTRA_CA_CERTS": nil,
+	}
+	if !reflect.DeepEqual(settings["env"], want) {
+		t.Errorf("settings env = %v; want %v", settings["env"], want)
+	}
+}
+
+func directSettingsForTestEnv(t *testing.T, env any) map[string]any {
+	t.Helper()
+	claudeDir := t.TempDir()
+	raw, err := json.Marshal(map[string]any{"env": env})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(claudeDir, "settings.json"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return buildClaudeDirectSettings(claudeDir)
 }
 
 func TestBuildDirectSettings(t *testing.T) {
@@ -219,6 +329,12 @@ func TestBuildDirectLaunch(t *testing.T) {
 		"CLAUDE_CODE_SUBAGENT_MODEL": "subagent",
 		"CLAUDE_CODE_TMUX_TRUECOLOR": "1",
 		"COLUMNS":                    "100",
+		"MACTRL_UCP_EGRESS_PROXY":    testEgressProxy,
+		"HTTP_PROXY":                 testEgressProxy,
+		"HTTPS_PROXY":                testEgressProxy,
+		"ALL_PROXY":                  testEgressProxy,
+		"NO_PROXY":                   "127.0.0.1,localhost,::1",
+		"NODE_EXTRA_CA_CERTS":        "/var/lib/gateway/frontdoor-ca/ca.pem",
 	}
 
 	cases := []struct {
@@ -317,6 +433,18 @@ func TestBuildDirectLaunch(t *testing.T) {
 			}
 			if _, exists := childEnv["COLUMNS"]; exists {
 				t.Fatal("expected COLUMNS stripped")
+			}
+			for _, dropped := range []string{
+				"MACTRL_UCP_EGRESS_PROXY",
+				"HTTP_PROXY",
+				"HTTPS_PROXY",
+				"ALL_PROXY",
+				"NO_PROXY",
+				"NODE_EXTRA_CA_CERTS",
+			} {
+				if _, exists := childEnv[dropped]; exists {
+					t.Fatalf("expected %s stripped from direct child env", dropped)
+				}
 			}
 			if tc.agent == "claude" {
 				if childEnv["COLORTERM"] != "truecolor" {

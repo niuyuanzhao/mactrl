@@ -57,6 +57,7 @@ var blockedPrefixes = []string{"/internal-anthropic-shim", "/internal/", "/__lif
 
 type config struct {
 	listen, controlSocket, spoolDir, target, generation string
+	egressCADir                                         string
 	maxActive, maxQueued, retryAfterSec                 int
 	maxQueuedBytes, maxBodyBytes                        int64
 	queueTimeout, uploadTimeout, dialTimeout            time.Duration
@@ -107,6 +108,7 @@ type Gate struct {
 	transport   *http.Transport
 	proxy       *httputil.ReverseProxy
 	probe       *http.Client
+	egress      *egressProxy
 }
 
 type exchangeKey struct{}
@@ -152,6 +154,10 @@ func newGate(c config) (*Gate, error) {
 		return nil, err
 	}
 	g := &Gate{id: instanceID(), cfg: c, spoolDir: spoolDir, state: serving, current: worker{target, c.generation}}
+	g.egress, err = newEgressProxy(c.egressCADir, c.dialTimeout)
+	if err != nil {
+		return nil, err
+	}
 	if c.generation == "" {
 		g.state = holding // A fresh frontdoor never guesses that a worker generation is ready.
 	}
@@ -652,8 +658,12 @@ func writeJSON(w http.ResponseWriter, code int, value any) {
 	_ = json.NewEncoder(w).Encode(value)
 }
 
-// ServeHTTP admits and proxies public traffic in arrival order; reserved private paths answer 404.
+// ServeHTTP dispatches egress first, then admits worker ingress in arrival order.
 func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if isProxyRequest(r) {
+		g.egress.ServeHTTP(w, r)
+		return
+	}
 	ctx, cancelExchange := context.WithCancelCause(r.Context())
 	defer cancelExchange(nil)
 	filtered := &filteredResponseWriter{ResponseWriter: w, controller: http.NewResponseController(w),
@@ -987,6 +997,7 @@ func serve(ctx context.Context, c config) error {
 	if err != nil {
 		return err
 	}
+	defer g.egress.Close()
 	control, err := controlListener(c.controlSocket)
 	if err != nil {
 		return err
@@ -1014,7 +1025,8 @@ func serve(ctx context.Context, c config) error {
 		}
 		return err
 	case <-ctx.Done():
-		// No forced deadline: graceful maintenance must not cut accepted streams.
+		g.egress.Close() // HTTP shutdown does not close hijacked tunnels.
+		// No forced deadline: graceful maintenance must not cut accepted worker streams.
 		return errors.Join(front.Shutdown(context.Background()), admin.Shutdown(context.Background()))
 	}
 }
@@ -1036,6 +1048,7 @@ func loadConfig(args []string, getenv func(string) string) (config, error) {
 		{&c.listen, "UCP_FRONT_LISTEN", "listen", ":9223", "public listen address", 0, 0},
 		{&c.controlSocket, controlSocketEnv, "control-socket", defaultControlSocket, "absolute path in an owner-only control directory", 0, 0},
 		{&c.spoolDir, "UCP_FRONT_SPOOL_DIR", "spool-dir", "", "owner-only directory for queued request bodies", 0, 0},
+		{&c.egressCADir, "UCP_FRONT_EGRESS_CA_DIR", "egress-ca-dir", "", "directory for the local egress CA and leaf keypair", 0, 0},
 		{&c.target, "UCP_FRONT_TARGET", "target", "http://gateway:9223", "initial worker HTTP origin", 0, 0},
 		{&c.generation, "UCP_FRONT_WORKER_BOOT", "worker-boot worker-generation", "", "verified initial worker generation; empty starts in hold", 0, 0},
 		{&c.maxQueued, "UCP_FRONT_MAX_QUEUE", "max-queued max-queue", "32", "maximum waiting requests", 1, maxCount},
@@ -1154,6 +1167,22 @@ func ctl(args []string, getenv func(string) string, stdout io.Writer) int {
 }
 
 func run(args []string) int {
+	if len(args) > 0 && args[0] == "init-ca" {
+		if len(args) != 2 {
+			fmt.Fprintln(os.Stderr, "usage: frontdoor init-ca <dir>")
+			return 2
+		}
+		if _, err := ensureEgressCA(args[1]); err != nil {
+			fmt.Fprintf(os.Stderr, "frontdoor: init_ca_failed: %v\n", err)
+			return 1
+		}
+		if err := json.NewEncoder(os.Stdout).Encode(map[string]string{
+			"status": "ok", "ca_cert": filepath.Join(args[1], egressCACertFile),
+		}); err != nil {
+			return 1
+		}
+		return 0
+	}
 	if len(args) > 0 && args[0] == "ctl" {
 		return ctl(args[1:], os.Getenv, os.Stdout)
 	}

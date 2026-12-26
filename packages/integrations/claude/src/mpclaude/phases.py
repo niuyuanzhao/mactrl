@@ -41,6 +41,7 @@ def setup_context(settings: ClaudeIntegrationSettings) -> SetupContext:
         extra_markers=dict(settings.legacy_markers),
         memory_dir=settings.memory_dir,
         settings_env=dict(settings.settings_env),
+        egress_ca_cert=settings.egress_ca_cert,
     )
 
 

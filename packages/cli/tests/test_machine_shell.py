@@ -240,3 +240,60 @@ def test_mactrl_completion_guards_eval_against_non_completion_output(tmp_path: P
     assert probe.stdout == ""
 
 
+@pytest.mark.skipif(shutil.which("zsh") is None, reason="zsh is required")
+def test_env_zsh_strips_ucp_egress_proxy_for_bash_children_and_keeps_user_proxy(env):
+    shell.run_zsh_phase(env["profile"], dry_run=False, runner=FakeRunner())
+    script = (
+        'for v in HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy '
+        'NO_PROXY no_proxy NODE_EXTRA_CA_CERTS MACTRL_UCP_EGRESS_PROXY; do '
+        'print -r -- "$v=${(P)v:-<unset>}"; done'
+    )
+    proxy = "http://127.0.0.1:9223"
+    # 1. All managed UCP proxy values are stripped in non-interactive zsh children.
+    probe = subprocess.run(
+        ["/bin/zsh", "-c", script],
+        env={
+            "HOME": str(env["home"]),
+            "PATH": "/usr/bin:/bin",
+            "HTTP_PROXY": proxy,
+            "HTTPS_PROXY": proxy,
+            "ALL_PROXY": proxy,
+            "http_proxy": proxy,
+            "https_proxy": proxy,
+            "all_proxy": proxy,
+            "NO_PROXY": "127.0.0.1,localhost,::1",
+            "no_proxy": "127.0.0.1,localhost,::1",
+            "NODE_EXTRA_CA_CERTS": "/tmp/mactrl/frontdoor-ca/ca.pem",
+            "MACTRL_UCP_EGRESS_PROXY": proxy,
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert probe.returncode == 0, probe.stderr
+    observed = dict(line.split("=", 1) for line in probe.stdout.splitlines())
+    assert all(val == "<unset>" for val in observed.values()), observed
+
+    # 2. User-configured proxy, custom NO_PROXY, and custom CA stay intact even with sentinel.
+    probe2 = subprocess.run(
+        ["/bin/zsh", "-c", script],
+        env={
+            "HOME": str(env["home"]),
+            "PATH": "/usr/bin:/bin",
+            "HTTP_PROXY": proxy,
+            "HTTPS_PROXY": "http://127.0.0.1:7890",
+            "NO_PROXY": "corp.local,127.0.0.1",
+            "NODE_EXTRA_CA_CERTS": "/etc/ssl/corp.pem",
+            "MACTRL_UCP_EGRESS_PROXY": proxy,
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert probe2.returncode == 0, probe2.stderr
+    observed2 = dict(line.split("=", 1) for line in probe2.stdout.splitlines())
+    assert observed2["HTTP_PROXY"] == "<unset>"
+    assert observed2["MACTRL_UCP_EGRESS_PROXY"] == "<unset>"
+    assert observed2["HTTPS_PROXY"] == "http://127.0.0.1:7890"
+    assert observed2["NO_PROXY"] == "corp.local,127.0.0.1"
+    assert observed2["NODE_EXTRA_CA_CERTS"] == "/etc/ssl/corp.pem"

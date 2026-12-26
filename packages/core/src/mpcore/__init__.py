@@ -5,6 +5,7 @@ __all__ = [
     "batch_queue",
     "cache",
     "credentials",
+    "egress_proxy",
     "evidence",
     "fs",
     "http_guard",

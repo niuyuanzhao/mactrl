@@ -55,7 +55,7 @@ _WRAPPER_EXTRAS: dict[str, Any] = {
             "claude-mcp", "claude-md", "claude-auto-mode", "claude-subagents", "claude-env", "claude-knowledge",
             "claude-keybindings", "claude-bg-isolation", "claude-autoupdater", "claude-deeplink",
             "claude-feedback-optout", "claude-artifact-optout", "claude-status", "claude-request-timeout",
-            "claude-gateway-hints", "model-drift", "claude-notify", "claude-explain-hook",
+            "claude-gateway-hints", "claude-gateway-egress", "model-drift", "claude-notify", "claude-explain-hook",
             "claude-icloud-hook", "claude-voice-hook", "claude-kill-guard", "claude-respawn", "yolonot",
         )
     },

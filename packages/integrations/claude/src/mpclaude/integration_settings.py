@@ -29,6 +29,7 @@ _PATH_FIELDS = (
     "knowledge_vault",
     "workspace_bundle_settings",
     "memory_dir",
+    "egress_ca_cert",
 )
 
 
@@ -55,9 +56,10 @@ class ClaudeIntegrationSettings(BaseModel):
     knowledge_vault: Path | None = None
     workspace_bundle_settings: Path | None = None
     memory_dir: Path | None = None
+    egress_ca_cert: Path | None = None
     settings_env: dict[str, str] = Field(default_factory=dict)
 
-    @field_validator("memory_dir")
+    @field_validator("memory_dir", "egress_ca_cert")
     @classmethod
     def _plain_path(cls, value: Path | None) -> Path | None:
         return None if value is None else Path(os.path.abspath(value.expanduser()))

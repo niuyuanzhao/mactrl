@@ -562,3 +562,34 @@ def test_integration_settings_env_reconciles_and_rejects_secrets(tmp_path, capsy
         bad.write_text(bad_yaml, encoding="utf-8")
         with pytest.raises(ValueError):
             load_settings_file(bad)
+
+
+def test_gateway_egress_owner_reconciles_proxy_and_ca_env(tmp_path, capsys):
+    settings_path = tmp_path / "settings.json"
+    ca_cert = tmp_path / "containers" / "frontdoor-ca" / "ca.pem"
+    cfg_file = tmp_path / "integration.yaml"
+    cfg_file.write_text(
+        f"gateway_url: http://127.0.0.1:9223\negress_ca_cert: {ca_cert}\n",
+        encoding="utf-8",
+    )
+    base_args = [
+        "--settings", str(settings_path),
+        "--bin-dir", str(tmp_path / "bin"),
+        "--integration-settings", str(cfg_file),
+        "--only", "gateway-egress",
+    ]
+    assert claude_setup.main(["apply", *base_args, "--check"]) == 1
+    assert claude_setup.main(["apply", *base_args]) == 0
+    written = json.loads(settings_path.read_text(encoding="utf-8"))
+    assert written["env"] == {
+        "HTTP_PROXY": "http://127.0.0.1:9223",
+        "HTTPS_PROXY": "http://127.0.0.1:9223",
+        "ALL_PROXY": "http://127.0.0.1:9223",
+        "NO_PROXY": "127.0.0.1,localhost,::1",
+        "MACTRL_UCP_EGRESS_PROXY": "http://127.0.0.1:9223",
+        "NODE_EXTRA_CA_CERTS": str(ca_cert),
+    }
+    assert claude_setup.main(["apply", *base_args, "--check"]) == 0
+    assert claude_setup.main(["remove", *base_args]) == 0
+    assert json.loads(settings_path.read_text(encoding="utf-8")).get("env", {}) == {}
+    capsys.readouterr()

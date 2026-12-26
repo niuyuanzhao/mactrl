@@ -320,6 +320,34 @@ def test_handoff_dedup_is_atomic_and_capacity_fails_closed(handoff):
     assert coordinator.authorize_from_transcript(port, "session", "turn", "compactness") is None
 
 
+def test_read_managed_settings_env_forwards_ucp_egress_keys(tmp_path):
+    from mpexplainer.settings import read_managed_settings_env
+
+    settings_file = tmp_path / "settings.json"
+    settings_file.write_text(json.dumps({
+        "env": {
+            "ANTHROPIC_BASE_URL": "http://127.0.0.1:9223",
+            "HTTP_PROXY": "http://127.0.0.1:9223",
+            "HTTPS_PROXY": "http://127.0.0.1:9223",
+            "ALL_PROXY": "http://127.0.0.1:9223",
+            "NO_PROXY": "127.0.0.1,localhost,::1",
+            "MACTRL_UCP_EGRESS_PROXY": "http://127.0.0.1:9223",
+            "NODE_EXTRA_CA_CERTS": "/var/lib/mactrl/containers/frontdoor-ca/ca.pem",
+            "UNRELATED_SECRET_TOKEN": "should-not-forward",
+        }
+    }), encoding="utf-8")
+    loaded = read_managed_settings_env(settings_file)
+    assert loaded == {
+        "ANTHROPIC_BASE_URL": "http://127.0.0.1:9223",
+        "HTTP_PROXY": "http://127.0.0.1:9223",
+        "HTTPS_PROXY": "http://127.0.0.1:9223",
+        "ALL_PROXY": "http://127.0.0.1:9223",
+        "NO_PROXY": "127.0.0.1,localhost,::1",
+        "MACTRL_UCP_EGRESS_PROXY": "http://127.0.0.1:9223",
+        "NODE_EXTRA_CA_CERTS": "/var/lib/mactrl/containers/frontdoor-ca/ca.pem",
+    }
+
+
 
 def test_handoff_dedup_uses_claimed_session_and_turn_only(handoff):
     coordinator, _, turn = handoff

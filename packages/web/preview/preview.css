@@ -323,10 +323,15 @@ body.pop .ws-preview-bar > .grow {
 .ws-preview-view.is-both #pvbody { flex-direction: row; }
 .ws-preview-view.is-both.both-reversed #pvbody { flex-direction: row-reverse; }
 .ws-preview-view.is-both #pvbody > .ws-preview-original { flex: 0 0 var(--tp-split, 50%); }
-#pvbody > #tpsplit { display: none; background: var(--border); }
+#pvbody > #tpsplit { display: none; position: relative; z-index: 1; background: var(--border); }
 .ws-preview-view.is-both #pvbody > #tpsplit:not([hidden]) {
   display: block; flex: 0 0 6px;
-  cursor: col-resize; touch-action: none; user-select: none;
+  cursor: col-resize; touch-action: none; user-select: none; -webkit-user-select: none;
+}
+#pvbody > #tpsplit::before {
+  content: '';
+  position: absolute;
+  inset: 0 calc(-1 * var(--ws-splitter-slop, 4px));
 }
 #pvbody > #tpsplit:is(:hover, :focus-visible, .drag, .is-dragging) { background: var(--status-active-accent); }
 #tp-host.ws-translate-host {
@@ -542,6 +547,10 @@ body.pop:has([data-role="reading-hold"]) .ws-preview-bar {
 }
 .ws-files .ws-sessions-item { min-height: var(--pv-session-h); }
 
+:where(:root.ws-narrow) {
+  & .ws-preview-bar #pvhide { display: none; }
+}
+
 /* Narrow & coarse touch: legacy 44px flush bar, 44x44 (--ctl-lg 44/10) buttons, bar scrolls sideways;
    NEVER squish buttons or hide .pv-zoom-label (100%) / #pvpage / #pvdl (legacy app.css:225-250, 1770-1784). */
 :where(:root.ws-touch-ui) {
@@ -594,7 +603,6 @@ body.pop:has([data-role="reading-hold"]) .ws-preview-bar {
     padding: 0;
     font-size: 17px;
   }
-  & .ws-preview-bar :is(#pvhide, #pvpop, [data-action="preview-pop"]) { display: none; }
   & .ws-files :is(.ws-files-toolbar, .ws-file-actions, .ws-folder-form) :is(button, select, input:not([type="file"]):not(.ws-visually-hidden), label) {
     --ctl-h: var(--ctl-lg-h); --ctl-r: var(--ctl-lg-r);
     height: var(--ctl-lg-h);

@@ -148,6 +148,135 @@ def test_connect_recovers_verified_profile_after_registry_publish_failure(tmp_pa
     assert load_registry(registry).default_account == "slot-1"
 
 
+def test_remove_keeps_profile_and_connect_never_recovers_retired_slot(tmp_path, capsys):
+    registry = tmp_path / "registry.json"
+    first = connect(registry, authorize_offline)
+    removed = connect(registry, authorize_offline)
+    third = connect(registry, authorize_offline)
+    removed.sessions.parent.mkdir(parents=True)
+    removed.sessions.write_text('{"running": "offline-endpoint"}')
+    removed.keepalive_dir.mkdir()
+    keepalive = removed.keepalive_dir / "state.json"
+    keepalive.write_text('{"running": {"active": true}}')
+    receipt = profiles.receipt_path(removed)
+    paths = (removed.adc, receipt, removed.sessions, keepalive)
+    before = {path: path.read_bytes() for path in paths}
+    capsys.readouterr()
+
+    assert run(["--registry", str(registry), "remove", "--slot", "2"]) == 0
+    result = capsys.readouterr()
+    assert not result.err
+    data = json.loads(result.out)
+    assert set(data) == {"removed_slot", "removed_account_id", "default_slot", "remaining_slots",
+                         "retained_paths", "warnings"}
+    assert (data["removed_slot"], data["removed_account_id"], data["default_slot"]) == (2, "slot-2", 1)
+    assert data["remaining_slots"] == [1, 3]
+    assert set(data["retained_paths"]) == {str(p) for p in (*paths[:3], removed.home, removed.keepalive_dir)}
+    assert all(label in " ".join(data["warnings"]) for label in ("Keychain", "runtimes", "keepalive", "GCP"))
+    assert "example.test" not in result.out and "refresh_token" not in result.out
+    assert load_registry(registry).accounts == (first, third)
+    assert json.loads(registry.read_text())["retired_slots"] == [2]
+    assert registry.stat().st_mode & 0o777 == 0o600
+    assert {path: path.read_bytes() for path in paths} == before
+
+    key = tmp_path / "host-key"
+    key.touch(mode=0o600)
+    assert main(["--registry", str(registry), "configure-ssh", "--slot", "1", "--identity", str(key)]) == 0
+    authorized = []
+
+    def authorize(account):
+        authorized.append(account.slot)
+        authorize_offline(account)
+
+    fourth = connect(registry, authorize)
+    assert authorized == [4]
+    assert fourth.slot == 4 and fourth.account_id == "slot-4"
+    assert load_registry(registry).retired_slots == (2,)
+    verify_profile(removed)  # This could still be silently recovered absent durable retirement.
+    assert {path: path.read_bytes() for path in paths} == before
+
+
+@pytest.mark.parametrize(("removed", "replacement", "expected_default", "expected_legacy"), [
+    (2, None, 4, None),
+    (2, 7, 7, None),
+    (4, 7, 7, "legacy"),
+])
+def test_remove_sets_default_and_clears_only_removed_legacy(tmp_path, capsys, removed, replacement,
+                                                         expected_default, expected_legacy):
+    registry = tmp_path / "registry.json"
+    home = tmp_path / "legacy-home"
+    oauth = tmp_path / "oauth.json"
+    oauth.write_text("{}")
+    oauth.chmod(0o600)
+    legacy = Account("legacy", "oauth2", home, home / "sessions.json", tmp_path / "legacy/keepalive",
+                     OFFLINE_CLI, oauth_config=oauth, slot=2)
+    write_registry(registry, (legacy, unauthorized_slot(tmp_path, 7), unauthorized_slot(tmp_path, 4)),
+                   "slot-4", "legacy")
+    args = ["--registry", str(registry), "remove", "--slot", str(removed)]
+    if replacement is not None:
+        args += ["--default", str(replacement)]
+    assert main(args) == 0
+    result = json.loads(capsys.readouterr().out)
+    reloaded = load_registry(registry)
+    assert result["default_slot"] == expected_default == reloaded.resolve().slot
+    assert reloaded.legacy_account == expected_legacy
+    assert result["remaining_slots"] == sorted({2, 7, 4} - {removed})
+    if removed == 2:
+        assert str(oauth) in result["retained_paths"]
+        assert oauth.read_text() == "{}"
+
+
+def test_remove_default_promotes_only_survivor(tmp_path, capsys):
+    registry = tmp_path / "registry.json"
+    one, other = unauthorized_slot(tmp_path, 1), unauthorized_slot(tmp_path, 9)
+    write_registry(registry, (one, other), one.account_id, one.account_id)
+    assert main(["--registry", str(registry), "remove", "--slot", "1"]) == 0
+    assert json.loads(capsys.readouterr().out)["default_slot"] == 9
+    reloaded = load_registry(registry)
+    assert reloaded.accounts == (other,)
+    assert reloaded.default_account == other.account_id and reloaded.legacy_account is None
+
+
+@pytest.mark.parametrize(("slots", "default", "args", "error"), [
+    ((1,), 1, ["--slot", "1"], "last remaining slot"),
+    ((1, 2), 1, ["--slot", "0"], "positive integer"),
+    ((1, 2), 1, ["--slot", "-2"], "positive integer"),
+    ((1, 2), 1, ["--slot", "9"], "unknown account slot"),
+    ((1, 2, 3), 1, ["--slot", "1"], "requires --default"),
+    ((1, 2, 3), 1, ["--slot", "1", "--default", "1"], "remaining slot"),
+    ((1, 2, 3), 1, ["--slot", "1", "--default", "99"], "remaining slot"),
+    ((1, 2), 1, ["--slot", "1", "--default", "0"], "remaining slot"),
+    ((1, 2), 1, ["--slot", "2", "--default", "2"], "remaining slot"),
+])
+def test_remove_refuses_invalid_requests_without_writing(tmp_path, capsys, slots, default, args, error):
+    registry = tmp_path / "registry.json"
+    write_registry(registry, (unauthorized_slot(tmp_path, s) for s in slots), f"slot-{default}")
+    before = registry.read_bytes()
+    argv = ["--registry", str(registry), "remove", *args]
+    with pytest.raises(AccountError, match=error):
+        main(argv)
+    assert run(argv) == 2
+    result = capsys.readouterr()
+    assert not result.out and result.err.startswith("colab slots: ") and error in result.err
+    assert registry.read_bytes() == before
+
+
+def test_remove_shares_connect_and_configure_ssh_lock(tmp_path, capsys):
+    registry = tmp_path / "registry.json"
+    write_registry(registry, (unauthorized_slot(tmp_path, s) for s in (1, 2)), "slot-1")
+    before = registry.read_bytes()
+    args = ["--registry", str(registry)]
+    with try_exclusive_lock(registry.with_suffix(".lock")) as held:
+        assert held
+        for command in ("remove", "configure-ssh"):
+            with pytest.raises(AccountError, match="in progress"):
+                main([*args, command, "--slot", "2"])
+        assert registry.read_bytes() == before
+        assert not capsys.readouterr().out
+    assert main([*args, "remove", "--slot", "2"]) == 0
+    assert load_registry(registry).slot_ids() == (1,)
+
+
 def test_connect_allocates_next_slot_and_keeps_default(tmp_path, capsys):
     registry = tmp_path / "registry.json"
     connect(registry, authorize_offline)

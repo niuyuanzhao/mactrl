@@ -3,6 +3,7 @@
 // preview, translate, control-panel, or voice modules, and without opening /api/read/watch or
 // loading xterm.js.
 import { createApiClient } from '../shared/api.js';
+import { createPasteArbiter } from '../shared/clipboard.js';
 import { createMarkdownDom } from '../shared/md-dom.js';
 import { loadClassicScript, resolveStaticAssetUrl } from '../shared/render.js';
 import {
@@ -100,6 +101,16 @@ export async function createDetachedExplainerShell({
       const markdownDom = typeof markdownIt === 'function'
         ? createMarkdownDom({ markdownIt, katex: win?.katex ?? globalThis.katex ?? null, document: doc })
         : null;
+      const pasteArbiter = createPasteArbiter({
+        document: doc,
+        getSurfaces: () => [{
+          name: 'explainer',
+          root: mountEl,
+          isVisible: () => !lease.retired && !query('explainer-panel')?.hidden,
+        }],
+      });
+      pasteArbiter.noteSurface('explainer');
+      bag.add(() => pasteArbiter.dispose());
       explainer = mountExplainer({
         container: mountEl,
         api,
@@ -109,6 +120,7 @@ export async function createDetachedExplainerShell({
         markdownDom,
         document: doc,
         window: win,
+        resolvePasteOwner: pasteArbiter.resolveOwner,
       });
       bindCommandButtons(explainer?.view?.elements?.header, doc, listen, [{
         id: 'exdock',

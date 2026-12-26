@@ -173,17 +173,23 @@ body {
   background: var(--border);
   touch-action: none;
   user-select: none;
+  -webkit-user-select: none;
 }
 
 .ws-gutter { cursor: col-resize; }
 .ws-gutter::before,
-#systermgrip::before { content: ''; position: absolute; inset: 0 -4px; }
+#systermgrip::before {
+  content: '';
+  position: absolute;
+  inset: var(--ws-splitter-top, 0px) calc(-1 * var(--ws-splitter-slop, 4px)) var(--ws-splitter-bottom, 0px);
+}
 
 /* Seamless header join applies ONLY when #files-pane sits immediately left of #terminal-pane */
 body.files-left-of-term #gutter-files {
   background: linear-gradient(to bottom, var(--surface-header) 0 var(--phh), var(--border) var(--phh) 100%);
 }
 body.files-left-of-term #gutter-files::before { inset-block-start: var(--phh); }
+body.pop #gutter-files::before { inset-block-start: 0; }
 .ws-gutter:is(:hover, .is-dragging),
 body.files-left-of-term #gutter-files:is(:hover, .is-dragging),
 #systermgrip:is(:hover, .is-dragging) { background: var(--status-active-accent); }
@@ -1345,7 +1351,9 @@ body.files-left-of-term #gutter-files:is(:hover, .is-dragging),
 }
 
 #systermgrip { cursor: row-resize; }
-#systermgrip::before { inset: -4px 0; }
+#systermgrip::before {
+  inset: calc(-1 * var(--ws-sysgrip-top-slop, 4px)) 0 calc(-1 * var(--ws-sysgrip-bottom-slop, 4px));
+}
 
 :where(:root.ws-wide) {
   & .ws-terminal.sys-dock-right .ws-term-split { flex-direction: row; }
@@ -1377,7 +1385,9 @@ body.files-left-of-term #gutter-files:is(:hover, .is-dragging),
   }
 
   & .ws-terminal:is(.sys-dock-right, .sys-dock-left) #systermgrip { cursor: col-resize; }
-  & .ws-terminal:is(.sys-dock-right, .sys-dock-left) #systermgrip::before { inset: 0 -4px; }
+  & .ws-terminal:is(.sys-dock-right, .sys-dock-left) #systermgrip::before {
+    inset: var(--ws-splitter-top, 0px) calc(-1 * var(--ws-splitter-slop, 4px)) 0;
+  }
 }
 
 .ws-terminal.sys-open.sys-max #terminal-main-viewport { display: none; }
@@ -1405,6 +1415,7 @@ body.files-left-of-term #gutter-files:is(:hover, .is-dragging),
 
 .ws-preview-bar { position: relative; z-index: 2; }
 #pvhide { order: 99; }
+:root.ws-popout-off :is(#pvpop, #svcpop, #expop, [data-action="preview-pop"]) { display: none; }
 
 .ws-preview-frame {
   flex: 1;
@@ -2273,7 +2284,6 @@ body.win.window-retired #window-retired {
 
   & .ws-shell :is(input, textarea, select):not(.xterm-helper-textarea):not(.ex-input):not(.ex-rem-cmd):not(.ex-note-edit) { font-size: 16px; }
   & :is(.ws-terminal-viewport, .ws-term-stage) { touch-action: none; }
-  & :is(#pvpop, #svcpop, #expop, [data-action="preview-pop"]) { display: none; }
   & .ws-layout-studio { padding: 10px; }
   & .ws-layout-studio .ls-panel { width: min(96vw, 860px); }
   & .ws-layout-studio .ls-seg-btn { min-height: var(--ctl-md-h); padding: 0 12px; font-size: 13px; }

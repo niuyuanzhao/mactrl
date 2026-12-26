@@ -275,3 +275,102 @@ export function mountReorder({ axis = 'horizontal', container, items, handleSele
     },
   };
 }
+
+/**
+ * Bind a single-pointer drag session on a resize/splitter handle.
+ * Tracks at most one primary pointer at a time, attaches temporary window
+ * move/up/cancel + blur + handle lostpointercapture listeners with capture fallback,
+ * clears drag state before releasing pointer capture (preventing synchronous
+ * lostpointercapture double-fire), and routes cancel/lost/blur/programmatic cancel
+ * to onCancel exactly once.
+ */
+export function bindPointerDragSession(handle, {
+  window: win = handle?.ownerDocument?.defaultView ?? null,
+  draggingClass = 'is-dragging',
+  shouldStart,
+  onStart,
+  onMove,
+  onCommit,
+  onCancel,
+} = {}) {
+  if (!handle || typeof handle.addEventListener !== 'function') {
+    return { isActive: () => false, cancel() {}, dispose() {} };
+  }
+  const surface = win ?? handle;
+  let active = null;
+  let disposed = false;
+
+  function detachActive() {
+    surface?.removeEventListener?.('pointermove', onPointerMove);
+    surface?.removeEventListener?.('pointerup', onPointerUp);
+    surface?.removeEventListener?.('pointercancel', onPointerCancel);
+    handle.removeEventListener?.('lostpointercapture', onPointerCancel);
+    win?.removeEventListener?.('blur', onWindowBlur);
+  }
+
+  function finish(commit, event) {
+    const current = active;
+    if (!current) return;
+    active = null;
+    detachActive();
+    if (draggingClass) handle.classList?.remove?.(draggingClass);
+    try { handle.releasePointerCapture?.(current.pointerId); } catch { /* Capture may already be released or unsupported. */ }
+    if (commit) onCommit?.(event, current.state);
+    else onCancel?.(current.state);
+  }
+
+  function onPointerDown(event) {
+    if (disposed || active || event?.defaultPrevented) return;
+    if (event.isPrimary === false) return;
+    if (typeof event.button === 'number' && event.button !== 0) return;
+    if (typeof shouldStart === 'function' && !shouldStart(event)) return;
+    const state = typeof onStart === 'function' ? onStart(event) : {};
+    if (state === false || state === null) return;
+    event.preventDefault?.();
+    active = { pointerId: event.pointerId, state };
+    if (draggingClass) handle.classList?.add?.(draggingClass);
+    surface?.addEventListener?.('pointermove', onPointerMove);
+    surface?.addEventListener?.('pointerup', onPointerUp);
+    surface?.addEventListener?.('pointercancel', onPointerCancel);
+    handle.addEventListener?.('lostpointercapture', onPointerCancel);
+    win?.addEventListener?.('blur', onWindowBlur);
+    try { handle.setPointerCapture?.(event.pointerId); } catch { /* Window listeners cover unavailable capture. */ }
+  }
+
+  function onPointerMove(event) {
+    if (!active || event?.pointerId !== active.pointerId) return;
+    onMove?.(event, active.state);
+  }
+
+  function onPointerUp(event) {
+    if (!active || event?.pointerId !== active.pointerId) return;
+    finish(true, event);
+  }
+
+  function onPointerCancel(event) {
+    if (!active) return;
+    if (event?.pointerId != null && event.pointerId !== active.pointerId) return;
+    finish(false, event);
+  }
+
+  function onWindowBlur() {
+    if (!active) return;
+    finish(false, null);
+  }
+
+  handle.addEventListener('pointerdown', onPointerDown);
+
+  return {
+    isActive: () => active !== null,
+    cancel() {
+      if (active) finish(false, null);
+    },
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      handle.removeEventListener?.('pointerdown', onPointerDown);
+      if (active) finish(false, null);
+      else detachActive();
+    },
+  };
+}

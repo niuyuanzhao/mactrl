@@ -61,10 +61,25 @@
   --img-r: 2px;
   --phh: 36px;
   --tabh: 44px;
+  --ws-splitter-slop: 4px;
+  --ws-splitter-top: 0px;
+  --ws-splitter-bottom: 0px;
+  --ws-sysgrip-top-slop: 4px;
+  --ws-sysgrip-bottom-slop: 4px;
   --sat: max(0px, calc(env(safe-area-inset-top, 0px) - 12px));
   --vtop: 0px;
   --vvh: 100dvh;
   --kb: 0px;
+}
+
+@media (any-pointer: coarse) {
+  :root {
+    --ws-splitter-slop: 16px;
+    --ws-splitter-top: var(--phh);
+    --ws-splitter-bottom: 44px;
+    --ws-sysgrip-top-slop: 28px;
+    --ws-sysgrip-bottom-slop: 4px;
+  }
 }
 
 :root.ws-touch-ui {

@@ -118,6 +118,7 @@
 .cp-root .ph.cp-tabs button:is(.cp-pop, .cp-reload) { background: transparent; color: var(--cp-dim); padding: 0 8px; }
 .cp-root .ph.cp-tabs button:is(.cp-pop, .cp-reload):hover { background: var(--cp-btn); color: var(--cp-fg); }
 .cp-root .ph.cp-tabs button.cp-reload.warn { color: var(--cp-warn); background: var(--cp-warn-bg); }
+:root.ws-popout-off :is(#svcpop, .cp-pop) { display: none; }
 .cp-notice {
   padding: 4px 12px;
   font-size: 12px;
@@ -1049,7 +1050,6 @@
     font-size: 14px;
   }
   & .cp-policy .comp-card .svc-pick button { min-width: var(--ctl-lg-h, 44px); }
-  & #svcpop, & .cp-pop { display: none; }
   & .cp-pane .svc-rt, & .cp-models .svc-rt, & .cp-models .svc-rt.editing-card, & .cp-pane .svc-ft,
   & .cp-perf .perf-form, & .cp-perf details {
     --ctl-h: var(--ctl-lg-h, 44px);

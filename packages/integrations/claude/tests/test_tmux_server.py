@@ -197,8 +197,10 @@ def test_ensure_tmux_server_creates_initial_session_only_when_absent_and_request
     assert create_cmd[:8] == ["/opt/homebrew/bin/tmux", "-L", "new-sock", "-f", str(conf), "new-session", "-d", "-s"]
     assert create_cmd[8] == "code"
     assert "-e" in create_cmd and any(part.startswith("MP_PYTHON=") for part in create_cmd)
-    assert "-n" in create_cmd and "menu" in create_cmd
-    assert create_cmd[-1].endswith("--launcher")
+    menu_idx = create_cmd.index("-n")
+    assert create_cmd[menu_idx + 1] == "menu"
+    assert create_cmd[menu_idx + 2].endswith("--launcher")
+    assert "run-shell" in create_cmd and "=code:0" in create_cmd and "@launcher 1" in create_cmd[-1]
 
 
 def test_main_dry_run_and_ensure_only(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -369,7 +371,9 @@ def test_main_config_path_is_the_packaged_default_for_dry_run_and_ensure(
 
     assert main(["--socket", "dflt-sock", "--ensure-only", "--create-session", "code"], runner=runner) == 0
     assert calls[-1][:9] == [DEFAULT_TMUX_BIN, "-L", "dflt-sock", "-f", str(conf), "new-session", "-d", "-s", "code"]
-    assert "-n" in calls[-1] and "menu" in calls[-1] and calls[-1][-1].endswith("--launcher")
+    menu_idx = calls[-1].index("-n")
+    assert calls[-1][menu_idx + 1] == "menu" and calls[-1][menu_idx + 2].endswith("--launcher")
+    assert "run-shell" in calls[-1] and "=code:0" in calls[-1] and "remain-on-exit on" in calls[-1][-1]
 
     # An explicit --config still wins over the default.
     other = tmp_path / "other.conf"

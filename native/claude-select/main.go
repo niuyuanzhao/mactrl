@@ -110,6 +110,8 @@ func Dispatch(argv []string, env map[string]string, runner RunnerFunc) int {
 		return enterSession(ctx, argAt(rest, 0), argAt(rest, 1), argAt(rest, 2))
 	case "--enter-direct":
 		return enterDirect(ctx, argAt(rest, 0), argAt(rest, 1), argAt(rest, 2))
+	case "--finish-window-exit":
+		return finishWindowExit(ctx, 0)
 	case "--switch", "--menu", "--launcher":
 		mode := "loop"
 		if cmd == "--switch" {
@@ -149,10 +151,14 @@ func Dispatch(argv []string, env map[string]string, runner RunnerFunc) int {
 			}
 		}
 		if cmd == "--launcher" {
-			if wid, ok := ctx.Tmux.Out("display-message", "-p", "#{window_id}"); ok {
-				wid = strings.TrimSpace(wid)
-				if validWindowID(wid) {
-					ctx.Tmux.OK("set-option", "-w", "-t", wid, "@launcher", "1")
+			pane := ctx.Env["TMUX_PANE"]
+			if validPaneID(pane) {
+				if info, ok := ctx.Tmux.Out("display-message", "-p", "-t", pane, "#{session_name}\t#{window_index}\t#{window_id}\t#{@launcher}"); ok {
+					parts := padSplit(strings.TrimRight(info, "\n"), "\t", 4)
+					sess, idx, wid, tagged := parts[0], parts[1], parts[2], parts[3]
+					if sess == ctx.Session && validWindowID(wid) && (idx == "0" || tagged == "1") {
+						anchorHomeWindow(ctx, wid)
+					}
 				}
 			}
 		} else if cmd == "--menu" {

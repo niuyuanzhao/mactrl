@@ -25,8 +25,8 @@ from mpcore.reconcile import PlanAction
 from mphost.settings import TmuxAnchorSettings, expand
 
 RunnerFn = Callable[[Sequence[str]], ProcessResult]
-_WINDOW_FORMAT = "#{window_index}\t#{window_name}\t#{@sid}\t#{@proj}\t#{@tool}"
-_LAUNCHER_PARK_INDEX = "999"
+_WINDOW_FORMAT = "#{window_index}\t#{window_name}\t#{@sid}\t#{@proj}\t#{@tool}\t#{@launcher}"
+_WINDOW_LOCATION_FORMAT = "#{window_index}\t#{window_id}"
 _JOB_START_TRIES = 10
 _SERVER_DOWN_TICKS = 40
 _NUDGE_TICKS = 120
@@ -85,12 +85,16 @@ class _Tmux:
 
 
 def note_windows(tmux_output: str) -> list[NotedWindow]:
-    """Parse `list-windows -F` output in the migration's tab-separated format."""
+    """Parse the window listing, omitting marked or legacy unmarked launchers."""
     noted: list[NotedWindow] = []
     for line in tmux_output.splitlines():
         parts = line.split("\t")
-        if len(parts) == 5 and parts[0].isdigit():
-            noted.append(NotedWindow(*parts))
+        if len(parts) not in (5, 6) or not parts[0].isascii() or not parts[0].isdecimal():
+            continue
+        index, name, sid, proj, tool = parts[:5]
+        if parts[5:] == ["1"] or (index == "0" and not any((sid, proj, tool))):
+            continue
+        noted.append(NotedWindow(index, name, sid, proj, tool))
     return noted
 
 
@@ -186,16 +190,46 @@ class TmuxMigration:
         else:
             self._load_job()
 
-    def _reopen(self, noted: list[NotedWindow]) -> None:
-        session = f"={self._settings.session}"
-        launcher_id = None
+    def _ensure_launcher(self, session: str) -> bool:
+        command = [shlex.join(self._settings.launcher_command)] if self._settings.launcher_command else []
+        home = f"{session}:0"
         if self._tmux.run("has-session", "-t", session).returncode != 0:
-            command = [shlex.join(self._settings.launcher_command)] if self._settings.launcher_command else []
-            launcher_id = self._tmux.out("new-session", "-d", "-P", "-F", "#{window_id}", "-s",
-                                         self._settings.session, "-n", "menu", *command)
-            if launcher_id:
-                self._tmux.run("set-option", "-w", "-t", launcher_id, "@launcher", "1")
-                self._tmux.run("move-window", "-s", launcher_id, "-t", f"{session}:{_LAUNCHER_PARK_INDEX}")
+            created = self._tmux.out("new-session", "-d", "-P", "-F", _WINDOW_LOCATION_FORMAT, "-s",
+                                     self._settings.session, "-n", "menu", *command)
+        else:
+            listing = self._tmux.out(
+                "list-windows", "-t", session, "-F",
+                f"{_WINDOW_LOCATION_FORMAT}\t#{{@launcher}}\t#{{@sid}}\t#{{@proj}}\t#{{@tool}}",
+            )
+            if listing is None:
+                return False
+            windows = [(line.split("\t") + ["", "", "", "", "", ""])[:6] for line in listing.splitlines()]
+            zero_row = next((row for row in windows if row[0] == "0"), None)
+            if zero_row is not None:
+                _, zero_wid, zero_marker, zero_sid, zero_proj, zero_tool = zero_row
+                if zero_marker != "1" and (zero_sid or zero_proj or zero_tool):
+                    self._say("window 0 is occupied by a non-launcher window")
+                    return False
+                created = f"0\t{zero_wid}"
+            else:
+                launcher = next((f"{idx}\t{wid}" for idx, wid, marker, _, _, _ in windows if marker == "1"), None)
+                if launcher is None:
+                    launcher = self._tmux.out("new-window", "-d", "-P", "-F", _WINDOW_LOCATION_FORMAT,
+                                              "-t", home, "-n", "menu", *command)
+                created = launcher
+        index, _, wid = (created or "").partition("\t")
+        if not wid or self._tmux.out("set-option", "-w", "-t", wid, "@launcher", "1") is None:
+            return False
+        self._tmux.out("set-option", "-w", "-t", wid, "remain-on-exit", "on")
+        # Older configurations create the initial window at 1. Anchor it before allowing numbering from 0.
+        if index != "0" and self._tmux.out("move-window", "-d", "-s", wid, "-t", home) is None:
+            return False
+        return self._tmux.out("set-option", "-t", f"{session}:", "base-index", "0") is not None
+
+    def _reopen(self, noted: list[NotedWindow]) -> bool:
+        session = f"={self._settings.session}"
+        if not self._ensure_launcher(session):
+            return False
         for window in noted:
             if not window.sid or not os.path.isdir(window.proj) or not self._settings.resume_command:
                 continue
@@ -205,23 +239,22 @@ class TmuxMigration:
                 self._say(f"window for {window.name} already open")
                 continue
             command = shlex.join(resume_argv(self._settings.resume_command, window))
-            common = ["-d", "-P", "-F", "#{window_index}", "-n", window.name, "-c", window.proj]
-            at = self._tmux.out("new-window", *common[:4], "-t", f"{session}:{window.index}", *common[4:], command)
+            common = ["-d", "-P", "-F", _WINDOW_LOCATION_FORMAT, "-n", window.name, "-c", window.proj]
+            destination = f"{session}:"
+            at = None
+            if int(window.index) > 0:
+                at = self._tmux.out("new-window", "-t", f"{destination}{window.index}", *common, command)
             if at is None:
-                at = self._tmux.out("new-window", *common[:4], "-t", session, *common[4:], command)
-            if at is None:
+                at = self._tmux.out("new-window", "-t", destination, *common, command)
+            index, _, wid = (at or "").partition("\t")
+            if not wid:
                 self._say(f"could not reopen window {window.name}")
                 continue
-            self._tmux.run("set-option", "-w", "-t", f"{session}:{at}", "@proj", window.proj)
-            self._tmux.run("set-option", "-w", "-t", f"{session}:{at}", "@sid", window.sid)
+            self._tmux.run("set-option", "-w", "-t", wid, "@proj", window.proj)
+            self._tmux.run("set-option", "-w", "-t", wid, "@sid", window.sid)
             self.report.reopened.append(window.name)
-            self._say(f"reopened window {at}: {window.name}")
-        if launcher_id:
-            rows = (self._tmux.out("list-windows", "-t", session, "-F", "#{window_id}\t#{@launcher}") or "").splitlines()
-            if any(row.split("\t")[-1] != "1" for row in rows):
-                self._tmux.run("kill-window", "-t", launcher_id)
-            else:
-                self._tmux.run("move-window", "-s", launcher_id, "-t", f"{session}:1")
+            self._say(f"reopened window {index}: {window.name}")
+        return True
 
     def _run_hooks(self) -> None:
         for argv in self._settings.after_migration:
@@ -273,7 +306,8 @@ class TmuxMigration:
         report.new_server = server
         report.anchor_pid = self._adapter.running_pid(self._job.label)
         self._say(f"new server {server} under anchor job pid {report.anchor_pid}")
-        self._reopen(noted)
+        if not self._reopen(noted):
+            return self._fail("failed to anchor permanent home window 0")
         self._run_hooks()
         self._retire_definitions()
         report.ok = True

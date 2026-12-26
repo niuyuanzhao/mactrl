@@ -36,11 +36,11 @@ const STRINGS = Object.freeze({
   end: 'End',
   redraw: '^L',
   redrawTitle: '让应用重绘整个屏幕（Ctrl+L）',
-  readMode: '👁',
+  readMode: '阅读',
   readModeTitle: '阅读模式：收起键盘，腾出屏幕空间（关闭后恢复输入）',
-  pasteText: '📋',
-  pasteTextTitle: '粘贴剪贴板内容（文本输入终端，图片发送给 Claude）',
-  pasteImage: '📎',
+  pasteText: '粘贴',
+  pasteTextTitle: '粘贴剪贴板内容（图片发送给 Claude，文本输入终端）',
+  pasteImage: '图片',
   pasteImageTitle: '向 Claude 发送图片（相册/拍照）',
   toolbarLabel: '辅助按键条',
 });
@@ -569,11 +569,26 @@ export function mountKeyBar({
     wireKey(btn, name, true);
     root.appendChild(btn);
   }
-  for (const key of KEY_ORDER) {
+  const appendKey = (key) => {
     const title = key === 'enter' ? STRINGS.enterTitle : key === 'redraw' ? STRINGS.redrawTitle : undefined;
     const btn = makeButton(doc, STRINGS[key], { 'data-k': key, title });
     wireKey(btn, key, false);
     root.appendChild(btn);
+  };
+  appendKey('esc');
+  if (typeof onPasteClipboard === 'function') {
+    const btn = makeButton(doc, STRINGS.pasteText, {
+      'data-action': 'paste-text',
+      title: STRINGS.pasteTextTitle,
+      'aria-label': STRINGS.pasteTextTitle,
+    });
+    on(btn, 'mousedown', (e) => e.preventDefault?.());
+    on(btn, 'click', () => onPasteClipboard());
+    root.appendChild(btn);
+  }
+  for (const key of KEY_ORDER) {
+    if (key === 'esc') continue;
+    appendKey(key);
   }
 
   let readModeBtn = null;
@@ -586,12 +601,6 @@ export function mountKeyBar({
     });
     on(readModeBtn, 'click', () => onToggleReadMode());
     root.appendChild(readModeBtn);
-  }
-  if (typeof onPasteClipboard === 'function') {
-    const btn = makeButton(doc, STRINGS.pasteText, { 'data-action': 'paste-text', title: STRINGS.pasteTextTitle });
-    on(btn, 'mousedown', (e) => e.preventDefault?.());
-    on(btn, 'click', () => onPasteClipboard());
-    root.appendChild(btn);
   }
   if (typeof onPasteImageFile === 'function') {
     // A native <label for=input> opens the picker without script-initiated clicks (iOS ignores those).

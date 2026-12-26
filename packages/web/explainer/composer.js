@@ -4,6 +4,7 @@
 import { T } from './strings.js';
 import { contextRefLabels, formatTokens, isTerminalJobStatus } from './wire.js';
 import { explainerIcons } from './dom.js';
+import { isElementVisible, readSystemClipboard } from '../shared/clipboard.js';
 
 const TEXT_FILE_RE = /\.(md|markdown|txt|text|tex|bib|rst|org|py|ipynb|js|mjs|ts|tsx|jsx|json|jsonl|ya?ml|toml|ini|cfg|conf|csv|tsv|log|sh|zsh|bash|fish|c|cc|cpp|cxx|h|hpp|rs|go|java|kt|swift|rb|lua|r|jl|m|mm|scala|hs|ml|el|vim|html?|css|scss|xml|svg|sql|diff|patch)$/i;
 const MAX_TEXT_FILE_BYTES = 400 * 1024;
@@ -22,14 +23,37 @@ function readFile(win, file, mode) {
   });
 }
 
-/** Create the persistent composer region; accepts `{ input, controls, prepareDraft, onAccepted }` for Chat or Compute. */
+function insertTextAtSelection(textarea, text) {
+  if (!textarea) return String(text || '');
+  const cur = String(textarea.value ?? '');
+  const start = typeof textarea.selectionStart === 'number' ? textarea.selectionStart : cur.length;
+  const end = typeof textarea.selectionEnd === 'number' ? textarea.selectionEnd : start;
+  if (typeof textarea.setRangeText === 'function') {
+    textarea.setRangeText(text, start, end, 'end');
+  } else {
+    textarea.value = cur.slice(0, start) + text + cur.slice(end);
+    const pos = start + text.length;
+    if (typeof textarea.setSelectionRange === 'function') {
+      try { textarea.setSelectionRange(pos, pos); } catch { /* Fake DOM may not support selection ranges. */ }
+    }
+    try {
+      textarea.selectionStart = pos;
+      textarea.selectionEnd = pos;
+    } catch { /* Read-only selection properties on some inputs. */ }
+  }
+  return String(textarea.value ?? '');
+}
+
+/** Create the persistent composer region; accepts `{ input, controls, prepareDraft, onAccepted, onInsertText }` for Chat or Compute. */
 export function createComposer({
   controller, kit, picker, window: win = globalThis.window ?? null,
-  input = null, controls = null, prepareDraft = null, onAccepted = null,
+  input = null, controls = null, prepareDraft = null, onAccepted = null, onInsertText = null,
 }) {
   let routeMenuOpen = false;
+  let pasting = false;
   const c = {
-    routeAction: 'route-menu', attachAction: 'attach', attachIcon: null, pickerAction: 'context-picker',
+    routeAction: 'route-menu', attachAction: 'attach', attachIcon: explainerIcons.paperclip,
+    pasteAction: 'paste', pickerAction: 'context-picker',
     showPeer: true, showMeter: true, showCompact: true, extraBeforeGrow: [],
     sendAction: 'explainer-start', sendLabel: '↑', ...controls,
   };
@@ -70,9 +94,15 @@ export function createComposer({
   const fileInput = kit.el('input');
   fileInput.type = 'file'; fileInput.multiple = true; fileInput.hidden = true;
   fileInput.addEventListener('change', () => { ingestFiles(fileInput.files); fileInput.value = ''; });
-  const attachBtn = kit.button(c.attachIcon ? '' : '📎', 'ctl-sm', T.attachTitle, () => fileInput.click());
+  const attachBtn = kit.button('', 'ctl-sm ex-attach-btn', T.attachTitle, () => fileInput.click());
   attachBtn.setAttribute('data-action', c.attachAction);
-  if (c.attachIcon) attachBtn.appendChild(kit.icon(c.attachIcon));
+  attachBtn.setAttribute('aria-label', T.attachTitle);
+  attachBtn.appendChild(kit.icon(c.attachIcon || explainerIcons.paperclip));
+  const pasteBtn = kit.button('', 'ctl-sm ex-paste-btn', T.pasteBtnTitle, () => void pasteFromClipboard());
+  pasteBtn.setAttribute('data-action', c.pasteAction);
+  pasteBtn.setAttribute('aria-label', T.pasteBtnTitle);
+  pasteBtn.append(kit.icon(explainerIcons.clipboard), kit.el('span', '', T.pasteBtn));
+  pasteBtn.addEventListener('mousedown', (e) => { if (kit.doc.activeElement === textarea) e.preventDefault?.(); });
   const pickerBtn = kit.button(T.addContext, 'ctl-sm ex-ctx-btn', T.addContextTitle, () => {
     if (picker.toggle()) routeMenuOpen = false;
     render(controller.state);
@@ -83,7 +113,7 @@ export function createComposer({
   compactBtn?.setAttribute('data-action', 'compact');
   const sendBtn = kit.button(c.sendLabel, 'ctl-sm ex-send-btn', T.sendTitle, () => void submit());
   sendBtn.setAttribute('data-action', c.sendAction); sendBtn.setAttribute('aria-label', T.send);
-  bar.append(...[routePill, peerToggle, attachBtn, pickerBtn, fileInput, ctxMeter, compactBtn, ...c.extraBeforeGrow, kit.el('span', 'grow'), sendBtn].filter(Boolean));
+  bar.append(...[routePill, peerToggle, attachBtn, pasteBtn, pickerBtn, fileInput, ctxMeter, compactBtn, ...c.extraBeforeGrow, kit.el('span', 'grow'), sendBtn].filter(Boolean));
   comp.append(quoteSlot, attSlot, jobSlot, recSlot, inputWrap, bar);
   wrap.append(routeSlot, pickerSlot, comp);
 
@@ -341,11 +371,49 @@ export function createComposer({
     }
   }
 
+  function insertText(text) {
+    if (typeof text !== 'string' || !text) return false;
+    const nextValue = insertTextAtSelection(textarea, text);
+    if (typeof onInsertText === 'function') onInsertText(nextValue, text);
+    else controller.setDraft(nextValue, { silent: true });
+    return true;
+  }
+
+  async function pasteFromClipboard(clipboard = win?.navigator?.clipboard ?? globalThis.navigator?.clipboard) {
+    if (pasting) return false;
+    pasting = true;
+    pasteBtn.disabled = true;
+    const stillActive = () => wrap.isConnected !== false && isElementVisible(wrap);
+    try {
+      const res = await readSystemClipboard(clipboard);
+      if (!stillActive()) return false;
+      if (res.files.length) {
+        await ingestFiles(res.files);
+        return true;
+      }
+      if (res.ok && res.text) {
+        return insertText(res.text);
+      }
+      if (res.status === 'unavailable') controller.setNotice(T.pasteUnavailable, 'alert');
+      else if (res.status === 'denied') controller.setNotice(T.pasteDenied, 'alert');
+      else if (res.status === 'uri-only') controller.setNotice(T.pasteUriOnly, 'alert');
+      else if (res.status === 'unsupported') controller.setNotice(T.pasteUnsupported, 'alert');
+      else controller.setNotice(T.pasteEmpty, 'alert');
+      return false;
+    } finally {
+      pasting = false;
+      pasteBtn.disabled = false;
+    }
+  }
+
   function closeMenus() {
     routeMenuOpen = false;
     picker.setOpen(false);
     render(controller.state);
   }
 
-  return { element: wrap, bar, textarea, sendBtn, routePill, peerToggle, routeSlot, render, submit, sendBlocked, ingestFiles, closeMenus };
+  return {
+    element: wrap, bar, textarea, sendBtn, pasteBtn, routePill, peerToggle, routeSlot,
+    render, submit, sendBlocked, ingestFiles, insertText, pasteFromClipboard, closeMenus,
+  };
 }

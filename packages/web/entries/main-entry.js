@@ -1,5 +1,7 @@
 import { createApiClient } from '../shared/api.js';
+import { createPasteArbiter } from '../shared/clipboard.js';
 import { WaiterRegistry, observeSnapshot } from '../shared/events.js';
+import { bindPointerDragSession } from '../shared/pointer-ui.js';
 import { DETACHED_PANELS_CHANNEL, confirmUnload } from '../shared/window-lease.js';
 import { attachVisualViewport } from '../terminal/fit-guard.js';
 import { bindAnchoredPanel, createStripMenuController, reconcileKeyed } from '../shared/ui.js';
@@ -38,9 +40,11 @@ import {
   computePopGridPlan,
   normalizeKeybarMode,
   normalizeLayoutMode,
+  normalizePopoutMode,
   normalizeUiPrefs,
   resolveMobileTabOrder,
   resolveNarrowMode,
+  resolvePopoutVisible,
 } from '../shared/layout-prefs.js';
 import { createLayoutStudio } from '../views/layout-studio.js';
 
@@ -216,23 +220,36 @@ export async function createWorkspaceShell({
     : (['term', 'files', 'preview', 'explain'].includes(requestedPane) ? requestedPane : 'term');
   const LAYOUT_MODE_KEY = 'ws:layout-mode';
   const KEYBAR_MODE_KEY = 'ws:keybar-mode';
+  const POPOUT_MODE_KEY = 'ws:popout-mode';
   const narrow = win?.matchMedia?.(NARROW_MEDIA_QUERY);
   const coarse = win?.matchMedia?.('(pointer: coarse)');
+  const standalone = win?.matchMedia?.('(display-mode: standalone)');
+  const phone = win?.matchMedia?.('(max-width: 600px)');
   let layoutMode = normalizeLayoutMode(readLayoutPreference(LAYOUT_MODE_KEY));
   let keybarMode = normalizeKeybarMode(readLayoutPreference(KEYBAR_MODE_KEY));
+  let popoutMode = normalizePopoutMode(readLayoutPreference(POPOUT_MODE_KEY));
   let lastEffectiveNarrow = null;
   function isNarrowLayout() {
     if (isDetachedSurface) return Boolean(narrow?.matches);
     return resolveNarrowMode(layoutMode, narrow?.matches);
   }
+  function isPopoutVisible(mode = popoutMode) {
+    // Installed PWAs and iOS home-screen Web Apps may lack normal window controls.
+    const standalonePwa = standalone?.matches === true || win?.navigator?.standalone === true;
+    // A phone-width viewport is narrower than single-pane tablets (e.g. 960×1440).
+    const phoneNarrow = phone?.matches === true;
+    return resolvePopoutVisible(mode, { standalonePwa, phoneNarrow });
+  }
   function syncDeviceDisplayClasses(isNarrow = isNarrowLayout()) {
     const isTouchUi = isNarrow || Boolean(coarse?.matches);
+    const showPopout = isPopoutVisible();
     for (const el of [doc?.documentElement, doc?.body]) {
       setClass(el, 'ws-narrow', isNarrow);
       setClass(el, 'ws-wide', !isNarrow);
       setClass(el, 'ws-touch-ui', isTouchUi);
       setClass(el, 'ws-keybar-on', !isDetachedSurface && keybarMode === 'show');
       setClass(el, 'ws-keybar-off', !isDetachedSurface && keybarMode === 'hide');
+      setClass(el, 'ws-popout-off', !showPopout);
     }
   }
   syncDeviceDisplayClasses();
@@ -289,7 +306,15 @@ export async function createWorkspaceShell({
     sysShellDock = savedUiPrefs.layout.sys_shell_dock;
   }
 
+  const splitterDrags = [];
+  let sysGripDrag = null;
+  function cancelSplitterDrags() {
+    for (const drag of splitterDrags) drag?.cancel?.();
+    filesPreviewView?.cancelSplitDrag?.();
+  }
+
   function setSysShellDock(nextDock, { refit = true } = {}) {
+    sysGripDrag?.cancel?.();
     const dock = SYS_SHELL_DOCKS.includes(nextDock) ? nextDock : 'bottom';
     sysShellDock = dock;
     const termPane = query('terminal-pane');
@@ -578,6 +603,7 @@ export async function createWorkspaceShell({
   }
 
   function syncPaneLayout() {
+    cancelSplitterDrags();
     const layout = projectLayout();
     syncDeviceDisplayClasses(layout.isNarrow);
     const narrowFlipped = lastEffectiveNarrow !== null && lastEffectiveNarrow !== layout.isNarrow;
@@ -625,6 +651,7 @@ export async function createWorkspaceShell({
     const prevNarrow = isNarrowLayout();
     let layoutChanged = false;
     let keybarChanged = false;
+    let popoutChanged = false;
     if (patch && Object.hasOwn(patch, 'layoutMode')) {
       const next = normalizeLayoutMode(patch.layoutMode);
       if (next !== layoutMode) {
@@ -641,7 +668,18 @@ export async function createWorkspaceShell({
         keybarChanged = true;
       }
     }
-    if (!layoutChanged && !keybarChanged) return;
+    if (patch && Object.hasOwn(patch, 'popoutMode')) {
+      const next = normalizePopoutMode(patch.popoutMode);
+      if (next !== popoutMode) {
+        popoutMode = next;
+        saveLayoutPreference(POPOUT_MODE_KEY, next);
+        popoutChanged = true;
+      }
+    }
+    if (!layoutChanged && !keybarChanged) {
+      if (popoutChanged) syncDeviceDisplayClasses();
+      return;
+    }
     const nextNarrow = isNarrowLayout();
     syncPaneLayout();
     // Deliberate single -> multi switch reveals the main terminal; explicitly reclaim an
@@ -706,7 +744,7 @@ export async function createWorkspaceShell({
   }
 
   function wireSplitter(handle, { target, pane, geometry, onCommit }) {
-    if (!handle || !target || !pane) return;
+    if (!handle || !target || !pane) return null;
     function apply(size, { prop, key, min, max }, commit = false) {
       const limit = Math.max(min, max);
       const px = Math.round(Math.min(limit, Math.max(min, size)));
@@ -722,33 +760,56 @@ export async function createWorkspaceShell({
     const saved = Number(init.key ? readLayoutPreference(init.key) : NaN);
     if (saved >= init.min) target.style.setProperty(init.prop, `${saved}px`);
     const size = (axis) => pane.getBoundingClientRect()[axis === 'X' ? 'width' : 'height'];
-    let drag;
-    listen(handle, 'pointerdown', (event) => {
-      if (event.button !== 0 || drag) return;
-      event.preventDefault();
-      handle.setPointerCapture(event.pointerId);
-      const basis = geometry();
-      drag = { ...basis, id: event.pointerId, start: event[`client${basis.axis}`], size: size(basis.axis),
-        initial: target.style.getPropertyValue(basis.prop), aria: handle.getAttribute('aria-valuenow') };
-      setClass(handle, 'is-dragging', true);
-    });
-    listen(handle, 'pointermove', (event) => {
-      if (event.pointerId === drag?.id) apply(drag.size + drag.direction * (event[`client${drag.axis}`] - drag.start), drag);
-    });
-    for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) listen(handle, type, (event) => {
-      if (event.pointerId !== drag?.id) return;
-      if (type === 'pointerup' && event[`client${drag.axis}`] !== drag.start) {
-        apply(drag.size + drag.direction * (event[`client${drag.axis}`] - drag.start), drag, true);
-      } else {
-        if (drag.initial) target.style.setProperty(drag.prop, drag.initial);
-        else target.style.removeProperty(drag.prop);
-        if (drag.aria === null) handle.removeAttribute('aria-valuenow');
-        else handle.setAttribute('aria-valuenow', drag.aria);
+    const restoreAttrs = (state) => {
+      if (state.initial) target.style.setProperty(state.prop, state.initial);
+      else target.style.removeProperty(state.prop);
+      for (const [attr, prev] of [
+        ['aria-valuemin', state.ariaMin],
+        ['aria-valuenow', state.ariaNow],
+        ['aria-valuemax', state.ariaMax],
+      ]) {
+        if (prev === null) handle.removeAttribute(attr);
+        else handle.setAttribute(attr, prev);
       }
-      drag = null;
-      setClass(handle, 'is-dragging', false);
+    };
+    const drag = bindPointerDragSession(handle, {
+      window: win,
+      onStart: (event) => {
+        const basis = geometry();
+        const start = event[`client${basis.axis}`];
+        if (!Number.isFinite(start)) return false;
+        return {
+          ...basis,
+          start,
+          moved: false,
+          size: size(basis.axis),
+          initial: target.style.getPropertyValue(basis.prop),
+          ariaMin: handle.getAttribute('aria-valuemin'),
+          ariaNow: handle.getAttribute('aria-valuenow'),
+          ariaMax: handle.getAttribute('aria-valuemax'),
+        };
+      },
+      onMove: (event, state) => {
+        const cur = event[`client${state.axis}`];
+        if (!Number.isFinite(cur)) return;
+        if (cur !== state.start) state.moved = true;
+        apply(state.size + state.direction * (cur - state.start), state);
+      },
+      onCommit: (event, state) => {
+        const end = event?.[`client${state.axis}`];
+        const moved = state.moved || (Number.isFinite(end) && end !== state.start);
+        if (moved && Number.isFinite(end)) {
+          apply(state.size + state.direction * (end - state.start), state, true);
+        } else {
+          restoreAttrs(state);
+        }
+      },
+      onCancel: restoreAttrs,
     });
+    splitterDrags.push(drag);
+    bag.add(() => drag.dispose());
     listen(handle, 'dblclick', () => {
+      if (drag.isActive()) return;
       const { prop, key } = geometry();
       target.style.removeProperty(prop);
       if (key) {
@@ -757,12 +818,14 @@ export async function createWorkspaceShell({
       onCommit?.();
     });
     listen(handle, 'keydown', (event) => {
+      if (drag.isActive()) return;
       const basis = geometry();
       const step = (basis.axis === 'X' ? { ArrowLeft: -1, ArrowRight: 1 } : { ArrowUp: -1, ArrowDown: 1 })[event.key];
       if (!step) return;
       event.preventDefault();
       apply(size(basis.axis) + basis.direction * step * 16, basis, true);
     });
+    return drag;
   }
 
   function ensureLayoutStudio() {
@@ -771,7 +834,11 @@ export async function createWorkspaceShell({
       document: doc,
       window: win,
       getSaved: () => ({ prefs: savedUiPrefs, rev: savedUiPrefsRev, fileLabel: savedUiPrefsFile }),
-      getDevicePrefs: () => ({ layoutMode, keybarMode, autoNarrow: Boolean(narrow?.matches) }),
+      getDevicePrefs: () => ({
+        layoutMode, keybarMode, popoutMode,
+        autoNarrow: Boolean(narrow?.matches),
+        autoPopoutVisible: isPopoutVisible('auto'),
+      }),
       onDevicePrefsChange: (patch) => setDeviceDisplayPrefs(patch),
       getWidths: () => ({
         files: query('files-pane')?.getBoundingClientRect?.().width || 224,
@@ -883,7 +950,7 @@ export async function createWorkspaceShell({
       });
     }
     const drawer = query('sys-shell-drawer');
-    wireSplitter(query('systermgrip'), {
+    sysGripDrag = wireSplitter(query('systermgrip'), {
       target: drawer,
       pane: drawer,
       geometry() {
@@ -980,6 +1047,12 @@ export async function createWorkspaceShell({
       mainTermView?.fit?.({ resetGuard: true });
       if (sysShellOpen) sysTermView?.fit?.({ resetGuard: true });
     });
+    for (const media of [standalone, phone]) {
+      listen(media, 'change', () => {
+        syncDeviceDisplayClasses();
+        layoutStudio?.refreshDevicePrefs?.();
+      });
+    }
     listen(win, 'resize', () => {
       winMenuPanel?.place(); pvMenuPanel?.place();
       syncCrumbLeft(); syncCrumbRight(); syncWinStripLayout();
@@ -1435,7 +1508,15 @@ export async function createWorkspaceShell({
   function activateWinStripRow(entry, stripBtn = null) {
     if (bag.disposed) return;
     if (entry.kind === 'compact') { onTmuxCompactAction(); return; }
-    if (entry.isSyntheticMenu) { onTmuxMenuAction(); return; }
+    if (entry.isMenu) {
+      if (entry.item?.active === true) {
+        windowStrip.closeMenu();
+        mainTermView?.focus?.();
+        return;
+      }
+      onTmuxMenuAction();
+      return;
+    }
     const idx = entry.idx;
     if (!Number.isSafeInteger(idx) || idx < 0) return;
     if (idx !== lastTmuxActiveIdx) changeMainWindow();
@@ -1474,7 +1555,7 @@ export async function createWorkspaceShell({
 
   function patchWinCommonAttrs(btn, entry) {
     btn.setAttribute?.('title', entry.tip);
-    if (entry.isSyntheticMenu) { btn.removeAttribute?.('data-win-index'); btn.setAttribute?.('data-action', 'tmux-menu'); }
+    if (entry.isMenu) { btn.removeAttribute?.('data-win-index'); btn.setAttribute?.('data-action', 'tmux-menu'); }
     else { btn.setAttribute?.('data-win-index', String(entry.idx)); btn.setAttribute?.('data-action', 'tmux-select'); }
     setClass(btn, 'is-active', entry.item.active === true); setClass(btn, 'on', entry.item.active === true);
     setClass(btn, 'is-alert', entry.item.alert === true); setClass(btn, 'bell', entry.item.alert === true);
@@ -1890,6 +1971,50 @@ export async function createWorkspaceShell({
     },
     sys: { send: (payload) => sysTerminal.send(payload), resume: () => sysTerminal.resume?.() },
   };
+  const pasteArbiter = createPasteArbiter({
+    document: doc,
+    getSurfaces: () => {
+      const narrowNow = isNarrowLayout();
+      const layout = projectLayout();
+      return [
+        {
+          name: 'explainer',
+          root: query('explainer-panel'),
+          isVisible: () => layout.exShown,
+        },
+        {
+          name: 'terminal',
+          root: query('terminal-pane'),
+          isVisible: () => !isDetachedSurface && (!narrowNow || mobilePane === 'term'),
+        },
+        {
+          name: 'files',
+          root: query('files-pane'),
+          isVisible: () => (isDetachedSurface ? pref.popFiles : (narrowNow ? mobilePane === 'files' : pref.files && !previewPopped)),
+        },
+        {
+          name: 'preview',
+          root: query('preview-pane'),
+          isVisible: () => (isDetachedSurface ? true : (narrowNow ? mobilePane === 'preview' : pref.preview && !previewPopped)),
+        },
+      ];
+    },
+    isBlocked: () => {
+      const cp = mountedViews.get('control-panel');
+      if (activeOptionalPanel === 'control-panel' || activeOptionalPanel === 'voice' || cp?.code?.isOpen) {
+        return query('control-panel-pane') ?? true;
+      }
+      const modals = doc?.querySelectorAll?.('[role="dialog"][aria-modal="true"], dialog[open], .ex-imgov, .cp-drawer-backdrop') ?? [];
+      for (const el of modals) {
+        if (!el || el.hidden || el.closest?.('[hidden]')) continue;
+        return el;
+      }
+      return false;
+    },
+  });
+  if (!isDetachedSurface) pasteArbiter.noteSurface('terminal');
+  bag.add(() => pasteArbiter.dispose());
+
   const terminalControls = createTerminalControls({
     document: doc,
     window: win,
@@ -1904,6 +2029,7 @@ export async function createWorkspaceShell({
     onDismissSelection: dismissTerminalAsk,
     getStatusRows: () => (tmuxEnabled ? 2 : 0),
     notify: (msg) => showToast(msg),
+    resolvePasteOwner: pasteArbiter.resolveOwner,
     isDetachedSurface,
   });
 
@@ -2486,6 +2612,7 @@ export async function createWorkspaceShell({
   listen(query('term-refit'), 'click', () => { void refitTerminal(); });
 
   function setSysShellOpen(nextOpen, { explicitGesture } = {}) {
+    sysGripDrag?.cancel?.();
     const collapsing = sysShellOpen && !nextOpen;
     sysShellOpen = Boolean(nextOpen);
     terminalControls.setTarget(sysShellOpen ? 'sys' : 'main', { collapsing });
@@ -2620,6 +2747,7 @@ export async function createWorkspaceShell({
           document: doc,
           window: win,
           onRequestVisible: () => togglePane('explain', { force: true }),
+          resolvePasteOwner: pasteArbiter.resolveOwner,
         });
         bindCommandButtons(explainer?.view?.elements?.header, doc, listen, [
           {
@@ -2967,7 +3095,7 @@ export async function createWorkspaceShell({
   }
 
   function popCodeWindow() {
-    if (isNarrowLayout() || win?.matchMedia?.('(pointer: coarse)')?.matches) return false;
+    if (!isPopoutVisible()) return false;
     const control = mountedViews.get('control-panel');
     if (!control?.code || codePopPending) return true;
     codePopPending = openWindow('code', null, async () => {
@@ -3201,7 +3329,8 @@ export async function createWorkspaceShell({
     if (!doc?.body) return;
     if (!isDetachedSurface && !canDeliverToExplainer()) return;
     listen(query('ws-main'), 'pointerdown', (event) => {
-      if (!event.altKey || event.button !== 0 || event.pointerType === 'touch' || event.target?.closest?.('.ws-gutter')) return;
+      if (!event.altKey || event.button !== 0 || event.pointerType === 'touch'
+        || event.target?.closest?.('.ws-gutter, #systermgrip, #tpsplit, [role="separator"]')) return;
       event.preventDefault();
       event.stopPropagation();
       startBox(event.clientX, event.clientY);

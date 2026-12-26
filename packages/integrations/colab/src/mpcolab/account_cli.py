@@ -18,7 +18,8 @@ import sys
 from . import connect as onboarding
 from . import profiles
 from .plan import cli_plan, discover_ssh_identity
-from .slots import AccountError, Registry, default_registry_path, load_registry, save_registry
+from .slots import (SLOT_RE, AccountError, Registry, default_registry_path, load_registry,
+                    save_registry, try_exclusive_lock)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -47,6 +48,9 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("validate")
     connect = sub.add_parser("connect", help="Automatically connect the next numbered Google account slot")
     connect.add_argument("--colab-cli", type=Path, help="Official colab CLI path (default: COLAB_CLI, then PATH)")
+    remove = sub.add_parser("remove", help="Retire a slot without deleting its credentials or state")
+    remove.add_argument("--slot", type=int, required=True, metavar="N", help="Existing slot to retire")
+    remove.add_argument("--default", type=int, metavar="M", help="Set a remaining slot as the default")
     ssh_config = sub.add_parser("configure-ssh",
                                 help="Bind an existing local SSH identity to a slot; never copies key material")
     ssh_config.add_argument("--slot", type=int, required=True)
@@ -145,18 +149,70 @@ def _create_runtime(ns: argparse.Namespace) -> int:
     return 0
 
 
+def _remove_slot(ns: argparse.Namespace) -> int:
+    """Retire a registered slot and report the credential and state paths left in place."""
+    if ns.slot <= 0:
+        raise AccountError("--slot must be a positive integer")
+    with try_exclusive_lock(ns.registry.with_suffix(".lock")) as held:
+        if not held:
+            raise AccountError("another slot registry update is in progress")
+        registry = load_registry(ns.registry)
+        removed = registry.resolve_slot(ns.slot)
+        if len(registry.accounts) <= 1:
+            raise AccountError("cannot remove the last remaining slot")
+        remaining = {a.slot: a for a in registry.accounts if a.slot != removed.slot}
+        default = registry.default_account
+        if ns.default is not None:
+            if ns.default not in remaining:
+                raise AccountError("--default must identify a remaining slot")
+            default = remaining[ns.default].account_id
+        elif removed.account_id == default:
+            if len(remaining) != 1:
+                raise AccountError("removing the default slot requires --default with a remaining slot")
+            default = next(iter(remaining.values())).account_id
+        legacy = registry.legacy_account if registry.legacy_account != removed.account_id else None
+        retired = {*registry.retired_slots, removed.slot}
+        # A legacy registry can have a generated account ID that differs from its slot number.
+        if SLOT_RE.fullmatch(removed.account_id):
+            alias_slot = int(removed.account_id.removeprefix("slot-"))
+            if alias_slot not in remaining:
+                retired.add(alias_slot)
+        save_registry(ns.registry, replace(registry, accounts=tuple(remaining.values()),
+                                           default_account=default, legacy_account=legacy,
+                                           retired_slots=tuple(retired)))
+
+    paths = [removed.home, removed.sessions, removed.keepalive_dir, removed.oauth_config]
+    if removed.adc is not None:
+        paths.extend((removed.adc, profiles.receipt_path(removed)))
+    print(json.dumps({
+        "removed_slot": removed.slot,
+        "removed_account_id": removed.account_id,
+        "default_slot": next((slot for slot, a in remaining.items() if a.account_id == default), None),
+        "remaining_slots": sorted(remaining),
+        "retained_paths": list(dict.fromkeys(str(path) for path in paths if path is not None)),
+        "warnings": [
+            "Credential/profile files and Keychain entries were not deleted.",
+            "Running Colab runtimes and keepalive processes were not stopped; keepalive state and GCP bindings were not changed.",
+        ],
+    }))
+    return 0
+
+
 def _configure_ssh(ns: argparse.Namespace) -> int:
-    registry = load_registry(ns.registry)
-    account = registry.resolve_slot(ns.slot)
-    identity = ns.identity or discover_ssh_identity(Path.home())
-    if identity is None:
-        raise AccountError("no host SSH identity found")
-    identity = identity.absolute()
-    if not identity.is_file() or identity.suffix == ".pub":
-        raise AccountError("SSH identity must be an existing private-key path")
-    updated = replace(account, ssh_identity=identity)
-    accounts = tuple(updated if a.slot == account.slot else a for a in registry.accounts)
-    save_registry(ns.registry, Registry(accounts, registry.default_account, registry.legacy_account))
+    with try_exclusive_lock(ns.registry.with_suffix(".lock")) as held:
+        if not held:
+            raise AccountError("another slot registry update is in progress")
+        registry = load_registry(ns.registry)
+        account = registry.resolve_slot(ns.slot)
+        identity = ns.identity or discover_ssh_identity(Path.home())
+        if identity is None:
+            raise AccountError("no host SSH identity found")
+        identity = identity.absolute()
+        if not identity.is_file() or identity.suffix == ".pub":
+            raise AccountError("SSH identity must be an existing private-key path")
+        updated = replace(account, ssh_identity=identity)
+        accounts = tuple(updated if a.slot == account.slot else a for a in registry.accounts)
+        save_registry(ns.registry, replace(registry, accounts=accounts))
     print(json.dumps({"slot": account.slot, "ssh_identity_bound": True}))
     return 0
 
@@ -206,6 +262,8 @@ def main(argv: list[str] | None = None) -> int:
     if ns.command == "connect":
         onboarding.connect(ns.registry, colab_cli=onboarding.resolve_colab_cli(ns.colab_cli))
         return 0
+    if ns.command == "remove":
+        return _remove_slot(ns)
     if ns.command == "create-runtime":
         return _create_runtime(ns)
     if ns.command == "configure-ssh":

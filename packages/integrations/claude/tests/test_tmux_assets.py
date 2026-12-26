@@ -526,7 +526,8 @@ def test_conf_options_hooks_and_bindings(sandbox: Sandbox) -> None:
         ("w", "window-status-current-style"): "bg=colour24,fg=colour231,bold",
         ("w", "window-status-bell-style"): "bg=colour196,fg=colour231,bold",
         ("w", "window-status-separator"): "",
-        ("g", "base-index"): "1",
+        ("g", "base-index"): "0",
+        ("g", "renumber-windows"): "off",
         ("g", "@mcfg_select"): str(sandbox.select_bin),
     }
     for (scope, name), value in expected.items():
@@ -542,13 +543,14 @@ def test_conf_options_hooks_and_bindings(sandbox: Sandbox) -> None:
     active = server.out("show-options", "-gwv", "window-status-current-format")
     assert "#{p2:window_index}:#{?#{@i0},#{@i0},#{p4:#{=4:window_name}}} " in inactive
     assert "#{p2:window_index}:#{?#{@a0},#{@a0},#{p4:#{=4:window_name}}} " in active
-    assert inactive.startswith("#{?#{==:#{@launcher},1},#[bg=colour23]#[fg=colour231] ⌂ 菜单 #[default],")
 
     row0 = server.out("show-options", "-gv", "status-format[0]")
-    assert row0.startswith("#[range=user|menu,bg=colour208,fg=colour16,bold] ⌂ 菜单 #[norange,default]")
+    assert row0.startswith("#[range=user|menu,#{?#{==:#{@launcher},1},bg=colour23 fg=colour231 bold,bg=colour208 fg=colour16 bold}] ⌂ 菜单 #[norange,default]")
+    assert "#{?#{==:#{@launcher},1},," in row0
     assert row0.endswith("#[range=user|redraw,bg=colour28,fg=colour231,bold] ↻ 重绘 #[norange,default]")
     assert "#{T:window-status-format}" in row0 and "#{T:window-status-current-format}" in row0
     row1 = server.out("show-options", "-gv", "status-format[1]")
+    assert "#{?#{==:#{@launcher},1},," in row1
     assert "#{?#{@i1},#{@i1},#{p4:}}" in row1 and "#{?#{@a1},#{@a1},#{p4:}}" in row1
     assert "#{E:@cs_tab_badge_i}" in row1 and "#{E:@cs_tab_badge_a}" in row1
     badge_i = server.out("show-options", "-gv", "@cs_tab_badge_i")
@@ -631,9 +633,10 @@ def test_conf_options_hooks_and_bindings(sandbox: Sandbox) -> None:
     assert "refresh-client" in key("prefix", "r") and "↻ print" in key("prefix", "r")
     assert "#{==:#{@menu_pane},1}" in key("prefix", "p") and "kill-pane" in key("prefix", "p")
     assert f"{launcher} --popup #{{q:client_name}}" in key("prefix", "p")
-    assert "#{==:#{@menu_pane},1}" in key("prefix", "0") and "kill-pane" in key("prefix", "0")
-    assert f"{launcher} --popup #{{q:client_name}}" in key("prefix", "0")
+    assert "select-window -t =code:0" in key("prefix", "0")
+    assert f"{launcher} --compact" in key("prefix", "C")
     assert f"{launcher} --toggle-shell #{{q:client_name}}" in key("prefix", "s")
+    assert "pane-died[70]" in hooks and "respawn-pane" in hooks["pane-died[70]"]
 
 
 @needs_tmux
@@ -805,6 +808,9 @@ def test_attached_client_status_clicks_prefix_keys_and_battery_job(sandbox: Sand
     _write_exec(assets / "tmux-status-battery.sh", "#!/bin/sh\nprintf '%s' '#[bg=colour28] mp%H7z '\n")
 
     server = sandbox.start(conf, cfgcheck=True)
+    server.tmux("set-option", "-w", "-t", "code:0", "@launcher", "1")
+    server.tmux("set-option", "-w", "-t", "code:0", "remain-on-exit", "on")
+    server.tmux("new-window", "-t", "code:", "-n", "one", "sleep 600")
     server.tmux("new-window", "-d", "-t", "code:", "-n", "two", "sleep 600")
     server.tmux("new-session", "-d", "-s", "shell", "-x", "120", "-y", "30", "sleep 600")
     assert server.tmux("source-file", str(conf)).stdout == ""
@@ -822,26 +828,28 @@ def test_attached_client_status_clicks_prefix_keys_and_battery_job(sandbox: Sand
 
     client.write(b"\x02p")
     launched("--popup", client.name)
+    # Prefix+0 jumps directly to permanent home window 0, then return to work window 1.
     client.write(b"\x020")
-    launched("--popup", client.name, count=2)
+    _wait_for(lambda: server.out("display-message", "-p", "-t", "code:", "#{window_index}") == "0", what="prefix+0 home jump")
+    server.tmux("select-window", "-t", "code:1")
     client.write(b"\x02s")
     launched("--toggle-shell", client.name)
     mark = len(client.output())
     client.write(b"\x02r")
     _wait_for(lambda: "↻ print".encode() in client.output()[mark:], what="the redraw message")
 
-    # Row 0 column 3 is the Menu button; row 1 column 12 is the first tab's bottom half.
+    # Row 0 column 3 is the Menu button; row 1 column 12 is work window 1's bottom half (window 0 is omitted from tabs).
     client.click(3, 29)
-    launched("--popup", client.name, count=3)
+    launched("--popup", client.name, count=2)
     # Rapid 2nd and 3rd clicks within tmux's multi-click window fire SecondClick1Status and
     # TripleClick1Status (DoubleClick1Status stays unbound, so 2 rapid clicks = 2 launches).
     client.click(3, 29)
     client.click(3, 29)
-    launched("--popup", client.name, count=5)
+    launched("--popup", client.name, count=4)
 
     # When a floating menu pane (@menu_pane=1) is active, clicking the Menu button closes it
     # directly via kill-pane without launching any subprocess.
-    assert len([r for r in sandbox.take_records() if "--popup" in r["argv"]]) == 5
+    assert len([r for r in sandbox.take_records() if "--popup" in r["argv"]]) == 4
     menu_pane = server.out(
         "new-pane", "-t", "code:1", "-O", "-C", "-A", "-B", "none",
         "-x", "60", "-y", "16", "-X", "4", "-Y", "2", "-P", "-F", "#{pane_id}", "--", "sleep", "60",

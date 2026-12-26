@@ -668,7 +668,8 @@ def test_edge_popout_p3_collapse_and_pull_back_after_main_reload(edge_workspace)
         mobile.locator('#tabs [data-pane="preview"]').tap()
         _active(mobile, _PDF)
         assert mobile.evaluate("innerWidth === 393 && matchMedia('(pointer: coarse)').matches")
-        assert mobile.locator('#pvpop').is_hidden(), 'mobile preview must not offer a popup'
+        assert mobile.locator('html').evaluate("el => el.classList.contains('ws-popout-off')")
+        assert mobile.locator('#pvpop').is_hidden(), 'phone preview must not offer a popup in auto mode'
         _no_traffic_outside(ws)
 
 

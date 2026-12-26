@@ -15,6 +15,7 @@ import { mountKbBrowser } from '../explainer/kb-browser.js';
 import { formatExplainHandoff, mountComputePane } from '../explainer/compute-pane.js';
 import { COMPUTE_EID } from '../explainer/wire.js';
 import { NARROW_MEDIA_QUERY } from '../shared/layout-prefs.js';
+import { extractDataTransferPayload, isEditableField, isElementVisible } from '../shared/clipboard.js';
 import { resolveStaticAssetUrl } from '../shared/render.js';
 
 const STYLESHEET_HREF = '/static/explainer/explainer.css';
@@ -33,20 +34,6 @@ export function ensureExplainerStyles(doc, win = doc?.defaultView ?? globalThis.
   return link;
 }
 
-function clipboardFiles(data) {
-  if (!data) return [];
-  const out = Array.from(data.files || []);
-  if (!out.length) {
-    for (const item of Array.from(data.items || [])) {
-      if (item.kind === 'file') {
-        const file = item.getAsFile?.();
-        if (file) out.push(file);
-      }
-    }
-  }
-  return out;
-}
-
 export function mountExplainerView({
   container,
   controller,
@@ -56,6 +43,7 @@ export function mountExplainerView({
   document: doc = container?.ownerDocument ?? globalThis.document ?? null,
   window: win = doc?.defaultView ?? globalThis.window ?? null,
   onRequestVisible = null,
+  resolvePasteOwner = null,
   watchFactory, socketFactory, onAuthExpired,
 } = {}) {
   if (!container || !doc || typeof doc.createElement !== 'function') throw new TypeError('Expected a DOM container and document.');
@@ -502,39 +490,56 @@ export function mountExplainerView({
     if (tab === 'compute') void compute?.ingestFiles(event.dataTransfer.files);
     else { switchTab('chat'); void composer.ingestFiles(event.dataTransfer.files); }
   });
-  // Capture phase on the document so a paste aimed at the panel (or at the body right after a
-  // click inside it) is claimed here before any global terminal paste handler.
-  listen(doc, 'pointerdown', (event) => {
-    lastPointerInside = Boolean(event.target && root.contains?.(event.target));
-  }, true);
+  // Capture phase on the document coordinated with the shared paste arbiter so pastes aimed at
+  // Explain/Compute (or body right after interacting with this pane) never collide with terminal.
+  const recordInside = (event) => {
+    if (event?.isPrimary === false) return;
+    lastPointerInside = Boolean(event?.target && root.contains?.(event.target));
+  };
+  listen(doc, 'pointerdown', recordInside, true);
+  listen(doc, 'focusin', recordInside, true);
   listen(doc, 'paste', (event) => {
-    const target = event.target;
-    const inside = Boolean(target && target.nodeType === 1 && root.contains?.(target));
-    const bodyish = !target || target === doc || target === doc.body || target === doc.documentElement;
-    if (!inside && !(bodyish && lastPointerInside)) return;
-    const files = clipboardFiles(event.clipboardData);
-    if (files.length) {
-      event.preventDefault();
+    if (event?.defaultPrevented) return;
+    const target = event?.target ?? null;
+    if (typeof resolvePasteOwner === 'function') {
+      const verdict = resolvePasteOwner(event);
+      if (verdict?.owner !== 'explainer') return;
+    } else {
+      if (!isElementVisible(root)) return;
+      const inside = Boolean(target && target.nodeType === 1 && root.contains?.(target));
+      const bodyish = !target || target === doc || target === doc.body || target === doc.documentElement;
+      if (!inside && !(bodyish && lastPointerInside)) return;
+    }
+    // Keep KB tab strictly on its own native search/editor controls; never auto-switch to Chat.
+    if (tab === 'kb') return;
+    const isField = isEditableField(target);
+    const activeComposerRoot = tab === 'compute' ? compute?.element : composer.element;
+    const inActiveComposer = Boolean(target && target.nodeType === 1 && activeComposerRoot?.contains?.(target));
+    const payload = extractDataTransferPayload(event?.clipboardData);
+    if (payload.files.length) {
+      if (isField && !inActiveComposer) return;
+      event.preventDefault?.();
       event.stopImmediatePropagation?.();
-      if (tab === 'compute') void compute?.ingestFiles(files);
-      else { switchTab('chat'); void composer.ingestFiles(files); }
+      event.stopPropagation?.();
+      if (tab === 'compute') void compute?.ingestFiles(payload.files);
+      else void composer.ingestFiles(payload.files);
       return;
     }
-    const isField = Boolean(target && target.nodeType === 1 && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT|MATH-FIELD)$/.test(target.tagName)));
     if (isField) return;
-    let text = '';
-    try {
-      text = event.clipboardData?.getData?.('text/plain') || '';
-    } catch {
-      return; // Clipboard read refused: leave the paste to the browser's native handling.
+    if (payload.hasUriOnly) {
+      event.preventDefault?.();
+      event.stopImmediatePropagation?.();
+      event.stopPropagation?.();
+      controller.setNotice(T.pasteUriOnly, 'alert');
+      return;
     }
-    if (!text) return;
-    event.preventDefault();
+    if (!payload.text) return;
+    event.preventDefault?.();
     event.stopImmediatePropagation?.();
-    if (tab === 'compute') compute?.appendDraft(text);
+    event.stopPropagation?.();
+    if (tab === 'compute') compute?.appendDraft(payload.text);
     else {
-      switchTab('chat');
-      controller.appendDraft(text);
+      composer.insertText(payload.text);
       composer.textarea.focus?.();
     }
   }, true);
@@ -634,7 +639,7 @@ export function mountExplainerView({
     root,
     elements: {
       header, chatTab, computeTab, kbTab, libraryBtn, cfgBtn, cfgSlot, searchInput: searchIn, stream: stream.flow, inner: stream.inner, jumpBtn,
-      statusDock: dock, stopBtn, warnBar, composer: composer.element, promptInput: composer.textarea, startBtn: composer.sendBtn,
+      statusDock: dock, stopBtn, warnBar, composer: composer.element, promptInput: composer.textarea, startBtn: composer.sendBtn, pasteBtn: composer.pasteBtn,
       computePane, kbPane, toast,
     },
     render,
@@ -657,6 +662,7 @@ export function mountExplainer({
   document: doc = container?.ownerDocument ?? globalThis.document ?? null,
   window: win = doc?.defaultView ?? globalThis.window ?? null,
   onRequestVisible = null,
+  resolvePasteOwner = null,
 } = {}) {
   let view = null, shown = false, activation = null;
   const controller = createExplainerController({
@@ -672,7 +678,7 @@ export function mountExplainer({
   const scroller = createExplainScroller({
     requestFrame: typeof win?.requestAnimationFrame === 'function' ? (fn) => win.requestAnimationFrame(fn) : undefined,
   });
-  view = mountExplainerView({ container, controller, scroller, markdownDom, api, document: doc, window: win, onRequestVisible, watchFactory, socketFactory, onAuthExpired });
+  view = mountExplainerView({ container, controller, scroller, markdownDom, api, document: doc, window: win, onRequestVisible, resolvePasteOwner, watchFactory, socketFactory, onAuthExpired });
   function setVisible(visible, { suspend = false } = {}) {
     if (view.disposed) return;
     if (!visible) {

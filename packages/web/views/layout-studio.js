@@ -9,6 +9,7 @@ import {
   describeLayoutNotes,
   normalizeKeybarMode,
   normalizeLayoutMode,
+  normalizePopoutMode,
   normalizeUiPrefs,
   reorderItem,
 } from '../shared/layout-prefs.js';
@@ -128,7 +129,10 @@ export function createLayoutStudio(options = {}) {
     fileLabel: 'workspace-ui.yaml · 私有配置',
   };
   let draft = cloneUiPrefs(DEFAULT_UI_PREFS);
-  let devicePrefs = { layoutMode: 'auto', keybarMode: 'auto', autoNarrow: false };
+  let devicePrefs = {
+    layoutMode: 'auto', keybarMode: 'auto', popoutMode: 'auto',
+    autoNarrow: false, autoPopoutVisible: true,
+  };
   let statusText = '';
   let statusError = false;
   let dragging = null;
@@ -173,7 +177,9 @@ export function createLayoutStudio(options = {}) {
     return {
       layoutMode: normalizeLayoutMode(raw.layoutMode),
       keybarMode: normalizeKeybarMode(raw.keybarMode),
+      popoutMode: normalizePopoutMode(raw.popoutMode),
       autoNarrow: Boolean(raw.autoNarrow),
+      autoPopoutVisible: Boolean(raw.autoPopoutVisible ?? true),
     };
   }
 
@@ -221,61 +227,55 @@ export function createLayoutStudio(options = {}) {
   deviceSection.appendChild(deviceHead);
   const deviceGrid = makeEl(doc, 'div', 'ls-sys-grid');
 
-  const layoutModeGroup = makeEl(doc, 'div', 'ls-sys-group');
-  layoutModeGroup.appendChild(makeEl(doc, 'span', 'ls-subtitle', '工作台模式'));
-  const layoutModeSeg = makeEl(doc, 'div', 'ls-seg');
-  layoutModeSeg.setAttribute('role', 'group');
-  layoutModeSeg.setAttribute('aria-label', '工作台模式');
-  const layoutModeBtnMap = new Map();
-  for (const [val, label, tip] of [
-    ['auto', '自动', '跟随屏幕宽度与横竖屏自动切换单栏 / 多栏'],
-    ['single', '单栏', '强制单栏标签页模式'],
-    ['multi', '多栏', '强制多栏并排模式'],
-  ]) {
-    const b = makeButton(doc, label, 'ls-seg-btn', {
-      'data-device-layout': val,
-      'aria-pressed': 'false',
-      title: tip,
-    });
-    listen(b, 'click', () => {
-      if (saving) return;
-      devicePrefs = { ...readDevicePrefs(), layoutMode: val };
-      onDevicePrefsChange?.({ layoutMode: val });
-      renderDevicePrefs();
-    });
-    layoutModeBtnMap.set(val, b);
-    layoutModeSeg.appendChild(b);
+  function addDeviceMode(key, id, name, choices, note = null) {
+    const group = makeEl(doc, 'div', 'ls-sys-group');
+    group.appendChild(makeEl(doc, 'span', 'ls-subtitle', name));
+    const seg = makeEl(doc, 'div', 'ls-seg');
+    seg.setAttribute('role', 'group');
+    seg.setAttribute('aria-label', name);
+    if (note) seg.setAttribute('aria-describedby', note.id);
+    const buttons = new Map();
+    for (const [val, label, title] of choices) {
+      const btn = makeButton(doc, label, 'ls-seg-btn', {
+        [`data-device-${id}`]: val,
+        'aria-pressed': 'false',
+        title,
+      });
+      listen(btn, 'click', () => {
+        if (saving) return;
+        const patch = { [key]: val };
+        devicePrefs = { ...readDevicePrefs(), ...patch };
+        onDevicePrefsChange?.(patch);
+        renderDevicePrefs();
+      });
+      buttons.set(val, btn);
+      seg.appendChild(btn);
+    }
+    group.appendChild(seg);
+    if (note) group.appendChild(note);
+    deviceGrid.appendChild(group);
+    return buttons;
   }
-  layoutModeGroup.appendChild(layoutModeSeg);
-  deviceGrid.appendChild(layoutModeGroup);
 
-  const keybarModeGroup = makeEl(doc, 'div', 'ls-sys-group');
-  keybarModeGroup.appendChild(makeEl(doc, 'span', 'ls-subtitle', '终端按键条'));
-  const keybarModeSeg = makeEl(doc, 'div', 'ls-seg');
-  keybarModeSeg.setAttribute('role', 'group');
-  keybarModeSeg.setAttribute('aria-label', '终端按键条');
-  const keybarModeBtnMap = new Map();
-  for (const [val, label, tip] of [
-    ['auto', '自动', '窄屏或触屏时自动显示终端按键条'],
-    ['show', '显示', '始终显示终端按键条'],
-    ['hide', '隐藏', '始终隐藏终端按键条'],
-  ]) {
-    const b = makeButton(doc, label, 'ls-seg-btn', {
-      'data-device-keybar': val,
-      'aria-pressed': 'false',
-      title: tip,
-    });
-    listen(b, 'click', () => {
-      if (saving) return;
-      devicePrefs = { ...readDevicePrefs(), keybarMode: val };
-      onDevicePrefsChange?.({ keybarMode: val });
-      renderDevicePrefs();
-    });
-    keybarModeBtnMap.set(val, b);
-    keybarModeSeg.appendChild(b);
-  }
-  keybarModeGroup.appendChild(keybarModeSeg);
-  deviceGrid.appendChild(keybarModeGroup);
+  const popoutAutoNote = makeEl(doc, 'span', 'ls-muted-tag');
+  popoutAutoNote.id = 'ls-popout-auto-note';
+  const deviceModeButtons = {
+    layoutMode: addDeviceMode('layoutMode', 'layout', '工作台模式', [
+      ['auto', '自动', '跟随屏幕宽度与横竖屏自动切换单栏 / 多栏'],
+      ['single', '单栏', '强制单栏标签页模式'],
+      ['multi', '多栏', '强制多栏并排模式'],
+    ]),
+    keybarMode: addDeviceMode('keybarMode', 'keybar', '终端按键条', [
+      ['auto', '自动', '窄屏或触屏时自动显示终端按键条'],
+      ['show', '显示', '始终显示终端按键条'],
+      ['hide', '隐藏', '始终隐藏终端按键条'],
+    ]),
+    popoutMode: addDeviceMode('popoutMode', 'popout', '面板放出键', [
+      ['auto', '自动'],
+      ['show', '显示', '始终显示面板放出键'],
+      ['hide', '隐藏', '始终隐藏面板放出键'],
+    ], popoutAutoNote),
+  };
 
   deviceSection.appendChild(deviceGrid);
   body.appendChild(deviceSection);
@@ -581,23 +581,20 @@ export function createLayoutStudio(options = {}) {
 
   function renderDevicePrefs() {
     devicePrefs = readDevicePrefs();
-    for (const [val, btn] of layoutModeBtnMap) {
-      const on = devicePrefs.layoutMode === val;
-      btn.classList.toggle('is-active', on);
-      btn.setAttribute('aria-pressed', String(on));
+    for (const [key, buttons] of Object.entries(deviceModeButtons)) {
+      for (const [val, btn] of buttons) {
+        const on = devicePrefs[key] === val;
+        btn.classList.toggle('is-active', on);
+        btn.setAttribute('aria-pressed', String(on));
+      }
     }
-    const autoBtn = layoutModeBtnMap.get('auto');
-    if (autoBtn) {
-      autoBtn.setAttribute(
-        'title',
-        `跟随屏幕宽度与横竖屏自动切换（当前识别：${devicePrefs.autoNarrow ? '单栏' : '多栏'}）`,
-      );
-    }
-    for (const [val, btn] of keybarModeBtnMap) {
-      const on = devicePrefs.keybarMode === val;
-      btn.classList.toggle('is-active', on);
-      btn.setAttribute('aria-pressed', String(on));
-    }
+    deviceModeButtons.layoutMode.get('auto').setAttribute(
+      'title',
+      `跟随屏幕宽度与横竖屏自动切换（当前识别：${devicePrefs.autoNarrow ? '单栏' : '多栏'}）`,
+    );
+    const autoPopoutHint = `自动（当前${devicePrefs.autoPopoutVisible ? '显示' : '隐藏'}）：主屏 WebApp 或手机窄屏隐藏`;
+    popoutAutoNote.textContent = autoPopoutHint;
+    deviceModeButtons.popoutMode.get('auto').setAttribute('title', autoPopoutHint);
   }
 
   function renderSysShellPrefs() {

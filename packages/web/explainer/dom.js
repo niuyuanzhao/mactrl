@@ -14,6 +14,7 @@ export const explainerIcons = Object.freeze({
   gear: Object.freeze(['M8 1.5v1.5M8 13v1.5M1.5 8h1.5M13 8h1.5M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M3.4 12.6l1.1-1.1M11.5 4.5l1.1-1.1',
     'M10.4 8a2.4 2.4 0 1 1-4.8 0a2.4 2.4 0 1 1 4.8 0']),
   paperclip: Object.freeze(['M12.2 6.8l-5 5a2.6 2.6 0 0 1-3.7-3.7l5.6-5.6a1.8 1.8 0 0 1 2.5 2.5L6.1 10.5a.9.9 0 0 1-1.3-1.3l4.6-4.6']),
+  clipboard: Object.freeze(['M6 2.5h4a1 1 0 0 1 1 1v1H5v-1a1 1 0 0 1 1-1z', 'M5 3.5H3.5a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-9a1 1 0 0 0-1-1H11']),
 });
 
 export function createDomKit(doc) {

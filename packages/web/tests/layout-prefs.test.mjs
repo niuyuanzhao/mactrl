@@ -8,6 +8,7 @@ import {
   MAIN_PANES,
   NARROW_MEDIA_QUERY,
   PANE_META,
+  POPOUT_MODES,
   POP_PANES,
   cloneUiPrefs,
   computeBothPlan,
@@ -16,10 +17,12 @@ import {
   describeLayoutNotes,
   normalizeKeybarMode,
   normalizeLayoutMode,
+  normalizePopoutMode,
   normalizeUiPrefs,
   reorderItem,
   resolveMobileTabOrder,
   resolveNarrowMode,
+  resolvePopoutVisible,
 } from '../shared/layout-prefs.js';
 import { createLayoutStudio } from '../views/layout-studio.js';
 import { createFakeDocument, createFakeWindow, findAll, tick } from './helpers/fake-dom.mjs';
@@ -282,6 +285,25 @@ test('device display mode normalization and resolveNarrowMode cover portrait tab
   assert.equal(resolveNarrowMode('invalid', true), true);
 });
 
+test('normalizePopoutMode and resolvePopoutVisible handle invalid preferences, auto detection, and overrides', () => {
+  assert.deepEqual(POPOUT_MODES, ['auto', 'show', 'hide']);
+  assert.equal(Object.isFrozen(POPOUT_MODES), true);
+  for (const mode of POPOUT_MODES) assert.equal(normalizePopoutMode(mode), mode);
+  for (const invalid of [null, undefined, true, ['show'], 'SHOW', '', 'single']) {
+    assert.equal(normalizePopoutMode(invalid), 'auto');
+  }
+  assert.equal(resolvePopoutVisible(), true);
+  assert.equal(resolvePopoutVisible('invalid', { phoneNarrow: true }), false);
+  for (const standalonePwa of [false, true]) {
+    for (const phoneNarrow of [false, true]) {
+      const device = { standalonePwa, phoneNarrow };
+      assert.equal(resolvePopoutVisible('auto', device), !standalonePwa && !phoneNarrow);
+      assert.equal(resolvePopoutVisible('show', device), true);
+      assert.equal(resolvePopoutVisible('hide', device), false);
+    }
+  }
+});
+
 test('createLayoutStudio end-to-end state machine, isolated drag, preview, save, error handling, and dispose', async () => {
   const doc = createFakeDocument();
   const win = createFakeWindow({ document: doc });
@@ -298,7 +320,7 @@ test('createLayoutStudio end-to-end state machine, isolated drag, preview, save,
   const notifications = [];
   const saveCalls = [];
   const deviceChanges = [];
-  let deviceState = { layoutMode: 'auto', keybarMode: 'auto', autoNarrow: true };
+  let deviceState = { layoutMode: 'auto', keybarMode: 'auto', popoutMode: 'auto', autoNarrow: true, autoPopoutVisible: false };
   let nextSaveResult = { ok: true };
 
   const studio = createLayoutStudio({
@@ -350,19 +372,31 @@ test('createLayoutStudio end-to-end state machine, isolated drag, preview, save,
   const draftBeforeDevice = studio.getDraft();
   const multiBtn = modal.querySelector('[data-device-layout="multi"]');
   const showKeybarBtn = modal.querySelector('[data-device-keybar="show"]');
+  const [autoPopoutBtn, showPopoutBtn, hidePopoutBtn] = modal.querySelectorAll('[data-device-popout]');
   assert.ok(multiBtn && showKeybarBtn);
   assert.equal(modal.querySelector('[data-device-layout="auto"]').getAttribute('aria-pressed'), 'true');
+  assert.equal(autoPopoutBtn.parentNode.getAttribute('aria-label'), '面板放出键');
+  assert.deepEqual([autoPopoutBtn, showPopoutBtn, hidePopoutBtn].map((btn) => btn.textContent), ['自动', '显示', '隐藏']);
+  assert.equal(autoPopoutBtn.getAttribute('aria-pressed'), 'true');
+  const popoutNote = doc.getElementById(autoPopoutBtn.parentNode.getAttribute('aria-describedby'));
+  assert.match(popoutNote.textContent, /自动（当前隐藏）/);
+  deviceState.autoPopoutVisible = true;
+  studio.refreshDevicePrefs();
+  assert.match(popoutNote.textContent, /自动（当前显示）/);
   multiBtn.click();
   showKeybarBtn.click();
-  assert.deepEqual(deviceChanges, [{ layoutMode: 'multi' }, { keybarMode: 'show' }]);
+  hidePopoutBtn.click();
+  assert.deepEqual(deviceChanges, [{ layoutMode: 'multi' }, { keybarMode: 'show' }, { popoutMode: 'hide' }]);
   assert.equal(multiBtn.getAttribute('aria-pressed'), 'true');
   assert.equal(showKeybarBtn.getAttribute('aria-pressed'), 'true');
+  assert.equal(hidePopoutBtn.getAttribute('aria-pressed'), 'true');
   assert.deepEqual(studio.getDraft(), draftBeforeDevice, 'per-device overrides must not alter synced ui_prefs draft');
   assert.equal(previewApplies.length, 0);
   // Resetting synced draft does not revert per-device choices
   modal.querySelector('[data-action="reset"]').click();
   assert.equal(multiBtn.getAttribute('aria-pressed'), 'true');
   assert.equal(showKeybarBtn.getAttribute('aria-pressed'), 'true');
+  assert.equal(hidePopoutBtn.getAttribute('aria-pressed'), 'true');
 
   // Nudge 'preview' left twice from the default -> draft updates, live workspace untouched
   const mainStage = modal.querySelector('.ls-stage[data-group="main"]');

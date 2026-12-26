@@ -37,6 +37,7 @@ def test_slot_roundtrip_keeps_legacy_identity_paths_and_explicit_numbers(tmp_pat
     first = serialize(Registry((legacy, explicit, third), "legacy", "legacy"))
     restored = registry_from_dict(json.loads(json.dumps(first)))
     assert serialize(restored) == first
+    assert restored.retired_slots == () and "retired_slots" not in first
     assert restored.slot_ids() == (1, 7, 2)
     assert next_slot(restored) == 3
     assert restored.resolve_slot(1).account_id == "legacy"

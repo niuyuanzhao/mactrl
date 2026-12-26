@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -138,9 +139,8 @@ def connect(registry_path: Path, *, colab_cli: Path, host_home: Path | None = No
                           root / "home/.config/colab-cli/sessions.json", root / "keepalive",
                           colab_cli, root / "authorized_user.json", slot=slot,
                           ssh_identity=discover_ssh_identity(host_home or Path.home()))
-        registry = Registry((*(existing.accounts if existing else ()), account),
-                            existing.default_account if existing else account.account_id,
-                            existing.legacy_account if existing else None)
+        registry = (replace(existing, accounts=(*existing.accounts, account)) if existing
+                    else Registry((account,), default_account=account.account_id))
         registry_from_dict(serialize(registry))
         private_directory(root)
         private_directory(account.home)

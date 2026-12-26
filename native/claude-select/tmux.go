@@ -53,8 +53,8 @@ var (
 const (
 	claimCandidates = 3
 	toolScript      = `REPO=$1 _cs_name=$2 _cs_dir=$3 _cs_cmd=$4 _cs_fmt=$5; shift 5; ` +
-		`cd "$_cs_dir" && { unset COLUMNS LINES; eval "$_cs_cmd"; } || ` +
-		`{ printf "$_cs_fmt" "$_cs_name" "$?"; read -r _cs_junk; }`
+		`(cd "$_cs_dir" && { unset COLUMNS LINES; eval "$_cs_cmd"; }) || ` +
+		`{ printf "$_cs_fmt" "$_cs_name" "$?"; read -r _cs_junk; }; exec "$@"`
 )
 
 // ExecFunc abstracts execv for testing fallback display-popup without replacing the test process.
@@ -553,31 +553,108 @@ func uniqueWindowName(ctx *SelectContext, base string) string {
 	return cand
 }
 
-func closeLauncherIfPresent(ctx *SelectContext) {
-	for _, r := range windowTable(ctx, []string{"#{window_id}", "#{@launcher}"}) {
-		if r[1] == "1" && validWindowID(r[0]) {
-			ctx.Tmux.OK("kill-window", "-t", r[0])
-		}
-	}
+// homeWindowAnchor expands in a tmux run-shell -C targeted at the new home.
+const homeWindowAnchor = "set-option -w -t #{window_id} @launcher 1 ; set-option -w -t #{window_id} remain-on-exit on"
+
+func anchorHomeWindow(ctx *SelectContext, wid string) bool {
+	return validWindowID(wid) && ctx.Tmux.OK("run-shell", "-C", "-t", wid, homeWindowAnchor)
 }
 
-func ensureLauncherBeforeEmpty(ctx *SelectContext, leaving string) {
-	for _, r := range windowTable(ctx, []string{"#{window_index}", "#{window_id}"}) {
-		if r[0] != leaving && r[1] != leaving {
-			return
+// ensureHomeWindow repairs a missing home without replacing a window or changing focus.
+func ensureHomeWindow(ctx *SelectContext) bool {
+	target := "=" + ctx.Session + ":0"
+	var legacy string
+	for _, r := range windowTable(ctx, []string{"#{window_index}", "#{window_id}", "#{@launcher}", "#{@proj}", "#{@sid}", "#{@tool}"}) {
+		idx, wid, launcher := r[0], r[1], r[2]
+		if idx == "0" {
+			return launcher == "1" && validWindowID(wid) && ctx.Tmux.OK("set-option", "-w", "-t", wid, "remain-on-exit", "on")
+		}
+		if legacy == "" && launcher == "1" && r[3] == "" && r[4] == "" && r[5] == "" && validWindowID(wid) {
+			legacy = wid
 		}
 	}
-	args := []string{"new-window", "-t", "=" + ctx.Session + ":", "-n", "menu"}
+	if legacy != "" {
+		return ctx.Tmux.OK("move-window", "-d", "-s", legacy, "-t", target) &&
+			ctx.Tmux.OK("set-option", "-w", "-t", legacy, "remain-on-exit", "on")
+	}
+	args := []string{"new-window", "-d", "-t", target, "-n", "menu"}
 	args = append(args, ctx.spawnEnvArgs()...)
 	args = append(args, "-P", "-F", "#{window_id}", "--")
 	args = append(args, ctx.selfCommand("--launcher")...)
-	created, ok := ctx.Tmux.Out(args...)
-	if !ok {
+	res := ctx.Tmux.runChained(args, []string{"run-shell", "-C", "-t", target, homeWindowAnchor})
+	return !res.TimedOut && res.ReturnCode == 0 && validWindowID(strings.TrimSpace(string(res.Stdout)))
+}
+
+func selectFallbackBeforeLeave(ctx *SelectContext, leavingWID string, paneClosingOnly bool) {
+	if !validWindowID(leavingWID) {
 		return
 	}
-	wid := strings.TrimSpace(created)
-	if validWindowID(wid) {
-		ctx.Tmux.OK("set-option", "-w", "-t", wid, "@launcher", "1")
+	rows := windowTable(ctx, []string{"#{window_index}", "#{window_id}", "#{window_active}", "#{window_last_flag}", "#{@launcher}"})
+	leavingActive := false
+	for _, r := range rows {
+		if r[1] == leavingWID {
+			leavingActive = r[2] == "1"
+			break
+		}
+	}
+	if !leavingActive {
+		return
+	}
+	if paneClosingOnly {
+		panes, ok := ctx.Tmux.Out("list-panes", "-t", leavingWID, "-F", "#{pane_id}\t#{@menu_pane}")
+		if ok && panes != "" {
+			nonMenuCount := 0
+			var menuPanes []string
+			for _, line := range splitLines(panes) {
+				pid, isMenu, _ := strings.Cut(line, "\t")
+				if isMenu == "1" {
+					if validPaneID(pid) {
+						menuPanes = append(menuPanes, pid)
+					}
+				} else if validPaneID(pid) {
+					nonMenuCount++
+				}
+			}
+			// Keep focus in this window if other user split panes still survive.
+			if nonMenuCount > 1 {
+				return
+			}
+			for _, pid := range menuPanes {
+				ctx.Tmux.OK("kill-pane", "-t", pid)
+			}
+		}
+	}
+	var mruWork, firstWork, homeWID string
+	for _, r := range rows {
+		idx, wid, lastFlag, launcher := r[0], r[1], r[3], r[4]
+		if wid == leavingWID || !validWindowID(wid) {
+			continue
+		}
+		if launcher == "1" {
+			if idx == "0" || homeWID == "" {
+				homeWID = wid
+			}
+			continue
+		}
+		if idx == "0" {
+			continue
+		}
+		if lastFlag == "1" && mruWork == "" {
+			mruWork = wid
+		}
+		if firstWork == "" {
+			firstWork = wid
+		}
+	}
+	target := mruWork
+	if target == "" {
+		target = firstWork
+	}
+	if target == "" {
+		target = homeWID
+	}
+	if target != "" {
+		ctx.Tmux.OK("select-window", "-t", target)
 	}
 }
 
@@ -587,13 +664,21 @@ func newWorkWindow(ctx *SelectContext, name string, argv []string, cwd, ledgerMo
 		args = append(args, "-c", cwd)
 	}
 	args = append(args, ctx.spawnEnvArgs()...)
-	args = append(args, "-P", "-F", "#{window_index}", "--")
+	args = append(args, "-P", "-F", "#{window_id}\t#{window_index}", "--")
 	created, ok := ctx.Tmux.Out(append(args, argv...)...)
-	idx := strings.TrimSpace(created)
-	if !ok || !validWindowIndex(idx) {
+	raw := strings.TrimSpace(created)
+	if !ok || raw == "" {
 		return false
 	}
-	target := "=" + ctx.Session + ":" + idx
+	wid, idx, hasTab := strings.Cut(raw, "\t")
+	target := ""
+	if hasTab && validWindowID(wid) && validWindowIndex(idx) {
+		target = wid
+	} else if !hasTab && validWindowIndex(raw) {
+		target = "=" + ctx.Session + ":" + raw
+	} else {
+		return false
+	}
 	for _, opt := range opts {
 		if useDash {
 			ctx.Tmux.OK("set-option", "-w", "-t", target, "--", opt[0], opt[1])
@@ -604,7 +689,6 @@ func newWorkWindow(ctx *SelectContext, name string, argv []string, cwd, ledgerMo
 	if ledgerMode != "" {
 		recordLaunchMode(ctx.StateDir, ledgerMode, ledgerDir, ledgerSID)
 	}
-	closeLauncherIfPresent(ctx)
 	return true
 }
 
@@ -643,6 +727,7 @@ func openTool(ctx *SelectContext, name string) bool {
 		}
 	}
 	argv := []string{"/bin/sh", "-c", toolScript, "sh", ctx.ToolsRepo, tool.Name, tool.Dir, tool.Cmd, ui("banner.tool_failed")}
+	argv = append(argv, ctx.selfCommand("--finish-window-exit")...)
 	return newWorkWindow(ctx, tool.Name, argv, "", "", "", "", false, [2]string{"@tool", tool.Name})
 }
 
@@ -686,27 +771,53 @@ func openDirect(ctx *SelectContext, agent, dir, sid string) bool {
 	return newWorkWindow(ctx, wname, ctx.selfCommand(cmdArgs...), dir, ledgerMode, dir, concreteSID, true, opts...)
 }
 
-// compactWindows renumbers all windows in the code session sequentially from base-index.
+// compactWindows renumbers work windows sequentially while keeping anchored home window 0 intact.
 func compactWindows(ctx *SelectContext) bool {
-	return ctx.Tmux.OK("move-window", "-r", "-t", "="+ctx.Session)
+	rows := windowTable(ctx, []string{"#{window_index}", "#{@launcher}"})
+	hasHome0 := false
+	hasAny0 := false
+	for _, r := range rows {
+		if r[0] == "0" {
+			hasAny0 = true
+			if r[1] == "1" {
+				hasHome0 = true
+			}
+		}
+	}
+	if baseRaw, ok := ctx.Tmux.Out("show-options", "-A", "-v", "-t", "="+ctx.Session+":", "base-index"); ok {
+		base := strings.TrimSpace(baseRaw)
+		if base == "0" && !hasHome0 {
+			return false
+		}
+		if base == "1" && hasAny0 {
+			return false
+		}
+	} else if hasAny0 && !hasHome0 {
+		return false
+	}
+	if !ctx.Tmux.OK("move-window", "-r", "-t", "="+ctx.Session) {
+		return false
+	}
+	ctx.Tmux.OK("wait-for", "-S", "mp_ws_tmux")
+	return true
 }
 
-// killWindow closes a work window by index, refusing @launcher=1 and legacy menu windows.
+// killWindow closes a work window by exact index, refusing window 0, @launcher=1, and legacy menu windows.
 func killWindow(ctx *SelectContext, target string) bool {
-	if !validWindowIndex(target) {
+	if !validWindowIndex(target) || target == "0" {
 		return false
 	}
-	info, ok := ctx.Tmux.Out("display-message", "-t", "="+ctx.Session+":"+target, "-p",
-		"#{window_id}\t#{window_name}\t#{@proj}\t#{@launcher}")
-	if !ok || strings.TrimSpace(info) == "" {
+	var wid, name, proj, launcher string
+	for _, r := range windowTable(ctx, []string{"#{window_index}", "#{window_id}", "#{window_name}", "#{@proj}", "#{@launcher}"}) {
+		if r[0] == target {
+			wid, name, proj, launcher = r[1], r[2], r[3], r[4]
+			break
+		}
+	}
+	if !validWindowID(wid) || launcher == "1" || (name == "menu" && proj == "") {
 		return false
 	}
-	parts := padSplit(strings.TrimRight(info, "\n"), "\t", 4)
-	wid, name, proj, launcher := parts[0], parts[1], parts[2], parts[3]
-	if launcher == "1" || (name == "menu" && proj == "") || !validWindowID(wid) {
-		return false
-	}
-	ensureLauncherBeforeEmpty(ctx, wid)
+	selectFallbackBeforeLeave(ctx, wid, false)
 	return ctx.Tmux.OK("kill-window", "-t", wid)
 }
 

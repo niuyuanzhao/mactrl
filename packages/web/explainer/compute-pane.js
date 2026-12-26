@@ -383,11 +383,19 @@ export function mountComputePane({ api, controller, kit, md, notify, copy, onIma
       routeAction: 'compute-route-menu',
       attachAction: 'compute-attach',
       attachIcon: explainerIcons.paperclip,
+      pasteAction: 'compute-paste',
       pickerAction: 'compute-context-picker',
       showPeer: false, showMeter: false, showCompact: false,
       extraBeforeGrow: [mathToggle],
       sendAction: 'compute-send',
       sendLabel: C.send,
+    },
+    onInsertText() {
+      editingSpan = null;
+      syncInsertLabel();
+      paintMixedPreview();
+      syncDraft();
+      updatePreview();
     },
     prepareDraft(state) {
       const draft = visibleInput();
@@ -1111,7 +1119,8 @@ export function mountComputePane({ api, controller, kit, md, notify, copy, onIma
   return {
     element, controller, refreshStatus, render, setDrawer, toggleDrawer: () => setDrawer(backdrop.hidden),
     closeMenus: composer.closeMenus, ingestFiles: composer.ingestFiles,
-    appendDraft(text) { prefill(undefined, String(prose.value ?? '') + text); },
+    pasteFromClipboard: composer.pasteFromClipboard,
+    appendDraft(text) { composer.insertText(text); },
     setDraft(text) { controller.setDraft(text); prose.focus?.(); },
     dispose() {
       disposed = true;

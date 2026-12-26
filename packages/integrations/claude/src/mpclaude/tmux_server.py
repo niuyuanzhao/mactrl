@@ -413,6 +413,14 @@ def ensure_tmux_server(
         create_argv.extend(["-e", f"MP_PYTHON={mp_python}"])
     if resolved_launcher:
         create_argv.extend(["-n", "menu", resolved_launcher])
+        if session_to_create == "code":
+            # Keep creation and anchoring in one tmux command queue. The
+            # packaged configuration starts code at index 0.
+            create_argv.extend([
+                ";", "run-shell", "-C", "-t", "=code:0",
+                "set-option -w -t #{window_id} @launcher 1 ; "
+                "set-option -w -t #{window_id} remain-on-exit on",
+            ])
     created_result = runner(create_argv)
     if created_result.timed_out:
         raise RuntimeError("Timed out creating initial tmux session.")

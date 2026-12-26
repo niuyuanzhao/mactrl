@@ -702,19 +702,19 @@ func finishWindowExitWith(ctx *SelectContext, rc int, in io.Reader, out io.Write
 	} else {
 		pane = os.Getenv("TMUX_PANE")
 	}
-	if pane != "" {
-		if outStr, ok := ctx.Tmux.Out("display-message", "-p", "-t", pane, "#{window_id}"); ok {
-			wid := strings.TrimSpace(outStr)
-			if validWindowID(wid) {
-				ensureLauncherBeforeEmpty(ctx, wid)
+	if validPaneID(pane) {
+		if outStr, ok := ctx.Tmux.Out("display-message", "-p", "-t", pane, "#{session_name}\t#{window_id}"); ok {
+			parts := padSplit(strings.TrimRight(outStr, "\n"), "\t", 2)
+			sess, wid := parts[0], parts[1]
+			if sess == ctx.Session && validWindowID(wid) {
+				selectFallbackBeforeLeave(ctx, wid, true)
 			}
 		}
 	}
-	ctx.Tmux.OK("select-window", "-t", "="+ctx.Session+":menu")
 	return 0
 }
 
-// finishWindowExit holds the window on non-zero rc, ensures a launcher window remains, and returns to menu.
+// finishWindowExit holds the window on non-zero rc and selects the fallback work window or home 0.
 func finishWindowExit(ctx *SelectContext, rc int) int {
 	return finishWindowExitWith(ctx, rc, os.Stdin, os.Stdout)
 }

@@ -3,6 +3,7 @@ import { createPreviewPane } from '../preview/pane.js';
 import { fileDownloadUrl } from '../files/actions.js';
 import { formatRelativeTime } from '../files/sessions.js';
 import { observeSnapshot } from '../shared/events.js';
+import { bindPointerDragSession } from '../shared/pointer-ui.js';
 import { createSvgIcon, sanitizeHtmlMarkup } from '../shared/render.js';
 import { reconcileKeyed } from '../shared/ui.js';
 
@@ -181,7 +182,6 @@ export function mountFilesPreviewView({
   let bothAllowed = false;
   let splitDriver = 'pdf';
   let splitFrame = null;
-  let splitDrag = null;
   let splitValue = 50;
   let renderedDirectory = null;
   let renderedItems = null;
@@ -806,6 +806,7 @@ export function mountFilesPreviewView({
     const both = Boolean(shown && translate.mode === 'both');
     const zh = Boolean(shown && !both);
     translateHost.hidden = !shown;
+    if (!both) splitDrag?.cancel?.();
     translateSplit.hidden = !both;
     previewOriginal.hidden = zh;
     previewRoot.classList.toggle('is-zh', zh);
@@ -875,65 +876,109 @@ export function mountFilesPreviewView({
   }
 
   function queueSplitSync() {
-    if (disposed || !pane?.pdfView || translate?.mode !== 'both' || translateSplit.hidden || splitFrame !== null) return;
+    if (disposed || !pane?.pdfView || translate?.mode !== 'both' || translateSplit.hidden || splitDrag?.isActive?.() || splitFrame !== null) return;
     const redraw = () => { splitFrame = null; syncSplit(); };
     splitFrame = win?.requestAnimationFrame ? win.requestAnimationFrame(redraw) : setTimeout(redraw, 0);
   }
 
   function syncSplit() {
     const pdf = pane.pdfView;
-    if (disposed || !pdf || translateSplit.hidden || splitDrag !== null) return;
+    if (disposed || !pdf || translateSplit.hidden || splitDrag?.isActive?.()) return;
     const from = splitDriver === 'tp' ? translate.flow : renderedPane;
     if (translate.syncPdfParagraphs(renderedPane, pdf, from)) return;
     if (splitDriver === 'tp') pdf.scrollToAnchor(translate.pdfPosition(), renderedPane);
     else translate.placePage(pdf.pageAtAnchor(renderedPane));
   }
 
-  function setSplit(value, commit = false) {
+  function applySplitVisual(value) {
     splitValue = Math.min(75, Math.max(25, value));
     previewBody.style?.setProperty?.('--tp-split', `${splitValue}%`);
     translateSplit.setAttribute('aria-valuenow', String(Math.round(splitValue)));
     translateSplit.setAttribute('aria-valuemin', '25');
     translateSplit.setAttribute('aria-valuemax', '75');
+  }
+
+  function finishSplitLayout() {
+    pane.pdfView?.relayout(true);
+    translate?.relayout();
+    queueSplitSync();
+  }
+
+  function setSplit(value, commit = false) {
+    applySplitVisual(value);
     if (commit) {
       try { storage?.setItem(SPLIT_KEY, String(splitValue)); } catch { /* storage may be disabled */ }
-      pane.pdfView?.relayout(true);
-      translate?.relayout();
-      queueSplitSync();
+      finishSplitLayout();
     }
   }
 
   let bothReversed = false;
   function setBothReversed(reversed) {
-    bothReversed = Boolean(reversed);
+    const next = Boolean(reversed);
+    if (next !== bothReversed) splitDrag?.cancel?.();
+    bothReversed = next;
     previewRoot.classList?.toggle?.('both-reversed', bothReversed);
     previewBody.setAttribute?.('data-both-order', bothReversed ? 'translation-first' : 'original-first');
   }
 
-  on(translateSplit, 'pointerdown', (event) => {
-    if (event.button !== 0 || translateSplit.hidden) return;
-    event.preventDefault();
-    splitDrag = event.pointerId;
-    translateSplit.classList.add('is-dragging');
-    translateSplit.setPointerCapture?.(splitDrag);
+  const computeRelativeSplit = (event, state) => {
+    const dx = (event?.clientX ?? state.startX) - state.startX;
+    const dir = state.rev ? -1 : 1;
+    return Math.min(75, Math.max(25, state.startPct + dir * (dx / state.bodyWidth) * 100));
+  };
+
+  const splitDrag = bindPointerDragSession(translateSplit, {
+    window: win,
+    shouldStart: () => !disposed && !translateSplit.hidden,
+    onStart: (event) => {
+      const rect = previewBody.getBoundingClientRect();
+      if (!rect?.width) return false;
+      return {
+        startX: event.clientX,
+        startPct: splitValue,
+        bodyWidth: rect.width,
+        rev: bothReversed,
+        moved: false,
+        prevProp: previewBody.style?.getPropertyValue?.('--tp-split') ?? '',
+        prevNow: translateSplit.getAttribute?.('aria-valuenow') ?? null,
+        prevMin: translateSplit.getAttribute?.('aria-valuemin') ?? null,
+        prevMax: translateSplit.getAttribute?.('aria-valuemax') ?? null,
+      };
+    },
+    onMove: (event, state) => {
+      const next = computeRelativeSplit(event, state);
+      if (next !== state.startPct || event.clientX !== state.startX) state.moved = true;
+      applySplitVisual(next);
+    },
+    onCommit: (event, state) => {
+      const finalPct = typeof event?.clientX === 'number' ? computeRelativeSplit(event, state) : splitValue;
+      const changed = state.moved || finalPct !== state.startPct;
+      if (!changed) {
+        queueSplitSync();
+        return;
+      }
+      setSplit(finalPct, true);
+    },
+    onCancel: (state) => {
+      splitValue = state.startPct;
+      if (state.prevProp) previewBody.style?.setProperty?.('--tp-split', state.prevProp);
+      else previewBody.style?.removeProperty?.('--tp-split');
+      for (const [attr, prev] of [['aria-valuenow', state.prevNow], ['aria-valuemin', state.prevMin], ['aria-valuemax', state.prevMax]]) {
+        if (prev === null) translateSplit.removeAttribute?.(attr);
+        else translateSplit.setAttribute?.(attr, prev);
+      }
+      if (state.moved) finishSplitLayout();
+      else queueSplitSync();
+    },
   });
-  on(translateSplit, 'pointermove', (event) => {
-    if (splitDrag === null || splitDrag !== event.pointerId) return;
-    const rect = previewBody.getBoundingClientRect();
-    if (!rect.width) return;
-    const offset = bothReversed ? (rect.right - event.clientX) : (event.clientX - rect.left);
-    setSplit(100 * offset / rect.width);
+  disposers.push(() => splitDrag.dispose());
+
+  on(translateSplit, 'dblclick', () => {
+    if (splitDrag.isActive()) return;
+    setSplit(50, true);
   });
-  for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
-    on(translateSplit, type, (event) => {
-      if (splitDrag === null || event.pointerId !== splitDrag) return;
-      splitDrag = null;
-      translateSplit.classList.remove('is-dragging');
-      setSplit(splitValue, true);
-    });
-  }
-  on(translateSplit, 'dblclick', () => setSplit(50, true));
   on(translateSplit, 'keydown', (event) => {
+    if (splitDrag.isActive()) return;
     if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
     event.preventDefault();
     const step = (event.key === 'ArrowLeft' ? -3 : 3) * (bothReversed ? -1 : 1);
@@ -967,6 +1012,7 @@ export function mountFilesPreviewView({
 
   /** Attach the host's translation controller and synchronize toolbar and PDF layout. */
   function setTranslateController(controller) {
+    splitDrag?.cancel?.();
     unsubscribeTranslate?.();
     disconnectSplitObserver();
     flushBucket(flowDisposers);
@@ -1159,7 +1205,8 @@ export function mountFilesPreviewView({
     onDirectoryChange(fn) { directoryListeners.add(fn); return () => directoryListeners.delete(fn); },
     zoomStep: zoomPreview,
     toggleCrop: () => pane.toggleCrop(),
-    suspendPreview: () => pane.suspend(),
+    suspendPreview: () => { splitDrag?.cancel?.(); return pane.suspend(); },
+    cancelSplitDrag: () => splitDrag?.cancel?.(),
     resumePreview: () => pane.resume(),
     dispose,
   };

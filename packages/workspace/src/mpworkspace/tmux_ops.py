@@ -472,10 +472,7 @@ class TmuxWorkspaceOps:
         return 200, {"ok": True}
 
     def open_menu(self) -> Reply:
-        """Pop the claude-select menu on the web terminal's own tmux client via run-shell -b."""
-        cs_bin = self._claude_select_bin()
-        if cs_bin is None:
-            return 503, {"ok": False, "why": ui_text("term.tmux.claude_select_missing")}
+        """Open the menu on the web terminal's tmux client unless it already shows the launcher."""
         res = self._run_tmux(
             "list-clients", "-t", f"={self._code_session}", "-F",
             "#{client_name}\t#{client_pid}\t#{socket_path}\t#{session_name}\t"
@@ -485,7 +482,7 @@ class TmuxWorkspaceOps:
             return 504, {"ok": False, "why": "timeout"}
         if res.returncode != 0:
             return 200, {"ok": False, "why": _why(res)}
-        clients: list[tuple[str, int, str, str]] = []
+        clients: list[tuple[str, int, str, str, bool]] = []
         for line in _text(res).splitlines():
             parts = line.split("\t")
             if len(parts) >= 2 and parts[0].strip():
@@ -497,6 +494,7 @@ class TmuxWorkspaceOps:
                     int(parts[1]) if parts[1].strip().isdigit() else 0,
                     parts[2].strip() if len(parts) >= 3 else "",
                     popup_ctx,
+                    len(parts) >= 10 and parts[9].strip() == "1",
                 ))
         if not clients:
             return 200, {"ok": False, "why": ui_text("term.tmux.no_client")}
@@ -518,9 +516,14 @@ class TmuxWorkspaceOps:
                 if chosen[1] in tree:
                     with self._client_pid_lock:
                         self._client_pid_cache[int(pty_pid)] = (("-L", self._socket), chosen[1])
-        name, _, sock_path, popup_ctx = chosen
+        name, _, sock_path, popup_ctx, launcher = chosen
+        if launcher:
+            return 200, {"ok": True}
         if not _is_safe_client_name(name):
             return 200, {"ok": False, "why": "invalid tmux client name"}
+        cs_bin = self._claude_select_bin()
+        if cs_bin is None:
+            return 503, {"ok": False, "why": ui_text("term.tmux.claude_select_missing")}
         prefixes: list[str] = []
         if sock_path:
             prefixes.append(f"CLAUDE_SELECT_SOCKET_PATH={shlex.quote(sock_path)}")
@@ -535,10 +538,26 @@ class TmuxWorkspaceOps:
         return 200, {"ok": True, "client": name}
 
     def compact_windows(self) -> Reply:
-        """Renumber open code windows sequentially from base-index (tmux move-window -r)."""
+        """Renumber code windows only when the effective base-index preserves slot 0."""
         if not self._tmux_enabled:
             return 200, {"ok": False, "why": "tmux disabled"}
-        res = self._run_tmux("move-window", "-r", "-t", f"={self._code_session}")
+        res, rows = self._query_windows("#{window_index}\t#{@launcher}", ("index", "launcher"))
+        if res.timed_out:
+            return 504, {"ok": False, "why": "timeout"}
+        if res.returncode != 0:
+            return 200, {"ok": False, "why": _why(res)}
+        target = f"={self._code_session}"
+        res = self._run_tmux("show-options", "-A", "-v", "-t", f"{target}:", "base-index")
+        if res.timed_out:
+            return 504, {"ok": False, "why": "timeout"}
+        if res.returncode != 0:
+            return 200, {"ok": False, "why": _why(res)}
+        base_index = _text(res).strip()
+        zero = next((row for row in rows if row.index == 0), None)
+        if not ((base_index == "0" and zero is not None and zero.launcher)
+                or (base_index == "1" and zero is None)):
+            return 200, {"ok": False, "why": "Cannot compact without changing the reserved launcher slot 0."}
+        res = self._run_tmux("move-window", "-r", "-t", target)
         if res.timed_out:
             return 504, {"ok": False, "why": "timeout"}
         if res.returncode != 0:
@@ -575,7 +594,7 @@ class TmuxWorkspaceOps:
         )
         if res.timed_out or res.returncode != 0:
             return [], []
-        all_indices = sorted(w.index for w in rows)
+        work_indices = sorted(w.index for w in rows if not w.launcher and w.index >= 1)
         windows = sorted(
             (
                 (w.index, w.sid, os.path.realpath(w.proj) if w.proj else "", w.active, w.name.strip())
@@ -583,12 +602,12 @@ class TmuxWorkspaceOps:
             ),
             key=lambda item: item[0],
         )
-        return windows, all_indices
+        return windows, work_indices
 
     def list_sessions(self) -> dict[str, Any]:
         """Recent Claude projects under docs_root: open tmux windows pinned by window index, then closed by mtime."""
         docs_real = os.path.realpath(self._config.docs_root)
-        open_wins, all_win_indices = self._open_windows()
+        open_wins, work_indices = self._open_windows()
         wins_by_sid: dict[str, list[tuple[int, str, str, bool, str]]] = {}
         wins_by_proj: dict[str, list[tuple[int, str, str, bool, str]]] = {}
         open_mangled: set[str] = set()
@@ -750,9 +769,9 @@ class TmuxWorkspaceOps:
         closed_rows.sort(key=lambda item: -item["mtime"])
         remaining = max(0, _SESS_LIMIT - len(open_rows))
         projects = [item for _, item in open_rows] + closed_rows[:remaining]
-        all_indices = [idx for idx in all_win_indices if idx >= 1]
-        if all_win_indices and all_win_indices[0] >= 1 and any(idx != pos + 1 for pos, idx in enumerate(all_indices)):
-            return {"projects": projects, "can_compact": True, "win_indices": all_indices}
+        can_compact = bool(work_indices) and work_indices != list(range(1, len(work_indices) + 1))
+        if can_compact:
+            return {"projects": projects, "can_compact": True, "win_indices": work_indices}
         return {"projects": projects}
 
     def project_dir(self, rel: Any) -> Path:
@@ -786,30 +805,22 @@ class TmuxWorkspaceOps:
             slug, seq = f"{base_slug}-{seq}", seq + 1
         new = sid is None
         command = shlex.join([cs_bin, "--enter", proj, "new"] if new else [cs_bin, "--enter", proj, "resume", sid])
-        fmt = "#{window_index}\t#{window_id}" if new else "#{window_index}"
-        target = f"={self._code_session}:" if new else f"={self._code_session}"
-        res = self._run_tmux("new-window", "-t", target, "-n", slug, "-c", _tmux_cli_literal(proj.replace("#", "##")),
-                             "-P", "-F", fmt, command)
+        res = self._run_tmux("new-window", "-t", f"={self._code_session}:", "-n", slug,
+                             "-c", _tmux_cli_literal(proj.replace("#", "##")),
+                             "-P", "-F", "#{window_id}\t#{window_index}", command)
         if res.timed_out:
             return 504, {"ok": False, "why": ui_text("term.tmux.window_timeout")}
         if res.returncode != 0:
             return 502, {"ok": False, "why": _why(res)}
-        receipt = _text(res).strip().split("\n", 1)[0].split("\t")
-        if not re.fullmatch(r"[0-9]+", receipt[0]) or (
-                new and (len(receipt) != 2 or not re.fullmatch(r"@[0-9]+", receipt[1]))):
+        wid, _, index = _text(res).partition("\n")[0].partition("\t")
+        if not re.fullmatch(r"[0-9]+", index) or (wid and not re.fullmatch(r"@[0-9]+", wid)):
             return 502, {"ok": False, "why": ui_text("term.tmux.window_no_index")}
-        idx = int(receipt[0])
-        window_target = receipt[1] if new else f"={self._code_session}:{idx}"
+        idx = int(index)
+        window_target = wid or f"={self._code_session}:{idx}"
         self._run_tmux("set-option", "-w", "-t", window_target, "@proj", _tmux_cli_literal(proj))
         if not new:
             self._run_tmux("set-option", "-w", "-t", window_target, "@sid", sid)
             run_argv([cs_bin, "--sync"], timeout=3.0, env={**os.environ, "CLAUDE_SELECT_TMUX_SOCK": self._socket})
-        launchers = self._run_tmux("list-windows", "-t", f"={self._code_session}", "-F", "#{window_id}\t#{@launcher}")
-        if launchers.returncode == 0 and not launchers.timed_out:
-            for line in _text(launchers).splitlines():
-                parts = line.split("\t")
-                if len(parts) >= 2 and parts[1].strip() == "1" and re.fullmatch(r"@[0-9]+", parts[0].strip()):
-                    self._run_tmux("kill-window", "-t", parts[0].strip())
         self._notify_windows_changed()
         return 200, {"ok": True, "mode": "started" if new else "resumed", "i": idx}
 

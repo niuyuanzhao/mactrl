@@ -1852,3 +1852,87 @@ test('#winstrip and #winstrip-menu render client & dual-Claude-mode indicators, 
     shell.dispose();
   }
 });
+
+test('#winstrip permanent window 0 menu button opens popup from work window, stays no-op when window 0 active, and shows compact on gaps', async () => {
+  const { doc, win } = createFullShellDom();
+  let win0Active = false;
+  const calls = [];
+  const api = createApiClient({
+    fetchImpl: async (path, init) => {
+      const body = init?.body ? JSON.parse(init.body) : null;
+      calls.push({ path, body });
+      if (path === '/api/tmux/windows') {
+        return jsonResponse({
+          ok: true,
+          ws: [
+            { i: 0, active: win0Active, bell: false, name: 'menu', launcher: true },
+            { i: 1, active: !win0Active, bell: false, name: 'work-a' },
+            { i: 3, active: false, bell: false, name: 'work-c' },
+          ],
+        });
+      }
+      if (path === '/api/tmux/menu') return jsonResponse({ ok: true });
+      if (path === '/api/tmux/select') return jsonResponse({ ok: true });
+      if (path === '/api/preview/open') return jsonResponse({ rev: 1, last_active_id: null, items: [] });
+      if (path.startsWith('/api/files?')) return jsonResponse({ items: [] });
+      return jsonResponse({});
+    },
+  });
+
+  const watchStreams = [];
+  const shell = await createWorkspaceShell({
+    document: doc,
+    window: win,
+    api,
+    capabilities: { bundles: [] },
+    renderers: {},
+    socketFactory: (url) => ({ url, readyState: 1, send() {}, close() {} }),
+    watchFactory: (url) => {
+      const es = createFakeEventSource(url);
+      watchStreams.push(es);
+      return es;
+    },
+  });
+  try {
+    await tick();
+    await tick();
+    const stripEl = doc.getElementById('winstrip');
+    const btns = findAll(stripEl, (n) => n.tagName === 'BUTTON');
+    const menuBtn = btns.find((b) => b.getAttribute('data-action') === 'tmux-menu');
+    const compactBtn = btns.find((b) => b.getAttribute('data-action') === 'tmux-compact');
+    assert.ok(menuBtn, 'permanent window 0 renders as tmux-menu button');
+    assert.ok(compactBtn, 'gap in [1, 3] with permanent window 0 surfaces compact button');
+
+    // Clicking ⌂ while on work window 1 opens popup via /api/tmux/menu (NOT /api/tmux/select {i:0}).
+    menuBtn.click();
+    await tick();
+    await tick();
+    assert.equal(calls.filter((c) => c.path === '/api/tmux/menu').length, 1);
+    assert.equal(calls.filter((c) => c.path === '/api/tmux/select').length, 0);
+
+    // When window 0 becomes active via SSE watch update, clicking ⌂ does not fire another /api/tmux/menu POST.
+    win0Active = true;
+    const tmuxEs = watchStreams.find((es) => String(es.url).includes('/api/tmux/watch'));
+    assert.ok(tmuxEs, 'expected tmux watch EventSource');
+    tmuxEs.emit('message', {
+      data: JSON.stringify({
+        type: 'windows',
+        ok: true,
+        ws: [
+          { i: 0, active: true, bell: false, name: 'menu', launcher: true },
+          { i: 1, active: false, bell: false, name: 'work-a' },
+          { i: 3, active: false, bell: false, name: 'work-c' },
+        ],
+      }),
+    });
+    await tick();
+    const apiBefore = calls.filter((c) => c.path === '/api/tmux/menu').length;
+    const menuAfter = findAll(stripEl, (n) => n.getAttribute('data-action') === 'tmux-menu')[0];
+    assert.equal(menuAfter.classList.contains('is-active'), true);
+    menuAfter.click();
+    await tick();
+    assert.equal(calls.filter((c) => c.path === '/api/tmux/menu').length, apiBefore);
+  } finally {
+    shell.dispose();
+  }
+});

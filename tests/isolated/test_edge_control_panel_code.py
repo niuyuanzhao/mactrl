@@ -401,7 +401,9 @@ def test_control_panel_overlay_and_desktop_escape_keep_pdf_hot(edge_workspace, m
         expect(overlay).to_be_hidden()
         page.set_viewport_size({"width": 800, "height": 700})
         _open_panel(page)
-        expect(pop).to_be_hidden()
+        expect(page.locator("html")).to_have_class(re.compile(r"\bws-narrow\b"))
+        expect(page.locator("html")).not_to_have_class(re.compile(r"\bws-popout-off\b"))
+        expect(pop).to_be_visible()
 
 
 def test_code_owner_false_reclaims_and_notifies_displaced_editor(edge_workspace, monkeypatch):
@@ -484,14 +486,15 @@ def test_coarse_code_suspends_pdf_and_ignores_late_handover(edge_workspace, monk
 
     with _service_workspace(edge_workspace, monkeypatch, _Services(), documents=True) as ws:
         ws.write_document("editor-preview.pdf", "Editor preview")
-        # Coarse pointer above the mobile breakpoint isolates the pointer rule.
+        # A coarse-pointer tablet keeps pop-outs in auto mode, independently of the editor's touch behavior.
         page = ws.open_mobile_page((844, 720), path=None)
         _proxy_routes(ws, page)
         page.goto(ws.url)
-        assert page.evaluate("innerWidth > 820 && matchMedia('(pointer: coarse)').matches")
+        assert page.evaluate("innerWidth === 844 && matchMedia('(pointer: coarse)').matches")
         pdf, scroll = _pdf_open(page)
         _open_panel(page)
-        expect(page.locator("#svcpop")).to_be_hidden()
+        expect(page.locator("html")).not_to_have_class(re.compile(r"\bws-popout-off\b"))
+        expect(page.locator("#svcpop")).to_be_visible()
         tab = _tab(page, "code")
         closes = page.locator(".cp-codebar .codex")
         # Capture at document bubbling, after the application event handler but

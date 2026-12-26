@@ -576,10 +576,12 @@ class PtyTerminalService(TerminalService):
     ) -> None:
         super().__init__(config, tmux_client=tmux_client, tmux_runner=tmux_runner)
         default_argv = _default_shell_argv()
+        # Only the managed launcher may bootstrap code and reserve its launcher window.
         resolved_main = (
             main_argv
             if main_argv is not None
-            else (build_tmux_attach_argv(config.tmux_socket, "code") if use_tmux else default_argv)
+            else (build_tmux_attach_argv(config.tmux_socket, "code", create_if_missing=False)
+                  if use_tmux else default_argv)
         )
         resolved_sys = (
             sys_argv

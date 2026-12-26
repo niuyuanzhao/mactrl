@@ -3,16 +3,19 @@
 Identity resolution order (one implementation shared by HTTP, WebSocket and proxy surfaces):
 
 1. Tailscale-serve entrance: a listener bound to loopback only and marked
-   ``serve_entrance``. A request arriving there must carry ``Tailscale-User-Login``;
-   without it the request is refused outright and never falls through to the
-   loopback bypass.
+   ``serve_entrance``. A request arriving there must carry ``Tailscale-User-Login``
+   (transport sanity check; missing stamp is refused outright and never falls
+   through to the loopback bypass) AND must present a valid signed session cookie
+   from ``/login``. ``Tailscale-User-Login`` alone never bypasses password login.
 2. Loopback bypass: a TCP peer on loopback is the local user, unless the server
    runs with ``require_password``.
-3. Signed session cookie (30 days).
-4. HTTP Basic credentials (checked by the request handler off the event loop).
+3. Signed session cookie (long-lived 365-day remembered login until manual logout).
+4. HTTP Basic credentials (checked by the request handler off the event loop,
+   not accepted on the serve entrance).
 
-A browser that pressed sign-out carries an unsigned marker cookie that suppresses the
-serve and loopback bypasses for that browser only.
+A browser that pressed sign-out clears its session cookie (requiring password
+login again on remote/serve entrances) and carries an unsigned marker cookie
+that suppresses the local loopback bypass for that browser.
 """
 
 from __future__ import annotations
@@ -150,11 +153,11 @@ def load_or_create_cookie_secret(path: Path) -> str:
 
 
 class SessionAuth:
-    """Resolve request identity and issue legacy-compatible 30-day signed session cookies."""
+    """Resolve request identity and issue long-lived signed session cookies."""
 
     cookie_name = SESSION_COOKIE
     signout_cookie_name = SIGNOUT_COOKIE
-    max_age_days = 30
+    max_age_days = 365
 
     def __init__(self, config: WorkspaceConfig) -> None:
         self._salt = config.password_salt
@@ -190,7 +193,7 @@ class SessionAuth:
         return create_signed_value(self._secret.reveal(), self.cookie_name, _SESSION_VALUE, version=2).decode("ascii")
 
     def verify_cookie_value(self, value: str | None) -> bool:
-        """Verify a signed session cookie value within the 30-day window."""
+        """Verify a signed session cookie value within the configured max_age_days window."""
         if not value:
             return False
         payload = decode_signed_value(
@@ -199,16 +202,17 @@ class SessionAuth:
         return payload == _SESSION_VALUE
 
     def set_session_cookie(self, handler) -> None:
-        """Issue the session cookie and drop the sign-out marker on a handler response."""
+        """Issue the remembered session cookie and drop the sign-out marker on a handler response."""
         handler.set_cookie(
             self.cookie_name, self.issue_cookie_value(), httponly=True, samesite="Lax",
-            secure=handler.request.protocol == "https", expires_days=self.max_age_days,
+            secure=handler.request.protocol == "https" or bool(handler.settings.get("serve_entrance")),
+            expires_days=self.max_age_days,
         )
         if handler.get_cookie(self.signout_cookie_name):
             handler.clear_cookie(self.signout_cookie_name)
 
     def sign_out(self, handler) -> None:
-        """Clear the session cookie and set the readable sign-out marker for this browser."""
+        """Clear the remembered session cookie and mark this browser signed out for loopback bypass."""
         handler.clear_cookie(self.cookie_name)
         handler.set_cookie(self.signout_cookie_name, "1", samesite="Lax")
 
@@ -236,11 +240,13 @@ class SessionAuth:
         return b"local" if handler.request.remote_ip in LOCAL_IPS else None
 
     def identify(self, handler) -> bytes | None:
-        """Resolve serve identity, loopback bypass, then the signed cookie; falsy means unauthenticated."""
+        """Resolve serve entrance (stamp + signed cookie), loopback bypass, then signed cookie."""
         out = self.signed_out(handler)
         who = self.serve_identity(handler)
         if who is not None:
-            return None if (out and who) else (who or None)
+            if not who:
+                return None
+            return _SESSION_VALUE if self.verify_cookie_value(handler.get_cookie(self.cookie_name)) else None
         who = self.local_bypass(handler)
         if who is not None:
             return None if out else who

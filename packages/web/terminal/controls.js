@@ -33,6 +33,7 @@ export function createTerminalControls({
   onDismissSelection = null,
   getStatusRows = () => 0,
   notify = () => {},
+  resolvePasteOwner = null,
   isDetachedSurface = false,
 } = {}) {
   if (!sessions?.main || typeof getView !== 'function') throw new TypeError('Expected sessions and getView.');
@@ -60,6 +61,7 @@ export function createTerminalControls({
     sendPaste: (channel, text) => sessions[channel]?.send?.(encodePaste(text)) ?? false,
     pasteLocally: (channel, text) => getView(channel)?.paste?.(text),
     getTerminalTextareas: () => ['main', 'sys'].flatMap((ch) => getView(ch)?.getInputTextareas?.() ?? []),
+    resolvePasteOwner,
   });
 
   const viewports = new Map();

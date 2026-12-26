@@ -16,6 +16,7 @@ export const SYS_SHELL_DOCKS = Object.freeze(['bottom', 'right', 'left']);
 export const NARROW_MEDIA_QUERY = '(max-width: 820px), (orientation: portrait) and (max-width: 1180px)';
 export const LAYOUT_MODES = Object.freeze(['auto', 'single', 'multi']);
 export const KEYBAR_MODES = Object.freeze(['auto', 'show', 'hide']);
+export const POPOUT_MODES = KEYBAR_MODES;
 
 export function normalizeLayoutMode(value) {
   return typeof value === 'string' && LAYOUT_MODES.includes(value) ? value : 'auto';
@@ -25,11 +26,22 @@ export function normalizeKeybarMode(value) {
   return typeof value === 'string' && KEYBAR_MODES.includes(value) ? value : 'auto';
 }
 
+export function normalizePopoutMode(value) {
+  return typeof value === 'string' && POPOUT_MODES.includes(value) ? value : 'auto';
+}
+
 export function resolveNarrowMode(layoutMode, mediaMatches) {
   const mode = normalizeLayoutMode(layoutMode);
   if (mode === 'single') return true;
   if (mode === 'multi') return false;
   return Boolean(mediaMatches);
+}
+
+export function resolvePopoutVisible(popoutMode, { standalonePwa = false, phoneNarrow = false } = {}) {
+  const mode = normalizePopoutMode(popoutMode);
+  if (mode === 'show') return true;
+  if (mode === 'hide') return false;
+  return !(Boolean(standalonePwa) || Boolean(phoneNarrow));
 }
 
 export const PANE_META = deepFreeze({

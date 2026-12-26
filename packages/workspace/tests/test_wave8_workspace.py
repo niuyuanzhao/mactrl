@@ -4,6 +4,7 @@ streamed uploads, Range/ETag, serve map, background loops, PWA static and bundle
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Sequence
 from contextlib import contextmanager
 import hashlib
 import hmac
@@ -50,7 +51,7 @@ from mpworkspace.background import (
 from mpworkspace.config import WorkspaceConfig
 from mpworkspace.files import parse_byte_range
 from mpworkspace.handler_base import BaseHandler
-from mpworkspace.pty_bridge import PersistentPtySession
+from mpworkspace.pty_bridge import PersistentPtySession, PtyTerminalService
 from mpworkspace.proxy import default_subport_specs
 from mpworkspace.serve_map import apply_serve_map, compute_serve_map
 from mpworkspace.site_routes import sanitize_exit_report
@@ -266,8 +267,21 @@ def test_real_process_attaches_claude_select_and_shell_and_delivers_signed_panel
                                        headers={**headers, "X-Forwarded-For": "100.64.0.9"})
                 assert (browser.code, json.loads(browser.body)["error"]) == (403, "host_gate_closed")
                 body, headers = legacy_sign(key, "open", code_pid)
+                via_serve_unauthed = await _fetch(urls["serve-entrance"] + "/api/systerm/panel", method="POST", body=body,
+                                                  headers={**headers, "Tailscale-User-Login": "user@example.invalid"})
+                assert via_serve_unauthed.code == 401
+                serve_auth_cookie = SessionAuth(
+                    WorkspaceConfig(
+                        docs_root=real / "docs",
+                        state_dir=real / "state",
+                        cache_dir=real / "cache",
+                        cookie_secret=(real / "state" / "cookie-secret").read_text(encoding="ascii").strip(),
+                    )
+                ).issue_cookie_value()
+                body, headers = legacy_sign(key, "open", code_pid)
                 via_serve = await _fetch(urls["serve-entrance"] + "/api/systerm/panel", method="POST", body=body,
-                                         headers={**headers, "Tailscale-User-Login": "user@example.invalid"})
+                                         headers={**headers, "Tailscale-User-Login": "user@example.invalid",
+                                                  "Cookie": f"workspace_user={serve_auth_cookie}"})
                 assert (via_serve.code, json.loads(via_serve.body)["error"]) == (403, "host_gate_closed")
 
                 windows = await _fetch(base + "/api/tmux/windows")
@@ -333,13 +347,39 @@ def test_auth_password_loopback_serve_identity_and_persistent_cookie_secret(tmp_
             basic = {"Authorization": "Basic " + __import__("base64").b64encode(b"workspace:hunter2-correct").decode()}
             via_basic = await _fetch(base + "/api/version", headers=basic)
             assert via_basic.code == 200 and "workspace_user=" in via_basic.headers.get("Set-Cookie", "")
-            # Serve entrance: only the tailscale stamp counts; a missing stamp never falls back to loopback.
+            # Serve entrance: missing stamp is refused, AND Tailscale-User-Login alone never bypasses password!
             assert (await _fetch(serve + "/api/version")).code == 401
-            stamped = await _fetch(serve + "/api/version", headers={"Tailscale-User-Login": "user@example.invalid"})
-            assert stamped.code == 200
-            out = await _fetch(serve + "/api/version", headers={"Tailscale-User-Login": "user@example.invalid",
-                                                                  "Cookie": "workspace_signedout=1"})
-            assert out.code == 401
+            stamped_anon = await _fetch(serve + "/api/version", headers={"Tailscale-User-Login": "user@example.invalid"})
+            assert stamped_anon.code == 401
+            stamped_nav = await _fetch(serve + "/", headers={
+                "Tailscale-User-Login": "user@example.invalid",
+                "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Site": "none",
+            })
+            assert stamped_nav.code == 302 and stamped_nav.headers["Location"] == "/login?next=%2F"
+            # Signing in via /login on serve entrance issues a Secure remembered session cookie.
+            serve_login = await _fetch(serve + "/login", method="POST",
+                                       headers={**form, "Tailscale-User-Login": "user@example.invalid"},
+                                       body=urlencode({"password": "hunter2-correct", "next": "/"}).encode())
+            assert serve_login.code == 302 and serve_login.headers["Location"] == "/"
+            serve_set_cookie = serve_login.headers["Set-Cookie"]
+            assert "workspace_user=" in serve_set_cookie and "Secure" in serve_set_cookie and "HttpOnly" in serve_set_cookie
+            serve_cookie = serve_set_cookie.split(";", 1)[0]
+            stamped_authed = await _fetch(serve + "/api/version", headers={
+                "Tailscale-User-Login": "user@example.invalid", "Cookie": serve_cookie,
+            })
+            assert stamped_authed.code == 200
+            # Even with a valid cookie, an unstamped serve entrance request is still refused.
+            assert (await _fetch(serve + "/api/version", headers={"Cookie": serve_cookie})).code == 401
+            # Manual logout clears the remembered cookie; without it, serve entrance requires login again.
+            serve_logout = await _fetch(serve + "/logout", headers={
+                "Tailscale-User-Login": "user@example.invalid", "Cookie": serve_cookie, **_FETCH,
+            })
+            logout_cookies = serve_logout.headers.get_list("Set-Cookie")
+            assert serve_logout.code == 302 and any(
+                c.startswith("workspace_user=") and ("Max-Age=0" in c or "1970" in c or 'workspace_user="";' in c or "workspace_user=;" in c)
+                for c in logout_cookies
+            ), logout_cookies
+            assert (await _fetch(serve + "/api/version", headers={"Tailscale-User-Login": "user@example.invalid"})).code == 401
             # The forged stamp on the main listener grants nothing.
             forged = await _fetch(base + "/api/version", headers={"Tailscale-User-Login": "user@example.invalid"})
             assert forged.code == 401
@@ -709,6 +749,25 @@ def test_open_menu_passes_popup_ctx_and_socket_to_claude_select(tmp_path: Path) 
     assert f"{cs_bin} --popup /dev/ttys001" in cmd
 
 
+def test_open_menu_is_noop_if_web_client_already_shows_launcher(tmp_path: Path, monkeypatch) -> None:
+    config = _make_config(tmp_path, use_tmux=True, claude_select=None)
+    calls: list[list[str]] = []
+
+    def runner(argv):
+        cmd = list(argv)
+        calls.append(cmd)
+        if cmd[0] == "/bin/ps":
+            return _proc_ok(cmd, b"100 1\n1234 1\n5678 100\n")
+        assert cmd[3] == "list-clients"
+        return _proc_ok(cmd, b"/dev/ttys001\t1234\t/tmp/tmux-test\tcode\t140\t40\t140\t38\t@1\t\n"
+                             b"/dev/ttys002\t5678\t/tmp/tmux-test\tcode\t140\t40\t140\t38\t@0\t1\n")
+
+    ops = TmuxWorkspaceOps(config, TerminalService(config), runner=runner)
+    monkeypatch.setattr(ops, "_session_pid", lambda channel: 100)
+    assert ops.open_menu() == (200, {"ok": True})
+    assert len(calls) == 2
+
+
 def test_client_target_caches_kinship_and_invalidates_on_client_change(tmp_path: Path) -> None:
     calls: list[list[str]] = []
     client_row = {"val": b"500\t%12\n"}
@@ -760,11 +819,13 @@ def _sessions_fixture(tmp_path: Path, docs: Path) -> Path:
     return projects
 
 
-def test_tmux_ops_legacy_shapes_sessions_and_reattach_without_duplicates(tmp_path: Path) -> None:
+def test_tmux_ops_legacy_shapes_sessions_and_reattach_without_duplicates(tmp_path: Path, monkeypatch) -> None:
     config = _make_config(tmp_path, claude_select=sys.executable, use_tmux=True)
     projects = _sessions_fixture(tmp_path, config.docs_root)
     project = str((config.docs_root / "My Project").resolve())
     calls: list[list[str]] = []
+    sync_calls: list[list[str]] = []
+    monkeypatch.setattr(tmux_ops_mod, "run_argv", lambda argv, **kwargs: sync_calls.append(argv))
     windows = {"value": b""}
 
     def runner(argv):
@@ -774,9 +835,13 @@ def test_tmux_ops_legacy_shapes_sessions_and_reattach_without_duplicates(tmp_pat
             fmt = cmd[-1]
             if fmt.endswith("#{@proj}") and "#{window_active}" in fmt:
                 return _proc_ok(cmd, b"0\t1\t0\tmenu\t\t1\n1\t0\t1\tclaude\t" + _UUID.encode() + b"\t\n")
+            if fmt == "#{window_id}\t#{@launcher}":
+                return _proc_ok(cmd, b"@0\t1\n@7\t\n")
             return _proc_ok(cmd, windows["value"])
         if "new-window" in cmd:
-            return _proc_ok(cmd, b"2\t@7\n" if cmd[cmd.index("-F") + 1].endswith("window_id}") else b"2\n")
+            assert cmd[cmd.index("-t") + 1] == "=code:"
+            assert cmd[cmd.index("-P"):cmd.index("-P") + 3] == ["-P", "-F", "#{window_id}\t#{window_index}"]
+            return _proc_ok(cmd, b"@7\t2\n")
         return _proc_ok(cmd)
 
     ops = TmuxWorkspaceOps(config, TerminalService(config), runner=runner, sessions_root=projects)
@@ -785,6 +850,8 @@ def test_tmux_ops_legacy_shapes_sessions_and_reattach_without_duplicates(tmp_pat
         {"i": 0, "active": True, "bell": False, "name": "menu", "title": "menu", "launcher": True},
         {"i": 1, "active": False, "bell": True, "name": "Fix the parser", "title": "Fix the parser",
          "mode": "claude-gw"}]}
+    assert ops.select_window(0) == (200, {"ok": True})
+    assert calls[-1][-3:] == ["select-window", "-t", "=code:0"]
     assert ops.select_window(1) == (200, {"ok": True})
     with pytest.raises(ValueError):
         ops.select_window(-1)
@@ -802,6 +869,12 @@ def test_tmux_ops_legacy_shapes_sessions_and_reattach_without_duplicates(tmp_pat
     assert (status, resumed) == (200, {"ok": True, "mode": "resumed", "i": 2})
     new_window = next(c for c in calls if "new-window" in c)
     assert new_window[-1].endswith(f"--enter '{project}' resume {_UUID}")
+    assert [c[3:] for c in calls if c[3] == "set-option"] == [
+        ["set-option", "-w", "-t", "@7", "@proj", project],
+        ["set-option", "-w", "-t", "@7", "@sid", _UUID],
+    ]
+    assert sync_calls == [[sys.executable, "--sync"]]
+    assert not any("kill-window" in c for c in calls)
     assert ops.open_session("../etc", _UUID, resume=True)[0] in (400, 403)
     assert ops.open_session("My Project", "--resume", resume=True)[1]["why"] == "bad_params"
     other = config.docs_root / "Other"
@@ -810,7 +883,10 @@ def test_tmux_ops_legacy_shapes_sessions_and_reattach_without_duplicates(tmp_pat
     calls.clear()
     status, started = ops.open_session("My Project")
     assert (status, started) == (200, {"ok": True, "mode": "started", "i": 2})
-    assert any(c[-2:] == ["@proj", project] for c in calls if "set-option" in c)
+    assert [c[3:] for c in calls if c[3] == "set-option"] == [
+        ["set-option", "-w", "-t", "@7", "@proj", project],
+    ]
+    assert not any("kill-window" in c for c in calls)
     (config.docs_root / 'bad"name').mkdir()
     assert ops.open_session('bad"name') == (400, {"ok": False, "why": "unsafe_project"})
 
@@ -889,10 +965,15 @@ def test_list_sessions_pins_open_windows_by_index_highlights_active_and_matches_
 
 def test_tmux_compact_windows_runs_move_window_r(tmp_path: Path) -> None:
     seen: list[list[str]] = []
+    mode = {"base": "0", "windows": "0\t1\n1\t0\n3\t0\n"}
 
     def runner(argv):
         cmd = list(argv)
         seen.append(cmd)
+        if "list-windows" in cmd:
+            return _proc_ok(cmd, mode["windows"].encode("utf-8"))
+        if "show-options" in cmd:
+            return _proc_ok(cmd, f"{mode['base']}\n".encode("utf-8"))
         return _proc_ok(cmd)
 
     disabled = TmuxWorkspaceOps(_make_config(tmp_path, use_tmux=False), TerminalService(_make_config(tmp_path, use_tmux=False)), runner=runner)
@@ -902,6 +983,15 @@ def test_tmux_compact_windows_runs_move_window_r(tmp_path: Path) -> None:
     ops = TmuxWorkspaceOps(config, TerminalService(config), runner=runner)
     assert ops.compact_windows() == (200, {"ok": True})
     assert seen[-1][-4:] == ["move-window", "-r", "-t", "=code"]
+
+    # Refuse compacting when base-index=0 and launcher 0 is absent (would compress work into 0).
+    mode["windows"] = "1\t0\n3\t0\n"
+    code, body = ops.compact_windows()
+    assert code == 200 and body["ok"] is False
+
+    # Allow legacy base-index=1 without index 0.
+    mode["base"] = "1"
+    assert ops.compact_windows() == (200, {"ok": True})
 
 
 def test_list_windows_derives_client_modes(tmp_path: Path) -> None:
@@ -1485,6 +1575,8 @@ def test_tmux_watch_sse_auth_initial_sync_mutation_push_and_disconnect_cleanup(t
                 act = "1" if idx == state["active"] else "0"
                 rows.append(f"{idx}\t{act}\t0\twin-{idx}\t\t\t\t/tmp/p{idx}")
             return _proc_ok(cmd, ("\n".join(rows) + "\n").encode("utf-8"))
+        if "show-options" in cmd:
+            return _proc_ok(cmd, b"1\n")
         if "select-window" in cmd:
             target = cmd[-1]
             state["active"] = int(target.rsplit(":", 1)[1])

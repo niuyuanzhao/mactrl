@@ -1398,6 +1398,131 @@ test('per-device layoutMode & keybarMode overrides sync root classes, persist to
   shell.dispose();
 });
 
+test('per-device popoutMode follows PWA and phone media, with local overrides independent of layout and pointer', async (t) => {
+  const { createFakeDocument, createFakeWindow, tick } = await import('./helpers/fake-dom.mjs');
+  const { NARROW_MEDIA_QUERY } = await import('../shared/layout-prefs.js');
+  const doc = createFakeDocument();
+  const win = createFakeWindow({ document: doc, origin: 'http://127.0.0.1:8855' });
+  const studioBtn = doc.register('layout-studio-btn', 'button');
+  doc.register('control-panel-pane');
+  const queries = new Map();
+  const events = [];
+  win.matchMedia = (query) => {
+    if (!queries.has(query)) {
+      const listeners = new Set();
+      queries.set(query, {
+        matches: false,
+        addEventListener(type, fn) { if (type === 'change') listeners.add(fn); },
+        removeEventListener(type, fn) { if (type === 'change') listeners.delete(fn); },
+        dispatch() {
+          events.push(query);
+          for (const fn of listeners) fn({ matches: this.matches });
+        },
+      });
+    }
+    return queries.get(query);
+  };
+  function changeMedia(width, height, { coarse = true, standalone = false } = {}) {
+    win.innerWidth = width;
+    win.innerHeight = height;
+    const changes = [];
+    for (const [query, matches] of [
+      [NARROW_MEDIA_QUERY, width <= 820 || (height > width && width <= 1180)],
+      ['(pointer: coarse)', coarse],
+      ['(display-mode: standalone)', standalone],
+      ['(max-width: 600px)', width <= 600],
+    ]) {
+      const media = win.matchMedia(query);
+      if (media.matches !== matches) {
+        media.matches = matches;
+        changes.push(media);
+      }
+    }
+    for (const media of changes) media.dispatch();
+  }
+  const popupUrls = [];
+  win.open = () => ({ location: { replace: (url) => popupUrls.push(url) } });
+  let onCodePop;
+  const api = createApiClient({ fetchImpl: async () => jsonResponse({ ok: true }) });
+  const boot = () => createWorkspaceShell({
+    document: doc, window: win, api,
+    capabilities: { bundles: ['control-panel'] },
+    renderers: {},
+    moduleLoader: async () => ({}),
+    viewLoader: async () => ({ mountControlPanel(options) {
+      onCodePop = options.onCodePop;
+      return { code: {} };
+    } }),
+    socketFactory: (url) => ({ url, close() {} }),
+    watchFactory: (url) => createFakeEventSource(url),
+  });
+  function assertPopoutOff(off, label) {
+    for (const el of [doc.documentElement, doc.body]) {
+      assert.equal(el.classList.contains('ws-popout-off'), off, label);
+    }
+  }
+
+  // iOS standalone is detected even when the display-mode media query is false.
+  changeMedia(1280, 800);
+  win.navigator.standalone = true;
+  let shell = await boot();
+  t.after(() => shell.dispose());
+  assertPopoutOff(true, 'iOS home-screen app');
+  studioBtn.click();
+  const modal = doc.getElementById('layout-studio');
+  assert.ok(modal && !modal.hidden);
+  const note = modal.querySelector('#ls-popout-auto-note');
+  assert.match(note.textContent, /当前隐藏/);
+
+  win.navigator.standalone = false;
+  changeMedia(960, 1440);
+  assert.equal(doc.documentElement.classList.contains('ws-narrow'), true);
+  assertPopoutOff(false, 'Linux tablet in portrait, despite single-pane layout');
+  changeMedia(1280, 800);
+  assertPopoutOff(false, 'Linux tablet in landscape, despite coarse pointer');
+  assert.match(note.textContent, /当前显示/);
+  changeMedia(1440, 900, { coarse: false });
+  assertPopoutOff(false, 'desktop browser');
+  events.length = 0;
+  changeMedia(1440, 900, { coarse: false, standalone: true });
+  assert.deepEqual(events, ['(display-mode: standalone)']);
+  assertPopoutOff(true, 'installed PWA on desktop');
+  assert.match(note.textContent, /当前隐藏/);
+  changeMedia(1440, 900, { coarse: false });
+  assertPopoutOff(false, 'return to browser mode');
+  changeMedia(601, 852);
+  assertPopoutOff(false, 'just above the phone breakpoint');
+  events.length = 0;
+  changeMedia(600, 852);
+  assert.deepEqual(events, ['(max-width: 600px)']);
+  assertPopoutOff(true, 'phone cutoff, without a layout or pointer change');
+  changeMedia(393, 852);
+  assertPopoutOff(true, 'phone');
+  assert.equal(onCodePop(), false);
+
+  function selectMode(mode, off) {
+    const btn = modal.querySelector(`[data-device-popout="${mode}"]`);
+    btn.click();
+    assert.equal(btn.getAttribute('aria-pressed'), 'true');
+    assert.equal(win.localStorage.getItem('ws:popout-mode'), mode);
+    assertPopoutOff(off, mode);
+  }
+  selectMode('show', false);
+  assert.match(note.textContent, /当前隐藏/, 'the note describes auto even when show overrides it');
+  assert.equal(onCodePop(), true, 'show allows code detachment even on a coarse phone');
+  await tick();
+  assert.equal(new URL(popupUrls[0]).searchParams.get('win'), 'code');
+  changeMedia(1280, 800, { coarse: false });
+  selectMode('hide', true);
+  assert.equal(onCodePop(), false, 'hide blocks code detachment on desktop');
+  assert.equal(popupUrls.length, 1);
+  selectMode('auto', false);
+  selectMode('hide', true);
+  shell.dispose();
+  shell = await boot();
+  assertPopoutOff(true, 'persisted hide is read on the next boot');
+});
+
 test('P1-12 (S-28): #codebtn opens code layer independently without loading Bifrost, and closing code does not trap user in Bifrost', async () => {
   const { createFakeDocument, createFakeWindow } = await import('./helpers/fake-dom.mjs');
   const { mountControlPanel } = await import('../views/control-panel-view.js');

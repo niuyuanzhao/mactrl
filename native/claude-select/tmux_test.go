@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -455,7 +456,7 @@ func TestOpenNewResumeToolDirect(t *testing.T) {
 		t.Fatal("openDirect(unknown) should return false")
 	}
 
-	var sawLauncherKill, sawDirectSID, sawToolScript bool
+	var sawLauncherKill, sawDirectSID, sawToolScript, sawFinishExit bool
 	for _, c := range r.calls {
 		s := strings.Join(c, " ")
 		if strings.Contains(s, "kill-window -t @99") {
@@ -467,72 +468,242 @@ func TestOpenNewResumeToolDirect(t *testing.T) {
 		if strings.Contains(s, toolScript) {
 			sawToolScript = true
 		}
+		if strings.Contains(s, "--finish-window-exit") {
+			sawFinishExit = true
+		}
 	}
-	if !sawLauncherKill || !sawDirectSID || !sawToolScript {
-		t.Fatalf("missing expected calls: launcherKill=%v directSID=%v toolScript=%v", sawLauncherKill, sawDirectSID, sawToolScript)
+	if sawLauncherKill {
+		t.Fatal("permanent home launcher @99 must NOT be killed when opening work windows")
+	}
+	if !sawDirectSID || !sawToolScript || !sawFinishExit {
+		t.Fatalf("missing expected calls: directSID=%v toolScript=%v finishExit=%v", sawDirectSID, sawToolScript, sawFinishExit)
 	}
 }
 
 func TestKillWindowAndCompact(t *testing.T) {
-	// Refuse @launcher=1
+	// Refuse window index 0 unconditionally even if unmarked with @proj set
+	r0 := &scriptedRunner{
+		t: t,
+		steps: []fakeStep{
+			{matchCmd("list-windows"), ProcResult{Stdout: []byte("0\t@9\twork0\t/tmp\t0\n")}},
+			{matchPrefix("kill-window", "-t", "@9"), ProcResult{ReturnCode: 0}},
+		},
+	}
+	ctx0 := newTestCtx(t, r0.fn, nil)
+	if killWindow(ctx0, "0") {
+		t.Fatal("killWindow should refuse index 0 unconditionally")
+	}
+
+	// Refuse @launcher=1 at any index
 	r1 := &scriptedRunner{
 		t: t,
 		steps: []fakeStep{
-			{matchCmd("display-message"), ProcResult{Stdout: []byte("@1\tmenu\t\t1\n")}},
+			{matchCmd("list-windows"), ProcResult{Stdout: []byte("2\t@1\tmenu\t\t1\n")}},
 		},
 	}
 	ctx1 := newTestCtx(t, r1.fn, nil)
-	if killWindow(ctx1, "0") {
+	if killWindow(ctx1, "2") {
 		t.Fatal("killWindow should refuse @launcher=1")
 	}
 
-	// Refuse legacy menu window
+	// Refuse legacy menu window without @proj
 	r2 := &scriptedRunner{
 		t: t,
 		steps: []fakeStep{
-			{matchCmd("display-message"), ProcResult{Stdout: []byte("@2\tmenu\t\t\n")}},
+			{matchCmd("list-windows"), ProcResult{Stdout: []byte("2\t@2\tmenu\t\t\n")}},
 		},
 	}
 	ctx2 := newTestCtx(t, r2.fn, nil)
-	if killWindow(ctx2, "0") {
+	if killWindow(ctx2, "2") {
 		t.Fatal("killWindow should refuse legacy menu")
 	}
 
-	// Killing last real window spawns @launcher=1 first
+	// Killing active last real window selects home window @0 and kills @5 (no new-window spawn)
 	r3 := &scriptedRunner{
 		t: t,
 		steps: []fakeStep{
-			{matchCmd("display-message"), ProcResult{Stdout: []byte("@5\twork\t/tmp\t0\n")}},
-			{matchCmd("list-windows"), ProcResult{Stdout: []byte("1\t@5\n")}},
-			{matchCmd("new-window"), ProcResult{Stdout: []byte("@10\n")}},
-			{matchPrefix("set-option", "-w", "-t", "@10", "@launcher", "1"), ProcResult{ReturnCode: 0}},
+			{matchPrefix("list-windows", "-t", "=code:", "-F", "#{window_index}\t#{window_id}\t#{window_name}\t#{@proj}\t#{@launcher}"),
+				ProcResult{Stdout: []byte("0\t@0\tmenu\t\t1\n1\t@5\twork\t/tmp\t0\n")}},
+			{matchPrefix("list-windows", "-t", "=code:", "-F", "#{window_index}\t#{window_id}\t#{window_active}\t#{window_last_flag}\t#{@launcher}"),
+				ProcResult{Stdout: []byte("0\t@0\t0\t1\t1\n1\t@5\t1\t0\t0\n")}},
+			{matchPrefix("select-window", "-t", "@0"), ProcResult{ReturnCode: 0}},
 			{matchPrefix("kill-window", "-t", "@5"), ProcResult{ReturnCode: 0}},
+			{matchPrefix("list-windows", "-t", "=code:", "-F", "#{window_index}\t#{@launcher}"),
+				ProcResult{Stdout: []byte("0\t1\n1\t0\n3\t0\n")}},
+			{matchPrefix("show-options", "-A", "-v", "-t", "=code:", "base-index"), ProcResult{Stdout: []byte("0\n")}},
+			{matchPrefix("move-window", "-r", "-t", "=code"), ProcResult{ReturnCode: 0}},
+			{matchPrefix("wait-for", "-S", "mp_ws_tmux"), ProcResult{ReturnCode: 0}},
 		},
 	}
 	ctx3 := newTestCtx(t, r3.fn, nil)
 	if !killWindow(ctx3, "1") {
 		t.Fatal("killWindow(1) should succeed")
 	}
-	var spawnedLauncher, killedWork bool
+	var spawnedLauncher, selectedHome, killedWork bool
 	for _, c := range r3.calls {
 		s := strings.Join(c, " ")
-		if strings.Contains(s, "set-option -w -t @10 @launcher 1") {
+		if strings.Contains(s, "new-window") {
 			spawnedLauncher = true
+		}
+		if strings.Contains(s, "select-window -t @0") {
+			selectedHome = true
 		}
 		if strings.Contains(s, "kill-window -t @5") {
 			killedWork = true
 		}
 	}
-	if !spawnedLauncher || !killedWork {
-		t.Fatalf("expected launcher spawn before kill: spawned=%v killed=%v", spawnedLauncher, killedWork)
+	if spawnedLauncher || !selectedHome || !killedWork {
+		t.Fatalf("unexpected kill sequence: spawned=%v selectedHome=%v killed=%v", spawnedLauncher, selectedHome, killedWork)
 	}
 
 	if !compactWindows(ctx3) {
-		t.Fatal("compactWindows should succeed")
+		t.Fatal("compactWindows should succeed when home 0 is anchored with base-index 0")
 	}
-	last := strings.Join(r3.calls[len(r3.calls)-1], " ")
-	if !strings.Contains(last, "move-window -r -t =code") {
-		t.Fatalf("unexpected compact call: %s", last)
+	var sawMoveR, sawWaitFor bool
+	for _, c := range r3.calls {
+		s := strings.Join(c, " ")
+		if strings.Contains(s, "move-window -r -t =code") {
+			sawMoveR = true
+		}
+		if strings.Contains(s, "wait-for -S mp_ws_tmux") {
+			sawWaitFor = true
+		}
+	}
+	if !sawMoveR || !sawWaitFor {
+		t.Fatalf("expected move-window -r and wait-for -S: moveR=%v waitFor=%v", sawMoveR, sawWaitFor)
+	}
+
+	// Refuse compacting when base-index is 0 but window 0 is NOT anchored as @launcher=1.
+	rBad := &scriptedRunner{
+		t: t,
+		steps: []fakeStep{
+			{matchPrefix("list-windows", "-t", "=code:", "-F", "#{window_index}\t#{@launcher}"),
+				ProcResult{Stdout: []byte("1\t0\n3\t0\n")}},
+			{matchPrefix("show-options", "-A", "-v", "-t", "=code:", "base-index"), ProcResult{Stdout: []byte("0\n")}},
+		},
+	}
+	ctxBad := newTestCtx(t, rBad.fn, nil)
+	if compactWindows(ctxBad) {
+		t.Fatal("compactWindows should refuse when base-index=0 and home 0 is missing")
+	}
+}
+
+func TestRealTmuxPermanentWindowZeroLifecycle(t *testing.T) {
+	tmuxBin, err := exec.LookPath("tmux")
+	if err != nil {
+		t.Skip("tmux not installed")
+	}
+	tmpDir := t.TempDir()
+	sockDir, err := os.MkdirTemp("/tmp", "csw0-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sockPath := filepath.Join(sockDir, "s.sock")
+	env := map[string]string{
+		"HOME":                      tmpDir,
+		"TMUX_TMPDIR":               sockDir,
+		"CLAUDE_SELECT_TMUX":        tmuxBin,
+		"CLAUDE_SELECT_SOCKET_PATH": sockPath,
+	}
+	ctx, err := NewSelectContext(env, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx.SelfArgv = []string{"/bin/sh", "-c", "sleep 300"}
+	t.Cleanup(func() {
+		ctx.Tmux.OK("kill-server")
+		_ = os.RemoveAll(sockDir)
+	})
+
+	// Bootstrap fresh session at base-index 0 with anchored permanent home window 0.
+	res := ctx.Tmux.runChained(
+		[]string{"start-server"},
+		[]string{"set-option", "-g", "base-index", "0"},
+		[]string{"set-option", "-g", "renumber-windows", "off"},
+		[]string{"new-session", "-d", "-s", "code", "-n", "menu", "--", "sleep", "300"},
+		[]string{"run-shell", "-C", "-t", "=code:0", homeWindowAnchor},
+	)
+	if res.ReturnCode != 0 {
+		t.Fatalf("bootstrap failed: rc=%d stderr=%s", res.ReturnCode, string(res.Stderr))
+	}
+
+	// Empty start has :0 with @launcher=1 and remain-on-exit=on.
+	rows := windowTable(ctx, []string{"#{window_index}", "#{@launcher}", "#{remain-on-exit}"})
+	if len(rows) != 1 || rows[0][0] != "0" || rows[0][1] != "1" || rows[0][2] != "on" {
+		t.Fatalf("unexpected initial home window: %#v", rows)
+	}
+
+	// Opening first 4 work windows lands at 1, 2, 3, 4 while keeping 0 alive.
+	for want := 1; want <= 4; want++ {
+		if !newWorkWindow(ctx, fmt.Sprintf("w%d", want), []string{"sleep", "300"}, tmpDir, "", "", "", false, [2]string{"@proj", tmpDir}) {
+			t.Fatalf("failed to create work window %d", want)
+		}
+	}
+	indices := func() []string {
+		var out []string
+		for _, r := range windowTable(ctx, []string{"#{window_index}"}) {
+			out = append(out, r[0])
+		}
+		return out
+	}
+	if got := strings.Join(indices(), ","); got != "0,1,2,3,4" {
+		t.Fatalf("indices after 4 opens = %q, want 0,1,2,3,4", got)
+	}
+
+	// Killing window 0 must be refused.
+	if killWindow(ctx, "0") {
+		t.Fatal("killWindow(0) must be refused on real tmux")
+	}
+
+	// Focus window 1, then window 2 (so MRU last is 1). Kill active window 2 -> stays on MRU work window 1 (NOT 0).
+	ctx.Tmux.OK("select-window", "-t", "=code:1")
+	ctx.Tmux.OK("select-window", "-t", "=code:2")
+	if !killWindow(ctx, "2") {
+		t.Fatal("killWindow(2) failed")
+	}
+	activeIdx, _ := ctx.Tmux.Out("display-message", "-p", "-t", "=code:", "#{window_index}")
+	if strings.TrimSpace(activeIdx) != "1" {
+		t.Fatalf("active after killing active 2 = %q, want 1", strings.TrimSpace(activeIdx))
+	}
+
+	// Reopening after killing 2 must reuse slot 2 (NOT jump to 5!).
+	if !newWorkWindow(ctx, "reopened", []string{"sleep", "300"}, tmpDir, "", "", "", false, [2]string{"@proj", tmpDir}) {
+		t.Fatal("reopen after killing 2 failed")
+	}
+	if got := strings.Join(indices(), ","); got != "0,1,2,3,4" {
+		t.Fatalf("indices after reopening 2 = %q, want 0,1,2,3,4 (must reuse 2, not 5)", got)
+	}
+
+	// Killing background window 4 while 2 is active must keep focus on 2.
+	if !killWindow(ctx, "4") {
+		t.Fatal("killWindow(4) failed")
+	}
+	activeIdx, _ = ctx.Tmux.Out("display-message", "-p", "-t", "=code:", "#{window_index}")
+	if strings.TrimSpace(activeIdx) != "2" {
+		t.Fatalf("active after killing background 4 = %q, want 2", strings.TrimSpace(activeIdx))
+	}
+
+	// Compacting 0,1,3 after killing 2 keeps 0 at 0 and compresses work windows to 1,2.
+	if !killWindow(ctx, "2") {
+		t.Fatal("killWindow(2) failed")
+	}
+	if !compactWindows(ctx) {
+		t.Fatal("compactWindows failed")
+	}
+	if got := strings.Join(indices(), ","); got != "0,1,2" {
+		t.Fatalf("indices after compact = %q, want 0,1,2", got)
+	}
+
+	// Killing all remaining work windows lands cleanly on permanent home window 0.
+	if !killWindow(ctx, "2") || !killWindow(ctx, "1") {
+		t.Fatal("killing remaining work windows failed")
+	}
+	if got := strings.Join(indices(), ","); got != "0" {
+		t.Fatalf("indices after killing last work window = %q, want 0", got)
+	}
+	activeIdx, _ = ctx.Tmux.Out("display-message", "-p", "-t", "=code:", "#{window_index}")
+	if strings.TrimSpace(activeIdx) != "0" {
+		t.Fatalf("active after killing last work window = %q, want 0", strings.TrimSpace(activeIdx))
 	}
 }
 

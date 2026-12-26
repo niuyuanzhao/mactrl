@@ -78,6 +78,7 @@ class Registry:
     accounts: tuple[Account, ...]
     default_account: str | None = None
     legacy_account: str | None = None
+    retired_slots: tuple[int, ...] = ()
 
     def __post_init__(self) -> None:
         # Entries without a slot gain one in their existing order; account_id,
@@ -85,6 +86,13 @@ class Registry:
         used = {a.slot for a in self.accounts if a.slot > 0}
         if len(used) != sum(a.slot > 0 for a in self.accounts):
             raise AccountError("duplicate slot number")
+        if any(type(slot) is not int or slot <= 0 for slot in self.retired_slots):
+            raise AccountError("retired slots must be positive integers")
+        retired = set(self.retired_slots)
+        if len(retired) != len(self.retired_slots) or used & retired:
+            raise AccountError("retired slots must be unique and cannot be active")
+        object.__setattr__(self, "retired_slots", tuple(sorted(retired)))
+        used.update(retired)
         assigned = []
         next_free = 1
         for account in self.accounts:
@@ -183,12 +191,16 @@ def _account(raw: object) -> Account:
 
 def registry_from_dict(raw: object) -> Registry:
     """Validate a decoded registry document and build the Registry."""
-    if not isinstance(raw, dict) or set(raw) - {"accounts", "default_account", "legacy_account"}:
+    if not isinstance(raw, dict) or set(raw) - {"accounts", "default_account", "legacy_account", "retired_slots"}:
         raise AccountError("invalid account registry")
     entries = raw.get("accounts")
     if not isinstance(entries, list):
         raise AccountError("registry accounts must be an array")
-    return Registry(tuple(_account(item) for item in entries), raw.get("default_account"), raw.get("legacy_account"))
+    retired = raw.get("retired_slots", [])
+    if not isinstance(retired, list):
+        raise AccountError("registry retired_slots must be an array")
+    return Registry(tuple(_account(item) for item in entries), raw.get("default_account"), raw.get("legacy_account"),
+                    tuple(retired))
 
 
 def load_registry(path: Path | None = None, *, env: Mapping[str, str] | None = None) -> Registry:
@@ -209,19 +221,23 @@ def load_registry(path: Path | None = None, *, env: Mapping[str, str] | None = N
 
 
 def next_slot(registry: Registry | None) -> int:
-    """Return the lowest positive slot number not used by registry."""
-    used = set(registry.slot_ids()) if registry else set()
+    """Return the lowest positive number available for both a slot and its generated account ID."""
+    used = {*registry.slot_ids(), *registry.retired_slots} if registry else set()
+    ids = {account.account_id for account in registry.accounts} if registry else set()
     slot = 1
-    while slot in used:
+    while slot in used or f"slot-{slot}" in ids:
         slot += 1
     return slot
 
 
 def serialize(registry: Registry) -> dict:
     """Return the JSON document for registry (paths as strings, explicit slots)."""
-    return {"accounts": [{k: str(v) if isinstance(v, Path) else v for k, v in asdict(a).items()}
-                         for a in registry.accounts],
-            "default_account": registry.default_account, "legacy_account": registry.legacy_account}
+    document = {"accounts": [{k: str(v) if isinstance(v, Path) else v for k, v in asdict(a).items()}
+                             for a in registry.accounts],
+                "default_account": registry.default_account, "legacy_account": registry.legacy_account}
+    if registry.retired_slots:
+        document["retired_slots"] = list(registry.retired_slots)
+    return document
 
 
 def private_directory(path: Path) -> None:

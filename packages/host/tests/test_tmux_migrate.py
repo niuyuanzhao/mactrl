@@ -138,8 +138,8 @@ def test_migration_moves_server_to_anchor_job_and_reopens_windows_by_sid(harness
     assert report.anchor_pid == harness.fake.jobs[f"gui/501/{LABEL}"]
     window = harness.t("display-message", "-p", "-t", "code:3", "#{window_name}|#{@sid}|#{@proj}").stdout.strip()
     assert window == f"某项目|{SID}|{project}"
-    names = harness.t("list-windows", "-t", "code", "-F", "#{window_name}").stdout.split()
-    assert names == ["某项目"], "tool windows are not reopened and the temporary launcher is removed"
+    rows = harness.t("list-windows", "-t", "code", "-F", "#{window_index}|#{window_name}|#{@launcher}").stdout.splitlines()
+    assert rows == ["0|menu|1", "3|某项目|"], "permanent home window 0 stays anchored and tool windows are not reopened"
     calls = harness.calls.read_text()
     assert f"stub.sh|--enter {project} resume {SID}" in calls
     assert "hook|reanchor --wait 10" in calls

@@ -356,6 +356,9 @@ func cmdEnterTmux(ctx *SelectContext, web webClientEnv, execFn ExecFunc) int {
 		time.Sleep(anchorWarnSleep)
 	}
 	noteWebClient(ctx, web, "", 0)
+	if ctx.Tmux.OK("has-session", "-t", "="+ctx.Session) {
+		ensureHomeWindow(ctx)
+	}
 
 	args := clientFeatureArgs(ctx.Env)
 	if ctx.TmuxConf != "" {
@@ -402,8 +405,10 @@ func cmdDefault(ctx *SelectContext, web webClientEnv, execFn ExecFunc) int {
 	if openPopupWithExec(ctx, "", execFn) == 0 {
 		return 0
 	}
-	if ctx.Tmux.OK("select-window", "-t", "="+ctx.Session+":menu") {
-		return 0
+	for _, r := range windowTable(ctx, []string{"#{window_index}", "#{window_id}", "#{@launcher}"}) {
+		if r[0] == "0" && r[2] == "1" && validWindowID(r[1]) && ctx.Tmux.OK("select-window", "-t", r[1]) {
+			return 0
+		}
 	}
 	fmt.Fprintln(os.Stdout, ui("cli.default_hint"))
 	return 0

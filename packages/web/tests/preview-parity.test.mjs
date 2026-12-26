@@ -1064,4 +1064,73 @@ test('pdf canvas fallback renders pages when vectorPages is false and preview.cs
 
   const previewCss = fs.readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../preview/preview.css'), 'utf8');
   assert.doesNotMatch(previewCss, /\.textLayer\b/, 'preview.css must never override vendored pdf_viewer.css .textLayer');
+  assert.match(previewCss, /#pvbody\s*>\s*#tpsplit::before/, 'preview.css must widen #tpsplit hitbox via ::before');
+});
+
+test('#tpsplit uses relative delta on wide hitboxes, ignores second pointer, and rolls back without persisting on pointercancel/lostpointercapture', async () => {
+  const fake = makeFakePdf({ numPages: 2 });
+  const storage = createFakeWindow().localStorage;
+  storage.setItem('tp:split', '60');
+  const { doc, win, view } = makeViewHarness({
+    loadFileSource: async () => ({ kind: 'pdf', doc: fake.pdfDoc, geometry: fake.geometry, ver: 'v1', meta: 'm1' }),
+    storage,
+  });
+  const listeners = new Set();
+  const translateCtrl = {
+    on: true,
+    active: true,
+    mode: 'both',
+    fontSize: 14,
+    flow: doc.createElement('div'),
+    canTranslate: () => true,
+    allowBoth: () => {},
+    setMode(m) { this.mode = m; },
+    setDocument: () => {},
+    progress: () => ({ done: 0, total: 0 }),
+    subscribeState(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+    relayout: () => {},
+    syncPdfParagraphs: () => true,
+    pdfPosition: () => ({ page: 1 }),
+    placePage: () => {},
+  };
+  view.elements.previewRoot.clientWidth = 1000;
+  view.elements.previewBody.getBoundingClientRect = () => ({ left: 0, right: 1000, width: 1000, top: 0, bottom: 800, height: 800 });
+  await view.openAndReloadDocument('docs/a.pdf');
+  view.setTranslateController(translateCtrl);
+  for (const fn of listeners) fn();
+
+  const split = view.elements.translateSplit;
+  assert.equal(split.hidden, false);
+
+  // Off-center grab at x=612: moving +10px adjusts 60% -> 61% without jumping to 62.2%.
+  split.dispatchEvent({ type: 'pointerdown', pointerId: 11, button: 0, isPrimary: true, clientX: 612 });
+  win.dispatch('pointermove', { pointerId: 22, clientX: 200 }); // foreign finger ignored
+  assert.equal(view.elements.previewBody.style.getPropertyValue('--tp-split'), '60%');
+  win.dispatch('pointermove', { pointerId: 11, clientX: 622 });
+  assert.equal(view.elements.previewBody.style.getPropertyValue('--tp-split'), '61%');
+  win.dispatch('pointercancel', { pointerId: 11 });
+  assert.equal(view.elements.previewBody.style.getPropertyValue('--tp-split'), '60%', 'pointercancel restores CSS var');
+  assert.equal(storage.getItem('tp:split'), '60', 'pointercancel must roll back without persisting');
+  assert.equal(split.classList.contains('is-dragging'), false);
+
+  // Genuine drag commits relative delta once (60 + 5 = 65).
+  split.dispatchEvent({ type: 'pointerdown', pointerId: 12, button: 0, isPrimary: true, clientX: 615 });
+  win.dispatch('pointermove', { pointerId: 12, clientX: 665 });
+  win.dispatch('pointerup', { pointerId: 12, clientX: 665 });
+  assert.equal(storage.getItem('tp:split'), '65');
+
+  // Reversed order moves opposite sign (-50px -> +5% -> 70%).
+  view.setBothReversed(true);
+  split.dispatchEvent({ type: 'pointerdown', pointerId: 13, button: 0, isPrimary: true, clientX: 400 });
+  win.dispatch('pointermove', { pointerId: 13, clientX: 350 });
+  win.dispatch('pointerup', { pointerId: 13, clientX: 350 });
+  assert.equal(storage.getItem('tp:split'), '70');
+
+  // Programmatic cancelSplitDrag rolls back active drag without writing storage.
+  split.dispatchEvent({ type: 'pointerdown', pointerId: 14, button: 0, isPrimary: true, clientX: 400 });
+  win.dispatch('pointermove', { pointerId: 14, clientX: 300 });
+  view.cancelSplitDrag();
+  assert.equal(storage.getItem('tp:split'), '70');
+  assert.equal(split.classList.contains('is-dragging'), false);
+  view.dispose();
 });

@@ -24,7 +24,8 @@ _WRAPPER_EXTRAS: dict[str, Any] = {
         "colab-account": {
             "usage": (
                 "colab-account [--registry PATH] [list|accounts|validate|connect|configure-ssh|"
-                "create-runtime|import-adc|auth|--claude-fragment|--wrapper-manifest]"
+                "remove --slot N [--default M]|create-runtime|import-adc|auth|"
+                "--claude-fragment|--wrapper-manifest]"
             )
         },
         "colab-keepalive": {"usage": "colab-keepalive [install | uninstall | status]"},

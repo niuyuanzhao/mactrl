@@ -1168,6 +1168,7 @@ func (wb *Workbench) handleMsg(m uiMsg) {
 		}
 		wb.triggerDirsAsync("")
 	case msgKillDone:
+		wb.state.ActionBusy = false
 		if m.ok {
 			wb.notify(ui("notify.kill_done", "index", m.winIdx, "title", m.winTitle), "info")
 		} else {
@@ -1479,6 +1480,10 @@ func (wb *Workbench) submitConfirmModal() {
 	cfg := wb.state.Confirm
 	wb.state.Modal = ModalNone
 	if cfg.ActionKind == "kill" {
+		if wb.state.ActionBusy {
+			return
+		}
+		wb.state.ActionBusy = true
 		idx, title := cfg.WindowIndex, cfg.WindowTitle
 		go func() {
 			ok, detail := wb.ops.Action("killwin", idx)

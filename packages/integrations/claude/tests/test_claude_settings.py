@@ -499,3 +499,66 @@ def test_generic_external_fragments_from_dicts_and_fragment_dirs(tmp_path, capsy
     after = json.loads(settings_path.read_text(encoding="utf-8"))
     assert "hooks" not in after and "permissions" not in after
     capsys.readouterr()
+
+
+def test_integration_settings_env_reconciles_and_rejects_secrets(tmp_path, capsys):
+    from mpclaude.integration_settings import load_settings_file
+
+    plain = _ctx(tmp_path)
+    assert "integration-env" not in claude_profile.owner_names(plain)
+    assert claude_profile.declarations(plain, only=("integration-env",))[0].values == ()
+
+    cfg_file = tmp_path / "integration.yaml"
+    cfg_file.write_text(
+        "settings_env:\n"
+        "  CLAUDE_CODE_SILENT_TURN_REMINDER: '1'\n"
+        "  CLAUDE_CODE_SILENT_TURN_REMINDER_SECONDS: 45\n",
+        encoding="utf-8",
+    )
+    loaded = load_settings_file(cfg_file)
+    assert loaded.settings_env == {
+        "CLAUDE_CODE_SILENT_TURN_REMINDER": "1",
+        "CLAUDE_CODE_SILENT_TURN_REMINDER_SECONDS": "45",
+    }
+
+    configured = claude_profile.SetupContext(bin_dir=tmp_path / "bin", settings_env=loaded.settings_env)
+    assert "integration-env" in claude_profile.owner_names(configured)
+
+    settings_path = tmp_path / "settings.json"
+    base_args = [
+        "--settings", str(settings_path),
+        "--bin-dir", str(tmp_path / "bin"),
+        "--integration-settings", str(cfg_file),
+        "--only", "integration-env",
+    ]
+    assert claude_setup.main(["apply", *base_args, "--check"]) == 1
+    assert claude_setup.main(["apply", *base_args]) == 0
+    written = json.loads(settings_path.read_text(encoding="utf-8"))
+    assert written["env"] == {
+        "CLAUDE_CODE_SILENT_TURN_REMINDER": "1",
+        "CLAUDE_CODE_SILENT_TURN_REMINDER_SECONDS": "45",
+    }
+    assert claude_setup.main(["apply", *base_args, "--check"]) == 0
+
+    # Manual override (e.g. WebUI edit) is protected unless --replace is passed.
+    written["env"]["CLAUDE_CODE_SILENT_TURN_REMINDER_SECONDS"] = "60"
+    settings_path.write_text(json.dumps(written), encoding="utf-8")
+    assert claude_setup.main(["apply", *base_args]) == 1
+    assert json.loads(settings_path.read_text(encoding="utf-8"))["env"]["CLAUDE_CODE_SILENT_TURN_REMINDER_SECONDS"] == "60"
+    assert claude_setup.main(["apply", *base_args, "--replace"]) == 0
+    assert json.loads(settings_path.read_text(encoding="utf-8"))["env"]["CLAUDE_CODE_SILENT_TURN_REMINDER_SECONDS"] == "45"
+
+    assert claude_setup.main(["remove", *base_args]) == 0
+    assert json.loads(settings_path.read_text(encoding="utf-8")).get("env", {}) == {}
+    capsys.readouterr()
+
+    for bad_yaml in (
+        "settings_env:\n  ANTHROPIC_API_KEY: 'abc'\n",
+        "settings_env:\n  CANVAS_TOKEN: 'abc'\n",
+        "settings_env:\n  CLAUDE_CODE_FLAG: true\n",
+        "settings_env:\n  bad_lower: '1'\n",
+    ):
+        bad = tmp_path / "bad.yaml"
+        bad.write_text(bad_yaml, encoding="utf-8")
+        with pytest.raises(ValueError):
+            load_settings_file(bad)

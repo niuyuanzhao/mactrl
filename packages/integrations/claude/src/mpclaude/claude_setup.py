@@ -291,6 +291,7 @@ def _context(args: argparse.Namespace, *, integration: Any | None = None) -> Set
         external_fragments=fragments,
         fragment_dirs=frag_dirs,
         memory_dir=cfg.memory_dir,
+        settings_env=dict(cfg.settings_env),
     )
 
 

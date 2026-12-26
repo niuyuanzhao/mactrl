@@ -451,13 +451,14 @@ def test_real_slimmed_workstation_yaml_resolves_all_plugin_services_and_56_phase
     assert profile.service_modules["org.macos-platform.cpa-overrides"] == "gateway-cutover"
     assert profile.service_modules["org.macos-platform.rime-rerank"] == "rime"
 
-    # All 56 phases resolve in exact W2 DAG order with 0 ignored edges (SM-02 adds the read-only ssh-sshd probe).
+    # All 57 phases resolve in exact W2 DAG order with 0 ignored edges (SM-02 adds ssh-sshd; claude-env adds settings_env).
     plan = plan_phase_order(PHASES, resolved.phases)
     assert plan.ignored_edges == ()
-    assert len(plan.phases) == 56
+    assert len(plan.phases) == 57
 
     # vars overrides on claude-md and inkscape remove the need for copied external_phases.
     by_phase = {p.name: p for p in resolved.phases}
+    assert "claude-env" in by_phase
     assert "--legacy-block-name" in by_phase["claude-md"].argv
     assert "MacOSConfigs" in by_phase["claude-md"].argv
     assert "--extension-id" in by_phase["inkscape"].argv

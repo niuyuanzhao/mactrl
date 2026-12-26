@@ -140,6 +140,20 @@ phases:
     env:
       MPCLAUDE_SETTINGS: "{vars.claude_settings}"
       MACTRL_STATE_DIR: "{state_dir}"
+  - name: claude-env
+    entrypoint: mpclaude.phases:run_env_phase
+    kind: step
+    title: Declared Claude environment entries
+    description: Reconcile non-secret settings_env entries from integration.yaml
+    argv: [mpclaude-setup, apply, --only, integration-env]
+    when_installed: mpclaude-setup
+    after: [claude-subagents]
+    before: [host]
+    dry_run_args: [--dry-run]
+    json_args: [--json]
+    env:
+      MPCLAUDE_SETTINGS: "{vars.claude_settings}"
+      MACTRL_STATE_DIR: "{state_dir}"
   - name: claude-artifact-optout
     entrypoint: mpclaude.phases:run_artifact_optout_phase
     kind: step
@@ -298,6 +312,13 @@ commands:
     argv: [mpclaude-setup, manage, subagent-routing]
     when_installed: mpclaude-setup
     description: Subagent routing env and retired symlink cleanup
+    env:
+      MPCLAUDE_SETTINGS: "{vars.claude_settings}"
+      MACTRL_STATE_DIR: "{state_dir}"
+  claude-env:
+    argv: [mpclaude-setup, manage, integration-env]
+    when_installed: mpclaude-setup
+    description: Declared non-secret Claude settings.json environment entries
     env:
       MPCLAUDE_SETTINGS: "{vars.claude_settings}"
       MACTRL_STATE_DIR: "{state_dir}"

@@ -35,6 +35,7 @@ _WRAPPER_EXTRAS: dict[str, Any] = {
             "env": dict(_CLAUDE_ENV),
         },
         "claude-subagents": {"after": "claude-md", "before": "host", "env": dict(_CLAUDE_ENV)},
+        "claude-env": {"after": "claude-subagents", "before": "host", "env": dict(_CLAUDE_ENV)},
         "claude-artifact-optout": {"after": "claude-subagents", "before": "host", "env": dict(_CLAUDE_ENV)},
         "claude-knowledge": {"after": "claude-artifact-optout", "before": "host", "env": dict(_CLAUDE_ENV)},
         "claude-kill-guard": {"after": "claude-knowledge", "before": "host", "env": dict(_CLAUDE_ENV)},
@@ -51,7 +52,7 @@ _WRAPPER_EXTRAS: dict[str, Any] = {
             "env": dict(_CLAUDE_ENV),
         }
         for name in (
-            "claude-mcp", "claude-md", "claude-auto-mode", "claude-subagents", "claude-knowledge",
+            "claude-mcp", "claude-md", "claude-auto-mode", "claude-subagents", "claude-env", "claude-knowledge",
             "claude-keybindings", "claude-bg-isolation", "claude-autoupdater", "claude-deeplink",
             "claude-feedback-optout", "claude-artifact-optout", "claude-status", "claude-request-timeout",
             "claude-gateway-hints", "model-drift", "claude-notify", "claude-explain-hook",

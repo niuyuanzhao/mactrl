@@ -675,3 +675,33 @@ def test_claude_install_service_defers_replacement_when_retired_legacy_is_deferr
     assert not (agents / "org.macos-platform.yolonot-keep-approvals.plist").exists()
 
 
+def test_claude_env_phase_and_command_reconcile_declared_settings_env(machine, monkeypatch) -> None:
+    from mpclaude import manifest
+
+    wm = manifest.wrapper_manifest()
+    phases_by_name = {p["name"]: p for p in wm["phases"]}
+    phase = phases_by_name["claude-env"]
+    assert phase["argv"] == ["mpclaude-setup", "apply", "--only", "integration-env"]
+    assert phase["after"] == "claude-subagents"
+    assert phase["before"] == "host"
+    assert "claude-env" in wm["commands"]
+
+    # Without settings_env configured, the phase skips cleanly.
+    assert phases.run_env_phase(machine.profile, dry_run=True)["status"] == "skipped"
+
+    cfg = machine.home / "private-integration.yaml"
+    cfg.write_text(
+        "settings_env:\n"
+        "  CLAUDE_CODE_SILENT_TURN_REMINDER: '1'\n"
+        "  CLAUDE_CODE_SILENT_TURN_REMINDER_SECONDS: '45'\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("MPCLAUDE_SETTINGS", str(cfg))
+
+    assert phases.run_env_phase(machine.profile, dry_run=True)["status"] == "changed"
+    assert phases.run_env_phase(machine.profile, dry_run=False)["status"] == "changed"
+    assert phases.run_env_phase(machine.profile, dry_run=False)["status"] == "ok"
+    data = json.loads((machine.home / ".claude" / "settings.json").read_text(encoding="utf-8"))
+    assert data["env"]["CLAUDE_CODE_SILENT_TURN_REMINDER"] == "1"
+    assert data["env"]["CLAUDE_CODE_SILENT_TURN_REMINDER_SECONDS"] == "45"
+    assert commands.macctl_command(machine.profile, "claude-env", ["--check"]) == 0

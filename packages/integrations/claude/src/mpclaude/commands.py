@@ -16,6 +16,7 @@ from .services import install_service, uninstall_service
 SETTINGS_COMMANDS = {
     "claude-auto-mode": "auto-mode-bridge",
     "claude-subagents": "subagent-routing",
+    "claude-env": "integration-env",
     "claude-bg-isolation": "bg-isolation",
     "claude-autoupdater": "autoupdater",
     "claude-deeplink": "deeplink",

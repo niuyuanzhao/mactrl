@@ -40,6 +40,7 @@ def setup_context(settings: ClaudeIntegrationSettings) -> SetupContext:
         gateway_url=settings.gateway_url,
         extra_markers=dict(settings.legacy_markers),
         memory_dir=settings.memory_dir,
+        settings_env=dict(settings.settings_env),
     )
 
 
@@ -118,6 +119,14 @@ def run_subagents_phase(profile: Any, *, dry_run: bool) -> Result:
 def run_artifact_optout_phase(profile: Any, *, dry_run: bool) -> Result:
     """Artifact tool opt-out."""
     return apply_owners(("artifact-optout",), dry_run=dry_run, settings=resolve_settings(profile))
+
+
+def run_env_phase(profile: Any, *, dry_run: bool) -> Result:
+    """Declared non-secret environment entries from the Claude integration settings file."""
+    settings = resolve_settings(profile)
+    if not settings.settings_env:
+        return _result("skipped", "settings_env is not configured in the Claude integration settings")
+    return apply_owners(("integration-env",), dry_run=dry_run, settings=settings)
 
 
 def run_kill_guard_phase(profile: Any, *, dry_run: bool) -> Result:

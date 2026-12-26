@@ -8,6 +8,7 @@ optional; phases that need a missing value report ``skipped`` with the field nam
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -31,6 +32,13 @@ _PATH_FIELDS = (
 )
 
 
+_ENV_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,127}$")
+_SECRET_ENV_KEY_RE = re.compile(
+    r"(?:^|_)(?:TOKEN|KEY|SECRET|PASSWORD|PASSWD|AUTH|COOKIE|CREDENTIAL)S?(?:_|$)",
+    re.ASCII,
+)
+
+
 class ClaudeIntegrationSettings(BaseModel):
     """Paths and loopback URLs the Claude phases need; nothing here is secret."""
 
@@ -47,11 +55,34 @@ class ClaudeIntegrationSettings(BaseModel):
     knowledge_vault: Path | None = None
     workspace_bundle_settings: Path | None = None
     memory_dir: Path | None = None
+    settings_env: dict[str, str] = Field(default_factory=dict)
 
     @field_validator("memory_dir")
     @classmethod
     def _plain_path(cls, value: Path | None) -> Path | None:
         return None if value is None else Path(os.path.abspath(value.expanduser()))
+
+    @field_validator("settings_env", mode="before")
+    @classmethod
+    def _clean_settings_env(cls, value: Any) -> dict[str, str]:
+        if value is None:
+            return {}
+        if not isinstance(value, Mapping):
+            raise ValueError("settings_env must be a mapping of environment names to values.")
+        out: dict[str, str] = {}
+        for raw_key, raw_val in value.items():
+            key = str(raw_key).strip()
+            if not _ENV_KEY_RE.fullmatch(key):
+                raise ValueError(f"Invalid settings_env key: {raw_key!r}")
+            if _SECRET_ENV_KEY_RE.search(key):
+                raise ValueError(f"settings_env must not hold secrets: {key}")
+            if isinstance(raw_val, bool) or not isinstance(raw_val, (str, int)):
+                raise ValueError(f"settings_env.{key} must be a non-empty string or integer.")
+            text = str(raw_val).strip()
+            if not text:
+                raise ValueError(f"settings_env.{key} must not be empty.")
+            out[key] = text
+        return out
 
     @field_validator("workspace_url", "gateway_url")
     @classmethod
@@ -60,8 +91,6 @@ class ClaudeIntegrationSettings(BaseModel):
             raise ValueError("Hook and audit URLs must be loopback http URLs.")
         return value.rstrip("/")
 
-
-import re
 
 _PLACEHOLDER_RE = re.compile(r"\{(home|config_dir|state_dir)\}")
 _FIELD_ALIASES = {

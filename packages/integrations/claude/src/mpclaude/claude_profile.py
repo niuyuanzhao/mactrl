@@ -61,6 +61,7 @@ class SetupContext:
     kill_guard_python: str = DEFAULT_SYSTEM_PYTHON
     kill_guard_script: Path | None = None
     memory_dir: Path | None = None
+    settings_env: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if not Path(self.bin_dir).is_absolute():
@@ -76,6 +77,7 @@ class SetupContext:
             object.__setattr__(self, "kill_guard_script", script)
         object.__setattr__(self, "external_fragments", tuple(self.external_fragments))
         object.__setattr__(self, "fragment_dirs", tuple(Path(p) for p in self.fragment_dirs))
+        object.__setattr__(self, "settings_env", {str(k): str(v) for k, v in self.settings_env.items()})
 
     def command(self, name: str, *args: str) -> str:
         return " ".join(shlex.quote(part) for part in (str(Path(self.bin_dir) / name), *args))
@@ -350,6 +352,20 @@ def _external_declarations(ctx: SetupContext) -> dict[str, SettingsDeclaration]:
     return decls
 
 
+def integration_env_declaration(ctx: SetupContext) -> SettingsDeclaration:
+    """Declared non-secret environment entries from the Claude integration settings file."""
+    return _env(
+        "integration-env",
+        "Declared Claude environment entries",
+        *(ValueRule(("env", key), value) for key, value in sorted(ctx.settings_env.items())),
+    )
+
+
+def _default_env(ctx: SetupContext) -> tuple[str, ...]:
+    base = tuple(decl.owner for decl in env_optout_declarations(ctx))
+    return (*base, "integration-env") if ctx.settings_env else base
+
+
 def _default_hooks(ctx: SetupContext) -> tuple[str, ...]:
     """Built-in hook owners installed without being named: memory only once a folder for it is configured."""
     return tuple(owner for owner in HOOK_FACTORIES if owner != "memory" or ctx.memory_dir is not None)
@@ -358,7 +374,7 @@ def _default_hooks(ctx: SetupContext) -> tuple[str, ...]:
 def owner_names(ctx: SetupContext) -> tuple[str, ...]:
     """All declaration owners in install order (built-in hooks, external fragments, env opt-outs)."""
     ext = _external_declarations(ctx)
-    return (*_default_hooks(ctx), *ext, *(decl.owner for decl in env_optout_declarations(ctx)))
+    return (*_default_hooks(ctx), *ext, *_default_env(ctx))
 
 
 def declarations(ctx: SetupContext, *, only: Sequence[str] = (), skip: Sequence[str] = (),
@@ -368,12 +384,12 @@ def declarations(ctx: SetupContext, *, only: Sequence[str] = (), skip: Sequence[
     ``removing`` covers owners that are no longer configured, so an uninstall leaves nothing behind.
     """
     ext = _external_declarations(ctx)
-    env = {decl.owner: decl for decl in env_optout_declarations(ctx)}
+    env = {decl.owner: decl for decl in (*env_optout_declarations(ctx), integration_env_declaration(ctx))}
     known = (*HOOK_FACTORIES, *ext, *env)
     unknown = (set(only) | set(skip)) - set(known)
     if unknown:
         raise ValueError("Unknown settings owners: " + ", ".join(sorted(unknown)))
-    default = known if removing else (*_default_hooks(ctx), *ext, *env)
+    default = known if removing else (*_default_hooks(ctx), *ext, *_default_env(ctx))
     wanted = [owner for owner in known if owner in (only or default) and owner not in skip]
     out: list[SettingsDeclaration] = []
     for owner in wanted:

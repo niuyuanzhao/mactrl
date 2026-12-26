@@ -1335,3 +1335,34 @@ def test_cpa_proxy_forwards_delete_json_body_and_v8_management_auth(tmp_path: Pa
             }]
 
     asyncio.run(run())
+
+
+def test_subport_proxy_blocks_path_traversal_and_normalizes_header_rules(tmp_path: Path) -> None:
+    """Path traversal must not trick prefix-scoped secret injection into leaking keys to other paths."""
+    from mpworkspace.proxy.settings import HeaderInjection
+
+    rule = HeaderInjection(header="Authorization", value_prefix="Bearer ", path_prefix="/v0/management")
+    assert rule.applies("/v0/management/config") is True
+    assert rule.applies("//v0/management/config") is True
+    assert rule.applies("/./v0/management/config") is True
+    assert rule.applies("/v0/management/../v1/models") is False
+    assert rule.applies("/v0/management/%2e%2e/v1/models") is False
+    assert rule.applies("/v0/management/%252e%252e/v1/models") is False
+
+    env = _secret_file(tmp_path, "cpa.env", "CPA_MANAGEMENT_KEY=cpa-mgmt-secret\n")
+    config = _config(tmp_path, {"cpa_management_key": _dotenv_ref(env, "cpa-key", "CPA_MANAGEMENT_KEY"), "cpa_auto_login": False})
+    seen: list[dict[str, Any]] = []
+
+    class _Echo(web.RequestHandler):
+        def get(self) -> None:
+            seen.append({"path": self.request.path, "auth": self.request.headers.get("Authorization")})
+            self.write("ok")
+
+    async def run() -> None:
+        async with _proxy_stack(config, "cpa", web.Application([(r"/.*", _Echo)])) as (client, base, _, _):
+            for bad_path in ("/v0/management/%2e%2e/v1/models", "/v0/management/..%2fv1/models"):
+                resp = await _get(client, base + bad_path, _cookie(config), headers=_SUBRESOURCE)
+                assert resp.code == 400, bad_path
+            assert seen == []
+
+    asyncio.run(run())

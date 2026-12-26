@@ -301,7 +301,8 @@ class DocumentConverter:
         cmd = [sys.executable, "-B", "-P", script, input_name, str(directory / "document.html")]
         if py_path:
             cmd = ["/usr/bin/env", f"PYTHONPATH={py_path}", *cmd]
-        result = self._run(cmd, cwd=directory, timeout=_PROFILES["mhtml_html"].timeout)
+        argv = self._guard(cmd)
+        result = self._run(argv, cwd=directory, timeout=_PROFILES["mhtml_html"].timeout)
         if result.timed_out:
             raise ConversionError(message("mhtml.timeout", seconds=int(_PROFILES["mhtml_html"].timeout)))
         if result.returncode == _MHTML_NO_HTML:

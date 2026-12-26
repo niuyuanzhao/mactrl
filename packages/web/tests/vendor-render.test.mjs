@@ -1433,3 +1433,40 @@ test('projectSvgTree enforces separate raw-doc vs diagram policies, namespace/re
   const noParserMd = createMarkdownDom({ document: doc1, DOMParser: null });
   assert.equal(noParserMd.svgNodeFromText('<svg><rect width="5"/></svg>'), null);
 });
+
+test('sanitizeHtmlMarkup strips <style> inside embedded <svg> while preserving safe SVG shapes', () => {
+  const dirty = '<p>ok</p><svg viewBox="0 0 10 10"><style>body{display:none!important}</style><path d="M0 0L5 5"/></svg>';
+  const cleanTok = sanitizeHtmlMarkup(dirty);
+  assert.doesNotMatch(cleanTok, /<style/i);
+  assert.doesNotMatch(cleanTok, /display\s*:\s*none/i);
+  assert.match(cleanTok, /<svg viewBox="0 0 10 10"><path d="M0 0L5 5"\/><\/svg>/);
+
+  // DOMParser path also enforces SVG_POLICY_MD_SVG (no <style>).
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+  const makeNode = (localName, ns, attrs = [], children = []) => ({
+    nodeType: 1, localName, tagName: localName, namespaceURI: ns, attributes: attrs, childNodes: children,
+    get textContent() { return children.map((c) => c.nodeValue ?? c.textContent ?? '').join(''); },
+  });
+  const txt = (v) => ({ nodeType: 3, nodeValue: v, textContent: v });
+  const fakeDoc = {
+    defaultView: {
+      DOMParser: class {
+        parseFromString() {
+          return {
+            body: {
+              childNodes: [
+                makeNode('svg', SVG_NS, [{ name: 'viewBox', value: '0 0 10 10' }], [
+                  makeNode('style', SVG_NS, [], [txt('body{display:none}')]),
+                  makeNode('path', SVG_NS, [{ name: 'd', value: 'M0 0L5 5' }], []),
+                ]),
+              ],
+            },
+          };
+        }
+      },
+    },
+  };
+  const cleanDom = sanitizeHtmlMarkup(dirty, { document: fakeDoc });
+  assert.doesNotMatch(cleanDom, /<style/i);
+  assert.match(cleanDom, /<path d="M0 0L5 5"\/>/);
+});

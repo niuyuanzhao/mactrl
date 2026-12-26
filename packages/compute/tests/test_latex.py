@@ -91,3 +91,17 @@ def test_build_graph_spec_witness_and_non_plottable_rejection() -> None:
     assert len(spec["curves"]) == 2
     assert spec["curves"][1]["dashed"] is True
     assert spec["curves"][1]["dash"] == [5, 4]
+
+
+def test_parse_real_float_blocks_code_execution(tmp_path: Path) -> None:
+    """_parse_real_float must parse numbers/mpc safely without eval-based sympy.sympify."""
+    from mpcompute.latex import _parse_real_float
+
+    sentinel = tmp_path / "pwned"
+    payload = f"__import__('pathlib').Path({str(sentinel)!r}).write_text('pwn')"
+    assert _parse_real_float(payload) is None
+    assert not sentinel.exists()
+    assert _parse_real_float("-2.5") == -2.5
+    assert _parse_real_float("mpc('1.5', '0.0')") == 1.5
+    assert _parse_real_float("sqrt(9)") == 3.0
+    assert _parse_real_float("1+2*I") is None

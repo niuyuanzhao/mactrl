@@ -1330,7 +1330,7 @@ export function projectSvgTree(node, policy = SVG_POLICY_MARKUP, sink = SVG_STRI
   return sink.element(emitTag, localLower, filtered, children);
 }
 
-function sanitizeSvgTokens(tokens) {
+function sanitizeSvgTokens(tokens, { allowStyle = true } = {}) {
   let rootStart = -1;
   for (let idx = 0; idx < tokens.length; idx++) {
     const t = tokens[idx];
@@ -1412,7 +1412,7 @@ function sanitizeSvgTokens(tokens) {
     if (tok.type === 'open') {
       // Reject any namespaced element (e.g. <x:script>, <html:iframe>). Only unprefixed SVG tags allowed.
       const allowedNs = !prefix;
-      if (!allowedNs || !SVG_ALLOWED_TAGS.has(localLower)) {
+      if (!allowedNs || !SVG_ALLOWED_TAGS.has(localLower) || (localLower === 'style' && !allowStyle)) {
         if (!tok.selfClosing) {
           skipDepth = 1;
           skipTag = localLower;
@@ -1551,7 +1551,7 @@ function serializeSanitizedHtmlNode(node) {
 
   const localLower = String(node.localName ?? node.tagName ?? '').toLowerCase();
   if (localLower === 'svg') {
-    return projectSvgTree(node, SVG_POLICY_MARKUP, SVG_STRING_SINK, true);
+    return projectSvgTree(node, SVG_POLICY_MD_SVG, SVG_STRING_SINK, true);
   }
   if (HTML_RAW_DROP_SUBTREE_TAGS.has(localLower)) return '';
   if (!HTML_ALLOWED_TAGS.has(localLower)) {
@@ -1639,7 +1639,7 @@ function sanitizeHtmlWithTokenizer(html) {
             if (subInfo.localLower === 'svg') depth--;
           }
         }
-        out += sanitizeSvgTokens(subTokens);
+        out += sanitizeSvgTokens(subTokens, { allowStyle: false });
         continue;
       }
 

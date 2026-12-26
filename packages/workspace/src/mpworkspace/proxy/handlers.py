@@ -52,7 +52,13 @@ from mpworkspace.proxy.headers import (
     secrets_needed,
 )
 from mpworkspace.proxy.inject import RewriteRequest, _mime, pop_query_param, rewrite_body
-from mpworkspace.proxy.settings import HeaderInjection, SubPortProxySpec, SubPortSettings
+from mpworkspace.proxy.settings import (
+    HeaderInjection,
+    SubPortProxySpec,
+    SubPortSettings,
+    _canonical_proxy_path,
+    _has_proxy_path_traversal,
+)
 from mpworkspace.ui_text import ui_text
 
 CODE_INST_PARAM = "ws_code_inst"
@@ -337,22 +343,26 @@ class _HttpProxyHandler(_SubPortBaseHandler):
         request = self.request
         path = request.path
         uri = request.uri or "/"
+        if _has_proxy_path_traversal(path):
+            self._fail_text(400, "invalid path\n")
+            return
+        norm_path = _canonical_proxy_path(path)
         accept = request.headers.get("Accept") or ""
         if spec.name == "code":
             _, uri = pop_query_param(uri, CODE_INST_PARAM)
         seed_ref = ctx.settings.cpa_management_key if spec.name == "cpa" and ctx.settings.cpa_auto_login else None
-        refs = list(secrets_needed(ctx.rules, path, websocket=False))
+        refs = list(secrets_needed(ctx.rules, norm_path, websocket=False))
         if seed_ref is not None and seed_ref not in refs:
             refs.append(seed_ref)
         resolved = await resolve_secrets(ctx.broker, refs)
         seed = resolved.get(seed_ref) if seed_ref is not None else None
         rewrite = RewriteRequest(
-            name=spec.name, method=request.method, path=path, uri=request.uri or "/",
+            name=spec.name, method=request.method, path=norm_path, uri=request.uri or "/",
             cpa_seed_key=seed.reveal() if seed is not None else None,
         )
         # Admin upstreams only see the server-held session, never browser cookies.
         headers = _build_forwarded_headers(
-            request.headers, spec, ctx.broker, path=path, rules=ctx.rules, resolved=resolved,
+            request.headers, spec, ctx.broker, path=norm_path, rules=ctx.rules, resolved=resolved,
             strip_forwarded=spec.name == "cpa", keep_cookie=ctx.admin_session is None,
         )
         drop_headers(headers, rewrite.conditional_headers_to_drop(accept, request.headers.get("Sec-Fetch-Dest") or ""))
@@ -608,8 +618,13 @@ class _WsProxyHandler(websocket.WebSocketHandler):
                 self.close(code=4409, reason="taken over")
                 return
         path = self.request.path
+        if _has_proxy_path_traversal(path):
+            self._release_code_instance()
+            self.close(code=4400, reason="invalid path")
+            return
+        norm_path = _canonical_proxy_path(path)
         try:
-            resolved = await resolve_secrets(ctx.broker, secrets_needed(ctx.rules, path, websocket=True))
+            resolved = await resolve_secrets(ctx.broker, secrets_needed(ctx.rules, norm_path, websocket=True))
             from mpworkspace.auth import strip_workspace_cookies
             cookie = strip_workspace_cookies(self.request.headers.get("Cookie") or "") or None
             if ctx.admin_session is not None:
@@ -622,7 +637,7 @@ class _WsProxyHandler(websocket.WebSocketHandler):
             self._release_code_instance()
             self.close(code=1011, reason="Upstream credential unavailable.")
             return
-        headers = build_ws_upstream_headers(ctx.rules, ctx.broker, path, resolved=resolved, cookie=cookie)
+        headers = build_ws_upstream_headers(ctx.rules, ctx.broker, norm_path, resolved=resolved, cookie=cookie)
         try:
             upstream = await websockets.connect(
                 _proxy_target_url(ctx.spec.upstream_url, uri, websocket=True),

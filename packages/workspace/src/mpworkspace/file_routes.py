@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import os
 from pathlib import Path
+import stat
 from typing import Any
 
 from tornado import iostream, web
@@ -75,7 +76,13 @@ class _FileHandler(BaseHandler):
             self.finish(failure)
             return
         download = self.get_query_argument("dl", "") == "1"
-        plan = await pool.submit(files.delivery_plan, target, download, self.get_query_argument("as", ""), timeout=120)
+        try:
+            plan = await pool.submit(files.delivery_plan, target, download, self.get_query_argument("as", ""), timeout=120)
+        except PermissionError:
+            self.set_status(403)
+            self.set_header("Content-Type", "text/plain; charset=utf-8")
+            self.finish("forbidden")
+            return
         for name, value in plan["headers"].items():
             self.set_header(name, value)
         if plan.get("status", 200) == 200:
@@ -85,7 +92,13 @@ class _FileHandler(BaseHandler):
         if "body" in plan:
             self.finish(plan["body"])
             return
-        await self._send_binary(Path(plan["path"]), plan["size"], plan.get("ver", ""))
+        try:
+            await self._send_binary(Path(plan["path"]), plan["size"], plan.get("ver", ""))
+        except PermissionError:
+            if not self._headers_written:
+                self.set_status(403)
+                self.set_header("Content-Type", "text/plain; charset=utf-8")
+                self.finish("forbidden")
 
     async def _send_binary(self, path: Path, size: int, ver: str) -> None:
         etag = f'"{ver}"' if ver else None
@@ -103,9 +116,21 @@ class _FileHandler(BaseHandler):
         await self._stream(path, start, length)
         self.finish()
 
+    @staticmethod
+    def _open_regular(path: Path):
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(path, flags)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise PermissionError("not a regular file")
+            return os.fdopen(fd, "rb")
+        except BaseException:
+            os.close(fd)
+            raise
+
     async def _stream(self, path: Path, start: int, length: int) -> None:
         pool = self.settings["workspace_pool"]
-        handle = await pool.submit(open, path, "rb", timeout=15)
+        handle = await pool.submit(self._open_regular, path, timeout=15)
         try:
             if start:
                 await pool.submit(handle.seek, start, timeout=15)

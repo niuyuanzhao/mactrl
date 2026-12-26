@@ -139,10 +139,17 @@ def test_mhtml_inlines_archived_parts_and_keeps_unarchived_references(tmp_path: 
         "body{color:red}\r\n--B--\r\n"
     )
     (tmp_path / "page.mhtml").write_text(archive, encoding="utf-8")
-    converter = DocumentConverter(tmp_path, tmp_path / "cache")
+    wrapped_cmds: list[list[str]] = []
+
+    def record_wrap(argv):
+        wrapped_cmds.append(list(argv))
+        return list(argv)
+
+    converter = DocumentConverter(tmp_path, tmp_path / "cache", wrap=record_wrap)
     html = Path(converter.convert("page.mhtml", "mhtml_html").path).read_text(encoding="utf-8")
     assert "data:text/css;base64," in html
     assert 'src="https://cdn.example/remote.png"' in html
+    assert len(wrapped_cmds) == 1 and any(arg.endswith("_mhtml.py") for arg in wrapped_cmds[0])
 
 
 def test_dataless_office_document_is_materialized_before_conversion(

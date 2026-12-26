@@ -105,11 +105,27 @@ export function askConfirm(kit, host, message, okLabel, detail) {
 /** Cancel any pending confirmation bar owned by the Explainer host. */
 export const cancelConfirm = (host) => { if (host) cancelInlineConfirmation(host); };
 
+function isSafeZoomImageUrl(rawUrl) {
+  if (typeof rawUrl !== 'string') return false;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || /[\x00-\x1f\x7f\\]/.test(trimmed)) return false;
+  if (trimmed.startsWith('//')) return false;
+  if (trimmed.startsWith('/')) return true;
+  if (/^data:image\/(?:png|jpeg|jpg|gif|webp|avif|bmp);base64,[A-Za-z0-9+/=]+$/i.test(trimmed)) return true;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:' || parsed.protocol === 'blob:';
+  } catch {
+    return false;
+  }
+}
+
 export function zoomImage(kit, host, url, alt) {
-  if (!host) return null;
+  if (!host || !isSafeZoomImageUrl(url)) return null;
   const overlay = kit.el('div', 'ex-imgov');
   const img = kit.el('img');
-  img.src = url;
+  img.referrerPolicy = 'no-referrer';
+  img.src = url.trim();
   img.alt = alt || '';
   const close = kit.button('✕', 'ctl-sm ex-imgx', T.close, () => overlay.remove());
   overlay.addEventListener('click', (event) => {

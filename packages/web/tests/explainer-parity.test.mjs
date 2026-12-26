@@ -1286,3 +1286,28 @@ test('version controls skip versions without an answer and name the later turns 
   assert.deepEqual(turnVersions({ attempts_count: 2, active_version: 2 }).numbers, [1, 2]);
   assert.deepEqual(turnVersions({}).numbers, [1]);
 });
+
+test('zoomImage rejects unsafe URL schemes and enforces no-referrer on allowed images', async () => {
+  const { createDomKit, zoomImage } = await import('../explainer/dom.js');
+  const doc = createFakeDocument();
+  const kit = createDomKit(doc);
+  const host = doc.createElement('div');
+  for (const bad of [
+    'javascript:alert(1)',
+    'data:image/svg+xml,<svg onload=alert(1)>',
+    'data:text/html,<script>alert(1)</script>',
+    '//evil.invalid/pic.png',
+    'file:///etc/passwd',
+    '',
+  ]) {
+    assert.equal(zoomImage(kit, host, bad, 'bad'), null, bad);
+  }
+  assert.equal(host.children.length, 0);
+
+  const ok = zoomImage(kit, host, '/api/kb/asset/fig.png', 'Figure 1');
+  assert.ok(ok);
+  const img = ok.querySelector('img');
+  assert.equal(img.src, '/api/kb/asset/fig.png');
+  assert.equal(img.referrerPolicy, 'no-referrer');
+  assert.equal(img.alt, 'Figure 1');
+});

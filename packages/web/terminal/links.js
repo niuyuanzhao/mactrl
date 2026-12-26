@@ -55,13 +55,14 @@ export function openExternal(uri, { window: win = globalThis.window, document: d
     return true;
   }
   if (!doc?.body) return true;
+  doc.querySelectorAll?.('.ws-link-bar')?.forEach?.((old) => old.remove?.());
   const bar = doc.createElement('div');
   bar.className = 'ws-link-bar';
   const a = doc.createElement('a');
   a.setAttribute('href', url.href);
   a.setAttribute('target', '_blank');
   a.setAttribute('rel', 'noopener noreferrer');
-  a.textContent = STRINGS.openLink;
+  a.textContent = url.host ? `${STRINGS.openLink} (${url.host})` : STRINGS.openLink;
   const close = doc.createElement('button');
   close.setAttribute('type', 'button');
   close.textContent = STRINGS.close;

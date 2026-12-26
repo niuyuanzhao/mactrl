@@ -2355,15 +2355,6 @@ body.win.window-retired #window-retired {
   white-space: nowrap;
 }
 
-.ws-layout-studio .ls-local-pill {
-  padding: 2px 8px;
-  border-radius: var(--pill-r);
-  background-color: var(--btn-subtle);
-  color: var(--text-muted);
-  font-size: 11px;
-  white-space: nowrap;
-}
-
 .ws-layout-studio .ls-close {
   width: var(--ctl-sm-h);
   height: var(--ctl-sm-h);

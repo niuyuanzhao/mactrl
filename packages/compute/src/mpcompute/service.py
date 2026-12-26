@@ -84,6 +84,15 @@ def _parse_assumptions(raw: Sequence[Assumption | Mapping[str, Any]] | None) -> 
     return out
 
 
+def _safe_math_expr(text: str) -> Any:
+    """Parse a mathematical value string with the AST allowlist instead of eval-based ``sympy.sympify``."""
+    cleaned = text.strip()
+    if not cleaned:
+        raise ValueError("Empty expression.")
+    expr, _ = _read_math(cleaned, {}, evaluate=True)
+    return expr
+
+
 def _case_matches(actual_repr: str, expected: Any, tol: float) -> bool:
     if expected is None:
         return True
@@ -92,7 +101,7 @@ def _case_matches(actual_repr: str, expected: Any, tol: float) -> bool:
         return actual_str == repr(expected)
     if isinstance(expected, (int, float)):
         try:
-            actual_val = complex(sympy.sympify(actual_str).evalf())
+            actual_val = complex(_safe_math_expr(actual_str).evalf())
             if abs(actual_val.imag) > tol:
                 return False
             return math.isclose(actual_val.real, float(expected), rel_tol=tol, abs_tol=tol)
@@ -102,7 +111,7 @@ def _case_matches(actual_repr: str, expected: Any, tol: float) -> bool:
         if actual_str == expected.strip() or actual_str == repr(expected):
             return True
         try:
-            diff = sympy.simplify(sympy.sympify(actual_str) - sympy.sympify(expected))
+            diff = sympy.simplify(_safe_math_expr(actual_str) - _safe_math_expr(expected))
             return diff == 0
         except Exception:
             return False

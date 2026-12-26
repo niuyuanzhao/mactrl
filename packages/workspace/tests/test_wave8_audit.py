@@ -271,3 +271,46 @@ def test_mutating_request_with_allowed_origin_and_no_fetch_metadata_is_admitted(
             close_workspace_app(app)
 
     asyncio.run(run())
+
+
+def test_file_delivery_rejects_symlinks_and_fifos_without_blocking(tmp_path: Path) -> None:
+    """delivery_plan and _FileHandler._open_regular refuse symlinks and FIFOs immediately (no hang)."""
+    import pytest
+    from mpworkspace.file_routes import _FileHandler
+    from mpworkspace.files import FileService
+
+    config = _config(tmp_path)
+    service = FileService(config)
+    real_txt = config.docs_root / "real.txt"
+    real_txt.write_text("hello\n", encoding="utf-8")
+    link_txt = config.docs_root / "link.txt"
+    link_txt.symlink_to(real_txt)
+    fifo_txt = config.docs_root / "pipe.txt"
+    os.mkfifo(fifo_txt)
+    try:
+        with pytest.raises(PermissionError):
+            service.delivery_plan(link_txt, False)
+        with pytest.raises(PermissionError):
+            service.delivery_plan(fifo_txt, False)
+        with pytest.raises((PermissionError, OSError)):
+            _FileHandler._open_regular(link_txt)
+        with pytest.raises(PermissionError):
+            _FileHandler._open_regular(fifo_txt)
+    finally:
+        service.close()
+
+
+def test_stamp_page_html_escapes_script_breakout_sequences() -> None:
+    """Inline JSON globals in stamp_page_html must never emit raw </script>, <!--, or line separators."""
+    from mpworkspace.site_routes import stamp_page_html
+
+    out = stamp_page_html(
+        "<html><head></head><body></body></html>",
+        "</script><script>alert(1)</script><!--\u2028\u2029",
+        {"a</script>.js": 1},
+        capabilities={"version": "<!--</script>&"},
+    )
+    assert "</script><script>alert(1)" not in out
+    assert "<!--" not in out
+    assert "\u2028" not in out and "\u2029" not in out
+    assert "\\u003c/script\\u003e" in out

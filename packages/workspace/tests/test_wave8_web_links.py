@@ -178,6 +178,57 @@ def test_egress_guard_resolves_and_pins_every_hop(tmp_path: Path) -> None:
         assert fetch_web_link(site.base + "/files/paper.pdf", tmp_path, allow_private=False) == {
             "external": True, "detail": ui_text("term.web.unreachable")}
         assert fetch_web_link(url, tmp_path, resolver=lambda _h: [], allow_private=True)["external"] is True
+        # Red-team SSRF guards: workspace's own loopback ports and link-local metadata IPs are always blocked.
+        assert fetch_web_link(site.base + "/files/paper.pdf", tmp_path, blocked_loopback_ports={site.port}) == {
+            "external": True, "detail": ui_text("term.web.unreachable")}
+        assert fetch_web_link(
+            "http://meta.example.invalid/notes.txt", tmp_path, resolver=lambda _h: ["169.254.169.254"],
+        ) == {"external": True, "detail": ui_text("term.web.unreachable")}
+        # Public hop 0 redirecting to a private/loopback target must be blocked (cross-boundary SSRF).
+        import httpx
+        from mpworkspace import web_links as _wl
+
+        seen_targets: list[str] = []
+
+        class _FakeClient:
+            def __init__(self, *args, **kwargs):
+                pass
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def stream(self, method, target_url, headers=None):
+                seen_targets.append(target_url)
+                is_first = target_url.startswith("https://public.example.invalid/")
+
+                class _Resp:
+                    status_code = 302 if is_first else 200
+                    headers = ({"location": site.base + "/files/notes.txt"} if is_first
+                               else {"content-type": "text/plain; charset=utf-8"})
+                    def __enter__(self):
+                        return self
+                    def __exit__(self, *args):
+                        return False
+                    def iter_bytes(self, _chunk):
+                        yield b"internal-secret"
+
+                return _Resp()
+
+        orig_client = httpx.Client
+        orig_transport = _wl.create_pinned_transport
+        httpx.Client = _FakeClient  # type: ignore[misc]
+        _wl.create_pinned_transport = lambda decision: None  # type: ignore[assignment]
+        try:
+            ssrf = fetch_web_link(
+                "https://public.example.invalid/notes.txt",
+                tmp_path,
+                resolver=lambda h: ["93.184.216.34"] if h == "public.example.invalid" else ["127.0.0.1"],
+            )
+            assert ssrf == {"external": True, "detail": ui_text("term.web.unreachable")}
+            assert seen_targets == ["https://public.example.invalid/notes.txt"]
+        finally:
+            httpx.Client = orig_client
+            _wl.create_pinned_transport = orig_transport
 
 
 def test_links_that_are_not_http_file_links_are_refused() -> None:

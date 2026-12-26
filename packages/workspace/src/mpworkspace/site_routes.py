@@ -332,6 +332,19 @@ def page_template_for(page_mode: str) -> str:
     return WINDOW_TEMPLATE if page_mode in _WINDOW_PAGES else PAGE_TEMPLATE
 
 
+_SCRIPT_JSON_ESCAPES = str.maketrans({
+    "<": "\\u003c",
+    ">": "\\u003e",
+    "&": "\\u0026",
+    "\u2028": "\\u2028",
+    "\u2029": "\\u2029",
+})
+
+
+def _safe_script_json(value: Any, *, separators: tuple[str, str] | None = None) -> str:
+    return json.dumps(value, separators=separators).translate(_SCRIPT_JSON_ESCAPES)
+
+
 def stamp_page_html(
     html: str,
     version: str,
@@ -367,11 +380,11 @@ def stamp_page_html(
 
     head_parts: list[str] = []
     if imports:
-        importmap_json = json.dumps({"imports": imports}, separators=(",", ":")).replace("</", "<\\/")
+        importmap_json = _safe_script_json({"imports": imports}, separators=(",", ":"))
         head_parts.append(f'<script type="importmap">{importmap_json}</script>')
-    inline_js = f"window.__ASSET_V={json.dumps(version)};window.__ASSET_URLS={json.dumps(lazy)};"
+    inline_js = f"window.__ASSET_V={_safe_script_json(version)};window.__ASSET_URLS={_safe_script_json(lazy)};"
     if capabilities is not None:
-        caps_json = json.dumps(dict(capabilities)).replace("</", "<\\/")
+        caps_json = _safe_script_json(dict(capabilities))
         inline_js += f"window.__CAPABILITIES__={caps_json};"
     head_parts.append(f"<script>{inline_js}</script>")
     injected = "".join(head_parts)

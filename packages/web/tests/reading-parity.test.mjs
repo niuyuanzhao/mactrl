@@ -125,8 +125,12 @@ test('frame channel: binds to the frame generation, needs ready, acks navigation
   channel.handleMessage(msg({ t: 'open', rel: 'other.html' }));
   assert.deepEqual(seen.opens.at(-1), ['books/ch1/other.html', 'other.html']);
   channel.handleMessage(msg({ t: 'ext', url: 'https://example.test/' }));
+  channel.handleMessage(msg({ t: 'ext', url: 'https://spam.example.test/' }));
   channel.handleMessage(msg({ t: 'ext', url: 'javascript:alert(1)' }));
-  assert.deepEqual(seen.ext, ['https://example.test/']);
+  assert.deepEqual(seen.ext, ['https://example.test/'], 'ext messages are throttled per 2 s');
+  clock.advance(2000);
+  channel.handleMessage(msg({ t: 'ext', url: 'https://after.example.test/' }));
+  assert.deepEqual(seen.ext, ['https://example.test/', 'https://after.example.test/']);
   channel.handleMessage(msg({ t: 'sel', text: 'picked words', rect: { left: 1, top: 2, width: 3, height: 4 } }));
   assert.deepEqual(seen.sel, ['sel']);
 
@@ -1912,4 +1916,31 @@ test('wireReadingSurface renders compact dock icon before #pvhide, guards #files
   assert.match(previewCss, /body\.pop:has\(\[data-role="reading-hold"\]\)\s+#pvbar/);
   assert.match(previewCss, /\.ws-preview-bar\s+#pvlay\s*>\s*button:first-child\s*\{\s*border-radius:\s*var\(--ctl-r\)\s+0\s+0\s+var\(--ctl-r\)/);
   assert.match(previewCss, /\.ws-preview-bar\s+#pvlay\s*>\s*button:last-child\s*\{\s*border-radius:\s*0\s+var\(--ctl-r\)\s+var\(--ctl-r\)\s+0/);
+});
+
+test('markdown preview hooks block data:image/svg+xml and reading-frame rejects protocol-relative open messages', async () => {
+  const { createMarkdownHooks } = await import('../preview/doc-view.js');
+  const { createFrameChannel } = await import('../preview/reading-frame.js');
+  const hooks = createMarkdownHooks('docs/readme.md');
+  assert.equal(hooks.img('data:image/svg+xml,<svg onload=alert(1)>'), null);
+  assert.equal(hooks.img('data:image/svg+xml;base64,PHN2Zz4='), null);
+  assert.equal(hooks.img('data:image/png;base64,iVBORw0KGgo='), 'data:image/png;base64,iVBORw0KGgo=');
+
+  const opened = [];
+  const win = { postMessage() {} };
+  const frame = { contentWindow: win, getAttribute: (name) => (name === 'data-generation' ? '1' : null) };
+  let tNow = 1000;
+  const channel = createFrameChannel({
+    getFrame: () => frame,
+    getDocumentRel: () => 'docs/page.html',
+    onOpenLink: (target) => opened.push(target),
+    now: () => (tNow += 5000),
+  });
+  channel.handleMessage({ source: win, origin: 'null', data: { ws: 'fh', t: 'ready', blocks: 1 } });
+  channel.handleMessage({ source: win, origin: 'null', data: { ws: 'fh', t: 'open', rel: '//evil.invalid/a.html' } });
+  channel.handleMessage({ source: win, origin: 'null', data: { ws: 'fh', t: 'open', rel: 'view-source:https://example.invalid' } });
+  assert.deepEqual(opened, []);
+  channel.handleMessage({ source: win, origin: 'null', data: { ws: 'fh', t: 'open', rel: 'other.md' } });
+  assert.deepEqual(opened, ['docs/other.md']);
+  channel.dispose();
 });

@@ -367,6 +367,7 @@ test('createLayoutStudio end-to-end state machine, isolated drag, preview, save,
   // The studio offers no canned layouts; panes are arranged directly.
   assert.equal(modal.querySelector('.ls-presets'), null);
   assert.equal(modal.querySelector('[data-preset]'), null);
+  assert.equal(modal.querySelector('.ls-local-pill'), null);
 
   // Per-device display controls apply immediately via onDevicePrefsChange and never mutate workspace-ui.yaml draft
   const draftBeforeDevice = studio.getDraft();

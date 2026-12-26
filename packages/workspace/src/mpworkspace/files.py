@@ -547,7 +547,9 @@ class FileService:
 
     def delivery_plan(self, target: Path, download: bool, as_kind: str = "") -> dict[str, Any]:
         """Decide headers and either an inline body or a (path, size, ver) binary stream for /api/file."""
-        info = target.stat()
+        info = target.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            raise PermissionError("not a regular file")
         ver = f"{info.st_mtime_ns}-{info.st_size}"
         meta = f"{info.st_dev}-{info.st_ino}-{info.st_mtime_ns}-{info.st_ctime_ns}-{info.st_size}"
         ext = target.suffix.lower()
@@ -586,9 +588,16 @@ class FileService:
                     headers["Content-Security-Policy"] = _SVG_CSP
                 return {**binary, "headers": headers}
             if (ext in TEXT_EXTENSIONS or ext == "") and info.st_size <= MAX_TEXT_BYTES:
-                fd = os.open(target, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-                with os.fdopen(fd, "rb") as handle:
-                    snapshot = os.fstat(handle.fileno())
+                fd = os.open(target, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+                try:
+                    snapshot = os.fstat(fd)
+                    if not stat.S_ISREG(snapshot.st_mode):
+                        raise PermissionError("not a regular file")
+                    handle = os.fdopen(fd, "rb")
+                except BaseException:
+                    os.close(fd)
+                    raise
+                with handle:
                     raw = handle.read(MAX_TEXT_BYTES + 1)
                 try:
                     text = raw.decode("utf-8")

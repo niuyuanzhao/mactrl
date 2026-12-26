@@ -1144,3 +1144,41 @@ routes:
     assert sid in ledger2.entries, "failed empty compaction must NOT clear the compaction ledger"
     assert ledger2.stats()["counts"].get("compaction_seen", 0) == 0
 
+
+def test_forward_upstream_blocks_prefix_escape_and_traversal(tmp_path: Path) -> None:
+    """Fallback forwarding must never let .. or encoded dot-segments escape the base URL prefix."""
+    from mpgateway.executor import UpstreamResponse
+    from mpgateway.routing import _resolve_forward_url
+
+    base = "http://cli-proxy-api:8317/v1"
+    assert _resolve_forward_url(base, "v1/embeddings?x=1") == "http://cli-proxy-api:8317/v1/embeddings?x=1"
+    assert _resolve_forward_url(base, "models") == "http://cli-proxy-api:8317/v1/models"
+    for bad in (
+        "../v0/management/config",
+        "v1/../v0/management/config",
+        "%2e%2e/v0/management/config",
+        "v1/%2e%2e/v0/management/config",
+        "v1/%2e%2e%2fv0/management/config",
+        "v1/%252e%252e/v0/management/config",
+        "v1/foo\\bar",
+        "v1/foo#frag",
+        "v1/foo\r\nX-Inject: 1",
+    ):
+        assert _resolve_forward_url(base, bad) is None, bad
+
+    forwarded: list[str] = []
+
+    class _ForwardTransport(FakeTransport):
+        async def forward_request(self, method: str, url: str, headers: Any, body: bytes, *, secret_ref_name: str | None = None) -> Any:
+            forwarded.append(url)
+            return UpstreamResponse(200, {"content-type": "application/json"}, b'{"ok":true}')
+
+    app = build(tmp_path, _ForwardTransport())
+    runner = app.state.runner
+    assert run(runner.forward_upstream("GET", "v1/../v0/management/config", {}, b"")) is None
+    assert run(runner.forward_upstream("GET", "%2e%2e/v0/management/config", {}, b"")) is None
+    assert forwarded == []
+    ok_resp = run(runner.forward_upstream("GET", "v1/models?limit=1", {}, b""))
+    assert ok_resp is not None and ok_resp.status_code == 200
+    assert forwarded == ["http://upstream.invalid/v1/models?limit=1"]
+

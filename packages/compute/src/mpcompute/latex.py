@@ -741,20 +741,49 @@ def expr_to_js_math(expr: sp.Expr, var: sp.Symbol) -> str | None:
     return _emit(normalized)
 
 
+_MPC_RE = re.compile(
+    r"^(?:mpc|complex)\(\s*(?:real=)?['\"]?([^,'\"\)]+)['\"]?\s*,\s*(?:imag=)?['\"]?([^,'\"\)]+)['\"]?\s*\)$"
+)
+
+
 def _parse_real_float(text: str) -> float | None:
-    if not text:
+    if not isinstance(text, str):
         return None
+    cleaned = text.strip()
+    if not cleaned:
+        return None
+    m = _MPC_RE.fullmatch(cleaned)
+    if m is not None:
+        try:
+            re_v = float(m.group(1))
+            im_v = float(m.group(2))
+        except ValueError:
+            return None
+        if abs(im_v) > 1e-9 or not math.isfinite(re_v):
+            return None
+        return re_v
     try:
-        val = complex(sp.sympify(text.replace("mpc(", "complex(")).evalf())
+        f = float(cleaned)
+        return f if math.isfinite(f) else None
+    except ValueError:
+        pass
+    try:
+        c = complex(cleaned.replace(" ", "").replace("I", "j"))
+        if abs(c.imag) > 1e-9 or not math.isfinite(c.real):
+            return None
+        return float(c.real)
+    except ValueError:
+        pass
+    try:
+        from mpcompute.python_engine import _read_math
+
+        expr, _ = _read_math(cleaned, {}, evaluate=True)
+        val = complex(expr.evalf())
         if abs(val.imag) > 1e-9 or not math.isfinite(val.real):
             return None
         return float(val.real)
     except Exception:
-        try:
-            f = float(text)
-            return f if math.isfinite(f) else None
-        except Exception:
-            return None
+        return None
 
 
 def build_graph_spec(

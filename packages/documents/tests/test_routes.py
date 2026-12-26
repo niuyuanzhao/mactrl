@@ -382,3 +382,37 @@ def test_bundle_settings_contract_and_file_service_hooks(tmp_path: Path) -> None
                                                   "texbuild_removed": 0}
     finally:
         bundle.close()
+
+
+def test_pagesvg_and_figvec_emit_sandbox_csp(tmp_path: Path) -> None:
+    """SVG responses on /api/pagesvg and /api/figvec must carry sandbox CSP and nosniff."""
+    root = tmp_path.resolve()
+    config = make_config(root)
+    (config.docs_root / "paper.pdf").write_bytes(b"%PDF-1.4\n%%EOF\n")
+    sample_svg = b'<svg xmlns="http://www.w3.org/2000/svg" width="100pt" height="100pt" viewBox="0 0 100 100"><path d="M0 0L50 50"/></svg>'
+
+    def fake_runner(argv, *, cwd, timeout):
+        if argv[0] == "pdftocairo":
+            Path(argv[-1]).write_bytes(sample_svg)
+        elif argv[0] == "pdftoppm":
+            Path(argv[-1] + ".pgm").write_bytes(b"P5\n10 10\n255\n" + b"\x00" * 100)
+        return ProcessResult(argv=list(argv), returncode=0, stdout=b"", stderr=b"", timed_out=False, duration_ms=1.0)
+
+    bundle = DocumentsBundle.from_workspace_config(config, runner=fake_runner)
+
+    async def scenario(http, base):
+        page_resp = await http.fetch(base + "/api/pagesvg?path=paper.pdf&page=1", headers=FETCH, raise_error=False)
+        assert page_resp.code == 200
+        assert "sandbox" in page_resp.headers.get("Content-Security-Policy", "")
+        assert "default-src 'none'" in page_resp.headers.get("Content-Security-Policy", "")
+        assert page_resp.headers.get("X-Content-Type-Options") == "nosniff"
+
+        vec_resp = await _post(http, base, "/api/figvec", {
+            "path": "paper.pdf", "page": 1, "box": {"left": 0, "top": 0, "width": 50, "height": 50},
+        })
+        assert vec_resp.code == 200
+        assert "sandbox" in vec_resp.headers.get("Content-Security-Policy", "")
+        assert "default-src 'none'" in vec_resp.headers.get("Content-Security-Policy", "")
+        assert vec_resp.headers.get("X-Content-Type-Options") == "nosniff"
+
+    _run(config, bundle, scenario)

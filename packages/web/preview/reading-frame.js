@@ -36,6 +36,7 @@ export function createFrameChannel({
   let position = null;
   let seq = 0;
   let lastOpenAt = -Infinity;
+  let lastExtAt = -Infinity;
   let disposed = false;
   const waiters = new WaiterRegistry({ timers });
 
@@ -88,15 +89,21 @@ export function createFrameChannel({
       case 'goto_ack':
         waiters.resolve(message);
         break;
-      case 'ext':
+      case 'ext': {
+        const at = now();
+        if (at - lastExtAt < OPEN_THROTTLE_MS) break;
+        lastExtAt = at;
         onExternal?.(message.url);
         break;
+      }
       case 'open': {
         const at = now();
         if (at - lastOpenAt < OPEN_THROTTLE_MS) break;
         lastOpenAt = at;
         const base = getDocumentRel();
-        const target = typeof base === 'string' && base ? mdResolve(base, message.rel) : null;
+        const rel = typeof message.rel === 'string' ? message.rel.trim() : '';
+        if (!rel || rel.startsWith('//') || /^[a-z][a-z0-9+.-]*:/i.test(rel)) break;
+        const target = typeof base === 'string' && base ? mdResolve(base, rel) : null;
         if (target) onOpenLink?.(target, target.split('/').pop());
         break;
       }

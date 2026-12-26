@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import os
+import posixpath
 import re
 from typing import Any, Literal
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -174,6 +175,35 @@ def load_subport_settings(config: Any) -> SubPortSettings:
     return SubPortSettings.model_validate(dict(raw))
 
 
+def _has_proxy_path_traversal(path: str) -> bool:
+    """Return True when a request path contains raw/encoded ``..`` segments, backslashes, or controls."""
+    if not isinstance(path, str):
+        return True
+    probe = path
+    for _ in range(4):
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in probe) or "\\" in probe:
+            return True
+        if any(seg == ".." for seg in probe.split("/")):
+            return True
+        decoded = unquote(probe)
+        if decoded == probe:
+            return False
+        probe = decoded
+    return True
+
+
+def _canonical_proxy_path(path: str) -> str:
+    """Normalize slashes, dot-segments, and percent-encoded separators before matching path rules."""
+    probe = path
+    for _ in range(4):
+        decoded = unquote(probe)
+        if decoded == probe:
+            break
+        probe = decoded
+    norm = posixpath.normpath("/" + probe.lstrip("/"))
+    return norm if norm.startswith("/") else "/" + norm
+
+
 class HeaderInjection(BaseModel):
     """One upstream header injection rule: which header, which secret, and where it applies.
 
@@ -202,7 +232,11 @@ class HeaderInjection(BaseModel):
         prefix = self.path_prefix
         if prefix is None:
             return True
-        return path == prefix or path.startswith(prefix.rstrip("/") + "/")
+        if _has_proxy_path_traversal(path):
+            return False
+        norm = _canonical_proxy_path(path)
+        clean_prefix = prefix.rstrip("/") or "/"
+        return norm == clean_prefix or norm.startswith(clean_prefix + "/")
 
 
 def injection_rules(spec: SubPortProxySpec, settings: SubPortSettings) -> tuple[HeaderInjection, ...]:

@@ -193,3 +193,18 @@ def test_compute_mcp_server_tools_end_to_end(tmp_path: Path) -> None:
         asyncio.run(exercise())
     finally:
         svc.close()
+
+
+def test_case_matches_blocks_code_execution_via_expected_and_actual(tmp_path: Path) -> None:
+    """_case_matches must never pass untrusted strings to eval-based sympy.sympify."""
+    from mpcompute.service import _case_matches
+
+    sentinel = tmp_path / "pwned"
+    payload = f"__import__('pathlib').Path({str(sentinel)!r}).write_text('pwn')"
+    assert _case_matches("1", payload, 1e-6) is False
+    assert _case_matches(payload, 1, 1e-6) is False
+    assert _case_matches(payload, "1", 1e-6) is False
+    assert not sentinel.exists()
+    # Benign symbolic and numeric equivalence still holds.
+    assert _case_matches("sqrt(4)", 2, 1e-6) is True
+    assert _case_matches("sin(x)**2 + cos(x)**2", "1", 1e-6) is True

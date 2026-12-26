@@ -167,7 +167,7 @@
     e.preventDefault();
     e.stopPropagation();
     if (/^https?:\/\//i.test(href)) post('ext', { url: href });
-    else if (!/^[a-z]+:/i.test(href)) post('open', { rel: href });
+    else if (!/^[a-z][a-z0-9+.-]*:/i.test(href) && !href.startsWith('//')) post('open', { rel: href });
   }, true);
 
   /* Selection text and geometry only; the parent derives any file reference itself. */

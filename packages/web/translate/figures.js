@@ -575,7 +575,10 @@ export function createFigureController({
           ph.style.cursor = 'pointer';
           ph.addEventListener('click', () => {
             const w = win?.open?.('about:blank', '_blank');
-            if (w && win?.location?.href) w.location.replace(new URL(url, win.location.href).href);
+            if (w && win?.location?.href) {
+              try { w.opener = null; } catch {}
+              w.location.replace(new URL(url, win.location.href).href);
+            }
           });
           return;
         }

@@ -12,8 +12,9 @@ ValueError.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 import hashlib
+import ipaddress
 import os
 from pathlib import Path
 import re
@@ -126,12 +127,43 @@ def _external(detail: str) -> dict[str, Any]:
     return {"external": True, "detail": detail}
 
 
+def _is_link_local_ip(ip_text: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(ip_text.split("%", 1)[0])
+    except ValueError:
+        return True
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return addr.is_link_local or addr.is_unspecified or addr.is_multicast
+
+
+def _is_loopback_ip(ip_text: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(ip_text.split("%", 1)[0])
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return addr.is_loopback
+
+
+def _is_public_ip(ip_text: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(ip_text.split("%", 1)[0])
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return addr.is_global and not (addr.is_private or addr.is_loopback or addr.is_link_local)
+
+
 def fetch_web_link(
     url: str,
     cache_dir: Path,
     *,
     resolver: ResolverFn | None = None,
     allow_private: bool = True,
+    blocked_loopback_ports: Collection[int] = (),
     max_bytes: int = WEB_LINK_MAX_BYTES,
     keep_bytes: int = WEB_LINK_KEEP_BYTES,
     deadline_s: float = WEB_LINK_DEADLINE_SECONDS,
@@ -141,16 +173,25 @@ def fetch_web_link(
     """Fetch a terminal http(s) link into ``cache_dir/weblinks`` for the read-only preview (blocking)."""
     name = web_link_name(url)
     target_dir = Path(cache_dir) / WEB_LINK_SUBDIR
-    policy = EgressPolicy(allow_private=allow_private, allowed_schemes=frozenset({"http", "https"}))
+    blocked_ports = frozenset(int(p) for p in blocked_loopback_ports if isinstance(p, int) and p > 0)
+    hop_allow_private = allow_private
     headers = {"User-Agent": WEB_LINK_USER_AGENT, "Accept": "*/*", "Accept-Encoding": "identity"}
     deadline = clock() + deadline_s
     temp: Path | None = None
     current = url
     try:
-        for _ in range(WEB_LINK_MAX_REDIRECTS + 1):
+        for hop in range(WEB_LINK_MAX_REDIRECTS + 1):
+            policy = EgressPolicy(allow_private=hop_allow_private, allowed_schemes=frozenset({"http", "https"}))
             decision = resolve_egress_url(current, policy=policy, resolver=resolver, resolve_dns=True)
-            if not decision.allowed:
+            if not decision.allowed or not decision.resolved_ips:
                 return _external(ui_text("term.web.unreachable"))
+            if any(_is_link_local_ip(ip) for ip in decision.resolved_ips):
+                return _external(ui_text("term.web.unreachable"))
+            if blocked_ports and decision.port in blocked_ports and any(_is_loopback_ip(ip) for ip in decision.resolved_ips):
+                return _external(ui_text("term.web.unreachable"))
+            if hop == 0 and all(_is_public_ip(ip) for ip in decision.resolved_ips):
+                # Public URLs must never redirect into loopback or private LAN addresses (SSRF).
+                hop_allow_private = False
             with httpx.Client(transport=create_pinned_transport(decision), follow_redirects=False,
                               timeout=httpx.Timeout(socket_timeout_s), trust_env=False) as client:
                 with client.stream("GET", decision.url, headers=headers) as response:

@@ -2120,10 +2120,11 @@ class ExplainerBundle(ExplainTurnsMixin):
                             if not clean_ref:
                                 continue
                             raw_img: bytes | None = None
-                            if bundle._asset_root is not None:
-                                cand = bundle._asset_root / clean_ref
-                                if cand.is_file():
-                                    raw_img = cand.read_bytes()
+                            if bundle._asset_fd is not None:
+                                try:
+                                    raw_img = read_scoped_asset(bundle._asset_fd, clean_ref)
+                                except (OSError, ValueError):
+                                    raw_img = None
                             if raw_img is None and transcript_port is not None:
                                 try:
                                     raw_img = transcript_port.read_asset(clean_ref)

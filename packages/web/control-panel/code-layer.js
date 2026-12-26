@@ -63,6 +63,9 @@ export function createCodeLayer(kit, {
   const cleanups = [];
 
   const want = () => proxyBase(win?.location, SERVICE_PROXY_OFFSETS.code);
+  const wantOrigin = () => {
+    try { return new URL(want()).origin; } catch { return '*'; }
+  };
 
   function isCoarse() {
     try {
@@ -74,7 +77,7 @@ export function createCodeLayer(kit, {
 
   function postHost(fr) {
     try {
-      fr?.contentWindow?.postMessage({ ws: 'code-host', win: Boolean(standalone), bar: standalone ? false : isCoarse() }, '*');
+      fr?.contentWindow?.postMessage({ ws: 'code-host', win: Boolean(standalone), bar: standalone ? false : isCoarse() }, wantOrigin());
     } catch {
       // A cross-origin navigation in progress: the injected buttons stay as they are.
     }
@@ -82,7 +85,7 @@ export function createCodeLayer(kit, {
 
   function postVis(fr, open) {
     try {
-      fr?.contentWindow?.postMessage({ t: 'ws-code-vis', open: Boolean(open) }, '*');
+      fr?.contentWindow?.postMessage({ t: 'ws-code-vis', open: Boolean(open) }, wantOrigin());
     } catch {
       // Not ready or navigating.
     }
@@ -122,7 +125,7 @@ export function createCodeLayer(kit, {
       (msg) => msg?.source === targetWindow && msg.data === 'ws-code-handed',
       () => {
         try {
-          targetWindow.postMessage('ws-code-handover', '*');
+          targetWindow.postMessage('ws-code-handover', wantOrigin());
         } catch {
           wait.cancel();
         }
@@ -211,6 +214,8 @@ export function createCodeLayer(kit, {
   }
 
   function onMessage(e) {
+    const expectedOrigin = wantOrigin();
+    if (typeof e.origin === 'string' && e.origin && expectedOrigin !== '*' && e.origin !== expectedOrigin) return;
     if (e.data === 'ws-code-handed') {
       handoverWaiters.resolve({ source: e.source, data: e.data });
       return;

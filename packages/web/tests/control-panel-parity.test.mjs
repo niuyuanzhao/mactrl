@@ -1131,7 +1131,11 @@ test('code layer: takeover follows the legacy {owner: bool} reply (owner === fal
   assert.equal(first.getAttribute('allow'), 'clipboard-read; clipboard-write');
   const child = { postMessage() {} };
   first.contentWindow = child;
-  h.win.dispatch('message', { source: child, data: { ws: 'code-inst', inst: 'inst-1' } });
+  // Untrusted origin messages from the frame window must be ignored (neither overwrite inst nor close).
+  h.win.dispatch('message', { source: child, origin: 'http://host.example:18856', data: { ws: 'code-inst', inst: 'inst-1' } });
+  h.win.dispatch('message', { source: child, origin: 'https://evil.invalid', data: { ws: 'code-inst', inst: 'spoof' } });
+  h.win.dispatch('message', { source: child, origin: 'https://evil.invalid', data: 'ws-code-close' });
+  assert.equal(code.root.hidden, false, 'untrusted origin close must not hide code layer');
   // Still the owner (extra fields alongside are ignored).
   replies.push({ owner: true, displaced: false });
   code.close();

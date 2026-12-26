@@ -47,7 +47,7 @@ export function createMarkdownHooks(rel, { onOpen = null, ...extra } = {}) {
   return {
     doc: true,
     img: (ref) => {
-      if (/^data:image\//i.test(ref) || /^https:\/\//i.test(ref)) return ref;
+      if (/^data:image\/(?:png|jpeg|jpg|gif|webp|avif|bmp);base64,[A-Za-z0-9+/=]+$/i.test(ref) || /^https:\/\//i.test(ref)) return ref;
       if (/^[a-z][a-z0-9+.-]*:|^\/\//i.test(ref)) return null;
       const p = mdResolve(rel, ref);
       return p ? previewFileUrl(p) : null;

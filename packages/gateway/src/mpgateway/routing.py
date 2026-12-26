@@ -29,6 +29,7 @@ import importlib
 import json
 import logging
 import os
+import posixpath
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable, Mapping
@@ -36,6 +37,7 @@ from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 from .config import (
     CandidateSpec, GatewayConfigLoader, RouteTable, client_effort_from_body, client_effort_raw,
@@ -2567,11 +2569,9 @@ class RouteRunner:
         forward_fn = getattr(self.transport, "forward_request", None)
         if not callable(forward_fn):
             return None
-        rel = path.lstrip("/")
-        if base.endswith("/v1") and rel.startswith("v1/"):
-            target_url = f"{base}/{rel[3:]}"
-        else:
-            target_url = f"{base}/{rel}"
+        target_url = _resolve_forward_url(base, path)
+        if target_url is None:
+            return None
         out_headers = {k: v for k, v in copy_client_headers(headers).items() if k.lower() not in _CREDENTIAL_HEADERS}
         return await forward_fn(method, target_url, out_headers, body, secret_ref_name=table.secret_ref_name)
 
@@ -2581,3 +2581,39 @@ class RouteRunner:
         channels = queue_guard.pop("channels")
         return {"request_classes": dict(self.request_classes), "aistudio_queue_guard": queue_guard,
                 "source_queue_guard": channels, "mid_system": dict(self.mid_system)}
+
+
+def _resolve_forward_url(base: str, raw_path: str) -> str | None:
+    """Join a non-routed request path onto ``base`` without allowing dot-segment prefix escapes."""
+    if not isinstance(raw_path, str):
+        return None
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_path) or "#" in raw_path or "\\" in raw_path:
+        return None
+    path_part, sep, query_part = raw_path.partition("?")
+    probe = path_part
+    for _ in range(4):
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in probe) or "#" in probe or "\\" in probe:
+            return None
+        if any(seg in (".", "..") for seg in probe.split("/")):
+            return None
+        decoded = unquote(probe)
+        if decoded == probe:
+            break
+        probe = decoded
+    else:
+        return None
+    base_parts = urlsplit(base)
+    if base_parts.scheme.lower() not in ("http", "https") or not base_parts.netloc:
+        return None
+    base_path = base_parts.path.rstrip("/")
+    rel = path_part.lstrip("/")
+    if base_path.endswith("/v1"):
+        if rel == "v1":
+            rel = ""
+        elif rel.startswith("v1/"):
+            rel = rel[3:]
+    combined = f"{base_path}/{rel}" if rel else (base_path or "/")
+    norm = posixpath.normpath(combined)
+    if base_path and norm != base_path and not norm.startswith(base_path + "/"):
+        return None
+    return urlunsplit((base_parts.scheme, base_parts.netloc, combined, query_part if sep else "", ""))

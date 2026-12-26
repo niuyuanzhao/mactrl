@@ -1061,8 +1061,23 @@ class TmuxWorkspaceOps:
         if not isinstance(payload, Mapping):
             return 403, {"detail": ui_text("term.link.invalid")}
         if payload.get("url") is not None:
+            blocked: set[int] = set()
+            pub = getattr(self._config, "public_port", None)
+            if isinstance(pub, int) and pub > 0:
+                from mpworkspace.proxy import default_subport_specs
+
+                blocked.add(pub)
+                blocked.add(pub + 3)
+                for spec in default_subport_specs():
+                    blocked.add(pub + spec.port_offset)
+                    blocked.add(pub + spec.serve_offset)
             try:
-                return 200, fetch_web_link(payload["url"], Path(self._config.cache_dir), resolver=self._egress_resolver)
+                return 200, fetch_web_link(
+                    payload["url"],
+                    Path(self._config.cache_dir),
+                    resolver=self._egress_resolver,
+                    blocked_loopback_ports=blocked,
+                )
             except (ValueError, TypeError) as exc:
                 return 403, {"detail": str(exc) or ui_text("term.link.generic")}
         try:

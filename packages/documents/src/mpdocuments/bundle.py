@@ -45,6 +45,7 @@ _LOG = logging.getLogger("mpdocuments")
 _PASTE_BODY_LIMIT = 25 * 1024 * 1024
 _ZIP_BODY_LIMIT = 80 * 1024 * 1024
 _HOOK_TIMEOUT_S = 40.0
+_SVG_SANDBOX_CSP = "sandbox; default-src 'none'; img-src data:; style-src 'unsafe-inline'"
 
 
 class DocumentsSettings(BaseModel):
@@ -475,6 +476,8 @@ class DocumentsBundle:
                 return
             h.set_header("Content-Type", "image/svg+xml; charset=utf-8")
             h.set_header("Content-Encoding", "gzip")
+            h.set_header("Content-Security-Policy", _SVG_SANDBOX_CSP)
+            h.set_header("X-Content-Type-Options", "nosniff")
             h.finish(result["gz"])
 
         async def _get_pagesvg(h: _Handler) -> None:
@@ -518,6 +521,8 @@ class DocumentsBundle:
                 return
             h.set_header("Content-Type", "image/svg+xml; charset=utf-8")
             h.set_header("Content-Encoding", "gzip")
+            h.set_header("Content-Security-Policy", _SVG_SANDBOX_CSP)
+            h.set_header("X-Content-Type-Options", "nosniff")
             h.set_header("Cache-Control", "private, max-age=600" if want else "no-store")
             h.set_header("X-Pagesvg-Cache", "hit" if hit else "miss")
             h.finish(gz)

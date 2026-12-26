@@ -219,12 +219,9 @@ export function createLayoutStudio(options = {}) {
   const body = makeEl(doc, 'div', 'ls-body');
   panel.appendChild(body);
 
-  // Stage 0: Per-device local display overrides (localStorage only, never written to workspace-ui.yaml)
+  // Stage 0: Per-browser display modes
   const deviceSection = makeEl(doc, 'section', 'ls-section ls-device-section');
-  const deviceHead = makeEl(doc, 'div', 'ls-subhead');
-  deviceHead.appendChild(makeEl(doc, 'h3', 'ls-section-title', '当前设备显示'));
-  deviceHead.appendChild(makeEl(doc, 'span', 'ls-local-pill', '仅本机生效 · 不写入配置'));
-  deviceSection.appendChild(deviceHead);
+  deviceSection.appendChild(makeEl(doc, 'h3', 'ls-section-title', '显示设置'));
   const deviceGrid = makeEl(doc, 'div', 'ls-sys-grid');
 
   function addDeviceMode(key, id, name, choices, note = null) {

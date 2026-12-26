@@ -188,38 +188,38 @@ body.files-left-of-term #gutter-files::before { inset-block-start: var(--phh); }
 body.files-left-of-term #gutter-files:is(:hover, .is-dragging),
 #systermgrip:is(:hover, .is-dragging) { background: var(--status-active-accent); }
 
-@media (min-width: 821px) {
-  :is(.files-off, .pv-popped) .ws-main {
+:where(:root.ws-wide) {
+  & :is(.files-off, .pv-popped) .ws-main {
     --c1: 0px !important;
     --files-track: 0px !important;
     --files-gap: 0px !important;
   }
-  .pop-files-off .ws-main { --files-track: 0px; --files-gap: 0px; }
-  :is(.ex-off, .ex-popped) .ws-main { --explain-track: 0px; --explain-gap: 0px; --explain-min: 0px; }
-  :is(.pv-off, .pv-popped) .ws-main { --preview-track: 0px; --preview-gap: 0px; --preview-min: 0px; }
-  body:is(.files-off, .pv-popped) #files-pane {
+  & .pop-files-off .ws-main { --files-track: 0px; --files-gap: 0px; }
+  & :is(.ex-off, .ex-popped) .ws-main { --explain-track: 0px; --explain-gap: 0px; --explain-min: 0px; }
+  & :is(.pv-off, .pv-popped) .ws-main { --preview-track: 0px; --preview-gap: 0px; --preview-min: 0px; }
+  & body:is(.files-off, .pv-popped) #files-pane {
     visibility: hidden;
     overflow: hidden;
     min-width: 0;
   }
-  :is(.files-off, .pv-popped) #gutter-files,
-  :is(.ex-off, .ex-popped) :is(#explainer-panel, #gutter-explain),
-  :is(.pv-off, .pv-popped) :is(#preview-pane, #gutter-preview) { display: none; }
-  body:not(.files-off) #toggle-files,
-  body.pv-popped #toggle-files,
-  body:not(.ex-off) #toggle-explainer,
-  body:not(.pv-off) #toggle-preview { display: none; }
-  body:not(.files-off):not(.pv-popped) :is(#winstrip, #winstrip-trigger) { display: none; }
-  body:is(.files-off, .pv-popped) .ws-term-bar:not(.ws-win-compact) #winstrip { display: flex; }
-  body:is(.files-off, .pv-popped) .ws-term-bar:not(.ws-win-compact) :is(.grow, #winstrip-trigger) { display: none; }
-  body:is(.files-off, .pv-popped) .ws-term-bar.ws-win-compact #winstrip { display: none; }
-  body:is(.files-off, .pv-popped) .ws-term-bar.ws-win-compact #winstrip-trigger:not([hidden]) { display: inline-flex; }
-  body:is(.files-off, .pv-popped) .ws-term-bar.ws-win-compact .grow { display: block; flex: 1 1 auto; }
-  body:is(.files-off, .pv-popped) :is(#winstrip, .winstrip-probe) button { max-width: 164px; }
+  & :is(.files-off, .pv-popped) #gutter-files,
+  & :is(.ex-off, .ex-popped) :is(#explainer-panel, #gutter-explain),
+  & :is(.pv-off, .pv-popped) :is(#preview-pane, #gutter-preview) { display: none; }
+  & body:not(.files-off) #toggle-files,
+  & body.pv-popped #toggle-files,
+  & body:not(.ex-off) #toggle-explainer,
+  & body:not(.pv-off) #toggle-preview { display: none; }
+  & body:not(.files-off):not(.pv-popped) :is(#winstrip, #winstrip-trigger) { display: none; }
+  & body:is(.files-off, .pv-popped) .ws-term-bar:not(.ws-win-compact) #winstrip { display: flex; }
+  & body:is(.files-off, .pv-popped) .ws-term-bar:not(.ws-win-compact) :is(.grow, #winstrip-trigger) { display: none; }
+  & body:is(.files-off, .pv-popped) .ws-term-bar.ws-win-compact #winstrip { display: none; }
+  & body:is(.files-off, .pv-popped) .ws-term-bar.ws-win-compact #winstrip-trigger:not([hidden]) { display: inline-flex; }
+  & body:is(.files-off, .pv-popped) .ws-term-bar.ws-win-compact .grow { display: block; flex: 1 1 auto; }
+  & body:is(.files-off, .pv-popped) :is(#winstrip, .winstrip-probe) button { max-width: 164px; }
   /* Wide desktop deep breadcrumbs span across the empty left half of the terminal header
      ONLY when #files-pane is visibly immediately left of #terminal-pane. */
-  body.files-left-of-term:not(.pop):not(.pv-popped):not(.files-off):not(.win) #filesbar { z-index: 5; }
-  body.files-left-of-term:not(.pop):not(.pv-popped):not(.files-off):not(.win) #crumbs {
+  & body.files-left-of-term:not(.pop):not(.pv-popped):not(.files-off):not(.win) #filesbar { z-index: 5; }
+  & body.files-left-of-term:not(.pop):not(.pv-popped):not(.files-off):not(.win) #crumbs {
     position: fixed;
     top: var(--vtop, 0px);
     left: var(--crumb-x, var(--crumbl, 102px));
@@ -228,7 +228,7 @@ body.files-left-of-term #gutter-files:is(:hover, .is-dragging),
     z-index: 6;
     pointer-events: none;
   }
-  body.files-left-of-term:not(.pop):not(.pv-popped):not(.files-off):not(.win) #crumbs :is(.ws-crumb, .ws-crumb-sep) {
+  & body.files-left-of-term:not(.pop):not(.pv-popped):not(.files-off):not(.win) #crumbs :is(.ws-crumb, .ws-crumb-sep) {
     pointer-events: auto;
   }
 }
@@ -952,10 +952,10 @@ body.files-left-of-term #gutter-files:is(:hover, .is-dragging),
 .svc-alert-history { border-top: 1px solid var(--border); margin-top: 3px; }
 .svc-alert-history summary { cursor: pointer; padding: 6px 2px; color: var(--text-muted); }
 
-@media (max-width: 820px), (pointer: coarse) {
-  :is(.ex-bar, .ws-preview-bar, .ws-term-bar, .ws-files-bar) > .svc-alert-trigger { gap: 4px; padding-inline: 4px; font-size: 13px; }
-  .svc-alert-menu .ws-btn { min-height: var(--ctl-lg-h); }
-  .svc-alert-history summary { box-sizing: border-box; min-height: var(--ctl-lg-h); display: list-item; align-content: center; }
+:where(:root.ws-touch-ui) {
+  & :is(.ex-bar, .ws-preview-bar, .ws-term-bar, .ws-files-bar) > .svc-alert-trigger { gap: 4px; padding-inline: 4px; font-size: 13px; }
+  & .svc-alert-menu .ws-btn { min-height: var(--ctl-lg-h); }
+  & .svc-alert-history summary { box-sizing: border-box; min-height: var(--ctl-lg-h); display: list-item; align-content: center; }
 }
 
 .ws-win-menu {
@@ -1159,6 +1159,59 @@ body.files-left-of-term #gutter-files:is(:hover, .is-dragging),
   overflow: hidden;
 }
 
+.ws-term-stage {
+  position: relative;
+}
+
+.ws-term-disconnect {
+  position: absolute;
+  inset: 0;
+  z-index: 12;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.ws-term-disconnect-card {
+  max-width: min(88%, 360px);
+  padding: 14px 20px;
+  border-radius: var(--ctl-lg-r);
+  border: 2px solid var(--accent);
+  background-color: var(--status-active-bg);
+  color: var(--text);
+  box-shadow: 0 12px 32px var(--scrim);
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ws-term-disconnect-title {
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--accent);
+}
+
+.ws-term-disconnect-detail {
+  font-size: 12.5px;
+  color: var(--text);
+}
+
+.ws-term-disconnect.is-alert .ws-term-disconnect-card {
+  border-color: var(--status-alert-bg);
+  background-color: var(--status-alert-bg);
+  color: var(--status-alert-fg);
+}
+
+.ws-term-disconnect.is-alert .ws-term-disconnect-title,
+.ws-term-disconnect.is-alert .ws-term-disconnect-detail {
+  color: var(--status-alert-fg);
+}
+
 .ws-term-view,
 .ws-preview-view {
   display: flex;
@@ -1294,37 +1347,37 @@ body.files-left-of-term #gutter-files:is(:hover, .is-dragging),
 #systermgrip { cursor: row-resize; }
 #systermgrip::before { inset: -4px 0; }
 
-@media (min-width: 821px) {
-  .ws-terminal.sys-dock-right .ws-term-split { flex-direction: row; }
-  .ws-terminal.sys-dock-left .ws-term-split { flex-direction: row-reverse; }
+:where(:root.ws-wide) {
+  & .ws-terminal.sys-dock-right .ws-term-split { flex-direction: row; }
+  & .ws-terminal.sys-dock-left .ws-term-split { flex-direction: row-reverse; }
 
-  .ws-terminal:is(.sys-dock-right, .sys-dock-left) .ws-sys-shell {
+  & .ws-terminal:is(.sys-dock-right, .sys-dock-left) .ws-sys-shell {
     height: auto;
     width: clamp(180px, var(--sys-width, 42%), 75%);
     border-top: 0;
     grid-template-rows: auto minmax(0, 1fr);
     grid-template-columns: var(--sys-side-cols);
   }
-  .ws-terminal:is(.sys-dock-right, .sys-dock-left) .ws-sys-shell > #systermgrip { grid-column: var(--sys-grip-col); grid-row: 1 / -1; }
-  .ws-terminal:is(.sys-dock-right, .sys-dock-left) .ws-sys-shell > .ws-sys-bar { grid-column: var(--sys-body-col); grid-row: 1; }
-  .ws-terminal:is(.sys-dock-right, .sys-dock-left) .ws-sys-shell > #terminal-sys-viewport { grid-column: var(--sys-body-col); grid-row: 2; }
+  & .ws-terminal:is(.sys-dock-right, .sys-dock-left) .ws-sys-shell > #systermgrip { grid-column: var(--sys-grip-col); grid-row: 1 / -1; }
+  & .ws-terminal:is(.sys-dock-right, .sys-dock-left) .ws-sys-shell > .ws-sys-bar { grid-column: var(--sys-body-col); grid-row: 1; }
+  & .ws-terminal:is(.sys-dock-right, .sys-dock-left) .ws-sys-shell > #terminal-sys-viewport { grid-column: var(--sys-body-col); grid-row: 2; }
 
-  .ws-terminal.sys-dock-right .ws-sys-shell {
+  & .ws-terminal.sys-dock-right .ws-sys-shell {
     --sys-side-cols: 6px minmax(0, 1fr);
     --sys-grip-col: 1;
     --sys-body-col: 2;
     border-left: 1px solid var(--border);
   }
 
-  .ws-terminal.sys-dock-left .ws-sys-shell {
+  & .ws-terminal.sys-dock-left .ws-sys-shell {
     --sys-side-cols: minmax(0, 1fr) 6px;
     --sys-grip-col: 2;
     --sys-body-col: 1;
     border-right: 1px solid var(--border);
   }
 
-  .ws-terminal:is(.sys-dock-right, .sys-dock-left) #systermgrip { cursor: col-resize; }
-  .ws-terminal:is(.sys-dock-right, .sys-dock-left) #systermgrip::before { inset: 0 -4px; }
+  & .ws-terminal:is(.sys-dock-right, .sys-dock-left) #systermgrip { cursor: col-resize; }
+  & .ws-terminal:is(.sys-dock-right, .sys-dock-left) #systermgrip::before { inset: 0 -4px; }
 }
 
 .ws-terminal.sys-open.sys-max #terminal-main-viewport { display: none; }
@@ -1390,14 +1443,27 @@ body.files-left-of-term #gutter-files:is(:hover, .is-dragging),
 #explainer-mount { display: flex; flex: 1 1 0; min-height: 0; min-width: 0; }
 #explainer-mount > * { flex: 1 1 0; min-height: 0; min-width: 0; }
 
-/* Touch key bar: shown on touch-first or narrow viewports only */
+/* Touch key bar: shown on touch-first or narrow viewports, or overridden per-device */
 .ws-keybar-host {
   display: none;
   flex: 0 0 auto;
 }
 
-@media (pointer: coarse), (max-width: 820px) {
+:root.ws-touch-ui .ws-keybar-host,
+:root.ws-keybar-on .ws-keybar-host {
+  display: block;
+}
+
+@media (pointer: coarse) {
   .ws-keybar-host { display: block; }
+}
+
+@media (max-width: 820px), (orientation: portrait) and (max-width: 1180px) {
+  :root:not(.ws-wide) .ws-keybar-host { display: block; }
+}
+
+:root.ws-keybar-off .ws-keybar-host {
+  display: none;
 }
 
 .ws-keybar,
@@ -1846,8 +1912,8 @@ body.pop:has([data-role="reading-hold"]) #pvbar {
   opacity: 0.5;
 }
 
-@media (min-width: 821px) {
-  body.pop .ws-main {
+:where(:root.ws-wide) {
+  & body.pop .ws-main {
     --term-min: 360px;
     --preview-min: 0px;
     --preview-gap: 0px;
@@ -1855,16 +1921,16 @@ body.pop:has([data-role="reading-hold"]) #pvbar {
     --explain-gap: 0px;
     grid-template-columns: var(--ws-pop-cols, var(--files-track) var(--files-gap) minmax(0, 1fr));
   }
-  body.pop #files-pane { display: flex; grid-column: var(--pop-col-files, 1); }
-  body.pop #gutter-files { display: block; grid-column: var(--pop-col-gutter, 2); }
-  body.pop #preview-pane { display: flex; grid-column: var(--pop-col-preview, 3); }
-  body.pop #fileshide { display: inline-flex; }
-  body.pop.pop-files-off .ws-main {
+  & body.pop #files-pane { display: flex; grid-column: var(--pop-col-files, 1); }
+  & body.pop #gutter-files { display: block; grid-column: var(--pop-col-gutter, 2); }
+  & body.pop #preview-pane { display: flex; grid-column: var(--pop-col-preview, 3); }
+  & body.pop #fileshide { display: inline-flex; }
+  & body.pop.pop-files-off .ws-main {
     grid-template-columns: minmax(0, 1fr);
   }
-  body.pop.pop-files-off :is(#files-pane, #gutter-files) { display: none; }
-  body.pop.pop-files-off #preview-pane { grid-column: 1; }
-  body.pop.pop-files-off #filesshow { display: inline-flex; }
+  & body.pop.pop-files-off :is(#files-pane, #gutter-files) { display: none; }
+  & body.pop.pop-files-off #preview-pane { grid-column: 1; }
+  & body.pop.pop-files-off #filesshow { display: inline-flex; }
 }
 
 body.win.win-explain .ws-main {
@@ -1908,32 +1974,33 @@ body.win.window-retired #window-retired {
 .cp-code-only .cp-root.cp-overlay > :not(.cp-code) { display: none; }
 .winout { outline: 2px solid var(--status-active-accent); outline-offset: -2px; }
 
-/* Mobile (<= 820px): 1 active pane, legacy 44px flush scrollable bars (--ctl-lg 44/10), 44px bottom tabs (no extra safe-area bar) */
-@media (max-width: 820px) {
-  body:not(.pop, .win) { --tabs-space: var(--tabh); }
-  body:not(.pop, .win) .ws-shell {
+/* Narrow single-pane mode (phones, portrait tablets <= 1180px, or per-device single override):
+   1 active pane, legacy 44px flush scrollable bars (--ctl-lg 44/10), 44px bottom tabs */
+:where(:root.ws-narrow) {
+  & body:not(.pop, .win) { --tabs-space: var(--tabh); }
+  & body:not(.pop, .win) .ws-shell {
     padding-top: var(--sat);
     background-color: var(--surface-header);
   }
 
-  .ws-main,
-  .pop .ws-main { grid-template-columns: minmax(0, 1fr); }
-  .ws-main > :is(#files-pane, #terminal-pane, #explainer-panel, #preview-pane) {
+  & .ws-main,
+  & .pop .ws-main { grid-template-columns: minmax(0, 1fr); }
+  & .ws-main > :is(#files-pane, #terminal-pane, #explainer-panel, #preview-pane) {
     grid-column: 1;
     border: 0;
   }
 
-  body:not(.win):not(.pop) .ws-main:not([data-pane="files"]) > #files-pane,
-  body:not(.win):not(.pop) .ws-main:not([data-pane="term"]) > #terminal-pane,
-  body:not(.win):not(.pop) .ws-main:not([data-pane="explain"]) > #explainer-panel,
-  body:not(.win):not(.pop) .ws-main:not([data-pane="preview"]) > #preview-pane,
-  body.pop :is(#filesbar, #pvbar::before, #files-pane, #gutter-files),
-  .ws-gutter,
-  .ws-desktop-only { display: none; }
-  body.pop #preview-pane { display: flex; grid-column: 1; }
+  & body:not(.win):not(.pop) .ws-main:not([data-pane="files"]) > #files-pane,
+  & body:not(.win):not(.pop) .ws-main:not([data-pane="term"]) > #terminal-pane,
+  & body:not(.win):not(.pop) .ws-main:not([data-pane="explain"]) > #explainer-panel,
+  & body:not(.win):not(.pop) .ws-main:not([data-pane="preview"]) > #preview-pane,
+  & body.pop :is(#filesbar, #pvbar::before, #files-pane, #gutter-files),
+  & .ws-gutter,
+  & .ws-desktop-only { display: none; }
+  & body.pop #preview-pane { display: flex; grid-column: 1; }
 
   /* Mobile terminal top row: legacy 44px flush bar, left #winstrip/#winstrip-trigger + right-aligned 44x44 buttons, scrolls horizontally */
-  .ws-term-bar {
+  & .ws-term-bar {
     height: var(--phh);
     min-height: var(--phh);
     flex: 0 0 var(--phh);
@@ -1948,15 +2015,15 @@ body.win.window-retired #window-retired {
     -webkit-overflow-scrolling: touch;
   }
 
-  .ws-term-bar > * { flex: 0 0 auto; }
-  .ws-term-bar:not(.ws-win-compact) > .grow { display: none; }
-  .ws-term-bar.ws-win-compact > .grow { display: block; flex: 1 1 auto; min-width: 0; }
-  .ws-term-bar.ws-win-compact > #winstrip { display: none; }
-  .ws-term-bar:not(.ws-win-compact) > #winstrip { display: flex; flex: 1 1 auto; min-width: 0; }
-  .ws-term-bar:not(.ws-win-compact) > #winstrip-trigger { display: none; }
-  .ws-term-bar.ws-win-compact > #winstrip-trigger:not([hidden]) { display: inline-flex; }
+  & .ws-term-bar > * { flex: 0 0 auto; }
+  & .ws-term-bar:not(.ws-win-compact) > .grow { display: none; }
+  & .ws-term-bar.ws-win-compact > .grow { display: block; flex: 1 1 auto; min-width: 0; }
+  & .ws-term-bar.ws-win-compact > #winstrip { display: none; }
+  & .ws-term-bar:not(.ws-win-compact) > #winstrip { display: flex; flex: 1 1 auto; min-width: 0; }
+  & .ws-term-bar:not(.ws-win-compact) > #winstrip-trigger { display: none; }
+  & .ws-term-bar.ws-win-compact > #winstrip-trigger:not([hidden]) { display: inline-flex; }
 
-  .ws-term-bar > :is(button, a) {
+  & .ws-term-bar > :is(button, a) {
     --ctl-h: var(--ctl-lg-h);
     --ctl-r: var(--ctl-lg-r);
     flex: 0 0 auto;
@@ -1965,23 +2032,23 @@ body.win.window-retired #window-retired {
     border-radius: var(--ctl-lg-r);
   }
 
-  .ws-term-bar > #winstrip-trigger {
+  & .ws-term-bar > #winstrip-trigger {
     max-width: 148px;
     padding: 4px 7px;
     overflow: hidden;
   }
 
-  .ws-term-bar > #winstrip-trigger.is-menu {
+  & .ws-term-bar > #winstrip-trigger.is-menu {
     padding: 0 8px;
     font-size: 15px;
   }
 
-  .ws-term-bar > .ws-icon-btn {
+  & .ws-term-bar > .ws-icon-btn {
     padding: 0;
     font-size: 17px;
   }
 
-  .ws-term-bar :is(#winstrip, .winstrip-probe) button {
+  & .ws-term-bar :is(#winstrip, .winstrip-probe) button {
     --ctl-h: var(--ctl-lg-h);
     --ctl-r: var(--ctl-lg-r);
     min-width: var(--ctl-lg-h);
@@ -1991,32 +2058,32 @@ body.win.window-retired #window-retired {
     border-radius: var(--ctl-lg-r);
   }
 
-  .ws-term-bar :is(#winstrip, .winstrip-probe) button.wmenu {
+  & .ws-term-bar :is(#winstrip, .winstrip-probe) button.wmenu {
     padding: 0;
     font-size: 16px;
   }
 
-  .ws-term-bar :is(#winstrip, .winstrip-probe, #winstrip-trigger) .wt-lead {
+  & .ws-term-bar :is(#winstrip, .winstrip-probe, #winstrip-trigger) .wt-lead {
     min-width: 28px;
     padding-right: 6px;
     gap: 2px;
   }
 
-  .ws-term-bar :is(#winstrip, .winstrip-probe, #winstrip-trigger) .wt-lead:not(:has(.wt-mode)) {
+  & .ws-term-bar :is(#winstrip, .winstrip-probe, #winstrip-trigger) .wt-lead:not(:has(.wt-mode)) {
     min-width: 18px;
   }
 
-  .ws-term-bar :is(#winstrip, .winstrip-probe, #winstrip-trigger) .wt-idx {
+  & .ws-term-bar :is(#winstrip, .winstrip-probe, #winstrip-trigger) .wt-idx {
     font-size: 12px;
     line-height: 1.05;
     zoom: 1;
   }
 
-  .ws-term-bar :is(#winstrip, .winstrip-probe, #winstrip-trigger) .wt-lead:not(:has(.wt-mode)) .wt-idx {
+  & .ws-term-bar :is(#winstrip, .winstrip-probe, #winstrip-trigger) .wt-lead:not(:has(.wt-mode)) .wt-idx {
     zoom: 1.08;
   }
 
-  .ws-term-bar :is(#winstrip, .winstrip-probe, #winstrip-trigger) .wt-mode {
+  & .ws-term-bar :is(#winstrip, .winstrip-probe, #winstrip-trigger) .wt-mode {
     font-size: 12px;
     line-height: 1;
     padding: 1px 5px;
@@ -2024,35 +2091,35 @@ body.win.window-retired #window-retired {
     zoom: 0.68;
   }
 
-  .ws-term-bar :is(#winstrip, .winstrip-probe, #winstrip-trigger) .wt-title {
+  & .ws-term-bar :is(#winstrip, .winstrip-probe, #winstrip-trigger) .wt-title {
     font-size: 12px;
     line-height: 1.24;
     zoom: 0.88;
   }
 
-  .ws-term-bar :is(#winstrip, .winstrip-probe, #winstrip-trigger) .wt-line {
+  & .ws-term-bar :is(#winstrip, .winstrip-probe, #winstrip-trigger) .wt-line {
     max-width: 120px;
   }
 
-  .ws-win-item {
+  & .ws-win-item {
     min-height: 44px;
     padding: 8px 12px;
     font-size: 15px;
   }
 
-  .ws-term-bar > .ws-icon-btn svg {
+  & .ws-term-bar > .ws-icon-btn svg {
     width: 17px;
     height: 17px;
   }
 
-  .ws-term-bar > .ws-reclaim-btn {
+  & .ws-term-bar > .ws-reclaim-btn {
     min-width: auto;
     padding: 0 12px;
     font-size: 13px;
   }
 
   /* Mobile files header, sessions, file tree (12px legacy text), and bottom action bar */
-  .ws-files-bar {
+  & .ws-files-bar {
     height: var(--phh);
     min-height: var(--phh);
     flex: 0 0 var(--phh);
@@ -2062,8 +2129,8 @@ body.win.window-retired #window-retired {
     gap: 6px;
   }
 
-  #crumbs { gap: 2px; align-items: stretch; }
-  .ws-crumb {
+  & #crumbs { gap: 2px; align-items: stretch; }
+  & .ws-crumb {
     --ctl-h: var(--ctl-lg-h);
     --ctl-r: var(--ctl-lg-r);
     height: var(--ctl-lg-h);
@@ -2075,10 +2142,10 @@ body.win.window-retired #window-retired {
     align-items: center;
   }
 
-  #files-pane .ws-sessions { --pv-session-h: 48px; }
-  .ws-sessions-item { min-height: 48px; padding: 4px 10px; }
-  .ws-sessions-row { --ctl-h: var(--ctl-md-h); --ctl-r: var(--ctl-md-r); }
-  .ws-sessions-row .ws-session-go {
+  & #files-pane .ws-sessions { --pv-session-h: 48px; }
+  & .ws-sessions-item { min-height: 48px; padding: 4px 10px; }
+  & .ws-sessions-row { --ctl-h: var(--ctl-md-h); --ctl-r: var(--ctl-md-r); }
+  & .ws-sessions-row .ws-session-go {
     --ctl-h: var(--ctl-md-h);
     --ctl-r: var(--ctl-md-r);
     height: var(--ctl-md-h);
@@ -2087,17 +2154,17 @@ body.win.window-retired #window-retired {
     font-size: 11px;
     border-radius: var(--ctl-md-r);
   }
-  .ws-list-item { height: 44px; padding: 0 10px; font-size: 12px; }
-  #files-pane .ws-file-download { display: none !important; }
-  #files-pane .ws-file-row:hover .ws-file-time { opacity: 1; }
+  & .ws-list-item { height: 44px; padding: 0 10px; font-size: 12px; }
+  & #files-pane .ws-file-download { display: none !important; }
+  & #files-pane .ws-file-row:hover .ws-file-time { opacity: 1; }
 
-  .ws-file-actions {
+  & .ws-file-actions {
     padding: 4px 8px;
     gap: 5px;
     --ctl-h: var(--ctl-lg-h);
     --ctl-r: var(--ctl-lg-r);
   }
-  .ws-file-actions :is(.ws-btn, button) {
+  & .ws-file-actions :is(.ws-btn, button) {
     --ctl-h: var(--ctl-lg-h);
     --ctl-r: var(--ctl-lg-r);
     height: var(--ctl-lg-h);
@@ -2106,15 +2173,15 @@ body.win.window-retired #window-retired {
     padding: 0 10px;
     font-size: 12px;
   }
-  .ws-file-actions #files-sort-btn { min-width: 56px; font-size: 13px; }
-  .ws-file-actions .ws-icon-btn {
+  & .ws-file-actions #files-sort-btn { min-width: 56px; font-size: 13px; }
+  & .ws-file-actions .ws-icon-btn {
     min-width: var(--ctl-lg-h);
     padding: 0;
     font-size: 17px;
   }
 
   /* Mobile 4-tab bottom bar: flush 44px height with ZERO extra safe-area gray band (legacy app.css:1597-1637) */
-  #tabs {
+  & #tabs {
     display: flex;
     grid-row: 3;
     height: var(--tabh);
@@ -2123,7 +2190,7 @@ body.win.window-retired #window-retired {
     border-top: 1px solid var(--border);
   }
 
-  .ws-tab {
+  & .ws-tab {
     position: relative;
     flex: 1 1 0;
     height: var(--tabh);
@@ -2140,13 +2207,13 @@ body.win.window-retired #window-retired {
     justify-content: center;
   }
 
-  .ws-tab[aria-pressed="true"] {
+  & .ws-tab[aria-pressed="true"] {
     background-color: var(--tab-active-bg);
     color: var(--accent);
     font-weight: 600;
   }
 
-  .ws-tab[aria-pressed="true"]::before {
+  & .ws-tab[aria-pressed="true"]::before {
     content: "";
     position: absolute;
     top: 0;
@@ -2157,9 +2224,9 @@ body.win.window-retired #window-retired {
     background-color: var(--accent);
   }
 
-  .ws-terminal.sys-open #terminal-main-viewport,
-  :is(#systermgrip, #systermmax) { display: none; }
-  .ws-terminal.sys-open .ws-sys-shell {
+  & .ws-terminal.sys-open #terminal-main-viewport,
+  & :is(#systermgrip, #systermmax) { display: none; }
+  & .ws-terminal.sys-open .ws-sys-shell {
     flex: 1 1 auto;
     width: auto;
     height: auto;
@@ -2168,17 +2235,17 @@ body.win.window-retired #window-retired {
     grid-template-columns: minmax(0, 1fr);
     grid-template-rows: auto minmax(0, 1fr);
   }
-  .ws-terminal.sys-open .ws-sys-shell > .ws-sys-bar { grid-column: 1; grid-row: 1; }
-  .ws-terminal.sys-open .ws-sys-shell > #terminal-sys-viewport { grid-column: 1; grid-row: 2; }
+  & .ws-terminal.sys-open .ws-sys-shell > .ws-sys-bar { grid-column: 1; grid-row: 1; }
+  & .ws-terminal.sys-open .ws-sys-shell > #terminal-sys-viewport { grid-column: 1; grid-row: 2; }
 }
 
-@media (max-width: 820px), (pointer: coarse) {
-  :is(.ex-bar, .ws-preview-bar, .ws-term-bar, .ws-files-bar) {
+:where(:root.ws-touch-ui) {
+  & :is(.ex-bar, .ws-preview-bar, .ws-term-bar, .ws-files-bar) {
     --ctl-h: var(--ctl-lg-h);
     --ctl-r: var(--ctl-lg-r);
   }
 
-  :is(.ex-bar, .ws-preview-bar, .ws-term-bar, .ws-files-bar) > :is(button, a) {
+  & :is(.ex-bar, .ws-preview-bar, .ws-term-bar, .ws-files-bar) > :is(button, a) {
     --ctl-h: var(--ctl-lg-h);
     --ctl-r: var(--ctl-lg-r);
     height: var(--ctl-lg-h);
@@ -2186,8 +2253,8 @@ body.win.window-retired #window-retired {
     border-radius: var(--ctl-lg-r);
   }
 
-  :is(#sys-shell-drawer .ws-pane-header, .ws-breadcrumb) .ws-btn,
-  .ws-breadcrumb .ws-crumb {
+  & :is(#sys-shell-drawer .ws-pane-header, .ws-breadcrumb) .ws-btn,
+  & .ws-breadcrumb .ws-crumb {
     --ctl-h: var(--ctl-lg-h);
     --ctl-r: var(--ctl-lg-r);
     height: var(--ctl-lg-h);
@@ -2195,18 +2262,22 @@ body.win.window-retired #window-retired {
     border-radius: var(--ctl-lg-r);
   }
 
-  #sys-shell-drawer .ws-pane-header .ws-btn {
+  & #sys-shell-drawer .ws-pane-header .ws-btn {
     min-width: var(--ctl-lg-h);
   }
 
-  :is(.ws-menu-item, .ws-ask-pop > button) {
+  & :is(.ws-menu-item, .ws-ask-pop > button) {
     min-height: var(--ctl-lg-h);
     border-radius: var(--ctl-lg-r);
   }
 
-  .ws-shell :is(input, textarea, select):not(.xterm-helper-textarea):not(.ex-input):not(.ex-rem-cmd):not(.ex-note-edit) { font-size: 16px; }
-  :is(.ws-terminal-viewport, .ws-term-stage) { touch-action: none; }
-  :is(#pvpop, #svcpop, #expop, [data-action="preview-pop"]) { display: none; }
+  & .ws-shell :is(input, textarea, select):not(.xterm-helper-textarea):not(.ex-input):not(.ex-rem-cmd):not(.ex-note-edit) { font-size: 16px; }
+  & :is(.ws-terminal-viewport, .ws-term-stage) { touch-action: none; }
+  & :is(#pvpop, #svcpop, #expop, [data-action="preview-pop"]) { display: none; }
+  & .ws-layout-studio { padding: 10px; }
+  & .ws-layout-studio .ls-panel { width: min(96vw, 860px); }
+  & .ws-layout-studio .ls-seg-btn { min-height: var(--ctl-md-h); padding: 0 12px; font-size: 13px; }
+  & .ws-layout-studio .ls-close { width: var(--ctl-md-h); height: var(--ctl-md-h); border-radius: var(--ctl-md-r); }
 }
 
 /* Isolated drag-and-preview Layout Studio modal (#layout-studio) + Stage 2 preview bar (#layout-preview-bar) */
@@ -2271,6 +2342,15 @@ body.win.window-retired #window-retired {
   color: var(--status-info-fg);
   font-size: 11.5px;
   font-weight: 500;
+  white-space: nowrap;
+}
+
+.ws-layout-studio .ls-local-pill {
+  padding: 2px 8px;
+  border-radius: var(--pill-r);
+  background-color: var(--btn-subtle);
+  color: var(--text-muted);
+  font-size: 11px;
   white-space: nowrap;
 }
 

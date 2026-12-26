@@ -96,6 +96,7 @@ export function createTerminalControls({
         send: (seq) => sendStdinTo(channel, seq),
         cellAt: cellAtFor(channel),
         getSize: () => getView(channel)?.size?.() ?? { cols: 80, rows: 24 },
+        canScrollX: () => getView(channel)?.xterm?.modes?.mouseTrackingMode !== 'none',
       }));
     }
     return scrollers.get(channel);

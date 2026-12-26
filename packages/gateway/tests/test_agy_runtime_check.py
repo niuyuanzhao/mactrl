@@ -126,7 +126,12 @@ def test_gate_reconciles_both_claude_and_dual_cli_runtime(doc, tmp_path, monkeyp
     assert report["drift_report"]["runtime_protection"]["ok"] is True
     for result in report["profiles"].values():
         assert result["system"] == "ok"
-        assert result["tools"] == {**dict.fromkeys(check._CALLS, "ok"), "manage_task": "ok", "future_tool": "unmapped"}
+        assert result["tools"] == {
+            **dict.fromkeys(check._CALLS, "ok"),
+            "manage_task": "ok",
+            "mcp_web_fetch": "ok",
+            "future_tool": "unmapped",
+        }
     assert agy_gate.main(["--settings-dir", str(tmp_path)]) == 0
     output = capsys.readouterr().out
     assert "[Claude Code]" in output and "[Antigravity]" in output
@@ -143,7 +148,7 @@ def test_last_good_remains_usable_and_warns_about_rejected_field(doc):
     ext["cli_runtime"], ext["cli_runtime_drift"] = agy_runtime.select_cli_runtime(old, new)
     assert ext["cli_runtime"] == old
     report = check.check_cli_runtime(doc)
-    assert report["ok"] and report["cases_checked"] == 26
+    assert report["ok"] and report["cases_checked"] == 28
     assert "NewField" in report["cli_runtime_drift"]["claude.run_command"]
     assert "NewField" in report["warnings"][0]
 
@@ -152,7 +157,7 @@ def test_non_core_type_drift_is_local(doc):
     params = _parameters(doc["extracted"]["cli_runtime"], "gemini", "schedule")
     params["properties"]["DurationSeconds"]["type"] = "STRING"
     report = check.check_cli_runtime(doc)
-    assert not report["ok"] and report["cases_checked"] == 25
+    assert not report["ok"] and report["cases_checked"] == 27
     assert [f["key"] for f in report["failures"]] == ["cli_runtime.gemini.schedule"]
     status = report["profiles"]["gemini"]["tools"]["schedule"]
     assert status.startswith("drifted: ") and "DurationSeconds" in status
@@ -204,7 +209,7 @@ def test_wrong_json_type_is_not_equal_to_boolean(doc, monkeypatch):
 
     monkeypatch.setattr(check.HarnessTranslator, "translate_response", mutate)
     report = check.check_cli_runtime(doc)
-    assert not report["ok"] and report["cases_checked"] == 24
+    assert not report["ok"] and report["cases_checked"] == 26
     assert all("aggregate Bash" in f["message"] for f in report["failures"])
 
 
@@ -272,7 +277,7 @@ def test_known_optional_drift_warns_without_blocking_refresh(doc):
     _parameters(ext["cli_runtime"], "gemini", "schedule")["required"].append("Unexpected")
     ext["cli_runtime"], ext["cli_runtime_drift"] = agy_runtime.select_cli_runtime(None, ext["cli_runtime"])
     report = check.check_cli_runtime(doc)
-    assert report["ok"] and report["cases_checked"] == 25
+    assert report["ok"] and report["cases_checked"] == 27
     assert "Unexpected" in report["warnings"][0]
     assert "Unexpected" in report["profiles"]["gemini"]["tools"]["schedule"]
 

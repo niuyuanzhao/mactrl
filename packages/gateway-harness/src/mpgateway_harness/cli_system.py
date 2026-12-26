@@ -10,7 +10,7 @@ from . import prompt_slots as slots
 from .agy_compiler import scrub_stock_aux_system_text
 from .identity import CLI_IDENTITY_SENTENCES, _strip_billing_text
 
-_BASE = {"identity", "guidelines", "communication_style", "cli_overrides"}
+_BASE = {"identity", "guidelines", "communication_style"}
 _OPTIONAL_VERBATIM = {"work_efficiently"}
 _SECTION = re.compile(r"\s*(<([a-z][a-z_0-9]*)>(.*?)</\2>)", re.S)
 _RESERVED = re.compile(

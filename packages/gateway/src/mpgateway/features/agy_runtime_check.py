@@ -20,7 +20,9 @@ from mpgateway_harness.translator import HarnessTranslator
 from ..executor import AnthropicEvent, MessageAggregator
 from .agy_runtime import CLI_MODELS
 
-# Independent wire examples; client tool names come from CLI_TOOL_SPECS.
+# Independent wire examples; native tool names come from CLI_TOOL_SPECS. WebFetch is a client bridge.
+_WEBFETCH = "mcp_web_fetch"
+_WEBFETCH_ARGS = {"url": "https://example.invalid/release", "prompt": "Extract the version", "offset": 100}
 _PATH = "/workspace/probe.txt"
 _CALLS: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {
     "read_file": (dict(Path=_PATH, StartLine=3, EndLine=6), dict(file_path=_PATH, offset=3, limit=4)),
@@ -79,7 +81,9 @@ def _check_system(profile: dict[str, Any], system: Any) -> str:
         return "drifted: sample placeholder"
     source = "\n".join(p["text"] for p in profile["systemInstruction"]["parts"])
     last = -1
-    expected_tags = list(("identity", "guidelines", "communication_style", "cli_overrides"))
+    if "<cli_overrides>" in text:
+        return "drifted: legacy cli_overrides"
+    expected_tags = ["identity", "guidelines", "communication_style"]
     for opt in ("work_efficiently", "terminal_sandbox"):
         start, end = f"<{opt}>", f"</{opt}>"
         body = source.partition(start)[2].partition(end)
@@ -141,12 +145,21 @@ def _probe_tool(
             return f"drifted: projected {key} type, expected {kind}"
     if set(schema.get("required", [])) != set(declaration["parameters"].get("required", [])):
         return "drifted: projected required fields"
+    return _probe_round_trip(tr, binding, request, target, name, client, args, expected)
+
+
+def _probe_round_trip(
+    tr: HarnessTranslator, binding: Any, request: dict[str, Any], target: str,
+    name: str, client: str, args: dict[str, Any], expected: dict[str, Any], *,
+    replay_input: dict[str, Any] | None = None,
+) -> str:
     call = dict(type="tool_use", id=f"toolu_{name}", name=name, input=args)
     message = dict(type="message", role="assistant", model=target, content=[call], stop_reason="tool_use")
     want = [{**call, "name": client, "input": expected}]
     if not _same_json_value(tr.translate_response(binding, message).get("content"), want):
         return f"drifted: aggregate {client} call"
-    if error := _replay(tr, request, target, call, want):
+    replay_call = {**call, "input": args if replay_input is None else replay_input}
+    if error := _replay(tr, request, target, replay_call, want):
         return error
     call = {**call, "id": f"toolu_stream_{name}"}
     message["content"] = [call]
@@ -159,7 +172,34 @@ def _probe_tool(
         agg.feed(AnthropicEvent(kind, obj, b""))
     if not agg.terminal or not _same_json_value(agg.result()["content"], want):
         return f"drifted: streamed {client} call"
-    return _replay(tr, request, target, call, want) or "ok"
+    return _replay(tr, request, target, {**replay_call, "id": call["id"]}, want) or "ok"
+
+
+def _probe_webfetch(tr: HarnessTranslator, decision: Any, request: dict[str, Any], target: str) -> str:
+    binding = decision.binding
+    active = binding.active_tools
+    declared = [t for t in decision.body["tools"] if t["name"] == _WEBFETCH]
+    if (
+        active.native_to_primary.get("WebFetch") != _WEBFETCH
+        or active.alias_native_name(_WEBFETCH) is not None
+        or len(declared) != 1
+        or _WEBFETCH not in active.allowed_mcp
+    ):
+        return "drifted: WebFetch MCP binding"
+    schema = declared[0]["input_schema"]
+    if (
+        schema.get("type") != "object"
+        or {k: v.get("type") for k, v in schema["properties"].items()}
+        != {"url": "string", "prompt": "string", "offset": "integer"}
+        or set(schema.get("required", [])) != {"url", "prompt"}
+        or re.search(r"Claude|Anthropic|Haiku|15 minutes|/loop", str(declared[0]), re.I)
+    ):
+        return "drifted: WebFetch MCP schema"
+    return _probe_round_trip(
+        tr, binding, request, target, _WEBFETCH, "WebFetch",
+        {**_WEBFETCH_ARGS, "offset": 100.0, "discard": "not in schema"}, _WEBFETCH_ARGS,
+        replay_input=_WEBFETCH_ARGS,
+    )
 
 
 def _probe_family(doc: dict[str, Any], family: str, profile: dict[str, Any]) -> dict[str, Any]:
@@ -176,6 +216,11 @@ def _probe_family(doc: dict[str, Any], family: str, profile: dict[str, Any]) -> 
         if tool_decl["name"] == "Workflow":
             tool_decl["input_schema"]["properties"].setdefault("scriptPath", {"type": "string"})
             tool_decl["input_schema"]["properties"].setdefault("args", {"type": "object"})
+    webfetch = dict(
+        name="WebFetch", description="Fetch a URL with Haiku; cached for 15 minutes.",
+        input_schema={**_schema(_WEBFETCH_ARGS), "required": ["url", "prompt"]},
+    )
+    tools.append(webfetch)
     request = dict(
         model="claude",
         max_tokens=1024,
@@ -199,6 +244,10 @@ def _probe_family(doc: dict[str, Any], family: str, profile: dict[str, Any]) -> 
             statuses[name] = _probe_tool(tr, decision, request, target, name, declared[name])
         except Exception as exc:
             statuses[name] = f"drifted: probe raised {type(exc).__name__}"
+    try:
+        statuses[_WEBFETCH] = _probe_webfetch(tr, decision, request, target)
+    except Exception as exc:
+        statuses[_WEBFETCH] = f"drifted: WebFetch probe raised {type(exc).__name__}"
     if "manage_task" in declared:
         mt_tools = [
             dict(name="TaskList", description="List tasks", input_schema=_schema({})),
@@ -236,7 +285,10 @@ def _probe_family(doc: dict[str, Any], family: str, profile: dict[str, Any]) -> 
         reason, _ = pipe.audit(candidate, shaped, wire, original=original, binding=binding)
         wire_tool_list = [t["function"]["name"] for t in wire.get("tools", [])]
         wire_names = set(wire_tool_list)
-        expected_names = {t["name"] for t in decision.body["tools"]} | {"mcp_probe_test"}
+        expected_names = {t["name"] for t in decision.body["tools"]} | {"mcp_probe_test", _WEBFETCH}
+        webfetch_wire = [t["function"] for t in wire.get("tools", []) if t["function"]["name"] == _WEBFETCH]
+        if len(webfetch_wire) != 1 or "read_url_content" in wire_names:
+            statuses[_WEBFETCH] = "drifted: WebFetch wire declaration"
         profile_order = [d["name"] for d in extract_cli_functions(profile)]
         native_wire_order = [n for n in wire_tool_list if n in declared]
         expected_native_order = [n for n in profile_order if n in native_wire_order]

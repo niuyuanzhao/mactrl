@@ -14,6 +14,7 @@ import { mountSessionDock } from '../explainer/surface.js';
 import { mountKbBrowser } from '../explainer/kb-browser.js';
 import { formatExplainHandoff, mountComputePane } from '../explainer/compute-pane.js';
 import { COMPUTE_EID } from '../explainer/wire.js';
+import { NARROW_MEDIA_QUERY } from '../shared/layout-prefs.js';
 import { resolveStaticAssetUrl } from '../shared/render.js';
 
 const STYLESHEET_HREF = '/static/explainer/explainer.css';
@@ -191,13 +192,20 @@ export function mountExplainerView({
   root.append(header, cfgSlot, chatPane, computePane, kbPane, toast);
   container.appendChild(root);
 
-  const mobileMedia = win?.matchMedia?.('(max-width: 820px), (pointer: coarse)') ?? null;
+  const narrowMedia = win?.matchMedia?.(NARROW_MEDIA_QUERY) ?? null;
+  const coarseMedia = win?.matchMedia?.('(pointer: coarse)') ?? null;
+  function isCompactViewport() {
+    const rootCls = doc?.documentElement?.classList;
+    if (rootCls?.contains?.('ws-touch-ui') || rootCls?.contains?.('ws-narrow')) return true;
+    if (rootCls?.contains?.('ws-wide')) return Boolean(coarseMedia?.matches);
+    return Boolean(narrowMedia?.matches || coarseMedia?.matches);
+  }
   function isNarrowPane() {
     const width = root.clientWidth || container?.clientWidth || 0;
     return width > 0 && width < NARROW_TOP_CONTROLS_PX;
   }
   function syncMobileHeaderControls() {
-    const toTop = Boolean(mobileMedia?.matches) || isNarrowPane();
+    const toTop = isCompactViewport() || isNarrowPane();
     root.classList?.toggle?.('ex-mobile-top-controls', toTop);
     const { routePill, peerToggle, routeSlot, bar } = composer;
     if (!routePill || !peerToggle || !routeSlot || !bar) return;
@@ -225,7 +233,8 @@ export function mountExplainerView({
     }
   }
   syncMobileHeaderControls();
-  listen(mobileMedia, 'change', syncMobileHeaderControls);
+  listen(narrowMedia, 'change', syncMobileHeaderControls);
+  listen(coarseMedia, 'change', syncMobileHeaderControls);
   listen(win, 'resize', syncMobileHeaderControls);
 
   const detachScroller = typeof activeScroller.attach === 'function'
@@ -632,6 +641,7 @@ export function mountExplainerView({
     switchTab,
     openKbNote,
     sendContext,
+    syncLayout: syncMobileHeaderControls,
     beforeHide: () => activeScroller.beforeHide?.() ?? null,
     afterShow: () => {
       syncMobileHeaderControls();

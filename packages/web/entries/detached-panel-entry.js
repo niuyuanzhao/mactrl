@@ -3,7 +3,7 @@
 // bundles, and without opening /api/read/watch or loading xterm.js.
 import { createApiClient } from '../shared/api.js';
 import {
-  attachVisualViewportVars, autoBootSurface, bindDetachedCodeHost, createCleanupBag, createShellBanners,
+  attachResponsiveClasses, attachVisualViewportVars, autoBootSurface, bindDetachedCodeHost, createCleanupBag, createShellBanners,
   hasCapabilityBundle, resolveSurfaceCapabilities, startSurfaceLifecycle,
 } from './app-lifecycle.js';
 import { mountControlPanel } from '../views/control-panel-view.js';
@@ -98,6 +98,7 @@ export async function createDetachedPanelShell({
       setClass(doc?.body, 'win-code', true);
       setClass(doc?.body, 'ws-code-window', true);
     }
+    bag.add(attachResponsiveClasses({ document: doc, window: win }));
     bag.add(attachVisualViewportVars({ document: doc, window: win }));
 
     const resolvedCapabilities = await resolveSurfaceCapabilities({ capabilities, window: win, api });

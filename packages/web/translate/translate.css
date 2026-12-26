@@ -252,31 +252,29 @@
 }
 .tp-ask button.ghost { background: #3a3a3c; color: var(--text, #dddddd); font-weight: 400; }
 
-@media (max-width: 820px), (pointer: coarse) {
-  #tpfindbar,
-  :is(#translate-panel, #tp-host, .tp-wrap) > #pvfind,
-  :is(#translate-panel, #tp-host) > #pvzip {
+:where(:root.ws-touch-ui) {
+  & #tpfindbar,
+  & :is(#translate-panel, #tp-host, .tp-wrap) > #pvfind,
+  & :is(#translate-panel, #tp-host) > #pvzip {
     --ctl-h: var(--ctl-lg-h); --ctl-r: var(--ctl-lg-r);
   }
-  :is(#translate-panel, #tp-host, .tp-wrap) > #pvfind,
-  :is(#translate-panel, #tp-host) > #pvzip { min-width: var(--ctl-h); }
-  #tpfindbar { right: 8px; max-width: calc(100% - 16px); }
-  #tpfindbar input { font-size: 16px; width: 42vw; max-width: min(176px, 42vw); }
-  .tp-bar { height: 28px; }
-  .tp-bar-btn { min-width: 28px; height: 22px; border-radius: 5px; font-size: 12px; }
-  .tp-ask { bottom: 34px; }
-  .tp-ask button { height: var(--ctl-lg-h); border-radius: var(--ctl-lg-r); padding: 0 16px; font-size: 14px; }
-}
-@media (max-width: 820px) {
-  .tp-flow { --tp-base: 15px; }
-  .tp-zh h1 { font-size: 1.3em; }
-  .tp-zh h2 { font-size: 1.18em; }
-  .tp-flow table { font-size: .86em; }
-}
-@media (pointer: coarse) {
-  :is(.tp-blk-retry, .tp-page-retry2) {
+  & :is(#translate-panel, #tp-host, .tp-wrap) > #pvfind,
+  & :is(#translate-panel, #tp-host) > #pvzip { min-width: var(--ctl-h); }
+  & #tpfindbar { right: 8px; max-width: calc(100% - 16px); }
+  & #tpfindbar input { font-size: 16px; width: 42vw; max-width: min(176px, 42vw); }
+  & .tp-bar { height: 28px; }
+  & .tp-bar-btn { min-width: 28px; height: 22px; border-radius: 5px; font-size: 12px; }
+  & .tp-ask { bottom: 34px; }
+  & .tp-ask button { height: var(--ctl-lg-h); border-radius: var(--ctl-lg-r); padding: 0 16px; font-size: 14px; }
+  & :is(.tp-blk-retry, .tp-page-retry2) {
     --ctl-h: var(--ctl-lg-h); --ctl-r: var(--ctl-lg-r);
     min-width: var(--ctl-h); padding-inline: 12px;
   }
-  .tp-blk-retry { opacity: 1; }
+  & .tp-blk-retry { opacity: 1; }
+}
+:where(:root.ws-narrow) {
+  & .tp-flow { --tp-base: 15px; }
+  & .tp-zh h1 { font-size: 1.3em; }
+  & .tp-zh h2 { font-size: 1.18em; }
+  & .tp-flow table { font-size: .86em; }
 }

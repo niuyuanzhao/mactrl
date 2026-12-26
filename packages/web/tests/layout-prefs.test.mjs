@@ -3,7 +3,10 @@ import { test } from 'node:test';
 import {
   BOTH_PANES,
   DEFAULT_UI_PREFS,
+  KEYBAR_MODES,
+  LAYOUT_MODES,
   MAIN_PANES,
+  NARROW_MEDIA_QUERY,
   PANE_META,
   POP_PANES,
   cloneUiPrefs,
@@ -11,9 +14,12 @@ import {
   computeMainGridPlan,
   computePopGridPlan,
   describeLayoutNotes,
+  normalizeKeybarMode,
+  normalizeLayoutMode,
   normalizeUiPrefs,
   reorderItem,
   resolveMobileTabOrder,
+  resolveNarrowMode,
 } from '../shared/layout-prefs.js';
 import { createLayoutStudio } from '../views/layout-studio.js';
 import { createFakeDocument, createFakeWindow, findAll, tick } from './helpers/fake-dom.mjs';
@@ -258,6 +264,24 @@ test('normalizeUiPrefs recovers from malformed inputs', () => {
   assert.ok(customNotes.some((n) => n === '独立 Shell：默认停靠右侧'));
 });
 
+test('device display mode normalization and resolveNarrowMode cover portrait tablets and manual overrides', () => {
+  assert.match(NARROW_MEDIA_QUERY, /\(max-width:\s*820px\)/);
+  assert.match(NARROW_MEDIA_QUERY, /\(orientation:\s*portrait\)\s+and\s+\(max-width:\s*1180px\)/);
+  assert.deepEqual(LAYOUT_MODES, ['auto', 'single', 'multi']);
+  assert.deepEqual(KEYBAR_MODES, ['auto', 'show', 'hide']);
+  assert.equal(normalizeLayoutMode('single'), 'single');
+  assert.equal(normalizeLayoutMode('multi'), 'multi');
+  assert.equal(normalizeLayoutMode('bogus'), 'auto');
+  assert.equal(normalizeKeybarMode('show'), 'show');
+  assert.equal(normalizeKeybarMode('hide'), 'hide');
+  assert.equal(normalizeKeybarMode(null), 'auto');
+  assert.equal(resolveNarrowMode('auto', true), true);
+  assert.equal(resolveNarrowMode('auto', false), false);
+  assert.equal(resolveNarrowMode('single', false), true);
+  assert.equal(resolveNarrowMode('multi', true), false);
+  assert.equal(resolveNarrowMode('invalid', true), true);
+});
+
 test('createLayoutStudio end-to-end state machine, isolated drag, preview, save, error handling, and dispose', async () => {
   const doc = createFakeDocument();
   const win = createFakeWindow({ document: doc });
@@ -273,12 +297,19 @@ test('createLayoutStudio end-to-end state machine, isolated drag, preview, save,
   const previewReverts = [];
   const notifications = [];
   const saveCalls = [];
+  const deviceChanges = [];
+  let deviceState = { layoutMode: 'auto', keybarMode: 'auto', autoNarrow: true };
   let nextSaveResult = { ok: true };
 
   const studio = createLayoutStudio({
     document: doc,
     window: win,
     getSaved: () => savedState,
+    getDevicePrefs: () => deviceState,
+    onDevicePrefsChange: (patch) => {
+      deviceState = { ...deviceState, ...patch };
+      deviceChanges.push(patch);
+    },
     getWidths: () => ({ files: 200, term: 600, explain: 360, preview: 320 }),
     onPreviewApply: (draft) => previewApplies.push(draft),
     onPreviewRevert: (prefs) => previewReverts.push(prefs),
@@ -314,6 +345,24 @@ test('createLayoutStudio end-to-end state machine, isolated drag, preview, save,
   // The studio offers no canned layouts; panes are arranged directly.
   assert.equal(modal.querySelector('.ls-presets'), null);
   assert.equal(modal.querySelector('[data-preset]'), null);
+
+  // Per-device display controls apply immediately via onDevicePrefsChange and never mutate workspace-ui.yaml draft
+  const draftBeforeDevice = studio.getDraft();
+  const multiBtn = modal.querySelector('[data-device-layout="multi"]');
+  const showKeybarBtn = modal.querySelector('[data-device-keybar="show"]');
+  assert.ok(multiBtn && showKeybarBtn);
+  assert.equal(modal.querySelector('[data-device-layout="auto"]').getAttribute('aria-pressed'), 'true');
+  multiBtn.click();
+  showKeybarBtn.click();
+  assert.deepEqual(deviceChanges, [{ layoutMode: 'multi' }, { keybarMode: 'show' }]);
+  assert.equal(multiBtn.getAttribute('aria-pressed'), 'true');
+  assert.equal(showKeybarBtn.getAttribute('aria-pressed'), 'true');
+  assert.deepEqual(studio.getDraft(), draftBeforeDevice, 'per-device overrides must not alter synced ui_prefs draft');
+  assert.equal(previewApplies.length, 0);
+  // Resetting synced draft does not revert per-device choices
+  modal.querySelector('[data-action="reset"]').click();
+  assert.equal(multiBtn.getAttribute('aria-pressed'), 'true');
+  assert.equal(showKeybarBtn.getAttribute('aria-pressed'), 'true');
 
   // Nudge 'preview' left twice from the default -> draft updates, live workspace untouched
   const mainStage = modal.querySelector('.ls-stage[data-group="main"]');

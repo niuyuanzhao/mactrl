@@ -1136,6 +1136,7 @@ test('S-22: SysTerm handles selection_error in status bar, resets via POST /api/
     window: win,
     api,
     capabilities: { bundles: [] },
+    renderers: {},
     socketFactory: (url) => {
       const sock = { url, closed: false, close() { this.closed = true; } };
       sockets.push(sock);
@@ -1270,7 +1271,11 @@ test('P1-11 (S-23): ?pane=files lands on files pane on narrow viewport and recon
   const bodyEl = createFakeElement('body');
   doc.body = bodyEl;
   win.location.search = '?pane=files';
-  win.matchMedia = (q) => ({ matches: q === '(max-width: 820px)', addEventListener() {}, removeEventListener() {} });
+  win.matchMedia = (q) => ({
+    matches: q.includes('(max-width: 820px)'),
+    addEventListener() {},
+    removeEventListener() {},
+  });
 
   const sockets = [];
   const api = createApiClient({
@@ -1285,6 +1290,7 @@ test('P1-11 (S-23): ?pane=files lands on files pane on narrow viewport and recon
     window: win,
     api,
     capabilities: { bundles: [] },
+    renderers: {},
     socketFactory: (url) => {
       const sock = { url, closed: false, close() { this.closed = true; } };
       sockets.push(sock);
@@ -1295,6 +1301,100 @@ test('P1-11 (S-23): ?pane=files lands on files pane on narrow viewport and recon
 
   assert.equal(mainEl.getAttribute('data-pane'), 'files', '?pane=files initializes mobilePane to files');
   assert.equal(sockets[0].url, 'ws://127.0.0.1:8855/ws?passive=1', 'narrow ?pane=files connects passively');
+  assert.equal(bodyEl.classList.contains('ws-narrow'), true, 'narrow viewport marks body.ws-narrow');
+  assert.equal(bodyEl.classList.contains('ws-touch-ui'), true, 'narrow viewport marks body.ws-touch-ui');
+  shell.dispose();
+});
+
+test('per-device layoutMode & keybarMode overrides sync root classes, persist to localStorage, and reclaim passive terminal on deliberate single->multi', async () => {
+  const { createFakeDocument, createFakeWindow } = await import('./helpers/fake-dom.mjs');
+  const { NARROW_MEDIA_QUERY } = await import('../shared/layout-prefs.js');
+  const doc = createFakeDocument();
+  const win = createFakeWindow({ document: doc, origin: 'http://127.0.0.1:8855' });
+  win.location.search = '?pane=files';
+  let narrowMatches = true;
+  const listeners = new Map();
+  win.matchMedia = (q) => ({
+    media: q,
+    get matches() { return q === NARROW_MEDIA_QUERY ? narrowMatches : false; },
+    addEventListener(type, fn) {
+      const list = listeners.get(q) ?? [];
+      list.push(fn);
+      listeners.set(q, list);
+    },
+    removeEventListener(type, fn) {
+      const list = listeners.get(q) ?? [];
+      listeners.set(q, list.filter((f) => f !== fn));
+    },
+  });
+  for (const id of ['ws-main', 'terminal-pane', 'files-pane', 'preview-pane', 'layout-studio-btn', 'tabs']) {
+    const el = doc.createElement('div');
+    el.id = id;
+    doc.body.appendChild(el);
+  }
+  const sockets = [];
+  const api = createApiClient({
+    fetchImpl: async (path) => {
+      if (path === '/api/preview/open') return jsonResponse({ rev: 1, last_active_id: null, items: [] });
+      return jsonResponse({ ok: true });
+    },
+  });
+  const shell = await createWorkspaceShell({
+    document: doc,
+    window: win,
+    api,
+    capabilities: { bundles: [] },
+    renderers: {},
+    socketFactory: (url) => {
+      const sock = { url, closed: false, close() { this.closed = true; } };
+      sockets.push(sock);
+      return sock;
+    },
+    watchFactory: (url) => createFakeEventSource(url),
+  });
+
+  // Portrait tablet (narrowMatches=true, pointer:fine) starts in narrow + touch-ui mode and connects passively on ?pane=files.
+  assert.equal(doc.documentElement.classList.contains('ws-narrow'), true);
+  assert.equal(doc.documentElement.classList.contains('ws-wide'), false);
+  assert.equal(doc.documentElement.classList.contains('ws-touch-ui'), true);
+  assert.equal(sockets.length, 1);
+  assert.equal(sockets[0].url, 'ws://127.0.0.1:8855/ws?passive=1');
+
+  // Simulate passive socket eviction (4409) before deliberate single -> multi switch.
+  sockets[0].onclose?.({ code: 4409 });
+
+  // Open Layout Studio (accessible in narrow mode because #layout-studio-btn dropped ws-desktop-only).
+  doc.getElementById('layout-studio-btn').click();
+  const modal = doc.getElementById('layout-studio');
+  assert.ok(modal && !modal.hidden);
+
+  // Switch to 'multi' -> immediately flips to ws-wide, saves to localStorage, and reclaims passive terminal lease!
+  modal.querySelector('[data-device-layout="multi"]').click();
+  assert.equal(win.localStorage.getItem('ws:layout-mode'), 'multi');
+  assert.equal(doc.documentElement.classList.contains('ws-wide'), true);
+  assert.equal(doc.documentElement.classList.contains('ws-narrow'), false);
+  assert.equal(doc.documentElement.classList.contains('ws-touch-ui'), false);
+  assert.equal(sockets.length, 2, 'deliberate single -> multi reclaims evicted passive terminal');
+  assert.equal(sockets[1].url, 'ws://127.0.0.1:8855/ws', 'reclaimed terminal connects non-passively');
+
+  // Toggle keybar override to 'show', then 'hide', then 'auto'.
+  modal.querySelector('[data-device-keybar="show"]').click();
+  assert.equal(win.localStorage.getItem('ws:keybar-mode'), 'show');
+  assert.equal(doc.documentElement.classList.contains('ws-keybar-on'), true);
+  assert.equal(doc.documentElement.classList.contains('ws-keybar-off'), false);
+
+  modal.querySelector('[data-device-keybar="hide"]').click();
+  assert.equal(win.localStorage.getItem('ws:keybar-mode'), 'hide');
+  assert.equal(doc.documentElement.classList.contains('ws-keybar-on'), false);
+  assert.equal(doc.documentElement.classList.contains('ws-keybar-off'), true);
+
+  // Switch back to 'single' even on a wide viewport (narrowMatches=false).
+  narrowMatches = false;
+  modal.querySelector('[data-device-layout="single"]').click();
+  assert.equal(doc.documentElement.classList.contains('ws-narrow'), true);
+  assert.equal(doc.documentElement.classList.contains('ws-wide'), false);
+  assert.equal(doc.documentElement.classList.contains('ws-touch-ui'), true);
+
   shell.dispose();
 });
 

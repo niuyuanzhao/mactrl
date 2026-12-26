@@ -1,6 +1,7 @@
 // Touch selection uses xterm's cell geometry, independently of the active renderer.
 import { detectContentEndFromText, detectScrollDelta } from './math-reflow.js';
 import { attachGestureSurface, getSharedScreenSnapshot, invalidateScreenSnapshot, terminalGrid } from './surface.js';
+import { NARROW_MEDIA_QUERY } from '../shared/layout-prefs.js';
 
 const STRINGS = Object.freeze({
   copy: '复制',
@@ -1081,7 +1082,10 @@ export function createTerminalSelection({
     const vh = vv?.height ?? win?.innerHeight ?? 768;
     const safe = win?.getComputedStyle?.(ui.insets);
     const inset = (side) => parseFloat(safe?.[`padding${side}`]) || 0;
-    const edge = (win?.matchMedia?.('(pointer: coarse)').matches || vw <= 820) ? EDGE_GUARD : 0;
+    const edge = (doc?.documentElement?.classList?.contains?.('ws-touch-ui')
+      || win?.matchMedia?.('(pointer: coarse)')?.matches
+      || win?.matchMedia?.(NARROW_MEDIA_QUERY)?.matches
+      || vw <= 820) ? EDGE_GUARD : 0;
     const tabs = visibleRect(doc.getElementById?.('tabs'));
     const bounds = {
       left: Math.max(hostRect.left, x + inset('Left') + edge),

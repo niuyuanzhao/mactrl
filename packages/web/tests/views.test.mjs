@@ -380,14 +380,30 @@ test('mountTerminalView supports xtermFactory mount, fallback buffer, Read Mode,
   assert.equal(xtermReadOnly, false);
   assert.equal(guardInput.readOnly, false);
 
-  // 4409 eviction reveals Reclaim button; clicking Reclaim opens active socket
+  // 4409 eviction reveals Reclaim button AND centered passive disconnect notice; clicking the notice MUST NOT reconnect
+  assert.equal(view.elements.disconnectNotice.hidden, true);
   sockets[0].onclose({ code: 4409 });
   assert.equal(view.elements.statusEl.textContent, 'Evicted');
   assert.equal(view.elements.statusEl.classList.contains('is-alert'), true);
   assert.equal(view.elements.reclaimBtn.hidden, false);
+  assert.equal(view.elements.disconnectNotice.hidden, false);
+  assert.equal(view.elements.disconnectNotice.classList.contains('is-alert'), false);
+  const card = view.elements.disconnectNotice.children[0];
+  assert.match(card.children[0].textContent, /已断开/);
+  view.elements.disconnectNotice.click();
+  card.click();
+  assert.equal(sockets.length, 1, 'clicking the centered disconnect overlay must never reconnect');
   view.elements.reclaimBtn.click();
   assert.equal(sockets.length, 2);
   assert.equal(sockets[1].url, '/ws');
+  assert.equal(view.elements.disconnectNotice.hidden, true, 'connecting/open hides disconnect overlay');
+
+  // Auth expiry switches overlay into alert tone and never reconnects on click
+  sockets[1].onclose({ code: 4401 });
+  assert.equal(view.elements.disconnectNotice.hidden, false);
+  assert.equal(view.elements.disconnectNotice.classList.contains('is-alert'), true);
+  view.elements.disconnectNotice.click();
+  assert.equal(sockets.length, 2);
 
   view.dispose();
   assert.equal(view.disposed, true);

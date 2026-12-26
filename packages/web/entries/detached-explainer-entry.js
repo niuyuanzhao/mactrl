@@ -6,7 +6,7 @@ import { createApiClient } from '../shared/api.js';
 import { createMarkdownDom } from '../shared/md-dom.js';
 import { loadClassicScript, resolveStaticAssetUrl } from '../shared/render.js';
 import {
-  EX_DOCK_PATHS, attachVisualViewportVars, autoBootSurface, bindCommandButtons, createCleanupBag,
+  EX_DOCK_PATHS, attachResponsiveClasses, attachVisualViewportVars, autoBootSurface, bindCommandButtons, createCleanupBag,
   createExplainRequestDeduper, createShellBanners, hasCapabilityBundle,
   loadVendorAssets, resolveSurfaceCapabilities, resolveWsUrl, startSurfaceLifecycle,
 } from './app-lifecycle.js';
@@ -81,6 +81,7 @@ export async function createDetachedExplainerShell({
     for (const [cls, on] of [['win', true], ['win-explain', true], ['ws-explainer-window', true], ['ex-off', false]]) {
       setClass(doc?.body, cls, on);
     }
+    bag.add(attachResponsiveClasses({ document: doc, window: win }));
     bag.add(attachVisualViewportVars({ document: doc, window: win }));
 
     const resolvedCapabilities = await resolveSurfaceCapabilities({ capabilities, window: win, api });

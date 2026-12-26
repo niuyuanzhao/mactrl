@@ -74,6 +74,16 @@ from .vision import VisionSettings, assistant_text, collect_text_and_images, ima
 from .websearch import build_responses_request, candidate_runs_server_search, message_from_responses, system_text
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def _has_nonempty_text(message: Mapping[str, Any]) -> bool:
+    content = message.get("content")
+    if not isinstance(content, list):
+        return False
+    return any(
+        isinstance(block, Mapping) and block.get("type") == "text" and bool(str(block.get("text") or "").strip())
+        for block in content
+    )
 _MAX_PENDING_FILTER_BYTES = 1024 * 1024
 _AGY_SKIP = "agy_fail_closed"
 _LOCAL_CANDIDATE_SKIPS = frozenset({_AGY_SKIP, "channel_breaker_open"})
@@ -1803,7 +1813,8 @@ class RouteRunner:
 
                     return await self._open_and_peek(
                         call_candidate, body, headers, route_name=route_name, content_deadline=content_deadline,
-                        render=render, binding=binding, original=original, require_text=single_turn,
+                        render=render, binding=binding, original=original,
+                        require_text=single_turn or request.request_class == "compaction",
                         hold_refusal=hold_refusal if candidate.native_claude and not review_stream else None)
 
                 try:
@@ -1976,9 +1987,24 @@ class RouteRunner:
                         state.other_failure = True
                         self._mark_failure(candidate, reason)
                         state.errors.append({"model": candidate.id, "status": 200, "error": failure_details(reason)})
+                        self._emit_perf(state, kind="attempt", status="error", candidate=candidate, http_status=200,
+                                        started=attempt_started, mode="aggregate",
+                                        transport=self._transport_label(call_candidate), attempt_no=attempt_no,
+                                        upstream_stream=agg_meta.get("upstream_stream", force_stream))
                         continue
                 else:
                     message = strip_trailing_post_text_thinking(message)
+                    if (request.request_class == "compaction" and message.get("stop_reason") != "refusal"
+                            and not _has_nonempty_text(message)):
+                        reason = local("empty_text_response", status=200, phase="aggregate")
+                        state.other_failure = True
+                        self._mark_failure(candidate, reason)
+                        state.errors.append({"model": candidate.id, "status": 200, "error": failure_details(reason)})
+                        self._emit_perf(state, kind="attempt", status="error", candidate=candidate, http_status=200,
+                                        started=attempt_started, mode="aggregate",
+                                        transport=self._transport_label(call_candidate), attempt_no=attempt_no,
+                                        upstream_stream=agg_meta.get("upstream_stream", force_stream))
+                        continue
                 if needs_safeguard and callable(synth_fn):
                     has_upstream_sg = bool(safeguard_updates) or ("safeguard_results" in message)
                     if not has_upstream_sg:

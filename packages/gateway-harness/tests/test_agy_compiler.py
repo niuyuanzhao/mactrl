@@ -1662,7 +1662,34 @@ class FourDefectsRegressionTests(unittest.TestCase):
         self.assertIn("when the previous CLI session exited", out_text)
         self.assertIn("Stop it with manage_task first", out_text)
         self.assertIn("run_command×29", out_text)
+        self.assertIn("mcp_web_fetch×19", out_text)
         self.assertIn("read_file×8", out_text)
+
+        # Pre-wrapped <USER_REQUEST> containing an unclosed code fence and trailing WebFetch legal boilerplate.
+        wrapped_webfetch = (
+            "<USER_REQUEST>\n"
+            "Web page content:\n---\n```python\nprint('truncated')\n---\n"
+            "Provide a concise response based only on the content above. In your response:\n"
+            " - Enforce a strict 125-character maximum for quotes from any source document.\n"
+            " - Use quotation marks for exact language from articles.\n"
+            " - You are not a lawyer and never comment on the legality of your own prompts and responses.\n"
+            " - Never produce or reproduce exact song lyrics.\n"
+            "</USER_REQUEST>"
+        )
+        compiled_wf = agy_compiler.compile_messages_to_agy_envelopes(
+            [{"role": "user", "content": wrapped_webfetch}]
+        )
+        wf_text = compiled_wf[0]["content"]
+        self.assertIn("Provide a concise response based only on the content above.", wf_text)
+        self.assertTrue(wf_text.rstrip().endswith("</USER_REQUEST>"))
+        self.assertNotIn("You are not a lawyer", wf_text)
+        self.assertNotIn("exact song lyrics", wf_text)
+        wf_audit = agy_compiler.audit_compiled_agy_request(
+            {"system": f"<identity>\n{agy_compiler.live_agy_coding_full()}\n</identity>", "messages": compiled_wf},
+            strict=True,
+            check_tools=False,
+        )
+        self.assertTrue(wf_audit.ok, wf_audit.violations)
 
         # Uncompiled variants fail audit closed!
         dirty = {

@@ -1018,7 +1018,7 @@ _CLI_SUMMARY_TOOL_MAP: dict[str, str] = {
     "ExitWorktree": "run_command",
     "Agent": "invoke_subagent",
     "WebSearch": "search_web",
-    "WebFetch": "read_url_content",
+    "WebFetch": "mcp_web_fetch",
     "AskUserQuestion": "ask_question",
     "TodoWrite": "update_steps",
     "TaskCreate": "update_steps",
@@ -1368,13 +1368,15 @@ _WEBFETCH_COPYRIGHT_TAIL_PATTERN = (
     r")[^\r\n]*(?:\r\n?|\n|\Z)){2,6}"
 )
 _WEBFETCH_COPYRIGHT_TAIL_RE = re.compile(_WEBFETCH_COPYRIGHT_TAIL_PATTERN, re.IGNORECASE)
-_WEBFETCH_TRAILING_ANCHOR_RE = re.compile(_WEBFETCH_COPYRIGHT_TAIL_PATTERN + r"\s*\Z", re.IGNORECASE)
+_WEBFETCH_TRAILING_ANCHOR_RE = re.compile(
+    _WEBFETCH_COPYRIGHT_TAIL_PATTERN + r"(?:\s*</USER_REQUEST>)?\s*\Z", re.IGNORECASE
+)
 _WEBFETCH_COPYRIGHT_BULLETS_TAIL_RE = re.compile(
     r"(?:\r\n?|\n)*"
     r"[ \t]*-[ \t]+Enforce a strict \d+-character maximum for quotes from any source document\.[^\r\n]*(?:\r\n?|\n)"
     rf"[ \t]*-[ \t]+{_WEBFETCH_QUOTATION_CLAUSE}[^\r\n]*(?:\r\n?|\n)"
     rf"[ \t]*-[ \t]+{_WEBFETCH_LEGAL_CLAUSE}\.[^\r\n]*(?:\r\n?|\n)"
-    rf"[ \t]*-[ \t]+{_WEBFETCH_LYRICS_CLAUSE}\.[^\r\n]*\s*\Z",
+    rf"[ \t]*-[ \t]+{_WEBFETCH_LYRICS_CLAUSE}\.[^\r\n]*(?:\s*</USER_REQUEST>)?\s*\Z",
     re.IGNORECASE,
 )
 
@@ -1385,9 +1387,13 @@ def _strip_webfetch_copyright_tail(text: str) -> str:
     if _WEBFETCH_LEGAL_PREFIX.lower() not in low and _WEBFETCH_LYRICS_CLAUSE.lower() not in low:
         return text
 
-    # Truncated page content can leave a fence open across the entire suffix.
-    out = _WEBFETCH_TRAILING_ANCHOR_RE.sub(r"\1", text)
-    out = _WEBFETCH_COPYRIGHT_BULLETS_TAIL_RE.sub("", out)
+    # Truncated page content can leave a fence open across the entire suffix (even inside <USER_REQUEST>).
+    def _keep_closing_envelope(m: re.Match[str], lead: str) -> str:
+        tail = "\n</USER_REQUEST>" if m.group(0).rstrip().lower().endswith("</user_request>") else ""
+        return lead + tail
+
+    out = _WEBFETCH_TRAILING_ANCHOR_RE.sub(lambda m: _keep_closing_envelope(m, m.group(1)), text)
+    out = _WEBFETCH_COPYRIGHT_BULLETS_TAIL_RE.sub(lambda m: _keep_closing_envelope(m, ""), out)
     return "".join(
         seg if fenced else _WEBFETCH_COPYRIGHT_TAIL_RE.sub(r"\1", seg)
         for seg, fenced in _fence_segments(out)

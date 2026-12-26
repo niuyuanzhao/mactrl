@@ -138,6 +138,17 @@ export function mountTerminalView({
   const stage = createEl(doc, 'div', 'ws-term-stage');
   const preOutput = createEl(doc, 'pre', 'ws-terminal-output');
   preOutput.setAttribute('data-role', 'fallback-output');
+  const disconnectNotice = createEl(doc, 'div', 'ws-term-disconnect');
+  disconnectNotice.setAttribute('data-role', 'disconnect-notice');
+  disconnectNotice.setAttribute('role', 'status');
+  disconnectNotice.setAttribute('aria-live', 'polite');
+  disconnectNotice.hidden = true;
+  const disconnectCard = createEl(doc, 'div', 'ws-term-disconnect-card');
+  const disconnectTitle = createEl(doc, 'div', 'ws-term-disconnect-title');
+  const disconnectDetail = createEl(doc, 'div', 'ws-term-disconnect-detail');
+  disconnectCard.appendChild(disconnectTitle);
+  disconnectCard.appendChild(disconnectDetail);
+  disconnectNotice.appendChild(disconnectCard);
 
   const composerForm = createEl(doc, 'form', 'ws-term-composer');
   const composerInput = createEl(doc, 'textarea', 'ws-terminal-input');
@@ -230,6 +241,7 @@ export function mountTerminalView({
     composerForm.hidden = false;
     stage.appendChild(preOutput);
   }
+  stage.appendChild(disconnectNotice);
 
   function getInputTextareas() {
     const out = [composerInput];
@@ -385,6 +397,28 @@ export function mountTerminalView({
       reclaimBtn.hidden = !evicted;
       reclaimBtn.classList?.toggle?.('is-alert', evicted);
     }
+    const showDisconnect = authExpired || evicted || ptyDead || current.status === 'closed';
+    disconnectNotice.hidden = !showDisconnect;
+    disconnectNotice.classList?.toggle?.('is-alert', authExpired);
+    if (showDisconnect) {
+      const label = title || '终端';
+      if (authExpired) {
+        disconnectTitle.textContent = '登录已失效 · 终端已断开';
+        disconnectDetail.textContent = '请重新登录后继续使用';
+      } else if (evicted) {
+        disconnectTitle.textContent = `${label}已断开连接`;
+        disconnectDetail.textContent = '已在其他窗口接管 · 请点击顶栏「重连」恢复';
+      } else if (ptyDead) {
+        const code = current.ptyExitCode !== null && current.ptyExitCode !== undefined
+          ? `（code ${current.ptyExitCode}）`
+          : '';
+        disconnectTitle.textContent = `${label}已断开连接`;
+        disconnectDetail.textContent = `进程已退出${code} · 请点击顶栏「重连」恢复`;
+      } else {
+        disconnectTitle.textContent = `${label}连接已断开`;
+        disconnectDetail.textContent = '正在尝试自动重连…';
+      }
+    }
     sendBtn.disabled = readMode || evicted || authExpired || ptyDead;
   }
 
@@ -474,6 +508,7 @@ export function mountTerminalView({
       reclaimBtn,
       readModeBtn,
       stage,
+      disconnectNotice,
       preOutput,
       composerForm,
       composerInput,

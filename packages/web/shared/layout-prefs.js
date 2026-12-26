@@ -13,6 +13,24 @@ export const MAIN_PANES = Object.freeze(['files', 'term', 'explain', 'preview'])
 export const POP_PANES = Object.freeze(['files', 'preview']);
 export const BOTH_PANES = Object.freeze(['original', 'translation']);
 export const SYS_SHELL_DOCKS = Object.freeze(['bottom', 'right', 'left']);
+export const NARROW_MEDIA_QUERY = '(max-width: 820px), (orientation: portrait) and (max-width: 1180px)';
+export const LAYOUT_MODES = Object.freeze(['auto', 'single', 'multi']);
+export const KEYBAR_MODES = Object.freeze(['auto', 'show', 'hide']);
+
+export function normalizeLayoutMode(value) {
+  return typeof value === 'string' && LAYOUT_MODES.includes(value) ? value : 'auto';
+}
+
+export function normalizeKeybarMode(value) {
+  return typeof value === 'string' && KEYBAR_MODES.includes(value) ? value : 'auto';
+}
+
+export function resolveNarrowMode(layoutMode, mediaMatches) {
+  const mode = normalizeLayoutMode(layoutMode);
+  if (mode === 'single') return true;
+  if (mode === 'multi') return false;
+  return Boolean(mediaMatches);
+}
 
 export const PANE_META = deepFreeze({
   files: { id: 'files', label: '文件', short: '文件树与会话', resizable: true, toggleable: true },

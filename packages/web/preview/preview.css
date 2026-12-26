@@ -195,9 +195,9 @@ body:has(.ws-preview-view.is-zh) #pvbar :is(#pvcrop, [data-action="preview-crop"
 .ws-preview-bar #filesshow {
   display: none;
 }
-@media (min-width: 821px) {
-  body.pop.pop-files-off .ws-preview-bar #filesshow,
-  body.pop.pop-files-off #pvbar #filesshow {
+:where(:root.ws-wide) {
+  & body.pop.pop-files-off .ws-preview-bar #filesshow,
+  & body.pop.pop-files-off #pvbar #filesshow {
     display: inline-flex;
   }
 }
@@ -271,8 +271,8 @@ body.pop .ws-preview-bar > .grow {
   flex: 1 1 0;
   min-width: 0;
 }
-@media (max-width: 820px) {
-  body.pop #pvbar::before {
+:where(:root.ws-narrow) {
+  & body.pop #pvbar::before {
     display: none;
   }
 }
@@ -542,10 +542,10 @@ body.pop:has([data-role="reading-hold"]) .ws-preview-bar {
 }
 .ws-files .ws-sessions-item { min-height: var(--pv-session-h); }
 
-/* Mobile & coarse touch: legacy 44px flush bar, 44x44 (--ctl-lg 44/10) buttons, bar scrolls sideways;
+/* Narrow & coarse touch: legacy 44px flush bar, 44x44 (--ctl-lg 44/10) buttons, bar scrolls sideways;
    NEVER squish buttons or hide .pv-zoom-label (100%) / #pvpage / #pvdl (legacy app.css:225-250, 1770-1784). */
-@media (max-width: 820px), (pointer: coarse) {
-  .ws-preview-bar {
+:where(:root.ws-touch-ui) {
+  & .ws-preview-bar {
     height: var(--phh, 44px);
     min-height: var(--phh, 44px);
     flex: 0 0 var(--phh, 44px);
@@ -560,10 +560,10 @@ body.pop:has([data-role="reading-hold"]) .ws-preview-bar {
     touch-action: pan-x;
     -webkit-overflow-scrolling: touch;
   }
-  .ws-preview-bar > * { flex: 0 0 auto; }
-  .ws-preview-bar > .grow { flex: 1 1 auto; min-width: 0; }
-  .ws-preview-bar .ws-mode-switch { flex-wrap: nowrap; }
-  .ws-preview-bar :is(button, a) {
+  & .ws-preview-bar > * { flex: 0 0 auto; }
+  & .ws-preview-bar > .grow { flex: 1 1 auto; min-width: 0; }
+  & .ws-preview-bar .ws-mode-switch { flex-wrap: nowrap; }
+  & .ws-preview-bar :is(button, a) {
     --ctl-h: var(--ctl-lg-h, 44px);
     --ctl-r: var(--ctl-lg-r, 10px);
     min-width: var(--ctl-lg-h, 44px);
@@ -572,16 +572,16 @@ body.pop:has([data-role="reading-hold"]) .ws-preview-bar {
     padding: 0 8px;
     font-size: 17px;
   }
-  .ws-preview-bar #pvlay > button {
+  & .ws-preview-bar #pvlay > button {
     min-width: var(--ctl-lg-h, 44px);
     height: var(--ctl-lg-h, 44px);
     padding: 0 10px;
     font-size: 13px;
     border-radius: 0;
   }
-  .ws-preview-bar #pvlay > button:first-child { border-radius: var(--ctl-lg-r, 10px) 0 0 var(--ctl-lg-r, 10px); }
-  .ws-preview-bar #pvlay > button:last-child { border-radius: 0 var(--ctl-lg-r, 10px) var(--ctl-lg-r, 10px) 0; }
-  .ws-preview-bar > :is(#pvfiles, #pvstrip-trigger, .pv-files-btn) {
+  & .ws-preview-bar #pvlay > button:first-child { border-radius: var(--ctl-lg-r, 10px) 0 0 var(--ctl-lg-r, 10px); }
+  & .ws-preview-bar #pvlay > button:last-child { border-radius: 0 var(--ctl-lg-r, 10px) var(--ctl-lg-r, 10px) 0; }
+  & .ws-preview-bar > :is(#pvfiles, #pvstrip-trigger, .pv-files-btn) {
     flex: 0 0 auto;
     min-width: var(--ctl-lg-h, 44px);
     max-width: min(48%, 260px);
@@ -589,31 +589,31 @@ body.pop:has([data-role="reading-hold"]) .ws-preview-bar {
     font-size: 13px;
     overflow: hidden;
   }
-  .ws-preview-bar :is(#pvx, [data-action="preview-close"]) {
+  & .ws-preview-bar :is(#pvx, [data-action="preview-close"]) {
     min-width: var(--ctl-lg-h, 44px);
     padding: 0;
     font-size: 17px;
   }
-  .ws-preview-bar :is(#pvhide, #pvpop, [data-action="preview-pop"]) { display: none; }
-  .ws-files :is(.ws-files-toolbar, .ws-file-actions, .ws-folder-form) :is(button, select, input:not([type="file"]):not(.ws-visually-hidden), label) {
+  & .ws-preview-bar :is(#pvhide, #pvpop, [data-action="preview-pop"]) { display: none; }
+  & .ws-files :is(.ws-files-toolbar, .ws-file-actions, .ws-folder-form) :is(button, select, input:not([type="file"]):not(.ws-visually-hidden), label) {
     --ctl-h: var(--ctl-lg-h); --ctl-r: var(--ctl-lg-r);
     height: var(--ctl-lg-h);
     min-width: var(--ctl-lg-h);
     min-height: var(--ctl-lg-h);
     border-radius: var(--ctl-lg-r);
   }
-  .ws-files .ws-folder-form input { min-width: 0; font-size: 16px; }
-  .ws-files .ws-sessions { --pv-session-h: 48px; }
-  .ws-files .ws-sessions-row { --ctl-h: var(--ctl-md-h); --ctl-r: var(--ctl-md-r); }
-  .ws-files .ws-sessions-row .ws-session-go {
+  & .ws-files .ws-folder-form input { min-width: 0; font-size: 16px; }
+  & .ws-files .ws-sessions { --pv-session-h: 48px; }
+  & .ws-files .ws-sessions-row { --ctl-h: var(--ctl-md-h); --ctl-r: var(--ctl-md-r); }
+  & .ws-files .ws-sessions-row .ws-session-go {
     --ctl-h: var(--ctl-md-h); --ctl-r: var(--ctl-md-r);
     height: var(--ctl-md-h); min-width: 40px; border-radius: var(--ctl-md-r);
   }
-  .ws-file-download, .pv-body > [data-role="reading-hold"] .ws-btn {
+  & .ws-file-download, & .pv-body > [data-role="reading-hold"] .ws-btn {
     --ctl-h: var(--ctl-lg-h); --ctl-r: var(--ctl-lg-r);
   }
-  :is(#pvstrip, #pvstrip-menu, #pvmenu) .ws-open-row { --pv-open-h: var(--ctl-lg-h); --pv-open-r: var(--ctl-lg-r); }
-  :is(#pvmenu, #pvstrip-menu) :is(#pvfollow, .pv-follow-btn) { --ctl-h: var(--ctl-lg-h); --ctl-r: var(--ctl-lg-r); }
+  & :is(#pvstrip, #pvstrip-menu, #pvmenu) .ws-open-row { --pv-open-h: var(--ctl-lg-h); --pv-open-r: var(--ctl-lg-r); }
+  & :is(#pvmenu, #pvstrip-menu) :is(#pvfollow, .pv-follow-btn) { --ctl-h: var(--ctl-lg-h); --ctl-r: var(--ctl-lg-r); }
 }
 
 /* Markdown rendered view. */

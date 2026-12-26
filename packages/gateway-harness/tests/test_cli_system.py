@@ -12,8 +12,8 @@ _BASE = (
     "<identity>\r\nNative & example <label>\r\n</identity>",
     "<guidelines>\n遵守程序。  \n</guidelines>",
     "<communication_style>\nKeep it clear.\n</communication_style>",
-    "<cli_overrides>\nCurrent release\n</cli_overrides>",
 )
+_LEGACY_CLI_OVERRIDES = "<cli_overrides>\nCurrent release\n</cli_overrides>"
 _TEMPLATE = "\n".join((
     _BASE[0],
     "<artifacts>Rendered attachments are available.</artifacts>",
@@ -26,7 +26,7 @@ _TEMPLATE = "\n".join((
     "Available subagents:\n- Example agent.</subagents>",
     "<skills>Load from $SANDBOX_HOME.</skills>",
     "<future_capability>Unproven feature.</future_capability>",
-    _BASE[3], "<user_information>Conversation ID: $SESSION_ID\n$SANDBOX_HOME/work</user_information>",
+    "<user_information>Conversation ID: $SESSION_ID\n$SANDBOX_HOME/work</user_information>",
 ))
 _TOOLS = {"run_command", "schedule", "invoke_subagent", "manage_subagents", "send_message"}
 
@@ -43,11 +43,21 @@ def test_only_stable_bytes_without_capabilities(system):
 
 
 def test_updated_wording_and_order_follow_source():
-    fresh = _TEMPLATE.replace("Current release", "Next release").replace(_BASE[1], _BASE[1] + "\n\nMore")
+    fresh = _TEMPLATE.replace("Keep it clear.", "Keep it crisp.").replace(_BASE[1], _BASE[1] + "\n\nMore")
     assert project_cli_system(_ID, fresh, set()) == _ID
-    fresh = fresh.replace("\n\nMore", "").replace(_BASE[2], "").replace(_BASE[1], _BASE[2] + _BASE[1])
+    fresh = fresh.replace("\n\nMore", "").replace(_BASE[2].replace("clear", "crisp"), "").replace(
+        _BASE[1], _BASE[2].replace("clear", "crisp") + _BASE[1]
+    )
     value = project_cli_system(_ID, fresh, set())
-    assert value == "\n".join((_BASE[0], _BASE[2], _BASE[1], _BASE[3].replace("Current", "Next")))
+    assert value == "\n".join((_BASE[0], _BASE[2].replace("clear", "crisp"), _BASE[1]))
+
+
+def test_legacy_cli_overrides_stripped_from_hub_skeleton():
+    with_legacy = _TEMPLATE.replace("<user_information>", _LEGACY_CLI_OVERRIDES + "\n<user_information>")
+    out = project_cli_system(_ID, with_legacy, {"read_file"})
+    assert out == "\n".join(_BASE)
+    assert "<cli_overrides>" not in out
+    assert "Current release" not in out
 
 
 def test_preserve_environment_instructions_and_cache():
@@ -124,15 +134,15 @@ def test_only_supported_native_guidance_is_retained():
 
 @pytest.mark.parametrize("bad", [
     "", "<identity>short</identity>", _TEMPLATE + _BASE[1],
-    _TEMPLATE.replace("</identity>", ""), _TEMPLATE.replace("Current release", "$SESSION_ID"),
-    _TEMPLATE.replace("Current release", "$SANDBOX_HOME/work"), _TEMPLATE.replace("Current release", "${HOME}"),
-    _TEMPLATE.replace("Current release", "{{template}}"), _TEMPLATE.replace("Current release", "<subagents>"),
+    _TEMPLATE.replace("</identity>", ""), _TEMPLATE.replace("Keep it clear.", "$SESSION_ID"),
+    _TEMPLATE.replace("Keep it clear.", "$SANDBOX_HOME/work"), _TEMPLATE.replace("Keep it clear.", "${HOME}"),
+    _TEMPLATE.replace("Keep it clear.", "{{template}}"), _TEMPLATE.replace("Keep it clear.", "<subagents>"),
 ])
 def test_unsafe_template_falls_back_without_disclosing_text(bad, caplog):
     system = [_block("Client instructions")]
     assert project_cli_system(system, bad, _TOOLS) == system
     assert "Rejected" in caplog.text and "Client instructions" not in caplog.text
-    assert "Current release" not in caplog.text
+    assert "Keep it clear." not in caplog.text
 
 
 def test_client_envelope_injection_is_quoted():
@@ -262,7 +272,7 @@ def test_21346_stock_main_and_tutorials_discarded_completely():
 def test_optional_work_efficiently_and_terminal_sandbox_verbatim_and_away_summary_scrubbed():
     we = "<work_efficiently>\nBatch parallel tool calls.\n</work_efficiently>"
     ts = "<terminal_sandbox>\nPrefer literal values over shell variable expansions (`$VAR`, `${VAR}`) where practical.\n</terminal_sandbox>"
-    tpl = "\n".join((_BASE[0], ts, _BASE[1], we, _BASE[2], _BASE[3]))
+    tpl = "\n".join((_BASE[0], ts, _BASE[1], we, _BASE[2]))
 
     # With run_command active, BOTH <terminal_sandbox> and <work_efficiently> are preserved verbatim.
     out_with_cmd = project_cli_system(
@@ -282,6 +292,6 @@ def test_optional_work_efficiently_and_terminal_sandbox_verbatim_and_away_summar
 
     # Non-VAR ${HOME} inside <terminal_sandbox> is still rejected as an unsafe placeholder.
     bad_ts = "<terminal_sandbox>\nHome is ${HOME}.\n</terminal_sandbox>"
-    out_bad = project_cli_system(_ID, "\n".join((_BASE[0], bad_ts, _BASE[1], _BASE[2], _BASE[3])), {"run_command"})
+    out_bad = project_cli_system(_ID, "\n".join((_BASE[0], bad_ts, _BASE[1], _BASE[2])), {"run_command"})
     assert "<terminal_sandbox>" not in out_bad
 

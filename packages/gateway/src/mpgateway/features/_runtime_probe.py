@@ -68,7 +68,7 @@ def pin_signed_binary(
         result = runner(
             [SANDBOX_EXEC, "-p", "(version 1)(allow default)(deny network*)",
              "/usr/bin/codesign", "--verify", "--strict", f"-R={signer}", str(pinned)],
-            env=dict(ISOLATED_ENV, HOME=stage, TMPDIR=stage), cwd=stage, timeout=5,
+            env=dict(ISOLATED_ENV, HOME=stage, TMPDIR=stage), cwd=stage, timeout=20,
         )
         if result.returncode != 0:
             raise error_type(signature_message)

@@ -1614,6 +1614,7 @@ def _check_specialized_and_regression_cases(
                 "[called Bash cd $CLAUDE_JOB_DIR/tmp]\n"
                 "[called TaskUpdate]\n"
                 "[called TaskCreate]\n"
+                "[called WebFetch]\n"
                 "[It is stopped at this step waiting for you]\n"
                 "Tool: Bash\n"
             ),
@@ -1636,14 +1637,19 @@ def _check_specialized_and_regression_cases(
         _fail("auxiliary.im_model_bell", "[im-model bell] missing <USER_REQUEST> envelope", bell_user[:160])
     if (
         "[called read_file]" not in bell_user
+        or "[called mcp_web_fetch]" not in bell_user
+        or "read_url_content" in bell_user
         or "Tool: run_command" not in bell_user
         or ".claude/jobs/" in bell_user
         or "CLAUDE_JOB_DIR" in bell_user
         or "TaskUpdate" in bell_user
         or "TaskCreate" in bell_user
+        or "WebFetch" in bell_user
         or "NOT real user input" in bell_user
     ):
         _fail("auxiliary.im_model_bell", "[im-model bell] failed CLI tool label, $CLAUDE_JOB_DIR, or notif neutralization", bell_user[:220])
+    if agy_evidence.cli_mode and "<cli_overrides>" in bell_sys:
+        _fail("auxiliary.im_model_bell", "[im-model bell] leaked legacy <cli_overrides> on Hub shell", bell_sys[:220])
 
     # 2b. translate: official CLI XML shell + preserved instructions + <USER_REQUEST> envelope.
     tr_req = {

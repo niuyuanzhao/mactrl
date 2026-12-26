@@ -3,6 +3,7 @@
 // Strictly free of feature-module static imports so detached entries stay lightweight.
 
 import { formatWsUrl, observeSnapshot } from '../shared/events.js';
+import { NARROW_MEDIA_QUERY } from '../shared/layout-prefs.js';
 import { attachHorizontalBarWheel, attachQuickTooltips } from '../shared/pointer-ui.js';
 import { createSvgIcon } from '../shared/render.js';
 
@@ -297,6 +298,28 @@ export function attachVisualViewportVars({ window: win, document: doc } = {}) {
   sync();
   vv.addEventListener?.('resize', sync); vv.addEventListener?.('scroll', sync);
   return () => { vv.removeEventListener?.('resize', sync); vv.removeEventListener?.('scroll', sync); };
+}
+
+/** Sync ws-narrow / ws-wide / ws-touch-ui classes for standalone detached surfaces. */
+export function attachResponsiveClasses({ window: win, document: doc } = {}) {
+  const narrow = win?.matchMedia?.(NARROW_MEDIA_QUERY) ?? null;
+  const coarse = win?.matchMedia?.('(pointer: coarse)') ?? null;
+  const sync = () => {
+    const isNarrow = Boolean(narrow?.matches);
+    const isTouchUi = isNarrow || Boolean(coarse?.matches);
+    for (const el of [doc?.documentElement, doc?.body]) {
+      el?.classList?.toggle?.('ws-narrow', isNarrow);
+      el?.classList?.toggle?.('ws-wide', !isNarrow);
+      el?.classList?.toggle?.('ws-touch-ui', isTouchUi);
+    }
+  };
+  sync();
+  narrow?.addEventListener?.('change', sync);
+  coarse?.addEventListener?.('change', sync);
+  return () => {
+    narrow?.removeEventListener?.('change', sync);
+    coarse?.removeEventListener?.('change', sync);
+  };
 }
 
 /** Shared #authbar and #ws-toast controller across main and detached workspace shells. */

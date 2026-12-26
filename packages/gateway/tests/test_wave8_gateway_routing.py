@@ -1071,4 +1071,76 @@ premium_routes:
     assert gf_entries["claude-fake-haiku"]["effective_source"] == "passthrough"
 
 
+def test_compaction_empty_or_thinking_only_response_falls_through_and_preserves_ledger(tmp_path: Path) -> None:
+    """Compaction summarization must never accept thinking-only/empty text as 200 or clear the ledger."""
+    from mpgateway.context import CompactionLedger
+    from mpgateway.routing import InboundRequest
+    from mpgateway.shaping import session_key
+
+    routes_yaml = """
+routes:
+  reasoning:
+    - {upstream: aistudio/fake-gemini, provider: anthropic}
+    - {upstream: claude/fake-opus, provider: anthropic}
+"""
+    thinking_only = (200, sse(message_events({"type": "thinking", "thinking": "pondering summary..."})))
+    blank_text = (200, sse(message_events({"type": "text", "text": "   \n  "})))
+    good_summary = (200, sse(message_events(
+        {"type": "thinking", "thinking": "drafting"},
+        {"type": "text", "text": "Summary: all state preserved."},
+    )))
+
+    # Case 1: Candidate 1 returns thinking-only on compaction -> rejected as empty_text_response,
+    # falls through to Candidate 2 which returns summary text and clears the ledger.
+    (tmp_path / "case1").mkdir()
+    transport = FakeTransport(thinking_only, good_summary)
+    app = build(tmp_path / "case1", transport, routes=routes_yaml)
+    runner = app.state.runner
+    ledger = CompactionLedger(tmp_path / "case1" / "ledger.json")
+    runner.ledger = ledger
+    headers = {"x-claude-code-request-class": "compaction", "x-claude-code-session-id": "sess-compact-1"}
+    body = {
+        "model": "reasoning",
+        "max_tokens": 4096,
+        "thinking": {"type": "enabled", "budget_tokens": 1024},
+        "messages": [
+            {"role": "user", "content": "Long conversation history"},
+            {"role": "assistant", "content": "Ack"},
+            {"role": "user", "content": "Summarize the conversation so far."},
+        ],
+    }
+    sid = session_key(headers, body)
+    assert sid
+    ledger.record(sid, 860_000, 100_000, "aistudio-fake-gemini")
+    assert sid in ledger.entries
+
+    out = run(runner.run(InboundRequest(
+        path="/v1/messages", payload=body, headers=headers, body_bytes=100_000,
+        client_model="reasoning", routing_model="reasoning",
+        stream=True, request_class="compaction",
+    )))
+    assert out.status == 200
+    assert [c.body["model"] for c in transport.calls] == ["aistudio/fake-gemini", "claude/fake-opus"]
+    assert "Summary: all state preserved." in json.dumps(out.body or "")
+    assert sid not in ledger.entries, "successful non-empty compaction clears ledger"
+    assert ledger.stats()["counts"].get("compaction_seen") == 1
+
+    # Case 2: All candidates return empty/thinking-only -> gateway returns error AND preserves ledger!
+    (tmp_path / "case2").mkdir()
+    transport2 = FakeTransport(thinking_only, blank_text)
+    app2 = build(tmp_path / "case2", transport2, routes=routes_yaml)
+    runner2 = app2.state.runner
+    ledger2 = CompactionLedger(tmp_path / "case2" / "ledger.json")
+    runner2.ledger = ledger2
+    ledger2.record(sid, 860_000, 100_000, "aistudio-fake-gemini")
+
+    out2 = run(runner2.run(InboundRequest(
+        path="/v1/messages", payload=body, headers=headers, body_bytes=100_000,
+        client_model="reasoning", routing_model="reasoning",
+        stream=True, request_class="compaction",
+    )))
+    assert out2.kind == "exhausted" and isinstance(out2.body, dict) and out2.body.get("type") == "error"
+    assert [c.body["model"] for c in transport2.calls] == ["aistudio/fake-gemini", "claude/fake-opus"]
+    assert sid in ledger2.entries, "failed empty compaction must NOT clear the compaction ledger"
+    assert ledger2.stats()["counts"].get("compaction_seen", 0) == 0
 

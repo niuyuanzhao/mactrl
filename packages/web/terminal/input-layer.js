@@ -181,65 +181,105 @@ export function createSysTerminalKeyHandler({ isApple = isApplePlatform() } = {}
 }
 
 /**
- * Pixel-accumulating scroller that emits SGR wheel reports (CSI < 64/65 ; col ; row M), coalesced
- * per flush window and capped per window, so trackpads and touch drags scroll at a sane rate.
+ * Pixel-accumulating scroller that emits SGR wheel reports: vertical (CSI < 64/65 ; col ; row M)
+ * and horizontal (CSI < 66/67 ; col ; row M), coalesced per flush window and capped per window,
+ * so trackpads and touch drags scroll both vertically and across wide tables/code blocks cleanly.
  */
 export function createWheelScroller({
   send,
   cellAt = () => null,
   getSize = () => ({ cols: 80, rows: 24 }),
+  canScrollX = () => true,
   setTimer = (fn, ms) => setTimeout(fn, ms),
   clearTimer = (id) => clearTimeout(id),
 } = {}) {
-  let acc = 0;
-  let pending = 0;
+  let accY = 0;
+  let pendingY = 0;
+  let accX = 0;
+  let pendingX = 0;
   let point = null;
   let timer = null;
 
+  function emitAxis(n, posButton, negButton, col, row) {
+    if (!n) return;
+    send(`\x1b[<${n > 0 ? posButton : negButton};${col};${row}M`.repeat(Math.min(Math.abs(n), SCROLL_MAX_STEP)));
+  }
+
   function flush() {
-    const n = pending;
-    pending = 0;
-    if (n) {
+    const ny = pendingY;
+    const nx = pendingX;
+    pendingY = 0;
+    pendingX = 0;
+    if (ny || nx) {
       const cell = point ? cellAt(point.x, point.y) : null;
       point = null;
       const size = getSize() ?? {};
       const col = cell ? cell.col + 1 : Math.max(1, Math.ceil((size.cols || 80) / 2));
       const row = cell ? cell.row + 1 : Math.max(1, Math.ceil((size.rows || 24) / 2));
-      send(`\x1b[<${n > 0 ? 64 : 65};${col};${row}M`.repeat(Math.min(Math.abs(n), SCROLL_MAX_STEP)));
+      emitAxis(ny, 64, 65, col, row);
+      emitAxis(nx, 66, 67, col, row);
     }
     timer = setTimer(() => {
       timer = null;
-      if (pending) flush();
+      if (pendingY || pendingX) flush();
     }, SCROLL_FLUSH_MS);
   }
 
   function scroll(dy, x, y) {
     if (Number.isFinite(x) && Number.isFinite(y)) point = { x, y };
-    acc += dy * SCROLL_SENSITIVITY;
-    const n = Math.trunc(acc);
+    accY += dy * SCROLL_SENSITIVITY;
+    const n = Math.trunc(accY);
     if (!n) return;
-    acc -= n;
-    pending += n;
+    accY -= n;
+    pendingY += n;
     if (timer === null) flush();
   }
 
+  function scrollX(dx, x, y) {
+    if (!canScrollX()) return;
+    if (Number.isFinite(x) && Number.isFinite(y)) point = { x, y };
+    accX += dx * SCROLL_SENSITIVITY;
+    const n = Math.trunc(accX);
+    if (!n) return;
+    accX -= n;
+    pendingX += n;
+    if (timer === null) flush();
+  }
+
+  function wheelPx(delta, mode) {
+    let px = Number(delta) || 0;
+    if (mode === 1) px *= 16;
+    else if (mode === 2) px *= 400;
+    return px;
+  }
+
   function wheel(event) {
-    let px = Number(event?.deltaY) || 0;
-    if (event?.deltaMode === 1) px *= 16;
-    else if (event?.deltaMode === 2) px *= 400;
-    scroll(-px, event?.clientX, event?.clientY);
+    const mode = event?.deltaMode;
+    let dx = wheelPx(event?.deltaX, mode);
+    let dy = wheelPx(event?.deltaY, mode);
+    if (event?.shiftKey && !dx && dy) {
+      dx = dy;
+      dy = 0;
+    }
+    if (dx && Math.abs(dx) > Math.abs(dy)) {
+      scrollX(-dx, event?.clientX, event?.clientY);
+    } else {
+      scroll(-dy, event?.clientX, event?.clientY);
+    }
     return false;
   }
 
   function cancel() {
     if (timer !== null) clearTimer(timer);
     timer = null;
-    acc = 0;
-    pending = 0;
+    accY = 0;
+    pendingY = 0;
+    accX = 0;
+    pendingX = 0;
     point = null;
   }
 
-  return { scroll, wheel, cancel };
+  return { scroll, scrollX, canScrollX, wheel, cancel };
 }
 
 function midpointY(touches) {
@@ -252,7 +292,8 @@ const NON_TERMINAL_TOUCH_TARGETS = [
 ];
 
 /**
- * One-finger vertical drag and two-finger drag scroll the terminal through the wheel scroller.
+ * One-finger vertical or horizontal drag and two-finger drag scroll the terminal through the wheel
+ * scroller (horizontal drag emits SGR 66/67 anchored at the touch-start cell for wide tables/code).
  * A stationary long press enters selection and can drag its focus. A short stationary tap focuses
  * the terminal, or dismisses an existing selection on release without focusing. Returns a disposer.
  */
@@ -273,6 +314,7 @@ export function attachTouchScroll(el, scroller, {
   const doc = el.ownerDocument;
   let start = null;
   let lastY = null;
+  let lastX = null;
   // A blocked selection gesture remains ineligible to dismiss or scroll until the next gesture.
   let mode = null;
   let lpTimer = null;
@@ -288,6 +330,7 @@ export function attachTouchScroll(el, scroller, {
     stopLongPress();
     start = null;
     lastY = null;
+    lastX = null;
     mode = null;
   };
   const isTerminalTarget = (target) => {
@@ -329,6 +372,7 @@ export function attachTouchScroll(el, scroller, {
     if (touches.length !== 1) return;
     const t = touches[0];
     lastY = null;
+    lastX = null;
     start = { id: t.identifier, x: t.clientX, y: t.clientY, at: now() };
     if (selecting) {
       const terminalTarget = isTerminalTarget(t.target ?? e.target ?? el);
@@ -378,14 +422,25 @@ export function attachTouchScroll(el, scroller, {
     }
     if (!start || touches.length !== 1 || touches[0].identifier !== start.id) return;
     const t = touches[0];
-    if (mode !== 'scroll') {
+    if (mode !== 'scroll' && mode !== 'hscroll') {
       if (travel(t) < TAP_SLOP_PX) return;
       stopLongPress();
-      if (Math.abs(t.clientX - start.x) > Math.abs(t.clientY - start.y)) return;
-      mode = 'scroll';
-      lastY = start.y;
+      if (Math.abs(t.clientX - start.x) > Math.abs(t.clientY - start.y)) {
+        if (typeof scroller.scrollX !== 'function' || scroller.canScrollX?.() === false) return;
+        mode = 'hscroll';
+        lastX = start.x;
+      } else {
+        mode = 'scroll';
+        lastY = start.y;
+      }
     }
     e.preventDefault?.();
+    if (mode === 'hscroll') {
+      // Anchor SGR coordinates at the gesture origin so vertical finger drift stays on the table row.
+      scroller.scrollX(t.clientX - lastX, start.x, start.y);
+      lastX = t.clientX;
+      return;
+    }
     scroller.scroll(t.clientY - lastY, t.clientX, t.clientY);
     lastY = t.clientY;
   });

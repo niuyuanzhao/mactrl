@@ -1,7 +1,7 @@
 """Extract Antigravity prompts, tool contracts, and CPA injection status into ``agy-features.json``.
 
 Follows the exact discipline of ``codex.py`` and ``record.py``:
-- Extraction is read-only. Writable sync can sample a signed Homebrew CLI
+- Extraction is read-only. Writable sync can sample the signed Desktop Hub
   inside a temporary sandbox with loopback-only model traffic.
 - Extracts identity templates (generic and coding branches), auxiliary role
   prompts, 10 AGY tool field contracts (including getter drift tracking), and
@@ -1103,15 +1103,14 @@ def sync(
     from .agy_runtime import sync_cli_runtime
 
     block = extracted_block(report, at=today or dt.date.today().isoformat(), previous=previous)
-    source = block["cli"] if cli_caskroom == DEFAULT_CLI_CASKROOM else {}
-    runtime, drift = sync_cli_runtime(source, previous.get("cli_runtime"), check=check)
+    runtime, drift = sync_cli_runtime(block["desktop"], previous.get("cli_runtime"), check=check)
     warning = ""
     if runtime:
         block["cli_runtime"] = runtime
     if drift:
         block["cli_runtime_drift"] = drift
         mode = "static fallback" if not runtime else "per-tool fallback"
-        if runtime and ("sampling" in drift or runtime["sha256"] != block["cli"].get("sha256")):
+        if runtime and ("sampling" in drift or runtime["sha256"] != block["desktop"].get("sha256")):
             mode = f"using last-good {runtime['version']} ({runtime['sha256'][:12]})"
         reasons = "; ".join(f"{name}: {why}" for name, why in sorted(drift.items()))
         warning = f"WARNING: CLI runtime drift ({mode}): {reasons}"

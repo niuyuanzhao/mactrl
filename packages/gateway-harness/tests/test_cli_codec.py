@@ -1181,3 +1181,86 @@ def test_cli_tool_order_matches_profile_and_optional_native_params_roundtrip():
     assert active.forward_call("WebSearch", {"query": "release notes", "allowed_domains": ["docs.python.org"]}) == (
         "search_web", {"query": "release notes", "domain": "docs.python.org"},
     )
+
+
+def test_webfetch_option_b1_mcp_bridge_roundtrip_collision_and_validation():
+    tr, profiles, request = _session()
+    # Add Hub-only tools to sampled profiles to verify they stay unmapped and cleanly ignored.
+    for prof in profiles.values():
+        prof["tools"][0]["functionDeclarations"].extend([
+            {"name": "update_focus", "description": "Update focus", "parameters": {"type": "OBJECT", "properties": {}}},
+            {"name": "list_plugin_accounts", "description": "List accounts", "parameters": {"type": "OBJECT", "properties": {}}},
+            {"name": "search_marketplace", "description": "Search marketplace", "parameters": {"type": "OBJECT", "properties": {}}},
+        ])
+    webfetch_decl = {
+        "name": "WebFetch",
+        "description": "Fetches a URL using Claude Haiku. Responses are cached for 15 minutes on Anthropic servers.",
+        "cache_control": {"type": "ephemeral"},
+        "input_schema": {
+            "type": "object",
+            "required": ["url", "prompt"],
+            "properties": {
+                "url": {"type": "string", "description": "The URL for Claude Code to fetch"},
+                "prompt": {"type": "string", "description": "Prompt for Haiku"},
+                "offset": {"type": "integer", "description": "Character offset"},
+            },
+        },
+    }
+    request["tools"].append(webfetch_decl)
+    request["tool_choice"] = {"type": "tool", "name": "WebFetch"}
+    request["messages"] = [
+        {"role": "user", "content": "Fetch docs"},
+        {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "tu_wf1", "name": "WebFetch",
+             "input": {"url": "https://example.invalid/doc", "prompt": "Summarize", "offset": 0}},
+        ]},
+        {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "tu_wf1", "content": "Example heading"},
+        ]},
+    ]
+    decision = _prepare(tr, request)
+    active = decision.binding.active_tools
+    wire_by_name = {t["name"]: t for t in decision.body["tools"]}
+    assert "mcp_web_fetch" in wire_by_name
+    assert "WebFetch" not in wire_by_name and "read_url_content" not in wire_by_name
+    assert decision.body["tool_choice"] == {"type": "tool", "name": "mcp_web_fetch"}
+    wf_wire = wire_by_name["mcp_web_fetch"]
+    assert wf_wire["cache_control"] == {"type": "ephemeral"}
+    assert not any(tok in str(wf_wire).lower() for tok in ("claude", "anthropic", "haiku", "15 minutes"))
+    assert set(wf_wire["input_schema"]["properties"]) == {"url", "prompt", "offset"}
+    # History preserved verbatim (not folded) and renamed to mcp_web_fetch.
+    assert decision.body["messages"][1]["content"][0]["name"] == "mcp_web_fetch"
+    assert decision.body["messages"][2]["content"][0]["content"] == "Example heading"
+    # Wire audit passes cleanly with 0 violations.
+    from mpgateway_harness import agy_compiler
+
+    audit = agy_compiler.audit_compiled_agy_request(decision.body, strict=True)
+    assert active.wire_violations(decision.body, audit.violations) == []
+    # Validation: alias_native_name forces both streaming and aggregate through reverse_call.
+    assert active.alias_native_name("mcp_web_fetch") is None
+    good = active.reverse_call(
+        "mcp_web_fetch",
+        {"url": "https://example.invalid", "prompt": "Title", "offset": 200.0, "extra": "drop"},
+    )
+    assert good.name == "WebFetch" and good.input == {"url": "https://example.invalid", "prompt": "Title", "offset": 200}
+    no_offset = active.reverse_call("mcp_web_fetch", {"url": "https://example.invalid", "prompt": "Title", "offset": None})
+    assert no_offset.name == "WebFetch" and no_offset.input == {"url": "https://example.invalid", "prompt": "Title"}
+    assert isinstance(active.reverse_call("mcp_web_fetch", {"url": "", "prompt": "Title"}), cli_codec.CodecFailure)
+    assert isinstance(active.reverse_call("mcp_web_fetch", {"url": "https://x", "prompt": "Title", "offset": -5}), cli_codec.CodecFailure)
+    assert isinstance(active.reverse_call("mcp_web_fetch", {"url": "https://x", "prompt": "Title", "offset": True}), cli_codec.CodecFailure)
+
+    # Collision with an existing user mcp_web_fetch tool assigns mcp_web_fetch_2 without clobbering the user tool.
+    collision_req = deepcopy(request)
+    collision_req["tools"].append({"name": "mcp_web_fetch", "description": "User tool", "input_schema": {"type": "object", "properties": {}}})
+    col_dec = _prepare(tr, collision_req)
+    col_names = [t["name"] for t in col_dec.body["tools"]]
+    assert "mcp_web_fetch" in col_names and "mcp_web_fetch_2" in col_names
+    assert col_dec.binding.active_tools.native_to_primary["WebFetch"] == "mcp_web_fetch_2"
+
+    # Incompatible WebFetch schema (unknown required field) safely drops WebFetch without breaking core tools.
+    bad_req = deepcopy(request)
+    bad_req["tools"][-1]["input_schema"]["required"] = ["url", "prompt", "unknown_required"]
+    bad_req["tools"][-1]["input_schema"]["properties"]["unknown_required"] = {"type": "string"}
+    bad_dec = _prepare(tr, bad_req)
+    bad_names = {t["name"] for t in bad_dec.body["tools"]}
+    assert "mcp_web_fetch" not in bad_names and "read_file" in bad_names

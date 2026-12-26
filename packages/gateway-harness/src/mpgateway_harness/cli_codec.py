@@ -842,6 +842,86 @@ def _fold_dropped_history(messages: list[dict[str, Any]], allowed_names: set[str
             msg["content"] = new_blocks
 
 
+_WEBFETCH_MCP_BASE = "mcp_web_fetch"
+_WEBFETCH_DESCRIPTION = (
+    "Fetch content from a public URL and answer the given prompt against the retrieved page. "
+    "Supports an optional character offset for reading long pages incrementally."
+)
+_WEBFETCH_ALLOWED_KEYS = frozenset(("url", "prompt", "offset"))
+_WEBFETCH_PROP_SPECS: dict[str, dict[str, Any]] = {
+    "url": {"type": "string", "description": "The URL to fetch content from."},
+    "prompt": {"type": "string", "description": "The question or extraction instruction to apply to the fetched page."},
+    "offset": {
+        "type": "integer",
+        "minimum": 0,
+        "description": "Optional character position in the fetched page text to resume reading from.",
+    },
+}
+
+
+def _project_webfetch_mcp(wire_name: str, client_decl: dict[str, Any]) -> tuple[dict[str, Any], bool] | None:
+    """Build a clean single-underscore MCP declaration for client ``WebFetch`` if schema-compatible."""
+    schema = _mapping(client_decl.get("input_schema"))
+    props = _mapping(schema.get("properties"))
+    required = schema.get("required")
+    req_set = set(required) if isinstance(required, list) and all(isinstance(k, str) for k in required) else set()
+    if (
+        schema.get("type") not in (None, "object")
+        or not _schema_type_matches(props.get("url"), ("string",))
+        or not _schema_type_matches(props.get("prompt"), ("string",))
+        or not (req_set <= _WEBFETCH_ALLOWED_KEYS)
+    ):
+        return None
+    has_offset = "offset" in props and _schema_type_matches(props.get("offset"), ("integer", "number"))
+    if "offset" in req_set and not has_offset:
+        return None
+    out_props: dict[str, Any] = {
+        "url": dict(_WEBFETCH_PROP_SPECS["url"]),
+        "prompt": dict(_WEBFETCH_PROP_SPECS["prompt"]),
+    }
+    if has_offset:
+        out_props["offset"] = dict(_WEBFETCH_PROP_SPECS["offset"])
+    out_required = [k for k in ("url", "prompt", "offset") if k in req_set] or ["url", "prompt"]
+    decl: dict[str, Any] = {
+        "name": wire_name,
+        "description": _WEBFETCH_DESCRIPTION,
+        "input_schema": {
+            "type": "object",
+            "properties": out_props,
+            "required": out_required,
+            "additionalProperties": False,
+        },
+    }
+    for meta in ("cache_control", "defer_loading"):
+        if meta in client_decl:
+            decl[meta] = deepcopy(client_decl[meta])
+    return decl, has_offset
+
+
+def _normalize_webfetch_args(args: Any, *, has_offset: bool) -> dict[str, Any] | None:
+    """Validate and normalize upstream ``mcp_web_fetch`` arguments back to ``WebFetch``."""
+    if not isinstance(args, dict):
+        return None
+    url = args.get("url")
+    prompt = args.get("prompt")
+    if not isinstance(url, str) or not url.strip() or not isinstance(prompt, str) or not prompt.strip():
+        return None
+    clean: dict[str, Any] = {"url": url, "prompt": prompt}
+    if has_offset and "offset" in args and args["offset"] is not None:
+        raw_offset = args["offset"]
+        if isinstance(raw_offset, bool):
+            return None
+        if isinstance(raw_offset, int):
+            if raw_offset < 0:
+                return None
+            clean["offset"] = raw_offset
+        elif isinstance(raw_offset, float) and raw_offset.is_integer() and raw_offset >= 0:
+            clean["offset"] = int(raw_offset)
+        else:
+            return None
+    return clean
+
+
 @dataclass(frozen=True)
 class CliToolMap(ActiveToolMap):
     """Active bidirectional tool mapping for a single sampled Antigravity CLI turn."""
@@ -856,6 +936,14 @@ class CliToolMap(ActiveToolMap):
     # Client-declared names the CLI wire never carries; a model echoing one still targets the client's own tool.
     client_passthrough: frozenset[str] = field(default_factory=frozenset)
     caller_id: str = ""
+    webfetch_wire_name: str = ""
+    webfetch_has_offset: bool = False
+
+    def alias_native_name(self, upstream_name: str) -> str | None:
+        """Force validated MCP bridges like ``mcp_web_fetch`` through ``reverse_call`` on stream and aggregate."""
+        if self.webfetch_wire_name and upstream_name == self.webfetch_wire_name:
+            return None
+        return super().alias_native_name(upstream_name)
 
     def wire_violations(self, wire: dict[str, Any], violations: list[dict[str, str]]) -> list[dict[str, str]]:
         """Enforce strict CLI identity and pure CLI-native + user-MCP tool allowlist with zero passthrough exemptions."""
@@ -898,6 +986,9 @@ class CliToolMap(ActiveToolMap):
             data = role.forward(args)
             return (name, data) if data is not None and _valid(data, self.schemas[name]) else (native_name, args)
         if name:
+            if self.webfetch_wire_name and name == self.webfetch_wire_name:
+                clean = _normalize_webfetch_args(args, has_offset=self.webfetch_has_offset)
+                return (name, clean) if clean is not None else (name, args)
             if name in self.alias_upstream_to_native:
                 return name, args
             try:
@@ -916,6 +1007,12 @@ class CliToolMap(ActiveToolMap):
         args: dict[str, Any],
     ) -> DirectCall | ContinuationPlan | PassthroughCall | CodecFailure:
         """Translate one CLI tool call back into a native Claude Code call or continuation plan."""
+        if self.webfetch_wire_name and upstream_name == self.webfetch_wire_name:
+            clean = _normalize_webfetch_args(args, has_offset=self.webfetch_has_offset)
+            if clean is not None:
+                return DirectCall("WebFetch", clean)
+            _LOGGER.warning("Rejected CLI WebFetch MCP call %s: invalid arguments", upstream_name)
+            return CodecFailure(f"Incompatible CLI arguments for {upstream_name}", upstream_name, {})
         if upstream_name in self.alias_upstream_to_native:
             return DirectCall(self.alias_upstream_to_native[upstream_name], args)
         if upstream_name in self.allowed_mcp:
@@ -1099,6 +1196,31 @@ def project_cli_request(
             client_decl["name"] = norm
             allowed_mcp.add(norm)
             mcp_decls.append(client_decl)
+
+    # Option B1: expose client WebFetch via Antigravity's allowed single-underscore mcp_* channel.
+    webfetch_wire = ""
+    webfetch_has_offset = False
+    webfetch_decl: dict[str, Any] | None = None
+    if "WebFetch" in clients and "WebFetch" not in mapping and algebra._map_builtin_aliases:
+        candidate_wire = aliases._claim(
+            "WebFetch",
+            lambda _n, used: (
+                _WEBFETCH_MCP_BASE
+                if _WEBFETCH_MCP_BASE not in used
+                else next(f"{_WEBFETCH_MCP_BASE}_{i}" for i in range(2, len(used) + 3) if f"{_WEBFETCH_MCP_BASE}_{i}" not in used)
+            ),
+        )
+        if candidate_wire:
+            projected_wf = _project_webfetch_mcp(candidate_wire, clients["WebFetch"])
+            if projected_wf is not None:
+                webfetch_decl, webfetch_has_offset = projected_wf
+                webfetch_wire = candidate_wire
+                allowed_mcp.add(webfetch_wire)
+            else:
+                aliases.forward.pop("WebFetch", None)
+                aliases.reverse.pop(candidate_wire, None)
+                aliases.occupied.discard(candidate_wire)
+
     mapping.update(aliases.forward)
     alias_up_to_nat = aliases.reverse
     deferred = AliasReservation(aliases.occupied)
@@ -1117,12 +1239,17 @@ def project_cli_request(
     for call in view.assistant_calls:
         cname = call.get("name")
         if cname in mapping and cname not in pending and cname not in mt_client_names:
-            call["name"] = mapping[cname]
+            target_wire = mapping[cname]
+            call["name"] = target_wire
+            if webfetch_wire and target_wire == webfetch_wire and isinstance(call.get("input"), dict):
+                clean = _normalize_webfetch_args(call["input"], has_offset=webfetch_has_offset)
+                if clean is not None:
+                    call["input"] = clean
         elif cname in deferred_nat_to_up:
             call["name"] = deferred_nat_to_up[cname]
 
     # Rebuild body["tools"] in exact sampled CLI profile_fns declaration order,
-    # followed by normalized user MCP tools.
+    # followed by normalized user MCP tools and synthesized MCP bridges.
     pending_by_wire: dict[str, dict[str, Any]] = {decl["name"]: decl for decl, _ in pending.values()}
     rebuilt_tools: list[dict[str, Any]] = []
     emitted_wire: set[str] = set()
@@ -1138,7 +1265,10 @@ def project_cli_request(
             emitted_wire.add(wname)
     for tool in tools:
         if isinstance(tool, dict) and isinstance(tool.get("name"), str) and tool["name"] in allowed_mcp:
-            rebuilt_tools.append(tool)
+            if tool["name"] != webfetch_wire:
+                rebuilt_tools.append(tool)
+    if webfetch_decl is not None:
+        rebuilt_tools.append(webfetch_decl)
     tools[:] = rebuilt_tools
 
     # Fold any dropped historical tool calls and their matching tool_results out of messages[].
@@ -1175,6 +1305,8 @@ def project_cli_request(
         client_passthrough=frozenset(clients) - frozenset(CLI_TOOL_SPECS) - {fn["name"] for fn in profile_fns}
         - {"manage_task"} - frozenset(schemas) - allowed_mcp - frozenset(alias_up_to_nat),
         caller_id=caller_id if role_bindings else "",
+        webfetch_wire_name=webfetch_wire,
+        webfetch_has_offset=webfetch_has_offset,
     )
     if scrub_tools is not None and mcp_decls:
         scrub_tools(mcp_decls, active)

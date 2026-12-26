@@ -31,12 +31,16 @@ import { mountTerminalView } from '../views/terminal-view.js';
 import { mountFilesPreviewView } from '../views/files-preview-view.js';
 import {
   DEFAULT_UI_PREFS,
+  NARROW_MEDIA_QUERY,
   SYS_SHELL_DOCKS,
   computeBothPlan,
   computeMainGridPlan,
   computePopGridPlan,
+  normalizeKeybarMode,
+  normalizeLayoutMode,
   normalizeUiPrefs,
   resolveMobileTabOrder,
+  resolveNarrowMode,
 } from '../shared/layout-prefs.js';
 import { createLayoutStudio } from '../views/layout-studio.js';
 
@@ -210,7 +214,28 @@ export async function createWorkspaceShell({
   let mobilePane = isDetachedSurface
     ? 'preview'
     : (['term', 'files', 'preview', 'explain'].includes(requestedPane) ? requestedPane : 'term');
-  const narrow = win?.matchMedia?.('(max-width: 820px)');
+  const LAYOUT_MODE_KEY = 'ws:layout-mode';
+  const KEYBAR_MODE_KEY = 'ws:keybar-mode';
+  const narrow = win?.matchMedia?.(NARROW_MEDIA_QUERY);
+  const coarse = win?.matchMedia?.('(pointer: coarse)');
+  let layoutMode = normalizeLayoutMode(readLayoutPreference(LAYOUT_MODE_KEY));
+  let keybarMode = normalizeKeybarMode(readLayoutPreference(KEYBAR_MODE_KEY));
+  let lastEffectiveNarrow = null;
+  function isNarrowLayout() {
+    if (isDetachedSurface) return Boolean(narrow?.matches);
+    return resolveNarrowMode(layoutMode, narrow?.matches);
+  }
+  function syncDeviceDisplayClasses(isNarrow = isNarrowLayout()) {
+    const isTouchUi = isNarrow || Boolean(coarse?.matches);
+    for (const el of [doc?.documentElement, doc?.body]) {
+      setClass(el, 'ws-narrow', isNarrow);
+      setClass(el, 'ws-wide', !isNarrow);
+      setClass(el, 'ws-touch-ui', isTouchUi);
+      setClass(el, 'ws-keybar-on', !isDetachedSurface && keybarMode === 'show');
+      setClass(el, 'ws-keybar-off', !isDetachedSurface && keybarMode === 'hide');
+    }
+  }
+  syncDeviceDisplayClasses();
   const poppedWindows = new Map();
   const boxReplies = new WaiterRegistry();
   const explainBusReplies = new WaiterRegistry();
@@ -314,8 +339,9 @@ export async function createWorkspaceShell({
   }
 
   function refreshVisiblePreview() {
-    if (previewPopped || (!isDetachedSurface && (!pref.preview && !narrow?.matches))
-        || (narrow?.matches && mobilePane !== 'preview')) return;
+    const isNarrow = isNarrowLayout();
+    if (previewPopped || (!isDetachedSurface && (!pref.preview && !isNarrow))
+        || (isNarrow && mobilePane !== 'preview')) return;
     readingSync.reveal(true);
     void filesPreviewView?.checkPreviewUpdate?.();
   }
@@ -421,7 +447,7 @@ export async function createWorkspaceShell({
     const filesPane = query('files-pane');
     if (filesPane?.hidden) return false;
     if (isDetachedSurface) return pref.popFiles;
-    if (narrow?.matches) return mobilePane === 'files';
+    if (isNarrowLayout()) return mobilePane === 'files';
     return pref.files && !previewPopped;
   }
 
@@ -521,7 +547,7 @@ export async function createWorkspaceShell({
   }
 
   function projectLayout() {
-    const isNarrow = Boolean(narrow?.matches);
+    const isNarrow = isNarrowLayout();
     const exLoaded = loadedModules.has('explainer');
     const exPopped = !isDetachedSurface && poppedWindows.has('explain');
     const exVisible = !isDetachedSurface && !exPopped && (isNarrow ? mobilePane === 'explain' : pref.explain);
@@ -553,6 +579,9 @@ export async function createWorkspaceShell({
 
   function syncPaneLayout() {
     const layout = projectLayout();
+    syncDeviceDisplayClasses(layout.isNarrow);
+    const narrowFlipped = lastEffectiveNarrow !== null && lastEffectiveNarrow !== layout.isNarrow;
+    lastEffectiveNarrow = layout.isNarrow;
     if (layout.isNarrow && mobilePane !== 'term') exitTerminalSelection();
     else if (terminalControls.selection?.active) terminalControls.selection.paintSoon();
     const main = query('ws-main');
@@ -583,8 +612,69 @@ export async function createWorkspaceShell({
     placeAlertTrigger(layout.isNarrow);
     syncCrumbLeft();
     syncCrumbRight();
-    syncWinStripLayout();
+    if (narrowFlipped) {
+      lastWinContentSig = '';
+      renderTmuxWindowStrip();
+    }
+    syncWinStripLayout(narrowFlipped);
     if (layout.exShown) void exView?.setVisible?.(true);
+  }
+
+  function setDeviceDisplayPrefs(patch = {}) {
+    if (bag.disposed || isDetachedSurface) return;
+    const prevNarrow = isNarrowLayout();
+    let layoutChanged = false;
+    let keybarChanged = false;
+    if (patch && Object.hasOwn(patch, 'layoutMode')) {
+      const next = normalizeLayoutMode(patch.layoutMode);
+      if (next !== layoutMode) {
+        layoutMode = next;
+        saveLayoutPreference(LAYOUT_MODE_KEY, next);
+        layoutChanged = true;
+      }
+    }
+    if (patch && Object.hasOwn(patch, 'keybarMode')) {
+      const next = normalizeKeybarMode(patch.keybarMode);
+      if (next !== keybarMode) {
+        keybarMode = next;
+        saveLayoutPreference(KEYBAR_MODE_KEY, next);
+        keybarChanged = true;
+      }
+    }
+    if (!layoutChanged && !keybarChanged) return;
+    const nextNarrow = isNarrowLayout();
+    syncPaneLayout();
+    // Deliberate single -> multi switch reveals the main terminal; explicitly reclaim an
+    // evicted/passive landing lease without claiming on automatic media-query changes.
+    if (layoutChanged && prevNarrow && !nextNarrow) {
+      passiveLanding = false;
+      if (mainTerminal.state.status !== 'open' && mainTerminal.state.status !== 'connecting') {
+        mainTerminal.connect({ passive: false, explicitGesture: true });
+      }
+    }
+    if (layoutChanged) {
+      if (!nextNarrow) {
+        if (pref.files && !previewPopped) {
+          mountedViews.get('sessions')?.kick?.();
+          void filesPreviewView?.refreshDir?.();
+        }
+        if (pref.preview && !previewPopped) refreshVisiblePreview();
+      } else {
+        if (mobilePane === 'files') {
+          mountedViews.get('sessions')?.kick?.();
+          void filesPreviewView?.refreshDir?.();
+        }
+        if (mobilePane === 'preview') refreshVisiblePreview();
+      }
+    }
+    mainTermView?.fit?.({ resetGuard: true });
+    if (sysShellOpen) sysTermView?.fit?.({ resetGuard: true });
+    filesPreviewView?.pdfView?.relayout?.(true);
+    mountedViews.get('translate')?.relayout?.();
+    mountedViews.get('explainer')?.view?.syncLayout?.();
+    syncCrumbLeft();
+    syncCrumbRight();
+    syncWinStripLayout(true);
   }
 
   function selectPane(next) {
@@ -597,7 +687,7 @@ export async function createWorkspaceShell({
   }
 
   function togglePane(name, { force = false } = {}) {
-    if (narrow?.matches) {
+    if (isNarrowLayout()) {
       selectPane(name === 'explain' ? 'explain' : name);
       return;
     }
@@ -681,6 +771,8 @@ export async function createWorkspaceShell({
       document: doc,
       window: win,
       getSaved: () => ({ prefs: savedUiPrefs, rev: savedUiPrefsRev, fileLabel: savedUiPrefsFile }),
+      getDevicePrefs: () => ({ layoutMode, keybarMode, autoNarrow: Boolean(narrow?.matches) }),
+      onDevicePrefsChange: (patch) => setDeviceDisplayPrefs(patch),
       getWidths: () => ({
         files: query('files-pane')?.getBoundingClientRect?.().width || 224,
         term: query('terminal-pane')?.getBoundingClientRect?.().width || 560,
@@ -878,7 +970,16 @@ export async function createWorkspaceShell({
         }
       }
     });
-    listen(narrow, 'change', () => selectPane(mobilePane));
+    listen(narrow, 'change', () => {
+      layoutStudio?.refreshDevicePrefs?.();
+      selectPane(mobilePane);
+    });
+    listen(coarse, 'change', () => {
+      syncDeviceDisplayClasses();
+      mountedViews.get('explainer')?.view?.syncLayout?.();
+      mainTermView?.fit?.({ resetGuard: true });
+      if (sysShellOpen) sysTermView?.fit?.({ resetGuard: true });
+    });
     listen(win, 'resize', () => {
       winMenuPanel?.place(); pvMenuPanel?.place();
       syncCrumbLeft(); syncCrumbRight(); syncWinStripLayout();
@@ -1028,7 +1129,7 @@ export async function createWorkspaceShell({
 
   function winLayoutSig(items) {
     const key = items.map((it) => `${it.index ?? it.id}:${it.menu ? 'm' : ''}:${it.launcher ? 'l' : ''}:${it.mode ?? ''}:${it.name ?? ''}`).join('|');
-    const isNarrow = narrow?.matches ? 'n' : 'w';
+    const isNarrow = isNarrowLayout() ? 'n' : 'w';
     const isPop = doc?.body?.classList?.contains?.('pv-popped') ? 'p' : '';
     const isFOff = doc?.body?.classList?.contains?.('files-off') ? 'f' : '';
     return `${key}|${isNarrow}|${isPop}|${isFOff}`;
@@ -1154,7 +1255,7 @@ export async function createWorkspaceShell({
         lead.appendChild(modeSpan);
       }
       btn.appendChild(lead);
-      const lines = splitWinTitleLines(titleText, narrow?.matches ? 14 : 18);
+      const lines = splitWinTitleLines(titleText, isNarrowLayout() ? 14 : 18);
       if (lines.length) {
         const titleSpan = doc.createElement('span');
         titleSpan.className = 'wt-title';
@@ -1238,7 +1339,7 @@ export async function createWorkspaceShell({
         ? `${idx}: [${modeMeta.tip}] ${active.title || active.name || ''}`
         : (active.title ? `${idx}: ${active.title}` : `${idx}:${active.name ?? ''}`);
     const tip = `${tipBase}（共 ${items.length} 个窗口${bellN ? ` · ${bellN} 待处理` : ''}）`;
-    const showTitle = Boolean(narrow?.matches || winTrigWide);
+    const showTitle = Boolean(isNarrowLayout() || winTrigWide);
     populateWinChip(triggerEl, active, { showTitle, caret: isOpen ? '▴' : '▾' });
     setClass(triggerEl, 'is-menu', isMenu);
     setClass(triggerEl, 'open', isOpen);
@@ -1267,7 +1368,7 @@ export async function createWorkspaceShell({
     }
     const barW = termBar.clientWidth || 0;
     if (barW <= 0 || typeof termBar.getBoundingClientRect !== 'function') return;
-    const isShown = Boolean(narrow?.matches || doc?.body?.classList?.contains?.('pv-popped') || doc?.body?.classList?.contains?.('files-off'));
+    const isShown = Boolean(isNarrowLayout() || doc?.body?.classList?.contains?.('pv-popped') || doc?.body?.classList?.contains?.('files-off'));
     if (!isShown) return;
     const barCs = typeof win?.getComputedStyle === 'function' ? win.getComputedStyle(termBar) : null;
     const padX = (parseFloat(barCs?.paddingLeft) || 0) + (parseFloat(barCs?.paddingRight) || 0);
@@ -1293,7 +1394,7 @@ export async function createWorkspaceShell({
     }
     const wantCompact = displayItems.length >= 2 && winNeedW > 0 && avail < winNeedW;
     const prevCompact = winCompact;
-    const nextTrigWide = Boolean(narrow?.matches || avail >= 96);
+    const nextTrigWide = Boolean(isNarrowLayout() || avail >= 96);
     const trigChanged = nextTrigWide !== winTrigWide;
     winCompact = wantCompact;
     winTrigWide = nextTrigWide;
@@ -1364,7 +1465,7 @@ export async function createWorkspaceShell({
       const tip = isMenu ? '窗口菜单' : modeMeta ? `${idx}: [${modeMeta.tip}] ${item.title || item.name || ''}` : (item.title ? `${idx}: ${item.title}` : `${idx}: ${item.name ?? ''}`);
       return {
         id: isSyntheticMenu ? 'synthetic:menu' : `win:${idx}`, kind: 'window', item, isMenu, isSyntheticMenu, idx, mode, modeMeta, tip,
-        chipSig: `${isMenu ? 'm' : idx}|${mode}|${item.name ?? ''}|${narrow?.matches ? 'n' : 'w'}`,
+        chipSig: `${isMenu ? 'm' : idx}|${mode}|${item.name ?? ''}|${isNarrowLayout() ? 'n' : 'w'}`,
       };
     });
     if (hasGap) rows.push({ id: 'synthetic:compact', kind: 'compact', tip: compactTip, chipSig: `compact|${compactTip}` });
@@ -1643,7 +1744,7 @@ export async function createWorkspaceShell({
 
   function shouldConnectMainPassive() {
     if (passiveLanding) return true;
-    return Boolean(narrow?.matches && mobilePane !== 'term');
+    return Boolean(isNarrowLayout() && mobilePane !== 'term');
   }
 
   function sysSetStat(text) {
@@ -1861,7 +1962,7 @@ export async function createWorkspaceShell({
   listen(doc, 'keydown', () => { linkGesture += 1; }, true);
 
   function openPreviewTarget(target, name) {
-    if (narrow?.matches) selectPane('preview');
+    if (isNarrowLayout()) selectPane('preview');
     else if (!pref.preview && !previewPopped) togglePane('preview', { force: true });
     return filesPreviewView?.openAndReloadDocument?.(target, name) ?? null;
   }
@@ -1974,7 +2075,7 @@ export async function createWorkspaceShell({
     const startAskEpoch = terminalAskEpoch;
     const startPane = mobilePane;
     const stale = () => bag.disposed || startEpoch !== mainWindowEpoch || startAskEpoch !== terminalAskEpoch
-      || (narrow?.matches && mobilePane !== startPane);
+      || (isNarrowLayout() && mobilePane !== startPane);
     try {
       if (native && !canDeliverToExplainer()) {
         showToast(TERMINAL_ASK.unavailable);
@@ -2110,7 +2211,7 @@ export async function createWorkspaceShell({
       const button = event.target?.closest?.('button[data-rel], [data-action="select-open-file"]');
       if (!button || previewPopped) return;
       if (host === filesPane && button.getAttribute('data-kind') === 'dir') return;
-      if (!narrow?.matches && !pref.preview) togglePane('preview', { force: true });
+      if (!isNarrowLayout() && !pref.preview) togglePane('preview', { force: true });
     }, true);
     const filesActionsHost = query('files-actions');
     if (canMountInto(filesActionsHost, doc)) {
@@ -2181,7 +2282,7 @@ export async function createWorkspaceShell({
         fetch: previewFetch,
         storage: win?.localStorage ?? null,
         onDocumentLoaded: (artifact) => {
-          if (artifact && narrow?.matches && mobilePane === 'files') selectPane('preview');
+          if (artifact && isNarrowLayout() && mobilePane === 'files') selectPane('preview');
           if (!filesPreviewView?.setTranslateController) translateView?.setDocument?.(artifact);
         },
         document: doc,
@@ -2202,7 +2303,7 @@ export async function createWorkspaceShell({
           set: (rel) => { void fileBrowser.loadDir(rel, { sort: fileBrowser.state.sort }); },
         },
         getTranslate: () => mountedViews.get('translate') ?? null,
-        isPaneVisible: () => !previewPopped && (narrow?.matches ? mobilePane === 'preview' : isDetachedSurface || pref.preview),
+        isPaneVisible: () => !previewPopped && (isNarrowLayout() ? mobilePane === 'preview' : isDetachedSurface || pref.preview),
         onPoppedChange: (popped) => {
           previewPopped = popped;
           if (mobilePane === 'files' || mobilePane === 'preview') selectPane(popped ? 'term' : 'preview');
@@ -2250,7 +2351,7 @@ export async function createWorkspaceShell({
         bag.add(() => filesRo.disconnect());
       }
       filesPreviewView.setBothReversed?.(activeBothPlan.reversed);
-      syncFilesControlsPlacement(Boolean(narrow?.matches));
+      syncFilesControlsPlacement(isNarrowLayout());
       syncCrumbLeft();
       syncCrumbRight();
     }
@@ -2259,7 +2360,7 @@ export async function createWorkspaceShell({
   async function prepareSessionTerminal() {
     if (isDetachedSurface || bag.disposed) return;
     passiveLanding = false;
-    if (narrow?.matches) selectPane('term');
+    if (isNarrowLayout()) selectPane('term');
     if (mainTerminal.state.status === 'open') return;
     if (mainTerminal.state.status !== 'connecting') {
       mainTerminal.connect({ passive: false, explicitGesture: true });
@@ -2616,7 +2717,7 @@ export async function createWorkspaceShell({
     if (panelName === 'explainer') { togglePane('explain'); return true; }
     if (panelName === 'translate') {
       if (previewPopped) { void readingSurface?.pullBack(); return true; }
-      if (narrow?.matches) selectPane('preview');
+      if (isNarrowLayout()) selectPane('preview');
       else if (!isDetachedSurface && !pref.preview) togglePane('preview', { force: true });
       if (filesPreviewView?.elements?.translateHost) {
         translateView?.toggle?.();
@@ -2717,7 +2818,7 @@ export async function createWorkspaceShell({
   function adoptWindow(kind, view) {
     const panel = mountedViews.get('control-panel');
     if (kind === 'explain') {
-      if (narrow?.matches) selectPane('explain');
+      if (isNarrowLayout()) selectPane('explain');
       else syncPaneLayout();
     }
     if (kind === 'svc') {
@@ -2866,7 +2967,7 @@ export async function createWorkspaceShell({
   }
 
   function popCodeWindow() {
-    if (narrow?.matches || win?.matchMedia?.('(pointer: coarse)')?.matches) return false;
+    if (isNarrowLayout() || win?.matchMedia?.('(pointer: coarse)')?.matches) return false;
     const control = mountedViews.get('control-panel');
     if (!control?.code || codePopPending) return true;
     codePopPending = openWindow('code', null, async () => {
@@ -3173,7 +3274,7 @@ export async function createWorkspaceShell({
         || activeOptionalPanel !== null,
       exitSnapshot: () => snapshotExitLayout({ document: doc, window: win, preview: filesPreviewView,
         translate: translateView, file: readingSync.state.rel || readingSync.state.docKey || '',
-        pane: narrow?.matches ? mobilePane : 'wide' }),
+        pane: isNarrowLayout() ? mobilePane : 'wide' }),
     });
     const bundles = Array.isArray(caps?.bundles) ? caps.bundles : [];
     const alertTrigger = query('service-alert-trigger');

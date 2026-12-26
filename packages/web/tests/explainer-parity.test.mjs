@@ -1100,10 +1100,11 @@ test('explainer.css styles body.win.win-explain popout controls and bounded popo
   assert.match(css, /body\.win\.win-explain\s+\.ex-bar\s*>\s*#exdock\s*\{\s*display:\s*inline-flex\s*!important;/);
   assert.match(css, /\.ex-cfg-pop\s*\{[^}]*overflow-y:\s*auto;/);
   assert.match(css, /\.ex-status-drawer\s*\{[^}]*overflow-y:\s*auto;/);
-  const mobile = css.slice(css.indexOf('@media (max-width: 820px), (pointer: coarse)'));
+  const mobile = css.slice(css.indexOf(':where(:root.ws-touch-ui)'));
+  assert.doesNotMatch(css, /@media\s*\(max-width:\s*820px\)/);
   assert.match(mobile, /\.ex-comp-bar\s*\{[^}]*--ctl-h:\s*var\(--ctl-md-h,\s*32px\)/);
   assert.match(mobile, /\.ex-comp-bar\s*>\s*\.ws-btn\s*\{[^}]*height:\s*var\(--ctl-md-h,\s*32px\)/);
-  assert.match(mobile, /\.cc-link\.ws-btn,\s*\.cc-link\s*\{[^}]*height:\s*var\(--ctl-sm-h,\s*26px\)/);
+  assert.match(mobile, /\.cc-link\.ws-btn,\s*(?:&\s*)?\.cc-link\s*\{[^}]*height:\s*var\(--ctl-sm-h,\s*26px\)/);
   assert.match(mobile, /\.ex-retry-split\s*\{[^}]*height:\s*var\(--ctl-sm-h,\s*26px\)/);
   assert.match(css, /\.cc-turn\s*\{[^}]*content-visibility:\s*auto;\s*contain-intrinsic-size:\s*auto\s+280px;/);
   assert.match(css, /\.cc-turn:is\(\.cc-live-turn,\s*\.cc-focus\),\s*\.cc-turn:has\(\.ex-retry-menu\)\s*\{\s*content-visibility:\s*visible;/);

@@ -7,6 +7,8 @@ import {
   PANE_META,
   cloneUiPrefs,
   describeLayoutNotes,
+  normalizeKeybarMode,
+  normalizeLayoutMode,
   normalizeUiPrefs,
   reorderItem,
 } from '../shared/layout-prefs.js';
@@ -104,6 +106,8 @@ export function createLayoutStudio(options = {}) {
     document: doc,
     getSaved,
     getWidths,
+    getDevicePrefs,
+    onDevicePrefsChange,
     onPreviewApply,
     onPreviewRevert,
     onSave,
@@ -124,6 +128,7 @@ export function createLayoutStudio(options = {}) {
     fileLabel: 'workspace-ui.yaml · 私有配置',
   };
   let draft = cloneUiPrefs(DEFAULT_UI_PREFS);
+  let devicePrefs = { layoutMode: 'auto', keybarMode: 'auto', autoNarrow: false };
   let statusText = '';
   let statusError = false;
   let dragging = null;
@@ -162,6 +167,16 @@ export function createLayoutStudio(options = {}) {
     return out;
   }
 
+  function readDevicePrefs() {
+    const raw = typeof getDevicePrefs === 'function' ? getDevicePrefs() : null;
+    if (!raw || typeof raw !== 'object') return devicePrefs;
+    return {
+      layoutMode: normalizeLayoutMode(raw.layoutMode),
+      keybarMode: normalizeKeybarMode(raw.keybarMode),
+      autoNarrow: Boolean(raw.autoNarrow),
+    };
+  }
+
   function setStatus(text = '', isError = false) {
     statusText = text;
     statusError = Boolean(isError && text);
@@ -197,6 +212,73 @@ export function createLayoutStudio(options = {}) {
   // Body
   const body = makeEl(doc, 'div', 'ls-body');
   panel.appendChild(body);
+
+  // Stage 0: Per-device local display overrides (localStorage only, never written to workspace-ui.yaml)
+  const deviceSection = makeEl(doc, 'section', 'ls-section ls-device-section');
+  const deviceHead = makeEl(doc, 'div', 'ls-subhead');
+  deviceHead.appendChild(makeEl(doc, 'h3', 'ls-section-title', '当前设备显示'));
+  deviceHead.appendChild(makeEl(doc, 'span', 'ls-local-pill', '仅本机生效 · 不写入配置'));
+  deviceSection.appendChild(deviceHead);
+  const deviceGrid = makeEl(doc, 'div', 'ls-sys-grid');
+
+  const layoutModeGroup = makeEl(doc, 'div', 'ls-sys-group');
+  layoutModeGroup.appendChild(makeEl(doc, 'span', 'ls-subtitle', '工作台模式'));
+  const layoutModeSeg = makeEl(doc, 'div', 'ls-seg');
+  layoutModeSeg.setAttribute('role', 'group');
+  layoutModeSeg.setAttribute('aria-label', '工作台模式');
+  const layoutModeBtnMap = new Map();
+  for (const [val, label, tip] of [
+    ['auto', '自动', '跟随屏幕宽度与横竖屏自动切换单栏 / 多栏'],
+    ['single', '单栏', '强制单栏标签页模式'],
+    ['multi', '多栏', '强制多栏并排模式'],
+  ]) {
+    const b = makeButton(doc, label, 'ls-seg-btn', {
+      'data-device-layout': val,
+      'aria-pressed': 'false',
+      title: tip,
+    });
+    listen(b, 'click', () => {
+      if (saving) return;
+      devicePrefs = { ...readDevicePrefs(), layoutMode: val };
+      onDevicePrefsChange?.({ layoutMode: val });
+      renderDevicePrefs();
+    });
+    layoutModeBtnMap.set(val, b);
+    layoutModeSeg.appendChild(b);
+  }
+  layoutModeGroup.appendChild(layoutModeSeg);
+  deviceGrid.appendChild(layoutModeGroup);
+
+  const keybarModeGroup = makeEl(doc, 'div', 'ls-sys-group');
+  keybarModeGroup.appendChild(makeEl(doc, 'span', 'ls-subtitle', '终端按键条'));
+  const keybarModeSeg = makeEl(doc, 'div', 'ls-seg');
+  keybarModeSeg.setAttribute('role', 'group');
+  keybarModeSeg.setAttribute('aria-label', '终端按键条');
+  const keybarModeBtnMap = new Map();
+  for (const [val, label, tip] of [
+    ['auto', '自动', '窄屏或触屏时自动显示终端按键条'],
+    ['show', '显示', '始终显示终端按键条'],
+    ['hide', '隐藏', '始终隐藏终端按键条'],
+  ]) {
+    const b = makeButton(doc, label, 'ls-seg-btn', {
+      'data-device-keybar': val,
+      'aria-pressed': 'false',
+      title: tip,
+    });
+    listen(b, 'click', () => {
+      if (saving) return;
+      devicePrefs = { ...readDevicePrefs(), keybarMode: val };
+      onDevicePrefsChange?.({ keybarMode: val });
+      renderDevicePrefs();
+    });
+    keybarModeBtnMap.set(val, b);
+    keybarModeSeg.appendChild(b);
+  }
+  keybarModeGroup.appendChild(keybarModeSeg);
+  deviceGrid.appendChild(keybarModeGroup);
+
+  deviceSection.appendChild(deviceGrid);
+  body.appendChild(deviceSection);
 
   // Stage 1: Main workspace 4 panes
   const mainSection = makeEl(doc, 'section', 'ls-section');
@@ -497,6 +579,27 @@ export function createLayoutStudio(options = {}) {
     body.inert = modalSaveBtn.disabled = barSaveBtn.disabled = previewBtn.disabled = resetBtn.disabled = Boolean(saving);
   }
 
+  function renderDevicePrefs() {
+    devicePrefs = readDevicePrefs();
+    for (const [val, btn] of layoutModeBtnMap) {
+      const on = devicePrefs.layoutMode === val;
+      btn.classList.toggle('is-active', on);
+      btn.setAttribute('aria-pressed', String(on));
+    }
+    const autoBtn = layoutModeBtnMap.get('auto');
+    if (autoBtn) {
+      autoBtn.setAttribute(
+        'title',
+        `跟随屏幕宽度与横竖屏自动切换（当前识别：${devicePrefs.autoNarrow ? '单栏' : '多栏'}）`,
+      );
+    }
+    for (const [val, btn] of keybarModeBtnMap) {
+      const on = devicePrefs.keybarMode === val;
+      btn.classList.toggle('is-active', on);
+      btn.setAttribute('aria-pressed', String(on));
+    }
+  }
+
   function renderSysShellPrefs() {
     for (const [val, btn] of sysDockBtnMap) {
       const on = draft.layout.sys_shell_dock === val;
@@ -507,6 +610,7 @@ export function createLayoutStudio(options = {}) {
 
   function renderAll() {
     filePill.textContent = saved.fileLabel;
+    renderDevicePrefs();
     const ctx = { widths: readWidths() };
     for (const spec of STAGES) renderStage(spec, ctx);
     renderSysShellPrefs();
@@ -673,6 +777,7 @@ export function createLayoutStudio(options = {}) {
   return {
     open,
     close,
+    refreshDevicePrefs: renderDevicePrefs,
     isOpen: () => modalOpen || previewing,
     isPreviewing: () => previewing,
     getDraft: () => cloneUiPrefs(draft),

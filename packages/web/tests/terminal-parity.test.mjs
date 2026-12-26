@@ -279,6 +279,87 @@ test('wheel scroller accumulates pixels into capped SGR wheel reports per flush 
   assert.equal(sent[1], '\x1b[<64;40;12M'.repeat(30), 'capped per flush');
 });
 
+test('wheel scroller emits SGR 66/67 for horizontal deltaX and Shift+wheel, gated by canScrollX', () => {
+  const timers = createFakeTimers();
+  const sent = [];
+  let allowX = true;
+  const scroller = createWheelScroller({
+    send: (s) => sent.push(s),
+    cellAt: (x, y) => ({ col: Math.floor(x / 10), row: Math.floor(y / 10) }),
+    canScrollX: () => allowX,
+    setTimer: timers.setTimeout,
+    clearTimer: timers.clearTimeout,
+  });
+  // Positive deltaX scrolls right (button 67); negative deltaX scrolls left (button 66).
+  scroller.wheel({ deltaX: 15, deltaY: 2, clientX: 55, clientY: 105 });
+  assert.equal(sent[0], '\x1b[<67;6;11M'.repeat(3));
+  scroller.wheel({ deltaX: -10, deltaY: 0, clientX: 55, clientY: 105 });
+  timers.advance(50);
+  assert.equal(sent[1], '\x1b[<66;6;11M'.repeat(2));
+  // Shift+vertical wheel maps to horizontal wheel at pointer cell.
+  scroller.wheel({ deltaX: 0, deltaY: 10, shiftKey: true, clientX: 25, clientY: 85 });
+  timers.advance(50);
+  assert.equal(sent[2], '\x1b[<67;3;9M'.repeat(2));
+  // Guard prevents sending SGR 66/67 to raw non-mouse shells.
+  allowX = false;
+  scroller.wheel({ deltaX: 20, deltaY: 0, clientX: 55, clientY: 105 });
+  timers.advance(50);
+  assert.equal(sent.length, 3, 'canScrollX=false suppresses SGR 66/67');
+});
+
+test('touch horizontal drag emits SGR 66/67 anchored at touch-start cell without focusing or hijacking selection', () => {
+  const doc = createFakeDocument();
+  const host = doc.createElement('div');
+  const timers = createFakeTimers();
+  const sent = [];
+  let taps = 0;
+  let allowX = true;
+  const scroller = createWheelScroller({
+    send: (s) => sent.push(s),
+    cellAt: (x, y) => ({ col: Math.floor(x / 10), row: Math.floor(y / 10) }),
+    canScrollX: () => allowX,
+    setTimer: timers.setTimeout,
+    clearTimer: timers.clearTimeout,
+  });
+  const dispose = attachTouchScroll(host, scroller, {
+    onTap: () => { taps += 1; },
+    setTimer: timers.setTimeout,
+    clearTimer: timers.clearTimeout,
+    now: () => timers.now,
+  });
+  const pt = (x, y) => ({ identifier: 1, clientX: x, clientY: y, target: host });
+  const dispatch = (type, x, y) => {
+    const p = pt(x, y);
+    return host.dispatch(type, { touches: type === 'touchend' ? [] : [p], changedTouches: [p], target: host });
+  };
+
+  // Drag finger left (x: 100 -> 75, dx = -25 => 5 ticks right = SGR 67) while drifting down by 2 rows (y: 115 -> 135).
+  // Coordinates MUST remain anchored at the touch-start cell (col 11, row 12).
+  dispatch('touchstart', 100, 115);
+  const moveEv = dispatch('touchmove', 75, 120);
+  assert.equal(moveEv.defaultPrevented, true, 'horizontal table drag prevents browser default');
+  assert.equal(sent[0], '\x1b[<67;11;12M'.repeat(5));
+  dispatch('touchmove', 50, 138);
+  timers.advance(50);
+  assert.equal(sent[1], '\x1b[<67;11;12M'.repeat(5), 'vertical finger drift keeps touch-start table row');
+  // Reverse drag right (x: 50 -> 70, dx = +20 => 4 ticks left = SGR 66) still anchored at start cell.
+  dispatch('touchmove', 70, 140);
+  timers.advance(50);
+  assert.equal(sent[2], '\x1b[<66;11;12M'.repeat(4));
+  dispatch('touchend', 70, 140);
+  assert.equal(taps, 0, 'horizontal drag release must not focus terminal / pop keyboard');
+
+  // When mouse tracking is off (raw shell), horizontal drag is suppressed.
+  allowX = false;
+  dispatch('touchstart', 100, 115);
+  const blockedEv = dispatch('touchmove', 60, 115);
+  dispatch('touchend', 60, 115);
+  timers.advance(50);
+  assert.equal(blockedEv.defaultPrevented, false);
+  assert.equal(sent.length, 3);
+  dispose();
+});
+
 test('key bar: tap sends on pointerup, slop cancels, arrows repeat on hold, modifiers cycle', () => {
   const doc = createFakeDocument();
   const host = doc.createElement('div');
@@ -514,6 +595,32 @@ test('terminal controls wheel handler maps pointer coordinates into SGR cell coo
   controls.wheelHandlerFor('sys')({ deltaY: -10, deltaMode: 0, clientX: 900, clientY: 25, preventDefault() {} });
   assert.equal(sent.length, 2);
   assert.match(sent[1], /\\u001b\[<64;80;1M/);
+  // Horizontal wheel sends SGR 67 on main (mouseTrackingMode active), and suppresses it when mouseTrackingMode === 'none'.
+  let sysMode = 'none';
+  const guardedControls = createTerminalControls({
+    document: doc,
+    window: win,
+    api: { requestJson: async () => ({ ok: true, data: { ok: true } }) },
+    sessions: Object.fromEntries(['main', 'sys'].map((ch) => [ch, { send: (frame) => { sent.push(frame); return true; } }])),
+    getView: (ch) => ({
+      size: () => ({ cols: 80, rows: 24 }),
+      xterm: { modes: { mouseTrackingMode: ch === 'main' ? 'any' : sysMode } },
+      focus() {},
+      getInputTextareas: () => [],
+    }),
+  });
+  guardedControls.attachViewport('main', host);
+  guardedControls.attachViewport('sys', fallback);
+  guardedControls.wheelHandlerFor('main')({ deltaX: 10, deltaY: 0, deltaMode: 0, clientX: 300, clientY: 170, preventDefault() {} });
+  assert.equal(sent.length, 3);
+  assert.match(sent[2], /\\u001b\[<67;21;13M/);
+  guardedControls.wheelHandlerFor('sys')({ deltaX: 10, deltaY: 0, deltaMode: 0, clientX: 300, clientY: 170, preventDefault() {} });
+  assert.equal(sent.length, 3, 'sys raw shell with mouseTrackingMode=none ignores horizontal SGR 67');
+  sysMode = 'any';
+  guardedControls.wheelHandlerFor('sys')({ deltaX: -10, deltaY: 0, deltaMode: 0, clientX: 300, clientY: 170, preventDefault() {} });
+  assert.equal(sent.length, 4, 'sys with mouse tracking enabled forwards horizontal SGR 66');
+  assert.match(sent[3], /\\u001b\[<66;21;13M/);
+  guardedControls.dispose();
   controls.dispose();
 });
 

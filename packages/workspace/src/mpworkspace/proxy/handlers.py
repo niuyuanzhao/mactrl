@@ -197,7 +197,9 @@ class _SubPortBaseHandler(web.RequestHandler):
         self.set_header("Content-Type", "text/plain; charset=UTF-8")
         self.set_header("Cache-Control", "no-store")
         if status_code == 401:
-            self.set_header("WWW-Authenticate", 'Basic realm="Workspace"')
+            accepts_basic = getattr(self.ctx.auth, "accepts_basic", None)
+            if not callable(accepts_basic) or accepts_basic(self):
+                self.set_header("WWW-Authenticate", 'Basic realm="Workspace"')
             self.finish(ui_text("auth.required"))
             return
         text = self._error_text
@@ -608,7 +610,8 @@ class _WsProxyHandler(websocket.WebSocketHandler):
         path = self.request.path
         try:
             resolved = await resolve_secrets(ctx.broker, secrets_needed(ctx.rules, path, websocket=True))
-            cookie = self.request.headers.get("Cookie")
+            from mpworkspace.auth import strip_workspace_cookies
+            cookie = strip_workspace_cookies(self.request.headers.get("Cookie") or "") or None
             if ctx.admin_session is not None:
                 cookie = await self._admin_cookie()
                 if not cookie:

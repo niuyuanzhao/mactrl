@@ -1516,3 +1516,51 @@ def test_bundle_loopback_hardening_tickets_ws_pump_assets_config_ask_failure_and
     # State is serialized on the event loop and written from worker threads only.
     assert payload_threads and set(payload_threads) == {loop_thread[0]}
     assert write_threads and loop_thread[0] not in set(write_threads)
+
+
+def test_explain_ws_requires_signed_cookie_on_serve_entrance_when_require_password_false(tmp_path: Path) -> None:
+    """Red-team regression: /ws/explain must call auth.identify(), never bypass on serve_entrance when require_password=False."""
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    salt, digest = hash_password(_PASSWORD)
+    config = WorkspaceConfig(
+        docs_root=docs,
+        state_dir=tmp_path / "state",
+        cache_dir=tmp_path / "cache",
+        allowed_origins={_ORIGIN},
+        require_password=False,
+        password_salt=salt,
+        password_hash=digest,
+        cookie_secret="s" * 64,
+    )
+    engine = ExplainerEngine(tmp_path / "explain.sqlite3")
+    bundle = ExplainerBundle(engine)
+    app = create_workspace_app(config, bundles=(bundle,))
+    app.settings["serve_entrance"] = True
+
+    async def exercise() -> None:
+        sockets = bind_sockets(0, address="127.0.0.1")
+        port = sockets[0].getsockname()[1]
+        server = HTTPServer(app)
+        server.add_sockets(sockets)
+        ws_url = f"ws://127.0.0.1:{port}/ws/explain"
+        cookie = f"{app.settings['workspace_auth'].cookie_name}={app.settings['workspace_auth'].issue_cookie_value()}"
+        try:
+            unauth = await websocket_connect(HTTPRequest(
+                ws_url, headers={"Origin": _ORIGIN, "Tailscale-User-Login": "peer@example.invalid"},
+            ))
+            assert await asyncio.wait_for(unauth.read_message(), _TIMEOUT) is None
+            assert unauth.close_code == 4401
+
+            authed = await websocket_connect(HTTPRequest(
+                ws_url, headers={"Origin": _ORIGIN, "Tailscale-User-Login": "peer@example.invalid", "Cookie": cookie},
+            ))
+            first = json.loads(await asyncio.wait_for(authed.read_message(), _TIMEOUT))
+            assert first["type"] == "explain_stream_refresh" and first["reason"] == "watch_sync"
+            authed.close()
+        finally:
+            server.stop()
+            await server.close_all_connections()
+            close_workspace_app(app)
+
+    asyncio.run(exercise())

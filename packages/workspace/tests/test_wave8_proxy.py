@@ -397,7 +397,7 @@ def test_bifrost_setup_token_scope_drop_and_ws_injection(tmp_path: Path) -> None
             assert b"ws-code-close" not in page.body and b"var K=" not in page.body
 
             sock = await websocket_connect(HTTPRequest(
-                ws_base + "/ws?ticket=t1", headers={"Origin": _ORIGIN, "Cookie": cookie}))
+                ws_base + "/ws?ticket=t1", headers={"Origin": _ORIGIN, "Cookie": f"{cookie}; upstream_pref=dark"}))
             try:
                 await sock.write_message("ping")
                 assert await asyncio.wait_for(sock.read_message(), _TIMEOUT) == "echo:ping"
@@ -405,8 +405,9 @@ def test_bifrost_setup_token_scope_drop_and_ws_injection(tmp_path: Path) -> None
                 sock.close()
             ws_seen = up.ws[-1]
             assert ws_seen["headers"].get("x-bifrost-setup-token") == _BIFROST_TOKEN
-            # Legacy relays the browser Cookie to every upstream except AIStudio2API; Origin never.
-            assert "origin" not in ws_seen["headers"] and ws_seen["headers"].get("cookie") == cookie
+            # Upstream cookies are relayed on WS, while workspace session cookies and browser Origin are stripped.
+            assert "origin" not in ws_seen["headers"]
+            assert ws_seen["headers"].get("cookie") == "upstream_pref=dark"
 
         # Negative control: no token configured -> nothing injected, browser copy still dropped.
         bare = _Upstream()
@@ -1088,7 +1089,7 @@ def test_proxy_timeout_uri_cookie_cache_body_and_gzip_parity(tmp_path: Path) -> 
     async def run() -> None:
         async with _proxy_stack(config, "bifrost", up.app()) as (client, base, ws_base, _):
             cookie = _cookie(config)
-            hdrs = {"Sec-Fetch-Site": "same-origin", "Cookie": cookie}
+            hdrs = {"Sec-Fetch-Site": "same-origin", "Cookie": f"{cookie}; up_session=abc"}
 
             slow = await client.fetch(base + "/slow", headers=hdrs, raise_error=False)
             assert slow.code == 502 and slow.body.decode().startswith("上游未启动或不可达（")
@@ -1096,12 +1097,14 @@ def test_proxy_timeout_uri_cookie_cache_body_and_gzip_parity(tmp_path: Path) -> 
             plain = await client.fetch(base + "//x/y?q=1", headers=hdrs, raise_error=False)
             assert plain.code == 200 and up.seen[-1]["path"] == "//x/y" and up.seen[-1]["query"] == "q=1"
             assert "Cache-Control" not in plain.headers
-            assert up.seen[-1]["headers"]["cookie"] == cookie
-            sock = await websocket_connect(HTTPRequest(ws_base + "//x/ws", headers={"Origin": _ORIGIN, "Cookie": cookie}))
+            assert up.seen[-1]["headers"].get("cookie") == "up_session=abc"
+            sock = await websocket_connect(HTTPRequest(
+                ws_base + "//x/ws", headers={"Origin": _ORIGIN, "Cookie": f"{cookie}; up_session=abc"}))
             await sock.write_message("p")
             assert await asyncio.wait_for(sock.read_message(), _TIMEOUT) == "echo:p"
             sock.close()
             assert up.seen[-1]["method"] == "WS" and up.seen[-1]["path"] == "//x/ws"
+            assert up.seen[-1]["headers"].get("cookie") == "up_session=abc"
 
             # Bodies are forwarded for POST/PUT/PATCH/DELETE (CPA v8 deletes credentials with JSON body).
             await client.fetch(base + "/echo", method="DELETE", body=b"zzz", headers=hdrs,
@@ -1222,7 +1225,8 @@ def test_proxy_diagnostics_ws_close_codes_basic_auth_login_redirect_and_origins(
     monkeypatch.setattr(handlers, "_diag_write", lines.append)
 
     async def run() -> None:
-        async with _proxy_stack(config, "bifrost", _ParityUpstream().app(), workspace_port=18850) as (
+        up = _ParityUpstream()
+        async with _proxy_stack(config, "bifrost", up.app(), workspace_port=18850) as (
                 client, base, ws_base, _):
             cookie = _cookie(config)
             ok = await client.fetch(base + "/a", headers={"Sec-Fetch-Site": "same-origin", "Cookie": cookie})
@@ -1244,6 +1248,19 @@ def test_proxy_diagnostics_ws_close_codes_basic_auth_login_redirect_and_origins(
                                      headers={"Sec-Fetch-Site": "same-site", "Sec-Fetch-Mode": "navigate",
                                               "Sec-Fetch-Dest": "iframe"})
             assert nav.code == 302 and nav.headers["Location"] == "http://127.0.0.1:18850/login?next=%2F"
+            foreign_ref = await client.fetch(base + "/workspace", follow_redirects=False, raise_error=False,
+                                             headers={"Sec-Fetch-Site": "same-site", "Sec-Fetch-Mode": "navigate",
+                                                      "Sec-Fetch-Dest": "iframe", "Cookie": cookie,
+                                                      "Referer": "https://other-peer.tailnet.example/evil"})
+            assert foreign_ref.code == 403
+            # Upstream must never receive workspace_user / workspace_signedout cookies (HTTP or WS).
+            leaked_check = await client.fetch(
+                base + "/a",
+                headers={"Sec-Fetch-Site": "same-origin", "Cookie": f"{cookie}; upstream_pref=dark; workspace_signedout=1"},
+            )
+            assert leaked_check.code == 200
+            seen_cookie = up.seen[-1]["headers"].get("cookie", "")
+            assert seen_cookie == "upstream_pref=dark"
             blocked = await client.fetch(base + "/a", raise_error=False,
                                          headers={"Sec-Fetch-Site": "same-origin", "Cookie": cookie,
                                                   "Origin": "http://evil.example.invalid"})

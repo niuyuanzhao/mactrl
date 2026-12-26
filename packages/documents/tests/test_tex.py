@@ -91,8 +91,9 @@ def test_build_returns_legacy_result_shape(tmp_path: Path) -> None:
     assert result["calls"] == {"cref:sec:intro": "Section 1"}
     assert result["bbl"].startswith("\\begin{thebibliography}") and isinstance(result["ms"], int)
     argv = next(call for call in runner.calls if "latexmk" in " ".join(call))
-    assert argv[0] == "WRAP" and argv[1] == "/usr/bin/env" and "openout_any=p" in argv
-    assert "-no-shell-escape" in argv and "-interaction=nonstopmode" in argv and argv[-1] == "main.tex"
+    assert argv[0] == "WRAP" and "/usr/bin/env" in argv and "openin_any=p" in argv and "openout_any=p" in argv
+    assert "-norc" in argv and "-no-shell-escape" in argv and "-interaction=nonstopmode" in argv
+    assert argv[-2:] == ["--", "main.tex"]
     assert any(a.startswith("-usepretex=\\AtEndDocument") for a in argv) and "-g" in argv
 
 
@@ -163,12 +164,27 @@ def test_timeout_failure_existing_aux_and_missing_latexmk(tmp_path: Path) -> Non
 
 
 def test_path_validation_raises_value_error(tmp_path: Path) -> None:
-    _docs(tmp_path)
+    docs = _docs(tmp_path)
     (tmp_path / "docs" / "notes.txt").write_text("x", encoding="utf-8")
+    (docs / "-e=evil.tex").write_text("\\documentclass{article}", encoding="utf-8")
     builder = _builder(tmp_path, FakeLatexmk())
-    for bad in ("", "../main.tex", "notes.txt", "paper/missing.tex"):
+    for bad in ("", "../main.tex", "notes.txt", "paper/missing.tex", "paper/-e=evil.tex"):
         with pytest.raises(ValueError):
             builder.build(bad)
+
+
+def test_parse_aux_contains_at_input_within_aux_root(tmp_path: Path) -> None:
+    secret = tmp_path / "secret.aux"
+    secret.write_text(r"\newlabel{leaked}{{9}{9}}", encoding="utf-8")
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    main_aux = sub / "main.aux"
+    main_aux.write_text(
+        f"\\@input{{{secret}}}\n\\@input{{../secret.aux}}\n\\newlabel{{ok}}{{{{1}}{{1}}}}\n",
+        encoding="utf-8",
+    )
+    parsed = tex.parse_aux(main_aux)
+    assert "ok" in parsed["labels"] and "leaked" not in parsed["labels"]
 
 
 def test_cache_sweep_removes_oldest_but_not_busy(tmp_path: Path) -> None:

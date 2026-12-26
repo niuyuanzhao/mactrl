@@ -2339,9 +2339,8 @@ class ExplainerBundle(ExplainTurnsMixin):
                 if not origin_ok:
                     self._ws_reject = (4403, "forbidden_origin")
                     return
-                config = self.settings["workspace_config"]
                 auth = self.settings["workspace_auth"]
-                if config.require_password and not auth.verify_cookie_value(self.get_cookie(auth.cookie_name)):
+                if not auth.identify(self):
                     self._ws_reject = (4401, "unauthorized")
 
             def check_origin(self, origin: str) -> bool:

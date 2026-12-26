@@ -64,8 +64,7 @@ class _LoginHandler(BaseHandler):
         target = check_safe_next_url(self.decode_argument(fields.get("next", [b"/"])[-1], "next"))
         password = self.decode_argument(fields.get("password", [b""])[-1], "password")
         auth = self.settings["workspace_auth"]
-        if not password or not await self._run(auth.verify_password, password):
-            await auth.delay_failure()
+        if not password or not await auth.verify_password_paced(password):
             self.set_status(401)
             self._render(target, ui_text("auth.login.wrong_password"))
             return
@@ -76,7 +75,7 @@ class _LoginHandler(BaseHandler):
 class _LogoutHandler(BaseHandler):
     """Clear the session and mark this browser signed out so bypass entrances stop applying."""
 
-    _navigation = True
+    _navigation = False
 
     def _sign_out(self) -> None:
         self.settings["workspace_auth"].sign_out(self)

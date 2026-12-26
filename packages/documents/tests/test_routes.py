@@ -81,6 +81,11 @@ def test_view_and_raw_isolation_headers_helper_and_confinement(tmp_path: Path) -
         assert font.headers["Access-Control-Allow-Origin"] == "null"
         for bad in (f"/api/raw/{token}/other.css", f"/api/raw/{token}X/page.html"):
             assert (await http.fetch(base + bad, raise_error=False)).code == 403
+        # Untrusted Host header must never be interpolated into frame-ancestors CSP.
+        forged_host = await http.fetch(base + data["url"], headers={"Host": "evil.attacker:8850"}, raise_error=False)
+        assert forged_host.code == 200
+        assert "evil.attacker" not in forged_host.headers["Content-Security-Policy"]
+        assert forged_host.headers["Content-Security-Policy"] == RAW_SANDBOX_CSP + "; frame-ancestors 'self'"
         assert (await _post(http, base, "/api/view", {"path": "missing.html"})).code == 400
         now[0] += 120
         assert (await http.fetch(base + data["url"], raise_error=False)).code == 403

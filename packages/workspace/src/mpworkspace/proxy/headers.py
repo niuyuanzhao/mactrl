@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 
 from mpcore.credentials import CredentialBroker, SecretRef, SecretValue
 from mpcore.http_guard import _normalize_origin
+from mpworkspace.auth import strip_workspace_cookies
 from mpworkspace.proxy.settings import HeaderInjection, SubPortProxySpec, SubPortSettings, injection_rules
 
 _HOP_BY_HOP_HEADERS = frozenset({
@@ -167,6 +168,10 @@ def _build_forwarded_headers(
     for key, value in pairs:
         if key.lower() in strip:
             continue
+        if key.lower() == "cookie":
+            value = strip_workspace_cookies(value)
+            if not value:
+                continue
         joiner = "; " if key.lower() == "cookie" else ", "
         out[key] = f"{out[key]}{joiner}{value}" if key in out else value
     # Pin identity so upstreams never compress: bodies are relayed raw and rewritten as text.

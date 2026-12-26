@@ -735,7 +735,7 @@ def macctl_command(
         return code if code != 0 else _restart(spec, runner, stream)
     if verb == "":
         if password is not None and not Path(os.path.expanduser(password)).exists():
-            stream.write("No password set; run `mactrl workspace passwd` first.\n")
+            stream.write("No password set; run `mactrl run workspace passwd` first.\n")
             return 1
         serve_code = _serve(spec, [], runner, stream) if service_flag(spec, "port") else 0
         return _status(spec, runner, stream, probe) or serve_code

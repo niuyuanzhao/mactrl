@@ -152,7 +152,8 @@ class TranscriptsBundle:
                     raise web.HTTPError(404)
                 data, mime = got
                 return 200, data, {"Content-Type": mime, "Cache-Control": "private, max-age=86400",
-                                   "X-Content-Type-Options": "nosniff"}
+                                   "X-Content-Type-Options": "nosniff",
+                                   "Content-Security-Policy": "sandbox; default-src 'none'"}
             rel_path = h.get_query_argument("rel", strip=False)
             data = await h._run(store.read_asset, rel_path)
             mime = mimetypes.guess_type(rel_path)[0] or "application/octet-stream"

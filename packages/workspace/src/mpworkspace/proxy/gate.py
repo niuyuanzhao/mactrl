@@ -138,12 +138,21 @@ def _check_subport_fetch_metadata(
 
     # Allow same-site GET/HEAD navigate embedding from the main workspace into the sub-port iframe.
     if site == "same-site" and upper in ("GET", "HEAD") and mode == "navigate":
+        allowed = {o for o in (_normalize_origin(x) for x in policy.allowed_origins) if o is not None}
         origin_raw = headers.get("Origin")
         if origin_raw is not None:
             canon = _normalize_origin(origin_raw)
-            allowed = {o for o in (_normalize_origin(x) for x in policy.allowed_origins) if o is not None}
             if canon is None or (allowed and canon not in allowed):
                 return False, 403, "Origin not in allowlist"
+        referer_raw = headers.get("Referer")
+        if referer_raw:
+            try:
+                ref_parts = urlsplit(referer_raw.strip())
+                ref_origin = _normalize_origin(f"{ref_parts.scheme}://{ref_parts.netloc}")
+            except ValueError:
+                ref_origin = None
+            if ref_origin is None or (allowed and ref_origin not in allowed):
+                return False, 403, "Referer origin not in allowlist"
         return True, 200, "same-site navigate embedding"
 
     return check_browser_ingress(

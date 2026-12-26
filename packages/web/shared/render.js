@@ -902,6 +902,7 @@ function sanitizeHtmlInlineStyle(styleValue) {
     const prop = trimmed.slice(0, colonIdx).trim().toLowerCase();
     const val = trimmed.slice(colonIdx + 1).trim();
     if (!KATEX_SAFE_STYLE_PROPS.has(prop) || !val) continue;
+    if (prop === 'position' && !/^(?:static|relative|absolute)$/i.test(val)) return null;
     if (/[<>\\]/.test(val) || /url\s*\(|expression\s*\(|@import|image-set\s*\(/i.test(val)) {
       return null;
     }

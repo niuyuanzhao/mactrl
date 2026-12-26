@@ -43,6 +43,9 @@ _MACRO_PROFILE_XCU = """<?xml version="1.0" encoding="UTF-8"?>
 """
 # Exit statuses of the _mhtml.py converter for its two user-facing failures.
 _MHTML_NO_HTML, _MHTML_TOO_LARGE = 3, 4
+_EPUB_MAX_CHAPTERS = 2000
+_EPUB_MAX_ENTRY_BYTES = 16 * 1024 * 1024
+_EPUB_MAX_TOTAL_BYTES = 64 * 1024 * 1024
 _SOFFICE_CANDIDATES = ("/opt/homebrew/bin/soffice", "/Applications/LibreOffice.app/Contents/MacOS/soffice")
 
 
@@ -141,13 +144,24 @@ def xhtml_to_markdown(doc: str) -> str:
     return text.strip()
 
 
+def _read_zip_bounded(archive: zipfile.ZipFile, member: str, max_bytes: int) -> bytes:
+    info = archive.getinfo(member)
+    if info.file_size > max_bytes:
+        raise ValueError("EPUB entry exceeds size limit.")
+    with archive.open(info, "r") as handle:
+        data = handle.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError("EPUB entry exceeds size limit.")
+    return data
+
+
 def epub_to_markdown(path: Path | str) -> str:
     """Extract an EPUB's spine chapters in reading order as Markdown (regex-tolerant of invalid XHTML)."""
     with zipfile.ZipFile(path) as archive:
         names = set(archive.namelist())
         opf_path = None
         if "META-INF/container.xml" in names:
-            container = archive.read("META-INF/container.xml").decode("utf-8", "replace")
+            container = _read_zip_bounded(archive, "META-INF/container.xml", _EPUB_MAX_ENTRY_BYTES).decode("utf-8", "replace")
             found = re.search(r'full-path="([^"]+)"', container)
             if found:
                 opf_path = found.group(1)
@@ -156,7 +170,7 @@ def epub_to_markdown(path: Path | str) -> str:
             if not candidates:
                 raise ValueError("No .opf package document found; not a valid EPUB.")
             opf_path = candidates[0]
-        opf = archive.read(opf_path).decode("utf-8", "replace")
+        opf = _read_zip_bounded(archive, opf_path, _EPUB_MAX_ENTRY_BYTES).decode("utf-8", "replace")
         base = posixpath.dirname(opf_path)
         manifest: dict[str, str] = {}
         for tag in re.findall(r"<item\b[^>]*>", opf):
@@ -167,7 +181,10 @@ def epub_to_markdown(path: Path | str) -> str:
         spine = re.findall(r"<itemref\b[^>]*\bidref=\"([^\"]+)\"", opf)
         if not spine:
             raise ValueError("The EPUB spine is empty.")
+        if len(spine) > _EPUB_MAX_CHAPTERS:
+            raise ValueError("EPUB spine exceeds chapter limit.")
         chapters: list[str] = []
+        total_bytes = 0
         for spine_id in spine:
             href = manifest.get(spine_id)
             if not href:
@@ -178,7 +195,12 @@ def epub_to_markdown(path: Path | str) -> str:
                 if full not in names:
                     continue
             try:
-                chapters.append(xhtml_to_markdown(archive.read(full).decode("utf-8", "replace")))
+                remaining = _EPUB_MAX_TOTAL_BYTES - total_bytes
+                if remaining <= 0:
+                    raise ValueError("EPUB total decompressed size exceeds limit.")
+                raw_chapter = _read_zip_bounded(archive, full, min(_EPUB_MAX_ENTRY_BYTES, remaining))
+                total_bytes += len(raw_chapter)
+                chapters.append(xhtml_to_markdown(raw_chapter.decode("utf-8", "replace")))
             except (KeyError, zipfile.BadZipFile, OSError):
                 continue
     markdown = "\n\n".join(chapter for chapter in chapters if chapter.strip())

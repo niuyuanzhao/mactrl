@@ -348,9 +348,11 @@ def test_auth_password_loopback_serve_identity_and_persistent_cookie_secret(tmp_
             via_basic = await _fetch(base + "/api/version", headers=basic)
             assert via_basic.code == 200 and "workspace_user=" in via_basic.headers.get("Set-Cookie", "")
             # Serve entrance: missing stamp is refused, AND Tailscale-User-Login alone never bypasses password!
-            assert (await _fetch(serve + "/api/version")).code == 401
+            # Also serve entrance MUST NOT emit WWW-Authenticate: Basic (which traps browsers in a Basic dialog loop).
+            serve_unstamped = await _fetch(serve + "/api/version")
+            assert serve_unstamped.code == 401 and "WWW-Authenticate" not in serve_unstamped.headers
             stamped_anon = await _fetch(serve + "/api/version", headers={"Tailscale-User-Login": "user@example.invalid"})
-            assert stamped_anon.code == 401
+            assert stamped_anon.code == 401 and "WWW-Authenticate" not in stamped_anon.headers
             stamped_nav = await _fetch(serve + "/", headers={
                 "Tailscale-User-Login": "user@example.invalid",
                 "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Site": "none",
@@ -368,6 +370,19 @@ def test_auth_password_loopback_serve_identity_and_persistent_cookie_secret(tmp_
                 "Tailscale-User-Login": "user@example.invalid", "Cookie": serve_cookie,
             })
             assert stamped_authed.code == 200
+            # Main HTML landing page carries baseline framing/object/base-uri CSP headers.
+            shell = await _fetch(serve + "/", headers={
+                "Tailscale-User-Login": "user@example.invalid", "Cookie": serve_cookie,
+                "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Site": "same-origin",
+            })
+            assert shell.code == 200 and shell.headers.get("X-Frame-Options") == "SAMEORIGIN"
+            assert "base-uri 'none'" in shell.headers.get("Content-Security-Policy", "")
+            # Cross-site GET /logout must be refused (403) so external pages cannot force sign-out.
+            cross_logout = await _fetch(serve + "/logout", headers={
+                "Tailscale-User-Login": "user@example.invalid", "Cookie": serve_cookie,
+                "Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document",
+            })
+            assert cross_logout.code == 403
             # Even with a valid cookie, an unstamped serve entrance request is still refused.
             assert (await _fetch(serve + "/api/version", headers={"Cookie": serve_cookie})).code == 401
             # Manual logout clears the remembered cookie; without it, serve entrance requires login again.
@@ -397,8 +412,9 @@ def test_auth_password_loopback_serve_identity_and_persistent_cookie_secret(tmp_
         async def relaxed_checks() -> None:
             assert (await _fetch(urls["listening"] + "/api/version")).code == 200
             signed_out = await _fetch(urls["listening"] + "/api/version", headers={"Cookie": "workspace_signedout=1"})
-            assert signed_out.code == 401
-            assert (await _fetch(urls["serve-entrance"] + "/api/version")).code == 401
+            assert signed_out.code == 401 and "WWW-Authenticate" not in signed_out.headers
+            serve_anon = await _fetch(urls["serve-entrance"] + "/api/version")
+            assert serve_anon.code == 401 and "WWW-Authenticate" not in serve_anon.headers
             logout = await _fetch(urls["listening"] + "/logout", headers=_FETCH)
             assert logout.code == 302 and "workspace_signedout=1" in logout.headers.get_list("Set-Cookie")[-1]
 
@@ -408,6 +424,7 @@ def test_auth_password_loopback_serve_identity_and_persistent_cookie_secret(tmp_
 def test_password_records_and_cookie_secret_store(tmp_path: Path) -> None:
     record = encode_password_record("s3cret")
     assert verify_password_record(record, "s3cret") and not verify_password_record(record, "S3cret")
+    assert not verify_password_record(record, "x" * 2048)
     argon2 = pytest.importorskip("argon2")
     legacy = "argon2:" + argon2.PasswordHasher(time_cost=1, memory_cost=1024).hash("legacy-pass")
     assert verify_password_record(legacy, "legacy-pass") and not verify_password_record(legacy, "other")

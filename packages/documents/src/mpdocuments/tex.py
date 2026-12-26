@@ -27,6 +27,7 @@ from mpcore.fs import resolve_within_root, write_file_locked
 from mpcore.process import run_argv
 
 from ._artifacts import _Runner
+from .conversion import NO_NETWORK_PROFILE, SANDBOX_EXEC
 
 TEXBIN = "/Library/TeX/texbin"
 TIMEOUT_S = 180.0
@@ -157,17 +158,24 @@ def clean(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
-def _aux_files(path: str, seen: set[str]):
-    if path in seen or not os.path.isfile(path):
+def _aux_files(path: str, seen: set[str], *, root: str | None = None):
+    real = os.path.realpath(path)
+    base_root = os.path.realpath(root) if root is not None else os.path.dirname(real)
+    if real != base_root and not real.startswith(base_root + os.sep):
         return
-    seen.add(path)
-    yield path
+    if real in seen or not os.path.isfile(real):
+        return
+    seen.add(real)
+    yield real
     try:
-        text = Path(path).read_text(encoding="utf-8", errors="replace")
+        text = Path(real).read_text(encoding="utf-8", errors="replace")
     except OSError:
         return
     for match in re.finditer(r"\\@input\{([^}]+)\}", text):
-        yield from _aux_files(os.path.join(os.path.dirname(path), match.group(1)), seen)
+        raw_ref = match.group(1).strip()
+        if not raw_ref or os.path.isabs(raw_ref) or "\x00" in raw_ref:
+            continue
+        yield from _aux_files(os.path.join(os.path.dirname(real), raw_ref), seen, root=base_root)
 
 
 def parse_aux(path: str | os.PathLike[str]) -> dict[str, Any]:
@@ -270,6 +278,7 @@ class TexBuilder:
         wrap: Callable[[list[str]], list[str]] | None = None,
         latexmk: str | None = None,
         pdftotext: str | None = None,
+        sandbox: bool | None = None,
     ) -> None:
         self._root = Path(os.path.realpath(source_root))
         cache = Path(cache_root).resolve()
@@ -280,6 +289,7 @@ class TexBuilder:
         self._wrap = wrap
         self._latexmk = latexmk
         self._pdftotext = pdftotext
+        self._sandbox = os.path.exists(SANDBOX_EXEC) if sandbox is None else sandbox
 
     def _find(self, explicit: str | None, name: str, dirs: Sequence[str]) -> str | None:
         if explicit:
@@ -320,6 +330,8 @@ class TexBuilder:
             raise ValueError("TeX entry point escapes the documents root.") from exc
         if target.suffix.lower() != ".tex" or not target.is_file():
             raise ValueError("Expected an existing .tex entry point.")
+        if target.name.startswith("-"):
+            raise ValueError("TeX entry point filename must not start with '-'.")
         path = str(target)
         started_mono = time.monotonic()
         out = self._build_root / hashlib.sha1(path.encode()).hexdigest()[:16]
@@ -338,8 +350,8 @@ class TexBuilder:
             engine = engine_flag(src)
             result["engine"] = engine.lstrip("-")
             env_path = TEXBIN + os.pathsep + os.environ.get("PATH", "")
-            argv = ["/usr/bin/env", f"PATH={env_path}", "openout_any=p", latexmk, engine, "-interaction=nonstopmode",
-                    "-no-shell-escape", "-file-line-error", f"-outdir={out}"]
+            argv = ["/usr/bin/env", f"PATH={env_path}", "openin_any=p", "openout_any=p", latexmk, "-norc", engine,
+                    "-interaction=nonstopmode", "-no-shell-escape", "-file-line-error", f"-outdir={out}"]
             pretex, used = pretex_for(calls)
             if pretex:
                 argv.append(f"-usepretex={pretex}")
@@ -356,7 +368,9 @@ class TexBuilder:
                     previous = None
                 if previous != fingerprint:
                     argv.append("-g")
-                argv.append(target.name)
+                argv.extend(["--", target.name])
+                if self._sandbox:
+                    argv = [SANDBOX_EXEC, "-p", NO_NETWORK_PROFILE, *argv]
                 if self._wrap is not None:
                     argv = self._wrap(argv)
                 run = self._run(argv, cwd=target.parent, timeout=timeout)

@@ -46,6 +46,24 @@ _SCRYPT_N, _SCRYPT_R, _SCRYPT_P = 2**15, 8, 1
 _SCRYPT_MAXMEM = 64 * 1024**2
 _MIN_COOKIE_SECRET = 32
 _MAX_SERVE_LOGIN = 200
+_MAX_PASSWORD_BYTES = 1024
+_WORKSPACE_COOKIE_NAMES = frozenset({SESSION_COOKIE.lower(), SIGNOUT_COOKIE.lower()})
+
+
+def strip_workspace_cookies(cookie_header: str) -> str:
+    """Drop workspace-owned session/signout cookies from a forwarded Cookie header."""
+    if not cookie_header:
+        return ""
+    kept: list[str] = []
+    for part in cookie_header.split(";"):
+        piece = part.strip()
+        if not piece:
+            continue
+        name, sep, _ = piece.partition("=")
+        if sep and name.strip().lower() in _WORKSPACE_COOKIE_NAMES:
+            continue
+        kept.append(piece)
+    return "; ".join(kept)
 
 
 def _b64(data: bytes) -> str:
@@ -96,9 +114,12 @@ def verify_password_record(record: str, password: str) -> bool:
     """Verify a password against a scrypt or legacy argon2 record in constant time."""
     if not isinstance(password, str) or not password:
         return False
+    encoded = password.encode("utf-8", "surrogatepass")
+    if len(encoded) > _MAX_PASSWORD_BYTES:
+        return False
     if record.startswith("scrypt:"):
         n, r, p, salt, digest = _parse_scrypt(record)
-        candidate = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=n, r=r, p=p, maxmem=_SCRYPT_MAXMEM,
+        candidate = hashlib.scrypt(encoded, salt=salt, n=n, r=r, p=p, maxmem=_SCRYPT_MAXMEM,
                                    dklen=len(digest))
         return hmac.compare_digest(candidate, digest)
     if record.startswith("argon2:"):
@@ -166,6 +187,7 @@ class SessionAuth:
         self._secret = SecretValue(config.cookie_secret)
         self._loopback_bypass = not config.require_password
         self._failure_lock: asyncio.Lock | None = None
+        self._verify_lock: asyncio.Lock | None = None
 
     @property
     def has_password(self) -> bool:
@@ -174,12 +196,25 @@ class SessionAuth:
 
     def verify_password(self, password: str) -> bool:
         """Verify a password; blocking (scrypt/argon2), so call it off the event loop."""
+        if not isinstance(password, str) or not password or len(password.encode("utf-8", "surrogatepass")) > _MAX_PASSWORD_BYTES:
+            return False
         if self._record is not None:
             return verify_password_record(self._record, password)
-        if self._salt is None or self._hash is None or not isinstance(password, str):
+        if self._salt is None or self._hash is None:
             return False
         _, candidate = hash_password(password, self._salt)
         return hmac.compare_digest(candidate, self._hash)
+
+    async def verify_password_paced(self, password: str) -> bool:
+        """Serialize password checks off the shared pool and enforce a 1s failure delay inside the lock."""
+        if self._verify_lock is None:
+            self._verify_lock = asyncio.Lock()
+        async with self._verify_lock:
+            if isinstance(password, str) and password and len(password.encode("utf-8", "surrogatepass")) <= _MAX_PASSWORD_BYTES:
+                if await asyncio.to_thread(self.verify_password, password):
+                    return True
+            await asyncio.sleep(1.0)
+            return False
 
     async def delay_failure(self) -> None:
         """Serialize failed password attempts at one per second without blocking the event loop."""
@@ -256,9 +291,13 @@ class SessionAuth:
         """Synchronous identity without Basic credentials (used by WebSocket and proxy surfaces)."""
         return self.identify(handler)
 
+    def accepts_basic(self, handler) -> bool:
+        """Report whether HTTP Basic auth is accepted on this entrance (False on serve_entrance or signed_out)."""
+        return not (self.signed_out(handler) or self.serve_identity(handler) is not None)
+
     def basic_password(self, handler) -> str | None:
         """Extract the Basic password unless refused (serve entrance, sign-out marker) or absent."""
-        if self.signed_out(handler) or self.serve_identity(handler) is not None:
+        if not self.accepts_basic(handler):
             return None
         header = handler.request.headers.get("Authorization", "")
         if not header.startswith("Basic "):

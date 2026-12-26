@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt
 from tornado import web
 
 from mpcore.cache import WorkPool
+from mpcore.http_guard import _normalize_origin
 from mpcore.process import run_argv
 from mpdocuments._artifacts import _Runner
 from mpdocuments.catalog import message
@@ -628,8 +629,28 @@ class DocumentsBundle:
                 csp = RAW_SANDBOX_CSP
                 if is_entry:
                     port = settings.frame_port if settings.frame_port is not None else getattr(config, "public_port", None)
-                    host = f"{self.request.host_name}:{port}" if port is not None else self.request.host
-                    csp += f"; frame-ancestors 'self' http://{host} https://{host}"
+                    raw_host = f"{self.request.host_name}:{port}" if port is not None else self.request.host
+                    ingress = self.settings.get("workspace_ingress")
+                    trusted = {
+                        o for o in (
+                            _normalize_origin(x)
+                            for x in (*(getattr(ingress, "allowed_origins", ()) or ()), *(config.allowed_origins or ()))
+                        )
+                        if o is not None
+                    }
+                    ancestors = ["'self'"]
+                    if raw_host and not any(ch.isspace() or ch in ";," for ch in raw_host):
+                        http_o = _normalize_origin(f"http://{raw_host}")
+                        https_o = _normalize_origin(f"https://{raw_host}")
+                        is_loopback = self.request.host_name in ("127.0.0.1", "localhost", "::1", "[::1]")
+                        if (http_o and http_o in trusted) or (https_o and https_o in trusted) or (
+                            is_loopback and port is not None
+                        ):
+                            if http_o:
+                                ancestors.append(http_o)
+                            if https_o:
+                                ancestors.append(https_o)
+                    csp += "; frame-ancestors " + " ".join(ancestors)
                     if content_type.startswith("text/html"):
                         data = await self._run(_inject_helper, data, helper_path)
                 self.set_header("Content-Type", content_type)

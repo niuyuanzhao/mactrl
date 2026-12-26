@@ -394,6 +394,9 @@ class LandingHandler(BaseHandler):
     async def get(self) -> None:
         assets: StaticAssets | None = self.settings.get("workspace_static")
         self.set_header("Content-Type", "text/html; charset=UTF-8")
+        self.set_header("X-Frame-Options", "SAMEORIGIN")
+        self.set_header("Content-Security-Policy", "base-uri 'none'; object-src 'none'; frame-ancestors 'self'")
+        self.set_header("Referrer-Policy", "strict-origin-when-cross-origin")
         if assets is None:
             self.write('<!doctype html><html lang="en"><meta charset="utf-8"><title>Workspace</title>'
                        '<main>Workspace</main></html>')

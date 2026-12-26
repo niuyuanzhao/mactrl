@@ -152,7 +152,8 @@ def test_legacy_transcript_turns_route_pairs_tools_and_serves_assets(tmp_path: P
             asset = await http.fetch(base + image["url"], headers=headers)
             assert asset.body == base64.b64decode(_PNG) and asset.headers["Content-Type"] == "image/png"
             assert asset.headers["Cache-Control"] == "private, max-age=86400"
-            assert asset.headers["X-Content-Type-Options"] == "nosniff" and "Content-Security-Policy" not in asset.headers
+            assert asset.headers["X-Content-Type-Options"] == "nosniff"
+            assert asset.headers["Content-Security-Policy"] == "sandbox; default-src 'none'"
             arbitrary = config.state_dir / "transcript-assets" / "asset.svg"
             arbitrary.write_text("<svg/>", encoding="utf-8")
             plural = await http.fetch(base + "/api/transcripts/asset?rel=asset.svg", headers=headers)

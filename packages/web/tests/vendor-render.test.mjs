@@ -794,7 +794,9 @@ test('sanitizeHtmlMarkup strips unsafe HTML/URI payloads while preserving benign
     '<a href="https://example.org/ok">good-link</a>',
     '<form action="https://evil.invalid/steal"><input type="text" value="x"/><button>go</button></form>',
     '<p>only=true and javascript: The Good Parts and one=1</p>',
-    '<span class="katex" style="height:1.2em;top:-0.5em;"><span class="mord">x</span></span>',
+    '<span class="katex" style="height:1.2em;top:-0.5em;position:relative;"><span class="mord">x</span></span>',
+    '<div style="position:fixed;top:0;left:0">overlay</div>',
+    '<div style="position:sticky;top:0">sticky</div>',
     '<span style="background:url(https://evil.invalid/track.png)">stripped-style</span>',
     '<img src="/api/file?path=chart.png" alt="Chart" onerror="alert(1)"/>',
     '<img src="javascript:alert(1)" alt="Bad"/>',
@@ -810,12 +812,13 @@ test('sanitizeHtmlMarkup strips unsafe HTML/URI payloads while preserving benign
   assert.doesNotMatch(clean, /evil\.invalid/i);
   assert.doesNotMatch(clean, /href="[^"]*javascript:/i);
   assert.doesNotMatch(clean, /src="[^"]*javascript:/i);
+  assert.doesNotMatch(clean, /position\s*:\s*(?:fixed|sticky)/i);
 
   // Preserves benign prose untouched
   assert.match(clean, /only=true and javascript: The Good Parts and one=1/);
   // Preserves safe links, KaTeX styles, and safe /api/file images
   assert.match(clean, /<a href="https:\/\/example\.org\/ok" rel="noopener noreferrer">good-link<\/a>/);
-  assert.match(clean, /<span class="katex" style="height:1\.2em;top:-0\.5em">/);
+  assert.match(clean, /<span class="katex" style="height:1\.2em;top:-0\.5em;position:relative">/);
   assert.match(clean, /<img src="\/api\/file\?path=chart\.png" alt="Chart">/);
 });
 

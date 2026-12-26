@@ -244,3 +244,13 @@ def test_file_route_epub_and_svg_headers(tmp_path: Path) -> None:
             assert broken.body.decode() == "此书尚未从 iCloud 下载完成，请稍后再试\n"
 
     asyncio.run(exercise())
+
+
+def test_epub_rejects_oversized_entry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from mpdocuments import conversion
+
+    monkeypatch.setattr(conversion, "_EPUB_MAX_ENTRY_BYTES", 64)
+    book = tmp_path / "bomb.epub"
+    book.write_bytes(_epub([("big.xhtml", "<body><p>" + ("A" * 200) + "</p></body>")]))
+    with pytest.raises(ValueError, match="size limit"):
+        conversion.epub_to_markdown(book)

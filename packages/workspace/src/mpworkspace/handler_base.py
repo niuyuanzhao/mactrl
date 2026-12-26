@@ -65,6 +65,12 @@ async def identify_with_basic(
     password = basic(handler) if callable(basic) else None
     if password is None:
         return None
+    paced = getattr(auth, "verify_password_paced", None)
+    if callable(paced):
+        if await paced(password):
+            auth.set_session_cookie(handler)
+            return b"ok"
+        return None
     if await verify_async(auth.verify_password, password):
         auth.set_session_cookie(handler)
         return b"ok"
@@ -251,9 +257,12 @@ class BaseHandler(web.RequestHandler):
             body.extend(chunk)
 
     def write_error(self, status_code: int, **kwargs) -> None:
-        """Legacy error bodies: ``"<code>\n"`` as text; 401 carries the Basic challenge."""
+        """Legacy error bodies: ``"<code>\n"`` as text; 401 carries Basic challenge only when accepted."""
         if status_code == 401:
-            self.set_header("WWW-Authenticate", 'Basic realm="Workspace"')
+            auth = self.settings.get("workspace_auth")
+            accepts_basic = getattr(auth, "accepts_basic", None)
+            if not callable(accepts_basic) or accepts_basic(self):
+                self.set_header("WWW-Authenticate", 'Basic realm="Workspace"')
         if self._json_errors:
             why = {401: "auth", 403: "cross_site", 405: "method_not_allowed"}.get(status_code, "request_failed")
             self.finish({"ok": False, "why": why})

@@ -2607,6 +2607,10 @@ body.win.window-retired #window-retired {
   gap: 10px;
 }
 
+.ws-layout-studio .ls-device-section .ls-sys-grid {
+  grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr));
+}
+
 .ws-layout-studio .ls-subbox,
 .ws-layout-studio .ls-sys-group {
   display: flex;

@@ -17,6 +17,7 @@ export const NARROW_MEDIA_QUERY = '(max-width: 820px), (orientation: portrait) a
 export const LAYOUT_MODES = Object.freeze(['auto', 'single', 'multi']);
 export const KEYBAR_MODES = Object.freeze(['auto', 'show', 'hide']);
 export const POPOUT_MODES = KEYBAR_MODES;
+export const PREVIEW_MODES = Object.freeze(['auto', 'src', 'zh', 'both']);
 
 export function normalizeLayoutMode(value) {
   return typeof value === 'string' && LAYOUT_MODES.includes(value) ? value : 'auto';
@@ -28,6 +29,10 @@ export function normalizeKeybarMode(value) {
 
 export function normalizePopoutMode(value) {
   return typeof value === 'string' && POPOUT_MODES.includes(value) ? value : 'auto';
+}
+
+export function normalizePreviewMode(value) {
+  return typeof value === 'string' && PREVIEW_MODES.includes(value) ? value : 'auto';
 }
 
 export function resolveNarrowMode(layoutMode, mediaMatches) {
@@ -42,6 +47,18 @@ export function resolvePopoutVisible(popoutMode, { standalonePwa = false, phoneN
   if (mode === 'show') return true;
   if (mode === 'hide') return false;
   return !(Boolean(standalonePwa) || Boolean(phoneNarrow));
+}
+
+export function resolvePreviewTranslateMode(
+  previewMode,
+  { storedMode = 'zh', bothAllowed = false, handLayout = null } = {},
+) {
+  const pref = normalizePreviewMode(previewMode);
+  const raw = handLayout ?? (pref === 'auto' ? (storedMode || 'zh') : pref);
+  if (raw === 'src') return 'src';
+  if (raw === 'both') return bothAllowed ? 'both' : 'zh';
+  if (pref === 'auto' && handLayout === null && bothAllowed) return 'both';
+  return 'zh';
 }
 
 export const PANE_META = deepFreeze({

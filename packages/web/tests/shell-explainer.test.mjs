@@ -1518,9 +1518,19 @@ test('per-device popoutMode follows PWA and phone media, with local overrides in
   assert.equal(popupUrls.length, 1);
   selectMode('auto', false);
   selectMode('hide', true);
+  // Per-device previewMode persists in ws:preview-mode and reacts to cross-window storage events.
+  const zhPreviewBtn = modal.querySelector('[data-device-preview="zh"]');
+  const bothPreviewBtn = modal.querySelector('[data-device-preview="both"]');
+  zhPreviewBtn.click();
+  assert.equal(win.localStorage.getItem('ws:preview-mode'), 'zh');
+  assert.equal(zhPreviewBtn.getAttribute('aria-pressed'), 'true');
+  win.dispatch('storage', { key: 'ws:preview-mode', newValue: 'both' });
+  assert.equal(bothPreviewBtn.getAttribute('aria-pressed'), 'true');
   shell.dispose();
   shell = await boot();
   assertPopoutOff(true, 'persisted hide is read on the next boot');
+  studioBtn.click();
+  assert.equal(doc.getElementById('layout-studio').querySelector('[data-device-preview="zh"]').getAttribute('aria-pressed'), 'true');
 });
 
 test('P1-12 (S-28): #codebtn opens code layer independently without loading Bifrost, and closing code does not trap user in Bifrost', async () => {

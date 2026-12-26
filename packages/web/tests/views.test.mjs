@@ -752,6 +752,120 @@ test('preview translation toolbar keeps painted units, separates zoom, and prese
   assert.equal(findKey().defaultPrevented, false);
 });
 
+test('mountFilesPreviewView per-device previewMode controls wide/narrow translation layout without auto-translating fresh docs', async () => {
+  const doc = createSharedFakeDocument();
+  const storage = { map: new Map(), getItem(k) { return this.map.get(k) ?? null; }, setItem(k, v) { this.map.set(k, v); } };
+  const api = createApiClient({ fetchImpl: async (path, init) => {
+    if (path.startsWith('/api/files?')) return jsonResponse({ items: [] });
+    const body = JSON.parse(init.body);
+    if (path === '/api/preview/open') return jsonResponse({ rev: 1, last_active_id: 'p1', item: { id: 'p1' },
+      items: [{ id: 'p1', name: 'slides.pdf', rel: 'slides.pdf', rev: 1 }] });
+    return jsonResponse(body.get ? { hits: {} } : { ok: true, states: {} });
+  } });
+  const browser = createFileBrowser({ api, storage });
+  let mode = 'zh';
+  let on = false;
+  let allowBoth = false;
+  const listeners = new Set();
+  const modeCalls = [];
+  const fakeTranslate = {
+    get on() { return on; },
+    get active() { return on; },
+    get mode() { return mode; },
+    flow: doc.createElement('div'),
+    fontSize: 16,
+    canTranslate: () => true,
+    allowBoth(v) { allowBoth = Boolean(v); },
+    setDocument() { on = false; mode = 'zh'; },
+    subscribeState(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+    setMode(next) {
+      modeCalls.push(next);
+      on = true;
+      mode = next === 'both' && !allowBoth ? 'zh' : next;
+      for (const fn of listeners) fn({ on, active: on, mode });
+    },
+    toggle() {
+      if (!on) this.setMode('zh');
+      else this.setMode(mode === 'zh' ? 'src' : 'zh');
+    },
+    async applyState(st) {
+      on = Boolean(st?.on);
+      mode = st?.mode || 'zh';
+      for (const fn of listeners) fn({ on, active: on, mode });
+      return { back: true };
+    },
+    progress: () => ({ done: 0, total: 0 }),
+    pdfPosition: () => ({ page: 2, rel: 0.3 }),
+    placePage: () => true,
+    syncPdfParagraphs: () => false,
+    relayout: () => {},
+  };
+  const fakePdfDoc = { numPages: 2, getPage: async () => ({ getViewport: () => ({ width: 600, height: 800 }), getTextContent: async () => ({ items: [] }) }) };
+  const pdfLibrary = { getDocument: () => ({ promise: Promise.resolve(fakePdfDoc) }) };
+  const preview = mountFilesPreviewView({
+    document: doc,
+    filesContainer: doc.createElement('div'),
+    previewContainer: doc.createElement('div'),
+    browser,
+    openFiles: createOpenFilesController({ api }),
+    reloader: createPreviewReloadController(),
+    pdfLibrary,
+    vectorPages: false,
+    storage,
+    previewMode: 'zh',
+    loadFileSource: async () => ({
+      kind: 'pdf',
+      doc: fakePdfDoc,
+      geometry: [{ width: 600, height: 800 }, { width: 600, height: 800 }],
+      rel: 'slides.pdf',
+      name: 'slides.pdf',
+    }),
+  });
+  preview.elements.previewRoot.clientWidth = 900; // wide enough for both (>= 720)
+  preview.setTranslateController(fakeTranslate);
+  await preview.openAndReloadDocument('slides.pdf');
+  assert.equal(preview.activeDocument?.kind, 'pdf');
+
+  // Fresh untranslated PDF stays untranslated even when previewMode is 'zh' or switched to 'both'.
+  assert.equal(fakeTranslate.on, false);
+  preview.setPreviewTranslateMode('both');
+  assert.equal(fakeTranslate.on, false);
+  preview.setPreviewTranslateMode('zh');
+  assert.equal(fakeTranslate.on, false);
+
+  // Clicking translate while previewMode='zh' on a 900px PDF stays in 'zh' (does NOT auto-upgrade to 'both').
+  preview.elements.translateBtn.click();
+  assert.equal(fakeTranslate.on, true);
+  assert.equal(fakeTranslate.mode, 'zh');
+
+  // Live switching previewMode in Layout Studio updates the active translated doc immediately.
+  preview.setPreviewTranslateMode('both');
+  assert.equal(fakeTranslate.mode, 'both');
+  preview.setPreviewTranslateMode('src');
+  assert.equal(fakeTranslate.mode, 'src');
+  preview.setPreviewTranslateMode('zh');
+  assert.equal(fakeTranslate.mode, 'zh');
+
+  // Manual top-bar override to 'both' works even when previewMode='zh', and degrades to 'zh' when narrowed.
+  const bothBtn = preview.elements.translateLayout.querySelector('[data-v="both"]');
+  bothBtn.click();
+  assert.equal(fakeTranslate.mode, 'both');
+  preview.elements.previewRoot.clientWidth = 500;
+  preview.setPreviewTranslateMode('both');
+  assert.equal(fakeTranslate.mode, 'zh');
+
+  // When previewMode='src' on a fresh untranslated doc, clicking translate still opens 'zh' (never snaps back to 'src').
+  on = false;
+  mode = 'zh';
+  preview.elements.previewRoot.clientWidth = 900;
+  preview.setPreviewTranslateMode('src');
+  preview.elements.translateBtn.click();
+  assert.equal(fakeTranslate.on, true);
+  assert.equal(fakeTranslate.mode, 'zh');
+
+  preview.dispose();
+});
+
 test('mountExplainerView preserves unsaved draft across watch_sync resync, handles start/cancel/retry, and legacy attempt switch', async () => {
   const doc = createSharedFakeDocument();
   const sources = [];

@@ -998,6 +998,81 @@ test('popout: isPopoutWindow reads ?pop and popBackPos maps only side-by-side po
   assert.equal(popBackPos({ ...both, at: { sig: 'no page' } }, 'a.pdf', storage).at, null);
   storage.setItem('pop:pre', '{broken');
   assert.deepEqual(popBackPos(both, 'a.pdf', storage).tp, { on: true, mode: 'zh', mark });
+  // When an explicit per-device previewMode is set, popBackPos preserves pos for previewMode resolution.
+  storage.setItem('pop:pre', JSON.stringify({ rel: 'a.pdf', view: 'pdf', tp: { on: false, mode: 'zh' } }));
+  storage.setItem('ws:preview-mode', 'zh');
+  assert.equal(popBackPos(both, 'a.pdf', storage), both);
+  storage.setItem('ws:preview-mode', 'both');
+  assert.equal(popBackPos(both, 'a.pdf', storage), both);
+  storage.setItem('ws:preview-mode', 'src');
+  assert.equal(popBackPos(both, 'a.pdf', storage), both);
+});
+
+test('geometry restoreTranslate respects per-device previewMode without auto-translating fresh docs or dropping tp.on', async () => {
+  const placedPdf = [];
+  const placedTpPages = [];
+  const applyCalls = [];
+  let pref = 'src';
+  let bothAllowed = true;
+  const pdfView = {
+    numPages: 6,
+    container: { querySelectorAll: () => [1, 2, 3, 4, 5, 6] },
+    pageAtAnchor: () => ({ page: 5, rel: 0.4 }),
+    scrollToAnchor: (at) => { placedPdf.push(at); return true; },
+  };
+  const g = geometryFixture({ kind: 'pdf', mode: 'rendered', pdfView });
+  g.renderedPane.clientHeight = 400;
+  const flow = g.doc.createElement('div');
+  flow.clientHeight = 400;
+  let trOn = false;
+  let trMode = 'zh';
+  g.view.resolveTranslateMode = (stored) => (pref === 'auto' ? stored : (pref === 'both' && !bothAllowed ? 'zh' : pref));
+  g.view.translateController = {
+    get on() { return trOn; },
+    get active() { return trOn; },
+    get mode() { return trMode; },
+    flow,
+    hasUnits: () => trOn,
+    captureAnchor: () => ({ page: 5, rel: 0.4, prel: 0.4, sig: 'p5' }),
+    placePage: (p) => { placedTpPages.push(p); return true; },
+    placeSig: () => false,
+    async applyState(st) {
+      applyCalls.push(st);
+      trOn = Boolean(st.on);
+      trMode = st.mode || 'zh';
+      return { back: Boolean(st.mark) };
+    },
+  };
+
+  // 1. Fresh untranslated doc: even when previewMode is zh/both, never auto-translates.
+  pref = 'both';
+  assert.equal(await g.geometry.restoreTranslate({ v: 1, view: 'pdf', tp: { on: false, mode: 'zh' }, at: { page: 2, rel: 0.1 } }, () => true), null);
+  assert.equal(applyCalls.length, 0);
+  assert.equal(trOn, false);
+
+  // 2. Per-device src restoring a synced translated PDF: skips booting translation, delegates to original PDF, preserves tp.on in snapshot.
+  pref = 'src';
+  const syncedBoth = { v: 1, view: 'tp', tp: { on: true, mode: 'both', mark: { page: 4, prel: 0.2, sig: 's' } }, at: { page: 4, prel: 0.2, sig: 's' } };
+  assert.equal(await g.geometry.restoreTranslate(syncedBoth, () => true), null);
+  assert.equal(applyCalls.length, 0, 'src preference must not boot translation');
+  assert.equal(g.geometry.kind(), 'pdf');
+  assert.deepEqual(g.geometry.snapshot(), { v: 1, view: 'pdf', tp: { on: true, mode: 'both', mark: null }, at: { page: 5, rel: 0.4 } });
+  assert.equal(await g.geometry.applyCross(syncedBoth), true);
+  assert.deepEqual(placedPdf, [{ page: 4, rel: 0.2 }]);
+
+  // 3. Per-device zh restoring a position saved by a src device (tp.on: true, mark: null, view: 'pdf'):
+  //    opens translation in zh with mark=null and returns null so reading.js runs applyCross -> placePage.
+  g.geometry.resetCache();
+  assert.deepEqual(g.geometry.snapshot().tp, { on: false, mode: 'zh' });
+  pref = 'zh';
+  const fromSrcDevice = { v: 1, view: 'pdf', tp: { on: true, mode: 'both', mark: null }, at: { page: 5, rel: 0.4 } };
+  assert.equal(await g.geometry.restoreTranslate(fromSrcDevice, () => true), null);
+  assert.equal(applyCalls.length, 1);
+  assert.equal(applyCalls[0].mode, 'zh');
+  assert.equal(applyCalls[0].mark, null);
+  assert.equal(g.geometry.kind(), 'tp');
+  assert.equal(await g.geometry.applyCross(fromSrcDevice), true);
+  assert.deepEqual(placedTpPages, [{ page: 5, rel: 0.4 }]);
 });
 
 test('popout: popOut opens about:blank synchronously, hands off the snapshot once and renders NO stub in the main window', async (t) => {

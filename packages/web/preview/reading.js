@@ -458,15 +458,17 @@ export function createReadingSync({
         || (canPlace() && await currentSurface.applyCross(pos, canPlace));
     }
     const view = pos.view;
-    if (view === 'text' || view === 'md') {
+    if ((view === 'text' || view === 'md') && currentSurface.kind() !== 'tp') {
       return currentSurface.kind() === view ? currentSurface.applyLight(pos, canPlace) : currentSurface.applyCross(pos, canPlace);
     }
     if (view === 'img') return currentSurface.applyLight(pos, canPlace);
-    if (view !== 'pdf' && view !== 'orig' && !pos.at) return true;
-    // Paged and framed views render progressively; stop polling at the placement deadline.
+    if (view !== 'pdf' && view !== 'orig' && currentSurface.kind() !== 'tp' && !pos.at) return true;
+    // Paged, framed, and freshly-started translation views render progressively; stop polling at the deadline.
     return Boolean(await waitUntil({
       valid: canPlace, pollMs: APPLY_POLL_MS, fallbackMs: APPLY_POLL_LIMIT * APPLY_POLL_MS,
-      place: ({ valid }) => view === 'tp' ? currentSurface.applyCross(pos, valid) : currentSurface.applyLight(pos, valid),
+      place: ({ valid }) => currentSurface.kind() === view
+        ? currentSurface.applyLight(pos, valid)
+        : currentSurface.applyCross(pos, valid),
     }));
   }
 

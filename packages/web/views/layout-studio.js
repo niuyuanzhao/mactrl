@@ -10,6 +10,7 @@ import {
   normalizeKeybarMode,
   normalizeLayoutMode,
   normalizePopoutMode,
+  normalizePreviewMode,
   normalizeUiPrefs,
   reorderItem,
 } from '../shared/layout-prefs.js';
@@ -130,7 +131,7 @@ export function createLayoutStudio(options = {}) {
   };
   let draft = cloneUiPrefs(DEFAULT_UI_PREFS);
   let devicePrefs = {
-    layoutMode: 'auto', keybarMode: 'auto', popoutMode: 'auto',
+    layoutMode: 'auto', keybarMode: 'auto', popoutMode: 'auto', previewMode: 'auto',
     autoNarrow: false, autoPopoutVisible: true,
   };
   let statusText = '';
@@ -178,6 +179,7 @@ export function createLayoutStudio(options = {}) {
       layoutMode: normalizeLayoutMode(raw.layoutMode),
       keybarMode: normalizeKeybarMode(raw.keybarMode),
       popoutMode: normalizePopoutMode(raw.popoutMode),
+      previewMode: normalizePreviewMode(raw.previewMode),
       autoNarrow: Boolean(raw.autoNarrow),
       autoPopoutVisible: Boolean(raw.autoPopoutVisible ?? true),
     };
@@ -272,6 +274,12 @@ export function createLayoutStudio(options = {}) {
       ['show', '显示', '始终显示面板放出键'],
       ['hide', '隐藏', '始终隐藏面板放出键'],
     ], popoutAutoNote),
+    previewMode: addDeviceMode('previewMode', 'preview', '预览模式', [
+      ['auto', '自动', '跟随文档上次阅读模式，宽屏 PDF 自动双语并列'],
+      ['src', '原文', '已译或跨端恢复的文档默认停在原文'],
+      ['zh', '译文', '已开启或恢复译文时默认单栏译文，不自动升并列'],
+      ['both', '并列', '已开启或恢复译文时优先双语并列，窄屏或非 PDF 自动退回译文'],
+    ]),
   };
 
   deviceSection.appendChild(deviceGrid);

@@ -3,6 +3,7 @@ import { createPreviewPane } from '../preview/pane.js';
 import { fileDownloadUrl } from '../files/actions.js';
 import { formatRelativeTime } from '../files/sessions.js';
 import { observeSnapshot } from '../shared/events.js';
+import { normalizePreviewMode, resolvePreviewTranslateMode } from '../shared/layout-prefs.js';
 import { bindPointerDragSession } from '../shared/pointer-ui.js';
 import { createSvgIcon, sanitizeHtmlMarkup } from '../shared/render.js';
 import { reconcileKeyed } from '../shared/ui.js';
@@ -155,6 +156,7 @@ export function mountFilesPreviewView({
   onPdfPageReady = null,
   notify = null,
   onDocumentLoaded = null,
+  previewMode: initialPreviewMode = 'auto',
   document: doc = filesContainer?.ownerDocument ?? previewContainer?.ownerDocument ?? globalThis.document ?? null,
   window: win = doc?.defaultView ?? null,
   fetch: fetchImpl = win?.fetch?.bind(win) ?? globalThis.fetch,
@@ -179,6 +181,8 @@ export function mountFilesPreviewView({
   let translate = null;
   let unsubscribeTranslate = null;
   let handLayout = null;
+  let preferredTranslateMode = normalizePreviewMode(initialPreviewMode);
+  let inheritedTranslate = null;
   let bothAllowed = false;
   let splitDriver = 'pdf';
   let splitFrame = null;
@@ -485,7 +489,7 @@ export function mountFilesPreviewView({
   }
 
   function commitLoaded(artifact, { rel, item, pos, mapPos, reload }) {
-    if (currentDoc?.rel !== rel) { handLayout = null; splitDriver = 'pdf'; }
+    if (currentDoc?.rel !== rel) { handLayout = null; inheritedTranslate = null; splitDriver = 'pdf'; }
     if (pos?.tp?.mark && pos.tp.mode !== 'src') setSplitDriver('tp');
     currentDoc = artifact;
     if (!reload) currentItemId = item?.id ?? null;
@@ -501,7 +505,7 @@ export function mountFilesPreviewView({
     }
     const restoration = typeof readingSync?.loadDocument === 'function'
       ? readingSync.loadDocument(rel, { name, id: currentItemId, ver: ver || '', meta: meta || '', pos, mapPos, reload })
-      : pos?.tp && translate?.applyState(pos.tp);
+      : pos?.tp && applyFallbackTranslateState(pos.tp);
     renderProgress();
     syncStatPolling();
     onDocumentLoaded?.(artifact);
@@ -535,6 +539,8 @@ export function mountFilesPreviewView({
     readingSync?.closeDocument?.(keepPointer);
     currentDoc = null;
     currentItemId = null;
+    handLayout = null;
+    inheritedTranslate = null;
     openFiles.setCurrent?.(null);
     selectFile(null);
     translate?.setDocument(null, { autoActivate: false });
@@ -841,16 +847,103 @@ export function mountFilesPreviewView({
     if (both) queueSplitSync();
   }
 
-  function updateTranslateWidth() {
-    if (!translate) { renderTranslateControls(); return; }
+  function resolveTranslateMode(storedMode = 'zh', { ignoreHand = false } = {}) {
+    return resolvePreviewTranslateMode(preferredTranslateMode, {
+      storedMode,
+      bothAllowed,
+      handLayout: ignoreHand ? null : handLayout,
+    });
+  }
+
+  function shouldSkipTranslateRestore() {
+    return preferredTranslateMode === 'src' && handLayout === null;
+  }
+
+  function applyFallbackTranslateState(tp) {
+    if (!translate || !tp) return null;
+    if (!tp.on) return translate.applyState(tp);
+    const storedMode = tp.mode || 'zh';
+    const mode = resolveTranslateMode(storedMode);
+    if (shouldSkipTranslateRestore() && mode === 'src' && !translate.on) {
+      inheritedTranslate = { on: true, mode: storedMode };
+      return null;
+    }
+    inheritedTranslate = null;
+    return translate.applyState({ ...tp, mode, mark: mode === 'src' ? null : tp.mark });
+  }
+
+  function setInheritedTranslate(on, mode = 'zh') {
+    inheritedTranslate = on ? { on: true, mode: mode || 'zh' } : null;
+  }
+
+  function syncBothAllowed() {
     const width = previewRoot.clientWidth;
     const pdf = currentDoc?.kind === 'pdf';
     // Hidden panes have no layout box; retain the last meaningful width.
     if (width || !pdf) bothAllowed = pdf && width >= BOTH_MIN_WIDTH;
-    translate.allowBoth(bothAllowed);
-    if (translate.on && (width || !pdf)) {
-      if (!bothAllowed && translate.mode === 'both') translate.setMode('zh');
-      else if (bothAllowed && (handLayout === null || handLayout === 'both') && translate.mode === 'zh') translate.setMode('both');
+    translate?.allowBoth?.(bothAllowed);
+    return Boolean(width || !pdf);
+  }
+
+  function setPreviewTranslateMode(nextMode) {
+    const next = normalizePreviewMode(nextMode);
+    if (next === preferredTranslateMode) {
+      updateTranslateWidth();
+      return;
+    }
+    preferredTranslateMode = next;
+    handLayout = null;
+    if (!translate) { renderTranslateControls(); return; }
+    syncBothAllowed();
+    const pdf = pane.pdfView;
+    if (translate.on) {
+      const before = translate.mode;
+      const target = resolvePreviewTranslateMode(preferredTranslateMode, {
+        storedMode: before,
+        bothAllowed,
+        handLayout: null,
+      });
+      if (target !== before) {
+        const position = before === 'src' ? pdf?.pageAtAnchor(renderedPane) : translate.pdfPosition?.();
+        translate.setMode(target);
+        if (position && target === 'src') pdf?.scrollToAnchor(position, renderedPane);
+        else if (position && before === 'src') {
+          if (target === 'both') { splitDriver = 'pdf'; queueSplitSync(); }
+          else translate.placePage?.(position);
+        }
+      }
+      renderTranslateControls();
+      return;
+    }
+    if (inheritedTranslate?.on && preferredTranslateMode !== 'src' && translate.canTranslate?.()) {
+      const position = pdf?.pageAtAnchor(renderedPane);
+      const target = resolvePreviewTranslateMode(preferredTranslateMode, {
+        storedMode: inheritedTranslate.mode,
+        bothAllowed,
+        handLayout: null,
+      });
+      inheritedTranslate = null;
+      if (target !== 'src') {
+        translate.setMode(target);
+        if (position) {
+          if (target === 'both') { splitDriver = 'pdf'; queueSplitSync(); }
+          else translate.placePage?.(position);
+        }
+      }
+    }
+    renderTranslateControls();
+  }
+
+  function updateTranslateWidth() {
+    if (!translate) { renderTranslateControls(); return; }
+    const hasBox = syncBothAllowed();
+    if (translate.on && hasBox) {
+      const target = resolvePreviewTranslateMode(preferredTranslateMode, {
+        storedMode: translate.mode,
+        bothAllowed,
+        handLayout,
+      });
+      if (target !== translate.mode) translate.setMode(target);
     }
     renderTranslateControls();
   }
@@ -865,9 +958,25 @@ export function mountFilesPreviewView({
     const before = translate.mode;
     const wasOn = translate.on;
     const position = before === 'src' || !wasOn ? pdf?.pageAtAnchor(renderedPane) : translate.pdfPosition?.();
+    let nextMode = mode;
     if (mode || wasOn) handLayout = mode ?? (before === 'zh' ? 'src' : 'zh');
-    if (mode) translate.setMode(mode);
-    else translate.toggle();
+    else if (preferredTranslateMode === 'src') {
+      handLayout = 'zh';
+      nextMode = 'zh';
+    } else {
+      nextMode = resolvePreviewTranslateMode(preferredTranslateMode, {
+        storedMode: 'zh',
+        bothAllowed,
+        handLayout: null,
+      });
+    }
+    if (nextMode) {
+      inheritedTranslate = null;
+      translate.setMode(nextMode);
+    } else {
+      inheritedTranslate = null;
+      translate.toggle();
+    }
     if (position && translate.mode === 'src') pdf?.scrollToAnchor(position, renderedPane);
     else if (position && (before === 'src' || !wasOn)) {
       if (translate.mode === 'both') { splitDriver = 'pdf'; queueSplitSync(); }
@@ -1171,6 +1280,8 @@ export function mountFilesPreviewView({
   return {
     get disposed() { return disposed; },
     get previewMode() { return pane.mode; },
+    get previewTranslateMode() { return preferredTranslateMode; },
+    get bothAllowed() { return bothAllowed; },
     get activeDocument() { return currentDoc; },
     get pdfView() { return pane.pdfView; },
     get textZoom() { return pane.textZoom; },
@@ -1200,6 +1311,10 @@ export function mountFilesPreviewView({
     reloadPreview,
     checkPreviewUpdate,
     setTranslateController,
+    setPreviewTranslateMode,
+    resolveTranslateMode,
+    shouldSkipTranslateRestore,
+    setInheritedTranslate,
     setSplitDriver,
     setBothReversed,
     onDirectoryChange(fn) { directoryListeners.add(fn); return () => directoryListeners.delete(fn); },

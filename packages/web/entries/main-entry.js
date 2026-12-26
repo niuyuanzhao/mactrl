@@ -41,6 +41,7 @@ import {
   normalizeKeybarMode,
   normalizeLayoutMode,
   normalizePopoutMode,
+  normalizePreviewMode,
   normalizeUiPrefs,
   resolveMobileTabOrder,
   resolveNarrowMode,
@@ -221,6 +222,7 @@ export async function createWorkspaceShell({
   const LAYOUT_MODE_KEY = 'ws:layout-mode';
   const KEYBAR_MODE_KEY = 'ws:keybar-mode';
   const POPOUT_MODE_KEY = 'ws:popout-mode';
+  const PREVIEW_MODE_KEY = 'ws:preview-mode';
   const narrow = win?.matchMedia?.(NARROW_MEDIA_QUERY);
   const coarse = win?.matchMedia?.('(pointer: coarse)');
   const standalone = win?.matchMedia?.('(display-mode: standalone)');
@@ -228,6 +230,7 @@ export async function createWorkspaceShell({
   let layoutMode = normalizeLayoutMode(readLayoutPreference(LAYOUT_MODE_KEY));
   let keybarMode = normalizeKeybarMode(readLayoutPreference(KEYBAR_MODE_KEY));
   let popoutMode = normalizePopoutMode(readLayoutPreference(POPOUT_MODE_KEY));
+  let previewMode = normalizePreviewMode(readLayoutPreference(PREVIEW_MODE_KEY));
   let lastEffectiveNarrow = null;
   function isNarrowLayout() {
     if (isDetachedSurface) return Boolean(narrow?.matches);
@@ -676,6 +679,14 @@ export async function createWorkspaceShell({
         popoutChanged = true;
       }
     }
+    if (patch && Object.hasOwn(patch, 'previewMode')) {
+      const next = normalizePreviewMode(patch.previewMode);
+      if (next !== previewMode) {
+        previewMode = next;
+        saveLayoutPreference(PREVIEW_MODE_KEY, next);
+        filesPreviewView?.setPreviewTranslateMode?.(next);
+      }
+    }
     if (!layoutChanged && !keybarChanged) {
       if (popoutChanged) syncDeviceDisplayClasses();
       return;
@@ -835,7 +846,7 @@ export async function createWorkspaceShell({
       window: win,
       getSaved: () => ({ prefs: savedUiPrefs, rev: savedUiPrefsRev, fileLabel: savedUiPrefsFile }),
       getDevicePrefs: () => ({
-        layoutMode, keybarMode, popoutMode,
+        layoutMode, keybarMode, popoutMode, previewMode,
         autoNarrow: Boolean(narrow?.matches),
         autoPopoutVisible: isPopoutVisible('auto'),
       }),
@@ -1056,6 +1067,14 @@ export async function createWorkspaceShell({
     listen(win, 'resize', () => {
       winMenuPanel?.place(); pvMenuPanel?.place();
       syncCrumbLeft(); syncCrumbRight(); syncWinStripLayout();
+    });
+    listen(win, 'storage', (event) => {
+      if (event?.key !== PREVIEW_MODE_KEY) return;
+      const next = normalizePreviewMode(event.newValue);
+      if (next === previewMode) return;
+      previewMode = next;
+      filesPreviewView?.setPreviewTranslateMode?.(next);
+      layoutStudio?.refreshDevicePrefs?.();
     });
     const termBar = doc?.querySelector?.('.ws-term-bar');
     const onBarChange = () => { syncCrumbRight(); syncWinStripLayout(); };
@@ -2407,6 +2426,7 @@ export async function createWorkspaceShell({
         window: win,
         fetch: previewFetch,
         storage: win?.localStorage ?? null,
+        previewMode,
         onDocumentLoaded: (artifact) => {
           if (artifact && isNarrowLayout() && mobilePane === 'files') selectPane('preview');
           if (!filesPreviewView?.setTranslateController) translateView?.setDocument?.(artifact);

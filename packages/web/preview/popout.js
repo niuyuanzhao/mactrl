@@ -10,6 +10,7 @@
 // The main window treats the popout as gone on any of: gone{closed} (sent on pagehide), a closed
 // window reference (checked every second), or heartbeat silence (6 s, then a ping with 1.5 s grace).
 import { WaiterRegistry } from '../shared/events.js';
+import { normalizePreviewMode } from '../shared/layout-prefs.js';
 import { confirmUnload } from '../shared/window-lease.js';
 
 export const POPOUT_CHANNEL = 'ws-pop';
@@ -57,6 +58,9 @@ function readJson(storage, key) {
  */
 export function popBackPos(pos, rel, storage) {
   if (!pos || !pos.tp || pos.tp.mode !== 'both') return pos;
+  let pref = 'auto';
+  try { pref = normalizePreviewMode(storage?.getItem?.('ws:preview-mode')); } catch { pref = 'auto'; }
+  if (pref !== 'auto') return pos;
   const pre = readJson(storage, PRE_KEY);
   if (!pre || pre.rel !== rel || pre.tp?.on) {
     const mode = pre?.rel === rel && pre.tp?.mode === 'src' ? 'src' : 'zh';

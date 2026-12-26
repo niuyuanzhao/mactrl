@@ -72,6 +72,7 @@ export function createReadingGeometry({
   if (!doc || !view?.elements) throw new TypeError('Expected a document and a mounted preview view.');
   const { sourcePre, renderedPane, previewFrame } = view.elements;
   let looseMap = null;
+  let inheritedTp = null;
 
   function mdView() {
     const node = renderedPane?.firstElementChild ?? null;
@@ -291,6 +292,7 @@ export function createReadingGeometry({
       return { v: 1, view: current, tp: { on: true, mode: tr.mode, mark: mark ?? null }, at: mark ?? null };
     }
     if (tr?.on && tr.active && tr.mode === 'src') Object.assign(tp, { on: true, mode: 'src', mark: null });
+    else if (inheritedTp?.on) Object.assign(tp, { on: true, mode: inheritedTp.mode, mark: null });
     if (current === 'orig') return { v: 1, view: current, tp, at: frame.position };
     if (current === 'pdf') return { v: 1, view: current, tp, at: view.pdfView.pageAtAnchor(renderedPane) };
     if (current === 'text') return { v: 1, view: current, tp, at: markText() };
@@ -305,13 +307,27 @@ export function createReadingGeometry({
     if (!pos.tp || !tr || (!pos.tp.on && !tr.on)) return null;
     const stillValid = () => valid() && view.translateController === tr;
     if (!stillValid()) return false;
-    const mode = pos.tp.mode || 'zh';
-    const mark = mode === 'src' ? null : (pos.tp.mark ?? pos.at ?? null);
+    const storedMode = pos.tp.mode || 'zh';
+    const mode = pos.tp.on && typeof view.resolveTranslateMode === 'function'
+      ? view.resolveTranslateMode(storedMode)
+      : storedMode;
+    const skipBoot = typeof view.shouldSkipTranslateRestore === 'function'
+      ? view.shouldSkipTranslateRestore(storedMode)
+      : (mode === 'src' && storedMode !== 'src');
+    if (pos.tp.on && mode === 'src' && !tr.on && skipBoot) {
+      inheritedTp = { on: true, mode: storedMode };
+      view.setInheritedTranslate?.(true, storedMode);
+      return null;
+    }
+    inheritedTp = null;
+    view.setInheritedTranslate?.(false);
+    const tpMark = mode === 'src' ? null : (pos.tp.mark ?? (pos.view === 'tp' ? pos.at : null));
     if (pos.tp.on && mode !== 'src') view.setSplitDriver?.('tp');
-    const result = await tr.applyState({ ...pos.tp, mode, mark }, { stillValid });
+    const result = await tr.applyState({ ...pos.tp, mode, mark: tpMark }, { stillValid });
     if (!stillValid()) return false;
     if (result?.noContent || !pos.tp.on || mode === 'src') return null;
-    if (mark) return result?.back === true;
+    if (tpMark) return result?.back === true;
+    if (pos.at) return null;
     if (kind() !== 'tp') return false;
     if (!hasGeometry()) return visible();
     tr.flow.scrollTop = 0;
@@ -385,6 +401,6 @@ export function createReadingGeometry({
 
   return {
     kind, box, visible, hasGeometry, loaded, snapshot, restoreTranslate, applyLight, applyCross, viewStamp, isScrollTarget,
-    resetCache() { looseMap = null; },
+    resetCache() { looseMap = null; inheritedTp = null; view.setInheritedTranslate?.(false); },
   };
 }

@@ -10,6 +10,7 @@ import {
   PANE_META,
   POPOUT_MODES,
   POP_PANES,
+  PREVIEW_MODES,
   cloneUiPrefs,
   computeBothPlan,
   computeMainGridPlan,
@@ -18,11 +19,13 @@ import {
   normalizeKeybarMode,
   normalizeLayoutMode,
   normalizePopoutMode,
+  normalizePreviewMode,
   normalizeUiPrefs,
   reorderItem,
   resolveMobileTabOrder,
   resolveNarrowMode,
   resolvePopoutVisible,
+  resolvePreviewTranslateMode,
 } from '../shared/layout-prefs.js';
 import { createLayoutStudio } from '../views/layout-studio.js';
 import { createFakeDocument, createFakeWindow, findAll, tick } from './helpers/fake-dom.mjs';
@@ -304,6 +307,39 @@ test('normalizePopoutMode and resolvePopoutVisible handle invalid preferences, a
   }
 });
 
+test('normalizePreviewMode and resolvePreviewTranslateMode enforce per-device preview mode rules', () => {
+  assert.deepEqual(PREVIEW_MODES, ['auto', 'src', 'zh', 'both']);
+  assert.equal(Object.isFrozen(PREVIEW_MODES), true);
+  for (const mode of PREVIEW_MODES) assert.equal(normalizePreviewMode(mode), mode);
+  for (const invalid of [null, undefined, 42, 'BOTH', 'orig', '', 'single']) {
+    assert.equal(normalizePreviewMode(invalid), 'auto');
+  }
+  // Auto preserves stored mode and promotes wide PDF zh -> both unless hand-picked.
+  assert.equal(resolvePreviewTranslateMode('auto', { storedMode: 'src', bothAllowed: true }), 'src');
+  assert.equal(resolvePreviewTranslateMode('auto', { storedMode: 'zh', bothAllowed: false }), 'zh');
+  assert.equal(resolvePreviewTranslateMode('auto', { storedMode: 'zh', bothAllowed: true }), 'both');
+  assert.equal(resolvePreviewTranslateMode('auto', { storedMode: 'both', bothAllowed: false }), 'zh');
+  assert.equal(resolvePreviewTranslateMode('auto', { storedMode: 'zh', bothAllowed: true, handLayout: 'zh' }), 'zh');
+  assert.equal(resolvePreviewTranslateMode('auto', { storedMode: 'zh', bothAllowed: true, handLayout: 'src' }), 'src');
+  // Explicit per-device src overrides stored zh/both unless manually overridden on current doc.
+  assert.equal(resolvePreviewTranslateMode('src', { storedMode: 'both', bothAllowed: true }), 'src');
+  assert.equal(resolvePreviewTranslateMode('src', { storedMode: 'zh', bothAllowed: false }), 'src');
+  assert.equal(resolvePreviewTranslateMode('src', { storedMode: 'both', bothAllowed: true, handLayout: 'zh' }), 'zh');
+  assert.equal(resolvePreviewTranslateMode('src', { storedMode: 'zh', bothAllowed: true, handLayout: 'both' }), 'both');
+  // Explicit per-device zh keeps single-column translation even on wide PDFs.
+  assert.equal(resolvePreviewTranslateMode('zh', { storedMode: 'both', bothAllowed: true }), 'zh');
+  assert.equal(resolvePreviewTranslateMode('zh', { storedMode: 'src', bothAllowed: true }), 'zh');
+  assert.equal(resolvePreviewTranslateMode('zh', { storedMode: 'zh', bothAllowed: true }), 'zh');
+  assert.equal(resolvePreviewTranslateMode('zh', { storedMode: 'zh', bothAllowed: true, handLayout: 'both' }), 'both');
+  assert.equal(resolvePreviewTranslateMode('zh', { storedMode: 'zh', bothAllowed: true, handLayout: 'src' }), 'src');
+  // Explicit per-device both promotes when wide PDF, degrades to zh when narrow/non-PDF.
+  assert.equal(resolvePreviewTranslateMode('both', { storedMode: 'zh', bothAllowed: true }), 'both');
+  assert.equal(resolvePreviewTranslateMode('both', { storedMode: 'src', bothAllowed: true }), 'both');
+  assert.equal(resolvePreviewTranslateMode('both', { storedMode: 'both', bothAllowed: false }), 'zh');
+  assert.equal(resolvePreviewTranslateMode('both', { storedMode: 'zh', bothAllowed: true, handLayout: 'zh' }), 'zh');
+  assert.equal(resolvePreviewTranslateMode('both', { storedMode: 'zh', bothAllowed: true, handLayout: 'src' }), 'src');
+});
+
 test('createLayoutStudio end-to-end state machine, isolated drag, preview, save, error handling, and dispose', async () => {
   const doc = createFakeDocument();
   const win = createFakeWindow({ document: doc });
@@ -320,7 +356,10 @@ test('createLayoutStudio end-to-end state machine, isolated drag, preview, save,
   const notifications = [];
   const saveCalls = [];
   const deviceChanges = [];
-  let deviceState = { layoutMode: 'auto', keybarMode: 'auto', popoutMode: 'auto', autoNarrow: true, autoPopoutVisible: false };
+  let deviceState = {
+    layoutMode: 'auto', keybarMode: 'auto', popoutMode: 'auto', previewMode: 'auto',
+    autoNarrow: true, autoPopoutVisible: false,
+  };
   let nextSaveResult = { ok: true };
 
   const studio = createLayoutStudio({
@@ -374,10 +413,14 @@ test('createLayoutStudio end-to-end state machine, isolated drag, preview, save,
   const multiBtn = modal.querySelector('[data-device-layout="multi"]');
   const showKeybarBtn = modal.querySelector('[data-device-keybar="show"]');
   const [autoPopoutBtn, showPopoutBtn, hidePopoutBtn] = modal.querySelectorAll('[data-device-popout]');
+  const previewBtns = modal.querySelectorAll('[data-device-preview]');
   assert.ok(multiBtn && showKeybarBtn);
   assert.equal(modal.querySelector('[data-device-layout="auto"]').getAttribute('aria-pressed'), 'true');
   assert.equal(autoPopoutBtn.parentNode.getAttribute('aria-label'), '面板放出键');
   assert.deepEqual([autoPopoutBtn, showPopoutBtn, hidePopoutBtn].map((btn) => btn.textContent), ['自动', '显示', '隐藏']);
+  assert.equal(previewBtns[0].parentNode.getAttribute('aria-label'), '预览模式');
+  assert.deepEqual(previewBtns.map((btn) => btn.textContent), ['自动', '原文', '译文', '并列']);
+  assert.equal(previewBtns[0].getAttribute('aria-pressed'), 'true');
   assert.equal(autoPopoutBtn.getAttribute('aria-pressed'), 'true');
   const popoutNote = doc.getElementById(autoPopoutBtn.parentNode.getAttribute('aria-describedby'));
   assert.match(popoutNote.textContent, /自动（当前隐藏）/);
@@ -387,10 +430,14 @@ test('createLayoutStudio end-to-end state machine, isolated drag, preview, save,
   multiBtn.click();
   showKeybarBtn.click();
   hidePopoutBtn.click();
-  assert.deepEqual(deviceChanges, [{ layoutMode: 'multi' }, { keybarMode: 'show' }, { popoutMode: 'hide' }]);
+  previewBtns[2].click();
+  assert.deepEqual(deviceChanges, [
+    { layoutMode: 'multi' }, { keybarMode: 'show' }, { popoutMode: 'hide' }, { previewMode: 'zh' },
+  ]);
   assert.equal(multiBtn.getAttribute('aria-pressed'), 'true');
   assert.equal(showKeybarBtn.getAttribute('aria-pressed'), 'true');
   assert.equal(hidePopoutBtn.getAttribute('aria-pressed'), 'true');
+  assert.equal(previewBtns[2].getAttribute('aria-pressed'), 'true');
   assert.deepEqual(studio.getDraft(), draftBeforeDevice, 'per-device overrides must not alter synced ui_prefs draft');
   assert.equal(previewApplies.length, 0);
   // Resetting synced draft does not revert per-device choices
@@ -398,6 +445,7 @@ test('createLayoutStudio end-to-end state machine, isolated drag, preview, save,
   assert.equal(multiBtn.getAttribute('aria-pressed'), 'true');
   assert.equal(showKeybarBtn.getAttribute('aria-pressed'), 'true');
   assert.equal(hidePopoutBtn.getAttribute('aria-pressed'), 'true');
+  assert.equal(previewBtns[2].getAttribute('aria-pressed'), 'true');
 
   // Nudge 'preview' left twice from the default -> draft updates, live workspace untouched
   const mainStage = modal.querySelector('.ls-stage[data-group="main"]');

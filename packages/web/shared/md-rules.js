@@ -11,7 +11,8 @@ const LATEX_ENV_RE = /^\\begin\{(equation\*?|align\*?|alignat\*?|gather\*?|align
  * Inline-math detector shared by inline parsing and table cell splitting.
  * Returns the index of the closing `$` when text[i] opens inline math, otherwise -1.
  * Pandoc rules: no whitespace after the opening or before the closing `$`; a digit after
- * the closing `$` is accepted only when the body looks like math (no spaces, has a command).
+ * the closing `$` is accepted only when the body looks like math (no spaces, has a command). A
+ * `$` inside a code span that starts after the opening one does not close it.
  */
 export function mathClose(text, i) {
   if (text[i] !== '$' || escapedAt(text, i) || text[i - 1] === '$' || /[\s$]/.test(text[i + 1])) return -1;
@@ -19,6 +20,7 @@ export function mathClose(text, i) {
     if (text[end] !== '$' || escapedAt(text, end)) continue;
     if (text[end + 1] === '$' || /\s/.test(text[end - 1])) return -1;
     const body = text.slice(i + 1, end);
+    if (body.split('`').length % 2 === 0) return -1;
     return !/\d/.test(text[end + 1] || '') || (!/\s/.test(body) && body.includes('\\')) ? end : -1;
   }
   return -1;
@@ -168,7 +170,10 @@ const FENCE_LINE = /^ {0,3}(`{3,}(?!`)([^`\n]*)|~{3,}([^\n]*))$/;
 const FENCE_MARK = /^ {0,3}(`{3,}|~{3,})/;
 const CODE_RUN = /`+/g;
 
-/** Inspect PDF Markdown math and opaque code, returning source offsets and the first structural error. */
+/**
+ * Inspect PDF Markdown math and opaque code, returning source offsets and the first structural error.
+ * `stray` lists every single `$` that neither opens nor closes a formula, prices included.
+ */
 export function inspectMath(value) {
   const text = String(value ?? '');
   const lines = text.split('\n');
@@ -177,6 +182,7 @@ export function inspectMath(value) {
   const lineOf = (n) => lines[n];
   const spans = [];
   const code = [];
+  const stray = [];
   let error = '';
   let n = 0;
   let i = 0;
@@ -237,9 +243,68 @@ export function inspectMath(value) {
       error ||= syn;
       spans.push({ start: i, end: close + 1, tex, display: false, error: syn });
       i = close + 1;
-    } else i++;
+    } else {
+      if (text[i] === '$' && !escapedAt(text, i)) stray.push(i);
+      i++;
+    }
   }
-  return { spans, code, error };
+  return { spans, code, stray, error };
+}
+
+// The text after a candidate end still belongs to the formula: a letter, digit or `$` glued to it, an
+// operator, or TeX before the next `$` or code span.
+const FORMULA_GOES_ON = /^(?:[\w([$]|[.,]\d|\s*[{}=+\-*/<>&']|[^$\n`]*(?:[\^_]|\\[A-Za-z]))/;
+const PRICE = /^\$(\d+(?:[.,]\d+)*)(?![.,]?\d|\s*[\\^_{=])/;
+// A formula that lost a `$` pairs with its neighbour's, so its body ends in prose.
+const ENDS_IN_PROSE = /[,;:\u3000-\u303f\u3400-\u9fff\uff00-\uffef]$/;
+
+const priceAt = (text, i) => PRICE.exec(text.slice(i, i + 40))?.[1];
+const inlineTex = (parsed) => parsed.spans.filter((s) => !s.display).map((s) => s.tex);
+
+/** Source inline formulas that occur less often in the candidate, longest first. */
+function missingFormulas(source, candidate) {
+  const left = new Map();
+  for (const tex of inlineTex(source)) left.set(tex, (left.get(tex) || 0) + 1);
+  for (const tex of inlineTex(candidate)) if (left.has(tex)) left.set(tex, left.get(tex) - 1);
+  return [...left].filter(([, n]) => n > 0).map(([tex]) => tex).sort((a, b) => b.length - a.length);
+}
+
+/**
+ * Put back the closing `$` a translator dropped. Only a formula of the source that the candidate
+ * lacks is closed, where it stands verbatim behind a `$` that is loose or that borrowed the opening
+ * `$` of the next formula. A number the source also gives as a price is left alone.
+ */
+export function closeInlineMath(source, candidate) {
+  const original = String(source ?? '');
+  const from = inspectMath(original);
+  const formulas = [...new Set(inlineTex(from))];
+  const prices = new Set(from.stray.map((i) => priceAt(original, i)));
+  let text = String(candidate ?? '');
+  for (;;) {
+    const parsed = inspectMath(text);
+    const borrowers = parsed.spans.filter((s) => !s.display && formulas.some((tex) => text.startsWith(tex, s.end)));
+    const opens = [...borrowers.map((s) => s.start), ...parsed.stray].sort((a, b) => a - b);
+    const missing = opens.length ? missingFormulas(from, parsed).filter((tex) => !prices.has(tex)) : [];
+    let end = -1;
+    for (const at of opens) {
+      const tex = missing.find((t) => text.startsWith(t, at + 1));
+      if (!tex || FORMULA_GOES_ON.test(text.slice(at + 1 + tex.length))) continue;
+      end = at + 1 + tex.length;
+      break;
+    }
+    if (end < 0) return text;
+    text = `${text.slice(0, end)}$${text.slice(end)}`;
+  }
+}
+
+/** Whether an inline formula of the candidate lost its opening or closing `$`. */
+function unclosedInline(source, expected, candidate, actual) {
+  const missing = missingFormulas(expected, actual);
+  const numeric = missing.some((tex) => /^\d/.test(tex));
+  const loose = (text, { stray }) => stray.filter((i) => numeric || !priceAt(text, i)).length;
+  if (loose(candidate, actual) > loose(source, expected)) return true;
+  const known = new Set(inlineTex(expected));
+  return missing.length > 0 && inlineTex(actual).some((tex) => !known.has(tex) && ENDS_IN_PROSE.test(tex));
 }
 
 /** Canonicalize external display numbers without changing code, prose, or inline math. */
@@ -276,12 +341,14 @@ export function stageOneMathError(value, { validateTex = null } = {}) {
 
 /**
  * Validate translated math against its English source: structural delimiters/syntax must hold,
- * display-math count must match, and inline math must not introduce broken TeX or invented commands.
+ * display-math count must match, no inline formula may lose a delimiter, and inline math must not
+ * introduce broken TeX or invented commands.
  */
 export function mathStructureError(source, candidate, { validateTex = null } = {}) {
   const expected = inspectMath(source);
   const actual = inspectMath(candidate);
   if (actual.error) return actual.error;
+  if (unclosedInline(String(source ?? ''), expected, String(candidate ?? ''), actual)) return 'unclosed_inline_math';
   const srcDisp = expected.spans.filter((s) => s.display);
   const dstDisp = actual.spans.filter((s) => s.display);
   if (!expected.error && srcDisp.length !== dstDisp.length) return 'display_math_count';

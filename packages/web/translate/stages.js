@@ -5,7 +5,9 @@
 // (stage 1 sees one page only), restores stage-2 output, masks the reference section, checks
 // per-block prose echoes and splits the cross-page sentence back onto both pages. Pure functions
 // over strings and page records; `pages` is the ordered list of page units of the current document.
-import { inspectMath, mathStructureError, normalizeMath, stageOneMathError } from '../shared/md-rules.js';
+import {
+  closeInlineMath, inspectMath, mathStructureError, normalizeMath, stageOneMathError,
+} from '../shared/md-rules.js';
 import { checkableProse } from './prose.js';
 
 /** Characters of neighbour-page context sent with stage 2 (each side). */
@@ -147,20 +149,40 @@ export function unmaskDisplayMath(reply, mask) {
   return { ok: true, error: '', text: out };
 }
 
+/** Lookup from Stage-2 slot id to its source text (undefined when Stage 1 has no such slot). */
+function slotSources(stage1, { cut = null, refplan = null, ovt = '' } = {}) {
+  const enBlocks = applyCut(parseEnBlocks(stage1), cut);
+  const { send } = foldCont(enBlocks, new Set(Array.isArray(refplan) ? refplan : []));
+  return (id) => (send[id - 1] !== undefined && id === send.length && ovt ? `${send[id - 1]} ${ovt}` : send[id - 1]);
+}
+
+/** Put dropped closing `$` back into cached Stage-2 output slot by slot; intact text is returned as is. */
+export function repairStageTwo(stage1, zh, layout) {
+  const zhMap = parseZhBlocks(zh);
+  const source = slotSources(stage1, layout);
+  let changed = false;
+  for (const [id, z] of zhMap) {
+    const src = source(id);
+    const fixed = src === undefined ? z : closeInlineMath(src, z);
+    if (fixed === z) continue;
+    zhMap.set(id, fixed);
+    changed = true;
+  }
+  return changed ? zhStream(zhMap) : zh;
+}
+
 /** Validate cached Stage-2 output against its Stage-1 blocks; returns '' when structurally sound. */
-export function stageTwoCacheError(stage1, zh, { cut = null, refplan = null, ovt = '' } = {}) {
+export function stageTwoCacheError(stage1, zh, layout) {
   const text = String(zh ?? '');
   if (MATH_PLACEHOLDER_RE.test(text)) { MATH_PLACEHOLDER_RE.lastIndex = 0; return 'math_placeholder'; }
   MATH_PLACEHOLDER_RE.lastIndex = 0;
   const zhMap = parseZhBlocks(text);
   if (!zhMap.size) return inspectMath(text).error;
-  const enBlocks = applyCut(parseEnBlocks(stage1), cut);
-  const { send } = foldCont(enBlocks, new Set(Array.isArray(refplan) ? refplan : []));
+  const source = slotSources(stage1, layout);
   for (const [id, z] of zhMap) {
-    const src = send[id - 1];
+    const src = source(id);
     if (src === undefined) continue;
-    const srcFull = id === send.length && ovt ? `${src} ${ovt}` : src;
-    const err = mathStructureError(contClean(srcFull), contClean(z));
+    const err = mathStructureError(contClean(src), contClean(z));
     if (err) return err;
   }
   return '';

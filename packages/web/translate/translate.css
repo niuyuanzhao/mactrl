@@ -125,6 +125,8 @@
 #tpfindbar :is(input, button):focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
 ::highlight(tpfind) { background: #b8860b; color: #fff; }
 ::highlight(tpfind-cur) { background: var(--tp-find-current); color: #000; }
+/* Counterpart of a double-clicked sentence; translucent, so it also reads over a white PDF page. */
+::highlight(tpflash) { background-color: rgba(255, 176, 32, .42); }
 .tp-find-current { outline: 2px solid var(--tp-find-current); }
 
 .tp-zh { font-size: 1em; line-height: 1.75; font-family: "PingFang SC", -apple-system, sans-serif; }

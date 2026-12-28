@@ -4,7 +4,8 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { createApiClient } from '../shared/api.js';
 import { createMarkdownDom } from '../shared/md-dom.js';
-import { cacheKey, createTranslationCacheClient, hashText, packEnv } from '../translate/cache.js';
+import { closeInlineMath, mathStructureError, splitTableRow } from '../shared/md-rules.js';
+import { cacheKey, createTranslationCacheClient, hashText, packEnv, unpackEnv } from '../translate/cache.js';
 import { applyMarkToFlow, readFlowMark, syncPdfParagraphs } from '../translate/anchor.js';
 import { createTranslationStream } from '../translate/stream-view.js';
 import { checkableProse } from '../translate/prose.js';
@@ -1255,6 +1256,96 @@ test('stage-2 math gate: holds pure display equations verbatim, retries only cor
   const mask3 = maskDisplayMath('Lead\n\n$$a=b$$\n\nTail', 3);
   assert.equal(unmaskDisplayMath('前文\n\n[[MATH-3-1]]\n\n[[MATH-1-1]]\n\n后文', mask3).error, 'unknown_math_placeholder');
   assert.equal(unmaskDisplayMath('前文 [[MATH-9-1]] 后文', maskDisplayMath('No display math', 1)).error, 'unknown_math_placeholder');
+});
+
+test('a dropped closing $ is put back from the source, and nothing else is touched', () => {
+  const src = 'One reading is $v = (v_1, \\dots, v_k)^\\top \\in \\mathbb{R}^k$, a value per sensor, for $v$ and $k$ on a $4 \\times 4$ grid.';
+  const full = '一次读数是 $v = (v_1, \\dots, v_k)^\\top \\in \\mathbb{R}^k$，每个传感器一个值，$v$ 与 $k$ 位于 $4 \\times 4$ 网格。';
+  for (const formula of ['\\mathbb{R}^k$', '$v$', '$k$', '4 \\times 4$']) {
+    const at = full.indexOf(formula) + formula.length - 1;
+    const broken = full.slice(0, at) + full.slice(at + 1);
+    assert.equal(closeInlineMath(src, broken), full, formula);
+  }
+  // Without a space the open formula pairs with the next one's `$`; both come back.
+  const tight = '读数 $v = (v_1, \\dots, v_k)^\\top \\in \\mathbb{R}^k，其中$v$，$k$ 固定';
+  assert.equal(closeInlineMath(src, tight), tight.replace('^k，', '^k$，'));
+  const row = '| 宽度 | $4 \\times 4 | $k$ |';
+  assert.equal(closeInlineMath(src, row), '| 宽度 | $4 \\times 4$ | $k$ |');
+
+  // Prices, escaped dollars, code, rewritten formulas and longer formulas stay as they are.
+  const price = 'It costs $5 per run, or \\$5, set in `$HOME`, and $n$ is fixed.';
+  for (const [source, text] of [
+    [price, '每次 $5，或 \\$5，写在 `$HOME`，$n$ 固定。'],
+    ['It costs $5 per run. Let $5$ and $n$ be prime.', '每次 $5，另有 $n$。'],
+    [src, '一次读数是 $v = (v_1, \\ldots, v_k)^\\top，每个传感器一个值。'],
+    [src, '其中 $v_1，以及 $k$。'],
+    [src, '其中 $v \\in \\mathbb{R}，以及 $k$。'],
+    [src, full],
+  ]) assert.equal(closeInlineMath(source, text), text);
+
+  assert.equal(mathStructureError(src, '其中 $v_1，以及 $k$。'), 'unclosed_inline_math');
+  assert.equal(mathStructureError(src, '其中 v$，以及 $k$。'), 'unclosed_inline_math');
+  assert.equal(mathStructureError(price, '每次 $5，或 \\$5，写在 `$HOME`，$n$ 固定。'), '');
+  assert.equal(mathStructureError('It costs 5 dollars.', '价格为 $5。'), '');
+
+  // Two lost closings pair up with each other and leave no loose `$`.
+  assert.equal(closeInlineMath('Use $x$ and $y$.', '取 $x，$y。'), '取 $x$，$y$。');
+  assert.equal(mathStructureError('Use $x$ and $y$.', '取 $x，$z。'), 'unclosed_inline_math');
+  assert.equal(mathStructureError('Use $x$ and $y$.', '取 $x，y$。'), '', 'a merged formula lost no delimiter');
+  assert.equal(mathStructureError('Let $3t$ be even.', '取 $2x。'), 'unclosed_inline_math');
+  // A formula that is already there is not closed a second time, and `$50` is not the price `$5`.
+  const sold = '取 $5$ 为底数；售价 $5。';
+  assert.equal(closeInlineMath('Set $5$ as the base; it sells for 5 dollars.', sold), sold);
+  assert.equal(closeInlineMath('It costs $50. Set $5$ as the base.', '价格 $50。取 $5 为底数。'), '价格 $50。取 $5$ 为底数。');
+  // Code keeps its own dollars, before and after a formula.
+  const code = '价格 $5，用 `$ignored $HOME`，令 $HOME$ 为常量。';
+  assert.equal(closeInlineMath('It costs 5 dollars; see `$ignored $HOME` and use $HOME$.', code), code);
+  assert.equal(closeInlineMath('Set $x$ in `a_b`.', '取 $x，见 `a_b`。'), '取 $x$，见 `a_b`。');
+  // Compact table rows keep their cell count.
+  const cells = closeInlineMath('| width | $4 \\times 4$ | $n$ |', '|宽度|$4 \\times 4|$n$|');
+  assert.deepEqual(splitTableRow(cells), ['宽度', '$4 \\times 4$', '$n$']);
+
+  // A cached page is matched block by block, so a price is not taken for another block's formula.
+  const zh = '@@1\n第一项价格为 $5。\n@@2\n设 $5$ 为底数。';
+  assert.equal(unpackEnv(packEnv({ en: '@@B\nThe first price is 5 dollars.\n@@B\nSet $5$ as the base.', zh })).stage2, zh);
+});
+
+test('a dropped closing $ is repaired without a request, live and from the cache; an unknown one is retried once', async () => {
+  const en = `@@B\n${english('Alpha')} with $\\phi \\in \\mathbb{C}^n$, fixed.\n@@B\n${english('Beta')} with $x_1$, fixed.`;
+  const good = `@@1\n${ZH} $\\phi \\in \\mathbb{C}^n$，固定。\n@@2\n${ZH} $x_1$，固定。`;
+  const open = good.replace('^n$，', '^n，');
+  const page = (first) => {
+    let tries = 0;
+    return fakeServer({ translate: (body) => {
+      if (body.stage === 1) return jsonResponse({ results: [{ ok: true, text: en }] });
+      tries++;
+      return jsonResponse({ results: [{ ok: true, text: tries === 1 ? first : `@@1\n${ZH} $\\phi \\in \\mathbb{C}^n$，固定。` }] });
+    } });
+  };
+  const run = async (server, u) => {
+    const h = queueHarness(server, { pages: [u] });
+    h.queue.add([u]);
+    await settle(30);
+    return h.done[0].res;
+  };
+
+  const live = page(open);
+  const u1 = pageUnit(1);
+  assert.equal((await run(live, u1)).zh, good);
+  assert.deepEqual(live.translateBodies().map((b) => b.stage), [1, 2]);
+  assert.equal(JSON.parse(live.store.get(unitCacheKey(u1))).zh, good, 'the repaired text is what gets stored');
+
+  const cached = fakeServer({ translate: () => assert.fail('a repairable page needs no request') });
+  const u2 = pageUnit(2);
+  cached.store.set(unitCacheKey(u2), packEnv({ en, zh: open }));
+  assert.equal((await run(cached, u2)).zh, good);
+  assert.equal(unpackEnv(packEnv({ en, zh: open })).stage2, good);
+
+  const rewritten = page(open.replace('\\phi', '\\varphi'));
+  const res = await run(rewritten, pageUnit(3));
+  const s2 = rewritten.translateBodies().filter((b) => b.stage === 2);
+  assert.deepEqual(s2.map((b) => b.blocks.length), [2, 1], 'only the broken block is sent again');
+  assert.equal(res.zh, good);
 });
 
 test('cache admission: bad cached EN triggers CAS delete and full rerun; bad cached ZH triggers CAS downgrade keeping EN', async () => {

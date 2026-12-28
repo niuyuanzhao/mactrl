@@ -60,6 +60,7 @@ function matchesSimpleSelector(node, selector) {
 }
 
 function matchesSelector(node, selector) {
+  if (String(selector).includes(',')) return String(selector).split(',').some((one) => matchesSelector(node, one));
   const parts = String(selector).trim().split(/\s+/);
   if (!matchesSimpleSelector(node, parts[parts.length - 1])) return false;
   let cursor = node.parentNode;

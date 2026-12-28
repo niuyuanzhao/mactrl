@@ -16,6 +16,7 @@ import { applyExactBoxes } from '../translate/figbox.js';
 import { createFigureController } from '../translate/figures.js';
 import { createFigureMirrors } from '../translate/figure-mirrors.js';
 import { createTranslationFind } from '../translate/find.js';
+import { createSentenceLink } from '../translate/sentence-link.js';
 import { createTexUnitSource } from '../translate/tex-units.js';
 import { createTexBuildController } from '../translate/tex-build.js';
 import { createDocUnitSource } from '../translate/doc-units.js';
@@ -177,6 +178,7 @@ export function mountTranslateView({
   find = createTranslationFind({ document: doc, window: win, host: stream.root, flow: stream.flow,
     getUnits: () => units, onNavigate: onScroll, setTimer, clearTimer,
     isVisible: translationVisible });
+  const sentences = createSentenceLink({ document: doc, window: win, flow: stream.flow, getUnits: () => units, setTimer, clearTimer });
   const findButton = doc.createElement('button');
   findButton.setAttribute('type', 'button');
   findButton.setAttribute('id', 'pvfind');
@@ -474,6 +476,7 @@ export function mountTranslateView({
     queue = null;
     throttle.cancel();
     find.close();
+    sentences.clear();
     mirrors.reset();
     figures.reset();
     textByPage = new Map();
@@ -523,6 +526,7 @@ export function mountTranslateView({
   function deactivate() {
     active = false;
     find.close();
+    sentences.clear();
     mirrors.refresh();
     stepDemand('deactivate');
   }
@@ -593,6 +597,7 @@ export function mountTranslateView({
     const mode = normalizeMode(next);
     if (!on || mode === fullShow) return;
     const mark = captureAnchor();
+    sentences.clear();
     fullShow = mode;
     anchorRequest++;
     stream.setShow(mode);
@@ -748,6 +753,11 @@ export function mountTranslateView({
     },
     syncPdfParagraphs(original, pdfView, from) {
       return syncPdfParagraphs({ units, flow: stream.flow, original, pdfView, textByPage, from });
+    },
+    /** Flash the other language's sentence for a double click; the English side is the PDF in 'both'. */
+    flashSentence(event, original, pdfView) {
+      if (!on || fullShow === 'src') return false;
+      return sentences.flash(event, fullShow === 'both' ? { original, pdfView } : {});
     },
     pdfPosition: () => flowPos(units, stream.flow),
     placePage(p) {

@@ -3,7 +3,7 @@
 // Keys hash the content (paragraph text, or page number + neighbour hashes + page text layer), so
 // an edited file invalidates exactly the changed units and reopening hits 100% with no requests.
 import { classifyApiResult, KeyedWriteQueue } from '../shared/api.js';
-import { canonS1, stageOneError, stageTwoCacheError } from './stages.js';
+import { canonS1, repairStageTwo, stageOneError, stageTwoCacheError } from './stages.js';
 
 /** Cache schema version; part of every key. 6: stage 1 transcribes one page with no neighbour context. */
 export const CACHE_VERSION = 6;
@@ -59,8 +59,8 @@ function parseEnvelope(raw) {
 
 /**
  * Decode a page envelope. Stage 1 is reusable when v matches and `en` carries the `@@B` protocol;
- * stage 2 is kept when s2v is current. Returns {valid, stage1, stage2, version, s2v, ov, ovt,
- * refplan, cut, reason}.
+ * stage 2 is kept when s2v is current, with a dropped closing `$` put back from the source.
+ * Returns {valid, stage1, stage2, version, s2v, ov, ovt, refplan, cut, reason}.
  */
 export function unpackEnv(raw, { expectedS1Version = CACHE_VERSION, expectedS2Version = STAGE2_VERSION } = {}) {
   const out = { valid: false, stage1: '', stage2: '', version: null, s2v: null, ov: 0, ovt: '', refplan: null,
@@ -84,9 +84,10 @@ export function unpackEnv(raw, { expectedS1Version = CACHE_VERSION, expectedS2Ve
   if (env.zh === '' || env.zh === undefined) return { ...out, reason: 'stage1-only' };
   if (!(out.s2v === expectedS2Version && out.s2v > 0)) return { ...out, reason: 'stage2-version' };
   if (!hasText(env.zh)) return { ...out, reason: 'invalid-stage2' };
-  const s2Err = stageTwoCacheError(stage1, env.zh, { cut: out.cut, refplan: out.refplan, ovt: out.ovt });
+  const zh = repairStageTwo(stage1, env.zh, out);
+  const s2Err = stageTwoCacheError(stage1, zh, out);
   if (s2Err) return { ...out, reason: s2Err };
-  return { ...out, stage2: env.zh, reason: null };
+  return { ...out, stage2: zh, reason: null };
 }
 
 function invalidCacheRequest(error) {

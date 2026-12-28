@@ -12,6 +12,8 @@ const PREVIEW_STAT_INTERVAL_MS = 4000;
 const DIRECTORY_INTERVAL_MS = 5000;
 const BOTH_MIN_WIDTH = 720;
 const SPLIT_KEY = 'tp:split';
+const DOUBLE_TAP_MS = 320;
+const DOUBLE_TAP_PX = 24;
 
 const copy = Object.freeze({
   breadcrumb: '目录路径',
@@ -186,6 +188,7 @@ export function mountFilesPreviewView({
   let bothAllowed = false;
   let splitDriver = 'pdf';
   let splitFrame = null;
+  let splitHeld = false;
   let splitValue = 50;
   let renderedDirectory = null;
   let renderedItems = null;
@@ -908,7 +911,7 @@ export function mountFilesPreviewView({
         translate.setMode(target);
         if (position && target === 'src') pdf?.scrollToAnchor(position, renderedPane);
         else if (position && before === 'src') {
-          if (target === 'both') { splitDriver = 'pdf'; queueSplitSync(); }
+          if (target === 'both') followPdf();
           else translate.placePage?.(position);
         }
       }
@@ -926,7 +929,7 @@ export function mountFilesPreviewView({
       if (target !== 'src') {
         translate.setMode(target);
         if (position) {
-          if (target === 'both') { splitDriver = 'pdf'; queueSplitSync(); }
+          if (target === 'both') followPdf();
           else translate.placePage?.(position);
         }
       }
@@ -979,13 +982,19 @@ export function mountFilesPreviewView({
     }
     if (position && translate.mode === 'src') pdf?.scrollToAnchor(position, renderedPane);
     else if (position && (before === 'src' || !wasOn)) {
-      if (translate.mode === 'both') { splitDriver = 'pdf'; queueSplitSync(); }
+      if (translate.mode === 'both') followPdf();
       else translate.placePage?.(position);
     }
   }
 
+  function followPdf() {
+    splitDriver = 'pdf';
+    splitHeld = false;
+    queueSplitSync();
+  }
+
   function queueSplitSync() {
-    if (disposed || !pane?.pdfView || translate?.mode !== 'both' || translateSplit.hidden || splitDrag?.isActive?.() || splitFrame !== null) return;
+    if (disposed || !pane?.pdfView || translate?.mode !== 'both' || translateSplit.hidden || splitDrag?.isActive?.() || splitFrame !== null || splitHeld) return;
     const redraw = () => { splitFrame = null; syncSplit(); };
     splitFrame = win?.requestAnimationFrame ? win.requestAnimationFrame(redraw) : setTimeout(redraw, 0);
   }
@@ -1010,6 +1019,7 @@ export function mountFilesPreviewView({
   function finishSplitLayout() {
     pane.pdfView?.relayout(true);
     translate?.relayout();
+    splitHeld = false;
     queueSplitSync();
   }
 
@@ -1116,7 +1126,35 @@ export function mountFilesPreviewView({
     for (const type of ['wheel', 'touchstart', 'pointerdown', 'keydown', 'focusin']) {
       on(box, type, choose, { passive: true }, flowDisposers);
     }
-    on(box, 'scroll', () => { if (splitDriver === driver) queueSplitSync(); }, { passive: true }, flowDisposers);
+    on(box, 'scroll', () => {
+      if (splitDriver !== driver) return;
+      splitHeld = false;
+      queueSplitSync();
+    }, { passive: true }, flowDisposers);
+  }
+
+  // A double click, or two quick taps on a touch screen, which sends no dblclick on every platform.
+  function bindSentenceLink(box) {
+    let tap = null;
+    let tapped = -Infinity;
+    const flash = (event) => {
+      if (!translate.flashSentence?.(event, renderedPane, pane.pdfView)) return false;
+      // The other side may have moved to show its sentence; it stays there until the next scroll.
+      splitHeld = true;
+      return true;
+    };
+    on(box, 'dblclick', (event) => {
+      if (event.timeStamp - tapped > DOUBLE_TAP_MS * 2) flash(event);
+    }, undefined, flowDisposers);
+    on(box, 'pointercancel', () => { tap = null; }, { passive: true }, flowDisposers);
+    on(box, 'pointerup', (event) => {
+      if (event.pointerType !== 'touch' || !event.isPrimary) return;
+      const next = { at: event.timeStamp, x: event.clientX, y: event.clientY, doc: currentDoc, mode: translate.mode };
+      const second = tap && next.at - tap.at < DOUBLE_TAP_MS && Math.hypot(next.x - tap.x, next.y - tap.y) < DOUBLE_TAP_PX
+        && next.doc === tap.doc && next.mode === tap.mode;
+      tap = second ? null : next;
+      if (second && flash(event)) tapped = next.at;
+    }, { passive: true }, flowDisposers);
   }
 
   /** Attach the host's translation controller and synchronize toolbar and PDF layout. */
@@ -1131,6 +1169,7 @@ export function mountFilesPreviewView({
       translate.setDocument(currentDoc, { autoActivate: false });
       bindSplitDriver(renderedPane, 'pdf');
       bindSplitDriver(translate.flow, 'tp');
+      for (const box of [renderedPane, translate.flow]) bindSentenceLink(box);
       if (bridgeObserver) {
         unitResize = new win.ResizeObserver(queueSplitSync);
         const observeUnits = () => {

@@ -1067,6 +1067,37 @@ test('pdf canvas fallback renders pages when vectorPages is false and preview.cs
   assert.match(previewCss, /#pvbody\s*>\s*#tpsplit::before/, 'preview.css must widen #tpsplit hitbox via ::before');
 });
 
+test('a double click, or two quick taps at one spot, asks the translation to flash the matching sentence once', async () => {
+  const fake = makeFakePdf({ numPages: 1 });
+  const { doc, view } = makeViewHarness({
+    loadFileSource: async () => ({ kind: 'pdf', doc: fake.pdfDoc, geometry: fake.geometry, ver: 'v1', meta: 'm1' }),
+  });
+  const calls = [];
+  const flow = doc.createElement('div');
+  await view.openAndReloadDocument('docs/a.pdf');
+  view.setTranslateController({
+    on: true, active: true, mode: 'both', fontSize: 14, flow,
+    canTranslate: () => true, allowBoth: () => {}, setMode: () => {}, setDocument: () => {}, relayout: () => {},
+    progress: () => ({ done: 0, total: 0 }), subscribeState: () => () => {},
+    flashSentence: (event, original, pdfView) => { calls.push([event.type, original === view.elements.renderedPane, Boolean(pdfView)]); return true; },
+  });
+  flow.dispatch('dblclick', { timeStamp: 1000 });
+  view.elements.renderedPane.dispatch('dblclick', { timeStamp: 1000 });
+  for (const timeStamp of [1200, 1400]) flow.dispatch('dblclick', { timeStamp });
+  assert.deepEqual(calls.splice(0), Array(4).fill(['dblclick', true, true]), 'every real double click counts');
+
+  const tap = (timeStamp, clientX = 50, pointerType = 'touch') => flow.dispatch('pointerup', { pointerType, isPrimary: true, timeStamp, clientX, clientY: 50 });
+  tap(5000); tap(5600); tap(5700, 120); tap(6500, 50, 'mouse'); tap(6600, 50, 'mouse');
+  tap(7000); flow.dispatch('pointercancel'); tap(7100);
+  assert.equal(calls.length, 0, 'slow or distant taps, mouse clicks and a scroll in between are not a double tap');
+  tap(8000); tap(8150, 55);
+  flow.dispatch('dblclick', { timeStamp: 8160 });
+  assert.deepEqual(calls.map(([type]) => type), ['pointerup'], 'the dblclick some browsers add is not a second flash');
+  view.dispose();
+  flow.dispatch('dblclick', { timeStamp: 20000 });
+  assert.equal(calls.length, 1);
+});
+
 test('#tpsplit uses relative delta on wide hitboxes, ignores second pointer, and rolls back without persisting on pointercancel/lostpointercapture', async () => {
   const fake = makeFakePdf({ numPages: 2 });
   const storage = createFakeWindow().localStorage;

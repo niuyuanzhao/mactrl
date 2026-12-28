@@ -111,6 +111,26 @@ test('known panel action uses action.tab without writing, and closes the popup',
   assert.deepEqual(h.calls.map(([path, init]) => [path, init.method]), [['/api/alerts', 'GET'], ['/api/alerts', 'GET']]);
 });
 
+test('daemon alert with null action renders without a panel button and remains acknowledgeable', async (t) => {
+  const daemon = alert('daemon:overleaf-mcp:status', {
+    source: 'Overleaf MCP', severity: 'critical', title: 'Overleaf 会话已过期', action: null,
+  });
+  let acked = false;
+  const h = setup(t, { reply: (path) => {
+    if (path === '/api/alerts/ack') { acked = true; return jsonResponse({ ok: true }); }
+    return jsonResponse(sample([{ ...daemon, acked_at: acked ? now / 1000 : null }]));
+  } });
+  await tick();
+  h.trigger.click();
+  assert.equal(h.menu.querySelector('[data-alert-control="panel"]'), null);
+  const ack = h.menu.querySelector('[data-alert-control="ack"]');
+  assert.ok(ack);
+  ack.click();
+  await tick();
+  assert.equal(acked, true);
+  assert.equal(h.menu.querySelector('[data-alert-control="ack"]'), null);
+});
+
 test('opening the panel reads immediately to show a just-raised alert and shares an in-flight poll', async (t) => {
   let active = [];
   let pending = null;

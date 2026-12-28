@@ -687,6 +687,15 @@ body.pop:has([data-role="reading-hold"]) .ws-preview-bar {
 :is(.pv-mdview, .tp-flow) .tp-math-err { color: #e89ab0; font-family: ui-monospace, Menlo, monospace; font-size: .9em; }
 :is(.pv-mdview, .tp-flow) .katex { font-size: 1.02em; }
 :is(.pv-mdview, .tp-flow) .katex-display { margin: 0; }
+:is(.pv-mdview, .tp-flow) .katex-display:not(.leqno) > .katex > .katex-html:has(> .katex-tag) {
+  display: inline-flex; align-items: baseline; min-width: 100%; box-sizing: border-box;
+}
+:is(.pv-mdview, .tp-flow) .katex-display:not(.leqno) > .katex > .katex-html:has(> .katex-tag)::before {
+  content: ''; flex: 1 1 2.5em;
+}
+:is(.pv-mdview, .tp-flow) .katex-display:not(.leqno) > .katex > .katex-html > .katex-tag {
+  position: static; flex: 1 0 auto; text-align: right; padding-left: 1em;
+}
 :is(.pv-mdview, .tp-flow) .tp-algo {
   border-block: 1px solid var(--border); padding: 4px 0; margin: 0 0 10px; line-height: 1.6;
 }

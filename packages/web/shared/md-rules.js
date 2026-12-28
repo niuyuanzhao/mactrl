@@ -32,10 +32,16 @@ function escapedAt(text, i) {
   return (i - start) % 2 !== 0;
 }
 
-// External equation labels: a number with an optional letter, or an appendix prefix and dotted numbers.
-const EQ_LABEL = String.raw`(?:[A-Z]\.)?\d+(?:\.\d+)*[a-zA-Z]?`;
+// Printed equation labels: (2), (2a), (A.1), (S1), (3.2), etc.
+const EQ_LABEL = String.raw`(?:[A-Z]\.?)?\d{1,6}(?:[.\-]\d{1,4}){0,3}[a-zA-Z]?`;
+export const DISPLAY_LABEL_RE = new RegExp(`^\\((${EQ_LABEL})\\)$`);
 const NUMBER_SUFFIX = new RegExp(`^[ \\t]*\\((${EQ_LABEL})\\)[ \\t]*$`);
 const DUPLICATE_SUFFIX = new RegExp(`^[ \\t]*\\(${EQ_LABEL}\\)[ \\t]*\\(${EQ_LABEL}\\)`);
+// Deliberate display spacing, not ordinary TeX spaces: f\, (0) may still be a function call.
+const SPACED_LABEL = new RegExp(String.raw`(?:\\(?:q?quad|hfill|hspace\*?\s*\{[^{}]+\})\s*)+\((${EQ_LABEL})\)\s*$`);
+const SHORT_SPACED_LABEL = new RegExp(String.raw`(?:\\[,;:]|~|[ \t]+)\s*\((${EQ_LABEL})\)\s*$`);
+const DISPLAY_OPERAND = /[=+*/<>^_&−:-]$|\\(?:times|cdot|pm|mp|leq?|geq?|ne[q]?|approx|in|to)$/;
+const taggable = (body) => body && !DISPLAY_OPERAND.test(body) && !texSyntaxError(body);
 const DISPLAY_BOUNDARY = /^[ \t]*(?:@@(?:B|\d+|[A-Z]+(?:-[A-Z]+)*)[ \t]*$|\[\[|#{1,6}[ \t]|>|\||`{3}|~{3}|(?:[-*+]|\d+[.)])[ \t])/;
 const TEXT_CMD_RE = /^\\(?:text|textrm|textbf|textit|textsf|texttt|mbox|hbox)\s*\{/;
 const SCRIPT_SPACING_RE = /^\\[,;:!]/;
@@ -103,11 +109,32 @@ function texSyntaxError(tex) {
   return depth !== 0 ? 'unbalanced_braces' : '';
 }
 
-function hasInlineLabel(tex, label) {
-  if ([...tex.matchAll(/\\tag\*?(?=\s*\{)/g)].some((m) => !escapedAt(tex, m.index))) return true;
-  if (!label) return false;
-  const esc = label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return new RegExp(`(?:\\\\(?:q?quad|hfill|,|;|\\s)|\\s)\\(${esc}\\)[ \\t]*$`).test(tex);
+/** Canonical explicit display tag, including custom labels that backfill must leave alone. */
+export function displayMathTag(tex) {
+  for (const m of tex.matchAll(/\\tag(\*)?\s*(?=\{)/g)) {
+    if (escapedAt(tex, m.index)) continue;
+    const value = /^\{([^{}]*)\}/.exec(tex.slice(m.index + m[0].length))?.[1]?.trim() ?? '';
+    return { label: m[1] ? DISPLAY_LABEL_RE.exec(value)?.[1] ?? value : value };
+  }
+  return null;
+}
+
+function normalizeDisplayLabel(tex, external) {
+  if (displayMathTag(tex)) return tex;
+  const m = SPACED_LABEL.exec(tex);
+  if (m && !escapedAt(tex, m.index)) {
+    const body = tex.slice(0, m.index).trimEnd();
+    // Do not turn an empty display or an operand immediately after an operator into a tag.
+    if (taggable(body) && (!external || m[1] === external)) {
+      return `${body}\n\\tag{${m[1]}}`;
+    }
+  }
+  if (!external) return tex;
+  // The same number sometimes appears both inside and outside the closing dollars. The external
+  // suffix confirms the tag even when the in-math spacing alone would be ambiguous.
+  const short = SHORT_SPACED_LABEL.exec(tex);
+  const body = short?.[1] === external && !escapedAt(tex, short.index) ? tex.slice(0, short.index).trimEnd() : '';
+  return `${taggable(body) ? body : tex}\n\\tag{${external}}`;
 }
 
 // Read an opening line and its continuation without crossing a paragraph or protocol boundary.
@@ -153,12 +180,12 @@ function readDisplay(line, start, limit) {
       const tail = raw.slice(i + 2);
       const duplicate = DUPLICATE_SUFFIX.test(tail);
       const label = duplicate ? undefined : NUMBER_SUFFIX.exec(tail)?.[1];
-      const tagged = hasInlineLabel(tex, label);
+      const normalized = normalizeDisplayLabel(tex, label);
       const startLine = first.slice(open);
       const lastLine = raw.slice(n === start ? open : 0, i + 2);
       const source = n === start ? lastLine : [startLine, ...body.slice(1, -1), lastLine].join('\n');
       return { next: n + 1, open, raw: source + (label || duplicate ? tail.trimEnd() : ''),
-        tex: label && !tagged ? `${tex}\n\\tag{${label}}` : tex,
+        tex: normalized, normalized: Boolean(label || normalized !== tex),
         suffix: label || duplicate ? '' : tail.trim(), label, error: duplicate ? 'duplicate_math_label' : '' };
     }
     body.push(raw.slice(from));
@@ -208,7 +235,7 @@ export function inspectMath(value) {
           const syn = texSyntaxError(display.tex);
           error ||= syn;
           spans.push({ start: at, end: at + display.raw.length, tex: display.tex, display: true,
-            label: display.label, suffix: display.suffix, error: syn });
+            label: display.label, normalized: display.normalized, suffix: display.suffix, error: syn });
           n = display.next - 1;
           i = display.suffix ? at + display.raw.length : offsets[n + 1];
           if (!display.suffix) n++;
@@ -307,13 +334,13 @@ function unclosedInline(source, expected, candidate, actual) {
   return missing.length > 0 && inlineTex(actual).some((tex) => !known.has(tex) && ENDS_IN_PROSE.test(tex));
 }
 
-/** Canonicalize external display numbers without changing code, prose, or inline math. */
+/** Canonicalize display numbers without changing code, prose, or inline math. */
 export function normalizeMath(value, parsed = inspectMath(value)) {
   let text = String(value ?? '');
   for (const s of parsed.spans.slice().reverse()) {
-    if (!s.display || (!s.label && !s.suffix)) continue;
+    if (!s.display || (!s.normalized && !s.suffix)) continue;
     const next = s.suffix ? s.end + (/^[ \t]*/.exec(text.slice(s.end))[0].length) : s.end;
-    const replacement = s.label ? `$$${s.tex}$$` : text.slice(s.start, s.end);
+    const replacement = s.normalized ? `$$${s.tex}$$` : text.slice(s.start, s.end);
     text = text.slice(0, s.start) + replacement + (s.suffix ? '\n\n' : '') + text.slice(next);
   }
   return text;

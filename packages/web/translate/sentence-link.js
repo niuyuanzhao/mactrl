@@ -1,4 +1,4 @@
-// Double-click a sentence and its counterpart flashes: English and Chinese inside the translation
+// Double-click a sentence and its counterpart lights up: English and Chinese inside the translation
 // stream, or a PDF page and the stream. A paragraph's two sides are read from the DOM as plain text
 // (one U+FFFC per formula), aligned sentence by sentence and turned back into Ranges, which the CSS
 // Custom Highlight API paints without touching the document. The PDF has no paragraphs, so the
@@ -8,7 +8,7 @@ import { pointToTextPos } from '../preview/text-layer.js';
 import { alignSentences } from './sentences.js';
 
 const FLASH = 'tpflash';
-const STEPS = Object.freeze([[true, 260], [false, 140], [true, 1300]]);
+const FLASH_MS = 1700;
 const ATOM = '\ufffc';
 const SKIP = 'button, canvas, svg, script, style, .tp-figslot, .tp-assetbox';
 const BLOCK = 'P, LI, DIV, BR, TD, TH, TR, H1, H2, H3, H4, H5, H6';
@@ -207,17 +207,10 @@ export function createSentenceLink({ document: doc, window: win, flow, getUnits,
     const { CSS, Highlight } = win ?? {};
     clear();
     if (!ranges.length || !CSS?.highlights || typeof Highlight !== 'function') return false;
-    const steps = win.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches ? STEPS.slice(-1) : STEPS;
     const mark = new Highlight(...ranges);
     mark.priority = 1;
-    const step = (i) => {
-      // A repaint of the paragraph collapses its ranges.
-      if (i >= steps.length || ranges.every((range) => range.collapsed)) { clear(); return; }
-      const [on, ms] = steps[i];
-      if (on) CSS.highlights.set(FLASH, mark); else CSS.highlights.delete(FLASH);
-      timer = setTimer(() => step(i + 1), ms);
-    };
-    step(0);
+    CSS.highlights.set(FLASH, mark);
+    timer = setTimer(clear, FLASH_MS);
     return true;
   }
 

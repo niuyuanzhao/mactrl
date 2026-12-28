@@ -38,7 +38,7 @@ class AlertCondition(BaseModel):
     severity: Severity
     title: str
     detail: str
-    action: PanelAction
+    action: PanelAction | None = None
     confirm_polls: int = Field(default=_CONFIRM_POLLS, ge=1, exclude=True)
     dwell_s: FiniteFloat = Field(default=0.0, ge=0, exclude=True)
     # Conditions that describe a change worth hearing both ways also announce when they observably clear.
@@ -66,7 +66,7 @@ class _Recovery(BaseModel):
     severity: Severity
     title: str
     detail: str
-    action: PanelAction
+    action: PanelAction | None = None
 
 
 class _StoredState(BaseModel):
@@ -198,7 +198,12 @@ class AlertCenter:
                     continue
                 alert = Alert(**condition.model_dump(), since=entry.alert.since, last_seen=now,
                               acked_at=entry.alert.acked_at)
-                active[key] = entry.model_copy(update={"alert": alert})
+                if alert.severity != entry.alert.severity:
+                    # A stable occurrence can change severity without losing its acknowledgment.
+                    deadline = now + _REMINDER_DELAYS_S[0] if alert.severity == "critical" else None
+                    active[key] = _ActiveAlert(alert=alert, next_reminder=deadline)
+                else:
+                    active[key] = entry.model_copy(update={"alert": alert})
             for key in sorted((active.keys() | baseline) - present.keys()):
                 if not key.startswith(poll.observed + poll.inventories) or key.startswith(poll.unobserved):
                     continue

@@ -8,12 +8,12 @@ class Highlight extends Set {
 }
 
 // A page-shaped stream: every block is [Chinese, English]; '$' marks a formula on either side.
-function harness({ reduced = false } = {}) {
+function harness() {
   const doc = createFakeDocument();
   const win = createFakeWindow({ document: doc });
   const timers = createFakeTimers();
   const lit = new Map();
-  Object.assign(win, { Highlight, CSS: { highlights: lit }, matchMedia: () => ({ matches: reduced }) });
+  Object.assign(win, { Highlight, CSS: { highlights: lit } });
   const flow = doc.createElement('div');
   const original = doc.createElement('div');
   doc.body.append(flow, original);
@@ -96,15 +96,13 @@ test('a double click lights the matching sentence in the other language, formula
   assert.equal(h.link.flash({ target: h.flow.querySelector('p'), clientX: 1, clientY: 1 }), false, 'old browsers simply do nothing');
 });
 
-test('blinks once, or stays lit when the reader asked for reduced motion', () => {
-  for (const [reduced, states] of [[false, [true, false, true]], [true, [true, true, true]]]) {
-    const h = harness({ reduced });
-    h.page(1, h.block(ZH, EN));
-    h.click('直接');
-    const seen = [h.lit.has('tpflash')];
-    for (const ms of [300, 150]) { h.timers.advance(ms); seen.push(h.lit.has('tpflash')); }
-    assert.deepEqual(seen, states);
-  }
+test('stays steadily lit without blinking, then clears after the timeout', () => {
+  const h = harness();
+  h.page(1, h.block(ZH, EN));
+  h.click('直接');
+  const seen = [h.lit.has('tpflash')];
+  for (const ms of [300, 150, 1150, 200]) { h.timers.advance(ms); seen.push(h.lit.has('tpflash')); }
+  assert.deepEqual(seen, [true, true, true, true, false]);
 });
 
 test('table cells pair by position', () => {

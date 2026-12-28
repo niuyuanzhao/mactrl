@@ -55,7 +55,7 @@ export function createTranslationQueue({
       return true;
     }
     const key = unitCacheKey(u);
-    const env = unpackEnv(raw);
+    const env = unpackEnv(raw, { equationLabels: u.equationLabels });
     if (!env.valid) {
       if (fromServer && env.reason !== 'envelope-version') {
         void cache.replacePage?.(key, null, { expected: raw, src: tag(), sourceGen });
@@ -167,7 +167,7 @@ export function createTranslationQueue({
         if (attempt === 0) continue;
         return { error: lastError };
       }
-      const en = canonS1(r1.res.text);
+      const en = canonS1(r1.res.text, u.equationLabels);
       const mathErr = stageOneError(en);
       if (mathErr) {
         lastError = mathErr;
@@ -194,7 +194,7 @@ export function createTranslationQueue({
     const raw = cache.getLocal(key) || (await cache.fetchServer([key], { src: src() }))[key];
     if (stale() || dead) return;
     if (raw) {
-      const env = unpackEnv(raw);
+      const env = unpackEnv(raw, { equationLabels: p.equationLabels });
       if (env.valid) { p.en = env.stage1; if (!Array.isArray(p.cut)) p.cut = env.cut; return; }
     }
     // Neighbour context is optional: on failure the text layer stands in.

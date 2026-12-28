@@ -62,7 +62,7 @@ function parseEnvelope(raw) {
  * stage 2 is kept when s2v is current, with a dropped closing `$` put back from the source.
  * Returns {valid, stage1, stage2, version, s2v, ov, ovt, refplan, cut, reason}.
  */
-export function unpackEnv(raw, { expectedS1Version = CACHE_VERSION, expectedS2Version = STAGE2_VERSION } = {}) {
+export function unpackEnv(raw, { expectedS1Version = CACHE_VERSION, expectedS2Version = STAGE2_VERSION, equationLabels } = {}) {
   const out = { valid: false, stage1: '', stage2: '', version: null, s2v: null, ov: 0, ovt: '', refplan: null,
     cut: null, reason: 'invalid-envelope' };
   const env = parseEnvelope(raw);
@@ -72,7 +72,9 @@ export function unpackEnv(raw, { expectedS1Version = CACHE_VERSION, expectedS2Ve
   out.version = env.v;
   if (!hasText(env.en)) return { ...out, reason: 'invalid-stage1' };
   if (!/^@@B$/m.test(env.en)) return { ...out, reason: 'bad-protocol' };
-  const stage1 = canonS1(env.en);
+  // Stage-2 display math is restored from Stage 1 by pairUp at paint/export time. Keep the cached
+  // Chinese slots as-is apart from their existing validation/repair; their ids haven't changed.
+  const stage1 = canonS1(env.en, equationLabels);
   const s1Err = stageOneError(stage1);
   if (s1Err) return { ...out, reason: s1Err };
   out.valid = true;

@@ -7,7 +7,9 @@
 //   fig   an image block (rendered by the figure hook)
 // Units carrying `ckey` are translated; everything else only renders. Extraction is pure.
 import { CTX_CHARS, ctxClean } from './stages.js';
-import { decideColumns, detectColumns, extractPage, pageTailFromTc, pageTextFromTc, rawItems, referenceLines } from './pdf-extract.js';
+import {
+  decideColumns, detectColumns, extractEquationLabels, extractPage, pageTailFromTc, pageTextFromTc, rawItems, referenceLines,
+} from './pdf-extract.js';
 import { TRANSLATE_TARGET, hashText } from './cache.js';
 
 export const UNIT_STRINGS = Object.freeze({
@@ -189,6 +191,7 @@ export async function buildPdfUnits({ pdfDoc, rel = '', isCurrent = () => true, 
     const viewport = m.page.getViewport({ scale: 1 });
     units.push({
       page: m.pn, kind: 'page', text: txt, refText: referenceLines(m.tc), prevTail: tail,
+      equationLabels: extractEquationLabels(m.tc, viewport, cols),
       ckey: `p${m.pn}:${hashText(tail)}:${hashText(nhead)}:${keyBody}`,
       body: async () => ({ image: await pageImage(m.pn), mime: 'image/jpeg', textlayer: txt.slice(0, TEXTLAYER_MAX),
         target: TRANSLATE_TARGET }),

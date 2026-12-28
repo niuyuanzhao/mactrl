@@ -24,7 +24,7 @@ _PROMPT_SHA256 = {
     "figure_geometry.txt": "7ed3aaa9ee7d88cda0bd37486bad325ed75b7d9bc225336eaa90a33e64efc40e",
     "furniture_ask.txt": "6c4aceeb1cc157fab460700a24f93c61e2c2676a0e2134ee33baeec689ce0487",
     "furniture_body.txt": "877ccacbca99e9a8b6fe6a89ba475aaf175ae66d8f8effeefeb15fd631132be4",
-    "stage1_transcribe.txt": "8da071715c1b3c5a6c21dc3f144c3a7e431cd78be14c7cfd5338143f8557854f",
+    "stage1_transcribe.txt": "4c124cccb96b5583a28765a815cab01f8ec12985ea49ab5fc41beab8e58b933b",
     "stage2_translate.txt": "14262ea3f2a5d59179c05fea2e3e91b008a460ae748cd131fac70628225bdcc4",
     "translate_text.txt": "8df30ceed53f4baa30ce524eddf36613d206d790475e9679acabedd45140a686",
 }

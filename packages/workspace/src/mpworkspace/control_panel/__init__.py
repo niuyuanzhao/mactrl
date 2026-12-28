@@ -200,11 +200,13 @@ def build_control_panel_service(
         if relay_root is not None:
             gcp = GcpCreditReconciler(relay_root, slot=cfg.gcp_credits.slot)
     web_bridges = _build_bridges(cfg, proxies, ov, broker)
+    shared_state_dir = config.state_dir.parent
     alerts = ServiceAlerts(
         AlertCenter(config.state_dir / cfg.alerts.state_file),
         AlertProbes(admin, routes_file, web_bridges, timeout_s=cfg.alerts.probe_timeout_s,
                     account_key_path=config.state_dir / cfg.alerts.account_key_file, broker=broker,
-                    memory_health=config.state_dir.parent / "memory" / "health.json"),
+                    memory_health=shared_state_dir / "memory" / "health.json",
+                    daemon_health_dir=shared_state_dir / "daemon-health"),
         interval_s=cfg.alerts.interval_s, timeout_s=cfg.alerts.probe_timeout_s + 2.0,
     )
     return ControlPanelService(ucp=ucp, policies=policies, claude=claude, memory=memory, hosts=hosts, vpn=vpn, colab=colab,

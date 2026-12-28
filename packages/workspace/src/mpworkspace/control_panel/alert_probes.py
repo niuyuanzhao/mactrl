@@ -1,20 +1,27 @@
-"""Project read-only bridge and gateway admin observations into alert conditions."""
+"""Project read-only service observations into alert conditions."""
 
 from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from datetime import datetime, timedelta
 import hmac
 import logging
 import math
+import os
 from pathlib import Path
+import re
 import secrets
+import stat
 import time
-from typing import Any
+from typing import Any, Literal, Self
+
+from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, field_validator, model_validator
 
 from mpcore.credentials import CredentialBroker, SecretRef
-from mpcore.fs import _lock_path_for, file_lock, load_json_object, write_file_locked
+from mpcore.fs import SF_DATALESS, _lock_path_for, file_lock, load_json_object, write_file_locked
 from mpcore.resource import ResourceError
+from mpcore.scoped_fs import open_scoped_regular
 from mpworkspace.control_panel.alerts import AlertCenter, AlertCondition, AlertPoll, AlertSink, PanelAction, Severity
 from mpworkspace.control_panel.common import MSG, PanelReply, bad_request, fail, ok
 from mpworkspace.control_panel.gateway import _breakers
@@ -30,6 +37,9 @@ _CHAIN_PREFIX = "gateway:chain:"
 _GATEWAY_REACHABILITY = "gateway:unreachable"
 _MEMORY_FAILING, _MEMORY_BLOCKED = _MEMORY_SCOPES = ("memory:copy-failing", "memory:copy-blocked")
 _MEMORY_COPY_FAILURES = 3
+_DAEMON_PREFIX = "daemon:"
+_DAEMON_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+_DAEMON_REPORT_MAX_BYTES = 64 * 1024
 # A single provider cooldown commonly lasts a few minutes; only a candidate out that long counts as leaving the chain.
 _CHAIN_DWELL_S = 600.0
 # A lapsed cooldown is not a recovery: a candidate with this many failures since its last success stays degraded.
@@ -107,6 +117,113 @@ def _memory_poll(health: Path) -> AlertPoll:
     return AlertPoll(tuple(found), observed=_MEMORY_SCOPES)
 
 
+class _DaemonHealth(BaseModel):
+    """Producer report. Only plain text and timestamps cross the daemon boundary."""
+
+    model_config = ConfigDict(strict=True, extra="forbid", str_strip_whitespace=True, hide_input_in_errors=True)
+    status: Literal["ok", "warning", "critical"]
+    title: str = Field(default="", max_length=256)
+    detail: str = ""
+    service: str = Field(default="", max_length=256)
+    recovery_title: str = ""
+    recovery_detail: str | None = None
+    action: str = ""
+    updated_at: FiniteFloat
+    stale_after_seconds: FiniteFloat | None = Field(default=None, gt=0)
+
+    @field_validator("updated_at", mode="before")
+    @classmethod
+    def _parse_timestamp(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            timestamp = datetime.fromisoformat(value)
+            if timestamp.utcoffset() != timedelta(0):
+                raise ValueError("updated_at must be a UTC timestamp")
+            return timestamp.timestamp()
+        return value
+
+    @field_validator("recovery_detail", "stale_after_seconds", mode="before")
+    @classmethod
+    def _reject_null(cls, value: Any) -> Any:
+        if value is None:
+            raise ValueError("Omit optional fields rather than using null")
+        return value
+
+    @model_validator(mode="after")
+    def _require_title(self) -> Self:
+        if self.status != "ok" and not self.title:
+            raise ValueError("Unhealthy reports require a title")
+        return self
+
+
+def _read_daemon_report(dir_fd: int, name: str) -> _DaemonHealth:
+    # Inspect the directory entry before opening, then bound the read on the pinned descriptor
+    # even if the producer replaces the file or writes more bytes in place.
+    info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    if (not stat.S_ISREG(info.st_mode) or info.st_size > _DAEMON_REPORT_MAX_BYTES
+            or getattr(info, "st_flags", 0) & SF_DATALESS):
+        raise ValueError("Expected a small, local regular report file")
+    with os.fdopen(open_scoped_regular(name, dir_fd=dir_fd), "rb") as handle:
+        data = handle.read(_DAEMON_REPORT_MAX_BYTES + 1)
+    if len(data) > _DAEMON_REPORT_MAX_BYTES:
+        raise ValueError("Daemon health report exceeds the size limit")
+    return _DaemonHealth.model_validate_json(data)
+
+
+def _daemon_conditions(scope: str, daemon_id: str, report: _DaemonHealth, now: float) -> list[AlertCondition]:
+    service = report.service or daemon_id
+    conditions = []
+    if report.status != "ok":
+        # The producer supplies a text hint, never a Workspace panel target or executable action.
+        recovery_detail = report.recovery_detail
+        if recovery_detail is None:
+            recovery_detail = MSG.message("alerts.daemon_status.recovery_detail", service=service)
+        conditions.append(AlertCondition(
+            id=scope + "status", source=service, severity=report.status, title=report.title,
+            detail="\n\n".join(filter(None, (report.detail, report.action))),
+            recovery_title=report.recovery_title or MSG.message("alerts.daemon_status.recovery_title", service=service),
+            recovery_detail=recovery_detail,
+        ))
+    if report.stale_after_seconds is not None and now - report.updated_at > report.stale_after_seconds:
+        detail = MSG.message("alerts.daemon_stale.detail", service=service, seconds=f"{report.stale_after_seconds:g}")
+        conditions.append(AlertCondition(
+            id=scope + "stale", source=service, severity="warning",
+            title=MSG.message("alerts.daemon_stale.title", service=service),
+            detail="\n\n".join(filter(None, (detail, report.action))),
+            recovery_title=MSG.message("alerts.daemon_stale.recovery_title", service=service),
+            recovery_detail=MSG.message("alerts.daemon_stale.recovery_detail", service=service),
+        ))
+    return conditions
+
+
+def _daemon_health_poll(directory: Path, now: float) -> AlertPoll:
+    """An inventoried deletion retires a scope; a present but unreadable report never clears it."""
+    try:
+        dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return AlertPoll(inventories=(_DAEMON_PREFIX,))
+    except (OSError, ValueError):
+        return AlertPoll(unobserved=(_DAEMON_PREFIX,))
+    conditions, observed, unobserved = [], [], []
+    try:
+        for name in sorted(os.listdir(dir_fd)):
+            daemon_id, suffix = os.path.splitext(name)
+            if suffix != ".json" or not _DAEMON_ID.fullmatch(daemon_id):
+                continue
+            scope = f"{_DAEMON_PREFIX}{daemon_id}:"
+            try:
+                report = _read_daemon_report(dir_fd, name)
+            except (OSError, ValueError, OverflowError):
+                unobserved.append(scope)
+                continue
+            observed.append(scope)
+            conditions.extend(_daemon_conditions(scope, daemon_id, report, now))
+    except OSError:
+        return AlertPoll(unobserved=(_DAEMON_PREFIX,))
+    finally:
+        os.close(dir_fd)
+    return AlertPoll(tuple(conditions), tuple(unobserved), tuple(observed), (_DAEMON_PREFIX,))
+
+
 def _chain_changes(routes: dict, fallbacks: dict, premium: tuple[str, ...], blocked: Callable[[dict], bool]) -> AlertPoll:
     """One condition per candidate out of a premium route chain (raised on moving out, noticed on moving back),
     plus a critical one per route left with no available candidate at all."""
@@ -158,16 +275,17 @@ def _chain_changes(routes: dict, fallbacks: dict, premium: tuple[str, ...], bloc
 
 
 class AlertProbes:
-    """Collect bridge metadata and gateway route health in parallel on the serving loop."""
+    """Collect independent service observations in parallel on the serving loop."""
 
     def __init__(self, admin: AdminClient, routes: RoutesFile, bridges: WebBridges, *, timeout_s: float,
                  account_key_path: Path, broker: CredentialBroker, memory_health: Path | None = None,
-                 clock: Callable[[], float] = time.time) -> None:
+                 daemon_health_dir: Path | None = None, clock: Callable[[], float] = time.time) -> None:
         self._admin, self._routes, self._bridges = admin, routes, bridges
         self._timeout, self._clock = timeout_s, clock
         self._account_key_path, self._broker = account_key_path, broker
         self._account_key: bytes | None = None
         self._memory_health = memory_health
+        self._daemon_health_dir = daemon_health_dir
 
     async def _poll_account_key(self) -> bytes | None:
         if self._account_key is None:
@@ -179,15 +297,19 @@ class AlertProbes:
 
     async def poll(self) -> AlertPoll:
         """Read every source once; failed observations never masquerade as recovery."""
-        bridge_reply, gateway, account_key = await asyncio.gather(
-            self._bridges.status(), self._gateway_poll(), self._poll_account_key(),
+        file_probes = []
+        if self._memory_health is not None:
+            file_probes.append(asyncio.to_thread(_memory_poll, self._memory_health))
+        if self._daemon_health_dir is not None:
+            file_probes.append(asyncio.to_thread(_daemon_health_poll, self._daemon_health_dir, self._clock()))
+        bridge_reply, gateway, account_key, *file_polls = await asyncio.gather(
+            self._bridges.status(), self._gateway_poll(), self._poll_account_key(), *file_probes,
         )
-        bridges = _bridge_poll(bridge_reply.body["bridges"], account_key)
-        memory = await asyncio.to_thread(_memory_poll, self._memory_health) if self._memory_health else AlertPoll()
-        polls = (bridges, gateway, memory)
+        polls = (_bridge_poll(bridge_reply.body["bridges"], account_key), gateway, *file_polls)
         return AlertPoll(tuple(c for poll in polls for c in poll.conditions),
                          tuple(scope for poll in polls for scope in poll.unobserved),
-                         tuple(scope for poll in polls for scope in poll.observed), gateway.inventories)
+                         tuple(scope for poll in polls for scope in poll.observed),
+                         tuple(scope for poll in polls for scope in poll.inventories))
 
     async def _gateway_poll(self) -> AlertPoll:
         try:

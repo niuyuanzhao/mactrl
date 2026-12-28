@@ -8,6 +8,7 @@
 import {
   closeInlineMath, inspectMath, mathStructureError, normalizeMath, stageOneMathError,
 } from '../shared/md-rules.js';
+import { backfillEquationLabels } from './pdf-extract.js';
 import { checkableProse } from './prose.js';
 
 /** Characters of neighbour-page context sent with stage 2 (each side). */
@@ -58,7 +59,7 @@ const PAGE_NUMBER = /^\s*\d{1,4}\s*$/;
  * runs on after a blank line is split there (a Markdown heading ends at its line). Untouched text
  * is returned as is, so repeated calls are stable.
  */
-export function canonS1(txt) {
+export function canonS1(txt, equationLabels) {
   const s = String(txt || '').replace(S1_AT_CONT, '[[$1]]');
   const out = [];
   let changed = false;
@@ -74,7 +75,7 @@ export function canonS1(txt) {
     if (norm !== b) changed = true;
     out.push(norm);
   }
-  return changed && out.length ? `@@B\n${out.join('\n@@B\n')}` : s;
+  return backfillEquationLabels(changed && out.length ? `@@B\n${out.join('\n@@B\n')}` : s, equationLabels);
 }
 
 /** Validate a canonicalized Stage-1 page transcription; returns '' when structurally valid. */

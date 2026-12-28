@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from pathlib import Path
 import re
 import stat
@@ -17,8 +18,8 @@ from mpcore.credentials import CredentialBroker
 from mpworkspace.__main__ import wire_bundle_peers
 from mpworkspace.app import create_workspace_app, close_workspace_app
 from mpworkspace.config import hash_password
-from mpworkspace.control_panel import ControlPanelBundle, ControlPanelOverrides, build_control_panel_service
-from mpworkspace.control_panel.alert_probes import _memory_poll
+from mpworkspace.control_panel import ControlPanelBundle, ControlPanelOverrides, alert_probes, build_control_panel_service
+from mpworkspace.control_panel.alert_probes import _daemon_health_poll, _memory_poll
 from mpworkspace.control_panel.alerts import AlertCenter, AlertCondition, AlertPoll, PanelAction
 from mpworkspace.control_panel.web_bridges import BridgeLogin, BridgeSpec, WebBridge, WebBridges
 from mpworkspace.proxy.admin_session import AISTUDIO_ADMIN, GEMINI_WEB_ADMIN
@@ -792,5 +793,202 @@ def test_memory_alert_reaches_the_center(tmp_path):
         finally:
             health.unlink(missing_ok=True)
             bundle.close()
+
+    asyncio.run(check())
+
+
+def _write_daemon_report(path, status="ok", updated_at=1000, **fields):
+    path.write_text(json.dumps({"status": status, "updated_at": updated_at, **fields}))
+
+
+def test_daemon_health_missing_empty_and_unreadable_directory(tmp_path):
+    root = tmp_path / "daemon-health"
+    empty = AlertPoll(inventories=("daemon:",))
+    assert _daemon_health_poll(root, 1000) == empty
+    root.mkdir()
+    assert _daemon_health_poll(root, 1000) == empty
+    root.rmdir()
+    target = tmp_path / "other"
+    target.mkdir()
+    _write_daemon_report(target / "worker.json", "warning", title="Do not read through a symlink")
+    root.symlink_to(target, target_is_directory=True)
+    assert _daemon_health_poll(root, 1000) == AlertPoll(unobserved=("daemon:",))
+
+
+@pytest.mark.parametrize("text", [
+    "{", "[]", '{"status":"ok"}', '{"status":"fail","updated_at":1000}',
+    '{"status":"ok","updated_at":1000,"unknown_field":1}',
+    '{"status":"warning","updated_at":1000}', '{"status":"critical","title":"  ","updated_at":1000}',
+    '{"status":"ok","updated_at":true}', '{"status":"ok","updated_at":"1000"}',
+    '{"status":"ok","updated_at":"2026-01-02T03:04:05"}',
+    '{"status":"ok","updated_at":"2026-01-02T03:04:05-01:00"}',
+    '{"status":"ok","updated_at":1e999}', '{"status":"ok","updated_at":1000,"stale_after_seconds":true}',
+    '{"status":"ok","updated_at":1000,"stale_after_seconds":0}',
+    '{"status":"ok","updated_at":1000,"stale_after_seconds":null}',
+    '{"status":"ok","updated_at":1000,"action":{"kind":"panel","tab":"models"}}',
+    '{"status":"ok","updated_at":1000,"detail":9}',
+])
+def test_invalid_daemon_reports_are_unknown(tmp_path, text):
+    (tmp_path / "worker.json").write_text(text)
+    assert _daemon_health_poll(tmp_path, 1000) == AlertPoll(unobserved=("daemon:worker:",), inventories=("daemon:",))
+
+
+def test_daemon_health_refuses_unsafe_entries_and_reads_size_boundary(tmp_path):
+    target = tmp_path / "worker.json"
+    report = '{"status":"warning","title":"Check worker","updated_at":1000}'
+    target.write_text(report.ljust(64 * 1024))
+    (tmp_path / "link.json").symlink_to(target)
+    (tmp_path / "dir.json").mkdir()
+    os.mkfifo(tmp_path / "pipe.json")
+    (tmp_path / "oversize.json").write_text(report.ljust(64 * 1024 + 1))
+    for name in (".hidden.json", "worker:unsafe.json", "has spaces.json", "A" * 65 + ".json", "notes.txt"):
+        (tmp_path / name).write_text(report)
+    sample = _daemon_health_poll(tmp_path, 1000)
+    condition, = sample.conditions
+    assert (condition.id, condition.source, condition.title) == ("daemon:worker:status", "worker", "Check worker")
+    assert sample.observed == ("daemon:worker:",)
+    assert set(sample.unobserved) == {"daemon:dir:", "daemon:link:", "daemon:oversize:", "daemon:pipe:"}
+
+
+def test_daemon_health_lifecycle_reaches_workspace_center(tmp_path):
+    async def check():
+        upstream = _Upstreams()
+        config, bundle = upstream.bundle(tmp_path)
+        root = config.state_dir.parent / "daemon-health"
+        root.mkdir()
+        path = root / "worker.v2.json"
+        scopes = ("daemon:worker.v2:",)
+        key = "daemon:worker.v2:status"
+        alerts = bundle.service.alerts
+        alerts._center._clock = lambda: upstream.now
+        pushed = []
+        bundle.set_alert_sink(lambda **notice: pushed.append(notice))
+
+        async def active():
+            return [row for row in (await alerts.status()).body["active"] if row["id"].startswith("daemon:")]
+
+        try:
+            assert alerts._probes._memory_health.parent.parent == root.parent
+            _write_daemon_report(path, recovery_title="Worker recovered", recovery_detail="Queue is draining.")
+            sample = await alerts._probes.poll()
+            assert set(scopes) <= set(sample.observed)
+            assert "daemon:" in sample.inventories and not any(c.id.startswith("daemon:") for c in sample.conditions)
+            await alerts.poll()
+            await alerts.poll()
+            _write_daemon_report(path, "warning", title="Queue backing up", service="Worker V2",
+                                 detail="Jobs are delayed.", action="Inspect the worker logs.")
+            await alerts.poll()
+            assert await active() == []
+            await alerts.poll()
+            warning, = await active()
+            assert (warning["id"], warning["source"], warning["severity"], warning["title"]) == (
+                key, "Worker V2", "warning", "Queue backing up")
+            assert warning["detail"] == "Jobs are delayed.\n\nInspect the worker logs." and warning["action"] is None
+
+            upstream.now += 60
+            _write_daemon_report(path, "critical", title="Worker stalled", recovery_title="Worker recovered",
+                                 recovery_detail="Queue is draining.")
+            await alerts.poll()
+            critical, = await active()
+            assert (critical["id"], critical["severity"], critical["since"]) == (key, "critical", warning["since"])
+            upstream.now += 3600
+            await alerts.poll()
+            assert [notice["severity"] for notice in pushed if notice["key"] == key] == ["warning", "critical"]
+
+            _write_daemon_report(path, recovery_title="Worker recovered", recovery_detail="Queue is draining.")
+            await alerts.poll()
+            assert len(await active()) == 1
+            await alerts.poll()
+            assert await active() == []
+            assert pushed[-1] == {"key": key, "title": "Worker recovered", "body": "Queue is draining.",
+                                  "severity": "critical"}
+            resolved, = [row for row in (await alerts.status()).body["history"] if row["id"] == key]
+            assert resolved["resolved_at"] == upstream.now
+        finally:
+            bundle.close()
+
+    asyncio.run(check())
+
+
+def test_daemon_health_stale_boundary_and_recovery(tmp_path):
+    async def check():
+        now = [0.5]
+        center = AlertCenter(tmp_path / "alerts.state", clock=lambda: now[0])
+        path = tmp_path / "worker.json"
+        key = "daemon:worker:stale"
+
+        async def poll():
+            return await center.observe(_daemon_health_poll(tmp_path, now[0]))
+
+        _write_daemon_report(path, updated_at="1970-01-01T00:00:00.5Z", stale_after_seconds=10)
+        assert await poll() == []
+        now[0] = 10.5
+        assert _daemon_health_poll(tmp_path, now[0]).conditions == ()
+        assert await poll() == []
+        now[0] += 0.01
+        assert await poll() == []
+        stale, = await poll()
+        assert (stale.id, stale.severity, stale.title) == (key, "warning", "worker 长时间未上报状态")
+
+        _write_daemon_report(path, "critical", updated_at=0.5, stale_after_seconds=10, title="Worker stalled")
+        assert [(c.id, c.severity) for c in _daemon_health_poll(tmp_path, now[0]).conditions] == [
+            ("daemon:worker:status", "critical"), (key, "warning"),
+        ]
+        _write_daemon_report(path, updated_at=now[0], stale_after_seconds=10)
+        assert await poll() == []
+        back, = await poll()
+        assert (back.id, back.title) == (key, "worker 状态上报已恢复")
+        assert (await center.snapshot())["active"] == []
+
+    asyncio.run(check())
+
+
+def test_unknown_daemon_report_does_not_recover_and_removal_retires(tmp_path, monkeypatch):
+    async def check():
+        root = tmp_path / "daemon-health"
+        root.mkdir()
+        center = AlertCenter(tmp_path / "alerts.state")
+        bad, good = root / "worker.json", root / "other.json"
+        _write_daemon_report(bad)
+        _write_daemon_report(good)
+
+        async def poll():
+            return await center.observe(_daemon_health_poll(root, 1000))
+
+        await poll()
+        await poll()
+        _write_daemon_report(bad, "warning", title="Worker is unhealthy")
+        _write_daemon_report(good, "warning", title="Other is unhealthy")
+        await poll()
+        assert {a.id for a in await poll()} == {"daemon:worker:status", "daemon:other:status"}
+        _write_daemon_report(bad)
+        assert await poll() == []  # First clear sample alone cannot recover.
+        bad.write_text("{")
+        _write_daemon_report(good)
+        assert await poll() == []
+        recovered, = await poll()
+        assert (recovered.id, recovered.title) == ("daemon:other:status", "other 已恢复正常")
+        assert [row["id"] for row in (await center.snapshot())["active"]] == ["daemon:worker:status"]
+
+        _write_daemon_report(bad)
+        original = alert_probes.open_scoped_regular
+
+        def deny_worker(name, *, dir_fd):
+            if name == bad.name:
+                raise PermissionError("fake unreadable report")
+            return original(name, dir_fd=dir_fd)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(alert_probes, "open_scoped_regular", deny_worker)
+            assert await poll() == []
+            assert await poll() == []
+        assert await poll() == []  # Must still confirm two known samples.
+        assert len((await center.snapshot())["active"]) == 1
+        bad.unlink()
+        assert await poll() == []
+        assert await poll() == []  # Removal retires silently, never sends a recovered notification.
+        view = await center.snapshot()
+        assert view["active"] == [] and {row["id"] for row in view["history"]} == {
+            "daemon:worker:status", "daemon:other:status"}
 
     asyncio.run(check())

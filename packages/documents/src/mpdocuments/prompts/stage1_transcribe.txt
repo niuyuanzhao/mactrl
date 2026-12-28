@@ -35,10 +35,10 @@ RULES:
     2:   $y \leftarrow$ score of $x$  ▷ comment
     3: end for
     ```
-- Math -> LaTeX: $...$ inline, $$...$$ display. A display equation that is
-  numbered in the page must keep its number: put \quad (3) at the very end,
-  inside the $$...$$. Equations are NOT screenshotted, so an equation you
-  omit is lost entirely.
+- Math -> LaTeX: $...$ inline, $$...$$ display. Copy every printed display
+  equation number (at either margin) as \tag{3} or \tag{A.1} at the end,
+  inside the $$...$$. Do not add a tag to an unnumbered equation. Equations
+  are NOT screenshotted, so an equation you omit is lost entirely.
 - A figure/chart/photo you cannot express as text -> a block whose first
   line is [[FIGURE]] followed by its caption.
   [[FIGURE]] is a literal protocol token: never translate it, never

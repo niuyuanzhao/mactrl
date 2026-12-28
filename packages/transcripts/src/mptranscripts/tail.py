@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import json
+import mmap
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from mpcore.fs import sha256_hex
 
@@ -16,6 +18,8 @@ from .rows import _decode_record
 _Incarnation = tuple[int, int, int]
 _CHUNK_BYTES = 8192
 _BOUNDARY_BYTES = 256
+_COMPACTED = b'"subtype":"compact_boundary"'
+_KEPT_REACH = 64 * 1024 * 1024  # kept messages stand at most a few megabytes before their boundary record
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,6 +34,38 @@ class TailScanResult:
     boundary_length: int = 0
     reset: bool = False
     _times: tuple[int | None, int | None] = field(default=(None, None), repr=False, compare=False)
+
+
+def live_start(session: BinaryIO) -> int:
+    """Return the offset of the part that Claude Code still loads, or 0 for a session that was never compacted.
+
+    That part begins with the messages the last compaction kept, which stand before its boundary record. A session
+    file cut there continues the conversation exactly as the whole file does. The position of the open file stays.
+    """
+    if not os.fstat(session.fileno()).st_size:
+        return 0
+    with mmap.mmap(session.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        found = len(data)
+        while (found := data.rfind(_COMPACTED, 0, found)) >= 0:
+            start = data.rfind(b"\n", 0, found) + 1
+            record = _decode_record(data[start:end] if (end := data.find(b"\n", found)) >= 0 else b"")
+            if record and record.get("subtype") == "compact_boundary" and not record.get("isSidechain"):
+                return min((at for uuid in _kept_uuids(record) if (at := _line_of(data, uuid, start)) >= 0), default=start)
+    return 0
+
+
+def _kept_uuids(boundary: dict[str, Any]) -> set[str]:
+    """Messages that a compaction kept, as its boundary record names them."""
+    kept = boundary.get("compactMetadata") or {}
+    segment = kept.get("preservedSegment") or {}
+    named = {*((kept.get("preservedMessages") or {}).get("uuids") or ()), segment.get("headUuid"), segment.get("tailUuid")}
+    return {uuid for uuid in named if isinstance(uuid, str)}
+
+
+def _line_of(data: mmap.mmap, uuid: str, before: int) -> int:
+    """Start of the last line before ``before`` that carries this uuid, or -1."""
+    at = data.rfind(b'"uuid":' + json.dumps(uuid).encode(), max(0, before - _KEPT_REACH), before)
+    return data.rfind(b"\n", 0, at) + 1 if at >= 0 else -1
 
 
 def _read_window(fd: int, start: int, end: int) -> bytes:

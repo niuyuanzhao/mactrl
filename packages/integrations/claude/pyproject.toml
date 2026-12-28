@@ -28,6 +28,7 @@ mpclaude-explain-hook = "mpclaude.explain_hook:main"
 mpclaude-memory = "mpclaude.memory_hooks:main"
 mpclaude-memory-mcp = "mpclaude.memory_mcp:main"
 mpclaude-review-files = "mpclaude.review_files:main"
+mpclaude-session-slim = "mpclaude.session_slim:main"
 mpclaude-yolonot-approvals = "mpclaude.yolonot_approvals:main"
 mpclaude-tmux = "mpclaude.tmux_server:main"
 

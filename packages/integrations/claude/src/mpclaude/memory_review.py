@@ -1,7 +1,8 @@
 """Learning from finished work: every ten messages or ten model steps, a hidden fork of the session reviews it.
 
-The fork sees the conversation as the session does and may only use the memory server's tools. It ends at once when the
-user writes again. A review that fails or is refused is noted in the log and never repeated.
+The fork sees the conversation as the session does and may only use the memory server's tools. It is given the live part
+of the session file, so the size of the file does not matter. It ends at once when the user writes again. A review that
+fails or is refused is noted in the log and never repeated.
 """
 
 from __future__ import annotations
@@ -14,13 +15,16 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
+import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from mpcore.fs import file_lock, load_json_object, write_json_private
 from mptranscripts.rows import is_own_words
+from mptranscripts.tail import live_start
 
 from .memory_prompts import REVIEW_PROMPTS
 from .settings import config_dir
@@ -30,10 +34,10 @@ MESSAGES, STEPS = 10, 10
 MAX_MODEL_CALLS = 16
 CANCEL_SECONDS = 2.0
 LOG_NAME = "reviews.jsonl"
-# Beyond 4 GB Claude Code loads the whole session file into memory: 4.8 GB took 11 s and 5.9 GB of memory, 2.8 GB took 0.3 GB.
-LARGEST_SESSION = 4 * 1024**3
 LOG_BYTES = 512 * 1024
 SESSION_FILE_SECONDS = 30 * 24 * 60 * 60
+COPY_SECONDS = 24 * 60 * 60
+_COPIES = "review-"
 _SERVER = "mcp__memory__"
 ALLOWED_TOOLS = frozenset(_SERVER + name for name in (
     "memory_explore", "memory_save", "memory_except", "memory_retire", "skills_list", "skill_view", "skill_manage", "session_search")) | {"ToolSearch"}  # which only loads the descriptions of the others
@@ -56,7 +60,7 @@ def session_file(state: Path, session: str, suffix: str = ".json") -> Path:
 
 def begin_count(state: Path, session: str, model: str = "") -> None:
     """Start counting a new session from the first line of its file."""
-    write_json_private(session_file(state, session), {"offset": 0, "messages": 0, "steps": 0, "last": "", "model": model})
+    write_json_private(session_file(state, session), {"file": None, "offset": 0, "messages": 0, "steps": 0, "last": "", "model": model})
 
 
 def due_review(state: Path, session: str, transcript: Path) -> str:
@@ -68,7 +72,8 @@ def due_review(state: Path, session: str, transcript: Path) -> str:
     count = load_json_object(file, missing=None, on_invalid="default")
     if count is None:
         begin_count(state, session)
-        write_json_private(file, {**load_json_object(file), "offset": transcript.stat().st_size})
+        now = transcript.stat()
+        write_json_private(file, {**load_json_object(file), "file": now.st_ino, "offset": now.st_size})
         return ""
     for record in _new_records(transcript, count):
         _count(count, record)
@@ -83,8 +88,10 @@ def due_review(state: Path, session: str, transcript: Path) -> str:
 
 def _new_records(transcript: Path, count: dict[str, Any]) -> Iterator[dict[str, Any]]:
     with open(transcript, "rb") as handle:
-        if count["offset"] > os.fstat(handle.fileno()).st_size:  # the file was replaced by a shorter one
-            count["offset"] = 0
+        now = os.fstat(handle.fileno())
+        if count.get("file") not in (None, now.st_ino) or count["offset"] > now.st_size:  # replaced: the old position means nothing here
+            count["offset"] = now.st_size
+        count["file"] = now.st_ino
         handle.seek(count["offset"])
         for line in handle:
             if not line.endswith(b"\n"):
@@ -156,21 +163,21 @@ def _effort_option() -> tuple[str, ...]:
     return ("--effort", effort) if effort in ("low", "medium", "high", "xhigh", "max") else ()
 
 
-def review_command(session: str, model: str) -> list[str]:
-    """Arguments of the fork: it continues the conversation, is stored nowhere, exposes only the memory server directly,
-    and asks the gate before every tool.
+def review_command(conversation: str, model: str) -> list[str]:
+    """Arguments of the fork: it continues the conversation, a session id or file, is stored nowhere, exposes only the
+    memory server directly, and asks the gate before every tool.
     """
     gate = {"matcher": "", "hooks": [{"type": "command", "command": f"{shlex.quote(sys.executable)} -m mpclaude.memory_hooks gate", "timeout": 10}]}
     mcp = {"mcpServers": {"memory": {"type": "stdio", "command": sys.executable, "args": ["-m", "mpclaude.memory_mcp"]}}}
     settings = {"hooks": {"PreToolUse": [gate]}, "env": {"ENABLE_TOOL_SEARCH": "false"}}
-    return [claude_command(), "-p", "--resume", session, "--fork-session", "--no-session-persistence",
+    return [claude_command(), "-p", "--resume", conversation, "--fork-session", "--no-session-persistence",
             "--max-turns", str(MAX_MODEL_CALLS),
             "--mcp-config", json.dumps(mcp), "--strict-mcp-config",
             "--settings", json.dumps(settings),
             "--output-format", "stream-json", "--verbose", *_model_option(model), *_effort_option()]
 
 
-def run_review(state: Path, session: str, directory: str, kind: str) -> dict[str, Any]:
+def run_review(state: Path, session: str, transcript: Path, directory: str, kind: str) -> dict[str, Any]:
     """Review one session and log how it ended. Only one review of a session runs at a time."""
     lock = session_file(state, session, ".review")
     lock.parent.mkdir(parents=True, exist_ok=True)
@@ -188,12 +195,24 @@ def run_review(state: Path, session: str, directory: str, kind: str) -> dict[str
             try:
                 os.ftruncate(held, 0)
                 os.pwrite(held, str(os.getpid()).encode(), 0)
-                outcome = _review(state, session, directory, kind, stop, cancelled)
+                with tempfile.TemporaryDirectory(prefix=_COPIES, dir=state) as folder:
+                    outcome = _review(state, session, live_copy(transcript, Path(folder)), directory, kind, stop, cancelled)
             finally:
                 signal.signal(signal.SIGTERM, previous)
     except BlockingIOError:
         outcome = {"ended": "busy"}
     return note_review(state, session, kind, outcome)
+
+
+def live_copy(transcript: Path, folder: Path) -> Path:
+    """Copy the part of a session file that Claude Code would load. A fork of the copy sends the same conversation, while
+    a fork of a session file beyond 4 GB would first read all of it into memory.
+    """
+    copy = folder / f"{uuid.uuid4()}.jsonl"
+    with open(transcript, "rb") as source, open(copy, "wb") as target:
+        source.seek(live_start(source))
+        shutil.copyfileobj(source, target)
+    return copy
 
 
 def note_review(state: Path, session: str, kind: str, outcome: Mapping[str, Any]) -> dict[str, Any]:
@@ -204,12 +223,12 @@ def note_review(state: Path, session: str, kind: str, outcome: Mapping[str, Any]
     return entry
 
 
-def _review(state: Path, session: str, directory: str, kind: str, stop: list[Callable[[], None]], cancelled: Sequence[bool]) -> dict[str, Any]:
+def _review(state: Path, session: str, conversation: Path, directory: str, kind: str, stop: list[Callable[[], None]], cancelled: Sequence[bool]) -> dict[str, Any]:
     started = time.monotonic()
     model = (load_json_object(session_file(state, session), missing={}, on_invalid="default", default={}) or {}).get("model") or ""
     environment = {name: value for name, value in os.environ.items() if not _SESSION_ENV.fullmatch(name)}
     process = subprocess.Popen(
-        review_command(session, model),
+        review_command(str(conversation), model),
         cwd=directory,
         env={**environment, REVIEW_ENV: session, "ENABLE_TOOL_SEARCH": "false", "CLAUDE_PROJECT_DIR": directory},
         text=True,
@@ -277,7 +296,7 @@ def recent(state: Path, count: int = 10) -> list[dict[str, Any]]:
 
 
 def trim_logs(state: Path) -> None:
-    """Keep the logs short and drop the files of sessions that ended a month ago."""
+    """Keep the logs short, and drop the files of sessions that ended a month ago and copies that a killed review left."""
     for name in (LOG_NAME, "worker.log"):
         log = state / name
         if log.is_file() and log.stat().st_size > LOG_BYTES:
@@ -286,6 +305,9 @@ def trim_logs(state: Path) -> None:
     for file in (state / "sessions").glob("*"):
         if time.time() - file.stat().st_mtime > SESSION_FILE_SECONDS:
             file.unlink(missing_ok=True)
+    for folder in state.glob(_COPIES + "*"):
+        if time.time() - folder.stat().st_mtime > COPY_SECONDS:
+            shutil.rmtree(folder, ignore_errors=True)
 
 
 def gate(payload: Mapping[str, Any]) -> dict[str, Any]:

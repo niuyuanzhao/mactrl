@@ -66,6 +66,8 @@ const STRINGS = Object.freeze({
   kind: '类别',
   kinds: { rule: '规矩', fact: '事实' },
   pin: '固定显示',
+  pinOn: '已固定',
+  pinOff: '未固定',
   pinHint: '每次开会话都送出',
   save: '保存',
   cancel: '取消',
@@ -285,19 +287,20 @@ export function createMemoryPage(kit) {
     const cues = scopePicker(entry?.cues ?? []);
     const kind = choice([{ items: Object.entries(STRINGS.kinds) }], entry?.kind ?? 'rule');
     let pinned = entry?.pinned ?? false;
-    const pin = button('', `csw${pinned ? ' on' : ''}`, STRINGS.pinHint, () => {
+    const pin = button(pinned ? STRINGS.pinOn : STRINGS.pinOff, 'cp-state', '', () => {
       pinned = !pinned;
-      pin.classList.toggle('on', pinned);
-      pin.setAttribute('aria-checked', String(pinned));
+      pin.textContent = pinned ? STRINGS.pinOn : STRINGS.pinOff;
+      pin.setAttribute('aria-pressed', String(pinned));
     });
-    pin.setAttribute('role', 'switch');
-    pin.setAttribute('aria-checked', String(pinned));
+    pin.setAttribute('aria-pressed', String(pinned));
     pin.setAttribute('aria-label', STRINGS.pin);
+    const pinField = el('div', 'mfield mfield-inline');
+    pinField.append(el('span', 'mlabel', STRINGS.pin), pin);
     const block = (name, node, hint) => { const row = el('div', 'mfield'); row.append(el('span', 'mlabel', name), node, ...(hint ? [el('span', 'cwhy', hint)] : [])); return row; };
     openForm(entry?.id ?? 'new', 'save', [
       field(STRINGS.title, title), field(STRINGS.summary, summary),
       block(STRINGS.requires, requires.node, STRINGS.requiresHint), block(STRINGS.excepts, excepts.node), block(STRINGS.cues, cues.node, STRINGS.cuesHint),
-      field(STRINGS.body, body), field(STRINGS.kind, kind), block(STRINGS.pin, pin, STRINGS.pinHint),
+      field(STRINGS.body, body), field(STRINGS.kind, kind), pinField,
     ], () => ({
       ...(entry ? { id: entry.id } : {}), title: title.value, summary: summary.value, body: body.value, kind: kind.value,
       requires: requires.value, excepts: excepts.value, cues: cues.value, pinned,

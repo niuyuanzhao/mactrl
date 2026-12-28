@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from mptranscripts import PreviewMatcher, TranscriptStore, scan_tail_jsonl
+from mptranscripts.tail import live_start
 
 
 def _line(turn_id, text, *, session="session", role="user", **properties):
@@ -611,3 +612,34 @@ def test_p1_13_active_append_budget_covers_grown_next_iteration_and_resume_bound
     res2 = scan_tail_jsonl(source2, max_bytes=65536, resume=prev)
     assert not res2.reset
     assert res2.next_offset == prev.next_offset + 32584
+
+
+def _compact(record):
+    return json.dumps(record, separators=(",", ":")).encode() + b"\n"
+
+
+def _boundary(*kept, uuid="b", **properties):
+    return _compact({"type": "system", "subtype": "compact_boundary", "uuid": uuid, **properties, "compactMetadata": {
+        "preservedSegment": {"headUuid": kept[0], "anchorUuid": uuid, "tailUuid": kept[-1]}, "preservedMessages": {"anchorUuid": uuid, "uuids": [*kept]}} if kept else {}})
+
+
+def test_the_live_part_begins_with_what_the_last_compaction_kept(tmp_path):
+    source = tmp_path / "session.jsonl"
+
+    def start(*lines):
+        source.write_bytes(b"".join(lines))
+        with source.open("rb") as handle:
+            handle.seek(3)
+            found = live_start(handle)
+            assert handle.tell() == 3
+        return found
+
+    a, b, c = (_compact({"type": "user", "parentUuid": "b1", "uuid": name}) for name in ("a1", "b1", "c1"))
+    quoted = _compact({"type": "user", "uuid": "q", "message": {"content": '{"subtype":"compact_boundary","uuid":"a1"}'}, "nested": {"subtype": "compact_boundary"}})
+    assert start() == 0 and start(a, b, quoted) == 0
+    assert start(a, b, c, _boundary("b1", "c1"), quoted) == len(a)
+    assert start(a, _boundary("a1", uuid="old"), b, c, _boundary("c1"), a) == len(a + _boundary("a1", uuid="old") + b)
+    assert start(a, b, _boundary(), c) == len(a + b)
+    assert start(a, b, _boundary("gone", "b1"), c) == len(a)
+    assert start(a, b, _boundary("b1"), c, _boundary("c1", isSidechain=True)) == len(a)
+    assert start(a, b, _boundary("b1"), c, _boundary("c1")[:-1]) == len(a)

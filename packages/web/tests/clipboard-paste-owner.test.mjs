@@ -213,7 +213,7 @@ test('createPasteArbiter coordinates terminal vs explainer vs modals without ste
   });
 });
 
-test('terminal keybar places Paste near the front with plain text label and keeps Ctrl+v raw behavior', () => {
+test('terminal keybar keeps Paste near the front, uses named emoji for Paste, Read and Image, and preserves raw Ctrl+v', () => {
   const { doc } = createFakeDom();
   const host = doc.createElement('div');
   doc.body.appendChild(host);
@@ -231,8 +231,28 @@ test('terminal keybar places Paste near the front with plain text label and keep
   const buttons = bar.root.children.filter((el) => el.tagName === 'BUTTON');
   const pasteIdx = buttons.findIndex((b) => b.getAttribute('data-action') === 'paste-text');
   assert.ok(pasteIdx >= 0 && pasteIdx <= 5, `expected Paste button near front, got index ${pasteIdx}`);
-  assert.equal(buttons[pasteIdx].textContent, '粘贴');
-  assert.equal(buttons.some((b) => /[📋📎👁]/.test(b.textContent)), false, 'keybar must not use emoji labels');
+  assert.equal(buttons[pasteIdx].textContent, '📋');
+  assert.match(buttons[pasteIdx].getAttribute('aria-label'), /^粘贴/);
+
+  const readMode = bar.root.querySelector('[data-action="read-mode"]');
+  assert.equal(readMode.textContent, '👁');
+  assert.match(readMode.getAttribute('aria-label'), /^阅读模式/);
+  assert.equal(readMode.getAttribute('title'), readMode.getAttribute('aria-label'));
+  assert.equal(readMode.getAttribute('aria-pressed'), 'false');
+  bar.setReadMode(true);
+  assert.equal(readMode.getAttribute('aria-pressed'), 'true');
+  assert.equal(readMode.classList.contains('is-locked'), true);
+  bar.setReadMode(false);
+  assert.equal(readMode.getAttribute('aria-pressed'), 'false');
+  assert.equal(readMode.classList.contains('is-locked'), false);
+
+  const imageLabel = bar.root.querySelector('[data-action="paste-image"]');
+  const imageInput = bar.root.querySelector('input[type="file"]');
+  assert.equal(imageLabel.textContent, '📎');
+  assert.equal(imageLabel.getAttribute('for'), imageInput.getAttribute('id'));
+  assert.match(imageInput.getAttribute('aria-label'), /发送图片/);
+  assert.equal(imageLabel.getAttribute('title'), imageInput.getAttribute('aria-label'));
+
   buttons[pasteIdx].click();
   assert.equal(pasted, 1);
 

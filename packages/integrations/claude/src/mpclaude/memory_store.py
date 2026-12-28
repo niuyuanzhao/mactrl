@@ -621,6 +621,14 @@ class MemoryStore:
 
         return self.db.transaction(read)
 
+    def standing(self, anchors: Anchors, session: str) -> list[str]:
+        """Titles of the pinned entries that hold now. Other entries are told once in a session; these come with every message."""
+        def read(conn: sqlite3.Connection) -> list[str]:
+            active = _with_context(conn, {OWNER, anchors.machine_id, anchors.project_id} | _session_scopes(conn, session))
+            return [row["title"] for row in _in_scope(conn, active, "") if row["pinned"]]
+
+        return self.db.read(read)
+
     def explore(self, anchors: Anchors, query: str = "", scope: str = "", *, limit: int = 15) -> dict[str, Any]:
         """Search every entry, open one scope or entry, or list the scopes when neither is given."""
         limit = max(1, min(limit, 50))

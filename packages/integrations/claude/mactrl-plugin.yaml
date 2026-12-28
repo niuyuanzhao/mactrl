@@ -69,6 +69,25 @@ services:
     stdout_path: "{home}/Library/Logs/mactrl-tmux-keeper.log"
     stderr_path: "{home}/Library/Logs/mactrl-tmux-keeper.log"
     plist_dir: "{home}/Library/LaunchAgents"
+  - label: org.macos-platform.session-slim
+    domain: gui
+    anchored: true
+    module: integrations
+    program_arguments:
+      - "{anchor}"
+      - "--once"
+      - "--"
+      - "{local_bin}/mpclaude-session-slim"
+    environment_variables:
+      HOME: "{home}"
+      LANG: en_US.UTF-8
+      PATH: "{local_bin}:{brew_prefix}/bin:{brew_prefix}/sbin:/usr/bin:/bin:/usr/sbin:/sbin"
+      MACTRL_STATE_DIR: "{state_dir}"
+    start_interval: 21600
+    process_type: Background
+    stdout_path: "{home}/Library/Logs/mactrl-session-slim.log"
+    stderr_path: "{home}/Library/Logs/mactrl-session-slim.log"
+    plist_dir: "{home}/Library/LaunchAgents"
   - label: org.macos-platform.yolonot-keep-approvals
     domain: gui
     anchored: true

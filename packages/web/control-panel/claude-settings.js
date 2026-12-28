@@ -22,10 +22,11 @@ const STRINGS = Object.freeze({
   sendFailed: '无法发送请求',
   writeSendFailed: '无法发送写入请求',
   // hooks
-  hookOff: '关闭此钩子',
-  hookOn: '安装此钩子',
+  hookEnabled: '已开启',
+  hookDisabled: '已停用',
+  hookSaving: '保存中',
   stale: '旧版',
-  staleTitle: '已安装的是旧版（命令或超时设置已变更）；开启开关即更新为当前版本',
+  staleTitle: '已安装的是旧版（命令或超时设置已变更）；启用后将更新为当前版本',
   foreign: (n) => `+${n} 其他`,
   foreignTitle: (n) => `此事件下还有 ${n} 条其他钩子，本页不做任何修改`,
   more: '详情',
@@ -186,12 +187,14 @@ export function createClaudePage(kit) {
     const started = gen, isMcp = scope === 'mcp';
     return kit.postAction(isMcp ? '/api/claude/mcp' : '/api/claude/settings/save',
       isMcp ? op : { base: cst.hash, ...op }, btn, {
-        busy: null, holdDisabled: true, timeoutMs: isMcp ? MCP_WRITE_TIMEOUT_MS : undefined,
-        interpret(res, target) {
+        busy: op.hook ? STRINGS.hookSaving : null, holdDisabled: true, timeoutMs: isMcp ? MCP_WRITE_TIMEOUT_MS : undefined,
+        interpret(res, target, old) {
           if (started !== gen) return { handled: true };
           if (res.kind === 'network') {
             target.disabled = false;
-            kit.failIn(root, isMcp ? STRINGS.sendFailed : STRINGS.writeSendFailed);
+            target.textContent = old;
+            if (op.hook) paintClaude(STRINGS.writeSendFailed);
+            else kit.failIn(root, isMcp ? STRINGS.sendFailed : STRINGS.writeSendFailed);
             return { handled: true };
           }
           return { ok: true };
@@ -222,10 +225,10 @@ export function createClaudePage(kit) {
 
   function hookRow(h, dead) {
     const row = el('div', 'chook');
-    const sw = kit.button('', `csw${h.on ? ' on' : ''}`, h.on ? STRINGS.hookOff : STRINGS.hookOn);
-    sw.disabled = !!dead;
-    const body = el('div', 'cbody');
-
+    const toggle = kit.button(h.on ? STRINGS.hookEnabled : STRINGS.hookDisabled, 'cp-state');
+    toggle.setAttribute('aria-label', h.label);
+    toggle.setAttribute('aria-pressed', String(Boolean(h.on)));
+    toggle.disabled = !!dead;
     const top = el('div', 'ctop');
     top.appendChild(el('div', 'cnm', h.label));
     if (h.stale) {
@@ -244,21 +247,21 @@ export function createClaudePage(kit) {
       else copen.add(h.id);
       paintClaude();
     }));
-    body.appendChild(top);
+    top.appendChild(toggle);
+    row.appendChild(top);
 
     // At rest: one clamped line of rationale. Expanded: full text, the cost of turning it off
     // and the command body.
-    body.appendChild(el('div', `cwhy${open ? '' : ' clamp'}`, h.why));
+    row.appendChild(el('div', `cwhy${open ? '' : ' clamp'}`, h.why));
     if (open) {
-      if (h.risk_off) body.appendChild(el('div', 'crisk', STRINGS.riskOff(h.risk_off)));
-      body.appendChild(el('div', 'ccmd', h.command));
+      if (h.risk_off) row.appendChild(el('div', 'crisk', STRINGS.riskOff(h.risk_off)));
+      row.appendChild(el('div', 'ccmd', h.command));
     }
-    sw.addEventListener('click', async () => {
-      // The cost of turning a hook off is stated once, at the moment it matters.
-      if (h.on && h.confirm_off && !await kit.askInline(sw, h.risk_off || STRINGS.confirmOff)) return;
-      await saveClaude({ hook: { id: h.id, on: !h.on } }, sw);
+    toggle.addEventListener('click', async () => {
+      // Confirm in its own row so long warnings do not crowd the title and state button.
+      if (h.on && h.confirm_off && !await kit.askInline(toggle, h.risk_off || STRINGS.confirmOff)) return;
+      await saveClaude({ hook: { id: h.id, on: !h.on } }, toggle);
     });
-    row.append(sw, body);
     return row;
   }
 

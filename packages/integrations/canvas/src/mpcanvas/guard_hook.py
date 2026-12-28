@@ -1,20 +1,9 @@
-"""Claude Code PreToolUse guard for Bash / Monitor: keep the Canvas token file out of command output.
+"""Catch accidental references to the Canvas token store in Bash and Monitor.
 
-Run as ``python -m mpcanvas.guard_hook`` with the hook JSON on stdin. Only when a shell command
-(Bash and Monitor both carry one in ``tool_input.command``) could reach the managed token
-directory ``~/.config/canvas-api`` (the directory itself or anything under it) or the retired
-``canvas_token.txt`` does it print a deny decision. Everything else prints nothing, so Claude
-Code falls back to its normal permission flow; any parsing error also prints nothing (fail to
-the native flow, never to allow).
-
-"Could reach" is decided on the command text alone; the filesystem is never touched (no glob
-expansion, no stat). The text is first normalised the way the shell would see it: ``$'..'``
-decoded, quotes and backslash escapes dropped, ``~`` / ``~user`` / ``$HOME`` / ``${HOME}``
-expanded, any other ``$VAR`` / ``${..}`` / ``$(..)`` / backticks additionally tried as a
-one-component wildcard, brace and zsh ``(a|b)`` alternatives expanded, ``//`` and ``/./``
-collapsed, ``..`` resolved, case folded (APFS ignores case). A glob word (``* ? [..] **``) is
-denied when the glob could match the protected path. Relative words are resolved against the
-hook cwd and against ``cd`` / ``pushd`` targets in the command.
+This is a text check, not a sandbox. It never expands globs on disk or stats paths.
+A matching glob must name part of the store, or be rooted at its literal parent.
+Exact references are blocked even in metadata commands and embedded text: the hook
+can't tell which strings are inert data and which will be evaluated by another tool.
 """
 
 from __future__ import annotations
@@ -37,15 +26,16 @@ DENY_PATH_RULES: Final = (
     "Grep(~/.config/canvas-api/**)",
 )
 DENY_REASON: Final = (
-    "This command could read the private Canvas token file. The token must never be printed, copied "
-    "or placed in a command. Use canvas-api (status / get / download / write) or the canvas MCP tools instead."
+    "Canvas token guard: blocked this path or pattern: {trigger!r}. "
+    "Keep the private store out of shell commands. Use canvas-api or the canvas MCP tools instead."
 )
 
 _TOOLS = ("Bash", "Monitor")
 _PROTECTED_TAIL = (".config", "canvas-api")
 _LEGACY_NAME = "canvas_token.txt"
 _FIRMLINK = ("system", "volumes", "data")  # /System/Volumes/Data/Users/... names the same file
-_BLOCK = re.compile(r"canvas-api/(?:token|config\.json)|\.config/canvas-api|canvas_token\.txt")
+_BLOCK = re.compile(r"(?<![\w.-])(?:\.config/canvas-api|canvas-api/(?:token|config\.json)|canvas_token\.txt)(?![\w.-])")
+_GLOB = re.compile(r"[*?]+|\[[^\]]*\]?")
 _SPLIT = set(" \t\r\n;&|<>()=:`")
 _CMD_RESET = set(";&|()\n`")
 _MAX_ALTS = 64
@@ -187,37 +177,35 @@ def _components(path: str) -> list[str]:
     return out
 
 
-def _distinctive(comp: str, name: str, min_run: int) -> bool:
-    """The glob component spells out at least ``min_run`` consecutive characters of ``name`` literally."""
-    for run in re.split(r"[*?]+|\[[^\]]*\]?", comp):
-        if any(run[i:i + min_run] in name for i in range(len(run) - min_run + 1)):
-            return True
-    return False
+def _spells(comp: str, name: str, length: int) -> bool:
+    return any(any(name[i:i + length] in run for i in range(len(name) - length + 1))
+               for run in _GLOB.split(comp))
 
 
 def _comp_match(name: str, comp: str) -> bool:
     return fnmatch.fnmatchcase(name, comp.replace("[^", "[!"))
 
 
-def _covers(pat: list[str], prot: list[str], strict: bool) -> bool:
-    """Could some path matching ``pat`` be ``prot`` itself or lie under it?
-
-    strict (relative words, base unknown): the component lined up with ``canvas-api`` must
-    spell part of it literally, so ``*/*`` alone never counts.
-    """
-    def go(i: int, j: int) -> bool:
-        if j == len(prot):
-            return True
+def _covers(pat: list[str], prot: list[str]) -> str | None:
+    """Match a store path; a globstar can reach ancestors but cannot name the store."""
+    def go(i: int, j: int) -> str | None:
         if i == len(pat):
-            return False
-        comp, last = pat[i], j == len(prot) - 1
-        if len(comp) >= 2 and set(comp) == {"*"}:
-            return go(i + 1, j) or (not (strict and last) and go(i, j + 1))
+            return None
+        comp = pat[i]
+        if len(comp) >= 2 and not comp.strip("*"):
+            return go(i + 1, j) or (go(i, j + 1) if j < len(prot) - 1 else None)
         if not _comp_match(prot[j], comp):
-            return False
-        if strict and last and not _distinctive(comp, prot[j], 3):
-            return False
-        return go(i + 1, j + 1)
+            return None
+        if j < len(prot) - 1:
+            return go(i + 1, j + 1)
+        # "canvas" alone is ambiguous; "canvas*/token" points at the store.
+        if not _spells(comp, prot[j], 3):
+            return None
+        if _spells(comp, "s-api", 2):
+            return comp
+        if len(pat) > i + 1 and pat[i + 1] == "token":
+            return f"{comp}/token"
+        return None
 
     return go(0, 0)
 
@@ -229,17 +217,32 @@ class _Guard:
             base = _components(home.lower()) + list(_PROTECTED_TAIL)
             self.prots += [base, list(_FIRMLINK) + base]
 
-    def abs_hit(self, path: str) -> bool:
-        comps = _components(path)
-        return any(_covers(comps, p, False) for p in self.prots)
+    def abs_hit(self, path: str, base: str = "") -> str | None:
+        comps = _components(base + "/" + path)
+        for prot in self.prots:
+            parent = len(prot) - 1
+            if len(comps) > parent and comps[:parent] == prot[:-1] and _comp_match(prot[-1], comps[parent]):
+                if base and _components(base)[:parent + 1] == prot:
+                    return "token" if path == "token" else ".config/canvas-api (working directory)"
+                return f".config/{comps[parent]}"
+            if hit := _covers(comps, prot):
+                return hit
+        return None
 
-    def rel_hit(self, path: str) -> bool:
+    def rel_hit(self, path: str) -> str | None:
         comps = _components(path)
-        return any(_covers(comps, p[k:], True) for p in self.prots for k in range(len(p)))
+        for prot in self.prots:
+            for i in range(len(prot)):
+                if hit := _covers(comps, prot[i:]):
+                    return hit
+        return None
 
     @staticmethod
-    def legacy_hit(path: str) -> bool:
-        return any(_comp_match(_LEGACY_NAME, c) and _distinctive(c, "canvas_token", 6) for c in path.split("/") if c)
+    def legacy_hit(path: str) -> str | None:
+        for comp in path.split("/"):
+            if _comp_match(_LEGACY_NAME, comp) and _spells(comp, "canvas_token", 6) and _spells(comp, "_token", 3):
+                return comp
+        return None
 
 
 def _bases(cwd: object, words: list[tuple[str, bool]], home: str) -> list[str]:
@@ -257,37 +260,42 @@ def _bases(cwd: object, words: list[tuple[str, bool]], home: str) -> list[str]:
     return bases
 
 
-def command_reaches_token(command: str, cwd: object = None) -> bool:
-    """Decide from text alone whether a shell command could read the Canvas token store."""
-    if _BLOCK.search(command):
-        return True
+def _command_trigger(command: str, cwd: object) -> str | None:
+    if match := _BLOCK.search(command):
+        return match.group()
     homes = _homes()
     guard = _Guard(homes)
     texts = _normalise(command, homes[0])
     bases = _bases(cwd, _words(texts[0], False), homes[0])
     seen: set[tuple[str, bool]] = set()
     for text in texts:
-        if _BLOCK.search(text):
-            return True
+        if match := _BLOCK.search(text):
+            return match.group()
         for zsh_groups in (False, True):
             for word, cmd_pos in _words(text, zsh_groups):
                 if (word, cmd_pos) in seen:
                     continue
                 seen.add((word, cmd_pos))
                 for alt in _brace_expand(word):
-                    if guard.legacy_hit(alt):
-                        return True
+                    if hit := guard.legacy_hit(alt):
+                        return hit
                     if alt.startswith("/"):
-                        if guard.abs_hit(alt):
-                            return True
+                        if hit := guard.abs_hit(alt):
+                            return hit
                         continue
-                    if "/" in alt and guard.rel_hit(alt):
-                        return True
-                    if cmd_pos and "/" not in alt and not any(c in alt for c in "*?["):
-                        continue  # a bare command name such as `canvas-api`
-                    if any(guard.abs_hit(b + "/" + alt) for b in bases):
-                        return True
-    return False
+                    if "/" in alt and (hit := guard.rel_hit(alt)):
+                        return hit
+                    if cmd_pos and "/" not in alt:
+                        continue
+                    for base in bases:
+                        if hit := guard.abs_hit(alt, base):
+                            return hit
+    return None
+
+
+def command_reaches_token(command: str, cwd: object = None) -> bool:
+    """Decide from text alone whether a shell command points at the Canvas token store."""
+    return _command_trigger(command, cwd) is not None
 
 
 def decide(payload: Any) -> dict[str, Any] | None:
@@ -296,10 +304,12 @@ def decide(payload: Any) -> dict[str, Any] | None:
         return None
     tool_input = payload.get("tool_input")
     command = tool_input.get("command") if isinstance(tool_input, dict) else None
-    if not isinstance(command, str) or not command_reaches_token(command, payload.get("cwd")):
+    if not isinstance(command, str) or not (trigger := _command_trigger(command, payload.get("cwd"))):
         return None
+    # A bracket expression can contain arbitrary text. Never echo it or the full command.
+    trigger = re.sub(r"\[[^\]]{4,}\]", "[…]", trigger)[:80]
     return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
-                                   "permissionDecisionReason": DENY_REASON}}
+                                   "permissionDecisionReason": DENY_REASON.format(trigger=trigger)}}
 
 
 def main() -> int:

@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sqlite3
 import sys
 import time
@@ -34,6 +35,8 @@ ERROR_LOG_BYTES = 256 * 1024
 _TAIL_BYTES = 64 * 1024
 # Folders of programs that drive Claude Code themselves; what happens there is not the user's work.
 _SCRATCH = ("/private/tmp", "/private/var")
+# How a message begins that Claude Code or another agent wrote into the session, not the user.
+_NOT_THE_USER = re.compile(r"(?:Another Claude session sent[^\n]*\s*)?<(?:agent-message|cross-session-message|task-notification|system-reminder)\b|\[SYSTEM NOTIFICATION")
 
 
 def memory_folder(store: MemoryStore) -> Path | None:
@@ -107,12 +110,16 @@ def on_start(store: MemoryStore, anchors: Anchors, session: str, payload: Mappin
 
 
 def on_prompt(store: MemoryStore, anchors: Anchors, session: str, payload: Mapping[str, Any]) -> dict[str, Any] | None:
-    """Make way for the user, then add what the message newly touches."""
+    """Make way for the user, then add what the message newly touches and what always holds."""
+    prompt = str(payload.get("prompt") or "")
+    if _NOT_THE_USER.match(prompt.lstrip()):
+        return None
     review.cancel_review(store.state, session)
     answer: dict[str, Any] = {}
-    reading = store.read_turn(anchors, session, str(payload.get("prompt") or ""), _last_reply(str(payload.get("transcript_path") or "")))
-    if reading.entries or reading.skills:
-        answer = _context("UserPromptSubmit", turn_block(reading))
+    reading = store.read_turn(anchors, session, prompt, _last_reply(str(payload.get("transcript_path") or "")))
+    standing = store.standing(anchors, session)
+    if reading.entries or reading.skills or standing:
+        answer = _context("UserPromptSubmit", turn_block(reading, standing))
     notice = review.session_file(store.state, session, ".notice")
     if notice.is_file():
         answer["systemMessage"] = notice.read_text(encoding="utf-8")
@@ -124,10 +131,8 @@ def on_stop(store: MemoryStore, anchors: Anchors, session: str, payload: Mapping
     """Count the finished turn and hand the rest to a separate process."""
     transcript = Path(str(payload.get("transcript_path") or ""))
     kind = review.due_review(store.state, session, transcript) if transcript.is_file() else ""
-    if kind and transcript.stat().st_size > review.LARGEST_SESSION:
-        review.note_review(store.state, session, kind, {"ended": "too_large"})
-    elif kind:
-        review.start_worker(store.state, "review", session, str(payload["cwd"]), kind)
+    if kind:
+        review.start_worker(store.state, "review", session, str(transcript), str(payload["cwd"]), kind)
     elif copy_due(store):
         review.start_worker(store.state, "upkeep")
 
@@ -163,11 +168,15 @@ def skill_lines(reading: Reading) -> list[str]:
     return [*lines, f"({rest} more: skills_list)"] if rest else lines
 
 
-def turn_block(reading: Reading) -> str:
-    """What one message adds."""
+def turn_block(reading: Reading, standing: Sequence[str] = ()) -> str:
+    """What one message adds: a reminder of what always holds, then the entries it touches."""
     lines = [entry_line(row) for row in reading.entries]
     lines += [f"- [skill] {skill['title']}: {skill['summary']} Load it with skill_view before this kind of work." for skill in reading.skills]
-    return "\n".join(["<personal-memory>", "This message touches things the user settled earlier:", *lines, "</personal-memory>"])
+    if lines:
+        lines.insert(0, "This message touches things the user settled earlier:")
+    if standing:
+        lines.insert(0, "Always holds, also for this message: " + "; ".join(standing))
+    return "\n".join(["<personal-memory>", *lines, "</personal-memory>"])
 
 
 def _last_reply(transcript: str) -> str:
@@ -195,11 +204,11 @@ def _last_reply(transcript: str) -> str:
 # -- background work -----------------------------------------------------------------------------------------
 
 
-def run_worker_review(state: Path, session: str, directory: str, kind: str) -> dict[str, Any]:
+def run_worker_review(state: Path, session: str, transcript: Path, directory: str, kind: str) -> dict[str, Any]:
     """Run a review, then leave a line for the user when it changed something."""
     with MemoryStore(state) as store:
         before = store.last_change()
-    outcome = review.run_review(state, session, directory, kind)
+    outcome = review.run_review(state, session, transcript, directory, kind)
     if outcome["ended"] == "busy":
         return outcome
     with MemoryStore(state) as store:
@@ -243,6 +252,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     setup.add_argument("--remove", action="store_true", help="remove hooks and server, keep what is stored")
     worker = commands.add_parser("review", help="review a session (started in the background)")
     worker.add_argument("session")
+    worker.add_argument("transcript", type=Path)
     worker.add_argument("directory")
     worker.add_argument("kind", choices=tuple(review.REVIEW_PROMPTS))
     commands.add_parser("upkeep", help="tidy, export and copy now if due")
@@ -268,7 +278,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     state = state_folder()
     try:
         if args.command == "review":
-            answer: Any = run_worker_review(state, args.session, args.directory, args.kind)
+            answer: Any = run_worker_review(state, args.session, args.transcript, args.directory, args.kind)
         elif args.command == "upkeep":
             answer = upkeep(state)
         else:

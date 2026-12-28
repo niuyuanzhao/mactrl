@@ -432,7 +432,7 @@ def test_real_slimmed_workstation_yaml_resolves_all_plugin_services_and_56_phase
     profile = load_profile(ws_path, export_env=False)
     resolved = resolve_profile_plugins(profile)
 
-    # 11 plugin-owned LaunchAgents/LaunchDaemons including rime-rerank, plus the personal ones the profile names.
+    # 12 plugin-owned LaunchAgents/LaunchDaemons including rime-rerank, plus the personal ones the profile names.
     expected_labels = {
         "org.macos-platform.frontdoor-autorecover",
         "org.macos-platform.cpa-overrides",
@@ -440,6 +440,7 @@ def test_real_slimmed_workstation_yaml_resolves_all_plugin_services_and_56_phase
         "org.macos-platform.codeserver",
         "org.macos-platform.tmux",
         "org.macos-platform.tmux-keeper",
+        "org.macos-platform.session-slim",
         "org.macos-platform.yolonot-keep-approvals",
         "org.macos-platform.vpnbox",
         "org.macos-platform.lanproxy",

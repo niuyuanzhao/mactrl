@@ -2516,7 +2516,11 @@ test('claude page: open reads settings, then MCP, then health, and paints server
     'env（注入每个会话的环境变量）', 'MCP 服务器',
   ]);
   assert.deepEqual(claudePerfTexts(root, 'cnm'), ['Stop alert', 'Idle alert', 'Pre guard']);
-  assert.equal(root.querySelectorAll('.csw').filter((n) => n.classList.contains('on')).length, 2);
+  assert.deepEqual(root.querySelectorAll('.cp-state').map((toggle) => [
+    toggle.getAttribute('aria-label'), toggle.getAttribute('aria-pressed'), toggle.textContent,
+  ]), [
+    ['Stop alert', 'true', '已开启'], ['Idle alert', 'false', '已停用'], ['Pre guard', 'true', '已开启'],
+  ]);
   assert.ok(claudePerfTexts(root, 'ctag').includes('旧版'));
   assert.ok(claudePerfTexts(root, 'ctag').includes('+2 其他'));
   // env: tier key moved to the tier card; secret masked by length only.
@@ -2547,7 +2551,7 @@ test('claude page: open reads settings, then MCP, then health, and paints server
 test('claude page: hook toggle sends the CAS base and a 409 repaints server state without resending', async () => {
   const { api, page } = await claudeOpened({ health: {} });
   const root = page.root;
-  const sw = root.querySelectorAll('.csw')[0];
+  const sw = root.querySelectorAll('.cp-state')[0];
   sw.click();
   await claudePerfFlush();
   assert.equal(api.calls.length, 3, 'confirm_off asks before writing');
@@ -2562,15 +2566,19 @@ test('claude page: hook toggle sends the CAS base and a 409 repaints server stat
   assert.deepEqual(post.body, { base: CP_HASH_A, hook: { id: 'notify:Stop', on: false } });
   assert.deepEqual(Object.keys(post.body), ['base', 'hook']);
   assert.equal(sw.disabled, true);
+  assert.equal(sw.textContent, '保存中');
+  assert.equal(sw.getAttribute('aria-pressed'), 'true', 'state remains authoritative during the write');
   const newer = claudeFixtureState(CP_HASH_B);
   newer.hooks[0].on = false;
   post.reply({ error: 'stale', detail: 'settings.json changed after this page loaded', state: newer }, 409);
   await claudePerfFlush();
   assert.equal(api.calls.length, 4, '409 with state: no resend and no reload');
   assert.ok(claudePerfTexts(root, 'err').includes('settings.json changed after this page loaded'));
-  assert.equal(root.querySelectorAll('.csw')[0].classList.contains('on'), false, 'painted from the returned state');
+  const updated = root.querySelectorAll('.cp-state')[0];
+  assert.equal(updated.getAttribute('aria-pressed'), 'false', 'painted from the returned state');
+  assert.equal(updated.textContent, '已停用');
   // The next write carries the hash of the state the server returned.
-  root.querySelectorAll('.csw')[0].click();
+  updated.click();
   await claudePerfFlush();
   const next = api.last();
   assert.deepEqual(next.body, { base: CP_HASH_B, hook: { id: 'notify:Stop', on: true } });
@@ -2583,7 +2591,7 @@ test('claude page: hook toggle sends the CAS base and a 409 repaints server stat
 test('claude page: a failed write without state rereads settings; network failure re-enables and reports', async () => {
   const { api, page } = await claudeOpened({ health: {} });
   const root = page.root;
-  const guard = root.querySelectorAll('.csw')[2];   // confirm_off false: writes immediately
+  const guard = root.querySelectorAll('.cp-state')[2];   // confirm_off false: writes immediately
   guard.click();
   await claudePerfFlush();
   assert.deepEqual(api.last().body, { base: CP_HASH_A, hook: { id: 'guard:Pre', on: false } });
@@ -2594,12 +2602,15 @@ test('claude page: a failed write without state rereads settings; network failur
   await claudePerfFlush();
   api.last().reply(claudeFixtureMcp());
   await claudePerfFlush();
-  const sw = root.querySelectorAll('.csw')[2];
+  const sw = root.querySelectorAll('.cp-state')[2];
   sw.click();
   await claudePerfFlush();
   api.last().fail();
   await claudePerfFlush();
-  assert.equal(sw.disabled, false);
+  const restored = root.querySelectorAll('.cp-state')[2];
+  assert.equal(restored.disabled, false);
+  assert.equal(restored.textContent, '已开启');
+  assert.equal(restored.getAttribute('aria-pressed'), 'true');
   assert.deepEqual(claudePerfTexts(root, 'err'), ['无法发送写入请求']);
 });
 
@@ -2673,7 +2684,9 @@ test('claude page: an unparsable file disables every settings write', async () =
   const { page } = await claudeOpened({ state, health: {} });
   const root = page.root;
   assert.ok(claudePerfTexts(root, 'err')[0].startsWith('此文件当前无法解析（Expecting value: line 1）。'));
-  assert.ok(root.querySelectorAll('.csw').every((b) => b.disabled));
+  const toggles = root.querySelectorAll('.cp-state');
+  assert.deepEqual(toggles.map((b) => b.disabled), [true, true, true]);
+  assert.deepEqual(toggles.map((b) => b.textContent), ['已开启', '已停用', '已开启']);
   assert.ok(claudePerfButtons(root, '✎').every((b) => b.disabled));
   assert.ok(claudePerfButtons(root, '编辑').every((b) => b.disabled));
   assert.equal(claudePerfButton(root, '+ 添加 env').disabled, true);
@@ -2789,7 +2802,7 @@ test('claude page: close() aborts the read chain and drops late replies (with ne
 
   // A write that completes after close does not repaint or reread.
   const w = await claudeOpened({ health: {} });
-  w.page.root.querySelectorAll('.csw')[2].click();
+  w.page.root.querySelectorAll('.cp-state')[2].click();
   await claudePerfFlush();
   const save = w.api.last();
   w.page.close();
@@ -2844,7 +2857,7 @@ test('claude page: wire bytes through the real API client', async () => {
   const page = createClaudePage(env.kit);
   page.open();
   await claudePerfFlush(20);
-  page.root.querySelectorAll('.csw')[2].click();
+  page.root.querySelectorAll('.cp-state')[2].click();
   await claudePerfFlush(20);
   assert.deepEqual(seen.map((s) => `${s.method} ${s.url}`), [
     'GET /api/claude/settings', 'GET /api/claude/mcp', 'GET /api/claude/mcp/health', 'POST /api/claude/settings/save',

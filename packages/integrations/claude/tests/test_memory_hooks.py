@@ -24,7 +24,8 @@ import json, os, sys, time
 from pathlib import Path
 from mpclaude.memory_store import Anchors, MemoryStore, Source
 prompt = sys.stdin.read()
-Path(os.environ["SEEN"]).write_text(json.dumps({{"argv": sys.argv[1:], "prompt": prompt, "env": dict(os.environ), "pid": os.getpid()}}))
+given = Path(sys.argv[sys.argv.index("--resume") + 1])
+Path(os.environ["SEEN"]).write_text(json.dumps({{"argv": sys.argv[1:], "prompt": prompt, "env": dict(os.environ), "pid": os.getpid(), "given": given.read_text()}}))
 if os.environ.get("LINGER"):
     time.sleep(60)
 with MemoryStore(Path(os.environ["MPCLAUDE_MEMORY_STATE_DIR"])) as store:
@@ -72,7 +73,7 @@ def place(tmp_path, monkeypatch):
 
         def write(self, *records):
             with open(self.transcript, "a") as handle:
-                handle.writelines(json.dumps(record) + "\n" for record in records)
+                handle.writelines(json.dumps(record, separators=(",", ":")) + "\n" for record in records)  # as Claude Code writes them
 
     return Place()
 
@@ -125,6 +126,16 @@ def test_a_fault_is_logged_and_never_reaches_the_session(place, monkeypatch):
     assert place.hook("Stop", session="../../escape") == {} and sorted(place.root.rglob("*")) == before
 
 
+def test_pinned_entries_come_with_every_message_of_the_user(place):
+    place.save("Agents first", ["user:owner"], pinned=True), place.save("Elsewhere", ["tool:none"], pinned=True), place.save("Told once", ["user:owner"])
+    assert "Agents first it is" in place.told("SessionStart", source="startup")
+    for prompt in ("继续", "what about the weather", "继续"):
+        assert place.told("UserPromptSubmit", prompt=prompt) == "<personal-memory>\nAlways holds, also for this message: Agents first\n</personal-memory>"
+    for prompt in ('<task-notification>\n<task-id>x</task-id>', 'Another Claude session sent a message:\n<agent-message from="a">Told once</agent-message>', "\n[SYSTEM NOTIFICATION - NOT USER INPUT]"):
+        assert place.hook("UserPromptSubmit", prompt=prompt) == {}
+    assert place.told("UserPromptSubmit", prompt="what does <agent-message> mean")
+
+
 def test_ten_messages_or_ten_steps_call_for_a_review(place):
     place.hook("SessionStart", source="startup", model="opus")
     kinds = []
@@ -136,7 +147,19 @@ def test_ten_messages_or_ten_steps_call_for_a_review(place):
     assert [index for index, kind in enumerate(kinds) if kind] == [9, 19] and set(kinds) == {"", "both"}
     place.write(*(stepped(100 + number) for number in range(12)))
     place.hook("Stop")
-    assert place.workers[-1] == ("review", "s", str(place.project), "skill")
+    assert place.workers[-1] == ("review", "s", str(place.transcript), str(place.project), "skill")
+
+
+def test_a_replaced_session_file_is_counted_on_from_its_end(place):
+    place.hook("SessionStart", source="startup")
+    place.write(*(said() for _ in range(9)))
+    assert due_review(place.state, "s", place.transcript) == ""
+    shorter = place.root / "shorter"
+    shorter.write_text(place.transcript.read_text() + json.dumps(said("only in the new file")) + "\n")
+    shorter.replace(place.transcript)
+    assert due_review(place.state, "s", place.transcript) == ""
+    place.write(said("the tenth"))
+    assert due_review(place.state, "s", place.transcript) == "memory"
 
 
 def test_saving_by_itself_puts_the_review_off(place):
@@ -166,11 +189,14 @@ def test_a_review_runs_in_a_hidden_fork_and_reports_back(place, monkeypatch):
     place.hook("SessionStart", source="startup", model="opus")
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "s"), monkeypatch.setenv("CLAUDE_CODE_MESSAGING_SOCKET", "x"), monkeypatch.setenv("CLAUDE_CODE_SUBAGENT_MODEL", "sub")
     monkeypatch.setenv("ENABLE_TOOL_SEARCH", "true"), monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(place.root / "other"))
-    outcome = run_worker_review(place.state, "s", str(place.project), "both")
+    place.write(said("early"), {"type": "user", "uuid": "kept", "message": {"content": "still there"}})
+    place.write({"type": "system", "subtype": "compact_boundary", "uuid": "b", "compactMetadata": {"preservedMessages": {"anchorUuid": "b", "uuids": ["kept"]}}}, said("late"))
+    outcome = run_worker_review(place.state, "s", place.transcript, str(place.project), "both")
     assert (outcome["ended"], outcome["calls"], outcome["said"]) == ("done", ["memory_save"], "Saved one.")
     seen = json.loads(place.seen.read_text())
     argv = seen["argv"]
-    assert argv[:5] == ["-p", "--resume", "s", "--fork-session", "--no-session-persistence"] and argv[-2:] == ["--model", "opus"]
+    assert (argv[:2], argv[3:5], argv[-2:]) == (["-p", "--resume"], ["--fork-session", "--no-session-persistence"], ["--model", "opus"])
+    assert seen["given"] == "".join(place.transcript.read_text().splitlines(keepends=True)[1:]) and not Path(argv[2]).exists()
     assert "--strict-mcp-config" in argv
     mcp = json.loads(argv[argv.index("--mcp-config") + 1])
     assert list(mcp["mcpServers"]) == ["memory"] and mcp["mcpServers"]["memory"]["args"] == ["-m", "mpclaude.memory_mcp"]
@@ -200,19 +226,20 @@ def test_the_long_context_of_a_session_survives(place):
     assert review_command("s", "deep")[-1] == "deep[1m]" and review_command("s", "quick")[-1] == "quick"
 
 
-def test_a_session_file_beyond_four_gigabytes_is_not_reviewed(place, monkeypatch):
-    place.hook("SessionStart", source="startup")
-    place.write(*(stepped(number) for number in range(12)))
-    monkeypatch.setattr(memory_review, "LARGEST_SESSION", 100)
-    place.hook("Stop")
-    assert not [worker for worker in place.workers if worker[0] == "review"] and memory_review.recent(place.state)[-1]["ended"] == "too_large"
+def test_a_killed_review_leaves_no_copy_for_good(place):
+    left, fresh = place.state / "review-old", place.state / "review-new"
+    left.mkdir(), fresh.mkdir(), (left / "x.jsonl").write_text("{}")
+    os.utime(left, (0, 0))
+    memory_review.trim_logs(place.state)
+    assert not left.exists() and fresh.is_dir()
 
 
 @pytest.mark.parametrize("settings, ended", [({"EXIT": "1"}, "failed"), ({"SUBTYPE": "error_max_turns"}, "error_max_turns")])
 def test_a_failed_review_is_logged_once(place, monkeypatch, settings, ended):
     for name, value in settings.items():
         monkeypatch.setenv(name, value)
-    outcome = run_review(place.state, "s", str(place.project), "memory")
+    place.write(said())
+    outcome = run_review(place.state, "s", place.transcript, str(place.project), "memory")
     assert outcome["ended"] in (ended, "success") and outcome["ended"] != "done"
     assert len((place.state / "reviews.jsonl").read_text().splitlines()) == 1
 
@@ -221,13 +248,14 @@ def test_the_user_ends_a_running_review_within_two_seconds(place, monkeypatch):
     place.hook("SessionStart", source="startup")
     assert not cancel_review(place.state, "s")
     environment = {**os.environ, "LINGER": "1"}
-    worker = subprocess.Popen([sys.executable, "-m", "mpclaude.memory_hooks", "review", "s", str(place.project), "memory"], env=environment, stdout=subprocess.DEVNULL)
+    place.write(said())
+    worker = subprocess.Popen([sys.executable, "-m", "mpclaude.memory_hooks", "review", "s", str(place.transcript), str(place.project), "memory"], env=environment, stdout=subprocess.DEVNULL)
     try:
         deadline = time.monotonic() + 20
         while not (place.seen.is_file() and place.seen.read_text().endswith("}")) and time.monotonic() < deadline:
             time.sleep(0.05)
         fork = json.loads(place.seen.read_text())["pid"]
-        assert run_review(place.state, "s", str(place.project), "memory")["ended"] == "busy"
+        assert run_review(place.state, "s", place.transcript, str(place.project), "memory")["ended"] == "busy"
         begun = time.monotonic()
         assert place.hook("UserPromptSubmit", prompt="hello there") == {}
         assert time.monotonic() - begun < 2.5

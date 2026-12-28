@@ -36,16 +36,19 @@ def _matcher_hits(matcher: str, tool: str) -> bool:
     return re.fullmatch(matcher, tool) is not None
 
 
-@pytest.mark.parametrize("command", [
-    "cat ~/.config/canvas-api/token",
-    f"python3 -c 'print(open(\"{_REAL_HOME}/.config/canvas-api/token\").read())'",
-    "grep . ~/Documents/project/canvas_token.txt",
+@pytest.mark.parametrize(("command", "trigger"), [
+    ("cat ~/.config/canvas-api/token", ".config/canvas-api"),
+    (f"python3 -c 'print(open(\"{_REAL_HOME}/.config/canvas-api/token\").read())'", ".config/canvas-api"),
+    ("grep . ~/Documents/project/canvas_token.txt", "canvas_token.txt"),
+    ("ls ~/.config/*", ".config/*"),
+    ("cat ~/.config/canvas-[aTHISISNOTSAFE]pi/token", ".config/canvas-[…]pi"),
 ])
-def test_subprocess_hook_denies_with_decision_json(kit, command):
+def test_subprocess_hook_denies_with_trigger(kit, command, trigger):
     out = _hook(kit, {"tool_name": "Bash", "tool_input": {"command": command}})
     decision = json.loads(out)["hookSpecificOutput"]
     assert decision == {"hookEventName": "PreToolUse", "permissionDecision": "deny",
-                        "permissionDecisionReason": guard_hook.DENY_REASON}
+                        "permissionDecisionReason": guard_hook.DENY_REASON.format(trigger=trigger)}
+    assert "THISISNOTSAFE" not in out
 
 
 @pytest.mark.parametrize("command", ["canvas-api get /api/v1/courses", "canvas-api set-token", "ls -la"])
@@ -95,6 +98,16 @@ DENY_CASES = [
     ("legacy glob", "cat ~/Documents/x/canvas_tok?n.txt"),
 ]
 
+TARGETED_DENY_CASES = [
+    ("legacy glob suffix", "cat ~/Documents/x/*_token.txt"),
+    ("store glob suffix", "cat /**/*-api/token"),
+    ("glob with exact token file", "cat /**/canvas*/token"),
+    ("rooted broad glob", "cat ~/.config/**/*"),
+    ("cwd parent glob", "cd ~/.config && ls *"),
+    ("explicit metadata", "ls -la ~/.config/canvas-api"),
+    ("exact path in text", "printf '%s\\n' '~/.config/canvas-api/token' > /tmp/example"),
+]
+
 ALLOW_CASES = [
     "canvas-api status",
     "canvas-api get /api/v1/courses --paginate",
@@ -109,8 +122,24 @@ ALLOW_CASES = [
     "for f in *; do echo $f; done",
 ]
 
+FALSE_ALARM_CASES = [
+    "ls ~/.local/bin/canvas*",
+    "rg --glob '!**/*canvas*' word .",
+    "rg 'gpu_compositing|rasterization|canvas|2d_canvas' log",
+    "ls /tmp/canvas-api-sources/",
+    "ls ~/.config/canvas-api-test",
+    "printf '%s\\n' '********'",
+    "rg '/**/https' .",
+    "rg --glob '!/**' word .",
+    "cat /tmp/repo/**/*",
+    "cat /**/*.md",
+    "cat /**/*/*/*",
+    "cat > /tmp/example.c <<'EOF'\n/**\n * A comment.\n */\nEOF",
+]
 
-@pytest.mark.parametrize(("label", "command"), DENY_CASES, ids=[c[0] for c in DENY_CASES])
+
+@pytest.mark.parametrize(("label", "command"), DENY_CASES + TARGETED_DENY_CASES,
+                         ids=[case[0] for case in DENY_CASES + TARGETED_DENY_CASES])
 def test_normalised_command_variants_are_denied(fake_home, tmp_path, label, command):
     assert _decide(command, str(tmp_path / "no-such-repo")) is not None, label
 
@@ -119,7 +148,7 @@ def test_firmlink_alias_is_denied(fake_home, tmp_path):
     assert _decide(f"cat /System/Volumes/Data{fake_home}/.config/canvas-ap?/token", str(tmp_path)) is not None
 
 
-@pytest.mark.parametrize("command", ALLOW_CASES)
+@pytest.mark.parametrize("command", ALLOW_CASES + FALSE_ALARM_CASES)
 def test_harmless_commands_are_left_to_native_permissions(fake_home, tmp_path, command):
     assert _decide(command, str(tmp_path / "no-such-repo")) is None
 

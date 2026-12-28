@@ -210,7 +210,7 @@ test('memory page edits an entry, keeps the draft on 409 with rebased base, and 
       saveCalls += 1;
       if (saveCalls === 1) return jsonResponse({ detail: '这条刚在别处改过', state: fresher }, 409);
       current = sampleOverview({
-        entries: fresher.entries.map((e) => (e.id === 'mem:2' ? { ...e, summary: body.summary, updated: 1000001 } : e)),
+        entries: fresher.entries.map((e) => (e.id === 'mem:2' ? { ...e, summary: body.summary, pinned: body.pinned, updated: 1000001 } : e)),
       });
       return current;
     },
@@ -228,11 +228,19 @@ test('memory page edits an entry, keeps the draft on 409 with rebased base, and 
   const form = byClass(h.root, 'mform')[0];
   const summary = findAll(form, (n) => n.tagName === 'TEXTAREA')[0];
   summary.value = '我的新草稿。';
+  const pin = button(form, '未固定');
+  assert.equal(pin.getAttribute('aria-label'), '固定显示');
+  assert.equal(pin.getAttribute('aria-pressed'), 'false');
+  pin.click();
+  assert.equal(pin.textContent, '已固定');
+  assert.equal(pin.getAttribute('aria-pressed'), 'true');
+  assert.equal(saveCalls, 0, 'pin is a draft edit until the form is saved');
 
   // First save hits 409: draft remains, present content and retry hint are shown, base rebases to 999999.
   button(form, '保存').click();
   await flush();
   assert.equal(summary.value, '我的新草稿。');
+  assert.equal(pin.getAttribute('aria-pressed'), 'true');
   const err = byClass(form, 'cbad')[0];
   assert.equal(err.hidden, false);
   assert.match(err.textContent, /别人刚改的/);
@@ -241,7 +249,9 @@ test('memory page edits an entry, keeps the draft on 409 with rebased base, and 
   // Second save sends the rebased base and closes the form.
   button(form, '保存').click();
   await flush();
-  assert.equal(h.calls.filter((c) => c.url === '/api/memory/save')[1].body.base, 999999);
+  const writes = h.calls.filter((c) => c.url === '/api/memory/save');
+  assert.equal(writes[1].body.base, 999999);
+  assert.deepEqual(writes.map((c) => c.body.pinned), [true, true]);
   assert.equal(byClass(h.root, 'mform').length, 0);
   assert.match(h.root.textContent, /我的新草稿。/);
 

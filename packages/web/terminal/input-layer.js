@@ -36,11 +36,11 @@ const STRINGS = Object.freeze({
   end: 'End',
   redraw: '^L',
   redrawTitle: '让应用重绘整个屏幕（Ctrl+L）',
-  readMode: '阅读',
+  readMode: '👁',
   readModeTitle: '阅读模式：收起键盘，腾出屏幕空间（关闭后恢复输入）',
-  pasteText: '粘贴',
+  pasteText: '📋',
   pasteTextTitle: '粘贴剪贴板内容（图片发送给 Claude，文本输入终端）',
-  pasteImage: '图片',
+  pasteImage: '📎',
   pasteImageTitle: '向 Claude 发送图片（相册/拍照）',
   toolbarLabel: '辅助按键条',
 });
@@ -593,7 +593,12 @@ export function mountKeyBar({
 
   let readModeBtn = null;
   if (typeof onToggleReadMode === 'function') {
-    readModeBtn = makeButton(doc, STRINGS.readMode, { 'data-action': 'read-mode', title: STRINGS.readModeTitle, 'aria-pressed': 'false' });
+    readModeBtn = makeButton(doc, STRINGS.readMode, {
+      'data-action': 'read-mode',
+      title: STRINGS.readModeTitle,
+      'aria-label': STRINGS.readModeTitle,
+      'aria-pressed': 'false',
+    });
     // Release focus one event earlier than click so leaving read mode re-focuses cleanly on iOS.
     on(readModeBtn, 'pointerdown', () => {
       const active = doc.activeElement;
@@ -609,6 +614,7 @@ export function mountKeyBar({
     input.setAttribute('type', 'file');
     input.setAttribute('accept', 'image/*');
     input.setAttribute('id', inputId);
+    input.setAttribute('aria-label', STRINGS.pasteImageTitle);
     input.className = 'ws-visually-hidden';
     const label = doc.createElement('label');
     label.setAttribute('for', inputId);

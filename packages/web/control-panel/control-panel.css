@@ -676,7 +676,8 @@
 .cp-policy .pol-in { width: 100%; padding: 0 8px; }
 .cp-policy .pol-pick { display: flex; flex-wrap: wrap; gap: 6px; }
 .cp-policy .pol-pick button,
-.cp-policy .pol-acts button {
+.cp-policy .pol-acts button,
+.cp-pane .cp-state {
   height: var(--ctl-h);
   padding: 0 9px;
   background: var(--cp-btn);
@@ -686,7 +687,26 @@
   font-size: 11px;
   cursor: pointer;
 }
-.cp-policy .pol-pick button.cur { background: var(--cp-ok-bg); color: var(--cp-ok-fg); }
+.cp-policy .pol-pick button.cur,
+.cp-pane .cp-state[aria-pressed="true"] { background: var(--cp-ok-bg); color: var(--cp-ok-fg); }
+.cp-pane .cp-state { flex: none; white-space: nowrap; }
+.cp-pane .cp-state:focus-visible { outline: 1px solid var(--cp-focus); outline-offset: 1px; }
+.cp-pane .cp-state:disabled { opacity: 0.6; cursor: default; }
+
+@media (any-pointer: coarse) {
+  .cp-pane .cp-state {
+    --ctl-h: var(--ctl-xs-h);
+    --ctl-r: var(--ctl-xs-r);
+    position: relative;
+  }
+  /* Preserve the compact state label, extending only vertically so neighboring buttons stay separate. */
+  .cp-pane .cp-state::after {
+    content: '';
+    position: absolute;
+    inset: calc((var(--ctl-h) - var(--ctl-lg-h)) / 2) 0;
+  }
+  .cp-memory .mfield-inline { min-height: var(--ctl-lg-h); }
+}
 .cp-policy .pol-acts { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; }
 .cp-policy .pol-acts button { padding: 0 12px; background: var(--cp-ok-bg); color: var(--cp-ok-fg); font-size: 12px; font-weight: 600; }
 .cp-policy .pol-acts button.ghost { background: var(--cp-btn); color: var(--cp-dim); font-weight: 400; }
@@ -816,13 +836,15 @@
 .cp-claude { display: block; }
 .cp-claude .ccols { column-width: 390px; column-gap: 12px; }
 .cp-claude .ccols > * { break-inside: avoid; margin-bottom: 12px; }
-.cp-claude .chook { display: flex; gap: 10px; padding: 8px 0; align-items: flex-start; }
+.cp-claude .chook { padding: 8px 0; }
 .cp-claude .chook + .chook { border-top: 1px solid var(--cp-line); }
-.cp-claude .chook .svc-ask { margin-top: 2px; }
-.cp-claude .cbody { min-width: 0; flex: 1; }
+.cp-claude .chook .ctop { flex-wrap: wrap; }
+.cp-claude .chook .svc-ask { flex-basis: 100%; }
+.cp-claude .chook .cp-state { min-width: calc(3em + 18px); margin-inline-start: auto; }
 .cp-claude .ctop { display: flex; align-items: center; gap: 6px; }
 .cp-claude .cnm { font-size: 12px; font-weight: 600; color: var(--cp-fg); }
 .cp-claude .ctop .cnm { flex: 1; min-width: 0; }
+.cp-claude .chook .cnm { min-width: min(100%, 10ch); overflow-wrap: anywhere; text-wrap: balance; }
 .cp-claude .cwhy { color: var(--cp-dim); font-size: 11px; line-height: 1.5; margin-top: 2px; }
 .cp-claude .cwhy.clamp { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 1; overflow: hidden; }
 .cp-claude .crisk { color: var(--cp-half); font-size: 11px; line-height: 1.5; margin-top: 3px; }
@@ -837,33 +859,6 @@
 }
 .cp-claude .cstale { color: var(--cp-warn); font-size: 11px; margin-top: 3px; }
 .cp-claude .cbad { color: var(--cp-warn); font-size: 11px; line-height: 1.5; margin-top: 3px; }
-.cp-claude .csw {
-  flex: none;
-  width: 36px;
-  height: 20px;
-  border: 0;
-  border-radius: 10px;
-  background: #38383c;
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
-  position: relative;
-  cursor: pointer;
-  margin-top: 2px;
-  transition: background-color 0.14s;
-}
-.cp-claude .csw::after {
-  content: '';
-  position: absolute;
-  top: 3px;
-  left: 3px;
-  width: 14px;
-  height: 14px;
-  border-radius: 50%;
-  background: #e4e4e7;
-  transition: transform 0.14s;
-}
-.cp-claude .csw.on { background: var(--sage-bg, #3a6a52); box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.1); }
-.cp-claude .csw.on::after { transform: translateX(16px); }
-.cp-claude .csw:disabled { opacity: 0.35; cursor: default; }
 .cp-claude .cenv { display: grid; grid-template-columns: 1fr auto; gap: 8px; align-items: center; padding: 6px 0; }
 .cp-claude .cenv > div:last-child { display: flex; align-items: center; gap: 4px; }
 .cp-claude .cenv + .cenv { border-top: 1px solid var(--cp-line); }
@@ -1008,6 +1003,7 @@
 .cp-memory .mdetail .cek:not(:first-child) { margin-top: 8px; }
 .cp-memory .mform { padding: 10px 0; display: grid; gap: 10px; }
 .cp-memory .mfield { display: grid; gap: 4px; }
+.cp-memory .mfield-inline { display: flex; align-items: center; gap: 8px; }
 .cp-memory .mfield .cwhy { margin: 0; }
 .cp-memory .mlabel { font-size: 11px; color: var(--cp-dim); }
 .cp-memory .marea { height: auto; padding: 6px 8px; line-height: 1.5; resize: vertical; font-size: 12.5px; }
@@ -1082,9 +1078,6 @@
   & .cp-pane :is(input, select, textarea):not([type="checkbox"]):not([type="radio"]) { font-size: 16px; }
   & .cp-hosts .cttabs { --ctl-h: var(--ctl-md-h, 32px); --ctl-r: var(--ctl-md-r, 7px); }
   & .cp-hosts .cttabs > button { padding: 0 9px; font-size: 11px; }
-  & .cp-claude .csw { width: 44px; height: 26px; border-radius: 13px; }
-  & .cp-claude .csw::after { width: 20px; height: 20px; }
-  & .cp-claude .csw.on::after { transform: translateX(18px); }
   & .cp-claude .cenv button { padding: 0 14px; font-size: 13px; }
   & .cp-claude .cmore { padding: 0 12px; font-size: 12px; }
   & .cp-claude .cico { width: 44px; font-size: 15px; }

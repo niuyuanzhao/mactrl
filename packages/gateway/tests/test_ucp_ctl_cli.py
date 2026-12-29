@@ -326,7 +326,8 @@ def test_cpa_sync_agent_mode_respects_mpgateway_cpa_settings(
         f"cpa_declaration: {decl}\n"
         f"cpa_status: {status}\n"
         f"cpa_policy: {policy}\n"
-        f"cpa_management_env: {mgmt}\n",
+        f"cpa_management_env: {mgmt}\n"
+        "cpa_logs_max_total_size_mb: 128\n",
         encoding="utf-8",
     )
     monkeypatch.setenv("MPGATEWAY_CPA_SETTINGS", str(cfg))
@@ -341,6 +342,7 @@ def test_cpa_sync_agent_mode_respects_mpgateway_cpa_settings(
     assert Path(parsed.status_file) == status
     assert Path(parsed.policy) == policy
     assert Path(parsed.management_env) == mgmt
+    assert parsed.logs_max_total_size_mb == 128
 
 
 def test_ucp_ctl_cpa_runs_respawn_before_fingerprint_and_retries_on_failure(

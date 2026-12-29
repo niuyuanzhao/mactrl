@@ -311,9 +311,147 @@ def locate_scalars(text: str, path: Sequence[str], keys: Sequence[str]
     return text.splitlines(keepends=True), child_indent, current, at, last_line
 
 
-def set_scalars(text: str, path: Sequence[str], want: Sequence[tuple[str, str]]) -> str:
-    """Rewrite differing scalars as double-quoted values and append missing keys at the block end."""
-    missing_pairs: list[tuple[str, str]] = []
+def _render_scalar(value: str | int | bool) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _scalar_matches(node: yaml.Node, value: str | int | bool, where: str) -> bool:
+    _scalar_value(node, where)
+    if isinstance(value, bool):
+        data = _node_data(node)
+        return type(data) is bool and data is value
+    if isinstance(value, int):
+        data = _node_data(node)
+        return type(data) is int and data == value
+    return _scalar_value(node, where) == value
+
+
+def _render_nested_scalars(
+    keys: Sequence[str],
+    want: Sequence[tuple[str, str | int | bool]],
+    *,
+    base_indent: int,
+    step: int = 2,
+) -> str:
+    lines: list[str] = []
+    indent = base_indent
+    for key in keys:
+        lines.append(f"{' ' * indent}{key}:")
+        indent += step
+    for key, value in want:
+        lines.append(f"{' ' * indent}{key}: {_render_scalar(value)}")
+    return "\n".join(lines) + "\n"
+
+
+def _ensure_parent_and_set(
+    text: str,
+    path: Sequence[str],
+    want: Sequence[tuple[str, str | int | bool]],
+) -> str:
+    """Create missing or null ancestor block mappings along ``path`` and insert ``want``."""
+    doc = _parse_yaml_doc(text)
+    cur: Any = doc
+    for idx, seg in enumerate(path):
+        if seg not in cur:
+            prefix = tuple(path[:idx])
+            tail_keys = path[idx:]
+            if not prefix:
+                block = _render_nested_scalars(tail_keys, want, base_indent=0, step=2)
+                return _edit_or_raise(
+                    text,
+                    (seg,),
+                    lambda _n, s, _e, blk=block: ("\n" if s and text[s - 1] != "\n" else "") + blk,
+                    f"{'.'.join(path)} insert rejected",
+                    allow_missing=True,
+                )
+            child_indent = 2 * idx
+            step = 2
+
+            def _measure(node: Any, start: int, end: int) -> str:
+                nonlocal child_indent, step
+                if not isinstance(node, yaml.MappingNode) or node.flow_style:
+                    raise CpaConfigError(f"{'.'.join(prefix)} is not a block mapping")
+                child_indent = node.value[0][0].start_mark.column if node.value else node.start_mark.column + 2
+                step = max(2, child_indent - node.start_mark.column) if node.value else 2
+                return text[start:end]
+
+            _edit_or_raise(text, prefix, _measure, f"{'.'.join(prefix)} edit rejected")
+            block = _render_nested_scalars(tail_keys, want, base_indent=child_indent, step=step)
+            return _edit_or_raise(
+                text,
+                (*prefix, seg),
+                lambda _n, s, _e, blk=block: ("\n" if s and text[s - 1] != "\n" else "") + blk,
+                f"{'.'.join(path)} insert rejected",
+                allow_missing=True,
+            )
+        val = cur[seg]
+        if val is None:
+            parent_path = tuple(path[:idx])
+            target_path = tuple(path[:idx + 1])
+            tail_keys = path[idx + 1:]
+            key_indent = 2 * idx
+            step = 2
+
+            if parent_path:
+                def _measure_null_parent(node: Any, start: int, end: int) -> str:
+                    nonlocal key_indent, step
+                    if not isinstance(node, yaml.MappingNode) or node.flow_style:
+                        raise CpaConfigError(f"{'.'.join(parent_path)} is not a block mapping")
+                    for k_node, _ in node.value:
+                        if isinstance(k_node, yaml.ScalarNode) and k_node.value == seg:
+                            key_indent = k_node.start_mark.column
+                            step = max(2, key_indent - node.start_mark.column) if node.start_mark.column < key_indent else 2
+                            break
+                    return text[start:end]
+
+                _edit_or_raise(text, parent_path, _measure_null_parent, f"{'.'.join(parent_path)} edit rejected")
+            else:
+                key_indent = 0
+
+            def _replace_null(node: Any, start: int, end: int) -> str:
+                if not (isinstance(node, yaml.ScalarNode) and node.tag == "tag:yaml.org,2002:null"):
+                    raise CpaConfigError(f"{'.'.join(target_path)} is not a block mapping")
+                block = _render_nested_scalars(tail_keys, want, base_indent=key_indent + step, step=step)
+                at_bol = start == 0 or text[start - 1] == "\n"
+                if at_bol:
+                    return block
+                trailing = "" if (end < len(text) and text[end] in "\r\n") else "\n"
+                return "\n" + block.rstrip("\n") + trailing
+
+            return _edit_or_raise(text, target_path, _replace_null, f"{'.'.join(target_path)} edit rejected")
+        if not isinstance(val, Mapping):
+            raise CpaConfigError(f"{'.'.join(path[:idx + 1])} is not a block mapping")
+        cur = val
+    return text
+
+
+def set_scalars(
+    text: str,
+    path: Sequence[str],
+    want: Sequence[tuple[str, str | int | bool]],
+    *,
+    create_missing_parents: bool = False,
+) -> str:
+    """Rewrite differing scalars (native YAML int/bool, double-quoted str) and append missing keys."""
+    if not want:
+        return text
+    if create_missing_parents:
+        doc = _parse_yaml_doc(text)
+        cur: Any = doc
+        exists = True
+        for seg in path:
+            if not isinstance(cur, Mapping) or seg not in cur or cur[seg] is None:
+                exists = False
+                break
+            cur = cur[seg]
+        if not exists:
+            return _ensure_parent_and_set(text, path, want)
+
+    missing_pairs: list[tuple[str, str | int | bool]] = []
     child = 2
 
     def _patch(node: Any, start: int, end: int) -> str:
@@ -325,9 +463,9 @@ def set_scalars(text: str, path: Sequence[str], want: Sequence[tuple[str, str]])
         edits: list[tuple[int, int, str]] = []
         for key, value in want:
             if key in pairs:
-                if _scalar_value(pairs[key], ".".join((*path, key))) != value:
+                if not _scalar_matches(pairs[key], value, ".".join((*path, key))):
                     edits.append((pairs[key].start_mark.index - start, pairs[key].end_mark.index - start,
-                                  json.dumps(value, ensure_ascii=False)))
+                                  _render_scalar(value)))
             else:
                 missing_pairs.append((key, value))
         out = text[start:end]
@@ -337,13 +475,30 @@ def set_scalars(text: str, path: Sequence[str], want: Sequence[tuple[str, str]])
 
     updated = _edit_or_raise(text, tuple(path), _patch, f"{'.'.join(path)} edit rejected")
     for key, value in missing_pairs:
-        line = f"{' ' * child}{key}: {json.dumps(value, ensure_ascii=False)}\n"
+        line = f"{' ' * child}{key}: {_render_scalar(value)}\n"
         updated = _edit_or_raise(
             updated, (*path, key),
             lambda _n, s, _e, ln=line, cur=updated: ("\n" if s and cur[s - 1] != "\n" else "") + ln,
             f"{'.'.join((*path, key))} insert rejected", allow_missing=True,
         )
     return updated
+
+
+def apply_log_retention(text: str, max_total_size_mb: int) -> str:
+    """Set v8 ``observability.logs.logs-max-total-size-mb`` to a native YAML integer without touching other keys."""
+    if isinstance(max_total_size_mb, bool) or not isinstance(max_total_size_mb, int) or max_total_size_mb < 0:
+        raise CpaConfigError("invalid_logs_max_total_size_mb")
+    if not is_v8(text):
+        raise CpaConfigError("cpa_config_not_v8")
+    doc = _parse_yaml_doc(text)
+    if "logs-max-total-size-mb" in doc:
+        raise CpaConfigError("legacy_logs_max_total_size_mb_conflict")
+    return set_scalars(
+        text,
+        ("observability", "logs"),
+        [("logs-max-total-size-mb", max_total_size_mb)],
+        create_missing_parents=True,
+    )
 
 
 # ── Writes ──────────────────────────────────────────────────────────────

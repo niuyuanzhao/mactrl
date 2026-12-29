@@ -778,3 +778,111 @@ def test_cpa_observed_models_settle_unifies_probe_and_timeout(tmp_path: Path) ->
     assert ids_none is None and ok_none is False and no_key_calls == 0
 
 
+def test_cpa_apply_log_retention_and_sync_convergence(tmp_path: Path) -> None:
+    """Declarative observability.logs.logs-max-total-size-mb writes native YAML int, preserves comments/inode, and rejects conflicts."""
+    from mpgateway.cpa import CpaSettings, load_cpa_settings_file
+    from mpgateway.cpa import phases as cpa_phases
+
+    # 1) Missing observability block -> created cleanly with native int, idempotent on second call.
+    edited = cpa_config.apply_log_retention(V8_CONF, 128)
+    parsed = yaml.safe_load(edited)
+    assert parsed["observability"]["logs"]["logs-max-total-size-mb"] == 128
+    assert type(parsed["observability"]["logs"]["logs-max-total-size-mb"]) is int
+    assert cpa_config.apply_log_retention(edited, 128) == edited
+
+    # 2) Existing observability.logs with quoted string "128" or 0 -> rewritten to native int without touching sibling keys/comments.
+    with_obs = (
+        "# header\n"
+        "config-version: 8\n"
+        "observability:\n"
+        "  logs:\n"
+        "    # keep comment\n"
+        "    logging-to-file: true\n"
+        '    logs-max-total-size-mb: "128"\n'
+        "    error-logs-max-files: 10\n"
+    )
+    fixed = cpa_config.apply_log_retention(with_obs, 128)
+    assert fixed != with_obs
+    assert "# keep comment\n" in fixed
+    assert "    logs-max-total-size-mb: 128\n" in fixed
+    assert yaml.safe_load(fixed)["observability"]["logs"]["logging-to-file"] is True
+    assert cpa_config.apply_log_retention(fixed, 128) == fixed
+
+    # 3) Existing observability without logs (or null logs) -> inserts logs block cleanly.
+    obs_no_logs = "config-version: 8\nobservability:\n  pprof:\n    enable: false\n"
+    added_logs = cpa_config.apply_log_retention(obs_no_logs, 64)
+    assert yaml.safe_load(added_logs)["observability"]["logs"]["logs-max-total-size-mb"] == 64
+    assert yaml.safe_load(added_logs)["observability"]["pprof"]["enable"] is False
+    obs_null_logs = "config-version: 8\nobservability:\n  logs:\n"
+    filled_null = cpa_config.apply_log_retention(obs_null_logs, 64)
+    assert yaml.safe_load(filled_null)["observability"]["logs"]["logs-max-total-size-mb"] == 64
+
+    # 4) Rejects non-v8, legacy top-level conflict, and invalid types/negatives.
+    with pytest.raises(cpa_config.CpaConfigError, match="cpa_config_not_v8"):
+        cpa_config.apply_log_retention("logging-to-file: true\n", 128)
+    with pytest.raises(cpa_config.CpaConfigError, match="legacy_logs_max_total_size_mb_conflict"):
+        cpa_config.apply_log_retention("config-version: 8\nlogs-max-total-size-mb: 0\n", 128)
+    for bad in (-1, True, "128"):
+        with pytest.raises(cpa_config.CpaConfigError, match="invalid_logs_max_total_size_mb"):
+            cpa_config.apply_log_retention(V8_CONF, bad)  # type: ignore[arg-type]
+
+    # 5) CpaSettings strict validation & phases flag serialization.
+    cfg = tmp_path / "cpa.yaml"
+    cfg.write_text("cpa_logs_max_total_size_mb: 128\n", encoding="utf-8")
+    loaded = load_cpa_settings_file(cfg)
+    assert loaded.cpa_logs_max_total_size_mb == 128
+    assert "--logs-max-total-size-mb" in cpa_phases.cpa_sync_flags(loaded)
+    with pytest.raises(ValueError):
+        CpaSettings(cpa_logs_max_total_size_mb=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        CpaSettings(cpa_logs_max_total_size_mb=-5)
+
+    # 6) End-to-end cpa_sync --check, apply (inode preserved, mode 0600), and idempotent no-write rerun.
+    conf = tmp_path / "cliproxyapi.conf"
+    conf.write_text(V8_CONF, encoding="utf-8")
+    os.chmod(conf, 0o600)
+    ino_before = conf.stat().st_ino
+    auth = tmp_path / "auth"
+    auth.mkdir()
+    decl = tmp_path / "decl.json"
+    status = tmp_path / "status.json"
+    policy = tmp_path / "policy.json"
+    mgmt = tmp_path / "mgmt.env"
+    base_argv = [
+        "--conf", str(conf), "--auth-dir", str(auth), "--declaration", str(decl),
+        "--status-file", str(status), "--policy", str(policy), "--management-env", str(mgmt),
+        "--logs-max-total-size-mb", "128", "--settle", "0",
+    ]
+    transport = httpx.MockTransport(lambda req: httpx.Response(200, json={"data": []}))
+
+    lines: list[tuple[str, bool]] = []
+    args_check = cpa_sync.build_parser(env={}).parse_args(["--check", *base_argv])
+    assert cpa_sync.run(args_check, out=lambda s, e: lines.append((s, e)), transport=transport) == 0
+    assert any("logs-max-total-size-mb=128" in s for s, _ in lines)
+    assert conf.read_text(encoding="utf-8") == V8_CONF
+
+    lines.clear()
+    args_apply = cpa_sync.build_parser(env={}).parse_args(base_argv)
+    assert cpa_sync.run(args_apply, out=lambda s, e: lines.append((s, e)), transport=transport) == 0
+    assert conf.stat().st_ino == ino_before
+    assert stat.S_IMODE(conf.stat().st_mode) == 0o600
+    assert yaml.safe_load(conf.read_text(encoding="utf-8"))["observability"]["logs"]["logs-max-total-size-mb"] == 128
+    assert any("updated observability.logs.logs-max-total-size-mb to 128" in s for s, _ in lines)
+
+    mtime_after = conf.stat().st_mtime_ns
+    lines.clear()
+    assert cpa_sync.run(args_apply, out=lambda s, e: lines.append((s, e)), transport=transport) == 0
+    assert conf.stat().st_mtime_ns == mtime_after
+    assert not any("updated observability.logs.logs-max-total-size-mb" in s for s, _ in lines)
+
+    # 7) A log cap that cannot be applied is reported but never blocks the token refresh in the same run.
+    conf.write_text(V8_CONF + "logs-max-total-size-mb: 0\n", encoding="utf-8")
+    _auth_file(auth, "codex-a.json", account_id="acct-1", plan="plus", token="fresh", exp=int(time.time()) + 86400)
+    decl.write_text(json.dumps(_decl({"codex/gpt-reserve": _reserve()})), encoding="utf-8")
+    lines.clear()
+    assert cpa_sync.run(args_apply, out=lambda s, e: lines.append((s, e)), transport=transport) == 0
+    written = yaml.safe_load(conf.read_text(encoding="utf-8"))
+    assert any(g["name"].startswith("cpa-upstream-overrides:") for g in written["api-keys"]["codex"])
+    assert "observability" not in written
+    assert ("CPA log retention: not applied (log_retention:legacy_logs_max_total_size_mb_conflict).", True) in lines
+    assert json.loads(status.read_text(encoding="utf-8"))["error"].startswith("log_retention:")

@@ -373,6 +373,77 @@ def test_journal_persists_content_free_rows_and_counts_invalid(tmp_path: Path) -
     assert lines[0]["action"] == "offload" and "at" in lines[0]
     status = journal.persistence_status()
     assert status["written"] == 1 and status["invalid"] == 1 and status["dropped"] == 1
+    assert status["rotations"] == 0 and status["max_file_bytes"] > 0
+
+
+def test_journal_rotates_bounded_tail_and_shrinks_preexisting_oversized_file(tmp_path: Path, monkeypatch) -> None:
+    import stat
+
+    with pytest.raises(ValueError, match="invalid_journal_limits"):
+        Journal(tmp_path / "bad.jsonl", max_file_bytes=0)
+    with pytest.raises(ValueError, match="invalid_journal_limits"):
+        Journal(tmp_path / "bad.jsonl", max_file_bytes=100, keep_bytes=101)
+
+    # 1) Multi-batch writes crossing max_file_bytes rotate atomically with 0600 mode and keep newest complete UTF-8 lines.
+    path = tmp_path / "bounded.jsonl"
+    journal = Journal(path, capacity=64, max_row_bytes=16384, max_file_bytes=700, keep_bytes=360)
+    for idx in range(25):
+        assert journal.append({"seq": idx, "tag": f"中文-{idx:02d}", "pad": "x" * 24}) is True
+        journal.flush(5.0)
+    assert journal.close(3.0) is True
+    assert path.stat().st_size <= 700
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    assert rows and rows[-1]["seq"] == 24
+    assert [r["seq"] for r in rows] == list(range(rows[0]["seq"], 25))
+    assert journal.persistence_status()["rotations"] >= 1
+
+    # 2) Preexisting oversized file with corrupt trailing partial line & bad UTF-8 line converges on first write.
+    pre = tmp_path / "legacy.jsonl"
+    with pre.open("wb") as fh:
+        for idx in range(80):
+            fh.write((json.dumps({"old": idx, "note": "日本語" + str(idx)}) + "\n").encode("utf-8"))
+        fh.write(b"\xff\xfeinvalid-utf8\n")
+        fh.write(b'{"truncated": "no-newline')
+    assert pre.stat().st_size > 2000
+    j2 = Journal(pre, capacity=16, max_row_bytes=16384, max_file_bytes=600, keep_bytes=350)
+    assert j2.append({"fresh": True}) is True
+    j2.flush(5.0)
+    assert j2.close(3.0) is True
+    assert pre.stat().st_size <= 600
+    assert stat.S_IMODE(pre.stat().st_mode) == 0o600
+    rows2 = [json.loads(line) for line in pre.read_text(encoding="utf-8").splitlines()]
+    assert rows2[-1]["fresh"] is True
+    assert all("old" in r or r.get("fresh") is True for r in rows2)
+    assert rows2[-2]["old"] == 79
+    assert j2.persistence_status()["rotations"] == 1
+
+    # 3) Atomic replace failure preserves old file intact, does not raise on append(), and reports via flush()/status.
+    fail_path = tmp_path / "fail.jsonl"
+    original = (json.dumps({"keep": 1}) + "\n") * 20
+    fail_path.write_text(original, encoding="utf-8")
+    j3 = Journal(fail_path, capacity=8, max_row_bytes=16384, max_file_bytes=100, keep_bytes=60)
+    import mpgateway_offload.offload_journal as oj
+    real_replace = oj._atomic_replace
+    monkeypatch.setattr(oj, "_atomic_replace", lambda p, d: (_ for _ in ()).throw(OSError("disk full")))
+    assert j3.append({"new": 2}) is True
+    with pytest.raises(RuntimeError):
+        j3.flush(5.0)
+    assert j3.close(3.0) is True
+    assert fail_path.read_text(encoding="utf-8") == original
+    st3 = j3.persistence_status()
+    assert st3["failures"] == 1 and st3["last_error"] == "OSError" and st3["rotations"] == 0
+
+    # 4) Single batch larger than max_file_bytes keeps newest complete rows fitting within keep_bytes.
+    monkeypatch.setattr(oj, "_atomic_replace", real_replace)
+    big_path = tmp_path / "bigbatch.jsonl"
+    j4 = Journal(big_path, capacity=32, max_row_bytes=16384, max_file_bytes=220, keep_bytes=180)
+    j4._write([{"seq": idx, "msg": "row-" + str(idx)} for idx in range(10)])
+    assert big_path.stat().st_size <= 180
+    rows4 = [json.loads(line) for line in big_path.read_text(encoding="utf-8").splitlines()]
+    assert rows4 and rows4[-1]["seq"] == 9
+    assert [r["seq"] for r in rows4] == list(range(rows4[0]["seq"], 10))
+    assert j4.close(3.0) is True
 
 
 # -- offload_runtime --------------------------------------------------------------------

@@ -32,7 +32,7 @@ from mpcore.fs import write_file_locked
 from . import cpa_auth_policy as policy_mod
 from . import cpa_overrides as overrides
 from . import resolve_cpa_settings, state_dir
-from .cpa_config import CpaConfigError, client_key, write_config
+from .cpa_config import CpaConfigError, apply_log_retention, client_key, write_config
 
 DEFAULT_CONF = "/opt/homebrew/etc/cliproxyapi.conf"
 DEFAULT_CPA_BASE = "http://127.0.0.1:8317"
@@ -173,17 +173,37 @@ def run(args: argparse.Namespace, *, out: Callable[[str, bool], None],
     groups, items = overrides.plan(doc, accounts)
     text = conf.read_text(encoding="utf-8")
     try:
-        new_text = overrides.apply_v8(text, groups, doc)
+        overrides_text = overrides.apply_v8(text, groups, doc)
     except overrides.Invalid as exc:
         error = str(exc)
         if not readonly and previous.get("error") != error:
             _save_status(status_path, {**previous, "error": error})
         out(f"CPA upstream overrides: {exc}; CPA config untouched.", True)
         return 1
+    overrides_changed = overrides_text != text
+    new_text = overrides_text
+    log_cap = getattr(args, "logs_max_total_size_mb", None)
+    log_error: str | None = None
+    if log_cap is not None:
+        try:
+            new_text = apply_log_retention(overrides_text, log_cap)
+        except CpaConfigError as exc:
+            # The same write carries refreshed tokens, so a log cap problem is only reported.
+            log_error = f"log_retention:{exc}"
+    logs_changed = new_text != overrides_text
     changed = new_text != text
     if args.check:
-        out("CPA upstream overrides: " + ("managed groups would be rewritten." if changed
-                                          else "already match the declaration."), False)
+        if overrides_changed and logs_changed:
+            msg = f"managed groups and log retention (logs-max-total-size-mb={log_cap}) would be rewritten."
+        elif overrides_changed:
+            msg = "managed groups would be rewritten."
+        elif logs_changed:
+            msg = f"log retention (logs-max-total-size-mb={log_cap}) would be updated."
+        else:
+            msg = "already match the declaration."
+        out("CPA upstream overrides: " + msg, False)
+        if log_error:
+            out(f"CPA log retention: not applied ({log_error}).", True)
         return 0
     if changed and not readonly:
         try:
@@ -197,13 +217,13 @@ def run(args: argparse.Namespace, *, out: Callable[[str, bool], None],
     ids, _ = observed_models(
         new_text, args.cpa_base,
         accept=lambda obs: _settled(items, _listed(items, obs)),
-        settle_s=args.settle if changed else 0.0,
+        settle_s=args.settle if overrides_changed else 0.0,
         transport=transport, sleep=sleep,
     )
     lists = _listed(items, ids)
 
     status = overrides.status_doc(items, declaration_sha=decl_sha, accounts=accounts, unreadable=unreadable,
-                                  cpa_lists=lists, error=None)
+                                  cpa_lists=lists, error=log_error)
     status["config_written_at"] = (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()) if changed
                                    else previous.get("config_written_at"))
     status["auth_policy"] = {"error": policy_summary["error"],
@@ -225,9 +245,13 @@ def run(args: argparse.Namespace, *, out: Callable[[str, bool], None],
     wrote = _save_status(status_path, status)
     if agent and not wrote:
         return 0
-    if changed:
+    if overrides_changed:
         live = [name for name, state in items.items() if state["rendered"]]
         out("CPA upstream overrides: re-rendered managed groups (" + (", ".join(live) or "none active") + ").", False)
+    if logs_changed:
+        out(f"CPA log retention: updated observability.logs.logs-max-total-size-mb to {log_cap}.", False)
+    if log_error:
+        out(f"CPA log retention: not applied ({log_error}).", True)
     for name, state in status["overrides"].items():
         if state["enabled"] and (state["state"] != "active" or state["cpa_lists"] is False):
             out("CPA upstream overrides: " + _describe(name, state), True)
@@ -235,7 +259,9 @@ def run(args: argparse.Namespace, *, out: Callable[[str, bool], None],
 
 
 def build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentParser:
-    paths = default_paths(env)
+    source = os.environ if env is None else env
+    paths = default_paths(source)
+    settings = resolve_cpa_settings(env=source)
     parser = argparse.ArgumentParser(
         prog="mpclaude-cpa-overrides",
         description=__doc__.splitlines()[0],
@@ -252,6 +278,12 @@ def build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentParse
     parser.add_argument("--management-env", default=str(paths["management_env"]))
     parser.add_argument("--cpa-base", default=DEFAULT_CPA_BASE)
     parser.add_argument("--settle", type=float, default=15.0, help="seconds to wait for CPA's hot reload")
+    parser.add_argument(
+        "--logs-max-total-size-mb",
+        type=int,
+        default=settings.cpa_logs_max_total_size_mb,
+        help="managed observability.logs.logs-max-total-size-mb cap (omit to leave unmanaged)",
+    )
     return parser
 
 

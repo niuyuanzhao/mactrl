@@ -35,9 +35,12 @@ _CPA_SYNC_PATH_FLAGS: tuple[tuple[str, str], ...] = (
 
 
 def cpa_sync_flags(settings: CpaSettings) -> list[str]:
-    """Serialize non-None CPA path settings into ``cpa_sync`` CLI flags from one canonical table."""
-    return [tok for flag, attr in _CPA_SYNC_PATH_FLAGS
-            if (val := getattr(settings, attr)) is not None for tok in (flag, str(val))]
+    """Serialize non-None CPA settings into ``cpa_sync`` CLI flags from one canonical table."""
+    flags = [tok for flag, attr in _CPA_SYNC_PATH_FLAGS
+             if (val := getattr(settings, attr)) is not None for tok in (flag, str(val))]
+    if settings.cpa_logs_max_total_size_mb is not None:
+        flags.extend(("--logs-max-total-size-mb", str(settings.cpa_logs_max_total_size_mb)))
+    return flags
 
 
 def cpa_sync_args(settings: CpaSettings, *extra: str) -> Any:

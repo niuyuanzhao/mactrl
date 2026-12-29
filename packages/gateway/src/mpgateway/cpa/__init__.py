@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, field_validator
 
 from mpcore.launchd import (
     LaunchdAdapter,
@@ -61,6 +61,16 @@ class CpaSettings(BaseModel):
     gateway_client_baseline: Path | None = None
     docker_data_root: Path | None = None
     homebrew_prefix: Path = Path("/opt/homebrew")
+    cpa_logs_max_total_size_mb: int | None = None
+
+    @field_validator("cpa_logs_max_total_size_mb", mode="before")
+    @classmethod
+    def _validate_logs_max_total_size_mb(cls, value: Any) -> int | None:
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError("cpa_logs_max_total_size_mb must be a non-negative integer.")
+        return value
 
 
 def load_cpa_settings_file(path: Path) -> CpaSettings:

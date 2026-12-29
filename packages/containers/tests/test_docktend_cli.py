@@ -333,6 +333,50 @@ def test_template_expansion_in_standalone_stacks_config(tmp_path):
     assert rag.secret_projections[0].secret.location == str(cfg_dir.resolve() / "cpa.env")
 
 
+def test_docker_cleanup_is_a_daily_background_launch_agent(tmp_path, monkeypatch):
+    import plistlib
+    from mpcore.launchd import render_plist_bytes
+    from mpcli.manifest import load_profile
+    from mpcli.plugins import resolve_profile_plugins
+
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    package_dir = Path(__file__).resolve().parents[1]
+    monkeypatch.setenv("MACTRL_SOURCE_DIR", str(package_dir.parents[1]))
+    config = tmp_path / "profiles" / "test.json"
+    config.parent.mkdir()
+    state_dir = tmp_path / "state"
+    anchor_app = tmp_path / "Test Anchor.app"
+    anchor = anchor_app / "Contents/MacOS/test-anchor"
+    config.write_text(json.dumps({
+        "state_dir": str(state_dir),
+        "cache_dir": str(tmp_path / "cache"),
+        "host": {"anchor": {"app_path": str(anchor_app), "executable_name": anchor.name}},
+        "enabled_modules": ["containers"],
+        "plugins": [{"name": "mactrl-docker", "source": f"path:{package_dir}", "module": "containers"}],
+    }))
+    profile = load_profile(config, export_env=False)
+    label = "org.macos-platform.docker-cleanup"
+    entry = next(e for e in resolve_profile_plugins(profile).services if e.spec.label == label)
+    assert entry.owner == "mactrl-docker" and entry.anchored is True
+    assert profile.service_modules[label] == "containers"
+    spec = next(service for service in profile.services if service.label == label)
+    assert spec.domain == "gui" and spec.plist_dir == str(home / "Library/LaunchAgents")
+    plist = plistlib.loads(render_plist_bytes(spec))
+    assert plist["ProgramArguments"] == [
+        str(anchor), "--once", "--", str(home / ".local/bin/mactrl-docker"), "--config",
+        str(config.parent / "../containers/stacks.yaml"), "cleanup", "--light", "--if-running",
+        "--update-lock", str(state_dir / "machine/update.lock"),
+    ]
+    assert plist["StartInterval"] == 86400 and plist["ProcessType"] == "Background"
+    assert plist["RunAtLoad"] is False and plist["KeepAlive"] is False
+    assert plist["StandardOutPath"] == plist["StandardErrorPath"] == str(home / "Library/Logs/mactrl-docker-cleanup.log")
+    env = plist["EnvironmentVariables"]
+    assert env["HOME"] == str(home) and env["LANG"] == "en_US.UTF-8" and env["MACTRL_STATE_DIR"] == str(state_dir)
+    assert env["PATH"].split(":")[0] == str(home / ".local/bin")
+    assert str(home / ".orbstack/bin") in env["PATH"].split(":")
+
+
 def test_d17_uninstall_subcommand_stops_managed_stacks_and_supports_dry_run(tmp_path):
     """P1-19 / D-17: mactrl-docker uninstall stops managed stacks cleanly and plugin manifest declares it."""
     import yaml

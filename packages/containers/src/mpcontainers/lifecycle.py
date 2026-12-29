@@ -8,6 +8,7 @@ import os
 import shutil
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -17,7 +18,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict
 
 from mpcore.credentials import CredentialBroker
-from mpcore.fs import write_file_locked
+from mpcore.fs import file_lock, write_file_locked
 from mpcore.plugin_manifest import iter_source_candidates
 from mpcore.process import ProcessResult, run_argv
 
@@ -786,7 +787,7 @@ class ContainerManager:
         locks = ComposeRunner(self.resolved.lock_dir)
         try:
             removed = prune.down_projects(
-                self._docker, self.context, stray, remove_volumes=remove_volumes,
+                partial(self._docker, client=False), self.context, stray, remove_volumes=remove_volumes,
                 on_removed=lambda project: locks.release_deployment(self.context, project),
             )
         except RuntimeError as exc:
@@ -965,11 +966,51 @@ class ContainerManager:
             migrated_owners=frozenset(legacy.migrated_owners), legacy_project_prefix=legacy.project_prefix,
             keep_legacy_project_images=legacy.keep_project_images)
 
-    def cleanup(self, mode: Literal["light", "deep"] = "deep") -> list[StepResult]:
-        """Remove undeclared platform projects, orphan images and unused resources."""
-        if not self._daemon_ready and not self._daemon_status()[0]:
+    def _prune_unused(self, mode: Literal["light", "deep"]) -> StepResult:
+        failed = prune.prune_unused(partial(self._docker, client=False), self.context, mode)
+        return self._step(f"cleanup:{mode}", "warning" if failed else "ok", "; ".join(failed))
+
+    def cleanup(self, mode: Literal["light", "deep"] = "deep", *, if_running: bool = False,
+                update_lock: Path | None = None) -> list[StepResult]:
+        """Reap retired projects and orphan resources, optionally skipping an offline daemon or active update."""
+        step_name = f"cleanup:{mode}"
+        if if_running and self.context == "orbstack":
+            # Check the host-side state before connecting to the Docker socket.
+            timeout = _TIMEOUTS["probe"]
+            observed = OrbStackAdapter(runner=self._runner(None, timeout, client=False), docker_context=self.context,
+                                       deadline_seconds=timeout).observe(check_docker=False)
+            if not observed.app_running:
+                return [self._step(step_name, "skipped", observed.detail or "OrbStack is not running.")]
+        if (if_running or not self._daemon_ready) and not self._daemon_status()[0]:
+            if if_running:
+                return [self._step(step_name, "skipped", "Docker daemon is not running.")]
             raise ContainersError("Docker daemon is not running.")
         self._daemon_ready = True
+        with ExitStack() as locks:
+            if update_lock is not None and not self.dry_run:
+                try:
+                    locks.enter_context(file_lock(update_lock.expanduser(), blocking=False))
+                except BlockingIOError:
+                    return [self._step(step_name, "skipped", "machine update in progress")]
+            if if_running and not self.dry_run:
+                for stack in self.resolved.enabled_stacks:
+                    if not stack.deploy_hook:
+                        continue
+                    root = self.resolved.deploy_state_root / stack.name
+                    try:
+                        locks.enter_context(file_lock(root / "observer.lock", blocking=False))
+                    except BlockingIOError:
+                        return [self._step(step_name, "skipped", f"deployment in progress: {stack.name}")]
+                    # The release controller keeps this snapshot until the transaction is terminal.
+                    # If interrupted, its rollback image may no longer have a tag or a container reference.
+                    try:
+                        (root / "rollback.json").lstat()
+                    except FileNotFoundError:
+                        continue
+                    return [self._step(step_name, "skipped", f"deployment rollback retained: {stack.name}")]
+            return self._cleanup_resources(mode)
+
+    def _cleanup_resources(self, mode: Literal["light", "deep"]) -> list[StepResult]:
         steps: list[StepResult] = []
         declared = [stack.project_name for stack in self.resolved.enabled_stacks]
         stray_step = self._reap_stray_projects("cleanup:projects", declared, remove_volumes=True, emit_when_empty=True)
@@ -988,8 +1029,9 @@ class ContainerManager:
             whitelist = []
         if whitelist:
             try:
-                deleted, kept, failures = prune.prune_orphan_images(self._docker, self.context, whitelist,
-                                                                   self.image_keep_policy())
+                deleted, kept, failures = prune.prune_orphan_images(
+                    partial(self._docker, client=False), self.context, whitelist, self.image_keep_policy(),
+                )
             except RuntimeError as exc:
                 raise ContainersError(str(exc)) from None
             detail = "; ".join(filter(None, [f"removed {', '.join(deleted)}" if deleted else "",
@@ -998,8 +1040,7 @@ class ContainerManager:
                                     detail))
         elif not any(step.name == "cleanup:images" for step in steps):
             steps.append(self._step("cleanup:images", "warning", "no declared images; skipped image pruning"))
-        failed = prune.prune_unused(self._docker, self.context, mode)
-        steps.append(self._step(f"cleanup:{mode}", "warning" if failed else "ok", "; ".join(failed)))
+        steps.append(self._prune_unused(mode))
         return steps
 
     def upgrade(self, names: Sequence[str] = ()) -> list[StepResult]:
@@ -1017,11 +1058,14 @@ class ContainerManager:
             else:
                 steps.append(self._step("frontdoor-recover", "skipped", f"{front.name} not deployed; run bootstrap"))
         running = []
+        changed = False
         for stack in selected:
             if stack.policy == "manual-build":
                 steps.append(self._step(f"images:{stack.name}", "skipped", "manually maintained stack"))
                 continue
-            steps += self.prepare_images(stack)
+            image_steps = self.prepare_images(stack)
+            steps += image_steps
+            changed = changed or any(step.status == "changed" for step in image_steps)
             if self.is_running(stack):
                 running.append(stack)
         if not names:
@@ -1032,8 +1076,13 @@ class ContainerManager:
         for stack in running:
             if not self.dry_run:
                 self.reserve(stack)
-            steps.append(self.replace(stack))
+            replacement = self.replace(stack)
+            steps.append(replacement)
+            changed = changed or replacement.status == "changed"
         if not names:
             steps += self.cleanup("light")
+        elif changed and not self.dry_run:
+            # Targeted upgrades must not reap projects or remove tagged images.
+            steps.append(self._prune_unused("light"))
         steps += self.verify_health()
         return steps

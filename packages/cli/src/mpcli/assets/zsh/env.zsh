@@ -16,6 +16,24 @@ if [[ -n "${MACTRL_UCP_EGRESS_PROXY:-}" ]]; then
     unset MACTRL_UCP_EGRESS_PROXY
 fi
 
+# Point shells at the mactrl-managed Rust toolchain when present so `rustc`/`cargo`
+# do not lazily initialize a second copy under ~/.rustup.
+if [[ -z "${RUSTUP_HOME:-}" && -d "$HOME/.local/share/rust/rustup" ]]; then
+    export RUSTUP_HOME="$HOME/.local/share/rust/rustup"
+fi
+if [[ -z "${CARGO_HOME:-}" && -d "$HOME/.local/share/rust/cargo" ]]; then
+    export CARGO_HOME="$HOME/.local/share/rust/cargo"
+fi
+
+# Expose the shared Lean 4 + Mathlib sandbox when present so projects can reuse it
+# instead of cloning a separate multi-GB Mathlib tree per repo.
+_mactrl_lean_sandbox="${MACTRL_STATE_DIR:-$HOME/Library/Application Support/mactrl}/workspace/lean-sandbox"
+if [[ -z "${MACTRL_LEAN_SANDBOX:-}" && -d "$_mactrl_lean_sandbox/.lake/packages" ]]; then
+    export MACTRL_LEAN_SANDBOX="$_mactrl_lean_sandbox"
+    export MACTRL_LEAN_PACKAGES="${MACTRL_LEAN_PACKAGES:-$_mactrl_lean_sandbox/.lake/packages}"
+fi
+unset _mactrl_lean_sandbox
+
 # update: single entry point for machine maintenance (`mactrl update`).
 # Bare `update` or flags (`--dry-run`, `--only`, ...) run `mactrl sync`;
 # `update <name> ...` runs one built-in or plugin command. Interactive shells

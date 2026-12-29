@@ -39,6 +39,34 @@ services:
     stdout_path: "{home}/Library/Logs/ucp-frontdoor-autorecover.log"
     stderr_path: "{home}/Library/Logs/ucp-frontdoor-autorecover.log"
     plist_dir: "{home}/Library/LaunchAgents"
+  - label: org.macos-platform.docker-cleanup
+    domain: gui
+    anchored: true
+    module: containers
+    program_arguments:
+      - "{anchor}"
+      - "--once"
+      - "--"
+      - "{local_bin}/mactrl-docker"
+      - "--config"
+      - "{vars.docker_config}"
+      - cleanup
+      - "--light"
+      - "--if-running"
+      - "--update-lock"
+      - "{state_dir}/machine/update.lock"
+    environment_variables:
+      HOME: "{home}"
+      LANG: en_US.UTF-8
+      PATH: "{local_bin}:{home}/.orbstack/bin:/Applications/OrbStack.app/Contents/MacOS/xbin:{brew_prefix}/bin:{brew_prefix}/sbin:/usr/bin:/bin:/usr/sbin:/sbin"
+      MACTRL_STATE_DIR: "{state_dir}"
+    start_interval: 86400
+    process_type: Background
+    run_at_load: false
+    keep_alive: false
+    stdout_path: "{home}/Library/Logs/mactrl-docker-cleanup.log"
+    stderr_path: "{home}/Library/Logs/mactrl-docker-cleanup.log"
+    plist_dir: "{home}/Library/LaunchAgents"
 phases:
   - name: docker
     kind: step

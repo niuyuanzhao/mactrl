@@ -432,9 +432,10 @@ def test_real_slimmed_workstation_yaml_resolves_all_plugin_services_and_56_phase
     profile = load_profile(ws_path, export_env=False)
     resolved = resolve_profile_plugins(profile)
 
-    # 12 plugin-owned LaunchAgents/LaunchDaemons including rime-rerank, plus the personal ones the profile names.
+    # 13 plugin-owned LaunchAgents/LaunchDaemons including docker-cleanup and rime-rerank, plus the personal ones the profile names.
     expected_labels = {
         "org.macos-platform.frontdoor-autorecover",
+        "org.macos-platform.docker-cleanup",
         "org.macos-platform.cpa-overrides",
         "org.macos-platform.workspace",
         "org.macos-platform.codeserver",

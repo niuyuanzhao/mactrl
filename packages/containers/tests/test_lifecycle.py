@@ -322,6 +322,55 @@ def test_upgrade_recovers_frontdoor_then_prepares_images_then_replaces_through_t
     assert [step.name for step in manager.steps][-1] == "health:gateway"
 
 
+@pytest.mark.parametrize("build, running, unchanged, dry_run, prune_expected", [
+    pytest.param(True, True, False, False, True, id="build-and-replace"),
+    pytest.param(True, False, False, False, True, id="build-only"),
+    pytest.param(False, True, False, False, True, id="replace-only"),
+    pytest.param(False, True, True, False, False, id="unchanged"),
+    pytest.param(True, True, False, True, False, id="dry-run"),
+])
+def test_targeted_upgrade_only_prunes_dangling_images_and_old_cache_after_changes(
+    tmp_path, monkeypatch, build, running, unchanged, dry_run, prune_expected,
+):
+    manager, fake = make_manager(tmp_path, None, {**GATEWAY, "search-rag": {"enabled": True}}, dry_run=dry_run)
+    base = responder(manager.resolved.data_root, running=("gateway",) if running else ())
+
+    def respond(argv):
+        if argv[:2] == [HOOK, "drain-update"] and unchanged:
+            return b'{"event":"deployment_result","phase":"unchanged"}'
+        if argv[3:4] == ["images"]:
+            return b"mactrl/gateway:local\nsearch-rag:previous\nunrelated:stopped\n"
+        return base(argv)
+
+    fake.respond = respond
+    fixed_fingerprint(monkeypatch)
+    if not build:
+        BuildRecordStore(manager.resolved.build_record_dir).write(
+            "gateway", BuildRecord(fingerprint=FP, image_ids=[IMAGE_ID], built_at=NOW - DAY),
+        )
+    with manager:
+        steps = manager.upgrade(["gateway"])
+
+    assert not fake.matching(lambda argv: stack_of(argv) not in (None, "gateway"))
+    assert not fake.matching(lambda argv: argv[3:4] in (["images"], ["rmi"]) or is_compose(argv, "down"))
+    assert not fake.matching(lambda argv: argv[3:4] == ["ps"] and "--format" in argv)
+    prunes = fake.matching(lambda argv: len(argv) > 4 and argv[4] == "prune")
+    if prune_expected:
+        assert prunes == [
+            ["docker", "--context", "orbstack", "image", "prune", "--force"],
+            ["docker", "--context", "orbstack", "builder", "prune", "--force", "--filter", "until=72h"],
+        ]
+        assert [step.name for step in steps if step.name.startswith("cleanup:")] == ["cleanup:light"]
+        image_prune = fake.index(lambda argv: argv == prunes[0])
+        if build:
+            assert fake.index(lambda argv: is_compose(argv, "build", "--pull")) < image_prune
+        if running:
+            assert fake.index(lambda argv: argv[:2] == [HOOK, "drain-update"]) < image_prune
+    else:
+        assert prunes == []
+        assert not any(step.name.startswith("cleanup:") for step in steps)
+
+
 def test_bootstrap_and_deploy_controls_use_the_release_controller_actions(tmp_path):
     manager, fake = make_manager(tmp_path, None, {**GATEWAY, "search-rag": {"enabled": True}})
     fake.respond = responder(manager.resolved.data_root)
@@ -407,7 +456,7 @@ def test_failed_hook_stops_the_update_with_its_output(tmp_path, monkeypatch):
     monkeypatch.setattr(lifecycle, "link_orbstack_cli", lambda app, home: [])
     with manager, pytest.raises(ContainersError, match="drain_timeout"):
         manager.upgrade()
-    assert not fake.matching(lambda argv: argv[3:5] == ["system", "prune"])
+    assert not fake.matching(lambda argv: "prune" in argv)
 
 
 def test_health_failure_reports_frontdoor_status_found_by_labels(tmp_path, monkeypatch):

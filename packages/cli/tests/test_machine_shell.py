@@ -78,6 +78,60 @@ def test_non_interactive_zsh_gets_local_bin_first_and_the_update_function(env):
     assert lines[4] == str(env["profile_file"])
 
 
+@pytest.mark.skipif(shutil.which("zsh") is None, reason="zsh is required")
+def test_env_zsh_exports_managed_rust_and_shared_lean_when_present_and_respects_overrides(env):
+    shell.run_zsh_phase(env["profile"], dry_run=False, runner=FakeRunner())
+    probe_cmd = (
+        'print -r -- "RUSTUP=${RUSTUP_HOME:-}"; '
+        'print -r -- "CARGO=${CARGO_HOME:-}"; '
+        'print -r -- "LEAN_SB=${MACTRL_LEAN_SANDBOX:-}"; '
+        'print -r -- "LEAN_PKGS=${MACTRL_LEAN_PACKAGES:-}"'
+    )
+    # Neither directory exists yet: nothing is exported.
+    absent = subprocess.run(
+        ["/bin/zsh", "-c", probe_cmd],
+        env={"HOME": str(env["home"]), "PATH": "/usr/bin:/bin"},
+        capture_output=True, text=True, timeout=30, check=True,
+    ).stdout.splitlines()
+    assert absent == ["RUSTUP=", "CARGO=", "LEAN_SB=", "LEAN_PKGS="]
+
+    # Create managed Rust and shared Lean sandbox dirs: env.zsh exposes both.
+    rustup = env["home"] / ".local" / "share" / "rust" / "rustup"
+    cargo = env["home"] / ".local" / "share" / "rust" / "cargo"
+    lean_pkgs = env["tmp"] / "state" / "workspace" / "lean-sandbox" / ".lake" / "packages"
+    for directory in (rustup, cargo, lean_pkgs):
+        directory.mkdir(parents=True)
+    present = subprocess.run(
+        ["/bin/zsh", "-c", probe_cmd],
+        env={"HOME": str(env["home"]), "PATH": "/usr/bin:/bin"},
+        capture_output=True, text=True, timeout=30, check=True,
+    ).stdout.splitlines()
+    assert present == [
+        f"RUSTUP={rustup}",
+        f"CARGO={cargo}",
+        f"LEAN_SB={lean_pkgs.parents[1]}",
+        f"LEAN_PKGS={lean_pkgs}",
+    ]
+
+    # Explicit user overrides are preserved.
+    overridden = subprocess.run(
+        ["/bin/zsh", "-c", probe_cmd],
+        env={
+            "HOME": str(env["home"]),
+            "PATH": "/usr/bin:/bin",
+            "RUSTUP_HOME": "/custom/rustup",
+            "MACTRL_LEAN_SANDBOX": "/custom/lean",
+        },
+        capture_output=True, text=True, timeout=30, check=True,
+    ).stdout.splitlines()
+    assert overridden == [
+        "RUSTUP=/custom/rustup",
+        f"CARGO={cargo}",
+        "LEAN_SB=/custom/lean",
+        "LEAN_PKGS=",
+    ]
+
+
 def test_aliases_are_quoted_for_zsh(env):
     rendered = shell.render_aliases({"vi": "vim", "say": "echo 'x'"})
     assert "alias vi=vim" in rendered and "alias say='echo '\"'\"'x'\"'\"''" in rendered

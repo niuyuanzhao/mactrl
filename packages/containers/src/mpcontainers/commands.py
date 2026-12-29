@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 from collections.abc import Callable, Sequence
+from pathlib import Path
 from typing import TextIO
 
 from .lifecycle import ContainerManager, StepResult
@@ -52,7 +53,11 @@ def _parser(name: str) -> argparse.ArgumentParser:
             help="Cold-start bootstrap when no legacy incumbent container is running.",
         )
     elif name == "cleanup":
-        parser.add_argument("--light", action="store_true")
+        parser.add_argument("--light", action="store_true",
+                            help="Limit unused-resource pruning to dangling images and old build cache.")
+        parser.add_argument("--if-running", action="store_true",
+                            help="Skip successfully if Docker is not already running.")
+        parser.add_argument("--update-lock", type=Path, help="Hold this machine update lock or skip if it is busy.")
     return parser
 
 
@@ -93,7 +98,8 @@ def _dispatch(manager: ContainerManager, name: str, args: argparse.Namespace, ou
         "up": lambda: manager.up(args.stacks),
         "down": lambda: manager.down(args.stacks),
         "unlock": lambda: manager.unlock(args.stacks),
-        "cleanup": lambda: manager.cleanup("light" if args.light else "deep"),
+        "cleanup": lambda: manager.cleanup("light" if args.light else "deep", if_running=args.if_running,
+                                           update_lock=args.update_lock),
         "up-service": lambda: manager.up_service(args.stack, args.service),
         "sync-secrets": lambda: manager.project_secrets(args.stack),
         "frontdoor-recover": manager.frontdoor_recover,

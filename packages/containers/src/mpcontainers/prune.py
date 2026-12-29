@@ -176,11 +176,13 @@ def prune_orphan_images(
 
 
 def prune_unused(docker: DockerCall, context: str, mode: Literal["light", "deep"]) -> list[str]:
-    """System, volume and BuildKit prunes; light keeps cache newer than 72 hours. Returns failed commands."""
+    """Prune dangling images and old build cache in light mode; return failed commands."""
     base = ["docker", "--context", context]
-    commands = [[*base, "system", "prune", "--force"], [*base, "volume", "prune", "--force"]]
     if mode == "light":
-        commands.append([*base, "builder", "prune", "--force", "--filter", "until=72h"])
+        # System prune also deletes stopped containers and prunes build cache without the age filter.
+        commands = [[*base, "image", "prune", "--force"],
+                    [*base, "builder", "prune", "--force", "--filter", "until=72h"]]
     else:
-        commands.append([*base, "builder", "prune", "--all", "--force"])
+        commands = [[*base, "system", "prune", "--force"], [*base, "volume", "prune", "--force"],
+                    [*base, "builder", "prune", "--all", "--force"]]
     return [" ".join(argv[3:]) for argv in commands if not _ok(docker(argv, 600))]

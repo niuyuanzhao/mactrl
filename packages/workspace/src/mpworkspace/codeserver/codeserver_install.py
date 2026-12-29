@@ -30,7 +30,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 import yaml
 
-from mpcore.fs import remove_path_safe as _remove_path_safe, write_file_locked
+from mpcore.fs import file_lock, remove_path_safe as _remove_path_safe, write_file_locked
 from mpcore.paths import default_cache_dir_str, default_state_dir_str
 from mpcore.reconcile import PlanAction
 
@@ -230,6 +230,24 @@ class InstallResult:
         return self.downloaded or self.flipped or self.config_written
 
 
+def _sweep_leftovers(dist_root: Path, cache: Path, *, dry_run: bool = False) -> list[str]:
+    """Remove (or list in dry_run) crashed code-server staging/download leftovers without following symlinks."""
+    found: list[str] = []
+    if dist_root.is_dir() and not dist_root.is_symlink():
+        for entry in sorted(dist_root.iterdir(), key=lambda p: p.name):
+            if entry.name.startswith((".stage-", ".current-")):
+                found.append(entry.name)
+                if not dry_run:
+                    _remove_path_safe(entry)
+    if cache.is_dir() and not cache.is_symlink():
+        for entry in sorted(cache.iterdir(), key=lambda p: p.name):
+            if entry.name.startswith("code-server-") and entry.name.endswith((".tar.gz", ".part")):
+                found.append(entry.name)
+                if not dry_run:
+                    _remove_path_safe(entry)
+    return found
+
+
 def install(
     settings: CodeServerSettings,
     *,
@@ -239,24 +257,34 @@ def install(
     dry_run: bool = False,
     machine: str | None = None,
 ) -> InstallResult:
-    """Download (when needed), verify, unpack, flip `current`, prune, and render the config."""
+    """Download (when needed), verify, unpack, flip `current`, prune versions and crash leftovers, and render config."""
     release = resolve_release(settings, home=home, fetch_json=fetch_json, machine=machine)
     dist_root = _expand(settings.dist_root, home)
+    cache_dir = _expand(settings.cache_dir, home)
     result = InstallResult(release.version, notes=[release.note] if release.note else [])
     target = dist_root / release.version
     if not target.is_dir():
         if release.sha256 is None or release.url is None:
             raise RuntimeError(f"no checksum for {release.version}; refusing to download")
         result.downloaded = True
-        if not dry_run:
-            _download_verified(release, dist_root, _expand(settings.cache_dir, home), download)
     if dry_run:
         result.flipped = installed_version(settings, home) != release.version
         result.config_written = _config_differs(settings, home)
+        result.pruned = _sweep_leftovers(dist_root, cache_dir, dry_run=True)
         return result
-    result.flipped = flip_current(dist_root, release.version)
-    result.pruned = prune_versions(dist_root, keep_old=settings.keep_old,
-                                   protect={release.version, installed_version(settings, home) or ""})
+    with file_lock(dist_root / ".install.lock"):
+        leftovers = _sweep_leftovers(dist_root, cache_dir, dry_run=False)
+        if not target.is_dir():
+            result.downloaded = True
+            _download_verified(release, dist_root, cache_dir, download)
+        else:
+            result.downloaded = False
+        result.flipped = flip_current(dist_root, release.version)
+        result.pruned = leftovers + prune_versions(
+            dist_root,
+            keep_old=settings.keep_old,
+            protect={release.version, installed_version(settings, home) or ""},
+        )
     rendered = render_config(settings, home)
     if _config_differs(settings, home):
         problem = config_exposure_problem(rendered)
@@ -276,24 +304,29 @@ def _download_verified(release: Release, dist_root: Path, cache: Path, download:
     cache.mkdir(parents=True, exist_ok=True)
     archive = cache / f"code-server-{release.version}.tar.gz"
     partial = archive.with_suffix(".part")
-    download(release.url or "", partial)
-    with partial.open("rb") as handle:
-        got = hashlib.file_digest(handle, "sha256").hexdigest()
-    if got != release.sha256:
-        partial.unlink(missing_ok=True)
-        raise ValueError(f"checksum mismatch for {release.version}: expected {release.sha256}, got {got}")
-    os.replace(partial, archive)
-    dist_root.mkdir(parents=True, exist_ok=True)
-    staging = Path(tempfile.mkdtemp(prefix=".stage-", dir=dist_root))
+    staging: Path | None = None
     try:
+        _remove_path_safe(partial)
+        download(release.url or "", partial)
+        if partial.is_symlink():
+            raise ValueError(f"download target for {release.version} must not be a symlink")
+        with partial.open("rb") as handle:
+            got = hashlib.file_digest(handle, "sha256").hexdigest()
+        if got != release.sha256:
+            raise ValueError(f"checksum mismatch for {release.version}: expected {release.sha256}, got {got}")
+        os.replace(partial, archive)
+        dist_root.mkdir(parents=True, exist_ok=True)
+        staging = Path(tempfile.mkdtemp(prefix=".stage-", dir=dist_root))
         top = safe_extract(archive, staging)
         node = top / "lib" / "node"
         if not node.is_file() or not os.access(node, os.X_OK):
             raise ValueError("the archive has no bundled lib/node; the upstream layout changed")
         os.replace(top, dist_root / release.version)
     finally:
-        shutil.rmtree(staging, ignore_errors=True)
-        archive.unlink(missing_ok=True)
+        if staging is not None:
+            _remove_path_safe(staging)
+        _remove_path_safe(partial)
+        _remove_path_safe(archive)
 
 
 def _config_differs(settings: CodeServerSettings, home: Path) -> bool:

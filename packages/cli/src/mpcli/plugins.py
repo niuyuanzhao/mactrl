@@ -10,6 +10,7 @@ and inventory providers. Nothing in `mpcli` hardcodes external product names or 
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 import graphlib
 import heapq
@@ -21,6 +22,7 @@ import re
 import shutil
 import sys
 import tempfile
+import time
 import tomllib
 from typing import Any, Literal, TypeVar
 
@@ -31,7 +33,7 @@ from packaging.version import InvalidVersion, Version
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 import yaml
 
-from mpcore.fs import ensure_local, stat_passive, write_file_locked
+from mpcore.fs import ensure_local, file_lock, remove_path_safe, stat_passive, write_file_locked
 from mpcore.launchd import ServiceSpec
 from mpcore.paths import brew_prefix, cache_dir as core_cache_dir, plugin_cache_dir, profile_env_vars, state_dir as core_state_dir
 from mpcore.plugin_manifest import SourceObservation, SourceRoots, expand_templates, observe_plugin_source
@@ -1810,6 +1812,8 @@ def run_plugin_uninstall(
 
 
 _FETCHED_REF_FILE = "mactrl-fetched-ref"
+_PLUGIN_STAGING_PREFIX = ".staging-"
+_PLUGIN_STAGING_MAX_AGE_S = 60 * 60
 
 
 def _checkout_ref_marker(checkout: Path) -> Path:
@@ -1871,7 +1875,7 @@ def _clone_plugin_atomically(
 
     Returns an error string on failure (leaving no partial `<owner>__<repo>/.git` behind), or None on success.
     """
-    staging_parent = Path(tempfile.mkdtemp(prefix=f".staging-{checkout.name}-", dir=cache_root))
+    staging_parent = Path(tempfile.mkdtemp(prefix=f"{_PLUGIN_STAGING_PREFIX}{checkout.name}-", dir=cache_root))
     staging_repo = staging_parent / "repo"
     try:
         cloned = runner(
@@ -1983,10 +1987,32 @@ def converge_git_checkouts(
     return CheckoutOutcome(tuple(actions), tuple(warnings), tuple(failures), tuple(stale_offline), updated_any)
 
 
+def _prune_plugin_staging(entries: Iterable[Path], *, dry_run: bool) -> tuple[list[str], list[str]]:
+    """Report or remove old staging entries; mutating callers hold the plugins cache lock."""
+    cutoff = time.time() - _PLUGIN_STAGING_MAX_AGE_S
+    actions: list[str] = []
+    warnings: list[str] = []
+    for entry in entries:
+        if not entry.name.startswith(_PLUGIN_STAGING_PREFIX):
+            continue
+        try:
+            if entry.lstat().st_mtime >= cutoff:
+                continue
+            if dry_run:
+                actions.append(f"prune stale plugin staging {entry}")
+            elif remove_path_safe(entry):
+                actions.append(f"pruned stale plugin staging {entry}")
+        except FileNotFoundError:
+            continue  # An unlocked dry run can race with checkout publication.
+        except OSError as exc:
+            warnings.append(f"could not prune stale plugin staging {entry}: {exc}")
+    return actions, warnings
+
+
 def run_fetch_plugins_phase(
     profile: Any, *, dry_run: bool, runner: Runner | None = None, only: Sequence[str] = (),
 ) -> PhaseResult:
-    """Clone or update cached `github:` plugins under `<cache_dir>/plugins/` before brew/python sync."""
+    """Update cached `github:` plugins and sweep stale clone staging before brew/python sync."""
     enabled_modules = set(getattr(profile, "enabled_modules", ()) or ())
     cache_root, run, only_set = plugin_cache_root(profile), (system_runner if runner is None else runner), set(only)
     active_checkout_names: set[str] = set()
@@ -2006,24 +2032,44 @@ def run_fetch_plugins_phase(
             display, f"https://github.com/{owner}/{repo}.git", _github_checkout_dir(cache_root, owner, repo),
             ref=ref, label=f"{display} ({owner}/{repo}@{ref})", atomic_clone=True, allow_stale_offline=True,
         ))
-    prunes = [
-        (entry, f"prune unreferenced plugin cache {entry}")
-        for entry in (sorted(cache_root.iterdir()) if (not only_set and cache_root.is_dir()) else ())
-        if entry.is_dir() and not entry.name.startswith(".") and "__" in entry.name and entry.name not in active_checkout_names
-    ]
-    if not targets and not prunes:
+    if cache_root.is_symlink():
+        return PhaseResult(name="plugins-fetch", status="failed", exit_code=1,
+                           message=f"Refusing symlinked plugins cache: {cache_root}")
+    if not targets and not cache_root.is_dir():
         return PhaseResult(name="plugins-fetch", status="ok", message="No remote GitHub plugins to fetch.")
-    outcome = converge_git_checkouts(targets, root=cache_root, dry_run=dry_run, runner=run, prune_candidates=prunes)
+    # Share the lock across `sync` and standalone `plugin update` without creating it in dry runs.
+    staging_actions: list[str] = []
+    staging_warnings: list[str] = []
+    try:
+        with nullcontext() if dry_run else file_lock(cache_root.with_name(".plugins.lock")):
+            if cache_root.is_symlink():
+                raise OSError(f"Refusing symlinked plugins cache: {cache_root}")
+            entries = sorted(cache_root.iterdir()) if cache_root.is_dir() else []
+            staging_actions, staging_warnings = _prune_plugin_staging(entries, dry_run=dry_run)
+            prunes = [
+                (entry, f"prune unreferenced plugin cache {entry}")
+                for entry in entries if not only_set
+                if not entry.name.startswith(".") and "__" in entry.name
+                and entry.name not in active_checkout_names and entry.is_dir()
+            ]
+            outcome = converge_git_checkouts(targets, root=cache_root, dry_run=dry_run, runner=run, prune_candidates=prunes)
+    except (OSError, ValueError) as exc:
+        return PhaseResult(name="plugins-fetch", status="failed", message=str(exc), exit_code=1,
+                           actions=tuple(staging_actions), warnings=tuple(staging_warnings))
+    actions = (*staging_actions, *outcome.actions)
+    warnings = (*staging_warnings, *outcome.warnings)
     details: dict[str, Any] = {"stale_offline": list(outcome.stale_offline)} if outcome.stale_offline else {}
     if outcome.failures:
         return PhaseResult(name="plugins-fetch", status="failed", message="; ".join(outcome.failures),
-                           actions=outcome.actions, warnings=outcome.warnings, details=details, exit_code=1)
+                           actions=actions, warnings=warnings, details=details, exit_code=1)
+    changed = outcome.updated_any or bool(staging_actions) or (dry_run and bool(actions))
+    message = ""
     if outcome.stale_offline:
-        return PhaseResult(name="plugins-fetch", status="changed" if outcome.updated_any else "ok",
-                           message=f"stale/offline: using cached checkout(s) for {', '.join(outcome.stale_offline)}",
-                           actions=outcome.actions, warnings=outcome.warnings, details=details)
-    return PhaseResult(name="plugins-fetch", status="changed" if (outcome.updated_any or (dry_run and outcome.actions)) else "ok",
-                       actions=outcome.actions, warnings=outcome.warnings, details=details)
+        message = f"stale/offline: using cached checkout(s) for {', '.join(outcome.stale_offline)}"
+    elif not targets and not actions:
+        message = "No remote GitHub plugins to fetch."
+    return PhaseResult(name="plugins-fetch", status="changed" if changed else "ok", message=message,
+                       actions=actions, warnings=warnings, details=details)
 
 
 def _profile_codec(path: Path) -> Literal["yaml", "json", "toml"]:

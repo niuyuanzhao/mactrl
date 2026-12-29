@@ -10,18 +10,18 @@ import hashlib
 import os
 from pathlib import Path
 import shlex
-import shutil
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
-from mpcore.fs import write_file_locked
+from mpcore.fs import remove_path_safe, write_file_locked
 from mpcore.process import ProcessResult
 
 from .app_installer import InstallError, bundle_id, find_app, mounted_dmg, swap_in
 
 MANAGED_BY = "pake-sync"
 PAKE_BUNDLE_PREFIX = "com.pake."
+_BUILD_OUTPUT_DEPTH = 3
 _ICON_SUFFIX = {"data:image/png": ".png", "data:image/jpeg": ".jpg", "data:image/jpg": ".jpg"}
 StreamRunner = Callable[..., ProcessResult]
 
@@ -108,8 +108,26 @@ def materialize_icon(icon: str, work: Path) -> tuple[str | None, str | None]:
     except (binascii.Error, ValueError):
         return None, "invalid base64 icon; --icon skipped"
     path = work / f"icon{suffix}"
-    path.write_bytes(data)
+    write_file_locked(path, data)
     return str(path), None
+
+
+def _build_artifacts(work: Path) -> list[Path]:
+    """Find bundle and image outputs without traversing symlinks or descending into bundles."""
+    artifacts: list[Path] = []
+    level = [work]
+    for _ in range(_BUILD_OUTPUT_DEPTH):
+        following: list[Path] = []
+        for directory in level:
+            if directory.is_symlink():
+                raise OSError(f"Refusing symlinked Pake work directory: {directory}")
+            for child in sorted(directory.iterdir()):
+                if child.suffix in {".app", ".dmg"}:
+                    artifacts.append(child)
+                elif not child.is_symlink() and child.is_dir():
+                    following.append(child)
+        level = following
+    return artifacts
 
 
 class PakeBuilder:
@@ -130,14 +148,16 @@ class PakeBuilder:
         return not ((self.apps_dir / f"{app.name}.app").is_dir() and record is not None and record.sig == sig)
 
     def build(self, app: PakeApp, sig: str) -> PakeOutcome:
-        """Run pake (app target only), locate the bundle, and replace the installed copy."""
+        """Build and install an app, retaining staging outputs only until success or its next rebuild."""
+        if not app.name or Path(app.name).name != app.name or app.name in {".", ".."}:
+            raise OSError(f"Invalid Pake app name: {app.name!r}")
         work = self.work_root / app.name
+        for directory in (self.work_root, work):
+            if directory.is_symlink():
+                raise OSError(f"Refusing symlinked Pake work directory: {directory}")
         work.mkdir(parents=True, exist_ok=True)
-        for leftover in [*work.glob("*.app"), *work.glob("*.dmg"), *work.glob("*/*.app"), *work.glob("*/*.dmg")]:
-            if leftover.is_symlink() or not leftover.is_dir():
-                leftover.unlink(missing_ok=True)
-            else:
-                shutil.rmtree(leftover)
+        for leftover in _build_artifacts(work):
+            remove_path_safe(leftover)
         icon_arg, warning = materialize_icon(app.icon, work)
         # `--targets app` avoids the DMG step, whose Finder scripting hangs without a GUI session;
         # user flags come last so an explicit --targets wins.
@@ -147,7 +167,7 @@ class PakeBuilder:
         result = self._runner(argv, cwd=work, env=self._env, capture=False)
         if result.timed_out or result.returncode != 0:
             return PakeOutcome(app.name, "failed", "pake build failed")
-        built = find_app(work, "*.app", max_depth=3) or self._app_from_dmg(work)
+        built = find_app(work, "*.app", max_depth=_BUILD_OUTPUT_DEPTH) or self._app_from_dmg(work)
         if built is None:
             return PakeOutcome(app.name, "failed", "no .app produced")
         target = self.apps_dir / f"{app.name}.app"
@@ -159,20 +179,29 @@ class PakeBuilder:
             return PakeOutcome(app.name, "failed", f"could not copy the app into {self.apps_dir}")
         record = PakeRecord(managed_by=MANAGED_BY, sig=sig, name=app.name, url=app.url)
         write_file_locked(_record_path(self.state_dir, app.name), record.model_dump_json().encode("utf-8"))
-        return PakeOutcome(app.name, "built", warning or "")
+        warnings = [warning] if warning else []
+        try:
+            for artifact in _build_artifacts(work):
+                remove_path_safe(artifact)
+        except OSError as exc:
+            warnings.append(f"could not clean Pake build artifacts in {work}: {exc}")
+        return PakeOutcome(app.name, "built", "; ".join(warnings))
 
     def _app_from_dmg(self, work: Path) -> Path | None:
         """Older pake versions only emit a DMG: copy the bundle out of it (legacy fallback)."""
-        dmgs = sorted(work.glob("*.dmg")) + sorted(work.glob("*/*.dmg")) + sorted(work.glob("*/*/*.dmg"))
-        if not dmgs:
+        dmg = next((path for path in _build_artifacts(work)
+                    if path.suffix == ".dmg" and not path.is_symlink() and path.is_file()), None)
+        if dmg is None:
             return None
         try:
-            with mounted_dmg(dmgs[0], lambda cmd: self._runner(list(cmd), capture=True), quiet=True) as mount:
+            with mounted_dmg(dmg, lambda cmd: self._runner(list(cmd), capture=True), quiet=True) as mount:
                 inner = find_app(mount, "*.app", max_depth=2)
                 if inner is None:
                     return None
-                copied = self._runner(["/usr/bin/ditto", str(inner), str(work / inner.name)], capture=True)
-                return work / inner.name if not copied.timed_out and copied.returncode == 0 else None
+                destination = work / inner.name
+                remove_path_safe(destination)
+                copied = self._runner(["/usr/bin/ditto", str(inner), str(destination)], capture=True)
+                return destination if not copied.timed_out and copied.returncode == 0 else None
         except InstallError:
             return None
 

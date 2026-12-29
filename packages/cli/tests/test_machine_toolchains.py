@@ -48,7 +48,7 @@ def _interpreter(home: Path, version: str) -> Path:
     return exe
 
 
-def _uv(home, target, *, check_fails=False):
+def _uv(home, target, *, check_fails=False, clean_reply=0):
     def find(argv, _):
         return result(argv, stdout=str(target) + "\n")
 
@@ -58,10 +58,11 @@ def _uv(home, target, *, check_fails=False):
     # `-I` is the package asset probe (no assets declared); `lsof` lists this process and nothing else.
     return (FakeRunner().on(UV, "python", "list", reply=LIST).on(UV, "python", "find", reply=find)
             .on(str(target), "-I", reply="[]").on(str(target), reply=check)
-            .on(python.LSOF, reply=f"p{os.getpid()}\n").on(UV))
+            .on(python.LSOF, reply=f"p{os.getpid()}\n")
+            .on(UV, "cache", "clean", "--quiet", reply=clean_reply).on(UV))
 
 
-def test_python_rolls_syncs_checks_links_then_prunes(tmp_path, home):
+def test_python_rolls_syncs_checks_links_then_prunes_and_cleans(tmp_path, home):
     _interpreter(home, "3.14.9")
     target = _interpreter(home, "3.15.2")
     # Real uv also creates minor-series symlinks (e.g. cpython-3.15-macos-aarch64-none -> 3.15.2);
@@ -72,22 +73,27 @@ def test_python_rolls_syncs_checks_links_then_prunes(tmp_path, home):
     (uv_py_dir / "cpython-3.14-macos-aarch64-none").symlink_to(uv_py_dir / "cpython-3.14.9-macos-aarch64-none")
     (target.parent / "textual").write_text("#!/bin/sh\n")
     (target.parent / "textual").chmod(0o755)
-    fake = _uv(home, target)
+    def clean(argv, _):
+        assert os.readlink(home / ".local" / "bin" / "python") == str(target)
+        assert os.readlink(home / ".local" / "bin" / "python3") == str(target)
+        assert os.readlink(home / ".local" / "bin" / "textual") == str(target.parent / "textual")
+        return result(argv)
+
+    fake = _uv(home, target, clean_reply=clean)
     profile = make_profile(tmp_path, packages_dir=_packages(tmp_path))
     outcome = python.run_phase(profile, dry_run=False, runner=fake)
     assert outcome.status == "changed", outcome.message
+    assert "cleaned uv cache" in outcome.actions
     order = [argv[1:3] for argv in fake.argvs() if argv[0] == UV]
     assert order == [["python", "list"], ["python", "install"], ["python", "find"], ["pip", "compile"],
-                     ["pip", "sync"], ["cache", "prune"], ["python", "uninstall"]]
-    assert fake.argvs()[-1] == [UV, "python", "uninstall", "3.14.9"]
+                     ["pip", "sync"], ["python", "uninstall"], ["cache", "clean"]]
+    assert [UV, "python", "uninstall", "3.14.9"] in fake.argvs()
     assert not any(argv[:3] == [UV, "python", "uninstall"] and argv[3] == "3.15" for argv in fake.argvs())
-    assert not any(argv[1:3] == ["cache", "clean"] for argv in fake.argvs())
+    assert fake.argvs()[-1] == [UV, "cache", "clean", "--quiet"]
     compile_argv = next(argv for argv in fake.argvs() if argv[1:3] == ["pip", "compile"])
     assert "--overrides" in compile_argv
     assert compile_argv[compile_argv.index("--python") + 1] == str(target)
-    assert os.readlink(home / ".local" / "bin" / "python3") == str(target)
-    assert os.readlink(home / ".local" / "bin" / "textual") == str(target.parent / "textual")
-    checks = [argv[2] for argv in fake.argvs() if argv[:2] == [str(target), "-c"]]
+    checks = [argv[2] for argv in fake.argvs()[:-1] if argv[:2] == [str(target), "-c"]]
     assert checks == ["import json", "import sys; x = '#kept'"]
 
 
@@ -106,6 +112,7 @@ def test_python_import_check_failure_fails_and_keeps_old_versions(tmp_path, home
     outcome = python.run_phase(make_profile(tmp_path, packages_dir=_packages(tmp_path)), dry_run=False, runner=fake)
     assert outcome.status == "failed" and "Import checks failed" in outcome.message
     assert not fake.ran(UV, "python", "uninstall")
+    assert not fake.ran(UV, "cache")
 
 
 def test_python_missing_overrides_fails_loudly(tmp_path, home):
@@ -308,11 +315,54 @@ def test_python_offline_uses_installed_cpython_without_remote_list_or_cache_clea
     assert outcome.status == "changed", outcome.message
     assert not fake.ran(UV, "python", "list")
     assert not fake.ran(UV, "python", "install")
-    assert not fake.ran(UV, "cache", "clean")
-    assert not fake.ran(UV, "cache", "prune")
+    assert not fake.ran(UV, "cache")
+    assert not any("uv cache" in action for action in outcome.actions)
     compile_argv = next(argv for argv in fake.argvs() if argv[1:3] == ["pip", "compile"])
     sync_argv = next(argv for argv in fake.argvs() if argv[1:3] == ["pip", "sync"])
     assert "--offline" in compile_argv and "--offline" in sync_argv
+
+
+@pytest.mark.parametrize("spawn_error", [False, True])
+def test_python_cache_clean_failure_warns_after_sync(tmp_path, home, spawn_error):
+    target = _interpreter(home, "3.15.2")
+
+    def fail_clean(argv, _):
+        if spawn_error:
+            raise FileNotFoundError("uv unavailable")
+        return result(argv, returncode=1, stderr="cache unavailable")
+
+    fake = _uv(home, target, clean_reply=fail_clean)
+    outcome = python.run_phase(make_profile(tmp_path, packages_dir=_packages(tmp_path)), dry_run=False, runner=fake)
+    assert outcome.status == "changed" and outcome.exit_code == 0
+    assert "cleaned uv cache" not in outcome.actions
+    detail = "uv unavailable" if spawn_error else "cache unavailable"
+    assert any("could not clean uv cache" in warning and detail in warning for warning in outcome.warnings)
+    assert os.readlink(home / ".local" / "bin" / "python3") == str(target)
+
+
+def test_python_online_can_skip_cache_clean(tmp_path, home):
+    target = _interpreter(home, "3.15.2")
+    fake = _uv(home, target)
+    outcome = python.run_phase(
+        make_profile(tmp_path, packages_dir=_packages(tmp_path)), dry_run=False, runner=fake, prune_cache=False,
+    )
+    assert outcome.status == "changed" and fake.ran(UV, "pip", "sync")
+    assert not fake.ran(UV, "cache")
+    assert not any("uv cache" in action for action in outcome.actions)
+
+
+@pytest.mark.parametrize(("offline", "prune_cache", "planned"), [(False, True, True), (True, True, False), (False, False, False)])
+def test_python_dry_run_only_plans_enabled_online_cache_clean(tmp_path, home, offline, prune_cache, planned):
+    _interpreter(home, "3.15.2")
+    fake = FakeRunner(strict=True).on(UV, "python", "list", reply=LIST)
+    outcome = python.run_phase(
+        make_profile(tmp_path, packages_dir=_packages(tmp_path)), dry_run=True, runner=fake,
+        offline=offline, prune_cache=prune_cache,
+    )
+    assert outcome.status == "changed"
+    assert ("clean uv cache" in outcome.actions) is planned
+    assert not fake.ran(UV, "cache")
+    assert not (home / ".local" / "bin").exists()
 
 
 def _make_mactrl_source_tree(root: Path, *, with_plugin: bool = False) -> Path:

@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import inspect
 import json
+import os
 from pathlib import Path
 import random
+import time
 import yaml
 
 import pytest
@@ -581,6 +583,97 @@ def test_s58_client_retry_success_clears_initial_client_failure(tmp_path: Path, 
 # ---------------------------------------------------------------------------
 # 7. D-13 (plugins.py): offline warm-cache degradation & atomic fallback clone
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_plugin_fetch_prunes_only_stale_staging_without_following_symlinks(tmp_path: Path, dry_run: bool) -> None:
+    from mpcli.plugins import resolve_profile_plugins, run_fetch_plugins_phase
+
+    profile = make_profile(tmp_path)
+    cache_root = tmp_path / "cache" / "plugins"
+    stale, fresh, other = [cache_root / name for name in (".staging-crashed", ".staging-current", ".unrelated")]
+    for directory in (stale, fresh, other):
+        directory.mkdir(parents=True)
+        (directory / "data").touch()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "data").write_text("keep")
+    stale_link = cache_root / ".staging-symlink"
+    stale_link.symlink_to(outside, target_is_directory=True)
+    now = time.time()
+    old = now - 2 * 60 * 60
+    for entry in (stale, stale_link, other):
+        os.utime(entry, (old, old), follow_symlinks=False)
+    # A fresh link to an old directory must not be classified using its target's mtime.
+    fresh_link = cache_root / ".staging-fresh-link"
+    fresh_link.symlink_to(other, target_is_directory=True)
+    lock = cache_root.parent / ".plugins.lock"
+
+    resolve_profile_plugins(profile)
+    assert stale.is_dir() and stale_link.is_symlink() and not lock.exists()
+    fake = FakeRunner(strict=True)
+    outcome = run_fetch_plugins_phase(profile, dry_run=dry_run, runner=fake)
+    assert outcome.status == "changed" and not outcome.warnings
+    verb = "prune" if dry_run else "pruned"  # CLI reporters supply the dry-run "would" prefix.
+    assert outcome.actions == tuple(f"{verb} stale plugin staging {entry}" for entry in (stale, stale_link))
+    assert stale.exists() is dry_run and stale_link.is_symlink() is dry_run
+    assert (fresh / "data").exists() and fresh_link.is_symlink() and (other / "data").exists()
+    assert (outside / "data").read_text() == "keep"
+    assert fake.calls == []
+    assert lock.exists() == (not dry_run)
+
+    if dry_run:
+        profile_path = tmp_path / "profile.yaml"
+        profile_path.write_text(yaml.safe_dump({"cache_dir": profile.cache_dir, "state_dir": profile.state_dir}))
+        cli = CliRunner().invoke(app, ["plugin", "update", "--profile", str(profile_path), "--dry-run"])
+        assert cli.exit_code == 0, cli.output
+        assert f"would prune stale plugin staging {stale}" in cli.output and "would would" not in cli.output
+        assert stale.is_dir() and stale_link.is_symlink() and not lock.exists()
+
+
+def test_plugin_fetch_refuses_to_sweep_symlinked_cache(tmp_path: Path) -> None:
+    from mpcli.plugins import run_fetch_plugins_phase
+
+    profile = make_profile(tmp_path)
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    outside = tmp_path / "outside"
+    stale = outside / ".staging-crashed"
+    stale.mkdir(parents=True)
+    os.utime(stale, (1, 1))
+    (cache / "plugins").symlink_to(outside, target_is_directory=True)
+    outcome = run_fetch_plugins_phase(profile, dry_run=False, runner=FakeRunner(strict=True))
+    assert outcome.failed and "symlinked plugins cache" in outcome.message
+    assert stale.is_dir() and not (cache / ".plugins.lock").exists()
+
+
+def test_plugin_fetch_holds_cache_lock_during_sweep_and_clone(tmp_path: Path, monkeypatch) -> None:
+    from mpcore.fs import file_lock, remove_path_safe
+    from mpcli import plugins
+
+    profile = make_profile(tmp_path, plugins=[plugins.PluginLoadSpec(source="github:acme/demo")])
+    cache_root = tmp_path / "cache" / "plugins"
+    stale = cache_root / ".staging-crashed"
+    stale.mkdir(parents=True)
+    os.utime(stale, (1, 1))
+    lock = cache_root.parent / ".plugins.lock"
+
+    def assert_locked():
+        with pytest.raises(BlockingIOError), file_lock(lock, blocking=False):
+            pytest.fail("Plugin cache lock is not held")
+
+    def remove_staging(path):
+        assert_locked()
+        return remove_path_safe(path)
+
+    def clone(argv, _):
+        assert_locked()
+        (Path(argv[-1]) / ".git").mkdir(parents=True)
+
+    monkeypatch.setattr(plugins, "remove_path_safe", remove_staging)
+    outcome = plugins.run_fetch_plugins_phase(profile, dry_run=False, runner=FakeRunner(strict=True).on("git", "clone", reply=clone))
+    assert outcome.status == "changed" and not stale.exists()
+    assert (cache_root / "acme__demo" / ".git").is_dir()
 
 
 def test_d13_plugins_fetch_offline_uses_warm_cache_at_requested_ref(tmp_path: Path, monkeypatch) -> None:

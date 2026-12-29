@@ -815,8 +815,7 @@ def run_phase(
     offline: bool | None = None,
     prune_cache: bool = True,
 ) -> PhaseResult:
-    """Roll CPython (downgrade-guarded), compile with overrides (user + plugins), exact-sync, verify, link the
-    interpreter, console scripts and package assets, then prune older versions no longer in use."""
+    """Roll CPython, exact-sync and verify packages, switch links, then prune unused versions and clean the online uv cache."""
     from mpcli.plugins import (
         clear_pending_pruned_ownership,
         merge_python_checks,
@@ -892,6 +891,7 @@ def run_phase(
             else:
                 actions.append(f"uv python uninstall {old_v}")
         retired_roots = _profile_retired_roots(profile)
+        clean_cache = prune_cache and not offline_mode
         if dry_run:
             existing_bin = _latest_installed_bin(uv_python_dir)
             if existing_bin is not None and retired_roots:
@@ -902,6 +902,8 @@ def run_phase(
                     retired_roots=retired_roots,
                 )
                 actions += [f"relink {name} (retired legacy link)" for name in planned_takeovers]
+            if clean_cache:
+                actions.append("clean uv cache")
             return PhaseResult(name="python", status="changed", actions=tuple(actions), warnings=tuple(warnings))
         if not offline_mode:
             # Install the versioned interpreter without flipping ~/.local/bin/python{,3} before checks pass.
@@ -947,8 +949,6 @@ def run_phase(
                     sync_argv.extend(["--reinstall-package", pkg])
             sync_argv.append(str(lock))
             _run_checked(ctx, sync_argv)
-        if prune_cache and not offline_mode:
-            _run_checked(ctx, [uv, "cache", "prune", "--quiet"], capture=True)
         failed_checks = _check_imports(ctx, target, effective_checks)
         if failed_checks:
             raise ToolchainError(
@@ -1020,6 +1020,14 @@ def run_phase(
                 else [p.name for p in resolve_profile_plugins(profile).plugins if p.active]
             )
             clear_pending_pruned_ownership(Path(str(profile.state_dir)).expanduser(), "python", active_plugins=active_names)
+        if clean_cache:
+            # Prune only drops dangling entries; clean also drops cached wheels for old package versions.
+            try:
+                _run_checked(ctx, [uv, "cache", "clean", "--quiet"], capture=True)
+            except (ToolchainError, OSError) as exc:
+                warnings.append(f"could not clean uv cache: {exc}")
+            else:
+                actions.append("cleaned uv cache")
     except (MachineConfigError, ToolchainError, OSError, ValueError) as exc:
         return PhaseResult(
             name="python", status="failed", message=str(exc),

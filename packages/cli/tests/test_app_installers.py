@@ -193,8 +193,13 @@ def _pake_runner(succeed=True):
 
 def test_pake_builds_only_when_the_signature_changes_and_records_ownership(tmp_path):
     run, calls = _pake_runner()
+    work = tmp_path / "work" / "Docs"
+    work.mkdir(parents=True)
+    outside = tmp_path / "keep.png"
+    outside.write_bytes(b"keep")
+    (work / "icon.png").symlink_to(outside)
     builder = pake.PakeBuilder(apps_dir=tmp_path / "Applications", state_dir=tmp_path / "state",
-                               work_root=tmp_path / "work", pake="/fake/pake", runner=run)
+                               work_root=work.parent, pake="/fake/pake", runner=run)
     icon = "data:image/png;base64,iVBORw0KGgo="
     app = pake.PakeApp("Docs", "http://127.0.0.1:1/", icon, "--width 1280")
     assert builder.needs_build(app, "sig1")
@@ -202,8 +207,10 @@ def test_pake_builds_only_when_the_signature_changes_and_records_ownership(tmp_p
     argv = calls[0][0]
     assert argv[:6] == ["/fake/pake", "http://127.0.0.1:1/", "--name", "Docs", "--targets", "app"]
     assert argv[6] == "--icon" and Path(argv[7]).suffix == ".png" and argv[-2:] == ["--width", "1280"]
+    assert outside.read_bytes() == b"keep" and not (work / "icon.png").is_symlink()
     assert not builder.needs_build(app, "sig1") and builder.needs_build(app, "sig2")
     assert pake.managed_apps(tmp_path / "Applications", tmp_path / "state") == {"Docs"}
+    assert not (builder.work_root / "Docs" / "out" / "Docs.app").exists()
     assert builder.stale([]) == ["Docs"]
 
 
@@ -236,7 +243,99 @@ def test_pake_falls_back_to_the_app_inside_a_dmg(tmp_path):
                                work_root=tmp_path / "work", pake="/fake/pake", runner=run)
     assert builder.build(pake.PakeApp("Docs", "http://d/"), "sig").status == "built"
     assert (tmp_path / "Applications" / "Docs.app").is_dir()
+    assert not (builder.work_root / "Docs" / "Docs.app").exists()
+    assert not (builder.work_root / "Docs" / "out" / "Docs.dmg").exists()
     assert any(argv[:2] == ["/usr/bin/hdiutil", "detach"] for argv in calls)
+
+
+def test_pake_preserves_failed_install_outputs_until_next_build(tmp_path):
+    app = pake.PakeApp("Docs", "https://example.test/")
+    work_root = tmp_path / "pake-build"
+    stage = work_root / "Docs"
+    failed_output = stage / "out" / "package" / "Old.app"
+    outside = _make_app(tmp_path / "outside" / "Keep.app")
+    fail_copy = True
+
+    def run(argv, cwd=None, **_):
+        if argv[0] == "/fake/pake":
+            assert not failed_output.exists()
+            if fail_copy:
+                (stage / "linked").symlink_to(outside.parent, target_is_directory=True)
+                _make_app(failed_output)
+            else:
+                _make_app(Path(cwd) / "Docs.app", marker="new")
+        elif argv[0] == "/usr/bin/ditto":
+            if fail_copy:
+                return _result(argv, code=1)
+            shutil.copytree(argv[1], argv[2], symlinks=True)
+        return _result(argv)
+
+    builder = pake.PakeBuilder(apps_dir=tmp_path / "Applications", state_dir=tmp_path / "state",
+                               work_root=work_root, pake="/fake/pake", runner=run)
+    assert builder.build(app, "sig").status == "failed"
+    assert (failed_output / "Contents" / "Info.plist").is_file()
+    fail_copy = False
+    assert builder.build(app, "sig").status == "built"
+    assert not failed_output.exists()
+    assert not (stage / "Docs.app").exists()
+    assert (outside / "Contents" / "Info.plist").is_file()
+    assert (builder.apps_dir / "Docs.app" / "Contents" / "marker").read_text() == "new"
+
+
+def test_pake_cleanup_failure_warns_without_invalidating_install(tmp_path, monkeypatch):
+    def reject_cleanup(path):
+        raise PermissionError(f"permission denied: {path}")
+
+    monkeypatch.setattr(pake, "remove_path_safe", reject_cleanup)
+    run, _ = _pake_runner()
+    builder = pake.PakeBuilder(apps_dir=tmp_path / "Applications", state_dir=tmp_path / "state",
+                               work_root=tmp_path / "pake-build", pake="/fake/pake", runner=run)
+    app = pake.PakeApp("Docs", "https://example.test/")
+    outcome = builder.build(app, "sig")
+    assert outcome.status == "built" and "permission denied" in outcome.detail
+    assert not builder.needs_build(app, "sig")
+    assert (builder.work_root / "Docs" / "out" / "Docs.app").is_dir()
+
+
+@pytest.mark.parametrize("link_work_root", [False, True])
+def test_pake_refuses_symlinked_work_directories(tmp_path, link_work_root):
+    outside = tmp_path / "outside"
+    _make_app(outside / "Keep.app")
+    work_root = tmp_path / "pake-build"
+    if link_work_root:
+        work_root.symlink_to(outside, target_is_directory=True)
+    else:
+        work_root.mkdir()
+        (work_root / "Docs").symlink_to(outside, target_is_directory=True)
+    run, calls = _pake_runner()
+    builder = pake.PakeBuilder(apps_dir=tmp_path / "Applications", state_dir=tmp_path / "state",
+                               work_root=work_root, pake="/fake/pake", runner=run)
+    with pytest.raises(OSError, match="symlinked Pake work directory"):
+        builder.build(pake.PakeApp("Docs", "https://example.test/"), "sig")
+    assert calls == []
+    assert list(outside.iterdir()) == [outside / "Keep.app"]
+
+
+def test_pake_dry_run_does_not_touch_failed_staging(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    packages = tmp_path / "packages"
+    packages.mkdir()
+    (packages / "pake-apps.toml").write_text('[[apps]]\nname = "Docs"\nurl = "https://example.test/"\n')
+    monkeypatch.setattr("mpcli.toolchains.find_tool", lambda ctx, name, *extra: "/fake/pake")
+    cache = tmp_path / "cache"
+    stage = _make_app(cache / "machine" / "pake-build" / "Docs" / "Docs.app", marker="failed build")
+    profile = PlatformProfile(state_dir=str(tmp_path / "state"), cache_dir=str(cache),
+                              machine={"packages_dir": str(packages)})
+
+    def run(argv, **_):
+        assert argv[-1] == "--version"
+        return _result(argv, stdout=b"1.0\n")
+
+    outcome = apps.run_pake_phase(profile, dry_run=True, runner=run)
+    assert outcome.actions == ("build Docs <- https://example.test/",)
+    assert (stage / "Contents" / "marker").read_text() == "failed build"
+    assert not (home / "Applications").exists() and not (tmp_path / "state").exists()
 
 
 def test_one_failing_pake_app_does_not_stop_the_others(tmp_path, monkeypatch):

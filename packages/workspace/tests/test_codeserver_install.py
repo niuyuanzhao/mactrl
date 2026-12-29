@@ -427,3 +427,57 @@ def test_purge_unlinks_symlink_without_deleting_target(tmp_path: Path) -> None:
     assert sentinel.read_text(encoding="utf-8") == "safe"
 
 
+def test_download_interruption_cleans_partial_and_sweeps_crash_leftovers(tmp_path: Path) -> None:
+    upstream = Upstream()
+    upstream.publish("4.100.0")
+    dist = tmp_path / "Library/Application Support/mactrl/code-server"
+    cache = tmp_path / "Library/Caches/mactrl/code-server"
+
+    # Seed crashed leftovers plus an external symlink target that must never be followed.
+    dist.mkdir(parents=True, exist_ok=True)
+    cache.mkdir(parents=True, exist_ok=True)
+    outside = tmp_path / "outside-keep"
+    outside.mkdir()
+    (outside / "safe.txt").write_text("keep", encoding="utf-8")
+    stale_stage = dist / ".stage-deadbeef"
+    stale_stage.mkdir()
+    (stale_stage / "junk").write_text("x", encoding="utf-8")
+    stage_link = dist / ".stage-link"
+    stage_link.symlink_to(outside)
+    stale_current = dist / ".current-99999"
+    stale_current.symlink_to(outside)
+    stale_part = cache / "code-server-4.99.0.part"
+    stale_part.write_bytes(b"old-partial")
+    stale_tar = cache / "code-server-4.99.0.tar.gz"
+    stale_tar.write_bytes(b"old-archive")
+    unrelated = cache / "keep-me.txt"
+    unrelated.write_text("preserve", encoding="utf-8")
+
+    # dry_run reports crashed leftovers without mutating disk or creating the lock file.
+    dry = _install(tmp_path, upstream, dry_run=True)
+    assert set(dry.pruned) == {".current-99999", ".stage-deadbeef", ".stage-link",
+                               "code-server-4.99.0.part", "code-server-4.99.0.tar.gz"}
+    assert stale_stage.is_dir() and stale_part.is_file() and not (dist / ".install.lock").exists()
+
+    # A mid-download crash must remove its partial archive in finally without touching unrelated files.
+    def failing_download(_url: str, dest: Path) -> None:
+        dest.write_bytes(b"halfway")
+        raise OSError("network dropped")
+
+    with pytest.raises(OSError, match="network dropped"):
+        install(_settings(), home=tmp_path, fetch_json=upstream.fetch_json, download=failing_download, machine="arm64")
+    assert not (cache / "code-server-4.100.0.part").exists()
+    assert not stale_stage.exists() and not stage_link.is_symlink() and not stale_current.is_symlink()
+    assert not stale_part.exists() and not stale_tar.exists()
+    assert unrelated.read_text(encoding="utf-8") == "preserve"
+    assert (outside / "safe.txt").read_text(encoding="utf-8") == "keep"
+
+    # Re-seed one leftover and verify a full install sweeps it and reports it in pruned.
+    stale_stage.mkdir()
+    real = _install(tmp_path, upstream)
+    assert installed_version(_settings(), tmp_path) == "4.100.0"
+    assert ".stage-deadbeef" in real.pruned
+    assert not stale_stage.exists()
+    assert unrelated.read_text(encoding="utf-8") == "preserve"
+
+

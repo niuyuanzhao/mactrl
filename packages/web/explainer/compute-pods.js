@@ -3,7 +3,7 @@ import { T } from './strings.js';
 
 const C = T.compute;
 const tools = new Map(Object.entries({ compute_verify: 'identity', compute_matrix: 'matrix', compute_eval: 'eval',
-  compute_sage: 'sage', lean_verify: 'lean_verify', lean_goal: 'lean_goal', library_call: 'library_call' }));
+  compute_sage: 'sage', compute_julia: 'julia', compute_octave: 'octave', lean_verify: 'lean_verify', lean_goal: 'lean_goal', library_call: 'library_call' }));
 const array = (v) => Array.isArray(v) ? v : [];
 const object = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const present = (v) => v !== '' && v !== null && v !== undefined;
@@ -68,7 +68,8 @@ function safePlotPath(value) {
   return typeof value === 'string' && /^\/api\/compute\/output\/[\w.-]+\.png$/i.test(value) ? value : '';
 }
 
-const engineNames = new Map(Object.entries({ sympy: 'SymPy', scipy: 'SciPy', mpmath: 'mpmath', sage: 'SageMath', lean4: 'Lean 4', python: 'Python' }));
+const engineNames = new Map(Object.entries({ sympy: 'SymPy', scipy: 'SciPy', mpmath: 'mpmath', sage: 'SageMath',
+  julia: C.julia, octave: C.octave, lean4: 'Lean 4', python: 'Python' }));
 const engineText = (run) => [engineNames.get(run.engine) || run.engine, run.engine_version, present(run.elapsed_ms) ? C.elapsed(run.elapsed_ms) : ''].filter(Boolean).join(' · ');
 const diagnosticText = (note) => typeof note === 'string' ? note : [note?.message, note?.suggestion].filter(Boolean).map(scalar).join(' · ');
 const safeNumeric = (value) => {
@@ -103,6 +104,7 @@ export function renderComputePod({ kit, md, window: win, result = {}, input, too
   const head = kit.el('div', 'cp-pod-head'), body = kit.el('div', 'cp-pod-section');
   box.append(head, body);
   const runs = array(result.runs).filter(object);
+  const optimization = runs.flatMap((run) => array(run.details?.optimization)).filter(object);
   const isMatrix = result.kind === 'matrix' || object(result.matrix_summary);
   const isLean = result.kind === 'lean_verify' || result.kind === 'lean_goal';
   const isClaim = ['identity', 'inequality', 'verify', 'ode'].includes(result.kind) || array(result.counterexamples).length > 0;
@@ -174,7 +176,9 @@ export function renderComputePod({ kit, md, window: win, result = {}, input, too
     const source = kit.el('div', 'ex-md cp-code');
     source.setAttribute('data-role', 'compute-script');
     const fence = '`'.repeat(Math.max(3, ...(script.match(/`+/g) || []).map((ticks) => ticks.length + 1)));
-    if (md) md.render(source, `${fence}${isLean ? 'lean' : 'python'}\n${script}\n${fence}`);
+    const engine = runs[0]?.engine || result.kind;
+    const language = isLean ? 'lean' : engine === 'julia' ? 'julia' : engine === 'octave' ? 'matlab' : 'python';
+    if (md) md.render(source, `${fence}${language}\n${script}\n${fence}`);
     else source.appendChild(kit.el('pre', '', script));
     const code = source.querySelector('pre code');
     if (code && !isLean) { // comments did not run either
@@ -187,6 +191,34 @@ export function renderComputePod({ kit, md, window: win, result = {}, input, too
     const typed = object(result.typed) ? result.typed : object(runs[0]?.details?.typed) ? runs[0].details.typed : {};
     body.appendChild(kit.el('div', 'cp-warning', C.argued(scalar(typed.unproven), array(typed.computed).map(scalar).join('，'), scalar(typed.values))));
   } else if (result.error) body.appendChild(kit.el('div', 'cp-warning bad', scalar(result.error)));
+  if (optimization.length) {
+    const labels = C.optimization;
+    const table = kit.el('table', 'cp-pod-text');
+    table.setAttribute('data-role', 'compute-optimization');
+    table.setAttribute('aria-label', labels.title);
+    table.style.width = '100%';
+    table.style.tableLayout = 'fixed';
+    const thead = kit.el('thead'), headings = kit.el('tr'), tbody = kit.el('tbody');
+    for (const key of ['solver', 'status', 'objective', 'gap']) {
+      const th = kit.el('th', 'cp-stat-label', labels[key]);
+      th.setAttribute('scope', 'col');
+      headings.appendChild(th);
+    }
+    thead.appendChild(headings);
+    for (const { solver, termination_status: status, primal_status: primal, objective_value: objective, relative_gap: gap } of optimization) {
+      const row = kit.el('tr'), state = kit.el('td');
+      const optimal = status === 'OPTIMAL', local = status === 'LOCALLY_SOLVED';
+      const feasible = ['FEASIBLE_POINT', 'NEARLY_FEASIBLE_POINT'].includes(primal);
+      const badgeText = optimal ? labels.optimal : local ? labels.local : feasible ? labels.unsolved : labels.noSolution;
+      state.append(kit.el('span', `cp-badge ${optimal ? 'good' : local ? 'warn' : 'bad'}`, badgeText),
+        kit.el('div', 'cp-stat-label', scalar(status) || labels.missing));
+      row.append(kit.el('td', '', scalar(solver) || labels.missing), state,
+        kit.el('td', 'cp-stat-value', scalar(objective) || labels.missing), kit.el('td', 'cp-stat-value', scalar(gap) || labels.missing));
+      tbody.appendChild(row);
+    }
+    table.append(thead, tbody);
+    block(labels.title, table);
+  }
   if (isMatrix) {
     const m = matrixSummary(result, runs);
     const stats = kit.el('div', 'cp-stat-strip');

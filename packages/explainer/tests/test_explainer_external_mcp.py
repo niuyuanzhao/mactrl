@@ -259,8 +259,17 @@ def test_explainer_bundle_lazy_dedicated_compute_runtime_isolates_prompt_and_fil
         assert main_mcp is not None and comp_mcp is not None
         assert main_mcp.parent != comp_mcp.parent
         assert comp_mcp.parent.name == "compute"
-        assert "compute-graph" in comp_rt._sys_prompt_file.read_text(encoding="utf-8")
-        assert "compute-graph" not in bundle.runtime._sys_prompt_file.read_text(encoding="utf-8")
+        comp_prompt = comp_rt._sys_prompt_file.read_text(encoding="utf-8")
+        main_prompt = bundle.runtime._sys_prompt_file.read_text(encoding="utf-8")
+        assert "compute-graph" in comp_prompt
+        assert '"params"' in comp_prompt
+        assert "compute-graph" not in main_prompt
+        for prompt in (main_prompt, comp_prompt):
+            assert all(term in prompt for term in (
+                "`compute_julia`", "JuMP", "termination status", "`compute_octave`",
+                "`compute_eval`", "`compute_sage`", "Lean 4", "formal proof",
+            ))
+        assert "LOCALLY_SOLVED" in comp_prompt and "FriCAS" in comp_prompt
         assert json.loads(comp_mcp.read_text(encoding="utf-8"))["mcpServers"]["compute"]["url"] == "http://127.0.0.1:8850/mcp/compute"
 
         # Session keys for main and compute do not evict each other.

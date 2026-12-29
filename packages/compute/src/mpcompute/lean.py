@@ -362,12 +362,30 @@ def discover_lean_paths(roots: Sequence[Path | str]) -> list[str]:
     return out
 
 
-def find_lean_executable(configured: str, *, elan_home: Path | None = None) -> str | None:
-    """Resolve the Lean binary: an executable configured path, then elan toolchains, then PATH."""
+def find_lean_executable(
+    configured: str,
+    *,
+    elan_home: Path | None = None,
+    sandbox: Path | str | None = None,
+) -> str | None:
+    """Resolve the Lean binary: explicit path, sandbox ``lean-toolchain`` pin, numeric-newest elan toolchain, or PATH."""
+    from .toolchains import TOOLCHAIN_PREFIX, lean_tag_key, pinned_lean_tag
+
     if os.path.isabs(configured):
         return configured if os.access(configured, os.X_OK) else None
     home = elan_home if elan_home is not None else Path(os.environ.get("ELAN_HOME", "~/.elan")).expanduser()
-    for candidate in sorted(glob.glob(os.path.join(home, "toolchains", "*", "bin", "lean")), reverse=True):
+    if sandbox is not None and (tag := pinned_lean_tag(sandbox)):
+        pinned = home / "toolchains" / f"{TOOLCHAIN_PREFIX}{tag}" / "bin" / "lean"
+        if os.access(pinned, os.X_OK):
+            return str(pinned)
+    candidates = glob.glob(os.path.join(home, "toolchains", "*", "bin", "lean"))
+
+    def _sort_key(path: str) -> tuple[tuple[int, int, int, int, str], str]:
+        tc_name = Path(path).parent.parent.name
+        tag = tc_name[len(TOOLCHAIN_PREFIX):] if tc_name.startswith(TOOLCHAIN_PREFIX) else tc_name
+        return lean_tag_key(tag), tc_name
+
+    for candidate in sorted(candidates, key=_sort_key, reverse=True):
         if os.access(candidate, os.X_OK):
             return candidate
     found = shutil.which(configured)
@@ -711,7 +729,7 @@ class LeanSnippetVerifier:
         metadata without spawning ``lean --version`` or starting a background warm thread.
         """
         should_probe = True if probe is None else bool(probe)
-        binary = find_lean_executable(self._executable, elan_home=self._elan_home)
+        binary = find_lean_executable(self._executable, elan_home=self._elan_home, sandbox=self._sandbox)
         with self._lock:
             fingerprint = self._fingerprint(binary)
             now = time.monotonic()
@@ -760,6 +778,8 @@ class LeanSnippetVerifier:
         paths = list(status["lean_paths"]) + ([toolchain_lib] if os.path.isdir(toolchain_lib) else [])
         if paths:
             env["LEAN_PATH"] = os.pathsep.join(paths)
+        else:
+            env.pop("LEAN_PATH", None)
         return env
 
     def _run(self, binary: str, source: str, env: dict[str, str], timeout_s: float) -> ProcessResult:

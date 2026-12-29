@@ -1,4 +1,4 @@
-"""Unified deterministic compute service coordinating Python/SymPy, Sage+FriCAS, Lean 4, and ComputeLibrary."""
+"""Unified deterministic compute service coordinating Python, Sage+FriCAS, Julia, Octave, Lean 4, and ComputeLibrary."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ import sympy
 
 from mpcore.paths import plugin_state_dir
 
+from mpcompute.julia_engine import JuliaComputeWorker
 from mpcompute.latex import ParsedComputeInput, latex_to_compute, parse_input
 from mpcompute.lean import LeanSnippetVerifier
 from mpcompute.library import ComputeLibrary, default_compute_root
@@ -26,6 +27,7 @@ from mpcompute.models import (
     EngineRun,
     ReceiptRecord,
 )
+from mpcompute.octave_engine import OctaveComputeWorker
 from mpcompute.python_engine import PythonComputeWorker, _read_math, inspect_expression
 from mpcompute.sage_engine import SageComputeWorker
 from mpcompute.typed_text import ARGUED, mark_typed
@@ -93,9 +95,27 @@ def _safe_math_expr(text: str) -> Any:
     return expr
 
 
-def _case_matches(actual_repr: str, expected: Any, tol: float) -> bool:
+_MISSING = object()
+
+
+def _value_matches(actual: Any, expected: Any, tol: float) -> bool:
+    """Compare decoded values from engines that report results as JSON instead of Python literals."""
+    if isinstance(actual, bool) or isinstance(expected, bool):
+        return actual is expected
+    if isinstance(actual, (int, float)) and isinstance(expected, (int, float)):
+        return math.isclose(actual, expected, rel_tol=tol, abs_tol=tol)
+    if isinstance(actual, list) and isinstance(expected, (list, tuple)):
+        return len(actual) == len(expected) and all(_value_matches(a, e, tol) for a, e in zip(actual, expected))
+    if isinstance(actual, dict) and isinstance(expected, Mapping):
+        return actual.keys() == expected.keys() and all(_value_matches(actual[k], expected[k], tol) for k in actual)
+    return actual == expected
+
+
+def _case_matches(actual_repr: str, expected: Any, tol: float, value: Any = _MISSING) -> bool:
     if expected is None:
         return True
+    if value is not _MISSING:
+        return _value_matches(value, expected, tol)
     actual_str = actual_repr.strip()
     if isinstance(expected, bool):
         return actual_str == repr(expected)
@@ -119,6 +139,12 @@ def _case_matches(actual_repr: str, expected: Any, tol: float) -> bool:
 
 
 def _artifact_call_script(spec: ComputeArtifactSpec) -> str:
+    """Source that calls the entrypoint with ``inputs``: keyword arguments, or one struct in Octave."""
+    if spec.engine == "julia":
+        return (f"{spec.code}\n\nresult = {spec.entrypoint}(; "
+                "(Symbol(name) => value for (name, value) in inputs)...)\n")
+    if spec.engine == "octave":
+        return f"1;\n{spec.code}\n\nresult = {spec.entrypoint}(inputs);\n"
     err_msg = f"Artifact entrypoint {spec.entrypoint!r} is not callable."
     return (
         f"{spec.code}\n\n"
@@ -128,6 +154,18 @@ def _artifact_call_script(spec: ComputeArtifactSpec) -> str:
         "_mp_in = inputs if isinstance(inputs, dict) else {}\n"
         "result = _mp_fn(**_mp_in)\n"
     )
+
+
+def _run_notes(engine: str, code: str, run: EngineRun, error_code: str) -> list[DiagnosticNote]:
+    """Diagnostics of one code run: its error, what it only typed, or that it showed nothing."""
+    if not run.ok:
+        return [DiagnosticNote(severity="error", code=error_code, message=run.error or "Execution failed.")]
+    if engine in ("python", "sage"):
+        return mark_typed(code, run)
+    if run.result or run.stdout.strip() or run.details:
+        return []
+    return [DiagnosticNote(severity="warning", code="nothing_computed",
+                           message="This run produced no value and printed nothing.")]
 
 
 def _judged(result: ComputeResult) -> ComputeResult:
@@ -185,14 +223,19 @@ class ComputeService:
         lean_project_roots: Sequence[Path | str] = (),
         sage_bin: str | None = None,
         fricas_bin: str | None = None,
+        julia_root: Path | str | None = None,
+        octave_bin: str | None = None,
         python_idle_timeout_s: float = 300.0,
         sage_idle_timeout_s: float = 600.0,
+        julia_idle_timeout_s: float = 600.0,
     ) -> None:
         resolved_root = default_compute_root() if root is None else Path(root).expanduser().resolve()
         self.library = ComputeLibrary(resolved_root)
         self.outputs_dir = self.library.root / "outputs"
         self._python = PythonComputeWorker(idle_timeout_s=python_idle_timeout_s)
         self._sage = SageComputeWorker(sage_bin, fricas_bin=fricas_bin, idle_timeout_s=sage_idle_timeout_s)
+        self._julia = JuliaComputeWorker(julia_root, idle_timeout_s=julia_idle_timeout_s)
+        self._octave = OctaveComputeWorker(octave_bin)
         if lean_sandbox is not None:
             sandbox = Path(lean_sandbox).expanduser().resolve()
         else:
@@ -382,7 +425,7 @@ class ComputeService:
 
     def close(self) -> None:
         """Cleanly terminate all lazy engine workers and close the local SQLite library."""
-        for component in (self._python, self._sage, self._lean, self.library):
+        for component in (self._python, self._sage, self._julia, self._octave, self._lean, self.library):
             try:
                 component.close()
             except Exception:
@@ -404,6 +447,8 @@ class ComputeService:
                 "mpmath": mpmath.__version__,
             },
             "sage": self._sage.status(),
+            "julia": self._julia.status(),
+            "octave": self._octave.status(),
             "lean": self._lean.status(probe=probe),
             "library": self.library.stats(),
         }
@@ -537,26 +582,38 @@ class ComputeService:
     ) -> ComputeResult:
         """Execute SageMath code via the on-demand brew Sage worker with isolated namespaces."""
         run = self._sage.eval_sage(code, preparse=preparse, inputs=inputs, timeout_s=timeout_s)
-        result = ComputeResult(
+        request = {"code": code, "preparse": preparse, "inputs": dict(inputs or {})}
+        return self._code_result("sage", code, run, request, record=record)
+
+    def run_julia(
+        self, code: str, *, inputs: Mapping[str, Any] | None = None, timeout_s: float = 60.0, record: bool = True,
+    ) -> ComputeResult:
+        """Execute Julia code with JuMP and the managed solvers, reporting each solved model's status."""
+        run = self._julia.eval_julia(code, inputs=inputs, timeout_s=timeout_s)
+        return self._code_result("julia", code, run, {"code": code, "inputs": dict(inputs or {})}, record=record)
+
+    def run_octave(
+        self, code: str, *, inputs: Mapping[str, Any] | None = None, timeout_s: float = 30.0, save_plots: bool = True,
+        record: bool = True,
+    ) -> ComputeResult:
+        """Execute a GNU Octave script in a fresh process and save its open figures."""
+        run = self._octave.eval_octave(code, inputs=inputs, timeout_s=timeout_s,
+                                       artifact_dir=self.outputs_dir if save_plots else None)
+        return self._code_result("octave", code, run, {"code": code, "inputs": dict(inputs or {})}, record=record)
+
+    def _code_result(self, kind: str, code: str, run: EngineRun, request: dict[str, Any], *, record: bool) -> ComputeResult:
+        result = _judged(ComputeResult(
             ok=run.ok,
-            kind="sage",
+            kind=kind,
             normalized=run.result,
             latex=run.latex,
             runs=[run],
             agreement="single_engine" if run.ok else "failed",
-            diagnostics=(
-                mark_typed(code, run)
-                if run.ok
-                else [DiagnosticNote(severity="error", code="sage_error", message=run.error or "Sage execution failed.")]
-            ),
-        )
-        result = _judged(result)
+            artifacts=[str(p) for p in run.details.get("artifacts") or ()],
+            diagnostics=_run_notes(kind, code, run, f"{kind}_error"),
+        ))
         if record:
-            rid = self.library.record_receipt(
-                kind="sage",
-                request={"code": code, "preparse": preparse, "inputs": dict(inputs or {})},
-                result=result,
-            )
+            rid = self.library.record_receipt(kind=kind, request=request, result=result)
             result = result.model_copy(update={"receipt_id": rid})
         return result
 
@@ -602,6 +659,20 @@ class ComputeService:
             )
         return raw
 
+    def _call_artifact(self, spec: ComputeArtifactSpec, inputs: Mapping[str, Any] | None, *, timeout_s: float,
+                       artifact_dir: Path | None = None) -> EngineRun:
+        script = _artifact_call_script(spec)
+        match spec.engine:
+            case "python":
+                return self._python.eval_code(script, inputs=inputs, timeout_s=timeout_s, artifact_dir=artifact_dir)
+            case "sage":
+                return self._sage.eval_sage(script, preparse=True, inputs=inputs, timeout_s=timeout_s)
+            case "julia":
+                return self._julia.eval_julia(script, inputs=inputs, timeout_s=timeout_s)
+            case "octave":
+                return self._octave.eval_octave(script, inputs=inputs, timeout_s=timeout_s, artifact_dir=artifact_dir)
+        raise ValueError(f"Engine {spec.engine!r} does not run an entrypoint.")
+
     def _run_artifact_cases(self, spec: ComputeArtifactSpec, *, timeout_s: float) -> dict[str, Any]:
         case_results: list[dict[str, Any]] = []
         engine_version = ""
@@ -619,17 +690,15 @@ class ComputeService:
                 "error": lean_res.get("error", ""),
             })
         else:
-            script = _artifact_call_script(spec)
             for idx, case in enumerate(spec.cases):
-                if spec.engine == "python":
-                    run = self._python.eval_code(script, inputs=case.inputs, timeout_s=timeout_s)
-                else:
-                    run = self._sage.eval_sage(script, preparse=True, inputs=case.inputs, timeout_s=timeout_s)
+                run = self._call_artifact(spec, case.inputs, timeout_s=timeout_s)
                 engine_version = engine_version or run.engine_version
                 if case.expect_error:
                     passed = not run.ok
                 else:
-                    passed = run.ok and _case_matches(run.result, case.expected, case.tol)
+                    # Julia and Octave print values in their own syntax; compare the decoded value.
+                    value = run.details.get("value", None) if spec.engine in ("julia", "octave") else _MISSING
+                    passed = run.ok and _case_matches(run.result, case.expected, case.tol, value)
                 all_passed = all_passed and passed
                 case_results.append({
                     "index": idx,
@@ -747,11 +816,7 @@ class ComputeService:
                 agreement="proved" if verified else "failed",
             )
         else:
-            script = _artifact_call_script(spec)
-            if spec.engine == "python":
-                run = self._python.eval_code(script, inputs=inputs, timeout_s=timeout_s, artifact_dir=self.outputs_dir)
-            else:
-                run = self._sage.eval_sage(script, preparse=True, inputs=inputs, timeout_s=timeout_s)
+            run = self._call_artifact(spec, inputs, timeout_s=timeout_s, artifact_dir=self.outputs_dir)
             saved_artifacts = [str(p) for p in (run.details.get("artifacts") or [])]
             result = ComputeResult(
                 ok=run.ok,
@@ -762,11 +827,7 @@ class ComputeService:
                 runs=[run],
                 agreement="single_engine" if run.ok else "failed",
                 artifacts=saved_artifacts,
-                diagnostics=(
-                    mark_typed(spec.code, run)
-                    if run.ok
-                    else [DiagnosticNote(severity="error", code="artifact_execution_error", message=run.error)]
-                ),
+                diagnostics=_run_notes(spec.engine, spec.code, run, "artifact_execution_error"),
             )
         if record:
             rid = self.library.record_receipt(

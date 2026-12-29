@@ -3,11 +3,12 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { createApiClient } from '../shared/api.js';
 import { composeComputeMessage, cursorLineCol, formatExplainHandoff, insertMathIntoDraft, parseMatrixText, parseMixedMathSpans, parseQuickDraft } from '../explainer/compute-pane.js';
-import { compileSafeMathFn } from '../explainer/graph-canvas.js';
+import { compileSafeMathFn, renderGraphCanvas } from '../explainer/graph-canvas.js';
 import { describeRequest, renderComputePod, tryParseComputeToolResult } from '../explainer/compute-pods.js';
 import { createExplainerController } from '../explainer/panel.js';
 import { createDomKit } from '../explainer/dom.js';
 import { createTranscriptRenderer } from '../explainer/transcript.js';
+import { computeRoutes } from '../explainer/wire.js';
 import { mountExplainer } from '../views/explainer-view.js';
 import { createDetachedExplainerShell } from '../entries/detached-explainer-entry.js';
 import { createFakeDocument, createFakeEventSource, createFakeTimers, findAll, jsonResponse, tick } from './helpers/fake-dom.mjs';
@@ -133,6 +134,153 @@ test('safe grapher parses operator precedence, right-associative powers, constan
   }
 });
 
+function graphFixture({ registerCleanup, matches = false } = {}) {
+  const doc = createFakeDocument(), kit = createDomKit(doc);
+  const frames = new Map(), animations = new Map(), objects = [];
+  let mounted, observer, id = 0, draws = 0, freed = 0;
+  const board = {
+    suspendUpdate() {}, unsuspendUpdate() { this.update(); },
+    getBoundingBox() { return [-5, 4, 5, -4]; },
+    on(_type, callback) { this.updated = callback; },
+    update() { draws++; this.updated?.(); },
+    stopAllAnimation() { animations.clear(); },
+    create(type, parents, style) {
+      objects.push({ type, parents, style });
+      if (type === 'point') return { moveAlong(frame) { animations.set(this, frame); } };
+      if (type === 'view3d') return this;
+      if (type !== 'htmlslider') return {};
+      const row = kit.el('div'), form = kit.el('form'), range = kit.el('input'), value = kit.el('input'), label = kit.el('span');
+      const numericInput = (element, type) => {
+        element.type = type;
+        Object.defineProperty(element, 'valueAsNumber', {
+          get() { return this.value === '' ? NaN : Number(this.value); }, set(v) { this.value = String(v); },
+        });
+        return element;
+      };
+      Object.assign(numericInput(range, 'range'), { min: parents[1][0], max: parents[1][2], value: String(parents[1][1]), step: style.step });
+      numericInput(value, 'text');
+      form.append(range, label, value); row.appendChild(form);
+      return { rendNode: row, rendNodeForm: form, rendNodeRange: range, rendNodeOut: value, rendNodeLabel: label };
+    },
+  };
+  const win = {
+    JXG: { JSXGraph: { initBoard: (_el, options) => { mounted = options; return board; }, freeBoard: () => freed++ } },
+    matchMedia: () => ({ matches }),
+    requestAnimationFrame: (fn) => { frames.set(++id, fn); return id; },
+    cancelAnimationFrame: (frameId) => frames.delete(frameId),
+    MutationObserver: class {
+      constructor(callback) { observer = callback; }
+      observe() {}
+      disconnect() { observer = null; }
+    },
+  };
+  async function mount(graph, fenced = false) {
+    let host;
+    if (fenced) {
+      const transcript = createTranscriptRenderer({ kit, md: { render: (el, text) => { el.textContent = text; } },
+        compute: { window: win, registerCleanup } });
+      const [pod] = transcript.renderBlock({ type: 'text', text: '```compute-graph\n' + JSON.stringify(graph) + '\n```' });
+      doc.body.appendChild(pod);
+      host = pod.querySelector('[data-role="compute-graph"]');
+    } else {
+      host = renderGraphCanvas({ kit, graph, window: win, registerCleanup });
+      if (host) doc.body.appendChild(host);
+    }
+    await Promise.resolve();
+    return host;
+  }
+  return { doc, board, objects, frames, animations, mount, mounted: () => mounted, draws: () => draws, freed: () => freed,
+    notifyMutation: () => observer?.(), flushFrame() { for (const [key, frame] of frames) { frames.delete(key); frame(); } } };
+}
+
+const graphRows = (host) => host.querySelectorAll('.cp-graph-param');
+const graphParam = (name, fields) => ({ name, min: 0, max: 4, value: 1, step: 0.1, ...fields });
+
+test('legacy graph forwards bounds, curve values, shade and witness to the library without parameter controls', async () => {
+  const f = graphFixture();
+  const host = await f.mount({ ...sampleGraph, shadeFromX: 0 }, true);
+  assert.deepEqual(f.mounted().boundingBox, [-4, 4, 4, -3]);
+  assert.equal(f.mounted().showNavigation, false);
+  assert.equal(graphRows(host).length, 0);
+  const curves = f.objects.filter(({ type }) => type === 'curve');
+  assert.deepEqual(curves.map(({ parents }) => parents[1](-2)), [2, -2]);
+  assert.deepEqual(curves.map(({ style }) => style.strokeColor), ['#20b568', '#648bef']);
+  assert.ok(f.objects.some(({ type, parents }) => type === 'polygon' && parents[0][0]() === 0));
+  assert.deepEqual(f.objects.filter(({ type }) => type === 'point').map(({ parents }) => parents), [[-2, 2], [-2, -2]]);
+});
+
+test('fenced plot drops invalid parameters and shares one frame and updated samples across native controls', async () => {
+  const f = graphFixture();
+  const host = await f.mount({ curves: [{ expr: 'sin(a*pi/2)*x+b' }, { expr: 'x+unknown' }], params: [
+    null, graphParam('x'), graphParam('tan'), graphParam('pi'), graphParam('e'), graphParam('img.src'),
+    graphParam('bad', { max: -4 }), graphParam('badObject', { max: { valueOf: 0, toString: 0 } }),
+    graphParam('unknown', { value: '1' }), graphParam('zero', { step: 0 }),
+    graphParam('a'), graphParam('a', { value: 2 }), graphParam('b'), ...['c', 'd', 'e1', 'f', 'extra'].map((name) => graphParam(name)),
+  ] }, true);
+  const rows = graphRows(host);
+  assert.deepEqual(rows.map((row) => row.querySelector('span').textContent), ['a', 'b', 'c', 'd', 'e1', 'f']);
+  const curves = f.objects.filter(({ type }) => type === 'curve');
+  assert.equal(curves.length, 1);
+  const fn = curves[0].parents[1];
+  assert.equal(fn(5), 6);
+  const details = host.querySelector('.cp-graph-coordinates');
+  details.open = true;
+  details.dispatch('toggle');
+  const [a, b] = rows.map((row) => row.querySelector('input'));
+  a.value = '3'; b.value = '2';
+  for (const input of [a, b]) input.parentNode.dispatch('input', { target: input });
+  assert.equal(f.frames.size, 1);
+  assert.equal(f.draws(), 1);
+  f.flushFrame();
+  assert.equal(f.draws(), 2);
+  assert.equal(fn(5), -3);
+  assert.deepEqual(details.querySelectorAll('td').map((cell) => cell.textContent), ['-5', '7', '0', '2', '5', '-3']);
+  const direct = rows[1].querySelectorAll('input')[1];
+  direct.value = '4'; direct.dispatch('blur'); f.flushFrame();
+  assert.equal(fn(5), -1);
+});
+
+test('implicit, parametric, vector and surface elements receive safe numeric callbacks', async () => {
+  const f = graphFixture();
+  await f.mount({ curves: [{ type: 'implicit', expr: 'x^2+y^2-4' }, { type: 'parametric', x: 'cos(t)', y: 'sin(t)' },
+    { type: 'vector', dx: '-y', dy: 'x' }, { type: 'implicit', expr: 'y.constructor' }] });
+  const [implicit, parametric, vector] = f.objects;
+  assert.deepEqual(f.objects.map(({ type }) => type), ['implicitcurve', 'curve', 'vectorfield']);
+  assert.equal(implicit.parents[0](0, 2), 0);
+  assert.equal(parametric.parents[1](Math.PI / 2), 1);
+  assert.deepEqual(vector.parents[0].map((fn) => fn(2, 3)), [-3, 2]);
+  const s = graphFixture();
+  await s.mount({ curves: [{ type: 'surface', expr: 'x*y' }], zMin: -2, zMax: 7 });
+  assert.deepEqual(s.objects[0].parents[2][2], [-2, 7]);
+  assert.equal(s.objects[1].parents[0](2, 3), 6);
+});
+
+test('graph playback stops when hidden, removed or cleaned up and honors reduced motion', async () => {
+  const graph = { params: [graphParam('a')], curves: [{ expr: 'a*x' }] };
+  for (const exit of ['hidden', 'removed', 'cleanup', 'reduce']) {
+    const disposers = [];
+    const f = graphFixture({ matches: exit === 'reduce', registerCleanup: (fn) => disposers.push(fn) });
+    const host = await f.mount(graph), [row] = graphRows(host);
+    const play = row.querySelector('button');
+    play.click();
+    if (exit !== 'reduce') {
+      assert.equal(f.animations.size, 1);
+      const [advance] = f.animations.values();
+      advance(1500);
+      assert.equal(row.querySelector('input').value, '3');
+      advance(3000);
+      assert.equal(row.querySelector('input').value, '3');
+    }
+    if (exit === 'hidden') { f.doc.visibilityState = 'hidden'; f.doc.dispatch('visibilitychange'); }
+    if (exit === 'removed') { host.remove(); f.notifyMutation(); }
+    if (exit === 'cleanup') disposers[0]();
+    assert.equal(f.animations.size, 0, exit);
+    assert.equal(f.frames.size, 0, exit);
+    assert.equal(play.getAttribute('aria-label'), '播放 a');
+    assert.equal(f.freed(), Number(['removed', 'cleanup'].includes(exit)));
+  }
+});
+
 test('hybrid question preserves LaTeX/prose, keeps /compact native and accepts either field', () => {
   assert.equal(composeComputeMessage('  ', ' 请画图 '), '请画图');
   assert.equal(composeComputeMessage('', ''), '');
@@ -247,6 +395,44 @@ test('Compute mounts lazily between Explain and Knowledge, offers only header ar
   assert.equal(f.watch.length, 1);
 });
 
+test('compute routes expose Julia and Octave script endpoints', () => {
+  assert.equal(computeRoutes.julia, '/api/compute/julia');
+  assert.equal(computeRoutes.octave, '/api/compute/octave');
+});
+
+test('engine health remains green and hides Julia and Octave when the backend omits them', async (t) => {
+  const f = fixture(t, { 'GET /api/compute/status': { ok: true, python: { available: true, sympy: '1.14' },
+    sage: { available: true }, lean: { available: true } } });
+  f.compute();
+  await tick();
+  const { libraryBtn } = f.explainer.view.elements;
+  assert.equal(libraryBtn.querySelector('.cp-engine-dot').getAttribute('data-health'), 'good');
+  assert.equal(libraryBtn.title, 'SymPy 1.14：可用 · SageMath：可用 · Lean 4：可用');
+});
+
+test('engine health reports Julia and Octave readiness, including incomplete Julia setup', async (t) => {
+  const status = { ok: true, python: { available: true }, sage: { available: true }, lean: { available: true } };
+  const f = fixture(t, { 'GET /api/compute/status': () => jsonResponse(status) });
+  const julia = { available: true, provisioned: true, binary: '/opt/bin/julia', version: '1.12' };
+  const octave = { available: true, version: '10.1' };
+  const cases = [
+    [julia, octave, 'good', /Julia 1\.12：可用 · Octave 10\.1：可用/],
+    [{ available: false, provisioned: false, binary: null }, octave, 'warn', /Julia：不可用 · Octave 10\.1：可用/],
+    [{ ...julia, available: false, provisioned: false }, octave, 'warn', /Julia 1\.12：环境还没装好 · Octave 10\.1：可用/],
+    [{ ...julia, provisioned: false }, octave, 'warn', /Julia 1\.12：环境还没装好 · Octave 10\.1：可用/],
+    [julia, { available: false }, 'warn', /Julia 1\.12：可用 · Octave：不可用/],
+  ];
+  for (const [juliaStatus, octaveStatus, tone, title] of cases) {
+    Object.assign(status, { julia: juliaStatus, octave: octaveStatus });
+    f.compute();
+    await tick();
+    const { libraryBtn } = f.explainer.view.elements;
+    assert.equal(libraryBtn.querySelector('.cp-engine-dot').getAttribute('data-health'), tone);
+    assert.match(libraryBtn.title, title);
+    f.act('explainer-tab-chat');
+  }
+});
+
 test('detached Explainer uses the same lazy Compute tab and keeps the dock control', async (t) => {
   const doc = createFakeDocument();
   const panel = doc.register('explainer-panel', 'section', { clientWidth: 390 });
@@ -301,7 +487,8 @@ test('debounced preview ignores stale results; quick verify renders a graph/witn
   assert.match(f.role('tape').textContent, /In\[1\].*Out\[1\]/s);
   assert.equal(f.role('verdict').textContent, '已反驳 · 有反例');
   assert.match(f.role('counterexample').textContent, /x = -2.*左侧2.*右侧-2.*残差4/);
-  assert.ok(f.role('graph').querySelector('canvas'));
+  assert.ok(f.role('graph').querySelector('.cp-graph-plot'));
+  assert.equal(f.role('graph').querySelector('.cp-graph-params'), null);
   assert.equal(f.role('result').querySelectorAll('img').length, 1);
   f.act('compute-zoom-plot');
   assert.equal(f.panel.querySelector('.ex-imgov img').src, '/api/compute/output/ok.png');
@@ -408,7 +595,7 @@ test('native tool results handle inline, separate and structured results for all
   const doc = createFakeDocument();
   const kit = createDomKit(doc);
   const renderer = createTranscriptRenderer({ kit, md: { render: (el, text) => { el.textContent = text; } } });
-  for (const tool of ['compute_verify', 'compute_matrix', 'compute_eval', 'compute_sage', 'lean_verify', 'lean_goal', 'library_call']) {
+  for (const tool of ['compute_verify', 'compute_matrix', 'compute_eval', 'compute_sage', 'compute_julia', 'compute_octave', 'lean_verify', 'lean_goal', 'library_call']) {
     const name = `mcp__compute__${tool}`;
     assert.ok(tryParseComputeToolResult(name, { structuredContent: { ok: true } }));
     const nodes = renderer.renderBlock({ type: 'tool_use', name, result: { content: [{ type: 'text', text: JSON.stringify({ ok: true, normalized: '12' }) }] } });
@@ -419,6 +606,40 @@ test('native tool results handle inline, separate and structured results for all
   const lean = renderer.renderBlock({ type: 'tool_use', name: 'mcp__compute__lean_verify', result: { text: JSON.stringify({
     ok: false, verified: true, custom_axioms: ['not_valid'], sorry_count: 1 }) } });
   assert.match(lean[1].textContent, /Lean 未核实.*1 个 sorry.*not_valid/);
+});
+
+test('Julia optimization cards distinguish optimal, local, infeasible and unfinished solves', () => {
+  const kit = createDomKit(createFakeDocument());
+  const fields = (solver, termination_status, objective_value, relative_gap, primal_status = null) =>
+    ({ solver, termination_status, objective_value, relative_gap, primal_status });
+  const optimization = [fields('HiGHS', 'OPTIMAL', 0, 0), fields('Ipopt', 'LOCALLY_SOLVED', 1.25, null),
+    fields('HiGHS', 'INFEASIBLE', null, null, 'NO_SOLUTION'), fields('SCIP', 'TIME_LIMIT', 100, 0.05, 'FEASIBLE_POINT')];
+  const renderer = createTranscriptRenderer({ kit, md: { render: (el, text) => { el.textContent = text; } } });
+  const nodes = renderer.renderBlock({ type: 'tool_use', name: 'mcp__compute__compute_julia', input: { code: 'using JuMP' },
+    result: { text: JSON.stringify({ ok: true, agreement: 'single_engine', receipt_id: 'r-julia',
+      runs: [{ engine: 'julia', engine_version: '1.12', ok: true, details: { optimization } }] }) } });
+  const pod = nodes[1], table = pod.querySelector('[data-role="compute-optimization"]');
+  assert.equal(table.tagName, 'TABLE');
+  assert.equal(table.getAttribute('aria-label'), '优化结果');
+  assert.equal(table.style.width, '100%');
+  assert.equal(table.style.tableLayout, 'fixed');
+  assert.ok(table.classList.contains('cp-pod-text'), 'reuse the result card’s overflow wrapping');
+  assert.deepEqual([...table.querySelectorAll('th')].map((cell) => cell.textContent), ['求解器', '终止状态', '目标值', '相对间隙']);
+  assert.deepEqual([...table.querySelector('tbody').children].map((row) => [...row.children].map((cell) => cell.textContent)), [
+    ['HiGHS', '最优解OPTIMAL', '0', '0'], ['Ipopt', '仅局部解LOCALLY_SOLVED', '1.25', '—'],
+    ['HiGHS', '未求得解INFEASIBLE', '—', '—'], ['SCIP', '未求得最优解TIME_LIMIT', '100', '0.05'],
+  ]);
+  assert.deepEqual([...table.querySelectorAll('.cp-badge')].map((badge) => badge.className), ['cp-badge good', 'cp-badge warn', 'cp-badge bad', 'cp-badge bad']);
+  assert.match(pod.textContent, /Julia · 1\.12.*```julia\nusing JuMP/s);
+});
+
+test('Octave results show the engine, MATLAB script and numeric output without an optimization table', () => {
+  const kit = createDomKit(createFakeDocument());
+  const renderer = createTranscriptRenderer({ kit, md: { render: (el, text) => { el.textContent = text; } } });
+  const nodes = renderer.renderBlock({ type: 'tool_use', name: 'mcp__compute__compute_octave', input: { code: 'disp(2+2)' },
+    result: { structuredContent: { ok: true, runs: [{ engine: 'octave', engine_version: '10.1', ok: true, stdout: '4\n' }] } } });
+  assert.match(nodes[1].textContent, /Octave · 10\.1.*```matlab\ndisp\(2\+2\).*输出4/s);
+  assert.equal(nodes[1].querySelector('[data-role="compute-optimization"]'), null);
 });
 
 test('a script card shows its code and what it printed, never a bare None', () => {

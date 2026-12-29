@@ -103,6 +103,8 @@ def test_compute_mcp_server_tools_end_to_end(tmp_path: Path) -> None:
                 "compute_verify",
                 "compute_matrix",
                 "compute_sage",
+                "compute_julia",
+                "compute_octave",
                 "lean_verify",
                 "lean_goal",
                 "library_search",

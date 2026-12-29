@@ -740,9 +740,23 @@ body.win.win-explain .ex-bar > #exdock {
 .cp-plot img { display: block; max-width: 100%; max-height: 260px; object-fit: contain; }
 .cp-graph-wrap { position: relative; overflow: hidden; border: 1px solid var(--cp-border); border-radius: 10px;
   background: #141619; user-select: none; touch-action: none; }
-.cp-graph-canvas { display: block; width: 100%; height: 196px; cursor: grab; }
-.cp-graph-canvas:active { cursor: grabbing; }
-.cp-graph-canvas:focus-visible { outline: 2px solid var(--cp-blue); outline-offset: -2px; }
+.cp-graph-plot { position: relative; overflow: hidden; width: 100%; height: 196px; cursor: grab; }
+.cp-graph-plot:active { cursor: grabbing; }
+.cp-graph-plot:focus-visible { outline: 2px solid var(--cp-blue); outline-offset: -2px; }
+.cp-graph-params { margin-block: 6px; border-block: 1px solid var(--cp-border); }
+.cp-graph-param.JXGtext { position: static !important; display: grid; grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center; gap: 8px; color: var(--cp-text) !important; }
+.cp-graph-param + .cp-graph-param { border-top: 1px solid var(--cp-border); }
+.cp-graph-param form { display: grid !important; grid-template-columns: minmax(2ch, min(22%, 11ch)) minmax(0, 1fr) min(30%, 10ch);
+  gap: 8px; align-items: center; color: var(--cp-text); font: 13px var(--cp-mono); }
+.cp-graph-param form span { grid-column: 1; grid-row: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding-inline-start: 4px; }
+.cp-graph-param input { width: 100% !important; min-width: 0; box-sizing: border-box; margin: 0; }
+.cp-graph-param input[type="range"] { grid-column: 2; grid-row: 1; height: max(44px, var(--ctl-lg-h, 44px));
+  color-scheme: dark; accent-color: var(--cp-accent); touch-action: pan-y; cursor: pointer; }
+.cp-graph-param input[type="number"] { grid-column: 3; grid-row: 1; padding: 4px; text-align: end; font: inherit; color: inherit;
+  border: 1px solid var(--cp-border); border-radius: 6px; background: var(--cp-bg); appearance: textfield; }
+.cp-graph-param input[type="number"]::-webkit-inner-spin-button { appearance: none; margin: 0; }
+.cp-graph-param-play.ws-btn { width: 32px; padding: 0; justify-content: center; }
 .cp-graph-hud { position: absolute; inset: 7px 8px auto; display: flex; align-items: start; gap: 6px; pointer-events: none; }
 .cp-graph-legend, .cp-graph-readout { border-radius: 7px; padding: 3px 7px; background: rgba(20,22,25,.86);
   border: 1px solid var(--cp-border); color: var(--cp-soft); font-size: 11.5px; }
@@ -845,7 +859,7 @@ body.win.win-explain .ex-bar > #exdock {
   .cp-key-split { gap: 5px; }
   .cp-key-tab.ws-btn { padding-inline: 5px; }
   .cp-nav-key.ws-btn { width: 24px; }
-  .cp-graph-canvas { height: 156px; }
+  .cp-graph-plot { height: 156px; }
 }
 @media (max-width: 350px) {
   .cp-key-tabs { flex-wrap: wrap; }

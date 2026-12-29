@@ -37,7 +37,7 @@ PLATFORM_ROOT = Path(__file__).resolve().parents[3]
 REWRITE_ROOT = PLATFORM_ROOT.parent
 CONFIG_PRIVATE_ROOT = REWRITE_ROOT / "config-private"
 
-ALL_11_PLUGIN_PATHS: dict[str, Path] = {
+PLUGIN_PATHS: dict[str, Path] = {
     "mactrl-docker": PLATFORM_ROOT / "packages/containers/mactrl-plugin.yaml",
     "uniclaudeproxy": PLATFORM_ROOT / "packages/gateway/mactrl-plugin.yaml",
     "claude-workspace": PLATFORM_ROOT / "packages/workspace/mactrl-plugin.yaml",
@@ -49,12 +49,13 @@ ALL_11_PLUGIN_PATHS: dict[str, Path] = {
     "colab-multi-mcp": PLATFORM_ROOT / "packages/integrations/colab/mactrl-plugin.yaml",
     "rime-context-rerank": PLATFORM_ROOT / "packages/integrations/rime-rerank/mactrl-plugin.yaml",
     "macos-pdf-tools": PLATFORM_ROOT / "packages/integrations/macos-pdf-tools/mactrl-plugin.yaml",
+    "mactrl-compute": PLATFORM_ROOT / "packages/compute/mactrl-plugin.yaml",
 }
 
 
-def test_all_11_checked_in_manifests_are_valid_schema_v2() -> None:
-    """Every one of the 11 user-facing plugins ships a valid hand-written schema_version=2 mactrl-plugin.yaml."""
-    for expected_name, manifest_path in ALL_11_PLUGIN_PATHS.items():
+def test_all_checked_in_manifests_are_valid_schema_v2() -> None:
+    """Every user-facing plugin ships a valid hand-written schema_version=2 mactrl-plugin.yaml."""
+    for expected_name, manifest_path in PLUGIN_PATHS.items():
         assert manifest_path.is_file(), f"Missing checked-in manifest: {manifest_path}"
         data = load_plugin_manifest_file(manifest_path, mactrl_version="0.2.0", core_version="0.2.0")
         assert data["schema_version"] == 2
@@ -66,15 +67,15 @@ def test_all_11_checked_in_manifests_are_valid_schema_v2() -> None:
         assert req.get("core") == ">=0.2.0,<0.3.0"
 
     # D-24: tailscale-lanproxy must NOT declare brew_restart_service: [tailscale].
-    lanproxy = load_plugin_manifest_file(ALL_11_PLUGIN_PATHS["tailscale-lanproxy"])
+    lanproxy = load_plugin_manifest_file(PLUGIN_PATHS["tailscale-lanproxy"])
     assert "tailscale" not in ((lanproxy.get("requires") or {}).get("brew_restart_service") or [])
 
     # P-11: colab-multi-mcp declares its uv python_overrides (gemini-web-tui lives standalone outside mactrl).
-    colab = load_plugin_manifest_file(ALL_11_PLUGIN_PATHS["colab-multi-mcp"])
+    colab = load_plugin_manifest_file(PLUGIN_PATHS["colab-multi-mcp"])
     assert "mcp>=2.0.0,<3" in colab["requires"]["python_overrides"]
 
     # D-39: rime-context-rerank LaunchAgent is Interactive with HOME/LANG/PATH.
-    rime = load_plugin_manifest_file(ALL_11_PLUGIN_PATHS["rime-context-rerank"])
+    rime = load_plugin_manifest_file(PLUGIN_PATHS["rime-context-rerank"])
     rime_svc = rime["services"][0]
     assert rime_svc["label"] == "org.macos-platform.rime-rerank"
     assert rime_svc["process_type"] == "Interactive"
@@ -104,6 +105,30 @@ def test_p01_manifest_v2_abi_version_enforcement(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="Invalid PEP 440 specifier"):
         check_manifest_abi({"name": "bad", "requires": {"mactrl": "not-a-spec==="}}, label="bad.yaml")
+
+
+def test_compute_plugin_owns_its_engines_and_upgrades_them_before_services(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One module switches every math engine on or off, and its upgrade phase runs after brew and Python."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("MACTRL_SOURCE_DIR", str(PLATFORM_ROOT))
+    path = tmp_path / "profile.yaml"
+    document = {"state_dir": str(tmp_path / "state"), "cache_dir": str(tmp_path / "cache"), "enabled_modules": ["compute"],
+                "plugins": [{"name": "mactrl-compute", "module": "compute",
+                             "source": "github:niuyuanzhao/mactrl@main#packages/compute"}]}
+    path.write_text(yaml.safe_dump(document), encoding="utf-8")
+    resolved = resolve_profile_plugins(load_profile(path, export_env=False))
+    assert {"elan-init", "fricas", "juliaup", "minizinc", "octave"} <= set(resolved.requires.brew_formulae)
+    assert "sage" in resolved.requires.brew_casks
+    assert resolved.services == () or list(resolved.services) == []
+    plan = plan_phase_order(PHASES, resolved.phases)
+    names = [phase.name for phase in plan.phases]
+    assert names.index("brew-upgrade") < names.index("compute-toolchains") < names.index("services")
+    assert names.index("python") < names.index("compute-toolchains") and plan.ignored_edges == ()
+    path.write_text(yaml.safe_dump({**document, "enabled_modules": []}), encoding="utf-8")
+    off = resolve_profile_plugins(load_profile(path, export_env=False))
+    assert "octave" not in off.requires.brew_formulae and off.phases in ((), [])
 
 
 def test_p04_p05_single_plugin_monorepo_auto_wires_transitive_internal_deps(

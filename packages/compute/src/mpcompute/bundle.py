@@ -45,8 +45,11 @@ class ComputeSettings(BaseModel):
     lean_project_roots: tuple[Path, ...] = ()
     sage_bin: str | None = None
     fricas_bin: str | None = None
+    julia_root: Path | None = None
+    octave_bin: str | None = None
     python_idle_timeout_s: _TIMEOUT = 300.0
     sage_idle_timeout_s: _TIMEOUT = 600.0
+    julia_idle_timeout_s: _TIMEOUT = 600.0
 
 
 def _load_json(body: bytes | bytearray) -> JsonValue:
@@ -312,6 +315,8 @@ class ComputeBundle:
             ("verify", "verify"),
             ("matrix", "matrix"),
             ("sage", "sage"),
+            ("julia", "julia"),
+            ("octave", "octave"),
             ("lean/verify", "lean_verify"),
             ("lean/goal", "lean_goal"),
         )

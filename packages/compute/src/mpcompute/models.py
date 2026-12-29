@@ -31,7 +31,7 @@ AgreementStatus = Literal[
     "not_checked",
     "failed",
 ]
-ArtifactEngine = Literal["python", "sage", "lean"]
+ArtifactEngine = Literal["python", "sage", "lean", "julia", "octave"]
 
 _ARTIFACT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,79}$")
 _SYMBOL_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_']{0,63}$")

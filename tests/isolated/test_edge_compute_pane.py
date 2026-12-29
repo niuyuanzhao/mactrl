@@ -109,9 +109,9 @@ def test_edge_compute_pane_desktop_mobile_and_shared_http_mcp(edge_workspace):
         cell1 = cp.locator('[data-compute-cell="local:1"]')
         expect(cell1.locator('[data-role="compute-verdict"]')).to_contain_text("已反驳", timeout=15_000)
         expect(cell1.locator('[data-role="compute-counterexample"]')).to_be_visible()
-        expect(cell1.locator('[data-role="compute-graph"] canvas')).to_be_visible()
-        canvas_box = cell1.locator('[data-role="compute-graph"] canvas').bounding_box()
-        assert canvas_box is not None and canvas_box["width"] > 120 and canvas_box["height"] > 80, canvas_box
+        expect(cell1.locator('[data-role="compute-graph"] .cp-graph-plot > svg')).to_be_visible()
+        graph_box = cell1.locator('[data-role="compute-graph"] .cp-graph-plot > svg').bounding_box()
+        assert graph_box is not None and graph_box["width"] > 120 and graph_box["height"] > 80, graph_box
 
         # 1-click positive assumption repair -> Out[2] flips to multi-engine agreed + receipt_id.
         fix_btn = cell1.locator('[data-action="compute-fix-assumption"]').first
@@ -143,7 +143,7 @@ def test_edge_compute_pane_desktop_mobile_and_shared_http_mcp(edge_workspace):
         cp.locator('[data-action="compute-fast-eval"]').click()
         cell4 = cp.locator('[data-compute-cell="local:4"]')
         expect(cell4).to_contain_text("5.8696", timeout=15_000)
-        expect(cell4.locator('[data-role="compute-graph"] canvas')).to_be_visible()
+        expect(cell4.locator('[data-role="compute-graph"] .cp-graph-plot > svg')).to_be_visible()
 
         # Open tactile keypad and verify tab switching + key insertion.
         if cp.locator('[data-role="compute-math-dock"]').is_hidden():
@@ -198,7 +198,7 @@ def test_edge_compute_pane_desktop_mobile_and_shared_http_mcp(edge_workspace):
                 async with ClientSession(read_stream, write_stream) as session:
                     await session.initialize()
                     tools = await session.list_tools()
-                    assert len(tools.tools) == 12
+                    assert len(tools.tools) == 14
                     called = await session.call_tool("library_call", {"artifact_id": "edge-square-sum", "inputs": {"n": 4}})
                     assert called.is_error is False
                     payload = called.structured_content
@@ -242,7 +242,7 @@ def test_edge_compute_pane_desktop_mobile_and_shared_http_mcp(edge_workspace):
         expect(mobile_cp.locator('[data-role="compute-math-field"]')).to_be_visible(timeout=15_000)
         expect(mobile_cp.locator('[data-role="compute-keypad"]')).to_be_visible()
         mobile_cp.locator('[data-action="compute-fast-eval"]').click()
-        expect(mobile_cp.locator('[data-role="compute-graph"] canvas')).to_be_visible(timeout=15_000)
+        expect(mobile_cp.locator('[data-role="compute-graph"] .cp-graph-plot > svg')).to_be_visible(timeout=15_000)
         if shots_dir is not None:
             mobile.screenshot(path=str(shots_dir / "05-mobile-390-math-dock.png"))
         overflow = mobile.evaluate("""() => {

@@ -25,14 +25,50 @@ if [[ -z "${CARGO_HOME:-}" && -d "$HOME/.local/share/rust/cargo" ]]; then
     export CARGO_HOME="$HOME/.local/share/rust/cargo"
 fi
 
-# Expose the shared Lean 4 + Mathlib sandbox when present so projects can reuse it
-# instead of cloning a separate multi-GB Mathlib tree per repo.
-_mactrl_lean_sandbox="${MACTRL_STATE_DIR:-$HOME/Library/Application Support/mactrl}/workspace/lean-sandbox"
+# Expose shared compute toolchains directly to the standard commands (`julia`, `lean`,
+# `sage`, `fricas`, `octave`, `minizinc`) without hijacking project-local setups:
+# - `JULIA_PROJECT` stays unset; `JULIA_DEPOT_PATH` keeps `~/.julia` first and writable
+#   with the shared depot read-through second; `JULIA_LOAD_PATH` stacks `@` and `@v#.#`
+#   ahead of the shared JuMP/solver environment.
+# - `LEAN_PATH` points at the shared Mathlib libraries when unset so bare `lean` can
+#   `import Mathlib` from any directory while `lake` prepends each project's own libs.
+_mactrl_state="${MACTRL_STATE_DIR:-$HOME/Library/Application Support/mactrl}"
+_mactrl_brew="${MACTRL_BREW_PREFIX:-/opt/homebrew}"
+_mactrl_lean_sandbox="$_mactrl_state/workspace/lean-sandbox"
 if [[ -z "${MACTRL_LEAN_SANDBOX:-}" && -d "$_mactrl_lean_sandbox/.lake/packages" ]]; then
     export MACTRL_LEAN_SANDBOX="$_mactrl_lean_sandbox"
     export MACTRL_LEAN_PACKAGES="${MACTRL_LEAN_PACKAGES:-$_mactrl_lean_sandbox/.lake/packages}"
+    if [[ -z "${LEAN_PATH:-}" ]]; then
+        _mactrl_lean_libs=("$_mactrl_lean_sandbox"/.lake/build/lib/lean(N/) "$_mactrl_lean_sandbox"/.lake/packages/*/.lake/build/lib/lean(N/))
+        (( ${#_mactrl_lean_libs} > 0 )) && export LEAN_PATH="${(j.:.)_mactrl_lean_libs}"
+        unset _mactrl_lean_libs
+    fi
 fi
-unset _mactrl_lean_sandbox
+_mactrl_julia_root="$_mactrl_state/compute/julia"
+# Launcher state only: without it a bare `julia` installs a second runtime under ~/.julia.
+[[ -z "${JULIAUP_DEPOT_PATH:-}" && -d "$_mactrl_julia_root/juliaup" ]] && export JULIAUP_DEPOT_PATH="$_mactrl_julia_root"
+if [[ -z "${MACTRL_JULIA_SANDBOX:-}" && -d "$_mactrl_julia_root/current" ]]; then
+    export MACTRL_JULIA_SANDBOX="$_mactrl_julia_root/current"
+    if [[ -d "$_mactrl_julia_root/depot" ]]; then
+        [[ -z "${MACTRL_JULIA_DEPOT:-}" ]] && export MACTRL_JULIA_DEPOT="$_mactrl_julia_root/depot"
+        [[ -z "${JULIA_DEPOT_PATH:-}" ]] && export JULIA_DEPOT_PATH="$HOME/.julia:$_mactrl_julia_root/depot:"
+    fi
+    [[ -z "${JULIA_LOAD_PATH:-}" ]] && export JULIA_LOAD_PATH="@:@v#.#:$_mactrl_julia_root/current:@stdlib"
+    [[ -z "${MACTRL_JULIA_BIN:-}" && -x "$_mactrl_julia_root/current-bin" ]] && export MACTRL_JULIA_BIN="$_mactrl_julia_root/current-bin"
+fi
+if [[ -z "${MACTRL_SAGE_BIN:-}" ]]; then
+    _mactrl_sage_bins=(/Applications/SageMath-*.app/Contents/Frameworks/Sage.framework/Versions/Current/local/bin/sage(NOn))
+    if (( ${#_mactrl_sage_bins} > 0 )) && [[ -x "${_mactrl_sage_bins[1]}" ]]; then
+        export MACTRL_SAGE_BIN="${_mactrl_sage_bins[1]}"
+    elif [[ -x "/usr/local/bin/sage" ]]; then
+        export MACTRL_SAGE_BIN="/usr/local/bin/sage"
+    fi
+    unset _mactrl_sage_bins
+fi
+[[ -z "${MACTRL_FRICAS_BIN:-}" && -x "$_mactrl_brew/bin/fricas" ]] && export MACTRL_FRICAS_BIN="$_mactrl_brew/bin/fricas"
+[[ -z "${MACTRL_OCTAVE_BIN:-}" && -x "$_mactrl_brew/bin/octave-cli" ]] && export MACTRL_OCTAVE_BIN="$_mactrl_brew/bin/octave-cli"
+[[ -z "${MACTRL_MINIZINC_BIN:-}" && -x "$_mactrl_brew/bin/minizinc" ]] && export MACTRL_MINIZINC_BIN="$_mactrl_brew/bin/minizinc"
+unset _mactrl_state _mactrl_brew _mactrl_lean_sandbox _mactrl_julia_root
 
 # update: single entry point for machine maintenance (`mactrl update`).
 # Bare `update` or flags (`--dry-run`, `--only`, ...) run `mactrl sync`;

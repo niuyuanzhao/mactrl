@@ -1,6 +1,20 @@
 {
   "schemaVersion": 1,
   "assets": {
+    "jsxgraphcore.js": {
+      "package": "jsxgraph",
+      "version": "1.14.4",
+      "bytes": 996717,
+      "sha256": "b45b9040a63b888f90eefb3514f47b25be94e0f785379452ccacffcf924e26b6",
+      "member": "package/distrib/jsxgraphcore.js"
+    },
+    "jsxgraph.LICENSE": {
+      "package": "jsxgraph",
+      "version": "1.14.4",
+      "bytes": 1201,
+      "sha256": "43e325001487de7f09745fbe086b054bb1b70d4ab58060e87153849365b23ff1",
+      "member": "package/LICENSE.MIT"
+    },
     "addon-web-links.js": {
       "package": "@xterm/addon-web-links",
       "version": "0.12.0",

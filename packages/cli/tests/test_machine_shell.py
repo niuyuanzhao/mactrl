@@ -132,6 +132,61 @@ def test_env_zsh_exports_managed_rust_and_shared_lean_when_present_and_respects_
     ]
 
 
+@pytest.mark.skipif(shutil.which("zsh") is None, reason="zsh is required")
+def test_env_zsh_exposes_shared_math_engines_directly_to_standard_commands(env, monkeypatch):
+    brew = env["tmp"] / "brew"
+    monkeypatch.setenv("MACTRL_BREW_PREFIX", str(brew))
+    shell.run_zsh_phase(env["profile"], dry_run=False, runner=FakeRunner())
+    names = ("JULIAUP_DEPOT_PATH", "JULIA_DEPOT_PATH", "JULIA_LOAD_PATH", "LEAN_PATH",
+             "MACTRL_JULIA_SANDBOX", "MACTRL_JULIA_DEPOT", "MACTRL_JULIA_BIN",
+             "MACTRL_FRICAS_BIN", "MACTRL_OCTAVE_BIN", "MACTRL_MINIZINC_BIN")
+
+    def exported(**extra: str) -> dict[str, str]:
+        output = subprocess.run(
+            ["/bin/zsh", "-c", "env"], capture_output=True, text=True, timeout=30, check=True,
+            env={"HOME": str(env["home"]), "PATH": "/usr/bin:/bin", **extra}).stdout
+        found = dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
+        assert "JULIA_PROJECT" not in found
+        assert not [name for name in found if name.startswith("_mactrl")]
+        return {name: found[name] for name in names if name in found}
+
+    assert exported() == {}
+    root = env["tmp"] / "state" / "compute" / "julia"
+    for directory in (root / "juliaup", root / "depot", root / "envs" / "a"):
+        directory.mkdir(parents=True)
+    (root / "current").symlink_to(root / "envs" / "a")
+    lean_lib = env["tmp"] / "state" / "workspace" / "lean-sandbox" / ".lake" / "packages" / "mathlib" / ".lake" / "build" / "lib" / "lean"
+    lean_lib.mkdir(parents=True)
+    for binary in (root / "current-bin", brew / "bin" / "fricas", brew / "bin" / "octave-cli", brew / "bin" / "minizinc"):
+        binary.parent.mkdir(parents=True, exist_ok=True)
+        binary.write_text("")
+        binary.chmod(0o755)
+    assert exported() == {
+        "JULIAUP_DEPOT_PATH": str(root),
+        "JULIA_DEPOT_PATH": f"{env['home']}/.julia:{root / 'depot'}:",
+        "JULIA_LOAD_PATH": f"@:@v#.#: {root / 'current'}:@stdlib".replace(" ", ""),
+        "LEAN_PATH": str(lean_lib),
+        "MACTRL_JULIA_SANDBOX": str(root / "current"),
+        "MACTRL_JULIA_DEPOT": str(root / "depot"),
+        "MACTRL_JULIA_BIN": str(root / "current-bin"),
+        "MACTRL_FRICAS_BIN": str(brew / "bin" / "fricas"),
+        "MACTRL_OCTAVE_BIN": str(brew / "bin" / "octave-cli"),
+        "MACTRL_MINIZINC_BIN": str(brew / "bin" / "minizinc"),
+    }
+    own = exported(
+        JULIAUP_DEPOT_PATH="/own/juliaup",
+        JULIA_DEPOT_PATH="/own/depot:",
+        JULIA_LOAD_PATH="@:@stdlib",
+        LEAN_PATH="/own/lean",
+        MACTRL_OCTAVE_BIN="/own/octave",
+    )
+    assert own["JULIAUP_DEPOT_PATH"] == "/own/juliaup"
+    assert own["JULIA_DEPOT_PATH"] == "/own/depot:"
+    assert own["JULIA_LOAD_PATH"] == "@:@stdlib"
+    assert own["LEAN_PATH"] == "/own/lean"
+    assert own["MACTRL_OCTAVE_BIN"] == "/own/octave"
+
+
 def test_aliases_are_quoted_for_zsh(env):
     rendered = shell.render_aliases({"vi": "vim", "say": "echo 'x'"})
     assert "alias vi=vim" in rendered and "alias say='echo '\"'\"'x'\"'\"''" in rendered

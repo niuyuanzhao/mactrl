@@ -415,6 +415,8 @@ def test_mcp_tool_names_annotations_and_schemas_parity(tmp_path: Path) -> None:
         "compute_verify",
         "compute_matrix",
         "compute_sage",
+        "compute_julia",
+        "compute_octave",
         "lean_verify",
         "lean_goal",
         "library_search",

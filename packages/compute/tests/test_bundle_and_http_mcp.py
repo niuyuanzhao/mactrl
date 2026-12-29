@@ -24,7 +24,7 @@ _API = "/api/compute"
 _MCP = "/mcp/compute"
 _PASSWORD = "isolated-test-password"
 _REQUIRED_TOOLS = {
-    "compute_status", "compute_eval", "compute_verify", "compute_matrix", "compute_sage",
+    "compute_status", "compute_eval", "compute_verify", "compute_matrix", "compute_sage", "compute_julia", "compute_octave",
     "lean_verify", "lean_goal", "library_search", "library_register", "library_call",
     "library_verify", "receipt_get",
 }
@@ -262,7 +262,7 @@ def test_compute_real_streamable_http_mcp_client(tmp_path: Path) -> None:
                     assert init.server_info.name == SERVER_NAME and init.server_info.version == "0.2.0"
                     assert init.instructions == INSTRUCTIONS and init.capabilities.tools.list_changed is False
                     tools = (await session.list_tools()).tools
-                    assert len(tools) == 12 and {tool.name for tool in tools} == _REQUIRED_TOOLS
+                    assert len(tools) == len(_REQUIRED_TOOLS) and {tool.name for tool in tools} == _REQUIRED_TOOLS
                     assert next(tool for tool in tools if tool.name == "compute_verify").input_schema["required"] == ["lhs", "rhs"]
 
                     async def call(name: str, **arguments) -> dict:

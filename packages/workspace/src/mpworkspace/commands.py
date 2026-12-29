@@ -6,28 +6,23 @@ so this module holds no second copy of them. Restarts go through ``LaunchdAdapte
 anchored job gets SIGHUP (only the Python child restarts), never ``kickstart -k``.
 
 Verbs: (none) password check + serve map + status, ``passwd`` (then SIGHUP restart), ``status``,
-``restart``, ``serve``, ``vendor``, ``uninstall`` (password file kept), ``lean [TAG]`` (Mathlib
-into the explainer's Lean sandbox, verified through the explainer's snippet verifier), ``test``
-(the workspace and web suites of a platform source checkout), ``codeserver``, ``ios-voice``;
-``reload`` reports where that job lives now.
+``restart``, ``serve``, ``vendor``, ``uninstall`` (password file kept), ``test`` (the workspace and
+web suites of a platform source checkout), ``codeserver``, ``ios-voice``; ``lean`` and ``reload``
+report where those jobs live now.
 """
 
 from __future__ import annotations
 
 import argparse
 from collections.abc import Callable, Sequence
-import importlib
 import os
 from pathlib import Path
-import platform
-import re
 import shutil
 import socket
 import sys
 from types import SimpleNamespace
 from typing import Any, TextIO
 
-from mpcore.fs import write_file_locked
 from mpcore.launchd import LaunchdAdapter, ServiceSpec
 from mpcore.paths import cache_dir as _core_cache_dir, state_dir as _core_state_dir
 from mpcore.plugin_manifest import load_service_profile_bundle
@@ -37,30 +32,14 @@ from mpworkspace.admin_cli import run_passwd
 from mpworkspace.proxy import default_subport_specs
 from mpworkspace.serve_map import DEFAULT_SERVE_OFFSET, apply_serve_map, compute_serve_map, resolve_tailscale_bin
 
-# Launchctl and tailscale calls pass argv only; lean and test calls add run_argv keyword arguments.
+# Launchctl and tailscale calls pass argv only; test calls add run_argv keyword arguments.
 RunnerFn = Callable[..., ProcessResult]
 _DEFAULT_PLIST_DIR = "~/Library/LaunchAgents"
 _ANCHOR_SEPARATOR = "--"
 _MOVED = {
+    "lean": "Lean and Mathlib are managed with the other math engines: run `mactrl run compute lean sync` instead.",
     "reload": "Replacing the TCC anchor is a host operation: run `mactrl host` (tmux migration) instead.",
 }
-_LEAN_TAG = re.compile(r"v\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?")
-_TOOLCHAIN_PREFIX = "leanprover--lean4---"
-_MATHLIB_OLEAN = Path(".lake/packages/mathlib/.lake/build/lib/lean/Mathlib.olean")
-_MIN_FREE_BYTES = 8_000_000 * 1024
-_LAKEFILE = (
-    'name = "WorkspaceLeanSandbox"\n\n[[require]]\nname = "mathlib"\n'
-    'git = "https://github.com/leanprover-community/mathlib4.git"\nrev = "{tag}"\n'
-)
-_LEAN_PROBE = (
-    "import Mathlib\n\n"
-    "example : (11 : ℝ) * Real.log 9 > (10 : ℝ) * Real.log 10 := by\n"
-    "  have h : Real.log ((10 : ℝ) ^ 10) < Real.log ((9 : ℝ) ^ 11) := by\n"
-    "    exact Real.log_lt_log (by positivity) (by norm_num)\n"
-    "  simpa [Real.log_pow] using h\n"
-)
-_ELAN_TIMEOUT = 1800.0
-_LAKE_TIMEOUT = 3600.0
 _SUITE_TIMEOUT = 3600.0
 _IOS_VOICE_TIMEOUT = 3600.0
 _OUTPUT_LIMIT = 8 * 1024 * 1024
@@ -249,165 +228,6 @@ def _run_logged(runner: RunnerFn, argv: Sequence[str], *, cwd: Path | None, time
     return f"exit {result.returncode}" if failed else None
 
 
-# The optional explainer package is reached through module:attribute plug-in targets (the same
-# convention as the bundle factories), so the core package never imports it statically.
-_EXPLAINER_SETTINGS = "mpexplainer.settings:load_explainer_settings"
-_EXPLAINER_VERIFIER = "mpexplainer.lean_snippet:LeanSnippetVerifier"
-
-
-def _explainer_plugin(target: str) -> Any:
-    """Resolve an optional explainer attribute; ImportError when the explainer is not installed."""
-    module_name, _, attribute = target.partition(":")
-    return getattr(importlib.import_module(module_name), attribute)
-
-
-def _explainer_lean(spec: ServiceSpec) -> tuple[Path, Any]:
-    """Return the sandbox directory and LeanSettings the explainer bundle derives from the service flags."""
-    from mpworkspace.__main__ import load_bundle_settings
-
-    load_explainer_settings = _explainer_plugin(_EXPLAINER_SETTINGS)
-
-    state_dir = service_flag(spec, "state-dir")
-    cache_dir = service_flag(spec, "cache-dir")
-    if not state_dir and not cache_dir:
-        raise ValueError("the workspace service declares neither --state-dir nor --cache-dir")
-    settings_file = service_flag(spec, "bundle-settings")
-    bundles = load_bundle_settings(Path(os.path.expanduser(settings_file))) if settings_file else {}
-    lean = load_explainer_settings(SimpleNamespace(bundle_settings=bundles)).lean
-    if lean.sandbox_dir is not None:
-        return lean.sandbox_dir, lean
-    if state_dir:
-        state_sandbox = Path(os.path.expanduser(state_dir)).resolve() / "lean-sandbox"
-        if state_sandbox.exists() or not cache_dir:
-            return state_sandbox, lean
-        cache_sandbox = Path(os.path.expanduser(cache_dir)).resolve() / "lean-sandbox"
-        if cache_sandbox.exists():
-            return cache_sandbox, lean
-        return state_sandbox, lean
-    return Path(os.path.expanduser(cache_dir or "")).resolve() / "lean-sandbox", lean
-
-
-def _newest_toolchain_tag(toolchains: Path) -> str | None:
-    # Reverse name order: the order the explainer's executable discovery uses, so both pick the same toolchain.
-    names = sorted((p.name for p in toolchains.glob(f"{_TOOLCHAIN_PREFIX}v*") if p.is_dir()), reverse=True)
-    return next((n[len(_TOOLCHAIN_PREFIX):] for n in names if _LEAN_TAG.fullmatch(n[len(_TOOLCHAIN_PREFIX):])), None)
-
-
-def _free_bytes(path: Path) -> int:
-    probe = path
-    while not probe.exists() and probe != probe.parent:
-        probe = probe.parent
-    return shutil.disk_usage(probe).free
-
-
-def _populate_sandbox(sandbox: Path, tag: str, lake: Path, runner: RunnerFn, out: TextIO,
-                      free_bytes: Callable[[Path], int]) -> int:
-    free = free_bytes(sandbox.parent)
-    if free < _MIN_FREE_BYTES:
-        out.write(f"Only {free / 2**30:.1f} GB free for {sandbox}; Mathlib needs at least 8 GB. Not installing.\n")
-        return 1
-    try:
-        sandbox.mkdir(parents=True, exist_ok=True)
-        os.chmod(sandbox, 0o700)
-        write_file_locked(sandbox / "lean-toolchain", f"leanprover/lean4:{tag}\n".encode())
-        write_file_locked(sandbox / "lakefile.toml", _LAKEFILE.format(tag=tag).encode())
-    except OSError as exc:
-        out.write(f"Cannot prepare {sandbox}: {exc}\n")
-        return 1
-    steps = ((f"Fetching mathlib {tag} sources and dependencies", ["update"]),
-             ("Downloading the prebuilt Mathlib .olean cache", ["exe", "cache", "get"]))
-    for label, args in steps:
-        out.write(f"{label} (lake {' '.join(args)}) ...\n")
-        reason = _run_logged(runner, [str(lake), *args], cwd=sandbox, timeout=_LAKE_TIMEOUT, out=out, show_tail=False)
-        if reason is not None:
-            out.write(f"lake {' '.join(args)} failed ({reason}).\n")
-            return 1
-    return 0
-
-
-def _verify_sandbox(verifier: Any, toolchain: Path, elan_home: Path, out: TextIO) -> bool:
-    status = verifier.status(force=True)
-    result = verifier.verify(_LEAN_PROBE, timeout_s=150.0)
-    diagnostics = str(result.get("diagnostics") or "")
-    out.write(f"has_mathlib={status['has_mathlib']} status={result['status']} elapsed_ms={result.get('elapsed_ms')}\n")
-    for text in (result.get("error"), diagnostics):
-        if text:
-            out.write(str(text)[:2000] + "\n")
-    binary = Path(status["binary"]) if status["binary"] else None
-    toolchains = elan_home / "toolchains"
-    if binary is not None and binary.is_relative_to(toolchains) and \
-            binary.relative_to(toolchains).parts[0] != toolchain.name:
-        out.write(f"The explainer runs {binary}, which cannot load Mathlib built for {toolchain.name}; set "
-                  f"bundle_settings.explainer.lean.executable to {toolchain / 'bin' / 'lean'}.\n")
-        return False
-    return bool(status["has_mathlib"]) and result["status"] in ("verified", "failed") and \
-        "unknown module" not in diagnostics
-
-
-def install_lean_sandbox(
-    spec: ServiceSpec,
-    argv: Sequence[str],
-    *,
-    runner: RunnerFn | None = None,
-    out: TextIO | None = None,
-    elan_home: Path | None = None,
-    free_bytes: Callable[[Path], int] = _free_bytes,
-    which: Callable[[str], str | None] = shutil.which,
-) -> int:
-    """Install Mathlib for one Lean release into the explainer's sandbox, then verify it the way the explainer does."""
-    stream = out if out is not None else sys.stdout
-    proc = runner or run_argv
-    if any(token in _HELP_FLAGS for token in argv):
-        stream.write("Usage: mactrl workspace lean [TAG]   (TAG like v4.15.0; default: newest installed toolchain)\n")
-        return 0
-    if len(argv) > 1 or (argv and not _LEAN_TAG.fullmatch(argv[0])):
-        stream.write("Usage: mactrl workspace lean [TAG]   (TAG like v4.15.0; default: newest installed toolchain)\n")
-        return 2
-    try:
-        LeanSnippetVerifier = _explainer_plugin(_EXPLAINER_VERIFIER)
-        sandbox, lean = _explainer_lean(spec)
-    except ImportError:
-        stream.write("The explainer package (mpexplainer) is not installed; its snippet verifier reads this sandbox.\n")
-        return 1
-    except (OSError, ValueError) as exc:
-        stream.write(f"Cannot locate the explainer Lean sandbox: {exc}\n")
-        return 1
-    home = elan_home if elan_home is not None else Path(os.environ.get("ELAN_HOME", "~/.elan")).expanduser()
-    elan = which("elan") or (str(home / "bin" / "elan") if os.access(home / "bin" / "elan", os.X_OK) else None)
-    if elan is None:
-        stream.write("elan is not installed; run `mactrl install elan-init` first.\n")
-        return 1
-    tag = argv[0] if argv else _newest_toolchain_tag(home / "toolchains")
-    if tag is None:
-        stream.write(f"No Lean release toolchain is installed under {home / 'toolchains'}; "
-                     "pass a TAG such as v4.15.0.\n")
-        return 1
-    toolchain = home / "toolchains" / f"{_TOOLCHAIN_PREFIX}{tag}"
-    lake = toolchain / "bin" / "lake"
-    if not os.access(lake, os.X_OK):
-        stream.write(f"Installing the Lean toolchain leanprover/lean4:{tag} ...\n")
-        reason = _run_logged(proc, [elan, "toolchain", "install", f"leanprover/lean4:{tag}"], cwd=None,
-                             timeout=_ELAN_TIMEOUT, out=stream, show_tail=False)
-        if reason is not None or not os.access(lake, os.X_OK):
-            stream.write(f"elan toolchain install failed ({reason or f'no executable {lake}'}).\n")
-            return 1
-    try:
-        pinned = f"leanprover/lean4:{tag}" in (sandbox / "lean-toolchain").read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeDecodeError):
-        pinned = False
-    if (sandbox / _MATHLIB_OLEAN).is_file() and pinned:
-        stream.write(f"Mathlib {tag} is already in {sandbox}; skipping the download and verifying only.\n")
-    elif _populate_sandbox(sandbox, tag, lake, proc, stream, free_bytes) != 0:
-        return 1
-    verifier = LeanSnippetVerifier(sandbox, executable=lean.executable, project_roots=lean.project_roots,
-                                   runner=proc, elan_home=home)
-    if not _verify_sandbox(verifier, toolchain, home, stream):
-        stream.write(f"Lean sandbox verification failed: {sandbox}\n")
-        return 1
-    stream.write(f"Lean and Mathlib are ready: {sandbox}\n")
-    return 0
-
-
 def run_regression_suites(
     argv: Sequence[str],
     *,
@@ -483,7 +303,7 @@ _CODESERVER_USAGE = (
 _VERB_USAGE: dict[str, str] = {
     "": (
         "Usage: workspace-ctl workspace [--profile PATH] "
-        "[passwd | status | restart | serve | vendor | uninstall | lean | test | codeserver | ios-voice]\n"
+        "[passwd | status | restart | serve | vendor | uninstall | test | codeserver | ios-voice]\n"
     ),
     "status": "Usage: workspace-ctl workspace [--profile PATH] status\n",
     "restart": "Usage: workspace-ctl workspace [--profile PATH] restart\n",
@@ -491,7 +311,6 @@ _VERB_USAGE: dict[str, str] = {
     "serve": "Usage: workspace-ctl workspace [--profile PATH] serve [TAILSCALE_BIN]\n",
     "vendor": "Usage: workspace-ctl workspace vendor <path/to/sync-web-vendor.mjs> [args...]\n",
     "passwd": "Usage: workspace-ctl workspace [--profile PATH] passwd [--password-stdin]\n",
-    "lean": "Usage: workspace-ctl workspace [--profile PATH] lean [TAG]\n",
     "test": "Usage: workspace-ctl workspace test --source <platform checkout directory> [--python <interpreter>]\n",
 }
 
@@ -714,7 +533,6 @@ def macctl_command(
     if spec is None:
         return 1
     handlers: dict[str, Callable[[], int]] = {
-        "lean": lambda: install_lean_sandbox(spec, rest, runner=runner, out=stream),
         "status": lambda: _status(spec, runner, stream, probe),
         "restart": lambda: _restart(spec, runner, stream),
         "serve": lambda: _serve(spec, rest, runner, stream),
@@ -740,7 +558,7 @@ def macctl_command(
         serve_code = _serve(spec, [], runner, stream) if service_flag(spec, "port") else 0
         return _status(spec, runner, stream, probe) or serve_code
     stream.write(f"Unknown workspace verb {verb!r}; expected passwd, status, restart, serve, vendor, uninstall, "
-              "lean, test, codeserver, or ios-voice.\n")
+              "test, codeserver, or ios-voice.\n")
     return 2
 
 

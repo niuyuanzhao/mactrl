@@ -1102,9 +1102,18 @@ export function mountComputePane({ api, controller, kit, md, notify, copy, onIma
     drawerTabs.hidden = !(data.library?.artifact_count > 0);
     const engines = [[`SymPy ${py.sympy || ''}`.trim(), py.available], [`SageMath ${sage.version || ''}`.trim(), sage.available],
       [`Lean 4 ${lean.version || ''}`.trim(), lean.available]];
+    if (Object.hasOwn(data, 'julia')) {
+      const { available, binary, provisioned, version } = data.julia || {};
+      const unprovisioned = (available === true || Boolean(binary)) && provisioned === false;
+      engines.push([[C.julia, version].filter(Boolean).join(' '), unprovisioned ? false : available, unprovisioned ? C.environmentNotReady : '']);
+    }
+    if (Object.hasOwn(data, 'octave')) {
+      const { available, version } = data.octave || {};
+      engines.push([[C.octave, version].filter(Boolean).join(' '), available]);
+    }
     const ready = engines.filter(([, ok]) => ok === true).length;
     const tone = !res.ok || data.ok === false || !ready ? 'bad' : ready === engines.length && sage.fricas_available !== false && lean.has_mathlib !== false ? 'good' : 'warn';
-    const tooltip = engines.map(([name, ok]) => `${name}：${ok === true ? C.available : ok === false ? C.unavailable : C.unknownStatus}`);
+    const tooltip = engines.map(([name, ok, note]) => `${name}：${note || (ok === true ? C.available : ok === false ? C.unavailable : C.unknownStatus)}`);
     if (sage.fricas_available === false) tooltip.push(C.fricasUnavailable);
     if (lean.has_mathlib === false) tooltip.push(C.mathlibUnavailable);
     if (sage.fricas_version) tooltip.push(`FriCAS ${sage.fricas_version}`);

@@ -1,0 +1,51 @@
+schema_version: 2
+name: mactrl-compute
+package: mpcompute
+description: Declarative single-installation mathematical compute toolchains (SymPy/SciPy, SageMath+FriCAS, Lean 4+Mathlib, Julia+JuMP, GNU Octave, MiniZinc+Gecode).
+requires:
+  mactrl: ">=0.2.0,<0.3.0"
+  core: ">=0.2.0,<0.3.0"
+  plugins: []
+  brew_formulae:
+    - elan-init
+    - fricas
+    - juliaup
+    - minizinc
+    - octave
+  brew_casks:
+    - sage
+  python:
+    - "mactrl-compute>=0.2.0,<0.3.0"
+  python_checks:
+    - "import sympy, scipy, numpy, mpmath, mpcompute"
+vars: {}
+services: []
+phases:
+  - name: compute-toolchains
+    entrypoint: mpcompute.provision:sync_all_toolchains
+    kind: step
+    title: Compute toolchains (Julia+JuMP and Lean+Mathlib)
+    description: Declarative provisioning and auto-bump for shared Julia+JuMP and Lean+Mathlib toolchains
+    argv: [compute-ctl, sync]
+    when_installed: compute-ctl
+    after: [brew-upgrade, python]
+    before: [services, restart-stale]
+    dry_run_args: [--dry-run]
+    json_args: [--json]
+    optional: false
+    timeout_s: 3600
+commands:
+  compute:
+    argv: [compute-ctl]
+    when_installed: compute-ctl
+    description: Inspect, sync, and verify shared compute toolchains (Julia+JuMP, Lean+Mathlib, Sage, Octave, MiniZinc)
+cli:
+  binary: compute-ctl
+  module: mpcompute.cli
+  commands:
+    - name: compute
+      entrypoint: mpcompute.cli:main
+inventory: []
+mcp_servers: {}
+claude_settings_fragment: {}
+uninstall: []

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import io
-import json
 import os
 from pathlib import Path
 import re
@@ -146,7 +145,7 @@ def test_refresh_requires_password_and_uninstall_keeps_it(tmp_path: Path) -> Non
 
 def test_moved_and_unknown_verbs_fail_with_guidance(tmp_path: Path) -> None:
     profile, _ = _profile(tmp_path)
-    for verb in ("reload", "test", "bogus"):
+    for verb in ("reload", "lean", "test", "bogus"):
         out = io.StringIO()
         assert commands.macctl_command(profile, "workspace", [verb], runner=_Launchctl(), out=out) == 2
         assert out.getvalue().strip()
@@ -154,214 +153,6 @@ def test_moved_and_unknown_verbs_fail_with_guidance(tmp_path: Path) -> None:
     assert commands.macctl_command(empty, "workspace", ["status"], out=io.StringIO()) == 1
     with pytest.raises(LookupError):
         commands.workspace_service(empty)
-
-
-# --- lean: fake elan home, fake elan/lake/lean processes; never runs real tools or touches ~/.elan ----------
-
-_FAKE_ELAN = "/fake/bin/elan"
-_BENIGN_FAILURE = b"<stdin>:5:2: error: linarith failed to find a contradiction\n"
-
-
-def _toolchain(home: Path, tag: str) -> Path:
-    root = home / "toolchains" / f"leanprover--lean4---{tag}"
-    (root / "bin").mkdir(parents=True)
-    for tool in ("lake", "lean"):
-        (root / "bin" / tool).write_text("#!/bin/sh\nexit 99\n")
-        (root / "bin" / tool).chmod(0o755)
-    return root
-
-
-class _LeanTools:
-    """Fake elan/lake/lean: elan installs a toolchain, cache get drops Mathlib.olean, lean reports `outcome`."""
-
-    def __init__(self, home: Path, *, outcome: str = "verified", diagnostics: bytes = _BENIGN_FAILURE,
-                 cache_ok: bool = True, elan_ok: bool = True) -> None:
-        self.home, self.outcome, self.diagnostics = home, outcome, diagnostics
-        self.cache_ok, self.elan_ok = cache_ok, elan_ok
-        self.calls: list[tuple[list[str], dict]] = []
-
-    def argvs(self, tool: str) -> list[list[str]]:
-        return [argv for argv, _ in self.calls if Path(argv[0]).name == tool]
-
-    def __call__(self, argv, **kwargs):
-        cmd = list(argv)
-        self.calls.append((cmd, kwargs))
-        tool = Path(cmd[0]).name
-        if tool == "elan" and cmd[1:3] == ["toolchain", "install"]:
-            if not self.elan_ok:
-                return _ok(cmd, returncode=1, stderr=b"error: no such toolchain")
-            _toolchain(self.home, cmd[3].split(":", 1)[1])
-            return _ok(cmd)
-        if tool == "lake" and cmd[1:] == ["update"]:
-            return _ok(cmd, b"mathlib: cloning")
-        if tool == "lake" and cmd[1:] == ["exe", "cache", "get"]:
-            if self.cache_ok:
-                olean = Path(kwargs["cwd"]) / commands._MATHLIB_OLEAN
-                olean.parent.mkdir(parents=True, exist_ok=True)
-                olean.write_bytes(b"olean")
-            return _ok(cmd, b"Decompressing 5000 files")
-        if tool == "lean" and cmd[1:] == ["--version"]:
-            return _ok(cmd, b"Lean (version 4.20.0, arm64-apple-darwin)\n")
-        if tool == "lean" and cmd[1:] == ["--stdin"]:
-            source = kwargs["input_bytes"].decode("utf-8")
-            if self.outcome != "verified":
-                return _ok(cmd, self.diagnostics, returncode=1)
-            if not source.startswith("import Lean\n"):
-                return _ok(cmd)
-            nonce = re.search(r"AXCHK[0-9a-f]{24}", source).group(0)
-            return _ok(cmd, f"{nonce}\tAX\t__axchk_example\tpropext\tQuot.sound\n{nonce}\tDONE\t1\n".encode())
-        raise AssertionError(f"unexpected process {cmd}")
-
-
-def _lean_setup(tmp_path: Path, *tags: str, extra: tuple[str, ...] = ()) -> tuple[ServiceSpec, Path, Path]:
-    tmp_path.mkdir(parents=True, exist_ok=True)
-    _, spec = _profile(tmp_path, f"--cache-dir={tmp_path / 'cache'}", *extra)
-    home = tmp_path / "elan"
-    (home / "toolchains").mkdir(parents=True)
-    for tag in tags:
-        _toolchain(home, tag)
-    return spec, home, (tmp_path / "cache").resolve() / "lean-sandbox"
-
-
-def _run_lean(spec, home, argv, tools, *, free: int = 10**12, elan: str | None = _FAKE_ELAN) -> tuple[int, str]:
-    out = io.StringIO()
-    code = commands.install_lean_sandbox(spec, argv, runner=tools, out=out, elan_home=home,
-                                         free_bytes=lambda _p: free,
-                                         which=lambda name: elan if name == "elan" else None)
-    return code, out.getvalue()
-
-
-def test_lean_without_tag_picks_newest_toolchain_writes_sandbox_and_verifies(tmp_path: Path) -> None:
-    spec, home, sandbox = _lean_setup(tmp_path, "v4.19.0", "v4.20.0")
-    tools = _LeanTools(home)
-    code, text = _run_lean(spec, home, [], tools)
-    assert code == 0, text
-    assert (sandbox / "lean-toolchain").read_text() == "leanprover/lean4:v4.20.0\n"
-    lakefile = (sandbox / "lakefile.toml").read_text()
-    assert 'rev = "v4.20.0"' in lakefile and 'git = "https://github.com/leanprover-community/mathlib4.git"' in lakefile
-    assert stat.S_IMODE(sandbox.stat().st_mode) == 0o700
-    lake = str(home / "toolchains" / "leanprover--lean4---v4.20.0" / "bin" / "lake")
-    assert tools.argvs("lake") == [[lake, "update"], [lake, "exe", "cache", "get"]]
-    assert all(kw["cwd"] == sandbox and kw["timeout"] >= 3600 for argv, kw in tools.calls if argv[0] == lake)
-    assert tools.argvs("elan") == []
-    # Verification runs the explainer's snippet verifier: the newest toolchain's lean, cwd = the sandbox.
-    stdin_runs = [kw for argv, kw in tools.calls if argv[1:] == ["--stdin"]]
-    assert stdin_runs and all(kw["cwd"] == sandbox for kw in stdin_runs)
-    assert b"import Mathlib" in stdin_runs[0]["input_bytes"]
-    assert "has_mathlib=True status=verified" in text and "ready" in text
-
-
-def test_lean_missing_lake_installs_the_toolchain_with_elan(tmp_path: Path) -> None:
-    spec, home, sandbox = _lean_setup(tmp_path, "v4.20.0")
-    tools = _LeanTools(home)
-    code, text = _run_lean(spec, home, ["v4.21.0"], tools)
-    assert code == 0, text
-    assert tools.calls[0][0] == [_FAKE_ELAN, "toolchain", "install", "leanprover/lean4:v4.21.0"]
-    assert tools.argvs("lake")[0][0].endswith("leanprover--lean4---v4.21.0/bin/lake")
-    assert (sandbox / "lean-toolchain").read_text() == "leanprover/lean4:v4.21.0\n"
-    failing = _LeanTools(home, elan_ok=False)
-    code, text = _run_lean(spec, home, ["v4.22.0"], failing)
-    assert code == 1 and "elan toolchain install failed" in text
-    assert failing.argvs("lake") == []
-
-
-def test_lean_skips_download_when_mathlib_matches_the_pinned_toolchain(tmp_path: Path) -> None:
-    spec, home, sandbox = _lean_setup(tmp_path, "v4.20.0")
-    (sandbox / commands._MATHLIB_OLEAN).parent.mkdir(parents=True)
-    (sandbox / commands._MATHLIB_OLEAN).write_bytes(b"olean")
-    (sandbox / "lean-toolchain").write_text("leanprover/lean4:v4.20.0\n")
-    tools = _LeanTools(home)
-    code, text = _run_lean(spec, home, [], tools, free=0)
-    assert code == 0, text
-    assert "skipping the download" in text and tools.argvs("lake") == []
-    assert not (sandbox / "lakefile.toml").exists()
-    # Negative control: a sandbox pinned to another release is rebuilt, not skipped.
-    (sandbox / "lean-toolchain").write_text("leanprover/lean4:v4.19.0\n")
-    rebuild = _LeanTools(home)
-    code, text = _run_lean(spec, home, [], rebuild)
-    assert code == 0, text
-    assert [argv[1:] for argv in rebuild.argvs("lake")] == [["update"], ["exe", "cache", "get"]]
-    assert (sandbox / "lean-toolchain").read_text() == "leanprover/lean4:v4.20.0\n"
-
-
-def test_lean_refuses_to_install_with_less_than_8_gb_free(tmp_path: Path) -> None:
-    spec, home, sandbox = _lean_setup(tmp_path, "v4.20.0")
-    tools = _LeanTools(home)
-    seen: list[Path] = []
-    out = io.StringIO()
-    code = commands.install_lean_sandbox(
-        spec, [], runner=tools, out=out, elan_home=home, which=lambda name: _FAKE_ELAN,
-        free_bytes=lambda path: seen.append(path) or 8_000_000 * 1024 - 1)
-    assert code == 1 and "8 GB" in out.getvalue()
-    assert seen == [sandbox.parent]
-    assert tools.calls == [] and not sandbox.exists()
-
-
-def test_lean_verification_failures_return_nonzero(tmp_path: Path) -> None:
-    spec, home, _ = _lean_setup(tmp_path, "v4.20.0")
-    # A proof failure still proves Mathlib loads (legacy criterion) ...
-    code, text = _run_lean(spec, home, [], _LeanTools(home, outcome="failed"))
-    assert code == 0, text
-    # ... but an unresolved Mathlib import does not.
-    missing = _LeanTools(home, outcome="failed", diagnostics=b"<stdin>:1:0: error: unknown module prefix 'Mathlib'\n")
-    code, text = _run_lean(spec, home, [], missing)
-    assert code == 1 and "verification failed" in text
-    # No Mathlib.olean after the cache download: the verifier reports has_mathlib=False.
-    spec2, home2, _ = _lean_setup(tmp_path / "nomathlib", "v4.20.0")
-    code, text = _run_lean(spec2, home2, [], _LeanTools(home2, cache_ok=False))
-    assert code == 1 and "has_mathlib=False" in text
-    # Mathlib built for an older release than the toolchain the explainer runs is a failure, not "failed proof".
-    spec3, home3, _ = _lean_setup(tmp_path / "mismatch", "v4.19.0", "v4.20.0")
-    code, text = _run_lean(spec3, home3, ["v4.19.0"], _LeanTools(home3, outcome="failed"))
-    assert code == 1 and "bundle_settings.explainer.lean.executable" in text
-
-
-def test_lean_sandbox_follows_the_explainer_bundle_settings(tmp_path: Path) -> None:
-    custom = tmp_path / "custom-sandbox"
-    settings = tmp_path / "bundles.json"
-    settings.write_text(json.dumps({"explainer": {"lean": {"sandbox_dir": str(custom)}}}))
-    spec, home, default = _lean_setup(tmp_path, "v4.20.0", extra=(f"--bundle-settings={settings}",))
-    tools = _LeanTools(home)
-    code, text = _run_lean(spec, home, [], tools)
-    assert code == 0, text
-    assert (custom / "lean-toolchain").is_file() and not default.exists()
-    assert {kw["cwd"] for argv, kw in tools.calls if Path(argv[0]).name == "lake"} == {custom}
-
-
-def test_lean_reports_missing_prerequisites(tmp_path: Path, monkeypatch) -> None:
-    spec, home, _ = _lean_setup(tmp_path, "v4.20.0")
-    code, text = _run_lean(spec, home, [], _LeanTools(home), elan=None)
-    assert code == 1 and "mactrl install elan-init" in text
-    for bad in (["4.20"], ["v4.20.0", "extra"], ['v4.20.0"\nrev = "evil']):
-        assert _run_lean(spec, home, bad, _LeanTools(home))[0] == 2
-    empty_home = tmp_path / "empty-elan"
-    (empty_home / "toolchains").mkdir(parents=True)
-    code, text = _run_lean(spec, empty_home, [], _LeanTools(empty_home))
-    assert code == 1 and "pass a TAG" in text
-    bare_dir = tmp_path / "bare-profile"
-    bare_dir.mkdir()
-    _, bare = _profile(bare_dir)
-    code, text = _run_lean(bare, home, [], _LeanTools(home))
-    assert code == 1 and "--cache-dir" in text
-    monkeypatch.setitem(sys.modules, "mpexplainer.lean_snippet", None)
-    code, text = _run_lean(spec, home, [], _LeanTools(home))
-    assert code == 1 and "mpexplainer" in text
-
-
-def test_lean_dispatches_through_macctl_command(tmp_path: Path, monkeypatch) -> None:
-    spec, home, sandbox = _lean_setup(tmp_path, "v4.20.0")
-    (home / "bin").mkdir()
-    (home / "bin" / "elan").write_text("#!/bin/sh\nexit 99\n")
-    (home / "bin" / "elan").chmod(0o755)
-    (sandbox / commands._MATHLIB_OLEAN).parent.mkdir(parents=True)
-    (sandbox / commands._MATHLIB_OLEAN).write_bytes(b"olean")
-    (sandbox / "lean-toolchain").write_text("leanprover/lean4:v4.20.0\n")
-    monkeypatch.setenv("ELAN_HOME", str(home))
-    tools = _LeanTools(home)
-    out = io.StringIO()
-    profile = SimpleNamespace(services=[spec])
-    assert commands.macctl_command(profile, "workspace", ["lean"], runner=tools, out=out) == 0, out.getvalue()
-    assert "skipping the download" in out.getvalue() and tools.argvs("lake") == []
 
 
 # --- test: fake platform checkout and fake pytest/node processes ------------------------------------------
@@ -456,7 +247,6 @@ def test_test_requires_a_source_checkout_and_tools(tmp_path: Path) -> None:
     ["workspace", "serve", "--help"],
     ["workspace", "vendor", "--help"],
     ["workspace", "passwd", "--help"],
-    ["workspace", "lean", "--help"],
     ["workspace", "test", "--help"],
     ["codeserver", "--help"],
     ["codeserver", "uninstall", "--help"],

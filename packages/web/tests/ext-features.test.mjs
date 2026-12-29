@@ -361,7 +361,11 @@ test('push fallback stays visible and click dispatch carries passive intent on b
 test('vendor manifest records every audited digest, replayable IME patch, and WebGL removal gate', () => {
   const { schemaVersion, assets } = JSON.parse(readFileSync(new URL('../vendor/manifest.json', import.meta.url), 'utf8'));
   assert.equal(schemaVersion, 1);
-  assert.equal(Object.keys(assets).length, 49);
+  assert.equal(Object.keys(assets).length, 51);
+  for (const name of ['jsxgraphcore.js', 'jsxgraph.LICENSE']) {
+    assert.equal(assets[name]?.package, 'jsxgraph');
+    assert.equal(assets[name]?.version, '1.14.4');
+  }
   for (const asset of Object.values(assets)) {
     assert.match(asset.sha256, /^[0-9a-f]{64}$/);
     assert.ok(Number.isSafeInteger(asset.bytes) && asset.bytes > 0);

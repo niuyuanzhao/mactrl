@@ -16,8 +16,20 @@ from mpcompute.typed_text import ARGUED
 
 SERVER_NAME: Final = "compute"
 INSTRUCTIONS: Final = (
-    "Deterministic mathematical compute, verification, and a library of saved, tested code "
-    "(SymPy/NumPy/SciPy/mpmath, on-demand brew SageMath+FriCAS, and Lean 4 compilation + interactive LSP goals). "
+    "Deterministic mathematical compute, verification, and a library of saved, tested code across the unified "
+    "installed engines: `compute_eval` (SymPy/NumPy/SciPy/mpmath/Matplotlib: symbolic algebra/calculus, separation of "
+    "variables + dsolve, numerical PDEs via sparse FD/solve_ivp, linear algebra, stats, geometry, and translated "
+    "Wolfram expressions), `compute_sage` (SageMath with FriCAS hard integrals, Singular Groebner bases, QEPCAD real "
+    "quantifier elimination, Maxima fourier_elim/to_poly_solve, PARI, GAP, Normaliz, NetworkX, CVXOPT/CSDP), "
+    "`compute_julia` (JuMP + HiGHS/Ipopt/Clarabel/SCS/SCIP/NLopt/Juniper/Pajarito/Alpine for LP/MILP/QP/conic/SDP/NLP/MINLP), "
+    "`compute_octave` (MATLAB-compatible numerical scripts and stiff ODE cross-checks), and `lean_verify`/`lean_goal` "
+    "(Lean 4 + Mathlib formal proofs). "
+    "Engine pitfalls: (1) FriCAS `normalize` drops branch cuts (e.g. `atan(x)+atan(1/x)` -> `-pi/2` even for `x>0`, "
+    "`acos(cos(x))` -> `x` unconditionally) — always verify on domain sample points; (2) Sage QEPCAD `solution='any-point'` "
+    "errors on some curves — use QEPCAD for quantifier elimination only and get witnesses via SymPy/SCIP; (3) Maxima "
+    "`fourier_elim`/`to_poly_solve` need `load(...)` first; (4) SymPy `parse_mathematica` leaves `D`/`Integrate`/`Table` "
+    "unevaluated — rewrite directly to SymPy/Python; (5) Lean `polyrith` is retired — use local `linear_combination`, "
+    "`nlinarith`, or `decide`; (6) SciPy 2nd-order Dirichlet spectral cross-checks need `dstn`/`idstn(type=1)`. "
     "Never blindly trust user math input: report inferred assumptions, domain/ambiguity diagnostics, and concrete "
     "counterexamples explicitly. Prefer searching and calling verified artifacts in ComputeLibrary over writing "
     "throwaway scripts. Report engine outputs faithfully and cite receipt_id for auditability; filing prose into "
@@ -45,7 +57,7 @@ def create_compute_mcp_server(service: ComputeService) -> MCPServer:
         return result
 
     async def compute_status() -> dict[str, Any]:
-        """Return available math engines (Python/SymPy/SciPy/mpmath, brew SageMath, FriCAS, Lean 4) and library stats."""
+        """Return available math engines (Python/SymPy/SciPy/mpmath, SageMath, FriCAS, Julia+JuMP, Octave, Lean 4) and library stats."""
         return await _run("status")
 
     async def compute_eval(
@@ -80,6 +92,23 @@ def create_compute_mcp_server(service: ComputeService) -> MCPServer:
     ) -> dict[str, Any]:
         """Run isolated SageMath code (with Maxima, FriCAS, PARI, GAP, Singular) via the on-demand brew Sage worker."""
         return await _run("sage", {"code": code, "preparse": preparse, "inputs": inputs, "timeout_s": timeout_s})
+
+    async def compute_julia(code: str, inputs: dict[str, Any] | None = None, timeout_s: float = 60.0) -> dict[str, Any]:
+        """Run Julia with JuMP: LP, MILP, QP, conic, SDP, NLP and MINLP modelling, in a fresh module per call.
+
+        `JuMP`, `HiGHS` and `LinearAlgebra` are loaded; load others with `using`: Ipopt (smooth NLP, local),
+        Clarabel or SCS (conic, SDP), SCIP (global MINLP), NLopt (derivative-free), Juniper (heuristic MINLP),
+        Pajarito (mixed-integer conic), Alpine (global polynomial). JuMP also reads .mps, .lp and .nl model files.
+        Keep each model in a top-level variable, or return it: its termination status, objective, bound and gap
+        are then reported in `runs[0].details.optimization`. LOCALLY_SOLVED is only a local optimum.
+        """
+        return await _run("julia", {"code": code, "inputs": inputs, "timeout_s": timeout_s})
+
+    async def compute_octave(
+        code: str, inputs: dict[str, Any] | None = None, timeout_s: float = 30.0, save_plots: bool = True,
+    ) -> dict[str, Any]:
+        """Run a GNU Octave (MATLAB-compatible) script in a fresh process; `inputs` is a struct, open figures are saved as PNG."""
+        return await _run("octave", {"code": code, "inputs": inputs, "timeout_s": timeout_s, "save_plots": save_plots})
 
     async def lean_verify(code: str, goal: str = "", timeout_s: float = 150.0) -> dict[str, Any]:
         """Compile a Lean 4 snippet with two-pass anti-spoofing axiom auditing (only standard axioms are accepted)."""
@@ -124,7 +153,7 @@ def create_compute_mcp_server(service: ComputeService) -> MCPServer:
         return result if result.get("ok") else {"ok": False, "error": f"Receipt not found: {receipt_id}"}
 
     for fn in (compute_status, compute_eval, compute_verify, compute_matrix, compute_sage,
-               lean_verify, lean_goal, library_search, library_call, library_verify, receipt_get):
+               compute_julia, compute_octave, lean_verify, lean_goal, library_search, library_call, library_verify, receipt_get):
         server.add_tool(fn, name=fn.__name__, description=(fn.__doc__ or "").strip(), annotations=_READ_ONLY)
     server.add_tool(library_register, name="library_register", description=(library_register.__doc__ or "").strip(), annotations=_WRITE_ARTIFACT)
     return server

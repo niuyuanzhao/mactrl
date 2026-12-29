@@ -53,6 +53,8 @@ export const computeRoutes = Object.freeze({
   verify: '/api/compute/verify',
   matrix: '/api/compute/matrix',
   sage: '/api/compute/sage',
+  julia: '/api/compute/julia',
+  octave: '/api/compute/octave',
   leanVerify: '/api/compute/lean/verify',
   leanGoal: '/api/compute/lean/goal',
   library: '/api/compute/library',

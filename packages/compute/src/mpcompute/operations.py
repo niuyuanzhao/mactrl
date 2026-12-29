@@ -66,6 +66,18 @@ class SageRequest(ComputeRequestBody):
     code: str; preparse: bool = True; inputs: dict[str, Any] | None = None; timeout_s: _TIMEOUT = 30.0
 
 
+class JuliaRequest(ComputeRequestBody):
+    """Request parameters for Julia + JuMP execution."""
+
+    code: str; inputs: dict[str, Any] | None = None; timeout_s: _TIMEOUT = 60.0
+
+
+class OctaveRequest(ComputeRequestBody):
+    """Request parameters for GNU Octave execution."""
+
+    code: str; inputs: dict[str, Any] | None = None; timeout_s: _TIMEOUT = 30.0; save_plots: bool = True
+
+
 class LeanVerifyRequest(ComputeRequestBody):
     """Request parameters for two-pass Lean 4 snippet verification."""
 
@@ -171,6 +183,8 @@ COMPUTE_OPERATIONS: dict[str, ComputeOperation] = {
     "verify": ComputeOperation("verify", VerifyRequest, _method("verify_claim")),
     "matrix": ComputeOperation("matrix", MatrixRequest, _method("analyze_matrix")),
     "sage": ComputeOperation("sage", SageRequest, _method("run_sage")),
+    "julia": ComputeOperation("julia", JuliaRequest, _method("run_julia")),
+    "octave": ComputeOperation("octave", OctaveRequest, _method("run_octave")),
     "lean_verify": ComputeOperation("lean_verify", LeanVerifyRequest, _method("lean_verify")),
     "lean_goal": ComputeOperation("lean_goal", LeanGoalRequest, _method("lean.inspect_goal")),
     "library_search": ComputeOperation("library_search", LibrarySearchRequest, _method("library_search")),
@@ -182,10 +196,11 @@ COMPUTE_OPERATIONS: dict[str, ComputeOperation] = {
 HTTP_RESULT_CODECS: dict[str, Callable[[ComputeService, Any], dict[str, Any]]] = {
     "eval": lambda s, r: serialize_compute_result(s, r, include_artifact_urls=True, always_artifact_urls=True),
     "library_call": lambda s, r: serialize_compute_result(s, r, include_artifact_urls=True, always_artifact_urls=False),
+    "octave": lambda s, r: serialize_compute_result(s, r, include_artifact_urls=True, always_artifact_urls=False),
 }
 __all__ = [
     "COMPUTE_OPERATIONS", "ComputeOperation", "ComputeRequestBody", "EvalRequest", "HTTP_RESULT_CODECS",
-    "InspectRequest", "LeanGoalRequest", "LeanVerifyRequest", "LibraryCallRequest", "LibraryRegisterRequest",
-    "LibrarySearchRequest", "LibraryVerifyRequest", "MatrixRequest", "QuickRequest", "ReceiptGetRequest",
+    "InspectRequest", "JuliaRequest", "LeanGoalRequest", "LeanVerifyRequest", "LibraryCallRequest", "LibraryRegisterRequest",
+    "LibrarySearchRequest", "LibraryVerifyRequest", "MatrixRequest", "OctaveRequest", "QuickRequest", "ReceiptGetRequest",
     "SageRequest", "VerifyRequest", "serialize_compute_result",
 ]

@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "mactrl-compute"
 version = "0.2.0"
-description = "Deterministic multi-engine mathematical compute core (SymPy/SciPy, SageMath+FriCAS, Lean 4 verify+LSP), executable artifact library, and MCP server."
+description = "Deterministic multi-engine mathematical compute core (SymPy/SciPy, SageMath+FriCAS, Julia+JuMP, GNU Octave, Lean 4 verify+LSP), executable artifact library, and MCP server."
 license = { text = "MIT" }
 requires-python = ">=3.12"
 dependencies = [
@@ -22,9 +22,13 @@ dependencies = [
 
 [project.scripts]
 compute-mcp = "mpcompute.mcp_server:main"
+compute-ctl = "mpcompute.cli:main"
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+mpcompute = ["assets/julia/*.jl"]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from mpcompute.bundle import ComputeBundle, ComputeSettings
+from mpcompute.julia_engine import JuliaComputeWorker
 from mpcompute.lean import (
     MAX_LSP_HEADER_BYTES,
     STANDARD_AXIOMS,
@@ -34,10 +35,19 @@ from mpcompute.models import (
     EngineRun,
     ReceiptRecord,
 )
+from mpcompute.octave_engine import OctaveComputeWorker
 from mpcompute.operations import COMPUTE_OPERATIONS, ComputeOperation
 from mpcompute.python_engine import PythonComputeWorker, inspect_expression
 from mpcompute.sage_engine import SageComputeWorker, find_fricas_executable, find_sage_executable
 from mpcompute.service import ComputeService, quick_payload
+from mpcompute.toolchains import (
+    JuliaEnvironment,
+    JuliaPaths,
+    find_octave_executable,
+    julia_paths,
+    lean_sandbox_dir,
+    read_julia_environment,
+)
 
 __all__ = [
     "AgreementStatus",
@@ -58,11 +68,15 @@ __all__ = [
     "DiagnosticSeverity",
     "EngineRun",
     "INSTRUCTIONS",
+    "JuliaComputeWorker",
+    "JuliaEnvironment",
+    "JuliaPaths",
     "LeanCheckResult",
     "LeanChecker",
     "LeanLspClient",
     "LeanSnippetVerifier",
     "MAX_LSP_HEADER_BYTES",
+    "OctaveComputeWorker",
     "ParsedComputeInput",
     "PythonComputeWorker",
     "ReceiptRecord",
@@ -76,11 +90,15 @@ __all__ = [
     "discover_lean_paths",
     "find_fricas_executable",
     "find_lean_executable",
+    "find_octave_executable",
     "find_sage_executable",
     "goal_failure",
     "inspect_expression",
+    "julia_paths",
     "lean_code_mask",
+    "lean_sandbox_dir",
     "parse_input",
     "quick_payload",
+    "read_julia_environment",
     "split_import_header",
 ]

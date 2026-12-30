@@ -14,6 +14,7 @@ import sympy
 
 from mpcore.paths import plugin_state_dir
 
+from mpcompute.jobs import ComputeJobManager, current_job
 from mpcompute.julia_engine import JuliaComputeWorker
 from mpcompute.latex import ParsedComputeInput, latex_to_compute, parse_input
 from mpcompute.lean import LeanSnippetVerifier
@@ -249,6 +250,7 @@ class ComputeService:
             executable=lean_executable,
             project_roots=lean_project_roots,
         )
+        self.jobs = ComputeJobManager(self.library, self.runtime_states)
 
     @property
     def lean(self) -> LeanSnippetVerifier:
@@ -340,7 +342,7 @@ class ComputeService:
         mode: str = "auto",
         assumptions: Sequence[Assumption | Mapping[str, Any]] = (),
         variable: str = "",
-        timeout_s: float = 20.0,
+        timeout_s: float | None = None,
         record: bool = True,
     ) -> dict[str, Any]:
         """Smart deterministic fast-path accepting MathLive LaTeX or ASCII math (matrix, claim, calculus, eval, plot)."""
@@ -425,7 +427,7 @@ class ComputeService:
 
     def close(self) -> None:
         """Cleanly terminate all lazy engine workers and close the local SQLite library."""
-        for component in (self._python, self._sage, self._julia, self._octave, self._lean, self.library):
+        for component in (self.jobs, self._python, self._sage, self._julia, self._octave, self._lean, self.library):
             try:
                 component.close()
             except Exception:
@@ -437,8 +439,9 @@ class ComputeService:
         Passive by default (``probe=False``): never spawns ``lean --version`` or starts a warm
         background thread on a cold cache. Pass ``probe=True`` to run an explicit Lean version probe.
         """
-        return {
-            "ok": True,
+        snapshot = self.jobs.snapshot()
+        states = snapshot["engines"]
+        status = {
             "python": {
                 "available": True,
                 "sympy": sympy.__version__,
@@ -450,15 +453,35 @@ class ComputeService:
             "julia": self._julia.status(),
             "octave": self._octave.status(),
             "lean": self._lean.status(probe=probe),
-            "library": self.library.stats(),
         }
+        for name, info in status.items():
+            runtime = states["lean4" if name == "lean" else name]
+            info.update(runtime=runtime, running=runtime["running"])
+        return {"ok": True, **status, **snapshot, "library": self.library.stats()}
+
+    def runtime_states(self) -> dict[str, dict[str, Any]]:
+        """Report process telemetry only; do not inspect toolchains or SQLite."""
+        return {"python": self._python.runtime_status(), "sage": self._sage.runtime_status(),
+                "julia": self._julia.runtime_status(), "octave": self._octave.runtime_status(),
+                "lean4": self._lean.runtime_status()}
+
+    def job_engine(self, operation: str, args: Mapping[str, Any]) -> str:
+        """Resolve the queue for a library job from its declared or stored artifact engine."""
+        if operation == "library_register":
+            engine = args["engine"]
+        elif artifact_id := args.get("artifact_id"):
+            entry = self.library.get_artifact(artifact_id.strip())
+            engine = entry["spec"]["engine"] if entry is not None else "library"
+        else:
+            engine = "library"
+        return "lean4" if engine == "lean" else engine
 
     def evaluate(
         self,
         code: str,
         *,
         inputs: Mapping[str, Any] | None = None,
-        timeout_s: float = 20.0,
+        timeout_s: float | None = None,
         save_plots: bool = True,
         record: bool = True,
     ) -> ComputeResult:
@@ -501,7 +524,7 @@ class ComputeService:
         variable: str = "",
         cross_check_sage: bool = False,
         sage_algorithm: str = "fricas",
-        timeout_s: float = 25.0,
+        timeout_s: float | None = None,
         record: bool = True,
     ) -> ComputeResult:
         """Audit assumptions, probe multi-domain counterexamples, and optionally cross-check with Sage/FriCAS."""
@@ -557,7 +580,7 @@ class ComputeService:
         self,
         matrix_data: Sequence[Sequence[str | int | float]],
         *,
-        timeout_s: float = 20.0,
+        timeout_s: float | None = None,
         record: bool = True,
     ) -> ComputeResult:
         """Run exact SymPy + numerical SciPy matrix analysis with singularity and conditioning checks."""
@@ -577,7 +600,7 @@ class ComputeService:
         *,
         preparse: bool = True,
         inputs: Mapping[str, Any] | None = None,
-        timeout_s: float = 30.0,
+        timeout_s: float | None = None,
         record: bool = True,
     ) -> ComputeResult:
         """Execute SageMath code via the on-demand brew Sage worker with isolated namespaces."""
@@ -586,14 +609,14 @@ class ComputeService:
         return self._code_result("sage", code, run, request, record=record)
 
     def run_julia(
-        self, code: str, *, inputs: Mapping[str, Any] | None = None, timeout_s: float = 60.0, record: bool = True,
+        self, code: str, *, inputs: Mapping[str, Any] | None = None, timeout_s: float | None = None, record: bool = True,
     ) -> ComputeResult:
         """Execute Julia code with JuMP and the managed solvers, reporting each solved model's status."""
         run = self._julia.eval_julia(code, inputs=inputs, timeout_s=timeout_s)
         return self._code_result("julia", code, run, {"code": code, "inputs": dict(inputs or {})}, record=record)
 
     def run_octave(
-        self, code: str, *, inputs: Mapping[str, Any] | None = None, timeout_s: float = 30.0, save_plots: bool = True,
+        self, code: str, *, inputs: Mapping[str, Any] | None = None, timeout_s: float | None = None, save_plots: bool = True,
         record: bool = True,
     ) -> ComputeResult:
         """Execute a GNU Octave script in a fresh process and save its open figures."""
@@ -622,7 +645,7 @@ class ComputeService:
         code: str,
         *,
         goal: str = "",
-        timeout_s: float = 150.0,
+        timeout_s: float | None = None,
         record: bool = True,
     ) -> dict[str, Any]:
         """Run two-pass anti-spoofing Lean 4 verification and record an immutable receipt."""
@@ -659,7 +682,7 @@ class ComputeService:
             )
         return raw
 
-    def _call_artifact(self, spec: ComputeArtifactSpec, inputs: Mapping[str, Any] | None, *, timeout_s: float,
+    def _call_artifact(self, spec: ComputeArtifactSpec, inputs: Mapping[str, Any] | None, *, timeout_s: float | None,
                        artifact_dir: Path | None = None) -> EngineRun:
         script = _artifact_call_script(spec)
         match spec.engine:
@@ -673,13 +696,13 @@ class ComputeService:
                 return self._octave.eval_octave(script, inputs=inputs, timeout_s=timeout_s, artifact_dir=artifact_dir)
         raise ValueError(f"Engine {spec.engine!r} does not run an entrypoint.")
 
-    def _run_artifact_cases(self, spec: ComputeArtifactSpec, *, timeout_s: float) -> dict[str, Any]:
+    def _run_artifact_cases(self, spec: ComputeArtifactSpec, *, timeout_s: float | None) -> dict[str, Any]:
         case_results: list[dict[str, Any]] = []
         engine_version = ""
         all_passed = True
 
         if spec.engine == "lean":
-            lean_res = self._lean.verify(spec.code, timeout_s=max(timeout_s, 60.0))
+            lean_res = self._lean.verify(spec.code, timeout_s=timeout_s)
             engine_version = str(lean_res.get("version") or "")
             passed = bool(lean_res.get("verified"))
             all_passed = passed
@@ -711,7 +734,7 @@ class ComputeService:
 
         lean_proof: dict[str, Any] | None = None
         if spec.lean_code.strip():
-            lean_res = self._lean.verify(spec.lean_code, timeout_s=max(timeout_s, 60.0))
+            lean_res = self._lean.verify(spec.lean_code, timeout_s=timeout_s)
             lean_ok = bool(lean_res.get("verified"))
             all_passed = all_passed and lean_ok
             lean_proof = {"verified": lean_ok, "status": lean_res.get("status"), "version": lean_res.get("version", "")}
@@ -759,7 +782,7 @@ class ComputeService:
         run_cases: bool = True,
         require_verified: bool = True,
         overwrite: bool = True,
-        timeout_s: float = 30.0,
+        timeout_s: float | None = None,
     ) -> dict[str, Any]:
         """Validate, optionally regression-test, and save code for reuse."""
         validated = ComputeArtifactSpec.model_validate(spec.model_dump() if isinstance(spec, ComputeArtifactSpec) else spec)
@@ -774,6 +797,8 @@ class ComputeService:
                     "error": f"Artifact verification failed: {verification['summary']}",
                     "verification": verification,
                 }
+        if (job := current_job.get()) is not None:
+            job.budget(None)
         stored = self.library.register_artifact(validated, verification=verification, overwrite=overwrite)
         return {"ok": True, "registered": True, "artifact": stored, "verification": verification}
 
@@ -782,7 +807,7 @@ class ComputeService:
         artifact_id: str,
         inputs: Mapping[str, Any] | None = None,
         *,
-        timeout_s: float = 30.0,
+        timeout_s: float | None = None,
         record: bool = True,
     ) -> ComputeResult:
         """Invoke a registered executable artifact by ID with validated inputs and record a receipt."""
@@ -796,7 +821,7 @@ class ComputeService:
             )
         spec = ComputeArtifactSpec.model_validate(entry["spec"])
         if spec.engine == "lean":
-            lean_res = self._lean.verify(spec.code, timeout_s=max(timeout_s, 60.0))
+            lean_res = self._lean.verify(spec.code, timeout_s=timeout_s)
             verified = bool(lean_res.get("verified"))
             run = EngineRun(
                 engine="lean4",
@@ -839,7 +864,7 @@ class ComputeService:
             result = result.model_copy(update={"receipt_id": rid})
         return result
 
-    def library_verify(self, artifact_id: str = "", *, timeout_s: float = 30.0) -> dict[str, Any]:
+    def library_verify(self, artifact_id: str = "", *, timeout_s: float | None = None) -> dict[str, Any]:
         """Re-run regression cases on one artifact (or the entire library) to guard against bit-rot."""
         targets: list[dict[str, Any]]
         if artifact_id.strip():

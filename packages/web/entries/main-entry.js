@@ -2106,10 +2106,39 @@ export async function createWorkspaceShell({
   listen(doc, 'pointerdown', () => { linkGesture += 1; }, true);
   listen(doc, 'keydown', () => { linkGesture += 1; }, true);
 
-  function openPreviewTarget(target, name) {
+  async function openPreviewTarget(target, name, { line } = {}, isCurrent = () => true) {
+    const jump = Number.isSafeInteger(line) && line > 0;
+    // A detached preview's open message carries a path only; keep a line-targeted open local.
+    if (jump && previewPopped) await readingSurface?.pullBack();
+    if (!isCurrent()) return null;
     if (isNarrowLayout()) selectPane('preview');
     else if (!pref.preview && !previewPopped) togglePane('preview', { force: true });
-    return filesPreviewView?.openAndReloadDocument?.(target, name) ?? null;
+    const opts = jump ? {
+      mapPos: (pos) => {
+        if (!isCurrent() || filesPreviewView?.activeDocument?.rel !== target) return pos;
+        const { kind, text } = filesPreviewView.activeDocument;
+        if (kind !== 'text' || !text) return pos;
+        let off = 0;
+        for (let n = 1; n < line; n++) {
+          const end = text.indexOf('\n', off);
+          if (end < 0) break;
+          off = end + 1;
+        }
+        filesPreviewView.setPreviewMode('source');
+        return { v: 1, view: 'text', at: { off, len: text.length } };
+      },
+    } : undefined;
+    return filesPreviewView?.openAndReloadDocument?.(target, name, opts) ?? null;
+  }
+
+  function openExplainerFile(href) {
+    const ticket = ++linkGesture;
+    const isCurrent = () => ticket === linkGesture;
+    return openTerminalLink(href, {
+      api, notify: showToast, isCurrent,
+      onOpenPreview: (target, name, options) => openPreviewTarget(target, name, options, isCurrent),
+      openWeb: () => false,
+    });
   }
 
   function openExternalLink(uri) {
@@ -2766,6 +2795,7 @@ export async function createWorkspaceShell({
           markdownDom: createPreviewMarkdownDom(),
           document: doc,
           window: win,
+          onOpenFile: openExplainerFile,
           onRequestVisible: () => togglePane('explain', { force: true }),
           resolvePasteOwner: pasteArbiter.resolveOwner,
         });

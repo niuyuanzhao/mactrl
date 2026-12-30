@@ -42,6 +42,7 @@ vars:
 services:
   - label: org.macos-platform.workspace
     domain: gui
+    process_type: Interactive
     anchored: true
     module: workspace-cutover
     program_arguments:

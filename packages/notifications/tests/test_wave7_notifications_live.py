@@ -1008,11 +1008,13 @@ def test_composer_deadline_falls_back_without_504(tmp_path):
     from mpnotifications.messages import NotificationMessages
 
     release = threading.Event()
+    started = threading.Event()
 
     class BlockingComposer:
         messages = NotificationMessages()
 
         def compose(self, *_args):
+            started.set()
             release.wait(3)
             return "late title", "late body", "late tag"
 
@@ -1022,11 +1024,13 @@ def test_composer_deadline_falls_back_without_504(tmp_path):
     bundle = NotificationsBundle(router, composer=BlockingComposer(), composition_timeout_s=0.05)
 
     async def check():
-        async with _serve_notifications(tmp_path, bundle) as (http, base, _):
+        async with _serve_notifications(tmp_path, bundle) as (http, base, app):
             try:
                 result = await asyncio.wait_for(_post_json(http, base, "/api/push/notify", {
                     "notification_type": "permission_prompt", "cwd": "/work/project",
                 }), 2)
+                assert started.is_set()
+                assert app.settings["workspace_pool"].active_count == 0, "late composer must not occupy a foreground worker"
                 assert result["sent"] == 1
                 assert sent[0][1]["title"] == "project · " + BlockingComposer.messages.state_waiting_approval
                 assert sent[0][1]["body"] == BlockingComposer.messages.fallback_body

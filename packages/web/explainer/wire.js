@@ -47,6 +47,8 @@ export const explainRoutes = Object.freeze({
 
 export const computeRoutes = Object.freeze({
   status: '/api/compute/status',
+  jobs: '/api/compute/jobs',
+  watch: '/api/compute/watch',
   inspect: '/api/compute/inspect',
   quick: '/api/compute/quick',
   eval: '/api/compute/eval',
@@ -68,6 +70,175 @@ export const computeRoutes = Object.freeze({
 
 // Legacy watch messages arrive as unnamed `data:` frames carrying `type`; some servers frame the
 // same payloads as named SSE events. The controller listens for every name below.
+/** Read the job record from submit, wait/cancel, or SSE payloads. */
+export function computeJobRecord(data) {
+  const job = data?.job ?? data;
+  return typeof job?.job_id === 'string' && job.job_id && typeof job.job_status === 'string' ? job : null;
+}
+
+export function isComputeJobActive(job) {
+  return ['queued', 'running', 'cancelling', 'canceling'].includes(job?.job_status);
+}
+
+/** Unwrap a terminal job without losing its lifecycle or diagnostics. */
+export function computeJobResult(job) {
+  if (job?.result && typeof job.result === 'object') {
+    return { ...job, ...job.result, job_id: job.job_id, job_status: job.job_status, running: false };
+  }
+  return job;
+}
+
+/** Shared status, cancellation and long-polling transport for Compute and Explainer. */
+export function createComputeJobs({ api, watchFactory, timers = globalThis } = {}) {
+  const jobs = new Map(), listeners = new Set(), terminal = new Map(), cancels = new Map();
+  const lifetime = new AbortController();
+  let status = {}, engines = {}, source, started = false, revision = 0, clock, statusFlight, statusOk = false;
+  const signal = lifetime.signal;
+  const snapshot = () => ({ status, engines, statusOk, jobs: Array.from(jobs.values()).reverse() });
+  const publish = () => {
+    if (signal.aborted) return;
+    if (clock === undefined && [...jobs.values()].some(isComputeJobActive)) {
+      clock = timers.setTimeout(() => { clock = undefined; publish(); }, 1000);
+    } else if (clock !== undefined && ![...jobs.values()].some(isComputeJobActive)) {
+      timers.clearTimeout(clock); clock = undefined;
+    }
+    const state = snapshot();
+    for (const fn of listeners) fn(state);
+  };
+  function remember(data) {
+    const job = computeJobRecord(data);
+    if (!job) return null;
+    const id = job.job_id, previous = jobs.get(id);
+    // A wait or cancel reply may arrive after the terminal SSE frame. Never revive its row.
+    if (isComputeJobActive(job) && terminal.has(id)) return terminal.get(id);
+    if (isComputeJobActive(previous) && isComputeJobActive(job) && previous.updated_at > job.updated_at) return previous;
+    const next = { ...previous, ...job, elapsed_ms: job.elapsed_ms ?? job.health?.elapsed_ms ?? previous?.elapsed_ms,
+      observedAt: Date.now() };
+    if (previous?.cancellable === false && previous?.cancel_reason && isComputeJobActive(next)) next.cancellable = false;
+    if (!isComputeJobActive(next)) {
+      terminal.set(id, next);
+      if (terminal.size > 100) terminal.delete(terminal.keys().next().value);
+    }
+    jobs.delete(id); jobs.set(id, next);
+    let n = 0;
+    for (const record of [...jobs.values()].reverse()) if (!isComputeJobActive(record) && ++n > 12) jobs.delete(record.job_id);
+    return next;
+  }
+  async function get(url) {
+    try { return await api.getJson(url, { signal, cache: 'no-store' }); }
+    catch (error) { return { ok: false, error: error?.message }; }
+  }
+  async function post(url, body, timeoutMs, requestSignal = signal) {
+    try { return await api.postJson(url, body, { signal: requestSignal, timeoutMs }); }
+    catch (error) { return { ok: false, error: error?.message }; }
+  }
+  function refresh() {
+    if (statusFlight || signal.aborted) return statusFlight;
+    const before = revision;
+    statusFlight = get(computeRoutes.status).then((res) => {
+      if (signal.aborted) return;
+      statusOk = res.ok && res.data?.ok !== false;
+      if (statusOk) {
+        status = res.data || {};
+        if (before === revision) {
+          const runtime = Object.fromEntries(Object.entries(status).flatMap(([key, value]) => value?.runtime ? [[key === 'lean' ? 'lean4' : key, value.runtime]] : []));
+          engines = { ...engines, ...runtime, ...status.engines };
+          for (const job of status.active_jobs ?? []) remember(job);
+        }
+      }
+      publish();
+    }).finally(() => { statusFlight = undefined; });
+    return statusFlight;
+  }
+  function start() {
+    if (started || signal.aborted) return;
+    started = true;
+    void refresh();
+    void get(`${computeRoutes.jobs}?status=all&limit=12`).then((res) => {
+      if (signal.aborted || !res.ok) return;
+      for (const job of [...(res.data?.jobs ?? [])].reverse()) if (!jobs.has(job.job_id)) remember(job);
+      publish();
+    });
+    if (typeof watchFactory !== 'function') return;
+    try { source = watchFactory(computeRoutes.watch); } catch { return; }
+    const watch = source;
+    for (const kind of ['compute_snapshot', 'watch_sync', 'resync', 'compute_job', 'compute_engine']) {
+      watch.addEventListener(kind, (event) => {
+        if (watch !== source || signal.aborted) return;
+        let data;
+        try { data = JSON.parse(event.data); } catch { return; }
+        if (!data || typeof data !== 'object') return;
+        revision++;
+        if (kind !== 'compute_job' && kind !== 'compute_engine') {
+          const active = data.active_jobs ?? [];
+          const ids = new Set(active.map((job) => job.job_id));
+          for (const job of jobs.values()) if (isComputeJobActive(job) && !ids.has(job.job_id)) jobs.delete(job.job_id);
+          engines = data.engines || {};
+          for (const job of active) remember(job);
+        } else if (kind === 'compute_job') remember(data);
+        else if (typeof data.engine === 'string' && data.runtime) engines = { ...engines, [data.engine]: data.runtime };
+        publish();
+      });
+    }
+    watch.addEventListener('error', () => { if (watch === source) void refresh(); });
+  }
+  function subscribe(fn) {
+    listeners.add(fn); fn(snapshot());
+    return () => listeners.delete(fn);
+  }
+  const jobUrl = (id, action) => `${computeRoutes.jobs}/${encodeURIComponent(id)}/${action}`;
+  function cancel(id) {
+    if (!cancels.has(id)) {
+      const pending = post(jobUrl(id, 'cancel'), { reason: T.compute.cancelReason }, 15_000).then((res) => {
+        if (signal.aborted) return res;
+        if (res.ok) remember(res.data);
+        return res;
+      }).finally(() => { cancels.delete(id); publish(); });
+      cancels.set(id, pending); publish();
+    }
+    return cancels.get(id);
+  }
+  async function run(url, body, onProgress) {
+    const res = await post(url, { ...body, wait_s: 12 }, 25_000);
+    if (signal.aborted) return null;
+    let job = computeJobRecord(res.data);
+    if (!job || !isComputeJobActive(job)) return res;
+    job = remember(job);
+    const id = job.job_id;
+    let current = job, waiter;
+    const off = subscribe(() => {
+      current = terminal.get(id) ?? jobs.get(id) ?? current;
+      if (isComputeJobActive(current)) onProgress?.(current);
+      else waiter?.abort();
+    });
+    const abortWaiter = () => waiter?.abort();
+    signal.addEventListener('abort', abortWaiter, { once: true });
+    publish();
+    try {
+      while (isComputeJobActive(current) && !signal.aborted) {
+        waiter = new AbortController();
+        const reply = await post(jobUrl(id, 'wait'), { wait_s: 20, tail_chars: 4000 }, 30_000, waiter.signal);
+        waiter = null;
+        if (signal.aborted) return null;
+        const received = computeJobRecord(reply.data);
+        if (received?.job_id !== id) {
+          if (!isComputeJobActive(current)) break;
+          return { ...reply, ok: false };
+        }
+        current = remember(received);
+        publish();
+      }
+      return signal.aborted ? null : { ok: true, data: computeJobResult(current) };
+    } finally { off(); signal.removeEventListener('abort', abortWaiter); }
+  }
+  function suspend() { source?.close(); source = undefined; started = false; }
+  return { start, suspend, refresh, subscribe, cancel, run,
+    isCancelling: (id) => cancels.has(id), dispose() {
+      lifetime.abort(); suspend(); listeners.clear();
+      if (clock !== undefined) timers.clearTimeout(clock);
+    } };
+}
+
 export const explainMessageTypes = Object.freeze([
   'explain_handoff', 'explain_update', 'explain_context', 'explain_job', 'explain_progress',
   'explain_runtime_status', 'explain_live_delta', 'explain_context_warning', 'explain_stream_refresh',

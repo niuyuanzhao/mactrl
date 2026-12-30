@@ -1,7 +1,7 @@
 """Terminal file-link resolution with the legacy wire shape (pure parsing plus metadata checks).
 
-``file://`` URIs accept only an empty or ``localhost`` authority. Paths may carry ``#L10C2``
-fragments or ``:10:2`` suffixes (the suffix is stripped only when the full path does not exist
+``file://`` URIs accept only an empty or ``localhost`` authority. Paths may carry ``#L10C2`` or
+``#L10-L20`` fragments, or ``:10:2`` suffixes (the suffix is stripped only when the full path does not exist
 and the stripped one does). Relative links resolve against server-chosen bases (recent session
 working directories, the window project, the pane directory), never client-supplied ones.
 Results are ``{rel, name, line?, column?}`` inside the docs root or ``{abs, name, ...}`` outside.
@@ -22,19 +22,23 @@ _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+-]*:")
 _LINE_REF = re.compile(r"[^:/]+:[0-9]+(?::[0-9]+)?")
 _BAD_PERCENT = re.compile(r"%(?![0-9a-fA-F]{2})")
-_FRAGMENT = re.compile(r"L([0-9]+)(?:C([0-9]+))?\Z")
+_FRAGMENT = re.compile(r"L([0-9]+)(?:C([0-9]+))?(?:-L?([0-9]+)(?:C[0-9]+)?)?\Z")
 _POSITION_SUFFIX = re.compile(r"(.+?):([0-9]+)(?::([0-9]+))?\Z")
 
 
-def _position(line: str, column: str | None) -> dict[str, int]:
+def _position(line: str, column: str | None, end_line: str | None = None) -> dict[str, int]:
     try:
         result = {"line": int(line)}
         if column is not None:
             result["column"] = int(column)
+        if end_line is not None:
+            result["end_line"] = int(end_line)
     except ValueError:
         raise ValueError(ui_text("term.link.bad_position")) from None
     if any(value < 1 for value in result.values()):
         raise ValueError(ui_text("term.link.position_positive"))
+    if "end_line" in result and result["end_line"] < result["line"]:
+        raise ValueError(ui_text("term.link.bad_position"))
     return result
 
 

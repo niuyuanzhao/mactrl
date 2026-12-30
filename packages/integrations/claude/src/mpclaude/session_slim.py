@@ -14,6 +14,7 @@ import ctypes
 import json
 import os
 import shutil
+import sqlite3
 import stat
 import struct
 import subprocess
@@ -60,7 +61,7 @@ _APFS_POLICY = {
 }
 _APFS_POLICY_VERSION = 1  # bump when changing compression or acceptance policy
 _APFS_CACHE_LIMIT = 65536
-_APFS_TRANSCRIPT_LIMIT = 8  # bound inode replacements that can force a transcript re-index
+_APFS_TRANSCRIPT_LIMIT = 8  # bound top-level transcript replacements per sweep
 _REGISTRATION_MAX_BYTES = 64 * _KIB
 _TAR_MIN_BYTES = 4 * 1024 * 1024
 _COMPRESS_MIN_FREE = 256 * 1024 * 1024
@@ -442,7 +443,8 @@ def _verify_contents(path: Path, fd: int, stage: str, before: os.stat_result, st
 
 
 def _compress_attachment(path: Path, fd: int, before: os.stat_result, min_saving: int,
-                         can_publish: Callable[[], bool], deadline: float | None) -> tuple[str, int]:
+                         can_publish: Callable[[], bool], deadline: float | None,
+                         on_replaced: Callable[[Path, os.stat_result, os.stat_result], None] | None) -> tuple[str, int]:
     """Stage a compressed copy privately, then publish through a sibling only if the source still matches."""
     stage = f".{path.name}{_APFS_SUFFIX}"
     _verify_source(path, fd, before)
@@ -493,6 +495,10 @@ def _compress_attachment(path: Path, fd: int, before: os.stat_result, min_saving
                 return "failed", 0
             _verify_source(path, fd, before)
             os.replace(stage, path.name, src_dir_fd=fd, dst_dir_fd=fd)
+            if on_replaced is not None:
+                published = os.stat(path.name, dir_fd=fd, follow_symlinks=False)
+                if file_snapshot(final)[:4] == file_snapshot(published)[:4]:
+                    on_replaced(path, before, published)
         finally:
             with suppress(FileNotFoundError):
                 os.unlink(stage, dir_fd=fd)
@@ -500,8 +506,10 @@ def _compress_attachment(path: Path, fd: int, before: os.stat_result, min_saving
 
 
 def compress_projects(projects: Path, state: Path, *, dry_run: bool = False,
-                      min_age_seconds: int | None = None, max_seconds: int = COMPRESS_MAX_SECONDS) -> dict[str, Any]:
-    """Compress quiet files on macOS using per-kind age floors and return one sweep summary."""
+                      min_age_seconds: int | None = None, max_seconds: int = COMPRESS_MAX_SECONDS,
+                      on_transcript_replaced: Callable[[Path, os.stat_result, os.stat_result], None] | None = None,
+                      ) -> dict[str, Any]:
+    """Compress quiet files; notify the caller with verified before/after stats for replaced transcripts."""
     if max_seconds < 0:
         raise ValueError("compression time limit must be non-negative")
     counts = dict.fromkeys(("scanned", "compressed", "compressed_transcripts", "skipped_already", "skipped_cached",
@@ -564,6 +572,7 @@ def compress_projects(projects: Path, state: Path, *, dry_run: bool = False,
                             saving = 16 * _KIB if kind == "file-history" and before.st_size >= 64 * _KIB else min_saving
                             outcome, saved = _compress_attachment(
                                 path, fd, before, saving, lambda: not blocked(kind, sid, publish=True), deadline,
+                                on_transcript_replaced if kind == "transcript" else None,
                             )
                             counts[outcome] += 1
                             counts["saved_bytes"] += saved
@@ -647,12 +656,27 @@ def main(argv: list[str] | None = None) -> int:
                                             retention_seconds=args.job_tmp_retention_seconds):
                     print(json.dumps(report), flush=True)
                     failed += report["ended"] == "failed"
-                if replaced and (index := open_transcripts()) is not None:
-                    print(json.dumps({"index": index.backfill_index(max_seconds=INDEX_SECONDS)}), flush=True)
-            compressed = compress_projects(projects, state, dry_run=args.dry_run,
-                                           min_age_seconds=args.compress_min_age_seconds, max_seconds=args.compress_max_seconds)
+            replacements: list[tuple[Path, os.stat_result, os.stat_result]] = []
+            compressed = compress_projects(
+                projects, state, dry_run=args.dry_run, min_age_seconds=args.compress_min_age_seconds,
+                max_seconds=args.compress_max_seconds,
+                on_transcript_replaced=lambda *replacement: replacements.append(replacement),
+            )
             print(json.dumps({"apfs_compress": compressed}), flush=True)
             failed += compressed["failed"]
+            if not args.dry_run and (replaced or compressed["compressed_transcripts"]):
+                try:
+                    index = open_transcripts()
+                    if index is not None:
+                        try:
+                            for path, before, after in replacements:
+                                index.sync_replaced_session(path, before, after)
+                            print(json.dumps({"index": index.backfill_index(max_seconds=INDEX_SECONDS)}), flush=True)
+                        finally:
+                            index.close()
+                except (OSError, sqlite3.Error, ValueError) as exc:
+                    print(json.dumps({"index_error": str(exc)}), flush=True)
+                    failed += 1
     except BlockingIOError:
         print("another run is at work", file=sys.stderr)
         return 0

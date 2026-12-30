@@ -1,5 +1,6 @@
 import { renderGraphCanvas } from './graph-canvas.js';
 import { T } from './strings.js';
+import { computeJobRecord, computeJobResult, isComputeJobActive, stripAnsi } from './wire.js';
 
 const C = T.compute;
 const tools = new Map(Object.entries({ compute_verify: 'identity', compute_matrix: 'matrix', compute_eval: 'eval',
@@ -36,7 +37,7 @@ export function describeRequest(request) {
 
 export function tryParseComputeToolResult(name, result) {
   const tool = String(name || '').match(/^mcp__compute__(\w+)$/)?.[1];
-  if (!tools.has(tool)) return null;
+  if (!tools.has(tool) && tool !== 'compute_jobs' && !tool?.startsWith('compute_job_')) return null;
   function unpack(value, depth = 0) {
     if (depth > 5) return null;
     if (typeof value === 'string') {
@@ -52,6 +53,7 @@ export function tryParseComputeToolResult(name, result) {
       return null;
     }
     if (!object(value)) return null;
+    if (computeJobRecord(value) || Array.isArray(value.jobs)) return value;
     for (const field of ['structuredContent', 'structured_content', 'content', 'text', 'result']) {
       const parsed = unpack(value[field], depth + 1);
       if (parsed) return parsed;
@@ -60,8 +62,13 @@ export function tryParseComputeToolResult(name, result) {
   }
   const parsed = unpack(result);
   if (!parsed) return null;
-  const isLean = tool === 'lean_verify' || tool === 'lean_goal';
-  return { ...parsed, kind: isLean ? tool : parsed.kind || tools.get(tool) };
+  if (Array.isArray(parsed.jobs)) return { ...parsed, kind: 'compute_jobs' };
+  const job = computeJobRecord(parsed);
+  if (job && isComputeJobActive(job)) return job;
+  const value = job ? computeJobResult(job) : parsed;
+  const action = job?.operation?.replace(/\//g, '_') || tool;
+  const kind = ['lean_verify', 'lean_goal'].includes(action) ? action : value.kind || tools.get(action);
+  return { ...value, kind };
 }
 
 function safePlotPath(value) {
@@ -69,7 +76,72 @@ function safePlotPath(value) {
 }
 
 const engineNames = new Map(Object.entries({ sympy: 'SymPy', scipy: 'SciPy', mpmath: 'mpmath', sage: 'SageMath',
-  julia: C.julia, octave: C.octave, lean4: 'Lean 4', python: 'Python' }));
+  julia: C.julia, octave: C.octave, lean4: 'Lean 4', lean: 'Lean 4', fricas: 'FriCAS', python: 'Python' }));
+const jobDuration = (ms) => ms < 1000 ? C.elapsed(Math.max(0, Math.floor(ms))) : `${Math.floor(ms / 1000)} s`;
+const labelFor = (labels, value) => Object.hasOwn(labels, value) ? labels[value] : scalar(value);
+
+/** Project job/engine telemetry to terse, plain-text labels. */
+export function computeRuntimeText(record, now = Date.now()) {
+  const h = record.health ?? record;
+  const phase = [record.cancellable === false && record.cancel_reason && isComputeJobActive(record) ? 'cancelling'
+    : record.job_status ?? record.state, record.phase].filter(Boolean).map((x) => labelFor(C.jobStates, x));
+  const advance = isComputeJobActive(record) && record.job_status !== 'queued' && Number.isFinite(record.observedAt)
+    ? Math.max(0, now - record.observedAt) : 0;
+  const ms = record.elapsed_ms ?? h.elapsed_ms;
+  return {
+    name: [engineNames.get(record.engine) || record.engine, labelFor(C.jobOperations, record.operation)].filter(Boolean).join(' · '),
+    state: [...new Set(phase)].join(' · ') || C.jobUnknown,
+    elapsed: Number.isFinite(ms) ? jobDuration(ms + advance) : '',
+    health: [h.pid != null ? `PID ${h.pid}` : '', h.alive === true ? C.processAlive : h.pid != null && h.alive === false ? C.processExited : '',
+      Number.isFinite(h.cpu_pct) ? `CPU ${h.cpu_pct}%` : '', Number.isFinite(h.rss_mb) ? `RSS ${h.rss_mb} MB` : '',
+      Number.isFinite(h.quiet_ms) && isComputeJobActive(record) ? C.quietFor(jobDuration(h.quiet_ms + advance)) : ''].filter(Boolean).join(' · '),
+    stall: h.stall_signal && h.stall_signal !== 'none' ? labelFor(C.stalled, h.stall_signal) : '',
+  };
+}
+
+/** Render a stable job row; update does not close an open output fold or steal focus. */
+export function mountComputeJobRow({ kit, onCancel, cancelLabel = T.cancel, onNotice } = {}) {
+  const element = kit.el('div', 'cp-job-row');
+  element.setAttribute('data-role', 'compute-job');
+  const head = kit.el('div', 'cp-job-head'), label = kit.el('span', 'cp-job-label'), state = kit.el('span', 'cp-job-state');
+  const elapsed = kit.el('span', 'ex-status-meta'), health = kit.el('div', 'cp-job-health'), stall = kit.el('span', 'cp-job-stall');
+  const fold = kit.el('details', 'cp-job-tail'), tail = kit.el('pre');
+  fold.append(kit.el('summary', '', C.jobOutput), tail);
+  let record, cancelling = false;
+  const stop = onCancel ? kit.button(cancelLabel, 'ctl-xs cp-job-stop', cancelLabel, async () => {
+    if (!record || cancelling || !isComputeJobActive(record) || record.cancellable === false) return;
+    cancelling = true; stop.disabled = true;
+    try {
+      const result = await onCancel(record.job_id);
+      if (result?.ok === false) onNotice?.(result?.data?.detail || result.error || C.jobCancelFailed, 'alert');
+    } catch { onNotice?.(C.jobCancelFailed, 'alert'); }
+    finally { cancelling = false; if (record) update(record); }
+  }) : null;
+  if (stop) stop.setAttribute('data-action', 'compute-job-cancel');
+  head.append(...[label, state, elapsed, stop].filter(Boolean));
+  element.append(head, health, stall, fold);
+  function update(next, pending = false) {
+    record = next;
+    const meta = computeRuntimeText(record);
+    element.setAttribute('data-job-id', record.job_id);
+    label.textContent = meta.name;
+    label.title = record.job_id;
+    state.textContent = meta.state;
+    elapsed.textContent = meta.elapsed;
+    health.textContent = meta.health; health.hidden = !meta.health;
+    stall.textContent = meta.stall; stall.hidden = !meta.stall;
+    stall.title = record.health?.stall_reason || '';
+    const output = stripAnsi(record.output_tail).slice(-4000);
+    fold.hidden = !output;
+    if (tail.textContent !== output) tail.textContent = output;
+    if (stop) {
+      stop.hidden = !isComputeJobActive(record);
+      stop.disabled = pending || cancelling || record.cancellable === false;
+    }
+  }
+  return { element, update };
+}
+
 const engineText = (run) => [engineNames.get(run.engine) || run.engine, run.engine_version, present(run.elapsed_ms) ? C.elapsed(run.elapsed_ms) : ''].filter(Boolean).join(' · ');
 const diagnosticText = (note) => typeof note === 'string' ? note : [note?.message, note?.suggestion].filter(Boolean).map(scalar).join(' · ');
 const safeNumeric = (value) => {
@@ -99,6 +171,16 @@ function matrixSummary(result, runs) {
 
 export function renderComputePod({ kit, md, window: win, result = {}, input, tool, copy, onImage, onReverify,
   onLean, onExplain, registerCleanup, preferGraph = false } = {}) {
+  if (result.kind === 'compute_jobs' || (result.job_status && (!result.kind || isComputeJobActive(result)))) {
+    const box = kit.el('article', 'cp-pod');
+    box.setAttribute('data-role', 'compute-result');
+    const jobs = result.kind === 'compute_jobs' ? array(result.jobs) : [result];
+    for (const job of jobs.map(computeJobRecord).filter(Boolean)) {
+      const row = mountComputeJobRow({ kit }); row.update(job); box.appendChild(row.element);
+    }
+    if (!box.children.length) box.appendChild(kit.el('span', 'cp-empty', C.receiptsEmpty));
+    return box;
+  }
   const box = kit.el('article', 'cp-pod');
   box.setAttribute('data-role', 'compute-result');
   const head = kit.el('div', 'cp-pod-head'), body = kit.el('div', 'cp-pod-section');
@@ -109,9 +191,9 @@ export function renderComputePod({ kit, md, window: win, result = {}, input, too
   const isLean = result.kind === 'lean_verify' || result.kind === 'lean_goal';
   const isClaim = ['identity', 'inequality', 'verify', 'ode'].includes(result.kind) || array(result.counterexamples).length > 0;
   const proven = result.verified === true && !array(result.custom_axioms).length && !(result.sorry_count > 0);
-  const verdict = result.agreement || (result.ok === false ? 'failed' : '');
+  const verdict = result.agreement || (result.ok === false || result.job_status === 'failed' ? 'failed' : '');
   const tone = ['agreed', 'proved'].includes(verdict) ? 'good' : ['failed', 'refuted'].includes(verdict) ? 'bad' : ['disagreed', 'not_checked'].includes(verdict) ? 'warn' : 'info';
-  const label = result.kind === 'lean_verify' ? (proven ? C.leanVerified : C.leanNotVerified) : result.kind === 'lean_goal' ? C.leanGoals
+  const label = ['canceled', 'cancelled'].includes(result.job_status) ? C.jobCancelled : result.kind === 'lean_verify' ? (proven ? C.leanVerified : C.leanNotVerified) : result.kind === 'lean_goal' ? C.leanGoals
     : result.kind === 'graph' ? C.graph : (Object.hasOwn(C.verdicts, verdict) ? C.verdicts[verdict] : C.result);
   const badge = kit.el('span', `cp-badge ${result.kind === 'lean_verify' && proven ? 'good' : tone}`, label);
   badge.setAttribute('data-role', 'compute-verdict');

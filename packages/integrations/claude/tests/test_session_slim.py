@@ -186,7 +186,9 @@ def test_a_session_that_grows_during_the_copy_is_left_for_later(place, monkeypat
 
 def test_a_run_reports_each_session_and_refreshes_the_index(place, monkeypatch, capsys):
     asked = []
-    monkeypatch.setattr(session_slim, "open_transcripts", lambda: type("Index", (), {"backfill_index": lambda self, **options: asked.append(options) or {"pending": 0}})())
+    monkeypatch.setattr(session_slim, "open_transcripts", lambda: SimpleNamespace(
+        backfill_index=lambda **options: asked.append(options) or {"pending": 0}, close=lambda: None,
+    ))
     listed = place.parents[2] / "tasks" / "s" / "1.json"
     listed.parent.mkdir(parents=True), listed.write_text(json.dumps(task(1, "completed"))), age(listed, 10**7)
     left = place.parent / f".{place.name}.slim"
@@ -635,25 +637,49 @@ def test_top_level_rechecks_active_sources_after_native_copy(apfs, monkeypatch, 
 
 
 @DARWIN
-def test_top_level_inode_changes_are_batched_and_index_refreshes_same_bytes(apfs, monkeypatch):
+def test_top_level_inode_changes_preserve_index_cursors_with_or_without_notification(apfs, monkeypatch):
+    from mptranscripts.sessions import SessionLocator
     from mptranscripts.store import TranscriptStore
 
     projects, state = apfs
-    paths = [quiet_file(projects / "p" / f"{sid}.jsonl", 87000, text(said("u1", "text " * 20000)))
+    paths = [quiet_file(projects / "p" / f"{sid}.jsonl", 87000,
+                        text({**said("u1", "text " * 20000), "sessionId": sid}))
              for sid in (SID, "d90cbe7e-60bd-421b-ad2f-e72c5f796063")]
     state.mkdir()
-    index = TranscriptStore(state / "index.db", projects)
-    for path in paths:
-        assert index.refresh(path.stem, path=path)
-    monkeypatch.setattr(session_slim, "_APFS_TRANSCRIPT_LIMIT", 1)
-    for _ in range(2):
+    index = TranscriptStore(state / "index.db", projects, locator=SessionLocator(projects))
+    try:
+        assert index.backfill_index()["indexed"] == 2
+        monkeypatch.setattr(session_slim, "_APFS_TRANSCRIPT_LIMIT", 1)
+        synced = []
+        assert compress(apfs, on_transcript_replaced=lambda *args: synced.append(index.sync_replaced_session(*args)))[
+            "compressed_transcripts"
+        ] == 1
+        assert synced == [2] and index.backfill_index()["indexed"] == 0
         assert compress(apfs)["compressed_transcripts"] == 1
-    for path in paths:
-        assert path.stat().st_flags & stat.UF_COMPRESSED
-        # The existing public refresh observes the replaced inode and safely resets the cursor.
-        assert index.index_session(path.stem, path).reset
-        assert index.refresh(path.stem, path=path)
-        assert [turn.text for turn in index.get_turns(path.stem)] == ["text " * 20000]
+        # Another process may observe the replacement before its cursors have been explicitly rebound.
+        assert index.backfill_index() == {"indexed": 1, "failed": 0, "bytes": 0, "pending": 0}
+        for path in paths:
+            assert path.stat().st_flags & stat.UF_COMPRESSED
+            turn, = index.get_turns(path.stem, turn_id="u1")
+            assert turn.verified and turn.text == "text " * 20000
+    finally:
+        index.close()
+
+
+def test_structural_rewrite_with_preserved_mtime_resets_the_index(place):
+    from mptranscripts.store import TranscriptStore
+
+    index = TranscriptStore(place.parents[3] / "index.db", place.parent)
+    try:
+        assert index.refresh("session", path=place)
+        original = place.stat()
+        rewrite(place, list(edits(place)))
+        assert place.stat().st_mtime_ns == original.st_mtime_ns
+        assert index.index_session("session", place).reset
+        turn, = index.get_turns("session", turn_id="u2")
+        assert turn.text == "hello"
+    finally:
+        index.close()
 
 
 def test_scheduled_apfs_every_two_hours_and_full_work_every_six(place, monkeypatch):
@@ -662,15 +688,26 @@ def test_scheduled_apfs_every_two_hours_and_full_work_every_six(place, monkeypat
     monkeypatch.setattr(session_slim.time, "time", lambda: now)
     monkeypatch.setattr(session_slim, "slim_sessions", lambda *_a, **_kw: calls.append("slim") or [{"ended": "done"}])
     monkeypatch.setattr(session_slim, "clean_job_tmp", lambda *_a, **_kw: calls.append("jobs") or [])
-    monkeypatch.setattr(session_slim, "open_transcripts", lambda: SimpleNamespace(backfill_index=lambda **_kw: calls.append("index")))
-    monkeypatch.setattr(session_slim, "compress_projects", lambda *_a, **_kw: calls.append("apfs") or {"failed": 0})
+    monkeypatch.setattr(session_slim, "open_transcripts", lambda: SimpleNamespace(
+        sync_replaced_session=lambda *_args: calls.append("sync"),
+        backfill_index=lambda **_kw: calls.append("index"), close=lambda: None,
+    ))
+
+    def compress_on_second_sweep(*_args, on_transcript_replaced, **_kwargs):
+        calls.append("apfs")
+        changed = now == 107_200
+        if changed:
+            on_transcript_replaced(place, place.stat(), place.stat())
+        return {"failed": 0, "compressed_transcripts": int(changed)}
+
+    monkeypatch.setattr(session_slim, "compress_projects", compress_on_second_sweep)
     marker = place.parents[3] / "state" / "session-slim-cadence.json"
     assert main(["--scheduled", "--dry-run"]) == 0 and not marker.exists()
     calls.clear()
-    for delta, expected in [(0, ["slim", "jobs", "index", "apfs"]), (7200, ["apfs"]), (14400, ["apfs"]),
-                            (21600, ["slim", "jobs", "index", "apfs"])]:
+    full = ["slim", "jobs", "apfs", "index"]
+    for delta, expected in [(0, full), (7200, ["apfs", "sync", "index"]), (14400, ["apfs"]), (21600, full)]:
         now = 100_000 + delta
         assert main(["--scheduled"]) == 0 and calls == expected
         calls.clear()
     assert json.loads(marker.read_text()) == {"last_full_run_at": now}
-    assert main([]) == 0 and calls == ["slim", "jobs", "index", "apfs"]
+    assert main([]) == 0 and calls == full

@@ -1,8 +1,8 @@
 // In-place formula overlay for the web terminal. Formulas come from the session transcript (the
 // only place their TeX survives) and are located on the visible grid by math-locate.js; this module
 // draws them in a layer inside `.xterm-screen` that never takes the pointer, so tmux and Claude Code
-// mouse selection keep working. Everything is re-anchored from screen content after every settled
-// frame: xterm decorations are hidden in the alternate buffer, and tmux/Claude scrolling is a
+// mouse selection keep working. Drawings are re-anchored from screen content after settled content
+// updates: xterm decorations are hidden in the alternate buffer, and tmux/Claude scrolling is a
 // redraw, not a buffer scroll. Under continuous output (spinners, streaming) it still re-anchors at
 // least every MAX_WAIT_MS, and a drawn formula whose rows are repainted with different text is hidden
 // at once, so nothing is left over stale cells. After a resize the layer stays hidden until tmux has
@@ -40,7 +40,8 @@ const STRINGS = Object.freeze({
 const SETTLE_MS = 80; // quiet time after the last parsed write before re-anchoring
 const MAX_WAIT_MS = 300; // longest re-anchoring delay while output keeps coming
 const TRAIL_MS = 1500; // one more pass after activity stops: the transcript lands at message end
-const SOURCE_MIN_MS = 1500; // at most one transcript check per interval (the trailing pass may force one)
+const SOURCE_MIN_MS = 1500; // ordinary interval between transcript checks
+const FORCE_FETCH_MIN_MS = 500; // even forced checks share a floor within one source epoch
 const RETRY_MAX_MS = 30000; // failed transcript checks retry with capped doubling
 const RESIZE_HOLD_MS = 700; // tmux's redraw can trail a resize by ~0.6 s
 const RELEASE_MS = 150; // after a pointer release, before the layer comes back
@@ -68,6 +69,8 @@ const PREWARM_NEIGHBORS = 3; // neighboring assistant messages pre-typeset in id
 const PREWARM_WINDOW_TAIL = 6; // tail messages pre-parsed & pre-typeset per inactive open window
 const PREWARM_SLICE_BATCH = 8; // max uncached formulas pre-typeset per idle slice
 const PREWARM_SLICE_MS = 8; // max main-thread budget (ms) per idle prewarm slice
+const PREWARM_FALLBACK_MS = 250;
+const PREWARM_INPUT_QUIET_MS = 500;
 // Pure row/cell prefixes (list bullets, quote bars, Claude's message glyph, ordered markers) do
 // not count as left-hand prose when deciding whether an inline formula is flanked on both sides.
 const LEAD_MARK_RE = /^(?:[-*+>•‣▪◦⏺⎿]+|(?:[-*+>•‣▪◦⏺⎿])?(?:[a-z]{1,3}\.|\d{1,3}[.)]))$/;
@@ -132,7 +135,9 @@ export function createMathOverlay({
   let screenEl = null;
   let settleTimer = null;
   let trailTimer = null;
+  let parsedWriteTimer = null;
   let retryTimer = null;
+  let forcedFetchTimer = null;
   let preloadTimer = null;
   let failures = 0;
   let heldUntil = 0;
@@ -144,6 +149,7 @@ export function createMathOverlay({
   let rerun = false;
   let forceFetch = false;
   let lastFetch = -Infinity;
+  let lastFetchEpoch = 0;
   let preloading = false;
   let lastPreload = -Infinity;
   let pendingWindowSid = null;
@@ -158,6 +164,7 @@ export function createMathOverlay({
   let virtualTop = 0; // cumulative virtual row of screen row 0 across scrolls
   let lastScreen = [];
   let liveEndRow = 0;
+  let lastInputAt = -Infinity;
   let scrollRaf = null;
   let prewarmTimer = null;
   let prewarmQueue = [];
@@ -274,7 +281,7 @@ export function createMathOverlay({
       virtualTop = 0;
       lastScreen = [];
     }
-    sourceEpoch += 1;
+    if (prevSid !== nextSid) sourceEpoch += 1;
     source = nextEntry ?? { sid: '', stamp: '', messages: [], partial: false };
     lastMatchedMsgs = new Set();
     if (pendingWindowSid && pendingWindowSid === nextSid) pendingWindowSid = null;
@@ -326,15 +333,27 @@ export function createMathOverlay({
     settleTimer = setTimer(() => { settleTimer = null; void run(); }, ms);
   }
 
-  function onActivity() {
+  function onActivity(settleMs = SETTLE_MS) {
     if (disposed) return;
+    clearTimer(parsedWriteTimer);
+    parsedWriteTimer = null;
     const t = now();
     if (!pendingSince) pendingSince = t;
-    schedule(Math.max(0, Math.min(SETTLE_MS, pendingSince + MAX_WAIT_MS - t)));
+    schedule(Math.max(0, Math.min(settleMs, pendingSince + MAX_WAIT_MS - t)));
     clearTimer(trailTimer);
     // The trailing pass always asks the transcript: the answer lands at message end, often just
     // after the settled pass already used up the 1.5 s allowance.
     trailTimer = setTimer(() => { trailTimer = null; forceFetch = true; void run(); }, TRAIL_MS);
+  }
+
+  function onWriteParsed() {
+    // xterm parses before rendering. Give the next frame a chance to identify input-only echo,
+    // but do not lose writes when rendering is delayed or absent.
+    if (!layer || !liveEndRow || liveEndRow >= term.rows || pendingWindowSid || now() - lastInputAt >= PREWARM_INPUT_QUIET_MS) {
+      onActivity();
+    } else if (parsedWriteTimer === null) {
+      parsedWriteTimer = setTimer(() => onActivity(0), SETTLE_MS);
+    }
   }
 
   function onResize() {
@@ -356,11 +375,22 @@ export function createMathOverlay({
   }
 
   async function refreshSource() {
-    if (!forceFetch && now() - lastFetch < SOURCE_MIN_MS) return;
-    forceFetch = false;
-    lastFetch = now();
-    let reply = null;
+    const t = now();
     const epoch = sourceEpoch;
+    const minInterval = forceFetch ? (epoch === lastFetchEpoch ? FORCE_FETCH_MIN_MS : 0) : SOURCE_MIN_MS;
+    const wait = minInterval - (t - lastFetch);
+    if (wait > 0) {
+      if (forceFetch && forcedFetchTimer === null) {
+        forcedFetchTimer = setTimer(() => { forcedFetchTimer = null; void run(); }, wait);
+      }
+      return;
+    }
+    clearTimer(forcedFetchTimer);
+    forcedFetchTimer = null;
+    forceFetch = false;
+    lastFetch = t;
+    lastFetchEpoch = epoch;
+    let reply = null;
     const reqSince = source.partial ? '' : source.stamp;
     try {
       reply = await fetchSources(reqSince);
@@ -389,6 +419,8 @@ export function createMathOverlay({
       const cached = sessions.get(reply.sid);
       if (cached) switchActiveSession(cached, { parkCurrent: true });
     }
+    // A switch learned from this reply is already covered by the request that found it.
+    lastFetchEpoch = sourceEpoch;
   }
 
   async function preloadWindows({ force = false } = {}) {
@@ -1620,15 +1652,25 @@ export function createMathOverlay({
     if (prewarmTimer !== null || !prewarmQueue.length) return;
     const scheduleNext = () => {
       if (disposed || prewarmTimer !== null || !prewarmQueue.length) return;
+      const quietWait = lastInputAt + PREWARM_INPUT_QUIET_MS - now();
       if (typeof win?.requestIdleCallback === 'function') {
-        prewarmTimer = { idle: true, id: win.requestIdleCallback(runSlice, { timeout: 600 }) };
+        if (quietWait > 0) {
+          prewarmTimer = { idle: false, id: setTimer(() => { prewarmTimer = null; scheduleNext(); }, quietWait) };
+        } else {
+          prewarmTimer = { idle: true, id: win.requestIdleCallback(runSlice, { timeout: 600 }) };
+        }
       } else {
-        prewarmTimer = { idle: false, id: setTimer(runSlice, 60) };
+        prewarmTimer = { idle: false, id: setTimer(runSlice, Math.max(PREWARM_FALLBACK_MS, quietWait)) };
       }
     };
     const runSlice = (deadline) => {
       prewarmTimer = null;
-      if (disposed || hidden() || blocked() || running) return;
+      if (disposed || hidden()) return;
+      if (now() - lastInputAt < PREWARM_INPUT_QUIET_MS) {
+        scheduleNext();
+        return;
+      }
+      if (blocked() || running) return;
       const extractor = getExtractor?.();
       if (!extractor?.sourceEntry) return;
       const sliceStart = now();
@@ -2081,8 +2123,6 @@ export function createMathOverlay({
         switchActiveSession(sessions.get(targetSid), { parkCurrent: true });
         forceFetch = true;
         changed = true;
-      } else if (sessions.size > 1) {
-        forceFetch = true;
       }
     }
 
@@ -2104,12 +2144,17 @@ export function createMathOverlay({
     if (!(rows > 0)) return;
     const start = Number.isInteger(range?.start) ? range.start : 0;
     const end = Number.isInteger(range?.end) ? range.end : rows - 1;
-    // Fast path: a narrow repaint (cursor blink / single-row spinner) that touches no drawn row
-    // and cannot scroll content reads zero buffer lines.
-    if (end - start < 2 && !overscan.size && !pendingWindowSid) {
+    // Input-box repaints, including line wraps, do not touch conversation rows.
+    if (liveEndRow > 0 && liveEndRow < rows && start >= liveEndRow && !pendingWindowSid) {
+      clearTimer(parsedWriteTimer);
+      parsedWriteTimer = null;
+      return;
+    }
+    if (parsedWriteTimer !== null) onActivity();
+    // A narrow repaint with no drawn rows does not move or restore overscan content.
+    if (end - start < 2 && !pendingWindowSid) {
       let hits = false;
       for (const d of drawn.values()) {
-        if (d.stale) { hits = true; break; }
         for (const row of d.rows.keys()) {
           if (row >= start && row <= end) { hits = true; break; }
         }
@@ -2117,8 +2162,6 @@ export function createMathOverlay({
       }
       if (!hits) return;
     }
-    // Typing inside the bottom input box (below liveEndRow) never moves conversation rows.
-    if (liveEndRow > 0 && liveEndRow < rows && start >= liveEndRow && end - start < 2) return;
 
     invalidateScreenSnapshot(term, { text: true, style: true, links: true, start, end });
     const snap = getSharedScreenSnapshot(term);
@@ -2366,12 +2409,14 @@ export function createMathOverlay({
     } catch {}
   }
 
-  subscribe(term?.onWriteParsed, onActivity);
-  subscribe(term?.onScroll, onActivity);
+  const noteInput = () => { lastInputAt = now(); };
+  subscribe(term?.onWriteParsed, onWriteParsed);
+  subscribe(term?.onScroll, () => onActivity());
   subscribe(term?.onResize, onResize);
   subscribe(term?.onRender, onRender);
   subscribe(term?.onSelectionChange, onSelectionChange);
-  subscribe(term?.onKey, endSelection);
+  subscribe(term?.onKey, () => { noteInput(); endSelection(); });
+  subscribe(term?.onData, noteInput);
   listen(term?.element, 'mousemove', onMouseMove, { passive: true });
   listen(term?.element, 'mouseleave', onMouseLeave, { passive: true });
   disposers.push(attachGestureSurface(term?.element, {
@@ -2444,7 +2489,9 @@ export function createMathOverlay({
       setLinkCursor(false);
       clearTimer(settleTimer);
       clearTimer(trailTimer);
+      clearTimer(parsedWriteTimer);
       clearTimer(retryTimer);
+      clearTimer(forcedFetchTimer);
       cancelAsyncVisuals();
       hideCard();
       for (const off of disposers.splice(0)) {

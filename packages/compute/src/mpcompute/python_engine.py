@@ -22,6 +22,8 @@ from sympy.parsing.sympy_parser import auto_number, parse_expr, rationalize
 from mpcore import process as _process_helpers
 from mpcore.process import ResidentChild, ResidentProcess, _validate_positive_timeout
 
+from .jobs import current_job
+
 from .latex import build_graph_spec, latex_to_compute, parse_latex_matrix, split_top_level_relation
 from .models import Assumption, ComputeResult, Counterexample, DiagnosticNote, EngineRun
 
@@ -191,11 +193,19 @@ import time
 class CappedOutput(io.StringIO):
     truncated = False
 
+    def __init__(self, live):
+        super().__init__()
+        self.live = live
+
     def write(self, text):
         remaining = max(0, 262144 - self.tell())
         if len(text) > remaining:
             self.truncated = True
         super().write(text[:remaining])
+        if self.live and text:
+            for offset in range(0, len(text), 16384):
+                self.live.write(json.dumps({"_stream": text[offset:offset + 16384]}) + "\\n")
+            self.live.flush()
         return len(text)
 
 
@@ -219,10 +229,13 @@ def run_worker(dispatch, version):
         sys.stdin = io.StringIO()
         for line in incoming:
             start = time.monotonic()
-            output = CappedOutput()
+            output = CappedOutput(None)
             try:
                 with contextlib.redirect_stdout(output):
-                    response = dispatch(json.loads(line))
+                    request = json.loads(line)
+                    if request.pop("_live_output", False):
+                        output.live = outgoing
+                    response = dispatch(request)
                 response.setdefault("ok", True)
             except Exception as exc:
                 response = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
@@ -251,12 +264,22 @@ class _JsonLineWorker:
             child = self._resident._child
             return None if child is None else child.process
 
+    def runtime_status(self) -> dict[str, Any]:
+        """Observe resident runtime independently of exchanges or engine discovery."""
+        status = self._resident.status()
+        status["stderr_tail"] = status["stderr_tail"].decode(errors="replace")
+        return status
+
+    def status(self) -> dict[str, Any]:
+        """Report worker runtime without launching an exchange."""
+        return self.runtime_status()
+
     def is_running(self) -> bool:
-        """Observe whether a resident worker process is currently alive without spawning."""
+        """Observe whether the resident worker is alive without starting it."""
         return bool(self._resident.status()["running"])
 
     @staticmethod
-    def _transfer(child: ResidentChild, payload: bytes, deadline: float) -> dict[str, Any]:
+    def _transfer(child: ResidentChild, payload: bytes, deadline: float, on_poll=None) -> dict[str, Any]:
         proc = child.process
         assert proc.stdin is not None and proc.stdout is not None
         stdin_fd = proc.stdin.fileno()
@@ -271,14 +294,15 @@ class _JsonLineWorker:
             if pos < len(view):
                 sel.register(stdin_fd, selectors.EVENT_WRITE, "stdin")
             while True:
+                child.check_canceled()
+                if on_poll is not None:
+                    on_poll()
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError
                 events = sel.select(timeout=min(remaining, 0.1))
-                if not events:
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError
-                    continue
+                if not events and not _process_helpers._leader_is_running(proc):
+                    raise EOFError("Worker exited without a response.")
                 for key, _ in events:
                     if key.data == "stdin":
                         try:
@@ -295,15 +319,28 @@ class _JsonLineWorker:
                         if not chunk:
                             raise EOFError("Worker exited without a response.")
                         reply.extend(chunk)
+                        while (end := reply.find(b"\n")) >= 0:
+                            if end > _MAX_FRAME:
+                                raise ValueError("Worker response exceeds the size limit.")
+                            frame = json.loads(reply[:end])
+                            del reply[:end + 1]
+                            if "_stream" in frame:
+                                child.emit_output(frame["_stream"])
+                                continue
+                            if on_poll is not None:
+                                on_poll()
+                            return frame
                         if len(reply) > _MAX_FRAME:
                             raise ValueError("Worker response exceeds the size limit.")
-                        if reply.endswith(b"\n"):
-                            return json.loads(reply)
 
-    def _request(self, argv: Sequence[str], request: Mapping[str, Any], *, timeout_s: float,
-                 env: Mapping[str, str] | None = None, key: Any = None) -> EngineRun:
-        timeout = _validate_positive_timeout(timeout_s, "timeout_s")
-        deadline = time.monotonic() + timeout
+    def _request(self, argv: Sequence[str], request: Mapping[str, Any], *, timeout_s: float | None,
+                 env: Mapping[str, str] | None = None, key: Any = None, on_poll=None) -> EngineRun:
+        job = current_job.get()
+        timeout = job.budget(timeout_s) if job is not None else timeout_s
+        deadline = (time.monotonic() + _validate_positive_timeout(timeout, "timeout_s")
+                    if timeout is not None else float("inf"))
+        if job is not None and self._engine != "julia":
+            request = {**request, "_live_output": True}
         try:
             payload = (json.dumps(request, allow_nan=False) + "\n").encode()
             if len(payload) > _MAX_FRAME:
@@ -314,7 +351,7 @@ class _JsonLineWorker:
 
         def exchange(child: ResidentChild, exchange_deadline: float) -> EngineRun:
             child_ref.append(child)
-            response = self._transfer(child, payload, exchange_deadline)
+            response = self._transfer(child, payload, exchange_deadline, on_poll)
             return EngineRun(engine=self._engine, **response)
 
         try:
@@ -324,15 +361,21 @@ class _JsonLineWorker:
                 env,
                 deadline,
                 exchange,
+                **(dict(cancel_event=job.cancel_event, on_output=job.on_output, job_id=job.job_id,
+                        phase="executing", on_state=job.on_state) if job is not None else {}),
             )
         except TimeoutError as exc:
+            if timeout is None:
+                return EngineRun(engine=self._engine, ok=False, error=str(exc))
             if "ownership" in str(exc):
                 return EngineRun(engine=self._engine, ok=False, error=f"Timed out waiting for worker ({timeout:g}s).")
             return EngineRun(engine=self._engine, ok=False, error=f"Worker timed out after {timeout:g}s.")
         except (OSError, EOFError, TypeError, ValueError) as exc:
             tail = child_ref[0].stderr_tail if child_ref else b""
             context = tail.decode(errors="replace").strip()
-            return EngineRun(engine=self._engine, ok=False, error=f"{exc}\n{context}".strip())
+            rc = child_ref[0].process.returncode if child_ref else None
+            exit_status = f" (exit code {rc})" if rc is not None and isinstance(exc, (EOFError, OSError)) else ""
+            return EngineRun(engine=self._engine, ok=False, error=f"{exc}{exit_status}\n{context}".strip())
 
     def close(self) -> None:
         """Terminate and reap the current worker; the next call can start another."""
@@ -1181,13 +1224,13 @@ class PythonComputeWorker(_JsonLineWorker):
     def __init__(self, *, idle_timeout_s: float = 300.0):
         super().__init__("python", idle_timeout_s)
 
-    def _python_request(self, request: Mapping[str, Any], timeout_s: float) -> EngineRun:
+    def _python_request(self, request: Mapping[str, Any], timeout_s: float | None) -> EngineRun:
         env = dict(os.environ, MPLBACKEND="Agg")
         roots = dict.fromkeys(str(Path(file).resolve().parents[1]) for file in (__file__, _process_helpers.__file__))
         argv = [sys.executable, "-I", "-u", "-c", _WORKER_SCRIPT, *roots]
         return self._request(argv, request, timeout_s=timeout_s, env=env)
 
-    def eval_code(self, code: str, *, inputs: Mapping[str, Any] | None = None, timeout_s: float = 20.0,
+    def eval_code(self, code: str, *, inputs: Mapping[str, Any] | None = None, timeout_s: float | None = None,
                   artifact_dir: Path | str | None = None) -> EngineRun:
         """Evaluate trusted Python with fresh globals; save open figures if requested."""
         return self._python_request(dict(operation="eval", code=code, inputs=dict(inputs or {}),
@@ -1195,7 +1238,7 @@ class PythonComputeWorker(_JsonLineWorker):
                                     timeout_s)
 
     def verify_claim(self, lhs: str, rhs: str, *, relation: str = "==", assumptions: Sequence[Assumption] = (),
-                     kind: str = "identity", variable: str = "", timeout_s: float = 20.0) -> ComputeResult:
+                     kind: str = "identity", variable: str = "", timeout_s: float | None = None) -> ComputeResult:
         """Compare symbolic and numeric evidence for a claim without claiming proof from samples."""
         if kind == "identity" and relation != "==":
             kind = "antiderivative" if relation == "antiderivative" else "inequality" if relation in _ORDER else kind
@@ -1208,7 +1251,7 @@ class PythonComputeWorker(_JsonLineWorker):
                              diagnostics=[DiagnosticNote(severity="error", code="worker_error", message=run.error)])
 
     def analyze_matrix(self, matrix_data: Sequence[Sequence[str | int | float]], *,
-                       timeout_s: float = 20.0) -> ComputeResult:
+                       timeout_s: float | None = None) -> ComputeResult:
         """Analyze an exact matrix and cross-check its properties using SciPy."""
         run = self._python_request(dict(operation="matrix", data=matrix_data), timeout_s)
         if run.ok:
@@ -1216,7 +1259,7 @@ class PythonComputeWorker(_JsonLineWorker):
         return ComputeResult(ok=False, kind="matrix", runs=[run], agreement="failed",
                              diagnostics=[DiagnosticNote(severity="error", code="worker_error", message=run.error)])
 
-    def quick_eval(self, expr: str, *, assumptions: Sequence[Assumption] = (), timeout_s: float = 20.0) -> ComputeResult:
+    def quick_eval(self, expr: str, *, assumptions: Sequence[Assumption] = (), timeout_s: float | None = None) -> ComputeResult:
         """Safely parse and evaluate a normalized mathematical expression or calculus form."""
         run = self._python_request(dict(operation="quick_eval", expr=expr,
                                         assumptions=[item.model_dump() for item in assumptions]), timeout_s)
@@ -1225,7 +1268,7 @@ class PythonComputeWorker(_JsonLineWorker):
         return ComputeResult(ok=False, kind="eval", assumptions=list(assumptions), runs=[run], agreement="failed",
                              diagnostics=[DiagnosticNote(severity="error", code="worker_error", message=run.error)])
 
-    def quick_plot(self, exprs: Sequence[str], *, assumptions: Sequence[Assumption] = (), timeout_s: float = 20.0) -> ComputeResult:
+    def quick_plot(self, exprs: Sequence[str], *, assumptions: Sequence[Assumption] = (), timeout_s: float | None = None) -> ComputeResult:
         """Build an interactive 2D graph spec for one or more 1-variable real expressions."""
         run = self._python_request(dict(operation="quick_plot", exprs=list(exprs),
                                         assumptions=[item.model_dump() for item in assumptions]), timeout_s)
@@ -1235,7 +1278,7 @@ class PythonComputeWorker(_JsonLineWorker):
                              diagnostics=[DiagnosticNote(severity="error", code="worker_error", message=run.error)])
 
     def quick_cas(self, command: str, args: Sequence[str], *, assumptions: Sequence[Assumption] = (),
-                  timeout_s: float = 20.0) -> ComputeResult:
+                  timeout_s: float | None = None) -> ComputeResult:
         """Run a direct deterministic CAS command (solve, factor, expand, simplify, series, diff, integrate, limit, rref/det/inv/eig)."""
         run = self._python_request(dict(operation="quick_cas", command=command, args=list(args),
                                         assumptions=[item.model_dump() for item in assumptions]), timeout_s)

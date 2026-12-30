@@ -259,7 +259,7 @@ def create_workspace_app(
             workspace_tmux_ops=resolved_tmux_ops,
             workspace_code_owner=resolved_code_owner,
             workspace_pool=WorkPool(max_workers=8, queue_capacity=64),
-            workspace_bg_pool=WorkPool(max_workers=2, queue_capacity=32),
+            workspace_bg_pool=WorkPool(max_workers=4, queue_capacity=32),
             workspace_sockets={},
             workspace_bundles=mounted_bundles,
             workspace_static=static_reader,

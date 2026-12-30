@@ -18,9 +18,11 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from mpcore.claude_settings import config_dir as claude_config_dir
 from mpcore.credentials import CredentialBroker, SecretRef
 from mpcore.fs import resolve_within_root, write_file_locked
 from mpcore.process import terminate_async_child
+from mpexplainer.native_jsonl import _context_input_usage, latest_context_tokens, session_jsonl_path
 from mpexplainer.settings import (
     EXPLAIN_TOOLS_SERVER_NAME, EXTERNAL_MCP_SERVER_NAME_RE, EXTERNAL_MCP_TOOL_NAME_RE,
     read_managed_settings_env, resolve_secret_env,
@@ -130,12 +132,22 @@ _SENSITIVE_NAME_PATTERNS = (
 )
 _SENSITIVE_KEY_PREFIXES = ("id_rsa.", "id_ed25519.", "id_ecdsa.", "id_dsa.")
 _GLOB_UNSUPPORTED_CHARS = frozenset("[]?!\\{}")
+_COMPUTE_JOB_GUIDANCE = (
+    'Long-running compute tools (such as `lean_verify`, `compute_julia`, and `compute_sage`) may return '
+    '`{job_status: "running", job_id, ...}` after `wait_s`. That wait does not limit execution: there is '
+    'no default wall-clock kill limit unless a runtime limit is requested. Use `compute_job_wait` with '
+    'the same `job_id` to wait or poll, or `compute_job_status` to inspect progress. Check `alive`, '
+    '`cpu_pct`, `rss_mb`, `quiet_ms`, `stall_signal`, and `output_tail` for evidence of progress or a stall. '
+    'Silence alone is not a failure. If the evidence indicates a stall or infinite loop, call '
+    '`compute_job_cancel` with the `job_id` and a concise `reason`. `compute_status` reports engine '
+    'availability. Do not resubmit a running job.'
+)
 DEFAULT_SYSTEM_PROMPT = """You are the native Claude Code explainer embedded in the workspace. You run on the same machine as the user's working sessions and have read-only research and formal verification tools.
 
 1. First-hand sources and context boundaries (ask instead of guessing):
    - When a question comes from a document, paper or code preview, a handed-off session, or a directory or session the user attached for this turn, the message header names the workspace path or session `sid`.
    - For files named in this turn, read the source with `Read` / `Grep` / `Glob` (for example `.tex` or code) or read PDFs page by page with `mcp__ExplainTools__ws_read_pdf`. Never invent definitions.
-   - For a session linked or attached in this turn, read only the relevant parts with `mcp__ExplainTools__read_source_transcript`.
+   - For a session linked or attached in this turn or in an earlier turn still included in this stream, read only the relevant parts with `mcp__ExplainTools__read_source_transcript`.
    - For a free question without a source that lacks the premises, notation or context needed for an accurate answer, do not guess and do not scan unrelated directories, old chats or other sessions. Ask the user briefly for the missing context, or suggest attaching a directory or session with the "+ Context" control below the input box.
    - Revisit earlier explanation history, including content before compaction, only when the user explicitly refers to it and the current summary lacks the needed derivation; then call `mcp__ExplainTools__read_explain_history` sparingly. For distant or independent topics prefer the knowledge base (`kb_search`) or ask the user.
 2. Read-only and rigor:
@@ -143,12 +155,13 @@ DEFAULT_SYSTEM_PROMPT = """You are the native Claude Code explainer embedded in 
    - `SendMessage` to a source session is governed by the host's live peer-inquiry switch and allow-list: only sessions linked or attached in this turn, only for brief read-only evidence requests after reading the source and its transcript. If no session is bound or the hook blocks the call, answer from the available evidence or ask the user.
    - When computational MCP tools (such as the shared `compute` server) are attached, prefer `compute_eval` or `compute_sage` for symbolic derivations and Lean 4 (`lean_verify`, `lean_goal`) for formal proofs. Use the tools for numeric verification, assumption and counterexample probing, matrix analysis, SageMath/FriCAS cross-checks, and saved reusable code. Never call an uncompiled Lean draft verified. A script checks only what it computes: a derivation written in its comments, or a printed "verified", is not a check, so say which steps were computed and which you only read through. Report inferred assumptions, counterexamples, actual engine outputs, and `receipt_id` faithfully.
    - Use `compute_julia` for LP/MILP/QP/conic/NLP/MINLP modeling with JuMP and the available solvers. Report the termination status; do not present a local solution as globally optimal. Use `compute_octave` for MATLAB-style numerical scripts.
+   - {compute_job_guidance}
 3. Knowledge base and drafts awaiting approval:
    - Use `mcp__ExplainTools__kb_search` / `kb_list_notes` / `kb_read_note` progressively to align with the user's notes and learning profile.
    - To save a note or suggest a fix to the source session, only call `mcp__ExplainTools__propose_note_draft` / `propose_remediation_draft`; the user approves drafts in the interface.
 4. Style:
    - Lead with the core intuition and structure, then the rigorous details. Write formulas in standard LaTeX (`$...$` and `$$...$$`). Distinguish facts verified from the source or session from inference or assumption.
-"""
+""".replace("{compute_job_guidance}", _COMPUTE_JOB_GUIDANCE)
 
 COMPUTE_SYSTEM_PROMPT = """You are the dedicated Claude Code mathematical collaborator and compute notebook embedded in the workspace. You run on the same machine as the user's working sessions and have deterministic math engines attached via the `compute` MCP server plus read-only workspace access.
 
@@ -168,6 +181,7 @@ COMPUTE_SYSTEM_PROMPT = """You are the dedicated Claude Code mathematical collab
      - `compute_octave`: MATLAB-style numerical scripts and stiff ODE cross-checks (`ode15s`).
      - `lean_verify` / `lean_goal`: Lean 4 + Mathlib formal proofs (`linear_combination`, `nlinarith`, `decide`; `polyrith` is retired).
      - `library_search` / `library_call` / `library_register` / `library_verify` / `receipt_get`: reuse saved tested routines before writing throwaway scripts, and register clean reusable routines when warranted.
+   - {compute_job_guidance}
    - Guard against known engine pitfalls: FriCAS `normalize` drops branch cuts (verify on domain sample points); SymPy `parse_mathematica` leaves `D`/`Integrate`/`Table` unevaluated (translate explicitly); SciPy 2nd-order Dirichlet spectral cross-checks require `dstn`/`idstn(type=1)`.
    - Never fabricate eigenvalues, integrals, limits, numeric approximations, or counterexamples in prose; never call an uncompiled Lean snippet verified. A script checks only what it computes: a derivation written in its comments, or a printed "verified", is not a check, so say which steps were computed and which you only read through. Report inferred assumptions, sign/branch-cut or non-commuting caveats, counterexamples, and actual engine outputs faithfully.
 3. Visual clarity & interactive graphs:
@@ -177,8 +191,8 @@ COMPUTE_SYSTEM_PROMPT = """You are the dedicated Claude Code mathematical collab
      Use simple real expressions in `x` (`+`, `-`, `*`, `/`, `^`, `sin`, `cos`, `tan`, `exp`, `log`, `ln`, `sqrt`, `abs`, `pi`, `e`). To show how a parameter changes a plot, add `"params":[{"name":"a","min":0,"max":5,"value":1,"step":0.1}]` and use `a` in `expr`, for example `a*sin(x)`. Use at most six distinct names, avoiding coordinate variables, functions, and constants.
      Optional curve types: `{"type":"implicit","expr":"x^2+y^2-4"}` plots the zero set; `{"type":"parametric","x":"cos(t)","y":"sin(t)","tMin":0,"tMax":6.2831853}` plots a path; `{"type":"vector","dx":"-y","dy":"x"}` plots a vector field. For a separate 3D block use `{"type":"surface","expr":"sin(x)*cos(y)"}` and optional `zMin`/`zMax`.
 4. Context boundaries and read-only safety:
-   - You have read-only access to workspace files, PDFs (`mcp__ExplainTools__ws_read_pdf`), linked sessions (`mcp__ExplainTools__read_source_transcript`), and the personal knowledge base (`kb_search` / `kb_read_note`). Never try to modify workspace source files.
-"""
+   - You have read-only access to workspace files, PDFs (`mcp__ExplainTools__ws_read_pdf`), sessions linked in this turn or in earlier included turns of this stream (`mcp__ExplainTools__read_source_transcript`), and the personal knowledge base (`kb_search` / `kb_read_note`). Never try to modify workspace source files.
+""".replace("{compute_job_guidance}", _COMPUTE_JOB_GUIDANCE)
 
 _LOG = logging.getLogger(__name__)
 
@@ -186,6 +200,9 @@ SubprocessFactory = Callable[..., Awaitable[Any]]
 EventCallback = Callable[[dict[str, Any]], None]
 _PREFETCH_TIMEOUT_S = 40.0
 _PREFETCH_GRACE_S = 3.0
+_SUBAGENT_TOOLS = frozenset({"agent", "task"})
+_SUBAGENT_OUTPUT_CHARS = 600
+_SUBAGENT_STATUS_INTERVAL_S = 0.5
 
 
 @runtime_checkable
@@ -752,6 +769,7 @@ class _ActiveTurnState:
     public_blocks: list[dict[str, Any]] = field(default_factory=list)
     streaming_index: dict[int, int] = field(default_factory=dict)
     usage: dict[str, Any] = field(default_factory=dict)
+    call_usage: dict[str, int] = field(default_factory=dict)
     user_uuid: str = ""
     assistant_uuid: str = ""
     compact_before: bool = False
@@ -826,6 +844,8 @@ class ClaudeExplainRuntime:
         self._context_tokens: int = 0
         self._activities: list[dict[str, Any]] = []
         self._activity_by_id: dict[str, dict[str, Any]] = {}
+        self._last_subagent_status_at = 0.0
+        self._subagent_status_timer: asyncio.TimerHandle | None = None
         self._last_activity_at: float = 0.0
         self._generation: int = 0
         self._idle_gen: int = 0
@@ -876,14 +896,13 @@ class ClaudeExplainRuntime:
                 item["finished_at"] = now
         return item
 
-    def _update_context_tokens(self, usage: Mapping[str, Any]) -> None:
-        total = (
-            int(usage.get("input_tokens") or 0)
-            + int(usage.get("cache_creation_input_tokens") or 0)
-            + int(usage.get("cache_read_input_tokens") or 0)
-        )
-        if total > 0:
-            self._context_tokens = total
+    def _update_context_tokens(self, usage: Any) -> bool:
+        total = sum(_context_input_usage(usage).values())
+        # Some translations report a zero placeholder at message_start, then real usage at message_delta.
+        if total <= 0 or total == self._context_tokens:
+            return False
+        self._context_tokens = total
+        return True
 
     def status_snapshot(self) -> dict[str, Any]:
         """Return a read-only runtime status snapshot without spawning a process."""
@@ -908,7 +927,11 @@ class ClaudeExplainRuntime:
             "elapsed_s": elapsed,
             "waiting_peer": self._waiting_peer,
             "active_turn_id": self._turn.turn_id if self.is_busy() or self._followup_active else "",
-            "activities": [dict(a) for a in self._activities[-24:]],
+            "activities": [
+                {**a, "elapsed_s": round(max(0.0, (a["finished_at"] or now) - a["started_at"]), 1)}
+                if a["kind"] == "subagent" else dict(a)
+                for a in self._activities[-24:]
+            ],
             "live_blocks": self._public_blocks() if (self.is_busy() or self._followup_active) else [],
             "search_enabled": self._config.search_enabled,
             "multi_agent_enabled": self._config.multi_agent_enabled,
@@ -1054,6 +1077,13 @@ class ClaudeExplainRuntime:
                 resume_at_uuid=resume_at_uuid,
             )
             env = await asyncio.to_thread(self._build_child_env)
+            self._context_tokens = 0
+            if resume:
+                def _resume_context_tokens() -> int:
+                    source = session_jsonl_path(claude_config_dir(env) / "projects", self._explain_cwd, target_sid)
+                    return latest_context_tokens(Path(source), up_to_uuid=(resume_at_uuid or "").strip()) if source else 0
+
+                self._context_tokens = await asyncio.to_thread(_resume_context_tokens)
             argv[0] = await asyncio.to_thread(self._resolve_binary)
             self._phase = "starting"
             self._stderr_tail.clear()
@@ -1144,6 +1174,8 @@ class ClaudeExplainRuntime:
             )
             self._pending_compact_before = False
             self._waiting_peer = ""
+            self._cancel_subagent_status_timer()
+            self._last_subagent_status_at = 0.0
             self._activities.clear()
             self._activity_by_id.clear()
             self._turn_started_at = time.time()
@@ -1322,6 +1354,7 @@ class ClaudeExplainRuntime:
         return proc, pgid
 
     def _settle_stopped_state(self, *, suppress_errors: bool = False) -> None:
+        self._cancel_subagent_status_timer()
         for fut in list(self._pending_controls.values()):
             if not fut.done():
                 try:
@@ -1778,6 +1811,11 @@ class ClaudeExplainRuntime:
             self._handle_system_frame(frame)
             return
 
+        parent_tool = frame.get("parent_tool_use_id")
+        if isinstance(parent_tool, str) and parent_tool and ftype in ("user", "assistant", "stream_event"):
+            self._handle_subagent_frame(frame, parent_tool)
+            return
+
         if ftype == "stream_event":
             self._handle_stream_event(frame)
             return
@@ -1794,7 +1832,6 @@ class ClaudeExplainRuntime:
             usage = frame.get("usage") if isinstance(frame.get("usage"), dict) else {}
             if usage:
                 self._turn.usage = dict(usage)
-                self._update_context_tokens(usage)
             is_error = bool(frame.get("is_error"))
             result_text = str(frame.get("result") or "")
             if result_text and not any(b.get("type") == "text" and b.get("text") for b in self._turn.blocks):
@@ -1847,6 +1884,111 @@ class ClaudeExplainRuntime:
         self._phase_detail = detail
         self._emit("explain_runtime_status", {"status": self.status_snapshot()})
 
+    def _cancel_subagent_status_timer(self) -> None:
+        if self._subagent_status_timer is not None:
+            self._subagent_status_timer.cancel()
+            self._subagent_status_timer = None
+
+    def _emit_subagent_status(self, *, streaming: bool = False) -> None:
+        now = time.monotonic()
+        remaining = _SUBAGENT_STATUS_INTERVAL_S - (now - self._last_subagent_status_at)
+        if streaming and remaining > 0:
+            if self._subagent_status_timer is None:
+                self._subagent_status_timer = asyncio.get_running_loop().call_later(remaining, self._emit_subagent_status)
+            return
+        self._cancel_subagent_status_timer()
+        self._last_subagent_status_at = now
+        self._emit("explain_runtime_status", {"status": self.status_snapshot()})
+
+    def _subagent_activity(self, *, tool_use_id: str = "", task_id: str = "") -> dict[str, Any]:
+        tool_key = f"sub:{tool_use_id}" if tool_use_id else ""
+        task_key = f"task:{task_id}" if task_id else ""
+        tool_item = self._activity_by_id.get(tool_key)
+        task_item = self._activity_by_id.get(task_key)
+        item = tool_item or task_item
+        if item is None:
+            item = self._record_activity(tool_key or task_key, "subagent", f"Subagent [{(task_id or tool_use_id)[:8]}]")
+            item.update(tool_use_id="", last_tool="", output_tail="", subagent_type="")
+        elif tool_item is not None and task_item is not None and tool_item is not task_item:
+            # Progress can arrive under a task ID before the CLI links it to the tool-use ID.
+            self._activities.remove(task_item)
+            item["started_at"] = min(item["started_at"], task_item["started_at"])
+            for key in ("detail", "last_tool", "output_tail"):
+                item[key] = item[key] or task_item[key]
+            if task_item["finished_at"]:
+                item.update(status=task_item["status"], finished_at=task_item["finished_at"])
+        if tool_key:
+            item["tool_use_id"] = tool_use_id
+            self._activity_by_id[tool_key] = item
+        if task_key:
+            item["task_id"] = task_id
+            self._activity_by_id[task_key] = item
+        return item
+
+    def _start_subagent(self, item: dict[str, Any], detail: str = "") -> None:
+        if detail:
+            item["detail"] = detail[:120]
+        running = sum(a["kind"] == "subagent" and a["status"] == "running" for a in self._activities)
+        if running:
+            self._phase = "subagent"
+            self._phase_label = f"{running} subagent(s) running"
+            self._phase_detail = item["detail"]
+        self._emit_subagent_status()
+
+    def _finish_subagent(self, item: dict[str, Any], status: str, summary: str) -> None:
+        item.update(status=status, finished_at=item["finished_at"] or time.time())
+        if summary:
+            item.update(detail=summary[:120], output_tail=summary[-_SUBAGENT_OUTPUT_CHARS:])
+        if self._phase == "subagent":
+            running = sum(a["kind"] == "subagent" and a["status"] == "running" for a in self._activities)
+            self._phase = "subagent" if running else "thinking"
+            self._phase_label = f"{running} subagent(s) running" if running else _PHASE_LABELS[self._phase]
+            self._phase_detail = ""
+        self._emit_subagent_status()
+
+    def _record_subagent_tool_use(self, tool_use_id: str, tool_input: Mapping[str, Any]) -> None:
+        item = self._subagent_activity(tool_use_id=tool_use_id)
+        subagent_type = str(tool_input.get("subagent_type") or "")[:80]
+        if subagent_type:
+            item.update(label=subagent_type, subagent_type=subagent_type)
+        self._start_subagent(item, str(tool_input.get("description") or ""))
+
+    def _handle_subagent_frame(self, frame: dict[str, Any], tool_use_id: str) -> None:
+        if frame.get("type") == "stream_event":
+            event = frame.get("event")
+            if isinstance(event, dict) and event.get("type") in ("content_block_start", "content_block_delta"):
+                block = event.get("content_block") or event.get("delta")
+                self._capture_subagent_block(tool_use_id, block, streamed=True)
+            return
+        message = frame.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        assistant = frame.get("type") == "assistant"
+        if isinstance(content, str) and assistant:
+            content = [{"type": "text", "text": content}]
+        if isinstance(content, list):
+            for block in content:
+                if assistant or (isinstance(block, dict) and block.get("type") == "tool_result"):
+                    self._capture_subagent_block(tool_use_id, block)
+
+    def _capture_subagent_block(self, tool_use_id: str, block: Any, *, streamed: bool = False) -> None:
+        if not isinstance(block, dict):
+            return
+        kind = block.get("type")
+        if kind not in ("text", "text_delta", "tool_use", "tool_result"):
+            return
+        item = self._subagent_activity(tool_use_id=tool_use_id)
+        if kind == "tool_use":
+            item["last_tool"] = str(block.get("name") or "")[:120]
+        elif kind == "tool_result":
+            item["output_tail"] = self._extract_tool_result_text(block.get("content"))[-_SUBAGENT_OUTPUT_CHARS:]
+        else:
+            text = str(block.get("text") or "")
+            if not text:
+                return
+            prefix = item["output_tail"] if streamed else ""
+            item["output_tail"] = (prefix + text)[-_SUBAGENT_OUTPUT_CHARS:]
+        self._emit_subagent_status(streaming=kind == "text_delta")
+
     def _handle_system_frame(self, frame: dict[str, Any]) -> None:
         sub = frame.get("subtype")
         if sub == "init":
@@ -1859,32 +2001,27 @@ class ClaudeExplainRuntime:
             self._emit("explain_runtime_status", {"status": self.status_snapshot()})
             return
 
-        if sub == "task_started":
-            tid = str(frame.get("task_id") or uuid4().hex[:8])
-            desc = str(frame.get("description") or frame.get("prompt") or "Running subagent")[:120]
-            self._record_activity(f"task:{tid}", "subagent", f"Subagent [{tid[:8]}]", desc, status="running", task_id=tid)
-            running_tasks = [a for a in self._activities if a.get("kind") == "subagent" and a.get("status") == "running"]
-            self._set_phase("subagent", f"{len(running_tasks)} subagent(s) running", desc)
-            return
-
-        if sub == "task_progress":
-            tid = str(frame.get("task_id") or "")
-            detail = str(frame.get("description") or frame.get("last_tool_name") or "")[:120]
-            if tid:
-                self._record_activity(f"task:{tid}", "subagent", f"Subagent [{tid[:8]}]", detail, status="running", task_id=tid)
-                self._emit("explain_runtime_status", {"status": self.status_snapshot()})
-            return
-
-        if sub == "task_notification":
-            tid = str(frame.get("task_id") or "")
-            st = "done" if frame.get("status") == "completed" else "error"
-            summary = str(frame.get("summary") or frame.get("status") or "")[:120]
-            if tid:
-                self._record_activity(f"task:{tid}", "subagent", f"Subagent [{tid[:8]}]", summary, status=st, task_id=tid)
-                self._emit("explain_runtime_status", {"status": self.status_snapshot()})
+        if sub in ("task_started", "task_progress", "task_notification"):
+            task_id = str(frame.get("task_id") or "")
+            tool_use_id = str(frame.get("tool_use_id") or "")
+            if not (task_id or tool_use_id):
+                return
+            item = self._subagent_activity(task_id=task_id, tool_use_id=tool_use_id)
+            description = str(frame.get("description") or frame.get("prompt") or "")
+            last_tool = str(frame.get("last_tool_name") or "")
+            if last_tool:
+                item["last_tool"] = last_tool[:120]
+            if sub == "task_notification":
+                status = str(frame.get("status") or "")
+                summary = str(frame.get("summary") or "")
+                self._finish_subagent(item, "done" if status == "completed" else "error", summary or status)
+            else:
+                self._start_subagent(item, description or last_tool)
             return
 
         if sub == "compact_boundary":
+            self._context_tokens = 0
+            self._turn.call_usage.clear()
             if self.is_busy():
                 self._turn.compact_before = True
             else:
@@ -1900,8 +2037,6 @@ class ClaudeExplainRuntime:
             return
 
     def _handle_user_frame(self, frame: dict[str, Any]) -> None:
-        if frame.get("parent_tool_use_id"):
-            return
         msg = frame.get("message") if isinstance(frame.get("message"), dict) else {}
         content = msg.get("content")
         uid = frame.get("uuid")
@@ -1938,7 +2073,10 @@ class ClaudeExplainRuntime:
                     "content": text_out,
                     "text": text_out,
                 })
-                if tu_id:
+                subagent = self._activity_by_id.get(f"sub:{tu_id}") if tu_id else None
+                if subagent is not None:
+                    self._finish_subagent(subagent, "error" if is_err else "done", text_out)
+                elif tu_id:
                     detail = text_out.splitlines()[0][:100] if text_out else ("error" if is_err else "done")
                     self._record_activity(
                         f"tool:{tu_id}",
@@ -1953,14 +2091,12 @@ class ClaudeExplainRuntime:
                 self._emit("explain_runtime_status", {"status": self.status_snapshot()})
 
     def _handle_assistant_frame(self, frame: dict[str, Any]) -> None:
-        if frame.get("parent_tool_use_id"):
-            return
         uid = frame.get("uuid")
         if isinstance(uid, str) and uid:
             self._turn.assistant_uuid = uid
         msg = frame.get("message") if isinstance(frame.get("message"), dict) else {}
-        if isinstance(msg.get("usage"), dict):
-            self._update_context_tokens(msg["usage"])
+        if self._update_context_tokens(msg.get("usage")):
+            self._emit("explain_runtime_status", {"status": self.status_snapshot()})
         content = msg.get("content")
         if isinstance(content, list):
             for cb in content:
@@ -1981,15 +2117,26 @@ class ClaudeExplainRuntime:
                             existing["input"] = tinput
                             existing.pop("_partial_json", None)
                             self._sync_public_block(existing_idx)
-                    if tid and tname:
+                    if tid and tname.casefold() in _SUBAGENT_TOOLS:
+                        self._record_subagent_tool_use(tid, tinput)
+                    elif tid and tname:
                         self._record_activity(f"tool:{tid}", "tool", tname, status="running")
                         self._emit("explain_runtime_status", {"status": self.status_snapshot()})
 
     def _handle_stream_event(self, frame: dict[str, Any]) -> None:
-        if frame.get("parent_tool_use_id"):
-            return
         ev = frame.get("event") if isinstance(frame.get("event"), dict) else {}
         etype = ev.get("type")
+        if etype in ("message_start", "message_delta"):
+            if etype == "message_start":
+                message = ev.get("message")
+                self._turn.call_usage = _context_input_usage(message.get("usage") if isinstance(message, dict) else None)
+                self._turn.streaming_index.clear()
+            else:
+                self._turn.call_usage.update(_context_input_usage(ev.get("usage")))
+            if self._update_context_tokens(self._turn.call_usage):
+                self._emit("explain_runtime_status", {"status": self.status_snapshot()})
+            return
+
         if etype == "content_block_start":
             idx = int(ev.get("index", 0))
             cb = ev.get("content_block") if isinstance(ev.get("content_block"), dict) else {}
@@ -2009,6 +2156,8 @@ class ClaudeExplainRuntime:
             else:
                 return
             self._turn.streaming_index[idx] = self._append_turn_block(block)
+            if btype == "tool_use" and block["name"].casefold() in _SUBAGENT_TOOLS:
+                self._record_subagent_tool_use(block["id"], cb.get("input") if isinstance(cb.get("input"), dict) else {})
             self._emit("explain_live_delta", {"turn_id": self._turn.turn_id, "blocks": self._public_blocks()})
             return
 
@@ -2044,4 +2193,6 @@ class ClaudeExplainRuntime:
                         pass
                     blk.pop("_partial_json", None)
                     self._sync_public_block(bi)
+                    if str(blk.get("name") or "").casefold() in _SUBAGENT_TOOLS and isinstance(blk.get("input"), dict):
+                        self._record_subagent_tool_use(blk["id"], blk["input"])
                 self._emit("explain_live_delta", {"turn_id": self._turn.turn_id, "blocks": self._public_blocks()})

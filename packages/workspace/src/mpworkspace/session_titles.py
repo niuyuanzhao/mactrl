@@ -19,8 +19,28 @@ _MAX_STEP = 4 * 1024 * 1024
 _SCAN_CAP = 16 * 1024 * 1024
 _CACHE_SIZE = 512
 _PLACEHOLDER_JOB_NAME = "Interrupted coding session"
-_cache: OrderedDict[str, tuple[tuple[int, int], tuple[str | None, bool]]] = OrderedDict()
+type _Stamp = tuple[int, int]
+type _CwdKey = tuple[str, int, int, int | None, bool]
+_cache: OrderedDict[str, tuple[_Stamp, tuple[str | None, bool]]] = OrderedDict()
+_cwd_cache: OrderedDict[_CwdKey, tuple[_Stamp, str | None]] = OrderedDict()
 _cache_lock = threading.Lock()
+
+
+def _cache_hit[K, V](cache: OrderedDict[K, tuple[_Stamp, V]], key: K, stamp: _Stamp) -> tuple[_Stamp, V] | None:
+    with _cache_lock:
+        hit = cache.get(key)
+        if hit is not None and hit[0] == stamp:
+            cache.move_to_end(key)
+            return hit
+    return None
+
+
+def _cache_store[K, V](cache: OrderedDict[K, tuple[_Stamp, V]], key: K, stamp: _Stamp, value: V) -> None:
+    with _cache_lock:
+        cache[key] = (stamp, value)
+        cache.move_to_end(key)
+        while len(cache) > _CACHE_SIZE:
+            cache.popitem(last=False)
 
 
 def head_cwd(
@@ -31,8 +51,17 @@ def head_cwd(
     max_line_bytes: int | None = None,
     require_abs: bool = True,
 ) -> str | None:
-    """Return the first recorded cwd in a transcript within line, total-byte, and optional per-line budgets."""
+    """Return the first recorded cwd within scan budgets, cached by transcript metadata."""
+    try:
+        info = path.stat()
+    except OSError:
+        return None
+    key = (str(path), max_lines, max_bytes, max_line_bytes, require_abs)
+    stamp = (info.st_mtime_ns, info.st_size)
+    if (hit := _cache_hit(_cwd_cache, key, stamp)) is not None:
+        return hit[1]
     consumed = 0
+    result = None
     try:
         with path.open("rb") as handle:
             for _ in range(max_lines):
@@ -59,10 +88,12 @@ def head_cwd(
                     continue
                 cwd = record.get("cwd") if isinstance(record, dict) else None
                 if isinstance(cwd, str) and cwd and (not require_abs or os.path.isabs(cwd)):
-                    return cwd
+                    result = cwd
+                    break
     except OSError:
         return None
-    return None
+    _cache_store(_cwd_cache, key, stamp, result)
+    return result
 
 
 def tail_title_pair(path: Path) -> tuple[str | None, bool]:
@@ -72,11 +103,8 @@ def tail_title_pair(path: Path) -> tuple[str | None, bool]:
     except OSError:
         return None, False
     key, stamp = str(path), (info.st_mtime_ns, info.st_size)
-    with _cache_lock:
-        hit = _cache.get(key)
-        if hit is not None and hit[0] == stamp:
-            _cache.move_to_end(key)
-            return hit[1]
+    if (hit := _cache_hit(_cache, key, stamp)) is not None:
+        return hit[1]
     size = info.st_size
     end, step, carry = size, _FIRST_STEP, b""
     last_custom: str | None = None
@@ -117,11 +145,7 @@ def tail_title_pair(path: Path) -> tuple[str | None, bool]:
         return None, False
     if not result[0]:
         result = (last_custom, True) if last_custom else ((last_ai, False) if last_ai else (None, False))
-    with _cache_lock:
-        _cache[key] = (stamp, result)
-        _cache.move_to_end(key)
-        while len(_cache) > _CACHE_SIZE:
-            _cache.popitem(last=False)
+    _cache_store(_cache, key, stamp, result)
     return result
 
 

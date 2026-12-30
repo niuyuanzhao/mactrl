@@ -394,7 +394,7 @@ async def run_server(
                         bound_port=bound_port,
                         force=False,
                     ),
-                    interval_s=5.0,
+                    interval_s=30.0,
                     initial_delay_s=5.0,
                     timeout_s=15.0,
                 ))

@@ -112,6 +112,10 @@ def test_compute_mcp_server_tools_end_to_end(tmp_path: Path) -> None:
                 "library_register",
                 "library_verify",
                 "receipt_get",
+                "compute_job_wait",
+                "compute_job_status",
+                "compute_jobs",
+                "compute_job_cancel",
             ])
 
             status_res = (await server.call_tool("compute_status", {})).structured_content

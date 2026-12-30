@@ -84,6 +84,7 @@ _LAUNCH_AGENTS: tuple[dict[str, Any], ...] = (
         "label": WORKSPACE_DEFAULT_LABEL,
         "service_suffix": WORKSPACE_SERVICE_SUFFIX,
         "domain": "gui",
+        "process_type": "Interactive",
         "program_arguments": ["python3", "-m", "mpworkspace"],
         "keep_alive": True,
         "run_at_load": True,

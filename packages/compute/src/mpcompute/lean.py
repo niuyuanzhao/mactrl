@@ -27,7 +27,9 @@ import threading
 import time
 from typing import Any
 
-from mpcore.process import ProcessResult, ResidentChild, ResidentProcess, run_argv
+from mpcore.process import ProcessResult, ResidentChild, ResidentProcess, _leader_is_running, run_argv
+
+from .jobs import ProcessActivity, current_job
 
 STANDARD_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
 _ALLOWED_AXIOMS = STANDARD_AXIOMS
@@ -35,7 +37,6 @@ _CHECKER_OUTPUT_LIMIT = 256 * 1024
 _SNIPPET_OUTPUT_LIMIT = 4 * 1024 * 1024
 _DIAGNOSTICS_LIMIT = 16000
 _STATUS_TTL_S = 120.0
-_MAX_BUDGET_S = 180.0
 _LSP_IDLE_TIMEOUT_S = 300.0
 _LSP_MAX_FRAME_BYTES = 8 * 1024 * 1024
 MAX_LSP_HEADER_BYTES = 16 * 1024
@@ -459,6 +460,7 @@ class LeanLspClient:
         with selectors.DefaultSelector() as sel:
             sel.register(fd, selectors.EVENT_WRITE)
             while offset < len(view):
+                child.check_canceled()
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError("Lean LSP server timed out.")
@@ -485,6 +487,7 @@ class LeanLspClient:
         with selectors.DefaultSelector() as sel:
             sel.register(fd, selectors.EVENT_READ)
             while True:
+                child.check_canceled()
                 sep = buf.find(b"\r\n\r\n")
                 if sep >= 0:
                     if sep > MAX_LSP_HEADER_BYTES:
@@ -503,7 +506,7 @@ class LeanLspClient:
                 if remaining <= 0:
                     raise TimeoutError("Lean LSP server timed out.")
                 if not sel.select(timeout=min(0.1, remaining)):
-                    if proc.poll() is not None:
+                    if not _leader_is_running(proc):
                         return None
                     continue
                 try:
@@ -563,14 +566,15 @@ class LeanLspClient:
         code: str,
         line: int,
         character: int,
-        timeout_s: float = 30.0,
+        timeout_s: float | None = None,
     ) -> dict[str, Any]:
         """Inspect tactic goals, term goal, and diagnostics at a 0-based ``(line, character)`` position."""
         if type(line) is not int or line < 0 or type(character) is not int or character < 0:
             return {"ok": False, "status": "failed", "error": "line and character must be non-negative integers."}
         started = time.monotonic()
-        budget = max(0.05, min(float(timeout_s), _MAX_BUDGET_S))
-        deadline = started + budget
+        job = current_job.get()
+        budget = job.budget(timeout_s) if job is not None else timeout_s
+        deadline = started + (float("inf") if budget is None else budget)
         cwd.mkdir(parents=True, exist_ok=True)
         os.chmod(cwd, stat.S_IRWXU)
         uri = (cwd.resolve() / f"_goal_{secrets.token_hex(8)}.lean").as_uri()
@@ -580,6 +584,9 @@ class LeanLspClient:
         def exchange(child: ResidentChild, exchange_deadline: float) -> tuple[int, int, dict[int, dict[str, Any]]]:
             nonlocal diagnostics
             self._ensure_initialized(child, cwd, exchange_deadline)
+            self._resident.update_metadata(initialized=True, progress={"stage": "elaborating"})
+            if job is not None:
+                job.on_phase("lsp_elaborating")
             self._send_frame(child, {
                 "jsonrpc": "2.0", "method": "textDocument/didOpen",
                 "params": {"textDocument": {"uri": uri, "languageId": "lean4", "version": 1, "text": code}},
@@ -593,9 +600,16 @@ class LeanLspClient:
                 elif msg.get("method") == "$/lean/fileProgress":
                     params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
                     td = params.get("textDocument") if isinstance(params.get("textDocument"), dict) else {}
-                    if td.get("uri") == uri and not params.get("processing"):
-                        break
+                    if td.get("uri") == uri:
+                        processing = params.get("processing") or []
+                        self._resident.update_metadata(progress={"stage": "elaborating", "processing": len(processing)})
+                        if job is not None:
+                            job.on_state()
+                        if not processing:
+                            break
 
+            if job is not None:
+                job.on_phase("lsp_query")
             goal_id = int(child.state.get("next_id", 1))
             term_id = goal_id + 1
             child.state["next_id"] = goal_id + 2
@@ -618,13 +632,29 @@ class LeanLspClient:
                 pass
             return goal_id, term_id, responses
 
+        child_ref = []
+
+        def tracked(child: ResidentChild, cutoff: float):
+            child_ref.append(child)
+            return exchange(child, cutoff)
+
         try:
-            goal_id, term_id, responses = self._resident.use(key, [binary, "--server"], env, deadline, exchange)
+            goal_id, term_id, responses = self._resident.use(
+                key, [binary, "--server"], env, deadline, tracked,
+                **(dict(cancel_event=job.cancel_event, on_output=job.on_output, job_id=job.job_id,
+                        phase="lsp_goal", on_state=job.on_state) if job is not None else {}),
+            )
         except TimeoutError:
-            return goal_failure("timeout", f"Lean LSP exceeded the {budget:.0f}s limit.",
+            return goal_failure("timeout", f"Lean LSP exceeded the {budget:g}s limit." if budget is not None else "Lean LSP timed out.",
                                 diagnostics, (line, character), int((time.monotonic() - started) * 1000))
         except (OSError, ValueError) as exc:
-            return goal_failure("failed", str(exc), diagnostics, (line, character), int((time.monotonic() - started) * 1000))
+            error = str(exc)
+            if child_ref:
+                child = child_ref[0]
+                if child.process.returncode is not None:
+                    error += f" (exit code {child.process.returncode})"
+                error = f"{error}\n{child.stderr_tail.decode(errors='replace')}".strip()
+            return goal_failure("failed", error, diagnostics, (line, character), int((time.monotonic() - started) * 1000))
 
         goal_res = responses.get(goal_id, {}).get("result")
         term_res = responses.get(term_id, {}).get("result")
@@ -673,6 +703,7 @@ class LeanSnippetVerifier:
         self._lock = threading.Lock()
         self._cache = _StatusCache()
         self._warming = False
+        self._activity = ProcessActivity()
 
     def close(self) -> None:
         """Release any active Lean LSP server process."""
@@ -722,7 +753,22 @@ class LeanSnippetVerifier:
             self._cache.fingerprint = self._fingerprint(binary)
         return {**value, "lean_paths": list(value["lean_paths"])}
 
+    def runtime_status(self) -> dict[str, Any]:
+        """Expose the current Lean compiler or resident LSP runtime without discovery."""
+        compile_state = self._activity.status()
+        return compile_state if compile_state["running"] else self._lsp_runtime()
+
+    def _lsp_runtime(self) -> dict[str, Any]:
+        state = self._lsp.status()
+        state["stderr_tail"] = state["stderr_tail"].decode(errors="replace")
+        return state
+
     def status(self, *, force: bool = False, non_blocking: bool = False, probe: bool | None = None) -> dict[str, Any]:
+        """Report toolchain availability and live Lean compiler and LSP state."""
+        return {**self._toolchain_status(force=force, non_blocking=non_blocking, probe=probe),
+                "lsp": self._lsp_runtime(), "runtime": self.runtime_status()}
+
+    def _toolchain_status(self, *, force: bool, non_blocking: bool, probe: bool | None) -> dict[str, Any]:
         """Return toolchain availability, version, Mathlib presence and library paths.
 
         When ``probe=False`` (passive metadata mode), returns fresh cached status or filesystem-only
@@ -782,11 +828,12 @@ class LeanSnippetVerifier:
             env.pop("LEAN_PATH", None)
         return env
 
-    def _run(self, binary: str, source: str, env: dict[str, str], timeout_s: float) -> ProcessResult:
+    def _run(self, binary: str, source: str, env: dict[str, str], timeout_s: float | None) -> ProcessResult:
         self._sandbox.mkdir(parents=True, exist_ok=True)
         os.chmod(self._sandbox, stat.S_IRWXU)
-        return self._runner(
-            [binary, "--stdin"],
+        return self._activity.run(
+            self._runner, [binary, "--stdin"],
+            independent=True,
             timeout=timeout_s,
             max_output_bytes=_SNIPPET_OUTPUT_LIMIT,
             cwd=self._sandbox,
@@ -794,7 +841,7 @@ class LeanSnippetVerifier:
             input_bytes=source.encode("utf-8"),
         )
 
-    def check_axioms(self, code: str, binary: str, env: dict[str, str], timeout_s: float) -> dict[str, Any]:
+    def check_axioms(self, code: str, binary: str, env: dict[str, str], timeout_s: float | None) -> dict[str, Any]:
         """Run 2: report the axioms of every constant the snippet adds; ``ok`` is False when incomplete."""
         nonce = "AXCHK" + secrets.token_hex(12)
         header, body = split_import_header(code)
@@ -829,7 +876,7 @@ class LeanSnippetVerifier:
         examples = sum(1 for n in decls if n == _EXAMPLE_DEF_NAME or n.startswith(_EXAMPLE_DEF_NAME + "._@"))
         return {"ok": True, "reason": "", "decls": decls, "examples": examples}
 
-    def verify(self, code: str, *, timeout_s: float = 150.0) -> dict[str, Any]:
+    def verify(self, code: str, *, timeout_s: float | None = None) -> dict[str, Any]:
         """Compile a snippet and classify it as verified, partial_sorry, custom_axioms, unchecked or failed."""
         if not isinstance(code, str) or not code.strip():
             return _result("failed", error="Empty Lean snippet.")
@@ -848,19 +895,24 @@ class LeanSnippetVerifier:
                 sorry=sorry_hits, axioms=axiom_hints, needs_mathlib=True,
             )
         env = self._lean_env(binary, status)
-        budget = max(2.0, min(float(timeout_s), _MAX_BUDGET_S))
+        budget = timeout_s
+        job = current_job.get()
         started = time.monotonic()
 
         def elapsed() -> int:
             return int((time.monotonic() - started) * 1000)
 
+        if job is not None:
+            job.on_phase("pass1_compile")
         try:
             proc = self._run(binary, code, env, budget)
         except OSError as exc:
             return _result("unavailable", error=f"Failed to start Lean: {exc}", sorry=sorry_hits,
                            axioms=axiom_hints, elapsed_ms=elapsed())
+        if proc.canceled:
+            return _result("canceled", error="Lean execution canceled.", elapsed_ms=elapsed())
         if proc.timed_out:
-            return _result("timeout", error=f"Lean exceeded the {budget:.0f}s limit.", sorry=sorry_hits,
+            return _result("timeout", error=f"Lean exceeded the {budget:g}s limit." if budget is not None else "Lean timed out.", sorry=sorry_hits,
                            axioms=axiom_hints, elapsed_ms=elapsed())
         diagnostics = "\n".join(
             x for x in (proc.stdout.decode("utf-8", "replace").strip(), proc.stderr.decode("utf-8", "replace").strip())
@@ -879,7 +931,9 @@ class LeanSnippetVerifier:
                 "custom_axioms": axiom_hints, "axiom_check": "skipped", "elapsed_ms": elapsed(),
             })
             return out
-        check = self.check_axioms(code, binary, env, max(10.0, budget - (time.monotonic() - started)))
+        if job is not None:
+            job.on_phase("pass2_axiom_audit")
+        check = self.check_axioms(code, binary, env, budget)
         all_axioms = sorted({a for axs in check["decls"].values() for a in axs})
         nonstandard = [a for a in all_axioms if a not in STANDARD_AXIOMS]
         user_decls = [n for n in check["decls"] if not n.startswith("_aux_")]
@@ -923,7 +977,7 @@ class LeanSnippetVerifier:
         line: int,
         character: int,
         *,
-        timeout_s: float = 30.0,
+        timeout_s: float | None = None,
     ) -> dict[str, Any]:
         """Query the interactive Lean 4 LSP goal state and diagnostics at 0-based ``(line, character)``."""
         if not isinstance(code, str) or not code.strip():

@@ -4,6 +4,7 @@ streamed uploads, Range/ETag, serve map, background loops, PWA static and bundle
 from __future__ import annotations
 
 import asyncio
+import errno
 from collections.abc import Sequence
 from contextlib import contextmanager
 import hashlib
@@ -16,8 +17,10 @@ import signal
 import stat
 import subprocess
 import sys
+import threading
 import time
 import tracemalloc
+from types import SimpleNamespace
 from urllib.parse import urlencode
 
 import pytest
@@ -287,6 +290,11 @@ def test_real_process_attaches_claude_select_and_shell_and_delivers_signed_panel
                 windows = await _fetch(base + "/api/tmux/windows")
                 assert json.loads(windows.body)["ok"] is True
                 assert json.loads(windows.body)["ws"][0]["i"] == 0
+                assert _tmux(socket, "set-option", "-w", "-t", "code:", "@sid", _UUID).returncode == 0
+                for _ in range(2):  # A cold lookup and a cached client PID both use the pane's window option.
+                    math = await _fetch(base + "/api/term/math", method="POST", body=b"{}",
+                                        headers={**_FETCH, "Content-Type": "application/json"})
+                    assert math.code == 200 and json.loads(math.body)["sid"] == _UUID
                 deadline = time.monotonic() + _TIMEOUT
                 bell = ""
                 while time.monotonic() < deadline:
@@ -471,6 +479,20 @@ class _Serve:
         self.server.stop()
         await asyncio.wait_for(self.server.close_all_connections(), _TIMEOUT)
         close_workspace_app(self.app)
+
+
+def test_handler_work_timeout_preserves_caller_deadline() -> None:
+    class Pool:
+        async def submit(self, operation, *args, timeout):
+            assert timeout == 180.0
+            return operation(*args)
+
+    handler = SimpleNamespace(settings={"workspace_pool": Pool()})
+    assert asyncio.run(BaseHandler._run(handler, str, 7, timeout=180)) == "7"
+    for invalid in (True, 0, -1, float("inf"), float("nan")):
+        with pytest.raises(web.HTTPError) as rejected:
+            asyncio.run(BaseHandler._run(handler, str, 7, timeout=invalid))
+        assert rejected.value.status_code == 400
 
 
 class _BufferingUpload(BaseHandler):
@@ -1103,7 +1125,11 @@ def test_replay_restores_evicted_modes_in_last_change_order(tmp_path: Path) -> N
         session.close()
 
 
-def test_pwa_static_version_and_exit_reports(tmp_path: Path) -> None:
+def test_pwa_static_version_and_exit_reports(tmp_path: Path, monkeypatch) -> None:
+    from mpworkspace import site_routes
+
+    now = 10.0
+    monkeypatch.setattr(site_routes, "time", SimpleNamespace(monotonic=lambda: now, strftime=time.strftime))
     static = tmp_path / "static"
     (static / "entries").mkdir(parents=True)
     (static / "index.html").write_text('<html><head><script src="/static/entries/main-entry.js"></script></head></html>')
@@ -1115,6 +1141,7 @@ def test_pwa_static_version_and_exit_reports(tmp_path: Path) -> None:
     cookie = "workspace_user=" + SessionAuth(config).issue_cookie_value()
 
     async def run() -> None:
+        nonlocal now
         async with _Serve(create_workspace_app(config)) as base:
             icon = await _fetch(base + "/static/icon-192.png")
             assert icon.code == 200 and icon.headers["Content-Type"] == "image/png"
@@ -1127,9 +1154,10 @@ def test_pwa_static_version_and_exit_reports(tmp_path: Path) -> None:
             assert b"window.__ASSET_V=" in landing.body and b"/static/entries/main-entry.js?v=" in landing.body
             first = json.loads((await _fetch(base + "/api/version", headers={"Cookie": cookie})).body)["v"]
             assert landing.body.decode().count(first) == 1
-            time.sleep(0.01)
             (static / "entries" / "main-entry.js").write_text("export const changed = 1;")
-            await asyncio.sleep(0.6)
+            now = 14.99
+            assert json.loads((await _fetch(base + "/api/version", headers={"Cookie": cookie})).body)["v"] == first
+            now = 15.0
             second = json.loads((await _fetch(base + "/api/version", headers={"Cookie": cookie})).body)["v"]
             assert second != first
             post = {"Cookie": cookie, "Content-Type": "application/json", **_FETCH}
@@ -1496,6 +1524,117 @@ def test_sync_output_scanner_and_ws_frame_coalescing(tmp_path: Path) -> None:
         handler._cancel_flush()
 
     asyncio.run(run())
+
+
+def test_ws_paste_does_not_delay_input_and_cancels_pending_tasks(tmp_path: Path, monkeypatch) -> None:
+    from mpworkspace.terminal_ws import TerminalSocketHandler
+
+    async def run() -> None:
+        config = _make_config(tmp_path)
+        # Real socket framing and lease; a controlled paste worker, no tmux server.
+        terminal = PtyTerminalService(config, main_argv=(
+            "/bin/sh", "-c", "stty -echo; read value; printf 'GOT:%s' \"$value\"; exec sleep 5",
+        ))
+        entered: asyncio.Queue[str] = asyncio.Queue()
+        release = asyncio.Event()
+        paste = object()
+
+        class Pool:
+            async def submit(self, operation, _, text, **kwargs):
+                assert operation is paste
+                entered.put_nowait(text)
+                await release.wait()
+                release.clear()
+                return True
+
+        app = create_workspace_app(config, terminal_service=terminal)
+        real_pool = app.settings["workspace_pool"]
+        ops = app.settings["workspace_tmux_ops"]
+        monkeypatch.setattr(ops, "tmux_paste", paste)
+        async with _Serve(app) as base:
+            ws = await websocket_connect(HTTPRequest(base.replace("http", "ws") + "/ws",
+                                                      headers={"Origin": "http://127.0.0.1:1"}))
+            app.settings["workspace_pool"] = Pool()
+            try:
+                await _read_frames(ws, lambda frames: ["setup", {}] in frames)
+                handler: TerminalSocketHandler = next(iter(app.settings["workspace_sockets"].values()))
+                for text in ("one", "two", "three"):
+                    await ws.write_message(json.dumps(["paste", text]))
+                await ws.write_message(json.dumps(["stdin", "keystroke\n"]))
+                assert await asyncio.wait_for(entered.get(), 2) == "one"
+                await _read_frames(ws, lambda frames: any("GOT:keystroke" in f[1] for f in frames if f[0] == "stdout"),
+                                   timeout=2)
+                assert entered.empty()
+                release.set()
+                assert await asyncio.wait_for(entered.get(), 2) == "two"
+                release.set()
+                assert await asyncio.wait_for(entered.get(), 2) == "three"
+                pending = tuple(handler._paste_tasks)
+                await _close_ws(ws)
+                assert any(isinstance(result, asyncio.CancelledError) for result in await asyncio.gather(
+                    *pending, return_exceptions=True,
+                ))
+                assert not handler._paste_tasks
+            finally:
+                ws.close()
+                app.settings["workspace_pool"] = real_pool
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("drain", [True, False])
+def test_pty_input_defers_partial_and_blocked_writes_in_fifo_order(tmp_path: Path, monkeypatch, drain: bool) -> None:
+    from mpworkspace import pty_bridge
+
+    session = PersistentPtySession(["/bin/sh", "-c", "sleep 10"], cwd=tmp_path)
+    try:
+        fd = session._proc.fd
+        assert not os.get_blocking(fd)
+        accepted = bytearray()
+        allow_write = threading.Event()
+        wrote_all = threading.Event()
+        write_blocked = threading.Event()
+        writer_waiting = threading.Event()
+        real_select = pty_bridge.select.select
+
+        def write(target, data):
+            assert target == fd
+            if not accepted:
+                accepted.extend(data[:1])
+                return 1
+            if not allow_write.is_set():
+                write_blocked.set()
+                raise BlockingIOError(errno.EAGAIN, "PTY full")
+            accepted.extend(data)
+            if accepted == b"abcDEF":
+                wrote_all.set()
+            return len(data)
+
+        def select_read_or_write(readers, writers, errors, timeout):
+            if writers == [fd]:
+                writer_waiting.set()
+                return ([], writers, []) if not write_blocked.is_set() or allow_write.wait(timeout) else ([], [], [])
+            return real_select(readers, writers, errors, timeout)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(pty_bridge, "os", SimpleNamespace(**(vars(os) | {"write": write})))
+            patch.setattr(pty_bridge, "select", SimpleNamespace(select=select_read_or_write))
+            assert session.write_input(b"abc") == 3
+            assert writer_waiting.wait(2) and write_blocked.wait(2)
+            assert session.write_input("DEF") == 3
+            assert accepted == b"a", "second write must not bypass the queued suffix"
+            writer = session._writer
+            if drain:
+                allow_write.set()
+                assert wrote_all.wait(2)
+                assert accepted == b"abcDEF"
+            session.close()
+        assert writer is not None and not writer.is_alive()
+        with pytest.raises(OSError) as died:
+            os.fstat(fd)
+        assert died.value.errno == errno.EBADF
+    finally:
+        session.close()
 
 
 def test_pty_session_drains_large_burst_cleanly(tmp_path: Path) -> None:

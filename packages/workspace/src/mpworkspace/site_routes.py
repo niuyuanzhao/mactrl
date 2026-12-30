@@ -75,7 +75,7 @@ SERVICE_WORKER_ASSETS = frozenset({"sw.js", "entries/worker-entry.js"})
 _LONG_CACHE_SUFFIXES = (".woff2", ".woff", ".ttf", ".png", ".ico")
 _STAMP_RE = re.compile(r'((?:src|href)=")(/static/([^"?#]+))(")')
 _BODY_TAG_RE = re.compile(r"<body(\s[^>]*)?>", re.IGNORECASE)
-_VERSION_TTL_SECONDS = 0.5
+_VERSION_TTL_SECONDS = 5.0
 _STATIC_CACHE_MAX_FILE_BYTES = 4 * 1024 * 1024
 _STATIC_CACHE_MAX_ENTRIES = 256
 _STATIC_CACHE_MAX_TOTAL_BYTES = 32 * 1024 * 1024

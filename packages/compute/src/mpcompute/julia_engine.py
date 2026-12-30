@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import codecs
 from collections.abc import Mapping
 from importlib import resources
 import os
 from pathlib import Path
 import shutil
+import tempfile
 from typing import Any
 
 from mpcore.paths import brew_prefix
 
+from .jobs import current_job
 from .models import EngineRun
 from .python_engine import _JsonLineWorker
 from .toolchains import JuliaPaths, julia_paths, read_julia_environment
@@ -43,7 +46,7 @@ class JuliaComputeWorker(_JsonLineWorker):
         """Report managed Julia availability and package versions without starting Julia."""
         resolved = read_julia_environment(self._paths)
         launcher = self._find_launcher()
-        running = self.is_running()
+        runtime = self.runtime_status()
         if resolved is None:
             return {
                 "available": launcher is not None,
@@ -53,7 +56,7 @@ class JuliaComputeWorker(_JsonLineWorker):
                 "project_dir": "",
                 "depot_dir": str(self._paths.depot),
                 "packages": {},
-                "running": running,
+                **runtime,
             }
         return {
             "available": True,
@@ -63,7 +66,7 @@ class JuliaComputeWorker(_JsonLineWorker):
             "project_dir": str(resolved.project),
             "depot_dir": str(resolved.depot),
             "packages": dict(resolved.packages),
-            "running": running,
+            **runtime,
         }
 
     def _find_launcher(self) -> str | None:
@@ -82,7 +85,7 @@ class JuliaComputeWorker(_JsonLineWorker):
         code: str,
         *,
         inputs: Mapping[str, Any] | None = None,
-        timeout_s: float = 60.0,
+        timeout_s: float | None = None,
     ) -> EngineRun:
         """Evaluate trusted Julia/JuMP code inside a fresh temporary module."""
         resolved = read_julia_environment(self._paths)
@@ -101,13 +104,20 @@ class JuliaComputeWorker(_JsonLineWorker):
         ]
         child_env = resolved.process_env(self._env)
         key = (resolved.binary, resolved.version, str(resolved.project), resolved.manifest_sha256, worker)
-        return self._request(
-            argv,
-            {"code": code, "inputs": dict(inputs or {})},
-            timeout_s=timeout_s,
-            env=child_env,
-            key=key,
-        )
+        request = {"code": code, "inputs": dict(inputs or {})}
+        if (job := current_job.get()) is None:
+            return self._request(argv, request, timeout_s=timeout_s, env=child_env, key=key)
+        with tempfile.TemporaryDirectory(prefix="mactrl-julia-") as tmp:
+            log = Path(tmp) / "solver.log"
+            log.touch(mode=0o600)
+            decoder = codecs.getincrementaldecoder("utf-8")("replace")
+            with log.open("rb", buffering=0) as stream:
+                def tail() -> None:
+                    if text := decoder.decode(stream.read(65536)):
+                        job.on_output(text)
+
+                return self._request(argv, {**request, "log_path": str(log)}, timeout_s=timeout_s,
+                                     env=child_env, key=key, on_poll=tail)
 
 
 __all__ = ["JuliaComputeWorker"]

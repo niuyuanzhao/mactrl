@@ -23,6 +23,7 @@ vars:
 services:
   - label: org.macos-platform.tmux
     domain: gui
+    process_type: Interactive
     anchored: true
     module: host-cutover
     program_arguments:

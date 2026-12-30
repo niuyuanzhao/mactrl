@@ -513,7 +513,7 @@ def test_bridge_session_retry_and_probe_conditions(tmp_path):
                                                   "gateway:chain:mid:out"}
             top = by_id["gateway:chain:top:out"]
             assert "premium 第 1 位" in top.detail and "premium → other" in top.detail
-            assert top.recovery_title == "top 已移回路由链" and "premium 第 1 位" in top.recovery_detail
+            assert top.recovery_title == "top 已在路由链中恢复可用" and "premium 第 1 位" in top.recovery_detail
             assert "premium 第 2 位" in by_id["gateway:chain:mid:out"].detail
             assert by_id["gateway:channel:channel-one:locked"].action.tab == "models"
             upstream.routes["channel_breakers"].clear()
@@ -770,7 +770,7 @@ def test_memory_health_file_raises_clears_and_never_guesses(tmp_path):
         health.write_text(json.dumps({"copy_failures": failures, "copy_blocked": blocked}))
         poll = _memory_poll(health)
         assert tuple(condition.id for condition in poll.conditions) == raised and poll.observed == scopes
-    assert "连续 4 次" in poll.conditions[0].detail and {condition.action.tab for condition in poll.conditions} == {"memory"}
+    assert "已连续失败 4 次" in poll.conditions[0].detail and {condition.action.tab for condition in poll.conditions} == {"memory"}
     for text in ('{"copy_failures": true, "copy_blocked": false}', '{"copy_failures": 1}', "[]", "{"):
         health.write_text(text)
         assert _memory_poll(health) == AlertPoll(unobserved=scopes)

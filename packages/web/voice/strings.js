@@ -1,5 +1,4 @@
-// User-visible copy of the voice copilot overlay. The values are the legacy overlay text verbatim
-// (one frozen catalog; logic never embeds display strings). Templates are pure functions.
+// User-visible copy of the voice copilot overlay in one frozen catalog. Templates are pure functions.
 
 export const VOICE_STRINGS = Object.freeze({
   title: '语音副驾',
@@ -7,7 +6,7 @@ export const VOICE_STRINGS = Object.freeze({
   connIdle: '未连接',
   connOpen: '已连接',
   connConnecting: '连接中…',
-  connAuthExpired: '需重登',
+  connAuthExpired: '需重新登录',
   connLost: '已断开',
   wakeBadge: '防息屏',
   wakeOn: '常亮中',
@@ -51,7 +50,7 @@ export const VOICE_STRINGS = Object.freeze({
   draftCancel: '取消',
   draftTargetDefault: '当前会话',
   actionDefault: '执行操作',
-  logEmpty: '已就绪。点按下方圆形按钮开麦，或直接在底部输入框发送文字；播报中随时可点「快捷打断」。',
+  logEmpty: '已就绪。点击下方圆形按钮启用麦克风，或在底部输入框发送文字。播报期间可使用「快捷打断」。',
   roleUser: '我',
   roleAssistant: '语音副驾',
   roleUserText: '我（文字）',
@@ -62,8 +61,8 @@ export const VOICE_STRINGS = Object.freeze({
   tier2Warning: '高危操作警告（Tier 2）',
   tier2Target: '高危目标',
   tier2Body: '检测到 Tier 2 高危审批请求，请回到终端界面核对后手动处理。',
-  tier2NoteDetail: (detail) => `${detail}（Tier 2 高危操作禁止语音批准，请在终端内亲自核对。）`,
-  tier2Note: 'Tier 2 高危操作禁止语音批准，请在终端内亲自核对操作内容。',
+  tier2NoteDetail: (detail) => `${detail}（Tier 2 高危操作禁止语音批准，请在终端中核对。）`,
+  tier2Note: 'Tier 2 高危操作禁止语音批准，请在终端中核对操作内容。',
   serviceErrorTitle: '服务错误',
   serviceErrorDefault: '语音服务发生错误',
   draftCommitted: '已确认复诵',
@@ -78,10 +77,10 @@ export const VOICE_STRINGS = Object.freeze({
   socketFailed: '无法建立语音 WebSocket 连接。',
   authExpired: '登录已过期，请重新登录后再使用语音副驾。',
   textNotConnected: '语音连接未建立，无法发送',
-  commitNotSent: '语音连接已断开，确认未发送；请重连后再点「同意执行」。',
-  cancelNotSent: '语音连接已断开，取消未发送；请重连后再试。',
+  commitNotSent: '语音连接已断开，未发送确认。请重连后再次点击「同意执行」。',
+  cancelNotSent: '语音连接已断开，未发送取消请求。请重连后重试。',
   realtimeActive: 'Realtime',
-  fallbackActive: '免费备胎',
+  fallbackActive: '免费降级',
   modes: Object.freeze({ standby: '免手待命', handsfree: '持续对话', ptt: '按住说话' }),
   backends: Object.freeze({ auto: '自动', realtime: '实时', fallback: '免费降级' }),
   statuses: Object.freeze({
@@ -106,7 +105,7 @@ export const VOICE_STRINGS = Object.freeze({
   sessionStates: Object.freeze({
     danger: '高危待审',
     question: '提问中',
-    approval: '等审批',
+    approval: '待审批',
     blockedOn: (tool) => `阻塞 · ${tool}`,
     blocked: '等待操作',
     busy: '运行中',

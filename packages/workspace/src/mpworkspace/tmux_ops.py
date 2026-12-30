@@ -83,6 +83,8 @@ _PANEL_REPLAY_CAP = 4096
 _PANEL_MIN_KEY_BYTES = 32
 _PASTE_MAX_CHARS = 1 << 20
 _PASTE_BUFFER = "workspace-paste"
+_SESSION_FILE_POSITIVE_TTL_S = 60.0
+_SESSION_FILE_NEGATIVE_TTL_S = 10.0
 _SESS_LIMIT = 40
 _SESS_SCAN = 80
 _SESS_FALLBACK = 5
@@ -382,10 +384,8 @@ class TmuxWorkspaceOps:
             hit = self._sid_cache.get(sid)
             if hit is not None:
                 path, expires = hit
-                if path is not None and path.is_file():
+                if now < expires and (path is None or (path.is_file() and not path.is_symlink())):
                     return path
-                if path is None and now < expires:
-                    return None
         try:
             found = [self._sessions_root / name / f"{sid}.jsonl" for name in os.listdir(self._sessions_root)]
         except OSError:
@@ -395,7 +395,8 @@ class TmuxWorkspaceOps:
         with self._sid_lock:
             if len(self._sid_cache) >= 256:
                 self._sid_cache.pop(next(iter(self._sid_cache)))
-            self._sid_cache[sid] = (result, now + (60.0 if result else 10.0))
+            ttl = _SESSION_FILE_POSITIVE_TTL_S if result else _SESSION_FILE_NEGATIVE_TTL_S
+            self._sid_cache[sid] = (result, now + ttl)
         return result
 
     # ── window strip ──────────────────────────────────────────────────────
@@ -951,51 +952,63 @@ class TmuxWorkspaceOps:
     # ── paste and pane context ───────────────────────────────────────────
 
     def _socket_candidates(self) -> list[tuple[str, ...]]:
-        """The configured socket first, then every other socket in the user's tmux directory."""
+        """The configured socket first, then other non-probe sockets in the user's tmux directory."""
         candidates: list[tuple[str, ...]] = [("-L", self._socket)]
         base = self._tmux_tmpdir or Path(os.environ.get("TMUX_TMPDIR") or "/tmp")
         directory = base / f"tmux-{os.getuid()}"
         try:
-            names = sorted(entry.name for entry in os.scandir(directory) if not entry.is_dir(follow_symlinks=False))
+            with os.scandir(directory) as entries:
+                names = sorted(
+                    entry.name for entry in entries
+                    if entry.name != self._socket and not entry.name.startswith(("mp-test-", "mp-ws-probe-"))
+                    and not entry.is_dir(follow_symlinks=False)
+                )
         except OSError:
             return candidates
-        candidates.extend(("-S", str(directory / name)) for name in names if name != self._socket)
+        candidates.extend(("-S", str(directory / name)) for name in names)
         return candidates
 
     def client_target(self, pty_pid: int) -> tuple[tuple[str, ...], str] | None:
         """Find (socket args, pane id) of the tmux client inside this PTY's process tree, by kinship."""
+        match = self._client_pane(pty_pid)
+        return (match[0], match[1]) if match is not None else None
+
+    def _client_pane(self, pty_pid: int, *formats: str) -> tuple[tuple[str, ...], str, list[str]] | None:
         if not self._tmux_enabled:
             return None
+        fmt = "\t".join(("#{client_pid}", "#{pane_id}", *formats))
+
+        def find(socket_args, pids):
+            res = self._run_tmux("list-clients", "-F", fmt, socket_args=socket_args)
+            if res.timed_out or res.returncode != 0:
+                return None
+            for line in _text(res).split("\n"):
+                parts = line.split("\t", len(formats) + 1)
+                if (len(parts) == len(formats) + 2 and parts[0].isdigit() and int(parts[0]) in pids
+                        and re.fullmatch(r"%[0-9]+", parts[1])):
+                    return int(parts[0]), parts[1], parts[2:]
+            return None
+
         pid_key = int(pty_pid)
-        cached = None
         with self._client_pid_lock:
             cached = self._client_pid_cache.get(pid_key)
         if cached is not None:
-            sock_args, cpid = cached
-            res = self._run_tmux("list-clients", "-F", "#{client_pid}\t#{pane_id}", socket_args=sock_args)
-            if not res.timed_out and res.returncode == 0:
-                for line in _text(res).splitlines():
-                    parts = line.split("\t")
-                    if (len(parts) == 2 and parts[0].isdigit() and int(parts[0]) == cpid
-                            and re.fullmatch(r"%[0-9]+", parts[1])):
-                        return sock_args, parts[1]
+            socket_args, cpid = cached
+            if (match := find(socket_args, (cpid,))) is not None:
+                return socket_args, match[1], match[2]
             with self._client_pid_lock:
-                self._client_pid_cache.pop(pid_key, None)
+                if self._client_pid_cache.get(pid_key) == cached:
+                    self._client_pid_cache.pop(pid_key, None)
 
         kin = process_descendants(pty_pid, self._runner)
         for socket_args in self._socket_candidates():
-            res = self._run_tmux("list-clients", "-F", "#{client_pid}\t#{pane_id}", socket_args=socket_args)
-            if res.timed_out or res.returncode != 0:
-                continue
-            for line in _text(res).splitlines():
-                parts = line.split("\t")
-                if (len(parts) == 2 and parts[0].isdigit() and int(parts[0]) in kin
-                        and re.fullmatch(r"%[0-9]+", parts[1])):
-                    with self._client_pid_lock:
-                        if len(self._client_pid_cache) >= 32:
-                            self._client_pid_cache.clear()
-                        self._client_pid_cache[pid_key] = (socket_args, int(parts[0]))
-                    return socket_args, parts[1]
+            if (match := find(socket_args, kin)) is not None:
+                cpid, pane_id, fields = match
+                with self._client_pid_lock:
+                    if len(self._client_pid_cache) >= 32:
+                        self._client_pid_cache.clear()
+                    self._client_pid_cache[pid_key] = (socket_args, cpid)
+                return socket_args, pane_id, fields
         return None
 
     def tmux_paste(self, pty_pid: int, text: str) -> bool:
@@ -1015,15 +1028,8 @@ class TmuxWorkspaceOps:
 
     def pane_fields(self, pty_pid: int | None, *formats: str) -> list[str]:
         """Return tmux format values for the pane shown by the web terminal ("" when unavailable)."""
-        blank = [""] * len(formats)
-        target = self.client_target(pty_pid) if pty_pid is not None else None
-        if target is None:
-            return blank
-        socket_args, pane = target
-        res = self._run_tmux("display-message", "-p", "-t", pane, "\t".join(formats), socket_args=socket_args)
-        if res.timed_out or res.returncode != 0:
-            return blank
-        return (_text(res).rstrip("\n").split("\t") + blank)[:len(formats)]
+        match = self._client_pane(pty_pid, *formats) if pty_pid is not None and formats else None
+        return match[2] if match is not None else [""] * len(formats)
 
     # ── links and math ───────────────────────────────────────────────────
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import suppress
+import codecs
 import ctypes
 from dataclasses import dataclass, field
 import errno
@@ -39,6 +40,7 @@ class ProcessResult(BaseModel):
     stdout: bytes
     stderr: bytes
     timed_out: bool
+    canceled: bool = False
     duration_ms: float
 
 
@@ -152,12 +154,17 @@ def _drain_pipes(
     input_bytes: bytes | None,
     max_output_bytes: int,
     deadline: float,
+    cancel_event: threading.Event | None,
+    on_output: Callable[[str], None] | None,
 ) -> tuple[bytes, bytes, bool]:
     sel = selectors.DefaultSelector()
     stdout_buf = bytearray()
     stderr_buf = bytearray()
     stdin_view = memoryview(input_bytes) if input_bytes else None
     stdin_offset = 0
+    exited_at: float | None = None
+    stranded_pipes = False
+    decoders = {tag: codecs.getincrementaldecoder("utf-8")("replace") for tag in ("stdout", "stderr")}
 
     try:
         if proc.stdin is not None:
@@ -173,15 +180,17 @@ def _drain_pipes(
                 sel.register(stream, selectors.EVENT_READ, tag)
 
         while sel.get_map():
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return bytes(stdout_buf), bytes(stderr_buf), True
-            events = sel.select(timeout=min(remaining, 0.05))
-            if not events:
-                if time.monotonic() >= deadline:
-                    return bytes(stdout_buf), bytes(stderr_buf), True
-                continue
-            for key, _ in events:
+            now = time.monotonic()
+            if not _leader_is_running(proc):
+                if exited_at is None:
+                    exited_at = now
+                elif now - exited_at >= 0.15:
+                    stranded_pipes = True
+                    break
+            remaining = deadline - now
+            if remaining <= 0 or (cancel_event is not None and cancel_event.is_set()):
+                break
+            for key, _ in sel.select(timeout=min(remaining, 0.05)):
                 tag = key.data
                 stream = key.fileobj
                 if tag == "stdin":
@@ -209,11 +218,17 @@ def _drain_pipes(
                         sel.unregister(stream)
                         _close_stream(stream)
                         continue
+                    if on_output is not None and (text := decoders[tag].decode(chunk)):
+                        on_output(text)
                     target = stdout_buf if tag == "stdout" else stderr_buf
                     room = max_output_bytes - len(target)
                     if room > 0:
                         target.extend(chunk[:room])
-        return bytes(stdout_buf), bytes(stderr_buf), False
+        if on_output is not None:
+            for decoder in decoders.values():
+                if text := decoder.decode(b"", final=True):
+                    on_output(text)
+        return bytes(stdout_buf), bytes(stderr_buf), stranded_pipes
     finally:
         for key in list(sel.get_map().values()):
             try:
@@ -226,21 +241,27 @@ def _drain_pipes(
 def run_argv(
     argv: Sequence[str],
     *,
-    timeout: float = 30.0,
+    timeout: float | None = 30.0,
     max_output_bytes: int = 1_048_576,
     cwd: Path | str | None = None,
     env: Mapping[str, str] | None = None,
     input_bytes: bytes | None = None,
     pass_fds: tuple[int, ...] = (),
+    cancel_event: threading.Event | None = None,
+    on_output: Callable[[str], None] | None = None,
+    on_start: Callable[[int], None] | None = None,
 ) -> ProcessResult:
     """Execute argv in its own session, keeping only explicitly passed extra fds."""
     cmd = _validate_argv(argv)
-    timeout_s = _validate_positive_timeout(timeout, "timeout")
+    timeout_s = math.inf if timeout is None else _validate_positive_timeout(timeout, "timeout")
     limit = _validate_non_negative_int(max_output_bytes, "max_output_bytes")
     if input_bytes is not None and not isinstance(input_bytes, (bytes, bytearray)):
         raise TypeError("input_bytes must be bytes or None")
 
     start = time.monotonic()
+    if cancel_event is not None and cancel_event.is_set():
+        return ProcessResult(argv=cmd, returncode=None, stdout=b"", stderr=b"", canceled=True,
+                             timed_out=False, duration_ms=0)
     deadline = start + timeout_s
     proc = subprocess.Popen(
         cmd,
@@ -254,30 +275,31 @@ def run_argv(
         pass_fds=pass_fds,
     )
     pgid = proc.pid
-    timed_out = False
-    stdout = b""
-    stderr = b""
-    returncode: int | None = None
-
     try:
-        stdout, stderr, timed_out = _drain_pipes(
+        if on_start is not None:
+            on_start(pgid)
+        stdout, stderr, stranded_pipes = _drain_pipes(
             proc,
             input_bytes=bytes(input_bytes) if input_bytes is not None else None,
             max_output_bytes=limit,
             deadline=deadline,
+            cancel_event=cancel_event,
+            on_output=on_output,
         )
-        if not timed_out:
+        while True:
+            canceled = cancel_event is not None and cancel_event.is_set()
             remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                timed_out = True
-            else:
-                try:
-                    returncode = proc.wait(timeout=remaining)
-                except subprocess.TimeoutExpired:
-                    timed_out = True
-        if timed_out:
-            _terminate_process_group(proc, pgid, grace_seconds=min(0.5, timeout_s))
-            returncode = None
+            timed_out = remaining <= 0 and not canceled
+            if canceled or timed_out or stranded_pipes:
+                reaped = _terminate_process_group(proc, pgid, grace_seconds=min(0.5, timeout_s))
+                returncode = None if canceled or timed_out else reaped
+                break
+            try:
+                returncode = proc.wait(timeout=min(0.05, remaining) if cancel_event is not None else
+                                       (remaining if math.isfinite(remaining) else None))
+                break
+            except subprocess.TimeoutExpired:
+                continue
     except BaseException:
         _terminate_process_group(proc, pgid, grace_seconds=0.2)
         raise
@@ -293,6 +315,7 @@ def run_argv(
         stdout=stdout,
         stderr=stderr,
         timed_out=timed_out,
+        canceled=canceled,
         duration_ms=duration_ms,
     )
 
@@ -371,32 +394,50 @@ class ManagedProcess:
             return code
 
 
+class ProcessCanceledError(RuntimeError):
+    """The caller explicitly canceled an active process exchange."""
+
+
 @dataclass
 class ResidentChild:
     """The child and per-generation state lent to the codec during a serialized exchange."""
 
     process: subprocess.Popen[bytes]
     state: dict[str, Any] = field(default_factory=dict)
-    _tail: bytearray = field(default_factory=bytearray, repr=False)
-    _tail_lock: Any = field(default_factory=threading.Lock, repr=False)
+    _tail: bytes = field(default=b"", repr=False)
     _stop_stderr: threading.Event = field(default_factory=threading.Event, repr=False)
     _stderr_thread: threading.Thread | None = field(default=None, repr=False)
+    cancel_event: threading.Event | None = field(default=None, repr=False)
+    on_output: Callable[[str], None] | None = field(default=None, repr=False)
+
+    def check_canceled(self) -> None:
+        """Let a codec abort its pipe polling promptly when explicitly canceled."""
+        if self.cancel_event is not None and self.cancel_event.is_set():
+            raise ProcessCanceledError("Resident process exchange canceled")
+
+    def emit_output(self, text: str) -> None:
+        """Stream decoded stdout from a codec without forwarding its protocol frames."""
+        if (callback := self.on_output) is not None and text:
+            callback(text)
 
     @property
     def stderr_tail(self) -> bytes:
         """Return a bounded copy of stderr from this generation."""
-        with self._tail_lock:
-            return bytes(self._tail)
+        return self._tail
 
     def _drain_stderr(self, limit: int) -> None:
         stream = self.process.stderr
         assert stream is not None
         fd = stream.fileno()
         os.set_blocking(fd, False)
+        decoder = codecs.getincrementaldecoder("utf-8")("replace")
         with selectors.DefaultSelector() as selector:
             selector.register(fd, selectors.EVENT_READ)
-            while not self._stop_stderr.is_set():
-                if not selector.select(0.1):
+            while True:
+                stopped = self._stop_stderr.is_set()
+                if not selector.select(0 if stopped else 0.1):
+                    if stopped:
+                        return
                     continue
                 try:
                     chunk = os.read(fd, 8192)
@@ -405,9 +446,8 @@ class ResidentChild:
                 if not chunk:
                     return
                 if limit:
-                    with self._tail_lock:
-                        self._tail.extend(chunk)
-                        del self._tail[:-limit]
+                    self._tail = (self._tail + chunk)[-limit:]
+                self.emit_output(decoder.decode(chunk))
 
 
 class ResidentProcess:
@@ -417,11 +457,17 @@ class ResidentProcess:
         self._idle_seconds = _validate_positive_timeout(idle_seconds, "idle_seconds")
         self._stderr_limit = _validate_non_negative_int(stderr_limit, "stderr_limit")
         self._grace = _validate_positive_timeout(grace, "grace")
-        self._lock = threading.Lock()
+        self._use_lock = threading.Lock()
+        self._meta_lock = threading.Lock()
+        # Compatibility for existing internal users of the ownership lock.
+        self._lock = self._use_lock
         self._child: ResidentChild | None = None
         self._key: Any = None
         self._generation = 0
         self._timer: threading.Timer | None = None
+        self._meta: dict[str, Any] = dict(state="cold", pid=None, started_at=None, busy_since=None,
+                                          active_job_id=None, phase=None, queue_depth=0, initialized=False,
+                                          progress=None)
 
     def use(
         self,
@@ -430,69 +476,148 @@ class ResidentProcess:
         env: Mapping[str, str] | None,
         deadline: float,
         exchange: Callable[[ResidentChild, float], T],
+        *,
+        cancel_event: threading.Event | None = None,
+        on_output: Callable[[str], None] | None = None,
+        job_id: str | None = None,
+        phase: str | None = None,
+        on_state: Callable[[], None] | None = None,
     ) -> T:
-        """Run ``exchange(child, deadline)`` under ownership with one absolute monotonic deadline.
+        """Serialize a codec exchange with an execution deadline, not a caller wait window.
 
-        The codec must honor the same deadline on pipe I/O and must not reap or retain the child.
-        The key identifies the entire launch configuration; child state is fresh on each spawn.
+        Codecs poll ``child.check_canceled()`` alongside their pipe deadline and
+        forward decoded output through ``child.emit_output()``. They must not reap the child.
         """
-        if not math.isfinite(deadline):
-            raise ValueError("deadline must be finite")
-        if not self._lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
-            raise TimeoutError("Timed out waiting for resident process ownership")
+        if math.isnan(deadline):
+            raise ValueError("deadline must not be NaN")
+        self._acquire(deadline, cancel_event)
         try:
-            self._check_deadline(deadline)
+            # An expired/canceled waiter has not touched the existing worker.
+            self._check_interrupt(deadline, cancel_event)
             self._cancel_idle_locked()
             try:
                 if self._child is not None and (self._key != key or not _leader_is_running(self._child.process)):
                     self._retire_locked()
-                self._check_deadline(deadline)
+                self._check_interrupt(deadline, cancel_event)
+                self.update_metadata(state="starting" if self._child is None else "busy",
+                                     busy_since=time.monotonic(), active_job_id=job_id, phase=phase, progress=None)
+                if on_state is not None:
+                    on_state()
                 if self._child is None:
-                    proc = subprocess.Popen(
-                        _validate_argv(argv), env=None if env is None else dict(env), start_new_session=True,
-                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
-                    )
-                    self._child = child = ResidentChild(proc)
-                    self._key = key
-                    child._stderr_thread = threading.Thread(target=child._drain_stderr, args=(self._stderr_limit,), daemon=True)
-                    child._stderr_thread.start()
-                self._check_deadline(deadline)
-                result = exchange(self._child, deadline)
-                self._check_deadline(deadline)
+                    self._spawn(key, argv, env, cancel_event, on_output)
+                child = self._child
+                assert child is not None
+                child.cancel_event, child.on_output = cancel_event, on_output
+                self.update_metadata(state="busy")
+                if on_state is not None:
+                    on_state()
+                self._check_interrupt(deadline, cancel_event)
+                result = self._exchange(child, deadline, exchange)
+                self._check_interrupt(deadline, cancel_event)
             except BaseException:
                 self._retire_locked()
                 raise
+            finally:
+                if self._child is not None:
+                    self._child.cancel_event = self._child.on_output = None
+                self.update_metadata(busy_since=None, active_job_id=None, phase=None)
+            self.update_metadata(state="idle")
             self._timer = threading.Timer(self._idle_seconds, self._expire_idle, args=(self._generation,))
             self._timer.daemon = True
             self._timer.start()
             return result
         finally:
-            self._lock.release()
+            self._use_lock.release()
+            if on_state is not None:
+                on_state()
+
+    def _exchange(self, child: ResidentChild, deadline: float, exchange: Callable[[ResidentChild, float], T]) -> T:
+        # Also wake codecs blocked in a pipe syscall, not just deadline-aware polling codecs.
+        if child.cancel_event is None and not math.isfinite(deadline):
+            return exchange(child, deadline)
+        finished = threading.Event()
+
+        def interrupt() -> None:
+            while not finished.wait(0.05):
+                if ((child.cancel_event is not None and child.cancel_event.is_set())
+                        or time.monotonic() >= deadline):
+                    self.update_metadata(state="stopping")
+                    _signal_pgid(child.process.pid, signal.SIGTERM)
+                    if not finished.wait(self._grace):
+                        _signal_pgid(child.process.pid, signal.SIGKILL)
+                    return
+
+        guard = threading.Thread(target=interrupt, name="resident-interrupt", daemon=True)
+        guard.start()
+        try:
+            return exchange(child, deadline)
+        except BaseException:
+            self._check_interrupt(deadline, child.cancel_event)
+            raise
+        finally:
+            finished.set()
+            guard.join()
+
+    def _spawn(self, key, argv, env, cancel_event, on_output) -> None:
+        proc = subprocess.Popen(
+            _validate_argv(argv), env=None if env is None else dict(env), start_new_session=True,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
+        )
+        child = ResidentChild(proc, cancel_event=cancel_event, on_output=on_output)
+        with self._meta_lock:
+            self._child = child
+            self._meta.update(pid=proc.pid, started_at=time.time())
+        self._key = key
+        child._stderr_thread = threading.Thread(target=child._drain_stderr, args=(self._stderr_limit,), daemon=True)
+        child._stderr_thread.start()
+
+    def _acquire(self, deadline: float, cancel_event: threading.Event | None) -> None:
+        with self._meta_lock:
+            self._meta["queue_depth"] += 1
+        try:
+            while True:
+                self._check_interrupt(deadline, cancel_event)
+                remaining = max(0, deadline - time.monotonic())
+                lock_timeout = min(0.05, remaining) if cancel_event is not None else remaining
+                if self._use_lock.acquire(timeout=lock_timeout if math.isfinite(lock_timeout) else -1):
+                    return
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("Timed out waiting for resident process ownership")
+        finally:
+            with self._meta_lock:
+                self._meta["queue_depth"] -= 1
 
     def close(self) -> None:
         """Retire the owned child; the next call to use may spawn again."""
-        with self._lock:
+        with self._use_lock:
             self._cancel_idle_locked()
             self._retire_locked()
 
+    def update_metadata(self, **fields: Any) -> None:
+        """Update runtime telemetry without holding the exchange lock."""
+        with self._meta_lock:
+            self._meta.update(fields)
+
     def status(self) -> dict[str, Any]:
-        """Observe the current child, without spawning or altering its idle timer."""
-        with self._lock:
+        """Observe runtime metadata without acquiring the process ownership lock."""
+        with self._meta_lock:
+            meta = dict(self._meta)
             child = self._child
-            running = child is not None and _leader_is_running(child.process)
-            return {
-                "running": running,
-                "pid": child.process.pid if running else None,
-                "stderr_tail": child.stderr_tail if child is not None else b"",
-            }
+            stderr = child.stderr_tail if child is not None else b""
+            alive = child is not None and _leader_is_running(child.process)
+        busy = meta["busy_since"]
+        return {**meta, "running": alive, "alive": alive, "stderr_tail": stderr,
+                "elapsed_ms": int((time.monotonic() - busy) * 1000) if busy is not None else 0}
 
     @staticmethod
-    def _check_deadline(deadline: float) -> None:
+    def _check_interrupt(deadline: float, cancel_event: threading.Event | None) -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise ProcessCanceledError("Resident process exchange canceled")
         if time.monotonic() >= deadline:
             raise TimeoutError("Resident process deadline exceeded")
 
     def _expire_idle(self, generation: int) -> None:
-        with self._lock:
+        with self._use_lock:
             if generation == self._generation:
                 self._cancel_idle_locked()
                 self._retire_locked()
@@ -506,7 +631,9 @@ class ResidentProcess:
     def _retire_locked(self) -> None:
         child = self._child
         if child is None:
+            self.update_metadata(state="cold")
             return
+        self.update_metadata(state="stopping")
         proc = child.process
         if _terminate_process_group(proc, proc.pid, grace_seconds=self._grace) is None:
             raise TimeoutError("Resident process did not exit after SIGKILL")
@@ -515,7 +642,9 @@ class ResidentProcess:
             child._stderr_thread.join()
         for stream in (proc.stdin, proc.stdout, proc.stderr):
             _close_stream(stream)
-        self._child = None
+        with self._meta_lock:
+            self._child = None
+            self._meta.update(state="cold", pid=None, started_at=None, initialized=False, progress=None)
         self._key = None
 
 

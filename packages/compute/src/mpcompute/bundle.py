@@ -20,8 +20,9 @@ from pydantic_core import from_json
 from tornado import web
 
 from mpcore.scoped_fs import open_scoped_root, read_scoped_asset
+from mpcore.watch import SseEvent, SseFramer
 from mpcompute.mcp_server import INSTRUCTIONS, SERVER_NAME, create_compute_mcp_server
-from mpcompute.operations import COMPUTE_OPERATIONS, HTTP_RESULT_CODECS, ComputeOperation
+from mpcompute.operations import COMPUTE_OPERATIONS, ComputeOperation, JobCancelRequest, JobWaitRequest
 from mpcompute.service import ComputeService
 
 _LOG = logging.getLogger(__name__)
@@ -153,16 +154,78 @@ class ComputeBundle:
                 except (ValueError, RecursionError):
                     raise web.HTTPError(400, reason="Invalid JSON body") from None
                 try:
-                    raw_result = await asyncio.to_thread(op.service_call, service, **kwargs)
+                    result = await op.invoke_validated(service, kwargs)
                 except FileExistsError:
                     raise web.HTTPError(409, reason="Artifact already exists") from None
                 except ValueError:
                     raise web.HTTPError(400, reason="Invalid compute input") from None
-                codec = HTTP_RESULT_CODECS.get(op.name, op.result_codec)
-                self.finish(codec(service, raw_result))
+                response_code = result.pop("_http_status", None)
+                if response_code is not None:
+                    self.set_status(response_code)
+                elif result.get("running") is True and "job_id" in result:
+                    self.set_status(202)
+                self.finish(result)
 
         async def _status(h: _Api) -> dict[str, Any]:
             return await COMPUTE_OPERATIONS["status"].invoke(service)
+
+        def _job_envelope(job: dict[str, Any] | None) -> dict[str, Any]:
+            if job is None:
+                raise web.HTTPError(404, reason="Compute job not found")
+            return {**job, "ok": True, "job": job}
+
+        class _Jobs(_Api):
+            async def get(self) -> None:
+                try:
+                    jobs = await asyncio.to_thread(service.jobs.list, self.get_query_argument("status", "active"),
+                                                   self.get_query_argument("engine", ""), self._limit(20))
+                except ValueError as exc:
+                    raise web.HTTPError(400, reason=str(exc)) from None
+                self.finish({"ok": True, "jobs": jobs})
+
+        class _Job(_Api):
+            async def get(self, job_id: str, action: str = "") -> None:
+                if action:
+                    raise web.HTTPError(405)
+                try:
+                    tail_chars = int(self.get_query_argument("tail_chars", "4000"))
+                except ValueError:
+                    raise web.HTTPError(400, reason="tail_chars must be an integer") from None
+                self.finish(_job_envelope(await asyncio.to_thread(service.jobs.status, job_id, tail_chars)))
+
+            async def post(self, job_id: str, action: str = "") -> None:
+                if not action:
+                    raise web.HTTPError(405)
+                try:
+                    data = _load_json(self._body) if self._body else {}
+                    if action == "wait":
+                        args = JobWaitRequest.model_validate(data)
+                        job = await service.jobs.wait(job_id, args.wait_s, args.tail_chars)
+                    else:
+                        args = JobCancelRequest.model_validate(data)
+                        job = await service.jobs.cancel_and_wait(job_id, args.reason)
+                except (ValueError, RecursionError):
+                    raise web.HTTPError(400, reason="Invalid job arguments") from None
+                self.finish(_job_envelope(job))
+
+        class _Watch(_Api):
+            async def get(self) -> None:
+                from mpworkspace.handler_base import parse_sse_cursor
+
+                cursor = parse_sse_cursor(self, reject_negative=True)
+                try:
+                    subscription = service.jobs.subscribe(after_seq=cursor)
+                except RuntimeError:
+                    raise web.HTTPError(503, reason="Compute watch subscriber limit reached") from None
+                def encode(event) -> bytes:
+                    data = json.dumps(event.data)
+                    frame = SseFramer.encode(SseEvent(id=str(event.seq), event=event.event, data=data))
+                    if event.event == "watch_sync":
+                        return SseFramer.encode(SseEvent(event="compute_snapshot", data=data)) + frame
+                    return frame
+
+                await self._stream_watch(subscription, cache_control="no-cache", encode_event=encode,
+                                         release=lambda: service.jobs.unsubscribe(subscription))
 
         async def _library(h: _Api) -> dict[str, Any]:
             return await COMPUTE_OPERATIONS["library_search"].invoke(service, {
@@ -322,6 +385,10 @@ class ComputeBundle:
         )
         return [
             (r"/api/compute/status", make_route(_Api, get=_status, name="_Status")),
+            (r"/api/compute/jobs", _Jobs),
+            (r"/api/compute/jobs/(cjob_[A-Za-z0-9_-]+)", _Job),
+            (r"/api/compute/jobs/(cjob_[A-Za-z0-9_-]+)/(wait|cancel)", _Job),
+            (r"/api/compute/watch", _Watch),
             *((f"/api/compute/{path}", type("_Post", (_Api,), {
                 "post": partialmethod(_Api._run_operation, COMPUTE_OPERATIONS[op_name]),
             })) for path, op_name in posts),

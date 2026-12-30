@@ -84,4 +84,4 @@ def test_a_stale_manual_action_answers_with_current_state(operation):
 
 def test_restore_conflict_names_the_existing_skill():
     reply = run(raising(Refused("skill_restore_conflict", name="plots")), "restore")
-    assert reply.status == 409 and "已" in reply.body["detail"] and "plots" in reply.body["detail"]
+    assert reply.status == 409 and "同名技能「plots」已在使用" in reply.body["detail"]

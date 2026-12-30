@@ -7,6 +7,7 @@ from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass
 import json
 import logging
+import re
 import sys
 from typing import Any
 from urllib.parse import urlencode, urlsplit, urlunsplit
@@ -844,6 +845,7 @@ class _WsUpgradeMatcher(routing.Matcher):
 class _PathWsUpgradeMatcher(_WsUpgradeMatcher):
     def __init__(self, prefix: str = "/apps/") -> None:
         self.prefix = prefix
+        self.regex = re.compile(rf"^{re.escape(prefix)}.*$")
 
     def match(self, request: Any) -> dict[str, Any] | None:
         return super().match(request) if request.path.startswith(self.prefix) else None

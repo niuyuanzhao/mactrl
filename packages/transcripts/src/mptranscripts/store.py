@@ -6,7 +6,6 @@ from collections.abc import Callable, Iterator
 from datetime import date
 import errno
 import heapq
-from itertools import islice
 import json
 import os
 import re
@@ -33,7 +32,7 @@ from .preview import PreviewMatcher
 from .rows import (
     _QUEUED_NEEDLE, TranscriptTurn, _instant, is_own_words, _project, _queued_prompt, _record_id, _sent_again,
 )
-from .sessions import SessionLocator
+from .sessions import _LEGACY_EXPLAIN_CWD, SessionLocator, encode_project_dir, head_cwd, tail_titles
 from .tail import TailScanResult, _decode_record, _read_window, _scan_jsonl, scan_tail_jsonl
 
 _SCHEMA = """
@@ -179,6 +178,14 @@ def _page_limit(offset: int, limit: int) -> int:
     return min(limit, _MAX_PAGE)
 
 
+def _cursor_current(known: sqlite3.Row | None, path: Path, info: os.stat_result) -> bool:
+    return (
+        known is not None and known["path"] == str(path.absolute()) and stat.S_ISREG(info.st_mode)
+        and known["offset"] == info.st_size
+        and tuple(known[key] for key in ("dev", "ino", "size", "mtime", "ctime")) == _file_snapshot(info)
+    )
+
+
 def _source_matches(known: sqlite3.Row, info: os.stat_result) -> bool:
     return (
         stat.S_ISREG(info.st_mode) and info.st_dev == known["dev"]
@@ -206,12 +213,17 @@ def _attest(row: sqlite3.Row, fd: int, before: os.stat_result, turn: TranscriptT
     return turn
 
 
+class _IndexBudgetExpired(Exception):
+    """Stop indexing without committing an incomplete window."""
+
+
 def _scan_oversized_line(
     source: str,
     start_offset: int,
     incarnation: tuple[int, int, int],
     *,
     max_bytes: int,
+    deadline: float,
 ) -> tuple[dict[str, Any] | None, tuple[int, int, str] | None, int, str | None, int, bool]:
     """Stream one newline-delimited JSONL line that exceeded ``max_bytes``.
 
@@ -232,6 +244,8 @@ def _scan_oversized_line(
         tail_buf = b""
         newline_end: int | None = None
         while pos < size:
+            if time.monotonic() >= deadline:
+                raise _IndexBudgetExpired
             chunk = os.pread(fd, min(_OVERSIZED_SCAN_CHUNK, size - pos), pos)
             if not chunk:
                 break
@@ -281,6 +295,7 @@ def _scan_oversized_line(
 
 def _scan_window(
     source: str, known: sqlite3.Row | None, *, max_bytes: int, max_records: int, needle: bytes = b"",
+    deadline: float = float("inf"),
 ) -> TailScanResult:
     """Read the window after a stored cursor row; ``reset`` marks a replaced file that is read from its start."""
     resume = None
@@ -298,7 +313,7 @@ def _scan_window(
     if result.truncated and not result.records:
         line_start = 0 if (resume is None or result.reset) else resume.next_offset
         rec, span, next_off, b_digest, b_len, lossless_line = _scan_oversized_line(
-            source, line_start, result.incarnation, max_bytes=max_bytes,
+            source, line_start, result.incarnation, max_bytes=max_bytes, deadline=deadline,
         )
         if lossless_line:
             result = replace(
@@ -360,6 +375,8 @@ class TranscriptStore:
         self._preview_paths: dict[str, set[str]] = {}
         self._preview_cwds: dict[str, str] = {}
         self._preview_lock = Lock()
+        self._preview_revision = 0  # Same-connection commits do not change PRAGMA data_version.
+        self._preview_stamp: tuple[int, int] | None = None
         try:
             self._store = SqliteStore(db_path, (
                 Migration(1, "transcripts", _SCHEMA),
@@ -373,73 +390,147 @@ class TranscriptStore:
         self._hydrate_preview_from_db()
 
     def _hydrate_preview_from_db(self) -> None:
-        ref_rows, cwd_rows = self._store.read(lambda conn: (
-            conn.execute("SELECT session_id, path FROM session_preview_refs").fetchall(),
-            conn.execute("SELECT session_id, cwd FROM session_preview_cwds").fetchall(),
-        ))
+        def snapshot(conn: sqlite3.Connection) -> tuple[tuple[int, int], list[sqlite3.Row] | None]:
+            stamp = (conn.execute("PRAGMA data_version").fetchone()[0], self._preview_revision)
+            if stamp == self._preview_stamp:
+                return stamp, None
+            return stamp, conn.execute(
+                "SELECT id, sessions.path AS source, NULL AS cwd, refs.path AS ref "
+                "FROM session_preview_refs AS refs JOIN sessions ON id = refs.session_id "
+                "UNION ALL SELECT id, path, cwd, NULL FROM session_preview_cwds JOIN sessions ON id = session_id"
+            ).fetchall()
+
         with self._preview_lock:
-            for row in cwd_rows:
-                self._preview_cwds[str(row["session_id"])] = str(row["cwd"])
-            by_session: dict[str, set[str]] = {}
-            for row in ref_rows:
-                by_session.setdefault(str(row["session_id"]), set()).add(str(row["path"]))
-            for sid, paths in by_session.items():
-                self._preview_paths[sid] = paths
-                self._preview.update_session(sid, paths)
+            stamp, rows = self._store.read(snapshot)
+            if rows is None:
+                return
+            paths: dict[str, set[str]] = {}
+            cwds: dict[str, str] = {}
+            for row in rows:
+                sid, source, cwd, ref = row
+                if self._locator is not None and self._locator._is_excluded_dir(Path(source).parent.name):
+                    continue
+                if cwd is not None:
+                    cwds[sid] = cwd
+                else:
+                    paths.setdefault(sid, set()).add(ref)
+            if self._locator is not None:
+                for sid, cwd in tuple(cwds.items()):
+                    if self._locator.is_excluded_cwd(cwd):
+                        cwds.pop(sid)
+                        paths.pop(sid, None)
+            for sid in paths.keys() | self._preview_paths.keys():
+                refs = paths.get(sid, set())
+                if refs != self._preview_paths.get(sid):
+                    self._preview.update_session(sid, refs)
+            self._preview_paths, self._preview_cwds, self._preview_stamp = paths, cwds, stamp
 
     @property
     def locator(self) -> SessionLocator | None:
         """Return the session locator, or None for explicitly registered sources only."""
         return self._locator
 
-    def refresh(self, session_id: str, *, path: Path | str | None = None) -> bool:
-        """Locate (or reuse) a session transcript and index it to its current end; return False when not found."""
+    def refresh(self, session_id: str, *, path: Path | str | None = None, max_seconds: float = 0) -> bool:
+        """Catch up one transcript; return False if absent or still behind when the budget expires.
+
+        A nonpositive budget does not impose a time limit. Completed windows stay committed.
+        """
+        deadline = time.monotonic() + max_seconds if max_seconds > 0 else float("inf")
         target = Path(path) if path is not None else (
             self._locator.find_session_file(session_id) if self._locator is not None else None
         )
         if target is None:
             return False
-        return self._catchup_file(session_id, target, max_rounds=_REFRESH_ROUNDS)
+        return self._catchup_file(session_id, target, max_rounds=_REFRESH_ROUNDS, deadline=deadline)
 
     @staticmethod
     def _catchup_steps(
-        index: Callable[..., TailScanResult], session_id: str, path: Path | str,
+        index: Callable[..., TailScanResult], session_id: str, path: Path | str, *,
+        max_bytes: int,
     ) -> Iterator[TailScanResult]:
         """Commit one window of ``index`` per step until the file end, or until only an unfinished line is left."""
         previous = -1
         while True:
-            result = index(session_id, path, max_bytes=_REFRESH_BYTES, max_records=_REFRESH_RECORDS)
+            result = index(session_id, path, max_bytes=max_bytes, max_records=_REFRESH_RECORDS)
             yield result
             if result.next_offset >= result.incarnation[2] or result.next_offset == previous:
                 return
             previous = result.next_offset
 
-    def _catchup_file(self, session_id: str, path: Path | str, *, max_rounds: int) -> bool:
-        return any(
-            result.next_offset >= result.incarnation[2]
-            for result in islice(self._catchup_steps(self.index_session, session_id, path), max_rounds)
-        )
+    def _catchup_file(
+        self, session_id: str, path: Path | str, *, max_rounds: int, deadline: float = float("inf"),
+    ) -> bool:
+        bounded = deadline < float("inf")
+        window_bytes = min(_REFRESH_BYTES, 1024 * 1024) if bounded else _REFRESH_BYTES
 
-    def warm_index(self, *, limit: int = 40) -> dict[str, int]:
-        """Catch up the index for the most recent sessions; return counts of indexed and failed files."""
-        if self._locator is None:
-            return {"indexed": 0, "failed": 0}
+        def index(sid: str, fp: Path | str, *, max_bytes: int, max_records: int) -> TailScanResult:
+            return self._index_session(sid, fp, max_bytes=max_bytes, max_records=max_records, deadline=deadline)
+
+        steps = self._catchup_steps(index if bounded else self.index_session, session_id, path, max_bytes=window_bytes)
+        try:
+            for _ in range(max_rounds):
+                if time.monotonic() >= deadline or (result := next(steps, None)) is None:
+                    break
+                if result.next_offset >= result.incarnation[2]:
+                    return True
+        except _IndexBudgetExpired:
+            return False
+        return False
+
+    def _refresh_recent(
+        self, files: list[tuple[float, str, Path, int]], deadline: float, *,
+        priority: Callable[[tuple[float, str, Path, int]], tuple[bool, float]] | None = None,
+    ) -> tuple[int, int, bool]:
+        """Skip current cursors and spend one shared deadline on the remaining files, in input order."""
+        cursors = self._store.read(lambda conn: {row["id"]: row for row in conn.execute(
+            "SELECT id, path, dev, ino, size, mtime, ctime, offset FROM sessions "
+            "WHERE id IN (SELECT value FROM json_each(?))", (json.dumps([sid for _, sid, _, _ in files]),),
+        )})
         indexed = failed = 0
-        for _mtime, sid, path, _size in self._locator.iter_session_files(limit):
+        behind = []
+        for item in files:
+            if time.monotonic() >= deadline:
+                return indexed, failed, False
+            _, sid, path, _ = item
             try:
-                if self.refresh(sid, path=path):
+                if _cursor_current(cursors.get(sid), path, path.stat(follow_symlinks=False)):
                     indexed += 1
+                else:
+                    behind.append(item)
+            except OSError:
+                failed += 1
+        if priority is not None:
+            behind.sort(key=priority)
+        complete = not failed
+        for _, sid, path, _ in behind:
+            try:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return indexed, failed, False
+                caught_up = self.refresh(sid, path=path, max_seconds=remaining)
+                indexed += caught_up
+                complete &= caught_up
             except (OSError, ValueError):
                 failed += 1
+                complete = False
+        return indexed, failed, complete and time.monotonic() < deadline
+
+    def warm_index(self, *, limit: int = _PREVIEW_MAX_SESSIONS, max_seconds: float = 5.0) -> dict[str, int]:
+        """Warm recent sessions within a shared time budget; count current and failed files.
+
+        Defaults to the preview candidate limit. A nonpositive budget removes the time limit.
+        """
+        if self._locator is None:
+            return {"indexed": 0, "failed": 0}
+        deadline = time.monotonic() + max_seconds if max_seconds > 0 else float("inf")
+        indexed, failed, _ = self._refresh_recent(self._locator.iter_session_files(limit), deadline)
         return {"indexed": indexed, "failed": failed}
 
     def _in_search_scope(self, path: Path | str) -> bool:
         """Keep scratch (``/private/...``) and explainer projects out of cross-session indexing and search."""
         project = Path(path).parent.name
-        return not (
-            project.startswith("-private") or "explain-cwd" in project
-            or (self._locator is not None and self._locator._is_excluded_dir(project))
-        )
+        excluded = self._locator._is_excluded_dir(project) if self._locator is not None else _LEGACY_EXPLAIN_CWD in project
+        return not (project.startswith("-private") or excluded)
 
     def _index_queued(
         self, session_id: str, path: Path | str, *, max_bytes: int, max_records: int,
@@ -474,6 +565,30 @@ class TranscriptStore:
         self._store.transaction(commit)
         return result
 
+    def sync_replaced_session(self, path: Path, before: os.stat_result, after: os.stat_result) -> int:
+        """Move existing cursors to a replacement whose logical bytes the caller has verified identical.
+
+        Compare the entire old file identity before rebinding either cursor. Return the number moved.
+        """
+        old, new = _file_snapshot(before), _file_snapshot(after)
+        if old[2:4] != new[2:4] or not stat.S_ISREG(after.st_mode):
+            raise ValueError("Replacement must preserve transcript size and modification time")
+
+        def sync(conn: sqlite3.Connection) -> int:
+            try:
+                current = path.stat(follow_symlinks=False)
+            except FileNotFoundError:
+                return 0
+            if _file_snapshot(current) != new:
+                return 0
+            return sum(conn.execute(
+                f"UPDATE {table} SET dev = ?, ino = ?, ctime = ? "
+                "WHERE id = ? AND path = ? AND dev = ? AND ino = ? AND size = ? AND mtime = ? AND ctime = ?",
+                (*new[:2], new[4], path.stem, str(path.absolute()), *old),
+            ).rowcount for table in ("sessions", "queued_scans"))
+
+        return self._store.transaction(sync)
+
     def backfill_index(self, *, max_bytes: float = float("inf"), max_seconds: float = 10.0) -> dict[str, int]:
         """Index session files that are new or have grown, newest first, until a budget is spent.
 
@@ -483,26 +598,37 @@ class TranscriptStore:
         checked between windows. Repeat while ``pending`` is not zero; ``bytes`` counts what this call read
         in both passes, and ``failed`` files are retried by the next call.
         """
-        files: dict[str, tuple[Path, int]] = {}
-        for _mtime, sid, path, size in self._locator.iter_session_files(sys.maxsize) if self._locator else ():
+        files: dict[str, Path] = {}
+        for _mtime, sid, path, _size in self._locator.iter_session_files(sys.maxsize) if self._locator else ():
             if self._in_search_scope(path):
-                files.setdefault(sid, (path, size))
+                files.setdefault(sid, path)
 
-        def offsets(table: str) -> dict[tuple[str, str], int]:
-            rows = self._store.read(lambda conn: conn.execute(f"SELECT id, path, offset FROM {table}").fetchall())
-            return {(row["id"], row["path"]): row["offset"] for row in rows}
+        def cursors(table: str) -> dict[str, sqlite3.Row]:
+            return self._store.read(lambda conn: {row["id"]: row for row in conn.execute(
+                f"SELECT id, path, dev, ino, size, mtime, ctime, offset FROM {table}",
+            )})
 
         # The turns pass comes first: it registers the session that queued prompts refer to.
-        passes = ((self.index_session, offsets("sessions")), (self._index_queued, offsets("queued_scans")))
-        behind = [
-            (sid, path, todo) for sid, (path, size) in files.items()
-            if (todo := [
-                (index, known.get((sid, str(path.absolute())), 0)) for index, known in passes
-                if known.get((sid, str(path.absolute()))) != size
-            ])
-        ]
+        passes = ((self.index_session, cursors("sessions")), (self._index_queued, cursors("queued_scans")))
+        behind = []
+        failed = 0
+        for sid, path in files.items():
+            try:
+                info = path.stat(follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                failed += 1
+                continue
+            todo = []
+            for index, known in passes:
+                row = known.get(sid)
+                if not _cursor_current(row, path, info):
+                    todo.append((index, row["offset"] if row is not None else 0))
+            if todo:
+                behind.append((sid, path, todo))
         deadline = time.monotonic() + max_seconds
-        indexed = failed = spent = 0
+        indexed = scan_failed = spent = 0
 
         def exhausted() -> bool:
             return spent >= max_bytes or time.monotonic() >= deadline
@@ -511,7 +637,7 @@ class TranscriptStore:
             nonlocal spent
             if exhausted():
                 return False
-            for step in self._catchup_steps(index, sid, path):
+            for step in self._catchup_steps(index, sid, path, max_bytes=_REFRESH_BYTES):
                 spent += step.next_offset - (0 if step.reset else offset)
                 offset = step.next_offset
                 if offset < step.incarnation[2] and exhausted():
@@ -522,8 +648,9 @@ class TranscriptStore:
             try:
                 indexed += all(finish(index, sid, path, offset) for index, offset in todo)
             except (OSError, ValueError):
-                failed += 1
-        return {"indexed": indexed, "failed": failed, "bytes": spent, "pending": len(behind) - indexed - failed}
+                scan_failed += 1
+        return {"indexed": indexed, "failed": failed + scan_failed, "bytes": spent,
+                "pending": len(behind) - indexed - scan_failed}
 
     def list_sessions(self, limit: int = 60) -> list[dict[str, Any]]:
         """List recent sessions (legacy context-picker shape); without a locator, the registered sources."""
@@ -545,17 +672,24 @@ class TranscriptStore:
     def index_session(
         self, session_id: str, path: Path | str, *, max_bytes: int = 65536, max_records: int = 200,
     ) -> TailScanResult:
+        return self._index_session(session_id, path, max_bytes=max_bytes, max_records=max_records)
+
+    def _index_session(
+        self, session_id: str, path: Path | str, *, max_bytes: int, max_records: int, deadline: float = float("inf"),
+    ) -> TailScanResult:
         if not isinstance(session_id, str) or not session_id.strip():
             raise ValueError("Session ID is required")
         source = str(Path(path).absolute())
 
         for _attempt in range(3):
+            if time.monotonic() >= deadline:
+                raise _IndexBudgetExpired
             # 1. Read prior cursor state without holding a write transaction.
             known_before = self._store.read(
                 lambda conn: conn.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
             )
             # 2. Perform all JSONL disk I/O, decoding, and ref/cwd extraction OUTSIDE BEGIN IMMEDIATE.
-            result = _scan_window(source, known_before, max_bytes=max_bytes, max_records=max_records)
+            result = _scan_window(source, known_before, max_bytes=max_bytes, max_records=max_records, deadline=deadline)
             new_paths = _extract_referenced_paths(result.records)
             found_cwd = next(
                 (r["cwd"].strip() for r in result.records if isinstance(r.get("cwd"), str) and r["cwd"].strip()),
@@ -570,11 +704,7 @@ class TranscriptStore:
             # 3. Compare-and-commit inside BEGIN IMMEDIATE; retry if another writer advanced this session.
             def commit(conn: sqlite3.Connection) -> TailScanResult | None:
                 cur = conn.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
-                cur_key = (None, None, None) if cur is None else (cur["path"], cur["offset"], cur["ino"])
-                exp_key = (None, None, None) if known_before is None else (
-                    known_before["path"], known_before["offset"], known_before["ino"],
-                )
-                if cur_key != exp_key:
+                if cur != known_before:
                     return None
                 if cur is not None and result.reset:
                     conn.execute("DELETE FROM turns WHERE session_id = ?", (session_id,))
@@ -613,113 +743,106 @@ class TranscriptStore:
                         "INSERT OR IGNORE INTO session_preview_cwds(session_id, cwd) VALUES (?, ?)",
                         (session_id, found_cwd),
                     )
+                # The serialized connection also orders this revision with preview snapshot reads.
+                if result.reset or new_paths or found_cwd:
+                    self._preview_revision += 1
                 return result
 
             committed = self._store.transaction(commit)
             if committed is not None:
-                self._apply_preview_update(session_id, new_paths, found_cwd, reset=committed.reset)
                 return committed
         # Unlikely concurrent contention fallback: return the latest scan.
         return result
 
-    def _apply_preview_update(
-        self, session_id: str, new_paths: set[str], found_cwd: str, *, reset: bool = False,
-    ) -> None:
-        with self._preview_lock:
-            if reset:
-                self._preview_paths.pop(session_id, None)
-                self._preview_cwds.pop(session_id, None)
-            if found_cwd and session_id not in self._preview_cwds:
-                self._preview_cwds[session_id] = found_cwd
-            if new_paths or reset:
-                bucket = self._preview_paths.setdefault(session_id, set())
-                bucket.update(new_paths)
-                self._preview.update_session(session_id, bucket)
-
     def _preview_candidates(
-        self, path: Path | str,
-    ) -> tuple[set[str], dict[str, int], dict[str, str], list[tuple[float, str, Path, int]]]:
-        """Refresh bounded recent transcripts once (reusing observed paths) and rank direct + cwd matches."""
+        self, path: Path | str, *, max_seconds: float = 3.0,
+    ) -> tuple[tuple[str, ...], dict[str, int], dict[str, str], list[tuple[float, str, Path, int]],
+               dict[str, dict[str, Any]], bool]:
+        """Refresh recent transcripts within the budget and return known matches, roster and completeness."""
+        deadline = time.monotonic() + max_seconds if max_seconds > 0 else float("inf")
+        self._hydrate_preview_from_db()
+        target = Path(os.path.realpath(path))
+        directory = target if target.is_dir() else target.parent
+        ancestors = (directory, *directory.parents)
+        depths = {str(parent): depth for depth, parent in enumerate(ancestors)}
+        projects = {encode_project_dir(parent): depth for depth, parent in reversed(tuple(enumerate(ancestors)))}
+        with self._preview_lock:
+            known_cwds = dict(self._preview_cwds)
         observed: list[tuple[float, str, Path, int]] = []
+        live: dict[str, dict[str, Any]] = {}
+        complete = True
         if self._locator is not None:
             observed = self._locator.iter_session_files(_PREVIEW_MAX_SESSIONS)
-            for _mtime, sid, fp, _sz in observed:
-                try:
-                    self.refresh(sid, path=fp)
-                except (OSError, ValueError):
-                    continue
-        direct_sids = set(self._preview.match(path))
-        target_real = Path(os.path.realpath(path))
-        target_dir = target_real.parent if not target_real.is_dir() else target_real
+            live = self._locator.live_sessions_map()
+
+            def priority(item: tuple[float, str, Path, int]) -> tuple[bool, float]:
+                _, sid, fp, _ = item
+                cwd = known_cwds.get(sid) or live.get(sid, {}).get("cwd")
+                if not cwd and time.monotonic() < deadline and fp.parent.name not in projects:
+                    cwd = head_cwd(fp, max_bytes=32 * 1024)
+                depth = depths.get(os.path.realpath(cwd)) if cwd else projects.get(fp.parent.name)
+                return sid not in live, float("inf") if depth is None else depth
+
+            _, _, complete = self._refresh_recent(observed, deadline, priority=priority)
+            self._hydrate_preview_from_db()
         with self._preview_lock:
+            direct_sids = self._preview.match(path)
             cwds = dict(self._preview_cwds)
-        cwd_depth: dict[str, int] = {}
-        for sid, raw_cwd in cwds.items():
-            try:
-                rel = target_dir.relative_to(Path(os.path.realpath(raw_cwd)))
-            except (OSError, ValueError):
-                continue
-            cwd_depth[sid] = len(rel.parts)
-        return direct_sids, cwd_depth, cwds, observed
+        cwd_depth = {sid: depths[actual] for sid, cwd in cwds.items() if (actual := os.path.realpath(cwd)) in depths}
+        return direct_sids, cwd_depth, cwds, observed, live, complete and time.monotonic() < deadline
 
     def match(self, path: Path | str) -> tuple[str, ...]:
         """Return session IDs that touched ``path`` (file evidence via PreviewMatcher, then cwd match)."""
-        direct_sids, cwd_depth, _cwds, _observed = self._preview_candidates(path)
-        if direct_sids:
-            return self._preview.match(path)
-        return tuple(sid for _depth, sid in sorted((depth, sid) for sid, depth in cwd_depth.items()))
+        direct_sids, cwd_depth, *_ = self._preview_candidates(path)
+        return direct_sids or tuple(sorted(cwd_depth, key=lambda sid: (cwd_depth[sid], sid)))
 
-    def match_preview_sessions(self, path: Path | str, *, workspace_root: Path | str | None = None) -> dict[str, Any]:
-        """Match sessions for a previewed file with legacy candidate shape (direct evidence + cwd + live roster)."""
-        direct_sids, cwd_depth, cwds, observed = self._preview_candidates(path)
+    def match_preview_sessions(
+        self, path: Path | str, *, workspace_root: Path | str | None = None, max_seconds: float = 3.0,
+    ) -> dict[str, Any]:
+        """Rank preview matches; return partial candidates when the refresh budget expires (nonpositive means unlimited)."""
+        deadline = time.monotonic() + max_seconds if max_seconds > 0 else float("inf")
+        direct_sids, cwd_depth, cwds, observed, live_map, complete = self._preview_candidates(path, max_seconds=max_seconds)
+        direct = set(direct_sids)
         root_real = Path(os.path.realpath(workspace_root)) if workspace_root is not None else None
-        live_map = self._locator.live_sessions_map() if self._locator is not None else {}
         mtime_by_sid = {sid: mt for mt, sid, _fp, _sz in observed}
         path_by_sid = {sid: fp for _mt, sid, fp, _sz in observed}
-        ranked: list[tuple[tuple[int, int, float, str], dict[str, Any]]] = []
-        for sid in direct_sids | set(cwd_depth):
-            raw_cwd = cwds.get(sid) or ""
+        ranked = sorted(
+            (-int(sid in direct), cwd_depth.get(sid, 999), -mtime_by_sid.get(sid, 0.0), sid)
+            for sid in direct | cwd_depth.keys()
+        )
+        candidates: list[dict[str, Any]] = []
+        top = []
+        for rank in ranked:
+            direct_rank, depth, negative_mtime, sid = rank
+            raw_cwd = cwds.get(sid, "")
             fp = path_by_sid.get(sid)
-            if not raw_cwd and fp is not None:
-                from mptranscripts.sessions import head_cwd
-                raw_cwd = head_cwd(fp)
-            if self._locator is not None and raw_cwd and self._locator.is_excluded_cwd(raw_cwd):
+            if self._locator is not None and self._locator.is_excluded_cwd(raw_cwd):
                 continue
-            is_direct = sid in direct_sids
-            depth = cwd_depth.get(sid, 999)
-            reason = "file_evidence" if is_direct else ("same_directory" if depth == 0 else "parent_directory")
-            rel_cwd = raw_cwd
-            if root_real is not None and raw_cwd:
-                try:
-                    rel_cwd = os.path.relpath(os.path.realpath(raw_cwd), root_real)
-                except ValueError:
-                    rel_cwd = raw_cwd
+            rel_cwd = os.path.relpath(os.path.realpath(raw_cwd), root_real) if root_real and raw_cwd else raw_cwd
             live_row = live_map.get(sid)
-            mtime = float(mtime_by_sid.get(sid, 0.0))
             title = ""
-            if fp is not None:
-                from mptranscripts.sessions import tail_titles
-                custom_title, ai_title = tail_titles(fp)
+            if fp is not None and time.monotonic() < deadline:
+                custom, automatic = tail_titles(fp, max_bytes=256 * 1024)
                 job = self._locator.job_name(sid) if self._locator is not None else None
-                title = custom_title or job or ai_title
-            cand: dict[str, Any] = {
+                title = custom or job or automatic
+            candidates.append({
                 "sid": sid,
                 "title": title or (os.path.basename(raw_cwd) if raw_cwd else sid[:8]),
                 "cwd": rel_cwd,
-                "reason": reason,
-                "last_activity": mtime,
+                "reason": "file_evidence" if direct_rank else ("same_directory" if depth == 0 else "parent_directory"),
+                "last_activity": -negative_mtime,
                 "online": bool(live_row),
                 "can_inquire": bool(live_row and live_row.get("messagingSocketPath")),
-            }
-            ranked.append(((-int(is_direct), depth, -mtime, sid), cand))
-        ranked.sort(key=lambda item: item[0])
-        top = ranked[:5]
-        candidates = [cand for _key, cand in top]
+            })
+            top.append(rank)
+            if len(top) == 5:
+                break
+        complete &= time.monotonic() < deadline
         recommended = ""
-        if candidates and candidates[0]["reason"] != "parent_directory":
-            if len(top) == 1 or top[0][0][:-1] != top[1][0][:-1]:
+        if complete and candidates and candidates[0]["reason"] != "parent_directory":
+            if len(top) == 1 or top[0][:-1] != top[1][:-1]:
                 recommended = candidates[0]["sid"]
-        return {"candidates": candidates, "complete": True, "recommended_sid": recommended}
+        return {"candidates": candidates, "complete": complete, "recommended_sid": recommended}
 
     def tail_session(
         self, session_id: str, *, max_bytes: int = 65536, max_records: int = 200,

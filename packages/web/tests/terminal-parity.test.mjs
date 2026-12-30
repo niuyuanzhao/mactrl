@@ -1391,7 +1391,7 @@ function overlayRig(ctx, { screen, messages, typeset, fetchSources, fetchAllSour
   screenEl.getBoundingClientRect = () => ({ left: 0, top: 0, width: 40 * 6, height: rows * 13 });
   element.appendChild(screenEl);
   doc.body.appendChild(element);
-  const listeners = { write: [], selection: [], key: [], render: [] };
+  const listeners = { write: [], selection: [], key: [], data: [], scroll: [], render: [] };
   let selected = false;
   const term = {
     element, cols: 40, rows,
@@ -1402,6 +1402,8 @@ function overlayRig(ctx, { screen, messages, typeset, fetchSources, fetchAllSour
     onWriteParsed: (fn) => { listeners.write.push(fn); return { dispose() {} }; },
     onSelectionChange: (fn) => { listeners.selection.push(fn); return { dispose() {} }; },
     onKey: (fn) => { listeners.key.push(fn); return { dispose() {} }; },
+    onData: (fn) => { listeners.data.push(fn); return { dispose() {} }; },
+    onScroll: (fn) => { listeners.scroll.push(fn); return { dispose() {} }; },
     onRender: (fn) => { listeners.render.push(fn); return { dispose() {} }; },
   };
   const calls = [];
@@ -1423,7 +1425,12 @@ function overlayRig(ctx, { screen, messages, typeset, fetchSources, fetchAllSour
   const select = (on) => { selected = on; listeners.selection.forEach((fn) => fn()); };
   const write = () => listeners.write.forEach((fn) => fn());
   const render = (start = 0, end = rows - 1) => listeners.render.forEach((fn) => fn({ start, end }));
-  return { overlay, term, timers, buffer, element, doc, calls, settle, layer, held, nodes, select, write, render, key: () => listeners.key.forEach((fn) => fn()) };
+  return {
+    overlay, term, timers, buffer, element, doc, calls, settle, layer, held, nodes, select, write, render,
+    key: () => listeners.key.forEach((fn) => fn()),
+    data: () => listeners.data.forEach((fn) => fn('a')),
+    scroll: () => listeners.scroll.forEach((fn) => fn(0)),
+  };
 }
 
 test('terminal math overlay: inline formulas centre only when flanked on both sides, left-align at row/cell edges, on the cell colours', async (t) => {
@@ -2222,8 +2229,8 @@ test('terminal math overlay: the trailing pass always asks the transcript, failu
   await rig.settle();
   assert.equal(rig.calls.length, 2);
   rig.overlay.dispose();
-  // A failed check retries after 1.5 s, then 3 s, then 6 s (the trailing pass at 1.42 s is one more
-  // try); once it succeeds the formula is drawn.
+  // A failed check retries after 1.5 s, then 3 s, then 6 s. The trailing pass at 1.42 s is one
+  // more try, so the first retry waits for the 500 ms forced-fetch floor; subsequent retries back off.
   let fail = 4;
   const times = [];
   const timersRig = overlayRig(ctx, {
@@ -2238,7 +2245,7 @@ test('terminal math overlay: the trailing pass always asks the transcript, failu
   // Each retry is timed from when the failure is seen (here up to one 50 ms step after the call).
   assert.equal(times.length, 5);
   assert.equal(times[1] - times[0], 1420, 'trailing pass');
-  assert.ok(times[2] - times[0] >= 1500 && times[2] - times[0] < 1550, `first retry after ${times[2] - times[0]} ms`);
+  assert.equal(times[2] - times[1], 500, 'first retry respects the floor after the trailing pass');
   assert.equal(times[3] - times[2], 3000);
   assert.equal(times[4] - times[3], 6000);
   assert.equal(timersRig.nodes('ws-math-inplace').length, 1);
@@ -2254,6 +2261,123 @@ test('terminal math overlay: the trailing pass always asks the transcript, failu
   assert.equal(hiddenRig.calls.length, 1);
   assert.equal(hiddenRig.nodes('ws-math-inplace').length, 1);
   hiddenRig.overlay.dispose();
+});
+
+test('terminal math overlay: disjoint formula-free screens do not force fetches, and forced checks share a 500 ms floor', async (t) => {
+  const ctx = loadVendoredMath();
+  if (!ctx) { t.skip('vendor/dist not synced'); return; }
+  const page = (n) => Array.from({ length: 6 }, (_, i) => `Plain output on page ${n}, row ${i}`).join('\n') + '\n';
+  const requests = [];
+  const rig = overlayRig(ctx, {
+    screen: page(0),
+    fetchSources: async () => {
+      requests.push(rig.timers.now);
+      // Fresh bodies for the same SID must not repeatedly open a new throttle epoch.
+      return { session: true, sid: 'one', stamp: String(requests.length), messages: [] };
+    },
+    fetchAllSources: async () => ({ windows: [
+      { i: 1, sid: 'one', stamp: '1', messages: [] },
+      { i: 2, sid: 'two', stamp: '2', messages: [] },
+    ] }),
+  });
+  t.after(() => rig.overlay.dispose());
+  await rig.settle();
+  await rig.overlay.preload({ force: true });
+  assert.equal(rig.overlay.matches.length, 0);
+  for (let i = 1; i <= 10; i++) {
+    rig.buffer.setText(page(i));
+    rig.write();
+    rig.render();
+    await rig.settle(80);
+  }
+  assert.equal(requests.length, 1, 'unidentified redraws never force a transcript fetch');
+
+  rig.overlay.refresh();
+  await rig.settle(0);
+  assert.equal(requests.length, 2);
+  for (let i = 0; i < 6; i++) {
+    rig.overlay.refresh();
+    await rig.settle(80);
+  }
+  assert.equal(requests.length, 2, 'same-session force requests are coalesced inside the floor');
+  await rig.settle(20);
+  assert.equal(requests.length, 3);
+  assert.equal(requests[2] - requests[1], 500);
+});
+
+test('terminal math overlay: multi-row input echo does not re-anchor, but conversation output and scroll still do', async (t) => {
+  const ctx = loadVendoredMath();
+  if (!ctx) { t.skip('vendor/dist not synced'); return; }
+  const message = 'The quantity $a_1 + b_1$ is the first pair.';
+  const screen = (input, row = 'The next answer is not on-screen yet.') => [
+    message, row, '', '─'.repeat(32), `❯ ${input}`, '  Wrapped input', '  Footer', '',
+  ].join('\n');
+  const nextMessage = 'Now the answer uses $c_2 + d_2$.';
+  const rig = overlayRig(ctx, { screen: screen('prompt'), messages: [message, nextMessage] });
+  t.after(() => rig.overlay.dispose());
+  let reads = 0;
+  const getLine = rig.buffer.getLine;
+  rig.buffer.getLine = (r) => { reads += 1; return getLine(r); };
+  rig.key(); // The first parsed batch is still eligible for normal discovery.
+  rig.write();
+  await rig.settle();
+  assert.equal(rig.layer().style.height, '39px', 'the first three rows are conversation content');
+  assert.equal(rig.overlay.matches.length, 1);
+  await rig.settle(1420); // The initial trailing check is independent of typing.
+  reads = 0;
+  for (let i = 0; i < 5; i++) {
+    rig.key();
+    rig.buffer.setText(screen(`char ${i}`));
+    rig.write(); // xterm parses first; its render callback classifies the dirty range.
+    rig.render(3, 6);
+    await rig.settle(80);
+  }
+  await rig.settle(1500);
+  assert.equal(reads, 0, 'no immediate, settled, or trailing grid scan for input echo');
+  assert.equal(rig.calls.length, 2, 'typing did not extend or create transcript activity');
+
+  rig.key();
+  rig.buffer.setText(screen('typing while output arrives', nextMessage));
+  rig.write();
+  rig.render(1, 1);
+  await rig.settle();
+  assert.equal(rig.overlay.matches.length, 2, 'a parsed conversation repaint re-anchors while typing');
+
+  reads = 0;
+  rig.data();
+  rig.scroll();
+  rig.render(3, 6);
+  await rig.settle();
+  assert.ok(reads > 0, 'an input-only repaint never suppresses separate scroll activity');
+});
+
+test('terminal math overlay: WebKit fallback prewarm waits for both its slice delay and a quiet input interval', async (t) => {
+  const ctx = loadVendoredMath();
+  if (!ctx) { t.skip('vendor/dist not synced'); return; }
+  const active = 'The quantity $a_1 + b_1$ is the first pair.';
+  const neighbor = 'The next quantity is $c_2 + d_2$ here.';
+  const typesetCalls = [];
+  const rig = overlayRig(ctx, {
+    screen: `${active}\n`, messages: [active, neighbor],
+    window: { requestAnimationFrame() {} }, // No requestIdleCallback, as in WebKit.
+    typeset: (tex, _display, target) => {
+      typesetCalls.push(tex);
+      target.getBoundingClientRect = () => ({ width: 40, height: 12 });
+    },
+  });
+  t.after(() => rig.overlay.dispose());
+  await rig.settle();
+  assert.deepEqual(typesetCalls, ['a_1 + b_1']);
+  await rig.settle(249);
+  assert.deepEqual(typesetCalls, ['a_1 + b_1'], 'fallback is not an aggressive 60 ms timer');
+
+  rig.key();
+  await rig.settle(400);
+  rig.data(); // IME/paste can emit onData without an onKey event.
+  await rig.settle(499);
+  assert.deepEqual(typesetCalls, ['a_1 + b_1'], 'queued slices stay paused as typing continues');
+  await rig.settle(1);
+  assert.ok(typesetCalls.includes('c_2 + d_2'), 'queued work resumes after 500 ms quiet');
 });
 
 test('terminal math overlay: a typesetter that is still loading is retried, and a press during a fetch keeps the layer away', async (t) => {
@@ -2276,10 +2400,13 @@ test('terminal math overlay: a typesetter that is still loading is retried, and 
   });
   await rig.settle();
   assert.equal(rig.nodes('ws-math-mark').length, 1, 'not loaded yet: marked, not remembered as broken');
+  release = null;
+  await rig.settle(500);
   ready = true;
   rig.overlay.refresh();
   await rig.settle(0);
   // The refresh is waiting on the transcript; a press starts meanwhile.
+  assert.ok(release, 'the refresh has started a new fetch');
   rig.element.dispatch('pointerdown', { button: 0, clientX: 10, clientY: 10, pointerType: 'mouse' });
   release();
   await rig.settle(0);
@@ -2548,6 +2675,12 @@ test('terminal math overlay: virtual overscan parks/restores in 0 ms, clips abov
   // Now commit the scroll down 4 rows (msg0 rows 1..3 -> -3..-1 -> completely off-screen -> parked in overscan).
   rig.render();
   assert.equal(rig.nodes('is-display').length, 0, 'scrolled-off cover parked out of live layer');
+  const getLine = rig.buffer.getLine;
+  let reads = 0;
+  rig.buffer.getLine = (r) => { reads += 1; return getLine(r); };
+  rig.render(4, 4);
+  assert.equal(reads, 0, 'a narrow unrelated repaint does not inspect the grid with parked covers');
+  rig.buffer.getLine = getLine;
 
   // Scroll further down to offset 8: msg1 enters screen -> rAF paintCached renders msg1 with 0 fetchSources!
   rig.buffer.setText(viewAt(8));

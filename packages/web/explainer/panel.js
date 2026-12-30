@@ -99,6 +99,7 @@ export function createExplainerController({
   socketFactory = null,
   watchHub = null,
   onAuthExpired = null,
+  onOpenFile = null,
   onStateChange,
   connectOnInit = true,
   timers = globalThis,
@@ -877,6 +878,7 @@ export function createExplainerController({
     get state() { return snapshot(); },
     // The same-origin API client; view features (notes, transcripts, knowledge base) reuse it.
     get api() { return api; },
+    onOpenFile,
     // Shared watch hub so sibling notebooks (Compute) reuse the same transport connection.
     get watchHub() { return activeHub(); },
     refresh, connectWatch, suspend, resume, close,

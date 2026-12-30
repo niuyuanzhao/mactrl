@@ -432,8 +432,8 @@ def test_workspace_bg_pool_is_isolated_and_closed_cleanly(tmp_path: Path) -> Non
         assert bg_pool is not pool
         assert pool._executor._max_workers == 8
         assert pool._capacity == 8 + 64
-        assert bg_pool._executor._max_workers == 2
-        assert bg_pool._capacity == 2 + 32
+        assert bg_pool._executor._max_workers == 4
+        assert bg_pool._capacity == 4 + 32
     finally:
         close_workspace_app(app)
     assert pool._closed is True

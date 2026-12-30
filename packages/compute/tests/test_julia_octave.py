@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
 import pytest
 
+from mpcompute.operations import COMPUTE_OPERATIONS
 from mpcompute.octave_engine import OctaveComputeWorker
 from mpcompute.service import ComputeService
 from mpcompute.toolchains import find_octave_executable, julia_paths, read_julia_environment
@@ -129,3 +131,28 @@ def test_missing_engines_say_what_to_install(tmp_path: Path) -> None:
         assert svc.status()["julia"]["provisioned"] is False
     finally:
         svc.close()
+
+
+
+@needs_julia
+def test_julia_background_tails_c_solver_output_before_return(service: ComputeService) -> None:
+    async def exercise() -> None:
+        async with service.jobs.subscribe() as watch:
+            handle = await COMPUTE_OPERATIONS["julia"].invoke(service, {
+                "code": 'ccall(:puts, Cint, (Cstring,), "solver progress")\nsleep(3)\n42',
+                "wait_s": 0,
+                "max_runtime_s": 45,
+            })
+            async with asyncio.timeout(30):
+                while True:
+                    event = await watch.get()
+                    if event.event != "compute_job" or event.data["job_id"] != handle["job_id"]:
+                        continue
+                    assert event.data["running"], event.data
+                    if "solver progress" in event.data["output_tail"]:
+                        assert event.data["health"]["alive"]
+                        break
+            completed = await service.jobs.wait(handle["job_id"], 15)
+            assert completed["job_status"] == "completed" and completed["result"]["normalized"] == "42"
+
+    asyncio.run(exercise())

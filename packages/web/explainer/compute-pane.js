@@ -1,12 +1,12 @@
 // Compute notebook: hybrid composer, unified calculation tape, and executable artifact drawer.
 import { T } from './strings.js';
 import { explainerIcons } from './dom.js';
-import { computeRoutes, explainRoutes, explainAssetUrl, resultDetail } from './wire.js';
+import { createComputeJobs, computeRoutes, explainRoutes, explainAssetUrl, resultDetail } from './wire.js';
 import { createComposer } from './composer.js';
 import { createContextPicker } from './context-picker.js';
 import { createTranscriptRenderer } from './transcript.js';
 import { mountSessionDock, mountTurnSurface, projectSessionPage, turnVersions } from './surface.js';
-import { describeRequest, renderComputePod, renderMath } from './compute-pods.js';
+import { computeRuntimeText, describeRequest, mountComputeJobRow, renderComputePod, renderMath } from './compute-pods.js';
 import { compileSafeMathFn } from './graph-canvas.js';
 import { resolveStaticAssetUrl } from '../shared/render.js';
 import { reconcileKeyed } from '../shared/ui.js';
@@ -323,7 +323,9 @@ const KEYS = {
 const KEY_COLS = { calc: [3, 4], func: [5], matrix: [5], cas: [4], greek: [7], sym: [7] };
 
 export function mountComputePane({ api, controller, kit, md, notify, copy, onImage, onSendToExplain, onHealth, onDrawerChange,
-  window: win = kit.doc.defaultView, narrow = false, timers = globalThis } = {}) {
+  window: win = kit.doc.defaultView, narrow = false, timers = globalThis, computeJobs = null } = {}) {
+  const ownsJobs = !computeJobs;
+  computeJobs ??= createComputeJobs({ api, timers, watchFactory: typeof win?.EventSource === 'function' ? (url) => new win.EventSource(url) : undefined });
   const element = kit.el('section', 'cp');
   const role = (node, name) => { node.setAttribute('data-role', `compute-${name}`); return node; };
   const button = (label, action, callback, title = '', cls = 'cp-chip') => {
@@ -343,6 +345,8 @@ export function mountComputePane({ api, controller, kit, md, notify, copy, onIma
     layout: 'compute',
     commands: {
       interrupt: () => controller.interrupt(),
+      stopTask: (taskId) => controller.stopTask(taskId),
+      cancelCompute: computeJobs.cancel, isCancellingCompute: computeJobs.isCancelling, notify,
       dismissWarning: () => controller.dismissContextWarning(),
     },
   });
@@ -447,7 +451,10 @@ export function mountComputePane({ api, controller, kit, md, notify, copy, onIma
   mathDock.append(mathRow, strip, keypad);
   composerDock.append(composer.element, mathDock);
   tape.append(earlier, empty, cells);
-  element.append(tape, dock, warning, composerDock);
+  const engineBar = role(kit.el('div', 'cp-engine-bar'), 'engines');
+  engineBar.setAttribute('aria-label', C.engines);
+  engineBar.hidden = true;
+  element.append(engineBar, tape, dock, warning, composerDock);
 
   let disposed = false, previewTimer, drawerTimer, lastDraft = '', lastMath = '', localSeq = 0, lastNotice = 0;
   let watchFrame = null, liveBox = null, liveHostRow = null, drawerTab = 'receipts', editingSpan = null, cellCollection = null;
@@ -468,7 +475,7 @@ export function mountComputePane({ api, controller, kit, md, notify, copy, onIma
     onLean: requestLean,
     onExplain: (context) => onSendToExplain?.(formatExplainHandoff(context)) };
   let renderCleanups = null;
-  const transcript = createTranscriptRenderer({ api, kit, md, onImage,
+  const transcript = createTranscriptRenderer({ api, kit, md, onImage, computeJobs,
     onNotice: notify, onEventPatched: (id, patch) => controller.patchEvent(id, patch),
     compute: { ...podOptions, registerCleanup: (fn) => renderCleanups?.push(fn) } });
   const clean = (fns = []) => { for (const fn of fns) fn(); };
@@ -752,7 +759,7 @@ export function mountComputePane({ api, controller, kit, md, notify, copy, onIma
     }
   }
   function runQuick(tex, assumptions = [], preferGraph = false, label = '') {
-    return runLocal(computeRoutes.quick, { latex: tex, ascii: '', assumptions, timeout_s: 20 },
+    return runLocal(computeRoutes.quick, { latex: tex, ascii: '', assumptions },
       { tex, prose: label, input: tex, tool: preferGraph ? 'plot' : 'quick', preferGraph });
   }
   function fastCurrent(drawing) {
@@ -764,9 +771,14 @@ export function mountComputePane({ api, controller, kit, md, notify, copy, onIma
     const item = { ...cell, key: `local:${++localSeq}`, ts: Date.now() / 1000, output: null };
     local.push(item);
     paintTape(controller.state, { stick: true });
-    const res = await request(item.key, url, payload, url === computeRoutes.libraryCall ? 75_000 : 25_000);
-    if (!res) return;
-    item.output = res.data?.kind || res.data?.agreement || res.data?.diagnostics ? res.data
+    const res = await computeJobs.run(url, payload, (job) => {
+      if (disposed) return;
+      item.job = job;
+      paintTape(controller.state);
+    });
+    if (!res || disposed) return;
+    item.job = null;
+    item.output = res.data?.kind || res.data?.agreement || res.data?.diagnostics || res.data?.job_status ? res.data
       : { ok: false, agreement: 'failed', error: err(res) };
     const summary = summarizeQuickRun(item);
     if (summary) unseenQuick.push(summary);
@@ -843,11 +855,15 @@ export function mountComputePane({ api, controller, kit, md, notify, copy, onIma
     clean(row.cleanups);
     row.cleanups = [];
     row.outBody.replaceChildren();
+    row.jobView = null;
     renderCleanups = row.cleanups;
     try {
       if (item.output) row.outBody.appendChild(renderComputePod({ ...podOptions, result: item.output, input: item.input,
         tool: item.tool, preferGraph: item.preferGraph, registerCleanup: (fn) => row.cleanups.push(fn) }));
-      else if (item.tool) row.outBody.appendChild(kit.el('div', 'cp-pending', C.running));
+      else if (item.job) {
+        row.jobView = mountComputeJobRow({ kit, onCancel: computeJobs.cancel, onNotice: notify });
+        row.outBody.appendChild(row.jobView.element);
+      } else if (item.tool) row.outBody.appendChild(kit.el('div', 'cp-pending', C.running));
       else if (item.answer) {
         const ev = item.answer;
         const content = () => {
@@ -915,8 +931,9 @@ export function mountComputePane({ api, controller, kit, md, notify, copy, onIma
         row.inIndex.textContent = `In[${number}]`; row.outIndex.textContent = `Out[${number}]`;
         const input = JSON.stringify(item.user || [item.tex, item.prose]);
         if (row.inputKey !== input) { row.inputKey = input; paintInput(item, row); }
-        const output = item.tool ? item.output : JSON.stringify([item.answer, item.note]);
+        const output = item.tool ? item.output || item.job?.job_id || null : JSON.stringify([item.answer, item.note]);
         if (row.outputKey !== output) { row.outputKey = output; paintOutput(item, row, busy); }
+        if (item.job) row.jobView?.update(item.job, computeJobs.isCancelling(item.job.job_id));
         if (row.busy !== busy) {
           row.busy = busy;
           for (const ctl of row.outBody.querySelectorAll('[data-cp-turn-control]')) ctl.disabled = busy || ctl.hasAttribute('data-cp-turn-boundary');
@@ -1095,29 +1112,45 @@ export function mountComputePane({ api, controller, kit, md, notify, copy, onIma
     });
     list.replaceChildren(...(nodes.length ? nodes : [kit.el('p', 'cp-empty', searching ? C.libraryEmpty : C.receiptsEmpty)]));
   }
-  async function refreshStatus() {
-    const res = await request('status', computeRoutes.status);
-    if (!res) return;
-    const data = res.data || {}, py = data.python || {}, sage = data.sage || {}, lean = data.lean || {};
+  function refreshStatus() {
+    computeJobs.start();
+    return computeJobs.refresh();
+  }
+  function paintEngineStatus({ status: data, engines: runtimes, statusOk, jobs }) {
+    const py = data.python || {}, sage = data.sage || {}, lean = data.lean || {};
+    sessionDock.setComputeJobs(jobs);
     drawerTabs.hidden = !(data.library?.artifact_count > 0);
     const engines = [[`SymPy ${py.sympy || ''}`.trim(), py.available], [`SageMath ${sage.version || ''}`.trim(), sage.available],
       [`Lean 4 ${lean.version || ''}`.trim(), lean.available]];
-    if (Object.hasOwn(data, 'julia')) {
+    if (Object.hasOwn(data, 'julia') || Object.hasOwn(runtimes, 'julia')) {
       const { available, binary, provisioned, version } = data.julia || {};
       const unprovisioned = (available === true || Boolean(binary)) && provisioned === false;
       engines.push([[C.julia, version].filter(Boolean).join(' '), unprovisioned ? false : available, unprovisioned ? C.environmentNotReady : '']);
     }
-    if (Object.hasOwn(data, 'octave')) {
+    if (Object.hasOwn(data, 'octave') || Object.hasOwn(runtimes, 'octave')) {
       const { available, version } = data.octave || {};
       engines.push([[C.octave, version].filter(Boolean).join(' '), available]);
     }
     const ready = engines.filter(([, ok]) => ok === true).length;
-    const tone = !res.ok || data.ok === false || !ready ? 'bad' : ready === engines.length && sage.fricas_available !== false && lean.has_mathlib !== false ? 'good' : 'warn';
+    const tone = !statusOk || data.ok === false || !ready ? 'bad' : ready === engines.length && sage.fricas_available !== false && lean.has_mathlib !== false ? 'good' : 'warn';
     const tooltip = engines.map(([name, ok, note]) => `${name}：${note || (ok === true ? C.available : ok === false ? C.unavailable : C.unknownStatus)}`);
     if (sage.fricas_available === false) tooltip.push(C.fricasUnavailable);
     if (lean.has_mathlib === false) tooltip.push(C.mathlibUnavailable);
     if (sage.fricas_version) tooltip.push(`FriCAS ${sage.fricas_version}`);
     onHealth?.({ tone, title: tooltip.join(' · ') });
+    const badges = Object.entries(runtimes).map(([engine, runtime]) => {
+      const job = jobs.find((entry) => entry.job_id === runtime.active_job_id);
+      const meta = computeRuntimeText({ engine, ...runtime, job_status: job?.job_status, observedAt: job?.observedAt,
+        elapsed_ms: job?.elapsed_ms ?? (runtime.active_job_id ? runtime.elapsed_ms : undefined), health: job?.health ?? runtime });
+      const badge = kit.el('span', 'cp-engine-badge', [meta.name, meta.state, meta.elapsed,
+        runtime.queue_depth > 0 ? C.queue(runtime.queue_depth) : '', meta.health, meta.stall].filter(Boolean).join(' · '));
+      badge.setAttribute('data-engine', engine);
+      const tooltip = [runtime.stall_reason, runtime.output_tail?.slice(-4000)].filter(Boolean).join('\n');
+      if (tooltip) badge.title = tooltip;
+      return badge;
+    });
+    engineBar.replaceChildren(...badges);
+    engineBar.hidden = !badges.length;
   }
   showKeyTab('calc');
   setKeypad(false);
@@ -1125,6 +1158,7 @@ export function mountComputePane({ api, controller, kit, md, notify, copy, onIma
   paintMixedPreview();
   updatePreview();
   render(controller.state);
+  const unsubscribeJobs = computeJobs.subscribe(paintEngineStatus);
   return {
     element, controller, refreshStatus, render, setDrawer, toggleDrawer: () => setDrawer(backdrop.hidden),
     closeMenus: composer.closeMenus, ingestFiles: composer.ingestFiles,
@@ -1133,6 +1167,9 @@ export function mountComputePane({ api, controller, kit, md, notify, copy, onIma
     setDraft(text) { controller.setDraft(text); prose.focus?.(); },
     dispose() {
       disposed = true;
+      unsubscribeJobs();
+      transcript.dispose();
+      if (ownsJobs) computeJobs.dispose();
       if (previewTimer !== undefined) timers.clearTimeout(previewTimer);
       if (drawerTimer !== undefined) timers.clearTimeout(drawerTimer);
       if (watchFrame !== null) win?.cancelAnimationFrame?.(watchFrame);

@@ -8,7 +8,9 @@ sessions when turns are excluded, retried, or switched without mutating original
 from __future__ import annotations
 
 import collections
+from collections.abc import Mapping
 import copy
+from functools import lru_cache
 import json
 import os
 from pathlib import Path
@@ -241,26 +243,59 @@ def _merge_usage(dst: dict[str, int], raw_usage: Any) -> None:
             dst[key] = int(dst.get(key, 0)) + val
 
 
+def _main_leaf_uuid(
+    by_uuid: dict[str, dict[str, Any]], rows: list[dict[str, Any]], last_leaf_uuid: str, last_leaf_idx: int,
+) -> str:
+    leaf = last_leaf_uuid if last_leaf_uuid in by_uuid else ""
+    candidates = rows[last_leaf_idx:] if leaf and last_leaf_idx >= 0 else rows
+    for row in reversed(candidates):
+        if row["type"] in ("user", "assistant") or _is_compact_boundary(row):
+            uid = row["uuid"]
+            if not leaf or _has_ancestor(by_uuid, uid, leaf):
+                return uid
+    return leaf
+
+
+def _context_input_usage(raw_usage: Any) -> dict[str, int]:
+    if not isinstance(raw_usage, Mapping):
+        return {}
+    return {
+        key: value for key in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
+        if type(value := raw_usage.get(key)) is int and value >= 0
+    }
+
+
+@lru_cache(maxsize=_PROJECT_CACHE_MAX)
+def _latest_context_tokens_cached(jsonl_path: str, stamp: tuple[int, int], up_to_uuid: str) -> int:
+    by_uuid, rows, last_leaf_uuid, last_leaf_idx, _ = _parse_jsonl_nodes(jsonl_path)
+    leaf = up_to_uuid or _main_leaf_uuid(by_uuid, rows, last_leaf_uuid, last_leaf_idx)
+    for row in reversed(_walk_ancestor_chain(by_uuid, leaf)):
+        if _is_compact_boundary(row):
+            break
+        if row["type"] == "assistant":
+            node, = _load_full_nodes(jsonl_path, [row])
+            msg = node.get("message")
+            usage = msg.get("usage") if isinstance(msg, dict) else None
+            return sum(_context_input_usage(usage if isinstance(usage, dict) else node.get("usage")).values())
+    return 0
+
+
+def latest_context_tokens(jsonl_path: Path, *, up_to_uuid: str = "") -> int:
+    """Return the last main-chain assistant call's input usage after compaction, optionally at an anchor."""
+    try:
+        st = jsonl_path.stat()
+        return _latest_context_tokens_cached(os.path.realpath(jsonl_path), (st.st_mtime_ns, st.st_size), up_to_uuid)
+    except OSError:
+        return 0
+
+
 def _project_native_uncached(jsonl_path: str) -> dict[str, Any]:
     by_uuid, rows, last_leaf_uuid, last_leaf_idx, session_id = _parse_jsonl_nodes(jsonl_path)
     if not session_id and jsonl_path:
         session_id = os.path.splitext(os.path.basename(jsonl_path))[0]
 
-    leaf_uuid = last_leaf_uuid if (last_leaf_uuid and last_leaf_uuid in by_uuid) else ""
-    if leaf_uuid and last_leaf_idx >= 0:
-        for row in reversed(rows[last_leaf_idx:]):
-            if row.get("type") in ("user", "assistant") and isinstance(row.get("uuid"), str) and row["uuid"].strip():
-                cand = row["uuid"].strip()
-                if _has_ancestor(by_uuid, cand, leaf_uuid):
-                    leaf_uuid = cand
-                    break
-    if not leaf_uuid:
-        for row in reversed(rows):
-            if row.get("type") in ("user", "assistant") and isinstance(row.get("uuid"), str) and row["uuid"].strip():
-                leaf_uuid = row["uuid"].strip()
-                break
-
-    chain = _walk_ancestor_chain(by_uuid, leaf_uuid) if leaf_uuid else []
+    leaf_uuid = _main_leaf_uuid(by_uuid, rows, last_leaf_uuid, last_leaf_idx)
+    chain = _walk_ancestor_chain(by_uuid, leaf_uuid)
     turns: list[dict[str, Any]] = []
     compact_boundaries: list[str] = []
     cur_turn: dict[str, Any] | None = None

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import mmap
 import os
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -143,10 +144,20 @@ def _scan_jsonl(
 
     try:
         for attempt in range(3):
-            before = _file_snapshot(os.fstat(fd))
+            info = os.fstat(fd)
+            before = _file_snapshot(info)
             dev, ino, size, mtime, ctime = before
+            same_inode = resume is not None and resume.incarnation[:2] == (dev, ino)
+            # A verified APFS copy keeps the logical size and mtime. Still require the
+            # cursor witness: a compressed file is not necessarily the same transcript.
+            compressed_copy = (
+                resume is not None and not same_inode and resume.next_offset > 0
+                and resume.incarnation[0] == dev and resume.incarnation[2] == size
+                and resume._times[0] == mtime
+                and getattr(info, "st_flags", 0) & getattr(stat, "UF_COMPRESSED", 0x20)
+            )
             can_resume = (
-                resume is not None and resume.incarnation[:2] == (dev, ino)
+                resume is not None and (same_inode or compressed_copy)
                 and 0 <= resume.next_offset <= resume.incarnation[2] <= size
                 and 0 <= resume.boundary_length <= min(_BOUNDARY_BYTES, resume.next_offset)
                 and (resume.boundary_length > 0 or resume.next_offset == 0)
@@ -165,7 +176,7 @@ def _scan_jsonl(
                 window_budget -= length
                 can_resume = (
                     len(boundary) == length and sha256_hex(boundary) == resume.boundary_digest
-                    and (resume.incarnation[2] < size or resume._times == (mtime, ctime))
+                    and (compressed_copy or resume.incarnation[2] < size or resume._times == (mtime, ctime))
                 )
                 if not can_resume:
                     base, boundary = 0, b""

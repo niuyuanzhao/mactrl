@@ -308,17 +308,17 @@ def test_subport_proxy_http_sse_ws_embed_only_and_code_4409_eviction(tmp_path: P
                 assert "X-Frame-Options" not in iframe_ok.headers
                 assert iframe_ok.headers["Content-Security-Policy"] == f"frame-ancestors 'self' {_ORIGIN}"
 
-                # 2. HTTP forwarding injects secret header, strips ws_code_inst, and keeps cookies on code (only a2a strips).
+                # 2. HTTP forwarding injects secret header, strips ws_code_inst and workspace_user, and keeps upstream cookies.
                 fwd = await code_http.fetch(
                     code_base + "/inspect?ws_code_inst=instaaaa&keep=yes",
-                    headers={**_FETCH, "Cookie": auth_cookie},
+                    headers={**_FETCH, "Cookie": f"{auth_cookie}; upstream_pref=1"},
                     raise_error=False,
                 )
                 assert fwd.code == 200
                 payload = json.loads(fwd.body)
                 assert payload["query"] == "keep=yes"
                 assert payload["auth"] == "Bearer injected-upstream-token"
-                assert received_http_headers[-1].get("Cookie") == auth_cookie
+                assert received_http_headers[-1].get("Cookie") == "upstream_pref=1"
 
                 # 3. SSE streams first chunk BEFORE upstream finishes (zero buffering!).
                 parser = SseParser()
@@ -647,17 +647,17 @@ def test_subport_auth_ws_origin_embed_gzip_and_hop_by_hop_hardening(tmp_path: Pa
                     finally:
                         sock.close()
 
-                # 4 + 10. Identity encoding pinned, Connection-nominated headers stripped, body intact.
+                # 4 + 10. Identity encoding pinned, Connection-nominated headers and workspace_user stripped, upstream cookies kept.
                 ok = await http.fetch(
                     base + "/plain",
-                    headers={**_FETCH, "Cookie": cookie, "Connection": "X-Evil-Hop", "X-Evil-Hop": "s3cr3t", "X-Keep": "ok"},
+                    headers={**_FETCH, "Cookie": f"{cookie}; upstream_pref=1", "Connection": "X-Evil-Hop", "X-Evil-Hop": "s3cr3t", "X-Keep": "ok"},
                     raise_error=False,
                 )
                 assert ok.code == 200 and ok.body == _PLAIN_BODY
                 fwd = seen[-1]
                 assert fwd.get("Accept-Encoding") == "identity"
                 assert "X-Evil-Hop" not in fwd and fwd.get("X-Keep") == "ok"
-                assert fwd.get("Cookie") == cookie
+                assert fwd.get("Cookie") == "upstream_pref=1"
                 # An upstream ignoring identity keeps its Content-Encoding paired with the raw bytes.
                 forced = await http.fetch(base + "/forcegzip", headers={**_FETCH, "Cookie": cookie}, raise_error=False)
                 assert forced.code == 200 and forced.body == _PLAIN_BODY

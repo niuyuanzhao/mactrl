@@ -24,6 +24,7 @@ export function createMarkdownRenderer({
   kit,
   onImage = null,
   onCopy = null,
+  onOpenFile = null,
 } = {}) {
   if (!kit || typeof kit.el !== 'function') throw new TypeError('Expected a DOM kit.');
   const doc = kit.doc;
@@ -120,7 +121,8 @@ export function createMarkdownRenderer({
     let rich = false;
     if (mdDom && typeof mdDom.toNodes === 'function') {
       try {
-        container.appendChild(mdDom.toNodes(value, { doc: true, latexDelims: true, wiki: wiki || undefined, img: img || undefined }));
+        const href = typeof onOpenFile === 'function' ? (ref) => /^file:/i.test(ref) ? () => onOpenFile(ref) : null : undefined;
+        container.appendChild(mdDom.toNodes(value, { doc: true, latexDelims: true, wiki: wiki || undefined, img: img || undefined, href }));
         rich = true;
         // md-dom settles every diagram itself (failed ones are marked data-mmd-state="err").
         if (typeof mdDom.renderDiagrams === 'function') void mdDom.renderDiagrams(container);

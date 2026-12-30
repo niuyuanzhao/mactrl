@@ -13,7 +13,7 @@ import { createStreamView } from '../explainer/stream.js';
 import { mountSessionDock } from '../explainer/surface.js';
 import { mountKbBrowser } from '../explainer/kb-browser.js';
 import { formatExplainHandoff, mountComputePane } from '../explainer/compute-pane.js';
-import { COMPUTE_EID } from '../explainer/wire.js';
+import { COMPUTE_EID, createComputeJobs } from '../explainer/wire.js';
 import { NARROW_MEDIA_QUERY } from '../shared/layout-prefs.js';
 import { extractDataTransferPayload, isEditableField, isElementVisible } from '../shared/clipboard.js';
 import { resolveStaticAssetUrl } from '../shared/render.js';
@@ -43,6 +43,7 @@ export function mountExplainerView({
   document: doc = container?.ownerDocument ?? globalThis.document ?? null,
   window: win = doc?.defaultView ?? globalThis.window ?? null,
   onRequestVisible = null,
+  onOpenFile = null,
   resolvePasteOwner = null,
   watchFactory, socketFactory, onAuthExpired,
 } = {}) {
@@ -82,9 +83,13 @@ export function mountExplainerView({
     const res = await copyText(win, text);
     controller.setNotice(res.ok ? (okText || T.copied) : (res.error || T.copyFailed), res.ok ? 'info' : 'alert');
   };
-  const md = createMarkdownRenderer({ markdownDom, window: win, kit, onImage: showImage, onCopy: copy });
+  const md = createMarkdownRenderer({ markdownDom, window: win, kit, onImage: showImage, onCopy: copy, onOpenFile: onOpenFile ?? controller.onOpenFile });
+  const computeJobs = createComputeJobs({ api: client,
+    watchFactory: watchFactory ?? (typeof win?.EventSource === 'function' ? (url) => new win.EventSource(url) : undefined),
+    timers: typeof win?.setTimeout === 'function' ? win : globalThis,
+  });
   const transcript = createTranscriptRenderer({
-    api: client, kit, md, onImage: showImage,
+    api: client, kit, md, onImage: showImage, computeJobs,
     onNotice: (text, tone) => controller.setNotice(text, tone),
     onEventPatched: (id, patch) => controller.patchEvent(id, patch),
     compute: { window: win, copy, onExplain: (context) => sendToExplain(formatExplainHandoff(context)) },
@@ -163,10 +168,13 @@ export function mountExplainerView({
     commands: {
       interrupt: () => controller.interrupt(),
       stopTask: (taskId) => controller.stopTask(taskId),
+      cancelCompute: computeJobs.cancel, isCancellingCompute: computeJobs.isCancelling,
+      notify: (text, tone) => controller.setNotice(text, tone),
       dismissWarning: () => controller.dismissContextWarning(),
     },
   });
   const { dock, warnBar, stopBtn } = sessionDock;
+  disposers.push(computeJobs.subscribe(({ jobs }) => sessionDock.setComputeJobs(jobs)));
 
   chatPane.append(subbar, flowWrap, dock, warnBar, composer.element);
   const computePane = kit.el('div', 'ex-compute');
@@ -279,7 +287,7 @@ export function mountExplainerView({
           onStateChange: (next) => compute?.render(next),
         });
         compute = mountComputePane({
-          api: client, controller: computeController, kit, md, copy, onImage: showImage, onSendToExplain: sendToExplain,
+          api: client, controller: computeController, kit, md, copy, computeJobs, onImage: showImage, onSendToExplain: sendToExplain,
           notify: (text, tone) => controller.setNotice(text, tone), timers, window: win,
           narrow: (computePane.clientWidth || root.clientWidth || container.clientWidth || win?.innerWidth || 0) <= 640,
           onHealth: ({ tone, title }) => {
@@ -626,6 +634,8 @@ export function mountExplainerView({
     detachScroller?.();
     if (noticeTimer) (win ?? globalThis).clearTimeout(noticeTimer);
     cancelConfirm(root);
+    computeJobs.dispose();
+    transcript.dispose();
     kb?.dispose();
     compute?.dispose();
     computeController?.close();
@@ -647,8 +657,12 @@ export function mountExplainerView({
     openKbNote,
     sendContext,
     syncLayout: syncMobileHeaderControls,
-    beforeHide: () => activeScroller.beforeHide?.() ?? null,
+    beforeHide: ({ suspend = false } = {}) => {
+      if (suspend) computeJobs.suspend();
+      return activeScroller.beforeHide?.() ?? null;
+    },
     afterShow: () => {
+      computeJobs.start();
       syncMobileHeaderControls();
       return activeScroller.afterShow?.();
     },
@@ -662,6 +676,7 @@ export function mountExplainer({
   document: doc = container?.ownerDocument ?? globalThis.document ?? null,
   window: win = doc?.defaultView ?? globalThis.window ?? null,
   onRequestVisible = null,
+  onOpenFile = null,
   resolvePasteOwner = null,
 } = {}) {
   let view = null, shown = false, activation = null;
@@ -670,6 +685,7 @@ export function mountExplainer({
     ...(typeof watchFactory === 'function' ? { watchFactory } : typeof win?.EventSource === 'function' ? { watchFactory: (url) => new win.EventSource(url) } : {}),
     socketFactory,
     onAuthExpired,
+    onOpenFile,
     connectOnInit: false,
     onStateChange: (next) => view?.render(next),
     timers: win && typeof win.setTimeout === 'function' ? win : globalThis,
@@ -682,7 +698,7 @@ export function mountExplainer({
   function setVisible(visible, { suspend = false } = {}) {
     if (view.disposed) return;
     if (!visible) {
-      if (shown) view.beforeHide();
+      if (shown || suspend) view.beforeHide({ suspend });
       shown = false;
       if (suspend) {
         view.computeController?.suspend();
@@ -697,9 +713,8 @@ export function mountExplainer({
     if (!activation) {
       controller.connectWatch();
       activation = controller.refresh({ absorbInitialWatchSync: true });
-    } else {
-      view.afterShow();
     }
+    view.afterShow();
     return activation;
   }
   return {

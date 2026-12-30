@@ -22,7 +22,7 @@ from mpworkspace.app import close_workspace_app, create_workspace_app
 from mpworkspace.config import WorkspaceConfig
 from mpworkspace.files import FileService
 from mpworkspace.origins import allowed_origins, tailnet_dns_name
-from mpworkspace.session_titles import effective_title, tail_title_pair
+from mpworkspace.session_titles import effective_title, head_cwd, tail_title_pair
 from mpworkspace.terminal import TerminalService
 from mpworkspace.tmux_ops import TmuxWorkspaceOps
 
@@ -110,6 +110,39 @@ def test_titles_prefer_custom_then_job_name_then_ai_title(tmp_path: Path) -> Non
     assert effective_title(transcript, None, jobs) == "Manual name"
     (jobs / _SID[:8] / "state.json").write_text(json.dumps({"sessionId": _SID, "name": "Interrupted coding session"}))
     os.utime(transcript, None)
+
+
+def test_head_cwd_caches_results_and_misses_by_scan_budget_and_stamp(tmp_path: Path, monkeypatch) -> None:
+    transcript = tmp_path / "session.jsonl"
+    transcript.write_bytes(b'{"cwd":"relative"}\n{"cwd":"/initial"}\n')
+    opened = []
+    real_open = Path.open
+
+    def record_open(path, *args, **kwargs):
+        if path == transcript:
+            opened.append(path)
+        return real_open(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", record_open)
+        for opts, expected in (
+            ({}, "/initial"), ({"max_lines": 1}, None), ({"max_bytes": 5}, None),
+            ({"max_line_bytes": 10}, None), ({"require_abs": False}, "relative"),
+        ):
+            assert head_cwd(transcript, **opts) == expected
+            assert head_cwd(transcript, **opts) == expected
+    assert len(opened) == 5
+
+    info = transcript.stat()
+    transcript.write_bytes(b'{"cwd":"relative"}\n{"cwd":"/updated"}\n')
+    os.utime(transcript, ns=(info.st_atime_ns, info.st_mtime_ns + 1_000_000_000))
+    assert transcript.stat().st_size == info.st_size
+    assert head_cwd(transcript) == "/updated"
+    info = transcript.stat()
+    transcript.write_bytes(b'{"cwd":"/larger-transcript-cwd-example"}\n')
+    os.utime(transcript, ns=(info.st_atime_ns, info.st_mtime_ns))
+    assert transcript.stat().st_size != info.st_size
+    assert head_cwd(transcript) == "/larger-transcript-cwd-example"
 
 
 def test_document_converters_errors_and_crlf_text(tmp_path: Path) -> None:
@@ -217,7 +250,9 @@ def test_cross_socket_pane_lookup_and_paste_find_client_on_other_socket(tmp_path
     sock_dir.mkdir()
     other_sock = sock_dir / "other-sock"
     other_sock.write_text("")
-    config = _config(tmp_path, tmux_socket="configured", use_tmux=True)
+    for name in ("mp-test-old", "mp-ws-probe-old", "mp-test-configured"):
+        (sock_dir / name).touch()
+    config = _config(tmp_path, tmux_socket="mp-test-configured", use_tmux=True)
     seen_paste: list[tuple[list[str], bytes]] = []
     seen_cmds: list[list[str]] = []
 
@@ -228,20 +263,53 @@ def test_cross_socket_pane_lookup_and_paste_find_client_on_other_socket(tmp_path
             return _ok(cmd, f"100 1\n101 100\n".encode())
         if "list-clients" in cmd:
             if "-S" in cmd and str(other_sock) in cmd:
-                return _ok(cmd, b"101\t%7\n")
+                values = {"#{client_pid}": "101", "#{pane_id}": "%7", "#{@sid}": "sid-from-other",
+                          "#{@proj}": ""}
+                return _ok(cmd, ("\t".join(values[field] for field in cmd[-1].split("\t")) + "\n").encode())
             return _ok(cmd, b"")
-        if "display-message" in cmd and "-S" in cmd and str(other_sock) in cmd:
-            return _ok(cmd, b"sid-from-other\n")
         return _ok(cmd)
 
     ops = TmuxWorkspaceOps(config, TerminalService(config), runner=runner,
                            input_runner=lambda argv, data: (seen_paste.append((list(argv), data)), _ok(argv))[1],
                            tmux_tmpdir=tmp_path)
     assert ops.client_target(100) == (("-S", str(other_sock)), "%7")
-    assert ops.pane_fields(100, "#{@sid}") == ["sid-from-other"]
+    assert seen_cmds[1:] == [
+        ["tmux", "-L", "mp-test-configured", "list-clients", "-F", "#{client_pid}\t#{pane_id}"],
+        ["tmux", "-S", str(other_sock), "list-clients", "-F", "#{client_pid}\t#{pane_id}"],
+    ]
+    seen_cmds.clear()
+    assert ops.pane_fields(100, "#{@sid}", "#{@proj}") == ["sid-from-other", ""]
+    assert seen_cmds == [["tmux", "-S", str(other_sock), "list-clients", "-F",
+                          "#{client_pid}\t#{pane_id}\t#{@sid}\t#{@proj}"]]
     assert ops.tmux_paste(100, "line1\nline2") is True
     assert seen_paste[0][0][:3] == ["tmux", "-S", str(other_sock)] and seen_paste[0][1] == b"line1\nline2"
     assert any(c[:3] == ["tmux", "-S", str(other_sock)] and "paste-buffer" in c and "-p" in c for c in seen_cmds)
+
+
+def test_session_file_rechecks_unique_path_when_positive_and_negative_entries_expire(tmp_path: Path, monkeypatch) -> None:
+    from mpworkspace import tmux_ops
+
+    config = _config(tmp_path, sessions_root=tmp_path / "projects")
+    ops = TmuxWorkspaceOps(config, TerminalService(config))
+    first = config.sessions_root / "first" / f"{_SID}.jsonl"
+    second = config.sessions_root / "second" / first.name
+    for path in (first, second):
+        path.parent.mkdir(parents=True)
+    first.touch()
+    now = 100.0
+    monkeypatch.setattr(tmux_ops, "time", SimpleNamespace(monotonic=lambda: now))
+
+    assert ops.session_file(_SID) == first
+    second.touch()
+    now = 159.0
+    assert ops.session_file(_SID) == first
+    now = 160.0
+    assert ops.session_file(_SID) is None
+    first.unlink()
+    now = 169.0
+    assert ops.session_file(_SID) is None
+    now = 170.0
+    assert ops.session_file(_SID) == second
 
 
 def test_mutating_request_with_allowed_origin_and_no_fetch_metadata_is_admitted(tmp_path: Path) -> None:

@@ -9,6 +9,7 @@ import sqlite3
 import stat
 import time
 from collections.abc import Mapping
+from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Any
 
@@ -54,6 +55,15 @@ _MIGRATIONS = (
         );
         CREATE INDEX verifications_by_artifact ON artifact_verifications(artifact_id, checked_at DESC);
     """),
+    Migration(2, "compute jobs", """
+        CREATE TABLE jobs (
+            job_id TEXT PRIMARY KEY, operation TEXT NOT NULL, engine TEXT NOT NULL,
+            status TEXT NOT NULL, phase TEXT NOT NULL, request_json TEXT NOT NULL,
+            created_at REAL NOT NULL, started_at REAL, updated_at REAL NOT NULL, finished_at REAL,
+            receipt_id TEXT, result_json TEXT, error TEXT, output_tail TEXT NOT NULL DEFAULT '', cancel_reason TEXT, owner TEXT, health_json TEXT
+        );
+        CREATE INDEX jobs_by_status ON jobs(status, updated_at DESC);
+    """),
 )
 
 
@@ -92,6 +102,76 @@ class ReceiptStore:
         if database.is_symlink():
             raise ValueError("The compute database must not be a symlink.")
         self._store = SqliteStore(database, migrations=_MIGRATIONS)
+
+    def recover_jobs(self) -> None:
+        """Fail nonterminal jobs only if their executor no longer holds its lease."""
+        owners = self._store.read(lambda conn: conn.execute(
+            "SELECT DISTINCT owner FROM jobs WHERE status IN ('queued', 'running')",
+        ).fetchall())
+        now = time.time()
+        for (owner,) in owners:
+            def recover(conn: sqlite3.Connection) -> None:
+                conn.execute("UPDATE jobs SET status = 'failed', finished_at = ?, updated_at = ?, error = ? "
+                             "WHERE owner IS ? AND status IN ('queued', 'running')",
+                             (now, now, "Workspace restarted before compute job finished", owner))
+
+            if owner is None:
+                self._store.transaction(recover)
+                continue
+            try:
+                with self.job_lease(owner):
+                    self._store.transaction(recover)
+            except BlockingIOError:
+                continue
+            (self.root / "job-leases" / owner).unlink(missing_ok=True)
+
+    def job_lease(self, owner: str) -> AbstractContextManager[int]:
+        """Hold a private nonblocking file lease for an executor's orphan-recovery identity."""
+        if len(owner) != 24 or any(char not in "0123456789abcdef" for char in owner):
+            raise ValueError("Invalid compute executor identity")
+        return file_lock(self.root / "job-leases" / owner, blocking=False)
+
+    def insert_job(self, row: Mapping[str, Any], request: Mapping[str, Any], owner: str) -> None:
+        """Persist a queued job before submitting it to the executor."""
+        self._store.transaction(lambda conn: conn.execute(
+            "INSERT INTO jobs (job_id, operation, engine, status, phase, request_json, created_at, updated_at, owner) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (row["job_id"], row["operation"], row["engine"], row["job_status"], row["phase"],
+             _json(dict(request)), row["created_at"], row["updated_at"], owner),
+        ))
+
+    def update_job(self, row: Mapping[str, Any]) -> None:
+        """Persist executor state without changing the submitted request."""
+        result = row["result"]
+        self._store.transaction(lambda conn: conn.execute(
+            "UPDATE jobs SET status = ?, phase = ?, started_at = ?, updated_at = ?, finished_at = ?, "
+            "receipt_id = ?, result_json = ?, error = ?, output_tail = ?, cancel_reason = ?, health_json = ? WHERE job_id = ?",
+            (row["job_status"], row["phase"], row["started_at"], row["updated_at"], row["finished_at"],
+             row["receipt_id"], _json(result) if result is not None else None, row["error"],
+             row["output_tail"], row["cancel_reason"], _json(row["health"]) if "health" in row else None, row["job_id"]),
+        ))
+
+    def job_history(self, *, job_id: str = "", status: str = "all", engine: str = "", limit: int = 20,
+                    include_result: bool = True) -> list[dict[str, Any]]:
+        """Read recent job records without exposing submitted code."""
+        where, params = _filters(job_id=job_id, engine=engine, status="" if status == "all" else status)
+        result_column = "result_json" if include_result else "NULL"
+        rows = self._store.read(lambda conn: conn.execute(
+            f"SELECT job_id, operation, engine, status AS job_status, phase, created_at, started_at, "
+            f"updated_at, finished_at, receipt_id, {result_column} AS result_json, error, output_tail, cancel_reason, health_json "
+            f"FROM jobs WHERE {where} ORDER BY updated_at DESC, rowid DESC LIMIT ?",
+            (*params, limit),
+        ).fetchall())
+        records = []
+        for row in rows:
+            record = dict(row)
+            raw = record.pop("result_json")
+            record["result"] = json.loads(raw) if raw is not None else None
+            health = record.pop("health_json")
+            if health is not None:
+                record["health"] = json.loads(health)
+            records.append(record)
+        return records
 
     def record_receipt(
         self, *, kind: str, request: Mapping[str, Any], result: ComputeResult, artifact_id: str = "",

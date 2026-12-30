@@ -26,7 +26,7 @@ _PASSWORD = "isolated-test-password"
 _REQUIRED_TOOLS = {
     "compute_status", "compute_eval", "compute_verify", "compute_matrix", "compute_sage", "compute_julia", "compute_octave",
     "lean_verify", "lean_goal", "library_search", "library_register", "library_call",
-    "library_verify", "receipt_get",
+    "library_verify", "receipt_get", "compute_job_wait", "compute_job_status", "compute_jobs", "compute_job_cancel",
 }
 
 
@@ -70,8 +70,21 @@ async def _serve(tmp_path: Path, *, require_password: bool = False, proxy: bool 
 
 async def _post(client: httpx.AsyncClient, route: str, **body) -> dict:
     response = await client.post(f"{_API}/{route}", json=body)
+    if response.status_code == 202:
+        job_id = response.json()["job_id"]
+        while True:
+            waited = await client.post(f"{_API}/jobs/{job_id}/wait", json={"wait_s": 25})
+            assert waited.status_code == 200, waited.text
+            job = waited.json()["job"]
+            if not job["running"]:
+                assert job["result"] is not None, job
+                return {**job["result"], "job_id": job_id, "job_status": job["job_status"], "running": False}
     assert response.status_code == 200, response.text
     return response.json()
+
+
+def _without_job(payload: dict) -> dict:
+    return {key: value for key, value in payload.items() if key not in {"job_id", "job_status", "running"}}
 
 
 def _artifact() -> dict:
@@ -203,7 +216,7 @@ def test_compute_http_library_and_receipts(tmp_path: Path) -> None:
 
             await _post(client, "eval", code="result = 42")
             receipt = (await client.get(f"{_API}/receipts/{receipt_id}")).json()
-            assert receipt["ok"] and receipt["receipt"]["result"] == called
+            assert receipt["ok"] and receipt["receipt"]["result"] == _without_job(called)
             listing = (await client.get(f"{_API}/receipts", params={
                 "kind": "library_call", "artifact_id": "exact-square", "limit": 1,
             })).json()
@@ -273,7 +286,7 @@ def test_compute_real_streamable_http_mcp_client(tmp_path: Path) -> None:
                     verified = await call("compute_verify", lhs="sqrt(x**2)", rhs="x")
                     assert verified["agreement"] == "refuted"
                     receipt = await call("receipt_get", receipt_id=verified["receipt_id"])
-                    assert receipt["ok"] and receipt["receipt"]["result"] == verified
+                    assert receipt["ok"] and receipt["receipt"]["result"] == _without_job(verified)
                     assert (await http.get(f"{_API}/receipts/{verified['receipt_id']}")).json() == receipt
 
                     registered = await call("library_register", artifact_id="mcp-square", **_artifact())
@@ -451,3 +464,122 @@ def test_compute_quick_latex_matrix_summary_and_graph_spec(tmp_path: Path) -> No
 
     asyncio.run(asyncio.wait_for(exercise(), timeout=60.0))
 
+
+
+async def _job_output(client: httpx.AsyncClient, job_id: str, text: str) -> dict:
+    async with asyncio.timeout(12):
+        while True:
+            response = await client.get(f"{_API}/jobs/{job_id}")
+            assert response.status_code == 200, response.text
+            job = response.json()["job"]
+            if text in job["output_tail"]:
+                return job
+            assert job["running"], job
+            await asyncio.sleep(0.05)
+
+
+def test_compute_http_jobs_wait_cancel_and_worker_reuse(tmp_path: Path) -> None:
+    async def exercise() -> None:
+        async with _serve(tmp_path) as (client, _, _):
+            inline = await _post(client, "quick", expr="1+2")
+            assert inline["normalized"] == "3" and inline["job_status"] == "completed" and not inline["running"]
+            work = "import time\nprint('live-marker')\ntime.sleep(1.5)\nresult = 7"
+            started = await client.post(f"{_API}/eval", json={"code": work, "wait_s": 0.02, "save_plots": False})
+            assert started.status_code == 202, started.text
+            job_id = started.json()["job_id"]
+            active = await _job_output(client, job_id, "live-marker")
+            assert active["health"]["alive"] and active["health"]["output_bytes"] > 0
+            pid = active["health"]["pid"]
+            queued = await client.post(f"{_API}/eval", json={"code": "result = 999", "wait_s": 0})
+            assert queued.status_code == 202 and queued.json()["job_status"] == "queued"
+            other_id = queued.json()["job_id"]
+            listed = (await client.get(f"{_API}/jobs?status=active&engine=python")).json()["jobs"]
+            assert {j["job_id"] for j in listed} == {job_id, other_id}
+            status = (await client.get(f"{_API}/status")).json()
+            assert status["python"]["runtime"]["active_job_id"] == job_id
+            assert status["python"]["runtime"]["queue_depth"] == 1
+            canceled = await client.post(f"{_API}/jobs/{other_id}/cancel", json={"reason": "unneeded duplicate"})
+            assert canceled.json()["job"]["job_status"] == "canceled"
+            assert canceled.json()["job"]["cancel_reason"] == "unneeded duplicate"
+            pending = await client.post(f"{_API}/jobs/{job_id}/wait", json={"wait_s": 0.01, "tail_chars": 4})
+            pending_job = pending.json()["job"]
+            assert pending_job["running"] and pending_job["output_tail"] == "ker\n"
+            finished = (await client.post(f"{_API}/jobs/{job_id}/wait", json={"wait_s": 10})).json()
+            assert finished["job_status"] == "completed" and finished["result"]["normalized"] == "7"
+            assert finished["job"]["receipt_id"].startswith("rcpt_")
+            assert (await client.get(f"{_API}/status")).json()["python"]["runtime"]["pid"] == pid
+            assert (await client.get(f"{_API}/jobs/cjob_unknown")).status_code == 404
+            assert (await client.post(f"{_API}/jobs/{job_id}/wait", json={"wait_s": "invalid"})).status_code == 400
+
+    asyncio.run(asyncio.wait_for(exercise(), 25))
+
+
+def test_compute_mcp_background_liveness_cancel_and_crash(tmp_path: Path) -> None:
+    async def exercise() -> None:
+        async with _serve(tmp_path) as (client, url, _):
+            async with streamable_http_client(url + _MCP) as streams:
+                async with ClientSession(*streams[:2]) as session:
+                    await session.initialize()
+
+                    async def call(name: str, **args) -> dict:
+                        result = await session.call_tool(name, args)
+                        assert not result.is_error, result.content
+                        return result.structured_content
+
+                    code = "import time\nprint('running-mcp')\ntime.sleep(60)"
+                    handle = await call("compute_eval", code=code, wait_s=0, save_plots=False)
+                    job_id = handle["job_id"]
+                    assert handle["running"] and handle["status"] == "running"
+                    active = await _job_output(client, job_id, "running-mcp")
+                    state = await call("compute_job_status", job_id=job_id, tail_chars=4)
+                    assert active["health"]["pid"] == state["health"]["pid"] and state["output_tail"] == "mcp\n"
+                    pending = await call("compute_job_wait", job_id=job_id, wait_s=0.05)
+                    assert pending["running"] and pending["health"]["stall_signal"] == "none"
+                    assert (await call("compute_jobs", status="active"))["jobs"][0]["job_id"] == job_id
+                    canceled = await call("compute_job_cancel", job_id=job_id, reason="test operator cancellation")
+                    assert canceled["job_status"] == "canceled" and canceled["cancel_reason"] == "test operator cancellation"
+                    crashed = await call("compute_eval", code="import os, sys\nprint('crash hint', file=sys.stderr)\nos._exit(7)",
+                                         wait_s=0, save_plots=False)
+                    failed = await call("compute_job_wait", job_id=crashed["job_id"], wait_s=10)
+                    assert failed["job_status"] == "failed" and "exit code 7" in failed["error"]
+                    assert "crash hint" in failed["output_tail"]
+                    history = (await call("compute_jobs", status="canceled", engine="python"))["jobs"]
+                    assert [job["job_id"] for job in history] == [job_id]
+
+    asyncio.run(asyncio.wait_for(exercise(), 25))
+
+
+def test_compute_watch_initial_snapshot_and_cursor_replay(tmp_path: Path) -> None:
+    async def event(lines) -> tuple[str, str, dict]:
+        fields = {}
+        async for line in lines:
+            if not line and "event" in fields:
+                return fields.get("id", ""), fields["event"], json.loads(fields["data"])
+            key, sep, value = line.partition(":")
+            if sep and key:
+                fields[key] = value.removeprefix(" ")
+        raise AssertionError("SSE ended before delivering an event")
+
+    async def exercise() -> None:
+        async with _serve(tmp_path) as (client, _, _):
+            async with client.stream("GET", f"{_API}/watch") as stream:
+                assert stream.status_code == 200 and stream.headers["content-type"].startswith("text/event-stream")
+                lines = stream.aiter_lines()
+                _, kind, snapshot = await event(lines)
+                assert kind == "compute_snapshot" and not snapshot["active_jobs"] and "python" in snapshot["engines"]
+                cursor, kind, _ = await event(lines)
+                assert kind == "watch_sync" and cursor == "0"
+                result = await _post(client, "quick", expr="2+3")
+                while True:
+                    seq, kind, data = await event(lines)
+                    if kind == "compute_job" and data["job_id"] == result["job_id"] and not data["running"]:
+                        assert data["job"]["result"]["normalized"] == "5" and "health" in data["job"]
+                        break
+            async with client.stream("GET", f"{_API}/watch?after=999999", headers={"Last-Event-ID": str(int(seq) - 1)}) as replay:
+                read_seq, kind, data = await event(replay.aiter_lines())
+                assert read_seq == seq and kind == "compute_job" and data["job_id"] == result["job_id"]
+            async with client.stream("GET", f"{_API}/watch?after=999999") as resync:
+                _, kind, snapshot = await event(resync.aiter_lines())
+                assert kind == "resync" and "engines" in snapshot and not snapshot["active_jobs"]
+
+    asyncio.run(asyncio.wait_for(exercise(), 25))

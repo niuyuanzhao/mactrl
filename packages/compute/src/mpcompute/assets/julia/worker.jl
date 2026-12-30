@@ -1,5 +1,21 @@
 # Resident worker: one JSON request per input line, one JSON response per output line.
 # The protocol keeps private copies of fds 0 and 1; whatever a job or a C solver prints goes to a log.
+# Solver C libraries often write to stdout. Do not defer their logs until optimize! returns.
+@static if Sys.isapple()
+    const SOLVER_STDOUT = unsafe_load(cglobal(:__stdoutp, Ptr{Cvoid}))
+    const SOLVER_STDERR = unsafe_load(cglobal(:__stderrp, Ptr{Cvoid}))
+    const NO_BUFFERING = 2 # macOS _IONBF
+elseif Sys.islinux()
+    const SOLVER_STDOUT = unsafe_load(cglobal(:stdout, Ptr{Cvoid}))
+    const SOLVER_STDERR = unsafe_load(cglobal(:stderr, Ptr{Cvoid}))
+    const NO_BUFFERING = 2 # glibc _IONBF
+end
+if @isdefined(NO_BUFFERING)
+    for stream in (SOLVER_STDOUT, SOLVER_STDERR)
+        ccall(:setvbuf, Cint, (Ptr{Cvoid}, Ptr{Cvoid}, Cint, Csize_t), stream, C_NULL, NO_BUFFERING, 0)
+    end
+end
+
 import JSON
 using JuMP, HiGHS
 
@@ -106,11 +122,17 @@ end
 
 for line in eachline(REQUESTS)
     started = time()
-    log, handle = mktemp()
+    request = try
+        JSON.parse(line)
+    catch
+        Dict{String,Any}()
+    end
+    host_log = get(request, "log_path", nothing)
+    log, handle = host_log === nothing ? mktemp() : (host_log, open(host_log, "w"))
     reply = try
         redirect_stdio(; stdin = devnull, stdout = handle, stderr = handle) do
             try
-                Base.invokelatest(evaluate, JSON.parse(line))
+                Base.invokelatest(evaluate, request)
             catch err
                 Dict{String,Any}("ok" => false, "error" => failure(err))
             finally
@@ -122,7 +144,7 @@ for line in eachline(REQUESTS)
     end
     reply["stdout"] = open(io -> String(read(io, LOG_LIMIT)), log)
     filesize(log) > LOG_LIMIT && (get!(reply, "details", Dict{String,Any}())["stdout_truncated"] = true)
-    rm(log; force = true)
+    host_log === nothing && rm(log; force = true)
     reply["stdout"] = isvalid(reply["stdout"]) ? reply["stdout"] : filter(isvalid, reply["stdout"])
     reply["engine_version"] = string(VERSION)
     reply["elapsed_ms"] = round(Int, 1000 * (time() - started))

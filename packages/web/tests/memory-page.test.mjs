@@ -141,7 +141,7 @@ test('memory page is inert before open, handles not-ready and HTTP errors, and c
   const notReady = harness(t, { 'GET /api/memory': { ready: false } });
   notReady.page.open();
   await flush();
-  assert.match(notReady.root.textContent, /个人记忆没有启用/);
+  assert.match(notReady.root.textContent, /个人记忆未启用/);
   assert.match(notReady.root.textContent, /mactrl sync --only claude-memory/);
 
   const failing = harness(t, { 'GET /api/memory': jsonResponse({ detail: '数据库忙' }, 503) });
@@ -181,7 +181,7 @@ test('memory page groups entries by narrowest scope, filters without losing sear
   search.value = '不存在的词';
   search.dispatch('input');
   assert.equal(byClass(h.root, 'ment').length, 0);
-  assert.match(byClass(h.root, 'empty')[0].textContent, /没有符合的结果/);
+  assert.match(byClass(h.root, 'empty')[0].textContent, /没有匹配的结果/);
 
   search.value = '';
   search.dispatch('input');
@@ -195,9 +195,9 @@ test('memory page groups entries by narrowest scope, filters without losing sear
   await flush();
   assert.equal(h.calls[h.calls.length - 1].url, '/api/memory/item?id=mem%3A2');
   const detail = byClass(h.root, 'mdetail')[0];
-  assert.match(detail.textContent, /不要标题/);
+  assert.match(detail.textContent, /原始依据.*不要标题/);
   assert.match(detail.textContent, /标题会和图注重复/);
-  assert.match(detail.textContent, /后台回顾：旧内容/);
+  assert.match(detail.textContent, /历史版本.*后台回顾：旧内容/);
 
   button(h.root, '收起').click();
   assert.equal(byClass(h.root, 'mdetail').length, 0);
@@ -251,7 +251,7 @@ test('memory page edits an entry, keeps the draft on 409 with rebased base, and 
   const err = byClass(form, 'cbad')[0];
   assert.equal(err.hidden, false);
   assert.match(err.textContent, /别人刚改的/);
-  assert.match(err.textContent, /再按一次/);
+  assert.match(err.textContent, /再次点击「保存」将以当前草稿覆盖最新版本/);
 
   // Second save sends the rebased base and closes the form.
   button(form, '保存').click();
@@ -314,7 +314,7 @@ test('memory page edits scope aliases, manages skills with 409 rebase, undoes ch
 
   // Conflict box settles after inline confirm.
   assert.equal(byClass(h.root, 'mconflict').length, 1);
-  button(h.root, '用这台电脑的').click();
+  button(h.root, '保留本机版本').click();
   await flush(2);
   button(byClass(h.root, 'svc-ask')[0], '确定').click();
   await flush();
@@ -323,7 +323,7 @@ test('memory page edits scope aliases, manages skills with 409 rebase, undoes ch
 
   // Scope names split Chinese and Latin separators.
   const figCard = byClass(h.root, 'svc-rt').find((c) => c.textContent.includes('工作类型 画图'));
-  button(figCard, '叫法').click();
+  button(figCard, '别名').click();
   const namesArea = findAll(byClass(h.root, 'mform')[0], (n) => n.tagName === 'TEXTAREA')[0];
   namesArea.value = '画图、绘图, 示意图\n折线图';
   button(byClass(h.root, 'mform')[0], '保存').click();
@@ -343,7 +343,7 @@ test('memory page edits scope aliases, manages skills with 409 rebase, undoes ch
   button(form, '保存').click();
   await flush();
   assert.equal(byClass(form, 'cbad')[0].hidden, false);
-  assert.match(byClass(form, 'cbad')[0].textContent, /再按一次/);
+  assert.match(byClass(form, 'cbad')[0].textContent, /再次点击「保存」将以当前草稿覆盖最新版本/);
   button(form, '保存').click();
   await flush();
   const skillPosts = h.calls.filter((c) => c.url === '/api/memory/skill');
@@ -352,7 +352,7 @@ test('memory page edits scope aliases, manages skills with 409 rebase, undoes ch
   assert.equal(byClass(h.root, 'mform').length, 0);
 
   // Changes tab: undo posts the exact history ID.
-  button(h.root, '改动').click();
+  button(h.root, '变更记录').click();
   assert.equal(byClass(h.root, 'mone').length, 1);
   assert.equal(buttons(h.root, '撤回').length, 1);
   button(h.root, '撤回').click();

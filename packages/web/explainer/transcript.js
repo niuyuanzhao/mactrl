@@ -1,8 +1,8 @@
 // Native Claude Code transcript-turn renderer (shared between live stream blocks, stored assistant
 // blocks, expanded source conversation context and inline subagent trees) plus Lean 4 check blocks.
 import { T } from './strings.js';
-import { describeRequest, renderComputePod, tryParseComputeToolResult } from './compute-pods.js';
-import { explainRoutes, firstLine, normalizeNativeBlocks, resultDetail, stripAnsi } from './wire.js';
+import { describeRequest, mountComputeJobRow, renderComputePod, tryParseComputeToolResult } from './compute-pods.js';
+import { computeRoutes, createComputeJobs, explainRoutes, firstLine, normalizeNativeBlocks, resultDetail, stripAnsi } from './wire.js';
 
 const LEAN_FENCE_RE = /```lean4?\s*\n([\s\S]*?)```/g;
 
@@ -28,7 +28,10 @@ export function mountLazyDetails(details, buildFn) {
   details.addEventListener('toggle', ensure);
 }
 
-export function createTranscriptRenderer({ api, kit, md, onImage, onNotice, onEventPatched, compute = {} }) {
+export function createTranscriptRenderer({ api, kit, md, onImage, onNotice, onEventPatched, compute = {}, computeJobs = null }) {
+  const ownsJobs = !computeJobs;
+  computeJobs ??= createComputeJobs({ api });
+  const leanRuns = new Map();
   const computeCalls = new Map();
   const pod = (result, extra) => renderComputePod({ kit, md, onImage, ...compute, ...extra, result });
   const sourceCache = new Map();
@@ -288,17 +291,47 @@ export function createTranscriptRenderer({ api, kit, md, onImage, onNotice, onEv
       if (match[1]?.trim()) codes.push(match[1].trim());
     }
     if (codes.length && (!Array.isArray(ev.lean_checks) || !ev.lean_checks.length)) {
-      const row = kit.el('div', 'cc-sub');
+      const row = kit.el('div', 'cc-sub ex-lean-verify');
       row.appendChild(kit.el('span', 'cc-g', '⎿'));
+      const progress = mountComputeJobRow({ kit, onCancel: computeJobs.cancel, onNotice });
+      progress.element.hidden = true;
       const verifyBtn = kit.button(T.leanVerifyAction, 'ctl-xs cc-link', T.leanVerifyTitle, async () => {
-        verifyBtn.disabled = true;
-        const res = await api.postJson(explainRoutes.leanVerify, { code: codes[0] });
-        verifyBtn.disabled = false;
-        if (res.ok && res.data) onEventPatched?.(ev.id, { lean_checks: [{ ...res.data, code: codes[0] }] });
-        else onNotice?.(resultDetail(res, T.leanVerifyFailed), 'alert');
+        if (leanRuns.has(ev.id)) return;
+        const run = { job: null, views: new Map([[row, paint]]) };
+        leanRuns.set(ev.id, run);
+        paint(run);
+        try {
+          const res = await computeJobs.run(computeRoutes.leanVerify, { code: codes[0] }, (job) => {
+            run.job = job;
+            for (const [element, update] of run.views) {
+              if (element.isConnected === false) run.views.delete(element);
+              else update(run);
+            }
+          });
+          if (!res) return;
+          const data = res.data;
+          if (['canceled', 'cancelled'].includes(data?.job_status)) onNotice?.(T.compute.jobCancelled, 'info');
+          else if (res.ok && typeof data?.status === 'string' && data.status !== data.job_status) {
+            onEventPatched?.(ev.id, { lean_checks: [{ ...data, code: codes[0] }] });
+          } else if (res.ok && data?.verified === true) {
+            onEventPatched?.(ev.id, { lean_checks: [{ ...data, status: 'verified', code: codes[0] }] });
+          } else onNotice?.(resultDetail(res, data?.error || T.leanVerifyFailed), 'alert');
+        } finally {
+          leanRuns.delete(ev.id);
+          for (const update of run.views.values()) update(null);
+        }
       });
+      function paint(run) {
+        verifyBtn.disabled = Boolean(run);
+        verifyBtn.textContent = run ? T.leanVerifyPending : T.leanVerifyAction;
+        verifyBtn.hidden = Boolean(run?.job);
+        progress.element.hidden = !run?.job;
+        if (run?.job) progress.update(run.job, computeJobs.isCancelling(run.job.job_id));
+      }
+      const run = leanRuns.get(ev.id);
+      if (run) { run.views.set(row, paint); paint(run); }
       verifyBtn.setAttribute('data-action', 'lean-verify');
-      row.appendChild(verifyBtn);
+      row.append(verifyBtn, progress.element);
       parent.appendChild(row);
     }
     for (const lc of ev.lean_checks || []) {
@@ -315,6 +348,6 @@ export function createTranscriptRenderer({ api, kit, md, onImage, onNotice, onEv
   }
 
   return {
-    renderTurn, renderBlock, toggleSourceContext, sourceContextFingerprint, isSourceContextOpen, renderSourceContext, renderLeanChecks,
+    renderTurn, renderBlock, toggleSourceContext, sourceContextFingerprint, isSourceContextOpen, renderSourceContext, renderLeanChecks, dispose() { if (ownsJobs) computeJobs.dispose(); },
   };
 }

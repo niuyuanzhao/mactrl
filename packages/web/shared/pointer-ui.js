@@ -30,6 +30,8 @@ export function createHorizontalBarWheel({ selector, getComputedStyle: computed 
   };
 }
 
+const _HOT_BAR_FREE_SUBTREE = '.xterm, .ws-math-layer, .pv-body, .cm-editor';
+
 /** Attach the horizontal-bar wheel handler directly to matching bars (present and future) so document-level scroll stays passive. */
 export function attachHorizontalBarWheel(doc, selector) {
   if (!doc || !selector) return () => {};
@@ -46,18 +48,46 @@ export function attachHorizontalBarWheel(doc, selector) {
     node.addEventListener('wheel', handler, { passive: false });
     bound.add(node);
   };
+  const isElement = (node) => Boolean(node) && (node.nodeType == null || node.nodeType === 1);
+  const hasChildElements = (node) => {
+    if (typeof node.childElementCount === 'number') return node.childElementCount > 0;
+    if (Array.isArray(node.children)) return node.children.length > 0;
+    return typeof node.querySelectorAll === 'function';
+  };
   const scan = (root, apply) => {
+    if (!root) return;
     if (root?.matches?.(selector) || bound.has(root)) apply(root);
     for (const el of root?.querySelectorAll?.(selector) ?? []) apply(el);
+  };
+  const scanAdded = (node, skipSubtree) => {
+    if (!isElement(node)) return;
+    if (node.matches?.(selector)) bind(node);
+    if (skipSubtree || !hasChildElements(node)) return;
+    for (const el of node.querySelectorAll?.(selector) ?? []) bind(el);
   };
   scan(doc, bind);
   let observer = null;
   const ObserverCtor = win?.MutationObserver ?? globalThis.MutationObserver;
   if (typeof ObserverCtor === 'function' && (doc.body || doc.documentElement)) {
     observer = new ObserverCtor((records) => {
+      let sawRemoval = false;
       for (const rec of records) {
-        for (const node of rec.removedNodes ?? []) scan(node, remove);
-        for (const node of rec.addedNodes ?? []) scan(node, bind);
+        if (rec.removedNodes?.length && bound.size > 0) {
+          sawRemoval = true;
+          for (const node of rec.removedNodes) {
+            if (!isElement(node)) continue;
+            if (typeof node.isConnected !== 'boolean') scan(node, remove);
+          }
+        }
+        if (rec.addedNodes?.length) {
+          const skipSubtree = Boolean(rec.target?.closest?.(_HOT_BAR_FREE_SUBTREE));
+          for (const node of rec.addedNodes) scanAdded(node, skipSubtree);
+        }
+      }
+      if (sawRemoval && bound.size > 0) {
+        for (const el of [...bound]) {
+          if (el.isConnected === false) remove(el);
+        }
       }
     });
     observer.observe(doc.body || doc.documentElement, { childList: true, subtree: true });
@@ -373,4 +403,35 @@ export function bindPointerDragSession(handle, {
       else detachActive();
     },
   };
+}
+
+const EDGE_SWIPE_DIRECT_CONTROLS = 'input, textarea, select, label, summary, [contenteditable="true"], math-field, .sel-handle, .ws-gutter, .systermgrip';
+const EDGE_SWIPE_COMPACT_CONTROLS = 'button, a, [role="button"], [role="tab"], [role="option"]';
+
+/**
+ * Prevent iOS Safari / standalone PWA native left/right edge-swipe back/forward navigation.
+ * Preserves multi-touch gestures, direct form/drag controls, and compact edge buttons (<120 px wide).
+ */
+export function attachEdgeSwipeGuard({ window: win, edgePx = 20 } = {}) {
+  if (!win || typeof win.addEventListener !== 'function') return () => {};
+  const onTouchStart = (event) => {
+    const touches = event?.touches;
+    if (!touches || touches.length !== 1) return;
+    const touch = touches[0];
+    const x = touch?.clientX;
+    const width = Number(win.innerWidth) || 0;
+    if (!Number.isFinite(x) || (x >= edgePx && (width <= 0 || x <= width - edgePx))) return;
+    const target = event.target;
+    if (typeof target?.closest === 'function') {
+      if (target.closest(EDGE_SWIPE_DIRECT_CONTROLS)) return;
+      const compact = target.closest(EDGE_SWIPE_COMPACT_CONTROLS);
+      if (compact) {
+        const rectWidth = compact.getBoundingClientRect?.()?.width;
+        if (!Number.isFinite(rectWidth) || rectWidth < 120) return;
+      }
+    }
+    event.preventDefault?.();
+  };
+  win.addEventListener('touchstart', onTouchStart, { passive: false });
+  return () => { win.removeEventListener?.('touchstart', onTouchStart, { passive: false }); };
 }

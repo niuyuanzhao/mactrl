@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import {
-  createFakeDocument, createFakeTimers, createFakeWindow, findAll, jsonResponse, tick,
+  createFakeDocument, createFakeEventSource, createFakeTimers, createFakeWindow, findAll, jsonResponse, tick,
 } from './helpers/fake-dom.mjs';
 import { createApiClient } from '../shared/api.js';
 import { createLazyMermaidRenderer, createMarkdownDom, mathClose } from '../shared/md-dom.js';
@@ -25,6 +25,7 @@ import { createFileBrowser } from '../files/browser.js';
 import { createOpenFilesController } from '../preview/open-files.js';
 import { createPreviewReloadController } from '../preview/reload.js';
 import { mountFilesPreviewView } from '../views/files-preview-view.js';
+import { createWorkspaceShell } from '../entries/main-entry.js';
 
 const VENDOR_DIST = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'vendor', 'dist');
 
@@ -426,6 +427,85 @@ test('md-dom XSS negative controls: raw HTML is inert text, javascript: links ar
   assert.equal(links[0].getAttribute('target'), '_blank');
   assert.match(host.textContent, /\[bad\]\(javascript:alert\(1\)\)/);
   for (const node of findAll(host, () => true)) assert.equal(node.innerHTMLWrites ?? 0, 0);
+});
+
+test('md-dom resolves only local file links and preserves literal code around soft wraps', () => {
+  const document = createFakeDocument();
+  const md = createMarkdownDom({ document, markdownIt: loadRealMarkdownIt() });
+  const uri = 'file:///tmp/My%20Paper.tex#L759-L765';
+  for (const doc of [false, true]) {
+    const opened = [];
+    const frag = md.toNodes(`[paper.tex:759-765](${uri})\n[**wrapped**]\n(file://localhost/tmp/a.tex#L3)`, {
+      doc, href: (href) => () => opened.push(href),
+    });
+    const links = byTag(frag, 'a');
+    assert.equal(links.length, 2);
+    assert.equal(links[0].textContent, 'paper.tex:759-765');
+    assert.equal(links[0].getAttribute('title'), '/tmp/My Paper.tex');
+    assert.equal(links[0].className, 'mdlink mdfile');
+    assert.ok(links.every((link) => !link.hasAttribute('href')));
+    links[0].click();
+    links[1].dispatch('keydown', { key: 'Enter' });
+    assert.deepEqual(opened, [uri, 'file://localhost/tmp/a.tex#L3']);
+    assert.equal(byTag(links[1], 'strong')[0].textContent, 'wrapped');
+  }
+  const plain = md.toNodes(`[paper](${uri})`);
+  const ref = byClass(plain, 'mdfile-ref')[0];
+  assert.equal(ref.textContent, 'paper');
+  assert.equal(ref.getAttribute('title'), '/tmp/My Paper.tex');
+  const unsafe = ['file://example.net/a', 'file:/tmp/a', 'file:////server/file', 'file://localhost//server/file',
+    'file:///tmp/a%00', 'file:///tmp/a&#10;b', 'file:///tmp/a\0b', 'javascript:alert(1)', 'vbscript:foo', 'data:image/png;base64,a'];
+  const source = unsafe.map((href) => `[bad](${href})`).join('\n\n');
+  assert.equal(byClass(md.toNodes(source), 'mdfile-ref').length, 0);
+  assert.equal(byTag(md.toNodes(source), 'a').length, 0);
+  const literal = '[x]\n(file:///tmp/a)';
+  const code = md.toNodes('```text\n' + literal + '\n```');
+  assert.equal(byTag(code, 'code')[0].textContent, literal);
+  assert.equal(byTag(code, 'a').length, 0);
+});
+
+test('Explainer file range opens in Workspace Preview at its first source line', async (t) => {
+  const doc = createFakeDocument();
+  const win = createFakeWindow({ document: doc });
+  win.markdownit = loadRealMarkdownIt();
+  for (const id of ['workspace-root', 'ws-main', 'files-pane', 'preview-pane', 'explainer-panel', 'explainer-mount']) doc.register(id);
+  const offsets = [], requests = [];
+  doc.createRange = () => ({ setStart(_node, off) { offsets.push(off); }, setEnd() {}, getBoundingClientRect: () => ({ top: 100 }) });
+  const text = 'first line\nsecond line\nthird line\nfourth line';
+  const href = 'file:///tmp/My%20Paper.tex#L3-L4';
+  const fetchImpl = async (path, req) => {
+    requests.push({ path, body: req?.body ? JSON.parse(req.body) : null });
+    if (path === '/api/term/file') return jsonResponse({ abs: '/tmp/My Paper.tex', name: 'My Paper.tex', line: 3, end_line: 4 });
+    if (path.startsWith('/api/file?abs=')) return new Response(text);
+    if (path === '/api/preview/open') return jsonResponse({ ok: true, rev: 1, items: [], last_active_id: null });
+    if (path === '/api/read') return jsonResponse({ ok: true, t: 1 });
+    if (path.startsWith('/api/explain/session')) return jsonResponse({ events: [{ id: 'a', role: 'assistant', text: `[paper:3-4](${href})` }], total: 1 });
+    return jsonResponse({ ok: true });
+  };
+  win.fetch = fetchImpl;
+  const shell = await createWorkspaceShell({ document: doc, window: win, api: createApiClient({ fetchImpl }),
+    capabilities: { bundles: ['explainer'] }, renderers: {}, watchFactory: createFakeEventSource,
+    socketFactory: () => ({ close() {}, send() {} }) });
+  t.after(() => shell.dispose());
+  const ex = shell.mountedViews.get('explainer');
+  assert.ok(ex);
+  await ex.setVisible(true);
+  const preview = doc.querySelector('[data-role="preview-source"]');
+  assert.ok(preview);
+  preview.clientHeight = 40;
+  preview.scrollHeight = 150;
+  Object.defineProperty(preview, 'textContent', {
+    get() { return this.firstChild?.data ?? ''; },
+    set(value) { this.replaceChildren(doc.createTextNode(value)); },
+  });
+  const link = ex.view.elements.stream.querySelector('.mdfile');
+  assert.ok(link);
+  assert.equal(link.hasAttribute('href'), false);
+  link.click();
+  await tick();
+  assert.deepEqual(requests.find(({ path }) => path === '/api/term/file')?.body, { uri: href });
+  assert.equal(preview.textContent, text);
+  assert.equal(offsets.at(-1), text.indexOf('third line'));
 });
 
 test('md-dom document mode rebuilds allowlisted HTML only: drops script, strips events and unsafe hrefs', () => {

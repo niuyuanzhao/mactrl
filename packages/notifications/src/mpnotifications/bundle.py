@@ -883,7 +883,6 @@ class NotificationsBundle:
         composer = self._composer
 
         async def _dispatch_ring(
-            handler: Any,
             *,
             proj: str,
             win: str,
@@ -913,8 +912,9 @@ class NotificationsBundle:
                 return {"ok": True, "skipped": skipped, "key": base_key, "bucket": bucket}
             try:
                 try:
-                    title, body, tag = await handler._run(
-                        composer.compose, proj, win, transcript, state, sid, timeout=bundle._composition_timeout_s,
+                    title, body, tag = await asyncio.wait_for(
+                        asyncio.to_thread(composer.compose, proj, win, transcript, state, sid),
+                        timeout=bundle._composition_timeout_s,
                     )
                 except Exception as exc:
                     _LOG.warning("Push composition id=%s fell back to a plain notice (%s).", notification_id, type(exc).__name__)
@@ -1103,7 +1103,7 @@ class NotificationsBundle:
             pid = _clean_hook_field(self.get_query_argument("pid", None) or raw.get("pid"), 24)
             self.set_header("Cache-Control", "no-store")
             self.write(await _dispatch_ring(
-                self, proj=proj, win=win, sid=sid, wid=wid, pid=pid, bucket=_BELL_BUCKET, source="bell",
+                proj=proj, win=win, sid=sid, wid=wid, pid=pid, bucket=_BELL_BUCKET, source="bell",
             ))
 
         async def _post_notify(self) -> None:
@@ -1167,13 +1167,13 @@ class NotificationsBundle:
             if event in {"SessionStart", "PostCompact"}:
                 session_title = _clean_hook_field(hook.get("session_title"), 40)
                 self.write(await _dispatch_ring(
-                    self, proj=proj, win=session_title, sid=sid, bucket=_COMPACT_BUCKET, source="compact",
+                    proj=proj, win=session_title, sid=sid, bucket=_COMPACT_BUCKET, source="compact",
                     transcript=validated_transcript, state=composer.messages.state_compacted,
                 ))
                 return
 
             self.write(await _dispatch_ring(
-                self, proj=proj, win="", sid=sid, bucket=_ASK_BUCKET, source="permission_prompt",
+                proj=proj, win="", sid=sid, bucket=_ASK_BUCKET, source="permission_prompt",
                 transcript=validated_transcript, state=composer.messages.state_waiting_approval,
             ))
 

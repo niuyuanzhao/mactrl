@@ -557,7 +557,7 @@ test('mountExplainer: activation loads legacy endpoints, the start button posts 
   assert.equal(explainer.setVisible(true), activated, 'concurrent visibility reports share activation');
   await activated;
   await settle();
-  assert.equal(watch.sources.length, 1);
+  assert.equal(watch.sources.filter((source) => source.url.startsWith('/api/explain/watch')).length, 1);
   explainer.setVisible(false);
   await explainer.setVisible(true);
   assert.equal(requests.filter((r) => r.path === '/api/explain/session?eid=main&limit=30').length, 1);
@@ -981,7 +981,7 @@ test('native remediation_draft proposals render, fold/unfold, snapshot command b
     const p2Card = propTurn.querySelector('[data-proposal-id="p2"]');
     const p3Card = propTurn.querySelector('[data-proposal-id="p3"]');
     assert.ok(p1Card && p2Card && p3Card);
-    assert.match(p1Card.textContent, /整改草案 · 待你确认发送 · abcdef12/);
+    assert.match(p1Card.textContent, /整改草案 · 待确认发送 · abcdef12/);
     assert.match(p1Card.textContent, /Fix race in worker/);
     assert.match(p1Card.textContent, /依据：line 42/);
     const ta = p1Card.querySelector('textarea');

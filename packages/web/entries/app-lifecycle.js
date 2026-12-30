@@ -4,7 +4,7 @@
 
 import { formatWsUrl, observeSnapshot } from '../shared/events.js';
 import { NARROW_MEDIA_QUERY } from '../shared/layout-prefs.js';
-import { attachHorizontalBarWheel, attachQuickTooltips } from '../shared/pointer-ui.js';
+import { attachEdgeSwipeGuard, attachHorizontalBarWheel, attachQuickTooltips } from '../shared/pointer-ui.js';
 import { createSvgIcon } from '../shared/render.js';
 
 const VERSION_POLL_MS = 60000, FOCUS_THROTTLE_MS = 2000, HEARTBEAT_MS = 5000, STALE_PEER_MS = 12000;
@@ -403,6 +403,7 @@ export function createCleanupBag() {
 export function startSurfaceLifecycle({ bag, document: doc, window: win, api, barSelector, exitKind, isBusy = () => true, exitSnapshot = () => ({}) } = {}) {
   if (!bag || bag.disposed || !doc?.createElement || !win?.location?.protocol?.startsWith?.('http')) return null;
   if (barSelector) bag.add(attachHorizontalBarWheel(doc, barSelector));
+  bag.add(attachEdgeSwipeGuard({ window: win }));
   bag.add(attachQuickTooltips({ document: doc, window: win }));
   const reload = () => win.location.reload();
   const updates = createUpdateChecker({

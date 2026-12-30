@@ -181,7 +181,7 @@ test('action kinds and session chips use the legacy labels', () => {
   assert.equal(formatActionKind('constructor'), 'constructor');
   assert.deepEqual(classifySessionState({ pending_approvals: [{ tier: 2 }] }), { cls: 'st-danger', label: '高危待审' });
   assert.deepEqual(classifySessionState({ pending_tool: 'AskUserQuestion' }), { cls: 'st-question', label: '提问中' });
-  assert.deepEqual(classifySessionState({ pending_approvals: [{ tool_name: 'Bash' }] }), { cls: 'st-approval', label: '等审批' });
+  assert.deepEqual(classifySessionState({ pending_approvals: [{ tool_name: 'Bash' }] }), { cls: 'st-approval', label: '待审批' });
   assert.deepEqual(classifySessionState({ state: 'blocked', pending_tool: 'Edit' }), { cls: 'st-approval', label: '阻塞 · Edit' });
   assert.deepEqual(classifySessionState({ state: 'blocked' }), { cls: 'st-approval', label: '等待操作' });
   assert.deepEqual(classifySessionState({ status: 'running' }), { cls: 'st-busy', label: '运行中' });
@@ -218,7 +218,7 @@ test('state/status/transcript/event readers follow the legacy precedence rules',
   assert.equal(readServerState({ type: 'state', draft, state: { active_draft: null, draft } }).draft, null);
   assert.deepEqual(readServerState({ type: 'status', state: 'listening', realtime_active: true, mode: 'handsfree' }),
     { status: 'listening', mode: 'handsfree', activeBackend: 'Realtime', message: '' });
-  assert.equal(readServerState({ type: 'status', realtime_active: false }).activeBackend, '免费备胎');
+  assert.equal(readServerState({ type: 'status', realtime_active: false }).activeBackend, '免费降级');
   assert.equal(readServerState({ type: 'status', status: 'error', detail: 'boom' }).message, 'boom');
   assert.deepEqual(readServerState({ type: 'status', status: 'error', state: 'thinking', value: 'listening',
     active_backend: '', realtime_active: true, message: 'first', detail: 'second', draft }),
@@ -231,7 +231,7 @@ test('state/status/transcript/event readers follow the legacy precedence rules',
   const ev = readServerEvent({ type: 'event', event: { kind: 'permission_tier2', session_name: 's', headline: 'rm -rf', detail: 'why', id: 'e1' } }, 5);
   assert.equal(ev.entry.level, 'tier2');
   assert.equal(ev.entry.title, '高危操作警告（Tier 2） · s');
-  assert.equal(ev.warning.warning, 'why（Tier 2 高危操作禁止语音批准，请在终端内亲自核对。）');
+  assert.equal(ev.warning.warning, 'why（Tier 2 高危操作禁止语音批准，请在终端中核对。）');
   assert.equal(ev.requestState, true);
   const info = readServerEvent({ type: 'event', event: { kind: 'notify', headline: 'done', priority: 2, created_at: 10 } }, 5);
   assert.deepEqual([info.entry.level, info.entry.title, info.entry.ts, info.warning, info.requestState], ['warn', '通知', 10000, null, false]);
@@ -511,7 +511,7 @@ test('commit/cancel go over /ws/voice only; Tier 2 never renders an approve butt
   serverSend(sock, { type: 'draft', draft: { draft_id: 'd-11', status: 'pending', readback_text: 'y' } });
   sock.readyState = 3;
   button(h.el.draftActs, '同意执行').click();
-  assert.equal(h.el.errMsg.textContent, '语音连接已断开，确认未发送；请重连后再点「同意执行」。');
+  assert.equal(h.el.errMsg.textContent, '语音连接已断开，未发送确认。请重连后再次点击「同意执行」。');
   assert.equal(h.el.draftCard.hidden, false);
   assert.equal(jsonFrames(sock).some((f) => f.draft_id === 'd-11'), false);
 });
@@ -741,7 +741,7 @@ test('close code 4401 latches auth expiry: visible error, no reconnect, host hoo
   const h = harness();
   const sock = await openConnected(h);
   sock.serverClose(4401);
-  assert.equal(h.el.connText.textContent, '需重登');
+  assert.equal(h.el.connText.textContent, '需重新登录');
   assert.equal(h.el.errMsg.textContent, '登录已过期，请重新登录后再使用语音副驾。');
   assert.equal(h.voice.root.dataset.status, 'error');
   assert.deepEqual(h.authExpired, [true]);

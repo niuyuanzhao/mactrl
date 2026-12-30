@@ -11,6 +11,8 @@ import threading
 import time
 from typing import Any
 
+from mpcore.scoped_fs import open_scoped_regular
+
 SESSION_ID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 AGENT_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{3,48}$")
 _PROJECT_DIR_MAX = 200
@@ -21,6 +23,7 @@ _ROSTER_FILE_MAX = 65536
 _LIVE_CACHE_TTL_S = 2.0
 _FILE_CACHE_MAX = 512
 _INTERRUPTED_JOB_NAME = "Interrupted coding session"
+_LEGACY_EXPLAIN_CWD = "explain-cwd"
 
 
 def encode_project_dir(path: str | os.PathLike[str]) -> str:
@@ -36,13 +39,15 @@ def _real(path: str | os.PathLike[str]) -> str:
 
 
 def head_cwd(path: str | os.PathLike[str], max_lines: int = _HEAD_CWD_LINES, *, max_bytes: int = 16 * 1024 * 1024) -> str:
-    """Return the first recorded working directory in a transcript head, or an empty string."""
-    consumed = 0
+    """Return the first recorded working directory within the transcript head budgets, or an empty string."""
+    remaining = max_bytes
     try:
-        with open(path, "rb") as handle:
-            for index, raw in enumerate(handle):
-                consumed += len(raw)
-                if index >= max_lines or consumed > max_bytes:
+        with os.fdopen(open_scoped_regular(path), "rb") as handle:
+            for _ in range(max_lines):
+                if remaining <= 0 or not (raw := handle.readline(remaining)):
+                    break
+                remaining -= len(raw)
+                if not remaining and not raw.endswith(b"\n"):
                     break
                 if b'"cwd"' not in raw:
                     continue
@@ -52,7 +57,7 @@ def head_cwd(path: str | os.PathLike[str], max_lines: int = _HEAD_CWD_LINES, *, 
                     continue
                 if isinstance(cwd, str) and cwd:
                     return cwd
-    except OSError:
+    except (OSError, ValueError):
         return ""
     return ""
 
@@ -71,15 +76,15 @@ def read_job_name(jobs_root: Path, sid: str | None) -> str | None:
     return name.strip() if isinstance(name, str) and name.strip() and name.strip() != _INTERRUPTED_JOB_NAME else None
 
 
-def tail_titles(path: str | os.PathLike[str]) -> tuple[str, str]:
+def tail_titles(path: str | os.PathLike[str], *, max_bytes: int = _TITLE_TAIL_CAP) -> tuple[str, str]:
     """Read the most recent ``customTitle`` and ``aiTitle`` from the transcript tail."""
     last_custom, last_ai = "", ""
     try:
-        size = os.path.getsize(path)
-        end, step, carry = size, _TITLE_TAIL_BYTES, b""
-        with open(path, "rb") as handle:
-            while end > 0 and size - end < _TITLE_TAIL_CAP:
-                start = max(0, end - min(step, _TITLE_TAIL_CAP - (size - end)))
+        with os.fdopen(open_scoped_regular(path), "rb") as handle:
+            size = os.fstat(handle.fileno()).st_size
+            end, step, carry = size, _TITLE_TAIL_BYTES, b""
+            while end > 0 and size - end < max_bytes:
+                start = max(0, end - min(step, max_bytes - (size - end)))
                 handle.seek(start)
                 lines = (handle.read(end - start) + carry).split(b"\n")
                 carry, candidates = (lines[0], lines[1:]) if start > 0 else (b"", lines)
@@ -101,7 +106,7 @@ def tail_titles(path: str | os.PathLike[str]) -> tuple[str, str]:
                 if last_custom or last_ai:
                     break
                 end, step = start, min(step * 2, 4 * 1024 * 1024)
-    except OSError:
+    except (OSError, ValueError):
         return last_custom, last_ai
     return last_custom, last_ai
 
@@ -154,10 +159,13 @@ class SessionLocator:
 
     def is_excluded_cwd(self, cwd: str) -> bool:
         """Report whether a working directory belongs to an excluded (private) project."""
-        return bool(cwd) and _real(cwd) in self._excluded_cwds
+        if not cwd:
+            return False
+        actual = _real(cwd)
+        return actual in self._excluded_cwds or _LEGACY_EXPLAIN_CWD in actual
 
     def _is_excluded_dir(self, name: str) -> bool:
-        return bool(name) and name[:_PROJECT_DIR_MAX] in self._excluded_dirs
+        return _LEGACY_EXPLAIN_CWD in name or name[:_PROJECT_DIR_MAX] in self._excluded_dirs
 
     def find_session_file(self, sid: str, *, include_excluded: bool = False) -> Path | None:
         """Return ``<root>/<project>/<sid>.jsonl`` (newest when duplicated), skipping excluded projects."""

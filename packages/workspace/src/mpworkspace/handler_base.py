@@ -353,9 +353,8 @@ class BaseHandler(web.RequestHandler):
             or timeout <= 0
         ):
             raise web.HTTPError(400)
-        bounded_timeout = min(float(timeout), 125.0)
         try:
-            return await self.settings["workspace_pool"].submit(operation, *args, timeout=bounded_timeout)
+            return await self.settings["workspace_pool"].submit(operation, *args, timeout=float(timeout))
         except TimeoutError:
             raise web.HTTPError(504) from None
         except (ValueError, TypeError, NotADirectoryError, IsADirectoryError):

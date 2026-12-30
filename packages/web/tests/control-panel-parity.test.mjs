@@ -854,7 +854,7 @@ test('sentinel card: live telemetry, SHA, candidate and guarded-channel-only bre
   body.live = { available: false, file: { sha256: 'abababab01', error: 'invalid', serving_last_good: true } };
   page.refresh();
   await cpSettle();
-  assert.match(card().textContent, /UCP 哨兵实时状态暂不可用（仅显示磁盘配置，保存仍会原地生效）/);
+  assert.match(card().textContent, /无法获取 UCP 哨兵实时状态；当前仅显示磁盘配置，仍可保存并等待热加载。/);
   assert.match(card().textContent, /无法读取 agy-safety-policy.json（invalid），UCP 正在使用上一份有效配置/);
   assert.match(card().textContent, /磁盘 abababab · UCP abababab/);
   page.close();
@@ -950,7 +950,7 @@ test('sentinel card: dirty form, numeric and verdict checks, restore defaults an
   await cpSettle();
   assert.deepEqual(h.calls.filter((c) => c.method === 'POST').map(({ url, body: patch }) => [url, patch]), [[cpAgyPath,
     { enabled: false, trip_threshold: 3, latch_breaker: false, verdicts: ['embeddingVerdicts'], log_path: '/updated/sentinel.log' }]]);
-  assert.match(cpByClass(page.root, 'agy-safety-policy-card')[0].textContent, /已保存，UCP 尚未热加载新版本，请稍后刷新查看/);
+  assert.match(cpByClass(page.root, 'agy-safety-policy-card')[0].textContent, /配置已保存，UCP 尚未热加载新版本。请稍后刷新状态。/);
   page.close();
 });
 
@@ -1106,7 +1106,7 @@ test('mountControlPanel: the reload button shows the Bifrost auto-refresh status
     data: { ws: 'svc-refresh', state } });
   assert.equal(reload.title, '重新载入当前页');
   say('ready');
-  assert.match(reload.title, /每 30 秒自动刷新/);
+  assert.match(reload.title, /选择 1 小时时间窗时，每 30 秒自动刷新/);
   assert.equal(reload.getAttribute('aria-label'), reload.title);
   assert.equal(reload.classList.contains('warn'), false);
   say('unsupported');
@@ -2926,11 +2926,11 @@ test('perf page: open queries the default window and renders summary, groups and
   const { api, page, timers } = perfOpen();
   assert.deepEqual(api.paths(), ['GET /api/ucp/perf?window=1h&kind=request&limit=40']);
   assert.equal(api.calls[0].opts.cache, 'no-store');
-  assert.equal(perfStatusNode(page).textContent, '正在查询 UCP 已落盘的记录…');
+  assert.equal(perfStatusNode(page).textContent, '正在查询 UCP 持久化记录…');
   api.calls[0].reply(perfFixture());
   await claudePerfFlush();
   const root = page.root;
-  assert.ok(perfStatusNode(page).textContent.startsWith('查询窗：'));
+  assert.ok(perfStatusNode(page).textContent.startsWith('查询时间窗：'));
   assert.deepEqual(root.querySelectorAll('h2').map((n) => n.textContent),
     ['客户端请求汇总', '按路由、渠道、候选和模型分组', '最近客户端请求']);
   const dds = root.querySelector('.perf-pairs').querySelectorAll('dd').map((n) => n.textContent);
@@ -2960,7 +2960,7 @@ test('perf page: form submit sends trimmed non-empty filters in form order', asy
   assert.equal(evt.defaultPrevented, true);
   assert.equal(api.last().path, '/api/ucp/perf?window=24h&kind=attempt&route=reasoning&request_id=r+1%26x&limit=100');
   assert.equal(page.root.querySelector('.perf-scope').hidden, false);
-  assert.equal(page.root.querySelector('.perf-scope').textContent, '仅查请求 ID：r 1&x');
+  assert.equal(page.root.querySelector('.perf-scope').textContent, '按请求 ID 筛选：r 1&x');
 });
 
 test('perf page: group filter and request drill-down build the legacy queries; Back restores', async () => {
@@ -2973,7 +2973,7 @@ test('perf page: group filter and request drill-down build the legacy queries; B
   group.dispatch('toggle');
   group.dispatch('toggle');
   assert.equal(group.querySelectorAll('.perf-summary').length, 1, 'filled once');
-  claudePerfButton(group, '仅查此分组').click();
+  claudePerfButton(group, '仅查看此分组').click();
   assert.equal(api.last().path, '/api/ucp/perf?window=1h&kind=request&route=reasoning&channel=cpa&candidate=c1&limit=40');
   api.last().reply(perfFixture());
   await claudePerfFlush();
@@ -3045,7 +3045,7 @@ test('perf page: a candidate held by several routes (none the record route) is n
 
 test('perf page: every failure maps to the legacy status text', async () => {
   const cases = [
-    [(c) => c.reply({ available: false, error: 'busy' }, 503), '查询池忙，请稍后重试。', false],
+    [(c) => c.reply({ available: false, error: 'busy' }, 503), '查询池繁忙，请稍后重试。', false],
     [(c) => c.reply({ available: false, error: 'not_ready' }, 503), '查询服务正在启动，请稍后重试。', false],
     [(c) => c.reply({ available: false, error: 'invalid_query' }, 400), 'UCP 性能数据不可用：筛选值无效或过长。', true],
     [(c) => c.reply({ available: false, error: 'timeout' }, 504), 'UCP 性能数据不可用：查询超时。', true],
@@ -3071,11 +3071,11 @@ test('perf page: superseded and post-close replies are never painted (with negat
   assert.equal(first.opts.signal.aborted, true);
   first.reply(perfFixture());
   await claudePerfFlush();
-  assert.equal(perfStatusNode(page).textContent, '正在查询 UCP 已落盘的记录…');
+  assert.equal(perfStatusNode(page).textContent, '正在查询 UCP 持久化记录…');
   // Negative control: the current request does paint.
   api.last().reply(perfFixture());
   await claudePerfFlush();
-  assert.ok(perfStatusNode(page).textContent.startsWith('查询窗：'));
+  assert.ok(perfStatusNode(page).textContent.startsWith('查询时间窗：'));
 
   page.refresh();
   const pending = api.last();
@@ -3083,7 +3083,7 @@ test('perf page: superseded and post-close replies are never painted (with negat
   assert.equal(pending.opts.signal.aborted, true);
   pending.reply(perfFixture());
   await claudePerfFlush();
-  assert.equal(perfStatusNode(page).textContent, '正在查询 UCP 已落盘的记录…');
+  assert.equal(perfStatusNode(page).textContent, '正在查询 UCP 持久化记录…');
   assert.equal(page.root.querySelector('.perf-results').children.length, 0);
 });
 
@@ -3104,7 +3104,7 @@ test('perf page: Bifrost view queries the native endpoint, renders tables and pi
   api.last().reply(bifrostFixture());
   await claudePerfFlush();
   assert.equal(perfStatusNode(page, true).textContent,
-    '原生 UTC 窗：2026-12-05T09:00:00Z — 2026-12-05T10:00:00Z · 每桶 300s · Provider：全部');
+    '原生时间窗（UTC）：2026-12-05T09:00:00Z — 2026-12-05T10:00:00Z · 分桶宽度 300 秒 · Provider：全部');
   const tables = page.root.querySelectorAll('.perf-native-table');
   assert.equal(tables.length, 2);
   const tRow = tables[0].querySelector('tbody tr').children.map((n) => n.textContent);
@@ -3120,7 +3120,7 @@ test('perf page: Bifrost view queries the native endpoint, renders tables and pi
     latency: [bifrostFixture().latency[1]] }));
   await claudePerfFlush();
   assert.equal(page.root.querySelector('#perf-bifrost-results').children[0].textContent,
-    '当前时间窗没有 Bifrost 样本；下方 0 是原生空桶占位。');
+    '当前时间窗没有 Bifrost 样本。下方的 0 是原生统计中无样本分桶的占位值。');
   // Reopening stays on the Bifrost view (legacy perfView survives close).
   page.close();
   page.open();
@@ -3135,7 +3135,7 @@ test('perf page: Bifrost failures map to the legacy text', async () => {
     [(c) => c.fail(), '服务不可用'],
   ]) {
     const { api, page } = perfOpen();
-    claudePerfButton(page.root, 'Bifrost 同口径').click();
+    claudePerfButton(page.root, 'Bifrost 原生统计').click();
     reply(api.last());
     await claudePerfFlush();
     const status = perfStatusNode(page, true);
@@ -3156,7 +3156,7 @@ test('perf page: wire bytes through the real API client', async () => {
   page.open();
   await claudePerfFlush(20);
   assert.deepEqual(seen, [{ url: '/api/ucp/perf?window=1h&kind=request&limit=40', method: 'GET', cache: 'no-store' }]);
-  assert.ok(perfStatusNode(page).textContent.startsWith('查询窗：'));
+  assert.ok(perfStatusNode(page).textContent.startsWith('查询时间窗：'));
 });
 
 test('route editor: grip drag, grip arrow keys and the ↑/↓ buttons share one move', async () => {

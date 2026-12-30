@@ -201,7 +201,7 @@ test('reattach failures surface the server reason and relative time formats', as
   assert.equal(formatRelativeTime(0, now), '');
 });
 
-import { attachQuickTooltips, createHorizontalBarWheel } from '../shared/pointer-ui.js';
+import { attachEdgeSwipeGuard, attachQuickTooltips, createHorizontalBarWheel } from '../shared/pointer-ui.js';
 
 test('vertical wheel scrolls an overflowing horizontal bar; horizontal gestures and modifiers pass through', () => {
   const doc = createFakeDocument();
@@ -242,6 +242,35 @@ test('quick tooltip blanks the native title while hovered and restores it on lea
   assert.equal(btn.getAttribute('title'), 'Upload files', 'touch never triggers the tooltip');
   off();
   assert.equal(doc.listenerCount(), 0);
+});
+
+test('edge swipe guard prevents single-touch viewport edge swipes while preserving compact buttons and form controls', () => {
+  const listeners = new Map();
+  const win = {
+    innerWidth: 390,
+    addEventListener(type, fn, opts) { listeners.set(type, { fn, opts }); },
+    removeEventListener(type, fn) { if (listeners.get(type)?.fn === fn) listeners.delete(type); },
+  };
+  const off = attachEdgeSwipeGuard({ window: win, edgePx: 20 });
+  assert.equal(listeners.get('touchstart')?.opts?.passive, false);
+  const fire = (x, target, count = 1) => {
+    let prevented = false;
+    const touches = Array.from({ length: count }, () => ({ clientX: x, clientY: 200 }));
+    listeners.get('touchstart').fn({ touches, target, preventDefault() { prevented = true; } });
+    return prevented;
+  };
+  const mk = (match, width = 360) => ({
+    closest: (sel) => (match && sel.includes(match) ? { getBoundingClientRect: () => ({ width }) } : null),
+  });
+  assert.equal(fire(8, mk(null)), true, 'left edge body touch prevented');
+  assert.equal(fire(382, mk(null)), true, 'right edge body touch prevented');
+  assert.equal(fire(100, mk(null)), false, 'interior touch untouched');
+  assert.equal(fire(8, mk(null), 2), false, 'multi-touch untouched');
+  assert.equal(fire(8, mk('button', 44)), false, 'compact edge button keeps tap click');
+  assert.equal(fire(8, mk('button', 360)), true, 'full-width row edge swipe prevented');
+  assert.equal(fire(8, mk('textarea', 360)), false, 'direct input control untouched');
+  off();
+  assert.equal(listeners.size, 0);
 });
 
 import { createUpdateChecker, readAssetVersion, startExitReporter } from '../entries/app-lifecycle.js';

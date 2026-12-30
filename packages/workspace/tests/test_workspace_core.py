@@ -837,10 +837,14 @@ def test_chunked_limit_attach_cleanup_selection_and_links(tmp_path):
             docs = str(config.docs_root)
             assert split_docs_root(resolve_file_uri(f"FILE://LOCALHOST{inside.resolve()}#L3C2"), docs) == {
                 "rel": "note.md", "name": "note.md", "line": 3, "column": 2}
+            assert split_docs_root(resolve_file_uri(f"file://{inside.resolve()}#L10-L20"), docs) == {
+                "rel": "note.md", "name": "note.md", "line": 10, "end_line": 20}
+            assert split_docs_root(resolve_file_uri(f"file://{inside.resolve()}#L10-12"), docs) == {
+                "rel": "note.md", "name": "note.md", "line": 10, "end_line": 12}
             assert split_docs_root(resolve_path_link("note.md:7", [docs]), docs) == {
                 "rel": "note.md", "name": "note.md", "line": 7}
             assert split_docs_root(resolve_file_uri(f"file://{outside.resolve()}"), docs)["abs"] == str(outside.resolve())
-            for bad in ("file://host.example/x", f"file://{inside}?q=1", "file:relative"):
+            for bad in ("file://host.example/x", f"file://{inside}?q=1", "file:relative", f"file://{inside}#L20-L10"):
                 with pytest.raises(ValueError):
                     resolve_file_uri(bad)
             with pytest.raises(ValueError):

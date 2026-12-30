@@ -14,6 +14,7 @@ from typing import Any
 
 from mpcore.process import ProcessResult, run_argv
 
+from .jobs import ProcessActivity
 from .models import EngineRun
 from .toolchains import find_octave_executable, homebrew_version
 
@@ -114,17 +115,22 @@ class OctaveComputeWorker:
         self._octave_bin = octave_bin
         self._env = dict(os.environ if env is None else env)
         self._runner = runner
+        self._activity = ProcessActivity()
 
     def close(self) -> None:
         """Nothing to release: every call owns its process."""
+
+    def runtime_status(self) -> dict[str, Any]:
+        """Report the active Octave processes without probing executable availability."""
+        return self._activity.status()
 
     def status(self) -> dict[str, Any]:
         """Report the installed Octave and its version without starting it."""
         binary = find_octave_executable(self._octave_bin, env=self._env)
         return {"available": binary is not None, "binary": binary or "",
-                "version": homebrew_version(binary) if binary else "", "running": False}
+                "version": homebrew_version(binary) if binary else "", **self.runtime_status()}
 
-    def eval_octave(self, code: str, *, inputs: Mapping[str, Any] | None = None, timeout_s: float = 30.0,
+    def eval_octave(self, code: str, *, inputs: Mapping[str, Any] | None = None, timeout_s: float | None = None,
                     artifact_dir: Path | None = None) -> EngineRun:
         """Run a script with ``inputs`` as a struct; its value is ``result``, or the last expression."""
         binary = find_octave_executable(self._octave_bin, env=self._env)
@@ -149,7 +155,7 @@ class OctaveComputeWorker:
             (work / "mp_compute_main.m").write_text(_DRIVER, encoding="utf-8")
             start = 'set (0, "defaultfigurevisible", "off"); mp_compute_main (pwd ());'
             try:
-                proc = self._runner([*argv, "--no-init-file", "--no-history", "--quiet", "--eval", start],
+                proc = self._activity.run(self._runner, [*argv, "--no-init-file", "--no-history", "--quiet", "--eval", start],
                                     timeout=timeout_s, cwd=work, env=env, max_output_bytes=4 * _MAX_STDOUT)
             except OSError as exc:
                 return run.model_copy(update={"error": f"Could not start Octave: {exc}"})
@@ -158,6 +164,8 @@ class OctaveComputeWorker:
             run.stdout = stdout[:_MAX_STDOUT]
             if len(stdout) > _MAX_STDOUT:
                 run.details["stdout_truncated"] = True
+            if proc.canceled:
+                return run.model_copy(update={"error": "Octave execution canceled."})
             if proc.timed_out:
                 run.error = f"Octave timed out after {timeout_s:g}s."
                 return run

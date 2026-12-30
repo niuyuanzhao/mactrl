@@ -39,6 +39,58 @@ const HTML_VOID = new Set(['br', 'hr', 'img', 'wbr', 'col']);
 
 const slug = (s) => String(s || '').trim().toLowerCase().replace(/[^\p{L}\p{N}\s_-]/gu, '').replace(/\s/g, '-');
 const safeDecode = (s) => { try { return decodeURIComponent(s); } catch { return s; } };
+const FILE_SCHEME = /^file:/i;
+const LOCAL_FILE = /^file:\/\/(?:localhost)?(\/(?!\/)[^?#]*)(?:#[^?]*)?$/i;
+const UNSAFE_SCHEME = /^(?:javascript|vbscript|data):/i;
+const FILE_CONTROL = /[\u0000-\u001f\u007f-\u009f\ufffd]/; // markdown-it replaces raw NUL with U+FFFD.
+
+function localFilePath(href) {
+  const match = LOCAL_FILE.exec(href);
+  if (!match) return null;
+  try {
+    const decoded = decodeURIComponent(href);
+    const path = decodeURIComponent(match[1]);
+    return FILE_CONTROL.test(decoded) || path.startsWith('//') ? null : path;
+  } catch { return null; }
+}
+
+function installFileLinks(md) {
+  const defaultValidate = md.validateLink?.bind(md);
+  md.validateLink = (href) => {
+    const url = href.trim();
+    if (FILE_SCHEME.test(url)) return localFilePath(href) !== null;
+    return !UNSAFE_SCHEME.test(url) && (defaultValidate?.(href) ?? false);
+  };
+  // CommonMark requires `](` with no intervening newline. Extend only local file links at
+  // a soft break, inside the inline parser (so fenced and inline code remain untouched).
+  md.inline.ruler.before('link', 'local_file_wrap', (state, silent) => {
+    const start = state.pos, max = state.posMax;
+    if (state.linkLevel || state.src[start] !== '[' || !state.md.helpers) return false;
+    const end = state.md.helpers.parseLinkLabel(state, start, true);
+    if (end < 0) return false;
+    const gap = /^\n[ \t]*\([ \t]*(?=<?file:\/\/)/i.exec(state.src.slice(end + 1, max));
+    if (!gap) return false;
+    const at = end + 1 + gap[0].length;
+    const dest = state.md.helpers.parseLinkDestination(state.src, at, max);
+    if (!dest.ok) return false;
+    const close = dest.pos + (state.src.slice(dest.pos, max).match(/^[ \t]*/)?.[0].length ?? 0);
+    if (close >= max || state.src[close] !== ')' || !localFilePath(dest.str)) return false;
+    const href = state.md.normalizeLink(dest.str);
+    if (!md.validateLink(href)) return false;
+    if (!silent) {
+      state.pos = start + 1;
+      state.posMax = end;
+      state.push('link_open', 'a', 1).attrSet('href', href);
+      state.linkLevel++;
+      state.md.inline.tokenize(state);
+      state.linkLevel--;
+      state.push('link_close', 'a', -1);
+      state.posMax = max;
+    }
+    state.pos = close + 1;
+    return true;
+  });
+}
 
 /**
  * Lazy Mermaid renderer: loads the pinned mermaid.min.js on the first diagram only and
@@ -95,6 +147,7 @@ export function createMarkdownDom({
       if (!docEngine) {
         const md = factory('default', { html: true, linkify: true, typographer: false });
         md.disable(['table']);
+        installFileLinks(md);
         docEngine = installMarkdownRules(md, { figures: false });
       }
       return docEngine;
@@ -102,6 +155,7 @@ export function createMarkdownDom({
     if (!modelEngine) {
       const md = factory('default', { html: false, linkify: false, typographer: false });
       md.disable(['code', 'lheading', 'reference', 'html_block', 'html_inline', 'table']);
+      installFileLinks(md);
       modelEngine = installMarkdownRules(md, { figures: true });
     }
     return modelEngine;
@@ -220,7 +274,22 @@ export function createMarkdownDom({
       a.setAttribute('rel', 'noopener noreferrer');
       return;
     }
-    if (!hooks || !href) return;
+    if (!href || UNSAFE_SCHEME.test(href.trim())) return;
+    if (FILE_SCHEME.test(href.trim())) {
+      const path = localFilePath(href);
+      if (path === null) return;
+      const go = hooks?.href?.(href);
+      a.setAttribute('title', path);
+      a.className = go ? 'mdlink mdfile' : 'mdfile-ref';
+      if (!go) return;
+      a.tabIndex = 0;
+      a.setAttribute('role', 'link');
+      const open = (ev) => { ev.preventDefault(); go(); };
+      a.addEventListener('click', open);
+      a.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') open(ev); });
+      return;
+    }
+    if (!hooks) return;
     let go = null;
     if (href.startsWith('#')) {
       const id = `md-${slug(safeDecode(href.slice(1)))}`;

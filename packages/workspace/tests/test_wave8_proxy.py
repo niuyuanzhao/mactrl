@@ -777,7 +777,7 @@ def test_admin_missing_credentials_returns_503_explanation(tmp_path: Path, name:
             async with _proxy_stack(config, name, up.app()) as (client, base, _, _):
                 resp = await _get(client, base + "/api/accounts", _cookie(config))
                 assert resp.code == 503 and resp.body.startswith(label.encode())
-                assert "工作台拿不到登录会话".encode() in resp.body and source.encode() in resp.body
+                assert "工作台无法获取登录会话".encode() in resp.body and source.encode() in resp.body
                 assert resp.headers.get("Content-Type", "").startswith("text/plain")
         assert up.logins == [] and up.seen == []
 

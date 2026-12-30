@@ -252,7 +252,9 @@ def test_resident_process_generation_fences_stale_idle_timer_and_enforces_deadli
         "    sys.stdout.write(f'{os.getpid()}:{line}'); sys.stdout.flush()\n"
     )
     resident = ResidentProcess(idle_seconds=0.3, stderr_limit=16, grace=0.2)
-    assert resident.status() == {"running": False, "pid": None, "stderr_tail": b""}
+    status = resident.status()
+    assert not status["running"] and status["pid"] is None and status["stderr_tail"] == b""
+    assert status["state"] == "cold" and status["queue_depth"] == 0
 
     def echo(child: Any, _deadline: float) -> str:
         assert child.process.stdin is not None and child.process.stdout is not None

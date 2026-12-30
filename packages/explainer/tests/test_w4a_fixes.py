@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import sqlite3
 import sys
+import threading
 from typing import Any
 
 import pytest
@@ -21,7 +22,7 @@ from mpcore.watch import SseParser
 from mpexplainer.bundle import ExplainerBundle
 from mpexplainer.engine import ExplainerEngine
 from mpexplainer.lean_snippet import LeanSnippetVerifier
-from mpexplainer.native_jsonl import project_native_jsonl, session_jsonl_path
+from mpexplainer.native_jsonl import latest_context_tokens, project_native_jsonl, session_jsonl_path
 from mpexplainer.runtime import (
     ClaudeExplainRuntime,
     ExplainRuntimeConfig,
@@ -335,11 +336,140 @@ def test_p0_11_ask_hits_fast_path_resume_after_restart_with_failed_excluded_and_
         transcripts.close()
 
 
+def _usage_node(uid: str, parent: str | None, tokens: int, **fields: Any) -> dict[str, Any]:
+    return {
+        "type": "assistant", "uuid": uid, "parentUuid": parent,
+        "message": {"usage": {"input_tokens": tokens, "cache_read_input_tokens": 7,
+                              "cache_creation_input_tokens": 3, "output_tokens": 999}},
+        **fields,
+    }
+
+
+def test_latest_context_tokens_follow_active_chain_and_resume_anchor(tmp_path: Path) -> None:
+    path = tmp_path / "session.jsonl"
+    rows = [
+        _usage_node("pruned-assistant", None, 30),
+        _usage_node("old-assistant", None, 50),
+        {"type": "last-prompt", "leafUuid": "old-assistant"},
+        _usage_node("side-assistant", "old-assistant", 1000, isSidechain=True),
+        _usage_node("off-branch", "pruned-assistant", 2000),
+    ]
+
+    def append(*new_rows: dict[str, Any]) -> None:
+        with path.open("a", encoding="utf-8") as handle:
+            handle.writelines(json.dumps(row) + "\n" for row in new_rows)
+
+    assert latest_context_tokens(path) == 0
+    append(*rows)
+    assert latest_context_tokens(path) == 60
+    append({"type": "system", "subtype": "compact_boundary", "uuid": "compact",
+            "logicalParentUuid": "old-assistant"})
+    assert latest_context_tokens(path) == 0
+    append(_usage_node("new-assistant", "compact", 10))
+    assert latest_context_tokens(path) == 20
+    assert latest_context_tokens(path, up_to_uuid="old-assistant") == 60
+    assert latest_context_tokens(path, up_to_uuid="compact") == 0
+    assert latest_context_tokens(path, up_to_uuid="side-assistant") == 0
+
+
+def test_live_context_tracks_calls_not_turn_aggregate(tmp_path: Path) -> None:
+    events: list[dict[str, Any]] = []
+    rt = ClaudeExplainRuntime(ExplainRuntimeConfig(workspace_root=tmp_path, cache_dir=tmp_path), on_event=events.append)
+
+    async def exercise() -> None:
+        async def stream(kind: str, **payload: Any) -> None:
+            await rt._handle_stdout_frame({"type": "stream_event", "event": {"type": kind, **payload}})
+
+        await rt._handle_stdout_frame({"type": "assistant", "message": {
+            "usage": {"input_tokens": 100}, "content": [{"type": "text", "text": "answer"}],
+        }})
+        await stream("message_start", message={"usage": {"input_tokens": 200, "cache_read_input_tokens": 50}})
+        await stream("message_delta", usage={"input_tokens": 210, "cache_read_input_tokens": None, "output_tokens": 99})
+        await stream("message_delta", usage={"output_tokens": 120})
+        await stream("message_start", message={"usage": {"input_tokens": 20}})
+        await stream("message_delta", usage={"cache_creation_input_tokens": 2})
+        await rt._handle_stdout_frame({"type": "assistant", "message": {"usage": {"input_tokens": 23}}})
+        await rt._handle_stdout_frame({"type": "result", "usage": {"input_tokens": 5000}})
+        assert rt._turn.usage == {"input_tokens": 5000}
+        assert rt.status_snapshot()["context_tokens"] == 23
+        await rt._handle_stdout_frame({"type": "system", "subtype": "compact_boundary"})
+        assert [e["status"]["context_tokens"] for e in events if e["type"] == "explain_runtime_status"] == [
+            100, 250, 260, 20, 22, 23, 0,
+        ]
+
+    asyncio.run(exercise())
+
+
+def test_cold_session_context_and_resume_at_anchor(tmp_path: Path) -> None:
+    config, _, _ = _make_stub_env(tmp_path)
+    transcripts = TranscriptsBundle.from_workspace_config(config)
+    bundle = ExplainerBundle.from_workspace_config(config, transcript_port=transcripts.store)
+    path = Path(session_jsonl_path(transcripts.store.locator.sessions_root, bundle._explain_cwd_real(), _SID_A))
+    path.parent.mkdir(parents=True)
+    path.write_text("".join(json.dumps(row) + "\n" for row in (
+        _usage_node("older", None, 10), _usage_node("latest", "older", 100),
+    )), encoding="utf-8")
+    persisted = bundle._runtime_state["main"] = {"active_session_id": _SID_A}
+
+    async def exercise() -> None:
+        async with _serve(config, (transcripts, bundle)) as (http, base):
+            async def context_tokens() -> int:
+                response = await http.fetch(base + "/api/explain/session")
+                return json.loads(response.body)["runtime"]["context_tokens"]
+
+            assert await context_tokens() == 110
+            persisted["context_dirty"] = True
+            assert await context_tokens() == 0
+            runtime = bundle.runtime
+            try:
+                await runtime.ensure_started(session_id=_SID_A, resume=True, fork_session=True, resume_at_uuid="older")
+                assert runtime.status_snapshot()["context_tokens"] == 20
+                await runtime.ensure_started(force_restart=True)
+                assert runtime.status_snapshot()["context_tokens"] == 0
+            finally:
+                await runtime.close()
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        bundle.close()
+        transcripts.close()
+
+
+def test_legacy_lean_verify_uses_verifier_budget_off_loop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config, _, _ = _make_stub_env(tmp_path)
+    bundle = ExplainerBundle.from_workspace_config(config)
+
+    def verify(code: str, *, timeout_s: float) -> dict[str, Any]:
+        assert threading.current_thread() is not threading.main_thread()
+        assert timeout_s == 180.0
+        return {"status": "verified", "verified": True, "code": code}
+
+    async def reject_shared_http_worker(*_args: Any, **_kwargs: Any) -> None:
+        pytest.fail("Legacy verification must not use the 125s HTTP worker deadline")
+
+    monkeypatch.setattr(bundle._snippet, "verify", verify)
+    monkeypatch.setattr("mpworkspace.handler_base.BaseHandler._run", reject_shared_http_worker)
+
+    async def exercise() -> None:
+        async with _serve(config, (bundle,)) as (http, base):
+            code = "example : True := trivial"
+            status, result = await _post(http, base + "/api/lean/verify", {"code": code, "timeout_s": 200})
+            assert status == 200 and result == {"status": "verified", "verified": True, "code": code}
+            status, _ = await _post(http, base + "/api/lean/verify", {"code": code, "timeout_s": -1})
+            assert status == 400
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        bundle.close()
+
+
 # ── S-04 ────────────────────────────────────────────────────────────────────
 
 
 def test_s04_stream_handler_subagent_isolation_tool_result_and_system_frames(tmp_path: Path) -> None:
-    """S-04: Ignore parent_tool_use_id user/assistant frames; parse tool_result; handle task_*/compact_boundary/status."""
+    """Subagent output updates activity without entering the main turn or its tool records."""
     events: list[dict[str, Any]] = []
     cfg = ExplainRuntimeConfig(workspace_root=tmp_path, cache_dir=tmp_path / "cache")
     rt = ClaudeExplainRuntime(cfg, on_event=events.append)
@@ -374,14 +504,32 @@ def test_s04_stream_handler_subagent_isolation_tool_result_and_system_frames(tmp
         assert rt._activity_by_id["tool:tu-main"]["status"] == "done"
         assert any(b.get("type") == "tool_result" and b.get("tool_use_id") == "tu-main" and b.get("content") == "file body" for b in rt._turn.blocks)
 
-        # System frames: task_started, task_progress, task_notification, status(compacting), compact_boundary.
-        await rt._handle_stdout_frame({"type": "system", "subtype": "task_started", "task_id": "t-sub-1", "description": "research"})
-        assert rt._activity_by_id["task:t-sub-1"]["status"] == "running"
+        await rt._handle_stdout_frame({"type": "assistant", "message": {"content": [{
+            "type": "tool_use", "id": "tu-sub", "name": "Agent",
+            "input": {"description": "inspect sources", "subagent_type": "Explore"},
+        }]}})
+        await rt._handle_stdout_frame({"type": "system", "subtype": "task_started", "task_id": "t-sub-1",
+                                       "tool_use_id": "tu-sub", "description": "research"})
         assert rt.status_snapshot()["phase"] == "subagent"
-        await rt._handle_stdout_frame({"type": "system", "subtype": "task_progress", "task_id": "t-sub-1", "last_tool_name": "Grep"})
-        assert rt._activity_by_id["task:t-sub-1"]["detail"] == "Grep"
+        assert rt._activity_by_id["task:t-sub-1"] is rt._activity_by_id["sub:tu-sub"]
+        assert rt._activity_by_id["sub:tu-sub"]["output_tail"] == "leaked"
+        await rt._handle_stdout_frame({"type": "system", "subtype": "task_progress", "task_id": "t-sub-1", "last_tool_name": "Glob"})
+        status_count = len(events)
+        for text in ("x" * 650, "tail"):
+            await rt._handle_stdout_frame({"type": "stream_event", "parent_tool_use_id": "tu-sub", "event": {
+                "type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text},
+            }})
+        assert len(events) == status_count
+        [activity] = [a for a in rt.status_snapshot()["activities"] if a["kind"] == "subagent"]
+        assert activity["task_id"] == "t-sub-1" and activity["tool_use_id"] == "tu-sub"
+        assert activity["label"] == "Explore" and activity["elapsed_s"] >= 0
+        assert activity["status"] == "running" and activity["last_tool"] == "Glob"
+        assert activity["output_tail"] == "x" * 596 + "tail"
+        assert not any(b.get("type") == "text" for b in rt._turn.blocks)
         await rt._handle_stdout_frame({"type": "system", "subtype": "task_notification", "task_id": "t-sub-1", "status": "completed", "summary": "done"})
         assert rt._activity_by_id["task:t-sub-1"]["status"] == "done"
+        assert rt._subagent_status_timer is None
+        assert events[-1]["status"]["activities"][-1]["output_tail"] == "done"
         await rt._handle_stdout_frame({"type": "system", "subtype": "status", "status": "compacting"})
         assert rt.status_snapshot()["phase"] == "compacting"
         await rt._handle_stdout_frame({"type": "system", "subtype": "compact_boundary", "compact_metadata": {"trigger": "manual"}})
@@ -629,10 +777,12 @@ def test_s11_preview_candidate_sid_and_context_refs_validated_on_ask_and_retry(t
     bundle = ExplainerBundle.from_workspace_config(config, transcript_port=transcripts.store)
 
     captured_allowed: list[frozenset[str]] = []
+    captured_peers: list[frozenset[str]] = []
     real_run_turn = bundle.runtime.run_turn
 
     async def spy_run_turn(*args, **kwargs):
         captured_allowed.append(kwargs.get("allowed_transcript_sids", frozenset()))
+        captured_peers.append(kwargs.get("allowed_peer_targets", frozenset()))
         return await real_run_turn(*args, **kwargs)
 
     bundle.runtime.run_turn = spy_run_turn  # type: ignore[method-assign]
@@ -647,6 +797,7 @@ def test_s11_preview_candidate_sid_and_context_refs_validated_on_ask_and_retry(t
             })
             assert code == 200 and res["ok"] is True
             assert _SID_B not in captured_allowed[-1]
+            assert not bundle._sessions["main"][-1]["request_snapshot"]["preview"]["candidate_sid"]
 
             # 2. Explainer-cwd session in context_refs -> 400
             c, _ = await _post(http, base + "/api/explain/ask", {
@@ -690,7 +841,23 @@ def test_s11_preview_candidate_sid_and_context_refs_validated_on_ask_and_retry(t
                 ],
             })
             assert c == 200 and ok_res["ok"] is True
-            assert _SID_A in captured_allowed[-1]
+            assert captured_allowed[-1] == captured_peers[-1] == {_SID_A}
+
+            c, followup = await _post(http, base + "/api/explain/ask", {"question": "follow up"})
+            assert c == 200 and followup["ok"] is True
+            assert captured_allowed[-1] == {_SID_A} and not captured_peers[-1]
+            c, retry = await _post(http, base + "/api/explain/turn/retry", {
+                "turn_id": followup["turn_id"], "background": False,
+            })
+            assert c == 200 and retry["ok"] is True
+            assert captured_allowed[-1] == {_SID_A} and not captured_peers[-1]
+            c, _ = await _post(http, base + "/api/explain/event/context", {
+                "turn_id": ok_res["turn_id"], "excluded": True,
+            })
+            assert c == 200
+            c, excluded_followup = await _post(http, base + "/api/explain/ask", {"question": "follow up again"})
+            assert c == 200 and excluded_followup["ok"] is True
+            assert not captured_allowed[-1] and not captured_peers[-1]
 
             (docs / "subdir").rmdir()
             c, _ = await _post(http, base + "/api/explain/turn/retry", {

@@ -8,7 +8,7 @@ import { describeRequest, renderComputePod, tryParseComputeToolResult } from '..
 import { createExplainerController } from '../explainer/panel.js';
 import { createDomKit } from '../explainer/dom.js';
 import { createTranscriptRenderer } from '../explainer/transcript.js';
-import { computeRoutes } from '../explainer/wire.js';
+import { computeRoutes, explainRoutes } from '../explainer/wire.js';
 import { mountExplainer } from '../views/explainer-view.js';
 import { createDetachedExplainerShell } from '../entries/detached-explainer-entry.js';
 import { createFakeDocument, createFakeEventSource, createFakeTimers, findAll, jsonResponse, tick } from './helpers/fake-dom.mjs';
@@ -353,8 +353,8 @@ test('Compute mounts lazily between Explain and Knowledge, offers only header ar
   assert.deepEqual(header.children.filter((node) => node.dataset.action?.startsWith('explainer-tab-')).map((node) => node.textContent), ['讲解', '计算', '知识库']);
   assert.equal(view.computeController, null);
   assert.equal(view.elements.libraryBtn.hidden, true);
-  assert.equal(f.calls('GET', '/api/compute/status').length, 0);
-  assert.equal(f.watch.length, 1);
+  assert.equal(f.calls('GET', '/api/compute/status').length, 1, 'chat dock reads compute state');
+  assert.equal(f.watch.length, 2);
   const route = f.find('action', 'route-menu');
   const peer = f.find('action', 'peer-inquiry');
   assert.equal(route.parentNode, header);
@@ -367,7 +367,8 @@ test('Compute mounts lazily between Explain and Knowledge, offers only header ar
   await tick();
   assert.equal(view.tab, 'compute');
   assert.equal(view.computeController.state.eid, 'compute');
-  assert.equal(f.watch.length, 1, 'Compute shares the single window watch hub with Explain');
+  assert.equal(f.watch.filter(({ url }) => url.startsWith('/api/explain/watch')).length, 1, 'the two conversations share one Explain watch');
+  assert.equal(f.watch.filter(({ url }) => url === '/api/compute/watch').length, 1);
   assert.equal(f.calls('GET', '/api/explain/session').filter((call) => call.path.includes('eid=compute')).length, 1);
   assert.equal(route.hidden, false);
   assert.equal(peer.hidden, true);
@@ -392,7 +393,111 @@ test('Compute mounts lazily between Explain and Knowledge, offers only header ar
   f.compute();
   assert.equal(f.role('math-fallback').value, 'x^2');
   assert.equal(f.role('nl-input').value, 'unfinished Compute');
-  assert.equal(f.watch.length, 1);
+  assert.equal(f.watch.length, 2);
+});
+
+test('async compute shows live health and output in both docks, cancels, and ignores a stale wait reply', async (t) => {
+  let finishWait;
+  const job = { job_id: 'cjob_test', running: true, job_status: 'running', engine: 'python', operation: 'quick_compute',
+    phase: 'evaluate', elapsed_ms: 1200, cancellable: true, output_tail: 'starting', updated_at: 1 };
+  const canceled = { ...job, job_status: 'canceled', running: false, phase: 'canceled', cancellable: false, updated_at: 3 };
+  const f = fixture(t, {
+    'POST /api/compute/quick': () => jsonResponse(job, 202),
+    'POST /api/compute/jobs/cjob_test/wait': () => new Promise((resolve) => { finishWait = resolve; }),
+    'POST /api/compute/jobs/cjob_test/cancel': { ok: true, job: canceled },
+  });
+  await f.explainer.setVisible(true);
+  f.compute();
+  f.set('math-fallback', '2+2');
+  f.act('compute-fast-eval');
+  await tick();
+  const tape = f.role('tape'), cell = tape.querySelector('[data-job-id="cjob_test"]');
+  assert.ok(cell);
+  assert.match(cell.textContent, /evaluate.*1 s/s);
+  assert.deepEqual(f.calls('POST', '/api/compute/jobs/cjob_test/wait')[0].body, { wait_s: 20, tail_chars: 4000 });
+  const feed = f.watch.find(({ url }) => url === '/api/compute/watch');
+  const health = { alive: true, pid: 93, cpu_pct: 90, rss_mb: 31, elapsed_ms: 60_000, quiet_ms: 60_000, stall_signal: 'high_cpu_no_output' };
+  const live = { ...job, health, elapsed_ms: 60_000, output_tail: '<b>progress</b>', updated_at: 2 };
+  const docs = f.explainer.view.elements;
+  const fold = cell.querySelector('details');
+  fold.open = true;
+  feed.emit('compute_job', { data: JSON.stringify({ job: live, ok: true }) });
+  feed.emit('compute_engine', { data: JSON.stringify({ engine: 'python', runtime: { state: 'busy', active_job_id: job.job_id, phase: job.phase, queue_depth: 1, ...health } }) });
+  assert.equal(tape.querySelector('[data-job-id="cjob_test"]'), cell);
+  assert.equal(fold.open, true);
+  assert.equal(fold.querySelector('pre').textContent, '<b>progress</b>');
+  assert.equal(fold.querySelector('b'), null);
+  assert.match(f.role('engines').textContent, /PID 93.*CPU 90%.*高 CPU 无输出/s);
+  const chatTray = docs.statusDock.querySelector('[data-action="compute-job-tray"]');
+  const computeTray = f.role('status-dock').querySelector('[data-action="compute-job-tray"]');
+  assert.equal(chatTray.textContent, '1 个后台计算');
+  assert.equal(computeTray.textContent, '1 个后台计算');
+  chatTray.click(); computeTray.click();
+  assert.match(docs.statusDock.querySelector('.ex-status-drawer.open').textContent, /RSS 31 MB/);
+  const halt = f.role('status-dock').querySelector('[data-action="compute-job-cancel"]');
+  assert.equal(halt.textContent, '停止');
+  halt.click();
+  await tick();
+  assert.deepEqual(f.calls('POST', '/api/compute/jobs/cjob_test/cancel')[0].body, { reason: '用户在工作台停止任务' });
+  finishWait(jsonResponse({ ok: true, job: live }));
+  await tick();
+  assert.match(tape.textContent, /已取消/);
+  assert.equal(chatTray.textContent, '后台计算');
+  assert.equal(f.calls('POST', '/api/compute/jobs/cjob_test/wait').length, 1);
+});
+
+test('Explainer Lean compilation polls until verified, then replaces the live row', async (t) => {
+  let finish;
+  const code = 'example : 1 = 1 := rfl';
+  const job = { job_id: 'lean_test', job_status: 'running', engine: 'lean4', operation: 'lean_verify', elapsed_ms: 250, phase: 'compile' };
+  const f = fixture(t, {
+    'GET /api/explain/session': { events: [{ id: 'a', role: 'assistant', text: '```lean\n' + code + '\n```' }], total: 1 },
+    'POST /api/compute/lean/verify': () => jsonResponse(job, 202),
+    'POST /api/compute/jobs/lean_test/wait': () => new Promise((resolve) => { finish = resolve; }),
+  });
+  await f.explainer.setVisible(true);
+  f.act('lean-verify');
+  await tick();
+  assert.deepEqual(f.calls('POST', '/api/compute/lean/verify')[0].body, { code, wait_s: 12 });
+  const stream = f.explainer.view.elements.stream;
+  const row = stream.querySelector('[data-job-id="lean_test"]');
+  assert.match(row.textContent, /compile.*250 ms/s);
+  assert.equal(row.querySelector('[data-action="compute-job-cancel"]').textContent, '取消');
+  finish(jsonResponse({ job: { ...job, job_status: 'completed', result: { status: 'verified', verified: true, elapsed_ms: 400 } } }));
+  await tick();
+  assert.match(stream.textContent, /Lean 4：通过/);
+  assert.equal(stream.querySelector('[data-job-id="lean_test"]'), null);
+});
+
+test('subagent tray shows per-agent telemetry and stops only the selected task in both layouts', async (t) => {
+  const f = fixture(t, { [`POST ${explainRoutes.stopTask}`]: { ok: true } });
+  await f.explainer.setVisible(true);
+  f.compute();
+  const feed = f.watch.find(({ url }) => url.startsWith('/api/explain/watch'));
+  for (const [eid, dock] of [['main', f.explainer.view.elements.statusDock], ['compute', f.role('status-dock')]]) {
+    emit(feed, 'explain_runtime_status', { eid, status: { busy: true, activities: [{ kind: 'subagent', task_id: `${eid}-task`,
+      label: 'Reviewer', detail: 'checking tests', last_tool: 'Read', output_tail: 'last output', status: 'running', elapsed_s: 8 }] } });
+    const tray = dock.querySelector('[data-action="subagent-tray"]');
+    assert.equal(tray.textContent, '1 个子 Agent');
+    tray.click();
+    const drawer = dock.querySelector('.ex-status-drawer.open');
+    assert.match(drawer.textContent, /Reviewer.*checking tests.*Read.*8s.*last output/s);
+    drawer.querySelector('[data-action="stop-subagent"]').click();
+  }
+  await tick();
+  assert.deepEqual(f.calls('POST', explainRoutes.stopTask).map(({ body }) => body), [
+    { eid: 'main', task_id: 'main-task' }, { eid: 'compute', task_id: 'compute-task' },
+  ]);
+});
+
+test('compute MCP job results render a running job or final result instead of an empty pod', () => {
+  const kit = createDomKit(createFakeDocument());
+  const active = { job_id: 'cjob', job_status: 'running', engine: 'python', phase: 'work', output_tail: 'partial' };
+  const first = tryParseComputeToolResult('mcp__compute__compute_eval', { text: JSON.stringify(active) });
+  assert.match(renderComputePod({ kit, result: first }).textContent, /运行中.*work.*partial/s);
+  const final = tryParseComputeToolResult('mcp__compute__compute_job_wait', { job: { ...active, job_status: 'completed',
+    operation: 'compute_eval', result: { ok: true, kind: 'eval', normalized: '42' } } });
+  assert.match(renderComputePod({ kit, result: final }).textContent, /42/);
 });
 
 test('compute routes expose Julia and Octave script endpoints', () => {
@@ -418,8 +523,8 @@ test('engine health reports Julia and Octave readiness, including incomplete Jul
   const cases = [
     [julia, octave, 'good', /Julia 1\.12：可用 · Octave 10\.1：可用/],
     [{ available: false, provisioned: false, binary: null }, octave, 'warn', /Julia：不可用 · Octave 10\.1：可用/],
-    [{ ...julia, available: false, provisioned: false }, octave, 'warn', /Julia 1\.12：环境还没装好 · Octave 10\.1：可用/],
-    [{ ...julia, provisioned: false }, octave, 'warn', /Julia 1\.12：环境还没装好 · Octave 10\.1：可用/],
+    [{ ...julia, available: false, provisioned: false }, octave, 'warn', /Julia 1\.12：运行环境未配置 · Octave 10\.1：可用/],
+    [{ ...julia, provisioned: false }, octave, 'warn', /Julia 1\.12：运行环境未配置 · Octave 10\.1：可用/],
     [julia, { available: false }, 'warn', /Julia 1\.12：可用 · Octave：不可用/],
   ];
   for (const [juliaStatus, octaveStatus, tone, title] of cases) {
@@ -449,7 +554,7 @@ test('detached Explainer uses the same lazy Compute tab and keeps the dock contr
   assert.equal(shell.explainer.view.tab, 'compute');
   assert.equal(calls('GET', '/api/compute/status').length, 1);
   assert.equal(panel.querySelector('#exdock').hidden, false);
-  assert.equal(watches.length, 1);
+  assert.equal(watches.length, 2);
   await shell.retireWindow();
   assert.equal(watches[0].closed, true);
   assert.equal(shell.explainer.view.computeController.state.watchStatus, 'idle');
@@ -483,7 +588,7 @@ test('debounced preview ignores stale results; quick verify renders a graph/witn
   assert.deepEqual(f.calls('POST', '/api/compute/inspect').at(-1).body, { expr: tex, rhs: '', relation: '==', assumptions: [] });
   f.act('compute-fast-eval');
   await tick();
-  assert.deepEqual(f.calls('POST', '/api/compute/quick')[0].body, { latex: tex, ascii: '', assumptions: [], timeout_s: 20 });
+  assert.deepEqual(f.calls('POST', '/api/compute/quick')[0].body, { latex: tex, ascii: '', assumptions: [], wait_s: 12 });
   assert.match(f.role('tape').textContent, /In\[1\].*Out\[1\]/s);
   assert.equal(f.role('verdict').textContent, '已反驳 · 有反例');
   assert.match(f.role('counterexample').textContent, /x = -2.*左侧2.*右侧-2.*残差4/);
@@ -664,11 +769,11 @@ test('words typed in the script are dimmed in its output, computed values are no
   const mixed = pod('𝔼 verified: 3/8 >= 1/4\n', { spans: [[0, 11], [16, 22]], only: false });
   assert.deepEqual(find(mixed, 'cp-typed'), ['𝔼 verified:', '>= 1/4']);
   assert.deepEqual(find(mixed, 'cp-printed'), ['𝔼 verified: 3/8 >= 1/4']);
-  assert.match(mixed.textContent, /灰字是脚本里写好的，不是算出来的/);
+  assert.match(mixed.textContent, /灰字为硬编码，白字由运行时得到/);
   const empty = pod('All verified\n', { spans: [[0, 12]], only: true });
-  assert.match(empty.textContent, /什么都没算/);
+  assert.match(empty.textContent, /无运行时计算/);
   assert.equal(find(empty, 'cp-warning').length, 1, 'said once');
-  assert.doesNotMatch(pod('42\n', { spans: [], only: false }).textContent, /灰字|什么都没算/);
+  assert.doesNotMatch(pod('42\n', { spans: [], only: false }).textContent, /灰字|无运行时计算/);
   assert.deepEqual(find(pod('abc\n', { spans: [[2, 1], [0, 99], [1, 2]], only: false }), 'cp-typed'), ['b'], 'bad spans are skipped');
 });
 
@@ -681,11 +786,11 @@ test('a script that argues instead of computing is shown as not checked, live an
   for (const result of [live, saved]) {
     const text = renderComputePod({ kit, result, input: { code: '# a <= b' } }).textContent;
     assert.match(text, /没有核对/);
-    assert.match(text, /39 条推导只是写成文字，没有计算；真正算出来的只有：15\/16，3\/8/);
+    assert.match(text, /39 条推导仅为字面文本，实际计算仅 15\/16，3\/8/);
     assert.equal(text.split('Refused').length - 1, result === saved ? 1 : 0, 'the English note stays in the trace');
   }
   const many = { ...live, typed: { ...typed, computed: [], values: 12 } };
-  assert.match(renderComputePod({ kit, result: many, input: { code: '#' } }).textContent, /只有 12 个值/);
+  assert.match(renderComputePod({ kit, result: many, input: { code: '#' } }).textContent, /实际计算仅 12 项/);
 });
 
 test('a computation in the list says what it was about', () => {
@@ -733,7 +838,7 @@ test('records drawer opens recent computations; saved programs search, insert ma
   f.set('artifact-inputs', '{"n":3}');
   f.act('compute-library-run');
   await tick();
-  assert.deepEqual(f.calls('POST', '/api/compute/library/call')[0].body, { artifact_id: 'sum-squares', inputs: { n: 3 } });
+  assert.deepEqual(f.calls('POST', '/api/compute/library/call')[0].body, { artifact_id: 'sum-squares', inputs: { n: 3 }, wait_s: 12 });
   assert.match(f.role('tape').textContent, /Out\[1\].*rcpt_9/s);
   f.act('compute-library-toggle');
   await tick();
@@ -743,7 +848,7 @@ test('records drawer opens recent computations; saved programs search, insert ma
   await tick();
   assert.match(f.role('library-list').textContent, /rcpt_9/);
   f.act('compute-ask-register');
-  assert.match(f.role('nl-input').value, /存进计算代码库/);
+  assert.match(f.role('nl-input').value, /登记到计算代码库/);
   assert.equal(f.calls('POST', '/api/explain/ask').length, 0);
 });
 
@@ -935,8 +1040,9 @@ test('visibility uses the native Window receiver and retirement restarts one sha
   assert.equal(old.closed, true);
   assert.equal(f.explainer.view.computeController.state.watchStatus, 'idle');
   await f.explainer.setVisible(true);
-  assert.equal(f.watch.length, 2, 'both controllers rejoin the same replacement watch');
-  emit(f.watch[1], 'explain_live_delta', { eid: 'compute', turn_id: 'resumed', blocks: [{ type: 'text', text: 'back' }] });
+  assert.equal(f.watch.length, 4, 'one conversation watch and one compute watch are restarted');
+  assert.equal(f.watch[1].closed, true);
+  emit(f.watch[2], 'explain_live_delta', { eid: 'compute', turn_id: 'resumed', blocks: [{ type: 'text', text: 'back' }] });
   assert.equal(f.explainer.view.computeController.state.liveTurnId, 'resumed');
 });
 
@@ -1008,7 +1114,7 @@ test('Wave 4A1: Compute live delta RAF patches only the live turn without rebuil
   f.compute();
   await tick();
   const [src] = f.watch;
-  assert.equal(f.watch.length, 1, 'single shared watch connection for Explain + Compute');
+  assert.equal(f.watch.filter(({ url }) => url.startsWith('/api/explain/watch')).length, 1, 'single shared conversation watch');
   src.emit('open');
   emit(src, 'explain_update', { eid: 'compute', new_event: { id: 'h1:u', turn_id: 'h1', role: 'user', text: 'first question', ts: 1 } });
   emit(src, 'explain_update', { eid: 'compute', new_event: { id: 'h1:a', turn_id: 'h1', role: 'assistant', text: 'first answer', ts: 2 } });

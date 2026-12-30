@@ -387,6 +387,9 @@ def test_ios_voice_command_and_manifest_wiring(tmp_path: Path, monkeypatch) -> N
 
     # Manifest exposes ios-voice and --profile "{profile}" on workspace & codeserver
     wm = manifest.wrapper_manifest()
+    agents = {agent["label"]: agent for agent in wm["launch_agents"]}
+    assert agents[manifest.WORKSPACE_DEFAULT_LABEL]["process_type"] == "Interactive"
+    assert "process_type" not in agents[manifest.CODESERVER_DEFAULT_LABEL]
     assert wm["commands"]["workspace"]["argv"] == ["workspace-ctl", "workspace", "--profile", "{profile}"]
     assert wm["commands"]["codeserver"]["argv"] == [
         "workspace-ctl", "codeserver", "--profile", "{profile}", "--settings", "{codeserver_settings}",

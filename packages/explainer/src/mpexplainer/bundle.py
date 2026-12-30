@@ -57,6 +57,7 @@ from mpexplainer.engine import ExplainerEngine
 from mpexplainer.handoff import ConceptHandoffCoordinator, HandoffTicket
 from mpexplainer.lean import LeanChecker
 from mpexplainer.lean_snippet import LeanSnippetVerifier
+from mpexplainer.native_jsonl import latest_context_tokens, session_jsonl_path
 from mpexplainer.proposals import ProposalQueue
 from mpexplainer.rewind import later_turns, left_turns
 from mpexplainer.runtime import (
@@ -80,6 +81,7 @@ from mpexplainer.stream import blocks_plain_text, note_event, project_stream, re
 from mpexplainer.tools_mcp import ExplainToolsConfig
 from mpexplainer.turns import EID_RE, AskRequest, ExplainTurnsMixin
 from mptranscripts.attribution import locate_tool_use_prompt
+from mptranscripts.sessions import SESSION_ID_RE, encode_project_dir, head_cwd
 from mpworkspace.bundles import BundleContext
 from mpworkspace.config import WorkspaceConfig
 
@@ -697,6 +699,40 @@ class ExplainerBundle(ExplainTurnsMixin):
         if self._compute_runtime is not None and self._compute_runtime is not self._runtime:
             runtimes.append(self._compute_runtime)
         return runtimes
+
+    def _stream_authorized_sids(self, eid: str, *, before_turn: str | None = None) -> frozenset[str]:
+        """Resolve transcript access from completed turns still included before the requested turn."""
+        locator = getattr(self._transcript_port, "locator", None)
+        if locator is None:
+            return frozenset()
+        hidden = self._gone_turns(eid) | self._excluded_turns.get(eid, set())
+        candidates: set[str] = set()
+        for record in self._sessions.get(eid, []):
+            tid = record.get("turn_id") or record.get("event_id")
+            if before_turn is not None and tid == before_turn:
+                break
+            if not tid or tid in hidden or record.get("status") != "completed":
+                continue
+            snapshot = record.get("request_snapshot")
+            snapshot = snapshot if isinstance(snapshot, dict) else {}
+            preview = snapshot.get("preview")
+            refs = snapshot.get("context_refs")
+            sids = [record.get("source_sid"), preview.get("candidate_sid") if isinstance(preview, dict) else None]
+            if isinstance(refs, list):
+                sids.extend(ref.get("sid") for ref in refs if isinstance(ref, dict) and ref.get("kind") == "session")
+            candidates.update(sid for sid in sids if isinstance(sid, str) and SESSION_ID_RE.fullmatch(sid))
+
+        explain_cwd = self._explain_cwd_real()
+        internal_project = encode_project_dir(explain_cwd) if explain_cwd else ""
+        authorized = set()
+        for sid in candidates:
+            path = locator.find_session_file(sid)
+            if path is None or path.resolve().parent.name == internal_project:
+                continue
+            cwd = head_cwd(path)
+            if not locator.is_excluded_cwd(cwd) and (not cwd or os.path.realpath(cwd) != explain_cwd):
+                authorized.add(sid)
+        return frozenset(authorized)
 
     def _get_session_key(self, eid: str) -> tuple[str, str] | None:
         return self._compute_session_key if self._uses_compute_runtime(eid) else self._runtime_session_key
@@ -1316,7 +1352,14 @@ class ExplainerBundle(ExplainTurnsMixin):
                         eid, events_snap, excluded=excluded_snap, deleted=deleted_snap, left=left_snap,
                         later=later_snap, note_drafts=notes_snap, remediation_drafts=fixes_snap, offset=offset, limit=limit, query=query, around=around,
                     )
-                persisted_sid = str((bundle._runtime_state.get(eid) or {}).get("active_session_id") or "")
+                persisted = bundle._runtime_state.get(eid) or {}
+                persisted_sid = str(persisted.get("active_session_id") or "")
+                if (sess_root and explain_cwd and SESSION_ID_RE.fullmatch(persisted_sid)
+                        and not persisted.get("context_dirty") and not rt_snap.get("context_tokens", 0)
+                        and rt_snap.get("session_id") in (None, "", persisted_sid)):
+                    rt_snap["context_tokens"] = await self._run(lambda: latest_context_tokens(
+                        Path(session_jsonl_path(sess_root, explain_cwd, persisted_sid)),
+                    ))
                 payload["runtime_state"] = {
                     "eid": eid,
                     "active_session_id": rt_snap.get("session_id") or persisted_sid,
@@ -1411,7 +1454,7 @@ class ExplainerBundle(ExplainTurnsMixin):
                     preview_header=preview_header, image_blocks=image_blocks,
                     allowed_sids=frozenset(allowed), event_record=event_record,
                     model_alias=model_alias, effort=effort, source_sid=source_sid,
-                    background=bool(req.background),
+                    background=bool(req.background), inherit_transcript_sids=True,
                 )
                 self.finish(outcome)
 
@@ -1425,7 +1468,8 @@ class ExplainerBundle(ExplainTurnsMixin):
                 self.finish(await self._run(bundle._snippet.status))
 
             async def post(self) -> None:
-                if bundle._snippet is None:
+                verifier = bundle._snippet
+                if verifier is None:
                     raise web.HTTPError(503)
                 body = self._json()
                 if not isinstance(body, dict):
@@ -1441,9 +1485,8 @@ class ExplainerBundle(ExplainTurnsMixin):
                     self.set_status(400)
                     self.finish({"error": "bad_request", "detail": "timeout_s must be a positive number"})
                     return
-                timeout_s = min(timeout_s, 180.0)
-                result = await self._run(lambda: bundle._snippet.verify(code, timeout_s=timeout_s),
-                                         timeout=timeout_s * 2 + 10)
+                # The verifier owns the subprocess deadlines; the generic HTTP worker caps waits at 125s.
+                result = await asyncio.to_thread(verifier.verify, code, timeout_s=min(timeout_s, 180.0))
                 self.set_header("Cache-Control", "no-store")
                 self.finish(result)
 
@@ -1708,7 +1751,7 @@ class ExplainerBundle(ExplainTurnsMixin):
                     preview_header=preview_header, image_blocks=image_blocks,
                     allowed_sids=frozenset(allowed), event_record=record,
                     model_alias=model_alias, effort=effort, source_sid=source_sid,
-                    background=(body.get("background", True) is True),
+                    background=(body.get("background", True) is True), inherit_transcript_sids=True,
                 )
                 self.finish(outcome)
 

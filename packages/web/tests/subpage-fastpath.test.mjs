@@ -289,7 +289,7 @@ test('detached panel and explainer entries never open the reading watch or termi
       : await createDetachedPanelShell(options);
     t.after(() => shell.dispose());
     assert.ok(kind === 'explain' ? shell.explainer : shell.panel, `?win=${kind} mounts its panel`);
-    const expected = kind === 'explain' ? ['wss://host.example:8853/ws/explain'] : [];
+    const expected = kind === 'explain' ? ['wss://host.example:8853/ws/explain', '/api/compute/watch'] : [];
     assert.deepEqual(opened.splice(0), expected, `?win=${kind} opens only its own connections`);
   }
 });
@@ -490,4 +490,51 @@ test('files-preview-view pauses directory polling when body has pop-files-off or
 
   detach();
   assert.equal(bar.listenerCount('wheel'), 0);
+});
+
+test('attachHorizontalBarWheel skips subtree querySelectorAll inside hot terminal/math containers and on leaf/text mutations', () => {
+  const doc = createFakeDocument();
+  let observerCb = null;
+  doc.defaultView = {
+    MutationObserver: class {
+      constructor(cb) { observerCb = cb; }
+      observe() {}
+      disconnect() {}
+    },
+  };
+  const mathLayer = doc.createElement('div');
+  mathLayer.className = 'ws-math-layer';
+  doc.body.appendChild(mathLayer);
+
+  const detach = attachHorizontalBarWheel(doc, '.ws-strip');
+  assert.equal(typeof observerCb, 'function');
+
+  let qsaCalls = 0;
+  const mathBox = doc.createElement('div');
+  mathBox.appendChild(doc.createElement('span'));
+  mathBox.querySelectorAll = () => { qsaCalls += 1; return []; };
+  const leafSpan = doc.createElement('span');
+  leafSpan.querySelectorAll = () => { qsaCalls += 1; return []; };
+  const textNode = { nodeType: 3, querySelectorAll() { qsaCalls += 1; return []; } };
+
+  observerCb([
+    { target: mathLayer, addedNodes: [mathBox], removedNodes: [] },
+    { target: doc.body, addedNodes: [leafSpan, textNode], removedNodes: [] },
+  ]);
+  assert.equal(qsaCalls, 0, 'hot math layer subtrees, leaf nodes, and text nodes must not trigger querySelectorAll');
+
+  // Dynamic toolbar added outside hot containers is still bound and disconnected cleanly.
+  const host = doc.createElement('header');
+  const dynBar = doc.createElement('nav');
+  dynBar.className = 'ws-strip';
+  host.appendChild(dynBar);
+  doc.body.appendChild(host);
+  observerCb([{ target: doc.body, addedNodes: [host], removedNodes: [] }]);
+  assert.equal(dynBar.listenerCount('wheel'), 1);
+
+  host.remove();
+  observerCb([{ target: doc.body, addedNodes: [], removedNodes: [host] }]);
+  assert.equal(dynBar.listenerCount('wheel'), 0);
+
+  detach();
 });

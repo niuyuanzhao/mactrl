@@ -637,8 +637,9 @@ class ExplainTurnsMixin:
         self, *, eid: str, turn_id: str, job: Any, kind: str, req: AskRequest, preview_header: str,
         image_blocks: list[dict[str, Any]], allowed_sids: frozenset[str], event_record: dict[str, Any],
         model_alias: str, effort: str, source_sid: str = "", background: bool = False,
+        inherit_transcript_sids: bool = False,
     ) -> dict[str, Any]:
-        """Publish the running job snapshot, start the shielded attempt task, and optionally await it."""
+        """Start a shielded attempt with separate transcript and peer scopes, optionally awaiting it."""
         def _build_prompt(*, include_prior: bool) -> str | list[dict[str, Any]]:
             text = self._build_native_prompt(eid, req, before_turn=turn_id, preview_header=preview_header, include_prior=include_prior)
             return [{"type": "text", "text": text}, *image_blocks] if image_blocks else text
@@ -649,7 +650,7 @@ class ExplainTurnsMixin:
         task = self._start_attempt_task(self._run_attempt(
             eid=eid, turn_id=turn_id, job=job, kind=kind, prompt_builder=_build_prompt,
             allowed_sids=allowed_sids, event_record=event_record, model_alias=model_alias,
-            effort=effort, source_sid=source_sid,
+            effort=effort, source_sid=source_sid, inherit_transcript_sids=inherit_transcript_sids,
         ), job, eid)
         if background:
             return {"ok": True, "job": snapshot} if kind == "retry" else {"ok": True, "eid": eid, "turn_id": turn_id, "job": snapshot}
@@ -682,6 +683,7 @@ class ExplainTurnsMixin:
         model_alias: str,
         effort: str,
         source_sid: str = "",
+        inherit_transcript_sids: bool = False,
     ) -> dict[str, Any]:
         """Run one attempt through the native runtime and commit its result, failure or cancellation."""
         engine = self._engine
@@ -752,6 +754,9 @@ class ExplainTurnsMixin:
                         raise RuntimeError("explainer_runtime_unavailable")
                     await self._align_runtime_model(model_alias, effort, runtime=active_runtime)
                     peers = await asyncio.to_thread(self._peer_targets, allowed_sids, event_record)
+                    transcript_sids = allowed_sids
+                    if inherit_transcript_sids:
+                        transcript_sids |= await asyncio.to_thread(self._stream_authorized_sids, eid, before_turn=turn_id)
                     res = await active_runtime.run_turn(
                         resolved_prompt,
                         turn_id=turn_id,
@@ -760,7 +765,7 @@ class ExplainTurnsMixin:
                         fork_session=plan["fork_session"],
                         resume_at_uuid=plan["resume_at_uuid"],
                         force_restart=plan["force_restart"],
-                        allowed_transcript_sids=allowed_sids,
+                        allowed_transcript_sids=transcript_sids,
                         allowed_peer_targets=peers,
                         on_delta=on_delta,
                         timeout=timeout,

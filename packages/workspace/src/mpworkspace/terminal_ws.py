@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from typing import Any
 from uuid import uuid4
 
@@ -29,6 +30,7 @@ _IMMEDIATE_FLUSH_CHARS = 65_536
 _MAX_SYNC_PENDING_CHARS = 262_144
 _SYNC_TAIL_MAX_CHARS = 24
 _EXIT_WAIT_STEPS = 25
+_LOG = logging.getLogger(__name__)
 
 
 def scan_sync_output_state(
@@ -100,6 +102,7 @@ class TerminalSocketHandler(websocket.WebSocketHandler, BaseHandler):
         self._in_sync_frame = False
         self._sync_tail = ""
         self._paste_lock = asyncio.Lock()
+        self._paste_tasks: set[asyncio.Task[None]] = set()
 
     def get_compression_options(self) -> dict[str, Any]:
         """Enable fast RFC 7692 permessage-deflate when negotiated by the browser."""
@@ -297,6 +300,11 @@ class TerminalSocketHandler(websocket.WebSocketHandler, BaseHandler):
             if not pasted:
                 self._send(["paste_local"])
 
+    def _paste_done(self, task: asyncio.Task[None]) -> None:
+        self._paste_tasks.discard(task)
+        if not task.cancelled() and (exc := task.exception()) is not None:
+            _LOG.warning("Terminal paste failed (%s).", type(exc).__name__)
+
     async def on_message(self, message: str | bytes) -> None:
         if not self._owner():
             return
@@ -311,7 +319,10 @@ class TerminalSocketHandler(websocket.WebSocketHandler, BaseHandler):
         elif action == "resize":
             terminal.resize(self._channel, self._client_id, generation, arg[0], arg[1])
         elif action == "paste":
-            await self._paste(arg)
+            # Tasks start in receive order; the fair lock holds that order across tmux awaits.
+            task = asyncio.create_task(self._paste(arg))
+            self._paste_tasks.add(task)
+            task.add_done_callback(self._paste_done)
         elif action == "selection_release" and self._channel == "sys":
             terminal.release_sys_selection(self._client_id, generation)
 
@@ -323,6 +334,8 @@ class TerminalSocketHandler(websocket.WebSocketHandler, BaseHandler):
         self.close(code=1001, reason="restarting")
 
     def on_close(self) -> None:
+        for task in self._paste_tasks:
+            task.cancel()
         self._cancel_flush()
         self._pending = []
         self._release()

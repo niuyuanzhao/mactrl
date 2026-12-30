@@ -6,6 +6,7 @@ import codecs
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 import errno
+import logging
 import os
 from pathlib import Path
 import re
@@ -29,6 +30,10 @@ _MAX_DIM = 4096
 _READ_CHUNK_BYTES = 65_536
 _MAX_DRAIN_BYTES = 262_144
 _READ_POLL_SECONDS = 0.05
+_WRITE_POLL_SECONDS = 0.05
+_MAX_QUEUED_INPUT_BYTES = 32 * 1024 * 1024
+_PTY_CLOSED_ERRNOS = (errno.EIO, errno.EBADF, errno.EPIPE)
+_LOG = logging.getLogger(__name__)
 _TERM_GRACE_SECONDS = 0.5
 _TERM_REAP_SECONDS = 1.0
 _DEC_PRIVATE_MODE_RE = re.compile(r"\x1b\[\?([0-9;]*)([hl])")
@@ -253,6 +258,9 @@ class PersistentPtySession:
             )
         self._lock = threading.Lock()
         self._write_lock = threading.Lock()
+        self._input_queue: deque[memoryview] = deque()
+        self._queued_input_bytes = 0
+        self._writer: threading.Thread | None = None
         self._replay_chunks: deque[str] = deque()
         self._replay_len = 0
         self._replay_trimmed = False
@@ -270,6 +278,7 @@ class PersistentPtySession:
             daemon=True,
         )
         try:
+            os.set_blocking(self._proc.fd, False)
             self._reader.start()
         except BaseException:
             self._closed = True
@@ -322,7 +331,7 @@ class PersistentPtySession:
         return snapshot
 
     def write_input(self, data: str | bytes) -> int:
-        """Write UTF-8 text or raw bytes to the PTY master descriptor."""
+        """Write UTF-8 text or raw bytes; return the number written or accepted into the FIFO."""
         if isinstance(data, str):
             raw = data.encode("utf-8")
         elif isinstance(data, (bytes, bytearray)):
@@ -332,28 +341,70 @@ class PersistentPtySession:
         if not raw:
             return 0
         with self._write_lock:
-            with self._lock:
-                if self._closed or self._eof:
-                    return 0
-                fd = self._proc.fd
-            if fd < 0:
+            if self._stop_event.is_set():
                 return 0
-            view = memoryview(raw)
+            fd = self._proc.fd
             written = 0
-            while written < len(view):
+            if not self._input_queue:
                 try:
-                    step = os.write(fd, view[written:])
+                    written = os.write(fd, raw)
+                except BlockingIOError:
+                    pass  # Queue the input below; only the writer thread waits for readiness.
                 except OSError as exc:
-                    if exc.errno in (errno.EIO, errno.EBADF, errno.EPIPE):
-                        return written
-                    if exc.errno == errno.EAGAIN:
-                        time.sleep(0.005)
-                        continue
+                    if exc.errno in _PTY_CLOSED_ERRNOS:
+                        return 0
                     raise
-                if step <= 0:
-                    break
-                written += step
-            return written
+                if written == len(raw):
+                    return written
+            queued = min(len(raw) - written, _MAX_QUEUED_INPUT_BYTES - self._queued_input_bytes)
+            if queued:
+                self._input_queue.append(memoryview(raw[written:written + queued]))
+                self._queued_input_bytes += queued
+                if self._writer is None:
+                    writer = threading.Thread(target=self._write_loop, args=(fd,), daemon=True,
+                                              name=f"mpworkspace-pty-writer-{self.pid}")
+                    writer.start()
+                    self._writer = writer
+        if written + queued < len(raw):
+            _LOG.warning("PTY input queue full; discarded %d bytes.", len(raw) - written - queued)
+        return written + queued
+
+    def _write_loop(self, fd: int) -> None:
+        while not self._stop_event.is_set():
+            try:
+                _, ready, _ = select.select([], [fd], [], _WRITE_POLL_SECONDS)
+                if not ready:
+                    continue
+                with self._write_lock:
+                    if self._stop_event.is_set():
+                        break
+                    pending = self._input_queue[0]
+                    written = os.write(fd, pending)
+                    self._queued_input_bytes -= written
+                    if written == len(pending):
+                        self._input_queue.popleft()
+                    else:
+                        self._input_queue[0] = pending[written:]
+                    if not self._input_queue:
+                        self._writer = None
+                        return
+            except BlockingIOError:
+                continue
+            except (OSError, ValueError) as exc:
+                if not isinstance(exc, OSError) or exc.errno not in _PTY_CLOSED_ERRNOS:
+                    _LOG.warning("PTY input write failed (%s).", type(exc).__name__)
+                break
+        with self._write_lock:
+            self._input_queue.clear()
+            self._queued_input_bytes = 0
+            self._writer = None
+
+    def _stop_writer(self) -> None:
+        self._stop_event.set()
+        with self._write_lock:
+            writer = self._writer
+        if writer is not None:
+            writer.join()
 
     def resize(self, rows: int, cols: int) -> tuple[int, int]:
         """Clamp and apply terminal dimensions to the active PTY."""
@@ -408,7 +459,7 @@ class PersistentPtySession:
             return self._eof or self._closed
 
     def close(self) -> None:
-        """Terminate the child process group, join the reader, and close the PTY descriptor."""
+        """Stop input, terminate the child group, join the workers, and close the PTY descriptor."""
         with self._lock:
             if self._closed:
                 return
@@ -416,6 +467,7 @@ class PersistentPtySession:
             self._output_callback = None
             self._eof_callback = None
             self._stop_event.set()
+        self._stop_writer()
         _terminate_pty_child(self._proc)
         if self._reader.is_alive() and threading.current_thread() is not self._reader:
             self._reader.join(timeout=1.5)
@@ -507,7 +559,7 @@ class PersistentPtySession:
                 try:
                     chunk = os.read(fd, _READ_CHUNK_BYTES)
                 except OSError as exc:
-                    if exc.errno == errno.EINTR:
+                    if exc.errno in (errno.EINTR, errno.EAGAIN, errno.EWOULDBLOCK):
                         continue
                     if exc.errno in (errno.EIO, errno.EBADF):
                         break
@@ -543,6 +595,7 @@ class PersistentPtySession:
             if flushed:
                 self._emit_text(flushed)
         finally:
+            self._stop_writer()
             with self._write_lock:
                 with self._lock:
                     self._eof = True

@@ -423,8 +423,11 @@ def test_mcp_tool_names_annotations_and_schemas_parity(tmp_path: Path) -> None:
         "library_call",
         "library_verify",
         "receipt_get",
+        "compute_job_wait",
+        "compute_job_status",
+        "compute_jobs",
     }
-    assert set(by_name) == expected_read_only | {"library_register"}
+    assert set(by_name) == expected_read_only | {"library_register", "compute_job_cancel"}
 
     for name in expected_read_only:
         ann = by_name[name].annotations
@@ -443,14 +446,14 @@ def test_mcp_tool_names_annotations_and_schemas_parity(tmp_path: Path) -> None:
 
     assert by_name["compute_status"].input_schema == {"properties": {}, "type": "object"}
     assert by_name["compute_eval"].input_schema["required"] == ["code"]
-    assert set(by_name["compute_eval"].input_schema["properties"]) == {"code", "inputs", "timeout_s", "save_plots"}
+    assert set(by_name["compute_eval"].input_schema["properties"]) == {"code", "inputs", "timeout_s", "save_plots", "wait_s", "max_runtime_s"}
     assert by_name["compute_verify"].input_schema["required"] == ["lhs", "rhs"]
     assert set(by_name["compute_verify"].input_schema["properties"]) == {
         "lhs", "rhs", "relation", "assumptions", "kind", "variable",
-        "cross_check_sage", "sage_algorithm", "timeout_s",
+        "cross_check_sage", "sage_algorithm", "timeout_s", "wait_s", "max_runtime_s",
     }
     assert by_name["compute_matrix"].input_schema["required"] == ["matrix"]
-    assert set(by_name["compute_matrix"].input_schema["properties"]) == {"matrix", "timeout_s"}
+    assert set(by_name["compute_matrix"].input_schema["properties"]) == {"matrix", "timeout_s", "wait_s", "max_runtime_s"}
     assert by_name["compute_sage"].input_schema["required"] == ["code"]
     assert by_name["lean_verify"].input_schema["required"] == ["code"]
     assert by_name["lean_goal"].input_schema["required"] == ["code", "line", "character"]

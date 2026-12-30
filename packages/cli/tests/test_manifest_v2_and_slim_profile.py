@@ -81,6 +81,11 @@ def test_all_checked_in_manifests_are_valid_schema_v2() -> None:
     assert rime_svc["process_type"] == "Interactive"
     assert {"HOME", "LANG", "PATH"} <= set(rime_svc["environment_variables"])
 
+    for plugin, label in (("claude-workspace", "workspace"), ("claude-code-kit", "tmux")):
+        manifest = load_plugin_manifest_file(PLUGIN_PATHS[plugin])
+        service = next(row for row in manifest["services"] if row["label"] == f"org.macos-platform.{label}")
+        assert service["process_type"] == "Interactive"
+
 
 def test_p01_manifest_v2_abi_version_enforcement(tmp_path: Path) -> None:
     """P-01: requires.mactrl and requires.core PEP 440 specifiers pass when matched and fail fast on mismatch."""
@@ -476,6 +481,8 @@ def test_real_slimmed_workstation_yaml_resolves_all_plugin_services_and_56_phase
     resolved_labels = {svc.label for svc in profile.services}
     assert resolved_labels == expected_labels | raw_service_labels
     workspace = next(svc for svc in profile.services if svc.label == "org.macos-platform.workspace")
+    tmux = next(svc for svc in profile.services if svc.label == "org.macos-platform.tmux")
+    assert workspace.process_type == tmux.process_type == "Interactive"
     web_apps_flag, = (arg for arg in workspace.program_arguments if arg.startswith("--web-apps-file="))
     assert Path(web_apps_flag.split("=", 1)[1]) == ws_path.parent / ".." / "host" / "web-apps.yaml"
     assert profile.service_modules["org.macos-platform.cpa-overrides"] == "gateway-cutover"

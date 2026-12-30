@@ -233,5 +233,7 @@ def core_background_jobs(
         store = getattr(bundle, "store", None)
         warm = getattr(store, "warm_index", None)
         if getattr(bundle, "name", "") == "transcripts" and callable(warm):
-            jobs.append(BackgroundJob("transcript-warmup", warm, timeout_s=600.0))
+            jobs.append(BackgroundJob(
+                "transcript-warmup", warm, interval_s=300.0, initial_delay_s=2.0, timeout_s=15.0,
+            ))
     return jobs

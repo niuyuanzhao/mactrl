@@ -435,6 +435,130 @@ def test_s33_preview_matches_persist_across_transcript_store_restart(tmp_path: P
         store2.close()
 
 
+def test_preview_reloads_an_external_index_without_scanning_caught_up_files(tmp_path, monkeypatch):
+    config = _config(tmp_path)
+    bundle = TranscriptsBundle.from_workspace_config(config)
+    reader = bundle.store
+    locator = reader.locator
+    path = locator.find_session_file(SID)
+    before = Path("/work/proj/notes.tex")
+    after = tmp_path / "new" / "notes.tex"
+    writer = TranscriptStore(config.state_dir / "transcripts.sqlite3", config.state_dir, locator=locator)
+    try:
+        def unexpected_scan(*_args, **_kwargs):
+            pytest.fail("A current SQLite cursor should not invoke the JSONL scanner")
+
+        writer.refresh(SID)
+        monkeypatch.setattr(reader, "_index_session", unexpected_scan)
+        assert reader.match_preview_sessions(before)["recommended_sid"] == SID
+
+        draft = path.with_suffix(".tmp")
+        _write(draft, [{"cwd": str(after.parent)}])
+        draft.replace(path)
+        assert writer.refresh(SID)
+        assert reader.match_preview_sessions(before)["candidates"] == []
+        assert reader.match_preview_sessions(after)["recommended_sid"] == SID
+    finally:
+        writer.close()
+        bundle.close()
+
+
+def test_preview_deadline_prioritizes_live_and_cwd_and_returns_committed_partial_results(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from uuid import UUID
+
+    from mptranscripts import store as store_module
+
+    root = tmp_path / "projects"
+    target = tmp_path / "docs" / "note.txt"
+    live, related, unrelated = [str(UUID(int=i)) for i in range(1, 4)]
+    for mtime, sid, cwd, n in ((1, live, target.parent, 1), (2, related, target.parent, 10), (3, unrelated, tmp_path, 1)):
+        fp = root / "project" / f"{sid}.jsonl"
+        _write(fp, [{"cwd": str(cwd), "payload": "x" * 350} for _ in range(n)])
+        os.utime(fp, (mtime, mtime))
+    roster = tmp_path / "sessions"
+    roster.mkdir()
+    (roster / f"{os.getpid()}.json").write_text(json.dumps({"sessionId": live, "pid": os.getpid()}))
+    store = TranscriptStore(tmp_path / "index.db", tmp_path, locator=SessionLocator(root))
+    try:
+        scans = []
+        now = 0.0
+        original = store._index_session
+
+        def scan(sid, *args, **kwargs):
+            nonlocal now
+            scans.append(sid)
+            result = original(sid, *args, **kwargs)
+            now += 1
+            return result
+
+        monkeypatch.setattr(store_module, "time", SimpleNamespace(monotonic=lambda: now))
+        monkeypatch.setattr(store_module, "_REFRESH_BYTES", 512)
+        monkeypatch.setattr(store, "_index_session", scan)
+        result = store.match_preview_sessions(target, max_seconds=3.0)
+        assert result["complete"] is False and result["recommended_sid"] == ""
+        assert {row["sid"] for row in result["candidates"]} == {live, related}
+        assert scans == [live, related, related]
+        assert store.match_preview_sessions(target, max_seconds=0)["complete"] is True
+        assert scans[-1] == unrelated and scans.count(live) == 1
+    finally:
+        store.close()
+
+
+def test_preview_deadline_can_interrupt_one_oversized_record(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from mptranscripts import store as store_module
+
+    root = tmp_path / "projects"
+    target = tmp_path / "docs" / "note.txt"
+    fp = root / "project" / f"{SID}.jsonl"
+    _write(fp, [{"cwd": str(target.parent), "payload": "x" * 8192}])
+    store = TranscriptStore(tmp_path / "index.db", tmp_path, locator=SessionLocator(root))
+    try:
+        now = 0.0
+        reads = 0
+        original = os.pread
+
+        def pread(fd, count, offset):
+            nonlocal now, reads
+            reads += 1
+            now += 1
+            return original(fd, count, offset)
+
+        monkeypatch.setattr(store_module, "time", SimpleNamespace(monotonic=lambda: now))
+        monkeypatch.setattr(store_module, "_REFRESH_BYTES", 512)
+        monkeypatch.setattr(store_module, "_OVERSIZED_SCAN_CHUNK", 512)
+        monkeypatch.setattr(os, "pread", pread)
+        partial = store.match_preview_sessions(target, max_seconds=3)
+        assert partial["complete"] is False and partial["candidates"] == []
+        assert reads == 3
+        assert store.match_preview_sessions(target, max_seconds=-1)["recommended_sid"] == SID
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("project", ["-cache-explain-cwd", "-Library-Application-Support-Workspace-explain-cwd"])
+def test_locator_excludes_legacy_explainer_projects_from_discovery_and_preview(tmp_path, project):
+    root = tmp_path / "projects"
+    target = tmp_path / "docs" / "note.txt"
+    fp = root / project / f"{SID}.jsonl"
+    _write(fp, [{"cwd": str(target.parent)}])
+    # Model an older process that had already indexed the private project.
+    writer = TranscriptStore(tmp_path / "index.db", tmp_path)
+    writer.index_session(SID, fp)
+    writer.close()
+    locator = SessionLocator(root)
+    store = TranscriptStore(tmp_path / "index.db", tmp_path, locator=locator)
+    try:
+        assert locator.iter_session_files(10) == []
+        assert locator.find_session_file(SID) is None
+        assert locator.find_session_file(SID, include_excluded=True) == fp
+        assert store.match_preview_sessions(target)["candidates"] == []
+    finally:
+        store.close()
+
+
 def test_s34_and_s35_concurrent_get_turns_during_active_streaming_appends(tmp_path: Path) -> None:
     """S-34 & S-35: concurrent TranscriptView.get_turns() during active JSONL appends never duplicates idx or returns None/404."""
     from concurrent.futures import ThreadPoolExecutor

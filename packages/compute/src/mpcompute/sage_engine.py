@@ -110,7 +110,7 @@ class SageComputeWorker(_JsonLineWorker):
         """Report executable availability and current liveness without starting Sage."""
         binary = find_sage_executable(self._sage_bin, env=self._env)
         fricas = find_fricas_executable(self._fricas_bin, env=self._env)
-        running = self.is_running()
+        runtime = self.runtime_status()
         return dict(
             available=binary is not None,
             binary=binary,
@@ -118,10 +118,10 @@ class SageComputeWorker(_JsonLineWorker):
             fricas_available=fricas is not None,
             fricas_binary=fricas,
             fricas_version=homebrew_version(fricas) if fricas else "",
-            running=running,
+            **runtime,
         )
 
-    def _sage_request(self, request: Mapping[str, Any], timeout_s: float) -> EngineRun:
+    def _sage_request(self, request: Mapping[str, Any], timeout_s: float | None) -> EngineRun:
         binary = find_sage_executable(self._sage_bin, env=self._env)
         if binary is None:
             return EngineRun(engine="sage", ok=False, error="SageMath executable not found; install the SageMath Homebrew cask.")
@@ -137,12 +137,12 @@ class SageComputeWorker(_JsonLineWorker):
         return self._request(argv, request, timeout_s=timeout_s, env=env)
 
     def eval_sage(self, code: str, *, preparse: bool = True, inputs: Mapping[str, Any] | None = None,
-                  timeout_s: float = 30.0) -> EngineRun:
+                  timeout_s: float | None = None) -> EngineRun:
         """Evaluate trusted Sage code with fresh globals and optional preparsing."""
         return self._sage_request(dict(operation="eval", code=code, preparse=preparse, inputs=dict(inputs or {})), timeout_s)
 
     def cross_check_integral(self, expr: str, var: str = "x", *, algorithm: str = "fricas",
-                             timeout_s: float = 30.0) -> EngineRun:
+                             timeout_s: float | None = None) -> EngineRun:
         """Integrate a symbolic expression with Sage's selected integration algorithm."""
         if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", var):
             return EngineRun(engine="sage", ok=False, error="Expected a valid independent variable name.")

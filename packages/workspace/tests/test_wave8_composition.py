@@ -182,8 +182,11 @@ def test_transcript_index_warm_up_runs_in_the_background_loop(tmp_path):
     bundles = main_mod.load_optional_bundles(["transcripts"], config)
     try:
         jobs = {job.name: job for job in core_background_jobs(config=config, bundles=bundles)}
-        assert "transcript-warmup" in jobs and jobs["transcript-warmup"].interval_s is None
-        assert jobs["transcript-warmup"].run() == {"indexed": 1, "failed": 0}
+        warmup = jobs["transcript-warmup"]
+        assert warmup.interval_s == 300.0 and 0 < warmup.initial_delay_s < 10
+        assert warmup.run() == {"indexed": 1, "failed": 0}
+        (project / "11111111-2222-4333-8444-555555555555.jsonl").write_text("{}\n", encoding="utf-8")
+        assert warmup.run() == {"indexed": 2, "failed": 0}
     finally:
         for bundle in bundles:
             bundle.close()
